@@ -232,8 +232,10 @@ impl Weighed
         self.opens && !self.protected && self.age >= RECLAIM_IDLE_SWEEPS
     }
 
-    /// The rank by which the clock keeps the victim once its victim array is
-    /// full ([`crate::Ledger::sweep_ranked`]): one whose eviction opens the
+    /// The rank by which a slice of a short draw ([`Selection::ShortDraw`])
+    /// keeps the victim once its victim array is full
+    /// ([`crate::Ledger::sweep_ranked`]) and orders it for the job slots
+    /// ([`Selection::order`]): one whose eviction opens the
     /// draw room above one whose does not, and of those alike the older above
     /// the younger, up to cold.
     #[must_use]
@@ -251,6 +253,57 @@ impl Weighed
         opening
             .saturating_mul(COLD_SWEEPS.saturating_add(1))
             .saturating_add(age)
+    }
+}
+
+/// How a slice of the clock ranks the victims it finds and orders them for
+/// the job slots (services/memmgr/docs/memory-pool.md § Eviction, Selection).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Selection
+{
+    /// No committed draw is short: a victim ranks by whether its eviction
+    /// opens the draw room while memmgr evicts for frames alone, and the
+    /// victims take the job slots in the order the sweep found them.
+    Sweep,
+    /// A committed draw is short: a victim ranks by [`Weighed::rank`], and the
+    /// victims take the job slots highest rank first ([`Selection::order`]).
+    ShortDraw,
+}
+
+impl Selection
+{
+    /// Order `found`, the victims a slice found in the order the sweep found
+    /// them, for the job slots: unchanged for [`Selection::Sweep`]; for
+    /// [`Selection::ShortDraw`] highest `rank` first, those of equal rank
+    /// keeping the sweep's order. A stable insertion sort, for a list of a
+    /// handful of victims.
+    pub fn order<T>(self, found: &mut [T], rank: impl Fn(&T) -> u8)
+    {
+        if self == Self::Sweep
+        {
+            return;
+        }
+        let mut i: usize = 1;
+        while i < found.len()
+        {
+            let mut j = i;
+            while j > 0
+            {
+                let before = j.saturating_sub(1);
+                let higher = match (found.get(before), found.get(j))
+                {
+                    (Some(a), Some(b)) => rank(b) > rank(a),
+                    _ => false,
+                };
+                if !higher
+                {
+                    break;
+                }
+                found.swap(before, j);
+                j = before;
+            }
+            i = i.saturating_add(1);
+        }
     }
 }
 
@@ -427,6 +480,24 @@ mod tests
             }
             .holds_off_hot()
         );
+    }
+
+    #[test]
+    fn outside_a_short_draw_the_slots_take_the_victims_in_the_order_found()
+    {
+        let mut found = [(0u8, 'a'), (1, 'b'), (0, 'c'), (1, 'd')];
+        Selection::Sweep.order(&mut found, |v| v.0);
+        assert_eq!(found.map(|v| v.1), ['a', 'b', 'c', 'd']);
+    }
+
+    #[test]
+    fn a_short_draw_orders_by_rank_keeping_equal_ranks_in_sweep_order()
+    {
+        let mut found = [(0u8, 'a'), (2, 'b'), (1, 'c'), (2, 'd'), (0, 'e'), (1, 'f')];
+        Selection::ShortDraw.order(&mut found, |v| v.0);
+        assert_eq!(found.map(|v| v.1), ['b', 'd', 'c', 'f', 'a', 'e']);
+        let mut none: [(u8, char); 0] = [];
+        Selection::ShortDraw.order(&mut none, |v| v.0);
     }
 
     #[test]

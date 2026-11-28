@@ -31,7 +31,7 @@ use core::sync::atomic::{AtomicU8, AtomicU16, AtomicUsize, Ordering};
 use free_pool::chunk::{ChunkEntry, ChunkState};
 use free_pool::compress::{HASH_ENTRIES, HashTable, PAGE_BYTES};
 use free_pool::lock::{Claim, Claimed};
-use free_pool::short_draw::{Take, Weighed, take, warm_budget};
+use free_pool::short_draw::{Selection, Take, Weighed, take, warm_budget};
 use free_pool::store::{Decoder, PageReader, RawPages, encode_chunk, store_pages};
 use free_pool::{
     CHUNK_BYTES, COLD_SWEEPS, ClockHand, DEMAND_CHUNK_PAGES, DemandRegion, Fit, FrameDesc, FreeRun,
@@ -482,13 +482,27 @@ pub(crate) fn turn(held: &mut Held, answer: &mut Answer)
     let mut victims = [Victim::default(); JOB_SLOTS + VICTIM_CACHE];
     // While memmgr evicts for frames, the victims whose eviction opens the
     // draw room take the place of others the slice found first, and while a
-    // committed draw is short, the older of them the place of the younger.
+    // committed draw is short, the older of them the place of the younger and
+    // the job slots go highest rank first; otherwise the slots take the
+    // victims in the order found.
     let total = pool_total_pages();
     let opens = |l: &MemLedger, reg: NodeIdx| frames && l.evicting_opens(reg, total);
     let level = current_pressure();
     let short_band = short_band(total);
     let weigh = |l: &MemLedger, v: &Victim| l.weigh(v, total, level, short_band);
-    let rank = |l: &MemLedger, v: &Victim| weigh(l, v).rank();
+    let select = if short
+    {
+        Selection::ShortDraw
+    }
+    else
+    {
+        Selection::Sweep
+    };
+    let rank = |l: &MemLedger, v: &Victim| match select
+    {
+        Selection::ShortDraw => weigh(l, v).rank(),
+        Selection::Sweep => u8::from(opens(l, v.reg)),
+    };
     let found = l.sweep_ranked(
         &mut evictor().hand,
         SWEEP_SLICE_STEPS,
@@ -498,7 +512,7 @@ pub(crate) fn turn(held: &mut Held, answer: &mut Answer)
         rank,
     );
     let found = victims.get_mut(..found).unwrap_or(&mut []);
-    found.sort_unstable_by_key(|v| core::cmp::Reverse(rank(l, v)));
+    select.order(found, |v| rank(l, v));
     let warm = if short
     {
         let in_flight = evictor().jobs.iter().flatten().filter(|j| j.warm).count();
@@ -515,7 +529,7 @@ pub(crate) fn turn(held: &mut Held, answer: &mut Answer)
     post_found(l, found, idle, warm, weigh, opens);
 }
 
-/// Post a job for each victim of `found`, highest rank first, that background
+/// Post a job for each victim of `found`, in its order ([`Selection::order`]), that background
 /// eviction takes ([`take`] of `weigh(l, victim)`) while a job slot is free:
 /// each cold victim it takes ([`free_pool::Ledger::evicts_in_background`]),
 /// and, while a committed draw is short, each younger one idle for `idle`

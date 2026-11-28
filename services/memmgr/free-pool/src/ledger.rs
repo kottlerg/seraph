@@ -6664,6 +6664,75 @@ mod tests
     }
 
     #[test]
+    fn outside_a_short_draw_a_slice_keeps_and_orders_its_victims_by_the_preference_rule()
+    {
+        use crate::short_draw::Selection;
+        let mut l = roomy_ledger(10_000);
+        let rec = l.insert_process(1, NodeSpec::TOP).unwrap();
+        l.set_aspace_cap(rec, 7);
+        register_slots(&mut l, 64);
+        let open = l
+            .add_region(rec, region(BASE, 3 * CHUNK), Commit::Uncommitted)
+            .unwrap();
+        let com = l
+            .add_region(rec, region(BASE + 4 * CHUNK, 2 * CHUNK), Commit::Committed)
+            .unwrap();
+        let tail = l
+            .add_region(
+                rec,
+                region(BASE + 8 * CHUNK, 2 * CHUNK),
+                Commit::Uncommitted,
+            )
+            .unwrap();
+        for c in 0..3
+        {
+            back_whole(&mut l, rec, open, c);
+        }
+        back_whole(&mut l, rec, com, 4);
+        back_whole(&mut l, rec, com, 5);
+        back_whole(&mut l, rec, tail, 8);
+        let mut harvest = |_: u64, _: u64, _: u64, _: &mut [u8]| true;
+        // Every chunk, in the order a sweep finds it.
+        let mut all = [Victim::default(); 8];
+        let n = l.sweep(&mut ClockHand::default(), 1000, &mut harvest, &mut all, 0);
+        assert_eq!(n, 6);
+        let all = &all[..n];
+        // The rule a slice applies outside a short draw: once the list is
+        // full, a victim of a preferred region takes the place of the first of
+        // a region not preferred, and the job slots take the list in order.
+        let prefer = |reg: NodeIdx| reg == com;
+        for size in 1..=6
+        {
+            let mut expect = Vec::new();
+            for v in all
+            {
+                if expect.len() < size
+                {
+                    expect.push(*v);
+                }
+                else if prefer(v.reg)
+                    && let Some(at) = expect.iter().position(|k: &Victim| !prefer(k.reg))
+                {
+                    expect[at] = *v;
+                }
+            }
+            let mut victims = [Victim::default(); 6];
+            let rank = |_: &Ledger<VecStore, VecWords>, v: &Victim| u8::from(prefer(v.reg));
+            let found = l.sweep_ranked(
+                &mut ClockHand::default(),
+                1000,
+                &mut harvest,
+                &mut victims[..size],
+                0,
+                rank,
+            );
+            let found = &mut victims[..found];
+            Selection::Sweep.order(found, |v| rank(&l, v));
+            assert_eq!(found, &expect[..], "a list of {size}");
+        }
+    }
+
+    #[test]
     fn a_full_sweep_gives_a_victim_of_a_preferred_region_the_place_of_another()
     {
         let mut l = roomy_ledger(10_000);

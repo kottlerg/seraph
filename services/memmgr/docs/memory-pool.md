@@ -639,21 +639,24 @@ event goes out before another thread's section can run. A failed selection reche
 list at most once per section (§ Reclamation).
 
 **Work in front of a reply.** Each of steps 2 to 5 first checks whether it has work to do, and a
-step that has sends the reply alone (`SYS_IPC_REPLY`) before doing it, with G released for the
-send and taken again after it, so no caller waits for a freed object's teardown, a drain, a clock
-slice, a donation or a broadcast. The send makes no receive: a receive that does not wait would
-find a call only when every other thread is busy, and would bind it to this thread for as long as
-the step's work lasts, when the next free thread would have taken it from the queue (IPC Design
-§ Multi-threaded servers). The checks are: an object queued for retirement; a job slot marked
-done, or a clock slice due (the clock runs and `SWEEP_INTERVAL_US` has passed since the last); the
-headroom or the growth budget low enough to call for a top-up; a change of the level or an opening
-of the draw room. A reply that rides the receive therefore waits behind the request's own handling
-and, past it, only these checks (an atomic load per job slot, a clock read while the clock runs,
-the three `cap_info` reads of the headroom, and the pressure computation) and the section's limit
-sends, one Notification send per node of the charged chain that is at its limit or refused the
-charge, which never block. A turn that sent its reply before its work ends in a plain receive, so
-after it the kernel predicts no serving receiver for the next caller; such turns are those that do
-memmgr's background work.
+step that has sends the reply alone (`SYS_IPC_REPLY`) before doing it, with G released for the send
+and taken again after it, so no RT caller waits for a freed object's teardown, a drain, a clock
+slice, a donation or a broadcast. A fair caller is passed onto this thread's CPU
+([scheduler.md](../../../core/kernel/docs/scheduler.md) § Thread Assignment): it runs when the
+thread parks, or sooner on an idle CPU that pulls it within the idle pull's bound (§ Load Balancing
+of the same document), which a reply sent after the work would not let it do. The send makes no
+receive: a receive that does not wait would find a call only when every other thread is busy, and
+would bind it to this thread for as long as the step's work lasts, when the next free thread would
+have taken it from the queue (IPC Design § Multi-threaded servers). The checks are: an object queued
+for retirement; a job slot marked done, or a clock slice due (the clock runs and `SWEEP_INTERVAL_US`
+has passed since the last); the headroom or the growth budget low enough to call for a top-up; a
+change of the level or an opening of the draw room. A reply that rides the receive therefore waits
+behind the request's own handling and, past it, only these checks (an atomic load per job slot, a
+clock read while the clock runs, the three `cap_info` reads of the headroom, and the pressure
+computation) and the section's limit sends, one Notification send per node of the charged chain that
+is at its limit or refused the charge, which never block. A turn that sent its reply before its work
+ends in a plain receive, so after it the kernel predicts no serving receiver for the next caller;
+such turns are those that do memmgr's background work.
 
 **A reply not delivered.** The kernel wakes a caller that is gone, or whose `CSpace` cannot take a
 reply's caps, with a transfer failure instead of the reply, and moves none of the reply's caps. Each

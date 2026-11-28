@@ -409,8 +409,10 @@ Reset to the default-init bundle by re-running `cargo xtask build` or
 `mkdisk --harness init`. ktest's runtime options bake in as
 compile-time defaults in `core/ktest/src/cmdline.rs::KtestConfig::DEFAULT`, or
 `KtestConfig::BENCH` in a `cargo xtask build --ktest-bench-only` build, or
-`KtestConfig::SELECTED` in a focused `cargo xtask build --ktest-only` build, which no CI cell makes
-(see [xtask/README.md](../xtask/README.md#cargo-xtask-mkdisk)).
+`KtestConfig::SELECTED` in a focused `cargo xtask build --ktest-only` build, which CI makes once,
+for the x86_64 debug `ktest` cell's boot of its idle-wait selection
+([Idle wait](#idle-wait-ktest-cell); see
+[xtask/README.md](../xtask/README.md#cargo-xtask-mkdisk)).
 
 CI's ktest boots, the `ktest` cells' own boot and the burn-in's ktest boots, run at the fixed 4
 CPUs on the fixed device set ([Coverage tiers](#coverage-tiers)), where no test's skip condition
@@ -590,8 +592,10 @@ Each kernel benchmark of ktest's Tier 3 ([core/ktest/README.md](../core/ktest/RE
 result line, its samples' summary in the form
 [shared/bench/README.md § Result line](../shared/bench/README.md#result-line) gives. A functional
 ktest boot runs every benchmark 8 times, a smoke run whose lines no check compares; the bench-only
-image (`cargo xtask build --ktest-bench-only`) runs Tier 3 alone, 4096 iterations each, for the
-lines that are compared. The userspace paths are measured by the
+image (`cargo xtask build --ktest-bench-only`) runs Tier 3, 4096 iterations each, for the lines
+that are compared, then Tier I, whose cases assert counts exact under icount and fail the boot
+when one misses ([core/ktest/README.md § Tier I](../core/ktest/README.md#tier-i--archrun_icount)).
+The userspace paths are measured by the
 [`ubench`](../services/ubench/README.md) suite, in a boot of the regular init image with its
 recipe (`/config/svcmgr/tests/ubench.svc`) staged by `cargo xtask mkdisk --ubench`, which leaves
 no program in the image; it logs its own
@@ -764,7 +768,11 @@ on a fault ([services/crashd/README.md](../services/crashd/README.md)). No harne
 system log from inside the guest, so `cargo xtask run --runs N --crash-reports reports|none`
 checks the blocks in each boot's serial log, with the parser of the format crashd emits
 ([services/crashd/docs/block-format.md](../services/crashd/docs/block-format.md)): every block
-must be complete and hold the fields its kind, thread, and status require.
+must be complete and hold the fields its kind, thread, and status require. That includes a block
+crashd logs across logd's restart, svctest's `logd_reserve` phase faulting a fixture's worker right
+after logd: crashd logs nothing after a decline until procmgr has torn the declined process down,
+so no line of it reaches a dying logd
+([crashd Operation § Per Fault](../services/crashd/docs/operation.md#per-fault)).
 - `--crash-reports reports` reads an svctest boot of a set that stages crashd, whose `crashd_faults`
   phase runs the `crashme` fixture
   ([services/fixtures/crashme/README.md](../services/fixtures/crashme/README.md)): the log must also
@@ -1586,7 +1594,7 @@ registry runs it on (its `md-test-cells` rule).
 | `svctest` | Canonical | x86_64, riscv64; debug, release | the main set with the test devices (`--test-devices`); svctest staged with its fixtures (`crasher`, `crasher-worker`, `crasher-boot`, `crasher-once`, `memhog`, `reserve-creator`, `stopsrc`), crashd's test recipe and oomd's test recipe; in release, QEMU std VGA with no window (`--display framebuffer`), failing on `framebuffer case skipped` | none | the services harness: the main set's drivers and the test devices, in release the framebuffer driver and the framebuffer cases of svctest's drivers and `logd_sinks` phases (Framebuffer cell below), in debug the boot with no display, DMA confinement and MSI delivery, the filesystem, the restart, out-of-memory, and stop-source paths its fixtures drive, the crash reports of its boot ([Crash reports](#crash-reports)), and the console's whole lines ([Console whole lines](#console-whole-lines)) |
 | `usertest` | Canonical | x86_64, riscv64; debug, release | the main set; usertest staged; vfsd at debug (`mkdisk --log-levels`) | `terminal`, `signing`, `dma-confinement`, `rollback`, `enrolment`, `secureboot`, `wedge`, `vmgenid` (x86_64), `storage-roles`, `shutdown` | the programs surface, a boot with no crash report ([Crash reports](#crash-reports)), the delivery of log levels ([Log levels](#log-levels-usertest-cell)), and what each case covers (Gating) |
 | `ktest` | Canonical | x86_64, riscv64; debug, release | the composed ktest bundle with the `mapredo` knob; on riscv64 debug with `--idle-wait on`, and on x86_64 debug a second boot, of a focused ktest with `--idle-wait on` | `kaslr` | the kernel tests, the bootloader's redo of steps 6 and 7 ([Steps 6 and 7 redo](#steps-6-and-7-redo-ktest-cell)), KASLR, and the monitored idle wait ([Idle wait](#idle-wait-ktest-cell)) |
-| `bench` | Canonical | x86_64, riscv64; release | the bench-only ktest bundle, then the init image with ubench staged and a framebuffer, each under icount (`--icount`), at 1 CPU (three runs) and 4 CPUs (one) | none | each kernel and userspace benchmark's instruction count against its baseline ([Benchmarks](#benchmarks-bench-cell)) |
+| `bench` | Canonical | x86_64, riscv64; release | the bench-only ktest bundle, then the init image with ubench staged and a framebuffer, each under icount (`--icount`), at 1 CPU (three runs) and 4 CPUs (one) | none | each kernel and userspace benchmark's instruction count against its baseline ([Benchmarks](#benchmarks-bench-cell)), and ktest's Tier I counts, exact at 1 CPU ([core/ktest/README.md § Tier I](../core/ktest/README.md#tier-i--archrun_icount)) |
 | boundary | Local and release host runs | x86_64, riscv64; debug, and release at release runs | the ktest bundle at 16 and at 128 CPUs | none | the CPU-count surface (Boundary surface below) |
 | memory | Local and release host runs | x86_64 or riscv64; debug | the current sysroot at 4 CPUs and 1024 MiB | none | the memory surface (Memory surface below) |
 | large-memory | Release host runs | x86_64, riscv64; debug | svctest staged as the canonical svctest cell stages it, at 4 CPUs and 8192 MiB | none | svctest's phases past the RAM sizes at which a RAM-proportional cost overtakes a fixed margin, and RAM-sized byte counts past 2^32 (Large-memory cell below) |

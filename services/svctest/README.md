@@ -225,6 +225,12 @@ services/svctest/
         ├── timed.rs           # `SystemTime::now()` through svcmgr and timed; a timed started
         │                      #   after the RTC driver's restart serves the wall clock; the
         │                      #   RTC driver's create refused under memory pressure, retried
+        ├── fair_load.rs       # timed and logd calls with no load, then under seven CPU-bound
+        │                      #   fair threads of svctest (nine timed calls in ten within
+        │                      #   2 ms, each within 5 ms, the median within 10 times the
+        │                      #   quiet one), two pinned beside the probe as the witness
+        │                      #   that tells a kernel miss from a host stall (at most 3
+        │                      #   stalls, left out); seven logd callers, and both, logged
         ├── unmount.rs         # vfsd `UNMOUNT`: refusals, busy then forced, stale handles,
         │                      #   fall-through, remount, a mapped page across the unmount,
         │                      #   a killed fs driver, its death's reason from a worker's exit
@@ -526,7 +532,13 @@ restarts logd waits for the restart, and the order of the two lines is the order
 the stop, however long the restart takes. The kill comes first in the window because logd's death
 reaches svcmgr only once crashd, which every svctest set but `crash-endpoint` stages, has reported
 the fault, and the restart has to come before oomd's stop, its grace after the level reads
-`CRITICAL`.
+`CRITICAL`. Nothing orders the two: crashd's report is bounded at 2 s (`FAULT_BOUND`), oomd's test
+grace is 2 s, and a death that reaches svcmgr after the stop leaves the stop line to the faulted
+instance, whose history the next one does not hold. The phase then fails naming that order: when
+the restart line is stamped after svctest read the level fallen, or when the new instance holds no
+stop line after the restart. crashd logs nothing after it declines logd's fault until procmgr has
+torn the old instance down, so a block it reports after logd's, that of the worker fault check 3
+makes among them, reaches the new instance whole.
 
 In the same window the `logd_reserve` phase makes three more checks (`critical_creates.rs`), the
 second and third skipped, each logging the skip line, when the staged set does not declare their
@@ -699,6 +711,8 @@ unmatched token falls through to the normal run.
 | `swap-fixture`              | `swap`         | `memmgr_swap`, `memmgr_swap_client`, `memmgr_swap_raw`, `swapd` (evicted regions, threads) |
 | `swap-commit-writer`        | `swap_commit`  | `memmgr_swap_commit` (writes past the draw room) |
 | `blk-region-child`          | `blk_regions`  | `blk_regions` (registers a region, killed)  |
+| `fair-load-flood`           | `fair_load`    | `fair_load` (seven threads calling logd)    |
+| `fair-load-mixed`           | `fair_load`    | `fair_load` (both kinds of thread)          |
 | `pipestress-spawner`        | `pipestress`   | `pipestress` (spawn-drain loop, doorbell trial) |
 | `reboot`                    | `pwrmgr`       | the `reboot.svc` test recipe (`shutdown` case) |
 

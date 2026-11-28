@@ -57,17 +57,20 @@ or reused.
 A server loop may join steps 3 and 2 of its next request: `reply_recv(endpoint_cap, message)`
 replies to the bound caller and then receives on the endpoint, in one syscall. The caller's wake
 waits for that receive, so the kernel places it knowing whether the server blocks (it parked) or
-runs on (it took a queued call)
-([syscalls.md § `SYS_IPC_REPLY_RECV`](../core/kernel/docs/syscalls.md#sys_ipc_reply_recv-77);
+runs on (it took a queued call) ([syscalls.md §
+`SYS_IPC_REPLY_RECV`](../core/kernel/docs/syscalls.md#sys_ipc_reply_recv-77);
 [scheduler.md](../core/kernel/docs/scheduler.md) § Thread Assignment). Seraph's server loops join
 them through `ipc::serve` ([shared/ipc/README.md](../shared/ipc/README.md) § Serving): a handler
 whose turn ends with its reply leaves the reply for the loop's next receive to send this way, and a
 handler with work after its reply, or a loop with work before its next receive, sends it first. A
-loop that is its endpoint's one receiving thread sends it with a receive that does not wait,
-holding any call that receive binds for its next turn, so no reply waits behind work: a plain reply
-from a server that outranks its caller and last received through `SYS_IPC_REPLY_RECV` leaves the
-caller's wake queued on its CPU until it parks. A thread of a multi-threaded server sends it alone,
-so a waiting call stays queued for the next free thread (§ Multi-threaded servers).
+loop that is its endpoint's one receiving thread sends it with a receive that does not wait, holding
+any call that receive binds for its next turn, so no RT caller's reply waits behind work. That send
+places the caller's wake as a plain reply does: an RT caller the server outranks goes to another
+CPU, and a fair caller of an RT server is passed onto the server's CPU, and runs when the server
+parks, or on an idle CPU that pulls it within the idle pull's bound of 2 + 2k + 2d + 2r + w idle
+ticks ([scheduler.md](../core/kernel/docs/scheduler.md) § Load Balancing). A thread of a
+multi-threaded server sends it alone, so a waiting call stays queued for the next free thread
+(§ Multi-threaded servers).
 
 A server that needs to delegate work may make a downstream call before replying: the pending reply
 stays bound to the receiving thread until that thread replies, and the downstream call does not

@@ -46,6 +46,7 @@ pub mod fault_resume_modifies_pc;
 pub mod fault_syscall_buffer;
 pub mod fpu_survives_ipc_call;
 pub mod freed_object_bytes_zeroed;
+pub mod handoff_pair_progress;
 pub mod idle_past_watchdog_threshold;
 pub mod idle_pull_starved_ready;
 pub mod ipc_call_interrupted_stop_start;
@@ -71,6 +72,7 @@ pub mod return_work;
 pub mod retype_over_mapped_refused;
 pub mod retype_reclaim;
 pub mod rt_push_waiting;
+pub mod rt_reply_pull;
 pub mod rt_wake_placement;
 pub mod rt_wake_preempt;
 pub mod run_limit;
@@ -230,6 +232,10 @@ pub fn run_all(ctx: &TestContext)
         fair_share_progress::run(ctx)
     );
     run_integration_test!(
+        "integration::handoff_pair_progress",
+        handoff_pair_progress::run(ctx)
+    );
+    run_integration_test!(
         "integration::idle_pull_starved_ready",
         idle_pull_starved_ready::run(ctx)
     );
@@ -248,6 +254,7 @@ pub fn run_all(ctx: &TestContext)
         "integration::reply_recv_placement",
         reply_recv_placement::run(ctx)
     );
+    run_integration_test!("integration::rt_reply_pull", rt_reply_pull::run(ctx));
     run_integration_test!(
         "integration::ipc_receiver_order",
         ipc_receiver_order::run(ctx)

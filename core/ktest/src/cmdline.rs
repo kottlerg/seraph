@@ -42,7 +42,7 @@ pub enum ShutdownPolicy
 /// ktest configuration. Baked in at compile time.
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "the four `run_*` fields are independent per-tier toggles, not an encoded state"
+    reason = "the five `run_*` fields are independent per-tier toggles, not an encoded state"
 )]
 pub struct KtestConfig
 {
@@ -52,6 +52,9 @@ pub struct KtestConfig
     pub run_integration: bool,
     pub run_stress: bool,
     pub run_bench: bool,
+    /// Run Tier I (`arch::run_icount`), whose cases hold a count exact under
+    /// icount: the benchmark image and a focused build only.
+    pub run_icount: bool,
     pub bench_iters: u32,
     /// The comma-separated name prefixes of the tests a focused build runs,
     /// `None` in a build that runs every test of its tiers
@@ -70,34 +73,38 @@ impl KtestConfig
         run_integration: true,
         run_stress: true,
         run_bench: true,
+        run_icount: false,
         // A smoke run: each benchmark runs and logs its line, which no
         // functional boot compares; the benchmark image (`BENCH`) measures.
         bench_iters: 8,
         selection: None,
     };
 
-    /// The benchmark image's configuration: Tier 3 alone, each benchmark at
-    /// the most samples it records (`bench::MAX_ITERS`), for a run whose
-    /// result lines are compared (`core/ktest/README.md` § Tier 3).
+    /// The benchmark image's configuration: Tier 3, each benchmark at the most
+    /// samples it records (`bench::MAX_ITERS`), for a run whose result lines
+    /// are compared (`core/ktest/README.md` § Tier 3), then Tier I, which CI
+    /// boots under icount with it.
     pub const BENCH: KtestConfig = KtestConfig {
         run_unit: false,
         run_integration: false,
         run_stress: false,
+        run_icount: true,
         bench_iters: crate::bench::MAX_ITERS,
         ..Self::DEFAULT
     };
 
     /// A focused build's configuration: [`KtestConfig::DEFAULT`] running only
     /// the tests whose names start with one of the comma-separated prefixes of
-    /// the build environment's `SERAPH_KTEST_ONLY`, and no benchmark, since a
-    /// benchmark is not a named test; `None` in a build whose environment does
-    /// not set the variable. `cargo xtask build` sets it from `--ktest-only`
+    /// the build environment's `SERAPH_KTEST_ONLY`, Tier I's included, and no
+    /// benchmark, since a benchmark is not a named test; `None` in a build
+    /// whose environment does not set the variable. `cargo xtask build` sets it from `--ktest-only`
     /// and clears it otherwise, and rustc records the read, so cargo rebuilds
     /// ktest when the value changes.
     pub const SELECTED: Option<KtestConfig> = match option_env!("SERAPH_KTEST_ONLY")
     {
         Some(selection) => Some(KtestConfig {
             run_bench: false,
+            run_icount: true,
             selection: Some(selection),
             ..Self::DEFAULT
         }),

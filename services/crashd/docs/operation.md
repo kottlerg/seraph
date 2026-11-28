@@ -70,12 +70,22 @@ Authority). crashd:
    ([logd IPC interface](../../logd/docs/ipc-interface.md#flush-barrier) § Flush barrier);
 7. declines the fault with the block's id as the decline reason, which the kernel prints on its
    `fault unhandled` line. It declines whatever step 6 ended on: flushed, refused, not answered,
-   or out of time.
+   or out of time;
+8. when the attach named the process, waits until procmgr no longer lists it
+   (`LIST_PROCESSES`, asked every 2 ms, `TEARDOWN_POLL`), for at most 1 s (`TEARDOWN_BOUND`),
+   before it logs anything more. procmgr unlists a process and tears its threads down under one
+   hold of its process table, so once the process is unlisted none of its threads runs.
 
 The block and the dump's line are logged before the decline, so the kernel's diagnostic of the
 kill does not land among them on the serial console. logd answers a log call once it holds the
 line and writes it later, and the lines it holds unwritten die with it; the wait of step 6 is
 what lets the block of a fault of logd's own, which the decline ends, reach the serial console.
+The decline ends only the faulting thread, and logd's receive workers go on answering until procmgr
+tears the process down; the wait of step 8 keeps crashd's next lines, the next fault's block and
+the rest of a block whose report ran out, from that dying instance. A log call made while no
+instance receives waits on the endpoint, which svcmgr's master-log source keeps a Receive right
+on, until logd's next instance takes it, within the call's bound: the next fault's own 2 s, or a
+log call's for the rest of a block, so a block across logd's restart reaches the log whole.
 
 A fault of a restartable syscall's user copy never reaches crashd: its pager's forward is a decline
 ([docs/fault-handling.md](../../../docs/fault-handling.md) § Reply), so the syscall fails and the
@@ -382,9 +392,12 @@ resident requests (`ipc::ipc_call_within`, `ipc::ResidentBound`), and the runtim
 among them. None is sent once the deadline has passed. The deadline bounds only calls: a page fault
 of crashd's own, a page fault on its pager included, is not cut, so the bound cannot end crashd.
 When the deadline passes, crashd declines the fault at once, marking the block `status=timeout` when
-an attach was the call it ended, and logs the rest of the block after the decline, when nothing
-waits on the faulting thread any more. The deadline ends with the step, so nothing of one fault's
-bound reaches the next fault's handling. The stack scan reads at most 8 KiB (`STACK_SCAN_BYTES`); a
+an attach was the call it ended, and logs the rest of the block after the decline and the wait for
+the teardown, when nothing waits on the faulting thread any more. The deadline ends with the step,
+so nothing of one fault's bound reaches the next fault's handling. The teardown wait (step 8 of
+[Per Fault](#per-fault)) runs under a call deadline of its own, 1 s (`TEARDOWN_BOUND`), so a
+procmgr that does not reap holds crashd for at most that; its calls carry the time left as the
+report's do. The stack scan reads at most 8 KiB (`STACK_SCAN_BYTES`); a
 stack page it asks procmgr to make resident waits on the swap service for at most
 `ipc::PENDING_TRIES` pauses, about a second, over the whole scan, and none is asked for once the
 deadline has passed. The log lines crashd writes about its holds ([Hold](#hold)) each run under a

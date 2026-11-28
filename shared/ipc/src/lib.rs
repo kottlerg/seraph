@@ -156,6 +156,8 @@ pub const PROCMGR_LABELS_VERSION: u32 = 26;
 pub mod procmgr_labels;
 
 pub mod procmgr_snapshot;
+#[cfg(any(test, kani, fuzzing))]
+pub mod property;
 
 mod procmgr_debug_client;
 

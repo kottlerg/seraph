@@ -226,6 +226,41 @@ impl<'a> Iterator for Fields<'a>
     }
 }
 
+#[cfg(any(test, kani, fuzzing))]
+impl<'a> Fields<'a>
+{
+    /// The walk of `payload`'s fields from byte `off`: any state the walk
+    /// can stand in, for the step checks of `crate::property`.
+    pub(crate) fn at(payload: &'a [u8], off: usize) -> Self
+    {
+        Self { payload, off }
+    }
+
+    /// The byte the next field is read at.
+    pub(crate) fn offset(&self) -> usize
+    {
+        self.off
+    }
+}
+
+/// [`read_len_prefixed`], for the step checks of `crate::property`.
+#[cfg(any(test, kani, fuzzing))]
+pub(crate) fn len_prefixed_at(
+    payload: &[u8],
+    off: usize,
+    width: usize,
+) -> Result<(Span, usize), Malformed>
+{
+    read_len_prefixed(payload, off, width)
+}
+
+/// [`read_field`], for the step checks of `crate::property`.
+#[cfg(any(test, kani, fuzzing))]
+pub(crate) fn field_at(payload: &[u8], off: usize) -> Result<(FieldSpan, usize), Malformed>
+{
+    read_field(payload, off)
+}
+
 /// Read a little-endian length of `width` bytes at `off` and the bytes it
 /// counts; returns their span and the offset past them.
 fn read_len_prefixed(payload: &[u8], off: usize, width: usize) -> Result<(Span, usize), Malformed>
@@ -682,5 +717,139 @@ mod tests
             Record::decode(&[0, 0, 0, 0, 0]).map(|_| ()),
             Err(Malformed::BadKey)
         );
+    }
+}
+
+#[cfg(kani)]
+mod proofs
+{
+    //! The record codec's contract (`crate::property`) on every input up to
+    //! the bounds below. The walk of a record is one step, the read of one
+    //! field at an offset, proved at every offset of every payload up to
+    //! `FIELD_BASE` bytes, its two length prefixes at every offset of every
+    //! payload up to [`RECORD_MAX_BYTES`]; the whole record, whose loops run
+    //! once a field, is proved on payloads up to `RECORD_BASE` bytes, and a
+    //! payload past [`RECORD_MAX_BYTES`] is refused before any loop. The
+    //! walk's loop over a longer payload's fields lies outside these
+    //! harnesses: it runs the proved step from the offset the step returns,
+    //! and the replay test and the fuzz target `ipc` run it whole.
+    //!
+    //! The writer, [`super::RecordWriter`], encodes the sender's own record
+    //! and parses nothing another process sent, so it lies outside the parser
+    //! rule these harnesses meet; the replay test and the fuzz target check it
+    //! and a record's round trip through it. No harness proves them: the
+    //! writer's buffer of [`RECORD_MAX_BYTES`], written at offsets the input
+    //! sets, puts a harness of a record of six bytes past the memory limit.
+
+    use super::{KEY_MAX_LEN, RECORD_MAX_BYTES};
+    use crate::property;
+
+    /// The longest payload the field harnesses read: a key's length byte, a
+    /// key one byte past [`KEY_MAX_LEN`], a value's two length bytes and two
+    /// bytes of value.
+    const FIELD_BASE: usize = 1 + KEY_MAX_LEN + 1 + 2 + 2;
+
+    /// The longest payload the whole-record harness reads: a message length
+    /// and two fields of a one-byte key and an empty value.
+    const RECORD_BASE: usize = 10;
+
+    /// Every byte string up to one past [`KEY_MAX_LEN`] is judged a key
+    /// exactly. The longest loop is the walk of the key's bytes, so an unwind
+    /// bound of `KEY_MAX_LEN + 2` covers it.
+    #[kani::proof]
+    #[kani::unwind(34)]
+    fn every_key_is_judged_exactly()
+    {
+        const _: () = assert!(KEY_MAX_LEN + 2 == 34);
+        let key: [u8; KEY_MAX_LEN + 1] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= key.len());
+        property::key_holds(&key[..len]);
+    }
+
+    /// A span of any start and length names its bytes of any payload of up
+    /// to 4 bytes, or none. No loop.
+    #[kani::proof]
+    fn every_span_names_its_bytes()
+    {
+        let payload: [u8; 4] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= payload.len());
+        property::span_holds(kani::any(), kani::any(), &payload[..len]);
+    }
+
+    /// A one- or two-byte length prefix at any offset of any payload of up to
+    /// [`RECORD_MAX_BYTES`] is read exactly. The longest loop is the padding
+    /// of a length's bytes to a word, so an unwind bound of 9 covers it.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn every_length_prefix_is_read_exactly()
+    {
+        let payload: [u8; RECORD_MAX_BYTES] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= payload.len());
+        let width: usize = kani::any();
+        kani::assume(width == 1 || width == 2);
+        property::prefixed_holds(&payload[..len], kani::any(), width);
+    }
+
+    /// Step of a record's walk: a field at any offset of any payload of up to
+    /// `FIELD_BASE` bytes is read exactly: a key of every length up to one
+    /// past [`KEY_MAX_LEN`], whole or cut, and a value whole or cut. A
+    /// field's read is its two length-prefixed reads, which the harness above
+    /// proves on every payload of up to [`RECORD_MAX_BYTES`] at every offset,
+    /// and the check of the key's bytes, which reads nothing else, so a
+    /// longer payload moves the same bounds. The longest loop is the walk of a
+    /// key's bytes, at most [`KEY_MAX_LEN`] before a longer key is refused on
+    /// its length, so an unwind bound of `KEY_MAX_LEN + 2` covers it.
+    #[kani::proof]
+    #[kani::unwind(34)]
+    fn every_field_is_read_exactly()
+    {
+        let payload: [u8; FIELD_BASE] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= payload.len());
+        property::field_holds(&payload[..len], kani::any());
+    }
+
+    /// Step of [`super::Fields`]: from any offset of any payload of up to
+    /// `FIELD_BASE` bytes, the walk yields the field there or ends; the bound
+    /// covers every field as for the read above. The longest loop is the walk
+    /// of a key's bytes, so an unwind bound of `KEY_MAX_LEN + 2` covers it.
+    #[kani::proof]
+    #[kani::unwind(34)]
+    fn every_field_walk_step_is_exact()
+    {
+        let payload: [u8; FIELD_BASE] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= payload.len());
+        property::fields_step_holds(&payload[..len], kani::any());
+    }
+
+    /// Base of a record's walk: every payload of up to `RECORD_BASE` bytes is
+    /// decoded whole. A field takes at least 4 bytes and the message length 2,
+    /// so the walks take at most 2 steps, and the longest loop is the walk of
+    /// a key of at most `RECORD_BASE - 3` bytes, so an unwind bound of
+    /// `RECORD_BASE - 1` covers every loop.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn every_short_record_is_decoded_whole()
+    {
+        const _: () = assert!(RECORD_BASE - 1 == 9);
+        let payload: [u8; RECORD_BASE] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= payload.len());
+        property::record_holds(&payload[..len]);
+    }
+
+    /// A payload one byte past [`RECORD_MAX_BYTES`], of any bytes, is refused
+    /// as too long, as every longer one is: on its length alone, before any
+    /// loop.
+    #[kani::proof]
+    #[kani::unwind(1)]
+    fn a_record_past_the_largest_is_refused()
+    {
+        let payload: [u8; RECORD_MAX_BYTES + 1] = kani::any();
+        property::record_holds(&payload);
     }
 }

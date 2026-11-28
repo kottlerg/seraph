@@ -945,3 +945,128 @@ mod tests
         assert!(Header::decode(&bytes).is_some());
     }
 }
+
+#[cfg(kani)]
+mod proofs
+{
+    //! The contract of the snapshot object's layout (`crate::property`) on
+    //! every input up to the bounds below. Each decoder reads one part at an
+    //! offset, the header at byte 0, a checkpoint section, a region or run
+    //! entry, a thread record, and each harness reads its part at every
+    //! offset of a buffer past the part's size, so the part is read whole,
+    //! cut, and past the buffer's end; the decoders read a part by its
+    //! offset and the buffer's length only, so a buffer of another length
+    //! moves the same bounds. A layout's walk over its
+    //! parts is the caller's (procmgr, a core writer, a restorer) and lies
+    //! outside these harnesses.
+
+    use super::{CHECKPOINT_BYTES, ENTRY_BYTES, HEADER_BYTES, THREAD_HEAD_BYTES};
+    use crate::property;
+
+    /// The longest buffer the entry harnesses read: the header, one entry
+    /// and one byte.
+    const ENTRY_BASE: usize = HEADER_BYTES + ENTRY_BYTES + 1;
+
+    /// The longest buffer the thread-record harnesses read: the head, a word
+    /// of register file and a word of extended state.
+    const THREAD_BASE: usize = THREAD_HEAD_BYTES + 16;
+
+    /// A layout's size and offsets of any entry count and tail are computed
+    /// exactly. No loop.
+    #[kani::proof]
+    fn every_layout_is_sized_exactly()
+    {
+        property::layout_holds(kani::any(), kani::any());
+    }
+
+    /// Every header of [`HEADER_BYTES`] is decoded exactly and re-encodes to
+    /// itself; the decoder reads no byte past them. The longest loop is the
+    /// comparison of the header's bytes, so an unwind bound of
+    /// `HEADER_BYTES + 2` covers it.
+    #[kani::proof]
+    #[kani::unwind(154)]
+    fn every_header_is_decoded_exactly()
+    {
+        const _: () = assert!(HEADER_BYTES + 2 == 154);
+        let bytes: [u8; HEADER_BYTES] = kani::any();
+        property::header_holds(&bytes);
+    }
+
+    /// Every buffer shorter than [`HEADER_BYTES`] is refused. The longest
+    /// loop is the comparison of a word's bytes, so an unwind bound of 9
+    /// covers it.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn every_short_header_is_refused()
+    {
+        let bytes: [u8; HEADER_BYTES - 1] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len < HEADER_BYTES);
+        property::header_holds(&bytes[..len]);
+    }
+
+    /// A checkpoint section at any offset of a buffer a word past
+    /// [`CHECKPOINT_BYTES`] is decoded exactly and re-encodes to itself: at
+    /// offsets 0 to 8 the section is all in the buffer, at a later one it is
+    /// cut. The longest loop is the comparison of the section's bytes, so an
+    /// unwind bound of `CHECKPOINT_BYTES + 2` covers it.
+    #[kani::proof]
+    #[kani::unwind(170)]
+    fn every_checkpoint_is_decoded_exactly()
+    {
+        const _: () = assert!(CHECKPOINT_BYTES + 2 == 170);
+        let bytes: [u8; CHECKPOINT_BYTES + 8] = kani::any();
+        property::checkpoint_holds(&bytes, kani::any());
+    }
+
+    /// A region entry of any index of a layout of one entry past the header
+    /// and one byte is decoded exactly and round-trips: entry 0 is all in it,
+    /// entry 1 is cut, later ones are past it. The longest loop is the
+    /// comparison of an entry's bytes, so an unwind bound of
+    /// `ENTRY_BYTES + 2` covers it.
+    #[kani::proof]
+    #[kani::unwind(34)]
+    fn every_region_entry_is_decoded_exactly()
+    {
+        const _: () = assert!(ENTRY_BYTES + 2 == 34);
+        let bytes: [u8; ENTRY_BASE] = kani::any();
+        property::region_holds::<ENTRY_BASE>(&bytes, kani::any());
+    }
+
+    /// A run entry of any index, after any count of regions, of a layout of
+    /// one entry past the header and one byte is decoded exactly and
+    /// round-trips, as a region entry is above. Unwind bound as for a region
+    /// entry.
+    #[kani::proof]
+    #[kani::unwind(34)]
+    fn every_run_entry_is_decoded_exactly()
+    {
+        let bytes: [u8; ENTRY_BASE] = kani::any();
+        property::run_holds::<ENTRY_BASE>(&bytes, kani::any(), kani::any());
+    }
+
+    /// A thread record at any offset of a buffer of `THREAD_BASE` bytes is
+    /// decoded exactly: every register file and extended state that fits,
+    /// and each that overruns, at every offset. The longest loop is the
+    /// padding of a word's bytes, so an unwind bound of 9 covers it.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn every_thread_record_is_decoded_exactly()
+    {
+        let bytes: [u8; THREAD_BASE] = kani::any();
+        property::thread_holds(&bytes, kani::any());
+    }
+
+    /// A thread record decoded at any offset of a buffer of `THREAD_BASE`
+    /// bytes re-encodes to its bytes, its padding zeroed. The longest loop is
+    /// the fill, the copy or the comparison of the buffer's bytes, so an
+    /// unwind bound of `THREAD_BASE + 2` covers it.
+    #[kani::proof]
+    #[kani::unwind(50)]
+    fn every_thread_record_round_trips()
+    {
+        const _: () = assert!(THREAD_BASE + 2 == 50);
+        let bytes: [u8; THREAD_BASE] = kani::any();
+        property::thread_round_trip_holds::<THREAD_BASE>(&bytes, kani::any());
+    }
+}

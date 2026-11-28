@@ -299,6 +299,7 @@ dependencies = [
  "fuzz-engine",
  "hwrng-protocol",
  "init-protocol",
+ "ipc",
  "namespace-protocol",
  "objsig",
  "storage-statement",

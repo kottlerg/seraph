@@ -741,6 +741,29 @@ impl<'a> HistoryEntries<'a>
     }
 }
 
+#[cfg(any(test, kani, fuzzing))]
+impl<'a> HistoryEntries<'a>
+{
+    /// The walk of `reply`'s entries from word `offset` with `left` entries
+    /// left: any state the walk can stand in, for the step checks of
+    /// `crate::property`.
+    pub(crate) fn at(reply: &'a IpcMessage, offset: usize, left: usize) -> Self
+    {
+        Self {
+            words: reply.words(),
+            bytes: reply.data_bytes(),
+            offset,
+            left,
+        }
+    }
+
+    /// The word the next entry is read at, and the entries left.
+    pub(crate) fn state(&self) -> (usize, usize)
+    {
+        (self.offset, self.left)
+    }
+}
+
 impl<'a> Iterator for HistoryEntries<'a>
 {
     type Item = HistoryEntryView<'a>;
@@ -1164,5 +1187,165 @@ mod tests
         let reply = page.reply(false);
         let read: Vec<_> = HistoryEntries::new(&reply).collect();
         assert_eq!(read, entries);
+    }
+}
+
+#[cfg(kani)]
+mod proofs
+{
+    //! The contract of logd's query requests and replies (`crate::property`)
+    //! on every message up to the bounds below. A request decoder reads only
+    //! a request's first `REQUEST_WORDS` data words and its capabilities, and
+    //! reads a word past the message's count as 0, so its harness over every
+    //! count up to `REQUEST_WORDS` covers every request. A slot entry is read
+    //! at every index of a message of every count up to two entries and a
+    //! word. The walk of a history reply is
+    //! one step, proved from every offset of a whole message with any count
+    //! left; the whole walk is proved on replies of up to `HISTORY_BASE`
+    //! words. The walk's loop over a longer reply lies outside these
+    //! harnesses: it runs the proved step from the state the step leaves, and
+    //! the replay test and the fuzz target `ipc` run it whole, as they run the
+    //! round trip of a reply's entries through a `HistoryPage`. A slot entry's
+    //! round trip through a `SlotPage` is proved on every entry's fields.
+
+    use syscall_abi::{MSG_CAP_SLOTS_MAX, MSG_DATA_WORDS_MAX};
+
+    use super::{SLOT_ENTRY_WORDS, SLOT_NAME_MAX, SlotFields};
+    use crate::IpcMessage;
+    use crate::property;
+
+    /// The data words a request decoder reads: `QUERY_HISTORY`'s six.
+    const REQUEST_WORDS: usize = 6;
+
+    /// The longest reply the whole-walk harness reads: one entry's header
+    /// and two words of its bytes.
+    const HISTORY_BASE: usize = 6;
+
+    /// The longest reply the slot-entry harness reads: two entries and a
+    /// word of a third.
+    const SLOT_BASE: usize = 2 * SLOT_ENTRY_WORDS + 1;
+
+    /// A message of any label, up to `N` data words of any value and up to
+    /// [`MSG_CAP_SLOTS_MAX`] capabilities.
+    fn any_message<const N: usize>() -> IpcMessage
+    {
+        let data: [u64; N] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= N);
+        let caps: [u64; MSG_CAP_SLOTS_MAX] = kani::any();
+        let count: usize = kani::any();
+        kani::assume(count <= MSG_CAP_SLOTS_MAX);
+        property::message(kani::any(), &caps[..count], &data[..len])
+    }
+
+    /// A reply label of any value reads its status, count and more bit, and
+    /// one built of any of them carries them. No loop.
+    #[kani::proof]
+    fn every_reply_label_reads_its_fields()
+    {
+        property::reply_label_holds(kani::any(), kani::any(), kani::any());
+    }
+
+    /// Every `QUERY_SLOTS` request is read exactly and round-trips. The
+    /// longest loop is the builder's walk of the capabilities, so an unwind
+    /// bound of `MSG_CAP_SLOTS_MAX + 2` covers it.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn every_slots_request_is_read_exactly()
+    {
+        property::slots_request_holds(&any_message::<REQUEST_WORDS>());
+    }
+
+    /// Every `QUERY_HISTORY` request is read exactly and round-trips. Unwind
+    /// bound as for the slots request.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn every_history_request_is_read_exactly()
+    {
+        property::history_request_holds(&any_message::<REQUEST_WORDS>());
+    }
+
+    /// Every `QUERY_SUBSCRIBE` request is read exactly and round-trips.
+    /// Unwind bound as for the slots request.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn every_subscribe_request_is_read_exactly()
+    {
+        property::subscribe_request_holds(&any_message::<REQUEST_WORDS>());
+    }
+
+    /// Every `QUERY_SUBSCRIBE` reply is read exactly and round-trips; it
+    /// reads its first four data words. Unwind bound as for the slots
+    /// request.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn every_subscribe_reply_is_read_exactly()
+    {
+        property::subscribed_holds(&any_message::<REQUEST_WORDS>());
+    }
+
+    /// Every entry index of every `QUERY_SLOTS` reply of up to `SLOT_BASE`
+    /// words is read exactly: entries 0 and 1 are all in a reply of that
+    /// length, entry 2 is cut, later ones are past it, and a shorter reply
+    /// cuts them at every word. The decoder reads an entry by its index, the
+    /// label's count and the reply's word count only, so a longer reply moves
+    /// the same bounds. The longest loop is the walk of a name's six words or
+    /// of a word's 8 bytes, so an unwind bound of 10 covers it.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn every_slot_entry_is_read_exactly()
+    {
+        property::slot_entry_holds(&any_message::<SLOT_BASE>(), kani::any());
+    }
+
+    /// Every slot entry's fields, with a name of any length up to one byte
+    /// past [`SLOT_NAME_MAX`], are pushed to a page and read back as pushed,
+    /// the name cut to [`SLOT_NAME_MAX`] bytes; every entry a reply can hold
+    /// is among them. An entry's place in a reply is checked by the harness
+    /// above. The longest loop is the walk of a name's seven words or of a
+    /// word's 8 bytes, so an unwind bound of 10 covers it.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn every_slot_entry_round_trips()
+    {
+        let name: [u8; SLOT_NAME_MAX + 1] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= name.len());
+        property::slot_push_holds(&SlotFields {
+            badge: kani::any(),
+            state: kani::any(),
+            exit_reason: kani::any(),
+            serial: kani::any(),
+            generation: kani::any(),
+            name: &name[..len],
+        });
+    }
+
+    /// Step of a history reply's walk: from any word offset of any reply of
+    /// up to [`MSG_DATA_WORDS_MAX`] words, with any count left, the walk
+    /// yields the entry there or ends. The longest loop is the builder's walk
+    /// of the capabilities, so an unwind bound of `MSG_CAP_SLOTS_MAX + 2`
+    /// covers it.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn every_history_walk_step_is_exact()
+    {
+        property::history_step_holds(
+            &any_message::<MSG_DATA_WORDS_MAX>(),
+            kani::any(),
+            kani::any(),
+        );
+    }
+
+    /// Base of a history reply's walk: every reply of up to `HISTORY_BASE`
+    /// words is walked whole. An entry takes at least its four header words,
+    /// so the walk takes at most 2 steps, and the longest loop is the
+    /// builder's walk of the capabilities, so an unwind bound of
+    /// `MSG_CAP_SLOTS_MAX + 2` covers every loop.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn every_short_history_reply_is_walked_whole()
+    {
+        property::history_holds(&any_message::<HISTORY_BASE>());
     }
 }

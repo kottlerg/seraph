@@ -14,9 +14,10 @@
 //! [`CHILD_PAGES`] pages and parks. With the swap phase's hog holding memmgr's
 //! pressure level at `LOW`, the clock evicts both children's idle chunks,
 //! visiting the heavier node a quarter as often and taking each cold chunk a
-//! sweep finds. Once the lighter node has lost half a region, the heavier one
-//! has lost at most the pages the weights allow it, a quarter of the lighter
-//! node's (the lost pages times the weight no greater for it), and keeps more
+//! sweep finds, so the heavier node's chunks must stay idle about four times
+//! as long before the clock takes them. Once the lighter node has lost half a
+//! region, the heavier one has lost at most a quarter as many pages (its lost
+//! pages times its weight no more than the lighter node's) and keeps more
 //! resident (`NODE_QUERY_USAGE` `data[5]`). The children are destroyed, the sub-nodes
 //! released, every process made resident again, and the all-RAM-accounted
 //! identity checked with the phase's pages all back.
@@ -112,10 +113,11 @@ fn node_reclaim_phase(caps: &Caps)
     hog.release_all();
     let light_lost = light_start.saturating_sub(light_end);
     let heavy_lost = heavy_start.saturating_sub(heavy_end);
-    // The clock reclaims from a node in proportion to its pages above the
-    // floor over its weight (services/memmgr/docs/memory-pool.md § Floors and
-    // weights): with no floors and equal regions, the heavier node loses at
-    // most HEAVY_WEIGHT / LIGHT_WEIGHT times fewer pages.
+    // A node's weight sets how long its chunks stay idle before the clock
+    // takes them (services/memmgr/docs/memory-pool.md § Floors and weights):
+    // with no floors and equal regions, by the time the lighter node has lost
+    // half its region the heavier one has lost at most LIGHT_WEIGHT /
+    // HEAVY_WEIGHT as many pages.
     assert!(
         heavy_lost.saturating_mul(u64::from(HEAVY_WEIGHT))
             <= light_lost.saturating_mul(u64::from(LIGHT_WEIGHT))

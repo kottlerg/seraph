@@ -732,7 +732,10 @@ fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &m
             // Badge from ipc_recv identifies which process to destroy, with
             // every process below it. Each exit is recorded like a reaped
             // death's, so a `QUERY_PROCESS` racing a death drain the destroy
-            // overtook still answers `EXITED`.
+            // overtook still answers `EXITED`. The destroy returns once
+            // every teardown tail begun before its wait has ended, the
+            // reaper's of this process and of its subtree among them, so the
+            // reply follows memmgr's reclaim whatever the destroy found.
             let _ = process::destroy_process(badge, ctx.memmgr_ep, ipc_buf, &ctx.tables);
             reply_empty(ipc_buf, procmgr_errors::SUCCESS);
             // A destroyed process may have been the crash service or an
@@ -1698,7 +1701,7 @@ fn handle_query_live_processes(req: &IpcMessage, table: &process::ProcessTable, 
 fn resolve_query_state(badge: u64, state: &mut process::TableState) -> (u64, u64)
 {
     use ipc::procmgr_process_state;
-    let process::TableState { table, recent } = state;
+    let process::TableState { table, recent, .. } = state;
     if let Some(entry) = table.query_by_badge(badge)
     {
         let main_thread =

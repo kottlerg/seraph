@@ -11,7 +11,8 @@
 //! `DESTROY_CHILD` replies once every tail begun before its wait has run,
 //! which, after its own drain of the subtree's marked entries, covers each
 //! process of its subtree, whichever thread took the entry
-//! (services/procmgr/docs/ipc-interface.md § Label 8). [`Teardowns`] is the record that wait reads.
+//! (services/procmgr/docs/ipc-interface.md § Label 8). [`Teardowns`] is the
+//! record that wait reads.
 //!
 //! The record holds two counts and no list, so a teardown's start allocates
 //! nothing. Each tail is counted in the epoch it began in. Only the two latest

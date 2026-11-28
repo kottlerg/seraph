@@ -175,11 +175,12 @@ impl Tables
     /// Wait until every teardown tail begun before this call has ended
     /// ([`Teardowns::ended_before`]), with the table lock released while it
     /// waits. A tail begun during the wait is waited for only when it began
-    /// before the wait could advance the epoch. Each such tail is one `PROCESS_DIED` call to memmgr, which
-    /// calls no procmgr label, and syscalls that wait on no process, and a
-    /// tail begun after the wait's start does not prolong it, so the wait
-    /// ends. Called with no lock held, by a thread that runs no tail of its
-    /// own meanwhile.
+    /// before the wait's first advance of the epoch. Each such tail is one
+    /// `PROCESS_DIED` call to memmgr, which calls no procmgr label, and
+    /// syscalls that wait on no process, and a tail begun after the wait's
+    /// first advance of the epoch does not prolong it, so the wait ends.
+    /// Called with no lock held, by a thread that runs no tail of its own
+    /// meanwhile.
     fn await_teardowns(&self)
     {
         let mut state = self.lock();

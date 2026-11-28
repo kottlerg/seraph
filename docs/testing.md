@@ -849,10 +849,13 @@ service. CI's `usertest` cell packs a configuration setting vfsd to debug
 (`services/init/log-levels-vfsd-debug.conf`, `vfsd = debug`) with its staging, sets logd's serial
 sink to debug in logd's recipe, whose default of info would hide the debug lines logd writes
 ([services/logd/docs/sinks.md](../services/logd/docs/sinks.md) § Settings), and its own boot
-requires vfsd's and fatfs's debug lines and fails on devmgr's or procmgr's. Locally, after the
-usertest staging of [Gating](#gating):
+requires vfsd's and fatfs's debug lines and fails on devmgr's or procmgr's. The line is appended
+to the source copy of logd's recipe: the sysroot's ends in its signature trailer, after which an
+appended line is signed as body and svcmgr refuses the recipe. Locally, after the usertest staging
+of [Gating](#gating):
 
 ```sh
+cp rootfs/config/svcmgr/services/logd.svc sysroot/config/svcmgr/services/
 echo 'env = LOGD_SINK_SERIAL=level=debug' >> sysroot/config/svcmgr/services/logd.svc
 cargo xtask mkdisk --arch <arch> --repack-only \
     --log-levels services/init/log-levels-vfsd-debug.conf

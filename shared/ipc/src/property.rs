@@ -1694,7 +1694,11 @@ mod tests
 
     use std::vec::Vec;
 
-    use super::ipc_holds;
+    use std::string::String;
+
+    use super::{MAX_INPUT, META_WORDS, MSG_CAP_SLOTS_MAX, WORD, byte, ipc_holds, message, padded};
+    use crate::IpcMessage;
+    use crate::log_query::{HistoryRequest, decode_slots_request, decode_subscribe_request};
     use crate::log_record::Record;
     use crate::procmgr_snapshot::Header;
 
@@ -1746,5 +1750,94 @@ mod tests
                 .any(|i| Record::decode(i).is_ok_and(|r| r.fields().count() > 0))
         );
         assert!(inputs.iter().any(|i| Header::decode(i).is_some()));
+    }
+
+    /// The seeds of the fuzz target `ipc`, each with its file name.
+    fn named_seeds() -> Vec<(String, Vec<u8>)>
+    {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/ipc/seeds");
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                (name, std::fs::read(&path).unwrap())
+            })
+            .collect()
+    }
+
+    /// The message the fuzz target reads `input` as ([`ipc_holds`]): its
+    /// label, the capabilities its shape word counts, and its data words.
+    fn input_message(input: &[u8]) -> IpcMessage
+    {
+        let input = input.get(..MAX_INPUT).unwrap_or(input);
+        let words: Vec<u64> = input
+            .chunks(WORD)
+            .map(|chunk| u64::from_le_bytes(padded(chunk)))
+            .collect();
+        let shape = words.get(1).copied().unwrap_or(0);
+        let cap_count = usize::from(byte(shape, 0)) % (MSG_CAP_SLOTS_MAX + 1);
+        let caps = words.get(2..).unwrap_or_default();
+        let caps = caps.get(..cap_count).unwrap_or(caps);
+        let data = words.get(META_WORDS..).unwrap_or_default();
+        message(words.first().copied().unwrap_or(0), caps, data)
+    }
+
+    /// The prefixes of the file names of the seeds written for logd's query
+    /// requests, each of which carries `LOG_LABELS_VERSION` in `data[0]`, in
+    /// the order [`request_decoded`] reads them.
+    const REQUEST_PREFIXES: [&str; 3] = ["slots-request", "history-request", "subscribe-request"];
+
+    /// The outcome of the decoder of the request a seed named `name` was
+    /// written for, or `None` for a seed of no logd query request.
+    fn request_decoded(name: &str, msg: &IpcMessage) -> Option<Result<(), u64>>
+    {
+        let [slots, history, subscribe] = REQUEST_PREFIXES;
+        if name.starts_with(slots)
+        {
+            Some(decode_slots_request(msg).map(drop))
+        }
+        else if name.starts_with(history)
+        {
+            Some(HistoryRequest::decode(msg).map(drop))
+        }
+        else if name.starts_with(subscribe)
+        {
+            Some(decode_subscribe_request(msg).map(drop))
+        }
+        else
+        {
+            None
+        }
+    }
+
+    // Defect caught: a bump of `LOG_LABELS_VERSION` that left a request seed
+    // on the old version, so the search started from the version refusal
+    // and never from the request paths the seed was written for.
+    #[test]
+    fn every_log_query_request_seed_is_decoded()
+    {
+        let mut decoded = [0usize; REQUEST_PREFIXES.len()];
+        for (name, bytes) in named_seeds()
+        {
+            let msg = input_message(&bytes);
+            if let Some(outcome) = request_decoded(&name, &msg)
+            {
+                assert_eq!(
+                    outcome,
+                    Ok(()),
+                    "seed {name} is refused by its request's decoder"
+                );
+                for (count, prefix) in decoded.iter_mut().zip(REQUEST_PREFIXES)
+                {
+                    *count += usize::from(name.starts_with(prefix));
+                }
+            }
+        }
+        let [slots, history, _] = decoded;
+        assert!(
+            slots > 0 && history > 0,
+            "no seed of a slots or a history request: {decoded:?}"
+        );
     }
 }

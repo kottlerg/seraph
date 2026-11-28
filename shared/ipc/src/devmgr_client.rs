@@ -548,6 +548,30 @@ fn class_call_location(reply: &IpcMessage) -> Result<devmgr_labels::PciLocation,
         .ok_or(ClassCallError::Refused(devmgr_errors::INVALID_REQUEST))
 }
 
+#[cfg(kani)]
+mod proofs
+{
+    //! The contract of a `MINT_CLASS_SEND` request's class name
+    //! (`crate::property`) on every request of up to 6 data words and every
+    //! name position in them and one past, which covers a name of up to
+    //! `MAX_CLASS_NAME_BYTES` that fits the words, one cut by them, and one
+    //! past the limit.
+
+    use crate::property;
+
+    /// Every class name of every request up to the bounds above is read
+    /// exactly. The longest loop is the builder's walk of the capabilities, so
+    /// an unwind bound of `MSG_CAP_SLOTS_MAX + 2` covers it.
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn every_class_name_is_read_exactly()
+    {
+        let at: usize = kani::any();
+        kani::assume(at <= 6);
+        property::class_name_holds(&property::any_message::<6>(), at);
+    }
+}
+
 #[cfg(test)]
 mod tests
 {

@@ -198,9 +198,9 @@ service executes as built, since procmgr verified it.
   and destination, a request's name block (`name_block`) and procmgr's create and `READ_VERIFIED`
   names, logd's sink control and flush requests and a client's decode of their replies, memmgr's
   grant reply and label classes, a stream label, vfsd's boot device record, a stop source's
-  candidates, procmgr's process and child list entries, a PCI function word, an input event word and
-  the reason a `QUERY_PROCESS` answer gives; CI's gating `fuzz` job runs it as it runs
-  `hwrng-protocol`.
+  candidates, procmgr's process and child list entries, a PCI function word, a `MINT_CLASS_SEND`
+  request's class name, an input event word and the reason a `QUERY_PROCESS` answer gives; CI's
+  gating `fuzz` job runs it as it runs `hwrng-protocol`.
 - The `proofs` modules of `shared/ipc` prove the same decoders: a record and a history reply by
   their steps (each field at any offset of a payload past its longest key, and its length prefixes
   and each entry at any offset of any payload or reply) and whole to a short bound, each request,

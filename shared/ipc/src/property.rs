@@ -31,7 +31,8 @@
 //! ([`is_node_label`], [`is_charge_only_label`], [`is_object_label`]), and
 //! its client its grant reply ([`memmgr_grant_layout`]); vfsd reads its boot
 //! device record ([`BootDevice::from_words`]), devmgr a PCI function word
-//! ([`PciLocation::from_word`]), an input client an event word
+//! ([`PciLocation::from_word`]) and a `MINT_CLASS_SEND` request's class name
+//! ([`class_name_of`]), an input client an event word
 //! ([`unpack_event`]), and a process handle's holder procmgr's answer to
 //! `QUERY_PROCESS` ([`process_reason`]). Each check states the contract from the module's
 //! documentation and the protocol document it names, by its own reading of the
@@ -39,13 +40,14 @@
 //! walk runs the walk's step, which a check of its own holds to its contract,
 //! and that a round trip runs the encoder of the same format.
 //!
-//! The decoders inside this crate's syscall wrappers (`bootstrap`,
-//! `devmgr_client`, `devmgr_dma_client`, `procmgr_debug_client`) are not yet
-//! in this property.
+//! The decoders inside this crate's syscall wrappers (`bootstrap`, and the
+//! reply checks of `devmgr_client`, `devmgr_dma_client` and
+//! `procmgr_debug_client`) are not yet in this property.
 
 use syscall_abi::{MSG_CAP_SLOTS_MAX, MSG_DATA_WORDS_MAX, PAGE_SIZE};
 
-use crate::devmgr_labels::PciLocation;
+use crate::devmgr_client::class_name_of;
+use crate::devmgr_labels::{MAX_CLASS_NAME_BYTES, PciLocation};
 use crate::keysym::{pack_event, unpack_event};
 use crate::log_control::{
     SETTINGS_TEXT_MAX, SINK_NAME_MAX, SetRequest, SinkView, decode_list_reply, decode_list_request,
@@ -234,13 +236,16 @@ fn messages_hold(words: &[u64], shape: u64)
         at(META_WORDS + 2),
     );
 
-    // A request's name block, and procmgr's create and READ_VERIFIED names.
+    // A request's name block, procmgr's create and READ_VERIFIED names, and
+    // devmgr's MINT_CLASS_SEND class name.
     name_block_holds(
         &msg,
         usize::from(byte(shape, 6)),
         usize::from(byte(shape, 7)) * 2,
     );
     procmgr_names_hold(&msg);
+    class_name_holds(&msg, 2);
+    class_name_holds(&msg, usize::from(byte(shape, 6)));
 
     // logd's sink control and flush labels.
     list_request_holds(&msg);
@@ -1793,26 +1798,31 @@ pub(crate) fn dest_spans_holds(offset: u64, pages: &[u64], from: u64, count: u64
 
 // ── lib: the name block of a request ────────────────────────────────────────
 
-/// [`name_block`] reads the name of the block at word `at` of `req`: the
-/// length in word `at`, which must be delivered, from 1 to `max`, and as
-/// many bytes from word `at + 1`, which the delivered words must cover; and
-/// else `None`.
+/// The name of the block at word `at` of `req`: the length in word `at`,
+/// which must be delivered, from 1 to `max`, and as many bytes from word
+/// `at + 1`, which the delivered words must cover; and else `None`.
+fn block_at(req: &IpcMessage, at: usize, max: usize) -> Option<&[u8]>
+{
+    if at >= req.words().len()
+    {
+        return None;
+    }
+    let start = at.saturating_add(1).saturating_mul(WORD);
+    usize::try_from(word_of(req, at))
+        .ok()
+        .filter(|&len| len != 0 && len <= max)
+        .and_then(|len| {
+            req.data_bytes()
+                .get(start..)
+                .and_then(|rest| rest.get(..len))
+        })
+}
+
+/// [`name_block`] reads the name of the block at word `at` of `req` as
+/// [`block_at`] states it.
 pub(crate) fn name_block_holds(req: &IpcMessage, at: usize, max: usize)
 {
-    let bytes = req.data_bytes();
-    let expected = if at < req.words().len()
-    {
-        let len = word_of(req, at);
-        let start = at.saturating_add(1).saturating_mul(WORD);
-        usize::try_from(len)
-            .ok()
-            .filter(|&len| len != 0 && len <= max)
-            .and_then(|len| bytes.get(start..).and_then(|rest| rest.get(..len)))
-    }
-    else
-    {
-        None
-    };
+    let expected = block_at(req, at, max);
     let got = name_block(req, at, max);
     assert_eq!(
         got.map(<[u8]>::len),
@@ -1824,6 +1834,29 @@ pub(crate) fn name_block_holds(req: &IpcMessage, at: usize, max: usize)
         assert!(
             core::ptr::eq(got, expected),
             "a name block's bytes were misplaced"
+        );
+    }
+}
+
+// ── devmgr_client: a MINT_CLASS_SEND request's class name ─────────────────
+
+/// [`class_name_of`] reads the class name at word `at` of `req` as a
+/// name block of at most [`MAX_CLASS_NAME_BYTES`] bytes ([`block_at`]):
+/// devmgr reads it at word 2 of every `MINT_CLASS_SEND` request.
+pub(crate) fn class_name_holds(req: &IpcMessage, at: usize)
+{
+    let expected = block_at(req, at, MAX_CLASS_NAME_BYTES);
+    let got = class_name_of(req, at);
+    assert_eq!(
+        got.map(<[u8]>::len),
+        expected.map(<[u8]>::len),
+        "a class name's length was misread"
+    );
+    if let (Some(got), Some(expected)) = (got, expected)
+    {
+        assert!(
+            core::ptr::eq(got, expected),
+            "a class name's bytes were misplaced"
         );
     }
 }
@@ -2665,6 +2698,8 @@ mod tests
 
     use super::{MAX_WORDS, META_WORDS, WORD, byte, ipc_holds, message, padded, word_of};
     use crate::IpcMessage;
+    use crate::devmgr_client::class_name_of;
+    use crate::devmgr_labels::MINT_CLASS_SEND;
     use crate::log_control::{SetRequest, decode_list_reply};
     use crate::log_flush::{self as flush, FlushAnswer};
     use crate::log_query::{HistoryRequest, decode_slots_request};
@@ -2773,6 +2808,9 @@ mod tests
             && m.label & CREATE_MEMORY_MAX != 0
             && create_name(m).is_some()));
         assert!(reaches(&|m, _| read_verified_name(m).is_some()));
+        assert!(reaches(
+            &|m, _| m.label == MINT_CLASS_SEND && class_name_of(m, 2).is_some()
+        ));
         assert!(reaches(&|m, _| memmgr_grant_layout(m).is_some()));
         assert!(reaches(&|_, d| BootDevice::from_words(d)
             .is_some_and(|b| b.esp.is_some() && b.location.is_some())));

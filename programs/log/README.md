@@ -72,16 +72,18 @@ first and stops once it holds the count; without `-n` the walk is oldest first.
 ## Follow
 
 `-f` subscribes before it reads the history
-([services/logd/docs/ipc-interface.md](../../services/logd/docs/ipc-interface.md)
-§ Subscriptions): it makes a Notification, moves logd a copy with the notify right
-(`LOG_SUBSCRIBE`), and binds a sole-reference observer on the token the reply carries, posting to
-an event queue of its own; a wait set holds the two. It writes the history before the reply's next
-`seq`, then on each signal reads oldest first from its cursor with the instance epoch. When the
-token falls to its own reference, or a read is refused `QUERY_STALE`, logd has ended or restarted:
-`log` subscribes again, and for a new instance writes `log: logd restarted` on stderr and goes on
-from that instance's oldest entry with its slots read afresh. Idle, it makes no call. A follow takes
-one of logd's `SUBSCRIBERS_MAX` subscriptions ([docs/limits.md](../../docs/limits.md)); a full pool
-is reported as `log: logd has no free subscription`.
+([services/logd/docs/ipc-interface.md](../../services/logd/docs/ipc-interface.md) § Subscriptions):
+it makes a Notification, moves logd a copy with the notify right (`LOG_SUBSCRIBE`), and binds a
+sole-reference observer on the token the reply carries, posting to an event queue of its own; a wait
+set holds the two. It writes the history before the reply's next `seq`, then on each signal reads
+oldest first from its cursor with the instance epoch. When the token falls to its own reference, a
+read is refused `QUERY_STALE`, or a call is interrupted, which logd's death mid-call does, logd has
+ended or restarted, at whatever point of the follow: `log` subscribes again, and for a new instance
+writes `log: logd restarted` on stderr and goes on from that instance's oldest entry with its slots
+read afresh; for the same instance it goes on after the last line it wrote. It reads the slots once
+subscribed, so they are the subscribed instance's. Idle, it makes no call. A follow takes one of
+logd's `SUBSCRIBERS_MAX` subscriptions ([docs/limits.md](../../docs/limits.md)); a full pool is
+reported as `log: logd has no free subscription`.
 
 ---
 

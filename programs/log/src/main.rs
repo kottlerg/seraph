@@ -136,40 +136,23 @@ fn run_show(
 ) -> Result<(), Error>
 {
     let filter = Filter::of(show);
+    if show.follow == Follow::Yes
+    {
+        return follow(show, &filter, call);
+    }
     let mut slots = Slots::read(call)?;
     if let Some(sender) = show.sender.as_ref().filter(|s| !slots.any(s))
-        && show.follow == Follow::No
     {
         eprintln!("log: no sender matches {sender}");
     }
-    if show.follow == Follow::Yes
-    {
-        return follow(show, &filter, &mut slots, call);
-    }
-    history(show, None, 0, &filter, &mut slots, call)
-}
-
-/// Write the history `show` asks for: its last `-n` entries, or every
-/// entry, before the `seq` `until` when it is given, on the instance
-/// `epoch` (0: no check).
-fn history(
-    show: &Show,
-    until: Option<u64>,
-    epoch: u64,
-    filter: &Filter,
-    slots: &mut Slots,
-    call: &mut dyn FnMut(&IpcMessage) -> Result<IpcMessage, i64>,
-) -> Result<(), Error>
-{
     match show.count
     {
         Some(count) =>
         {
-            let lines = last(count, until, filter, slots, call)?;
-            emit(&lines.concat());
+            emit(&last(count, None, &filter, &mut slots, call)?.concat());
             Ok(())
         }
-        None => read_up(0, epoch, until, filter, slots, call, &mut emit).map(|_| ()),
+        None => read_up(&mut 0, 0, None, &filter, &mut slots, call, &mut emit),
     }
 }
 
@@ -243,10 +226,10 @@ impl Follower
         Ok(sub)
     }
 
-    /// Wait for the next wake: `WAKE_SIGNAL` once logd has retained entries,
-    /// `WAKE_END` once the current subscription's token has fallen to this
+    /// Wait for the next wake: `true` once logd has retained entries,
+    /// `false` once the current subscription's token has fallen to this
     /// reference.
-    fn wait(&self) -> Result<u64, Error>
+    fn wait(&self) -> Result<bool, Error>
     {
         loop
         {
@@ -257,13 +240,13 @@ impl Follower
                     // Clear the signal before the read, so an entry retained
                     // during the read wakes the next wait.
                     let _ = syscall::notification_try_wait(self.signal);
-                    return Ok(WAKE_SIGNAL);
+                    return Ok(true);
                 }
                 Ok(WAKE_END) =>
                 {
                     if self.current_ended()
                     {
-                        return Ok(WAKE_END);
+                        return Ok(false);
                     }
                 }
                 Ok(_) => (),
@@ -287,46 +270,110 @@ impl Follower
     }
 }
 
+/// The logd instance a follow reads: its epoch, its slot table, and the
+/// `seq` to read from.
+struct Reading
+{
+    epoch: u64,
+    slots: Option<Slots>,
+    cursor: u64,
+}
+
+/// Whether `e` says the logd a call reached has ended: a read refused as
+/// another instance's, or a call its server's death woke
+/// (core/kernel/docs/ipc-internals.md). A stop of this process wakes a call
+/// the same way, which subscribing again also handles.
+fn logd_ended(e: Error) -> bool
+{
+    e == Error::Refused(QUERY_STALE) || e == Error::Call(SyscallError::Interrupted as i64)
+}
+
 /// Follow the history: subscribe, write the history before the reply's
-/// next `seq`, then each entry logd retains, until killed. A gone logd, its
-/// token's post or a `QUERY_STALE` read, is subscribed to again; a new
-/// instance is followed from its oldest entry with its own slots
-/// (services/logd/docs/sinks.md § External sinks).
+/// next `seq`, then each entry logd retains, until killed. A logd that ends,
+/// said by its token's post, a `QUERY_STALE` read or an interrupted call at
+/// any point, is subscribed to again; a new instance is followed from its
+/// oldest entry with its own slots (services/logd/docs/sinks.md § External
+/// sinks).
 fn follow(
     show: &Show,
     filter: &Filter,
-    slots: &mut Slots,
     call: &mut dyn FnMut(&IpcMessage) -> Result<IpcMessage, i64>,
 ) -> Result<(), Error>
 {
     let mut follower = Follower::new().ok_or(Error::Call(SyscallError::OutOfMemory as i64))?;
-    let mut sub = follower.subscribe(call)?;
-    history(show, Some(sub.next), sub.epoch, filter, slots, call)?;
-    let mut cursor = sub.next;
+    let mut reading = None;
     loop
     {
-        let wake = follower.wait()?;
-        if wake == WAKE_SIGNAL
+        match follow_one(&mut follower, &mut reading, show, filter, call)
         {
-            match read_up(cursor, sub.epoch, None, filter, slots, call, &mut emit)
+            Ok(()) => (),
+            Err(e) if logd_ended(e) => (),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// One subscription of a follow: subscribe, write what `reading` has not
+/// yet shown, then read on each signal; `Ok` once the subscription's token
+/// falls. `reading` is `None` until the first history is written, and
+/// keeps the place a failed read reached.
+fn follow_one(
+    follower: &mut Follower,
+    reading: &mut Option<Reading>,
+    show: &Show,
+    filter: &Filter,
+    call: &mut dyn FnMut(&IpcMessage) -> Result<IpcMessage, i64>,
+) -> Result<(), Error>
+{
+    let sub = follower.subscribe(call)?;
+    if reading.as_ref().is_some_and(|r| r.epoch != sub.epoch)
+    {
+        eprintln!("log: logd restarted");
+        *reading = Some(Reading {
+            epoch: sub.epoch,
+            slots: None,
+            cursor: sub.oldest,
+        });
+    }
+    let r = if let Some(r) = reading
+    {
+        r
+    }
+    else
+    {
+        // The slots are read once subscribed, so they are the
+        // subscribed instance's.
+        let mut slots = Slots::read(call)?;
+        let mut cursor = 0;
+        if let Some(count) = show.count
+        {
+            let lines = last(count, Some(sub.next), filter, &mut slots, call)?;
+            // A newest-first walk carries no epoch: a logd that ended
+            // during it may have answered as another instance.
+            if follower.current_ended()
             {
-                Ok(next) =>
-                {
-                    cursor = next;
-                    continue;
-                }
-                Err(Error::Refused(QUERY_STALE)) => (),
-                Err(e) => return Err(e),
+                return Ok(());
             }
+            emit(&lines.concat());
+            cursor = sub.next;
         }
-        let again = follower.subscribe(call)?;
-        if again.epoch != sub.epoch
+        reading.insert(Reading {
+            epoch: sub.epoch,
+            slots: Some(slots),
+            cursor,
+        })
+    };
+    let slots = match &mut r.slots
+    {
+        Some(slots) => slots,
+        None => r.slots.insert(Slots::read(call)?),
+    };
+    loop
+    {
+        read_up(&mut r.cursor, r.epoch, None, filter, slots, call, &mut emit)?;
+        if !follower.wait()?
         {
-            eprintln!("log: logd restarted");
-            cursor = again.oldest;
-            *slots = Slots::read(call)?;
+            return Ok(());
         }
-        sub = again;
-        cursor = read_up(cursor, sub.epoch, None, filter, slots, call, &mut emit)?;
     }
 }

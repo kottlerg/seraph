@@ -586,31 +586,31 @@ pub fn last(
     Ok(lines)
 }
 
-/// An oldest-first walk from the `seq` `from` (0: the oldest) of the
-/// instance `epoch` (0: no check), up to the `seq` `until` when it is given,
-/// handing each line that passes `filter` to `write` page by page; the
-/// `seq` to resume from, after the last entry read.
+/// An oldest-first walk from the `seq` `*cursor` (0: the oldest) of the
+/// instance `epoch` (0: no check), up to the `seq` `until` when it is
+/// given, handing each line that passes `filter` to `write` page by page.
+/// `*cursor` is moved past each page once it is written, so a walk that
+/// fails resumes after the last line it wrote.
 ///
 /// # Errors
 /// The [`Error`] of the first page or table read that fails,
 /// `Refused(QUERY_STALE)` when logd is another instance than `epoch`'s.
 pub fn read_up(
-    from: u64,
+    cursor: &mut u64,
     epoch: u64,
     until: Option<u64>,
     filter: &Filter,
     slots: &mut Slots,
     call: &mut Call<'_>,
     write: &mut dyn FnMut(&[u8]),
-) -> Result<u64, Error>
+) -> Result<(), Error>
 {
-    let mut cursor = from;
     loop
     {
         let reply = ask(
             call,
             &filter.request(Walk::Up {
-                from: cursor,
+                from: *cursor,
                 epoch,
             }),
         )?;
@@ -630,17 +630,19 @@ pub fn read_up(
         {
             write(&page);
         }
-        match last
+        let Some(seq) = last
+        else
         {
-            Some(seq) =>
-            {
-                cursor = seq.saturating_add(1);
-                if !reply_more(reply.label) || reached || until.is_some_and(|u| cursor >= u)
-                {
-                    return Ok(until.map_or(cursor, |u| cursor.min(u)));
-                }
-            }
-            None => return Ok(cursor),
+            return Ok(());
+        };
+        *cursor = seq.saturating_add(1);
+        if let Some(u) = until
+        {
+            *cursor = (*cursor).min(u);
+        }
+        if !reply_more(reply.label) || reached || until.is_some_and(|u| *cursor >= u)
+        {
+            return Ok(());
         }
     }
 }
@@ -1175,9 +1177,18 @@ mod tests
         let mut slots = Slots::read(&mut call).unwrap();
         let mut out = Vec::new();
         let all = Filter::default();
-        let next = read_up(0, 77, Some(31), &all, &mut slots, &mut call, &mut |p| {
-            out.extend_from_slice(p);
-        })
+        let mut next = 0;
+        read_up(
+            &mut next,
+            77,
+            Some(31),
+            &all,
+            &mut slots,
+            &mut call,
+            &mut |p| {
+                out.extend_from_slice(p);
+            },
+        )
         .unwrap();
         assert_eq!(next, 31);
         let lines: Vec<Vec<u8>> = out
@@ -1186,18 +1197,97 @@ mod tests
             .collect();
         assert_eq!(seqs(&lines), (1..=30).collect::<Vec<_>>());
         out.clear();
-        let next = read_up(next, 77, None, &all, &mut slots, &mut call, &mut |p| {
+        read_up(&mut next, 77, None, &all, &mut slots, &mut call, &mut |p| {
             out.extend_from_slice(p);
         })
         .unwrap();
         assert_eq!(next, 41);
         assert_eq!(String::from_utf8_lossy(&out).lines().count(), 10);
-        let none = read_up(41, 77, None, &all, &mut slots, &mut call, &mut |_| panic!()).unwrap();
-        assert_eq!(none, 41);
+        read_up(
+            &mut next,
+            77,
+            None,
+            &all,
+            &mut slots,
+            &mut call,
+            &mut |_| panic!(),
+        )
+        .unwrap();
+        assert_eq!(next, 41);
         assert_eq!(
-            read_up(41, 78, None, &all, &mut slots, &mut call, &mut |_| ()),
+            read_up(
+                &mut next,
+                78,
+                None,
+                &all,
+                &mut slots,
+                &mut call,
+                &mut |_| ()
+            ),
             Err(Error::Refused(QUERY_STALE))
         );
+        assert_eq!(next, 41);
+    }
+
+    // Defect caught: a follow that, when a call fails mid-walk, loses the
+    // lines it wrote and writes them again, or skips the page it failed on,
+    // once it resumes.
+    #[test]
+    fn a_failed_walk_resumes_after_the_last_line_it_wrote()
+    {
+        let mut logd = Logd::new(table(), kept(400));
+        let mut slots = Slots::read(&mut |m: &IpcMessage| Ok(logd.reply(m))).unwrap();
+        let all = Filter::default();
+        let mut calls = 0;
+        let mut failing = |m: &IpcMessage| {
+            calls += 1;
+            if calls == 2
+            {
+                Err(-16)
+            }
+            else
+            {
+                Ok(logd.reply(m))
+            }
+        };
+        let mut out = Vec::new();
+        let mut cursor = 0;
+        let failed = read_up(
+            &mut cursor,
+            77,
+            None,
+            &all,
+            &mut slots,
+            &mut failing,
+            &mut |p| {
+                out.extend_from_slice(p);
+            },
+        );
+        assert_eq!(failed, Err(Error::Call(-16)));
+        let lines: Vec<Vec<u8>> = out
+            .split_inclusive(|&b| b == b'\n')
+            .map(<[u8]>::to_vec)
+            .collect();
+        assert!(cursor > 1);
+        assert_eq!(seqs(&lines), (1..cursor).collect::<Vec<_>>());
+        read_up(
+            &mut cursor,
+            77,
+            None,
+            &all,
+            &mut slots,
+            &mut failing,
+            &mut |p| {
+                out.extend_from_slice(p);
+            },
+        )
+        .unwrap();
+        let lines: Vec<Vec<u8>> = out
+            .split_inclusive(|&b| b == b'\n')
+            .map(<[u8]>::to_vec)
+            .collect();
+        assert_eq!(seqs(&lines), (1..=400).collect::<Vec<_>>());
+        assert_eq!(cursor, 401);
     }
 
     // Defect caught: an entry of a slot created after the table was read

@@ -40,13 +40,24 @@
 //! walk runs the walk's step, which a check of its own holds to its contract,
 //! and that a round trip runs the encoder of the same format.
 //!
-//! The decoders inside this crate's syscall wrappers (`bootstrap`, and the
-//! reply checks of `devmgr_client`, `devmgr_dma_client` and
-//! `procmgr_debug_client`) are not yet in this property.
+//! The syscall wrappers take their verdicts from pure decoders this property
+//! checks too: a child its creator's bootstrap round ([`round_holds`]) and
+//! the positional slots of a round or window ([`spread_holds`]), a creator a
+//! child's request ([`request_refusal_holds`]), a driver devmgr's replies to
+//! its ready, class and DMA calls ([`devmgr_replies_hold`],
+//! [`dma_replies_hold`]), and a debugger procmgr's `MAKE_RESIDENT` and
+//! `MAKE_PRIVATE` replies and the step after each ([`debug_replies_hold`]).
 
 use syscall_abi::{MSG_CAP_SLOTS_MAX, MSG_DATA_WORDS_MAX, PAGE_SIZE};
 
-use crate::devmgr_client::class_name_of;
+use crate::bootstrap::{
+    self, BootstrapRound, SlotAccumulator, request_refusal, round_of, spread_slots, unpack_slots,
+};
+use crate::devmgr_client::{
+    ClassCallError, ClassWatch, ReadyError, class_call_cap, class_call_location, class_name_of,
+    decline_reply, ready_reply, watch_reply,
+};
+use crate::devmgr_dma_client::{DmaError, DmaFaults, faults_reply, map_reply, unmap_reply};
 use crate::devmgr_labels::{MAX_CLASS_NAME_BYTES, PciLocation};
 use crate::keysym::{pack_event, unpack_event};
 use crate::log_control::{
@@ -72,6 +83,10 @@ use crate::memmgr_labels::{
     NODE_CHARGE_HANDLE, NODE_QUERY_USAGE, NODE_RELEASE, NODE_SET_MAX, NODE_SET_RECLAIM,
     OBJECT_RELEASE, is_charge_only_label, is_node_label, is_object_label,
 };
+use crate::procmgr_debug_client::{
+    Next as ResidentNext, PENDING_TRIES, ResidentStep, next as resident_next, private_reply,
+    resident_reply,
+};
 use crate::procmgr_labels::{
     ARGV_ENV_HEADER_WORDS, ArgvEnvHeader, CREATE_ARGV_ENV, CREATE_MEMORY_MAX, CREATE_NAME_MAX,
     LIST_CHILDREN_WORDS_PER_ENTRY, LIST_PROCESSES_PAGE, LIST_PROCESSES_WORDS_PER_ENTRY,
@@ -94,7 +109,10 @@ use crate::svcmgr_labels::{
     pack_name, pack_stop_source, unpack_name, unpack_stop_source,
 };
 use crate::vfsd_bootstrap::{BOOT_DEVICE_WORDS, BootDevice};
-use crate::{IpcMessage, LOG_LABELS_VERSION, memmgr_errors, memmgr_grant_layout, name_block};
+use crate::{
+    IpcMessage, LOG_LABELS_VERSION, bootstrap_errors, devmgr_dma_labels, devmgr_errors,
+    memmgr_errors, memmgr_grant_layout, memmgr_labels, name_block,
+};
 
 /// Words of an input before a message's data words: its label, its shape
 /// (the count of its capabilities, and the indices and offsets the checks
@@ -246,6 +264,21 @@ fn messages_hold(words: &[u64], shape: u64)
     procmgr_names_hold(&msg);
     class_name_holds(&msg, 2);
     class_name_holds(&msg, usize::from(byte(shape, 6)));
+
+    // The decoders of the syscall wrappers: a creator's bootstrap round and
+    // a child's request, a round's positional slots, devmgr's call replies,
+    // and procmgr's MAKE_RESIDENT and MAKE_PRIVATE replies.
+    round_holds(&msg);
+    request_refusal_holds(&msg, u64::from(byte(shape, 3)));
+    spread_holds(caps, at(META_WORDS));
+    devmgr_replies_hold(&msg);
+    dma_replies_hold(&msg);
+    debug_replies_hold(
+        &msg,
+        at(META_WORDS + 3),
+        at(META_WORDS + 4),
+        u32::from(u16::from_le_bytes([byte(shape, 4), byte(shape, 5)])),
+    );
 
     // logd's sink control and flush labels.
     list_request_holds(&msg);
@@ -2687,6 +2720,394 @@ pub(crate) fn pci_location_holds(word: u64)
     }
 }
 
+// ── bootstrap: a creator's round, a child's request, positional slots ──────
+
+/// [`round_of`] reads a creator's reply to [`bootstrap::REQUEST`]: the low
+/// byte of the label is the base, bits 8 to 15 the cap count and bits 16 to
+/// 23 the data word count it declares. A base other than `MORE` or `DONE`
+/// is the creator's code, returned as it is; a declared cap count that is not
+/// the delivered one, or a declared word count past `MSG_DATA_WORDS_MAX`, is
+/// `INVALID`; and else the round holds the delivered caps and words, as many
+/// valid words as both counts allow, and `done` for `DONE`. The round's
+/// positional slots are checked as [`slots_of_round_holds`] states them.
+pub(crate) fn round_holds(reply: &IpcMessage)
+{
+    let base = reply.label & 0xFF;
+    let declared_caps = (reply.label >> 8) & 0xFF;
+    let declared_words = (reply.label >> 16) & 0xFF;
+    let got = round_of(reply);
+    if base != bootstrap::MORE && base != bootstrap::DONE
+    {
+        assert!(
+            got.as_ref().err() == Some(&base),
+            "a refused round's code was misread"
+        );
+        return;
+    }
+    let caps = reply.caps();
+    let words = reply.words();
+    if u64::try_from(caps.len()).ok() != Some(declared_caps)
+        || declared_words > u64::try_from(MSG_DATA_WORDS_MAX).unwrap_or(u64::MAX)
+    {
+        assert!(
+            got.as_ref().err() == Some(&bootstrap_errors::INVALID),
+            "a round whose label disagrees with its payload was taken"
+        );
+        return;
+    }
+    assert!(got.is_ok(), "a well-formed round was refused");
+    if let Ok(round) = got
+    {
+        assert!(
+            round.cap_count == caps.len()
+                && same_words(round.caps.get(..round.cap_count).unwrap_or_default(), caps),
+            "a round's caps were misread"
+        );
+        assert!(
+            same_words(round.data.get(..words.len()).unwrap_or_default(), words),
+            "a round's words were misread"
+        );
+        let valid = usize::try_from(declared_words)
+            .unwrap_or(usize::MAX)
+            .min(words.len());
+        assert_eq!(round.data_words, valid, "a round's word count was misread");
+        assert_eq!(
+            round.done,
+            base == bootstrap::DONE,
+            "a round's last flag was misread"
+        );
+        slots_of_round_holds(&round);
+    }
+}
+
+/// [`unpack_slots`] spreads a round's caps by the presence word in its
+/// `data[0]`: `INVALID` for a round with no valid data word, and else as
+/// [`spread_holds`] states it.
+fn slots_of_round_holds(round: &BootstrapRound)
+{
+    let caps = round.caps.get(..round.cap_count).unwrap_or_default();
+    match round.data.get(..round.data_words).and_then(<[u64]>::first)
+    {
+        None => assert!(
+            same_spread(unpack_slots(round), Err(bootstrap_errors::INVALID)),
+            "a round with no presence word was spread"
+        ),
+        Some(&presence) => assert!(
+            same_spread(unpack_slots(round), spread_expected(caps, presence)),
+            "a round's slots were misspread"
+        ),
+    }
+}
+
+/// The slots `caps` fill by `presence`: `INVALID` when `presence` sets a
+/// bit at or above `MSG_CAP_SLOTS_MAX` or names a number of caps other than
+/// `caps` holds; else slot `i` takes the next cap when bit `i` is set and
+/// is `0` otherwise.
+fn spread_expected(caps: &[u64], presence: u64) -> Result<[u64; MSG_CAP_SLOTS_MAX], u64>
+{
+    let set = usize::try_from(presence.count_ones()).unwrap_or(usize::MAX);
+    if presence >> MSG_CAP_SLOTS_MAX != 0 || set != caps.len()
+    {
+        return Err(bootstrap_errors::INVALID);
+    }
+    let mut slots = [0u64; MSG_CAP_SLOTS_MAX];
+    let mut taken = 0usize;
+    for (i, slot) in slots.iter_mut().enumerate()
+    {
+        if (presence >> i) & 1 == 1
+        {
+            *slot = caps.get(taken).copied().unwrap_or(0);
+            taken = taken.saturating_add(1);
+        }
+    }
+    Ok(slots)
+}
+
+/// Whether two spreads agree, compared a slot at a time, so a bounded
+/// proof unwinds no comparison of the whole array.
+fn same_spread(
+    a: Result<[u64; MSG_CAP_SLOTS_MAX], u64>,
+    b: Result<[u64; MSG_CAP_SLOTS_MAX], u64>,
+) -> bool
+{
+    match (a, b)
+    {
+        (Ok(a), Ok(b)) => same_words(&a, &b),
+        (Err(a), Err(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// [`spread_slots`] spreads `caps` by `presence` as [`spread_expected`]
+/// states it, and a [`SlotAccumulator`] of 6 slots given the same window
+/// twice fills slots 0 to 3 from the first and 4 and 5 from the second,
+/// handing the second window's caps past slot 5 to its overflow in order,
+/// or records nothing and hands nothing over for a window that does not
+/// spread.
+pub(crate) fn spread_holds(caps: &[u64], presence: u64)
+{
+    let expected = spread_expected(caps, presence);
+    assert!(
+        same_spread(spread_slots(caps, presence), expected),
+        "a window was misspread"
+    );
+
+    let mut acc = SlotAccumulator::<6>::new();
+    let mut spilled = [0u64; MSG_CAP_SLOTS_MAX];
+    let mut spills = 0usize;
+    let first = acc.push(caps, presence, |cap| {
+        if let Some(place) = spilled.get_mut(spills)
+        {
+            *place = cap;
+        }
+        spills = spills.saturating_add(1);
+    });
+    let second = acc.push(caps, presence, |cap| {
+        if let Some(place) = spilled.get_mut(spills)
+        {
+            *place = cap;
+        }
+        spills = spills.saturating_add(1);
+    });
+    match expected
+    {
+        Err(code) =>
+        {
+            assert!(
+                first == Err(code) && second == Err(code),
+                "a bad window was pushed"
+            );
+            assert!(
+                spills == 0 && acc.slots().iter().all(|&slot| slot == 0),
+                "a bad window filled a slot or spilled a cap"
+            );
+        }
+        Ok(window) =>
+        {
+            assert!(first.is_ok() && second.is_ok(), "a good window was refused");
+            let slots = acc.slots();
+            let [w0, w1, w2, w3] = window;
+            assert!(
+                same_words(slots, &[w0, w1, w2, w3, w0, w1]),
+                "a window landed in the wrong slots"
+            );
+            let past: [u64; 2] = [w2, w3];
+            let mut expect_spill = past.iter().copied().filter(|&cap| cap != 0);
+            let (a, b) = (expect_spill.next(), expect_spill.next());
+            let wanted = usize::from(a.is_some()).saturating_add(usize::from(b.is_some()));
+            assert!(
+                spills == wanted
+                    && a.is_none_or(|cap| spilled.first() == Some(&cap))
+                    && b.is_none_or(|cap| spilled.get(1) == Some(&cap)),
+                "a cap past the slots was lost or misordered"
+            );
+        }
+    }
+}
+
+/// [`request_refusal`] answers a bootstrap request: `NO_CHILD` for a badge
+/// other than `expected_badge`, else `INVALID` when the low 16 bits of the
+/// label are not `REQUEST`, else nothing.
+pub(crate) fn request_refusal_holds(request: &IpcMessage, expected_badge: u64)
+{
+    let expected = if request.badge != expected_badge
+    {
+        Some(bootstrap_errors::NO_CHILD)
+    }
+    else if request.label & 0xFFFF != bootstrap::REQUEST
+    {
+        Some(bootstrap_errors::INVALID)
+    }
+    else
+    {
+        None
+    };
+    assert!(
+        request_refusal(request, expected_badge) == expected,
+        "a bootstrap request was misjudged"
+    );
+}
+
+// ── devmgr_client, devmgr_dma_client: the replies of devmgr's calls ────────
+
+/// The replies of devmgr's driver-facing calls: each reads its label
+/// against `SUCCESS` (0), refusing with the label otherwise; a class call
+/// needs a first cap that is not `0`; a watch takes the ordinals in
+/// `data[0]`, a location the PCI word in `data[0]`.
+pub(crate) fn devmgr_replies_hold(reply: &IpcMessage)
+{
+    let ok = reply.label == 0;
+    let refusal = reply.label;
+    assert!(
+        ready_reply(reply)
+            == if ok
+            {
+                Ok(())
+            }
+            else
+            {
+                Err(ReadyError::Refused(refusal))
+            },
+        "a driver-ready reply was misread"
+    );
+    assert!(
+        decline_reply(reply)
+            == if ok
+            {
+                Ok(())
+            }
+            else
+            {
+                Err(ClassCallError::Refused(refusal))
+            },
+        "a decline-restart reply was misread"
+    );
+    let first_cap = reply.caps().first().copied().unwrap_or(0);
+    let cap = if !ok
+    {
+        Err(ClassCallError::Refused(refusal))
+    }
+    else if first_cap == 0
+    {
+        Err(ClassCallError::NoCap)
+    }
+    else
+    {
+        Ok(first_cap)
+    };
+    assert!(
+        class_call_cap(reply) == cap,
+        "a class call's cap was misread"
+    );
+    assert!(
+        watch_reply(reply)
+            == cap.map(|note| ClassWatch {
+                note,
+                ordinals: word_of(reply, 0),
+            }),
+        "a watch reply was misread"
+    );
+    let location = if ok
+    {
+        PciLocation::from_word(word_of(reply, 0))
+            .ok_or(ClassCallError::Refused(devmgr_errors::INVALID_REQUEST))
+    }
+    else
+    {
+        Err(ClassCallError::Refused(refusal))
+    };
+    assert!(
+        class_call_location(reply) == location,
+        "a location reply was misread"
+    );
+}
+
+/// [`map_reply`], [`unmap_reply`] and [`faults_reply`] read a `SUCCESS`
+/// (0) reply as the device address in `data[0]`, done, or the faults: confined
+/// when `data[0]` is `DMA_CONFINED`, the count in `data[1]` and the latest
+/// IOVA in `data[2]`; and any other label as devmgr's refusal.
+pub(crate) fn dma_replies_hold(reply: &IpcMessage)
+{
+    let ok = reply.label == 0;
+    let dma_refusal = DmaError::Refused(reply.label);
+    assert!(
+        map_reply(reply)
+            == if ok
+            {
+                Ok(word_of(reply, 0))
+            }
+            else
+            {
+                Err(dma_refusal)
+            },
+        "a DMA map reply was misread"
+    );
+    assert!(
+        unmap_reply(reply) == if ok { Ok(()) } else { Err(dma_refusal) },
+        "a DMA unmap reply was misread"
+    );
+    let faults = DmaFaults {
+        confined: word_of(reply, 0) == devmgr_dma_labels::DMA_CONFINED,
+        count: word_of(reply, 1),
+        last_iova: word_of(reply, 2),
+    };
+    assert!(
+        faults_reply(reply) == if ok { Ok(faults) } else { Err(dma_refusal) },
+        "a DMA faults reply was misread"
+    );
+}
+
+// ── procmgr_debug_client: MAKE_RESIDENT and MAKE_PRIVATE replies ──────────
+
+/// [`resident_reply`] and [`private_reply`] read a `SUCCESS` (0) reply's
+/// `data[0]` as where memmgr stopped, and `MAKE_RESIDENT`'s `data[1]` as
+/// pending when it is `RESIDENT_PENDING` and `data[2]` as where its walk
+/// stopped; a refusal gives `None`. [`next`] then judges the step for a
+/// reader at `at` of a range ending at `end` that has paused `paused`
+/// times, as [`next_expected`] states it.
+pub(crate) fn debug_replies_hold(reply: &IpcMessage, at: u64, end: u64, paused: u32)
+{
+    let ok = reply.label == 0;
+    let step = ResidentStep {
+        reached: word_of(reply, 0),
+        pending: word_of(reply, 1) == memmgr_labels::RESIDENT_PENDING,
+        walked: word_of(reply, 2),
+    };
+    assert!(
+        resident_reply(reply) == ok.then_some(step),
+        "a MAKE_RESIDENT reply was misread"
+    );
+    assert!(
+        private_reply(reply) == ok.then_some(word_of(reply, 0)),
+        "a MAKE_PRIVATE reply was misread"
+    );
+    assert!(
+        resident_next(at, end, step, paused) == next_expected(at, end, step, paused),
+        "a resident step was misjudged"
+    );
+}
+
+/// The move after `step`: for a pending step, give up unless it stopped in
+/// `[at, end)`, then pause there while pauses remain, then pass over to
+/// where the walk stopped if that is past where it stopped, else give up;
+/// for one not pending, done at or past `end`, give up at or below `at`,
+/// and ask again from where it stopped otherwise.
+fn next_expected(at: u64, end: u64, step: ResidentStep, paused: u32) -> ResidentNext
+{
+    let reached = step.reached;
+    if step.pending
+    {
+        if !(at..end).contains(&reached)
+        {
+            ResidentNext::GiveUp
+        }
+        else if paused < PENDING_TRIES
+        {
+            ResidentNext::Pause(reached)
+        }
+        else if step.walked > reached
+        {
+            ResidentNext::PassOver(step.walked)
+        }
+        else
+        {
+            ResidentNext::GiveUp
+        }
+    }
+    else if reached >= end
+    {
+        ResidentNext::Done
+    }
+    else if reached > at
+    {
+        ResidentNext::From(reached)
+    }
+    else
+    {
+        ResidentNext::GiveUp
+    }
+}
+
 #[cfg(test)]
 mod tests
 {
@@ -2702,13 +3123,18 @@ mod tests
         MAX_INPUT, MAX_WORDS, META_WORDS, WORD, byte, ipc_holds, message, padded, word_of,
     };
     use crate::IpcMessage;
-    use crate::devmgr_client::class_name_of;
+    use crate::bootstrap::{self, request_refusal, round_of, unpack_slots};
+    use crate::devmgr_client::{class_call_cap, class_call_location, class_name_of};
+    use crate::devmgr_dma_client::faults_reply;
     use crate::devmgr_labels::MINT_CLASS_SEND;
     use crate::log_control::{SetRequest, decode_list_reply};
     use crate::log_flush::{self as flush, FlushAnswer};
     use crate::log_query::{HistoryRequest, decode_slots_request, decode_subscribe_request};
     use crate::log_record::Record;
     use crate::memmgr_grant_layout;
+    use crate::procmgr_debug_client::{
+        Next as ResidentNext, next as resident_next, resident_reply,
+    };
     use crate::procmgr_labels::{
         CREATE_ARGV_ENV, CREATE_MEMORY_MAX, create_name, read_verified_name, unpack_child_entry,
         unpack_list_entry,
@@ -2816,6 +3242,19 @@ mod tests
             &|m, _| m.label == MINT_CLASS_SEND && class_name_of(m, 2).is_some()
         ));
         assert!(reaches(&|m, _| memmgr_grant_layout(m).is_some()));
+        assert!(reaches(&|m, _| round_of(m).is_ok_and(|r| r.done
+            && r.cap_count == 1
+            && unpack_slots(&r).is_ok())));
+        assert!(reaches(
+            &|m, _| m.label == bootstrap::REQUEST && request_refusal(m, 0).is_none()
+        ));
+        assert!(reaches(&|m, _| class_call_cap(m).is_ok()
+            && class_call_location(m).is_ok()
+            && faults_reply(m).is_ok_and(|f| f.confined)));
+        assert!(reaches(&|m, _| resident_reply(m).is_some_and(|step| {
+            resident_next(word_of(m, 3), word_of(m, 4), step, 0)
+                == ResidentNext::Pause(step.reached)
+        })));
         assert!(reaches(&|_, d| BootDevice::from_words(d)
             .is_some_and(|b| b.esp.is_some() && b.location.is_some())));
         assert!(reaches(&|_, d| unpack_candidate(d, 0).is_some()));

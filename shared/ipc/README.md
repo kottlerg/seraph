@@ -24,8 +24,9 @@ The decoders of a received message read input another process sent, and their co
 property, `property::ipc_holds`, which the fuzz target `ipc` drives, a unit test replays on every
 checked-in input under `fuzz/ipc/`, and the `proofs` module of each decoder's file proves the
 decoders' checks to their bounds ([docs/testing.md](../../docs/testing.md) § Fuzzing, § Bounded
-verification). The decoders inside the syscall wrappers (`bootstrap`, and the reply checks of
-`devmgr_client`, `devmgr_dma_client` and `procmgr_debug_client`) are not yet in it.
+verification). The syscall wrappers take their verdicts from pure decoders in the same property: a
+bootstrap round and request, and the reply checks of `devmgr_client`, `devmgr_dma_client` and
+`procmgr_debug_client`.
 
 ---
 

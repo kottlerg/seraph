@@ -52,6 +52,14 @@ const AGE_MAX: u8 = 3;
 /// ([`ChunkEntry::is_cold`]), the age background eviction waits for.
 pub const COLD_SWEEPS: u8 = 2;
 
+/// Sweeps without an access after which direct reclaim may take a chunk: one,
+/// with memmgr reading its pages once more for an access since, so direct
+/// reclaim never takes a chunk accessed, or restored, since the last sweep. A
+/// slice of the clock finds the chunks idle this long while memmgr does not
+/// reclaim, and while a committed draw is short
+/// (`services/memmgr/docs/memory-pool.md` § Eviction).
+pub const RECLAIM_IDLE_SWEEPS: u8 = 1;
+
 /// Where a chunk's data is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChunkState

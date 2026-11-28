@@ -37,6 +37,7 @@ pub mod lock;
 pub mod object_va;
 pub mod pool;
 pub mod pressure;
+pub mod short_draw;
 pub mod store;
 
 pub use arena::{
@@ -49,7 +50,7 @@ pub use budget::{
     BudgetNode, ChargeError, NO_MAX, NodeError, NodeSpec, SYSTEM_RESERVE_DIVISOR, growth_floor,
     reserve_pages, restore_headroom,
 };
-pub use chunk::{COLD_SWEEPS, ChunkEntry, ChunkError, ChunkState};
+pub use chunk::{COLD_SWEEPS, ChunkEntry, ChunkError, ChunkState, RECLAIM_IDLE_SWEEPS};
 pub use commit::{CommitNeed, PT_DONATION_PAGES, attach_promise};
 pub use deferred::{DeferredList, RecheckBudget};
 pub use disk::{
@@ -68,6 +69,7 @@ pub use pressure::{
     PRESSURE_BAND_DIVISOR, PRESSURE_LOW_DIVISOR, PressureBits, PressureLevel, PressureSignal, band,
     pressure_level,
 };
+pub use short_draw::{SHORT_DRAW_PROTECTED, ShortDraw};
 
 use syscall_abi::{FAULT_ACCESS_EXEC, FAULT_ACCESS_WRITE, MAP_EXECUTABLE, MAP_WRITABLE, PAGE_SIZE};
 

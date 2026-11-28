@@ -3766,8 +3766,9 @@ pub enum StartCommit
 /// stop can cycle the thread through a run, a park and a claim between a pass
 /// and the commit. A CPU still running the target is prodded
 /// ([`prod_remote_cpu`]); it drops the `Stopped` target at its next
-/// reschedule (a slice expiry, or the target's preemption by an outranking
-/// thread at a return to user mode) or the target's own park or yield, where
+/// reschedule (its next timer tick with preemption enabled, a slice expiry, or
+/// the target's preemption by an outranking thread at a return to user mode) or
+/// the target's own park or yield, where
 /// the requeue denylist leaves it unlinked.
 ///
 /// The loop ends without writing when the target is no longer `Created` or
@@ -5563,10 +5564,12 @@ pub unsafe fn commit_reply_rebind_under_local_lock(
 /// `Stopped` or `Exited`, and `sys_thread_set_affinity` on a CPU running a
 /// target whose affinity it changed. The IPI's handler deschedules nothing: the trap
 /// it forces snapshots the target's user registers and returns to user mode,
-/// and the CPU acts on the target at its next reschedule (a slice expiry, or
-/// the target's preemption by an outranking thread at a return to user mode)
-/// or the target's own park or yield, where the requeue denylist drops a
-/// `Stopped` or `Exited` target and the affinity check relocates a moved one.
+/// and the CPU acts on the target at its next reschedule (its next timer tick
+/// with preemption enabled, which deschedules a marked running thread whatever
+/// its slice, a slice expiry, or the target's preemption by an outranking
+/// thread at a return to user mode) or the target's own park or yield, where
+/// the requeue denylist drops a `Stopped` or `Exited` target and the affinity
+/// check relocates a moved one.
 /// The callers' drains wait for that; the prod itself only ends the halt or
 /// wait of an idle CPU. `sys_thread_set_affinity` also uses it as the wake-protocol prod
 /// of the destination CPU after `migrate_ready_thread` moved a `Ready` thread
@@ -9960,8 +9963,10 @@ const fn affinity_moves(affinity: u32, cpu: usize, cpu_count: usize) -> bool
 /// `schedule()`: it is `Stopped` or `Exited`, an address-space hold marked
 /// it, or its affinity moves it ([`affinity_moves`]). The tick deschedules
 /// such a thread whatever its slice or a turn it runs on holds
-/// (core/kernel/docs/scheduler.md § Time Slice Policy, "A thread marked to
-/// leave").
+/// (core/kernel/docs/scheduler.md § Timer-Driven Preemption). Its three arms
+/// reach `schedule()` through one read ([`current_marked_to_leave`]) and one
+/// call site in `timer_tick`, so a boot that shows a stopped thread leave at
+/// the tick shows the same for a held or moved one.
 const fn marked_to_leave(
     state: ThreadState,
     mark: hold::HoldMark,
@@ -10188,18 +10193,41 @@ pub unsafe fn timer_tick()
     // A thread marked to leave this CPU leaves at this tick, whatever its
     // slice or the turn it runs on: the stop, the teardown, the address-space
     // hold and the affinity change that marked it wait for that
-    // (core/kernel/docs/scheduler.md § Time Slice Policy).
+    // (core/kernel/docs/scheduler.md § Timer-Driven Preemption). Requeue::Always
+    // sends an expired thread to its queue's tail; Requeue::Preempted keeps a
+    // marked one's turn and the rest of its slice wherever its requeue links it.
+    let requeue = if reschedule
+    {
+        Requeue::Always
+    }
     // SAFETY: current is this CPU's running thread, and no lock is held.
-    let leaves = !reschedule && unsafe { current_marked_to_leave(current, cpu, cpu_count) };
-    if !reschedule && !leaves
+    else if unsafe { current_marked_to_leave(current, cpu, cpu_count) }
+    {
+        Requeue::Preempted
+    }
+    else
     {
         return;
-    }
+    };
+    // SAFETY: no lock is held.
+    unsafe { tick_switch(cpu, requeue) };
+}
+
+/// The end of [`timer_tick`] when `current` is to leave this CPU: switch away
+/// with `requeue`, unless preemption is disabled.
+///
+/// # Safety
+/// `cpu` is this CPU, `current` on it is a live, non-idle thread, and the
+/// caller holds no lock: the call may enter [`schedule`].
+#[cfg(not(test))]
+unsafe fn tick_switch(cpu: usize, requeue: Requeue)
+{
     // If preemption is disabled (an interrupt-enabled window: a TLB shootdown
     // spin-wait, a batch window of a caller-sized walk, a dealloc cascade
-    // between two teardowns), skip the context switch. The thread will be
+    // between two teardowns), skip the context switch. The thread is
     // rescheduled at its next slice expiry, or, when a queued thread outranks
-    // it, at its next return to user mode.
+    // it, at its next return to user mode; a thread marked to leave, at its
+    // next tick with preemption enabled.
     let preemption = if crate::percpu::preemption_disabled()
     {
         Preemption::Disabled
@@ -10210,18 +10238,8 @@ pub unsafe fn timer_tick()
     };
     if tick_switches(preemption)
     {
-        // Requeue::Always: the expired thread goes back to its queue's tail;
-        // Requeue::Preempted: one only marked to leave keeps its turn and the
-        // rest of its slice wherever its requeue links it.
-        let requeue = if reschedule
-        {
-            Requeue::Always
-        }
-        else
-        {
-            Requeue::Preempted
-        };
-        // SAFETY: schedule() re-acquires the lock and performs a context switch.
+        // SAFETY: no lock is held (the caller's contract); schedule() takes
+        // the scheduler lock and performs a context switch.
         unsafe { schedule(requeue) };
     }
     else

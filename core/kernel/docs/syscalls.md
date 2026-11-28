@@ -2067,7 +2067,7 @@ upcall dropped and resumes;
 [docs/fault-handling.md](../../../docs/fault-handling.md#asynchronous-upcalls) § Asynchronous
 Upcalls). A thread running on
 another CPU is marked `Stopped` under every CPU's scheduler lock, and the call returns once that
-CPU has descheduled it and published its register save, at its next slice expiry, at its
+CPU has descheduled it and published its register save, at its next timer tick, at its
 preemption by an outranking thread at a return to user mode
 ([scheduler.md § Wake Preemption](scheduler.md#wake-preemption)), or at the thread's own
 park or yield, or once an object teardown has committed `Exited` over it; the
@@ -2083,24 +2083,23 @@ longer names the target with Control rights — the target may then still be exe
 its CPU with its save published (see [thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md)
 § `sys_thread_stop` Cross-CPU Stop Protocol).
 
-**Latency contract:** a stop of a thread running on another CPU completes at the target's next
-slice-expiry `schedule()`, its preemption by a thread queued on its CPU that outranks it, at a
-return to user mode, or its own park or yield, not within the inter-processor-interrupt
-latency: the interrupt's return path deschedules a `Stopped` current thread only when a queued
-thread outranks it. That is within the
-target's remaining time slice (at most the longest slice, 20 timer ticks, that of fair level 20;
-`TIME_SLICE_TICKS`, 10, for a target dispatched at an RT level; see
-[scheduler.md § Time Slice Policy](scheduler.md#time-slice-policy)), except when the
-slice expires while the target runs a preemption-disabled kernel section with interrupts enabled (a
-TLB-shootdown or drain spin, or a page-pool seeding, teardown, explicit-placement pre-grow,
-registry-walk, waiter-drain, memory-zero, retype free-clear, or derivation-lock window
-between batches,
-`interrupt_window`):
-`timer_tick` then refills the slice without rescheduling, and `preempt_enable` does not reschedule,
-so the stop completes at the first later slice-expiry tick with preemption enabled, a further slice
-later at the least, or at the target's next return to user mode when a thread queued on its CPU
-outranks it. Callers that need a bounded stop latency MUST budget a slice for each slice expiry the
-target can spend in such a section.
+**Latency contract:** a stop of a thread running on another CPU completes at the first timer tick
+of the target's CPU with preemption enabled, which deschedules a `Stopped` thread whatever its
+slice or turn ([scheduler.md § Timer-Driven Preemption](scheduler.md#timer-driven-preemption)),
+or earlier at its preemption by a thread queued on its CPU that outranks it, at a return to user
+mode, or at its own park or yield, not within the inter-processor-interrupt latency: the
+interrupt's return path deschedules a `Stopped` current thread only when a queued thread outranks
+it. That is within one tick, inside the bound callers budget against: the target's remaining time
+slice (at most the longest slice, 20 timer ticks, that of fair level 20; `TIME_SLICE_TICKS`, 10,
+for a target dispatched at an RT level; see
+[scheduler.md § Time Slice Policy](scheduler.md#time-slice-policy)), except when the target runs a
+preemption-disabled kernel section with interrupts enabled (a TLB-shootdown or drain spin, or a
+page-pool seeding, teardown, explicit-placement pre-grow, registry-walk, waiter-drain,
+memory-zero, retype free-clear, or derivation-lock window between batches, `interrupt_window`):
+`timer_tick` then deschedules nothing, and `preempt_enable` does not reschedule, so the stop
+completes at the first tick with preemption enabled after the section, or at the target's next
+return to user mode when a thread queued on its CPU outranks it. Callers that need a bounded stop
+latency MUST budget a slice for each slice expiry the target can spend in such a section.
 
 **Capability requirement:** `thread_cap` must have Control rights.
 
@@ -2306,7 +2305,7 @@ takes effect immediately:
 - A **Running** thread on a different CPU is notified via a reschedule IPI
   and routed cross-CPU on its next `schedule()` entry. The IPI does not
   itself call `schedule()`; the running thread observes the new affinity
-  at its next slice-expiry, voluntary yield, or IPC block, or at its
+  at its next timer tick, voluntary yield, or IPC block, or at its
   preemption by an outranking thread at a return to user mode.
   Worst-case latency is one time slice of the thread (see
   [scheduler.md](scheduler.md) § Active migration on affinity change).
@@ -3700,7 +3699,7 @@ The kernel finds the space's threads by the thread-registry walk an object teard
 registry knows of is held too. Each thread is decided under its `sched_lock` by its state:
 
 - `Ready`: stopped at once, its run-queue link removed.
-- `Running`: marked, and left running until it next leaves its CPU runnable (its slice expiry, a
+- `Running`: marked, and left running until it next leaves its CPU runnable (its next timer tick, a
   preemption, or a yield), where it stops instead of being requeued. A marked thread that parks
   first is then a parked thread.
 - `Blocked` (on IPC, in `SYS_THREAD_SLEEP`, in a fault or an upcall delivery): marked and left
@@ -3717,10 +3716,10 @@ outside a hold, and the release does not start it.
 
 The call returns once no thread of the space is `current` on any CPU and each one's register
 save has published, so `SYS_THREAD_READ_REGS` and `SYS_THREAD_READ_MEM` read the held state. A
-marked thread running on another CPU leaves it at its next slice expiry or its own park or yield,
-so the call takes up to the stop latency of § `SYS_THREAD_STOP` (20), its latency contract, for
-the slowest thread of the space. The caller spins meanwhile, preemption disabled and interrupts
-enabled.
+marked thread running on another CPU leaves it at its next timer tick with preemption enabled
+or its own park or yield, so the call takes up to the stop latency of § `SYS_THREAD_STOP` (20),
+its latency contract, for the slowest thread of the space. The caller spins meanwhile, preemption
+disabled and interrupts enabled.
 
 `SYS_THREAD_READ_REGS` reports each thread of a held space as the state it resumes in at the
 release. A marked `Blocked` thread is reported as any `Blocked` thread is. A thread the hold

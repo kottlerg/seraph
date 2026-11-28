@@ -123,11 +123,10 @@ fn pin_self() -> u64
 /// run. The counters are the CPU's, not the thread's
 /// (core/kernel/docs/perfmon.md § What a value means), so a reading includes
 /// every user thread the CPU runs between the two reads. Under QEMU's TCG
-/// without icount, as in CI's riscv64 cells, QEMU backs both events with the
-/// host's time-stamp counter (`cpu_get_host_ticks` in its `target/riscv`
-/// PMU), so a reading is the host time the CPU spent in user mode, which grows
-/// with the host's load; an iteration there takes several host ticks, so the
-/// floor still holds.
+/// without icount, as in CI's riscv64 cells, both events count the host's
+/// time-stamp-counter ticks while the CPU is in user mode (perfmon.md
+/// § Testing), a time that grows with the host's load; an iteration there
+/// takes several host ticks, so the floor still holds.
 fn count(pmu: Pmu, thread: u64) -> String
 {
     let counters = EventCounters::open(pmu, thread, &EVENTS, PmuMode::User)

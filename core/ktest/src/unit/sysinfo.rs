@@ -614,7 +614,7 @@ fn sleep_full(ms: u64) -> Result<(), &'static str>
         {
             return Ok(());
         }
-        thread_sleep((duration_us - slept_us).div_ceil(1000))
+        thread_sleep(duration_us.saturating_sub(slept_us).div_ceil(1000))
             .map_err(|_| "sysinfo::idle_halts: the sleep failed")?;
     }
     if elapsed()?.saturating_sub(start) >= duration_us

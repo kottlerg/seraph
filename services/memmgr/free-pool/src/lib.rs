@@ -36,6 +36,7 @@ pub mod ledger;
 pub mod object_va;
 pub mod pool;
 pub mod pressure;
+pub mod short_draw;
 pub mod store;
 
 pub use arena::{
@@ -67,6 +68,7 @@ pub use pressure::{
     PRESSURE_BAND_DIVISOR, PRESSURE_LOW_DIVISOR, PressureBits, PressureLevel, PressureSignal, band,
     pressure_level,
 };
+pub use short_draw::{SHORT_DRAW_PROTECTED, ShortDraw};
 
 use syscall_abi::{FAULT_ACCESS_EXEC, FAULT_ACCESS_WRITE, MAP_EXECUTABLE, MAP_WRITABLE, PAGE_SIZE};
 

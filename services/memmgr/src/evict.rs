@@ -30,6 +30,7 @@ use core::sync::atomic::{AtomicU8, AtomicU16, AtomicUsize, Ordering};
 
 use free_pool::chunk::{ChunkEntry, ChunkState};
 use free_pool::compress::{HASH_ENTRIES, HashTable, PAGE_BYTES};
+use free_pool::short_draw::{Take, Weighed, take, warm_budget};
 use free_pool::store::{Decoder, PageReader, RawPages, encode_chunk, store_pages};
 use free_pool::{
     CHUNK_BYTES, COLD_SWEEPS, ClockHand, DEMAND_CHUNK_PAGES, DemandRegion, Fit, FrameDesc, FreeRun,
@@ -64,7 +65,9 @@ const VICTIM_CACHE: usize = 8;
 
 /// Sweeps without an access after which direct reclaim may take a chunk: one,
 /// with its pages read once more for an access since ([`accessed_since_sweep`]),
-/// so a chunk accessed, or restored, since the last sweep is never taken.
+/// so direct reclaim never takes a chunk accessed, or restored, since the last
+/// sweep. A slice finds the chunks idle this long while memmgr does not reclaim,
+/// and while a committed draw is short ([`turn`]).
 const RECLAIM_IDLE_SWEEPS: u8 = 1;
 
 /// A chunk's pages, as a `u64` and as a `usize`.
@@ -151,6 +154,9 @@ struct Job
     rec: NodeIdx,
     reg: NodeIdx,
     page_base: u64,
+    /// Whether the job evicts a chunk younger than cold, which a short draw's
+    /// budget counts ([`warm_budget`]).
+    warm: bool,
 }
 
 /// The loop's state of eviction: each slot's job, the worker's Notification
@@ -378,10 +384,7 @@ fn reclaiming(l: &MemLedger) -> bool
 /// to the committed draws, which `promised` keeps them for or which wait for
 /// them, and to the restores, so eviction runs at `CRITICAL` too, and any
 /// evictable idle chunk whose eviction frees a page above the growth floor is
-/// a victim ([`free_pool::Ledger::evicting_opens`]), and while a committed draw
-/// is short any evictable idle chunk, so the restore headroom fills and the
-/// draw room opens when no committed chunk is idle
-/// ([`free_pool::Ledger::evicts_in_background`]).
+/// a victim ([`free_pool::Ledger::evicting_opens`]).
 fn frames_short(l: &MemLedger) -> bool
 {
     let total = pool_total_pages();
@@ -438,10 +441,13 @@ fn slice_due() -> Option<u64>
 /// § Receive loop). While memmgr reclaims, the slice finds the cold chunks and
 /// posts a job for each whose eviction raises the free pages outside
 /// `promised`, or, while it evicts for frames, those above the growth floor,
-/// and any while a committed draw is short, the ones that free pages above
-/// the floor first, as many as there are free slots;
-/// otherwise it finds the chunks idle for [`RECLAIM_IDLE_SWEEPS`]. The rest
-/// it finds are kept for direct reclaim ([`keep_victims`]).
+/// as many as there are free slots;
+/// otherwise it finds the chunks idle for [`RECLAIM_IDLE_SWEEPS`]. While a
+/// committed draw is short it finds those too, or every resident chunk once a
+/// whole pass found none of them whose eviction opens the draw room, and posts
+/// a younger one whose eviction opens it within the room's deficit
+/// ([`post_found`]). The rest idle for a sweep or more are kept for direct
+/// reclaim ([`keep_victims`]).
 pub(crate) fn turn(l: &mut MemLedger, answer: &mut Answer)
 {
     let done = done_jobs();
@@ -463,60 +469,111 @@ pub(crate) fn turn(l: &mut MemLedger, answer: &mut Answer)
     evictor().last_slice_us = now;
     let background = reclaiming(l);
     let frames = background && frames_short(l);
-    let idle = if background
+    // While a committed draw is short, the slice finds the chunks idle for a
+    // sweep, and every resident chunk once a whole pass has found none of
+    // those that opens the draw room (services/memmgr/docs/memory-pool.md
+    // § Eviction, Selection).
+    let short = frames && l.draw_short();
+    let hot = short && l.short_draw_takes_hot();
+    let idle = if hot
     {
-        COLD_SWEEPS
+        0
+    }
+    else if short || !background
+    {
+        RECLAIM_IDLE_SWEEPS
     }
     else
     {
-        RECLAIM_IDLE_SWEEPS
+        COLD_SWEEPS
     };
     let mut victims = [Victim::default(); JOB_SLOTS + VICTIM_CACHE];
     // While memmgr evicts for frames, the victims whose eviction opens the
-    // draw room take the place of others the slice found first.
+    // draw room take the place of others the slice found first, and while a
+    // committed draw is short, the older of them the place of the younger.
     let total = pool_total_pages();
     let opens = |l: &MemLedger, reg: NodeIdx| frames && l.evicting_opens(reg, total);
-    let found = l.sweep_preferring(
+    let level = current_pressure();
+    let short_band = short_band(total);
+    let weigh = |l: &MemLedger, v: &Victim| Weighed {
+        age: l.chunk_at(v.reg, v.page_base).age(),
+        background: l.evicts_in_background(v.reg, total, level, short_band),
+        opens: opens(l, v.reg),
+        protected: l.short_draw_protects(v.reg, v.page_base),
+    };
+    let rank = |l: &MemLedger, v: &Victim| weigh(l, v).rank();
+    let found = l.sweep_ranked(
         &mut evictor().hand,
         SWEEP_SLICE_STEPS,
         |aspace, va, pages, bitmap| syscall::aspace_harvest(aspace, va, pages, bitmap).is_ok(),
         &mut victims,
         idle,
-        opens,
+        rank,
     );
-    // While memmgr reclaims, each victim background eviction takes
-    // ([`free_pool::Ledger::evicts_in_background`]) takes a free job slot,
-    // those whose eviction opens the draw room first, so a victim taken for a
-    // short draw only to raise the restore headroom takes no slot one of them
-    // needs; the rest are kept.
-    let level = current_pressure();
-    let short_band = short_band(total);
-    let found = victims.get(..found).unwrap_or(&[]);
-    let mut posted = [false; JOB_SLOTS + VICTIM_CACHE];
-    for opening in [true, false]
+    let found = victims.get_mut(..found).unwrap_or(&mut []);
+    found.sort_unstable_by_key(|v| core::cmp::Reverse(rank(l, v)));
+    let warm = if short
     {
-        for (v, done) in found.iter().zip(posted.iter_mut())
-        {
-            if *done
-                || opens(l, v.reg) != opening
-                || !l.evicts_in_background(v.reg, total, level, short_band)
-            {
-                continue;
-            }
-            let Some(slot) = STATE.iter().position(|s| s.load(Ordering::Relaxed) == FREE)
-            else
-            {
-                break;
-            };
-            post(l, v, slot);
-            *done = true;
-        }
+        let in_flight = evictor().jobs.iter().flatten().filter(|j| j.warm).count();
+        warm_budget(
+            l.draw_room(l.growth_floor(total)),
+            u64::from(DEMAND_CHUNK_PAGES),
+            u64::try_from(in_flight).unwrap_or(u64::MAX),
+        )
     }
+    else
+    {
+        0
+    };
+    post_found(l, found, idle, warm, weigh, opens);
+}
+
+/// Post a job for each victim of `found`, highest rank first, that background
+/// eviction takes ([`take`] of `weigh(l, victim)`) while a job slot is free:
+/// each cold victim it takes ([`free_pool::Ledger::evicts_in_background`]),
+/// and, while a committed draw is short, each younger one idle for `idle`
+/// sweeps whose eviction opens the draw room, `warm` of them at most
+/// ([`warm_budget`]); the chunks the short draw protects are taken by
+/// neither. A victim idle for a sweep or more that opens the draw room is
+/// noted ([`free_pool::Ledger::note_aged_victim`]), and the rest idle for a
+/// sweep or more are kept ([`keep_victims`]).
+fn post_found(
+    l: &mut MemLedger,
+    found: &[Victim],
+    idle: u8,
+    mut warm: u64,
+    weigh: impl Fn(&MemLedger, &Victim) -> Weighed,
+    opens: impl Fn(&MemLedger, NodeIdx) -> bool,
+)
+{
     let mut kept = [Victim::default(); JOB_SLOTS + VICTIM_CACHE];
     let mut n: usize = 0;
-    for (v, _) in found.iter().zip(posted).filter(|(_, done)| !done)
+    for v in found
     {
-        if let Some(k) = kept.get_mut(n)
+        let w = weigh(l, v);
+        if w.opens && !w.protected && w.age >= RECLAIM_IDLE_SWEEPS
+        {
+            l.note_aged_victim();
+        }
+        let free = STATE.iter().position(|s| s.load(Ordering::Relaxed) == FREE);
+        match (take(w, warm), free)
+        {
+            (Take::Cold, Some(slot)) =>
+            {
+                post(l, v, slot, COLD_SWEEPS);
+                continue;
+            }
+            (Take::Warm, Some(slot)) =>
+            {
+                post(l, v, slot, idle);
+                warm = warm.saturating_sub(1);
+                continue;
+            }
+            _ =>
+            {}
+        }
+        if w.age >= RECLAIM_IDLE_SWEEPS
+            && let Some(k) = kept.get_mut(n)
         {
             *k = *v;
             n = n.saturating_add(1);
@@ -720,14 +777,19 @@ fn remap_target(
     }
 }
 
-/// Evict the cold chunk `v` through job slot `slot`: unmap it and map it
-/// at the slot's input window ([`begin`]), then post the job.
-fn post(l: &mut MemLedger, v: &Victim, slot: usize)
+/// Evict the chunk `v`, still idle for `idle` sweeps, through job slot
+/// `slot`: unmap it and map it at the slot's input window ([`begin`]), then
+/// post the job, which is warm ([`Job::warm`]) when `v` is younger than cold.
+fn post(l: &mut MemLedger, v: &Victim, slot: usize, idle: u8)
 {
-    let Some(job) = begin(l, v, slot, COLD_SWEEPS)
+    let Some(job) = begin(l, v, slot, idle)
     else
     {
         return;
+    };
+    let job = Job {
+        warm: idle < COLD_SWEEPS,
+        ..job
     };
     let backed = l.chunk_at(job.reg, job.page_base).backed();
     if let Some(j) = evictor().jobs.get_mut(slot)
@@ -893,6 +955,7 @@ fn begin(l: &mut MemLedger, v: &Victim, slot: usize, idle: u8) -> Option<Job>
         rec: v.rec,
         reg,
         page_base: v.page_base,
+        warm: false,
     })
 }
 
@@ -1258,6 +1321,12 @@ pub(crate) fn restore(
         }
         return Err((FaultDecline::FrameRecord, 0));
     }
+    // A committed chunk restored while a draw is short is not taken again
+    // until the draw room opens, so two committed draws do not trade it.
+    if l.is_committed(reg)
+    {
+        l.protect_restored(reg, chunk_base);
+    }
     Ok(())
 }
 
@@ -1305,7 +1374,7 @@ pub(crate) fn draw_room(
     {
         // The draw is short: memmgr evicts for frames until the draw room
         // opens.
-        l.note_short_draw();
+        l.note_short_draw(spare);
         return 0;
     }
     l.draw_room(floor).min(want)

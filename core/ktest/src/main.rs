@@ -757,33 +757,7 @@ extern "C" fn run(info_ptr: u64) -> !
         });
     }
 
-    // ── Tier 1: per-syscall isolation ─────────────────────────────────────────
-    if config.run_unit
-    {
-        log("ktest: --- Tier 1: syscall isolation ---");
-        unit::run_all(&ctx);
-    }
-
-    // ── Tier 2: cross-subsystem integration ───────────────────────────────────
-    if config.run_integration
-    {
-        log("ktest: --- Tier 2: integration ---");
-        integration::run_all(&ctx);
-    }
-
-    // ── Tier S: stress tests ─────────────────────────────────────────────────
-    if config.run_stress
-    {
-        log("ktest: --- Tier S: stress ---");
-        stress::run_all(&ctx);
-    }
-
-    // ── Tier 3: benchmarks ────────────────────────────────────────────────────
-    if config.run_bench
-    {
-        log("ktest: --- Tier 3: benchmarks ---");
-        bench::run_all(&ctx, config.bench_iters);
-    }
+    run_tiers(&ctx, &config);
 
     let all_passed = report(&config);
 
@@ -823,6 +797,46 @@ extern "C" fn run(info_ptr: u64) -> !
     }
 
     syscall::thread_exit()
+}
+
+/// Run the tiers `config` turns on, in their order: 1, 2, S, 3, then I, which
+/// follows Tier 3 so that no benchmark's count depends on it.
+fn run_tiers(ctx: &TestContext, config: &cmdline::KtestConfig)
+{
+    // ── Tier 1: per-syscall isolation ─────────────────────────────────────────
+    if config.run_unit
+    {
+        log("ktest: --- Tier 1: syscall isolation ---");
+        unit::run_all(ctx);
+    }
+
+    // ── Tier 2: cross-subsystem integration ───────────────────────────────────
+    if config.run_integration
+    {
+        log("ktest: --- Tier 2: integration ---");
+        integration::run_all(ctx);
+    }
+
+    // ── Tier S: stress tests ─────────────────────────────────────────────────
+    if config.run_stress
+    {
+        log("ktest: --- Tier S: stress ---");
+        stress::run_all(ctx);
+    }
+
+    // ── Tier 3: benchmarks ────────────────────────────────────────────────────
+    if config.run_bench
+    {
+        log("ktest: --- Tier 3: benchmarks ---");
+        bench::run_all(ctx, config.bench_iters);
+    }
+
+    // ── Tier I: exact counts under icount ─────────────────────────────────────
+    if config.run_icount
+    {
+        log("ktest: --- Tier I: exact counts under icount ---");
+        arch::run_icount(ctx);
+    }
 }
 
 /// Log the run's summary, the pass and fail counts, then its terminal marker

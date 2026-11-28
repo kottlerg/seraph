@@ -2089,13 +2089,13 @@ fn reply_err(code: u64, reply: &mut Reply)
 }
 
 /// Send `msg` now, through the loop's slot, for a handler with work after
-/// its reply ([`Reply::flush`]: a caller fatfs outranks waits behind none of
-/// it). A handler with no work after its reply but the undo of one not
-/// delivered leaves the reply in the slot instead, and the undo to the loop
-/// ([`Undo`]): the reply then rides the next receive, which parks, so the
-/// caller's wake is placed on fatfs's CPU, where a send whose receive does not
-/// park wakes it on another (core/kernel/docs/scheduler.md § Thread
-/// Assignment).
+/// its reply ([`Reply::flush`]: an RT caller fatfs outranks waits behind none
+/// of it, and a fair caller, passed onto fatfs's CPU, waits behind it until
+/// fatfs parks or an idle CPU pulls it). A handler with no work after its
+/// reply but the undo of one not delivered leaves the reply in the slot
+/// instead, and the undo to the loop ([`Undo`]): the reply then rides the
+/// next receive, which parks, so the caller's wake is placed on fatfs's CPU
+/// with fatfs gone (core/kernel/docs/scheduler.md § Thread Assignment).
 #[expect(
     clippy::large_types_passed_by_value,
     reason = "`Reply::set` takes the message by value and stores it in the slot, so the move is the hand-off"

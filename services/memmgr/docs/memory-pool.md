@@ -639,21 +639,24 @@ event goes out before another thread's section can run. A failed selection reche
 list at most once per section (§ Reclamation).
 
 **Work in front of a reply.** Each of steps 2 to 5 first checks whether it has work to do, and a
-step that has sends the reply alone (`SYS_IPC_REPLY`) before doing it, with G released for the
-send and taken again after it, so no caller waits for a freed object's teardown, a drain, a clock
-slice, a donation or a broadcast. The send makes no receive: a receive that does not wait would
-find a call only when every other thread is busy, and would bind it to this thread for as long as
-the step's work lasts, when the next free thread would have taken it from the queue (IPC Design
-§ Multi-threaded servers). The checks are: an object queued for retirement; a job slot marked
-done, or a clock slice due (the clock runs and `SWEEP_INTERVAL_US` has passed since the last); the
-headroom or the growth budget low enough to call for a top-up; a change of the level or an opening
-of the draw room. A reply that rides the receive therefore waits behind the request's own handling
-and, past it, only these checks (an atomic load per job slot, a clock read while the clock runs,
-the three `cap_info` reads of the headroom, and the pressure computation) and the section's limit
-sends, one Notification send per node of the charged chain that is at its limit or refused the
-charge, which never block. A turn that sent its reply before its work ends in a plain receive, so
-after it the kernel predicts no serving receiver for the next caller; such turns are those that do
-memmgr's background work.
+step that has sends the reply alone (`SYS_IPC_REPLY`) before doing it, with G released for the send
+and taken again after it, so no RT caller waits for a freed object's teardown, a drain, a clock
+slice, a donation or a broadcast. A fair caller is passed onto this thread's CPU
+([scheduler.md](../../../core/kernel/docs/scheduler.md) § Thread Assignment): it runs when the
+thread parks, or sooner on an idle CPU that pulls it within the idle pull's bound (§ Load Balancing
+of the same document), which a reply sent after the work would not let it do. The send makes no
+receive: a receive that does not wait would find a call only when every other thread is busy, and
+would bind it to this thread for as long as the step's work lasts, when the next free thread would
+have taken it from the queue (IPC Design § Multi-threaded servers). The checks are: an object queued
+for retirement; a job slot marked done, or a clock slice due (the clock runs and `SWEEP_INTERVAL_US`
+has passed since the last); the headroom or the growth budget low enough to call for a top-up; a
+change of the level or an opening of the draw room. A reply that rides the receive therefore waits
+behind the request's own handling and, past it, only these checks (an atomic load per job slot, a
+clock read while the clock runs, the three `cap_info` reads of the headroom, and the pressure
+computation) and the section's limit sends, one Notification send per node of the charged chain that
+is at its limit or refused the charge, which never block. A turn that sent its reply before its work
+ends in a plain receive, so after it the kernel predicts no serving receiver for the next caller;
+such turns are those that do memmgr's background work.
 
 **A reply not delivered.** The kernel wakes a caller that is gone, or whose `CSpace` cannot take a
 reply's caps, with a transfer failure instead of the reply, and moves none of the reply's caps. Each
@@ -1206,8 +1209,12 @@ to the restores of uncommitted chunks. While the free pool does not cover `promi
 committed draw has found too few free pages since the draw room last opened, and the free frames
 stand at or below the growth floor and the hysteresis band, memmgr evicts for frames in the
 background ([Eviction](#eviction), Selection), so write-out to swap brings the draw room back while
-the level stays `CRITICAL`. When a draw finds no page, memmgr also evicts victims in its turn
-as a restore's direct reclaim does ([Eviction](#eviction), Direct reclaim), each evictable chunk
+the level stays `CRITICAL`. That eviction also serves a held commit overrun, which runs no direct
+reclaim of its own while crashd holds it: while a draw is short it takes a committed chunk short of
+cold, one accessed since the last sweep once the clock finds no other, never the chunk the held
+fault backs ([Eviction](#eviction), Selection). When a draw finds no page, memmgr also evicts
+victims in its turn as a restore's direct reclaim does ([Eviction](#eviction), Direct reclaim), each
+evictable chunk
 whose eviction frees a page above the growth floor (a committed chunk, or an uncommitted one once H
 reaches R) for a node outside the reserve, any for a reserve node, never the one the fault backs, up
 to the same bound; a fault's span is then clamped to the pages found, at least its faulting page. A
@@ -1525,12 +1532,38 @@ eviction raises the free pages outside `promised` at `LOW` (Committed pages, abo
 whose eviction frees a page above the growth floor while memmgr evicts for frames (Selection,
 above), as many as the compression worker has free job slots. While memmgr evicts for frames, a
 victim of that kind takes the place of one the slice found before it once the slice's list is full,
-so the chunks a committed draw needs are not crowded out by those it does not. The victims a slice
-finds and posts no job for are kept, a bounded number, for direct reclaim; when the list is full,
-one whose eviction frees a page above the growth floor while memmgr evicts for frames takes the
-place of one whose eviction does not; at `CRITICAL` a slice finds the chunks with no accessed page
-in one sweep. A slice ends at the end of a pass, so no slice ages a chunk twice. The granule is the
-chunk: one unmap and one restore fault per chunk, over every run on its run list.
+so the chunks a committed draw needs are not crowded out by those it does not. While a committed
+draw is short (a draw found too few free pages since the draw room last opened, so memmgr evicts
+for frames), a slice also finds the chunks with no accessed page in one sweep, the older of those
+whose eviction frees a page above the growth floor taking the place of the younger, and posts,
+beside the cold chunks, a younger one whose eviction frees a page above the growth floor for each
+demand chunk's pages the draw room lacks, less those already in flight: one, while the room is
+short, since a held draw needs at most a chunk's pages, and another once that one's store pages
+leave the room short still. Such a slice gives its job slots to the victims it found highest first
+by whether their eviction frees a page above the growth floor, then by age up to cold, those alike
+in the order the sweep found them, so the draw's need overrides the sweep's order across budget
+nodes within the slice. That bends the weighting of Floors and weights only as far as the draw
+needs: the nodes' reclaim rates still decide which nodes a pass sweeps, and so which chunks a slice
+can find at all, and a short draw lasts only until the draw room opens. Outside a short draw a slice
+gives its job slots to the victims in the order it found them. When a whole pass of the clock has
+ended since the draw was found short, and since a slice last found such a chunk with no accessed
+page in a sweep that eviction would take (one above the floors of its node's chain, and not kept
+from it as below), without finding one, a slice finds every resident chunk, those accessed since the
+last sweep too, and posts one of them the same way. Neither takes the chunk the held draw's fault
+backs, nor a committed chunk restored while the draw is short, a bounded number of them, the oldest
+giving way ([docs/limits.md](../../../docs/limits.md) § memmgr): a chunk taken again once its entry
+gave way is restored once more and protected again, so the overflow costs a restore and no more. The
+draw room's opening ends all of this. So a held commit overrun waits for no chunk to turn cold:
+while a committed chunk is evictable it waits at most two passes of the clock and one compression,
+where the writer, keeping its committed chunks accessed, would otherwise hold it until oomd stops
+the job with swap free. A short draw's commitment was admitted against the allowance, which counts
+the swap a committed chunk's eviction takes, and a job slot is free, so taking a chunk accessed
+since the last sweep there breaks no promise and costs that chunk one restore fault. The victims a
+slice finds and posts no job for are kept, a bounded number, for direct reclaim; when the list is
+full, one whose eviction frees a page above the growth floor while memmgr evicts for frames takes
+the place of one whose eviction does not; at `CRITICAL` a slice finds the chunks with no accessed
+page in one sweep. A slice ends at the end of a pass, so no slice ages a chunk twice. The granule is
+the chunk: one unmap and one restore fault per chunk, over every run on its run list.
 
 **States.** memmgr unmaps a victim chunk with `SYS_MEM_UNMAP`, leaving its page tables, maps its
 runs into the job slot's input window of its own address space, and the chunk is evicting while the
@@ -1583,8 +1616,10 @@ compressed.
 it is declined: the kept victim of the greatest age first, checked again as resident, eligible,
 unaccessed for at least one sweep, and above the floors of its node's chain, and its pages' accessed
 bits read once more (`SYS_ASPACE_HARVEST`), since its age is the one the last sweep over it
-recorded: a set bit resets its age and passes it over. So a chunk accessed or restored since the
-last sweep is never taken and two processes cannot trade one chunk turn after turn. Any eligible
+recorded: a set bit resets its age and passes it over. So direct reclaim never takes a chunk
+accessed or restored since the last sweep, and two processes cannot trade one chunk turn after turn;
+only background eviction takes one, for a short committed draw once a whole pass has found no other,
+and never a committed chunk restored while that draw is short (Selection, above). Any eligible
 process's chunk may be taken, the faulting process's own included. For each, memmgr unmaps the
 chunk, maps its runs at the input window of a synchronous slot of its own, compresses it into that
 slot's output buffer with a hash table of its own, so it shares nothing with the worker, unmaps the

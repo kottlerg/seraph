@@ -958,6 +958,7 @@ ordering).
 
 ## Summarized By
 
+[programs/log/README.md](../../../programs/log/README.md),
 [runtime/ruststd/README.md](../../../runtime/ruststd/README.md),
 [Crash Block Format](../../crashd/docs/block-format.md),
 [services/logd/README.md](../README.md),

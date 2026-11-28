@@ -14,7 +14,8 @@
 # The later seed is an authority a tester takes: TESTER_SEEDS names, per
 # tester, the seed slots usertest hands it as its bootstrap caps (slot 0,
 # pwrmgr.shutdown, is usertest's own). The hello tester takes pwrmgr.deny to
-# check the delivery. See docs/testing.md § Per-program tester protocol.
+# check the delivery; the log tester takes logd.query and logd.control, which
+# it hands /programs/log. See docs/testing.md § Per-program tester protocol.
 #
 # Recipe lives under /config/svcmgr/tests/, which svcmgr does NOT scan.
 # To enable in a boot, copy this file into /config/svcmgr/services/
@@ -27,5 +28,5 @@ restart   = never
 critical  = no
 namespace = universal
 cwd       = /data
-env       = TESTERS=hello;shell TESTER_BOUND_MS=4000 TESTER_SEEDS=hello:1
-seed      = pwrmgr.shutdown pwrmgr.deny
+env       = TESTERS=hello;shell;log TESTER_BOUND_MS=4000 TESTER_SEEDS=hello:1;log:2,3
+seed      = pwrmgr.shutdown pwrmgr.deny logd.query logd.control

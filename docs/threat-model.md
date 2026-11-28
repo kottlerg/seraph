@@ -199,26 +199,23 @@ service executes as built, since procmgr verified it.
   names, logd's sink control and flush requests and a client's decode of their replies, memmgr's
   grant reply and label classes, a stream label, vfsd's boot device record, a stop source's
   candidates, procmgr's process and child list entries, a PCI function word, a `MINT_CLASS_SEND`
-  request's class name, an input event word and the reason a `QUERY_PROCESS` answer gives; CI's
-  gating `fuzz` job runs it as it runs `hwrng-protocol`.
+  request's class name, an input event word, the reason a `QUERY_PROCESS` answer gives, and the
+  decoders inside the syscall wrappers: a creator's bootstrap round, its positional slots and a
+  child's request (`bootstrap.rs`), devmgr's replies to a driver's ready, class and DMA calls
+  (`devmgr_client.rs`, `devmgr_dma_client.rs`), and procmgr's `MAKE_RESIDENT` and
+  `MAKE_PRIVATE` replies (`procmgr_debug_client.rs`); CI's gating `fuzz` job runs it as it runs
+  `hwrng-protocol`.
 - The `proofs` modules of `shared/ipc` prove the same decoders: a record and a history reply by
   their steps (each field at any offset of a payload past its longest key, and its length prefixes
   and each entry at any offset of any payload or reply) and whole to a short bound, each request,
   reply, slot entry, name, stop source, descriptor, list entry and candidate on every message or
-  word up to its bounds, each label, event word and process answer on every value, and each
-  snapshot part at every offset of a buffer past its size ([testing.md](testing.md) § Bounded
-  verification); CI's `kani` jobs run them.
-- Planned: property functions, fuzz targets and proof harnesses for the decoders of a received
-  message that sit inside `shared/ipc`'s syscall wrappers (`bootstrap.rs`'s rounds, and the reply
-  checks of `devmgr_client.rs`, `devmgr_dma_client.rs` and `procmgr_debug_client.rs`), in
-  [#680](https://github.com/kottlerg/seraph/issues/680) and
-  [#756](https://github.com/kottlerg/seraph/issues/756).
+  word up to its bounds, each label, event word and process answer on every value, each
+  snapshot part at every offset of a buffer past its size, and each syscall wrapper's decoder on
+  every message up to its bounds ([testing.md](testing.md) § Bounded verification); CI's `kani`
+  jobs run them.
 
 **Gaps.**
 
-- The decoders of a received message inside `shared/ipc`'s syscall wrappers (`bootstrap.rs`'s
-  rounds, and the reply checks of `devmgr_client.rs`, `devmgr_dma_client.rs` and
-  `procmgr_debug_client.rs`) have no property function, fuzz target or proof harness yet.
 - Each server's dispatcher checks its own labels, word counts, versions and badges; no shared layer
   checks them, and no review has yet covered every label of every service against this attacker. The
   audit of this section ([#680](https://github.com/kottlerg/seraph/issues/680)) is the first.

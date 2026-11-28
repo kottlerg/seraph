@@ -99,6 +99,8 @@ fn bytes_hold(input: &[u8], shape: u64)
     let body = input.get(META_WORDS * WORD..).unwrap_or_default();
     record_holds(input);
     record_holds(body);
+    record_round_trip_holds(input);
+    record_round_trip_holds(body);
     writer_holds(input);
     let payload = input.get(..RECORD_MAX_BYTES).unwrap_or(input);
     for off in 0..=payload.len().saturating_add(1)
@@ -123,11 +125,11 @@ fn bytes_hold(input: &[u8], shape: u64)
     for at in (0..=input.len()).step_by(WORD)
     {
         checkpoint_holds(input, at);
-        thread_holds(input, at);
+        thread_holds::<MAX_INPUT>(input, at);
     }
     for index in 0..=input.len() / ENTRY_BYTES
     {
-        entries_holds(input, u64::from(byte(shape, 1)), index);
+        entries_holds::<MAX_INPUT>(input, u64::from(byte(shape, 1)), index);
     }
 }
 
@@ -151,8 +153,10 @@ fn messages_hold(words: &[u64], shape: u64)
     for index in 0..=SLOTS_PAGE
     {
         slot_entry_holds(&msg, index);
+        slot_round_trip_holds(&msg, index);
     }
     history_holds(&msg);
+    history_round_trip_holds(&msg);
     for offset in 0..=data.len()
     {
         history_step_holds(&msg, offset, usize::from(byte(shape, 4)));
@@ -274,15 +278,27 @@ pub(crate) fn span_holds(start: u16, len: u16, payload: &[u8])
     }
 }
 
-/// One length-prefixed part by its own reading: the `width`-byte
+/// One length-prefixed part by its own reading: the `width`-byte (1 or 2)
 /// little-endian length at `off`, and the bytes it counts, inside `payload`.
 fn part(payload: &[u8], off: usize, width: usize) -> Result<(Span, usize), Malformed>
 {
-    let len = le(payload, off, width).ok_or(Malformed::Overrun)?;
+    let at = |i: usize| {
+        off.checked_add(i)
+            .and_then(|at| payload.get(at))
+            .copied()
+            .ok_or(Malformed::Overrun)
+    };
+    let len = if width == 1
+    {
+        usize::from(at(0)?)
+    }
+    else
+    {
+        usize::from(u16::from_le_bytes([at(0)?, at(1)?]))
+    };
     let start = off.checked_add(width).ok_or(Malformed::Overrun)?;
-    let end = usize::try_from(len)
-        .ok()
-        .and_then(|len| start.checked_add(len))
+    let end = start
+        .checked_add(len)
         .filter(|&end| end <= payload.len())
         .ok_or(Malformed::Overrun)?;
     let span = Span {
@@ -391,8 +407,7 @@ pub(crate) fn fields_step_holds(payload: &[u8], off: usize)
 /// A whole record: [`Record::decode`] refuses a payload longer than
 /// [`RECORD_MAX_BYTES`], then one whose message or fields it cannot read, and
 /// one whose last field ends before the payload does; it takes every other,
-/// whose message and fields, in order, are those of the payload, and which
-/// [`RecordWriter`] writes again to the same bytes from them.
+/// whose message and fields, in order, are those of the payload.
 pub(crate) fn record_holds(payload: &[u8])
 {
     let got = Record::decode(payload);
@@ -450,7 +465,6 @@ pub(crate) fn record_holds(payload: &[u8])
         same(record.message(), message.of(payload)),
         "a record's message was misread"
     );
-    let mut writer = RecordWriter::with_message_bytes(record.message());
     let mut off = start;
     for got in record.fields()
     {
@@ -465,7 +479,6 @@ pub(crate) fn record_holds(payload: &[u8])
         {
             return;
         };
-        writer.field_bytes(got.key, got.value);
         off = next;
     }
     assert_eq!(
@@ -473,6 +486,22 @@ pub(crate) fn record_holds(payload: &[u8])
         payload.len(),
         "a record's walk stopped before its last field"
     );
+}
+
+/// A record [`Record::decode`] takes, [`RecordWriter`] writes again to the
+/// same bytes from its message and fields, unclipped.
+pub(crate) fn record_round_trip_holds(payload: &[u8])
+{
+    let Ok(record) = Record::decode(payload)
+    else
+    {
+        return;
+    };
+    let mut writer = RecordWriter::with_message_bytes(record.message());
+    for field in record.fields()
+    {
+        writer.field_bytes(field.key, field.value);
+    }
     assert!(!writer.clipped(), "a record did not fit its own writer");
     assert_eq!(
         writer.as_bytes(),
@@ -812,6 +841,17 @@ pub(crate) fn slot_entry_holds(reply: &IpcMessage, index: usize)
         name.get(..name_len),
         "a slot's name was misread"
     );
+}
+
+/// A slot entry [`slot_entry`] takes, pushed to a page by [`SlotPage::push`],
+/// is read again from the page's reply as it was.
+pub(crate) fn slot_round_trip_holds(reply: &IpcMessage, index: usize)
+{
+    let Some(entry) = slot_entry(reply, index)
+    else
+    {
+        return;
+    };
     let mut page = SlotPage::default();
     let pushed = page.push(&SlotFields {
         badge: entry.badge,
@@ -958,23 +998,22 @@ pub(crate) fn history_step_holds(reply: &IpcMessage, offset: usize, left: usize)
 }
 
 /// A whole `QUERY_HISTORY` reply: [`HistoryEntries`] yields its entries from
-/// word 0, at most the label's count, each as its own reading gives it, and a
-/// page [`HistoryPage::push`] writes of them yields the same entries.
+/// word 0, at most the label's count, each as its own reading gives it.
 pub(crate) fn history_holds(reply: &IpcMessage)
 {
-    let mut page = HistoryPage::default();
     let mut offset = 0;
     let mut read = 0usize;
     for got in HistoryEntries::new(reply)
     {
         let entry = history_entry(reply, offset);
-        assert_eq!(entry.map(|(view, _)| view), Ok(got), "an entry was misread");
-        let Ok((_, next)) = entry
+        assert!(entry.is_ok(), "a walk yielded an unreadable entry");
+        let Ok((view, next)) = entry
         else
         {
             return;
         };
-        assert!(page.push(&got), "an entry of a reply did not fit a page");
+        assert!(same(got.bytes, view.bytes), "an entry's bytes were misread");
+        assert_eq!(head(&got), head(&view), "an entry's header was misread");
         offset = next;
         read = read.saturating_add(1);
     }
@@ -982,6 +1021,17 @@ pub(crate) fn history_holds(reply: &IpcMessage)
         read <= reply_count(reply.label),
         "a walk yielded past its count"
     );
+}
+
+/// The entries of a `QUERY_HISTORY` reply, pushed to a page by
+/// [`HistoryPage::push`], are read again from the page's reply as they were.
+pub(crate) fn history_round_trip_holds(reply: &IpcMessage)
+{
+    let mut page = HistoryPage::default();
+    for got in HistoryEntries::new(reply)
+    {
+        assert!(page.push(&got), "an entry of a reply did not fit a page");
+    }
     let again = page.reply(false);
     let mut rebuilt = HistoryEntries::new(&again);
     for got in HistoryEntries::new(reply)
@@ -1023,8 +1073,11 @@ fn pages_of(bytes: u128) -> u128
 /// runs and `tail` bytes after them: the header, 32 bytes an entry, the tail.
 fn layout_bytes(entries: u128, tail: u128) -> u128
 {
+    // An entry is 32 bytes, so the product is a shift; `entries` is at most
+    // `2 * u64::MAX` here, so it cannot overflow.
     entries
-        .saturating_mul(ENTRY_BYTES as u128)
+        .checked_shl(ENTRY_BYTES.trailing_zeros())
+        .unwrap_or(u128::MAX)
         .saturating_add(HEADER_BYTES as u128)
         .saturating_add(tail)
 }
@@ -1152,10 +1205,11 @@ fn entry_words(entry: &[u8]) -> [u64; 4]
 /// [`RegionEntry::decode`] reads region `index` as the four words of entry
 /// `index`, and [`Run::decode`] run `index` after `regions` regions as those of
 /// entry `regions + index`, each refusing an entry not all in `bytes`; each
-/// encoder writes what its decoder takes to the same bytes.
-pub(crate) fn entries_holds(bytes: &[u8], regions: u64, index: usize)
+/// encoder writes what its decoder takes to the same bytes, into a buffer of
+/// `N` bytes, at least `bytes.len()`.
+pub(crate) fn entries_holds<const N: usize>(bytes: &[u8], regions: u64, index: usize)
 {
-    let mut out = [0u8; MAX_INPUT];
+    let mut out = [0u8; N];
     let out = out.get_mut(..bytes.len()).unwrap_or_default();
     let region = entry_in(bytes, Some(index));
     match RegionEntry::decode(bytes, index)
@@ -1212,8 +1266,9 @@ pub(crate) fn entries_holds(bytes: &[u8], regions: u64, index: usize)
 /// state after the register file padded to 8; it refuses a record not all in
 /// `bytes` with its padding, and returns the byte after the padded extended
 /// state. [`ThreadRecord::encode`] writes a record it takes to the same head
-/// and bytes, its padding zeroed, ending at the same byte.
-pub(crate) fn thread_holds(bytes: &[u8], at: usize)
+/// and bytes, its padding zeroed, ending at the same byte, into a buffer of
+/// `N` bytes, at least `bytes.len()`.
+pub(crate) fn thread_holds<const N: usize>(bytes: &[u8], at: usize)
 {
     let got = ThreadRecord::decode(bytes, at);
     let w = |i: usize| {
@@ -1259,7 +1314,7 @@ pub(crate) fn thread_holds(bytes: &[u8], at: usize)
         ext_bytes.is_some_and(|r| same(record.ext, r)),
         "a thread's extended state was misread"
     );
-    let mut out = [0xA5u8; MAX_INPUT];
+    let mut out = [0xA5u8; N];
     let out = out.get_mut(..bytes.len()).unwrap_or_default();
     assert_eq!(
         record.encode(out, at),

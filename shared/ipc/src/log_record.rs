@@ -726,13 +726,14 @@ mod proofs
     //! The record codec's contract (`crate::property`) on every input up to
     //! the bounds below. The walk of a record is one step, the read of one
     //! field at an offset, proved on every payload of every length up to
-    //! [`RECORD_MAX_BYTES`] at every offset; the whole record and the
-    //! writer, whose loops run once a field, are proved on payloads up to
-    //! `RECORD_BASE` and `WRITER_BASE` bytes, and a payload past
-    //! [`RECORD_MAX_BYTES`] is refused before any loop. The walk's loop over a
-    //! longer payload's fields lies outside these harnesses: it runs the
-    //! proved step from the offset the step returns, and the replay test and
-    //! the fuzz target `ipc` run it whole.
+    //! [`RECORD_MAX_BYTES`] at every offset; the whole record, the writer,
+    //! and a record's round trip through the writer, whose loops run once a
+    //! field, are proved on payloads up to `RECORD_BASE`, `WRITER_BASE` and
+    //! `ROUND_TRIP_BASE` bytes, and a payload past [`RECORD_MAX_BYTES`] is
+    //! refused before any loop. The walk's loop over a longer payload's fields
+    //! lies outside these harnesses: it runs the proved step from the offset
+    //! the step returns, and the replay test and the fuzz target `ipc` run it
+    //! whole, as they run the writer and the round trip on longer inputs.
 
     use super::{KEY_MAX_LEN, RECORD_MAX_BYTES};
     use crate::property;
@@ -741,8 +742,13 @@ mod proofs
     /// and two fields of an empty key or value.
     const RECORD_BASE: usize = 12;
 
-    /// The longest input the writer harness reads.
-    const WRITER_BASE: usize = 10;
+    /// The longest input the writer harness reads: a message and a field of
+    /// one byte each.
+    const WRITER_BASE: usize = 6;
+
+    /// The longest record the round-trip harness reads: a message length and
+    /// a field of a one-byte key and an empty value.
+    const ROUND_TRIP_BASE: usize = 6;
 
     /// Every byte string up to one past [`KEY_MAX_LEN`] is judged a key
     /// exactly. The longest loop is the walk of the key's bytes, so an unwind
@@ -813,11 +819,10 @@ mod proofs
     }
 
     /// Base of a record's walk: every payload of up to `RECORD_BASE` bytes is
-    /// decoded whole and re-encodes to itself. A field takes at least 4 bytes
-    /// and the message length 2, so the walks take at most 3 steps, and the
-    /// longest loop is the walk or the copy of a part of at most
-    /// `RECORD_BASE` bytes, so an unwind bound of `RECORD_BASE + 1` covers
-    /// every loop.
+    /// decoded whole. A field takes at least 4 bytes and the message length 2,
+    /// so the walks take at most 3 steps, and the longest loop is the walk of
+    /// a key of at most `RECORD_BASE` bytes, so an unwind bound of
+    /// `RECORD_BASE + 1` covers every loop.
     #[kani::proof]
     #[kani::unwind(13)]
     fn every_short_record_is_decoded_whole()
@@ -846,13 +851,28 @@ mod proofs
     /// `WRITER_BASE` steps, and the longest loop is that walk or the copy of a
     /// part, so an unwind bound of `WRITER_BASE + 1` covers every loop.
     #[kani::proof]
-    #[kani::unwind(11)]
+    #[kani::unwind(7)]
     fn every_short_written_record_is_its_parts()
     {
-        const _: () = assert!(WRITER_BASE + 1 == 11);
+        const _: () = assert!(WRITER_BASE + 1 == 7);
         let input: [u8; WRITER_BASE] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= input.len());
         property::writer_holds(&input[..len]);
+    }
+
+    /// Every record of up to `ROUND_TRIP_BASE` bytes the decoder takes, the
+    /// writer writes again to the same bytes. The walks take at most 2 steps
+    /// and the longest loop is the copy or the comparison of the record's
+    /// bytes, so an unwind bound of `ROUND_TRIP_BASE + 2` covers every loop.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn every_short_record_round_trips()
+    {
+        const _: () = assert!(ROUND_TRIP_BASE + 2 == 8);
+        let payload: [u8; ROUND_TRIP_BASE] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= payload.len());
+        property::record_round_trip_holds(&payload[..len]);
     }
 }

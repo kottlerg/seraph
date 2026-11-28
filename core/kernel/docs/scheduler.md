@@ -14,7 +14,8 @@ before they share one (§ SMT Awareness).
 The scheduler interacts with two subsystems:
 
 - **IPC** — IPC parks and wakes threads through the scheduler's park, un-commit, wake and
-  park-episode primitives and performs no direct context switch; the scheduler's timer path and
+  park-episode primitives and switches only through the scheduler's `schedule()` and
+  `schedule_passing`; the scheduler's timer path and
   death notification in turn call into IPC objects (see
   [ipc-internals.md § IPC Scheduling Interaction](ipc-internals.md#ipc-scheduling-interaction))
 - **Architecture layer** — context save/restore and the preemption timer are implemented
@@ -622,6 +623,18 @@ blocks in the same syscall (`WakeHint::Sync`) leaves the thread to run at once; 
 thread runs on the turn its caller lent (§ Time Slice Policy), and the pass is what bounds the
 wait of a fair thread's call to a fair service (§ Service Call Latency)
 ([scheduling-internals.md](scheduling-internals.md) § Target CPU selection, "The pass").
+
+A pass whose waker blocks in the same syscall, as a call that finds a receiver parked and a
+`SYS_IPC_REPLY_RECV` whose receive parks make it, is the direct switch: the waker's `schedule()`
+switches straight to the passed thread, with no link into the front segment and no selection,
+when the thread linked there would be the next one dispatched: no RT thread is queued on the CPU,
+and no earlier pass waits in the front segment. Otherwise the thread is linked as the pass links
+it, and the selection runs as for any other wake. A priority or affinity change, a stop, a hold or
+an exit that reaches the thread between the wake and its dispatch makes it be linked as a wake made
+at that moment would link it, and the CPU runs its idle thread, which selects at once. The order
+in which the CPU runs its threads is the one the link and the selection give
+([scheduling-internals.md](scheduling-internals.md) § Wake Protocol Invariants, "The direct
+switch").
 
 A synchronous wake that does not pass places its thread by its waker too. A call that finds a
 receiver parked, and a fault delivery that finds a handler parked, wake it with `WakeHint::Sync`
@@ -1358,8 +1371,9 @@ A fair thread's call to a fair service is not delayed by the fair threads queued
 the rule of § Thread Assignment and the turn of § Time Slice Policy:
 
 - **The rule.** The call, the reply and a fault delivery pass the woken thread: it is linked on
-  its waker's CPU ahead of every fair thread queued there. The thread runs on its caller's turn,
-  which the call moved to it, and the reply moves what is left back.
+  its waker's CPU ahead of every fair thread queued there, or, when the waker blocks and nothing
+  queued there runs first, switched to directly (§ Thread Assignment). The thread runs on its
+  caller's turn, which the call moved to it, and the reply moves what is left back.
 - **The bound.** For a fair thread T that calls a fair server S, while T's turn lasts, the call
   completes within the time S's request path takes, two switches, and the RT work on the CPUs
   that run S and T meanwhile, plus, when no receive thread of S is parked at the call, the

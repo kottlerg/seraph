@@ -311,7 +311,8 @@ struct Source
 }
 
 /// The name of the process `badge` names, from `LIST_PROCESSES`, sent with
-/// the time left of the dump's deadline as its timeout.
+/// the time left of the calling thread's call deadline as its timeout: the
+/// dump's, or the teardown wait's (`crate::await_teardown`).
 pub fn process_name(badge: u64, authority: u64, ipc_buf: *mut u64) -> Result<Vec<u8>, Outcome>
 {
     // A page that resumes after `badge - 1` starts at `badge` while it lives.

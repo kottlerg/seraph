@@ -8144,13 +8144,16 @@ fn place_unpinned(view: &impl WakeView, exclude: Option<usize>, hint: WakeHint) 
     // waker's CPU when that CPU queues nothing else and the woken thread does
     // not outrank the waker, or outranks it but answers a caller that can move
     // with `SYS_IPC_REPLY_RECV`: it is then the thread this CPU's `schedule()`
-    // dispatches when the waker blocks, and the waker's reply wake, which
-    // returns it here, does not wait behind it past a slice: a
-    // reply-and-receive that runs on sends an RT caller to another CPU
-    // (wake_replied), and passes a fair one as it would on any CPU the
-    // server ran on, where a pull can take it. A waker that cannot move (hard affinity, or a fault
-    // delivery, whose reply wakes it before the handler's receive) is never
-    // left behind a woken thread that outranks it: the other rules then leave
+    // dispatches when the waker blocks. The waker's reply wake, which
+    // returns it here, waits behind it no longer than on any other CPU: a
+    // woken thread that does not outrank the waker yields to it within a
+    // slice, and one that outranks it and replies while it runs on, with a
+    // plain reply or a reply-and-receive that does not park, sends an RT
+    // waker to another CPU (wake_replied) and passes a fair one, which runs
+    // when the server blocks or a pull takes it, as on any CPU the server
+    // ran on. A waker that cannot move (hard affinity, or a fault delivery,
+    // whose reply wakes it before the handler's receive) is never left
+    // behind a woken thread that outranks it: the other rules then leave
     // this CPU out. The prediction is read only when the rank check fails and
     // the waker can move.
     let exclude = if hint == WakeHint::Sync
@@ -12595,8 +12598,8 @@ mod placement_tests
     // fair thread ahead of it; or an RT thread passed, or the woken thread
     // placed on the waker's CPU ahead of a thread queued there while another
     // CPU idles when it is no pass (an RT thread, or one outranking a waker it
-    // answers with a plain reply, whose reply wake would then wait behind it
-    // past a slice), which falls through to the other rules.
+    // does not predict to answer with a reply-and-receive), which falls
+    // through to the other rules.
     #[test]
     fn a_queued_thread_or_an_outranked_waker_sends_a_sync_wake_to_the_other_rules()
     {

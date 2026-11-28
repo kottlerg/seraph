@@ -64,14 +64,13 @@ them through `ipc::serve` ([shared/ipc/README.md](../shared/ipc/README.md) § Se
 whose turn ends with its reply leaves the reply for the loop's next receive to send this way, and a
 handler with work after its reply, or a loop with work before its next receive, sends it first. A
 loop that is its endpoint's one receiving thread sends it with a receive that does not wait, holding
-any call that receive binds for its next turn, so no RT caller's reply waits behind work: a plain
-reply from a server that outranks its caller and last received through `SYS_IPC_REPLY_RECV` leaves
-the caller's wake queued on its CPU until it parks. A fair caller of an RT server is passed onto the
-server's CPU after either send, and runs when the server parks, or on an idle CPU that pulls it
-within the idle pull's bound of 2 + 2k + 2d + 2r + w idle ticks
-([scheduler.md](../core/kernel/docs/scheduler.md) § Load Balancing). A thread of a multi-threaded
-server sends it alone, so a waiting call stays queued for the next free thread (§ Multi-threaded
-servers).
+any call that receive binds for its next turn, so no RT caller's reply waits behind work. That send
+places the caller's wake as a plain reply does: an RT caller the server outranks goes to another
+CPU, and a fair caller of an RT server is passed onto the server's CPU, and runs when the server
+parks, or on an idle CPU that pulls it within the idle pull's bound of 2 + 2k + 2d + 2r + w idle
+ticks ([scheduler.md](../core/kernel/docs/scheduler.md) § Load Balancing). A thread of a
+multi-threaded server sends it alone, so a waiting call stays queued for the next free thread
+(§ Multi-threaded servers).
 
 A server that needs to delegate work may make a downstream call before replying: the pending reply
 stays bound to the receiving thread until that thread replies, and the downstream call does not

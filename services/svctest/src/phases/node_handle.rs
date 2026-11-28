@@ -57,8 +57,12 @@ const LIMIT_BIT: u64 = 1 << 5;
 /// How long the phase waits for a limit event, and the child for its max to
 /// be lowered. A test wait bound.
 const EVENT_WAIT: Duration = Duration::from_secs(60);
-/// Polls for a dead child's handle state to go. A test wait bound.
-const STATE_POLLS: u32 = 256;
+/// How long the phase waits for a dead child's handle state to go. A test
+/// wait bound: a `DESTROY_PROCESS` of a child procmgr's reaper has already
+/// taken replies before that reap's `PROCESS_DIED` reaches memmgr, so the
+/// state can outlive the reply (#1795; once a destroy's reply follows the
+/// reclaim, the state is gone at the reply).
+const STATE_WAIT: Duration = Duration::from_secs(10);
 /// `max` word of a node with no max.
 const NO_MAX: u64 = u64::MAX;
 
@@ -642,23 +646,24 @@ fn lowered_reclaims_nothing(node: u64, sig: u64, own: u64, set: u64)
 }
 
 /// The handle `handle` (`whose`, for the messages) is refused within
-/// [`STATE_POLLS`] polls of its owner's destroy; then delete it.
+/// [`STATE_WAIT`] of its owner's destroy; then delete it.
 fn gone_with_child(handle: u64, whose: &str)
 {
     let query = IpcMessage::new(memmgr_labels::NODE_QUERY_USAGE);
-    let gone = (0..STATE_POLLS).any(|_| {
+    let start = Instant::now();
+    loop
+    {
         let reply = call(handle, &query, "NODE_QUERY_USAGE after the child's destroy");
         if reply.label == memmgr_errors::INVALID_ARGUMENT
         {
-            return true;
+            break;
         }
+        assert!(
+            start.elapsed() < STATE_WAIT,
+            "the handle of {whose} still served {STATE_WAIT:?} after the child's destroy"
+        );
         std::thread::yield_now();
-        false
-    });
-    assert!(
-        gone,
-        "the handle of {whose} still served after the child's destroy"
-    );
+    }
     let _ = syscall::cap_delete(handle);
 }
 
@@ -679,7 +684,7 @@ fn node_child_main() -> !
 {
     use std::process::exit;
 
-    touch_stack();
+    std::os::seraph::thread::touch_stack::<CHILD_STACK_TOUCH>();
     let max = match budget::memory_usage()
     {
         Some((_, max, _)) if max != NO_MAX => max,
@@ -770,14 +775,4 @@ fn fill_to(max: u64)
         }
     }
     exit(CHILD_FILL_FAILED);
-}
-
-/// Write [`CHILD_STACK_TOUCH`] bytes of the calling thread's stack, so that
-/// memmgr backs them now.
-#[inline(never)]
-fn touch_stack()
-{
-    let mut pad = [0u8; CHILD_STACK_TOUCH];
-    pad.fill(1);
-    std::hint::black_box(&mut pad);
 }

@@ -23,7 +23,7 @@
 //! node until the phase releases it.
 
 use std::os::seraph::startup_info;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors, procmgr_labels};
 
@@ -68,9 +68,12 @@ const DONATION_END_BIT: u64 = 1 << 6;
 /// How long the phase waits for an event or for the holder's call. A test
 /// wait bound.
 const EVENT_WAIT: Duration = Duration::from_secs(60);
-/// Polls for a charge to leave a node after its holder's or owner's death,
-/// each after a recheck of memmgr's deferred list. A test wait bound.
-const SETTLE_POLLS: u32 = 256;
+/// How long the phase waits for a charge to leave a node after its holder's
+/// or owner's death, rechecking memmgr's deferred list before each read. A
+/// test wait bound: a `DESTROY_PROCESS` of a holder procmgr's reaper has
+/// already taken replies before that reap's `PROCESS_DIED` reaches memmgr
+/// (#1795).
+const SETTLE_WAIT: Duration = Duration::from_secs(10);
 /// The badge of the holder's creator endpoint.
 const HOLDER_BADGE: u64 = 0xC4A5;
 /// `max` word of a node with no max.
@@ -222,19 +225,24 @@ fn await_donation_end(sig: u64, what: &str)
 }
 
 /// Whether the subtree of the node of `handle` reads `pages` within
-/// [`SETTLE_POLLS`] polls, each after a recheck of memmgr's deferred list,
+/// [`SETTLE_WAIT`], each read after a recheck of memmgr's deferred list,
 /// on which a dead process's runs the kernel still held wait.
 fn settles_to(handle: u64, pages: u64, what: &str) -> bool
 {
-    (0..SETTLE_POLLS).any(|_| {
+    let start = Instant::now();
+    loop
+    {
         crate::phases::memmgr::recheck_deferred();
         if node_usage(handle, what).2 == pages
         {
             return true;
         }
+        if start.elapsed() >= SETTLE_WAIT
+        {
+            return false;
+        }
         std::thread::yield_now();
-        false
-    })
+    }
 }
 
 /// svctest as client and server: a grant charged through a charge-only

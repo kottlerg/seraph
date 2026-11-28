@@ -497,3 +497,38 @@ mod tests
         assert_eq!(spans(0, &[u64::MAX, 1], 0, 1), None);
     }
 }
+
+#[cfg(kani)]
+mod proofs
+{
+    //! The contract of memmgr's capture descriptors and destination
+    //! (`crate::property`) on every input: a descriptor of any four words,
+    //! and a destination of any offset, page range and capabilities' page
+    //! counts, up to the [`MSG_CAP_SLOTS_MAX`] capabilities a message holds.
+    //! A `CAPTURE_CHUNKS` reply's walk over its descriptors is the caller's
+    //! and lies outside these harnesses.
+
+    use syscall_abi::MSG_CAP_SLOTS_MAX;
+
+    use crate::property;
+
+    /// Every descriptor is read exactly and re-encodes to its words. No loop.
+    #[kani::proof]
+    fn every_descriptor_is_read_exactly()
+    {
+        property::descriptor_holds(kani::any());
+    }
+
+    /// Every destination is split into its caps' spans exactly or refused.
+    /// The longest loop is the walk of the caps, so an unwind bound of
+    /// `MSG_CAP_SLOTS_MAX + 2` covers it.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn every_destination_is_split_exactly()
+    {
+        let pages: [u64; MSG_CAP_SLOTS_MAX] = kani::any();
+        let count: usize = kani::any();
+        kani::assume(count <= pages.len());
+        property::dest_spans_holds(kani::any(), &pages[..count], kani::any(), kani::any());
+    }
+}

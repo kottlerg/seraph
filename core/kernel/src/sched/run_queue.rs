@@ -3570,6 +3570,43 @@ mod tests
         }
     }
 
+    // Defect caught (#1792): a direct switch refused at its flip (a priority
+    // write made the passed thread RT, or an affinity write sent it to another
+    // CPU, or a stop took it) that leaves it on no queue, so it never runs, or
+    // links it where the idle thread this CPU switches to does not find it
+    // first, or disturbs the threads queued behind it. From every state in
+    // which the selection takes the passed thread directly, its relink (the
+    // wake's own link, with its current level) is dequeued first when it is
+    // linked here, and the threads queued here drain as they would have.
+    #[test]
+    fn a_refused_direct_switch_links_the_thread_and_leaves_the_queue_to_idle()
+    {
+        for steps in step_sequences()
+        {
+            let undisturbed = Built::new(&steps);
+            if !pass_runs_next(&undisturbed.sched)
+            {
+                continue;
+            }
+            let baseline = undisturbed.drain(&[]);
+            // Made RT by a priority write: linked here, at its level's tail.
+            let rt = Built::new(&steps);
+            let mut passed = make_tcb();
+            let passed = &raw mut *passed;
+            // SAFETY: single-threaded test; passed is a live boxed TCB, unlinked.
+            assert!(unsafe {
+                rt.sched
+                    .enqueue_woken(passed, RT_PRIORITY_MIN, WakeLink::Front)
+            });
+            let mut expected = vec![rt.pool.len()];
+            expected.extend(baseline.iter().copied());
+            assert_eq!(rt.drain(&[passed]), expected, "steps {steps:?}");
+            // Sent elsewhere or stopped: nothing linked here.
+            let elsewhere = Built::new(&steps);
+            assert_eq!(elsewhere.drain(&[]), baseline, "steps {steps:?}");
+        }
+    }
+
     // Defect caught (#1732): a busy CPU's pull that takes a passed thread from
     // the CPU it runs on next, so its call or reply waits behind the puller's
     // work; an idle CPU that cannot pull a caller passed behind a server that

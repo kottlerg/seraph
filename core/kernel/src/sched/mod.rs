@@ -8781,10 +8781,11 @@ fn outgoing_may_wait(sched: &PerCpuScheduler, current: *mut ThreadControlBlock) 
 /// dequeued; it hands `passed` back to the head of the fair queue when its
 /// registers are not yet published to an outgoing thread that may not wait for
 /// them, as that flip's deferred dispatch does; and it links `passed` as a
-/// wake made now would ([`link_passed_locked`]) when a priority or affinity
+/// wake made now would ([`link_passed_held`]) when a priority or affinity
 /// write since the reservation leaves it no pass here, or a stop, a hold or an
 /// exit has taken it. Returns whether `passed` runs; when it does not, this
-/// CPU's idle thread is claimed in its place, before any link. Every path
+/// CPU's idle thread is claimed in its place, after the link and before the
+/// thread's `sched_lock` is released. Every path
 /// releases the reservation's pin, once `passed` is current here or linked.
 ///
 /// # Safety
@@ -8816,8 +8817,13 @@ unsafe fn flip_passed(
         && links_front_here(unsafe { locked_link_cpu(passed, cpu) }, cpu, priority);
     if !runs_here
     {
-        // Idle is claimed before the link, so a CPU that dequeues the thread
-        // never finds it still current here.
+        // The link first, so the thread is never Ready on no queue and idle
+        // finds it queued here at once; then the idle claim, before the
+        // thread's sched_lock is released, so a CPU that dequeues it meanwhile
+        // waits at its own flip, on that lock, until it is current nowhere.
+        // SAFETY: passed is the reserved thread, pinned, linked nowhere; its
+        // sched_lock is held and no CPU lock; cpu is this CPU.
+        let after = unsafe { link_passed_held(passed, cpu) };
         // SAFETY: paired with the unlock_raw below, which restores the
         // disabled state this lock_raw finds.
         let relock = unsafe { sched.lock.lock_raw() };
@@ -8825,9 +8831,10 @@ unsafe fn flip_passed(
         unsafe { set_running(sched, sched.idle()) };
         // SAFETY: paired with the lock_raw above; interrupts stay disabled.
         unsafe { sched.lock.unlock_raw(relock) };
-        // SAFETY: passed is the reserved thread, pinned, current nowhere now,
-        // its sched_lock held with ns; cpu is this CPU.
-        unsafe { link_passed_locked(passed, cpu, ns) };
+        // SAFETY: paired with the lock_raw above.
+        unsafe { lock.unlock_raw(ns) };
+        // SAFETY: after is link_passed_held's, whose sched_lock is released.
+        unsafe { finish_passed_link(passed, after) };
         return false;
     }
     // `context_saved` cannot return to 0 once read as 1 here: `passed` is
@@ -8895,22 +8902,36 @@ unsafe fn flip_passed(
     true
 }
 
+/// What [`link_passed_held`] leaves owed once `passed`'s `sched_lock` is
+/// released.
+#[cfg(not(test))]
+#[derive(Clone, Copy)]
+enum AfterPassedLink
+{
+    /// Linked on this CPU: wake it if it idles.
+    WakeCpu(usize),
+    /// Stopped: nothing.
+    Nothing,
+    /// Exited: the pin's release, the last touch of the thread.
+    ReleasePin,
+}
+
 /// Link `passed`, the thread a [`wake_passing`] reserved, as a wake made now
-/// would link it, when `schedule_passing` does not run it: in this CPU's front
-/// segment while it is still `Ready` at a fair level and admitted here, else at
-/// the tail of its level's queue on the CPU its affinity names (a fresh turn
-/// there), and not at all once a stop, a hold or an exit has taken it. Then
-/// releases the reservation's pin and the thread's `sched_lock`.
+/// would link it, under its `sched_lock`, which the caller holds and
+/// releases: in this CPU's front segment while it is still `Ready` at a fair
+/// level and admitted here, else at the tail of its level's queue on the CPU
+/// its affinity names (a fresh turn there), and not at all once a stop, a hold
+/// or an exit has taken it. Releases the reservation's pin, except for an
+/// `Exited` thread, whose release is the last touch after the unlock; the
+/// return says what [`finish_passed_link`] owes after the unlock.
 ///
 /// # Safety
-/// `passed` is the reserved thread, still pinned, linked nowhere and current
-/// on no CPU; the caller holds its `sched_lock`, whose saved flags `ns` are,
-/// and no CPU lock; `cpu` is this CPU; interrupts are disabled.
+/// `passed` is the reserved thread, still pinned and linked nowhere; the
+/// caller holds its `sched_lock` and no CPU lock; `cpu` is this CPU;
+/// interrupts are disabled.
 #[cfg(not(test))]
-unsafe fn link_passed_locked(passed: *mut ThreadControlBlock, cpu: usize, ns: u64)
+unsafe fn link_passed_held(passed: *mut ThreadControlBlock, cpu: usize) -> AfterPassedLink
 {
-    // SAFETY: passed is valid, pinned (contract).
-    let lock = unsafe { &(*passed).sched_lock };
     // SAFETY: passed valid; state is written under its sched_lock, held here.
     let state = unsafe { (*passed).state };
     match state
@@ -8949,20 +8970,11 @@ unsafe fn link_passed_locked(passed: *mut ThreadControlBlock, cpu: usize, ns: u6
             unsafe { release_wake_pin(passed) };
             // SAFETY: paired with the lock_raw above.
             unsafe { target.lock.unlock_raw(saved) };
-            // SAFETY: paired with the caller's lock_raw (contract).
-            unsafe { lock.unlock_raw(ns) };
-            // SAFETY: link_cpu is below CPU_COUNT.
-            unsafe { wake_idle_cpu(link_cpu) };
+            AfterPassedLink::WakeCpu(link_cpu)
         }
         // A dealloc took it: the pin's release is the last touch, after the
         // unlock, as in wake_linking's Exited arm.
-        ThreadState::Exited =>
-        {
-            // SAFETY: paired with the caller's lock_raw (contract).
-            unsafe { lock.unlock_raw(ns) };
-            // SAFETY: the pin keeps passed valid until this release.
-            unsafe { release_wake_pin(passed) };
-        }
+        ThreadState::Exited => AfterPassedLink::ReleasePin,
         // A stop or a hold took it (its commit unlinks a Ready thread, here
         // one on no queue), or a state no reserved thread reaches.
         ThreadState::Stopped
@@ -8972,31 +8984,62 @@ unsafe fn link_passed_locked(passed: *mut ThreadControlBlock, cpu: usize, ns: u6
         {
             debug_assert!(
                 state == ThreadState::Stopped,
-                "link_passed_locked: reserved thread in state {state:?}"
+                "link_passed_held: reserved thread in state {state:?}"
             );
             // SAFETY: passed valid, pinned; released under its sched_lock, as
             // wake_linking's Stopped arm releases it.
             unsafe { release_wake_pin(passed) };
-            // SAFETY: paired with the caller's lock_raw (contract).
-            unsafe { lock.unlock_raw(ns) };
+            AfterPassedLink::Nothing
         }
     }
 }
 
-/// [`link_passed_locked`], taking `passed`'s `sched_lock` first: the fallback
-/// of a `schedule_passing` whose selection did not take the reserved thread.
+/// What a [`link_passed_held`] of `passed` owes after its `sched_lock` is
+/// released: the idle wake of the CPU it linked on, or the pin's release.
 ///
 /// # Safety
-/// As for [`link_passed_locked`], with no lock held.
+/// `after` is the return of a `link_passed_held` of `passed`, whose
+/// `sched_lock` the caller has since released; no lock is held.
+#[cfg(not(test))]
+unsafe fn finish_passed_link(passed: *mut ThreadControlBlock, after: AfterPassedLink)
+{
+    match after
+    {
+        AfterPassedLink::WakeCpu(link_cpu) =>
+        {
+            // SAFETY: link_cpu is below CPU_COUNT (locked_link_cpu).
+            unsafe { wake_idle_cpu(link_cpu) };
+        }
+        AfterPassedLink::Nothing =>
+        {}
+        AfterPassedLink::ReleasePin =>
+        {
+            // SAFETY: the pin keeps passed valid until this release (contract).
+            unsafe { release_wake_pin(passed) };
+        }
+    }
+}
+
+/// Link `passed`, the thread a [`wake_passing`] reserved, as a wake made now
+/// would ([`link_passed_held`]): the fallback of a `schedule_passing` whose
+/// selection did not take it.
+///
+/// # Safety
+/// `passed` is the reserved thread, still pinned, linked nowhere and current
+/// on no CPU; no lock is held; `cpu` is this CPU; interrupts are disabled.
 #[cfg(not(test))]
 unsafe fn link_passed(passed: *mut ThreadControlBlock, cpu: usize)
 {
     // SAFETY: passed is valid, pinned (contract).
     let lock = unsafe { &(*passed).sched_lock };
-    // SAFETY: released by link_passed_locked.
+    // SAFETY: paired with the unlock_raw below.
     let ns = unsafe { lock.lock_raw() };
     // SAFETY: the contract, with the sched_lock now held.
-    unsafe { link_passed_locked(passed, cpu, ns) };
+    let after = unsafe { link_passed_held(passed, cpu) };
+    // SAFETY: paired with the lock_raw above.
+    unsafe { lock.unlock_raw(ns) };
+    // SAFETY: after is link_passed_held's, whose sched_lock is released.
+    unsafe { finish_passed_link(passed, after) };
 }
 
 /// The caller's intent for the outgoing thread in [`schedule`].

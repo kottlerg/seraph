@@ -30,6 +30,7 @@ pub mod cspace_nested_teardown;
 pub mod death_notification_late_bind;
 pub mod death_observer_outlives_queue_caps;
 pub mod destroyed_source_interrupts;
+pub mod direct_switch_order;
 pub mod endpoint_no_receiver;
 pub mod fair_share_progress;
 pub mod fault_class_bindings;
@@ -234,6 +235,10 @@ pub fn run_all(ctx: &TestContext)
     run_integration_test!(
         "integration::handoff_pair_progress",
         handoff_pair_progress::run(ctx)
+    );
+    run_integration_test!(
+        "integration::direct_switch_order",
+        direct_switch_order::run(ctx)
     );
     run_integration_test!(
         "integration::idle_pull_starved_ready",

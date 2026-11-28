@@ -369,3 +369,56 @@ mod tests
         assert_eq!(unpack_name(&words[..1], 9), None);
     }
 }
+
+#[cfg(kani)]
+mod proofs
+{
+    //! The contract of svcmgr's names and stop sources (`crate::property`)
+    //! on every input up to the bounds below, each covering every length a
+    //! name can take and one past it. A `LIST_STOP_SOURCES` reply's walk over
+    //! its entries is the caller's and lies outside these harnesses.
+
+    use super::{NAME_MAX, NAME_WORDS, STOP_SOURCE_WORDS, STOP_SOURCES_HEADER_WORDS};
+    use crate::property;
+
+    /// A name of any length is read exactly from any words of up to one
+    /// past [`NAME_WORDS`], and round-trips. The longest loop is the walk of
+    /// a name's [`NAME_MAX`] bytes, so an unwind bound of `NAME_MAX + 2`
+    /// covers it.
+    #[kani::proof]
+    #[kani::unwind(66)]
+    fn every_name_is_read_exactly()
+    {
+        const _: () = assert!(NAME_MAX + 2 == 66);
+        let words: [u64; NAME_WORDS + 1] = kani::any();
+        let count: usize = kani::any();
+        kani::assume(count <= words.len());
+        property::name_holds(&words[..count], kani::any());
+    }
+
+    /// Every name of up to one byte past [`NAME_MAX`] is packed exactly or
+    /// refused. The longest loop is the walk of the name's bytes, so an
+    /// unwind bound of `NAME_MAX + 2` covers it.
+    #[kani::proof]
+    #[kani::unwind(66)]
+    fn every_name_is_packed_exactly()
+    {
+        let name: [u8; NAME_MAX + 1] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= name.len());
+        property::pack_holds(&name[..len]);
+    }
+
+    /// An entry of any index of any reply of up to the header and two entries
+    /// is read exactly and round-trips. The longest loop is the walk of a
+    /// name's bytes, so an unwind bound of `NAME_MAX + 2` covers it.
+    #[kani::proof]
+    #[kani::unwind(66)]
+    fn every_stop_source_is_read_exactly()
+    {
+        let words: [u64; STOP_SOURCES_HEADER_WORDS + 2 * STOP_SOURCE_WORDS] = kani::any();
+        let count: usize = kani::any();
+        kani::assume(count <= words.len());
+        property::stop_source_holds(&words[..count], kani::any());
+    }
+}

@@ -20,6 +20,12 @@ the `STREAM_RECORD` payload's encoder `RecordWriter`, decoder `Record`, limits, 
 
 `no_std`; builds inside std's dependency graph through the `rustc-dep-of-std` feature.
 
+The decoders of `log_record`, `log_query`, `procmgr_snapshot`, `svcmgr_labels` and `memmgr_capture`
+read input another process sent, and their contract is one property, `property::ipc_holds`, which
+the fuzz target `ipc` drives, a unit test replays on every checked-in input under `fuzz/ipc/`, and
+the `proofs` module of each of those files proves to its bounds
+([docs/testing.md](../../docs/testing.md) § Fuzzing, § Bounded verification).
+
 ---
 
 ## Source Layout
@@ -28,6 +34,7 @@ the `STREAM_RECORD` payload's encoder `RecordWriter`, decoder `Record`, limits, 
 shared/ipc/
 ├── Cargo.toml
 ├── README.md
+├── fuzz/ipc/seeds/          # Checked-in inputs of the fuzz target ipc
 └── src/
     ├── lib.rs                  # IpcMessage, call/recv/reply wrappers, version constants, modules
     ├── bootstrap.rs            # Creator-to-child bootstrap rounds; multi-round slot codec
@@ -45,6 +52,8 @@ shared/ipc/
     ├── vfsd_bootstrap.rs       # Data-word layout of init's round 1 to vfsd: the boot device record
     ├── procmgr_snapshot.rs     # Layout of the memory object procmgr's SNAPSHOT and
     │                           #   CHECKPOINT reply with
+    ├── property.rs             # The decoders' contract as one property, ipc_holds (test,
+    │                           #   kani and fuzzing builds only)
     ├── devmgr_client.rs        # report_driver_ready, query_device, watch_class,
     │                           #   refresh_device, ...
     ├── devmgr_dma_client.rs    # dma_map, dma_unmap, dma_faults

@@ -108,6 +108,8 @@ members = [
     "services/fixtures/fsbench",
     "programs/hello",
     "programs/hello/tester",
+    "programs/log",
+    "programs/log/tester",
     "programs/shell",
     "programs/shell/path",
     "programs/shell/tester",

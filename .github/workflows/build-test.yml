@@ -519,6 +519,11 @@ jobs:
               cp sysroot/config/svcmgr/tests/usertest.svc \
                  sysroot/config/svcmgr/services/
               rm -f sysroot/config/svcmgr/services/terminal.svc
+              # The build's copy ends in its signature trailer, after which an
+              # appended line would be signed as body; the pack signs the
+              # source copy afresh.
+              cp rootfs/config/svcmgr/services/logd.svc \
+                 sysroot/config/svcmgr/services/
               echo 'env = LOGD_SINK_SERIAL=level=debug' \
                 >> sysroot/config/svcmgr/services/logd.svc
               xtask mkdisk --arch ${{ matrix.arch }} --repack-only \

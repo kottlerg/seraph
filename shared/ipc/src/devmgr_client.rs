@@ -53,6 +53,13 @@ pub unsafe fn report_driver_ready(devmgr_ep: u64, ipc_buf: *mut u64) -> Result<(
         .build();
     // SAFETY: the caller guarantees `ipc_buf` is the registered IPC buffer.
     let reply = unsafe { ipc_call(devmgr_ep, &request, ipc_buf) }.map_err(ReadyError::Call)?;
+    ready_reply(&reply)
+}
+
+/// The outcome a [`devmgr_labels::DRIVER_READY`] reply gives: accepted when
+/// the reply is `SUCCESS`, devmgr's refusal otherwise.
+pub(crate) fn ready_reply(reply: &IpcMessage) -> Result<(), ReadyError>
+{
     if reply.label == devmgr_errors::SUCCESS
     {
         Ok(())
@@ -144,7 +151,15 @@ pub unsafe fn watch_class(class_send: u64, ipc_buf: *mut u64)
         .build();
     // SAFETY: the caller guarantees `ipc_buf` is the registered IPC buffer.
     let reply = unsafe { ipc_call(class_send, &request, ipc_buf) }.map_err(ClassCallError::Call)?;
-    let note = class_call_cap(&reply)?;
+    watch_reply(&reply)
+}
+
+/// The watch a [`devmgr_labels::WATCH_CLASS`] reply gives: its cap and the
+/// ordinals in its `data[0]` when the reply is `SUCCESS` with a cap; as
+/// [`class_call_cap`] otherwise.
+pub(crate) fn watch_reply(reply: &IpcMessage) -> Result<ClassWatch, ClassCallError>
+{
+    let note = class_call_cap(reply)?;
     Ok(ClassWatch {
         note,
         ordinals: reply.word(0),
@@ -179,6 +194,13 @@ pub unsafe fn decline_restart(
         .build();
     // SAFETY: the caller guarantees `ipc_buf` is the registered IPC buffer.
     let reply = unsafe { ipc_call(class_send, &request, ipc_buf) }.map_err(ClassCallError::Call)?;
+    decline_reply(&reply)
+}
+
+/// The outcome a [`devmgr_labels::DECLINE_RESTART`] reply gives: served when
+/// the reply is `SUCCESS`, devmgr's refusal otherwise.
+pub(crate) fn decline_reply(reply: &IpcMessage) -> Result<(), ClassCallError>
+{
     match reply.label
     {
         devmgr_errors::SUCCESS => Ok(()),
@@ -520,8 +542,10 @@ pub fn class_name_of(msg: &IpcMessage, at: usize) -> Option<&[u8]>
     msg.data_bytes().get(start..)?.get(..len)
 }
 
-/// The cap of a class call's `SUCCESS` reply.
-fn class_call_cap(reply: &IpcMessage) -> Result<u64, ClassCallError>
+/// The cap of a class call's `SUCCESS` reply: its first cap, which must not
+/// be `0` ([`ClassCallError::NoCap`] when there is none); devmgr's refusal
+/// for another label.
+pub(crate) fn class_call_cap(reply: &IpcMessage) -> Result<u64, ClassCallError>
 {
     if reply.label != devmgr_errors::SUCCESS
     {
@@ -538,7 +562,9 @@ fn class_call_cap(reply: &IpcMessage) -> Result<u64, ClassCallError>
 /// The location of a [`devmgr_labels::QUERY_DEVICE_LOCATION`] reply: its
 /// word when the reply is `SUCCESS`; devmgr's refusal otherwise, and
 /// `INVALID_REQUEST` for a `SUCCESS` whose word is no location.
-fn class_call_location(reply: &IpcMessage) -> Result<devmgr_labels::PciLocation, ClassCallError>
+pub(crate) fn class_call_location(
+    reply: &IpcMessage,
+) -> Result<devmgr_labels::PciLocation, ClassCallError>
 {
     if reply.label != devmgr_errors::SUCCESS
     {
@@ -569,6 +595,16 @@ mod proofs
         let at: usize = kani::any();
         kani::assume(at <= 6);
         property::class_name_holds(&property::any_message::<6>(), at);
+    }
+
+    /// Every reply of devmgr's driver-ready and class calls, of any label,
+    /// up to 3 data words and up to `MSG_CAP_SLOTS_MAX` capabilities, is read
+    /// exactly.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn every_class_reply_is_read_exactly()
+    {
+        property::devmgr_replies_hold(&property::any_message::<3>());
     }
 }
 

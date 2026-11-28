@@ -69,8 +69,9 @@ core/ktest/
 
 ## Test structure
 
-Tests are organised across four tiers (unit, integration, stress, and
-benchmark), all run on every boot by default. Each tier lives in its own
+Tests are organised across five tiers (unit, integration, stress, benchmark, and exact counts
+under icount). The first four run on every boot by default, the last in the benchmark image
+([§ Tier I](#tier-i--archrun_icount)). Each of the first four lives in its own
 source directory and follows a one-file rule (one file per surface, scenario, or
 race or resource invariant, as Source Layout lists per tier), except its
 architecture-only tests, which live under `src/arch/<arch>/` (see below).
@@ -79,7 +80,8 @@ architecture-only tests, which live under `src/arch/<arch>/` (see below).
 selected by `target_arch` in `src/arch/mod.rs`, each exposing the same
 entry points, constants, and modules, and no `#[cfg(target_arch)]` appears
 elsewhere in ktest. Tier 1 reaches the tests behind it through
-`crate::arch::run_unit` and Tier 2 through `crate::arch::run_integration`;
+`crate::arch::run_unit`, Tier 2 through `crate::arch::run_integration`, and Tier I, whose cases
+are all architecture-only, through `crate::arch::run_icount`;
 arch-neutral tests take the vector of a not-present user store from
 `crate::arch::PAGE_FAULT_STORE_VECTOR` and that of an illegal-instruction
 fault from `crate::arch::ILLEGAL_INSTRUCTION_VECTOR`, raise the latter through
@@ -527,6 +529,22 @@ benchmark's measured loop
 | `tlb_reach` | Load latency as the pages touched grow past what the TLBs hold, variant `pages=`: `16`, `64`, `256`, `1024` and `4096`. One pool frame is mapped at every page of the case, so every load reads one word that stays in the data cache and only the translation's cost grows with `pages=`. Each sample is 256 dependent loads, the extra `accesses`, each 509 pages on from the last modulo the count, after one untimed pass over every page: the cycles of one access are a column over `accesses`. Under icount every case counts the same instructions; the line measures the TLB in host mode |
 | `empty_window` | Two counter reads with nothing between them: the offset every other line includes ([docs/testing.md § Benchmarks](../../docs/testing.md#benchmarks-bench-cell)) |
 
+### Tier I — `arch::run_icount`
+
+Cases that hold a count exact under QEMU's icount, where a one-CPU count of a window is the
+instructions its CPU retired
+([docs/testing.md § Benchmarks](../../docs/testing.md#benchmarks-bench-cell)).
+The benchmark image (`KtestConfig::BENCH`) runs the tier after Tier 3, so that no benchmark's
+count depends on it, and CI boots that image only under icount, in the `bench` cell: a case that
+fails is a `ktest: FAIL` line and fails the boot. A focused build that selects a case runs it too
+([§ Test selection](#test-selection)), for a boot under `cargo xtask run --icount`; no boot without
+icount meets its margin. Each case is architecture-only, registered by that architecture's
+`run_icount`, since its windows are written in the architecture's assembly.
+
+| File | Case |
+|---|---|
+| `arch/riscv64/pmu_exact.rs` | `icount::pmu_exact`: on CPU 0, a user-mode `Instructions` counter, bound to the harness thread, read around two assembly windows whose every user-mode instruction is written out: a loop of 100000 iterations then 1000 `SYS_SYSTEM_INFO` calls with no other user thread on the CPU (`solo`), and a wake of a bound child parked on CPU 0 that runs a loop of 100000 iterations and wakes the harness thread back (`switch`). At one CPU each count lies within one instruction per `ecall` and per read of the window's instructions, which excludes the kernel's instructions (at least 62 per `ecall`) and includes the child's; at more than one, where the vCPUs share icount's clock, each is held from below only. Each window logs `ktest: icount::pmu_exact <window> window count=<n> low=<n> high=<n>` ([core/kernel/docs/perfmon.md § Testing](../kernel/docs/perfmon.md#testing)). x86-64 registers none: QEMU's TCG gives it no counters |
+
 ## Test infrastructure
 
 Defined in `src/main.rs` (the `spawn::` items in `src/spawn.rs`, the `tally::` items in
@@ -632,7 +650,8 @@ The boot protocol carries no kernel command line
 knobs live in `KtestConfig::DEFAULT` in [`src/cmdline.rs`](src/cmdline.rs) and are baked in at
 compile time. A build with the `bench-only` cargo feature, which
 `cargo xtask build --ktest-bench-only` sets, bakes in `KtestConfig::BENCH` instead: `DEFAULT`
-with Tier 3 alone, at 4096 iterations per benchmark, for a run whose result lines are compared. A
+with Tier 3 alone of the first four tiers, at 4096 iterations per benchmark, for a run whose result
+lines are compared, then Tier I. A
 build with a selection, which `cargo xtask build --ktest-only` makes, bakes in
 `KtestConfig::SELECTED` ([§ Test selection](#test-selection)).
 To flip them, edit the constant, rebuild ktest
@@ -651,10 +670,11 @@ until it is re-composed.
 | `run_integration` | `bool` | `true` | Run Tier 2 (`src/integration/`) |
 | `run_stress` | `bool` | `true` | Run Tier S (`src/stress/`) |
 | `run_bench` | `bool` | `true` | Run Tier 3 (`src/bench/`) |
+| `run_icount` | `bool` | `false` | Run Tier I (`arch::run_icount`) after Tier 3; `true` in `KtestConfig::BENCH` and `KtestConfig::SELECTED` |
 | `selection` | `Option<&str>` | `None` | The test-name prefixes of a focused build, set only through the build environment ([§ Test selection](#test-selection)) |
 | `bench_iters` | `u32` | `8` | Number of iterations per benchmark, cut to `MAX_ITERS` (4096, [`src/bench/mod.rs`](src/bench/mod.rs)): a functional boot's Tier 3 is a smoke run that no check compares; `KtestConfig::BENCH` sets `MAX_ITERS` |
 
-The defaults are picked for CI: every tier runs, the VM exits cleanly
+The defaults are picked for CI: every tier but Tier I runs, the VM exits cleanly
 on completion, and no human-watch grace period is added. To keep QEMU
 open after a local interactive run, set `shutdown_policy:
 ShutdownPolicy::Never` and rebuild and re-compose as above.
@@ -676,9 +696,9 @@ On RISC-V shutdown uses SBI SRST via the `SYS_SBI_CALL` syscall.
 ### Tier selection
 
 Each tier has its own flag (`run_unit`, `run_integration`, `run_stress`,
-`run_bench`), all `true` by default, so every tier runs. Clearing flags
-before recompiling is how a run of fewer tiers is produced; a run of named tests is a focused
-build ([§ Test selection](#test-selection)).
+`run_bench`, `run_icount`), all but `run_icount` `true` by default, so every tier but Tier I
+runs. Clearing flags before recompiling is how a run of fewer tiers is produced; a run of named
+tests is a focused build ([§ Test selection](#test-selection)).
 
 ### Test selection
 
@@ -696,7 +716,8 @@ test (`frame_pool::check_slots`, [§ Test infrastructure](#test-infrastructure))
   variable for every other build, so a full build cannot be focused by the caller's environment.
 - `run_test!` and `run_integration_test!` skip a test the selection does not select, with no
   log line and no count, so `passed=` and `failed=` count the selected tests alone. Tier 3 does
-  not run: a benchmark is not a named test.
+  not run: a benchmark is not a named test. Tier I runs, so `--ktest-only icount::` selects its
+  cases.
 - ktest logs `ktest: selection <prefixes>` before Tier 1. A selection that matches no test logs
   `ktest: selection matched no test` and ends the run `[ktest] SOME TESTS FAILED`, so a mistyped
   prefix cannot pass.

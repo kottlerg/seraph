@@ -22,23 +22,25 @@
 //! Needs 3 CPUs and the `SchedControl` cap (skips otherwise). The harness
 //! pins itself to CPU 0 and parks on a notification while the phases run. The
 //! server S is a fair thread at [`FAIR`] with hard affinity to P (CPU 1). It
-//! receives a call, then forever spins [`WORK_MS`] (storing its CPU into
-//! [`S_CPU`] each iteration), counts the call in [`SERVED`], and answers
-//! with `ipc_reply_recv`. Two fair callers pinned to K (CPU 2) call S
-//! back to back for [`CALLER_RUN_MS`], so a backlog stands at S.
+//! receives a call, then forever spins [`WORK_MS`], counts the call in
+//! [`SERVED`], and answers with `ipc_reply_recv`. Two fair callers pinned to
+//! K (CPU 2) call S back to back for [`CALLER_RUN_MS`], so a backlog stands at
+//! S and S runs on their lent turns.
 //!
-//! Phase 1: once S has served 20 calls, the harness stops S and measures the
-//! syscall's duration (the stop returns once S has left its CPU), resumes S,
-//! and waits for the callers. Phase 2: with
-//! fresh callers and the backlog standing again, the harness sets S's hard
-//! affinity to CPU 0 and polls until S reports it runs there.
+//! Phase 1: [`STOP_ROUNDS`] times, once S has served 20 more calls, the
+//! harness stops S, measures the syscall's duration (the stop returns once S
+//! has left its CPU) and resumes S; it then waits for the callers. Phase 2: with fresh callers and the backlog
+//! standing again, the harness moves S's hard affinity through
+//! [`MOVE_TARGETS`], CPU 0 and back to CPU 1 twice; S stamps
+//! [`S_ARRIVED_US`] at its first spin on each new CPU.
 //!
 //! ## Pass criterion
 //!
-//! The stop's duration and the move's latency are each at most [`BOUND_MS`]
-//! (the documented 20 ms bound with room for the IPI, the drain and TCG), no
-//! child syscall failed, and S had served 20 calls before each measurement. A
-//! run logs both measurements and the bound before it judges them.
+//! The longest stop's duration and the longest move's latency (from the call to S's
+//! stamp) are each at most [`BOUND_MS`], twice the one-slice bound of the
+//! server's level, every move arrived, no child syscall failed, and S had
+//! served 20 calls before each phase's measurement. A run logs the
+//! measurements and the bound before it judges them.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -76,11 +78,22 @@ const WORK_MS: u64 = 2;
 /// Milliseconds each phase's callers keep calling.
 const CALLER_RUN_MS: u64 = 1_000;
 
+/// The CPUs the affinity moves send S to in turn, each from the last: a
+/// move that a backlog delays is caught by one of them even when another
+/// meets a reschedule by chance.
+const MOVE_TARGETS: [u32; 4] = [HARNESS_CPU, P, HARNESS_CPU, P];
+
+/// The stops of phase 1, each once S has served [`BACKLOG_CALLS`] more calls,
+/// for the reason [`MOVE_TARGETS`] holds several moves.
+const STOP_ROUNDS: u32 = 3;
+
 /// Calls S must have served before a measurement.
 const BACKLOG_CALLS: u32 = 20;
 
-/// The longest a stop or a move may take, in milliseconds.
-const BOUND_MS: u64 = 60;
+/// The longest a stop or a move may take, in milliseconds: twice the
+/// one-slice bound of the server's level ([`FAIR`] ticks of 1 ms), for the
+/// IPI, the drain and TCG.
+const BOUND_MS: u64 = 2 * FAIR as u64;
 
 /// 1 ms waits for each wait of the harness; applied through
 /// [`crate::scaled_polls`].
@@ -96,8 +109,12 @@ const BOTH_DONE: u64 = 0b11;
 /// Calls S has served.
 static SERVED: AtomicU32 = AtomicU32::new(0);
 
-/// The CPU S last ran its spin on.
-static S_CPU: AtomicU32 = AtomicU32::new(u32::MAX);
+/// The CPU the current move sends S to; `u32::MAX` for none.
+static S_TARGET: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// The `elapsed_us` time at which S first ran its spin on [`S_TARGET`]; 0
+/// before.
+static S_ARRIVED_US: AtomicU64 = AtomicU64::new(0);
 
 /// The `elapsed_us` time at which the current phase's callers stop.
 static CALLERS_UNTIL_US: AtomicU64 = AtomicU64::new(0);
@@ -342,7 +359,7 @@ fn phases(
 ) -> TestResult
 {
     SERVED.store(0, Ordering::Release);
-    S_CPU.store(u32::MAX, Ordering::Release);
+    S_TARGET.store(u32::MAX, Ordering::Release);
     CHILD_ERRORS.store(0, Ordering::Release);
     let mut seen = 0u64;
     let server = children
@@ -362,34 +379,38 @@ fn phases(
 
     // Phase 1: stop.
     start_callers(ctx, ep, done, children, 1)?;
-    wait_backlog(done, 0, &mut seen)?;
-    let t0 = elapsed_us();
-    let stopped = thread_stop(server_th);
-    let stop_us = elapsed_us().saturating_sub(t0);
-    stopped.map_err(|_| "stop_lent_turn_latency: thread_stop failed")?;
-    thread_start(server_th).map_err(|_| "stop_lent_turn_latency: thread_start failed")?;
+    let mut stop_us = 0u64;
+    for round in 0..STOP_ROUNDS
+    {
+        if let Err(e) = wait_backlog(done, SERVED.load(Ordering::Acquire), &mut seen)
+        {
+            if round == 0
+            {
+                return Err(e);
+            }
+            // The window ended inside an earlier stop, whose latency is
+            // already in stop_us.
+            break;
+        }
+        let t0 = elapsed_us();
+        let stopped = thread_stop(server_th);
+        stop_us = stop_us.max(elapsed_us().saturating_sub(t0));
+        stopped.map_err(|_| "stop_lent_turn_latency: thread_stop failed")?;
+        thread_start(server_th).map_err(|_| "stop_lent_turn_latency: thread_start failed")?;
+    }
     wait_done(done, &mut seen)?;
 
     // Phase 2: affinity.
     start_callers(ctx, ep, done, children, 3)?;
     wait_backlog(done, SERVED.load(Ordering::Acquire), &mut seen)?;
-    let t0 = elapsed_us();
-    thread_set_affinity(server_th, HARNESS_CPU)
-        .map_err(|_| "stop_lent_turn_latency: set affinity failed")?;
-    let mut moved = false;
-    for _ in 0..crate::scaled_polls(POLLS)
+    let mut move_us = 0u64;
+    let mut moved = true;
+    for target in MOVE_TARGETS
     {
-        if S_CPU.load(Ordering::Acquire) == HARNESS_CPU
-        {
-            moved = true;
-            break;
-        }
-        if let Ok(bits) = notification_wait_timeout(done, 1)
-        {
-            seen |= bits;
-        }
+        let (arrived, us) = move_server(server_th, target, done, &mut seen)?;
+        moved &= arrived;
+        move_us = move_us.max(us);
     }
-    let move_us = elapsed_us().saturating_sub(t0);
     wait_done(done, &mut seen)?;
 
     if CHILD_ERRORS.load(Ordering::Acquire) != 0
@@ -413,6 +434,36 @@ fn phases(
         return Err("stop_lent_turn_latency: the affinity move exceeded its bound");
     }
     Ok(())
+}
+
+/// Set S's hard affinity to `target` and wait for S to stamp its first spin
+/// there: whether it arrived, and the microseconds from the call to the stamp
+/// (to the end of the wait when it never arrived).
+fn move_server(
+    server_th: u64,
+    target: u32,
+    done: u64,
+    seen: &mut u64,
+) -> Result<(bool, u64), &'static str>
+{
+    S_ARRIVED_US.store(0, Ordering::Release);
+    S_TARGET.store(target, Ordering::Release);
+    let t0 = elapsed_us();
+    thread_set_affinity(server_th, target)
+        .map_err(|_| "stop_lent_turn_latency: set affinity failed")?;
+    for _ in 0..crate::scaled_polls(POLLS)
+    {
+        let arrived = S_ARRIVED_US.load(Ordering::Acquire);
+        if arrived != 0
+        {
+            return Ok((true, arrived.saturating_sub(t0)));
+        }
+        if let Ok(bits) = notification_wait_timeout(done, 1)
+        {
+            *seen |= bits;
+        }
+    }
+    Ok((false, elapsed_us().saturating_sub(t0)))
 }
 
 /// Register IPC page `slot` as this thread's IPC buffer.
@@ -454,16 +505,31 @@ extern "C" fn server_entry(arg: u64) -> !
     loop
     {
         let start = elapsed_us();
-        while elapsed_us().saturating_sub(start) < WORK_MS * 1_000
+        loop
         {
-            S_CPU.store(current_cpu(), Ordering::Release);
+            let now = elapsed_us();
+            if now.saturating_sub(start) >= WORK_MS * 1_000
+            {
+                break;
+            }
+            if current_cpu() == S_TARGET.load(Ordering::Acquire)
+                && S_ARRIVED_US.load(Ordering::Acquire) == 0
+            {
+                S_ARRIVED_US.store(now, Ordering::Release);
+            }
         }
         SERVED.fetch_add(1, Ordering::AcqRel);
         // SAFETY: as for the receive.
         if unsafe { ipc::ipc_reply_recv(ep, &IpcMessage::new(0), buf, 0) }.is_err()
         {
-            fail();
-            thread_exit()
+            // A stop that finds the server parked between backlogs cancels
+            // its receive; after the resume it receives afresh.
+            // SAFETY: as for the receive.
+            if unsafe { ipc::ipc_recv(ep, buf) }.is_err()
+            {
+                fail();
+                thread_exit()
+            }
         }
     }
 }

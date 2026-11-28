@@ -34,9 +34,9 @@ use free_pool::lock::{Claim, Claimed};
 use free_pool::short_draw::{Selection, Take, Weighed, take, warm_budget};
 use free_pool::store::{Decoder, PageReader, RawPages, encode_chunk, store_pages};
 use free_pool::{
-    CHUNK_BYTES, COLD_SWEEPS, ClockHand, DEMAND_CHUNK_PAGES, DemandRegion, Fit, FrameDesc, FreeRun,
-    NO_REGION_ID, NODE_NULL, NodeIdx, PressureLevel, RECLAIM_IDLE_SWEEPS, Victim, band, chunk_for,
-    reserve_pages,
+    CHUNK_BYTES, COLD_SWEEPS, ClockHand, DEMAND_CHUNK_PAGES, DemandRegion, Finds, Fit, FrameDesc,
+    FreeRun, NO_REGION_ID, NODE_NULL, NodeIdx, PressureLevel, RECLAIM_IDLE_SWEEPS, Victim, band,
+    chunk_for, reserve_pages,
 };
 use syscall_abi::PAGE_SIZE;
 
@@ -433,7 +433,9 @@ fn slice_due() -> Option<u64>
 /// § Receive loop). While memmgr reclaims, the slice finds the cold chunks and
 /// posts a job for each whose eviction raises the free pages outside
 /// `promised`, or, while it evicts for frames, those above the growth floor,
-/// as many as there are free slots;
+/// as many as there are free slots, and ends at the next such chunk, where
+/// the next slice resumes, so the clock passes over none of them
+/// ([`free_pool::Ledger::sweep_finding`]);
 /// otherwise it finds the chunks idle for [`RECLAIM_IDLE_SWEEPS`]. While a
 /// committed draw is short it finds those too, or every resident chunk once a
 /// whole pass found none of them whose eviction opens the draw room, and posts
@@ -503,13 +505,34 @@ pub(crate) fn turn(held: &mut Held, answer: &mut Answer)
         Selection::ShortDraw => weigh(l, v).rank(),
         Selection::Sweep => u8::from(opens(l, v.reg)),
     };
-    let found = l.sweep_ranked(
+    // Outside a short draw, the slice records no more of the cold victims
+    // background eviction takes than there are free slots, and the hand
+    // stops at the next, so it moves past none that no job slot took
+    // (services/memmgr/docs/memory-pool.md § Eviction, Selection).
+    let stops = background && !short;
+    let room = if stops
+    {
+        STATE
+            .iter()
+            .filter(|s| s.load(Ordering::Relaxed) == FREE)
+            .count()
+    }
+    else
+    {
+        usize::MAX
+    };
+    let finds = Finds {
+        idle_sweeps: idle,
+        rank,
+        takes: |l: &MemLedger, v: &Victim| stops && take(weigh(l, v), 0) == Take::Cold,
+        room,
+    };
+    let found = l.sweep_finding(
         &mut evictor().hand,
         SWEEP_SLICE_STEPS,
         |aspace, va, pages, bitmap| syscall::aspace_harvest(aspace, va, pages, bitmap).is_ok(),
         &mut victims,
-        idle,
-        rank,
+        finds,
     );
     let found = victims.get_mut(..found).unwrap_or(&mut []);
     select.order(found, |v| rank(l, v));

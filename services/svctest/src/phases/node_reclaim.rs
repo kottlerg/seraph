@@ -13,9 +13,11 @@
 //! (`CREATE_CHARGE_NODE`). Each child fills an uncommitted region of
 //! [`CHILD_PAGES`] pages and parks. With the swap phase's hog holding memmgr's
 //! pressure level at `LOW`, the clock evicts both children's idle chunks,
-//! visiting the heavier node a quarter as often. Once the lighter node has lost
-//! half a region, the heavier one has lost fewer pages and keeps more resident
-//! (`NODE_QUERY_USAGE` `data[5]`). The children are destroyed, the sub-nodes
+//! visiting the heavier node a quarter as often and taking each cold chunk a
+//! sweep finds. Once the lighter node has lost half a region, the heavier one
+//! has lost at most the pages the weights allow it, a quarter of the lighter
+//! node's (the lost pages times the weight no greater for it), and keeps more
+//! resident (`NODE_QUERY_USAGE` `data[5]`). The children are destroyed, the sub-nodes
 //! released, every process made resident again, and the all-RAM-accounted
 //! identity checked with the phase's pages all back.
 
@@ -110,11 +112,17 @@ fn node_reclaim_phase(caps: &Caps)
     hog.release_all();
     let light_lost = light_start.saturating_sub(light_end);
     let heavy_lost = heavy_start.saturating_sub(heavy_end);
+    // The clock reclaims from a node in proportion to its pages above the
+    // floor over its weight (services/memmgr/docs/memory-pool.md § Floors and
+    // weights): with no floors and equal regions, the heavier node loses at
+    // most HEAVY_WEIGHT / LIGHT_WEIGHT times fewer pages.
     assert!(
-        heavy_lost < light_lost && heavy_end > light_end,
+        heavy_lost.saturating_mul(u64::from(HEAVY_WEIGHT))
+            <= light_lost.saturating_mul(u64::from(LIGHT_WEIGHT))
+            && heavy_end > light_end,
         "{PHASE}: under pressure the node of weight {HEAVY_WEIGHT} went from {heavy_start} to \
          {heavy_end} evictable resident pages, the node of weight {LIGHT_WEIGHT} from \
-         {light_start} to {light_end}: the heavier node did not keep more"
+         {light_start} to {light_end}: the heavier node lost more than its weight allows"
     );
 
     destroy(light_child, "the light node's child");

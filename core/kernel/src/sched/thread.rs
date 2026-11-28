@@ -851,9 +851,11 @@ pub struct ThreadControlBlock
     /// without a lock by the wake of a call that dequeued it from that queue
     /// under `ep.lock`, which orders the write before the read. Advisory: a
     /// thread that answers such a call with a plain `SYS_IPC_REPLY` after
-    /// all can keep that caller's reply wake queued behind it until it parks,
+    /// all can keep an RT caller's reply wake queued behind it until it parks,
     /// or until an idle CPU pulls the caller, the cost the rank check
-    /// otherwise keeps off; each later call it answers so pays it again.
+    /// otherwise keeps off; each later call it answers so pays it again. A
+    /// fair caller waits so behind a server that runs on after either reply,
+    /// wherever the server runs.
     pub serves_reply_recv: core::sync::atomic::AtomicBool,
 
     /// Intrusive run-queue link — next TCB in the same run queue.

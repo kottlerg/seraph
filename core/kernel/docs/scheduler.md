@@ -863,28 +863,28 @@ candidate is confirmed).
 
 A backlog that drains within a tick is not the pull's to spread: where its threads run is wake
 placement's ([scheduling-internals.md](scheduling-internals.md) § Target CPU selection
-(`select_target_cpu`)). The episode leaves such a backlog on its CPU even when its threads
-could run in parallel. Two threads that hand work to one another in turns, each queued behind
-the other for far less than a tick, so stay on one CPU, and their round trips wake no halted
-CPU; an asynchronous producer and consumer whose every handoff drains within a tick stay
-there too, since the pull does not spread them either. Two unpinned threads that each wait on a
-thread of another CPU, such as the clients of two servers, can likewise come to share one CPU
-while another idles, and stay there while each wake keeps them there (the sticky preferred CPU of
-`select_target_cpu` stays within the threshold of the least-loaded CPU). Two threads of one RT level
-do not stay so: an RT wake leaves a CPU that runs or queues a thread of its level or above for one
-of a lower rank, an idle CPU among them (§ Thread Assignment), unless the save-window pin or a
-synchronous wake's guard keeps it there. An RT thread that outranks the thread it shares a CPU with
-does stay, since it runs there at once, save when its wake is the reply of a server that runs on
-there (`WakeHint::WakerRuns`, § Thread Assignment), and the lower thread waits behind it until it
-blocks, the idle pull takes the lower one, or, for an unpinned RT lower thread, the RT push moves it
-to a CPU running a lower level (below). What the episode leaves is bounded by the threshold: a
-load above it is pulled at once, so a backlog the pull leaves to
-break and re-form is one at a load of at most `LOAD_BALANCE_IMBALANCE_THRESHOLD` (2), the
-running thread and one queued behind it. A call or a fault delivery places its receiver by its
-waker, and the reply of a `SYS_IPC_REPLY_RECV` to a `SYS_IPC_CALL` caller places the caller by
-its waker when the receive parks and away from it when the receive binds a queued sender
-(§ Thread Assignment); whether another wake should place by its waker, or away from it, is open
-(#1560).
+(`select_target_cpu`)). The episode leaves such a backlog on its CPU even when its threads could run
+in parallel. Two threads that hand work to one another in turns, each queued behind the other for
+far less than a tick, so stay on one CPU, and their round trips wake no halted CPU; an asynchronous
+producer and consumer whose every handoff drains within a tick stay there too, since the pull does
+not spread them either. Two unpinned threads that each wait on a thread of another CPU, such as the
+clients of two servers, can likewise come to share one CPU while another idles, and stay there while
+each wake keeps them there (the sticky preferred CPU of `select_target_cpu` stays within the
+threshold of the least-loaded CPU). Two threads of one RT level do not stay so: an RT wake leaves a
+CPU that runs or queues a thread of its level or above for one of a lower rank, an idle CPU among
+them (§ Thread Assignment), unless the save-window pin or a synchronous wake's guard keeps it there.
+An RT thread that outranks the thread it shares a CPU with does stay, since it runs there at once,
+save when its wake is the reply of a server that runs on there (`WakeHint::WakerRuns`, § Thread
+Assignment), and the lower thread waits behind it until it blocks, the idle pull takes the lower
+one, or, for an unpinned RT lower thread, the RT push moves it to a CPU running a lower level
+(below). What the episode leaves is bounded by the threshold: a load above it is pulled at once, so
+a backlog the pull leaves to break and re-form is one at a load of at most
+`LOAD_BALANCE_IMBALANCE_THRESHOLD` (2), the running thread and one queued behind it. A call or a
+fault delivery places its receiver by its waker, and the reply of a `SYS_IPC_REPLY_RECV` to a
+`SYS_IPC_CALL` caller places the caller by its waker when the receive parks, and when the receive
+binds a queued sender passes a fair caller on the waker's CPU and places an RT caller the server
+outranks away from it (§ Thread Assignment); whether another wake should place by its waker, or away
+from it, is open (#1560).
 
 The loads that choose a pull are read without the CPUs' locks, and a CPU's `schedule()`
 raises its own load for a moment under its lock: it counts every requeue of the running

@@ -8145,9 +8145,10 @@ fn place_unpinned(view: &impl WakeView, exclude: Option<usize>, hint: WakeHint) 
     // not outrank the waker, or outranks it but answers a caller that can move
     // with `SYS_IPC_REPLY_RECV`: it is then the thread this CPU's `schedule()`
     // dispatches when the waker blocks, and the waker's reply wake, which
-    // returns it here, does not wait behind it past a slice, since a
-    // reply-and-receive that runs on sends the caller to another CPU
-    // (wake_replied). A waker that cannot move (hard affinity, or a fault
+    // returns it here, does not wait behind it past a slice: a
+    // reply-and-receive that runs on sends an RT caller to another CPU
+    // (wake_replied), and passes a fair one as it would on any CPU the
+    // server ran on, where a pull can take it. A waker that cannot move (hard affinity, or a fault
     // delivery, whose reply wakes it before the handler's receive) is never
     // left behind a woken thread that outranks it: the other rules then leave
     // this CPU out. The prediction is read only when the rank check fails and

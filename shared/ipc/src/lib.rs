@@ -1222,9 +1222,10 @@ pub unsafe fn ipc_reply(msg: &IpcMessage, ipc_buf: *mut u64) -> Result<(), i64>
 /// waits).
 ///
 /// The kernel defers the caller's wake until the receive has decided, so a
-/// caller woken onto this thread's CPU runs there when this thread blocks,
-/// and goes to another CPU when it runs on (`docs/ipc-design.md` § The
-/// Call/Reply Model).
+/// caller woken onto this thread's CPU runs there when this thread blocks.
+/// When this thread runs on, a fair caller is passed onto its CPU, and an RT
+/// caller this thread outranks goes to another CPU (`docs/ipc-design.md`
+/// § The Call/Reply Model).
 ///
 /// # Safety
 /// `ipc_buf` must point to the caller thread's 4 KiB-aligned IPC buffer

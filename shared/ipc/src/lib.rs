@@ -1284,6 +1284,31 @@ pub(crate) unsafe fn reply_recv_delivery(
     )
 }
 
+#[cfg(kani)]
+mod proofs
+{
+    //! The contract of a request's name block (`crate::property`) on every
+    //! request of up to 4 data words, every block position in them and one past,
+    //! and every limit up to 3 words of bytes, which covers a name that fits the
+    //! words, one cut by them and one past its limit.
+
+    use crate::property;
+
+    /// Every name block of every request up to the bounds above is read exactly.
+    /// The longest loop is the builder's walk of the capabilities, so an unwind
+    /// bound of `MSG_CAP_SLOTS_MAX + 2` covers it.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn every_name_block_is_read_exactly()
+    {
+        let at: usize = kani::any();
+        kani::assume(at <= 4);
+        let max: usize = kani::any();
+        kani::assume(max <= 3 * 8);
+        property::name_block_holds(&property::any_message::<4>(), at, max);
+    }
+}
+
 #[cfg(test)]
 mod tests
 {

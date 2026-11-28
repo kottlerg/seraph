@@ -171,6 +171,22 @@ pub const RECORD_ACCEPTED: u64 = 0;
 /// `log_record::Record::decode` refuses it).
 pub const RECORD_REJECTED: u64 = 1;
 
+#[cfg(kani)]
+mod proofs
+{
+    //! The contract of a stream label's fields (`crate::property`) on every
+    //! label.
+
+    use crate::property;
+
+    /// Every label's level and named bit are read exactly. No loop.
+    #[kani::proof]
+    fn every_stream_label_is_read_exactly()
+    {
+        property::stream_label_holds(kani::any());
+    }
+}
+
 #[cfg(test)]
 mod tests
 {

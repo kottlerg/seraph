@@ -94,7 +94,7 @@ const SHARDS: &[(&str, usize)] = &[
     ("devmgr-firmware", 5),
     ("elf", 2),
     ("fatfs-parse", 4),
-    ("ipc", 6),
+    ("ipc", 11),
 ];
 
 /// A crate whose proof harnesses the command runs.

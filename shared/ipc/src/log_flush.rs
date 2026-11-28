@@ -238,6 +238,35 @@ pub fn wait(
     }
 }
 
+#[cfg(kani)]
+mod proofs
+{
+    //! The contract of the `LOG_FLUSH` request, logd's answer and the wait's
+    //! next step (`crate::property`) on every message of up to the words each
+    //! reads and one more, at any time into any bound.
+
+    use crate::property;
+
+    /// Every `LOG_FLUSH` request is read exactly and round-trips. The longest
+    /// loop is the builder's walk of the capabilities, so an unwind bound of
+    /// `MSG_CAP_SLOTS_MAX + 2` covers it.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn every_flush_request_is_read_exactly()
+    {
+        property::flush_request_holds(&property::any_message::<4>());
+    }
+
+    /// Every answer is read exactly and round-trips, and the wait takes the
+    /// next step its contract names. Unwind bound as for the request.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn every_flush_answer_is_read_exactly()
+    {
+        property::flush_answer_holds(&property::any_message::<3>(), kani::any(), kani::any());
+    }
+}
+
 #[cfg(test)]
 mod tests
 {

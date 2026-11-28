@@ -38,7 +38,8 @@
 //!
 //! The longest stop's duration and the longest move's latency (from the call to S's
 //! stamp) are each at most [`BOUND_MS`], twice the one-slice bound of the
-//! server's level, every move arrived, no child syscall failed, and S had
+//! server's level, scaled past 16 CPUs as core/ktest/README.md § Tier S
+//! says, every move arrived, no child syscall failed, and S had
 //! served 20 calls before each phase's measurement. A run logs the
 //! measurements and the bound before it judges them.
 
@@ -92,7 +93,7 @@ const BACKLOG_CALLS: u32 = 20;
 
 /// The longest a stop or a move may take, in milliseconds: twice the
 /// one-slice bound of the server's level ([`FAIR`] ticks of 1 ms), for the
-/// IPI, the drain and TCG.
+/// IPI, the drain and TCG; applied through [`crate::scaled_bound`].
 const BOUND_MS: u64 = 2 * FAIR as u64;
 
 /// 1 ms waits for each wait of the harness; applied through
@@ -419,7 +420,9 @@ fn phases(
     }
     // Both measurements are logged before either is judged, so a failing
     // run shows each case's latency.
-    let bound_us = BOUND_MS * 1_000;
+    // Scaled past UNSCALED_CPUS, as every bound whose expiry fails a test
+    // (core/ktest/README.md § Tier S): each latency is cross-CPU handoffs.
+    let bound_us = crate::scaled_bound(BOUND_MS * 1_000);
     crate::log_args(format_args!(
         "ktest: stop_lent_turn_latency: stop {stop_us} us, move {move_us} us (moved={moved}), \
          bound {bound_us} us, served {}",

@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+# The package is `log-cli` because shared/log holds the name `log`; xtask
+# installs the binary as /programs/log.
+[package]
+name = "log-cli"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+name = "log_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "log-cli"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+# The query and sink-control wire formats, and the IPC message.
+ipc = { path = "../../shared/ipc" }
+# `parse_level`: `--level` takes the keywords of a service's log level.
+log = { path = "../../shared/log" }
+# The console format logd's sinks write, which `log` writes too.
+logd-codec = { path = "../../services/logd/codec" }
+
+[target.'cfg(target_os = "seraph")'.dependencies]
+# Follow's Notification, event queue and wait set, and the token's observer.
+syscall = { path = "../../shared/syscall" }
+syscall-abi = { path = "../../abi/syscall" }
+
+[lints]
+workspace = true

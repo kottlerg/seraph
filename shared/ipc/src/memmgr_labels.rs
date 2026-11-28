@@ -936,6 +936,22 @@ pub const fn is_object_label(opcode: u64) -> bool
     opcode == OBJECT_RELEASE
 }
 
+#[cfg(kani)]
+mod proofs
+{
+    //! The contract of the badge discipline's label classes (`crate::property`)
+    //! on every label.
+
+    use crate::property;
+
+    /// Every label is classed exactly. No loop.
+    #[kani::proof]
+    fn every_label_is_classed_exactly()
+    {
+        property::memmgr_label_holds(kani::any());
+    }
+}
+
 #[cfg(test)]
 mod tests
 {

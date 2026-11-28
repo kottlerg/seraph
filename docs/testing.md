@@ -205,6 +205,7 @@ sysroot/
 │   └── fs/                   # filesystem drivers (fatfs)
 ├── programs/                 # program binaries
 │   ├── hello
+│   ├── log
 │   ├── shell
 │   └── …
 └── tests/                    # test harnesses, per-program testers, and
@@ -229,6 +230,7 @@ sysroot/
     │       └── …
     └── programs/
         ├── hello             # per-program tester for /programs/hello
+        ├── log               # per-program tester for /programs/log
         ├── shell             # per-program tester for /programs/shell
         └── …
 ```
@@ -381,8 +383,8 @@ The `crash-endpoint` set stages no crashd, so procmgr's crash endpoint is free f
 `svctest_fixtures` fails an image with crashd staged when that record is set, and one without
 crashd when it is not.
 
-The usertest boot stages no crashd test recipe and runs no faulting fixture. Its testers, `hello`
-and `shell`, are the two under `/tests/programs/`; it is staged by hand and booted with
+The usertest boot stages no crashd test recipe and runs no faulting fixture. Its testers, `hello`,
+`shell` and `log`, are the three under `/tests/programs/`; it is staged by hand and booted with
 `--crash-reports none`:
 
 ```sh
@@ -847,10 +849,13 @@ service. CI's `usertest` cell packs a configuration setting vfsd to debug
 (`services/init/log-levels-vfsd-debug.conf`, `vfsd = debug`) with its staging, sets logd's serial
 sink to debug in logd's recipe, whose default of info would hide the debug lines logd writes
 ([services/logd/docs/sinks.md](../services/logd/docs/sinks.md) § Settings), and its own boot
-requires vfsd's and fatfs's debug lines and fails on devmgr's or procmgr's. Locally, after the
-usertest staging of [Gating](#gating):
+requires vfsd's and fatfs's debug lines and fails on devmgr's or procmgr's. The line is appended
+to the source copy of logd's recipe: the sysroot's ends in its signature trailer, after which an
+appended line is signed as body and svcmgr refuses the recipe. Locally, after the usertest staging
+of [Gating](#gating):
 
 ```sh
+cp rootfs/config/svcmgr/services/logd.svc sysroot/config/svcmgr/services/
 echo 'env = LOGD_SINK_SERIAL=level=debug' >> sysroot/config/svcmgr/services/logd.svc
 cargo xtask mkdisk --arch <arch> --repack-only \
     --log-levels services/init/log-levels-vfsd-debug.conf
@@ -2887,6 +2892,7 @@ note in full.
 [Console Model](console-model.md), [Project Conventions](conventions.md),
 [Performance](performance.md), [Threat Model](threat-model.md),
 [programs/hello/README.md](../programs/hello/README.md),
+[programs/log/README.md](../programs/log/README.md),
 [programs/shell/README.md](../programs/shell/README.md),
 [programs/terminal/README.md](../programs/terminal/README.md),
 [programs/usertest/README.md](../programs/usertest/README.md),

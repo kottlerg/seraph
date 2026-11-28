@@ -1,0 +1,149 @@
+# log
+
+The interactive client of logd's history and sinks, in the manner of `journalctl` or a network
+device's `show logging`: it shows, filters and follows the history in logd's console format, and
+lists and sets logd's sinks. It installs at `/programs/log`; its crate is `log-cli`, since
+`shared/log` holds the package name `log`.
+
+---
+
+## Usage
+
+```
+log [--level <level>] [--sender <name|name#n|0xbadge>] [-n <count>] [-f]
+log sinks
+log sink <name> <key> <value>
+```
+
+- `log` writes the history, oldest first, newest last.
+- `--level <level>` shows only entries at that level or more severe, one of the eight keywords of
+  a service's log level (`emergency` to `debug`).
+- `--sender` shows only one sender's entries: `name` every instance of a display name, `name#n`
+  its n-th instance (`name#1` the one the console shows as `[name]`), `0x<hex>` every slot of a
+  badge, live or retired. A stored display name holds no `#`, so the `#` is always the
+  instance's ([services/logd/docs/sinks.md](../../services/logd/docs/sinks.md) § Display names).
+  A sender no slot matches is reported on stderr, and the history shown is empty.
+- `-n <count>` shows only the last `count` entries that pass the filters.
+- `-f` follows: after the history, `log` writes each entry logd retains, until it is killed.
+- `log sinks` writes one line per device sink: its name, its state (`served`, `unserved`,
+  `stalled`), its cursor, the entries it dropped, and its settings in the recipe's syntax.
+- `log sink <name> <key> <value>` sets one key of a sink's settings, any key of the recipe syntax
+  ([sinks.md](../../services/logd/docs/sinks.md) § Settings), for the life of the logd instance;
+  logd's parser judges the value. A key or value holding `,` or `=`, which would set another
+  key, is refused before it is sent.
+- `-h` or `--help` writes the usage.
+
+---
+
+## Authorities
+
+`log` takes two bootstrap caps from its spawner with `ipc::bootstrap::request_slots` on its
+`creator_endpoint`: slot 0 the query authority (`logd.query`), slot 1 the control authority
+(`logd.control`), either absent ([sinks.md](../../services/logd/docs/sinks.md) § Authority to read
+and steer). Showing and following need the query authority, `log sinks` and `log sink` the
+control authority. A command whose authority is absent writes `log: no logd.query authority` or
+`log: no logd.control authority` on stderr, or `log: no log authority` when both are, and exits
+`1`. A process spawned with no creator endpoint holds neither.
+
+---
+
+## Output
+
+Each entry is one line in logd's console format, in the default fields and the uptime, as serial
+writes it, through `logd_codec::console`
+([sinks.md](../../services/logd/docs/sinks.md) § The console format); a record is rendered by
+`logd_codec::record::render`. No colour is written and no field of `log`'s own: a sink's settings
+do not change what `log` writes. A line ends with `\n`.
+
+`log` names each entry's sender by its slot serial, as an external sink does: it reads
+`QUERY_SLOTS` at start, again for a serial it has not seen or whose name generation is below the
+entry's, and writes a serial logd no longer holds as the unnamed sender `[?]`
+([sinks.md](../../services/logd/docs/sinks.md) § External sinks). `-n` walks the history newest
+first and stops once it holds the count; without `-n` the walk is oldest first.
+
+| Exit | Meaning |
+|---|---|
+| `0` | the command ran |
+| `1` | an authority is absent, or logd refused the request or could not be called; stderr says which |
+| `2` | a command line `log` does not take; stderr gives the usage |
+
+---
+
+## Follow
+
+`-f` subscribes before it reads the history
+([services/logd/docs/ipc-interface.md](../../services/logd/docs/ipc-interface.md) § Subscriptions):
+it makes a Notification, moves logd a copy with the notify right (`LOG_SUBSCRIBE`), and binds a
+sole-reference observer on the token the reply carries, posting to an event queue of its own; a wait
+set holds the two. It writes the history before the reply's next `seq`, then on each signal reads
+oldest first from its cursor with the instance epoch. When the token falls to its own reference, a
+read is refused `QUERY_STALE`, or a call is interrupted, which logd's death mid-call does, logd has
+ended or restarted, at whatever point of the follow: `log` subscribes again, and for a new instance
+writes `log: logd restarted` on stderr and goes on from that instance's oldest entry with its slots
+read afresh; for the same instance it goes on after the last line it wrote. It reads the slots once
+subscribed, so they are the subscribed instance's, and a page whose senders read the table again is
+written only once the page's request, asked again with the epoch, confirms the instance has not
+ended, since `QUERY_SLOTS` carries no epoch. Idle, it makes no call. A follow takes one of logd's
+`SUBSCRIBERS_MAX` subscriptions ([docs/limits.md](../../docs/limits.md)); a full pool is reported as
+`log: logd has no free subscription`.
+
+---
+
+## Source Layout
+
+```
+programs/log/
+├── Cargo.toml            # Crate log-cli, installed as /programs/log
+├── README.md
+├── src/
+│   ├── lib.rs            # Command line, sender selector, slot table, history walks,
+│   │                     # rendering, sink lines (host-tested)
+│   └── main.rs           # Bootstrap caps, the IPC calls, the follow loop
+└── tester/
+    ├── Cargo.toml        # Crate log-tester
+    └── src/
+        └── main.rs       # Drives /programs/log with its seeds; see § Tester
+```
+
+---
+
+## Tester
+
+The `log-tester` crate installs at `/tests/programs/log`, per the [per-program tester
+protocol](../../docs/testing.md#per-program-tester-protocol). usertest's recipe declares
+`log:2,3`, `logd.query` and `logd.control` ([programs/usertest/README.md](../usertest/README.md)
+§ Seeds), which the tester takes before any write. It registers the name `log-tester`, logs a
+warning and an informational line, and spawns `/programs/log` with copies of the seeds as its
+bootstrap caps:
+
+| Check | On failure |
+|---|---|
+| The tester has a creator endpoint, and both its slots hold a cap | Prints `[log-tester] FAIL …`; exits `3` or `4` |
+| `log --sender log-tester -n 5`, with only the query authority, exits `0` with at most five lines, among them both of the tester's in the console format | exits `10` or `11` |
+| `log --level warn --sender log-tester -n 5` shows the warning and not the informational line | exits `12` |
+| `log sinks`, with only the control authority, lists `serial` with its `level` | exits `23` (`20`, `21`: `SINK_LIST` names no serial level) |
+| `log sink serial level <l>` with only the query authority exits non-zero and leaves serial's level; with the control authority it exits `0` and `SINK_LIST` reports the level | exits `24` or `25` |
+| `log -n 1` spawned with no authority exits non-zero | exits `30` |
+| `log -f -n 1 --sender log-tester` shows a line, then the line the tester logs after it | exits `40` or `41` |
+
+The level set is `warn`, or `error` when serial is at `warn`. The tester sets serial's level back
+to the one `SINK_LIST` reported before, with its own `SINK_SET`, before it judges either run, since
+serial does not show the informational lines usertest forwards while it is above `info`; a failed
+`SINK_SET` exits `22`. A failed spawn, read or wait panics through `expect`, and the panic's
+non-zero exit is the verdict. When every check passes it prints `[log-tester] PASS` and exits `0`.
+
+---
+
+## Relevant Design Documents
+
+| Document | Content |
+|---|---|
+| [services/logd/docs/sinks.md](../../services/logd/docs/sinks.md) | The console format, the sinks' settings, external sinks, the authorities |
+| [services/logd/docs/ipc-interface.md](../../services/logd/docs/ipc-interface.md) | `QUERY_SLOTS`, `QUERY_HISTORY`, `LOG_SUBSCRIBE`, `SINK_LIST`, `SINK_SET` |
+| [docs/testing.md](../../docs/testing.md) | Per-program tester protocol, `usertest` harness |
+
+---
+
+## Summarized By
+
+[logd Sinks](../../services/logd/docs/sinks.md)

@@ -51,7 +51,9 @@ tester a copy of each as its bootstrap caps
 declaration that names slot 0, a slot past the eight, a tester twice, or a tester `TESTERS` does not
 name, or that does not parse, fails the run before any tester starts. The recipe declares
 `hello:1`: the hello tester takes `pwrmgr.deny` and checks that pwrmgr refuses it
-([programs/hello/README.md](../hello/README.md) § Tester).
+([programs/hello/README.md](../hello/README.md) § Tester). It declares `log:2,3`: the log tester
+takes `logd.query` and `logd.control` and hands copies to `/programs/log`
+([programs/log/README.md](../log/README.md) § Tester).
 
 ---
 

@@ -100,3 +100,18 @@ pub const fn unpack_event(word: u64) -> (u32, u32, bool)
     let pressed = (word >> 63) & 1 != 0;
     (keysym, modifiers, pressed)
 }
+
+#[cfg(kani)]
+mod proofs
+{
+    //! The contract of an input event word (`crate::property`) on every word.
+
+    use crate::property;
+
+    /// Every event word is read exactly and round-trips. No loop.
+    #[kani::proof]
+    fn every_event_is_read_exactly()
+    {
+        property::event_holds(kani::any());
+    }
+}

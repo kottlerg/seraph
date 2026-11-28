@@ -38,6 +38,29 @@ pub fn memmgr_grant_layout(reply: &IpcMessage) -> Option<(&[u64], &[u64])>
     Some((counts, rest.get(..count)?))
 }
 
+#[cfg(kani)]
+mod proofs
+{
+    //! The contract of a `REQUEST_MEMORY_CAPS` reply's layout (`crate::property`)
+    //! on every reply of up to the count word, two runs of [`MSG_CAP_SLOTS_MAX`]
+    //! words and one more, so every count of capabilities is covered with its runs
+    //! whole and cut at every word.
+
+    use syscall_abi::MSG_CAP_SLOTS_MAX;
+
+    use crate::property;
+
+    /// Every reply is judged and split exactly. The longest loop is the
+    /// builder's walk of the capabilities, so an unwind bound of
+    /// `MSG_CAP_SLOTS_MAX + 2` covers it.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn every_grant_reply_is_split_exactly()
+    {
+        property::grant_layout_holds(&property::any_message::<{ 2 * MSG_CAP_SLOTS_MAX + 2 }>());
+    }
+}
+
 #[cfg(test)]
 mod tests
 {

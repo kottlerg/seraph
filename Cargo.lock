@@ -510,6 +510,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "log-cli"
+version = "0.1.5"
+dependencies = [
+ "ipc",
+ "log",
+ "logd-codec",
+ "syscall",
+ "syscall-abi",
+]
+
+[[package]]
+name = "log-tester"
+version = "0.1.5"
+dependencies = [
+ "ipc",
+ "syscall",
+]
+
+[[package]]
 name = "logd"
 version = "0.1.5"
 dependencies = [

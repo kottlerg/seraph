@@ -444,6 +444,20 @@ const SPECS: &[Spec] = &[
         arch_only: None,
     },
     Spec {
+        name: "log-cli",
+        install_name: Some("log"),
+        profile: BuildProfile::StdUser,
+        dest: InstallDest::Programs,
+        arch_only: None,
+    },
+    Spec {
+        name: "log-tester",
+        install_name: Some("log"),
+        profile: BuildProfile::StdUser,
+        dest: InstallDest::TestsPrograms,
+        arch_only: None,
+    },
+    Spec {
         name: "fb-charset",
         install_name: None,
         profile: BuildProfile::StdUser,

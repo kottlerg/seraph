@@ -124,6 +124,7 @@ mod tests
                     exit_reason: *exit_reason,
                     serial: badge.wrapping_add(1),
                     generation: 0,
+                    instance: 0,
                     name,
                 })
         };
@@ -181,6 +182,7 @@ mod tests
                     exit_reason: *exit_reason,
                     serial: badge.wrapping_add(1),
                     generation: 0,
+                    instance: 0,
                     name,
                 })
         };

@@ -428,7 +428,7 @@ impl LogdState
     fn new(bounds: Bounds) -> Self
     {
         let mut table = SlotTable::with_bounds(bounds);
-        table.install_from_handover(LOG_BADGE_LOGD, b"logd");
+        table.register_name(LOG_BADGE_LOGD, b"logd");
         let mut state = Self {
             table,
             deaths: OverflowWatch::new(DEATH_EQ_CAPACITY),
@@ -1839,7 +1839,7 @@ fn start_kernel_reader(cap: u64, logd: &'static Logd)
 {
     logd.lock()
         .table
-        .install_from_handover(ipc::log_badges::LOG_BADGE_KERNEL, KERNEL_NAME);
+        .register_name(ipc::log_badges::LOG_BADGE_KERNEL, KERNEL_NAME);
     if cap == 0
     {
         self_log("klog: no KernelLog capability");
@@ -2027,32 +2027,23 @@ fn keep_kernel_record(
     last
 }
 
-/// Record / update the display name for `badge`. History entries carry
-/// no name, only their slot's serial and name generation (`QUERY_HISTORY`),
-/// so a rename changes the
-/// slot's one current name (`QUERY_SLOTS`), which every line of the
-/// sender then renders under, earlier ones included.
-/// Long names truncated. No collision-suffix policy (procmgr's
-/// process badge is unique, so name collisions only happen if two
-/// processes intentionally pick the same display name).
-#[expect(
-    clippy::significant_drop_tightening,
-    reason = "the sender's `slot` borrows through the guard to the name's last write: the hold \
-              serialises the slot's name"
-)]
+/// Record / update the display name for `badge`, in its stored form
+/// (`logd_codec::instance::stored_name`), numbered as the name's next
+/// instance (`SlotTable::register_name`), so no two instances of a name
+/// show under one label. History entries carry no name, only their slot's
+/// serial and name generation (`QUERY_HISTORY`), so a rename changes the
+/// slot's one current name and number (`QUERY_SLOTS`), which every line of
+/// the sender then renders under, earlier ones included.
 fn register_name(logd: &Logd, badge: u64, msg: &IpcMessage, byte_len: usize)
 {
     let bytes = msg.data_bytes();
     let n = byte_len.min(bytes.len()).min(MAX_NAME_LEN);
-    let name = logd_codec::kernel::stored_name(bytes.get(..n).unwrap_or_default());
-    let mut state = logd.lock();
-    let Some((slot, _)) = state.table.sender_slot(badge)
-    else
-    {
-        // An evicted sender's name (`SlotTable::sender_slot`).
-        return;
-    };
-    slot.set_name(name);
+    let mut name = [0u8; MAX_NAME_LEN];
+    let len = logd_codec::instance::stored_name(bytes.get(..n).unwrap_or_default(), &mut name);
+    // An evicted sender's name is dropped (`SlotTable::register_name`).
+    logd.lock()
+        .table
+        .register_name(badge, name.get(..len).unwrap_or_default());
 }
 
 // ── Serial output (driver-mediated) ────────────────────────────────────────
@@ -2360,6 +2351,7 @@ struct Taken
     len: usize,
     name: [u8; MAX_NAME_LEN],
     name_len: usize,
+    instance: u32,
     settings: SinkSettings,
 }
 
@@ -2376,12 +2368,14 @@ impl Taken
             len: 0,
             name: [0; MAX_NAME_LEN],
             name_len: 0,
+            instance: 0,
             settings: SinkKind::Serial.defaults(),
         }
     }
 
-    /// Copy `entry`, to be rendered under `name` in `settings`.
-    fn copy(&mut self, entry: &HistoryEntry, name: &[u8], settings: SinkSettings)
+    /// Copy `entry`, to be rendered under the label of the instance
+    /// `instance` of `name` in `settings`.
+    fn copy(&mut self, entry: &HistoryEntry, (name, instance): (&[u8], u32), settings: SinkSettings)
     {
         self.us = entry.us;
         self.level = entry.level;
@@ -2389,6 +2383,7 @@ impl Taken
         self.record = matches!(entry.kind, logd_slot_table::EntryKind::Record { .. });
         self.len = copy_into(&mut self.bytes, &entry.bytes);
         self.name_len = copy_into(&mut self.name, name);
+        self.instance = instance;
         self.settings = settings;
     }
 
@@ -2403,6 +2398,7 @@ impl Taken
             level: self.level,
             badge: self.badge,
             name: self.name.get(..self.name_len).unwrap_or_default(),
+            instance: self.instance,
             host: HOST.get().map(HostName::as_bytes),
         };
         let bytes = self.bytes.get(..self.len).unwrap_or_default();
@@ -3181,6 +3177,7 @@ fn drop_line(what: &str, dropped: u64, settings: &SinkSettings, line: &mut LineB
         level: LEVEL_NOTICE,
         badge: LOG_BADGE_LOGD,
         name: b"logd",
+        instance: 1,
         host: HOST.get().map(HostName::as_bytes),
     };
     render_line(settings, &entry, Body::Text(text.as_str().as_bytes()), line)

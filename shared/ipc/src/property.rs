@@ -807,11 +807,11 @@ pub(crate) fn subscribed_holds(msg: &IpcMessage)
 /// [`slot_entry`] reads entry `index` of a `QUERY_SLOTS` reply from its
 /// [`SLOT_ENTRY_WORDS`] words from word `index * SLOT_ENTRY_WORDS`: the
 /// badge, the state (bits 0..8 of the second word) and the name length (bits
-/// 8..16), the exit reason, the name's six words, the serial and the
-/// generation. It refuses an index at or past the label's count or the
-/// reply's words, a name longer than [`SLOT_NAME_MAX`] and a generation past
-/// `u32::MAX`; a page [`SlotPage::push`] writes of what it reads reads the
-/// same.
+/// 8..16) and the instance number (bits 32..64), the exit reason, the name's
+/// six words, the serial and the generation. It refuses an index at or past
+/// the label's count or the reply's words, a name longer than
+/// [`SLOT_NAME_MAX`] and a generation past `u32::MAX`; a page
+/// [`SlotPage::push`] writes of what it reads reads the same.
 pub(crate) fn slot_entry_holds(reply: &IpcMessage, index: usize)
 {
     let got = slot_entry(reply, index);
@@ -840,9 +840,9 @@ pub(crate) fn slot_entry_holds(reply: &IpcMessage, index: usize)
         "a slot entry was misread"
     );
     assert_eq!(
-        u64::from(entry.generation),
-        at(10),
-        "a slot's generation was misread"
+        (u64::from(entry.generation), u64::from(entry.instance)),
+        (at(10), at(1) >> 32),
+        "a slot's generation or instance number was misread"
     );
     let mut name = [0u8; SLOT_NAME_MAX];
     for (chunk, &w) in name
@@ -870,6 +870,7 @@ pub(crate) fn slot_round_trip_holds(reply: &IpcMessage, index: usize)
             exit_reason: entry.exit_reason,
             serial: entry.serial,
             generation: entry.generation,
+            instance: entry.instance,
             name: entry.name(),
         });
     }
@@ -895,14 +896,16 @@ pub(crate) fn slot_push_holds(fields: &SlotFields<'_>)
             again.state,
             again.exit_reason,
             again.serial,
-            again.generation
+            again.generation,
+            again.instance
         ),
         (
             fields.badge,
             fields.state,
             fields.exit_reason,
             fields.serial,
-            fields.generation
+            fields.generation,
+            fields.instance
         ),
         "a slot entry does not round-trip"
     );

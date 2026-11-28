@@ -27,7 +27,10 @@ log receivers render between a line's stamp and its `[name]` prefix (`level::tag
 document § Levels), how both render a log record and the parser that reads its fields back from
 the rendered text (`record::render`, `record::fields`, `RENDERED_MAX_BYTES`; see the same document
 § `stream_labels::STREAM_RECORD`), the line and name widths both log
-receivers keep per sender (`LINE_BUF_SIZE`, `MAX_NAME_LEN`), `BoundedStr`, the
+receivers keep per sender (`LINE_BUF_SIZE`, `MAX_NAME_LEN`), the instance number both give each
+display name a sender registers, by one rule (`instance::NameCounters`, `NAME_COUNTERS`,
+`instance::stored_name`, `instance::write_label`; see [`docs/sinks.md`](../docs/sinks.md)
+§ Display names), `BoundedStr`, the
 fixed-capacity, UTF-8-safe formatter logd uses for its own diagnostics. It holds the rules of
 real-logd's output sinks that need no clock or lock of their own (`SINK_STALL_MS`, `write_overdue`,
 `hint_ms`, `attach_cursor`, `drop_text`: when a sink's write is overdue, the retry hint of a refused
@@ -62,6 +65,8 @@ services/logd/codec/
     ├── handover.rs             # Handover wire contract: codes, encoders,
     │                           # decoder, NameResend, release retry
     ├── history.rs              # HistoryRing: init-logd's captured history
+    ├── instance.rs             # Instance numbers of display names: the
+    │                           # stored name, the label, NameCounters
     ├── kernel.rs               # Kernel log lines: the record cursor, the
     │                           # [kernel] line parts, the reserved name
     ├── level.rs                # The level tag a rendered line carries

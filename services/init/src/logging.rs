@@ -556,7 +556,7 @@ fn log_receive_loop(log_ep: u64, ipc_buf_raw: *mut u64) -> !
             // so far are written and in the history this drain sends, and
             // real-logd reads the rest after the release.
             kernel.stop(history);
-            let reply = drain.next_chunk(senders.slots(), history);
+            let reply = drain.next_chunk(senders, history);
             // SAFETY: ipc_buf_raw is the log thread's registered IPC buffer page.
             let _ = unsafe { ipc::ipc_reply(&reply, ipc_buf_raw) };
         }
@@ -789,7 +789,7 @@ impl KernelReader
         for part in line.parts()
         {
             history.push(ipc::log_badges::LOG_BADGE_KERNEL, record.us, level, part);
-            write_line_prefix_at(KERNEL_NAME, level, record.us);
+            write_line_prefix_at(KERNEL_NAME, 1, level, record.us);
             for &b in part
             {
                 arch::current::serial_write_byte(b);
@@ -844,6 +844,11 @@ struct HandoverDrain
     /// Slots whose name changed after the slot pass began; the drain sends
     /// them again before it reports `DONE` or acks the release.
     name_resend: NameResend<MAX_SENDERS>,
+    /// The next counted name the count pass sends; the pass ends with the
+    /// overflow counter's chunk and runs again before each `DONE`.
+    count_idx: usize,
+    /// Whether this count pass has sent the overflow counter.
+    overflow_sent: bool,
 }
 
 impl HandoverDrain
@@ -855,22 +860,29 @@ impl HandoverDrain
             slot_idx: 0,
             history: HistoryCursor::new(),
             name_resend: NameResend::new(),
+            count_idx: 0,
+            overflow_sent: false,
         }
     }
 
     /// Build the next `HANDOVER_PULL` reply chunk and advance past it: the
     /// header, every occupied slot, every slot whose name changed after the
-    /// slot pass began, then the history entries. On the last entry, the reply
+    /// slot pass began, the history entries, then the count of every name
+    /// init-logd numbered and its overflow counter, so real-logd's numbering
+    /// continues init-logd's. The count pass runs again before each `DONE`,
+    /// so a later pull (a deferred release's) carries the counts that rose
+    /// since. After the last chunk, the reply
     /// is `DONE`, meaning only "no more data": the init-logd thread
     /// terminates on a separate acknowledged [`HANDOVER_RELEASE`], not on
     /// this `DONE`, so a dropped data chunk cannot wedge init-logd (which
     /// would block procmgr's reap of init's memory caps).
     fn next_chunk(
         &mut self,
-        slots: &[SenderSlot; MAX_SENDERS],
+        senders: &SenderTable<MAX_SENDERS>,
         history: &HistoryRing<HISTORY_RING_BYTES>,
     ) -> ipc::IpcMessage
     {
+        let slots = senders.slots();
         if !self.header_sent
         {
             let active = slots.iter().filter(|s| s.badge() != 0).count() as u64;
@@ -916,30 +928,45 @@ impl HandoverDrain
                 }
             };
         }
+
+        let names = senders.names();
+        if let Some(count) = names.counted().get(self.count_idx)
+        {
+            // `count_idx` indexed a counted name, so it is below their number.
+            self.count_idx = self.count_idx.saturating_add(1);
+            return handover::encode_count(count.name(), count.count());
+        }
+        if !self.overflow_sent
+        {
+            self.overflow_sent = true;
+            return handover::encode_overflow(names.overflow());
+        }
+        self.count_idx = 0;
+        self.overflow_sent = false;
         handover::encode_done()
     }
 }
 
-/// The `SLOT` handover chunk carrying `slot`'s badge and display name.
+/// The `SLOT` handover chunk carrying `slot`'s badge, display name and the
+/// name's instance number.
 fn slot_chunk(slot: &SenderSlot) -> ipc::IpcMessage
 {
-    handover::encode_slot(slot.badge(), slot.name())
+    handover::encode_slot(slot.badge(), slot.name(), slot.instance())
 }
 
 /// Record a display name for the sender identified by `badge`. Called
 /// from `log_receive_loop` when a `STREAM_REGISTER_NAME` message
-/// arrives. The name is stored under the collision-suffix policy of
-/// [`SenderTable::register_name`]:
+/// arrives. The name is stored and its instance numbered as
+/// [`SenderTable::register_name`] says:
 ///
 /// * Re-registration by the same badge with its own current name is a
 ///   silent no-op (no map mutation, no synthetic line).
-/// * Otherwise the sender's previous name is freed first, then the
-///   requested name is resolved against the rest of the table — if
-///   another active badge holds the bare name, the applicant is stored
-///   as `name.2`, `name.3`, …; the first free suffix wins.
+/// * Otherwise the name's stored form takes the name's next instance
+///   number, which its lines show (`name` for the first, `name#n` for the
+///   n-th).
 /// * Every non-no-op registration emits a synthetic
-///   `[init-logd] badge=<N> registered name='<stored-name>'` line so the
-///   full `badge → name` history is reconstructable from log output
+///   `[init-logd] badge=<N> registered name='<label>'` line so the
+///   full `badge → label` history is reconstructable from log output
 ///   alone.
 ///
 /// Returns the index of the slot whose stored name changed, or `None` for a
@@ -955,19 +982,20 @@ fn register_sender_name(
     let bytes = msg.data_bytes();
     // The bound is at most `bytes.len()`, so the range is in bounds.
     let requested = bytes.get(..byte_len.min(bytes.len())).unwrap_or_default();
-    let slot_idx = senders.register_name(badge, logd_codec::kernel::stored_name(requested))?;
+    let slot_idx = senders.register_name(badge, requested)?;
     if let Some(slot) = senders.slots().get(slot_idx)
     {
-        emit_registration_event(badge, slot.name());
+        emit_registration_event(badge, slot.name(), slot.instance());
     }
     Some(slot_idx)
 }
 
 /// Emit a synthetic registration-event line attributed to the receiver
-/// itself: `[sec.usfrac] INFO   [init-logd] badge=<N> registered name='<name>'`.
-/// Bypasses the slot machinery so it does not interfere with active
-/// senders' line buffers.
-fn emit_registration_event(badge: u64, name: &[u8])
+/// itself: `[sec.usfrac] INFO   [init-logd] badge=<N> registered name='<label>'`,
+/// the label of the instance `instance` of `name`
+/// (`logd_codec::instance::write_label`). Bypasses the slot machinery so it
+/// does not interfere with active senders' line buffers.
+fn emit_registration_event(badge: u64, name: &[u8], instance: u32)
 {
     let mut payload = [0u8; LINE_BUF_SIZE];
     let mut idx = 0usize;
@@ -983,18 +1011,11 @@ fn emit_registration_event(badge: u64, name: &[u8])
     {
         idx = put_byte(&mut payload, idx, b);
     }
-    let name_room = payload.len().saturating_sub(idx).saturating_sub(1);
-    let name_len = name.len().min(name_room);
-    if name_len > 0
-        && let Some(dst) = payload
-            .get_mut(idx..)
-            .and_then(|rest| rest.get_mut(..name_len))
-        && let Some(src) = name.get(..name_len)
-    {
-        dst.copy_from_slice(src);
-        // `name_len` fits in the room left after `idx`, so `idx` stays within the buffer.
-        idx = idx.saturating_add(name_len);
-    }
+    // The label, at most `MAX_NAME_LEN` + `SUFFIX_MAX` bytes, fits the line
+    // after the text before it; `put_byte` drops a byte that would not.
+    logd_codec::instance::write_label(name, instance, &mut |b| {
+        idx = put_byte(&mut payload, idx, b);
+    });
     idx = put_byte(&mut payload, idx, b'\'');
 
     // `idx` never exceeds the buffer length.
@@ -1079,7 +1100,7 @@ fn flush_synthetic_logd_line(payload: &[u8])
 fn write_init_logd_line(level: u64, payload: &[u8])
 {
     let us = syscall::system_info(syscall_abi::SystemInfoType::ElapsedUs as u64).unwrap_or(0);
-    logd_codec::prefix::write(us, level, b"init-logd", arch::current::serial_write_byte);
+    logd_codec::prefix::write(us, level, b"init-logd", 1, arch::current::serial_write_byte);
     for &b in payload
     {
         if b == b'\n'
@@ -1165,11 +1186,11 @@ fn consume_record(
     let us = syscall::system_info(syscall_abi::SystemInfoType::ElapsedUs as u64).unwrap_or(0);
     history.push_record(badge, us, level, record.payload());
     let slot_idx = senders.find_or_alloc(badge);
-    let name = senders
+    let (name, instance) = senders
         .slots()
         .get(slot_idx)
-        .map_or(&[][..], SenderSlot::name);
-    write_line_prefix(name, level);
+        .map_or((&[][..], 0), |slot| (slot.name(), slot.instance()));
+    write_line_prefix(name, instance, level);
     logd_codec::record::render(&record, arch::current::serial_write_byte);
     arch::current::serial_write_byte(b'\r');
     arch::current::serial_write_byte(b'\n');
@@ -1177,12 +1198,12 @@ fn consume_record(
 }
 
 /// Emit the line's prefix (`write_line_prefix`), its buffered bytes and
-/// `\r\n` to the serial port. `[name]` uses the display name registered via
-/// `STREAM_REGISTER_NAME`; senders that have not registered yet render as
-/// `[?]`.
+/// `\r\n` to the serial port. `[label]` is the label of the display name
+/// registered via `STREAM_REGISTER_NAME` with its instance number; senders
+/// that have not registered yet render as `[?]`.
 fn flush_line(slot: &SenderSlot)
 {
-    write_line_prefix(slot.name(), slot.level());
+    write_line_prefix(slot.name(), slot.instance(), slot.level());
     for &b in slot.line()
     {
         if b == b'\n'
@@ -1196,18 +1217,19 @@ fn flush_line(slot: &SenderSlot)
 }
 
 /// Emit a line's prefix to the serial port, stamped now: `[sec.usfrac] `,
-/// the level's tag padded to six columns, and `[name] `, `[?]` for a sender
-/// with no registered `name` (`logd_codec::prefix::write`).
-fn write_line_prefix(name: &[u8], level: u64)
+/// the level's tag padded to six columns, and `[label] `, the label of the
+/// instance `instance` of `name`, `[?]` for a sender with no registered
+/// `name` (`logd_codec::prefix::write`).
+fn write_line_prefix(name: &[u8], instance: u32, level: u64)
 {
     // Source: `SYS_SYSTEM_INFO(ElapsedUs)` — kernel handler returns
     // `unwrap_or(0)` and never errors.
     let us = syscall::system_info(syscall_abi::SystemInfoType::ElapsedUs as u64).unwrap_or(0);
-    write_line_prefix_at(name, level, us);
+    write_line_prefix_at(name, instance, level, us);
 }
 
 /// [`write_line_prefix`], stamped `us` microseconds since boot.
-fn write_line_prefix_at(name: &[u8], level: u64, us: u64)
+fn write_line_prefix_at(name: &[u8], instance: u32, level: u64, us: u64)
 {
-    logd_codec::prefix::write(us, level, name, arch::current::serial_write_byte);
+    logd_codec::prefix::write(us, level, name, instance, arch::current::serial_write_byte);
 }

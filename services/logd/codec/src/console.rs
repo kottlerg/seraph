@@ -47,6 +47,9 @@ pub struct Entry<'a>
     pub badge: u64,
     /// The sender's name, empty for one that registered none.
     pub name: &'a [u8],
+    /// The instance number of the sender's name, which the `name` field shows
+    /// with it ([`crate::instance::write_label`]); 0 for a sender with no name.
+    pub instance: u32,
     /// The host name, `None` while none is set.
     pub host: Option<&'a [u8]>,
 }
@@ -111,7 +114,7 @@ pub fn write(
                     pad_tag(entry.level, &mut |b| c.put(b));
                 }
             }
-            Field::Name => write_name(entry.name, &mut |b| c.put(b)),
+            Field::Name => write_name(entry.name, entry.instance, &mut |b| c.put(b)),
             Field::Procid => write_hex(entry.badge, &mut |b| c.put(b)),
             Field::Msg =>
             {
@@ -189,6 +192,7 @@ mod tests
         level: LEVEL_NOTICE,
         badge: 0x2a,
         name: b"svcmgr",
+        instance: 1,
         host: None,
     };
 
@@ -201,7 +205,9 @@ mod tests
         let defaults = SinkKind::Serial.defaults();
         let (text, tag) = line(&defaults.fields, &ENTRY, "restarted");
         let mut prefix = Vec::new();
-        crate::prefix::write(ENTRY.us, ENTRY.level, ENTRY.name, |b| prefix.push(b));
+        crate::prefix::write(ENTRY.us, ENTRY.level, ENTRY.name, ENTRY.instance, |b| {
+            prefix.push(b);
+        });
         assert_eq!(
             text,
             format!("{}restarted", String::from_utf8(prefix).unwrap())
@@ -233,9 +239,13 @@ mod tests
         assert_eq!(line(&fields("msg:level"), &crit, "m").0, "m CRIT");
         assert_eq!(line(&fields("level:msg"), &crit, "m").0, "CRIT   m");
         assert_eq!(line(&fields("msg"), &ENTRY, "m"), ("m".into(), None));
+        let second = Entry {
+            instance: 2,
+            ..ENTRY
+        };
         assert_eq!(
-            line(&fields("procid:host:name:msg"), &ENTRY, "m").0,
-            "2a - [svcmgr] m"
+            line(&fields("procid:host:name:msg"), &second, "m").0,
+            "2a - [svcmgr#2] m"
         );
         let named = Entry {
             host: Some(b"node-1"),

@@ -148,38 +148,64 @@ const LOGD_WHOLE_TEXT: &[u8] = b"partial text line resumed";
 /// The message of the child's record.
 const LOGD_RECORD_MESSAGE: &[u8] = b"logd-reclaim child exiting";
 
+/// Instances of [`LOGD_RECLAIM_NAME`] [`logd_death_forward_phase`] runs, one
+/// after the other: the second shows that logd numbers a later instance of a
+/// name apart from the first.
+const LOGD_RECLAIM_CHILDREN: u32 = 2;
+
 /// Spawn a child that registers [`LOGD_RECLAIM_NAME`] with logd and exits
-/// with [`LOGD_RECLAIM_EXIT_CODE`], and assert that code. procmgr's teardown
-/// forwards the death to logd's death queue (`forward_death_to_logd`), and
+/// with [`LOGD_RECLAIM_EXIT_CODE`], and assert that code; then a second
+/// child the same, once the first's slot is retired. procmgr's teardown
+/// forwards each death to logd's death queue (`forward_death_to_logd`), and
 /// logd evicts the child's slot into its retired slots
 /// (`services/logd/docs/ipc-interface.md` § Retired slots). Through the
 /// `logd.query` seed the phase reads logd's slots (`QUERY_SLOTS`) until the
-/// child's slot is retired by a death, then checks that it is retired once,
-/// with exit reason [`LOGD_RECLAIM_EXIT_CODE`], and that no live slot keeps
-/// its name. It reads the child's history (`QUERY_HISTORY`), newest first:
-/// the whole text line [`LOGD_WHOLE_TEXT`], then the record with its `code`
-/// field, and nothing older, so logd retained neither the malformed record
-/// nor a part of the split line. Last, a query on svctest's own log cap,
-/// whose process badge carries no `LOG_QUERY_AUTHORITY`, must be refused
-/// `QUERY_DENIED`; it runs after the eviction is seen, when logd, not
-/// init-logd, holds the endpoint.
+/// child's slot is retired by a death, then checks that each child's slot is
+/// retired once, with exit reason [`LOGD_RECLAIM_EXIT_CODE`], that no live
+/// slot keeps their name, and that logd numbered the children's instances of
+/// the name 1 and 2, in the order they ran, as the console shows them
+/// (`[name]`, `[name#2]`; `services/logd/docs/sinks.md` § The console
+/// format): the phase runs on a logd whose table has numbered no instance of
+/// the name. For each child it reads the child's history (`QUERY_HISTORY`),
+/// newest first: the whole text line [`LOGD_WHOLE_TEXT`], then the record
+/// with its `code` field, and nothing older, so logd retained neither the
+/// malformed record nor a part of the split line. Last, a query on svctest's
+/// own log cap, whose process badge carries no `LOG_QUERY_AUTHORITY`, must
+/// be refused `QUERY_DENIED`; it runs after the eviction is seen, when logd,
+/// not init-logd, holds the endpoint.
 pub fn logd_death_forward_phase(caps: &Caps)
 {
     use ipc::log_query::{QUERY_DENIED, reply_status, slots_request};
 
     assert_ne!(caps.logd_query, 0, "logd_death_forward: no logd.query seed");
-    let status = std::process::Command::new("/tests/svctest")
-        .arg(LOGD_RECLAIM_ROLE)
-        .status()
-        .expect("logd_death_forward: spawn failed");
-    assert_eq!(
-        status.code(),
-        Some(LOGD_RECLAIM_EXIT_CODE),
-        "logd_death_forward: child exit code not propagated: {status}"
-    );
+    let mut status = None;
+    for children in 1..=LOGD_RECLAIM_CHILDREN
+    {
+        let exited = std::process::Command::new("/tests/svctest")
+            .arg(LOGD_RECLAIM_ROLE)
+            .status()
+            .expect("logd_death_forward: spawn failed");
+        assert_eq!(
+            exited.code(),
+            Some(LOGD_RECLAIM_EXIT_CODE),
+            "logd_death_forward: child exit code not propagated: {exited}"
+        );
+        status = Some(exited);
 
-    let badge = logd_await_retired(caps.logd_query);
-    check_logd_history(&logd_history(caps.logd_query, Some(badge)));
+        let retired = logd_await_retired(caps.logd_query, children);
+        let numbers: Vec<u32> = retired.iter().map(|&(_, instance)| instance).collect();
+        assert!(
+            numbers.iter().copied().eq(1..=children),
+            "logd_death_forward: the children's retired slots are numbered {numbers:?}, not 1 \
+             to {children}"
+        );
+        let newest = retired
+            .iter()
+            .find(|&&(_, instance)| instance == children)
+            .map(|&(badge, _)| badge)
+            .expect("logd_death_forward: no retired slot of the newest child");
+        check_logd_history(&logd_history(caps.logd_query, Some(newest)));
+    }
 
     let own = std::os::seraph::log::acquire();
     let denied = logd_query_call(own, &slots_request(None));
@@ -189,7 +215,11 @@ pub fn logd_death_forward_phase(caps: &Caps)
         "logd_death_forward: a query without LOG_QUERY_AUTHORITY was not refused ({:#x})",
         denied.label
     );
-    std::os::seraph::log!("logd_death_forward: child's slot retired with its history: {status}");
+    let status = status.expect("logd_death_forward: no child ran");
+    std::os::seraph::log!(
+        "logd_death_forward: children's slots retired, numbered 1 to {LOGD_RECLAIM_CHILDREN}, \
+         with their history: {status}"
+    );
 }
 
 /// One logd query call on `cap`; a failed call panics.
@@ -202,19 +232,35 @@ pub(crate) fn logd_query_call(cap: u64, msg: &ipc::IpcMessage) -> ipc::IpcMessag
 }
 
 /// Every slot named [`LOGD_RECLAIM_NAME`], live or retired, as (badge, state,
-/// exit reason).
-fn logd_named_slots(query: u64) -> Vec<(u64, u8, u64)>
+/// exit reason, instance number).
+fn logd_named_slots(query: u64) -> Vec<(u64, u8, u64, u32)>
 {
-    logd_slots(query)
+    logd_slot_entries(query)
         .into_iter()
-        .filter(|(_, _, _, name)| name == LOGD_RECLAIM_NAME)
-        .map(|(badge, state, exit_reason, _)| (badge, state, exit_reason))
+        .filter(|entry| entry.name() == LOGD_RECLAIM_NAME)
+        .map(|entry| (entry.badge, entry.state, entry.exit_reason, entry.instance))
         .collect()
 }
 
 /// Every slot, live or retired, as (badge, state, exit reason, name), read
 /// across every `QUERY_SLOTS` page.
 pub(crate) fn logd_slots(query: u64) -> Vec<(u64, u8, u64, Vec<u8>)>
+{
+    logd_slot_entries(query)
+        .into_iter()
+        .map(|entry| {
+            (
+                entry.badge,
+                entry.state,
+                entry.exit_reason,
+                entry.name().to_vec(),
+            )
+        })
+        .collect()
+}
+
+/// Every slot entry, live or retired, read across every `QUERY_SLOTS` page.
+fn logd_slot_entries(query: u64) -> Vec<ipc::log_query::SlotEntry>
 {
     use ipc::log_query::{QUERY_OK, reply_more, reply_status, slot_entry, slots_request};
 
@@ -232,13 +278,8 @@ pub(crate) fn logd_slots(query: u64) -> Vec<(u64, u8, u64, Vec<u8>)>
         let mut index = 0usize;
         while let Some(entry) = slot_entry(&reply, index)
         {
-            found.push((
-                entry.badge,
-                entry.state,
-                entry.exit_reason,
-                entry.name().to_vec(),
-            ));
             after = Some(entry.cursor());
+            found.push(entry);
             index = index
                 .checked_add(1)
                 .expect("QUERY_SLOTS entry count overflowed");
@@ -294,10 +335,11 @@ fn logd_serials_of(query: u64, badge: u64) -> [Option<u64>; 2]
     }
 }
 
-/// Poll logd's slots until the child's slot is retired by a death, check that
-/// it is the one slot of that name, retired with [`LOGD_RECLAIM_EXIT_CODE`],
-/// and return its badge.
-fn logd_await_retired(query: u64) -> u64
+/// Poll logd's slots until `children` slots of the children's name are
+/// retired by a death, check that they are the slots of that name, each
+/// retired with [`LOGD_RECLAIM_EXIT_CODE`], and return each one's badge and
+/// instance number, by number.
+fn logd_await_retired(query: u64, children: u32) -> Vec<(u64, u32)>
 {
     use ipc::log_query::{SLOT_EVICTED_DEATH, SLOT_LIVE};
 
@@ -309,9 +351,11 @@ fn logd_await_retired(query: u64) -> u64
     let mut retired = false;
     for _ in 0..MAX_POLLS
     {
-        if logd_named_slots(query)
+        let dead = logd_named_slots(query)
             .iter()
-            .any(|&(_, state, _)| state == SLOT_EVICTED_DEATH)
+            .filter(|&&(_, state, _, _)| state == SLOT_EVICTED_DEATH)
+            .count();
+        if u32::try_from(dead).is_ok_and(|dead| dead >= children)
         {
             retired = true;
             break;
@@ -326,21 +370,28 @@ fn logd_await_retired(query: u64) -> u64
     // the live slot on an earlier page, before logd retired it. Once retired,
     // the dead child's badge sends nothing more, so a fresh walk is stable.
     let found = logd_named_slots(query);
-    let [(badge, _, exit_reason)] = found[..]
-    else
-    {
-        panic!("logd_death_forward: expected the child's one retired slot, found {found:?}");
-    };
-    assert_eq!(
-        exit_reason,
-        u64::from(LOGD_RECLAIM_EXIT_CODE.unsigned_abs()),
-        "logd_death_forward: retired slot carries exit reason {exit_reason:#x}"
+    assert!(
+        u32::try_from(found.len()).is_ok_and(|n| n == children),
+        "logd_death_forward: expected each child's one retired slot, found {found:?}"
     );
     assert!(
-        !found.iter().any(|&(_, state, _)| state == SLOT_LIVE),
+        !found.iter().any(|&(_, state, _, _)| state == SLOT_LIVE),
         "logd_death_forward: a live slot keeps the child's name"
     );
-    badge
+    for &(_, _, exit_reason, _) in &found
+    {
+        assert_eq!(
+            exit_reason,
+            u64::from(LOGD_RECLAIM_EXIT_CODE.unsigned_abs()),
+            "logd_death_forward: retired slot carries exit reason {exit_reason:#x}"
+        );
+    }
+    let mut retired: Vec<(u64, u32)> = found
+        .iter()
+        .map(|&(badge, _, _, instance)| (badge, instance))
+        .collect();
+    retired.sort_unstable_by_key(|&(_, instance)| instance);
+    retired
 }
 
 /// The history of `badge`, or of every badge for `None`, newest first, as

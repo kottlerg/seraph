@@ -27,9 +27,8 @@
 //! its own holds to its contract, and that a round trip runs the encoder of
 //! the same format.
 //!
-//! The crate's other decoders, those of its label and client modules and of
-//! `log_control`, `log_flush`, `memmgr_grant`, `bootstrap`, `vfsd_bootstrap`
-//! and `keysym`, are not yet in this property.
+//! The crate's other decoders of received messages are not yet in this
+//! property.
 
 use syscall_abi::{MSG_CAP_SLOTS_MAX, MSG_DATA_WORDS_MAX, PAGE_SIZE};
 

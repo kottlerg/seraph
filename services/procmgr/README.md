@@ -475,7 +475,14 @@ reaped instead, as the reaper would. A teardown, by the reaper or by a destroy, 
 re-parents or marks its children, records the exit, releases the child's kernel objects, and parks a
 held reclaim in one hold of the table lock, and sends `PROCESS_DIED` to memmgr and posts the end to
 the child's death relay and end queue after releasing it. So a destroy that finds no entry finds the
-child's kernel objects released, and a `RELEASE_HOLD` after it finds the reclaim parked.
+child's kernel objects released, and a `RELEASE_HOLD` after it finds the reclaim parked. The table
+lock also guards the count of the teardowns whose steps after it still run
+(`process_table::teardowns`). Before it replies, a destroy waits, on a condition variable of the
+table lock with the lock released, until every teardown begun before its wait has ended, so its
+reply follows the `PROCESS_DIED` of each process of its subtree, whichever thread took the
+entry. Each of those steps is a call to memmgr, which calls no procmgr label, or a syscall that
+waits on no process, and a teardown begun after the wait's start does not prolong it, so the wait
+ends.
 
 The reaper checks, after each pass, for a gone crash service and for gone debuggers, whose deaths
 woke it. A registered crash service or a debugger's watch that is a thread other than its

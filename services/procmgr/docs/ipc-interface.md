@@ -525,7 +525,11 @@ as at its reap (§ Process Tree), so whether the destroy or the reaper comes fir
 
 **Reply:** label 0 (success), always, once the subtree is torn down, apart from a child whose
 create procmgr has not answered yet, which that create tears down when procmgr refuses it
-(§ Process Tree). An unknown or already-destroyed badge is a no-op.
+(§ Process Tree). A teardown ends with the steps procmgr takes after its table lock, `PROCESS_DIED`
+to memmgr and the end posts among them, and procmgr replies only once every teardown begun before
+its reply has ended, whichever of this destroy, another destroy and the reaper took the entry. So at
+the reply memmgr holds no record of a process of the subtree, apart from a reclaim held for
+`RELEASE_HOLD` (§ Label 3). An unknown or already-destroyed badge is a no-op, answered the same way.
 
 ### Label 9: `QUERY_PROCESS`
 

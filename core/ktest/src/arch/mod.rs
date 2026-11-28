@@ -37,5 +37,5 @@ pub use current::{
     UNROUTABLE_IRQ_IDS, breakpoint_reported_ip, callee_saved, code_stub, core_key,
     entry_stack_pointer, fpu, fresh_range_root, illegal_instruction, init_io_ports, io_port_cap,
     msi_message_plausible, run_icount, run_integration, run_unit, serial, shutdown,
-    software_breakpoint, user_controls,
+    software_breakpoint, user_controls, yield_reporting_ip,
 };

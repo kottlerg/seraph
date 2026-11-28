@@ -380,7 +380,9 @@ fn switch_window(handle: u8, go: u64, done: u64) -> Option<(u64, bool)>
                     // and a bounded notification wait, which take no pointer
                     // and change no mapping; the kernel preserves every
                     // register across an `ecall` but a0 and a1, which with a7
-                    // are declared as outputs or clobbered.
+                    // are declared as outputs or clobbered. a0 and a1 are
+                    // `out`, not `lateout`, since the block writes them before
+                    // it reads `done`: no input may share them.
                     unsafe {
                         core::arch::asm!(
                             concat!("csrr {start}, hpmcounter", $n),
@@ -400,8 +402,8 @@ fn switch_window(handle: u8, go: u64, done: u64) -> Option<(u64, bool)>
                             send = const SYS_NOTIFICATION_SEND,
                             wait = const SYS_NOTIFICATION_WAIT,
                             timeout = const SWITCH_WAIT_MS,
-                            lateout("a0") status,
-                            lateout("a1") bits,
+                            out("a0") status,
+                            out("a1") bits,
                             out("a7") _,
                             options(nostack),
                         );

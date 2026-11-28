@@ -409,8 +409,10 @@ Reset to the default-init bundle by re-running `cargo xtask build` or
 `mkdisk --harness init`. ktest's runtime options bake in as
 compile-time defaults in `core/ktest/src/cmdline.rs::KtestConfig::DEFAULT`, or
 `KtestConfig::BENCH` in a `cargo xtask build --ktest-bench-only` build, or
-`KtestConfig::SELECTED` in a focused `cargo xtask build --ktest-only` build, which no CI cell makes
-(see [xtask/README.md](../xtask/README.md#cargo-xtask-mkdisk)).
+`KtestConfig::SELECTED` in a focused `cargo xtask build --ktest-only` build, which CI makes once,
+for the x86_64 debug `ktest` cell's boot of its idle-wait selection
+([Idle wait](#idle-wait-ktest-cell); see
+[xtask/README.md](../xtask/README.md#cargo-xtask-mkdisk)).
 
 CI's ktest boots, the `ktest` cells' own boot and the burn-in's ktest boots, run at the fixed 4
 CPUs on the fixed device set ([Coverage tiers](#coverage-tiers)), where no test's skip condition

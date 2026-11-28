@@ -13,7 +13,7 @@
 //! ktest's own image; its rise across each runtime call site is checked by
 //! `integration::thread_memory` and `unit::retype`'s code stub. `SmtSibling` is
 //! read here for its range; `integration::smt_siblings` checks each ring against
-//! the core each CPU reports. `IdleHalts` is read here across a sleep of a
+//! the core each CPU reports. `IdleHalts` is read here across sleeps of a
 //! thread pinned to CPU 0, and for its per-thread, per-CPU mark: a new
 //! thread's first call and a moved thread's call; the benchmark harnesses read
 //! it around their timed samples (shared/bench/README.md § Idle halts).
@@ -586,32 +586,112 @@ fn run_on(thread: u64, cpu: u32) -> Result<bool, &'static str>
     Ok(on_cpu())
 }
 
+/// The sleep of `idle_halts_rise_across_a_sleep`: one tick or more, so a CPU
+/// left with nothing to run for it reaches its idle wait.
+const IDLE_SLEEP_MS: u64 = 2;
+/// Sleeps `idle_halts_rise_across_a_sleep` waits through for a counted halt,
+/// 100 ms of measured sleep in all.
+const IDLE_SLEEPS: u32 = 50;
+/// Sleeps that `sleep_full` takes to make up one duration before it fails:
+/// each early return is a coalesced wake the park consumed.
+const SLEEP_TRIES: u32 = 8;
+
+/// Sleep the calling thread until `ElapsedUs` has advanced `ms`
+/// milliseconds: a sleep that returns early, as `SYS_THREAD_SLEEP` does at
+/// once on a pending coalesced wake, is slept again for the rest.
+fn sleep_full(ms: u64) -> Result<(), &'static str>
+{
+    let elapsed = || {
+        system_info(SystemInfoType::ElapsedUs as u64)
+            .map_err(|_| "sysinfo::idle_halts: system_info(ElapsedUs) failed")
+    };
+    let start = elapsed()?;
+    let duration_us = ms.saturating_mul(1000);
+    for _ in 0..SLEEP_TRIES
+    {
+        let slept_us = elapsed()?.saturating_sub(start);
+        if slept_us >= duration_us
+        {
+            return Ok(());
+        }
+        thread_sleep(duration_us.saturating_sub(slept_us).div_ceil(1000))
+            .map_err(|_| "sysinfo::idle_halts: the sleep failed")?;
+    }
+    if elapsed()?.saturating_sub(start) >= duration_us
+    {
+        Ok(())
+    }
+    else
+    {
+        Err("sysinfo::idle_halts: no verified sleep, each returned before its duration")
+    }
+}
+
 /// `system_info(IdleHalts)` counts the halts of the calling CPU's idle
 /// thread since the caller's previous call on that CPU: a thread pinned to
-/// CPU 0 that calls and then sleeps leaves the CPU nothing to run, so its
-/// next call returns a count above zero.
+/// CPU 0 that calls and then sleeps leaves the CPU nothing of its own to run,
+/// and a sleep in which CPU 0's idle loop reaches its wait returns a count
+/// above zero. The idle loop counts each wait before it takes it, so CPU 0
+/// reaching its wait once in a sleep is enough.
 ///
-/// Defect caught: a halt the idle loop does not count, or a query that reads
-/// another CPU's count, either of which lets a benchmark's timed window idle
-/// with no sign of it in the window's result line.
+/// One sleep does not guarantee that: the sleep's wake can be queued on CPU 0
+/// before its idle loop reaches the wait, when another thread runs on CPU 0
+/// for the whole sleep, when interrupt or reclaim work holds the idle loop
+/// short of its wait, or when a host holds the virtual CPU off, and the count
+/// is then rightly zero. The test therefore sleeps up to `IDLE_SLEEPS`
+/// times, each for its full duration by `ElapsedUs`, and fails only when
+/// none of them counted a halt; a pass that took more than one sleep logs how
+/// many it took, so a change that makes the idle loop rarely reach its wait
+/// shows in the boot log. The bound absorbs only sleeps in which CPU 0 did
+/// not reach its wait, which no counter could count.
+///
+/// Defect caught: a halt the idle loop does not count, which no sleep then
+/// shows, and which lets a benchmark's timed window idle with no sign of it
+/// in the window's result line. A query that reads another CPU's count is not
+/// caught here: the other CPUs idle through the sleeps too, so their counts
+/// rise as CPU 0's would.
 pub fn idle_halts_rise_across_a_sleep(ctx: &TestContext) -> TestResult
 {
-    /// The sleep: one tick or more, so the CPU halts at least once.
-    const SLEEP_MS: u64 = 2;
-
     let outcome = if run_on(ctx.thread_cap, 0)?
     {
         // Pinned to CPU 0 and running there, the thread marks CPU 0; the
         // call's value (`InvalidState` when the thread has not called on CPU
-        // 0 before) is not read.
+        // 0 before) is not read. Each later call answers for the sleep before
+        // it and marks the CPU again.
         let _ = idle_halts();
-        let slept = thread_sleep(SLEEP_MS);
-        match (slept, idle_halts())
+        let mut outcome =
+            Err("system_info(IdleHalts) counted no halt across 50 verified sleeps of 2 ms");
+        for sleeps in 1..=IDLE_SLEEPS
         {
-            (Ok(()), Ok(halts)) if halts > 0 => Ok(()),
-            (Ok(()), Ok(_)) => Err("system_info(IdleHalts) counted no halt across a sleep"),
-            _ => Err("sysinfo::idle_halts: the sleep, or the read after it, failed"),
+            if let Err(e) = sleep_full(IDLE_SLEEP_MS)
+            {
+                outcome = Err(e);
+                break;
+            }
+            match idle_halts()
+            {
+                Ok(0) =>
+                {}
+                Ok(_) =>
+                {
+                    if sleeps > 1
+                    {
+                        crate::log_u64(
+                            "ktest: idle_halts: halt counted after sleeps=",
+                            u64::from(sleeps),
+                        );
+                    }
+                    outcome = Ok(());
+                    break;
+                }
+                Err(_) =>
+                {
+                    outcome = Err("sysinfo::idle_halts: the read after a sleep failed");
+                    break;
+                }
+            }
         }
+        outcome
     }
     else
     {

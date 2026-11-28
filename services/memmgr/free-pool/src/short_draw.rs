@@ -33,8 +33,8 @@ pub struct ShortDraw
     /// last opened.
     latched: bool,
     /// The clock pass in progress when the latch was set, or when background
-    /// eviction last found a victim idle for a sweep or more that opens the
-    /// draw room ([`ShortDraw::note_aged_victim`]).
+    /// eviction last found a victim that holds off a hot one
+    /// ([`Weighed::holds_off_hot`], [`ShortDraw::note_aged_victim`]).
     since_pass: u32,
     /// The protected chunks, `(NODE_NULL, 0)` for an empty entry.
     protected: [ChunkAt; SHORT_DRAW_PROTECTED],
@@ -121,8 +121,8 @@ impl ShortDraw
     }
 
     /// Record that background eviction found, during clock pass `pass`, a
-    /// victim idle for a sweep or more whose eviction opens the draw room: a
-    /// chunk accessed since the last sweep waits for a whole pass after it.
+    /// victim that holds off a hot one ([`Weighed::holds_off_hot`]): a chunk
+    /// accessed since the last sweep waits for a whole pass after it.
     pub fn note_aged_victim(&mut self, pass: u32)
     {
         if self.latched
@@ -133,8 +133,9 @@ impl ShortDraw
 
     /// Whether background eviction may take, during clock pass `pass`, a chunk
     /// accessed since the last sweep: the latch is set, and a whole pass has
-    /// ended since it was set and since the last victim idle for a sweep or more
-    /// was found, so none is left that the clock can find.
+    /// ended since it was set and since the last victim that holds off a hot one
+    /// was found ([`Weighed::holds_off_hot`]), so none is left that the clock
+    /// can find.
     #[must_use]
     pub const fn takes_hot(&self, pass: u32) -> bool
     {

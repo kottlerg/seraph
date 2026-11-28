@@ -699,8 +699,8 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
 
     /// Whether background eviction may take, for a short draw, a chunk
     /// accessed since the last sweep: a whole clock pass has ended with no
-    /// victim idle for a sweep or more that opens the draw room
-    /// ([`ShortDraw::takes_hot`]).
+    /// victim that holds off a hot one ([`Weighed::holds_off_hot`],
+    /// [`ShortDraw::takes_hot`]).
     #[must_use]
     pub const fn short_draw_takes_hot(&self) -> bool
     {

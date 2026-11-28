@@ -272,7 +272,8 @@ fn console_line(text: &str) -> Vec<u8>
 {
     let us = syscall::system_info(syscall_abi::SystemInfoType::ElapsedUs as u64).unwrap_or(0);
     let mut line = Vec::new();
-    logd_codec::prefix::write(us, LEVEL_INFO, b"svctest", |b| line.push(b));
+    // svctest is the first instance of its name, so its label is bare.
+    logd_codec::prefix::write(us, LEVEL_INFO, b"svctest", 1, |b| line.push(b));
     line.extend_from_slice(text.as_bytes());
     line.extend_from_slice(b"\r\n");
     line

@@ -70,9 +70,7 @@ const DONATION_END_BIT: u64 = 1 << 6;
 const EVENT_WAIT: Duration = Duration::from_secs(60);
 /// How long the phase waits for a charge to leave a node after its holder's
 /// or owner's death, rechecking memmgr's deferred list before each read. A
-/// test wait bound: a `DESTROY_PROCESS` of a holder procmgr's reaper has
-/// already taken replies before that reap's `PROCESS_DIED` reaches memmgr
-/// (#1795).
+/// test wait bound.
 const SETTLE_WAIT: Duration = Duration::from_secs(10);
 /// The badge of the holder's creator endpoint.
 const HOLDER_BADGE: u64 = 0xC4A5;

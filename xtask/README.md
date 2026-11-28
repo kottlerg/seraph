@@ -1440,8 +1440,9 @@ have. It boots the current sysroot headless, with two empty `pcie-root-port`s
    (`iommu_platform=on`) with no MSI-X vectors (`vectors=0`), and passes once devmgr logs `[devmgr]
    virtio-blk: binds PCI`, `virtio-blk: boot tier not granted from the drivers directory` (the
    drivers directory's copy, at the auxiliary tier) and `[devmgr] virtio-blk: Wired interrupt, 1
-   vector(s)` (the line of the disk's `INTx` pin) and the driver logs `[virtio-blk] ready, entering
-   service loop`.
+   vector(s)` (the line of the disk's `INTx` pin) and the driver logs `ready, entering service
+   loop` under a label of its name, `[virtio-blk#2]` as a later instance than the boot disk's
+   driver ([services/logd/docs/sinks.md](../services/logd/docs/sinks.md) § Display names).
 
 Then two storage boots on the split-data layout, under native control, with the disk-mode recipe
 (`hotplug-check-disk.svc`) staged alone:

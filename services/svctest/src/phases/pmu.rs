@@ -27,11 +27,6 @@ use crate::runner::Phase;
 /// Iterations of the counted loop.
 const LOOP_N: u64 = 100_000;
 
-/// Instructions retired per iteration of the counted loop, at most, with the
-/// two reads around it: the loop body is a handful of instructions on either
-/// architecture, so the bound fails only a count that is not the loop's.
-const MAX_PER_ITERATION: u64 = 64;
-
 /// The CPU the counting thread pins itself to.
 const CPU: u32 = 0;
 
@@ -122,6 +117,16 @@ fn pin_self() -> u64
 
 /// Open [`EVENTS`] for `thread`, the caller pinned to [`CPU`], count
 /// [`LOOP_N`] iterations, and close them.
+///
+/// The instructions column must count at least one per iteration, the loop's
+/// branch, and the cycles column must advance. No upper bound holds on every
+/// run. The counters are the CPU's, not the thread's
+/// (core/kernel/docs/perfmon.md § What a value means), so a reading includes
+/// every user thread the CPU runs between the two reads. Under QEMU's TCG
+/// without icount, as in CI's riscv64 cells, both events count the host's
+/// time-stamp-counter ticks while the CPU is in user mode (perfmon.md
+/// § Testing), a time that grows with the host's load; an iteration there
+/// takes several host ticks, so the floor still holds.
 fn count(pmu: Pmu, thread: u64) -> String
 {
     let counters = EventCounters::open(pmu, thread, &EVENTS, PmuMode::User)
@@ -138,7 +143,7 @@ fn count(pmu: Pmu, thread: u64) -> String
         .expect("pmu_authority: no instructions column");
     let cycles = delta.events[0].expect("pmu_authority: no cycles column");
     assert!(
-        (LOOP_N..=LOOP_N * MAX_PER_ITERATION).contains(&instret),
+        instret >= LOOP_N,
         "pmu_authority: {instret} instructions counted across {LOOP_N} iterations"
     );
     assert_ne!(cycles, 0, "pmu_authority: no core cycles counted");

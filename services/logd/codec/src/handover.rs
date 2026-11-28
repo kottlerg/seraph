@@ -27,7 +27,8 @@ pub const REPLY_DONE: u64 = 1;
 /// `word(2)` = active slot count).
 pub const KIND_HEADER: u64 = 1;
 /// Chunk kind in `word(0)`: one slot (`word(1)` = badge, `word(2)` = name
-/// length, name bytes from word [`SLOT_NAME_WORD`]).
+/// length, `word(3)` = the instance number of the name
+/// ([`crate::instance`]), name bytes from word [`SLOT_NAME_WORD`]).
 pub const KIND_SLOT: u64 = 2;
 /// Chunk kind in `word(0)`: one history line (`word(1)` = badge, `word(2)` =
 /// receipt microseconds, `word(3)` = byte length, line bytes from word
@@ -39,9 +40,19 @@ pub const KIND_LINE: u64 = 3;
 /// (`ipc::log_record`) from word [`RECORD_BYTES_WORD`]; the record's level
 /// rides the reply label's level field, as on a `STREAM_RECORD` label).
 pub const KIND_RECORD: u64 = 4;
+/// Chunk kind in `word(0)`: the count of one name init-logd numbered
+/// (`word(1)` = the number its last instance took, `word(2)` = name length,
+/// name bytes from word [`COUNT_NAME_WORD`]), so real-logd's numbering of the
+/// name continues init-logd's ([`crate::instance::NameCounters::observe`]).
+pub const KIND_COUNT: u64 = 5;
+/// Chunk kind in `word(0)`: init-logd's overflow counter (`word(1)` = the
+/// number it gave last, [`crate::instance::NameCounters::overflow`]).
+pub const KIND_OVERFLOW: u64 = 6;
 
 /// First data word of a `SLOT` chunk's inline name bytes.
-pub const SLOT_NAME_WORD: usize = 3;
+pub const SLOT_NAME_WORD: usize = 4;
+/// First data word of a `COUNT` chunk's inline name bytes.
+pub const COUNT_NAME_WORD: usize = 3;
 /// First data word of a `LINE` chunk's inline line bytes.
 pub const LINE_BYTES_WORD: usize = 4;
 /// First data word of a `RECORD` chunk's payload.
@@ -80,7 +91,7 @@ pub const RELEASE_PENDING: u64 = 1;
 pub const MAX_RELEASE_DEFERRALS: u32 = 8;
 
 /// Mask selecting a reply's status code; the bits above carry an inline byte
-/// length on `SLOT`, `LINE`, and `RECORD` chunks.
+/// length on `SLOT`, `LINE`, `RECORD`, and `COUNT` chunks.
 const STATUS_MASK: u64 = 0xFFFF;
 
 /// One decoded `HANDOVER_PULL` reply chunk.
@@ -89,13 +100,16 @@ pub enum Chunk<'a>
 {
     /// The informational first chunk.
     Header,
-    /// One sender slot: its badge and display name.
+    /// One sender slot: its badge, display name, and the name's instance
+    /// number.
     Slot
     {
         /// Sender badge (the kernel-delivered identity on every IPC).
         badge: u64,
         /// Display name, clipped to the carried payload.
         name: &'a [u8],
+        /// The instance number init-logd gave the name.
+        instance: u32,
     },
     /// One history line: its sender badge, receipt microseconds, level, and
     /// bytes.
@@ -126,8 +140,24 @@ pub enum Chunk<'a>
         /// The record's payload, clipped to the carried payload.
         bytes: &'a [u8],
     },
-    /// An unknown kind, or a `SLOT`, `LINE`, or `RECORD` chunk with no inline
-    /// payload words; the receiver skips it.
+    /// The count of one name init-logd numbered.
+    Count
+    {
+        /// The stored name, clipped to the carried payload.
+        name: &'a [u8],
+        /// The number the name's last instance took.
+        count: u32,
+    },
+    /// init-logd's overflow counter: the number it gave last.
+    Overflow
+    {
+        /// The number, 0 when it gave none.
+        last: u32,
+    },
+    /// An unknown kind, a `SLOT`, `LINE`, `RECORD`, or `COUNT` chunk with no
+    /// inline payload words, or a `SLOT`, `COUNT`, or `OVERFLOW` chunk whose
+    /// number does not fit a `u32`, which no encoder writes; the receiver
+    /// skips it.
     Skip,
 }
 
@@ -142,15 +172,18 @@ pub fn decode(reply: &IpcMessage) -> Chunk<'_>
     match reply.word(0)
     {
         KIND_HEADER => Chunk::Header,
-        KIND_SLOT =>
+        KIND_SLOT => match (
+            inline_bytes(reply, SLOT_NAME_WORD, reply.word(2)),
+            u32::try_from(reply.word(3)),
+        )
         {
-            inline_bytes(reply, SLOT_NAME_WORD, reply.word(2)).map_or(Chunk::Skip, |name| {
-                Chunk::Slot {
-                    badge: reply.word(1),
-                    name,
-                }
-            })
-        }
+            (Some(name), Ok(instance)) => Chunk::Slot {
+                badge: reply.word(1),
+                name,
+                instance,
+            },
+            _ => Chunk::Skip,
+        },
         KIND_LINE =>
         {
             inline_bytes(reply, LINE_BYTES_WORD, reply.word(3)).map_or(Chunk::Skip, |bytes| {
@@ -173,6 +206,18 @@ pub fn decode(reply: &IpcMessage) -> Chunk<'_>
                 }
             })
         }
+        KIND_COUNT => match (
+            inline_bytes(reply, COUNT_NAME_WORD, reply.word(2)),
+            u32::try_from(reply.word(1)),
+        )
+        {
+            (Some(name), Ok(count)) => Chunk::Count { name, count },
+            _ => Chunk::Skip,
+        },
+        KIND_OVERFLOW =>
+        {
+            u32::try_from(reply.word(1)).map_or(Chunk::Skip, |last| Chunk::Overflow { last })
+        }
         _ => Chunk::Skip,
     }
 }
@@ -189,18 +234,51 @@ pub fn encode_header(total: u64, active: u64) -> IpcMessage
         .build()
 }
 
-/// Encode one `SLOT` chunk. A name longer than the message's payload area
+/// Encode one `SLOT` chunk: the sender `badge`, its display name and the
+/// name's `instance` number. A name longer than the message's payload area
 /// past [`SLOT_NAME_WORD`] is clipped to it, and the declared length (word 2
 /// and the label's upper bits) is the clipped length.
 #[must_use]
-pub fn encode_slot(badge: u64, name: &[u8]) -> IpcMessage
+#[expect(
+    clippy::large_stack_frames,
+    reason = "the builder (568 B) and the `IpcMessage` it returns by value (568 B); on its \
+              caller's stack, 16 KiB at the smallest (init's)"
+)]
+pub fn encode_slot(badge: u64, name: &[u8], instance: u32) -> IpcMessage
 {
     let name = clip_to_payload(name, SLOT_NAME_WORD);
     IpcMessage::builder(with_length(REPLY_MORE, name.len()))
         .word(0, KIND_SLOT)
         .word(1, badge)
         .word(2, name.len() as u64)
+        .word(3, u64::from(instance))
         .bytes(SLOT_NAME_WORD, name)
+        .build()
+}
+
+/// Encode one `COUNT` chunk: the stored `name` and the number its last
+/// instance took. A name longer than the payload area past
+/// [`COUNT_NAME_WORD`] is clipped to it, as in [`encode_slot`].
+#[must_use]
+pub fn encode_count(name: &[u8], count: u32) -> IpcMessage
+{
+    let name = clip_to_payload(name, COUNT_NAME_WORD);
+    IpcMessage::builder(with_length(REPLY_MORE, name.len()))
+        .word(0, KIND_COUNT)
+        .word(1, u64::from(count))
+        .word(2, name.len() as u64)
+        .bytes(COUNT_NAME_WORD, name)
+        .build()
+}
+
+/// Encode the `OVERFLOW` chunk: `last`, the number init-logd's overflow
+/// counter gave last.
+#[must_use]
+pub fn encode_overflow(last: u32) -> IpcMessage
+{
+    IpcMessage::builder(REPLY_MORE)
+        .word(0, KIND_OVERFLOW)
+        .word(1, u64::from(last))
         .build()
 }
 
@@ -530,6 +608,7 @@ mod tests
             .word(0, KIND_SLOT)
             .word(1, badge)
             .word(2, declared_len)
+            .word(3, 1)
             .bytes(SLOT_NAME_WORD, name)
             .build()
     }
@@ -549,7 +628,7 @@ mod tests
     #[test]
     fn inline_bytes_from_a_word_past_the_message_is_none()
     {
-        let reply = encode_slot(0x1234, b"svctest");
+        let reply = encode_slot(0x1234, b"svctest", 1);
         assert_eq!(
             inline_bytes(&reply, SLOT_NAME_WORD, 7),
             Some(&b"svctest"[..])
@@ -559,18 +638,78 @@ mod tests
         assert_eq!(inline_bytes(&reply, usize::MAX, 8), None);
     }
 
+    // Defect caught: a slot's instance number lost across the handover, so
+    // logd shows a later instance of a name under the first's label.
     #[test]
-    fn slot_chunk_round_trips_badge_and_name()
+    fn slot_chunk_round_trips_badge_name_and_instance()
     {
-        let reply = encode_slot(0x1234, b"svctest");
+        let reply = encode_slot(0x1234, b"svctest", u32::MAX);
         assert_eq!(reply.label >> 16, 7);
         assert_eq!(
             decode(&reply),
             Chunk::Slot {
                 badge: 0x1234,
                 name: b"svctest",
+                instance: u32::MAX,
             }
         );
+    }
+
+    // Defect caught: init-logd's counts lost across the handover, so logd
+    // numbers a name's next instance with a number init-logd already gave.
+    #[test]
+    fn count_and_overflow_chunks_round_trip()
+    {
+        let reply = encode_count(b"fatfs", 3);
+        assert!(!is_done(reply.label));
+        assert_eq!(
+            decode(&reply),
+            Chunk::Count {
+                name: b"fatfs",
+                count: 3,
+            }
+        );
+        let long = [b'n'; 600];
+        let reply = encode_count(&long, 1);
+        let Chunk::Count { name, .. } = decode(&reply)
+        else
+        {
+            panic!("expected a count chunk");
+        };
+        assert_eq!(name.len(), (MSG_DATA_WORDS_MAX - COUNT_NAME_WORD) * 8);
+        assert_eq!(
+            decode(&encode_overflow(u32::MAX)),
+            Chunk::Overflow { last: u32::MAX }
+        );
+        // An empty name packs no payload word.
+        assert_eq!(decode(&encode_count(b"", 2)), Chunk::Skip);
+    }
+
+    // Defect caught: a number word past `u32::MAX` from a malformed peer
+    // truncated to a small number, which a later instance would repeat.
+    #[test]
+    fn a_number_past_u32_is_skipped()
+    {
+        let slot = IpcMessage::builder(REPLY_MORE)
+            .word(0, KIND_SLOT)
+            .word(1, 1)
+            .word(2, 1)
+            .word(3, u64::from(u32::MAX) + 1)
+            .bytes(SLOT_NAME_WORD, b"a")
+            .build();
+        assert_eq!(decode(&slot), Chunk::Skip);
+        let count = IpcMessage::builder(REPLY_MORE)
+            .word(0, KIND_COUNT)
+            .word(1, u64::MAX)
+            .word(2, 1)
+            .bytes(COUNT_NAME_WORD, b"a")
+            .build();
+        assert_eq!(decode(&count), Chunk::Skip);
+        let overflow = IpcMessage::builder(REPLY_MORE)
+            .word(0, KIND_OVERFLOW)
+            .word(1, u64::MAX)
+            .build();
+        assert_eq!(decode(&overflow), Chunk::Skip);
     }
 
     #[test]
@@ -731,8 +870,8 @@ mod tests
     #[test]
     fn slot_chunk_without_payload_words_is_skipped()
     {
-        // An empty name packs no payload word, so the message ends at word 3.
-        let reply = encode_slot(1, b"");
+        // An empty name packs no payload word, so the message ends at word 4.
+        let reply = encode_slot(1, b"", 1);
         assert_eq!(decode(&reply), Chunk::Skip);
     }
 

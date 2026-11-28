@@ -64,13 +64,15 @@ pub unsafe fn transfer(handover_send_cap: u64, ipc_buf: *mut u64, table: &mut Sl
 unsafe fn pull_all(handover_send_cap: u64, ipc_buf: *mut u64, table: &mut SlotTable) -> bool
 {
     // Bound on chunks per drain. A first drain sends 1 header + up to
-    // init-logd's MAX_SENDERS (32) slots + its history ring's entries + 1
-    // DONE. The ring packs entries by length, so it holds at most one entry
-    // per `history::RECORD_HEADER_BYTES + 1` bytes of its 16 KiB, about 780
-    // (a text line is at least 1 byte, a record at least 2); slots resent
-    // after a rename and entries pushed during the drain add to that only
-    // while senders keep renaming or logging. 2048 leaves headroom for both,
-    // and also ends a malformed reply stream that never sends DONE.
+    // init-logd's MAX_SENDERS (32) slots + its history ring's entries + up
+    // to NAME_COUNTERS (256) counts + 1 overflow counter + 1 DONE. The ring
+    // packs entries by length, so it holds at most one entry per
+    // `history::RECORD_HEADER_BYTES + 1` bytes of its 16 KiB, about 780 (a
+    // text line is at least 1 byte, a record at least 2), so a drain sends
+    // about 1070; slots resent after a rename and entries pushed during the
+    // drain add to that only while senders keep renaming or logging. 2048
+    // leaves headroom for both, and also ends a malformed reply stream that
+    // never sends DONE.
     const MAX_ITERS: usize = 2048;
 
     for iter in 0..MAX_ITERS
@@ -97,7 +99,13 @@ unsafe fn pull_all(handover_send_cap: u64, ipc_buf: *mut u64, table: &mut SlotTa
         };
         match wire::decode(&reply)
         {
-            Chunk::Slot { badge, name } => table.install_from_handover(badge, name),
+            Chunk::Slot {
+                badge,
+                name,
+                instance,
+            } => table.install_from_handover(badge, name, instance),
+            Chunk::Count { name, count } => table.observe_count(name, count),
+            Chunk::Overflow { last } => table.observe_overflow(last),
             Chunk::Line {
                 badge,
                 us,

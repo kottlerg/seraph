@@ -381,6 +381,10 @@ mod proofs
     use super::{NAME_MAX, NAME_WORDS, STOP_SOURCE_WORDS, STOP_SOURCES_HEADER_WORDS};
     use crate::property;
 
+    /// The longest reply the stop-source harness reads: the header, one
+    /// entry and a word of a second.
+    const STOP_BASE: usize = STOP_SOURCES_HEADER_WORDS + STOP_SOURCE_WORDS + 1;
+
     /// A name of any length is read exactly from any words of up to one
     /// past [`NAME_WORDS`]. The longest loop is the walk of a name's words,
     /// at most `NAME_WORDS + 1`, or of a word's 8 bytes, so an unwind bound
@@ -422,17 +426,32 @@ mod proofs
         property::pack_holds(&name[..len]);
     }
 
-    /// An entry of any index of any reply of up to the header and two entries
-    /// is read exactly and round-trips. The longest loop is the walk of a
-    /// name's words or of a word's 8 bytes, so an unwind bound of
-    /// `NAME_WORDS + 2` covers it.
+    /// An entry of any index of any reply of up to `STOP_BASE` words is read
+    /// exactly: entry 0 is all in a reply of that length, entry 1 is cut, later
+    /// ones are past it, and a shorter reply cuts them at every word. The
+    /// decoder reads an entry by its index, the count `words[0]` and the
+    /// reply's word count only, so a longer reply moves the same bounds. The
+    /// longest loop is the walk of a name's words or of a word's 8 bytes, so
+    /// an unwind bound of `NAME_WORDS + 2` covers it.
     #[kani::proof]
     #[kani::unwind(10)]
     fn every_stop_source_is_read_exactly()
     {
-        let words: [u64; STOP_SOURCES_HEADER_WORDS + 2 * STOP_SOURCE_WORDS] = kani::any();
+        let words: [u64; STOP_BASE] = kani::any();
         let count: usize = kani::any();
         kani::assume(count <= words.len());
         property::stop_source_holds(&words[..count], kani::any());
+    }
+
+    /// Every entry a reply's first entry can hold is written to an entry that
+    /// reads the same. An entry's place in a reply is checked by the harness
+    /// above, so one of the header and [`STOP_SOURCE_WORDS`] words at index
+    /// 0 covers every entry's fields. Unwind bound as for the read.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn every_stop_source_round_trips()
+    {
+        let words: [u64; STOP_SOURCES_HEADER_WORDS + STOP_SOURCE_WORDS] = kani::any();
+        property::stop_source_round_trip_holds(&words, 0);
     }
 }

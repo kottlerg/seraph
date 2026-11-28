@@ -23,7 +23,7 @@ the `STREAM_RECORD` payload's encoder `RecordWriter`, decoder `Record`, limits, 
 The decoders of `log_record`, `log_query`, `procmgr_snapshot`, `svcmgr_labels` and `memmgr_capture`
 read input another process sent, and their contract is one property, `property::ipc_holds`, which
 the fuzz target `ipc` drives, a unit test replays on every checked-in input under `fuzz/ipc/`, and
-the `proofs` module of each of those files proves to its bounds
+the `proofs` module of each of those files proves the decoders' checks to their bounds
 ([docs/testing.md](../../docs/testing.md) § Fuzzing, § Bounded verification).
 
 ---

@@ -1206,11 +1206,11 @@ mod proofs
     //! harnesses: it runs the proved step from the state the step leaves, and
     //! the replay test and the fuzz target `ipc` run it whole, as they run the
     //! round trip of a reply's entries through a `HistoryPage`. A slot entry's
-    //! round trip through a `SlotPage` is proved on every entry.
+    //! round trip through a `SlotPage` is proved on every entry's fields.
 
     use syscall_abi::{MSG_CAP_SLOTS_MAX, MSG_DATA_WORDS_MAX};
 
-    use super::SLOT_ENTRY_WORDS;
+    use super::{SLOT_ENTRY_WORDS, SLOT_NAME_MAX, SlotFields};
     use crate::IpcMessage;
     use crate::property;
 
@@ -1289,25 +1289,36 @@ mod proofs
     /// length, entry 2 is cut, later ones are past it, and a shorter reply
     /// cuts them at every word. The decoder reads an entry by its index, the
     /// label's count and the reply's word count only, so a longer reply moves
-    /// the same bounds. The longest loop is the comparison of a name of at
-    /// most `SLOT_NAME_MAX` (48) bytes, so an unwind bound of 50 covers it.
+    /// the same bounds. The longest loop is the walk of a name's six words or
+    /// of a word's 8 bytes, so an unwind bound of 10 covers it.
     #[kani::proof]
-    #[kani::unwind(50)]
+    #[kani::unwind(10)]
     fn every_slot_entry_is_read_exactly()
     {
         property::slot_entry_holds(&any_message::<SLOT_BASE>(), kani::any());
     }
 
-    /// Every slot entry a reply's first entry can hold is pushed to a page
-    /// and read back as it was. An entry's place in a reply is checked by
-    /// the harness above, so one of [`SLOT_ENTRY_WORDS`] words at index 0
-    /// covers every entry's fields. The longest loop is the walk of a name's
-    /// six words or of a word's 8 bytes, so an unwind bound of 10 covers it.
+    /// Every slot entry's fields, with a name of any length up to one byte
+    /// past [`SLOT_NAME_MAX`], are pushed to a page and read back as pushed,
+    /// the name cut to [`SLOT_NAME_MAX`] bytes; every entry a reply can hold
+    /// is among them. An entry's place in a reply is checked by the harness
+    /// above. The longest loop is the walk of a name's seven words or of a
+    /// word's 8 bytes, so an unwind bound of 10 covers it.
     #[kani::proof]
     #[kani::unwind(10)]
     fn every_slot_entry_round_trips()
     {
-        property::slot_round_trip_holds(&any_message::<SLOT_ENTRY_WORDS>(), 0);
+        let name: [u8; SLOT_NAME_MAX + 1] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= name.len());
+        property::slot_push_holds(&SlotFields {
+            badge: kani::any(),
+            state: kani::any(),
+            exit_reason: kani::any(),
+            serial: kani::any(),
+            generation: kani::any(),
+            name: &name[..len],
+        });
     }
 
     /// Step of a history reply's walk: from any word offset of any reply of

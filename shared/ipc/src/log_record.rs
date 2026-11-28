@@ -727,14 +727,19 @@ mod proofs
     //! the bounds below. The walk of a record is one step, the read of one
     //! field at an offset, proved at every offset of every payload up to
     //! `FIELD_BASE` bytes, its two length prefixes at every offset of every
-    //! payload up to [`RECORD_MAX_BYTES`]; the whole record, the writer,
-    //! and a record's round trip through the writer, whose loops run once a
-    //! field, are proved on payloads up to `RECORD_BASE`, `WRITER_BASE` and
-    //! `ROUND_TRIP_BASE` bytes, and a payload past [`RECORD_MAX_BYTES`] is
-    //! refused before any loop. The walk's loop over a longer payload's fields
-    //! lies outside these harnesses: it runs the proved step from the offset
-    //! the step returns, and the replay test and the fuzz target `ipc` run it
-    //! whole, as they run the writer and the round trip on longer inputs.
+    //! payload up to [`RECORD_MAX_BYTES`]; the whole record, whose loops run
+    //! once a field, is proved on payloads up to `RECORD_BASE` bytes, and a
+    //! payload past [`RECORD_MAX_BYTES`] is refused before any loop. The
+    //! walk's loop over a longer payload's fields lies outside these
+    //! harnesses: it runs the proved step from the offset the step returns,
+    //! and the replay test and the fuzz target `ipc` run it whole.
+    //!
+    //! The writer, [`super::RecordWriter`], encodes the sender's own record
+    //! and parses nothing another process sent, so it lies outside the parser
+    //! rule these harnesses meet; the replay test and the fuzz target check it
+    //! and a record's round trip through it. No harness proves them: the
+    //! writer's buffer of [`RECORD_MAX_BYTES`], written at offsets the input
+    //! sets, puts a harness of a record of six bytes past the memory limit.
 
     use super::{KEY_MAX_LEN, RECORD_MAX_BYTES};
     use crate::property;
@@ -745,16 +750,8 @@ mod proofs
     const FIELD_BASE: usize = 1 + KEY_MAX_LEN + 1 + 2 + 2;
 
     /// The longest payload the whole-record harness reads: a message length
-    /// and two fields of an empty key or value.
-    const RECORD_BASE: usize = 12;
-
-    /// The longest input the writer harness reads: a message and a field of
-    /// one byte each.
-    const WRITER_BASE: usize = 6;
-
-    /// The longest record the round-trip harness reads: a message length and
-    /// a field of a one-byte key and an empty value.
-    const ROUND_TRIP_BASE: usize = 6;
+    /// and two fields of a one-byte key and an empty value.
+    const RECORD_BASE: usize = 10;
 
     /// Every byte string up to one past [`KEY_MAX_LEN`] is judged a key
     /// exactly. The longest loop is the walk of the key's bytes, so an unwind
@@ -831,14 +828,14 @@ mod proofs
 
     /// Base of a record's walk: every payload of up to `RECORD_BASE` bytes is
     /// decoded whole. A field takes at least 4 bytes and the message length 2,
-    /// so the walks take at most 3 steps, and the longest loop is the walk of
-    /// a key of at most `RECORD_BASE` bytes, so an unwind bound of
-    /// `RECORD_BASE + 1` covers every loop.
+    /// so the walks take at most 2 steps, and the longest loop is the walk of
+    /// a key of at most `RECORD_BASE - 3` bytes, so an unwind bound of
+    /// `RECORD_BASE - 1` covers every loop.
     #[kani::proof]
-    #[kani::unwind(13)]
+    #[kani::unwind(9)]
     fn every_short_record_is_decoded_whole()
     {
-        const _: () = assert!(RECORD_BASE + 1 == 13);
+        const _: () = assert!(RECORD_BASE - 1 == 9);
         let payload: [u8; RECORD_BASE] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= payload.len());
@@ -854,36 +851,5 @@ mod proofs
     {
         let payload: [u8; RECORD_MAX_BYTES + 1] = kani::any();
         property::record_holds(&payload);
-    }
-
-    /// The writer writes a record of the message and fields every input of
-    /// up to `WRITER_BASE` bytes names, clipped exactly when it says so. Each
-    /// part takes at least its length byte, so the walks take at most
-    /// `WRITER_BASE` steps, and the longest loop is that walk or the copy of a
-    /// part, so an unwind bound of `WRITER_BASE + 1` covers every loop.
-    #[kani::proof]
-    #[kani::unwind(7)]
-    fn every_short_written_record_is_its_parts()
-    {
-        const _: () = assert!(WRITER_BASE + 1 == 7);
-        let input: [u8; WRITER_BASE] = kani::any();
-        let len: usize = kani::any();
-        kani::assume(len <= input.len());
-        property::writer_holds(&input[..len]);
-    }
-
-    /// Every record of up to `ROUND_TRIP_BASE` bytes the decoder takes, the
-    /// writer writes again to the same bytes. The walks take at most 2 steps
-    /// and the longest loop is the copy or the comparison of the record's
-    /// bytes, so an unwind bound of `ROUND_TRIP_BASE + 2` covers every loop.
-    #[kani::proof]
-    #[kani::unwind(8)]
-    fn every_short_record_round_trips()
-    {
-        const _: () = assert!(ROUND_TRIP_BASE + 2 == 8);
-        let payload: [u8; ROUND_TRIP_BASE] = kani::any();
-        let len: usize = kani::any();
-        kani::assume(len <= payload.len());
-        property::record_round_trip_holds(&payload[..len]);
     }
 }

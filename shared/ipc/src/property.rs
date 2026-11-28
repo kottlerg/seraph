@@ -176,6 +176,7 @@ fn messages_hold(words: &[u64], shape: u64)
     for index in 0..=LIST_STOP_SOURCES_PAGE
     {
         stop_source_holds(data, index);
+        stop_source_round_trip_holds(data, index);
     }
 
     // memmgr's capture descriptors and destination.
@@ -850,32 +851,37 @@ pub(crate) fn slot_entry_holds(reply: &IpcMessage, index: usize)
     {
         chunk.copy_from_slice(w.to_le_bytes().get(..chunk.len()).unwrap_or_default());
     }
-    assert_eq!(
-        Some(entry.name()),
-        name.get(..name_len),
+    assert!(
+        name.get(..name_len)
+            .is_some_and(|expected| same_bytes(entry.name(), expected)),
         "a slot's name was misread"
     );
 }
 
 /// A slot entry [`slot_entry`] takes, pushed to a page by [`SlotPage::push`],
-/// is read again from the page's reply as it was.
+/// is read again from the page's reply as it was ([`slot_push_holds`]).
 pub(crate) fn slot_round_trip_holds(reply: &IpcMessage, index: usize)
 {
-    let Some(entry) = slot_entry(reply, index)
-    else
+    if let Some(entry) = slot_entry(reply, index)
     {
-        return;
-    };
+        slot_push_holds(&SlotFields {
+            badge: entry.badge,
+            state: entry.state,
+            exit_reason: entry.exit_reason,
+            serial: entry.serial,
+            generation: entry.generation,
+            name: entry.name(),
+        });
+    }
+}
+
+/// A slot entry's fields [`SlotPage::push`] pushes to an empty page are read
+/// again from the page's reply by [`slot_entry`] as they were pushed, the
+/// name cut to [`SLOT_NAME_MAX`] bytes.
+pub(crate) fn slot_push_holds(fields: &SlotFields<'_>)
+{
     let mut page = SlotPage::default();
-    let pushed = page.push(&SlotFields {
-        badge: entry.badge,
-        state: entry.state,
-        exit_reason: entry.exit_reason,
-        serial: entry.serial,
-        generation: entry.generation,
-        name: entry.name(),
-    });
-    assert!(pushed, "a slot entry did not fit an empty page");
+    assert!(page.push(fields), "a slot entry did not fit an empty page");
     let again = slot_entry(&page.reply(false), 0);
     assert!(again.is_some(), "a pushed slot entry does not decode");
     let Some(again) = again
@@ -892,16 +898,17 @@ pub(crate) fn slot_round_trip_holds(reply: &IpcMessage, index: usize)
             again.generation
         ),
         (
-            entry.badge,
-            entry.state,
-            entry.exit_reason,
-            entry.serial,
-            entry.generation
+            fields.badge,
+            fields.state,
+            fields.exit_reason,
+            fields.serial,
+            fields.generation
         ),
         "a slot entry does not round-trip"
     );
+    let name = fields.name.get(..SLOT_NAME_MAX).unwrap_or(fields.name);
     assert!(
-        same_bytes(again.name(), entry.name()),
+        same_bytes(again.name(), name),
         "a slot's name does not round-trip"
     );
 }
@@ -1509,8 +1516,7 @@ fn same_entry(
 /// as the [`STOP_SOURCE_WORDS`] words after the two header words and `index`
 /// entries: the class, the name's length and the name; it refuses an index at
 /// or past the count `words[0]`, an entry not all in `words` and a name
-/// [`unpack_name`] refuses; [`pack_stop_source`] writes what it reads to an
-/// entry that reads the same.
+/// [`unpack_name`] refuses.
 pub(crate) fn stop_source_holds(words: &[u64], index: usize)
 {
     let got = unpack_stop_source(words, index);
@@ -1527,22 +1533,32 @@ pub(crate) fn stop_source_holds(words: &[u64], index: usize)
             Some((*e.first()?, name, len))
         });
     assert!(same_entry(got, expected), "a stop source was misread");
-    if let Some((class, name, len)) = got
+}
+
+/// A stop source [`unpack_stop_source`] reads, which [`stop_source_holds`]
+/// holds to its contract, [`pack_stop_source`] writes to an entry that reads
+/// the same.
+pub(crate) fn stop_source_round_trip_holds(words: &[u64], index: usize)
+{
+    let got = unpack_stop_source(words, index);
+    let Some((class, name, len)) = got
+    else
     {
-        let mut out = [0u64; STOP_SOURCES_HEADER_WORDS + STOP_SOURCE_WORDS];
-        assert!(
-            pack_stop_source(&mut out, 0, class, name.get(..len).unwrap_or_default()),
-            "a stop source did not fit its entry"
-        );
-        if let Some(count) = out.first_mut()
-        {
-            *count = 1;
-        }
-        assert!(
-            same_entry(unpack_stop_source(&out, 0), got),
-            "a stop source does not round-trip"
-        );
+        return;
+    };
+    let mut out = [0u64; STOP_SOURCES_HEADER_WORDS + STOP_SOURCE_WORDS];
+    assert!(
+        pack_stop_source(&mut out, 0, class, name.get(..len).unwrap_or_default()),
+        "a stop source did not fit its entry"
+    );
+    if let Some(count) = out.first_mut()
+    {
+        *count = 1;
     }
+    assert!(
+        same_entry(unpack_stop_source(&out, 0), got),
+        "a stop source does not round-trip"
+    );
 }
 
 // ── memmgr_capture: CAPTURE_CHUNKS descriptors and destination ──────────────

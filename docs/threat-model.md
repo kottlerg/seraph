@@ -197,9 +197,10 @@ service executes as built, since procmgr verified it.
   descriptors and destination; CI's gating `fuzz` job runs it as it runs `hwrng-protocol`.
 - The `proofs` modules of `shared/ipc` (`log_record.rs`, `log_query.rs`, `procmgr_snapshot.rs`,
   `svcmgr_labels.rs`, `memmgr_capture.rs`) prove the same decoders: a record and a history reply by
-  their steps (each field and each entry at any offset of any payload or reply) and whole to a short
-  bound, each request, reply, slot entry, name, stop source and descriptor on every message or word
-  up to its bounds, and each snapshot part at every offset of a buffer past its size
+  their steps (each field at any offset of a payload past its longest key, and its length prefixes
+  and each entry at any offset of any payload or reply) and whole to a short bound, each request,
+  reply, slot entry, name, stop source and descriptor on every message or word up to its bounds, and
+  each snapshot part at every offset of a buffer past its size
   ([testing.md](testing.md) § Bounded verification); CI's `kani` jobs run them.
 - Planned: property functions, fuzz targets and proof harnesses for the other label and client
   modules of `shared/ipc`, in [#680](https://github.com/kottlerg/seraph/issues/680) and

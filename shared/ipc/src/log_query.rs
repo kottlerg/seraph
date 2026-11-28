@@ -358,6 +358,10 @@ pub struct SlotEntry
     pub serial: u64,
     /// The slot's name generation: how many names it registered.
     pub generation: u32,
+    /// The instance number of the slot's name: 1 for the first instance of
+    /// the name logd numbered, `n` for the n-th, which logd's console shows
+    /// as `name#n`; 0 for a slot that registered none.
+    pub instance: u32,
     name: [u8; SLOT_NAME_MAX],
     name_len: usize,
 }
@@ -394,6 +398,7 @@ pub struct SlotFields<'a>
     pub exit_reason: u64,
     pub serial: u64,
     pub generation: u32,
+    pub instance: u32,
     /// Truncated to [`SLOT_NAME_MAX`] bytes.
     pub name: &'a [u8],
 }
@@ -453,7 +458,8 @@ impl SlotPage
             return false;
         };
         *badge_word = slot.badge;
-        *state_word = u64::from(slot.state) | ((name.len() as u64) << 8);
+        *state_word =
+            u64::from(slot.state) | ((name.len() as u64) << 8) | (u64::from(slot.instance) << 32);
         *reason_word = slot.exit_reason;
         pack_bytes(name_words, name);
         *serial_word = slot.serial;
@@ -518,6 +524,7 @@ pub fn slot_entry(reply: &IpcMessage, index: usize) -> Option<SlotEntry>
         exit_reason: *exit_reason,
         serial: *serial,
         generation: u32::try_from(*generation).ok()?,
+        instance: (state_word >> 32) as u32,
         name,
         name_len,
     })
@@ -969,6 +976,7 @@ mod tests
                 exit_reason: i as u64 * 7,
                 serial: 1 + i as u64,
                 generation: if i == 1 { u32::MAX } else { i as u32 },
+                instance: if i == 1 { u32::MAX } else { 2 * i as u32 },
                 name,
             }));
         }
@@ -979,6 +987,7 @@ mod tests
             exit_reason: 0,
             serial: 99,
             generation: 0,
+            instance: 0,
             name: b"over",
         }));
         let reply = page.reply(true);
@@ -990,13 +999,17 @@ mod tests
             (e.badge, e.state, e.exit_reason, e.name()),
             (100, 0, 0, &b""[..])
         );
-        assert_eq!((e.serial, e.generation), (1, 0));
+        assert_eq!((e.serial, e.generation, e.instance), (1, 0, 0));
         let e = slot_entry(&reply, 1).expect("entry 1");
         assert_eq!(e.name(), &long[..SLOT_NAME_MAX]);
-        assert_eq!((e.serial, e.generation), (2, u32::MAX));
+        assert_eq!(
+            (e.serial, e.generation, e.instance),
+            (2, u32::MAX, u32::MAX)
+        );
         let e = slot_entry(&reply, SLOTS_PAGE - 1).expect("last entry");
         assert_eq!(e.badge, 100 + SLOTS_PAGE as u64 - 1);
         assert_eq!(e.name(), b"svc x=1");
+        assert_eq!(e.instance, 2 * (SLOTS_PAGE as u32 - 1));
         assert_eq!(e.cursor().badge, e.badge);
         assert!(slot_entry(&reply, SLOTS_PAGE).is_none());
     }
@@ -1317,6 +1330,7 @@ mod proofs
             exit_reason: kani::any(),
             serial: kani::any(),
             generation: kani::any(),
+            instance: kani::any(),
             name: &name[..len],
         });
     }

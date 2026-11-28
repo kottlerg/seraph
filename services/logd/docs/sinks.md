@@ -62,8 +62,8 @@ These points of RFC 5424 bind a sink that emits it:
 
 ## The record
 
-*Built (#1494), but for the `previous` origin, which is #1498's, and the instance number of
-§ Display names, #1492's.*
+*Built (#1494; the instance number of § Display names, #1492), but for the `previous` origin,
+which is #1498's.*
 
 logd's history entry is the record. Every sink renders from it, and the query interface returns it
 (§ Queries, follow and control).
@@ -92,12 +92,13 @@ logd's history entry is the record. Every sink renders from it, and the query in
   instance number of § Display names, at the moment it renders. An external sink renders a name
   at least as new as the one the slot had when the entry was retained, or the unnamed sender `?`
   when the slot is no longer in the table (§ External sinks).
-- **Name generation.** logd counts each slot's name registrations, a 32-bit count from 0 that only
-  rises, and an entry carries its slot's count at the moment the entry was retained, so a reader
-  that keeps a slot's name knows when the name it keeps is older than the entry it renders. The
-  count never wraps: logd answers a registration from a slot whose count is at `u32::MAX` as it
-  answers any other, but leaves the slot's name and count as they are, so the slot keeps its last
-  name for the rest of its life.
+- **Name generation.** logd counts each change of a slot's name and its instance number, a 32-bit
+  count from 0 that only rises, and an entry carries its slot's count at the moment the entry was
+  retained, so a reader that keeps a slot's name knows when the name it keeps is older than the
+  entry it renders. A registration of the name the slot holds changes nothing and is not counted.
+  The count never wraps: logd answers a registration from a slot whose count is at `u32::MAX` as
+  it answers any other, but leaves the slot's name, number and count as they are, so the slot keeps
+  its last name for the rest of its life.
 - **Time.** `us` is monotonic. Wall time is `us` plus the boot wall offset (§ Wall time), applied
   when a sink renders, so a record needs no wall clock to be kept.
 - **Origin.** A `relayed` entry was written to the console by init-logd before the handover; a
@@ -378,7 +379,7 @@ An external sink's settings are its own recipe's, in the same keys.
 ## The console format
 
 *Built: the prefix with the tag padded to six, the seconds' alignment, the field list, the
-wall-clock display and the colour (#1493). Design intent: the instance numbers (#1492).*
+wall-clock display and the colour (#1493), and the instance numbers (#1492).*
 
 The default console line, the same on serial and the framebuffer:
 
@@ -430,19 +431,24 @@ line reaches the screen rarely.
 
 ### Display names
 
-*Design intent (#1492).*
+*Built (#1492).*
 
 - logd numbers each instance of a display name when its slot registers the name, counting up per
   name over the life of the logd instance; the first shows as `[name]`, the n-th as `[name#n]`. A
-  `#` in a registered name renders as `_` and is counted under that rendered name, so no label
-  equals another's.
-- init-logd numbers the same way, in place of its `name.N` suffix, and the handover carries each
-  slot's number and the counter table, so logd continues init-logd's count. One host-tested type in
-  `logd-codec` holds the rule.
+  `#` in a registered name is stored, and so shown, as `_`, and is counted under that stored name,
+  so a label's `#` is always its number's and no label equals another's. A slot that registers the
+  name it holds keeps its number; one that registers another name takes that name's next number.
+- init-logd numbers the same way, and the handover carries each slot's number and init-logd's
+  counts ([handover-protocol.md](handover-protocol.md) § `COUNT` (5)), so logd continues
+  init-logd's numbering. One host-tested type, `logd_codec::instance::NameCounters`, holds the rule
+  for both.
 - The counter table holds `NAME_COUNTERS` (256) names; a name first seen once it is full draws from
-  one overflow counter shared by every such name, so it is numbered from its first instance and its
-  numbers never repeat.
-- `QUERY_SLOTS` returns each slot's number, so `log --sender vfsd#2` names one instance.
+  one overflow counter shared by every such name, from 2, so it is numbered from its first instance
+  and its numbers never repeat. A count stops at `u32::MAX`, which every later instance of the name
+  then shows.
+- `QUERY_SLOTS` returns each slot's number ([ipc-interface.md](ipc-interface.md)
+  § `log_labels::QUERY_SLOTS` (16)), so a reader tells one instance from another.
+- The rfc5424 format's APP-NAME is the name without its number (§ The rfc5424 format).
 - A restarted logd numbers afresh; its restart line marks the boundary.
 
 ---
@@ -550,8 +556,8 @@ waits on no sink's progress for a sender.
 
 ## Queries, follow and control
 
-*Built (#1494; [ipc-interface.md](ipc-interface.md) § Queries, § Subscriptions, § Sink control),
-but for the instance number in `QUERY_SLOTS` rows (#1492) and the previous slots (#1498).*
+*Built (#1494; [ipc-interface.md](ipc-interface.md) § Queries, § Subscriptions, § Sink control;
+the instance number in `QUERY_SLOTS` rows, #1492), but for the previous slots (#1498).*
 
 All of these are answered by a receive worker from logd's state under the state lock, with no call
 out, as the queries are today.

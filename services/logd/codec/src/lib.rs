@@ -17,7 +17,8 @@
 //! 3339 wall time a sink shows and the text of logd's notice of the wall
 //! clock ([`wall`]);
 //! the level tag both log receivers render ([`level`]) and the console-line
-//! prefix both write ([`prefix`]); how both write and
+//! prefix both write ([`prefix`]); the stored form, instance numbering and
+//! label of a display name both apply ([`instance`]); how both write and
 //! keep the kernel's log records ([`kernel`]); and the line and
 //! name widths both log receivers use ([`LINE_BUF_SIZE`], [`MAX_NAME_LEN`]).
 //! Also holds [`BoundedStr`], the fixed-capacity formatter logd uses for its
@@ -33,6 +34,7 @@
 pub mod console;
 pub mod handover;
 pub mod history;
+pub mod instance;
 pub mod kernel;
 pub mod level;
 pub mod prefix;

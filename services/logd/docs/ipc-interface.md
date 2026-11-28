@@ -259,10 +259,13 @@ Register or update the display name for the sender identified by
 bits carry the name length. Long names truncate at `MAX_NAME_LEN`
 (48 bytes).
 
-No collision-suffix policy: procmgr's per-child process badge is
-unique within the system, so display-name collisions only occur if
-two processes intentionally pick the same string. logd allows
-that.
+Two senders may register one name. logd numbers each instance of a name
+as its slot registers it, and the console shows the first instance as
+`[name]` and the n-th as `[name#n]` ([sinks.md](sinks.md) § Display
+names); `QUERY_SLOTS` returns the number. logd stores a `#` of the name
+as `_`, so a label's `#` is always its number's. A registration of the
+name the slot holds changes nothing; one of another name takes that
+name's next number and counts in the slot's name generation.
 
 Reply: `label = 0`. Sender unblocks.
 
@@ -302,8 +305,8 @@ rendered under its name. A sender that sends nothing after the restart has no sl
 in the new table until it does, so its death writes no `reclaim:` line
 (§ Death-notification cascade); a sender whose registration after a refusal failed
 has a slot without a name until its next message, and a `reclaim:` line for it
-reads `name=?`. A name init-logd stored with a collision suffix
-(`.2`, `.3`, …) is registered again as the sender gave it. init-logd, the first receiver, ignores
+reads `name=?`. A restarted logd numbers the names registered again in its own table, from 1.
+init-logd, the first receiver, ignores
 the bit and answers no message `NAME_UNKNOWN`.
 A sender that registered no name, or that calls the wire helpers with another
 cap, sends no bit and is never refused.
@@ -404,7 +407,7 @@ logd owns, as it serves the stream labels (§ Receive pool), and calls no other
 service to answer it, so none of them waits on another service (§ Death-queue
 resync gives the deadlock a call to procmgr would risk). The wire format is
 defined in `ipc::log_query` and `ipc::log_control`. Every request carries
-`ipc::LOG_LABELS_VERSION` (8) in `data[0]`, which logd checks on every request.
+`ipc::LOG_LABELS_VERSION` (9) in `data[0]`, which logd checks on every request.
 The reply's label carries the status in bits 0-15, the reply's entry count in
 bits 16-31, and in bit 32 whether more entries follow this page:
 
@@ -473,11 +476,11 @@ words each, from `data[0]`:
 | Word | Content |
 |---|---|
 | 0 | badge |
-| 1 | state in bits 0-7 (`SLOT_LIVE` 0, `SLOT_EVICTED_DEATH` 1, `SLOT_EVICTED_RESYNC` 2), the name's length in bits 8-15; bits 16-63 0 |
+| 1 | state in bits 0-7 (`SLOT_LIVE` 0, `SLOT_EVICTED_DEATH` 1, `SLOT_EVICTED_RESYNC` 2), the name's length in bits 8-15, bits 16-31 0, and in bits 32-63 the instance number of the name: 1 for the first instance, `n` for the n-th, which the console shows as `name#n` ([sinks.md](sinks.md) § Display names), 0 for a slot that registered none |
 | 2 | exit reason of the death that evicted the slot; 0 for any other state |
 | 3-8 | the display name, `MAX_NAME_LEN` (48) bytes little-endian, zero-padded; empty for a slot that registered none |
 | 9 | the slot serial: logd numbers each slot it creates from 1, never reusing a number within an instance, and a history entry names its slot by it |
-| 10 | the name generation: the slot's name registrations, a count from 0 that stops at `u32::MAX`, where the slot keeps its last name |
+| 10 | the name generation: the changes of the slot's name and its instance number, a count from 0 that stops at `u32::MAX`, where the slot keeps its last name |
 
 ### `log_labels::QUERY_HISTORY` (17)
 
@@ -776,7 +779,7 @@ does not wait inside logd: the caller asks again. The wire format is defined in 
 
 | Request word | Content |
 |---|---|
-| `data[0]` | `LOG_LABELS_VERSION` (8), checked on every request |
+| `data[0]` | `LOG_LABELS_VERSION` (9), checked on every request |
 | `data[1]` | 0 for a new flush, 1 to ask again for the token in `data[2]`; any other value: `FLUSH_INVALID` |
 | `data[2]` | the token of an earlier answer, with `data[1]` = 1 |
 
@@ -893,8 +896,9 @@ The line is a record (§ `stream_labels::STREAM_RECORD`) with the message
 `reclaim:` and the fields `badge`, `exit_reason`, and `name`, which logd
 renders on its own line as a received record is rendered. The badge is
 decimal, the exit reason lower-case hex (the death entry's `exit_reason`),
-and the name is the slot's registered display name (`STREAM_REGISTER_NAME`),
-`?` for a slot that registered none. A name the renderer does not write bare,
+and the name is the slot's registered display name (`STREAM_REGISTER_NAME`)
+without its instance number, which the badge stands in for, `?` for a slot that
+registered none. A name the renderer does not write bare,
 one holding a space or `=` among them, is quoted and escaped, so a name such
 as `x exit_reason=0x0` stays inside its value and cannot add a field:
 `name="x exit_reason=0x0"`. A reader takes the fields with

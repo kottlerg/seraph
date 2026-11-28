@@ -51,7 +51,9 @@ for the system's life, so the restarted logd's RECV re-attaches to the
 object every sender already targets (see
 [`service-definitions.md` § `log_sink`](../../svcmgr/docs/service-definitions.md#log_sink)).
 In-flight history from the prior instance is not recoverable. The senders'
-display names are not carried over either, but each sender keeps its own: the
+display names are not carried over either, and the restarted logd numbers
+the instances of each name afresh ([sinks.md](sinks.md) § Display names),
+but each sender keeps its own name: the
 restarted logd refuses a sender's first message that says the sender has a name
 (`SENDER_NAMED`) with `NAME_UNKNOWN`, the sender registers the name again and
 resends the message, so every line, the first after the restart included, renders
@@ -112,7 +114,7 @@ end, and its serial writes can then interleave with init-logd's.
   the wait for a receiver and for the reply together.
 
 Bits 16-31 of the reply label (`(byte_len << 16)`) carry the
-inline byte length on `SLOT`, `LINE`, and `RECORD` chunk kinds, and bits
+inline byte length on `SLOT`, `LINE`, `RECORD`, and `COUNT` chunk kinds, and bits
 32-35 the entry's level on `LINE` and `RECORD`, matching the stream-protocol
 convention
 ([`ipc-interface.md`](ipc-interface.md) § Levels). Real-logd masks the
@@ -120,7 +122,7 @@ bottom 16 bits to extract the status code.
 
 ## Chunk kinds
 
-`word(0)` of each reply identifies the chunk kind. Four kinds:
+`word(0)` of each reply identifies the chunk kind. Six kinds:
 
 ### `HEADER` (1)
 
@@ -147,13 +149,16 @@ changed after the slot pass began (see
 | 0 | `SLOT` |
 | 1 | sender badge (kernel-delivered identity on every IPC) |
 | 2 | display-name length in bytes |
-| 3..  | name bytes (packed via `IpcMessage::builder.bytes(3, ...)`, offset 24 in `data_bytes`) |
+| 3 | the instance number init-logd gave the name ([sinks.md](sinks.md) § Display names), at most `u32::MAX` |
+| 4..  | name bytes (packed via `IpcMessage::builder.bytes(4, ...)`, offset 32 in `data_bytes`) |
 
 The reply label's upper 16 bits carry the name length again (stream-
 protocol convention). Real-logd installs each slot into its own
 hash-keyed badge table via
-[`SlotTable::install_from_handover`](../slot-table/src/lib.rs); installing a
-badge again replaces its name. Word 2 is the peer's claim: real-logd
+[`SlotTable::install_from_handover`](../slot-table/src/lib.rs), under the
+number init-logd gave it, and raises its own count of the name to that
+number, so it never gives the number again; installing a badge again
+replaces its name and number. Word 2 is the peer's claim: real-logd
 takes at most the bytes the message carries, whatever length it
 declares, and skips a `SLOT` chunk that carries no name word (an empty
 name).
@@ -208,17 +213,57 @@ stores a record that `ipc::log_record` decodes, with its level and field
 table, via [`SlotTable::install_history_record`](../slot-table/src/lib.rs), creating
 the slot as for `LINE`, and skips one that does not decode.
 
+### `COUNT` (5)
+
+The count of one name init-logd numbered: the number the name's last
+instance took. A `SLOT` chunk carries only the numbers of the slots
+init-logd still holds; the counts carry those of the senders it evicted
+and of the names it renamed away from, so real-logd's next number of a
+name follows every number init-logd gave it. Sent once per counted name,
+in the order init-logd first counted each, after the history entries
+(see [Name changes during the drain](#name-changes-during-the-drain)).
+
+| Word | Meaning |
+|---|---|
+| 0 | `COUNT` |
+| 1 | the number the name's last instance took, at most `u32::MAX` |
+| 2 | name length in bytes |
+| 3..  | the name's bytes as init-logd stores it (packed via `.bytes(3, ...)`, offset 24 in `data_bytes`) |
+
+Real-logd raises its count of the name to the number
+([`SlotTable::observe_count`](../slot-table/src/lib.rs)), never lowers it,
+so the order of the `SLOT` and `COUNT` chunks, and a count received twice,
+change nothing. It takes at most the bytes the message carries, as for
+`SLOT`, and skips a `COUNT` chunk that carries no name word.
+
+### `OVERFLOW` (6)
+
+init-logd's overflow counter: the number it gave last to a name first
+seen once its table of counted names was full (`NAME_COUNTERS`, 256), 0
+before it gave one. It follows the last `COUNT` chunk.
+
+| Word | Meaning |
+|---|---|
+| 0 | `OVERFLOW` |
+| 1 | the number, at most `u32::MAX` |
+
+Real-logd raises its own overflow counter to it
+([`SlotTable::observe_overflow`](../slot-table/src/lib.rs)). No inline bytes.
+
 ## Name changes during the drain
 
 Init-logd sends the header, then every occupied slot, then the history
-lines. A `STREAM_REGISTER_NAME` that changes a slot's stored name after
+lines, then the count of every name it numbered and its overflow counter
+(the count pass). It sends the count pass again before each `DONE`, so
+the drain after a deferred release carries every count that rose since
+the last one. A `STREAM_REGISTER_NAME` that changes a slot's stored name after
 the header was sent may land behind the slot pass, so init-logd records
 the slot and sends it again as a further `SLOT` chunk ahead of the
 remaining history entries and before `DONE`. A name change that arrives
 after `DONE` and before `HANDOVER_RELEASE` is caught at the release:
 init-logd answers `RELEASE_PENDING`, keeps serving, and real-logd pulls
 again (receiving the recorded `SLOT` chunks, any history entries pushed
-since, and `DONE`) before it repeats the release. Init-logd defers at most
+since, the count pass, and `DONE`) before it repeats the release. Init-logd defers at most
 `MAX_RELEASE_DEFERRALS` (8) releases and acknowledges the next one
 whatever is pending, so a sender that keeps renaming itself cannot hold
 the handover open; real-logd makes at most `MAX_RELEASE_DEFERRALS + 1`
@@ -226,8 +271,8 @@ pull-and-release rounds.
 
 ## Termination
 
-After the last `LINE` or `RECORD` (or the last `SLOT` if no history), init-logd
-replies `DONE` with no data words. `DONE` transfers no exit semantics;
+After the count pass's `OVERFLOW` chunk, init-logd replies `DONE` with no
+data words. `DONE` transfers no exit semantics;
 init-logd keeps serving. Real-logd, on seeing `DONE`, returns from its
 drain and issues `HANDOVER_RELEASE`, retrying a call that fails for up to
 `RELEASE_RETRY_BUDGET_US` (1 s) of wall-clock time until one is delivered (both
@@ -280,7 +325,8 @@ cleared when its notification was freed, and the new one's bind replaces any bin
 | Handover call runs out (`HANDOVER_CALL_TIMEOUT_MS`) | No init-logd receives (it exited after svcmgr minted the SEND, before procmgr's reap), or init-logd did not answer within the bound | The drain ends as on a failed call, and logd still issues the release, whose attempts are bounded the same way. A release that runs out (the first attempt's bound spends `RELEASE_RETRY_BUDGET_US`) may have been taken and answered after the expiry, so logd drains again and, when init-logd answers that drain, releases again, within the `MAX_RELEASE_DEFERRALS + 1` rounds. With no init-logd receiving, the transfer ends after one bound on the pull and one on the release, and an init-logd that exited on a release it answered late costs one bound more, on the next pull; logd then serves what it pulled. |
 | `HANDOVER_RELEASE` deferred `MAX_RELEASE_DEFERRALS` (8) times | Senders kept registering or changing names through every round | Init-logd acknowledges the next release whatever is pending and exits; a name first registered in that last window reaches real-logd when the sender's next message is refused for it and the sender registers again, and a name changed there reaches it only if its sender registers again. |
 | Reply with unknown `word(0)` kind | Wire-format drift; one side built against an out-of-sync `logd-codec` or `shared/ipc` revision | Real-logd skips the chunk and continues. A bounded iteration cap (`MAX_ITERS`) in `pull_all` guarantees termination on a malformed reply stream. |
-| `SLOT`, `LINE`, or `RECORD` length word larger than the carried payload | A malformed or hostile reply | Real-logd takes the bytes the message carries and ignores the excess; the declared length cannot overflow its bounds arithmetic. |
+| `SLOT`, `LINE`, `RECORD`, or `COUNT` length word larger than the carried payload | A malformed or hostile reply | Real-logd takes the bytes the message carries and ignores the excess; the declared length cannot overflow its bounds arithmetic. |
+| `SLOT`, `COUNT`, or `OVERFLOW` number word past `u32::MAX` | A malformed or hostile reply; no encoder writes one | Real-logd skips the chunk and continues, so no number is cut short to one a later instance would take again. |
 | `RECORD` payload that does not decode as a record | A malformed or hostile reply | Real-logd skips the chunk and continues. |
 | real-logd does not read the kernel log (no `KernelLog` cap in slot 5, or its notification, binding, or reader thread could not be had) | svcmgr held no `KernelLog` source, or logd ran out of a resource | logd logs one line saying so. The records init-logd left stall after `KLOG_STALL_MS`, the kernel writes its lines directly from then on, as with no reader, and a restarted logd that reads attaches again. |
 

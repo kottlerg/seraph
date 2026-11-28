@@ -309,7 +309,9 @@ mod tests
 
     // Defect caught: a header field out of RFC 5424's order, a PRI that is not
     // facility × 8 + severity, a missing nil value or byte order mark, so a
-    // syslog receiver refuses or misreads the message.
+    // syslog receiver refuses or misreads the message, or a later instance's
+    // number in APP-NAME, which names the application (PROCID tells the
+    // instances apart).
     #[test]
     fn a_message_is_the_rfc5424_header_then_the_bom_and_msg()
     {
@@ -319,6 +321,7 @@ mod tests
             level: LEVEL_INFO,
             badge: 0x2a,
             name: b"svcmgr",
+            instance: 2,
             host: Some(b"node-1"),
         };
         let mut want = b"<30>1 - node-1 svcmgr 2a - - ".to_vec();
@@ -349,6 +352,7 @@ mod tests
             level: LEVEL_INFO,
             badge: 0x2a,
             name: b"svcmgr",
+            instance: 1,
             host: None,
         };
         let mut want = b"<30>1 2025-11-25T09:01:11.000042Z - svcmgr 2a - ".to_vec();
@@ -375,6 +379,7 @@ mod tests
             level: LEVEL_CRITICAL,
             badge: LOG_BADGE_KERNEL,
             name: b"kernel",
+            instance: 1,
             host: None,
         };
         assert!(message(&entry, 3, b"x").starts_with(b"<2>1 - - kernel 3 - - "));
@@ -428,6 +433,7 @@ mod tests
             level: LEVEL_DEBUG,
             badge: u64::MAX,
             name: &[b'n'; 60],
+            instance: u32::MAX,
             host: Some(&host),
         };
         assert!(message(&entry, 23, b"").len() <= HEADER_MAX);

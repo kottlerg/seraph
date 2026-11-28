@@ -7519,6 +7519,37 @@ mod tests
     }
 
     #[test]
+    fn a_pass_that_finds_a_chunk_unaccessed_for_one_sweep_notes_its_node()
+    {
+        let mut l = roomy_ledger(10_000);
+        let (_, reg, node) = charged_under(&mut l, NODE_NULL, 1, 1);
+        let rate = budget::rate(&l.arena, node, l.evict_scope());
+        assert!(rate > 0);
+        let mut hand = ClockHand::default();
+        let mut victims = [Victim::default(); 1];
+        // A pass that finds the chunk accessed notes nothing.
+        l.sweep(
+            &mut hand,
+            10_000,
+            harvest_accessing(&[0]),
+            &mut victims,
+            COLD_SWEEPS,
+        );
+        assert_eq!(l.q_max, 0);
+        // One that finds it unaccessed for one sweep, short of cold, notes the
+        // node's rate for the next pass's credit.
+        l.sweep(
+            &mut hand,
+            10_000,
+            |_, _, _, _| true,
+            &mut victims,
+            COLD_SWEEPS,
+        );
+        assert_eq!(l.chunk_at(reg, BASE).age(), 1);
+        assert_eq!(l.q_max, rate);
+    }
+
+    #[test]
     fn a_hand_does_not_stop_at_a_cold_chunk_a_floor_keeps_from_eviction()
     {
         use crate::short_draw::{Take, take};

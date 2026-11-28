@@ -505,9 +505,11 @@ pub(crate) fn turn(held: &mut Held, answer: &mut Answer)
         Selection::ShortDraw => weigh(l, v).rank(),
         Selection::Sweep => u8::from(opens(l, v.reg)),
     };
-    // Outside a short draw, the slice records no more of the cold victims
-    // background eviction takes than there are free slots, and the hand
-    // stops at the next, so it moves past none that no job slot took
+    // Outside a short draw, the first of the cold victims background
+    // eviction takes, as many as there are free slots, lead the list for the
+    // job slots, and the hand stops at the next, so it moves past none that no
+    // job slot took; that victim and the later ones of its span are recorded
+    // all the same, and post_found keeps them for direct reclaim
     // (services/memmgr/docs/memory-pool.md § Eviction, Selection).
     let stops = background && !short;
     let room = if stops

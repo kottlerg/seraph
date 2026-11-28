@@ -194,23 +194,31 @@ service executes as built, since procmgr verified it.
   payload and a snapshot object's bytes, and over a received message's words, from the seeds in
   `shared/ipc/fuzz/ipc/seeds/`: logd's decode of a `STREAM_RECORD` payload and of its query
   requests, a client's decode of logd's query replies, the snapshot object's header, entries, thread
-  records and checkpoint section, svcmgr's name and stop-source codecs, and memmgr's capture
-  descriptors and destination; CI's gating `fuzz` job runs it as it runs `hwrng-protocol`.
-- The `proofs` modules of `shared/ipc` (`log_record.rs`, `log_query.rs`, `procmgr_snapshot.rs`,
-  `svcmgr_labels.rs`, `memmgr_capture.rs`) prove the same decoders: a record and a history reply by
+  records and checkpoint section, svcmgr's name and stop-source codecs, memmgr's capture descriptors
+  and destination, a request's name block (`name_block`) and procmgr's create and `READ_VERIFIED`
+  names, logd's sink control and flush requests and a client's decode of their replies, memmgr's
+  grant reply and label classes, a stream label, vfsd's boot device record, a stop source's
+  candidates, procmgr's process and child list entries, a PCI function word, a `MINT_CLASS_SEND`
+  request's class name, an input event word and the reason a `QUERY_PROCESS` answer gives; CI's
+  gating `fuzz` job runs it as it runs `hwrng-protocol`.
+- The `proofs` modules of `shared/ipc` prove the same decoders: a record and a history reply by
   their steps (each field at any offset of a payload past its longest key, and its length prefixes
   and each entry at any offset of any payload or reply) and whole to a short bound, each request,
-  reply, slot entry, name, stop source and descriptor on every message or word up to its bounds, and
-  each snapshot part at every offset of a buffer past its size
-  ([testing.md](testing.md) § Bounded verification); CI's `kani` jobs run them.
-- Planned: property functions, fuzz targets and proof harnesses for every other decoder of a
-  received message in `shared/ipc`, in [#680](https://github.com/kottlerg/seraph/issues/680) and
+  reply, slot entry, name, stop source, descriptor, list entry and candidate on every message or
+  word up to its bounds, each label, event word and process answer on every value, and each
+  snapshot part at every offset of a buffer past its size ([testing.md](testing.md) § Bounded
+  verification); CI's `kani` jobs run them.
+- Planned: property functions, fuzz targets and proof harnesses for the decoders of a received
+  message that sit inside `shared/ipc`'s syscall wrappers (`bootstrap.rs`'s rounds, and the reply
+  checks of `devmgr_client.rs`, `devmgr_dma_client.rs` and `procmgr_debug_client.rs`), in
+  [#680](https://github.com/kottlerg/seraph/issues/680) and
   [#756](https://github.com/kottlerg/seraph/issues/756).
 
 **Gaps.**
 
-- Every other decoder of a received message in `shared/ipc` has no property function, fuzz target
-  or proof harness yet.
+- The decoders of a received message inside `shared/ipc`'s syscall wrappers (`bootstrap.rs`'s
+  rounds, and the reply checks of `devmgr_client.rs`, `devmgr_dma_client.rs` and
+  `procmgr_debug_client.rs`) have no property function, fuzz target or proof harness yet.
 - Each server's dispatcher checks its own labels, word counts, versions and badges; no shared layer
   checks them, and no review has yet covered every label of every service against this attacker. The
   audit of this section ([#680](https://github.com/kottlerg/seraph/issues/680)) is the first.

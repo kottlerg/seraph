@@ -187,6 +187,47 @@ fn entry_base(index: usize) -> Option<usize>
         .checked_add(HEADER_WORDS)
 }
 
+#[cfg(kani)]
+mod proofs
+{
+    //! The contract of a `LIST_CANDIDATES` reply's entries (`crate::property`)
+    //! on every reply of up to the header, one entry and a word of a second, at
+    //! every index. The decoder reads an entry by its index, the count `words[0]`
+    //! and the reply's word count only, so a longer reply moves the same bounds.
+
+    use super::{CANDIDATE_WORDS, HEADER_WORDS};
+    use crate::property;
+
+    /// The longest reply the harnesses read: the header, one entry and a word
+    /// of a second.
+    const BASE: usize = HEADER_WORDS + CANDIDATE_WORDS + 1;
+
+    /// An entry of any index of any reply up to `BASE` words is read exactly.
+    /// The longest loop is the walk of a name's words or of a word's 8 bytes,
+    /// so an unwind bound of `NAME_WORDS + 2` covers it.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn every_candidate_is_read_exactly()
+    {
+        let words: [u64; BASE] = kani::any();
+        let count: usize = kani::any();
+        kani::assume(count <= words.len());
+        property::candidate_holds(&words[..count], kani::any());
+    }
+
+    /// A candidate read from any reply up to `BASE` words round-trips. Unwind
+    /// bound as for the read.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn every_candidate_round_trips()
+    {
+        let words: [u64; BASE] = kani::any();
+        let count: usize = kani::any();
+        kani::assume(count <= words.len());
+        property::candidate_round_trip_holds(&words[..count], kani::any());
+    }
+}
+
 #[cfg(test)]
 mod tests
 {

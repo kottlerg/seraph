@@ -117,12 +117,14 @@ impl SinkView<'_>
             return None;
         }
         let mut words = [0u64; MSG_DATA_WORDS_MAX];
-        let [state, cursor, drops, rest @ ..] = &mut words;
-        *state = u64::from(self.state)
-            | ((self.name.len() as u64) << 8)
-            | ((self.settings.len() as u64) << 16);
-        *cursor = self.cursor;
-        *drops = self.drops;
+        let (fixed, rest) = words.split_at_mut(LIST_FIXED_WORDS);
+        fixed.copy_from_slice(&[
+            u64::from(self.state)
+                | ((self.name.len() as u64) << 8)
+                | ((self.settings.len() as u64) << 16),
+            self.cursor,
+            self.drops,
+        ]);
         let used = pack_two(rest, self.name, self.settings)?;
         Some(
             IpcMessage::builder(reply_label(QUERY_OK, 1, more))
@@ -196,9 +198,11 @@ impl<'a> SetRequest<'a>
             return None;
         }
         let mut words = [0u64; MSG_DATA_WORDS_MAX];
-        let [version, lengths, rest @ ..] = &mut words;
-        *version = u64::from(LOG_LABELS_VERSION);
-        *lengths = (self.name.len() as u64) | ((self.settings.len() as u64) << 16);
+        let (fixed, rest) = words.split_at_mut(SET_FIXED_WORDS);
+        fixed.copy_from_slice(&[
+            u64::from(LOG_LABELS_VERSION),
+            (self.name.len() as u64) | ((self.settings.len() as u64) << 16),
+        ]);
         let used = pack_two(rest, self.name, self.settings)?;
         Some(
             IpcMessage::builder(SINK_SET)
@@ -263,6 +267,54 @@ fn unpack_two(
     let first = bytes.get(first_at..)?.get(..first_len)?;
     let second = bytes.get(second_at..)?.get(..second_len)?;
     Some((first, second))
+}
+
+#[cfg(kani)]
+mod proofs
+{
+    //! The contract of logd's sink control labels (`crate::property`) on every
+    //! message of up to the words below, which hold a name of up to
+    //! [`SINK_NAME_MAX`] bytes and a settings string of up to two words, and cut
+    //! both at every word. The round trip of a sink and of a `SINK_SET`
+    //! request through their encoders is fuzzed and not proved here: a proof
+    //! of it builds a message of up to
+    //! [`MSG_DATA_WORDS_MAX`](super::MSG_DATA_WORDS_MAX) words from symbolic
+    //! lengths, which takes more than the 12 GiB a harness may hold; the
+    //! decoders themselves are proved.
+
+    use super::SINK_NAME_MAX;
+    use crate::property;
+
+    /// Every `SINK_LIST` request is read exactly and round-trips. The longest
+    /// loop is the builder's walk of the capabilities, so an unwind bound of
+    /// `MSG_CAP_SLOTS_MAX + 2` covers it.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn every_sink_list_request_is_read_exactly()
+    {
+        property::list_request_holds(&property::any_message::<2>());
+    }
+
+    /// Every `SINK_LIST` reply of up to its three fixed words, a whole name
+    /// and two words of settings is read exactly. The longest loop is the
+    /// builder's walk of the capabilities, so an unwind bound of
+    /// `MSG_CAP_SLOTS_MAX + 2` covers it.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn every_sink_list_reply_is_read_exactly()
+    {
+        const _: () = assert!(SINK_NAME_MAX == 2 * 8);
+        property::list_reply_holds(&property::any_message::<7>());
+    }
+
+    /// Every `SINK_SET` request of up to its two fixed words, a whole name and
+    /// two words of settings is read exactly. Unwind bound as for the reply.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn every_sink_set_request_is_read_exactly()
+    {
+        property::set_request_holds(&property::any_message::<6>());
+    }
 }
 
 #[cfg(test)]

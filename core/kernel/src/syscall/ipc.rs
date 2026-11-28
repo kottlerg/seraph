@@ -839,6 +839,8 @@ pub fn sys_ipc_call(tf: UserFrame) -> Result<u64, SyscallError>
         )
     };
 
+    // The server the wake below reserved for this thread's dispatch, if any.
+    let mut passed = None;
     if let crate::ipc::endpoint::CallRendezvous::Bound {
         server: woken_server,
         hint,
@@ -851,7 +853,7 @@ pub fn sys_ipc_call(tf: UserFrame) -> Result<u64, SyscallError>
         // cancel/dealloc of the caller can clear to null or free). See
         // `deliver_call_caps`.
         // SAFETY: tcb is the running caller; woken_server is a valid TCB pinned
-        // by its wake_in_flight claim until the enqueue_and_wake below, holding
+        // by its wake_in_flight claim until its wake below, holding
         // the message endpoint_call copied; endpoint_call released ep.lock, so
         // no lock is held.
         unsafe {
@@ -864,14 +866,26 @@ pub fn sys_ipc_call(tf: UserFrame) -> Result<u64, SyscallError>
             crate::sched::thread::TCB_MAGIC
         );
         // A committed park makes the hint Sync: this thread's schedule() below
-        // follows before any return to user mode, so the server may run here.
+        // follows before any return to user mode, so the server may run here,
+        // and a pass here is reserved for that schedule() to switch to.
         // SAFETY: woken_server returned by endpoint_call; is valid TCB; a Sync
         // hint's caller is this running thread, its park committed.
         let target = unsafe { crate::sched::select_wake_target(woken_server, None, hint) };
         debug_assert!(target.cpu < crate::sched::MAX_CPUS);
-        // SAFETY: woken_server is a valid TCB; target came from
-        // select_wake_target.
-        unsafe { crate::sched::enqueue_and_wake_at(woken_server, target) };
+        if hint == crate::sched::WakeHint::Sync
+        {
+            // SAFETY: woken_server is a valid TCB, pinned by the bind's claim;
+            // target came from select_wake_target with Sync, this thread's
+            // park committed; a reservation goes to the schedule_passing
+            // below, interrupts disabled throughout the syscall.
+            passed = unsafe { crate::sched::wake_passing(woken_server, target) };
+        }
+        else
+        {
+            // SAFETY: woken_server is a valid TCB; target came from
+            // select_wake_target.
+            unsafe { crate::sched::enqueue_and_wake_at(woken_server, target) };
+        }
     }
     else if let crate::ipc::endpoint::CallRendezvous::NoReceiver = result
     {
@@ -886,10 +900,18 @@ pub fn sys_ipc_call(tf: UserFrame) -> Result<u64, SyscallError>
     // is left.
     drop(slot);
 
-    // Yield CPU — the current thread is now Blocked.
-    // SAFETY: scheduler initialized; called from syscall context.
-    unsafe {
-        crate::sched::schedule(crate::sched::Requeue::IfRunnable);
+    // Yield CPU — the current thread is now Blocked — to the reserved server
+    // when the rules run it next.
+    if let Some(server) = passed
+    {
+        // SAFETY: the reservation of this syscall's wake above, this thread's
+        // park committed, with no schedule() since.
+        unsafe { crate::sched::schedule_passing(server) };
+    }
+    else
+    {
+        // SAFETY: scheduler initialized; called from syscall context.
+        unsafe { crate::sched::schedule(crate::sched::Requeue::IfRunnable) };
     }
 
     // On resume: consume the disposition the episode's wake-claim winner
@@ -1165,8 +1187,8 @@ pub fn sys_ipc_recv(tf: UserFrame) -> Result<u64, SyscallError>
 
     // SAFETY: tcb is the running receiver, whose receive parked it (or had its
     // park refused) in this syscall; tf is its own frame and server_buf its
-    // IPC buffer; no lock is held.
-    unsafe { deliver_after_park(tf, tcb, server_buf) }
+    // IPC buffer; no lock is held; a receive makes no reservation.
+    unsafe { deliver_after_park(tf, tcb, server_buf, None) }
 }
 
 /// Pre-allocate the receiving thread `tcb`'s `CSpace`, at `cspace_ptr`, for a
@@ -1236,7 +1258,10 @@ unsafe fn preallocate_receive(
 /// `tcb` must be the running thread, whose receive in this syscall opened a
 /// park episode and parked it (or had the park refused); `tf` its own frame,
 /// running in its own address space, and `server_buf` its IPC buffer VA or 0;
-/// no lock may be held.
+/// no lock may be held. `passed`, when given, is the reservation of a
+/// [`wake_passing`](crate::sched::wake_passing) this thread made after its
+/// park committed in this syscall, with no `schedule()` since and interrupts
+/// disabled throughout.
 #[cfg(not(test))]
 #[expect(
     clippy::inline_always,
@@ -1248,11 +1273,19 @@ unsafe fn deliver_after_park(
     tf: UserFrame,
     tcb: *mut crate::sched::thread::ThreadControlBlock,
     server_buf: u64,
+    passed: Option<crate::sched::PassedThread>,
 ) -> Result<u64, SyscallError>
 {
-    // SAFETY: scheduler initialized; called from syscall context.
-    unsafe {
-        crate::sched::schedule(crate::sched::Requeue::IfRunnable);
+    if let Some(caller) = passed
+    {
+        // SAFETY: the reservation of this syscall's reply wake, made after
+        // this thread's park committed, with no schedule() since (contract).
+        unsafe { crate::sched::schedule_passing(caller) };
+    }
+    else
+    {
+        // SAFETY: scheduler initialized; called from syscall context.
+        unsafe { crate::sched::schedule(crate::sched::Requeue::IfRunnable) };
     }
 
     // A cancellation claim (stop while parked, or a stop that won against the
@@ -1460,8 +1493,10 @@ pub fn sys_ipc_reply_recv(tf: UserFrame) -> Result<u64, SyscallError>
     drop(slot);
 
     // The deferred wake. The claim pinned the caller until now, so its level
-    // is read before the wake, after which it may run and exit elsewhere.
-    let runs_first = caller.is_some_and(|caller| {
+    // is read before the wake, after which it may run and exit elsewhere. A
+    // parked receive's wake may reserve the caller for the schedule() of
+    // deliver_after_park below.
+    let (runs_first, passed) = caller.map_or((false, None), |caller| {
         let hint = if returned == Some(crate::sched::turn::Returned::RanOut)
         {
             crate::sched::WakeHint::None
@@ -1474,11 +1509,22 @@ pub fn sys_ipc_reply_recv(tf: UserFrame) -> Result<u64, SyscallError>
         {
             crate::sched::WakeHint::WakerRuns
         };
-        // SAFETY: caller is pinned by the claim; its deposit is stamped, and
-        // this is its wake. tcb is the running thread, the waker; with Sync,
-        // its park committed in this syscall and its schedule() follows in
-        // deliver_after_park.
-        unsafe { wake_replied(caller, tcb, hint) }
+        if hint == crate::sched::WakeHint::Sync
+        {
+            // SAFETY: caller is pinned by the claim; its deposit is stamped,
+            // and this is its wake. tcb is the running thread, the waker, its
+            // park committed in this syscall; its schedule() follows in
+            // deliver_after_park, which takes the reservation, with
+            // interrupts disabled throughout the syscall.
+            (false, unsafe { wake_replied_passing(caller) })
+        }
+        else
+        {
+            // SAFETY: caller is pinned by the claim; its deposit is stamped,
+            // and this is its wake. tcb is the running thread, the waker,
+            // which runs on.
+            (unsafe { wake_replied(caller, tcb, hint) }, None)
+        }
     });
 
     // SAFETY: tcb validated above; ipc_buffer is written only by this thread's
@@ -1488,6 +1534,7 @@ pub fn sys_ipc_reply_recv(tf: UserFrame) -> Result<u64, SyscallError>
     {
         Ok(Received::Bound(bound)) =>
         {
+            debug_assert!(passed.is_none(), "a reservation without a parked receive");
             // SAFETY: as in sys_ipc_recv's immediate delivery: tcb is the
             // running receiver, whose ipc_msg holds the bound message; no
             // lock is held.
@@ -1501,10 +1548,16 @@ pub fn sys_ipc_reply_recv(tf: UserFrame) -> Result<u64, SyscallError>
         {
             // SAFETY: tcb is the running receiver, whose receive parked it (or
             // had its park refused) in this syscall; tf is its own frame and
-            // server_buf its IPC buffer; no lock is held.
-            return unsafe { deliver_after_park(tf, tcb, server_buf) };
+            // server_buf its IPC buffer; no lock is held; passed is the
+            // reservation of the reply wake above, made only for a parked
+            // receive (its Sync hint).
+            return unsafe { deliver_after_park(tf, tcb, server_buf, passed) };
         }
-        Err(e) => Err(e),
+        Err(e) =>
+        {
+            debug_assert!(passed.is_none(), "a reservation without a parked receive");
+            Err(e)
+        }
     };
     if runs_first
     {
@@ -1562,6 +1615,36 @@ unsafe fn wake_replied(
         && target.cpu == this_cpu
         && target.link == crate::sched::WakeLink::Tail
         && !crate::sched::run_queue::outranks(server_level, caller_level)
+}
+
+/// [`wake_replied`] for a server whose receive parked in its
+/// `SYS_IPC_REPLY_RECV` ([`WakeHint::Sync`]): no CPU is left out, as
+/// [`reply_wake_exclusion`] leaves none for that hint, and a pass on this CPU
+/// is reserved for the server's `schedule()`
+/// ([`wake_passing`](crate::sched::wake_passing)). No server yields after
+/// its park, so there is no `runs_first` answer.
+///
+/// [`reply_wake_exclusion`]: crate::sched::reply_wake_exclusion
+///
+/// # Safety
+/// `caller` must be pinned by the running server's won reply claim, its
+/// deposit stamped, and this its only wake; the server's receive parked it in
+/// this syscall, and a returned reservation goes to [`deliver_after_park`]'s
+/// `schedule_passing` with interrupts disabled until then.
+///
+/// [`WakeHint::Sync`]: crate::sched::WakeHint::Sync
+#[cfg(not(test))]
+#[inline]
+unsafe fn wake_replied_passing(
+    caller: *mut crate::sched::thread::ThreadControlBlock,
+) -> Option<crate::sched::PassedThread>
+{
+    // SAFETY: the contract, which is select_wake_target's for a Sync hint.
+    let target =
+        unsafe { crate::sched::select_wake_target(caller, None, crate::sched::WakeHint::Sync) };
+    // SAFETY: caller is pinned by the claim; target came from
+    // select_wake_target with Sync, the waker's park committed (contract).
+    unsafe { crate::sched::wake_passing(caller, target) }
 }
 
 /// What [`deposit_reply`] leaves owed.

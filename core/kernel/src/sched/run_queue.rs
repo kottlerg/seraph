@@ -1256,6 +1256,30 @@ impl PerCpuScheduler
         tcb
     }
 
+    /// Whether a thread passed now ([`WakeLink::Front`] at a fair level) would
+    /// be the thread [`dequeue_highest`](Self::dequeue_highest) returns next: no
+    /// RT queue holds a thread, and the fair queue's front segment is empty, so
+    /// the link would put it at the head of the fair queue. The direct switch's
+    /// condition (core/kernel/docs/scheduling-internals.md § Wake Protocol
+    /// Invariants, "The direct switch"): `schedule()` dispatches the thread its
+    /// waker's wake reserved without linking it exactly when this holds.
+    ///
+    /// # Safety
+    /// The caller holds `self.lock`.
+    pub unsafe fn pass_runs_next(&self) -> bool
+    {
+        if self.non_empty.load(Ordering::Relaxed) & RT_QUEUES != 0
+        {
+            return false;
+        }
+        // SAFETY: the caller holds `self.lock` (contract), so no `&mut` to the
+        // queues is live.
+        let queues = unsafe { self.queues.as_ref_unchecked() };
+        queues
+            .get(FAIR_QUEUE)
+            .is_some_and(|queue| queue.front.is_none())
+    }
+
     /// Record `tcb` as the idle thread for this CPU. Called once, by `init`,
     /// before the CPU schedules.
     pub fn set_idle(&self, tcb: *mut ThreadControlBlock)
@@ -3286,6 +3310,264 @@ mod tests
         assert!(enq(&sched, tail, fair));
         assert_eq!(deq(&sched), first);
         assert_eq!(deq(&sched), tail);
+    }
+
+    // ── Direct switch ─────────────────────────────────────────────────────────
+
+    #[track_caller]
+    fn enq_head(s: &PerCpuScheduler, tcb: *mut ThreadControlBlock, prio: u8) -> bool
+    {
+        // SAFETY: single-threaded test; tcb is a live boxed TCB.
+        unsafe { s.enqueue_at_head(tcb, prio) }
+    }
+
+    fn pass_runs_next(s: &PerCpuScheduler) -> bool
+    {
+        // SAFETY: single-threaded test.
+        unsafe { s.pass_runs_next() }
+    }
+
+    /// One step that builds a run-queue state: a link at one end of one queue,
+    /// or a dequeue.
+    #[derive(Clone, Copy, Debug)]
+    enum Step
+    {
+        /// A fair thread passed into the front segment.
+        Front,
+        /// A fair thread linked at the tail.
+        Tail,
+        /// A fair thread handed back to the head (a deferred dispatch).
+        Head,
+        /// An RT thread linked at the tail of its queue.
+        Rt,
+        /// The idle thread linked on the idle queue.
+        Idle,
+        /// The dispatch of the highest queued thread.
+        Dequeue,
+    }
+
+    const STEPS: [Step; 6] = [
+        Step::Front,
+        Step::Tail,
+        Step::Head,
+        Step::Rt,
+        Step::Idle,
+        Step::Dequeue,
+    ];
+
+    /// Every sequence of up to three steps.
+    fn step_sequences() -> Vec<Vec<Step>>
+    {
+        let mut all = vec![Vec::new()];
+        let mut last = vec![Vec::new()];
+        for _ in 0..3
+        {
+            let mut longer = Vec::new();
+            for seq in &last
+            {
+                for step in STEPS
+                {
+                    let mut next = seq.clone();
+                    next.push(step);
+                    longer.push(next);
+                }
+            }
+            all.extend(longer.iter().cloned());
+            last = longer;
+        }
+        all
+    }
+
+    /// A scheduler in the state `steps` build, with the TCBs they linked, each
+    /// with the level it was linked at.
+    struct Built
+    {
+        sched: PerCpuScheduler,
+        pool: Vec<(Box<ThreadControlBlock>, u8)>,
+    }
+
+    impl Built
+    {
+        fn new(steps: &[Step]) -> Self
+        {
+            let sched = PerCpuScheduler::new();
+            let fair = syscall::PRIORITY_MIN;
+            let mut pool = Vec::new();
+            for &step in steps
+            {
+                let mut tcb = make_tcb();
+                let tcb_ptr = &raw mut *tcb;
+                let level = match step
+                {
+                    Step::Rt => RT_PRIORITY_MIN,
+                    Step::Idle => IDLE_PRIORITY,
+                    Step::Front | Step::Tail | Step::Head | Step::Dequeue => fair,
+                };
+                match step
+                {
+                    Step::Front => assert!(enq_front(&sched, tcb_ptr, level)),
+                    Step::Tail | Step::Rt | Step::Idle => assert!(enq(&sched, tcb_ptr, level)),
+                    Step::Head => assert!(enq_head(&sched, tcb_ptr, level)),
+                    Step::Dequeue =>
+                    {
+                        let _ = deq(&sched);
+                    }
+                }
+                pool.push((tcb, level));
+            }
+            Self { sched, pool }
+        }
+
+        /// The pool index of `tcb`, or `None` for a TCB of no step.
+        fn index(&self, tcb: *mut ThreadControlBlock) -> Option<usize>
+        {
+            self.pool
+                .iter()
+                .position(|(t, _)| core::ptr::eq(&raw const **t, tcb))
+        }
+
+        fn level(&self, tcb: *mut ThreadControlBlock) -> u8
+        {
+            self.index(tcb)
+                .and_then(|i| self.pool.get(i))
+                .map_or(syscall::PRIORITY_MIN, |(_, level)| *level)
+        }
+
+        /// Dequeue every queued thread, naming a step's by its pool index and
+        /// each of `extra` by the pool's length plus its index there.
+        fn drain(&self, extra: &[*mut ThreadControlBlock]) -> Vec<usize>
+        {
+            let mut order = Vec::new();
+            loop
+            {
+                let tcb = deq(&self.sched);
+                if tcb.is_null()
+                {
+                    return order;
+                }
+                let name = self.index(tcb).or_else(|| {
+                    extra
+                        .iter()
+                        .position(|&e| core::ptr::eq(e, tcb))
+                        .map(|i| self.pool.len() + i)
+                });
+                order.push(name.expect("a drained TCB is a step's or an extra"));
+            }
+        }
+    }
+
+    // Defect caught (#1792): a direct switch to a passed thread that the link
+    // path would not run next (one behind an earlier pass, or below a queued
+    // RT thread), so the switch overtakes a thread the rules run first; or a
+    // fallback where the link path would have run the passed thread, so the
+    // switch saves nothing. The predicate is checked against the link path
+    // itself over every state of up to three steps.
+    #[test]
+    fn a_pass_runs_next_exactly_when_the_link_path_dequeues_it_next()
+    {
+        for steps in step_sequences()
+        {
+            let built = Built::new(&steps);
+            let predicted = pass_runs_next(&built.sched);
+            let mut passed = make_tcb();
+            let passed = &raw mut *passed;
+            assert!(enq_front(&built.sched, passed, syscall::PRIORITY_MIN));
+            let dequeued = deq(&built.sched);
+            assert_eq!(
+                predicted,
+                core::ptr::eq(dequeued, passed),
+                "steps {steps:?}"
+            );
+        }
+    }
+
+    // Defect caught (#1792): a direct switch that leaves the queue other than
+    // the link and the dequeue would: the front segment's end left set, so a
+    // later pass links behind a thread no longer queued or ahead of one it
+    // should follow, or a queued thread reordered.
+    #[test]
+    fn a_direct_switch_leaves_the_queue_the_link_path_leaves()
+    {
+        let fair = syscall::PRIORITY_MIN;
+        for steps in step_sequences()
+        {
+            let linked = Built::new(&steps);
+            if !pass_runs_next(&linked.sched)
+            {
+                continue;
+            }
+            let direct = Built::new(&steps);
+            let mut passed = make_tcb();
+            let passed = &raw mut *passed;
+            assert!(enq_front(&linked.sched, passed, fair));
+            assert!(core::ptr::eq(deq(&linked.sched), passed));
+            // A later pass reads the front segment's end the selection left.
+            let mut later = make_tcb();
+            let mut later_direct = make_tcb();
+            let (later, later_direct) = (&raw mut *later, &raw mut *later_direct);
+            assert!(enq_front(&linked.sched, later, fair));
+            assert!(enq_front(&direct.sched, later_direct, fair));
+            assert_eq!(
+                linked.drain(&[later]),
+                direct.drain(&[later_direct]),
+                "steps {steps:?}"
+            );
+        }
+    }
+
+    // Defect caught (#1792): a fallback whose link, made after the selection
+    // instead of before it, puts the passed thread elsewhere than the link path
+    // does: ahead of the thread a deferred dispatch hands back to the head, or
+    // ahead of or behind the threads passed before it.
+    #[test]
+    fn a_fallback_link_after_the_selection_keeps_the_link_path_order()
+    {
+        let fair = syscall::PRIORITY_MIN;
+        for steps in step_sequences()
+        {
+            for deferred in [false, true]
+            {
+                let linked = Built::new(&steps);
+                if pass_runs_next(&linked.sched)
+                {
+                    continue;
+                }
+                let fallback = Built::new(&steps);
+                let mut passed = make_tcb();
+                let mut passed_fallback = make_tcb();
+                let (passed, passed_fallback) = (&raw mut *passed, &raw mut *passed_fallback);
+                // The link path: the wake links, then the selection dequeues.
+                assert!(enq_front(&linked.sched, passed, fair));
+                let next = deq(&linked.sched);
+                // The fallback: the selection dequeues, then the link is made.
+                let next_fallback = deq(&fallback.sched);
+                assert!(enq_front(&fallback.sched, passed_fallback, fair));
+                assert_eq!(
+                    linked.index(next),
+                    fallback.index(next_fallback),
+                    "steps {steps:?}"
+                );
+                if deferred && !next.is_null()
+                {
+                    assert!(enq_head(&linked.sched, next, linked.level(next)));
+                    assert!(enq_head(
+                        &fallback.sched,
+                        next_fallback,
+                        fallback.level(next_fallback)
+                    ));
+                }
+                let mut later = make_tcb();
+                let mut later_fallback = make_tcb();
+                let (later, later_fallback) = (&raw mut *later, &raw mut *later_fallback);
+                assert!(enq_front(&linked.sched, later, fair));
+                assert!(enq_front(&fallback.sched, later_fallback, fair));
+                assert_eq!(
+                    linked.drain(&[passed, later]),
+                    fallback.drain(&[passed_fallback, later_fallback]),
+                    "steps {steps:?} deferred {deferred}"
+                );
+            }
+        }
     }
 
     // Defect caught (#1732): a busy CPU's pull that takes a passed thread from

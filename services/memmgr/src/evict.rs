@@ -34,7 +34,8 @@ use free_pool::short_draw::{Take, Weighed, take, warm_budget};
 use free_pool::store::{Decoder, PageReader, RawPages, encode_chunk, store_pages};
 use free_pool::{
     CHUNK_BYTES, COLD_SWEEPS, ClockHand, DEMAND_CHUNK_PAGES, DemandRegion, Fit, FrameDesc, FreeRun,
-    NO_REGION_ID, NODE_NULL, NodeIdx, PressureLevel, Victim, band, chunk_for, reserve_pages,
+    NO_REGION_ID, NODE_NULL, NodeIdx, PressureLevel, RECLAIM_IDLE_SWEEPS, Victim, band, chunk_for,
+    reserve_pages,
 };
 use syscall_abi::PAGE_SIZE;
 
@@ -62,13 +63,6 @@ const MAX_SYNC_VICTIMS: usize = 4;
 
 /// Victims the clock's slices keep for a restore's direct reclaim.
 const VICTIM_CACHE: usize = 8;
-
-/// Sweeps without an access after which direct reclaim may take a chunk: one,
-/// with its pages read once more for an access since ([`accessed_since_sweep`]),
-/// so direct reclaim never takes a chunk accessed, or restored, since the last
-/// sweep. A slice finds the chunks idle this long while memmgr does not reclaim,
-/// and while a committed draw is short ([`turn`]).
-const RECLAIM_IDLE_SWEEPS: u8 = 1;
 
 /// A chunk's pages, as a `u64` and as a `usize`.
 const CHUNK_PAGES: u64 = DEMAND_CHUNK_PAGES as u64;
@@ -495,12 +489,7 @@ pub(crate) fn turn(l: &mut MemLedger, answer: &mut Answer)
     let opens = |l: &MemLedger, reg: NodeIdx| frames && l.evicting_opens(reg, total);
     let level = current_pressure();
     let short_band = short_band(total);
-    let weigh = |l: &MemLedger, v: &Victim| Weighed {
-        age: l.chunk_at(v.reg, v.page_base).age(),
-        background: l.evicts_in_background(v.reg, total, level, short_band),
-        opens: opens(l, v.reg),
-        protected: l.short_draw_protects(v.reg, v.page_base),
-    };
+    let weigh = |l: &MemLedger, v: &Victim| l.weigh(v, total, level, short_band);
     let rank = |l: &MemLedger, v: &Victim| weigh(l, v).rank();
     let found = l.sweep_ranked(
         &mut evictor().hand,
@@ -534,9 +523,9 @@ pub(crate) fn turn(l: &mut MemLedger, answer: &mut Answer)
 /// and, while a committed draw is short, each younger one idle for `idle`
 /// sweeps whose eviction opens the draw room, `warm` of them at most
 /// ([`warm_budget`]); the chunks the short draw protects are taken by
-/// neither. A victim idle for a sweep or more that opens the draw room is
-/// noted ([`free_pool::Ledger::note_aged_victim`]), and the rest idle for a
-/// sweep or more are kept ([`keep_victims`]).
+/// neither. Each victim is noted for the short draw
+/// ([`free_pool::Ledger::note_found`]), and the rest idle for a sweep or more
+/// are kept ([`keep_victims`]).
 fn post_found(
     l: &mut MemLedger,
     found: &[Victim],
@@ -551,10 +540,7 @@ fn post_found(
     for v in found
     {
         let w = weigh(l, v);
-        if w.opens && !w.protected && w.age >= RECLAIM_IDLE_SWEEPS
-        {
-            l.note_aged_victim();
-        }
+        l.note_found(&w);
         let free = STATE.iter().position(|s| s.load(Ordering::Relaxed) == FREE);
         match (take(w, warm), free)
         {
@@ -565,8 +551,10 @@ fn post_found(
             }
             (Take::Warm, Some(slot)) =>
             {
-                post(l, v, slot, idle);
-                warm = warm.saturating_sub(1);
+                if post(l, v, slot, idle)
+                {
+                    warm = warm.saturating_sub(1);
+                }
                 continue;
             }
             _ =>
@@ -780,12 +768,13 @@ fn remap_target(
 /// Evict the chunk `v`, still idle for `idle` sweeps, through job slot
 /// `slot`: unmap it and map it at the slot's input window ([`begin`]), then
 /// post the job, which is warm ([`Job::warm`]) when `v` is younger than cold.
-fn post(l: &mut MemLedger, v: &Victim, slot: usize, idle: u8)
+/// `false` when no job was posted.
+fn post(l: &mut MemLedger, v: &Victim, slot: usize, idle: u8) -> bool
 {
     let Some(job) = begin(l, v, slot, idle)
     else
     {
-        return;
+        return false;
     };
     let job = Job {
         warm: idle < COLD_SWEEPS,
@@ -802,6 +791,7 @@ fn post(l: &mut MemLedger, v: &Victim, slot: usize, idle: u8)
         s.store(POSTED, Ordering::Release);
     }
     let _ = syscall::notification_send(evictor().notify, 1);
+    true
 }
 
 /// Evict the victim `v` now, in the loop's turn, through the synchronous

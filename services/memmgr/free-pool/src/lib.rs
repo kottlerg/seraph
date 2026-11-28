@@ -49,7 +49,7 @@ pub use budget::{
     BudgetNode, ChargeError, NO_MAX, NodeError, NodeSpec, SYSTEM_RESERVE_DIVISOR, growth_floor,
     reserve_pages, restore_headroom,
 };
-pub use chunk::{COLD_SWEEPS, ChunkEntry, ChunkError, ChunkState};
+pub use chunk::{COLD_SWEEPS, ChunkEntry, ChunkError, ChunkState, RECLAIM_IDLE_SWEEPS};
 pub use commit::{CommitNeed, PT_DONATION_PAGES, attach_promise};
 pub use deferred::{DeferredList, RecheckBudget};
 pub use disk::{

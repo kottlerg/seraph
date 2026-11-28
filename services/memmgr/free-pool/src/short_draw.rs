@@ -10,7 +10,7 @@
 //! pass from which it may take a chunk accessed since the last sweep.
 
 use crate::arena::{NODE_NULL, NodeIdx};
-use crate::chunk::COLD_SWEEPS;
+use crate::chunk::{COLD_SWEEPS, RECLAIM_IDLE_SWEEPS};
 
 /// The chunks a short draw protects from background eviction: the chunk a
 /// held committed fault backs, and each committed chunk restored while the
@@ -184,8 +184,10 @@ pub struct Weighed
     /// Whether background eviction takes its region's chunks at the pressure
     /// level ([`crate::Ledger::evicts_in_background`]).
     pub background: bool,
-    /// Whether its eviction opens the draw room while memmgr evicts for frames
-    /// ([`crate::Ledger::evicting_opens`]).
+    /// Whether memmgr evicts for frames, its eviction opens the draw room
+    /// ([`crate::Ledger::evicting_opens`]), and its node's chain stays at its
+    /// floor or above after it ([`crate::Ledger::above_floor`]), so the
+    /// eviction would take it.
     pub opens: bool,
     /// Whether the short draw protects it ([`ShortDraw::protects`]).
     pub protected: bool,
@@ -219,6 +221,16 @@ pub const fn take(v: Weighed, warm_left: u64) -> Take
 
 impl Weighed
 {
+    /// Whether finding the victim holds off a short draw's taking a chunk
+    /// accessed since the last sweep ([`ShortDraw::note_aged_victim`]): its
+    /// eviction would open the draw room, nothing protects it, and it has
+    /// stayed idle for [`RECLAIM_IDLE_SWEEPS`] or more.
+    #[must_use]
+    pub const fn holds_off_hot(&self) -> bool
+    {
+        self.opens && !self.protected && self.age >= RECLAIM_IDLE_SWEEPS
+    }
+
     /// The rank by which the clock keeps the victim once its victim array is
     /// full ([`crate::Ledger::sweep_ranked`]): one whose eviction opens the
     /// draw room above one whose does not, and of those alike the older above
@@ -387,6 +399,32 @@ mod tests
                 1
             ),
             Take::No
+        );
+    }
+
+    #[test]
+    fn only_an_evictable_opening_victim_idle_a_sweep_holds_off_a_hot_one()
+    {
+        let aged = Weighed {
+            age: RECLAIM_IDLE_SWEEPS,
+            opens: true,
+            ..NONE
+        };
+        assert!(aged.holds_off_hot());
+        assert!(!Weighed { age: 0, ..aged }.holds_off_hot());
+        assert!(
+            !Weighed {
+                opens: false,
+                ..aged
+            }
+            .holds_off_hot()
+        );
+        assert!(
+            !Weighed {
+                protected: true,
+                ..aged
+            }
+            .holds_off_hot()
         );
     }
 

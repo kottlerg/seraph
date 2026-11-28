@@ -71,7 +71,7 @@ use crate::disk::SwapSlots;
 use crate::index::{ProcessIndex, WordStore};
 use crate::object_va::ObjectVa;
 use crate::pool::FreePool;
-use crate::short_draw::ShortDraw;
+use crate::short_draw::{ShortDraw, Weighed};
 use crate::{
     CHUNK_BYTES, DEMAND_CHUNK_PAGES, DemandRegion, Evict, FreeRun, PressureBits, PressureLevel,
     PressureSignal, chunk_count, chunk_for, chunk_index, region_contains, regions_overlap,
@@ -668,11 +668,33 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         self.short.protects(reg, base)
     }
 
-    /// Record that background eviction found a victim idle for a sweep or more
-    /// whose eviction opens the draw room ([`ShortDraw::note_aged_victim`]).
-    pub fn note_aged_victim(&mut self)
+    /// How background eviction weighs the victim `v` in a pool of
+    /// `pool_total` pages at pressure `level`, with `band` the band above
+    /// the growth floor within which it evicts for frames
+    /// ([`crate::short_draw::take`]).
+    #[must_use]
+    pub fn weigh(&self, v: &Victim, pool_total: u64, level: PressureLevel, band: u64) -> Weighed
     {
-        self.short.note_aged_victim(self.pass);
+        Weighed {
+            age: self.chunk_at(v.reg, v.page_base).age(),
+            background: self.evicts_in_background(v.reg, pool_total, level, band),
+            opens: self.frames_short(self.growth_floor(pool_total), band)
+                && self.evicting_opens(v.reg, pool_total)
+                && self.above_floor(v.rec, v.reg, v.page_base),
+            protected: self.short.protects(v.reg, v.page_base),
+        }
+    }
+
+    /// Record that background eviction found the victim weighed `w`: one
+    /// that holds off a short draw's taking a chunk accessed since the last
+    /// sweep ([`Weighed::holds_off_hot`]) restarts that wait
+    /// ([`ShortDraw::note_aged_victim`]).
+    pub fn note_found(&mut self, w: &Weighed)
+    {
+        if w.holds_off_hot()
+        {
+            self.short.note_aged_victim(self.pass);
+        }
     }
 
     /// Whether background eviction may take, for a short draw, a chunk
@@ -6716,9 +6738,55 @@ mod tests
     }
 
     #[test]
+    fn an_idle_chunk_its_node_floor_keeps_does_not_hold_off_a_hot_victim()
+    {
+        let total = 4096;
+        let (mut l, _, _) = short_draw_ledger(total);
+        let band = crate::band(total).max(16);
+        // Another process's two idle committed chunks, under a floor that
+        // lets the clock sweep its node but keeps either chunk from eviction.
+        let b = l.insert_process(2, NodeSpec::TOP).unwrap();
+        l.set_aspace_cap(b, 8);
+        let b_reg = l
+            .add_region(b, region(BASE, 2 * CHUNK), Commit::Committed)
+            .unwrap();
+        back_whole(&mut l, b, b_reg, 0);
+        back_whole(&mut l, b, b_reg, 1);
+        let b_node = l.record(b).unwrap().budget;
+        l.set_node_reclaim(b_node, 20, 100);
+        assert!(!l.above_floor(b, b_reg, BASE));
+        // The writer touches every chunk of its own.
+        let mut harvest = |aspace: u64, _: u64, _: u64, bitmap: &mut [u8]| {
+            if aspace == 7
+            {
+                bitmap.fill(0xff);
+            }
+            true
+        };
+        let mut victims = [Victim::default(); 8];
+        let mut found_b = false;
+        for _ in 0..3
+        {
+            let mut hand = ClockHand::default();
+            let found = l.sweep(&mut hand, 100_000, &mut harvest, &mut victims, 1);
+            for v in &victims[..found]
+            {
+                found_b |= v.rec == b;
+                let w = l.weigh(v, total, PressureLevel::Critical, band);
+                assert!(!w.opens);
+                l.note_found(&w);
+            }
+        }
+        // The floored chunks are found, and the wait for a hot victim ends
+        // all the same.
+        assert!(found_b);
+        assert!(l.short_draw_takes_hot());
+    }
+
+    #[test]
     fn a_short_draw_with_no_cold_committed_chunk_opens_its_room_with_a_younger_one()
     {
-        use crate::short_draw::{Take, Weighed, take, warm_budget};
+        use crate::short_draw::{Take, take, warm_budget};
         let total = 4096;
         let (mut l, [rec, open, com], drawn) = short_draw_ledger(total);
         let band = crate::band(total).max(16);
@@ -6733,11 +6801,8 @@ mod tests
             }
             true
         };
-        let weigh = |l: &Ledger<VecStore, VecWords>, v: &Victim| Weighed {
-            age: l.chunk_at(v.reg, v.page_base).age(),
-            background: l.evicts_in_background(v.reg, total, PressureLevel::Critical, band),
-            opens: l.evicting_opens(v.reg, total),
-            protected: l.short_draw_protects(v.reg, v.page_base),
+        let weigh = |l: &Ledger<VecStore, VecWords>, v: &Victim| {
+            l.weigh(v, total, PressureLevel::Critical, band)
         };
         let rank = |l: &Ledger<VecStore, VecWords>, v: &Victim| weigh(l, v).rank();
         // Two whole passes idle for a sweep find only the uncommitted chunks,
@@ -6749,12 +6814,12 @@ mod tests
             let mut hand = ClockHand::default();
             let found = l.sweep_ranked(&mut hand, 100_000, &mut harvest, &mut victims, 1, rank);
             assert_eq!(found, 3);
-            assert!(victims[..found].iter().all(|v| v.reg == open));
-            assert!(
-                victims[..found]
-                    .iter()
-                    .all(|v| take(weigh(&l, v), 0) == Take::No)
-            );
+            for v in &victims[..found]
+            {
+                let w = weigh(&l, v);
+                assert!(v.reg == open && take(w, 0) == Take::No);
+                l.note_found(&w);
+            }
         }
         // Evicting the uncommitted chunks raises the floor with the free pages:
         // the room stays short.

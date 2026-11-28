@@ -1473,9 +1473,10 @@ beside the cold chunks, a younger one whose eviction frees a page above the grow
 demand chunk's pages the draw room lacks, less those already in flight: one, while the room is
 short, since a held draw needs at most a chunk's pages, and another once that one's store pages
 leave the room short still. When a whole pass of the clock has ended since the draw was found
-short, and since a slice last found such a chunk with no accessed page in a sweep, without finding
-one, a slice finds every resident chunk, those accessed since the last sweep too, and posts one of
-them the same way. Neither takes the chunk the held draw's fault backs, nor a committed chunk
+short, and since a slice last found such a chunk with no accessed page in a sweep that eviction
+would take (one above the floors of its node's chain, and not kept from it as below), without
+finding one, a slice finds every resident chunk, those accessed since the last sweep too, and posts
+one of them the same way. Neither takes the chunk the held draw's fault backs, nor a committed chunk
 restored while the draw is short, a bounded number of them, the oldest giving way
 ([docs/limits.md](../../../docs/limits.md) § memmgr): a chunk taken again once its entry gave way is
 restored once more and protected again, so the overflow costs a restore and no more. The draw room's

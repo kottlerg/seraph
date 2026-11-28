@@ -165,8 +165,9 @@ service executes as built, since procmgr verified it.
   backs off and ends the process when a failure persists, so a wedged receive cannot spin
   ([ipc-design.md](ipc-design.md) § Receive-Failure Policy; `shared/ipc/src/recv_guard.rs`).
 - The variable-length wire formats are decoded by code the sender and the receiver share, in
-  `shared/ipc` (`log_record.rs`, `log_query.rs`, `procmgr_snapshot.rs`, `memmgr_capture.rs` and the
-  label modules), `shared/namespace-protocol` and `shared/hwrng-protocol`.
+  `shared/ipc` (`log_record.rs`, `log_query.rs`, `log_control.rs`, `procmgr_snapshot.rs`,
+  `memmgr_capture.rs` and the label modules), `shared/namespace-protocol` and
+  `shared/hwrng-protocol`.
 
 **Fuzz targets and proof harnesses.**
 
@@ -202,14 +203,17 @@ service executes as built, since procmgr verified it.
   reply, slot entry, name, stop source and descriptor on every message or word up to its bounds, and
   each snapshot part at every offset of a buffer past its size
   ([testing.md](testing.md) § Bounded verification); CI's `kani` jobs run them.
-- Planned: property functions, fuzz targets and proof harnesses for the other label and client
-  modules of `shared/ipc`, in [#680](https://github.com/kottlerg/seraph/issues/680) and
+- Planned: property functions, fuzz targets and proof harnesses for every other decoder of
+  `shared/ipc`, those of its label and client modules and of `log_control.rs`, `log_flush.rs`,
+  `memmgr_grant.rs`, `bootstrap.rs`, `vfsd_bootstrap.rs` and `keysym.rs`, in
+  [#680](https://github.com/kottlerg/seraph/issues/680) and
   [#756](https://github.com/kottlerg/seraph/issues/756).
 
 **Gaps.**
 
-- The decoders of the label and client modules of `shared/ipc` other than those above have no
-  property function, fuzz target or proof harness yet.
+- Every other decoder of `shared/ipc`, those of its label and client modules and of
+  `log_control.rs`, `log_flush.rs`, `memmgr_grant.rs`, `bootstrap.rs`, `vfsd_bootstrap.rs` and
+  `keysym.rs`, has no property function, fuzz target or proof harness yet.
 - Each server's dispatcher checks its own labels, word counts, versions and badges; no shared layer
   checks them, and no review has yet covered every label of every service against this attacker. The
   audit of this section ([#680](https://github.com/kottlerg/seraph/issues/680)) is the first.

@@ -349,6 +349,10 @@ pub fn run_unit(ctx: &TestContext)
     );
 }
 
+/// Run every Tier I case: none, since x86-64 under QEMU's TCG, where CI counts
+/// under icount, has no performance counters.
+pub fn run_icount(_ctx: &TestContext) {}
+
 /// Run every x86-64-specific Tier 2 integration scenario.
 pub fn run_integration(ctx: &TestContext)
 {

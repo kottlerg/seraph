@@ -363,6 +363,8 @@ pub struct Slots
     /// Serials a read of the whole table found absent. Serials are never
     /// reused within a logd instance, so none of them comes back.
     absent: BTreeSet<u64>,
+    /// Reads of the whole table made, so a walk knows a page caused one.
+    reads: u64,
 }
 
 impl Slots
@@ -383,6 +385,7 @@ impl Slots
     /// so every row is kept.
     fn refresh(&mut self, call: &mut Call<'_>) -> Result<(), Error>
     {
+        self.reads = self.reads.wrapping_add(1);
         let mut after: Option<SlotCursor> = None;
         loop
         {
@@ -590,7 +593,11 @@ pub fn last(
 /// instance `epoch` (0: no check), up to the `seq` `until` when it is
 /// given, handing each line that passes `filter` to `write` page by page.
 /// `*cursor` is moved past each page once it is written, so a walk that
-/// fails resumes after the last line it wrote.
+/// fails resumes after the last line it wrote. `QUERY_SLOTS` carries no
+/// epoch, so a page whose senders read the table again is written only once
+/// the page's request, asked again, confirms the instance is still `epoch`'s:
+/// a logd that ended before the read leaves a table of its successor's
+/// names.
 ///
 /// # Errors
 /// The [`Error`] of the first page or table read that fails,
@@ -607,13 +614,12 @@ pub fn read_up(
 {
     loop
     {
-        let reply = ask(
-            call,
-            &filter.request(Walk::Up {
-                from: *cursor,
-                epoch,
-            }),
-        )?;
+        let request = filter.request(Walk::Up {
+            from: *cursor,
+            epoch,
+        });
+        let reply = ask(call, &request)?;
+        let reads = slots.reads;
         let mut page = Vec::new();
         let mut reached = false;
         let last = render_page(&reply, filter, slots, call, |seq, line| {
@@ -626,6 +632,10 @@ pub fn read_up(
                 page.extend_from_slice(&line);
             }
         })?;
+        if epoch != 0 && slots.reads != reads
+        {
+            ask(call, &request)?;
+        }
         if !page.is_empty()
         {
             write(&page);
@@ -1227,6 +1237,68 @@ mod tests
             Err(Error::Refused(QUERY_STALE))
         );
         assert_eq!(next, 41);
+    }
+
+    // Defect caught: a page of one logd instance written under the names of
+    // the next, when the instance ends between the page and the table read
+    // its senders cause, which carries no epoch.
+    #[test]
+    fn a_page_is_written_only_once_its_instance_outlives_the_table_read()
+    {
+        let all = Filter::default();
+        for restart in [false, true]
+        {
+            let mut logd = Logd::new(table(), kept(10));
+            let mut empty = Logd::new(Vec::new(), Vec::new());
+            let mut slots = Slots::read(&mut |m: &IpcMessage| Ok(empty.reply(m))).unwrap();
+            let mut history_calls = 0;
+            let mut call = |m: &IpcMessage| {
+                if m.label == QUERY_SLOTS && restart
+                {
+                    logd.epoch = 78;
+                }
+                if m.label == QUERY_HISTORY
+                {
+                    history_calls += 1;
+                }
+                Ok(logd.reply(m))
+            };
+            let mut out = Vec::new();
+            let mut cursor = 0;
+            let walked = read_up(
+                &mut cursor,
+                77,
+                None,
+                &all,
+                &mut slots,
+                &mut call,
+                &mut |p| {
+                    out.extend_from_slice(p);
+                },
+            );
+            if restart
+            {
+                assert_eq!(walked, Err(Error::Refused(QUERY_STALE)));
+                assert_eq!(out.len(), 0);
+                assert_eq!(cursor, 0);
+            }
+            else
+            {
+                assert_eq!(walked, Ok(()));
+                assert_eq!(String::from_utf8_lossy(&out).lines().count(), 10);
+                // The pages a known table walks, and one confirmation of the
+                // page that read the table.
+                let mut known = Logd::new(table(), kept(10));
+                let mut pages = 0;
+                let mut call = |m: &IpcMessage| {
+                    pages += usize::from(m.label == QUERY_HISTORY);
+                    Ok(known.reply(m))
+                };
+                let mut table = Slots::read(&mut call).unwrap();
+                read_up(&mut 0, 77, None, &all, &mut table, &mut call, &mut |_| ()).unwrap();
+                assert_eq!(history_calls, pages + 1);
+            }
+        }
     }
 
     // Defect caught: a follow that, when a call fails mid-walk, loses the

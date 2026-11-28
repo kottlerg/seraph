@@ -81,9 +81,11 @@ read is refused `QUERY_STALE`, or a call is interrupted, which logd's death mid-
 ended or restarted, at whatever point of the follow: `log` subscribes again, and for a new instance
 writes `log: logd restarted` on stderr and goes on from that instance's oldest entry with its slots
 read afresh; for the same instance it goes on after the last line it wrote. It reads the slots once
-subscribed, so they are the subscribed instance's. Idle, it makes no call. A follow takes one of
-logd's `SUBSCRIBERS_MAX` subscriptions ([docs/limits.md](../../docs/limits.md)); a full pool is
-reported as `log: logd has no free subscription`.
+subscribed, so they are the subscribed instance's, and a page whose senders read the table again is
+written only once the page's request, asked again with the epoch, confirms the instance has not
+ended, since `QUERY_SLOTS` carries no epoch. Idle, it makes no call. A follow takes one of logd's
+`SUBSCRIBERS_MAX` subscriptions ([docs/limits.md](../../docs/limits.md)); a full pool is reported as
+`log: logd has no free subscription`.
 
 ---
 

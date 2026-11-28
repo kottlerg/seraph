@@ -100,9 +100,10 @@ const FILL_GRANT_PAGES: u64 = 256;
 /// Grants the fill may take before it gives up: far more than the fill
 /// needs on any pool that can hold the child.
 const FILL_MAX_GRANTS: u32 = 1024;
-/// `QUERY_MEMORY_USAGE` polls for the destroyed grandchild's charge to leave
-/// the child's subtree. A test wait bound.
-const UNCHARGE_POLLS: u32 = 256;
+/// How long the child waits for the destroyed grandchild's charge to leave
+/// its subtree, rechecking memmgr's deferred list before each
+/// `QUERY_MEMORY_USAGE`. A test wait bound.
+const UNCHARGE_WAIT: Duration = Duration::from_secs(10);
 /// Bytes of stack the handler thread touches before the fill, so that its
 /// work on the fault faults no stack page in once the child is at its max.
 const HANDLER_STACK_TOUCH: usize = 6 * 1024;
@@ -708,7 +709,8 @@ fn grandchild_clamped()
     {
         exit(CHILD_GRANDCHILD_NOT_CLAMPED);
     }
-    for _ in 0..UNCHARGE_POLLS
+    let start = Instant::now();
+    while start.elapsed() < UNCHARGE_WAIT
     {
         crate::phases::memmgr::recheck_deferred();
         match memory_usage()

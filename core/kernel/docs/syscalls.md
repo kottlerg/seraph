@@ -147,15 +147,17 @@ On `ECALL` from U-mode:
 2. `sstatus.SPP` ← 0 (was U-mode); `sstatus.SPIE` ← `sstatus.SIE`; `sstatus.SIE` ← 0
 3. Execution jumps to `stvec` (the kernel trap handler)
 4. Trap handler saves the full user register file to the per-thread trap frame
-5. Trap handler checks `scause` — if it is an ecall from U-mode, routes to syscall path
-6. Kernel calls `syscall::dispatch(tf)` with a pointer to the saved `TrapFrame`;
-   `dispatch` reads the number from `a7` and arguments 0–5 from `a0`–`a5`
+5. Trap handler checks `scause` — if it is an ecall from U-mode, it calls
+   `syscall::dispatch(tf)` itself, with a pointer to the saved `TrapFrame`, as the x86-64
+   entry stub does; every other cause goes through `trap_dispatch`
+6. `dispatch` reads the number from `a7` and arguments 0–5 from `a0`–`a5`
 7. `dispatch` writes return values into the saved register frame (`a0`, `a1`, and for
    the IPC calls `a2`/`a3`), except for a restarted syscall (§ Restartable Syscalls)
-8. After `dispatch` returns, the trap handler advances the saved `sepc` by 4, past the
-   `ecall`, unless the syscall is restarted or dispatch rewrote `sepc`
-   (`SYS_THREAD_WRITE_REGS`)
-9. Kernel restores the user register file
+8. After the syscall's return work, `dispatch` advances the saved `sepc` by 4, past the
+   `ecall`, unless the syscall is restarted or `sepc` was rewritten since its entry
+   (`SYS_THREAD_WRITE_REGS`); until then `sepc` names the `ecall`
+9. The trap handler checks that `sepc` is a user address (a kernel-half `sepc` is a
+   corrupt frame, which halts the hart with a report) and restores the user register file
 10. `SRET` restores `pc` from `sepc`, restores `sstatus.SIE` from `sstatus.SPIE`,
     returns to U-mode (`sstatus.SPP` = 0)
 

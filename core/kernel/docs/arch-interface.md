@@ -775,10 +775,12 @@ pub fn delay_us(us: u64);
 ## `syscall` — `arch::current::syscall`
 
 Architecture-specific syscall entry/return glue. Shared code does not call into this beyond
-initialisation; the arch entry stub saves user state, calls `crate::syscall::dispatch`
-(which calls the number's handler directly, from a `match` of the hot syscalls or, for every
-other number, from an out-of-line `match` of the cold ones, [syscalls.md](syscalls.md)
-§ Dispatch),
+initialisation; the arch entry stub (x86-64 `syscall_entry`; riscv64 the `stvec` vector
+`interrupts::trap_entry`, for an `ecall` from U-mode) saves user state, calls
+`crate::syscall::dispatch` with no frame between them (which calls the number's handler
+directly, from a `match` of the hot syscalls or, for every other number, from an out-of-line
+`match` of the cold ones, [syscalls.md](syscalls.md) § Dispatch, then does the syscall's whole
+exit work but the restore: the return work and `TrapFrame::step_past_syscall`),
 restores state, and returns to userspace (on x86-64 no non-canonical return RIP can reach
 `sysretq`, since `paging::user_va_top` keeps the top user page unmappable; the exit path
 still checks and terminates the thread as for an unhandled user `#GP`, per
@@ -1198,13 +1200,20 @@ impl TrapFrame {
     /// Restart support for a syscall frame (core/kernel/docs/syscalls.md
     /// § Restartable Syscalls). `rewind_syscall` points the frame at the
     /// syscall instruction and returns its address (x86-64 `rip -= 2`; RISC-V
-    /// `sepc` already names the `ecall`, which the trap dispatcher advances only
-    /// after `syscall::SyscallExit::Complete`). `complete_rewound_syscall(at)`
+    /// `sepc` already names the `ecall`, which `step_past_syscall` steps past
+    /// only after a syscall that completed). `complete_rewound_syscall(at)`
     /// undoes it when the syscall completes instead, unless the instruction
     /// pointer was rewritten since (x86-64 `rip = at + 2` when `rip == at`;
     /// RISC-V nothing).
     pub fn rewind_syscall(&mut self) -> u64;
     pub fn complete_rewound_syscall(&mut self, at: u64);
+
+    /// The end of a completed syscall, after its return work: step the frame
+    /// past the syscall instruction, `at` being the instruction pointer at the
+    /// syscall's entry, unless it was rewritten since (RISC-V `sepc = at + 4`
+    /// when `sepc == at`; x86-64 nothing, since `rip` names the next
+    /// instruction for the whole syscall). `syscall::dispatch` calls it.
+    pub fn step_past_syscall(&mut self, at: u64);
 
     /// Validate and sanitize a user-supplied register snapshot before resuming
     /// it in user mode. x86-64 rejects a non-user `rip` or `rsp`, forces ring-3

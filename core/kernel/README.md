@@ -71,7 +71,7 @@ core/kernel/
 │   │       ├── idt.rs          # IDT stub
 │   │       ├── sbi.rs          # Generic SBI ecall forwarding
 │   │       ├── timer.rs        # Sstc (stimecmp) timer for preemption
-│   │       ├── syscall.rs      # No-op syscall init; ecall is routed by interrupts.rs trap_dispatch
+│   │       ├── syscall.rs      # No-op syscall init; interrupts.rs trap_entry calls the dispatcher
 │   │       ├── cpu.rs          # Baseline gate, ASID probe, tp per-hart pointer, user copy
 │   │       ├── encoding.rs     # SBI mask, F/D/V, page/tick math, PTE permissions; host-tested
 │   │       ├── gdt.rs          # GDT stub
@@ -278,8 +278,8 @@ protocol.
 
 ### `syscall/`
 
-The syscall dispatch layer. The architecture entry path (`syscall_entry` in
-`arch/x86_64/syscall.rs`; on riscv64 the `stvec` trap handler `trap_dispatch` in
+The syscall dispatch layer. The architecture entry stub (`syscall_entry` in
+`arch/x86_64/syscall.rs`; on riscv64 the `stvec` trap vector `trap_entry` in
 `arch/riscv64/interrupts.rs`, for a U-mode `ecall`) calls `syscall::dispatch`, which
 matches the syscall number to the subsystem handler.
 See [`docs/syscalls.md`](docs/syscalls.md). The audit classifying

@@ -632,17 +632,17 @@ which a longer received message overwrites from word 0 (§ Calling Convention).
 The reply's caller is then woken, with what is left of its turn
 ([scheduler.md](scheduler.md) § Time Slice Policy): onto this thread's CPU when the receive parked,
 under the guard of a synchronous wake, and otherwise (the receive bound a queued caller, a try-once
-found none, or the receive failed) with this thread running on. A fair caller this thread does not
-outrank is then passed: linked in the front segment of this CPU's fair queue, it runs when this
-thread blocks, and this thread does not yield. Any other caller goes by the placement rules
+found none, or the receive failed) with this thread running on. A fair caller is then passed,
+whatever this thread's class: linked in the front segment of this CPU's fair queue, it runs when
+this thread blocks, and this thread does not yield. Any other caller goes by the placement rules
 ([scheduling-internals.md](scheduling-internals.md) § Target CPU selection); one placed at the tail
 of this thread's CPU, at this thread's level or above, runs before this thread returns to user mode.
-When this thread outranks the caller, the reply wake leaves this thread's CPU out unless the caller
-is pinned to it. A call that finds this thread parked in the receive runs it
+When this thread outranks an RT caller, the reply wake leaves this thread's CPU out unless the
+caller is pinned to it. A call that finds this thread parked in the receive runs it
 on the caller's CPU when that CPU queues nothing else, even when this thread outranks the caller,
 provided the caller has no hard affinity and is not in a fault delivery, since a reply sent this way
-then never leaves the caller queued behind this thread ([scheduler.md](scheduler.md) § Thread
-Assignment); a thread that answers such a call with `SYS_IPC_REPLY` instead can.
+places the caller's wake by whether the receive parks ([scheduler.md](scheduler.md) § Thread
+Assignment).
 
 **Capability requirement:** `endpoint_cap` must have Receive rights; the reply needs the implicit
 reply capability, as for `SYS_IPC_REPLY`.

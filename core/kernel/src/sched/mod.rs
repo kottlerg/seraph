@@ -7941,10 +7941,13 @@ impl WakerMobility
 
 /// The CPU a reply wake of `hint` leaves out of its placement
 /// ([`select_target_cpu_excluding`]): `this_cpu`, the server's, on a
-/// [`WakeHint::WakerRuns`] wake whose server (at `server_level`) outranks the
-/// caller (at `caller_level`), since the server runs on there and slice expiry
-/// never hands that CPU down to the caller; `None` otherwise. Hard affinity
-/// still places a caller pinned to `this_cpu` there.
+/// [`WakeHint::WakerRuns`] wake of an RT caller (at `caller_level`) whose
+/// server (at `server_level`) outranks it, since the server runs on there and
+/// slice expiry never hands that CPU down to the caller, which must run at
+/// once; `None` otherwise. A fair caller is passed onto that CPU instead,
+/// whatever the server's class: it waits in the front segment, which every
+/// pull reads while RT work runs there. Hard affinity still places a caller
+/// pinned to `this_cpu` there.
 #[must_use]
 pub fn reply_wake_exclusion(
     hint: WakeHint,
@@ -7953,8 +7956,10 @@ pub fn reply_wake_exclusion(
     this_cpu: usize,
 ) -> Option<usize>
 {
-    (hint == WakeHint::WakerRuns && run_queue::outranks(server_level, caller_level))
-        .then_some(this_cpu)
+    (hint == WakeHint::WakerRuns
+        && !is_fair_level(caller_level)
+        && run_queue::outranks(server_level, caller_level))
+    .then_some(this_cpu)
 }
 
 /// The synchronous wake rule's decision for one wake that reached it, which
@@ -12986,18 +12991,33 @@ mod placement_tests
         assert_eq!(below.place(None, WakeHint::Sync), 0);
     }
 
-    // The defect caught: a reply-and-receive that runs on sending its caller
+    // The defect caught: a reply whose server runs on sending its RT caller
     // back to the server's CPU, behind a server that outranks it and serves a
-    // backlog there past any slice, by the least-load tie or the RT scan; or
-    // the exclusion applied to a wake whose server does not outrank the
-    // caller (wake_replied's yield covers that one), to a parked server's
-    // wake, or ahead of hard affinity.
+    // backlog there past any slice, by the least-load tie or the RT scan; a
+    // fair caller of an RT server that runs on sent to another CPU, which
+    // bounces a client of a pooled RT server between CPUs at each call, where
+    // it waits in the front segment of the server's CPU, which every pull
+    // reads while the server runs; or the exclusion applied to a wake whose
+    // server does not outrank the caller (wake_replied's yield covers that
+    // one), to a parked server's wake, or ahead of hard affinity.
     #[test]
-    fn a_reply_wake_leaves_out_the_cpu_of_an_outranking_server_that_runs_on()
+    fn a_reply_wake_leaves_out_the_cpu_of_an_outranking_server_only_for_an_rt_caller()
     {
         let exclusion = |hint, server, caller| reply_wake_exclusion(hint, server, caller, 2);
-        assert_eq!(exclusion(WakeHint::WakerRuns, WOKEN, FAIR), Some(2));
+        assert_eq!(exclusion(WakeHint::WakerRuns, WOKEN, FAIR), None);
         assert_eq!(exclusion(WakeHint::WakerRuns, HIGHER, WOKEN), Some(2));
+        let mut fair = Wake::new(4, 0, 2);
+        fair.ranks[2] = runs(WOKEN);
+        assert_eq!(
+            fair.target(
+                exclusion(WakeHint::WakerRuns, WOKEN, FAIR),
+                WakeHint::WakerRuns
+            ),
+            WakeTarget {
+                cpu: 2,
+                link: WakeLink::Front,
+            }
+        );
         assert_eq!(exclusion(WakeHint::WakerRuns, WOKEN, WOKEN), None);
         assert_eq!(exclusion(WakeHint::WakerRuns, FAIR, WOKEN), None);
         assert_eq!(exclusion(WakeHint::Sync, WOKEN, FAIR), None);

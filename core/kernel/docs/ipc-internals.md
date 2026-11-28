@@ -398,9 +398,9 @@ on").
 4. Wake the owed caller (wake_replied): with WakeHint::Sync after a
    committed park, the server then blocking in this syscall's schedule();
    with WakeHint::WakerRuns otherwise, the server running on: a fair caller
-   the server does not outrank is passed, linked in the front segment of
+   is passed, whatever the server's class, linked in the front segment of
    this CPU's fair queue to run when the server blocks, and this CPU is left
-   out when the server outranks the caller (reply_wake_exclusion;
+   out when the server outranks an RT caller (reply_wake_exclusion;
    scheduling-internals.md § Target CPU selection). A caller whose turn ran
    out during the request is woken with WakeHint::None. The caller's and the
    server's levels are read before the wake, after which the caller may

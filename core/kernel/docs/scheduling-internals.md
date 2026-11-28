@@ -1459,11 +1459,12 @@ holds:
   or below the waker, the recipient is preempted by the reply wake or shares k with the waker within
   one slice; at the waker's level, a recipient serving a backlog without parking holds a fair
   waker's `SYS_IPC_REPLY` wake that long, sends an RT waker's to another CPU, and holds an unpinned
-  caller's `SYS_IPC_REPLY_RECV` wake not at all (below). That last is why the second branch admits a
-  recipient that outranks the waker: a `SYS_IPC_REPLY_RECV` wakes its caller after its receive, with
-  `Sync` when the receive parks, onto k with the server gone, and with `WakerRuns` when it runs on,
-  which `wake_replied` places with k excluded when the server outranks the caller (below), so an
-  unpinned caller goes to another CPU. A waker that cannot leave k is not admitted: one with hard
+  caller's `SYS_IPC_REPLY_RECV` wake only while it runs on (below). That is why the second branch
+  admits a recipient that outranks the waker: a `SYS_IPC_REPLY_RECV` wakes its caller after its
+  receive, with `Sync` when the receive parks, onto k with the server gone, and with `WakerRuns`
+  when it runs on, which `wake_replied` places with k excluded when the server outranks an RT caller
+  (below), and which passes a fair caller behind the server, as it would on any CPU the server ran
+  on. A waker that cannot leave k is not admitted: one with hard
   affinity, which rule 1 returns to k ahead of any exclusion, so that it would wait behind a
   recipient serving a backlog there, and a thread in a fault delivery, whose resume reply wakes it
   at once (`reply_to_fault`, `WakeHint::None`), before the handler's receive, and so by rule 4 to k
@@ -1479,7 +1480,8 @@ holds:
   The call that wakes it dequeued it under `ep.lock`, which orders the write before the guard's
   Relaxed read. A recipient that received through `SYS_IPC_REPLY_RECV` and answers with
   `SYS_IPC_REPLY` after all wakes that caller as any plain reply does, with `WakerRuns`: a fair
-  caller it outranks goes to the other rules with k excluded, and an RT caller by the RT rule
+  caller is passed on k, an RT caller it outranks goes to the other rules with k excluded, and any
+  other RT caller by the RT rule
   ([scheduler.md](scheduler.md) § Thread Assignment). On the `Sync` wake of a `SYS_IPC_REPLY_RECV`
   whose receive parked, the woken thread is the caller and the bit its own latest receive's; the
   waker, parked in a receive, awaits no reply wake that the woken thread could hold off on k, so the
@@ -1491,18 +1493,20 @@ queued caller, a try-once found none, its park was refused, or it failed), and t
 (`reply_to_fault`) when the handler and the faulter are both fair. Its CPU k is busy whatever its
 load reads. A reply whose caller's turn ran out during the request passes `WakeHint::None` instead
 (`turn::Returned::RanOut`), so the caller goes to the tail with a fresh turn
-([scheduler.md](scheduler.md) § Time Slice Policy). A fair caller that the server does not outrank
-is passed on k (rule P) and runs when the server blocks: it waits in the front segment, which only
-an idle CPU's pull reads while k runs a fair thread, while the server serves its backlog on the
-turns of the callers that queued it.
-When the server outranks the caller, `wake_replied` places the wake with k excluded
+([scheduler.md](scheduler.md) § Time Slice Policy). A fair caller is passed on k (rule P), whatever
+the server's class, and runs when the server blocks: it waits in the front segment. While a fair
+server serves its backlog on the turns of the callers that queued it, only an idle CPU's pull
+reads the segment; while an RT server runs on k, every pull reads it
+([scheduler.md](scheduler.md) § Load Balancing), so an RT server that serves a backlog holds a
+passed caller no longer than the load balancer leaves it there.
+When the server outranks an RT caller, `wake_replied` places the wake with k excluded
 (`reply_wake_exclusion`, `select_target_cpu_excluding`): every rule after rule 1 leaves k out,
-since the server keeps k past any slice the caller could wait for, and only a caller pinned to k
-lands there.
+since the server keeps k past any slice the caller could wait for and an RT caller is placed to run
+at once, and only a caller pinned to k lands there.
 The RT rule skips k as a preferred pick: an RT caller goes to its preferred CPU when that is
 another where it runs at once, and to the CPU of the lowest rank otherwise. A fair caller reaches
-rule 4 on such a wake only off k (k excluded, or its affinity naming another CPU), so rule 4 needs
-no exception for it. For a server that does not outrank an RT caller, rules 1 and 2, and the RT
+rule 4 on such a wake only off k (its affinity naming another CPU), so rule 4 needs no exception
+for it. For a server that does not outrank an RT caller, rules 1 and 2, and the RT
 rule's scan, may still place the caller on k. When one
 does, `wake_replied` reports it and the server yields to the caller (`schedule(Requeue::Always)`, at
 the tail of its level) before it returns to user mode, after

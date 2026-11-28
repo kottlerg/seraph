@@ -241,10 +241,14 @@ impl Reply
     /// ([`Self::new`]), the reply goes with a receive that does not wait
     /// (`SYS_IPC_REPLY_RECV` on `ep` at `syscall::WAIT_TRY_ONCE`). A server that
     /// outranks its caller and last received through `SYS_IPC_REPLY_RECV` may
-    /// run on the caller's CPU, where a plain `SYS_IPC_REPLY` would leave the
-    /// caller's wake queued behind the server until it parks, while the wake of
-    /// a `SYS_IPC_REPLY_RECV` whose receive does not park goes to another CPU
-    /// (`core/kernel/docs/scheduler.md` § Thread Assignment). A call that
+    /// run on the caller's CPU, where a plain `SYS_IPC_REPLY` would leave an
+    /// RT caller's wake queued behind the server until it parks, while the wake
+    /// of a `SYS_IPC_REPLY_RECV` whose receive does not park sends it to
+    /// another CPU (`core/kernel/docs/scheduler.md` § Thread Assignment). A
+    /// fair caller is passed onto the server's CPU after either send: it runs
+    /// when the server parks, or on an idle CPU that pulls it within the idle
+    /// pull's bound of 2 + 2k + 2d + 2r + w idle ticks
+    /// (`core/kernel/docs/scheduler.md` § Load Balancing). A call that
     /// receive binds is held in the slot, and the next [`next_request`] or
     /// [`next_request_timeout`] returns it with no syscall, so it is served
     /// once the loop's work is done, as the loop's one thread would have
@@ -255,8 +259,9 @@ impl Reply
     /// From the slot of a thread that shares its endpoint with other receiving
     /// threads ([`Self::pooled`]), the reply goes alone (`SYS_IPC_REPLY`) and
     /// `ep` is not used, so a waiting call stays in the endpoint's queue for
-    /// the next free thread. The caller's wake may then wait behind this
-    /// thread's work, the cost of leaving that call to the others.
+    /// the next free thread. An RT caller's wake may then wait behind this
+    /// thread's work, the cost of leaving that call to the others; a fair
+    /// caller's waits so after either send, as above.
     ///
     /// Either way the outcome is [`Self::undelivered`]'s, and the caps of an
     /// undelivered reply set with [`Self::set_or_delete_caps`] are deleted.

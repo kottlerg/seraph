@@ -1519,7 +1519,8 @@ pub fn sys_ipc_reply_recv(tf: UserFrame) -> Result<u64, SyscallError>
 
 /// Wake `caller`, whose reply deposit the running server `server` has
 /// stamped, placed by `hint`, leaving this CPU out when the server outranks
-/// the caller and runs on ([`reply_wake_exclusion`]). Returns whether the
+/// an RT caller and runs on ([`reply_wake_exclusion`]); a fair caller is
+/// passed onto it whatever the server's class. Returns whether the
 /// server must yield to it before returning to user mode: the wake is
 /// [`WakeHint::WakerRuns`], it placed the caller at the tail of this CPU's
 /// queue, and the server does not outrank the caller
@@ -1557,12 +1558,10 @@ unsafe fn wake_replied(
     // SAFETY: caller is pinned by the claim; target came from
     // select_wake_target.
     unsafe { crate::sched::enqueue_and_wake_at(caller, target) };
-    // On a WakerRuns wake, no exclusion means the server does not outrank the
-    // caller, so the rank test is made once.
     hint == crate::sched::WakeHint::WakerRuns
-        && exclude.is_none()
         && target.cpu == this_cpu
         && target.link == crate::sched::WakeLink::Tail
+        && !crate::sched::run_queue::outranks(server_level, caller_level)
 }
 
 /// What [`deposit_reply`] leaves owed.

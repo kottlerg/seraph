@@ -72,6 +72,7 @@ pub mod return_work;
 pub mod retype_over_mapped_refused;
 pub mod retype_reclaim;
 pub mod rt_push_waiting;
+pub mod rt_reply_pull;
 pub mod rt_wake_placement;
 pub mod rt_wake_preempt;
 pub mod run_limit;
@@ -253,6 +254,7 @@ pub fn run_all(ctx: &TestContext)
         "integration::reply_recv_placement",
         reply_recv_placement::run(ctx)
     );
+    run_integration_test!("integration::rt_reply_pull", rt_reply_pull::run(ctx));
     run_integration_test!(
         "integration::ipc_receiver_order",
         ipc_receiver_order::run(ctx)

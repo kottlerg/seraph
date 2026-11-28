@@ -20,10 +20,12 @@
 //! pass, a fair server woken on a CPU that queues fair threads waits a slice
 //! of each before it serves the call. With the rule too wide, an RT server
 //! runs ahead of a thread queued on the caller's CPU while its own CPU idles,
-//! or ahead of a caller it outranks and answers with a plain reply, or calls
-//! it from a CPU it is pinned to, whose reply wake then waits behind it. With the rule too narrow, an RT server that answers
-//! its unpinned fair callers with `SYS_IPC_REPLY_RECV` (which sends such a
-//! caller's reply wake off a CPU the server runs on) stays apart from them.
+//! or ahead of an RT caller it outranks and answers with a plain reply, or
+//! of a caller that calls it from a CPU it is pinned to, whose reply wake then
+//! waits behind it. With the rule too narrow, an RT server that answers its
+//! unpinned fair callers with `SYS_IPC_REPLY_RECV` (which wakes such a caller
+//! onto the server's CPU with the server gone when its receive parks) stays
+//! apart from them.
 //!
 //! ## How this exercises it
 //!

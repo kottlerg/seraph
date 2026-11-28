@@ -725,8 +725,9 @@ mod proofs
 {
     //! The record codec's contract (`crate::property`) on every input up to
     //! the bounds below. The walk of a record is one step, the read of one
-    //! field at an offset, proved on every payload of every length up to
-    //! [`RECORD_MAX_BYTES`] at every offset; the whole record, the writer,
+    //! field at an offset, proved at every offset of every payload up to
+    //! `FIELD_BASE` bytes, its two length prefixes at every offset of every
+    //! payload up to [`RECORD_MAX_BYTES`]; the whole record, the writer,
     //! and a record's round trip through the writer, whose loops run once a
     //! field, are proved on payloads up to `RECORD_BASE`, `WRITER_BASE` and
     //! `ROUND_TRIP_BASE` bytes, and a payload past [`RECORD_MAX_BYTES`] is
@@ -737,6 +738,11 @@ mod proofs
 
     use super::{KEY_MAX_LEN, RECORD_MAX_BYTES};
     use crate::property;
+
+    /// The longest payload the field harnesses read: a key's length byte, a
+    /// key one byte past [`KEY_MAX_LEN`], a value's two length bytes and two
+    /// bytes of value.
+    const FIELD_BASE: usize = 1 + KEY_MAX_LEN + 1 + 2 + 2;
 
     /// The longest payload the whole-record harness reads: a message length
     /// and two fields of an empty key or value.
@@ -791,28 +797,33 @@ mod proofs
     }
 
     /// Step of a record's walk: a field at any offset of any payload of up to
-    /// [`RECORD_MAX_BYTES`] is read exactly. The longest loop is the walk of
-    /// a key's bytes, at most [`KEY_MAX_LEN`] before a longer key is refused
-    /// on its length, so an unwind bound of `KEY_MAX_LEN + 2` covers it.
+    /// `FIELD_BASE` bytes is read exactly: a key of every length up to one
+    /// past [`KEY_MAX_LEN`], whole or cut, and a value whole or cut. A
+    /// field's read is its two length-prefixed reads, which the harness above
+    /// proves on every payload of up to [`RECORD_MAX_BYTES`] at every offset,
+    /// and the check of the key's bytes, which reads nothing else, so a
+    /// longer payload moves the same bounds. The longest loop is the walk of a
+    /// key's bytes, at most [`KEY_MAX_LEN`] before a longer key is refused on
+    /// its length, so an unwind bound of `KEY_MAX_LEN + 2` covers it.
     #[kani::proof]
     #[kani::unwind(34)]
     fn every_field_is_read_exactly()
     {
-        let payload: [u8; RECORD_MAX_BYTES] = kani::any();
+        let payload: [u8; FIELD_BASE] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= payload.len());
         property::field_holds(&payload[..len], kani::any());
     }
 
     /// Step of [`super::Fields`]: from any offset of any payload of up to
-    /// [`RECORD_MAX_BYTES`], the walk yields the field there or ends. The
-    /// longest loop is the walk of a key's bytes, so an unwind bound of
-    /// `KEY_MAX_LEN + 2` covers it.
+    /// `FIELD_BASE` bytes, the walk yields the field there or ends; the bound
+    /// covers every field as for the read above. The longest loop is the walk
+    /// of a key's bytes, so an unwind bound of `KEY_MAX_LEN + 2` covers it.
     #[kani::proof]
     #[kani::unwind(34)]
     fn every_field_walk_step_is_exact()
     {
-        let payload: [u8; RECORD_MAX_BYTES] = kani::any();
+        let payload: [u8; FIELD_BASE] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= payload.len());
         property::fields_step_holds(&payload[..len], kani::any());

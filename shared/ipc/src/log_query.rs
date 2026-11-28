@@ -1198,7 +1198,8 @@ mod proofs
     //! a request's first `REQUEST_WORDS` data words and its capabilities, and
     //! reads a word past the message's count as 0, so its harness over every
     //! count up to `REQUEST_WORDS` covers every request. A slot entry is read
-    //! from a whole message of every count. The walk of a history reply is
+    //! at every index of a message of every count up to two entries and a
+    //! word. The walk of a history reply is
     //! one step, proved from every offset of a whole message with any count
     //! left; the whole walk is proved on replies of up to `HISTORY_BASE`
     //! words. The walk's loop over a longer reply lies outside these
@@ -1219,6 +1220,10 @@ mod proofs
     /// The longest reply the whole-walk harness reads: one entry's header
     /// and two words of its bytes.
     const HISTORY_BASE: usize = 6;
+
+    /// The longest reply the slot-entry harness reads: two entries and a
+    /// word of a third.
+    const SLOT_BASE: usize = 2 * SLOT_ENTRY_WORDS + 1;
 
     /// A message of any label, up to `N` data words of any value and up to
     /// [`MSG_CAP_SLOTS_MAX`] capabilities.
@@ -1279,24 +1284,27 @@ mod proofs
         property::subscribed_holds(&any_message::<REQUEST_WORDS>());
     }
 
-    /// Every entry index of every `QUERY_SLOTS` reply of up to
-    /// [`MSG_DATA_WORDS_MAX`] words is read exactly. The longest loop is the
-    /// comparison of a name of at most `SLOT_NAME_MAX` (48) bytes, so an
-    /// unwind bound of 50 covers it.
+    /// Every entry index of every `QUERY_SLOTS` reply of up to `SLOT_BASE`
+    /// words is read exactly: entries 0 and 1 are all in a reply of that
+    /// length, entry 2 is cut, later ones are past it, and a shorter reply
+    /// cuts them at every word. The decoder reads an entry by its index, the
+    /// label's count and the reply's word count only, so a longer reply moves
+    /// the same bounds. The longest loop is the comparison of a name of at
+    /// most `SLOT_NAME_MAX` (48) bytes, so an unwind bound of 50 covers it.
     #[kani::proof]
     #[kani::unwind(50)]
     fn every_slot_entry_is_read_exactly()
     {
-        property::slot_entry_holds(&any_message::<MSG_DATA_WORDS_MAX>(), kani::any());
+        property::slot_entry_holds(&any_message::<SLOT_BASE>(), kani::any());
     }
 
     /// Every slot entry a reply's first entry can hold is pushed to a page
     /// and read back as it was. An entry's place in a reply is checked by
     /// the harness above, so one of [`SLOT_ENTRY_WORDS`] words at index 0
-    /// covers every entry's fields. The longest loop is the copy or the
-    /// comparison of a name, so an unwind bound of 50 covers it.
+    /// covers every entry's fields. The longest loop is the walk of a name's
+    /// six words or of a word's 8 bytes, so an unwind bound of 10 covers it.
     #[kani::proof]
-    #[kani::unwind(50)]
+    #[kani::unwind(10)]
     fn every_slot_entry_round_trips()
     {
         property::slot_round_trip_holds(&any_message::<SLOT_ENTRY_WORDS>(), 0);

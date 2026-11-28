@@ -382,25 +382,38 @@ mod proofs
     use crate::property;
 
     /// A name of any length is read exactly from any words of up to one
-    /// past [`NAME_WORDS`], and round-trips. The longest loop is the walk of
-    /// a name's [`NAME_MAX`] bytes, so an unwind bound of `NAME_MAX + 2`
-    /// covers it.
+    /// past [`NAME_WORDS`]. The longest loop is the walk of a name's words,
+    /// at most `NAME_WORDS + 1`, or of a word's 8 bytes, so an unwind bound
+    /// of `NAME_WORDS + 2` covers it.
     #[kani::proof]
-    #[kani::unwind(66)]
+    #[kani::unwind(10)]
     fn every_name_is_read_exactly()
     {
-        const _: () = assert!(NAME_MAX + 2 == 66);
+        const _: () = assert!(NAME_WORDS + 2 == 10);
         let words: [u64; NAME_WORDS + 1] = kani::any();
         let count: usize = kani::any();
         kani::assume(count <= words.len());
         property::name_holds(&words[..count], kani::any());
     }
 
-    /// Every name of up to one byte past [`NAME_MAX`] is packed exactly or
-    /// refused. The longest loop is the walk of the name's bytes, so an
-    /// unwind bound of `NAME_MAX + 2` covers it.
+    /// A name of any length read from any words of up to one past
+    /// [`NAME_WORDS`] packs to the words it was read from. Unwind bound as
+    /// for the read.
     #[kani::proof]
-    #[kani::unwind(66)]
+    #[kani::unwind(10)]
+    fn every_name_round_trips()
+    {
+        let words: [u64; NAME_WORDS + 1] = kani::any();
+        let count: usize = kani::any();
+        kani::assume(count <= words.len());
+        property::name_round_trip_holds(&words[..count], kani::any());
+    }
+
+    /// Every name of up to one byte past [`NAME_MAX`] is packed exactly or
+    /// refused. The longest loop is the walk of the name's words or of a
+    /// word's 8 bytes, so an unwind bound of `NAME_WORDS + 2` covers it.
+    #[kani::proof]
+    #[kani::unwind(10)]
     fn every_name_is_packed_exactly()
     {
         let name: [u8; NAME_MAX + 1] = kani::any();
@@ -411,9 +424,10 @@ mod proofs
 
     /// An entry of any index of any reply of up to the header and two entries
     /// is read exactly and round-trips. The longest loop is the walk of a
-    /// name's bytes, so an unwind bound of `NAME_MAX + 2` covers it.
+    /// name's words or of a word's 8 bytes, so an unwind bound of
+    /// `NAME_WORDS + 2` covers it.
     #[kani::proof]
-    #[kani::unwind(66)]
+    #[kani::unwind(10)]
     fn every_stop_source_is_read_exactly()
     {
         let words: [u64; STOP_SOURCES_HEADER_WORDS + 2 * STOP_SOURCE_WORDS] = kani::any();

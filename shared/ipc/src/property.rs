@@ -125,11 +125,13 @@ fn bytes_hold(input: &[u8], shape: u64)
     for at in (0..=input.len()).step_by(WORD)
     {
         checkpoint_holds(input, at);
-        thread_holds::<MAX_INPUT>(input, at);
+        thread_holds(input, at);
+        thread_round_trip_holds::<MAX_INPUT>(input, at);
     }
     for index in 0..=input.len() / ENTRY_BYTES
     {
-        entries_holds::<MAX_INPUT>(input, u64::from(byte(shape, 1)), index);
+        region_holds::<MAX_INPUT>(input, index);
+        run_holds::<MAX_INPUT>(input, u64::from(byte(shape, 1)), index);
     }
 }
 
@@ -169,6 +171,7 @@ fn messages_hold(words: &[u64], shape: u64)
     for len in 0..=NAME_MAX.saturating_add(1)
     {
         name_holds(data, len);
+        name_round_trip_holds(data, len);
     }
     for index in 0..=LIST_STOP_SOURCES_PAGE
     {
@@ -238,6 +241,17 @@ fn le(bytes: &[u8], at: usize, width: usize) -> Option<u64>
 fn le64(bytes: &[u8], at: usize) -> Option<u64>
 {
     le(bytes, at, WORD)
+}
+
+/// Whether `a` and `b` hold the same bytes, compared a word at a time, so a
+/// bounded proof unwinds a loop of a word's 8 bytes rather than one of the
+/// whole length.
+fn same_bytes(a: &[u8], b: &[u8]) -> bool
+{
+    a.len() == b.len()
+        && a.chunks(WORD)
+            .zip(b.chunks(WORD))
+            .all(|(x, y)| padded(x) == padded(y))
 }
 
 /// Whether `a` and `b` are the same bytes of one buffer: the same start and
@@ -886,9 +900,8 @@ pub(crate) fn slot_round_trip_holds(reply: &IpcMessage, index: usize)
         ),
         "a slot entry does not round-trip"
     );
-    assert_eq!(
-        again.name(),
-        entry.name(),
+    assert!(
+        same_bytes(again.name(), entry.name()),
         "a slot's name does not round-trip"
     );
 }
@@ -1203,61 +1216,68 @@ fn entry_words(entry: &[u8]) -> [u64; 4]
 }
 
 /// [`RegionEntry::decode`] reads region `index` as the four words of entry
-/// `index`, and [`Run::decode`] run `index` after `regions` regions as those of
-/// entry `regions + index`, each refusing an entry not all in `bytes`; each
-/// encoder writes what its decoder takes to the same bytes, into a buffer of
-/// `N` bytes, at least `bytes.len()`.
-pub(crate) fn entries_holds<const N: usize>(bytes: &[u8], regions: u64, index: usize)
+/// `index`, refusing an entry not all in `bytes`; [`RegionEntry::encode`]
+/// writes what it takes to the same bytes, into a buffer of `N` bytes, at
+/// least `bytes.len()`.
+pub(crate) fn region_holds<const N: usize>(bytes: &[u8], index: usize)
 {
     let mut out = [0u8; N];
     let out = out.get_mut(..bytes.len()).unwrap_or_default();
     let region = entry_in(bytes, Some(index));
-    match RegionEntry::decode(bytes, index)
+    let Some(got) = RegionEntry::decode(bytes, index)
+    else
     {
-        None => assert!(region.is_none(), "a region entry was refused"),
-        Some(got) =>
-        {
-            assert!(region.is_some(), "a region entry past the layout was taken");
-            let entry = region.unwrap_or_default();
-            assert_eq!(
-                [got.va, got.pages, got.flags, got.first_page],
-                entry_words(entry),
-                "a region entry was misread"
-            );
-            assert!(
-                got.encode(out, index).is_some(),
-                "a region entry did not fit its place"
-            );
-            assert_eq!(
-                entry_in(out, Some(index)),
-                region,
-                "a region entry does not round-trip"
-            );
-        }
-    }
+        assert!(region.is_none(), "a region entry was refused");
+        return;
+    };
+    assert!(region.is_some(), "a region entry past the layout was taken");
+    let entry = region.unwrap_or_default();
+    assert_eq!(
+        [got.va, got.pages, got.flags, got.first_page],
+        entry_words(entry),
+        "a region entry was misread"
+    );
+    assert!(
+        got.encode(out, index).is_some(),
+        "a region entry did not fit its place"
+    );
+    assert_eq!(
+        entry_in(out, Some(index)),
+        region,
+        "a region entry does not round-trip"
+    );
+}
+
+/// [`Run::decode`] reads run `index` after `regions` regions as the four
+/// words of entry `regions + index`, refusing an entry not all in `bytes`;
+/// [`Run::encode`] writes what it takes to the same bytes, into a buffer of
+/// `N` bytes, at least `bytes.len()`.
+pub(crate) fn run_holds<const N: usize>(bytes: &[u8], regions: u64, index: usize)
+{
+    let mut out = [0u8; N];
+    let out = out.get_mut(..bytes.len()).unwrap_or_default();
     let at = usize::try_from(regions)
         .ok()
         .and_then(|r| r.checked_add(index));
     let run = entry_in(bytes, at);
-    match Run::decode(bytes, regions, index)
+    let Some(got) = Run::decode(bytes, regions, index)
+    else
     {
-        None => assert!(run.is_none(), "a run entry was refused"),
-        Some(got) =>
-        {
-            assert!(run.is_some(), "a run entry past the layout was taken");
-            let entry = run.unwrap_or_default();
-            assert_eq!(
-                [got.va, got.pages, got.flags, got.object_page],
-                entry_words(entry),
-                "a run entry was misread"
-            );
-            assert!(
-                got.encode(out, regions, index).is_some(),
-                "a run entry did not fit its place"
-            );
-            assert_eq!(entry_in(out, at), run, "a run entry does not round-trip");
-        }
-    }
+        assert!(run.is_none(), "a run entry was refused");
+        return;
+    };
+    assert!(run.is_some(), "a run entry past the layout was taken");
+    let entry = run.unwrap_or_default();
+    assert_eq!(
+        [got.va, got.pages, got.flags, got.object_page],
+        entry_words(entry),
+        "a run entry was misread"
+    );
+    assert!(
+        got.encode(out, regions, index).is_some(),
+        "a run entry did not fit its place"
+    );
+    assert_eq!(entry_in(out, at), run, "a run entry does not round-trip");
 }
 
 /// [`ThreadRecord::decode`] reads the record at byte `at`: its four head
@@ -1265,10 +1285,8 @@ pub(crate) fn entries_holds<const N: usize>(bytes: &[u8], regions: u64, index: u
 /// state's byte lengths), the register file after the head, and the extended
 /// state after the register file padded to 8; it refuses a record not all in
 /// `bytes` with its padding, and returns the byte after the padded extended
-/// state. [`ThreadRecord::encode`] writes a record it takes to the same head
-/// and bytes, its padding zeroed, ending at the same byte, into a buffer of
-/// `N` bytes, at least `bytes.len()`.
-pub(crate) fn thread_holds<const N: usize>(bytes: &[u8], at: usize)
+/// state.
+pub(crate) fn thread_holds(bytes: &[u8], at: usize)
 {
     let got = ThreadRecord::decode(bytes, at);
     let w = |i: usize| {
@@ -1277,13 +1295,11 @@ pub(crate) fn thread_holds<const N: usize>(bytes: &[u8], at: usize)
             .and_then(|off| le64(bytes, off))
     };
     let place = || -> Option<[usize; 5]> {
-        let index_and_state = (w(0)?, w(1)?);
         let regs = usize::try_from(w(2)?).ok()?;
         let ext = usize::try_from(w(3)?).ok()?;
         let regs_at = at.checked_add(THREAD_HEAD_BYTES)?;
         let ext_at = regs_at.checked_add(regs.checked_next_multiple_of(WORD)?)?;
         let end = ext_at.checked_add(ext.checked_next_multiple_of(WORD)?)?;
-        let _ = index_and_state;
         (end <= bytes.len()).then_some([regs_at, regs, ext_at, ext, end])
     };
     let Some([regs_at, regs, ext_at, ext, end]) = place()
@@ -1304,16 +1320,43 @@ pub(crate) fn thread_holds<const N: usize>(bytes: &[u8], at: usize)
         (w(0), w(1)),
         "a thread record's head was misread"
     );
-    let regs_bytes = bytes.get(regs_at..).and_then(|r| r.get(..regs));
-    let ext_bytes = bytes.get(ext_at..).and_then(|r| r.get(..ext));
     assert!(
-        regs_bytes.is_some_and(|r| same(record.regs, r)),
+        bytes
+            .get(regs_at..)
+            .and_then(|r| r.get(..regs))
+            .is_some_and(|r| same(record.regs, r)),
         "a thread's register file was misread"
     );
     assert!(
-        ext_bytes.is_some_and(|r| same(record.ext, r)),
+        bytes
+            .get(ext_at..)
+            .and_then(|r| r.get(..ext))
+            .is_some_and(|r| same(record.ext, r)),
         "a thread's extended state was misread"
     );
+}
+
+/// A thread record [`ThreadRecord::decode`] takes at byte `at`, which
+/// [`thread_holds`] holds to its contract, [`ThreadRecord::encode`] writes
+/// to the same head and bytes, its padding zeroed, ending at the same byte,
+/// into a buffer of `N` bytes, at least `bytes.len()`.
+pub(crate) fn thread_round_trip_holds<const N: usize>(bytes: &[u8], at: usize)
+{
+    let Some((record, end)) = ThreadRecord::decode(bytes, at)
+    else
+    {
+        return;
+    };
+    let place = || -> Option<[usize; 2]> {
+        let regs_at = at.checked_add(THREAD_HEAD_BYTES)?;
+        let ext_at = regs_at.checked_add(record.regs.len().checked_next_multiple_of(WORD)?)?;
+        Some([regs_at, ext_at])
+    };
+    let Some([regs_at, ext_at]) = place()
+    else
+    {
+        return;
+    };
     let mut out = [0xA5u8; N];
     let out = out.get_mut(..bytes.len()).unwrap_or_default();
     assert_eq!(
@@ -1327,18 +1370,18 @@ pub(crate) fn thread_holds<const N: usize>(bytes: &[u8], at: usize)
         "a thread record's head does not round-trip"
     );
     assert_eq!(
-        out.get(regs_at..).and_then(|r| r.get(..regs)),
-        regs_bytes,
+        out.get(regs_at..).and_then(|r| r.get(..record.regs.len())),
+        Some(record.regs),
         "a register file does not round-trip"
     );
     assert_eq!(
-        out.get(ext_at..).and_then(|r| r.get(..ext)),
-        ext_bytes,
+        out.get(ext_at..).and_then(|r| r.get(..record.ext.len())),
+        Some(record.ext),
         "an extended state does not round-trip"
     );
     for (from, to) in [
-        (regs_at.saturating_add(regs), ext_at),
-        (ext_at.saturating_add(ext), end),
+        (regs_at.saturating_add(record.regs.len()), ext_at),
+        (ext_at.saturating_add(record.ext.len()), end),
     ]
     {
         assert!(
@@ -1353,8 +1396,7 @@ pub(crate) fn thread_holds<const N: usize>(bytes: &[u8], at: usize)
 
 /// [`unpack_name`] reads a `len`-byte name from `words`, byte `i` from byte
 /// `i % 8` of word `i / 8`, zero-padded to [`NAME_MAX`]; it refuses a length
-/// of 0 or past [`NAME_MAX`] and words too few for the length; [`pack_name`]
-/// packs the name it reads to words that read the same.
+/// of 0 or past [`NAME_MAX`] and words too few for the length.
 pub(crate) fn name_holds(words: &[u64], len: usize)
 {
     let got = unpack_name(words, len);
@@ -1366,29 +1408,48 @@ pub(crate) fn name_holds(words: &[u64], len: usize)
         return;
     };
     assert!(taken, "an ill-formed name was taken");
-    for (i, &b) in name.iter().enumerate()
+    for (w, chunk) in name.chunks(WORD).enumerate()
     {
-        let expected = if i < len
+        let word = words.get(w).copied().unwrap_or(0);
+        for (j, &b) in chunk.iter().enumerate()
         {
-            byte(words.get(i / WORD).copied().unwrap_or(0), i % WORD)
+            let i = w.saturating_mul(WORD).saturating_add(j);
+            let expected = if i < len { byte(word, j) } else { 0 };
+            assert_eq!(b, expected, "a name's bytes were misread");
         }
-        else
-        {
-            0
-        };
-        assert_eq!(b, expected, "a name's bytes were misread");
     }
+}
+
+/// A name [`unpack_name`] reads, which [`name_holds`] holds to its
+/// contract, [`pack_name`] packs to the words it was read from, the bytes
+/// past its length zero.
+pub(crate) fn name_round_trip_holds(words: &[u64], len: usize)
+{
+    let Some(name) = unpack_name(words, len)
+    else
+    {
+        return;
+    };
     let mut packed = [0u64; NAME_WORDS];
     assert_eq!(
         pack_name(name.get(..len).unwrap_or_default(), &mut packed),
         Some(len.div_ceil(WORD)),
         "a name packed to another length"
     );
-    assert_eq!(
-        unpack_name(&packed, len),
-        Some(name),
-        "a name does not round-trip"
-    );
+    for (w, &got) in packed.iter().enumerate()
+    {
+        // The bytes of word `w` the name holds; the rest pack as zero.
+        let held = len.saturating_sub(w.saturating_mul(WORD)).min(WORD);
+        let mask = u32::try_from(WORD.saturating_sub(held).saturating_mul(8))
+            .ok()
+            .and_then(|shift| u64::MAX.checked_shr(shift))
+            .unwrap_or(0);
+        assert_eq!(
+            got,
+            words.get(w).copied().unwrap_or(0) & mask,
+            "a name does not round-trip"
+        );
+    }
 }
 
 /// [`pack_name`] refuses a name past [`NAME_MAX`], leaving its words zero, and
@@ -1401,7 +1462,10 @@ pub(crate) fn pack_holds(name: &[u8])
     if name.len() > NAME_MAX
     {
         assert_eq!(got, None, "an over-long name was packed");
-        assert_eq!(packed, [0; NAME_WORDS], "a refused name left its words set");
+        assert!(
+            packed.iter().all(|&w| w == 0),
+            "a refused name left its words set"
+        );
         return;
     }
     assert_eq!(
@@ -1420,6 +1484,24 @@ pub(crate) fn pack_holds(name: &[u8])
                 "a name was mispacked"
             );
         }
+    }
+}
+
+/// Whether two read stop sources are the same: the class, the length and the
+/// name's bytes, compared a word at a time.
+fn same_entry(
+    a: Option<(u64, [u8; NAME_MAX], usize)>,
+    b: Option<(u64, [u8; NAME_MAX], usize)>,
+) -> bool
+{
+    match (a, b)
+    {
+        (None, None) => true,
+        (Some((class_a, name_a, len_a)), Some((class_b, name_b, len_b))) =>
+        {
+            class_a == class_b && len_a == len_b && same_bytes(&name_a, &name_b)
+        }
+        _ => false,
     }
 }
 
@@ -1444,7 +1526,7 @@ pub(crate) fn stop_source_holds(words: &[u64], index: usize)
             let name = unpack_name(e.get(2..)?, len)?;
             Some((*e.first()?, name, len))
         });
-    assert_eq!(got, expected, "a stop source was misread");
+    assert!(same_entry(got, expected), "a stop source was misread");
     if let Some((class, name, len)) = got
     {
         let mut out = [0u64; STOP_SOURCES_HEADER_WORDS + STOP_SOURCE_WORDS];
@@ -1456,9 +1538,8 @@ pub(crate) fn stop_source_holds(words: &[u64], index: usize)
         {
             *count = 1;
         }
-        assert_eq!(
-            unpack_stop_source(&out, 0),
-            got,
+        assert!(
+            same_entry(unpack_stop_source(&out, 0), got),
             "a stop source does not round-trip"
         );
     }

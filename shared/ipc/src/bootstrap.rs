@@ -359,51 +359,57 @@ pub unsafe fn request_round(creator_ep: u64, ipc_buf: *mut u64) -> Result<Bootst
     // SAFETY: caller guarantees `ipc_buf` is the registered IPC buffer.
     let reply = unsafe { crate::ipc_call(creator_ep, &request, ipc_buf) }
         .map_err(|_| bootstrap_errors::INVALID)?;
+    // A refused or malformed reply's caps reach no caller; release them
+    // rather than leak them.
+    round_of(&reply).inspect_err(|_| delete_slots(reply.caps()))
+}
 
+/// The round a creator's reply to [`REQUEST`] gives: on a [`MORE`] or
+/// [`DONE`] base, the delivered caps and the delivered data words, of which
+/// the first `min(declared, delivered)` are valid, and whether it is the
+/// last. The reply's other bases are the creator's error code, returned as
+/// it is.
+///
+/// # Errors
+/// The reply's base when it is neither `MORE` nor `DONE`, and
+/// [`bootstrap_errors::INVALID`] when its label disagrees with its payload:
+/// the delivered cap count differs from the count the label declares, or the
+/// label declares more data words than a message carries.
+pub(crate) fn round_of(reply: &IpcMessage) -> Result<BootstrapRound, u64>
+{
     let base = unpack_base(reply.label);
-    match base
+    if base != MORE && base != DONE
     {
-        MORE | DONE =>
-        {
-            let reply_caps = reply.caps();
-            let declared_cap_count = unpack_cap_count(reply.label);
-            let data_words = unpack_data_words(reply.label);
-            // The label is the creator's word; a mismatch with what the
-            // kernel delivered is refused in every build, and the caps the
-            // kernel did deliver are released rather than leaked.
-            if reply_caps.len() != declared_cap_count || data_words > MSG_DATA_WORDS_MAX
-            {
-                delete_slots(reply_caps);
-                return Err(bootstrap_errors::INVALID);
-            }
-            // `IpcMessage` holds at most `MSG_CAP_SLOTS_MAX` caps and
-            // `MSG_DATA_WORDS_MAX` words, so each copy covers its source.
-            let mut caps = [0u64; MSG_CAP_SLOTS_MAX];
-            for (dst, &src) in caps.iter_mut().zip(reply_caps)
-            {
-                *dst = src;
-            }
-            let mut data = [0u64; MSG_DATA_WORDS_MAX];
-            let words = reply.words();
-            for (dst, &src) in data.iter_mut().zip(words)
-            {
-                *dst = src;
-            }
-            Ok(BootstrapRound {
-                caps,
-                cap_count: reply_caps.len(),
-                data,
-                data_words: data_words.min(words.len()),
-                done: base == DONE,
-            })
-        }
-        err =>
-        {
-            // A refused reply's caps reach no caller; release them.
-            delete_slots(reply.caps());
-            Err(err)
-        }
+        return Err(base);
     }
+    let reply_caps = reply.caps();
+    let data_words = unpack_data_words(reply.label);
+    // The label is the creator's word; a mismatch with what the kernel
+    // delivered is refused in every build.
+    if reply_caps.len() != unpack_cap_count(reply.label) || data_words > MSG_DATA_WORDS_MAX
+    {
+        return Err(bootstrap_errors::INVALID);
+    }
+    // `IpcMessage` holds at most `MSG_CAP_SLOTS_MAX` caps and
+    // `MSG_DATA_WORDS_MAX` words, so each copy covers its source.
+    let mut caps = [0u64; MSG_CAP_SLOTS_MAX];
+    for (dst, &src) in caps.iter_mut().zip(reply_caps)
+    {
+        *dst = src;
+    }
+    let mut data = [0u64; MSG_DATA_WORDS_MAX];
+    let words = reply.words();
+    for (dst, &src) in data.iter_mut().zip(words)
+    {
+        *dst = src;
+    }
+    Ok(BootstrapRound {
+        caps,
+        cap_count: reply_caps.len(),
+        data,
+        data_words: data_words.min(words.len()),
+        done: base == DONE,
+    })
 }
 
 /// Drain a creator's slot rounds (see [`slot_rounds`]) into `N` positional
@@ -701,22 +707,80 @@ unsafe fn answer_request(
     data: &[u64],
 ) -> Result<(), u64>
 {
-    if request.badge != expected_badge
+    if let Some(code) = request_refusal(request, expected_badge)
     {
         // SAFETY: caller guarantees `ipc_buf` is the registered IPC buffer.
-        let _ = unsafe { reply_error(bootstrap_errors::NO_CHILD, ipc_buf) };
-        return Err(bootstrap_errors::NO_CHILD);
+        let _ = unsafe { reply_error(code, ipc_buf) };
+        return Err(code);
     }
-
-    if (request.label & 0xFFFF) != REQUEST
-    {
-        // SAFETY: same invariant.
-        let _ = unsafe { reply_error(bootstrap_errors::INVALID, ipc_buf) };
-        return Err(bootstrap_errors::INVALID);
-    }
-
     // SAFETY: same invariant.
     unsafe { reply_round(done, caps, data, ipc_buf) }.map_err(|_| bootstrap_errors::INVALID)
+}
+
+/// The refusal a creator answers a received bootstrap `request` with:
+/// [`bootstrap_errors::NO_CHILD`] when its badge is not `expected_badge`,
+/// [`bootstrap_errors::INVALID`] when the low 16 bits of its label are not
+/// [`REQUEST`], and `None` for the request it serves.
+pub(crate) fn request_refusal(request: &IpcMessage, expected_badge: u64) -> Option<u64>
+{
+    if request.badge != expected_badge
+    {
+        Some(bootstrap_errors::NO_CHILD)
+    }
+    else if request.label & 0xFFFF != REQUEST
+    {
+        Some(bootstrap_errors::INVALID)
+    }
+    else
+    {
+        None
+    }
+}
+
+#[cfg(kani)]
+mod proofs
+{
+    //! The contract of a creator's round reply, a child's request and a
+    //! round's positional slots (`crate::property`): every reply of any label
+    //! and up to 4 data words, every request of any label and badge against
+    //! any expected badge, and every window of up to `MSG_CAP_SLOTS_MAX` caps
+    //! under any presence word.
+
+    use crate::property;
+
+    /// Every round reply is read exactly. The longest loops are the builder's
+    /// walk of the capabilities and the copies and spread of at most
+    /// `MSG_CAP_SLOTS_MAX` caps and 4 words, which an unwind bound of
+    /// `MSG_CAP_SLOTS_MAX + 2` covers.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn every_round_is_read_exactly()
+    {
+        property::round_holds(&property::any_message::<4>());
+    }
+
+    /// Every request is judged exactly.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn every_request_is_judged_exactly()
+    {
+        let mut request = property::any_message::<0>();
+        request.badge = kani::any();
+        property::request_refusal_holds(&request, kani::any());
+    }
+
+    /// Every window spreads exactly, and a 6-slot accumulator takes it twice
+    /// exactly. The longest loop is the comparison of the 6 slots, which an
+    /// unwind bound of 7 covers.
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn every_window_spreads_exactly()
+    {
+        let caps: [u64; syscall_abi::MSG_CAP_SLOTS_MAX] = kani::any();
+        let count: usize = kani::any();
+        kani::assume(count <= syscall_abi::MSG_CAP_SLOTS_MAX);
+        property::spread_holds(&caps[..count], kani::any());
+    }
 }
 
 #[cfg(test)]

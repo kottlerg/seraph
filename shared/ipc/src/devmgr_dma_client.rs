@@ -56,6 +56,13 @@ pub unsafe fn dma_map(
         .build();
     // SAFETY: the caller guarantees `ipc_buf` is the registered IPC buffer.
     let reply = unsafe { ipc_call(dma_ep, &request, ipc_buf) }.map_err(DmaError::Call)?;
+    map_reply(&reply)
+}
+
+/// The device address a [`devmgr_dma_labels::DMA_MAP`] reply gives: its
+/// `data[0]` when the reply is `SUCCESS`, devmgr's refusal otherwise.
+pub(crate) fn map_reply(reply: &IpcMessage) -> Result<u64, DmaError>
+{
     if reply.label == devmgr_dma_errors::SUCCESS
     {
         Ok(reply.word(0))
@@ -92,6 +99,13 @@ pub unsafe fn dma_unmap(dma_ep: u64, device_addr: u64, ipc_buf: *mut u64) -> Res
         .build();
     // SAFETY: the caller guarantees `ipc_buf` is the registered IPC buffer.
     let reply = unsafe { ipc_call(dma_ep, &request, ipc_buf) }.map_err(DmaError::Call)?;
+    unmap_reply(&reply)
+}
+
+/// The outcome a [`devmgr_dma_labels::DMA_UNMAP`] reply gives: done when
+/// the reply is `SUCCESS`, devmgr's refusal otherwise.
+pub(crate) fn unmap_reply(reply: &IpcMessage) -> Result<(), DmaError>
+{
     if reply.label == devmgr_dma_errors::SUCCESS
     {
         Ok(())
@@ -136,6 +150,15 @@ pub unsafe fn dma_faults(dma_ep: u64, ipc_buf: *mut u64) -> Result<DmaFaults, Dm
         .build();
     // SAFETY: the caller guarantees `ipc_buf` is the registered IPC buffer.
     let reply = unsafe { ipc_call(dma_ep, &request, ipc_buf) }.map_err(DmaError::Call)?;
+    faults_reply(&reply)
+}
+
+/// The faults a [`devmgr_dma_labels::DMA_FAULTS`] reply gives when it is
+/// `SUCCESS`: confined when `data[0]` is
+/// [`devmgr_dma_labels::DMA_CONFINED`], the count in `data[1]` and the
+/// latest IOVA in `data[2]`; devmgr's refusal otherwise.
+pub(crate) fn faults_reply(reply: &IpcMessage) -> Result<DmaFaults, DmaError>
+{
     if reply.label == devmgr_dma_errors::SUCCESS
     {
         Ok(DmaFaults {
@@ -147,5 +170,24 @@ pub unsafe fn dma_faults(dma_ep: u64, ipc_buf: *mut u64) -> Result<DmaFaults, Dm
     else
     {
         Err(DmaError::Refused(reply.label))
+    }
+}
+
+#[cfg(kani)]
+mod proofs
+{
+    //! The contract of the replies of devmgr's DMA calls (`crate::property`)
+    //! on every reply of any label and up to 3 data words.
+
+    use crate::property;
+
+    /// Every DMA reply is read exactly. The longest loop is the builder's
+    /// walk of the capabilities, which an unwind bound of
+    /// `MSG_CAP_SLOTS_MAX + 2` covers.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn every_dma_reply_is_read_exactly()
+    {
+        property::dma_replies_hold(&property::any_message::<3>());
     }
 }

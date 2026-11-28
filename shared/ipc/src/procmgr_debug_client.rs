@@ -334,12 +334,21 @@ unsafe fn resident_step_within(
     // SAFETY: the caller guarantees `ipc_buf` is the registered IPC buffer.
     unsafe { ipc_call_within(authority, &request, ipc_buf, left) }
         .ok()
-        .filter(|reply| reply.label == procmgr_errors::SUCCESS)
-        .map(|reply| ResidentStep {
-            reached: reply.word(0),
-            pending: reply.word(1) == memmgr_labels::RESIDENT_PENDING,
-            walked: reply.word(2),
-        })
+        .and_then(|reply| resident_reply(&reply))
+}
+
+/// The step a `MAKE_RESIDENT` reply gives when it is `SUCCESS`: where
+/// memmgr stopped in `data[0]`, pending when `data[1]` is
+/// [`memmgr_labels::RESIDENT_PENDING`], and where its walk stopped in
+/// `data[2]`; `None` for a refusal. [`next`] judges the step against the
+/// range.
+pub(crate) fn resident_reply(reply: &IpcMessage) -> Option<ResidentStep>
+{
+    (reply.label == procmgr_errors::SUCCESS).then(|| ResidentStep {
+        reached: reply.word(0),
+        pending: reply.word(1) == memmgr_labels::RESIDENT_PENDING,
+        walked: reply.word(2),
+    })
 }
 
 /// Ask procmgr, through the debug-authority cap `authority`, to give each
@@ -404,8 +413,15 @@ unsafe fn make_private_step(
     // SAFETY: the caller guarantees `ipc_buf` is the registered IPC buffer.
     unsafe { ipc_call(authority, &request, ipc_buf) }
         .ok()
-        .filter(|reply| reply.label == procmgr_errors::SUCCESS)
-        .map(|reply| reply.word(0))
+        .and_then(|reply| private_reply(&reply))
+}
+
+/// Where memmgr stopped, as a `MAKE_PRIVATE` reply gives it in `data[0]`
+/// when it is `SUCCESS`; `None` for a refusal. [`private_range`] judges it
+/// against the range.
+pub(crate) fn private_reply(reply: &IpcMessage) -> Option<u64>
+{
+    (reply.label == procmgr_errors::SUCCESS).then(|| reply.word(0))
 }
 
 /// The loop of [`make_private`] over `[va, end)`: `step` makes one request
@@ -506,6 +522,31 @@ pub unsafe fn read_mem_resident_bounded(
         return Err(first);
     }
     syscall::thread_read_mem(thread, va, buf).map(|_| ())
+}
+
+#[cfg(kani)]
+mod proofs
+{
+    //! The contract of the `MAKE_RESIDENT` and `MAKE_PRIVATE` replies and of
+    //! a reader's next move (`crate::property`) on every reply of any label
+    //! and up to 3 data words, any range and any count of pauses.
+
+    use crate::property;
+
+    /// Every reply is read, and every step judged, exactly. The longest loop
+    /// is the builder's walk of the capabilities, which an unwind bound of
+    /// `MSG_CAP_SLOTS_MAX + 2` covers.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn every_debug_reply_is_read_exactly()
+    {
+        property::debug_replies_hold(
+            &property::any_message::<3>(),
+            kani::any(),
+            kani::any(),
+            kani::any(),
+        );
+    }
 }
 
 #[cfg(test)]

@@ -2813,12 +2813,13 @@ impl PciDeviceCaps
     /// driver maps nothing more and an IOMMU, where one confines the device,
     /// blocks it; then stop and reset the device ([`Self::stop_and_reset`]).
     /// Returns whether the device can no longer reach the driver's memory:
-    /// an IOMMU blocks it, or it is known to be quiet. Only then does it
-    /// delete the Memory caps it kept for the device's mappings
-    /// ([`dma::Withdrawal::release`]; `firmware::dma::settle_withdrawal`
-    /// decides). `false`, logged, means the device may still be accessing the
-    /// driver's memory and the mapped frames, and those caps stay for the
-    /// boot ([`dma::Withdrawal::quarantine`]). A device with no DMA grant is
+    /// an IOMMU blocks it, or it is known to be quiet. Only then does it let
+    /// go of the holds of the device's mappings and delete the Memory caps it
+    /// kept for them ([`dma::Withdrawal::release`];
+    /// `firmware::dma::settle_withdrawal` decides). `false`, logged, means
+    /// the device may still be accessing the driver's memory and the mapped
+    /// frames, and those holds and caps stay for the boot
+    /// ([`dma::Withdrawal::quarantine`]). A device with no DMA grant is
     /// stopped and reset all the same, and its result returned. Returns that
     /// first, then whether the device was confirmed quiet
     /// ([`Self::stop_and_reset`]).

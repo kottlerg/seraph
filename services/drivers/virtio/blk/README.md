@@ -299,7 +299,7 @@ so the client copies data out once before it parses or checks it.
 | 5 | `INVALID_MEMORY_CAP` | The cap is absent, not a Memory cap, empty, or missing the rights the access needs; or `data[1]` names no access |
 | 6 | `LABEL_VERSION_MISMATCH` | `data[0]` is not the driver's `BLK_LABELS_VERSION` |
 | 7 | `DEVICE_FAULT` | The driver has failed stop after a lost request, or devmgr refused the mapping for a reason other than its bounds |
-| 8 | `REGION_LIMIT` | The partition already holds `MAX_REGIONS_PER_PARTITION` (4) regions, the driver's `MAX_REGIONS` (32) slots are taken, devmgr refused the mapping at its `MAX_MAPPINGS_PER_DEVICE` or for want of device address space or memory (`OUT_OF_RESOURCES`), or the driver could not fund the region's capabilities |
+| 8 | `REGION_LIMIT` | The partition already holds `MAX_REGIONS_PER_PARTITION` (4) regions, the driver's `MAX_REGIONS` (32) slots are taken, devmgr refused the mapping at its `MAX_MAPPINGS_PER_DEVICE` or `MAX_MAPPING_BYTES` or for want of device address space or memory (`OUT_OF_RESOURCES`), or the driver could not fund the region's capabilities |
 
 A refused request deletes the Memory cap it carried.
 
@@ -441,18 +441,15 @@ for an earlier generation of the slot is dropped. An unregistered region's
 binding posts too, when the unregistration revokes the liveness cap: its slot
 is retiring until that post, which frees it, so each slot has at most one
 binding awaiting its post and the queue's `MAX_REGIONS` observer nodes
-cover every binding. Until the region is unregistered, its frames stay out of
-memmgr's pool through the driver's Memory cap and devmgr's
-([memory-pool.md](../../../memmgr/docs/memory-pool.md) § Reclamation), unless
-the client revokes the cap it registered, which takes both copies with it:
-before each region transfer the driver checks that its kept cap still
-answers `cap_info`, and unregisters a region whose cap does not, before it
-programs the device, so the device is never programmed at such frames. The
-check does not unmap them sooner: from the client's release of the frames
-until the region's next transfer or its unregistration, they stay mapped for
-the device while held by no reference, and memmgr may hand them out
+cover every binding. Until the region is unregistered, devmgr holds its
+frames out of memmgr's pool by a mapping of its own, which a revoke of the
+cap the client registered does not withdraw
 ([docs/device-management.md](../../../../docs/device-management.md#dma-safe-teardown)
-§ DMA-Safe Teardown).
+§ DMA-Safe Teardown). Such a revoke takes the driver's and devmgr's copies of
+the cap with it: before each region transfer the driver checks that its kept
+cap still answers `cap_info`, and unregisters a region whose cap does not,
+before it programs the device, so a revoked region ends at its next transfer
+and devmgr lets go of its frames then.
 Unregistration relies on the depth of 1 below: no request on the region is
 in flight while the service loop unregisters it. A deeper queue would count
 each region's requests and unmap once none is left.

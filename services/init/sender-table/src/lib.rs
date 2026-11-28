@@ -9,7 +9,8 @@
 //! `STREAM_BYTES` messages and keeps, per sender, the display name it
 //! registered (`STREAM_REGISTER_NAME`) and the bytes received since its last
 //! newline. This crate owns that bookkeeping: slot allocation and eviction,
-//! name registration with the collision-suffix policy, and the line buffer.
+//! name registration with each name's instance number
+//! (`logd_codec::instance`), and the line buffer.
 //! It performs no IPC and issues no syscalls, so it stays host-testable; init
 //! keeps the serial output, the history ring, and the handover drain. See
 //! [coding-standards.md](../../../../docs/coding-standards.md#d-testing-invariants).
@@ -21,16 +22,18 @@
 pub use logd_codec::{LINE_BUF_SIZE, MAX_NAME_LEN};
 
 use ipc::stream_labels::LEVEL_INFO;
+use logd_codec::instance::{NAME_COUNTERS, NameCount, NameCounters, stored_name};
 
 /// One sender's state: its badge (opaque identity; `0` marks a free slot),
-/// its registered display name, the bytes accumulated since its last
-/// newline, and the level of that line.
+/// its registered display name and the name's instance number, the bytes
+/// accumulated since its last newline, and the level of that line.
 #[derive(Clone, Copy)]
 pub struct SenderSlot
 {
     badge: u64,
     name: [u8; MAX_NAME_LEN],
     name_used: usize,
+    instance: u32,
     buf: [u8; LINE_BUF_SIZE],
     used: usize,
     level: u64,
@@ -44,6 +47,7 @@ impl SenderSlot
             badge: 0,
             name: [0u8; MAX_NAME_LEN],
             name_used: 0,
+            instance: 0,
             buf: [0u8; LINE_BUF_SIZE],
             used: 0,
             level: LEVEL_INFO,
@@ -57,12 +61,21 @@ impl SenderSlot
         self.badge
     }
 
-    /// The registered display name; empty when the sender has not registered
-    /// one (init-logd renders it as `[?]`).
+    /// The registered display name, in its stored form
+    /// (`logd_codec::instance::stored_name`); empty when the sender has not
+    /// registered one (init-logd renders it as `[?]`).
     #[must_use]
     pub fn name(&self) -> &[u8]
     {
         self.name.get(..self.name_used).unwrap_or_default()
+    }
+
+    /// The instance number of the name ([`SenderTable::register_name`]); 0
+    /// while the sender has registered none.
+    #[must_use]
+    pub fn instance(&self) -> u32
+    {
+        self.instance
     }
 
     /// The bytes buffered since the last newline.
@@ -119,6 +132,7 @@ impl SenderSlot
         self.used = 0;
         self.name = [0u8; MAX_NAME_LEN];
         self.name_used = 0;
+        self.instance = 0;
     }
 }
 
@@ -130,23 +144,42 @@ impl SenderSlot
 /// once, so an evicted named sender would log nameless (`[?]`) for the rest
 /// of init-logd's life, while an unnamed one already renders as `[?]`.
 /// Among candidates of the same kind, eviction is round-robin.
+///
+/// The table numbers each instance of a name over init-logd's life in its
+/// [`NameCounters`], which no eviction resets.
 pub struct SenderTable<const N: usize>
 {
     slots: [SenderSlot; N],
     next_evict: usize,
+    names: NameCounters<[NameCount; NAME_COUNTERS]>,
 }
 
 impl<const N: usize> SenderTable<N>
 {
     /// An empty table.
     #[must_use]
+    #[expect(
+        clippy::large_stack_frames,
+        reason = "the table by value, its name counts 14 KiB of it: init builds its one table in a \
+                  static at compile time (`SENDERS`), so no stack holds it, and only a host test's \
+                  2 MiB stack holds one"
+    )]
     pub const fn new() -> Self
     {
         const { assert!(N > 0, "a sender table needs at least one slot") };
         Self {
             slots: [SenderSlot::empty(); N],
             next_evict: 0,
+            names: NameCounters::new([NameCount::EMPTY; NAME_COUNTERS]),
         }
+    }
+
+    /// The instance counts of every name the table has numbered: what the
+    /// handover sends real-logd so its numbering continues init-logd's.
+    #[must_use]
+    pub fn names(&self) -> &NameCounters<[NameCount; NAME_COUNTERS]>
+    {
+        &self.names
     }
 
     /// Every slot, in index order; a free slot has badge `0`.
@@ -195,70 +228,33 @@ impl<const N: usize> SenderTable<N>
         victim
     }
 
-    /// Record `requested` (truncated to [`MAX_NAME_LEN`]) as the display name
-    /// of the sender `badge`, claiming a slot for it if it has none.
+    /// Record the stored form of `requested` (`logd_codec::instance::stored_name`)
+    /// as the display name of the sender `badge`, claiming a slot for it if it
+    /// has none, and number the instance: 1 for the name's first, then 2, 3,
+    /// …, over init-logd's life, whichever senders held it before.
     ///
     /// Re-registering the sender's current name, or an empty name, changes
-    /// nothing and returns `None`. Otherwise the sender's previous name is
-    /// released first, then the name is stored bare if no other sender holds
-    /// it, else as `name.2`, `name.3`, …, the first free suffix; a name too
-    /// long to hold its suffix within [`MAX_NAME_LEN`] gets truncated
-    /// suffixed forms, and when every one of those collides, the bare name is
-    /// stored, colliding. Returns the index of the slot whose name
-    /// changed; [`SenderSlot::name`] gives the stored form.
+    /// nothing and returns `None`. Otherwise returns the index of the slot
+    /// whose name changed; [`SenderSlot::name`] gives the stored form and
+    /// [`SenderSlot::instance`] its number.
     pub fn register_name(&mut self, badge: u64, requested: &[u8]) -> Option<usize>
     {
-        let requested = requested.get(..MAX_NAME_LEN).unwrap_or(requested);
-        if requested.is_empty()
+        let mut stored = [0u8; MAX_NAME_LEN];
+        let len = stored_name(requested, &mut stored);
+        let stored = stored.get(..len).unwrap_or_default();
+        if stored.is_empty()
         {
             return None;
         }
         let idx = self.find_or_alloc(badge);
         let slot = self.slots.get_mut(idx)?;
-        if slot.name() == requested
+        if slot.name() == stored
         {
             return None;
         }
-
-        // Release this sender's current name before resolving collisions, so
-        // a rename frees the previous name for the new applicant.
-        slot.name_used = 0;
-        slot.name = [0u8; MAX_NAME_LEN];
-
-        let mut stored = [0u8; MAX_NAME_LEN];
-        let stored_len = self.resolve_unique_name(requested, &mut stored);
-        let slot = self.slots.get_mut(idx)?;
-        slot.name_used = copy_prefix(&mut slot.name, stored.get(..stored_len).unwrap_or_default());
+        slot.name_used = copy_prefix(&mut slot.name, stored);
+        slot.instance = self.names.next(stored);
         Some(idx)
-    }
-
-    /// Write into `out` the bare `requested` name if no occupied slot holds
-    /// it, else the first `requested.<n>` (`n` from 2) no slot holds, else the
-    /// bare name; return its length. The `N` suffixes `2..=N + 1` leave one
-    /// free against the at most `N - 1` other names, unless truncation
-    /// collapses them into names already held.
-    fn resolve_unique_name(&self, requested: &[u8], out: &mut [u8; MAX_NAME_LEN]) -> usize
-    {
-        if !self.name_in_use(requested)
-        {
-            return copy_prefix(out, requested);
-        }
-        // `N` is an array length, so `N + 1` does not overflow.
-        for suffix in 2..=N.saturating_add(1)
-        {
-            let n = compose_suffixed(requested, suffix, out);
-            if !self.name_in_use(out.get(..n).unwrap_or_default())
-            {
-                return n;
-            }
-        }
-        copy_prefix(out, requested)
-    }
-
-    /// Whether an occupied slot stores `name` verbatim.
-    fn name_in_use(&self, name: &[u8]) -> bool
-    {
-        self.slots.iter().any(|s| s.badge != 0 && s.name() == name)
     }
 }
 
@@ -268,48 +264,6 @@ impl<const N: usize> Default for SenderTable<N>
     {
         Self::new()
     }
-}
-
-/// Write `name` followed by `.<n>` into `out` and return the byte count,
-/// truncating whatever does not fit in [`MAX_NAME_LEN`].
-fn compose_suffixed(name: &[u8], n: usize, out: &mut [u8; MAX_NAME_LEN]) -> usize
-{
-    // Every increment below follows a write at `idx`, so `idx` stays at most
-    // `MAX_NAME_LEN`.
-    let mut idx = copy_prefix(out, name);
-    if let Some(dot) = out.get_mut(idx)
-    {
-        *dot = b'.';
-        idx = idx.saturating_add(1);
-    }
-    // A `usize` has at most 20 decimal digits.
-    let mut digits = [0u8; 20];
-    let mut dlen = 0usize;
-    let mut value = n;
-    loop
-    {
-        if let Some(digit) = digits.get_mut(dlen)
-        {
-            *digit = b"0123456789".get(value % 10).copied().unwrap_or(b'0');
-        }
-        dlen = dlen.saturating_add(1);
-        value /= 10;
-        if value == 0
-        {
-            break;
-        }
-    }
-    for &digit in digits.get(..dlen).unwrap_or_default().iter().rev()
-    {
-        let Some(byte) = out.get_mut(idx)
-        else
-        {
-            break;
-        };
-        *byte = digit;
-        idx = idx.saturating_add(1);
-    }
-    idx
 }
 
 /// Copy as much of `src` as fits into the front of `out`; return the count.
@@ -385,25 +339,19 @@ mod tests
         assert_eq!(t.slots()[slot].line(), []);
     }
 
-    #[test]
-    fn suffixes_past_nine_keep_their_digit_order()
-    {
-        let mut t = SenderTable::<12>::new();
-        let mut last = 0;
-        for badge in 1..=11
-        {
-            last = t.register_name(badge, b"w").expect("stored");
-        }
-        assert_eq!(t.slots()[last].name(), b"w.11");
-        assert!(t.slots().iter().any(|s| s.name() == b"w.10"));
-    }
-
+    // Defect caught: a sender's repeated registration of its own name taken
+    // as a new instance, so its lines change label mid-run.
     #[test]
     fn reregistering_the_current_name_changes_nothing()
     {
         let mut t = SenderTable::<4>::new();
-        assert!(t.register_name(1, b"svc").is_some());
+        let i = t.register_name(1, b"svc").expect("stored");
         assert_eq!(t.register_name(1, b"svc"), None);
+        assert_eq!(t.slots()[i].instance(), 1);
+        assert_eq!(
+            t.register_name(2, b"svc").map(|j| t.slots()[j].instance()),
+            Some(2)
+        );
     }
 
     #[test]
@@ -414,40 +362,58 @@ mod tests
         assert!(t.slots().iter().all(|s| s.badge() == 0));
     }
 
+    // Defect caught: two instances of one name stored under one label, or a
+    // later instance taking the first's bare label.
     #[test]
-    fn a_name_another_sender_holds_gets_the_first_free_suffix()
+    fn each_instance_of_a_name_takes_the_next_number()
     {
         let mut t = SenderTable::<4>::new();
         let a = t.register_name(1, b"fatfs").expect("stored");
         let b = t.register_name(2, b"fatfs").expect("stored");
         let c = t.register_name(3, b"fatfs").expect("stored");
-        assert_eq!(t.slots()[a].name(), b"fatfs");
-        assert_eq!(t.slots()[b].name(), b"fatfs.2");
-        assert_eq!(t.slots()[c].name(), b"fatfs.3");
+        for (i, n) in [(a, 1), (b, 2), (c, 3)]
+        {
+            assert_eq!(t.slots()[i].name(), b"fatfs");
+            assert_eq!(t.slots()[i].instance(), n);
+        }
     }
 
+    // Defect caught: a restarted sender taking back the number of the
+    // instance it replaced (the `.N` suffix's lowest free), so its lines read
+    // as the earlier instance's.
     #[test]
-    fn a_rename_frees_the_previous_name()
+    fn a_number_is_never_given_again_after_its_sender_leaves_the_name()
     {
-        let mut t = SenderTable::<4>::new();
-        assert!(t.register_name(1, b"a").is_some());
-        let second = t.register_name(2, b"a").expect("stored");
-        assert_eq!(t.slots()[second].name(), b"a.2");
+        let mut t = SenderTable::<2>::new();
+        let first = t.register_name(1, b"a").expect("stored");
         assert!(t.register_name(1, b"b").is_some());
-        // Badge 2 asks for its bare name again; badge 1 released it.
-        assert_eq!(t.register_name(2, b"a"), Some(second));
-        assert_eq!(t.slots()[second].name(), b"a");
+        let second = t.register_name(2, b"a").expect("stored");
+        assert_eq!(t.slots()[second].instance(), 2);
+        // A new sender evicts badge 1's slot; the name's count survives it.
+        let third = t.register_name(3, b"a").expect("stored");
+        assert_eq!(third, first);
+        assert_eq!(t.slots()[third].instance(), 3);
+        assert_eq!(t.names().counted()[0].count(), 3);
     }
 
+    // Defect caught: a requested name stored in another form than logd's, so
+    // a sender's label changes at the handover: a `#` kept (a label then
+    // reads as another instance's), `kernel` (the kernel's own label) taken,
+    // or a long name not truncated.
     #[test]
-    fn a_colliding_full_length_name_is_stored_unsuffixed()
+    fn a_name_is_stored_in_the_receivers_one_form()
     {
         let mut t = SenderTable::<4>::new();
+        let hash = t.register_name(1, b"a#2").expect("stored");
+        assert_eq!(t.slots()[hash].name(), b"a_2");
+        let kernel = t.register_name(2, b"kernel").expect("stored");
+        assert_eq!(t.slots()[kernel].name(), b"kernel_");
         let long = [b'n'; MAX_NAME_LEN + 4];
-        let a = t.register_name(1, &long).expect("stored");
-        let b = t.register_name(2, &long).expect("stored");
+        let a = t.register_name(3, &long).expect("stored");
+        let b = t.register_name(4, &long).expect("stored");
         assert_eq!(t.slots()[a].name(), &long[..MAX_NAME_LEN]);
         assert_eq!(t.slots()[b].name(), &long[..MAX_NAME_LEN]);
+        assert_eq!((t.slots()[a].instance(), t.slots()[b].instance()), (1, 2));
     }
 
     #[test]

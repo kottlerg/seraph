@@ -16,7 +16,9 @@
 //! the child's grants stop at it with `LIMIT`, that the limit event arrives,
 //! that lowering the max below the usage reclaims nothing and refuses the next
 //! grant, and that the handle, and a sub-node's made through it, are refused
-//! once the child is gone.
+//! at the reply of the child's destroy. Last, it destroys children that have
+//! exited, each as procmgr's reaper may be reaping it, and checks that each
+//! child's handle is refused at the destroy's reply.
 
 use std::os::seraph::startup_info;
 use std::time::{Duration, Instant};
@@ -43,10 +45,22 @@ pub fn reentry_main(role: &str)
     {
         node_child_main();
     }
+    if role == EXIT_CHILD_ROLE
+    {
+        std::process::exit(0);
+    }
 }
 
 /// argv[1] of the child the phase controls through its node handle.
 const NODE_CHILD_ROLE: &str = "node-handle-child";
+/// argv[1] of a child that exits at once, which the phase destroys once
+/// procmgr reports it exited ([`reaped_children_destroyed`]).
+const EXIT_CHILD_ROLE: &str = "node-handle-exit";
+/// Children [`reaped_children_destroyed`] destroys after their exit. Each
+/// destroy reaches procmgr before, during or after its reaper's reap of the
+/// child, and only a destroy during it finds the reap's `PROCESS_DIED` to
+/// memmgr in flight; more rounds make that case likelier in one boot.
+const EXITED_ROUNDS: u32 = 32;
 /// The max of the phase's own sub-node, in pages.
 const SUB_NODE_MAX: u64 = 64;
 /// Pages the child's max allows above the child's usage before it starts:
@@ -57,12 +71,6 @@ const LIMIT_BIT: u64 = 1 << 5;
 /// How long the phase waits for a limit event, and the child for its max to
 /// be lowered. A test wait bound.
 const EVENT_WAIT: Duration = Duration::from_secs(60);
-/// How long the phase waits for a dead child's handle state to go. A test
-/// wait bound: a `DESTROY_PROCESS` of a child procmgr's reaper has already
-/// taken replies before that reap's `PROCESS_DIED` reaches memmgr, so the
-/// state can outlive the reply (#1795; once a destroy's reply follows the
-/// reclaim, the state is gone at the reply).
-const STATE_WAIT: Duration = Duration::from_secs(10);
 /// `max` word of a node with no max.
 const NO_MAX: u64 = u64::MAX;
 
@@ -100,6 +108,7 @@ fn node_handles_phase(_: &Caps)
     own_sub_node();
     child_node();
     shared_sub_node();
+    reaped_children_destroyed();
     std::os::seraph::log!("memmgr_node_handles phase passed");
 }
 
@@ -379,7 +388,7 @@ pub(super) fn release_refused(handle: u64, what: &str)
 fn child_node()
 {
     let what = "the node-handle child";
-    let (process, thread, node) = spawn_node_child(None, what);
+    let (process, thread, node) = spawn_node_child(NODE_CHILD_ROLE, None, what);
     expect(
         node,
         memmgr_labels::NODE_RELEASE,
@@ -413,8 +422,8 @@ fn shared_sub_node()
         "CREATE_SUB_NODE for the shared children",
     );
     let shared = handle_of(&reply, "CREATE_SUB_NODE for the shared children");
-    let a = spawn_node_child(Some(handle_copy(shared)), "shared child A");
-    let b = spawn_node_child(Some(handle_copy(shared)), "shared child B");
+    let a = spawn_node_child(NODE_CHILD_ROLE, Some(handle_copy(shared)), "shared child A");
+    let b = spawn_node_child(NODE_CHILD_ROLE, Some(handle_copy(shared)), "shared child B");
     let (own, _, subtree) = node_usage(shared, "NODE_QUERY_USAGE of the shared sub-node");
     let (_, _, sub_a) = node_usage(a.2, "NODE_QUERY_USAGE of shared child A");
     let (_, _, sub_b) = node_usage(b.2, "NODE_QUERY_USAGE of shared child B");
@@ -498,13 +507,13 @@ pub(super) fn handle_copy(handle: u64) -> u64
         .expect("copying a node handle")
 }
 
-/// Create a [`NODE_CHILD_ROLE`] child (`what`, for the messages) with
+/// Create a child of the argv role `role` (`what`, for the messages) with
 /// `CREATE_NODE_HANDLE`, charged to the node handle `charge` when given;
 /// its process handle, thread and node handle.
-fn spawn_node_child(charge: Option<u64>, what: &str) -> (u64, u64, u64)
+fn spawn_node_child(role: &str, charge: Option<u64>, what: &str) -> (u64, u64, u64)
 {
     let reply = budget::create_role(
-        NODE_CHILD_ROLE,
+        role,
         ipc::procmgr_labels::CREATE_NODE_HANDLE,
         None,
         charge,
@@ -645,26 +654,44 @@ fn lowered_reclaims_nothing(node: u64, sig: u64, own: u64, set: u64)
     );
 }
 
-/// The handle `handle` (`whose`, for the messages) is refused within
-/// [`STATE_WAIT`] of its owner's destroy; then delete it.
+/// The handle `handle` (`whose`, for the messages) is refused once its
+/// owner's destroy has replied: the reply follows memmgr's reclaim of the
+/// owner, whichever of the destroy and procmgr's reaper took it
+/// (services/procmgr/docs/ipc-interface.md § Label 8). Then delete it.
 fn gone_with_child(handle: u64, whose: &str)
 {
-    let query = IpcMessage::new(memmgr_labels::NODE_QUERY_USAGE);
-    let start = Instant::now();
-    loop
-    {
-        let reply = call(handle, &query, "NODE_QUERY_USAGE after the child's destroy");
-        if reply.label == memmgr_errors::INVALID_ARGUMENT
-        {
-            break;
-        }
-        assert!(
-            start.elapsed() < STATE_WAIT,
-            "the handle of {whose} still served {STATE_WAIT:?} after the child's destroy"
-        );
-        std::thread::yield_now();
-    }
+    let reply = call(
+        handle,
+        &IpcMessage::new(memmgr_labels::NODE_QUERY_USAGE),
+        "NODE_QUERY_USAGE after the child's destroy",
+    );
+    assert_eq!(
+        reply.label,
+        memmgr_errors::INVALID_ARGUMENT,
+        "the handle of {whose} still served after the child's destroy replied"
+    );
     let _ = syscall::cap_delete(handle);
+}
+
+/// [`EXITED_ROUNDS`] times: create an [`EXIT_CHILD_ROLE`] child with
+/// `CREATE_NODE_HANDLE`, start it, wait until procmgr answers that it exited,
+/// destroy it at once, and check that its node handle is refused at the
+/// destroy's reply. procmgr's reaper takes an exited child's entry when its
+/// death arrives, so the destroy can find that reap's tail still running and
+/// must wait for it before replying.
+fn reaped_children_destroyed()
+{
+    let what = "the exiting node-handle child";
+    for _ in 0..EXITED_ROUNDS
+    {
+        let (process, thread, node) = spawn_node_child(EXIT_CHILD_ROLE, None, what);
+        budget::start(process, what);
+        let reason = budget::finish(process, what);
+        let _ = syscall::cap_delete(thread);
+        let _ = syscall::cap_delete(process);
+        assert_eq!(reason, 0, "{what} exit reason {reason:#x}");
+        gone_with_child(node, "the exited child's node");
+    }
 }
 
 // ── The node-handle child ────────────────────────────────────────────────────

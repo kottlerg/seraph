@@ -339,10 +339,9 @@ fn recv_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
 /// Its node is a reserve node, so it may allocate.
 fn fixture_main() -> !
 {
-    // svctest's main registered svctest's own name before the role dispatch;
-    // the fixture's lines carry a name of their own, so the phases that count
+    // svctest's main registered the fixture's own name, its role, before the
+    // role dispatch (`crate::reentry::log_name`), so the phases that count
     // the live log slots named `svctest` find svctest's alone.
-    std::os::seraph::log::register_name(FIXTURE_ROLE.as_bytes());
     let info = std::os::seraph::startup_info();
     #[expect(
         clippy::cast_ptr_alignment,

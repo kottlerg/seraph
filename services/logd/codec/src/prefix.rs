@@ -4,7 +4,7 @@
 // services/logd/codec/src/prefix.rs
 
 //! The prefix both log receivers, init-logd and logd, write before each
-//! console line in the default fields: `[sec.usfrac] LEVEL  [name] `, the
+//! console line in the default fields: `[sec.usfrac] LEVEL  [label] `, the
 //! seconds right-aligned to [`SECONDS_WIDTH`] columns and the level's tag
 //! ([`crate::level::tag`]) padded to [`TAG_WIDTH`] columns
 //! ([sinks.md](../../docs/sinks.md) § The console format). The fields' own
@@ -12,6 +12,7 @@
 //! each field with.
 
 use crate::MAX_NAME_LEN;
+use crate::instance::{SUFFIX_MAX, write_label};
 use crate::level::{TAG_WIDTH, tag};
 use crate::reclaim::UNNAMED;
 
@@ -24,27 +25,29 @@ pub const SECONDS_WIDTH: usize = 5;
 /// digits of seconds, the point and six digits of microseconds.
 pub const STAMP_MAX: usize = 1 + 20 + 1 + 6 + 1;
 
-/// Bytes of the longest `[name]`: the brackets and a name of at most
-/// [`MAX_NAME_LEN`] bytes.
-pub const NAME_FIELD_MAX: usize = MAX_NAME_LEN + 2;
+/// Bytes of the longest `[label]`: the brackets and the label of a name of at
+/// most [`MAX_NAME_LEN`] bytes with its instance number
+/// ([`crate::instance::write_label`]).
+pub const NAME_FIELD_MAX: usize = MAX_NAME_LEN + SUFFIX_MAX + 2;
 
 /// Longest prefix [`write`] writes: the stamp and its space, the padded tag
-/// and its space, and the `[name]` and its space.
+/// and its space, and the `[label]` and its space.
 pub const PREFIX_MAX: usize = STAMP_MAX + 1 + TAG_WIDTH + 1 + NAME_FIELD_MAX + 1;
 
 /// Write the prefix of a line at `level` (an `ipc::stream_labels::LEVEL_*`
-/// code) from the sender `name`, stamped `us` microseconds since boot, a
-/// byte at a time through `out`: the stamp ([`write_stamp`]) and a space, the
-/// level's tag padded with spaces to [`TAG_WIDTH`] columns and a space, then
-/// the name ([`write_name`]) and a space.
-pub fn write(us: u64, level: u64, name: &[u8], mut out: impl FnMut(u8))
+/// code) from the instance `instance` of the sender name `name`, stamped `us`
+/// microseconds since boot, a byte at a time through `out`: the stamp
+/// ([`write_stamp`]) and a space, the level's tag padded with spaces to
+/// [`TAG_WIDTH`] columns and a space, then the label ([`write_name`]) and a
+/// space.
+pub fn write(us: u64, level: u64, name: &[u8], instance: u32, mut out: impl FnMut(u8))
 {
     write_stamp(us, &mut out);
     out(b' ');
     write_tag(level, &mut out);
     pad_tag(level, &mut out);
     out(b' ');
-    write_name(name, &mut out);
+    write_name(name, instance, &mut out);
     out(b' ');
 }
 
@@ -78,21 +81,18 @@ pub(crate) fn pad_tag(level: u64, out: &mut impl FnMut(u8))
     }
 }
 
-/// Write `[name]`, `[?]` for an empty `name`.
-pub(crate) fn write_name(name: &[u8], out: &mut impl FnMut(u8))
+/// Write the label of the instance `instance` of `name` in brackets
+/// (`[name]`, `[name#2]`; [`write_label`]), `[?]` for an empty `name`.
+pub(crate) fn write_name(name: &[u8], instance: u32, out: &mut impl FnMut(u8))
 {
     out(b'[');
-    let name = if name.is_empty()
+    if name.is_empty()
     {
-        UNNAMED.as_bytes()
+        write_label(UNNAMED.as_bytes(), 0, out);
     }
     else
     {
-        name
-    };
-    for &b in name
-    {
-        out(b);
+        write_label(name, instance, out);
     }
     out(b']');
 }
@@ -130,8 +130,13 @@ mod tests
 
     fn prefix(us: u64, level: u64, name: &[u8]) -> String
     {
+        labelled(us, level, name, 1)
+    }
+
+    fn labelled(us: u64, level: u64, name: &[u8], instance: u32) -> String
+    {
         let mut bytes = Vec::new();
-        write(us, level, name, |b| bytes.push(b));
+        write(us, level, name, instance, |b| bytes.push(b));
         String::from_utf8(bytes).unwrap()
     }
 
@@ -168,16 +173,26 @@ mod tests
         );
     }
 
-    // Defect caught: a nameless sender's line with an empty `[]`, or a long
-    // name or the widest stamp written past the bound the receivers size
-    // their line buffers by.
+    // Defect caught: a nameless sender's line with an empty `[]` or a number,
+    // a later instance's line without its number, or a long name with the
+    // widest number or the widest stamp written past the bound the receivers
+    // size their line buffers by.
     #[test]
-    fn a_nameless_sender_shows_as_unnamed_and_the_longest_prefix_fits_the_bound()
+    fn the_name_field_is_the_label_and_the_longest_prefix_fits_the_bound()
     {
         assert_eq!(prefix(1, LEVEL_INFO, b""), "[    0.000001] INFO   [?] ");
+        assert_eq!(
+            labelled(1, LEVEL_INFO, b"", 3),
+            "[    0.000001] INFO   [?] "
+        );
+        assert_eq!(
+            labelled(1, LEVEL_INFO, b"fatfs", 2),
+            "[    0.000001] INFO   [fatfs#2] "
+        );
         let name = [b'n'; MAX_NAME_LEN];
-        let longest = prefix(u64::MAX, LEVEL_NOTICE, &name);
+        let longest = labelled(u64::MAX, LEVEL_NOTICE, &name, u32::MAX);
         assert!(longest.len() <= PREFIX_MAX);
         assert!(longest.starts_with("[18446744073709.551615] NOTICE [nnn"));
+        assert!(longest.ends_with("n#4294967295] "));
     }
 }

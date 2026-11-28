@@ -26,7 +26,8 @@ init/
 ├── log-levels/                 # `init-log-levels` crate: the log-level configuration's
 │                               # parser (host-tested)
 ├── sender-table/               # `init-sender-table` crate: init-logd's per-sender
-│                               # slot table (host-tested)
+│                               # slot table, which numbers each instance of a
+│                               # display name (host-tested)
 └── src/
     ├── main.rs                 # _start, run() orchestration across the three stages
     ├── bootstrap.rs            # Raw memmgr / procmgr ELF-load + kernel-object setup

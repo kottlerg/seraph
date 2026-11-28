@@ -487,9 +487,10 @@ leave svctest's `CSpace`. A svcmgr that kept the caps exhausts its `CSpace` with
 failing receive ends it, and its death is a system death, so the boot ends without the pass
 marker.
 `caps[6]` is a `SEND|GRANT` on the master log endpoint badged `LOG_QUERY_AUTHORITY` ([logd IPC
-interface](../logd/docs/ipc-interface.md) § Queries); the `logd_death_forward` phase reads its dead
-child's retired slot and history through it, and requires `QUERY_DENIED` for a query on svctest's
-own log cap.
+interface](../logd/docs/ipc-interface.md) § Queries); the `logd_death_forward` phase reads the
+retired slots and history of its two dead children, which register one name, through it, requires
+their instance numbers to be 1 and 2, and requires `QUERY_DENIED` for a query on svctest's own log
+cap.
 The `logd_restart` phase kills logd through `caps[26]`: it finds logd by name
 (`LIST_PROCESSES`), attaches to it, requires the attach to report logd on the core path
 (`ATTACH_FLAG_NO_CORE`), stops its main thread, sets the thread's instruction pointer to

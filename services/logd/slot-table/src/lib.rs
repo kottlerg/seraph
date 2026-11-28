@@ -31,6 +31,7 @@ use ipc::log_query::{
 use ipc::log_record::{FieldSpan, RECORD_MAX_BYTES, Record, Span};
 use ipc::stream_labels::level_or_info;
 use logd_codec::history::ENTRY_MAX_BYTES;
+use logd_codec::instance::{NAME_COUNTERS, NameCount, NameCounters};
 use logd_codec::query::HistoryRow;
 use logd_codec::settings::{Pace, Relayed};
 pub use logd_codec::{LINE_BUF_SIZE, MAX_NAME_LEN};
@@ -253,19 +254,26 @@ impl HistoryEntry
 }
 
 /// Per-sender bucket. Stores the display name registered via
-/// `STREAM_REGISTER_NAME`, the in-progress line buffer and its level, and
-/// the sequence numbers of the sender's entries in the [`History`].
+/// `STREAM_REGISTER_NAME` and its instance number, the in-progress line
+/// buffer and its level, and the sequence numbers of the sender's entries in
+/// the [`History`].
 #[derive(Default)]
 pub struct Slot
 {
-    /// The display name; set only through [`Self::set_name`], which counts
-    /// it in [`Self::generation`].
+    /// The display name, in its stored form
+    /// (`logd_codec::instance::stored_name`); set only through
+    /// [`SlotTable::register_name`] and [`SlotTable::install_from_handover`],
+    /// which count it in [`Self::generation`].
     name: Vec<u8>,
+    /// The instance number of the name (`logd_codec::instance`); 0 while
+    /// the slot has no name.
+    instance: u32,
     /// The slot serial (`services/logd/docs/sinks.md` § The record): from 1,
     /// one per slot the table creates, never reused within the logd instance.
     serial: u64,
     /// The name generation: the names the slot registered, from 0; it stops at
-    /// `u32::MAX`, and the name with it ([`Self::set_name`]).
+    /// `u32::MAX`, and the name with it ([`Self::set_name`]). A
+    /// registration of the slot's current name is none.
     generation: u32,
     pub partial: Vec<u8>,
     /// Level of the in-progress line: that of the `STREAM_BYTES` message
@@ -287,6 +295,13 @@ impl Slot
         &self.name
     }
 
+    /// The instance number of the name; 0 for a slot that registered none.
+    #[must_use]
+    pub const fn instance(&self) -> u32
+    {
+        self.instance
+    }
+
     /// The slot serial.
     #[must_use]
     pub const fn serial(&self) -> u64
@@ -301,11 +316,41 @@ impl Slot
         self.generation
     }
 
-    /// Register `name`, truncated to `MAX_NAME_LEN` bytes, as the slot's
-    /// name, and count it in its generation. A slot whose generation is at
-    /// `u32::MAX` keeps its name and generation, so the count never wraps
-    /// and a reader never takes a newer name for an older one.
-    pub fn set_name(&mut self, name: &[u8])
+    /// Make `name`, truncated to `MAX_NAME_LEN` bytes, the slot's name with
+    /// the instance number `instance` takes, and count it in its generation.
+    /// Nothing changes for the slot's current name, or for a slot whose
+    /// generation is at `u32::MAX` ([`Self::relabel`]); `instance` is called
+    /// only when the name is set.
+    fn set_name(&mut self, name: &[u8], instance: impl FnOnce(&[u8]) -> u32)
+    {
+        let name = name.get(..MAX_NAME_LEN).unwrap_or(name);
+        if self.name == name || self.generation == u32::MAX
+        {
+            return;
+        }
+        self.relabel(name, instance(name));
+    }
+
+    /// Make `name`, truncated to `MAX_NAME_LEN` bytes, with the instance
+    /// number `instance` another receiver gave it (the handover), the slot's
+    /// label, unless it is already: a slot that init-logd renamed and named
+    /// back before it sent the slot again holds the name under an older
+    /// number.
+    fn install_label(&mut self, name: &[u8], instance: u32)
+    {
+        let name = name.get(..MAX_NAME_LEN).unwrap_or(name);
+        if self.name == name && self.instance == instance
+        {
+            return;
+        }
+        self.relabel(name, instance);
+    }
+
+    /// Set the slot's name and instance number and count the change in its
+    /// generation, unless the generation is at `u32::MAX`: such a slot keeps
+    /// its name, number and generation, so the count never wraps and a reader
+    /// never takes a newer name for an older one.
+    fn relabel(&mut self, name: &[u8], instance: u32)
     {
         let Some(generation) = self.generation.checked_add(1)
         else
@@ -314,8 +359,8 @@ impl Slot
         };
         self.generation = generation;
         self.name.clear();
-        self.name
-            .extend_from_slice(name.get(..MAX_NAME_LEN).unwrap_or(name));
+        self.name.extend_from_slice(name);
+        self.instance = instance;
     }
 
     /// Note that the next byte, a line byte or the newline that ends the
@@ -882,8 +927,34 @@ struct Retired
     slot: Slot,
 }
 
+/// A new slot, with the serial after the last of `serials`, which it counts.
+fn new_slot(serials: &mut u64) -> Slot
+{
+    // One per slot created: a `u64` counting them does not wrap.
+    *serials = serials.saturating_add(1);
+    Slot {
+        serial: *serials,
+        ..Slot::default()
+    }
+}
+
+/// The instance counts of the names a [`SlotTable`] numbered, for
+/// [`NAME_COUNTERS`] names, on the heap.
+struct Names(NameCounters<Box<[NameCount]>>);
+
+impl Default for Names
+{
+    fn default() -> Self
+    {
+        Self(NameCounters::new(
+            vec![NameCount::EMPTY; NAME_COUNTERS].into_boxed_slice(),
+        ))
+    }
+}
+
 /// Badge-keyed slot map, with the history of its slots, the retired slots
-/// eviction leaves and the badges it recently evicted.
+/// eviction leaves, the badges it recently evicted, and the instance counts of
+/// the names its slots registered.
 /// `Default::default()` is the empty state at boot; the ingested handover
 /// state from init-logd is merged in via [`Self::install_from_handover`].
 #[derive(Default)]
@@ -904,6 +975,9 @@ pub struct SlotTable
     history: History,
     /// The serial of the last slot the table created; 0 before the first.
     serials: u64,
+    /// The instance count of each name a slot registered, over the logd
+    /// instance's life, init-logd's counts raising them at the handover.
+    names: Names,
 }
 
 impl SlotTable
@@ -922,15 +996,17 @@ impl SlotTable
     fn slot_with_history(&mut self, badge: u64) -> (&mut Slot, &mut History)
     {
         let serials = &mut self.serials;
-        let slot = self.slots.entry(badge).or_insert_with(|| {
-            // One per slot created: a `u64` counting them does not wrap.
-            *serials = serials.saturating_add(1);
-            Slot {
-                serial: *serials,
-                ..Slot::default()
-            }
-        });
+        let slot = self.slots.entry(badge).or_insert_with(|| new_slot(serials));
         (slot, &mut self.history)
+    }
+
+    /// The slot for `badge`, created when absent, and the table's instance
+    /// counts.
+    fn slot_with_names(&mut self, badge: u64) -> (&mut Slot, &mut NameCounters<Box<[NameCount]>>)
+    {
+        let serials = &mut self.serials;
+        let slot = self.slots.entry(badge).or_insert_with(|| new_slot(serials));
+        (slot, &mut self.names.0)
     }
 
     /// The live slot of the sender `badge`, created when absent, and the
@@ -987,22 +1063,38 @@ impl SlotTable
         &mut self.history
     }
 
-    /// The name an entry of `badge` is rendered under now: its live slot's,
-    /// or else that of its newest retired slot; empty for a badge with
-    /// neither. A live and a retired slot of one badge render under the live
-    /// slot's name.
+    /// The name an entry of `badge` is rendered under now, with its instance
+    /// number: its live slot's, or else that of its newest retired slot;
+    /// empty and 0 for a badge with neither. A live and a retired slot of one
+    /// badge render under the live slot's name.
     #[must_use]
-    pub fn name_of(&self, badge: u64) -> &[u8]
+    pub fn name_of(&self, badge: u64) -> (&[u8], u32)
     {
         if let Some(slot) = self.slots.get(&badge)
         {
-            return &slot.name;
+            return (&slot.name, slot.instance);
         }
         self.retired
             .iter()
             .rev()
             .find(|r| r.badge == badge)
-            .map_or(&[], |r| r.slot.name.as_slice())
+            .map_or((&[], 0), |r| (r.slot.name.as_slice(), r.slot.instance))
+    }
+
+    /// Register `name`, a stored name (`logd_codec::instance::stored_name`),
+    /// as the display name of the sender `badge`, creating its slot when
+    /// absent, and number the instance: 1 for the name's first, then 2, 3,
+    /// …, over the logd instance's life, continuing init-logd's count. The
+    /// slot's current name changes nothing; an evicted sender's name is
+    /// dropped ([`Self::sender_slot`]).
+    pub fn register_name(&mut self, badge: u64, name: &[u8])
+    {
+        if !self.slots.contains_key(&badge) && self.evicted.contains(&badge)
+        {
+            return;
+        }
+        let (slot, names) = self.slot_with_names(badge);
+        slot.set_name(name, |name| names.next(name));
     }
 
     /// The entries of `badge`'s live slot a `hold` sink among those
@@ -1026,9 +1118,10 @@ impl SlotTable
 
     /// Retain every entry of `earlier`, a table no sink has read yet, after
     /// this table's entries, in their order, each in the slot of its badge,
-    /// which takes `earlier`'s name when it has none: logd's own lines from
-    /// before the handover, retained after the entries the handover
-    /// installed, which are older.
+    /// which registers `earlier`'s name when it has none, numbered in this
+    /// table ([`Self::register_name`]): logd's own lines from before the
+    /// handover, retained after the entries the handover installed, which
+    /// are older.
     pub fn absorb(&mut self, earlier: Self)
     {
         let Self {
@@ -1036,12 +1129,16 @@ impl SlotTable
         } = earlier;
         for (_, entry) in core::mem::take(&mut history.entries)
         {
-            let (slot, history) = self.slot_with_history(entry.badge);
-            if slot.name.is_empty()
-                && let Some(named) = slots.get(&entry.badge)
+            if let Some(named) = slots.get(&entry.badge)
+                && self
+                    .slots
+                    .get(&entry.badge)
+                    .is_none_or(|slot| slot.name.is_empty())
             {
-                slot.set_name(&named.name);
+                let (slot, names) = self.slot_with_names(entry.badge);
+                slot.set_name(&named.name, |name| names.next(name));
             }
+            let (slot, history) = self.slot_with_history(entry.badge);
             history.push(slot, entry);
         }
     }
@@ -1088,6 +1185,7 @@ impl SlotTable
             exit_reason: 0,
             serial: slot.serial,
             generation: slot.generation,
+            instance: slot.instance,
             name: &slot.name,
         });
         let retired = self.retired.iter().map(|r| {
@@ -1102,6 +1200,7 @@ impl SlotTable
                 exit_reason,
                 serial: r.slot.serial,
                 generation: r.slot.generation,
+                instance: r.slot.instance,
                 name: &r.slot.name,
             }
         });
@@ -1128,13 +1227,30 @@ impl SlotTable
         self.history.entries.range(from..).map(history_row)
     }
 
-    /// Install one slot's (badge, name) pair from the init-logd
-    /// handover replies. History lines arrive separately as
+    /// Install one slot's badge, name and the name's instance number from the
+    /// init-logd handover replies, and raise the name's count to the number,
+    /// so this table never gives it again. A slot that holds the name under
+    /// the same number is left as it is. History lines arrive separately as
     /// [`Self::install_history_line`].
-    pub fn install_from_handover(&mut self, badge: u64, name: &[u8])
+    pub fn install_from_handover(&mut self, badge: u64, name: &[u8], instance: u32)
     {
-        let (slot, _) = self.slot_with_history(badge);
-        slot.set_name(name);
+        let (slot, names) = self.slot_with_names(badge);
+        names.observe(name.get(..MAX_NAME_LEN).unwrap_or(name), instance);
+        slot.install_label(name, instance);
+    }
+
+    /// Raise the count of the stored name `name` to at least `count`, a
+    /// number init-logd gave an instance of it (the handover's `COUNT`).
+    pub fn observe_count(&mut self, name: &[u8], count: u32)
+    {
+        self.names.0.observe(name, count);
+    }
+
+    /// Raise the table's overflow counter to at least `last`, init-logd's
+    /// (the handover's `OVERFLOW`).
+    pub fn observe_overflow(&mut self, last: u32)
+    {
+        self.names.0.observe_overflow(last);
     }
 
     /// Append one history line from the init-logd handover as a `relayed`
@@ -1371,10 +1487,10 @@ mod tests
         const RING: u32 = 2;
         let mut table = SlotTable::default();
         let children: Vec<u64> = (0..6).map(|n| LOG_BADGE_FIRST_CHILD + n).collect();
-        table.install_from_handover(LOG_BADGE_PROCMGR, b"procmgr");
+        table.register_name(LOG_BADGE_PROCMGR, b"procmgr");
         for &badge in &children
         {
-            table.install_from_handover(badge, b"child");
+            table.register_name(badge, b"child");
         }
         // procmgr's live processes. Five children die before logd drains,
         // more than the ring holds; procmgr takes each out of its table
@@ -1802,7 +1918,7 @@ mod tests
     fn earlier_lines_are_retained_after_the_handover_entries_under_their_name()
     {
         let mut early = SlotTable::default();
-        early.install_from_handover(4, b"logd");
+        early.register_name(4, b"logd");
         let (slot, history) = early.sender_slot(4).unwrap();
         history.push_text(slot, 4, 5, INFO, b"started");
         let mut table = SlotTable::default();
@@ -1815,7 +1931,7 @@ mod tests
             .map(|(&s, e)| (s, e.badge, e.origin))
             .collect();
         assert_eq!(order, [(0, 20, Origin::Relayed), (1, 4, Origin::Live)]);
-        assert_eq!(table.name_of(4), b"logd");
+        assert_eq!(table.name_of(4), (&b"logd"[..], 1));
         assert_eq!(table.history.bytes(), recount(&table));
     }
 
@@ -1845,7 +1961,7 @@ mod tests
     {
         let mut table = SlotTable::default();
         table.install_history_line(5, 0, INFO, b"unnamed");
-        table.install_from_handover(5, b"five");
+        table.install_from_handover(5, b"five", 1);
         table.install_history_line(5, 1, INFO, b"named");
         table.install_history_line(6, 2, INFO, b"six");
         table.retire(5, Eviction::Resync);
@@ -1874,19 +1990,116 @@ mod tests
     }
 
     // Defect caught: a name generation that wraps, so a reader keeping a
-    // slot's name takes an older name for a newer one.
+    // slot's name takes an older name for a newer one, or a name the slot
+    // cannot take drawing a number nobody shows.
     #[test]
     fn a_name_generation_at_its_limit_keeps_the_last_name()
     {
         let mut table = SlotTable::default();
-        table.install_from_handover(1, b"first");
+        table.register_name(1, b"first");
         let slot = table.slots.get_mut(&1).unwrap();
         assert_eq!(slot.generation(), 1);
         slot.generation = u32::MAX - 1;
-        slot.set_name(b"last");
+        table.register_name(1, b"last");
+        table.register_name(1, b"ignored");
+        let slot = &table.slots[&1];
         assert_eq!((slot.name(), slot.generation()), (&b"last"[..], u32::MAX));
-        slot.set_name(b"ignored");
-        assert_eq!((slot.name(), slot.generation()), (&b"last"[..], u32::MAX));
+        table.register_name(2, b"ignored");
+        assert_eq!(table.name_of(2), (&b"ignored"[..], 1));
+    }
+
+    /// Each live and retired slot's badge, name and instance number, sorted.
+    fn labels(table: &SlotTable) -> Vec<(u64, Vec<u8>, u32)>
+    {
+        let mut v: Vec<_> = table
+            .slot_rows()
+            .map(|r| (r.badge, r.name.to_vec(), r.instance))
+            .collect();
+        v.sort_unstable();
+        v
+    }
+
+    // Defect caught: a later instance of a name given the first's number, a
+    // restarted sender (a new badge) taking back its predecessor's number, or
+    // a sender's repeated registration of its own name counted as a new
+    // instance or a new name generation.
+    #[test]
+    fn each_instance_of_a_name_takes_the_next_number_and_keeps_it()
+    {
+        let mut table = SlotTable::default();
+        table.register_name(1, b"fatfs");
+        table.register_name(2, b"fatfs");
+        table.register_name(2, b"fatfs");
+        assert_eq!(table.slots[&2].generation(), 1);
+        table.retire(1, Eviction::Death { exit_reason: 0 });
+        table.register_name(3, b"fatfs");
+        // A rename away and back is a new instance.
+        table.register_name(2, b"other");
+        table.register_name(2, b"fatfs");
+        assert_eq!(
+            labels(&table),
+            [
+                (1, b"fatfs".to_vec(), 1),
+                (2, b"fatfs".to_vec(), 4),
+                (3, b"fatfs".to_vec(), 3)
+            ]
+        );
+        // The retired slot's entries render under its own number.
+        assert_eq!(table.name_of(1), (&b"fatfs"[..], 1));
+        // An evicted sender's late registration names no slot.
+        table.register_name(1, b"late");
+        assert_eq!(table.name_of(1), (&b"fatfs"[..], 1));
+    }
+
+    // Defect caught: logd's numbering restarting at the handover, so a name's
+    // next instance repeats a number init-logd gave (a slot's, or that of a
+    // sender init-logd evicted, which only its counts carry), or a handed-over
+    // slot renumbered.
+    #[test]
+    fn the_handover_numbers_and_counts_continue_in_logds_numbering()
+    {
+        let mut table = SlotTable::default();
+        table.install_from_handover(1, b"fatfs", 2);
+        table.observe_count(b"vfsd", 3);
+        table.observe_count(b"fatfs", 1);
+        table.observe_overflow(7);
+        table.register_name(2, b"fatfs");
+        table.register_name(3, b"vfsd");
+        assert_eq!(table.name_of(1), (&b"fatfs"[..], 2));
+        assert_eq!(table.name_of(2), (&b"fatfs"[..], 3));
+        assert_eq!(table.name_of(3), (&b"vfsd"[..], 4));
+        // A resent slot with the label it holds is left as it is.
+        table.install_from_handover(1, b"fatfs", 2);
+        assert_eq!(table.slots[&1].generation(), 1);
+        // One resent with its name under a later number (init-logd renamed it
+        // and named it back between the two sends) takes that number.
+        table.install_from_handover(1, b"fatfs", 5);
+        assert_eq!(table.name_of(1), (&b"fatfs"[..], 5));
+        assert_eq!(table.slots[&1].generation(), 2);
+        // The overflow counter goes on from init-logd's.
+        let mut full = SlotTable::default();
+        for n in 0..NAME_COUNTERS
+        {
+            full.register_name(n as u64 + 1, format!("n{n}").as_bytes());
+        }
+        full.observe_overflow(7);
+        full.register_name(9999, b"new");
+        assert_eq!(full.name_of(9999), (&b"new"[..], 8));
+    }
+
+    // Defect caught: logd's own slot, named before the handover, keeping a
+    // number a handed-over sender of the same name holds.
+    #[test]
+    fn an_absorbed_slot_is_numbered_in_the_table_that_absorbs_it()
+    {
+        let mut early = SlotTable::default();
+        early.register_name(4, b"logd");
+        let (slot, history) = early.sender_slot(4).unwrap();
+        history.push_text(slot, 4, 5, INFO, b"started");
+        let mut table = SlotTable::default();
+        table.install_from_handover(20, b"logd", 1);
+        table.absorb(early);
+        assert_eq!(table.name_of(4), (&b"logd"[..], 2));
     }
 
     #[test]

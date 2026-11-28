@@ -244,9 +244,37 @@ const DISK_BIND_MARKER: &str = "[devmgr] virtio-blk: binds PCI";
 /// directory. Kept in sync with `services/devmgr/src/bind.rs`.
 const DISK_DIRECTORY_MARKER: &str = "virtio-blk: boot tier not granted from the drivers directory";
 
-/// The virtio-blk driver's line once it serves its disk. Kept in sync with
+/// The virtio-blk driver's label and its line once it serves its disk, which
+/// [`disk_ready`] matches under the label of any instance of the driver's
+/// name (`[virtio-blk]`, `[virtio-blk#2]`): the hot-added disk's driver is a
+/// later instance than the boot disk's (`services/logd/docs/sinks.md`
+/// § Display names). Kept in sync with
 /// `services/drivers/virtio/blk/src/main.rs`.
-const DISK_READY_MARKER: &str = "[virtio-blk] ready, entering service loop";
+const DISK_READY_LABEL: &str = "[virtio-blk";
+const DISK_READY_TEXT: &str = "] ready, entering service loop";
+
+/// Whether `line` is a virtio-blk driver's ready line, under the label of
+/// any instance of its name.
+fn disk_ready(line: &str) -> bool
+{
+    line.match_indices(DISK_READY_LABEL).any(|(at, _)| {
+        let rest = line
+            .get(at..)
+            .and_then(|from| from.strip_prefix(DISK_READY_LABEL))
+            .unwrap_or_default();
+        let rest = match rest.strip_prefix('#')
+        {
+            // A number of at least one digit.
+            Some(n) if n.starts_with(|c: char| c.is_ascii_digit()) =>
+            {
+                n.trim_start_matches(|c: char| c.is_ascii_digit())
+            }
+            Some(_) => return false,
+            None => rest,
+        };
+        rest.starts_with(DISK_READY_TEXT)
+    })
+}
 
 /// devmgr's line when it gives virtio-blk a wired line: after the hot-add
 /// of the disk, which has no MSI-X vectors ([`add_disk`]), the line its
@@ -612,25 +640,25 @@ fn add_disk(socket: &Path, disk: &Path) -> Result<()>
 /// virtio-blk to it ([`DISK_BIND_MARKER`]), from the drivers directory, at the
 /// auxiliary tier ([`DISK_DIRECTORY_MARKER`]), and on the wired line of its
 /// `INTx` pin ([`DISK_WIRED_MARKER`]), and the driver serves the disk
-/// ([`DISK_READY_MARKER`]). They are read from the lines after the hot-add,
-/// which the boot disk's bind precedes.
+/// ([`disk_ready`]). They are read from the lines after the hot-add, which
+/// the boot disk's bind precedes.
 fn disk_bound(lines: &Lines) -> Result<()>
 {
-    let markers = [
-        DISK_BIND_MARKER,
-        DISK_DIRECTORY_MARKER,
-        DISK_WIRED_MARKER,
-        DISK_READY_MARKER,
+    let markers: [&dyn Fn(&str) -> bool; 4] = [
+        &|l| l.contains(DISK_BIND_MARKER),
+        &|l| l.contains(DISK_DIRECTORY_MARKER),
+        &|l| l.contains(DISK_WIRED_MARKER),
+        &disk_ready,
     ];
     let mut seen = [false; 4];
     while !seen.iter().all(|&s| s)
     {
         let line = lines.until(VERDICT_TIMEOUT, "the hot-added disk's bind", |l| {
-            markers.iter().any(|m| l.contains(m))
+            markers.iter().any(|m| m(l))
         })?;
         for (s, m) in seen.iter_mut().zip(markers)
         {
-            *s |= line.contains(m);
+            *s |= m(&line);
         }
     }
     Ok(())
@@ -952,6 +980,29 @@ mod tests
     use super::*;
 
     const PORT: &str = "PCI 0000:01:00.0";
+
+    // Defect caught: the hot-added disk's driver, a later instance of
+    // `virtio-blk` than the boot disk's, read as never ready because its line
+    // carries a numbered label, so the case times out.
+    #[test]
+    fn the_ready_line_of_any_instance_of_the_disk_driver_is_read()
+    {
+        let ready = "] ready, entering service loop";
+        assert!(disk_ready(&format!("[    1.0] INFO   [virtio-blk{ready}")));
+        assert!(disk_ready(&format!(
+            "[    1.0] INFO   [virtio-blk#2{ready}"
+        )));
+        assert!(disk_ready(&format!(
+            "[    1.0] INFO   [virtio-blk#13{ready}"
+        )));
+        assert!(!disk_ready(&format!(
+            "[    1.0] INFO   [virtio-blk#{ready}"
+        )));
+        assert!(!disk_ready(&format!(
+            "[    1.0] INFO   [virtio-blkx{ready}"
+        )));
+        assert!(!disk_ready("[    1.0] INFO   [virtio-blk] serving"));
+    }
 
     // Defect caught: the copy's step read as a pass when vfsd took the
     // copy's partition, mounted before the data disk was back, or saw the

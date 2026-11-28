@@ -2331,9 +2331,9 @@ enum Step
     /// Nothing is left above the cursor.
     Idle,
     /// Write the line naming this many dropped entries to the sink's own
-    /// output, in these settings: a `hold` sink's drops, before the next
-    /// entry it writes.
-    Drops(u64, SinkSettings),
+    /// output, in these settings, under logd's own slot's instance number:
+    /// a `hold` sink's drops, before the next entry it writes.
+    Drops(u64, SinkSettings, u32),
     /// Write the entries of the writer's [`Walk`], then the entry of this
     /// `seq`, copied into the writer's [`Taken`].
     Entry(u64),
@@ -2688,7 +2688,11 @@ impl Sink
             cursor.next = seq;
             if cursor.dropped > 0 && settings.pace == Pace::Hold
             {
-                return Step::Drops(core::mem::take(&mut cursor.dropped), settings);
+                return Step::Drops(
+                    core::mem::take(&mut cursor.dropped),
+                    settings,
+                    table.name_of(LOG_BADGE_LOGD).1,
+                );
             }
             if !settings.shows(entry.level, entry.origin == Origin::Relayed)
             {
@@ -2808,9 +2812,9 @@ impl Sink
             {
                 Step::Idle =>
                 {}
-                Step::Drops(dropped, settings) =>
+                Step::Drops(dropped, settings, instance) =>
                 {
-                    let tag = drop_line(self.what, dropped, &settings, &mut out);
+                    let tag = drop_line(self.what, dropped, &settings, instance, &mut out);
                     let _ = self.write_driver(cap, &out, tag, ipc_buf);
                 }
                 Step::Entry(seq) =>
@@ -3061,9 +3065,9 @@ impl Sink
             match step
             {
                 Step::Idle => break,
-                Step::Drops(dropped, settings) =>
+                Step::Drops(dropped, settings, instance) =>
                 {
-                    let tag = drop_line(self.what, dropped, &settings, &mut out);
+                    let tag = drop_line(self.what, dropped, &settings, instance, &mut out);
                     let _ = self.write_coloured(cap, out.bytes(), tag, ipc_buf, bound);
                 }
                 Step::Entry(seq) =>
@@ -3164,9 +3168,16 @@ fn retain_notice(what: &str, cursor: &mut Cursor, table: &mut SlotTable)
 }
 
 /// Build in `line` the line naming `dropped` entries sink `what` did not
-/// write, as logd's notice, stamped now, in the sink's `settings`; its tag to
-/// colour (`services/logd/docs/sinks.md` § Drops).
-fn drop_line(what: &str, dropped: u64, settings: &SinkSettings, line: &mut LineBuf) -> Option<Tag>
+/// write, as logd's notice under `instance`, its own slot's instance number,
+/// stamped now, in the sink's `settings`; its tag to colour
+/// (`services/logd/docs/sinks.md` § Drops).
+fn drop_line(
+    what: &str,
+    dropped: u64,
+    settings: &SinkSettings,
+    instance: u32,
+    line: &mut LineBuf,
+) -> Option<Tag>
 {
     let text = logd_codec::sink::drop_text(what, dropped);
     line.clear();
@@ -3177,7 +3188,7 @@ fn drop_line(what: &str, dropped: u64, settings: &SinkSettings, line: &mut LineB
         level: LEVEL_NOTICE,
         badge: LOG_BADGE_LOGD,
         name: b"logd",
-        instance: 1,
+        instance,
         host: HOST.get().map(HostName::as_bytes),
     };
     render_line(settings, &entry, Body::Text(text.as_str().as_bytes()), line)

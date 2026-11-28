@@ -44,6 +44,26 @@
 
 use crate::phases;
 
+/// The roles svcmgr launches from a test recipe, which can start before the
+/// harness itself (`svcmgr_defs::launch_order` starts a provider ahead of a
+/// pure consumer, such as svctest).
+const RECIPE_ROLES: [&str; 2] = ["reboot", "reserve-creator"];
+
+/// The display name svctest registers with logd when run with `role` as
+/// argv[1]: a recipe role's own token, since it can start first and would
+/// otherwise take the first instance of `svctest`, whose bare `[svctest]`
+/// label the harness's pass marker is matched under
+/// (`services/logd/docs/sinks.md` § Display names); `svctest` for the
+/// harness and for every child a phase spawns, which runs after it.
+pub fn log_name(role: Option<&str>) -> &[u8]
+{
+    match role
+    {
+        Some(role) if RECIPE_ROLES.contains(&role) => role.as_bytes(),
+        _ => b"svctest",
+    }
+}
+
 /// If any phase module's `reentry_main` matches `role`, control never
 /// returns (the child exits by its exit-code convention, or parks until its
 /// spawner tears it down).

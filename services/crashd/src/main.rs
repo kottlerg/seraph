@@ -49,6 +49,16 @@ use syscall_abi::{
 /// writes, which can wait on a driver logd writes through.
 const FAULT_BOUND: Duration = Duration::from_millis(2000);
 
+/// How long crashd waits, after it declines a fault, for procmgr to tear the
+/// process down ([`await_teardown`]): reaping a declined process takes procmgr
+/// a few milliseconds, so the bound only ends a wait on a procmgr that is not
+/// reaping.
+const TEARDOWN_BOUND: Duration = Duration::from_millis(1000);
+
+/// The interval at which [`await_teardown`] asks procmgr whether the process
+/// it declined is still listed.
+const TEARDOWN_POLL: Duration = Duration::from_millis(2);
+
 /// Bytes of stack the walk scans, from the stack pointer up.
 const STACK_SCAN_BYTES: u64 = 8192;
 
@@ -435,8 +445,10 @@ enum Dump
 /// one, and the report read it whole, under the dump's own deadline, and log
 /// the dump's line, wait for logd to write what was logged
 /// ([`await_log_written`], within what is left of the report's deadline),
-/// then end the thread with the report id as the decline reason. The block and the dump's line are logged before the decline, so
-/// the kernel's serial diagnostic of the kill, which the decline triggers,
+/// then end the thread with the report id as the decline reason, and wait
+/// until procmgr has torn the process down ([`await_teardown`]) before
+/// logging anything more. The block and the dump's line are logged before the
+/// decline, so the kernel's serial diagnostic of the kill, which the decline triggers,
 /// does not land among them. A report that passes its deadline ends there:
 /// the thread is declined at once, with no dump, and the block's remaining
 /// lines follow, when nothing can wait on the faulting thread any more.
@@ -517,6 +529,10 @@ fn handle_fault(msg: &IpcMessage, policy: &Policy, authority: u64, ipc_buf: *mut
     let decline = IpcMessage::builder(FAULT_REPLY_KILL).word(0, id).build();
     // SAFETY: ipc_buf is the registered IPC buffer page.
     let _ = unsafe { ipc::ipc_reply(&decline, ipc_buf) };
+    if gathered.image.is_some()
+    {
+        await_teardown(gathered.badge, authority, ipc_buf);
+    }
 
     // A write the deadline cut short is written again, with the rest; a
     // reader counts a line written twice once.
@@ -560,6 +576,29 @@ fn await_log_written(deadline: Instant, ipc_buf: *mut u64)
         |request, timeout| unsafe { ipc::ipc_call_timeout(cap, request, ipc_buf, timeout) }.ok(),
         |ms| std::thread::sleep(Duration::from_millis(ms)),
     );
+}
+
+/// Wait, for at most [`TEARDOWN_BOUND`], until procmgr no longer lists the
+/// process `badge` names, asking every [`TEARDOWN_POLL`]. procmgr tears a
+/// declined process down, its threads first, under the hold of its process
+/// table in which it unlists the process, so once the process is unlisted no
+/// thread of it runs. Until then the threads of the process other than the
+/// declined one go on: a fault of logd's own leaves its receive workers
+/// answering log calls with lines that die unwritten with the instance
+/// (`services/logd/docs/ipc-interface.md` § Lines lost by decision). After
+/// the wait, a line crashd logs waits on the log endpoint until logd's next
+/// instance takes it, since svcmgr's master-log source keeps a Receive right
+/// on the endpoint (`services/crashd/docs/operation.md` § Per Fault), so the
+/// block of the next fault, and the rest of this one when its report ran out,
+/// reach the log whole.
+fn await_teardown(badge: u64, authority: u64, ipc_buf: *mut u64)
+{
+    std::os::seraph::with_call_deadline(deadline_in(TEARDOWN_BOUND), || {
+        while dump::process_name(badge, authority, ipc_buf).is_ok() && !expired()
+        {
+            std::thread::sleep(TEARDOWN_POLL);
+        }
+    });
 }
 
 /// The fault `msg` reports, and the cause the core records for it.

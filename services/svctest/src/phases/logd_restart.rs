@@ -76,17 +76,30 @@
 //! restart takes and whether oomd or svctest asks for the stop.
 //!
 //! The kill comes first in the window: oomd stops the fixture its grace after
-//! the level reads `CRITICAL`, and the restart has to come before that stop,
-//! though logd's death reaches svcmgr only once the crash service, when the
-//! boot stages it, has reported the fault. After the kill, in the same window,
+//! the level reads `CRITICAL` (`OOMD_GRACE_MS`, 2 s in its test recipe), and
+//! the restart has to come before that stop, though logd's death reaches
+//! svcmgr only once the crash service, when the boot stages it, has reported
+//! and declined the fault, which its `FAULT_BOUND` holds to 2 s
+//! (`services/crashd/docs/operation.md` § Bounds). Nothing orders the two: a
+//! report that takes its whole bound brings the death after the stop, svcmgr
+//! then serves the stop while the faulted instance still answers, and that
+//! instance takes the stop line into a history its successor does not hold.
+//! The restart is then not made while memory is critical, and the phase fails
+//! saying so: when svcmgr's restart line is stamped after the level was read
+//! fallen, which follows the stop, or when no stop line follows the restart.
+//! After the kill, in the same window,
 //! the phase makes the creates of `super::critical_creates` (svctest's own,
 //! refused `OUT_OF_MEMORY`, and a reserve creator's, which succeeds), and
 //! faults the `crasher-worker` fixture's worker, whose restart must be held
 //! until the level falls and then made; the window is shared because svcmgr
 //! restarts memhog at most three times a window and the boot's other memhog
-//! windows spend them. A create of svctest's own that the old instance's freed
-//! frames serve before the fixture's next tick takes them back is destroyed and
-//! made again (`super::critical_creates`).
+//! windows spend them. crashd logs nothing after its decline of logd's fault
+//! until procmgr has torn the old instance down, so the worker's block, when
+//! crashd reports it after logd's, reaches logd's next instance whole
+//! (`services/crashd/docs/operation.md` § Per Fault). A create of svctest's
+//! own that the old instance's freed frames serve before the fixture's next
+//! tick takes them back is destroyed and made again
+//! (`super::critical_creates`).
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -137,8 +150,13 @@ const SVCMGR_LINES: [&[u8]; 2] = [b"service died: logd", b"service restarted: lo
 const MEMHOG_STOP_LINE: &[u8] = b"stop memhog: stopped for a stop-authority holder";
 
 /// How long the `logd_reserve` phase holds memory critical when no oomd stops
-/// the `memhog` fixture, and svctest stops it. svcmgr serves the stop only
-/// once it has restarted logd, so the hold need not outlast the restart. A test
+/// the `memhog` fixture, and svctest stops it. logd's death reaches svcmgr once
+/// crashd has reported and declined the fault, within crashd's `FAULT_BOUND`
+/// (2 s) of the kill, and svcmgr then serves the stop only once it has
+/// restarted logd, so the hold outlasts the report and need not outlast the
+/// restart. oomd, when it stops the fixture, does so its grace after it reads
+/// the level `CRITICAL` (`OOMD_GRACE_MS`, 2 s in its test recipe), which
+/// nothing orders after the report (see the module documentation). A test
 /// wait bound.
 const RESERVE_HOLD: Duration = Duration::from_secs(5);
 
@@ -167,13 +185,30 @@ pub fn logd_reserve_phase(caps: &Caps)
         creates.creates();
         creates.fault_worker();
     });
+    // The level has fallen, so memhog has been stopped by now.
+    let fallen_us = super::oom::elapsed_us();
     for cap in threads
     {
         let _ = syscall::cap_delete(cap);
     }
     await_restart(caps.logd_query, authority, killed, phase);
     let restarted_us = await_line_after(caps.logd_query, SVCMGR_LINES[1], killed_us, phase);
-    let stopped_us = await_line_after(caps.logd_query, MEMHOG_STOP_LINE, killed_us, phase);
+    assert!(
+        restarted_us < fallen_us,
+        "{phase}: svcmgr restarted logd at {restarted_us} us, after the level had fallen by \
+         {fallen_us} us: logd's death reached svcmgr after its stop of memhog, so the restart was \
+         not made while memory was critical"
+    );
+    let stopped_us =
+        line_after(caps.logd_query, MEMHOG_STOP_LINE, killed_us).unwrap_or_else(|| {
+            panic!(
+                "{phase}: logd's next instance, restarted at {restarted_us} us, holds no {:?} line \
+             stamped after {killed_us} us within {} s: svcmgr stopped memhog before logd's death \
+             reached it, and the faulted instance took the line",
+                String::from_utf8_lossy(MEMHOG_STOP_LINE),
+                RESTART_TIMEOUT.as_secs()
+            )
+        });
     let next = super::crash::badge_named(authority, LOGD_NAME)
         .filter(|&badge| badge != killed)
         .unwrap_or_else(|| panic!("{phase}: LIST_PROCESSES lists no next logd"));
@@ -567,6 +602,20 @@ fn await_restart(query: u64, authority: u64, killed: u64, phase: &str)
 /// `phase` names the phase in a failure.
 pub(super) fn await_line_after(query: u64, line: &[u8], after_us: u64, phase: &str) -> u64
 {
+    line_after(query, line, after_us).unwrap_or_else(|| {
+        panic!(
+            "{phase}: logd's history holds no {:?} line stamped after {after_us} us",
+            String::from_utf8_lossy(line)
+        )
+    })
+}
+
+/// The stamp of the oldest entry of logd's history, through `query`, that is
+/// stamped at or after `after_us` and holds `line`, read every
+/// [`POLL_INTERVAL`] until one is there; `None` when none is there within
+/// [`RESTART_TIMEOUT`].
+fn line_after(query: u64, line: &[u8], after_us: u64) -> Option<u64>
+{
     let start = Instant::now();
     loop
     {
@@ -578,15 +627,14 @@ pub(super) fn await_line_after(query: u64, line: &[u8], after_us: u64, phase: &s
         .rev()
         .flatten()
         .next();
-        if let Some(us) = oldest
+        if oldest.is_some()
         {
-            return us;
+            return oldest;
         }
-        assert!(
-            start.elapsed() < RESTART_TIMEOUT,
-            "{phase}: logd's history holds no {:?} line stamped after {after_us} us",
-            String::from_utf8_lossy(line)
-        );
+        if start.elapsed() >= RESTART_TIMEOUT
+        {
+            return None;
+        }
         std::thread::sleep(POLL_INTERVAL);
     }
 }

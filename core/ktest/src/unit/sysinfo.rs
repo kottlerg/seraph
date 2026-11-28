@@ -646,9 +646,10 @@ fn sleep_full(ms: u64) -> Result<(), &'static str>
 /// not reach its wait, which no counter could count.
 ///
 /// Defect caught: a halt the idle loop does not count, which no sleep then
-/// shows, or a query that reads another CPU's count, either of which lets a
-/// benchmark's timed window idle with no sign of it in the window's result
-/// line.
+/// shows, and which lets a benchmark's timed window idle with no sign of it
+/// in the window's result line. A query that reads another CPU's count is not
+/// caught here: the other CPUs idle through the sleeps too, so their counts
+/// rise as CPU 0's would.
 pub fn idle_halts_rise_across_a_sleep(ctx: &TestContext) -> TestResult
 {
     let outcome = if run_on(ctx.thread_cap, 0)?

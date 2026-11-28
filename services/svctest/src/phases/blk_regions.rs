@@ -29,6 +29,12 @@
 //!   list;
 //! - a transfer on a region whose registered Memory cap its client revoked is
 //!   refused `OUT_OF_BOUNDS` and ends the region;
+//! - a region whose client revokes the cap it lent and releases its grant
+//!   keeps its pages on memmgr's deferred list until the region's next
+//!   transfer ends it, and they leave the list then;
+//! - no retype carves a registered region's pages, with svctest's own view of
+//!   them unmapped, until the region is unregistered, and a registration of a
+//!   region holding a kernel object is refused `DEVICE_FAULT`;
 //! - `BLK_RETIRE_PARTITION` on the partition cap after a revoke of a
 //!   derivation of it ends every region registered through the derivation, a
 //!   registration a thread sends in a loop on the derivation while the revoke
@@ -396,6 +402,8 @@ fn blk_regions_phase(caps: &Caps)
 
     dead_childs_region(partition);
     revoked_memory(partition);
+    released_while_mapped(partition);
+    retype_while_mapped(partition);
     retire_after_revoke(disk, partition);
 
     let _ = syscall::cap_delete(disk);
@@ -715,6 +723,114 @@ fn revoked_memory(partition: u64)
         "blk_regions: a region whose Memory cap was revoked outlived its next transfer"
     );
     region.release("region of a revoked cap");
+}
+
+/// A region whose client revokes every cap derived from its grant (the one
+/// the driver lent devmgr for the device's mapping among them) and releases
+/// the grant to memmgr with the region still registered: the frames the
+/// device's mapping still reaches stay on memmgr's deferred list, out of its
+/// pool, until the driver ends the mapping, which the region's next transfer
+/// makes it do (`docs/device-management.md` § DMA-Safe Teardown); then they
+/// leave the deferred list.
+fn released_while_mapped(partition: u64)
+{
+    let what = "region released while mapped";
+    let baseline = super::memmgr::settled_deferred_bytes();
+    let region = Region::register(partition, blk_labels::REGION_DEVICE_READS_WRITES, what)
+        .unwrap_or_else(|label| panic!("blk_regions: {what}: refused ({label:#x})"));
+    let (cap, liveness) = (region.cap, region.liveness);
+    syscall::cap_revoke_all(region.grant).unwrap_or_else(|e| {
+        panic!("blk_regions: {what}: revoking the lent Memory cap failed ({e})")
+    });
+    region.release(what);
+    let bytes = u64::from(REGION_PAGES)
+        .checked_mul(syscall_abi::PAGE_SIZE)
+        .expect("blk_regions: region size overflowed");
+    let held = super::memmgr::settled_deferred_bytes();
+    assert!(
+        held >= baseline.saturating_add(bytes),
+        "blk_regions: {what}: memmgr pooled frames a device mapping still reaches \
+         ({held} bytes deferred, {baseline} before)"
+    );
+    let read = IpcMessage::builder(blk_labels::BLK_READ_REGION)
+        .word(0, version())
+        .word(1, 0)
+        .word(2, 1)
+        .word(3, 0)
+        .build();
+    assert_eq!(
+        call(cap, &read, what).label,
+        blk_errors::OUT_OF_BOUNDS,
+        "blk_regions: {what}: a transfer on the released region"
+    );
+    assert!(
+        gone(cap) && gone(liveness),
+        "blk_regions: {what}: the released region outlived its next transfer"
+    );
+    super::memmgr::await_deferred_at_most(
+        baseline,
+        "blk_regions: the released region's pages after its mapping ended",
+    );
+}
+
+/// While a region is registered, no retype carves its frames, with svctest's
+/// own view of them unmapped: devmgr holds them by a user mapping while the
+/// device's mapping stands (`docs/device-management.md` § DMA-Safe
+/// Teardown), and the kernel refuses a retype over a mapped page
+/// (`core/kernel/docs/syscalls.md` § Capability Syscalls). Once the region is
+/// unregistered the retype succeeds, and a registration of a Memory cap whose
+/// region then holds that object is refused `DEVICE_FAULT`: devmgr refuses to
+/// map it for the device.
+fn retype_while_mapped(partition: u64)
+{
+    let what = "retype under a registered region";
+    let region = Region::register(partition, blk_labels::REGION_DEVICE_READS_WRITES, what)
+        .unwrap_or_else(|label| panic!("blk_regions: {what}: refused ({label:#x})"));
+    // SAFETY: `range` is the span `register` mapped in this process's own
+    // address space, and no Rust reference points into it.
+    unsafe {
+        syscall::mem_unmap(
+            startup_info().self_aspace,
+            region.range.va_start(),
+            region.range.page_count(),
+        )
+    }
+    .unwrap_or_else(|e| panic!("blk_regions: {what}: mem_unmap failed ({e})"));
+    assert!(
+        syscall::cap_create_endpoint(region.grant).is_err(),
+        "blk_regions: {what}: an endpoint was retyped from frames a device mapping reaches"
+    );
+    let unregister = IpcMessage::builder(blk_labels::BLK_UNREGISTER_REGION)
+        .word(0, version())
+        .build();
+    assert_eq!(
+        call(region.cap, &unregister, what).label,
+        blk_errors::SUCCESS,
+        "blk_regions: {what}: BLK_UNREGISTER_REGION status"
+    );
+    let ep = syscall::cap_create_endpoint(region.grant).unwrap_or_else(|e| {
+        panic!("blk_regions: {what}: the retype after the unregistration failed ({e})")
+    });
+    let lent = syscall::cap_derive(region.grant, syscall::RIGHTS_MEM_MAP_RW)
+        .unwrap_or_else(|e| panic!("blk_regions: {what}: deriving the lent cap failed ({e})"));
+    let register = IpcMessage::builder(blk_labels::BLK_REGISTER_REGION)
+        .word(0, version())
+        .word(1, blk_labels::REGION_DEVICE_READS_WRITES)
+        .cap(lent)
+        .build();
+    let reply = call(partition, &register, what);
+    for &returned in reply.caps()
+    {
+        let _ = syscall::cap_delete(returned);
+    }
+    assert_eq!(
+        reply.label,
+        blk_errors::DEVICE_FAULT,
+        "blk_regions: {what}: a registration of a region holding an endpoint"
+    );
+    let _ = syscall::cap_delete(ep);
+    std::os::seraph::unreserve_pages(region.range);
+    super::memmgr::release_grant(region.grant, region.grant_id);
 }
 
 /// `BLK_RETIRE_PARTITION` on `partition` after a revoke of the derivation

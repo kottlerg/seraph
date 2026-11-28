@@ -36,9 +36,17 @@
 //! meanwhile neither races the commit nor deletes the cap the call carries.
 //! While the IOMMU driver restarts, the thread's `MAP` and `UNMAP` wait for
 //! the restarted instance, and a call the dead instance answered, or left
-//! unanswered, is made again on it ([`install`], [`remove`]). See
-//! `docs/device-management.md` § DMA Authorisation and § IOMMU Driver
-//! Restart.
+//! unanswered, is made again on it ([`install`], [`remove`]).
+//!
+//! The frames of every mapping are held for as long as the device may reach
+//! them by a mapping no lender can withdraw: [`HoldSpace`], an address space
+//! devmgr creates here, holds no thread and gives no one, maps each mapping's
+//! frames read-only before the device is given them, and unmaps them only
+//! once the device can no longer reach them. A lender's revoke takes devmgr's
+//! cap with it, but not that mapping, so memmgr keeps the frames out of its
+//! pool, and the kernel refuses to retype them into kernel objects, until it
+//! is gone. See `docs/device-management.md` § DMA Authorisation, § DMA-Safe
+//! Teardown and § IOMMU Driver Restart.
 
 use std::os::seraph::thread::BuilderExt;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -74,6 +82,8 @@ fn lock(table: &Mutex<DmaTable>) -> MutexGuard<'_, DmaTable>
 struct Shared
 {
     table: Mutex<DmaTable>,
+    /// Where each mapping's frames are held while the device may reach them.
+    hold: HoldSpace,
     /// `(device badge, requester ID)` of each device given DMA and not
     /// withdrawn, for `DMA_FAULTS`.
     requesters: Mutex<Vec<(u64, u64)>>,
@@ -109,6 +119,153 @@ impl Shared
     }
 }
 
+/// Pages the hold space is created with: its wrapper, its root page table,
+/// and two pages its first mappings' page tables draw on before a top-up.
+const HOLD_INIT_PAGES: u64 = 4;
+
+/// Page-table top-ups one hold map makes at most when the map finds the
+/// hold space's page-table pool exhausted, as `std::os::seraph::mem_map_funded`
+/// makes for a map into devmgr's own address space.
+const HOLD_MAP_TOP_UPS: u32 = 4;
+
+/// devmgr's hold space: an address space that maps the frames of each DMA
+/// mapping, read-only, from before the device is given them until it can no
+/// longer reach them (`docs/device-management.md` § DMA-Safe Teardown).
+///
+/// A user mapping outlives the revoke of the cap it was made through
+/// (`core/kernel/docs/syscalls.md` § `SYS_CAP_REVOKE`), so the hold is what
+/// a lender cannot take back: while it stands, memmgr counts the frames
+/// mapped and keeps them out of its pool (memory-pool.md § Reclamation,
+/// condition 4), and the kernel refuses every retype over them
+/// (syscalls.md § Capability Syscalls).
+///
+/// No thread may ever run in the space: it could read every frame lent to a
+/// device, and an unmap would have to shoot down the CPUs it ran on. The
+/// kernel cannot refuse one, since creating a thread needs only `Map` on its
+/// address space, which the holds need too; this type is the whole
+/// guarantee. It keeps the space's only capability private and gives it to
+/// no call but `SYS_MEM_MAP` and `SYS_MEM_UNMAP`, through [`Self::map`] and
+/// [`Self::unmap`]. An accessor, or any other use of `aspace`, breaks the
+/// DMA teardown contract (`docs/device-management.md` § DMA-Safe Teardown).
+struct HoldSpace
+{
+    /// The space's only capability, with `RIGHTS_AS_MAP` alone.
+    aspace: u64,
+}
+
+impl HoldSpace
+{
+    /// Create the space from a dedicated memmgr grant and keep a `Map`-only
+    /// derivation of its capability, the creation's own (which carries
+    /// `Control`) deleted. `None` when the grant, the creation or the
+    /// derivation fails.
+    fn create() -> Option<Self>
+    {
+        let created = std::os::seraph::object_slab_retype(
+            HOLD_INIT_PAGES.saturating_mul(syscall_abi::PAGE_SIZE),
+            |memory| syscall::cap_create_aspace(memory, 0, HOLD_INIT_PAGES).ok(),
+        )?;
+        let derived = syscall::cap_derive(created, syscall::RIGHTS_AS_MAP);
+        let _ = syscall::cap_delete(created);
+        derived.ok().map(|aspace| Self { aspace })
+    }
+
+    /// Map the frames of `mapping`'s cap, the whole of its region, read-only
+    /// at its hold address, funding the space's page tables from devmgr's
+    /// memory when the map finds them short.
+    ///
+    /// # Errors
+    /// The `devmgr_dma_errors` code for the request: `OUT_OF_RESOURCES`
+    /// when the page tables cannot be funded; `INVALID_REQUEST` for any other
+    /// refusal, among them a cap its lender has revoked and a region whose
+    /// bytes are retyped into kernel objects. A refused map can leave pages
+    /// mapped; the caller unmaps the span ([`Self::unmap`]).
+    fn map(&self, mapping: &Mapping) -> Result<(), u64>
+    {
+        let pages = mapping.len.div_ceil(syscall_abi::PAGE_SIZE);
+        let out_of_memory = syscall_abi::SyscallError::OutOfMemory as i64;
+        let mut top_ups = 0;
+        loop
+        {
+            // SAFETY: the span lies in the hold space, which is not the
+            // calling program's address space and in which no thread runs, so
+            // the map changes nothing devmgr runs on (`syscall::mem_map`
+            // § Safety).
+            let mapped = unsafe {
+                syscall::mem_map(
+                    mapping.cap,
+                    self.aspace,
+                    mapping.hold_va,
+                    0,
+                    pages,
+                    syscall::MAP_READ,
+                )
+            };
+            match mapped
+            {
+                Ok(()) => return Ok(()),
+                Err(e)
+                    if e == out_of_memory
+                        && top_ups < HOLD_MAP_TOP_UPS
+                        && std::os::seraph::fund_aspace_pt_budget(self.aspace, pages) =>
+                {
+                    top_ups = top_ups.saturating_add(1);
+                }
+                Err(e) if e == out_of_memory => return Err(devmgr_dma_errors::OUT_OF_RESOURCES),
+                Err(_) => return Err(devmgr_dma_errors::INVALID_REQUEST),
+            }
+        }
+    }
+
+    /// Unmap `mapping`'s span from the hold space; whether it is unmapped.
+    fn unmap(&self, mapping: &Mapping) -> bool
+    {
+        let pages = mapping.len.div_ceil(syscall_abi::PAGE_SIZE);
+        // SAFETY: as for `Self::map`: the span lies in the hold space, which
+        // no thread of devmgr's runs in (`syscall::mem_unmap` § Safety).
+        unsafe { syscall::mem_unmap(self.aspace, mapping.hold_va, pages) }.is_ok()
+    }
+}
+
+impl Drop for HoldSpace
+{
+    fn drop(&mut self)
+    {
+        let _ = syscall::cap_delete(self.aspace);
+    }
+}
+
+/// Let go of `mapping`'s hold once the device can no longer reach its
+/// frames: unmap them from the hold space and free the range for a later
+/// mapping. A range whose unmap fails stays taken, its frames held, for the
+/// rest of the boot. Called with the table unlocked.
+fn release_hold(shared: &Shared, mapping: &Mapping)
+{
+    if shared.hold.unmap(mapping)
+    {
+        lock(&shared.table).release_hold(mapping.hold_va);
+    }
+    else
+    {
+        std::os::seraph::log!(
+            warn: "DMA hold at {:#x} not unmapped",
+            mapping.hold_va
+        );
+    }
+}
+
+/// Keep `mapping`'s hold for the rest of the boot: a withdrawal raced its
+/// IOMMU call, so the IOMMU may map the range until the withdrawal's `BLOCK`
+/// lands, which this thread does not see.
+fn keep_hold(badge: u64, mapping: &Mapping)
+{
+    std::os::seraph::log!(
+        warn: "device {}: DMA mapping at {:#x} held for the boot",
+        badge,
+        mapping.device_addr
+    );
+}
+
 /// devmgr's DMA endpoint, its serving thread, and the state it shares with
 /// that thread.
 pub struct DmaService
@@ -129,8 +286,16 @@ impl DmaService
             std::os::seraph::log!(warn: "DMA endpoint not created");
             return None;
         };
+        let Some(hold) = HoldSpace::create()
+        else
+        {
+            std::os::seraph::log!(warn: "DMA hold space not created");
+            let _ = syscall::cap_delete(ep);
+            return None;
+        };
         let shared = Arc::new(Shared {
-            table: Mutex::new(DmaTable::new()),
+            table: Mutex::new(DmaTable::new(std::os::seraph::user_va_top())),
+            hold,
             requesters: Mutex::new(Vec::new()),
             iommu: OnceLock::new(),
         });
@@ -359,6 +524,7 @@ impl DmaGrant
                 device_badge: self.device_badge,
                 blocked: false,
                 mappings: Vec::new(),
+                shared: Arc::clone(&self.shared),
             };
         };
         let blocked = match (withdrawn.confinement, self.shared.client())
@@ -381,6 +547,7 @@ impl DmaGrant
             device_badge: self.device_badge,
             blocked,
             mappings: withdrawn.mappings,
+            shared: Arc::clone(&self.shared),
         }
     }
 
@@ -396,19 +563,21 @@ impl DmaGrant
 }
 
 /// What [`DmaGrant::withdraw`] took from a device: whether the IOMMU blocks
-/// it, and the Memory caps devmgr kept for its standing mappings. Each cap is
-/// a reference to a mapped frame, so while devmgr keeps it memmgr keeps the
-/// frame out of its pool (services/memmgr/docs/memory-pool.md
-/// § Reclamation), whoever else releases it; devmgr deletes the caps only
+/// it, and the standing mappings, each with the Memory cap devmgr kept for it
+/// and its hold. The hold maps the frames in devmgr's hold space
+/// ([`HoldSpace`]), so while it stands memmgr keeps them out of its pool
+/// (services/memmgr/docs/memory-pool.md § Reclamation), whoever else releases
+/// or revokes them; devmgr lets go of the holds and deletes the caps only
 /// once the device can no longer reach the frames
 /// (`docs/device-management.md` § DMA-Safe Teardown). Dropping a withdrawal
-/// unsettled keeps its caps, as [`Self::quarantine`] does.
+/// unsettled keeps its holds and caps, as [`Self::quarantine`] does.
 #[must_use]
 pub struct Withdrawal
 {
     device_badge: u64,
     blocked: bool,
     mappings: Vec<Mapping>,
+    shared: Arc<Shared>,
 }
 
 impl Withdrawal
@@ -426,16 +595,17 @@ impl Withdrawal
         }
     }
 
-    /// Delete the kept Memory caps: the device can no longer reach the
-    /// frames, since the IOMMU blocks it or it is confirmed stopped.
+    /// Let go of the holds and delete the kept Memory caps: the device can no
+    /// longer reach the frames, since the IOMMU blocks it or it is confirmed
+    /// stopped.
     pub fn release(self)
     {
-        release_mappings(self.mappings);
+        release_mappings(&self.shared, self.mappings);
     }
 
-    /// Keep the Memory caps for the rest of the boot: the device was not
-    /// confirmed stopped and may still write the frames, so they stay out of
-    /// memmgr's pool beside the driver's quarantined memory.
+    /// Keep the holds and the Memory caps for the rest of the boot: the
+    /// device was not confirmed stopped and may still write the frames, so
+    /// they stay out of memmgr's pool beside the driver's quarantined memory.
     pub fn quarantine(self)
     {
         if !self.mappings.is_empty()
@@ -600,15 +770,43 @@ fn map(msg: &IpcMessage, cap: u64, shared: &Shared) -> Result<u64, u64>
     let mapping = lock(&shared.table)
         .reserve(msg.badge, cap, len, access, phys)
         .map_err(map_error_code)?;
+    // Hold the frames before the device can be given them: from here a
+    // revoke of the cap leaves them mapped in the hold space, and a revoke
+    // that came first refuses the map (`SYS_MEM_MAP`).
+    if let Err(code) = shared.hold.map(&mapping)
+    {
+        release_hold(shared, &mapping);
+        lock(&shared.table).abort(msg.badge, mapping.device_addr);
+        return Err(code);
+    }
     let committed = match handle
     {
-        Some(handle) => install(shared, msg.badge, handle, &mapping)?,
+        Some(handle) => match install(shared, msg.badge, handle, &mapping)
+        {
+            Ok(committed) => committed,
+            Err(code) =>
+            {
+                // install aborted the mapping, as for a refused one.
+                release_hold(shared, &mapping);
+                return Err(code);
+            }
+        },
         None => lock(&shared.table).commit(msg.badge, mapping.device_addr),
     };
     if !committed
     {
-        // Withdrawn while the IOMMU call was in flight; the withdrawal's
-        // BLOCK removed whatever the call installed.
+        // Withdrawn while the IOMMU call was in flight: the withdrawal's
+        // BLOCK removes whatever the call installed, at a point this thread
+        // does not see, so a confined device's frames stay held. An
+        // unconfined device was given no address.
+        if handle.is_some()
+        {
+            keep_hold(msg.badge, &mapping);
+        }
+        else
+        {
+            release_hold(shared, &mapping);
+        }
         return Err(devmgr_dma_errors::UNAUTHORIZED);
     }
     Ok(mapping.device_addr)
@@ -704,7 +902,8 @@ fn install(shared: &Shared, badge: u64, handle: u64, mapping: &Mapping) -> Resul
 }
 
 /// Withdraw the device `badge`'s standing mapping at `device_addr`: have the
-/// IOMMU driver remove it for a confined device, then delete devmgr's cap;
+/// IOMMU driver remove it for a confined device, then let go of its hold and
+/// delete devmgr's cap;
 /// the `devmgr_dma_errors` code to reply. A failed IOMMU `UNMAP` leaves the
 /// mapping standing.
 fn unmap(shared: &Shared, badge: u64, device_addr: u64) -> u64
@@ -729,14 +928,17 @@ fn unmap(shared: &Shared, badge: u64, device_addr: u64) -> u64
     {
         Removal::Removed =>
         {
+            release_hold(shared, &mapping);
             let _ = syscall::cap_delete(mapping.cap);
             devmgr_dma_errors::SUCCESS
         }
         Removal::Standing => devmgr_dma_errors::IOMMU_FAILED,
         Removal::Withdrawn =>
         {
-            // Its BLOCK withdrew every range, and the cap the table no
-            // longer holds is this thread's.
+            // Its BLOCK withdraws every range, at a point this thread does
+            // not see, so the frames stay held; the cap the table no longer
+            // holds is this thread's.
+            keep_hold(badge, &mapping);
             let _ = syscall::cap_delete(mapping.cap);
             devmgr_dma_errors::IOMMU_FAILED
         }
@@ -813,12 +1015,13 @@ fn restore(table: &mut DmaTable, badge: u64, device_addr: u64) -> Removal
     }
 }
 
-/// Delete the Memory cap devmgr kept for each removed mapping. Called with
-/// the table unlocked.
-fn release_mappings(mappings: impl IntoIterator<Item = Mapping>)
+/// Let go of the hold of each removed mapping and delete the Memory cap
+/// devmgr kept for it. Called with the table unlocked.
+fn release_mappings(shared: &Shared, mappings: impl IntoIterator<Item = Mapping>)
 {
     for m in mappings
     {
+        release_hold(shared, &m);
         let _ = syscall::cap_delete(m.cap);
     }
 }
@@ -835,7 +1038,10 @@ fn map_error_code(e: MapError) -> u64
         }
         MapError::TooMany => devmgr_dma_errors::TOO_MANY_MAPPINGS,
         MapError::AddressInUse => devmgr_dma_errors::ADDRESS_IN_USE,
-        MapError::NoAddressSpace | MapError::OutOfMemory => devmgr_dma_errors::OUT_OF_RESOURCES,
+        MapError::TooLarge | MapError::NoAddressSpace | MapError::OutOfMemory =>
+        {
+            devmgr_dma_errors::OUT_OF_RESOURCES
+        }
     }
 }
 

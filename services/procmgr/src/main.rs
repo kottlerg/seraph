@@ -733,9 +733,9 @@ fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &m
             // every process below it. Each exit is recorded like a reaped
             // death's, so a `QUERY_PROCESS` racing a death drain the destroy
             // overtook still answers `EXITED`. The destroy returns once
-            // every teardown tail begun before then has ended, the reaper's
-            // of this process among them, so the reply follows memmgr's
-            // reclaim whatever the destroy found.
+            // every teardown tail begun before its wait has ended, the
+            // reaper's of this process and of its subtree among them, so the
+            // reply follows memmgr's reclaim whatever the destroy found.
             let _ = process::destroy_process(badge, ctx.memmgr_ep, ipc_buf, &ctx.tables);
             reply_empty(ipc_buf, procmgr_errors::SUCCESS);
             // A destroyed process may have been the crash service or an

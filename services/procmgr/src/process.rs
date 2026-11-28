@@ -174,7 +174,8 @@ impl Tables
 
     /// Wait until every teardown tail begun before this call has ended
     /// ([`Teardowns::ended_before`]), with the table lock released while it
-    /// waits. Each such tail is one `PROCESS_DIED` call to memmgr, which
+    /// waits. A tail begun during the wait is waited for only when it began
+    /// before the wait could advance the epoch. Each such tail is one `PROCESS_DIED` call to memmgr, which
     /// calls no procmgr label, and syscalls that wait on no process, and a
     /// tail begun after the wait's start does not prolong it, so the wait
     /// ends. Called with no lock held, by a thread that runs no tail of its
@@ -3950,8 +3951,9 @@ impl Drop for CapGuard
 /// A doomed process that dies meanwhile is reaped as any other
 /// ([`reap_dead`]), and a destroy on another worker may take some of the
 /// doomed entries; each entry is torn down once, by whichever takes it.
-/// Before it returns, whatever it found, the destroy waits for every teardown
-/// tail begun before then to end ([`Tables::await_teardowns`]): a tail run
+/// Before it returns, whatever it found, the destroy drains the doomed
+/// entries and then waits for every teardown tail begun before its wait to
+/// end ([`Tables::await_teardowns`]): a tail run
 /// by the reaper or by another destroy for an entry of the subtree, or for
 /// the process itself when the reaper took it first, sends its
 /// `PROCESS_DIED` before the destroy returns, so memmgr holds none of the
@@ -4004,8 +4006,8 @@ enum Target
 /// The steps of a destroy before its wait ([`destroy_process`],
 /// [`destroy_child`]): `take`, in one hold of the table lock, reaps or
 /// marks the named process ([`Target`]); after the hold a reap's tail runs
-/// and the doomed entries are torn down ([`drain_doomed`]). Returns whether
-/// `take` found the process.
+/// and the doomed entries are torn down ([`drain_doomed`]), whatever `take`
+/// found. Returns whether `take` found the process.
 fn destroy_subtree(
     memmgr_ep: u64,
     ipc_buf: *mut u64,
@@ -4017,15 +4019,22 @@ fn destroy_subtree(
         let mut state = tables.lock();
         take(&mut state)
     };
-    match target
+    let found = match target
     {
-        Target::Ended(tail) => tail.finish(memmgr_ep, ipc_buf, tables),
-        Target::Marked =>
-        {}
-        Target::Absent => return false,
-    }
+        Target::Ended(tail) =>
+        {
+            tail.finish(memmgr_ep, ipc_buf, tables);
+            true
+        }
+        Target::Marked => true,
+        Target::Absent => false,
+    };
+    // Also when the process is gone: the reaper may have taken it, and when
+    // it was created contained, the children its reap marked wait for a
+    // drain. Taking them here, or finding them taken, puts each of their
+    // tails before the wait's mark.
     drain_doomed(memmgr_ep, ipc_buf, tables);
-    true
+    found
 }
 
 /// Under the table lock, reap the process `badge` names as its death would
@@ -4054,9 +4063,9 @@ fn take_if_ended(state: &mut TableState, badge: u64) -> Option<TeardownTail>
 /// check that `child` is a child of `parent` and the marking of its subtree
 /// are one hold of the table lock, so a re-parenting cannot move the child
 /// out from under the check. Returns `false` when `child` names no live
-/// child of `parent`. It waits for the teardown tails begun before its
-/// return as [`destroy_process`] does, on that path too: a child the reaper
-/// took is no longer a child of `parent`.
+/// child of `parent`. It drains and waits for the teardown tails begun
+/// before its wait as [`destroy_process`] does, on that path too: a child the
+/// reaper took is no longer a child of `parent`.
 pub fn destroy_child(
     parent: u64,
     child: u64,

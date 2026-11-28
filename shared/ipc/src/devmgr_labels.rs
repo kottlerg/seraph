@@ -833,6 +833,22 @@ pub mod class_badge
     }
 }
 
+#[cfg(kani)]
+mod proofs
+{
+    //! The contract of a PCI function word (`crate::property`) on every word.
+
+    use crate::property;
+
+    /// Every PCI function word is read exactly or refused, and round-trips.
+    /// No loop.
+    #[kani::proof]
+    fn every_pci_word_is_read_exactly()
+    {
+        property::pci_location_holds(kani::any());
+    }
+}
+
 #[cfg(test)]
 mod tests
 {

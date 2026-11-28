@@ -148,6 +148,15 @@ to the measuring thread alone.
   the counters, a configure, a release and a bind refused `NotSupported`, and an unbound read's
   fault.
 
+**Under QEMU.** Without icount, QEMU counts a riscv64 hart's `Cycles` and `Instructions` events,
+on the fixed `cycle` and `instret` counters and on a programmable counter configured for either,
+in the host's time-stamp-counter ticks while the hart is in a counted mode, not per cycle or per
+instruction. A value is then the host time the hart spent in those modes, including time the host
+did not run its vCPU, and it grows with the host's load. Under icount (`cargo xtask run
+--icount`) both events advance one per instruction. A test that counts under TCG, as
+`integration::pmu` and svctest's `pmu_authority` phase do in CI, therefore bounds a count from
+below only.
+
 ---
 
 ## Summarized By

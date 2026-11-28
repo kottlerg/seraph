@@ -173,6 +173,30 @@ impl BootDevice
     }
 }
 
+#[cfg(kani)]
+mod proofs
+{
+    //! The contract of round 1's boot device record (`crate::property`) on
+    //! every run of up to one word past [`BOOT_DEVICE_WORDS`], which covers a
+    //! whole record, one with words after it and every shorter one.
+
+    use super::BOOT_DEVICE_WORDS;
+    use crate::property;
+
+    /// Every record is judged and read exactly, and round-trips. The longest
+    /// loop is the walk of the GUID's 16 bytes, so an unwind bound of 17 covers
+    /// it.
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn every_boot_device_is_read_exactly()
+    {
+        let words: [u64; BOOT_DEVICE_WORDS + 1] = kani::any();
+        let count: usize = kani::any();
+        kani::assume(count <= words.len());
+        property::boot_device_holds(&words[..count]);
+    }
+}
+
 #[cfg(test)]
 mod tests
 {

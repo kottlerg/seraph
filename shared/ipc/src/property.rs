@@ -6,32 +6,56 @@
 //! The contract of this crate's parsers of hostile input as one property over
 //! any input, [`ipc_holds`], which the fuzz target `ipc` (`xtask/fuzz/targets`)
 //! drives, the replay test of the checked-in inputs under `fuzz/ipc/` runs on
-//! every `cargo xtask test`, and the proofs of `log_record.rs`, `log_query.rs`,
-//! `procmgr_snapshot.rs`, `svcmgr_labels.rs` and `memmgr_capture.rs` check on
-//! every input up to their bounds (docs/testing.md § Fuzzing, § Bounded
+//! every `cargo xtask test`, and the `proofs` module of each decoder's file
+//! checks on every input up to its bounds (docs/testing.md § Fuzzing, § Bounded
 //! verification).
 //!
 //! The decoders read what another process sent across an IPC boundary: logd
-//! reads a `STREAM_RECORD` payload ([`Record::decode`]) and the query
-//! requests ([`decode_slots_request`], [`HistoryRequest::decode`],
-//! [`decode_subscribe_request`]); a query's client reads logd's replies
-//! ([`slot_entry`], [`HistoryEntries`], [`Subscribed::decode`]); a core
-//! writer or a restorer reads procmgr's snapshot object ([`Header::decode`]
-//! and the entries after it); svcmgr reads a client's name ([`unpack_name`])
-//! and a stop holder svcmgr's stop-source list ([`unpack_stop_source`]);
-//! procmgr reads memmgr's capture descriptors ([`Descriptor::decode`]) and
-//! memmgr a request's destination ([`dest_spans`]). Each check states the
-//! contract from the module's documentation and the protocol document it
-//! names, by its own reading of the bits and bytes, never through the code it
-//! checks, save that a check of a walk runs the walk's step, which a check of
-//! its own holds to its contract, and that a round trip runs the encoder of
-//! the same format.
+//! reads a `STREAM_RECORD` payload ([`Record::decode`]), its label
+//! ([`level_of`], [`sender_named`]), the query requests
+//! ([`decode_slots_request`], [`HistoryRequest::decode`],
+//! [`decode_subscribe_request`]), the sink control requests
+//! ([`decode_list_request`], [`SetRequest::decode`]) and a flush request
+//! ([`flush::decode_request`]); a client reads logd's replies ([`slot_entry`],
+//! [`HistoryEntries`], [`Subscribed::decode`], [`decode_list_reply`],
+//! [`FlushAnswer::decode`]); a core writer or a restorer reads procmgr's
+//! snapshot object ([`Header::decode`] and the entries after it); svcmgr reads
+//! a client's name ([`unpack_name`]) and a stop holder svcmgr's stop-source
+//! list ([`unpack_stop_source`]) and a stop source's candidates
+//! ([`unpack_candidate`]); procmgr reads memmgr's capture descriptors
+//! ([`Descriptor::decode`]) and a create or `READ_VERIFIED` request's name
+//! ([`create_name`], [`read_verified_name`], through [`name_block`]) and
+//! argv/env header ([`ArgvEnvHeader::from_words`]), and its clients its list
+//! entries ([`unpack_list_entry`], [`unpack_child_entry`]); memmgr reads a
+//! request's destination ([`dest_spans`]) and classes its labels
+//! ([`is_node_label`], [`is_charge_only_label`], [`is_object_label`]), and
+//! its client its grant reply ([`memmgr_grant_layout`]); vfsd reads its boot
+//! device record ([`BootDevice::from_words`]), devmgr a PCI function word
+//! ([`PciLocation::from_word`]) and a `MINT_CLASS_SEND` request's class name
+//! ([`class_name_of`]), an input client an event word
+//! ([`unpack_event`]), and a process handle's holder procmgr's answer to
+//! `QUERY_PROCESS` ([`process_reason`]). Each check states the contract from the module's
+//! documentation and the protocol document it names, by its own reading of the
+//! bits and bytes, never through the code it checks, save that a check of a
+//! walk runs the walk's step, which a check of its own holds to its contract,
+//! and that a round trip runs the encoder of the same format.
 //!
-//! The crate's other decoders of received messages are not yet in this
-//! property.
+//! The decoders inside this crate's syscall wrappers (`bootstrap`, and the
+//! reply checks of `devmgr_client`, `devmgr_dma_client` and
+//! `procmgr_debug_client`) are not yet in this property.
 
 use syscall_abi::{MSG_CAP_SLOTS_MAX, MSG_DATA_WORDS_MAX, PAGE_SIZE};
 
+use crate::devmgr_client::class_name_of;
+use crate::devmgr_labels::{MAX_CLASS_NAME_BYTES, PciLocation};
+use crate::keysym::{pack_event, unpack_event};
+use crate::log_control::{
+    SETTINGS_TEXT_MAX, SINK_NAME_MAX, SetRequest, SinkView, decode_list_reply, decode_list_request,
+    list_request,
+};
+use crate::log_flush::{
+    self as flush, FLUSH_INVALID, FLUSH_PENDING, FLUSH_VERSION_MISMATCH, FLUSHED, FlushAnswer, Next,
+};
 use crate::log_query::{
     HISTORY_HEADER_WORDS, HistoryEntries, HistoryEntryView, HistoryPage, HistoryRequest,
     QUERY_INVALID, QUERY_OK, QUERY_VERSION_MISMATCH, SLOT_ENTRY_WORDS, SLOT_NAME_MAX, SLOTS_PAGE,
@@ -44,16 +68,33 @@ use crate::log_record::{
     field_at, is_valid_key, len_prefixed_at,
 };
 use crate::memmgr_capture::{Chunk, DESCRIPTOR_WORDS, Descriptor, Region, RegionClass, dest_spans};
+use crate::memmgr_labels::{
+    NODE_CHARGE_HANDLE, NODE_QUERY_USAGE, NODE_RELEASE, NODE_SET_MAX, NODE_SET_RECLAIM,
+    OBJECT_RELEASE, is_charge_only_label, is_node_label, is_object_label,
+};
+use crate::procmgr_labels::{
+    ARGV_ENV_HEADER_WORDS, ArgvEnvHeader, CREATE_ARGV_ENV, CREATE_MEMORY_MAX, CREATE_NAME_MAX,
+    LIST_CHILDREN_WORDS_PER_ENTRY, LIST_PROCESSES_PAGE, LIST_PROCESSES_WORDS_PER_ENTRY,
+    create_name, pack_child_entry, pack_list_entry, read_verified_name, unpack_child_entry,
+    unpack_list_entry,
+};
+use crate::procmgr_process_state::{EXITED, process_reason};
 use crate::procmgr_snapshot::{
     CHECKPOINT_BYTES, Checkpoint, ENTRY_BYTES, HEADER_BYTES, Header, IMAGE_HASH_BYTES,
     LAYOUT_VERSION, MAGIC, RegionEntry, Run, THREAD_HEAD_BYTES, ThreadRecord, checkpoint_offset,
     layout_pages, threads_offset,
 };
+use crate::stop_labels::LIST_CANDIDATES_PAGE;
+use crate::stop_labels::{
+    CANDIDATE_WORDS, Candidate, HEADER_WORDS, pack_candidate, unpack_candidate,
+};
+use crate::stream_labels::{LEVEL_INFO, level_bits, level_of, sender_named};
 use crate::svcmgr_labels::{
     LIST_STOP_SOURCES_PAGE, NAME_MAX, NAME_WORDS, STOP_SOURCE_WORDS, STOP_SOURCES_HEADER_WORDS,
     pack_name, pack_stop_source, unpack_name, unpack_stop_source,
 };
-use crate::{IpcMessage, LOG_LABELS_VERSION};
+use crate::vfsd_bootstrap::{BOOT_DEVICE_WORDS, BootDevice};
+use crate::{IpcMessage, LOG_LABELS_VERSION, memmgr_errors, memmgr_grant_layout, name_block};
 
 /// Words of an input before a message's data words: its label, its shape
 /// (the count of its capabilities, and the indices and offsets the checks
@@ -194,6 +235,59 @@ fn messages_hold(words: &[u64], shape: u64)
         at(META_WORDS + 1),
         at(META_WORDS + 2),
     );
+
+    // A request's name block, procmgr's create and READ_VERIFIED names, and
+    // devmgr's MINT_CLASS_SEND class name.
+    name_block_holds(
+        &msg,
+        usize::from(byte(shape, 6)),
+        usize::from(byte(shape, 7)) * 2,
+    );
+    procmgr_names_hold(&msg);
+    class_name_holds(&msg, 2);
+    class_name_holds(&msg, usize::from(byte(shape, 6)));
+
+    // logd's sink control and flush labels.
+    list_request_holds(&msg);
+    list_reply_holds(&msg);
+    list_reply_round_trip_holds(&msg);
+    set_request_holds(&msg);
+    set_request_round_trip_holds(&msg);
+    flush_request_holds(&msg);
+    flush_answer_holds(
+        &msg,
+        u64::from(u16::from_le_bytes([byte(shape, 4), byte(shape, 5)])),
+        u32::from(u16::from_le_bytes([byte(shape, 6), byte(shape, 7)])),
+    );
+
+    // memmgr's grant reply and label classes, a stream label, a PCI function
+    // word and an input event word.
+    grant_layout_holds(&msg);
+    memmgr_label_holds(at(0));
+    stream_label_holds(at(0));
+    pci_location_holds(at(0));
+    process_reason_holds(at(META_WORDS), at(META_WORDS + 1), at(0));
+    for &word in data
+    {
+        event_holds(word);
+        pci_location_holds(word);
+    }
+
+    // vfsd's boot device record, a stop source's candidates and procmgr's
+    // list entries.
+    boot_device_holds(data);
+    for index in 0..=LIST_CANDIDATES_PAGE
+    {
+        candidate_holds(data, index);
+        candidate_round_trip_holds(data, index);
+    }
+    for index in 0..=LIST_PROCESSES_PAGE
+    {
+        list_entry_holds(data, index);
+        list_entry_round_trip_holds(data, index);
+        child_entry_holds(data, index);
+        child_entry_round_trip_holds(data, index);
+    }
 }
 
 /// Up to eight bytes of `chunk`, zero-padded to eight.
@@ -221,6 +315,21 @@ pub(crate) fn message(label: u64, caps: &[u64], data: &[u64]) -> IpcMessage
             b.cap(cap)
         })
         .build()
+}
+
+/// A message of any label, up to `N` data words of any value and up to
+/// [`MSG_CAP_SLOTS_MAX`] capabilities, for the proofs of the decoders of
+/// received messages.
+#[cfg(kani)]
+pub(crate) fn any_message<const N: usize>() -> IpcMessage
+{
+    let data: [u64; N] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= N);
+    let caps: [u64; MSG_CAP_SLOTS_MAX] = kani::any();
+    let count: usize = kani::any();
+    kani::assume(count <= MSG_CAP_SLOTS_MAX);
+    message(kani::any(), &caps[..count], &data[..len])
 }
 
 /// Data word `i` of `msg`, or 0 past its count (`IpcMessage::word`'s
@@ -1687,6 +1796,897 @@ pub(crate) fn dest_spans_holds(offset: u64, pages: &[u64], from: u64, count: u64
     );
 }
 
+// ── lib: the name block of a request ────────────────────────────────────────
+
+/// The name of the block at word `at` of `req`: the length in word `at`,
+/// which must be delivered, from 1 to `max`, and as many bytes from word
+/// `at + 1`, which the delivered words must cover; and else `None`.
+fn block_at(req: &IpcMessage, at: usize, max: usize) -> Option<&[u8]>
+{
+    if at >= req.words().len()
+    {
+        return None;
+    }
+    let start = at.saturating_add(1).saturating_mul(WORD);
+    usize::try_from(word_of(req, at))
+        .ok()
+        .filter(|&len| len != 0 && len <= max)
+        .and_then(|len| {
+            req.data_bytes()
+                .get(start..)
+                .and_then(|rest| rest.get(..len))
+        })
+}
+
+/// [`name_block`] reads the name of the block at word `at` of `req` as
+/// [`block_at`] states it.
+pub(crate) fn name_block_holds(req: &IpcMessage, at: usize, max: usize)
+{
+    let expected = block_at(req, at, max);
+    let got = name_block(req, at, max);
+    assert_eq!(
+        got.map(<[u8]>::len),
+        expected.map(<[u8]>::len),
+        "a name block's length was misread"
+    );
+    if let (Some(got), Some(expected)) = (got, expected)
+    {
+        assert!(
+            core::ptr::eq(got, expected),
+            "a name block's bytes were misplaced"
+        );
+    }
+}
+
+// ── devmgr_client: a MINT_CLASS_SEND request's class name ─────────────────
+
+/// [`class_name_of`] reads the class name at word `at` of `req` as a
+/// name block of at most [`MAX_CLASS_NAME_BYTES`] bytes ([`block_at`]):
+/// devmgr reads it at word 2 of every `MINT_CLASS_SEND` request.
+pub(crate) fn class_name_holds(req: &IpcMessage, at: usize)
+{
+    let expected = block_at(req, at, MAX_CLASS_NAME_BYTES);
+    let got = class_name_of(req, at);
+    assert_eq!(
+        got.map(<[u8]>::len),
+        expected.map(<[u8]>::len),
+        "a class name's length was misread"
+    );
+    if let (Some(got), Some(expected)) = (got, expected)
+    {
+        assert!(
+            core::ptr::eq(got, expected),
+            "a class name's bytes were misplaced"
+        );
+    }
+}
+
+// ── log_control: SINK_LIST and SINK_SET ─────────────────────────────────────
+
+/// The bytes of a name of `first_len` bytes and a settings string of
+/// `second_len` bytes packed from byte `at` of `bytes`, the name padded to
+/// a whole word, if both lie in `bytes`.
+fn two_runs(bytes: &[u8], at: usize, first_len: usize, second_len: usize)
+-> Option<(&[u8], &[u8])>
+{
+    let second_at = at.checked_add(first_len.div_ceil(WORD).checked_mul(WORD)?)?;
+    Some((
+        bytes.get(at..)?.get(..first_len)?,
+        bytes.get(second_at..)?.get(..second_len)?,
+    ))
+}
+
+/// [`decode_list_request`] refuses another version and else reads the index
+/// in `data[1]`; the request [`list_request`] builds reads the same.
+pub(crate) fn list_request_holds(msg: &IpcMessage)
+{
+    let expected = if word_of(msg, 0) == VERSION
+    {
+        Ok(word_of(msg, 1))
+    }
+    else
+    {
+        Err(QUERY_VERSION_MISMATCH)
+    };
+    assert_eq!(
+        decode_list_request(msg),
+        expected,
+        "a sink list request was misread"
+    );
+    let index = word_of(msg, 1);
+    assert_eq!(
+        decode_list_request(&list_request(index)),
+        Ok(index),
+        "a sink list request does not round-trip"
+    );
+}
+
+/// [`decode_list_reply`] returns a reply's status when it is not
+/// [`QUERY_OK`] (bits 0..16 of the label), `None` for a count (bits 16..32)
+/// of 0, and else reads the entry: the state in bits 0..8 of `data[0]`, the
+/// name's length in 8..16 and the settings' in 16..32, at most
+/// [`SINK_NAME_MAX`] and [`SETTINGS_TEXT_MAX`], the cursor and the drops in
+/// `data[1]` and `data[2]`, the name from `data[3]` and the settings from
+/// the word after it, both inside the delivered words, else
+/// [`QUERY_INVALID`]; with the more bit, bit 32 of the label.
+pub(crate) fn list_reply_holds(reply: &IpcMessage)
+{
+    let status = reply.label & 0xFFFF;
+    let count = (reply.label >> 16) & 0xFFFF;
+    let head = word_of(reply, 0);
+    let (name_len, settings_len) = (
+        usize::try_from((head >> 8) & 0xFF).unwrap_or(usize::MAX),
+        usize::try_from((head >> 16) & 0xFFFF).unwrap_or(usize::MAX),
+    );
+    let got = decode_list_reply(reply);
+    let expected_view = two_runs(reply.data_bytes(), 3 * WORD, name_len, settings_len)
+        .filter(|_| name_len <= SINK_NAME_MAX && settings_len <= SETTINGS_TEXT_MAX)
+        .map(|(name, settings)| SinkView {
+            state: (head & 0xFF) as u8,
+            cursor: word_of(reply, 1),
+            drops: word_of(reply, 2),
+            name,
+            settings,
+        });
+    let more = reply.label & (1 << 32) != 0;
+    match (status, count, expected_view)
+    {
+        (QUERY_OK, 0, _) => assert!(got == Ok(None), "an empty sink list reply was misread"),
+        (QUERY_OK, _, None) => assert!(
+            got == Err(QUERY_INVALID),
+            "a sink list reply past its words was taken"
+        ),
+        (QUERY_OK, _, Some(view)) =>
+        {
+            assert!(
+                matches!(got, Ok(Some((g, m))) if m == more
+                    && (g.state, g.cursor, g.drops) == (view.state, view.cursor, view.drops)
+                    && same(g.name, view.name)
+                    && same(g.settings, view.settings)),
+                "a sink list reply was misread"
+            );
+        }
+        (status, _, _) => assert!(got == Err(status), "a sink list reply's status was misread"),
+    }
+}
+
+/// [`SetRequest::decode`] refuses another version, then lengths (`data[1]`:
+/// the name's in bits 0..16, the settings' in 16..32, nothing above) past
+/// [`SINK_NAME_MAX`] or [`SETTINGS_TEXT_MAX`] or past the delivered words,
+/// and else reads the name from `data[2]` and the settings from the word
+/// after it.
+pub(crate) fn set_request_holds(msg: &IpcMessage)
+{
+    let lengths = word_of(msg, 1);
+    let (name_len, settings_len) = (
+        usize::try_from(lengths & 0xFFFF).unwrap_or(usize::MAX),
+        usize::try_from((lengths >> 16) & 0xFFFF).unwrap_or(usize::MAX),
+    );
+    let runs = two_runs(msg.data_bytes(), 2 * WORD, name_len, settings_len).filter(|_| {
+        lengths >> 32 == 0 && name_len <= SINK_NAME_MAX && settings_len <= SETTINGS_TEXT_MAX
+    });
+    let got = SetRequest::decode(msg);
+    match (word_of(msg, 0) == VERSION, runs)
+    {
+        (false, _) => assert!(
+            got == Err(QUERY_VERSION_MISMATCH),
+            "a sink set request of another version was taken"
+        ),
+        (true, None) => assert!(
+            got == Err(QUERY_INVALID),
+            "a bad sink set request was taken"
+        ),
+        (true, Some((name, settings))) => assert!(
+            got.is_ok_and(|r| same(r.name, name) && same(r.settings, settings)),
+            "a sink set request was misread"
+        ),
+    }
+}
+
+/// Whether `words` hold `first`, zero-padded to a whole word, then
+/// `second`, zero-padded likewise, and nothing after: the words a request or
+/// a reply packs two byte runs into, compared a word at a time.
+fn packs_two(words: &[u64], first: &[u8], second: &[u8]) -> bool
+{
+    let first_words = first.len().div_ceil(WORD);
+    let second_words = second.len().div_ceil(WORD);
+    let (Some(head), Some(tail)) = (
+        words.get(..first_words),
+        words.get(first_words..).filter(|t| t.len() == second_words),
+    )
+    else
+    {
+        return false;
+    };
+    head.iter()
+        .zip(first.chunks(WORD))
+        .chain(tail.iter().zip(second.chunks(WORD)))
+        .all(|(&word, chunk)| word == u64::from_le_bytes(padded(chunk)))
+}
+
+/// A sink set request [`SetRequest::decode`] reads, which
+/// [`set_request_holds`] holds to its contract, is built by
+/// [`SetRequest::message`] into the words that contract reads it from: the
+/// version, the lengths, and the name and the settings packed from `data[2]`;
+/// so, by that contract, the built request reads the same.
+pub(crate) fn set_request_round_trip_holds(msg: &IpcMessage)
+{
+    let Ok(request) = SetRequest::decode(msg)
+    else
+    {
+        return;
+    };
+    let built = request.message();
+    assert!(
+        built.as_ref().is_some_and(|b| {
+            let (name, settings) = (request.name, request.settings);
+            word_of(b, 0) == VERSION
+                && word_of(b, 1) == name.len() as u64 | ((settings.len() as u64) << 16)
+                && packs_two(b.words().get(2..).unwrap_or_default(), name, settings)
+        }),
+        "a sink set request does not round-trip"
+    );
+}
+
+/// A sink [`decode_list_reply`] reads, which [`list_reply_holds`] holds to
+/// its contract, is built by [`SinkView::reply`] into the reply that
+/// contract reads it from: [`QUERY_OK`], a count of 1 and the more bit in
+/// the label, the state and the lengths, the cursor, the drops, and the name
+/// and the settings packed from `data[3]`; so, by that contract, the built
+/// reply reads the same.
+pub(crate) fn list_reply_round_trip_holds(reply: &IpcMessage)
+{
+    let Ok(Some((view, more))) = decode_list_reply(reply)
+    else
+    {
+        return;
+    };
+    let built = view.reply(more);
+    assert!(
+        built.as_ref().is_some_and(|b| {
+            b.label == QUERY_OK | (1 << 16) | (u64::from(more) << 32)
+                && word_of(b, 0)
+                    == u64::from(view.state)
+                        | ((view.name.len() as u64) << 8)
+                        | ((view.settings.len() as u64) << 16)
+                && (word_of(b, 1), word_of(b, 2)) == (view.cursor, view.drops)
+                && packs_two(
+                    b.words().get(3..).unwrap_or_default(),
+                    view.name,
+                    view.settings,
+                )
+        }),
+        "a sink list reply does not round-trip"
+    );
+}
+
+// ── log_flush: LOG_FLUSH ────────────────────────────────────────────────────
+
+/// [`decode_request`] refuses another version, reads a new flush for a
+/// `data[1]` of 0 and the token in `data[2]` for one of 1, and refuses any
+/// other `data[1]`; the request [`request`] builds reads the same.
+pub(crate) fn flush_request_holds(msg: &IpcMessage)
+{
+    let expected = match (word_of(msg, 0) == VERSION, word_of(msg, 1))
+    {
+        (false, _) => Err(FLUSH_VERSION_MISMATCH),
+        (true, 0) => Ok(None),
+        (true, 1) => Ok(Some(word_of(msg, 2))),
+        (true, _) => Err(FLUSH_INVALID),
+    };
+    assert_eq!(
+        flush::decode_request(msg),
+        expected,
+        "a flush request was misread"
+    );
+    if let Ok(token) = expected
+    {
+        assert_eq!(
+            flush::decode_request(&flush::request(token)),
+            Ok(token),
+            "a flush request does not round-trip"
+        );
+    }
+}
+
+/// [`FlushAnswer::decode`] reads a label of [`FLUSHED`] as flushed for the
+/// token in `data[0]`, one of [`FLUSH_PENDING`] as pending for that token
+/// with the hint in `data[1]`, at most `u32::MAX`, and any other label as
+/// its refusal; the reply [`FlushAnswer::reply`] builds reads the same.
+/// [`next`] ends the wait on any answer but a pending one, and on a pending
+/// one once no time is left, and else asks again with its token after the
+/// hint clamped to 1 ms and the time left.
+pub(crate) fn flush_answer_holds(reply: &IpcMessage, elapsed_ms: u64, bound_ms: u32)
+{
+    let token = word_of(reply, 0);
+    let retry_ms = u32::try_from(word_of(reply, 1)).unwrap_or(u32::MAX);
+    let expected = match reply.label
+    {
+        FLUSHED => Ok(FlushAnswer::Flushed { token }),
+        FLUSH_PENDING => Ok(FlushAnswer::Pending { token, retry_ms }),
+        status => Err(status),
+    };
+    assert_eq!(
+        FlushAnswer::decode(reply),
+        expected,
+        "a flush reply was misread"
+    );
+    if let Ok(answer) = expected
+    {
+        assert_eq!(
+            FlushAnswer::decode(&answer.reply()),
+            Ok(answer),
+            "a flush reply does not round-trip"
+        );
+    }
+    let left = u64::from(bound_ms).saturating_sub(elapsed_ms);
+    let then = match expected
+    {
+        Ok(FlushAnswer::Pending { .. }) if left > 0 => Next::Again {
+            token,
+            wait_ms: u64::from(retry_ms).max(1).min(left),
+        },
+        _ => Next::Done,
+    };
+    assert_eq!(
+        flush::next(Some(reply), elapsed_ms, bound_ms),
+        then,
+        "a flush wait misjudged its next step"
+    );
+    assert_eq!(
+        flush::next(None, elapsed_ms, bound_ms),
+        Next::Done,
+        "a flush wait went on after no answer"
+    );
+}
+
+// ── memmgr_grant: REQUEST_MEMORY_CAPS's reply ───────────────────────────────
+
+/// [`memmgr_grant_layout`] takes a [`SUCCESS`](memmgr_errors::SUCCESS)
+/// reply of at least one capability whose `data[0]` declares their count and
+/// whose words cover that many page counts from `data[1]` and as many region
+/// ids after them, and returns those two runs of the reply's words; any other
+/// reply, `None`.
+pub(crate) fn grant_layout_holds(reply: &IpcMessage)
+{
+    let words = reply.words();
+    let count = reply.caps().len();
+    let expected = if reply.label == memmgr_errors::SUCCESS
+        && count != 0
+        && words.first() == Some(&(count as u64))
+    {
+        words
+            .get(1..)
+            .and_then(|rest| Some((rest.get(..count)?, rest.get(count..)?.get(..count)?)))
+    }
+    else
+    {
+        None
+    };
+    let got = memmgr_grant_layout(reply);
+    assert_eq!(
+        got.is_some(),
+        expected.is_some(),
+        "a grant reply was misjudged"
+    );
+    if let (Some((counts, ids)), Some((want_counts, want_ids))) = (got, expected)
+    {
+        assert!(
+            core::ptr::eq(counts, want_counts) && core::ptr::eq(ids, want_ids),
+            "a grant reply's runs were misplaced"
+        );
+    }
+}
+
+// ── keysym: an INPUT_READ_EVENTS event word ─────────────────────────────────
+
+/// [`unpack_event`] reads an event word's keysym in bits 0..32, its modifier
+/// mask in bits 32..63 and its press bit in bit 63; the word [`pack_event`]
+/// packs of them reads the same.
+pub(crate) fn event_holds(word: u64)
+{
+    let expected = (
+        (word & 0xFFFF_FFFF) as u32,
+        ((word >> 32) & 0x7FFF_FFFF) as u32,
+        word >> 63 == 1,
+    );
+    assert_eq!(unpack_event(word), expected, "an input event was misread");
+    let (keysym, modifiers, pressed) = expected;
+    assert_eq!(
+        pack_event(keysym, modifiers, pressed),
+        word,
+        "an input event does not round-trip"
+    );
+}
+
+// ── memmgr_labels: the badge discipline's label classes ─────────────────────
+
+/// [`is_node_label`] takes exactly [`NODE_SET_MAX`] to [`NODE_RELEASE`],
+/// [`NODE_SET_RECLAIM`] and [`NODE_CHARGE_HANDLE`]; [`is_charge_only_label`]
+/// exactly [`NODE_QUERY_USAGE`] and [`NODE_CHARGE_HANDLE`], each a node
+/// label; [`is_object_label`] exactly [`OBJECT_RELEASE`], no node label
+/// (`services/memmgr/docs/ipc-interface.md` § Badge Discipline).
+pub(crate) fn memmgr_label_holds(opcode: u64)
+{
+    let node = (NODE_SET_MAX..=NODE_RELEASE).contains(&opcode)
+        || opcode == NODE_SET_RECLAIM
+        || opcode == NODE_CHARGE_HANDLE;
+    let charge_only = opcode == NODE_QUERY_USAGE || opcode == NODE_CHARGE_HANDLE;
+    let object = opcode == OBJECT_RELEASE;
+    assert_eq!(is_node_label(opcode), node, "a node label was misjudged");
+    assert_eq!(
+        is_charge_only_label(opcode),
+        charge_only,
+        "a charge-only label was misjudged"
+    );
+    assert!(!charge_only || node, "a charge-only label is no node label");
+    assert_eq!(
+        is_object_label(opcode),
+        object,
+        "an object label was misjudged"
+    );
+    assert!(!(object && node), "an object label is a node label");
+}
+
+// ── stream_labels: a STREAM_BYTES or STREAM_RECORD label ────────────────────
+
+/// [`level_of`] reads a label's level field (bits 32..36) of 1 to 8 as that
+/// field less one and any other as [`LEVEL_INFO`]; the field [`level_bits`]
+/// gives that level reads it back. [`sender_named`] reads bit 36.
+pub(crate) fn stream_label_holds(label: u64)
+{
+    let field = (label >> 32) & 0xF;
+    let level = if (1..=8).contains(&field)
+    {
+        field.saturating_sub(1)
+    }
+    else
+    {
+        LEVEL_INFO
+    };
+    assert_eq!(level_of(label), level, "a stream label's level was misread");
+    assert_eq!(
+        level_of(level_bits(level)),
+        level,
+        "a stream level does not round-trip"
+    );
+    assert_eq!(
+        sender_named(label),
+        label & (1 << 36) != 0,
+        "a stream label's named bit was misread"
+    );
+}
+
+// ── vfsd_bootstrap: round 1's boot device record ────────────────────────────
+
+/// [`BootDevice::from_words`] reads the record of the first
+/// [`BOOT_DEVICE_WORDS`] words: the ESP when flag bit 0 of `data[0]` is set,
+/// its partition number in bits 32..64, nonzero, its first block and its size
+/// in `data[1]` and `data[2]`, the size nonzero and the extent inside the
+/// 64-bit block range, its GUID in `data[3]` and `data[4]`; the PCI location
+/// when flag bit 1 is set, from `data[5]` (segment 0..16, bus 16..24, device
+/// 24..32 at most 31, function 32..40 at most 7). It refuses fewer words,
+/// another flag bit or a bit of `data[5]` past 40, and a field of an absent
+/// part that is not zero. The words [`BootDevice::to_words`] writes of the
+/// record read the same.
+pub(crate) fn boot_device_holds(words: &[u64])
+{
+    let got = BootDevice::from_words(words);
+    let Some(w) = words.get(..BOOT_DEVICE_WORDS)
+    else
+    {
+        assert!(got.is_none(), "a short boot device record was taken");
+        return;
+    };
+    let at = |i: usize| w.get(i).copied().unwrap_or(0);
+    let flags = at(0) & 0xFFFF_FFFF;
+    let esp_ok = if flags & 1 == 0
+    {
+        at(0) >> 32 == 0 && (1..5).all(|i| at(i) == 0)
+    }
+    else
+    {
+        at(0) >> 32 != 0 && at(2) != 0 && at(1).checked_add(at(2).saturating_sub(1)).is_some()
+    };
+    let pci_ok = if flags & 2 == 0
+    {
+        at(5) == 0
+    }
+    else
+    {
+        (at(5) >> 24) & 0xFF <= 31 && (at(5) >> 32) & 0xFF <= 7
+    };
+    let valid = flags >> 2 == 0 && at(5) >> 40 == 0 && esp_ok && pci_ok;
+    assert_eq!(got.is_some(), valid, "a boot device record was misjudged");
+    let Some(device) = got
+    else
+    {
+        return;
+    };
+    let esp = device.esp;
+    assert_eq!(esp.is_some(), flags & 1 != 0, "a boot ESP was misread");
+    if let Some(esp) = esp
+    {
+        let mut guid = [0u8; 16];
+        guid.iter_mut()
+            .zip(at(3).to_le_bytes().into_iter().chain(at(4).to_le_bytes()))
+            .for_each(|(d, s)| *d = s);
+        assert!(
+            u64::from(esp.partition_number) == at(0) >> 32
+                && esp.start_lba == at(1)
+                && esp.size_lba == at(2)
+                && same_bytes(&esp.partition_guid, &guid),
+            "a boot ESP's fields were misread"
+        );
+    }
+    let location = device.location;
+    assert_eq!(
+        location.is_some(),
+        flags & 2 != 0,
+        "a boot PCI location was misread"
+    );
+    if let Some(pci) = location
+    {
+        assert!(
+            u64::from(pci.segment) == at(5) & 0xFFFF
+                && u64::from(pci.bus) == (at(5) >> 16) & 0xFF
+                && u64::from(pci.device) == (at(5) >> 24) & 0xFF
+                && u64::from(pci.function) == (at(5) >> 32) & 0xFF,
+            "a boot PCI location's fields were misread"
+        );
+    }
+    assert!(
+        device.to_words().iter().zip(w).all(|(a, b)| a == b),
+        "a boot device record does not round-trip"
+    );
+}
+
+// ── stop_labels: a LIST_CANDIDATES reply ────────────────────────────────────
+
+/// Whether two read candidates are the same, their names compared a word at
+/// a time.
+fn same_candidate(a: Option<Candidate>, b: Option<Candidate>) -> bool
+{
+    match (a, b)
+    {
+        (None, None) => true,
+        (Some(a), Some(b)) =>
+        {
+            (a.key, a.rank, a.pages, a.len) == (b.key, b.rank, b.pages, b.len)
+                && same_bytes(&a.name, &b.name)
+        }
+        _ => false,
+    }
+}
+
+/// [`unpack_candidate`] reads entry `index` of a `LIST_CANDIDATES` reply as
+/// the [`CANDIDATE_WORDS`] words after the [`HEADER_WORDS`] header words and
+/// `index` entries: the key, the rank, the pages, the name's length and the
+/// name; it refuses an index at or past the count `words[0]`, an entry not
+/// all in `words` and a name [`unpack_name`] refuses.
+pub(crate) fn candidate_holds(words: &[u64], index: usize)
+{
+    let count = words.first().copied().unwrap_or(0);
+    let expected = index
+        .checked_mul(CANDIDATE_WORDS)
+        .and_then(|i| i.checked_add(HEADER_WORDS))
+        .and_then(|base| words.get(base..)?.get(..CANDIDATE_WORDS))
+        .filter(|_| u64::try_from(index).is_ok_and(|i| i < count))
+        .and_then(|e| {
+            let len = usize::try_from(*e.get(3)?).ok()?;
+            Some(Candidate {
+                key: *e.first()?,
+                rank: *e.get(1)?,
+                pages: *e.get(2)?,
+                name: unpack_name(e.get(4..)?, len)?,
+                len,
+            })
+        });
+    assert!(
+        same_candidate(unpack_candidate(words, index), expected),
+        "a stop candidate was misread"
+    );
+}
+
+/// Whether `a` and `b` are the same words, compared one at a time, so a
+/// bounded proof unwinds a loop of their length rather than a byte
+/// comparison of the whole.
+fn same_words(a: &[u64], b: &[u64]) -> bool
+{
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x == y)
+}
+
+/// Whether `words` are the [`NAME_WORDS`] words a name zero-padded to
+/// [`NAME_MAX`] bytes packs to, little-endian, compared a word at a time.
+fn packs_name(words: &[u64], name: &[u8; NAME_MAX]) -> bool
+{
+    words.len() == NAME_WORDS
+        && name
+            .chunks(WORD)
+            .zip(words)
+            .all(|(chunk, &word)| word == u64::from_le_bytes(padded(chunk)))
+}
+
+/// A candidate [`unpack_candidate`] reads, which [`candidate_holds`] holds
+/// to its contract, [`pack_candidate`] writes as entry 0 into the words that
+/// contract reads it from: the key, the rank, the pages, the length and the
+/// name's words after the header; so, by that contract, the entry reads the
+/// same.
+pub(crate) fn candidate_round_trip_holds(words: &[u64], index: usize)
+{
+    let Some(c) = unpack_candidate(words, index)
+    else
+    {
+        return;
+    };
+    let mut out = [0u64; HEADER_WORDS + CANDIDATE_WORDS];
+    assert!(
+        pack_candidate(
+            &mut out,
+            0,
+            c.key,
+            c.rank,
+            c.pages,
+            c.name.get(..c.len).unwrap_or_default()
+        ),
+        "a stop candidate did not fit its entry"
+    );
+    let entry = out.get(HEADER_WORDS..).unwrap_or_default();
+    assert!(
+        same_words(
+            entry.get(..4).unwrap_or_default(),
+            &[c.key, c.rank, c.pages, c.len as u64]
+        ) && packs_name(entry.get(4..).unwrap_or_default(), &c.name),
+        "a stop candidate does not round-trip"
+    );
+}
+
+// ── procmgr_labels: create and READ_VERIFIED names, list entries ────────────
+
+/// [`create_name`] reads the name block of a create request at word 1, past
+/// [`ARGV_ENV_HEADER_WORDS`] more words when the label sets
+/// [`CREATE_ARGV_ENV`] and one more when it sets [`CREATE_MEMORY_MAX`], at
+/// most [`CREATE_NAME_MAX`] bytes; [`read_verified_name`] the block at word
+/// 2 of a `READ_VERIFIED` request, to the same limit. An argv/env header's
+/// words read back as the header they carry.
+pub(crate) fn procmgr_names_hold(req: &IpcMessage)
+{
+    let mut at: usize = 1;
+    if req.label & CREATE_ARGV_ENV != 0
+    {
+        at = at.saturating_add(ARGV_ENV_HEADER_WORDS);
+    }
+    if req.label & CREATE_MEMORY_MAX != 0
+    {
+        at = at.saturating_add(1);
+    }
+    let same = |a: Option<&[u8]>, b: Option<&[u8]>| match (a, b)
+    {
+        (None, None) => true,
+        (Some(a), Some(b)) => core::ptr::eq(a, b),
+        _ => false,
+    };
+    assert!(
+        same(create_name(req), name_block(req, at, CREATE_NAME_MAX)),
+        "a create request's name was misplaced"
+    );
+    assert!(
+        same(read_verified_name(req), name_block(req, 2, CREATE_NAME_MAX)),
+        "a READ_VERIFIED request's name was misplaced"
+    );
+    let words = [
+        word_of(req, 1),
+        word_of(req, 2),
+        word_of(req, 3),
+        word_of(req, 4),
+    ];
+    let header = ArgvEnvHeader::from_words(words);
+    assert_eq!(
+        (
+            header.args_bytes,
+            header.args_count,
+            header.env_bytes,
+            header.env_count
+        ),
+        (words[0], words[1], words[2], words[3]),
+        "an argv/env header was misread"
+    );
+    assert!(
+        header.to_words().iter().zip(&words).all(|(a, b)| a == b),
+        "an argv/env header does not round-trip"
+    );
+}
+
+/// The expected read of entry `index` of a list reply's `words` whose
+/// entries take `stride` words: the entry's words when `index` is below the
+/// count in `words[0]` and the entry, past the count word and `index`
+/// entries, lies in `words`.
+fn list_entry(words: &[u64], index: usize, stride: usize) -> Option<&[u64]>
+{
+    let count = *words.first()?;
+    if u64::try_from(index).ok()? >= count
+    {
+        return None;
+    }
+    let base = index.checked_mul(stride)?.checked_add(1)?;
+    words.get(base..)?.get(..stride)
+}
+
+/// The badge and name of a named entry's words: the badge, the name's
+/// length, at most [`NAME_MAX`], and the name's bytes from the third word,
+/// little-endian, a word at a time.
+fn named(entry: &[u64]) -> Option<(u64, usize, [u8; NAME_MAX])>
+{
+    let len = usize::try_from(*entry.get(1)?)
+        .ok()
+        .filter(|&l| l <= NAME_MAX)?;
+    let mut name = [0u8; NAME_MAX];
+    for (chunk, word) in name.chunks_mut(WORD).zip(entry.get(2..)?)
+    {
+        chunk.copy_from_slice(&word.to_le_bytes());
+    }
+    let tail = name.get_mut(len..).unwrap_or_default();
+    tail.fill(0);
+    Some((*entry.first()?, len, name))
+}
+
+/// [`unpack_list_entry`] reads entry `index` of a `LIST_PROCESSES` reply
+/// (each [`LIST_PROCESSES_WORDS_PER_ENTRY`] words past the count): the badge
+/// and the name, written to the front of the buffer. It refuses an index at
+/// or past the count, an entry not all in `words` and a length past
+/// [`NAME_MAX`].
+pub(crate) fn list_entry_holds(words: &[u64], index: usize)
+{
+    let mut name = [0u8; NAME_MAX];
+    let got = unpack_list_entry(words, index, &mut name);
+    let expected = list_entry(words, index, LIST_PROCESSES_WORDS_PER_ENTRY).and_then(named);
+    assert_eq!(
+        got.is_some(),
+        expected.is_some(),
+        "a process list entry was misjudged"
+    );
+    if let (Some((badge, len)), Some((want_badge, want_len, want_name))) = (got, expected)
+    {
+        assert!(
+            badge == want_badge && len == want_len && same_bytes(&name, &want_name),
+            "a process list entry was misread"
+        );
+    }
+}
+
+/// A process entry [`unpack_list_entry`] reads, which [`list_entry_holds`]
+/// holds to its contract, [`pack_list_entry`] writes as entry 0 into the
+/// words that contract reads it from: the badge, the length and the name's
+/// words; so, by that contract, the entry reads the same.
+pub(crate) fn list_entry_round_trip_holds(words: &[u64], index: usize)
+{
+    let mut name = [0u8; NAME_MAX];
+    let Some((badge, len)) = unpack_list_entry(words, index, &mut name)
+    else
+    {
+        return;
+    };
+    let mut out = [0u64; 1 + LIST_PROCESSES_WORDS_PER_ENTRY];
+    assert!(
+        pack_list_entry(&mut out, 0, badge, name.get(..len).unwrap_or_default()),
+        "a process list entry did not fit its entry"
+    );
+    let entry = out.get(1..).unwrap_or_default();
+    assert!(
+        same_words(entry.get(..2).unwrap_or_default(), &[badge, len as u64])
+            && packs_name(entry.get(2..).unwrap_or_default(), &name),
+        "a process list entry does not round-trip"
+    );
+}
+
+/// [`unpack_child_entry`] reads entry `index` of a `LIST_CHILDREN` reply
+/// (each [`LIST_CHILDREN_WORDS_PER_ENTRY`] words past the count) as
+/// [`list_entry_holds`] reads a process entry, followed by the subtree's
+/// pages.
+pub(crate) fn child_entry_holds(words: &[u64], index: usize)
+{
+    let mut name = [0u8; NAME_MAX];
+    let got = unpack_child_entry(words, index, &mut name);
+    let expected = list_entry(words, index, LIST_CHILDREN_WORDS_PER_ENTRY).and_then(|e| {
+        let (pages, rest) = e.split_last()?;
+        let (badge, len, name) = named(rest)?;
+        Some((badge, len, *pages, name))
+    });
+    assert_eq!(
+        got.is_some(),
+        expected.is_some(),
+        "a child list entry was misjudged"
+    );
+    if let (Some((badge, len, pages)), Some((want_badge, want_len, want_pages, want_name))) =
+        (got, expected)
+    {
+        assert!(
+            (badge, len, pages) == (want_badge, want_len, want_pages)
+                && same_bytes(&name, &want_name),
+            "a child list entry was misread"
+        );
+    }
+}
+
+/// A child entry [`unpack_child_entry`] reads, which [`child_entry_holds`]
+/// holds to its contract, [`pack_child_entry`] writes as entry 0 into the
+/// words that contract reads it from: the badge, the length, the name's words
+/// and the pages; so, by that contract, the entry reads the same.
+pub(crate) fn child_entry_round_trip_holds(words: &[u64], index: usize)
+{
+    let mut name = [0u8; NAME_MAX];
+    let Some((badge, len, pages)) = unpack_child_entry(words, index, &mut name)
+    else
+    {
+        return;
+    };
+    let mut out = [0u64; 1 + LIST_CHILDREN_WORDS_PER_ENTRY];
+    assert!(
+        pack_child_entry(
+            &mut out,
+            0,
+            badge,
+            name.get(..len).unwrap_or_default(),
+            pages
+        ),
+        "a child list entry did not fit its entry"
+    );
+    let entry = out.get(1..).unwrap_or_default();
+    let (named_words, last) = entry.split_at(entry.len().saturating_sub(1));
+    assert!(
+        same_words(
+            named_words.get(..2).unwrap_or_default(),
+            &[badge, len as u64]
+        ) && packs_name(named_words.get(2..).unwrap_or_default(), &name)
+            && same_words(last, &[pages]),
+        "a child list entry does not round-trip"
+    );
+}
+
+// ── procmgr_process_state: a QUERY_PROCESS answer ───────────────────────────
+
+/// [`process_reason`] takes the reason of an answer whose state is
+/// [`EXITED`] and the posted reason for any other answer or none.
+pub(crate) fn process_reason_holds(state: u64, reason: u64, posted: u64)
+{
+    let expected = if state == EXITED { reason } else { posted };
+    assert_eq!(
+        process_reason(Some((state, reason)), posted),
+        expected,
+        "a process's end was given the wrong reason"
+    );
+    assert_eq!(
+        process_reason(None, posted),
+        posted,
+        "a failed query replaced the posted reason"
+    );
+}
+
+// ── devmgr_labels: a PCI function word ──────────────────────────────────────
+
+/// [`PciLocation::from_word`] refuses a word with a bit set past bit 31 and
+/// else reads the segment in bits 16..32, the bus in 8..16, the device in
+/// 3..8 and the function in 0..3; the word [`PciLocation::word`] packs of it
+/// reads the same.
+pub(crate) fn pci_location_holds(word: u64)
+{
+    let expected = (word >> 32 == 0).then_some(PciLocation {
+        segment: (word >> 16) as u16,
+        bus: (word >> 8) as u8,
+        device: ((word >> 3) & 0x1F) as u8,
+        function: (word & 0x7) as u8,
+    });
+    assert_eq!(
+        PciLocation::from_word(word),
+        expected,
+        "a PCI function word was misread"
+    );
+    if let Some(pci) = expected
+    {
+        assert_eq!(pci.word(), word, "a PCI function word does not round-trip");
+    }
+}
+
 #[cfg(test)]
 mod tests
 {
@@ -1694,9 +2694,29 @@ mod tests
 
     use std::vec::Vec;
 
-    use super::ipc_holds;
+    use std::string::String;
+
+    use syscall_abi::MSG_CAP_SLOTS_MAX;
+
+    use super::{
+        MAX_INPUT, MAX_WORDS, META_WORDS, WORD, byte, ipc_holds, message, padded, word_of,
+    };
+    use crate::IpcMessage;
+    use crate::devmgr_client::class_name_of;
+    use crate::devmgr_labels::MINT_CLASS_SEND;
+    use crate::log_control::{SetRequest, decode_list_reply};
+    use crate::log_flush::{self as flush, FlushAnswer};
+    use crate::log_query::{HistoryRequest, decode_slots_request, decode_subscribe_request};
     use crate::log_record::Record;
+    use crate::memmgr_grant_layout;
+    use crate::procmgr_labels::{
+        CREATE_ARGV_ENV, CREATE_MEMORY_MAX, create_name, read_verified_name, unpack_child_entry,
+        unpack_list_entry,
+    };
     use crate::procmgr_snapshot::Header;
+    use crate::stop_labels::unpack_candidate;
+    use crate::svcmgr_labels::NAME_MAX;
+    use crate::vfsd_bootstrap::BootDevice;
 
     /// The checked-in inputs of the fuzz target `ipc` of the `kinds` given
     /// (`seeds`, `regressions`).
@@ -1746,5 +2766,156 @@ mod tests
                 .any(|i| Record::decode(i).is_ok_and(|r| r.fields().count() > 0))
         );
         assert!(inputs.iter().any(|i| Header::decode(i).is_some()));
+    }
+
+    // Defect caught: seeds that no longer reach a message one of the
+    // decoders of received messages accepts (a version bump leaves every
+    // request seed refused at its version word), so the search starts from
+    // no input past that decoder's first refusal.
+    #[test]
+    fn the_seeds_reach_each_message_decoder()
+    {
+        let messages: Vec<(IpcMessage, Vec<u64>)> = fuzz_inputs(&["seeds"])
+            .iter()
+            .map(|input| {
+                let mut words = [0u64; MAX_WORDS];
+                for (word, chunk) in words.iter_mut().zip(input.chunks(WORD))
+                {
+                    *word = u64::from_le_bytes(padded(chunk));
+                }
+                let words = words.get(..input.len().div_ceil(WORD)).unwrap_or_default();
+                let at = |i: usize| words.get(i).copied().unwrap_or(0);
+                let cap_count = usize::from(byte(at(1), 0)) % (MSG_CAP_SLOTS_MAX + 1);
+                let caps = words.get(2..).unwrap_or_default();
+                let caps = caps.get(..cap_count).unwrap_or(caps);
+                let data = words.get(META_WORDS..).unwrap_or_default();
+                (message(at(0), caps, data), data.to_vec())
+            })
+            .collect();
+        let reaches =
+            |f: &dyn Fn(&IpcMessage, &[u64]) -> bool| messages.iter().any(|(m, d)| f(m, d));
+        assert!(reaches(&|m, _| decode_slots_request(m).is_ok()));
+        assert!(reaches(&|m, _| HistoryRequest::decode(m).is_ok()));
+        assert!(reaches(&|m, _| SetRequest::decode(m)
+            .is_ok_and(|r| !r.name.is_empty() && !r.settings.is_empty())));
+        assert!(reaches(
+            &|m, _| decode_list_reply(m).is_ok_and(|r| r.is_some())
+        ));
+        assert!(reaches(
+            &|m, _| flush::decode_request(m) == Ok(Some(word_of(m, 2)))
+        ));
+        assert!(reaches(&|m, _| matches!(
+            FlushAnswer::decode(m),
+            Ok(FlushAnswer::Pending { .. })
+        )));
+        assert!(reaches(&|m, _| m.label & CREATE_ARGV_ENV != 0
+            && m.label & CREATE_MEMORY_MAX != 0
+            && create_name(m).is_some()));
+        assert!(reaches(&|m, _| read_verified_name(m).is_some()));
+        assert!(reaches(
+            &|m, _| m.label == MINT_CLASS_SEND && class_name_of(m, 2).is_some()
+        ));
+        assert!(reaches(&|m, _| memmgr_grant_layout(m).is_some()));
+        assert!(reaches(&|_, d| BootDevice::from_words(d)
+            .is_some_and(|b| b.esp.is_some() && b.location.is_some())));
+        assert!(reaches(&|_, d| unpack_candidate(d, 0).is_some()));
+        assert!(reaches(
+            &|_, d| unpack_list_entry(d, 0, &mut [0; NAME_MAX]).is_some()
+        ));
+        assert!(reaches(&|_, d| unpack_child_entry(
+            d,
+            0,
+            &mut [0; NAME_MAX]
+        )
+        .is_some()));
+    }
+
+    /// The seeds of the fuzz target `ipc`, each with its file name.
+    fn named_seeds() -> Vec<(String, Vec<u8>)>
+    {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/ipc/seeds");
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                (name, std::fs::read(&path).unwrap())
+            })
+            .collect()
+    }
+
+    /// The message the fuzz target reads `input` as ([`ipc_holds`]): its
+    /// label, the capabilities its shape word counts, and its data words.
+    fn input_message(input: &[u8]) -> IpcMessage
+    {
+        let input = input.get(..MAX_INPUT).unwrap_or(input);
+        let words: Vec<u64> = input
+            .chunks(WORD)
+            .map(|chunk| u64::from_le_bytes(padded(chunk)))
+            .collect();
+        let shape = words.get(1).copied().unwrap_or(0);
+        let cap_count = usize::from(byte(shape, 0)) % (MSG_CAP_SLOTS_MAX + 1);
+        let caps = words.get(2..).unwrap_or_default();
+        let caps = caps.get(..cap_count).unwrap_or(caps);
+        let data = words.get(META_WORDS..).unwrap_or_default();
+        message(words.first().copied().unwrap_or(0), caps, data)
+    }
+
+    /// The prefixes of the file names of the seeds written for logd's query
+    /// requests, each of which carries `LOG_LABELS_VERSION` in `data[0]`, in
+    /// the order [`request_decoded`] reads them.
+    const REQUEST_PREFIXES: [&str; 3] = ["slots-request", "history-request", "subscribe-request"];
+
+    /// The outcome of the decoder of the request a seed named `name` was
+    /// written for, or `None` for a seed of no logd query request.
+    fn request_decoded(name: &str, msg: &IpcMessage) -> Option<Result<(), u64>>
+    {
+        let [slots, history, subscribe] = REQUEST_PREFIXES;
+        if name.starts_with(slots)
+        {
+            Some(decode_slots_request(msg).map(drop))
+        }
+        else if name.starts_with(history)
+        {
+            Some(HistoryRequest::decode(msg).map(drop))
+        }
+        else if name.starts_with(subscribe)
+        {
+            Some(decode_subscribe_request(msg).map(drop))
+        }
+        else
+        {
+            None
+        }
+    }
+
+    // Defect caught: a bump of `LOG_LABELS_VERSION` that left a request seed
+    // on the old version, so the search started from the version refusal
+    // and never from the request paths the seed was written for.
+    #[test]
+    fn every_log_query_request_seed_is_decoded()
+    {
+        let mut decoded = [0usize; REQUEST_PREFIXES.len()];
+        for (name, bytes) in named_seeds()
+        {
+            let msg = input_message(&bytes);
+            if let Some(outcome) = request_decoded(&name, &msg)
+            {
+                assert_eq!(
+                    outcome,
+                    Ok(()),
+                    "seed {name} is refused by its request's decoder"
+                );
+                for (count, prefix) in decoded.iter_mut().zip(REQUEST_PREFIXES)
+                {
+                    *count += usize::from(name.starts_with(prefix));
+                }
+            }
+        }
+        let [slots, history, _] = decoded;
+        assert!(
+            slots > 0 && history > 0,
+            "no seed of a slots or a history request: {decoded:?}"
+        );
     }
 }

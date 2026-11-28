@@ -20,11 +20,12 @@ the `STREAM_RECORD` payload's encoder `RecordWriter`, decoder `Record`, limits, 
 
 `no_std`; builds inside std's dependency graph through the `rustc-dep-of-std` feature.
 
-The decoders of `log_record`, `log_query`, `procmgr_snapshot`, `svcmgr_labels` and `memmgr_capture`
-read input another process sent, and their contract is one property, `property::ipc_holds`, which
-the fuzz target `ipc` drives, a unit test replays on every checked-in input under `fuzz/ipc/`, and
-the `proofs` module of each of those files proves the decoders' checks to their bounds
-([docs/testing.md](../../docs/testing.md) § Fuzzing, § Bounded verification).
+The decoders of a received message read input another process sent, and their contract is one
+property, `property::ipc_holds`, which the fuzz target `ipc` drives, a unit test replays on every
+checked-in input under `fuzz/ipc/`, and the `proofs` module of each decoder's file proves the
+decoders' checks to their bounds ([docs/testing.md](../../docs/testing.md) § Fuzzing, § Bounded
+verification). The decoders inside the syscall wrappers (`bootstrap`, and the reply checks of
+`devmgr_client`, `devmgr_dma_client` and `procmgr_debug_client`) are not yet in it.
 
 ---
 

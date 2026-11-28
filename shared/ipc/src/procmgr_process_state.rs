@@ -57,6 +57,23 @@ pub fn process_reason(answer: core::option::Option<(u64, u64)>, posted: u64) -> 
     }
 }
 
+#[cfg(kani)]
+mod proofs
+{
+    //! The contract of the reason a process's end is stated by
+    //! (`crate::property`) on every answer and posted reason.
+
+    use crate::property;
+
+    /// Every answer and posted reason give the reason the contract names.
+    /// No loop.
+    #[kani::proof]
+    fn every_answer_gives_its_reason()
+    {
+        property::process_reason_holds(kani::any(), kani::any(), kani::any());
+    }
+}
+
 #[cfg(test)]
 mod tests
 {

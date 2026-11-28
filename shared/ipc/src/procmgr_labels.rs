@@ -1203,6 +1203,87 @@ pub const INIT_REAP_PROBE_HELD: u64 = 2;
 /// them), so the two never collide.
 pub const INIT_REAP_CORRELATOR: u64 = u64::MAX;
 
+#[cfg(kani)]
+mod proofs
+{
+    //! The contract of procmgr's create and `READ_VERIFIED` names and its list
+    //! entries (`crate::property`) on every input up to the bounds below.
+
+    use super::LIST_CHILDREN_WORDS_PER_ENTRY;
+    use crate::property;
+    use crate::svcmgr_labels::NAME_WORDS;
+
+    /// The longest list reply the harness reads: the count, one child entry and
+    /// a word of a second.
+    const LIST_BASE: usize = 1 + LIST_CHILDREN_WORDS_PER_ENTRY + 1;
+
+    /// Every request of up to 8 data words has its create name and its
+    /// `READ_VERIFIED` name read at their places, and its argv/env header
+    /// read exactly; 8 words reach a name block past both optional fields.
+    /// The longest loop is the builder's walk of the capabilities, so an unwind
+    /// bound of `MSG_CAP_SLOTS_MAX + 2` covers it.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn every_request_name_is_read_in_place()
+    {
+        property::procmgr_names_hold(&property::any_message::<8>());
+    }
+
+    /// An entry of any index of any list reply up to `LIST_BASE` words is read
+    /// exactly as a process entry: entry 0 is whole, entry 1
+    /// is cut, later ones are past it, and a shorter reply cuts them at every
+    /// word. The decoder reads an entry by its index, the count `words[0]` and
+    /// the reply's word count only, so a longer reply moves the same bounds.
+    /// The longest loop is the walk of a name's words or of a word's 8 bytes,
+    /// so an unwind bound of `NAME_WORDS + 2` covers it.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn every_process_entry_is_read_exactly()
+    {
+        const _: () = assert!(NAME_WORDS + 2 == 10);
+        let words: [u64; LIST_BASE] = kani::any();
+        let count: usize = kani::any();
+        kani::assume(count <= words.len());
+        property::list_entry_holds(&words[..count], kani::any());
+    }
+
+    /// A process entry read from any list reply up to `LIST_BASE` words
+    /// round-trips. Bounds as for the read.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn every_process_entry_round_trips()
+    {
+        let words: [u64; LIST_BASE] = kani::any();
+        let count: usize = kani::any();
+        kani::assume(count <= words.len());
+        property::list_entry_round_trip_holds(&words[..count], kani::any());
+    }
+
+    /// An entry of any index of any list reply up to `LIST_BASE` words is read
+    /// exactly as a child entry. Bounds as for a process entry.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn every_child_entry_is_read_exactly()
+    {
+        let words: [u64; LIST_BASE] = kani::any();
+        let count: usize = kani::any();
+        kani::assume(count <= words.len());
+        property::child_entry_holds(&words[..count], kani::any());
+    }
+
+    /// A child entry read from any list reply up to `LIST_BASE` words
+    /// round-trips. Bounds as for a process entry.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn every_child_entry_round_trips()
+    {
+        let words: [u64; LIST_BASE] = kani::any();
+        let count: usize = kani::any();
+        kani::assume(count <= words.len());
+        property::child_entry_round_trip_holds(&words[..count], kani::any());
+    }
+}
+
 #[cfg(test)]
 mod tests
 {

@@ -147,6 +147,15 @@ to the measuring thread alone.
   none (x86-64 in CI, under QEMU's TCG), the same refusals with `NotSupported` once a call reaches
   the counters, a configure, a release and a bind refused `NotSupported`, and an unbound read's
   fault.
+- **ktest** `icount::pmu_exact` (Tier I, the benchmark image's boots under icount in CI's `bench`
+  cell; [core/ktest/README.md § Tier I](../../ktest/README.md#tier-i--archrun_icount)): on riscv64,
+  a bound `Instructions` counter in user mode read around two assembly windows whose user-mode
+  instructions are written out, one alone on the CPU and one across a switch to a bound child on
+  the same CPU. At one CPU each count lies within one instruction per `ecall` and per read of the
+  window's instructions: the margin excludes kernel-mode instructions, at least 62 per `ecall`,
+  and the count includes the child's, as § What a value means defines it, so a kernel that counted
+  kernel mode, or that stopped, reset or kept the counter per thread across a switch, fails it.
+  x86-64 has no such test: QEMU's TCG, where CI counts under icount, gives it no counters.
 
 **Under QEMU.** Without icount, QEMU counts a riscv64 hart's `Cycles` and `Instructions` events,
 on the fixed `cycle` and `instret` counters and on a programmable counter configured for either,
@@ -155,7 +164,8 @@ instruction. A value is then the host time the hart spent in those modes, includ
 did not run its vCPU, and it grows with the host's load. Under icount (`cargo xtask run
 --icount`) both events advance one per instruction. A test that counts under TCG, as
 `integration::pmu` and svctest's `pmu_authority` phase do in CI, therefore bounds a count from
-below only.
+below only; one that counts under icount at one CPU, as `icount::pmu_exact` does, bounds it from
+both sides.
 
 ---
 

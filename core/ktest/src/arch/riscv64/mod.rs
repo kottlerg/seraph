@@ -35,6 +35,7 @@ pub mod code_stub;
 mod fp_refusal;
 pub mod fpu;
 mod ioport_syscalls;
+mod pmu_exact;
 mod sbi_call;
 mod sbi_gating;
 mod sbi_shutdown;
@@ -279,6 +280,13 @@ pub fn run_unit(ctx: &TestContext)
         "hw::fp_refused_instruction_faults",
         fp_refusal::refused_instruction_faults(ctx)
     );
+}
+
+/// Run every Tier I case: the exact count of a user-mode instruction counter
+/// under icount.
+pub fn run_icount(ctx: &TestContext)
+{
+    crate::run_test!("icount::pmu_exact", pmu_exact::run(ctx));
 }
 
 /// Run every RISC-V-specific Tier 2 integration scenario.

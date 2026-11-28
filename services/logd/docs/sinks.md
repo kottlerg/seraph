@@ -642,7 +642,7 @@ capability space.
 
 ## Authority to read and steer
 
-*Built (#1494), but for `programs/log` (#1495) and `/svc` (#1501).*
+*Built (#1494, and `programs/log`, #1495), but for `/svc` (#1501).*
 
 - `logd.query` (reads and subscriptions), `logd.follow` (the same, from the external sinks' pool of
   subscriptions) and `logd.control` (sink control) are seed-only names svcmgr mints. `logd.follow`
@@ -651,7 +651,8 @@ capability space.
 - `programs/log` is the interactive client, in the manner of `journalctl` or a network device's
   `show logging`: it shows, filters and follows the history in the console format and lists and sets
   the sinks. It takes the two authorities as bootstrap caps from its spawner, slot 0 the query
-  authority and slot 1 the control authority, either absent (#1495).
+  authority and slot 1 the control authority, either absent
+  ([programs/log/README.md](../../../programs/log/README.md)).
 - A program a user runs has no recipe. The authorities reach it the way files do, as entries of the
   namespace: registry-fs (#75) serves `/svc`, including the seed-only authorities its own recipe
   seeds, and a lookup of such an entry returns a copy of the held, verb-badged SEND. The walk needs
@@ -679,4 +680,5 @@ Each later sink is built against the interface above and changes none of it.
 
 ## Summarized By
 
+[programs/log/README.md](../../../programs/log/README.md),
 [services/logd/README.md](../README.md), [logd IPC interface](ipc-interface.md)

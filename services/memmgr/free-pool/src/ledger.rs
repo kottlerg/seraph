@@ -71,6 +71,7 @@ use crate::disk::SwapSlots;
 use crate::index::{ProcessIndex, WordStore};
 use crate::object_va::ObjectVa;
 use crate::pool::FreePool;
+use crate::short_draw::{ShortDraw, Weighed};
 use crate::{
     CHUNK_BYTES, DEMAND_CHUNK_PAGES, DemandRegion, Evict, FreeRun, PressureBits, PressureLevel,
     PressureSignal, chunk_count, chunk_for, chunk_index, region_contains, regions_overlap,
@@ -269,7 +270,7 @@ pub struct Victim
 struct Sweep<'a, H, P>
 {
     harvest: H,
-    prefer: P,
+    rank: P,
     victims: &'a mut [Victim],
     found: usize,
     left: u64,
@@ -344,8 +345,9 @@ pub struct Ledger<S, W>
     committed_swapped: u64,
     /// Whether a committed draw found too few free pages since the draw room
     /// last opened ([`Self::note_short_draw`], [`Self::clear_short_draw`]),
-    /// which makes memmgr evict for frames ([`Self::frames_short`]).
-    short_draw: bool,
+    /// which makes memmgr evict for frames ([`Self::frames_short`]), and the
+    /// chunks background eviction may not take, or may take hot, until then.
+    short: ShortDraw,
     /// Evictions begun ([`Ledger::begin_evict`]), a count that only moves up,
     /// wrapping: every eviction, background or direct, ending compressed, raw
     /// or cancelled, starts there.
@@ -395,7 +397,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             slots: SwapSlots::new(swap_words),
             disk_pages: 0,
             committed_swapped: 0,
-            short_draw: false,
+            short: ShortDraw::new(),
             evictions: 0,
             zero_frames: NODE_NULL,
             zero_frame_count: 0,
@@ -628,7 +630,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     pub fn frames_short(&self, floor: u64, band: u64) -> bool
     {
         let free = self.pool.free_pages();
-        (free < self.promised || self.short_draw) && free <= floor.saturating_add(band)
+        (free < self.promised || self.short.latched()) && free <= floor.saturating_add(band)
     }
 
     /// Whether a committed draw found too few free pages since the draw room
@@ -637,14 +639,72 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     #[must_use]
     pub const fn draw_short(&self) -> bool
     {
-        self.short_draw
+        self.short.latched()
     }
 
     /// Record that a committed draw found too few free pages, so memmgr
-    /// evicts for frames until the draw room opens ([`Self::frames_short`]).
-    pub fn note_short_draw(&mut self)
+    /// evicts for frames until the draw room opens ([`Self::frames_short`]);
+    /// `spare`, a region and the base of a chunk of it, names the chunk its
+    /// fault backs, which background eviction then does not take
+    /// ([`ShortDraw::note`]).
+    pub fn note_short_draw(&mut self, spare: Option<(NodeIdx, u64)>)
     {
-        self.short_draw = true;
+        self.short.note(self.pass, spare);
+    }
+
+    /// Protect the committed chunk of region `reg` at `base`, just restored,
+    /// from background eviction until the draw room opens, while a committed
+    /// draw is short ([`ShortDraw::protect`]).
+    pub fn protect_restored(&mut self, reg: NodeIdx, base: u64)
+    {
+        self.short.protect(reg, base);
+    }
+
+    /// Whether the short draw protects the chunk of region `reg` at `base`
+    /// from background eviction ([`ShortDraw::protects`]).
+    #[must_use]
+    pub fn short_draw_protects(&self, reg: NodeIdx, base: u64) -> bool
+    {
+        self.short.protects(reg, base)
+    }
+
+    /// How background eviction weighs the victim `v` in a pool of
+    /// `pool_total` pages at pressure `level`, with `band` the band above
+    /// the growth floor within which it evicts for frames
+    /// ([`crate::short_draw::take`]).
+    #[must_use]
+    pub fn weigh(&self, v: &Victim, pool_total: u64, level: PressureLevel, band: u64) -> Weighed
+    {
+        Weighed {
+            age: self.chunk_at(v.reg, v.page_base).age(),
+            background: self.evicts_in_background(v.reg, pool_total, level, band),
+            opens: self.frames_short(self.growth_floor(pool_total), band)
+                && self.evicting_opens(v.reg, pool_total)
+                && self.above_floor(v.rec, v.reg, v.page_base),
+            protected: self.short.protects(v.reg, v.page_base),
+        }
+    }
+
+    /// Record that background eviction found the victim weighed `w`: one
+    /// that holds off a short draw's taking a chunk accessed since the last
+    /// sweep ([`Weighed::holds_off_hot`]) restarts that wait
+    /// ([`ShortDraw::note_aged_victim`]).
+    pub fn note_found(&mut self, w: &Weighed)
+    {
+        if w.holds_off_hot()
+        {
+            self.short.note_aged_victim(self.pass);
+        }
+    }
+
+    /// Whether background eviction may take, for a short draw, a chunk
+    /// accessed since the last sweep: a whole clock pass has ended with no
+    /// victim that holds off a hot one ([`Weighed::holds_off_hot`],
+    /// [`ShortDraw::takes_hot`]).
+    #[must_use]
+    pub const fn short_draw_takes_hot(&self) -> bool
+    {
+        self.short.takes_hot(self.pass)
     }
 
     /// Record that the draw room opened, room for any one committed draw
@@ -652,7 +712,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// draw short since is noted again ([`Self::note_short_draw`]).
     pub fn clear_short_draw(&mut self)
     {
-        self.short_draw = false;
+        self.short.clear();
     }
 
     /// The free pages outside `promised` that a charge to a node outside the
@@ -4420,7 +4480,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// other in proportion to its reclaim rate), in record order and,
     /// within a record, in address order, and write each chunk found idle for
     /// `idle_sweeps` sweeps ([`ChunkEntry::is_idle`]) into `victims` until it
-    /// is full ([`Ledger::sweep_preferring`] with no region preferred). A step
+    /// is full ([`Ledger::sweep_ranked`] with every victim ranked alike). A step
     /// is a chunk swept, or a region or
     /// record passed; a span read is swept whole, so a slice passes `budget`
     /// by at most one span's chunks. Each span of up to [`SWEEP_SPAN_CHUNKS`] chunks from a
@@ -4444,21 +4504,21 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         idle_sweeps: u8,
     ) -> usize
     {
-        self.sweep_preferring(hand, budget, harvest, victims, idle_sweeps, |_, _| false)
+        self.sweep_ranked(hand, budget, harvest, victims, idle_sweeps, |_, _| 0)
     }
 
-    /// [`Ledger::sweep`], where once `victims` is full a victim of a region
-    /// `prefer(self, region)` names takes the place of one of a region it does
-    /// not, so the victims a caller needs are not crowded out by those found
-    /// before them in the slice.
-    pub fn sweep_preferring(
+    /// [`Ledger::sweep`], where once `victims` is full a victim found takes
+    /// the place of the first of those of the lowest `rank(self, victim)` when
+    /// it ranks higher, so the victims a caller needs most are not crowded out
+    /// by those found before them in the slice.
+    pub fn sweep_ranked(
         &mut self,
         hand: &mut ClockHand,
         budget: u64,
         harvest: impl FnMut(u64, u64, u64, &mut [u8]) -> bool,
         victims: &mut [Victim],
         idle_sweeps: u8,
-        prefer: impl Fn(&Self, NodeIdx) -> bool,
+        rank: impl Fn(&Self, &Victim) -> u8,
     ) -> usize
     {
         let Some(mut rec) = self.resume(hand)
@@ -4474,7 +4534,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         };
         let mut s = Sweep {
             harvest,
-            prefer,
+            rank,
             victims,
             found: 0,
             left: budget,
@@ -4534,7 +4594,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// evicted or none from `va` has an entry, else harvest the span from the
     /// first that has one through `aspace` and sweep each of its chunks.
     /// Returns where the sweep goes on: past the span, or past the region.
-    fn sweep_region<H: FnMut(u64, u64, u64, &mut [u8]) -> bool, P: Fn(&Self, NodeIdx) -> bool>(
+    fn sweep_region<H: FnMut(u64, u64, u64, &mut [u8]) -> bool, P: Fn(&Self, &Victim) -> u8>(
         &mut self,
         s: &mut Sweep<'_, H, P>,
         rec: NodeIdx,
@@ -4611,10 +4671,20 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
                     *v = victim;
                     s.found = s.found.saturating_add(1);
                 }
-                else if (s.prefer)(self, reg)
-                    && let Some(v) = s.victims.iter_mut().find(|v| !(s.prefer)(self, v.reg))
+                else
                 {
-                    *v = victim;
+                    let lowest = s
+                        .victims
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, v)| (s.rank)(self, v))
+                        .map(|(at, v)| (at, (s.rank)(self, v)));
+                    if let Some((at, low)) = lowest
+                        && (s.rank)(self, &victim) > low
+                        && let Some(v) = s.victims.get_mut(at)
+                    {
+                        *v = victim;
+                    }
                 }
             }
             index = i.saturating_add(1);
@@ -6594,6 +6664,75 @@ mod tests
     }
 
     #[test]
+    fn outside_a_short_draw_a_slice_keeps_and_orders_its_victims_by_the_preference_rule()
+    {
+        use crate::short_draw::Selection;
+        let mut l = roomy_ledger(10_000);
+        let rec = l.insert_process(1, NodeSpec::TOP).unwrap();
+        l.set_aspace_cap(rec, 7);
+        register_slots(&mut l, 64);
+        let open = l
+            .add_region(rec, region(BASE, 3 * CHUNK), Commit::Uncommitted)
+            .unwrap();
+        let com = l
+            .add_region(rec, region(BASE + 4 * CHUNK, 2 * CHUNK), Commit::Committed)
+            .unwrap();
+        let tail = l
+            .add_region(
+                rec,
+                region(BASE + 8 * CHUNK, 2 * CHUNK),
+                Commit::Uncommitted,
+            )
+            .unwrap();
+        for c in 0..3
+        {
+            back_whole(&mut l, rec, open, c);
+        }
+        back_whole(&mut l, rec, com, 4);
+        back_whole(&mut l, rec, com, 5);
+        back_whole(&mut l, rec, tail, 8);
+        let mut harvest = |_: u64, _: u64, _: u64, _: &mut [u8]| true;
+        // Every chunk, in the order a sweep finds it.
+        let mut all = [Victim::default(); 8];
+        let n = l.sweep(&mut ClockHand::default(), 1000, &mut harvest, &mut all, 0);
+        assert_eq!(n, 6);
+        let all = &all[..n];
+        // The rule a slice applies outside a short draw: once the list is
+        // full, a victim of a preferred region takes the place of the first of
+        // a region not preferred, and the job slots take the list in order.
+        let prefer = |reg: NodeIdx| reg == com;
+        for size in 1..=6
+        {
+            let mut expect = Vec::new();
+            for v in all
+            {
+                if expect.len() < size
+                {
+                    expect.push(*v);
+                }
+                else if prefer(v.reg)
+                    && let Some(at) = expect.iter().position(|k: &Victim| !prefer(k.reg))
+                {
+                    expect[at] = *v;
+                }
+            }
+            let mut victims = [Victim::default(); 6];
+            let rank = |_: &Ledger<VecStore, VecWords>, v: &Victim| u8::from(prefer(v.reg));
+            let found = l.sweep_ranked(
+                &mut ClockHand::default(),
+                1000,
+                &mut harvest,
+                &mut victims[..size],
+                0,
+                rank,
+            );
+            let found = &mut victims[..found];
+            Selection::Sweep.order(found, |v| rank(&l, v));
+            assert_eq!(found, &expect[..], "a list of {size}");
+        }
+    }
+
+    #[test]
     fn a_full_sweep_gives_a_victim_of_a_preferred_region_the_place_of_another()
     {
         let mut l = roomy_ledger(10_000);
@@ -6620,15 +6759,179 @@ mod tests
         assert_eq!((victims[0].reg, victims[0].page_base), (open, BASE));
         // Preferring the committed region, its chunk takes that place.
         let mut hand = ClockHand::default();
-        let prefer = |_: &Ledger<VecStore, VecWords>, reg: NodeIdx| reg == com;
+        let rank = |_: &Ledger<VecStore, VecWords>, v: &Victim| u8::from(v.reg == com);
         assert_eq!(
-            l.sweep_preferring(&mut hand, 1000, &mut harvest, &mut victims, 0, prefer),
+            l.sweep_ranked(&mut hand, 1000, &mut harvest, &mut victims, 0, rank),
             1
         );
         assert_eq!(
             (victims[0].reg, victims[0].page_base),
             (com, BASE + 4 * CHUNK)
         );
+    }
+
+    /// A ledger of a pool of `total` pages, its reserve four chunks, holding
+    /// a record with three uncommitted chunks at `BASE`, short of a full
+    /// restore headroom, and a committed region from `BASE + 8 * CHUNK` drawn
+    /// down until its draw room is short of a chunk, a draw then found short
+    /// (a held commit overrun). Returns the record, the uncommitted and
+    /// committed regions, and the chunk after the last committed one backed.
+    fn short_draw_ledger(total: u64) -> (Ledger<VecStore, VecWords>, [NodeIdx; 3], u64)
+    {
+        let mut l = roomy_ledger(total);
+        let rec = l.insert_process(1, NodeSpec::TOP).unwrap();
+        l.set_aspace_cap(rec, 7);
+        register_slots(&mut l, total);
+        let open = l
+            .add_region(rec, region(BASE, 4 * CHUNK), Commit::Uncommitted)
+            .unwrap();
+        let com = l
+            .add_region(
+                rec,
+                region(BASE + 8 * CHUNK, 256 * CHUNK),
+                Commit::Committed,
+            )
+            .unwrap();
+        for c in 0..3
+        {
+            back_whole(&mut l, rec, open, c);
+        }
+        let mut c = 8;
+        while l.draw_room(l.growth_floor(total)) >= 16
+        {
+            back_whole(&mut l, rec, com, c);
+            c += 1;
+        }
+        l.note_short_draw(None);
+        (l, [rec, open, com], c)
+    }
+
+    #[test]
+    fn an_idle_chunk_its_node_floor_keeps_does_not_hold_off_a_hot_victim()
+    {
+        let total = 4096;
+        let (mut l, _, _) = short_draw_ledger(total);
+        let band = crate::band(total).max(16);
+        // Another process's two idle committed chunks, under a floor that
+        // lets the clock sweep its node but keeps either chunk from eviction.
+        let b = l.insert_process(2, NodeSpec::TOP).unwrap();
+        l.set_aspace_cap(b, 8);
+        let b_reg = l
+            .add_region(b, region(BASE, 2 * CHUNK), Commit::Committed)
+            .unwrap();
+        back_whole(&mut l, b, b_reg, 0);
+        back_whole(&mut l, b, b_reg, 1);
+        let b_node = l.record(b).unwrap().budget;
+        l.set_node_reclaim(b_node, 20, 100);
+        assert!(!l.above_floor(b, b_reg, BASE));
+        // The writer touches every chunk of its own.
+        let mut harvest = |aspace: u64, _: u64, _: u64, bitmap: &mut [u8]| {
+            if aspace == 7
+            {
+                bitmap.fill(0xff);
+            }
+            true
+        };
+        let mut victims = [Victim::default(); 8];
+        let mut found_b = false;
+        for _ in 0..3
+        {
+            let mut hand = ClockHand::default();
+            let found = l.sweep(&mut hand, 100_000, &mut harvest, &mut victims, 1);
+            for v in &victims[..found]
+            {
+                found_b |= v.rec == b;
+                let w = l.weigh(v, total, PressureLevel::Critical, band);
+                assert!(!w.opens);
+                l.note_found(&w);
+            }
+        }
+        // The floored chunks are found, and the wait for a hot victim ends
+        // all the same.
+        assert!(found_b);
+        assert!(l.short_draw_takes_hot());
+    }
+
+    #[test]
+    fn a_short_draw_with_no_cold_committed_chunk_opens_its_room_with_a_younger_one()
+    {
+        use crate::short_draw::{Take, take, warm_budget};
+        let total = 4096;
+        let (mut l, [rec, open, com], drawn) = short_draw_ledger(total);
+        let band = crate::band(total).max(16);
+        assert!(l.frames_short(l.growth_floor(total), band));
+        assert!(!l.short_draw_takes_hot());
+        // The writer touches every committed chunk between sweeps.
+        let com_va = BASE + 8 * CHUNK..BASE + 264 * CHUNK;
+        let mut harvest = |_: u64, va: u64, _: u64, bitmap: &mut [u8]| {
+            if com_va.contains(&va)
+            {
+                bitmap.fill(0xff);
+            }
+            true
+        };
+        let weigh = |l: &Ledger<VecStore, VecWords>, v: &Victim| {
+            l.weigh(v, total, PressureLevel::Critical, band)
+        };
+        let rank = |l: &Ledger<VecStore, VecWords>, v: &Victim| weigh(l, v).rank();
+        // Two whole passes idle for a sweep find only the uncommitted chunks,
+        // whose eviction opens no room, and no cold victim background eviction
+        // takes: the clock alone never serves the draw.
+        let mut victims = [Victim::default(); 8];
+        for _ in 0..2
+        {
+            let mut hand = ClockHand::default();
+            let found = l.sweep_ranked(&mut hand, 100_000, &mut harvest, &mut victims, 1, rank);
+            assert_eq!(found, 3);
+            for v in &victims[..found]
+            {
+                let w = weigh(&l, v);
+                assert!(v.reg == open && take(w, 0) == Take::No);
+                l.note_found(&w);
+            }
+        }
+        // Evicting the uncommitted chunks raises the floor with the free pages:
+        // the room stays short.
+        let room = l.draw_room(l.growth_floor(total));
+        assert!(room < 16);
+        for (c, job) in (0..3).zip(1..)
+        {
+            swap_out(&mut l, rec, open, c, job, 0);
+            assert_eq!(l.draw_room(l.growth_floor(total)), room);
+        }
+        // With a whole pass gone by finding no opening victim idle for a sweep,
+        // the clock takes a committed chunk accessed since the last sweep, one
+        // at a time within the room's deficit, until the room opens.
+        assert!(l.short_draw_takes_hot());
+        let mut evicted = 0;
+        while l.draw_room(l.growth_floor(total)) < 16
+        {
+            let mut hand = ClockHand::default();
+            let found = l.sweep_ranked(&mut hand, 100_000, &mut harvest, &mut victims, 0, rank);
+            let budget = warm_budget(l.draw_room(l.growth_floor(total)), 16, 0);
+            let v = *victims[..found]
+                .iter()
+                .find(|v| take(weigh(&l, v), budget) == Take::Warm)
+                .unwrap();
+            // Without a short draw's budget the same victim is no job.
+            assert_eq!(take(weigh(&l, &v), 0), Take::No);
+            let c = (v.page_base - BASE) / CHUNK;
+            assert!(v.reg == com && (8..drawn).contains(&c));
+            swap_out(&mut l, rec, com, c, 4, 4);
+            evicted += 1;
+            assert!(evicted <= 2);
+        }
+        // A chunk the short draw protects is not taken.
+        let spare = BASE + 8 * CHUNK;
+        l.note_short_draw(Some((com, spare)));
+        let v = Victim {
+            rec,
+            reg: com,
+            page_base: spare,
+        };
+        assert_eq!(take(weigh(&l, &v), 1), Take::No);
+        l.clear_short_draw();
+        assert!(!l.short_draw_protects(com, spare));
     }
 
     #[test]
@@ -7262,7 +7565,7 @@ mod tests
         // With the frames covering `promised`, memmgr evicts for frames only
         // once a draw found too few, and until the draw room opens.
         assert!(!l.frames_short(floor, 16));
-        l.note_short_draw();
+        l.note_short_draw(None);
         assert!(l.frames_short(floor, 16));
         assert!(!l.frames_short(floor - 1, 0));
         l.clear_short_draw();

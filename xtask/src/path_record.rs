@@ -234,8 +234,8 @@ enum Group
     /// A run of windows of one site: a loop that reads the counter at the
     /// same two addresses on every iteration.
     Loop(Range<usize>),
-    /// `rounds` rounds of `period` windows each, the `period` sites
-    /// distinct and the same in every round: a loop that reads the counter
+    /// `rounds` rounds of `period` windows each, every round opened and
+    /// closed at the same two addresses ([`chain_at`]): a loop that reads the counter
     /// `2 * period` times per iteration and reports every leg between two
     /// consecutive reads, then the total from the first read to the last.
     Chain(Chain),
@@ -278,8 +278,9 @@ struct Miss
 ///
 /// A benchmark that times the legs of one round trip reads the counter more
 /// than twice per iteration (`ktest.fault_round_trip placement=same`: the
-/// child's read, the handler's two, the child's again), so its windows are
-/// rounds of distinct sites repeated, a chain ([`Group::Chain`]), and its
+/// child's read, the handler's two, the child's again), so its windows fall
+/// into rounds opened and closed at the same two sites, a chain
+/// ([`Group::Chain`]), and its
 /// lines are every leg between two consecutive reads of a round, then the
 /// total from the round's first read to its last. Each leg's line takes the
 /// last `n` rounds' spans of that leg, the rounds before them its warm-up.
@@ -470,32 +471,30 @@ fn groups(windows: &[Window]) -> Vec<Group>
     out
 }
 
-/// The shortest chain starting at window `at`: its period, of distinct
-/// sites, and its rounds, at least two; `None` when none starts there.
+/// The shortest chain starting at window `at`: its period and its rounds, at
+/// least two; `None` when none starts there. A round is `period` windows
+/// that are not all of one site, and the rounds after it repeat its first
+/// read's address and its last read's: the reads that open and close an
+/// iteration of the benchmark's loop. The reads between them may differ from
+/// round to round, as a handler's first round trip takes another path than
+/// the rest.
 fn chain_at(windows: &[Window], at: usize) -> Option<(usize, usize)>
 {
     (2..=MAX_CHAIN_PERIOD).find_map(|period| {
         let round = windows.get(at..at.checked_add(period)?)?;
-        let distinct = round.iter().enumerate().all(|(i, w)| {
-            round
-                .iter()
-                .skip(i.saturating_add(1))
-                .all(|o| o.site != w.site)
-        });
-        if !distinct
+        let (first, last) = (round.first()?, round.last()?);
+        if round.iter().all(|w| w.site == first.site)
         {
             return None;
         }
-        let repeated = (at.checked_add(period)?..windows.len())
-            .take_while(|&i| {
-                let earlier = i.checked_sub(period).and_then(|e| windows.get(e));
-                windows
-                    .get(i)
-                    .zip(earlier)
-                    .is_some_and(|(w, e)| w.site == e.site)
+        let rounds = windows
+            .get(at..)?
+            .chunks_exact(period)
+            .take_while(|w| {
+                w.first().is_some_and(|o| o.site.0 == first.site.0)
+                    && w.last().is_some_and(|c| c.site.1 == last.site.1)
             })
             .count();
-        let rounds = repeated.checked_div(period)?.checked_add(1)?;
         (rounds >= 2).then_some((period, rounds))
     })
 }
@@ -828,18 +827,28 @@ R 1000 1 14
     }
 
     /// The windows of `rounds`, each the four reads of one round trip
-    /// (values from a counter starting at 0, the reads at sites 1 to 4), as
-    /// `windows` pairs them: the first two reads, then the last two.
+    /// (values from a counter starting at 0, the reads at sites 1 to 4, the
+    /// first round's middle two at 12 and 13, as a first round trip's handler
+    /// reads on another path), as `windows` pairs them: the first two reads,
+    /// then the last two.
     fn chain(rounds: &[[u64; 4]]) -> Vec<Window>
     {
         let mut ws = Vec::new();
         let mut at = 0u64;
         let mut index = 0usize;
-        for legs in rounds
+        for (round, legs) in rounds.iter().enumerate()
         {
             let mut reads = Vec::new();
             for (site, leg) in (1u64..).zip([0].iter().chain(&legs[..3]))
             {
+                let site = if round == 0 && (site == 2 || site == 3)
+                {
+                    site + 10
+                }
+                else
+                {
+                    site
+                };
                 at += leg;
                 reads.push((index, site, at));
                 index += 1;

@@ -2207,10 +2207,11 @@ accounts the record offline:
    division must give each line exactly its summary (`n`, `min`, `p50`, `p90`, `p99`,
    `max`). A benchmark that times the legs of one round trip reads the counter more than twice
    per iteration (`ktest.fault_round_trip placement=same`: the child, the handler twice, the
-   child again), so its windows repeat a round of distinct sites, a chain: its lines are each leg
-   between two consecutive reads of a round, then the total from the round's first read to its
-   last, each taking the last `n` rounds' spans of its leg. Windows that read as a chain and
-   divide no way as one are divided as loops of one window each.
+   child again), so its windows fall into rounds that open and close at the same two addresses,
+   a chain, whatever path the reads between take (the first round trip's handler takes another):
+   its lines are each leg between two consecutive reads of a round, then the total from the
+   round's first read to its last, each taking the last `n` rounds' spans of its leg. Windows
+   that read as a chain and divide no way as one are divided as loops of one window each.
 3. **Checks.** Each window of a gated line (`bench-check`'s gating rows of the icount mode)
    must retire exactly its sample: its instructions, less the attempts the counter did not
    count. Its p50 must lie within the gate's band of the reference count. The account takes the

@@ -9,7 +9,7 @@
 //!
 //! A crate opts in with `log-lint = true` in its manifest's
 //! `[package.metadata.seraph]` table. The lint reads the first string literal of each log
-//! call ([`LOG_MACROS`], init's `logging::log`, logd's `self_log`), after a
+//! call ([`LOG_MACROS`] and the functions [`log_function`] names), after a
 //! leading level (`warn:`), and reports each [`Property`] it breaks. What a message
 //! says (one event, no explanation, a value's unit, the same words for one event, its level)
 //! needs a reader, and review judges it.
@@ -538,6 +538,38 @@ impl Cursor
         }
     }
 
+    /// Skips one call argument and the comma after it: up to the first `,` outside brackets, or to
+    /// the call's closing bracket, which it leaves unconsumed.
+    fn skip_argument(&mut self)
+    {
+        let mut depth = 0usize;
+        while let Some(c) = self.peek(0)
+        {
+            if depth == 0 && matches!(c, ',' | ')' | ']' | '}')
+            {
+                if c == ','
+                {
+                    self.bump();
+                }
+                return;
+            }
+            if let Some((prefix, hashes)) = self.literal_start()
+            {
+                self.string_literal(prefix, hashes);
+                continue;
+            }
+            if matches!(c, '(' | '[' | '{')
+            {
+                depth = depth.saturating_add(1);
+            }
+            else if matches!(c, ')' | ']' | '}')
+            {
+                depth = depth.saturating_sub(1);
+            }
+            self.bump();
+        }
+    }
+
     fn identifier(&mut self) -> String
     {
         let mut ident = String::new();
@@ -569,23 +601,61 @@ impl Cursor
     }
 }
 
-/// Whether `name`, qualified by the path segment `qualifier`, is a log function: init's
-/// `logging::log` or logd's `self_log`.
-fn is_log_function(qualifier: Option<&str>, name: &str) -> bool
+/// Whether a source file calls init's `log` by its bare name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BareLog
 {
-    match name
+    /// The file imports `log` from a `logging` module, or defines `fn log(`.
+    Logging,
+    /// It does neither, so a bare `log(` is some other function.
+    Other,
+}
+
+impl BareLog
+{
+    fn of(src: &str) -> Self
     {
-        "log" => qualifier == Some("logging"),
-        "self_log" => true,
-        _ => false,
+        let imported = src.split("logging::").skip(1).any(|rest| {
+            rest.split_once(';').is_some_and(|(items, _)| {
+                items
+                    .split([',', '{', '}'])
+                    .any(|item| item.trim() == "log")
+            })
+        });
+        if imported || src.contains("fn log(")
+        {
+            Self::Logging
+        }
+        else
+        {
+            Self::Other
+        }
     }
 }
 
-/// The allow comments of the comment block being read, and the line it last reached.
+/// The number of arguments before the message when `name`, qualified by the path segment
+/// `qualifier`, is a log function: init's `logging::log` (bare where [`BareLog::Logging`]), logd's
+/// `self_log` and `retain_own` (after its level), and the `fatal` of the kernel and of logd;
+/// `None` for any other function.
+fn log_function(qualifier: Option<&str>, name: &str, bare_log: BareLog) -> Option<usize>
+{
+    match name
+    {
+        "log" if qualifier == Some("logging") => Some(0),
+        "log" if qualifier.is_none() && bare_log == BareLog::Logging => Some(0),
+        "self_log" | "fatal" => Some(0),
+        "retain_own" => Some(1),
+        _ => None,
+    }
+}
+
+/// The allow comments of the comment block being read, the line it last reached, and the first
+/// line after it that holds code.
 #[derive(Default)]
 struct AllowBlock
 {
     last_line: usize,
+    first_code_line: Option<usize>,
     allows: Vec<Allow>,
 }
 
@@ -595,9 +665,11 @@ impl AllowBlock
     /// starts a new one; the allows of the block it ends stood above no call and are reported.
     fn comment(&mut self, line: usize, body: &str, reports: &mut Vec<Report>)
     {
-        if self.last_line.saturating_add(1) != line && self.last_line != line
+        let next = self.last_line.saturating_add(1) == line || self.last_line == line;
+        if !next || self.first_code_line.is_some()
         {
             self.abandon(reports);
+            self.first_code_line = None;
         }
         self.last_line = line;
         if let Some(text) = body.trim_start().strip_prefix(ALLOW_PREFIX)
@@ -607,10 +679,21 @@ impl AllowBlock
         }
     }
 
-    /// The allows of a block that ends on the line above `line`, taken for a call there.
+    /// Notes a token of code at `line`.
+    fn code(&mut self, line: usize)
+    {
+        if self.first_code_line.is_none()
+        {
+            self.first_code_line = Some(line);
+        }
+    }
+
+    /// The allows of a block that ends on the line above `line`, taken for a call there: only
+    /// when no code stands between the block and the call's line.
     fn take_for(&mut self, line: usize) -> Vec<Allow>
     {
-        if self.last_line.saturating_add(1) == line
+        let no_code_between = self.first_code_line.is_none_or(|code| code == line);
+        if self.last_line.saturating_add(1) == line && no_code_between
         {
             std::mem::take(&mut self.allows)
         }
@@ -677,6 +760,7 @@ fn scan(src: &str) -> (Vec<Call>, Vec<Report>)
     let mut reports = Vec::new();
     let mut block = AllowBlock::default();
     let mut qualifier: Option<String> = None;
+    let bare_log = BareLog::of(src);
     while let Some(c) = cursor.peek(0)
     {
         if c.is_whitespace()
@@ -697,17 +781,20 @@ fn scan(src: &str) -> (Vec<Call>, Vec<Report>)
         }
         else if let Some((prefix, hashes)) = cursor.literal_start()
         {
+            block.code(cursor.line);
             cursor.string_literal(prefix, hashes);
             qualifier = None;
         }
         else if c == '\''
         {
+            block.code(cursor.line);
             cursor.char_or_lifetime();
             qualifier = None;
         }
         else if c == '_' || c.is_alphabetic()
         {
             let line = cursor.line;
+            block.code(line);
             let ident = cursor.identifier();
             if cursor.starts_with("::")
             {
@@ -715,14 +802,17 @@ fn scan(src: &str) -> (Vec<Call>, Vec<Report>)
                 qualifier = Some(ident);
                 continue;
             }
-            if open_call(&mut cursor, qualifier.take().as_deref(), &ident)
-                && let Some(call) = call_arguments(&mut cursor, line, &mut block, &mut reports)
+            if let Some(before) =
+                open_call(&mut cursor, qualifier.take().as_deref(), &ident, bare_log)
+                && let Some(call) =
+                    call_arguments(&mut cursor, line, before, &mut block, &mut reports)
             {
                 calls.push(call);
             }
         }
         else
         {
+            block.code(cursor.line);
             cursor.bump();
             qualifier = None;
         }
@@ -731,9 +821,15 @@ fn scan(src: &str) -> (Vec<Call>, Vec<Report>)
     (calls, reports)
 }
 
-/// Whether the identifier just read, `ident` qualified by `qualifier`, opens a log call; when it
-/// does, consumes the `!` and the opening delimiter of a macro, or the `(` of a function.
-fn open_call(cursor: &mut Cursor, qualifier: Option<&str>, ident: &str) -> bool
+/// When the identifier just read, `ident` qualified by `qualifier`, opens a log call, the number
+/// of arguments before its message, the `!` and the opening delimiter of a macro, or the `(` of a
+/// function, consumed; `None` when it opens none.
+fn open_call(
+    cursor: &mut Cursor,
+    qualifier: Option<&str>,
+    ident: &str,
+    bare_log: BareLog,
+) -> Option<usize>
 {
     if LOG_MACROS.contains(&ident) && cursor.peek(0) == Some('!')
     {
@@ -742,16 +838,17 @@ fn open_call(cursor: &mut Cursor, qualifier: Option<&str>, ident: &str) -> bool
         if matches!(cursor.peek(0), Some('(' | '[' | '{'))
         {
             cursor.bump();
-            return true;
+            return Some(0);
         }
-        return false;
+        return None;
     }
-    if is_log_function(qualifier, ident) && cursor.peek(0) == Some('(')
+    let before = log_function(qualifier, ident, bare_log)?;
+    if cursor.peek(0) == Some('(')
     {
         cursor.bump();
-        return true;
+        return Some(before);
     }
-    false
+    None
 }
 
 /// Reads a log call's leading level and first string literal, the cursor past its opening
@@ -759,11 +856,16 @@ fn open_call(cursor: &mut Cursor, qualifier: Option<&str>, ident: &str) -> bool
 fn call_arguments(
     cursor: &mut Cursor,
     line: usize,
+    before: usize,
     block: &mut AllowBlock,
     reports: &mut Vec<Report>,
 ) -> Option<Call>
 {
     let allows = block.take_for(line);
+    for _ in 0..before
+    {
+        cursor.skip_argument();
+    }
     cursor.skip_trivia();
     let level = cursor.level();
     cursor.skip_trivia();
@@ -773,8 +875,8 @@ fn call_arguments(
         // A call whose message is not a literal has nothing to judge; its allows suppress
         // nothing.
         let mut held = AllowBlock {
-            last_line: 0,
             allows,
+            ..AllowBlock::default()
         };
         held.abandon(reports);
         return None;
@@ -1156,10 +1258,26 @@ mod tests
     #[test]
     fn the_scan_takes_inits_and_logds_log_functions_but_no_other_log_function()
     {
-        let src = "logging::log(\"a\");\nself_log(\"b\");\nother::log(\"c\");\nlog(\"d\");\nself_log(buf);\n";
+        let src = concat!(
+            "logging::log(\"a\");\nself_log(\"b\");\nother::log(\"c\");\nlog(\"d\");\n",
+            "self_log(buf);\nfatal(\"e\");\nretain_own(LEVEL_WARN, b\"f\");\n",
+            "retain_own(level(1, 2), b\"g\");\nretain_own(LEVEL_WARN, buf.as_bytes());\n",
+        );
         let (calls, _) = scan(src);
         let texts: Vec<&str> = calls.iter().map(|c| c.text.as_str()).collect();
-        assert_eq!(texts, ["a", "b"]);
+        assert_eq!(texts, ["a", "b", "e", "f", "g"]);
+    }
+
+    #[test]
+    fn a_bare_log_call_is_read_where_the_file_imports_or_defines_inits_log()
+    {
+        let imported = "use crate::logging::{log, log_parts};\nfn f() { log(\"a\"); }\n";
+        let defined = "pub fn log(msg: &str) {}\nfn f() { log(\"b\"); }\n";
+        let other = "use crate::logging::log_parts;\nfn f() { log(\"c\"); }\n";
+        let texts = |src| -> Vec<String> { scan(src).0.into_iter().map(|c| c.text).collect() };
+        assert_eq!(texts(imported), ["a"]);
+        assert_eq!(texts(defined), ["b"]);
+        assert_eq!(texts(other), Vec::<String>::new());
     }
 
     #[test]
@@ -1194,6 +1312,18 @@ mod tests
         let detached = "// log-lint: allow(capitalised) matched by a case\n\nlog!(\"Ready\");\n";
         assert_eq!(
             findings(detached),
+            [
+                (1, Finding::UnusedAllow(Property::Capitalised)),
+                (3, Finding::Breaks(Property::Capitalised)),
+            ]
+        );
+        let code_between = concat!(
+            "// log-lint: allow(capitalised) matched by a case\n",
+            "let x = f(); // a note\n",
+            "log!(\"Ready\");\n",
+        );
+        assert_eq!(
+            findings(code_between),
             [
                 (1, Finding::UnusedAllow(Property::Capitalised)),
                 (3, Finding::Breaks(Property::Capitalised)),

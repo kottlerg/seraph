@@ -131,8 +131,9 @@ log messages of every crate whose manifest sets `log-lint = true` in its
 over each component before it builds it.
 
 The log message lint reads the first string literal of each log call (`log!`, the kernel's
-`kprintln*!`, `dump_println!` and `dump_serial!`, init's `logging::log`, logd's `self_log`),
-after its level keyword, and checks the properties of
+`kprintln*!`, `dump_println!`, `dump_serial!` and `fatal`, init's `logging::log`, called bare
+in a file that imports or defines it, and logd's `self_log`, `fatal` and `retain_own`, whose
+level argument it skips), after the message's level keyword, and checks the properties of
 [docs/coding-standards.md](../docs/coding-standards.md#log-messages) § Log Messages that the
 literal shows by itself, each by its name:
 

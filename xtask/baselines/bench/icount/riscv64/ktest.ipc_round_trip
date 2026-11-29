@@ -1,28 +1,28 @@
 # bench baseline, written by `cargo xtask bench-baseline`
 # Format: xtask/README.md (`cargo xtask bench-check`).
-words=0 cpus=1 unit=cycles p50=2810
-words=0 cpus=4 unit=cycles p50=2810
-words=0 aspace=cross cpus=1 unit=cycles p50=3052
-words=0 aspace=cross cpus=4 unit=cycles p50=3052
-words=0 aspace=same cpus=1 unit=cycles p50=2854
-words=0 aspace=same cpus=4 unit=cycles p50=2854
-words=0 fpu=both cpus=1 unit=cycles p50=2982
-words=0 fpu=both cpus=4 unit=cycles p50=2982
-words=0 placement=apart cpus=4 unit=cycles p50=7500
-words=0 placement=fan_in cpus=4 unit=cycles p50=2646
-words=0 placement=fan_in server=reply_recv cpus=4 unit=cycles p50=2332
-words=0 placement=same cpus=4 unit=cycles p50=2652
-words=0 placement=unpinned cpus=4 unit=cycles p50=2651
-words=0 placement=unpinned server=reply_recv cpus=4 unit=cycles p50=2604
-words=0 server=reply_recv cpus=1 unit=cycles p50=2614
-words=0 server=reply_recv cpus=4 unit=cycles p50=2614
-words=1 cpus=1 unit=cycles p50=3189
-words=1 cpus=4 unit=cycles p50=3189
-words=16 cpus=1 unit=cycles p50=3476
-words=16 cpus=4 unit=cycles p50=3476
-words=6 cpus=1 unit=cycles p50=3202
-words=6 cpus=4 unit=cycles p50=3202
-words=64 cpus=1 unit=cycles p50=5066
-words=64 cpus=4 unit=cycles p50=5066
-words=7 cpus=1 unit=cycles p50=3281
-words=7 cpus=4 unit=cycles p50=3281
+words=0 cpus=1 unit=cycles p50=2708
+words=0 cpus=4 unit=cycles p50=2708
+words=0 aspace=cross cpus=1 unit=cycles p50=2950
+words=0 aspace=cross cpus=4 unit=cycles p50=2950
+words=0 aspace=same cpus=1 unit=cycles p50=2752
+words=0 aspace=same cpus=4 unit=cycles p50=2752
+words=0 fpu=both cpus=1 unit=cycles p50=2880
+words=0 fpu=both cpus=4 unit=cycles p50=2880
+words=0 placement=apart cpus=4 unit=cycles p50=7418
+words=0 placement=fan_in cpus=4 unit=cycles p50=2541
+words=0 placement=fan_in server=reply_recv cpus=4 unit=cycles p50=2236
+words=0 placement=same cpus=4 unit=cycles p50=2612
+words=0 placement=unpinned cpus=4 unit=cycles p50=2611
+words=0 placement=unpinned server=reply_recv cpus=4 unit=cycles p50=2497
+words=0 server=reply_recv cpus=1 unit=cycles p50=2521
+words=0 server=reply_recv cpus=4 unit=cycles p50=2521
+words=1 cpus=1 unit=cycles p50=3087
+words=1 cpus=4 unit=cycles p50=3087
+words=16 cpus=1 unit=cycles p50=3374
+words=16 cpus=4 unit=cycles p50=3374
+words=6 cpus=1 unit=cycles p50=3100
+words=6 cpus=4 unit=cycles p50=3100
+words=64 cpus=1 unit=cycles p50=4964
+words=64 cpus=4 unit=cycles p50=4964
+words=7 cpus=1 unit=cycles p50=3179
+words=7 cpus=4 unit=cycles p50=3179

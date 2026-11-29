@@ -707,6 +707,137 @@ fn call_deadline(timeout_ms: u32) -> u64
     }
 }
 
+/// The steps a call owes after its park: its endpoint pin's release, and the
+/// yield, to the server its wake reserved (`sched::schedule_passing`) or
+/// through `schedule()`. The ordering of [`finish_call`], over a trait so a
+/// host model drives it.
+trait CallFinish
+{
+    /// A thread the call's wake reserved (`sched::PassedThread`).
+    type Passed;
+    /// The teardown a release owes when it dropped the object's last
+    /// reference (`cap::object::LastRef`).
+    type LastRef;
+
+    /// Release the pin, returning the teardown when the pin was the last
+    /// reference; opens no interrupt window.
+    ///
+    /// # Safety
+    /// [`finish_call`]'s.
+    unsafe fn release_pin(&mut self) -> Option<Self::LastRef>;
+    /// Settle the reservation by link (`sched::link_passed_now`).
+    ///
+    /// # Safety
+    /// [`finish_call`]'s.
+    unsafe fn link_passed(&mut self, passed: Self::Passed);
+    /// Free the object; may open interrupt windows.
+    ///
+    /// # Safety
+    /// [`finish_call`]'s.
+    unsafe fn teardown(&mut self, last: Self::LastRef);
+    /// The direct switch to the reserved thread (`sched::schedule_passing`).
+    ///
+    /// # Safety
+    /// [`finish_call`]'s.
+    unsafe fn switch_to(&mut self, passed: Self::Passed);
+    /// `schedule(Requeue::IfRunnable)`.
+    ///
+    /// # Safety
+    /// [`finish_call`]'s.
+    unsafe fn schedule(&mut self);
+}
+
+/// Release the call's pin and yield, keeping a reservation free of interrupt
+/// windows: a reservation reaches its direct switch with no interrupt window
+/// opened since it was made, so a release that dropped the endpoint's last
+/// reference first settles the reservation by link, then frees the endpoint,
+/// then yields by `schedule()`, the order of a wake that links
+/// (core/kernel/docs/scheduling-internals.md § Wake Protocol Invariants, "The
+/// direct switch").
+///
+/// # Safety
+/// Syscall context with interrupts disabled and no lock held, the calling
+/// thread's park committed; `passed` is a reservation of this syscall's wake,
+/// with no `schedule()` since.
+#[inline]
+unsafe fn finish_call<F: CallFinish>(f: &mut F, passed: Option<F::Passed>)
+{
+    // SAFETY: this function's contract, which each step's is.
+    let last = unsafe { f.release_pin() };
+    if let Some(passed) = passed
+    {
+        let Some(last) = last
+        else
+        {
+            // SAFETY: the reservation, with no window opened since it was made.
+            unsafe { f.switch_to(passed) };
+            return;
+        };
+        // SAFETY: this function's contract; the link settles the reservation
+        // before the teardown below opens any window.
+        unsafe { f.link_passed(passed) };
+        // SAFETY: this function's contract; no reservation is held.
+        unsafe { f.teardown(last) };
+    }
+    else if let Some(last) = last
+    {
+        // SAFETY: this function's contract; no reservation is held.
+        unsafe { f.teardown(last) };
+    }
+    // SAFETY: this function's contract; no reservation is held.
+    unsafe { f.schedule() };
+}
+
+/// The kernel's [`CallFinish`]: `sys_ipc_call`'s endpoint pin.
+#[cfg(not(test))]
+struct KernelCallFinish
+{
+    pin: Option<super::PinnedCap>,
+}
+
+#[cfg(not(test))]
+impl CallFinish for KernelCallFinish
+{
+    type Passed = crate::sched::PassedThread;
+    type LastRef = crate::cap::object::LastRef;
+
+    #[inline]
+    unsafe fn release_pin(&mut self) -> Option<Self::LastRef>
+    {
+        self.pin.take().and_then(super::PinnedCap::release)
+    }
+
+    #[inline]
+    unsafe fn link_passed(&mut self, passed: Self::Passed)
+    {
+        // SAFETY: finish_call's contract is link_passed_now's.
+        unsafe { crate::sched::link_passed_now(passed) };
+    }
+
+    #[inline]
+    unsafe fn teardown(&mut self, last: Self::LastRef)
+    {
+        // SAFETY: syscall context with interrupts disabled and no lock held,
+        // release_ref's preconditions (finish_call's contract).
+        unsafe { last.teardown() };
+    }
+
+    #[inline]
+    unsafe fn switch_to(&mut self, passed: Self::Passed)
+    {
+        // SAFETY: the reservation of this syscall's wake, the caller's park
+        // committed, with no schedule() since (finish_call's contract).
+        unsafe { crate::sched::schedule_passing(passed) };
+    }
+
+    #[inline]
+    unsafe fn schedule(&mut self)
+    {
+        // SAFETY: scheduler initialized; called from syscall context.
+        unsafe { crate::sched::schedule(crate::sched::Requeue::IfRunnable) };
+    }
+}
+
 /// `SYS_IPC_CALL` (0): synchronous call on an endpoint.
 ///
 /// arg0 = endpoint cap handle, arg1 = label, arg2 = `data_count` in bits
@@ -876,9 +1007,10 @@ pub fn sys_ipc_call(tf: UserFrame) -> Result<u64, SyscallError>
         {
             // SAFETY: woken_server is a valid TCB, pinned by the bind's claim;
             // target, a pass, came from select_wake_target with Sync, this
-            // thread's park committed; a reservation goes to the
-            // schedule_passing below, interrupts disabled throughout the
-            // syscall.
+            // thread's park committed; a reservation goes to finish_call
+            // below, which settles it (schedule_passing, or link_passed_now
+            // before a last release's teardown) with interrupts disabled from
+            // the reservation until then.
             passed = unsafe { crate::sched::wake_passing(woken_server, target) };
         }
         else
@@ -895,25 +1027,15 @@ pub fn sys_ipc_call(tf: UserFrame) -> Result<u64, SyscallError>
         return Err(SyscallError::NoReceiver);
     }
 
-    // Release the endpoint pin before parking (the pin-before-park rule of
+    // Release the endpoint pin before the yield (the pin-before-park rule of
     // `PinnedCap`): the park's binding now keeps this thread reachable, and
     // the endpoint's drain claims it if no capability with the Receive right
-    // is left.
-    drop(slot);
-
-    // Yield CPU — the current thread is now Blocked — to the reserved server
-    // when the rules run it next.
-    if let Some(server) = passed
-    {
-        // SAFETY: the reservation of this syscall's wake above, this thread's
-        // park committed, with no schedule() since.
-        unsafe { crate::sched::schedule_passing(server) };
-    }
-    else
-    {
-        // SAFETY: scheduler initialized; called from syscall context.
-        unsafe { crate::sched::schedule(crate::sched::Requeue::IfRunnable) };
-    }
+    // is left. Then yield CPU — the current thread is now Blocked — to the
+    // reserved server when the rules run it next.
+    // SAFETY: syscall context with interrupts disabled and no lock held; a
+    // reservation in passed is this syscall's wake above, this thread's park
+    // committed, with no schedule() since.
+    unsafe { finish_call(&mut KernelCallFinish { pin: Some(slot) }, passed) };
 
     // On resume: consume the disposition the episode's wake-claim winner
     // stamped; only a REPLY deposit makes ipc_msg readable.
@@ -1514,9 +1636,10 @@ pub fn sys_ipc_reply_recv(tf: UserFrame) -> Result<u64, SyscallError>
         {
             // SAFETY: caller is pinned by the claim; its deposit is stamped,
             // and this is its wake. tcb is the running thread, the waker, its
-            // park committed in this syscall; its schedule() follows in
-            // deliver_after_park, which takes the reservation, with
-            // interrupts disabled throughout the syscall.
+            // park committed in this syscall, and its pin dropped before
+            // this wake; its schedule() follows in deliver_after_park, which
+            // takes the reservation, with interrupts disabled from the
+            // reservation until then.
             (false, unsafe { wake_replied_passing(caller) })
         }
         else
@@ -3302,4 +3425,142 @@ pub fn sys_wait_set_wait(tf: UserFrame) -> Result<u64, SyscallError>
     }
     tf.set_ipc_return(0, badge);
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests
+{
+    use super::{CallFinish, finish_call};
+
+    /// Whether the call's pin holds the endpoint's last reference.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Pin
+    {
+        Last,
+        NotLast,
+    }
+
+    /// One step of the model's call finish, in the order it ran.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Step
+    {
+        Release,
+        Link(u32),
+        Teardown,
+        SwitchTo(u32),
+        Schedule,
+    }
+
+    /// A call's finish on a model CPU: the pin is or is not the endpoint's last
+    /// reference, a link puts the passed thread on the run queue, and a
+    /// `schedule()` runs the queue's head. The teardown is the only step that
+    /// opens an interrupt window; `window_with_reservation` records one opened
+    /// while a reservation was still unsettled.
+    struct Model
+    {
+        pin: Pin,
+        steps: Vec<Step>,
+        reserved: Option<u32>,
+        queue: Vec<u32>,
+        ran: Option<u32>,
+        window_with_reservation: bool,
+    }
+
+    impl Model
+    {
+        fn new(pin: Pin, reserved: Option<u32>) -> Self
+        {
+            Self {
+                pin,
+                steps: Vec::new(),
+                reserved,
+                queue: Vec::new(),
+                ran: None,
+                window_with_reservation: false,
+            }
+        }
+    }
+
+    impl CallFinish for Model
+    {
+        type Passed = u32;
+        type LastRef = ();
+
+        unsafe fn release_pin(&mut self) -> Option<()>
+        {
+            self.steps.push(Step::Release);
+            (self.pin == Pin::Last).then_some(())
+        }
+
+        unsafe fn link_passed(&mut self, passed: u32)
+        {
+            self.steps.push(Step::Link(passed));
+            assert_eq!(self.reserved.take(), Some(passed));
+            self.queue.push(passed);
+        }
+
+        unsafe fn teardown(&mut self, (): ())
+        {
+            self.steps.push(Step::Teardown);
+            self.window_with_reservation |= self.reserved.is_some();
+        }
+
+        unsafe fn switch_to(&mut self, passed: u32)
+        {
+            self.steps.push(Step::SwitchTo(passed));
+            assert_eq!(self.reserved.take(), Some(passed));
+            self.ran = Some(passed);
+        }
+
+        unsafe fn schedule(&mut self)
+        {
+            self.steps.push(Step::Schedule);
+            self.ran = self.queue.first().copied();
+        }
+    }
+
+    fn run(pin: Pin, passed: Option<u32>) -> Model
+    {
+        let mut m = Model::new(pin, passed);
+        // SAFETY: the model's steps have no preconditions.
+        unsafe { finish_call(&mut m, passed) };
+        m
+    }
+
+    // Defect guarded: a call whose pin is the endpoint's last reference while
+    // a server is reserved frees the endpoint, whose teardown opens interrupt
+    // windows, with the reservation unsettled, so an interrupt handler or a
+    // preemption runs while the server is on no queue and current nowhere.
+    #[test]
+    fn a_last_pin_settles_the_reservation_by_link_before_the_teardown()
+    {
+        let m = run(Pin::Last, Some(7));
+        assert_eq!(
+            m.steps,
+            [Step::Release, Step::Link(7), Step::Teardown, Step::Schedule]
+        );
+        assert!(!m.window_with_reservation);
+        assert_eq!(m.ran, Some(7), "the passed server still runs");
+    }
+
+    #[test]
+    fn a_pin_that_is_not_last_switches_to_the_reservation_directly()
+    {
+        let m = run(Pin::NotLast, Some(7));
+        assert_eq!(m.steps, [Step::Release, Step::SwitchTo(7)]);
+        assert_eq!(m.ran, Some(7));
+    }
+
+    #[test]
+    fn a_call_with_no_reservation_releases_then_yields()
+    {
+        assert_eq!(
+            run(Pin::Last, None).steps,
+            [Step::Release, Step::Teardown, Step::Schedule]
+        );
+        assert_eq!(
+            run(Pin::NotLast, None).steps,
+            [Step::Release, Step::Schedule]
+        );
+    }
 }

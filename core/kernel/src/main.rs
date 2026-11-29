@@ -1721,7 +1721,7 @@ unsafe fn kernel_entry_post_rebase(
                         last_enqueue: None,
                         sched_lock: crate::sync::Spinlock::new(),
                         wake_pending: false,
-                        park_started_tick: 0,
+                        park_started_clock: 0,
                         park_seq: core::sync::atomic::AtomicU32::new(0),
                         start_seq: 0,
                         hold: crate::sched::hold::HoldMark::None,

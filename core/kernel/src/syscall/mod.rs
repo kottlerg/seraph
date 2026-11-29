@@ -1507,6 +1507,26 @@ fn held_rights_mask(held: usize, rights: crate::cap::slot::Rights) -> usize
 }
 
 #[cfg(not(test))]
+impl PinnedCap
+{
+    /// Release the pin now, as its drop does, but return the object's
+    /// teardown instead of running it when the pin held the last reference
+    /// ([`LastRef`](crate::cap::object::LastRef)): the decrement opens no
+    /// interrupt window, so a caller can order work before the teardown's
+    /// windows. The caller runs the teardown under `release_ref`'s
+    /// preconditions.
+    #[inline]
+    pub fn release(self) -> Option<crate::cap::object::LastRef>
+    {
+        let pin = core::mem::ManuallyDrop::new(self);
+        // SAFETY: `pin_checked` took this reference, and nothing else releases
+        // it: the ManuallyDrop keeps the destructor from releasing it again.
+        pin.object
+            .and_then(|obj| unsafe { crate::cap::object::LastRef::release(obj) })
+    }
+}
+
+#[cfg(not(test))]
 impl Drop for PinnedCap
 {
     fn drop(&mut self)

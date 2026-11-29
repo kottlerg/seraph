@@ -760,6 +760,34 @@ are calibrated together, from 10 runs of each boot (`cargo xtask bench-baseline 
 --bands`), and again when the reference host, its kernel or its QEMU changes, as `bench-check`'s
 `WARNING:` lines show.
 
+The bound on the cost confinement adds to a block transfer
+([device-management.md](device-management.md#dma-authorisation) § DMA Authorisation) is measured
+on the release build with the bench tier and ubench staged, as the `bench` cell boots them, in two
+sets of 5 ubench boots per mode at one head, back to back under one exclusive timing grant: one set
+with the IOMMU attached and one with `--iommu absent`, on x86_64 in host mode at 4 CPUs and on
+both architectures under icount at one CPU, each with `--timing`, since `fsbench.write` counts
+host time under icount too. `bench-check` on each set gives each measurement's lowest p50, and
+the bound compares the two sets' `fsbench.write` lines at 4 KiB and 64 KiB. An icount set's report
+also fails on the four-CPU baselines no run of it measured; its table still gives the one-CPU
+values. The frame-path reads of 4 KiB and 64 KiB, which reach no device, are the control: under
+icount their lowest p50s differ by less than 0.01% between the sets. The count of a smaller
+frame-path read can move by tens of instructions from boot to boot, with the order of earlier
+host-timed events (above), so the control is those two rows alone.
+
+```sh
+# Confined transfer bound, per architecture (clean between architectures):
+cargo xtask build --arch <arch> --release --ktest-bench-only
+cargo xtask mkdisk --arch <arch> --harness init --ubench
+# x86_64 only, host mode; once as below and once with --iommu absent:
+cargo xtask run --arch x86_64 --cpus 4 --runs 5 --parallel 1 --timing \
+    --display framebuffer --timeout 900 --save-logs <dir>/host-attached
+# Both architectures, icount; once as below and once with --iommu absent:
+cargo xtask run --arch <arch> --icount --cpus 1 --runs 5 --parallel 1 --timing \
+    --display framebuffer --timeout 900 --save-logs <dir>/icount-attached
+# Each set:
+cargo xtask bench-check --mode host|icount --skip-suite ktest <dir>/<set>/*.log
+```
+
 ### Crash reports
 
 The crash service, crashd, is in the default service set

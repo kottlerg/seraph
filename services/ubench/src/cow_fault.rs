@@ -15,7 +15,8 @@
 //! own private attachment of it, so no two stores share a page.
 
 use std::os::seraph::{
-    ReservedRange, mem_map_funded, reserve_pages, startup_info, unreserve_pages,
+    ReservedRange, mem_map_funded, reserve_pages, startup_info, unregister_demand_paged,
+    unreserve_pages,
 };
 
 use bench::{Counters, Value};
@@ -247,21 +248,16 @@ fn attach(handle: u64) -> Result<ReservedRange, String>
     Ok(range)
 }
 
-/// Unregister the attachment at `range` (`UNREGISTER_REGION`) and give back
-/// its range.
+/// Unregister the attachment at `range` and give back its range, once
+/// memmgr has answered: std's teardown of a registered range
+/// (`unregister_demand_paged`), which makes `UNREGISTER_REGION` again while
+/// it is interrupted and keeps the range reserved when no answer comes, since
+/// memmgr may then still hold the attachment there.
 fn detach(range: ReservedRange) -> Outcome
 {
-    let msg = IpcMessage::builder(memmgr_labels::UNREGISTER_REGION)
-        .word(0, range.va_start())
-        .word(1, OBJECT_PAGES * PAGE_SIZE)
-        .build();
-    let label = call(startup_info().memmgr_endpoint, &msg, "UNREGISTER_REGION").map(|r| r.label);
-    unreserve_pages(range);
-    match label?
-    {
-        memmgr_errors::SUCCESS => Ok(()),
-        label => Err(format!("UNREGISTER_REGION answered label={label:#x}")),
-    }
+    // SAFETY: no Rust reference and no IPC buffer lies in the attachment's
+    // range, which ubench reaches only by volatile accesses.
+    unsafe { unregister_demand_paged(range) }.map_err(|e| format!("detach: {e}"))
 }
 
 /// One worker of `cow_fault`: pinned to `cpu`, with counters opened there and

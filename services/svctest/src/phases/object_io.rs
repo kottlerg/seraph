@@ -12,7 +12,10 @@
 //!
 //! - `OBJECT_READ` on svctest's own memmgr cap with the handle alone replies
 //!   the object's pages and no checkpoint mark; with the handle and a
-//!   two-page grant it copies object pages 1 and 2 into it; it is refused
+//!   two-page grant it copies object pages 1 and 2 into it, and with two
+//!   two-page grants and an offset of one page into the first it copies the
+//!   object's three pages into the pages after the offset, leaving the first
+//!   grant's page 0 as it was ([`read_split`]); it is refused
 //!   `INVALID_ARGUMENT` from a page past the object's end, with a grant and
 //!   no page count for it, without a handle, and with a SEND on an endpoint
 //!   of svctest's own in the handle's place, which memmgr cannot read; and
@@ -243,6 +246,60 @@ fn object_read(handle: u64)
     unsafe { syscall::mem_unmap(aspace, va, 2) }.expect("object_io: unmapping the grant failed");
     unreserve_pages(range);
     release_grant(grant, id);
+    read_split(handle);
+}
+
+/// A mark svctest writes into a destination page `OBJECT_READ` is not to
+/// write, and finds there after.
+const UNWRITTEN_MARK: u64 = 0x0B1E_C7AD_0000_0001;
+
+/// `OBJECT_READ` of the whole object into two destination caps, the first
+/// from its page 1: object page 0 goes to the first cap's page 1 and pages 1
+/// and 2, which two frames of the object hold, to the second cap's two
+/// pages, while the first cap's page 0 keeps what it held.
+fn read_split(handle: u64)
+{
+    let (first, first_id) = try_request_contiguous(2)
+        .unwrap_or_else(|l| panic!("{PHASE}: two-page grant status {l:#x}"));
+    let (second, second_id) = try_request_contiguous(2)
+        .unwrap_or_else(|l| panic!("{PHASE}: two-page grant status {l:#x}"));
+    let range = reserve(4);
+    let va = range.va_start();
+    let aspace = startup_info().self_aspace;
+    for (cap, at) in [(first, va), (second, va.wrapping_add(2 * PAGE_SIZE))]
+    {
+        // SAFETY: `range` is a fresh reservation owned here, VA no Rust object
+        // occupies.
+        unsafe { std::os::seraph::mem_map_funded(cap, aspace, at, 0, 2, MAP_READ | MAP_WRITABLE) }
+            .expect("object_io: mapping a grant failed");
+    }
+    // SAFETY: the first grant's page 0 is mapped read-write above; no
+    // reference points into it.
+    unsafe { std::ptr::write_volatile(va as *mut u64, UNWRITTEN_MARK) };
+    let split = read_on(
+        startup_info().memmgr_endpoint,
+        &[0, 1, 1, 2],
+        &[handle_copy(handle), memory_copy(first), memory_copy(second)],
+    );
+    assert_eq!(
+        split,
+        (memmgr_errors::SUCCESS, OBJECT_PAGES, 0, OBJECT_PAGES),
+        "{PHASE}: OBJECT_READ of the object into two caps, the first from its page 1"
+    );
+    let page = |n: u64| va.wrapping_add(n.wrapping_mul(PAGE_SIZE));
+    assert!(
+        read_word(page(0), 0) == UNWRITTEN_MARK
+            && holds(page(1), 0)
+            && holds(page(2), 1)
+            && holds(page(3), 2),
+        "{PHASE}: OBJECT_READ into two caps did not put object pages 0 to 2 at the first cap's \
+         page 1 and the second cap's pages, or wrote the first cap's page 0"
+    );
+    // SAFETY: the four pages mapped above; no reference points into them.
+    unsafe { syscall::mem_unmap(aspace, va, 4) }.expect("object_io: unmapping the grants failed");
+    unreserve_pages(range);
+    release_grant(first, first_id);
+    release_grant(second, second_id);
 }
 
 /// `FILL_REGION` over `target` from object page `first` over the chunks

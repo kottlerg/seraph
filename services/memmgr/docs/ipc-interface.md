@@ -1300,7 +1300,7 @@ bytes into the swap service's buffer.
 | Field | Value |
 |---|---|
 | label | 23 |
-| caps[0] | a Memory cap of at least `DEMAND_CHUNK_BYTES` with the write right: the swap service's buffer |
+| caps[0] | a Memory cap of at least `DEMAND_CHUNK_BYTES` with the map and write rights: the swap service's buffer |
 
 memmgr walks its records' regions for a compressed or raw chunk
 ([`memory-pool.md`](memory-pool.md#eviction) § Eviction, States), a bounded
@@ -1308,16 +1308,17 @@ number of steps a request (`TAKE_STEPS`,
 [docs/limits.md](../../../docs/limits.md) § memmgr), from where the last walk
 stopped. It copies the chunk's stream, or a raw chunk's backed pages in page
 order, into its own buffer, seals it there under its per-boot key and the next
-nonce, takes a slot and a disk node, and writes the slot's bytes into the
-buffer from offset 0 through its own mapping of the cap: the sealed stream and
-its 16-byte tag, or a raw chunk's sealed pages alone, whose tag memmgr keeps.
+nonce, takes a slot and a disk node, and has the kernel write the slot's bytes
+into the buffer from offset 0 (`SYS_MEMORY_WRITE`), the rest of their last
+page zeroed: the sealed stream and its 16-byte tag, or a raw chunk's sealed
+pages alone, whose tag memmgr keeps.
 The chunk is writing until `SWAP_DONE`.
 
 | Code | Name | Meaning |
 |---|---|---|
 | 0 | `SUCCESS` | `data[0]` the slot, `data[1]` its byte count, `data[2]` its slot word, the word a fault on the chunk is redirected with (§ Kernel-origin fault message) |
 | 3 | `QUOTA` | The arena or the slot map could not grow, or the chunk's store runs, or a raw chunk's runs, could not be mapped |
-| 4 | `INVALID_ARGUMENT` | No swap service is registered, or `caps[0]` missing, no Memory cap, smaller than a chunk, or not mappable writable |
+| 4 | `INVALID_ARGUMENT` | No swap service is registered, or `caps[0]` missing, no Memory cap, smaller than a chunk, or one the kernel does not write (`SYS_MEMORY_WRITE`) |
 | 9 | `NOTHING_TO_TAKE` | The walk found no compressed or raw chunk within its bound; the next request goes on from where it stopped |
 | 10 | `SWAP_FULL` | Every registered slot is taken |
 
@@ -1670,7 +1671,7 @@ could not read.
 
 | Code | Name | Meaning |
 |---|---|---|
-| 2 | `OUT_OF_MEMORY_BEST_EFFORT` | A destination page could not be mapped |
+| 2 | `OUT_OF_MEMORY_BEST_EFFORT` | The kernel did not write a destination page (`SYS_MEMORY_WRITE`): a cap without the map and write rights, or a range of it the kernel refuses |
 | 4 | `INVALID_ARGUMENT` | Unknown badge, an end not past the cursor, a cursor or end not on a page or inside a region off a chunk's base, a flag bit not defined, `CAPTURE_IMAGE` without a cap or with one that names no object, or a destination page count missing for a cap |
 | 5 | `UNAUTHORIZED` | The caller is not procmgr |
 
@@ -1806,10 +1807,10 @@ handle, the authority to read every page of the object (§ Object Handles), come
 memmgr deletes every cap, whatever the reply.
 
 memmgr copies the object's pages from `data[0]` on, in order, into the destination, `cap[1]`'s
-pages first, at most `OBJECT_READ_PAGES` (64) of them and none past the object's end. The
-destination is mapped in memmgr's own address space only while the copy runs. A request with the
-handle alone reads the object's pages and its mark, as procmgr's restore does before it reads the
-layout.
+pages first, at most `OBJECT_READ_PAGES` (64) of them and none past the object's end. The kernel
+writes the destination from memmgr's own view of the object (`SYS_MEMORY_WRITE`); memmgr maps no
+destination page. A request with the handle alone reads the object's pages and its mark, as
+procmgr's restore does before it reads the layout.
 
 The handle comes as a cap, not as the endpoint the request is sent on, because a process relies on
 the reply: procmgr restores a process from an object only when the reply says the object carries
@@ -1827,7 +1828,7 @@ object's pages; no caps.
 
 | Code | Name | Meaning |
 |---|---|---|
-| 2 | `OUT_OF_MEMORY_BEST_EFFORT` | A destination page could not be mapped: a cap without the map and write rights, or memmgr's page tables could not be funded |
+| 2 | `OUT_OF_MEMORY_BEST_EFFORT` | The kernel did not write a destination page (`SYS_MEMORY_WRITE`): a cap without the map and write rights, or a range of it the kernel refuses |
 | 4 | `INVALID_ARGUMENT` | No cap, a `cap[0]` that is not a SEND on memmgr's endpoint carrying a live object handle (one whose state is gone included, § Label 29), `data[0]` past the object's end, or a destination page count missing for a cap |
 | 5 | `UNAUTHORIZED` | The badge is a node handle, the swap authority or an object handle |
 
@@ -1983,8 +1984,8 @@ page holds, or its zero frame at each page, through a capability derived with
 the map right alone, and the execute right for an executable attachment, so no
 leaf of an origin carries a write grant. A write to a private attachment gives
 the faulting page a copy of its object page, a page drawn as a committed
-region's fault draws it, mapped at memmgr's copy window and copied from
-memmgr's own view of the object, mapped once memmgr has
+region's fault draws it, which the kernel writes from memmgr's own view of
+the object (`SYS_MEMORY_WRITE`), mapped once memmgr has
 unmapped the page's read-only leaf; in a zero-object attachment it backs the
 span as a committed region's fault does, once memmgr has unmapped the span's
 leaves of its zero frame ([`memory-pool.md`](memory-pool.md#memory-objects)
@@ -2001,7 +2002,7 @@ not executable, is declined with code 4.
 | 6 | The metadata arena cannot grow for the slots recording the run takes: its descriptor, and the chunk's path in the region's chunk table |
 | 7 | No free page can back the faulting page: for a fault in an uncommitted region, the free pool is empty after the deferred runs are rechecked, every free page outside `promised` is in the growth floor and the process's budget node is outside the system reserve, or none is outside `promised`; for any fault, the split of a run larger than the pages to back failed. A fault in a committed region whose draw finds no page is code 11 |
 | 8 | The run cannot be recorded on its chunk in the region's chunk table |
-| 9 | The kernel's zero of the run failed ([`memory-pool.md`](memory-pool.md#frame-contents) § Frame contents), or a map of the run failed: into memmgr's copy window, to copy an attachment's object page into it, or into the process, after the page-table funding above when the pool was exhausted; memmgr unmaps whatever part of the run the failed map left mapped |
+| 9 | The kernel's zero of the run failed ([`memory-pool.md`](memory-pool.md#frame-contents) § Frame contents), or the kernel's write of its content (an attachment's object page, a restored chunk's pages), or a map of the run into the process failed, after the page-table funding above when the pool was exhausted; memmgr unmaps whatever part of the run the failed map left mapped |
 | 10 | In an uncommitted region, the faulting page, or the faulting page and the least page-table funding its map needs, would take the subtree of the process's budget node, or of an ancestor, over its max; in a committed region, the least page-table funding would, once the region's page-table reservation no longer holds it (§ Committed fault declines); for a fault on a chunk memmgr is evicting, holds raw or evicted, in either kind of region, the page-table funding the map of the chunk's runs needs would, past what a committed region's page-table reservation still holds; a longer run is shortened before the fault is declined ([`memory-pool.md`](memory-pool.md) § Client page-table funding) |
 | 11 | A commit overrun: the faulting page lies in a committed region, or its chunk is an evicted chunk of one, and the free pool has no page for it (above the growth floor, for a process outside the system reserve, while a swap service has registered swap slots) even after memmgr evicted victims in its turn; only registered swap slots, or memmgr's own metadata taking free pages without admission, make it reachable ([`memory-pool.md`](memory-pool.md#commit) § Commit, Overcommit). crashd holds it until the draw room opens (`QUERY_POOL_STATUS` `data[16]`), and re-asks it while the room reads short and `data[22]` 0 |
 | 12 | The faulting page's chunk is on disk: detail 0 when no swap service is registered to restore it, detail 1 when its slot's bytes failed authentication and the chunk is lost, detail 2 when the swap service could not read the chunk's slot (swapd forwards a held fault with it) and the chunk stays on disk, detail 3 when memmgr's own `CSpace` had no slot for the copy of the swap service's endpoint a redirect names ([`memory-pool.md`](memory-pool.md#receive-loop) § Receive loop) and the chunk stays on disk; memmgr itself produces details 0, 1 and 3 |
@@ -2061,8 +2062,8 @@ it evicted restores the chunk; either is declined only:
 - with code 12, when the chunk is on disk and cannot be restored.
 
 An attachment (§ Label 28) is a committed region here, never evicted. A write to a private one is
-declined as a first touch above; one that copies an object page also with code 9 when the map of
-its copy into memmgr's copy window fails, or the unmap of the page's
+declined as a first touch above; one that copies an object page also with code 9 when the kernel's
+write of the copy fails, or the unmap of the page's
 read-only leaf from the process does. A read of either kind takes no page but the page-table
 donations its map needs, so it is declined only with code 10 or 9 for a donation as above, with
 code 9 when the derivation of its map capability or the map fails as any map can, and with code 6

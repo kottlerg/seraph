@@ -9,7 +9,7 @@
 //! svctest's recipe is, and measures, in cycles, what the system's userspace
 //! paths cost a process: an IPC round trip through `shared/ipc`, the backing
 //! of fresh memory by a demand fault and by a grant, the fault path on several
-//! CPUs at once, the stdio pipe's byte ring, a producer and a consumer
+//! CPUs at once, a copy-on-write break of a memory object's page, the stdio pipe's byte ring, a producer and a consumer
 //! thread handing items through it, console text on the framebuffer,
 //! `std::fs::File` reads and writes, the counter reads' own cost, and the
 //! demand faults per second of one process per CPU faulting at once
@@ -21,6 +21,7 @@
 //! otherwise, and powers the system off through the `pwrmgr.shutdown` seed.
 
 mod console;
+mod cow_fault;
 mod empty_window;
 mod fault;
 mod fault_rate;
@@ -83,10 +84,11 @@ fn setup() -> Result<(Counters, u32), String>
 /// FAIL line.
 fn run_all(counters: &Counters, cpus: u32, fb_class: u64) -> usize
 {
-    let benches: [(&str, &dyn Fn() -> Outcome); 9] = [
+    let benches: [(&str, &dyn Fn() -> Outcome); 10] = [
         ("ipc_rt", &|| ipc_rt::run(counters, cpus)),
         ("fault_fill", &|| fault::fill(counters, cpus)),
         ("fault_scaling", &|| fault::scaling(cpus)),
+        ("cow_fault", &|| cow_fault::run(cpus)),
         ("shmem_ring", &|| shmem_ring::run(counters, cpus)),
         ("pipeline", &|| pipeline::run(counters, cpus)),
         ("console_write", &|| console::run(fb_class, counters, cpus)),

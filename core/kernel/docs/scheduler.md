@@ -585,14 +585,35 @@ cache-friendly — a thread's TCB is typically hot in CPU N's caches.
 `SYS_CAP_CREATE_THREAD` takes no affinity argument: every thread is created with
 `cpu_affinity = AFFINITY_ANY` and `preferred_cpu = 0`. `SYS_THREAD_START` places it via
 `select_target_cpu`. A hard affinity set by `SYS_THREAD_SET_AFFINITY` before the start wins
-unconditionally. Otherwise a fair thread stays on `preferred_cpu` if that CPU's load
-(`current_load()`) is within `LOAD_BALANCE_IMBALANCE_THRESHOLD` of the least-loaded CPU's,
-and goes to the least-loaded CPU if not, a tie going to the CPU with the fewest busy SMT
-siblings (§ SMT Awareness), then to the first read; an RT thread is placed by level first
+unconditionally. Otherwise a fair thread is placed where it runs at once when a CPU of its window
+idles, and by load when none does: it stays on `preferred_cpu` when that CPU idles (its load,
+`current_load()`, is 0: it runs its idle thread and links no thread), and goes to the least-loaded
+CPU, an idle one, when another CPU of the window idles; when none idles, it stays on
+`preferred_cpu` if that CPU's load is within `LOAD_BALANCE_IMBALANCE_THRESHOLD` of the
+least-loaded CPU's, and goes to the least-loaded CPU if not. A tie goes to the CPU with the fewest
+busy SMT siblings (§ SMT Awareness), then to the first read; an RT thread is placed by level first
 (below). The least-loaded CPU is that of the window the waker CPU's placement scan reads: every
 CPU in a boot of up to `CPU_SCAN_WINDOW` (128) CPUs, in index order, so a tie goes to the lowest
 index there, and 128 of them in a larger boot (§ Load Balancing, "Scan windows"). The placement is
-recorded in `tcb.preferred_cpu` and used for subsequent wakeups.
+recorded in `tcb.preferred_cpu` and used for subsequent wakeups, which place the thread by the
+same rule when they do not pass it (below).
+
+The fair rule is work-conserving, as the RT rule below is: a fair thread whose wake does not pass
+(a notification's, an interrupt's, a timer's, a wait set's, or its start) is not left queued
+behind a running thread while a CPU of its window idles. A producer that wakes its consumer and
+runs on so runs beside it, rather than holding it off until the producer blocks or an idle CPU's
+pull takes it a tick or two later (§ Load Balancing), and `ubench.pipeline` measures such a pair
+([services/ubench/README.md](../../../services/ubench/README.md)). The rule reads nothing the
+least-load scan does not already read: the loads of the window, of which an idle CPU's is 0. Its
+costs are three. The thread gives up the warmth of its preferred CPU's caches when that CPU runs
+another thread at the wake. A handoff that finds its consumer parked wakes a thread parked on an
+idle CPU: the wake IPI or the clear of the CPU's idle wake flag, and the CPU's exit from its halt
+or wait. So an unpinned notification ping-pong, whose signaller blocks in a second syscall the
+wake cannot see, runs apart and pays that wake on each half of every round trip
+(`ktest.notification_cross_cpu`'s cost); a synchronous pair stays on one CPU through IPC, whose
+call and reply carry the hint a notification cannot (below). And on hardware an idle CPU can sit
+in a deeper idle state than the halt the benchmarks here are measured under (KVM's and QEMU's), so
+the latency of its exit, which the woken thread waits out, is not measured here.
 
 An RT thread is placed where it runs at once. A CPU's rank is the higher of its running thread's
 level and its highest queued thread's, as run queues order them: the idle level lowest, every fair
@@ -824,8 +845,10 @@ idles. A thread queued behind a running thread that never blocks or yields to it
 strict priority) stays queued for as long as that thread runs, save an unpinned RT thread, which
 the RT push below moves to a CPU running a lower level when one exists; a fair or pinned thread,
 and an RT thread while every other CPU runs at or above its level, stays. The threshold does not see
-one queued thread as an imbalance (a load of 2 with the linked idle thread), and
-`select_target_cpu` keeps a woken thread on its preferred CPU at that load. An idle CPU
+one queued thread as an imbalance (a load of 2 with the linked idle thread), and a wake queues a
+thread behind a running one at that load by a pass, by the save-window pin, by a placement that read
+a CPU idle before it stopped idling, or, while no CPU of its window idles, by the sticky preferred
+CPU of `select_target_cpu`. An idle CPU
 therefore pulls it, or another queued thread, within 2 + 2k + 2d + 2r + w idle ticks: one tick
 to record it and one to pull it, plus what each other outcome of an idle tick costs. An idle CPU
 with a busy SMT sibling holds each confirmed candidate one tick before it pulls (§ SMT
@@ -877,27 +900,33 @@ candidate is confirmed).
 A backlog that drains within a tick is not the pull's to spread: where its threads run is wake
 placement's ([scheduling-internals.md](scheduling-internals.md) § Target CPU selection
 (`select_target_cpu`)). The episode leaves such a backlog on its CPU even when its threads could run
-in parallel. Two threads that hand work to one another in turns, each queued behind the other for
-far less than a tick, so stay on one CPU, and their round trips wake no halted CPU; an asynchronous
-producer and consumer whose every handoff drains within a tick stay there too, since the pull does
-not spread them either. Two unpinned threads that each wait on a thread of another CPU, such as the
-clients of two servers, can likewise come to share one CPU while another idles, and stay there while
-each wake keeps them there (the sticky preferred CPU of `select_target_cpu` stays within the
-threshold of the least-loaded CPU). Two threads of one RT level do not stay so: an RT wake leaves a
-CPU that runs or queues a thread of its level or above for one of a lower rank, an idle CPU among
-them (§ Thread Assignment), unless the save-window pin or a synchronous wake's guard keeps it there.
-An RT thread that outranks the thread it shares a CPU with does stay, since it runs there at once,
-save when its wake is the reply of a server that runs on there (`WakeHint::WakerRuns`, § Thread
-Assignment), and the lower thread waits behind it until it blocks, the idle pull takes the lower
-one, or, for an unpinned RT lower thread, the RT push moves it to a CPU running a lower level
-(below). What the episode leaves is bounded by the threshold: a load above it is pulled at once, so
-a backlog the pull leaves to break and re-form is one at a load of at most
-`LOAD_BALANCE_IMBALANCE_THRESHOLD` (2), the running thread and one queued behind it. A call or a
-fault delivery places its receiver by its waker, and the reply of a `SYS_IPC_REPLY_RECV` to a
+in parallel, and wake placement keeps one from forming while a CPU idles: a fair thread whose wake
+does not pass goes to an idle CPU of its window when its preferred CPU runs another thread
+(§ Thread Assignment). An asynchronous pipeline, a producer that wakes its consumer through a
+notification or a ring's doorbell and runs on, so runs its two sides on two CPUs whenever a CPU of
+the window idles, and each handoff that finds the consumer parked wakes it on its own CPU, where it
+last ran; one whose handoffs never find the consumer parked wakes nothing. A notification ping-pong
+of two unpinned fair threads runs apart too: the signaller's next act, its wait, is a second syscall
+the wake cannot see, so each half of a round trip wakes a thread parked on an idle CPU, the cost
+`ktest.notification_cross_cpu` measures. A pair that hands work back and forth in turns stays on one
+CPU through IPC, whose call and reply carry the hint a notification cannot: a call or a fault
+delivery places its receiver by its waker, and the reply of a `SYS_IPC_REPLY_RECV` to a
 `SYS_IPC_CALL` caller places the caller by its waker when the receive parks, and when the receive
 binds a queued sender passes a fair caller on the waker's CPU and places an RT caller the server
-outranks away from it (§ Thread Assignment); whether another wake should place by its waker, or away
-from it, is open (#1560).
+outranks away from it (§ Thread Assignment); their round trips wake no halted CPU. Two unpinned
+threads that each wait on a thread of another CPU, such as the clients of two servers, can come to
+share one CPU while no CPU of their window idles, and stay there while each wake keeps them there
+(the sticky preferred CPU of `select_target_cpu` stays within the threshold of the least-loaded
+CPU). Two threads of one RT level do not stay so: an RT wake leaves a CPU that runs or queues a
+thread of its level or above for one of a lower rank, an idle CPU among them (§ Thread Assignment),
+unless the save-window pin or a synchronous wake's guard keeps it there. An RT thread that outranks
+the thread it shares a CPU with does stay, since it runs there at once, save when its wake is the
+reply of a server that runs on there (`WakeHint::WakerRuns`, § Thread Assignment), and the lower
+thread waits behind it until it blocks, the idle pull takes the lower one, or, for an unpinned RT
+lower thread, the RT push moves it to a CPU running a lower level (below). What the episode leaves
+is bounded by the threshold: a load above it is pulled at once, so a backlog the pull leaves to
+break and re-form is one at a load of at most `LOAD_BALANCE_IMBALANCE_THRESHOLD` (2), the running
+thread and one queued behind it.
 
 The loads that choose a pull are read without the CPUs' locks, and a CPU's `schedule()`
 raises its own load for a moment under its lock: it counts every requeue of the running
@@ -1167,10 +1196,11 @@ changes state under it costs one placement its tie-break, never correctness.
   up to 128 CPUs. An RT thread's key is its rank first and the load second, and its ties go the
   same way. The rings are walked only for the CPUs
   that tie on the least key seen so far, and no more once a CPU of an idle core holds it. A fair
-  thread's sticky preferred CPU is still taken first when its load is within the threshold, since
-  the caches it holds outweigh the spread. An RT thread keeps its preferred CPU only when it runs
-  there at once. The save-window pin and a synchronous wake's waker CPU, when its guard holds, come
-  before both, and a hard affinity still wins.
+  thread's sticky preferred CPU is still taken first when it idles, or, while no CPU of the window
+  idles, when its load is within the threshold, since the caches it holds outweigh the spread. An
+  RT thread keeps its preferred CPU only when it runs there at once. The save-window pin and a
+  synchronous wake's waker CPU, when its guard holds, come before both, and a hard affinity still
+  wins.
 - **Idle pull** (`try_pull_idle`, § Load Balancing): idle CPUs decide independently, each at
   its own tick, so the preference is a delay. An idle CPU that would pull from its confirmed
   candidate while one of its siblings is busy holds the candidate for one tick, once
@@ -1640,14 +1670,18 @@ concurrent delete of its last capability frees it only after the call returns.
 ### Soft Affinity
 
 `tcb.preferred_cpu` records the CPU the thread was last assigned to. The wake-side placement
-(`select_target_cpu`) honours it as a sticky cache- warmth hint. An RT thread keeps it where it runs
-there at once (§ Thread Assignment). For a fair thread the placement scans the CPUs of its window
-for `min_load` (all CPUs in a boot of up to 128; § Load Balancing, "Scan windows"), and if
-`preferred_cpu`'s load is within `LOAD_BALANCE_IMBALANCE_THRESHOLD` of `min_load`, the thread is
-re-placed on its preferred CPU. Beyond that threshold the thread is migrated to the least-loaded
-CPU of the window. The threshold is the same hysteresis a busy CPU's pull uses to decide an
-imbalance is real, so soft affinity, wake placement, and the busy-CPU pull share one knob; an
-idle CPU pulls below it (§ Load Balancing).
+(`select_target_cpu`) honours it as a sticky cache-warmth hint where the thread runs there at once,
+and, while no CPU it could run on idles, where it waits within the threshold. An RT thread keeps it
+where it runs there at once (§ Thread Assignment). For a fair thread the placement scans the CPUs
+of its window for `min_load` (all CPUs in a boot of up to 128; § Load Balancing, "Scan windows").
+The thread is re-placed on its preferred CPU when that CPU idles (its load is 0), and when no CPU of
+the window idles (`min_load` is not 0) and `preferred_cpu`'s load is within
+`LOAD_BALANCE_IMBALANCE_THRESHOLD` of `min_load`. Otherwise it is migrated to the least-loaded CPU
+of the window, an idle one when its preferred CPU runs another thread while a CPU idles: the
+warmth of a busy CPU's caches does not outweigh a CPU on which the thread runs at once. The
+threshold is the same hysteresis a busy CPU's pull uses to decide an imbalance is real, so soft
+affinity, wake placement, and the busy-CPU pull share one knob while every CPU is busy; an idle CPU
+pulls below it (§ Load Balancing).
 
 Hard affinity (`cpu_affinity != AFFINITY_ANY`), save-window pinning (`context_saved == 0`) and a
 synchronous wake whose guard holds (§ Thread Assignment) short-circuit ahead of the soft-affinity

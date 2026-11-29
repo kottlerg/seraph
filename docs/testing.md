@@ -570,11 +570,11 @@ boots run the wait, and each requires the kernel's line naming it:
   `--idle-wait on` and requires `idle: wait mwait`. Its tests wake threads onto idle CPUs:
   `stress::idle_wake_race`, `stress::load_balance_handoff_steal`,
   `integration::idle_pull_starved_ready`, `integration::idle_past_watchdog_threshold`,
-  `integration::rt_push_waiting`, `integration::rt_wake_placement` and
-  `integration::rt_wake_preempt`. The x86_64 debug build job builds it
-  (`build --ktest-only <selection> --skip-lints`) when the cell is owed and ships it as
-  `tree-x86_64-idlewait`. A whole x86_64 ktest on the wait takes over three times its halting
-  boot's host time under TCG, which the cell's budget does not hold.
+  `integration::rt_push_waiting`, `integration::rt_wake_placement`,
+  `integration::rt_wake_preempt` and `integration::async_wake_placement`. The x86_64 debug
+  build job builds it (`build --ktest-only <selection> --skip-lints`) when the cell is owed and
+  ships it as `tree-x86_64-idlewait`. A whole x86_64 ktest on the wait takes over three times its
+  halting boot's host time under TCG, which the cell's budget does not hold.
 
 Every other ktest boot, the x86_64 cell's own and both release cells', runs the halting idle, so
 CI boots both idle paths on both architectures. Locally:

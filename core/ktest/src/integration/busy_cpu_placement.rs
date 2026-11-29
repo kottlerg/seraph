@@ -27,7 +27,7 @@
 //! floor-level spinner, pinned to CPU 0 (B), yields in a loop, so B runs it
 //! with nothing queued. A worker at the floor level runs on P, clears its
 //! affinity, and parks; the harness wakes it, and since its preferred CPU, P,
-//! is past the threshold of the least load, the wake goes to the least-loaded
+//! runs other threads while a CPU idles, the wake goes to the least-loaded
 //! CPU. The worker is fair because an RT thread's wake is placed by rank
 //! first, under which B, running a fair thread, never ties an idle CPU (§
 //! Thread Assignment), so an RT worker would not reach the least-load tie. The worker records the CPU it wakes on, pins itself back to P, and

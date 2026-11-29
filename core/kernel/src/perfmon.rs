@@ -6,7 +6,9 @@
 //! Per-CPU performance counters behind a `PmuControl` capability
 //! (core/kernel/docs/perfmon.md; docs/capability-model.md § `PmuControl`).
 //!
-//! Each CPU describes its counters once at bring-up ([`init_this_cpu`]).
+//! Each CPU describes its counters once at bring-up ([`init_this_cpu`]) and
+//! arms the hardlockup detector on the kernel's counter once its timer runs
+//! ([`arm_this_cpu`]).
 //! `SYS_PMU_CONFIGURE` programs the calling CPU's user counters
 //! ([`configure`]), and `SYS_PMU_BIND` sets a thread's reader flag
 //! (`ThreadControlBlock::pmu_reader`, [`bind`]), which decides whether user
@@ -110,16 +112,13 @@ unsafe fn this_cpu_pmu<'a>() -> &'a mut CpuPmu
 }
 
 /// Describe this CPU's counters and leave its user counters stopped at zero,
-/// with no grant in effect, then arm the hardlockup detector on the kernel's
-/// counter (`sched::hardlockup`). The boot CPU logs the description and the
-/// detector's state, an AP the detector's only when it did not arm.
+/// with no grant in effect. The boot CPU logs the description.
 ///
 /// # Safety
 /// Ring 0 or S-mode on the CPU being initialised, with interrupts disabled,
 /// once, after its per-CPU pointer is installed and before it enters user
 /// mode; on x86-64 after `cpu::enable_smep_smap` cleared `CR4.PCE`, on
-/// riscv64 after `interrupts` wrote `scounteren`; after Phase 4 allocated
-/// the per-CPU storage.
+/// riscv64 after `interrupts` wrote `scounteren`.
 #[cfg(not(test))]
 #[expect(
     clippy::fn_params_excessive_bools,
@@ -150,9 +149,40 @@ pub unsafe fn init_this_cpu(boot: bool)
             crate::kprintln!("pmu: no counters");
         }
     }
-    // SAFETY: ring 0 or S-mode on this CPU with interrupts disabled, once,
-    // after the description above and Phase 4 (contract).
-    let armed = unsafe { crate::arch::current::pmu::arm_hardlockup(&pmu.arch) };
+}
+
+/// Arm the hardlockup detector on this CPU's kernel counter
+/// (`sched::hardlockup`, `arch::current::pmu::arm_hardlockup`), with
+/// interrupts disabled while it arms, and log the outcome: the boot CPU
+/// either, an AP only a failure. A CPU arms once its timer runs, since the
+/// x86-64 period is set at the TSC rate the boot CPU's `timer::init` takes.
+///
+/// # Safety
+/// Ring 0 or S-mode on this CPU, once, after [`init_this_cpu`], after
+/// Phase 4 allocated the per-CPU storage and after the CPU's timer started
+/// (`timer::init` on the boot CPU, `timer::init_ap` on an AP), before it
+/// enters user mode.
+#[cfg(not(test))]
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "boot is data: whether this CPU is the one that logs a success"
+)]
+pub unsafe fn arm_this_cpu(boot: bool)
+{
+    // SAFETY: ring 0 or S-mode (contract); restored below.
+    let saved = unsafe { crate::arch::current::cpu::save_and_disable_interrupts() };
+    let armed = {
+        // SAFETY: the per-CPU pointer is installed (contract) and interrupts
+        // are disabled until the restore below, before which the reference
+        // is dropped.
+        let pmu = unsafe { this_cpu_pmu() };
+        // SAFETY: ring 0 or S-mode on this CPU with interrupts disabled,
+        // once, after the description and Phase 4, with the timer started
+        // (contract).
+        unsafe { crate::arch::current::pmu::arm_hardlockup(&pmu.arch) }
+    };
+    // SAFETY: `saved` is this CPU's, from the save above.
+    unsafe { crate::arch::current::cpu::restore_interrupts(saved) };
     crate::sched::hardlockup::log_arming(boot, crate::arch::current::cpu::current_cpu(), armed);
 }
 

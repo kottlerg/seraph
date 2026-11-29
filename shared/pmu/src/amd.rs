@@ -11,8 +11,10 @@
 //!
 //! The highest core counter is the kernel's; a configuration takes the
 //! others. The core counters count no L3 event, so the last-level cache
-//! events are not supported.
+//! events are not supported. The hardlockup detector programs the kernel's
+//! counter ([`kernel_counter`]).
 
+use crate::x86::{CountWrite, Global, KernelCounter, Overflow, Start, period_width};
 use crate::{PmuEvent, PmuMode};
 
 /// CPUID leaf whose `ECX[23]` (`PerfCtrExtCore`) reports the six core
@@ -48,6 +50,9 @@ pub const SEL_USR: u64 = 1 << 16;
 pub const SEL_OS: u64 = 1 << 17;
 /// Event select `EN` (bit 22): the counter counts.
 pub const SEL_EN: u64 = 1 << 22;
+/// Event select `INT` (bit 20): the counter's overflow raises the local
+/// APIC's performance-counter interrupt. Only the kernel's counter sets it.
+pub const SEL_INT: u64 = 1 << 20;
 
 /// A CPU's core counters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,10 +179,70 @@ pub fn event_select(enc: Encoding, mode: PmuMode) -> u64
     sel
 }
 
+/// The kernel's counter of a CPU with `perfmon` ([`Perfmon::reserved`]),
+/// programmed to count cycles not in halt in both modes and interrupt on its
+/// overflow: its own select and count, its bit of [`MSR_GLOBAL_CTL`] where
+/// `PerfMonV2` gates the counters, and its overflow shown in the count's top
+/// bit, which every family 17h part has (`PerfMonV2`'s status MSR is not
+/// needed for it). Counts are written at full width.
+#[must_use]
+pub fn kernel_counter(perfmon: &Perfmon) -> KernelCounter
+{
+    let i = u32::from(perfmon.reserved());
+    let select = MSR_PERF_CTL0.wrapping_add(i.wrapping_mul(2));
+    let cycles = Encoding {
+        event: 0x076,
+        umask: 0x00,
+    };
+    KernelCounter {
+        count: select.wrapping_add(1),
+        width: WIDTH,
+        period_width: period_width(WIDTH, CountWrite::FullWidth),
+        start: Start::Select {
+            msr: select,
+            value: event_select(cycles, PmuMode::All) | SEL_INT,
+        },
+        global: perfmon.global_ctl.then_some(Global {
+            msr: MSR_GLOBAL_CTL,
+            bit: 1u64 << i,
+        }),
+        overflow: Overflow::TopBit,
+    }
+}
+
 #[cfg(test)]
 mod tests
 {
     use super::*;
+
+    // Defect guarded: the kernel's counter programmed at a user counter's
+    // MSRs, without its overflow interrupt, or without its PerfMonV2 enable.
+    #[test]
+    fn the_kernels_counter_is_the_top_one_and_interrupts()
+    {
+        let ext = ECX_PERF_CTR_EXT_CORE;
+        let zen = kernel_counter(&Perfmon::decode(0x17, ext, None).unwrap());
+        assert_eq!(zen.count, 0xC001_020B);
+        assert_eq!(
+            zen.start,
+            Start::Select {
+                msr: 0xC001_020A,
+                value: 0x76 | SEL_USR | SEL_OS | SEL_INT | SEL_EN
+            }
+        );
+        assert_eq!(
+            (zen.global, zen.overflow, zen.period_width),
+            (None, Overflow::TopBit, 47)
+        );
+        let v2 = kernel_counter(&Perfmon::decode(0x19, ext, Some((1, 6))).unwrap());
+        assert_eq!(
+            v2.global,
+            Some(Global {
+                msr: MSR_GLOBAL_CTL,
+                bit: 1 << 5
+            })
+        );
+    }
 
     // Defect guarded: a pre-Zen part, or one without the core counter
     // extension, programmed at MSRs it does not have; PerfMonV2's count

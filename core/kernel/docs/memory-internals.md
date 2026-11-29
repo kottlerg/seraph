@@ -921,7 +921,9 @@ Frames), and the depth of any write below an unwritten gap of 512 bytes or more.
 
 The x86-64 interrupt stacks (the IST stacks for the NMI, double-fault and machine-check
 paths) are not painted and this report does not measure them; their budget rests on the
-static audit stated at `IST_STACK_SIZE` ([limits.md](../../../docs/limits.md)).
+static audit, and for the hardlockup report on the NMI stack on its comparison with the timer
+interrupt's report on a thread's kernel stack, stated at `IST_STACK_SIZE`
+([limits.md](../../../docs/limits.md)).
 
 The ktest cell `stress::stack_depth` reports the three classes after Tier S. The bounds
 it measured are stated at `KERNEL_STACK_PAGES` (`sched/mod.rs`) and `HANDOFF_STACK_BYTES`.

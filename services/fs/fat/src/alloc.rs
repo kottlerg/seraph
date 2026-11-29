@@ -91,19 +91,13 @@ pub fn read_fat_entry(
     state: &mut FatState,
     cluster: u32,
     cache: &PageCache,
-    block_dev: u64,
     ipc_buf: *mut u64,
 ) -> Result<u32, FatError>
 {
     let (fat_sector, ent_off) = state.fat_entry_location(cluster).ok_or(FatError::Corrupt)?;
     if state.cached_fat_sector != fat_sector
     {
-        if !cache.read_sector(
-            u64::from(fat_sector),
-            block_dev,
-            &mut state.cached_fat_data,
-            ipc_buf,
-        )
+        if !cache.read_sector(u64::from(fat_sector), &mut state.cached_fat_data, ipc_buf)
         {
             return Err(FatError::Io);
         }
@@ -134,7 +128,6 @@ pub fn update_fat_entry(
     cluster: u32,
     value: u32,
     cache: &PageCache,
-    block_dev: u64,
     ipc_buf: *mut u64,
 ) -> Result<(), FatError>
 {
@@ -164,7 +157,7 @@ pub fn update_fat_entry(
         // RMW: read the current sector contents, patch the entry,
         // write it back. Reading via the page cache amortises with
         // adjacent allocations / frees in the same FAT sector.
-        if !cache.read_sector(u64::from(fat_sector), block_dev, &mut *sector_buf, ipc_buf)
+        if !cache.read_sector(u64::from(fat_sector), &mut *sector_buf, ipc_buf)
         {
             return Err(FatError::Io);
         }
@@ -180,7 +173,7 @@ pub fn update_fat_entry(
         )
         .ok_or(FatError::Corrupt)?;
 
-        if !cache.write_sector(u64::from(fat_sector), block_dev, &*sector_buf, ipc_buf)
+        if !cache.write_sector(u64::from(fat_sector), &*sector_buf, ipc_buf)
         {
             return Err(FatError::Io);
         }
@@ -207,12 +200,11 @@ pub fn allocate_cluster(
     state: &mut FatState,
     prev: Option<u32>,
     cache: &PageCache,
-    block_dev: u64,
     ipc_buf: *mut u64,
 ) -> Result<u32, FatError>
 {
-    let found = find_free_cluster(state, cache, block_dev, ipc_buf)?;
-    claim_cluster(state, found, prev, cache, block_dev, ipc_buf)?;
+    let found = find_free_cluster(state, cache, ipc_buf)?;
+    claim_cluster(state, found, prev, cache, ipc_buf)?;
     Ok(found)
 }
 
@@ -237,7 +229,6 @@ pub fn allocate_cluster(
 pub fn find_free_cluster(
     state: &mut FatState,
     cache: &PageCache,
-    block_dev: u64,
     ipc_buf: *mut u64,
 ) -> Result<u32, FatError>
 {
@@ -261,7 +252,7 @@ pub fn find_free_cluster(
     let mut found = None;
     for cluster in (start..=max_cluster).chain(2..start)
     {
-        if read_fat_entry(state, cluster, cache, block_dev, ipc_buf)? == FREE
+        if read_fat_entry(state, cluster, cache, ipc_buf)? == FREE
         {
             found = Some(cluster);
             break;
@@ -271,7 +262,7 @@ pub fn find_free_cluster(
 
     // Skip the bad-cluster sentinel just in case (read_fat_entry returns
     // the raw value).
-    if found_is_bad(state, found, cache, block_dev, ipc_buf, bad)?
+    if found_is_bad(state, found, cache, ipc_buf, bad)?
     {
         return Err(FatError::Corrupt);
     }
@@ -302,26 +293,18 @@ pub fn claim_cluster(
     cluster: u32,
     prev: Option<u32>,
     cache: &PageCache,
-    block_dev: u64,
     ipc_buf: *mut u64,
 ) -> Result<(), FatError>
 {
     let max_cluster = last_data_cluster(state)?;
 
     // Mark the new cluster end-of-chain.
-    update_fat_entry(
-        state,
-        cluster,
-        eoc_value(state.fat_type),
-        cache,
-        block_dev,
-        ipc_buf,
-    )?;
+    update_fat_entry(state, cluster, eoc_value(state.fat_type), cache, ipc_buf)?;
 
     // Link prev → cluster if requested.
     if let Some(p) = prev
     {
-        update_fat_entry(state, p, cluster, cache, block_dev, ipc_buf)?;
+        update_fat_entry(state, p, cluster, cache, ipc_buf)?;
     }
 
     // Bump the advisory hint past the allocation (wrap to 2 at end).
@@ -338,7 +321,7 @@ pub fn claim_cluster(
     // with in-memory state so a subsequent mount does not have to
     // rescan the FAT to compute `free_count`. No-op on FAT16 / when
     // the FAT32 image has no FSInfo sector.
-    flush_fsinfo(state, cache, block_dev, ipc_buf);
+    flush_fsinfo(state, cache, ipc_buf);
 
     Ok(())
 }
@@ -351,12 +334,11 @@ fn found_is_bad(
     state: &mut FatState,
     cluster: u32,
     cache: &PageCache,
-    block_dev: u64,
     ipc_buf: *mut u64,
     bad: u32,
 ) -> Result<bool, FatError>
 {
-    Ok(read_fat_entry(state, cluster, cache, block_dev, ipc_buf)? == bad)
+    Ok(read_fat_entry(state, cluster, cache, ipc_buf)? == bad)
 }
 
 /// Free every cluster in the chain starting at `start`, writing
@@ -378,7 +360,6 @@ pub fn free_cluster_chain(
     state: &mut FatState,
     start: u32,
     cache: &PageCache,
-    block_dev: u64,
     ipc_buf: *mut u64,
 ) -> Result<u32, FatError>
 {
@@ -394,16 +375,16 @@ pub fn free_cluster_chain(
         // bad-cluster marker, or names a cluster outside the data region,
         // is left as it is, and a cycle stops at the first cluster it
         // already freed (its entry now reads FREE).
-        let next = match chain_next(state, cluster, cache, block_dev, ipc_buf)
+        let next = match chain_next(state, cluster, cache, ipc_buf)
         {
             Ok(next) => next,
             Err(e) =>
             {
-                flush_fsinfo(state, cache, block_dev, ipc_buf);
+                flush_fsinfo(state, cache, ipc_buf);
                 return Err(e);
             }
         };
-        update_fat_entry(state, cluster, FREE, cache, block_dev, ipc_buf)?;
+        update_fat_entry(state, cluster, FREE, cache, ipc_buf)?;
         // One per cluster of a chain the volume holds, so this never
         // saturates.
         freed = freed.saturating_add(1);
@@ -425,7 +406,7 @@ pub fn free_cluster_chain(
     }
     // Mirror allocate_cluster: persist the updated free-count and
     // next-free hints so a remount sees the correct state.
-    flush_fsinfo(state, cache, block_dev, ipc_buf);
+    flush_fsinfo(state, cache, ipc_buf);
     Ok(freed)
 }
 
@@ -440,7 +421,7 @@ pub fn free_cluster_chain(
 /// at the sentinel and `fsinfo_sector` is reset to `u32::MAX`, so
 /// [`flush_fsinfo`] never writes hints into a sector that is not an
 /// `FSInfo` sector. The allocator still operates from the FAT itself.
-pub fn load_fsinfo(state: &mut FatState, cache: &PageCache, block_dev: u64, ipc_buf: *mut u64)
+pub fn load_fsinfo(state: &mut FatState, cache: &PageCache, ipc_buf: *mut u64)
 {
     if !matches!(state.fat_type, FatType::Fat32) || state.fsinfo_sector == u32::MAX
     {
@@ -453,12 +434,7 @@ pub fn load_fsinfo(state: &mut FatState, cache: &PageCache, block_dev: u64, ipc_
         state.fsinfo_sector = u32::MAX;
         return;
     };
-    if !cache.read_sector(
-        u64::from(state.fsinfo_sector),
-        block_dev,
-        &mut *buf,
-        ipc_buf,
-    )
+    if !cache.read_sector(u64::from(state.fsinfo_sector), &mut *buf, ipc_buf)
     {
         std::os::seraph::log!(
             warn: "`FSInfo` sector read failed; allocator falls back to FAT scan"
@@ -495,7 +471,7 @@ pub fn load_fsinfo(state: &mut FatState, cache: &PageCache, block_dev: u64, ipc_
 /// Write the current `next_free_hint` and `free_count_hint` back to
 /// the `FSInfo` sector. Best-effort: failures are logged but not
 /// propagated, since the `FSInfo` sector is advisory per Microsoft spec.
-pub fn flush_fsinfo(state: &mut FatState, cache: &PageCache, block_dev: u64, ipc_buf: *mut u64)
+pub fn flush_fsinfo(state: &mut FatState, cache: &PageCache, ipc_buf: *mut u64)
 {
     if !matches!(state.fat_type, FatType::Fat32) || state.fsinfo_sector == u32::MAX
     {
@@ -507,12 +483,7 @@ pub fn flush_fsinfo(state: &mut FatState, cache: &PageCache, block_dev: u64, ipc
         std::os::seraph::log!(warn: "`FSInfo` access: no memory for a sector buffer");
         return;
     };
-    if !cache.read_sector(
-        u64::from(state.fsinfo_sector),
-        block_dev,
-        &mut *buf,
-        ipc_buf,
-    )
+    if !cache.read_sector(u64::from(state.fsinfo_sector), &mut *buf, ipc_buf)
     {
         std::os::seraph::log!(warn: "`FSInfo` flush: sector read failed");
         return;
@@ -521,7 +492,7 @@ pub fn flush_fsinfo(state: &mut FatState, cache: &PageCache, block_dev: u64, ipc
     let fsinfo: &mut [u8; MAX_SECTOR_SIZE] = &mut buf;
     fsinfo[488..492].copy_from_slice(&state.free_count_hint.to_le_bytes());
     fsinfo[492..496].copy_from_slice(&state.next_free_hint.to_le_bytes());
-    if !cache.write_sector(u64::from(state.fsinfo_sector), block_dev, &*buf, ipc_buf)
+    if !cache.write_sector(u64::from(state.fsinfo_sector), &*buf, ipc_buf)
     {
         std::os::seraph::log!(warn: "`FSInfo` flush: sector write failed");
     }

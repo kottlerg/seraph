@@ -1976,14 +1976,19 @@ handler runs; further ones are lost, Intel SDM Vol. 3A § 6.7.1), so each NMI ch
   `hardlockup::on_overflow` on the interrupted context (kernel mode a CPL 0 `CS`, interrupts
   masked a clear `RFLAGS.IF`), then re-arms the counter (`pmu::rearm_hardlockup`): it restarts
   the count, clears the status bit, and unmasks the entry, which each delivery masks.
-- **Both found**: both are handled, and the CPU's record keeps a swallow mark, since the second NMI
-  latched behind this one finds nothing. The next NMI that carries no source is dropped when it
-  arrives back to back (it interrupted the same `rip` as the last NMI) with the mark set; the
-  mark lasts only through back-to-back NMIs.
-- **No source** and no swallow (a hardware NMI): tail-call `common_exception_handler`, which never
+- **Both found**: both are handled, and the CPU's record adds one credit. Each source raised one
+  edge, and an edge that lands while another NMI waits is lost into it, so an NMI that serves both
+  consumed at least one of the two edges and owes at most one NMI. That NMI can be the one latched
+  behind this one, or arrive at any later instruction: a request is counted before its IPI is
+  sent, and the SDM bounds no IPI's delivery in time (the x2APIC ICR reports none), so the credit
+  has no time window. The credit is a count from the latch rule: it never exceeds the NMIs not yet
+  planned (the request edges in flight, an NMI latched, and one taken that has not read its
+  sources) plus the edges the hardware lost.
+- **No source** and a credit: one credit is spent and the NMI serves nothing.
+- **No source** and no credit (a hardware NMI): tail-call `common_exception_handler`, which never
   returns; the stub's `iretq` tail is dead code in that case.
 
-The stub's `iretq` resumes the interrupted code after the first three.
+The stub's `iretq` resumes the interrupted code after the first four.
 
 Several initiators can ping one target in the same window (each names the lowest-numbered CPU in its
 requested target mask), so a count, not a flag, keeps a later ping from reading as a hardware NMI
@@ -1994,8 +1999,9 @@ is dumped and resumed, and the ping NMI that follows then finds none and halts t
 hardware NMI still ends in `fatal`, one NMI late and on the ping's frame, unless a concurrent ping
 is dropped meanwhile, in which case the latched ping takes the remaining request and the hardware
 NMI is dumped and resumed; a ping NMI the CPU drops leaves a request that the next NMI, of either
-kind, takes. A hardware NMI that coalesces with an overflow, or arrives as the swallowed second NMI,
-is lost the same way.
+kind, takes. A hardware NMI that coalesces with an overflow is lost the same way. The credit errs
+the same way: where a request's edge and the overflow's coalesced into one NMI, none is owed, and
+an unspent credit spares one later NMI that carries no source.
 
 The frame lines go out through `kprintln_nmi!`, which takes the console lock by swap rather than
 waiting for it, so they can interleave with another CPU's output. `dump_remote_frame` keeps the

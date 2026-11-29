@@ -1000,6 +1000,12 @@ impl PerCpuScheduler
     /// As for [`enqueue`](Self::enqueue).
     #[must_use]
     #[track_caller]
+    #[expect(
+        clippy::inline_always,
+        reason = "the link of every wake; inlined, a caller whose link end is constant \
+                  folds the choice away"
+    )]
+    #[inline(always)]
     pub unsafe fn enqueue_woken(
         &self,
         tcb: *mut ThreadControlBlock,
@@ -1023,6 +1029,12 @@ impl PerCpuScheduler
     /// # Safety
     /// As for [`enqueue`](Self::enqueue).
     #[track_caller]
+    #[expect(
+        clippy::inline_always,
+        reason = "the link of every wake and enqueue; inlined, each caller's constant queue \
+                  end folds its branches away"
+    )]
+    #[inline(always)]
     unsafe fn link(&self, tcb: *mut ThreadControlBlock, priority: u8, end: QueueEnd) -> bool
     {
         let p = priority as usize;

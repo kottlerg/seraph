@@ -37,6 +37,15 @@
 //! or die. Every wait is bounded; one that expires is tallied and the round
 //! proceeds.
 //!
+//! Each death writes the kernel's record of the killed fault. The controller
+//! drains the kernel log at the top of each round and in its wait for a sync
+//! answer, so those records reach the console whole and in order and the
+//! reader stays attached: between two drains a round runs at most three
+//! in-round waits of [`ROUND_WAIT_US`], far inside the kernel's
+//! `KLOG_STALL_MS` (core/kernel/docs/kernel-log.md § Readers). The in-round
+//! waits do not drain, so a console write never delays the controller's
+//! reaction to the counters inside a round.
+//!
 //! A stop that cancels a fault no reply has claimed kills the faulter on
 //! restart by design (docs/fault-handling.md § Delivery, Resume, and Kill: a
 //! stop "gives the episode a kill outcome and leaves the thread `Stopped`"),
@@ -510,6 +519,9 @@ fn rounds(ctx: &TestContext, parts: &mut Parts, tally: &mut Tally) -> TestResult
 {
     for cycle in 0..CYCLES
     {
+        // Between rounds, outside every timed window: the previous round's
+        // fault record, if its faulter died, is written here.
+        crate::klog::drain();
         if parts.faulter.is_none()
         {
             spawn_faulter(ctx, parts)?;
@@ -763,6 +775,8 @@ fn call_handler(parts: &Parts, label: u64) -> TestResult
         spins = spins.wrapping_add(1);
         if spins.is_multiple_of(POLL_SPINS)
         {
+            // The one controller wait not bounded by `ROUND_WAIT_US`.
+            crate::klog::drain();
             // Each exit is read before the counter its thread advances
             // ahead of exiting, so a thread that exits just after doing its
             // part is not taken for one that exited before it.

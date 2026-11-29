@@ -1326,6 +1326,102 @@ fn write_83_with_case(raw: &[u8; 11], nt_case: u8, out: &mut [u8]) -> usize
     fill(out, base.chain(dot).chain(ext.iter().map(fold(lower_ext))))
 }
 
+// ── Short names a create stores ─────────────────────────────────────────────
+
+/// Whether `b` may stand in a strict 8.3 name: a letter, a digit, or one of
+/// the FAT short-name punctuation characters. A lower-case letter is stored
+/// upper case.
+#[must_use]
+pub fn is_strict_83_char(b: u8) -> bool
+{
+    matches!(b,
+        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' |
+        b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'(' | b')' |
+        b'-' | b'@' | b'^' | b'_' | b'`' | b'{' | b'}' | b'~'
+    )
+}
+
+/// The base and extension of a strict 8.3 name: a base of one to eight and
+/// an extension of at most three [`is_strict_83_char`] bytes, split at the
+/// one dot. `None` for a name with a second or a leading dot, or a part too
+/// long or holding another byte.
+fn strict_83_parts(name: &[u8]) -> Option<(&[u8], &[u8])>
+{
+    let mut parts = name.splitn(2, |&b| b == b'.');
+    let base = parts.next().unwrap_or_default();
+    let ext = parts.next().unwrap_or_default();
+    (!base.is_empty()
+        && base.len() <= 8
+        && ext.len() <= 3
+        && !ext.contains(&b'.')
+        && base.iter().chain(ext).all(|&b| is_strict_83_char(b)))
+    .then_some((base, ext))
+}
+
+/// The short name a strict 8.3 `name` is stored as: its base and extension
+/// upper case, space padded in the 8.3 layout. `None` for a name that is
+/// not strict 8.3 ([`strict_83_parts`]).
+#[must_use]
+pub fn strict_83(name: &[u8]) -> Option<[u8; 11]>
+{
+    let (base, ext) = strict_83_parts(name)?;
+    let mut out = [b' '; 11];
+    let (out_base, out_ext) = out.split_at_mut(8);
+    for (o, &b) in out_base.iter_mut().zip(base)
+    {
+        *o = to_upper(b);
+    }
+    for (o, &b) in out_ext.iter_mut().zip(ext)
+    {
+        *o = to_upper(b);
+    }
+    Some(out)
+}
+
+/// The `DIR_NTRes` case bits under which the [`strict_83`] form of `name`
+/// reads back as `name` ([`DirEntry::write_display_name`]): `0x08` when
+/// the base's letters are all lower case, `0x10` when the extension's are.
+/// A part with no letter, or only upper-case ones, takes no bit. `None` when
+/// `name` is not strict 8.3, or a part mixes the cases, which no bit
+/// restores: such a name needs a long-name run.
+#[must_use]
+pub fn strict_83_case(name: &[u8]) -> Option<u8>
+{
+    let (base, ext) = strict_83_parts(name)?;
+    // The bit that restores one part: `Some(0)` with no lower-case letter,
+    // `Some(bit)` with no upper-case one, `None` with both.
+    let part = |part: &[u8], bit: u8| {
+        let lower = part.iter().any(u8::is_ascii_lowercase);
+        let upper = part.iter().any(u8::is_ascii_uppercase);
+        match (lower, upper)
+        {
+            (true, true) => None,
+            (true, false) => Some(bit),
+            (false, _) => Some(0),
+        }
+    };
+    Some(part(base, 0x08)? | part(ext, 0x10)?)
+}
+
+/// The `DIR_NTRes` case bits a create stores with the short name `short`
+/// it took for `name`: [`strict_83_case`] when `short` is the
+/// [`strict_83`] form of `name`, so the short entry alone reads back as
+/// `name`; `None` when the entry needs a long-name run (a name that is
+/// not strict 8.3, a part that mixes the cases, or a short name of another
+/// form, such as a numeric tail).
+#[must_use]
+pub fn short_name_case(name: &[u8], short: &[u8; 11]) -> Option<u8>
+{
+    if strict_83(name)? == *short
+    {
+        strict_83_case(name)
+    }
+    else
+    {
+        None
+    }
+}
+
 // ── Removal slot run ────────────────────────────────────────────────────────
 
 /// Maximum directory slots one entry occupies: a 20-slot LFN run
@@ -2358,6 +2454,56 @@ mod proofs
 mod tests
 {
     use super::*;
+
+    #[test]
+    fn a_created_short_name_reads_back_in_the_case_it_was_given()
+    {
+        // Each name a strict 8.3 form and its case bits store reads back
+        // as given, through the reader every listing uses.
+        // A create stores the case bits only with the strict form, and a
+        // numeric-tail short name takes none.
+        assert_eq!(short_name_case(b"1.log", b"1       LOG"), Some(0x10));
+        assert_eq!(short_name_case(b"1.log", b"1~1     LOG"), None);
+        assert_eq!(short_name_case(b"Notes.txt", b"NOTES   TXT"), None);
+        for name in [
+            &b"1.log"[..],
+            b"notes.txt",
+            b"NOTES.TXT",
+            b"README",
+            b"readme",
+            b"data.TXT",
+            b"BOOT.con",
+            b"A1.b",
+            b"__.~",
+        ]
+        {
+            let short = strict_83(name).expect("strict 8.3");
+            let case = short_name_case(name, &short).expect("one case a part");
+            let mut raw = [0u8; 32];
+            raw[..11].copy_from_slice(&short);
+            raw[11] = 0x20;
+            raw[12] = case;
+            let entry = parse_dir_entry(&raw).expect("a live entry");
+            let mut out = [0u8; 16];
+            let len = entry.write_display_name(&mut out, MAX_LFN_UTF8);
+            assert_eq!(
+                out.get(..len),
+                Some(name),
+                "{:?}",
+                core::str::from_utf8(name)
+            );
+        }
+        assert_eq!(strict_83_case(b"1.log"), Some(0x10));
+        assert_eq!(strict_83_case(b"notes.TXT"), Some(0x08));
+        // A part mixing the cases has no bit that restores it, and a name
+        // that is not strict 8.3 has no short form at all.
+        assert_eq!(strict_83(b"Notes.txt"), Some(*b"NOTES   TXT"));
+        assert_eq!(strict_83_case(b"Notes.txt"), None);
+        assert_eq!(strict_83_case(b"notes.Txt"), None);
+        assert_eq!(strict_83(b"notes.text"), None);
+        assert_eq!(strict_83_case(b".log"), None);
+        assert_eq!(strict_83_case(b"a.b.c"), None);
+    }
 
     /// Build a BPB sector 0 with a valid boot signature and the given fields.
     #[expect(

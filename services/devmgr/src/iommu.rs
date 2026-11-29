@@ -449,8 +449,7 @@ impl IommuClient
     ///
     /// # Errors
     /// The driver's error label (`INVALID_REQUEST` from a family whose
-    /// messages its DMA translation does not carry); nothing is installed,
-    /// but for `HARDWARE_TIMEOUT`, after which the page may be reachable.
+    /// messages its DMA translation does not carry); nothing is installed.
     pub fn map_msi(&self, handle: u64, file: u64) -> Result<(), u64>
     {
         self.call(&map_msi_msg(handle, file)).map(|_| ())

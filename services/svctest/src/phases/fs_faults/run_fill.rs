@@ -50,9 +50,9 @@ fn content_byte(at: usize, shift: usize) -> u8
 ///    is about the file's pages over `RUN_PAGES`; together they cover every
 ///    sector of the file.
 /// 2. A read at an offset other than the open's next one fills one page.
-/// 3. A run read whose reply loses the run buffer's cap is served by its
-///    page's own fill, ends run fills, and leaves writes working: they use
-///    a scratch page of their own.
+/// 3. A run read the device fails is served by its page's own fill, a run
+///    of one page through the run buffer's region, and the later misses of
+///    the scan fill runs again.
 /// 4. An open whose cursor stands deep in the chain reads the file's new
 ///    bytes after the volume's FAT entries changed under it: the cursor was
 ///    retired, not resumed.
@@ -62,12 +62,12 @@ pub fn fs_run_fill_phase(_: &Caps)
     write_scanned_file(&disk);
     let (reads, longest) = sequential_scan(&disk);
     off_sequence_read(&disk);
-    lost_run_cap_ends_runs_only(&disk);
+    failed_run_read_fills_its_page(&disk);
     cursor_retired_by_fat_change(&disk);
     std::os::seraph::log!(
         "fs_run_fill passed: {reads} data reads for a {FILE_PAGES}-page scan, the longest \
-         {longest} sectors; a read off the sequence filled one page; a run read that lost \
-         its cap ended run fills and no write; a cursor did not outlive a FAT change"
+         {longest} sectors; a read off the sequence filled one page; a failed run read \
+         filled its page alone and runs went on; a cursor did not outlive a FAT change"
     );
 }
 
@@ -159,10 +159,10 @@ fn off_sequence_read(disk: &SharedDisk)
     close_all(fs, open, &[file]);
 }
 
-/// Case 3: the block server keeps the cap of the scan's first run read, as a
-/// reply that loses it does. The scan still returns the file, every later
-/// data read fills one page, and a write of the file still succeeds.
-fn lost_run_cap_ends_runs_only(disk: &SharedDisk)
+/// Case 3: the block server fails the scan's first run read. The scan still
+/// returns the file, the run's first page is read alone, and a later miss
+/// of the scan reads a run again.
+fn failed_run_read_fills_its_page(disk: &SharedDisk)
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let _ = lock(disk).take_reads();
@@ -182,7 +182,7 @@ fn lost_run_cap_ends_runs_only(disk: &SharedDisk)
     {
         let mut disk = lock(disk);
         let _ = disk.take_reads();
-        disk.arm(run_at, 0, Fault::LoseCap);
+        disk.arm(run_at, 0, Fault::FailRead);
     }
     let open = fs_open(file, 0, ipc_buf).expect("fs_run_fill: FS_OPEN");
     let mut cookie = 1;
@@ -190,7 +190,7 @@ fn lost_run_cap_ends_runs_only(disk: &SharedDisk)
     assert_eq!(
         end,
         FILE_PAGES * PAGE,
-        "fs_run_fill: the scan's end after the lost cap"
+        "fs_run_fill: the scan's end after the failed run read"
     );
     assert!(
         lock(disk).unfired().is_empty(),
@@ -198,17 +198,15 @@ fn lost_run_cap_ends_runs_only(disk: &SharedDisk)
     );
     let reads = data_reads(disk);
     assert!(
-        reads.len() >= FILE_PAGES.saturating_sub(1),
-        "fs_run_fill: {} data reads after the lost cap, fewer than the file's pages: {reads:?}",
-        reads.len()
+        reads.contains(&(run_at, SECTORS_PER_PAGE)),
+        "fs_run_fill: the failed run's first page was not read alone: {reads:?}"
     );
     assert!(
-        reads.iter().all(|&(_, count)| count <= SECTORS_PER_PAGE),
-        "fs_run_fill: a run fill after the run buffer's cap was lost: {reads:?}"
+        reads
+            .iter()
+            .any(|&(lba, count)| lba > run_at && count > SECTORS_PER_PAGE),
+        "fs_run_fill: no run fill after the failed run read: {reads:?}"
     );
-    let head: Vec<u8> = (0..64).map(|i| content_byte(i, 0)).collect();
-    fs_write_inline(file, 0, &head, ipc_buf)
-        .expect("fs_run_fill: FS_WRITE after the run buffer's cap was lost");
     close_all(fs, open, &[file]);
 }
 

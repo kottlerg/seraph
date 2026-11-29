@@ -49,9 +49,11 @@ pub const IS_A_DIRECTORY: u64 = 12;
 /// `FS_UNMOUNT` without `UNMOUNT_FORCE` refused: live opens remain;
 /// `data[0]` carries their count.
 pub const BUSY: u64 = 13;
-/// Refused at a memory bound of the client: the page a session needs is
-/// over the max of the session's node, or of an ancestor
-/// (`FS_SESSION`, `FS_OPEN` and `FS_READ_MEMORY` in a session).
+/// Refused at a bound: the page a session needs is over the max of the
+/// session's node, or of an ancestor (`FS_SESSION`, `FS_OPEN` and
+/// `FS_READ_MEMORY` in a session), or the block device refused the
+/// driver's buffers at its region bound (`FS_MOUNT`,
+/// `blk_errors::REGION_LIMIT`).
 pub const LIMIT: u64 = 14;
 /// The request is not one the label takes: a capability it carries is not
 /// what the label takes (memmgr refuses the node handle of an `FS_SESSION`,

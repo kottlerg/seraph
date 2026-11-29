@@ -2188,7 +2188,8 @@ storm when many CPUs observe the same stall, and the first dump is the uncontami
 dump is callable from any CPU in interrupt context. Every field it prints is read under the lock
 that owns it or is atomic, and every such lock is only try-locked, so a wedged holder cannot
 deadlock the dump (a contended lock prints as held and its fields are skipped), though every line it
-prints still takes the console lock (`kprintln_direct!`): each CPU's `current` under that CPU's
+prints still takes the console lock (`kprintln_direct!`) except in the hardlockup detector's dump (4
+below), which prints through `kprintln_nmi!`: each CPU's `current` under that CPU's
 `scheduler.lock` (which keeps the thread allocated, § Cross-CPU TCB Ownership step 8) and the
 thread's own `sched_lock`; the sleep-list entries' ids and deadlines under `SLEEP_LIST_LOCK` (a
 leaf, so nothing is taken under it; the threads' states are printed by the registry walk), copied
@@ -2202,7 +2203,7 @@ scan. The dump names threads by id and prints no kernel pointer through `kprintl
 [cross-boundary-disclosure.md § Kernel console
 diagnostics](cross-boundary-disclosure.md#kernel-console-diagnostics) requires.
 
-Three detectors feed the latch:
+Four detectors feed the latch:
 
 **1. All-idle softlockup (BSP, every tick).** Detects CPUs that do not dispatch work that is
 running or ready: every CPU stalled in kernel mode, the failure class userspace cannot observe,
@@ -2329,8 +2330,62 @@ ride the BSP's own cadence, which self-stretches under starvation.
 
 Attaching GDB to a live guest (xtask `--debug-listen`) freezes every vCPU
 while guest-visible time keeps advancing, so on resume the heartbeat checks
-read the stop window as staleness and fire once. A dump immediately after a
-debugger detach is that artifact, not a wedge.
+read the stop window as staleness and fire once, and so does the hardlockup
+detector of a CPU whose overflow lands in a masked stretch before its next
+tick. A dump immediately after a debugger detach is that artifact, not a wedge.
+
+**4. Hardlockup detector (every CPU, its own counter's overflow).** Detects a CPU wedged in kernel
+mode with interrupts masked when no other CPU is left to observe it: the all-CPU wedge, in which no
+heartbeat check runs anywhere. It needs no observer, so it also names each CPU of the wedge. Each
+CPU's kernel counter ([perfmon.md](perfmon.md) § The kernel counter) counts kernel-mode cycles and
+overflows after `hardlockup::PERIOD_SECONDS`, 2 s, of them, and its overflow interrupts the CPU
+whatever its interrupt-enable state: on riscv64 the SBI Supervisor Software Events (SSE) local PMU
+overflow event, which the firmware delivers to `arch::riscv64::sse`'s entry on a stack of the hart's
+own (the per-CPU `SSE_STACKS` slab) whatever `sstatus.SIE` holds; on x86-64 nothing yet, and the
+CPU reports `unsupported`. The handler re-arms the counter on every overflow and calls
+`hardlockup::on_overflow`, which fires (`hardlockup::fires`, host-tested) when the interrupted
+context ran in kernel mode with interrupts masked and the CPU's own `tick_heartbeat` is older than
+`heartbeat_stall_ticks`, the heartbeat checks' grace. A CPU with interrupts enabled takes its timer
+and stamps its heartbeat, so an idle or a busy healthy CPU never fires, whatever its counter counts,
+and a fire needs a masked stretch of at least the grace. The period sets only when the check runs:
+a wedge is reported within one period after its grace runs out.
+
+A CPU that fires prints its own frame (the interrupted pc and registers) and
+`watchdog: cpuN hardlocked (last=… now=…)`, once per CPU (`CpuDiag::hardlockup_reported`); the
+first detector of the boot to claim the latch then runs the dump. The handler can interrupt any
+kernel code with interrupts masked, a lock holder included, the console's and the kernel log's
+among them, so it takes no lock it waits for: every line goes through `kprintln_nmi!`, which
+writes past a held console lock, the dump switches its own lines to it (`DUMP_FROM_NMI`), and the
+CPUs of an all-CPU wedge, which overflow together, take turns to print (`hardlockup::PrintTurn`,
+a wait of at most 5 s each) so their lines do not interleave. It defers to an in-flight TLB
+shootdown, as the other detectors do.
+
+Each CPU arms at its bring-up (`perfmon::init_this_cpu`, `arch::current::pmu::arm_hardlockup`)
+and the boot log names the outcome: `hardlockup: armed period=N cycles` from the boot CPU, or
+`hardlockup: not armed reason=R` (an AP prints `hardlockup: cpuK not armed reason=R`, and only when
+it fails). The reasons of the platform are `no-sscofpmf` (no counter overflow interrupt),
+`no-sbi-pmu`, `no-sse`, `no-counter` and `unsupported`; any other names the step the firmware
+refused. The riscv64 period is measured once, on the first hart that arms, from `cycle` against
+`time` over 1 ms. Detection is opportunistic: SBI SSE and Sscofpmf are optional
+([platform-requirements.md](../../../docs/platform-requirements.md)), and a CPU that cannot arm
+leaves the all-CPU wedge to the next row of **Does NOT catch** below.
+
+Under QEMU's TCG without icount the riscv64 detector arms and fires late, never early. QEMU (the
+lines are 10.2's, the CI image's) counts the cycle event in host time-stamp-counter ticks
+(`target/riscv/csr.c:1239-1267`, `riscv_pmu_ctr_get_fixed_counters_val` reads
+`cpu_get_host_ticks()`) but schedules the overflow as if the counter ran at the 10 MHz timebase
+(`target/riscv/pmu.c:366-377`, `pmu_icount_ticks_to_ns`, which `riscv_pmu_setup_timer` at 532-563
+uses), so a period measured at a few GHz overflows some 600 s after it is armed rather than 2 s.
+Under icount (`cargo xtask run --icount`) the two agree, since both count instructions, and on
+hardware the counter and its overflow are one: the mismatch is the emulator's. It moves only the
+time of the check, never its verdict, which reads the interrupted mode, the interrupt mask and the
+CPU's own heartbeat at the moment the check runs: a late check sees a wedge that is still there
+late, and a CPU that recovered, or never stalled, unmasked or with a fresh heartbeat, as it is. QEMU
+also counts each event on one counter alone, the first claimed for it (`target/riscv/pmu.c:379-418`,
+`riscv_pmu_update_event_map`), so a user configuration (`SYS_PMU_CONFIGURE`) releases the kernel
+counter before it claims its own and claims the kernel counter again after ([perfmon.md](perfmon.md)
+§ The kernel counter): under QEMU the detector is blind on a CPU while a configuration there counts
+cycles.
 
 Tripwires outside the latch: the two `wake_pending` clears in `schedule()`
 (the same-thread re-mark and the dispatch flip) print a single-shot line
@@ -2404,20 +2459,27 @@ APs per scan, run only on the 0.5 s cadence; one plain stamp store per park comm
 three Relaxed stores per syscall (the dispatcher's `syscall_nr` stamp on the
 running TCB at entry and exit, which
 feeds the lock-holder line, and its per-CPU `note_cpu_syscall` stamp at
-entry, which feeds the per-CPU dump line). Zero dump overhead when healthy.
+entry, which feeds the per-CPU dump line); on a CPU whose hardlockup detector
+is armed, one overflow handler, with its counter's re-arm, per 2 s of the
+CPU's kernel-mode cycles, and a release and claim of the kernel counter per
+`SYS_PMU_CONFIGURE`. Zero dump overhead when healthy.
 
 **Catches:** all-CPUs-idle with work queued (a lost reschedule: a thread
 linked on a run queue no CPU dispatches); every CPU stalled with a non-idle
 `current`; cross-CPU `context_saved` deadlock; a single thread
 wedged `Blocked` while the system stays busy (owed-wake rules); a BSP or AP
 wedged interrupts-off while at least one other CPU still ticks (heartbeat
-cross-checks).
+cross-checks); every CPU wedged interrupts-off at once, on CPUs whose hardlockup detector is armed
+(each CPU's own counter overflow).
 
-**Does NOT catch:** every CPU wedged interrupts-off simultaneously (no
-heartbeat check runs anywhere — the all-idle detector is also dead because
-its counter stops). Only a per-CPU detector that fires with no observer
-left closes that (an x86-64 performance-counter overflow NMI, or riscv64 SBI
-Supervisor Software Events); tracked as issue #1088. A `Blocked` thread whose waker
+**Does NOT catch:** every CPU wedged interrupts-off simultaneously on CPUs
+whose hardlockup detector is not armed: every x86-64 CPU, whose overflow NMI
+is not yet built (#1088), and a riscv64 hart without Sscofpmf or SBI SSE (no
+heartbeat check runs anywhere — the all-idle detector is also dead because its
+counter stops). A CPU wedged in a halt with interrupts masked, on hardware
+whose cycle counter stops while the CPU halts, counts no cycles, so its
+detector never overflows; only the heartbeat checks of a CPU that still ticks
+report it. A `Blocked` thread whose waker
 genuinely never claimed it (no deadline, no `wake_in_flight`, no
 `wake_pending`) is indistinguishable from a legitimate indefinite wait by
 TCB scalars alone and is also not flagged; when every thread is so blocked, the
@@ -2428,7 +2490,8 @@ under it above.
 participating CPU (initiator preempt-disabled in `wait_for_ack`; peers spinning
 in `pt_lock` or their own shootdown) until all remote CPUs ack. Under heavy
 oversubscription that round-trip can exceed the threshold while still making
-progress, so the all-idle detector and both heartbeat cross-checks skip firing
+progress, so the all-idle detector, both heartbeat cross-checks and the hardlockup detector skip
+firing
 while `tlb_shootdown::any_pending()` reports any per-CPU request slot with
 CPUs still to ack. The shootdown's own escalation ladder (§ IPI Watchdog
 Ladder: at 0.75 s an NMI backtrace on x86-64 or a single logged warning on

@@ -18,6 +18,7 @@
 
 pub mod deadline_heap;
 pub mod fpu_switch;
+pub(crate) mod hardlockup;
 pub mod hold;
 pub mod idle_wake;
 pub mod registry_list;
@@ -449,6 +450,57 @@ fn watchdog_claim_dump() -> bool
         .is_ok()
 }
 
+/// Whether [`watchdog_dump`] prints from an overflow handler's context (an
+/// x86-64 NMI or a riscv64 SSE event), which may have interrupted this CPU
+/// holding the console lock or a kernel-log lock: set once, by the hardlockup
+/// detector that claimed [`WATCHDOG_FIRED`], right before it runs the dump
+/// (`hardlockup::on_overflow`), and never cleared, since no other dump follows.
+/// Relaxed: the one dump reads it on the CPU that set it.
+#[cfg(not(test))]
+static DUMP_FROM_NMI: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Print one line of the watchdog dump: through `kprintln_direct!`, or once
+/// [`DUMP_FROM_NMI`] is set through `kprintln_nmi!`, which takes no lock.
+#[cfg(not(test))]
+macro_rules! dump_println {
+    ($($arg:tt)*) => {
+        dump_line(format_args!($($arg)*), false)
+    };
+}
+
+/// [`dump_println!`] for a line that carries a kernel address: through
+/// `kprintln_serial!`, or `kprintln_nmi!` (serial only as well).
+#[cfg(not(test))]
+macro_rules! dump_serial {
+    ($($arg:tt)*) => {
+        dump_line(format_args!($($arg)*), true)
+    };
+}
+
+/// The sink of [`dump_println!`] and, for `serial_only`, [`dump_serial!`]:
+/// one function, so a dump helper's frame holds one formatting call per line.
+#[cfg(not(test))]
+#[inline(never)]
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "serial_only is data: whether the line carries a kernel address"
+)]
+fn dump_line(args: core::fmt::Arguments<'_>, serial_only: bool)
+{
+    if DUMP_FROM_NMI.load(core::sync::atomic::Ordering::Relaxed)
+    {
+        crate::kprintln_nmi!("{}", args);
+    }
+    else if serial_only
+    {
+        crate::kprintln_serial!("{}", args);
+    }
+    else
+    {
+        crate::kprintln_direct!("{}", args);
+    }
+}
+
 /// Cadence of the owed-wake and AP-silence detector scans, in milliseconds,
 /// converted to BSP ticks at `ticks_per_second()` ([`ticks_for_ms`]). A tuning
 /// threshold; it bounds no capacity.
@@ -588,6 +640,10 @@ pub(crate) struct CpuDiag
     /// names the last syscall entered on a stalled CPU, which need not be the
     /// one it is executing, without reading another CPU's TCB or frame.
     syscall_nr: core::sync::atomic::AtomicU64,
+    /// Whether the hardlockup detector has reported this CPU
+    /// (`hardlockup::on_overflow`), which it does once: set by this CPU in its
+    /// overflow handler, read there only.
+    hardlockup_reported: core::sync::atomic::AtomicBool,
     /// The times this CPU's idle thread has halted it since boot, one per
     /// halt of the idle loop ([`note_idle_halt`]): one per stretch in which
     /// the CPU found no thread to run, and one more for each interrupt or
@@ -1542,10 +1598,13 @@ fn bsp_stall_check(own_heartbeat: u64)
 
 /// Dump scheduler state for a detected wedge: per-CPU current threads, the
 /// sleep list, and all non-running registered threads. Callable from any CPU
-/// in interrupt context.
+/// in interrupt context, and in an overflow handler's NMI context once
+/// [`DUMP_FROM_NMI`] is set, where every line goes through `kprintln_nmi!`
+/// ([`dump_println!`]) and the dump takes no lock that it waits for.
 ///
 /// Every lock the dump reads under is only try-locked, so a wedged holder
-/// cannot deadlock it (its output still takes the console lock): a CPU's
+/// cannot deadlock it (its output still takes the console lock, outside NMI
+/// context): a CPU's
 /// scheduler lock and its `current`'s `sched_lock` for the per-CPU snapshot,
 /// `SLEEP_LIST_LOCK` (a leaf; nothing is taken under it) for the sleep
 /// list, and the registry lock, each walked thread's `sched_lock` and its
@@ -1559,8 +1618,8 @@ fn watchdog_dump(reason: &str)
 {
     let cpu_count = CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed) as usize;
     let now = WATCHDOG_TICK_COUNTER.load(core::sync::atomic::Ordering::Relaxed);
-    crate::kprintln_direct!("=== WATCHDOG: {} ===", reason);
-    crate::kprintln_direct!(
+    dump_println!("=== WATCHDOG: {} ===", reason);
+    dump_println!(
         "  bsp_tick={} timer_tick={} last_idle_tick={}",
         now,
         crate::arch::current::timer::current_tick(),
@@ -1580,7 +1639,7 @@ fn watchdog_dump(reason: &str)
     let (site_file, site_line) = deriv
         .site
         .map_or(("none", 0), |loc| (loc.file(), loc.line()));
-    crate::kprintln_direct!(
+    dump_println!(
         "  DERIVATION_LOCK state=0x{:x} holder_cpu={} last_tid={} last_syscall={} \
          last_site={}:{}",
         deriv.state,
@@ -1592,7 +1651,7 @@ fn watchdog_dump(reason: &str)
     );
     watchdog_dump_sleep_list();
     watchdog_dump_registry();
-    crate::kprintln_direct!("=== END WATCHDOG ===");
+    dump_println!("=== END WATCHDOG ===");
 }
 
 /// One CPU's `current`, as the watchdog reads it under the locks that own it.
@@ -1708,7 +1767,7 @@ fn watchdog_dump_cpu(cpu: usize, now: u64)
     {
         CpuSnapshot::SchedulerLocked =>
         {
-            crate::kprintln_direct!(
+            dump_println!(
                 "  cpu{} (scheduler lock held) idle_age={} heartbeat={} mask=0x{:x}",
                 cpu,
                 idle_age,
@@ -1718,7 +1777,7 @@ fn watchdog_dump_cpu(cpu: usize, now: u64)
         }
         CpuSnapshot::NoCurrent =>
         {
-            crate::kprintln_direct!(
+            dump_println!(
                 "  cpu{} current=NULL last_tick={} now={}",
                 cpu,
                 last_tick,
@@ -1728,7 +1787,7 @@ fn watchdog_dump_cpu(cpu: usize, now: u64)
         }
         CpuSnapshot::ThreadLocked { tid } =>
         {
-            crate::kprintln_direct!(
+            dump_println!(
                 "  cpu{} tid{} (sched_lock held) idle_age={} heartbeat={} mask=0x{:x}",
                 cpu,
                 tid,
@@ -1746,7 +1805,7 @@ fn watchdog_dump_cpu(cpu: usize, now: u64)
             pref,
         } =>
         {
-            crate::kprintln_direct!(
+            dump_println!(
                 "  cpu{} tid{} state={:?} ipc={:?} bound={} prio={} pref={} \
                  idle_age={} heartbeat={} mask=0x{:x}",
                 cpu,
@@ -1770,7 +1829,7 @@ fn watchdog_dump_cpu(cpu: usize, now: u64)
     });
     if spin != SPIN_SITE_NONE
     {
-        crate::kprintln_direct!("    spinning in {}", spin_site_name(spin));
+        dump_println!("    spinning in {}", spin_site_name(spin));
     }
     // Name the bare spin lock this CPU is waiting for, if any: these waits
     // spin with interrupts masked, inside a preempt-disabled window, or on
@@ -1795,8 +1854,8 @@ fn watchdog_dump_cpu(cpu: usize, now: u64)
         // The lock word's address is a kernel VA: serial only
         // (core/kernel/docs/cross-boundary-disclosure.md § Kernel console
         // diagnostics).
-        crate::kprintln_direct!("    waiting on {} lock", lock_kind.name());
-        crate::kprintln_serial!("    lock word @0x{:x}", word);
+        dump_println!("    waiting on {} lock", lock_kind.name());
+        dump_serial!("    lock word @0x{:x}", word);
     }
     // The last syscall entered on this CPU, from the dispatcher's per-CPU
     // stamp; the stalled thread's frame and TCB are not read.
@@ -1805,7 +1864,7 @@ fn watchdog_dump_cpu(cpu: usize, now: u64)
     });
     if syscall_nr != u64::MAX
     {
-        crate::kprintln_direct!("    last syscall on this cpu: nr={}", syscall_nr);
+        dump_println!("    last syscall on this cpu: nr={}", syscall_nr);
     }
 }
 
@@ -1872,16 +1931,16 @@ fn watchdog_dump_sleep_list()
     let Some(count) = count
     else
     {
-        crate::kprintln_direct!("  SLEEP_LIST (lock contended; skipped)");
+        dump_println!("  SLEEP_LIST (lock contended; skipped)");
         return;
     };
-    crate::kprintln_direct!("  SLEEP_LIST count={}", count);
+    dump_println!("  SLEEP_LIST count={}", count);
     for (i, entry) in entries
         .iter()
         .enumerate()
         .take(count.min(WATCHDOG_SLEEP_ENTRIES))
     {
-        crate::kprintln_direct!("    sleep[{}] tid={} dl={}", i, entry.tid, entry.deadline);
+        dump_println!("    sleep[{}] tid={} dl={}", i, entry.tid, entry.deadline);
     }
 }
 
@@ -1901,7 +1960,7 @@ fn watchdog_dump_sleep_list()
 #[cfg(not(test))]
 fn watchdog_dump_registry()
 {
-    crate::kprintln_direct!("  NON-RUNNING REGISTERED THREADS:");
+    dump_println!("  NON-RUNNING REGISTERED THREADS:");
     let dump = |t: *mut ThreadControlBlock| {
         // SAFETY: the walk holds the registry lock, which keeps each walked
         // TCB allocated.
@@ -1910,12 +1969,12 @@ fn watchdog_dump_registry()
     // SAFETY: the closure registers and unregisters no thread, the locks it
     // takes (each TCB's `sched_lock` and its bound source's lock) are only
     // try-locked and released before it prints, and the one lock it waits for
-    // is the console's leaf `CONSOLE_LOCK` in `kprintln_direct!`, as `try_for_each`'s
-    // contract allows.
+    // is the console's leaf `CONSOLE_LOCK` in `kprintln_direct!` (none in NMI
+    // context, `dump_println!`), as `try_for_each`'s contract allows.
     let walked = unsafe { thread_registry::try_for_each(dump) };
     if !walked
     {
-        crate::kprintln_direct!("    (registry walk contended; skipped or cut short)");
+        dump_println!("    (registry walk contended; skipped or cut short)");
     }
 }
 
@@ -1959,7 +2018,7 @@ unsafe fn watchdog_dump_thread(t: *mut ThreadControlBlock)
     let Some(saved) = (unsafe { t_lock.try_lock_raw() })
     else
     {
-        crate::kprintln_direct!("    tid{} (sched_lock held)", tid);
+        dump_println!("    tid{} (sched_lock held)", tid);
         return;
     };
     #[expect(
@@ -2009,7 +2068,7 @@ fn watchdog_print_thread(tid: u32, snap: &ThreadSnapshot, decoded: &BlockedOnSna
     {
         thread::ThreadState::Blocked =>
         {
-            crate::kprintln_direct!(
+            dump_println!(
                 "    tid{} Blocked ipc={:?} bound={} prio={} pref={} wake_pending={} \
                  wake_in_flight={} dl={} parked_at={}",
                 tid,
@@ -2028,7 +2087,7 @@ fn watchdog_print_thread(tid: u32, snap: &ThreadSnapshot, decoded: &BlockedOnSna
         | thread::ThreadState::Stopped
         | thread::ThreadState::Created =>
         {
-            crate::kprintln_direct!(
+            dump_println!(
                 "    tid{} {:?} prio={} pref={} affinity=0x{:x} queued_on={} \
                  context_saved={} wake_in_flight={} wake_pending={}",
                 tid,
@@ -2147,14 +2206,14 @@ fn watchdog_print_blocked_on(decoded: &BlockedOnSnapshot)
         {}
         BlockedOnSnapshot::Server { tid, reply_is_self } =>
         {
-            crate::kprintln_direct!("      server tid{} reply_is_self={}", tid, reply_is_self);
+            dump_println!("      server tid{} reply_is_self={}", tid, reply_is_self);
         }
-        BlockedOnSnapshot::SourceLocked => crate::kprintln_direct!("      source lock held"),
+        BlockedOnSnapshot::SourceLocked => dump_println!("      source lock held"),
         BlockedOnSnapshot::Source(SourceSnapshot::EventQueue {
             queued,
             count,
             capacity,
-        }) => crate::kprintln_direct!(
+        }) => dump_println!(
             "      eq: queued={} count={} capacity={}",
             queued,
             count,
@@ -2162,19 +2221,19 @@ fn watchdog_print_blocked_on(decoded: &BlockedOnSnapshot)
         ),
         BlockedOnSnapshot::Source(SourceSnapshot::Notification { queued, bits }) =>
         {
-            crate::kprintln_direct!("      notif: queued={} bits=0x{:x}", queued, bits);
+            dump_println!("      notif: queued={} bits=0x{:x}", queued, bits);
         }
         BlockedOnSnapshot::Source(SourceSnapshot::Endpoint {
             send_head,
             recv_head,
-        }) => crate::kprintln_direct!(
+        }) => dump_println!(
             "      ep: send_head={} recv_head={}",
             TidOrNone(*send_head),
             TidOrNone(*recv_head)
         ),
         BlockedOnSnapshot::Source(SourceSnapshot::WaitSet { queued }) =>
         {
-            crate::kprintln_direct!("      waitset: queued={}", queued);
+            dump_println!("      waitset: queued={}", queued);
         }
     }
 }

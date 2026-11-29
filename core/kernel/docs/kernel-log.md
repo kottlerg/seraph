@@ -66,7 +66,7 @@ printed. The class decides the macro.
 | R | An address-free line, a warning after which the system goes on included | `kprintln!` | Written to the console (serial port and framebuffer) | A record |
 | U | A userspace fault's diagnostic | `kprintln_fault!` | Written to the serial port | A record |
 | D | A line that carries a kernel virtual address, a physical address, a KASLR-derived value, or a kernel-half fault's raw error code | `kprintln_serial!` | Written to the serial port | Written to the serial port; never a record |
-| W | The softlockup watchdog's own reports | `kprintln_direct!` | Written to the console | Written to the console, after a flush |
+| W | The softlockup watchdog's own reports | `kprintln_direct!`; `kprintln_nmi!` in the hardlockup detector's, from its overflow handler | Written to the console (by `kprintln_nmi!`, to the serial port) | Written to the console, after a flush (by `kprintln_nmi!`, to the serial port, with no flush) |
 | F | A line on a path that ends in `fatal` or a panic | `kprintln_direct!`, the panic handler, `kprintln_nmi!` | Written to the console, after a flush | The same |
 
 - A U line carries only what the fault message the kernel delivers to a fault handler carries:

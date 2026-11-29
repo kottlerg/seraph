@@ -1233,13 +1233,14 @@ for the command.
 ### Interrupts-off wedge (`wedge` case)
 
 The softlockup watchdog's heartbeat cross-checks report a CPU wedged in the kernel with interrupts
-masked while another CPU still ticks, and on x86_64 the wedged CPU prints its own frame from the
-NMI the observer sends it (see
-[scheduling-internals.md § Softlockup Watchdog](../core/kernel/docs/scheduling-internals.md#softlockup-watchdog)).
-No harness can make that state: ktest and the other harnesses run in user mode, which cannot mask
-interrupts, and the kernel carries no test hooks. `cargo xtask test wedge [--arch]` (both arches)
-makes it at the hardware boundary instead, as the `terminal` case injects input, so the production
-kernel is what runs:
+masked while another CPU still ticks, on riscv64 its hardlockup detector reports every CPU so wedged
+at once, and on x86_64 the wedged CPU prints its own frame from the NMI the observer sends it (see
+[scheduling-internals.md § Softlockup
+Watchdog](../core/kernel/docs/scheduling-internals.md#softlockup-watchdog)). No harness can make
+that state: ktest and the other harnesses run in user mode, which cannot mask interrupts, and the
+kernel carries no test hooks. `cargo xtask test wedge [--arch]` (both arches) makes it at the
+hardware boundary instead, as the `terminal` case injects input, so the production kernel is what
+runs:
 
 1. Boot the current sysroot's default boot with QEMU's gdbstub on a unix socket, wait for the
    terminal's `terminal: READY for injection` marker, and read the KASLR slide (`kaslr: slide=`)
@@ -1256,14 +1257,43 @@ kernel is what runs:
    and the observer's line must end with `own_frame=true`; on riscv64 no frame is printed and the
    line ends with `own_frame=false`.
 
-The command boots twice: the first boot wedges the highest-numbered AP, which the BSP reports, and
-the second wedges the BSP, which an AP reports. A gdbstub that cannot be reached, a CPU never found
-in the idle halt, or a missing report line fails it. The host computes the verdict and kills
-QEMU, as for the `terminal` case. See
+The halt boots are two: the first wedges the highest-numbered AP, which the BSP reports, and the
+second wedges the BSP, which an AP reports.
+
+On riscv64 two spin boots follow, which check the hardlockup detector (detector 4 of
+[scheduling-internals.md § Softlockup Watchdog](../core/kernel/docs/scheduling-internals.md#softlockup-watchdog)):
+the all-CPU wedge, which no heartbeat check can see. Each boot reads the detector's boot line
+(`hardlockup: armed` or `hardlockup: not armed reason=`), writes a jump to itself (`j .`) over
+`halt_loop`'s `wfi` in the first stop, so a CPU moved there spins in the kernel with interrupts
+masked, counting cycles, and moves every CPU, each found in the idle halt in the same stop, to
+`halt_loop`. It checks each CPU's own `SSE FRAME` line, with its `pc` inside `halt_loop`, before
+that CPU's `watchdog: cpuN hardlocked` line, and one dump. One boot runs at the case's CPU count and
+one at a single CPU. A boot whose detector did not arm for a reason of the platform (`no-sscofpmf`,
+`no-sbi-pmu`, `no-sse`, `no-counter`) skips its spin check; any other reason, an AP's
+`not armed` line, or no line at all fails it. x86_64 has no spin boots: its detector is not yet
+built.
+
+The spin boots run under icount (`cargo xtask run --icount`) because of a property of the emulator.
+QEMU (the lines are 10.2's, CI's) counts the riscv64 cycle event in host time-stamp-counter ticks
+(`target/riscv/csr.c:1239-1267`, `riscv_pmu_ctr_get_fixed_counters_val`, which reads
+`cpu_get_host_ticks()`) but schedules its overflow as if the counter ran at the 10 MHz timebase
+(`target/riscv/pmu.c:366-377`, `pmu_icount_ticks_to_ns`, called from `riscv_pmu_setup_timer` at
+532-563). A period the kernel measured at a few GHz of host ticks then overflows some 600 s after it
+is armed, not 2 s. Under icount both count instructions and agree; on hardware the counter and its
+overflow are one. On a plain TCG boot, the halt boots' and every other cell's, the detector arms and
+fires late, never early: a fire needs the interrupted context in kernel mode with interrupts masked
+and the CPU's own heartbeat older than `heartbeat_stall_ticks`, read when the check runs, and the
+overflow's timing decides only when that is. A CPU that is not wedged, unmasked or with a fresh
+heartbeat, is not reported whenever the check runs. The boot log names whether the detector armed.
+
+A gdbstub that cannot be reached, a CPU never found in the idle halt, or a missing report line fails
+the case. The host computes the verdict and kills QEMU, as for the `terminal` case. See
 [xtask/README.md § The `wedge` case](../xtask/README.md#the-wedge-case) for the command.
 
-In CI it runs as a boot pair inside each `usertest` cell (both arches, both profiles), on the
-default boot the cell's `cargo xtask mkdisk` restored.
+In CI it runs inside each `usertest` cell (both arches, both profiles), on the default boot the
+cell's `cargo xtask mkdisk` restored: the halt boots on both arches, and the spin boots on riscv64.
+The spin boots add about two minutes to each riscv64 cell, a minute each, measured on a host whose
+two halt boots took the 54 s the riscv64 debug cell's take (56 s).
 
 ### CET shadow stacks (`cet` case)
 
@@ -1502,16 +1532,16 @@ present), `cargo xtask test --cell usertest --lanes 3` runs the cell's cases in 
 side, each lane on its own copy of the checkout and its cases one after another in the registry's
 order ([xtask/README.md § Cells](../xtask/README.md#cells)): the `terminal` case's boot, the
 `signing` case's eight boots, the `dma-confinement` case's two boots, the `rollback` case's three
-boots, the `enrolment` case's six boots, the `secureboot` case's four boots, the `wedge` case's boot
-pair, on x86_64 the `vmgenid` case's save/restore boot pair, the `storage-roles` case's five boots,
-and the `shutdown` case's boots, nine on x86_64 (the reboot, the power button and the seven core
-deaths) and eight on riscv64. The `ktest` cell's cases are the `kaslr` case's three boots; the
-`svctest` cell has none. The terminal and wedge boots have *no* shutdown-invoking harness: the
-`terminal` and `wedge` cases compute the verdict host-side and kill QEMU themselves. The reboot
-boot's fixture invokes `REBOOT`, the host reads the reset over QMP, and QEMU exits on its own. Each
-core-death boot is powered off by the death it makes, read over QMP, and QEMU exits on its own. The
-power-button boot is powered off by its press: the host presses the button over QMP, reads the
-power-off there, and QEMU exits on its own.
+boots, the `enrolment` case's six boots, the `secureboot` case's four boots, the `wedge` case's
+boots (two on x86_64, four on riscv64), on x86_64 the `vmgenid` case's save/restore boot pair, the
+`storage-roles` case's five boots, and the `shutdown` case's boots, nine on x86_64 (the reboot, the
+power button and the seven core deaths) and eight on riscv64. The `ktest` cell's cases are the
+`kaslr` case's three boots; the `svctest` cell has none. The terminal and wedge boots have *no*
+shutdown-invoking harness: the `terminal` and `wedge` cases compute the verdict host-side and kill
+QEMU themselves. The reboot boot's fixture invokes `REBOOT`, the host reads the reset over QMP, and
+QEMU exits on its own. Each core-death boot is powered off by the death it makes, read over QMP, and
+QEMU exits on its own. The power-button boot is powered off by its press: the host presses the
+button over QMP, reads the power-off there, and QEMU exits on its own.
 
 A local run of a cell takes `--lanes` as CI does when the host allows it: each lane's boots are
 small boots of the host launch rules
@@ -1773,8 +1803,9 @@ or body):
   one names it, so a change to the count it passes is on the surface); `kernel_reserve_pages` (the
   CPU-scaled kernel reserve); and the element types of the per-CPU arrays and slabs, today
   `PerCpuData`, `PerCpuScheduler`, `ThreadControlBlock` (through `MaybeUninit`), `TssWithIopb`,
-  `TagState`, `CpuRng`, `Acc`, `Sample`, `CpuDiag`, `IdleWake`, `TlbShootdownRequest`, `VectorRow`,
-  `SlotEntry` (the riscv64 IMSIC identity rows, and each `VectorRow`'s entries), `DeliveryGate`,
+  `TagState`, `CpuRng`, `Acc`, `Sample`, `CpuDiag`, `SseStack`, `IdleWake`, `TlbShootdownRequest`,
+  `VectorRow`, `SlotEntry` (the riscv64 IMSIC identity rows, and each `VectorRow`'s entries),
+  `DeliveryGate`,
   `CoreSlot` (the per-CPU core key and index of the SMT topology), and `SyscallScratch` (the
   per-CPU syscall scratch buffer)
   (`git grep -n -E 'alloc_(zeroed|per_cpu)_slab::<|; MAX_CPUS\]' <head>` lists the arrays and
@@ -1860,7 +1891,8 @@ S='MAX_CPUS|AtomicCpuMask|MaskSource|mask_words|set_boot_cpu_count|alloc_zeroed_
 S="$S|init_storage|init_per_cpu_storage"
 S="$S|PerCpuSlab|alloc_per_cpu_slab"
 S="$S|kernel_reserve_pages|boot_cpu_count|PerCpuData|PerCpuScheduler|ThreadControlBlock"
-S="$S|TssWithIopb|TagState|CpuRng|Acc|Sample|CpuDiag|TlbShootdownRequest|VectorRow|CpuTopology"
+S="$S|TssWithIopb|TagState|CpuRng|Acc|Sample|CpuDiag|SseStack|TlbShootdownRequest|VectorRow"
+S="$S|CpuTopology"
 S="$S|SlotEntry|DeliveryGate|SyscallScratch|CoreSlot|IdleWake"
 S="$S|madt_cpu_ids|for_each_cpu|cpu_count|record_cpu_id|place_cpu_ids|place_hart_ids"
 S="$S|cpu_id_capacity|madt_cpu_id|CpuWalk|CpuState|record_cpu_prop"

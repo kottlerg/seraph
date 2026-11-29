@@ -41,8 +41,7 @@ one per event. One counter of each CPU is the kernel's and no configuration take
 | riscv64 (SBI PMU extension) | The programmable hardware counters (`hpmcounter3` and up) but the kernel's | The programmable counter of the highest CSR | The CSR's offset from `cycle` |
 
 The layouts are `pmu::intel::Layout`, `pmu::amd::Perfmon::user` and `reserved`, and
-`pmu::riscv::Layout`. The kernel's counter is the one a kernel-owned use (the NMI watchdog of
-#1088) programs; this document's mechanism never touches it.
+`pmu::riscv::Layout`. The kernel's counter is the hardlockup detector's (§ The kernel counter).
 
 On x86-64 an event select names the event, its unit mask, the mode's `USR` and `OS` bits and `EN`,
 never `INT`, `ANY`, `INV`, `EDGE` or a counter mask; the user counters' enables in the global
@@ -72,6 +71,34 @@ zero (released, on riscv64) before the new events are programmed. A configuratio
 releases the CPU's user counters. A configuration that fails leaves the previous one in place on
 x86-64, where every select is computed before any counter is touched; on riscv64 a counter that
 no claim takes is found only while claiming, so the CPU is then left with no configuration.
+
+---
+
+## The kernel counter
+
+The kernel's counter of each CPU drives that CPU's hardlockup detector
+([scheduling-internals.md](scheduling-internals.md) § Softlockup Watchdog, detector 4), armed at
+the CPU's bring-up after its description (`arch::current::pmu::arm_hardlockup`). On riscv64 the
+hart claims the counter for `Cycles` with every mode but S-mode inhibited, so it counts the
+kernel's cycles alone, and starts it a period short of its overflow, the period being
+`hardlockup::PERIOD_SECONDS` of cycles at the rate the first hart to arm measures. Its overflow
+raises the local counter overflow interrupt, which the hart then registers as the SBI Supervisor
+Software Events (SSE) local PMU overflow event (`arch::riscv64::sse`): the registration moves the
+interrupt's delegation from S-mode to the firmware, which delivers the event to the kernel's
+handler on the hart's own SSE stack, whatever `sstatus.SIE` holds. The handler starts the counter
+a period short of its overflow again. On x86-64 the counter is not yet programmed.
+
+On a riscv64 hart whose detector is armed, `SYS_PMU_CONFIGURE` releases the kernel counter before
+it programs the user counters, then claims it for `Cycles` again and restarts it, a new period. A
+claim refused there disarms the detector on that hart: the event is unregistered, which gives the
+interrupt's delegation back to S-mode, and the boot log reads
+`hardlockup: cpuN disarmed reason=counter-claim`. The release is for QEMU, which counts each event
+on one counter alone, the first claimed for it (`target/riscv/pmu.c`,
+`riscv_pmu_update_event_map`): a kernel counter holding `Cycles` would leave a user `Cycles`
+counter reading zero. On hardware every counter counts the event it is claimed for and the order
+changes nothing. Under QEMU the kernel counter therefore counts nothing while a configuration on
+its hart counts `Cycles`, and the detector is blind on that hart until the configuration is
+released.
 
 ---
 
@@ -139,7 +166,8 @@ to the measuring thread alone.
 - **Host tests** (`cargo xtask test`): `shared/pmu` decodes CPUID leaves 0AH, 1AH, 80000001H and
   80000022H, the SBI counter descriptions, the event tables per vendor and core type, the event
   selects and SBI flags per mode, the layouts, and the register packing; the kernel checks the
-  `PerCpuData` layout.
+  `PerCpuData` layout, and the hardlockup detector's decision, period and cycle rate
+  (`sched::hardlockup`).
 - **ktest** `integration::pmu`: where the CPU has counters (riscv64 in CI, where QEMU's Sscofpmf
   gives the harts counters), the argument and capability refusals, every event the CPU reports and
   no other, an unbound read's fault, a bound thread's counted reads, a bound read's fault once the

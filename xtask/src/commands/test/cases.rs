@@ -195,13 +195,14 @@ pub fn case(case: TestCase) -> Case
             weight: Some(38),
             run: secureboot::run,
         },
-        // An AP, then the BSP.
+        // An AP, then the BSP; on riscv64 then every CPU spinning, at the case's
+        // CPU count and at one.
         TestCase::Wedge => Case {
-            arches: &[(Arch::X86_64, 2), (Arch::Riscv64, 2)],
+            arches: &[(Arch::X86_64, 2), (Arch::Riscv64, 4)],
             bundle: Harness::Init,
             cell: Cell::Ci(Tester::Usertest),
             options: &[],
-            weight: Some(50),
+            weight: Some(175),
             run: wedge::run,
         },
         // The saved boot and its restore.

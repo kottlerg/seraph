@@ -36,7 +36,7 @@ pub fn bootstrap_loop(bootstrap_ep: u64, state: &Mutex<BootstrapState>) -> !
         syscall::thread_exit();
     }
 
-    let mut guard = ipc::recv_guard::RecvGuard::new(crate::recv_diag);
+    let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
     loop
     {
         // SAFETY: ipc_buf is the thread-registered IPC buffer page.

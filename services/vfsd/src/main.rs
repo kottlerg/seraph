@@ -544,24 +544,6 @@ pub struct BootDisk
 
 // ── Service loop ───────────────────────────────────────────────────────────
 
-/// `RecvGuard` diagnostic hook: one line at the start of a failure streak,
-/// one more before the fatal exit. Shared by the service, namespace, and
-/// bootstrap-worker receive loops.
-pub(crate) fn recv_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
-{
-    match stage
-    {
-        ipc::recv_guard::RecvFailureStage::First =>
-        {
-            std::os::seraph::log!(warn: "ipc_recv failing (err={err}); backing off");
-        }
-        ipc::recv_guard::RecvFailureStage::Fatal =>
-        {
-            std::os::seraph::log!(error: "ipc_recv wedged (err={err}); exiting");
-        }
-    }
-}
-
 /// Service-handler entry. One copy of this loop runs per
 /// [`SERVICE_THREAD_COUNT`] thread; all share the [`VfsdRuntime`].
 /// The threads let independent requests proceed while one handler waits
@@ -609,7 +591,7 @@ fn service_loop(rt: &'static VfsdRuntime) -> !
         syscall::thread_exit();
     }
 
-    let mut guard = ipc::recv_guard::RecvGuard::new(recv_diag);
+    let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
     // The other service threads (`SERVICE_THREAD_COUNT`) receive on the
     // service endpoint too.
     let mut reply = Reply::pooled();
@@ -758,7 +740,7 @@ fn namespace_loop(rt: &'static VfsdRuntime) -> !
         syscall::thread_exit();
     }
 
-    let mut guard = ipc::recv_guard::RecvGuard::new(recv_diag);
+    let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
     let mut reply = Reply::new();
     loop
     {
@@ -1671,7 +1653,7 @@ fn decline_root_disk_restart(rt: &VfsdRuntime, ipc_buf: *mut u64)
         Ok(()) => std::os::seraph::log!(debug: "root disk {ordinal}: driver restart declined"),
         Err(e) =>
         {
-            std::os::seraph::log!(warn: "root disk {ordinal}: driver restart not declined, {e:?}");
+            std::os::seraph::log!(warn: "root disk {ordinal}: driver restart not declined, {e}");
         }
     }
 }

@@ -166,7 +166,7 @@ fn configure_one(
             Ok(send) => send,
             Err(e) =>
             {
-                log!(warn: "class {class}: devmgr refused it ({e:?}); not configured");
+                log!(warn: "class {class}: MINT_CLASS_SEND failed, {e}");
                 return server_dead(pending, endowed_servers::DEVMGR, ipc_buf);
             }
         };

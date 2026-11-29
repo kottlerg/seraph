@@ -239,6 +239,7 @@ dependencies = [
  "fatfs-parse",
  "ipc",
  "namespace-protocol",
+ "recv-pool",
  "syscall",
  "syscall-abi",
 ]
@@ -920,6 +921,7 @@ dependencies = [
  "ipc",
  "namespace-protocol",
  "objsig",
+ "recv-pool",
  "registry",
  "restart-budget",
  "svcmgr-defs",
@@ -1104,6 +1106,7 @@ dependencies = [
  "ipc",
  "namespace-protocol",
  "ns-client",
+ "recv-pool",
  "storage-statement",
  "syscall",
  "syscall-abi",

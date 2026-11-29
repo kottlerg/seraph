@@ -557,23 +557,6 @@ fn query_geometry(block_dev: u64, ipc_buf: *mut u64) -> Option<(u32, u64)>
 
 // ── Service loop ───────────────────────────────────────────────────────────
 
-/// `RecvGuard` diagnostic hook: one line at the start of a failure streak,
-/// one more before the fatal exit.
-fn recv_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
-{
-    match stage
-    {
-        ipc::recv_guard::RecvFailureStage::First =>
-        {
-            std::os::seraph::log!(warn: "ipc_recv failing (err={err}); backing off");
-        }
-        ipc::recv_guard::RecvFailureStage::Fatal =>
-        {
-            std::os::seraph::log!(error: "ipc_recv wedged (err={err}); exiting");
-        }
-    }
-}
-
 /// Main FAT service loop.
 ///
 /// Four request shapes share one endpoint:
@@ -623,7 +606,7 @@ fn service_loop(
     eviction: &EvictionState,
 ) -> !
 {
-    let mut guard = ipc::recv_guard::RecvGuard::new(recv_diag);
+    let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
     let mut session_sweeps = SweepSchedule::new();
     let mut reply = Reply::new();
     // What the loop undoes when the reply a handler left is not delivered,

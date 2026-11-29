@@ -456,13 +456,15 @@ logged while it was off. `logd_follow` also requires a subscription whose signal
 right, or whose request moves two capabilities, refused `QUERY_INVALID` with logd keeping neither.
 
 The `logdisk` phase ([`logdisk.rs`](src/phases/logdisk.rs) states its cases) runs right after
-`logd_follow`, whose pool count holds logdisk's subscription. It logs 320 numbered lines at debug, a
-batch at a time, each batch awaited in `/log`, and requires them in the files in the order logged,
-any one missing after a drop line; the files' numbers consecutive and at most 64; each file within
-its 32 KiB bound and, but for the newest, a run of whole lines left only for a line past the bound;
-and the first and the last line in different files. It then kills logdisk through `caps[26]` and
-requires svcmgr's restart of it, whose start line opens the next file, the file the killed one left
-unchanged unless the count kept deleted it, and a line logged after the restart in the files.
+`logd_follow`, whose pool count holds logdisk's subscription. It sends 320 numbered lines at debug,
+past svctest's own level, a batch at a time, each batch awaited in `/log`, and requires them in the
+files in the order logged, any one missing after a drop line; the files' numbers consecutive and at
+most 64; each file within its 32 KiB bound and, but for the newest, a run of whole lines left only
+for a line past the bound; and the first and the last line in different files. It then kills logdisk
+through `caps[26]` and requires svcmgr's restart of it, whose start line, written to the files alone
+and never through logd, opens the first file past the killed one's start file that opens with one,
+the file before it, the killed one's last, unchanged unless the count kept deleted it, and a line
+sent after the restart in the files.
 
 The `logd_flush` phase ([`logd_sinks.rs`](src/phases/logd_sinks.rs) states its cases) checks logd's
 flush barrier through `caps[22]`: `LOG_FLUSH` on `caps[6]` and `QUERY_SLOTS` on `caps[22]` are

@@ -97,8 +97,10 @@ pub struct Slot
 pub struct Slots
 {
     by_serial: BTreeMap<u64, Slot>,
-    /// Serials a read of the whole table found absent. Serials are never
-    /// reused within a logd instance, so none of them comes back.
+    /// Serials the last read of the whole table found absent. Serials are
+    /// never reused within a logd instance, and logd drops a slot with its
+    /// entries, so none of them comes back; the next read clears them, which
+    /// keeps the set to the serials of the entries one read missed.
     absent: BTreeSet<u64>,
     /// Reads of the whole table made, so a walk knows a page caused one.
     reads: u64,
@@ -117,12 +119,15 @@ impl Slots
         Ok(slots)
     }
 
-    /// Read the whole table again over what is held. A retired slot comes
-    /// after a live one of the same badge, and each carries its own serial,
-    /// so every row is kept.
+    /// Read the whole table again in place of what is held, so the slots
+    /// held are those logd holds and the table stays within logd's bound
+    /// however many senders a long-running reader sees come and go; on a
+    /// failure, what is held is kept. A retired slot comes after a live one of
+    /// the same badge, and each carries its own serial, so every row is kept.
     fn refresh(&mut self, call: &mut Call<'_>) -> Result<(), Error>
     {
         self.reads = self.reads.wrapping_add(1);
+        let mut by_serial = BTreeMap::new();
         let mut after: Option<SlotCursor> = None;
         loop
         {
@@ -130,7 +135,7 @@ impl Slots
             let mut index = 0;
             while let Some(entry) = slot_entry(&reply, index)
             {
-                self.by_serial.insert(
+                by_serial.insert(
                     entry.serial,
                     Slot {
                         badge: entry.badge,
@@ -144,6 +149,8 @@ impl Slots
             }
             if !reply_more(reply.label) || index == 0
             {
+                self.by_serial = by_serial;
+                self.absent.clear();
                 return Ok(());
             }
         }
@@ -524,6 +531,39 @@ mod tests
         // The first read, then one each for serial 2, serial 1's new
         // generation and serial 3, which is then known absent.
         assert_eq!(logd.slot_reads, 4);
+    }
+
+    // Defect caught: a long-running reader's table growing with every slot
+    // logd has since dropped, or with every serial it once found absent.
+    #[test]
+    fn the_table_held_is_the_one_the_last_read_found()
+    {
+        let mut logd = Logd::new(
+            vec![
+                (5, SLOT_LIVE, 1, 1, 1, "vfsd"),
+                (6, SLOT_LIVE, 2, 1, 1, "gone"),
+            ],
+            Vec::new(),
+        );
+        let mut slots = Slots::read(&mut |m: &IpcMessage| Ok(logd.reply(m))).unwrap();
+        logd.slots.remove(1);
+        logd.slots.push((7, SLOT_LIVE, 3, 1, 1, "next"));
+        let mut call = |m: &IpcMessage| Ok(logd.reply(m));
+        assert!(slots.resolve(4, 1, &mut call).unwrap().is_none());
+        assert_eq!(
+            slots.iter().map(|s| s.badge).collect::<Vec<_>>(),
+            vec![5, 7]
+        );
+        assert_eq!(slots.absent.iter().copied().collect::<Vec<_>>(), vec![4]);
+        drop(call);
+        logd.slots.push((8, SLOT_LIVE, 5, 1, 1, "last"));
+        let mut call = |m: &IpcMessage| Ok(logd.reply(m));
+        assert!(slots.resolve(5, 1, &mut call).unwrap().is_some());
+        assert!(slots.absent.is_empty());
+        assert_eq!(
+            slots.iter().map(|s| s.badge).collect::<Vec<_>>(),
+            vec![5, 7, 8]
+        );
     }
 
     // Defect caught: a follower that ends on a restarted logd's refusal or

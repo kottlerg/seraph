@@ -7,9 +7,11 @@
 //! recipe of it runs it (rootfs/config/svcmgr/tests/logdisk.svc): files of
 //! [`FILE_BYTES`] in `/log`, at most [`FILES`] of them.
 //!
-//! The phase logs [`LINES`] lines of its own at debug, which logdisk writes
-//! and the serial sink does not show, each naming the run by the uptime the
-//! phase started at, since a disk image keeps the files of its earlier boots.
+//! The phase sends [`LINES`] lines of its own at debug on its log cap, past
+//! svctest's own level, info, which would filter them before they reach
+//! logd; logdisk writes them and the serial sink does not show them. Each
+//! names the run by the uptime the phase started at, since a disk image keeps
+//! the files of its earlier boots.
 //! It logs them [`BATCH`] at a time and waits for each batch's last line in
 //! the files, so the lines outrun neither svctest's share of logd's history
 //! nor logdisk. It then reads the files in their numbers' order and requires:
@@ -24,12 +26,16 @@
 //!
 //! It then kills logdisk through the debug authority, as `timed_rtc_restart`
 //! kills timed, and waits for svcmgr's restart of it (`restart =
-//! on_failure`): the restarted logdisk's start line opens the file numbered
-//! one past the newest the killed one left, that newest file stays as it was
-//! unless the count kept has since deleted it, and a line the phase logs
-//! after the restart reaches the files.
+//! on_failure`). A start line is written to the files alone, never through
+//! logd, so the first file past the killed logdisk's start file that opens
+//! with one is the restarted logdisk's: the file before it is the newest the
+//! killed one left, and stays as it was, unless the count kept has since
+//! deleted it, while a line the phase sends after the restart reaches the
+//! files.
 
 use std::time::{Duration, Instant};
+
+use ipc::stream_labels::LEVEL_DEBUG;
 
 use crate::bootstrap::Caps;
 use crate::runner::Phase;
@@ -132,6 +138,24 @@ fn await_text(text: &str, what: &str)
     }
 }
 
+/// Send `text` as one line at debug on svctest's log cap, unfiltered by
+/// svctest's own level.
+fn send(text: &str)
+{
+    let mut line = text.as_bytes().to_vec();
+    line.push(b'\n');
+    let cap = std::os::seraph::log::acquire();
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    // SAFETY: ipc_buf is this thread's registered IPC buffer page.
+    unsafe { log::write_bytes(cap, ipc_buf, LEVEL_DEBUG, &line) };
+}
+
+/// Whether `text` opens with a start line of logdisk's.
+fn opens_with_start(text: &str) -> bool
+{
+    text.lines().next().is_some_and(|l| l.contains(START))
+}
+
 /// The phase's line `index` of the run `run`, about 100 bytes.
 fn line(run: u64, index: usize) -> String
 {
@@ -171,7 +195,7 @@ fn check_files(held: &[(u64, String)])
     // file may end in a line its power-off cut.
     let current = held
         .iter()
-        .rposition(|(_, text)| text.lines().next().is_some_and(|l| l.contains(START)))
+        .rposition(|(_, text)| opens_with_start(text))
         .and_then(|start| held.get(start..))
         .unwrap_or(held);
     let newest = numbers.last().copied();
@@ -261,7 +285,7 @@ pub fn logdisk_phase(caps: &Caps)
     {
         for l in batch
         {
-            std::os::seraph::log!(debug: "{l}");
+            send(l);
         }
         if let Some(last) = batch.last()
         {
@@ -272,13 +296,18 @@ pub fn logdisk_phase(caps: &Caps)
     check_files(&held);
     check_lines(&held, run);
 
+    // The running logdisk's start file: no file past it opens with a start
+    // line until a restart writes one.
+    let started = held
+        .iter()
+        .rev()
+        .find(|(_, text)| opens_with_start(text))
+        .map(|(n, _)| *n)
+        .expect("logdisk: no file opens with the running logdisk's start line");
     let killed = super::crash::badge_named(authority, NAME)
         .expect("logdisk: LIST_PROCESSES lists no logdisk");
     super::logd_sinks::kill(authority, killed, "logdisk");
     super::logd_sinks::await_gone(authority, killed, NAME, "logdisk");
-    let (left, text) = files()
-        .pop()
-        .expect("logdisk: no file left by the killed logdisk");
     let start_at = Instant::now();
     while super::crash::badge_named(authority, NAME).is_none_or(|b| b == killed)
     {
@@ -289,51 +318,49 @@ pub fn logdisk_phase(caps: &Caps)
         std::thread::sleep(POLL);
     }
 
-    let opened = left
-        .checked_add(1)
-        .expect("logdisk: the file number overflowed");
     let start_at = Instant::now();
-    let newest = loop
+    let (opened, newest) = loop
     {
-        let newest = numbers().last().copied().unwrap_or(0);
-        if newest >= opened
+        let held = numbers();
+        let opened = held
+            .iter()
+            .copied()
+            .filter(|&n| n > started)
+            .find(|&n| read(n).is_some_and(|t| opens_with_start(&t)));
+        if let (Some(opened), Some(&newest)) = (opened, held.last())
         {
-            break newest;
+            break (opened, newest);
         }
         assert!(
             start_at.elapsed() < WAIT,
-            "logdisk: the restarted logdisk opened no file past {left}.log within {WAIT:?}"
+            "logdisk: the restarted logdisk opened no file past {started}.log within {WAIT:?}"
         );
         std::thread::sleep(POLL);
     };
+    let left = opened
+        .checked_sub(1)
+        .expect("logdisk: the restarted logdisk's file numbered 0");
     let pruned = |n: u64| newest >= n.saturating_add(FILES);
-    match read(opened)
-    {
-        Some(t) => assert!(
-            t.is_empty() || t.lines().next().is_some_and(|l| l.contains(START)),
-            "logdisk: {opened}.log, the restarted logdisk's first, does not open with its start \
-             line"
-        ),
-        None => assert!(
-            pruned(opened),
-            "logdisk: {opened}.log deleted within the count kept"
-        ),
-    }
-    match read(left)
-    {
-        Some(t) => assert!(
-            t == text,
-            "logdisk: {left}.log, the killed logdisk's last, changed after the restart"
-        ),
-        None => assert!(
-            pruned(left),
-            "logdisk: {left}.log deleted within the count kept"
-        ),
-    }
+    assert!(
+        left >= started,
+        "logdisk: the restarted logdisk's first file, {opened}.log, not one past the killed \
+         logdisk's files from {started}.log"
+    );
+    let text = read(left);
+    assert!(
+        text.is_some() || pruned(left),
+        "logdisk: {left}.log, the killed logdisk's last, deleted within the count kept"
+    );
 
     let after = format!("logdisk phase {run}: a line after the restart");
-    std::os::seraph::log!(debug: "{after}");
+    send(&after);
     await_text(&after, "the line logged after the restart");
+    let newest = numbers().last().copied().unwrap_or(newest);
+    let now = read(left);
+    assert!(
+        now == text || (now.is_none() && newest >= left.saturating_add(FILES)),
+        "logdisk: {left}.log, the killed logdisk's last, changed after the restart"
+    );
     std::os::seraph::log!(
         "logdisk phase passed ({LINES} lines in seq order, files {:?} to {newest}, restart opened \
          {opened}.log)",

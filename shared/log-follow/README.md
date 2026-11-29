@@ -18,8 +18,10 @@ builds.
 
 - `Slots` holds the slots `QUERY_SLOTS` reported, by slot serial, which a history entry names its
   sender by. `resolve` reads the whole table again when it lacks an entry's serial or holds the
-  slot at a name generation below the entry's; a serial still absent is remembered as absent, since
-  logd never reuses a serial within an instance, and the entry is the unnamed sender's.
+  slot at a name generation below the entry's; each read replaces the table held, so a reader that
+  runs for the whole boot holds no more slots than logd does. A serial still absent is the unnamed
+  sender's, and is remembered as absent until the next read, since logd never reuses a serial
+  within an instance and drops a slot with its entries.
 - `read_up` walks the history oldest first from a cursor, with the instance's epoch, each page's
   request made by the caller (a filter of its own, or none). It hands each entry to the caller's
   `Page` with its slot and the number of `seq`s missing between it and the entry before it, or
@@ -40,12 +42,12 @@ builds.
 ### Host tests
 
 The walk and the table are host-tested against `fake::Logd`, logd's side of the query and
-sink-control labels answered with logd's own page builders (`logd_codec::query`): a walk across
-page boundaries, the gap counts at the start, inside a page and across pages, the confirmation of a
-page whose senders read the table, the resumption of a failed walk, and the table read again once
-per unknown serial or newer generation. The `fake` feature gives the same fake to the host tests
-of the crates that follow the log; no image build enables it. The crate depends on `shared/ipc`,
-`abi/syscall` and, on seraph, `shared/syscall`.
+sink-control labels answered with logd's own page builders (`logd_codec::query`): a walk across page
+boundaries, the gap counts at the start, inside a page and across pages, the confirmation of a page
+whose senders read the table, the resumption of a failed walk, and the table read again once per
+unknown serial or newer generation, each read replacing the table held. The `fake` feature gives the
+same fake to the host tests of the crates that follow the log; no image build enables it. The crate
+depends on `shared/ipc`, `abi/syscall` and, on seraph, `shared/syscall`.
 
 ---
 

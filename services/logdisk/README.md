@@ -35,8 +35,10 @@ cursor file names no boot and would double the writes.
 
 A write that fails is logged at warning once, where a run of failures starts, since the warning is
 itself a line logdisk is woken to write; the lines of the page that failed are counted as dropped,
-and the next page opens the file again. Beyond the warnings of its start (a setting refused, the
-wall clock unread) and its own failures, logdisk logs nothing.
+though a write that failed partway may have put some of them in the file, and the next page goes to
+a new file, numbered one more, so the line the failure may have cut stays the last of its file.
+Beyond the warnings of its start (a setting refused, the wall clock unread) and its own failures,
+logdisk logs nothing.
 
 svcmgr starts logdisk from `rootfs/config/svcmgr/services/logdisk.svc`, which seeds
 `logd.follow` and `timed` and grants `/log` alone, without `READ`
@@ -60,10 +62,12 @@ partition when the data partition is absent, and svctest unmounts it.
   grants no `READ`, so it cannot tell whether that file ends in a whole line, and a writer killed
   within a write, or a power-off, may have cut it.
 - A line that would take the file past `LOGDISK_FILE_BYTES` goes to a new file numbered one more;
-  a line longer than that has a file to itself. A file holds whole lines, but for a last line a
-  kill or a power-off cut.
-- Once the new file exists, every file numbered at or below the newest less `LOGDISK_FILES` is
-  deleted. No file is renamed, so the numbers kept are consecutive whenever logdisk stops.
+  a line longer than that has a file to itself. A write that fails sends the next page to a new
+  file too. A file holds whole lines, but for a last line a kill, a power-off or a failed write
+  cut.
+- A new file takes its number only once it exists. Once it does, every file numbered at or below
+  the newest less `LOGDISK_FILES` is deleted. No file is renamed, so the numbers kept are
+  consecutive whenever logdisk stops.
 - The FAT driver writes through to the device on every write
   ([services/fs/fat/docs/crash-safety.md](../fs/fat/docs/crash-safety.md)), so a line is on disk
   once its write is answered.
@@ -119,9 +123,9 @@ and the drop count, from the walk's gaps and from a failed write.
 
 The host tests of `src/lib.rs` cover the settings and the rotation's bounds, the files' names, the
 rotation at the size bound with the deletion of the oldest files, a new start's new file beside a
-torn one, the walk against `shared/log-follow`'s fake logd with every gap reported once before the
-next line, a page read again or lost to a failed write, the `relayed` setting, and the rendering
-in each format.
+torn one, a failed write's next page in a new file with no number skipped, the walk against
+`shared/log-follow`'s fake logd with every gap reported once before the next line, a page read again
+or lost to a failed write, the `relayed` setting, and the rendering in each format.
 
 svctest's `logdisk` phase runs logdisk under its test recipe
 (`rootfs/config/svcmgr/tests/logdisk.svc`, files of 32 KiB, 64 kept): it logs numbered lines and

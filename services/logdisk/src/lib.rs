@@ -186,10 +186,12 @@ pub trait Output
 /// The sink's files in one directory, `1.log`, `2.log` and on. Each start
 /// writes a new file after the highest-numbered one ([`Journal::open`]);
 /// lines are appended to it until the next would take it past
-/// [`Rotation::file_bytes`], and then to a new file numbered one more,
-/// after which every file but the newest [`Rotation::files`] is deleted. A
-/// file is created before the oldest is deleted, and none is renamed, so
-/// the numbers kept are always consecutive, whenever the sink stops.
+/// [`Rotation::file_bytes`], or until a write to it fails, and then to a
+/// new file numbered one more, after which every file but the newest
+/// [`Rotation::files`] is deleted. A file is created before the oldest is
+/// deleted, its number taken only once it exists, and none is renamed, so
+/// the numbers kept are always consecutive, whenever the sink stops; and a
+/// line a failed write cut is the last of its file.
 pub struct Journal
 {
     dir: PathBuf,
@@ -198,9 +200,12 @@ pub struct Journal
     number: u64,
     /// Its size as last written.
     size: u64,
-    /// The file, while open; a failed write closes it, and the next opens it
-    /// again at its size then.
+    /// The file, while open; a failed rotation leaves it closed, and the
+    /// next write opens it again at its size then.
     file: Option<File>,
+    /// A write to the file failed, and may have cut a line: the next write
+    /// goes to a new file.
+    cut: bool,
 }
 
 impl Journal
@@ -224,6 +229,7 @@ impl Journal
             number: newest.saturating_add(1),
             size: 0,
             file: None,
+            cut: false,
         };
         journal.file()?;
         journal.prune()?;
@@ -259,12 +265,18 @@ impl Journal
             .ok_or_else(|| io::Error::other("the log file is not open"))
     }
 
-    /// Write `bytes` to the file written, closing it on a failure.
+    /// Write `bytes` to the file written, in a new file when a write to it
+    /// failed; a failure closes the file and leaves it to the cut it may
+    /// hold.
     fn write(&mut self, bytes: &[u8]) -> io::Result<()>
     {
         if bytes.is_empty()
         {
             return Ok(());
+        }
+        if self.cut
+        {
+            self.rotate()?;
         }
         let written = self.file()?.write_all(bytes);
         match written
@@ -277,19 +289,27 @@ impl Journal
             Err(e) =>
             {
                 self.file = None;
+                self.cut = true;
                 Err(e)
             }
         }
     }
 
     /// Go on in a new file, numbered one more, and delete the files past
-    /// the count kept.
+    /// the count kept. The number is taken only once the file exists, so a
+    /// creation that fails leaves no gap in the numbers.
     fn rotate(&mut self) -> io::Result<()>
     {
         self.file = None;
-        self.number = self.number.saturating_add(1);
-        self.size = 0;
-        self.file()?;
+        let next = self.number.saturating_add(1);
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.path(next))?;
+        self.number = next;
+        self.size = file.metadata()?.len();
+        self.file = Some(file);
+        self.cut = false;
         self.prune()
     }
 
@@ -788,6 +808,45 @@ mod tests
         assert_eq!(
             files(&dir),
             vec![(7, "torn".to_owned()), (8, String::new())]
+        );
+    }
+
+    // Defect caught: a page written after a failed write appended to the file
+    // the failure may have cut, which would leave a torn line inside it, or a
+    // failed rotation leaving a gap in the numbers.
+    #[test]
+    fn a_failed_write_leaves_its_file_for_a_new_one()
+    {
+        let dir = dir("failed");
+        let rotation = Rotation {
+            files: 4,
+            file_bytes: 4096,
+        };
+        let mut journal = Journal::open(&dir, rotation).unwrap();
+        journal.append(&lines(0, 2, 100)).unwrap();
+        // A handle that cannot write stands for a write the device failed.
+        journal.file = Some(File::open(dir.join("1.log")).unwrap());
+        assert!(journal.append(&lines(2, 2, 100)).is_err());
+        journal.append(&lines(4, 1, 100)).unwrap();
+        assert_eq!(
+            files(&dir),
+            vec![
+                (1, String::from_utf8(lines(0, 2, 100)).unwrap()),
+                (2, String::from_utf8(lines(4, 1, 100)).unwrap())
+            ]
+        );
+        // A rotation whose file cannot be made takes no number.
+        fs::create_dir(dir.join("3.log")).unwrap();
+        journal.file = Some(File::open(dir.join("2.log")).unwrap());
+        assert!(journal.append(&lines(5, 1, 100)).is_err());
+        assert!(journal.append(&lines(6, 1, 100)).is_err());
+        assert_eq!(journal.number(), 2);
+        fs::remove_dir(dir.join("3.log")).unwrap();
+        journal.append(&lines(7, 1, 100)).unwrap();
+        assert_eq!(journal.number(), 3);
+        assert_eq!(
+            fs::read_to_string(dir.join("3.log")).unwrap().as_bytes(),
+            &lines(7, 1, 100)[..]
         );
     }
 

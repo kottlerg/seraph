@@ -1664,7 +1664,7 @@ registry runs it on (its `md-test-cells` rule).
 
 | Cell | Tier | Architectures | Launch | Cases | Covers |
 |---|---|---|---|---|---|
-| `svctest` | Canonical | x86_64, riscv64; debug, release | the main set with the test devices (`--test-devices`); svctest staged with its fixtures (`crasher`, `crasher-worker`, `crasher-boot`, `crasher-once`, `memhog`, `reserve-creator`, `stopsrc`), crashd's test recipe and oomd's test recipe; in release, QEMU std VGA with no window (`--display framebuffer`), failing on `framebuffer case skipped` | none | the services harness: the main set's drivers and the test devices, in release the framebuffer driver and the framebuffer cases of svctest's drivers and `logd_sinks` phases (Framebuffer cell below), in debug the boot with no display, DMA confinement and MSI delivery, the filesystem, the restart, out-of-memory, and stop-source paths its fixtures drive, the crash reports of its boot ([Crash reports](#crash-reports)), and the console's whole lines ([Console whole lines](#console-whole-lines)) |
+| `svctest` | Canonical | x86_64, riscv64; debug, release | the main set with the test devices (`--test-devices`); svctest staged with its fixtures (`crasher`, `crasher-worker`, `crasher-boot`, `crasher-once`, `memhog`, `reserve-creator`, `stopsrc`), crashd's test recipe, oomd's test recipe and logdisk's test recipe; in release, QEMU std VGA with no window (`--display framebuffer`), failing on `framebuffer case skipped` | none | the services harness: the main set's drivers and the test devices, in release the framebuffer driver and the framebuffer cases of svctest's drivers and `logd_sinks` phases (Framebuffer cell below), in debug the boot with no display, DMA confinement and MSI delivery, the filesystem, the restart, out-of-memory, and stop-source paths its fixtures drive, the crash reports of its boot ([Crash reports](#crash-reports)), and the console's whole lines ([Console whole lines](#console-whole-lines)) |
 | `usertest` | Canonical | x86_64, riscv64; debug, release | the main set; usertest staged; vfsd at debug (`mkdisk --log-levels`) | `terminal`, `signing`, `dma-confinement`, `rollback`, `enrolment`, `secureboot`, `wedge`, `vmgenid` (x86_64), `storage-roles`, `shutdown` | the programs surface, a boot with no crash report ([Crash reports](#crash-reports)), the delivery of log levels ([Log levels](#log-levels-usertest-cell)), and what each case covers (Gating) |
 | `ktest` | Canonical | x86_64, riscv64; debug, release | the composed ktest bundle with the `mapredo` knob; on riscv64 debug with `--idle-wait on`, and on x86_64 debug a second boot, of a focused ktest with `--idle-wait on` | `kaslr` | the kernel tests, the bootloader's redo of steps 6 and 7 ([Steps 6 and 7 redo](#steps-6-and-7-redo-ktest-cell)), KASLR, and the monitored idle wait ([Idle wait](#idle-wait-ktest-cell)) |
 | `bench` | Canonical | x86_64, riscv64; release | the bench-only ktest bundle, then the init image with ubench staged and a framebuffer, each under icount (`--icount`), at 1 CPU (three runs) and 4 CPUs (one) | none | each kernel and userspace benchmark's instruction count against its baseline ([Benchmarks](#benchmarks-bench-cell)), and ktest's Tier I counts, exact at 1 CPU ([core/ktest/README.md § Tier I](../core/ktest/README.md#tier-i--archrun_icount)) |
@@ -2443,18 +2443,18 @@ cargo xtask run --arch <arch> --iommu absent --runs 1 --timeout 840 \
 ```
 
 **Large-memory cell.** One svctest boot, on each architecture, at 4 CPUs and 8192 MiB, staged as the
-canonical svctest cell stages it (`mkdisk --svctest ci`, its fixtures, crashd's test recipe and
-oomd's, with the test devices) on a debug-profile sysroot; the release host runs boot it once each,
-and no pull request owes it. svctest's phases size their work by the guest's RAM against margins
-that stay fixed, so a cost that grows with RAM overtakes such a margin only above some RAM size, and
-only a boot above that size finds the defect; the memory variation's 1024 MiB can lie below that
-size. No changed line identifies a sizing of that kind, so no surface could owe the cell to a pull
-request without a judgement call; the release host runs boot it whatever the release's pull requests
-touched, as they boot the boundary set. At 8192 MiB every byte count sized by RAM is past 2^32 as
-well, and real hardware has that much RAM. Its budget, 11340 s, is the larger of three times its
-riscv64 boot on the reference host (3777 s) and that boot plus 100 s, rounded up to a minute, the
-rule the disk variations' budget follows; a change to that boot's time re-derives it. The x86_64
-boot, under KVM, takes 690 s on the reference host.
+canonical svctest cell stages it (`mkdisk --svctest ci`, its fixtures, crashd's test recipe, oomd's
+and logdisk's, with the test devices) on a debug-profile sysroot; the release host runs boot it once
+each, and no pull request owes it. svctest's phases size their work by the guest's RAM against
+margins that stay fixed, so a cost that grows with RAM overtakes such a margin only above some RAM
+size, and only a boot above that size finds the defect; the memory variation's 1024 MiB can lie
+below that size. No changed line identifies a sizing of that kind, so no surface could owe the cell
+to a pull request without a judgement call; the release host runs boot it whatever the release's
+pull requests touched, as they boot the boundary set. At 8192 MiB every byte count sized by RAM is
+past 2^32 as well, and real hardware has that much RAM. Its budget, 11340 s, is the larger of three
+times its riscv64 boot on the reference host (3777 s) and that boot plus 100 s, rounded up to a
+minute, the rule the disk variations' budget follows; a change to that boot's time re-derives it.
+The x86_64 boot, under KVM, takes 690 s on the reference host.
 
 ```sh
 # Large-memory cell, per architecture (clean between architectures):

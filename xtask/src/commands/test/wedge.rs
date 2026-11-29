@@ -24,17 +24,19 @@
 //! printed from the NMI the observer sends it, with its `rip` inside
 //! `halt_loop`; on riscv64, which has no supervisor-mode NMI, it holds none.
 //!
-//! The spin boots, on an architecture whose hardlockup detector the test bed
-//! can run ([`spin_execution`]): the host first writes a jump to itself over
-//! `halt_loop`'s halt instruction, so a CPU moved there spins in the kernel
-//! with interrupts masked, counting cycles, and then moves every CPU in one
-//! stop, an all-CPU wedge no heartbeat check can see. Each CPU's hardlockup
-//! detector must report it: its own frame, with the pc inside `halt_loop`, and
-//! its detector line, with one dump. One boot runs at the case's CPU count,
-//! one at a single CPU. riscv64 boots them under icount, since QEMU's plain
-//! TCG fires the overflow late (docs/testing.md § Interrupts-off wedge). A
-//! boot whose log says the detector did not arm for a reason of the platform
-//! ([`PLATFORM_REASONS`]) skips its spin boot; any other reason fails it.
+//! The spin boots ([`spin_execution`]): the host first writes a jump to
+//! itself over `halt_loop`'s halt instruction, so a CPU moved there spins in
+//! the kernel with interrupts masked, counting cycles, and then moves every
+//! CPU in one stop, an all-CPU wedge no heartbeat check can see. Each CPU's
+//! hardlockup detector must report it: its own frame, with the pc inside
+//! `halt_loop`, and its detector line, with one dump. One boot runs at the
+//! case's CPU count, one at a single CPU. riscv64 boots them under icount,
+//! since QEMU's plain TCG fires the overflow late, and `x86_64` on the host's
+//! accelerator, since only a KVM guest with a virtual PMU has the counter the
+//! detector overflows (docs/testing.md § Interrupts-off wedge). A boot whose
+//! log says the detector did not arm for a reason of the platform
+//! ([`PLATFORM_REASONS`]), as an `x86_64` boot under TCG says, skips the spin
+//! boots, the second unmade; any other reason fails it.
 //!
 //! A pure runner like the `terminal` case: it neither builds nor stages, and boots
 //! the default boot set (`terminal.svc` autostarted), idle once the terminal
@@ -81,7 +83,7 @@ const HW_ID_FIELD: &str = "hardware id ";
 /// The last line of a watchdog report (`sched::watchdog_dump`).
 const END_MARKER: &str = "=== END WATCHDOG ===";
 
-/// The x86-64 NMI handler's frame line (`idt::ipi_nmi_backtrace_handler`).
+/// The x86-64 NMI handler's frame line (`idt::print_nmi_frame`).
 const NMI_LINE: &str = "NMI BACKTRACE: cpu=";
 
 /// The riscv64 SSE handler's frame line (`arch::riscv64::sse::print_frame`).
@@ -89,21 +91,17 @@ const SSE_LINE: &str = "SSE FRAME: cpu=";
 
 /// The boot CPU's hardlockup lines (`sched::hardlockup::log_arming`):
 /// `hardlockup: armed period=N cycles` or `hardlockup: not armed reason=R`,
-/// and an AP's `hardlockup: cpuK not armed reason=R`.
+/// and an AP's `hardlockup: cpuK not armed reason=R`, which an AP prints only
+/// on a boot whose boot CPU armed.
 const ARMED_LINE: &str = "hardlockup: armed period=";
 const NOT_ARMED: &str = " not armed reason=";
 const HARDLOCKUP_TOPIC: &str = "hardlockup: ";
 
 /// The reasons a detector does not arm that are the platform's, not the
 /// kernel's: no counter overflow interrupt (Sscofpmf), no SBI PMU or SSE
-/// extension, no kernel's counter, or no delivery on the architecture.
-const PLATFORM_REASONS: [&str; 5] = [
-    "no-sscofpmf",
-    "no-sbi-pmu",
-    "no-sse",
-    "no-counter",
-    "unsupported",
-];
+/// extension, or no kernel's counter (on `x86_64`, no PMU the detector can
+/// program).
+const PLATFORM_REASONS: [&str; 4] = ["no-sscofpmf", "no-sbi-pmu", "no-sse", "no-counter"];
 
 /// The hardlockup dump's header and each CPU's detector line
 /// (`sched::hardlockup::on_overflow`).
@@ -216,43 +214,45 @@ pub fn run(ctx: &Context, args: &CaseArgs) -> Result<()>
             .with_context(|| format!("wedging the {victim:?}"))?;
     }
     let mut spun = Vec::new();
-    if spin_execution(args.arch).is_some()
+    let mut skipped = None;
+    for cpus in [args.cpus, 1]
     {
-        for cpus in [args.cpus, 1]
+        // A platform that did not arm the detector at one CPU count does
+        // not arm it at the other: the second boot is skipped unmade.
+        let outcome = match &skipped
         {
-            let outcome = boot_once(ctx, args, &image, Victim::Every, cpus)
-                .with_context(|| format!("wedging every CPU of {cpus} spinning"))?;
-            spun.push(match outcome
+            Some(reason) => Outcome::Skipped(String::clone(reason)),
+            None => boot_once(ctx, args, &image, Victim::Every, cpus)
+                .with_context(|| format!("wedging every CPU of {cpus} spinning"))?,
+        };
+        spun.push(match outcome
+        {
+            Outcome::Reported => format!("{cpus} CPU(s) spinning reported"),
+            Outcome::Skipped(reason) =>
             {
-                Outcome::Reported => format!("{cpus} CPU(s) spinning reported"),
-                Outcome::Skipped(reason) => format!("{cpus} CPU(s) spinning skipped: {reason}"),
-            });
-        }
+                let line = format!("{cpus} CPU(s) spinning skipped: {reason}");
+                skipped = Some(reason);
+                line
+            }
+        });
     }
-    if spun.is_empty()
-    {
-        step("interrupts-off wedge test: PASS (AP and BSP reported)");
-    }
-    else
-    {
-        step(&format!(
-            "interrupts-off wedge test: PASS (AP and BSP reported; {})",
-            spun.join("; ")
-        ));
-    }
+    step(&format!(
+        "interrupts-off wedge test: PASS (AP and BSP reported; {})",
+        spun.join("; ")
+    ));
     Ok(())
 }
 
-/// How QEMU runs the spin boots of `arch`, `None` where they are not run:
-/// riscv64 under icount, where the cycle counter and its overflow agree
-/// (docs/testing.md § Interrupts-off wedge); `x86_64` has no detector
-/// delivery yet.
-fn spin_execution(arch: Arch) -> Option<Execution>
+/// How QEMU runs the spin boots of `arch`: riscv64 under icount, where the
+/// cycle counter and its overflow agree; `x86_64` on the host's accelerator,
+/// since TCG offers no PMU, so the boot arms only under KVM with a virtual PMU
+/// and otherwise skips (docs/testing.md § Interrupts-off wedge).
+fn spin_execution(arch: Arch) -> Execution
 {
     match arch
     {
-        Arch::Riscv64 => Some(Execution::Icount),
-        Arch::X86_64 => None,
+        Arch::Riscv64 => Execution::Icount,
+        Arch::X86_64 => Execution::Standard,
     }
 }
 
@@ -268,7 +268,7 @@ fn boot_once(
 {
     let execution = match victim
     {
-        Victim::Every => spin_execution(args.arch).context("no spin boot on this architecture")?,
+        Victim::Every => spin_execution(args.arch),
         Victim::Ap | Victim::Bsp => Execution::Standard,
     };
     let firmware = Firmware::prepare(ctx, args.arch)?;
@@ -366,7 +366,7 @@ fn boot_once(
     {
         Outcome::Reported => step(&format!("wedge test: {victim:?} of {cpus} reported")),
         Outcome::Skipped(reason) => step(&format!(
-            "wedge test: {victim:?} of {cpus} skipped, the hardlockup detector did not arm              (reason={reason})"
+            "wedge test: {victim:?} of {cpus} skipped, the hardlockup detector did not arm (reason={reason})"
         )),
     }
     Ok(outcome)
@@ -1098,6 +1098,26 @@ kernel-nmi: === WATCHDOG: hardlockup: heartbeat stalled with interrupts masked =
 kernel-nmi: === END WATCHDOG ===
 kernel-nmi: SSE FRAME: cpu=0 pc=0xffffffff80100004 ra=0x0 sp=0x0 sstatus=0x100
 kernel-nmi: watchdog: cpu0 hardlocked (last=900 now=9101)";
+
+    // Defect caught: an x86-64 all-CPU wedge failed on its NMI frame lines, or
+    // passed on a frame that is not the wedged CPU's.
+    #[test]
+    fn an_x86_all_cpu_report_takes_each_cpus_nmi_frame()
+    {
+        let report = lines(
+            "kernel-nmi: NMI BACKTRACE: cpu=0 rip=0xffffffff80100004 rsp=0x0 rbp=0x0 cs=0x8 rflags=0x2
+kernel-nmi: watchdog: cpu0 hardlocked (last=900 now=9100)
+kernel-nmi: === WATCHDOG: hardlockup: heartbeat stalled with interrupts masked ===
+kernel-nmi: === END WATCHDOG ===
+kernel-nmi: NMI BACKTRACE: cpu=1 rip=0xffffffff80100004 rsp=0x0 rbp=0x0 cs=0x8 rflags=0x2
+kernel-nmi: watchdog: cpu1 hardlocked (last=900 now=9101)",
+        );
+        check_every_report(Arch::X86_64, &[0, 1], &report, HALT_LOOP).unwrap();
+        assert!(check_every_report(Arch::Riscv64, &[0, 1], &report, HALT_LOOP).is_err());
+        let mut foreign = report.clone();
+        foreign[4] = foreign[4].replace("cpu=1", "cpu=2");
+        assert!(check_every_report(Arch::X86_64, &[0, 1], &foreign, HALT_LOOP).is_err());
+    }
 
     // Defect caught: an all-CPU wedge passed with a CPU unreported, a frame
     // outside halt_loop or after its line, or a second dump.

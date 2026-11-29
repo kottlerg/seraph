@@ -791,6 +791,14 @@ unsafe fn kernel_entry_post_rebase(
         arch::current::timer::init(1_000);
     }
     kprintln!("timer ok");
+    // Arm the BSP's hardlockup detector now that its timer runs: the x86-64
+    // overflow period is set at the TSC rate `timer::init` took.
+    #[cfg(not(test))]
+    // SAFETY: BSP in ring 0 / S-mode, once, after `perfmon::init_this_cpu`,
+    // Phase 4 and `timer::init` above, before any thread enters user mode.
+    unsafe {
+        perfmon::arm_this_cpu(true);
+    }
 
     // Seed the entropy pool from the firmware boot seed (where the bootloader
     // supplied one), hardware RNG (where present, health-gated), and boot-time
@@ -2118,6 +2126,14 @@ pub extern "C" fn kernel_entry_ap(cpu_id: u32, ist1_top: u64, ist2_top: u64) -> 
     // handler registered (Phase 5, BSP); per-CPU timer configuration.
     unsafe {
         arch::current::timer::init_ap(1_000);
+    }
+
+    // Arm this AP's hardlockup detector now that its timer runs, as the BSP
+    // did after its own.
+    // SAFETY: ring 0 / S-mode on this AP, once, after `perfmon::init_this_cpu`
+    // and `timer::init_ap` above, before it enters user mode.
+    unsafe {
+        perfmon::arm_this_cpu(false);
     }
 
     // Enable hardware address-space tags on this AP (x86-64 sets CR4.PCIDE;

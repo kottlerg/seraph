@@ -64,8 +64,8 @@ exit path kills as a user `#GP` without delivery, since no handler edit could ma
 valid (see
 [syscalls.md § Syscall Entry and Exit](../core/kernel/docs/syscalls.md#syscall-entry-and-exit)).
 The x86-64 abort vectors (`#DF`, `#MC`) and a hardware NMI that finds no watchdog backtrace request
-pending (see
-[scheduling-internals.md § `ipi_nmi_backtrace_stub` / `ipi_nmi_backtrace_handler`](../core/kernel/docs/scheduling-internals.md#ipi_nmi_backtrace_stub--ipi_nmi_backtrace_handler))
+pending and no overflow of the hardlockup detector's counter (see
+[scheduling-internals.md § `nmi_stub` / `nmi_handler`](../core/kernel/docs/scheduling-internals.md#nmi_stub--nmi_handler))
 are the exception: they are never delivered to a handler and never terminate a thread; they halt
 the CPU they arrive on, whatever ring they interrupt. The interrupted thread stays `current` on the
 halted CPU and no death event is posted for it; a teardown of it does not complete (see

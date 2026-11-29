@@ -16,12 +16,13 @@
 use std::os::seraph::{
     register_demand_paged, reserve_pages, startup_info, unregister_demand_paged,
 };
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use bench::{Counters, HALTED, MOVED, Value, WINDOW_OPS_KEY, WindowEnd, WindowShape, WindowTally};
 use syscall_abi::{MAP_WRITABLE, PAGE_SIZE};
 
-use crate::harness::{BENCH_CPU, IdleSpan, Outcome, cpu_count, pin_to, report, skip};
+use crate::harness::{
+    BENCH_CPU, Gate, IdleSpan, Outcome, Signal, cpu_count, pin_to, report, run_workers, skip,
+};
 
 /// Pages in one chunk: `DEMAND_CHUNK_PAGES`.
 const CHUNK_PAGES: u64 = 16;
@@ -386,8 +387,8 @@ pub fn scaling(cpus: u32) -> Outcome
             );
             continue;
         }
-        let (mut samples, idle_halts) =
-            scale(threads).map_err(|e| format!("threads={threads}: {e}"))?;
+        let (mut samples, idle_halts) = run_workers(threads, "ubench-fault", fault_worker)
+            .map_err(|e| format!("threads={threads}: {e}"))?;
         report(
             "fault_scaling",
             &[("threads", Value::Num(u64::from(threads))), PAGES],
@@ -398,122 +399,6 @@ pub fn scaling(cpus: u32) -> Outcome
         )?;
     }
     Ok(())
-}
-
-/// What the workers of one `fault_scaling` count are told once all are set
-/// up.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Signal
-{
-    /// Not yet decided.
-    Wait,
-    /// Every worker was spawned: start faulting.
-    Go,
-    /// A worker could not be spawned: stop without faulting.
-    Abort,
-}
-
-/// The start of one `fault_scaling` count: the workers set up, each arrives,
-/// and once all have arrived the harness thread signals them together.
-struct Gate
-{
-    /// The workers that arrived, and the signal.
-    state: Mutex<(u32, Signal)>,
-    cv: Condvar,
-}
-
-impl Gate
-{
-    /// A worker is set up: count it, wake the harness thread, and wait for
-    /// the signal.
-    fn arrive_and_wait(&self) -> Signal
-    {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.0 = state.0.saturating_add(1);
-        self.cv.notify_all();
-        while state.1 == Signal::Wait
-        {
-            state = self.cv.wait(state).unwrap_or_else(PoisonError::into_inner);
-        }
-        state.1
-    }
-
-    /// The harness thread: wait until `workers` have arrived, then send
-    /// `signal` to every one of them.
-    fn release(&self, workers: u32, signal: Signal)
-    {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        while signal == Signal::Go && state.0 < workers
-        {
-            state = self.cv.wait(state).unwrap_or_else(PoisonError::into_inner);
-        }
-        state.1 = signal;
-        drop(state);
-        self.cv.notify_all();
-    }
-}
-
-/// Run one thread count: spawn its workers, start them together, and merge
-/// their samples and the idle halts of their CPUs over their measured loops,
-/// the halts `None` when a worker's read failed.
-fn scale(threads: u32) -> Result<(Vec<u64>, Option<u64>), String>
-{
-    let gate = Arc::new(Gate {
-        state: Mutex::new((0, Signal::Wait)),
-        cv: Condvar::new(),
-    });
-    let mut workers = Vec::new();
-    let mut spawn_error = None;
-    for cpu in 0..threads
-    {
-        let gate = Arc::clone(&gate);
-        match std::thread::Builder::new()
-            .name(format!("ubench-fault-{cpu}"))
-            .spawn(move || fault_worker(cpu, &gate))
-        {
-            Ok(worker) => workers.push(worker),
-            Err(e) =>
-            {
-                spawn_error = Some(format!("spawn the worker for CPU {cpu}: {e}"));
-                break;
-            }
-        }
-    }
-    // Every spawned worker arrives before it waits, so a Go waits for all of
-    // them and an Abort releases those that did.
-    let spawned = u32::try_from(workers.len()).unwrap_or(u32::MAX);
-    gate.release(
-        spawned,
-        if spawn_error.is_none()
-        {
-            Signal::Go
-        }
-        else
-        {
-            Signal::Abort
-        },
-    );
-    let mut merged = Vec::with_capacity(workers.len().saturating_mul(CHUNKS_LEN));
-    let mut idle_halts = Some(0u64);
-    let mut first_error = spawn_error;
-    for worker in workers
-    {
-        match worker.join()
-        {
-            Ok(Ok((samples, halts))) =>
-            {
-                merged.extend(samples);
-                idle_halts = idle_halts.zip(halts).map(|(sum, h)| sum.saturating_add(h));
-            }
-            Ok(Err(e)) => _ = first_error.get_or_insert(e),
-            Err(_) => _ = first_error.get_or_insert_with(|| "a worker panicked".to_string()),
-        }
-    }
-    match first_error
-    {
-        Some(e) => Err(e),
-        None => Ok((merged, idle_halts)),
-    }
 }
 
 /// One worker of `fault_scaling`: pinned to `cpu`, with counters opened

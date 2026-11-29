@@ -66,7 +66,7 @@ printed. The class decides the macro.
 | R | An address-free line, a warning after which the system goes on included | `kprintln!` | Written to the console (serial port and framebuffer) | A record |
 | U | A userspace fault's diagnostic | `kprintln_fault!` | Written to the serial port | A record |
 | D | A line that carries a kernel virtual address, a physical address, a KASLR-derived value, or a kernel-half fault's raw error code | `kprintln_serial!` | Written to the serial port | Written to the serial port; never a record |
-| W | The softlockup watchdog's own reports | `kprintln_direct!`; `kprintln_nmi!` in the hardlockup detector's, from its overflow handler | Written to the console (by `kprintln_nmi!`, to the serial port) | Written to the console, after a flush (by `kprintln_nmi!`, to the serial port, with no flush) |
+| W | The softlockup watchdog's own reports | `kprintln_direct!`; `kprintln_nmi!` in the hardlockup detector's, from its overflow handler | Written to the console (by `kprintln_nmi!`, to the serial port) | Written to the console, after a flush (by `kprintln_nmi!`, to the serial port, the flush too) |
 | F | A line on a path that ends in `fatal` or a panic | `kprintln_direct!`, the panic handler, `kprintln_nmi!` | Written to the console, after a flush | The same |
 
 - A U line carries only what the fault message the kernel delivers to a fault handler carries:
@@ -136,20 +136,24 @@ costs one signal.
 
 ## Flush
 
-Before the panic handler's first line, before each F line, and before each W line, the kernel
-writes to the serial port every record past the committed mark, oldest first, each as a direct
-kernel line with its own timestamp, and raises the mark past them (`klog::flush`). The lines
-that led to the failure then come out before its report.
+Before the panic handler's first line, before each F line, and before each W line (in the hardlockup
+detector's report, once, before the frame of the CPU that fires), the kernel writes to the serial
+port every record past the committed mark, oldest first, each as a direct kernel line with its own
+timestamp, and raises the mark past them (`klog::flush`). The lines that led to the failure then
+come out before its report.
 
 - The flush takes no lock to read the ring (§ The ring, lock-free read), so a CPU that panicked
   or wedged holding `KLOG_LOCK` cannot stop it. It stops at the first record it cannot read
   whole, and says so in one line.
-- The panic handler's flush writes through `console::panic_write_fmt`, which takes no lock; the
-  others write through the console lock, as their own lines do.
+- The panic handler's flush writes through `console::panic_write_fmt`, which takes no lock, and
+  the hardlockup detector's, from its overflow handler (an x86-64 NMI or a riscv64 SBI SSE event),
+  through `console::nmi_write_fmt`, as its own lines do (`klog::FlushOut`); the others write
+  through the console lock, as their own lines do.
 - A reader still running after a W flush, and two CPUs flushing at once, can write a record twice.
   The flush raises the mark with an atomic maximum, so a reader that reads with `from_seq` 0
   afterwards does not.
-- The NMI path does not flush: it returns to the interrupted code.
+- The x86-64 NMI backtrace does not flush: it returns to the interrupted code, and the report it
+  belongs to flushes before its own lines.
 
 ---
 

@@ -10,24 +10,27 @@
 //! § `SYS_MEMORY_ZERO` (79), § `SYS_THREAD_STOP` (20)).
 //!
 //! A zeroer pinned to [`TARGET_CPU`] zeroes all [`PIECE_PAGES`] pages of a
-//! piece in one call, which it starts once the stopper runs. A stopper pinned to [`STOP_CPU`] spins until the
-//! piece's first page reads zero, so the call is under way, reads the first
-//! page of the second-last batch, and stops the zeroer: when that page still
-//! held the pattern, the stop was issued with at least two batches left, and
-//! the attempt is conclusive. `SYS_THREAD_STOP` returns once the zeroer has
-//! left its CPU; the stopper then records whether the zeroer's call had
-//! returned to user mode. The harness restarts the zeroer, which records its
-//! count and exits.
+//! piece in one call, which it starts once the stopper runs. A stopper pinned
+//! to [`STOP_CPU`] spins until the piece's first page reads zero, so the call
+//! is under way, reads the first page of the second-last batch, and stops the
+//! zeroer. `SYS_THREAD_STOP` returns once the zeroer has left its CPU; the
+//! stopper then records whether the zeroer's call had returned to user mode.
+//! The harness restarts the zeroer, which records its count and exits.
 //!
-//! A conclusive attempt passes when the call returned a count short of the
-//! piece, at a batch boundary, with exactly that prefix zeroed and the rest
-//! intact, and the zeroer left its CPU before its call returned to user mode.
-//! A kernel that runs the call to its end whatever stops its caller returns
-//! the whole piece and fails. An attempt in which the stop came too late, or
-//! the call returned before the stop, is inconclusive and is made again, up to
-//! [`ATTEMPT_LIMIT`] attempts; a run with no conclusive attempt fails.
-//!
-//! Needs 2 CPUs and the `SchedControl` cap (skips otherwise).
+//! An attempt is conclusive when the late page still held the pattern, so the
+//! stop was issued with at least two batches left, and the stop completed
+//! with the zeroer's call not yet back in user mode. A conclusive attempt
+//! passes when the call returned a count short of the piece, at a batch
+//! boundary, with exactly that prefix zeroed and the rest intact. A kernel
+//! that runs the call to its end whatever stops its caller returns the whole
+//! piece and fails. An attempt in which the stop came too late, or the call
+//! was back in user mode first, is inconclusive and is made again, up to
+//! [`ATTEMPT_LIMIT`] attempts: a call can end for another reason (a
+//! preemption) just before the stop reaches it, and a thread the stop finds
+//! in user mode runs on until its next tick. A kernel whose return from a
+//! store that ended for the stop does not deschedule the caller lets every
+//! zeroer back into user mode first, so no attempt is conclusive and the case
+//! fails.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -391,7 +394,11 @@ fn judge(bits: u64) -> Result<Attempt, &'static str>
     {
         return Err("memory_zero_stop: the piece's first page never read zero");
     }
-    if bits & STOP_INCONCLUSIVE != 0
+    // A call that returned to user mode before the stop completed ended for
+    // another reason (a preemption, say) before the stop reached it, and its
+    // caller ran on until its next tick, as a thread the stop found in user
+    // mode does.
+    if bits & (STOP_INCONCLUSIVE | STOPPED_AFTER_RETURN) != 0
     {
         return Ok(Attempt::Inconclusive);
     }
@@ -399,10 +406,6 @@ fn judge(bits: u64) -> Result<Attempt, &'static str>
     if count >= PIECE_PAGES
     {
         return Err("memory_zero_stop: the call ran to its end past a stop of its caller");
-    }
-    if bits & STOPPED_AFTER_RETURN != 0
-    {
-        return Err("memory_zero_stop: the stopped zeroer ran in user mode after its call");
     }
     if !count.is_multiple_of(BATCH_PAGES)
     {

@@ -326,22 +326,22 @@ faulting page. It is declined with code 10 only when the max admits not even the
 when the map needs page-table funding, not the faulting page and the least donation beside it, and
 with code 9 when the growth floor refuses that donation. A longer run whose funding is refused is
 shortened first ([Client page-table funding](#client-page-table-funding)). It then takes a run
-covering the admitted pages: for a whole chunk, the first run of the faulting thread's cache ([Per-CPU
-caches](#per-cpu-caches)); else one from the pool, as a `REQUIRE_CONTIGUOUS` request would select
-it, with the caches drained and the deferred list rechecked before it fails (see
-[Reclamation](#reclamation)). When no free run covers them, it takes the
-largest free run whole, which needs no split, and maps it over the part of the span around the
-faulting page: from the faulting page up, moved down only as far as needed to stay inside the span.
-A later fault on a page of the span the run did not cover is backed the same way, so the chunk fills
-in parts, each part one run and one frame record. A fault in an uncommitted region is therefore
-declined for want of RAM (code 7, [`ipc-interface.md`](ipc-interface.md) § Kernel-origin fault
-message) only when the free pool holds no page, when every free page is in the growth floor (the
-system reserve and, while chunks are swapped, the restore headroom) and the process's node is
-outside the reserve, or when the split of a run larger than the pages to back fails. A fault in a
-committed region is declined with code 7 only for that failed split; when its draw finds no page,
-even after memmgr evicted victims in its turn, it is declined with code 11 ([Commit](#commit),
-Overcommit). A fault on an evicting or raw chunk maps its runs back, and one on a compressed chunk
-first makes the chunk resident, a restore with its own admission ([Eviction](#eviction)).
+covering the admitted pages: for a whole chunk, the first run of the faulting thread's cache
+([Per-CPU caches](#per-cpu-caches)); else one from the pool, as a `REQUIRE_CONTIGUOUS` request would
+select it, with the caches drained and the deferred list rechecked before it fails (see
+[Reclamation](#reclamation)). When no free run covers them, it takes the largest free run whole,
+which needs no split, and maps it over the part of the span around the faulting page: from the
+faulting page up, moved down only as far as needed to stay inside the span. A later fault on a page
+of the span the run did not cover is backed the same way, so the chunk fills in parts, each part one
+run and one frame record. A fault in an uncommitted region is therefore declined for want of RAM
+(code 7, [`ipc-interface.md`](ipc-interface.md) § Kernel-origin fault message) only when the free
+pool holds no page, when every free page is in the growth floor (the system reserve and, while
+chunks are swapped, the restore headroom) and the process's node is outside the reserve, or when the
+split of a run larger than the pages to back fails. A fault in a committed region is declined with
+code 7 only for that failed split; when its draw finds no page, even after memmgr evicted victims in
+its turn, it is declined with code 11 ([Commit](#commit), Overcommit). A fault on an evicting or raw
+chunk maps its runs back, and one on a compressed chunk first makes the chunk resident, a restore
+with its own admission ([Eviction](#eviction)).
 
 The ledger lock G is held for a fault's bookkeeping alone, in two sections around its work
 ([Concurrency](#concurrency)). In the first, the run is selected, recorded on its chunk's entry with
@@ -351,12 +351,13 @@ attachment, written with its copy ([Memory objects](#memory-objects)), and mappe
 protection; a map that needs page-table funding takes G for the donation alone ([Client page-table
 funding](#client-page-table-funding)). In the next section, the chunk is unpinned and becomes a
 candidate for eviction again ([Eviction](#eviction)). A run that was not mapped whole is unmapped
-with G released, and in the next section its record and charge are taken back and it returns to
-the pool, before the fault is declined. Nothing else reaches the run between the sections: eviction
+with G released, and in the next section its record and charge are taken back and it returns to the
+pool, before the fault is declined. Nothing else reaches the run between the sections: eviction
 passes over a pinned chunk, and the faulting process's stripe keeps out its other requests, its
-other threads' faults and its teardown. A recorded run is reclaimed as any other: `UNREGISTER_REGION`
-unmaps and reclaims it and `PROCESS_DIED` reclaims it (see [Reclamation](#reclamation)). The pages
-move from a free run to the process, so `pool_total` is unchanged.
+other threads' faults and its teardown. A recorded run is reclaimed as any other:
+`UNREGISTER_REGION` unmaps and reclaims it and `PROCESS_DIED` reclaims it (see
+[Reclamation](#reclamation)). The pages move from a free run to the process, so `pool_total` is
+unchanged.
 
 ---
 
@@ -582,8 +583,8 @@ the receive threads.
 
 A fault holds G for its bookkeeping alone (§ Demand faults): the admission, the selection of its
 run, from the faulting thread's cache for a whole chunk (§ Per-CPU caches), and the run's record and
-charge in one section, and the record's completion or undo in the next. The run's zeroing or copy and
-its map into the client, the kernel calls that are most of a fault's cost, run with G released,
+charge in one section, and the record's completion or undo in the next. The run's zeroing or copy
+and its map into the client, the kernel calls that are most of a fault's cost, run with G released,
 under the faulting process's stripe alone, the chunk pinned against eviction. `MAKE_PRIVATE` and
 `FILL_REGION` write and map their runs under G. A fault that makes an evicted chunk resident, and a
 `SWAP_RESTORE`, hold G for the whole restore (§ Eviction); moving the restore off G is
@@ -684,13 +685,13 @@ one receive's return to the next receive, in this order:
 4. **Pressure signal.** The level and the draw room are recomputed, and every registrant signalled
    on a change (§ Memory pressure); a level below `NORMAL` drains the caches (§ Per-CPU caches).
 5. **Cache refill** (§ Per-CPU caches).
-6. **The receive.** A reply with an undo, or one that names a cap it does not move (below), is
-   sent alone and settled first; the limit events of the
-   section are sent (below), G and then the stripe are released, the headroom is read and, when it
-   is short, the reply sent alone and memmgr's `CSpace` topped up under G (§ CSpace headroom), and
-   the receive sends the reply still set. The main thread's receive waits a bounded time while the clock runs or a job is in
-   flight (§ Eviction), so completions drain and the clock runs with no message arriving; every
-   other thread's waits without bound.
+6. **The receive.** A reply with an undo, or one that names a cap it does not move (below), is sent
+   alone and settled first; the limit events of the section are sent (below), G and then the stripe
+   are released, the headroom is read and, when it is short, the reply sent alone and memmgr's
+   `CSpace` topped up under G (§ CSpace headroom), and the receive sends the reply still set. The
+   main thread's receive waits a bounded time while the clock runs or a job is in flight (§
+   Eviction), so completions drain and the clock runs with no message arriving; every other thread's
+   waits without bound.
 
 A turn that received no message (the bounded wait ended, or the receive failed) runs steps 3 to 6,
 and one whose receive failed skips step 3, so that the top-up before the retry is what refills a
@@ -715,13 +716,13 @@ would bind it to this thread for as long as the step's work lasts, when the next
 have taken it from the queue (IPC Design § Multi-threaded servers). The checks are: an object queued
 for retirement; a job slot marked done, or a clock slice due (the clock runs and `SWEEP_INTERVAL_US`
 has passed since the last); a change of the level or an opening of the draw room; a cache at half
-its bound or below at `NORMAL`; the headroom or the growth budget low enough to call for a top-up. A reply that rides the receive therefore waits
-behind the request's own handling and, past it, only these checks (an atomic load per job slot, a
-clock read while the clock runs, the three `cap_info` reads of the headroom, and the pressure
-computation) and the section's limit sends, one Notification send per node of the charged chain that
-is at its limit or refused the charge, which never block. A turn that sent its reply before its work
-ends in a plain receive, so after it the kernel predicts no serving receiver for the next caller;
-such turns are those that do memmgr's background work.
+its bound or below at `NORMAL`; the headroom or the growth budget low enough to call for a top-up. A
+reply that rides the receive therefore waits behind the request's own handling and, past it, only
+these checks (an atomic load per job slot, a clock read while the clock runs, the three `cap_info`
+reads of the headroom, and the pressure computation) and the section's limit sends, one Notification
+send per node of the charged chain that is at its limit or refused the charge, which never block. A
+turn that sent its reply before its work ends in a plain receive, so after it the kernel predicts no
+serving receiver for the next caller; such turns are those that do memmgr's background work.
 
 **A reply not delivered.** The kernel wakes a caller that is gone, or whose `CSpace` cannot take a
 reply's caps, with a transfer failure instead of the reply, and moves none of the reply's caps. Each
@@ -841,23 +842,24 @@ to no process, and never granted; it keeps its budget node and stays charged to 
 pools it (§ Distribution policy). Before every `PROCESS_DIED`, `RELEASE_MEMORY_CAPS`, and
 `UNREGISTER_REGION`, and before any selection from the free pool fails (a `REQUEST_MEMORY_CAPS`
 grant, a demand fault's run, or memmgr's own arena, index, page-table, or `CSpace` growth), memmgr
-rechecks the deferred list, oldest run first, once a selection that the receive threads' caches
-held runs back from has failed again with them drained into the pool (§ Per-CPU caches): each run that has become quiescent joins the free pool
-(and the failed selection runs once more), and each that has not goes to the back of the list, so
-successive rechecks visit every run. Only the first of these in a section of G rechecks; later ones
-in the same section find the recheck done. A section starts when a receive thread takes G: it is the
-message's handling, if any, the rest of the turn up to the next receive, or the `CSpace` top-up
-before that receive (§ Receive loop, Sections of G). A handler's recheck at entry therefore always runs, and so
-does the top-up's before a failed receive's retry, which is what refills a spent receive reserve.
-One recheck checks at most `DEFERRED_RECHECK_BATCH` (64) runs and spends at most
-`DEFERRED_RECHECK_WINDOWS` (256) mapping-count queries of up to 512 pages each, plus the rest of the
-run that crosses that budget, after which it stops and leaves the runs behind at the head for the
-next recheck. A section's deferred kernel queries are therefore bounded by three per run checked
-plus 256, plus the windows of the largest deferred run. No timer drives it; a run that becomes
-quiescent while no message arrives waits for the next one, or for the next retry of a failed
-receive. A run whose reaching capability, object, or mapping never goes, held by a process that
-never drops it, stays deferred for the rest of the boot, and `QUERY_POOL_STATUS` reports the
-deferred total (see [`ipc-interface.md`](ipc-interface.md#label-6-query_pool_status) § Label 6).
+rechecks the deferred list, oldest run first, after a failed selection has drained the receive
+threads' caches into the pool and failed again (§ Per-CPU caches): each run that has become
+quiescent joins the free pool (and the failed selection runs once more), and each that has not goes
+to the back of the list, so successive rechecks visit every run. Only the first of these in a
+section of G rechecks; later ones in the same section find the recheck done. A section starts when a
+receive thread takes G: it is the message's handling, if any, the rest of the turn up to the next
+receive, or the `CSpace` top-up before that receive (§ Receive loop, Sections of G). A handler's
+recheck at entry therefore always runs, and so does the top-up's before a failed receive's retry,
+which is what refills a spent receive reserve. One recheck checks at most `DEFERRED_RECHECK_BATCH`
+(64) runs and spends at most `DEFERRED_RECHECK_WINDOWS` (256) mapping-count queries of up to 512
+pages each, plus the rest of the run that crosses that budget, after which it stops and leaves the
+runs behind at the head for the next recheck. A section's deferred kernel queries are therefore
+bounded by three per run checked plus 256, plus the windows of the largest deferred run. No timer
+drives it; a run that becomes quiescent while no message arrives waits for the next one, or for the
+next retry of a failed receive. A run whose reaching capability, object, or mapping never goes, held
+by a process that never drops it, stays deferred for the rest of the boot, and `QUERY_POOL_STATUS`
+reports the deferred total (see [`ipc-interface.md`](ipc-interface.md#label-6-query_pool_status) §
+Label 6).
 
 memmgr does not revoke its intermediary's derivations before pooling: a revoke reaches no mapping
 already made, and it would cut off every holder below the intermediary, a holder of a derivation
@@ -1497,16 +1499,16 @@ memory it can give back (a cache) gives it back before a grant is refused. It ac
 no other way: it only signals, and kills nothing.
 
 **Levels.** The level is computed from the free pool's pages outside `promised` ([Commit](#commit)),
-the cached runs included and deferred pages excluded, against `pool_total`. It is `CRITICAL` at or below the growth floor, the
-system reserve and, while chunks of uncommitted regions are swapped, the restore headroom (§
-Distribution policy; § Eviction, Restore headroom), where a grant charged to a node outside the
-reserve is refused; `LOW` below `pool_total / PRESSURE_LOW_DIVISOR` pages; and `NORMAL` otherwise. A
-worse level applies at once. A better one applies only once the free pool clears that level's
-threshold by a hysteresis band of `pool_total / PRESSURE_BAND_DIVISOR` pages, and at least one, so a
-pool that hovers at a threshold does not flip the level on every turn: the level becomes the one the
-free pool less the band gives, and no worse than before. The constants are tuning values
-proportional to RAM ([docs/limits.md](../../../docs/limits.md) § memmgr); the computation is the
-host-tested `free-pool` module `pressure`.
+the cached runs included and deferred pages excluded, against `pool_total`. It is `CRITICAL` at or
+below the growth floor, the system reserve and, while chunks of uncommitted regions are swapped, the
+restore headroom (§ Distribution policy; § Eviction, Restore headroom), where a grant charged to a
+node outside the reserve is refused; `LOW` below `pool_total / PRESSURE_LOW_DIVISOR` pages; and
+`NORMAL` otherwise. A worse level applies at once. A better one applies only once the free pool
+clears that level's threshold by a hysteresis band of `pool_total / PRESSURE_BAND_DIVISOR` pages,
+and at least one, so a pool that hovers at a threshold does not flip the level on every turn: the
+level becomes the one the free pool less the band gives, and no worse than before. The constants are
+tuning values proportional to RAM ([docs/limits.md](../../../docs/limits.md) § memmgr); the
+computation is the host-tested `free-pool` module `pressure`.
 
 **Signal.** A process registers a Notification cap and the bits to send on it with
 `REGISTER_PRESSURE` ([ipc-interface.md](ipc-interface.md) § Label 11), one mask for a change of

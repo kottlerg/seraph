@@ -79,7 +79,8 @@ pub const ATTEMPTS: u32 = 4;
 /// Calls of one kind [`attempt_until_acked`] makes at most, conclusive or
 /// not: the bound that fails the case when the host keeps every call
 /// inconclusive, or when a kernel that masks interrupts for the whole call
-/// leaves every call inconclusive.
+/// leaves every call inconclusive, each with the message of a measure with no
+/// conclusive call ([`Measured::conclusive_calls`]).
 pub const ATTEMPT_LIMIT: u32 = 16;
 /// The probe's page (crate docs § Scratch VAs).
 const PROBE_VA: u64 = 0x1_6600_0000;
@@ -465,6 +466,12 @@ pub struct Measured
     /// When the probe the call was judged by returned, in microseconds from
     /// the call's start; `None` when no probe was issued inside it.
     pub judged_return_us: Option<u64>,
+    /// How many of the calls this measure stands for were conclusive: 1 or 0
+    /// for one call, and for [`attempt_until_acked`], the count over its
+    /// attempts. [`check_measured`] fails a measure with none by its own
+    /// message, the host's scheduling and a kernel that masks every whole call
+    /// being the two causes it cannot tell apart.
+    pub conclusive_calls: u32,
     /// The call's return value, or `u64::MAX` on an error.
     pub result: u64,
     /// `ElapsedUs` just before and just after the call.
@@ -803,6 +810,7 @@ fn measured_from(
         acked_inside: false,
         inconclusive: false,
         judged_return_us: None,
+        conclusive_calls: 0,
         result: RESULT[0].load(Ordering::Relaxed),
         start,
         end,
@@ -820,6 +828,7 @@ fn measured_from(
         let inside_by = end.saturating_sub(margin);
         measured.judge(inside_by, inside_by);
     }
+    measured.conclusive_calls = u32::from(!measured.inconclusive);
     measured
 }
 
@@ -847,9 +856,17 @@ pub fn check_measured(call: &'static str, m: &Measured) -> TestResult
     crate::log_u64("ktest: latency max_probe_wait_us=", m.max_wait_us);
     crate::log_u64("ktest: latency acked_inside=", u64::from(m.acked_inside));
     crate::log_u64("ktest: latency inconclusive=", u64::from(m.inconclusive));
+    crate::log_u64(
+        "ktest: latency conclusive_calls=",
+        u64::from(m.conclusive_calls),
+    );
     if m.max_wait_us > crate::scaled_bound(LATENCY_BOUND_US)
     {
         return Err("latency: a probe waited past LATENCY_BOUND_US for the call");
+    }
+    if !m.acked_inside && m.conclusive_calls == 0
+    {
+        return Err(NO_CONCLUSIVE_CALL);
     }
     if !m.acked_inside
     {
@@ -857,6 +874,14 @@ pub fn check_measured(call: &'static str, m: &Measured) -> TestResult
     }
     Ok(())
 }
+
+/// The failure of [`check_measured`] when no call was conclusive: the host
+/// held the probe's CPU off in every call, or the kernel masked interrupts for
+/// every whole call. A case so failed fails as one whose calls were
+/// conclusive does, so neither cause passes it; the message tells the reader
+/// that its calls gave no conclusive evidence of the kernel.
+const NO_CONCLUSIVE_CALL: &str = "latency: no probe was acknowledged while the call ran, and no call was conclusive \
+     (the probe's CPU held off in every call, or interrupts masked for every whole call)";
 
 /// Whether the guest has the two CPUs the rig pins to; logs the skip, which
 /// a one-CPU configuration alone takes.
@@ -889,18 +914,15 @@ pub fn attempt_until_acked(
         log_attempt(&m);
         max_wait_us = max_wait_us.max(m.max_wait_us);
         let (acked, inconclusive) = (m.acked_inside, m.inconclusive);
-        last = Some(Measured { max_wait_us, ..m });
-        if acked
+        conclusive = conclusive.saturating_add(m.conclusive_calls);
+        last = Some(Measured {
+            max_wait_us,
+            conclusive_calls: conclusive,
+            ..m
+        });
+        if acked || (!inconclusive && conclusive >= ATTEMPTS)
         {
             break;
-        }
-        if !inconclusive
-        {
-            conclusive = conclusive.saturating_add(1);
-            if conclusive == ATTEMPTS
-            {
-                break;
-            }
         }
     }
     last.ok_or("latency: ATTEMPT_LIMIT made no call")

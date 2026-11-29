@@ -300,7 +300,7 @@ pub mod iommu_errors;
 
 /// Wire-protocol version of [`blk_labels`]; bumped as the block comment above
 /// the label modules describes, which also lists its runtime check, if any.
-pub const BLK_LABELS_VERSION: u32 = 4;
+pub const BLK_LABELS_VERSION: u32 = 5;
 pub mod blk_labels;
 
 /// Wire-protocol version of [`serial_labels`]; bumped as the block comment above

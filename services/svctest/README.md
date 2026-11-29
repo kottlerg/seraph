@@ -211,7 +211,8 @@ services/svctest/
         │                      #   rolls back
         ├── blk_regions.rs     # virtio-blk's registered DMA regions on a scratch partition:
         │                      #   a round trip, the refusals, one region per cap, the bound,
-        │                      #   unregistration, a killed child's registration ended
+        │                      #   many grants' regions, unregistration, a killed child's
+        │                      #   registration ended
         ├── verified_read.rs   # procmgr's verified read of a data file: the body returned and
         │                      #   charged while held; another name, a flipped byte, no
         │                      #   signature, past the bound, and no length refused

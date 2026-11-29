@@ -7,10 +7,10 @@
 
 /// Authority bit in the block-service-endpoint badge's high u64
 /// bit. Set on caps minted for consumers that may invoke
-/// [`REGISTER_PARTITION`] and may issue whole-disk sector reads
-/// via [`BLK_READ_INTO_MEMORY`]. The bit is a verb — "may invoke
-/// these labels" — not an identity: multiple consumers may hold
-/// it, and the bit alone does not encode "is vfsd."
+/// [`REGISTER_PARTITION`] and may register regions over the whole disk
+/// ([`BLK_REGISTER_REGION`]) to read and write any of its blocks. The bit
+/// is a verb — "may invoke these labels" — not an identity: multiple
+/// consumers may hold it, and the bit alone does not encode "is vfsd."
 ///
 /// Disjoint from the badges the driver mints itself: partition-identity
 /// badges, from a monotonic counter in the low 62 bits, and region badges
@@ -29,34 +29,10 @@ pub const MOUNT_AUTHORITY: u64 = 1u64 << 63;
 /// `services/drivers/virtio/blk/README.md` § Label 2:
 /// `REGISTER_PARTITION`.
 pub const REGISTER_PARTITION: u64 = 2;
-/// Read one or more contiguous blocks into a caller-supplied Memory cap,
-/// which the reply moves back. LBAs and counts are in the device's
-/// logical blocks ([`BLK_GET_GEOMETRY`]). Specified, with its caps and
-/// replies, in `services/drivers/virtio/blk/README.md` § Label 3:
-/// `BLK_READ_INTO_MEMORY`.
-pub const BLK_READ_INTO_MEMORY: u64 = 3;
-/// Write one or more contiguous blocks from a caller-supplied Memory cap.
-///
-/// Mirror of [`BLK_READ_INTO_MEMORY`] for the write direction. The
-/// caller fills the source page, then issues the request; the
-/// driver reads `count * block_size` bytes starting at offset 0 and
-/// writes them to disk.
-///
-/// Request: `data[0]` = starting LBA, `data[1]` = block count
-/// (`>= 1`; defaults to `1` if `data[1]` is absent), both in the
-/// device's logical blocks. Caps: `caps[0]` = source Memory cap (`MAP`
-/// rights; the driver reads `count * block_size` bytes starting at
-/// offset 0 of the page, packed contiguously). The page must be at
-/// least `count * block_size` bytes; the driver rejects with
-/// `INVALID_MEMORY_CAP` otherwise. `caps[1]` is reserved for a future
-/// per-request release handle and is null today. `caps[2]` is a
-/// reserved IPC-shape slot, null today: the driver maps the source cap
-/// for its device itself, for the request's duration
-/// ([`crate::devmgr_dma_labels::DMA_MAP`]).
-/// Reply: empty body, label is the success or error code; the source
-/// Memory cap is moved back to the caller in `caps[0]` of the reply (same
-/// discipline as the read path).
-pub const BLK_WRITE_FROM_MEMORY: u64 = 4;
+// Labels 3 and 4 name no request: every transfer moves through a registered
+// region (`BLK_READ_REGION`, `BLK_WRITE_REGION`), with no Memory cap on the
+// request, and the driver answers either number `blk_errors::UNKNOWN_OPCODE`,
+// as any label it does not serve. The numbers stay unassigned.
 /// Report the device's logical block size and the caller's addressable
 /// length in blocks: the whole device for a [`MOUNT_AUTHORITY`] badge,
 /// the registered partition for a partition badge.

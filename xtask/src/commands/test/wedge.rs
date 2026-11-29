@@ -91,7 +91,8 @@ const SSE_LINE: &str = "SSE FRAME: cpu=";
 
 /// The boot CPU's hardlockup lines (`sched::hardlockup::log_arming`):
 /// `hardlockup: armed period=N cycles` or `hardlockup: not armed reason=R`,
-/// and an AP's `hardlockup: cpuK not armed reason=R`.
+/// and an AP's `hardlockup: cpuK not armed reason=R`, which an AP prints only
+/// on a boot whose boot CPU armed.
 const ARMED_LINE: &str = "hardlockup: armed period=";
 const NOT_ARMED: &str = " not armed reason=";
 const HARDLOCKUP_TOPIC: &str = "hardlockup: ";
@@ -365,7 +366,7 @@ fn boot_once(
     {
         Outcome::Reported => step(&format!("wedge test: {victim:?} of {cpus} reported")),
         Outcome::Skipped(reason) => step(&format!(
-            "wedge test: {victim:?} of {cpus} skipped, the hardlockup detector did not arm              (reason={reason})"
+            "wedge test: {victim:?} of {cpus} skipped, the hardlockup detector did not arm (reason={reason})"
         )),
     }
     Ok(outcome)

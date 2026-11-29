@@ -303,7 +303,8 @@ impl DmaService
         });
         let served = Arc::clone(&shared);
         // At the boot drivers' level, above devmgr's own: virtio-blk, the
-        // root-disk path, blocks on this thread twice per transfer, so a
+        // root-disk path, blocks on this thread at each region's
+        // registration and unregistration (a mount's, a sweep's), so a
         // thread below it would let any runnable thread between the two
         // levels delay that path (`ipc::sched_policy`). One inversion stays,
         // bounded: the thread shares the table's lock with the control

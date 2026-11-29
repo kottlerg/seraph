@@ -198,24 +198,24 @@ devmgr's responsibilities are:
   The DMA capability is a SEND, badged with the device badge, on devmgr's DMA
   endpoint, which devmgr creates before its first spawn and serves on a thread
   of its own for the rest of the boot, placed at `BOOT_DRIVER_PRIORITY` (26,
-  above devmgr's 24) since virtio-blk blocks on it twice per transfer: `DMA_MAP`
-  records a mapping of the Memory cap a driver sends, which devmgr keeps while
-  the mapping stands and whose whole region it holds by a read-only mapping in
-  its hold space, and replies its device address, and `DMA_UNMAP` removes one
-  (`ipc::devmgr_dma_labels`). A mapping spans at most `MAX_MAPPING_BYTES`
-  (64 MiB), and a revoked cap or one whose region holds a kernel object is
-  refused `INVALID_REQUEST`. For a confined device the address is an IOVA
-  devmgr allocates in the device's own IOVA space, below the smaller of the
-  unit's translated width and the DMA address width the bound declaration
+  above devmgr's 24) since virtio-blk blocks on it to register a region and to
+  unregister one: `DMA_MAP` records a mapping of the Memory cap a driver sends,
+  which devmgr keeps while the mapping stands and whose whole region it holds by
+  a read-only mapping in its hold space, and replies its device address, and
+  `DMA_UNMAP` removes one (`ipc::devmgr_dma_labels`). A mapping spans at most
+  `MAX_MAPPING_BYTES` (2 MiB), and a revoked cap or one whose region holds a
+  kernel object is refused `INVALID_REQUEST`. For a confined device the address
+  is an IOVA devmgr allocates in the device's own IOVA space, below the smaller
+  of the unit's translated width and the DMA address width the bound declaration
   states (`devmgr_firmware::dma::iova_limit`), and the thread has the IOMMU
-  driver install the mapping (`MAP`, moving it a derivation of the cap) before it
-  replies, and remove it (`UNMAP`) before it deletes the cap; a refused or
-  failed IOMMU call replies `IOMMU_FAILED`. The thread serves it apart from the registry
-  and the control thread (below) because the control thread makes nested calls and settles
-  batches during which drivers map their buffers: procmgr's verified read of a driver binary goes
-  through virtio-blk, which maps the read's buffer, and every `VirtIO` driver maps its
-  rings before it reports ready. The two threads share the device and mapping
-  table (`devmgr_firmware::dma::DmaTable`) under one lock, taken only around
+  driver install the mapping (`MAP`, moving it a derivation of the cap) before
+  it replies, and remove it (`UNMAP`) before it deletes the cap; a refused or
+  failed IOMMU call replies `IOMMU_FAILED`. The thread serves it apart from the registry and
+  the control thread (below) because the control thread makes nested calls and settles
+  batches during which drivers map their buffers: procmgr's verified read of a driver binary
+  goes through virtio-blk, which may be mapping a region another client registers, and every
+  `VirtIO` driver maps its rings before it reports ready. The two threads share the device
+  and mapping table (`devmgr_firmware::dma::DmaTable`) under one lock, taken only around
   table operations and never across IPC: a mapping is pending in the table
   while its IOMMU call is in flight, so a withdrawal meanwhile neither races
   its commit nor deletes the cap the call carries. A device that cannot be given a DMA

@@ -10,12 +10,12 @@
 //! list devmgr delivers the driver it binds to the device, by the declaration
 //! below, and the `VirtioPciStartupInfo` startup message from devmgr.
 //! Initialises the `VirtIO` device via the modern PCI transport,
-//! sets up a split virtqueue, and serves block reads
-//! (`BLK_READ_INTO_MEMORY`), block writes (`BLK_WRITE_FROM_MEMORY`),
-//! partition registration (`REGISTER_PARTITION`), the device geometry
-//! (`BLK_GET_GEOMETRY`), and registered regions (`BLK_REGISTER_REGION`,
-//! `BLK_READ_REGION`, `BLK_WRITE_REGION`, `BLK_UNREGISTER_REGION`,
-//! `BLK_RETIRE_PARTITION`) over IPC.
+//! sets up a split virtqueue, and serves partition registration
+//! (`REGISTER_PARTITION`), the device geometry (`BLK_GET_GEOMETRY`), and
+//! registered regions (`BLK_REGISTER_REGION`, `BLK_READ_REGION`,
+//! `BLK_WRITE_REGION`, `BLK_UNREGISTER_REGION`, `BLK_RETIRE_PARTITION`)
+//! over IPC: every block transfer moves through a region the client
+//! registered, which the driver maps for the device once.
 //! A sweeper thread unregisters the region of a client that holds no
 //! liveness cap any more ([`start_sweeper`]).
 
@@ -27,8 +27,8 @@ use std::os::seraph::{StartupInfo, reserve_pages, startup_info};
 use std::time::Instant;
 use syscall_abi::PAGE_SIZE;
 use virtio_blk::{
-    Caller, Geometry, Grants, IoOutcome, Post, Region, RegionAccess, RegionId, RegionRefusal,
-    RequestTiming, Scope,
+    Caller, Geometry, Grants, IoOutcome, Placement, Post, Region, RegionAccess, RegionId,
+    RegionRefusal, RequestTiming, Scope, SweepQueues,
 };
 use virtio_core::bootstrap::{DeliveredDevice, DeviceInterrupt};
 use virtio_core::pci::{ConfigError, PciTransport};
@@ -598,18 +598,20 @@ pub struct BlkRuntime<'a>
     /// here (server-side) and not at the caller (which holds a
     /// MOUNT_AUTHORITY-badged cap).
     pub service_ep: u64,
-    /// The device's DMA capability, through which each request's data
-    /// segment is mapped for the device for the request's duration, and each
-    /// registered region for its registration.
+    /// The device's DMA capability, through which each registered region is
+    /// mapped for the device for its registration.
     dma_ep: u64,
     /// The partition grants and the registered regions, with the
     /// capabilities the driver keeps for each region. Only this thread
     /// touches it: the sweeper thread hands it each post as a request
     /// ([`start_sweeper`]).
     grants: Grants<RegionCaps>,
-    /// The event queue every region's liveness binding posts to, which the
-    /// sweeper thread waits on.
-    sweep_queue: u64,
+    /// The event queues the regions' liveness bindings post to, made as
+    /// registrations need them ([`SweepQueues`]).
+    sweep: SweepQueues,
+    /// The wait set over the sweep queues, which the sweeper thread waits on
+    /// ([`start_sweeper`]); each queue's member badge is its capability.
+    sweep_set: u64,
     /// Logical block size and capacity; every wire LBA and count is in
     /// these blocks.
     geometry: Geometry,
@@ -715,14 +717,6 @@ fn service_loop(service_ep: u64, ipc_buf: *mut u64, rt: &mut BlkRuntime) -> !
 
         match msg.label
         {
-            blk_labels::BLK_READ_INTO_MEMORY =>
-            {
-                handle_transfer(&msg, ipc_buf, rt, io::IoDirection::Read, &mut reply);
-            }
-            blk_labels::BLK_WRITE_FROM_MEMORY =>
-            {
-                handle_transfer(&msg, ipc_buf, rt, io::IoDirection::Write, &mut reply);
-            }
             blk_labels::REGISTER_PARTITION =>
             {
                 handle_register_partition(&msg, rt, &mut reply);
@@ -775,192 +769,15 @@ fn drop_caps(caps: &[u64])
     }
 }
 
-/// Handle a `BLK_READ_INTO_MEMORY` (`dir` = [`io::IoDirection::Read`]) or
-/// `BLK_WRITE_FROM_MEMORY` (`dir` = [`io::IoDirection::Write`]) request.
-///
-/// `caps[0]` is the data-segment Memory cap: the read target, which needs
-/// `MAP|WRITE` rights, or the write source, which needs `MAP`. The device
-/// DMAs `data[1]` consecutive logical blocks (default 1) starting at LBA
-/// `data[0]` into or out of the cap at offset 0, packed contiguously; the cap
-/// must be at least `count * block_size` bytes or the driver rejects with
-/// `INVALID_MEMORY_CAP`.
-///
-/// `caps[1]` and `caps[2]` are reserved IPC-shape slots and remain null;
-/// the driver does not inspect them, and deletes any cap a request carries
-/// past `caps[0]`. The driver maps the data segment for the device itself,
-/// for the request's duration (`virtio_core::dma`). Every reply moves the
-/// Memory cap back to the caller in `caps[0]`; leaving it in the driver's
-/// `CSpace` would leak it and keep the frame out of memmgr's pool, so a reply
-/// the caller cannot take (it died, or its `CSpace` is full) deletes it
-/// ([`Reply::set_or_delete_caps`]): every reply follows the transfer's
-/// completion or the device's acknowledged reset, so the device no longer
-/// reaches the frame. A
-/// request the device loses (see
-/// [`io::submit_and_wait`]) is answered only after [`quiesce_device`] has
-/// stopped the device, so the returned cap is free of device DMA
-/// ([`run_transfer`]).
-fn handle_transfer(
-    msg: &IpcMessage,
-    ipc_buf: *mut u64,
-    rt: &mut BlkRuntime,
-    dir: io::IoDirection,
-    out: &mut Reply,
-)
-{
-    let mem_cap = msg.caps().first().copied().unwrap_or(0);
-    drop_caps(msg.caps().get(1..).unwrap_or(&[]));
-
-    let reply_with = |code: u64, out: &mut Reply| {
-        let mut builder = IpcMessage::builder(code);
-        if mem_cap != 0
-        {
-            builder = builder.cap(mem_cap);
-        }
-        out.set_or_delete_caps(builder.build());
-    };
-
-    if rt.device_faulted
-    {
-        reply_with(ipc::blk_errors::DEVICE_FAULT, out);
-        return;
-    }
-    if mem_cap == 0
-    {
-        reply_with(ipc::blk_errors::INVALID_MEMORY_CAP, out);
-        return;
-    }
-
-    let lba = if msg.word_count() >= 1
-    {
-        msg.word(0)
-    }
-    else
-    {
-        0
-    };
-    let block_count = if msg.word_count() >= 2
-    {
-        msg.word(1)
-    }
-    else
-    {
-        1
-    };
-    // VirtIO descriptor length is u32; this also bounds total transfer well
-    // below any plausible per-cap ask.
-    let Some(data_len) = rt.geometry.transfer_len(block_count)
-    else
-    {
-        reply_with(ipc::blk_errors::INVALID_MEMORY_CAP, out);
-        return;
-    };
-    if let Err(code) = validate_memory_cap(mem_cap, dir, data_len)
-    {
-        reply_with(code, out);
-        return;
-    }
-    // The run's first LBA is below the capacity, so its sector fits.
-    let sector = resolve_run(msg.badge, lba, block_count, rt).and_then(|absolute| {
-        rt.geometry
-            .device_sector(absolute)
-            .ok_or(ipc::blk_errors::OUT_OF_BOUNDS)
-    });
-    let sector = match sector
-    {
-        Ok(s) => s,
-        Err(code) =>
-        {
-            reply_with(code, out);
-            return;
-        }
-    };
-
-    let transfer = Transfer {
-        dir,
-        sector,
-        block_count,
-        data_len,
-        badge: msg.badge,
-    };
-    let code = run_transfer(rt, &transfer, mem_cap, ipc_buf);
-    reply_with(code, out);
-}
-
-/// A checked transfer request: its direction, its first `VirtIO` sector, its
-/// length in logical blocks and in bytes, and the client's badge.
+/// A checked region transfer, for its slow-request line: its direction, its
+/// first `VirtIO` sector, its length in logical blocks, and the region cap's
+/// badge.
 struct Transfer
 {
     dir: io::IoDirection,
     sector: u64,
     block_count: u64,
-    data_len: u32,
     badge: u64,
-}
-
-/// Run `transfer` on the data segment `mem_cap`, and return the reply label.
-///
-/// The data segment is mapped for the device only for this request: from
-/// the map here to the unmap, which follows the completion or the quiesce of
-/// a lost request. A map that fails is answered `DEVICE_FAULT`. The clock is
-/// read at the map, the submission, the completion and the unmap, so a
-/// request that took [`virtio_blk::SLOW_REQUEST`] or longer is logged with
-/// its [`RequestTiming`] (README § Slow requests).
-fn run_transfer(rt: &mut BlkRuntime, transfer: &Transfer, mem_cap: u64, ipc_buf: *mut u64) -> u64
-{
-    let access = match transfer.dir
-    {
-        io::IoDirection::Read => virtio_core::dma::DEVICE_READS_WRITES,
-        io::IoDirection::Write => virtio_core::dma::DEVICE_READS,
-    };
-    let map_start = Instant::now();
-    // SAFETY: ipc_buf is the registered IPC buffer page.
-    let data_addr = match unsafe { virtio_core::dma::map(rt.dma_ep, mem_cap, access, ipc_buf) }
-    {
-        Ok(addr) => addr,
-        Err(e) =>
-        {
-            std::os::seraph::log!(
-                warn: "data segment not mapped for the device ({e:?}) after {} ms",
-                map_start.elapsed().as_millis()
-            );
-            return ipc::blk_errors::DEVICE_FAULT;
-        }
-    };
-    let submitted = Instant::now();
-    let (outcome, waits) = io::submit_and_wait(
-        rt.layout,
-        transfer.dir,
-        transfer.sector,
-        data_addr,
-        transfer.data_len,
-        rt.vq,
-        rt.transport,
-        rt.queue_notify_off,
-        rt.completion,
-    );
-    let ended = Instant::now();
-    let unmap_start = if outcome == IoOutcome::Lost
-    {
-        quiesce_device(rt);
-        Instant::now()
-    }
-    else
-    {
-        ended
-    };
-    // SAFETY: ipc_buf is the registered IPC buffer page.
-    if let Err(e) = unsafe { virtio_core::dma::unmap(rt.dma_ep, data_addr, ipc_buf) }
-    {
-        std::os::seraph::log!(warn: "data segment not unmapped for the device ({e:?})");
-    }
-    let timing = RequestTiming {
-        map: submitted.duration_since(map_start),
-        device: ended.duration_since(submitted),
-        unmap: unmap_start.elapsed(),
-        waits,
-    };
-    log_if_slow(transfer, &timing);
-    outcome.reply_label()
 }
 
 /// Log `transfer` when its `timing` reached [`virtio_blk::SLOW_REQUEST`]
@@ -977,27 +794,6 @@ fn log_if_slow(transfer: &Transfer, timing: &RequestTiming)
             transfer.badge
         );
     }
-}
-
-/// Check the data-segment Memory cap of a transfer of `data_len` bytes;
-/// `Err` carries the `blk_errors` code to reply.
-///
-/// The cap must be a Memory cap of at least `data_len` bytes carrying
-/// `MAP|WRITE` for a read (the device writes into it) or `MAP` for a write
-/// (the device only reads it).
-fn validate_memory_cap(mem_cap: u64, dir: io::IoDirection, data_len: u32) -> Result<(), u64>
-{
-    let required = match dir
-    {
-        io::IoDirection::Read => syscall::RIGHTS_MEM_MAP_RW,
-        io::IoDirection::Write => syscall::RIGHTS_MEM_MAP,
-    };
-    let size = memory_cap_size(mem_cap, required)?;
-    if size < u64::from(data_len)
-    {
-        return Err(ipc::blk_errors::INVALID_MEMORY_CAP);
-    }
-    Ok(())
 }
 
 /// The size in bytes of the Memory cap `mem_cap`, checked to carry the
@@ -1034,16 +830,18 @@ fn resolve_run(badge: u64, lba: u64, block_count: u64, rt: &BlkRuntime) -> Resul
     Ok(absolute)
 }
 
-/// Stop the device after it lost a request, so the request's data buffer is
-/// free of device DMA before its Memory cap goes back to the caller.
+/// Stop the device after it lost a request, so the device reaches no
+/// region's frames through the lost chain, before the request is answered.
 ///
 /// A reset the device acknowledges ends its access to the virtqueue and the
 /// buffers it describes (`VirtIO` 1.2 §2.4.1). The driver then fails stop:
 /// `device_faulted` answers every later transfer with `DEVICE_FAULT`, so a
 /// client gets an error rather than a call nobody receives. A device that
-/// does not acknowledge the reset may still DMA into the buffer, so the
-/// driver exits without replying, and the cap dies with its `CSpace` instead
-/// of returning to a caller who could reuse the memory.
+/// does not acknowledge the reset may still DMA into the region, so the
+/// driver exits without replying rather than tell the client the transfer
+/// ended while the device may still write; the region's frames stay out of
+/// memmgr's pool until devmgr's withdrawal of the driver lets them go
+/// (docs/device-management.md § DMA-Safe Teardown).
 fn quiesce_device(rt: &mut BlkRuntime)
 {
     if !reset_device(rt.transport)
@@ -1256,10 +1054,14 @@ fn handle_register_region(msg: &IpcMessage, ipc_buf: *mut u64, rt: &mut BlkRunti
 ///
 /// The caller is a partition or whole-disk badge, and the access `data[1]`
 /// names needs `MAP`, and `MAP|WRITE` when the device writes. The region
-/// takes a slot of the [`RegionTable`], is mapped for the device once
-/// (`DMA_MAP`), and gets its capabilities ([`region_caps`]); each step that
-/// fails undoes the ones before it. The driver keeps `mem_cap` while the
-/// region stands.
+/// takes an identifier and the room for its entry in the [`RegionTable`]
+/// and a place in a sweep queue ([`sweep_queue`]), so it is paid for before
+/// it is mapped for the device once (`DMA_MAP`); it then gets its
+/// capabilities ([`region_caps`]). Each step that fails undoes the ones
+/// before it, and every refusal for want of room is `REGION_LIMIT`. The
+/// driver keeps `mem_cap` while the region stands.
+///
+/// [`RegionTable`]: virtio_blk::RegionTable
 fn register_region(
     msg: &IpcMessage,
     mem_cap: u64,
@@ -1303,6 +1105,7 @@ fn register_region(
             RegionRefusal::NoScope => ipc::blk_errors::OUT_OF_BOUNDS,
             RegionRefusal::Limit => ipc::blk_errors::REGION_LIMIT,
         })?;
+    let queue = sweep_queue(rt).ok_or(ipc::blk_errors::REGION_LIMIT)?;
     let dma_access = if access.device_writes()
     {
         virtio_core::dma::DEVICE_READS_WRITES
@@ -1335,17 +1138,20 @@ fn register_region(
         len,
         access,
     };
-    let Some((kept, region_cap, liveness_cap)) = region_caps(rt, id, mem_cap)
+    let Some((kept, region_cap, liveness_cap)) = region_caps(rt, id, mem_cap, queue)
     else
     {
         unmap_region(rt.dma_ep, &region, ipc_buf);
         return Err(ipc::blk_errors::REGION_LIMIT);
     };
+    // The binding is made: it awaits its post on `queue`, which `place`
+    // found with room.
+    let _ = rt.sweep.bound(queue);
     if let Err(kept) = rt.grants.insert_region(id, region, kept)
     {
-        // `admit` found the slot free and nothing has changed the table
-        // since; refused all the same, the binding's post finds the slot at
-        // another generation and is dropped.
+        // `admit` took the identifier and the entry's room, and nothing has
+        // changed the table since; refused all the same, the binding's post
+        // names no live region and is dropped.
         // The caller deletes `mem_cap` with the refusal.
         drop_caps(&[region_cap, liveness_cap]);
         release_region(
@@ -1362,12 +1168,18 @@ fn register_region(
 /// Make the capabilities of the region `id` names: the region root, a SEND
 /// on the service endpoint badged [`RegionId::badge`], and the client's copy
 /// of it; and the liveness Notification's parent and its rights-less child,
-/// the parent bound to the sweeper's queue with the region's correlator
+/// the parent bound to the sweep queue `queue` with the region's correlator
 /// (`SYS_CAP_BIND_SOLE_REFERENCE`) last, so a region whose capabilities exist
 /// is always bound. Returns what the driver keeps, with `memory` among it,
-/// and the client's two caps; `None`, with every cap made here deleted, when
-/// a derivation, the Notification's funding, or the binding fails.
-fn region_caps(rt: &BlkRuntime, id: RegionId, memory: u64) -> Option<(RegionCaps, u64, u64)>
+/// and the client's two caps; `None`, with every cap made here deleted and
+/// no binding made, when a derivation, the Notification's funding, or the
+/// binding fails.
+fn region_caps(
+    rt: &BlkRuntime,
+    id: RegionId,
+    memory: u64,
+    queue: u64,
+) -> Option<(RegionCaps, u64, u64)>
 {
     let root =
         syscall::cap_derive_badge(rt.service_ep, syscall::RIGHTS_EP_SEND, id.badge()).ok()?;
@@ -1391,7 +1203,7 @@ fn region_caps(rt: &BlkRuntime, id: RegionId, memory: u64) -> Option<(RegionCaps
     // is its only use.
     let child = syscall::cap_derive(liveness, 0).ok();
     let bound = child.is_some()
-        && syscall::cap_bind_sole_reference(liveness, rt.sweep_queue, id.correlator()).is_ok();
+        && syscall::cap_bind_sole_reference(liveness, queue, id.correlator()).is_ok();
     let Some(child) = child.filter(|_| bound)
     else
     {
@@ -1460,9 +1272,9 @@ fn handle_region_transfer(
 /// the partition and within the region ([`Region::span`]), and a read needs a
 /// region the device writes. The chain is programmed at the region's device
 /// address plus the offset, with no call to devmgr. A request the device
-/// loses quiesces it as for any transfer ([`quiesce_device`]); the region
-/// stays registered. A slow request's line reports its device time, its map
-/// and unmap being 0.
+/// loses quiesces it ([`quiesce_device`]); the region stays registered. A
+/// request slower than [`virtio_blk::SLOW_REQUEST`] is logged with its
+/// device time (README § Slow requests).
 ///
 /// A region whose kept Memory cap no longer answers `cap_info` is
 /// unregistered ([`release_region`]) and the request answered
@@ -1534,7 +1346,6 @@ fn region_transfer(
         dir,
         sector,
         block_count,
-        data_len,
         badge: msg.badge,
     };
     let submitted = Instant::now();
@@ -1555,9 +1366,7 @@ fn region_transfer(
         quiesce_device(rt);
     }
     let timing = RequestTiming {
-        map: core::time::Duration::ZERO,
         device: ended.duration_since(submitted),
-        unmap: core::time::Duration::ZERO,
         waits,
     };
     log_if_slow(&transfer, &timing);
@@ -1565,8 +1374,8 @@ fn region_transfer(
 }
 
 /// Handle a `BLK_UNREGISTER_REGION` request on a region cap (README § Label
-/// 9: `BLK_UNREGISTER_REGION`): take the region from the table, its slot
-/// retiring until its binding's post, and release it ([`release_region`])
+/// 9: `BLK_UNREGISTER_REGION`): take the region from the table and release
+/// it ([`release_region`])
 /// before the reply, so the device reaches none of its frames once the client
 /// has the reply. Served after a lost request too, since the reset device
 /// reaches nothing. A badge naming no live region is answered `OUT_OF_BOUNDS`.
@@ -1642,15 +1451,17 @@ fn handle_retire_partition(
     out.set_status(code);
 }
 
-/// Handle the sweeper's [`virtio_blk::SWEEP`] request: apply the
-/// sole-reference post whose correlator `data[0]` carries
+/// Handle the sweeper's [`virtio_blk::SWEEP`] request: `data[1]` names
+/// the sweep queue the post came from, whose binding awaits no longer
+/// ([`SweepQueues::posted`]), and `data[0]` carries the post's correlator
 /// ([`Grants::post`]). A live region's post means its client holds no
 /// liveness cap any more, its process gone or its cap deleted, so the region
-/// is released ([`release_region`]); a retiring slot is freed; a stale post
-/// is dropped.
+/// is released ([`release_region`]); a post that names no live region (one
+/// whose unregistration or retire made the post) is dropped.
 fn handle_sweep(msg: &IpcMessage, ipc_buf: *mut u64, rt: &mut BlkRuntime, out: &mut Reply)
 {
     drop_caps(msg.caps());
+    let _ = rt.sweep.posted(msg.word(1));
     if let Post::Ended(region, kept) = rt.grants.post(msg.word(0))
     {
         release_region(rt.dma_ep, &region, &kept, ipc_buf);
@@ -1658,31 +1469,64 @@ fn handle_sweep(msg: &IpcMessage, ipc_buf: *mut u64, rt: &mut BlkRuntime, out: &
     out.set_status(ipc::blk_errors::SUCCESS);
 }
 
-/// Create the event queue every region's liveness binding posts to, and start
-/// the sweeper thread, which waits on it and hands each post to the service
-/// loop as a [`virtio_blk::SWEEP`] request on a SEND of its own, badged
-/// [`virtio_blk::SWEEPER_BADGE`], so every change to the region table is made
-/// on the service loop's thread and no lock is held across a device wait or a
-/// call to devmgr. The queue holds [`virtio_blk::MAX_REGIONS`] entries and
-/// observer nodes: each slot has at most one binding awaiting its post
-/// ([`virtio_blk::RegionTable`]), so neither runs out. Returns the queue; exits when the
-/// queue, the SEND or the thread cannot be made, since a region would then
+/// A sweep queue with room for one more region's liveness binding: one
+/// already made, or one made now at the capacity [`SweepQueues::place`]
+/// asks for, from the driver's own memory, and added to the sweeper's wait
+/// set with its capability as its badge. `None`, with nothing made, when the
+/// driver holds [`virtio_blk::MAX_SWEEP_QUEUES`] full queues, or the queue
+/// cannot be funded, added or recorded; the registration is then refused
+/// `REGION_LIMIT`.
+fn sweep_queue(rt: &mut BlkRuntime) -> Option<u64>
+{
+    let capacity = match rt.sweep.place()
+    {
+        Placement::Queue(queue) => return Some(queue),
+        Placement::Grow(capacity) => capacity,
+        Placement::Full => return None,
+    };
+    let entries = u64::from(capacity);
+    let queue = std::os::seraph::object_slab_retype(
+        std::os::seraph::event_queue_retype_bytes(entries, entries),
+        |slab| syscall::event_queue_create_observed(slab, capacity, capacity).ok(),
+    )?;
+    // The sweeper finds a queue only through the wait set, and receives on it
+    // only once the set returns its badge, so the queue is recorded before it
+    // is added.
+    if !rt.sweep.add(queue, capacity)
+    {
+        let _ = syscall::cap_delete(queue);
+        return None;
+    }
+    if syscall::wait_set_add(rt.sweep_set, queue, queue).is_err()
+    {
+        let _ = rt.sweep.forget(queue);
+        let _ = syscall::cap_delete(queue);
+        return None;
+    }
+    Some(queue)
+}
+
+/// Create the wait set over the sweep queues every region's liveness binding
+/// posts to ([`sweep_queue`] makes the queues as registrations need them),
+/// and start the sweeper thread, which waits on it and hands each post to the
+/// service loop as a [`virtio_blk::SWEEP`] request on a SEND of its own,
+/// badged [`virtio_blk::SWEEPER_BADGE`], so every change to the region table
+/// is made on the service loop's thread and no lock is held across a device
+/// wait or a call to devmgr. The set holds
+/// [`virtio_blk::MAX_SWEEP_QUEUES`] members. Returns the set; exits when
+/// the set, the SEND or the thread cannot be made, since a region would then
 /// outlive its client.
 fn start_sweeper(service_ep: u64) -> u64
 {
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "MAX_REGIONS is 32, which every `u32` holds"
-    )]
-    const SLOTS: u32 = virtio_blk::MAX_REGIONS as u32;
-    let queue = std::os::seraph::object_slab_retype(
-        std::os::seraph::event_queue_retype_bytes(u64::from(SLOTS), u64::from(SLOTS)),
-        |slab| syscall::event_queue_create_observed(slab, SLOTS, SLOTS).ok(),
+    let members = virtio_blk::MAX_SWEEP_QUEUES;
+    let set = std::os::seraph::object_slab_retype(
+        std::os::seraph::wait_set_retype_bytes(u64::from(members)),
+        |slab| syscall::wait_set_create(slab, members).ok(),
     );
-    let Some(queue) = queue
+    let Some(set) = set
     else
     {
-        std::os::seraph::log!(error: "failed to create the region sweep queue");
+        std::os::seraph::log!(error: "failed to create the region sweep wait set");
         syscall::thread_exit();
     };
     let Ok(sweep_ep) = syscall::cap_derive_badge(
@@ -1697,31 +1541,46 @@ fn start_sweeper(service_ep: u64) -> u64
     };
     let started = std::thread::Builder::new()
         .name("blk-sweep".into())
-        .spawn(move || sweep(queue, sweep_ep));
+        .spawn(move || sweep(set, sweep_ep));
     if started.is_err()
     {
         std::os::seraph::log!(error: "failed to start the region sweeper thread");
         syscall::thread_exit();
     }
-    queue
+    set
 }
 
-/// The sweeper thread ([`start_sweeper`]): receive each post and forward its
-/// correlator to the service loop, which replies once it has applied it. An
-/// interrupted wait is retried. Any other failure of the wait ends the thread
-/// with an error line: the regions registered then stay until their clients
+/// The sweeper thread ([`start_sweeper`]): wait for a sweep queue to hold a
+/// post, receive what it holds without blocking, and forward each post's
+/// correlator and the queue to the service loop, which replies once it has
+/// applied it. A queue that holds more is returned by the wait set again. An
+/// interrupted wait is retried. Any other failure ends the thread with an
+/// error line: the regions registered then stay until their clients
 /// unregister them.
-fn sweep(queue: u64, sweep_ep: u64)
+fn sweep(set: u64, sweep_ep: u64)
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
+    let interrupted = syscall_abi::SyscallError::Interrupted as i64;
+    let would_block = syscall_abi::SyscallError::WouldBlock as i64;
     loop
     {
-        match syscall::event_recv_entry(queue, 0)
+        let queue = match syscall::wait_set_wait(set)
+        {
+            Ok(queue) => queue,
+            Err(e) if e == interrupted => continue,
+            Err(e) =>
+            {
+                std::os::seraph::log!(error: "region sweep wait failed: code={e:#x}");
+                return;
+            }
+        };
+        match syscall::event_recv_entry(queue, syscall_abi::WAIT_TRY_ONCE)
         {
             Ok(entry) =>
             {
                 let request = IpcMessage::builder(virtio_blk::SWEEP)
                     .word(0, entry.tag)
+                    .word(1, queue)
                     .build();
                 // SAFETY: ipc_buf is this thread's IPC buffer page, which the
                 // runtime's thread start registered.
@@ -1730,11 +1589,12 @@ fn sweep(queue: u64, sweep_ep: u64)
                     std::os::seraph::log!(warn: "region post {:#x} not delivered: code={e:#x}", entry.tag);
                 }
             }
-            Err(e) if e == syscall_abi::SyscallError::Interrupted as i64 =>
+            // The readiness lapsed between the wait and the receive.
+            Err(e) if e == would_block || e == interrupted =>
             {}
             Err(e) =>
             {
-                std::os::seraph::log!(error: "region sweep queue wait failed: code={e:#x}");
+                std::os::seraph::log!(error: "region sweep queue receive failed: code={e:#x}");
                 return;
             }
         }
@@ -1895,10 +1755,9 @@ fn main() -> !
     let completion = start_interrupts(interrupt, window_va, &layout);
 
     // Set up I/O buffer (driver-owned page hosting request header at offset
-    // 0 and status byte at offset 1024). Data segments live in caller-supplied
-    // Memory caps per the BLK_READ_INTO_MEMORY contract, so no driver-side
-    // smoke-read is possible without allocating a throwaway memory cap; the fs
-    // driver's first BPB read serves as the real first-use sanity check.
+    // 0 and status byte at offset 1024). Data segments live in the regions
+    // clients register, so the driver makes no smoke-read of its own; the
+    // first client read (vfsd's GPT header) serves as the first-use check.
     let layout = setup_io_buffer(&caps, ipc_buf);
 
     // Enter service loop.
@@ -1911,7 +1770,7 @@ fn main() -> !
         }
     }
 
-    let sweep_queue = start_sweeper(caps.service_ep);
+    let sweep_set = start_sweeper(caps.service_ep);
     let mut rt = BlkRuntime {
         layout: &layout,
         vq: &mut vq,
@@ -1921,7 +1780,8 @@ fn main() -> !
         service_ep: caps.service_ep,
         dma_ep: caps.dma_ep,
         grants: Grants::new(),
-        sweep_queue,
+        sweep: SweepQueues::new(),
+        sweep_set,
         geometry,
         device_faulted: false,
     };

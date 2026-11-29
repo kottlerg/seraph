@@ -102,7 +102,7 @@ services/drivers/
 │   ├── blk/                        # VirtIO block device driver (binary + lib)
 │   │   ├── Cargo.toml
 │   │   ├── README.md               # Block-driver IPC interface
-│   │   │                           #   (BLK_READ_INTO_MEMORY, REGISTER_PARTITION)
+│   │   │                           #   (REGISTER_PARTITION, registered regions)
 │   │   └── src/
 │   │       ├── lib.rs              # Request-length and reply-label logic (host-tested)
 │   │       ├── main.rs

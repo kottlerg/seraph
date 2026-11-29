@@ -122,10 +122,10 @@ pub fn fs_block_faults_phase(_: &Caps)
 }
 
 /// A device that refuses fatfs's region registrations at its region bound
-/// (`REGION_LIMIT`), as virtio-blk does once a disk's mounts hold every
-/// region slot, fails the mount with `LIMIT`, the bound named, not with
-/// `IO_ERROR` (services/fs/docs/fs-driver-protocol.md § Label 10:
-/// `FS_MOUNT`).
+/// (`REGION_LIMIT`), as virtio-blk does once a partition holds
+/// `MAX_REGIONS_PER_PARTITION` regions, fails the mount with `LIMIT`, the
+/// bound named, not with `IO_ERROR`
+/// (services/fs/docs/fs-driver-protocol.md § Label 10: `FS_MOUNT`).
 fn region_limit_fails_mount()
 {
     let disk = RamDisk::formatted();

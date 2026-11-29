@@ -3311,7 +3311,7 @@ mod tests
         use ipc::devmgr_dma_labels::{ACCESS_DEVICE_READ, ACCESS_DEVICE_WRITE};
         let (space, slot, mut records, mut held, mut free) = removal_fixture();
         let badge = 7;
-        let mut table = DmaTable::new();
+        let mut table = DmaTable::new(1 << 47);
         let confinement = Confinement::Domain {
             handle: 3,
             limit: u64::MAX,

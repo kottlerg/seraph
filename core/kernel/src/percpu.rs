@@ -385,8 +385,10 @@ pub struct PerCpuData
     /// top), or 0 before one is set. The riscv64 S-mode trap entry compares
     /// the trap frame it is about to push against it and reports an overflow
     /// instead of pushing into the guard; `context::switch` writes the
-    /// incoming thread's floor at its stack-pointer swap, and the boot sets
-    /// the handoff stack's ([`set_kernel_stack_floor`]). x86-64 reads none: a
+    /// incoming thread's floor at its stack-pointer swap, the boot sets the
+    /// handoff stack's ([`set_kernel_stack_floor`]), and the riscv64 SSE entry
+    /// sets its own stack's for the handler's run and restores the interrupted
+    /// context's after (`arch::riscv64::sse`). x86-64 reads none: a
     /// fault on its guard escalates to a double fault on IST1.
     pub kernel_stack_floor: u64,
     /// The guard epoch at this CPU's last whole-TLB flush for the

@@ -54,7 +54,7 @@ core/kernel/src/arch/
     ├── syscall.rs  ├── cpu.rs      ├── console.rs    ├── trap_frame.rs
     ├── gdt.rs      ├── idt.rs      ├── sbi.rs        ├── fpu.rs
     ├── platform.rs ├── ap_trampoline.rs ├── entropy.rs ├── speculation.rs
-    ├── shadow_stack.rs ├── pmu.rs
+    ├── shadow_stack.rs ├── pmu.rs     ├── sse.rs        # SBI SSE: hardlockup delivery
     └── encoding.rs # SBI mask, F/D/V, page/tick math, PTE permissions; no arch-module deps
 ```
 
@@ -1085,6 +1085,14 @@ pub unsafe fn configure(
 /// `CR4.PCE`, every counter `RDPMC` names; riscv64 the configured counters' bits in `scounteren`),
 /// for the thread about to run: `reader` is whether it holds the grant of `SYS_PMU_BIND`.
 pub unsafe fn apply_grant(state: &ArchPmu, reader: bool);
+
+/// Arm the hardlockup detector (`sched::hardlockup`) on the calling CPU's kernel counter, whose
+/// overflow interrupts the CPU whatever its interrupt-enable state and calls
+/// `hardlockup::on_overflow`; returns the overflow period in counted cycles, or why the CPU did
+/// not arm (`NotArmed`, which the boot log names). riscv64 takes the overflow through the SBI SSE
+/// local PMU overflow event (`sse`); x86-64 reports `unsupported`. Called once per CPU at its
+/// bring-up, by `perfmon::init_this_cpu`, after `init`.
+pub unsafe fn arm_hardlockup(state: &ArchPmu) -> Result<u64, NotArmed>;
 
 impl ArchPmu
 {

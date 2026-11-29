@@ -530,6 +530,12 @@ describes the remapping units truly.
   confirmed; otherwise they stay quarantined for the boot
   ([device-management.md](device-management.md) § DMA-Safe Teardown; `withdraw_device` in
   `services/devmgr/src/bind.rs`).
+- devmgr holds the frames of every standing DMA mapping by a read-only mapping in an address space
+  of its own that no thread runs in, which a lender's revoke does not withdraw: memmgr keeps the
+  frames out of its pool, and the kernel refuses a retype over them, until the device can no longer
+  reach them, and `DMA_MAP` refuses a revoked capability and one whose region holds a kernel object
+  ([device-management.md](device-management.md) § DMA-Safe Teardown; `HoldSpace` in
+  `services/devmgr/src/dma.rs`).
 - devmgr carves each driver's MMIO, interrupt and DMA capabilities from its device's record
   ([driver-binding.md](driver-binding.md) § Declaration Bounds), and only devmgr writes a function's
   MSI-X table; with VT-d interrupt remapping on, a device's interrupt write is delivered only
@@ -564,6 +570,8 @@ describes the remapping units truly.
   verification); CI's `kani` jobs run them.
 - The booted `dma-confinement` and `hotplug` cases test the confinement policy and hot-add
   ([testing.md](testing.md) § Gating).
+- svctest's `blk_regions` phase tests the hold: a registered region's frames whose lender revoked
+  and released them stay deferred until the region ends, and no retype carves a registered region.
 
 **Gaps.**
 
@@ -579,12 +587,6 @@ describes the remapping units truly.
   not only during one request
   ([services/drivers/virtio/blk/README.md](../services/drivers/virtio/blk/README.md) § DMA
   Discipline).
-- A client that lent a DMA-capable driver a Memory capability can revoke every derivation of it,
-  devmgr's copy for a standing mapping included, and release the frames, which memmgr may then
-  hand out while the mapping stands: for one request on the per-transfer path, and for a
-  registered block region from the release until the region's next transfer or its
-  unregistration ([device-management.md](device-management.md) § DMA-Safe Teardown;
-  [#1731](https://github.com/kottlerg/seraph/issues/1731)).
 
 ---
 

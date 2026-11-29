@@ -365,8 +365,9 @@ address space. A region released while any of them remains is held on memmgr's
 deferred list, granted to no one, until all are gone; the release still
 succeeds and the region is no longer the caller's. A region the caller lent a
 DMA-capable driver for a transfer is such a region: the driver's capability,
-and devmgr's for the region's DMA mapping, keep it deferred until the transfer
-completed or the device is confirmed stopped
+and devmgr's capability and its read-only hold of the region for the DMA
+mapping, keep it deferred until the transfer completed or the device is
+confirmed stopped
 ([docs/device-management.md](../../../docs/device-management.md#dma-safe-teardown)
 § DMA-Safe Teardown). Every release first
 rechecks the deferred list, so a release naming no grant (`count` 0) only

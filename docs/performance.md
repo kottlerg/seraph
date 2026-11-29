@@ -64,6 +64,7 @@ counter reads' own cost, which the suite's `empty_window` row measures
 | `fault_round_trip placement=same leg=total` | `leg=delivery` (the trap and the fault's delivery to the handler) + `leg=handler` (the handler's map) + `leg=resume` (the reply that resumes the faulting thread), each leg holding its own counter reads |
 | `ubench.ipc_rt words=k` | `ktest.ipc_round_trip words=k` + what the userspace call path ([shared/ipc](../shared/ipc/README.md)) adds over ktest's syscall stubs |
 | `ubench.fault_scaling threads=k` | `threads=1` + what k concurrent faulters cost each other in memmgr and the kernel |
+| `ubench.cow_fault threads=k` | `threads=1` + what k concurrent copy-on-write breaks cost each other in memmgr and the kernel |
 | `ubench.pipeline work=w` | 64 items' transfer through the pipe's ring and its doorbells, and `w` iterations of work per item on each side; throughput is `window_ops=` over the sample |
 | `ktest.tlb_reach pages=N` | 256 dependent loads; under host mode the growth over `pages=16` is the translations the TLBs no longer hold |
 
@@ -132,7 +133,7 @@ The Issues that state a performance claim, and the lines each states it on:
 | #762 | A synchronous IPC recipient runs on the caller's CPU | `ktest.ipc_round_trip words=0 placement=same|apart|unpinned|fan_in`, with `server=reply_recv` | host, pinned threads reported apart |
 | #227 | The fault-IPC round trip | `ktest.fault_round_trip`, each `leg=`; `ubench.fault_fill path=fault` | icount and host |
 | #236 | An adaptive demand fault window | `ubench.fault_fill path=fault`'s `faults=` and `backed_pages=` against the pages touched | icount |
-| #266 | The SMP pager | `ubench.fault_rate procs=1|2|4|8`, one process per CPU, its `faults_per_s=` at 1 and 8 vCPUs; `ubench.fault_scaling threads=1|2|4|8`, each thread pinned and set up on its own CPU | host, past 4 vCPUs under the grant |
+| #266 | The SMP pager | `ubench.fault_rate procs=1|2|4|8`, one process per CPU, its `faults_per_s=` at 1 and 8 vCPUs; `ubench.fault_scaling threads=1|2|4|8`, each thread pinned and set up on its own CPU; `ubench.cow_fault threads=1|2|4|8`, the copy memmgr makes of a memory object's page on a copy-on-write break | host, past 4 vCPUs under the grant |
 | #44 | Transparent large pages | `ktest.tlb_reach pages=`, cycles per access | host |
 | #321, #1483 | Throughput of the ring and render paths | `ubench.shmem_ring`, `ubench.console_write` | icount and host |
 | #87 | The file write path's inline-versus-frame crossover | `fsbench.write`, `fsbench.read` per `path=` | host for `fsbench.write`, which icount reports only |

@@ -9,7 +9,9 @@
 pub const SUCCESS: u64 = 0;
 /// The request is malformed: no Memory cap, a cap that is not a Memory
 /// cap or lacks the rights the access needs, or an access word that is
-/// zero or sets a bit outside `devmgr_dma_labels::ACCESS_MASK`.
+/// zero or sets a bit outside `devmgr_dma_labels::ACCESS_MASK`; or devmgr
+/// cannot hold the cap's frames: the cap was revoked, or its region holds
+/// a kernel object (`docs/device-management.md` § DMA-Safe Teardown).
 pub const INVALID_REQUEST: u64 = 1;
 /// The badge names no device devmgr gives DMA: its driver was withdrawn,
 /// or the SEND was never one devmgr minted.
@@ -28,14 +30,18 @@ pub const ADDRESS_IN_USE: u64 = 6;
 /// devmgr could not make the frames reachable: an allocation failed, its
 /// own `CSpace` is short of its slot headroom and a top-up was refused, so
 /// it cannot keep the cap (services/devmgr/docs/responsibilities.md
-/// § `CSpace` headroom), or the device's IOVA space holds no free range of the
-/// cap's length.
+/// § `CSpace` headroom), the device's IOVA space or devmgr's hold space
+/// holds no free range of the cap's length, the cap spans more than
+/// `devmgr_firmware::dma::MAX_MAPPING_BYTES`, or the hold's page tables
+/// cannot be funded.
 pub const OUT_OF_RESOURCES: u64 = 7;
 /// The IOMMU driver that confines the device did not complete the
 /// request: it refused it, it timed out, or it is dead. A refused
-/// `DMA_MAP` installs nothing; a refused `DMA_UNMAP` leaves the mapping
-/// standing. Once the IOMMU driver is dead devmgr refuses every later
-/// `DMA_MAP` of every device it confined.
+/// `DMA_MAP` gives the driver no device address; a refused `DMA_UNMAP`
+/// leaves the mapping standing. Once the IOMMU driver is dead devmgr
+/// refuses every later `DMA_MAP` of every device it confined, and once it
+/// timed out on a device's `DMA_MAP` devmgr refuses that device's later
+/// `DMA_MAP`s until the IOMMU driver restarts.
 pub const IOMMU_FAILED: u64 = 8;
 /// Unknown opcode on the DMA endpoint.
 pub const UNKNOWN_OPCODE: u64 = 0xFF;

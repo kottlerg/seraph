@@ -24,12 +24,13 @@
 /// devmgr: a driver sends a derivation of its own cap and keeps the
 /// original. The cap must carry `MAP` rights, and `MAP|WRITE` when the
 /// device writes. The whole cap is made reachable. devmgr keeps the cap
-/// while the mapping stands and deletes it at the mapping's
-/// [`DMA_UNMAP`], at the device's withdrawal, or at once when it refuses
-/// the request. Reply: label `SUCCESS` with `data[0]` = the device
-/// address of the cap's first byte, the cap's frames lying contiguous
-/// from it; or an error code. A reply the caller cannot take undoes the
-/// mapping.
+/// while the mapping stands, holds its frames by a read-only mapping of
+/// the whole region in its hold space, and unmaps the hold and deletes
+/// the cap at the mapping's [`DMA_UNMAP`], at the device's withdrawal,
+/// or at once when it refuses the request. Reply: label `SUCCESS` with
+/// `data[0]` = the device address of the cap's first byte, the cap's
+/// frames lying contiguous from it; or an error code. A reply the caller
+/// cannot take undoes the mapping.
 pub const DMA_MAP: u64 = 1;
 /// Withdraw a mapping [`DMA_MAP`] made: the device can no longer reach
 /// its frames through it.

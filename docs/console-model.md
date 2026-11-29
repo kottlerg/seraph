@@ -47,7 +47,7 @@ direct console paths remain as fallbacks for the life of the system.
    A **serial-only class** of kernel output writes the UART but skips the
    framebuffer and is never a kernel log record: the spin-locking `kprintln_serial!` /
    `console::print_serial` and the lock-bypassing `console::panic_write_fmt` and
-   `kprintln_nmi!` / `console::nmi_write_fmt` for the panic and NMI paths. It
+   `kprintln_nmi!` / `console::nmi_write_fmt` for the panic, NMI and SBI SSE paths. It
    exists because `kprintln!` *mirrors* to the framebuffer, and although the
    kernel writes that framebuffer directly rather than as a driver client, the
    framebuffer memory is later handed to the userspace framebuffer driver — so

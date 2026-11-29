@@ -200,8 +200,11 @@ devmgr's responsibilities are:
   of its own for the rest of the boot, placed at `BOOT_DRIVER_PRIORITY` (26,
   above devmgr's 24) since virtio-blk blocks on it twice per transfer: `DMA_MAP`
   records a mapping of the Memory cap a driver sends, which devmgr keeps while
-  the mapping stands, and replies its device address, and `DMA_UNMAP` removes
-  one (`ipc::devmgr_dma_labels`). For a confined device the address is an IOVA
+  the mapping stands and whose whole region it holds by a read-only mapping in
+  its hold space, and replies its device address, and `DMA_UNMAP` removes one
+  (`ipc::devmgr_dma_labels`). A mapping spans at most `MAX_MAPPING_BYTES`
+  (64 MiB), and a revoked cap or one whose region holds a kernel object is
+  refused `INVALID_REQUEST`. For a confined device the address is an IOVA
   devmgr allocates in the device's own IOVA space, below the smaller of the
   unit's translated width and the DMA address width the bound declaration
   states (`devmgr_firmware::dma::iova_limit`), and the thread has the IOMMU
@@ -263,11 +266,12 @@ devmgr's responsibilities are:
      it, the driver's included, drops the device's mappings, and blocks a
      confined device in the IOMMU (`iommu_labels::BLOCK`, which withdraws every
      range of its domain), so the driver maps nothing more and a confined
-     device reaches nothing. It keeps the Memory caps it kept for the mappings,
-     each a reference that keeps its frame out of memmgr's pool, and deletes
-     them only after steps 1 to 4 have run, when the block is in place or
+     device reaches nothing. It keeps the Memory caps it kept for the mappings
+     and the read-only mappings that hold their frames in its hold space, which
+     keep the frames out of memmgr's pool, and unmaps the holds and deletes the
+     caps only after steps 1 to 4 have run, when the block is in place or
      steps 1, 2, and 4 all confirm; a device that meets neither leaves them
-     kept for the rest of the boot. A driver with no DMA capability skips
+     held for the rest of the boot. A driver with no DMA capability skips
      this step.
   1. devmgr clears the function's Bus Master Enable through the `Mmio` cap of
      the function's configuration page, which it carves at the bind and

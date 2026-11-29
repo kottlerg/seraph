@@ -16,7 +16,7 @@ concurrency claims any of them makes:
 | Doc | Owns |
 |---|---|
 | [scheduler.md](scheduler.md) | Scheduling algorithm: priority levels, the strict-priority (RT) and fair classes, FIFO-within-run-queue, time-slice policy, SMT topology preference, hard/soft affinity, idle-thread role, preemption decisions. |
-| [ipc-internals.md](ipc-internals.md) | IPC primitive object layouts, syscall paths (call/reply/recv/send/wait/post), message copy mechanism, recipient wake via `enqueue_and_wake` (no direct switch). |
+| [ipc-internals.md](ipc-internals.md) | IPC primitive object layouts, syscall paths (call/reply/recv/send/wait/post), message copy mechanism, recipient wake via `enqueue_and_wake` and the direct switch to a passed thread. |
 | [thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md) | Sleep-list storage and BSP-servicing model, `timed_out` cross-CPU protocol, lifecycle-syscall state-machine table, `dealloc_object(Thread)` cross-CPU drain protocol, the `BlockedOnReply` reply-slot claim protocol (every publisher and claimant of `reply_tcb`). |
 | **This document** | Lock hierarchy, cross-CPU TCB ownership, wake protocol invariants, BSP boot transient, IPI taxonomy, atomic ordering invariants, ThreadState transition table, process-death and parked-thread protocol. |
 
@@ -378,7 +378,10 @@ skipping levels, risks deadlock.
    (otherwise it links nothing and reports the commit superseded, or the thread `Exited`); it is
    used only where the caller owns the `→Ready` transition and has established the thread is not
    live on any CPU (`sys_thread_start` first-start/resume), since routing those through the gated
-   `enqueue_and_wake` would coalesce their `Ready` target and strand it.
+   `enqueue_and_wake` would coalesce their `Ready` target and strand it. The reserving sibling
+   `wake_passing` (§ Wake Protocol Invariants, "The direct switch") shares `enqueue_and_wake`'s
+   classification and makes the same writes under the same `sched_lock`, with the link left to
+   the waker's `schedule_passing`.
 
 10. **Pin before park: a syscall MUST drop every capability pin it holds before it parks.** A
     handler that resolves a handle holds a reference on the object it names for as long as it
@@ -1373,6 +1376,64 @@ requires not-live" gate; it is mutually exclusive with `schedule()`'s `Ready→R
 and `commit_blocked`'s `Running→Blocked` commit because all three contend for the same per-TCB
 `sched_lock`. See Lock Hierarchy rules 8 and 9.
 
+**The direct switch.** A pass made by a waker that blocks in the same syscall on the CPU k it
+runs on (`WakeHint::Sync`, `WakeLink::Front` on k: a call that binds a parked receiver, and a
+`SYS_IPC_REPLY_RECV` whose receive parks) is reserved for the waker's dispatch instead of linked
+(`sched::wake_passing`, then `sched::schedule_passing`, `core/kernel/src/sched/mod.rs`). The two
+paths, the link with `schedule()` and the direct switch, run the CPU's threads in the same order.
+
+- **The reservation.** `wake_passing` runs producer steps 1 and 2. When the CPU `locked_link_cpu`
+  reads under `sched_lock` is k and the level it reads there is fair (`links_front_here`: the
+  link would be in k's front segment), it makes step 4's writes, counts the wake's move
+  (`count_wake_move`; a wake on the waker's own CPU makes no remote or idle count), sets
+  `preferred_cpu` to k, and releases `sched_lock` with the `wake_in_flight` pin still held. It
+  takes no run-queue lock and links nothing, so no load count rises. Any other wake is
+  `enqueue_and_wake_at`'s. The caller makes the reservation before it drops its pin on the
+  source, so the binding is cleared under that pin as the link path clears it, and passes it to
+  `schedule_passing` before any return to user mode, with interrupts disabled throughout.
+- **The selection.** `schedule_passing` is `schedule()` with `Requeue::IfRunnable`. Under k's
+  run-queue lock, after the outgoing requeue and before each dequeue of the skip loop, it reads
+  `PerCpuScheduler::pass_runs_next`: no RT queue is non-empty and the fair queue's front segment is
+  empty. That is exactly when a pass linked at that point would be the thread dequeued next; the
+  host test of `run_queue` checks it against the link and the dequeue over every queue state of
+  up to three steps. When it holds, the selection takes the reserved thread with no link and no
+  dequeue, and leaves the load count, `non_empty` and the front segment's end as the link and the
+  dequeue would. When it fails, the selection is the link path's, and the reserved thread is linked
+  as a wake made then links it (`link_passed`) after the selection releases its locks and before
+  the selected thread's flip; on the `next == current` path, before the caller's interrupt state
+  is restored. A link made after the dequeue rather than before it gives the same order, the head
+  link of a deferred dispatch included (host-tested).
+- **The flip.** The dispatch flip of a reserved thread takes its `sched_lock` and dispatches it
+  when it is still `Ready` and `links_front_here` still holds; one whose registers a non-idle
+  outgoing thread may not wait for is handed back to the head of k's fair queue, as the deferred
+  dispatch hands back a dequeued thread. A thread that a priority or affinity write, a stop, a
+  hold or an exit has reached since the reservation is linked as a wake made then links it
+  (`link_passed_held`: the front segment on k, the tail of its level's queue on the CPU its
+  affinity names, or nowhere for a `Stopped` or `Exited` thread), and k then claims its idle
+  thread before that `sched_lock` is released, as the flip claims it for a dequeued thread it
+  refuses. The thread is never `Ready` on no queue once its `sched_lock` is released, and idle's
+  own `schedule()` finds what is queued at once. A re-selection is not made in idle's place: it
+  could select the outgoing thread, whose `next == current` path this `schedule()` has left.
+- **The window.** Between the reservation and the flip the thread is `Ready` and on no queue.
+  `sys_thread_set_priority` and `sys_thread_set_affinity` write their fields under its
+  `sched_lock`, and their relink (`relocate_ready_priority`, `migrate_ready_thread`) finds it on
+  no queue and leaves it to the reader under that lock that comes next, the flip or
+  `link_passed`. A stop and an address-space hold commit `Stopped` under `sched_lock` and every
+  CPU lock, which the flip and the link read. A dealloc waits on the pin. The pin is released
+  once the thread is current or linked, under its `sched_lock`; for an `Exited` thread, after
+  the unlock, as step 2's Exited arm releases it.
+- **The lock order.** The reservation takes the woken thread's `sched_lock` alone. The selection
+  holds the outgoing thread's `sched_lock` and k's run-queue lock and takes no other
+  `sched_lock` (rule 4), so it reads no field of the reserved thread but through the queue
+  predicate. The flip and the fallback link take the reserved thread's `sched_lock` with no lock
+  held, then one run-queue lock under it, the order of rule 1.
+- **Reschedules, return work and the turn.** A reschedule a wake posts on k is an RT thread
+  linked there, which the predicate reads under k's run-queue lock; one posted after the selection
+  preempts the reserved thread at its return to user mode, as it preempts a linked pass after its
+  dequeue. Return work runs at the dispatched thread's return to user mode on both paths, and
+  neither runs it before the switch. The reserved thread runs on the turn its caller lent, as a
+  front-segment pass does: neither the reservation nor the switch starts a turn.
+
 ### Target CPU selection (`select_target_cpu`)
 
 A plain wake resolves `enqueue_and_wake`'s `target_cpu` via `select_target_cpu(tcb)`; a call, a
@@ -1422,7 +1483,9 @@ tail, when the CPU it links on is still k (`WakeTarget::link_on`: a hard affinit
 `sched_lock` that sends it elsewhere links it at the tail there) and the level it reads under
 `sched_lock` is still fair. On a `Sync` wake the waker blocks in the same syscall, so k dispatches
 the thread next unless RT work is queued there; on a `WakerRuns` wake the server runs on, and k
-dispatches the thread when the server blocks, yields or expires. A `Sync` pass counts as a
+dispatches the thread when the server blocks, yields or expires; a `Sync` pass on the waker's
+CPU is reserved for the waker's dispatch and switched to directly when it would be dispatched
+next (§ Wake Protocol Invariants, "The direct switch"). A `Sync` pass counts as a
 synchronous wake placed on the waker's CPU (`SyncDecision::WakersCpu`). The pass ignores the
 save-window pin: a thread still saving on its previous CPU is linked on k, whose dispatch waits on
 the save as any dispatch does, rather than at the tail of its previous CPU behind that CPU's
@@ -2190,7 +2253,8 @@ storm when many CPUs observe the same stall, and the first dump is the uncontami
 dump is callable from any CPU in interrupt context. Every field it prints is read under the lock
 that owns it or is atomic, and every such lock is only try-locked, so a wedged holder cannot
 deadlock the dump (a contended lock prints as held and its fields are skipped), though every line it
-prints still takes the console lock (`kprintln_direct!`): each CPU's `current` under that CPU's
+prints still takes the console lock (`kprintln_direct!`) except in the hardlockup detector's dump (4
+below), which prints through `kprintln_nmi!`: each CPU's `current` under that CPU's
 `scheduler.lock` (which keeps the thread allocated, § Cross-CPU TCB Ownership step 8) and the
 thread's own `sched_lock`; the sleep-list entries' ids and deadlines under `SLEEP_LIST_LOCK` (a
 leaf, so nothing is taken under it; the threads' states are printed by the registry walk), copied
@@ -2204,7 +2268,7 @@ scan. The dump names threads by id and prints no kernel pointer through `kprintl
 [cross-boundary-disclosure.md § Kernel console
 diagnostics](cross-boundary-disclosure.md#kernel-console-diagnostics) requires.
 
-Three detectors feed the latch:
+Four detectors feed the latch:
 
 **1. All-idle softlockup (BSP, every tick).** Detects CPUs that do not dispatch work that is
 running or ready: every CPU stalled in kernel mode, the failure class userspace cannot observe,
@@ -2331,8 +2395,78 @@ ride the BSP's own cadence, which self-stretches under starvation.
 
 Attaching GDB to a live guest (xtask `--debug-listen`) freezes every vCPU
 while guest-visible time keeps advancing, so on resume the heartbeat checks
-read the stop window as staleness and fire once. A dump immediately after a
-debugger detach is that artifact, not a wedge.
+read the stop window as staleness and fire once, and so does the hardlockup
+detector of a CPU whose overflow lands in a masked stretch before its next
+tick. A dump immediately after a debugger detach is that artifact, not a wedge.
+
+**4. Hardlockup detector (every CPU, its own counter's overflow).** Detects a CPU wedged in kernel
+mode with interrupts masked when no other CPU is left to observe it: the all-CPU wedge, in which no
+heartbeat check runs anywhere. It needs no observer, so it also names each CPU of the wedge. Each
+CPU's kernel counter ([perfmon.md](perfmon.md) § The kernel counter) counts kernel-mode cycles and
+overflows after `hardlockup::PERIOD_SECONDS`, 2 s, of them, and its overflow interrupts the CPU
+whatever its interrupt-enable state: on riscv64 the SBI Supervisor Software Events (SSE) local PMU
+overflow event, which the firmware delivers to `arch::riscv64::sse`'s entry on a stack of the hart's
+own, a kernel stack above a guard page with its record in the per-CPU `SSE_HARTS` slab, whatever
+`sstatus.SIE` holds; on x86-64 nothing yet, and the
+CPU reports `unsupported`. The handler re-arms the counter on every overflow and calls
+`hardlockup::on_overflow`, which fires (`hardlockup::fires`, host-tested) when the interrupted
+context ran in kernel mode with interrupts masked and the CPU's own `tick_heartbeat` is older than
+twice `heartbeat_stall_ticks`, the heartbeat checks' grace (`hardlockup::stall_ticks`). A CPU with
+interrupts enabled takes its timer and stamps its heartbeat, so an idle or a busy healthy CPU never
+fires, whatever its counter counts, and a fire needs a masked stretch of at least twice the grace.
+The period sets only when the check runs: a wedge is reported within one period after its two
+graces run out.
+
+The second grace orders the detectors. A CPU wedged while another CPU still ticks is the heartbeat
+checks' to report, and they do within one sweep of their grace running out (at most
+ceil((n - 1) / 128) * 0.5 s, less than the grace at every CPU count); the hardlockup detector of
+the wedged CPU fires a grace after that, the same allowance for a starved observer as the grace
+itself gives, finds the latch claimed, and adds the CPU's own frame and its `hardlocked` line
+after their report. It is the first to report only a wedge no CPU observes: the all-CPU wedge, or
+an AP wedged together with the BSP, whose `ap_silence_check` is the only check that reads an AP's
+heartbeat.
+
+A CPU that fires prints its own frame (the interrupted pc and registers) and
+`watchdog: cpuN hardlocked (last=… now=…)`, once per CPU (`CpuDiag::hardlockup_reported`); the
+first detector of the boot to claim the latch then runs the dump. The handler can interrupt any
+kernel code with interrupts masked, a lock holder included, the console's and the kernel log's
+among them, so it takes no lock it waits for: every line goes through `kprintln_nmi!`, which
+writes past a held console lock, the dump switches its own lines to it (`DUMP_FROM_NMI`), and the
+CPUs of an all-CPU wedge, which overflow together, take turns to print (`hardlockup::PrintTurn`,
+a wait of at most 5 s each) so their lines do not interleave. It defers to an in-flight TLB
+shootdown, as the other detectors do.
+
+Each CPU arms at its bring-up (`perfmon::init_this_cpu`, `arch::current::pmu::arm_hardlockup`)
+and the boot log names the outcome: `hardlockup: armed period=N cycles` from the boot CPU, or
+`hardlockup: not armed reason=R` (an AP prints `hardlockup: cpuK not armed reason=R`, and only when
+it fails). The reasons of the platform are `no-sscofpmf` (no counter overflow interrupt),
+`no-sbi-pmu`, `no-sse`, `no-counter` and `unsupported`; any other names the step the firmware
+refused. The riscv64 period is measured once, on the first hart that arms, from `cycle` against
+`time` over 1 ms. Detection is opportunistic: SBI SSE and Sscofpmf are optional
+([platform-requirements.md](../../../docs/platform-requirements.md)), and a CPU that cannot arm
+leaves the all-CPU wedge to the next row of **Does NOT catch** below.
+
+Under QEMU's TCG without icount the riscv64 detector's checks do not come at its period, and it
+fires no earlier than on hardware. QEMU (the lines are 10.2's, the CI image's) counts the cycle
+event in host time-stamp-counter ticks (`target/riscv/csr.c:1239-1267`,
+`riscv_pmu_ctr_get_fixed_counters_val` reads `cpu_get_host_ticks()`) but schedules the overflow as
+if the counter ran at the 10 MHz timebase (`target/riscv/pmu.c:366-377`, `pmu_icount_ticks_to_ns`,
+which `riscv_pmu_setup_timer` at 532-563 uses), so by that reading a period measured at a few GHz
+overflows some 600 s after it is armed rather than 2 s; the wedge case's spin boots run under icount
+for that reason. A hart halted in `wfi` does not follow that reading: the wedge case's halt boots
+leave one, and in CI it takes its checks within about a period, so its detector reports it after
+the heartbeat check's report. That order rests on `hardlockup::stall_ticks` alone, never on when
+the overflow comes. Under icount (`cargo xtask run --icount`) the counter and its overflow agree,
+since both count instructions, and on hardware they are one: the mismatch is the emulator's. It
+moves only the time of the check, never its verdict, which reads the interrupted mode, the
+interrupt mask and the CPU's own heartbeat at the moment the check runs: a late check sees a wedge
+that is still there late, and a CPU that recovered, or never stalled, unmasked or with a fresh
+heartbeat, as it is. QEMU
+also counts each event on one counter alone, the first claimed for it (`target/riscv/pmu.c:379-418`,
+`riscv_pmu_update_event_map`), so a user configuration (`SYS_PMU_CONFIGURE`) releases the kernel
+counter before it claims its own and claims the kernel counter again after ([perfmon.md](perfmon.md)
+§ The kernel counter): under QEMU the detector is blind on a CPU while a configuration there counts
+cycles.
 
 Tripwires outside the latch: the two `wake_pending` clears in `schedule()`
 (the same-thread re-mark and the dispatch flip) print a single-shot line
@@ -2406,20 +2540,27 @@ APs per scan, run only on the 0.5 s cadence; one plain stamp store per park comm
 three Relaxed stores per syscall (the dispatcher's `syscall_nr` stamp on the
 running TCB at entry and exit, which
 feeds the lock-holder line, and its per-CPU `note_cpu_syscall` stamp at
-entry, which feeds the per-CPU dump line). Zero dump overhead when healthy.
+entry, which feeds the per-CPU dump line); on a CPU whose hardlockup detector
+is armed, one overflow handler, with its counter's re-arm, per 2 s of the
+CPU's kernel-mode cycles, and a release and claim of the kernel counter per
+`SYS_PMU_CONFIGURE`. Zero dump overhead when healthy.
 
 **Catches:** all-CPUs-idle with work queued (a lost reschedule: a thread
 linked on a run queue no CPU dispatches); every CPU stalled with a non-idle
 `current`; cross-CPU `context_saved` deadlock; a single thread
 wedged `Blocked` while the system stays busy (owed-wake rules); a BSP or AP
 wedged interrupts-off while at least one other CPU still ticks (heartbeat
-cross-checks).
+cross-checks); every CPU wedged interrupts-off at once, on CPUs whose hardlockup detector is armed
+(each CPU's own counter overflow).
 
-**Does NOT catch:** every CPU wedged interrupts-off simultaneously (no
-heartbeat check runs anywhere — the all-idle detector is also dead because
-its counter stops). Only a per-CPU detector that fires with no observer
-left closes that (an x86-64 performance-counter overflow NMI, or riscv64 SBI
-Supervisor Software Events); tracked as issue #1088. A `Blocked` thread whose waker
+**Does NOT catch:** every CPU wedged interrupts-off simultaneously on CPUs
+whose hardlockup detector is not armed: every x86-64 CPU, whose overflow NMI
+is not yet built (#1088), and a riscv64 hart without Sscofpmf or SBI SSE (no
+heartbeat check runs anywhere — the all-idle detector is also dead because its
+counter stops). A CPU wedged in a halt with interrupts masked, on hardware
+whose cycle counter stops while the CPU halts, counts no cycles, so its
+detector never overflows; only the heartbeat checks of a CPU that still ticks
+report it. A `Blocked` thread whose waker
 genuinely never claimed it (no deadline, no `wake_in_flight`, no
 `wake_pending`) is indistinguishable from a legitimate indefinite wait by
 TCB scalars alone and is also not flagged; when every thread is so blocked, the
@@ -2430,7 +2571,8 @@ under it above.
 participating CPU (initiator preempt-disabled in `wait_for_ack`; peers spinning
 in `pt_lock` or their own shootdown) until all remote CPUs ack. Under heavy
 oversubscription that round-trip can exceed the threshold while still making
-progress, so the all-idle detector and both heartbeat cross-checks skip firing
+progress, so the all-idle detector, both heartbeat cross-checks and the hardlockup detector skip
+firing
 while `tlb_shootdown::any_pending()` reports any per-CPU request slot with
 CPUs still to ack. The shootdown's own escalation ladder (§ IPI Watchdog
 Ladder: at 0.75 s an NMI backtrace on x86-64 or a single logged warning on

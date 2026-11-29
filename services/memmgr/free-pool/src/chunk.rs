@@ -679,6 +679,23 @@ impl ChunkEntry
         }
     }
 
+    /// The resident chunk read again, given `accessed` as [`Self::sweep`]
+    /// takes it, after a sweep this pass already aged it: an access to a page
+    /// the chunk holds resets its age, and otherwise it keeps the age that
+    /// sweep gave it. A chunk in another state is returned as it is.
+    #[must_use]
+    pub fn reread(self, accessed: u16) -> Self
+    {
+        if self.state == ChunkState::Resident && accessed & self.backed != 0
+        {
+            Self { age: 0, ..self }
+        }
+        else
+        {
+            self
+        }
+    }
+
     /// Whether the chunk can be evicted after `sweeps` sweeps without an
     /// access: resident, not pinned, and its age at least `sweeps`.
     #[must_use]

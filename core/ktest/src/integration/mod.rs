@@ -78,6 +78,7 @@ pub mod rt_wake_preempt;
 pub mod run_limit;
 pub mod shared_memory_two_aspaces;
 pub mod smt_siblings;
+pub mod stop_lent_turn_latency;
 pub mod stop_read_regs_remote;
 pub mod sync_ipc_placement;
 pub mod thread_ext_regs;
@@ -255,6 +256,10 @@ pub fn run_all(ctx: &TestContext)
         reply_recv_placement::run(ctx)
     );
     run_integration_test!("integration::rt_reply_pull", rt_reply_pull::run(ctx));
+    run_integration_test!(
+        "integration::stop_lent_turn_latency",
+        stop_lent_turn_latency::run(ctx)
+    );
     run_integration_test!(
         "integration::ipc_receiver_order",
         ipc_receiver_order::run(ctx)

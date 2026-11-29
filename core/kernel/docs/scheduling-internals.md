@@ -485,7 +485,7 @@ thread's deferred reclaim (`drain_deferred_reclaim` from
 `idle_thread_entry`), which runs with interrupts and preemption enabled and
 is sound only because the idle thread's time slice is permanently zero, so
 `timer_tick` returns before `schedule()` for it. Kernel-mode preemption
-exists only at a slice-expiry tick with preemption enabled (a wake
+exists only at a slice-expiry or marked-thread tick with preemption enabled (a wake
 preemption is decided only at a return to user mode;
 [scheduler.md § Kernel-Mode Preemption Points](scheduler.md#kernel-mode-preemption-points)),
 and every kernel

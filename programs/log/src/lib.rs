@@ -412,7 +412,7 @@ pub fn render(entry: &HistoryEntryView<'_>, slot: Option<&Slot>, out: &mut Vec<u
         us: entry.us,
         wall: None,
         level: u64::from(entry.level),
-        badge: slot.map_or(0, |s| s.badge),
+        badge: slot.map(|s| s.badge),
         name: slot.map_or(&[][..], |s| s.name.as_slice()),
         instance: slot.map_or(0, |s| s.instance),
         host: None,

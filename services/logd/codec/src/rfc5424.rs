@@ -62,7 +62,7 @@ pub fn write(
     msg: impl FnOnce(&mut dyn FnMut(u8)),
 )
 {
-    let facility = if entry.badge == LOG_BADGE_KERNEL
+    let facility = if entry.badge == Some(LOG_BADGE_KERNEL)
     {
         0
     }
@@ -96,7 +96,11 @@ pub fn write(
     out(b' ');
     write_app_name(entry.name, out);
     out(b' ');
-    write_hex(entry.badge, out);
+    match entry.badge
+    {
+        Some(badge) => write_hex(badge, out),
+        None => out(b'-'),
+    }
     // The nil MSGID.
     for &b in b" - "
     {
@@ -309,9 +313,10 @@ mod tests
 
     // Defect caught: a header field out of RFC 5424's order, a PRI that is not
     // facility × 8 + severity, a missing nil value or byte order mark, so a
-    // syslog receiver refuses or misreads the message, or a later instance's
+    // syslog receiver refuses or misreads the message, a later instance's
     // number in APP-NAME, which names the application (PROCID tells the
-    // instances apart).
+    // instances apart), or an unresolved sender's PROCID written as another
+    // sender's badge.
     #[test]
     fn a_message_is_the_rfc5424_header_then_the_bom_and_msg()
     {
@@ -319,7 +324,7 @@ mod tests
             us: 1,
             wall: None,
             level: LEVEL_INFO,
-            badge: 0x2a,
+            badge: Some(0x2a),
             name: b"svcmgr",
             instance: 2,
             host: Some(b"node-1"),
@@ -332,10 +337,16 @@ mod tests
             name: b"",
             host: None,
             level: LEVEL_DEBUG,
-            badge: LOG_BADGE_LOGD,
+            badge: Some(LOG_BADGE_LOGD),
             ..entry
         };
         assert!(message(&nameless, 23, b"x").starts_with(b"<191>1 - - - 4 - - "));
+        let unresolved = Entry {
+            name: b"",
+            badge: None,
+            ..entry
+        };
+        assert!(message(&unresolved, 3, b"x").starts_with(b"<30>1 - node-1 - - - - "));
     }
 
     // Defect caught: a TIMESTAMP not in RFC 3339 UTC with microseconds, the
@@ -350,7 +361,7 @@ mod tests
             // 2025-11-25T09:01:11.000042Z.
             wall: Some(1_764_061_271_000_042),
             level: LEVEL_INFO,
-            badge: 0x2a,
+            badge: Some(0x2a),
             name: b"svcmgr",
             instance: 1,
             host: None,
@@ -377,7 +388,7 @@ mod tests
             us: 1,
             wall: None,
             level: LEVEL_CRITICAL,
-            badge: LOG_BADGE_KERNEL,
+            badge: Some(LOG_BADGE_KERNEL),
             name: b"kernel",
             instance: 1,
             host: None,
@@ -431,7 +442,7 @@ mod tests
             us: 1,
             wall: Some(WALL_MAX_US),
             level: LEVEL_DEBUG,
-            badge: u64::MAX,
+            badge: Some(u64::MAX),
             name: &[b'n'; 60],
             instance: u32::MAX,
             host: Some(&host),

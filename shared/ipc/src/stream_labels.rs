@@ -148,9 +148,11 @@ pub const WINDOW_FULL: u64 = 3;
 /// looks up the slot for the sender's badge (delivered by the kernel
 /// from the badged SEND cap) and stores the bytes as that slot's
 /// display name, truncated to the mediator's per-slot buffer.
-/// Collision handling is the mediator's: init's bootstrap log thread
-/// stores a colliding name with a `.2` / `.3` / … suffix, while logd
-/// stores names as given (`services/logd/docs/ipc-interface.md`
+/// Init's bootstrap log thread and logd number each instance of a
+/// display name, shown as `[name]` for the first and `[name#n]` for a
+/// later one, and store a `#` in a registered name as `_`
+/// (`services/logd/docs/sinks.md` § Display names;
+/// `services/logd/docs/ipc-interface.md`
 /// § `stream_labels::STREAM_REGISTER_NAME`).
 pub const STREAM_REGISTER_NAME: u64 = 11;
 

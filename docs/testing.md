@@ -1878,7 +1878,9 @@ or body):
   NMI backtrace request and the watchdog's wait for it (`nmi_backtrace_request`,
   `request_nmi_backtrace`, `dump_remote_frame`, `NMI_BACKTRACES_PRINTED`, and
   `REMOTE_FRAME_BUDGET_US`), the
-  `IPI_VECTOR_*` constants, the x86_64 `ipi_*` stubs and handlers in `idt.rs`, the x86_64 ICR and
+  `IPI_VECTOR_*` constants, the x86_64 `ipi_*` stubs and handlers in `idt.rs`, the x86_64 NMI
+  entry and the decision of its sources (`nmi_stub` and `nmi_handler` in `idt.rs`, and
+  `nmi_sources` and `nmi_plan` in `pmu.rs`), the x86_64 ICR and
   x2APIC primitives and the mode they set (`apic_send_icr`, `wait_icr_idle`,
   `enable_x2apic_this_cpu`, `X2APIC_ENABLED`, `x2apic_supported`, `x2apic_enabled`,
   and `x2apic_wrmsr_fence`), `ICR_IDLE_BUDGET_US`, the bounded-wait helpers the ack and ICR
@@ -1947,7 +1949,7 @@ S="$S|step5_discover_cpu_topology|start_ap|discover_boot_hart_id|bsp_hardware_id
 S="$S|sbi_hart_start|kernel_entry_ap|init_ap(_[a-z_]+)?|send_(wakeup|tlb_shootdown|init)_ipi"
 S="$S|send_sipi|send_nmi_to|sbi_send_ipi_to|sbi_hart_mask|wait_for_ack|IpiWaitCtx"
 S="$S|nmi_backtrace_request|request_nmi_backtrace|dump_remote_frame|NMI_BACKTRACES_PRINTED"
-S="$S|REMOTE_FRAME_BUDGET_US"
+S="$S|REMOTE_FRAME_BUDGET_US|nmi_stub|nmi_handler|nmi_sources|nmi_plan"
 S="$S|IPI_VECTOR_[A-Z_]+|ipi_[a-z_]+_(stub|handler)|apic_send_icr|wait_icr_idle"
 S="$S|enable_x2apic_this_cpu|X2APIC_ENABLED|x2apic_supported|x2apic_enabled"
 S="$S|x2apic_wrmsr_fence|ICR_IDLE_BUDGET_US|WaitTimer|spin_until|MAX_SPINS_PER_UNIT"

@@ -30,9 +30,13 @@
 //!   the server holds C's request, so the reply-and-receive binds it.
 //! - runs on: as binds, with C pinned to P.
 //!
-//! Around each call C reads its own placement counts
+//! Each round C first sleeps a tick on its case's CPU, so the sleep's wake,
+//! which links it at the tail, starts a fresh turn (scheduler.md § Time Slice
+//! Policy): a call and a pass start none, and a turn that runs out during a
+//! request ends the pass. Around each call C reads its own placement counts
 //! (`CAP_INFO_THREAD_PLACEMENT`): the wakes that reached the synchronous wake
-//! rule, those it placed on the waker's CPU, and the load balancer's pulls.
+//! rule, those it placed on the waker's CPU, the load balancer's pulls, and
+//! the wakes that linked it off its preferred CPU.
 //! It records them with the CPU its call returned on. In the runs-on case, C
 //! and the server each mark the round as they return from it, and the first
 //! mark stands.
@@ -43,11 +47,18 @@
 //!   there unless pulled, and some round reaches the rule.
 //! - binds: every round runs on P unless pulled, no round reaches the rule
 //!   (a round that did found the second caller not yet queued and is
-//!   excluded), and some round is counted.
+//!   excluded), and some round is counted. A round whose wake linked C off P
+//!   is excluded too when C's turn can have run out in it: the reply passes C
+//!   onto P unless the turn ran out during the request, and then places C as
+//!   any wake (an idle CPU while the server runs on P). The turn holds
+//!   [`TURN_TICKS`] ticks from the sleep's wake, and a tick charges it only
+//!   while C or the server on C's turn runs, so a round whose call returns
+//!   less than [`TURN_TICKS`] - [`TURN_SLACK_TICKS`] ticks after the sleep
+//!   cannot have run it out: a wake that moved C off P in such a round fails.
 //! - runs on: the server returns first in every round, and C returns on P.
 //! - A round whose counts moved by more than its one wake fails.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use ipc::IpcMessage;
 use syscall::{
@@ -89,6 +100,20 @@ const DONE_POLLS: u32 = 4_000;
 /// the caller's switch-out to complete, and for the second caller's call to
 /// queue.
 const SETTLE_MS: u64 = 2;
+
+/// The ticks of the fresh turn C's sleep starts each round: a fair thread's
+/// quantum is its level in ticks (core/kernel/docs/scheduler.md § Time Slice
+/// Policy).
+const TURN_TICKS: u64 = FAIR as u64;
+
+/// Microseconds of one timer tick (scheduler.md § Time Slice Policy, the
+/// 1 ms tick).
+const TICK_US: u64 = 1_000;
+
+/// Ticks a round's measured span can miss: the tick in flight when the
+/// span begins and one charged on the sleep's return path after C's
+/// dispatch, before the span's first read.
+const TURN_SLACK_TICKS: u64 = 2;
 
 /// Who marked a round first in the runs-on case.
 const FIRST_CALLER: u32 = 1;
@@ -138,20 +163,27 @@ static RAN_ON: [AtomicU32; ROUNDS as usize] = [const { AtomicU32::new(u32::MAX) 
 
 /// C's placement counts across each round's call, as differences: the wakes
 /// that reached the synchronous wake rule, those it placed on the waker's CPU,
-/// and the load balancer's pulls.
+/// the load balancer's pulls, and the wakes that linked it off its preferred
+/// CPU.
 static REACHED: [AtomicU32; ROUNDS as usize] = [const { AtomicU32::new(0) }; ROUNDS as usize];
 static LOCAL: [AtomicU32; ROUNDS as usize] = [const { AtomicU32::new(0) }; ROUNDS as usize];
 static PULLED: [AtomicU32; ROUNDS as usize] = [const { AtomicU32::new(0) }; ROUNDS as usize];
+static MOVED: [AtomicU32; ROUNDS as usize] = [const { AtomicU32::new(0) }; ROUNDS as usize];
+
+/// Microseconds from C's return from its sleep to its call's return, each
+/// round.
+static SPAN_US: [AtomicU64; ROUNDS as usize] = [const { AtomicU64::new(0) }; ROUNDS as usize];
 
 /// The first mark of each round of the runs-on case.
 static FIRST: [AtomicU32; ROUNDS as usize] = [const { AtomicU32::new(0) }; ROUNDS as usize];
 
 /// The `CAP_INFO_THREAD_PLACEMENT` views C reads around a call, in the order
-/// of [`REACHED`], [`LOCAL`] and [`PULLED`].
-const COUNTED_VIEWS: [u64; 3] = [
+/// of [`REACHED`], [`LOCAL`], [`PULLED`] and [`MOVED`].
+const COUNTED_VIEWS: [u64; 4] = [
     syscall_abi::THREAD_PLACEMENT_SYNC_WAKES,
     syscall_abi::THREAD_PLACEMENT_SYNC_LOCAL,
     syscall_abi::THREAD_PLACEMENT_PULLS,
+    syscall_abi::THREAD_PLACEMENT_WAKE_MOVES,
 ];
 
 /// Syscall failures in the children.
@@ -350,7 +382,16 @@ fn rounds(
     {
         ran_on.store(u32::MAX, Ordering::Release);
     }
-    for count in REACHED.iter().chain(&LOCAL).chain(&PULLED).chain(&FIRST)
+    for span in &SPAN_US
+    {
+        span.store(0, Ordering::Release);
+    }
+    for count in REACHED
+        .iter()
+        .chain(&LOCAL)
+        .chain(&PULLED)
+        .chain(&MOVED)
+        .chain(&FIRST)
     {
         count.store(0, Ordering::Release);
     }
@@ -414,13 +455,15 @@ fn rounds(
 fn check(case: Case) -> TestResult
 {
     let mut counted = 0u32;
-    for (((ran_on, reached), local), (pulled, first)) in RAN_ON
+    for ((((ran_on, reached), local), ((pulled, moved), first)), span) in RAN_ON
         .iter()
         .zip(&REACHED)
         .zip(&LOCAL)
-        .zip(PULLED.iter().zip(&FIRST))
+        .zip(PULLED.iter().zip(&MOVED).zip(&FIRST))
+        .zip(&SPAN_US)
     {
         let cpu = ran_on.load(Ordering::Acquire);
+        let moved = moved.load(Ordering::Acquire);
         let reached = reached.load(Ordering::Acquire);
         let local = local.load(Ordering::Acquire);
         let pulled = pulled.load(Ordering::Acquire);
@@ -458,6 +501,17 @@ fn check(case: Case) -> TestResult
                 if reached != 0
                 {
                     continue;
+                }
+                if moved != 0
+                {
+                    if turn_can_run_out(span.load(Ordering::Acquire))
+                    {
+                        continue;
+                    }
+                    return Err(
+                        "reply_recv_placement: a reply whose receive bound a caller, its turn \
+                         in time, did not pass it on the server's CPU",
+                    );
                 }
                 if cpu != P && pulled == 0
                 {
@@ -499,14 +553,22 @@ fn check(case: Case) -> TestResult
     Ok(())
 }
 
+/// Whether C's turn can have run out in a round whose call returned `span_us`
+/// after C's sleep returned: whether the ticks of the span, with
+/// [`TURN_SLACK_TICKS`] it can miss, reach [`TURN_TICKS`].
+fn turn_can_run_out(span_us: u64) -> bool
+{
+    (span_us / TICK_US).saturating_add(TURN_SLACK_TICKS) >= TURN_TICKS
+}
+
 /// C's [`COUNTED_VIEWS`] of its own placement, `None` when a read fails.
 #[expect(
     clippy::cast_possible_truncation,
     reason = "each count is a 32-bit counter"
 )]
-fn counts(me: u64) -> Option<[u32; 3]>
+fn counts(me: u64) -> Option<[u32; 4]>
 {
-    let mut out = [0u32; 3];
+    let mut out = [0u32; 4];
     for (slot, &view) in out.iter_mut().zip(&COUNTED_VIEWS)
     {
         *slot = syscall::cap_info_thread_placement(me, view).ok()? as u32;
@@ -594,8 +656,9 @@ extern "C" fn server_entry(arg: u64) -> !
     thread_exit()
 }
 
-/// C: each round, run on its case's CPU (pinned there for the runs-on case,
-/// left unpinned after reaching it otherwise), read its placement counts,
+/// C: each round, run on its case's CPU and sleep a tick there, for a fresh
+/// turn (pinned there for the runs-on case, left unpinned after reaching it
+/// and sleeping otherwise), read its placement counts,
 /// call with the round as label, record the CPU the call returned on and the
 /// counts' differences, and mark the round; then report on `done`.
 extern "C" fn caller_entry(arg: u64) -> !
@@ -620,6 +683,10 @@ extern "C" fn caller_entry(arg: u64) -> !
         {
             fail();
         }
+        // The sleep's wake links C at the tail of its pinned CPU, which
+        // starts a fresh turn for the round's call.
+        let _ = thread_sleep(1);
+        let span_start = crate::elapsed_us();
         if case != Case::RunsOn && thread_set_affinity(me, AFFINITY_ANY).is_err()
         {
             fail();
@@ -631,12 +698,17 @@ extern "C" fn caller_entry(arg: u64) -> !
             fail();
             break;
         }
+        let span = crate::elapsed_us().saturating_sub(span_start);
         let cpu = current_cpu();
         let Some(index) = index_of(u64::from(round))
         else
         {
             break;
         };
+        if let Some(slot) = SPAN_US.get(index)
+        {
+            slot.store(span, Ordering::Release);
+        }
         if let Some(first) = FIRST.get(index)
         {
             let _ = first.compare_exchange(0, FIRST_CALLER, Ordering::AcqRel, Ordering::Acquire);
@@ -649,7 +721,7 @@ extern "C" fn caller_entry(arg: u64) -> !
         {
             (Some(before), Some(after)) =>
             {
-                for (counts, (b, a)) in [&REACHED, &LOCAL, &PULLED]
+                for (counts, (b, a)) in [&REACHED, &LOCAL, &PULLED, &MOVED]
                     .into_iter()
                     .zip(before.into_iter().zip(after))
                 {

@@ -1079,9 +1079,14 @@ weight, 1 to 10000 and 100 for a node none was set on ([docs/limits.md](../../..
 `(R - floor) / (R * weight)`, or `1 / weight` with no floor, and 0 at its floor or below; the
 rate of a process's chunks is the least over its node and every ancestor, so a floor or a weight
 covers the node's whole subtree and the most protective of a chain holds. The clock visits each
-node's records in proportion to that rate (Selection there), so it takes idle pages from a node in
-proportion to `(R - floor) / weight`. With no floor or weight set every rate is equal, and the
-clock sweeps every record every pass, as with no reclaim state at all.
+node's records in proportion to that rate, so it takes idle pages from a node in proportion to
+`(R - floor) / weight`, and a sweep of them takes each chunk it finds cold (Selection there). A
+chunk turns cold after two sweeps of its node with no access, so the weight sets how long a chunk
+must stay idle before the clock takes it: about four times as long for a node of four times the
+weight, which loses at most a quarter as many idle pages over the time a default node takes to lose
+its own. The weight delays reclaim and caps nothing: chunks that stay idle long enough are taken
+whatever the weight, down to the floor, which is the guarantee. With no floor or weight set every
+rate is equal, and the clock sweeps every record every pass, as with no reclaim state at all.
 
 A floor reserves nothing. The free pages it covers are free pages like any others until the
 subtree's own pages take them, and a charge to any node is admitted against them as before. So when
@@ -1520,50 +1525,69 @@ process is gone goes on at the next badge; `SWAP_TAKE`'s hand (below) takes them
 A pass
 sweeps the records of a budget node only as often as the node's reclaim rate allows ([Distribution
 policy](#distribution-policy), Floors and weights): at its first record in a pass the node's credit
-grows by its rate over the greatest rate of a node the previous pass found an idle chunk of, at most
-by a whole sweep, and the pass sweeps the node's records when a whole sweep has built up, spending
-it, and otherwise passes each over in one step, its accessed bits left for its next sweep. A node at
-its floor or below is never swept, and when the previous pass found no idle chunk every other node
-is. For each
+grows by its rate over the greatest rate of a node the previous pass found a chunk of with no
+accessed page since its sweep before, at most by a whole sweep, and the pass sweeps the node's
+records when a whole sweep has built up, spending it, and otherwise passes each over in one step,
+its accessed bits left for its next sweep. A node at its floor or below is never swept, and when the
+previous pass found no such chunk every other node is: a pass that only ages the chunks of a fresh
+spell of pressure notes their nodes, so the next pass is weighted as well. For each
 span of up to 256 chunks it reads and clears the accessed bits with one `SYS_ASPACE_HARVEST`, and
 ages each resident chunk of the span with its two-bit age ([Chunk table](#chunk-table)): a chunk
-with no accessed page in two sweeps is cold, and the slice posts one job for each cold chunk whose
-eviction raises the free pages outside `promised` at `LOW` (Committed pages, above), and for each
-whose eviction frees a page above the growth floor while memmgr evicts for frames (Selection,
-above), as many as the compression worker has free job slots. While memmgr evicts for frames, a
-victim of that kind takes the place of one the slice found before it once the slice's list is full,
-so the chunks a committed draw needs are not crowded out by those it does not. While a committed
-draw is short (a draw found too few free pages since the draw room last opened, so memmgr evicts
-for frames), a slice also finds the chunks with no accessed page in one sweep, the older of those
-whose eviction frees a page above the growth floor taking the place of the younger, and posts,
-beside the cold chunks, a younger one whose eviction frees a page above the growth floor for each
-demand chunk's pages the draw room lacks, less those already in flight: one, while the room is
-short, since a held draw needs at most a chunk's pages, and another once that one's store pages
-leave the room short still. Such a slice gives its job slots to the victims it found highest first
-by whether their eviction frees a page above the growth floor, then by age up to cold, those alike
-in the order the sweep found them, so the draw's need overrides the sweep's order across budget
-nodes within the slice. That bends the weighting of Floors and weights only as far as the draw
-needs: the nodes' reclaim rates still decide which nodes a pass sweeps, and so which chunks a slice
-can find at all, and a short draw lasts only until the draw room opens. Outside a short draw a slice
-gives its job slots to the victims in the order it found them. When a whole pass of the clock has
-ended since the draw was found short, and since a slice last found such a chunk with no accessed
-page in a sweep that eviction would take (one above the floors of its node's chain, and not kept
-from it as below), without finding one, a slice finds every resident chunk, those accessed since the
-last sweep too, and posts one of them the same way. Neither takes the chunk the held draw's fault
-backs, nor a committed chunk restored while the draw is short, a bounded number of them, the oldest
-giving way ([docs/limits.md](../../../docs/limits.md) § memmgr): a chunk taken again once its entry
-gave way is restored once more and protected again, so the overflow costs a restore and no more. The
-draw room's opening ends all of this. So a held commit overrun waits for no chunk to turn cold:
-while a committed chunk is evictable it waits at most two passes of the clock and one compression,
-where the writer, keeping its committed chunks accessed, would otherwise hold it until oomd stops
-the job with swap free. A short draw's commitment was admitted against the allowance, which counts
-the swap a committed chunk's eviction takes, and a job slot is free, so taking a chunk accessed
-since the last sweep there breaks no promise and costs that chunk one restore fault. The victims a
-slice finds and posts no job for are kept, a bounded number, for direct reclaim; when the list is
-full, one whose eviction frees a page above the growth floor while memmgr evicts for frames takes
-the place of one whose eviction does not; at `CRITICAL` a slice finds the chunks with no accessed
-page in one sweep. A slice ends at the end of a pass, so no slice ages a chunk twice. The granule is
-the chunk: one unmap and one restore fault per chunk, over every run on its run list.
+with no accessed page in two sweeps is cold, and the slice posts one job for each cold chunk above
+the floors of its node's chain ([Distribution policy](#distribution-policy), Floors and weights)
+whose eviction raises the free pages outside `promised` at `LOW` (Committed pages, above), and for
+each whose eviction frees a page above the growth floor while memmgr evicts for frames (Selection,
+above), as many as the compression worker has free job slots. Outside a short draw (below) the slice
+ends at the next such chunk, with the hand stopped there, and the next slice resumes at it, so the
+clock passes over no chunk that background eviction would take, and a sweep of a node takes each
+cold chunk it finds, so a node's weight sets how long its chunks stay idle before the clock takes
+them (Floors and weights there). The cold chunks past the stop in its span are found all the same,
+and kept for direct reclaim with the other victims the slice posts no job for (below). The span the
+stop lies in is swept whole all the same, since its harvest cleared the accessed bits of every chunk
+in it; the slice that resumes reads the bits of those chunks again, an access resetting a chunk's
+age and none leaving it as the sweep left it, so no pass ages a chunk twice. While the hand is
+stopped, the clock ages no chunk: it waits on at most the two jobs in flight
+([docs/limits.md](../../../docs/limits.md) § memmgr, `JOB_SLOTS`), each one chunk's compression in
+the worker (Compression worker, below), which a receive thread drains at its next turn, the main
+thread's bounded wait bringing one, and the next slice resumes once a slot is free, at most a sweep
+interval later. So under pressure a pass lasts as long as its evictions. A chunk evicted, faulted in
+or unmapped before the slice resumes, or a process gone, moves the hand on as at any slice. A victim
+background eviction takes also takes the place of one it does not once the slice's list is full, and
+while memmgr evicts for frames, a victim whose eviction frees a page above the growth floor takes
+the place of one the slice found before it whose eviction does not, so the chunks a committed draw
+needs are not crowded out by those it does not. While a committed draw is short (a draw found too
+few free pages since the draw room last opened, so memmgr evicts for frames), a slice also finds the
+chunks with no accessed page in one sweep, the older of those whose eviction frees a page above the
+growth floor taking the place of the younger, and posts, beside the cold chunks, a younger one whose
+eviction frees a page above the growth floor for each demand chunk's pages the draw room lacks, less
+those already in flight: one, while the room is short, since a held draw needs at most a chunk's
+pages, and another once that one's store pages leave the room short still. Such a slice gives its
+job slots to the victims it found highest first by whether their eviction frees a page above the
+growth floor, then by age up to cold, those alike in the order the sweep found them, so the draw's
+need overrides the sweep's order across budget nodes within the slice, and it does not stop at a
+cold chunk it has no job slot for, so a hand stopped before the draw turned short sweeps on. That
+bends the weighting of Floors and weights only as far as the draw needs: the nodes' reclaim rates
+still decide which nodes a pass sweeps, and so which chunks a slice can find at all, and a short
+draw lasts only until the draw room opens. Outside a short draw a slice gives its job slots to the
+victims in the order it found them. When a whole pass of the clock has ended since the draw was
+found short, and since a slice last found such a chunk with no accessed page in a sweep that
+eviction would take (one above the floors of its node's chain, and not kept from it as below),
+without finding one, a slice finds every resident chunk, those accessed since the last sweep too,
+and posts one of them the same way. Neither takes the chunk the held draw's fault backs, nor a
+committed chunk restored while the draw is short, a bounded number of them, the oldest giving way
+([docs/limits.md](../../../docs/limits.md) § memmgr): a chunk taken again once its entry gave way is
+restored once more and protected again, so the overflow costs a restore and no more. The draw room's
+opening ends all of this. So a held commit overrun waits for no chunk to turn cold: while a
+committed chunk is evictable it waits at most two passes of the clock and one compression, where the
+writer, keeping its committed chunks accessed, would otherwise hold it until oomd stops the job with
+swap free. A short draw's commitment was admitted against the allowance, which counts the swap a
+committed chunk's eviction takes, and a job slot is free, so taking a chunk accessed since the last
+sweep there breaks no promise and costs that chunk one restore fault. The victims a slice finds and
+posts no job for are kept, a bounded number, for direct reclaim; when the list is full, one whose
+eviction frees a page above the growth floor while memmgr evicts for frames takes the place of one
+whose eviction does not; at `CRITICAL` a slice finds the chunks with no accessed page in one sweep.
+A slice ends at the end of a pass, or at a stop as above, so no pass ages a chunk twice. The granule
+is the chunk: one unmap and one restore fault per chunk, over every run on its run list.
 
 **States.** memmgr unmaps a victim chunk with `SYS_MEM_UNMAP`, leaving its page tables, maps its
 runs into the job slot's input window of its own address space, and the chunk is evicting while the

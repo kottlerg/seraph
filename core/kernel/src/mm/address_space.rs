@@ -397,6 +397,44 @@ pub fn harvest_bit(virt_base: u64, va: u64) -> Option<(usize, u8)>
     Some((byte, 1u8 << bit))
 }
 
+/// Why a page of a `SYS_MEMORY_WRITE` source is not read
+/// ([`AddressSpace::pin_source_frames`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceStop
+{
+    /// No user leaf maps the page readable, so a read of it by the caller
+    /// would fault.
+    Fault,
+    /// The leaf names device memory or a frame at or above the top of RAM
+    /// ([`thread_mem_page_check`]), which the call does not read.
+    NotRam,
+    /// The frame's frame-map count is saturated, so it cannot be pinned.
+    Saturated,
+}
+
+/// Whether `SYS_MEMORY_WRITE` may read a source page through the direct map:
+/// `leaf` is the page's user leaf ([`crate::arch::current::paging::user_leaf_flags`];
+/// `None` for a page no user leaf maps) and `phys` its frame. The page must be
+/// mapped readable, as a read of it by the caller would need, and name normal
+/// memory below `ram_top`, as [`thread_mem_page_check`] requires of a page
+/// `SYS_THREAD_READ_MEM` reads.
+///
+/// # Errors
+/// [`SourceStop::Fault`]: no leaf, or one that does not grant read.
+/// [`SourceStop::NotRam`]: an uncacheable leaf, or a frame at or above
+/// `ram_top`.
+pub fn memory_write_source_check(
+    leaf: Option<crate::mm::paging::PageFlags>,
+    phys: u64,
+    ram_top: u64,
+) -> Result<(), SourceStop>
+{
+    let leaf = leaf
+        .filter(|flags| flags.readable)
+        .ok_or(SourceStop::Fault)?;
+    thread_mem_page_check(leaf, phys, ram_top).map_err(|_| SourceStop::NotRam)
+}
+
 /// Whether `SYS_THREAD_READ_MEM` and `SYS_THREAD_WRITE_MEM` may copy a page
 /// whose user leaf grants `leaf` and names the frame at `phys`, through the
 /// direct map, which covers RAM below `ram_top`.
@@ -1936,6 +1974,70 @@ impl AddressSpace
         checked
     }
 
+    /// Translate the `pages` pages of this address space from `src`,
+    /// page-aligned, in ascending order, for one batch of `SYS_MEMORY_WRITE`,
+    /// and hand each page's frame to `pin` under `pt_lock`, which raises its
+    /// frame-map count. Each page must pass [`memory_write_source_check`].
+    /// Stops at the first page that fails it or whose frame `pin` refuses.
+    ///
+    /// The lock is held only for the walk and the pins, not for the copy that
+    /// reads the frames afterwards. A pinned frame stays reserved after the lock
+    /// is released, whatever an unmap does to its leaf. It was mapped when it
+    /// was pinned, so its count has not dropped to zero since, and a retype,
+    /// which carves only frames whose count is zero (§ Frame Map Table), cannot
+    /// carve it until the pin drops. The pin counts in the frame's mapping
+    /// count, which `SYS_CAP_INFO`'s `CAP_INFO_MEMORY_MAPPINGS` reports, so a
+    /// server that waits for that count to fall after a revoke sees the pin.
+    ///
+    /// # Errors
+    /// `(taken, stop)`: the pages handed to `pin` before the walk stopped at
+    /// page `taken`, and why: [`SourceStop::Fault`] or [`SourceStop::NotRam`]
+    /// from the check, or [`SourceStop::Saturated`] when `pin` refused the
+    /// frame.
+    ///
+    /// # Safety
+    /// The address space must stay allocated for the call, and
+    /// `[src, src + pages * PAGE_SIZE)` must lie in the user half. The caller
+    /// holds no `pt_lock` and no lock a shootdown IPI's handler takes. `pin`
+    /// must not block or take a lock.
+    #[cfg(not(test))]
+    pub unsafe fn pin_source_frames(
+        &self,
+        src: u64,
+        pages: usize,
+        mut pin: impl FnMut(u64) -> Result<(), ()>,
+    ) -> Result<(), (usize, SourceStop)>
+    {
+        use crate::arch::current::paging::{translate_user_page, user_leaf_flags};
+
+        let ram_top = crate::mm::init::ram_top();
+        crate::percpu::preempt_disable();
+        self.pt_lock();
+        let mut walk = || {
+            for index in 0..pages
+            {
+                // Inside the caller's span, so neither the product nor the sum
+                // wraps.
+                let va = src.wrapping_add((index as u64).wrapping_mul(PAGE_SIZE as u64));
+                // SAFETY: root_virt is the valid root; pt_lock is held, so no
+                // concurrent walk edits the tables.
+                let leaf = unsafe { translate_user_page(self.root_virt, va) };
+                let (phys, flags) = match leaf
+                {
+                    Some((phys, pte)) => (phys, user_leaf_flags(pte)),
+                    None => (0, None),
+                };
+                memory_write_source_check(flags, phys, ram_top).map_err(|stop| (index, stop))?;
+                pin(phys).map_err(|()| (index, SourceStop::Saturated))?;
+            }
+            Ok(())
+        };
+        let walked = walk();
+        self.pt_unlock();
+        crate::percpu::preempt_enable();
+        walked
+    }
+
     /// Activate this address space on the current CPU.
     ///
     /// With tagging disabled this writes the page-table root with a full TLB
@@ -2185,6 +2287,72 @@ mod active_cpu_words_tests
 mod thread_mem_tests
 {
     use super::*;
+
+    // Defect caught: a SYS_MEMORY_WRITE source read from device memory or
+    // from a frame the direct map does not reach (the copy would read device
+    // registers with interrupts masked, or an unmapped alias), or a source
+    // page the caller could not read taken as readable.
+    #[test]
+    fn a_memory_write_source_is_readable_normal_memory_below_the_top_of_ram()
+    {
+        use crate::mm::paging::PageFlags;
+        let ram_top = 0x1000_0000;
+        let page = PAGE_SIZE as u64;
+        let normal = PageFlags {
+            readable: true,
+            writable: false,
+            executable: false,
+            uncacheable: false,
+        };
+        assert_eq!(
+            memory_write_source_check(Some(normal), 0x20_0000, ram_top),
+            Ok(())
+        );
+        assert_eq!(
+            memory_write_source_check(Some(normal), ram_top - page, ram_top),
+            Ok(())
+        );
+        assert_eq!(
+            memory_write_source_check(
+                Some(PageFlags {
+                    writable: true,
+                    ..normal
+                }),
+                0x20_0000,
+                ram_top
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            memory_write_source_check(None, 0x20_0000, ram_top),
+            Err(SourceStop::Fault)
+        );
+        let execute_only = PageFlags {
+            readable: false,
+            executable: true,
+            ..normal
+        };
+        assert_eq!(
+            memory_write_source_check(Some(execute_only), 0x20_0000, ram_top),
+            Err(SourceStop::Fault)
+        );
+        let device = PageFlags {
+            uncacheable: true,
+            ..normal
+        };
+        assert_eq!(
+            memory_write_source_check(Some(device), 0x20_0000, ram_top),
+            Err(SourceStop::NotRam)
+        );
+        assert_eq!(
+            memory_write_source_check(Some(normal), ram_top, ram_top),
+            Err(SourceStop::NotRam)
+        );
+        assert_eq!(
+            memory_write_source_check(Some(normal), !(page - 1), ram_top),
+            Err(SourceStop::NotRam)
+        );
+    }
 
     // Defect caught: a split that loses a byte at a page boundary, gives a
     // span past its page, or misplaces it in the buffer, so a copy reads or

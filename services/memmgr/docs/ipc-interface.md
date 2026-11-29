@@ -1299,7 +1299,7 @@ bytes into the swap service's buffer.
 | Field | Value |
 |---|---|
 | label | 23 |
-| caps[0] | a Memory cap of at least `DEMAND_CHUNK_BYTES` with the write right: the swap service's buffer |
+| caps[0] | a Memory cap of at least `DEMAND_CHUNK_BYTES` with the map and write rights: the swap service's buffer |
 
 memmgr walks its records' regions for a compressed or raw chunk
 ([`memory-pool.md`](memory-pool.md#eviction) § Eviction, States), a bounded
@@ -1806,10 +1806,10 @@ handle, the authority to read every page of the object (§ Object Handles), come
 memmgr deletes every cap, whatever the reply.
 
 memmgr copies the object's pages from `data[0]` on, in order, into the destination, `cap[1]`'s
-pages first, at most `OBJECT_READ_PAGES` (64) of them and none past the object's end. The
-destination is mapped in memmgr's own address space only while the copy runs. A request with the
-handle alone reads the object's pages and its mark, as procmgr's restore does before it reads the
-layout.
+pages first, at most `OBJECT_READ_PAGES` (64) of them and none past the object's end. The kernel
+writes the destination from memmgr's own view of the object (`SYS_MEMORY_WRITE`); memmgr maps no
+destination page. A request with the handle alone reads the object's pages and its mark, as
+procmgr's restore does before it reads the layout.
 
 The handle comes as a cap, not as the endpoint the request is sent on, because a process relies on
 the reply: procmgr restores a process from an object only when the reply says the object carries

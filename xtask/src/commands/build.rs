@@ -577,6 +577,8 @@ pub fn run(ctx: &BuildContext, args: &BuildArgs) -> Result<()>
     {
         step("Checking formatting");
         crate::util::check_formatting(&ctx.root, &["--all"])?;
+        step("Checking log messages");
+        crate::log_lint::check(&ctx.root)?;
         clippy_host(ctx)?;
     }
 

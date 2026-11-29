@@ -54,30 +54,34 @@ use syscall_abi::{PAGE_SIZE, RIGHTS_MEM_MAP, RIGHTS_MEM_WRITE, USER_VA_FLOOR};
 /// Mappings one device holds at once.
 ///
 /// A device's driver maps its own rings and buffers once at setup and, for a
-/// block device, the one client-lent buffer of its single in-flight request
-/// and each buffer a client registers
-/// (`services/drivers/virtio/blk/README.md` § DMA Discipline): virtio-blk
-/// holds at most 35, two at setup, one for a request and its 32 regions
-/// (`MAX_REGIONS`); virtio-input holds two. Forty-eight leaves room past
-/// that without letting one driver grow devmgr's table without bound, and
-/// with [`MAX_RESERVED_RANGES_PER_DEVICE`] stays under iommu-core's 64
-/// ranges per domain; `docs/limits.md` classifies it.
-pub const MAX_MAPPINGS_PER_DEVICE: usize = 48;
+/// block device, each buffer a client registers
+/// (`services/drivers/virtio/blk/README.md` § DMA Discipline). One disk's
+/// regions are bounded by its partitions: a GPT names at most 256, each
+/// partition grant and the whole-disk badge hold at most
+/// `MAX_REGIONS_PER_PARTITION` (4) regions, and vfsd holds one grant per
+/// partition, so virtio-blk holds at most 4 x 257 regions and its two setup
+/// mappings, 1030; virtio-input holds two. 1088 leaves room past that
+/// without letting one driver grow devmgr's table without bound, and with
+/// [`MAX_RESERVED_RANGES_PER_DEVICE`] stays under iommu-core's 1152 ranges
+/// per domain. The table grows as mappings are made, so a device pays for
+/// the mappings it holds alone; `docs/limits.md` classifies it.
+pub const MAX_MAPPINGS_PER_DEVICE: usize = 1088;
 
 /// Bytes one mapping spans at most.
 ///
 /// devmgr maps each mapping's frames into its hold space while the mapping
 /// stands, and the hold space's page tables, about one page per 2 MiB of
 /// span, are charged to devmgr. With [`MAX_MAPPINGS_PER_DEVICE`] this bound
-/// caps what one device's mappings take of the hold space at 3 GiB, and of
-/// devmgr's memory at about 6 MiB of page tables, however often its driver,
-/// or a client that lends the driver memory, maps the same frames. It bounds
-/// each mapping rather than a device's sum, so no client of a shared device
-/// can take the room another's mapping needs. The largest buffer an in-tree
-/// driver maps is 16 pages (a fat run or a swapd chunk read through
-/// virtio-blk), so 64 MiB leaves room far past that. `docs/limits.md`
+/// caps what one device's mappings take of the hold space at 2176 MiB, and of
+/// devmgr's memory at about 8.5 MiB of page tables (two for a mapping that
+/// straddles a 2 MiB boundary), however often its driver, or a client that
+/// registers memory with the driver, maps the same frames. It bounds each
+/// mapping rather than a device's sum, so no client of a shared device can
+/// take the room another's mapping needs. The largest buffer an in-tree
+/// driver maps is 16 pages (a fat run or a swapd chunk, registered with
+/// virtio-blk), so 2 MiB leaves room far past that. `docs/limits.md`
 /// classifies it.
-pub const MAX_MAPPING_BYTES: u64 = 64 << 20;
+pub const MAX_MAPPING_BYTES: u64 = 2 << 20;
 
 /// Firmware-reserved ranges one device's domain maps at once, after
 /// [`reserved_ranges`] merges the ones that touch.

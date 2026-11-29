@@ -14,11 +14,13 @@
 //! the reply label a request's outcome maps to. Each is a wire-contract
 //! decision (`shared/ipc::blk_labels`, `shared/ipc::blk_errors`), so they
 //! live where a host test can pin them. It also holds the registered regions
-//! ([`RegionTable`]): their slots and generations, the per-partition bound,
+//! ([`RegionTable`]): their fresh identifiers, the per-partition bound,
 //! the badge a region cap carries and the correlator its liveness binding
-//! posts, and the offset and length checks of a region transfer; and the
-//! record of a request's time ([`RequestTiming`]), from which the driver logs
-//! a request slower than [`SLOW_REQUEST`].
+//! posts, and the offset and length checks of a region transfer; the event
+//! queues those bindings post to, made as registrations need them
+//! ([`SweepQueues`]); and the record of a request's time
+//! ([`RequestTiming`]), from which the driver logs a request slower than
+//! [`SLOW_REQUEST`].
 
 use core::fmt;
 use core::time::Duration;
@@ -216,13 +218,12 @@ impl PartitionTable
 /// Regions one partition holds at once (`BLK_REGISTER_REGION`); the
 /// whole-disk badge counts as one partition. swapd's three staging buffers
 /// are the most one client registers; `docs/limits.md` classifies the bound.
+///
+/// No other count bounds the driver's regions: [`RegionTable`] and
+/// [`SweepQueues`] grow as regions are registered, so the regions of one
+/// disk are bounded by its live partition grants, which only a
+/// `blk_labels::MOUNT_AUTHORITY` holder registers, and this bound.
 pub const MAX_REGIONS_PER_PARTITION: usize = 4;
-
-/// Region slots of the driver, over every partition: the slots its event
-/// queue holds one sole-reference observer node for, since a queue's node
-/// pool is fixed when the queue is made. Eight partitions' worth of
-/// [`MAX_REGIONS_PER_PARTITION`]; `docs/limits.md` classifies the bound.
-pub const MAX_REGIONS: usize = 32;
 
 /// Badge bit of every capability the driver mints for a region, and of the
 /// sweeper's own SEND ([`SWEEPER_BADGE`]). Partition badges stay below it
@@ -230,74 +231,54 @@ pub const MAX_REGIONS: usize = 32;
 /// `blk_labels::MOUNT_AUTHORITY` (bit 63), so no other badge has it alone.
 pub const REGION_BADGE: u64 = 1 << 62;
 
-/// Low bits of a region badge, and of a correlator, that hold the slot.
-const SLOT_BITS: u32 = 8;
-/// Mask of the slot field.
-const SLOT_MASK: u64 = (1 << SLOT_BITS) - 1;
-/// Slot field of [`SWEEPER_BADGE`], above every region slot.
-const SWEEPER_SLOT: u64 = SLOT_MASK;
-/// Largest generation: the bits of a region badge between the slot field and
-/// [`REGION_BADGE`].
-const GENERATION_MASK: u64 = (REGION_BADGE - 1) >> SLOT_BITS;
+/// The region identifier of [`SWEEPER_BADGE`]: the largest below
+/// [`REGION_BADGE`], above every identifier a registration takes.
+const SWEEPER_ID: u64 = REGION_BADGE - 1;
 
 /// Badge of the SEND on its own service endpoint through which the driver's
 /// sweeper thread hands the service loop each sole-reference post, so every
 /// change to the region table is made on the service loop's thread.
-pub const SWEEPER_BADGE: u64 = REGION_BADGE | SWEEPER_SLOT;
+pub const SWEEPER_BADGE: u64 = REGION_BADGE | SWEEPER_ID;
 
-/// Label of the sweeper thread's request to the service loop, `data[0]` the
-/// correlator of a sole-reference post its event queue received. Honoured
-/// only from [`SWEEPER_BADGE`]: any other sender is answered
+/// Label of the sweeper thread's request to the service loop: `data[0]` the
+/// correlator of a sole-reference post a sweep queue received, `data[1]` the
+/// key of that queue ([`SweepQueues`]). Honoured only from
+/// [`SWEEPER_BADGE`]: any other sender is answered
 /// `blk_errors::UNKNOWN_OPCODE`. Above every `blk_labels` label.
 pub const SWEEP: u64 = 0x100;
 
-// Every slot index fits the slot field below the sweeper's.
-const _: () = assert!((MAX_REGIONS as u64) < SWEEPER_SLOT);
-
-/// One registration of one region slot: the slot, and the generation the
-/// slot had when the region was registered. A slot's generation advances at
-/// each registration, so an identifier of an earlier registration names
-/// nothing once the slot is reused.
+/// One registration: an identifier no earlier registration had, from
+/// [`RegionTable`]'s counter. Identifiers are never reused, so an
+/// identifier, its badge and its correlator name nothing once their region
+/// has ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RegionId
-{
-    /// Index into the driver's [`MAX_REGIONS`] slots.
-    pub slot: usize,
-    /// The slot's generation at the registration; never 0.
-    pub generation: u64,
-}
+pub struct RegionId(u64);
 
 impl RegionId
 {
-    /// The badge of the region cap: [`REGION_BADGE`] over the correlator.
+    /// The badge of the region cap: [`REGION_BADGE`] over the identifier.
     #[must_use]
     pub fn badge(self) -> u64
     {
-        REGION_BADGE | self.correlator()
+        REGION_BADGE | self.0
     }
 
     /// The correlator the region's sole-reference binding posts: the
-    /// generation above the slot.
+    /// identifier.
     #[must_use]
     pub fn correlator(self) -> u64
     {
-        (self.generation << SLOT_BITS) | self.slot as u64
+        self.0
     }
 
     /// The registration a correlator (or a region badge with
     /// [`REGION_BADGE`] cleared) names, or `None` for a value no
-    /// registration produces: a slot past [`MAX_REGIONS`], generation 0, or
-    /// bits above the generation field.
+    /// registration takes: 0, the sweeper's identifier, or one at or above
+    /// [`REGION_BADGE`].
     #[must_use]
     pub fn from_correlator(correlator: u64) -> Option<Self>
     {
-        let slot = usize::try_from(correlator & SLOT_MASK).ok()?;
-        let generation = correlator >> SLOT_BITS;
-        if slot >= MAX_REGIONS || generation == 0 || generation > GENERATION_MASK
-        {
-            return None;
-        }
-        Some(Self { slot, generation })
+        (correlator != 0 && correlator < SWEEPER_ID).then_some(Self(correlator))
     }
 }
 
@@ -427,29 +408,13 @@ impl Region
     }
 }
 
-/// One region slot's state.
-enum SlotState<K>
+/// One registered region, with what the driver keeps for it (`K`: its
+/// capabilities).
+struct Entry<K>
 {
-    /// Free for the next registration.
-    Free,
-    /// A registered region, with what the driver keeps for it (`K`: its
-    /// capabilities).
-    Live
-    {
-        region: Region, kept: K
-    },
-    /// Unregistered by its client, and waiting for the one post its
-    /// sole-reference binding still owes, which frees it. Until then the slot
-    /// holds its observer node, so it is not reused.
-    Retiring,
-}
-
-/// One region slot.
-struct Slot<K>
-{
-    /// Generation of the slot's latest registration; 0 before the first.
-    generation: u64,
-    state: SlotState<K>,
+    id: RegionId,
+    region: Region,
+    kept: K,
 }
 
 /// What a sole-reference post did to the region table
@@ -457,28 +422,34 @@ struct Slot<K>
 #[derive(Debug, PartialEq, Eq)]
 pub enum Post<K>
 {
-    /// The region was live: its client holds no liveness cap any more. The
-    /// slot is free; the caller unregisters the returned region.
+    /// The region was live: its client holds no liveness cap any more. It
+    /// has left the table; the caller unregisters the returned region.
     Ended(Region, K),
-    /// The region's client had unregistered it; the slot is free.
-    Retired,
-    /// The post names no registration the table holds.
+    /// The post names no live region: one its client unregistered or its
+    /// partition's retire ended, whose binding posted at that release, or a
+    /// value no registration takes.
     Stale,
 }
 
-/// The driver's registered regions, in [`MAX_REGIONS`] slots.
+/// The driver's registered regions, one heap entry for each live region.
 ///
-/// A registration is admitted ([`RegionTable::admit`]) and then inserted
-/// once the driver has mapped the region and made its capabilities
-/// ([`RegionTable::insert`]). A region leaves the table by its client's
-/// unregistration ([`RegionTable::remove`]), after which its slot retires
-/// until its sole-reference post, or by that post while it is live, the end
-/// of its client's lease ([`RegionTable::post`]). Each slot therefore has
-/// at most one binding awaiting its post, so one observer node per slot
-/// covers every binding. Only the service loop's thread touches the table.
+/// A registration is admitted ([`RegionTable::admit`]), which takes its
+/// identifier and the room for its entry, and inserted once the driver has
+/// mapped the region and made its capabilities ([`RegionTable::insert`]). A
+/// region leaves the table, its entry with it, at its client's
+/// unregistration ([`RegionTable::remove`]), at its partition's retire
+/// ([`RegionTable::remove_one_of`]), or at its sole-reference post while it
+/// is live, the end of its client's lease ([`RegionTable::post`]). The post
+/// a removed region's binding still owes names no region, since no
+/// identifier is taken twice. The table grows with the regions; no count
+/// bounds it but [`MAX_REGIONS_PER_PARTITION`] for each partition. Only the
+/// service loop's thread touches it.
 pub struct RegionTable<K>
 {
-    slots: [Slot<K>; MAX_REGIONS],
+    entries: Vec<Entry<K>>,
+    /// Next fresh identifier. It only grows, and stays below
+    /// [`SWEEPER_ID`]: reaching it takes 2^62 registrations.
+    next_id: u64,
 }
 
 impl<K> Default for RegionTable<K>
@@ -491,164 +462,306 @@ impl<K> Default for RegionTable<K>
 
 impl<K> RegionTable<K>
 {
-    /// An empty table: every slot free, before its first registration.
+    /// An empty table.
     #[must_use]
     pub fn new() -> Self
     {
         Self {
-            slots: core::array::from_fn(|_| Slot {
-                generation: 0,
-                state: SlotState::Free,
-            }),
+            entries: Vec::new(),
+            next_id: 1,
         }
     }
 
-    /// The identifier a registration for `partition` would take: a free
-    /// slot, at its next generation. `None` when `partition` already holds
-    /// [`MAX_REGIONS_PER_PARTITION`] live regions or no slot is free (a
-    /// retiring slot is not). Changes nothing; [`RegionTable::insert`]
-    /// takes the slot.
-    #[must_use]
-    pub fn admit(&self, partition: u64) -> Option<RegionId>
+    /// Take the identifier of a registration for `partition`, and reserve
+    /// the room for its entry, so the registration is paid for before the
+    /// driver maps the region. `None`, taking nothing, when `partition`
+    /// already holds [`MAX_REGIONS_PER_PARTITION`] live regions, the
+    /// identifiers are spent, or the heap cannot grow. An identifier taken
+    /// and never inserted (a registration that failed later) is not taken
+    /// again: a binding made for it may still post.
+    pub fn admit(&mut self, partition: u64) -> Option<RegionId>
     {
-        if self.live_of(partition) >= MAX_REGIONS_PER_PARTITION
+        if self.live_of(partition) >= MAX_REGIONS_PER_PARTITION || self.next_id >= SWEEPER_ID
         {
             return None;
         }
-        let (slot, free) = self
-            .slots
-            .iter()
-            .enumerate()
-            .find(|(_, s)| matches!(s.state, SlotState::Free))?;
-        // At most 2^54 - 1 registrations of one slot before it reuses a
-        // generation; at one registration a microsecond that is over 500
-        // years.
-        let next = free.generation.wrapping_add(1) & GENERATION_MASK;
-        Some(RegionId {
-            slot,
-            generation: next.max(1),
-        })
+        self.entries.try_reserve(1).ok()?;
+        let id = RegionId(self.next_id);
+        // Below SWEEPER_ID, checked above: no saturation.
+        self.next_id = self.next_id.saturating_add(1);
+        Some(id)
     }
 
-    /// Make `region` live in the slot `id` names, at `id`'s generation,
-    /// keeping `kept` with it. `id` is one [`RegionTable::admit`] returned
-    /// with no change to the table since; `Err` hands `kept` back when the
-    /// slot is not free.
+    /// Make `region` live under `id`, keeping `kept` with it. `id` is one
+    /// [`RegionTable::admit`] took, with no admission since.
     ///
     /// # Errors
-    /// `kept`, when the slot `id` names is not free.
+    /// `kept`, when `id` was never taken, is already live, or the heap
+    /// cannot take the entry.
     pub fn insert(&mut self, id: RegionId, region: Region, kept: K) -> Result<(), K>
     {
-        let Some(slot) = self.slots.get_mut(id.slot)
-        else
-        {
-            return Err(kept);
-        };
-        if !matches!(slot.state, SlotState::Free)
+        if id.0 == 0 || id.0 >= self.next_id || self.find(id).is_some()
         {
             return Err(kept);
         }
-        slot.generation = id.generation;
-        slot.state = SlotState::Live { region, kept };
+        if self.entries.try_reserve(1).is_err()
+        {
+            return Err(kept);
+        }
+        self.entries.push(Entry { id, region, kept });
         Ok(())
     }
 
-    /// The live region `id` names, or `None` for an unregistered region or
-    /// an earlier generation of its slot.
+    fn find(&self, id: RegionId) -> Option<&Entry<K>>
+    {
+        self.entries.iter().find(|e| e.id == id)
+    }
+
+    /// The live region `id` names, or `None` once it has left the table.
     #[must_use]
     pub fn get(&self, id: RegionId) -> Option<&Region>
     {
-        let slot = self.slots.get(id.slot)?;
-        match &slot.state
-        {
-            SlotState::Live { region, .. } if slot.generation == id.generation => Some(region),
-            SlotState::Live { .. } | SlotState::Free | SlotState::Retiring => None,
-        }
+        self.find(id).map(|e| &e.region)
     }
 
-    /// What was kept with the live region `id` names, or `None` for an
-    /// unregistered region or an earlier generation of its slot.
+    /// What was kept with the live region `id` names, or `None` once it
+    /// has left the table.
     #[must_use]
     pub fn kept(&self, id: RegionId) -> Option<&K>
     {
-        let slot = self.slots.get(id.slot)?;
-        match &slot.state
-        {
-            SlotState::Live { kept, .. } if slot.generation == id.generation => Some(kept),
-            SlotState::Live { .. } | SlotState::Free | SlotState::Retiring => None,
-        }
+        self.find(id).map(|e| &e.kept)
     }
 
-    /// Unregister one live region registered for `partition`, as
-    /// [`RegionTable::remove`] does: its slot retires until its
-    /// sole-reference post. Returns the region and what was kept with it, or
-    /// `None` once `partition` holds no live region; [`Grants::retire`]
-    /// calls it until `None`.
+    /// Take one live region registered for `partition` from the table, as
+    /// [`RegionTable::remove`] does. Returns the region and what was kept
+    /// with it, or `None` once `partition` holds no live region;
+    /// [`Grants::retire`] calls it until `None`.
     pub fn remove_one_of(&mut self, partition: u64) -> Option<(Region, K)>
     {
-        let slot = self.slots.iter_mut().find(
-            |s| matches!(&s.state, SlotState::Live { region, .. } if region.partition == partition),
-        )?;
-        match core::mem::replace(&mut slot.state, SlotState::Retiring)
-        {
-            SlotState::Live { region, kept } => Some((region, kept)),
-            // Found Live just above, with `&mut` held throughout.
-            SlotState::Free | SlotState::Retiring => None,
-        }
+        let at = self
+            .entries
+            .iter()
+            .position(|e| e.region.partition == partition)?;
+        let e = self.entries.swap_remove(at);
+        Some((e.region, e.kept))
     }
 
     /// Live regions registered for `partition`.
     #[must_use]
     pub fn live_of(&self, partition: u64) -> usize
     {
-        self.slots
+        self.entries
             .iter()
-            .filter(|s| matches!(&s.state, SlotState::Live { region, .. } if region.partition == partition))
+            .filter(|e| e.region.partition == partition)
             .count()
     }
 
-    /// Unregister the live region `id` names, returning it and what was kept
-    /// with it; its slot retires until its sole-reference post. `None` when
-    /// `id` names no live region.
+    /// Live regions, over every partition.
+    #[must_use]
+    pub fn live(&self) -> usize
+    {
+        self.entries.len()
+    }
+
+    /// Take the live region `id` names from the table, returning it and
+    /// what was kept with it. `None` when `id` names no live region.
     pub fn remove(&mut self, id: RegionId) -> Option<(Region, K)>
     {
-        let slot = self.slots.get_mut(id.slot)?;
-        if slot.generation != id.generation || !matches!(slot.state, SlotState::Live { .. })
-        {
-            return None;
-        }
-        match core::mem::replace(&mut slot.state, SlotState::Retiring)
-        {
-            SlotState::Live { region, kept } => Some((region, kept)),
-            // Matched as Live just above, with `&mut` held throughout.
-            SlotState::Free | SlotState::Retiring => None,
-        }
+        let at = self.entries.iter().position(|e| e.id == id)?;
+        let e = self.entries.swap_remove(at);
+        Some((e.region, e.kept))
     }
 
     /// Apply a sole-reference post carrying `correlator`: end the live
-    /// region it names, or free the retiring slot it names. Every other
-    /// value is [`Post::Stale`] and changes nothing.
+    /// region it names. Every other value is [`Post::Stale`] and changes
+    /// nothing.
     pub fn post(&mut self, correlator: u64) -> Post<K>
     {
-        let Some(id) = RegionId::from_correlator(correlator)
-        else
+        match RegionId::from_correlator(correlator).and_then(|id| self.remove(id))
         {
-            return Post::Stale;
-        };
-        let Some(slot) = self.slots.get_mut(id.slot)
-        else
-        {
-            return Post::Stale;
-        };
-        if slot.generation != id.generation || matches!(slot.state, SlotState::Free)
-        {
-            return Post::Stale;
+            Some((region, kept)) => Post::Ended(region, kept),
+            None => Post::Stale,
         }
-        match core::mem::replace(&mut slot.state, SlotState::Free)
+    }
+}
+
+// ── Sweep queues ───────────────────────────────────────────────────────────
+
+/// Entries and observer nodes of the first sweep queue the driver makes:
+/// `event_queue_retype_bytes(64, 64)` is 3688 bytes, within one page of
+/// retype.
+pub const FIRST_SWEEP_QUEUE: u32 = 64;
+
+/// Sweep queues the driver makes at most, the member capacity of the
+/// sweeper's wait set. With each queue twice the last, they hold
+/// `64 * (2^8 - 1)` = 16320 bindings awaiting their post; `docs/limits.md`
+/// classifies the bound.
+pub const MAX_SWEEP_QUEUES: u32 = 8;
+
+/// Where the next region's liveness binding goes
+/// ([`SweepQueues::place`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Placement
+{
+    /// The queue the key names has a free observer node and room for the
+    /// binding's post.
+    Queue(u64),
+    /// Every queue is full: make one of this many entries and observer
+    /// nodes, add it to the sweeper's wait set, and record it
+    /// ([`SweepQueues::add`]).
+    Grow(u32),
+    /// Every queue is full and the driver holds [`MAX_SWEEP_QUEUES`]; the
+    /// registration is refused `blk_errors::REGION_LIMIT` until posts drain.
+    Full,
+}
+
+/// One sweep queue: its key (its capability), its capacity, and the
+/// bindings made on it whose post the service loop has not yet applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SweepQueue
+{
+    key: u64,
+    capacity: u32,
+    awaiting: u32,
+}
+
+/// The event queues the regions' liveness bindings post to
+/// (`SYS_CAP_BIND_SOLE_REFERENCE`), which the sweeper thread waits on
+/// through a wait set.
+///
+/// A queue's entries and observer nodes are fixed when the queue is made, so
+/// the driver makes queues as registrations need them, each twice the last
+/// (to the kernel's `EVENT_QUEUE_MAX_CAPACITY`), from its own memory, and
+/// keeps them for its life. A binding awaits from its bind
+/// ([`SweepQueues::bound`]) until the service loop has applied its post
+/// ([`SweepQueues::posted`]); its node is held until the post and its entry
+/// from the post until the sweeper receives it, both within that span. The
+/// invariant, host-tested over every interleaving a seeded walk makes: no
+/// queue has more bindings awaiting than its capacity, so no bind finds its
+/// queue without a node and no post finds it without an entry. Only the
+/// service loop's thread touches it.
+#[derive(Default)]
+pub struct SweepQueues
+{
+    queues: Vec<SweepQueue>,
+}
+
+impl SweepQueues
+{
+    /// No queue: the first is made at the first registration.
+    #[must_use]
+    pub const fn new() -> Self
+    {
+        Self { queues: Vec::new() }
+    }
+
+    /// Where the next binding goes: the first queue with room, else the
+    /// queue to make.
+    #[must_use]
+    pub fn place(&self) -> Placement
+    {
+        if let Some(q) = self.queues.iter().find(|q| q.awaiting < q.capacity)
         {
-            SlotState::Live { region, kept } => Post::Ended(region, kept),
-            SlotState::Retiring | SlotState::Free => Post::Retired,
+            return Placement::Queue(q.key);
         }
+        if self.queues.len() >= MAX_SWEEP_QUEUES as usize
+        {
+            return Placement::Full;
+        }
+        Placement::Grow(self.queues.last().map_or(FIRST_SWEEP_QUEUE, |q| {
+            q.capacity
+                .saturating_mul(2)
+                .min(syscall_abi::EVENT_QUEUE_MAX_CAPACITY)
+        }))
+    }
+
+    /// Record the queue `key` names, made with `capacity` entries and
+    /// observer nodes, with no binding on it, before the driver adds it to
+    /// the sweeper's wait set. `false`, recording nothing, when `key` names a queue already,
+    /// the driver holds [`MAX_SWEEP_QUEUES`], or the heap cannot grow; the
+    /// caller then deletes the queue.
+    pub fn add(&mut self, key: u64, capacity: u32) -> bool
+    {
+        if capacity == 0
+            || self.queues.len() >= MAX_SWEEP_QUEUES as usize
+            || self.queues.iter().any(|q| q.key == key)
+            || self.queues.try_reserve(1).is_err()
+        {
+            return false;
+        }
+        self.queues.push(SweepQueue {
+            key,
+            capacity,
+            awaiting: 0,
+        });
+        true
+    }
+
+    /// Drop the record of the queue `key` names, which holds no binding: one
+    /// the sweeper's wait set refused after [`SweepQueues::add`]. `false`,
+    /// changing nothing, for a key that names no queue or a queue a binding
+    /// awaits on.
+    pub fn forget(&mut self, key: u64) -> bool
+    {
+        match self
+            .queues
+            .iter()
+            .position(|q| q.key == key && q.awaiting == 0)
+        {
+            Some(at) =>
+            {
+                self.queues.remove(at);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Record a binding made on the queue `key` names, which
+    /// [`SweepQueues::place`] returned. `false`, recording nothing, for a
+    /// key that names no queue or a queue already full.
+    pub fn bound(&mut self, key: u64) -> bool
+    {
+        match self
+            .queues
+            .iter_mut()
+            .find(|q| q.key == key && q.awaiting < q.capacity)
+        {
+            Some(q) =>
+            {
+                // Below `capacity`, checked by the find: no saturation.
+                q.awaiting = q.awaiting.saturating_add(1);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Record that the service loop applied a post the queue `key` names
+    /// delivered. `false`, changing nothing, for a key that names no queue
+    /// or a queue with no binding awaiting.
+    pub fn posted(&mut self, key: u64) -> bool
+    {
+        match self
+            .queues
+            .iter_mut()
+            .find(|q| q.key == key && q.awaiting > 0)
+        {
+            Some(q) =>
+            {
+                // Above 0, checked by the find: no saturation.
+                q.awaiting = q.awaiting.saturating_sub(1);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Bindings awaiting their post, over every queue.
+    #[must_use]
+    pub fn awaiting(&self) -> u64
+    {
+        self.queues.iter().map(|q| u64::from(q.awaiting)).sum()
     }
 }
 
@@ -671,8 +784,8 @@ pub enum RegionRefusal
     /// The badge reaches nothing: unbadged, a region's or the sweeper's, or
     /// a partition badge never minted or retired (`blk_errors::OUT_OF_BOUNDS`).
     NoScope,
-    /// The badge's regions or the driver's slots are at their bound
-    /// (`blk_errors::REGION_LIMIT`).
+    /// The badge's regions are at their bound, or the driver cannot pay for
+    /// the region's entry (`blk_errors::REGION_LIMIT`).
     Limit,
 }
 
@@ -703,9 +816,9 @@ pub enum Delivery
 ///   [`Grants::scope`] and [`Grants::admit_region`] refuse it, and a
 ///   region transfer is served only while its region is live and its badge
 ///   still scopes ([`Grants::region`]);
-/// - a retire leaves no live region of the badge: each is handed to the
-///   caller to unmap and release, and its slot retires until the
-///   sole-reference post its release owes, naming no badge meanwhile;
+/// - a retire leaves no live region of the badge: each leaves the table and
+///   is handed to the caller to unmap and release, and the sole-reference
+///   post its release owes names no region;
 /// - no badge is minted twice: a retired badge never names a grant again,
 ///   and a range registered again takes a new badge;
 /// - the table holds only grants a delivered cap carries: a grant whose
@@ -815,23 +928,23 @@ impl<K> Grants<K>
         true
     }
 
-    /// The identifier a region registered through `badge` would take, and
-    /// the badge it counts against.
+    /// Take the identifier of a region registered through `badge`, which it
+    /// counts against, with the room for its entry ([`RegionTable::admit`]).
     ///
     /// # Errors
-    /// [`RegionRefusal`]: the badge reaches nothing, or its bound or the
-    /// driver's is reached.
-    pub fn admit_region(&self, badge: u64) -> Result<RegionId, RegionRefusal>
+    /// [`RegionRefusal`]: the badge reaches nothing, or its bound is reached
+    /// or the region's entry cannot be paid for.
+    pub fn admit_region(&mut self, badge: u64) -> Result<RegionId, RegionRefusal>
     {
         self.scope(badge).ok_or(RegionRefusal::NoScope)?;
         self.regions.admit(badge).ok_or(RegionRefusal::Limit)
     }
 
     /// Make `region` live under `id` ([`RegionTable::insert`]), `id` one
-    /// [`Grants::admit_region`] returned with no change since.
+    /// [`Grants::admit_region`] took, with no admission since.
     ///
     /// # Errors
-    /// `kept`, when the slot is not free.
+    /// `kept`, when `id` was not taken or is already live.
     pub fn insert_region(&mut self, id: RegionId, region: Region, kept: K) -> Result<(), K>
     {
         self.regions.insert(id, region, kept)
@@ -919,8 +1032,8 @@ impl IoOutcome
     }
 }
 
-/// A request that takes this long or longer, from the start of its data
-/// segment's map for the device to the end of its unmap, is logged with
+/// A request that takes this long or longer, from its submission to the
+/// device to its completion, or to the bound for a lost one, is logged with
 /// where the time went ([`RequestTiming`]).
 ///
 /// A fifth of vfsd's `FS_UNMOUNT_TIMEOUT_MS` (5 s,
@@ -1002,40 +1115,27 @@ impl WaitTrace
     }
 }
 
-/// Where one request's time went: the map of its data segment for the
-/// device, the device's work from the submission to the completion (or to
-/// the bound, for a lost request), and the unmap. A lost request's device
-/// reset falls between the device wait and the unmap and is in none of them;
-/// it logs its own line.
+/// Where one request's time went: the device's work from the submission to
+/// the completion (or to the bound, for a lost request), and the completion
+/// waits made in it. No transfer maps anything, so the device wait is the
+/// whole of it; a lost request's device reset follows it and logs its own
+/// line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RequestTiming
 {
-    /// The `DMA_MAP` call on devmgr's DMA thread.
-    pub map: Duration,
     /// From the submission to the poll that ended the request.
     pub device: Duration,
-    /// The `DMA_UNMAP` call on devmgr's DMA thread.
-    pub unmap: Duration,
     /// The completion waits made during `device`.
     pub waits: WaitTrace,
 }
 
 impl RequestTiming
 {
-    /// The request's time: its map, its device wait and its unmap.
-    #[must_use]
-    pub fn total(&self) -> Duration
-    {
-        self.map
-            .saturating_add(self.device)
-            .saturating_add(self.unmap)
-    }
-
     /// Whether the request took [`SLOW_REQUEST`] or longer, and is logged.
     #[must_use]
     pub fn is_slow(&self) -> bool
     {
-        self.total() >= SLOW_REQUEST
+        self.device >= SLOW_REQUEST
     }
 }
 
@@ -1045,13 +1145,10 @@ impl fmt::Display for RequestTiming
     {
         write!(
             f,
-            "{} ms: map {} ms, device {} ms (completion by {}, wait count {}), unmap {} ms",
-            self.total().as_millis(),
-            self.map.as_millis(),
+            "{} ms (completion by {}, wait count {})",
             self.device.as_millis(),
             self.waits.last,
             self.waits.waits,
-            self.unmap.as_millis(),
         )
     }
 }
@@ -1089,18 +1186,18 @@ mod tests
     }
 
     #[test]
-    fn a_request_is_slow_once_its_map_device_and_unmap_reach_the_bound()
+    fn a_request_is_slow_once_its_device_wait_reaches_the_bound()
     {
         use core::time::Duration;
-        let timing = |unmap| RequestTiming {
-            map: Duration::from_millis(300),
-            device: Duration::from_millis(300),
-            unmap,
+        let timing = |device| RequestTiming {
+            device,
             waits: WaitTrace::default(),
         };
-        // Each part alone is under the bound; their sum decides.
-        assert!(!timing(Duration::from_micros(399_999)).is_slow());
-        assert!(timing(Duration::from_millis(400)).is_slow());
+        let just_under = SLOW_REQUEST
+            .checked_sub(Duration::from_micros(1))
+            .expect("SLOW_REQUEST is above 1 us");
+        assert!(!timing(just_under).is_slow());
+        assert!(timing(SLOW_REQUEST).is_slow());
     }
 
     #[test]
@@ -1280,41 +1377,24 @@ mod tests
     #[test]
     fn a_region_badge_and_its_correlator_round_trip_and_name_one_registration()
     {
-        let id = RegionId {
-            slot: 5,
-            generation: 7,
-        };
+        let id = RegionId(7);
         assert_eq!(id.badge() & !REGION_BADGE, id.correlator());
         assert_eq!(Caller::of(id.badge()), Caller::Region(id));
         assert_eq!(RegionId::from_correlator(id.correlator()), Some(id));
-        // The same slot at another generation is another registration.
-        let next = RegionId {
-            slot: 5,
-            generation: 8,
-        };
-        assert_ne!(id.badge(), next.badge());
-        // The largest generation still decodes.
-        let last = RegionId {
-            slot: MAX_REGIONS - 1,
-            generation: GENERATION_MASK,
-        };
+        assert_ne!(id.badge(), RegionId(8).badge());
+        // The largest identifier a registration takes still decodes.
+        let last = RegionId(SWEEPER_ID - 1);
         assert_eq!(Caller::of(last.badge()), Caller::Region(last));
     }
 
     #[test]
-    fn a_correlator_no_registration_produces_names_no_region()
+    fn a_correlator_no_registration_takes_names_no_region()
     {
-        // Generation 0, a slot past the table, and the sweeper's slot.
-        assert_eq!(RegionId::from_correlator(3), None);
-        assert_eq!(
-            RegionId::from_correlator((1 << SLOT_BITS) | MAX_REGIONS as u64),
-            None
-        );
-        assert_eq!(
-            RegionId::from_correlator((1 << SLOT_BITS) | SWEEPER_SLOT),
-            None
-        );
-        assert_eq!(Caller::of(REGION_BADGE | 3), Caller::Unknown);
+        for c in [0, SWEEPER_ID, REGION_BADGE, REGION_BADGE | 3, u64::MAX]
+        {
+            assert_eq!(RegionId::from_correlator(c), None, "{c:#x}");
+        }
+        assert_eq!(Caller::of(REGION_BADGE), Caller::Unknown);
     }
 
     #[test]
@@ -1381,51 +1461,53 @@ mod tests
     fn a_partition_holds_at_most_its_bound_of_live_regions()
     {
         let mut t: RegionTable<u32> = RegionTable::new();
+        let mut first = None;
         for n in 0..MAX_REGIONS_PER_PARTITION
         {
             let id = t.admit(1).expect("under the partition's bound");
+            first.get_or_insert(id);
             t.insert(id, region(1), u32::try_from(n).unwrap())
-                .expect("free slot");
+                .expect("admitted");
         }
         assert_eq!(t.admit(1), None);
         // Another partition, and the whole-disk badge, each count alone.
         assert!(t.admit(2).is_some());
         assert!(t.admit(ipc::blk_labels::MOUNT_AUTHORITY).is_some());
-        // Unregistering one frees room for the partition, though its slot
-        // retires.
-        let first = RegionId {
-            slot: 0,
-            generation: 1,
-        };
-        assert_eq!(t.remove(first), Some((region(1), 0)));
-        let id = t.admit(1).expect("room after an unregistration");
-        assert_ne!(id.slot, 0, "a retiring slot is not reused");
+        // Unregistering one frees room for the partition at once.
+        assert_eq!(t.remove(first.unwrap()), Some((region(1), 0)));
+        assert!(t.admit(1).is_some(), "room after an unregistration");
     }
 
+    // Defect caught: a fixed table of region slots bounding the mounts of one
+    // disk (32 slots held 14 fatfs mounts beside swapd).
     #[test]
-    fn the_table_holds_at_most_max_regions_live_or_retiring()
+    fn no_count_but_each_partitions_bound_limits_the_table()
     {
         let mut t: RegionTable<()> = RegionTable::new();
-        let mut ids = [None; MAX_REGIONS];
-        for (n, slot) in ids.iter_mut().enumerate()
+        for partition in 1..=300
         {
-            let partition = (n / MAX_REGIONS_PER_PARTITION) as u64 + 1;
-            let id = t.admit(partition).expect("a free slot");
-            t.insert(id, region(partition), ()).expect("free slot");
-            *slot = Some(id);
+            for _ in 0..MAX_REGIONS_PER_PARTITION
+            {
+                let id = t.admit(partition).expect("each partition's bound alone");
+                t.insert(id, region(partition), ()).expect("admitted");
+            }
+            assert_eq!(t.admit(partition), None);
         }
-        assert_eq!(t.admit(1000), None);
-        // A retiring slot still holds its observer node.
-        let id = ids[3].unwrap();
-        assert!(t.remove(id).is_some());
-        assert_eq!(t.admit(1000), None);
-        // Its post frees it.
-        assert_eq!(t.post(id.correlator()), Post::Retired);
-        assert_eq!(t.admit(1000).map(|n| n.slot), Some(3));
+        assert_eq!(t.live(), 300 * MAX_REGIONS_PER_PARTITION);
+        // Every region leaves the table, its entry with it.
+        for partition in 1..=300
+        {
+            while t.remove_one_of(partition).is_some()
+            {}
+        }
+        assert_eq!(t.live(), 0);
+        assert!(t.entries.is_empty());
     }
 
+    // Defect caught: a stale post or request naming a later registration,
+    // as an identifier taken again would.
     #[test]
-    fn a_reused_slot_takes_a_new_generation_and_the_old_identifier_names_nothing()
+    fn an_identifier_is_never_taken_twice_and_a_removed_one_names_nothing()
     {
         let mut t: RegionTable<u8> = RegionTable::new();
         let old = t.admit(1).unwrap();
@@ -1434,43 +1516,41 @@ mod tests
         assert!(t.remove(old).is_some());
         assert_eq!(t.get(old), None, "unregistered");
         assert_eq!(t.remove(old), None, "a second unregistration finds nothing");
-        assert_eq!(t.post(old.correlator()), Post::Retired);
+        // A registration that failed after its admission takes its
+        // identifier all the same: a binding made for it may still post.
+        let failed = t.admit(1).unwrap();
         let new = t.admit(1).unwrap();
-        assert_eq!((new.slot, new.generation), (old.slot, old.generation + 1));
+        assert!(new != old && new != failed && failed != old);
         t.insert(new, region(1), 2).unwrap();
-        assert_eq!(t.get(old), None);
-        assert_eq!(t.remove(old), None);
-        assert_eq!(t.post(old.correlator()), Post::Stale);
+        for stale in [old, failed]
+        {
+            assert_eq!(t.get(stale), None);
+            assert_eq!(t.post(stale.correlator()), Post::Stale);
+        }
         assert_eq!(t.get(new), Some(&region(1)));
     }
 
     #[test]
-    fn a_post_for_a_live_region_ends_it_and_frees_its_slot()
+    fn a_post_for_a_live_region_ends_it()
     {
         let mut t: RegionTable<u8> = RegionTable::new();
         let id = t.admit(9).unwrap();
         t.insert(id, region(9), 4).unwrap();
         assert_eq!(t.post(id.correlator()), Post::Ended(region(9), 4));
         assert_eq!(t.get(id), None);
-        // The slot is free at once: an ended region's binding posts no more.
-        assert_eq!(t.admit(9).map(|n| n.slot), Some(id.slot));
+        assert_eq!(t.live(), 0);
         assert_eq!(t.post(id.correlator()), Post::Stale);
     }
 
     #[test]
-    fn a_post_that_names_no_registration_changes_nothing()
+    fn a_post_that_names_no_live_region_changes_nothing()
     {
         let mut t: RegionTable<u8> = RegionTable::new();
         let id = t.admit(1).unwrap();
-        // The slot is free: no binding of it is pending.
+        // Admitted but not yet inserted: no region of it is live.
         assert_eq!(t.post(id.correlator()), Post::Stale);
         t.insert(id, region(1), 0).unwrap();
-        for c in [
-            0,
-            3,
-            (2 << SLOT_BITS) | id.slot as u64,
-            (1 << SLOT_BITS) | SWEEPER_SLOT,
-        ]
+        for c in [0, id.correlator() + 1, SWEEPER_ID, u64::MAX]
         {
             assert_eq!(t.post(c), Post::Stale);
         }
@@ -1478,26 +1558,28 @@ mod tests
     }
 
     #[test]
-    fn insert_refuses_a_slot_that_is_not_free()
+    fn insert_refuses_an_identifier_not_taken_or_already_live()
     {
         let mut t: RegionTable<u8> = RegionTable::new();
         let id = t.admit(1).unwrap();
         t.insert(id, region(1), 1).unwrap();
         assert_eq!(t.insert(id, region(1), 2), Err(2));
-        let past = RegionId {
-            slot: MAX_REGIONS,
-            generation: 1,
-        };
-        assert_eq!(t.insert(past, region(1), 3), Err(3));
+        assert_eq!(t.insert(RegionId(id.0 + 1), region(1), 3), Err(3));
+        assert_eq!(t.insert(RegionId(0), region(1), 4), Err(4));
+        assert_eq!(t.live(), 1);
     }
 
     #[test]
-    fn generations_wrap_past_zero()
+    fn identifiers_stop_short_of_the_sweepers()
     {
         let mut t: RegionTable<()> = RegionTable::new();
-        t.slots[0].generation = GENERATION_MASK;
-        let id = t.admit(1).unwrap();
-        assert_eq!((id.slot, id.generation), (0, 1));
+        t.next_id = SWEEPER_ID - 1;
+        let last = t.admit(1).expect("the last identifier");
+        assert_eq!(last, RegionId(SWEEPER_ID - 1));
+        assert_eq!(t.admit(1), None);
+        assert_eq!(t.admit(2), None);
+        t.insert(last, region(1), ()).unwrap();
+        assert_ne!(last.badge(), SWEEPER_BADGE);
     }
 
     #[test]
@@ -1508,15 +1590,150 @@ mod tests
         assert_eq!(t.kept(id), None);
         t.insert(id, region(3), 7).unwrap();
         assert_eq!(t.kept(id), Some(&7));
-        assert_eq!(
-            t.kept(RegionId {
-                generation: id.generation + 1,
-                ..id
-            }),
-            None
-        );
+        assert_eq!(t.kept(RegionId(id.0 + 1)), None);
         t.remove(id).unwrap();
         assert_eq!(t.kept(id), None);
+    }
+
+    /// Place one binding in `q`, making a queue keyed `*next_key` when
+    /// [`SweepQueues::place`] asks for one; the key bound, or `None` at
+    /// [`Placement::Full`].
+    fn bind(q: &mut SweepQueues, next_key: &mut u64) -> Option<u64>
+    {
+        let key = match q.place()
+        {
+            Placement::Queue(key) => key,
+            Placement::Grow(capacity) =>
+            {
+                let key = *next_key;
+                *next_key += 1;
+                assert!(q.add(key, capacity));
+                key
+            }
+            Placement::Full => return None,
+        };
+        assert!(q.bound(key));
+        Some(key)
+    }
+
+    #[test]
+    fn the_first_binding_makes_a_queue_and_each_full_one_the_next_at_twice_its_size()
+    {
+        let mut q = SweepQueues::new();
+        assert_eq!(q.place(), Placement::Grow(FIRST_SWEEP_QUEUE));
+        let mut key = 1;
+        for _ in 0..FIRST_SWEEP_QUEUE
+        {
+            assert_eq!(bind(&mut q, &mut key), Some(1));
+        }
+        assert_eq!(q.place(), Placement::Grow(2 * FIRST_SWEEP_QUEUE));
+        assert_eq!(bind(&mut q, &mut key), Some(2));
+        // A post on the first queue gives it room again, and it is placed
+        // first.
+        assert!(q.posted(1));
+        assert_eq!(q.place(), Placement::Queue(1));
+        assert_eq!(q.awaiting(), u64::from(FIRST_SWEEP_QUEUE));
+    }
+
+    #[test]
+    fn queues_grow_to_the_kernels_capacity_and_stop_at_their_bound()
+    {
+        let mut q = SweepQueues::new();
+        let mut capacity = FIRST_SWEEP_QUEUE;
+        for key in 1..=u64::from(MAX_SWEEP_QUEUES)
+        {
+            assert_eq!(q.place(), Placement::Grow(capacity));
+            assert!(q.add(key, capacity));
+            for _ in 0..capacity
+            {
+                assert!(q.bound(key));
+            }
+            assert!(!q.bound(key), "a full queue takes no binding");
+            capacity = (capacity * 2).min(syscall_abi::EVENT_QUEUE_MAX_CAPACITY);
+        }
+        assert_eq!(q.place(), Placement::Full);
+        assert!(!q.add(99, 64), "no queue past the bound");
+        assert_eq!(
+            q.awaiting(),
+            u64::from(FIRST_SWEEP_QUEUE) * ((1 << MAX_SWEEP_QUEUES) - 1)
+        );
+        // The kernel's cap holds the doubling, past the bound too.
+        let mut big = SweepQueues::new();
+        assert!(big.add(1, syscall_abi::EVENT_QUEUE_MAX_CAPACITY));
+        for _ in 0..syscall_abi::EVENT_QUEUE_MAX_CAPACITY
+        {
+            assert!(big.bound(1));
+        }
+        assert_eq!(
+            big.place(),
+            Placement::Grow(syscall_abi::EVENT_QUEUE_MAX_CAPACITY)
+        );
+    }
+
+    #[test]
+    fn a_queue_is_recorded_once_and_a_post_naming_none_awaiting_changes_nothing()
+    {
+        let mut q = SweepQueues::new();
+        assert!(!q.posted(1), "no queue");
+        assert!(q.add(1, 4));
+        assert!(!q.add(1, 4), "already recorded");
+        assert!(!q.add(2, 0), "an empty queue");
+        assert!(!q.posted(1), "nothing awaits");
+        assert!(!q.bound(2), "no such queue");
+        assert!(q.bound(1));
+        assert!(q.posted(1));
+        assert!(!q.posted(1));
+        assert_eq!(q.awaiting(), 0);
+        // A queue a binding awaits on stays recorded; an idle one is dropped.
+        assert!(q.bound(1));
+        assert!(!q.forget(1));
+        assert!(q.posted(1));
+        assert!(q.forget(1));
+        assert!(!q.forget(1));
+        assert_eq!(q.place(), Placement::Grow(FIRST_SWEEP_QUEUE));
+    }
+
+    // Defect caught: a bind that finds its queue without a free observer
+    // node, or a post that finds it without an entry, which would leave a
+    // dead client's region registered.
+    #[test]
+    fn no_queue_ever_awaits_past_its_capacity_in_any_interleaving()
+    {
+        // A seeded walk over binds and posts, the posts in any order.
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut q = SweepQueues::new();
+        let mut key = 1;
+        let mut awaiting: Vec<u64> = Vec::new();
+        for _ in 0..20_000
+        {
+            // Bind more often than post, so the queues grow.
+            if next() % 5 < 3
+            {
+                if let Some(k) = bind(&mut q, &mut key)
+                {
+                    awaiting.push(k);
+                }
+            }
+            else if !awaiting.is_empty()
+            {
+                let at = usize::try_from(next() % awaiting.len() as u64).unwrap();
+                assert!(q.posted(awaiting.swap_remove(at)));
+            }
+            assert!(q.queues.iter().all(|s| s.awaiting <= s.capacity));
+            assert_eq!(q.awaiting(), awaiting.len() as u64);
+        }
+        assert!(q.queues.len() > 1, "the walk grew the queues");
+        for k in awaiting
+        {
+            assert!(q.posted(k));
+        }
+        assert_eq!(q.awaiting(), 0);
     }
 
     /// Register a region through `badge` in `g`, keeping `kept` with it.
@@ -1524,7 +1741,7 @@ mod tests
     {
         let id = g.admit_region(badge).expect("region admitted");
         g.insert_region(id, region(badge), kept)
-            .expect("admitted slot free");
+            .expect("admitted identifier free");
         id
     }
 
@@ -1561,8 +1778,7 @@ mod tests
         for &i in &[ids[0], ids[2], ids[4]]
         {
             assert!(g.region(i).is_none());
-            // Retiring until the post its release owes, which frees the slot.
-            assert_eq!(g.post(i.correlator()), Post::Retired);
+            // The post its release owes names no region.
             assert_eq!(g.post(i.correlator()), Post::Stale);
         }
         // A whole-disk badge, a retired one, and a region's are not retired.
@@ -1579,7 +1795,7 @@ mod tests
     {
         /// `BLK_REGISTER_REGION` on the partition cap.
         Register,
-        /// `BLK_READ_INTO_MEMORY` or another request scoped by the badge.
+        /// `BLK_GET_GEOMETRY` or another request scoped by the badge.
         Transfer,
         /// `BLK_READ_REGION` on a region registered before any of these.
         RegionTransfer,

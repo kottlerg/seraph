@@ -425,7 +425,7 @@ framebuffer driver as sole userspace framebuffer owner), which can read the pixe
 `kprintln!` or `kprintln_fault!` line is a record the kernel log's reader receives — so a KASLR
 value printed through either becomes userspace-recoverable. These values, and every physical
 address a line carries, must be emitted **only** via the serial-only sinks (`kprintln_serial!` /
-`console::print_serial`; on the panic and NMI paths the lock-bypassing
+`console::print_serial`; on the panic, NMI and SBI SSE paths the lock-bypassing
 `console::panic_write_fmt` and `kprintln_nmi!` / `console::nmi_write_fmt`), never
 `kprintln!`, `kprintln_fault!` or `kprintln_direct!`, and never through any IPC channel or the
 kernel log. The physical addresses the kernel prints (the Phase 2 memory map, the device-tree

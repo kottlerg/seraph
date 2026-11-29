@@ -25,6 +25,8 @@ pub mod pmu;
 pub mod sbi;
 pub mod shadow_stack;
 pub mod speculation;
+#[cfg(not(test))]
+pub mod sse;
 pub mod syscall;
 pub mod timer;
 pub mod trap_frame;
@@ -83,12 +85,14 @@ pub fn sbi_forward(extension: u64, function: u64, a0: u64, a1: u64, a2: u64) -> 
 
 /// Allocate the riscv64 per-CPU tables sized to `cpu_count`: each CPU's IMSIC
 /// EID row (`aia::init_eid_storage`), which halts the boot when the bootloader
-/// reported no IMSIC. Called from `sched::init_per_cpu_storage` in Phase 4, after
-/// `kernel_mmio` is captured and before Phase 5 brings up AIA.
+/// reported no IMSIC, and each CPU's SSE record and guarded SSE stack
+/// (`sse::init_storage`). Called from `sched::init_per_cpu_storage` in Phase
+/// 4, after `kernel_mmio` is captured and before Phase 5 brings up AIA.
 #[cfg(not(test))]
 pub fn init_ap_percpu_storage(cpu_count: usize, allocator: &mut crate::mm::BuddyAllocator)
 {
     aia::init_eid_storage(cpu_count, allocator);
+    sse::init_storage(cpu_count, allocator);
 }
 
 // MMIO regions that must be direct-mapped during Phase 3 page-table setup

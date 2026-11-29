@@ -110,13 +110,16 @@ unsafe fn this_cpu_pmu<'a>() -> &'a mut CpuPmu
 }
 
 /// Describe this CPU's counters and leave its user counters stopped at zero,
-/// with no grant in effect. The boot CPU logs the description.
+/// with no grant in effect, then arm the hardlockup detector on the kernel's
+/// counter (`sched::hardlockup`). The boot CPU logs the description and the
+/// detector's state, an AP the detector's only when it did not arm.
 ///
 /// # Safety
 /// Ring 0 or S-mode on the CPU being initialised, with interrupts disabled,
 /// once, after its per-CPU pointer is installed and before it enters user
 /// mode; on x86-64 after `cpu::enable_smep_smap` cleared `CR4.PCE`, on
-/// riscv64 after `interrupts` wrote `scounteren`.
+/// riscv64 after `interrupts` wrote `scounteren`; after Phase 4 allocated
+/// the per-CPU storage.
 #[cfg(not(test))]
 #[expect(
     clippy::fn_params_excessive_bools,
@@ -147,6 +150,10 @@ pub unsafe fn init_this_cpu(boot: bool)
             crate::kprintln!("pmu: no counters");
         }
     }
+    // SAFETY: ring 0 or S-mode on this CPU with interrupts disabled, once,
+    // after the description above and Phase 4 (contract).
+    let armed = unsafe { crate::arch::current::pmu::arm_hardlockup(&pmu.arch) };
+    crate::sched::hardlockup::log_arming(boot, crate::arch::current::cpu::current_cpu(), armed);
 }
 
 /// This CPU's counters, [`Info::NONE`] for none.

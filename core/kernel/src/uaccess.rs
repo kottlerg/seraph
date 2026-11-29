@@ -46,8 +46,10 @@ pub enum RestartableError
 {
     /// The syscall fails with this error.
     Failed(SyscallError),
-    /// The user copy faulted; the dispatcher decides between delivering the
-    /// fault and failing with `InvalidAddress`.
+    /// The user copy faulted, or `SYS_MEMORY_WRITE`'s walk of its source
+    /// found a page no leaf maps readable, which a read would fault on; the
+    /// dispatcher decides between delivering the fault and failing with
+    /// `InvalidAddress`.
     Faulted(UserCopyFault),
 }
 

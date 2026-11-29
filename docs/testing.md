@@ -1813,9 +1813,9 @@ or body):
   one names it, so a change to the count it passes is on the surface); `kernel_reserve_pages` (the
   CPU-scaled kernel reserve); and the element types of the per-CPU arrays and slabs, today
   `PerCpuData`, `PerCpuScheduler`, `ThreadControlBlock` (through `MaybeUninit`), `TssWithIopb`,
-  `TagState`, `CpuRng`, `Acc`, `Sample`, `CpuDiag`, `SseHart`, `IdleWake`, `TlbShootdownRequest`,
-  `VectorRow`, `SlotEntry` (the riscv64 IMSIC identity rows, and each `VectorRow`'s entries),
-  `DeliveryGate`,
+  `TagState`, `CpuRng`, `Acc`, `Sample`, `CpuDiag`, `SseHart`, `HardlockupWatch`, `IdleWake`,
+  `TlbShootdownRequest`, `VectorRow`, `SlotEntry` (the riscv64 IMSIC identity rows, and each
+  `VectorRow`'s entries), `DeliveryGate`,
   `CoreSlot` (the per-CPU core key and index of the SMT topology), and `SyscallScratch` (the
   per-CPU syscall scratch buffer)
   (`git grep -n -E 'alloc_(zeroed|per_cpu)_slab::<|; MAX_CPUS\]' <head>` lists the arrays and
@@ -1901,7 +1901,8 @@ S='MAX_CPUS|AtomicCpuMask|MaskSource|mask_words|set_boot_cpu_count|alloc_zeroed_
 S="$S|init_storage|init_per_cpu_storage"
 S="$S|PerCpuSlab|alloc_per_cpu_slab"
 S="$S|kernel_reserve_pages|boot_cpu_count|PerCpuData|PerCpuScheduler|ThreadControlBlock"
-S="$S|TssWithIopb|TagState|CpuRng|Acc|Sample|CpuDiag|SseHart|TlbShootdownRequest|VectorRow"
+S="$S|TssWithIopb|TagState|CpuRng|Acc|Sample|CpuDiag|SseHart|HardlockupWatch"
+S="$S|TlbShootdownRequest|VectorRow"
 S="$S|CpuTopology"
 S="$S|SlotEntry|DeliveryGate|SyscallScratch|CoreSlot|IdleWake"
 S="$S|madt_cpu_ids|for_each_cpu|cpu_count|record_cpu_id|place_cpu_ids|place_hart_ids"

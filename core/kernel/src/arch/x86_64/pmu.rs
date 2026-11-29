@@ -385,10 +385,10 @@ pub unsafe fn apply_grant(_state: &ArchPmu, _reader: bool) {}
 
 // ── The hardlockup detector's counter ─────────────────────────────────────────
 
-/// One CPU's hardlockup counter as its NMI handler reads it, and its NMIs'
-/// back-to-back record ([`nmi_plan`]): an element of the `HARDLOCKUP` slab.
+/// One CPU's hardlockup counter as its NMI handler reads it, and the credit
+/// its NMIs keep ([`nmi_plan`]): an element of the `HARDLOCKUP` slab.
 /// Written by its CPU only: the counter's fields once, by [`arm_hardlockup`],
-/// before `armed` is set and before the overflow can interrupt; the record
+/// before `armed` is set and before the overflow can interrupt; the credit
 /// by that CPU's NMIs. Every field is atomic, so an NMI that interrupts the
 /// arming reads a consistent `armed`.
 #[cfg(not(test))]
@@ -407,11 +407,10 @@ pub struct HardlockupWatch
     status_msr: AtomicU32,
     status_bit: AtomicU64,
     reset_msr: AtomicU32,
-    /// The instruction pointer the CPU's last NMI interrupted.
-    last_rip: AtomicU64,
-    /// Whether the next back-to-back NMI that carries no source is the latched
-    /// second NMI of one that carried two, and so is dropped.
-    swallow: AtomicBool,
+    /// The NMIs this CPU's earlier NMIs owe: one for each NMI that served
+    /// both a backtrace request and the counter's overflow, spent by an NMI
+    /// that carries no source ([`nmi_plan`]).
+    credit: AtomicU32,
 }
 
 #[cfg(not(test))]
@@ -449,7 +448,7 @@ const _: () = assert!(
 );
 
 /// Allocate the per-CPU hardlockup slab for `cpu_count` CPUs, zero-filled
-/// (no CPU armed, no NMI recorded). Called from
+/// (no CPU armed, no credit). Called from
 /// [`super::init_ap_percpu_storage`] in Phase 4, before any CPU arms.
 #[cfg(not(test))]
 pub fn init_hardlockup_storage(cpu_count: usize, allocator: &mut crate::mm::BuddyAllocator)
@@ -613,7 +612,7 @@ pub unsafe fn arm_hardlockup(state: &ArchPmu) -> Result<u64, crate::sched::hardl
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NmiPlan
 {
-    /// Serve the sources the NMI carries, none for the latched NMI it drops.
+    /// Serve the sources the NMI carries, none for an NMI an earlier one owes.
     Serve
     {
         /// Print the frame for a pending backtrace request.
@@ -621,58 +620,64 @@ pub enum NmiPlan
         /// Run the hardlockup check on the counter's overflow, then re-arm
         /// it.
         overflow: bool,
-        /// The swallow mark the CPU's record keeps for its next NMI.
-        swallow: bool,
+        /// The credit the CPU's record keeps after this NMI.
+        credit: u32,
     },
-    /// Take the fatal hardware-NMI path: the NMI carries no known source.
+    /// Take the fatal hardware-NMI path: the NMI carries no known source and
+    /// no earlier NMI owes it.
     Fatal,
-}
-
-impl NmiPlan
-{
-    /// The swallow mark the CPU's record keeps for its next NMI.
-    #[must_use]
-    pub const fn swallow(self) -> bool
-    {
-        matches!(self, NmiPlan::Serve { swallow: true, .. })
-    }
 }
 
 /// The NMI-source decision. NMIs coalesce, so each NMI checks every source:
 /// `requested`, a pending backtrace request, and `overflowed`, the kernel's
-/// counter's overflow. An NMI that finds both leaves the second NMI latched
-/// behind it with nothing to find, which arrives back to back, at the same
-/// instruction; so it sets the swallow mark, and the next NMI that carries
-/// no source is dropped when it is `back_to_back` with the mark (`swallow`)
-/// set. Any other NMI that carries no source is fatal, as a hardware NMI
-/// always was. The mark lasts only through back-to-back NMIs.
+/// counter's overflow; `credit` counts the NMIs the CPU's earlier NMIs owe.
+///
+/// Each source raises one NMI edge, and an edge lands as an NMI only where
+/// none waits: one NMI is latched while the handler runs, and an edge that
+/// lands on a waiting one is lost into it (Intel SDM Vol. 3A § 6.7.1). An
+/// NMI that serves both sources so consumed at least one of their two edges
+/// and owes at most one NMI: it adds one credit. The owed NMI can be the one
+/// latched behind it or come at any later instruction, since a backtrace
+/// request is counted before its IPI is sent and no IPI's delivery is
+/// bounded in time (the x2APIC ICR reports no delivery, § 11.12.9), so the
+/// credit has no time window. An NMI that carries no source spends one
+/// credit and serves nothing; one with no source and no credit is fatal, as
+/// a hardware NMI always was. An NMI with a source keeps the credit: the
+/// owed edge may still be in flight.
+///
+/// The credit never exceeds the NMIs not yet planned (the request edges in
+/// flight, an NMI latched, and one taken that has not planned) plus the
+/// edges the hardware lost. Where the two edges coalesced none is owed, and
+/// the unspent credit spares one later NMI that carries no source, as a ping
+/// NMI the CPU loses leaves a request that spares one.
 #[must_use]
 #[expect(
     clippy::fn_params_excessive_bools,
-    reason = "four facts of one NMI, each a bit: the sources it found and the CPU's record"
+    reason = "two facts of one NMI, each a bit: the sources it found"
 )]
-pub const fn nmi_plan(
-    requested: bool,
-    overflowed: bool,
-    back_to_back: bool,
-    swallow: bool,
-) -> NmiPlan
+pub const fn nmi_plan(requested: bool, overflowed: bool, credit: u32) -> NmiPlan
 {
-    let mark = swallow && back_to_back;
     if requested || overflowed
     {
         NmiPlan::Serve {
             backtrace: requested,
             overflow: overflowed,
-            swallow: (requested && overflowed) || mark,
+            credit: if requested && overflowed
+            {
+                credit.saturating_add(1)
+            }
+            else
+            {
+                credit
+            },
         }
     }
-    else if mark
+    else if let Some(credit) = credit.checked_sub(1)
     {
         NmiPlan::Serve {
             backtrace: false,
             overflow: false,
-            swallow: false,
+            credit,
         }
     }
     else
@@ -681,9 +686,9 @@ pub const fn nmi_plan(
     }
 }
 
-/// What this CPU's NMI, which interrupted `rip` and took a backtrace request
-/// when `requested`, does ([`nmi_plan`]): reads whether the kernel's counter
-/// overflowed, and updates the CPU's back-to-back record.
+/// What this CPU's NMI, which took a backtrace request when `requested`,
+/// does ([`nmi_plan`]): reads whether the kernel's counter overflowed, and
+/// updates the credit the CPU's record keeps.
 ///
 /// # Safety
 /// NMI context on CPU `cpu`.
@@ -692,12 +697,12 @@ pub const fn nmi_plan(
     clippy::fn_params_excessive_bools,
     reason = "requested is data: whether this NMI took a backtrace request"
 )]
-pub unsafe fn nmi_sources(cpu: usize, rip: u64, requested: bool) -> NmiPlan
+pub unsafe fn nmi_sources(cpu: usize, requested: bool) -> NmiPlan
 {
     let Some(watch) = watch_of(cpu)
     else
     {
-        return nmi_plan(requested, false, false, false);
+        return nmi_plan(requested, false, 0);
     };
     let overflowed = watch.armed.load(Ordering::Acquire) && {
         let overflow = watch.overflow();
@@ -708,14 +713,12 @@ pub unsafe fn nmi_sources(cpu: usize, rip: u64, requested: bool) -> NmiPlan
         let value = unsafe { read_msr(overflow.msr(count)) };
         overflow.overflowed(value, width)
     };
-    let back_to_back = watch.last_rip.swap(rip, Ordering::Relaxed) == rip;
-    let plan = nmi_plan(
-        requested,
-        overflowed,
-        back_to_back,
-        watch.swallow.load(Ordering::Relaxed),
-    );
-    watch.swallow.store(plan.swallow(), Ordering::Relaxed);
+    // Relaxed: only this CPU's NMIs, which do not overlap, touch the credit.
+    let plan = nmi_plan(requested, overflowed, watch.credit.load(Ordering::Relaxed));
+    if let NmiPlan::Serve { credit, .. } = plan
+    {
+        watch.credit.store(credit, Ordering::Relaxed);
+    }
     plan
 }
 
@@ -752,47 +755,251 @@ pub unsafe fn rearm_hardlockup(cpu: usize)
 #[cfg(test)]
 mod tests
 {
+    use std::collections::BTreeSet;
+
     use super::*;
 
-    // Defect caught: an NMI that drops a source when two arrive together, a
-    // hardware NMI swallowed, or the latched second NMI taken as a hardware
-    // NMI, which halts the machine.
-    #[test]
-    fn every_source_is_taken_and_only_the_latched_nmi_is_swallowed()
+    /// Where the model's NMI handler is (`idt::nmi_handler`).
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum Step
     {
-        let serve = |backtrace, overflow, swallow| NmiPlan::Serve {
-            backtrace,
-            overflow,
-            swallow,
-        };
-        // One source: taken, no mark.
-        assert_eq!(
-            nmi_plan(true, false, false, false),
-            serve(true, false, false)
-        );
-        assert_eq!(
-            nmi_plan(false, true, false, false),
-            serve(false, true, false)
-        );
-        // Both: both taken, the mark set.
-        assert_eq!(nmi_plan(true, true, false, false), serve(true, true, true));
-        // The latched NMI after both: back to back, swallowed, the mark spent.
-        assert_eq!(
-            nmi_plan(false, false, true, true),
-            serve(false, false, false)
-        );
-        // No source: fatal unless back to back with the mark.
-        assert_eq!(nmi_plan(false, false, false, false), NmiPlan::Fatal);
-        assert_eq!(nmi_plan(false, false, true, false), NmiPlan::Fatal);
-        assert_eq!(nmi_plan(false, false, false, true), NmiPlan::Fatal);
-        // A back-to-back NMI with a source keeps the mark; one at another
-        // instruction ends it.
-        assert_eq!(nmi_plan(true, false, true, true), serve(true, false, true));
-        assert_eq!(
-            nmi_plan(false, true, false, true),
-            serve(false, true, false)
-        );
-        assert!(serve(true, true, true).swallow());
-        assert!(!NmiPlan::Fatal.swallow());
+        /// Taken: next it takes one pending request.
+        Entered,
+        /// The request taken or not: next it reads the overflow and plans
+        /// ([`nmi_plan`]).
+        Took
+        {
+            requested: bool
+        },
+        /// Served: next it returns (`iretq`).
+        Served,
+    }
+
+    /// One target CPU and the events around it. Each request is counted
+    /// (`interrupts::request_nmi_backtrace`'s increment) before its IPI's
+    /// edge lands; the counter's overflow sets its status and lands its edge;
+    /// a hardware NMI lands an edge. An edge lands as an NMI only where none
+    /// waits (one latched behind the NMI in service, or one not yet taken),
+    /// and is lost into a waiting one otherwise (Intel SDM Vol. 3A § 6.7.1).
+    #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+    #[expect(
+        clippy::struct_excessive_bools,
+        reason = "each flag is an independent fact of the modelled CPU (an event \
+                  happened, a status bit set, an edge waiting, a fatal plan), not \
+                  a mode an enum would name"
+    )]
+    struct World
+    {
+        /// The requests counted, and those whose edge landed, by bit.
+        counted: u8,
+        landed: u8,
+        /// The overflow happened; the hardware NMI's edge landed.
+        overflowed: bool,
+        hardware: bool,
+        /// The pending request count, the overflow status, the credit.
+        pending: u32,
+        status: bool,
+        credit: u32,
+        /// An edge waits to be taken.
+        waiting: bool,
+        /// The handler's step, `None` outside it.
+        step: Option<Step>,
+        /// Edges landed, edges lost, NMIs taken, frames printed, overflows
+        /// served.
+        edges: u32,
+        lost: u32,
+        nmis: u32,
+        frames: u32,
+        overflows: u32,
+        /// An NMI planned `Fatal`; nothing runs after it.
+        fatal: bool,
+    }
+
+    impl World
+    {
+        /// `self` with one more edge landed.
+        fn edge(mut self) -> Self
+        {
+            self.edges += 1;
+            if self.waiting
+            {
+                self.lost += 1;
+            }
+            self.waiting = true;
+            self
+        }
+
+        /// The NMIs not yet planned: the request edges counted and not yet
+        /// landed, an edge waiting, and an NMI taken that has not planned.
+        fn unplanned(self) -> u32
+        {
+            (self.counted & !self.landed).count_ones()
+                + u32::from(self.waiting)
+                + u32::from(matches!(self.step, Some(Step::Entered | Step::Took { .. })))
+        }
+    }
+
+    /// The events one exploration offers: `senders` requests, and a
+    /// hardware NMI when `hardware`.
+    struct Scenario
+    {
+        senders: u8,
+        hardware: bool,
+    }
+
+    /// Every state one event or one handler step leads to from `w` in
+    /// scenario `s`.
+    fn moves(w: World, s: &Scenario) -> Vec<World>
+    {
+        let mut next = Vec::new();
+        if w.fatal
+        {
+            return next;
+        }
+        for bit in (0..s.senders).map(|i| 1u8 << i)
+        {
+            if w.counted & bit == 0
+            {
+                let mut v = w;
+                v.counted |= bit;
+                v.pending += 1;
+                next.push(v);
+            }
+            else if w.landed & bit == 0
+            {
+                let mut v = w;
+                v.landed |= bit;
+                next.push(v.edge());
+            }
+        }
+        if !w.overflowed
+        {
+            let mut v = w;
+            v.overflowed = true;
+            v.status = true;
+            next.push(v.edge());
+        }
+        if s.hardware && !w.hardware
+        {
+            let mut v = w;
+            v.hardware = true;
+            next.push(v.edge());
+        }
+        let mut v = w;
+        match w.step
+        {
+            None if w.waiting =>
+            {
+                v.waiting = false;
+                v.nmis += 1;
+                v.step = Some(Step::Entered);
+                next.push(v);
+            }
+            None =>
+            {}
+            Some(Step::Entered) =>
+            {
+                v.step = Some(Step::Took {
+                    requested: w.pending > 0,
+                });
+                v.pending = w.pending.saturating_sub(1);
+                next.push(v);
+            }
+            Some(Step::Took { requested }) => match nmi_plan(requested, w.status, w.credit)
+            {
+                NmiPlan::Fatal =>
+                {
+                    v.fatal = true;
+                    next.push(v);
+                }
+                NmiPlan::Serve {
+                    backtrace,
+                    overflow,
+                    credit,
+                } =>
+                {
+                    v.frames += u32::from(backtrace);
+                    if overflow
+                    {
+                        v.overflows += 1;
+                        v.status = false;
+                    }
+                    v.credit = credit;
+                    v.step = Some(Step::Served);
+                    next.push(v);
+                }
+            },
+            Some(Step::Served) =>
+            {
+                v.step = None;
+                next.push(v);
+            }
+        }
+        next
+    }
+
+    /// Every state reachable from `w` into `seen`, and the final ones,
+    /// where nothing more can happen, into `ends`.
+    fn explore(w: World, s: &Scenario, seen: &mut BTreeSet<World>, ends: &mut Vec<World>)
+    {
+        if !seen.insert(w)
+        {
+            return;
+        }
+        let next = moves(w, s);
+        if next.is_empty()
+        {
+            ends.push(w);
+        }
+        for v in next
+        {
+            explore(v, s, seen, ends);
+        }
+    }
+
+    // Defect caught: an NMI an earlier NMI owes taken as a hardware NMI,
+    // which halts a CPU that is not wedged (the IPI of a request that an
+    // overflow NMI took landing after that NMI returned); a source dropped; a
+    // hardware NMI spared where the hardware lost no edge; a credit beyond
+    // the edges still to land and those the hardware lost.
+    #[test]
+    fn every_order_serves_each_source_and_halts_only_on_a_hardware_nmi()
+    {
+        for senders in 1..=2u8
+        {
+            for hardware in [false, true]
+            {
+                let mut seen = BTreeSet::new();
+                let mut ends = Vec::new();
+                let s = Scenario { senders, hardware };
+                explore(World::default(), &s, &mut seen, &mut ends);
+                // The credit's bound, in every state of every order.
+                for w in &seen
+                {
+                    assert!(w.credit <= w.unplanned() + w.lost, "credit past its bound");
+                }
+                assert!(!ends.is_empty());
+                for end in &ends
+                {
+                    if hardware
+                    {
+                        // Spared only where the hardware lost an edge.
+                        assert!(end.fatal || end.lost > 0, "hardware NMI spared");
+                        continue;
+                    }
+                    assert!(!end.fatal, "an owed NMI taken as a hardware NMI");
+                    assert_eq!((end.overflows, end.status), (1, false));
+                    assert_eq!(end.frames + end.pending, u32::from(senders));
+                    // What a lost edge leaves: a request or a credit, one each.
+                    assert!(end.pending + end.credit <= end.lost);
+                }
+                // The orders include the defect's: an overflow NMI took the
+                // request, returned, and the request's NMI came later.
+                assert!(
+                    seen.iter()
+                        .any(|w| w.credit == 1 && w.step.is_none() && !w.waiting)
+                );
+            }
+        }
     }
 }

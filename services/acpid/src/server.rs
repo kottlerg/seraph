@@ -722,7 +722,7 @@ fn receive(service: u64, mailbox: &Mailbox, work: &Sender<Work>) -> !
         }
         match power::decode(msg.label, msg.badge, msg.word(0), msg.word(1))
         {
-            Ok(Request::WaitEvent) => wait_event(mailbox, work, ipc_buf, &mut slot),
+            Ok(Request::WaitEvent) => wait_event(mailbox, work, service, ipc_buf, &mut slot),
             Ok(Request::QuerySleep(state)) =>
             {
                 reply_sleep_control(ask_sleep(state, work), &mut slot);
@@ -786,8 +786,17 @@ fn reply_sleep_control(control: Result<SleepControl, u64>, slot: &mut Reply)
 /// `WAIT_EVENT`: wait until an event is pending, or a later `WAIT_EVENT`
 /// supersedes this one, and reply. A delivered power-button press is
 /// cleared and the button enabled again; one whose reply fails, its caller
-/// gone, is posted again for the next `WAIT_EVENT`.
-fn wait_event(mailbox: &Mailbox, work: &Sender<Work>, ipc_buf: *mut u64, slot: &mut Reply)
+/// gone, is posted again for the next `WAIT_EVENT`. Either follows the
+/// reply, which reads its outcome, so the events' reply is sent first
+/// through `slot`, alone from a receiver's pooled slot, while a call waiting
+/// on `service` stays queued for the next free receiver.
+fn wait_event(
+    mailbox: &Mailbox,
+    work: &Sender<Work>,
+    service: u64,
+    ipc_buf: *mut u64,
+    slot: &mut Reply,
+)
 {
     let mut mail = mailbox.lock();
     if !mail.waitable
@@ -821,17 +830,16 @@ fn wait_event(mailbox: &Mailbox, work: &Sender<Work>, ipc_buf: *mut u64, slot: &
     let msg = IpcMessage::builder(acpid_errors::SUCCESS)
         .word(0, events)
         .build();
+    slot.set(msg);
     // SAFETY: `ipc_buf` is this thread's registered IPC buffer.
-    if unsafe { ipc::ipc_reply(&msg, ipc_buf) }.is_ok()
-    {
-        if events & acpid_labels::EVENT_POWER_BUTTON != 0
-        {
-            let _ = work.send(Work::Rearm);
-        }
-    }
-    else
+    unsafe { slot.flush(service, ipc_buf) };
+    if slot.undelivered()
     {
         mailbox.post(events);
+    }
+    else if events & acpid_labels::EVENT_POWER_BUTTON != 0
+    {
+        let _ = work.send(Work::Rearm);
     }
 }
 

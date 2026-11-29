@@ -425,10 +425,11 @@ so its threads send no `REGISTER_THREAD` and start without waiting on one
 The shared state is behind these locks:
 
 - The table lock guards the process table and the recent-exits ring (`process::Tables`). Its holder
-  makes syscalls that do not block on another process, the create reply among them (an
-  `ipc_reply`, made under the lock so a destroy marks the child either before the reply or after
-  it), and no IPC call but the two below; every other call, to memmgr for a child or for a verified
-  read's sender, to a file server, or to the crash decliner, is made after it is released. A
+  makes syscalls that do not block on another process, the create reply among them (sent alone
+  from the worker's `Reply::pooled` slot by its `flush`, under the lock so a destroy marks the
+  child either before the reply or after it), and no IPC call but the two below; every other call,
+  to memmgr for a child or for a verified read's sender, to a file server, or to the crash
+  decliner, is made after it is released. A
   verified read derives its copy of the sender's memmgr SEND under it, a syscall, and makes its
   calls with that copy after.
 - The death-set lock guards the death queues and their wait set. A bind that grows the set funds

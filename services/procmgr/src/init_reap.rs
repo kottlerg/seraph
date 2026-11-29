@@ -200,8 +200,9 @@ pub struct InitReapState
 /// `process::Tables`).
 static STATE: Mutex<InitReap<InitReapState>> = Mutex::new(InitReap::Empty);
 
-/// Reply to a refused handoff request and dispose of the caps it moved into
-/// procmgr's `CSpace` as `refusal` says.
+/// Refuse a handoff request through the worker's slot `reply`, and dispose
+/// of the caps it moved into procmgr's `CSpace` as `refusal` says. The
+/// refusal is left in the slot; a caller with work after it sends it first.
 ///
 /// A badged sender is not init: its caps are deleted and it gets
 /// `UNAUTHORIZED`. An un-badged sender gets `INVALID_ARGUMENT`, and its caps
@@ -215,7 +216,7 @@ static STATE: Mutex<InitReap<InitReapState>> = Mutex::new(InitReap::Empty);
 /// Init observes the error reply and aborts its handoff, so those caps are a
 /// one-shot leak on a failure-only path. After the reap no init mapping is
 /// left, and the caps are deleted.
-fn refuse(refusal: Refusal, caps: &[u64], ipc_buf: *mut u64)
+fn refuse(refusal: Refusal, caps: &[u64], reply: &mut Reply)
 {
     let (code, disposition) = match refusal
     {
@@ -233,7 +234,7 @@ fn refuse(refusal: Refusal, caps: &[u64], ipc_buf: *mut u64)
             );
         }
     }
-    reply(ipc_buf, code);
+    reply.set_status(code);
 }
 
 /// Handle a `REGISTER_INIT_TEARDOWN` IPC.
@@ -250,6 +251,7 @@ fn refuse(refusal: Refusal, caps: &[u64], ipc_buf: *mut u64)
 pub fn handle_register(
     req: &IpcMessage,
     ipc_buf: *mut u64,
+    service_ep: u64,
     deaths: &Mutex<DeathSet>,
     reply: &mut Reply,
 )
@@ -267,14 +269,14 @@ pub fn handle_register(
                 state.donate_caps.extend_from_slice(caps);
                 reply.set_status(procmgr_errors::SUCCESS);
             }
-            Err(refusal) => refuse(refusal, caps, ipc_buf),
+            Err(refusal) => refuse(refusal, caps, reply),
         }
         return;
     }
 
     if let Err(refusal) = guard.check_first_round(req.badge, caps.len())
     {
-        refuse(refusal, caps, ipc_buf);
+        refuse(refusal, caps, reply);
         return;
     }
     // `check_first_round` accepted exactly `FIRST_ROUND_CAPS` caps; any other
@@ -282,7 +284,7 @@ pub fn handle_register(
     let &[aspace, cspace, main_thread, logd_thread] = caps
     else
     {
-        refuse(Refusal::Invalid(CapDisposition::Keep), caps, ipc_buf);
+        refuse(Refusal::Invalid(CapDisposition::Keep), caps, reply);
         return;
     };
     // Bind a death-EQ observer on both init threads under the same
@@ -300,9 +302,13 @@ pub fn handle_register(
     };
     if !bound
     {
-        // The refusal and its log line follow the lock's release.
+        // The refusal and its log line follow the lock's release; the
+        // refusal is sent before the log line, alone from the worker's slot
+        // (`Reply::pooled`).
         drop(guard);
-        refuse(Refusal::Invalid(CapDisposition::Keep), caps, ipc_buf);
+        refuse(Refusal::Invalid(CapDisposition::Keep), caps, reply);
+        // SAFETY: ipc_buf is the worker's registered IPC buffer page.
+        unsafe { reply.flush(service_ep, ipc_buf) };
         std::os::seraph::log!(warn: "init-reap: thread_bind_notification failed; refusing handoff");
         return;
     }
@@ -321,7 +327,7 @@ pub fn handle_register(
 /// cap (init's, or svcmgr's mint source) is accepted, once, while the
 /// handoff is open. The message names no caps, so procmgr deletes any it
 /// moved, accepted or refused.
-pub fn handle_done(req: &IpcMessage, ipc_buf: *mut u64, reply: &mut Reply)
+pub fn handle_done(req: &IpcMessage, reply: &mut Reply)
 {
     let mut guard = STATE.lock().expect("init-reap state poisoned");
     match guard.done(req.badge)
@@ -331,7 +337,7 @@ pub fn handle_done(req: &IpcMessage, ipc_buf: *mut u64, reply: &mut Reply)
             crate::release_caps(req.caps());
             reply.set_status(procmgr_errors::SUCCESS);
         }
-        Err(refusal) => refuse(refusal, req.caps(), ipc_buf),
+        Err(refusal) => refuse(refusal, req.caps(), reply),
     }
 }
 
@@ -466,11 +472,4 @@ fn donate_to_memmgr(memmgr_ep: u64, caps: &[u64], ipc_buf: *mut u64) -> (u32, u6
         i = end;
     }
     (total_caps, total_pages, pool_total)
-}
-
-fn reply(ipc_buf: *mut u64, code: u64)
-{
-    let msg = IpcMessage::new(code);
-    // SAFETY: ipc_buf is the registered IPC buffer page.
-    let _ = unsafe { ipc::ipc_reply(&msg, ipc_buf) };
 }

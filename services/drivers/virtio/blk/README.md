@@ -335,10 +335,13 @@ mapping is derived, and a region record of its partition, identifier, device
 address, length and access, in a table on its heap that grows as regions are
 registered: the room for a region's record is reserved before the region is
 mapped, and its record and room go at its unregistration. Each partition
-holds at most `MAX_REGIONS_PER_PARTITION` (4) live regions, the whole-disk
-badge counting as one partition, and no other count bounds the table, so one
-disk's regions are bounded by its partitions (a GPT names at most 256) and
-the driver holds memory for the regions its clients registered alone.
+grant holds at most `MAX_REGIONS_PER_PARTITION` (4) live regions, the
+whole-disk badge counting as one, and no other count bounds the table, so
+the driver holds memory for the regions its clients registered alone. One
+disk's regions are bounded by the live grants on it and by devmgr's
+`MAX_MAPPINGS_PER_DEVICE`, which refuses a registration (`REGION_LIMIT`)
+even on a grant below its own 4; vfsd, the mount authority, keeps one live
+grant per partition, within that bound ([docs/limits.md](../../../../docs/limits.md)).
 Unmapping is synchronous:
 `BLK_UNREGISTER_REGION` replies only after `DMA_UNMAP` has, so no
 deferred-unmap window exists.

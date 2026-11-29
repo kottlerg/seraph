@@ -20,10 +20,17 @@
 //!
 //! The handler may interrupt any kernel code, its trap entry and exit
 //! included, so it trusts no register: [`sse_entry`] runs on the hart's own
-//! SSE stack (the record sits at its top), saves every register, and loads the
+//! SSE stack, whose top the record holds, saves every register, and loads the
 //! kernel's `tp` from the record. It takes no trap: a trap taken inside it
 //! would overwrite `sepc`, `SPP` and `SPIE`, which `sbi_sse_complete` reads,
 //! so the stub saves and restores them besides.
+//!
+//! Each SSE stack is a kernel stack above a guard page the direct map leaves
+//! unmapped (core/kernel/docs/memory-internals.md § Kernel Stack Guards), and
+//! the stub sets the hart's stack floor (`PerCpuData::kernel_stack_floor`) to
+//! its base for the handler's run and restores the interrupted context's
+//! after, so an overflow faults on the guard and the trap entry's floor check
+//! halts it.
 
 use crate::sched::PerCpuSlab;
 use crate::sched::hardlockup::NotArmed;
@@ -54,15 +61,19 @@ const SSTATUS_SPIE: u64 = 1 << 5;
 /// kernel's target feature set does not name it.
 const CSR_SCOUNTOVF: u16 = 0xDA0;
 
-/// One hart's detector state, at the top of its SSE stack, which the
-/// registration names as the event's entry argument. Written by its hart at
-/// arming, before the event is enabled, and read only by that hart after.
+/// One hart's detector state, which the registration names as the event's
+/// entry argument. Its stack top is written in Phase 4 ([`init_storage`]), the
+/// rest by its hart at arming, before the event is enabled; after that it is
+/// read only by that hart.
 #[repr(C, align(16))]
 pub struct SseHart
 {
     /// The hart's `PerCpuData`, the kernel's `tp`; at offset 0, where
     /// [`sse_entry`] loads it.
     percpu: u64,
+    /// The top of the hart's SSE stack, a direct-map address; at offset 8,
+    /// where [`sse_entry`] loads it.
+    stack_top: u64,
     /// The reserved counter's SBI index.
     index: u64,
     /// The reserved counter's bit in `scountovf`.
@@ -76,74 +87,135 @@ pub struct SseHart
     armed: core::sync::atomic::AtomicBool,
 }
 
-/// One hart's SSE stack, its record at the top.
-#[repr(C, align(16))]
-pub struct SseStack
-{
-    stack: [u8; crate::sched::KERNEL_STACK_PAGES * crate::mm::PAGE_SIZE],
-    hart: SseHart,
-}
+/// An SSE stack's size: a kernel stack's.
+const STACK_BYTES: usize = crate::sched::KERNEL_STACK_PAGES * crate::mm::PAGE_SIZE;
 
-/// The per-CPU SSE stack slab.
-const SSE_STACKS_SLAB: PerCpuSlab = PerCpuSlab::of::<SseStack>("SSE_STACKS");
+/// The per-CPU SSE record slab.
+const SSE_HARTS_SLAB: PerCpuSlab = PerCpuSlab::of::<SseHart>("SSE_HARTS");
 const _: () = assert!(
-    SSE_STACKS_SLAB.sized_at_every_width(),
-    "SSE_STACKS slab overflows"
+    SSE_HARTS_SLAB.sized_at_every_width(),
+    "SSE_HARTS slab overflows"
 );
 
-/// Base of the SSE stack slab, one [`SseStack`] per CPU; null until
+/// Base of the SSE record slab, one [`SseHart`] per CPU; null until
 /// [`init_storage`].
-static SSE_STACKS_PTR: core::sync::atomic::AtomicPtr<SseStack> =
+static SSE_HARTS_PTR: core::sync::atomic::AtomicPtr<SseHart> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 
 /// The registers [`sse_entry`] saves, in its frame on the SSE stack: `x`
 /// indexed by register number (`x[0]`, and `a6` and `a7`, which the
-/// firmware's entry overwrote and `sbi_sse_complete` restores, unused), then `sepc` and `sstatus` as
-/// the firmware left them, the interrupted pc and mode.
-#[repr(C)]
+/// firmware's entry overwrote and `sbi_sse_complete` restores, unused), then
+/// `sepc` and `sstatus` as the firmware left them, the interrupted pc and
+/// mode, then the interrupted context's stack floor.
+#[repr(C, align(16))]
 pub struct SseFrame
 {
     x: [u64; 32],
     sepc: u64,
     sstatus: u64,
+    floor: u64,
 }
 
 /// The frame's size, a multiple of 16 so the stack stays aligned.
 const FRAME_BYTES: usize = core::mem::size_of::<SseFrame>();
-const _: () = assert!(FRAME_BYTES == 272 && FRAME_BYTES % 16 == 0);
+const _: () = assert!(FRAME_BYTES == 288 && FRAME_BYTES % 16 == 0);
 const _: () = assert!(core::mem::offset_of!(SseHart, percpu) == 0);
+const _: () = assert!(core::mem::offset_of!(SseHart, stack_top) == 8);
 const _: () = assert!(core::mem::offset_of!(SseFrame, sepc) == 256);
 const _: () = assert!(core::mem::offset_of!(SseFrame, sstatus) == 264);
-const _: () = assert!(core::mem::offset_of!(SseStack, hart) % 16 == 0);
+const _: () = assert!(core::mem::offset_of!(SseFrame, floor) == 272);
 
-/// Allocate the SSE stack slab for `cpu_count` CPUs where the firmware has
-/// the SBI SSE extension, without which no hart arms and nothing is allocated.
-/// Called from `init_ap_percpu_storage` in Phase 4, before any hart arms.
+/// Allocate, where the firmware has the SBI SSE extension, without which no
+/// hart arms and nothing is allocated, the record slab for `cpu_count` CPUs
+/// and each CPU's SSE stack, carved as an idle stack is from its own buddy
+/// block above a guard page the direct map leaves unmapped
+/// (`sched::idle_block_layout`, `mm::stack_guard`), the pages below the guard
+/// given back. Called from `init_ap_percpu_storage` in Phase 4, while only the
+/// boot CPU runs and before the Phase-7 drain, before any hart arms. Halts
+/// when the buddy has no block or the guard cannot be unmapped.
 pub fn init_storage(cpu_count: usize, allocator: &mut crate::mm::BuddyAllocator)
 {
     if !super::pmu::probe(EXT_SSE)
     {
         return;
     }
-    let ptr = crate::sched::alloc_per_cpu_slab::<SseStack>(SSE_STACKS_SLAB, cpu_count, allocator);
-    SSE_STACKS_PTR.store(ptr, core::sync::atomic::Ordering::Release);
+    let harts = crate::sched::alloc_per_cpu_slab::<SseHart>(SSE_HARTS_SLAB, cpu_count, allocator);
+    let order = crate::sched::idle_block_order();
+    for cpu in 0..cpu_count
+    {
+        let block = allocator
+            .alloc(order)
+            .unwrap_or_else(|| crate::fatal("sse::init_storage: out of memory for an SSE stack"));
+        let (guard, stack_phys, spare) = crate::sched::idle_block_layout(block, order)
+            .unwrap_or_else(|| crate::fatal("sse::init_storage: SSE stack block too small"));
+        // SAFETY: the pages below the guard are this fresh block's, never
+        // reached, and the buddy is unsealed until Phase 7.
+        unsafe { allocator.free_range(block, spare) };
+        // SAFETY: Phase 4, only the boot CPU runs; the guard is this block's
+        // page, which nothing reaches through the direct map from here on.
+        if unsafe { crate::mm::stack_guard::hole_on_boot_cpu(guard) }.is_err()
+        {
+            crate::fatal("sse::init_storage: cannot unmap an SSE stack's guard page");
+        }
+        let stack_top =
+            crate::mm::paging::phys_to_virt(stack_phys).wrapping_add(STACK_BYTES as u64);
+        // SAFETY: the slab covers cpu_count records; cpu < cpu_count, and
+        // nothing reads the slab before SSE_HARTS_PTR is published below.
+        unsafe {
+            harts.add(cpu).write(SseHart {
+                percpu: 0,
+                stack_top,
+                index: 0,
+                overflow_bit: 0,
+                initial: 0,
+                armed: core::sync::atomic::AtomicBool::new(false),
+            });
+        }
+    }
+    SSE_HARTS_PTR.store(harts, core::sync::atomic::Ordering::Release);
+}
+
+/// Halt unless the direct map leaves out the guard page below each of the
+/// `cpu_count` SSE stacks, where [`init_storage`] allocated them. Called from
+/// the Phase-8 stack-guard check.
+#[cfg(not(test))]
+pub fn check_guards(cpu_count: usize)
+{
+    let harts = SSE_HARTS_PTR.load(core::sync::atomic::Ordering::Acquire);
+    if harts.is_null()
+    {
+        return;
+    }
+    for cpu in 0..cpu_count
+    {
+        // SAFETY: the slab holds one record for each of the boot's CPUs, and
+        // cpu is below their count; stack_top was written in Phase 4 and is
+        // never written again.
+        let top = unsafe { (*harts.add(cpu)).stack_top };
+        // The guard page lies directly below the stack's pages, inside the
+        // block init_storage allocated, so the subtraction does not wrap.
+        let guard = crate::mm::paging::virt_to_phys(top)
+            .wrapping_sub(STACK_BYTES as u64)
+            .wrapping_sub(crate::mm::PAGE_SIZE as u64);
+        if crate::mm::stack_guard::is_mapped(guard)
+        {
+            crate::fatal("Phase 8: an SSE stack's guard page is mapped");
+        }
+    }
 }
 
 /// This hart's record, or null before [`init_storage`].
 fn this_hart() -> *mut SseHart
 {
-    let base = SSE_STACKS_PTR.load(core::sync::atomic::Ordering::Acquire);
+    let base = SSE_HARTS_PTR.load(core::sync::atomic::Ordering::Acquire);
     if base.is_null()
     {
         return core::ptr::null_mut();
     }
     let cpu = super::cpu::current_cpu() as usize;
-    // SAFETY: the slab holds one SseStack for each of the boot's CPUs, and
+    // SAFETY: the slab holds one SseHart for each of the boot's CPUs, and
     // current_cpu is below their count.
-    let stack = unsafe { base.add(cpu) };
-    // SAFETY: stack is this hart's element of the live slab; the projection
-    // makes no reference.
-    unsafe { &raw mut (*stack).hart }
+    unsafe { base.add(cpu) }
 }
 
 /// Arm the detector on this hart for the reserved counter of SBI index
@@ -151,7 +223,8 @@ fn this_hart() -> *mut SseHart
 /// for the `Cycles` event, at `period` cycles: record them, register the
 /// event at [`sse_entry`] with the record as its argument, enable it,
 /// unmask the hart, and start the counter. On a refusal the event is
-/// unregistered, which gives the overflow interrupt back to S-mode.
+/// released ([`release_event`]), which gives the overflow interrupt back to
+/// S-mode.
 ///
 /// # Errors
 /// The step the firmware refused, and its error.
@@ -173,19 +246,16 @@ pub unsafe fn arm(index: u8, offset: u16, width: u8, period: u64) -> Result<(), 
     let percpu = unsafe { crate::percpu::this_cpu() };
     let initial = crate::sched::hardlockup::initial_value(period, width);
     // SAFETY: hart is this hart's record, which nothing else reads before the
-    // event is enabled below.
+    // event is enabled below; its stack top, written in Phase 4, is kept.
     unsafe {
-        hart.write(SseHart {
-            percpu: percpu as u64,
-            index: u64::from(index),
-            overflow_bit: 1 << offset,
-            initial,
-            armed: core::sync::atomic::AtomicBool::new(false),
-        });
+        (*hart).percpu = percpu as u64;
+        (*hart).index = u64::from(index);
+        (*hart).overflow_bit = 1 << offset;
+        (*hart).initial = initial;
     }
     let entry = sse_entry as *const () as u64;
     let refused = |reason, error| {
-        let _ = sbi_call(EXT_SSE, FID_UNREGISTER, EVENT_LOCAL_PMU_OVERFLOW, 0, 0);
+        release_event();
         Err(NotArmed { reason, error })
     };
     let ret = sbi_call(
@@ -312,29 +382,39 @@ pub fn restart() -> bool
     ret.error == 0 || ret.error == ALREADY_STARTED
 }
 
-/// Stop the detector on this hart after its counter was lost: unregister the
-/// event, which gives the overflow interrupt back to S-mode, where it stays
-/// disabled, so a user counter's overflow raises nothing that a handler would
-/// have to clear.
+/// Disable the event and unregister it, the order the SSE state machine
+/// takes an enabled event back to unused in (an enabled event refuses
+/// unregistering); a step the event's state makes moot, disabling an event
+/// never enabled, is refused and changes nothing.
+fn release_event()
+{
+    use super::sbi::sbi_call;
+    let _ = sbi_call(EXT_SSE, FID_DISABLE, EVENT_LOCAL_PMU_OVERFLOW, 0, 0);
+    let _ = sbi_call(EXT_SSE, FID_UNREGISTER, EVENT_LOCAL_PMU_OVERFLOW, 0, 0);
+}
+
+/// Stop the detector on this hart after its counter was lost: release the
+/// event ([`release_event`]), which gives the overflow interrupt back to
+/// S-mode, where it stays disabled, so a user counter's overflow raises
+/// nothing that a handler would have to clear.
 ///
 /// # Safety
 /// S-mode on this hart with interrupts disabled, outside the event's handler.
 pub unsafe fn disarm()
 {
-    use super::sbi::sbi_call;
     if let Some(hart) = armed_hart()
     {
         hart.armed
             .store(false, core::sync::atomic::Ordering::Relaxed);
-        let _ = sbi_call(EXT_SSE, FID_DISABLE, EVENT_LOCAL_PMU_OVERFLOW, 0, 0);
-        let _ = sbi_call(EXT_SSE, FID_UNREGISTER, EVENT_LOCAL_PMU_OVERFLOW, 0, 0);
+        release_event();
     }
 }
 
-/// The SSE entry: switch to the hart's SSE stack, whose record is in `a7`,
-/// save every register and `sepc`/`sstatus`, load the kernel's `tp` from
-/// the record, run [`sse_handler`], restore them all, and complete the event,
-/// which resumes the interrupted context.
+/// The SSE entry: switch to the hart's SSE stack, whose top its record in
+/// `a7` holds, save every register and `sepc`/`sstatus`, load the kernel's
+/// `tp` from the record, set the hart's stack floor to the SSE stack's base,
+/// run [`sse_handler`], restore the floor and the rest, and complete the
+/// event, which resumes the interrupted context.
 ///
 /// # Safety
 /// Entered only by the firmware's delivery of the event this module
@@ -343,46 +423,59 @@ pub unsafe fn disarm()
 unsafe extern "C" fn sse_entry() -> !
 {
     core::arch::naked_asm!(
-        "addi a7, a7, -{frame}",
-        "sd x1, 8(a7)",
-        "sd x2, 16(a7)",
-        "sd x3, 24(a7)",
-        "sd x4, 32(a7)",
-        "sd x5, 40(a7)",
-        "sd x6, 48(a7)",
-        "sd x7, 56(a7)",
-        "sd x8, 64(a7)",
-        "sd x9, 72(a7)",
-        "sd x10, 80(a7)",
-        "sd x11, 88(a7)",
-        "sd x12, 96(a7)",
-        "sd x13, 104(a7)",
-        "sd x14, 112(a7)",
-        "sd x15, 120(a7)",
-        "sd x18, 144(a7)",
-        "sd x19, 152(a7)",
-        "sd x20, 160(a7)",
-        "sd x21, 168(a7)",
-        "sd x22, 176(a7)",
-        "sd x23, 184(a7)",
-        "sd x24, 192(a7)",
-        "sd x25, 200(a7)",
-        "sd x26, 208(a7)",
-        "sd x27, 216(a7)",
-        "sd x28, 224(a7)",
-        "sd x29, 232(a7)",
-        "sd x30, 240(a7)",
-        "sd x31, 248(a7)",
-        "mv sp, a7",
-        // a1 = the record, at the stack's top; tp = its PerCpuData.
-        "addi a1, sp, {frame}",
+        // a6 = the frame's base, below the stack top the record holds (a6, the
+        // hart id, and a7 are the firmware's, restored at completion).
+        "ld a6, 8(a7)",
+        "addi a6, a6, -{frame}",
+        "sd x1, 8(a6)",
+        "sd x2, 16(a6)",
+        "sd x3, 24(a6)",
+        "sd x4, 32(a6)",
+        "sd x5, 40(a6)",
+        "sd x6, 48(a6)",
+        "sd x7, 56(a6)",
+        "sd x8, 64(a6)",
+        "sd x9, 72(a6)",
+        "sd x10, 80(a6)",
+        "sd x11, 88(a6)",
+        "sd x12, 96(a6)",
+        "sd x13, 104(a6)",
+        "sd x14, 112(a6)",
+        "sd x15, 120(a6)",
+        "sd x18, 144(a6)",
+        "sd x19, 152(a6)",
+        "sd x20, 160(a6)",
+        "sd x21, 168(a6)",
+        "sd x22, 176(a6)",
+        "sd x23, 184(a6)",
+        "sd x24, 192(a6)",
+        "sd x25, 200(a6)",
+        "sd x26, 208(a6)",
+        "sd x27, 216(a6)",
+        "sd x28, 224(a6)",
+        "sd x29, 232(a6)",
+        "sd x30, 240(a6)",
+        "sd x31, 248(a6)",
+        "mv sp, a6",
+        // a1 = the record; tp = its PerCpuData.
+        "mv a1, a7",
         "ld tp, 0(a1)",
+        // The interrupted context's floor goes to the frame, the SSE stack's
+        // base to the hart's floor.
+        "ld t0, {floor}(tp)",
+        "sd t0, 272(sp)",
+        "ld t0, 8(a1)",
+        "li t1, {stack_bytes}",
+        "sub t0, t0, t1",
+        "sd t0, {floor}(tp)",
         "csrr t0, sepc",
         "sd t0, 256(sp)",
         "csrr t0, sstatus",
         "sd t0, 264(sp)",
         "mv a0, sp",
         "call {handler}",
+        "ld t0, 272(sp)",
+        "sd t0, {floor}(tp)",
         "ld t0, 256(sp)",
         "csrw sepc, t0",
         "ld t0, 264(sp)",
@@ -423,6 +516,8 @@ unsafe extern "C" fn sse_entry() -> !
         "ecall",
         "unimp",
         frame = const FRAME_BYTES,
+        floor = const crate::percpu::PERCPU_KERNEL_STACK_FLOOR_OFFSET,
+        stack_bytes = const STACK_BYTES,
         handler = sym sse_handler,
         ext = const EXT_SSE,
         complete = const FID_COMPLETE,
@@ -442,8 +537,8 @@ extern "C" fn sse_handler(frame: *const SseFrame, hart: *const SseHart)
     // SAFETY: sse_entry passes its frame, on this hart's SSE stack and live
     // for the call.
     let frame = unsafe { &*frame };
-    // SAFETY: sse_entry passes the record the registration named, at the top
-    // of this hart's SSE stack, written before the event was enabled.
+    // SAFETY: sse_entry passes the record the registration named, this
+    // hart's, written before the event was enabled.
     let hart = unsafe { &*hart };
     if !hart.armed.load(core::sync::atomic::Ordering::Relaxed)
     {

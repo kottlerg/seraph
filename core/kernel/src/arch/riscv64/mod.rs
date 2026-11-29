@@ -85,8 +85,9 @@ pub fn sbi_forward(extension: u64, function: u64, a0: u64, a1: u64, a2: u64) -> 
 
 /// Allocate the riscv64 per-CPU tables sized to `cpu_count`: each CPU's IMSIC
 /// EID row (`aia::init_eid_storage`), which halts the boot when the bootloader
-/// reported no IMSIC, and each CPU's SSE stack (`sse::init_storage`). Called from `sched::init_per_cpu_storage` in Phase 4, after
-/// `kernel_mmio` is captured and before Phase 5 brings up AIA.
+/// reported no IMSIC, and each CPU's SSE record and guarded SSE stack
+/// (`sse::init_storage`). Called from `sched::init_per_cpu_storage` in Phase
+/// 4, after `kernel_mmio` is captured and before Phase 5 brings up AIA.
 #[cfg(not(test))]
 pub fn init_ap_percpu_storage(cpu_count: usize, allocator: &mut crate::mm::BuddyAllocator)
 {

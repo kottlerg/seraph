@@ -263,24 +263,25 @@ unsafe fn idle_stack_top_slot(cpu: usize) -> *mut u64
     unsafe { base.add(cpu) }
 }
 
-/// Order of the buddy block an idle-thread kernel stack is carved from: the
-/// smallest `2^order >= KERNEL_STACK_PAGES + 1`, the stack and its guard page.
-/// With `KERNEL_STACK_PAGES = 4` this is order 3.
+/// Order of the buddy block an idle-thread kernel stack, and each riscv64 SSE
+/// stack (`arch::riscv64::sse`), is carved from: the smallest
+/// `2^order >= KERNEL_STACK_PAGES + 1`, the stack and its guard page. With
+/// `KERNEL_STACK_PAGES = 4` this is order 3.
 #[cfg(not(test))]
-const fn idle_block_order() -> usize
+pub(crate) const fn idle_block_order() -> usize
 {
     (KERNEL_STACK_PAGES + 1)
         .next_power_of_two()
         .trailing_zeros() as usize
 }
 
-/// An idle stack's place in its buddy block of `2^order` pages at `block`:
+/// An idle or SSE stack's place in its buddy block of `2^order` pages at `block`:
 /// `(guard, stack_base, spare_bytes)`. The stack is the block's top
 /// `KERNEL_STACK_PAGES` pages, the guard the page below it, and the
 /// `spare_bytes` below the guard, from `block`, go back to the buddy. `None`
 /// when the block has no room for the stack and its guard, or its end passes
 /// the physical address space.
-const fn idle_block_layout(block: u64, order: usize) -> Option<(u64, u64, u64)>
+pub(crate) const fn idle_block_layout(block: u64, order: usize) -> Option<(u64, u64, u64)>
 {
     let page = PAGE_SIZE as u64;
     // The guard's page index within the block: every page below the stack and

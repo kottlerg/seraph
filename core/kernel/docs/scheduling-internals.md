@@ -2341,7 +2341,8 @@ CPU's kernel counter ([perfmon.md](perfmon.md) § The kernel counter) counts ker
 overflows after `hardlockup::PERIOD_SECONDS`, 2 s, of them, and its overflow interrupts the CPU
 whatever its interrupt-enable state: on riscv64 the SBI Supervisor Software Events (SSE) local PMU
 overflow event, which the firmware delivers to `arch::riscv64::sse`'s entry on a stack of the hart's
-own (the per-CPU `SSE_STACKS` slab) whatever `sstatus.SIE` holds; on x86-64 nothing yet, and the
+own, a kernel stack above a guard page with its record in the per-CPU `SSE_HARTS` slab, whatever
+`sstatus.SIE` holds; on x86-64 nothing yet, and the
 CPU reports `unsupported`. The handler re-arms the counter on every overflow and calls
 `hardlockup::on_overflow`, which fires (`hardlockup::fires`, host-tested) when the interrupted
 context ran in kernel mode with interrupts masked and the CPU's own `tick_heartbeat` is older than

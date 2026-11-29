@@ -2390,8 +2390,9 @@ unsafe fn panic_context_dump()
 }
 
 /// Halt unless the direct map leaves out the handoff stack's guard page (when
-/// Phase 3 found one, `mm::paging::handoff_guard_phys`) and each of the
-/// `cpu_count` idle stacks' guard pages, then report the guard-table reserve
+/// Phase 3 found one, `mm::paging::handoff_guard_phys`), each of the
+/// `cpu_count` idle stacks' guard pages, and on riscv64 each SSE stack's
+/// (`arch::riscv64::sse::check_guards`), then report the guard-table reserve
 /// (`mm::stack_guard`).
 #[cfg(not(test))]
 fn check_stack_guards(cpu_count: usize)
@@ -2414,6 +2415,8 @@ fn check_stack_guards(cpu_count: usize)
             fatal("Phase 8: an idle stack's guard page is mapped");
         }
     }
+    #[cfg(target_arch = "riscv64")]
+    arch::current::sse::check_guards(cpu_count);
     kprintln!(
         "stack guards: {} of {} guard tables left",
         mm::stack_guard::remaining_frames(),

@@ -316,11 +316,11 @@ Retype-based kernel object memory, which replaces a kernel heap, is specified in
 subsystem's per-CPU state is described in [entropy.md](entropy.md).
 
 **Failure mode:** a failed per-CPU storage, guard-table reserve, frame map table, or `CSpace`
-registry allocation, an idle stack's guard page the direct map cannot unmap, or a CPU's
+registry allocation, an idle or SSE stack's guard page the direct map cannot unmap, or a CPU's
 shadow-stack page it cannot give the shadow-stack encoding, halts the kernel.
 
-**Completion criterion:** the guard-table reserve, per-CPU storage (each idle stack's guard
-page unmapped), the frame map table, and the `CSpace` registry are allocated; there is no
+**Completion criterion:** the guard-table reserve, per-CPU storage (each idle and SSE stack's
+guard page unmapped), the frame map table, and the `CSpace` registry are allocated; there is no
 kernel allocator to activate.
 
 ---
@@ -715,7 +715,8 @@ The scratch pages and bundle layout are described in
    cspace_layout so init sees the cap through the standard CSpace
    handoff in Phase 9.
 8. Check that the direct map leaves out the handoff stack's guard page (when Phase 3 found
-   one) and every idle stack's guard page, and emit the guard-table reserve's use
+   one), every idle stack's guard page, and on riscv64 every SSE stack's guard page, and emit
+   the guard-table reserve's use
    ("stack guards: N of M guard tables left"; [memory-internals.md](memory-internals.md)
    § Kernel Stack Guards).
 ```
@@ -989,7 +990,7 @@ through its drain until a teardown commits `Exited` over it (see
 | 1 | Early console; platform feature gate | Halt: missing required baseline feature (no console is non-fatal) |
 | 2 | Free physical ranges from memory map | Halt: no usable RAM |
 | 3 | Kernel page tables + direct map; buddy allocator populated | Halt: no free range holds the page-table carve; table frames exhausted; direct map would overlap the kernel image window; BootInfo.device_tree names no valid FDT blob |
-| 4 | Typed-memory cap surface; guard-table reserve; per-CPU storage; frame map table; `CSpace` registry | Halt: guard-table reserve, per-CPU storage, frame map table, or `CSpace` registry allocation failed; an idle stack's guard page not unmapped; a CPU's shadow-stack page not converted |
+| 4 | Typed-memory cap surface; guard-table reserve; per-CPU storage; frame map table; `CSpace` registry | Halt: guard-table reserve, per-CPU storage, frame map table, or `CSpace` registry allocation failed; an idle or SSE stack's guard page not unmapped; a CPU's shadow-stack page not converted |
 | 5 | CPU hardware (IDT/GDT/TSS/stvec); x86-64 shadow stacks where present; seed entropy pool | Halt: hardware initialisation failure |
 | 6 | Platform resource validation | Halt: null entries with non-zero count, or entries slice outside Usable/Loaded memory; malformed or RAM-intersecting entries skipped |
 | 7 | Capability system + root CSpace | Halt: OOM; boot descriptors exceed the InitInfo region ceiling; drained RAM extents or boot capabilities exceed the InitInfo descriptor capacity |

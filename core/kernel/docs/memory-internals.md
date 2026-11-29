@@ -747,6 +747,10 @@ an overflow faults instead of writing the memory beneath the stack. The holes
   live, and no hole is made). The frame is never handed out, so the hole is permanent.
 - Each idle stack's guard, holed in Phase 4 while only the boot CPU runs (a local flush
   suffices). Permanent.
+- On riscv64, each SSE stack's guard, the stack the hardlockup detector's handler runs on
+  (`arch/riscv64/sse.rs`, [scheduling-internals.md](scheduling-internals.md) § Softlockup
+  Watchdog), carved and holed in Phase 4 as an idle stack's is, where the firmware has the
+  SBI SSE extension. Permanent.
 - Each Thread slab's guard page, holed when the thread is created and mapped again when
   its slab is freed, before the page returns to its Memory capability. The page is the
   caller's memory, debited with the rest of the slab, and unusable while the thread
@@ -800,7 +804,9 @@ switches to a static overflow stack and halts (`interrupts::kernel_stack_overflo
 instead of nesting faults until the frames pass the guard. `context::switch` writes the
 incoming thread's floor (`SavedState::stack_floor`) at its stack-pointer swap, so no trap
 sees one stack with another's floor; the boot sets the handoff stack's and each AP's idle
-stack's before their first switch ([arch-interface.md](arch-interface.md) § `context`).
+stack's before their first switch ([arch-interface.md](arch-interface.md) § `context`). The
+SSE entry, which runs on a stack of its own, sets the floor to that stack's base for the
+handler's run and restores the interrupted context's floor before it completes the event.
 
 A frame larger than a page could step over a single guard page. Each architecture keeps
 every overflow on the guard by its own means:
@@ -825,8 +831,8 @@ every overflow on the guard by its own means:
   per-CPU syscall scratch buffer (`syscall::scratch`), not on the stack, and boot builds
   its large structures in place, in the memory they are handed over in.
 
-Phase 8 halts unless the handoff stack's guard (when Phase 3 found one) and every idle
-stack's guard are unmapped.
+Phase 8 halts unless the handoff stack's guard (when Phase 3 found one), every idle
+stack's guard and every riscv64 SSE stack's guard are unmapped.
 
 ### Shadow-Stack Pages
 

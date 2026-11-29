@@ -1296,10 +1296,13 @@ second wedges the BSP, which an AP reports.
 Two spin boots follow, which check the hardlockup detector (detector 4 of [scheduling-internals.md §
 Softlockup Watchdog](../core/kernel/docs/scheduling-internals.md#softlockup-watchdog)): the all-CPU
 wedge, which no heartbeat check can see. Each boot reads the detector's boot line
-(`hardlockup: armed` or `hardlockup: not armed reason=`), writes a jump to itself over `halt_loop`'s
-halt instruction in the first stop (`j .` over riscv64's `wfi`, `jmp .` over x86_64's `hlt`), so a
-CPU moved there spins in the kernel with interrupts masked, counting cycles, and moves every CPU,
-each found in the idle halt in the same stop, to `halt_loop`. It checks each CPU's own frame line
+(`hardlockup: armed` or `hardlockup: not armed reason=`) and, in a stop that finds every CPU in
+the idle halt, writes a jump to itself over `halt_loop`'s halt instruction (`j .` over riscv64's
+`wfi`, `jmp .` over x86_64's `hlt`), so a CPU moved there spins in the kernel with interrupts
+masked, counting cycles, and moves every CPU to `halt_loop`. It reads and writes `halt_loop`
+through one of those CPUs, selected: QEMU translates a debug access through the selected CPU's
+current mode, and a CPU stopped in user mode, or on riscv64 in the firmware's M-mode, does not
+translate the kernel's addresses. It checks each CPU's own frame line
 (`SSE FRAME` on riscv64, `NMI BACKTRACE` on x86_64), with its pc inside `halt_loop`, before that
 CPU's `watchdog: cpuN hardlocked` line, and one dump. One boot runs at the case's CPU count and one
 at a single CPU. A boot whose detector did not arm for a reason of the platform (`no-sscofpmf`,

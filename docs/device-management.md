@@ -729,10 +729,11 @@ sets the function's Interrupt Disable in both cases. Each vector is one `Interru
 copy carries `RIGHTS_IRQ_NOTIFY` only and which the driver binds with `SYS_IRQ_REGISTER` in mode 0.
 A step that fails at the bind (a mint, a message that does not fit, an interrupt file, the table's
 pages, the configuration page) falls back: MSI-X to MSI when the function has it, else to the wired
-line, and MSI to the wired line. A step that fails after it
-mapped an interrupt file is the exception: the domain keeps the file until it is blocked (`UNMAP`
-refuses it), so a fallback would leave the device reaching a hart's file no target of its own sits
-on, and devmgr refuses the bind instead, which blocks the domain. When it withdraws the driver
+line, and MSI to the wired line. A step that fails after it mapped an interrupt file, or whose
+`MAP_MSI` failed with `HARDWARE_TIMEOUT` (the IOMMU driver may have died after mapping it), is the
+exception: the domain keeps a mapped file until it is blocked (`UNMAP` refuses it), so a fallback
+would leave the device reaching a hart's file no target of its own sits on, and devmgr refuses the
+bind instead, which blocks the domain. When it withdraws the driver
 devmgr clears MSI Enable, and MSI-X Enable with Function Mask set, beside Interrupt Disable, before
 the declared reset; it deletes its cap on the table's pages, and a target is freed once no cap to it
 remains. The table's entries keep their messages until the next bind masks and rewrites them before

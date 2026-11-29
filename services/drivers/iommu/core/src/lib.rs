@@ -171,7 +171,14 @@ pub trait Backend
     /// `domain`, reachable by the device as `access` allows.
     ///
     /// # Errors
-    /// As [`Self::init_unit`]; nothing is installed on an error.
+    /// As [`Self::init_unit`]. Nothing is installed on an error other than
+    /// [`BackendError::Timeout`]. After a `Timeout` the outcome is unknown:
+    /// the unit did not complete the flush or invalidation that follows the
+    /// table writes, so the range, or the part of it a failed map wrote and
+    /// undid, may stay reachable through the unit's caches, and the caller
+    /// treats the range as reachable (devmgr keeps its hold,
+    /// docs/device-management.md § DMA-Safe Teardown). An undo cannot restore
+    /// the promise, since it needs the invalidation that timed out.
     fn map(
         &mut self,
         domain: &mut Self::Domain,
@@ -186,7 +193,12 @@ pub trait Backend
     /// writes to it reach it (`iommu_labels::MAP_MSI`).
     ///
     /// # Errors
-    /// As [`Self::init_unit`], nothing being installed on an error;
+    /// As [`Self::init_unit`], nothing being installed on an error,
+    /// [`BackendError::Timeout`] included: unlike a [`Self::map`] of a
+    /// range, the map of one page fails only before it writes the page's one
+    /// leaf entry, and a success needs no command after that write, so a
+    /// `Timeout` comes only from the invalidation after a failed map, which
+    /// left no entry the device can reach the page through.
     /// [`BackendError::Invalid`] from a family whose MSIs its DMA
     /// translation does not reach.
     fn map_msi(&mut self, domain: &mut Self::Domain, file: u64) -> Result<(), BackendError>;

@@ -327,18 +327,21 @@ fn init_device(transport: &PciTransport) -> Geometry
     };
 
     // Both fields lie in the device configuration region the device reports;
-    // a region too short for one is refused, never read past, and the 64-bit
-    // capacity is read whole or not at all.
+    // a region too short for one is refused, never read past. The capacity's
+    // two words and the block size are read in one read between two reads of
+    // the configuration generation, so they come from one configuration
+    // (`VirtIO` 1.2 § 2.5.1).
     let config = || {
-        let blk_size = if features & virtio_blk::VIRTIO_BLK_F_BLK_SIZE == 0
+        if features & virtio_blk::VIRTIO_BLK_F_BLK_SIZE == 0
         {
-            None
+            Ok::<_, ConfigError>((transport.config_read_u64(0)?, None))
         }
         else
         {
-            Some(transport.config_read_u32(virtio_blk::CONFIG_BLK_SIZE_OFFSET)?)
-        };
-        Ok::<_, ConfigError>((transport.config_read_u64(0)?, blk_size))
+            let [lo, hi, blk_size] =
+                transport.config_read_words([0, 4, virtio_blk::CONFIG_BLK_SIZE_OFFSET])?;
+            Ok((u64::from(lo) | (u64::from(hi) << 32), Some(blk_size)))
+        }
     };
     let (capacity, blk_size) = match config()
     {

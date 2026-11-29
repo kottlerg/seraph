@@ -2251,7 +2251,7 @@ fn mint_messages(
     let reached = firmware::pci::reach_message_files(&messages, fits, |m| match dma
     {
         Some(dma) if translated => dma.reach_interrupt_file(m.address & !(PAGE_SIZE - 1)),
-        _ => Some(false),
+        _ => Ok(false),
     });
     match reached
     {

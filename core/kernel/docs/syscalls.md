@@ -2202,7 +2202,9 @@ return to user mode when a thread queued on its CPU outranks it. Callers that ne
 latency MUST budget a slice for each slice expiry the target can spend in such a section. A target
 inside `SYS_MEMORY_ZERO` or `SYS_MEMORY_WRITE` is the exception among the batched calls: the call
 reads the stop at its next batch, ends with the count so far, and its return deschedules the target,
-so the stop completes within one batch of the call (§ `SYS_MEMORY_ZERO` (79)).
+so the stop completes within one batch of the call (§ `SYS_MEMORY_ZERO` (79)). A stop that lands in
+the call's last batch finds no next batch: the call returns its whole count, and the stop completes
+at the target's first tick after the return.
 
 **Capability requirement:** `thread_cap` must have Control rights.
 

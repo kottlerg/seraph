@@ -55,12 +55,14 @@ use syscall_abi::{PAGE_SIZE, RIGHTS_MEM_MAP, RIGHTS_MEM_WRITE, USER_VA_FLOOR};
 ///
 /// A device's driver maps its own rings and buffers once at setup and, for a
 /// block device, each buffer a client registers
-/// (`services/drivers/virtio/blk/README.md` § DMA Discipline). One disk's
-/// regions are bounded by its partitions: a GPT names at most 256, each
-/// partition grant and the whole-disk badge hold at most
-/// `MAX_REGIONS_PER_PARTITION` (4) regions, and vfsd holds one grant per
-/// partition, so virtio-blk holds at most 4 x 257 regions and its two setup
-/// mappings, 1030; virtio-input holds two. 1088 leaves room past that
+/// (`services/drivers/virtio/blk/README.md` § DMA Discipline). This bound is
+/// what limits one disk's regions: virtio-blk mints a partition grant at
+/// every `REGISTER_PARTITION`, a range already registered included, and each
+/// grant and the whole-disk badge hold at most `MAX_REGIONS_PER_PARTITION`
+/// (4) regions. vfsd, the mount authority, keeps one live grant per
+/// partition and a GPT names at most 256, so its grants and its whole-disk
+/// badge hold at most 4 x 257 regions, which with the driver's two setup
+/// mappings is 1030; virtio-input holds two. 1088 leaves room past that
 /// without letting one driver grow devmgr's table without bound, and with
 /// [`MAX_RESERVED_RANGES_PER_DEVICE`] stays under iommu-core's 1152 ranges
 /// per domain. The table grows as mappings are made, so a device pays for

@@ -460,7 +460,8 @@ The `logdisk` phase ([`logdisk.rs`](src/phases/logdisk.rs) states its cases) run
 past svctest's own level, a batch at a time, each batch awaited in `/log`, and requires them in the
 files in the order logged, any one missing after a drop line; the files' numbers consecutive and at
 most 64; each file within its 32 KiB bound and, but for the newest, a run of whole lines left only
-for a line past the bound; and the first and the last line in different files. It then kills logdisk
+for a line past the bound, or at a failed write, which the next file's opening drop line counts;
+and the first and the last line in different files. It then kills logdisk
 through `caps[26]` and requires svcmgr's restart of it, whose start line, written to the files alone
 and never through logd, opens the first file past the killed one's start file that opens with one,
 the file before it, the killed one's last, unchanged unless the count kept deleted it, and a line

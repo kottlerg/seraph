@@ -19,7 +19,9 @@
 //! - their numbers consecutive, at most [`FILES`] of them;
 //! - each within [`FILE_BYTES`] unless it holds one line; and each the
 //!   running logdisk wrote, but the newest, a run of whole lines left only
-//!   for a line that would take it past the bound;
+//!   for a line that would take it past the bound, or at a failed write
+//!   (svctest's memory phases can fail one), whose file may end in a cut
+//!   line and whose lines the next file's opening drop line counts;
 //! - the phase's lines in the order logged, each one missing after a drop
 //!   line, and the first and the last in different files: a rotation at the
 //!   size bound within them.
@@ -71,10 +73,16 @@ const WAIT: Duration = Duration::from_secs(60);
 /// The pause between looks.
 const POLL: Duration = Duration::from_millis(10);
 
-/// The number of the sink's file `name`, `<n>.log`.
+/// The number of the sink's file `name`, `<n>.log`, its suffix in any case:
+/// FAT lists `1.log`, which fits its short form, as `1.LOG`.
 fn number(name: &str) -> Option<u64>
 {
-    let digits = name.strip_suffix(".log")?;
+    let split = name.len().checked_sub(4)?;
+    let digits = name.get(..split)?;
+    if !name.get(split..)?.eq_ignore_ascii_case(".log")
+    {
+        return None;
+    }
     if digits.is_empty() || digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit())
     {
         return None;
@@ -156,6 +164,19 @@ fn opens_with_start(text: &str) -> bool
     text.lines().next().is_some_and(|l| l.contains(START))
 }
 
+/// Whether `line`, its newline stripped, is a drop line of logdisk's.
+fn is_drop(line: &str) -> bool
+{
+    line.contains("disk: ") && line.ends_with(DROPPED)
+}
+
+/// Whether `text` opens with a drop line: the file before it was left at a
+/// failed write.
+fn opens_with_drop(text: &str) -> bool
+{
+    text.lines().next().is_some_and(is_drop)
+}
+
 /// The phase's line `index` of the run `run`, about 100 bytes.
 fn line(run: u64, index: usize) -> String
 {
@@ -199,10 +220,13 @@ fn check_files(held: &[(u64, String)])
         .and_then(|start| held.get(start..))
         .unwrap_or(held);
     let newest = numbers.last().copied();
-    for (n, text) in current
+    for (i, (n, text)) in current.iter().enumerate()
     {
+        let failed = current
+            .get(i.saturating_add(1))
+            .is_some_and(|(_, next)| opens_with_drop(next));
         assert!(
-            Some(*n) == newest || text.is_empty() || text.ends_with('\n'),
+            Some(*n) == newest || failed || text.is_empty() || text.ends_with('\n'),
             "logdisk: {n}.log does not end in a whole line"
         );
     }
@@ -222,11 +246,14 @@ fn check_files(held: &[(u64, String)])
             continue;
         };
         assert!(
-            first.contains(START) || text.len().saturating_add(first.len()) > FILE_BYTES,
-            "logdisk: {n}.log left at {} bytes for a line of {}, within the {FILE_BYTES}-byte \
-             bound",
+            first.contains(START)
+                || is_drop(first.trim_end_matches('\n'))
+                || text.len().saturating_add(first.len()) > FILE_BYTES,
+            "logdisk: {n}.log left at {} bytes for a line of {} ({:.60?}), within the \
+             {FILE_BYTES}-byte bound",
             text.len(),
-            first.len()
+            first.len(),
+            first
         );
     }
 }
@@ -244,7 +271,7 @@ fn check_lines(held: &[(u64, String)], run: u64)
     {
         for l in text.lines()
         {
-            if l.contains("disk: ") && l.ends_with(DROPPED)
+            if is_drop(l)
             {
                 dropped = true;
                 continue;

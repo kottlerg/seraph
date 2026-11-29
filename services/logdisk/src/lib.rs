@@ -161,17 +161,25 @@ fn bounded(text: &str, min: u64, max: u64) -> Option<u64>
 
 /// The number of the sink's file `name`: `<n>.log`, `n` from 1 in decimal
 /// with no leading zero; `None` for any other name, which the sink leaves
-/// alone.
+/// alone. The suffix is matched in any case: FAT keeps a name that fits its
+/// short form as that form, upper case, so `1.log` is listed as `1.LOG`.
 #[must_use]
 pub fn file_number(name: &str) -> Option<u64>
 {
-    let digits = name.strip_suffix(".log")?;
-    if digits.starts_with('0') || digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit())
+    let split = name.len().checked_sub(SUFFIX.len())?;
+    let (digits, suffix) = (name.get(..split)?, name.get(split..)?);
+    if !suffix.eq_ignore_ascii_case(SUFFIX)
+        || digits.starts_with('0')
+        || digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
     {
         return None;
     }
     digits.parse().ok()
 }
+
+/// The suffix of the sink's file names.
+const SUFFIX: &str = ".log";
 
 /// What the sink writes its lines to.
 pub trait Output
@@ -703,12 +711,15 @@ mod tests
     }
 
     // Defect caught: a file of another kind taken for one of the sink's, and
-    // so deleted by its rotation, or one of its own left out.
+    // so deleted by its rotation, or one of its own left out, as FAT lists
+    // it: `1.log` fits the short form, which FAT keeps in upper case.
     #[test]
     fn only_numbered_log_files_are_the_sinks()
     {
         assert_eq!(file_number("1.log"), Some(1));
         assert_eq!(file_number("120.log"), Some(120));
+        assert_eq!(file_number("7.LOG"), Some(7));
+        assert_eq!(file_number("12.Log"), Some(12));
         for other in [
             "0.log",
             "01.log",
@@ -717,6 +728,8 @@ mod tests
             "1.txt",
             "1.log.part",
             "-1.log",
+            "1.LOGS",
+            "é.log",
         ]
         {
             assert_eq!(file_number(other), None, "{other}");

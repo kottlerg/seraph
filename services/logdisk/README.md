@@ -56,7 +56,8 @@ is the mount vfsd must have; `/data` is not used, since vfsd's mount of it falls
 partition when the data partition is absent, and svctest unmounts it.
 
 - The files are `1.log`, `2.log` and on, in decimal with no leading zero. A file of any other name
-  is left alone.
+  is left alone. The suffix is read in any case: FAT keeps a name that fits its short form as that
+  form, in upper case, so a listing shows `1.LOG`.
 - Each start of logdisk, at a boot or a restart, begins a new file, numbered one more than the
   highest the directory holds. It never appends to a file an earlier start wrote: its namespace
   grants no `READ`, so it cannot tell whether that file ends in a whole line, and a writer killed

@@ -1879,8 +1879,11 @@ one batch to the next.
 
 Between two batches the call takes the interrupts pending on its CPU and then, when that CPU's
 return work holds a stop, an upcall, or a run-limit fault, or a preemption with a thread queued on
-the CPU that outranks the caller ([scheduling-internals.md](scheduling-internals.md) § Return Work),
-returns the pages zeroed so far; the return to user mode that follows switches, stops or delivers.
+the CPU that outranks the caller, or when the caller is marked to leave the CPU (stopped by
+`SYS_THREAD_STOP`, held by `SYS_ASPACE_HOLD`, or moved by a hard-affinity change;
+[scheduling-internals.md](scheduling-internals.md) § Return Work), returns the pages zeroed so far;
+the return to user mode that follows switches, stops or delivers, and deschedules a caller marked to
+leave before it runs in user mode again.
 The return work is read only between batches, so every call zeroes at least one batch, and a caller
 that is always outranked still advances. A slice expiry does not end the call: a tick that lands in
 a window between batches refills the slice without rescheduling, as in every preemption-disabled
@@ -2192,12 +2195,14 @@ for a target dispatched at an RT level; see
 [scheduler.md § Time Slice Policy](scheduler.md#time-slice-policy)), except when the target runs a
 preemption-disabled kernel section with interrupts enabled (a TLB-shootdown or drain spin, or a
 page-pool seeding, teardown, explicit-placement pre-grow, registry-walk, waiter-drain,
-memory-zero, memory-write, retype free-clear, or derivation-lock window between batches,
-`interrupt_window`):
+retype free-clear, or derivation-lock window between batches, `interrupt_window`):
 `timer_tick` then deschedules nothing, and `preempt_enable` does not reschedule, so the stop
 completes at the first tick with preemption enabled after the section, or at the target's next
 return to user mode when a thread queued on its CPU outranks it. Callers that need a bounded stop
-latency MUST budget a slice for each slice expiry the target can spend in such a section.
+latency MUST budget a slice for each slice expiry the target can spend in such a section. A target
+inside `SYS_MEMORY_ZERO` or `SYS_MEMORY_WRITE` is the exception among the batched calls: the call
+reads the stop at its next batch, ends with the count so far, and its return deschedules the target,
+so the stop completes within one batch of the call (§ `SYS_MEMORY_ZERO` (79)).
 
 **Capability requirement:** `thread_cap` must have Control rights.
 
@@ -2579,9 +2584,9 @@ not ([docs/capability-model.md § Thread](../../../docs/capability-model.md#thre
 thread has exited, has no address space, or its address space's teardown has begun),
 `InvalidArgument` (`len` 0 or above `MAX_THREAD_MEM_COPY`), `InvalidAddress` (`[va, va + len)` or
 the buffer not wholly in the user half, a null buffer, a page of the range not present, mapped by
-no 4 KiB leaf, device memory, or above the top of RAM, or a fault on the buffer that is unhandled;
-restartable,
-§ Restartable Syscalls).
+no 4 KiB leaf, device memory, or above the top of RAM, the buffer on a page of device memory or
+above the top of RAM, which the kernel copies only through its map of RAM, or a fault on the buffer
+that is unhandled; restartable, § Restartable Syscalls).
 
 ---
 
@@ -2693,8 +2698,8 @@ the layout belongs to the space, not to the thread.
 **Errors:** `InvalidCapability`, `InsufficientRights` (cap lacks Control), `InvalidState` (as for
 `SYS_THREAD_READ_MEM`), `InvalidArgument` (`max_runs` 0 or above `MAX_PAGE_RUNS`),
 `InvalidAddress` (`start` not page-aligned or above the top of the user half, a null array, the
-array not wholly in the user half, or a fault on it that is unhandled; restartable, § Restartable
-Syscalls).
+array not wholly in the user half or on a page of device memory or above the top of RAM, or a fault
+on it that is unhandled; restartable, § Restartable Syscalls).
 
 ---
 
@@ -2745,8 +2750,8 @@ the state is register state.
 **Errors:** `InvalidCapability`, `InsufficientRights` (cap lacks Observe), `InvalidState` (thread
 neither stopped and descheduled nor blocked), `InvalidArgument` (`len` 0 or above
 `MAX_THREAD_MEM_COPY`, or the thread has no save area), `InvalidAddress` (a null buffer, the buffer
-not wholly in the user half, or a fault on it that is unhandled; restartable, § Restartable
-Syscalls).
+not wholly in the user half or on a page of device memory or above the top of RAM, or a fault on it
+that is unhandled; restartable, § Restartable Syscalls).
 
 ---
 
@@ -4252,9 +4257,10 @@ text, UTF-8 with no line end, padded with zero bytes to a whole word.
 **Errors**, checked in this order: `InvalidCapability` (the handle names no `KernelLog` cap);
 `InsufficientRights` (the cap lacks `Read`); `InvalidArgument` (`len` past `KLOG_READ_MAX`, or
 non-zero and below `KLOG_RECORD_MAX`); `InvalidAddress` (`len > 0` and a null buffer, or a span
-not wholly within the user half); `InvalidAddress` (a fault on the span that is unhandled;
-restartable, § Restartable Syscalls). The acknowledgement only raises the mark, and the attach
-follows every copy, so a faulted call that re-executes changes nothing twice.
+not wholly within the user half, or on a page of device memory or above the top of RAM);
+`InvalidAddress` (a fault on the span that is unhandled; restartable, § Restartable Syscalls). The
+acknowledgement only raises the mark, and the attach follows every copy, so a faulted call that
+re-executes changes nothing twice.
 
 ---
 

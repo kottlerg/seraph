@@ -299,7 +299,7 @@ so the client copies data out once before it parses or checks it.
 | 5 | `INVALID_MEMORY_CAP` | The cap is absent, not a Memory cap, empty, or missing the rights the access needs; or `data[1]` names no access |
 | 6 | `LABEL_VERSION_MISMATCH` | `data[0]` is not the driver's `BLK_LABELS_VERSION` |
 | 7 | `DEVICE_FAULT` | The driver has failed stop after a lost request, or devmgr refused the mapping for a reason other than its bounds |
-| 8 | `REGION_LIMIT` | The partition already holds `MAX_REGIONS_PER_PARTITION` (4) regions, the driver's `MAX_REGIONS` (32) slots are taken, devmgr refused the mapping at its `MAX_MAPPINGS_PER_DEVICE` or `MAX_MAPPING_BYTES` or for want of device address space or memory (`OUT_OF_RESOURCES`), or the driver could not fund the region's capabilities |
+| 8 | `REGION_LIMIT` | The partition already holds `MAX_REGIONS_PER_PARTITION` (4) regions, the driver's `MAX_REGIONS` (32) slots are taken, devmgr refused the mapping (`TOO_MANY_MAPPINGS` at its `MAX_MAPPINGS_PER_DEVICE`; `OUT_OF_RESOURCES` for a region larger than its `MAX_MAPPING_BYTES` or for want of device address space or memory), or the driver could not fund the region's capabilities |
 
 A refused request deletes the Memory cap it carried.
 

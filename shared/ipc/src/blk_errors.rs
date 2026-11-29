@@ -51,9 +51,9 @@ pub const DEVICE_FAULT: u64 = 7;
 /// `BLK_REGISTER_REGION` refused for want of room: the caller's partition
 /// already holds `MAX_REGIONS_PER_PARTITION` regions, every one of the
 /// driver's `MAX_REGIONS` region slots is taken, devmgr refused the mapping
-/// (`OUT_OF_RESOURCES`: at its `MAX_MAPPINGS_PER_DEVICE`, for a region
-/// larger than its `MAX_MAPPING_BYTES`, or for want of device address space
-/// or memory), or the driver could not fund the region's address range,
+/// (`TOO_MANY_MAPPINGS` at its `MAX_MAPPINGS_PER_DEVICE`; `OUT_OF_RESOURCES`
+/// for a region larger than its `MAX_MAPPING_BYTES` or for want of device
+/// address space or memory), or the driver could not fund the region's address range,
 /// capabilities or liveness object. A region the caller or another client
 /// unregisters frees a partition's or the driver's slot, or a device's
 /// mapping; no unregistration makes room for a region larger than

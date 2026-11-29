@@ -256,9 +256,9 @@ fn release_hold(shared: &Shared, mapping: &Mapping)
 
 /// Keep `mapping`'s hold for the rest of the boot: the IOMMU may map the
 /// range at a point this thread does not see, until a withdrawal that raced
-/// its IOMMU call has its `BLOCK` land, or until a restart of the IOMMU
-/// driver commits after the instance that took the call died with its
-/// outcome unrecorded.
+/// its IOMMU call has its `BLOCK` land, after a `MAP` the unit timed out on
+/// ([`Installed::Unknown`]), or until a restart of the IOMMU driver commits
+/// after the instance that took the call died with its outcome unrecorded.
 fn keep_hold(badge: u64, mapping: &Mapping)
 {
     std::os::seraph::log!(
@@ -859,14 +859,18 @@ enum Installed
     /// withdrawal's `BLOCK` removes whatever the call installed.
     Withdrawn,
     /// Nothing is installed: an instance that still served refused the
-    /// range, with the `devmgr_dma_errors` code to reply, or no instance
-    /// served to take the call. The mapping is aborted.
+    /// range with an error other than `HARDWARE_TIMEOUT`, with the
+    /// `devmgr_dma_errors` code to reply, or no instance served to take the
+    /// call. The mapping is aborted.
     Refused(u64),
-    /// No serving instance recorded the outcome of a call that was made and
-    /// none served again to take it once more, so the dead instance may have
-    /// installed the range, and the units translate through its tables until
-    /// a restart commits, which this thread does not see. The mapping is
-    /// aborted.
+    /// The device may reach the range at a point this thread does not see.
+    /// Either an instance that still served refused it with
+    /// `HARDWARE_TIMEOUT`: the unit did not complete a flush or an
+    /// invalidation, so the entries the map wrote may stand, or the ones it
+    /// undid stay cached. Or no serving instance recorded the outcome of a
+    /// call that was made and none served again to take it once more, so the
+    /// dead instance may have installed the range, and the units translate
+    /// through its tables until a restart commits. The mapping is aborted.
     Unknown,
 }
 
@@ -914,15 +918,18 @@ fn install(shared: &Shared, badge: u64, handle: u64, mapping: &Mapping) -> Insta
                             Installed::Withdrawn
                         }
                     }
-                    // A refusing driver installs nothing (`Backend::map`).
                     Err(code) =>
                     {
                         table.abort(badge, addr);
-                        Installed::Refused(match code
+                        match code
                         {
-                            iommu_errors::OUT_OF_RESOURCES => devmgr_dma_errors::OUT_OF_RESOURCES,
-                            _ => devmgr_dma_errors::IOMMU_FAILED,
-                        })
+                            iommu_errors::HARDWARE_TIMEOUT => Installed::Unknown,
+                            iommu_errors::OUT_OF_RESOURCES =>
+                            {
+                                Installed::Refused(devmgr_dma_errors::OUT_OF_RESOURCES)
+                            }
+                            _ => Installed::Refused(devmgr_dma_errors::IOMMU_FAILED),
+                        }
                     }
                 })
             };

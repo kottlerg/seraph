@@ -436,7 +436,8 @@ impl IommuClient
     /// domain `handle` at its own address (`MAP_RESERVED`).
     ///
     /// # Errors
-    /// The driver's error label; nothing is installed.
+    /// The driver's error label; nothing is installed, but for
+    /// `HARDWARE_TIMEOUT`, after which the range may be reachable.
     pub fn map_reserved(&self, handle: u64, base: u64, len: u64) -> Result<(), u64>
     {
         self.call(&map_reserved_msg(handle, base, len)).map(|_| ())
@@ -448,7 +449,8 @@ impl IommuClient
     ///
     /// # Errors
     /// The driver's error label (`INVALID_REQUEST` from a family whose
-    /// messages its DMA translation does not carry); nothing is installed.
+    /// messages its DMA translation does not carry); nothing is installed,
+    /// but for `HARDWARE_TIMEOUT`, after which the page may be reachable.
     pub fn map_msi(&self, handle: u64, file: u64) -> Result<(), u64>
     {
         self.call(&map_msi_msg(handle, file)).map(|_| ())

@@ -190,12 +190,11 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(50);
 /// the device. [`IoOutcome::Lost`] means no completion of the submitted chain
 /// arrived within [`REQUEST_TIMEOUT`], or the used ring published one the
 /// virtqueue refused or one naming another chain: the request may still be
-/// in flight, and the caller must quiesce the device before it gives the data
-/// segment's Memory cap back.
+/// in flight, and the caller must quiesce the device before it answers the
+/// request.
 ///
-/// `data_addr` is the device address devmgr returned for the caller-supplied memory cap's
-/// data segment (offset 0 of the memory cap per the `BLK_READ_INTO_MEMORY` /
-/// `BLK_WRITE_FROM_MEMORY` contract). `data_len` is `count * block_size`
+/// `data_addr` is the device address of the data segment: the registered
+/// region's device address at the transfer's offset. `data_len` is `count * block_size`
 /// for `count` consecutive logical blocks starting at `VirtIO` sector
 /// `sector`; the device transfers the entire run in one descriptor chain.
 ///

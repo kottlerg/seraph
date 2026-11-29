@@ -564,9 +564,10 @@ pub fn insert_entry(
     let sfn = generate_sfn(state, parent_dir_cluster, name, cache, ipc_buf)?;
     let chksum = lfn_checksum(&sfn);
 
-    // A strict 8.3 name whose base and extension are each of one case is
-    // stored as its short name alone, its case in `DIR_NTRes`, so a listing
-    // reads it back as given; any other name takes a long-name run.
+    // A strict 8.3 name whose base and extension are each of one case, and
+    // that does not end in its dot, is stored as its short name alone, its
+    // case in `DIR_NTRes`, so a listing reads it back as given; any other
+    // name takes a long-name run.
     let nt_case = short_name_case(name, &sfn);
     let needs_lfn = nt_case.is_none();
     // At most ceil(255 / 13) = 20 slots: `encode_lfn` bounds the units.

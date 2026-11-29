@@ -17,6 +17,7 @@ crypto         = { path = "../../shared/crypto" }
 font           = { workspace = true }
 init-protocol  = { path = "../../abi/init-protocol" }
 ipc            = { path = "../../shared/ipc" }
+klog-expect    = { path = "../../shared/klog-expect" }
 pmu            = { path = "../../shared/pmu", features = ["client"] }
 process-layout = { workspace = true }
 riscv-step     = { path = "../../shared/riscv-step" }
@@ -26,7 +27,8 @@ text           = { workspace = true }
 
 [features]
 # Builds `KtestConfig::BENCH` in place of `KtestConfig::DEFAULT`: the benchmark
-# tier alone, at its full iteration count (`cargo xtask build --ktest-bench-only`).
+# tier at its full iteration count, then Tier I
+# (`cargo xtask build --ktest-bench-only`).
 bench-only = []
 
 [lints]

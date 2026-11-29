@@ -96,9 +96,7 @@ impl Device
         // SAFETY: the caller guarantees ipc_buf is the registered IPC buffer.
         let watch = unsafe { ipc::watch_class(class_send, ipc_buf) }
             .inspect_err(|e| {
-                std::os::seraph::log!(
-                    warn: "{what} class watch refused ({e:?}); resolved once"
-                );
+                std::os::seraph::log!(warn: "{what} class watch refused, {e}");
             })
             .ok();
         let shared = Arc::new((
@@ -124,14 +122,14 @@ impl Device
         let spawned = std::thread::Builder::new()
             .name(format!("{what}-tracker"))
             .spawn(move || tracker.track(class_send, watch.note, what));
-        if spawned.is_ok()
+        match spawned
         {
-            device.tracked = true;
-        }
-        else
-        {
-            std::os::seraph::log!(warn: "{what} tracker not spawned; resolved once");
-            let _ = syscall::cap_delete(watch.note);
+            Ok(_) => device.tracked = true,
+            Err(e) =>
+            {
+                std::os::seraph::log!(warn: "{what} tracker spawn failed, {e}");
+                let _ = syscall::cap_delete(watch.note);
+            }
         }
         device
     }
@@ -143,7 +141,7 @@ impl Device
         let ipc_buf = std::os::seraph::current_ipc_buf();
         if ipc_buf.is_null()
         {
-            std::os::seraph::log!(error: "{what} tracker has no IPC buffer");
+            std::os::seraph::log!(warn: "{what} tracker has no IPC buffer page");
             return;
         }
         loop
@@ -156,9 +154,7 @@ impl Device
                 {}
                 Err(e) =>
                 {
-                    std::os::seraph::log!(
-                        error: "{what} class watch wait failed ({e}); no longer followed"
-                    );
+                    std::os::seraph::log!(warn: "{what} class watch wait failed, err={e:#x}");
                     return;
                 }
             }
@@ -180,7 +176,7 @@ impl Device
             Ok(Refresh::Lost) => None,
             Err(e) =>
             {
-                std::os::seraph::log!(warn: "{what} device query failed ({e:?})");
+                std::os::seraph::log!(warn: "{what} device query failed, {e}");
                 return;
             }
         };
@@ -203,7 +199,7 @@ impl Device
             {
                 std::os::seraph::log!("{what} driver at ordinal {ordinal}");
             }
-            None => std::os::seraph::log!(warn: "{what} driver withdrawn; none served"),
+            None => std::os::seraph::log!(warn: "{what} driver withdrawn"),
         }
         if let Some(old) = old
         {
@@ -233,7 +229,7 @@ impl Device
         {
             return None;
         }
-        std::os::seraph::log!("no {what} device yet; waiting for devmgr to serve one");
+        std::os::seraph::log!("{what} device not yet served");
         self.wait_for(|driver| driver.is_some(), None)
     }
 

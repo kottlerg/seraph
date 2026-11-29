@@ -21,6 +21,10 @@ receive in one `SYS_IPC_REPLY_RECV` ([shared/ipc/README.md](../ipc/README.md) §
 handler with work after its reply sends it first with `Reply::flush`, which from a pool worker's
 slot sends it alone, so a call waiting on the endpoint stays queued for the next free worker.
 
+`log_recv_failure` is the default `RecvGuard` diagnostic hook of a std service, for a pool or
+any other blocking receive loop: it logs the first failure of a streak at warn and the fatal one at
+error, in the words every service uses for them.
+
 `IpcBuf` is the calling thread's registered IPC buffer page, obtained only through
 `IpcBuf::current()` and neither `Send` nor `Sync`, so a handler can reach no page but its own
 thread's. The rules a server's threads follow, whether or not they use this crate, are

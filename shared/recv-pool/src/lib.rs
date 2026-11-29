@@ -21,6 +21,10 @@
 //! on, so the hook, whose [`RecvFailureStage::Fatal`] means the process exits,
 //! is not told.
 //!
+//! [`log_recv_failure`] is the guard's default diagnostic hook for a std
+//! service, a pool's or any other blocking receive loop's: it logs the two
+//! lines of a failure streak in the words every service uses for them.
+//!
 //! The crate spawns `std` threads, so it compiles only for seraph.
 
 #![cfg(target_os = "seraph")]
@@ -31,6 +35,17 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use ipc::IpcMessage;
 use ipc::recv_guard::{RecvFailureStage, RecvGuard};
 use ipc::serve::{Reply, next_request};
+
+/// The default `RecvGuard` diagnostic hook: the first failure of a streak at
+/// warn, the fatal one, after which the guard ends the process, at error.
+pub fn log_recv_failure(stage: RecvFailureStage, err: i64)
+{
+    match stage
+    {
+        RecvFailureStage::First => std::os::seraph::log!(warn: "receive failing, err={err:#x}"),
+        RecvFailureStage::Fatal => std::os::seraph::log!(error: "receive wedged, err={err:#x}"),
+    }
+}
 
 /// The calling thread's registered IPC buffer page.
 ///
@@ -250,9 +265,7 @@ where
     let Some(buf) = IpcBuf::current()
     else
     {
-        std::os::seraph::log!(
-            warn: "receive worker has no IPC buffer page; its thread exits, the other workers serve"
-        );
+        std::os::seraph::log!(warn: "receive worker has no IPC buffer page");
         syscall::thread_exit();
     };
 

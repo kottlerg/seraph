@@ -470,7 +470,7 @@ fn create_queue(
     if made > 0
     {
         std::os::seraph::log!(
-            debug: "death queue {} created with {observers} observer nodes",
+            debug: "death queue created: queue={} nodes={observers}",
             made.saturating_add(1)
         );
     }

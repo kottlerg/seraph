@@ -418,12 +418,18 @@ pub(super) fn discard_mapping(m: OutstandingMapping, aspace: u64) -> bool
 /// other unrecoverable receive loop.
 fn recv_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
 {
-    let msg = match stage
+    use crate::os::seraph::log::__emit_at;
+    match stage
     {
-        ipc::recv_guard::RecvFailureStage::First => "failing; backing off",
-        ipc::recv_guard::RecvFailureStage::Fatal => "wedged; exiting",
-    };
-    crate::os::seraph::log::__emit(core::format_args!("fs-release recv loop {msg} (err={err})"));
+        ipc::recv_guard::RecvFailureStage::First => __emit_at(
+            ipc::stream_labels::LEVEL_WARN,
+            core::format_args!("fs-release: receive failing, err={err:#x}"),
+        ),
+        ipc::recv_guard::RecvFailureStage::Fatal => __emit_at(
+            ipc::stream_labels::LEVEL_ERROR,
+            core::format_args!("fs-release: receive wedged, err={err:#x}"),
+        ),
+    }
 }
 
 fn handler_main(state: &ReleaseState, started: crate::os::seraph::thread::StartSignal)

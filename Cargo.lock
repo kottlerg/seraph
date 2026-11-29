@@ -523,6 +523,16 @@ version = "0.1.5"
 dependencies = [
  "ipc",
  "log",
+ "log-follow",
+ "logd-codec",
+ "syscall-abi",
+]
+
+[[package]]
+name = "log-follow"
+version = "0.1.5"
+dependencies = [
+ "ipc",
  "logd-codec",
  "syscall",
  "syscall-abi",
@@ -566,6 +576,17 @@ dependencies = [
  "death-set",
  "ipc",
  "logd-codec",
+]
+
+[[package]]
+name = "logdisk"
+version = "0.1.5"
+dependencies = [
+ "ipc",
+ "log-follow",
+ "logd-codec",
+ "syscall",
+ "syscall-abi",
 ]
 
 [[package]]

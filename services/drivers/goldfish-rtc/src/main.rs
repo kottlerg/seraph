@@ -198,8 +198,9 @@ fn main() -> !
     // object or IPC page occupies. `read_epoch_ns` reaches the mapping only
     // through raw `read_volatile`, never a reference, and the reservation
     // stays held for the process's lifetime (`mmio_map` § Safety).
-    if let Err(e) =
-        unsafe { std::os::seraph::mmio_map_funded(info.self_aspace, mmio_cap, base_va, 1) }
+    let mapped =
+        unsafe { std::os::seraph::mmio_map_funded(info.self_aspace, mmio_cap, base_va, 1) };
+    if let Err(e) = mapped
     {
         std::os::seraph::log!(error: "register page mmio_map failed, err={e:#x}");
         syscall::thread_exit();

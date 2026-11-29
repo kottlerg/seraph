@@ -20,11 +20,11 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use free_pool::{
-    ArenaLayout, Attachment, CHUNK_BYTES, ChargeError, Commit, CommitNeed, DemandRegion, Evict,
-    Fit, FrameDesc, FreeRun, Grant, LEAF_TABLE_PAGES, Ledger, MAX_GRANT_RUNS, NO_MAX, NO_REGION_ID,
-    NODE_NULL, Node, NodeError, NodeHandle, NodeIdx, NodeSpec, PT_DONATION_PAGES, PressureBits,
-    PressureLevel, PressureSignal, RecheckBudget, RegionError, ResidentPath, ResizeError,
-    SealError, SelectError, Share, SlotStore, WordStore, ZERO_FRAME_SPAN, arena::Slot,
+    ArenaLayout, Attachment, CHUNK_BYTES, ChargeError, Commit, CommitNeed, DEMAND_CHUNK_PAGES,
+    DemandRegion, Evict, Fit, FrameDesc, FreeRun, Grant, Ledger, MAX_GRANT_RUNS, NO_MAX,
+    NO_REGION_ID, NODE_NULL, Node, NodeError, NodeHandle, NodeIdx, NodeSpec, PT_DONATION_PAGES,
+    PressureBits, PressureLevel, PressureSignal, RecheckBudget, RegionError, ResidentPath,
+    ResizeError, SealError, SelectError, Share, SlotStore, WordStore, ZERO_FRAME_SPAN, arena::Slot,
     chunk::table_height, chunk_count, chunk_for, commit::grow_need, commit::regrow_need,
     fault_window, leaf_windows, pending_from, region_grants, reserve_pages,
 };
@@ -154,15 +154,15 @@ const FRAME_VA_UNMAPPED: u64 = u64::MAX;
 // reservation-arena zones) are free in its address space. memmgr's private
 // windows, in address order, all below `MAIN_TLS_WINDOW.base`:
 //
-//   copy window         [COPY_VA, + 2 MiB)                  a run being written
 //   eviction windows    [evict::EVICT_ZONE_VA, + 256 KiB)   a job's input, a
 //                                                            restore's victim,
 //                                                            a chunk's stream
 //   swap window        [disk::SWAP_WINDOW_VA, + 64 KiB)  a swap service's
 //                                                            buffer
 //   receive threads     [THREAD_ZONE_VA, THREAD_ZONE_END)   a slot per CPU:
-//                                                            a stack and an
-//                                                            IPC buffer page
+//                                                            a stack, an IPC
+//                                                            buffer page and
+//                                                            a chunk buffer
 //   swap slot map       [disk::SWAP_SLOTS_VA, + 2 GiB)     slot words
 //   phys-table scratch  [PHYS_TABLE_TEMP_VA, + 8 GiB)      one page, per-boot drawn
 //   process index       [PROCESS_INDEX_VA, PROCESS_INDEX_END)  bucket heads
@@ -178,36 +178,21 @@ const FRAME_VA_UNMAPPED: u64 = u64::MAX;
 // kernel refuses the map and the arena ends at the low zone, which outlasts
 // the RAM such a machine can hold.
 
-/// Base of the copy window, where memmgr maps a run whose every byte it
-/// writes with content before it hands the run out: a copy of an object page
-/// ([`copy_page`], `object::copy_run`), an `OBJECT_READ` destination
-/// (`capture::Dest::fill`), a restored chunk (`evict::decode_runs`)
-/// (services/memmgr/docs/memory-pool.md § Frame contents). A run handed out
-/// zeroed is zeroed by the kernel and never mapped here ([`zero_run`]).
-/// Deterministic: the window holds a run only while memmgr writes it, and
-/// nothing but memmgr can read memmgr's address space.
-const COPY_VA: u64 = 0x0000_0001_0000_0000;
-
-/// Pages of the copy window: the span of one leaf page table on every paging
-/// mode (2 MiB), at a base aligned to it, so the window needs one leaf table,
-/// which memmgr funds at startup ([`fund_copy_window`]) and the kernel
-/// keeps, since a plain `mem_unmap` leaves page tables in place. Every copy
-/// maps at most a chunk's run or `OBJECT_READ_PAGES`, which the window holds.
-const COPY_WINDOW_PAGES: u64 = LEAF_TABLE_PAGES;
-
 /// Base of the receive-thread zone: one slot of [`THREAD_SLOT_PAGES`] for
 /// each CPU, slot `c` for the receive thread hard-affine to CPU `c`
-/// ([`start_receive_thread`]), apart from slot 0: CPU 0's is the main
-/// thread, whose stack and IPC page init placed. A slot holds, from its base,
-/// an unmapped guard page, the thread's stack, a guard page, its IPC buffer
-/// page, and a guard page. Deterministic: nothing but memmgr can read
-/// memmgr's address space. The shutdown case's core-death kill names the
-/// zone to tell a receive thread's stop from the main thread's
+/// ([`start_receive_thread`]). A slot holds, from its base, an unmapped guard
+/// page, the thread's stack, a guard page, its IPC buffer page, a guard page,
+/// and the thread's chunk buffer ([`ChunkBuf`]), the next slot's leading
+/// guard page after it. Slot 0 holds only the chunk buffer: CPU 0's receive
+/// thread is the main thread, whose stack and IPC page init placed.
+/// Deterministic: nothing but memmgr can read memmgr's address space. The
+/// shutdown case's core-death kill names the zone to tell a receive thread's
+/// stop from the main thread's
 /// (`xtask/src/commands/test/shutdown/core_death.rs`, kept in sync).
 const THREAD_ZONE_VA: u64 = 0x0000_0001_4000_0000;
 
 /// Pages of one receive thread's slot of the zone.
-const THREAD_SLOT_PAGES: u64 = 16;
+const THREAD_SLOT_PAGES: u64 = 32;
 
 /// Stack pages of a receive thread: the main thread's (`stack_pages!`
 /// above), since every receive thread runs the same handlers.
@@ -218,12 +203,41 @@ const RECEIVE_STACK_PAGES: u64 = 12;
 const RECEIVE_RUN_PAGES: u64 = RECEIVE_STACK_PAGES + 1;
 
 /// Exclusive end of the receive-thread zone: a slot for every CPU the kernel
-/// can bring up (512 MiB of VA).
+/// can bring up (1 GiB of VA).
 const THREAD_ZONE_END: u64 = THREAD_ZONE_VA + THREAD_SLOTS * THREAD_SLOT_PAGES * PAGE_SIZE;
 
 /// Slots of the receive-thread zone: one for every CPU the kernel can bring
 /// up.
 const THREAD_SLOTS: u64 = boot_protocol::MAX_CPUS as u64;
+
+/// Pages of a receive thread's chunk buffer: a chunk, the most pages a
+/// restore or a capture's chunk decodes, and one batch of `SYS_MEMORY_WRITE`
+/// (core/kernel/docs/syscalls.md § `SYS_MEMORY_WRITE` (83)).
+const CHUNK_BUF_PAGES: u64 = DEMAND_CHUNK_PAGES as u64;
+
+/// Page of a slot that holds its IPC buffer page: past the leading guard
+/// page, the stack and a guard page.
+const IPC_PAGE_OFFSET: u64 = RECEIVE_STACK_PAGES + 2;
+
+/// Page of a slot where its chunk buffer begins: past the IPC buffer page and
+/// a guard page.
+const CHUNK_BUF_OFFSET: u64 = IPC_PAGE_OFFSET + 2;
+
+/// Bytes of a chunk buffer.
+pub(crate) const CHUNK_BUF_BYTES: usize = CHUNK_BYTES as usize;
+
+/// A receive thread's own buffer, where it decodes a chunk's pages before it
+/// writes them into the frames that take them through the kernel
+/// (`SYS_MEMORY_WRITE`), which reads a page-aligned source: a restore's
+/// (`evict::restore`) and a capture's (`capture::chunk`). It lies in the
+/// thread's slot of the receive-thread zone ([`THREAD_ZONE_VA`]), mapped once
+/// when the thread starts, and only that thread reaches it, through its
+/// [`Answer`] (services/memmgr/docs/memory-pool.md § Receive threads).
+#[repr(C, align(4096))]
+pub(crate) struct ChunkBuf(pub(crate) [u8; CHUNK_BUF_BYTES]);
+
+const _: () = assert!(core::mem::align_of::<ChunkBuf>() as u64 == PAGE_SIZE);
+const _: () = assert!(CHUNK_BUF_PAGES * PAGE_SIZE == CHUNK_BYTES);
 
 /// Degraded-fallback scratch VA in memmgr's address space for mapping the
 /// bootstrap phys-table memory cap, and the base of its per-boot draw
@@ -281,12 +295,10 @@ const META_ARENA_HIGH_END: u64 = 1 << 56;
 // Zone-map invariants: each window ends before the next begins, and the
 // arena's worst-case base draw leaves its low zone non-empty.
 const _: () = {
-    assert!(COPY_VA.is_multiple_of(COPY_WINDOW_PAGES * PAGE_SIZE));
-    assert!(COPY_VA + COPY_WINDOW_PAGES * PAGE_SIZE <= evict::EVICT_ZONE_VA);
     assert!(evict::EVICT_ZONE_END <= disk::SWAP_WINDOW_VA);
     assert!(disk::SWAP_WINDOW_END <= THREAD_ZONE_VA);
     assert!(THREAD_ZONE_VA.is_multiple_of(PAGE_SIZE) && THREAD_ZONE_END <= disk::SWAP_SLOTS_VA);
-    assert!(RECEIVE_STACK_PAGES + 4 <= THREAD_SLOT_PAGES);
+    assert!(CHUNK_BUF_OFFSET + CHUNK_BUF_PAGES <= THREAD_SLOT_PAGES);
     assert!(disk::SWAP_SLOTS_END <= PHYS_TABLE_TEMP_VA);
     assert!(PHYS_TABLE_TEMP_VA + (1 << (PHYS_TABLE_TEMP_SLOTS_LOG2 + 12)) <= PROCESS_INDEX_VA);
     assert!(PROCESS_INDEX_END <= META_ARENA_BASE_DEFAULT);
@@ -1009,40 +1021,34 @@ fn zero_run(cap: u64, pages: u64) -> Result<(), i64>
     unsafe { syscall::memory_zero_all(cap, 0, pages) }
 }
 
-/// Fund the copy window's leaf page table at startup, while the pool is full:
-/// map one free page at [`COPY_VA`] and unmap it again, leaving the table in
-/// place, so no copy needs page-table funding later, a restore under memory
-/// pressure among them (services/memmgr/docs/memory-pool.md § Frame
-/// contents). The page goes back to the pool, or, should its unmap fail,
-/// stays memmgr's own. Returns whether the window's table is in place; when
-/// it is not, the first copy funds it as any map into memmgr's own address
-/// space does.
-fn fund_copy_window(l: &mut MemLedger) -> bool
+/// Write the pages of `src` into `cap` from its page `offset`, through the
+/// kernel (`SYS_MEMORY_WRITE`), which reads them from memmgr's own address
+/// space: memmgr maps no frame to write it (services/memmgr/docs/memory-pool.md
+/// § Frame contents). `src` is page-aligned and whole pages long, as the call
+/// reads, else `InvalidArgument` with nothing written. Each source memmgr
+/// writes from is its own mapped memory (the object view, a chunk buffer, the
+/// disk tier's buffer, a slot's output), so the call refuses a source only
+/// on a defect of memmgr's, which the caller's failure path answers.
+///
+/// # Safety
+/// No frame of `cap`'s range is mapped in memmgr's own address space: the
+/// write would change memory memmgr reads under it.
+///
+/// # Errors
+/// The kernel's error code (`SYS_MEMORY_WRITE`), the pages before the
+/// failing one written.
+unsafe fn write_pages(cap: u64, offset: u64, src: &[u8]) -> Result<(), i64>
 {
-    let Ok(grant) = select(l, 1, Fit::Contiguous)
-    else
+    let va = src.as_ptr() as u64;
+    if !va.is_multiple_of(PAGE_SIZE) || !(src.len() as u64).is_multiple_of(PAGE_SIZE)
     {
-        return false;
-    };
-    let (outer, taken, phys) = grant.entries[0];
-    // SAFETY: the copy window is memmgr's own zone (the zone map above),
-    // which nothing has mapped yet at startup, so the map changes nothing
-    // memmgr runs on.
-    if unsafe { map_self(l, outer, COPY_VA, 0, 1) }.is_err()
-    {
-        return_taken(l, outer, taken, phys);
-        return false;
+        return Err(SyscallError::InvalidArgument as i64);
     }
-    // SAFETY: the span is the window page mapped above; nothing refers to it.
-    if unsafe { syscall::mem_unmap(self_aspace(), COPY_VA, 1) }.is_ok()
-    {
-        return_taken(l, outer, taken, phys);
-    }
-    else
-    {
-        l.add_own_pages(u64::from(taken));
-    }
-    true
+    // SAFETY: the caller's contract maps no page of the range in memmgr's
+    // address space, so the write changes no memory memmgr reads; `src` is
+    // borrowed for the call, so its pages stay mapped while the kernel reads
+    // them.
+    unsafe { syscall::memory_write_all(cap, offset, src.len() as u64 / PAGE_SIZE, va) }
 }
 
 /// Map one pool frame as the next arena page and carve it into free slots.
@@ -2657,7 +2663,8 @@ fn handle_make_resident(
         {
             ResidentPath::Restore =>
             {
-                if evict::make_resident(l, rec, reg, &node.region, chunk_base, aspace).is_err()
+                let buf = answer.chunk_buf();
+                if evict::make_resident(l, rec, reg, &node.region, chunk_base, aspace, buf).is_err()
                 {
                     answer.set_status(memmgr_errors::OUT_OF_MEMORY_BEST_EFFORT);
                     return;
@@ -3008,9 +3015,9 @@ enum FaultDecline
     /// The run could not be recorded on its chunk in the region's chunk
     /// table.
     FrameRecord = 8,
-    /// The kernel's zero of the run failed ([`zero_run`]), or a map of the
-    /// run failed: into memmgr's copy window to write it, or into the
-    /// process, after memmgr funded the
+    /// The kernel's zero of the run failed ([`zero_run`]), or its write of
+    /// the run's content ([`write_pages`]), or a map of the run into the
+    /// process failed, after memmgr funded the
     /// address space's page-table pool as often as [`PT_FUND_ROUNDS`] allows
     /// when the failure was an exhausted pool; the high 32 bits of the reason
     /// word carry the magnitude of its `SyscallError`.
@@ -3225,8 +3232,15 @@ fn handle_fault(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer)
     if matches!(
         path,
         free_pool::FaultPath::Remap | free_pool::FaultPath::RestoreFromStore
-    ) && let Err((reason, detail)) =
-        evict::make_resident(l, rec, reg, &region, page_base, aspace_cap)
+    ) && let Err((reason, detail)) = evict::make_resident(
+        l,
+        rec,
+        reg,
+        &region,
+        page_base,
+        aspace_cap,
+        answer.chunk_buf(),
+    )
     {
         decline_fault(answer, reason, detail);
         return;
@@ -3900,7 +3914,8 @@ fn map_origin(
 
 /// Give the faulting page of the private attachment `att` a copy of its
 /// object page, for a write: draw one page from the region's commitment
-/// ([`select_fault_run`]), copy the object page into it ([`copy_page`]),
+/// ([`select_fault_run`]), have the kernel copy the object page into it
+/// (`SYS_MEMORY_WRITE`),
 /// unmap the page's read-only leaf from the process, and map the copy with the
 /// region's protection. The unmap invalidates the leaf on every CPU before it
 /// returns, so no thread of the process reads the object page there once the
@@ -3928,13 +3943,17 @@ fn copy_object_page(
         page_count: u64::from(pages),
         phys_base: phys,
     };
-    // The copy writes the whole page, so it needs no zero.
+    // The copy writes the whole page, so it needs no zero. The kernel writes
+    // it (`SYS_MEMORY_WRITE`): memmgr maps no frame to write it.
     let src_va = source.va.saturating_add(off.saturating_mul(PAGE_SIZE));
-    // SAFETY: `source` is a frame of the object the attachment holds, whose
-    // `va` is its first page in memmgr's own view and `off` is below its page
-    // count, so `src_va` is a page of the view, mapped until the object
-    // retires, which no attached object does this turn.
-    if let Err(e) = unsafe { copy_page(l, src_va, outer) }
+    // SAFETY: `outer` is a run just taken from the free pool, which memmgr
+    // maps nowhere in its own address space, so the write changes no memory
+    // memmgr reads. `source` is a frame of the object the attachment holds,
+    // whose `va` is its first page in memmgr's own view and `off` is below
+    // its page count, so `src_va` is a page of the view, which the kernel
+    // reads, mapped until the object retires, which no attached object does
+    // this turn.
+    if let Err(e) = unsafe { syscall::memory_write_all(outer, 0, 1, src_va) }
     {
         insert_run(l, run);
         return Err((FaultDecline::MapFailed, e.unsigned_abs()));
@@ -3961,33 +3980,6 @@ fn copy_object_page(
         return Err(refusal.decline());
     }
     Ok(frame)
-}
-
-/// Copy the object page memmgr's own view maps at `src_va` into the first
-/// page of `dst`, mapped read-write at [`COPY_VA`] and unmapped again after
-/// the copy, as every pass through the window leaves it.
-///
-/// # Safety
-/// `src_va` MUST be a page of the object zone that memmgr's own view of a
-/// memory object's frames maps (`free_pool::Ledger::object_frame`), of an
-/// object that stays until the turn ends: an attachment holds it, and an
-/// object retires only between turns ([`retire_objects`]).
-unsafe fn copy_page(l: &mut MemLedger, src_va: u64, dst: u64) -> Result<(), i64>
-{
-    // SAFETY: the copy window is memmgr's own zone (the zone map above),
-    // which every pass leaves unmapped, so the map changes nothing memmgr runs
-    // on.
-    unsafe { map_self(l, dst, COPY_VA, 0, 1) }?;
-    // SAFETY: the window page was mapped just above and nothing else refers
-    // to it; the caller's contract maps `src_va` readable, in the object zone,
-    // apart from the window. The unmap below is inline assembly without
-    // `nomem`, which the compiler must assume reads memory, so the stores are
-    // made before it.
-    unsafe {
-        core::ptr::copy_nonoverlapping(src_va as *const u8, COPY_VA as *mut u8, PAGE_SIZE as usize);
-    }
-    // SAFETY: the span is the window page mapped above.
-    unsafe { syscall::mem_unmap(self_aspace(), COPY_VA, 1) }
 }
 
 /// Total pages of RAM memmgr owns: every page it has taken ownership of since
@@ -5205,18 +5197,23 @@ struct Answer
     ep: u64,
     /// This thread's registered IPC buffer page ([`Self::new`]'s contract).
     ipc_buf: *mut u64,
+    /// This thread's chunk buffer ([`Self::new`]'s contract).
+    chunk_buf: *mut ChunkBuf,
 }
 
 impl Answer
 {
     /// An empty answer, sent through `ipc_buf` by receives on `ep`, which
-    /// memmgr's other receive threads share.
+    /// memmgr's other receive threads share, with `chunk_buf` the thread's
+    /// chunk buffer ([`Self::chunk_buf`]).
     ///
     /// # Safety
     /// `ipc_buf` must point to the calling thread's 4 KiB-aligned IPC buffer
-    /// page as registered via `syscall::ipc_buffer_set`, and the answer must
-    /// stay on that thread, the only one that sends through it.
-    const unsafe fn new(ep: u64, ipc_buf: *mut u64) -> Self
+    /// page as registered via `syscall::ipc_buffer_set`, `chunk_buf` to the
+    /// thread's chunk buffer, mapped read-write for it alone and reached by
+    /// nothing but this answer, and the answer must stay on that thread, the
+    /// only one that sends through it.
+    const unsafe fn new(ep: u64, ipc_buf: *mut u64, chunk_buf: *mut ChunkBuf) -> Self
     {
         Self {
             reply: ipc::serve::Reply::pooled(),
@@ -5225,7 +5222,18 @@ impl Answer
             stripe: None,
             ep,
             ipc_buf,
+            chunk_buf,
         }
+    }
+
+    /// This thread's chunk buffer, borrowed through the answer, so no two
+    /// borrows of it are live at once.
+    fn chunk_buf(&mut self) -> &mut ChunkBuf
+    {
+        // SAFETY: [`Self::new`]'s contract maps the buffer read-write for this
+        // thread alone and lets nothing but this answer reach it; the borrow
+        // of `self` keeps the reference unique while it lives.
+        unsafe { &mut *self.chunk_buf }
     }
 
     /// Answer the caller with `msg`.
@@ -5864,10 +5872,6 @@ fn main(startup: &StartupInfo, sched_control: u64) -> !
             OBJECT_ZONE_END.saturating_sub(OBJECT_ZONE_VA) / PAGE_SIZE,
         );
 
-    // The copy window's page table, funded while the pool is full; without
-    // it the first copy funds the table.
-    let _ = fund_copy_window(l);
-
     // The compression worker, at the fair class's top under memmgr's own
     // `SchedControl` cap. Without it memmgr evicts nothing and serves as
     // before (services/memmgr/docs/memory-pool.md § Eviction).
@@ -5875,7 +5879,14 @@ fn main(startup: &StartupInfo, sched_control: u64) -> !
 
     // The main thread is CPU 0's receive thread; each other CPU gets its own
     // (services/memmgr/docs/memory-pool.md § Receive threads). The threads
-    // read the bootstrap from `BOOT`, set before any of them starts.
+    // read the bootstrap from `BOOT`, set before any of them starts. A
+    // receive thread with no chunk buffer could restore no chunk: memmgr
+    // refuses to serve without the main thread's, as without its boot records.
+    let Some(chunk_buf) = map_chunk_buf(l, 0)
+    else
+    {
+        syscall::thread_exit();
+    };
     let _ = syscall::thread_set_affinity(startup.self_thread, 0);
     let _ = BOOT.set(boot);
     start_receive_threads(l, startup.self_cspace, sched_control);
@@ -5885,7 +5896,7 @@ fn main(startup: &StartupInfo, sched_control: u64) -> !
     {
         syscall::thread_exit();
     };
-    serve(evict::RECLAIM_WAIT_MS, ipc_buf, boot)
+    serve(evict::RECLAIM_WAIT_MS, ipc_buf, chunk_buf, boot)
 }
 
 /// The bootstrap init handed memmgr, which every receive thread reads: set by
@@ -5926,9 +5937,10 @@ fn start_receive_threads(l: &mut MemLedger, self_cspace: u64, sched: u64)
 /// its slot of the receive-thread zone ([`THREAD_ZONE_VA`]): a run of
 /// `thread_pages` pages from the pool retyped into the thread, at
 /// `ipc::sched_policy::MEMMGR_PRIORITY` under memmgr's `SchedControl` cap
-/// `sched`, hard-affine to the CPU, and a run mapped as its stack and its IPC
-/// buffer page. Both runs leave the pool for good and stay in `pool_total` as
-/// memmgr's metadata. The thread has no fault handler: its fault, like any
+/// `sched`, hard-affine to the CPU, a run mapped as its stack and its IPC
+/// buffer page, and a run mapped as its chunk buffer ([`map_chunk_buf`]).
+/// The runs leave the pool for good and stay in `pool_total` as memmgr's
+/// metadata. The thread has no fault handler: its fault, like any
 /// exit of a receive thread, ends memmgr. `false` when it cannot start.
 fn start_receive_thread(
     l: &mut MemLedger,
@@ -5946,7 +5958,7 @@ fn start_receive_thread(
     let slot = THREAD_ZONE_VA.saturating_add(cpu.saturating_mul(THREAD_SLOT_PAGES * PAGE_SIZE));
     let stack = slot.saturating_add(PAGE_SIZE);
     let top = stack.saturating_add(RECEIVE_STACK_PAGES * PAGE_SIZE);
-    let ipc_page = top.saturating_add(PAGE_SIZE);
+    let ipc_page = slot.saturating_add(IPC_PAGE_OFFSET * PAGE_SIZE);
     let Ok(grant) = u32::try_from(RECEIVE_RUN_PAGES)
         .map_err(|_| memmgr_errors::QUOTA)
         .and_then(|pages| select(l, pages, Fit::Contiguous))
@@ -5967,6 +5979,10 @@ fn start_receive_thread(
         return false;
     }
     l.add_own_pages(u64::from(run_pages));
+    if map_chunk_buf(l, cpu).is_none()
+    {
+        return false;
+    }
     if cspace_short(self_cspace)
     {
         top_up_cspace(l, self_cspace);
@@ -6007,8 +6023,32 @@ fn start_receive_thread(
     configured.is_ok() && syscall::thread_start(thread).is_ok()
 }
 
+/// Map CPU `cpu`'s chunk buffer, in its slot of the receive-thread zone
+/// ([`THREAD_ZONE_VA`]), from a contiguous run of the pool, which leaves the
+/// pool for good as memmgr's metadata, and return it. Mapped when the thread
+/// starts, while the pool is full, never later: a restore needs the buffer
+/// most under memory pressure, where a map would be likeliest to fail.
+/// `None` when no run or no map is to be had.
+fn map_chunk_buf(l: &mut MemLedger, cpu: u64) -> Option<*mut ChunkBuf>
+{
+    let va = THREAD_ZONE_VA
+        .saturating_add(cpu.saturating_mul(THREAD_SLOT_PAGES * PAGE_SIZE))
+        .saturating_add(CHUNK_BUF_OFFSET * PAGE_SIZE);
+    let grant = select(l, DEMAND_CHUNK_PAGES, Fit::Contiguous).ok()?;
+    let (run, run_pages, phys) = grant.entries[0];
+    // SAFETY: the buffer lies in CPU `cpu`'s slot of the receive-thread zone,
+    // which nothing maps before its thread starts.
+    if unsafe { map_self(l, run, va, 0, CHUNK_BUF_PAGES) }.is_err()
+    {
+        return_taken(l, run, run_pages, phys);
+        return None;
+    }
+    l.add_own_pages(u64::from(run_pages));
+    Some(va as *mut ChunkBuf)
+}
+
 /// A receive thread other than the main one: register its IPC buffer page,
-/// `ipc_page`, and serve.
+/// `ipc_page`, and serve, with the chunk buffer of its slot.
 extern "C" fn receive_entry(ipc_page: u64) -> !
 {
     // SAFETY: `ipc_page` is this thread's IPC buffer page, mapped in its slot
@@ -6022,7 +6062,9 @@ extern "C" fn receive_entry(ipc_page: u64) -> !
     {
         syscall::thread_exit();
     };
-    serve(0, ipc_page as *mut u64, boot)
+    // The slot's chunk buffer lies past the IPC page and a guard page.
+    let chunk_buf = ipc_page.saturating_add((CHUNK_BUF_OFFSET - IPC_PAGE_OFFSET) * PAGE_SIZE);
+    serve(0, ipc_page as *mut u64, chunk_buf as *mut ChunkBuf, boot)
 }
 
 /// A receive thread's loop (services/memmgr/docs/memory-pool.md
@@ -6035,15 +6077,21 @@ extern "C" fn receive_entry(ipc_page: u64) -> !
 /// runs with no message arriving: the main thread's
 /// (`evict::RECLAIM_WAIT_MS`); every other thread's is `0` and its receive
 /// waits without bound.
-fn serve(reclaim_wait_ms: u64, ipc_buf: *mut u64, boot: &'static InitBootstrap) -> !
+fn serve(
+    reclaim_wait_ms: u64,
+    ipc_buf: *mut u64,
+    chunk_buf: *mut ChunkBuf,
+    boot: &'static InitBootstrap,
+) -> !
 {
     // memmgr has no log channel; on persistent recv failure its signals are
     // the kernel's rate-limited pre-allocate diagnostic and the loud
     // EXIT_RECV_WEDGE death itself.
     let mut guard = ipc::recv_guard::RecvGuard::new(|_, _| {});
-    // SAFETY: ipc_buf is this thread's registered IPC buffer page, and the
-    // answer stays on this thread, the only one that sends through it.
-    let mut answer = unsafe { Answer::new(boot.service_ep, ipc_buf) };
+    // SAFETY: ipc_buf is this thread's registered IPC buffer page and
+    // chunk_buf its chunk buffer, mapped for it alone, and the answer stays on
+    // this thread, the only one that sends through it.
+    let mut answer = unsafe { Answer::new(boot.service_ep, ipc_buf, chunk_buf) };
     // The request buffer every receive reads into, valid while `has_req`.
     let mut req = IpcMessage::new(0);
     let mut has_req = false;

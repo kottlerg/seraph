@@ -18,10 +18,13 @@
 //! memmgr, and copied out only once sealed; the bytes the swap service hands
 //! back are copied into the same buffer before their tag is checked, so the
 //! check and the decryption read one snapshot the swap service can no longer
-//! change. memmgr reaches a buffer of the swap service's only through a Memory
-//! cap it maps itself at [`SWAP_WINDOW_VA`], from its own page tables, which
-//! a revoke of the cap does not withdraw (core/kernel/docs/syscalls.md
-//! § `SYS_CAP_REVOKE`), so a copy into or out of it neither faults nor blocks.
+//! change. memmgr writes a buffer of the swap service's through the kernel
+//! (`SYS_MEMORY_WRITE`), which reads memmgr's own buffer and refuses a cap
+//! revoked before it, and reads one only through a Memory cap it maps itself,
+//! read-only, at [`SWAP_WINDOW_VA`], from its own page tables, which a revoke
+//! of the cap does not withdraw (core/kernel/docs/syscalls.md
+//! § `SYS_CAP_REVOKE`), so neither a write into it nor a copy out of it faults
+//! or blocks.
 
 use free_pool::disk::{self, KEY_BYTES, Registered, SLOT_WORDS_PER_PAGE, SlotError};
 use free_pool::lock::{Claim, Claimed};
@@ -31,12 +34,13 @@ use ipc::{IpcMessage, memmgr_errors, memmgr_labels};
 use syscall_abi::{MAP_READ, PAGE_SIZE};
 
 use crate::{
-    Answer, FaultDecline, MemLedger, coalesce, ensure_slots, evict, map_self, map_self_with,
-    return_taken, select, self_aspace,
+    Answer, ChunkBuf, FaultDecline, MemLedger, coalesce, ensure_slots, evict, map_self,
+    map_self_with, return_taken, select, self_aspace, write_pages,
 };
 
-/// The window where memmgr maps a buffer of the swap service's for one
-/// request: a chunk, after the eviction windows (the zone map in main.rs).
+/// The window where memmgr maps a buffer of the swap service's read-only to
+/// read a slot's bytes from it: a chunk, after the eviction windows (the zone
+/// map in main.rs).
 pub(crate) const SWAP_WINDOW_VA: u64 = evict::EVICT_ZONE_END;
 
 /// Exclusive end of the swap window.
@@ -78,10 +82,14 @@ pub(crate) const DETAIL_LOST: u64 = 1;
 const DETAIL_NO_SLOT: u64 = 3;
 
 /// memmgr's buffer for a slot's bytes: the chunk's stream, or a raw chunk's
-/// pages, sealed in place before it is copied out, or a slot's bytes copied in before they are opened
-/// in place. Reached only by G's holder.
-#[repr(C, align(16))]
+/// pages, sealed in place before the kernel writes it out (`SYS_MEMORY_WRITE`),
+/// or a slot's bytes copied in before they are opened in place. Page-aligned,
+/// so its pages are a source the kernel writes from. Reached only by G's
+/// holder.
+#[repr(C, align(4096))]
 struct Buf([u8; BUF_BYTES]);
+
+const _: () = assert!(core::mem::align_of::<Buf>() as u64 == PAGE_SIZE);
 
 static BUF: Claim<Buf> = Claim::new(Buf([0; BUF_BYTES]));
 
@@ -439,12 +447,13 @@ fn grow_slots(l: &mut MemLedger) -> bool
 /// chunk's backed pages from its runs, into its own buffer, seals it there
 /// under the next nonce, a raw chunk's tag kept on its entry, takes a slot and
 /// a disk node, and only then writes the slot's bytes into the swap service's
-/// buffer, mapped at the swap window. The chunk is writing: its store runs, or
+/// buffer through the kernel (`SYS_MEMORY_WRITE`), whole pages, the last
+/// zeroed past the slot's bytes. The chunk is writing: its store runs, or
 /// its runs, stay until `SWAP_DONE`, so a fault meanwhile restores from them,
 /// or maps them back. Reply: `SUCCESS` with `data[0]` the
 /// slot, `data[1]` its byte count and `data[2]` its slot word
 /// ([`disk::slot_word`]); `INVALID_ARGUMENT` for a missing or
-/// small cap, one memmgr cannot map, or with no swap service registered;
+/// small cap, one the kernel does not write, or with no swap service registered;
 /// `SWAP_FULL` when every registered slot is taken; `NOTHING_TO_TAKE` when
 /// the walk finds no compressed or raw chunk within [`TAKE_STEPS`]; `QUOTA` when the
 /// arena or the slot map cannot grow.
@@ -531,29 +540,28 @@ fn take(l: &mut MemLedger, cap: u64) -> (u64, [u64; 3])
     {
         return (memmgr_errors::QUOTA, [0; 3]);
     };
+    // The kernel writes whole pages: the buffer past the sealed bytes, which
+    // can hold another chunk's bytes an earlier restore opened in place, is
+    // zeroed to the end of their last page first, so the swap service is
+    // handed nothing but the slot.
     let pages = u64::try_from(total).unwrap_or(u64::MAX).div_ceil(PAGE_SIZE);
-    // SAFETY: the swap window is memmgr's own zone, which every use leaves
-    // unmapped, a failed map included; `pages` is at most a chunk's, the
-    // window's size.
-    if unsafe { map_self(l, cap, SWAP_WINDOW_VA, 0, pages) }.is_err()
+    let bytes = usize::try_from(pages.saturating_mul(PAGE_SIZE)).unwrap_or(usize::MAX);
+    let Some(sealed) = buf.get_mut(..bytes)
+    else
+    {
+        return (memmgr_errors::QUOTA, [0; 3]);
+    };
+    if let Some(tail) = sealed.get_mut(total..)
+    {
+        tail.fill(0);
+    }
+    // SAFETY: `cap` is the swap service's buffer, a Memory cap of a slot's
+    // bytes at least (above), whose frames memmgr maps nowhere in its own
+    // address space: the swap window maps it only while a restore reads it.
+    if unsafe { write_pages(cap, 0, sealed) }.is_err()
     {
         return (memmgr_errors::INVALID_ARGUMENT, [0; 3]);
     }
-    let Some(sealed) = buf.get(..total)
-    else
-    {
-        unmap_window(pages);
-        return (memmgr_errors::QUOTA, [0; 3]);
-    };
-    // SAFETY: `pages` pages of the swap service's buffer are mapped
-    // read-write at the swap window, which nothing else in memmgr refers to,
-    // and `sealed` fits them. Through memmgr's own mapping the stores neither
-    // fault nor block. The unmap below is inline assembly without `nomem`, so
-    // the stores are made before it.
-    unsafe {
-        core::ptr::copy_nonoverlapping(sealed.as_ptr(), SWAP_WINDOW_VA as *mut u8, total);
-    }
-    unmap_window(pages);
     // `total` is at most a slot's bytes.
     let Ok(len32) = u32::try_from(total)
     else
@@ -657,12 +665,13 @@ fn handle_restore(l: &mut MemLedger, req: &IpcMessage, caps: &[u64], answer: &mu
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
         return;
     };
-    let (label, word) = restore(l, req.word(0), cap);
+    let (label, word) = restore(l, req.word(0), cap, answer.chunk_buf());
     reply_with_cap(answer, label, &[word], cap);
 }
 
-/// [`handle_restore`]'s work: its reply label and word.
-fn restore(l: &mut MemLedger, word: u64, cap: u64) -> (u64, u64)
+/// [`handle_restore`]'s work: its reply label and word, the chunk decoded
+/// into the receive thread's chunk buffer `chunk_buf` (`evict::restore`).
+fn restore(l: &mut MemLedger, word: u64, cap: u64, chunk_buf: &mut ChunkBuf) -> (u64, u64)
 {
     let Some(key) = state().key
     else
@@ -750,7 +759,16 @@ fn restore(l: &mut MemLedger, word: u64, cap: u64) -> (u64, u64)
     {
         evict::Source::Stream(bytes)
     };
-    match evict::restore(l, n.rec, reg, &region, n.page_base, aspace, source)
+    match evict::restore(
+        l,
+        n.rec,
+        reg,
+        &region,
+        n.page_base,
+        aspace,
+        source,
+        chunk_buf,
+    )
     {
         Ok(()) => (memmgr_errors::SUCCESS, 0),
         Err((reason, detail)) => (

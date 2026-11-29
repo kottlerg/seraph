@@ -65,6 +65,9 @@ ktest.tlb_shootdown_unmap cpus=4 band=67.53
 ktest.wait_set_cycle cpus=4 band=73.68
 ubench.console_write bytes=4096 cpus=4 band=27.65
 ubench.console_write bytes=64 cpus=4 band=47.18
+ubench.cow_fault threads=1 cpus=4 band=116.63
+ubench.cow_fault threads=2 cpus=4 band=104.26
+ubench.cow_fault threads=4 cpus=4 band=176.14
 ubench.empty_window cpus=4 band=4.00
 ubench.fault_fill path=fault pages=16 cpus=4 band=21.40
 ubench.fault_fill path=grant pages=16 cpus=4 band=102.00

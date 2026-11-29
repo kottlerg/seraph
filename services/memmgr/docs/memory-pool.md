@@ -209,11 +209,12 @@ The clearing costs one `SYS_MEMORY_ZERO` call per run, the kernel's stores over 
 fault and of a grant-and-map of the same size, the measure of a change to that work
 ([services/ubench/README.md](../../ubench/README.md#benchmarks) § Benchmarks).
 
-**Copy window.** A run memmgr writes whole before it hands it out needs no clear. memmgr writes
-such a run, and the pages of a Memory capability a request carries for memmgr to write into,
-through a copy window of 512 pages in its own address space (2 MiB, the span of one leaf page table,
-at a base aligned to it): it maps the pages read-write there, writes them, and unmaps them again.
-Five request paths map the window, and no other does:
+**Written content.** A run memmgr writes whole before it hands it out needs no clear. memmgr maps
+no frame to write it: the kernel writes such a run, and the pages of a Memory capability a request
+carries for memmgr to write into, from a page-aligned source in memmgr's own address space
+(`SYS_MEMORY_WRITE`, core/kernel/docs/syscalls.md § `SYS_MEMORY_WRITE` (83)), which it translates
+and pins for the call. The source is memmgr's own view of an object, for a copy of its pages, or a
+buffer memmgr puts the pages together in. Five request paths write so:
 
 - a write fault in a private attachment of an object, and `MAKE_PRIVATE`, which gives a page as
   that fault does: the copy of the object page ([Memory objects](#memory-objects), Faults);
@@ -224,15 +225,17 @@ Five request paths map the window, and no other does:
   ([`ipc-interface.md`](ipc-interface.md) § Label 31: `CAPTURE_CHUNKS`);
 - a restore of a compressed or on-disk chunk: each new run ([Eviction](#eviction)).
 
-memmgr funds the window's leaf page table at startup, before its first receive, while the pool is
-full: it maps one free page there, unmaps it, and returns the page to the pool. A plain unmap keeps
-the table, so no copy funds page tables, a restore under memory pressure among them, which the
-restore headroom ([Eviction](#eviction)) counts no page-table page for. Should the startup map
-fail, the first copy funds the table from the free pool, as every map into memmgr's own address
-space does ([Metadata Arena](#metadata-arena)). The
-window holds a run only while memmgr writes it, and no other process can read memmgr's address
-space. Each unmap of the window invalidates its leaves on every CPU that runs memmgr's address
-space before it returns.
+The first three write from the object's view, one call for each frame of the object the span
+crosses, and a page past the object's end is zeroed (`SYS_MEMORY_ZERO`). The last two put the
+chunk's pages together in the receive thread's chunk buffer, 16 pages, a chunk, mapped in the
+thread's slot when it starts ([Receive threads](#receive-threads)), and write each destination span
+or run from it. Two more writes go out the same way: an eviction's stream into its store runs, from
+the slot's output buffer, and a slot's sealed bytes into the swap service's buffer (`SWAP_TAKE`,
+[Disk tier](#disk-tier)); the call writes whole pages, so each zeroes its buffer from the end of its
+bytes to the end of their last page first. No write maps a page, so none funds page tables, a
+restore under memory pressure among them, which the restore headroom ([Eviction](#eviction))
+counts no page-table page for, and none needs a TLB invalidation. A pinned source page counts as a
+mapping of its frame while the call holds it ([Memory objects](#memory-objects), Mapping bound).
 
 ---
 
@@ -577,17 +580,21 @@ of [IPC Design](../../../docs/ipc-design.md) § Multi-threaded servers in its ow
 thread, which init creates, is CPU 0's receive thread, hard-affine to CPU 0
 (`SYS_THREAD_SET_AFFINITY`). Once its startup is done, it starts one more for each other CPU the
 kernel reports (`SystemInfoType::CpuCount`), each in that CPU's slot of the receive-thread zone
-(`THREAD_ZONE_VA`, a 64 KiB slot per CPU up to `MAX_CPUS`):
+(`THREAD_ZONE_VA`, a 128 KiB slot per CPU up to `MAX_CPUS`):
 
 - a thread retyped from a pool run at `MEMMGR_PRIORITY` under memmgr's `SchedControl` cap, and
   hard-affine to its CPU;
 - a 48 KiB stack and an IPC buffer page, mapped from one pool run, between unmapped guard pages,
-  the page registered with `SYS_IPC_BUFFER_SET` by the thread itself.
+  the page registered with `SYS_IPC_BUFFER_SET` by the thread itself;
+- a 64 KiB chunk buffer, mapped from one pool run after a guard page, where the thread puts a
+  chunk's pages together before the kernel writes them out (a restore's, a capture's; [Frame
+  contents](#frame-contents)), reached only through the thread's answer to its turn.
 
-Both runs leave the pool for good and stay in `pool_total` as memmgr's metadata, as the compression
-worker's run does. A CPU whose thread cannot be created, mapped or placed (an offline CPU refuses
-the affinity) gets none: memmgr serves on the threads it has, since every thread receives on the
-one endpoint.
+The main thread's slot holds its chunk buffer alone, mapped at startup; memmgr does not serve
+without it, as without its boot records. The runs leave the pool for good and stay in `pool_total`
+as memmgr's metadata, as the compression worker's run does. A CPU whose thread cannot be created,
+mapped or placed (an offline CPU refuses the affinity) gets none: memmgr serves on the threads it
+has, since every thread receives on the one endpoint.
 
 No receive thread has a fault handler. A fault of any receive thread ends memmgr's address space,
 which the kernel ends at the first terminal end of any of its threads, and so does a panic of any,
@@ -1350,15 +1357,14 @@ Grant), so no leaf of an origin carries write, and `SYS_MEM_PROTECT` cannot make
 writable; a text write, which an executable leaf's grant admits, the frame's other leaves refuse
 (Own view). A write to a private attachment gives the faulting page a page of its own, drawn from
 the commitment as a committed region's fault draws its run (Commit, Faults) and recorded on its
-chunk as any run is. For an object it is one page: memmgr maps the page at its copy window ([Frame
-contents](#frame-contents)) and copies the object page into it from its own view, which leaves no
-byte to clear, unmaps the page's read-only leaf from the process, and maps the copy with the
-region's protection. For the zero object it is the span a committed region's fault backs, zeroed,
-mapped once memmgr has unmapped the span's leaves of its zero frame. The unmap invalidates each leaf
-on every CPU before it returns, so no thread of the process reads the origin through a stale entry
-at a page that is then mapped writable. A write to a shared attachment, and a fetch from one that is
-not executable, is declined as its protection refuses it ([ipc-interface.md](ipc-interface.md) §
-Kernel-origin fault message).
+chunk as any run is. For an object it is one page: the kernel copies the object page into it from
+memmgr's own view ([Frame contents](#frame-contents)), which leaves no byte to clear; memmgr unmaps
+the page's read-only leaf from the process, and maps the copy with the region's protection. For the
+zero object it is the span a committed region's fault backs, zeroed, mapped once memmgr has unmapped
+the span's leaves of its zero frame. The unmap invalidates each leaf on every CPU before it returns,
+so no thread of the process reads the origin through a stale entry at a page that is then mapped
+writable. A write to a shared attachment, and a fetch from one that is not executable, is declined
+as its protection refuses it ([ipc-interface.md](ipc-interface.md) § Kernel-origin fault message).
 
 **Mapping bound.** The kernel counts the leaves that map each frame in a `u32` and refuses a map
 that would take the count past it (core/kernel/docs/memory-internals.md §
@@ -1366,7 +1372,9 @@ that would take the count past it (core/kernel/docs/memory-internals.md §
 so a frame many address spaces map must stay under that count, or one attacher could make
 another's read fail. Each attachment maps a page of its origin at most once. An object takes at
 most `OBJECT_MAX_ATTACHMENTS` (2^31) attachments at once, and memmgr maps an object frame itself
-once, in its own view (Own view), so an object frame carries at most 2^31 + 1 leaves. Each
+once, in its own view (Own view), so an object frame carries at most 2^31 + 1 leaves, and besides
+them one pin for each receive thread whose kernel write reads the frame at once ([Frame
+contents](#frame-contents)), at most `MAX_CPUS`. Each
 zero-object attachment maps one zero
 frame, which backs at most `ZERO_FRAME_SPAN` (2^31) pages of the attachments it is chosen for:
 memmgr chooses the fullest whose span still takes the attachment's pages, and takes a new one only
@@ -1392,7 +1400,7 @@ is freed with its attachment.
 
 **Read and fill.** `OBJECT_READ` ([ipc-interface.md](ipc-interface.md) § Label 35) copies pages of
 an object whose handle the caller presents from memmgr's own view into Memory caps it presents,
-mapped at the copy window only while the copy runs; a process with no pager, procmgr among them,
+through the kernel ([Frame contents](#frame-contents)); a process with no pager, procmgr among them,
 reads an object so. `FILL_REGION` (§ Label 36) backs pages of the caller's own demand regions, or of
 its private zero-object attachments, with copies of an object's pages, as a write fault backs a
 page: the run selection, the charge to the caller's budget node, the page-table funding and the
@@ -1627,10 +1635,10 @@ committed chunk, which only registered swap slots let memmgr evict, is a committ
 finds no frame. The chunk is the granule, so a restore is never clamped to part of a chunk. memmgr
 takes runs covering exactly the chunk's backed pages (no run spans an unbacked page of a chunk
 backed in parts), selected as a demand fault selects ([Demand faults](#demand-faults), run selection
-only), maps the chunk's store runs at a stream window and each new run at the copy window of its
-own address space ([Frame contents](#frame-contents)), and writes every byte of every page of each
-run there before it maps the run into the process: it decompresses each stored page and zero-fills
-each all-zero page. That full write replaces the hand-out clear of [Frame
+only), maps the chunk's store runs at a stream window, decodes the chunk's pages into the receive
+thread's chunk buffer, decompressing each stored page and zero-filling each all-zero page, and has
+the kernel write every byte of every page of each run from it ([Frame contents](#frame-contents))
+before it maps the run into the process. That full write replaces the hand-out clear of [Frame
 contents](#frame-contents), so no byte of a run's earlier owner reaches the process. It then returns
 the store runs to the free pool and resumes the thread. A stream that does not decode, which only a
 corruption of memmgr's memory makes, declines the fault with code 9 and detail 0, the chunk staying
@@ -1688,7 +1696,8 @@ compresses the chunk from the slot's input window into the slot's own output buf
 image, and marks the slot done. A slot's state word, written with release and read with acquire
 ordering, hands the slot's buffer from one thread to the other. A receive thread drains the done
 slots at each turn: it unmaps the input window, takes exactly the store pages the stream needs from
-the free pool, writes the stream into them through the stream window, and swaps the chunk. No
+the free pool, has the kernel write the stream into them ([Frame contents](#frame-contents)), and
+swaps the chunk. No
 Notification can wake a receive on an endpoint, so while a job is in flight the main thread's
 receive waits a bounded time ([docs/limits.md](../../../docs/limits.md) § memmgr), and a receive
 with no job in flight and no reclaim waits for a message as before. The compressor is LZ4-class,
@@ -1763,18 +1772,19 @@ chunks on disk stay, so a restarted swap service restores every one of them.
 regions, walking only the chunks that have an entry, a bounded number of steps a request. memmgr
 copies the chunk's stream from its store runs, or a raw chunk's backed pages in page order from its
 runs, into a buffer of its own, seals it there, takes a slot and a disk node, and only then copies
-the slot's bytes into the swap service's buffer, a Memory cap the request carries, which memmgr maps
-itself at a window of its own address space. No memmgr frame leaves memmgr, and memmgr writes the
-swap service's buffer through its own mapping, which neither faults nor blocks: a revoke of the cap
-does not withdraw a mapping ([`core/kernel/docs/syscalls.md`](../../../core/kernel/docs/syscalls.md)
-§ `SYS_CAP_REVOKE`). One `SWAP_TAKE`'s time in a memmgr receive thread is bounded by that walk, one
-copy of at most a chunk's bytes, one seal of them, and one copy of the sealed bytes, the order of a
-chunk's restore. The chunk is then writing: its store runs, or a raw chunk's runs, stay on its entry
-until `SWAP_DONE` ends the write. A written chunk is on disk and those runs return to the free pool,
-a raw chunk's pages then counting as swapped; an unwritten one is compressed, or raw, again on them.
-A fault on a writing chunk restores it from its store runs, or maps a raw chunk's runs back, and
-cancels the write; its slot is freed only at `SWAP_DONE`, so a late write never lands on a slot
-taken since.
+the slot's bytes into the swap service's buffer, a Memory cap the request carries, which the kernel
+writes from memmgr's buffer, the end of the last page past the bytes zeroed first
+(`SYS_MEMORY_WRITE`, [`core/kernel/docs/syscalls.md`](../../../core/kernel/docs/syscalls.md) §
+`SYS_MEMORY_WRITE` (83); [Frame contents](#frame-contents)). No memmgr frame leaves memmgr, and the
+write neither faults nor blocks memmgr: the kernel reads memmgr's own buffer, and a cap the swap
+service revoked first is refused, which declines the take. One `SWAP_TAKE`'s time in a memmgr
+receive thread is bounded by that walk, one copy of at most a chunk's bytes, one seal of them, and
+one copy of the sealed bytes, the order of a chunk's restore. The chunk is then writing: its store
+runs, or a raw chunk's runs, stay on its entry until `SWAP_DONE` ends the write. A written chunk is
+on disk and those runs return to the free pool, a raw chunk's pages then counting as swapped; an
+unwritten one is compressed, or raw, again on them. A fault on a writing chunk restores it from its
+store runs, or maps a raw chunk's runs back, and cancels the write; its slot is freed only at
+`SWAP_DONE`, so a late write never lands on a slot taken since.
 
 **Encryption.** A slot holds the chunk's stream encrypted and authenticated with ChaCha20-Poly1305
 (`shared/crypto`) under a 256-bit key memmgr draws from `SYS_GETRANDOM` at start, followed by the

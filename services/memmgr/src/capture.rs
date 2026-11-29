@@ -38,7 +38,7 @@ use ipc::{IpcMessage, memmgr_errors, memmgr_labels};
 use syscall_abi::{MSG_CAP_SLOTS_MAX, PAGE_SIZE};
 
 use crate::{
-    Answer, COPY_VA, MemLedger, cap_badge, delete_caps, disk, evict, map_self, self_aspace,
+    Answer, ChunkBuf, MemLedger, cap_badge, delete_caps, disk, evict, object, write_pages,
 };
 
 /// Chunks one request supplies at most: a tuning value that bounds the
@@ -83,7 +83,7 @@ pub(crate) fn handle_capture_chunks(
             None => (caps, Err(memmgr_errors::INVALID_ARGUMENT)),
         }
     };
-    let served = serve(l, req, dest, image, procmgr_badge);
+    let served = serve(l, req, dest, image, procmgr_badge, answer.chunk_buf());
     delete_caps(dest);
     match served
     {
@@ -97,13 +97,16 @@ pub(crate) fn handle_capture_chunks(
 
 /// The reply to `req`, whose destination caps are `caps` and whose image
 /// handle's badge, with `CAPTURE_IMAGE`, is `image` (an error label for a
-/// handle that is missing or no SEND on memmgr), or the error label.
+/// handle that is missing or no SEND on memmgr), or the error label. Each
+/// chunk's pages are put together in the receive thread's chunk buffer
+/// `buf` ([`chunk`]).
 fn serve(
     l: &mut MemLedger,
     req: &IpcMessage,
     caps: &[u64],
     image: Result<Option<u64>, u64>,
     procmgr_badge: u64,
+    buf: &mut ChunkBuf,
 ) -> Result<IpcMessage, u64>
 {
     if req.badge != procmgr_badge
@@ -152,7 +155,7 @@ fn serve(
         pages: pages.get(..caps.len()).unwrap_or(&[]),
         used: 0,
     };
-    copy(l, rec, image, cursor, end, dest)
+    copy(l, rec, image, cursor, end, dest, buf)
 }
 
 /// Whether `va` may bound a walk of `rec`: it lies in no region, or is a
@@ -424,13 +427,14 @@ enum Stop
 {
     /// The destination does not hold the chunk's pages, this many.
     Need(u64),
-    /// A destination page could not be mapped.
-    Unmapped,
+    /// The kernel did not write a destination page.
+    Unwritten,
 }
 
 /// The reply to a copy request over `[cursor, end)` of `rec`, whose image is
-/// `image`, into `dest`, or `OUT_OF_MEMORY_BEST_EFFORT` when a destination
-/// page could not be mapped.
+/// `image`, into `dest` through the chunk buffer `buf`, or
+/// `OUT_OF_MEMORY_BEST_EFFORT` when the kernel did not write a destination
+/// page.
 fn copy(
     l: &mut MemLedger,
     rec: NodeIdx,
@@ -438,11 +442,12 @@ fn copy(
     cursor: u64,
     end: u64,
     mut dest: Dest<'_>,
+    buf: &mut ChunkBuf,
 ) -> Result<IpcMessage, u64>
 {
     let wants = disk::wants_registered();
     let mut words = [0u64; DESCRIPTORS_MAX * DESCRIPTOR_WORDS];
-    let (mut count, mut supplied, mut need, mut unmapped) = (0usize, 0usize, 0u64, false);
+    let (mut count, mut supplied, mut need, mut unwritten) = (0usize, 0usize, 0u64, false);
     let reached = walk(l, rec, image, cursor, end, |l, item, first| {
         let descriptor = match item
         {
@@ -451,7 +456,7 @@ fn copy(
             Item::Region(_) if count.saturating_add(2) > DESCRIPTORS_MAX => return Step::Before,
             Item::Region(r) => Descriptor::Region(r),
             Item::Range { va, pages } => Descriptor::Range { va, pages },
-            Item::Chunk(v) => match chunk(l, rec, &v, wants, &mut dest)
+            Item::Chunk(v) => match chunk(l, rec, &v, wants, &mut dest, buf)
             {
                 Ok(c) =>
                 {
@@ -466,7 +471,7 @@ fn copy(
                     match stop
                     {
                         Stop::Need(pages) => need = pages,
-                        Stop::Unmapped => unmapped = true,
+                        Stop::Unwritten => unwritten = true,
                     }
                     // The walk stops at the region, whose item goes too.
                     if first
@@ -493,7 +498,7 @@ fn copy(
             Step::Next
         }
     });
-    if unmapped
+    if unwritten
     {
         return Err(memmgr_errors::OUT_OF_MEMORY_BEST_EFFORT);
     }
@@ -514,14 +519,17 @@ fn copy(
 /// Write what memmgr holds of the visited chunk `v` of `rec` into `dest`
 /// after the pages written, and describe it: its own backed pages where it
 /// reads them, and in an attachment of an object neither the image nor the
-/// zero object its other pages from the object, in page order. A chunk on
-/// disk it posts to the swap service, pending, when it can.
+/// zero object its other pages from the object, in page order, put together
+/// in the chunk buffer `buf` and written from it by the kernel
+/// ([`Dest::write`]). A chunk on disk it posts to the swap service, pending,
+/// when it can.
 fn chunk(
     l: &mut MemLedger,
     rec: NodeIdx,
     v: &Visit,
     wants: free_pool::disk::Registered,
     dest: &mut Dest<'_>,
+    buf: &mut ChunkBuf,
 ) -> Result<Chunk, Stop>
 {
     let entry = l.chunk_at(v.reg, v.base);
@@ -555,27 +563,36 @@ fn chunk(
     {
         return Err(Stop::Need(count));
     }
-    let written = dest
-        .fill(l, count, |l, dst| {
-            let own_bytes = usize::try_from(own.count_ones())
-                .unwrap_or(0)
-                .saturating_mul(PAGE_BYTES);
-            let read = own != 0
-                && dst.get_mut(..own_bytes).is_some_and(|own_dst| {
-                    if matches!(source, CaptureSource::Runs)
-                    {
-                        evict::read_raw(l, rec, v.reg, v.base, own_dst).is_some()
-                    }
-                    else
-                    {
-                        evict::decode_store(l, entry, own_dst)
-                    }
-                });
-            let own = if read { own } else { 0 };
-            place(l, v, dst, own, objects);
-            own | objects
-        })
-        .ok_or(Stop::Unmapped)?;
+    // At most a chunk's pages, which the buffer holds.
+    let staged = buf
+        .0
+        .get_mut(
+            ..usize::try_from(count)
+                .unwrap_or(usize::MAX)
+                .saturating_mul(PAGE_BYTES),
+        )
+        .ok_or(Stop::Need(count))?;
+    let own_bytes = usize::try_from(own.count_ones())
+        .unwrap_or(0)
+        .saturating_mul(PAGE_BYTES);
+    let read = own != 0
+        && staged.get_mut(..own_bytes).is_some_and(|own_dst| {
+            if matches!(source, CaptureSource::Runs)
+            {
+                evict::read_raw(l, rec, v.reg, v.base, own_dst).is_some()
+            }
+            else
+            {
+                evict::decode_store(l, entry, own_dst)
+            }
+        });
+    let own = if read { own } else { 0 };
+    let written = own | objects;
+    place(l, v, staged, own, objects);
+    // The pages put together: an own read that failed puts none of its own.
+    let filled = (written.count_ones() as usize).saturating_mul(PAGE_BYTES);
+    dest.write(staged.get(..filled).unwrap_or(&[]))
+        .ok_or(Stop::Unwritten)?;
     dest.used = dest.used.saturating_add(u64::from(written.count_ones()));
     described.written = written;
     Ok(described)
@@ -584,7 +601,8 @@ fn chunk(
 /// Put the pages of the visited chunk `v` that `own | objects` names into
 /// `dst` in page order: the `own` pages, read into `dst`'s first pages in
 /// page order, moved up to their places, and each `objects` page copied from
-/// memmgr's own view of the object.
+/// memmgr's own view of the object, or zeroed when no frame of it holds the
+/// page, so no page holds what the buffer held before.
 ///
 /// It fills `dst` from its last place down: a moved page's place is never
 /// below its read place, and every page still to move lies below the place
@@ -613,28 +631,29 @@ fn place(l: &MemLedger, v: &Visit, dst: &mut [u8], own: u16, objects: u16)
             }
             continue;
         }
-        let Some((object, first)) = v.object
-        else
-        {
-            continue;
-        };
         let Some(page) = dst.get_mut(to..to.saturating_add(PAGE_BYTES))
         else
         {
             continue;
         };
-        if let Some((frame, off)) = l.object_frame(object, first.saturating_add(u64::from(i)))
+        let frame = v
+            .object
+            .and_then(|(object, first)| l.object_frame(object, first.saturating_add(u64::from(i))));
+        let Some((frame, off)) = frame
+        else
         {
-            let src = frame.va.saturating_add(off.saturating_mul(PAGE_SIZE));
-            // SAFETY: `frame` is a frame of the object the region attaches,
-            // whose `va` is its first page in memmgr's own read-only view and
-            // `off` is below its page count, so `src` is a page of the view,
-            // mapped until the object retires, which no attached object does
-            // this turn; the object is sealed, so nothing writes it, and
-            // `page` is a page of the destination, apart from the view.
-            unsafe {
-                core::ptr::copy_nonoverlapping(src as *const u8, page.as_mut_ptr(), PAGE_BYTES);
-            }
+            page.fill(0);
+            continue;
+        };
+        let src = frame.va.saturating_add(off.saturating_mul(PAGE_SIZE));
+        // SAFETY: `frame` is a frame of the object the region attaches, whose
+        // `va` is its first page in memmgr's own read-only view and `off` is
+        // below its page count, so `src` is a page of the view, mapped until
+        // the object retires, which no attached object does this turn; the
+        // object is sealed, so nothing writes it, and `page` is a page of the
+        // chunk buffer, apart from the view.
+        unsafe {
+            core::ptr::copy_nonoverlapping(src as *const u8, page.as_mut_ptr(), PAGE_BYTES);
         }
     }
 }
@@ -657,52 +676,47 @@ impl Dest<'_>
         dest_spans(self.offset, self.pages, self.used, count).is_some()
     }
 
-    /// Map the `count` pages after those written at the copy window, run
-    /// `read` on their bytes, and unmap them. `None`, nothing left mapped,
-    /// when a page cannot be mapped; else what `read` returned.
-    pub(crate) fn fill<R>(
-        &self,
-        l: &mut MemLedger,
-        count: u64,
-        read: impl FnOnce(&mut MemLedger, &mut [u8]) -> R,
-    ) -> Option<R>
+    /// Write `src`, whole pages, into the pages after those written, through
+    /// the kernel (`SYS_MEMORY_WRITE`): one write for each cap the span
+    /// crosses. `None` when they do not fit or the kernel does not write a
+    /// page, the pages before it written.
+    pub(crate) fn write(&self, src: &[u8]) -> Option<()>
     {
-        let spans = dest_spans(self.offset, self.pages, self.used, count)?;
-        let mut mapped = 0u64;
-        for (cap, offset, pages) in spans
+        let count = (src.len() / PAGE_BYTES) as u64;
+        let mut at: usize = 0;
+        for (cap, offset, pages) in dest_spans(self.offset, self.pages, self.used, count)?
         {
-            let va = COPY_VA.saturating_add(mapped.saturating_mul(PAGE_SIZE));
             let cap = self.caps.get(cap).copied().unwrap_or(0);
-            // SAFETY: the copy window is memmgr's own zone, which every use
-            // leaves unmapped, and the `count` pages, at most a chunk's here
-            // and at most `OBJECT_READ_PAGES` for `OBJECT_READ`, lie in it.
-            if unsafe { map_self(l, cap, va, offset, pages) }.is_err()
-            {
-                // A failed map leaves none of its span mapped: unmap the spans
-                // before it.
-                unmap_copy(mapped);
-                return None;
-            }
-            mapped = mapped.saturating_add(pages);
+            let end = at.saturating_add((pages as usize).saturating_mul(PAGE_BYTES));
+            // SAFETY: the caps are the request's, whose frames nothing in
+            // memmgr maps or refers to, so the write changes no memory memmgr
+            // reads.
+            unsafe { write_pages(cap, offset, src.get(at..end)?) }.ok()?;
+            at = end;
         }
-        let len = usize::try_from(count.saturating_mul(PAGE_SIZE)).unwrap_or(0);
-        // SAFETY: the `count` pages at the copy window are mapped read-write
-        // above to frames of the request's caps, which nothing in memmgr
-        // refers to, and the slice is not used past the unmap below.
-        let dst = unsafe { core::slice::from_raw_parts_mut(COPY_VA as *mut u8, len) };
-        let read = read(l, dst);
-        unmap_copy(mapped);
-        Some(read)
+        Some(())
     }
-}
 
-/// Unmap the first `pages` pages of the copy window. The unmap is inline
-/// assembly without `nomem`, so the stores made to them are made before it.
-fn unmap_copy(pages: u64)
-{
-    if pages > 0
+    /// Write `count` pages of the object `obj` from its page `first` on into
+    /// the pages after those written, from memmgr's own view of it
+    /// ([`object::write_object`]): `OBJECT_READ`. `None` as [`Self::write`].
+    pub(crate) fn write_object(
+        &self,
+        l: &MemLedger,
+        obj: NodeIdx,
+        first: u64,
+        count: u64,
+    ) -> Option<()>
     {
-        // SAFETY: the copy window is memmgr's own zone.
-        let _ = unsafe { syscall::mem_unmap(self_aspace(), COPY_VA, pages) };
+        let mut done: u64 = 0;
+        for (cap, offset, pages) in dest_spans(self.offset, self.pages, self.used, count)?
+        {
+            let cap = self.caps.get(cap).copied().unwrap_or(0);
+            // SAFETY: as in [`Self::write`].
+            unsafe { object::write_object(l, obj, first.saturating_add(done), cap, offset, pages) }
+                .ok()?;
+            done = done.saturating_add(pages);
+        }
+        Some(())
     }
 }

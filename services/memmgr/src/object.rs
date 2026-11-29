@@ -22,17 +22,11 @@ use syscall_abi::{MSG_CAP_SLOTS_MAX, PAGE_SIZE};
 
 use crate::capture::Dest;
 use crate::{
-    Answer, COPY_VA, COPY_WINDOW_PAGES, FaultDecline, MemLedger, back_span_with, cap_badge,
-    delete_caps, ensure_committed_slots, fault_target, map_self, release_unmapped_chunk,
-    self_aspace,
+    Answer, FaultDecline, MemLedger, back_span_with, cap_badge, delete_caps,
+    ensure_committed_slots, fault_target, release_unmapped_chunk,
 };
 
 const _: () = assert!(FILL_CHUNKS as u64 == memmgr_labels::FILL_CHUNKS);
-// An `OBJECT_READ` maps its destination pages at the copy window at once.
-const _: () = assert!(memmgr_labels::OBJECT_READ_PAGES <= COPY_WINDOW_PAGES);
-
-/// Bytes of a page, as a `usize`.
-const PAGE_BYTES: usize = PAGE_SIZE as usize;
 
 /// Words of an `OBJECT_READ` request before the destination page counts.
 const READ_WORDS: usize = 2;
@@ -106,7 +100,7 @@ fn read(
             pages,
             used: 0,
         };
-        dest.fill(l, count, |l, dst| copy_pages(l, obj, first, dst))
+        dest.write_object(l, obj, first, count)
             .ok_or(memmgr_errors::OUT_OF_MEMORY_BEST_EFFORT)?;
     }
     let flags = if marked
@@ -124,30 +118,56 @@ fn read(
         .build())
 }
 
-/// Copy pages of the object `obj` from its page `first` on into `dst`, as
-/// many as `dst` holds whole, from memmgr's own view of its frames.
-fn copy_pages(l: &MemLedger, obj: NodeIdx, first: u64, dst: &mut [u8])
+/// Write `pages` pages of the object `obj` from its page `first` on into
+/// the Memory cap `cap` from its page `offset`, through the kernel
+/// (`SYS_MEMORY_WRITE`) from memmgr's own view of the object's frames: one
+/// write for each frame the span crosses. Pages past the object's end, which
+/// no frame holds, are zeroed (`SYS_MEMORY_ZERO`).
+///
+/// # Safety
+/// No frame of `cap`'s range is mapped in memmgr's own address space.
+///
+/// # Errors
+/// The kernel's error code, the pages before the failing write written.
+pub(crate) unsafe fn write_object(
+    l: &MemLedger,
+    obj: NodeIdx,
+    first: u64,
+    cap: u64,
+    offset: u64,
+    pages: u64,
+) -> Result<(), i64>
 {
-    for (i, page) in dst.as_chunks_mut::<PAGE_BYTES>().0.iter_mut().enumerate()
+    let mut done = 0u64;
+    while done < pages
     {
-        let at = first.saturating_add(i as u64);
-        let Some((frame, off)) = l.object_frame(obj, at)
+        let (to, left) = (offset.saturating_add(done), pages.saturating_sub(done));
+        let Some((frame, off)) = l.object_frame(obj, first.saturating_add(done))
         else
         {
-            page.fill(0);
-            continue;
+            // Every frame lies below the object's end, so the rest of the
+            // span lies past it.
+            // SAFETY: the caller's contract maps no page of the range in
+            // memmgr's address space, so the zero changes no memory memmgr
+            // reads.
+            return unsafe { syscall::memory_zero_all(cap, to, left) };
         };
+        // At least the page `off`, which the frame holds.
+        let run = u64::from(frame.page_count)
+            .saturating_sub(off)
+            .clamp(1, left);
         let src = frame.va.saturating_add(off.saturating_mul(PAGE_SIZE));
-        // SAFETY: `frame` is a frame of the live object `obj`, whose `va` is
-        // its first page in memmgr's own read-only view and `off` is below
-        // its page count, so `src` is a page of the view, mapped until the
-        // object retires, which no object does inside a turn; the object is
-        // sealed, so nothing writes it, and `page` is a page of the
-        // destination, apart from the view.
-        unsafe {
-            core::ptr::copy_nonoverlapping(src as *const u8, page.as_mut_ptr(), PAGE_BYTES);
-        }
+        // SAFETY: the caller's contract maps no page of the range in memmgr's
+        // address space, so the write changes no memory memmgr reads.
+        // `frame` is a frame of the live object `obj`, whose `va` is its
+        // first page in memmgr's own read-only view and `off` plus `run` is
+        // at most its page count, so the kernel reads pages of the view,
+        // mapped until the object retires, which no object does inside a
+        // turn.
+        unsafe { syscall::memory_write_all(cap, to, run, src) }?;
+        done = done.saturating_add(run);
     }
+    Ok(())
 }
 
 /// `FILL_REGION`: back the pages the request's masks name in chunks of the
@@ -339,7 +359,18 @@ fn fill_run(
         }
         let frame = back_span_with(l, &target, span_pages, |l, cap, run_va, run_pages| {
             let offset = run_va.saturating_sub(va) / PAGE_SIZE;
-            copy_run(l, obj, object_page.saturating_add(offset), cap, run_pages)
+            // SAFETY: `cap` is a run back_span_with took from the free pool for
+            // the span, which memmgr maps nowhere in its own address space.
+            unsafe {
+                write_object(
+                    l,
+                    obj,
+                    object_page.saturating_add(offset),
+                    cap,
+                    0,
+                    u64::from(run_pages),
+                )
+            }
         })
         .map_err(decline_label)?;
         if !ensure_committed_slots(l, target.held, target.committed)
@@ -353,27 +384,6 @@ fn fill_run(
         at = frame.va.saturating_add(run.saturating_mul(PAGE_SIZE));
     }
     Ok(backed)
-}
-
-/// Copy the `pages` pages of `obj` from its page `first` into the run of the
-/// Memory cap `cap`, mapped read-write at [`COPY_VA`] and unmapped again
-/// after the copy, as every pass through the window leaves it.
-fn copy_run(l: &mut MemLedger, obj: NodeIdx, first: u64, cap: u64, pages: u32) -> Result<(), i64>
-{
-    let pages = u64::from(pages);
-    // SAFETY: the copy window is memmgr's own zone, which every pass leaves
-    // unmapped, a failed map included, and a run of at most a chunk's pages
-    // lies in it.
-    unsafe { map_self(l, cap, COPY_VA, 0, pages) }?;
-    let len = usize::try_from(pages.saturating_mul(PAGE_SIZE)).unwrap_or(0);
-    // SAFETY: the window's `pages` pages are mapped read-write above to the
-    // run, which nothing else maps yet, and the slice is not used past the
-    // unmap below.
-    let dst = unsafe { core::slice::from_raw_parts_mut(COPY_VA as *mut u8, len) };
-    copy_pages(l, obj, first, dst);
-    // SAFETY: the span is the window's pages mapped above. The unmap is inline
-    // assembly without `nomem`, so the stores are made before it.
-    unsafe { syscall::mem_unmap(self_aspace(), COPY_VA, pages) }
 }
 
 /// The error label of a `FILL_REGION` whose fault would be declined for

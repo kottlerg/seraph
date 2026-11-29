@@ -10,6 +10,8 @@
 //! A benchmark returns `Err` with a reason when it fails; `main` logs that
 //! reason as the benchmark's FAIL line (services/ubench/README.md § Output).
 
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+
 use bench::{Counters, CycleRate, IDLE_HALTS, Report, Unit, Value};
 use syscall_abi::SystemInfoType;
 
@@ -162,4 +164,132 @@ pub fn report(
 pub fn skip(name: &str, why: &str)
 {
     std::os::seraph::log!("bench {name} SKIP ({why})");
+}
+
+/// What the workers of one thread count are told once all are set up
+/// ([`run_workers`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Signal
+{
+    /// Not yet decided.
+    Wait,
+    /// Every worker was spawned: start the measured loop.
+    Go,
+    /// A worker could not be spawned: stop without measuring.
+    Abort,
+}
+
+/// The start of one thread count: the workers set up, each arrives, and once
+/// all have arrived the harness thread signals them together.
+pub struct Gate
+{
+    /// The workers that arrived, and the signal.
+    state: Mutex<(u32, Signal)>,
+    cv: Condvar,
+}
+
+impl Gate
+{
+    /// A worker is set up: count it, wake the harness thread, and wait for
+    /// the signal.
+    pub fn arrive_and_wait(&self) -> Signal
+    {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.0 = state.0.saturating_add(1);
+        self.cv.notify_all();
+        while state.1 == Signal::Wait
+        {
+            state = self.cv.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+        state.1
+    }
+
+    /// The harness thread: wait until `workers` have arrived, then send
+    /// `signal` to every one of them.
+    fn release(&self, workers: u32, signal: Signal)
+    {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while signal == Signal::Go && state.0 < workers
+        {
+            state = self.cv.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+        state.1 = signal;
+        drop(state);
+        self.cv.notify_all();
+    }
+}
+
+/// What one worker of a thread count returns: its timed samples and the halts
+/// of its CPU over its measured loop, `None` when the read failed.
+pub type WorkerSamples = Result<(Vec<u64>, Option<u64>), String>;
+
+/// Run one thread count: spawn `threads` workers, named `name` and their
+/// CPU, each running `worker` with its CPU index and the gate, start them
+/// together, and merge their samples and the idle halts of their CPUs over
+/// their measured loops, the halts `None` when a worker's read failed.
+///
+/// A worker arrives at the gate whatever its set-up's outcome, so a failed
+/// set-up never holds the others back, and reports the failure after it.
+pub fn run_workers<F>(threads: u32, name: &str, worker: F) -> WorkerSamples
+where
+    F: Fn(u32, &Gate) -> WorkerSamples + Send + Sync + 'static,
+{
+    let gate = Arc::new(Gate {
+        state: Mutex::new((0, Signal::Wait)),
+        cv: Condvar::new(),
+    });
+    let worker = Arc::new(worker);
+    let mut workers = Vec::new();
+    let mut spawn_error = None;
+    for cpu in 0..threads
+    {
+        let gate = Arc::clone(&gate);
+        let worker = Arc::clone(&worker);
+        match std::thread::Builder::new()
+            .name(format!("{name}-{cpu}"))
+            .spawn(move || worker(cpu, &gate))
+        {
+            Ok(handle) => workers.push(handle),
+            Err(e) =>
+            {
+                spawn_error = Some(format!("spawn the worker for CPU {cpu}: {e}"));
+                break;
+            }
+        }
+    }
+    // Every spawned worker arrives before it waits, so a Go waits for all of
+    // them and an Abort releases those that did.
+    let spawned = u32::try_from(workers.len()).unwrap_or(u32::MAX);
+    gate.release(
+        spawned,
+        if spawn_error.is_none()
+        {
+            Signal::Go
+        }
+        else
+        {
+            Signal::Abort
+        },
+    );
+    let mut merged = Vec::new();
+    let mut idle_halts = Some(0u64);
+    let mut first_error = spawn_error;
+    for handle in workers
+    {
+        match handle.join()
+        {
+            Ok(Ok((samples, halts))) =>
+            {
+                merged.extend(samples);
+                idle_halts = idle_halts.zip(halts).map(|(sum, h)| sum.saturating_add(h));
+            }
+            Ok(Err(e)) => _ = first_error.get_or_insert(e),
+            Err(_) => _ = first_error.get_or_insert_with(|| "a worker panicked".to_string()),
+        }
+    }
+    match first_error
+    {
+        Some(e) => Err(e),
+        None => Ok((merged, idle_halts)),
+    }
 }

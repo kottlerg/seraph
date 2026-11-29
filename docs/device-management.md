@@ -313,8 +313,10 @@ request, and no client's capability moves to the driver per transfer. Unmapping 
 synchronous, the unregistration replying only after its `DMA_UNMAP` has
 ([services/drivers/virtio/blk/README.md](../services/drivers/virtio/blk/README.md#dma-discipline)
 § DMA Discipline). The block driver's region table and the event queues that end a dead client's
-regions grow as regions are registered, so one disk's mappings are bounded by its partitions,
-each holding at most `MAX_REGIONS_PER_PARTITION` regions ([limits.md](limits.md)).
+regions grow as regions are registered, each partition grant holding at most
+`MAX_REGIONS_PER_PARTITION` regions, so one disk's mappings are bounded by the live grants on it
+and by `MAX_MAPPINGS_PER_DEVICE`; vfsd, the mount authority, keeps one live grant per partition,
+within that bound ([limits.md](limits.md)).
 
 devmgr returns every device address; no driver chooses one. With an IOMMU confining the device,
 the address is an IOVA in the device's domain, which devmgr allocates first fit from 1 MiB below

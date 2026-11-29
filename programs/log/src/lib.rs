@@ -15,7 +15,6 @@
 //! uptime, as serial shows it (services/logd/docs/sinks.md § The console
 //! format).
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use ipc::IpcMessage;
@@ -24,16 +23,15 @@ use ipc::log_control::{
 };
 use ipc::log_query::{
     ENTRY_RECORD, HistoryEntries, HistoryEntryView, HistoryRequest, QUERY_DENIED, QUERY_FULL,
-    QUERY_INVALID, QUERY_NO_SINK, QUERY_OK, QUERY_STALE, QUERY_VERSION_MISMATCH, SlotCursor, Walk,
-    reply_more, reply_status, slot_entry, slots_request,
+    QUERY_INVALID, QUERY_NO_SINK, QUERY_STALE, QUERY_VERSION_MISMATCH, Walk, reply_more,
 };
 use ipc::log_record::Record;
+/// The IPC call on one of `log`'s authorities, and the slot table that names
+/// each entry's sender, shared with every program that follows the log.
+pub use log_follow::{Call, Slot, Slots};
+use log_follow::{Page, ask};
 use logd_codec::console::{self, Entry};
 use logd_codec::settings::{Fields, Time};
-
-/// The IPC call on one of `log`'s authorities: the request, and the reply or
-/// the kernel's error code.
-pub type Call<'a> = dyn FnMut(&IpcMessage) -> Result<IpcMessage, i64> + 'a;
 
 /// The usage text `log` prints for `-h` and with a usage error.
 pub const USAGE: &str =
@@ -145,6 +143,13 @@ impl Sender
             Self::Badge(badge) => Some(*badge),
             Self::Name(_) | Self::Instance(..) => None,
         }
+    }
+
+    /// Whether any slot of `slots` is this sender's.
+    #[must_use]
+    pub fn any_in(&self, slots: &Slots) -> bool
+    {
+        slots.iter().any(|slot| self.matches(slot))
     }
 }
 
@@ -325,127 +330,31 @@ impl fmt::Display for Error
     }
 }
 
-/// Make `request` through `call`; the reply when its status is
-/// [`QUERY_OK`].
-fn ask(call: &mut Call<'_>, request: &IpcMessage) -> Result<IpcMessage, Error>
+impl From<log_follow::Error> for Error
 {
-    let reply = call(request).map_err(Error::Call)?;
-    match reply_status(reply.label)
+    fn from(e: log_follow::Error) -> Self
     {
-        QUERY_OK => Ok(reply),
-        status => Err(Error::Refused(status)),
-    }
-}
-
-/// What `log` knows of one of logd's slots.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Slot
-{
-    /// The sender's badge.
-    pub badge: u64,
-    /// The display name; empty for a slot that registered none.
-    pub name: Vec<u8>,
-    /// The instance number of the name; 0 for a slot with no name.
-    pub instance: u32,
-    /// The slot's name generation when it was read.
-    pub generation: u32,
-}
-
-/// The slots logd reported, by slot serial, which a history entry names its
-/// sender by. A serial the table lacks, or holds at a generation below an
-/// entry's, is read again from `QUERY_SLOTS`; one that is still absent is
-/// rendered as the unnamed sender `?` (services/logd/docs/sinks.md § External
-/// sinks).
-#[derive(Debug, Default)]
-pub struct Slots
-{
-    by_serial: BTreeMap<u64, Slot>,
-    /// Serials a read of the whole table found absent. Serials are never
-    /// reused within a logd instance, so none of them comes back.
-    absent: BTreeSet<u64>,
-    /// Reads of the whole table made, so a walk knows a page caused one.
-    reads: u64,
-}
-
-impl Slots
-{
-    /// Read the whole table, live and retired slots, across every page.
-    ///
-    /// # Errors
-    /// The [`Error`] of the first page that fails.
-    pub fn read(call: &mut Call<'_>) -> Result<Self, Error>
-    {
-        let mut slots = Self::default();
-        slots.refresh(call)?;
-        Ok(slots)
-    }
-
-    /// Read the whole table again over what is held. A retired slot comes
-    /// after a live one of the same badge, and each carries its own serial,
-    /// so every row is kept.
-    fn refresh(&mut self, call: &mut Call<'_>) -> Result<(), Error>
-    {
-        self.reads = self.reads.wrapping_add(1);
-        let mut after: Option<SlotCursor> = None;
-        loop
+        match e
         {
-            let reply = ask(call, &slots_request(after))?;
-            let mut index = 0;
-            while let Some(entry) = slot_entry(&reply, index)
-            {
-                self.by_serial.insert(
-                    entry.serial,
-                    Slot {
-                        badge: entry.badge,
-                        name: entry.name().to_vec(),
-                        instance: entry.instance,
-                        generation: entry.generation,
-                    },
-                );
-                after = Some(entry.cursor());
-                index = index.saturating_add(1);
-            }
-            if !reply_more(reply.label) || index == 0
-            {
-                return Ok(());
-            }
+            log_follow::Error::Call(code) => Self::Call(code),
+            log_follow::Error::Refused(status) => Self::Refused(status),
         }
     }
+}
 
-    /// The slot of serial `serial` for an entry retained at name generation
-    /// `generation`, reading the table again when it lacks the serial or holds
-    /// an older generation; `None` for a serial logd no longer holds.
-    ///
-    /// # Errors
-    /// The [`Error`] of a failed read of the table.
-    pub fn resolve(
-        &mut self,
-        serial: u64,
-        generation: u32,
-        call: &mut Call<'_>,
-    ) -> Result<Option<&Slot>, Error>
-    {
-        let stale = match self.by_serial.get(&serial)
-        {
-            Some(slot) => slot.generation < generation,
-            None => !self.absent.contains(&serial),
-        };
-        if stale
-        {
-            self.refresh(call)?;
-            if !self.by_serial.contains_key(&serial)
-            {
-                self.absent.insert(serial);
-            }
-        }
-        Ok(self.by_serial.get(&serial))
-    }
-
-    /// Whether any slot held is `sender`'s.
+impl Error
+{
+    /// Whether the error says the logd instance a call reached has ended
+    /// ([`log_follow::Error::ends_instance`]).
     #[must_use]
-    pub fn any(&self, sender: &Sender) -> bool
+    pub fn ends_instance(self) -> bool
     {
-        self.by_serial.values().any(|slot| sender.matches(slot))
+        match self
+        {
+            Self::Call(code) => log_follow::Error::Call(code).ends_instance(),
+            Self::Refused(status) => log_follow::Error::Refused(status).ends_instance(),
+            Self::Malformed | Self::TooLong => false,
+        }
     }
 }
 
@@ -503,7 +412,7 @@ pub fn render(entry: &HistoryEntryView<'_>, slot: Option<&Slot>, out: &mut Vec<u
         us: entry.us,
         wall: None,
         level: u64::from(entry.level),
-        badge: slot.map_or(0, |s| s.badge),
+        badge: slot.map(|s| s.badge),
         name: slot.map_or(&[][..], |s| s.name.as_slice()),
         instance: slot.map_or(0, |s| s.instance),
         host: None,
@@ -536,7 +445,7 @@ fn render_page(
     filter: &Filter,
     slots: &mut Slots,
     call: &mut Call<'_>,
-    mut each: impl FnMut(u64, Vec<u8>),
+    mut each: impl FnMut(Vec<u8>),
 ) -> Result<Option<u64>, Error>
 {
     let mut last = None;
@@ -548,7 +457,7 @@ fn render_page(
         {
             let mut line = Vec::new();
             render(&entry, slot, &mut line);
-            each(entry.seq, line);
+            each(line);
         }
     }
     Ok(last)
@@ -573,7 +482,7 @@ pub fn last(
     while lines.len() < count
     {
         let reply = ask(call, &filter.request(Walk::Down { before }))?;
-        let last = render_page(&reply, filter, slots, call, |_, line| {
+        let last = render_page(&reply, filter, slots, call, |line| {
             if lines.len() < count
             {
                 lines.push(line);
@@ -589,15 +498,43 @@ pub fn last(
     Ok(lines)
 }
 
+/// The lines of one page of an ascending walk that pass a filter, which
+/// it hands to its writer once the page is written.
+struct Lines<'a>
+{
+    filter: &'a Filter,
+    page: Vec<u8>,
+    write: &'a mut dyn FnMut(&[u8]),
+}
+
+impl Page for Lines<'_>
+{
+    fn clear(&mut self)
+    {
+        self.page.clear();
+    }
+
+    fn add(&mut self, entry: &HistoryEntryView<'_>, slot: Option<&Slot>, _missing: u64)
+    {
+        if self.filter.passes(slot)
+        {
+            render(entry, slot, &mut self.page);
+        }
+    }
+
+    fn write(&mut self)
+    {
+        if !self.page.is_empty()
+        {
+            (self.write)(&self.page);
+        }
+    }
+}
+
 /// An oldest-first walk from the `seq` `*cursor` (0: the oldest) of the
-/// instance `epoch` (0: no check), up to the `seq` `until` when it is
-/// given, handing each line that passes `filter` to `write` page by page.
-/// `*cursor` is moved past each page once it is written, so a walk that
-/// fails resumes after the last line it wrote. `QUERY_SLOTS` carries no
-/// epoch, so a page whose senders read the table again is written only once
-/// the page's request, asked again, confirms the instance is still `epoch`'s:
-/// a logd that ended before the read leaves a table of its successor's
-/// names.
+/// instance `epoch` (0: no check), handing each line that passes `filter` to
+/// `write` page by page; `*cursor` is moved past each page once it is
+/// written, as [`log_follow::read_up`] says.
 ///
 /// # Errors
 /// The [`Error`] of the first page or table read that fails,
@@ -605,56 +542,20 @@ pub fn last(
 pub fn read_up(
     cursor: &mut u64,
     epoch: u64,
-    until: Option<u64>,
     filter: &Filter,
     slots: &mut Slots,
     call: &mut Call<'_>,
     write: &mut dyn FnMut(&[u8]),
 ) -> Result<(), Error>
 {
-    loop
-    {
-        let request = filter.request(Walk::Up {
-            from: *cursor,
-            epoch,
-        });
-        let reply = ask(call, &request)?;
-        let reads = slots.reads;
-        let mut page = Vec::new();
-        let mut reached = false;
-        let last = render_page(&reply, filter, slots, call, |seq, line| {
-            if until.is_some_and(|u| seq >= u)
-            {
-                reached = true;
-            }
-            else
-            {
-                page.extend_from_slice(&line);
-            }
-        })?;
-        if epoch != 0 && slots.reads != reads
-        {
-            ask(call, &request)?;
-        }
-        if !page.is_empty()
-        {
-            write(&page);
-        }
-        let Some(seq) = last
-        else
-        {
-            return Ok(());
-        };
-        *cursor = seq.saturating_add(1);
-        if let Some(u) = until
-        {
-            *cursor = (*cursor).min(u);
-        }
-        if !reply_more(reply.label) || reached || until.is_some_and(|u| *cursor >= u)
-        {
-            return Ok(());
-        }
-    }
+    let mut lines = Lines {
+        filter,
+        page: Vec::new(),
+        write,
+    };
+    let request = |walk| filter.request(walk);
+    log_follow::read_up(cursor, epoch, &request, slots, call, &mut lines)?;
+    Ok(())
 }
 
 /// The line `log sinks` writes for `sink`: its name, its state, its cursor,
@@ -724,21 +625,18 @@ pub fn set_sink(name: &str, key: &str, value: &str, call: &mut Call<'_>) -> Resu
     }
     .message()
     .ok_or(Error::TooLong)?;
-    ask(call, &request).map(|_| ())
+    ask(call, &request)?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests
 {
-    use ipc::log_control::{SINK_NAME_MAX, decode_list_request, list_end};
-    use ipc::log_labels::{QUERY_HISTORY, QUERY_SLOTS, SINK_LIST, SINK_SET};
-    use ipc::log_query::{
-        ENTRY_TEXT, HistoryEntryView, ORIGIN_LIVE, SLOT_EVICTED_DEATH, SLOT_LIVE, SlotFields,
-        decode_slots_request, refusal,
-    };
+    use ipc::log_control::SINK_NAME_MAX;
+    use ipc::log_query::{ENTRY_TEXT, HistoryEntryView, ORIGIN_LIVE};
     use ipc::log_record::RecordWriter;
     use ipc::stream_labels::{LEVEL_INFO, LEVEL_WARN};
-    use logd_codec::query::{HistoryRow, history_page, slot_page};
+    use log_follow::fake::{Logd, kept, table};
 
     use super::*;
 
@@ -916,214 +814,6 @@ mod tests
         );
     }
 
-    /// A slot row of the fake logd: badge, state, serial, generation,
-    /// instance, name.
-    type Row = (u64, u8, u64, u32, u32, &'static str);
-
-    /// A history entry of the fake logd: seq, serial, generation, level, text.
-    type Kept = (u64, u64, u32, u64, String);
-
-    /// logd's side of the protocol, answered with logd's own page builders
-    /// (`logd_codec::query`), so the walks are checked against the pages
-    /// logd sends.
-    struct Logd
-    {
-        slots: Vec<Row>,
-        entries: Vec<Kept>,
-        epoch: u64,
-        sinks: Vec<(&'static str, String)>,
-        slot_reads: usize,
-        deny: bool,
-    }
-
-    impl Logd
-    {
-        fn new(slots: Vec<Row>, entries: Vec<Kept>) -> Self
-        {
-            Self {
-                slots,
-                entries,
-                epoch: 77,
-                sinks: vec![
-                    ("serial", "level=info,pace=hold".into()),
-                    ("framebuffer", "level=warn".into()),
-                ],
-                slot_reads: 0,
-                deny: false,
-            }
-        }
-
-        fn reply(&mut self, msg: &IpcMessage) -> IpcMessage
-        {
-            if self.deny
-            {
-                return refusal(QUERY_DENIED);
-            }
-            match msg.label
-            {
-                QUERY_SLOTS => self.slots(msg),
-                QUERY_HISTORY => self.history(msg),
-                SINK_LIST => self.list(msg),
-                SINK_SET => self.set(msg),
-                _ => refusal(QUERY_INVALID),
-            }
-        }
-
-        fn slots(&mut self, msg: &IpcMessage) -> IpcMessage
-        {
-            let after = decode_slots_request(msg).unwrap();
-            if after.is_none()
-            {
-                self.slot_reads += 1;
-            }
-            let rows = || {
-                self.slots
-                    .iter()
-                    .map(
-                        |&(badge, state, serial, generation, instance, name)| SlotFields {
-                            badge,
-                            state,
-                            exit_reason: 0,
-                            serial,
-                            generation,
-                            instance,
-                            name: name.as_bytes(),
-                        },
-                    )
-            };
-            let (page, more) = slot_page(rows, after);
-            page.reply(more)
-        }
-
-        fn badge_of(&self, serial: u64) -> u64
-        {
-            self.slots.iter().find(|r| r.2 == serial).map_or(0, |r| r.0)
-        }
-
-        fn row<'a>(&self, e: &'a Kept) -> HistoryRow<'a>
-        {
-            HistoryRow {
-                badge: self.badge_of(e.1),
-                entry: HistoryEntryView {
-                    seq: e.0,
-                    us: e.0 * 1000,
-                    serial: e.1,
-                    generation: e.2,
-                    level: u8::try_from(e.3).unwrap(),
-                    kind: ENTRY_TEXT,
-                    origin: ORIGIN_LIVE,
-                    bytes: e.4.as_bytes(),
-                },
-            }
-        }
-
-        fn history(&self, msg: &IpcMessage) -> IpcMessage
-        {
-            let req = HistoryRequest::decode(msg).unwrap();
-            let row = |e| self.row(e);
-            let (page, more) = match req.walk
-            {
-                Walk::Down { before } => history_page(
-                    self.entries
-                        .iter()
-                        .rev()
-                        .filter(|e| before.is_none_or(|b| e.0 < b))
-                        .map(row),
-                    &req,
-                ),
-                Walk::Up { from, epoch } =>
-                {
-                    if epoch != 0 && epoch != self.epoch
-                    {
-                        return refusal(QUERY_STALE);
-                    }
-                    history_page(self.entries.iter().filter(|e| e.0 >= from).map(row), &req)
-                }
-            };
-            page.reply(more)
-        }
-
-        fn list(&self, msg: &IpcMessage) -> IpcMessage
-        {
-            let index = usize::try_from(decode_list_request(msg).unwrap()).unwrap();
-            match self.sinks.get(index)
-            {
-                Some((name, settings)) => SinkView {
-                    state: if index == 0
-                    {
-                        SINK_SERVED
-                    }
-                    else
-                    {
-                        SINK_UNSERVED
-                    },
-                    cursor: 10 + index as u64,
-                    drops: index as u64,
-                    name: name.as_bytes(),
-                    settings: settings.as_bytes(),
-                }
-                .reply(index + 1 < self.sinks.len())
-                .unwrap(),
-                None => list_end(),
-            }
-        }
-
-        fn set(&mut self, msg: &IpcMessage) -> IpcMessage
-        {
-            let req = SetRequest::decode(msg).unwrap();
-            let settings = String::from_utf8(req.settings.to_vec()).unwrap();
-            match self
-                .sinks
-                .iter_mut()
-                .find(|(n, _)| n.as_bytes() == req.name)
-            {
-                Some((_, held)) =>
-                {
-                    *held = settings;
-                    IpcMessage::new(ipc::log_query::reply_label(QUERY_OK, 0, false))
-                }
-                None => refusal(QUERY_NO_SINK),
-            }
-        }
-    }
-
-    /// Twelve slots, more than two `QUERY_SLOTS` pages: vfsd's first instance
-    /// live and retired under one badge, a second vfsd, and fillers.
-    fn table() -> Vec<Row>
-    {
-        let mut rows: Vec<Row> = vec![
-            (5, SLOT_LIVE, 1, 1, 1, "vfsd"),
-            (5, SLOT_EVICTED_DEATH, 2, 1, 1, "vfsd"),
-            (6, SLOT_LIVE, 3, 1, 2, "vfsd"),
-            (8, SLOT_LIVE, 4, 1, 1, "fatfs"),
-        ];
-        for i in 0..8
-        {
-            rows.push((100 + i, SLOT_LIVE, 10 + i, 1, 1, "filler"));
-        }
-        rows
-    }
-
-    /// Entries from seq 1: each slot's in turn, long enough that a reply
-    /// holds only a few, at warn every third and info otherwise.
-    fn kept(n: u64) -> Vec<Kept>
-    {
-        let serials = [1, 2, 3, 4, 10];
-        (1..=n)
-            .map(|seq| {
-                let serial = serials[(seq % 5) as usize];
-                let level = if seq % 3 == 0 { LEVEL_WARN } else { LEVEL_INFO };
-                (
-                    seq,
-                    serial,
-                    1,
-                    level,
-                    format!("entry {seq} {}", "x".repeat(100)),
-                )
-            })
-            .collect()
-    }
-
     fn seqs(lines: &[Vec<u8>]) -> Vec<u64>
     {
         lines
@@ -1176,219 +866,33 @@ mod tests
         );
     }
 
-    // Defect caught: an ascending walk that skips or repeats an entry at a
-    // page boundary, passes its bound, resumes from the wrong `seq`, or
-    // reads another logd instance's entries as its own.
+    // Defect caught: an ascending walk that writes a line its level or
+    // sender name excludes, stops at an entry it excludes instead of moving
+    // past it, or reports a sender as unmatched that the table holds.
     #[test]
-    fn an_ascending_walk_reads_from_its_cursor_to_its_bound()
+    fn a_filtered_ascending_walk_writes_only_the_lines_that_pass()
     {
-        let mut logd = Logd::new(table(), kept(40));
+        let mut logd = Logd::new(table(), kept(60));
         let mut call = |m: &IpcMessage| Ok(logd.reply(m));
         let mut slots = Slots::read(&mut call).unwrap();
+        let vfsd = Filter {
+            least: Some(u8::try_from(LEVEL_WARN).unwrap()),
+            sender: Some(Sender::Instance(b"vfsd".to_vec(), 1)),
+        };
+        assert!(Sender::Name(b"fatfs".to_vec()).any_in(&slots));
+        assert!(!Sender::Name(b"gone".to_vec()).any_in(&slots));
         let mut out = Vec::new();
-        let all = Filter::default();
-        let mut next = 0;
-        read_up(
-            &mut next,
-            77,
-            Some(31),
-            &all,
-            &mut slots,
-            &mut call,
-            &mut |p| {
-                out.extend_from_slice(p);
-            },
-        )
-        .unwrap();
-        assert_eq!(next, 31);
-        let lines: Vec<Vec<u8>> = out
-            .split_inclusive(|&b| b == b'\n')
-            .map(<[u8]>::to_vec)
-            .collect();
-        assert_eq!(seqs(&lines), (1..=30).collect::<Vec<_>>());
-        out.clear();
-        read_up(&mut next, 77, None, &all, &mut slots, &mut call, &mut |p| {
+        let mut cursor = 0;
+        read_up(&mut cursor, 77, &vfsd, &mut slots, &mut call, &mut |p| {
             out.extend_from_slice(p);
         })
         .unwrap();
-        assert_eq!(next, 41);
-        assert_eq!(String::from_utf8_lossy(&out).lines().count(), 10);
-        read_up(
-            &mut next,
-            77,
-            None,
-            &all,
-            &mut slots,
-            &mut call,
-            &mut |_| panic!(),
-        )
-        .unwrap();
-        assert_eq!(next, 41);
-        assert_eq!(
-            read_up(
-                &mut next,
-                78,
-                None,
-                &all,
-                &mut slots,
-                &mut call,
-                &mut |_| ()
-            ),
-            Err(Error::Refused(QUERY_STALE))
-        );
-        assert_eq!(next, 41);
-    }
-
-    // Defect caught: a page of one logd instance written under the names of
-    // the next, when the instance ends between the page and the table read
-    // its senders cause, which carries no epoch.
-    #[test]
-    fn a_page_is_written_only_once_its_instance_outlives_the_table_read()
-    {
-        let all = Filter::default();
-        for restart in [false, true]
-        {
-            let mut logd = Logd::new(table(), kept(10));
-            let mut empty = Logd::new(Vec::new(), Vec::new());
-            let mut slots = Slots::read(&mut |m: &IpcMessage| Ok(empty.reply(m))).unwrap();
-            let mut history_calls = 0;
-            let mut call = |m: &IpcMessage| {
-                if m.label == QUERY_SLOTS && restart
-                {
-                    logd.epoch = 78;
-                }
-                if m.label == QUERY_HISTORY
-                {
-                    history_calls += 1;
-                }
-                Ok(logd.reply(m))
-            };
-            let mut out = Vec::new();
-            let mut cursor = 0;
-            let walked = read_up(
-                &mut cursor,
-                77,
-                None,
-                &all,
-                &mut slots,
-                &mut call,
-                &mut |p| {
-                    out.extend_from_slice(p);
-                },
-            );
-            if restart
-            {
-                assert_eq!(walked, Err(Error::Refused(QUERY_STALE)));
-                assert_eq!(out.len(), 0);
-                assert_eq!(cursor, 0);
-            }
-            else
-            {
-                assert_eq!(walked, Ok(()));
-                assert_eq!(String::from_utf8_lossy(&out).lines().count(), 10);
-                // The pages a known table walks, and one confirmation of the
-                // page that read the table.
-                let mut known = Logd::new(table(), kept(10));
-                let mut pages = 0;
-                let mut call = |m: &IpcMessage| {
-                    pages += usize::from(m.label == QUERY_HISTORY);
-                    Ok(known.reply(m))
-                };
-                let mut table = Slots::read(&mut call).unwrap();
-                read_up(&mut 0, 77, None, &all, &mut table, &mut call, &mut |_| ()).unwrap();
-                assert_eq!(history_calls, pages + 1);
-            }
-        }
-    }
-
-    // Defect caught: a follow that, when a call fails mid-walk, loses the
-    // lines it wrote and writes them again, or skips the page it failed on,
-    // once it resumes.
-    #[test]
-    fn a_failed_walk_resumes_after_the_last_line_it_wrote()
-    {
-        let mut logd = Logd::new(table(), kept(400));
-        let mut slots = Slots::read(&mut |m: &IpcMessage| Ok(logd.reply(m))).unwrap();
-        let all = Filter::default();
-        let mut calls = 0;
-        let mut failing = |m: &IpcMessage| {
-            calls += 1;
-            if calls == 2
-            {
-                Err(-16)
-            }
-            else
-            {
-                Ok(logd.reply(m))
-            }
-        };
-        let mut out = Vec::new();
-        let mut cursor = 0;
-        let failed = read_up(
-            &mut cursor,
-            77,
-            None,
-            &all,
-            &mut slots,
-            &mut failing,
-            &mut |p| {
-                out.extend_from_slice(p);
-            },
-        );
-        assert_eq!(failed, Err(Error::Call(-16)));
         let lines: Vec<Vec<u8>> = out
             .split_inclusive(|&b| b == b'\n')
             .map(<[u8]>::to_vec)
             .collect();
-        assert!(cursor > 1);
-        assert_eq!(seqs(&lines), (1..cursor).collect::<Vec<_>>());
-        read_up(
-            &mut cursor,
-            77,
-            None,
-            &all,
-            &mut slots,
-            &mut failing,
-            &mut |p| {
-                out.extend_from_slice(p);
-            },
-        )
-        .unwrap();
-        let lines: Vec<Vec<u8>> = out
-            .split_inclusive(|&b| b == b'\n')
-            .map(<[u8]>::to_vec)
-            .collect();
-        assert_eq!(seqs(&lines), (1..=400).collect::<Vec<_>>());
-        assert_eq!(cursor, 401);
-    }
-
-    // Defect caught: an entry of a slot created after the table was read
-    // shown as `?`, an entry of a renamed slot shown under its old name, or
-    // the table read again for every entry of a slot logd no longer holds.
-    #[test]
-    fn a_sender_is_resolved_by_reading_the_table_again_once()
-    {
-        let mut logd = Logd::new(vec![(5, SLOT_LIVE, 1, 1, 1, "vfsd")], Vec::new());
-        let mut slots = Slots::read(&mut |m: &IpcMessage| Ok(logd.reply(m))).unwrap();
-        logd.slots.push((9, SLOT_LIVE, 2, 1, 1, "late"));
-        let late = slots
-            .resolve(2, 1, &mut |m: &IpcMessage| Ok(logd.reply(m)))
-            .unwrap()
-            .cloned();
-        assert_eq!(late.map(|s| s.name), Some(b"late".to_vec()));
-        logd.slots[0].3 = 2;
-        logd.slots[0].5 = "renamed";
-        let mut call = |m: &IpcMessage| Ok(logd.reply(m));
-        let renamed = slots.resolve(1, 2, &mut call).unwrap().cloned();
-        assert_eq!(renamed.map(|s| s.name), Some(b"renamed".to_vec()));
-        assert!(slots.resolve(3, 1, &mut call).unwrap().is_none());
-        assert!(slots.resolve(3, 1, &mut call).unwrap().is_none());
-        assert!(slots.resolve(1, 2, &mut call).unwrap().is_some());
-        assert!(slots.any(&Sender::Name(b"late".to_vec())));
-        assert!(!slots.any(&Sender::Name(b"gone".to_vec())));
-        // The first read, then one each for serial 2, serial 1's new
-        // generation and serial 3, which is then known absent.
-        assert_eq!(logd.slot_reads, 4);
+        assert_eq!(seqs(&lines), vec![6, 15, 21, 30, 36, 45, 51, 60]);
+        assert_eq!(cursor, 61);
     }
 
     // Defect caught: a sink missed or listed twice, its fields misread, or a

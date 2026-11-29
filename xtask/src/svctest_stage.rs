@@ -19,11 +19,14 @@
 //! into `config/svcmgr/services/`, every other fixture's recipe removed from
 //! it; crashd's svctest recipe over the default one, or, for a set that
 //! stages no crashd, no crashd recipe; oomd's svctest recipe, whose cooldown
-//! is shorter than the default's, over the default one; the test class files of
-//! `config/devmgr/tests/` copied into `config/devmgr/classes/`; and the
+//! is shorter than the default's, over the default one; logdisk's svctest
+//! recipe, which rotates at a smaller size, over the default one; the test
+//! class files of `config/devmgr/tests/` copied into
+//! `config/devmgr/classes/`; and the
 //! set's record, and its phase selection when it makes one, written into the
 //! staged recipe's `env` line, which svctest checks the image against
-//! (docs/testing.md § Gating). The ubench boot stages ubench's recipe.
+//! (docs/testing.md § Gating). The ubench boot stages ubench's recipe and
+//! removes logdisk's, whose writes would run beside the measurements.
 
 use std::fs;
 use std::path::Path;
@@ -92,6 +95,8 @@ const UBENCH_RECIPE: &str = "ubench.svc";
 const SESSIOND_RECIPE: &str = "sessiond.svc";
 /// oomd's recipe's file name, the default's and the svctest one's.
 const OOMD_RECIPE: &str = "oomd.svc";
+/// logdisk's recipe's file name, the default's and the svctest one's.
+const LOGDISK_RECIPE: &str = "logdisk.svc";
 /// The recipes of the services-layer harnesses, one of which, staged, makes
 /// a sysroot's image a services-layer image.
 const SERVICES_LAYER_HARNESSES: [&str; 2] = [SVCTEST_RECIPE, UBENCH_RECIPE];
@@ -159,6 +164,7 @@ pub fn services_layer(sysroot: &Path) -> Result<bool>
 pub fn stage_ubench(sysroot: &Path) -> Result<()>
 {
     stage_services_layer(sysroot)?;
+    remove_recipe(sysroot, LOGDISK_RECIPE)?;
     copy_recipe(sysroot, UBENCH_RECIPE)?;
     step("ubench staged on the services layer");
     Ok(())
@@ -280,6 +286,7 @@ pub fn stage(sysroot: &Path, set: Set) -> Result<()>
         remove_recipe(sysroot, CRASHD_RECIPE)?;
     }
     copy_recipe(sysroot, OOMD_RECIPE)?;
+    copy_recipe(sysroot, LOGDISK_RECIPE)?;
 
     let source = tests.join(SVCTEST_RECIPE);
     let object = fs::read(&source).with_context(|| format!("reading {}", source.display()))?;
@@ -439,10 +446,16 @@ mod tests
         fs::write(tests.join(CRASHD_RECIPE), "test crashd").unwrap();
         fs::write(tests.join(SESSIOND_RECIPE), "test sessiond").unwrap();
         fs::write(tests.join(OOMD_RECIPE), "test oomd").unwrap();
+        fs::write(tests.join(LOGDISK_RECIPE), "test logdisk").unwrap();
         let services = root.join(SERVICES_DIR);
         fs::create_dir_all(&services).unwrap();
         fs::write(services.join(CRASHD_RECIPE), "binary = /services/crashd\n").unwrap();
         fs::write(services.join(OOMD_RECIPE), "binary = /services/oomd\n").unwrap();
+        fs::write(
+            services.join(LOGDISK_RECIPE),
+            "binary = /services/logdisk\n",
+        )
+        .unwrap();
         fs::write(
             services.join(SESSIOND_RECIPE),
             "binary = /services/sessiond\n",
@@ -482,7 +495,8 @@ mod tests
     // record and the image disagree; or one that stages crashd for the set
     // that selects the crash_endpoint phase, or none for a set of every phase;
     // or one that leaves oomd's default recipe, whose cooldown svctest's oomd
-    // phases would wait out.
+    // phases would wait out, or logdisk's, whose files the logdisk phase would
+    // fill too slowly to see a rotation.
     #[test]
     fn each_set_stages_exactly_its_fixtures_and_crashd_and_records_them()
     {
@@ -526,6 +540,11 @@ mod tests
                 "{set:?}"
             );
             assert_eq!(
+                staged(&root, LOGDISK_RECIPE).as_deref(),
+                Some("test logdisk"),
+                "{set:?}"
+            );
+            assert_eq!(
                 fs::read_to_string(root.join(CLASSES_DIR).join("test-dma.class")).unwrap(),
                 "dma"
             );
@@ -542,7 +561,8 @@ mod tests
     // Defect caught: a services-layer boot that still starts a program (the
     // terminal, a hand-staged usertest, a service handed a program in its
     // argv), leads its sessions with a program, or keeps the other
-    // services-layer harness of an earlier staging; a service removed because
+    // services-layer harness of an earlier staging; a ubench boot that keeps
+    // logdisk writing beside its measurements; a service removed because
     // its path shares a prefix with the programs layer's; or a sysroot so
     // staged whose pack keeps the programs layer.
     #[test]
@@ -606,6 +626,10 @@ mod tests
             assert!(staged(&root, "timed.svc").is_some());
             assert_eq!(staged(&root, SVCTEST_RECIPE).is_some(), !ubench);
             assert_eq!(staged(&root, UBENCH_RECIPE).is_some(), ubench);
+            assert_eq!(
+                staged(&root, LOGDISK_RECIPE).as_deref(),
+                (!ubench).then_some("test logdisk")
+            );
             assert!(services_layer(&root).unwrap());
             fs::remove_dir_all(&root).unwrap();
         }
@@ -722,9 +746,9 @@ mod tests
 
     // Defect caught: a set naming a fixture whose recipe the repository does
     // not ship, or svctest's repository recipe carrying a record of its own,
-    // which every staging would refuse; or a svctest recipe of crashd, oomd
-    // or sessiond drifted from the default it stands in for, so the services
-    // layer tests another service than the image ships.
+    // which every staging would refuse; or a svctest recipe of crashd, oomd,
+    // sessiond or logdisk drifted from the default it stands in for, so the
+    // services layer tests another service than the image ships.
     #[test]
     fn the_repository_ships_each_sets_recipes()
     {
@@ -755,7 +779,8 @@ mod tests
         // Each differs from its default in the one line that makes it the
         // services layer's: crashd's names crashme for core dumps and holds a
         // fault for a shorter stall, oomd's acts after a shorter cooldown,
-        // sessiond's leads sessions with the leader fixture.
+        // sessiond's leads sessions with the leader fixture, logdisk's keeps
+        // smaller files.
         for (name, default_line, test_line) in [
             (
                 CRASHD_RECIPE,
@@ -771,6 +796,11 @@ mod tests
                 SESSIOND_RECIPE,
                 "argv = sessiond /programs/shell",
                 "argv = sessiond /tests/fixtures/programs/leader",
+            ),
+            (
+                LOGDISK_RECIPE,
+                "env = LOGDISK_FILES=4 LOGDISK_FILE_BYTES=1048576",
+                "env = LOGDISK_FILES=64 LOGDISK_FILE_BYTES=32768",
             ),
         ]
         {

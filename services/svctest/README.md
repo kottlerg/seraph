@@ -211,7 +211,8 @@ services/svctest/
         │                      #   rolls back
         ├── blk_regions.rs     # virtio-blk's registered DMA regions on a scratch partition:
         │                      #   a round trip, the refusals, one region per cap, the bound,
-        │                      #   unregistration, a killed child's registration ended
+        │                      #   many grants' regions, unregistration, a killed child's
+        │                      #   registration ended
         ├── verified_read.rs   # procmgr's verified read of a data file: the body returned and
         │                      #   charged while held; another name, a flipped byte, no
         │                      #   signature, past the bound, and no length refused
@@ -806,21 +807,23 @@ phases that use the fixture, since no fixture serves the class again in that boo
 `fs_block_faults` phase spawns a fatfs of its own from `/services/fs/fatfs` through procmgr,
 delivers it a block endpoint a thread of its own serves from a RAM FAT16 volume, and tears it down
 with `DESTROY_PROCESS`. Its first case checks from the block server's log of writes that a 4 KiB
-`FS_WRITE_MEMORY` over consecutive clusters is one `BLK_WRITE_FROM_MEMORY` of its sectors, and that
+`FS_WRITE_MEMORY` over consecutive clusters is one `BLK_WRITE_REGION` of its sectors, and that
 a run write the server drops fails the write and leaves the run's cached sectors as they were. Its
 last cases end their driver themselves, each observed through an event queue bound to the driver's
 main thread: the block server revokes every capability derived from its endpoint, two more drivers,
 each on a volume of its own, take `FS_UNMOUNT`, and a fourth loses its service endpoint as vfsd ends
-a driver it cannot use and must exit at its next receive. The `fs_pressure_release` phase before it
-starts a fatfs the same way, loses one cache page's cap in a read the block server fails, drives
-memmgr's level to `Low` and back as `memmgr_pressure` does, and checks from the block server's log
-of reads that the driver gave back every idle cache page but the one svctest still maps and the few
-it keeps, the lost cap's page among them, with its children's charge falling to match and memmgr's
-pool total unchanged. The `fs_run_fill` phase after it starts fatfs the same way four times on one
-volume: from the block server's log of reads, a sequential `FS_READ_MEMORY` scan of a file fills
-runs of more than a page and at most `fat_parse::RUN_PAGES` pages, and a read off the sequence fills
-one page; a scan whose first run read loses its Memory cap fills one page at a time from there, and
-a write after it still succeeds; then an open whose chain cursor stands deep in the file reads the
+a driver it cannot use and must exit at its next receive; a fifth's mount, on a device that refuses
+its region registrations at its region bound (`REGION_LIMIT`), fails with `LIMIT`. The
+`fs_pressure_release` phase before it
+starts a fatfs the same way, reads a file twice, drives memmgr's level to `Low` and back as
+`memmgr_pressure` does, and checks from the block server's log of reads that the driver gave back
+every idle cache page but the one svctest still maps and the few it keeps, with its children's
+charge falling to match and memmgr's pool total unchanged. The `fs_run_fill` phase after it starts
+fatfs the same way four times on one volume: from the block server's log of reads, a sequential
+`FS_READ_MEMORY` scan of a file fills runs of more than a page and at most `fat_parse::RUN_PAGES`
+pages, and a read off the sequence fills one page; a scan whose first run read the device fails is
+served by its page's own fill (a run of one page through the run buffer's region), and later misses
+of the scan fill runs again; then an open whose chain cursor stands deep in the file reads the
 file's new bytes after a truncate and rewrite give the file the same first cluster and different
 later links. The FS, namespace, and procmgr phases read `/data/test.txt`; the FS phases also read
 the build-synthesised `/data/svctest/large.bin` and write their scratch files under

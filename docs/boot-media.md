@@ -158,10 +158,11 @@ restart](../services/vfsd/docs/namespace-composition.md#driver-restart)) is a la
 The IOMMU driver is the one exception. devmgr copies the driver's boot-module image into pages it
 allocates before it releases the module, keeps the copy for the boot, and starts every restart of
 the driver from it ([device-management.md](device-management.md#iommu-driver-restart) § IOMMU
-Driver Restart): a read of the driver's installed file needs a `DMA_MAP` of the block driver's
-buffer, which needs the IOMMU driver. The copy is a second real copy, the image rounded up to whole
-pages ([limits.md](limits.md)), kept in memory for the life of the system, and an update of the
-installed file does not reach a restarted IOMMU driver before the next boot.
+Driver Restart): a read of the driver's installed file can wait behind a region's `DMA_MAP` or
+`DMA_UNMAP` that the block driver's service loop is serving, which needs the IOMMU driver. The
+copy is a second real copy, the image rounded up to whole pages ([limits.md](limits.md)), kept in
+memory for the life of the system, and an update of the installed file does not reach a restarted
+IOMMU driver before the next boot.
 
 Loss of what the root filesystem stands on is fatal: the root filesystem's driver and the driver
 of the disk under it are never restarted, and the root is not remounted in a running system. No

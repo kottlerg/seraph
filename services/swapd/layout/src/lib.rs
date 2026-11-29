@@ -156,13 +156,13 @@ pub enum Transfer
     /// The device failed this request; another may succeed.
     Failed,
     /// The block driver fails every request from now on (`DEVICE_FAULT`),
-    /// or is gone ([`AfterFailedCall::Lose`]): the partition is lost for
-    /// this boot.
+    /// or is gone, the partition cap or a region cap revoked: the partition
+    /// is lost for this boot.
     Lost,
 }
 
 /// The meaning of a block request's reply `label`. A call that failed has
-/// no reply: swapd probes the partition then ([`after_probe`]).
+/// no reply: [`after_failed_call`] says what it means.
 #[must_use]
 pub const fn transfer(label: u64) -> Transfer
 {
@@ -174,47 +174,43 @@ pub const fn transfer(label: u64) -> Transfer
     }
 }
 
-/// What a probe of the partition showed, a call that lends no buffer
-/// (`BLK_GET_GEOMETRY`) made after a block request failed.
+/// What the kernel says of the caps a failed block request named: the
+/// region cap it was sent on and the partition cap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Probe
+pub enum Caps
 {
-    /// The block driver replied: it lives.
-    Replied,
-    /// The partition cap is gone: the driver died and devmgr revoked its
-    /// endpoint, and with it the cap vfsd keeps for the partition.
-    CapGone,
-    /// The probe was interrupted with the cap still live: the thread was
-    /// stopped, or the driver died and devmgr has not yet revoked its
-    /// endpoint, which the probe, queued on it, then waits for.
+    /// Both still name their objects.
+    Live,
+    /// One of them names nothing any more (`InvalidCapability`).
+    Revoked,
+}
+
+/// How a block request's call failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallError
+{
+    /// A stop of the calling thread interrupted it.
     Interrupted,
-    /// The probe failed otherwise with the cap still live.
-    Failed,
+    /// Any other error.
+    Other,
 }
 
-/// What swapd does after a block request failed and a probe showed a
-/// [`Probe`] (services/swapd/docs/operation.md § Disk Failure).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AfterFailedCall
-{
-    /// End with a fault: the driver lives, and the request's buffer may be
-    /// its, so the next instance takes the partition and its buffers again.
-    Restart,
-    /// Mark the partition lost: no instance can take it again this boot.
-    Lose,
-    /// Probe again.
-    ProbeAgain,
-}
-
-/// swapd's move after a block request failed and a probe showed `probe`.
+/// What a block request whose call failed, with no reply, means, from what
+/// the kernel says of its `caps` and how the call failed: `None` when it is
+/// made again, else its outcome (services/swapd/docs/operation.md § Disk
+/// Failure). A revoked cap is the driver gone, devmgr having revoked its
+/// endpoint and with it every cap minted from it, or vfsd having retired the
+/// partition: the partition is lost however the call failed. A call through
+/// live caps that was interrupted is made again; any other failure fails that
+/// request alone.
 #[must_use]
-pub const fn after_probe(probe: Probe) -> AfterFailedCall
+pub const fn after_failed_call(caps: Caps, error: CallError) -> Option<Transfer>
 {
-    match probe
+    match (caps, error)
     {
-        Probe::Replied | Probe::Failed => AfterFailedCall::Restart,
-        Probe::CapGone => AfterFailedCall::Lose,
-        Probe::Interrupted => AfterFailedCall::ProbeAgain,
+        (Caps::Revoked, _) => Some(Transfer::Lost),
+        (Caps::Live, CallError::Interrupted) => None,
+        (Caps::Live, CallError::Other) => Some(Transfer::Failed),
     }
 }
 
@@ -380,13 +376,25 @@ mod tests
         assert_eq!(transfer(blk_errors::DEVICE_FAULT), Transfer::Lost);
     }
 
+    // The defect caught: a failed call through a revoked cap read as a
+    // passing failure, so swapd would ask the gone driver again for every
+    // chunk instead of losing the partition, or an interrupted call failing
+    // its transfer.
     #[test]
-    fn a_failed_call_restarts_with_the_driver_alive_and_loses_it_gone()
+    fn a_failed_call_loses_the_partition_on_a_revoked_cap_and_is_made_again_when_interrupted()
     {
-        assert_eq!(after_probe(Probe::Replied), AfterFailedCall::Restart);
-        assert_eq!(after_probe(Probe::Failed), AfterFailedCall::Restart);
-        assert_eq!(after_probe(Probe::CapGone), AfterFailedCall::Lose);
-        assert_eq!(after_probe(Probe::Interrupted), AfterFailedCall::ProbeAgain);
+        for error in [CallError::Interrupted, CallError::Other]
+        {
+            assert_eq!(
+                after_failed_call(Caps::Revoked, error),
+                Some(Transfer::Lost)
+            );
+        }
+        assert_eq!(after_failed_call(Caps::Live, CallError::Interrupted), None);
+        assert_eq!(
+            after_failed_call(Caps::Live, CallError::Other),
+            Some(Transfer::Failed)
+        );
     }
 
     #[test]

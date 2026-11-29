@@ -5,18 +5,17 @@
 
 //! RAM block device behind the `fs_faults` phase's own fatfs: a FAT16 volume
 //! just past FAT12's cluster count, formatted at run time and held sparsely,
-//! served over the `BLK_GET_GEOMETRY`, `BLK_READ_INTO_MEMORY`, and
-//! `BLK_WRITE_FROM_MEMORY` requests fatfs issues, and over the registered-region
-//! labels (`BLK_REGISTER_REGION`, `BLK_READ_REGION`, `BLK_WRITE_REGION`,
-//! `BLK_UNREGISTER_REGION`; [`Regions`]), with block faults
+//! served over the `BLK_GET_GEOMETRY` request and the registered-region
+//! labels fatfs issues (`BLK_REGISTER_REGION`, `BLK_READ_REGION`,
+//! `BLK_WRITE_REGION`, `BLK_UNREGISTER_REGION`; [`Regions`]), with block faults
 //! armed by sector and attempt, or every request failed at once ([`RamDisk::fail_all`]).
 //! The device keeps a log of the reads and of the writes it served
 //! ([`RamDisk::take_reads`], [`RamDisk::take_writes`]).
 //!
-//! A request carries up to [`RUN_PAGES`] pages of Memory cap, the run fill
-//! fatfs issues for a sequential read, and the server maps and copies as many
-//! pages as the request's sectors span; a region transfer moves as many sectors
-//! at most, from any sector-aligned offset in its region.
+//! A region transfer moves up to [`RUN_PAGES`] pages of sectors, the run fill
+//! fatfs issues for a sequential read, from any sector-aligned offset in its
+//! region, and the server maps and copies as many pages of the region as the
+//! request's sectors span.
 //!
 //! The device can also go away: a request carrying [`GONE_BADGE`] revokes
 //! every capability derived from the block endpoint, fatfs's among them, and
@@ -80,17 +79,13 @@ pub enum Fault
     FailAfterWrite,
     /// A read is reported failed and fills nothing.
     FailRead,
-    /// A read is reported failed, fills nothing, and keeps the page cap it
-    /// carried: the device deletes it, and the reply carries no cap. A region
-    /// read is only reported failed: the region keeps its cap.
-    LoseCap,
 }
 
 impl Fault
 {
     fn direction(self) -> Direction
     {
-        if matches!(self, Fault::FailRead | Fault::LoseCap)
+        if self == Fault::FailRead
         {
             Direction::Read
         }
@@ -105,9 +100,9 @@ impl Fault
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Direction
 {
-    /// `BLK_READ_INTO_MEMORY`: disk to the caller's page.
+    /// `BLK_READ_REGION`: disk to the caller's region.
     Read,
-    /// `BLK_WRITE_FROM_MEMORY`: the caller's page to disk.
+    /// `BLK_WRITE_REGION`: the caller's region to disk.
     Write,
 }
 
@@ -129,6 +124,9 @@ pub struct RamDisk
     /// Every read and write is answered `DEVICE_STATUS_IOERR` and moves no
     /// sector.
     failing: bool,
+    /// Every `BLK_REGISTER_REGION` is refused `REGION_LIMIT`, as by a
+    /// device that holds as many regions as it admits.
+    refusing_regions: bool,
     /// `(first sector, sectors)` of every read served since the last
     /// [`RamDisk::take_reads`].
     reads: Vec<(usize, usize)>,
@@ -180,6 +178,7 @@ impl RamDisk
             sectors: BTreeMap::from([(0, Box::new(boot)), (FAT_LBA, Box::new(fat))]),
             rules: Vec::new(),
             failing: false,
+            refusing_regions: false,
             reads: Vec::new(),
             writes: Vec::new(),
         }))
@@ -249,6 +248,12 @@ impl RamDisk
     pub fn disarm(&mut self)
     {
         self.rules.clear();
+    }
+
+    /// Refuse every region registration `REGION_LIMIT` from now on.
+    pub fn refuse_regions(&mut self)
+    {
+        self.refusing_regions = true;
     }
 
     /// Fail every read and write until [`RamDisk::serve_all`].
@@ -418,10 +423,11 @@ impl Regions
 
 /// Serve the block requests fatfs sends on `ep` until a message carrying
 /// [`STOP_BADGE`] or [`GONE_BADGE`]; the latter first revokes every
-/// capability derived from `ep`. Each request's Memory cap is mapped, for as
-/// many pages as the request spans (at most [`RUN_PAGES`]), at a scratch
-/// range for the copy, unmapped, and moved back in the reply; a region
-/// transfer maps the pages of its region it spans the same way.
+/// capability derived from `ep`. A region transfer maps the pages of its
+/// region it spans (at most [`RUN_PAGES`] and one more, for a run that starts
+/// inside a page) at a scratch range for the copy, and unmaps them. A label
+/// the device does not serve is answered `UNKNOWN_OPCODE`, as virtio-blk
+/// answers it, and its cap deleted.
 pub fn serve(ep: u64, disk: &SharedDisk)
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
@@ -453,7 +459,7 @@ pub fn serve(ep: u64, disk: &SharedDisk)
             let _ = unsafe { ipc::ipc_reply(&IpcMessage::new(0), ipc_buf) };
             return;
         }
-        let mut cap = msg.caps().first().copied().unwrap_or(0);
+        let cap = msg.caps().first().copied().unwrap_or(0);
         for &extra in msg.caps().iter().skip(1)
         {
             let _ = syscall::cap_delete(extra);
@@ -462,58 +468,27 @@ pub fn serve(ep: u64, disk: &SharedDisk)
         {
             continue;
         }
-        let label = match msg.label & 0xFFFF
+        let reply = if msg.label & 0xFFFF != blk_labels::BLK_GET_GEOMETRY
         {
-            blk_labels::BLK_GET_GEOMETRY =>
-            {
-                let reply = if msg.word(0) == u64::from(ipc::BLK_LABELS_VERSION)
-                {
-                    IpcMessage::builder(blk_errors::SUCCESS)
-                        .word(0, SECTOR as u64)
-                        .word(1, TOTAL_SECTORS as u64)
-                        .build()
-                }
-                else
-                {
-                    IpcMessage::new(blk_errors::LABEL_VERSION_MISMATCH)
-                };
-                if cap != 0
-                {
-                    let _ = syscall::cap_delete(cap);
-                }
-                // SAFETY: as above.
-                let _ = unsafe { ipc::ipc_reply(&reply, ipc_buf) };
-                continue;
-            }
-            blk_labels::BLK_READ_INTO_MEMORY => transfer(
-                disk,
-                aspace,
-                va,
-                &mut cap,
-                msg.word(0),
-                msg.word(1),
-                Direction::Read,
-                None,
-            ),
-            blk_labels::BLK_WRITE_FROM_MEMORY => transfer(
-                disk,
-                aspace,
-                va,
-                &mut cap,
-                msg.word(0),
-                msg.word(1),
-                Direction::Write,
-                None,
-            ),
-            _ => blk_errors::DEVICE_STATUS_UNSUPP,
+            IpcMessage::new(blk_errors::UNKNOWN_OPCODE)
+        }
+        else if msg.word(0) == u64::from(ipc::BLK_LABELS_VERSION)
+        {
+            IpcMessage::builder(blk_errors::SUCCESS)
+                .word(0, SECTOR as u64)
+                .word(1, TOTAL_SECTORS as u64)
+                .build()
+        }
+        else
+        {
+            IpcMessage::new(blk_errors::LABEL_VERSION_MISMATCH)
         };
-        let mut reply = IpcMessage::builder(label);
         if cap != 0
         {
-            reply = reply.cap(cap);
+            let _ = syscall::cap_delete(cap);
         }
         // SAFETY: as above.
-        let _ = unsafe { ipc::ipc_reply(&reply.build(), ipc_buf) };
+        let _ = unsafe { ipc::ipc_reply(&reply, ipc_buf) };
     }
 }
 
@@ -539,7 +514,11 @@ fn region_request(
     let current = msg.word(0) == u64::from(ipc::BLK_LABELS_VERSION);
     if label == blk_labels::BLK_REGISTER_REGION
     {
-        let (status, caps) = if current
+        let (status, caps) = if current && lock(disk).refusing_regions
+        {
+            (blk_errors::REGION_LIMIT, None)
+        }
+        else if current
         {
             regions.register(ep, cap, msg.word(1))
         }
@@ -633,24 +612,21 @@ fn region_transfer(
     {
         return blk_errors::INVALID_MEMORY_CAP;
     }
-    let mut memory = region.memory;
     transfer(
         disk,
         aspace,
         va,
-        &mut memory,
+        region.memory,
         msg.word(1),
         count,
         direction,
-        Some(offset),
+        offset,
     )
 }
 
-/// Copy `count` sectors at `lba` between the disk and the pages `*cap` names,
-/// from byte `at` of them for a region transfer and from the start
-/// otherwise, in `direction`, unless an armed fault says otherwise. Returns
-/// the reply label; `*cap` is 0 when the fault deleted the cap, so the reply
-/// carries none, which a region transfer's fault never does.
+/// Copy `count` sectors at `lba` between the disk and the region pages `cap`
+/// names, from byte `at` of them, in `direction`, unless an armed fault says
+/// otherwise. Returns the reply label.
 #[expect(
     clippy::too_many_arguments,
     reason = "the server's scratch range, the cap and the request's words; a struct would only \
@@ -660,11 +636,11 @@ fn transfer(
     disk: &SharedDisk,
     aspace: u64,
     va: u64,
-    cap: &mut u64,
+    cap: u64,
     lba: u64,
     count: u64,
     direction: Direction,
-    at: Option<u64>,
+    at: u64,
 ) -> u64
 {
     let (Ok(lba), Ok(count)) = (usize::try_from(lba), usize::try_from(count))
@@ -672,7 +648,7 @@ fn transfer(
     {
         return blk_errors::OUT_OF_BOUNDS;
     };
-    if *cap == 0 || count == 0 || count > MAX_SECTORS_PER_REQUEST
+    if cap == 0 || count == 0 || count > MAX_SECTORS_PER_REQUEST
     {
         return blk_errors::INVALID_MEMORY_CAP;
     }
@@ -690,22 +666,11 @@ fn transfer(
     {
         return blk_errors::DEVICE_STATUS_IOERR;
     }
-    if fault == Some(Fault::LoseCap) && at.is_some()
-    {
-        return blk_errors::DEVICE_STATUS_IOERR;
-    }
-    if fault == Some(Fault::LoseCap)
-    {
-        let _ = syscall::cap_delete(*cap);
-        *cap = 0;
-        return blk_errors::DEVICE_STATUS_IOERR;
-    }
     let prot = match direction
     {
         Direction::Read => syscall::MAP_WRITABLE,
         Direction::Write => syscall::MAP_READ,
     };
-    let at = at.unwrap_or(0);
     let first_page = at / 4096;
     let Ok(in_page) = usize::try_from(at % 4096)
     else
@@ -722,14 +687,13 @@ fn transfer(
     // at a time: VA no Rust object or IPC page occupies; `pages` of them,
     // at most `RUN_PAGES + 1` (a run of sectors from inside a page), are
     // mapped.
-    let mapped = unsafe {
-        std::os::seraph::mem_map_funded(*cap, aspace, va, first_page, pages as u64, prot)
-    };
+    let mapped =
+        unsafe { std::os::seraph::mem_map_funded(cap, aspace, va, first_page, pages as u64, prot) };
     if let Err(e) = mapped
     {
         // A map refused part-way can leave the pages before the failing one
         // mapped (docs/userspace-memory-model.md § Page Reservations), and the
-        // reply moves the cap back to fatfs.
+        // region's Memory cap stays registered with the server.
         // SAFETY: the same `pages` reserved pages, which no Rust reference
         // reaches.
         let _ = unsafe { syscall::mem_unmap(aspace, va, pages as u64) };

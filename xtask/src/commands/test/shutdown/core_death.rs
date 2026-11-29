@@ -213,7 +213,7 @@ struct Breakpoint
 /// but the main one's. Kept in sync with `services/memmgr/src/main.rs`.
 const MEMMGR_RECEIVE_STACKS: breakpoint_kill::Take = breakpoint_kill::Take::StackIn {
     start: 0x0000_0001_4000_0000,
-    end: 0x0000_0001_6000_0000,
+    end: 0x0000_0001_8000_0000,
 };
 
 /// Times the shell is asked to run the program when the kill passes over

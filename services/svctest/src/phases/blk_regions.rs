@@ -20,6 +20,10 @@
 //! - a region cap names its own region alone: each region's write takes that
 //!   region's contents to disk, and each region's read lands in that region;
 //! - a fifth region on the partition is refused `REGION_LIMIT`;
+//! - no count of one disk's regions but each partition's bound limits them:
+//!   [`MANY_GRANTS`] grants of the scratch range each register
+//!   `MAX_REGIONS_PER_PARTITION` regions, a read moves through the last, and
+//!   each grant's retire ends its regions;
 //! - `BLK_UNREGISTER_REGION` revokes the region and liveness caps svctest
 //!   held, so a request on the region cap fails, while another region still
 //!   transfers;
@@ -94,6 +98,11 @@ const CHILD_HAND_BADGE: u64 = 0x5B01;
 
 /// Badge of the SEND that stops [`serve_region_child`].
 const CHILD_STOP_BADGE: u64 = 0x5B02;
+
+/// Grants of the scratch range [`many_regions`] registers, each holding
+/// [`MAX_REGIONS_PER_PARTITION`] regions: 80 regions, beside the regions the
+/// mounted filesystems and swapd hold on the same disk.
+const MANY_GRANTS: usize = 20;
 
 /// How long svctest waits for the driver to end a dead child's registration.
 /// A test wait bound.
@@ -400,6 +409,7 @@ fn blk_regions_phase(caps: &Caps)
     read_only.unregister("read-only region");
     a.unregister("region a");
 
+    many_regions(disk);
     dead_childs_region(partition);
     revoked_memory(partition);
     released_while_mapped(partition);
@@ -478,6 +488,58 @@ fn region_limit(partition: u64)
         ),
     }
     extra.unregister("region 4");
+}
+
+/// Register [`MANY_GRANTS`] grants of the scratch range on `disk` and
+/// [`MAX_REGIONS_PER_PARTITION`] regions on each: one disk's regions are
+/// bounded by its grants alone, and they pass the bindings of virtio-blk's
+/// first sweep queue (64), so the driver makes a second. A read through the last
+/// region must succeed; each grant's retire must then end its regions, whose
+/// caps are revoked, and the grants are deleted.
+fn many_regions(disk: u64)
+{
+    let mut grants = Vec::with_capacity(MANY_GRANTS);
+    for g in 0..MANY_GRANTS
+    {
+        let (grant, _, _) = scratch_partition(disk);
+        let mut regions = Vec::with_capacity(MAX_REGIONS_PER_PARTITION);
+        for r in 0..MAX_REGIONS_PER_PARTITION
+        {
+            let what = format!("region {r} of grant {g}");
+            let region = Region::register(grant, blk_labels::REGION_DEVICE_READS_WRITES, &what)
+                .unwrap_or_else(|label| panic!("blk_regions: {what} refused ({label:#x})"));
+            regions.push(region);
+        }
+        grants.push((grant, regions));
+    }
+    grants
+        .last()
+        .and_then(|(_, regions)| regions.last())
+        .expect("blk_regions: many regions registered")
+        .transfer_ok(
+            blk_labels::BLK_READ_REGION,
+            0,
+            1,
+            0,
+            "a read through the last of many regions",
+        );
+    for (grant, regions) in grants
+    {
+        retire(
+            grant,
+            blk_errors::SUCCESS,
+            "the retire of a grant of many regions",
+        );
+        for region in regions
+        {
+            assert!(
+                gone(region.cap) && gone(region.liveness),
+                "blk_regions: one of many regions outlived its grant's retire"
+            );
+            region.release("one of many regions");
+        }
+        let _ = syscall::cap_delete(grant);
+    }
 }
 
 /// Unregister `b`: a read on its region cap must fail to be delivered, and

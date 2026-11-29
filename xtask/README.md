@@ -961,18 +961,20 @@ See [docs/testing.md](../docs/testing.md#interactive-input-terminal-case) § Int
 
 Check the softlockup watchdog's report of a CPU wedged in the kernel with interrupts off, on either
 arch ([docs/testing.md](../docs/testing.md#interrupts-off-wedge-wedge-case) § Interrupts-off wedge).
-Boots the current sysroot's default boot headless twice, with QEMU's gdbstub on a unix socket
-([§ Cases](#cases)), and waits for the terminal's `terminal: READY for injection` line, reading the
+Boots the current sysroot's default boot headless twice, with QEMU's gdbstub on a unix socket ([§
+Cases](#cases)), and waits for the terminal's `terminal: READY for injection` line, reading the
 KASLR slide and each CPU's hardware id from the kernel's boot lines. It then stops the VM over the
 GDB remote serial protocol, moves the chosen CPU's program counter from the idle loop's halt to the
 kernel's `halt_loop`, which masks interrupts and halts for good, resumes the VM, and checks the
-watchdog's report. The first boot wedges the highest-numbered AP, the second the BSP. On x86_64
-the report must also hold the wedged CPU's NMI frame with its `rip` inside `halt_loop`. On riscv64
-two more boots, under icount, check the hardlockup detector: each writes `j .` over `halt_loop`'s
-`wfi`, moves every CPU there in one stop, and requires each CPU's `SSE FRAME` line with its `pc`
-inside `halt_loop` before its `watchdog: cpuN hardlocked` line, and one dump; one boots at the
+watchdog's report. The first boot wedges the highest-numbered AP, the second the BSP. On x86_64 the
+report must also hold the wedged CPU's NMI frame with its `rip` inside `halt_loop`. Two more boots
+check the hardlockup detector, on riscv64 under icount and on x86_64 on the host's accelerator: each
+writes a jump to itself over `halt_loop`'s halt (`j .` over `wfi`, `jmp .` over `hlt`), moves every
+CPU there in one stop, and requires each CPU's own frame (`SSE FRAME` or `NMI BACKTRACE`) with its
+pc inside `halt_loop` before its `watchdog: cpuN hardlocked` line, and one dump; one boots at the
 case's CPU count, one at a single CPU. A boot whose `hardlockup: not armed` line names a reason of
-the platform skips that check, and any other reason fails it.
+the platform skips that check, and the second boot then goes unmade (an x86_64 guest without a PMU,
+under TCG or under KVM without a virtual PMU, names `no-counter`); any other reason fails it.
 
 It reads the kernel's symbols from the sysroot's kernel image:
 

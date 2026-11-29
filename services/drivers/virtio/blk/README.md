@@ -1,10 +1,9 @@
 # virtio/blk
 
-VirtIO block device driver. Exposes two DMA IPC interfaces to block clients:
-per-request transfers, whose data segment is a Memory capability the caller
-transfers in with each request, and registered regions, staging buffers a
-client registers once, which the driver maps for the device once and which
-each transfer names by a region cap and an offset. Every LBA and count on the interface is
+VirtIO block device driver. Exposes one DMA IPC interface to block clients:
+registered regions, staging buffers a client registers once, which the
+driver maps for the device once and which each transfer names by a region
+cap and an offset. Every LBA and count on the interface is
 in the device's logical blocks: 512 bytes, or the size the device reports
 when it offers `VIRTIO_BLK_F_BLK_SIZE` (up to 4096, so 4Kn media serve in
 4096-byte blocks). The driver converts to VirtIO's 512-byte request sectors.
@@ -19,8 +18,9 @@ virtio/blk/
 ├── README.md
 └── src/
     ├── lib.rs                 # Geometry, transfer-length bound, partition table, region table
-    │                          #   (slots, generations, badges, correlators, region bounds),
-    │                          #   outcome-to-reply mapping, request timing (host-tested)
+    │                          #   (fresh identifiers, badges, correlators, region bound),
+    │                          #   sweep queues, outcome-to-reply mapping, request timing
+    │                          #   (host-tested)
     ├── main.rs                # Driver entry, IPC service loop, region handlers, sweeper thread,
     │                          #   interrupt-service thread, fail-stop
     └── io.rs                  # IoLayout (header + status DMA), descriptor chain submission
@@ -68,15 +68,16 @@ caller badge; unbadged callers are rejected:
 
 Either tier's cap may register regions (`BLK_REGISTER_REGION`). Each region
 gets its own **region cap**, a `SEND` on this endpoint the driver mints with
-a region badge: bit 62 set, with the region's slot and the slot's generation
-below it. A region cap serves only the three region labels, and names its one
+a region badge: bit 62 set, with the region's identifier below it. A region
+cap serves only the three region labels, and names its one
 region, bounded by the range of the badge that registered it; every holder of
 a partition cap shares the partition badge, so the partition badge alone names
 no region. Partition badges stay below bit 62, and `MOUNT_AUTHORITY` is bit
-63, so the three kinds never collide. A slot's generation advances at each
-registration, so a region cap of an earlier registration of the slot names
-nothing. One more badge in the region space, `SWEEPER_BADGE`, is held only by
-the driver's own sweeper thread (§ DMA Discipline).
+63, so the three kinds never collide. Each registration takes a fresh
+identifier from a counter that only grows, so a region cap of an ended
+registration names nothing. One more badge in the region space,
+`SWEEPER_BADGE`, above every region's, is held only by the driver's own
+sweeper thread (§ DMA Discipline).
 
 ---
 
@@ -101,9 +102,9 @@ which its host tests drive:
   retire unregisters every region of the badge, as `BLK_UNREGISTER_REGION`
   does, before its reply.
 - No request carrying a retired badge is served, whenever its sender sent
-  it: a registration, a transfer or a geometry request on the badge is
-  answered `OUT_OF_BOUNDS`, and so is a region transfer on a region of the
-  badge, which the retire has ended. A call is bound to the endpoint when its
+  it: a registration or a geometry request on the badge is answered
+  `OUT_OF_BOUNDS`, and so is a region transfer on a region of the badge,
+  which the retire has ended. A call is bound to the endpoint when its
   sender resolves the cap, so a request sent before a revoke of the sender's
   cap can reach the driver after it; the retire refuses it by its badge, not
   by when it arrives.
@@ -154,88 +155,11 @@ fixed size.
 | label | 0 (success), `REGISTER_REJECTED` (4), or `LABEL_VERSION_MISMATCH` (6) |
 | caps[0] | On success, the partition-badged `SEND_GRANT` cap on this endpoint |
 
-### Label 3: `BLK_READ_INTO_MEMORY`
+### Labels 3 and 4
 
-Read one or more contiguous blocks into a caller-supplied Memory cap. The
-driver writes `count * block_size` bytes starting at offset 0 of the
-supplied page, packed contiguously; the rest of the page is unspecified.
-
-**Request:**
-
-| Field | Value |
-|---|---|
-| label | 3 |
-| data[0] | Starting LBA (relative to the caller badge's partition base) |
-| data[1] | Block count (`>= 1`; defaults to `1` if absent) |
-| caps[0] | Target Memory cap, `MAP | WRITE`, at least `count * block_size` bytes |
-| caps[1] | Reserved (null today; future per-request release handle) |
-| caps[2] | Reserved IPC-shape slot (null today) |
-
-**Reply:**
-
-| Field | Value |
-|---|---|
-| label | 0 (success) or one of the error codes below |
-| caps[0] | The target Memory cap, moved back to the caller |
-
-**Error codes:**
-
-| Code | Name | Meaning |
-|---|---|---|
-| 1 | `DEVICE_STATUS_IOERR` | VirtIO device returned `VIRTIO_BLK_S_IOERR` |
-| 2 | `DEVICE_STATUS_UNSUPP` | VirtIO device returned `VIRTIO_BLK_S_UNSUPP` |
-| 3 | `OUT_OF_BOUNDS` | LBA outside the caller badge's partition range |
-| 5 | `INVALID_MEMORY_CAP` | Target Memory cap missing `MAP|WRITE`, smaller than `count * block_size`, or absent; or `count` is 0 or `count * block_size` exceeds the u32 descriptor length |
-| 7 | `DEVICE_FAULT` | No usable completion: devmgr refused to map the Memory cap for the device, the request could not be queued, the device wrote a status outside `VirtIO`'s set, or the device lost the request (timeout or malformed completion); after a lost request, every later request (see DMA Discipline) |
-
-#### Reserved cap slots
-
-`caps[2]` is a reserved IPC-shape slot, null today. A client lends the
-driver only the Memory cap in `caps[0]`; the driver maps it for the device
-itself, through its DMA capability, for the request's duration (DMA
-Discipline below), so the client passes no grant of its own. DMA
-authorisation is defined in
-[docs/device-management.md](../../../../docs/device-management.md#dma-authorisation)
-§ DMA Authorisation.
-
-`caps[1]` is reserved for a per-request release handle if the cooperative
-release protocol grows a block-layer analogue; today the cap is null and
-the slot is unused.
-
-### Label 4: `BLK_WRITE_FROM_MEMORY`
-
-Mirror of `BLK_READ_INTO_MEMORY` for the write direction. The driver
-reads `count * block_size` bytes starting at offset 0 of the supplied page
-and writes them to disk. The memory cap contents past the requested run are not
-read.
-
-**Request:**
-
-| Field | Value |
-|---|---|
-| label | 4 |
-| data[0] | Starting LBA (relative to the caller badge's partition base) |
-| data[1] | Block count (`>= 1`; defaults to `1` if absent) |
-| caps[0] | Source Memory cap, `MAP` rights, at least `count * block_size` bytes |
-| caps[1] | Reserved (null today; future per-request release handle) |
-| caps[2] | Reserved IPC-shape slot (null today) |
-
-**Reply:**
-
-| Field | Value |
-|---|---|
-| label | 0 (success) or one of the error codes below |
-| caps[0] | The source Memory cap, moved back to the caller |
-
-**Error codes:**
-
-| Code | Name | Meaning |
-|---|---|---|
-| 1 | `DEVICE_STATUS_IOERR` | VirtIO device returned `VIRTIO_BLK_S_IOERR` |
-| 2 | `DEVICE_STATUS_UNSUPP` | VirtIO device returned `VIRTIO_BLK_S_UNSUPP` |
-| 3 | `OUT_OF_BOUNDS` | LBA outside the caller badge's partition range |
-| 5 | `INVALID_MEMORY_CAP` | Source Memory cap missing `MAP`, smaller than `count * block_size`, or absent; or `count` is 0 or `count * block_size` exceeds the u32 descriptor length |
-| 7 | `DEVICE_FAULT` | No usable completion: devmgr refused to map the Memory cap for the device, the request could not be queued, the device wrote a status outside `VirtIO`'s set, or the device lost the request (timeout or malformed completion); after a lost request, every later request (see DMA Discipline) |
+Not served: a request with either label is answered `UNKNOWN_OPCODE`
+(`0xFF`), as any label the driver does not define. Every block transfer
+moves through a registered region (§ Label 7, § Label 8).
 
 ### Label 5: `BLK_GET_GEOMETRY`
 
@@ -299,7 +223,7 @@ so the client copies data out once before it parses or checks it.
 | 5 | `INVALID_MEMORY_CAP` | The cap is absent, not a Memory cap, empty, or missing the rights the access needs; or `data[1]` names no access |
 | 6 | `LABEL_VERSION_MISMATCH` | `data[0]` is not the driver's `BLK_LABELS_VERSION` |
 | 7 | `DEVICE_FAULT` | The driver has failed stop after a lost request, or devmgr refused the mapping for a reason other than its bounds |
-| 8 | `REGION_LIMIT` | The partition already holds `MAX_REGIONS_PER_PARTITION` (4) regions, the driver's `MAX_REGIONS` (32) slots are taken, devmgr refused the mapping (`TOO_MANY_MAPPINGS` at its `MAX_MAPPINGS_PER_DEVICE`; `OUT_OF_RESOURCES` for a region larger than its `MAX_MAPPING_BYTES` or for want of device address space or memory), or the driver could not fund the region's capabilities |
+| 8 | `REGION_LIMIT` | The partition already holds `MAX_REGIONS_PER_PARTITION` (4) regions, devmgr refused the mapping (`TOO_MANY_MAPPINGS` at its `MAX_MAPPINGS_PER_DEVICE`; `OUT_OF_RESOURCES` for a region larger than its `MAX_MAPPING_BYTES` or for want of device address space or memory), or the driver could not fund the region's table entry, sweep queue (its `MAX_SWEEP_QUEUES` queues full included) or capabilities |
 
 A refused request deletes the Memory cap it carried.
 
@@ -384,7 +308,8 @@ or its process ends, and the granter then grants the range to no new holder.
 ### Internal label: `SWEEP`
 
 `virtio_blk::SWEEP` (`0x100`) is the sweeper thread's request to the service
-loop, `data[0]` the correlator of a sole-reference post (§ DMA Discipline).
+loop, `data[0]` the correlator of a sole-reference post and `data[1]` the
+sweep queue it came from (§ DMA Discipline).
 The driver honours it only from `SWEEPER_BADGE`, which only the sweeper
 holds; any other caller is answered `UNKNOWN_OPCODE`.
 
@@ -398,50 +323,50 @@ from `DMA_MAP` on the driver's DMA capability, never with a physical address
 § DMA Authorisation). It maps its virtqueue rings and its single 1-page DMA
 buffer for the request header and status byte (offsets 0 and 1024) once at
 setup, for the device to read and write. The data segment of every read or
-write is the caller-supplied Memory cap: after checking its rights and size,
-the driver maps a derivation of it for the device (to write for a read, to
-read for a write) without mapping it into its own address space (the driver
-never touches the data), programs the descriptor chain with the device
-address devmgr returned, and unmaps it once the request completed or, for a
-lost request, once the device is quiesced, before it replies. Each transfer
-therefore makes two calls to devmgr's DMA thread besides the device's own
-work. The Memory cap is moved back to the caller in every reply, so it never
-accumulates in the driver's `CSpace`; a reply the caller cannot take (the caller
-died, or its `CSpace` is full) leaves the cap with the driver, which then deletes
-it, since the transfer is over and the reference would otherwise keep the frame
-out of memmgr's pool for the boot. While the driver holds the cap, and while
-the data segment's mapping stands, memmgr keeps the frame out of its pool even
-when the client releases it or dies
-([docs/device-management.md](../../../../docs/device-management.md#dma-safe-teardown)
-§ DMA-Safe Teardown).
+write is a registered region: no Memory cap moves to the driver for a
+transfer, and the driver never maps a region into its own address space (it
+never touches the data).
 
 A registered region is mapped once, at `BLK_REGISTER_REGION`, and its
 transfers make no call to devmgr, with or without an IOMMU: the device reaches
 the region from the registration's reply to the unregistration's reply. The
 driver keeps the region's Memory cap, from which devmgr's copy for the
-mapping is derived, and a region record of its partition, slot, generation,
-device address, length and access, in a table of `MAX_REGIONS` slots; each
-partition holds at most `MAX_REGIONS_PER_PARTITION` (4) live regions, the
-whole-disk badge counting as one partition. Unmapping is synchronous:
+mapping is derived, and a region record of its partition, identifier, device
+address, length and access, in a table on its heap that grows as regions are
+registered: the room for a region's record is reserved before the region is
+mapped, and its record and room go at its unregistration. Each partition
+holds at most `MAX_REGIONS_PER_PARTITION` (4) live regions, the whole-disk
+badge counting as one partition, and no other count bounds the table, so one
+disk's regions are bounded by its partitions (a GPT names at most 256) and
+the driver holds memory for the regions its clients registered alone.
+Unmapping is synchronous:
 `BLK_UNREGISTER_REGION` replies only after `DMA_UNMAP` has, so no
 deferred-unmap window exists.
 
 A client whose process ends without unregistering its regions loses its
 lease through the liveness cap. The driver binds each region's liveness
-Notification to an event queue of its own with `SYS_CAP_BIND_SOLE_REFERENCE`,
-the correlator the region's slot and generation, so the kernel posts once the
+Notification to one of its sweep queues with `SYS_CAP_BIND_SOLE_REFERENCE`,
+the correlator the region's identifier, so the kernel posts once the
 driver's parent cap is the Notification's only reference: once the client's
-`CSpace` teardown, or its own deletion of the cap, has removed every copy. A
-sweeper thread waits on the queue and hands each post to the service loop as
-a `SWEEP` request on a `SEND` of its own, so the region table is touched
+`CSpace` teardown, or its own deletion of the cap, has removed every copy. The
+driver makes the sweep queues as registrations need them, from its own
+memory: the first, of `FIRST_SWEEP_QUEUE` (64) entries and observer nodes,
+at the first registration, and, once every queue has a binding awaiting its
+post for each of its entries, the next at twice the last one's capacity, up
+to `MAX_SWEEP_QUEUES` (8) queues; a registration that finds them all full is
+refused `REGION_LIMIT`. A binding counts against its queue from its bind
+until the service loop has applied its post, so no queue runs out of
+observer nodes or entries. The queues are kept for the driver's life. A
+sweeper thread waits on a wait set over the queues, receives each post from
+the queue the set returns without blocking, and hands it to the service loop
+as a `SWEEP` request on a `SEND` of its own, so the region table is touched
 only by the service loop's thread and no lock is held across a device wait or
 a call to devmgr. The service loop unregisters the region the post names as
-`BLK_UNREGISTER_REGION` would, with no further block request needed; a post
-for an earlier generation of the slot is dropped. An unregistered region's
-binding posts too, when the unregistration revokes the liveness cap: its slot
-is retiring until that post, which frees it, so each slot has at most one
-binding awaiting its post and the queue's `MAX_REGIONS` observer nodes
-cover every binding. Until the region is unregistered, devmgr holds its
+`BLK_UNREGISTER_REGION` would, with no further block request needed. An
+unregistered region's binding posts too, when the unregistration revokes the
+liveness cap: no identifier is taken twice, so that post names no live
+region and is dropped, and its place in the queue is free again. Until the
+region is unregistered, devmgr holds its
 frames out of memmgr's pool by a mapping of its own, which a revoke of the
 cap the client registered does not withdraw
 ([docs/device-management.md](../../../../docs/device-management.md#dma-safe-teardown)
@@ -472,18 +397,17 @@ exits.
 
 A request the device loses, by timing out or by publishing a used-ring element the virtqueue refuses
 (an index past the outstanding chains, or an id heading none) or one naming another chain, may still
-be in flight, so its Memory cap cannot go back while the device can still DMA into or out of it. The
-driver resets the device first: once the reset is acknowledged, the device no longer accesses the
-virtqueue or the buffers it describes (`VirtIO` 1.2 §2.4.1). It then replies `DEVICE_FAULT` with the
-cap moved back, and fails stop: every later read or write is answered `DEVICE_FAULT` with its cap
-moved back, and so is every region transfer and registration, so clients see an error rather than
-block on an endpoint nobody serves. A lost region transfer leaves its region registered: the reset
-device reaches none of it, and its unregistration is still served. A device that
-does not acknowledge the reset within a bounded poll may still be transferring (the driver waits up
-to five seconds on the monotonic clock), so the driver logs and exits without replying, leaving the
-data segment's DMA mapping standing; the cap is destroyed with the driver's `CSpace` instead of
-returning to a caller who could reuse the memory, and devmgr's capability for the standing mapping
-keeps the frame out of memmgr's pool until devmgr has confirmed the device stopped
+be in flight, so the transfer cannot be answered while the device can still DMA into or out of its
+region. The driver resets the device first: once the reset is acknowledged, the device no longer
+accesses the virtqueue or the buffers it describes (`VirtIO` 1.2 §2.4.1). It then replies
+`DEVICE_FAULT`, and fails stop: every later region transfer and registration is answered
+`DEVICE_FAULT`, so clients see an error rather than block on an endpoint nobody serves. A lost
+region transfer leaves its region registered: the reset device reaches none of it, and its
+unregistration is still served. A device that does not acknowledge the reset within a bounded poll
+may still be transferring (the driver waits up to five seconds on the monotonic clock), so the
+driver logs and exits without replying, rather than tell the client the transfer ended while the
+device may still write; the region mappings stand, and devmgr's hold of each keeps its frames out of
+memmgr's pool until devmgr has confirmed the device stopped
 ([docs/device-management.md](../../../../docs/device-management.md#dma-safe-teardown) § DMA-Safe
 Teardown).
 
@@ -495,22 +419,18 @@ matches the VirtIO 1.2 §2.9.3 driver-notification contract.
 
 ## Slow requests
 
-A request that takes one second or longer, from the start of its data segment's map to the end
-of its unmap, is logged before its reply as a warning saying where the time went: the map and
-the unmap (each a call to devmgr's DMA thread, which programs the IOMMU when one confines the
-device), and the device's work from the submission to the completion, with what ended the last
-completion wait before the completion was found (an interrupt the interrupt-service thread
-relayed, the wait's end with no signal, a failed wait, or no wait at all) and how many waits there
-were (one line, wrapped here):
+A region transfer that takes one second or longer, from its submission to the device to its
+completion, is logged before its reply as a warning with what ended the last completion wait
+before the completion was found (an interrupt the interrupt-service thread relayed, the wait's end
+with no signal, a failed wait, or no wait at all) and how many waits there were. A transfer makes
+no call to devmgr, so the device's work is all of its time (one line, wrapped here):
 
 ```text
-slow request: read of 8 blocks at sector 34816 (badge 0x2) took 43512 ms:
-    map 43497 ms, device 12 ms (completion by interrupt, wait count 1), unmap 3 ms
+slow request: read of 8 blocks at sector 34816 (badge 0x4000000000000003) took 1204 ms
+    (completion by interrupt, wait count 1)
 ```
 
-A region transfer makes no map or unmap, so its line shows both as 0 ms and its time is the
-device's. The badge is the client's partition badge, one with `MOUNT_AUTHORITY` set, or a region
-badge (bit 62 set). A request lost
+The badge is the region cap's (bit 62 set). A request lost
 after 50 seconds logs this line besides its own. A request takes milliseconds otherwise; the
 bound is a fifth of vfsd's bound on a filesystem driver's answer to `FS_UNMOUNT`
 (`FS_UNMOUNT_TIMEOUT_MS`, 5 s, [docs/limits.md](../../../../docs/limits.md)), the tightest bound a
@@ -528,7 +448,7 @@ line adds four clock reads to a request and nothing else to its path.
 | [services/drivers/docs/driver-model.md](../../docs/driver-model.md) | Driver lifecycle and capability delegation |
 | [services/drivers/docs/virtio-architecture.md](../../docs/virtio-architecture.md) | VirtIO transport abstraction, virtqueue internals |
 | [services/fs/docs/fs-driver-protocol.md](../../../fs/docs/fs-driver-protocol.md) | Filesystem-driver IPC; the filesystem drivers are clients of this driver |
-| [services/swapd/docs/operation.md](../../../swapd/docs/operation.md) | The swap service, the other client: raw slot reads and writes through its partition cap (`BLK_GET_GEOMETRY`, `BLK_READ_INTO_MEMORY`, `BLK_WRITE_FROM_MEMORY`) |
+| [services/swapd/docs/operation.md](../../../swapd/docs/operation.md) | The swap service, the other client: raw slot reads and writes through its partition cap (`BLK_GET_GEOMETRY`, `BLK_REGISTER_REGION`, `BLK_READ_REGION`, `BLK_WRITE_REGION`) |
 | [docs/device-management.md](../../../../docs/device-management.md) | Driver lifecycle, DMA safety, security boundary |
 | [docs/ipc-design.md](../../../../docs/ipc-design.md) | IPC semantics, endpoints, message format |
 | [docs/capability-model.md](../../../../docs/capability-model.md) | Capability types, rights, delegation, badges |

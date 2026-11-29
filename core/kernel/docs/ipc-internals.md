@@ -202,11 +202,18 @@ release returns with both queues empty.
    g. Wake recv_tcb on its selected CPU: a pass after a committed park
       with wake_passing, which reserves it on this CPU instead of linking
       it; any other wake with enqueue_and_wake
-   h. Drop the endpoint pin and call the scheduler whether the park
+   h. Release the endpoint pin and call the scheduler whether the park
       committed or was refused (a refused park that left the thread
-      runnable is requeued): schedule_passing with a reservation, which
+      runnable is requeued), in finish_call's order: the release is the
+      decrement alone (PinnedCap::release); with a reservation and a
+      release that was not the endpoint's last, schedule_passing, which
       switches to recv_tcb directly when it would be dispatched next and
-      links it otherwise, else schedule(); then return through the
+      links it otherwise; with a reservation and the last release, the
+      link of recv_tcb (link_passed_now), then the endpoint's teardown,
+      then schedule(), so no interrupt window opens over an unsettled
+      reservation; without one, the teardown if the release was last,
+      then schedule() (scheduling-internals.md § Wake Protocol
+      Invariants, "The direct switch"); then return through the
       disposition
 
 5. else (no receiver yet):

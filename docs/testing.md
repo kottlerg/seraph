@@ -1233,9 +1233,9 @@ for the command.
 ### Interrupts-off wedge (`wedge` case)
 
 The softlockup watchdog's heartbeat cross-checks report a CPU wedged in the kernel with interrupts
-masked while another CPU still ticks, on riscv64 its hardlockup detector reports every CPU so wedged
-at once, and on x86_64 the wedged CPU prints its own frame from the NMI the observer sends it (see
-[scheduling-internals.md § Softlockup
+masked while another CPU still ticks, its hardlockup detector reports every CPU so wedged at once
+where it is armed, and on x86_64 the wedged CPU prints its own frame from the NMI the observer sends
+it (see [scheduling-internals.md § Softlockup
 Watchdog](../core/kernel/docs/scheduling-internals.md#softlockup-watchdog)). No harness can make
 that state: ktest and the other harnesses run in user mode, which cannot mask interrupts, and the
 kernel carries no test hooks. `cargo xtask test wedge [--arch]` (both arches) makes it at the
@@ -1260,35 +1260,37 @@ runs:
 The halt boots are two: the first wedges the highest-numbered AP, which the BSP reports, and the
 second wedges the BSP, which an AP reports.
 
-On riscv64 two spin boots follow, which check the hardlockup detector (detector 4 of
-[scheduling-internals.md § Softlockup Watchdog](../core/kernel/docs/scheduling-internals.md#softlockup-watchdog)):
-the all-CPU wedge, which no heartbeat check can see. Each boot reads the detector's boot line
-(`hardlockup: armed` or `hardlockup: not armed reason=`), writes a jump to itself (`j .`) over
-`halt_loop`'s `wfi` in the first stop, so a CPU moved there spins in the kernel with interrupts
-masked, counting cycles, and moves every CPU, each found in the idle halt in the same stop, to
-`halt_loop`. It checks each CPU's own `SSE FRAME` line, with its `pc` inside `halt_loop`, before
-that CPU's `watchdog: cpuN hardlocked` line, and one dump. One boot runs at the case's CPU count and
-one at a single CPU. A boot whose detector did not arm for a reason of the platform (`no-sscofpmf`,
-`no-sbi-pmu`, `no-sse`, `no-counter`) skips its spin check; any other reason, an AP's
-`not armed` line, or no line at all fails it. x86_64 has no spin boots: its detector is not yet
-built.
+Two spin boots follow, which check the hardlockup detector (detector 4 of [scheduling-internals.md §
+Softlockup Watchdog](../core/kernel/docs/scheduling-internals.md#softlockup-watchdog)): the all-CPU
+wedge, which no heartbeat check can see. Each boot reads the detector's boot line
+(`hardlockup: armed` or `hardlockup: not armed reason=`), writes a jump to itself over `halt_loop`'s
+halt instruction in the first stop (`j .` over riscv64's `wfi`, `jmp .` over x86_64's `hlt`), so a
+CPU moved there spins in the kernel with interrupts masked, counting cycles, and moves every CPU,
+each found in the idle halt in the same stop, to `halt_loop`. It checks each CPU's own frame line
+(`SSE FRAME` on riscv64, `NMI BACKTRACE` on x86_64), with its pc inside `halt_loop`, before that
+CPU's `watchdog: cpuN hardlocked` line, and one dump. One boot runs at the case's CPU count and one
+at a single CPU. A boot whose detector did not arm for a reason of the platform (`no-sscofpmf`,
+`no-sbi-pmu`, `no-sse`, `no-counter`) skips its spin check, and the second spin boot is then skipped
+unmade; any other reason, an AP's `not armed` line, or no line at all fails it. The x86_64 spin
+boots run on the host's accelerator: QEMU's TCG emulates no PMU, so they arm only under KVM with a
+virtual PMU and otherwise skip with `no-counter`.
 
-The spin boots run under icount (`cargo xtask run --icount`) because of a property of the emulator.
-QEMU (the lines are 10.2's, CI's) counts the riscv64 cycle event in host time-stamp-counter ticks
-(`target/riscv/csr.c:1239-1267`, `riscv_pmu_ctr_get_fixed_counters_val`, which reads
-`cpu_get_host_ticks()`) but schedules its overflow as if the counter ran at the 10 MHz timebase
-(`target/riscv/pmu.c:366-377`, `pmu_icount_ticks_to_ns`, called from `riscv_pmu_setup_timer` at
-532-563). By that reading, a period the kernel measured at a few GHz of host ticks overflows some
-600 s after it is armed, not 2 s, on the spinning harts these boots check. Under icount both count
-instructions and agree; on hardware the counter and its overflow are one. A hart halted in `wfi`
-does not follow that reading: the halt boots' wedged hart takes its checks within about a period in
-CI. On a plain TCG boot, the halt boots' and every other cell's, the detector arms and fires no
-earlier than on hardware: a fire needs the interrupted context in kernel mode with interrupts
-masked and the CPU's own heartbeat older than twice `heartbeat_stall_ticks`, read when the check
-runs, and the overflow's timing decides only when that is. So the halt boots' wedged hart is
-reported by its detector too, after the heartbeat check's report, which the case requires: the
-second grace, not the overflow's timing, puts the observer's report first (detector 4 of
-[scheduling-internals.md § Softlockup
+The riscv64 spin boots run under icount (`cargo xtask run --icount`) because of a property of the
+emulator. QEMU (the lines are 10.2's, CI's) counts the riscv64 cycle event in host
+time-stamp-counter ticks (`target/riscv/csr.c:1239-1267`, `riscv_pmu_ctr_get_fixed_counters_val`,
+which reads `cpu_get_host_ticks()`) but schedules its overflow as if the counter ran at the 10 MHz
+timebase (`target/riscv/pmu.c:366-377`, `pmu_icount_ticks_to_ns`, called from
+`riscv_pmu_setup_timer` at 532-563). By that reading, a period the kernel measured at a few GHz of
+host ticks overflows some 600 s after it is armed, not 2 s, on the spinning harts these boots check.
+Under icount both count instructions and agree; on hardware the counter and its overflow are one. A
+hart halted in `wfi` does not follow that reading: the halt boots' wedged hart takes its checks
+within about a period in CI. On a plain TCG boot, the halt boots' and every other cell's, the
+detector arms and fires no earlier than on hardware: a fire needs the interrupted context in kernel
+mode with interrupts masked and the CPU's own heartbeat older than twice `heartbeat_stall_ticks`,
+read when the check runs, and the overflow's timing decides only when that is. So the halt boots'
+wedged hart is reported by its detector too, after the heartbeat check's report, which the case
+requires: the second grace, not the overflow's timing, puts the observer's report first (detector 4
+of [scheduling-internals.md § Softlockup
 Watchdog](../core/kernel/docs/scheduling-internals.md#softlockup-watchdog)). A CPU that is not
 wedged, unmasked or with a fresh heartbeat, is not reported whenever the check runs. The boot log
 names whether the detector armed.
@@ -1298,9 +1300,10 @@ the case. The host computes the verdict and kills QEMU, as for the `terminal` ca
 [xtask/README.md § The `wedge` case](../xtask/README.md#the-wedge-case) for the command.
 
 In CI it runs inside each `usertest` cell (both arches, both profiles), on the default boot the
-cell's `cargo xtask mkdisk` restored: the halt boots on both arches, and the spin boots on riscv64.
-The spin boots add about two minutes to each riscv64 cell, a minute each, measured on a host whose
-two halt boots took the 54 s the riscv64 debug cell's take (56 s).
+cell's `cargo xtask mkdisk` restored: the halt boots and the spin boots on both arches, the x86_64
+spin boots skipping where the runner's guest has no PMU. The spin boots add about two minutes to
+each riscv64 cell, a minute each, measured on a host whose two halt boots took the 54 s the riscv64
+debug cell's take (56 s).
 
 ### CET shadow stacks (`cet` case)
 
@@ -1810,9 +1813,9 @@ or body):
   one names it, so a change to the count it passes is on the surface); `kernel_reserve_pages` (the
   CPU-scaled kernel reserve); and the element types of the per-CPU arrays and slabs, today
   `PerCpuData`, `PerCpuScheduler`, `ThreadControlBlock` (through `MaybeUninit`), `TssWithIopb`,
-  `TagState`, `CpuRng`, `Acc`, `Sample`, `CpuDiag`, `SseHart`, `IdleWake`, `TlbShootdownRequest`,
-  `VectorRow`, `SlotEntry` (the riscv64 IMSIC identity rows, and each `VectorRow`'s entries),
-  `DeliveryGate`,
+  `TagState`, `CpuRng`, `Acc`, `Sample`, `CpuDiag`, `SseHart`, `HardlockupWatch`, `IdleWake`,
+  `TlbShootdownRequest`, `VectorRow`, `SlotEntry` (the riscv64 IMSIC identity rows, and each
+  `VectorRow`'s entries), `DeliveryGate`,
   `CoreSlot` (the per-CPU core key and index of the SMT topology), and `SyscallScratch` (the
   per-CPU syscall scratch buffer)
   (`git grep -n -E 'alloc_(zeroed|per_cpu)_slab::<|; MAX_CPUS\]' <head>` lists the arrays and
@@ -1898,7 +1901,8 @@ S='MAX_CPUS|AtomicCpuMask|MaskSource|mask_words|set_boot_cpu_count|alloc_zeroed_
 S="$S|init_storage|init_per_cpu_storage"
 S="$S|PerCpuSlab|alloc_per_cpu_slab"
 S="$S|kernel_reserve_pages|boot_cpu_count|PerCpuData|PerCpuScheduler|ThreadControlBlock"
-S="$S|TssWithIopb|TagState|CpuRng|Acc|Sample|CpuDiag|SseHart|TlbShootdownRequest|VectorRow"
+S="$S|TssWithIopb|TagState|CpuRng|Acc|Sample|CpuDiag|SseHart|HardlockupWatch"
+S="$S|TlbShootdownRequest|VectorRow"
 S="$S|CpuTopology"
 S="$S|SlotEntry|DeliveryGate|SyscallScratch|CoreSlot|IdleWake"
 S="$S|madt_cpu_ids|for_each_cpu|cpu_count|record_cpu_id|place_cpu_ids|place_hart_ids"

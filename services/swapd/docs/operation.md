@@ -18,7 +18,9 @@ supervises it, and its bounds. The swap labels are specified in
    the partition, so the partition holds its length in 64 KiB slots, a partial slot at its end
    unused. A partition of no slot makes it log so and exit cleanly.
 4. It takes three buffers from memmgr, each a contiguous grant of a slot's 16 pages, which it never
-   maps, and a Notification, touches its stack and heap, and allocates nothing after.
+   maps, registers each on the partition cap (`BLK_REGISTER_REGION`, access
+   `REGION_DEVICE_READS_WRITES`; a refused registration ends it with a fault), and takes a
+   Notification, touches its stack and heap, and allocates nothing after.
 5. It registers with memmgr (`SWAP_REGISTER`): the slot count, a SEND on its endpoint badged with
    the redirect badge, and a Notify derivation of its Notification. A registration ends the writes
    in flight of an earlier instance and keeps every chunk on disk, which this instance restores. It
@@ -35,7 +37,7 @@ The main thread receives each message on the endpoint. A fault memmgr redirected
 `FAULT_LABEL` with the redirect badge and the slot word at data word `FAULT_REDIRECT_WORD`; any
 other message is answered `FAULT_REPLY_FORWARD` with word `0` and its caps deleted, so a holder of
 svcmgr's published SEND on the endpoint reaches nothing. For a fault, swapd reads the bytes the word
-names (`BLK_READ_INTO_MEMORY` into its restore buffer, the slot's byte count in whole blocks) and
+names (`BLK_READ_REGION` into its restore buffer, the slot's byte count in whole blocks) and
 hands them to memmgr with the word (`SWAP_RESTORE`). It resumes the fault (`FAULT_REPLY_RESUME`) on
 `SUCCESS` or `RESTORE_STALE`, and forwards it (`FAULT_REPLY_FORWARD`) with memmgr's decline word on
 `RESTORE_DECLINED`. A read the device fails is made again, three reads in all (`READ_TRIES`); a slot
@@ -57,7 +59,7 @@ whose chunk a fault restored meanwhile is `RESTORE_STALE` and changes nothing.
 The write-out thread waits on the runtime's memory-pressure Notification and reads memmgr's level.
 While the level reads `CRITICAL`, it takes a chunk (`SWAP_TAKE`): memmgr seals the chunk's stream,
 or a raw chunk's pages, into the write buffer and names its slot. swapd writes the bytes to the slot
-(`BLK_WRITE_FROM_MEMORY`) and ends the write (`SWAP_DONE`, `0` when written), which returns the
+(`BLK_WRITE_REGION`) and ends the write (`SWAP_DONE`, `0` when written), which returns the
 chunk's store pages, or a raw chunk's runs, to the free pool; a write that failed ends with `1`, and
 memmgr compresses the chunk again on its store runs, or holds a raw chunk raw again on its runs.
 `NOTHING_TO_TAKE` is asked again at once, 64 times in a row at most (`TAKE_SWEEP`), since each walk
@@ -87,20 +89,11 @@ partition lost and logs it once: every fault on a chunk on disk is forwarded wit
 2, killing its process, and nothing more is written. It does not exit: a new instance would hold the
 same failed driver.
 
-A call to the block driver that fails has no reply, and the buffer it lent may be the driver's.
-The driver died, or a stop of the calling thread interrupted the call. swapd tells them apart with
-a probe, a `BLK_GET_GEOMETRY` that lends no buffer, made until it shows which:
-
-- the partition cap is gone: devmgr revoked the dead driver's endpoint, and with it the partition
-  cap vfsd keeps and derives each hand-out from, so no instance can take the partition again.
-  swapd marks the partition lost, as for `DEVICE_FAULT`. A driver that died holding the request
-  wakes the call before devmgr revokes its endpoint; the probe then waits on the endpoint, which
-  nothing receives on, until the revoke ends it;
-- the driver replies, or the probe fails otherwise with the cap live: the driver lives. swapd ends
-  with a fault, as it does when a reply brings no buffer back, and the next instance takes the
-  partition and its buffers again from vfsd and memmgr and registers again, keeping every chunk on
-  disk;
-- the probe is interrupted with the cap live: it is made again.
+When a transfer's call fails, swapd asks the kernel about the buffer's region cap and the partition
+cap (`SYS_CAP_INFO`). If either is revoked (devmgr revoked the dead driver's endpoint, and with it
+the partition cap vfsd keeps and derives each hand-out from, so no instance can take the partition
+again), swapd marks the partition lost, as for `DEVICE_FAULT`. An interrupted call (a stop of the
+calling thread) is made again. Any other error is logged and fails that transfer only.
 
 ---
 

@@ -902,13 +902,15 @@ pub struct ThreadControlBlock
     /// accessed under `sched_lock`.
     pub wake_pending: bool,
 
-    /// `timer::current_tick()` stamp of this thread's most recent park commit,
+    /// `timer::clock_now()` stamp of this thread's most recent park commit,
     /// written under [`sched_lock`](Self::sched_lock) by
-    /// `commit_blocked_under_local_lock`. Diagnostic-only: the owed-wake
-    /// detector ages `Blocked` threads against it (see
-    /// core/kernel/docs/scheduling-internals.md § Softlockup Watchdog); never gates
-    /// control flow. Owned by `sched_lock`, under which the watchdog reads it.
-    pub park_started_tick: u64,
+    /// `commit_blocked_under_local_lock`: the raw clock, which a reader
+    /// converts with `timer::tick_at`, so the park pays no division.
+    /// Diagnostic-only: the owed-wake detector ages `Blocked` threads against
+    /// it (see core/kernel/docs/scheduling-internals.md § Softlockup Watchdog);
+    /// never gates control flow. Owned by `sched_lock`, under which the
+    /// watchdog reads it.
+    pub park_started_clock: u64,
 
     /// Park-binding generation: advanced under [`sched_lock`](Self::sched_lock)
     /// by every commit that publishes a new `Blocked` binding: a park commit

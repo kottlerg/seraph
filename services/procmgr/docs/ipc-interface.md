@@ -1470,8 +1470,9 @@ classes it rebound, and the same restore once an attach's watch thread exits.
 
 The sender declares itself on the **core path**, the processes a core dump waits on: the crash
 service writes a core to `/crash` through vfsd, the filesystem driver of the root partition, the
-block driver beneath it, devmgr, which maps each transfer's buffer on its DMA endpoint, and the
-IOMMU driver devmgr installs those mappings through, and logs the dump's outcome through logd, which
+block driver beneath it, devmgr, whose `DMA_MAP` or `DMA_UNMAP` of a region another client
+registers or unregisters the block driver's service loop may be waiting on, and the IOMMU driver
+devmgr installs those mappings through, and logs the dump's outcome through logd, which
 every process's log output waits on too ([crashd Operation](../../crashd/docs/operation.md) § Core
 Dump). A dump stops every thread of its process but the faulting one, so a core of one of them would
 wait on the process it describes. procmgr marks the sender, and every `ATTACH_PROCESS` reply for it

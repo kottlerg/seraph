@@ -58,9 +58,11 @@ use crate::{Access, Backend, BackendError, RemapEntry};
 /// `docs/limits.md` classifies the bound.
 pub const MAX_DOMAINS: usize = 256;
 /// Ranges one domain holds at once. devmgr bounds a device's mappings below
-/// it (`devmgr_firmware::dma::MAX_MAPPINGS_PER_DEVICE`); the driver's own
-/// bound keeps a caller that does not from growing its record without end.
-pub const MAX_RANGES_PER_DOMAIN: usize = 64;
+/// it (`devmgr_firmware::dma::MAX_MAPPINGS_PER_DEVICE`, 1088, with its
+/// `MAX_RESERVED_RANGES_PER_DEVICE`, 4); the driver's own bound keeps a caller
+/// that does not from growing its record without end. The record grows as
+/// ranges are mapped. `docs/limits.md` classifies the bound.
+pub const MAX_RANGES_PER_DOMAIN: usize = 1152;
 /// Interrupt files one domain reaches at once (`MAP_MSI`), apart from its
 /// ranges: one per message-signalled vector at most, and a device has at
 /// most 64 (`driver_binding::decl::MAX_MSI_VECTORS`). `docs/limits.md`

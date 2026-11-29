@@ -305,7 +305,7 @@ by structure. See
 
 ## fs ↔ block IPC Contract
 
-The contract between fs drivers and the block driver has four
+The contract between fs drivers and the block driver has three
 elements:
 
 - **Two-tier endpoint.** Whole-disk `blk_labels::MOUNT_AUTHORITY`-badged (vfsd;
@@ -316,27 +316,24 @@ elements:
 - **Partition-scoped LBA.** Reads and writes carry an LBA relative
   to the caller badge's partition base. The block driver enforces
   the bound on every request.
-- **Caller-supplied Memory-cap DMA.** Each read or write transfers one
-  Memory cap of at least `count * block_size` bytes as the DMA target
-  (LBAs and counts are in the device's logical blocks); the
-  Memory cap is moved back to the caller in every reply (success or
-  error). The block driver never retains the data Memory cap. After a
-  request the device loses, the driver resets the device before it
-  replies and then fails every later read or write with `DeviceFault`;
-  if the device does not acknowledge the reset, the driver exits without
-  replying and the cap is destroyed with it.
-- **Registered DMA regions.** A partition holder may instead register a
-  Memory cap as a region (`BLK_REGISTER_REGION`), which the driver keeps,
-  mapped for the device, and transfer through the region cap it gets back
-  (`BLK_READ_REGION`, `BLK_WRITE_REGION`) with no cap on each request,
-  until the region is unregistered (`BLK_UNREGISTER_REGION`, the end of
+- **Registered DMA regions.** Every read and write moves through a
+  region: a partition or whole-disk holder registers a Memory cap as a
+  region (`BLK_REGISTER_REGION`), as fatfs, swapd, and vfsd's GPT
+  discovery do with their transfer buffers, and no Memory cap moves per
+  transfer (LBAs and counts are in the device's logical blocks). The
+  driver keeps the region, mapped for the device, and the holder
+  transfers through the region cap it gets back (`BLK_READ_REGION`,
+  `BLK_WRITE_REGION`) with no cap on each request, until the region is
+  unregistered (`BLK_UNREGISTER_REGION`, the end of
   the holder's lease, or `BLK_RETIRE_PARTITION`, which whoever revokes a
   partition cap sends on the cap it kept, ending that grant of the
-  partition for good).
+  partition for good). After a request the device loses, the driver
+  resets the device before it replies and then fails every later
+  transfer with `DeviceFault`; if the device does not acknowledge the
+  reset, the driver exits without replying.
 
-Authoritative wire shapes for `REGISTER_PARTITION`,
-`BLK_READ_INTO_MEMORY`, `BLK_WRITE_FROM_MEMORY`, `BLK_GET_GEOMETRY`, and
-the region labels 6 to 10 live in
+Authoritative wire shapes for `REGISTER_PARTITION`, `BLK_GET_GEOMETRY`,
+and the region labels 6 to 10 live in
 [`services/drivers/virtio/blk/README.md`](../services/drivers/virtio/blk/README.md).
 The fs-driver side — `FS_MOUNT`, `FS_UNMOUNT`, `FS_SESSION`, `FS_OPEN`, `FS_READ`, `FS_READ_MEMORY`,
 `FS_RELEASE_MEMORY`, `FS_RELEASE_ACK`, `FS_WRITE`, `FS_WRITE_MEMORY`,
@@ -388,7 +385,9 @@ The supported failure-handling primitives are:
   [`services/vfsd/docs/namespace-composition.md`](../services/vfsd/docs/namespace-composition.md#driver-death-and-device-loss)
   § Driver death and device loss.
 - **Block device revocation.** An fs driver learns that its block
-  device capability was revoked at its first block request afterwards:
+  device was taken from it (vfsd retired the partition, which revokes
+  the driver's region caps, beside revoking its block device capability;
+  or the block driver died) at its first block request afterwards:
   it answers that request as for any failed block access (`IO_ERROR`,
   or what the label's section names) and exits. Until a request
   reaches the device, an idle driver, or one serving requests from its

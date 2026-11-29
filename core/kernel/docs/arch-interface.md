@@ -765,6 +765,11 @@ pub unsafe fn init_ap(period_us: u64);
 pub fn current_tick() -> u64;
 pub fn ticks_per_second() -> u64;
 
+/// That clock read raw, and the tick `current_tick` returns at a raw value:
+/// a hot-path stamp reads the clock alone and a reader converts it.
+pub fn clock_now() -> u64;
+pub fn tick_at(clock: u64) -> u64;
+
 /// Microseconds elapsed since timer init, if available; busy-wait helper.
 pub fn elapsed_us() -> Option<u64>;
 pub fn delay_us(us: u64);
@@ -1090,8 +1095,9 @@ pub unsafe fn apply_grant(state: &ArchPmu, reader: bool);
 /// overflow interrupts the CPU whatever its interrupt-enable state and calls
 /// `hardlockup::on_overflow`; returns the overflow period in counted cycles, or why the CPU did
 /// not arm (`NotArmed`, which the boot log names). riscv64 takes the overflow through the SBI SSE
-/// local PMU overflow event (`sse`); x86-64 reports `unsupported`. Called once per CPU at its
-/// bring-up, by `perfmon::init_this_cpu`, after `init`.
+/// local PMU overflow event (`sse`), x86-64 as an NMI from the local APIC's performance-counter
+/// entry (`idt::nmi_handler`). Called once per CPU at its bring-up, by `perfmon::arm_this_cpu`,
+/// after `init`, once the CPU's timer runs, with interrupts disabled.
 pub unsafe fn arm_hardlockup(state: &ArchPmu) -> Result<u64, NotArmed>;
 
 impl ArchPmu
@@ -1175,9 +1181,9 @@ dispatcher republishes it), while the interrupt and exception trampolines build 
 hardware iret words and the stub's two pushes and publish it through `idt::publish_user_frame`. The
 x86-64 entries that publish nothing deschedule nothing the thread resumes from: `#DF` and `#MC`
 (IST1; they halt the faulting CPU from either ring, never a thread kill), the NMI
-(IST2; it returns when it takes a pending watchdog backtrace request and otherwise halts the
-faulting CPU from either ring, never a thread kill; see
-[scheduling-internals.md](scheduling-internals.md#ipi_nmi_backtrace_stub--ipi_nmi_backtrace_handler)),
+(IST2; it returns when it takes a pending watchdog backtrace request or the hardlockup detector's
+counter overflow, and otherwise halts the faulting CPU from either ring, never a thread kill; see
+[scheduling-internals.md](scheduling-internals.md#nmi_stub--nmi_handler)),
 and the spurious vector 255 (`iretq` only).
 
 **Aliasing model.** While the thread is descheduled inside an entry (blocked in a syscall,

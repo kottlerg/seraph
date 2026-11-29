@@ -30,8 +30,9 @@
 //! `UNMOUNT_FORCE` releases the opens and ends the driver (§ Label 19:
 //! `FS_UNMOUNT`). A driver whose service endpoint is revoked and deleted, as
 //! vfsd ends one it cannot use, exits at its next receive
-//! (`ipc::recv_guard::EXIT_RECV_WEDGE`). Every case that ends a driver ends
-//! its own.
+//! (`ipc::recv_guard::EXIT_RECV_WEDGE`). A device that refuses the driver's
+//! region registrations at its region bound fails the mount with `LIMIT`
+//! (§ Label 10: `FS_MOUNT`). Every case that ends a driver ends its own.
 
 mod pressure;
 mod ramdisk;
@@ -116,7 +117,26 @@ pub fn fs_block_faults_phase(_: &Caps)
     unmount_busy_while_open_live();
     unmount_forced_releases_opens();
     revoked_service_ends_driver();
+    region_limit_fails_mount();
     std::os::seraph::log!("fs_block_faults phase passed");
+}
+
+/// A device that refuses fatfs's region registrations at its region bound
+/// (`REGION_LIMIT`), as virtio-blk does once a partition holds
+/// `MAX_REGIONS_PER_PARTITION` regions, fails the mount with `LIMIT`, the
+/// bound named, not with `IO_ERROR`
+/// (services/fs/docs/fs-driver-protocol.md § Label 10: `FS_MOUNT`).
+fn region_limit_fails_mount()
+{
+    let disk = RamDisk::formatted();
+    lock(&disk).refuse_regions();
+    let (fs, mount) = OwnFatfs::start_mount(&disk);
+    assert_eq!(
+        mount,
+        fs_errors::LIMIT,
+        "fs_block_faults: FS_MOUNT on a device out of regions"
+    );
+    fs.stop();
 }
 
 /// A device that fails every request answers each of fatfs's block calls
@@ -975,10 +995,23 @@ impl OwnFatfs
 {
     fn start(disk: &SharedDisk) -> Self
     {
+        let (fs, mount) = Self::start_mount(disk);
+        assert_eq!(
+            mount,
+            fs_errors::SUCCESS,
+            "fs_block_faults: FS_MOUNT of the RAM volume"
+        );
+        fs
+    }
+
+    /// Spawn the driver on `disk` and send it `FS_MOUNT`: the driver, and
+    /// the mount's reply label.
+    fn start_mount(disk: &SharedDisk) -> (Self, u64)
+    {
         let ipc_buf = std::os::seraph::current_ipc_buf();
         let block_ep = new_endpoint();
-        // GRANT: every block request carries the Memory cap it fills or
-        // drains, as virtio-blk's partition caps allow.
+        // GRANT: registering a region lends the device a Memory cap, as
+        // virtio-blk's partition caps allow.
         let block_client =
             syscall::cap_derive_badge(block_ep, syscall::RIGHTS_EP_SEND_GRANT, BLOCK_CLIENT_BADGE)
                 .expect("fs_block_faults: block SEND derive failed");
@@ -1036,25 +1069,23 @@ impl OwnFatfs
         // SAFETY: as above.
         let reply = unsafe { ipc::ipc_call(send, &mount, ipc_buf) }
             .expect("fs_block_faults: FS_MOUNT ipc_call failed");
-        assert_eq!(
-            reply.label,
-            fs_errors::SUCCESS,
-            "fs_block_faults: FS_MOUNT of the RAM volume"
-        );
         let _ = syscall::cap_delete(send);
         let root_badge = namespace_protocol::pack(NodeId::ROOT, NamespaceRights::ALL);
         let root = syscall::cap_derive_badge(service, syscall::RIGHTS_EP_SEND, root_badge)
             .expect("fs_block_faults: root cap derive failed");
-        Self {
-            process,
-            service,
-            root,
-            deaths,
-            block_ep,
-            block_stop,
-            block_gone,
-            server: Some(server),
-        }
+        (
+            Self {
+                process,
+                service,
+                root,
+                deaths,
+                block_ep,
+                block_stop,
+                block_gone,
+                server: Some(server),
+            },
+            reply.label,
+        )
     }
 
     /// Send `FS_UNMOUNT` with the label flags `flags` and `version` in

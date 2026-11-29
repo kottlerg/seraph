@@ -294,7 +294,7 @@ fn locate_disk(block_class: u64, ordinal: u64, ipc_buf: *mut u64) -> Option<PciL
         }
         Err(e) =>
         {
-            std::os::seraph::log!(warn: "disk {ordinal}: QUERY_DEVICE_LOCATION failed: {e:?}");
+            std::os::seraph::log!(warn: "disk {ordinal}: QUERY_DEVICE_LOCATION failed, {e}");
             None
         }
     }
@@ -329,9 +329,9 @@ fn query_block_device(block_class: u64, ordinal: u64, ipc_buf: *mut u64) -> Bloc
         Err(ClassCallError::Refused(devmgr_errors::WITHDRAWN)) => BlockDeviceReply::Withdrawn,
         Err(ClassCallError::Refused(label)) => BlockDeviceReply::End(label),
         Err(ClassCallError::NoCap) => BlockDeviceReply::NoCap,
-        Err(ClassCallError::Call(_)) =>
+        Err(e @ ClassCallError::Call(_)) =>
         {
-            std::os::seraph::log!(warn: "disk {ordinal}: QUERY_DEVICE ipc_call failed");
+            std::os::seraph::log!(warn: "disk {ordinal}: QUERY_DEVICE failed, {e}");
             BlockDeviceReply::CallFailed
         }
     }

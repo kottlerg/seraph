@@ -761,7 +761,7 @@ fn event_loop(
     // One guard covers both spin shapes: a failing wait_set_wait, and a
     // level-triggered wait set that keeps reporting ready while the recv in
     // dispatch_ipc keeps failing. Only a successful recv counts as progress.
-    let mut guard = ipc::recv_guard::RecvGuard::new(recv_diag);
+    let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
     // The reply of the request the last turn served. No reply rides the wait
     // set's wait, so a turn's last reply goes alone at the top of the next
     // pass, before its work and its wait (`Reply::in_wait_set`).
@@ -892,23 +892,6 @@ fn retry_memory_waits(state: &mut SvcmgrState, ctx: &restart::RestartCtx, wake: 
     if unrecoverable
     {
         initiate_graceful_shutdown(state, ctx);
-    }
-}
-
-/// `RecvGuard` diagnostic hook: one line at the start of a failure streak,
-/// one more before the fatal exit.
-fn recv_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
-{
-    match stage
-    {
-        ipc::recv_guard::RecvFailureStage::First =>
-        {
-            std::os::seraph::log!(warn: "recv loop failing (err={err}); backing off");
-        }
-        ipc::recv_guard::RecvFailureStage::Fatal =>
-        {
-            std::os::seraph::log!(error: "recv loop wedged (err={err}); exiting");
-        }
     }
 }
 

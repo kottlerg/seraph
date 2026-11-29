@@ -82,7 +82,7 @@ impl WatchSet
             Ok(watch) => watch.note,
             Err(e) =>
             {
-                std::os::seraph::log!(error: "block class watch refused: {e:?}");
+                std::os::seraph::log!(error: "block class watch refused, {e}");
                 return None;
             }
         };
@@ -147,7 +147,7 @@ pub fn watch_loop(rt: &'static VfsdRuntime) -> !
         syscall::thread_exit();
     }
 
-    let mut guard = ipc::recv_guard::RecvGuard::new(crate::recv_diag);
+    let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
     loop
     {
         let badge = match syscall::wait_set_wait(rt.watch.set)

@@ -418,12 +418,18 @@ pub(super) fn discard_mapping(m: OutstandingMapping, aspace: u64) -> bool
 /// other unrecoverable receive loop.
 fn recv_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
 {
-    let msg = match stage
+    use crate::os::seraph::log::__emit_at;
+    match stage
     {
-        ipc::recv_guard::RecvFailureStage::First => "failing; backing off",
-        ipc::recv_guard::RecvFailureStage::Fatal => "wedged; exiting",
-    };
-    crate::os::seraph::log::__emit(core::format_args!("fs-release recv loop {msg} (err={err})"));
+        ipc::recv_guard::RecvFailureStage::First => __emit_at(
+            ipc::stream_labels::LEVEL_WARN,
+            core::format_args!("fs-release: receive failing, err={err:#x}"),
+        ),
+        ipc::recv_guard::RecvFailureStage::Fatal => __emit_at(
+            ipc::stream_labels::LEVEL_ERROR,
+            core::format_args!("fs-release: receive wedged, err={err:#x}"),
+        ),
+    }
 }
 
 fn handler_main(state: &ReleaseState, started: crate::os::seraph::thread::StartSignal)
@@ -431,14 +437,12 @@ fn handler_main(state: &ReleaseState, started: crate::os::seraph::thread::StartS
     let ipc_buf = crate::os::seraph::current_ipc_buf();
     if ipc_buf.is_null()
     {
-        // The thread trampoline failed to register an IPC buffer; we
-        // cannot service receive-and-reply traffic. Park instead of
-        // spinning.
-        started.send();
-        loop
-        {
-            let _ = syscall::thread_yield();
-        }
+        // The thread trampoline failed to register an IPC buffer, so the
+        // thread cannot receive. It ends without signalling, which fails
+        // `runtime_spawn`: `ensure_started` deletes the endpoint and
+        // publishes nothing, and the next open tries again.
+        drop(started);
+        return;
     }
 
     let mut guard = ipc::recv_guard::RecvGuard::new(recv_diag);

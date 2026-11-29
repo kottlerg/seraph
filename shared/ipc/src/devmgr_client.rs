@@ -85,6 +85,23 @@ pub enum ClassCallError
     NoCap,
 }
 
+/// The form a log line gives the error, after the words of its event
+/// (docs/coding-standards.md § Log Messages): `err=0x…` for a failed call,
+/// `label=0x…` for devmgr's refusal, `no cap` for a `SUCCESS` reply
+/// without one.
+impl core::fmt::Display for ClassCallError
+{
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+    {
+        match self
+        {
+            Self::Call(err) => write!(f, "err={err:#x}"),
+            Self::Refused(label) => write!(f, "label={label:#x}"),
+            Self::NoCap => f.write_str("no cap"),
+        }
+    }
+}
+
 /// Send [`devmgr_labels::QUERY_DEVICE`] on the class SEND `class_send` for
 /// instance ordinal `ordinal`, and return the `SEND_GRANT` cap on the
 /// driver's service endpoint. Logs nothing, so logd calls it too.
@@ -613,9 +630,24 @@ mod tests
 {
     extern crate std;
 
+    use std::format;
     use std::vec::Vec;
 
     use super::*;
+
+    #[test]
+    fn a_class_call_error_is_shown_in_the_log_form_of_its_value()
+    {
+        assert_eq!(
+            format!("{}", ClassCallError::Call(-5)),
+            "err=0xfffffffffffffffb"
+        );
+        assert_eq!(
+            format!("{}", ClassCallError::Refused(devmgr_errors::WITHDRAWN)),
+            format!("label={:#x}", devmgr_errors::WITHDRAWN)
+        );
+        assert_eq!(format!("{}", ClassCallError::NoCap), "no cap");
+    }
 
     #[test]
     fn a_class_call_reply_yields_its_cap_or_why_not()

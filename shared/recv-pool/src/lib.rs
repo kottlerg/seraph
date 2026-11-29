@@ -16,10 +16,15 @@
 //! is guarded as `docs/ipc-design.md` § Receive-Failure Policy says
 //! ([`RecvGuard`]), and sends the reply its handler leaves with the receive of
 //! the next request ([`ipc::serve`]). A worker whose thread has no registered
-//! IPC buffer page (the runtime's registration of the page failed) logs it and
-//! exits its thread without receiving; the process and the other workers go
-//! on, so the hook, whose [`RecvFailureStage::Fatal`] means the process exits,
-//! is not told.
+//! IPC buffer page (the runtime's registration of the page failed) exits its
+//! thread without receiving, and the process and the other workers go on. The
+//! thread cannot log, since a line is sent on that page, so
+//! [`RecvPool::spawn`] reports it to its caller; the hook, whose
+//! [`RecvFailureStage::Fatal`] means the process exits, is not told.
+//!
+//! [`log_recv_failure`] is the guard's default diagnostic hook for a std
+//! service, a pool's or any other blocking receive loop's: it logs the two
+//! lines of a failure streak in the words every service uses for them.
 //!
 //! The crate spawns `std` threads, so it compiles only for seraph.
 
@@ -31,6 +36,17 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use ipc::IpcMessage;
 use ipc::recv_guard::{RecvFailureStage, RecvGuard};
 use ipc::serve::{Reply, next_request};
+
+/// The default `RecvGuard` diagnostic hook: the first failure of a streak at
+/// warn, the fatal one, after which the guard ends the process, at error.
+pub fn log_recv_failure(stage: RecvFailureStage, err: i64)
+{
+    match stage
+    {
+        RecvFailureStage::First => std::os::seraph::log!(warn: "receive failing, err={err:#x}"),
+        RecvFailureStage::Fatal => std::os::seraph::log!(error: "receive wedged, err={err:#x}"),
+    }
+}
 
 /// The calling thread's registered IPC buffer page.
 ///
@@ -119,15 +135,26 @@ pub struct RecvPool<H>
     shared: Arc<Shared<H>>,
 }
 
-/// A failed [`RecvPool::spawn`]: the workers spawned before the failure keep
+/// A failed [`RecvPool::spawn`]: the workers that started serving keep
 /// running.
 #[derive(Debug)]
 pub struct SpawnError
 {
-    /// Workers this call spawned before the failure.
+    /// Workers this call started that serve.
     pub running: usize,
-    /// Why the next one could not be spawned.
+    /// Why a thread could not be spawned, or, when every thread was, why a
+    /// worker exited at its start (it had no IPC buffer page).
     pub error: std::io::Error,
+}
+
+/// What the workers of one [`RecvPool::spawn`] call count, each with the
+/// gate's lock held: those that started, and those of them that exited at
+/// once for want of an IPC buffer page.
+#[derive(Default)]
+struct Started
+{
+    started: AtomicUsize,
+    pageless: AtomicUsize,
 }
 
 impl<H> RecvPool<H>
@@ -156,15 +183,16 @@ where
     ///
     /// # Errors
     ///
-    /// [`SpawnError`] when a thread cannot be spawned, with the number of
-    /// workers this call spawned before it, which have also started.
+    /// [`SpawnError`] when a thread cannot be spawned, or a worker exited at
+    /// its start because its thread has no IPC buffer page, with the number of
+    /// workers this call started that serve.
     pub fn spawn(&self, name: &str, count: usize) -> Result<usize, SpawnError>
     {
         let mut failed = None;
         let mut running: usize = 0;
         // This call's own workers count themselves started here, so a spawn
         // on another thread of the same pool neither holds nor releases it.
-        let started = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(Started::default());
         for i in 0..count
         {
             let shared = Arc::clone(&self.shared);
@@ -186,7 +214,7 @@ where
         let mut gate = self.lock_gate();
         // A worker counts itself with `open` held and then signals, so the
         // check under the lock misses no start.
-        while started.load(Ordering::Relaxed) < running
+        while started.started.load(Ordering::Relaxed) < running
         {
             gate = self
                 .shared
@@ -195,10 +223,20 @@ where
                 .unwrap_or_else(PoisonError::into_inner);
         }
         drop(gate);
+        let pageless = started.pageless.load(Ordering::Relaxed);
+        // Every pageless worker is one of `running`, so this cannot saturate.
+        let serving = running.saturating_sub(pageless);
         match failed
         {
-            None => Ok(count),
-            Some(error) => Err(SpawnError { running, error }),
+            None if pageless == 0 => Ok(count),
+            None => Err(SpawnError {
+                running: serving,
+                error: std::io::Error::other("receive worker has no IPC buffer page"),
+            }),
+            Some(error) => Err(SpawnError {
+                running: serving,
+                error,
+            }),
         }
     }
 
@@ -225,19 +263,33 @@ where
     }
 }
 
-/// A worker: count itself in `started` (the count of the [`RecvPool::spawn`]
-/// call that spawned it, `None` for [`RecvPool::serve_on_current`]), wait for
-/// the gate, then receive and handle requests for the life of the process.
-fn serve<H>(shared: &Shared<H>, started: Option<&AtomicUsize>) -> !
+/// A worker: count itself in `started` (the counts of the [`RecvPool::spawn`]
+/// call that spawned it, `None` for [`RecvPool::serve_on_current`]), as
+/// pageless too when its thread has no IPC buffer page, and then exit; or wait
+/// for the gate, then receive and handle requests for the life of the process.
+/// The calling thread of `serve_on_current` with no page exits unreported:
+/// nothing waits on it to report to.
+fn serve<H>(shared: &Shared<H>, started: Option<&Started>) -> !
 where
     H: Fn(&IpcMessage, IpcBuf, &mut Reply),
 {
+    let page = IpcBuf::current();
     let mut gate = shared.open.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(started) = started
     {
-        started.fetch_add(1, Ordering::Relaxed);
+        if page.is_none()
+        {
+            started.pageless.fetch_add(1, Ordering::Relaxed);
+        }
+        started.started.fetch_add(1, Ordering::Relaxed);
     }
     shared.changed.notify_all();
+    let Some(buf) = page
+    else
+    {
+        drop(gate);
+        syscall::thread_exit();
+    };
     while !*gate
     {
         gate = shared
@@ -246,15 +298,6 @@ where
             .unwrap_or_else(PoisonError::into_inner);
     }
     drop(gate);
-
-    let Some(buf) = IpcBuf::current()
-    else
-    {
-        std::os::seraph::log!(
-            warn: "receive worker has no IPC buffer page; its thread exits, the other workers serve"
-        );
-        syscall::thread_exit();
-    };
 
     let mut guard = RecvGuard::new(shared.diag);
     let mut reply = Reply::pooled();

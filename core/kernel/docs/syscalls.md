@@ -1950,10 +1950,13 @@ page must be mapped by a 4 KiB user leaf that grants read, of normal memory (a w
 frame below the top of RAM. The kernel reads no device memory for the call, and a batch copies
 at most 16 pages of RAM with interrupts masked. The walk stops at the first page that fails these
 conditions, and the batch copies the pages before it. A pinned frame stays reserved until the
-batch's copy ends, whatever happens to the leaf that named it meanwhile. An unmap of the source by
-another thread of the caller does not wait for the copy, and the call then reads the frame that
-page named when the batch translated it. A revoke of the capability that mapped the frame waits
-for the pin as for any mapping, and no retype carves the frame under the copy.
+batch's copy ends, whatever happens to the leaf that named it meanwhile: the call reads the frame
+that page named when the batch translated it, whether or not another thread of the caller has
+unmapped the page since, and no retype carves the frame under the copy. The pin counts in the
+frame's mapping count, so a server that revokes a capability and then waits for its
+`CAP_INFO_MEMORY_MAPPINGS` to fall
+([docs/capability-model.md § Memory](../../../docs/capability-model.md#memory)) sees the pin
+until the batch's copy ends.
 
 **Order and overlap.** Pages are copied in ascending order, each read from its source page as
 that page stands when it is read. A source page that maps a page of the destination range (the

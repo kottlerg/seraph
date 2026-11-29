@@ -1985,8 +1985,9 @@ impl AddressSpace
     /// is released, whatever an unmap does to its leaf. It was mapped when it
     /// was pinned, so its count has not dropped to zero since, and a retype,
     /// which carves only frames whose count is zero (§ Frame Map Table), cannot
-    /// carve it until the pin drops. A revoke of the capability that mapped it
-    /// waits for its count (the revocation/map boundary).
+    /// carve it until the pin drops. The pin counts in the frame's mapping
+    /// count, which `SYS_CAP_INFO`'s `CAP_INFO_MEMORY_MAPPINGS` reports, so a
+    /// server that waits for that count to fall after a revoke sees the pin.
     ///
     /// # Errors
     /// `(taken, stop)`: the pages handed to `pin` before the walk stopped at

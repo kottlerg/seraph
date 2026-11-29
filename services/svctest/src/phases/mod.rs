@@ -75,6 +75,9 @@
 //! 18. The [`CONCURRENT`] group next to each other, after [`recv_guard`]'s
 //!     `recv_wedge` phase, which runs alone: its fixture reads memmgr's free
 //!     pool around its failed grants, which the group's spawns would move.
+//! 19. [`logdisk`] after [`logd_follow`], whose pool count holds the
+//!     subscription logdisk keeps: it kills logdisk, whose restart frees that
+//!     subscription and takes it again.
 //!
 //! ### Concurrent group
 //!
@@ -155,6 +158,7 @@ pub mod logd_flood;
 pub mod logd_follow;
 pub mod logd_restart;
 pub mod logd_sinks;
+pub mod logdisk;
 pub mod memmgr;
 pub mod memory_object_text;
 pub mod memory_objects;
@@ -338,6 +342,7 @@ fn ordered() -> Vec<Phase>
     out.extend_from_slice(logd_flood::phases());
     out.extend_from_slice(logd_sinks::phases());
     out.extend_from_slice(logd_follow::phases());
+    out.extend_from_slice(logdisk::phases());
     out.extend_from_slice(acpi::phases());
     out.extend_from_slice(vfsd::phases());
     out.extend_from_slice(unmount::phases());

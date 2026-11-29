@@ -96,8 +96,8 @@ programs/log/
 ├── Cargo.toml            # Crate log-cli, installed as /programs/log
 ├── README.md
 ├── src/
-│   ├── lib.rs            # Command line, sender selector, slot table, history walks,
-│   │                     # rendering, sink lines (host-tested)
+│   ├── lib.rs            # Command line, sender selector, history walks, rendering,
+│   │                     # sink lines (host-tested)
 │   └── main.rs           # Bootstrap caps, the IPC calls, the follow loop
 └── tester/
     ├── Cargo.toml        # Crate log-tester

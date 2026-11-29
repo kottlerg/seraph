@@ -33,11 +33,15 @@
 //!
 //! ## Pass criterion
 //!
-//! A round that woke off P was placed there by its wake: its wake-move count
-//! grew by 1 and its pull count by 0. At least half the rounds wake off P (a
-//! round whose send beat the park takes the bits without a wake, and stays on
-//! P). Without the rule every wake links the worker on P behind the harness,
-//! which runs it there when it blocks.
+//! A round that woke off P was moved off it by its wake: its wake-move count
+//! grew by 1. Its pull count does not judge it: an idle CPU's pull takes a
+//! thread queued on another CPU that has not run it within a tick, the idle CPU
+//! the wake linked it on included (core/kernel/docs/scheduler.md § Load
+//! Balancing), so a pull can follow the wake's move before the worker runs. At
+//! least half the rounds wake off P (a round whose send beat the park takes the
+//! bits without a wake, and stays on P). Without the rule every wake links the
+//! worker on P behind the harness, with no wake move, and it runs there when the
+//! harness blocks or off P only when a pull takes it.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -255,8 +259,8 @@ fn wake_round(round: u32, go: u64, done: u64) -> TestResult
     Err("async_wake_placement: the worker never reported its wake")
 }
 
-/// Fail a round that woke off `home` by anything but its wake, or a run of
-/// rounds of which fewer than half woke off `home`.
+/// Fail a round that woke off `home` with no wake move, or a run of rounds of
+/// which fewer than half woke off `home`.
 fn check(home: u32) -> TestResult
 {
     let mut placed = 0u32;
@@ -269,7 +273,7 @@ fn check(home: u32) -> TestResult
         }
         let moves = moves.load(Ordering::Acquire);
         let pulls = pulls.load(Ordering::Acquire);
-        if moves != 1 || pulls != 0
+        if moves != 1
         {
             crate::log_args(format_args!(
                 "ktest: async_wake_placement woke on CPU {cpu} with wake_moves={moves} pulls={pulls}"

@@ -125,17 +125,12 @@ pub fn sys_kernel_log_read(tf: UserFrame) -> Result<u64, RestartableError>
         {
             break;
         }
-        // The lock is dropped before the copy: a fault on the user buffer is
-        // taken with no lock held. The span was range-validated above.
-        // SAFETY: chunk is valid for n reads; [buf_ptr + done, + n) lies in
-        // the validated user span.
-        unsafe {
-            crate::uaccess::copy_to_user_restartable(
-                buf_ptr.wrapping_add(done as u64),
-                chunk.as_ptr(),
-                n,
-            )?;
-        }
+        // The log's lock is dropped before the copy, which takes the caller's
+        // `pt_lock`. n <= room, the chunk's length.
+        let records = chunk.get(..n).unwrap_or_default();
+        // SAFETY: syscall context; [buf_ptr + done, + n) lies in the user span
+        // validated above; no lock is held.
+        unsafe { crate::uaccess::copy_to_caller(buf_ptr.wrapping_add(done as u64), records)? };
         done = done.saturating_add(n);
         last = chunk_last;
         next = chunk_last.saturating_add(1);

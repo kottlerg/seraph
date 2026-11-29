@@ -118,9 +118,13 @@ impl Drop for BadgeReservation<'_>
 /// § Concurrency). Every holder of the lock makes only syscalls that do not
 /// block on another process, and an IPC call is made after the lock is
 /// released, with two departures: a growth of procmgr's heap calls memmgr,
-/// and a log line calls logd, bounded at `LOG_CALL_TIMEOUT_MS`. Neither
-/// memmgr nor logd calls procmgr, so neither call waits on the lock; the
-/// checks every worker makes before each request log after the release.
+/// and a log line calls logd, bounded at `LOG_CALL_TIMEOUT_MS`. memmgr does
+/// not call procmgr. logd does, from its main thread and its resync helper,
+/// but the receive workers that answer a log call call no other service
+/// (`services/logd/docs/ipc-interface.md` § Receive pool), and procmgr's
+/// log lines never wait on logd's hold window (`set_no_wait` in `main`),
+/// so neither call waits on the lock; the checks every worker makes before
+/// each request log after the release.
 ///
 /// A destroy waits on `ended`, with the lock released, for the teardown
 /// tails begun before it to end ([`Tables::await_teardowns`]); each tail

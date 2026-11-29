@@ -43,6 +43,7 @@ mod arch;
 mod caps;
 
 use core::sync::atomic::{AtomicU64, Ordering};
+use ipc::serve::{Reply, next_request};
 use ipc::{IpcMessage, pwrmgr_errors, pwrmgr_labels};
 use pwrmgr::guard::AllocGuard;
 use std::alloc::System;
@@ -130,11 +131,24 @@ fn main() -> !
         ipc_buf,
     );
 
+    // With the wait set, the set's wait is pwrmgr's one blocking point, and
+    // each reply is sent alone before it (`Reply::in_wait_set`); without it,
+    // pwrmgr is its endpoint's one receiver, and a reply rides the receive.
+    let mut reply = if wait_set == 0
+    {
+        Reply::new()
+    }
+    else
+    {
+        Reply::in_wait_set()
+    };
     let mut guard = ipc::recv_guard::RecvGuard::new(recv_diag);
     loop
     {
         if wait_set != 0
         {
+            // SAFETY: ipc_buf is the registered IPC buffer.
+            unsafe { reply.flush(bootstrap.service_ep, ipc_buf) };
             match syscall::wait_set_wait(wait_set)
             {
                 Ok(WAKE_CORE_DEATH) =>
@@ -156,7 +170,7 @@ fn main() -> !
                 }
             }
         }
-        let msg = match receive(bootstrap.service_ep, wait_set, ipc_buf)
+        let msg = match receive(bootstrap.service_ep, wait_set, &mut reply, ipc_buf)
         {
             Ok(Some(msg)) => msg,
             Ok(None) => continue,
@@ -167,21 +181,27 @@ fn main() -> !
             }
         };
         guard.on_success();
-        serve(&msg, actuator.as_ref(), ipc_buf);
+        serve(&msg, actuator.as_ref(), ipc_buf, &mut reply);
     }
 }
 
 /// Serve one request, `msg`: `SHUTDOWN` or `REBOOT` through `actuator` for a
-/// caller whose badge carries `SHUTDOWN_AUTHORITY`. Returns, replying, only
-/// when the request is refused or the platform keeps running.
-fn serve(msg: &IpcMessage, actuator: Option<&arch::current::Actuator>, ipc_buf: *mut u64)
+/// caller whose badge carries `SHUTDOWN_AUTHORITY`. Returns only when the
+/// request is refused or the platform keeps running, with its reply, the
+/// turn's last act, left in `reply`.
+fn serve(
+    msg: &IpcMessage,
+    actuator: Option<&arch::current::Actuator>,
+    ipc_buf: *mut u64,
+    reply: &mut Reply,
+)
 {
     let authorized = msg.badge & pwrmgr_labels::SHUTDOWN_AUTHORITY != 0;
     match msg.label
     {
         pwrmgr_labels::SHUTDOWN | pwrmgr_labels::REBOOT if !authorized =>
         {
-            reject(pwrmgr_errors::UNAUTHORIZED, ipc_buf);
+            reply.set_status(pwrmgr_errors::UNAUTHORIZED);
         }
         pwrmgr_labels::SHUTDOWN =>
         {
@@ -193,7 +213,7 @@ fn serve(msg: &IpcMessage, actuator: Option<&arch::current::Actuator>, ipc_buf: 
             }
             // Reached here → no actuator or shutdown failed. Reply so
             // the caller does not hang on its ipc_call.
-            reject(pwrmgr_errors::INVALID_REQUEST, ipc_buf);
+            reply.set_status(pwrmgr_errors::INVALID_REQUEST);
         }
         pwrmgr_labels::REBOOT =>
         {
@@ -203,23 +223,29 @@ fn serve(msg: &IpcMessage, actuator: Option<&arch::current::Actuator>, ipc_buf: 
                 drain_log(FLUSH_BOUND_MS);
                 arch::current::reboot(act, ipc_buf);
             }
-            reject(pwrmgr_errors::INVALID_REQUEST, ipc_buf);
+            reply.set_status(pwrmgr_errors::INVALID_REQUEST);
         }
-        _ => reject(pwrmgr_errors::UNKNOWN_OPCODE, ipc_buf),
+        _ => reply.set_status(pwrmgr_errors::UNKNOWN_OPCODE),
     }
 }
 
-/// Receive a request on `service_ep`. With a wait set pwrmgr has been woken
-/// for the endpoint, and a wake is readiness that can lapse before the
-/// receive (its caller stopped or destroyed in between): the receive does not
-/// block, and `Ok(None)` is nothing to take, so the wait, where a core death
-/// is seen, stays pwrmgr's one blocking point.
-fn receive(service_ep: u64, wait_set: u64, ipc_buf: *mut u64) -> Result<Option<IpcMessage>, i64>
+/// Receive a request on `service_ep`, sending `reply`'s reply with the
+/// receive when it holds one. With a wait set pwrmgr has been woken for the
+/// endpoint, after its reply was sent, and a wake is readiness that can lapse
+/// before the receive (its caller stopped or destroyed in between): the
+/// receive does not block, and `Ok(None)` is nothing to take, so the wait,
+/// where a core death is seen, stays pwrmgr's one blocking point.
+fn receive(
+    service_ep: u64,
+    wait_set: u64,
+    reply: &mut Reply,
+    ipc_buf: *mut u64,
+) -> Result<Option<IpcMessage>, i64>
 {
     if wait_set == 0
     {
         // SAFETY: ipc_buf is the registered IPC buffer.
-        return unsafe { ipc::ipc_recv(service_ep, ipc_buf) }.map(Some);
+        return unsafe { next_request(service_ep, reply, ipc_buf) }.map(Some);
     }
     // SAFETY: ipc_buf is the registered IPC buffer.
     match unsafe { ipc::ipc_try_recv(service_ep, ipc_buf) }
@@ -425,11 +451,4 @@ fn recv_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
             std::os::seraph::log!(error: "ipc_recv wedged (err={err}); exiting");
         }
     }
-}
-
-fn reject(code: u64, ipc_buf: *mut u64)
-{
-    let reply = IpcMessage::new(code);
-    // SAFETY: ipc_buf is the registered IPC buffer.
-    let _ = unsafe { ipc::ipc_reply(&reply, ipc_buf) };
 }

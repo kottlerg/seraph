@@ -31,6 +31,7 @@ pub mod cspace_nested_teardown;
 pub mod death_notification_late_bind;
 pub mod death_observer_outlives_queue_caps;
 pub mod destroyed_source_interrupts;
+pub mod device_buffer;
 pub mod direct_switch_order;
 pub mod endpoint_no_receiver;
 pub mod fair_share_progress;
@@ -59,6 +60,7 @@ pub mod irq_shared_line;
 pub mod mem_map_retyped_refused;
 pub mod memory_lifecycle;
 pub mod memory_zero_preempt;
+pub mod memory_zero_stop;
 pub mod mmio_revoke_unmaps;
 pub mod mmio_spill_withdrawn;
 pub mod multi_caller_ipc_fifo;
@@ -226,6 +228,7 @@ pub fn run_all(ctx: &TestContext)
         "integration::memory_zero_preempt",
         memory_zero_preempt::run(ctx)
     );
+    run_integration_test!("integration::memory_zero_stop", memory_zero_stop::run(ctx));
     run_integration_test!(
         "integration::rt_wake_placement",
         rt_wake_placement::run(ctx)
@@ -350,6 +353,7 @@ pub fn run_all(ctx: &TestContext)
         thread_list_pages::run(ctx)
     );
     run_integration_test!("integration::thread_ext_regs", thread_ext_regs::run(ctx));
+    run_integration_test!("integration::device_buffer", device_buffer::run(ctx));
     run_integration_test!(
         "integration::fault_exception_no_handler_kills",
         fault_exception_no_handler_kills::run(ctx)

@@ -402,6 +402,13 @@ const SPECS: &[Spec] = &[
         arch_only: None,
     },
     Spec {
+        name: "logdisk",
+        install_name: None,
+        profile: BuildProfile::StdUser,
+        dest: InstallDest::Services,
+        arch_only: None,
+    },
+    Spec {
         name: "entropyd",
         install_name: None,
         profile: BuildProfile::StdUser,

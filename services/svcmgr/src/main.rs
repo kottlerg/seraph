@@ -41,6 +41,7 @@ mod service;
 mod stop;
 
 use definitions::reconcile::{PendingRegistration, ServiceTable};
+use ipc::serve::Reply;
 use ipc::{IpcMessage, svcmgr_labels};
 use registry::{Resolver, Visibility};
 use service::bootstrap_caps;
@@ -767,8 +768,14 @@ fn event_loop(
     // level-triggered wait set that keeps reporting ready while the recv in
     // dispatch_ipc keeps failing. Only a successful recv counts as progress.
     let mut guard = ipc::recv_guard::RecvGuard::new(recv_diag);
+    // The reply of the request the last turn served. No reply rides the wait
+    // set's wait, so a turn's last reply goes alone at the top of the next
+    // pass, before its work and its wait (`Reply::in_wait_set`).
+    let mut reply = Reply::in_wait_set();
     loop
     {
+        // SAFETY: ipc_buf is the registered IPC buffer.
+        unsafe { reply.flush(caps.service_ep, ipc_buf) };
         // The retry timer of the restarts that wait for memory
         // (`MemoryWaits::poll_timer`): its deadline is kept across every
         // wake, so no stream of requests holds a timed retry off, and with no
@@ -808,7 +815,10 @@ fn event_loop(
 
         match badge
         {
-            WS_BADGE_SERVICE => dispatch_ipc(caps.service_ep, state, &restart_ctx, &mut guard),
+            WS_BADGE_SERVICE =>
+            {
+                dispatch_ipc(caps.service_ep, state, &restart_ctx, &mut guard, &mut reply);
+            }
             WS_BADGE_DEATHS => dispatch_deaths(state, &restart_ctx),
             WS_BADGE_PRESSURE =>
             {
@@ -914,11 +924,14 @@ fn recv_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
 /// list of stoppable services). `ctx` carries the procmgr /
 /// bootstrap / death-queue state the `HANDOVER_COMPLETE` →
 /// `reconcile_and_launch` path needs to spawn `.svc`-defined services.
+/// The reply is left in `reply`, empty here, for the loop to send, and
+/// sent at once where work follows it.
 fn dispatch_ipc(
     service_ep: u64,
     state: &mut SvcmgrState,
     ctx: &restart::RestartCtx,
     guard: &mut ipc::recv_guard::RecvGuard,
+    reply: &mut Reply,
 )
 {
     let ipc_buf = ctx.ipc_buf;
@@ -951,19 +964,16 @@ fn dispatch_ipc(
         {
             if !definitions::handover_permitted(msg.badge, state.handover_done)
             {
-                let reply = IpcMessage::new(ipc::svcmgr_errors::UNAUTHORIZED);
-                // SAFETY: ipc_buf is the registered IPC buffer.
-                let _ = unsafe { ipc::ipc_reply(&reply, ipc_buf) };
+                reply.set_status(ipc::svcmgr_errors::UNAUTHORIZED);
                 return;
             }
             state.handover_done = true;
-            // Reply BEFORE reconciliation: init's call returns and it
-            // proceeds to teardown / thread_exit; svcmgr then runs the
-            // (potentially slow) scan + launch path without holding
-            // init blocked on the IPC reply path.
-            let reply = IpcMessage::new(ipc::svcmgr_errors::SUCCESS);
+            // Reply before the reconciliation: init's call returns and it
+            // goes on to its teardown and exit, while svcmgr runs the
+            // (potentially slow) scan and launch path.
+            reply.set_status(ipc::svcmgr_errors::SUCCESS);
             // SAFETY: ipc_buf is the registered IPC buffer.
-            let _ = unsafe { ipc::ipc_reply(&reply, ipc_buf) };
+            unsafe { reply.flush(service_ep, ipc_buf) };
             std::os::seraph::log!("handover complete; scanning /config/svcmgr/services/");
             let reconciled = definitions::reconcile::reconcile_and_launch(
                 &mut state.pending,
@@ -1001,24 +1011,25 @@ fn dispatch_ipc(
         }
         svcmgr_labels::PUBLISH_ENDPOINT =>
         {
-            let result = handle_publish_endpoint(&msg, &mut state.registry);
-            let reply = IpcMessage::new(result);
-            // SAFETY: ipc_buf is the registered IPC buffer.
-            let _ = unsafe { ipc::ipc_reply(&reply, ipc_buf) };
+            reply.set_status(handle_publish_endpoint(&msg, &mut state.registry));
         }
         svcmgr_labels::QUERY_ENDPOINT =>
         {
-            handle_query_endpoint(&msg, &mut state.registry, ipc_buf);
+            handle_query_endpoint(&msg, &mut state.registry, reply);
         }
-        ipc::stop_labels::STOP_CANDIDATE => stop::handle_stop_candidate(&msg, state, ctx),
-        ipc::stop_labels::LIST_CANDIDATES => stop::handle_list_candidates(&msg, state, ctx),
-        svcmgr_labels::LIST_STOP_SOURCES => stop::handle_list_stop_sources(&msg, state, ctx),
-        _ =>
+        ipc::stop_labels::STOP_CANDIDATE =>
         {
-            let reply = IpcMessage::new(ipc::svcmgr_errors::UNKNOWN_OPCODE);
-            // SAFETY: ipc_buf is the registered IPC buffer.
-            let _ = unsafe { ipc::ipc_reply(&reply, ipc_buf) };
+            stop::handle_stop_candidate(&msg, state, ctx, reply);
         }
+        ipc::stop_labels::LIST_CANDIDATES =>
+        {
+            stop::handle_list_candidates(&msg, state, ctx, reply);
+        }
+        svcmgr_labels::LIST_STOP_SOURCES =>
+        {
+            stop::handle_list_stop_sources(&msg, state, reply);
+        }
+        _ => reply.set_status(ipc::svcmgr_errors::UNKNOWN_OPCODE),
     }
 }
 
@@ -1103,42 +1114,30 @@ pub(crate) fn registry_lookup_derived(
 }
 
 /// Handle `QUERY_ENDPOINT`: look up a name in the discovery registry and
-/// reply with a derived SEND cap if found.
-fn handle_query_endpoint(msg: &IpcMessage, registry: &mut registry::Registry, ipc_buf: *mut u64)
+/// reply with a derived SEND cap if found. A reply that does not deliver the
+/// cap deletes it from svcmgr's `CSpace` (`Reply::set_or_delete_caps`), so
+/// none accumulates over svcmgr's lifetime.
+fn handle_query_endpoint(msg: &IpcMessage, registry: &mut registry::Registry, reply: &mut Reply)
 {
     let name_len = ((msg.label >> 16) & 0xFFFF) as usize;
     let name_buf = read_name_from_msg(msg, name_len);
     let Some(name) = name_buf.as_ref().and_then(|buf| buf.get(..name_len))
     else
     {
-        let reply = IpcMessage::new(ipc::svcmgr_errors::INVALID_NAME);
-        // SAFETY: ipc_buf is the registered IPC buffer.
-        let _ = unsafe { ipc::ipc_reply(&reply, ipc_buf) };
+        reply.set_status(ipc::svcmgr_errors::INVALID_NAME);
         return;
     };
     match registry_lookup_derived(registry, name, Resolver::Query)
     {
         Ok(derived) =>
         {
-            let reply = IpcMessage::builder(ipc::svcmgr_errors::SUCCESS)
-                .cap(derived)
-                .build();
-            // SAFETY: ipc_buf is the registered IPC buffer.
-            let send_result = unsafe { ipc::ipc_reply(&reply, ipc_buf) };
-            if send_result.is_err()
-            {
-                // ipc_reply did not transfer the cap out of svcmgr's
-                // CSpace; delete the freshly-derived slot to avoid
-                // cumulative leakage over svcmgr's lifetime.
-                let _ = syscall::cap_delete(derived);
-            }
+            reply.set_or_delete_caps(
+                IpcMessage::builder(ipc::svcmgr_errors::SUCCESS)
+                    .cap(derived)
+                    .build(),
+            );
         }
-        Err(code) =>
-        {
-            let reply = IpcMessage::new(code);
-            // SAFETY: ipc_buf is the registered IPC buffer.
-            let _ = unsafe { ipc::ipc_reply(&reply, ipc_buf) };
-        }
+        Err(code) => reply.set_status(code),
     }
 }
 

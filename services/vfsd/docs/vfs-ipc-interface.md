@@ -120,11 +120,12 @@ driver is spawned, so no two drivers serve one partition. A mount that
 fails after the spawn (the `FS_MOUNT` probe, an install a concurrent
 `MOUNT` beat, an install past the tree's
 `MAX_MOUNTS` or one that cannot allocate its tree nodes, or a disk removed
-during the mount) revokes the partition cap vfsd registered and the new
+during the mount) retires the partition grant vfsd made: it revokes the caps
+derived from the partition cap and retires its badge with virtio-blk
+(`BLK_RETIRE_PARTITION`), which removes the partition from virtio-blk's
+table and ends the driver's block regions of it. It then revokes the new
 driver's service endpoint, which stops the driver, and deletes the
-driver's process handle and death queue; the partition bound virtio-blk
-registered for it stays in virtio-blk's table, which has no unregister
-request.
+driver's process handle and death queue.
 
 When the requested role is the rootfs (`MountRole::Root`, byte `0`),
 vfsd additionally reads the storage statement and auto-mounts the boot

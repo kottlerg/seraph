@@ -2637,8 +2637,8 @@ static SLEEP_LIST_LOCK: crate::sync::Spinlock = crate::sync::Spinlock::new();
 /// The sleep list: every pending sleep or timed IPC wait, as a min-heap of
 /// tick deadlines threaded through the waiting TCBs' `sleep_node`s. It holds
 /// one entry per thread and preallocates nothing, so no number of sleepers
-/// fills it. Protected by `SLEEP_LIST_LOCK`; the timer tick pops its expired
-/// minimum.
+/// fills it. Protected by `SLEEP_LIST_LOCK`; the BSP's timer tick pops at
+/// most [`SLEEP_WAKE_BATCH`] of its expired entries.
 #[cfg(not(test))]
 static mut SLEEP_LIST: deadline_heap::DeadlineHeap = deadline_heap::DeadlineHeap::new();
 

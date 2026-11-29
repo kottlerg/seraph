@@ -2608,8 +2608,9 @@ Relaxed counter increment per BSP tick and two early-exit loops over one sweep
 window of at most `CPU_SCAN_WINDOW` (128) CPUs (the idle sample, which stops at
 the first CPU with work, and, once the system has not been seen idle for the
 threshold, the dispatch-stamp scan, which stops at the first CPU with a recent
-dispatch); the registry scan and the AP-stamp sweep, one window of at most 128
-APs per scan, run only on the 0.5 s cadence; one plain stamp store per park commit;
+dispatch); the AP-stamp sweep, one window of at most 128 APs per scan, runs only
+on the 0.5 s cadence, and the registry scan, which that cadence starts, walks one
+batch per BSP tick until the pass ends; one plain stamp store per park commit;
 three Relaxed stores per syscall (the dispatcher's `syscall_nr` stamp on the
 running TCB at entry and exit, which
 feeds the lock-holder line, and its per-CPU `note_cpu_syscall` stamp at

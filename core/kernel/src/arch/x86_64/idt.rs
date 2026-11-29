@@ -1743,8 +1743,9 @@ const CS_RPL: u64 = 0b11;
 /// context (`sched::hardlockup::on_overflow`: kernel mode is a CPL 0 `CS`,
 /// interrupts masked a clear `RFLAGS.IF`), then re-arms the counter
 /// (`pmu::rearm_hardlockup`). With no source (a hardware NMI) it tail-calls
-/// `common_exception_handler`, which never returns, unless the NMI is the
-/// latched second one of an NMI that took both sources, which it drops.
+/// `common_exception_handler`, which never returns, unless an earlier NMI
+/// that served both sources owes it (`pmu::nmi_plan`'s credit), which it
+/// serves as nothing.
 ///
 /// NMI is not APIC-EOI'd, so no `acknowledge()` call.
 #[cfg(not(test))]
@@ -1767,7 +1768,7 @@ extern "C" fn nmi_handler(tf: *const TrapFrame, vector: u64, error_code: u64)
         backtrace,
         overflow,
         ..
-    } = (unsafe { super::pmu::nmi_sources(cpu, f.rip, requested) })
+    } = (unsafe { super::pmu::nmi_sources(cpu, requested) })
     else
     {
         // Hardware NMI — defer to the standard fatal path.

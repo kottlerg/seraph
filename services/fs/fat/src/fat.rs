@@ -23,13 +23,10 @@ pub fn next_cluster(
     state: &mut FatState,
     cluster: u32,
     cache: &PageCache,
-    block_dev: u64,
     ipc_buf: *mut u64,
 ) -> Option<u32>
 {
-    chain_next(state, cluster, cache, block_dev, ipc_buf)
-        .ok()
-        .flatten()
+    chain_next(state, cluster, cache, ipc_buf).ok().flatten()
 }
 
 /// Look up the next cluster in the FAT chain.
@@ -45,7 +42,6 @@ pub fn chain_next(
     state: &mut FatState,
     cluster: u32,
     cache: &PageCache,
-    block_dev: u64,
     ipc_buf: *mut u64,
 ) -> Result<Option<u32>, FatError>
 {
@@ -64,7 +60,7 @@ pub fn chain_next(
         FatType::Fat16 => (0xFFF8, 0xFFF7),
         FatType::Fat32 => (0x0FFF_FFF8, 0x0FFF_FFF7),
     };
-    let val = read_fat_entry(state, cluster, cache, block_dev, ipc_buf)?;
+    let val = read_fat_entry(state, cluster, cache, ipc_buf)?;
     if val >= end_of_chain
     {
         return Ok(None);
@@ -120,7 +116,6 @@ pub fn read_file_data(
     req: &FileRead,
     state: &mut FatState,
     cache: &PageCache,
-    block_dev: u64,
     ipc_buf: *mut u64,
     out: &mut [u8],
 ) -> Result<usize, FatError>
@@ -145,15 +140,14 @@ pub fn read_file_data(
     let mut cluster = req.start_cluster;
     for _ in 0..pos.cluster_index
     {
-        cluster =
-            chain_next(state, cluster, cache, block_dev, ipc_buf)?.ok_or(FatError::Corrupt)?;
+        cluster = chain_next(state, cluster, cache, ipc_buf)?.ok_or(FatError::Corrupt)?;
     }
 
     let sector = state
         .cluster_to_sector(cluster)
         .saturating_add(pos.sector_in_cluster);
     let mut sector_buf = [0u8; MAX_SECTOR_SIZE];
-    if !cache.read_sector(u64::from(sector), block_dev, &mut sector_buf, ipc_buf)
+    if !cache.read_sector(u64::from(sector), &mut sector_buf, ipc_buf)
     {
         return Err(FatError::Io);
     }

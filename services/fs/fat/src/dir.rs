@@ -54,7 +54,6 @@ fn next_dir_cluster(
     cluster: u32,
     steps: &mut u32,
     cache: &PageCache,
-    block_dev: u64,
     ipc_buf: *mut u64,
 ) -> Result<Option<u32>, FatError>
 {
@@ -69,7 +68,7 @@ fn next_dir_cluster(
         std::os::seraph::log!(warn: "directory chain through cluster {cluster} has a cycle");
         return Err(FatError::Corrupt);
     }
-    chain_next(state, cluster, cache, block_dev, ipc_buf)
+    chain_next(state, cluster, cache, ipc_buf)
 }
 
 /// The first cluster of a clustered directory walk over `dir_cluster`.
@@ -130,7 +129,6 @@ pub fn find_in_directory(
     name: &[u8],
     state: &mut FatState,
     cache: &PageCache,
-    block_dev: u64,
     ipc_buf: *mut u64,
 ) -> Result<Option<DirEntry>, FatError>
 {
@@ -139,7 +137,7 @@ pub fn find_in_directory(
 
     if dir_cluster == 0 && matches!(state.fat_type, FatType::Fat16)
     {
-        return find_in_fat16_root(name, state, cache, block_dev, ipc_buf);
+        return find_in_fat16_root(name, state, cache, ipc_buf);
     }
 
     let mut cluster = dir_start_cluster(state, dir_cluster)?;
@@ -148,7 +146,7 @@ pub fn find_in_directory(
     {
         for lba in state.cluster_sectors(cluster)
         {
-            if !cache.read_sector(u64::from(lba), block_dev, &mut *sector_buf, ipc_buf)
+            if !cache.read_sector(u64::from(lba), &mut *sector_buf, ipc_buf)
             {
                 return Err(FatError::Io);
             }
@@ -161,7 +159,7 @@ pub fn find_in_directory(
             }
         }
 
-        match next_dir_cluster(state, cluster, &mut steps, cache, block_dev, ipc_buf)?
+        match next_dir_cluster(state, cluster, &mut steps, cache, ipc_buf)?
         {
             Some(n) => cluster = n,
             None => return Ok(None),
@@ -175,7 +173,6 @@ fn find_in_fat16_root(
     name: &[u8],
     state: &mut FatState,
     cache: &PageCache,
-    block_dev: u64,
     ipc_buf: *mut u64,
 ) -> Result<Option<DirEntry>, FatError>
 {
@@ -184,7 +181,7 @@ fn find_in_fat16_root(
 
     for lba in state.root_sectors()
     {
-        if !cache.read_sector(u64::from(lba), block_dev, &mut *sector_buf, ipc_buf)
+        if !cache.read_sector(u64::from(lba), &mut *sector_buf, ipc_buf)
         {
             return Err(FatError::Io);
         }
@@ -217,7 +214,6 @@ pub fn find_in_directory_with_location(
     name: &[u8],
     state: &mut FatState,
     cache: &PageCache,
-    block_dev: u64,
     ipc_buf: *mut u64,
 ) -> Option<(DirEntry, DirEntryLocation)>
 {
@@ -228,7 +224,7 @@ pub fn find_in_directory_with_location(
     {
         for sector_lba in state.root_sectors()
         {
-            if !cache.read_sector(u64::from(sector_lba), block_dev, &mut *sector_buf, ipc_buf)
+            if !cache.read_sector(u64::from(sector_lba), &mut *sector_buf, ipc_buf)
             {
                 return None;
             }
@@ -258,7 +254,7 @@ pub fn find_in_directory_with_location(
     {
         for sector_lba in state.cluster_sectors(cluster)
         {
-            if !cache.read_sector(u64::from(sector_lba), block_dev, &mut *sector_buf, ipc_buf)
+            if !cache.read_sector(u64::from(sector_lba), &mut *sector_buf, ipc_buf)
             {
                 return None;
             }
@@ -279,7 +275,7 @@ pub fn find_in_directory_with_location(
                 {}
             }
         }
-        cluster = next_dir_cluster(state, cluster, &mut steps, cache, block_dev, ipc_buf)
+        cluster = next_dir_cluster(state, cluster, &mut steps, cache, ipc_buf)
             .ok()
             .flatten()?;
     }
@@ -394,7 +390,6 @@ pub fn read_dir_entry_at_index(
     index: u64,
     state: &mut FatState,
     cache: &PageCache,
-    block_dev: u64,
     ipc_buf: *mut u64,
 ) -> Option<DirEntry>
 {
@@ -406,7 +401,7 @@ pub fn read_dir_entry_at_index(
     {
         for lba in state.root_sectors()
         {
-            if !cache.read_sector(u64::from(lba), block_dev, &mut *sector_buf, ipc_buf)
+            if !cache.read_sector(u64::from(lba), &mut *sector_buf, ipc_buf)
             {
                 return None;
             }
@@ -427,7 +422,7 @@ pub fn read_dir_entry_at_index(
     {
         for lba in state.cluster_sectors(cluster)
         {
-            if !cache.read_sector(u64::from(lba), block_dev, &mut *sector_buf, ipc_buf)
+            if !cache.read_sector(u64::from(lba), &mut *sector_buf, ipc_buf)
             {
                 return None;
             }
@@ -440,7 +435,7 @@ pub fn read_dir_entry_at_index(
             }
         }
 
-        cluster = next_dir_cluster(state, cluster, &mut steps, cache, block_dev, ipc_buf)
+        cluster = next_dir_cluster(state, cluster, &mut steps, cache, ipc_buf)
             .ok()
             .flatten()?;
     }
@@ -545,7 +540,6 @@ pub fn insert_entry(
     start_cluster: u32,
     size: u32,
     cache: &PageCache,
-    block_dev: u64,
     ipc_buf: *mut u64,
 ) -> Result<DirEntryLocation, FatError>
 {
@@ -560,12 +554,12 @@ pub fn insert_entry(
     };
     // A read failure is an error, never "absent": inserting past an entry
     // that could not be read would create a duplicate name.
-    if find_in_directory(parent_dir_cluster, name, state, cache, block_dev, ipc_buf)?.is_some()
+    if find_in_directory(parent_dir_cluster, name, state, cache, ipc_buf)?.is_some()
     {
         return Err(FatError::Exists);
     }
 
-    let sfn = generate_sfn(state, parent_dir_cluster, name, cache, block_dev, ipc_buf)?;
+    let sfn = generate_sfn(state, parent_dir_cluster, name, cache, ipc_buf)?;
     let chksum = lfn_checksum(&sfn);
 
     let needs_lfn = !is_strict_83_match(&sfn, name);
@@ -580,14 +574,7 @@ pub fn insert_entry(
     };
     let total_slots = usize::from(lfn_slot_count).saturating_add(1);
 
-    let scan = find_free_slot_run(
-        state,
-        parent_dir_cluster,
-        total_slots,
-        cache,
-        block_dev,
-        ipc_buf,
-    )?;
+    let scan = find_free_slot_run(state, parent_dir_cluster, total_slots, cache, ipc_buf)?;
     // The run holds `total_slots` slots, so it is never empty: the LFN
     // slots, then the 8.3 slot.
     let Some((&entry_slot, lfn_slots)) = scan.run().split_last()
@@ -603,7 +590,7 @@ pub fn insert_entry(
     // changes nothing a reader sees until the entry's slots land.
     if let Some(after) = scan.end_marker()
     {
-        write_dir_slot(after, &[0u8; 32], cache, block_dev, ipc_buf)?;
+        write_dir_slot(after, &[0u8; 32], cache, ipc_buf)?;
     }
 
     // Emit LFN slots in reverse-seq order: the highest seq, flagged as the
@@ -613,7 +600,7 @@ pub fn insert_entry(
     {
         let raw =
             pack_lfn_slot(seq, seq == lfn_slot_count, chksum, units).ok_or(FatError::Corrupt)?;
-        write_dir_slot(slot, &raw, cache, block_dev, ipc_buf)?;
+        write_dir_slot(slot, &raw, cache, ipc_buf)?;
     }
 
     let attr = match kind
@@ -622,7 +609,7 @@ pub fn insert_entry(
         NewEntryKind::Dir => ATTR_DIRECTORY,
     };
     let raw_83 = pack_83_entry(&sfn, attr, start_cluster, size);
-    write_dir_slot(entry_slot, &raw_83, cache, block_dev, ipc_buf)?;
+    write_dir_slot(entry_slot, &raw_83, cache, ipc_buf)?;
 
     Ok(entry_slot)
 }
@@ -675,16 +662,14 @@ pub fn remove_entry(
     parent_dir_cluster: u32,
     name: &[u8],
     cache: &PageCache,
-    block_dev: u64,
     ipc_buf: *mut u64,
 ) -> Result<RemovedEntry, RemoveFailure>
 {
-    let (entry, scan) =
-        locate_entry_with_lfn_run(state, parent_dir_cluster, name, cache, block_dev, ipc_buf)
-            .map_err(|error| RemoveFailure {
-                error,
-                touched: Vec::new(),
-            })?;
+    let (entry, scan) = locate_entry_with_lfn_run(state, parent_dir_cluster, name, cache, ipc_buf)
+        .map_err(|error| RemoveFailure {
+            error,
+            touched: Vec::new(),
+        })?;
     let mut touched = Vec::with_capacity(scan.run().len());
     for slot in scan.run()
     {
@@ -696,7 +681,7 @@ pub fn remove_entry(
                 touched,
             });
         };
-        if !cache.read_sector(u64::from(slot.sector_lba), block_dev, &mut *buf, ipc_buf)
+        if !cache.read_sector(u64::from(slot.sector_lba), &mut *buf, ipc_buf)
         {
             return Err(RemoveFailure {
                 error: FatError::Io,
@@ -713,7 +698,7 @@ pub fn remove_entry(
             first_byte: raw[0],
         });
         raw[0] = 0xE5;
-        if !cache.write_sector(u64::from(slot.sector_lba), block_dev, &*buf, ipc_buf)
+        if !cache.write_sector(u64::from(slot.sector_lba), &*buf, ipc_buf)
         {
             return Err(RemoveFailure {
                 error: FatError::Io,
@@ -733,7 +718,6 @@ pub fn remove_entry(
 pub fn restore_slot_first_bytes(
     slots: &[SlotFirstByte],
     cache: &PageCache,
-    block_dev: u64,
     ipc_buf: *mut u64,
 ) -> Result<(), FatError>
 {
@@ -746,12 +730,7 @@ pub fn restore_slot_first_bytes(
             result = Err(FatError::Io);
             continue;
         };
-        if !cache.read_sector(
-            u64::from(slot.loc.sector_lba),
-            block_dev,
-            &mut *buf,
-            ipc_buf,
-        )
+        if !cache.read_sector(u64::from(slot.loc.sector_lba), &mut *buf, ipc_buf)
         {
             result = Err(FatError::Io);
             continue;
@@ -763,7 +742,7 @@ pub fn restore_slot_first_bytes(
             continue;
         };
         raw[0] = slot.first_byte;
-        if !cache.write_sector(u64::from(slot.loc.sector_lba), block_dev, &*buf, ipc_buf)
+        if !cache.write_sector(u64::from(slot.loc.sector_lba), &*buf, ipc_buf)
         {
             result = Err(FatError::Io);
         }
@@ -792,7 +771,6 @@ pub enum DeviceSlotState
 pub fn device_slot_state(
     loc: DirEntryLocation,
     cache: &PageCache,
-    block_dev: u64,
     ipc_buf: *mut u64,
 ) -> DeviceSlotState
 {
@@ -801,7 +779,7 @@ pub fn device_slot_state(
     {
         return DeviceSlotState::Unreadable;
     };
-    if !cache.reload_sector(u64::from(loc.sector_lba), block_dev, &mut *buf, ipc_buf)
+    if !cache.reload_sector(u64::from(loc.sector_lba), &mut *buf, ipc_buf)
     {
         return DeviceSlotState::Unreadable;
     }
@@ -820,12 +798,11 @@ pub fn update_entry_metadata(
     new_first_cluster: u32,
     new_size: u32,
     cache: &PageCache,
-    block_dev: u64,
     ipc_buf: *mut u64,
 ) -> Result<(), FatError>
 {
     let mut buf = sector_buffer()?;
-    if !cache.read_sector(u64::from(loc.sector_lba), block_dev, &mut *buf, ipc_buf)
+    if !cache.read_sector(u64::from(loc.sector_lba), &mut *buf, ipc_buf)
     {
         return Err(FatError::Io);
     }
@@ -836,7 +813,7 @@ pub fn update_entry_metadata(
     raw[20..22].copy_from_slice(&cluster[2..4]);
     raw[26..28].copy_from_slice(&cluster[0..2]);
     raw[28..32].copy_from_slice(&new_size.to_le_bytes());
-    if !cache.write_sector(u64::from(loc.sector_lba), block_dev, &*buf, ipc_buf)
+    if !cache.write_sector(u64::from(loc.sector_lba), &*buf, ipc_buf)
     {
         return Err(FatError::Io);
     }
@@ -859,7 +836,6 @@ pub fn directory_is_empty(
     state: &mut FatState,
     dir_cluster: u32,
     cache: &PageCache,
-    block_dev: u64,
     ipc_buf: *mut u64,
 ) -> Result<bool, FatError>
 {
@@ -871,7 +847,7 @@ pub fn directory_is_empty(
     {
         for lba in state.cluster_sectors(cluster)
         {
-            if !cache.read_sector(u64::from(lba), block_dev, &mut *buf, ipc_buf)
+            if !cache.read_sector(u64::from(lba), &mut *buf, ipc_buf)
             {
                 return Err(FatError::Io);
             }
@@ -891,7 +867,7 @@ pub fn directory_is_empty(
                 }
             }
         }
-        match next_dir_cluster(state, cluster, &mut steps, cache, block_dev, ipc_buf)?
+        match next_dir_cluster(state, cluster, &mut steps, cache, ipc_buf)?
         {
             Some(n) => cluster = n,
             None => return Ok(true),
@@ -908,7 +884,6 @@ pub fn write_dot_entries(
     new_dir_cluster: u32,
     parent_cluster: u32,
     cache: &PageCache,
-    block_dev: u64,
     ipc_buf: *mut u64,
 ) -> Result<(), FatError>
 {
@@ -931,7 +906,7 @@ pub fn write_dot_entries(
     *slot_mut(&mut buf, 32)? = dotdot;
     // A cluster holds at least one sector.
     let first = sectors.next().ok_or(FatError::Corrupt)?;
-    if !cache.write_sector(u64::from(first), block_dev, &*buf, ipc_buf)
+    if !cache.write_sector(u64::from(first), &*buf, ipc_buf)
     {
         return Err(FatError::Io);
     }
@@ -941,7 +916,7 @@ pub fn write_dot_entries(
     let zeros = sector_buffer()?;
     for lba in sectors
     {
-        if !cache.write_sector(u64::from(lba), block_dev, &*zeros, ipc_buf)
+        if !cache.write_sector(u64::from(lba), &*zeros, ipc_buf)
         {
             return Err(FatError::Io);
         }
@@ -980,7 +955,6 @@ fn find_free_slot_run(
     parent_dir_cluster: u32,
     count: usize,
     cache: &PageCache,
-    block_dev: u64,
     ipc_buf: *mut u64,
 ) -> Result<FreeRunScan<DirEntryLocation>, FatError>
 {
@@ -992,14 +966,7 @@ fn find_free_slot_run(
     {
         for lba in state.root_sectors()
         {
-            if scan_sector_free_run(
-                lba,
-                cache,
-                block_dev,
-                ipc_buf,
-                state.sector_mut(&mut buf),
-                &mut scan,
-            )?
+            if scan_sector_free_run(lba, cache, ipc_buf, state.sector_mut(&mut buf), &mut scan)?
             {
                 return Ok(scan);
             }
@@ -1020,22 +987,14 @@ fn find_free_slot_run(
     {
         for lba in state.cluster_sectors(cluster)
         {
-            if scan_sector_free_run(
-                lba,
-                cache,
-                block_dev,
-                ipc_buf,
-                state.sector_mut(&mut buf),
-                &mut scan,
-            )?
+            if scan_sector_free_run(lba, cache, ipc_buf, state.sector_mut(&mut buf), &mut scan)?
             {
                 return Ok(scan);
             }
         }
         // Extend only at the end-of-chain marker; a failed FAT read or a
         // corrupt link is an error, not a place to cut the chain.
-        cluster = if let Some(n) =
-            next_dir_cluster(state, cluster, &mut steps, cache, block_dev, ipc_buf)?
+        cluster = if let Some(n) = next_dir_cluster(state, cluster, &mut steps, cache, ipc_buf)?
         {
             n
         }
@@ -1059,9 +1018,9 @@ fn find_free_slot_run(
             {
                 return Err(FatError::NoSpace);
             }
-            let new_cluster = find_free_cluster(state, cache, block_dev, ipc_buf)?;
-            zero_cluster(state, new_cluster, cache, block_dev, ipc_buf)?;
-            claim_cluster(state, new_cluster, Some(cluster), cache, block_dev, ipc_buf)?;
+            let new_cluster = find_free_cluster(state, cache, ipc_buf)?;
+            zero_cluster(state, new_cluster, cache, ipc_buf)?;
+            claim_cluster(state, new_cluster, Some(cluster), cache, ipc_buf)?;
             new_cluster
         };
     }
@@ -1074,14 +1033,13 @@ fn find_free_slot_run(
 fn scan_sector_free_run(
     sector_lba: u32,
     cache: &PageCache,
-    block_dev: u64,
     ipc_buf: *mut u64,
     buf: &mut [u8],
     scan: &mut FreeRunScan<DirEntryLocation>,
 ) -> Result<bool, FatError>
 {
     let read = !scan.past_end();
-    if read && !cache.read_sector(u64::from(sector_lba), block_dev, buf, ipc_buf)
+    if read && !cache.read_sector(u64::from(sector_lba), buf, ipc_buf)
     {
         return Err(FatError::Io);
     }
@@ -1104,14 +1062,13 @@ fn zero_cluster(
     state: &mut FatState,
     cluster: u32,
     cache: &PageCache,
-    block_dev: u64,
     ipc_buf: *mut u64,
 ) -> Result<(), FatError>
 {
     let zeros = sector_buffer()?;
     for lba in state.cluster_sectors(cluster)
     {
-        if !cache.write_sector(u64::from(lba), block_dev, &*zeros, ipc_buf)
+        if !cache.write_sector(u64::from(lba), &*zeros, ipc_buf)
         {
             return Err(FatError::Io);
         }
@@ -1123,17 +1080,16 @@ fn write_dir_slot(
     loc: DirEntryLocation,
     raw: &[u8; 32],
     cache: &PageCache,
-    block_dev: u64,
     ipc_buf: *mut u64,
 ) -> Result<(), FatError>
 {
     let mut buf = sector_buffer()?;
-    if !cache.read_sector(u64::from(loc.sector_lba), block_dev, &mut *buf, ipc_buf)
+    if !cache.read_sector(u64::from(loc.sector_lba), &mut *buf, ipc_buf)
     {
         return Err(FatError::Io);
     }
     *slot_mut(&mut buf, loc.offset_in_sector)? = *raw;
-    if !cache.write_sector(u64::from(loc.sector_lba), block_dev, &*buf, ipc_buf)
+    if !cache.write_sector(u64::from(loc.sector_lba), &*buf, ipc_buf)
     {
         return Err(FatError::Io);
     }
@@ -1190,7 +1146,6 @@ fn generate_sfn(
     parent_dir_cluster: u32,
     name: &[u8],
     cache: &PageCache,
-    block_dev: u64,
     ipc_buf: *mut u64,
 ) -> Result<[u8; 11], FatError>
 {
@@ -1200,16 +1155,9 @@ fn generate_sfn(
     }
     let basis = basis_name(name);
     let mut tails = TailSet::try_new().ok_or(FatError::Io)?;
-    for_each_short_name(
-        state,
-        parent_dir_cluster,
-        cache,
-        block_dev,
-        ipc_buf,
-        |sfn| {
-            tails.note(sfn, &basis);
-        },
-    )?;
+    for_each_short_name(state, parent_dir_cluster, cache, ipc_buf, |sfn| {
+        tails.note(sfn, &basis);
+    })?;
     tails
         .lowest_free()
         .and_then(|tail| compose_tailed_name(&basis, tail))
@@ -1316,7 +1264,6 @@ fn for_each_short_name(
     state: &mut FatState,
     parent_dir_cluster: u32,
     cache: &PageCache,
-    block_dev: u64,
     ipc_buf: *mut u64,
     mut visit: impl FnMut(&[u8; 11]),
 ) -> Result<(), FatError>
@@ -1328,7 +1275,7 @@ fn for_each_short_name(
         for lba in state.root_sectors()
         {
             let sector = state.sector_mut(&mut buf);
-            if !visit_sector_short_names(lba, cache, block_dev, ipc_buf, sector, &mut visit)?
+            if !visit_sector_short_names(lba, cache, ipc_buf, sector, &mut visit)?
             {
                 return Ok(());
             }
@@ -1343,12 +1290,12 @@ fn for_each_short_name(
         for lba in state.cluster_sectors(cluster)
         {
             let sector = state.sector_mut(&mut buf);
-            if !visit_sector_short_names(lba, cache, block_dev, ipc_buf, sector, &mut visit)?
+            if !visit_sector_short_names(lba, cache, ipc_buf, sector, &mut visit)?
             {
                 return Ok(());
             }
         }
-        match next_dir_cluster(state, cluster, &mut steps, cache, block_dev, ipc_buf)?
+        match next_dir_cluster(state, cluster, &mut steps, cache, ipc_buf)?
         {
             Some(n) => cluster = n,
             None => return Ok(()),
@@ -1365,13 +1312,12 @@ fn for_each_short_name(
 fn visit_sector_short_names(
     sector_lba: u32,
     cache: &PageCache,
-    block_dev: u64,
     ipc_buf: *mut u64,
     buf: &mut [u8],
     visit: &mut impl FnMut(&[u8; 11]),
 ) -> Result<bool, FatError>
 {
-    if !cache.read_sector(u64::from(sector_lba), block_dev, buf, ipc_buf)
+    if !cache.read_sector(u64::from(sector_lba), buf, ipc_buf)
     {
         return Err(FatError::Io);
     }
@@ -1401,7 +1347,6 @@ fn locate_entry_with_lfn_run(
     parent_dir_cluster: u32,
     name: &[u8],
     cache: &PageCache,
-    block_dev: u64,
     ipc_buf: *mut u64,
 ) -> Result<(RemovedEntry, RemoveRunScan<DirEntryLocation>), FatError>
 {
@@ -1416,7 +1361,6 @@ fn locate_entry_with_lfn_run(
                 lba,
                 name,
                 cache,
-                block_dev,
                 ipc_buf,
                 state.sector_mut(&mut buf),
                 &mut scan,
@@ -1442,7 +1386,6 @@ fn locate_entry_with_lfn_run(
                 lba,
                 name,
                 cache,
-                block_dev,
                 ipc_buf,
                 state.sector_mut(&mut buf),
                 &mut scan,
@@ -1455,7 +1398,7 @@ fn locate_entry_with_lfn_run(
                 return Ok((entry, scan));
             }
         }
-        match next_dir_cluster(state, cluster, &mut steps, cache, block_dev, ipc_buf)?
+        match next_dir_cluster(state, cluster, &mut steps, cache, ipc_buf)?
         {
             Some(n) => cluster = n,
             None => return Err(FatError::Corrupt),
@@ -1473,13 +1416,12 @@ fn scan_sector_for_remove(
     sector_lba: u32,
     name: &[u8],
     cache: &PageCache,
-    block_dev: u64,
     ipc_buf: *mut u64,
     buf: &mut [u8],
     scan: &mut RemoveRunScan<DirEntryLocation>,
 ) -> Result<Option<RemovedEntry>, FatError>
 {
-    if !cache.read_sector(u64::from(sector_lba), block_dev, buf, ipc_buf)
+    if !cache.read_sector(u64::from(sector_lba), buf, ipc_buf)
     {
         return Err(FatError::Io);
     }
@@ -1522,7 +1464,6 @@ pub fn free_entry_data(
     state: &mut FatState,
     entry: &RemovedEntry,
     cache: &PageCache,
-    block_dev: u64,
     ipc_buf: *mut u64,
 ) -> Result<(), FatError>
 {
@@ -1530,5 +1471,5 @@ pub fn free_entry_data(
     {
         return Ok(());
     }
-    free_cluster_chain(state, entry.start_cluster, cache, block_dev, ipc_buf).map(|_| ())
+    free_cluster_chain(state, entry.start_cluster, cache, ipc_buf).map(|_| ())
 }

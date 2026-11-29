@@ -56,8 +56,8 @@ use worker_pool::WorkerPool;
 /// it and procmgr's `READ_VERIFIED`, whose read goes to the root fs
 /// driver) nor the discovery of new
 /// disks a `MOUNT` and each `GET_SWAP_PARTITION` run before their role
-/// lookup: devmgr's `QUERY_DEVICE`, the GPT reads of each new disk, a
-/// scratch page from memmgr when a failed read lost the one held, and the
+/// lookup: devmgr's `QUERY_DEVICE`, the GPT reads of each new disk and the
+/// registration and unregistration of the scratch page around them, and the
 /// forced unmount of a mount on a new disk found withdrawn, which blocks as
 /// an `UNMOUNT` does. A `GET_SWAP_PARTITION` handler also waits for the
 /// discovery lock, held across one discovery, and for the swap lock, which
@@ -345,12 +345,11 @@ fn main() -> !
         idle_loop();
     };
 
-    // Allocate a single scratch memory cap for GPT block reads. The
-    // BLK_READ_INTO_MEMORY contract requires the caller to supply the DMA
-    // target memory cap; vfsd reuses one scratch page across every disk's
-    // GPT reads, replacing it before the next disk when a failed read left
-    // the slot empty (`partition::Discovery::discover`). vfsd never frees a
-    // scratch page or its VA reservation.
+    // Allocate a single scratch page for GPT block reads. vfsd reuses it
+    // across every disk's GPT reads, registering it as a region with each
+    // disk's block driver for that disk's reads alone
+    // (`partition::Discovery::discover`), and never frees it or its VA
+    // reservation.
     let Some(mut discovery) =
         partition::Discovery::new(caps.block_class, caps.memmgr_ep, caps.self_aspace, ipc_buf)
     else

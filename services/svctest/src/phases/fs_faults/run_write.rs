@@ -6,7 +6,7 @@
 //! fatfs writes a run of contiguous sectors in one block request
 //! (`PageCache::write_run`, services/fs/fat/docs/storage-layout.md): a 4 KiB
 //! `FS_WRITE_MEMORY` over a file region on consecutive clusters is one
-//! `BLK_WRITE_FROM_MEMORY` of its 8 sectors, read from the RAM device's log of
+//! `BLK_WRITE_REGION` of its 8 sectors, read from the RAM device's log of
 //! writes, and a run write the device drops fails the write and leaves every
 //! cached sector of the run as it was.
 

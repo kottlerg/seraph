@@ -1278,15 +1278,17 @@ QEMU (the lines are 10.2's, CI's) counts the riscv64 cycle event in host time-st
 (`target/riscv/csr.c:1239-1267`, `riscv_pmu_ctr_get_fixed_counters_val`, which reads
 `cpu_get_host_ticks()`) but schedules its overflow as if the counter ran at the 10 MHz timebase
 (`target/riscv/pmu.c:366-377`, `pmu_icount_ticks_to_ns`, called from `riscv_pmu_setup_timer` at
-532-563). A period the kernel measured at a few GHz of host ticks then overflows some 600 s after it
-is armed, not 2 s. Under icount both count instructions and agree; on hardware the counter and its
-overflow are one. On a plain TCG boot, the halt boots' and every other cell's, the detector arms and
-fires no earlier than on hardware: a fire needs the interrupted context in kernel mode with
-interrupts masked and the CPU's own heartbeat older than twice `heartbeat_stall_ticks`, read when
-the check runs, and the overflow's timing decides only when that is. The halt boots' wedged hart,
-halted in `wfi`, does take its checks within a period in CI, so its detector reports it there
-too, after the heartbeat check's report, which the case requires: the second grace puts the
-observer's report first (detector 4 of [scheduling-internals.md § Softlockup
+532-563). By that reading, a period the kernel measured at a few GHz of host ticks overflows some
+600 s after it is armed, not 2 s, on the spinning harts these boots check. Under icount both count
+instructions and agree; on hardware the counter and its overflow are one. A hart halted in `wfi`
+does not follow that reading: the halt boots' wedged hart takes its checks within about a period in
+CI. On a plain TCG boot, the halt boots' and every other cell's, the detector arms and fires no
+earlier than on hardware: a fire needs the interrupted context in kernel mode with interrupts
+masked and the CPU's own heartbeat older than twice `heartbeat_stall_ticks`, read when the check
+runs, and the overflow's timing decides only when that is. So the halt boots' wedged hart is
+reported by its detector too, after the heartbeat check's report, which the case requires: the
+second grace, not the overflow's timing, puts the observer's report first (detector 4 of
+[scheduling-internals.md § Softlockup
 Watchdog](../core/kernel/docs/scheduling-internals.md#softlockup-watchdog)). A CPU that is not
 wedged, unmasked or with a fresh heartbeat, is not reported whenever the check runs. The boot log
 names whether the detector armed.

@@ -2383,17 +2383,22 @@ refused. The riscv64 period is measured once, on the first hart that arms, from 
 ([platform-requirements.md](../../../docs/platform-requirements.md)), and a CPU that cannot arm
 leaves the all-CPU wedge to the next row of **Does NOT catch** below.
 
-Under QEMU's TCG without icount the riscv64 detector arms and fires late, never early. QEMU (the
-lines are 10.2's, the CI image's) counts the cycle event in host time-stamp-counter ticks
-(`target/riscv/csr.c:1239-1267`, `riscv_pmu_ctr_get_fixed_counters_val` reads
-`cpu_get_host_ticks()`) but schedules the overflow as if the counter ran at the 10 MHz timebase
-(`target/riscv/pmu.c:366-377`, `pmu_icount_ticks_to_ns`, which `riscv_pmu_setup_timer` at 532-563
-uses), so a period measured at a few GHz overflows some 600 s after it is armed rather than 2 s.
-Under icount (`cargo xtask run --icount`) the two agree, since both count instructions, and on
-hardware the counter and its overflow are one: the mismatch is the emulator's. It moves only the
-time of the check, never its verdict, which reads the interrupted mode, the interrupt mask and the
-CPU's own heartbeat at the moment the check runs: a late check sees a wedge that is still there
-late, and a CPU that recovered, or never stalled, unmasked or with a fresh heartbeat, as it is. QEMU
+Under QEMU's TCG without icount the riscv64 detector's checks do not come at its period, and it
+fires no earlier than on hardware. QEMU (the lines are 10.2's, the CI image's) counts the cycle
+event in host time-stamp-counter ticks (`target/riscv/csr.c:1239-1267`,
+`riscv_pmu_ctr_get_fixed_counters_val` reads `cpu_get_host_ticks()`) but schedules the overflow as
+if the counter ran at the 10 MHz timebase (`target/riscv/pmu.c:366-377`, `pmu_icount_ticks_to_ns`,
+which `riscv_pmu_setup_timer` at 532-563 uses), so by that reading a period measured at a few GHz
+overflows some 600 s after it is armed rather than 2 s; the wedge case's spin boots run under icount
+for that reason. A hart halted in `wfi` does not follow that reading: the wedge case's halt boots
+leave one, and in CI it takes its checks within about a period, so its detector reports it after
+the heartbeat check's report. That order rests on `hardlockup::stall_ticks` alone, never on when
+the overflow comes. Under icount (`cargo xtask run --icount`) the counter and its overflow agree,
+since both count instructions, and on hardware they are one: the mismatch is the emulator's. It
+moves only the time of the check, never its verdict, which reads the interrupted mode, the
+interrupt mask and the CPU's own heartbeat at the moment the check runs: a late check sees a wedge
+that is still there late, and a CPU that recovered, or never stalled, unmasked or with a fresh
+heartbeat, as it is. QEMU
 also counts each event on one counter alone, the first claimed for it (`target/riscv/pmu.c:379-418`,
 `riscv_pmu_update_event_map`), so a user configuration (`SYS_PMU_CONFIGURE`) releases the kernel
 counter before it claims its own and claims the kernel counter again after ([perfmon.md](perfmon.md)

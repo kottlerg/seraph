@@ -71,6 +71,7 @@ mod guest;
 mod host_lock;
 mod image_check;
 mod layers;
+mod log_lint;
 mod markdown;
 mod path_account;
 mod path_record;

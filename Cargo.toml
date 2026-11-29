@@ -36,6 +36,7 @@ members = [
     "services/pwrmgr",
     "services/acpid",
     "services/timed",
+    "services/logdisk",
     "services/entropyd",
     "services/vfsd",
     "services/vfsd/gpt",

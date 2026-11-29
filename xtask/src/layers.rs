@@ -536,6 +536,12 @@ pub const INSTALL_ROWS: &[(&str, Layer, Role, &str)] = &[
         Role::Test,
         "the file the file-system tests read",
     ),
+    (
+        "log/",
+        Layer::Services,
+        Role::System,
+        "logdisk's log directory",
+    ),
     ("programs/", Layer::Programs, Role::System, "the programs"),
     (
         "services/",
@@ -1249,6 +1255,7 @@ mod tests
             ("services/drivers/test-dmax", Some((services, system))),
             ("data/svctest/large.bin", Some((services, test))),
             ("data/notes", Some((services, system))),
+            ("log/1.log", Some((services, system))),
             ("tests/ktest", Some((kernel, test))),
             ("tests/fixtures/programs/leader", Some((services, test))),
             ("tests/programs/hello", Some((programs, test))),

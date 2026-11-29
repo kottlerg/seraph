@@ -10,8 +10,9 @@ and the follower's kernel objects.
 
 A program that follows logd's journal from outside logd (an external sink,
 [services/logd/docs/sinks.md](../../services/logd/docs/sinks.md) § External sinks) reads it
-through the query interface ([services/logd/docs/ipc-interface.md](../../services/logd/docs/ipc-interface.md)
-§ Queries and § Subscriptions). Every exchange with logd goes through a `Call`, the IPC call on
+through the query interface
+([services/logd/docs/ipc-interface.md](../../services/logd/docs/ipc-interface.md) § Queries and
+§ Subscriptions). Every exchange with logd goes through a `Call`, the IPC call on
 the authority the program holds, so the crate's logic runs on the host against replies a test
 builds.
 

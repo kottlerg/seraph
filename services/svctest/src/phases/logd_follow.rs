@@ -13,7 +13,8 @@
 //! lines oldest first from the subscription's next `seq`, then only the
 //! warning through the severity filter. A walk on another instance's epoch is
 //! refused `QUERY_STALE`. It fills the `logd.follow` pool beside the
-//! `logd.query` subscription, requires the next subscription refused
+//! `logd.query` subscription, less the subscription logdisk holds, requires
+//! the next subscription refused
 //! `QUERY_FULL`, and requires one freed once its token is deleted. A refused
 //! subscription, a signal without the notify right or a request with a
 //! capability more among them, leaves logd holding none of the capabilities
@@ -60,6 +61,9 @@ pub fn phases() -> &'static [Phase]
 const SUBSCRIBERS_MAX: u64 = 8;
 /// The `logd.follow` pool's size (`SINK_SUBSCRIBERS_MAX` in logd).
 const SINK_SUBSCRIBERS_MAX: u64 = 4;
+/// The `logd.follow` subscriptions the external sinks every svctest staging
+/// runs hold: logdisk's (services/logdisk/README.md).
+const SINK_SUBSCRIBERS_HELD: u64 = 1;
 
 /// The informational line the subscriber reads back.
 const INFO_LINE: &str = "logd_follow: an informational line to follow";
@@ -344,12 +348,13 @@ fn check_follow(query: u64, follower: &Subscriber, sub: Subscribed)
     );
 }
 
-/// Fill the `logd.follow` pool beside the `logd.query` subscription, require
-/// the next refused `QUERY_FULL` with its capabilities deleted, and require a
-/// subscription again once one token is deleted.
+/// Fill the `logd.follow` pool beside the `logd.query` subscription and the
+/// external sinks' own, require the next refused `QUERY_FULL` with its
+/// capabilities deleted, and require a subscription again once one token is
+/// deleted.
 fn check_pools(caps: &Caps)
 {
-    let mut sinks: Vec<Subscriber> = (0..SINK_SUBSCRIBERS_MAX)
+    let mut sinks: Vec<Subscriber> = (0..SINK_SUBSCRIBERS_MAX - SINK_SUBSCRIBERS_HELD)
         .map(|_| {
             let mut sink = Subscriber::new();
             let sub = sink.subscribe(caps.logd_follow).unwrap_or_else(|s| {
@@ -367,7 +372,8 @@ fn check_pools(caps: &Caps)
     assert_eq!(
         extra.subscribe(caps.logd_follow).err(),
         Some(QUERY_FULL),
-        "logd_follow: a subscription past the logd.follow pool not refused"
+        "logd_follow: a subscription past the logd.follow pool, {SINK_SUBSCRIBERS_HELD} of \
+         which the external sinks hold, not refused"
     );
     assert!(
         extra.signal_sole(),

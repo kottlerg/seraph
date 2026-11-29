@@ -1,0 +1,1019 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+// services/logdisk/src/lib.rs
+
+//! Host-testable part of logdisk, logd's disk sink (services/logdisk/README.md):
+//! the sink's settings, the numbered files it appends to and rotates, the
+//! rendering of each entry in the sink's format, and the accounting of the
+//! entries it could not write, which it reports as drop lines
+//! (services/logd/docs/sinks.md § External sinks).
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use ipc::log_query::{ENTRY_RECORD, HistoryEntryView, ORIGIN_RELAYED};
+use ipc::log_record::Record;
+use ipc::stream_labels::LEVEL_NOTICE;
+use log_follow::{Page, Slot};
+use logd_codec::console::{self, Entry};
+use logd_codec::settings::{Format, HostName, SettingsError, SinkKind, SinkSettings};
+
+/// The sink's name, which its settings entry and its drop lines carry
+/// (services/logd/docs/sinks.md § Settings, § Drops).
+pub const SINK_NAME: &str = "disk";
+
+/// The recipe's `env` key of the sink's settings, in the syntax of logd's
+/// own sinks.
+pub const SETTINGS_ENV: &str = "LOGD_SINK_DISK";
+
+/// The recipe's `env` key of the number of files kept.
+pub const FILES_ENV: &str = "LOGDISK_FILES";
+
+/// The recipe's `env` key of the size a file is rotated at, in bytes.
+pub const FILE_BYTES_ENV: &str = "LOGDISK_FILE_BYTES";
+
+/// Files kept when the recipe names no count.
+pub const FILES_DEFAULT: u64 = 4;
+
+/// The fewest files the sink keeps: the one it writes and the one before.
+pub const FILES_MIN: u64 = 2;
+
+/// The most files the sink keeps.
+pub const FILES_MAX: u64 = 64;
+
+/// The size a file is rotated at when the recipe names none: 1 MiB.
+pub const FILE_BYTES_DEFAULT: u64 = 1024 * 1024;
+
+/// The smallest rotation size: one page of the file system.
+pub const FILE_BYTES_MIN: u64 = 4096;
+
+/// The largest rotation size: 16 MiB.
+pub const FILE_BYTES_MAX: u64 = 16 * 1024 * 1024;
+
+/// The name the sink's own lines carry.
+const OWN_NAME: &[u8] = b"logdisk";
+
+/// The sink's settings before its recipe's entry: every entry, `relayed`
+/// ones included, in the console format with every field and the wall
+/// time; `skip`, with no backlog and no colour, which the sink does not
+/// take from its recipe.
+const DEFAULTS: &str = "level=debug,format=console,fields=time:host:level:name:procid:msg,\
+                        time=wall,relayed=yes,facility=3,pace=skip,backlog=0,colour=no";
+
+/// The keys of logd's sink settings the disk sink does not take: an
+/// external sink is always `skip` and starts from the oldest entry, and a
+/// file has no colour.
+const REFUSED_KEYS: [&str; 3] = ["pace", "backlog", "colour"];
+
+/// The sink's settings: [`DEFAULTS`] with `text`, the recipe's
+/// [`SETTINGS_ENV`] entry, applied over them by logd's own parser.
+///
+/// # Errors
+/// [`SettingsError::UnknownKey`] for a key of [`REFUSED_KEYS`], else the
+/// parser's error; the caller keeps the defaults.
+pub fn settings(text: Option<&str>) -> Result<SinkSettings, SettingsError<'_>>
+{
+    let defaults = default_settings();
+    let Some(text) = text
+    else
+    {
+        return Ok(defaults);
+    };
+    for item in text.split(',')
+    {
+        let key = item.split_once('=').map_or(item, |(key, _)| key);
+        if REFUSED_KEYS.contains(&key)
+        {
+            return Err(SettingsError::UnknownKey(key));
+        }
+    }
+    defaults.parse_over(SinkKind::Serial, text)
+}
+
+/// [`DEFAULTS`] over logd's serial defaults, which they name every key of.
+#[must_use]
+pub fn default_settings() -> SinkSettings
+{
+    let serial = SinkKind::Serial.defaults();
+    serial
+        .parse_over(SinkKind::Serial, DEFAULTS)
+        .unwrap_or(serial)
+}
+
+/// How many files the sink keeps and the size it rotates one at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rotation
+{
+    /// Files kept, the one written included.
+    pub files: u64,
+    /// The size past which a line goes to a new file.
+    pub file_bytes: u64,
+}
+
+impl Default for Rotation
+{
+    fn default() -> Self
+    {
+        Self {
+            files: FILES_DEFAULT,
+            file_bytes: FILE_BYTES_DEFAULT,
+        }
+    }
+}
+
+impl Rotation
+{
+    /// The rotation the recipe's [`FILES_ENV`] and [`FILE_BYTES_ENV`]
+    /// entries name, each within its bounds; an absent one takes its
+    /// default. The keys of the entries refused, whose defaults are kept.
+    #[must_use]
+    pub fn parse(files: Option<&str>, file_bytes: Option<&str>) -> (Self, Vec<&'static str>)
+    {
+        let mut rotation = Self::default();
+        let mut refused = Vec::new();
+        match files.map(|t| bounded(t, FILES_MIN, FILES_MAX))
+        {
+            Some(Some(n)) => rotation.files = n,
+            Some(None) => refused.push(FILES_ENV),
+            None => (),
+        }
+        match file_bytes.map(|t| bounded(t, FILE_BYTES_MIN, FILE_BYTES_MAX))
+        {
+            Some(Some(n)) => rotation.file_bytes = n,
+            Some(None) => refused.push(FILE_BYTES_ENV),
+            None => (),
+        }
+        (rotation, refused)
+    }
+}
+
+/// The decimal `text`, when it is within `min` to `max`.
+fn bounded(text: &str, min: u64, max: u64) -> Option<u64>
+{
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    text.parse::<u64>().ok().filter(|n| (min..=max).contains(n))
+}
+
+/// The number of the sink's file `name`: `<n>.log`, `n` from 1 in decimal
+/// with no leading zero; `None` for any other name, which the sink leaves
+/// alone.
+#[must_use]
+pub fn file_number(name: &str) -> Option<u64>
+{
+    let digits = name.strip_suffix(".log")?;
+    if digits.starts_with('0') || digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// What the sink writes its lines to.
+pub trait Output
+{
+    /// Append `lines`, whole lines each ending in `\n`.
+    ///
+    /// # Errors
+    /// The error of a write that failed; the lines may be partly written.
+    fn append(&mut self, lines: &[u8]) -> io::Result<()>;
+}
+
+/// The sink's files in one directory, `1.log`, `2.log` and on. Each start
+/// writes a new file after the highest-numbered one ([`Journal::open`]);
+/// lines are appended to it until the next would take it past
+/// [`Rotation::file_bytes`], and then to a new file numbered one more,
+/// after which every file but the newest [`Rotation::files`] is deleted. A
+/// file is created before the oldest is deleted, and none is renamed, so
+/// the numbers kept are always consecutive, whenever the sink stops.
+pub struct Journal
+{
+    dir: PathBuf,
+    rotation: Rotation,
+    /// The number of the file written.
+    number: u64,
+    /// Its size as last written.
+    size: u64,
+    /// The file, while open; a failed write closes it, and the next opens it
+    /// again at its size then.
+    file: Option<File>,
+}
+
+impl Journal
+{
+    /// Start a new file in `dir`, numbered one more than the highest the
+    /// directory holds (`1.log` in an empty one), and delete the files past
+    /// the count kept once it exists. A start never appends to a file an
+    /// earlier start wrote: the sink's namespace grants no `READ`, so it
+    /// cannot tell whether that file ends in a whole line, and a writer
+    /// killed within a write may have left it torn.
+    ///
+    /// # Errors
+    /// The error of the directory's listing, of the file's creation, or of a
+    /// deletion.
+    pub fn open(dir: &Path, rotation: Rotation) -> io::Result<Self>
+    {
+        let newest = numbers(dir)?.into_iter().max().unwrap_or(0);
+        let mut journal = Self {
+            dir: dir.to_path_buf(),
+            rotation,
+            number: newest.saturating_add(1),
+            size: 0,
+            file: None,
+        };
+        journal.file()?;
+        journal.prune()?;
+        Ok(journal)
+    }
+
+    /// The number of the file written.
+    #[must_use]
+    pub const fn number(&self) -> u64
+    {
+        self.number
+    }
+
+    fn path(&self, number: u64) -> PathBuf
+    {
+        self.dir.join(format!("{number}.log"))
+    }
+
+    /// The file written, opened for append at its size on disk.
+    fn file(&mut self) -> io::Result<&mut File>
+    {
+        if self.file.is_none()
+        {
+            let file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.path(self.number))?;
+            self.size = file.metadata()?.len();
+            self.file = Some(file);
+        }
+        self.file
+            .as_mut()
+            .ok_or_else(|| io::Error::other("the log file is not open"))
+    }
+
+    /// Write `bytes` to the file written, closing it on a failure.
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()>
+    {
+        if bytes.is_empty()
+        {
+            return Ok(());
+        }
+        let written = self.file()?.write_all(bytes);
+        match written
+        {
+            Ok(()) =>
+            {
+                self.size = self.size.saturating_add(len_u64(bytes));
+                Ok(())
+            }
+            Err(e) =>
+            {
+                self.file = None;
+                Err(e)
+            }
+        }
+    }
+
+    /// Go on in a new file, numbered one more, and delete the files past
+    /// the count kept.
+    fn rotate(&mut self) -> io::Result<()>
+    {
+        self.file = None;
+        self.number = self.number.saturating_add(1);
+        self.size = 0;
+        self.file()?;
+        self.prune()
+    }
+
+    /// Delete each of the sink's files numbered at or below the file
+    /// written less the count kept.
+    fn prune(&self) -> io::Result<()>
+    {
+        let oldest_kept = self
+            .number
+            .saturating_sub(self.rotation.files.saturating_sub(1));
+        for n in numbers(&self.dir)?
+        {
+            if n < oldest_kept
+            {
+                fs::remove_file(self.path(n))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Output for Journal
+{
+    /// Each line goes to the file written while it fits the rotation size,
+    /// or while the file is empty, else to a new file: a file holds whole
+    /// lines, and a line longer than the rotation size has a file to
+    /// itself.
+    fn append(&mut self, lines: &[u8]) -> io::Result<()>
+    {
+        let mut start = 0;
+        let mut size = self.size;
+        let mut at = 0;
+        for line in lines.split_inclusive(|&b| b == b'\n')
+        {
+            let len = len_u64(line);
+            if size > 0 && size.saturating_add(len) > self.rotation.file_bytes
+            {
+                self.write(lines.get(start..at).unwrap_or_default())?;
+                self.rotate()?;
+                start = at;
+                size = 0;
+            }
+            size = size.saturating_add(len);
+            at = at.saturating_add(line.len());
+        }
+        self.write(lines.get(start..).unwrap_or_default())
+    }
+}
+
+/// The numbers of the sink's files in `dir` ([`file_number`]).
+fn numbers(dir: &Path) -> io::Result<Vec<u64>>
+{
+    let mut out = Vec::new();
+    for item in fs::read_dir(dir)?
+    {
+        if let Some(n) = item?.file_name().to_str().and_then(file_number)
+        {
+            out.push(n);
+        }
+    }
+    Ok(out)
+}
+
+/// A length as a `u64`.
+fn len_u64(bytes: &[u8]) -> u64
+{
+    u64::try_from(bytes.len()).unwrap_or(u64::MAX)
+}
+
+/// How the sink renders a line: its settings, the boot wall offset, and the
+/// host name.
+#[derive(Clone, Copy)]
+pub struct Render
+{
+    pub settings: SinkSettings,
+    /// The wall time less the uptime of one instant, microseconds; `None`
+    /// while unknown, when a line shows the uptime (console) or `-`
+    /// (rfc5424) for its time (services/logd/docs/sinks.md § Wall time).
+    pub wall_offset: Option<u64>,
+    /// The host name, `LOGD_HOSTNAME` as logd reads it.
+    pub host: Option<HostName>,
+}
+
+impl Render
+{
+    /// Render `entry` of the slot `slot` (`None`: unresolved, named `?`
+    /// with no badge) as one line in the sink's format, and its end, into
+    /// `out`.
+    pub fn entry(&self, entry: &HistoryEntryView<'_>, slot: Option<&Slot>, out: &mut Vec<u8>)
+    {
+        let line = Entry {
+            us: entry.us,
+            wall: self.wall(entry.us),
+            level: u64::from(entry.level),
+            badge: slot.map(|s| s.badge),
+            name: slot.map_or(&[][..], |s| s.name.as_slice()),
+            instance: slot.map_or(0, |s| s.instance),
+            host: self.host.as_ref().map(HostName::as_bytes),
+        };
+        let record = entry.kind == ENTRY_RECORD;
+        self.line(&line, out, |w| {
+            if !record
+            {
+                entry.bytes.iter().for_each(|&b| w(b));
+            }
+            // logd retains a record only once it decodes.
+            else if let Ok(record) = Record::decode(entry.bytes)
+            {
+                logd_codec::record::render(&record, w);
+            }
+        });
+    }
+
+    /// Render the sink's own line `text` at notice, at the uptime `us`,
+    /// named `logdisk` with no badge, and its end, into `out`.
+    pub fn own(&self, us: u64, text: &[u8], out: &mut Vec<u8>)
+    {
+        let line = Entry {
+            us,
+            wall: self.wall(us),
+            level: LEVEL_NOTICE,
+            badge: None,
+            name: OWN_NAME,
+            instance: 1,
+            host: self.host.as_ref().map(HostName::as_bytes),
+        };
+        self.line(&line, out, |w| text.iter().for_each(|&b| w(b)));
+    }
+
+    fn wall(&self, us: u64) -> Option<u64>
+    {
+        self.wall_offset.map(|offset| offset.saturating_add(us))
+    }
+
+    fn line(&self, line: &Entry<'_>, out: &mut Vec<u8>, msg: impl FnOnce(&mut dyn FnMut(u8)))
+    {
+        let s = &self.settings;
+        match s.format
+        {
+            Format::Console =>
+            {
+                console::write(&s.fields, s.time, line, &mut |b| out.push(b), msg);
+            }
+            Format::Rfc5424 =>
+            {
+                logd_codec::rfc5424::write(line, s.facility, &mut |b| out.push(b), msg);
+            }
+        }
+        out.push(b'\n');
+    }
+}
+
+/// The sink: what it renders a page of the walk into, and the entries it
+/// has not written and not yet reported. A count of missing entries, from
+/// the gaps the walk finds and from a page whose write failed, is written
+/// as one drop line, `disk: <n> lines dropped`, before the next entry the
+/// sink shows (services/logd/docs/sinks.md § Drops), at that entry's time.
+pub struct Sink<O>
+{
+    pub render: Render,
+    out: O,
+    /// The lines of the page being read.
+    page: Vec<u8>,
+    /// The lines the page holds, its drop lines' counts included: what a
+    /// failed write of it loses.
+    page_lines: u64,
+    /// Entries not written and not yet reported, the page's gaps included.
+    pending: u64,
+    /// [`Self::pending`] as the last page written or cleared left it.
+    committed: u64,
+    /// Whether the last write failed.
+    failing: bool,
+    /// The error of a write that failed after one that did not, until
+    /// taken.
+    failed: Option<io::Error>,
+}
+
+impl<O: Output> Sink<O>
+{
+    /// A sink writing to `out` in `render`'s format.
+    pub const fn new(render: Render, out: O) -> Self
+    {
+        Self {
+            render,
+            out,
+            page: Vec::new(),
+            page_lines: 0,
+            pending: 0,
+            committed: 0,
+            failing: false,
+            failed: None,
+        }
+    }
+
+    /// Write the sink's own line `text` at the uptime `us`, after a drop
+    /// line for what is not yet reported.
+    pub fn note(&mut self, us: u64, text: &[u8])
+    {
+        self.clear();
+        self.drop_line(us);
+        self.render.own(us, text, &mut self.page);
+        self.page_lines = self.page_lines.saturating_add(1);
+        self.write();
+    }
+
+    /// The error of a write that failed after one that did not, once: a
+    /// failure is reported where it starts, not at each page, since the
+    /// report is itself a line the sink is woken to write.
+    pub const fn take_error(&mut self) -> Option<io::Error>
+    {
+        self.failed.take()
+    }
+
+    /// The output.
+    pub const fn output(&self) -> &O
+    {
+        &self.out
+    }
+
+    /// Render the drop line of what is not yet reported into the page.
+    fn drop_line(&mut self, us: u64)
+    {
+        if self.pending == 0
+        {
+            return;
+        }
+        let text = logd_codec::sink::drop_text(SINK_NAME, self.pending);
+        self.render
+            .own(us, text.as_str().as_bytes(), &mut self.page);
+        self.page_lines = self.page_lines.saturating_add(self.pending);
+        self.pending = 0;
+    }
+}
+
+impl<O: Output> Page for Sink<O>
+{
+    /// The page's lines go, and its gaps with them: the walk reads it again.
+    fn clear(&mut self)
+    {
+        self.page.clear();
+        self.page_lines = 0;
+        self.pending = self.committed;
+    }
+
+    /// Count the entries missing before `entry`, and render it when the
+    /// sink's level and `relayed` setting show it, after the drop line of
+    /// what is not yet reported.
+    fn add(&mut self, entry: &HistoryEntryView<'_>, slot: Option<&Slot>, missing: u64)
+    {
+        self.pending = self.pending.saturating_add(missing);
+        let relayed = entry.origin == ORIGIN_RELAYED;
+        if !self.render.settings.shows(u64::from(entry.level), relayed)
+        {
+            return;
+        }
+        self.drop_line(entry.us);
+        self.render.entry(entry, slot, &mut self.page);
+        self.page_lines = self.page_lines.saturating_add(1);
+    }
+
+    /// Append the page's lines; the lines of a page whose write fails are
+    /// counted as dropped, and the error kept for [`Sink::take_error`].
+    fn write(&mut self)
+    {
+        if !self.page.is_empty()
+        {
+            match self.out.append(&self.page)
+            {
+                Ok(()) => self.failing = false,
+                Err(e) =>
+                {
+                    self.pending = self.pending.saturating_add(self.page_lines);
+                    if !self.failing
+                    {
+                        self.failed = Some(e);
+                    }
+                    self.failing = true;
+                }
+            }
+        }
+        // The walk moves past the page, its gaps the sink did not report
+        // included.
+        self.committed = self.pending;
+        self.page.clear();
+        self.page_lines = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests
+{
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use ipc::log_query::{ENTRY_TEXT, HistoryRequest, ORIGIN_LIVE, Walk};
+    use ipc::stream_labels::{LEVEL_INFO, LEVEL_WARN};
+    use log_follow::fake::{Logd, kept_at, table};
+    use log_follow::{Slots, read_up};
+    use logd_codec::settings::{Fields, Relayed, Time};
+
+    use super::*;
+
+    /// A directory of its own for one test, empty.
+    fn dir(name: &str) -> PathBuf
+    {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("logdisk-{}-{name}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The sink's files in `dir`, by number, with their text.
+    fn files(dir: &Path) -> Vec<(u64, String)>
+    {
+        let mut out: Vec<(u64, String)> = numbers(dir)
+            .unwrap()
+            .into_iter()
+            .map(|n| (n, fs::read_to_string(dir.join(format!("{n}.log"))).unwrap()))
+            .collect();
+        out.sort();
+        out
+    }
+
+    // Defect caught: a default that drops `relayed` entries or a field, a
+    // recipe key not applied, or a key an external sink cannot honour (its
+    // pace, a backlog, colour in a file) accepted silently.
+    #[test]
+    fn the_settings_are_the_defaults_with_the_recipes_keys_applied()
+    {
+        let defaults = settings(None).unwrap();
+        assert_eq!(defaults, default_settings());
+        assert_eq!(defaults.level, Some(ipc::stream_labels::LEVEL_DEBUG));
+        assert_eq!(defaults.format, Format::Console);
+        assert_eq!(defaults.time, Time::Wall);
+        assert_eq!(defaults.relayed, Relayed::Show);
+        assert_eq!(defaults.facility, 3);
+        let all = settings(Some("fields=time:host:level:name:procid:msg"))
+            .unwrap()
+            .fields;
+        assert_eq!(defaults.fields, all);
+        assert_ne!(defaults.fields, Fields::DEFAULT);
+        let set = settings(Some("level=warn,format=rfc5424,facility=16,relayed=no")).unwrap();
+        assert_eq!(set.level, Some(LEVEL_WARN));
+        assert_eq!(set.format, Format::Rfc5424);
+        assert_eq!(set.facility, 16);
+        assert_eq!(set.relayed, Relayed::Pass);
+        for refused in ["pace=hold", "level=info,backlog=4", "colour=no"]
+        {
+            assert!(
+                matches!(settings(Some(refused)), Err(SettingsError::UnknownKey(_))),
+                "{refused}"
+            );
+        }
+        assert_eq!(
+            settings(Some("level=loud")),
+            Err(SettingsError::BadValue {
+                key: "level",
+                value: "loud"
+            })
+        );
+    }
+
+    // Defect caught: a count or size outside its bounds taken, which could
+    // fill the partition or rotate at every line, or a good entry refused.
+    #[test]
+    fn the_rotation_takes_each_entry_within_its_bounds()
+    {
+        assert_eq!(Rotation::parse(None, None), (Rotation::default(), vec![]));
+        assert_eq!(
+            Rotation::parse(Some("2"), Some("4096")),
+            (
+                Rotation {
+                    files: 2,
+                    file_bytes: 4096
+                },
+                vec![]
+            )
+        );
+        let (rotation, refused) = Rotation::parse(Some("1"), Some("16777217"));
+        assert_eq!(rotation, Rotation::default());
+        assert_eq!(refused, vec![FILES_ENV, FILE_BYTES_ENV]);
+        for bad in ["", "65", "+3", "3 ", "0x4"]
+        {
+            assert_eq!(
+                Rotation::parse(Some(bad), None).1,
+                vec![FILES_ENV],
+                "{bad:?}"
+            );
+        }
+    }
+
+    // Defect caught: a file of another kind taken for one of the sink's, and
+    // so deleted by its rotation, or one of its own left out.
+    #[test]
+    fn only_numbered_log_files_are_the_sinks()
+    {
+        assert_eq!(file_number("1.log"), Some(1));
+        assert_eq!(file_number("120.log"), Some(120));
+        for other in [
+            "0.log",
+            "01.log",
+            ".log",
+            "a.log",
+            "1.txt",
+            "1.log.part",
+            "-1.log",
+        ]
+        {
+            assert_eq!(file_number(other), None, "{other}");
+        }
+    }
+
+    /// `n` lines of `len` bytes each, the newline included, each starting
+    /// with its number.
+    fn lines(from: u64, n: u64, len: usize) -> Vec<u8>
+    {
+        let mut out = Vec::new();
+        for i in from..from + n
+        {
+            let mut line = format!("{i:04} ");
+            line.push_str(&"x".repeat(len - line.len() - 1));
+            line.push('\n');
+            out.extend_from_slice(line.as_bytes());
+        }
+        out
+    }
+
+    // Defect caught: a file past its size bound, a line split across two
+    // files, an over-long line lost, more files kept than the count, a gap
+    // in the numbers kept, or another file in the directory deleted.
+    #[test]
+    fn lines_rotate_to_a_new_file_at_the_size_bound_and_the_oldest_go()
+    {
+        let dir = dir("rotate");
+        fs::write(dir.join("notes.txt"), "keep").unwrap();
+        let rotation = Rotation {
+            files: 3,
+            file_bytes: 4096,
+        };
+        let mut journal = Journal::open(&dir, rotation).unwrap();
+        // 40 lines of 400 bytes: ten to a file, four files, of which three
+        // are kept.
+        journal.append(&lines(0, 25, 400)).unwrap();
+        journal.append(&lines(25, 15, 400)).unwrap();
+        let held = files(&dir);
+        assert_eq!(held.iter().map(|f| f.0).collect::<Vec<_>>(), vec![2, 3, 4]);
+        for (_, text) in &held
+        {
+            assert!(text.len() <= 4096);
+            assert!(text.ends_with('\n'));
+        }
+        let all: String = held.iter().map(|f| f.1.as_str()).collect();
+        assert_eq!(all.as_bytes(), &lines(10, 30, 400)[..]);
+        assert_eq!(fs::read_to_string(dir.join("notes.txt")).unwrap(), "keep");
+        // A line longer than the bound has a file to itself.
+        journal.append(&lines(40, 1, 5000)).unwrap();
+        journal.append(&lines(41, 1, 10)).unwrap();
+        let held = files(&dir);
+        assert_eq!(held.iter().map(|f| f.0).collect::<Vec<_>>(), vec![4, 5, 6]);
+        assert_eq!(held[1].1.len(), 5000);
+        assert_eq!(held[2].1.as_bytes(), &lines(41, 1, 10)[..]);
+    }
+
+    // Defect caught: a restart, or a boot, that writes over the last one's
+    // lines, appends to a file an earlier start wrote (whose last line may be
+    // torn), deletes a file before the new one exists, or leaves more files
+    // than the count.
+    #[test]
+    fn each_start_writes_a_new_file_after_the_last()
+    {
+        let dir = dir("restart");
+        let rotation = Rotation {
+            files: 2,
+            file_bytes: 4096,
+        };
+        let mut journal = Journal::open(&dir, rotation).unwrap();
+        assert_eq!(journal.number(), 1);
+        journal.append(&lines(0, 3, 100)).unwrap();
+        drop(journal);
+        let mut journal = Journal::open(&dir, rotation).unwrap();
+        assert_eq!(journal.number(), 2);
+        journal.append(&lines(3, 2, 100)).unwrap();
+        assert_eq!(
+            files(&dir),
+            vec![
+                (1, String::from_utf8(lines(0, 3, 100)).unwrap()),
+                (2, String::from_utf8(lines(3, 2, 100)).unwrap())
+            ]
+        );
+        // A torn last line stays as it is; the new start's file exists, empty,
+        // before the oldest past the count is deleted.
+        fs::write(dir.join("7.log"), "torn").unwrap();
+        let journal = Journal::open(&dir, rotation).unwrap();
+        assert_eq!(journal.number(), 8);
+        assert_eq!(
+            files(&dir),
+            vec![(7, "torn".to_owned()), (8, String::new())]
+        );
+    }
+
+    /// An output that keeps what it is written, or refuses it.
+    #[derive(Default)]
+    struct Kept
+    {
+        text: Vec<u8>,
+        refuse: bool,
+    }
+
+    impl Output for Kept
+    {
+        fn append(&mut self, lines: &[u8]) -> io::Result<()>
+        {
+            if self.refuse
+            {
+                return Err(io::Error::other("refused"));
+            }
+            self.text.extend_from_slice(lines);
+            Ok(())
+        }
+    }
+
+    fn render(text: &str) -> Render
+    {
+        Render {
+            settings: settings(Some(text)).unwrap(),
+            wall_offset: None,
+            host: None,
+        }
+    }
+
+    fn unfiltered(walk: Walk) -> ipc::IpcMessage
+    {
+        HistoryRequest {
+            badge: None,
+            walk,
+            least: None,
+        }
+        .message()
+    }
+
+    fn text_of(sink: &Sink<Kept>) -> String
+    {
+        String::from_utf8(sink.output().text.clone()).unwrap()
+    }
+
+    /// The `entry <seq>` of each line of `text` that has one, and each drop
+    /// line's count as `-<n>`.
+    fn shape(text: &str) -> Vec<String>
+    {
+        text.lines()
+            .filter_map(|l| {
+                if let Some(rest) = l.split("disk: ").nth(1)
+                {
+                    return Some(format!("-{}", rest.split(' ').next().unwrap()));
+                }
+                let rest = l.split(" entry ").nth(1)?;
+                Some(rest.split(' ').next().unwrap().to_string())
+            })
+            .collect()
+    }
+
+    // Defect caught: an entry written out of `seq` order, a gap not
+    // reported, reported twice or at the wrong place, the entries evicted
+    // before the sink started left uncounted, or an entry below the sink's
+    // level written or counted as dropped.
+    #[test]
+    fn the_journal_is_written_in_seq_order_with_each_gap_reported_before_the_next_line()
+    {
+        let held: Vec<u64> = [4, 5, 6, 9, 10, 30]
+            .into_iter()
+            .chain(31..=60)
+            .chain([64])
+            .collect();
+        let mut logd = Logd::new(table(), kept_at(held.iter().copied()));
+        let mut call = |m: &ipc::IpcMessage| Ok(logd.reply(m));
+        let mut slots = Slots::read(&mut call).unwrap();
+        let mut sink = Sink::new(render("level=debug,time=uptime"), Kept::default());
+        let mut cursor = 0;
+        read_up(
+            &mut cursor,
+            77,
+            &unfiltered,
+            &mut slots,
+            &mut call,
+            &mut sink,
+        )
+        .unwrap();
+        let mut want: Vec<String> = vec!["-4".into(), "4".into(), "5".into(), "6".into()];
+        want.extend(["-2", "9", "10", "-19"].map(String::from));
+        want.extend((30..=60).map(|s| s.to_string()));
+        want.extend(["-3", "64"].map(String::from));
+        assert_eq!(shape(&text_of(&sink)), want);
+        assert!(text_of(&sink).contains("NOTICE [logdisk] ? disk: 4 lines dropped\n"));
+        // At warn, the gap before an entry the sink does not show is
+        // reported before the next one it does.
+        logd.entries = kept_at([67, 68, 69]);
+        let mut sink = Sink::new(render("level=warn,time=uptime"), Kept::default());
+        let mut call = |m: &ipc::IpcMessage| Ok(logd.reply(m));
+        read_up(
+            &mut cursor,
+            77,
+            &unfiltered,
+            &mut slots,
+            &mut call,
+            &mut sink,
+        )
+        .unwrap();
+        assert_eq!(shape(&text_of(&sink)), vec!["-2", "69"]);
+        assert_eq!(cursor, 70);
+    }
+
+    // Defect caught: the gaps of a page the walk reads again (its instance
+    // not confirmed) counted twice, or the lines of a page whose write failed
+    // neither written nor counted, or a failure reported at every page.
+    #[test]
+    fn a_page_read_again_or_lost_is_counted_once()
+    {
+        let entry = |seq| HistoryEntryView {
+            seq,
+            us: seq * 1000,
+            serial: 1,
+            generation: 1,
+            level: u8::try_from(LEVEL_INFO).unwrap(),
+            kind: ENTRY_TEXT,
+            origin: ORIGIN_LIVE,
+            bytes: b"x",
+        };
+        let mut sink = Sink::new(render("level=info,fields=msg"), Kept::default());
+        sink.clear();
+        sink.add(&entry(3), None, 3);
+        sink.clear();
+        sink.add(&entry(3), None, 3);
+        sink.write();
+        assert_eq!(text_of(&sink), "disk: 3 lines dropped\nx\n");
+        sink.out.refuse = true;
+        sink.clear();
+        sink.add(&entry(5), None, 1);
+        sink.add(&entry(6), None, 0);
+        sink.write();
+        assert!(sink.take_error().is_some());
+        sink.clear();
+        sink.add(&entry(7), None, 0);
+        sink.write();
+        assert!(sink.take_error().is_none());
+        sink.out.refuse = false;
+        sink.clear();
+        sink.add(&entry(8), None, 0);
+        sink.write();
+        // The first lost page's gap and two lines, the second's line.
+        assert_eq!(
+            text_of(&sink),
+            "disk: 3 lines dropped\nx\ndisk: 4 lines dropped\nx\n"
+        );
+        sink.note(9000, b"disk: started");
+        assert!(text_of(&sink).ends_with("x\ndisk: started\n"));
+    }
+
+    // Defect caught: a `relayed` entry written by a sink set not to show
+    // those, or left out by one that does.
+    #[test]
+    fn relayed_entries_follow_the_relayed_setting()
+    {
+        let relayed = HistoryEntryView {
+            seq: 0,
+            us: 1,
+            serial: 1,
+            generation: 1,
+            level: u8::try_from(LEVEL_INFO).unwrap(),
+            kind: ENTRY_TEXT,
+            origin: ORIGIN_RELAYED,
+            bytes: b"early",
+        };
+        for (setting, want) in [("relayed=yes", "early\n"), ("relayed=no", "")]
+        {
+            let mut sink = Sink::new(render(&format!("fields=msg,{setting}")), Kept::default());
+            sink.add(&relayed, None, 0);
+            sink.write();
+            assert_eq!(text_of(&sink), want, "{setting}");
+        }
+    }
+
+    // Defect caught: a line whose time, host, sender or procid differs from
+    // logd's own rendering of the same entry, a wall time shown while
+    // unknown, or an unresolved sender given another's badge.
+    #[test]
+    fn an_entry_renders_in_the_sinks_format()
+    {
+        let entry = HistoryEntryView {
+            seq: 1,
+            us: 6_308_457,
+            serial: 1,
+            generation: 1,
+            level: u8::try_from(LEVEL_WARN).unwrap(),
+            kind: ENTRY_TEXT,
+            origin: ORIGIN_LIVE,
+            bytes: b"mount failed",
+        };
+        let vfsd = Slot {
+            badge: 0x2a,
+            name: b"vfsd".to_vec(),
+            instance: 2,
+            generation: 1,
+        };
+        let line = |r: &Render, slot| {
+            let mut out = Vec::new();
+            r.entry(&entry, slot, &mut out);
+            String::from_utf8(out).unwrap()
+        };
+        let mut r = render("level=debug");
+        assert_eq!(
+            line(&r, Some(&vfsd)),
+            "[    6.308457] - WARN   [vfsd#2] 2a mount failed\n"
+        );
+        // 2025-11-25T09:01:11.000042Z less the entry's uptime.
+        r.wall_offset = Some(1_764_061_271_000_042 - 6_308_457);
+        r.host = HostName::parse("node-1");
+        assert_eq!(
+            line(&r, None),
+            "[2025-11-25T09:01:11.000042Z] node-1 WARN   [?] ? mount failed\n"
+        );
+        let rfc = render("format=rfc5424");
+        let text = line(&rfc, None);
+        assert!(text.starts_with("<28>1 - - - - - - "), "{text}");
+        assert!(text.ends_with("mount failed\n"));
+    }
+}

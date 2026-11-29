@@ -297,6 +297,7 @@ rootfs/config/svcmgr/
 │   ├── stopsrc.svc           # stop-source fixture; co-staged with svctest
 │   ├── crashd.svc            # crashd naming crashme; co-staged with svctest
 │   ├── oomd.svc              # oomd with a 1000 ms cooldown; co-staged with svctest
+│   ├── logdisk.svc           # logdisk with 32 KiB files; co-staged with svctest
 │   ├── debug-echo.svc        # debug-port fixture; staged by `debug-port` case
 │   ├── hotplug-check.svc     # hotplug fixture; staged by `hotplug` case
 │   ├── hotplug-check-disk.svc # hotplug fixture's disk mode; staged by `hotplug` case
@@ -372,16 +373,20 @@ set does not declare skips, or skips the part the fixture drives, and logs
 
 Every set stages oomd's test recipe, `tests/oomd.svc`, over the default one: the same service with
 `OOMD_COOLDOWN_MS=1000` in place of the default's 5000, the grace (2000 ms) and `OOMD_STOP=yes`
-unchanged. The `ci`, `burn-in` and `none` sets stage crashd's test recipe, `tests/crashd.svc`, over
-the default one: the same service with `CORE_DUMP=crashme`, so crashd writes a core of each
-`crashme` death, and `CRASHD_OOM_STALL_MS=5000`, which svctest's `crashd_oom_hold` phase reads as
-the least time a fault memmgr declined for want of memory is held before the hold times out, still
-longer than oomd's grace and cooldown together (3000 ms); svctest's `crashd_*` phases check them
-([Crash reports](#crash-reports)), and its `crashd.core` seed is the authority for the live cores.
-The `crash-endpoint` set stages no crashd, so procmgr's crash endpoint is free for svctest's
-`crash_endpoint` phase; the set records `SVCTEST_PHASES=crash_endpoint` in svctest's recipe, and
-`svctest_fixtures` fails an image with crashd staged when that record is set, and one without
-crashd when it is not.
+unchanged. Every set also stages logdisk's test recipe, `tests/logdisk.svc`, over the default one:
+the same service with `LOGDISK_FILE_BYTES=32768` and `LOGDISK_FILES=64` in place of the default's
+1048576 and 4, so svctest's `logdisk` phase sees a rotation within the lines it logs and its restart
+of logdisk leaves the earlier file in place. The ubench staging removes logdisk's recipe, whose
+writes would run beside the measurements. The `ci`, `burn-in` and `none` sets stage crashd's test
+recipe, `tests/crashd.svc`, over the default one: the same service with `CORE_DUMP=crashme`, so
+crashd writes a core of each `crashme` death, and `CRASHD_OOM_STALL_MS=5000`, which svctest's
+`crashd_oom_hold` phase reads as the least time a fault memmgr declined for want of memory is held
+before the hold times out, still longer than oomd's grace and cooldown together (3000 ms); svctest's
+`crashd_*` phases check them ([Crash reports](#crash-reports)), and its `crashd.core` seed is the
+authority for the live cores. The `crash-endpoint` set stages no crashd, so procmgr's crash endpoint
+is free for svctest's `crash_endpoint` phase; the set records `SVCTEST_PHASES=crash_endpoint` in
+svctest's recipe, and `svctest_fixtures` fails an image with crashd staged when that record is set,
+and one without crashd when it is not.
 
 The usertest boot stages no crashd test recipe and runs no faulting fixture. Its testers, `hello`,
 `shell` and `log`, are the three under `/tests/programs/`; it is staged by hand and booted with
@@ -598,7 +603,7 @@ when one misses ([core/ktest/README.md § Tier I](../core/ktest/README.md#tier-i
 The userspace paths are measured by the
 [`ubench`](../services/ubench/README.md) suite, in a boot of the regular init image with its
 recipe (`/config/svcmgr/tests/ubench.svc`) staged by `cargo xtask mkdisk --ubench`, which leaves
-no program in the image; it logs its own
+no program and no logdisk in the image; it logs its own
 lines and fsbench's.
 
 CI's `bench` cell, one per architecture, takes both in the release profile from its architecture's

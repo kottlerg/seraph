@@ -1907,6 +1907,7 @@ mod tests
         "/config/svcmgr/services",
         "/config/svcmgr/services/sessiond.svc",
         "/crash",
+        "/log",
         "/data/test.txt",
         "/data/notes",
         "/data/notes/a.txt",
@@ -1917,8 +1918,8 @@ mod tests
     // services-layer image; a test feature, the test DMA driver among them, on
     // the default image; any file on the kernel layer's root or data
     // partition), leaving out what its kind holds (a services-layer file whose
-    // path shares a prefix with a programs-layer one, crashd's empty dump
-    // directory), or keeping a directory the omission emptied.
+    // path shares a prefix with a programs-layer one, crashd's and logdisk's
+    // empty directories), or keeping a directory the omission emptied.
     #[test]
     fn each_kind_of_image_holds_what_its_kind_holds()
     {
@@ -1955,6 +1956,7 @@ mod tests
             fs::write(&full, bytes).unwrap();
         }
         fs::create_dir_all(sysroot.join("crash")).unwrap();
+        fs::create_dir_all(sysroot.join("log")).unwrap();
         let main = scratch.0.join("disk.img");
         let held = |image: Image| {
             let sources = Sources {

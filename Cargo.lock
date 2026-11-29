@@ -571,6 +571,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "logdisk"
+version = "0.1.5"
+dependencies = [
+ "ipc",
+ "log-follow",
+ "logd-codec",
+ "syscall",
+ "syscall-abi",
+]
+
+[[package]]
 name = "mem-fill"
 version = "0.1.5"
 dependencies = [

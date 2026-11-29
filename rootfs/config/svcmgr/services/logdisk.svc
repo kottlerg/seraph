@@ -1,0 +1,39 @@
+# logdisk — logd's disk sink.
+#
+# logdisk follows logd's journal through the query interface, as an external
+# sink does (services/logd/docs/sinks.md § External sinks), and appends each
+# entry to numbered files in /log, rotated by size
+# (services/logdisk/README.md). No sink is mandatory: removing this recipe
+# from the image removes the persisted log and nothing else, and logd's own
+# sinks write as they do without it.
+#
+# `seed = logd.follow timed` delivers cap[0] and cap[1]:
+#   * logd.follow — the LOG_FOLLOW_AUTHORITY-badged SEND|GRANT on logd's
+#     master log endpoint: the history and slot reads, and a subscription
+#     from the external sinks' pool (services/logd/docs/ipc-interface.md
+#     § Subscriptions). Without it logdisk writes nothing and exits.
+#   * timed — the wall clock, read once at start for the lines' wall time
+#     (services/logd/docs/sinks.md § Wall time). Without it, or while timed
+#     knows no wall time, a line carries the uptime.
+#
+# `restart = on_failure`: the restarted logdisk starts a new file and writes
+# what logd's history still holds again, from its oldest entry.
+# `critical = no`: without logdisk the system runs, its log not persisted.
+#
+# The namespace grants /log alone, with the rights the files take (create,
+# write, list, size, delete) and not READ: logdisk never reads a file back.
+# /log is on the root partition, which vfsd always mounts.
+#
+# `LOGDISK_FILES` files of `LOGDISK_FILE_BYTES` bytes are kept
+# (services/logdisk/README.md § Files; their bounds are in docs/limits.md).
+# `LOGD_SINK_DISK`, unset here, sets the lines' level, format and fields in
+# logd's sink settings syntax (services/logd/docs/sinks.md § Settings).
+# `argv = logdisk` names the process for procmgr's LIST_PROCESSES, through
+# which svctest's logdisk phase finds and kills it.
+binary    = /services/logdisk
+argv      = logdisk
+restart   = on_failure
+critical  = no
+seed      = logd.follow timed
+env       = LOGDISK_FILES=4 LOGDISK_FILE_BYTES=1048576
+namespace = subtree:/log:LOOKUP+READDIR+STAT+WRITE+MUTATE_DIR

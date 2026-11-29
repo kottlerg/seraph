@@ -39,9 +39,10 @@ const COMMON_QUEUE_MSIX_VECTOR: u32 = 0x1A;
 const COMMON_CONFIG_GENERATION: u32 = 0x15;
 
 /// Most reads [`PciTransport::config_read_u64`] makes of a field wider than
-/// 32 bits before it gives up on the device's configuration settling: each a
-/// read of `config_generation`, the field's two words, and
-/// `config_generation` again (`VirtIO` 1.2 § 2.5.1). A device changes its
+/// 32 bits, and [`PciTransport::config_read_words`] of several fields, before
+/// it gives up on the device's configuration settling: each a read of
+/// `config_generation`, the words, and `config_generation` again (`VirtIO`
+/// 1.2 § 2.5.1). A device changes its
 /// configuration on an event (a resize), not within one read, so a value
 /// that changes across this many reads is a device fault. A tuning value that
 /// bounds no capacity: it decides only when a read is given up on.
@@ -211,6 +212,30 @@ pub fn config_word_addr(
 pub fn config_u64(before: u8, lo: u32, hi: u32, after: u8) -> Option<u64>
 {
     (before == after).then(|| u64::from(lo) | (u64::from(hi) << 32))
+}
+
+/// The first value read between two equal reads of `config_generation`,
+/// of at most `attempts` reads `read` makes, each the `(before, value,
+/// after)` of one read: `before` and `after` the generation read before
+/// and after the value's words (`VirtIO` 1.2 § 2.5.1).
+///
+/// # Errors
+///
+/// [`ConfigError::Unsettled`] when no read of the `attempts` is whole.
+pub fn settle_with<T>(
+    attempts: u32,
+    mut read: impl FnMut() -> (u8, T, u8),
+) -> Result<T, ConfigError>
+{
+    for _ in 0..attempts
+    {
+        let (before, value, after) = read();
+        if before == after
+        {
+            return Ok(value);
+        }
+    }
+    Err(ConfigError::Unsettled)
 }
 
 /// The first value [`config_u64`] takes from the reads `read` makes, each
@@ -548,6 +573,40 @@ impl PciTransport
                 high,
                 self.read_common_u8(COMMON_CONFIG_GENERATION),
             )
+        })
+    }
+
+    /// Read the 32-bit words at `offsets` in device-specific configuration
+    /// space, in order, all between two reads of `config_generation`, repeated
+    /// while the generation changes across them, at most
+    /// [`CONFIG_READ_ATTEMPTS`] times ([`settle_with`]), so the words come
+    /// from one configuration: `VirtIO` 1.2 § 2.5.1 makes a driver that reads
+    /// several fields read them between the two reads of the generation.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::OutsideRegion`] when any word's read is
+    /// ([`config_read_u32`](Self::config_read_u32)), before any is made, and
+    /// [`ConfigError::Unsettled`] when no read is whole.
+    pub fn config_read_words<const N: usize>(
+        &self,
+        offsets: [u32; N],
+    ) -> Result<[u32; N], ConfigError>
+    {
+        let mut addrs = [0u64; N];
+        for (addr, &offset) in addrs.iter_mut().zip(offsets.iter())
+        {
+            *addr = self.config_word(offset)?;
+        }
+        settle_with(CONFIG_READ_ATTEMPTS, || {
+            let before = self.read_common_u8(COMMON_CONFIG_GENERATION);
+            let words = addrs.map(|addr| {
+                // SAFETY: the word's four bytes lie inside the device cfg
+                // region, which is within its BAR's mapping, and its address
+                // is 4-byte aligned (config_word_addr).
+                unsafe { core::ptr::read_volatile(addr as *const u32) }
+            });
+            (before, words, self.read_common_u8(COMMON_CONFIG_GENERATION))
         })
     }
 
@@ -919,6 +978,37 @@ mod tests
             transport.config_read_u64(8),
             Err(ConfigError::OutsideRegion)
         );
+        // Several words in one read, in the order asked; one word outside
+        // the region refuses the whole read.
+        assert_eq!(transport.config_read_words([8, 0, 4]), Ok([3, 1, 2]));
+        assert_eq!(
+            transport.config_read_words([0, 4, 12]),
+            Err(ConfigError::OutsideRegion)
+        );
+    }
+
+    #[test]
+    fn a_several_field_read_takes_all_its_words_from_one_generation()
+    {
+        // A configuration change between the fields (generation 1 to 2)
+        // discards the whole read, not one field of it: the words of the
+        // read whose generation held are taken together.
+        let reads = [(1, [0x10, 0x11, 0x12], 2), (2, [0x20, 0x21, 0x22], 2)];
+        let mut next = reads.iter().copied();
+        let mut calls = 0;
+        let value = settle_with(CONFIG_READ_ATTEMPTS, || {
+            calls += 1;
+            next.next().unwrap_or((0, [0; 3], 1))
+        });
+        assert_eq!(value, Ok([0x20, 0x21, 0x22]));
+        assert_eq!(calls, 2);
+        let mut calls = 0u32;
+        let unsettled = settle_with(CONFIG_READ_ATTEMPTS, || {
+            calls += 1;
+            (0, [1u32; 3], 1)
+        });
+        assert_eq!(unsettled, Err(ConfigError::Unsettled));
+        assert_eq!(calls, CONFIG_READ_ATTEMPTS);
     }
 
     #[test]

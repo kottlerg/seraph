@@ -24,6 +24,13 @@
 /// The overflow period: seconds of the cycles the reserved counter counts.
 /// A detection latency, not a threshold: [`fires`] decides on the heartbeat's
 /// age, whenever the overflow arrives.
+#[cfg_attr(
+    all(target_arch = "x86_64", not(test)),
+    expect(
+        dead_code,
+        reason = "riscv64's SSE handler is the only caller until the x86-64 overflow NMI (#1088)"
+    )
+)]
 pub const PERIOD_SECONDS: u64 = 2;
 
 /// Whether an overflow on a CPU reports it hardlocked: the interrupted context
@@ -36,6 +43,13 @@ pub const PERIOD_SECONDS: u64 = 2;
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "kernel_mode and interrupts_masked are data: two bits of the interrupted frame"
+)]
+#[cfg_attr(
+    all(target_arch = "x86_64", not(test)),
+    expect(
+        dead_code,
+        reason = "riscv64's SSE handler is the only caller until the x86-64 overflow NMI (#1088)"
+    )
 )]
 pub const fn fires(
     kernel_mode: bool,
@@ -50,6 +64,13 @@ pub const fn fires(
 
 /// The largest value of a counter `width` bits wide; a width of 0 or of 64
 /// and above is a 64-bit counter.
+#[cfg_attr(
+    all(target_arch = "x86_64", not(test)),
+    expect(
+        dead_code,
+        reason = "riscv64's SSE handler is the only caller until the x86-64 overflow NMI (#1088)"
+    )
+)]
 const fn counter_max(width: u8) -> u64
 {
     if width == 0 || width >= 64
@@ -66,6 +87,13 @@ const fn counter_max(width: u8) -> u64
 /// counts `rate` cycles a second: [`PERIOD_SECONDS`] of them, at least one and
 /// at most the counter's whole range.
 #[must_use]
+#[cfg_attr(
+    all(target_arch = "x86_64", not(test)),
+    expect(
+        dead_code,
+        reason = "riscv64's SSE handler is the only caller until the x86-64 overflow NMI (#1088)"
+    )
+)]
 pub const fn period(rate: u64, width: u8) -> u64
 {
     let cycles = rate.saturating_mul(PERIOD_SECONDS);
@@ -88,6 +116,13 @@ pub const fn period(rate: u64, width: u8) -> u64
 /// `period` increments (`period` from [`period`]): the counter's range less
 /// `period`, so the increment that wraps it to zero is the `period`-th.
 #[must_use]
+#[cfg_attr(
+    all(target_arch = "x86_64", not(test)),
+    expect(
+        dead_code,
+        reason = "riscv64's SSE handler is the only caller until the x86-64 overflow NMI (#1088)"
+    )
+)]
 pub const fn initial_value(period: u64, width: u8) -> u64
 {
     counter_max(width).wrapping_sub(period).wrapping_add(1) & counter_max(width)
@@ -96,6 +131,13 @@ pub const fn initial_value(period: u64, width: u8) -> u64
 /// The cycle rate a calibration measured: `cycles` counted while a clock of
 /// `clock_hz` advanced `ticks`, in cycles a second; `None` for no tick.
 #[must_use]
+#[cfg_attr(
+    all(target_arch = "x86_64", not(test)),
+    expect(
+        dead_code,
+        reason = "riscv64's SSE handler is the only caller until the x86-64 overflow NMI (#1088)"
+    )
+)]
 pub fn rate(cycles: u64, ticks: u64, clock_hz: u64) -> Option<u64>
 {
     if ticks == 0
@@ -110,6 +152,13 @@ pub fn rate(cycles: u64, ticks: u64, clock_hz: u64) -> Option<u64>
 
 /// Whether a hardlockup reporter is printing ([`PrintTurn`]).
 #[cfg(not(test))]
+#[cfg_attr(
+    all(target_arch = "x86_64", not(test)),
+    expect(
+        dead_code,
+        reason = "riscv64's SSE handler is the only caller until the x86-64 overflow NMI (#1088)"
+    )
+)]
 static PRINTING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// The longest a reporter waits for another to finish printing, in
@@ -117,6 +166,13 @@ static PRINTING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool
 /// two reporters' lines do not interleave, and bounded, so a reporter that
 /// never finishes delays the others only once.
 #[cfg(not(test))]
+#[cfg_attr(
+    all(target_arch = "x86_64", not(test)),
+    expect(
+        dead_code,
+        reason = "riscv64's SSE handler is the only caller until the x86-64 overflow NMI (#1088)"
+    )
+)]
 const PRINT_WAIT_US: u64 = 5_000_000;
 
 /// One reporter's turn to print: taken with a bounded wait, released on drop.
@@ -124,6 +180,13 @@ const PRINT_WAIT_US: u64 = 5_000_000;
 /// it the CPUs of an all-CPU wedge, which overflow together, would interleave
 /// their lines.
 #[cfg(not(test))]
+#[cfg_attr(
+    all(target_arch = "x86_64", not(test)),
+    expect(
+        dead_code,
+        reason = "riscv64's SSE handler is the only caller until the x86-64 overflow NMI (#1088)"
+    )
+)]
 struct PrintTurn
 {
     held: bool,
@@ -132,6 +195,13 @@ struct PrintTurn
 #[cfg(not(test))]
 impl PrintTurn
 {
+    #[cfg_attr(
+        all(target_arch = "x86_64", not(test)),
+        expect(
+            dead_code,
+            reason = "riscv64's SSE handler is the only caller until the x86-64 overflow NMI (#1088)"
+        )
+    )]
     fn take() -> Self
     {
         use core::sync::atomic::Ordering;
@@ -178,6 +248,13 @@ impl Drop for PrintTurn
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "kernel_mode and interrupts_masked are data: two bits of the interrupted frame"
+)]
+#[cfg_attr(
+    all(target_arch = "x86_64", not(test)),
+    expect(
+        dead_code,
+        reason = "riscv64's SSE handler is the only caller until the x86-64 overflow NMI (#1088)"
+    )
 )]
 pub(crate) fn on_overflow(kernel_mode: bool, interrupts_masked: bool, print_frame: &dyn Fn())
 {

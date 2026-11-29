@@ -643,6 +643,13 @@ pub(crate) struct CpuDiag
     /// Whether the hardlockup detector has reported this CPU
     /// (`hardlockup::on_overflow`), which it does once: set by this CPU in its
     /// overflow handler, read there only.
+    #[cfg_attr(
+        all(target_arch = "x86_64", not(test)),
+        expect(
+            dead_code,
+            reason = "riscv64's SSE handler is the only caller until the x86-64 overflow NMI (#1088)"
+        )
+    )]
     hardlockup_reported: core::sync::atomic::AtomicBool,
     /// The times this CPU's idle thread has halted it since boot, one per
     /// halt of the idle loop ([`note_idle_halt`]): one per stretch in which

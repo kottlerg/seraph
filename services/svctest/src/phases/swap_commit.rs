@@ -36,12 +36,12 @@
 //! chunks resident for the first held fault's write-out to take, whichever
 //! other processes run, and each step it writes leaves them for the next.
 //! After each step svctest counts crashd's new lines in logd's history before
-//! the child goes on, so none leaves the history uncounted. svctest then returns its grants, and the child
-//! reads every page back. The phase requires the child's exit 0 (every page
-//! read back as written), crashd's lines since the phase began holding at least
-//! one hold for want of commit draw room and one resume on it, and no hold that
-//! timed out, no fault crashd did not hold, and no crash report: no process was
-//! killed.
+//! the child goes on, so none leaves the history uncounted. svctest then
+//! returns its grants, and the child reads every page back. The phase
+//! requires the child's exit 0 (every page read back as written), crashd's
+//! lines since the phase began holding at least one hold for want of commit
+//! draw room and one resume on it, and no hold that timed out, no fault crashd
+//! did not hold, and no crash report: no process was killed.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::seraph::{reserve_pages, unreserve_pages};
@@ -150,7 +150,8 @@ fn swap_commit_phase(caps: &Caps)
     std::os::seraph::log!(
         "{PHASE} phase passed (a commitment of {within} pages within the allowance admitted, one \
          of {past} past it refused; {pages} pages written, all but the first {STEP_PAGES} past \
-         the draw room, and read back, crashd holding {} faults and resuming {} within its {stall_ms} ms stall)",
+         the draw room, and read back, crashd holding {} faults and resuming {} within its \
+         {stall_ms} ms stall)",
         lines.held,
         lines.resumed
     );

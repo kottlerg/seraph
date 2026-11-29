@@ -174,7 +174,14 @@ Each feature is classified per architecture as one of:
   ([core/kernel/docs/perfmon.md](../core/kernel/docs/perfmon.md)): Intel architectural performance
   monitoring (CPUID leaf 0AH, version 1 or later) and AMD core counters (family 17h and later,
   CPUID `80000001H` ECX[23]). Without them `SYS_PMU_INFO` answers `NotSupported` and the kernel
-  logs `pmu: no counters`; nothing else depends on them.
+  logs `pmu: no counters`. The hardlockup detector
+  ([core/kernel/docs/scheduling-internals.md](../core/kernel/docs/scheduling-internals.md)
+  § Softlockup Watchdog), which reports a CPU wedged in the kernel with interrupts masked when no
+  other CPU is left to observe it, needs them too: the kernel counter
+  ([core/kernel/docs/perfmon.md](../core/kernel/docs/perfmon.md) § The kernel counter) with its
+  overflow delivered as an NMI. A CPU without them does not arm its detector, and the boot log
+  names why (`hardlockup: not armed reason=no-counter`); QEMU's TCG emulates no PMU, and a KVM
+  guest has one only when its host gives it a virtual PMU. Nothing else depends on them.
 - **EFI_RNG_PROTOCOL** — an additional boot entropy seed.
 - **TPM 2.0** — a hardware random number generator independent of RDSEED and RDRAND: when the
   firmware reports a TPM 2.0 in the ACPI `TPM2` table on the FIFO interface or on the CRB

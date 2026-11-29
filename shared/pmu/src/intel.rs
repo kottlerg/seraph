@@ -11,8 +11,10 @@
 //! A configuration takes general-purpose counters only. Fixed counter 1
 //! (unhalted core cycles) is the kernel's; where the CPU has no second fixed
 //! counter, the highest general-purpose counter is the kernel's instead
-//! ([`Layout::of`]).
+//! ([`Layout::of`]). The hardlockup detector programs the kernel's counter
+//! ([`kernel_counter`]).
 
+use crate::x86::{CountWrite, Global, KernelCounter, Overflow, Start, period_width};
 use crate::{PmuEvent, PmuMode};
 
 /// CPUID leaf of architectural performance monitoring.
@@ -27,6 +29,29 @@ pub const MSR_PMC0: u32 = 0xC1;
 /// `IA32_PERF_GLOBAL_CTRL` (version 2 and later): bit `i` enables
 /// general-purpose counter `i`, bit `32 + j` fixed counter `j`.
 pub const MSR_PERF_GLOBAL_CTRL: u32 = 0x38F;
+/// `IA32_FIXED_CTR0`; fixed counter `j` is at `+ j`.
+pub const MSR_FIXED_CTR0: u32 = 0x309;
+/// `IA32_FIXED_CTR_CTRL`: four bits per fixed counter, `j`'s at `4 * j`.
+pub const MSR_FIXED_CTR_CTRL: u32 = 0x38D;
+/// `IA32_PERF_GLOBAL_STATUS` (version 2 and later): the overflow bits, in
+/// the layout of [`MSR_PERF_GLOBAL_CTRL`].
+pub const MSR_PERF_GLOBAL_STATUS: u32 = 0x38E;
+/// `IA32_PERF_GLOBAL_OVF_CTRL` (version 2 and later): a bit written clears
+/// that bit of [`MSR_PERF_GLOBAL_STATUS`].
+pub const MSR_PERF_GLOBAL_OVF_CTRL: u32 = 0x390;
+/// `IA32_PERF_CAPABILITIES`, present where CPUID 01H `ECX` has
+/// [`ECX_PDCM`].
+pub const MSR_PERF_CAPABILITIES: u32 = 0x345;
+/// `IA32_A_PMC0`: general-purpose counter `i`'s count at `+ i`, written
+/// at full width, present where [`MSR_PERF_CAPABILITIES`] has
+/// [`PERF_CAP_FW_WRITE`].
+pub const MSR_A_PMC0: u32 = 0x4C1;
+/// CPUID 01H `ECX` bit 15 (`PDCM`): [`MSR_PERF_CAPABILITIES`] exists.
+pub const ECX_PDCM: u32 = 1 << 15;
+/// [`MSR_PERF_CAPABILITIES`] bit 13 (`FW_WRITE`): the full-width counts at
+/// [`MSR_A_PMC0`] exist. Without it a count written at [`MSR_PMC0`] keeps
+/// its low 32 bits, sign-extended.
+pub const PERF_CAP_FW_WRITE: u64 = 1 << 13;
 
 /// Event select `USR` (bit 16): count at CPL > 0.
 pub const SEL_USR: u64 = 1 << 16;
@@ -34,6 +59,13 @@ pub const SEL_USR: u64 = 1 << 16;
 pub const SEL_OS: u64 = 1 << 17;
 /// Event select `EN` (bit 22): the counter counts.
 pub const SEL_EN: u64 = 1 << 22;
+/// Event select `INT` (bit 20): the counter's overflow raises the local
+/// APIC's performance-counter interrupt. Only the kernel's counter sets it.
+pub const SEL_INT: u64 = 1 << 20;
+
+/// A fixed counter's control field: `OS` (bit 0), `USR` (bit 1) and `PMI`
+/// (bit 3, the overflow interrupt), `AnyThread` (bit 2) clear.
+const FIXED_OS_USR_PMI: u64 = 0b1011;
 
 /// The most general-purpose counters the kernel uses: `IA32_PERFEVTSEL0..7`
 /// are contiguous, and a configuration takes at most eight events.
@@ -63,6 +95,8 @@ pub struct Perfmon
     pub unavailable: u32,
     /// Fixed-function counters (`EDX[4:0]`, version 2 and later).
     pub fixed: u8,
+    /// Their width in bits (`EDX[12:5]`, version 2 and later).
+    pub fixed_width: u8,
 }
 
 impl Perfmon
@@ -87,6 +121,14 @@ impl Perfmon
             width: ((eax >> 16) & 0xFF) as u8,
             unavailable: ebx | past,
             fixed: if version >= 2 { (edx & 0x1F) as u8 } else { 0 },
+            fixed_width: if version >= 2
+            {
+                ((edx >> 5) & 0xFF) as u8
+            }
+            else
+            {
+                0
+            },
         })
     }
 
@@ -145,6 +187,94 @@ impl Layout
         };
         (layout.user != 0).then_some(layout)
     }
+}
+
+/// The kernel's counter `reserved` of a CPU with `perfmon`, programmed to
+/// count unhalted core cycles in both modes and interrupt on its overflow;
+/// `write` is [`CountWrite::FullWidth`] where [`MSR_PERF_CAPABILITIES`] has
+/// [`PERF_CAP_FW_WRITE`].
+/// `None` for a counter the CPU does not have, one of no width, or a
+/// general-purpose counter where the cycles event is unavailable.
+///
+/// Fixed counter 1 starts through its field of [`MSR_FIXED_CTR_CTRL`]; a
+/// general-purpose counter through its own select, its count written at
+/// [`MSR_A_PMC0`] where writes are full width. From version 2 the counter
+/// needs its bit of [`MSR_PERF_GLOBAL_CTRL`] and shows its overflow in
+/// [`MSR_PERF_GLOBAL_STATUS`]; version 1 has neither, so the overflow shows in
+/// the count's top bit.
+#[must_use]
+pub fn kernel_counter(
+    perfmon: &Perfmon,
+    reserved: Reserved,
+    write: CountWrite,
+) -> Option<KernelCounter>
+{
+    let status = |bit: u64| {
+        (perfmon.version >= 2).then_some((
+            Global {
+                msr: MSR_PERF_GLOBAL_CTRL,
+                bit,
+            },
+            Overflow::Status {
+                msr: MSR_PERF_GLOBAL_STATUS,
+                bit,
+                reset: MSR_PERF_GLOBAL_OVF_CTRL,
+            },
+        ))
+    };
+    let (count, width, start, bit) = match reserved
+    {
+        Reserved::Fixed(j) if j < perfmon.fixed =>
+        {
+            let shift = 4 * u32::from(j);
+            (
+                MSR_FIXED_CTR0.wrapping_add(u32::from(j)),
+                perfmon.fixed_width,
+                Start::Field {
+                    msr: MSR_FIXED_CTR_CTRL,
+                    mask: 0xF << shift,
+                    value: FIXED_OS_USR_PMI << shift,
+                },
+                1u64 << (32 + u32::from(j)),
+            )
+        }
+        Reserved::General(i) if i < perfmon.general.min(32) && perfmon.has(EBX_CYCLES) =>
+        {
+            let base = match write
+            {
+                CountWrite::FullWidth => MSR_A_PMC0,
+                CountWrite::SignExtended32 => MSR_PMC0,
+            };
+            (
+                base.wrapping_add(u32::from(i)),
+                perfmon.width,
+                Start::Select {
+                    msr: MSR_PERFEVTSEL0.wrapping_add(u32::from(i)),
+                    value: event_select(enc(0x3C, 0x00), PmuMode::All) | SEL_INT,
+                },
+                1u64 << i,
+            )
+        }
+        Reserved::Fixed(_) | Reserved::General(_) => return None,
+    };
+    if width < 2
+    {
+        return None;
+    }
+    let (global, overflow) = match status(bit)
+    {
+        Some((global, overflow)) => (Some(global), overflow),
+        None => (None, Overflow::TopBit),
+    };
+    Some(KernelCounter {
+        count,
+        width,
+        // One limit for both kinds of counter, as Linux sets it.
+        period_width: period_width(width, write),
+        start,
+        global,
+        overflow,
+    })
 }
 
 /// The core type of a hybrid part (CPUID 1AH `EAX[31:24]`).
@@ -367,6 +497,7 @@ mod tests
     {
         let p = skl();
         assert_eq!((p.version, p.general, p.width, p.fixed), (4, 4, 48, 3));
+        assert_eq!(p.fixed_width, 48);
         assert_eq!(p.unavailable, u32::MAX << 7);
         assert_eq!(Perfmon::decode(0, 0, 0), None);
         assert_eq!(Perfmon::decode(0x0730_0001, 0, 0), None);
@@ -503,6 +634,85 @@ mod tests
         assert_eq!(Layout::of(&lone), None);
         let wide = Perfmon::decode(0x0730_0A05, 0, 0x0000_0603).unwrap();
         assert_eq!(Layout::of(&wide).unwrap().user, MAX_GENERAL);
+    }
+
+    // Defect guarded: the kernel's counter programmed at another counter's
+    // MSRs or field, without its overflow interrupt, without its global
+    // enable, or tested for its overflow in the wrong place; a period a short
+    // write cannot hold.
+    #[test]
+    fn the_kernels_counter_interrupts_on_its_overflow()
+    {
+        let fixed = kernel_counter(&skl(), Reserved::Fixed(1), CountWrite::FullWidth).unwrap();
+        assert_eq!(
+            fixed,
+            KernelCounter {
+                count: 0x30A,
+                width: 48,
+                period_width: 47,
+                start: Start::Field {
+                    msr: 0x38D,
+                    mask: 0xF0,
+                    value: 0xB0
+                },
+                global: Some(Global {
+                    msr: 0x38F,
+                    bit: 1 << 33
+                }),
+                overflow: Overflow::Status {
+                    msr: 0x38E,
+                    bit: 1 << 33,
+                    reset: 0x390
+                },
+            }
+        );
+        assert_eq!(
+            kernel_counter(&skl(), Reserved::Fixed(1), CountWrite::SignExtended32)
+                .unwrap()
+                .period_width,
+            31
+        );
+        // Version 2, one fixed counter: the top general-purpose counter.
+        let one_fixed = Perfmon::decode(0x0730_0402, 0, 0x0000_0601).unwrap();
+        let general =
+            kernel_counter(&one_fixed, Reserved::General(3), CountWrite::SignExtended32).unwrap();
+        assert_eq!(general.count, 0xC4);
+        assert_eq!(
+            general.start,
+            Start::Select {
+                msr: 0x189,
+                value: 0x3C | SEL_USR | SEL_OS | SEL_INT | SEL_EN
+            }
+        );
+        assert_eq!(general.global.map(|g| g.bit), Some(1 << 3));
+        assert_eq!(
+            kernel_counter(&one_fixed, Reserved::General(3), CountWrite::FullWidth)
+                .unwrap()
+                .count,
+            0x4C4
+        );
+        // Version 1: no global control or status; the top bit shows it.
+        let v1 = Perfmon::decode(0x0728_0201, 0, 0).unwrap();
+        let old = kernel_counter(&v1, Reserved::General(1), CountWrite::SignExtended32).unwrap();
+        assert_eq!(
+            (old.global, old.overflow, old.period_width),
+            (None, Overflow::TopBit, 31)
+        );
+        // No cycles event, no second fixed counter, or no counter past the
+        // CPU's.
+        let no_cycles = Perfmon::decode(0x0730_0402, 1, 0x0000_0601).unwrap();
+        assert_eq!(
+            kernel_counter(&no_cycles, Reserved::General(3), CountWrite::FullWidth),
+            None
+        );
+        assert_eq!(
+            kernel_counter(&one_fixed, Reserved::Fixed(1), CountWrite::FullWidth),
+            None
+        );
+        assert_eq!(
+            kernel_counter(&one_fixed, Reserved::General(4), CountWrite::FullWidth),
+            None
+        );
     }
 
     // Defect guarded: a select that sets INT, AnyThread, INV, E or a counter

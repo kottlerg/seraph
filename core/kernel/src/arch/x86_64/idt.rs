@@ -978,8 +978,8 @@ macro_rules! paranoid_isr_stub {
 
 isr_stub!(isr0, 0, has_error_code = false);
 paranoid_isr_stub!(isr1, 1, has_error_code = false); // #DB
-// NMI (vector 2) uses ipi_nmi_backtrace_stub instead of the generic
-// isr_stub! — see `ipi_nmi_backtrace_stub` below.
+// NMI (vector 2) uses nmi_stub instead of the generic isr_stub! — see
+// `nmi_stub` below.
 isr_stub!(isr3, 3, has_error_code = false);
 isr_stub!(isr4, 4, has_error_code = false);
 isr_stub!(isr5, 5, has_error_code = false);
@@ -1685,25 +1685,26 @@ unsafe extern "custom" fn ipi_tlb_shootdown_stub()
     );
 }
 
-/// NMI backtrace stub (vector 2 with IST=2).
+/// NMI stub (vector 2 with IST=2).
 ///
 /// Saves the canonical [`TrapFrame`] (`tf_save_asm`) — unconditionally, since
-/// an NMI backtraces whatever ran (kernel or user) and the long-mode iret frame is
+/// an NMI interrupts whatever ran (kernel or user) and the long-mode iret frame is
 /// always present — then enters through [`paranoid_entry_asm`]: an NMI can arrive
 /// between a ring-3 entry and its `swapgs`, so the GS swap is decided from
 /// `IA32_GS_BASE` rather than the saved CS, and whether it swapped is kept in
 /// `r12` (callee-saved) across the call. From ring 3 it then runs the entry
-/// routine ([`enter_from_user_asm`]). It calls the returning
-/// [`ipi_nmi_backtrace_handler`], then exits through [`paranoid_exit_asm`], which
-/// undoes the swap, writes the frame back (`tf_restore_asm`), and `iretq`s. The
-/// handler decides at runtime whether
-/// the NMI is a watchdog backtrace request (returns normally → iretq fires) or a
-/// real hardware NMI (falls through to `common_exception_handler` which never
-/// returns — the resume tail is unreachable in that case). The two-word
-/// `placeholder + vector` prologue matches the exception stubs' alignment parity.
+/// routine ([`enter_from_user_asm`]). It calls the returning [`nmi_handler`],
+/// then exits through [`paranoid_exit_asm`], which undoes the swap, writes the
+/// frame back (`tf_restore_asm`), and `iretq`s. The handler decides at runtime
+/// what the NMI carries: a watchdog backtrace request, the hardlockup
+/// detector's counter overflow, or both (it returns normally, and the iretq
+/// fires), or no known source, a hardware NMI (it falls through to
+/// `common_exception_handler`, which never returns, so the resume tail is
+/// unreachable in that case). The two-word `placeholder + vector` prologue
+/// matches the exception stubs' alignment parity.
 #[cfg(not(test))]
 #[unsafe(naked)]
-unsafe extern "custom" fn ipi_nmi_backtrace_stub()
+unsafe extern "custom" fn nmi_stub()
 {
     core::arch::naked_asm!(
         concat!(
@@ -1718,23 +1719,36 @@ unsafe extern "custom" fn ipi_nmi_backtrace_stub()
             "call {handler}\n",
             paranoid_exit_asm!(),
         ),
-        handler = sym ipi_nmi_backtrace_handler,
+        handler = sym nmi_handler,
     );
 }
 
-/// NMI body. Distinguishes a watchdog-requested backtrace from a real
-/// hardware NMI via the per-CPU `nmi_backtrace_request` count: each NMI takes
-/// one pending request, so a ping that arrives after another sender's ping was
-/// taken is still a ping. On a watchdog ping it dumps the saved frame to serial
-/// and returns (the stub's iretq resumes the interrupted code). With no request
-/// pending (a real hardware NMI) it tail-calls
-/// `common_exception_handler` which never returns — the iretq tail of
-/// the stub is dead code in that case. After a watchdog frame's last line it
-/// counts the backtrace in `interrupts::NMI_BACKTRACES_PRINTED`.
+/// `RFLAGS.IF` (bit 9): the interrupted context took maskable interrupts.
+#[cfg(not(test))]
+const RFLAGS_IF: u64 = 1 << 9;
+
+/// The requested privilege level of a saved `CS` (bits 1:0): 0 for a frame
+/// the kernel's code pushed.
+#[cfg(not(test))]
+const CS_RPL: u64 = 0b11;
+
+/// NMI body. NMIs coalesce, so each one checks every source
+/// (`pmu::nmi_plan`): a watchdog backtrace request, taken from the per-CPU
+/// `nmi_backtrace_request` count (each NMI takes one pending request, so a
+/// ping that arrives after another sender's ping was taken is still a ping),
+/// and the overflow of the hardlockup detector's counter
+/// (`pmu::nmi_sources`). On a request it prints the saved frame and counts
+/// the backtrace in `interrupts::NMI_BACKTRACES_PRINTED` after its last
+/// line. On an overflow it runs the detector's check on the interrupted
+/// context (`sched::hardlockup::on_overflow`: kernel mode is a CPL 0 `CS`,
+/// interrupts masked a clear `RFLAGS.IF`), then re-arms the counter
+/// (`pmu::rearm_hardlockup`). With no source (a hardware NMI) it tail-calls
+/// `common_exception_handler`, which never returns, unless the NMI is the
+/// latched second one of an NMI that took both sources, which it drops.
 ///
 /// NMI is not APIC-EOI'd, so no `acknowledge()` call.
 #[cfg(not(test))]
-extern "C" fn ipi_nmi_backtrace_handler(tf: *const TrapFrame, vector: u64, error_code: u64)
+extern "C" fn nmi_handler(tf: *const TrapFrame, vector: u64, error_code: u64)
 {
     let cpu = super::cpu::current_cpu() as usize;
     let requested = super::interrupts::nmi_backtrace_request(cpu).is_some_and(|pending| {
@@ -1746,19 +1760,48 @@ extern "C" fn ipi_nmi_backtrace_handler(tf: *const TrapFrame, vector: u64, error
             )
             .is_ok()
     });
-    if !requested
-    {
-        // Real hardware NMI — defer to the standard fatal path.
-        // SAFETY: tf constructed by ipi_nmi_backtrace_stub above.
-        unsafe {
-            common_exception_handler(tf, vector, error_code, 0);
-        }
-    }
-    // SAFETY: tf constructed by ipi_nmi_backtrace_stub above.
+    // SAFETY: tf constructed by nmi_stub above.
     let f = unsafe { &*tf };
-    // Use the NMI-safe console path: `CONSOLE_LOCK` is swap-and-
-    // restored rather than spin-acquired, so an NMI that interrupts
-    // the lock-holder does not deadlock the dump.
+    // SAFETY: NMI context on this CPU.
+    let super::pmu::NmiPlan::Serve {
+        backtrace,
+        overflow,
+        ..
+    } = (unsafe { super::pmu::nmi_sources(cpu, f.rip, requested) })
+    else
+    {
+        // Hardware NMI — defer to the standard fatal path.
+        // SAFETY: tf constructed by nmi_stub above.
+        unsafe { common_exception_handler(tf, vector, error_code, 0) }
+    };
+    if backtrace
+    {
+        print_nmi_frame(cpu, f);
+        // The frame is printed: release a watchdog waiting on it
+        // (`interrupts::dump_remote_frame`).
+        super::interrupts::NMI_BACKTRACES_PRINTED
+            .fetch_add(1, core::sync::atomic::Ordering::Release);
+    }
+    if overflow
+    {
+        crate::sched::hardlockup::on_overflow(
+            f.cs & CS_RPL == 0,
+            f.rflags & RFLAGS_IF == 0,
+            &|| {
+                print_nmi_frame(cpu, f);
+            },
+        );
+        // SAFETY: NMI context on this CPU, whose counter overflowed.
+        unsafe { super::pmu::rearm_hardlockup(cpu) };
+    }
+}
+
+/// Print an NMI's saved frame through `kprintln_nmi!`: the NMI-safe console
+/// path, where `CONSOLE_LOCK` is swapped and restored rather than
+/// spin-acquired, so an NMI that interrupts the lock holder does not deadlock.
+#[cfg(not(test))]
+fn print_nmi_frame(cpu: usize, f: &TrapFrame)
+{
     crate::kprintln_nmi!(
         "NMI BACKTRACE: cpu={} rip={:#018x} rsp={:#018x} rbp={:#018x} cs={:#x} rflags={:#018x}",
         cpu,
@@ -1796,9 +1839,6 @@ extern "C" fn ipi_nmi_backtrace_handler(tf: *const TrapFrame, vector: u64, error
         f.r14,
         f.r15
     );
-    // The frame is printed: release a watchdog waiting on it
-    // (`interrupts::dump_remote_frame`).
-    super::interrupts::NMI_BACKTRACES_PRINTED.fetch_add(1, core::sync::atomic::Ordering::Release);
 }
 
 /// Wakeup IPI handler stub (vector 251).
@@ -1890,9 +1930,10 @@ pub unsafe fn init()
     // Exception gates (vectors 0–31).
     set(0, isr0, 0);
     set(1, isr1, 0);
-    // NMI — IST2. Dedicated stub: distinguishes watchdog backtrace
-    // requests from real hardware NMIs (see ipi_nmi_backtrace_handler).
-    set(2, ipi_nmi_backtrace_stub, 2);
+    // NMI — IST2. Dedicated stub: demultiplexes a watchdog backtrace
+    // request, the hardlockup counter's overflow and a hardware NMI (see
+    // nmi_handler).
+    set(2, nmi_stub, 2);
     // Vector 3 (#BP) is installed below with DPL 3.
     set(4, isr4, 0);
     set(5, isr5, 0);

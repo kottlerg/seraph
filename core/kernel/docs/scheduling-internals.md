@@ -1235,7 +1235,7 @@ its own state as it did before the word existed. A bit says only that a check ma
 
 | Bit | Producer | CPU it posts |
 |---|---|---|
-| `STOPPED` | `commit_state_under_all_locks` committing `Exited`, and `dealloc_object(Thread)`'s `Exited` write, for a thread `current` on a CPU; a `SYS_MEMORY_ZERO` or `SYS_MEMORY_WRITE` that ends early because its caller is marked to leave its CPU (`syscall::mem::store_pages`, below) | that CPU, found under every CPU lock; its own |
+| `STOPPED` | `commit_state_under_all_locks` committing `Exited`, and `dealloc_object(Thread)`'s `Exited` write, for a thread `current` on a CPU; a `SYS_MEMORY_ZERO` or `SYS_MEMORY_WRITE` that ends early with its caller marked to leave its CPU (`syscall::mem::store_pages`, below) | that CPU, found under every CPU lock; its own |
 | `RECLAIM` | `cap::object::push_deferred_reclaim` | its own |
 | `SOLE_REF` | a decrement that marks the sole-reference table or fires its observers (`KernelObjectHeader::dec_ref`), a drain pass that leaves work, and the timer tick while the table has work (`sched::timer_tick`) | its own |
 | `UPCALL_SYSCALL`, `UPCALL_ANY` | `ipc::upcall::post` for a `Running`, unmasked target; `schedule()`'s dispatch of a thread with an unmasked upcall pending; the unmask (`upcall::set_mask`) | the target's `preferred_cpu`; the dispatching CPU; its own |
@@ -1265,11 +1265,12 @@ length the caller chooses, make the one-load test between two of their batches, 
 window, and end the call when `STOPPED`, `UPCALL_SYSCALL`, `UPCALL_ANY` or `RUN_LIMIT` is set, or
 when `PREEMPT` is set and `PerCpuScheduler::outranked` holds, the test the preemption decision makes
 first: a riscv64 shootdown IPI posts `PREEMPT` too, and ends no call (`syscall::mem::store_pages`;
-[syscalls.md](syscalls.md) § `SYS_MEMORY_ZERO` (79), § `SYS_MEMORY_WRITE` (83)). Otherwise they end
-it when the caller is marked to leave its CPU (`sched::current_leaves_cpu`, the test the tick makes:
-`Stopped`, held, or moved by its hard affinity), which posts no bit, and post `STOPPED` themselves,
-so the syscall's return reschedules the caller (`sched::leave_if_marked`) and the stop, hold or move
-completes there rather than at the caller's next tick. They clear nothing, so the syscall's return
+[syscalls.md](syscalls.md) § `SYS_MEMORY_ZERO` (79), § `SYS_MEMORY_WRITE` (83)). They also end it
+when the caller is marked to leave its CPU (`sched::current_leaves_cpu`, the test the tick makes:
+`Stopped`, held, or moved by its hard affinity), which posts no bit, and then post `STOPPED`
+themselves, whatever else ends the call, so the syscall's return reschedules the caller
+(`sched::leave_if_marked`) and the stop, hold or move completes there rather than at the caller's
+next tick. They clear nothing, so the syscall's return
 that follows takes the bits and runs their checks.
 
 Rules:

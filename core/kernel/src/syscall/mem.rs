@@ -1390,35 +1390,38 @@ enum StoreEnd
     Continue,
     /// It returns, for return work already posted on this CPU.
     Return,
-    /// It returns, for its caller being marked to leave its CPU, which no
-    /// return-work bit records: the store posts `STOPPED`, so that the
-    /// syscall's return deschedules the caller (`sched::leave_if_marked`).
+    /// It returns, its caller being marked to leave its CPU, which no
+    /// return-work bit records, whatever else ends it: the store posts
+    /// `STOPPED`, so that the syscall's return deschedules the caller
+    /// (`sched::leave_if_marked`).
     Leave,
 }
 
 /// What a direct-map store does after a batch, given the return-work bits
-/// `pending` on this CPU (`percpu::return_work_pending`). It returns on a
-/// bit of [`STORE_STOP_WORK`], or on `PREEMPT` when `outranked`,
-/// consulted only then, says a thread queued on this CPU outranks the caller
-/// (`PerCpuScheduler::outranked`, the test the return's preemption decision
-/// makes first, true for any queued thread while the level is stale). Else
-/// it leaves when `leaving` says the caller is marked to leave its CPU
+/// `pending` on this CPU (`percpu::return_work_pending`). It leaves when
+/// `leaving` says the caller is marked to leave its CPU
 /// (`sched::current_leaves_cpu`: stopped, held, or moved by its affinity,
-/// the test the tick makes), and otherwise goes on.
+/// the test the tick makes), whatever else holds, so that every return of a
+/// marked caller deschedules it. Else it returns on a bit of
+/// [`STORE_STOP_WORK`], or on `PREEMPT` when `outranked`, consulted only
+/// then, says a thread queued on this CPU outranks the caller
+/// (`PerCpuScheduler::outranked`, the test the return's preemption decision
+/// makes first, true for any queued thread while the level is stale), and
+/// otherwise goes on.
 fn store_stops(
     pending: u32,
     outranked: impl FnOnce() -> bool,
     leaving: impl FnOnce() -> bool,
 ) -> StoreEnd
 {
-    if pending & STORE_STOP_WORK != 0
+    if leaving()
+    {
+        StoreEnd::Leave
+    }
+    else if pending & STORE_STOP_WORK != 0
         || (pending & crate::percpu::return_work::PREEMPT != 0 && outranked())
     {
         StoreEnd::Return
-    }
-    else if leaving()
-    {
-        StoreEnd::Leave
     }
     else
     {
@@ -2158,13 +2161,34 @@ mod tests
             store_stops(return_work::RECLAIM, not_consulted, || false),
             StoreEnd::Continue
         );
-        // Posted work ends the call first, without the leave test.
+        // Posted work that ends the call by itself ends it as a leave when
+        // the caller is marked too, so the return deschedules the caller
+        // whatever ended the call: an upcall's return, or a preemption the
+        // return then declines, would otherwise run the marked caller on.
+        for bit in [
+            return_work::STOPPED,
+            return_work::UPCALL_SYSCALL,
+            return_work::UPCALL_ANY,
+            return_work::RUN_LIMIT,
+        ]
+        {
+            assert_eq!(
+                store_stops(bit, not_consulted, || true),
+                StoreEnd::Leave,
+                "bit {bit:#x}"
+            );
+            assert_eq!(
+                store_stops(bit, not_consulted, || false),
+                StoreEnd::Return,
+                "bit {bit:#x}"
+            );
+        }
         assert_eq!(
-            store_stops(return_work::STOPPED, not_consulted, not_consulted),
-            StoreEnd::Return
+            store_stops(return_work::PREEMPT, not_consulted, || true),
+            StoreEnd::Leave
         );
         assert_eq!(
-            store_stops(return_work::PREEMPT, || true, not_consulted),
+            store_stops(return_work::PREEMPT, || true, || false),
             StoreEnd::Return
         );
     }

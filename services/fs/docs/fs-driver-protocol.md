@@ -1075,7 +1075,7 @@ words:
 
 | Slot | Cap |
 |---|---|
-| `caps[0]` | Block device endpoint (`SEND_GRANT`, partition-scoped badge on virtio-blk; GRANT because every block request moves the Memory cap it fills or drains) |
+| `caps[0]` | Block device endpoint (`SEND_GRANT`, partition-scoped badge on virtio-blk; GRANT because registering a region lends the driver a Memory cap) |
 | `caps[1]` | Driver service endpoint (all rights: receive and badge derivation) |
 
 A round with fewer than two caps, or not marked done, is a bootstrap
@@ -1088,7 +1088,7 @@ through `std::os::seraph::startup_info()`), per
 The block device endpoint is partition-scoped: vfsd registers the
 partition bound with virtio-blk before delivering this cap, so the
 driver reads by partition-relative LBA and virtio-blk enforces the
-bound on every `BLK_READ_INTO_MEMORY`. The cap is a derivation of the
+bound on every block transfer. The cap is a derivation of the
 partition cap vfsd keeps for the mount, so vfsd can revoke it. See
 [`services/vfsd/docs/vfs-ipc-interface.md`](../../vfsd/docs/vfs-ipc-interface.md)
 § Label 10: `MOUNT` for the registration step and
@@ -1100,26 +1100,24 @@ Revoking it takes the device from the driver for good, as
 
 ## Loss of the block device
 
-The driver loses its block device for good when the capability's holder
-revokes it. It tells that loss from a failure that passes by asking the
-kernel about the block device capability whenever a block request's
-`SYS_IPC_CALL` fails (`SYS_CAP_INFO`,
-[core/kernel/docs/syscalls.md](../../../core/kernel/docs/syscalls.md#sys_cap_info-36)
-§ `SYS_CAP_INFO`): a capability that names nothing any more
-(`InvalidCapability`) was revoked. The driver then logs the loss, answers
-the request in flight as for any failed block access (`IO_ERROR`, or what
-the label's section names), issues no further block request, and exits with
-`fs_labels::EXIT_DEVICE_GONE` ([§ Driver exit](#driver-exit)) before it
-receives another request. A request the driver took up while it answered an
-earlier one, before the loss was found, is answered as for any failed block
-access as well, and the capabilities it carried are deleted. The exception
-is an `FS_UNMOUNT` whose `FSInfo` write finds the loss: it replies success
-and exits with `EXIT_UNMOUNTED`, as § Driver exit states. Until a block
-request reaches the device, the driver does not learn of the loss: an idle
-driver, or one serving requests from its page cache, serves on. A failed
-call through a capability that still names its endpoint, and an error reply
-from the block driver, are transient: the request fails as its label's
-section states, and the driver serves on.
+The driver loses its block device for good when the capability's holder revokes it, or when vfsd
+retires the partition at an unmount or a restart, or the block driver dies, which revokes the region
+caps. It tells that loss from a failure that passes by asking the kernel about the cap the failed
+`SYS_IPC_CALL` was sent on (the region cap, for a transfer) and about the block device capability
+(`SYS_CAP_INFO`,
+[core/kernel/docs/syscalls.md](../../../core/kernel/docs/syscalls.md#sys_cap_info-36) §
+`SYS_CAP_INFO`): a capability that names nothing any more (`InvalidCapability`) was revoked.
+The driver then logs the loss, answers the request in flight as for any failed block access
+(`IO_ERROR`, or what the label's section names), issues no
+further block request, and exits with `fs_labels::EXIT_DEVICE_GONE` ([§ Driver exit](#driver-exit))
+before it receives another request. A request the driver took up while it answered an earlier one,
+before the loss was found, is answered as for any failed block access as well, and the capabilities
+it carried are deleted. The exception is an `FS_UNMOUNT` whose `FSInfo` write finds the loss: it
+replies success and exits with `EXIT_UNMOUNTED`, as § Driver exit states. Until a block request
+reaches the device, the driver does not learn of the loss: an idle driver, or one serving requests
+from its page cache, serves on. A failed call through a capability that still names its endpoint,
+and an error reply from the block driver, are transient: the request fails as its label's section
+states, and the driver serves on.
 
 ---
 

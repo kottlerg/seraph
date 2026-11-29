@@ -326,7 +326,9 @@ elements:
   if the device does not acknowledge the reset, the driver exits without
   replying and the cap is destroyed with it.
 - **Registered DMA regions.** A partition holder may instead register a
-  Memory cap as a region (`BLK_REGISTER_REGION`), which the driver keeps,
+  Memory cap as a region (`BLK_REGISTER_REGION`); fatfs, swapd, and vfsd's
+  GPT discovery register their transfer buffers this way and move no Memory
+  cap per transfer. The driver keeps the region,
   mapped for the device, and transfer through the region cap it gets back
   (`BLK_READ_REGION`, `BLK_WRITE_REGION`) with no cap on each request,
   until the region is unregistered (`BLK_UNREGISTER_REGION`, the end of
@@ -388,7 +390,8 @@ The supported failure-handling primitives are:
   [`services/vfsd/docs/namespace-composition.md`](../services/vfsd/docs/namespace-composition.md#driver-death-and-device-loss)
   § Driver death and device loss.
 - **Block device revocation.** An fs driver learns that its block
-  device capability was revoked at its first block request afterwards:
+  device capability, or a region cap derived from it, was revoked at its
+  first block request afterwards:
   it answers that request as for any failed block access (`IO_ERROR`,
   or what the label's section names) and exits. Until a request
   reaches the device, an idle driver, or one serving requests from its

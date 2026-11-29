@@ -12,20 +12,21 @@
 //! `PAGE_SIZE` over the sector size (8 for 512-byte sectors, 1 for 4 KiB
 //! ones). A sector is one logical block of the device, whose size mount sets
 //! with [`PageCache::set_sector_size`] before the first read. Slots are keyed
-//! on the page-aligned LBA-base; a single cache miss fills the whole page via
-//! one `BLK_READ_INTO_MEMORY` IPC, amortising the round-trip cost over the
-//! page, or a run of pages (§ Run fills). LRU eviction by monotonic sequence counter; only slots with
-//! `refcount == 0` are eviction candidates.
+//! on the page-aligned LBA-base; a single cache miss fills the whole page
+//! with one block read, amortising the round-trip cost over the page, or a
+//! run of pages (§ Run fills). LRU eviction by monotonic sequence counter;
+//! only slots with `refcount == 0` are eviction candidates.
 //!
-//! Fill path: issue `BLK_READ_INTO_MEMORY` with `data[0]` = page-base LBA
-//! and `data[1]` = sectors per page, transferring the slot's Memory cap
-//! as `caps[0]`. The driver DMAs one page directly
-//! into the slot's memory cap at offset 0 (per the wire contract) and returns
-//! the cap in the reply. The cap may land at a different `CSpace` slot
-//! index on return, so the slot's `memory_cap` is updated from
-//! `reply.caps()[0]`; the underlying `MemoryObject` identity is preserved
-//! through the move, and the existing AS mapping at the slot's VA
-//! continues to point at the same physical pages.
+//! Fill path: every block transfer goes through one of two device buffers,
+//! the run buffer ([`RUN_BUFFER`]) and the scratch page ([`SCRATCH_MEMORY`]),
+//! which mount registers with the block driver as regions
+//! ([`PageCache::register_regions`], `BLK_REGISTER_REGION`). A fill reads its
+//! page with one `BLK_READ_REGION` into the run buffer, or into the scratch
+//! page when the cache has no run buffer, and copies it into the slot: no
+//! slot page is ever lent to the device. The device may write a registered
+//! region at any time during the registration, so the cache copies a read's
+//! bytes out of the region once and parses only its copy (docs/storage.md
+//! § fs ↔ block IPC Contract).
 //!
 //! ## Lookup
 //!
@@ -44,22 +45,20 @@
 //!
 //! A miss whose caller names a run of pages ([`PageCache::acquire_page_run`],
 //! a memory-cap read on a sequential scan of a file) reads up to
-//! `fat_parse::RUN_PAGES` consecutive pages in one `BLK_READ_INTO_MEMORY`,
+//! `fat_parse::RUN_PAGES` consecutive pages in one `BLK_READ_REGION`,
 //! into the run buffer (`RUN_BUFFER`), and copies each page to a
-//! slot of its own. A block request carries a fixed cost (the driver's DMA
-//! mapping and unmapping through devmgr, the interrupt, the IPC round trips)
-//! that the run pays once. The slots are separate pages, so the device
-//! cannot write them in one request, and the cache gives a slot's page back
-//! by its own region id, so the run cannot be one multi-page grant split
-//! among slots: the copy is the price of one request per run. A run stops
+//! slot of its own. A block request carries a fixed cost (the driver's
+//! descriptor chain and notification, the interrupt, the IPC round trips)
+//! that the run pays once. A slot's page is not a registered region (the
+//! slots scale with RAM, and a slot's page goes to clients), and the cache
+//! gives a slot's page back by its own region id, so the run cannot be one
+//! multi-page grant split among slots: a fill copies out of the run buffer,
+//! as every fill does out of a region (Fill path). A run stops
 //! before the first page already cached, so a fill never overwrites a cached
 //! page, and the pages past the first take a slot only as a miss would (a
 //! slot with no sector run, a new slot, or the least recently used one),
 //! never marking the cache under pressure. A run read the device refuses
-//! falls back to the single-page fill of the first page; one whose reply
-//! loses the run buffer's cap also ends run fills for the rest of the mount,
-//! and the scratch page that writebacks and single-sector reloads use is a
-//! separate buffer, so they go on.
+//! falls back to the fill of its first page alone, a run of one.
 //!
 //! The cache grows on demand: a slot takes its page from memmgr
 //! `REQUEST_MEMORY_CAPS` (`REQUIRE_CONTIGUOUS`, one IPC per slot) when a
@@ -91,8 +90,7 @@
 //! once every derivation of its cap is revoked and the cache's own mapping is
 //! the only one left. A page a client still maps stays in its slot, since a
 //! replacement would take a page from memmgr, and a quarantined page stays
-//! held. A slot whose cap a failed fill lost, which no miss reuses, gives its
-//! page back too. A page goes back unmapped and with its cap deleted, so
+//! held. A page goes back unmapped and with its cap deleted, so
 //! memmgr returns it to the free pool and uncharges the fs once no other
 //! holder maps it or holds a cap to it. The slot keeps its VA and holds no
 //! page until a miss provisions it again; a slot below the provisioned mark
@@ -137,47 +135,50 @@ use fat_parse::page_index::PageIndex;
 pub use fat_parse::{QUARANTINE_MAX, SLOT_COUNT, slot_ceiling};
 use fat_parse::{RELEASE_KEEP, RUN_PAGES, VictimView};
 
-/// Process-static scratch page: the device side of writeback in
-/// [`PageCache::write_run`], a run of at most a page of sectors packed from
-/// offset 0, and of single-sector device reads in
-/// [`PageCache::reload_sector`].
+/// Process-static scratch page, a registered region (module docs, Fill path):
+/// the device side of writeback in [`PageCache::write_run`], a run of at most
+/// a page of sectors packed from offset 0, of single-sector device reads in
+/// [`PageCache::reload_sector`], and of page fills when the cache has no run
+/// buffer ([`RUN_BUFFER`]).
 ///
-/// virtio-blk DMAs sector data starting at offset 0 of the supplied
-/// memory cap, so we cannot pass a cache page directly when only some of its
-/// sectors have been dirtied (the device would over-write the others on
-/// the disk side using whatever happened to be in the page), and a run that
-/// starts mid-page spans two cache pages. The page holds one run per write
-/// and one sector per device read, and is reused across calls;
-/// [`PageCache::init`] allocates it, and it is held for the process lifetime.
-/// A block call that loses its cap leaves no writeback or reload for the rest
-/// of the mount, so no read of file data uses it: run fills have a buffer of
-/// their own ([`RUN_BUFFER`]).
+/// A slot's page is no region, and a write gives the device the run's
+/// sectors alone: a cache page holds sectors the run does not write, and a
+/// run that starts mid-page spans two cache pages. The page holds one run per
+/// write and one page per device read, and is reused across calls;
+/// [`PageCache::init`] allocates it, mount registers it
+/// ([`PageCache::register_regions`]), and it is held for the process lifetime.
 static SCRATCH_MEMORY: OnceLock<DeviceBuffer> = OnceLock::new();
 
-/// Process-static buffer a run fill reads into
-/// ([`PageCache::acquire_page_run`], module docs § Run fills): one physically contiguous grant of
-/// `fat_parse::RUN_PAGES` pages, since virtio-blk DMAs a run into one memory
-/// cap from offset 0, not into the slots' separate pages. [`PageCache::init`]
-/// allocates it, and it is held for the process lifetime; when memmgr refuses
-/// that many contiguous pages at init, the cache has none and makes no run
-/// fills. A run read that loses its cap ends run fills for the rest of the
-/// mount ([`PageCache::run_capacity`]) and nothing else.
+/// Process-static buffer a fill reads into ([`PageCache::acquire_page_run`],
+/// module docs § Run fills), a registered region: one physically contiguous
+/// grant of `fat_parse::RUN_PAGES` pages, so one request reads a run, which
+/// the cache copies into the slots' separate pages. [`PageCache::init`]
+/// allocates it, mount registers it ([`PageCache::register_regions`]), and it
+/// is held for the process lifetime; when memmgr refuses that many contiguous
+/// pages at init, the cache has none, makes no run fills, and fills each page
+/// through the scratch page ([`PageCache::run_capacity`]).
 static RUN_BUFFER: OnceLock<DeviceBuffer> = OnceLock::new();
 
-/// A device buffer's cap, the VA it is mapped at, and its length.
+/// A device buffer: its Memory cap, the VA it is mapped at, its length, and
+/// the region cap its registration returned.
 ///
-/// Each buffer is used by one thread only: the dispatch thread calls
-/// [`PageCache::write_run`], [`PageCache::reload_sector`] and
-/// [`PageCache::acquire_page_run`], the users of the buffers and their caps,
-/// and the eviction worker touches the cache only through
-/// [`PageCache::release_slot`].
+/// Each buffer is used by one thread only: the dispatch thread mounts
+/// ([`PageCache::register_regions`]) and calls [`PageCache::write_run`],
+/// [`PageCache::reload_sector`] and [`PageCache::acquire_page_run`], the
+/// users of the buffers, and the eviction worker touches the cache only
+/// through [`PageCache::release_slot`].
 struct DeviceBuffer
 {
-    /// The buffer's Memory cap; 0 once a block call lost it.
-    cap: AtomicU64,
+    /// The buffer's Memory cap, kept with its mapping for the process
+    /// lifetime and never revoked: a revoke ends the region at its next
+    /// transfer (services/drivers/virtio/blk/README.md § Label 6).
+    cap: u64,
     va: u64,
     /// Pages the buffer maps from `va`.
     pages: u64,
+    /// The region cap the buffer's transfers are sent on; 0 until mount
+    /// registers the buffer.
+    region: AtomicU64,
 }
 
 /// General capability slots the fs keeps free for the caps it takes at run
@@ -192,17 +193,22 @@ const RUN_TIME_CSPACE_HEADROOM: usize = 64;
 /// own `CSpace` before filling a cache of `slots` slots: one per slot page,
 /// one per page the quarantine may add, one per-read ancestor per slot (each
 /// outstanding `FS_READ_MEMORY` page holds one, and every slot can be
-/// outstanding at once), the scratch page, the run buffer, and
-/// [`RUN_TIME_CSPACE_HEADROOM`].
+/// outstanding at once), the device buffers' caps ([`DEVICE_BUFFER_CAPS`]),
+/// and [`RUN_TIME_CSPACE_HEADROOM`].
 fn cache_cspace_funding(slots: usize) -> u64
 {
     // A count of capability slots: past `usize` no CSpace holds them, and the
     // saturated request fails to fund as such.
     let total = slots
         .saturating_mul(2)
-        .saturating_add(QUARANTINE_MAX + 2 + RUN_TIME_CSPACE_HEADROOM);
+        .saturating_add(QUARANTINE_MAX + DEVICE_BUFFER_CAPS + RUN_TIME_CSPACE_HEADROOM);
     u64::try_from(total).unwrap_or(u64::MAX)
 }
+
+/// Capability slots the two device buffers hold for the process lifetime:
+/// each one's Memory cap, and the region cap and liveness cap its
+/// registration returns ([`PageCache::register_regions`]).
+const DEVICE_BUFFER_CAPS: usize = 6;
 
 /// [`PAGE_SIZE`] as a `usize`, the length of one page copy.
 #[expect(clippy::cast_possible_truncation, reason = "PAGE_SIZE is 4096")]
@@ -260,19 +266,16 @@ struct CacheSlot
     /// sector run cached here. `PAGE_BASE_EMPTY` if unfilled.
     page_lba_base: AtomicU64,
     /// `CSpace` slot index of the Memory cap backing this cache page; 0 when
-    /// the slot has no page, or a failed fill lost its cap.
+    /// the slot has no page.
     ///
-    /// Atomic because each `BLK_READ_INTO_MEMORY` round trip moves the cap
-    /// out and back; the kernel may install the returned cap at a
-    /// different `CSpace` index, so the field is rewritten on every fill.
-    /// Synchronisation is via the slot `refcount` `AcqRel` pair — readers
-    /// load `memory_cap` only after a successful refcount bump.
+    /// Written by the dispatch thread when the slot takes, swaps or gives
+    /// back its page. Synchronisation is via the slot `refcount` `AcqRel`
+    /// pair: readers load `memory_cap` only after a successful refcount
+    /// bump.
     memory_cap: AtomicU64,
     /// memmgr's region id of the slot's page, the name `RELEASE_MEMORY_CAPS`
     /// takes to give it back; 0 when the slot has no page (memmgr's ids start
-    /// at 1). A slot whose cap a failed fill lost keeps its id: its VA still
-    /// maps the page, so no miss provisions it until a release under memory
-    /// pressure unmaps the page and gives it back.
+    /// at 1).
     region_id: AtomicU64,
     va: u64,
     refcount: AtomicU32,
@@ -465,6 +468,27 @@ impl PageCache
         Ok(&*cache)
     }
 
+    /// Register the scratch page and the run buffer, when the cache has one,
+    /// with the block device `block_dev` as regions the device reads and
+    /// writes (`BLK_REGISTER_REGION`; module docs, Fill path), and record
+    /// `block_dev` for [`block_call`]'s loss check. Mount calls it before its
+    /// first read; a buffer already registered is left as it is, so a mount
+    /// retried after a failure registers nothing twice.
+    ///
+    /// Returns `false` when a registration fails or the cache has no scratch
+    /// page (cache init never ran); every transfer through an unregistered
+    /// buffer fails, so the mount fails with it.
+    pub fn register_regions(block_dev: u64, ipc_buf: *mut u64) -> bool
+    {
+        BLOCK_DEV.store(block_dev, Ordering::Release);
+        SCRATCH_MEMORY
+            .get()
+            .is_some_and(|scratch| register_buffer(scratch, block_dev, ipc_buf))
+            && RUN_BUFFER
+                .get()
+                .is_none_or(|run| register_buffer(run, block_dev, ipc_buf))
+    }
+
     /// Set the sector size, the device's logical block size. Mount calls it
     /// once, before the first read; every cached page is keyed and laid out
     /// in this unit.
@@ -534,7 +558,7 @@ impl PageCache
     /// cache can still take stays free: a page cap for each slot without a
     /// page, a per-read ancestor for every slot, the quarantine's
     /// replacements, and [`RUN_TIME_CSPACE_HEADROOM`] (the init funding,
-    /// less the slot pages, the scratch page and the run buffer already held).
+    /// less the slot pages and the device buffers' caps already held).
     /// Called before `FS_SESSION` records a session's liveness cap and before
     /// `FS_OPEN` records an open's release SEND, which hold slots for the
     /// session's or the open's lifetime, so the `CSpace` grows with the
@@ -567,9 +591,8 @@ impl PageCache
             .unwrap_or_default()
     }
 
-    /// Slots that hold a page, counting one whose cap a failed fill lost,
-    /// whose VA still maps its page: the count kept as slots take and give
-    /// back pages, so reading it costs the same however many slots there are.
+    /// Slots that hold a page: the count kept as slots take and give back
+    /// pages, so reading it costs the same however many slots there are.
     fn pages_held(&self) -> usize
     {
         self.pages.load(Ordering::Acquire)
@@ -648,9 +671,8 @@ impl PageCache
 
     /// Give memmgr back the pages the cache holds idle (module docs § Release
     /// under memory pressure): the page of each slot that no reference holds
-    /// and no client maps, but the `RELEASE_KEEP` most recently used, the page
-    /// of each slot whose cap a failed fill lost, and every spare page of the
-    /// quarantine. Returns how many pages memmgr took back. Called only by the dispatch thread,
+    /// and no client maps, but the `RELEASE_KEEP` most recently used, and
+    /// every spare page of the quarantine. Returns how many pages memmgr took back. Called only by the dispatch thread,
     /// the only one that takes a slot reference or gives a slot a page; the
     /// eviction worker only drops references, so a slot found unreferenced
     /// stays so for the call.
@@ -714,10 +736,9 @@ impl PageCache
     /// region id: unmap it from the slot's VA and delete its cap, when it has
     /// one. `None`, the slot unchanged, when the slot has no page, a reference
     /// holds it, or it is still marked exposed: [`Self::release_idle_pages`]
-    /// cleared the mark of every idle page the cache alone maps. A slot whose
-    /// cap a failed fill lost gives its page back too: its VA still maps the
-    /// page, which no pick or miss reuses. A failed unmap leaves the slot its
-    /// page with no sector run, which the next miss fills.
+    /// cleared the mark of every idle page the cache alone maps. A failed
+    /// unmap leaves the slot its page with no sector run, which the next miss
+    /// fills.
     fn take_idle_page(&self, idx: usize, slot: &CacheSlot) -> Option<u64>
     {
         let cap = slot.memory_cap.load(Ordering::Acquire);
@@ -753,10 +774,10 @@ impl PageCache
     ///
     /// Returns `false` when `data` is shorter than a sector, and as
     /// [`Self::write_run`] does.
-    pub fn write_sector(&self, lba: u64, block_dev: u64, data: &[u8], ipc_buf: *mut u64) -> bool
+    pub fn write_sector(&self, lba: u64, data: &[u8], ipc_buf: *mut u64) -> bool
     {
         data.get(..self.sector_bytes())
-            .is_some_and(|sector| self.write_run(lba, block_dev, sector, ipc_buf))
+            .is_some_and(|sector| self.write_run(lba, sector, ipc_buf))
     }
 
     /// Write a run of contiguous sectors from `lba` on, `data` holding their
@@ -768,8 +789,8 @@ impl PageCache
     /// updates them in place within the cached pages (so any outstanding
     /// `FS_READ_MEMORY` cap aliasing a page observes the new bytes
     /// immediately), then copies the run packed into the scratch page and
-    /// issues one `BLK_WRITE_FROM_MEMORY` of its sectors against the block
-    /// device. When the write fails, every cached sector of the run is put
+    /// issues one `BLK_WRITE_REGION` of its sectors through the scratch
+    /// page's region. When the write fails, every cached sector of the run is put
     /// back to its bytes before the call once the reply arrives, so a later
     /// read of the cache sees no write the device refused; the device may
     /// still have taken some or all of the run, which only
@@ -783,7 +804,7 @@ impl PageCache
     /// than a page, when no memory holds the run's prior bytes, on cache
     /// acquire failure, missing scratch page (cache init never ran), or
     /// block-driver error.
-    pub fn write_run(&self, lba: u64, block_dev: u64, data: &[u8], ipc_buf: *mut u64) -> bool
+    pub fn write_run(&self, lba: u64, data: &[u8], ipc_buf: *mut u64) -> bool
     {
         let len = self.sector_bytes();
         let Some(scratch) = SCRATCH_MEMORY.get()
@@ -808,7 +829,7 @@ impl PageCache
             return false;
         }
         previous.resize(data.len(), 0);
-        let Some(held) = self.acquire_run_pages(lba, count, block_dev, ipc_buf)
+        let Some(held) = self.acquire_run_pages(lba, count, ipc_buf)
         else
         {
             return false;
@@ -846,12 +867,11 @@ impl PageCache
             core::ptr::copy_nonoverlapping(data.as_ptr(), scratch.va as *mut u8, data.len());
         }
 
-        let ok = transfer_via_block_dev(
+        let ok = region_transfer(
             scratch,
-            blk_labels::BLK_WRITE_FROM_MEMORY,
+            blk_labels::BLK_WRITE_REGION,
             lba,
             count as u64,
-            block_dev,
             ipc_buf,
         );
         if !ok
@@ -871,13 +891,7 @@ impl PageCache
     /// Acquire the cache pages holding the `count` sectors from `lba` on, at
     /// most a page of them, so at most two pages; `None`, with no reference
     /// taken, when a page cannot be acquired or the run's end overflows.
-    fn acquire_run_pages(
-        &self,
-        lba: u64,
-        count: usize,
-        block_dev: u64,
-        ipc_buf: *mut u64,
-    ) -> Option<RunPages>
+    fn acquire_run_pages(&self, lba: u64, count: usize, ipc_buf: *mut u64) -> Option<RunPages>
     {
         let last = u64::try_from(count)
             .ok()
@@ -885,7 +899,7 @@ impl PageCache
             .and_then(|n| lba.checked_add(n))?;
         let (first_base, _) = self.page_of(lba);
         let (last_base, _) = self.page_of(last);
-        let first = self.acquire_page(first_base, block_dev, ipc_buf)?;
+        let first = self.acquire_page(first_base, ipc_buf)?;
         if last_base == first_base
         {
             return Some(RunPages {
@@ -893,7 +907,7 @@ impl PageCache
                 len: 1,
             });
         }
-        let Some(second) = self.acquire_page(last_base, block_dev, ipc_buf)
+        let Some(second) = self.acquire_page(last_base, ipc_buf)
         else
         {
             self.release(first);
@@ -928,14 +942,13 @@ impl PageCache
     /// The device copy is the one a failed write leaves in doubt: after
     /// [`Self::write_run`] returns `false`, the cache holds the bytes
     /// before the write, and the device holds either those or the new ones.
-    /// One `BLK_READ_INTO_MEMORY` of one sector lands in the scratch page and
-    /// is copied out from there.
+    /// One `BLK_READ_REGION` of one sector lands in the scratch page and is
+    /// copied out from there.
     ///
     /// Returns `false` when `buf` is shorter than a sector, the scratch
     /// page is missing, or the read fails; `buf` and the cache are then
     /// unchanged.
-    pub fn reload_sector(&self, lba: u64, block_dev: u64, buf: &mut [u8], ipc_buf: *mut u64)
-    -> bool
+    pub fn reload_sector(&self, lba: u64, buf: &mut [u8], ipc_buf: *mut u64) -> bool
     {
         let len = self.sector_bytes();
         let Some(scratch) = SCRATCH_MEMORY.get()
@@ -944,14 +957,7 @@ impl PageCache
             return false;
         };
         if buf.len() < len
-            || !transfer_via_block_dev(
-                scratch,
-                blk_labels::BLK_READ_INTO_MEMORY,
-                lba,
-                1,
-                block_dev,
-                ipc_buf,
-            )
+            || !region_transfer(scratch, blk_labels::BLK_READ_REGION, lba, 1, ipc_buf)
         {
             return false;
         }
@@ -982,7 +988,7 @@ impl PageCache
     /// `buf`. Single-call helper for callers that don't need the underlying
     /// memory cap: handles page-fill-on-miss, hit refcounting, and release.
     /// Returns `false` when `buf` is shorter than a sector or the fill fails.
-    pub fn read_sector(&self, lba: u64, block_dev: u64, buf: &mut [u8], ipc_buf: *mut u64) -> bool
+    pub fn read_sector(&self, lba: u64, buf: &mut [u8], ipc_buf: *mut u64) -> bool
     {
         let len = self.sector_bytes();
         if buf.len() < len
@@ -990,7 +996,7 @@ impl PageCache
             return false;
         }
         let (page_base, sector_offset) = self.page_of(lba);
-        let Some(idx) = self.acquire_page(page_base, block_dev, ipc_buf)
+        let Some(idx) = self.acquire_page(page_base, ipc_buf)
         else
         {
             return false;
@@ -1022,14 +1028,9 @@ impl PageCache
     /// Bumps the slot's refcount; the caller must drop it via
     /// [`release_slot`] when done. On any failure path the refcount is
     /// left at its prior value.
-    pub fn acquire_page(
-        &self,
-        page_lba_base: u64,
-        block_dev: u64,
-        ipc_buf: *mut u64,
-    ) -> Option<usize>
+    pub fn acquire_page(&self, page_lba_base: u64, ipc_buf: *mut u64) -> Option<usize>
     {
-        self.acquire_page_run(page_lba_base, 1, block_dev, ipc_buf)
+        self.acquire_page_run(page_lba_base, 1, ipc_buf)
     }
 
     /// [`Self::acquire_page`], filling a miss with up to `pages` consecutive
@@ -1037,30 +1038,25 @@ impl PageCache
     /// fills): the slot returned holds the first, and the others are cached
     /// unreferenced, as recently used. The run is cut to the run buffer's
     /// length ([`Self::run_capacity`]) and stops before the first
-    /// page already cached; a run of one page, or a run read that fails, is
-    /// the single-page fill. The caller names a run only of sectors it
+    /// page already cached; a run read that fails falls back to a run of its
+    /// first page alone. The caller names a run only of sectors it
     /// expects to read next: the pages past the first evict as a miss does.
     pub fn acquire_page_run(
         &self,
         page_lba_base: u64,
         pages: u64,
-        block_dev: u64,
         ipc_buf: *mut u64,
     ) -> Option<usize>
     {
         debug_assert!(page_lba_base.is_multiple_of(self.sectors_per_page().get()));
-        self.get_or_fill(page_lba_base, pages, block_dev, ipc_buf)
+        self.get_or_fill(page_lba_base, pages, ipc_buf)
     }
 
-    /// The most pages one fill reads ([`Self::acquire_page_run`]): the
-    /// run buffer's length while it holds its cap, else 1: the cache has no
-    /// run buffer, or a run read lost its cap.
+    /// The most pages one fill reads ([`Self::acquire_page_run`]): the run
+    /// buffer's length, else 1, the cache having no run buffer.
     pub fn run_capacity() -> u64
     {
-        RUN_BUFFER
-            .get()
-            .filter(|run| run.cap.load(Ordering::Acquire) != 0)
-            .map_or(1, |run| run.pages)
+        RUN_BUFFER.get().map_or(1, |run| run.pages)
     }
 
     /// Whether the page at `page_lba_base` is cached. Takes no reference:
@@ -1077,9 +1073,8 @@ impl PageCache
 
     /// Snapshot the Memory cap currently backing slot `idx`.
     ///
-    /// Returns `0` if the slot is in a degraded state (cap lost on a
-    /// previous fill failure) or `idx` names no slot. Callers must hold a
-    /// refcount on the slot before observing the cap.
+    /// Returns `0` if the slot holds no page or `idx` names no slot. Callers
+    /// must hold a refcount on the slot before observing the cap.
     pub fn slot_memory_cap(&self, idx: usize) -> u64
     {
         self.slots
@@ -1104,13 +1099,7 @@ impl PageCache
         }
     }
 
-    fn get_or_fill(
-        &self,
-        page_lba_base: u64,
-        pages: u64,
-        block_dev: u64,
-        ipc_buf: *mut u64,
-    ) -> Option<usize>
+    fn get_or_fill(&self, page_lba_base: u64, pages: u64, ipc_buf: *mut u64) -> Option<usize>
     {
         if let Some(i) = self.lookup_cached(page_lba_base)
         {
@@ -1133,14 +1122,8 @@ impl PageCache
         // lookup even by stale page-base match.
         self.set_page_base(victim, PAGE_BASE_EMPTY);
         let run = self.uncached_run(page_lba_base, pages);
-        let filled = (run > 1 && self.fill_run(victim, page_lba_base, run, block_dev, ipc_buf))
-            || fill_via_block_dev(
-                slot,
-                page_lba_base,
-                self.sectors_per_page().get(),
-                block_dev,
-                ipc_buf,
-            );
+        let filled = (run > 1 && self.fill_run(victim, page_lba_base, run, ipc_buf))
+            || self.fill_run(victim, page_lba_base, 1, ipc_buf);
         if !filled
         {
             slot.refcount.fetch_sub(1, Ordering::AcqRel);
@@ -1178,24 +1161,21 @@ impl PageCache
         run
     }
 
-    /// Read `run` pages from `page_lba_base` into the run buffer in one
-    /// `BLK_READ_INTO_MEMORY`, copy the first into slot `first`, which the
-    /// caller holds and fills, and cache each later page in a slot of its own
-    /// for as long as one is free or evictable (module docs § Run fills).
-    /// `false`, with no slot changed, when the read fails or the cache has
-    /// no run buffer. `run` is at most [`Self::run_capacity`], and no
-    /// page of the run is cached ([`Self::uncached_run`]).
-    fn fill_run(
-        &self,
-        first: usize,
-        page_lba_base: u64,
-        run: u64,
-        block_dev: u64,
-        ipc_buf: *mut u64,
-    ) -> bool
+    /// Read `run` pages from `page_lba_base` in one `BLK_READ_REGION` into
+    /// the run buffer, or into the scratch page when the cache has no run
+    /// buffer, copy the first into slot `first`, which the caller holds and
+    /// fills, and cache each later page in a slot of its own for as long as
+    /// one is free or evictable (module docs § Run fills). `false`, with no
+    /// slot changed, when the read fails or the buffer is shorter than the
+    /// run. `run` is at most [`Self::run_capacity`], and no page of the run
+    /// is cached ([`Self::uncached_run`]).
+    fn fill_run(&self, first: usize, page_lba_base: u64, run: u64, ipc_buf: *mut u64) -> bool
     {
         let spp = self.sectors_per_page().get();
-        let Some(transfer) = RUN_BUFFER.get().filter(|t| run <= t.pages)
+        let Some(transfer) = RUN_BUFFER
+            .get()
+            .or_else(|| SCRATCH_MEMORY.get())
+            .filter(|t| run <= t.pages)
         else
         {
             return false;
@@ -1205,12 +1185,11 @@ impl PageCache
         {
             return false;
         };
-        if !transfer_via_block_dev(
+        if !region_transfer(
             transfer,
-            blk_labels::BLK_READ_INTO_MEMORY,
+            blk_labels::BLK_READ_REGION,
             page_lba_base,
             sectors,
-            block_dev,
             ipc_buf,
         )
         {
@@ -1258,9 +1237,10 @@ impl PageCache
         true
     }
 
-    /// Copy page `page` of the run buffer into slot `idx`'s page. The
-    /// caller holds a reference on the slot and has read at least `page + 1`
-    /// pages into the buffer.
+    /// Copy page `page` of device buffer `transfer` into slot `idx`'s page:
+    /// the one copy out of the region (module docs, Fill path). The caller
+    /// holds a reference on the slot and has read at least `page + 1` pages
+    /// into the buffer.
     fn copy_from_transfer(&self, transfer: &DeviceBuffer, page: u64, idx: usize)
     {
         let (Some(slot), Some(src)) = (
@@ -1273,8 +1253,8 @@ impl PageCache
             return;
         };
         // SAFETY: `page` is below the pages the buffer maps (a run is at most
-        // its length), so `src` is one mapped page of the process-static
-        // buffer; slot.va maps the slot's page writable for this process, and a
+        // its length), so `src` is one mapped page of a process-static device
+        // buffer, which the device may write but no Rust reference points into; slot.va maps the slot's page writable for this process, and a
         // reference holds the slot, so no other user is inside it. The two are
         // distinct pages.
         unsafe {
@@ -1571,93 +1551,92 @@ impl Quarantine
     }
 }
 
-/// Fill `slot` with `sectors_per_page` consecutive sectors starting at
-/// `page_lba_base`, by issuing one `BLK_READ_INTO_MEMORY` against the
-/// block device.
+/// `label` (`BLK_READ_REGION` or `BLK_WRITE_REGION`) of `sectors` sectors
+/// from `lba`, through device buffer `transfer`'s region (the scratch page
+/// or the run buffer) from its offset 0; `sectors` fit in the buffer. No cap
+/// moves: the request names the region by the cap it is sent on.
 ///
-/// The slot's Memory cap is moved to the driver as `caps[0]` and moved
-/// back in the reply (typically — but not necessarily — to the same
-/// `CSpace` slot index). `slot.memory_cap` is rewritten from
-/// `reply.caps()[0]` on every outcome so the cache and the kernel agree
-/// on where the cap lives. The AS mapping at `slot.va` is unaffected by
-/// the move because mappings are page-table-resident and keyed on the
-/// underlying `MemoryObject`'s physical pages, which the move preserves.
-///
-/// Returns `false` on any failure path (IPC error, driver error, missing
-/// returned cap). On `false`, the slot's `memory_cap` is left at whatever
-/// the kernel put back: the caller invalidates the slot's page base
-/// before calling, so a broken slot is naturally not hit by future
-/// lookups even if its cap is genuinely lost (`memory_cap == 0`).
-fn fill_via_block_dev(
-    slot: &CacheSlot,
-    page_lba_base: u64,
-    sectors_per_page: u64,
-    block_dev: u64,
-    ipc_buf: *mut u64,
-) -> bool
-{
-    let cap = slot.memory_cap.load(Ordering::Acquire);
-    if cap == 0
-    {
-        return false;
-    }
-    let msg = IpcMessage::builder(blk_labels::BLK_READ_INTO_MEMORY)
-        .word(0, page_lba_base)
-        .word(1, sectors_per_page)
-        .cap(cap)
-        .build();
-    // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
-    let Some(reply) = (unsafe { block_call(block_dev, &msg, ipc_buf) })
-    else
-    {
-        // The call failed, and the cap may have gone with the request.
-        // Mark the slot as having no cap so it won't be reused for fills.
-        slot.memory_cap.store(0, Ordering::Release);
-        return false;
-    };
-    let returned = reply.caps().first().copied().unwrap_or(0);
-    slot.memory_cap.store(returned, Ordering::Release);
-    reply.label == blk_errors::SUCCESS && returned != 0
-}
-
-/// Issue `label` (`BLK_READ_INTO_MEMORY` or `BLK_WRITE_FROM_MEMORY`) for
-/// `sectors` sectors from `lba`, with device buffer `transfer` (the scratch
-/// page or the run buffer) as the target or source, from its offset 0;
-/// `sectors` fit in the buffer.
-///
-/// Mirrors [`fill_via_block_dev`]. The buffer's cap is moved out and back
-/// across the call; the returned cap (which may land at a different
-/// `CSpace` index) is restored in `transfer.cap`.
-fn transfer_via_block_dev(
+/// `false` when the buffer is not registered, the call fails, or the driver
+/// refuses the transfer.
+fn region_transfer(
     transfer: &DeviceBuffer,
     label: u64,
     lba: u64,
     sectors: u64,
-    block_dev: u64,
     ipc_buf: *mut u64,
 ) -> bool
 {
-    let cap = transfer.cap.load(Ordering::Acquire);
-    if cap == 0
+    let region = transfer.region.load(Ordering::Acquire);
+    if region == 0
     {
         return false;
     }
     let msg = IpcMessage::builder(label)
-        .word(0, lba)
-        .word(1, sectors)
-        .cap(cap)
+        .word(0, u64::from(ipc::BLK_LABELS_VERSION))
+        .word(1, lba)
+        .word(2, sectors)
+        .word(3, 0)
+        .build();
+    // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
+    unsafe { block_call(region, &msg, ipc_buf) }
+        .is_some_and(|reply| reply.label == blk_errors::SUCCESS)
+}
+
+/// Register device buffer `buffer` with the block device `block_dev`
+/// (`BLK_REGISTER_REGION`, the device reading and writing it), lending the
+/// driver a derivation of its cap, and record the region cap. A buffer
+/// already registered is left as it is. The region's liveness cap is kept and
+/// never deleted, so the registration lasts until the fs exits or vfsd
+/// retires the partition. `false` when the derivation, the call or the
+/// registration fails.
+fn register_buffer(buffer: &DeviceBuffer, block_dev: u64, ipc_buf: *mut u64) -> bool
+{
+    if buffer.region.load(Ordering::Acquire) != 0
+    {
+        return true;
+    }
+    let Ok(lent) = syscall::cap_derive(buffer.cap, syscall::RIGHTS_MEM_MAP_RW)
+    else
+    {
+        return false;
+    };
+    let msg = IpcMessage::builder(blk_labels::BLK_REGISTER_REGION)
+        .word(0, u64::from(ipc::BLK_LABELS_VERSION))
+        .word(1, blk_labels::REGION_DEVICE_READS_WRITES)
+        .cap(lent)
         .build();
     // SAFETY: ipc_buf is the calling thread's registered IPC buffer.
     let Some(reply) = (unsafe { block_call(block_dev, &msg, ipc_buf) })
     else
     {
-        transfer.cap.store(0, Ordering::Release);
+        // The call failed, and the derivation may not have left with it.
+        let _ = syscall::cap_delete(lent);
         return false;
     };
-    let returned = reply.caps().first().copied().unwrap_or(0);
-    transfer.cap.store(returned, Ordering::Release);
-    reply.label == blk_errors::SUCCESS && returned != 0
+    // A refusal deleted the derivation in the driver.
+    match (reply.label, reply.caps())
+    {
+        (blk_errors::SUCCESS, &[region, _liveness]) =>
+        {
+            buffer.region.store(region, Ordering::Release);
+            true
+        }
+        (label, caps) =>
+        {
+            for &cap in caps
+            {
+                let _ = syscall::cap_delete(cap);
+            }
+            std::os::seraph::log!(warn: "BLK_REGISTER_REGION refused (label={label})");
+            false
+        }
+    }
 }
+
+/// The block device capability of the mount, set by
+/// [`PageCache::register_regions`]: the one besides the region caps that
+/// [`block_call`] asks about when a call fails.
+static BLOCK_DEV: AtomicU64 = AtomicU64::new(0);
 
 /// Set once a block call finds the block device capability revoked
 /// ([`block_call`]); never cleared, since a revoked capability does not
@@ -1691,22 +1670,25 @@ pub fn block_call_totals() -> (Duration, u64)
     )
 }
 
-/// Every request fatfs sends its block device: `msg` on `block_dev`, or
-/// `None` when the call fails or the device is gone ([`device_gone`]).
-/// The call's time goes into [`block_call_totals`].
+/// Every request fatfs sends its block device: `msg` on `cap`, the block
+/// device capability or a region cap of it, or `None` when the call fails or
+/// the device is gone ([`device_gone`]). The call's time goes into
+/// [`block_call_totals`].
 ///
-/// A failed call is told apart by the block capability itself. Once it
-/// names nothing (`InvalidCapability` from `SYS_CAP_INFO`), its holder
-/// revoked it: the device is gone for good, so the failure is logged once,
+/// A failed call is told apart by the capability it was sent on and the
+/// block capability ([`BLOCK_DEV`]). Once either names nothing
+/// (`InvalidCapability` from `SYS_CAP_INFO`), the device was taken away:
+/// vfsd revokes the block capability and retires its partition, which revokes
+/// the region caps (services/fs/docs/fs-driver-protocol.md § Loss of the
+/// block device). The device is gone for good, so the failure is logged once,
 /// [`device_gone`] turns true, and every later block call fails without a
-/// syscall. A failed call through a capability that still names its
+/// syscall. A failed call through capabilities that still name their
 /// endpoint, and an error reply, are transient: the caller answers its
 /// request `IO_ERROR`, as for any failed block access.
 ///
 /// # Safety
 /// `ipc_buf` is the calling thread's registered IPC buffer page.
-pub unsafe fn block_call(block_dev: u64, msg: &IpcMessage, ipc_buf: *mut u64)
--> Option<IpcMessage>
+pub unsafe fn block_call(cap: u64, msg: &IpcMessage, ipc_buf: *mut u64) -> Option<IpcMessage>
 {
     if device_gone()
     {
@@ -1715,7 +1697,7 @@ pub unsafe fn block_call(block_dev: u64, msg: &IpcMessage, ipc_buf: *mut u64)
     let start = Instant::now();
     // SAFETY: the caller guarantees `ipc_buf` is this thread's registered IPC
     // buffer page.
-    let result = unsafe { ipc::ipc_call(block_dev, msg, ipc_buf) };
+    let result = unsafe { ipc::ipc_call(cap, msg, ipc_buf) };
     let nanos = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
     BLOCK_CALL_NANOS.fetch_add(nanos, Ordering::Relaxed);
     BLOCK_CALLS.fetch_add(1, Ordering::Relaxed);
@@ -1724,8 +1706,12 @@ pub unsafe fn block_call(block_dev: u64, msg: &IpcMessage, ipc_buf: *mut u64)
         Ok(reply) => return Some(reply),
         Err(err) => err,
     };
-    if syscall::cap_info(block_dev, syscall::CAP_INFO_TAG_RIGHTS)
-        == Err(SyscallError::InvalidCapability as i64)
+    let revoked = |cap: u64| {
+        cap != 0
+            && syscall::cap_info(cap, syscall::CAP_INFO_TAG_RIGHTS)
+                == Err(SyscallError::InvalidCapability as i64)
+    };
+    if revoked(cap) || revoked(BLOCK_DEV.load(Ordering::Acquire))
     {
         std::os::seraph::log!(error: "block device capability revoked (call err={err}); exiting");
         DEVICE_GONE.store(true, Ordering::Release);
@@ -1756,9 +1742,10 @@ fn map_device_buffer(page: Page, pages: u64, self_aspace: u64) -> Result<DeviceB
     unsafe { mem_map_funded(page.cap, self_aspace, va, 0, pages, MAP_WRITABLE) }
         .map_err(|_| InitError::Map)?;
     Ok(DeviceBuffer {
-        cap: AtomicU64::new(page.cap),
+        cap: page.cap,
         va,
         pages,
+        region: AtomicU64::new(0),
     })
 }
 

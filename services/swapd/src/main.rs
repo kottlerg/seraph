@@ -10,9 +10,11 @@
 //! its slots with memmgr (`SWAP_REGISTER`), with a SEND on the endpoint
 //! svcmgr provides it, which outlives any one instance, and a Notification
 //! memmgr sends on when a debugger's read wants a chunk on disk. Three threads
-//! each own a buffer, a contiguous grant swapd never maps: memmgr writes a
-//! slot's bytes into one and reads them out of another, and the block driver
-//! moves them to and from the partition, so swapd sees no byte of them.
+//! each own a buffer, a contiguous grant swapd never maps, registered at start
+//! with the block driver as a region the device reads and writes: memmgr
+//! writes a slot's bytes into one and reads them out of another, and the
+//! block driver moves them to and from the partition through the region, so
+//! swapd sees no byte of them.
 //!
 //! * The main thread restores: it receives each fault memmgr redirects to the
 //!   endpoint, reads the fault's slot, hands memmgr the bytes
@@ -31,7 +33,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use ipc::serve::{Reply, next_request};
 use ipc::{IpcMessage, blk_labels, memmgr_errors, memmgr_labels, vfsd_errors, vfsd_labels};
-use layout::{AfterFailedCall, AfterTake, Extent, FaultReply, Geometry, Probe, Transfer};
+use layout::{AfterTake, Extent, FaultReply, Geometry, Transfer};
 use std::os::seraph::thread::BuilderExt;
 use syscall_abi::{
     FAULT_LABEL, FAULT_REDIRECT_WORD, FAULT_REPLY_FORWARD, FAULT_REPLY_RESUME, SyscallError,
@@ -76,8 +78,8 @@ struct Swap
 impl Swap
 {
     /// Whether the partition is lost: the block driver fails every request
-    /// (`DEVICE_FAULT`) or is gone, its cap revoked, so no slot is read or
-    /// written again.
+    /// (`DEVICE_FAULT`) or is gone, the partition cap or a region cap revoked,
+    /// so no slot is read or written again.
     fn lost(&self) -> bool
     {
         self.lost.load(Ordering::Acquire)
@@ -131,9 +133,9 @@ fn main()
         std::os::seraph::log!(warn: "the swap partition holds no slot; swap stays in RAM");
         std::process::exit(0);
     }
-    let restore_buf = buffer();
-    let write_buf = buffer();
-    let want_buf = buffer();
+    let restore_buf = buffer(partition, ipc_buf);
+    let write_buf = buffer(partition, ipc_buf);
+    let want_buf = buffer(partition, ipc_buf);
     let want = want_notification();
     std::os::seraph::thread::touch_stack::<STACK_TOUCH_BYTES>();
     touch_heap();
@@ -211,9 +213,46 @@ fn geometry(partition: u64, ipc_buf: *mut u64) -> Geometry
     })
 }
 
+/// A buffer a thread owns: its grant's Memory cap, which each memmgr request
+/// moves to memmgr and back, and the region cap its block requests are sent
+/// on.
+struct Buffer
+{
+    cap: u64,
+    region: u64,
+}
+
 /// A buffer: a contiguous grant of [`BUF_PAGES`] pages, which swapd never
-/// maps, and which each request moves to memmgr or the block driver and back.
-fn buffer() -> u64
+/// maps, registered as a region on `partition` (`BLK_REGISTER_REGION`, the
+/// device reading and writing it) with a derivation of its cap lent to the
+/// driver. The region's liveness cap is kept and never deleted, so the
+/// region lasts until swapd ends or vfsd retires the partition at its next
+/// hand-out. A refused registration ends swapd with a fault.
+fn buffer(partition: u64, ipc_buf: *mut u64) -> Buffer
+{
+    let cap = grant();
+    let lent = syscall::cap_derive(cap, syscall::RIGHTS_MEM_MAP_RW).unwrap_or_else(|e| {
+        fail(format_args!(
+            "deriving a buffer's lent cap failed (err={e})"
+        ))
+    });
+    let msg = IpcMessage::builder(blk_labels::BLK_REGISTER_REGION)
+        .word(0, u64::from(ipc::BLK_LABELS_VERSION))
+        .word(1, blk_labels::REGION_DEVICE_READS_WRITES)
+        .cap(lent)
+        .build();
+    // SAFETY: ipc_buf is the registered IPC buffer page.
+    let reply = unsafe { ipc::ipc_call(partition, &msg, ipc_buf) }
+        .unwrap_or_else(|e| fail(format_args!("BLK_REGISTER_REGION failed (err={e})")));
+    match (reply.label, reply.caps())
+    {
+        (ipc::blk_errors::SUCCESS, &[region, _liveness]) => Buffer { cap, region },
+        (label, _) => fail(format_args!("BLK_REGISTER_REGION replied {label:#x}")),
+    }
+}
+
+/// A contiguous grant of [`BUF_PAGES`] pages from memmgr.
+fn grant() -> u64
 {
     let pages = BUF_PAGES | (u64::from(memmgr_labels::REQUIRE_CONTIGUOUS) << 32);
     let msg = IpcMessage::builder(memmgr_labels::REQUEST_MEMORY_CAPS)
@@ -276,80 +315,59 @@ fn call(ep: u64, msg: &IpcMessage, what: &str) -> IpcMessage
 }
 
 /// Move `extent` between the partition and the buffer `buf` with the block
-/// label `label`, the reply moving the buffer back into `buf`. Its outcome;
-/// `DEVICE_FAULT` loses the partition. A call that failed is decided by a
-/// probe ([`failed_call`]); a reply without the buffer ends swapd with a
-/// fault, the next instance taking the partition and its buffers again.
-fn transfer(swap: &Swap, label: u64, extent: Extent, buf: &mut u64) -> Transfer
+/// label `label` (`BLK_READ_REGION` or `BLK_WRITE_REGION`), sent on the
+/// buffer's region cap from its offset 0. Its outcome; `DEVICE_FAULT` loses
+/// the partition.
+///
+/// No cap moves, so a call that fails leaves swapd its buffer. It is told
+/// apart by the caps (services/swapd/docs/operation.md § Disk Failure): a
+/// region cap or partition cap that names nothing any more was revoked, by
+/// devmgr when the driver died or by vfsd's retire of the partition, which
+/// loses the partition; an interrupted call with both live is made again,
+/// queued on the endpoint of a driver that died until devmgr's revoke ends
+/// it; any other failure fails the transfer.
+fn transfer(swap: &Swap, label: u64, extent: Extent, buf: &Buffer) -> Transfer
 {
     let msg = IpcMessage::builder(label)
-        .word(0, extent.lba)
-        .word(1, extent.count)
-        .cap(*buf)
-        .build();
-    // SAFETY: `current_ipc_buf` is the calling thread's registered IPC buffer.
-    let reply =
-        match unsafe { ipc::ipc_call(swap.partition, &msg, std::os::seraph::current_ipc_buf()) }
-        {
-            Ok(reply) => reply,
-            Err(e) => return failed_call(swap, e),
-        };
-    *buf = *reply
-        .caps()
-        .first()
-        .unwrap_or_else(|| fail(format_args!("a block request moved no buffer back")));
-    let outcome = layout::transfer(reply.label);
-    if outcome == Transfer::Lost
-    {
-        swap.lose();
-    }
-    outcome
-}
-
-/// After a block request failed with `err`, its buffer perhaps the
-/// driver's: probe the partition with a call that lends no buffer
-/// (`BLK_GET_GEOMETRY`) until the probe shows whether the driver lives
-/// ([`layout::after_probe`]). A driver that died holding the request wakes
-/// it before devmgr revokes its endpoint; the probe then waits on the
-/// endpoint until the revoke ends it. A live driver ends swapd with a fault,
-/// and a gone one loses the partition.
-fn failed_call(swap: &Swap, err: i64) -> Transfer
-{
-    let probe = IpcMessage::builder(blk_labels::BLK_GET_GEOMETRY)
         .word(0, u64::from(ipc::BLK_LABELS_VERSION))
+        .word(1, extent.lba)
+        .word(2, extent.count)
+        .word(3, 0)
         .build();
+    let gone = |cap: u64| syscall::cap_info(cap, syscall::CAP_INFO_TAG_RIGHTS).is_err();
     loop
     {
         // SAFETY: `current_ipc_buf` is the calling thread's registered IPC buffer.
-        let outcome =
-            unsafe { ipc::ipc_call(swap.partition, &probe, std::os::seraph::current_ipc_buf()) };
-        let shown = match outcome
+        match unsafe { ipc::ipc_call(buf.region, &msg, std::os::seraph::current_ipc_buf()) }
         {
-            Ok(_) => Probe::Replied,
-            Err(_) if syscall::cap_info(swap.partition, syscall::CAP_INFO_TAG_RIGHTS).is_err() =>
+            Ok(reply) =>
             {
-                Probe::CapGone
+                let outcome = layout::transfer(reply.label);
+                if outcome == Transfer::Lost
+                {
+                    swap.lose();
+                }
+                return outcome;
             }
-            Err(e) if e == SyscallError::Interrupted as i64 => Probe::Interrupted,
-            Err(_) => Probe::Failed,
-        };
-        match layout::after_probe(shown)
-        {
-            AfterFailedCall::Restart => fail(format_args!("a block request failed (err={err})")),
-            AfterFailedCall::Lose =>
+            Err(_) if gone(buf.region) || gone(swap.partition) =>
             {
                 swap.lose();
                 return Transfer::Lost;
             }
-            AfterFailedCall::ProbeAgain =>
+            Err(e) if e == SyscallError::Interrupted as i64 =>
             {}
+            Err(e) =>
+            {
+                std::os::seraph::log!(warn: "a block request failed (err={e})");
+                return Transfer::Failed;
+            }
         }
     }
 }
 
 /// Read the bytes `word` names into `buf`, at most [`layout::READ_TRIES`]
 /// times; whether they were read.
-fn read_slot(swap: &Swap, word: u64, buf: &mut u64) -> bool
+fn read_slot(swap: &Swap, word: u64, buf: &Buffer) -> bool
 {
     let Some(extent) = swap.geometry.word_extent(word)
     else
@@ -362,7 +380,7 @@ fn read_slot(swap: &Swap, word: u64, buf: &mut u64) -> bool
         {
             return false;
         }
-        match transfer(swap, blk_labels::BLK_READ_INTO_MEMORY, extent, buf)
+        match transfer(swap, blk_labels::BLK_READ_REGION, extent, buf)
         {
             Transfer::Done => return true,
             Transfer::Failed =>
@@ -374,15 +392,15 @@ fn read_slot(swap: &Swap, word: u64, buf: &mut u64) -> bool
 }
 
 /// `SWAP_RESTORE` of `word` with the bytes `buf` holds: memmgr's reply
-/// label and word 0, the reply moving the buffer back.
-fn swap_restore(swap: &Swap, word: u64, buf: &mut u64) -> (u64, u64)
+/// label and word 0, the reply moving the buffer's cap back.
+fn swap_restore(swap: &Swap, word: u64, buf: &mut Buffer) -> (u64, u64)
 {
     let msg = IpcMessage::builder(memmgr_labels::SWAP_RESTORE)
         .word(0, word)
-        .cap(*buf)
+        .cap(buf.cap)
         .build();
     let reply = call(swap.memmgr, &msg, "SWAP_RESTORE");
-    *buf = *reply
+    buf.cap = *reply
         .caps()
         .first()
         .unwrap_or_else(|| fail(format_args!("SWAP_RESTORE moved no buffer back")));
@@ -391,7 +409,7 @@ fn swap_restore(swap: &Swap, word: u64, buf: &mut u64) -> (u64, u64)
 
 /// Restore the chunk `word` names: read its slot and hand memmgr the bytes.
 /// The reply its held fault takes.
-fn restore(swap: &Swap, word: u64, buf: &mut u64) -> FaultReply
+fn restore(swap: &Swap, word: u64, buf: &mut Buffer) -> FaultReply
 {
     if !read_slot(swap, word, buf)
     {
@@ -405,7 +423,7 @@ fn restore(swap: &Swap, word: u64, buf: &mut u64) -> FaultReply
 /// restore each fault memmgr redirected ([`REDIRECT_BADGE`]), resuming or
 /// forwarding it. Any other message is answered `FAULT_REPLY_FORWARD`, its
 /// caps deleted.
-fn serve_faults(swap: &Swap, recv: u64, mut buf: u64, ipc_buf: *mut u64) -> !
+fn serve_faults(swap: &Swap, recv: u64, mut buf: Buffer, ipc_buf: *mut u64) -> !
 {
     let mut guard = ipc::recv_guard::RecvGuard::new(recv_diag);
     let mut slot = Reply::new();
@@ -474,7 +492,7 @@ fn recv_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
 /// changes nothing. The wait goes through a receive guard
 /// (docs/ipc-design.md § Receive-Failure Policy), so a wait that keeps
 /// failing ends swapd ([`recv_diag`]) instead of spinning.
-fn serve_wants(swap: &Swap, want: u64, mut buf: u64) -> !
+fn serve_wants(swap: &Swap, want: u64, mut buf: Buffer) -> !
 {
     let take = IpcMessage::new(memmgr_labels::SWAP_WANTED);
     let mut guard = ipc::recv_guard::RecvGuard::new(recv_diag);
@@ -502,7 +520,7 @@ fn serve_wants(swap: &Swap, want: u64, mut buf: u64) -> !
 /// The write-out thread's loop: while memmgr's level reads `CRITICAL`, take
 /// a chunk into `buf`, write it to its slot, and end the write; else wait on
 /// the pressure Notification `pressure` for a change of the level.
-fn write_out(swap: &Swap, pressure: u64, mut buf: u64) -> !
+fn write_out(swap: &Swap, pressure: u64, mut buf: Buffer) -> !
 {
     let mut empty: u32 = 0;
     let mut unwritten_logged = false;
@@ -521,10 +539,10 @@ fn write_out(swap: &Swap, pressure: u64, mut buf: u64) -> !
             continue;
         }
         let msg = IpcMessage::builder(memmgr_labels::SWAP_TAKE)
-            .cap(buf)
+            .cap(buf.cap)
             .build();
         let reply = call(swap.memmgr, &msg, "SWAP_TAKE");
-        buf = *reply
+        buf.cap = *reply
             .caps()
             .first()
             .unwrap_or_else(|| fail(format_args!("SWAP_TAKE moved no buffer back")));
@@ -533,7 +551,7 @@ fn write_out(swap: &Swap, pressure: u64, mut buf: u64) -> !
             AfterTake::Write =>
             {
                 empty = 0;
-                let outcome = write_slot(swap, reply.word(0), reply.word(1), &mut buf);
+                let outcome = write_slot(swap, reply.word(0), reply.word(1), &buf);
                 if let Some(wait) = layout::after_write(outcome)
                 {
                     if !unwritten_logged
@@ -573,13 +591,13 @@ fn write_out(swap: &Swap, pressure: u64, mut buf: u64) -> !
 /// or holds a raw chunk raw again on its runs.
 /// The write's outcome, `Failed` for a slot word that names no slot of the
 /// partition.
-fn write_slot(swap: &Swap, slot: u64, len: u64, buf: &mut u64) -> Transfer
+fn write_slot(swap: &Swap, slot: u64, len: u64, buf: &Buffer) -> Transfer
 {
     let outcome = u32::try_from(slot)
         .ok()
         .and_then(|slot| swap.geometry.extent(slot, len))
         .map_or(Transfer::Failed, |extent| {
-            transfer(swap, blk_labels::BLK_WRITE_FROM_MEMORY, extent, buf)
+            transfer(swap, blk_labels::BLK_WRITE_REGION, extent, buf)
         });
     let written = outcome == Transfer::Done;
     let msg = IpcMessage::builder(memmgr_labels::SWAP_DONE)

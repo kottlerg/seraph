@@ -152,8 +152,10 @@ vfsd/
   on the same SEND: the PCI function devmgr bound its driver to, kept with
   the disk and logged; the boot-disk identification reads it),
   and parses each disk's GPT
-  partition table through one scratch memory cap reused across the reads (replaced from memmgr
-  before the next disk when a failed read left it lost), keeping every
+  partition table through one scratch page reused across disks: per disk it registers the page on
+  the whole-disk cap (`BLK_REGISTER_REGION`), reads each sector with `BLK_READ_REGION`, copies it
+  out and unregisters the region when the disk's discovery ends (a refused registration leaves that
+  disk with no partitions, logged), keeping every
   used entry of each header's `num_parts`-entry array, at most
   `gpt::MAX_PARTITIONS` (256), from the primary GPT or, when the primary
   fails its CRC32 or `MyLBA` checks or holds more used entries than that,

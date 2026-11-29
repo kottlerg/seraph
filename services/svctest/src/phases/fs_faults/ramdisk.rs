@@ -80,17 +80,13 @@ pub enum Fault
     FailAfterWrite,
     /// A read is reported failed and fills nothing.
     FailRead,
-    /// A read is reported failed, fills nothing, and keeps the page cap it
-    /// carried: the device deletes it, and the reply carries no cap. A region
-    /// read is only reported failed: the region keeps its cap.
-    LoseCap,
 }
 
 impl Fault
 {
     fn direction(self) -> Direction
     {
-        if matches!(self, Fault::FailRead | Fault::LoseCap)
+        if self == Fault::FailRead
         {
             Direction::Read
         }
@@ -453,7 +449,7 @@ pub fn serve(ep: u64, disk: &SharedDisk)
             let _ = unsafe { ipc::ipc_reply(&IpcMessage::new(0), ipc_buf) };
             return;
         }
-        let mut cap = msg.caps().first().copied().unwrap_or(0);
+        let cap = msg.caps().first().copied().unwrap_or(0);
         for &extra in msg.caps().iter().skip(1)
         {
             let _ = syscall::cap_delete(extra);
@@ -489,7 +485,7 @@ pub fn serve(ep: u64, disk: &SharedDisk)
                 disk,
                 aspace,
                 va,
-                &mut cap,
+                cap,
                 msg.word(0),
                 msg.word(1),
                 Direction::Read,
@@ -499,7 +495,7 @@ pub fn serve(ep: u64, disk: &SharedDisk)
                 disk,
                 aspace,
                 va,
-                &mut cap,
+                cap,
                 msg.word(0),
                 msg.word(1),
                 Direction::Write,
@@ -633,12 +629,11 @@ fn region_transfer(
     {
         return blk_errors::INVALID_MEMORY_CAP;
     }
-    let mut memory = region.memory;
     transfer(
         disk,
         aspace,
         va,
-        &mut memory,
+        region.memory,
         msg.word(1),
         count,
         direction,
@@ -646,11 +641,10 @@ fn region_transfer(
     )
 }
 
-/// Copy `count` sectors at `lba` between the disk and the pages `*cap` names,
+/// Copy `count` sectors at `lba` between the disk and the pages `cap` names,
 /// from byte `at` of them for a region transfer and from the start
 /// otherwise, in `direction`, unless an armed fault says otherwise. Returns
-/// the reply label; `*cap` is 0 when the fault deleted the cap, so the reply
-/// carries none, which a region transfer's fault never does.
+/// the reply label.
 #[expect(
     clippy::too_many_arguments,
     reason = "the server's scratch range, the cap and the request's words; a struct would only \
@@ -660,7 +654,7 @@ fn transfer(
     disk: &SharedDisk,
     aspace: u64,
     va: u64,
-    cap: &mut u64,
+    cap: u64,
     lba: u64,
     count: u64,
     direction: Direction,
@@ -672,7 +666,7 @@ fn transfer(
     {
         return blk_errors::OUT_OF_BOUNDS;
     };
-    if *cap == 0 || count == 0 || count > MAX_SECTORS_PER_REQUEST
+    if cap == 0 || count == 0 || count > MAX_SECTORS_PER_REQUEST
     {
         return blk_errors::INVALID_MEMORY_CAP;
     }
@@ -688,16 +682,6 @@ fn transfer(
     let fault = disk.take_fault(lba, direction);
     if matches!(fault, Some(Fault::DropWrite | Fault::FailRead))
     {
-        return blk_errors::DEVICE_STATUS_IOERR;
-    }
-    if fault == Some(Fault::LoseCap) && at.is_some()
-    {
-        return blk_errors::DEVICE_STATUS_IOERR;
-    }
-    if fault == Some(Fault::LoseCap)
-    {
-        let _ = syscall::cap_delete(*cap);
-        *cap = 0;
         return blk_errors::DEVICE_STATUS_IOERR;
     }
     let prot = match direction
@@ -722,9 +706,8 @@ fn transfer(
     // at a time: VA no Rust object or IPC page occupies; `pages` of them,
     // at most `RUN_PAGES + 1` (a run of sectors from inside a page), are
     // mapped.
-    let mapped = unsafe {
-        std::os::seraph::mem_map_funded(*cap, aspace, va, first_page, pages as u64, prot)
-    };
+    let mapped =
+        unsafe { std::os::seraph::mem_map_funded(cap, aspace, va, first_page, pages as u64, prot) };
     if let Err(e) = mapped
     {
         // A map refused part-way can leave the pages before the failing one

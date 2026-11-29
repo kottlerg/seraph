@@ -199,7 +199,6 @@ pub struct FatfsBackend<'a>
 {
     state: &'a mut FatState,
     cache: &'a PageCache,
-    block_dev: u64,
     ipc_buf: *mut u64,
     nodes: &'a mut NodeTable,
 }
@@ -209,7 +208,6 @@ impl<'a> FatfsBackend<'a>
     pub fn new(
         state: &'a mut FatState,
         cache: &'a PageCache,
-        block_dev: u64,
         ipc_buf: *mut u64,
         nodes: &'a mut NodeTable,
     ) -> Self
@@ -217,7 +215,6 @@ impl<'a> FatfsBackend<'a>
         Self {
             state,
             cache,
-            block_dev,
             ipc_buf,
             nodes,
         }
@@ -292,7 +289,6 @@ impl NamespaceBackend for FatfsBackend<'_>
             name,
             self.state,
             self.cache,
-            self.block_dev,
             self.ipc_buf,
         )
         .ok_or(NsError::NotFound)?;
@@ -342,7 +338,6 @@ impl NamespaceBackend for FatfsBackend<'_>
             u64::from(idx),
             self.state,
             self.cache,
-            self.block_dev,
             self.ipc_buf,
         )
         else

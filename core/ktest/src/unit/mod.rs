@@ -26,6 +26,7 @@ pub mod init_layout;
 pub mod ipc;
 pub mod klog;
 pub mod locked_windows;
+pub mod memory_write;
 pub mod memory_zero;
 pub mod mm;
 pub mod notification;
@@ -508,6 +509,40 @@ pub fn run_all(ctx: &TestContext)
     run_test!(
         "memory_zero::zero_takes_interrupts",
         memory_zero::zero_takes_interrupts(ctx)
+    );
+
+    // ── Kernel write of a Memory cap's pages (SYS_MEMORY_WRITE) ───────────────
+    run_test!(
+        "memory_write::writes_the_range_and_nothing_else",
+        memory_write::writes_the_range_and_nothing_else(ctx)
+    );
+    run_test!(
+        "memory_write::a_source_fault_returns_the_pages_before_it",
+        memory_write::a_source_fault_returns_the_pages_before_it(ctx)
+    );
+    run_test!(
+        "memory_write::refuses_without_map_and_write",
+        memory_write::refuses_without_map_and_write(ctx)
+    );
+    run_test!(
+        "memory_write::refuses_a_malformed_range",
+        memory_write::refuses_a_malformed_range(ctx)
+    );
+    run_test!(
+        "memory_write::refuses_a_bad_source",
+        memory_write::refuses_a_bad_source(ctx)
+    );
+    run_test!(
+        "memory_write::refuses_below_the_retype_cursor",
+        memory_write::refuses_below_the_retype_cursor(ctx)
+    );
+    run_test!(
+        "memory_write::refuses_a_deleted_handle",
+        memory_write::refuses_a_deleted_handle(ctx)
+    );
+    run_test!(
+        "memory_write::a_source_overlapping_the_destination_copies_in_ascending_order",
+        memory_write::a_source_overlapping_the_destination_copies_in_ascending_order(ctx)
     );
 
     // ── Notification syscalls ───────────────────────────────────────────────────────

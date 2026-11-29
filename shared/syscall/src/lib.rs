@@ -63,16 +63,17 @@ use syscall_abi::{
     SYS_IPC_REPLY, SYS_IPC_REPLY_RECV, SYS_IRQ_ACK, SYS_IRQ_MSG_ALLOC, SYS_IRQ_REGISTER,
     SYS_IRQ_REMAP, SYS_IRQ_ROUTE, SYS_IRQ_SPLIT, SYS_KERNEL_LOG_BIND, SYS_KERNEL_LOG_READ,
     SYS_MEM_MAP, SYS_MEM_PROTECT, SYS_MEM_UNMAP, SYS_MEMORY_MERGE, SYS_MEMORY_SPLIT,
-    SYS_MEMORY_ZERO, SYS_MMIO_MAP, SYS_MMIO_MERGE, SYS_MMIO_SPLIT, SYS_NOTIFICATION_SEND,
-    SYS_NOTIFICATION_WAIT, SYS_PMU_BIND, SYS_PMU_CONFIGURE, SYS_PMU_INFO, SYS_SBI_CALL,
-    SYS_SCHED_SPLIT, SYS_SYSTEM_INFO, SYS_THREAD_BIND_NOTIFICATION, SYS_THREAD_CONFIGURE,
-    SYS_THREAD_EXIT, SYS_THREAD_GET_FAULT_HANDLER, SYS_THREAD_INHERIT_FAULT_HANDLER,
-    SYS_THREAD_LIST_PAGES, SYS_THREAD_POST_UPCALL, SYS_THREAD_READ_EXT_REGS, SYS_THREAD_READ_MEM,
-    SYS_THREAD_READ_REGS, SYS_THREAD_SET_AFFINITY, SYS_THREAD_SET_FAULT_HANDLER,
-    SYS_THREAD_SET_PRIORITY, SYS_THREAD_SET_RUN_LIMIT, SYS_THREAD_SET_UPCALL_MASK,
-    SYS_THREAD_SLEEP, SYS_THREAD_START, SYS_THREAD_STOP, SYS_THREAD_WRITE_MEM,
-    SYS_THREAD_WRITE_REGS, SYS_THREAD_YIELD, SYS_WAIT_SET_ADD, SYS_WAIT_SET_REMOVE,
-    SYS_WAIT_SET_WAIT, SyscallError, ipc_delivered_cap_count, ipc_delivered_data_count,
+    SYS_MEMORY_WRITE, SYS_MEMORY_ZERO, SYS_MMIO_MAP, SYS_MMIO_MERGE, SYS_MMIO_SPLIT,
+    SYS_NOTIFICATION_SEND, SYS_NOTIFICATION_WAIT, SYS_PMU_BIND, SYS_PMU_CONFIGURE, SYS_PMU_INFO,
+    SYS_SBI_CALL, SYS_SCHED_SPLIT, SYS_SYSTEM_INFO, SYS_THREAD_BIND_NOTIFICATION,
+    SYS_THREAD_CONFIGURE, SYS_THREAD_EXIT, SYS_THREAD_GET_FAULT_HANDLER,
+    SYS_THREAD_INHERIT_FAULT_HANDLER, SYS_THREAD_LIST_PAGES, SYS_THREAD_POST_UPCALL,
+    SYS_THREAD_READ_EXT_REGS, SYS_THREAD_READ_MEM, SYS_THREAD_READ_REGS, SYS_THREAD_SET_AFFINITY,
+    SYS_THREAD_SET_FAULT_HANDLER, SYS_THREAD_SET_PRIORITY, SYS_THREAD_SET_RUN_LIMIT,
+    SYS_THREAD_SET_UPCALL_MASK, SYS_THREAD_SLEEP, SYS_THREAD_START, SYS_THREAD_STOP,
+    SYS_THREAD_WRITE_MEM, SYS_THREAD_WRITE_REGS, SYS_THREAD_YIELD, SYS_WAIT_SET_ADD,
+    SYS_WAIT_SET_REMOVE, SYS_WAIT_SET_WAIT, SyscallError, ipc_delivered_cap_count,
+    ipc_delivered_data_count,
 };
 
 pub use syscall_abi::{
@@ -1202,6 +1203,116 @@ pub unsafe fn memory_zero_all(
         // A call that succeeds zeroes at least one page and at most the
         // pages asked for, so the loop advances and ends at `page_count`.
         done = done.saturating_add(zeroed);
+    }
+    Ok(())
+}
+
+/// Copy `page_count` pages of the calling program's memory, from `src_va`,
+/// into `memory_cap` from page `offset_pages`, through the kernel's direct
+/// map, in one call: no mapping of the cap's pages is needed. The cap needs
+/// Map and Write, the range lies at or above the page-rounded retype cursor,
+/// and `src_va` is page-aligned (`core/kernel/docs/syscalls.md`
+/// § `SYS_MEMORY_WRITE` (83)).
+///
+/// Returns the pages written, from `offset_pages` on: `page_count`, or fewer
+/// when the kernel stopped between two 16-page batches so the caller could be
+/// preempted, stopped or given an upcall, or when a source page faulted after
+/// at least one page was written. A short count is part of the contract, not
+/// an error: a caller that ignores it leaves pages unwritten and has a bug.
+/// [`memory_write_all`] calls again until the range is written and is the
+/// wrapper to use.
+///
+/// Pages are copied in ascending order, each read from the source as it
+/// stands when it is read: a source page that is the destination page of the
+/// same index is left unchanged, one that is an earlier destination page
+/// reads what the call wrote there, and a later one what it held before.
+///
+/// # Safety
+/// When a page of the destination range is mapped in the calling program's
+/// own address space, at any address, the call changes the program's memory
+/// under whatever the page holds:
+/// - the range holds no Rust object a store of the source's bytes would make
+///   invalid, and no reference to it is live;
+/// - the range holds no code the program may execute;
+/// - no other access to the range runs concurrently with the call, except a
+///   volatile read, which may see any byte of a word before or after its
+///   store.
+///
+/// # Errors
+/// Returns a negative `i64` error code, only when no page was written:
+/// `InvalidArgument` (`page_count` zero, the range past the cap's end or
+/// overflowing, or below the retype cursor), `InvalidAddress` (`src_va` not
+/// page-aligned, the source range not wholly in the user range, or the first
+/// source page faulted with no fault handler to resolve it),
+/// `InvalidCapability` (also the handle deleted or revoked before the first
+/// batch), `InsufficientRights` (the cap lacks Map or Write), or `OutOfMemory`
+/// (a frame's mapping count is saturated). A batch after the first that fails
+/// its checks, or a source fault after the first page, ends the call with the
+/// count so far; the next call, from there, returns the error.
+#[inline]
+pub unsafe fn memory_write(
+    memory_cap: u64,
+    offset_pages: u64,
+    page_count: u64,
+    src_va: u64,
+) -> Result<u64, i64>
+{
+    // SAFETY: syscall4 issues the raw syscall instruction; the kernel writes
+    // only the cap's frames, which the caller's contract covers, and reads
+    // the source only through its user-copy routines, which recover a fault.
+    let ret = unsafe {
+        syscall4(
+            SYS_MEMORY_WRITE,
+            memory_cap,
+            offset_pages,
+            page_count,
+            src_va,
+        )
+    };
+    if ret < 0
+    {
+        Err(ret)
+    }
+    else
+    {
+        Ok(ret.cast_unsigned())
+    }
+}
+
+/// Copy `page_count` pages from `src_va` into `memory_cap` from page
+/// `offset_pages`, calling [`memory_write`] again from where each call stopped
+/// until every page is written. A `page_count` of zero writes nothing and
+/// succeeds.
+///
+/// # Safety
+/// As [`memory_write`].
+///
+/// # Errors
+/// As [`memory_write`]. An error from a call after the first leaves the pages
+/// before the failing one written and the rest as they were.
+#[inline]
+pub unsafe fn memory_write_all(
+    memory_cap: u64,
+    offset_pages: u64,
+    page_count: u64,
+    src_va: u64,
+) -> Result<(), i64>
+{
+    let mut done = 0;
+    while done < page_count
+    {
+        // SAFETY: the caller's contract, over a part of its range.
+        let written = unsafe {
+            memory_write(
+                memory_cap,
+                offset_pages.saturating_add(done),
+                page_count.saturating_sub(done),
+                src_va.saturating_add(done.saturating_mul(syscall_abi::PAGE_SIZE)),
+            )
+        }?;
+        // A call that succeeds writes at least one page and at most the
+        // pages asked for, so the loop advances and ends at `page_count`.
+        done = done.saturating_add(written);
     }
     Ok(())
 }

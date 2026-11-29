@@ -285,8 +285,9 @@ fn requested_rights(prot_bits: u64) -> crate::cap::slot::Rights
 }
 
 /// Frame-map pins over a span of frames, held by `sys_mem_map`, and by each
-/// batch of `sys_memory_zero`, from before the retype-cursor check until the
-/// stores are done, and dropped (each count lowered) when the guard drops.
+/// batch of a direct-map store (`store_batch`), from before the retype-cursor
+/// check until the stores are done, and dropped (each count lowered) when the
+/// guard drops.
 #[cfg(not(test))]
 struct FramePins
 {
@@ -307,7 +308,7 @@ impl FramePins
     /// `OutOfMemory` when a frame's count is saturated; nothing stays pinned.
     #[expect(
         clippy::inline_always,
-        reason = "SYS_MEM_MAP and each SYS_MEMORY_ZERO batch pin; out of line, every map pays a \
+        reason = "SYS_MEM_MAP and each direct-map store batch pin; out of line, every map pays a \
                   call, a frame and the callee-saved spills of the loop"
     )]
     #[inline(always)]
@@ -1343,99 +1344,175 @@ pub fn sys_memory_merge(_tf: &mut TrapFrame) -> Result<u64, SyscallError>
     Err(SyscallError::NotSupported)
 }
 
-// ── SYS_MEMORY_ZERO ───────────────────────────────────────────────────────────
+// ── SYS_MEMORY_ZERO and SYS_MEMORY_WRITE ─────────────────────────────────────
 
-/// Pages one batch of `SYS_MEMORY_ZERO` zeroes: the kernel's clear batch
-/// (`cap::retype::CLEAR_BATCH_PAGES`), so the call keeps interrupts masked
-/// no longer than a free's clear does.
-const ZERO_BATCH_PAGES: usize = crate::cap::retype::CLEAR_BATCH_PAGES;
+/// Pages one batch of a direct-map store (`SYS_MEMORY_ZERO`,
+/// `SYS_MEMORY_WRITE`) covers: the kernel's clear batch
+/// (`cap::retype::CLEAR_BATCH_PAGES`), so a call masks interrupts for one
+/// batch's stores at a time, a zero no longer than a free's clear does.
+const STORE_BATCH_PAGES: usize = crate::cap::retype::CLEAR_BATCH_PAGES;
 
-/// The return-work bits on which `SYS_MEMORY_ZERO` stops between two batches
-/// whatever else holds, and returns the pages zeroed so far: the caller is
-/// stopped (`STOPPED`), it has an upcall to take (`UPCALL_SYSCALL`,
+/// The return-work bits on which a direct-map store stops between two
+/// batches whatever else holds, and returns the pages stored so far: the
+/// caller is stopped (`STOPPED`), it has an upcall to take (`UPCALL_SYSCALL`,
 /// `UPCALL_ANY`), or a run-limit fault (`RUN_LIMIT`). The return to user mode
 /// that follows handles each. `PREEMPT` (posted by a local or a remote link,
 /// a stale level, or the wake IPI) stops the call only when a thread queued on
-/// this CPU outranks the caller ([`zero_stops`]): on riscv64 every TLB
+/// this CPU outranks the caller ([`store_stops`]): on riscv64 every TLB
 /// shootdown IPI posts it too, and a set bit without such a thread would end
 /// the call for a return that switches nothing. `RECLAIM` and `SOLE_REF` are
 /// housekeeping that the return makes whenever the call ends, and do not stop
 /// it; nor does `PMU_GRANT`, since the caller reads no counter while in the
-/// kernel and the return applies its grant before it runs in user mode again. A slice expiry posts no bit: a tick that lands in a window between
+/// kernel and the return applies its grant before it runs in user mode again.
+/// A slice expiry posts no bit: a tick that lands in a window between
 /// batches, where preemption is disabled, refills the slice and does not
 /// reschedule (core/kernel/docs/scheduler.md § Kernel-Mode Preemption Points),
 /// so it does not end the call.
-const ZERO_STOP_WORK: u32 = {
+const STORE_STOP_WORK: u32 = {
     use crate::percpu::return_work::{RUN_LIMIT, STOPPED, UPCALL_ANY, UPCALL_SYSCALL};
     STOPPED | UPCALL_SYSCALL | UPCALL_ANY | RUN_LIMIT
 };
 
-/// Pages the next batch of a `SYS_MEMORY_ZERO` zeroes with `remaining` pages
+/// Pages the next batch of a direct-map store covers with `remaining` pages
 /// of the request left: a whole batch, or the rest when it is shorter.
-fn zero_batch_pages(remaining: usize) -> usize
+fn store_batch_pages(remaining: usize) -> usize
 {
-    remaining.min(ZERO_BATCH_PAGES)
+    remaining.min(STORE_BATCH_PAGES)
 }
 
-/// Whether `SYS_MEMORY_ZERO` stops after a batch, given the return-work bits
+/// Whether a direct-map store stops after a batch, given the return-work bits
 /// `pending` on this CPU (`percpu::return_work_pending`): on a bit of
-/// [`ZERO_STOP_WORK`], or on `PREEMPT` when `outranked`, consulted only
+/// [`STORE_STOP_WORK`], or on `PREEMPT` when `outranked`, consulted only
 /// then, says a thread queued on this CPU outranks the caller
 /// (`PerCpuScheduler::outranked`, the test the return's preemption decision
 /// makes first, true for any queued thread while the level is stale).
-fn zero_stops(pending: u32, outranked: impl FnOnce() -> bool) -> bool
+fn store_stops(pending: u32, outranked: impl FnOnce() -> bool) -> bool
 {
-    pending & ZERO_STOP_WORK != 0
+    pending & STORE_STOP_WORK != 0
         || (pending & crate::percpu::return_work::PREEMPT != 0 && outranked())
 }
 
-/// `SYS_MEMORY_ZERO` (79): zero pages of a Memory cap through the kernel's
-/// direct map.
+/// A batch of a direct-map store that did not complete: the whole pages it
+/// stored from its first before it failed, none when its checks failed, and
+/// the error.
+struct BatchFailure<E>
+{
+    /// Whole pages stored, from the batch's first, before the failure.
+    stored: usize,
+    /// What the call returns when no page of it was stored.
+    error: E,
+}
+
+impl<E: From<SyscallError>> From<SyscallError> for BatchFailure<E>
+{
+    /// A batch whose checks failed: it stored nothing.
+    fn from(error: SyscallError) -> Self
+    {
+        Self {
+            stored: 0,
+            error: error.into(),
+        }
+    }
+}
+
+/// The batch loop of a direct-map store of `page_count` pages, nonzero.
 ///
-/// Arguments, return, and errors: `core/kernel/docs/syscalls.md`
-/// § `SYS_MEMORY_ZERO` (79). The range is checked whole against the cap's
-/// size first, so a request past its end zeroes nothing. It is then zeroed in
-/// batches of [`ZERO_BATCH_PAGES`], each checked and committed on its own
-/// ([`zero_batch`]), with no lock and no frame pin held from one batch to the
-/// next. Between two batches the call opens an interrupt window
-/// (`cap::object::interrupt_window`) and then returns the pages zeroed so
-/// far when [`zero_stops`] says the return work wants it; the caller calls
-/// again for the rest. The bits are read only between batches,
-/// so every call zeroes at least one batch and a caller that is always
-/// outranked still advances. A later batch whose checks fail also ends the
-/// call with the count so far, and the next call, starting at that batch,
-/// reports the error.
+/// `batch(done, pages)` stores the `pages` pages from page `done` of the
+/// request, a whole batch or the rest of the request; `stop()`, called only
+/// between two batches, says whether the call returns now. Returns the pages
+/// stored from the request's first: `page_count`, or fewer when `stop` ended
+/// the call or a batch failed after the call stored at least one page, the
+/// failed batch counting the whole pages it stored. `stop` is consulted only
+/// between batches, so a call stores at least one batch unless that batch
+/// fails.
+///
+/// # Errors
+/// The error of a batch that failed before the call stored any page.
+fn store_run<E>(
+    page_count: usize,
+    mut batch: impl FnMut(usize, usize) -> Result<(), BatchFailure<E>>,
+    mut stop: impl FnMut() -> bool,
+) -> Result<usize, E>
+{
+    let mut done: usize = 0;
+    loop
+    {
+        // `done` stays below `page_count` here, so the batch covers a page
+        // at least, and the sums below stay at most `page_count`.
+        let pages = store_batch_pages(page_count.saturating_sub(done));
+        if let Err(failure) = batch(done, pages)
+        {
+            // A batch stores no more than its own pages.
+            done = done.saturating_add(failure.stored.min(pages));
+            if done == 0
+            {
+                return Err(failure.error);
+            }
+            return Ok(done);
+        }
+        done = done.saturating_add(pages);
+        if done >= page_count || stop()
+        {
+            return Ok(done);
+        }
+    }
+}
+
+/// The body `SYS_MEMORY_ZERO` and `SYS_MEMORY_WRITE` share: resolve
+/// `memory_idx` with Map and Write, check that pages
+/// `[offset_pages, offset_pages + page_count)` lie inside the region's
+/// current size, so a request past its end stores nothing, then store them in
+/// batches of [`STORE_BATCH_PAGES`] ([`store_run`]), each checked and
+/// committed on its own ([`store_batch`]), with no lock and no frame pin held
+/// from one batch to the next. Between two batches the call opens an
+/// interrupt window (`cap::object::interrupt_window`) and then returns the
+/// pages stored so far when [`store_stops`] says the return work wants it;
+/// the caller calls again for the rest. The bits are read only between
+/// batches, so every call stores at least one batch unless that batch fails,
+/// and a caller that is always outranked still advances. A later batch whose checks fail also
+/// ends the call with the count so far, and the next call, starting at that
+/// batch, reports the error.
+///
+/// `store(done, dst, len)` stores the batch from page `done` of the request,
+/// as [`store_batch`] gives its store `dst` and `len`.
+///
+/// # Errors
+/// `InvalidArgument` (`page_count` zero, or the range overflows or lies past
+/// the region's end), `InvalidCapability`, `InsufficientRights` (the cap
+/// lacks Map or Write), and the error of a first batch that stored nothing.
 #[cfg(not(test))]
-pub fn sys_memory_zero(tf: UserFrame) -> Result<u64, SyscallError>
+fn store_pages<E: From<SyscallError>>(
+    memory_idx: u64,
+    offset_pages: usize,
+    page_count: usize,
+    mut store: impl FnMut(usize, *mut u8, usize) -> Result<(), BatchFailure<E>>,
+) -> Result<u64, E>
 {
     use crate::cap::object::MemoryObject;
     use crate::cap::slot::MemRights;
     use crate::mm::PAGE_SIZE;
     use crate::syscall::current_tcb;
 
-    let memory_idx = tf.arg(0);
-    let offset_pages = tf.arg(1) as usize;
-    let page_count = tf.arg(2) as usize;
     if page_count == 0
     {
-        return Err(SyscallError::InvalidArgument);
+        return Err(SyscallError::InvalidArgument.into());
     }
 
     // SAFETY: current_tcb() returns current thread; interrupt context ensures it is set.
     let tcb = unsafe { current_tcb() };
     if tcb.is_null()
     {
-        return Err(SyscallError::InvalidCapability);
+        return Err(SyscallError::InvalidCapability.into());
     }
     // SAFETY: tcb validated non-null; cspace set at thread creation.
     let caller_cspace = unsafe { (*tcb).cspace };
     if caller_cspace.is_null()
     {
-        return Err(SyscallError::InvalidCapability);
+        return Err(SyscallError::InvalidCapability.into());
     }
 
-    // Zeroing is what a writable mapping and stores could do: Map and Write,
-    // as SYS_MEM_MAP asks of a writable mapping.
+    // A store is what a writable mapping and stores through it could do: Map
+    // and Write, as SYS_MEM_MAP asks of a writable mapping.
     // SAFETY: caller_cspace validated; lookup_cap checks tag and rights.
     let memory_slot =
         unsafe { super::lookup_cap(caller_cspace, memory_idx, MemRights::MAP | MemRights::WRITE) }?;
@@ -1458,85 +1535,178 @@ pub fn sys_memory_zero(tf: UserFrame) -> Result<u64, SyscallError>
         let _size_guard = crate::cap::object::MemoryReadGuard::acquire(memory_ref);
         if byte_end > memory_ref.size
         {
-            return Err(SyscallError::InvalidArgument);
+            return Err(SyscallError::InvalidArgument.into());
         }
     }
 
-    let mut zeroed: usize = 0;
-    loop
-    {
-        // `zeroed` stays below `page_count` here, and their sum with
-        // `offset_pages` passed the checks above, so neither saturates.
-        let pages = zero_batch_pages(page_count.saturating_sub(zeroed));
-        let first = offset_pages.saturating_add(zeroed);
+    let batch = |done: usize, pages: usize| {
+        // `done` plus `offset_pages` passed the checks above, so the sum
+        // does not saturate.
+        let first = offset_pages.saturating_add(done);
         // SAFETY: caller_cspace is the caller's CSpace, validated above;
-        // memory_ref is the object memory_slot pins.
-        let batch = unsafe {
-            zero_batch(
+        // memory_ref is the object memory_slot pins; no lock is held.
+        unsafe {
+            store_batch(
                 caller_cspace,
                 memory_idx,
                 &memory_slot,
                 memory_ref,
                 first,
                 pages,
+                |dst, len| store(done, dst, len),
             )
-        };
-        if let Err(error) = batch
-        {
-            if zeroed == 0
-            {
-                return Err(error);
-            }
-            break;
         }
-        zeroed = zeroed.saturating_add(pages);
-        if zeroed >= page_count
-        {
-            break;
-        }
+    };
+    let stop = || {
         crate::cap::object::interrupt_window();
         // SAFETY: syscall context, on a CPU whose per-CPU pointer is
         // installed; preemption is enabled again, but a syscall is not
         // preempted, so the word read is this CPU's.
         let pending = unsafe { crate::percpu::return_work_pending() };
-        let outranked = || {
+        store_stops(pending, || {
             // SAFETY: as for the word; the window has closed, so interrupts
             // are masked, as `PerCpuScheduler::outranked` reads them.
             unsafe { crate::percpu::current_scheduler() }.outranked()
-        };
-        if zero_stops(pending, outranked)
-        {
-            break;
-        }
-    }
-    Ok(zeroed as u64)
+        })
+    };
+    let stored = store_run(page_count, batch, stop)?;
+    Ok(stored as u64)
 }
 
-/// Zero `pages` pages of `memory` from page `first`, one batch of
-/// `SYS_MEMORY_ZERO`, under `sys_mem_map`'s protocol for its range: under
-/// the object's read lock, bound the batch by the current size, pin its
-/// frames in the frame map, check it lies at or above the page-rounded retype
-/// cursor, resolve `handle` again to the object `held` names, and only then
-/// store (core/kernel/docs/memory-internals.md § Frame Map Table).
+/// `SYS_MEMORY_ZERO` (79): zero pages of a Memory cap through the kernel's
+/// direct map.
+///
+/// Arguments, return, and errors: `core/kernel/docs/syscalls.md`
+/// § `SYS_MEMORY_ZERO` (79). The batches and the early return are
+/// [`store_pages`]'s.
+#[cfg(not(test))]
+pub fn sys_memory_zero(tf: UserFrame) -> Result<u64, SyscallError>
+{
+    store_pages(
+        tf.arg(0),
+        tf.arg(1) as usize,
+        tf.arg(2) as usize,
+        |_, dst, len| {
+            // SAFETY: dst is valid for len bytes of writes and holds no
+            // kernel object while the batch stores (store_batch's contract).
+            unsafe { core::ptr::write_bytes(dst, 0, len) };
+            Ok(())
+        },
+    )
+}
+
+/// `SYS_MEMORY_WRITE` (83): copy pages of the caller's memory into pages of a
+/// Memory cap through the kernel's direct map.
+///
+/// Arguments, return, and errors: `core/kernel/docs/syscalls.md`
+/// § `SYS_MEMORY_WRITE` (83). The source range is checked whole first, so a
+/// source outside the user range, or not page-aligned, stores nothing. The
+/// batches and the early return are [`store_pages`]'s; each batch reads its
+/// pages through the restartable user copy, in ascending order, straight into
+/// the direct map. A source fault in a batch ends the call with the whole
+/// pages stored before the faulting one when the call stored at least one;
+/// when it stored none, the fault is the restartable copy's
+/// ([`crate::uaccess::RestartableError::Faulted`]), and the re-executed call stores the page
+/// again from its start (docs/fault-handling.md § Kernel Copies).
+#[cfg(not(test))]
+pub fn sys_memory_write(tf: UserFrame) -> Result<u64, crate::uaccess::RestartableError>
+{
+    use crate::mm::PAGE_SIZE;
+
+    let memory_idx = tf.arg(0);
+    let offset_pages = tf.arg(1) as usize;
+    let page_count = tf.arg(2) as usize;
+    // A zero count is refused before the source is judged, as SYS_MEMORY_ZERO
+    // refuses it first.
+    if page_count == 0
+    {
+        return Err(SyscallError::InvalidArgument.into());
+    }
+    // The source lies wholly in the user range, page-aligned, above
+    // `USER_VA_FLOOR`; the copies read the range clamped as data
+    // (`mm::user_page_range`), which a path past a mispredicted check sees
+    // empty, at user address 0.
+    let (src_base, _) = crate::mm::user_page_range(tf.arg(3), page_count)?;
+
+    store_pages(memory_idx, offset_pages, page_count, |done, dst, len| {
+        // Page `done` of the source: inside the checked range, so neither the
+        // product nor the sum wraps.
+        let src = src_base.wrapping_add((done as u64).wrapping_mul(PAGE_SIZE as u64));
+        // SAFETY: dst is valid for len bytes of writes and holds no kernel
+        // object while the batch stores (store_batch's contract); src is a
+        // page-aligned span of len bytes in the caller's user half (checked
+        // above), whose faults the copy recovers.
+        unsafe { crate::uaccess::copy_from_user_restartable(dst, src, len) }.map_err(|error| {
+            BatchFailure {
+                stored: pages_before_fault(error, src),
+                error,
+            }
+        })
+    })
+}
+
+/// The whole pages a batch's source copy from `src` moved before it failed
+/// with `error`: for a fault, the pages from `src` below the faulting address
+/// ([`pages_below`]); none for any other error.
+#[cfg(not(test))]
+fn pages_before_fault(error: crate::uaccess::RestartableError, src: u64) -> usize
+{
+    match error
+    {
+        crate::uaccess::RestartableError::Faulted(fault) => pages_below(src, fault.va),
+        crate::uaccess::RestartableError::Failed(_) => 0,
+    }
+}
+
+/// The whole pages from `src`, page-aligned, that lie below `fault_va`, the
+/// first byte a source copy from `src` did not move: the pages it moved
+/// whole. The restartable copy names that byte at or past `src`, in the page
+/// the copy faulted on (on riscv64 the start of its faulting word, which an
+/// aligned copy never lays across a page), so a page the copy moved only part
+/// of is not counted.
+fn pages_below(src: u64, fault_va: u64) -> usize
+{
+    // A count past `usize` cannot arise from a batch; the caller bounds the
+    // result by the batch in any case.
+    usize::try_from(fault_va.saturating_sub(src) / syscall::PAGE_SIZE).unwrap_or(usize::MAX)
+}
+
+/// Store `pages` pages of `memory` from page `first`, one batch of a
+/// direct-map store, under `sys_mem_map`'s protocol for its range: under the
+/// object's read lock, bound the batch by the current size, pin its frames in
+/// the frame map, check it lies at or above the page-rounded retype cursor,
+/// resolve `handle` again to the object `held` names, and only then call
+/// `store` once (core/kernel/docs/memory-internals.md § Frame Map Table).
+///
+/// `store(dst, len)` gets the direct-map address of the batch's first page
+/// and the batch's bytes: a span valid for `len` bytes of writes, inside the
+/// Memory object's region, which holds no kernel object and in which none can
+/// be carved until `store` returns, and to which the kernel holds no
+/// reference. User code may access these frames through a mapping at the same
+/// time, as through any writable mapping of them: that is the holder's own
+/// memory, which no kernel invariant reads. `store` runs with the read lock
+/// and the pins held and interrupts masked; it MUST NOT block or take a lock.
 ///
 /// # Errors
-/// `InvalidArgument` (the batch lies past the current size, or below the
-/// retype cursor), `InvalidCapability` or `InsufficientRights` (the handle no
-/// longer names `held`'s object with Map and Write), `OutOfMemory` (a
-/// frame's count is saturated). Nothing is zeroed on an error.
+/// From the checks, with nothing stored: `InvalidArgument` (the batch lies
+/// past the current size, or below the retype cursor), `InvalidCapability`
+/// or `InsufficientRights` (the handle no longer names `held`'s object with
+/// Map and Write), `OutOfMemory` (a frame's count is saturated). Otherwise
+/// `store`'s.
 ///
 /// # Safety
 /// `cspace` is the caller's `CSpace`, non-null; `memory` is the Memory
 /// object `held` pins. Syscall context with no lock held.
 #[cfg(not(test))]
-unsafe fn zero_batch(
+unsafe fn store_batch<E: From<SyscallError>>(
     cspace: *mut crate::cap::cspace::CSpace,
     handle: u64,
     held: &super::PinnedCap,
     memory: &crate::cap::object::MemoryObject,
     first: usize,
     pages: usize,
-) -> Result<(), SyscallError>
+    store: impl FnOnce(*mut u8, usize) -> Result<(), BatchFailure<E>>,
+) -> Result<(), BatchFailure<E>>
 {
     use crate::cap::slot::MemRights;
     use crate::mm::PAGE_SIZE;
@@ -1562,7 +1732,7 @@ unsafe fn zero_batch(
     // A split since the call's own check may have shrunk the region.
     if byte_end > memory.size
     {
-        return Err(SyscallError::InvalidArgument);
+        return Err(SyscallError::InvalidArgument.into());
     }
     // The physical span of the batch, the offset and the length clamped as
     // data (`nospec::mask_span_u64`), so the pins and the stores of a path
@@ -1577,7 +1747,7 @@ unsafe fn zero_batch(
         .checked_add(span_len)
         .ok_or(SyscallError::InvalidArgument)?;
 
-    // Retype/zero boundary, as `sys_mem_map`'s retype/map boundary: with the
+    // Retype/store boundary, as `sys_mem_map`'s retype/map boundary: with the
     // frames pinned before the cursor is read, either this batch sees a
     // concurrent retype's cursor or the retype sees the pins, so no object is
     // carved under the stores.
@@ -1588,10 +1758,10 @@ unsafe fn zero_batch(
         .saturating_mul(PAGE_SIZE as u64);
     if byte_offset < retyped_end
     {
-        return Err(SyscallError::InvalidArgument);
+        return Err(SyscallError::InvalidArgument.into());
     }
 
-    // Revocation/zero boundary, as `sys_mem_map`'s: either this lookup sees
+    // Revocation/store boundary, as `sys_mem_map`'s: either this lookup sees
     // a revoke's cleared slot and the batch stores nothing, or the revoke's
     // issuer, reading the mapping count after it cleared the slot, sees the
     // pins and waits for them to drop, after the stores.
@@ -1600,21 +1770,17 @@ unsafe fn zero_batch(
     still_held = unsafe { super::lookup_cap(cspace, handle, MemRights::MAP | MemRights::WRITE) }?;
     if still_held.object != held.object
     {
-        return Err(SyscallError::InvalidCapability);
+        return Err(SyscallError::InvalidCapability.into());
     }
 
+    // [phys_base, phys_end) lies inside the Memory object's region, which the
+    // kernel direct map covers, at or above the page-rounded retype cursor
+    // with its frames pinned: the span `store`'s contract gives it.
     let virt = crate::mm::paging::phys_to_virt(phys_base);
-    // SAFETY: [phys_base, phys_end) lies inside the Memory object's region,
-    // which the kernel direct map covers. It lies at or above the page-rounded
-    // retype cursor with its frames pinned, so it holds no kernel object and
-    // none can be carved there before the pins drop; the kernel holds no
-    // reference into it. User code may access these frames through a mapping
-    // at the same time, as through any writable mapping of them: that is the
-    // holder's own memory, which no kernel invariant reads.
-    unsafe { core::ptr::write_bytes(virt as *mut u8, 0, span_len as usize) };
+    let stored = store(virt as *mut u8, span_len as usize);
 
     drop(pins);
-    Ok(())
+    stored
 }
 
 // Test stub.
@@ -1624,10 +1790,20 @@ pub fn sys_memory_zero(_tf: &mut TrapFrame) -> Result<u64, SyscallError>
     Err(SyscallError::NotSupported)
 }
 
+// Test stub.
+#[cfg(test)]
+pub fn sys_memory_write(_tf: &mut TrapFrame) -> Result<u64, SyscallError>
+{
+    Err(SyscallError::NotSupported)
+}
+
 #[cfg(test)]
 mod tests
 {
-    use super::{ZERO_BATCH_PAGES, ZERO_STOP_WORK, requested_rights, zero_batch_pages, zero_stops};
+    use super::{
+        BatchFailure, STORE_BATCH_PAGES, STORE_STOP_WORK, pages_below, requested_rights, store_run,
+        store_stops,
+    };
     use crate::cap::slot::{MemRights, Rights};
     use crate::percpu::return_work;
 
@@ -1646,30 +1822,114 @@ mod tests
         assert_eq!(requested_rights(!syscall::MAP_WRITABLE), execute);
     }
 
-    /// The batches of a zero cover the request exactly, in order, none past
-    /// one batch, each but the last whole.
+    /// A run that no batch fails and no stop ends stores the request
+    /// exactly, in order, one batch at a time, each but the last whole, and
+    /// consults the stop between two batches only.
     #[test]
-    fn zero_batches_cover_the_request_one_batch_at_a_time()
+    fn a_run_stores_the_request_in_order_one_batch_at_a_time()
     {
-        assert_eq!(ZERO_BATCH_PAGES, 16);
+        assert_eq!(STORE_BATCH_PAGES, 16);
         for count in [1, 15, 16, 17, 31, 32, 33, 512, 1000]
         {
-            let mut zeroed = 0;
-            let mut batches = 0;
-            while zeroed < count
-            {
-                let pages = zero_batch_pages(count - zeroed);
-                assert!(pages > 0 && pages <= ZERO_BATCH_PAGES, "count {count}");
-                if zeroed + pages < count
-                {
-                    assert_eq!(pages, ZERO_BATCH_PAGES, "count {count}");
-                }
-                zeroed += pages;
-                batches += 1;
-            }
-            assert_eq!(zeroed, count);
-            assert_eq!(batches, count.div_ceil(ZERO_BATCH_PAGES), "count {count}");
+            let mut next = 0;
+            let mut stops = 0;
+            let got = store_run::<()>(
+                count,
+                |done, pages| {
+                    assert_eq!(done, next, "count {count}");
+                    assert!(pages > 0 && pages <= STORE_BATCH_PAGES, "count {count}");
+                    if done + pages < count
+                    {
+                        assert_eq!(pages, STORE_BATCH_PAGES, "count {count}");
+                    }
+                    next = done + pages;
+                    Ok(())
+                },
+                || {
+                    stops += 1;
+                    false
+                },
+            );
+            assert_eq!(got, Ok(count));
+            assert_eq!(next, count);
+            assert_eq!(
+                stops,
+                count.div_ceil(STORE_BATCH_PAGES) - 1,
+                "count {count}"
+            );
         }
+    }
+
+    /// A stop after a batch returns the pages stored so far, and a request
+    /// of one batch never consults it, so every call stores a batch.
+    #[test]
+    fn a_stop_returns_the_pages_stored_so_far_and_never_precedes_a_batch()
+    {
+        let mut batches = 0;
+        let got = store_run::<()>(
+            100,
+            |_, _| {
+                batches += 1;
+                Ok(())
+            },
+            || true,
+        );
+        assert_eq!(got, Ok(STORE_BATCH_PAGES));
+        assert_eq!(batches, 1);
+        let one = store_run::<()>(
+            STORE_BATCH_PAGES,
+            |_, _| Ok(()),
+            || panic!("the stop was consulted after the last batch"),
+        );
+        assert_eq!(one, Ok(STORE_BATCH_PAGES));
+    }
+
+    /// A batch that fails before the call stored a page is the call's error;
+    /// one that fails after returns the pages stored, its own whole pages
+    /// included and bounded by its size, and no batch runs after it.
+    #[test]
+    fn a_failed_batch_is_the_error_only_when_nothing_was_stored()
+    {
+        let fail = |stored| Err(BatchFailure { stored, error: 7 });
+        assert_eq!(store_run(40, |_, _| fail(0), || false), Err(7));
+        assert_eq!(store_run(40, |_, _| fail(5), || false), Ok(5));
+        let mut batches = 0;
+        let got = store_run(
+            40,
+            |done, _| {
+                batches += 1;
+                if done == 0 { Ok(()) } else { fail(0) }
+            },
+            || false,
+        );
+        assert_eq!(got, Ok(STORE_BATCH_PAGES));
+        assert_eq!(batches, 2);
+        let got = store_run(
+            40,
+            |done, _| if done < 32 { Ok(()) } else { fail(3) },
+            || false,
+        );
+        assert_eq!(got, Ok(35));
+        let got = store_run(
+            20,
+            |done, pages| if done == 0 { Ok(()) } else { fail(pages + 10) },
+            || false,
+        );
+        assert_eq!(got, Ok(20));
+    }
+
+    /// A source fault counts the pages the copy moved whole: none for a fault
+    /// in the first page, wherever in it, and one per page below the faulting
+    /// one.
+    #[test]
+    fn a_fault_counts_only_the_pages_moved_whole()
+    {
+        let src = 0x4000_0000;
+        let page = syscall::PAGE_SIZE;
+        assert_eq!(pages_below(src, src), 0);
+        assert_eq!(pages_below(src, src + page - 8), 0);
+        assert_eq!(pages_below(src, src + page), 1);
+        assert_eq!(pages_below(src, src + 5 * page + 1), 5);
     }
 
     /// The scheduler's test, for a call that must not consult it.
@@ -1678,11 +1938,11 @@ mod tests
         panic!("the outranked test was consulted")
     }
 
-    /// A zero stops between batches for a stop, an upcall or a run-limit
+    /// A store stops between batches for a stop, an upcall or a run-limit
     /// fault, alone or with others and whatever the scheduler says, and for
     /// none of the housekeeping kinds.
     #[test]
-    fn zero_stops_for_a_stop_an_upcall_and_a_run_limit_alone()
+    fn a_store_stops_for_a_stop_an_upcall_and_a_run_limit_alone()
     {
         for bit in [
             return_work::STOPPED,
@@ -1691,21 +1951,21 @@ mod tests
             return_work::RUN_LIMIT,
         ]
         {
-            assert!(zero_stops(bit, not_consulted), "bit {bit:#x}");
+            assert!(store_stops(bit, not_consulted), "bit {bit:#x}");
             assert!(
-                zero_stops(bit | return_work::RECLAIM, not_consulted),
+                store_stops(bit | return_work::RECLAIM, not_consulted),
                 "bit {bit:#x}"
             );
             assert!(
-                zero_stops(bit | return_work::PREEMPT, || false),
+                store_stops(bit | return_work::PREEMPT, || false),
                 "bit {bit:#x}"
             );
         }
-        assert!(!zero_stops(0, not_consulted));
-        assert!(!zero_stops(return_work::RECLAIM, not_consulted));
-        assert!(!zero_stops(return_work::SOLE_REF, not_consulted));
-        assert!(!zero_stops(return_work::PMU_GRANT, not_consulted));
-        assert!(!zero_stops(
+        assert!(!store_stops(0, not_consulted));
+        assert!(!store_stops(return_work::RECLAIM, not_consulted));
+        assert!(!store_stops(return_work::SOLE_REF, not_consulted));
+        assert!(!store_stops(return_work::PMU_GRANT, not_consulted));
+        assert!(!store_stops(
             return_work::RECLAIM | return_work::SOLE_REF | return_work::PMU_GRANT,
             not_consulted
         ));
@@ -1713,7 +1973,7 @@ mod tests
         // the scheduler's test decides, or one of the kinds the return makes
         // whenever the call ends.
         assert_eq!(
-            ZERO_STOP_WORK
+            STORE_STOP_WORK
                 | return_work::PREEMPT
                 | return_work::RECLAIM
                 | return_work::SOLE_REF
@@ -1722,19 +1982,19 @@ mod tests
         );
     }
 
-    /// `PREEMPT` stops a zero only when a queued thread outranks the caller:
+    /// `PREEMPT` stops a store only when a queued thread outranks the caller:
     /// a set bit with none (a shootdown IPI on riscv64, a link below the
     /// caller's level) lets the call go on.
     #[test]
-    fn zero_stops_on_preempt_only_when_outranked()
+    fn a_store_stops_on_preempt_only_when_outranked()
     {
-        assert!(zero_stops(return_work::PREEMPT, || true));
-        assert!(!zero_stops(return_work::PREEMPT, || false));
-        assert!(zero_stops(
+        assert!(store_stops(return_work::PREEMPT, || true));
+        assert!(!store_stops(return_work::PREEMPT, || false));
+        assert!(store_stops(
             return_work::PREEMPT | return_work::RECLAIM,
             || true
         ));
-        assert!(!zero_stops(
+        assert!(!store_stops(
             return_work::PREEMPT | return_work::SOLE_REF,
             || false
         ));

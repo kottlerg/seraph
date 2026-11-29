@@ -11189,6 +11189,71 @@ unsafe fn tick_switch(cpu: usize, requeue: Requeue)
 }
 
 // ── Return work and wake preemption ──────────────────────────────────────────
+/// Whether this CPU's running thread is marked to leave it
+/// ([`current_marked_to_leave`]: stopped, exited, held, or moved by its
+/// affinity). A direct-map store reads it between batches
+/// (`syscall::mem::store_pages`) and ends the call on it, so the stop, hold or
+/// move that marked the thread waits for one batch, not the whole call.
+///
+/// # Safety
+/// Syscall context on this CPU, with no lock held.
+#[cfg(not(test))]
+pub(crate) unsafe fn current_leaves_cpu() -> bool
+{
+    let cpu = crate::arch::current::cpu::current_cpu() as usize;
+    let cpu_count = CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed) as usize;
+    // SAFETY: syscall context, where this CPU's per-CPU pointer is installed.
+    let current = unsafe { crate::percpu::current_thread() };
+    if current.is_null()
+    {
+        return false;
+    }
+    // SAFETY: current is this CPU's running thread, and no lock is held
+    // (contract).
+    unsafe { current_marked_to_leave(current, cpu, cpu_count) }
+}
+
+/// Reschedule when the running thread is marked to leave its CPU
+/// ([`current_marked_to_leave`]), the thread keeping its turn
+/// ([`Requeue::Preempted`]), whose requeue stops the stopped or held thread
+/// and links the moved one on its new CPU, as at the tick; returns whether it
+/// rescheduled. A syscall's return work calls it for a set
+/// `percpu::return_work::STOPPED`, which a direct-map store posts when it
+/// ends between batches for the mark (`syscall::mem::store_pages`), so the
+/// stop, hold or move completes at the call's return. Does nothing during the
+/// BSP boot transient or while preemption is disabled, as
+/// [`preempt_outranked`] does, or for the idle thread.
+///
+/// # Safety
+/// As for [`preempt_if_outranked`], at the end of a syscall.
+#[cfg(not(test))]
+pub unsafe fn leave_if_marked() -> bool
+{
+    if BOOT_TRANSIENT_ACTIVE.load(core::sync::atomic::Ordering::Acquire)
+        || crate::percpu::preemption_disabled()
+    {
+        return false;
+    }
+    // SAFETY: a return to user mode runs on a CPU whose per-CPU pointer is
+    // installed, and percpu::init_storage, before it, named its scheduler.
+    let sched = unsafe { crate::percpu::current_scheduler() };
+    let current = sched.current();
+    if core::ptr::eq(current, sched.idle())
+    {
+        return false;
+    }
+    // SAFETY: the end of a syscall, with no lock held (contract).
+    if !unsafe { current_leaves_cpu() }
+    {
+        return false;
+    }
+    // SAFETY: kernel context on the running thread's kernel stack with no lock
+    // held (contract); schedule() switches away and returns when this thread
+    // is dispatched again.
+    unsafe { schedule(Requeue::Preempted) };
+    true
+}
+
 /// Reschedule when a thread queued on this CPU outranks the running one
 /// ([`run_queue::PerCpuScheduler::outranked`]), the running thread keeping its
 /// turn ([`Requeue::Preempted`]); returns whether it rescheduled. Called by the

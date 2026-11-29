@@ -23,6 +23,16 @@
 //! syscall dispatcher can deliver the fault to the thread's fault handler and
 //! re-execute the syscall on its resume (docs/fault-handling.md § Kernel
 //! Copies). Only a syscall with no visible effect before its copy uses them.
+//!
+//! These copies go through the caller's page tables, so they move whatever
+//! memory the leaf names, device memory included, one uncached access at a
+//! time with interrupts masked. Each moves a few hundred bytes at most: IPC
+//! data words and the harvest bitmap (512 bytes), entropy (256), capability
+//! handles (40), and a register frame. A syscall that copies up to a page or
+//! more between a kernel buffer and the caller's memory uses
+//! [`copy_to_caller`] and [`copy_from_caller`] instead, which go through the
+//! direct map and refuse device memory, so no caller mapping makes one call
+//! touch a page of device registers.
 
 #[cfg(not(test))]
 use syscall::SyscallError;
@@ -174,6 +184,85 @@ pub unsafe fn copy_from_user_restartable(
         va: fault_va(src, len, left),
         write: false,
     }))
+}
+
+/// The calling thread's address space and the span `[va, va + len)` clamped
+/// to the user half as data, for a copy through
+/// [`crate::mm::address_space::AddressSpace::copy_caller_memory`], which
+/// walks the caller's page tables in software: on a path past a mispredicted
+/// range check the walk covers nothing, never the kernel half of the root
+/// (core/kernel/docs/capability-internals.md § Speculative-Execution
+/// Hardening). Architecturally the span is unchanged.
+///
+/// # Errors
+/// `InvalidAddress`: no current thread, or one with no address space.
+#[cfg(not(test))]
+fn caller_span(
+    va: u64,
+    len: usize,
+) -> Result<(&'static crate::mm::address_space::AddressSpace, u64, usize), SyscallError>
+{
+    // SAFETY: syscall context, where the per-CPU current thread is installed.
+    let tcb = unsafe { crate::syscall::current_tcb() };
+    if tcb.is_null()
+    {
+        return Err(SyscallError::InvalidAddress);
+    }
+    // SAFETY: tcb validated non-null; address_space is set at creation and
+    // read-only after it.
+    let aspace = unsafe { (*tcb).address_space };
+    if aspace.is_null()
+    {
+        return Err(SyscallError::InvalidAddress);
+    }
+    let (va, span) = crate::arch::nospec::mask_span_u64(va, len as u64, crate::mm::user_va_top());
+    // SAFETY: aspace is the caller's own address space, non-null, which stays
+    // allocated while its thread runs in it, for the whole call.
+    Ok((unsafe { &*aspace }, va, usize::try_from(span).unwrap_or(0)))
+}
+
+/// Copy `src` into the calling thread's memory at user `dst` through the
+/// direct map ([`crate::mm::address_space::AddressSpace::copy_caller_memory`]),
+/// for a copy of up to a page or more: the kernel writes no device memory
+/// whatever the caller maps at `dst`. A page the caller cannot write is
+/// reported as [`RestartableError::Faulted`] with its address, and the
+/// caller's syscall is bound as for [`copy_to_user_restartable`]; device
+/// memory or a frame past the top of RAM fails with `InvalidAddress`.
+/// Nothing is written on an error.
+///
+/// # Safety
+/// Syscall context. The caller range-validated `[dst, dst + src.len())` into
+/// the user half, and holds no `pt_lock` and no lock a shootdown IPI's
+/// handler takes.
+#[cfg(not(test))]
+pub unsafe fn copy_to_caller(dst: u64, src: &[u8]) -> Result<(), RestartableError>
+{
+    use crate::mm::address_space::CallerCopy;
+
+    let (aspace, dst, span) = caller_span(dst, src.len())?;
+    let src = src.get(..span).unwrap_or_default();
+    // SAFETY: aspace is the caller's, and [dst, dst + span) lies in its user
+    // half (validated by the caller, clamped above); no pt_lock or shootdown
+    // lock is held (contract).
+    unsafe { aspace.copy_caller_memory(dst, CallerCopy::To(src)) }
+}
+
+/// Copy the calling thread's memory at user `src` into `dst` through the
+/// direct map, as [`copy_to_caller`] writes it: a page the caller cannot
+/// read is [`RestartableError::Faulted`], device memory or a frame past the
+/// top of RAM `InvalidAddress`, and nothing is read on an error.
+///
+/// # Safety
+/// As [`copy_to_caller`], for `[src, src + dst.len())`.
+#[cfg(not(test))]
+pub unsafe fn copy_from_caller(dst: &mut [u8], src: u64) -> Result<(), RestartableError>
+{
+    use crate::mm::address_space::CallerCopy;
+
+    let (aspace, src, span) = caller_span(src, dst.len())?;
+    let dst = dst.get_mut(..span).unwrap_or_default();
+    // SAFETY: as in copy_to_caller.
+    unsafe { aspace.copy_caller_memory(src, CallerCopy::From(dst)) }
 }
 
 #[cfg(test)]

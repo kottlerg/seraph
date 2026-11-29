@@ -872,12 +872,13 @@ pub fn sys_ipc_call(tf: UserFrame) -> Result<u64, SyscallError>
         // hint's caller is this running thread, its park committed.
         let target = unsafe { crate::sched::select_wake_target(woken_server, None, hint) };
         debug_assert!(target.cpu < crate::sched::MAX_CPUS);
-        if hint == crate::sched::WakeHint::Sync
+        if hint == crate::sched::WakeHint::Sync && target.link == crate::sched::WakeLink::Front
         {
             // SAFETY: woken_server is a valid TCB, pinned by the bind's claim;
-            // target came from select_wake_target with Sync, this thread's
-            // park committed; a reservation goes to the schedule_passing
-            // below, interrupts disabled throughout the syscall.
+            // target, a pass, came from select_wake_target with Sync, this
+            // thread's park committed; a reservation goes to the
+            // schedule_passing below, interrupts disabled throughout the
+            // syscall.
             passed = unsafe { crate::sched::wake_passing(woken_server, target) };
         }
         else
@@ -1642,9 +1643,19 @@ unsafe fn wake_replied_passing(
     // SAFETY: the contract, which is select_wake_target's for a Sync hint.
     let target =
         unsafe { crate::sched::select_wake_target(caller, None, crate::sched::WakeHint::Sync) };
-    // SAFETY: caller is pinned by the claim; target came from
-    // select_wake_target with Sync, the waker's park committed (contract).
-    unsafe { crate::sched::wake_passing(caller, target) }
+    if target.link == crate::sched::WakeLink::Front
+    {
+        // SAFETY: caller is pinned by the claim; target, a pass, came from
+        // select_wake_target with Sync, the waker's park committed (contract).
+        unsafe { crate::sched::wake_passing(caller, target) }
+    }
+    else
+    {
+        // SAFETY: caller is pinned by the claim; target came from
+        // select_wake_target.
+        unsafe { crate::sched::enqueue_and_wake_at(caller, target) };
+        None
+    }
 }
 
 /// What [`deposit_reply`] leaves owed.

@@ -7309,18 +7309,22 @@ const fn links_front_here(link_cpu: usize, cpu: usize, level: u8) -> bool
     link_cpu == cpu && is_fair_level(level)
 }
 
-/// [`enqueue_and_wake_at`] for a wake whose waker parks next
-/// ([`WakeHint::Sync`]): a pass (`target` a [`WakeLink::Front`] link on this
-/// CPU) whose thread its `sched_lock` finds parked, at a fair level and with an
-/// affinity that admits this CPU, is reserved for the waker's
-/// [`schedule_passing`] instead of linked; every other wake is
-/// [`enqueue_and_wake_at`]'s. The reservation makes the link's writes and
-/// counts its placement, under the same lock, and links nothing.
+/// [`enqueue_and_wake_at`] for a pass whose waker parks next
+/// ([`WakeHint::Sync`]): `target` is a [`WakeLink::Front`] link, which
+/// [`select_wake_target`] makes only on the waker's CPU. A thread its
+/// `sched_lock` finds parked, at a fair level and with an affinity that admits
+/// this CPU, is reserved for the waker's [`schedule_passing`] instead of
+/// linked; one that its affinity or level sends elsewhere is linked as
+/// [`enqueue_and_wake_at`] links it. The reservation makes the link's writes
+/// and counts its placement, under the same lock, and links nothing. The
+/// waker passes any other wake to [`enqueue_and_wake_at`] itself, so a wake
+/// that is no pass pays for none of this.
 ///
 /// # Safety
 /// As for [`enqueue_and_wake_at`]. The caller is the waker, running on this CPU
 /// with its park committed (the [`WakeHint::Sync`] contract of
-/// [`select_wake_target`], which chose `target`); it passes a returned
+/// [`select_wake_target`], which chose `target`, a [`WakeLink::Front`]
+/// link); it passes a returned
 /// [`PassedThread`] to [`schedule_passing`] before any return to user mode,
 /// with no other `schedule()` between, and keeps interrupts disabled until
 /// then.
@@ -7328,13 +7332,17 @@ const fn links_front_here(link_cpu: usize, cpu: usize, level: u8) -> bool
 pub unsafe fn wake_passing(tcb: *mut ThreadControlBlock, target: WakeTarget)
 -> Option<PassedThread>
 {
-    let cpu = crate::arch::current::cpu::current_cpu() as usize;
-    if target.link != WakeLink::Front || target.cpu != cpu
-    {
-        // SAFETY: the caller's contract is enqueue_and_wake_at's.
-        unsafe { enqueue_and_wake_at(tcb, target) };
-        return None;
-    }
+    debug_assert!(
+        target.link == WakeLink::Front,
+        "wake_passing: a wake that is no pass"
+    );
+    // A pass is placed on the waker's CPU, this one (place_wake).
+    let cpu = target.cpu;
+    debug_assert_eq!(
+        cpu,
+        crate::arch::current::cpu::current_cpu() as usize,
+        "wake_passing: a pass off the waker's CPU"
+    );
     // SAFETY: the caller's contract is lock_for_wake's.
     let sched_saved = unsafe { lock_for_wake(tcb) }?;
     // SAFETY: tcb valid; its sched_lock is held.

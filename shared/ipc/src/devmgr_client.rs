@@ -28,6 +28,20 @@ pub enum ReadyError
     Refused(u64),
 }
 
+/// The error in the log form of its value (docs/coding-standards.md § Log
+/// Messages), so every driver that logs it gives it in the same words.
+impl core::fmt::Display for ReadyError
+{
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+    {
+        match self
+        {
+            Self::Call(err) => write!(f, "err={err:#x}"),
+            Self::Refused(label) => write!(f, "label={label:#x}"),
+        }
+    }
+}
+
 /// Report a driver's device set up to devmgr: [`devmgr_labels::DRIVER_READY`]
 /// on `devmgr_ep`, the devmgr query cap of the driver's bootstrap. A driver calls it
 /// immediately before its service loop, since devmgr serves the driver's
@@ -647,6 +661,22 @@ mod tests
             format!("label={:#x}", devmgr_errors::WITHDRAWN)
         );
         assert_eq!(format!("{}", ClassCallError::NoCap), "no cap");
+    }
+
+    // Defect caught: a failed ready report logged in its `Debug` form,
+    // whose error code and reply label are decimal, not hexadecimal
+    // (docs/coding-standards.md § Log Messages).
+    #[test]
+    fn a_ready_error_is_shown_in_the_log_form_of_its_value()
+    {
+        assert_eq!(
+            format!("{}", ReadyError::Call(-5)),
+            "err=0xfffffffffffffffb"
+        );
+        assert_eq!(
+            format!("{}", ReadyError::Refused(devmgr_errors::INVALID_REQUEST)),
+            format!("label={:#x}", devmgr_errors::INVALID_REQUEST)
+        );
     }
 
     #[test]

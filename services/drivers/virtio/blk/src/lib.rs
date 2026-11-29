@@ -1045,6 +1045,27 @@ impl IoOutcome
 /// bound that bounds no capacity: it decides only which requests are logged.
 pub const SLOW_REQUEST: Duration = Duration::from_secs(1);
 
+/// A byte count in its log form: in the largest binary unit that gives a
+/// whole number (docs/coding-standards.md § Log Messages), as the driver logs
+/// a logical block size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bytes(pub u32);
+
+impl fmt::Display for Bytes
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result
+    {
+        if self.0 != 0 && self.0.is_multiple_of(1024)
+        {
+            write!(f, "{} KiB", self.0 / 1024)
+        }
+        else
+        {
+            write!(f, "{} B", self.0)
+        }
+    }
+}
+
 /// What ended the last completion wait before the poll that found a
 /// request's completion, or before the request's bound ran out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1067,10 +1088,10 @@ impl fmt::Display for CompletionWake
     {
         f.write_str(match self
         {
-            CompletionWake::FirstPoll => "the first poll",
+            CompletionWake::FirstPoll => "first-poll",
             CompletionWake::Interrupt => "interrupt",
-            CompletionWake::WaitEnd => "the wait's end",
-            CompletionWake::WaitFailed => "a failed wait",
+            CompletionWake::WaitEnd => "wait-end",
+            CompletionWake::WaitFailed => "wait-failed",
         })
     }
 }
@@ -1145,7 +1166,7 @@ impl fmt::Display for RequestTiming
     {
         write!(
             f,
-            "{} ms (completion by {}, wait count {})",
+            "time={} ms completion={} waits={}",
             self.device.as_millis(),
             self.waits.last,
             self.waits.waits,
@@ -1198,6 +1219,43 @@ mod tests
             .expect("SLOW_REQUEST is above 1 us");
         assert!(!timing(just_under).is_slow());
         assert!(timing(SLOW_REQUEST).is_slow());
+    }
+
+    // Defect caught: a slow-request line whose timing fields are not each
+    // a `key=value` pair (docs/coding-standards.md § Log Messages), so a
+    // search for `completion=interrupt` finds no instance.
+    // Defect caught: a block size logged as a bare byte count, not in the
+    // largest binary unit that gives a whole number (docs/coding-standards.md
+    // § Log Messages).
+    #[test]
+    fn a_byte_count_reads_in_its_largest_whole_binary_unit()
+    {
+        assert_eq!(Bytes(512).to_string(), "512 B");
+        assert_eq!(Bytes(4096).to_string(), "4 KiB");
+        assert_eq!(Bytes(1536).to_string(), "1536 B");
+        assert_eq!(Bytes(0).to_string(), "0 B");
+    }
+
+    #[test]
+    fn a_request_timing_reads_as_key_value_pairs()
+    {
+        use core::time::Duration;
+        let mut waits = WaitTrace::default();
+        waits.record(Ok(1));
+        let timing = RequestTiming {
+            device: Duration::from_millis(1204),
+            waits,
+        };
+        assert_eq!(
+            timing.to_string(),
+            "time=1204 ms completion=interrupt waits=1"
+        );
+        waits.record(Ok(0));
+        let timing = RequestTiming {
+            device: Duration::from_millis(5),
+            waits,
+        };
+        assert_eq!(timing.to_string(), "time=5 ms completion=wait-end waits=2");
     }
 
     #[test]

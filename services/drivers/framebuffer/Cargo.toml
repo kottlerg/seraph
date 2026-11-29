@@ -28,5 +28,8 @@ syscall-abi = { path = "../../../abi/syscall" }
 driver-binding = { path = "../../../shared/driver-binding" }
 text = { path = "../../../shared/text" }
 
+[package.metadata.seraph]
+log-lint = true
+
 [lints]
 workspace = true

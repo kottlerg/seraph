@@ -1382,12 +1382,17 @@ pub fn strict_83(name: &[u8]) -> Option<[u8; 11]>
 /// reads back as `name` ([`DirEntry::write_display_name`]): `0x08` when
 /// the base's letters are all lower case, `0x10` when the extension's are.
 /// A part with no letter, or only upper-case ones, takes no bit. `None` when
-/// `name` is not strict 8.3, or a part mixes the cases, which no bit
-/// restores: such a name needs a long-name run.
+/// `name` is not strict 8.3, when a part mixes the cases, which no bit
+/// restores, or when `name` ends in its dot, which a short entry with an
+/// empty extension does not hold: such a name needs a long-name run.
 #[must_use]
 pub fn strict_83_case(name: &[u8]) -> Option<u8>
 {
     let (base, ext) = strict_83_parts(name)?;
+    if ext.is_empty() && name.contains(&b'.')
+    {
+        return None;
+    }
     // The bit that restores one part: `Some(0)` with no lower-case letter,
     // `Some(bit)` with no upper-case one, `None` with both.
     let part = |part: &[u8], bit: u8| {
@@ -1407,8 +1412,8 @@ pub fn strict_83_case(name: &[u8]) -> Option<u8>
 /// it took for `name`: [`strict_83_case`] when `short` is the
 /// [`strict_83`] form of `name`, so the short entry alone reads back as
 /// `name`; `None` when the entry needs a long-name run (a name that is
-/// not strict 8.3, a part that mixes the cases, or a short name of another
-/// form, such as a numeric tail).
+/// not strict 8.3, a part that mixes the cases, a name ending in its dot,
+/// or a short name of another form, such as a numeric tail).
 #[must_use]
 pub fn short_name_case(name: &[u8], short: &[u8; 11]) -> Option<u8>
 {
@@ -2502,6 +2507,11 @@ mod tests
         assert_eq!(strict_83_case(b"notes.Txt"), None);
         assert_eq!(strict_83(b"notes.text"), None);
         assert_eq!(strict_83_case(b".log"), None);
+        // A trailing dot has no place in a short entry, whose empty
+        // extension lists without it: the name takes a long-name run.
+        assert_eq!(strict_83(b"abc."), Some(*b"ABC        "));
+        assert_eq!(strict_83_case(b"abc."), None);
+        assert_eq!(short_name_case(b"abc.", b"ABC        "), None);
         assert_eq!(strict_83_case(b"a.b.c"), None);
     }
 

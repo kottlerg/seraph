@@ -502,8 +502,10 @@ pub struct RemovedEntry
     pub start_cluster: u32,
 }
 
-/// Insert a new 8.3 directory entry, prefixed by an LFN run when the
-/// supplied name does not fit strict 8.3.
+/// Insert a new 8.3 directory entry, prefixed by an LFN run whenever
+/// [`short_name_case`] gives no case bits for the name: a name that is not
+/// strict 8.3, or a strict one that mixes the cases within its base or its
+/// extension, or ends in its dot.
 ///
 /// `start_cluster` is the first cluster of the new file or directory's
 /// data chain (0 for an empty file with no allocated chain). `size` is

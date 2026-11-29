@@ -7347,6 +7347,112 @@ pub unsafe fn enqueue_and_wake_at(tcb: *mut ThreadControlBlock, target: WakeTarg
     }
 }
 
+/// A thread a [`wake_passing`] reserved for its waker's dispatch: woken (`Ready`,
+/// its park's binding cleared, its placement counted, as a pass's link leaves
+/// it), linked on no run queue, and still pinned by its `wake_in_flight`, which
+/// [`schedule_passing`] releases once the thread is this CPU's current thread or
+/// linked (core/kernel/docs/scheduling-internals.md § Wake Protocol Invariants,
+/// "The direct switch").
+#[cfg(not(test))]
+#[must_use = "a reserved thread is on no run queue until schedule_passing dispatches or links it"]
+pub struct PassedThread
+{
+    tcb: *mut ThreadControlBlock,
+}
+
+#[cfg(not(test))]
+impl PassedThread
+{
+    /// The reserved thread, taken by the [`schedule_passing`] that settles it.
+    fn into_tcb(self) -> *mut ThreadControlBlock
+    {
+        self.tcb
+    }
+}
+
+/// Whether a pass chosen for `cpu` links in the front segment there: the CPU
+/// the thread's hard affinity admits, `link_cpu` ([`locked_link_cpu`]), is
+/// `cpu` ([`WakeTarget::link_on`]), and its level is fair
+/// ([`PerCpuScheduler::enqueue_woken`]).
+const fn links_front_here(link_cpu: usize, cpu: usize, level: u8) -> bool
+{
+    link_cpu == cpu && is_fair_level(level)
+}
+
+/// [`enqueue_and_wake_at`] for a pass whose waker parks next
+/// ([`WakeHint::Sync`]): `target` is a [`WakeLink::Front`] link, which
+/// [`select_wake_target`] makes only on the waker's CPU. A thread its
+/// `sched_lock` finds parked, at a fair level and with an affinity that admits
+/// this CPU, is reserved for the waker's [`schedule_passing`] instead of
+/// linked; one that its affinity or level sends elsewhere is linked as
+/// [`enqueue_and_wake_at`] links it. The reservation makes the link's writes
+/// and counts its placement, under the same lock, and links nothing. The
+/// waker passes any other wake to [`enqueue_and_wake_at`] itself, so a wake
+/// that is no pass pays for none of this.
+///
+/// # Safety
+/// As for [`enqueue_and_wake_at`]. The caller is the waker, running on this CPU
+/// with its park committed (the [`WakeHint::Sync`] contract of
+/// [`select_wake_target`], which chose `target`, a [`WakeLink::Front`]
+/// link); it passes a returned
+/// [`PassedThread`] to [`schedule_passing`] before any return to user mode,
+/// with no other `schedule()` between, and keeps interrupts disabled until
+/// then.
+#[cfg(not(test))]
+pub unsafe fn wake_passing(tcb: *mut ThreadControlBlock, target: WakeTarget)
+-> Option<PassedThread>
+{
+    debug_assert!(
+        target.link == WakeLink::Front,
+        "wake_passing: a wake that is no pass"
+    );
+    // A pass is placed on the waker's CPU, this one (place_wake).
+    let cpu = target.cpu;
+    debug_assert_eq!(
+        cpu,
+        crate::arch::current::cpu::current_cpu() as usize,
+        "wake_passing: a pass off the waker's CPU"
+    );
+    // SAFETY: the caller's contract is lock_for_wake's.
+    let sched_saved = unsafe { lock_for_wake(tcb) }?;
+    // SAFETY: tcb valid; its sched_lock is held.
+    let link_cpu = unsafe { locked_link_cpu(tcb, cpu) };
+    // SAFETY: tcb valid; priority is written under its sched_lock, held here.
+    let priority = unsafe { (*tcb).priority };
+    if !links_front_here(link_cpu, cpu, priority)
+    {
+        // SAFETY: tcb is valid and its sched_lock held, with the flags
+        // lock_for_wake returned; link_cpu is locked_link_cpu's over cpu.
+        unsafe { link_woken::<true>(tcb, cpu, link_cpu, sched_saved) };
+        return None;
+    }
+    // Counted against this CPU before the retarget below, as the link counts.
+    // SAFETY: tcb valid; its sched_lock is held.
+    unsafe { count_wake_move(tcb, cpu) };
+    #[expect(
+        clippy::multiple_unsafe_ops_per_block,
+        reason = "every access is to a field of `tcb` that its sched_lock, held, serialises"
+    )]
+    // SAFETY: tcb valid; these fields are written under its sched_lock, held.
+    // The binding is cleared here, before the waker drops its pin on the
+    // source, as the link path clears it (ipc::lock_bound_source).
+    unsafe {
+        (*tcb).state = thread::ThreadState::Ready;
+        (*tcb).ipc_state = thread::IpcThreadState::None;
+        (*tcb).blocked_on_object = core::ptr::null_mut();
+        (*tcb).wake_pending = false;
+        (*tcb).preferred_cpu = cpu as u32;
+    }
+    // The pin stays: the thread is on no queue and current nowhere until the
+    // waker's schedule_passing makes it one or the other, and the pin is what
+    // holds dealloc_object(Thread) off it meanwhile.
+    // SAFETY: tcb is valid (the caller's contract).
+    let tcb_lock = unsafe { &(*tcb).sched_lock };
+    // SAFETY: paired with lock_for_wake's lock_raw.
+    unsafe { tcb_lock.unlock_raw(sched_saved) };
+    Some(PassedThread { tcb })
+}
+
 /// The wake of [`enqueue_and_wake_at`], one copy for a pass (`FRONT`) and
 /// one for a tail link, so a tail wake carries none of the pass's tests.
 ///
@@ -7362,6 +7468,40 @@ unsafe fn wake_linking<const FRONT: bool>(tcb: *mut ThreadControlBlock, target_c
         crate::kprintln!("enqueue_and_wake: target_cpu={target_cpu} >= MAX_CPUS, tid={tid}");
     }
 
+    // SAFETY: the caller's contract is lock_for_wake's.
+    let Some(sched_saved) = (unsafe { lock_for_wake(tcb) })
+    else
+    {
+        return;
+    };
+    // Link path (state was Blocked|Created): the hard affinity, read under
+    // sched_lock, wins over the caller's target, chosen without it (link_cpu).
+    // SAFETY: tcb valid; its sched_lock is held.
+    let link_cpu = unsafe { locked_link_cpu(tcb, target_cpu) };
+    // SAFETY: tcb is valid and its sched_lock held, with the flags
+    // lock_for_wake returned; link_cpu is locked_link_cpu's over target_cpu.
+    unsafe { link_woken::<FRONT>(tcb, target_cpu, link_cpu, sched_saved) };
+}
+
+/// Take `tcb`'s `sched_lock` for a wake and settle every wake that links
+/// nothing: a live thread's coalesce, an already `Ready`, `Stopped` or
+/// `Exited` thread, and a parked thread an address-space hold diverts. Each of
+/// those releases the lock and the wake's pin and returns `None`. A `Blocked`
+/// or `Created` thread no hold diverts is left to the caller with its
+/// `sched_lock` held, whose saved flags are returned: [`wake_linking`] links
+/// it, [`wake_passing`] links it or reserves it for the waker's dispatch.
+///
+/// # Safety
+/// As for [`enqueue_and_wake`].
+#[cfg(not(test))]
+#[expect(
+    clippy::inline_always,
+    reason = "the first half of every wake; out of line, each wake pays a frame and the \
+              spills of the classification around the link"
+)]
+#[inline(always)]
+unsafe fn lock_for_wake(tcb: *mut ThreadControlBlock) -> Option<u64>
+{
     // No pre-lock FPU flush: the woken thread's prior CPU saves any live regs in
     // `switch_out_save` before its `switch()` publishes `context_saved = 1`
     // (Release), and the dispatching CPU's `schedule()` spins on that flag
@@ -7402,7 +7542,7 @@ unsafe fn wake_linking<const FRONT: bool>(tcb: *mut ThreadControlBlock, target_c
             unsafe { release_wake_pin(tcb) };
             // SAFETY: paired with the lock_raw above.
             unsafe { tcb_lock.unlock_raw(sched_saved) };
-            return;
+            return None;
         }
         // Not live — make Ready and link below.
         thread::ThreadState::Blocked | thread::ThreadState::Created =>
@@ -7427,7 +7567,7 @@ unsafe fn wake_linking<const FRONT: bool>(tcb: *mut ThreadControlBlock, target_c
             unsafe { release_wake_pin(tcb) };
             // SAFETY: paired with the lock_raw above.
             unsafe { tcb_lock.unlock_raw(sched_saved) };
-            return;
+            return None;
         }
         // A concurrent dealloc already won (Exited): do not link. Clear the
         // binding as above, then release the pin after the unlock. The pin
@@ -7446,7 +7586,7 @@ unsafe fn wake_linking<const FRONT: bool>(tcb: *mut ThreadControlBlock, target_c
             // SAFETY: the pin keeps the TCB valid until this release, its last
             // touch.
             unsafe { release_wake_pin(tcb) };
-            return;
+            return None;
         }
     }
 
@@ -7478,13 +7618,38 @@ unsafe fn wake_linking<const FRONT: bool>(tcb: *mut ThreadControlBlock, target_c
         unsafe { release_wake_pin(tcb) };
         // SAFETY: paired with the lock_raw above.
         unsafe { tcb_lock.unlock_raw(sched_saved) };
-        return;
+        return None;
     }
 
-    // Link path (state was Blocked|Created): the hard affinity, read under
-    // sched_lock, wins over the caller's target, chosen without it (link_cpu).
-    // SAFETY: tcb valid; its sched_lock is held.
-    let link_cpu = unsafe { locked_link_cpu(tcb, target_cpu) };
+    Some(sched_saved)
+}
+
+/// The link of a wake [`lock_for_wake`] left to its caller: on `link_cpu`,
+/// the CPU [`locked_link_cpu`] chose over the waker's `target_cpu`, in the
+/// front segment for a pass (`FRONT`) made there at a fair level, else at the
+/// tail. Writes the wake under both locks, releases the pin and both locks,
+/// and wakes `link_cpu` when it is another CPU's.
+///
+/// # Safety
+/// As for [`enqueue_and_wake`]; the caller holds `tcb`'s `sched_lock`, taken
+/// by [`lock_for_wake`], whose saved flags `sched_saved` are, and `link_cpu`
+/// is [`locked_link_cpu`]'s answer for `target_cpu` under that hold.
+#[cfg(not(test))]
+#[expect(
+    clippy::inline_always,
+    reason = "the second half of every wake that links; out of line, each such wake pays a \
+              frame and the spills of its locked section"
+)]
+#[inline(always)]
+unsafe fn link_woken<const FRONT: bool>(
+    tcb: *mut ThreadControlBlock,
+    target_cpu: usize,
+    link_cpu: usize,
+    sched_saved: u64,
+)
+{
+    // SAFETY: tcb is valid (the caller's contract).
+    let tcb_lock = unsafe { &(*tcb).sched_lock };
     let link = if FRONT
     {
         WakeTarget {
@@ -7589,13 +7754,10 @@ unsafe fn count_wake_placement(
     target_cpu: usize,
 )
 {
+    // SAFETY: tcb is valid and its sched_lock held (the caller's contract).
+    unsafe { count_wake_move(tcb, target_cpu) };
     // SAFETY: tcb is valid (the caller's contract); the counters are atomics.
     let counts = unsafe { &(*tcb).placement };
-    // SAFETY: preferred_cpu is owned by the sched_lock the caller holds.
-    if unsafe { (*tcb).preferred_cpu } as usize != target_cpu
-    {
-        thread::PlacementCounts::count(&counts.wake_moves);
-    }
     if target_cpu == crate::arch::current::cpu::current_cpu() as usize
     {
         return;
@@ -7607,6 +7769,26 @@ unsafe fn count_wake_placement(
     if core::ptr::eq(target.current(), target.idle())
     {
         thread::PlacementCounts::count(&counts.idle_wakes);
+    }
+}
+
+/// Count in `tcb`'s placement counters a move, when the CPU `target_cpu` a
+/// wake places it on is not the one it was last on: the part of
+/// [`count_wake_placement`] a wake that keeps its thread on this CPU makes,
+/// which reads no scheduler. Called before the wake's retarget of
+/// `preferred_cpu`, which it reads.
+///
+/// # Safety
+/// `tcb` is a valid TCB whose `sched_lock` the caller holds.
+#[cfg(not(test))]
+#[inline]
+unsafe fn count_wake_move(tcb: *mut ThreadControlBlock, target_cpu: usize)
+{
+    // SAFETY: preferred_cpu is owned by the sched_lock the caller holds.
+    if unsafe { (*tcb).preferred_cpu } as usize != target_cpu
+    {
+        // SAFETY: tcb is valid (the caller's contract); the counters are atomics.
+        thread::PlacementCounts::count(unsafe { &(*tcb).placement.wake_moves });
     }
 }
 
@@ -8659,6 +8841,285 @@ unsafe fn wake_idle_cpu(_target_cpu: usize) {}
 
 // ── schedule ──────────────────────────────────────────────────────────────────
 
+/// Whether `current`, the thread this CPU's `schedule()` switches from, may
+/// wait for the incoming thread's register save to publish: only an idle or
+/// absent outgoing thread may (step 3.5 of the `context_saved` protocol in
+/// core/kernel/docs/scheduling-internals.md § Cross-CPU TCB Ownership).
+#[cfg(not(test))]
+fn outgoing_may_wait(sched: &PerCpuScheduler, current: *mut ThreadControlBlock) -> bool
+{
+    current.is_null() || core::ptr::eq(current, sched.idle())
+}
+
+/// The dispatch flip of `passed`, the thread a [`wake_passing`] of the outgoing
+/// thread `current` reserved and this CPU's selection claimed without linking
+/// it. Under `passed`'s `sched_lock` it runs `passed` while it is still
+/// `Ready` and a pass made now would still link it in this CPU's front segment
+/// ([`links_front_here`]), as the link path's flip runs the thread it
+/// dequeued; it hands `passed` back to the head of the fair queue when its
+/// registers are not yet published to an outgoing thread that may not wait for
+/// them, as that flip's deferred dispatch does; and it links `passed` as a
+/// wake made now would ([`link_passed_held`]) when a priority or affinity
+/// write since the reservation leaves it no pass here, or a stop, a hold or an
+/// exit has taken it. Returns whether `passed` runs; when it does not, this
+/// CPU's idle thread is claimed in its place, after the link and before the
+/// thread's `sched_lock` is released. Every path
+/// releases the reservation's pin, once `passed` is current here or linked.
+///
+/// # Safety
+/// `passed` is the reserved thread, still pinned, claimed as this CPU's
+/// current thread by its selection; `current` is the outgoing thread; `sched`
+/// is CPU `cpu`'s scheduler and `cpu` this CPU, its per-CPU pointer
+/// installed; interrupts are disabled and no lock is held.
+#[cfg(not(test))]
+unsafe fn flip_passed(
+    sched: &PerCpuScheduler,
+    passed: *mut ThreadControlBlock,
+    current: *mut ThreadControlBlock,
+    cpu: usize,
+) -> bool
+{
+    // SAFETY: passed is valid, pinned (contract).
+    let lock = unsafe { &(*passed).sched_lock };
+    // SAFETY: paired with the unlock on every path below.
+    let ns = unsafe { lock.lock_raw() };
+    #[expect(
+        clippy::multiple_unsafe_ops_per_block,
+        reason = "both reads are of fields of `passed` that its sched_lock, held, serialises"
+    )]
+    // SAFETY: passed valid; state and priority are written under its
+    // sched_lock, held here.
+    let (state, priority) = unsafe { ((*passed).state, (*passed).priority) };
+    let runs_here = state == ThreadState::Ready
+        // SAFETY: passed valid; its sched_lock is held.
+        && links_front_here(unsafe { locked_link_cpu(passed, cpu) }, cpu, priority);
+    if !runs_here
+    {
+        // The link first, so the thread is never Ready on no queue and idle
+        // finds it queued here at once; then the idle claim, before the
+        // thread's sched_lock is released, so a CPU that dequeues it meanwhile
+        // waits at its own flip, on that lock, until it is current nowhere.
+        // SAFETY: passed is the reserved thread, pinned, linked nowhere; its
+        // sched_lock is held and no CPU lock; cpu is this CPU.
+        let after = unsafe { link_passed_held(passed, cpu) };
+        // SAFETY: paired with the unlock_raw below, which restores the
+        // disabled state this lock_raw finds.
+        let relock = unsafe { sched.lock.lock_raw() };
+        // SAFETY: `sched` is this CPU's scheduler; interrupts are disabled.
+        unsafe { set_running(sched, sched.idle()) };
+        // SAFETY: paired with the lock_raw above; interrupts stay disabled.
+        unsafe { sched.lock.unlock_raw(relock) };
+        // SAFETY: paired with the lock_raw above.
+        unsafe { lock.unlock_raw(ns) };
+        // SAFETY: after is link_passed_held's, whose sched_lock is released.
+        unsafe { finish_passed_link(passed, after) };
+        return false;
+    }
+    // `context_saved` cannot return to 0 once read as 1 here: `passed` is
+    // current nowhere else, and only the CPU it is current on clears it.
+    let deferred = !outgoing_may_wait(sched, current)
+        // SAFETY: passed valid; context_saved is atomic.
+        && unsafe { (*passed).context_saved.load(core::sync::atomic::Ordering::Acquire) } == 0;
+    if deferred
+    {
+        // The head link and the idle claim under one hold of this CPU's lock,
+        // as the link path's deferred dispatch makes them. Lock order:
+        // `passed.sched_lock` (held) → this CPU's run-queue lock.
+        // SAFETY: paired with the unlock_raw below, which restores the
+        // disabled state this lock_raw finds.
+        let relock = unsafe { sched.lock.lock_raw() };
+        // SAFETY: this CPU's run-queue lock is held; passed is valid and
+        // unlinked, and its held sched_lock keeps every other path from
+        // linking it.
+        let linked = unsafe { sched.enqueue_at_head(passed, priority) };
+        debug_assert!(
+            linked,
+            "schedule deferred pass: enqueue skipped for an unlinked thread under its held \
+             sched_lock"
+        );
+        // SAFETY: `sched` is this CPU's scheduler; interrupts are disabled.
+        unsafe { set_running(sched, sched.idle()) };
+        // SAFETY: paired with the lock_raw above; interrupts stay disabled.
+        unsafe { sched.lock.unlock_raw(relock) };
+        // SAFETY: passed is linked, which holds dealloc off it now.
+        unsafe { release_wake_pin(passed) };
+        // SAFETY: paired with the lock_raw above.
+        unsafe { lock.unlock_raw(ns) };
+        return false;
+    }
+    // SAFETY: passed is a valid TCB whose sched_lock this CPU holds; `sched` is
+    // this CPU's scheduler, its per-CPU pointer is installed, and interrupts
+    // are disabled.
+    let (cleared_live_wake, tid) = unsafe { mark_dispatched(sched, passed, cpu) };
+    if cleared_live_wake
+        && !WAKE_PENDING_CLEAR_TRIPPED.swap(true, core::sync::atomic::Ordering::Relaxed)
+    {
+        crate::kprintln!(
+            "schedule: cpu{} dispatch-flip cleared a live coalesced wake on tid{} (#375 \
+             tripwire)",
+            cpu,
+            tid
+        );
+    }
+    stages::lap(cpu, stages::Stage::Flip);
+    // SAFETY: passed is a valid TCB; its sched_lock, held here, serialises
+    // `iopb` against SYS_IOPORT_BIND.
+    let iopb_ptr = unsafe { (*passed).iopb };
+    // SAFETY: the pointer is null or the live bitmap of the thread's
+    // port-binding table, whose bytes its sched_lock, held here, serialises
+    // against SYS_IOPORT_BIND.
+    let iopb = unsafe { iopb_ptr.as_ref() };
+    // SAFETY: interrupts are disabled; the bitmap stays live and unchanged
+    // under the held sched_lock.
+    unsafe { crate::arch::current::gdt::load_iopb(iopb) };
+    stages::lap(cpu, stages::Stage::Iopb);
+    // SAFETY: passed is current here, which holds dealloc off it now.
+    unsafe { release_wake_pin(passed) };
+    // SAFETY: paired with the lock_raw above.
+    unsafe { lock.unlock_raw(ns) };
+    true
+}
+
+/// What [`link_passed_held`] leaves owed once `passed`'s `sched_lock` is
+/// released.
+#[cfg(not(test))]
+#[derive(Clone, Copy)]
+enum AfterPassedLink
+{
+    /// Linked on this CPU: wake it if it idles.
+    WakeCpu(usize),
+    /// Stopped: nothing.
+    Nothing,
+    /// Exited: the pin's release, the last touch of the thread.
+    ReleasePin,
+}
+
+/// Link `passed`, the thread a [`wake_passing`] reserved, as a wake made now
+/// would link it, under its `sched_lock`, which the caller holds and
+/// releases: in this CPU's front segment while it is still `Ready` at a fair
+/// level and admitted here, else at the tail of its level's queue on the CPU
+/// its affinity names (a fresh turn there), and not at all once a stop, a hold
+/// or an exit has taken it. Releases the reservation's pin, except for an
+/// `Exited` thread, whose release is the last touch after the unlock; the
+/// return says what [`finish_passed_link`] owes after the unlock.
+///
+/// # Safety
+/// `passed` is the reserved thread, still pinned and linked nowhere; the
+/// caller holds its `sched_lock` and no CPU lock; `cpu` is this CPU;
+/// interrupts are disabled.
+#[cfg(not(test))]
+unsafe fn link_passed_held(passed: *mut ThreadControlBlock, cpu: usize) -> AfterPassedLink
+{
+    // SAFETY: passed valid; state is written under its sched_lock, held here.
+    let state = unsafe { (*passed).state };
+    match state
+    {
+        ThreadState::Ready =>
+        {
+            // SAFETY: passed valid; its sched_lock is held.
+            let link_cpu = unsafe { locked_link_cpu(passed, cpu) };
+            let link = WakeTarget {
+                cpu,
+                link: WakeLink::Front,
+            }
+            .link_on(link_cpu);
+            // SAFETY: link_cpu is cpu or a CPU below CPU_COUNT (locked_link_cpu).
+            let target = unsafe { scheduler_for(link_cpu) };
+            // SAFETY: paired with the unlock_raw below; taken under the held
+            // sched_lock, the canonical order.
+            let saved = unsafe { target.lock.lock_raw() };
+            // SAFETY: passed valid; priority is written under its sched_lock,
+            // held here.
+            let priority = unsafe { (*passed).priority };
+            // SAFETY: link_cpu's run-queue lock and passed's sched_lock are held.
+            if unsafe { target.enqueue_woken(passed, priority, link) }
+            {
+                if link == WakeLink::Tail
+                {
+                    // SAFETY: passed valid; its sched_lock is held and this
+                    // link made.
+                    unsafe { turn::start_turn(passed, priority) };
+                }
+                // SAFETY: passed valid; preferred_cpu is written under its
+                // sched_lock, held here.
+                unsafe { (*passed).preferred_cpu = link_cpu as u32 };
+            }
+            // SAFETY: passed is linked, which holds dealloc off it now.
+            unsafe { release_wake_pin(passed) };
+            // SAFETY: paired with the lock_raw above.
+            unsafe { target.lock.unlock_raw(saved) };
+            AfterPassedLink::WakeCpu(link_cpu)
+        }
+        // A dealloc took it: the pin's release is the last touch, after the
+        // unlock, as in wake_linking's Exited arm.
+        ThreadState::Exited => AfterPassedLink::ReleasePin,
+        // A stop or a hold took it (its commit unlinks a Ready thread, here
+        // one on no queue), or a state no reserved thread reaches.
+        ThreadState::Stopped
+        | ThreadState::Running
+        | ThreadState::Blocked
+        | ThreadState::Created =>
+        {
+            debug_assert!(
+                state == ThreadState::Stopped,
+                "link_passed_held: reserved thread in state {state:?}"
+            );
+            // SAFETY: passed valid, pinned; released under its sched_lock, as
+            // wake_linking's Stopped arm releases it.
+            unsafe { release_wake_pin(passed) };
+            AfterPassedLink::Nothing
+        }
+    }
+}
+
+/// What a [`link_passed_held`] of `passed` owes after its `sched_lock` is
+/// released: the idle wake of the CPU it linked on, or the pin's release.
+///
+/// # Safety
+/// `after` is the return of a `link_passed_held` of `passed`, whose
+/// `sched_lock` the caller has since released; no lock is held.
+#[cfg(not(test))]
+unsafe fn finish_passed_link(passed: *mut ThreadControlBlock, after: AfterPassedLink)
+{
+    match after
+    {
+        AfterPassedLink::WakeCpu(link_cpu) =>
+        {
+            // SAFETY: link_cpu is below CPU_COUNT (locked_link_cpu).
+            unsafe { wake_idle_cpu(link_cpu) };
+        }
+        AfterPassedLink::Nothing =>
+        {}
+        AfterPassedLink::ReleasePin =>
+        {
+            // SAFETY: the pin keeps passed valid until this release (contract).
+            unsafe { release_wake_pin(passed) };
+        }
+    }
+}
+
+/// Link `passed`, the thread a [`wake_passing`] reserved, as a wake made now
+/// would ([`link_passed_held`]): the fallback of a `schedule_passing` whose
+/// selection did not take it.
+///
+/// # Safety
+/// `passed` is the reserved thread, still pinned, linked nowhere and current
+/// on no CPU; no lock is held; `cpu` is this CPU; interrupts are disabled.
+#[cfg(not(test))]
+unsafe fn link_passed(passed: *mut ThreadControlBlock, cpu: usize)
+{
+    // SAFETY: passed is valid, pinned (contract).
+    let lock = unsafe { &(*passed).sched_lock };
+    // SAFETY: paired with the unlock_raw below.
+    let ns = unsafe { lock.lock_raw() };
+    // SAFETY: the contract, with the sched_lock now held.
+    let after = unsafe { link_passed_held(passed, cpu) };
+    // SAFETY: paired with the lock_raw above.
+    unsafe { lock.unlock_raw(ns) };
+    // SAFETY: after is link_passed_held's, whose sched_lock is released.
+    unsafe { finish_passed_link(passed, after) };
+}
+
 /// The caller's intent for the outgoing thread in [`schedule`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Requeue
@@ -8897,13 +9358,51 @@ unsafe fn mark_dispatched(
 /// `current`) and restored by `restore_interrupts_from` with that lock's saved
 /// flags after `switch()` returns; `release_lock_only` between them advances the
 /// lock tickets without touching interrupt state.
+#[cfg(not(test))]
+pub unsafe fn schedule(requeue: Requeue)
+{
+    // SAFETY: the caller's contract is schedule_dispatch's without a pass.
+    unsafe { schedule_dispatch::<false>(requeue, core::ptr::null_mut()) };
+}
+
+/// [`schedule`] with [`Requeue::IfRunnable`] for a waker whose
+/// [`wake_passing`] reserved `passed`: the direct switch
+/// (core/kernel/docs/scheduling-internals.md § Wake Protocol Invariants, "The
+/// direct switch"). When the selection, under this CPU's lock, finds that a
+/// pass linked now would run next ([`PerCpuScheduler::pass_runs_next`]), it
+/// takes `passed` without linking or dequeuing it, and the dispatch flip runs
+/// it while it is still `Ready` at a fair level and admitted here
+/// ([`flip_passed`]). Otherwise the selection is `schedule()`'s, and `passed`
+/// is linked as its wake would have linked it, before the selected thread's
+/// flip ([`link_passed`]), which keeps the link path's order.
+///
+/// # Safety
+/// As for [`schedule`]. `passed` comes from a [`wake_passing`] of the running
+/// thread in this syscall, after its park committed, with interrupts disabled
+/// and no `schedule()` since.
+#[cfg(not(test))]
+pub unsafe fn schedule_passing(passed: PassedThread)
+{
+    // SAFETY: the caller's contract is schedule_dispatch's with a pass.
+    unsafe { schedule_dispatch::<true>(Requeue::IfRunnable, passed.into_tcb()) };
+}
+
+/// The body of [`schedule`] (`PASS` false, `passed` null) and of
+/// [`schedule_passing`] (`PASS` true, `passed` its reserved thread), one copy
+/// each, so a `schedule()` carries none of the direct switch's tests.
+///
+/// # Safety
+/// As for [`schedule`]; with `PASS`, as for [`schedule_passing`].
 #[expect(
     clippy::too_many_lines,
     reason = "schedule() is the core scheduler critical path; splitting would introduce \
               indirection that obscures the single logical context-switch sequence"
 )]
+// Inlined into each of schedule and schedule_passing, its one caller each,
+// so neither pays a frame and the spills of a call across the switch.
+#[inline(always)]
 #[cfg(not(test))]
-pub unsafe fn schedule(requeue: Requeue)
+unsafe fn schedule_dispatch<const PASS: bool>(requeue: Requeue, passed: *mut ThreadControlBlock)
 {
     use crate::arch::current::context::switch;
     use thread::ThreadState;
@@ -9185,18 +9684,34 @@ pub unsafe fn schedule(requeue: Requeue)
     // A thread can be Stopped while Ready (before it was dequeued); the skip
     // loop drains those stale entries without deadlock because dequeue_highest
     // returns idle when all queues are empty.
-    // SAFETY: this CPU's run-queue lock is held.
-    let mut next = unsafe { sched.dequeue_highest() };
-    while !core::ptr::eq(next, sched.idle())
-        && matches!(
-            // SAFETY: next is a valid TCB from the run queue; state field is always valid.
-            unsafe { (*next).state },
-            ThreadState::Stopped | ThreadState::Exited
-        )
+    //
+    // The direct switch: before each dequeue, the reserved thread is taken,
+    // with no link and no dequeue, when a pass linked now would be the next
+    // dequeued, which is when the link path's selection would take it. The
+    // first test follows the outgoing requeue, which links at the tail (a pass
+    // is always `IfRunnable`), as the link path's selection follows it; a later
+    // one follows the skip of a stale entry the link path skips too.
+    let mut direct = false;
+    let mut next = loop
     {
         // SAFETY: this CPU's run-queue lock is held.
-        next = unsafe { sched.dequeue_highest() };
-    }
+        if PASS && unsafe { sched.pass_runs_next() }
+        {
+            direct = true;
+            break passed;
+        }
+        // SAFETY: this CPU's run-queue lock is held.
+        let picked = unsafe { sched.dequeue_highest() };
+        if core::ptr::eq(picked, sched.idle())
+            || !matches!(
+                // SAFETY: picked is a valid TCB from the run queue; state field is always valid.
+                unsafe { (*picked).state },
+                ThreadState::Stopped | ThreadState::Exited
+            )
+        {
+            break picked;
+        }
+    };
 
     // Validate the selected thread. Only `magic` is checked here: it is fixed at
     // construction and never mutated under any scheduler lock, so this read is
@@ -9266,8 +9781,25 @@ pub unsafe fn schedule(requeue: Requeue)
         {
             // SAFETY: current is non-null when cur_sched_saved is Some, a valid TCB.
             let cur_lock = unsafe { &(*current).sched_lock };
-            // SAFETY: s is the value the lock_raw of this lock above returned.
-            unsafe { cur_lock.unlock_raw(s) };
+            if PASS
+            {
+                // The fallback link of the reserved thread, under no lock and
+                // with interrupts still disabled, then the caller's state.
+                // SAFETY: the lock_raw of this lock above returned s; its
+                // flags are restored below.
+                unsafe { cur_lock.release_lock_only() };
+                // SAFETY: passed is the reserved thread, pinned, linked
+                // nowhere and current nowhere (the selection took another);
+                // no lock is held and interrupts are disabled.
+                unsafe { link_passed(passed, cpu) };
+                // SAFETY: s is the value the lock_raw of this lock returned.
+                unsafe { crate::sync::restore_interrupts_from(s) };
+            }
+            else
+            {
+                // SAFETY: s is the value the lock_raw of this lock above returned.
+                unsafe { cur_lock.unlock_raw(s) };
+            }
         }
         return;
     }
@@ -9328,6 +9860,16 @@ pub unsafe fn schedule(requeue: Requeue)
     }
     stages::lap(cpu, stages::Stage::Release);
 
+    // The fallback link of a reserved thread the selection did not take, made
+    // before the selected thread's flip: a deferred flip hands that thread back
+    // to the head, and the link path linked the pass before it did.
+    if PASS && !direct
+    {
+        // SAFETY: passed is the reserved thread, pinned, linked nowhere and
+        // current nowhere; no lock is held and interrupts are disabled.
+        unsafe { link_passed(passed, cpu) };
+    }
+
     // Incoming dispatch flip — THE exclusivity point. Mark `next` Running under
     // its `sched_lock` so a concurrent enqueue_and_wake(next) serialises here and
     // coalesces (it cannot link a thread the dispatcher is committing to run). If
@@ -9356,7 +9898,7 @@ pub unsafe fn schedule(requeue: Requeue)
     // would wait on each other forever. Such a CPU hands an unpublished `next`
     // back to its own run queue and switches to idle, whose `schedule()`
     // dispatches it once published.
-    let outgoing_may_wait = current.is_null() || core::ptr::eq(current, sched.idle());
+    let outgoing_may_wait = outgoing_may_wait(sched, current);
     // The idle-runs-`Ready` invariant: this CPU's idle thread skips the flip
     // below, so it runs `Ready` once its own dispatch has dequeued it (or
     // `Running`, from its construction or a `next == current` re-mark), and no
@@ -9364,7 +9906,17 @@ pub unsafe fn schedule(requeue: Requeue)
     // pull moves it). [`Outgoing::owned_by_another_cpu`] depends on both, to
     // read a `Ready`, unlinked idle thread as this CPU's own and requeue it; a
     // change to either changes that predicate with it.
-    if !core::ptr::eq(next, sched.idle())
+    if direct
+    {
+        // SAFETY: passed is the reserved thread, pinned, which the selection
+        // claimed as this CPU's current thread; `sched` is this CPU's
+        // scheduler; interrupts are disabled and no lock is held.
+        if !unsafe { flip_passed(sched, passed, current, cpu) }
+        {
+            next = sched.idle();
+        }
+    }
+    else if !core::ptr::eq(next, sched.idle())
     {
         // SAFETY: next is a valid TCB from the run queue.
         let next_lock = unsafe { &(*next).sched_lock };
@@ -9413,8 +9965,7 @@ pub unsafe fn schedule(requeue: Requeue)
             // SAFETY: `sched` is this CPU's scheduler; interrupts are disabled.
             unsafe { set_running(sched, sched.idle()) };
             // SAFETY: paired with the lock_raw above; interrupts stay disabled.
-            unsafe { sched.lock.release_lock_only() };
-            let _ = relock;
+            unsafe { sched.lock.unlock_raw(relock) };
         }
         if dispatchable
         {
@@ -9464,8 +10015,7 @@ pub unsafe fn schedule(requeue: Requeue)
             // SAFETY: `sched` is this CPU's scheduler; interrupts are disabled.
             unsafe { set_running(sched, sched.idle()) };
             // SAFETY: paired with the lock_raw above; interrupts stay disabled.
-            unsafe { sched.lock.release_lock_only() };
-            let _ = relock;
+            unsafe { sched.lock.unlock_raw(relock) };
             next = sched.idle();
         }
     }
@@ -10776,6 +11326,44 @@ pub unsafe fn enter() -> !
     // tf_ptr points to a valid, initialized TrapFrame on init's kernel stack.
     unsafe {
         crate::arch::current::context::first_entry_to_user(init_tcb.address_space, tf_ptr);
+    }
+}
+
+#[cfg(test)]
+mod direct_switch_tests
+{
+    use super::{NUM_PRIORITY_LEVELS, WakeLink, WakeTarget, is_fair_level, links_front_here};
+
+    // The defect caught: a direct switch's admission that differs from where
+    // the link path links a pass, so a pass whose affinity sends it to another
+    // CPU (a tail link there), or one at the idle level or an RT level (a tail
+    // link here), is switched to as if it held the front segment.
+    #[test]
+    fn a_pass_links_front_here_exactly_when_its_link_is_a_front_one_at_a_fair_level()
+    {
+        for cpu in 0..4
+        {
+            for link_cpu in 0..4
+            {
+                for level in 0..NUM_PRIORITY_LEVELS as u8
+                {
+                    let link = WakeTarget {
+                        cpu,
+                        link: WakeLink::Front,
+                    }
+                    .link_on(link_cpu);
+                    assert_eq!(
+                        links_front_here(link_cpu, cpu, level),
+                        link == WakeLink::Front && is_fair_level(level),
+                        "cpu {cpu}, link_cpu {link_cpu}, level {level}"
+                    );
+                }
+            }
+        }
+        assert!(links_front_here(1, 1, syscall::PRIORITY_MIN));
+        assert!(!links_front_here(2, 1, syscall::PRIORITY_MIN));
+        assert!(!links_front_here(1, 1, super::RT_PRIORITY_MIN));
+        assert!(!links_front_here(1, 1, super::IDLE_PRIORITY));
     }
 }
 

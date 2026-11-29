@@ -30,8 +30,17 @@
 //! their own addresses ([`DmaTable::hold_interrupt_file`]); no mapping's IOVA
 //! overlaps either, nor, for a device a VT-d unit confines, the interrupt
 //! address range ([`INTERRUPT_RANGE`]). The table never reads or writes IOMMU
-//! state. See `docs/device-management.md` § DMA
-//! Authorisation and § IOMMU Discovery and Programming.
+//! state.
+//!
+//! Each mapping also takes a range of devmgr's hold space, the address space
+//! no thread runs in where devmgr maps the mapping's frames, read-only, while
+//! it keeps the mapping's cap: a mapping there outlives a revoke of the cap,
+//! so memmgr does not pool the frames, and no retype carves them, while the
+//! device may reach them. The hold ranges are kept apart from the devices'
+//! mappings: a withdrawn device's mappings keep theirs until devmgr unmaps
+//! them and lets them go ([`DmaTable::release_hold`]). See
+//! `docs/device-management.md` § DMA Authorisation, § DMA-Safe Teardown and
+//! § IOMMU Discovery and Programming.
 
 extern crate alloc;
 
@@ -40,7 +49,7 @@ use alloc::vec::Vec;
 
 use boot_policy::DmaConfinement;
 use ipc::devmgr_dma_labels::{ACCESS_DEVICE_WRITE, ACCESS_MASK};
-use syscall_abi::{PAGE_SIZE, RIGHTS_MEM_MAP, RIGHTS_MEM_WRITE};
+use syscall_abi::{PAGE_SIZE, RIGHTS_MEM_MAP, RIGHTS_MEM_WRITE, USER_VA_FLOOR};
 
 /// Mappings one device holds at once.
 ///
@@ -54,6 +63,21 @@ use syscall_abi::{PAGE_SIZE, RIGHTS_MEM_MAP, RIGHTS_MEM_WRITE};
 /// with [`MAX_RESERVED_RANGES_PER_DEVICE`] stays under iommu-core's 64
 /// ranges per domain; `docs/limits.md` classifies it.
 pub const MAX_MAPPINGS_PER_DEVICE: usize = 48;
+
+/// Bytes one mapping spans at most.
+///
+/// devmgr maps each mapping's frames into its hold space while the mapping
+/// stands, and the hold space's page tables, about one page per 2 MiB of
+/// span, are charged to devmgr. With [`MAX_MAPPINGS_PER_DEVICE`] this bound
+/// caps what one device's mappings take of the hold space at 3 GiB, and of
+/// devmgr's memory at about 6 MiB of page tables, however often its driver,
+/// or a client that lends the driver memory, maps the same frames. It bounds
+/// each mapping rather than a device's sum, so no client of a shared device
+/// can take the room another's mapping needs. The largest buffer an in-tree
+/// driver maps is 16 pages (a fat run or a swapd chunk read through
+/// virtio-blk), so 64 MiB leaves room far past that. `docs/limits.md`
+/// classifies it.
+pub const MAX_MAPPING_BYTES: u64 = 64 << 20;
 
 /// Firmware-reserved ranges one device's domain maps at once, after
 /// [`reserved_ranges`] merges the ones that touch.
@@ -138,8 +162,9 @@ pub fn admits(requirement: DmaConfinement, confinement: Confinement) -> bool
 }
 
 /// One mapping of a device: `len` bytes of physically contiguous frames,
-/// reachable by the device at `device_addr` with `access`, and the slot of
-/// the Memory cap over them that devmgr keeps while the mapping stands.
+/// reachable by the device at `device_addr` with `access`, the slot of the
+/// Memory cap over them that devmgr keeps while the mapping stands, and where
+/// devmgr's hold space maps them meanwhile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Mapping
 {
@@ -155,6 +180,10 @@ pub struct Mapping
     /// `ACCESS_DEVICE_READ` and/or [`ACCESS_DEVICE_WRITE`]
     /// (`ipc::devmgr_dma_labels`).
     pub access: u64,
+    /// The address of the first byte in devmgr's hold space, whose range of
+    /// `len` bytes, rounded up to whole pages, the table holds for the
+    /// mapping until [`DmaTable::release_hold`].
+    pub hold_va: u64,
 }
 
 impl Mapping
@@ -302,12 +331,18 @@ pub enum MapError
     InsufficientRights,
     /// The device already holds [`MAX_MAPPINGS_PER_DEVICE`] mappings.
     TooMany,
+    /// The mapping spans more than [`MAX_MAPPING_BYTES`].
+    TooLarge,
     /// The device-address range overlaps another mapping of the device.
     AddressInUse,
-    /// The device's IOVA space holds no free range of the mapping's length.
+    /// The device's IOVA space, or devmgr's hold space, holds no free range
+    /// of the mapping's length.
     NoAddressSpace,
     /// The table could not grow.
     OutOfMemory,
+    /// The IOMMU driver instance that serves the device timed out on one of
+    /// its mappings ([`DmaTable::abort_failed`]).
+    IommuFailed,
 }
 
 /// Why an unmap was refused.
@@ -392,6 +427,11 @@ struct Device
     /// held interrupt files.
     firmware: usize,
     entries: Vec<Entry>,
+    /// The IOMMU driver instance that serves the device answered one of its
+    /// `MAP`s with `HARDWARE_TIMEOUT`, which fails the unit for that
+    /// instance's life: its later mappings are refused
+    /// ([`MapError::IommuFailed`]) until the next [`DmaTable::replay`].
+    iommu_failed: bool,
 }
 
 impl Device
@@ -447,6 +487,25 @@ impl Device
         }
         (start.checked_add(len)? <= limit).then_some(start)
     }
+}
+
+/// The lowest free range of the hold space for `len` bytes, rounded up to
+/// whole pages, among the taken ranges `holds` (ascending, whole pages) in
+/// `[USER_VA_FLOOR, end)`: the index to insert it at, its first byte and its
+/// length. `None` when no range fits.
+fn free_hold(holds: &[(u64, u64)], len: u64, end: u64) -> Option<(usize, u64, u64)>
+{
+    let len = len.checked_next_multiple_of(PAGE_SIZE)?;
+    let mut start = USER_VA_FLOOR;
+    for (at, &(va, taken)) in holds.iter().enumerate()
+    {
+        if start.checked_add(len)? <= va
+        {
+            return (start.checked_add(len)? <= end).then_some((at, start, len));
+        }
+        start = start.max(va.saturating_add(taken));
+    }
+    (start.checked_add(len)? <= end).then_some((holds.len(), start, len))
 }
 
 /// A device removed from the table: its confinement and the mappings that
@@ -522,21 +581,32 @@ pub struct DeviceReplay
     pub mappings: Vec<Mapping>,
 }
 
-/// Every device devmgr gives DMA, by badge, with its mappings.
-#[derive(Default)]
+/// Every device devmgr gives DMA, by badge, with its mappings, and the ranges
+/// of devmgr's hold space its mappings take.
 pub struct DmaTable
 {
     devices: Vec<Device>,
+    /// `(first byte, bytes)` of each hold-space range a mapping takes, whole
+    /// pages, in ascending order; a withdrawn device's mappings keep theirs
+    /// until [`Self::release_hold`].
+    holds: Vec<(u64, u64)>,
+    /// The end of the hold space: the ranges lie in `[USER_VA_FLOOR,
+    /// hold_end)`.
+    hold_end: u64,
 }
 
 impl DmaTable
 {
-    /// An empty table.
+    /// An empty table, whose mappings take hold-space ranges in
+    /// `[USER_VA_FLOOR, hold_end)`: `hold_end` is the top of the user half
+    /// of devmgr's hold space (`SystemInfoType::UserVaTop`).
     #[must_use]
-    pub const fn new() -> Self
+    pub const fn new(hold_end: u64) -> Self
     {
         Self {
             devices: Vec::new(),
+            holds: Vec::new(),
+            hold_end,
         }
     }
 
@@ -575,6 +645,7 @@ impl DmaTable
             reserved: kept,
             firmware: reserved.len(),
             entries: Vec::new(),
+            iommu_failed: false,
         });
         Ok(())
     }
@@ -592,22 +663,29 @@ impl DmaTable
 
     /// Reserve a mapping of `len` bytes of the cap `cap` with `access` for
     /// the device `badge`, pending until [`Self::commit`] or
-    /// [`Self::abort`], and return it with its device address: `phys`, the
-    /// frames' physical address, for an unconfined device, and the lowest
-    /// free IOVA of the device's space for a confined one (`phys` unused),
-    /// outside its reserved ranges, held interrupt files, and, behind a VT-d
-    /// unit, [`INTERRUPT_RANGE`].
+    /// [`Self::abort`], and return it with its device address and its range
+    /// of the hold space. The device address is `phys`, the frames' physical
+    /// address, for an unconfined device, and the lowest free IOVA of the
+    /// device's space for a confined one (`phys` unused), outside its
+    /// reserved ranges, held interrupt files, and, behind a VT-d unit,
+    /// [`INTERRUPT_RANGE`]. The hold range is the lowest free one of
+    /// `len` bytes, rounded up to whole pages, held until
+    /// [`Self::release_hold`], whatever becomes of the mapping.
     ///
     /// # Errors
     /// [`MapError::UnknownDevice`] for an unregistered badge;
     /// [`MapError::InvalidRequest`] for an access word [`required_rights`]
     /// refuses, an empty mapping, one past the end of the address space, or
     /// an unconfined device's mapping with no `phys`;
+    /// [`MapError::IommuFailed`] after [`Self::abort_failed`] for the device,
+    /// until the next [`Self::replay`];
     /// [`MapError::TooMany`] when the device holds its bound;
+    /// [`MapError::TooLarge`] for a mapping past [`MAX_MAPPING_BYTES`];
     /// [`MapError::AddressInUse`] when an unconfined device's frames overlap
     /// another mapping of the device; [`MapError::NoAddressSpace`] when a
-    /// confined device's space has no room; [`MapError::OutOfMemory`] when
-    /// the table cannot grow. Nothing is recorded on any error.
+    /// confined device's space, or the hold space, has no room;
+    /// [`MapError::OutOfMemory`] when the table cannot grow. Nothing is
+    /// recorded on any error.
     pub fn reserve(
         &mut self,
         badge: u64,
@@ -617,14 +695,30 @@ impl DmaTable
         phys: Option<u64>,
     ) -> Result<Mapping, MapError>
     {
-        let device = self.device_mut(badge).ok_or(MapError::UnknownDevice)?;
+        let Self {
+            devices,
+            holds,
+            hold_end,
+        } = self;
+        let device = devices
+            .iter_mut()
+            .find(|d| d.badge == badge)
+            .ok_or(MapError::UnknownDevice)?;
         if required_rights(access).is_none() || len == 0
         {
             return Err(MapError::InvalidRequest);
         }
+        if device.iommu_failed
+        {
+            return Err(MapError::IommuFailed);
+        }
         if device.entries.len() >= MAX_MAPPINGS_PER_DEVICE
         {
             return Err(MapError::TooMany);
+        }
+        if len > MAX_MAPPING_BYTES
+        {
+            return Err(MapError::TooLarge);
         }
         let device_addr = match device.confinement
         {
@@ -649,21 +743,37 @@ impl DmaTable
                 .free_iova(len, limit, interrupt_range)
                 .ok_or(MapError::NoAddressSpace)?,
         };
+        let (at, hold_va, hold_len) =
+            free_hold(holds, len, *hold_end).ok_or(MapError::NoAddressSpace)?;
         device
             .entries
             .try_reserve(1)
             .map_err(|_| MapError::OutOfMemory)?;
+        holds.try_reserve(1).map_err(|_| MapError::OutOfMemory)?;
+        holds.insert(at, (hold_va, hold_len));
         let mapping = Mapping {
             cap,
             device_addr,
             len,
             access,
+            hold_va,
         };
         device.entries.push(Entry {
             mapping,
             state: State::Pending,
         });
         Ok(mapping)
+    }
+
+    /// Let go of the hold-space range at `hold_va` a mapping took
+    /// ([`Self::reserve`]), once devmgr has unmapped it there, so a later
+    /// mapping may take it; nothing when no range starts there.
+    pub fn release_hold(&mut self, hold_va: u64)
+    {
+        if let Some(at) = self.holds.iter().position(|h| h.0 == hold_va)
+        {
+            self.holds.remove(at);
+        }
     }
 
     /// Make the pending mapping of the device `badge` at `device_addr`
@@ -690,6 +800,21 @@ impl DmaTable
         {
             d.entries
                 .retain(|e| !(e.mapping.device_addr == device_addr && e.state == State::Pending));
+        }
+    }
+
+    /// Drop the pending mapping as [`Self::abort`] does, its `MAP` refused
+    /// with `HARDWARE_TIMEOUT` by an IOMMU driver instance that still serves,
+    /// and refuse the device's later mappings ([`MapError::IommuFailed`])
+    /// until the next [`Self::replay`]: the instance fails the unit for its
+    /// life, so a later `MAP` would be refused the same way, and devmgr could
+    /// not tell that refusal, which installs nothing, from this one.
+    pub fn abort_failed(&mut self, badge: u64, device_addr: u64)
+    {
+        self.abort(badge, device_addr);
+        if let Some(d) = self.device_mut(badge)
+        {
+            d.iommu_failed = true;
         }
     }
 
@@ -818,13 +943,17 @@ impl DmaTable
     /// again; one whose `MAP` is in flight is not, and its `MAP` is made
     /// again.
     ///
+    /// The replay is made into a new instance, which fails no unit yet, so
+    /// it also lifts every device's refusal after [`Self::abort_failed`].
+    ///
     /// # Errors
     /// The list cannot grow.
-    pub fn replay(&self) -> Result<Vec<DeviceReplay>, TryReserveError>
+    pub fn replay(&mut self) -> Result<Vec<DeviceReplay>, TryReserveError>
     {
         let mut out = Vec::new();
-        for d in &self.devices
+        for d in &mut self.devices
         {
+            d.iommu_failed = false;
             let Confinement::Domain { handle, .. } = d.confinement
             else
             {
@@ -860,8 +989,10 @@ impl DmaTable
     /// Remove the device `badge`, so its driver's later requests are refused,
     /// and return its confinement and the mappings that stood. A pending or
     /// unmapping mapping is not returned: its cap stays with the thread whose
-    /// IOMMU call is in flight, which finds the device gone. `None` for an
-    /// unregistered badge.
+    /// IOMMU call is in flight, which finds the device gone. Every mapping
+    /// keeps its hold-space range until [`Self::release_hold`], since its
+    /// frames stay mapped there until the device can no longer reach them.
+    /// `None` for an unregistered badge.
     pub fn withdraw(&mut self, badge: u64) -> Option<Withdrawn>
     {
         let idx = self.devices.iter().position(|d| d.badge == badge)?;
@@ -1053,6 +1184,8 @@ mod tests
     }
 
     const RW: u64 = ACCESS_DEVICE_READ | ACCESS_DEVICE_WRITE;
+    /// The top of the hold space the tests give a table: x86-64's user half.
+    const HOLD_END: u64 = (1 << 47) - PAGE_SIZE;
     const DOMAIN: Confinement = Confinement::Domain {
         handle: 3,
         limit: IOVA_BASE + 4 * PAGE_SIZE,
@@ -1061,9 +1194,27 @@ mod tests
 
     fn table_with(badge: u64, confinement: Confinement) -> DmaTable
     {
-        let mut t = DmaTable::new();
+        let mut t = DmaTable::new(HOLD_END);
         t.register(badge, confinement, &[]).unwrap();
         t
+    }
+
+    /// Take `len` bytes of the device `badge`'s address space from `base`
+    /// with one standing entry, whatever [`MAX_MAPPING_BYTES`] allows: a
+    /// filler the IOVA tests place their mappings around.
+    fn occupy(t: &mut DmaTable, badge: u64, base: u64, len: u64)
+    {
+        let device = t.device_mut(badge).expect("the device is registered");
+        device.entries.push(Entry {
+            mapping: Mapping {
+                cap: 0,
+                device_addr: base,
+                len,
+                access: RW,
+                hold_va: 0,
+            },
+            state: State::Standing,
+        });
     }
 
     /// Reserve and commit an unconfined mapping at `addr`.
@@ -1180,6 +1331,23 @@ mod tests
     }
 
     #[test]
+    fn a_map_timed_out_refuses_the_devices_later_mappings_until_a_replay()
+    {
+        let mut t = table_with(7, DOMAIN);
+        t.register(8, DOMAIN, &[]).unwrap();
+        let pending = t.reserve(7, 1, PAGE_SIZE, RW, None).unwrap();
+        t.abort_failed(7, pending.device_addr);
+        assert!(!t.commit(7, pending.device_addr));
+        assert_eq!(
+            t.reserve(7, 1, PAGE_SIZE, RW, None),
+            Err(MapError::IommuFailed)
+        );
+        assert_eq!(map_iova(&mut t, 8, PAGE_SIZE), Ok(IOVA_BASE));
+        t.replay().unwrap();
+        assert_eq!(map_iova(&mut t, 7, PAGE_SIZE), Ok(IOVA_BASE));
+    }
+
+    #[test]
     fn a_pending_mapping_cannot_be_unmapped()
     {
         let mut t = table_with(7, DOMAIN);
@@ -1212,7 +1380,7 @@ mod tests
             base: 0x8_0000,
             len: PAGE_SIZE,
         }];
-        let mut t = DmaTable::new();
+        let mut t = DmaTable::new(HOLD_END);
         t.register(7, DOMAIN, &reserved).unwrap();
         t.register(8, Confinement::Unconfined, &[]).unwrap();
         map_at(&mut t, 8, 0x10_0000, PAGE_SIZE).unwrap();
@@ -1431,7 +1599,7 @@ mod tests
     #[test]
     fn no_confined_mapping_takes_an_iova_of_a_reserved_range()
     {
-        let mut t = DmaTable::new();
+        let mut t = DmaTable::new(HOLD_END);
         // The second page of the device's space, and one below IOVA_BASE.
         let reserved = [
             rr(IOVA_BASE + PAGE_SIZE, PAGE_SIZE),
@@ -1457,7 +1625,7 @@ mod tests
     #[test]
     fn a_held_interrupt_file_takes_no_mapping_iova_and_is_held_once()
     {
-        let mut t = DmaTable::new();
+        let mut t = DmaTable::new(HOLD_END);
         t.register(7, DOMAIN, &[rr(IOVA_BASE + 3 * PAGE_SIZE, PAGE_SIZE)])
             .unwrap();
         let file = IOVA_BASE + PAGE_SIZE;
@@ -1528,13 +1696,18 @@ mod tests
         {
             let mut t = table_with(7, confinement);
             // Fill the space up to one page below the range.
-            assert_eq!(map_iova(&mut t, 7, below - IOVA_BASE), Ok(IOVA_BASE));
+            occupy(&mut t, 7, IOVA_BASE, below - IOVA_BASE);
             assert_eq!(map_iova(&mut t, 7, 2 * PAGE_SIZE), Ok(two_pages));
             assert_eq!(map_iova(&mut t, 7, PAGE_SIZE), Ok(one_page));
         }
         // A mapping that would straddle the range is placed past it.
         let mut t = table_with(7, vtd);
-        map_iova(&mut t, 7, INTERRUPT_RANGE.start - 2 * PAGE_SIZE - IOVA_BASE).unwrap();
+        occupy(
+            &mut t,
+            7,
+            IOVA_BASE,
+            INTERRUPT_RANGE.start - 2 * PAGE_SIZE - IOVA_BASE,
+        );
         assert_eq!(map_iova(&mut t, 7, 4 * PAGE_SIZE), Ok(INTERRUPT_RANGE.end));
     }
 
@@ -1543,6 +1716,89 @@ mod tests
         limit: 1 << 32,
         interrupt_range: false,
     };
+
+    // Defect caught: two mappings held at one hold-space address, so the
+    // unmap of one would leave the other's frames held by no mapping.
+    #[test]
+    fn hold_ranges_are_disjoint_across_devices_and_lowest_first()
+    {
+        let mut t = table_with(7, Confinement::Unconfined);
+        t.register(8, DOMAIN_4G, &[]).unwrap();
+        let a = t.reserve(7, 1, 3 * PAGE_SIZE, RW, Some(0x10_0000)).unwrap();
+        // A length short of a page still takes a whole page.
+        let b = t.reserve(8, 2, 100, RW, None).unwrap();
+        let c = t.reserve(8, 3, PAGE_SIZE, RW, None).unwrap();
+        assert_eq!(a.hold_va, USER_VA_FLOOR);
+        assert_eq!(b.hold_va, USER_VA_FLOOR + 3 * PAGE_SIZE);
+        assert_eq!(c.hold_va, USER_VA_FLOOR + 4 * PAGE_SIZE);
+    }
+
+    // Defect caught: a withdrawn device's hold ranges handed to a new
+    // mapping while its frames are still mapped there, the device not yet
+    // confirmed unable to reach them.
+    #[test]
+    fn a_hold_range_is_taken_again_only_once_released()
+    {
+        let mut t = table_with(7, Confinement::Unconfined);
+        let first = map_at(&mut t, 7, 0x10_0000, PAGE_SIZE).unwrap();
+        let second = map_at(&mut t, 7, 0x20_0000, PAGE_SIZE).unwrap();
+        let withdrawn = t.withdraw(7).unwrap();
+        assert_eq!(withdrawn.mappings.len(), 2);
+        t.register(8, Confinement::Unconfined, &[]).unwrap();
+        let other = map_at(&mut t, 8, 0x30_0000, PAGE_SIZE).unwrap();
+        assert_eq!(other.hold_va, second.hold_va + PAGE_SIZE);
+        // Released, the lowest range is taken first.
+        t.release_hold(first.hold_va);
+        let reused = map_at(&mut t, 8, 0x40_0000, PAGE_SIZE).unwrap();
+        assert_eq!(reused.hold_va, first.hold_va);
+        // An unmap leaves the range taken until it is released too.
+        unmap(&mut t, 8, reused.device_addr).unwrap();
+        let later = map_at(&mut t, 8, 0x50_0000, PAGE_SIZE).unwrap();
+        assert_eq!(later.hold_va, other.hold_va + PAGE_SIZE);
+        // Releasing a range no mapping took changes nothing.
+        t.release_hold(0x7_0000_0000);
+        t.release_hold(reused.hold_va);
+        t.release_hold(second.hold_va);
+        let joined = t.reserve(8, 9, 2 * PAGE_SIZE, RW, Some(0x60_0000)).unwrap();
+        assert_eq!(joined.hold_va, first.hold_va);
+    }
+
+    #[test]
+    fn a_full_hold_space_refuses_the_mapping_and_records_nothing()
+    {
+        let mut t = DmaTable::new(USER_VA_FLOOR + 2 * PAGE_SIZE);
+        t.register(7, Confinement::Unconfined, &[]).unwrap();
+        let a = map_at(&mut t, 7, 0x10_0000, PAGE_SIZE).unwrap();
+        assert_eq!(
+            t.reserve(7, 1, 2 * PAGE_SIZE, RW, Some(0x20_0000)),
+            Err(MapError::NoAddressSpace)
+        );
+        // Nothing recorded: the same device address is free, and the one
+        // page left still fits.
+        let b = map_at(&mut t, 7, 0x20_0000, PAGE_SIZE).unwrap();
+        assert_eq!(b.hold_va, a.hold_va + PAGE_SIZE);
+        assert_eq!(
+            t.reserve(7, 1, PAGE_SIZE, RW, Some(0x30_0000)),
+            Err(MapError::NoAddressSpace)
+        );
+    }
+
+    // Defect caught: one mapping growing devmgr's hold-space page tables,
+    // which devmgr pays for, past what the per-device mapping count bounds.
+    #[test]
+    fn a_mapping_spans_at_most_the_mapping_bound()
+    {
+        let mut t = table_with(7, Confinement::Unconfined);
+        assert_eq!(
+            t.reserve(7, 1, MAX_MAPPING_BYTES + 1, RW, Some(0x1_0000_0000)),
+            Err(MapError::TooLarge)
+        );
+        // A mapping at the bound is accepted, and so is another beside it:
+        // the bound is each mapping's, not the device's sum.
+        let a = map_at(&mut t, 7, 0x1_0000_0000, MAX_MAPPING_BYTES).unwrap();
+        let b = map_at(&mut t, 7, 0x10_0000_0000, MAX_MAPPING_BYTES).unwrap();
+        assert_eq!(b.hold_va, a.hold_va + MAX_MAPPING_BYTES);
+    }
 
     #[test]
     fn the_iova_limit_is_the_smaller_of_the_unit_and_device_widths()

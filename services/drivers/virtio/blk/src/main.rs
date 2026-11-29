@@ -1467,13 +1467,11 @@ fn handle_region_transfer(
 /// A region whose kept Memory cap no longer answers `cap_info` is
 /// unregistered ([`release_region`]) and the request answered
 /// `OUT_OF_BOUNDS`, before the device is programmed: its client revoked the
-/// cap it registered, devmgr's copy with it, and memmgr may pool the frames
-/// once the client releases them. The check keeps the device from being
-/// programmed at such frames; it does not unmap them before this transfer
-/// comes, so from the client's release until then they stay mapped for the
-/// device, held by no reference. The check goes once devmgr holds a mapped
-/// frame against its lender's revoke (docs/device-management.md § DMA-Safe
-/// Teardown).
+/// cap it registered, devmgr's copy with it. devmgr holds the frames out of
+/// memmgr's pool until the unregistration's `DMA_UNMAP`
+/// (docs/device-management.md § DMA-Safe Teardown), so the check is what
+/// ends such a region at its next transfer, rather than once its client
+/// unregisters it or dies.
 fn region_transfer(
     msg: &IpcMessage,
     ipc_buf: *mut u64,

@@ -199,10 +199,15 @@ release returns with both queues empty.
    f. Transfer capability slots in the caller's context, replacing the
       handles in recv_tcb.ipc_msg with the delivered ones (deliver_call_caps;
       a refusal delivers zero caps; see capability-internals.md)
-   g. enqueue_and_wake(recv_tcb) on its selected CPU
-   h. Call the scheduler whether the park committed or was refused (a
-      refused park that left the thread runnable is requeued), then
-      return through the disposition
+   g. Wake recv_tcb on its selected CPU: a pass after a committed park
+      with wake_passing, which reserves it on this CPU instead of linking
+      it; any other wake with enqueue_and_wake
+   h. Drop the endpoint pin and call the scheduler whether the park
+      committed or was refused (a refused park that left the thread
+      runnable is requeued): schedule_passing with a reservation, which
+      switches to recv_tcb directly when it would be dispatched next and
+      links it otherwise, else schedule(); then return through the
+      disposition
 
 5. else (no receiver yet):
    // Slow path, all under the endpoint lock until step e
@@ -396,7 +401,10 @@ on").
    committed park, or a refused park (endpoint_recv's RecvMiss::ParkRefused),
    or fails; drop the endpoint pin
 4. Wake the owed caller (wake_replied): with WakeHint::Sync after a
-   committed park, the server then blocking in this syscall's schedule();
+   committed park, through wake_passing when the wake is a pass
+   (wake_replied_passing), the server then blocking in this syscall's
+   schedule_passing, which switches to a caller passed on this CPU
+   directly when it would be dispatched next;
    with WakeHint::WakerRuns otherwise, the server running on: a fair caller
    is passed, whatever the server's class, linked in the front segment of
    this CPU's fair queue to run when the server blocks, and this CPU is left
@@ -526,11 +534,16 @@ the only cancellation channel.
 
 ### Waking the Recipient
 
-The kernel performs no direct thread switch on IPC. Every call rendezvous and
-every reply wakes the recipient through `enqueue_and_wake_at` on the CPU
-`select_wake_target` chooses, after the endpoint lock is released (call) or the
-`reply_tcb` claim is won (reply, which takes no endpoint lock); the run queue
-decides when it runs. A call rendezvous whose caller's park committed
+Every call rendezvous and every reply wakes the recipient through
+`enqueue_and_wake_at` on the CPU `select_wake_target` chooses, after the
+endpoint lock is released (call) or the `reply_tcb` claim is won (reply, which
+takes no endpoint lock); the run queue decides when it runs. A call rendezvous
+whose caller's park committed, and a `SYS_IPC_REPLY_RECV` whose receive parked,
+wake a pass through `wake_passing` instead, which reserves a pass on the waker's CPU
+for the waker's `schedule_passing`: that switches to the recipient directly
+when a pass linked there would be dispatched next, and links it otherwise
+([scheduling-internals.md](scheduling-internals.md) § Wake Protocol Invariants,
+"The direct switch"). A call rendezvous whose caller's park committed
 (`CallRendezvous::Bound` with `hint: WakeHint::Sync`) asks for the caller's
 CPU, which the placement grants a fair receiver the caller does not
 outrank whatever that CPU queues (the pass), and an RT receiver when that

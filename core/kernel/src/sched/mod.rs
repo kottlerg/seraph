@@ -1419,7 +1419,7 @@ fn owed_wake_scan()
                         (*t).sleep_deadline.load(Ordering::Relaxed),
                         (*t).wake_in_flight.load(Ordering::Relaxed),
                         (*t).wake_pending,
-                        (*t).park_started_tick,
+                        (*t).park_started_clock,
                     )
                 };
                 // SAFETY: paired with the try_lock_raw above.
@@ -1441,7 +1441,7 @@ fn owed_wake_scan()
             ipc,
             thread::IpcThreadState::BlockedOnReply | thread::IpcThreadState::BlockedOnFault
         );
-        let aged = now_tick > started.saturating_add(grace);
+        let aged = now_tick > crate::arch::current::timer::tick_at(started).saturating_add(grace);
         let rule = if dl != 0 && now_tick > dl.saturating_add(grace)
         {
             OWED_RULE_EXPIRED_DEADLINE
@@ -2054,7 +2054,7 @@ unsafe fn watchdog_dump_thread(t: *mut ThreadControlBlock)
                 pref: (*t).preferred_cpu,
                 aff: (*t).cpu_affinity,
                 wake_pending: (*t).wake_pending,
-                started: (*t).park_started_tick,
+                started: crate::arch::current::timer::tick_at((*t).park_started_clock),
                 wake_in_flight: (*t).wake_in_flight.load(Ordering::Relaxed),
                 deadline: (*t).sleep_deadline.load(Ordering::Relaxed),
                 queued_on: (*t).queued_on.load(Ordering::Relaxed),
@@ -3119,7 +3119,7 @@ fn idle_tcb(cpu: usize, stack_top: u64) -> ThreadControlBlock
         last_enqueue: None,
         sched_lock: crate::sync::Spinlock::new(),
         wake_pending: false,
-        park_started_tick: 0,
+        park_started_clock: 0,
         park_seq: core::sync::atomic::AtomicU32::new(0),
         start_seq: 0,
         hold: crate::sched::hold::HoldMark::None,
@@ -5419,7 +5419,8 @@ pub unsafe fn commit_blocked_under_local_lock(
                     );
                     // Diagnostic stamp for the owed-wake detector; written
                     // under sched_lock like the rest of the Scheduling group.
-                    (*tcb).park_started_tick = crate::arch::current::timer::current_tick();
+                    // The raw clock: its readers convert it to a tick.
+                    (*tcb).park_started_clock = crate::arch::current::timer::clock_now();
                     // Clear the publication barrier as part of the park commit so
                     // EVERY parker carries context_saved = 0 while Blocked: a
                     // cross-CPU waker's dispatch then spins on the cs barrier
@@ -7360,10 +7361,12 @@ pub unsafe fn enqueue_and_wake_at(tcb: *mut ThreadControlBlock, target: WakeTarg
 /// its park's binding cleared, its placement counted, as a pass's link leaves
 /// it), linked on no run queue, and still pinned by its `wake_in_flight`, which
 /// [`schedule_passing`] releases once the thread is this CPU's current thread or
-/// linked (core/kernel/docs/scheduling-internals.md § Wake Protocol Invariants,
-/// "The direct switch").
+/// linked, or [`link_passed_now`] once it is linked
+/// (core/kernel/docs/scheduling-internals.md § Wake Protocol Invariants, "The
+/// direct switch").
 #[cfg(not(test))]
-#[must_use = "a reserved thread is on no run queue until schedule_passing dispatches or links it"]
+#[must_use = "a reserved thread is on no run queue until schedule_passing or link_passed_now \
+              settles it"]
 pub struct PassedThread
 {
     tcb: *mut ThreadControlBlock,
@@ -7372,7 +7375,8 @@ pub struct PassedThread
 #[cfg(not(test))]
 impl PassedThread
 {
-    /// The reserved thread, taken by the [`schedule_passing`] that settles it.
+    /// The reserved thread, taken by the [`schedule_passing`] or the
+    /// [`link_passed_now`] that settles it.
     fn into_tcb(self) -> *mut ThreadControlBlock
     {
         self.tcb
@@ -7403,10 +7407,10 @@ const fn links_front_here(link_cpu: usize, cpu: usize, level: u8) -> bool
 /// As for [`enqueue_and_wake_at`]. The caller is the waker, running on this CPU
 /// with its park committed (the [`WakeHint::Sync`] contract of
 /// [`select_wake_target`], which chose `target`, a [`WakeLink::Front`]
-/// link); it passes a returned
-/// [`PassedThread`] to [`schedule_passing`] before any return to user mode,
-/// with no other `schedule()` between, and keeps interrupts disabled until
-/// then.
+/// link); it settles a returned [`PassedThread`] before any return to user
+/// mode, with no other `schedule()` between, and opens no interrupt window
+/// until then: it passes it to [`schedule_passing`], or to [`link_passed_now`]
+/// and then yields by [`schedule`].
 #[cfg(not(test))]
 pub unsafe fn wake_passing(tcb: *mut ThreadControlBlock, target: WakeTarget)
 -> Option<PassedThread>
@@ -7453,7 +7457,7 @@ pub unsafe fn wake_passing(tcb: *mut ThreadControlBlock, target: WakeTarget)
         (*tcb).preferred_cpu = cpu as u32;
     }
     // The pin stays: the thread is on no queue and current nowhere until the
-    // waker's schedule_passing makes it one or the other, and the pin is what
+    // waker settles it (schedule_passing or link_passed_now), and the pin is what
     // holds dealloc_object(Thread) off it meanwhile.
     // SAFETY: tcb is valid (the caller's contract).
     let tcb_lock = unsafe { &(*tcb).sched_lock };
@@ -7672,10 +7676,23 @@ unsafe fn link_woken<const FRONT: bool>(
         WakeLink::Tail
     };
     let target_cpu = link_cpu;
+    // A link on this CPU, the waker's (every pass, and most wakes): it reaches
+    // this CPU's scheduler through the per-CPU pointer, counts no remote or
+    // idle wake, and wakes no CPU, so it pays none of a remote link's work.
+    let here = target_cpu == crate::arch::current::cpu::current_cpu() as usize;
     // Acquire the target run-queue lock UNDER sched_lock.
-    // SAFETY: caller guarantees target_cpu is initialized; link_cpu returns it
-    // or a CPU below CPU_COUNT.
-    let sched = unsafe { scheduler_for(target_cpu) };
+    let sched = if here
+    {
+        // SAFETY: kernel context on a CPU whose per-CPU pointer is installed;
+        // its scheduler is initialised by init().
+        unsafe { crate::percpu::current_scheduler() }
+    }
+    else
+    {
+        // SAFETY: caller guarantees target_cpu is initialized; link_cpu
+        // returns it or a CPU below CPU_COUNT.
+        unsafe { scheduler_for(target_cpu) }
+    };
     // SAFETY: lock_raw paired with unlock_raw below.
     let saved = unsafe { sched.lock.lock_raw() };
 
@@ -7711,8 +7728,14 @@ unsafe fn link_woken<const FRONT: bool>(
         }
         // Count the wake's placement against the CPU the thread was last on,
         // before the retarget below overwrites it.
-        // SAFETY: both locks held; tcb valid; sched is target_cpu's scheduler.
-        unsafe { count_wake_placement(tcb, sched, target_cpu) };
+        // SAFETY: tcb valid; its sched_lock is held.
+        unsafe { count_wake_move(tcb, target_cpu) };
+        if !here
+        {
+            // SAFETY: both locks held; tcb valid; sched is target_cpu's
+            // scheduler, another CPU's.
+            unsafe { count_remote_wake(tcb, sched) };
+        }
         // Retarget preferred_cpu only when this call created the link, so the
         // field always names the surviving link's CPU (#359). Its consumers —
         // select_target_cpu's save-window pinning and sticky routing, the load
@@ -7734,8 +7757,11 @@ unsafe fn link_woken<const FRONT: bool>(
     // SAFETY: paired with the sched_lock lock_raw above.
     unsafe { tcb_lock.unlock_raw(sched_saved) };
 
-    // SAFETY: target_cpu is validated < CPU_COUNT by scheduler_for.
-    unsafe { wake_idle_cpu(target_cpu) };
+    if !here
+    {
+        // SAFETY: target_cpu is validated < CPU_COUNT by scheduler_for.
+        unsafe { wake_idle_cpu(target_cpu) };
+    }
 }
 
 /// Test stub for `enqueue_and_wake` (no-op in test mode).
@@ -7746,31 +7772,19 @@ pub unsafe fn enqueue_and_wake(_tcb: *mut ThreadControlBlock, _target_cpu: usize
 #[cfg(test)]
 pub unsafe fn enqueue_and_wake_at(_tcb: *mut ThreadControlBlock, _target: WakeTarget) {}
 
-/// Count in `tcb`'s placement counters a wake that has just linked it on
-/// `target_cpu`, whose scheduler is `target` (core/kernel/docs/scheduler.md
-/// § Placement Counters): a move when the CPU is not the one the thread was
-/// last on, a remote wake when it is not this CPU, and an idle wake when that
-/// remote CPU runs its idle thread. Called before the link's retarget of
-/// `preferred_cpu`, which it reads.
+/// Count in `tcb`'s placement counters the rest of a wake that has just
+/// linked it on another CPU, whose scheduler is `target`, past its move
+/// ([`count_wake_move`]; core/kernel/docs/scheduler.md § Placement Counters):
+/// a remote wake, and an idle wake when that CPU runs its idle thread.
 ///
 /// # Safety
 /// `tcb` is a valid TCB whose `sched_lock` the caller holds, and the caller
-/// holds `target.lock`.
+/// holds `target.lock`; `target` is not this CPU's scheduler.
 #[cfg(not(test))]
-unsafe fn count_wake_placement(
-    tcb: *mut ThreadControlBlock,
-    target: &PerCpuScheduler,
-    target_cpu: usize,
-)
+unsafe fn count_remote_wake(tcb: *mut ThreadControlBlock, target: &PerCpuScheduler)
 {
-    // SAFETY: tcb is valid and its sched_lock held (the caller's contract).
-    unsafe { count_wake_move(tcb, target_cpu) };
     // SAFETY: tcb is valid (the caller's contract); the counters are atomics.
     let counts = unsafe { &(*tcb).placement };
-    if target_cpu == crate::arch::current::cpu::current_cpu() as usize
-    {
-        return;
-    }
     thread::PlacementCounts::count(&counts.remote_wakes);
     // A snapshot under the target's run-queue lock, held: the target runs its
     // idle thread, and so halts or waits or is about to, until the wake that
@@ -7782,9 +7796,9 @@ unsafe fn count_wake_placement(
 }
 
 /// Count in `tcb`'s placement counters a move, when the CPU `target_cpu` a
-/// wake places it on is not the one it was last on: the part of
-/// [`count_wake_placement`] a wake that keeps its thread on this CPU makes,
-/// which reads no scheduler. Called before the wake's retarget of
+/// wake places it on is not the one it was last on: all a wake that keeps its
+/// thread on this CPU counts, which reads no scheduler; a link on another CPU
+/// counts [`count_remote_wake`] too. Called before the wake's retarget of
 /// `preferred_cpu`, which it reads.
 ///
 /// # Safety
@@ -9129,6 +9143,26 @@ unsafe fn link_passed(passed: *mut ThreadControlBlock, cpu: usize)
     unsafe { finish_passed_link(passed, after) };
 }
 
+/// Settle `passed`, a reservation of this syscall's [`wake_passing`], by link
+/// now, as the fallback of [`schedule_passing`] would ([`link_passed`]): for a
+/// waker that must open an interrupt window before it yields (a pin release
+/// that drops the object's last reference, `syscall::ipc::finish_call`),
+/// which no reservation may span. The waker then yields by [`schedule`].
+///
+/// # Safety
+/// `passed` comes from a [`wake_passing`] of the running thread in this
+/// syscall, with interrupts disabled and no `schedule()` since; no lock is
+/// held.
+#[cfg(not(test))]
+pub unsafe fn link_passed_now(passed: PassedThread)
+{
+    let cpu = crate::arch::current::cpu::current_cpu() as usize;
+    // SAFETY: a reservation is pinned, linked nowhere and current on no CPU
+    // until it is settled (PassedThread); no lock is held and interrupts are
+    // disabled (contract); cpu is this CPU.
+    unsafe { link_passed(passed.into_tcb(), cpu) };
+}
+
 /// The caller's intent for the outgoing thread in [`schedule`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Requeue
@@ -9387,8 +9421,8 @@ pub unsafe fn schedule(requeue: Requeue)
 ///
 /// # Safety
 /// As for [`schedule`]. `passed` comes from a [`wake_passing`] of the running
-/// thread in this syscall, after its park committed, with interrupts disabled
-/// and no `schedule()` since.
+/// thread in this syscall, after its park committed, with interrupts disabled,
+/// no interrupt window opened, and no `schedule()` since.
 #[cfg(not(test))]
 pub unsafe fn schedule_passing(passed: PassedThread)
 {

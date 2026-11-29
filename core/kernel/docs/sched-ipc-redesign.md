@@ -223,7 +223,7 @@ each change; the binding statement of the resulting invariants is
   site; [scheduling-internals.md](scheduling-internals.md) § Lock Hierarchy, rule 7).
 
 - **`sched_lock: Spinlock` and `wake_pending: bool`** are TCB fields in the
-  `=== Scheduling state ===` group (followed by the diagnostic `park_started_tick` and the
+  `=== Scheduling state ===` group (followed by the diagnostic `park_started_clock` and the
   later `park_seq` and `start_seq`), initialised (`Spinlock::new()`, `wake_pending = false`)
   at every ctor site (idle in `core/kernel/src/sched/mod.rs` `init`, init in
   `core/kernel/src/main.rs`, create-thread in `core/kernel/src/syscall/cap.rs`, host

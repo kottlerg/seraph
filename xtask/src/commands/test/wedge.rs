@@ -24,10 +24,11 @@
 //! printed from the NMI the observer sends it, with its `rip` inside
 //! `halt_loop`; on riscv64, which has no supervisor-mode NMI, it holds none.
 //!
-//! The spin boots ([`spin_execution`]): the host first writes a jump to
-//! itself over `halt_loop`'s halt instruction, so a CPU moved there spins in
-//! the kernel with interrupts masked, counting cycles, and then moves every
-//! CPU in one stop, an all-CPU wedge no heartbeat check can see. Each CPU's
+//! The spin boots ([`spin_execution`]): in one stop, with every CPU found
+//! halted in the idle loop, the host writes a jump to itself over
+//! `halt_loop`'s halt instruction, so a CPU moved there spins in the kernel
+//! with interrupts masked, counting cycles, and moves every CPU there, an
+//! all-CPU wedge no heartbeat check can see. Each CPU's
 //! hardlockup detector must report it: its own frame, with the pc inside
 //! `halt_loop`, and its detector line, with one dump. One boot runs at the
 //! case's CPU count, one at a single CPU. riscv64 boots them under icount,
@@ -518,11 +519,10 @@ fn check_every_report(arch: Arch, logical: &[u32], lines: &[String], halt_loop: 
     Ok(())
 }
 
-/// Write a jump to itself over `halt_loop`'s halt instruction, then stop the
-/// VM until every CPU of `cpus` (`(logical index, hardware id)`) is halted in
-/// the idle loop in the same stop, move them all to `halt_loop`, and resume
-/// the VM. The jump is written once, in the first stop; nothing runs
-/// `halt_loop` before the move but a fatal halt.
+/// Stop the VM until every CPU of `cpus` (`(logical index, hardware id)`) is
+/// halted in the idle loop in the same stop, and in that stop write a jump
+/// to itself over `halt_loop`'s halt instruction, move them all to
+/// `halt_loop`, and resume the VM.
 fn wedge_every(
     sock: &Path,
     arch: Arch,
@@ -531,17 +531,57 @@ fn wedge_every(
     slide: u64,
 ) -> Result<()>
 {
-    let target = gdb_arch(arch);
-    let pc_reg = target.pc_regnum();
-    let halt = halt_instruction(arch);
-    let halt_len = halt.len() as u64;
-    let halt_loop = image.halt_loop.slid(slide);
-    let mut patched = false;
     for _ in 0..MOVE_ATTEMPTS
     {
         // Connecting stops the VM; detaching resumes it.
         let mut stub = Stub::connect(sock, ANSWER_TIMEOUT)?;
         stub.request(b"?")?;
+        let moved = wedge_every_in_stop(&mut stub, arch, cpus, image, slide)?;
+        stub.expect_ok(b"D")?;
+        if moved
+        {
+            return Ok(());
+        }
+        drop(stub);
+        thread::sleep(MOVE_RETRY);
+    }
+    bail!("the CPUs were not all halted in the idle loop in any of {MOVE_ATTEMPTS} stops")
+}
+
+/// One stop of [`wedge_every`]: when every CPU of `cpus` is halted in the
+/// idle loop, write the jump through the first of them, move them all to
+/// `halt_loop`, and return `true`; otherwise touch nothing and return
+/// `false`.
+///
+/// The jump is written by `halt_loop`'s kernel virtual address, which only a
+/// CPU in the kernel translates: QEMU translates a debug access through the
+/// selected CPU's current mode, and a CPU stopped in user mode, or on riscv64
+/// in the firmware's M-mode, which takes the address as physical, has the
+/// access refused. So it goes through a CPU selected and found in the idle
+/// halt in this stop, and only in the stop that moves the CPUs, so nothing
+/// runs the jump before the move.
+fn wedge_every_in_stop(
+    stub: &mut Stub,
+    arch: Arch,
+    cpus: &[(u32, u32)],
+    image: &Image,
+    slide: u64,
+) -> Result<bool>
+{
+    let pc_reg = gdb_arch(arch).pc_regnum();
+    let halt = halt_instruction(arch);
+    for &(_, hw_id) in cpus
+    {
+        if idle_halt_pc(stub, pc_reg, hw_id, image, slide, halt)?.is_none()
+        {
+            return Ok(false);
+        }
+    }
+    let halt_loop = image.halt_loop.slid(slide);
+    let mut patched = false;
+    for &(_, hw_id) in cpus
+    {
+        select_cpu(stub, hw_id)?;
         if !patched
         {
             let len = usize::try_from(halt_loop.end.saturating_sub(halt_loop.start))
@@ -561,36 +601,9 @@ fn wedge_every(
             )?;
             patched = true;
         }
-        let mut all_idle = true;
-        for &(_, hw_id) in cpus
-        {
-            stub.expect_ok(format!("Hg{:x}", u64::from(hw_id) + 1).as_bytes())?;
-            // As in [`wedge`]: the whole register block first.
-            stub.request(b"g")?;
-            let pc = stub.read_register(pc_reg)?;
-            let before = stub.read_memory(pc.wrapping_sub(halt_len), halt.len())?;
-            if !is_idle_halt(image, slide, pc, &before, halt)
-            {
-                all_idle = false;
-                break;
-            }
-        }
-        if all_idle
-        {
-            for &(_, hw_id) in cpus
-            {
-                stub.expect_ok(format!("Hg{:x}", u64::from(hw_id) + 1).as_bytes())?;
-                stub.request(b"g")?;
-                stub.expect_ok(format!("P{pc_reg:x}={}", le_hex(halt_loop.start)).as_bytes())?;
-            }
-            stub.expect_ok(b"D")?;
-            return Ok(());
-        }
-        stub.expect_ok(b"D")?;
-        drop(stub);
-        thread::sleep(MOVE_RETRY);
+        stub.expect_ok(format!("P{pc_reg:x}={}", le_hex(halt_loop.start)).as_bytes())?;
     }
-    bail!("the CPUs were not all halted in the idle loop in any of {MOVE_ATTEMPTS} stops")
+    Ok(true)
 }
 
 /// The offset of the first `halt` instruction in `code` at an offset that is
@@ -645,25 +658,14 @@ fn bytes_hex(bytes: &[u8]) -> String
 /// logical CPU that went silent.
 fn wedge(sock: &Path, arch: Arch, hw_id: u32, image: &Image, slide: u64) -> Result<u64>
 {
-    let target = gdb_arch(arch);
-    let pc_reg = target.pc_regnum();
-    let thread_id = u64::from(hw_id) + 1;
+    let pc_reg = gdb_arch(arch).pc_regnum();
     let halt = halt_instruction(arch);
-    let halt_len = halt.len() as u64;
     for _ in 0..MOVE_ATTEMPTS
     {
         // Connecting stops the VM; detaching resumes it.
         let mut stub = Stub::connect(sock, ANSWER_TIMEOUT)?;
         stub.request(b"?")?;
-        stub.expect_ok(format!("Hg{thread_id:x}").as_bytes())?;
-        // Reading the whole register block has QEMU fetch the CPU's state from
-        // the accelerator (KVM) and write it back on resume; the single
-        // register and memory accesses below do not, and would otherwise read
-        // a stale state and have the write lost.
-        stub.request(b"g")?;
-        let pc = stub.read_register(pc_reg)?;
-        let before = stub.read_memory(pc.wrapping_sub(halt_len), halt.len())?;
-        if is_idle_halt(image, slide, pc, &before, halt)
+        if let Some(pc) = idle_halt_pc(&mut stub, pc_reg, hw_id, image, slide, halt)?
         {
             let to = image.halt_loop.start.wrapping_add(slide);
             stub.expect_ok(format!("P{pc_reg:x}={}", le_hex(to)).as_bytes())?;
@@ -680,6 +682,47 @@ fn wedge(sock: &Path, arch: Arch, hw_id: u32, image: &Image, slide: u64) -> Resu
     )
 }
 
+/// Select the CPU with hardware id `hw_id` for the register and memory
+/// requests that follow.
+fn select_cpu(stub: &mut Stub, hw_id: u32) -> Result<()>
+{
+    stub.expect_ok(format!("Hg{:x}", u64::from(hw_id).wrapping_add(1)).as_bytes())?;
+    // Reading the whole register block has QEMU fetch the CPU's state from the
+    // accelerator (KVM) and write it back on resume; the single register and
+    // memory accesses that follow do not, and would otherwise read a stale
+    // state and have a write lost.
+    stub.request(b"g")?;
+    Ok(())
+}
+
+/// Select the CPU with hardware id `hw_id` and return its program counter
+/// when it is halted in the idle loop ([`is_idle_halt`]).
+///
+/// The code below the program counter is read only once the program counter
+/// lies in the idle loop: the CPU is then in the kernel, and the read is
+/// translated as the kernel's. A CPU elsewhere may be in user mode at a
+/// page's first instruction, whose page below can be unmapped, or in the
+/// firmware, and such a read would be refused where the stop only has to be
+/// tried again.
+fn idle_halt_pc(
+    stub: &mut Stub,
+    pc_reg: usize,
+    hw_id: u32,
+    image: &Image,
+    slide: u64,
+    halt: &[u8],
+) -> Result<Option<u64>>
+{
+    select_cpu(stub, hw_id)?;
+    let pc = stub.read_register(pc_reg)?;
+    if !in_idle(image, slide, pc)
+    {
+        return Ok(None);
+    }
+    let before = stub.read_memory(pc.wrapping_sub(halt.len() as u64), halt.len())?;
+    Ok(is_idle_halt(image, slide, pc, &before, halt).then_some(pc))
+}
+
 /// Whether a CPU stopped at `pc`, with `before` the bytes just below it, is
 /// halted in the idle loop: `pc` lies in the idle loop or its halt primitive
 /// and follows a halt instruction. At that point the idle loop has read its
@@ -687,8 +730,14 @@ fn wedge(sock: &Path, arch: Arch, hw_id: u32, image: &Image, slide: u64) -> Resu
 /// (`sched::idle_thread_entry`), and nothing else halts there.
 fn is_idle_halt(image: &Image, slide: u64, pc: u64, before: &[u8], halt: &[u8]) -> bool
 {
+    before == halt && in_idle(image, slide, pc)
+}
+
+/// Whether `pc` lies in the idle loop or its halt primitive.
+fn in_idle(image: &Image, slide: u64, pc: u64) -> bool
+{
     let link = pc.wrapping_sub(slide);
-    before == halt && image.idle.iter().any(|span| span.contains(link))
+    image.idle.iter().any(|span| span.contains(link))
 }
 
 /// The architecture's halt instruction as it lies in memory: `hlt` on
@@ -1005,6 +1054,217 @@ terminal: READY for injection";
             &[0x73, 0x00, 0x00, 0x10],
             wfi
         ));
+    }
+
+    /// What a CPU of [`scripted_stub`] runs at the stop.
+    #[derive(Clone, Copy)]
+    enum Mode
+    {
+        /// The firmware: riscv64's M-mode, which translates no address.
+        Firmware,
+        /// User mode, whose pages start at its program counter's page.
+        User,
+        /// The kernel, whose half of the address space holds `wfi` words.
+        Kernel,
+    }
+
+    /// The kernel's slide in the scripted stops: its code at the top of the
+    /// address space, as QEMU's riscv64 boots place it.
+    const SLIDE: u64 = 0xffff_ffff_8000_0000;
+
+    /// A CPU's program counter just past a `wfi` of the idle loop of [`image`].
+    const IDLE_PC: u64 = SLIDE + 0x2044;
+
+    /// Whether `mode` translates `len` bytes at `addr` for a CPU at `pc`.
+    fn maps(mode: Mode, pc: u64, addr: u64, len: u64) -> bool
+    {
+        let end = addr.saturating_add(len);
+        match mode
+        {
+            Mode::Firmware => end <= 0x1_0000_0000,
+            Mode::User => addr >= pc & !0xfff && end <= 0x8000_0000_0000,
+            Mode::Kernel => addr >= SLIDE,
+        }
+    }
+
+    /// Serve one stop of QEMU's riscv64 gdbstub over a socket pair: `Hg`
+    /// selects a CPU (the first until then), `p` reads its program counter,
+    /// `P` sets it, and `m` and `M` access memory through its translation,
+    /// refused with `E14` as QEMU refuses an address its mode does not
+    /// translate. The thread yields every request, in order, once the stub
+    /// is dropped.
+    fn scripted_stub(mut cpus: Vec<(Mode, u64)>) -> (Stub, thread::JoinHandle<Vec<String>>)
+    {
+        use std::io::{Read as _, Write as _};
+
+        use gdb_rsp::frame::{Event, PacketReader, PacketWriter};
+
+        let (near, mut far) = std::os::unix::net::UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            let mut reader = PacketReader::<{ gdb_rsp::PACKET_SIZE }>::new();
+            let mut seen = Vec::new();
+            let mut selected = 0;
+            let mut byte = [0u8; 1];
+            while far.read(&mut byte).is_ok_and(|n| n == 1)
+            {
+                let Some(Event::Packet(body)) = reader.push(byte[0])
+                else
+                {
+                    continue;
+                };
+                let request = String::from_utf8(body.to_vec()).unwrap();
+                let (mode, pc) = cpus[selected];
+                let memory = |text: &str| {
+                    let (addr, len) = text.split_once(',').unwrap();
+                    let len = len.split(':').next().unwrap();
+                    let (addr, len) = (
+                        u64::from_str_radix(addr, 16).unwrap(),
+                        u64::from_str_radix(len, 16).unwrap(),
+                    );
+                    maps(mode, pc, addr, len).then_some((addr, len))
+                };
+                let reply = match request.as_bytes()[0]
+                {
+                    b'?' => "S05".to_owned(),
+                    b'H' =>
+                    {
+                        selected = usize::from_str_radix(&request[2..], 16).unwrap() - 1;
+                        "OK".to_owned()
+                    }
+                    b'g' => "00".to_owned(),
+                    b'p' => le_hex(pc),
+                    b'P' =>
+                    {
+                        let value = request.split_once('=').unwrap().1;
+                        cpus[selected].1 = crate::qemu_gdb::le_u64(value.as_bytes()).unwrap();
+                        "OK".to_owned()
+                    }
+                    b'm' => match memory(&request[1..])
+                    {
+                        // The kernel's code is `wfi` words; the rest zeros.
+                        Some((addr, len)) => (addr..addr + len)
+                            .map(|a| match mode
+                            {
+                                Mode::Kernel =>
+                                {
+                                    format!("{:02x}", [0x73, 0x00, 0x50, 0x10][(a % 4) as usize])
+                                }
+                                Mode::Firmware | Mode::User => "00".to_owned(),
+                            })
+                            .collect(),
+                        None => "E14".to_owned(),
+                    },
+                    b'M' => match memory(&request[1..])
+                    {
+                        Some(_) => "OK".to_owned(),
+                        None => "E14".to_owned(),
+                    },
+                    b'D' => "OK".to_owned(),
+                    _ => String::new(),
+                };
+                seen.push(request.clone());
+                let mut buf = vec![0u8; 2 * gdb_rsp::PACKET_SIZE];
+                let mut w = PacketWriter::new(&mut buf);
+                w.bytes(reply.as_bytes());
+                let len = w.finish().unwrap();
+                far.write_all(b"+").unwrap();
+                far.write_all(&buf[..len]).unwrap();
+            }
+            seen
+        });
+        (
+            Stub::over_unix(near, Duration::from_secs(5)).unwrap(),
+            server,
+        )
+    }
+
+    /// One stop of the spin boot's wedge over `scripted_stub(cpus)`: whether
+    /// it moved the CPUs, and the requests it made.
+    fn every_in_stop(cpus: Vec<(Mode, u64)>) -> (Result<bool>, Vec<String>)
+    {
+        let hw: Vec<(u32, u32)> = (0..u32::try_from(cpus.len()).unwrap())
+            .map(|i| (i, i))
+            .collect();
+        let (mut stub, server) = scripted_stub(cpus);
+        let moved = wedge_every_in_stop(&mut stub, Arch::Riscv64, &hw, &image(), SLIDE);
+        stub.expect_ok(b"D").unwrap();
+        drop(stub);
+        (moved, server.join().unwrap())
+    }
+
+    // Defect caught: the spin boot's first stop read and wrote `halt_loop` by
+    // its kernel address on the gdbstub's default CPU before finding where it
+    // was, so a CPU stopped in riscv64's firmware had the read refused with
+    // `E14` and failed the case; and a CPU stopped in user mode at a page's
+    // first instruction had the read below its program counter refused.
+    #[test]
+    fn the_spin_wedge_reaches_the_kernel_only_through_an_idle_cpu()
+    {
+        // The default CPU in the firmware: tried again, nothing written.
+        let (moved, seen) =
+            every_in_stop(vec![(Mode::Firmware, 0x8000_1234), (Mode::Kernel, IDLE_PC)]);
+        assert!(!moved.unwrap(), "{seen:?}");
+        assert!(
+            !seen
+                .iter()
+                .any(|r| r.starts_with('M') || r.starts_with('P')),
+            "{seen:?}"
+        );
+
+        // A CPU in user mode at a page's first instruction: tried again.
+        let (moved, seen) = every_in_stop(vec![(Mode::Kernel, IDLE_PC), (Mode::User, 0x40_0000)]);
+        assert!(!moved.unwrap(), "{seen:?}");
+        assert!(
+            !seen
+                .iter()
+                .any(|r| r.starts_with('M') || r.starts_with('P')),
+            "{seen:?}"
+        );
+
+        // Every CPU idle: the jump written through the first, selected, over
+        // halt_loop's first `wfi`, then every CPU moved to halt_loop.
+        let (moved, seen) = every_in_stop(vec![(Mode::Kernel, IDLE_PC), (Mode::Kernel, IDLE_PC)]);
+        assert!(moved.unwrap(), "{seen:?}");
+        let halt_loop = image().halt_loop.slid(SLIDE).start;
+        let to = format!("P20={}", le_hex(halt_loop));
+        let write = seen.iter().position(|r| r.starts_with('M')).unwrap();
+        assert_eq!(seen[write], format!("M{halt_loop:x},4:6f000000"));
+        let moves_at: Vec<usize> = (0..seen.len()).filter(|&i| seen[i] == to).collect();
+        assert_eq!(moves_at.len(), 2, "{seen:?}");
+        assert!(
+            seen[..write].ends_with(&[
+                "Hg1".to_owned(),
+                "g".to_owned(),
+                format!("m{halt_loop:x},10")
+            ]),
+            "{seen:?}"
+        );
+        assert!(write < moves_at[0], "{seen:?}");
+    }
+
+    // Defect caught: the halt boots' wedge read below a CPU's program counter
+    // before finding it in the idle loop, so a CPU in user mode at a page's
+    // first instruction failed the case instead of being tried again.
+    #[test]
+    fn a_cpu_is_read_below_its_pc_only_in_the_idle_loop()
+    {
+        let halt = halt_instruction(Arch::Riscv64);
+        let (mut stub, server) = scripted_stub(vec![(Mode::User, 0x40_0000)]);
+        let pc = idle_halt_pc(&mut stub, 32, 0, &image(), SLIDE, halt).unwrap();
+        stub.expect_ok(b"D").unwrap();
+        drop(stub);
+        assert_eq!(pc, None);
+        assert!(!server.join().unwrap().iter().any(|r| r.starts_with('m')));
+
+        let (mut stub, server) = scripted_stub(vec![(Mode::Kernel, IDLE_PC)]);
+        let pc = idle_halt_pc(&mut stub, 32, 0, &image(), SLIDE, halt).unwrap();
+        stub.expect_ok(b"D").unwrap();
+        drop(stub);
+        assert_eq!(pc, Some(IDLE_PC));
+        assert_eq!(
+            server.join().unwrap(),
+            ["Hg1", "g", "p20", &format!("m{:x},4", IDLE_PC - 4), "D"]
+        );
     }
 
     const HALT_LOOP: Span = Span {

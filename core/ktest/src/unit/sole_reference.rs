@@ -678,8 +678,9 @@ static mut OBSERVER_STACK: ChildStack = ChildStack::ZERO;
 /// counts.
 static DELETE_ENTERED: AtomicBool = AtomicBool::new(false);
 
-/// Set by the case once its delete of the pool has returned: an observer still
-/// in its window then polls at once, and its poll is late.
+/// Set by the case once its delete of the pool has returned and it has read the
+/// kernel's elapsed time after it: an observer still in its window then polls
+/// at once, and its poll is late.
 static DELETE_RETURNED: AtomicBool = AtomicBool::new(false);
 
 /// Observer state: started, finished, the kernel's elapsed microseconds read
@@ -1144,9 +1145,10 @@ fn stay_window(
     let entered = cycles();
     let deleted = cap_delete(pool_cap);
     let took = cycles().wrapping_sub(entered);
-    DELETE_RETURNED.store(true, Ordering::Release);
     let returned_us = system_info(SystemInfoType::ElapsedUs as u64)
         .map_err(|_| "stay: system_info(ElapsedUs) failed");
+    // After the reading, so that an observer it stops polls after it.
+    DELETE_RETURNED.store(true, Ordering::Release);
     deleted.map_err(|_| "stay: pool delete failed")?;
     *pool = None;
     let returned_us = returned_us?;

@@ -430,8 +430,8 @@ struct Bracketed
 {
     /// A probe issued inside the stretch was acknowledged before it ended.
     acked: bool,
-    /// The read time and the return time of the first probe issued inside
-    /// the stretch.
+    /// The read time of the first probe issued inside the stretch, and its
+    /// return time, taken after its read of the bracket's end.
     first: Option<(u64, u64)>,
 }
 
@@ -603,6 +603,24 @@ fn measure(
     measured
 }
 
+/// Whether `bracket`'s stretch is under way, read by a probe whose page is
+/// mapped: a failed read unmaps the page first, so that the probe's frame is
+/// free of every map when [`measure`] frees it.
+fn probe_inside(ctx: &TestContext, bracket: Option<&mut Bracket<'_>>)
+-> Result<bool, &'static str>
+{
+    let Some(b) = bracket
+    else
+    {
+        return Ok(false);
+    };
+    b.under_way().inspect_err(|_| {
+        // SAFETY: `PROBE_VA` is a scratch VA (crate docs § Scratch VAs) that
+        // only the probe maps.
+        let _ = unsafe { mem_unmap(ctx.aspace_cap, PROBE_VA, 1) };
+    })
+}
+
 /// Create the worker in ktest's own `CSpace`, so the handles in its words
 /// are its own, bind it to the witness's queue when there is one, give its
 /// thread capability to `setup`, and start it pinned to `WORKER_CPU`.
@@ -695,7 +713,7 @@ fn probe_worker(
         // unmap's issue ([`Bracket`]).
         let read = crate::elapsed_us();
         // Whether the stretch was under way before this probe's unmap.
-        let inside = bracket.as_mut().map(|b| b.under_way()).transpose()? == Some(true);
+        let inside = probe_inside(ctx, bracket.as_deref_mut())?;
         if hold && inside && bracketed.first.is_none()
         {
             hold_past_call(read);
@@ -711,7 +729,9 @@ fn probe_worker(
             stretch_ended.set(ended);
             if inside
             {
-                bracketed.first.get_or_insert((read, t1));
+                // The return the bracketed judgement uses: after the read that
+                // decides the acknowledgement, so a hold before it counts too.
+                bracketed.first.get_or_insert((read, crate::elapsed_us()));
                 bracketed.acked |= !ended;
             }
         }

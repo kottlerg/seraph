@@ -4,16 +4,16 @@
 // services/svctest/src/phases/fs_faults/pressure.rs
 
 //! fatfs under memory pressure: a fatfs svctest spawns itself gives memmgr
-//! back its idle cache pages when the level turns `Low`, the page whose cap a
-//! failed fill lost among them, keeps the page a client still maps and its
-//! most recently used idle pages, and goes on serving
+//! back its idle cache pages when the level turns `Low`, keeps the page a
+//! client still maps and its most recently used idle pages, and goes on
+//! serving
 //! (services/fs/fat/docs/storage-layout.md, Page cache).
 
 use std::collections::BTreeSet;
 
 use ipc::fs_errors;
 
-use super::ramdisk::{self, Fault, RamDisk, lock};
+use super::ramdisk::{self, RamDisk, lock};
 use super::{CHUNK, OwnFatfs, slot_cluster};
 use crate::bootstrap::Caps;
 use crate::ipc_util::fs::{
@@ -36,9 +36,6 @@ const SECTORS_PER_PAGE: usize = PAGE / ramdisk::SECTOR;
 /// releases and unmaps (B) before the level turns.
 const MAPPED_AT: usize = 3 * PAGE;
 const UNMAPPED_AT: usize = 5 * PAGE;
-/// File offset of the page whose first fill the block server fails and
-/// whose cap it keeps (C).
-const LOST_AT: usize = PAGE;
 /// Release cookies of the two `FS_READ_MEMORY` pages.
 const MAPPED_COOKIE: u64 = 0xA;
 const UNMAPPED_COOKIE: u64 = 0xB;
@@ -58,15 +55,13 @@ fn content_byte(at: usize) -> u8
 /// (services/fs/fat/src/cache.rs, Release under memory pressure):
 ///
 /// 1. svctest writes a file through a fatfs of its own, then starts another
-///    on the volume, whose cache is empty. The block server fails the first
-///    fill of page C of the file and keeps its cap, so the read fails and the
-///    slot keeps a page it cannot refill. Two reads of the file follow.
+///    on the volume, whose cache is empty, and reads the file twice.
 /// 2. svctest takes page A of the file through `FS_READ_MEMORY` and maps it,
 ///    and page B, which it does not map; it releases both.
 /// 3. svctest drives memmgr's level to `Low`, as `memmgr_pressure` does. The
 ///    pages charged to svctest's children, fatfs's among them, fall by at
-///    least the pages fatfs's cache holds (each page it filled, and C's lost
-///    one) less A, which a client still maps, and less the
+///    least the pages fatfs's cache holds (each page it filled) less A,
+///    which a client still maps, and less the
 ///    `fat_parse::RELEASE_KEEP` idle pages fatfs keeps.
 /// 4. A read of the file reads every page of it from the device again but A
 ///    and at most `RELEASE_KEEP` kept ones, and returns the file; A's mapping
@@ -80,7 +75,7 @@ pub fn fs_pressure_release_phase(_: &Caps)
     let (_, _, pool_total) = pool_identity();
     let disk = RamDisk::formatted();
 
-    // 1. The file, with page C's cap lost, then read twice.
+    // 1. The file, then read twice.
     let want: Vec<u8> = (0..FILE_BYTES).map(content_byte).collect();
     let sectors = {
         let writer = OwnFatfs::start(&disk);
@@ -93,17 +88,6 @@ pub fn fs_pressure_release_phase(_: &Caps)
     let fs = OwnFatfs::start(&disk);
     let (file, _, _) = ns_lookup(fs.root, NAME, 0xFFFF, ipc_buf)
         .unwrap_or_else(|e| panic!("fs_pressure: lookup of the file: {e}"));
-    let page_c = page_base(sector_at(&sectors, LOST_AT));
-    lock(&disk).arm(page_c, 0, Fault::LoseCap);
-    assert_eq!(
-        fs_read_bytes(file, LOST_AT as u64, CHUNK as u64, ipc_buf),
-        Err(fs_errors::IO_ERROR),
-        "fs_pressure: the read whose fill lost page C's cap"
-    );
-    assert!(
-        lock(&disk).unfired().is_empty(),
-        "fs_pressure: the read of page C never filled it"
-    );
     assert_eq!(read_file(file), want, "fs_pressure: the file's first read");
     assert_eq!(read_file(file), want, "fs_pressure: the file's second read");
 
@@ -113,22 +97,21 @@ pub fn fs_pressure_release_phase(_: &Caps)
     let page_a = page_base(sector_at(&sectors, MAPPED_AT));
     let page_b = page_base(sector_at(&sectors, UNMAPPED_AT));
     assert!(
-        page_a != page_b && page_c != page_a && page_c != page_b,
-        "fs_pressure: pages A, B and C share a cache page"
+        page_a != page_b,
+        "fs_pressure: pages A and B share a cache page"
     );
     let filled = cache_fills(&lock(&disk).take_reads());
     assert!(
-        filled.contains(&page_a) && filled.contains(&page_b) && filled.contains(&page_c),
-        "fs_pressure: pages A, B and C are not among the cache's fills"
+        filled.contains(&page_a) && filled.contains(&page_b),
+        "fs_pressure: pages A and B are not among the cache's fills"
     );
 
     // 3. The level to Low; fatfs gives its idle pages back.
     let (own_before, _, subtree_before) = memory_usage();
     let children_before = subtree_before.saturating_sub(own_before);
     let held = drive_low();
-    // The pages held: each filled one, and C's lost one. A stays, and so do
-    // the kept ones.
-    let floor = u64::try_from(filled.len().saturating_sub(fat_parse::RELEASE_KEEP))
+    // The pages held: each filled one. A stays, and so do the kept ones.
+    let floor = u64::try_from(filled.len().saturating_sub(1 + fat_parse::RELEASE_KEEP))
         .expect("page count fits u64");
     let released = await_children_drop(children_before, floor);
 
@@ -159,7 +142,7 @@ pub fn fs_pressure_release_phase(_: &Caps)
     std::os::seraph::log!(
         "fs_pressure_release passed: {released} pages given back at Low of {} the cache \
          held, the mapped page and {} idle ones kept",
-        filled.len().saturating_add(1),
+        filled.len(),
         fat_parse::RELEASE_KEEP
     );
 }

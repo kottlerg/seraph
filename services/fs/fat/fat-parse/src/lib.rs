@@ -100,8 +100,7 @@ pub struct VictimView
     /// A reference holds the slot: a read or write is inside its page.
     pub referenced: bool,
     /// The slot holds a page cap to refill. One without holds no page: it
-    /// gave its page back to memmgr, a page swap lost it, or a failed fill
-    /// lost its cap.
+    /// gave its page back to memmgr, or a page swap lost it.
     pub has_cap: bool,
     /// The caller excludes the slot: the pick in progress has passed over it
     /// already, or a client may still map its page.
@@ -675,12 +674,12 @@ pub fn file_position(
 // ── Sequential reads ───────────────────────────────────────────────────────
 
 /// Most pages one `fatfs` cache fill reads from the block device, in one
-/// `BLK_READ_INTO_MEMORY`, when a memory-cap read misses on a sequential scan
-/// of a file ([`run_pages`]). Each block request pays a fixed cost (the
-/// device's DMA mapping and unmapping through devmgr, the interrupt, and the
-/// IPC round trips) that a run pays once for all its pages; the pages past the
-/// first are copied out of a run buffer of this many pages, which each mount
-/// holds for its lifetime. A tuning bound: a longer scan takes more
+/// `BLK_READ_REGION`, when a memory-cap read misses on a sequential scan of a
+/// file ([`run_pages`]). Each block request pays a fixed cost (the interrupt
+/// and the IPC round trips) that a run pays once for all its pages; the pages
+/// are read into a run buffer of this many pages, registered with the block
+/// device as a region, which each mount holds for its lifetime, and copied
+/// out of it into their cache slots. A tuning bound: a longer scan takes more
 /// fills.
 pub const RUN_PAGES: u64 = 16;
 
@@ -2466,7 +2465,7 @@ mod tests
     }
 
     // The defect caught: a slot with no page cap (given back under memory
-    // pressure, lost by a swap or a failed fill) chosen as the victim. Its
+    // pressure, or lost by a swap) chosen as the victim. Its
     // last-use number never moves, so once the cache is full it would be
     // every miss's pick, and every refill of it fails.
     #[test]

@@ -10,7 +10,7 @@
 //! § `SYS_MEMORY_ZERO` (79), § `SYS_THREAD_STOP` (20)).
 //!
 //! A zeroer pinned to [`TARGET_CPU`] zeroes all [`PIECE_PAGES`] pages of a
-//! piece in one call. A stopper pinned to [`STOP_CPU`] spins until the
+//! piece in one call, which it starts once the stopper runs. A stopper pinned to [`STOP_CPU`] spins until the
 //! piece's first page reads zero, so the call is under way, reads the first
 //! page of the second-last batch, and stops the zeroer: when that page still
 //! held the pattern, the stop was issued with at least two batches left, and
@@ -84,6 +84,9 @@ const STOP_INCONCLUSIVE: u64 = 1 << 3;
 const STOP_TIMED_OUT: u64 = 1 << 4;
 const STOP_BITS: u64 = STOPPED_IN_CALL | STOPPED_AFTER_RETURN | STOP_INCONCLUSIVE | STOP_TIMED_OUT;
 
+/// Set by the stopper once it runs: the zeroer starts its call only then, so
+/// the stopper watches the call from its first batch.
+static GO: AtomicU32 = AtomicU32::new(0);
 /// Set by the zeroer once its call has returned.
 static RETURNED: AtomicU32 = AtomicU32::new(0);
 /// The zeroer's count, or `u64::MAX` on an error.
@@ -135,6 +138,7 @@ extern "C" fn stopper(arg: u64) -> !
 {
     // SAFETY: arg is this child's ARGS entry, published before its start.
     let a: Args = unsafe { spawn::child_args(arg) };
+    GO.store(1, Ordering::Release);
     let deadline = crate::elapsed_us().saturating_add(a.timeout_ms.saturating_mul(1000));
     let outcome = loop
     {
@@ -171,11 +175,17 @@ extern "C" fn stopper(arg: u64) -> !
     thread_exit();
 }
 
-/// Zeroer: zero the whole piece in one call, record the count, report.
+/// Zeroer: once the stopper runs, zero the whole piece in one call, record
+/// the count, report.
 extern "C" fn zeroer(arg: u64) -> !
 {
     // SAFETY: arg is this child's ARGS entry, published before its start.
     let a: Args = unsafe { spawn::child_args(arg) };
+    // Alone on its CPU, the zeroer waits for the stopper by spinning.
+    while GO.load(Ordering::Acquire) == 0
+    {
+        core::hint::spin_loop();
+    }
     // SAFETY: the piece's only mapping is the scratch one at PIECE_VA, which
     // no reference covers; the stopper's are volatile reads.
     let count = unsafe { memory_zero(a.cap, 0, PIECE_PAGES) }.unwrap_or(u64::MAX);
@@ -326,6 +336,7 @@ fn attempt(ctx: &TestContext, piece: u64) -> Result<Attempt, &'static str>
         // SAFETY: as above.
         unsafe { last_word(page).write_volatile(PATTERN) };
     }
+    GO.store(0, Ordering::Relaxed);
     RETURNED.store(0, Ordering::Relaxed);
     COUNT.store(0, Ordering::Relaxed);
     let done = cap_create_notification(ctx.memory_base)

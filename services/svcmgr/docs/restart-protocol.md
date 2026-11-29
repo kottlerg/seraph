@@ -196,12 +196,13 @@ System Death](../../../docs/supervision.md#core-set-and-system-death)).
      [service-definitions.md](service-definitions.md#restart)).
    * `POLICY_ALWAYS` → restart unconditionally.
    * A missing restart source (an empty `vfs_path`) reports
-     "no restart source" and returns false.
+     `restart <name>: no vfs_path` and returns false.
    * The windowed restart budget (`restart_budget::RestartBudget`) is
      charged here: at most `RESTART_BURST` (3) restarts within one
      `RESTART_WINDOW_NS` (60 s) window, the window opening at the first
      restart after the previous one has passed. A spent window reports
-     "restart budget spent for this window" and returns false
+     `restart budget spent: <name>`, at alert for a `critical = yes`
+     service and at warn otherwise, and returns false
      (`permanent_death_outcome` then logs the outcome); a service that
      crashes less often than the budget allows restarts every time.
 2. **Restart not permitted** → mark service inactive; route to
@@ -210,8 +211,9 @@ System Death](../../../docs/supervision.md#core-set-and-system-death)).
      [service-definitions.md](service-definitions.md#critical)) → log
      `critical service unrecoverable: <name>; initiating graceful shutdown`,
      return `Unrecoverable`.
-   * Otherwise (`critical = no`) → log `service down: <name>; system
-     continues degraded`, return `Degraded`.
+   * Otherwise (`critical = no`) → log `service down: <name>`, at info
+     when the restart policy wanted no restart and at critical when it
+     wanted one svcmgr could not make, return `Degraded`.
 3. **Restart permitted** → call `restart_process`:
    * If `process_handle != 0`, send `procmgr_labels::DESTROY_PROCESS` to
      reclaim the previous instance's kernel objects. Every service

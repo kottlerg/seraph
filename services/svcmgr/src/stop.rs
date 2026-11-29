@@ -106,19 +106,19 @@ pub(crate) fn handle_stop_candidate(
     let Some(svc) = state.table.services.get(idx)
     else
     {
-        std::os::seraph::log!("stop of key {key:#x} refused: no service in slot {idx}");
+        std::os::seraph::log!(warn: "stop of key {key:#x} refused: no service in slot {idx}");
         reply.set_status(stop_labels::NO_CANDIDATE);
         return;
     };
     if let Some(refusal) = stop_facts(state, idx).and_then(|f| stop_refusal(&f))
     {
-        std::os::seraph::log!("stop {} refused: {}", svc.name_str(), refusal.reason());
+        std::os::seraph::log!(warn: "stop {} refused: {}", svc.name_str(), refusal.reason());
         reply.set_status(stop_labels::NO_CANDIDATE);
         return;
     }
     if !service_running(svc)
     {
-        std::os::seraph::log!("stop {} refused: not running", svc.name_str());
+        std::os::seraph::log!(warn: "stop {} refused: not running", svc.name_str());
         reply.set_status(stop_labels::NO_CANDIDATE);
         // SAFETY: ipc_buf is the registered IPC buffer.
         unsafe { reply.flush(ctx.service_ep, ipc_buf) };
@@ -136,7 +136,7 @@ pub(crate) fn handle_stop_candidate(
     if tag.instance != svc.instance
     {
         std::os::seraph::log!(
-            "stop {} refused: instance {} is gone (instance {} runs)",
+            warn: "stop {} refused: instance gone, asked={} running={}",
             svc.name_str(),
             tag.instance,
             svc.instance
@@ -277,7 +277,7 @@ pub(crate) fn handle_list_candidates(
         else
         {
             std::os::seraph::log!(
-                warn: "list candidates: no usage for {}; left out",
+                warn: "list candidates: no usage for {}",
                 svc.name_str()
             );
             continue;
@@ -363,7 +363,7 @@ pub(crate) fn handle_list_stop_sources(msg: &IpcMessage, state: &SvcmgrState, re
         else
         {
             std::os::seraph::log!(
-                warn: "list stop sources: no SEND for {}; left out",
+                warn: "list stop sources: no SEND for {}",
                 svc.name_str()
             );
             continue;

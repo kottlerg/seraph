@@ -27,3 +27,6 @@ objsig = { path = "../../shared/objsig" }
 
 [lints]
 workspace = true
+
+[package.metadata.seraph]
+log-lint = true

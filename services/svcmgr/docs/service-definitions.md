@@ -398,10 +398,10 @@ only by this key; its code names no service.
 The actuator is restarted: the parser rejects the key on a `restart = never` recipe, a name that
 is not one of the recipe's `provides` entries, an entry without `:auth` (a `:grant` entry among
 them), a value of more than one name, and a repeated key. Only the first recipe that declares the
-key, in reconciliation's launch order, is the actuator; svcmgr logs each later one (`<service> also
-declares shutdown_actuator; not recognised`) and launches it as an ordinary service. An actuator
-whose entry holds no service endpoint (one init spawned, which svcmgr only binds) is not recorded,
-and svcmgr logs that graceful shutdown is unavailable.
+key, in reconciliation's launch order, is the actuator; svcmgr logs each later one (`second
+shutdown_actuator ignored: <service>`) and launches it as an ordinary service. An actuator whose
+entry holds no service endpoint (one init spawned, which svcmgr only binds) is not recorded, and
+svcmgr logs `shutdown actuator <service> has no supervised endpoint` at error.
 
 svcmgr calls the actuator only while it runs: its entry is active and the kernel reports its
 thread not exited. The actuator's service endpoint outlives it, so a call to a dead actuator would
@@ -492,7 +492,7 @@ this key is the only path that delivers it, and svcmgr never publishes the sourc
 
 One service holds the authority. svcmgr keeps the key on the first recipe that sets it in launch
 order (`svcmgr_defs::keep_one_entropy_holder`) and clears it on every later one, which it launches
-without the capability and logs (`<name> also declares entropy_authority; not given`). The
+without the capability and logs (`second entropy_authority ignored: <name>`). The
 default image's holder is entropyd ([services/entropyd/README.md](../../entropyd/README.md)).
 
 `entropy_authority = yes` alongside `log_sink = yes` is a parser error, as for `debug_authority`.
@@ -522,7 +522,7 @@ is the only path that delivers it, and svcmgr never publishes the source.
 
 One service holds the authority. svcmgr keeps the key on the first recipe that sets it in launch
 order (`svcmgr_defs::keep_one_pmu_holder`) and clears it on every later one, which it launches
-without the capability and logs (`<name> also declares pmu_authority; not given`).
+without the capability and logs (`second pmu_authority ignored: <name>`).
 
 Once it has read the recipes at the handover, whatever the scan's outcome, svcmgr deletes the
 source when no recipe it keeps sets the key, and logs `PmuControl source deleted`: a system that
@@ -720,7 +720,7 @@ each one after every provider whose name it seeds. svcmgr publishes a provided n
 its provider has launched, so this order is what lets one provider seed another's name: pwrmgr
 seeds `acpid.power`, so acpid launches first. A seed naming a name no recipe provides orders
 nothing. When providers seed each other in a cycle, the first of them in name order is placed
-first, which svcmgr logs (`<name> is in a seed cycle; launched before a provider it seeds from`),
+first, which svcmgr logs (`seed cycle: <name> launched before a provider it seeds from`),
 and its seeds of the others' names resolve to nothing at its launch.
 
 The order promises only which launch is attempted first, within the one pass:

@@ -7,9 +7,9 @@
 //!
 //! Parent and child ping-pong via two notifications. Per-iteration bracketing
 //! on the parent side, the harness thread on CPU 0. `notification_roundtrip`
-//! leaves the child unpinned; `notification_cross_cpu` pins it to CPU 1, so
-//! each half of a round trip wakes a thread parked on the other CPU, which
-//! idles between the wakes: the cross-CPU wake of an idle CPU
+//! runs the child on the harness's CPU; `notification_cross_cpu` pins it to
+//! CPU 1, so each half of a round trip wakes a thread parked on the other CPU,
+//! which idles between the wakes: the cross-CPU wake of an idle CPU
 //! (core/kernel/docs/scheduler.md § Idle Thread).
 
 use syscall::{
@@ -73,11 +73,21 @@ const CROSS_CPU_NAME: &str = "notification_cross_cpu";
 /// The CPU [`bench_notification_cross_cpu`] pins its pong child to.
 const CROSS_CPU_CHILD: u32 = 1;
 
-/// The notification round trip with the pong child unpinned, placed where the
-/// kernel's wake placement puts it.
+/// The CPU the harness thread measures on, which
+/// [`bench_notification_roundtrip`] pins its pong child to.
+const HARNESS_CPU: u32 = 0;
+
+/// The notification round trip with the pong child on the harness thread's
+/// CPU: pinned there at more than one CPU, since a notification's wake places
+/// a fair thread whose preferred CPU runs another on an idle CPU, so that an
+/// unpinned child would run each round trip apart, as
+/// [`bench_notification_cross_cpu`] does (core/kernel/docs/scheduler.md
+/// § Thread Assignment). At one CPU the child runs there unpinned, whose wake
+/// path is the one the one-CPU count has always measured.
 pub(super) fn bench_notification_roundtrip(ctx: &crate::TestContext, h: &mut Harness)
 {
-    bench_ping_pong(ctx, h, NAME, None);
+    let cpu = (h.cpus > 1).then_some(HARNESS_CPU);
+    bench_ping_pong(ctx, h, NAME, cpu);
 }
 
 /// The notification round trip with the pong child pinned to CPU 1 and the

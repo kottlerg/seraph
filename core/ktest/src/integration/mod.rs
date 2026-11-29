@@ -17,6 +17,7 @@ pub mod aspace_fault_notification_late_bind;
 pub mod aspace_fault_notification_once;
 pub mod aspace_harvest_no_fault;
 pub mod aspace_hold;
+pub mod async_wake_placement;
 pub mod busy_cpu_placement;
 pub mod cap_delegation_chain;
 pub mod cap_generation_stale_handle;
@@ -250,6 +251,10 @@ pub fn run_all(ctx: &TestContext)
     run_integration_test!(
         "integration::busy_cpu_placement",
         busy_cpu_placement::run(ctx)
+    );
+    run_integration_test!(
+        "integration::async_wake_placement",
+        async_wake_placement::run(ctx)
     );
     run_integration_test!("integration::thread_placement", thread_placement::run(ctx));
     run_integration_test!(

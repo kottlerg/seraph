@@ -207,6 +207,35 @@ pub fn illegal_instruction() -> !
     }
 }
 
+/// Yield (`SYS_THREAD_YIELD`) and return the instruction pointer the thread's
+/// frame holds for the whole syscall, the one `SYS_THREAD_READ_REGS` and a
+/// syscall-point upcall report: the `ecall`, which the kernel steps past only
+/// at the end of the syscall (docs/fault-handling.md § Delivery points). Out of
+/// line, so every call yields from the one `ecall`.
+#[inline(never)]
+pub fn yield_reporting_ip() -> u64
+{
+    let site: u64;
+    // SAFETY: the `ecall` issues SYS_THREAD_YIELD with a0 = a1 = 0 per the
+    // syscall ABI; the kernel writes only a0 (the result, discarded), and
+    // restores every other register, `t3` included, which holds the
+    // `ecall`'s address from the `lla` before it. No memory access of the
+    // asm's own; the kernel touches no user memory for a yield.
+    unsafe {
+        core::arch::asm!(
+            "lla t3, 2f",
+            "2:",
+            "ecall",
+            inout("a0") 0u64 => _,
+            in("a1") 0u64,
+            in("a7") syscall_abi::SYS_THREAD_YIELD,
+            out("t3") site,
+            options(nostack),
+        );
+    }
+    site
+}
+
 /// What a resumed software breakpoint's handler sees: the instruction pointer
 /// the fault message reports for a breakpoint at `addr`. `ebreak` faults at
 /// the breakpoint itself.

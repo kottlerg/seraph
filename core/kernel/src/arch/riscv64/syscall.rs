@@ -6,8 +6,9 @@
 //! RISC-V ecall (syscall) entry point (Phase 5).
 //!
 //! On RISC-V, userspace system calls are issued with the `ecall` instruction.
-//! The trap is routed through the `stvec` handler installed by `interrupts::init`,
-//! which calls `crate::syscall::dispatch` when scause = 8 (U-mode ecall).
+//! The trap reaches the `stvec` vector installed by `interrupts::init`
+//! (`interrupts::trap_entry`), which calls `crate::syscall::dispatch` itself when
+//! scause = 8 (U-mode ecall), as x86-64's `syscall_entry` does.
 //!
 //! There is no separate MSR-equivalent to configure: the mechanism is
 //! inherent in the trap infrastructure.

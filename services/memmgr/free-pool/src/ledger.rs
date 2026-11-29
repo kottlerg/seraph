@@ -64,7 +64,7 @@ use crate::arena::{
     ZERO_FRAME_SPAN, ZeroFrame,
 };
 use crate::budget::{self, BudgetNode, ChargeError, NodeError, NodeSpec};
-use crate::chunk::{self, ChunkEntry, ChunkError, ChunkState, SealTag};
+use crate::chunk::{self, ChunkEntry, ChunkError, ChunkState, RECLAIM_IDLE_SWEEPS, SealTag};
 use crate::commit::{self, CommitNeed};
 use crate::deferred::{DeferredList, RecheckBudget};
 use crate::disk::SwapSlots;
@@ -240,18 +240,50 @@ const SPAN_BITMAP_BYTES: usize = (MAX_HARVEST_PAGES / 8) as usize;
 /// ([`Ledger::next_to_write`]) take the records in record order, the order of
 /// their badges, which no lookup and no growth of the index changes, so a hand
 /// resumes where it stopped whatever ran between two slices. A hand whose
-/// process is gone goes on at the record of the next badge.
+/// process is gone goes on at the record of the next badge. A clock hand that
+/// stopped inside a span it had swept ([`Finds::room`]) also keeps the region
+/// and the end of that span, so the slice that resumes there reads the chunks
+/// up to it again without ageing them twice.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ClockHand
 {
     badge: Option<u64>,
     va: u64,
+    /// The region slot and the end of the span this pass has swept in it
+    /// past `va`, when the hand stopped inside that span.
+    swept_to: Option<(NodeIdx, u64)>,
 }
 
 impl ClockHand
 {
     /// A hand at the start of the first record.
-    pub const START: Self = Self { badge: None, va: 0 };
+    pub const START: Self = Self {
+        badge: None,
+        va: 0,
+        swept_to: None,
+    };
+}
+
+/// What a slice of the clock records of the chunks it sweeps
+/// ([`Ledger::sweep_finding`]).
+pub struct Finds<R, T>
+{
+    /// Sweeps without an access after which a chunk is a victim
+    /// ([`ChunkEntry::is_idle`]).
+    pub idle_sweeps: u8,
+    /// The victim's rank: once the victim list is full, a victim found takes
+    /// the place of the first of the lowest rank when it ranks higher.
+    pub rank: R,
+    /// Whether background eviction would post a job for the victim now. A
+    /// victim it names ranks above every victim it does not.
+    pub takes: T,
+    /// The victims `takes` names that the slice records first, at the front
+    /// of the list, for the job slots: at the next one the hand stops, and
+    /// the slice ends once its span is swept, so the clock never passes over
+    /// a victim background eviction would take for want of a free job slot.
+    /// The victims the rest of that span holds are recorded all the same,
+    /// for direct reclaim. `usize::MAX` for no bound.
+    pub room: usize,
 }
 
 /// A chunk a sweep found idle ([`ChunkEntry::is_idle`]) in an eligible
@@ -267,14 +299,21 @@ pub struct Victim
 /// The state of one [`Ledger::sweep`]: the harvest, the victims written, the
 /// steps left of its budget, and the sweeps without an access that make a
 /// victim.
-struct Sweep<'a, H, P>
+struct Sweep<'a, H, P, T>
 {
     harvest: H,
-    rank: P,
+    finds: Finds<P, T>,
     victims: &'a mut [Victim],
     found: usize,
+    /// The victims recorded that `finds.takes` names.
+    taken: usize,
+    /// The chunk the slice stopped at, with no room for it
+    /// ([`Finds::room`]).
+    stop: Option<u64>,
+    /// The hand's [`ClockHand::swept_to`]: chunks of that region below
+    /// that address are read again, not aged.
+    swept_to: Option<(NodeIdx, u64)>,
     left: u64,
-    idle_sweeps: u8,
     /// The record the clock last decided for ([`budget::visit`]),
     /// [`NODE_NULL`] before the first.
     rec: NodeIdx,
@@ -372,8 +411,9 @@ pub struct Ledger<S, W>
     /// The eviction clock's passes ended, wrapping: the pass a node's sweep
     /// is decided for ([`budget::visit`]).
     pass: u32,
-    /// The greatest reclaim rate of a node the previous pass found an idle
-    /// chunk of, 0 when it found none ([`budget::visit`]).
+    /// The greatest reclaim rate of a node the previous pass found a chunk of
+    /// with no page accessed since its sweep before, 0 when it found none
+    /// ([`budget::visit`]).
     q_max: u64,
     /// The same, so far, for the pass in progress.
     q_next: u64,
@@ -675,13 +715,15 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     #[must_use]
     pub fn weigh(&self, v: &Victim, pool_total: u64, level: PressureLevel, band: u64) -> Weighed
     {
+        let above_floor = self.above_floor(v.rec, v.reg, v.page_base);
         Weighed {
             age: self.chunk_at(v.reg, v.page_base).age(),
             background: self.evicts_in_background(v.reg, pool_total, level, band),
             opens: self.frames_short(self.growth_floor(pool_total), band)
                 && self.evicting_opens(v.reg, pool_total)
-                && self.above_floor(v.rec, v.reg, v.page_base),
+                && above_floor,
             protected: self.short.protects(v.reg, v.page_base),
+            above_floor,
         }
     }
 
@@ -4493,8 +4535,9 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// written. A slice ends at the end of a pass, with the hand at the first
     /// record, so no slice sweeps a chunk twice and successive slices visit
     /// every eligible chunk of the nodes each pass sweeps in turn. A pass that
-    /// finds an idle chunk of a node notes the node's rate, and the greatest
-    /// it noted scales the next pass's credit.
+    /// finds a chunk of a node with no page accessed since its sweep before
+    /// notes the node's rate, and the greatest it noted scales the next pass's
+    /// credit.
     pub fn sweep(
         &mut self,
         hand: &mut ClockHand,
@@ -4508,9 +4551,9 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     }
 
     /// [`Ledger::sweep`], where once `victims` is full a victim found takes
-    /// the place of the first of those of the lowest `rank(self, victim)` when
-    /// it ranks higher, so the victims a caller needs most are not crowded out
-    /// by those found before them in the slice.
+    /// the place of the first of those of the lowest `rank(self, victim)`
+    /// when it ranks higher, so the victims a caller needs most are not
+    /// crowded out by those found before them in the slice.
     pub fn sweep_ranked(
         &mut self,
         hand: &mut ClockHand,
@@ -4519,6 +4562,38 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         victims: &mut [Victim],
         idle_sweeps: u8,
         rank: impl Fn(&Self, &Victim) -> u8,
+    ) -> usize
+    {
+        let finds = Finds {
+            idle_sweeps,
+            rank,
+            takes: |_: &Self, _: &Victim| false,
+            room: usize::MAX,
+        };
+        self.sweep_finding(hand, budget, harvest, victims, finds)
+    }
+
+    /// [`Ledger::sweep_ranked`] with the victims recorded as `finds` says,
+    /// and a stop: at a victim `finds.takes` names once `finds.room` of them
+    /// are recorded, the slice ends with the hand at that chunk, so the clock
+    /// moves past no chunk background eviction would take until a job slot has
+    /// taken it (services/memmgr/docs/memory-pool.md § Eviction, Selection).
+    /// The first `finds.room` such victims lead the list, in the order found,
+    /// and the rest of it holds the others the slice found, that victim and
+    /// those after it in its span among them.
+    /// The span the stop lies in is swept whole all the same, since its
+    /// harvest cleared the accessed bits of every chunk of it; the hand keeps
+    /// its end ([`ClockHand::swept_to`]), and the slice that resumes there
+    /// reads those chunks again, an access since resetting a chunk's age and
+    /// none leaving it as it was, so no pass ages a chunk twice. A hand whose
+    /// process, or whose region, is gone by then goes on as any hand does.
+    pub fn sweep_finding(
+        &mut self,
+        hand: &mut ClockHand,
+        budget: u64,
+        harvest: impl FnMut(u64, u64, u64, &mut [u8]) -> bool,
+        victims: &mut [Victim],
+        finds: Finds<impl Fn(&Self, &Victim) -> u8, impl Fn(&Self, &Victim) -> bool>,
     ) -> usize
     {
         let Some(mut rec) = self.resume(hand)
@@ -4534,11 +4609,13 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         };
         let mut s = Sweep {
             harvest,
-            rank,
+            finds,
             victims,
             found: 0,
+            taken: 0,
+            stop: None,
+            swept_to: hand.swept_to,
             left: budget,
-            idle_sweeps,
             rec: NODE_NULL,
             swept: false,
             rate: 0,
@@ -4556,6 +4633,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
                 // The record is done: on to the next. Past the last, the pass is
                 // done and the slice ends with the hand at the first.
                 hand.va = 0;
+                s.swept_to = None;
                 if let Some(next) = self.record_after(rec)
                 {
                     rec = next;
@@ -4568,16 +4646,30 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
                 }
                 break;
             };
-            hand.va = self.sweep_region(&mut s, rec, aspace, reg, node, hand.va);
+            let next = self.sweep_region(&mut s, rec, aspace, reg, node, hand.va);
+            if let Some(at) = s.stop
+            {
+                // The span to `next` is swept; the hand waits at the victim
+                // no job slot was left for.
+                hand.va = at;
+                s.swept_to = Some((reg, next));
+                break;
+            }
+            hand.va = next;
+            if s.swept_to.is_some_and(|(r, to)| r != reg || next >= to)
+            {
+                s.swept_to = None;
+            }
         }
         hand.badge = self.record(rec).map(|r| r.badge);
+        hand.swept_to = s.swept_to;
         s.found
     }
 
     /// Whether this pass of the clock sweeps the records of the budget node
     /// of `rec` ([`budget::visit`]), at the node's reclaim rate
     /// ([`budget::rate`]), which `s` keeps for the record's steps.
-    fn sweeps<H, P>(&mut self, s: &mut Sweep<'_, H, P>, rec: NodeIdx) -> bool
+    fn sweeps<H, P, T>(&mut self, s: &mut Sweep<'_, H, P, T>, rec: NodeIdx) -> bool
     {
         if s.rec != rec
         {
@@ -4589,14 +4681,20 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         s.swept
     }
 
-    /// One step of [`Ledger::sweep`] in the region `reg` of `rec`, whose node
-    /// is `node`, from `va`: pass the region over when its chunks may not be
-    /// evicted or none from `va` has an entry, else harvest the span from the
-    /// first that has one through `aspace` and sweep each of its chunks.
-    /// Returns where the sweep goes on: past the span, or past the region.
-    fn sweep_region<H: FnMut(u64, u64, u64, &mut [u8]) -> bool, P: Fn(&Self, &Victim) -> u8>(
+    /// One step of [`Ledger::sweep_finding`] in the region `reg` of `rec`,
+    /// whose node is `node`, from `va`: pass the region over when its chunks
+    /// may not be evicted or none from `va` has an entry, else harvest the
+    /// span from the first that has one through `aspace` and sweep each of
+    /// its chunks, those below the hand's [`ClockHand::swept_to`] read again
+    /// rather than aged. Returns where the sweep goes on: past the span, or
+    /// past the region.
+    fn sweep_region<
+        H: FnMut(u64, u64, u64, &mut [u8]) -> bool,
+        P: Fn(&Self, &Victim) -> u8,
+        T: Fn(&Self, &Victim) -> bool,
+    >(
         &mut self,
-        s: &mut Sweep<'_, H, P>,
+        s: &mut Sweep<'_, H, P, T>,
         rec: NodeIdx,
         aspace: u64,
         reg: NodeIdx,
@@ -4635,6 +4733,12 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         {
             return region_end;
         }
+        // The chunks of this region this pass swept already, in a slice that
+        // stopped inside their span: read again, not aged.
+        let swept_to = s
+            .swept_to
+            .filter(|&(r, _)| r == reg)
+            .map_or(0, |(_, to)| to);
         // The harvest cleared the span's accessed bits, so every chunk of it
         // is swept now, whatever is left of the budget: an access it read
         // and no sweep recorded would be lost.
@@ -4652,44 +4756,120 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
                 bitmap.get(at).copied().unwrap_or(0),
                 bitmap.get(at.saturating_add(1)).copied().unwrap_or(0),
             ]);
-            let swept = entry.sweep(accessed);
+            let swept = if chunk_va(i) < swept_to
+            {
+                entry.reread(accessed)
+            }
+            else
+            {
+                entry.sweep(accessed)
+            };
             if swept != entry
             {
                 let mut table = node.table;
                 chunk::set_entry(&mut self.arena, &mut table, height, i, swept);
             }
-            if swept.is_idle(s.idle_sweeps)
+            if swept.is_idle(RECLAIM_IDLE_SWEEPS)
             {
                 self.q_next = self.q_next.max(s.rate);
-                let victim = Victim {
-                    rec,
-                    reg,
-                    page_base: chunk_va(i),
-                };
-                if let Some(v) = s.victims.get_mut(s.found)
-                {
-                    *v = victim;
-                    s.found = s.found.saturating_add(1);
-                }
-                else
-                {
-                    let lowest = s
-                        .victims
-                        .iter()
-                        .enumerate()
-                        .min_by_key(|(_, v)| (s.rank)(self, v))
-                        .map(|(at, v)| (at, (s.rank)(self, v)));
-                    if let Some((at, low)) = lowest
-                        && (s.rank)(self, &victim) > low
-                        && let Some(v) = s.victims.get_mut(at)
-                    {
-                        *v = victim;
-                    }
-                }
+            }
+            if swept.is_idle(s.finds.idle_sweeps)
+            {
+                self.record_victim(
+                    s,
+                    Victim {
+                        rec,
+                        reg,
+                        page_base: chunk_va(i),
+                    },
+                );
             }
             index = i.saturating_add(1);
         }
         span_top
+    }
+
+    /// Record the victim `victim` a sweep found, as `s.finds` says
+    /// ([`Ledger::sweep_finding`]). The first [`Finds::room`] victims
+    /// `takes` names go to the front of the list, in the order found, and no
+    /// later victim takes their place. At the next it names the hand is to
+    /// stop; that victim and every later one go into a free place of the rest
+    /// of the list, else in the place of the first there of the lowest rank
+    /// when it ranks higher, one `takes` names above every one it does not.
+    fn record_victim<H, P: Fn(&Self, &Victim) -> u8, T: Fn(&Self, &Victim) -> bool>(
+        &self,
+        s: &mut Sweep<'_, H, P, T>,
+        victim: Victim,
+    )
+    {
+        let takes = (s.finds.takes)(self, &victim);
+        if takes && s.stop.is_none() && s.taken < s.finds.room && s.taken < s.victims.len()
+        {
+            // Into the front: the victim it displaces from there, if any, goes
+            // to a free place, else in the place of the lowest of the rest.
+            let to = if s.found < s.victims.len()
+            {
+                s.found = s.found.saturating_add(1);
+                Some(s.found.saturating_sub(1))
+            }
+            else
+            {
+                self.lowest(s)
+            };
+            if let Some(to) = to
+            {
+                s.victims.swap(s.taken, to);
+            }
+            if let Some(v) = s.victims.get_mut(s.taken)
+            {
+                *v = victim;
+            }
+            s.taken = s.taken.saturating_add(1);
+            return;
+        }
+        if takes && s.stop.is_none()
+        {
+            s.stop = Some(victim.page_base);
+        }
+        if let Some(v) = s.victims.get_mut(s.found)
+        {
+            *v = victim;
+            s.found = s.found.saturating_add(1);
+        }
+        else if let Some(at) = self.lowest(s)
+            && let Some(low) = s.victims.get(at)
+            && (takes, (s.finds.rank)(self, &victim)) > self.victim_key(s, low)
+            && let Some(v) = s.victims.get_mut(at)
+        {
+            *v = victim;
+        }
+    }
+
+    /// The place, past the victims kept for the job slots, of the first of
+    /// the lowest rank in `s`'s full victim list ([`Self::record_victim`]);
+    /// `None` when the list holds only those.
+    fn lowest<H, P: Fn(&Self, &Victim) -> u8, T: Fn(&Self, &Victim) -> bool>(
+        &self,
+        s: &Sweep<'_, H, P, T>,
+    ) -> Option<usize>
+    {
+        s.victims
+            .iter()
+            .enumerate()
+            .skip(s.taken)
+            .min_by_key(|&(_, v)| self.victim_key(s, v))
+            .map(|(at, _)| at)
+    }
+
+    /// The rank of the victim `v` in `s`'s list: whether background eviction
+    /// takes it, then its rank ([`Finds`]).
+    fn victim_key<H, P: Fn(&Self, &Victim) -> u8, T: Fn(&Self, &Victim) -> bool>(
+        &self,
+        s: &Sweep<'_, H, P, T>,
+        v: &Victim,
+    ) -> (bool, u8)
+    {
+        ((s.finds.takes)(self, v), (s.finds.rank)(self, v))
     }
 
     /// The end of a pass of the clock: the greatest rate the pass noted
@@ -4711,6 +4891,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             return Some(rec);
         }
         hand.va = 0;
+        hand.swept_to = None;
         self.next_record(hand.badge)
     }
 
@@ -7083,6 +7264,329 @@ mod tests
             ages.iter().all(|&a| a == 1),
             "ages after one pass: {ages:?}"
         );
+    }
+
+    /// No victims, as [`stop_slice`] returns them.
+    const NONE: [u64; 0] = [];
+
+    /// A harvest that reads the chunks at `accessed` as accessed, every page
+    /// of each, and the rest as not.
+    fn harvest_accessing(accessed: &[u64]) -> impl FnMut(u64, u64, u64, &mut [u8]) -> bool + '_
+    {
+        move |_, va, pages, bitmap| {
+            for &c in accessed
+            {
+                let at = BASE + c * CHUNK;
+                if at >= va && at < va + pages * PAGE_SIZE
+                {
+                    let byte = usize::try_from((at - va) / PAGE_SIZE / 8).unwrap();
+                    bitmap[byte] = 0xff;
+                    bitmap[byte + 1] = 0xff;
+                }
+            }
+            true
+        }
+    }
+
+    /// [`Ledger::sweep_finding`] of a slice for the chunks idle for
+    /// `COLD_SWEEPS` sweeps, in which background eviction takes each victim
+    /// and `room` of them lead the list. The chunks of the victims, in the
+    /// list's order.
+    fn stop_slice(
+        l: &mut Ledger<VecStore, VecWords>,
+        hand: &mut ClockHand,
+        harvest: impl FnMut(u64, u64, u64, &mut [u8]) -> bool,
+        victims: &mut [Victim],
+        room: usize,
+    ) -> Vec<u64>
+    {
+        let finds = Finds {
+            idle_sweeps: COLD_SWEEPS,
+            rank: |_: &Ledger<VecStore, VecWords>, _: &Victim| 0,
+            takes: |_: &Ledger<VecStore, VecWords>, _: &Victim| true,
+            room,
+        };
+        let found = l.sweep_finding(hand, 10_000, harvest, victims, finds);
+        victims[..found]
+            .iter()
+            .map(|v| (v.page_base - BASE) / CHUNK)
+            .collect()
+    }
+
+    /// The chunk the hand rests at, in a region at `BASE`.
+    fn hand_chunk(hand: &ClockHand) -> u64
+    {
+        (hand.va - BASE) / CHUNK
+    }
+
+    #[test]
+    fn a_slice_stops_at_a_victim_it_has_no_room_for_and_the_next_ages_no_chunk_twice()
+    {
+        let mut l = roomy_ledger(10_000);
+        let (_, reg, _) = charged_under(&mut l, NODE_NULL, 1, 4);
+        let ages = |l: &Ledger<VecStore, VecWords>| -> Vec<u8> {
+            (0..4)
+                .map(|c| l.chunk_at(reg, BASE + c * CHUNK).age())
+                .collect()
+        };
+        let mut hand = ClockHand::default();
+        let mut victims = [Victim::default(); 4];
+        // A first pass ages every chunk by one, short of cold.
+        assert_eq!(
+            stop_slice(&mut l, &mut hand, |_, _, _, _| true, &mut victims, 1),
+            NONE
+        );
+        let pass = l.pass;
+        // The second makes every chunk cold, leads the list with chunk 0 and
+        // stops at 1, its one span swept whole and the rest of it recorded.
+        assert_eq!(
+            stop_slice(&mut l, &mut hand, |_, _, _, _| true, &mut victims, 1),
+            [0, 1, 2, 3]
+        );
+        assert_eq!(hand_chunk(&hand), 1);
+        assert_eq!(ages(&l), [2, 2, 2, 2]);
+        assert_eq!(l.pass, pass, "the stopped slice did not end the pass");
+        // A slice with no room leaves the hand at chunk 1.
+        assert_eq!(
+            stop_slice(&mut l, &mut hand, |_, _, _, _| true, &mut victims, 0),
+            [1, 2, 3]
+        );
+        assert_eq!(hand_chunk(&hand), 1);
+        assert_eq!(ages(&l), [2, 2, 2, 2]);
+        assert_eq!(l.pass, pass);
+        // The next reads chunks 1 to 3 again without ageing them: chunk 3,
+        // accessed since, is young again; chunk 1 leads and it stops at 2.
+        assert_eq!(
+            stop_slice(&mut l, &mut hand, harvest_accessing(&[3]), &mut victims, 1),
+            [1, 2]
+        );
+        assert_eq!(hand_chunk(&hand), 2);
+        assert_eq!(ages(&l), [2, 2, 2, 0]);
+        // With room, the slice records chunk 2 and ends the pass.
+        assert_eq!(
+            stop_slice(&mut l, &mut hand, |_, _, _, _| true, &mut victims, 4),
+            [2]
+        );
+        assert_eq!(l.pass, pass + 1);
+        assert_eq!(ages(&l), [2, 2, 2, 0]);
+        // The pass after ages each chunk once more.
+        stop_slice(&mut l, &mut hand, |_, _, _, _| true, &mut victims, 4);
+        assert_eq!(ages(&l), [3, 3, 3, 1]);
+    }
+
+    #[test]
+    fn a_victim_background_eviction_takes_displaces_one_it_does_not_from_a_full_list()
+    {
+        let mut l = roomy_ledger(10_000);
+        let (_, reg, _) = charged_under(&mut l, NODE_NULL, 1, 4);
+        let mut hand = ClockHand::default();
+        let mut victims = [Victim::default(); 2];
+        let finds = |room| Finds {
+            idle_sweeps: 0,
+            rank: |_: &Ledger<VecStore, VecWords>, _: &Victim| 0,
+            takes: move |_: &Ledger<VecStore, VecWords>, v: &Victim| {
+                v.page_base >= BASE + 2 * CHUNK
+            },
+            room,
+        };
+        // Chunks 0 and 1 fill the list; chunk 2, taken, leads it in the place
+        // of one; chunk 3, taken past the room, stops the hand and takes the
+        // place of the other.
+        let found = l.sweep_finding(&mut hand, 10_000, |_, _, _, _| true, &mut victims, finds(1));
+        assert_eq!(found, 2);
+        let at: Vec<u64> = victims
+            .iter()
+            .map(|v| (v.page_base - BASE) / CHUNK)
+            .collect();
+        assert_eq!(at, [2, 3]);
+        assert_eq!(hand_chunk(&hand), 3);
+        assert!(victims.iter().all(|v| v.reg == reg));
+    }
+
+    #[test]
+    fn a_stopped_hand_goes_on_past_a_victim_evicted_or_freed_before_its_post()
+    {
+        let mut l = roomy_ledger(10_000);
+        let (rec, reg, _) = charged_under(&mut l, NODE_NULL, 1, 4);
+        let (_, other, _) = charged_under(&mut l, NODE_NULL, 2, 1);
+        let mut hand = ClockHand::default();
+        let mut victims = [Victim::default(); 4];
+        stop_slice(&mut l, &mut hand, |_, _, _, _| true, &mut victims, 1);
+        assert_eq!(
+            stop_slice(&mut l, &mut hand, |_, _, _, _| true, &mut victims, 1),
+            [0, 1, 2, 3]
+        );
+        assert_eq!(hand_chunk(&hand), 1);
+        // The victim the hand stopped at is evicted by another path: the next
+        // slice passes it over, leads with chunk 2 and stops at 3.
+        l.begin_evict(rec, reg, BASE + CHUNK, 1).unwrap();
+        assert_eq!(
+            stop_slice(&mut l, &mut hand, |_, _, _, _| true, &mut victims, 1),
+            [2, 3]
+        );
+        assert_eq!(hand_chunk(&hand), 3);
+        // The region the hand stopped in is unmapped: the slice goes on at the
+        // next process, whose chunk this pass ages once, and stops at it.
+        let before = l.chunk_at(other, BASE).age();
+        l.cancel_evict(rec, reg, BASE + CHUNK).unwrap();
+        l.remove_region(rec, reg, pool_all).unwrap();
+        let pass = l.pass;
+        assert_eq!(
+            stop_slice(&mut l, &mut hand, |_, _, _, _| true, &mut victims, 0),
+            [0]
+        );
+        assert_eq!(hand.badge, Some(2));
+        assert_eq!(l.chunk_at(other, BASE).age(), before + 1);
+        assert_eq!(
+            stop_slice(&mut l, &mut hand, |_, _, _, _| true, &mut victims, 4),
+            [0]
+        );
+        assert_eq!(l.chunk_at(other, BASE).age(), before + 1);
+        assert_eq!(l.pass, pass + 1);
+    }
+
+    #[test]
+    fn a_stopped_hand_goes_on_past_a_process_gone_before_its_victim_is_posted()
+    {
+        let mut l = roomy_ledger(10_000);
+        charged_under(&mut l, NODE_NULL, 1, 4);
+        let (_, other, _) = charged_under(&mut l, NODE_NULL, 2, 4);
+        let mut hand = ClockHand::default();
+        let mut victims = [Victim::default(); 8];
+        stop_slice(&mut l, &mut hand, |_, _, _, _| true, &mut victims, 8);
+        assert_eq!(
+            stop_slice(&mut l, &mut hand, |_, _, _, _| true, &mut victims, 1),
+            [0, 1, 2, 3]
+        );
+        assert_eq!((hand.badge, hand_chunk(&hand)), (Some(1), 1));
+        // The process exits with the hand stopped in its region: the next
+        // slice sweeps the next process's chunks, ageing each once, from its
+        // first, and ends the pass.
+        l.remove_process(1, pool_all, |_| {}).unwrap();
+        let pass = l.pass;
+        assert_eq!(
+            stop_slice(&mut l, &mut hand, |_, _, _, _| true, &mut victims, 8),
+            [0, 1, 2, 3]
+        );
+        assert_eq!(l.pass, pass + 1);
+        let ages: Vec<u8> = (0..4)
+            .map(|c| l.chunk_at(other, BASE + c * CHUNK).age())
+            .collect();
+        assert_eq!(ages, [2, 2, 2, 2]);
+    }
+
+    #[test]
+    fn a_short_draw_sweeps_on_from_a_hand_stopped_for_background_eviction()
+    {
+        let mut l = roomy_ledger(10_000);
+        let (_, reg, _) = charged_under(&mut l, NODE_NULL, 1, 4);
+        let (_, other, _) = charged_under(&mut l, NODE_NULL, 2, 2);
+        let mut hand = ClockHand::default();
+        let mut victims = [Victim::default(); 8];
+        stop_slice(&mut l, &mut hand, |_, _, _, _| true, &mut victims, 8);
+        stop_slice(&mut l, &mut hand, |_, _, _, _| true, &mut victims, 1);
+        assert_eq!(hand_chunk(&hand), 1);
+        // No job slot frees: the hand waits at chunk 1, slice after slice.
+        let pass = l.pass;
+        for _ in 0..3
+        {
+            stop_slice(&mut l, &mut hand, |_, _, _, _| true, &mut victims, 0);
+            assert_eq!(hand_chunk(&hand), 1);
+        }
+        assert_eq!(l.pass, pass);
+        // A short draw's slice, which never stops (Selection::ShortDraw),
+        // finds the chunks past the stop, ages the next process's once and
+        // ends the pass.
+        let found = l.sweep_ranked(
+            &mut hand,
+            10_000,
+            |_, _, _, _| true,
+            &mut victims,
+            1,
+            |_, _| 0,
+        );
+        let mut at: Vec<(NodeIdx, u64)> = victims[..found]
+            .iter()
+            .map(|v| (v.reg, (v.page_base - BASE) / CHUNK))
+            .collect();
+        at.sort_unstable();
+        let mut want = vec![(reg, 1), (reg, 2), (reg, 3), (other, 0), (other, 1)];
+        want.sort_unstable();
+        assert_eq!(at, want);
+        assert_eq!(l.pass, pass + 1);
+        assert_eq!(l.chunk_at(reg, BASE + CHUNK).age(), 2);
+        assert_eq!(l.chunk_at(other, BASE).age(), 2);
+    }
+
+    #[test]
+    fn a_pass_that_finds_a_chunk_unaccessed_for_one_sweep_notes_its_node()
+    {
+        let mut l = roomy_ledger(10_000);
+        let (_, reg, node) = charged_under(&mut l, NODE_NULL, 1, 1);
+        let rate = budget::rate(&l.arena, node, l.evict_scope());
+        assert!(rate > 0);
+        let mut hand = ClockHand::default();
+        let mut victims = [Victim::default(); 1];
+        // A pass that finds the chunk accessed notes nothing.
+        l.sweep(
+            &mut hand,
+            10_000,
+            harvest_accessing(&[0]),
+            &mut victims,
+            COLD_SWEEPS,
+        );
+        assert_eq!(l.q_max, 0);
+        // One that finds it unaccessed for one sweep, short of cold, notes the
+        // node's rate for the next pass's credit.
+        l.sweep(
+            &mut hand,
+            10_000,
+            |_, _, _, _| true,
+            &mut victims,
+            COLD_SWEEPS,
+        );
+        assert_eq!(l.chunk_at(reg, BASE).age(), 1);
+        assert_eq!(l.q_max, rate);
+    }
+
+    #[test]
+    fn a_hand_does_not_stop_at_a_cold_chunk_a_floor_keeps_from_eviction()
+    {
+        use crate::short_draw::{Take, take};
+        let mut l = roomy_ledger(10_000);
+        let (rec, reg, node) = charged_under(&mut l, NODE_NULL, 1, 4);
+        // A floor one chunk below the node's evictable resident pages.
+        l.set_node_reclaim(node, 3 * u64::from(DEMAND_CHUNK_PAGES), 100)
+            .unwrap();
+        let takes = |l: &Ledger<VecStore, VecWords>, v: &Victim| {
+            take(l.weigh(v, 10_000, PressureLevel::Low, 0), 0) == Take::Cold
+        };
+        let slice = |l: &mut Ledger<VecStore, VecWords>, hand: &mut ClockHand, room| {
+            let mut victims = [Victim::default(); 8];
+            let finds = Finds {
+                idle_sweeps: COLD_SWEEPS,
+                rank: |_: &Ledger<VecStore, VecWords>, _: &Victim| 0,
+                takes,
+                room,
+            };
+            let found = l.sweep_finding(hand, 10_000, |_, _, _, _| true, &mut victims, finds);
+            victims[..found]
+                .iter()
+                .map(|v| (v.page_base - BASE) / CHUNK)
+                .collect::<Vec<u64>>()
+        };
+        let mut hand = ClockHand::default();
+        slice(&mut l, &mut hand, 1);
+        // Every chunk is cold and above the floor: chunk 0 leads, the hand
+        // stops at 1.
+        assert_eq!(slice(&mut l, &mut hand, 1), [0, 1, 2, 3]);
+        assert_eq!(hand_chunk(&hand), 1);
+        // Chunk 0's eviction brings the node to its floor: the next slice
+        // takes none of the rest, and ends the pass rather than stopping.
+        l.begin_evict(rec, reg, BASE, 1).unwrap();
+        let pass = l.pass;
+        assert_eq!(slice(&mut l, &mut hand, 1), [1, 2, 3]);
+        assert_eq!(l.pass, pass + 1);
     }
 
     /// A record of badge `badge` under the budget node `parent` (a top-level

@@ -28,7 +28,7 @@
 //! foreign edit of the frame of a thread blocked in a syscall takes effect
 //! on its resume. The edit changes the instruction pointer (the syscall
 //! returns into [`redirected_entry`] instead of its call site; on riscv64 the
-//! trap re-reads `sepc` after the dispatch instead of advancing a copy past
+//! dispatcher re-reads `sepc` after the block instead of advancing a copy past
 //! the `ecall`) and the second C-argument register, which no failed syscall
 //! return writes (`rsi` on x86-64; `a1` on riscv64, the secondary return
 //! register written only on success). The syscall's return-value write must

@@ -6553,7 +6553,8 @@ fn add_cache() -> NodeIdx
 /// Refill this thread's cache of free demand-chunk runs when it holds half
 /// its bound or fewer (`free_pool::cache_bound`) and the pool is at NORMAL
 /// (services/memmgr/docs/memory-pool.md § Per-CPU caches): the reply goes
-/// first, alone ([`Answer::flush`]); under G one run of the cache's room,
+/// first, alone ([`Answer::flush`]), and the level is read again past it;
+/// under G one run of the cache's room,
 /// of no more pages than leave the level NORMAL (`MemLedger::normal_room`),
 /// leaves the pool, counted as cached, and so free but out of what every
 /// admission and draw reads, since no selection reaches it; G is released
@@ -6573,6 +6574,12 @@ fn refill_cache(held: &mut Held, answer: &mut Answer)
         return;
     }
     answer.flush(held);
+    // The flush released G: another thread may have moved the level off
+    // NORMAL and drained the caches since.
+    if current_pressure() != PressureLevel::Normal
+    {
+        return;
+    }
     let l: &mut MemLedger = held;
     let room = l.normal_room(pool_total_pages());
     let Some(refill) = l.pool.begin_refill(&mut l.arena, cache, bound, room, split)
@@ -6584,9 +6591,17 @@ fn refill_cache(held: &mut Held, answer: &mut Answer)
     let l: &mut MemLedger = held;
     l.pool
         .end_refill(&mut l.arena, cache, bound, &mut runs, merge);
+    // Runs no slot took are filed once the arena grows, and coalesced as
+    // `end_refill` coalesced the ones it returned.
+    let mut inserted = false;
     while let Some(run) = runs.pop()
     {
         insert_run(l, run);
+        inserted = true;
+    }
+    if inserted
+    {
+        coalesce(l);
     }
 }
 

@@ -621,15 +621,16 @@ without one, and its faults take every run from the pool.
   128 (`free_pool::cache_bound`), so all the caches together hold at most a 128th of the pool. A
   pool of fewer than 128 chunks for each receive thread caches nothing.
 - **Refill.** After the pressure step of a turn that ends at `NORMAL` (§ Receive loop), a thread
-  whose cache holds half its bound or fewer refills it. The reply goes first, alone. Under G, one
-  run of the cache's room leaves the pool, counted as cached, the room halved until a run covers
-  it; with G released, the run is split into chunk runs; under G again, they are filed on the
-  cache. The run is at most what leaves the level at `NORMAL` (`free_pool::normal_room`): of the
-  free pages outside `promised`, the low threshold or one page above the growth floor, whichever
-  is more, stays selectable, so a refill takes no page a committed region is promised and none of
-  the growth floor. What a refused split leaves whole goes back to the pool, and so does every run
-  of a refill a drain overtook, and the pool is then coalesced. The splits' slots are part of the
-  `CSpace` mark (§ CSpace headroom).
+  whose cache holds half its bound or fewer refills it. The reply goes first, alone, and the level
+  is read again past it, the refill made only at `NORMAL` still. Under G, one run of the cache's
+  room leaves the pool, counted as cached, the room halved until a run covers it; with G released,
+  the run is split into chunk runs; under G again, they are filed on the cache. The run is at most
+  what leaves the level at `NORMAL` (`free_pool::normal_room`): of the free pages outside
+  `promised`, the low threshold or one page above the growth floor, whichever is more, stays
+  selectable, so a refill takes no page a committed region is promised and none of the growth floor.
+  What a refused split leaves whole goes back to the pool, and so does every run of a refill a drain
+  overtook or that no arena slot took, and the pool is then coalesced. The splits' slots are part of
+  the `CSpace` mark (§ CSpace headroom).
 - **Drain.** When the level leaves `NORMAL` (§ Memory pressure), and before any selection from the
   pool fails (§ Reclamation), every cache is returned to the pool and the pool coalesced, so a
   grant, a fault or memmgr's own growth never goes without a run because a cache holds it, and
@@ -1513,7 +1514,8 @@ memory it can give back (a cache) gives it back before a grant is refused. It ac
 no other way: it only signals, and kills nothing.
 
 **Levels.** The level is computed from the free pool's pages outside `promised` ([Commit](#commit)),
-the cached runs included and deferred pages excluded, against `pool_total`. It is `CRITICAL` at or
+the runs on the pool's lists and on a cache included and a cache refill in flight and deferred pages
+excluded (§ Per-CPU caches), against `pool_total`. It is `CRITICAL` at or
 below the growth floor, the system reserve and, while chunks of uncommitted regions are swapped, the
 restore headroom (§ Distribution policy; § Eviction, Restore headroom), where a grant charged to a
 node outside the reserve is refused; `LOW` below `pool_total / PRESSURE_LOW_DIVISOR` pages; and

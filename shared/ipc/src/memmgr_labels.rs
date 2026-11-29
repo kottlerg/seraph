@@ -200,8 +200,9 @@ pub const DONATE_MEMORY_CAPS: u64 = 5;
 ///   ([`REGION_COMMIT`]) can still take from the free runs: their pages
 ///   that hold no frame yet, with bounds on the page tables and metadata
 ///   they can need. A commitment is admitted against `data[3]` plus
-///   `data[15]` less this; every other admission reads the free pages
-///   outside `promised`, `data[17]`.
+///   `data[15]` less this, `data[3]` read less the run of a cache refill
+///   in flight as `data[16]` reads it; every other admission reads the free
+///   pages outside `promised`, `data[17]`.
 /// * `data[9]` — `store_bytes`: the subset of `pool_total_bytes` the
 ///   compressed store holds, the stored pages of every evicted chunk.
 /// * `data[10]` — `swapped_bytes`: the pages of every evicted chunk, in

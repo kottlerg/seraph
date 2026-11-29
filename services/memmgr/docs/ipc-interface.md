@@ -657,7 +657,8 @@ declined, once `data[17]` less the request would fall below it, and the level is
 level memmgr last signalled to the `REGISTER_PRESSURE` registrants, so a
 registrant woken by its bit reads here the level the bit announced, or a later
 one. `promised_bytes` (`data[8]`) is held for the committed regions' faults:
-a commitment is admitted against `data[3]` plus `data[15]` less it, and every
+a commitment is admitted against `data[3]` (less the run of a cache refill in flight, as
+`data[16]` and `data[17]` read it) plus `data[15]` less it, and every
 other admission reads `data[17]`, so while `data[15]` is `0` a free page it
 counts is refused to every other charge. `store_bytes` (`data[9]`) and `swapped_bytes`
 (`data[10]`) rise as memmgr evicts cold chunks under pressure and fall as

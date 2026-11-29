@@ -78,7 +78,8 @@ no claim takes is found only while claiming, so the CPU is then left with no con
 
 The kernel's counter of each CPU drives that CPU's hardlockup detector
 ([scheduling-internals.md](scheduling-internals.md) § Softlockup Watchdog, detector 4), armed at
-the CPU's bring-up after its description (`arch::current::pmu::arm_hardlockup`). On riscv64 the
+the CPU's bring-up after its description, once its timer runs (`perfmon::arm_this_cpu`,
+`arch::current::pmu::arm_hardlockup`). On riscv64 the
 hart claims the counter for `Cycles` with every mode but S-mode inhibited, so it counts the
 kernel's cycles alone, and starts it a period short of its overflow, the period being
 `hardlockup::PERIOD_SECONDS` of cycles at the rate the first hart to arm measures. Its overflow
@@ -86,7 +87,25 @@ raises the local counter overflow interrupt, which the hart then registers as th
 Software Events (SSE) local PMU overflow event (`arch::riscv64::sse`): the registration moves the
 interrupt's delegation from S-mode to the firmware, which delivers the event to the kernel's
 handler on the hart's own SSE stack, whatever `sstatus.SIE` holds. The handler starts the counter
-a period short of its overflow again. On x86-64 the counter is not yet programmed.
+a period short of its overflow again.
+
+On x86-64 the CPU programs the counter for unhalted core cycles in every mode: Intel's fixed
+counter 1 with its `OS`, `USR` and `PMI` bits, or the general-purpose counter's event select for
+event 3CH, and AMD's event select for event 76H, with `INT` set, the one select of the kernel's
+that sets it (`pmu::intel::kernel_counter`, `pmu::amd::kernel_counter`, building a
+`pmu::x86::KernelCounter`). It starts the counter a period short of its overflow, the period being
+`hardlockup::PERIOD_SECONDS` at the TSC rate. The period is kept below the counter's top bit, so
+the top bit of a running count is set until the overflow clears it, and, on Intel without
+full-width writes (`IA32_PERF_CAPABILITIES.FW_WRITE`, read where CPUID.1:ECX.PDCM is set), below
+2^31, since a write to a general-purpose counter keeps 32 bits, sign-extended; with them the count
+is written through `IA32_A_PMCx`. A period the counter cannot hold is cut to the largest it can,
+so the detector checks more often. The counter's enable is added to the global control where the
+PMU has one, and the local APIC's performance-counter entry (`APIC_LVT_PERF`), masked until then,
+is set to NMI delivery last. The NMI handler (`idt::nmi_handler`) finds the overflow in
+`IA32_PERF_GLOBAL_STATUS` on Intel version 2 and later, else in the clear top bit of the count,
+and re-arms the counter: the count restarted, the status bit cleared, the entry, which each
+delivery masks, unmasked again. No user configuration touches the kernel's counter or its enable,
+so a configuration leaves the detector armed.
 
 On a riscv64 hart whose detector is armed, `SYS_PMU_CONFIGURE` releases the kernel counter before
 it programs the user counters, then claims it for `Cycles` again and restarts it, a new period. A

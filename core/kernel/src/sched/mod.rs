@@ -435,7 +435,8 @@ static AP_SILENCE_CURSOR: core::sync::atomic::AtomicUsize = core::sync::atomic::
 static WATCHDOG_FIRED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Claim the global once-only watchdog dump latch. The first detector to trip
-/// — all-idle softlockup, owed-wake, or a heartbeat check on any CPU — wins.
+/// — all-idle softlockup, owed-wake, a heartbeat check on any CPU, or a CPU's
+/// hardlockup detector — wins.
 /// See core/kernel/docs/scheduling-internals.md § Softlockup Watchdog for the
 /// once-per-boot rationale.
 #[cfg(not(test))]
@@ -449,6 +450,18 @@ fn watchdog_claim_dump() -> bool
             core::sync::atomic::Ordering::Relaxed,
         )
         .is_ok()
+}
+
+/// Claim the dump latch ([`watchdog_claim_dump`]) for a report that prints
+/// through the console lock (the all-idle, owed-wake and heartbeat checks')
+/// and, once it is claimed, take the watchdog's print turn
+/// (`hardlockup::PrintTurn`), which the report holds until the returned turn
+/// drops at its end, so a hardlockup detector's lines, which write past the
+/// console lock, do not land inside it.
+#[cfg(not(test))]
+fn watchdog_claim_report() -> Option<hardlockup::PrintTurn>
+{
+    watchdog_claim_dump().then(hardlockup::PrintTurn::take)
 }
 
 /// Whether [`watchdog_dump`] prints from an overflow handler's context (an
@@ -644,13 +657,6 @@ pub(crate) struct CpuDiag
     /// Whether the hardlockup detector has reported this CPU
     /// (`hardlockup::on_overflow`), which it does once: set by this CPU in its
     /// overflow handler, read there only.
-    #[cfg_attr(
-        all(target_arch = "x86_64", not(test)),
-        expect(
-            dead_code,
-            reason = "riscv64's SSE handler is the only caller until the x86-64 overflow NMI (#1088)"
-        )
-    )]
     hardlockup_reported: core::sync::atomic::AtomicBool,
     /// The times this CPU's idle thread has halted it since boot, one per
     /// halt of the idle loop ([`note_idle_halt`]): one per stretch in which
@@ -1350,10 +1356,11 @@ fn watchdog_tick_and_check()
         return;
     }
 
-    if !watchdog_claim_dump()
+    let Some(_turn) = watchdog_claim_report()
+    else
     {
         return;
-    }
+    };
 
     watchdog_dump("no non-idle dispatch on any CPU for >3s with work running or ready");
 }
@@ -1489,7 +1496,7 @@ fn owed_wake_scan()
     unsafe { OWED_WAKE_LAST_COUNT = count };
 
     if let Some((tid, rule)) = fire
-        && watchdog_claim_dump()
+        && let Some(_turn) = watchdog_claim_report()
     {
         let rule_name = match rule
         {
@@ -1541,7 +1548,9 @@ fn ap_silence_check(cpu_count: usize)
         let hb = diag
             .tick_heartbeat
             .load(core::sync::atomic::Ordering::Relaxed);
-        if hb != 0 && now_tick > hb.saturating_add(stall) && watchdog_claim_dump()
+        if hb != 0
+            && now_tick > hb.saturating_add(stall)
+            && let Some(_turn) = watchdog_claim_report()
         {
             // The silent CPU's own frame first, before this CPU prints.
             let frame = crate::arch::current::interrupts::dump_remote_frame(cpu);
@@ -1588,7 +1597,7 @@ fn bsp_stall_check(own_heartbeat: u64)
     {
         return;
     }
-    if watchdog_claim_dump()
+    if let Some(_turn) = watchdog_claim_report()
     {
         // The BSP's own frame first, before this CPU prints.
         let frame = crate::arch::current::interrupts::dump_remote_frame(0);

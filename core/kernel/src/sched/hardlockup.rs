@@ -24,13 +24,6 @@
 /// The overflow period: seconds of the cycles the reserved counter counts.
 /// A detection latency, not a threshold: [`fires`] decides on the heartbeat's
 /// age, whenever the overflow arrives.
-#[cfg_attr(
-    all(target_arch = "x86_64", not(test)),
-    expect(
-        dead_code,
-        reason = "riscv64's SSE handler is the only caller until the x86-64 overflow NMI (#1088)"
-    )
-)]
 pub const PERIOD_SECONDS: u64 = 2;
 
 /// The heartbeat age, in ticks, past which an overflow reports its CPU
@@ -44,13 +37,6 @@ pub const PERIOD_SECONDS: u64 = 2;
 /// to report only a wedge no CPU observes
 /// (core/kernel/docs/scheduling-internals.md § Softlockup Watchdog).
 #[must_use]
-#[cfg_attr(
-    all(target_arch = "x86_64", not(test)),
-    expect(
-        dead_code,
-        reason = "riscv64's SSE handler is the only caller until the x86-64 overflow NMI (#1088)"
-    )
-)]
 pub const fn stall_ticks(grace: u64) -> u64
 {
     grace.saturating_mul(2)
@@ -67,13 +53,6 @@ pub const fn stall_ticks(grace: u64) -> u64
     clippy::fn_params_excessive_bools,
     reason = "kernel_mode and interrupts_masked are data: two bits of the interrupted frame"
 )]
-#[cfg_attr(
-    all(target_arch = "x86_64", not(test)),
-    expect(
-        dead_code,
-        reason = "riscv64's SSE handler is the only caller until the x86-64 overflow NMI (#1088)"
-    )
-)]
 pub const fn fires(
     kernel_mode: bool,
     interrupts_masked: bool,
@@ -87,13 +66,6 @@ pub const fn fires(
 
 /// The largest value of a counter `width` bits wide; a width of 0 or of 64
 /// and above is a 64-bit counter.
-#[cfg_attr(
-    all(target_arch = "x86_64", not(test)),
-    expect(
-        dead_code,
-        reason = "riscv64's SSE handler is the only caller until the x86-64 overflow NMI (#1088)"
-    )
-)]
 const fn counter_max(width: u8) -> u64
 {
     if width == 0 || width >= 64
@@ -110,13 +82,6 @@ const fn counter_max(width: u8) -> u64
 /// counts `rate` cycles a second: [`PERIOD_SECONDS`] of them, at least one and
 /// at most the counter's whole range.
 #[must_use]
-#[cfg_attr(
-    all(target_arch = "x86_64", not(test)),
-    expect(
-        dead_code,
-        reason = "riscv64's SSE handler is the only caller until the x86-64 overflow NMI (#1088)"
-    )
-)]
 pub const fn period(rate: u64, width: u8) -> u64
 {
     let cycles = rate.saturating_mul(PERIOD_SECONDS);
@@ -139,13 +104,6 @@ pub const fn period(rate: u64, width: u8) -> u64
 /// `period` increments (`period` from [`period`]): the counter's range less
 /// `period`, so the increment that wraps it to zero is the `period`-th.
 #[must_use]
-#[cfg_attr(
-    all(target_arch = "x86_64", not(test)),
-    expect(
-        dead_code,
-        reason = "riscv64's SSE handler is the only caller until the x86-64 overflow NMI (#1088)"
-    )
-)]
 pub const fn initial_value(period: u64, width: u8) -> u64
 {
     counter_max(width).wrapping_sub(period).wrapping_add(1) & counter_max(width)
@@ -158,7 +116,7 @@ pub const fn initial_value(period: u64, width: u8) -> u64
     all(target_arch = "x86_64", not(test)),
     expect(
         dead_code,
-        reason = "riscv64's SSE handler is the only caller until the x86-64 overflow NMI (#1088)"
+        reason = "riscv64 measures its cycle rate; x86-64 takes the TSC rate its timer measured"
     )
 )]
 pub fn rate(cycles: u64, ticks: u64, clock_hz: u64) -> Option<u64>
@@ -173,76 +131,118 @@ pub fn rate(cycles: u64, ticks: u64, clock_hz: u64) -> Option<u64>
     Some(u64::try_from(per_second).unwrap_or(u64::MAX))
 }
 
-/// Whether a hardlockup reporter is printing ([`PrintTurn`]).
+/// The turn the watchdog's reporters take to print ([`PrintTurn`]): the
+/// holding CPU plus one, 0 while no reporter holds it.
+#[derive(Debug)]
+pub struct Turn
+{
+    holder: core::sync::atomic::AtomicU32,
+}
+
+/// How [`Turn::take`] ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Taken
+{
+    /// The turn is the CPU's until it releases it ([`Turn::release`]).
+    Held,
+    /// The CPU already holds it: a report nested in its own, an overflow
+    /// handler that interrupted the CPU's report, which prints at once
+    /// rather than wait on itself.
+    Nested,
+    /// Another CPU held it past the wait; the reporter prints without it.
+    TimedOut,
+}
+
+impl Turn
+{
+    /// No holder.
+    #[must_use]
+    pub const fn new() -> Self
+    {
+        Self {
+            holder: core::sync::atomic::AtomicU32::new(0),
+        }
+    }
+
+    /// Take the turn for CPU `cpu`, waiting while another CPU holds it for
+    /// at most `wait_us` microseconds of the clock `now_us`.
+    pub fn take(&self, cpu: u32, wait_us: u64, now_us: &mut dyn FnMut() -> u64) -> Taken
+    {
+        use core::sync::atomic::Ordering;
+        let me = cpu.wrapping_add(1);
+        let start = now_us();
+        loop
+        {
+            match self
+                .holder
+                .compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed)
+            {
+                Ok(_) => return Taken::Held,
+                Err(holder) if holder == me => return Taken::Nested,
+                Err(_) =>
+                {}
+            }
+            if now_us().saturating_sub(start) > wait_us
+            {
+                return Taken::TimedOut;
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    /// Release the turn CPU `cpu` holds; a CPU that does not hold it
+    /// changes nothing.
+    pub fn release(&self, cpu: u32)
+    {
+        use core::sync::atomic::Ordering;
+        let _ = self.holder.compare_exchange(
+            cpu.wrapping_add(1),
+            0,
+            Ordering::Release,
+            Ordering::Relaxed,
+        );
+    }
+}
+
+/// The watchdog's print turn, which every watchdog report takes
+/// ([`PrintTurn`]).
 #[cfg(not(test))]
-#[cfg_attr(
-    all(target_arch = "x86_64", not(test)),
-    expect(
-        dead_code,
-        reason = "riscv64's SSE handler is the only caller until the x86-64 overflow NMI (#1088)"
-    )
-)]
-static PRINTING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static TURN: Turn = Turn::new();
 
 /// The longest a reporter waits for another to finish printing, in
 /// microseconds: longer than a whole dump takes at the serial line's rate, so
 /// two reporters' lines do not interleave, and bounded, so a reporter that
 /// never finishes delays the others only once.
 #[cfg(not(test))]
-#[cfg_attr(
-    all(target_arch = "x86_64", not(test)),
-    expect(
-        dead_code,
-        reason = "riscv64's SSE handler is the only caller until the x86-64 overflow NMI (#1088)"
-    )
-)]
 const PRINT_WAIT_US: u64 = 5_000_000;
 
-/// One reporter's turn to print: taken with a bounded wait, released on drop.
-/// `kprintln_nmi!` writes whatever another CPU's write is doing, so without
-/// it the CPUs of an all-CPU wedge, which overflow together, would interleave
-/// their lines.
+/// One watchdog report's turn to print ([`TURN`]): taken with a bounded
+/// wait, released on drop. Every report takes it: the heartbeat checks' and
+/// the other detectors' with the dump latch, for their whole report
+/// (`sched::watchdog_claim_report`), and each hardlockup detector for its
+/// lines ([`on_overflow`]). `kprintln_nmi!` writes whatever another CPU's
+/// write is doing, the console lock included, so without the turn the CPUs
+/// of an all-CPU wedge, which overflow together, would interleave their
+/// lines, and a detector's lines would land inside another report.
 #[cfg(not(test))]
-#[cfg_attr(
-    all(target_arch = "x86_64", not(test)),
-    expect(
-        dead_code,
-        reason = "riscv64's SSE handler is the only caller until the x86-64 overflow NMI (#1088)"
-    )
-)]
-struct PrintTurn
+pub(super) struct PrintTurn
 {
+    cpu: u32,
     held: bool,
 }
 
 #[cfg(not(test))]
 impl PrintTurn
 {
-    #[cfg_attr(
-        all(target_arch = "x86_64", not(test)),
-        expect(
-            dead_code,
-            reason = "riscv64's SSE handler is the only caller until the x86-64 overflow NMI (#1088)"
-        )
-    )]
-    fn take() -> Self
+    pub(super) fn take() -> Self
     {
-        use core::sync::atomic::Ordering;
-        let start = crate::arch::current::timer::elapsed_us().unwrap_or(0);
-        loop
-        {
-            if PRINTING
-                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-                .is_ok()
-            {
-                return Self { held: true };
-            }
-            let now = crate::arch::current::timer::elapsed_us().unwrap_or(0);
-            if now.saturating_sub(start) > PRINT_WAIT_US
-            {
-                return Self { held: false };
-            }
-            core::hint::spin_loop();
+        let cpu = crate::arch::current::cpu::current_cpu();
+        let taken = TURN.take(cpu, PRINT_WAIT_US, &mut || {
+            crate::arch::current::timer::elapsed_us().unwrap_or(0)
+        });
+        Self {
+            cpu,
+            held: taken == Taken::Held,
         }
     }
 }
@@ -254,30 +254,106 @@ impl Drop for PrintTurn
     {
         if self.held
         {
-            PRINTING.store(false, core::sync::atomic::Ordering::Release);
+            TURN.release(self.cpu);
         }
+    }
+}
+
+/// The steps of one CPU's hardlockup report, which [`report`] orders.
+pub trait Report
+{
+    /// Print the kernel-log records no reader has acknowledged.
+    fn flush(&mut self);
+    /// Print the interrupted context's frame.
+    fn frame(&mut self);
+    /// Print the detector's line.
+    fn line(&mut self);
+    /// Run the watchdog dump.
+    fn dump(&mut self);
+}
+
+/// Whether a detector claimed the watchdog's dump latch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Latch
+{
+    /// This detector claimed it: its report runs the dump.
+    Claimed,
+    /// An earlier detector claimed it and runs the dump.
+    Taken,
+}
+
+/// One CPU's hardlockup report, in its order: the kernel-log records no
+/// reader has acknowledged first, as before every failure report, since in
+/// an all-CPU wedge no reader runs again; then the CPU's frame and its
+/// detector line; then, for the detector that claimed the dump latch
+/// ([`Latch::Claimed`]), the dump.
+pub fn report(steps: &mut dyn Report, latch: Latch)
+{
+    steps.flush();
+    steps.frame();
+    steps.line();
+    if latch == Latch::Claimed
+    {
+        steps.dump();
+    }
+}
+
+/// The [`Report`] of [`on_overflow`]: every line through
+/// `console::nmi_write_fmt`, which takes no lock.
+#[cfg(not(test))]
+struct OverflowReport<'a>
+{
+    print_frame: &'a dyn Fn(),
+    cpu: u32,
+    heartbeat: u64,
+    now: u64,
+}
+
+#[cfg(not(test))]
+impl Report for OverflowReport<'_>
+{
+    fn flush(&mut self)
+    {
+        crate::klog::flush(crate::klog::FlushOut::Nmi);
+    }
+
+    fn frame(&mut self)
+    {
+        (self.print_frame)();
+    }
+
+    fn line(&mut self)
+    {
+        crate::kprintln_nmi!(
+            "watchdog: cpu{} hardlocked (last={} now={})",
+            self.cpu,
+            self.heartbeat,
+            self.now
+        );
+    }
+
+    fn dump(&mut self)
+    {
+        super::DUMP_FROM_NMI.store(true, core::sync::atomic::Ordering::Relaxed);
+        super::watchdog_dump("hardlockup: heartbeat stalled with interrupts masked");
     }
 }
 
 /// The detector's check on this CPU's own overflow, from the architecture's
 /// overflow handler: `kernel_mode` and `interrupts_masked` are the
 /// interrupted context's, and `print_frame` prints that context's frame
-/// through `kprintln_nmi!`. On a hardlocked CPU ([`fires`]) it prints the
-/// frame and the detector's line once per CPU; the first detector of the boot
-/// to claim the dump latch also runs the dump, printing through
-/// `kprintln_nmi!`. Defers, as the heartbeat checks do, to an in-flight TLB
-/// shootdown, whose own ladder reports a stuck acknowledgement.
+/// through `kprintln_nmi!`. On a hardlocked CPU ([`fires`]) it reports
+/// once per CPU, under its print turn ([`PrintTurn`]): the kernel-log
+/// records no reader has acknowledged (`klog::flush` through
+/// `console::nmi_write_fmt`), the frame and the detector's line, and, for
+/// the first detector of the boot to claim the dump latch, the dump, printing
+/// through `kprintln_nmi!` ([`report`]). Defers, as the heartbeat checks
+/// do, to an in-flight TLB shootdown, whose own ladder reports a stuck
+/// acknowledgement.
 #[cfg(not(test))]
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "kernel_mode and interrupts_masked are data: two bits of the interrupted frame"
-)]
-#[cfg_attr(
-    all(target_arch = "x86_64", not(test)),
-    expect(
-        dead_code,
-        reason = "riscv64's SSE handler is the only caller until the x86-64 overflow NMI (#1088)"
-    )
 )]
 pub(crate) fn on_overflow(kernel_mode: bool, interrupts_masked: bool, print_frame: &dyn Fn())
 {
@@ -301,21 +377,22 @@ pub(crate) fn on_overflow(kernel_mode: bool, interrupts_masked: bool, print_fram
     {
         return;
     }
-    let cpu = crate::arch::current::cpu::current_cpu();
-    let dump = super::watchdog_claim_dump();
-    let _turn = PrintTurn::take();
-    print_frame();
-    crate::kprintln_nmi!(
-        "watchdog: cpu{} hardlocked (last={} now={})",
-        cpu,
-        heartbeat,
-        now
-    );
-    if dump
+    let latch = if super::watchdog_claim_dump()
     {
-        super::DUMP_FROM_NMI.store(true, Ordering::Relaxed);
-        super::watchdog_dump("hardlockup: heartbeat stalled with interrupts masked");
+        Latch::Claimed
     }
+    else
+    {
+        Latch::Taken
+    };
+    let _turn = PrintTurn::take();
+    let mut steps = OverflowReport {
+        print_frame,
+        cpu: crate::arch::current::cpu::current_cpu(),
+        heartbeat,
+        now,
+    };
+    report(&mut steps, latch);
 }
 
 /// Why a CPU did not arm the detector: the step that failed, a word the
@@ -419,6 +496,69 @@ mod tests
         assert!(!fires(true, true, 1_000, 1_000 + stall, stall));
         assert!(fires(true, true, 1_000, 1_000 + stall + 1, stall));
         assert_eq!(stall_ticks(u64::MAX), u64::MAX);
+    }
+
+    // Defect caught: a report that prints the CPU's frame before the
+    // kernel-log records no reader has acknowledged, or without them, so an
+    // all-CPU wedge, in which no reader runs again, never shows them; or one
+    // that runs the dump for a detector that did not claim it.
+    #[test]
+    fn a_report_flushes_the_log_before_its_frame()
+    {
+        extern crate std;
+        use std::vec::Vec;
+        struct Steps(Vec<&'static str>);
+        impl Report for Steps
+        {
+            fn flush(&mut self)
+            {
+                self.0.push("flush");
+            }
+            fn frame(&mut self)
+            {
+                self.0.push("frame");
+            }
+            fn line(&mut self)
+            {
+                self.0.push("line");
+            }
+            fn dump(&mut self)
+            {
+                self.0.push("dump");
+            }
+        }
+        let mut claimed = Steps(Vec::new());
+        report(&mut claimed, Latch::Claimed);
+        assert_eq!(claimed.0, ["flush", "frame", "line", "dump"]);
+        let mut other = Steps(Vec::new());
+        report(&mut other, Latch::Taken);
+        assert_eq!(other.0, ["flush", "frame", "line"]);
+    }
+
+    // Defect caught: a print turn two CPUs hold at once, so a detector's
+    // lines land inside another report; a CPU that waits on the turn it
+    // holds (an overflow nested in its own report, stalled for the whole
+    // wait); a wait without bound; or a release by a CPU that does not hold
+    // the turn.
+    #[test]
+    fn the_print_turn_is_one_cpus_and_its_wait_is_bounded()
+    {
+        let turn = Turn::new();
+        let mut clock = 0u64;
+        let mut tick = move || {
+            clock = clock.wrapping_add(10);
+            clock
+        };
+        assert_eq!(turn.take(1, 100, &mut tick), Taken::Held);
+        assert_eq!(turn.take(1, 100, &mut tick), Taken::Nested);
+        assert_eq!(turn.take(2, 100, &mut tick), Taken::TimedOut);
+        turn.release(2);
+        assert_eq!(turn.take(2, 100, &mut tick), Taken::TimedOut);
+        turn.release(1);
+        assert_eq!(turn.take(2, 100, &mut tick), Taken::Held);
+        assert_eq!(turn.take(0, 0, &mut tick), Taken::TimedOut);
+        turn.release(2);
+        assert_eq!(turn.take(0, 0, &mut tick), Taken::Held);
     }
 
     // Defect caught: a period that overflows the counter's range, is zero

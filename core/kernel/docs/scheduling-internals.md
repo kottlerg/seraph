@@ -1880,21 +1880,37 @@ xAPIC send, inside the window in which it disables interrupts and writes `ICR_HI
 that window would redirect the interrupted send. `send_init_ipi` and `send_sipi` also call it after
 their sends, so each step of the INIT-SIPI sequence is accepted before the next.
 
-### `ipi_nmi_backtrace_stub` / `ipi_nmi_backtrace_handler`
+### `nmi_stub` / `nmi_handler`
 
 The x86-64 IDT registers a dedicated stub at vector 2 (IST=2 per the NMI ABI) that builds the
 canonical `TrapFrame`, switches to the kernel GS base when the user base is active (decided from the
 sign bit of `IA32_GS_BASE`, not the saved CS, since an NMI can arrive between a ring-3 entry and its
 `swapgs`), and calls a returning handler; on return it disables interrupts, swaps back if it
-swapped, then writes back and `iretq`s. Every sender requests through `request_nmi_backtrace(cpu)`
-(the IPI ladder's Phase C, and the softlockup watchdog's `dump_remote_frame`), which increments the
-per-CPU request count returned by `nmi_backtrace_request(cpu)` before it sends, and the handler
-takes one request per NMI (a decrement that refuses at 0):
-- **A request taken** (watchdog-requested): dump the saved frame to serial, add one to the global
-  count of printed backtraces (`NMI_BACKTRACES_PRINTED`), and return; the stub's `iretq` resumes
-  the interrupted code.
-- **None pending** (real hardware NMI): tail-call `common_exception_handler` which never returns —
-  the stub's `iretq` tail is dead code in that case.
+swapped, then writes back and `iretq`s. Two sources raise an NMI: a watchdog backtrace request,
+and the overflow of the hardlockup detector's counter, whose local APIC performance-counter entry
+delivers as an NMI (§ Softlockup Watchdog, detector 4). NMIs coalesce (one is latched while the
+handler runs; further ones are lost, Intel SDM Vol. 3A § 6.7.1), so each NMI checks every source
+(`pmu::nmi_sources`, whose decision is the host-tested `pmu::nmi_plan`):
+- **A backtrace request** is taken from the per-CPU request count returned by
+  `nmi_backtrace_request(cpu)`, one per NMI (a decrement that refuses at 0). Every sender
+  requests through `request_nmi_backtrace(cpu)` (the IPI ladder's Phase C, and the softlockup
+  watchdog's `dump_remote_frame`), which increments the count before it sends. The handler dumps
+  the saved frame to serial and adds one to the global count of printed backtraces
+  (`NMI_BACKTRACES_PRINTED`).
+- **The counter's overflow**, on a CPU whose detector is armed, is read from the counter itself:
+  its bit of `IA32_PERF_GLOBAL_STATUS` on an Intel PMU of version 2 or later, else the clear top
+  bit of its count, exact since the period stays below that bit. The handler runs
+  `hardlockup::on_overflow` on the interrupted context (kernel mode a CPL 0 `CS`, interrupts
+  masked a clear `RFLAGS.IF`), then re-arms the counter (`pmu::rearm_hardlockup`): it restarts
+  the count, clears the status bit, and unmasks the entry, which each delivery masks.
+- **Both found**: both are handled, and the CPU's record keeps a swallow mark, since the second NMI
+  latched behind this one finds nothing. The next NMI that carries no source is dropped when it
+  arrives back to back (it interrupted the same `rip` as the last NMI) with the mark set; the
+  mark lasts only through back-to-back NMIs.
+- **No source** and no swallow (a hardware NMI): tail-call `common_exception_handler`, which never
+  returns; the stub's `iretq` tail is dead code in that case.
+
+The stub's `iretq` resumes the interrupted code after the first three.
 
 Several initiators can ping one target in the same window (each names the lowest-numbered CPU in its
 requested target mask), so a count, not a flag, keeps a later ping from reading as a hardware NMI
@@ -1904,9 +1920,9 @@ The count errs toward the ping: a hardware NMI that arrives while a request is p
 is dumped and resumed, and the ping NMI that follows then finds none and halts the CPU, so the
 hardware NMI still ends in `fatal`, one NMI late and on the ping's frame, unless a concurrent ping
 is dropped meanwhile, in which case the latched ping takes the remaining request and the hardware
-NMI is dumped and resumed; a ping NMI the CPU drops (one NMI is latched while the handler runs;
-further ones are lost, Intel SDM Vol. 3A § 6.7.1) leaves a request that the next NMI, of either
-kind, takes.
+NMI is dumped and resumed; a ping NMI the CPU drops leaves a request that the next NMI, of either
+kind, takes. A hardware NMI that coalesces with an overflow, or arrives as the swallowed second NMI,
+is lost the same way.
 
 The frame lines go out through `kprintln_nmi!`, which takes the console lock by swap rather than
 waiting for it, so they can interleave with another CPU's output. `dump_remote_frame` keeps the
@@ -1917,8 +1933,6 @@ in that window also ends the wait; each frame's first line names its CPU. The IP
 does not wait: its ack wait goes on spinning, and its report is the Phase-D panic.
 
 NMI is not APIC-EOI'd; the handler does not call `acknowledge()`.
-
----
 
 ## Atomic Ordering Invariants
 
@@ -2306,7 +2320,7 @@ checks defer to an in-flight TLB shootdown, as below.
 
 The observer's report would show only its own state, so before it prints, once it holds the latch,
 it has the silent CPU print its own frame (`arch::current::interrupts::dump_remote_frame`). On
-x86-64 that is an NMI backtrace request (§ `ipi_nmi_backtrace_stub` / `ipi_nmi_backtrace_handler`),
+x86-64 that is an NMI backtrace request (§ `nmi_stub` / `nmi_handler`),
 which a CPU wedged with interrupts masked still takes: its `rip` names where it is wedged. The
 observer waits up to 1 s for the frame, so the frame's lines come before its own, which end with
 `own_frame=true` when the frame was printed in time and `own_frame=false` otherwise. On RISC-V
@@ -2339,13 +2353,16 @@ tick. A dump immediately after a debugger detach is that artifact, not a wedge.
 **4. Hardlockup detector (every CPU, its own counter's overflow).** Detects a CPU wedged in kernel
 mode with interrupts masked when no other CPU is left to observe it: the all-CPU wedge, in which no
 heartbeat check runs anywhere. It needs no observer, so it also names each CPU of the wedge. Each
-CPU's kernel counter ([perfmon.md](perfmon.md) § The kernel counter) counts kernel-mode cycles and
-overflows after `hardlockup::PERIOD_SECONDS`, 2 s, of them, and its overflow interrupts the CPU
-whatever its interrupt-enable state: on riscv64 the SBI Supervisor Software Events (SSE) local PMU
-overflow event, which the firmware delivers to `arch::riscv64::sse`'s entry on a stack of the hart's
-own, a kernel stack above a guard page with its record in the per-CPU `SSE_HARTS` slab, whatever
-`sstatus.SIE` holds; on x86-64 nothing yet, and the
-CPU reports `unsupported`. The handler re-arms the counter on every overflow and calls
+CPU's kernel counter ([perfmon.md](perfmon.md) § The kernel counter) counts cycles (on riscv64
+kernel-mode cycles, on x86-64 the unhalted cycles of every mode) and overflows after
+`hardlockup::PERIOD_SECONDS`, 2 s, of them, or sooner where the counter cannot hold that period,
+and its overflow interrupts the CPU whatever its interrupt-enable state: on riscv64 the SBI
+Supervisor Software Events (SSE) local PMU overflow event, which the firmware delivers to
+`arch::riscv64::sse`'s entry on a stack of the hart's own, a kernel stack above a guard page with
+its record in the per-CPU `SSE_HARTS` slab, whatever `sstatus.SIE` holds; on x86-64 an NMI, which
+the local APIC's performance-counter entry delivers and `RFLAGS.IF` does not mask, taken on the
+NMI stack (§ `nmi_stub` / `nmi_handler`), with the counter's record in the per-CPU
+`HARDLOCKUP` slab (`HardlockupWatch`). The handler re-arms the counter on every overflow and calls
 `hardlockup::on_overflow`, which fires (`hardlockup::fires`, host-tested) when the interrupted
 context ran in kernel mode with interrupts masked and the CPU's own `tick_heartbeat` is older than
 twice `heartbeat_stall_ticks`, the heartbeat checks' grace (`hardlockup::stall_ticks`). A CPU with
@@ -2364,22 +2381,33 @@ an AP wedged together with the BSP, whose `ap_silence_check` is the only check t
 heartbeat.
 
 A CPU that fires prints its own frame (the interrupted pc and registers) and
-`watchdog: cpuN hardlocked (last=… now=…)`, once per CPU (`CpuDiag::hardlockup_reported`); the
-first detector of the boot to claim the latch then runs the dump. The handler can interrupt any
-kernel code with interrupts masked, a lock holder included, the console's and the kernel log's
-among them, so it takes no lock it waits for: every line goes through `kprintln_nmi!`, which
-writes past a held console lock, the dump switches its own lines to it (`DUMP_FROM_NMI`), and the
-CPUs of an all-CPU wedge, which overflow together, take turns to print (`hardlockup::PrintTurn`,
-a wait of at most 5 s each) so their lines do not interleave. It defers to an in-flight TLB
-shootdown, as the other detectors do.
+`watchdog: cpuN hardlocked (last=… now=…)`, once per CPU (`CpuDiag::hardlockup_reported`); the first
+detector of the boot to claim the latch then runs the dump. The handler can interrupt any kernel
+code with interrupts masked, a lock holder included, the console's and the kernel log's among them,
+so it takes no lock it waits for: every line goes through `kprintln_nmi!`, which writes past a held
+console lock, and the dump switches its own lines to it (`DUMP_FROM_NMI`). Every watchdog report
+takes one print turn (`hardlockup::PrintTurn`, a wait of at most 5 s each), so no two reports' lines
+interleave, although a detector's lines write past the console lock and the CPUs of an all-CPU wedge
+overflow together: the all-idle, owed-wake and heartbeat checks take it with the latch
+(`watchdog_claim_report`) and hold it through their whole report, and each detector takes it for its
+own lines. The turn records its holder, so a detector that interrupts its own CPU's report prints at
+once instead of waiting on itself. An observer that holds the turn while it waits for a wedged
+x86-64 CPU's frame waits on no turn: the CPU prints that frame from the NMI before its own overflow
+check. Under its turn, before its frame, a CPU that fires flushes the kernel log's unprinted records
+through the same writer ([kernel-log.md](kernel-log.md) § Flush), so the console shows what the
+kernel logged before the wedge (`hardlockup::report`, whose order is host-tested). It defers to an
+in-flight TLB shootdown, as the other detectors do.
 
-Each CPU arms at its bring-up (`perfmon::init_this_cpu`, `arch::current::pmu::arm_hardlockup`)
-and the boot log names the outcome: `hardlockup: armed period=N cycles` from the boot CPU, or
-`hardlockup: not armed reason=R` (an AP prints `hardlockup: cpuK not armed reason=R`, and only when
-it fails). The reasons of the platform are `no-sscofpmf` (no counter overflow interrupt),
-`no-sbi-pmu`, `no-sse`, `no-counter` and `unsupported`; any other names the step the firmware
-refused. The riscv64 period is measured once, on the first hart that arms, from `cycle` against
-`time` over 1 ms. Detection is opportunistic: SBI SSE and Sscofpmf are optional
+Each CPU arms at its bring-up, once its timer runs (`perfmon::arm_this_cpu`,
+`arch::current::pmu::arm_hardlockup`), and the boot log names the outcome:
+`hardlockup: armed period=N cycles` from the boot CPU, or `hardlockup: not armed reason=R` (an AP
+prints `hardlockup: cpuK not armed reason=R`, and only when it fails). The reasons of the platform
+are `no-sscofpmf` (no counter overflow interrupt), `no-sbi-pmu`, `no-sse` and `no-counter` (no
+kernel's counter the detector can program: on x86-64 QEMU's TCG, and a KVM guest without a virtual
+PMU); any other names the step the firmware refused, or on x86-64 `no-cycle-rate` (no TSC rate) or
+`no-storage` (no `HARDLOCKUP` record). The riscv64 period is measured once, on the first hart that
+arms, from `cycle` against `time` over 1 ms; the x86-64 period is taken at the TSC rate. Detection
+is opportunistic: SBI SSE and Sscofpmf are optional, and so is an x86-64 PMU
 ([platform-requirements.md](../../../docs/platform-requirements.md)), and a CPU that cannot arm
 leaves the all-CPU wedge to the next row of **Does NOT catch** below.
 
@@ -2490,19 +2518,19 @@ wedged interrupts-off while at least one other CPU still ticks (heartbeat
 cross-checks); every CPU wedged interrupts-off at once, on CPUs whose hardlockup detector is armed
 (each CPU's own counter overflow).
 
-**Does NOT catch:** every CPU wedged interrupts-off simultaneously on CPUs
-whose hardlockup detector is not armed: every x86-64 CPU, whose overflow NMI
-is not yet built (#1088), and a riscv64 hart without Sscofpmf or SBI SSE (no
-heartbeat check runs anywhere — the all-idle detector is also dead because its
-counter stops). A CPU wedged in a halt with interrupts masked, on hardware
-whose cycle counter stops while the CPU halts, counts no cycles, so its
-detector never overflows; only the heartbeat checks of a CPU that still ticks
-report it. A `Blocked` thread whose waker
-genuinely never claimed it (no deadline, no `wake_in_flight`, no
-`wake_pending`) is indistinguishable from a legitimate indefinite wait by
-TCB scalars alone and is also not flagged; when every thread is so blocked, the
-system is idle to the all-idle detector, whose remaining windows are listed
-under it above.
+**Does NOT catch:** every CPU wedged interrupts-off simultaneously on CPUs whose
+hardlockup detector is not armed: an x86-64 CPU without a PMU the detector can
+program (under QEMU's TCG every CPU), and a riscv64 hart without Sscofpmf or SBI
+SSE (no heartbeat check runs anywhere — the all-idle detector is also dead
+because its counter stops). A CPU wedged in a halt with interrupts masked, on
+hardware whose cycle counter stops while the CPU halts (every x86-64 CPU, whose
+kernel's counter counts unhalted cycles), counts no cycles, so its detector
+never overflows; only the heartbeat checks of a CPU that still ticks report it,
+and a halt of every CPU at once is not caught. A `Blocked` thread whose waker
+genuinely never claimed it (no deadline, no `wake_in_flight`, no `wake_pending`)
+is indistinguishable from a legitimate indefinite wait by TCB scalars alone and
+is also not flagged; when every thread is so blocked, the system is idle to the
+all-idle detector, whose remaining windows are listed under it above.
 
 **Defers to an in-flight TLB shootdown:** a synchronous shootdown holds every
 participating CPU (initiator preempt-disabled in `wait_for_ack`; peers spinning

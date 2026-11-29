@@ -225,7 +225,10 @@ reads the cursor and refuses a range below it; the pins drop when the call retur
 installed leaf has raised its own count. With the fences on both sides, of a racing retype and map
 at least one observes the other, so a page is never both carved and mapped. `SYS_MEMORY_ZERO` and
 `SYS_MEMORY_WRITE` make the same pin, fence and cursor read for each 16-page batch before they
-store, so a page is never both carved and stored to. Retypes served from a
+store, so a page is never both carved and stored to. `SYS_MEMORY_WRITE` also pins each source page's
+frame, under the caller's `pt_lock` while the leaf that names it is present, and reads the frame
+after the lock is released: the frame's count has stayed nonzero from the leaf to the pin, so no
+retype carves the frame while the copy reads it. Retypes served from a
 free list need no check: their bytes lie below the cursor, which no mapping can reach once the
 cursor has passed them, and the cursor passed them only after the check.
 

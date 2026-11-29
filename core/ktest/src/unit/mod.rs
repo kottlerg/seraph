@@ -544,6 +544,10 @@ pub fn run_all(ctx: &TestContext)
         "memory_write::a_source_overlapping_the_destination_copies_in_ascending_order",
         memory_write::a_source_overlapping_the_destination_copies_in_ascending_order(ctx)
     );
+    run_test!(
+        "memory_write::refuses_a_device_source",
+        memory_write::refuses_a_device_source(ctx)
+    );
 
     // ── Notification syscalls ───────────────────────────────────────────────────────
     run_test!("notification::send", notification::send(ctx));

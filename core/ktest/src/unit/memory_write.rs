@@ -14,8 +14,9 @@
 //! refusals of the destination (a cap without Map or without Write, a zero
 //! count, a range past the cap's end or overflowing, a range below the retype
 //! cursor, a deleted handle) and of the source (not page-aligned, below the
-//! user floor, crossing the user top, in the kernel half), each of which
-//! writes nothing, and a source that is the destination itself, at the same
+//! user floor, crossing the user top, in the kernel half, a page of device
+//! memory), each of which writes nothing, and a source that is the
+//! destination itself, at the same
 //! page and shifted by a page each way. The fault delivered to a bound
 //! handler and the call's re-execution are
 //! `integration::fault_syscall_buffer`'s; the batches' interrupt windows are
@@ -25,9 +26,10 @@
 //! back afterwards, mapped at [`DST_VA`] to read its bytes, from a second
 //! piece mapped at [`SRC_VA`].
 
+use init_protocol::{CapType, InitInfo};
 use syscall::{
     cap_create_cspace, cap_delete, cap_derive, cap_info, mem_map, mem_unmap, memory_merge,
-    memory_split, memory_write, memory_write_all, system_info,
+    memory_split, memory_write, memory_write_all, mmio_map, system_info,
 };
 use syscall_abi::{
     CAP_INFO_MEMORY_SIZE, MAP_WRITABLE, PAGE_SIZE, RIGHTS_MEM_MAP, RIGHTS_MEM_MAP_RW,
@@ -41,6 +43,9 @@ use crate::{TestContext, TestResult};
 const DST_VA: u64 = 0x1_7100_0000;
 /// The scratch VA the source piece is mapped at (crate docs § Scratch VAs).
 const SRC_VA: u64 = 0x1_7200_0000;
+/// The scratch VA of the device-source case: a page of normal memory, with
+/// the probe device's page mapped after it (crate docs § Scratch VAs).
+const DEVICE_SRC_VA: u64 = 0x1_7300_0000;
 /// Pages of each piece.
 const PIECE_PAGES: u64 = 48;
 /// The word every byte of a destination piece holds before a write.
@@ -455,6 +460,59 @@ pub fn a_source_overlapping_the_destination_copies_in_ascending_order(
     if !dst.pages_read(0, 41, |_| dst_word(0)) || !dst.pages_read(41, PIECE_PAGES, dst_word)
     {
         return Err("memory_write: a write from one page below did not carry page 0 up");
+    }
+    Ok(())
+}
+
+/// A source page of device memory (the probe device's page, mapped through
+/// its Mmio cap) is refused with `InvalidAddress` when it is the call's first
+/// page, and ends a call that wrote the normal page before it with a count of
+/// that one page; nothing else is written. The kernel reads no device memory
+/// for the call (core/kernel/docs/syscalls.md § `SYS_MEMORY_WRITE`).
+pub fn refuses_a_device_source(ctx: &TestContext) -> TestResult
+{
+    // SAFETY: the kernel maps the read-only InitInfo page at init_info_va for
+    // ktest's lifetime.
+    let info = unsafe { &*(ctx.init_info_va as *const InitInfo) };
+    let Some(boot_cap) = crate::init_info::descriptors(info)
+        .iter()
+        .find(|d| d.cap_type == CapType::Mmio && d.aux0 == crate::arch::MMIO_PROBE_PHYS)
+        .map(|d| d.slot)
+    else
+    {
+        crate::log("ktest: unit::memory_write::refuses_a_device_source SKIP (no probe Mmio cap)");
+        return Ok(());
+    };
+    let dst = Piece::new(ctx, DST_VA, PIECE_PAGES, |_| PATTERN)?;
+    let src = Piece::new(ctx, DEVICE_SRC_VA, 1, src_word)?;
+    // Deleting the derived cap unmaps the device page.
+    let granted = cap_derive(boot_cap, syscall::RIGHTS_ALL)
+        .map_err(|_| "memory_write: derive the probe Mmio cap failed")?;
+    let device_va = src.page_va(1);
+    // SAFETY: device_va is a scratch VA (crate docs § Scratch VAs), so the
+    // page holds no Rust object or IPC page of ktest; nothing in ktest reads
+    // the mapping.
+    if unsafe { mmio_map(ctx.aspace_cap, granted, device_va, 0) }.is_err()
+    {
+        cap_delete(granted).ok();
+        return Err("memory_write: mmio_map of the probe page failed");
+    }
+    // SAFETY: as in writes_the_range_and_nothing_else.
+    let first = unsafe { memory_write(dst.cap, 0, 1, device_va) };
+    // SAFETY: as above.
+    let after = unsafe { memory_write(dst.cap, 0, 2, src.page_va(0)) };
+    cap_delete(granted).map_err(|_| "memory_write: delete the probe Mmio cap failed")?;
+    if first != Err(SyscallError::InvalidAddress as i64)
+    {
+        return Err("memory_write: a device source page was not refused with InvalidAddress");
+    }
+    if after != Ok(1)
+    {
+        return Err("memory_write: a device page after a normal one did not end the call at it");
+    }
+    if !dst.pages_read(0, 1, src_word) || !dst.pages_read(1, PIECE_PAGES, |_| PATTERN)
+    {
+        return Err("memory_write: a device source wrote other than the normal page before it");
     }
     Ok(())
 }

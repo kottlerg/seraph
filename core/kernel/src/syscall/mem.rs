@@ -1601,17 +1601,25 @@ pub fn sys_memory_zero(tf: UserFrame) -> Result<u64, SyscallError>
 /// Arguments, return, and errors: `core/kernel/docs/syscalls.md`
 /// § `SYS_MEMORY_WRITE` (83). The source range is checked whole first, so a
 /// source outside the user range, or not page-aligned, stores nothing. The
-/// batches and the early return are [`store_pages`]'s; each batch reads its
-/// pages through the restartable user copy, in ascending order, straight into
-/// the direct map. A source fault in a batch ends the call with the whole
-/// pages stored before the faulting one when the call stored at least one;
-/// when it stored none, the fault is the restartable copy's
-/// ([`crate::uaccess::RestartableError::Faulted`]), and the re-executed call stores the page
-/// again from its start (docs/fault-handling.md § Kernel Copies).
+/// batches and the early return are [`store_pages`]'s. Each batch translates
+/// its source pages through the caller's page tables and pins their frames
+/// under the caller's `pt_lock` ([`AddressSpace::pin_source_frames`]), then
+/// releases the lock and copies the pinned frames, in ascending order, from
+/// the direct map into the destination's, so no user access runs in the batch
+/// and no device memory is read. A source page that stops the walk ends the
+/// call with the whole pages stored before it when the call stored at least
+/// one. When it stored none, a page no leaf maps readable is the restartable
+/// copy's fault at that page ([`crate::uaccess::RestartableError::Faulted`]),
+/// and the re-executed call reads the page again (docs/fault-handling.md
+/// § Kernel Copies); device memory, a frame at or above the top of RAM, and a
+/// saturated frame count fail the call.
+///
+/// [`AddressSpace::pin_source_frames`]: crate::mm::address_space::AddressSpace::pin_source_frames
 #[cfg(not(test))]
 pub fn sys_memory_write(tf: UserFrame) -> Result<u64, crate::uaccess::RestartableError>
 {
     use crate::mm::PAGE_SIZE;
+    use crate::syscall::current_tcb;
 
     let memory_idx = tf.arg(0);
     let offset_pages = tf.arg(1) as usize;
@@ -1623,52 +1631,144 @@ pub fn sys_memory_write(tf: UserFrame) -> Result<u64, crate::uaccess::Restartabl
         return Err(SyscallError::InvalidArgument.into());
     }
     // The source lies wholly in the user range, page-aligned, above
-    // `USER_VA_FLOOR`; the copies read the range clamped as data
+    // `USER_VA_FLOOR`; the walks read the range clamped as data
     // (`mm::user_page_range`), which a path past a mispredicted check sees
     // empty, at user address 0.
     let (src_base, _) = crate::mm::user_page_range(tf.arg(3), page_count)?;
+    // SAFETY: current_tcb() returns the current thread; syscall context
+    // ensures it is set.
+    let tcb = unsafe { current_tcb() };
+    if tcb.is_null()
+    {
+        return Err(SyscallError::InvalidAddress.into());
+    }
+    // SAFETY: tcb validated non-null; address_space is set at creation and
+    // read-only after it.
+    let aspace = unsafe { (*tcb).address_space };
+    if aspace.is_null()
+    {
+        return Err(SyscallError::InvalidAddress.into());
+    }
 
     store_pages(memory_idx, offset_pages, page_count, |done, dst, len| {
         // Page `done` of the source: inside the checked range, so neither the
         // product nor the sum wraps.
         let src = src_base.wrapping_add((done as u64).wrapping_mul(PAGE_SIZE as u64));
-        // SAFETY: dst is valid for len bytes of writes and holds no kernel
-        // object while the batch stores (store_batch's contract); src is a
-        // page-aligned span of len bytes in the caller's user half (checked
-        // above), whose faults the copy recovers.
-        unsafe { crate::uaccess::copy_from_user_restartable(dst, src, len) }.map_err(|error| {
-            BatchFailure {
-                stored: pages_before_fault(error, src),
-                error,
-            }
+        let pages = len / PAGE_SIZE;
+        let mut pins = SourcePins::new();
+        // SAFETY: aspace is the caller's own address space, which stays
+        // allocated while its thread runs in it; [src, src + len) lies in its
+        // user half (checked above); this batch holds the destination's read
+        // lock and pins, no pt_lock, and no lock a shootdown IPI's handler
+        // takes; the pin closure takes no lock.
+        let walked = unsafe { (*aspace).pin_source_frames(src, pages, |phys| pins.push(phys)) };
+        for (index, &phys) in pins.frames().iter().enumerate()
+        {
+            // Page `index` of the batch: below `pages`, so the offset stays in
+            // the destination span.
+            let to = dst.wrapping_add(index.wrapping_mul(PAGE_SIZE));
+            let from = crate::mm::paging::phys_to_virt(phys) as *const u8;
+            // SAFETY: `from` is the direct-map alias of a write-back frame
+            // below the top of RAM (memory_write_source_check), which the
+            // direct map covers and the pin keeps from being carved or
+            // freed until it drops (pin_source_frames); `to` is
+            // PAGE_SIZE writable bytes of the destination span (store_batch's
+            // contract). The two are the same frame or share no byte, both
+            // being whole frames, and `ptr::copy` admits the first.
+            unsafe { core::ptr::copy(from, to, PAGE_SIZE) };
+        }
+        drop(pins);
+        walked.map_err(|(stored, stop)| BatchFailure {
+            stored,
+            error: source_stop_error(stop, src, stored),
         })
     })
 }
 
-/// The whole pages a batch's source copy from `src` moved before it failed
-/// with `error`: for a fault, the pages from `src` below the faulting address
-/// ([`pages_below`]); none for any other error.
+/// What a batch of `SYS_MEMORY_WRITE` whose source walk from `src` stopped
+/// at page `stored` for `stop` returns when the call stored no page: the
+/// restartable copy's fault at that page, a read, for a page no leaf maps
+/// readable; `InvalidAddress` for device memory or a frame past the top of
+/// RAM; `OutOfMemory` for a saturated frame count.
 #[cfg(not(test))]
-fn pages_before_fault(error: crate::uaccess::RestartableError, src: u64) -> usize
+fn source_stop_error(
+    stop: crate::mm::address_space::SourceStop,
+    src: u64,
+    stored: usize,
+) -> crate::uaccess::RestartableError
 {
-    match error
+    use crate::mm::address_space::SourceStop;
+    match stop
     {
-        crate::uaccess::RestartableError::Faulted(fault) => pages_below(src, fault.va),
-        crate::uaccess::RestartableError::Failed(_) => 0,
+        SourceStop::Fault =>
+        {
+            crate::uaccess::RestartableError::Faulted(crate::uaccess::UserCopyFault {
+                // Page `stored` of the batch, inside the checked source range.
+                va: src.wrapping_add((stored as u64).wrapping_mul(crate::mm::PAGE_SIZE as u64)),
+                write: false,
+            })
+        }
+        SourceStop::NotRam => SyscallError::InvalidAddress.into(),
+        SourceStop::Saturated => SyscallError::OutOfMemory.into(),
     }
 }
 
-/// The whole pages from `src`, page-aligned, that lie below `fault_va`, the
-/// first byte a source copy from `src` did not move: the pages it moved
-/// whole. The restartable copy names that byte at or past `src`, in the page
-/// the copy faulted on (on riscv64 the start of its faulting word, which an
-/// aligned copy never lays across a page), so a page the copy moved only part
-/// of is not counted.
-fn pages_below(src: u64, fault_va: u64) -> usize
+/// The source frames one batch of `SYS_MEMORY_WRITE` pinned, in the order of
+/// their pages; each frame's count is lowered when the guard drops.
+#[cfg(not(test))]
+struct SourcePins
 {
-    // A count past `usize` cannot arise from a batch; the caller bounds the
-    // result by the batch in any case.
-    usize::try_from(fault_va.saturating_sub(src) / syscall::PAGE_SIZE).unwrap_or(usize::MAX)
+    /// The pinned frames, the first `pages` of them.
+    frames: [u64; STORE_BATCH_PAGES],
+    /// Frames pinned.
+    pages: usize,
+}
+
+#[cfg(not(test))]
+impl SourcePins
+{
+    /// No frame pinned.
+    fn new() -> Self
+    {
+        Self {
+            frames: [0; STORE_BATCH_PAGES],
+            pages: 0,
+        }
+    }
+
+    /// Raise the count of `phys` and keep it, as the next page's frame.
+    ///
+    /// # Errors
+    /// `Err(())` when the frame's count is saturated, or the batch's frames
+    /// are all held already, which a batch of at most [`STORE_BATCH_PAGES`]
+    /// pages never reaches; nothing is pinned then.
+    fn push(&mut self, phys: u64) -> Result<(), ()>
+    {
+        let slot = self.frames.get_mut(self.pages).ok_or(())?;
+        crate::mm::frame_map::raise(phys)?;
+        *slot = phys;
+        // Bounded by the array's length: cannot saturate.
+        self.pages = self.pages.saturating_add(1);
+        Ok(())
+    }
+
+    /// The pinned frames, in page order.
+    fn frames(&self) -> &[u64]
+    {
+        self.frames.get(..self.pages).unwrap_or(&[])
+    }
+}
+
+#[cfg(not(test))]
+impl Drop for SourcePins
+{
+    fn drop(&mut self)
+    {
+        for &phys in self.frames()
+        {
+            crate::mm::frame_map::lower(phys);
+        }
+    }
 }
 
 /// Store `pages` pages of `memory` from page `first`, one batch of a
@@ -1685,7 +1785,9 @@ fn pages_below(src: u64, fault_va: u64) -> usize
 /// reference. User code may access these frames through a mapping at the same
 /// time, as through any writable mapping of them: that is the holder's own
 /// memory, which no kernel invariant reads. `store` runs with the read lock
-/// and the pins held and interrupts masked; it MUST NOT block or take a lock.
+/// and the pins held and interrupts masked; it MUST NOT block, and takes no
+/// lock but the caller's own `pt_lock`, inside the read lock, as `sys_mem_map`
+/// nests them.
 ///
 /// # Errors
 /// From the checks, with nothing stored: `InvalidArgument` (the batch lies
@@ -1801,8 +1903,7 @@ pub fn sys_memory_write(_tf: &mut TrapFrame) -> Result<u64, SyscallError>
 mod tests
 {
     use super::{
-        BatchFailure, STORE_BATCH_PAGES, STORE_STOP_WORK, pages_below, requested_rights, store_run,
-        store_stops,
+        BatchFailure, STORE_BATCH_PAGES, STORE_STOP_WORK, requested_rights, store_run, store_stops,
     };
     use crate::cap::slot::{MemRights, Rights};
     use crate::percpu::return_work;
@@ -1916,20 +2017,6 @@ mod tests
             || false,
         );
         assert_eq!(got, Ok(20));
-    }
-
-    /// A source fault counts the pages the copy moved whole: none for a fault
-    /// in the first page, wherever in it, and one per page below the faulting
-    /// one.
-    #[test]
-    fn a_fault_counts_only_the_pages_moved_whole()
-    {
-        let src = 0x4000_0000;
-        let page = syscall::PAGE_SIZE;
-        assert_eq!(pages_below(src, src), 0);
-        assert_eq!(pages_below(src, src + page - 8), 0);
-        assert_eq!(pages_below(src, src + page), 1);
-        assert_eq!(pages_below(src, src + 5 * page + 1), 5);
     }
 
     /// The scheduler's test, for a call that must not consult it.

@@ -1216,8 +1216,8 @@ pub unsafe fn memory_zero_all(
 ///
 /// Returns the pages written, from `offset_pages` on: `page_count`, or fewer
 /// when the kernel stopped between two 16-page batches so the caller could be
-/// preempted, stopped or given an upcall, or when a source page faulted after
-/// at least one page was written. A short count is part of the contract, not
+/// preempted, stopped or given an upcall, or when a source page faulted or was
+/// not normal memory after at least one page was written. A short count is part of the contract, not
 /// an error: a caller that ignores it leaves pages unwritten and has a bug.
 /// [`memory_write_all`] calls again until the range is written and is the
 /// wrapper to use.
@@ -1242,12 +1242,13 @@ pub unsafe fn memory_zero_all(
 /// Returns a negative `i64` error code, only when no page was written:
 /// `InvalidArgument` (`page_count` zero, the range past the cap's end or
 /// overflowing, or below the retype cursor), `InvalidAddress` (`src_va` not
-/// page-aligned, the source range not wholly in the user range, or the first
-/// source page faulted with no fault handler to resolve it),
+/// page-aligned, the source range not wholly in the user range, the first
+/// source page faulted with no fault handler to resolve it, or it is device
+/// memory),
 /// `InvalidCapability` (also the handle deleted or revoked before the first
 /// batch), `InsufficientRights` (the cap lacks Map or Write), or `OutOfMemory`
 /// (a frame's mapping count is saturated). A batch after the first that fails
-/// its checks, or a source fault after the first page, ends the call with the
+/// its checks, or a source page that stops it after the first page, ends the call with the
 /// count so far; the next call, from there, returns the error.
 #[inline]
 pub unsafe fn memory_write(
@@ -1259,7 +1260,7 @@ pub unsafe fn memory_write(
 {
     // SAFETY: syscall4 issues the raw syscall instruction; the kernel writes
     // only the cap's frames, which the caller's contract covers, and reads
-    // the source only through its user-copy routines, which recover a fault.
+    // the source only from pages its tables map readable, as normal memory.
     let ret = unsafe {
         syscall4(
             SYS_MEMORY_WRITE,

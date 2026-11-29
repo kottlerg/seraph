@@ -313,8 +313,10 @@ request, and no client's capability moves to the driver per transfer. Unmapping 
 synchronous, the unregistration replying only after its `DMA_UNMAP` has
 ([services/drivers/virtio/blk/README.md](../services/drivers/virtio/blk/README.md#dma-discipline)
 § DMA Discipline). The block driver's region table and the event queues that end a dead client's
-regions grow as regions are registered, so one disk's mappings are bounded by its partitions,
-each holding at most `MAX_REGIONS_PER_PARTITION` regions ([limits.md](limits.md)).
+regions grow as regions are registered, each partition grant holding at most
+`MAX_REGIONS_PER_PARTITION` regions, so one disk's mappings are bounded by the live grants on it
+and by `MAX_MAPPINGS_PER_DEVICE`; vfsd, the mount authority, keeps one live grant per partition,
+within that bound ([limits.md](limits.md)).
 
 devmgr returns every device address; no driver chooses one. With an IOMMU confining the device,
 the address is an IOVA in the device's domain, which devmgr allocates first fit from 1 MiB below
@@ -328,6 +330,27 @@ before devmgr deletes its cap at `DMA_UNMAP`, so the device reaches exactly the 
 it and its reserved ranges. With none, the device can reach memory only at physical
 addresses, so the address devmgr returns is the frames' physical address and the mapping is
 bookkeeping alone. The protocol and the driver's code are the same in both modes.
+
+The cost confinement adds to a block transfer is bounded. A registered-region transfer makes no
+call to devmgr or to an IOMMU driver, so the CPU does the same work for it in both modes; what an
+IOMMU adds is its translation of the device's accesses. The bound is 10%: with the IOMMU attached,
+the lowest p50 of fsbench's 4 KiB and 64 KiB frame-path writes (`fsbench.write`, the rows whose
+samples hold block transfers;
+[services/fixtures/fsbench/README.md](../services/fixtures/fsbench/README.md#method) § Method)
+is within 10% of the same under `--iommu absent`, on both architectures, measured as
+[testing.md](testing.md#benchmarks-bench-cell) § Benchmarks describes. The largest difference
+measured is 2.2%, so the bound holds five times that, and every difference measured lies within
+the measurement's own run-to-run spread. The bound has three limits:
+
+- The IOMMU measured is QEMU's software model (`intel-iommu`, `riscv-iommu-pci`), which
+  translates on the host. The bound says nothing of a hardware IOMMU: the cost of a hardware
+  IOTLB's misses per transfer is not measured.
+- Each write's sample is dominated by the wait for the device's completion, which the host's
+  storage sets, so the comparison resolves the IOMMU's cost only to within that wait's spread.
+- Nothing re-checks the bound. The `bench` cell gates no window that waits on a device, and host
+  mode gates nothing, so a change that put devmgr or IOMMU work back on the transfer path shows
+  only in review, against the rule above that a transfer makes no call to devmgr, or in a new
+  measurement.
 
 devmgr serves the DMA endpoint on a thread of its own, apart from its control thread, because that
 thread makes nested calls (a driver spawn from the root filesystem reads the binary through the

@@ -319,15 +319,17 @@ devmgr's responsibilities are:
      devmgr logs the device, deletes the token, and never releases the hold,
      so the memory stays quarantined on the dead driver's memmgr record,
      counted and never handed out again, for the rest of the boot. The frames
-     a client lends a virtio-blk driver for a transfer are on the client's
-     memmgr record, which no hold covers; memmgr keeps them out of the pool
-     while the driver, or devmgr's DMA mapping, still holds a capability to
-     them
+     a client registers with a virtio-blk driver as a region are on the
+     client's memmgr record, which no hold covers; devmgr's read-only mapping
+     of them in its hold space keeps them out of the pool, whatever the client
+     revokes or releases and if it dies, since a revoke withdraws no mapping
      ([services/memmgr/docs/memory-pool.md](../../memmgr/docs/memory-pool.md#reclamation)
-     § Reclamation). A dead driver's go with its `CSpace`, but the device
-     reaches such a frame only through a standing mapping, whose cap devmgr
-     deletes only as step 0 says, so such a frame too returns only once the
-     device is confirmed stopped or blocked. A status byte past the span its
+     § Reclamation;
+     [docs/device-management.md](../../../docs/device-management.md#dma-safe-teardown)
+     § DMA-Safe Teardown). The device reaches such a frame only through a
+     standing mapping, which devmgr unmaps, with the hold mapping, only as
+     step 0 says, so such a frame too returns only once the device is
+     confirmed stopped or blocked. A status byte past the span its
      BAR cap was carved to is not written, and a BAR copy whose revocation
      fails leaves the driver its mapping; either counts as an unconfirmed
      reset.

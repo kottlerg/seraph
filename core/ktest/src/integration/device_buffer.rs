@@ -24,8 +24,8 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use init_protocol::{CapType, InitInfo};
 use syscall::{
-    cap_delete, cap_derive, kernel_log_read_raw, mmio_map, raw_syscall4, thread_read_mem_raw,
-    thread_stop, thread_write_mem_raw,
+    cap_delete, cap_derive, kernel_log_read_raw, mem_unmap_reclaim, mmio_map, raw_syscall4,
+    thread_read_mem_raw, thread_stop, thread_write_mem_raw,
 };
 use syscall_abi::{
     KLOG_RECORD_MAX, PageRun, SYS_THREAD_LIST_PAGES, SYS_THREAD_READ_EXT_REGS, SyscallError,
@@ -84,6 +84,11 @@ pub fn run(ctx: &TestContext) -> TestResult
         .and_then(|()| ext_regs(ctx))
         .and_then(|()| klog(ctx));
     cap_delete(granted).map_err(|_| "integration::device_buffer: delete the Mmio cap failed")?;
+    // Return the page table the map drew from ktest's page pool, which later
+    // tests' maps draw on.
+    // SAFETY: DEVICE_VA is the scratch page above, which the delete unmapped.
+    unsafe { mem_unmap_reclaim(ctx.aspace_cap, DEVICE_VA, 1) }
+        .map_err(|_| "integration::device_buffer: reclaim the page table failed")?;
     calls
 }
 

@@ -32,9 +32,9 @@
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use syscall::{
-    cap_copy, cap_create_notification, cap_delete, cap_info, mem_map, mem_unmap, memory_merge,
-    memory_split, memory_zero, notification_send, notification_wait_timeout, system_info,
-    thread_exit, thread_start, thread_stop,
+    cap_copy, cap_create_notification, cap_delete, cap_info, mem_map, mem_unmap_reclaim,
+    memory_merge, memory_split, memory_zero, notification_send, notification_wait_timeout,
+    system_info, thread_exit, thread_start, thread_stop,
 };
 use syscall_abi::{
     CAP_INFO_MEMORY_SIZE, MAP_WRITABLE, PAGE_SIZE, RIGHTS_MEM_MAP_RW, RIGHTS_THREAD_CONTROL,
@@ -293,9 +293,11 @@ fn with_piece(ctx: &TestContext, piece: u64) -> TestResult
     }
     .map_err(|_| "memory_zero_stop: map the piece failed")?;
     let outcome = attempts(ctx, piece);
+    // The reclaiming unmap returns the page tables the map drew from ktest's
+    // page pool, which later tests' maps draw on.
     // SAFETY: the span is the scratch mapping above; every child that read it
     // has been reaped.
-    unsafe { mem_unmap(ctx.aspace_cap, PIECE_VA, PIECE_PAGES) }
+    unsafe { mem_unmap_reclaim(ctx.aspace_cap, PIECE_VA, PIECE_PAGES) }
         .map_err(|_| "memory_zero_stop: unmap the piece failed")?;
     outcome
 }

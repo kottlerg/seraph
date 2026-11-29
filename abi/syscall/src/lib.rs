@@ -812,11 +812,17 @@ pub const SYS_PMU_CONFIGURE: u64 = 81;
 /// Thread capability carrying [`RIGHTS_THREAD_CONTROL`]. See
 /// `core/kernel/docs/syscalls.md` § `SYS_PMU_BIND` (82).
 pub const SYS_PMU_BIND: u64 = 82;
+/// Memory: copy pages of the caller's own memory into pages of a Memory
+/// capability through the kernel's direct map, returning the number written,
+/// which is fewer than asked when the call stops early to let the caller be
+/// preempted or when the source faults after the first page. See
+/// `core/kernel/docs/syscalls.md` § `SYS_MEMORY_WRITE` (83).
+pub const SYS_MEMORY_WRITE: u64 = 83;
 
 /// One past the highest syscall number. Every number below it is assigned,
 /// and the kernel bounds its dispatch table by it, so a syscall numbered at or
 /// above it raises it.
-pub const SYSCALL_NR_BOUND: u64 = SYS_PMU_BIND + 1;
+pub const SYSCALL_NR_BOUND: u64 = SYS_MEMORY_WRITE + 1;
 
 // ── Performance counters ─────────────────────────────────────────────────────
 //
@@ -1449,7 +1455,8 @@ pub const RIGHTS_ALL: u64 = !0u64;
 pub const RIGHTS_MEM_MAP: u64 = 1 << 0;
 
 /// Memory: authority to create writable mappings from this memory, and, with
-/// [`RIGHTS_MEM_MAP`], to have the kernel zero its pages ([`SYS_MEMORY_ZERO`]).
+/// [`RIGHTS_MEM_MAP`], to have the kernel zero its pages ([`SYS_MEMORY_ZERO`]) and
+/// write the caller's bytes into them ([`SYS_MEMORY_WRITE`]).
 pub const RIGHTS_MEM_WRITE: u64 = 1 << 1;
 
 /// Memory: authority to create executable mappings from this memory.

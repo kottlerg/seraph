@@ -165,7 +165,8 @@ On `ECALL` from U-mode:
 
 `SYS_GETRANDOM`, `SYS_ENTROPY_CONTRIBUTE`, `SYS_THREAD_READ_REGS`, `SYS_THREAD_WRITE_REGS`,
 `SYS_THREAD_READ_MEM`, `SYS_THREAD_WRITE_MEM`, `SYS_ASPACE_HARVEST`, `SYS_THREAD_LIST_PAGES`,
-`SYS_THREAD_READ_EXT_REGS`, and `SYS_KERNEL_LOG_READ` are restartable: a fault
+`SYS_THREAD_READ_EXT_REGS`, `SYS_KERNEL_LOG_READ`, and `SYS_MEMORY_WRITE` (on its first page,
+§ `SYS_MEMORY_WRITE`) are restartable: a fault
 of the kernel's copy to or from the caller's buffer is handled as
 [docs/fault-handling.md § Kernel Copies](../../../docs/fault-handling.md#kernel-copies)
 specifies. With a fault handler bound to the caller, the fault is delivered as `FAULT_KIND_VM`
@@ -251,10 +252,11 @@ reclaimed for a new one, but a number in active use is never reassigned.
                                  80  SYS_PMU_INFO
                                  81  SYS_PMU_CONFIGURE
                                  82  SYS_PMU_BIND
+                                 83  SYS_MEMORY_WRITE
 ```
 
-**Implementation status.** Every number 0–82 has a handler; every number at or past
-`SYSCALL_NR_BOUND` (83) returns `UnknownSyscall`.
+**Implementation status.** Every number 0–83 has a handler; every number at or past
+`SYSCALL_NR_BOUND` (84) returns `UnknownSyscall`.
 
 ### Dispatch
 
@@ -1902,6 +1904,99 @@ saturated).
 
 ---
 
+### `SYS_MEMORY_WRITE` (83)
+
+Copy pages of the caller's own memory into pages of a Memory capability through the kernel's
+direct map, with no mapping of the destination. A pager fills the frames it hands out this way
+(a file's bytes, a copy-on-write page's old contents) with no window of its own address space to
+map them at and unmap them from.
+
+**Arguments:**
+
+| # | Name | Description |
+|---|---|---|
+| 0 | `memory_cap` | Memory capability (Map and Write rights), the destination |
+| 1 | `offset_pages` | First page to write, in pages from the start of the region |
+| 2 | `page_count` | Pages to write; nonzero |
+| 3 | `src_va` | Page-aligned start of the source in the caller's address space |
+
+**Return:** `rax`/`a0`: the pages written, from `offset_pages` on, on success; `SyscallError`
+on failure. Page `offset_pages + i` receives the page at `src_va + i * PAGE_SIZE`. The count is
+`page_count`, or fewer when the call stopped early or a source page stopped it (below). A short
+count is part of every caller's contract, not an error: the caller calls again from
+`offset_pages` and `src_va` advanced by the count for the rest, and a caller that ignores it
+leaves pages unwritten. `shared/syscall`'s `memory_write_all` makes those calls.
+
+**Capability requirements:** `memory_cap` (Map and Write), as for § `SYS_MEMORY_ZERO`: the
+call stores what a writable mapping could. The source needs no capability: it is read as the
+caller could read it, each page through the caller's own page tables.
+
+The source range `[src_va, src_va + page_count * PAGE_SIZE)` must be page-aligned and lie wholly
+in the user range, at or above `USER_VA_FLOOR` and ending at or below the user top, checked
+before the destination is looked up; a source that fails the check writes nothing. The
+destination range is checked whole and written in batches of 16 pages exactly as
+§ `SYS_MEMORY_ZERO` checks and zeroes its range: each batch under `SYS_MEM_MAP`'s protocol for
+its range, no lock and no pin held from one batch to the next, and the same early return between two
+batches, read only there, so a call stops early only after a whole batch.
+
+**Source pages.** Each batch, holding the destination's pins and the Memory object's read lock,
+translates its source pages in ascending order through the caller's page tables under the
+caller's page-table lock, and raises each page's frame count in the frame map, a pin as
+§ `SYS_MEM_MAP` takes of its range ([memory-internals.md](memory-internals.md) § Frame Map
+Table). It then releases the page-table lock and copies each pinned frame through the direct map
+into the destination's, so the call takes no user access and no fault in the kernel. A source
+page must be mapped by a 4 KiB user leaf that grants read, of normal memory (a write-back leaf, as
+`SYS_MEM_MAP` installs; never a `SYS_MMIO_MAP` mapping, whose leaf is uncacheable), naming a
+frame below the top of RAM. The kernel reads no device memory for the call, and a batch copies
+at most 16 pages of RAM with interrupts masked. The walk stops at the first page that fails these
+conditions, and the batch copies the pages before it. A pinned frame stays reserved until the
+batch's copy ends, whatever happens to the leaf that named it meanwhile: the call reads the frame
+that page named when the batch translated it, whether or not another thread of the caller has
+unmapped the page since, and no retype carves the frame under the copy. The pin counts in the
+frame's mapping count, so a server that revokes a capability and then waits for its
+`CAP_INFO_MEMORY_MAPPINGS` to fall
+([docs/capability-model.md § Memory](../../../docs/capability-model.md#memory)) sees the pin
+until the batch's copy ends.
+
+**Order and overlap.** Pages are copied in ascending order, each read from its source page as
+that page stands when it is read. A source page that maps a page of the destination range (the
+caller's own mapping of the cap) is therefore well defined: a source page that is the destination
+page of the same index is left unchanged, one that is an earlier destination page reads what the
+call wrote there, and one that is a later destination page reads what it held before the call.
+With both ranges page-aligned, a source page and a destination page are the same frame or share
+no byte, so these are the only overlaps.
+
+**Source faults.** A source page that no user leaf maps, or whose leaf does not grant read, is a
+fault of the call's read of it, the kernel's walk finding it instead of a user access taking it
+([docs/fault-handling.md § Kernel Copies](../../../docs/fault-handling.md#kernel-copies)). A
+fault after at least one page was written ends the call with the pages written before the
+faulting page; the faulting page and the pages after it are untouched, and the next call starts
+at the faulting page. A fault on the call's first page is a restartable copy's fault
+(§ Restartable Syscalls): delivered to a bound fault handler as `FAULT_KIND_VM`, a read of the
+faulting page's first byte, and on `FAULT_REPLY_RESUME` the call re-executes from its start;
+with no handler bound, or declined, the call fails with `InvalidAddress`. The call meets that
+section's rule for the path: before it reads its first page it changes nothing outside the call.
+A caller with no fault handler therefore sees a faulting source as a short count and then, on
+the call that starts at the faulting page, `InvalidAddress`. A source page of device memory or
+of a frame at or above the top of RAM is no fault: it ends the call the same way after a page was
+written, and as the first page it fails the call with `InvalidAddress`, with no fault delivered.
+
+The call issues no instruction-fetch synchronisation, as § `SYS_MEMORY_ZERO` issues none: a page
+it writes that a mapping shows executable holds code written through a writable alias, which the
+holder synchronises with `SYS_MEM_PROTECT` to executable
+([memory-internals.md](memory-internals.md) § Instruction-Fetch Synchronisation).
+
+**Errors:** returned only when no page was written. `InvalidArgument` (`page_count` zero,
+checked first; the source or the destination range overflows; the destination range lies past
+the region's end; or its first batch lies below the retype cursor), `InvalidAddress` (`src_va`
+not page-aligned, the source range not wholly in the user range, the first source page faults
+with no handler to resolve it, or it is device memory or a frame at or above the top of RAM),
+`InvalidCapability` (also a handle deleted or revoked before the first batch),
+`InsufficientRights` (the cap lacks Map or Write), `OutOfMemory` (the mapping count of a
+destination frame, or of the first source page's frame, is saturated).
+
+---
+
 ### `SYS_MMIO_MERGE` (70)
 
 Merge two MMIO region capabilities over adjacent ranges into one capability over the joined
@@ -2069,7 +2164,7 @@ upcall dropped and resumes;
 [docs/fault-handling.md](../../../docs/fault-handling.md#asynchronous-upcalls) § Asynchronous
 Upcalls). A thread running on
 another CPU is marked `Stopped` under every CPU's scheduler lock, and the call returns once that
-CPU has descheduled it and published its register save, at its next slice expiry, at its
+CPU has descheduled it and published its register save, at its next timer tick, at its
 preemption by an outranking thread at a return to user mode
 ([scheduler.md § Wake Preemption](scheduler.md#wake-preemption)), or at the thread's own
 park or yield, or once an object teardown has committed `Exited` over it; the
@@ -2085,24 +2180,24 @@ longer names the target with Control rights — the target may then still be exe
 its CPU with its save published (see [thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md)
 § `sys_thread_stop` Cross-CPU Stop Protocol).
 
-**Latency contract:** a stop of a thread running on another CPU completes at the target's next
-slice-expiry `schedule()`, its preemption by a thread queued on its CPU that outranks it, at a
-return to user mode, or its own park or yield, not within the inter-processor-interrupt
-latency: the interrupt's return path deschedules a `Stopped` current thread only when a queued
-thread outranks it. That is within the
-target's remaining time slice (at most the longest slice, 20 timer ticks, that of fair level 20;
-`TIME_SLICE_TICKS`, 10, for a target dispatched at an RT level; see
-[scheduler.md § Time Slice Policy](scheduler.md#time-slice-policy)), except when the
-slice expires while the target runs a preemption-disabled kernel section with interrupts enabled (a
-TLB-shootdown or drain spin, or a page-pool seeding, teardown, explicit-placement pre-grow,
-registry-walk, waiter-drain, memory-zero, retype free-clear, or derivation-lock window
-between batches,
+**Latency contract:** a stop of a thread running on another CPU completes at the first timer tick
+of the target's CPU with preemption enabled, which deschedules a `Stopped` thread whatever its
+slice or turn ([scheduler.md § Timer-Driven Preemption](scheduler.md#timer-driven-preemption)),
+or earlier at its preemption by a thread queued on its CPU that outranks it, at a return to user
+mode, or at its own park or yield, not within the inter-processor-interrupt latency: the
+interrupt's return path deschedules a `Stopped` current thread only when a queued thread outranks
+it. That is within one tick, inside the bound callers budget against: the target's remaining time
+slice (at most the longest slice, 20 timer ticks, that of fair level 20; `TIME_SLICE_TICKS`, 10,
+for a target dispatched at an RT level; see
+[scheduler.md § Time Slice Policy](scheduler.md#time-slice-policy)), except when the target runs a
+preemption-disabled kernel section with interrupts enabled (a TLB-shootdown or drain spin, or a
+page-pool seeding, teardown, explicit-placement pre-grow, registry-walk, waiter-drain,
+memory-zero, memory-write, retype free-clear, or derivation-lock window between batches,
 `interrupt_window`):
-`timer_tick` then refills the slice without rescheduling, and `preempt_enable` does not reschedule,
-so the stop completes at the first later slice-expiry tick with preemption enabled, a further slice
-later at the least, or at the target's next return to user mode when a thread queued on its CPU
-outranks it. Callers that need a bounded stop latency MUST budget a slice for each slice expiry the
-target can spend in such a section.
+`timer_tick` then deschedules nothing, and `preempt_enable` does not reschedule, so the stop
+completes at the first tick with preemption enabled after the section, or at the target's next
+return to user mode when a thread queued on its CPU outranks it. Callers that need a bounded stop
+latency MUST budget a slice for each slice expiry the target can spend in such a section.
 
 **Capability requirement:** `thread_cap` must have Control rights.
 
@@ -2308,7 +2403,7 @@ takes effect immediately:
 - A **Running** thread on a different CPU is notified via a reschedule IPI
   and routed cross-CPU on its next `schedule()` entry. The IPI does not
   itself call `schedule()`; the running thread observes the new affinity
-  at its next slice-expiry, voluntary yield, or IPC block, or at its
+  at its next timer tick, voluntary yield, or IPC block, or at its
   preemption by an outranking thread at a return to user mode.
   Worst-case latency is one time slice of the thread (see
   [scheduler.md](scheduler.md) § Active migration on affinity change).
@@ -3702,7 +3797,7 @@ The kernel finds the space's threads by the thread-registry walk an object teard
 registry knows of is held too. Each thread is decided under its `sched_lock` by its state:
 
 - `Ready`: stopped at once, its run-queue link removed.
-- `Running`: marked, and left running until it next leaves its CPU runnable (its slice expiry, a
+- `Running`: marked, and left running until it next leaves its CPU runnable (its next timer tick, a
   preemption, or a yield), where it stops instead of being requeued. A marked thread that parks
   first is then a parked thread.
 - `Blocked` (on IPC, in `SYS_THREAD_SLEEP`, in a fault or an upcall delivery): marked and left
@@ -3719,10 +3814,10 @@ outside a hold, and the release does not start it.
 
 The call returns once no thread of the space is `current` on any CPU and each one's register
 save has published, so `SYS_THREAD_READ_REGS` and `SYS_THREAD_READ_MEM` read the held state. A
-marked thread running on another CPU leaves it at its next slice expiry or its own park or yield,
-so the call takes up to the stop latency of § `SYS_THREAD_STOP` (20), its latency contract, for
-the slowest thread of the space. The caller spins meanwhile, preemption disabled and interrupts
-enabled.
+marked thread running on another CPU leaves it at its next timer tick with preemption enabled
+or its own park or yield, so the call takes up to the stop latency of § `SYS_THREAD_STOP` (20),
+its latency contract, for the slowest thread of the space. The caller spins meanwhile, preemption
+disabled and interrupts enabled.
 
 `SYS_THREAD_READ_REGS` reports each thread of a held space as the state it resumes in at the
 release. A marked `Blocked` thread is reported as any `Blocked` thread is. A thread the hold
@@ -4361,9 +4456,9 @@ intact (see [capability-internals.md](capability-internals.md) § Safe Delegatio
   Long-running operations (revocation traversal, SMP TLB shootdown waits) proceed in
   bounded batches or in preempt-disabled, interrupt-enabled windows, and re-check
   state between batches (see [scheduling-internals.md](scheduling-internals.md)
-  § Lock Hierarchy). `SYS_MEMORY_ZERO`, whose length the caller chooses, also returns between
-  two of its batches when a thread may outrank its caller, with the pages zeroed so far
-  (§ `SYS_MEMORY_ZERO`).
+  § Lock Hierarchy). `SYS_MEMORY_ZERO` and `SYS_MEMORY_WRITE`, whose length the caller chooses,
+  also return between two of their batches when a thread may outrank the caller, with the pages
+  stored so far (§ `SYS_MEMORY_ZERO`, § `SYS_MEMORY_WRITE`).
 
 - **Blocking syscalls are interruptible.** Any syscall that can block (`SYS_IPC_CALL`,
   `SYS_IPC_RECV`, `SYS_IPC_REPLY_RECV`, `SYS_NOTIFICATION_WAIT`, `SYS_EVENT_RECV`,

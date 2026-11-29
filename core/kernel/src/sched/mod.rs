@@ -18,6 +18,7 @@
 
 pub mod deadline_heap;
 pub mod fpu_switch;
+pub(crate) mod hardlockup;
 pub mod hold;
 pub mod idle_wake;
 pub mod registry_list;
@@ -262,24 +263,25 @@ unsafe fn idle_stack_top_slot(cpu: usize) -> *mut u64
     unsafe { base.add(cpu) }
 }
 
-/// Order of the buddy block an idle-thread kernel stack is carved from: the
-/// smallest `2^order >= KERNEL_STACK_PAGES + 1`, the stack and its guard page.
-/// With `KERNEL_STACK_PAGES = 4` this is order 3.
+/// Order of the buddy block an idle-thread kernel stack, and each riscv64 SSE
+/// stack (`arch::riscv64::sse`), is carved from: the smallest
+/// `2^order >= KERNEL_STACK_PAGES + 1`, the stack and its guard page. With
+/// `KERNEL_STACK_PAGES = 4` this is order 3.
 #[cfg(not(test))]
-const fn idle_block_order() -> usize
+pub(crate) const fn idle_block_order() -> usize
 {
     (KERNEL_STACK_PAGES + 1)
         .next_power_of_two()
         .trailing_zeros() as usize
 }
 
-/// An idle stack's place in its buddy block of `2^order` pages at `block`:
+/// An idle or SSE stack's place in its buddy block of `2^order` pages at `block`:
 /// `(guard, stack_base, spare_bytes)`. The stack is the block's top
 /// `KERNEL_STACK_PAGES` pages, the guard the page below it, and the
 /// `spare_bytes` below the guard, from `block`, go back to the buddy. `None`
 /// when the block has no room for the stack and its guard, or its end passes
 /// the physical address space.
-const fn idle_block_layout(block: u64, order: usize) -> Option<(u64, u64, u64)>
+pub(crate) const fn idle_block_layout(block: u64, order: usize) -> Option<(u64, u64, u64)>
 {
     let page = PAGE_SIZE as u64;
     // The guard's page index within the block: every page below the stack and
@@ -449,6 +451,57 @@ fn watchdog_claim_dump() -> bool
         .is_ok()
 }
 
+/// Whether [`watchdog_dump`] prints from an overflow handler's context (an
+/// x86-64 NMI or a riscv64 SSE event), which may have interrupted this CPU
+/// holding the console lock or a kernel-log lock: set once, by the hardlockup
+/// detector that claimed [`WATCHDOG_FIRED`], right before it runs the dump
+/// (`hardlockup::on_overflow`), and never cleared, since no other dump follows.
+/// Relaxed: the one dump reads it on the CPU that set it.
+#[cfg(not(test))]
+static DUMP_FROM_NMI: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Print one line of the watchdog dump: through `kprintln_direct!`, or once
+/// [`DUMP_FROM_NMI`] is set through `kprintln_nmi!`, which takes no lock.
+#[cfg(not(test))]
+macro_rules! dump_println {
+    ($($arg:tt)*) => {
+        dump_line(format_args!($($arg)*), false)
+    };
+}
+
+/// [`dump_println!`] for a line that carries a kernel address: through
+/// `kprintln_serial!`, or `kprintln_nmi!` (serial only as well).
+#[cfg(not(test))]
+macro_rules! dump_serial {
+    ($($arg:tt)*) => {
+        dump_line(format_args!($($arg)*), true)
+    };
+}
+
+/// The sink of [`dump_println!`] and, for `serial_only`, [`dump_serial!`]:
+/// one function, so a dump helper's frame holds one formatting call per line.
+#[cfg(not(test))]
+#[inline(never)]
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "serial_only is data: whether the line carries a kernel address"
+)]
+fn dump_line(args: core::fmt::Arguments<'_>, serial_only: bool)
+{
+    if DUMP_FROM_NMI.load(core::sync::atomic::Ordering::Relaxed)
+    {
+        crate::kprintln_nmi!("{}", args);
+    }
+    else if serial_only
+    {
+        crate::kprintln_serial!("{}", args);
+    }
+    else
+    {
+        crate::kprintln_direct!("{}", args);
+    }
+}
+
 /// Cadence of the owed-wake and AP-silence detector scans, in milliseconds,
 /// converted to BSP ticks at `ticks_per_second()` ([`ticks_for_ms`]). A tuning
 /// threshold; it bounds no capacity.
@@ -588,6 +641,17 @@ pub(crate) struct CpuDiag
     /// names the last syscall entered on a stalled CPU, which need not be the
     /// one it is executing, without reading another CPU's TCB or frame.
     syscall_nr: core::sync::atomic::AtomicU64,
+    /// Whether the hardlockup detector has reported this CPU
+    /// (`hardlockup::on_overflow`), which it does once: set by this CPU in its
+    /// overflow handler, read there only.
+    #[cfg_attr(
+        all(target_arch = "x86_64", not(test)),
+        expect(
+            dead_code,
+            reason = "riscv64's SSE handler is the only caller until the x86-64 overflow NMI (#1088)"
+        )
+    )]
+    hardlockup_reported: core::sync::atomic::AtomicBool,
     /// The times this CPU's idle thread has halted it since boot, one per
     /// halt of the idle loop ([`note_idle_halt`]): one per stretch in which
     /// the CPU found no thread to run, and one more for each interrupt or
@@ -1542,10 +1606,13 @@ fn bsp_stall_check(own_heartbeat: u64)
 
 /// Dump scheduler state for a detected wedge: per-CPU current threads, the
 /// sleep list, and all non-running registered threads. Callable from any CPU
-/// in interrupt context.
+/// in interrupt context, and in an overflow handler's NMI context once
+/// [`DUMP_FROM_NMI`] is set, where every line goes through `kprintln_nmi!`
+/// ([`dump_println!`]) and the dump takes no lock that it waits for.
 ///
 /// Every lock the dump reads under is only try-locked, so a wedged holder
-/// cannot deadlock it (its output still takes the console lock): a CPU's
+/// cannot deadlock it (its output still takes the console lock, outside NMI
+/// context): a CPU's
 /// scheduler lock and its `current`'s `sched_lock` for the per-CPU snapshot,
 /// `SLEEP_LIST_LOCK` (a leaf; nothing is taken under it) for the sleep
 /// list, and the registry lock, each walked thread's `sched_lock` and its
@@ -1559,8 +1626,8 @@ fn watchdog_dump(reason: &str)
 {
     let cpu_count = CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed) as usize;
     let now = WATCHDOG_TICK_COUNTER.load(core::sync::atomic::Ordering::Relaxed);
-    crate::kprintln_direct!("=== WATCHDOG: {} ===", reason);
-    crate::kprintln_direct!(
+    dump_println!("=== WATCHDOG: {} ===", reason);
+    dump_println!(
         "  bsp_tick={} timer_tick={} last_idle_tick={}",
         now,
         crate::arch::current::timer::current_tick(),
@@ -1580,7 +1647,7 @@ fn watchdog_dump(reason: &str)
     let (site_file, site_line) = deriv
         .site
         .map_or(("none", 0), |loc| (loc.file(), loc.line()));
-    crate::kprintln_direct!(
+    dump_println!(
         "  DERIVATION_LOCK state=0x{:x} holder_cpu={} last_tid={} last_syscall={} \
          last_site={}:{}",
         deriv.state,
@@ -1592,7 +1659,7 @@ fn watchdog_dump(reason: &str)
     );
     watchdog_dump_sleep_list();
     watchdog_dump_registry();
-    crate::kprintln_direct!("=== END WATCHDOG ===");
+    dump_println!("=== END WATCHDOG ===");
 }
 
 /// One CPU's `current`, as the watchdog reads it under the locks that own it.
@@ -1708,7 +1775,7 @@ fn watchdog_dump_cpu(cpu: usize, now: u64)
     {
         CpuSnapshot::SchedulerLocked =>
         {
-            crate::kprintln_direct!(
+            dump_println!(
                 "  cpu{} (scheduler lock held) idle_age={} heartbeat={} mask=0x{:x}",
                 cpu,
                 idle_age,
@@ -1718,7 +1785,7 @@ fn watchdog_dump_cpu(cpu: usize, now: u64)
         }
         CpuSnapshot::NoCurrent =>
         {
-            crate::kprintln_direct!(
+            dump_println!(
                 "  cpu{} current=NULL last_tick={} now={}",
                 cpu,
                 last_tick,
@@ -1728,7 +1795,7 @@ fn watchdog_dump_cpu(cpu: usize, now: u64)
         }
         CpuSnapshot::ThreadLocked { tid } =>
         {
-            crate::kprintln_direct!(
+            dump_println!(
                 "  cpu{} tid{} (sched_lock held) idle_age={} heartbeat={} mask=0x{:x}",
                 cpu,
                 tid,
@@ -1746,7 +1813,7 @@ fn watchdog_dump_cpu(cpu: usize, now: u64)
             pref,
         } =>
         {
-            crate::kprintln_direct!(
+            dump_println!(
                 "  cpu{} tid{} state={:?} ipc={:?} bound={} prio={} pref={} \
                  idle_age={} heartbeat={} mask=0x{:x}",
                 cpu,
@@ -1770,7 +1837,7 @@ fn watchdog_dump_cpu(cpu: usize, now: u64)
     });
     if spin != SPIN_SITE_NONE
     {
-        crate::kprintln_direct!("    spinning in {}", spin_site_name(spin));
+        dump_println!("    spinning in {}", spin_site_name(spin));
     }
     // Name the bare spin lock this CPU is waiting for, if any: these waits
     // spin with interrupts masked, inside a preempt-disabled window, or on
@@ -1795,8 +1862,8 @@ fn watchdog_dump_cpu(cpu: usize, now: u64)
         // The lock word's address is a kernel VA: serial only
         // (core/kernel/docs/cross-boundary-disclosure.md § Kernel console
         // diagnostics).
-        crate::kprintln_direct!("    waiting on {} lock", lock_kind.name());
-        crate::kprintln_serial!("    lock word @0x{:x}", word);
+        dump_println!("    waiting on {} lock", lock_kind.name());
+        dump_serial!("    lock word @0x{:x}", word);
     }
     // The last syscall entered on this CPU, from the dispatcher's per-CPU
     // stamp; the stalled thread's frame and TCB are not read.
@@ -1805,7 +1872,7 @@ fn watchdog_dump_cpu(cpu: usize, now: u64)
     });
     if syscall_nr != u64::MAX
     {
-        crate::kprintln_direct!("    last syscall on this cpu: nr={}", syscall_nr);
+        dump_println!("    last syscall on this cpu: nr={}", syscall_nr);
     }
 }
 
@@ -1872,16 +1939,16 @@ fn watchdog_dump_sleep_list()
     let Some(count) = count
     else
     {
-        crate::kprintln_direct!("  SLEEP_LIST (lock contended; skipped)");
+        dump_println!("  SLEEP_LIST (lock contended; skipped)");
         return;
     };
-    crate::kprintln_direct!("  SLEEP_LIST count={}", count);
+    dump_println!("  SLEEP_LIST count={}", count);
     for (i, entry) in entries
         .iter()
         .enumerate()
         .take(count.min(WATCHDOG_SLEEP_ENTRIES))
     {
-        crate::kprintln_direct!("    sleep[{}] tid={} dl={}", i, entry.tid, entry.deadline);
+        dump_println!("    sleep[{}] tid={} dl={}", i, entry.tid, entry.deadline);
     }
 }
 
@@ -1901,7 +1968,7 @@ fn watchdog_dump_sleep_list()
 #[cfg(not(test))]
 fn watchdog_dump_registry()
 {
-    crate::kprintln_direct!("  NON-RUNNING REGISTERED THREADS:");
+    dump_println!("  NON-RUNNING REGISTERED THREADS:");
     let dump = |t: *mut ThreadControlBlock| {
         // SAFETY: the walk holds the registry lock, which keeps each walked
         // TCB allocated.
@@ -1910,12 +1977,12 @@ fn watchdog_dump_registry()
     // SAFETY: the closure registers and unregisters no thread, the locks it
     // takes (each TCB's `sched_lock` and its bound source's lock) are only
     // try-locked and released before it prints, and the one lock it waits for
-    // is the console's leaf `CONSOLE_LOCK` in `kprintln_direct!`, as `try_for_each`'s
-    // contract allows.
+    // is the console's leaf `CONSOLE_LOCK` in `kprintln_direct!` (none in NMI
+    // context, `dump_println!`), as `try_for_each`'s contract allows.
     let walked = unsafe { thread_registry::try_for_each(dump) };
     if !walked
     {
-        crate::kprintln_direct!("    (registry walk contended; skipped or cut short)");
+        dump_println!("    (registry walk contended; skipped or cut short)");
     }
 }
 
@@ -1959,7 +2026,7 @@ unsafe fn watchdog_dump_thread(t: *mut ThreadControlBlock)
     let Some(saved) = (unsafe { t_lock.try_lock_raw() })
     else
     {
-        crate::kprintln_direct!("    tid{} (sched_lock held)", tid);
+        dump_println!("    tid{} (sched_lock held)", tid);
         return;
     };
     #[expect(
@@ -2009,7 +2076,7 @@ fn watchdog_print_thread(tid: u32, snap: &ThreadSnapshot, decoded: &BlockedOnSna
     {
         thread::ThreadState::Blocked =>
         {
-            crate::kprintln_direct!(
+            dump_println!(
                 "    tid{} Blocked ipc={:?} bound={} prio={} pref={} wake_pending={} \
                  wake_in_flight={} dl={} parked_at={}",
                 tid,
@@ -2028,7 +2095,7 @@ fn watchdog_print_thread(tid: u32, snap: &ThreadSnapshot, decoded: &BlockedOnSna
         | thread::ThreadState::Stopped
         | thread::ThreadState::Created =>
         {
-            crate::kprintln_direct!(
+            dump_println!(
                 "    tid{} {:?} prio={} pref={} affinity=0x{:x} queued_on={} \
                  context_saved={} wake_in_flight={} wake_pending={}",
                 tid,
@@ -2147,14 +2214,14 @@ fn watchdog_print_blocked_on(decoded: &BlockedOnSnapshot)
         {}
         BlockedOnSnapshot::Server { tid, reply_is_self } =>
         {
-            crate::kprintln_direct!("      server tid{} reply_is_self={}", tid, reply_is_self);
+            dump_println!("      server tid{} reply_is_self={}", tid, reply_is_self);
         }
-        BlockedOnSnapshot::SourceLocked => crate::kprintln_direct!("      source lock held"),
+        BlockedOnSnapshot::SourceLocked => dump_println!("      source lock held"),
         BlockedOnSnapshot::Source(SourceSnapshot::EventQueue {
             queued,
             count,
             capacity,
-        }) => crate::kprintln_direct!(
+        }) => dump_println!(
             "      eq: queued={} count={} capacity={}",
             queued,
             count,
@@ -2162,19 +2229,19 @@ fn watchdog_print_blocked_on(decoded: &BlockedOnSnapshot)
         ),
         BlockedOnSnapshot::Source(SourceSnapshot::Notification { queued, bits }) =>
         {
-            crate::kprintln_direct!("      notif: queued={} bits=0x{:x}", queued, bits);
+            dump_println!("      notif: queued={} bits=0x{:x}", queued, bits);
         }
         BlockedOnSnapshot::Source(SourceSnapshot::Endpoint {
             send_head,
             recv_head,
-        }) => crate::kprintln_direct!(
+        }) => dump_println!(
             "      ep: send_head={} recv_head={}",
             TidOrNone(*send_head),
             TidOrNone(*recv_head)
         ),
         BlockedOnSnapshot::Source(SourceSnapshot::WaitSet { queued }) =>
         {
-            crate::kprintln_direct!("      waitset: queued={}", queued);
+            dump_println!("      waitset: queued={}", queued);
         }
     }
 }
@@ -3766,8 +3833,9 @@ pub enum StartCommit
 /// stop can cycle the thread through a run, a park and a claim between a pass
 /// and the commit. A CPU still running the target is prodded
 /// ([`prod_remote_cpu`]); it drops the `Stopped` target at its next
-/// reschedule (a slice expiry, or the target's preemption by an outranking
-/// thread at a return to user mode) or the target's own park or yield, where
+/// reschedule (its next timer tick with preemption enabled, a slice expiry, or
+/// the target's preemption by an outranking thread at a return to user mode) or
+/// the target's own park or yield, where
 /// the requeue denylist leaves it unlinked.
 ///
 /// The loop ends without writing when the target is no longer `Created` or
@@ -5563,10 +5631,12 @@ pub unsafe fn commit_reply_rebind_under_local_lock(
 /// `Stopped` or `Exited`, and `sys_thread_set_affinity` on a CPU running a
 /// target whose affinity it changed. The IPI's handler deschedules nothing: the trap
 /// it forces snapshots the target's user registers and returns to user mode,
-/// and the CPU acts on the target at its next reschedule (a slice expiry, or
-/// the target's preemption by an outranking thread at a return to user mode)
-/// or the target's own park or yield, where the requeue denylist drops a
-/// `Stopped` or `Exited` target and the affinity check relocates a moved one.
+/// and the CPU acts on the target at its next reschedule (its next timer tick
+/// with preemption enabled, which deschedules a marked running thread whatever
+/// its slice, a slice expiry, or the target's preemption by an outranking
+/// thread at a return to user mode) or the target's own park or yield, where
+/// the requeue denylist drops a `Stopped` or `Exited` target and the affinity
+/// check relocates a moved one.
 /// The callers' drains wait for that; the prod itself only ends the halt or
 /// wait of an idle CPU. `sys_thread_set_affinity` also uses it as the wake-protocol prod
 /// of the destination CPU after `migrate_ready_thread` moved a `Ready` thread
@@ -8598,9 +8668,11 @@ pub enum Requeue
     /// tail, behind the threads of its level.
     Always,
     /// A thread queued on this CPU outranks the current one
-    /// ([`preempt_if_outranked`]): place the current thread back in the run
+    /// ([`preempt_if_outranked`]), or the tick deschedules one marked to leave
+    /// its CPU ([`timer_tick`]): place the current thread back in the run
     /// queue at its priority, at the head, so it keeps its turn and the rest of
-    /// its slice (core/kernel/docs/scheduler.md § Wake Preemption).
+    /// its slice (core/kernel/docs/scheduler.md § Wake Preemption), when its
+    /// requeue links it at all.
     Preempted,
     /// The caller parked, stopped, or exited the current thread: requeue it
     /// only if a concurrent wake has already made it runnable again.
@@ -8998,8 +9070,7 @@ pub unsafe fn schedule(requeue: Requeue)
             // SAFETY: current is a valid TCB; cpu_affinity is always valid to read.
             let aff = unsafe { (*current).cpu_affinity };
             let cpu_count = CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed) as usize;
-            let cross_cpu =
-                aff != AFFINITY_ANY && (aff as usize) != cpu && (aff as usize) < cpu_count;
+            let cross_cpu = affinity_moves(aff, cpu, cpu_count);
 
             if cross_cpu
             {
@@ -9947,10 +10018,72 @@ unsafe fn charge_slice(
     }
 }
 
+/// Whether a hard affinity of `affinity` moves a thread running on `cpu` to
+/// another CPU: it names a CPU other than `cpu` below `cpu_count`.
+const fn affinity_moves(affinity: u32, cpu: usize, cpu_count: usize) -> bool
+{
+    affinity != AFFINITY_ANY && (affinity as usize) != cpu && (affinity as usize) < cpu_count
+}
+
+/// Whether a running thread on `cpu` in `state`, carrying the hold mark
+/// `mark` and the hard affinity `affinity`, is to leave its CPU at the next
+/// `schedule()`: it is `Stopped` or `Exited`, an address-space hold marked
+/// it, or its affinity moves it ([`affinity_moves`]). The tick deschedules
+/// such a thread whatever its slice or a turn it runs on holds
+/// (core/kernel/docs/scheduler.md § Timer-Driven Preemption). Its three arms
+/// reach `schedule()` through one read ([`current_marked_to_leave`]) and one
+/// call site in `timer_tick`, so a boot that shows a stopped thread leave at
+/// the tick shows the same for a held or moved one.
+const fn marked_to_leave(
+    state: ThreadState,
+    mark: hold::HoldMark,
+    affinity: u32,
+    cpu: usize,
+    cpu_count: usize,
+) -> bool
+{
+    matches!(state, ThreadState::Stopped | ThreadState::Exited)
+        || hold::diverts(mark)
+        || affinity_moves(affinity, cpu, cpu_count)
+}
+
+/// [`marked_to_leave`] for `current`, read under its `sched_lock`, the owner
+/// of its state, hold mark and affinity.
+///
+/// # Safety
+/// `current` is the running thread of `cpu`, the calling CPU, and no lock is
+/// held, so the `sched_lock` is taken outermost
+/// (core/kernel/docs/scheduling-internals.md § Lock Hierarchy).
+#[cfg(not(test))]
+unsafe fn current_marked_to_leave(
+    current: *mut ThreadControlBlock,
+    cpu: usize,
+    cpu_count: usize,
+) -> bool
+{
+    // SAFETY: current is a valid TCB (contract); sched_lock is always valid.
+    let lock = unsafe { &(*current).sched_lock };
+    // SAFETY: no lock is held (contract); paired with the unlock_raw below.
+    let saved = unsafe { lock.lock_raw() };
+    // SAFETY: current is valid; state is written under its sched_lock, held.
+    let state = unsafe { (*current).state };
+    // SAFETY: as for state; the hold mark is written under the same lock.
+    let mark = unsafe { (*current).hold };
+    // SAFETY: as for state; cpu_affinity is written under the same lock.
+    let affinity = unsafe { (*current).cpu_affinity };
+    // SAFETY: paired with the lock_raw above.
+    unsafe { lock.unlock_raw(saved) };
+    marked_to_leave(state, mark, affinity, cpu, cpu_count)
+}
+
 /// Timer interrupt handler: decrement current thread's time slice.
 ///
 /// When the slice expires ([`run_queue::PerCpuScheduler::tick_outcome`]), call
-/// `schedule(Requeue::Always)` unless preemption is disabled. A thread queued
+/// `schedule(Requeue::Always)` unless preemption is disabled. A running thread
+/// marked to leave its CPU ([`current_marked_to_leave`]: stopped, exited,
+/// held, or moved by its affinity) is descheduled at the tick too, its slice
+/// left as it is (`Requeue::Preempted`), so a slice the turn it runs on keeps
+/// uncharged does not hold it there. A thread queued
 /// here that outranks the running one is not the tick's to decide: the
 /// interrupt's return to user mode does ([`preempt_if_outranked`]).
 /// Also runs the BSP sleep-list and watchdog checks and the per-CPU load
@@ -10124,15 +10257,44 @@ pub unsafe fn timer_tick()
     // SAFETY: cpu validated against cpu_count above; no lock held.
     unsafe { try_pull_balance(cpu) };
 
-    if !reschedule
+    // A thread marked to leave this CPU leaves at this tick, whatever its
+    // slice or the turn it runs on: the stop, the teardown, the address-space
+    // hold and the affinity change that marked it wait for that
+    // (core/kernel/docs/scheduler.md § Timer-Driven Preemption). Requeue::Always
+    // sends an expired thread to its queue's tail; Requeue::Preempted keeps a
+    // marked one's turn and the rest of its slice wherever its requeue links it.
+    let requeue = if reschedule
+    {
+        Requeue::Always
+    }
+    // SAFETY: current is this CPU's running thread, and no lock is held.
+    else if unsafe { current_marked_to_leave(current, cpu, cpu_count) }
+    {
+        Requeue::Preempted
+    }
+    else
     {
         return;
-    }
+    };
+    // SAFETY: no lock is held.
+    unsafe { tick_switch(cpu, requeue) };
+}
+
+/// The end of [`timer_tick`] when `current` is to leave this CPU: switch away
+/// with `requeue`, unless preemption is disabled.
+///
+/// # Safety
+/// `cpu` is this CPU, `current` on it is a live, non-idle thread, and the
+/// caller holds no lock: the call may enter [`schedule`].
+#[cfg(not(test))]
+unsafe fn tick_switch(cpu: usize, requeue: Requeue)
+{
     // If preemption is disabled (an interrupt-enabled window: a TLB shootdown
     // spin-wait, a batch window of a caller-sized walk, a dealloc cascade
-    // between two teardowns), skip the context switch. The thread will be
+    // between two teardowns), skip the context switch. The thread is
     // rescheduled at its next slice expiry, or, when a queued thread outranks
-    // it, at its next return to user mode.
+    // it, at its next return to user mode; a thread marked to leave, at its
+    // next tick with preemption enabled.
     let preemption = if crate::percpu::preemption_disabled()
     {
         Preemption::Disabled
@@ -10143,9 +10305,9 @@ pub unsafe fn timer_tick()
     };
     if tick_switches(preemption)
     {
-        // SAFETY: schedule() re-acquires the lock and performs a context switch.
-        // Requeue::Always: the expired thread goes back to its queue's tail.
-        unsafe { schedule(Requeue::Always) };
+        // SAFETY: no lock is held (the caller's contract); schedule() takes
+        // the scheduler lock and performs a context switch.
+        unsafe { schedule(requeue) };
     }
     else
     {
@@ -13847,5 +14009,87 @@ mod stopped_post_tests
             |cpu| &words[cpu],
         );
         assert_eq!(values(words), [0, PREEMPT, 0, 0]);
+    }
+}
+
+#[cfg(test)]
+mod leave_tests
+{
+    use super::hold::HoldMark;
+    use super::thread::ThreadState;
+    use super::{AFFINITY_ANY, affinity_moves, marked_to_leave};
+
+    const CPUS: usize = 4;
+
+    // The defect caught: a fair thread serving calls on lent turns charged no
+    // slice at a tick, so a stop, a hold or an affinity change from another
+    // CPU waited for every turn it served before its slice expired. The tick
+    // now deschedules such a thread by this predicate, whatever its turn.
+    #[test]
+    fn a_stopped_exited_held_or_moved_thread_is_marked_to_leave()
+    {
+        for state in [ThreadState::Stopped, ThreadState::Exited]
+        {
+            assert!(marked_to_leave(
+                state,
+                HoldMark::None,
+                AFFINITY_ANY,
+                1,
+                CPUS
+            ));
+        }
+        assert!(marked_to_leave(
+            ThreadState::Running,
+            HoldMark::Pending,
+            AFFINITY_ANY,
+            1,
+            CPUS
+        ));
+        assert!(marked_to_leave(
+            ThreadState::Running,
+            HoldMark::None,
+            2,
+            1,
+            CPUS
+        ));
+    }
+
+    #[test]
+    fn a_running_thread_left_where_it_may_run_is_not_marked()
+    {
+        for affinity in [AFFINITY_ANY, 1]
+        {
+            assert!(!marked_to_leave(
+                ThreadState::Running,
+                HoldMark::None,
+                affinity,
+                1,
+                CPUS
+            ));
+        }
+        // A hold that stopped the thread already left it; only a pending mark diverts.
+        assert!(!marked_to_leave(
+            ThreadState::Running,
+            HoldMark::Stopped,
+            AFFINITY_ANY,
+            1,
+            CPUS
+        ));
+        // A thread in its voluntary-block window reaches its own schedule().
+        assert!(!marked_to_leave(
+            ThreadState::Blocked,
+            HoldMark::None,
+            AFFINITY_ANY,
+            1,
+            CPUS
+        ));
+    }
+
+    #[test]
+    fn an_affinity_past_the_cpu_count_moves_nothing()
+    {
+        assert!(!affinity_moves(CPUS as u32, 1, CPUS));
+        assert!(affinity_moves(0, 1, CPUS));
+        assert!(!affinity_moves(1, 1, CPUS));
     }
 }

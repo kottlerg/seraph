@@ -741,7 +741,8 @@ impl MemoryObject
 
 /// RAII guard releasing a read lock on a [`MemoryObject`] when dropped.
 ///
-/// Used by `sys_mem_map`, each batch of `sys_memory_zero` and
+/// Used by `sys_mem_map`, each batch of a direct-map store
+/// (`syscall::mem::store_batch`) and
 /// `cap::retype::retype_allocate` to ensure the
 /// read lock is released on every return path, including `?` short-circuits.
 pub struct MemoryReadGuard<'a>

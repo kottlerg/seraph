@@ -723,13 +723,14 @@ pub fn above_floor<S: SlotStore>(
 
 /// Whether the eviction clock sweeps the records of the node `idx` in its
 /// pass `pass`, at the node's rate `rate` ([`rate`]), when the greatest
-/// rate of a node the previous pass found an idle chunk of was `q_max` (0
-/// when it found none). The first visit in a pass decides for the pass: the
+/// rate of a node the previous pass found a chunk of with no page accessed
+/// since its sweep before was `q_max` (0 when it found none). The first visit in a pass decides for the pass: the
 /// node's credit grows by `rate / q_max`, at most one sweep and, for a rate
 /// above 0, at least the least step, and a whole sweep of credit is spent on a
 /// sweep. A node of rate 0 is never swept; with `q_max` 0, every other node
-/// is. Over many passes a node is swept in proportion to its rate, and the
-/// clock reclaims from it in proportion to its idle pages times its rate,
+/// is. Over many passes a node is swept in proportion to its rate, and, a
+/// sweep taking each cold chunk it finds ([`crate::Ledger::sweep_finding`]),
+/// the clock reclaims from it in proportion to its idle pages times its rate,
 /// `(R - floor) / weight` when every page is idle. `false` when `idx` is
 /// not a node.
 pub fn visit<S: SlotStore>(

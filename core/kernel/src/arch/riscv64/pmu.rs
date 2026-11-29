@@ -11,14 +11,19 @@
 //! claimed with `sbi_pmu_counter_config_matching` and released with
 //! `sbi_pmu_counter_stop` and its reset flag. The user counters are the
 //! programmable hardware counters but the highest (`pmu::riscv::Layout`); a
-//! read handle is the counter's CSR offset from `cycle`.
+//! read handle is the counter's CSR offset from `cycle`. The highest is the
+//! kernel's, which the hardlockup detector counts S-mode cycles on and takes
+//! its overflow through the SBI SSE extension (`super::sse`,
+//! [`arm_hardlockup`]).
 
 #[cfg(not(test))]
+use crate::sched::hardlockup::NotArmed;
+#[cfg(not(test))]
 use pmu::riscv::{
-    Counter, CounterInfo, EXT_PMU, FID_COUNTER_CONFIG_MATCHING, FID_COUNTER_GET_INFO,
-    FID_COUNTER_START, FID_COUNTER_STOP, FID_NUM_COUNTERS, Layout, SIE_LCOFIE,
-    START_SET_INIT_VALUE, STOP_RESET, claimed_index, config_flags, event_index, fixed_counter,
-    has_sscofpmf,
+    CFG_SET_MINH, CFG_SET_UINH, CFG_SET_VSINH, CFG_SET_VUINH, Counter, CounterInfo, EXT_PMU,
+    FID_COUNTER_CONFIG_MATCHING, FID_COUNTER_GET_INFO, FID_COUNTER_START, FID_COUNTER_STOP,
+    FID_NUM_COUNTERS, Layout, SIE_LCOFIE, START_SET_INIT_VALUE, STOP_RESET, claimed_index,
+    config_flags, event_index, fixed_counter, has_sscofpmf,
 };
 #[cfg(not(test))]
 use pmu::{EventList, Info, PmuEvent, PmuMode};
@@ -180,36 +185,30 @@ fn release(mask: u64)
     }
 }
 
-/// Describe this hart's counters into `state`: the user counters, their
-/// width and the events they count, probed one by one. `Info::NONE` where the
-/// hart lacks Sscofpmf with its overflow interrupt delegated to S-mode
-/// (`probe_sscofpmf`), without which the firmware cannot filter a counter by
-/// privilege mode and a user reader's counts would include the kernel's
-/// execution, or where the firmware has no PMU extension or leaves no user
-/// counter. Each hart probes itself, so harts that differ describe
-/// different counters, as `SYS_PMU_INFO` reports them per CPU. On a hart
-/// with Smcntrpmf it sets the filter of `cycle` and `instret` first
-/// (`reset_fixed`), the one a refused claim's write is undone to.
+/// This hart's counters as `pmu::riscv::Layout` divides them, or why it has
+/// none the kernel takes: no Sscofpmf with its overflow interrupt delegated to
+/// S-mode (`probe_sscofpmf`), without which the firmware cannot filter a
+/// counter by privilege mode and no counter raises an overflow interrupt, or
+/// no SBI PMU extension.
 ///
 /// # Safety
-/// S-mode on the hart being initialised, with interrupts disabled.
+/// S-mode on this hart with interrupts disabled.
 #[cfg(not(test))]
-pub unsafe fn init(state: &mut ArchPmu) -> Info
+unsafe fn describe() -> Result<Layout, &'static str>
 {
     // SAFETY: S-mode with interrupts disabled (contract).
     if !unsafe { probe_sscofpmf() }
     {
-        return Info::NONE;
+        return Err("no-sscofpmf");
     }
-    let probe = sbi_call(SBI_EXT_BASE, SBI_PROBE_EXTENSION, EXT_PMU, 0, 0);
-    if probe.error != 0 || probe.value == 0
+    if !probe(EXT_PMU)
     {
-        return Info::NONE;
+        return Err("no-sbi-pmu");
     }
     let num = sbi_call(EXT_PMU, FID_NUM_COUNTERS, 0, 0, 0);
     if num.error != 0
     {
-        return Info::NONE;
+        return Err("no-sbi-pmu");
     }
     let count = usize::try_from(num.value).map_or(MAX_INDICES, |n| n.min(MAX_INDICES));
     let mut counters = [Counter {
@@ -223,7 +222,29 @@ pub unsafe fn init(state: &mut ArchPmu) -> Info
             *slot = Counter { index, info };
         }
     }
-    let layout = Layout::of(counters.iter().take(count).copied());
+    Ok(Layout::of(counters.iter().take(count).copied()))
+}
+
+/// Describe this hart's counters into `state`: the user counters, their
+/// width and the events they count, probed one by one. `Info::NONE` where the
+/// hart has no counters the kernel takes ([`describe`]), a user reader's
+/// counts then including the kernel's execution, or leaves no user counter.
+/// Each hart probes itself, so harts that differ describe different
+/// counters, as `SYS_PMU_INFO` reports them per CPU. On a hart with
+/// Smcntrpmf it sets the filter of `cycle` and `instret` first
+/// (`reset_fixed`), the one a refused claim's write is undone to.
+///
+/// # Safety
+/// S-mode on the hart being initialised, with interrupts disabled.
+#[cfg(not(test))]
+pub unsafe fn init(state: &mut ArchPmu) -> Info
+{
+    // SAFETY: S-mode with interrupts disabled (contract).
+    let Ok(layout) = (unsafe { describe() })
+    else
+    {
+        return Info::NONE;
+    };
     if layout.user == 0
     {
         return Info::NONE;
@@ -247,9 +268,144 @@ pub unsafe fn init(state: &mut ArchPmu) -> Info
     }
 }
 
+/// Whether the firmware offers SBI extension `ext`.
+#[cfg(not(test))]
+pub(super) fn probe(ext: u64) -> bool
+{
+    let ret = sbi_call(SBI_EXT_BASE, SBI_PROBE_EXTENSION, ext, 0, 0);
+    ret.error == 0 && ret.value != 0
+}
+
+/// The rate of `cycle` in cycles a second, measured once by the first hart
+/// that arms the detector and used by every hart; 0 before.
+#[cfg(not(test))]
+static CYCLE_RATE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The flags of the detector's claim: count S-mode alone.
+#[cfg(not(test))]
+const RESERVED_FLAGS: u64 = CFG_SET_MINH | CFG_SET_VUINH | CFG_SET_VSINH | CFG_SET_UINH;
+
+/// Read `cycle`, by CSR number since the kernel's target feature set does not
+/// name the counters.
+#[cfg(not(test))]
+fn read_cycle() -> u64
+{
+    let value: u64;
+    // SAFETY: an S-mode read of the read-only `cycle` CSR, which the firmware
+    // grants S-mode (`mcounteren.CY`), as the U-mode grant of
+    // `interrupts::USER_COUNTERS` needs too.
+    unsafe {
+        core::arch::asm!("csrr {}, 0xC00", out(reg) value, options(nostack, nomem));
+    }
+    value
+}
+
+/// Read `time`.
+#[cfg(not(test))]
+fn read_time() -> u64
+{
+    let value: u64;
+    // SAFETY: an S-mode read of the read-only `time` CSR.
+    unsafe {
+        core::arch::asm!("csrr {}, time", out(reg) value, options(nostack, nomem));
+    }
+    value
+}
+
+/// Measure `cycle`'s rate against `time` over about a millisecond of the
+/// discovered timebase; `None` without one.
+#[cfg(not(test))]
+fn calibrate() -> Option<u64>
+{
+    let freq = crate::platform::kernel_mmio().timebase_freq;
+    let window = freq / 1000;
+    if window == 0
+    {
+        return None;
+    }
+    let t0 = read_time();
+    let c0 = read_cycle();
+    let mut t1 = t0;
+    while t1.wrapping_sub(t0) < window
+    {
+        core::hint::spin_loop();
+        t1 = read_time();
+    }
+    let c1 = read_cycle();
+    crate::sched::hardlockup::rate(c1.wrapping_sub(c0), t1.wrapping_sub(t0), freq)
+        .filter(|&r| r != 0)
+}
+
+/// Arm the hardlockup detector on this hart: claim the kernel's counter for
+/// S-mode cycles, set its period from the measured cycle rate, and register
+/// the SBI SSE local PMU overflow event for its overflow (`sse::arm`).
+/// Returns the period in cycles.
+///
+/// # Errors
+/// Why the hart did not arm: no Sscofpmf, no SBI PMU or SSE extension, no
+/// kernel's counter or a refused claim, no rate, or a refused SSE step. The
+/// counter is released again on a refusal after its claim.
+///
+/// # Safety
+/// S-mode on this hart with interrupts disabled, once, after [`init`], and
+/// after Phase 4 allocated the SSE stacks. `_state` is this hart's, unread:
+/// the signature is the arch interface's.
+#[cfg(not(test))]
+pub unsafe fn arm_hardlockup(_state: &ArchPmu) -> Result<u64, NotArmed>
+{
+    use core::sync::atomic::Ordering;
+    // SAFETY: S-mode on this hart with interrupts disabled (contract), before
+    // it registers the event that takes the overflow interrupt's delegation.
+    let index = unsafe { describe() }
+        .and_then(|layout| layout.reserved.ok_or("no-counter"))
+        .map_err(NotArmed::because)?;
+    if !probe(super::sse::EXT_SSE)
+    {
+        return Err(NotArmed::because("no-sse"));
+    }
+    let counter = counter_info(u64::from(index))
+        .and_then(|info| Some((info.width, info.programmable()?)))
+        .ok_or(NotArmed::because("counter-info"))?;
+    let (width, offset) = counter;
+    let claimed = config_matching(1 << index, RESERVED_FLAGS, PmuEvent::Cycles);
+    if claimed != Some(u64::from(index))
+    {
+        if let Some(other) = claimed
+        {
+            release(1 << other);
+        }
+        return Err(NotArmed::because("counter-claim"));
+    }
+    let mut rate = CYCLE_RATE.load(Ordering::Relaxed);
+    if rate == 0
+    {
+        rate = calibrate().unwrap_or(0);
+        CYCLE_RATE.store(rate, Ordering::Relaxed);
+    }
+    if rate == 0
+    {
+        release(1 << index);
+        return Err(NotArmed::because("no-cycle-rate"));
+    }
+    let period = crate::sched::hardlockup::period(rate, width);
+    // SAFETY: S-mode on this hart with interrupts disabled, once, after the
+    // SSE stacks are allocated (contract); the counter is claimed above.
+    unsafe { super::sse::arm(index, offset, width, period) }
+        .inspect_err(|_| release(1 << index))?;
+    Ok(period)
+}
+
 /// Program the user counters with `events` counting in `mode`, replacing the
 /// configuration `state` holds, or release them for an empty list; the read
 /// handles go to `handles`, in the order of the events.
+///
+/// Where the hardlockup detector is armed, its counter is released first and
+/// claimed and started again after (`sse::armed_counter`), a new period: a
+/// platform that counts each event on one counter alone (QEMU counts cycles
+/// on the first counter claimed for them, `target/riscv/pmu.c`) then counts
+/// the configuration's events, and the detector's counter while no
+/// configuration counts cycles. A claim refused there disarms the detector
+/// on this hart (`sse::disarm`), which the log names.
 ///
 /// # Errors
 /// `NotSupported` for more events than `info` has counters, an event
@@ -261,6 +417,38 @@ pub unsafe fn init(state: &mut ArchPmu) -> Info
 /// hart's.
 #[cfg(not(test))]
 pub unsafe fn configure(
+    state: &mut ArchPmu,
+    info: Info,
+    events: &EventList,
+    mode: PmuMode,
+    handles: &mut [u8],
+) -> Result<(), SyscallError>
+{
+    let detector = super::sse::armed_counter();
+    if let Some(index) = detector
+    {
+        release(1 << index);
+    }
+    let result = configure_counters(state, info, events, mode, handles);
+    if let Some(index) = detector
+        && (config_matching(1 << index, RESERVED_FLAGS, PmuEvent::Cycles) != Some(index)
+            || !super::sse::restart())
+    {
+        release(1 << index);
+        // SAFETY: S-mode on this hart with interrupts disabled, in syscall
+        // context (contract).
+        unsafe { super::sse::disarm() };
+        crate::kprintln!(
+            "hardlockup: cpu{} disarmed reason=counter-claim",
+            super::cpu::current_cpu()
+        );
+    }
+    result
+}
+
+/// [`configure`]'s programming of the user counters.
+#[cfg(not(test))]
+fn configure_counters(
     state: &mut ArchPmu,
     info: Info,
     events: &EventList,

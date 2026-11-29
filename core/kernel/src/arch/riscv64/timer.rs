@@ -220,7 +220,40 @@ pub fn handle_tick()
 #[cfg(not(test))]
 pub fn current_tick() -> u64
 {
-    let Some(us) = elapsed_us()
+    tick_at(clock_now())
+}
+
+/// Test stub — host tests have no `time` CSR.
+#[cfg(test)]
+pub fn current_tick() -> u64
+{
+    0
+}
+
+/// The clock [`current_tick`] counts, read raw: the `time` CSR. A stamp
+/// taken on a hot path, which a reader converts with [`tick_at`] when it
+/// needs the tick, pays a CSR read and none of `current_tick`'s divisions.
+#[cfg(not(test))]
+#[inline]
+pub fn clock_now() -> u64
+{
+    read_time()
+}
+
+/// Test stub — host tests have no `time` CSR.
+#[cfg(test)]
+pub fn clock_now() -> u64
+{
+    0
+}
+
+/// The tick [`current_tick`] returns when the clock reads `clock`, a value
+/// [`clock_now`] returned: 0 before `init()`, and for a clock value from
+/// before it.
+#[cfg(not(test))]
+pub fn tick_at(clock: u64) -> u64
+{
+    let Some(us) = us_at(clock)
     else
     {
         return 0;
@@ -235,7 +268,7 @@ pub fn current_tick() -> u64
 
 /// Test stub — host tests have no `time` CSR.
 #[cfg(test)]
-pub fn current_tick() -> u64
+pub fn tick_at(_clock: u64) -> u64
 {
     0
 }
@@ -254,13 +287,21 @@ pub fn ticks_per_second() -> u64
 #[cfg(not(test))]
 pub fn elapsed_us() -> Option<u64>
 {
+    us_at(read_time())
+}
+
+/// Microseconds from `init()` to the `time` CSR value `time`, or `None`
+/// before `init()`.
+#[cfg(not(test))]
+fn us_at(time: u64) -> Option<u64>
+{
     let boot = BOOT_TIME_TICKS.load(Ordering::Relaxed);
     if boot == 0
     {
         return None;
     }
     let freq = TIMEBASE_FREQ_HZ.load(Ordering::Relaxed);
-    Some(ticks_to_us(read_time().saturating_sub(boot), freq))
+    Some(ticks_to_us(time.saturating_sub(boot), freq))
 }
 
 /// Busy-wait for approximately `us` microseconds using the `time` CSR.

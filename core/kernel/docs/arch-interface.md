@@ -765,6 +765,11 @@ pub unsafe fn init_ap(period_us: u64);
 pub fn current_tick() -> u64;
 pub fn ticks_per_second() -> u64;
 
+/// That clock read raw, and the tick `current_tick` returns at a raw value:
+/// a hot-path stamp reads the clock alone and a reader converts it.
+pub fn clock_now() -> u64;
+pub fn tick_at(clock: u64) -> u64;
+
 /// Microseconds elapsed since timer init, if available; busy-wait helper.
 pub fn elapsed_us() -> Option<u64>;
 pub fn delay_us(us: u64);

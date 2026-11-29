@@ -725,7 +725,40 @@ pub extern "C" fn timer_isr()
 #[cfg(not(test))]
 pub fn current_tick() -> u64
 {
-    let Some(us) = elapsed_us()
+    tick_at(clock_now())
+}
+
+/// Test stub — host tests have no TSC calibration.
+#[cfg(test)]
+pub fn current_tick() -> u64
+{
+    0
+}
+
+/// The clock [`current_tick`] counts, read raw: the TSC. A stamp taken on a
+/// hot path, which a reader converts with [`tick_at`] when it needs the
+/// tick, pays a counter read and none of `current_tick`'s divisions.
+#[cfg(not(test))]
+#[inline]
+pub fn clock_now() -> u64
+{
+    read_tsc()
+}
+
+/// Test stub — host tests have no TSC.
+#[cfg(test)]
+pub fn clock_now() -> u64
+{
+    0
+}
+
+/// The tick [`current_tick`] returns when the clock reads `clock`, a value
+/// [`clock_now`] returned: 0 before calibration, and for a clock value from
+/// before it.
+#[cfg(not(test))]
+pub fn tick_at(clock: u64) -> u64
+{
+    let Some(us) = us_at(clock)
     else
     {
         return 0;
@@ -740,7 +773,7 @@ pub fn current_tick() -> u64
 
 /// Test stub — host tests have no TSC calibration.
 #[cfg(test)]
-pub fn current_tick() -> u64
+pub fn tick_at(_clock: u64) -> u64
 {
     0
 }
@@ -760,7 +793,15 @@ pub fn ticks_per_second() -> u64
 #[cfg(not(test))]
 pub fn elapsed_us() -> Option<u64>
 {
+    us_at(read_tsc())
+}
+
+/// Microseconds from timer calibration to the TSC value `tsc`, or `None`
+/// before calibration.
+#[cfg(not(test))]
+fn us_at(tsc: u64) -> Option<u64>
+{
     let per_us = TSC_PER_US.load(Ordering::Relaxed);
     let boot = BOOT_TSC.load(Ordering::Relaxed);
-    read_tsc().saturating_sub(boot).checked_div(per_us)
+    tsc.saturating_sub(boot).checked_div(per_us)
 }

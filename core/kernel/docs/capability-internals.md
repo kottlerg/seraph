@@ -876,7 +876,10 @@ The principal kernel-internal owners:
 - **Syscall pins.** Every syscall that resolves a handle to use the object it names
   holds a reference on that object for as long as it uses it: `syscall::pin_slot` (and
   `lookup_cap` through it) takes it under the slot's CSpace lock and returns it as a
-  `syscall::PinnedCap`, whose drop releases it through `cap::object::release_ref`. A
+  `syscall::PinnedCap`, whose drop releases it through `cap::object::release_ref`, or whose
+  `release` makes the decrement alone and hands a last reference's teardown
+  (`cap::object::LastRef`) to its caller, which runs it later in the same syscall (`sys_ipc_call`,
+  once its direct switch's reservation is settled). A
   release that drops the last reference queues a `Thread`, `CSpace`, or `AddressSpace` for
   this CPU's deferred reclaim (it may be bound to the running thread) and frees any other
   type in place. A pin is dropped before its syscall parks (the pin-before-park rule of

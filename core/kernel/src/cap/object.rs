@@ -3188,44 +3188,106 @@ unsafe fn deferred_link(ptr: NonNull<KernelObjectHeader>) -> *mut *mut KernelObj
 #[cfg(not(test))]
 pub unsafe fn release_ref(obj: NonNull<KernelObjectHeader>)
 {
-    // SAFETY: the caller owns an outstanding reference on obj, so it is live
-    // until this decrement.
-    if unsafe { obj.as_ref().dec_ref() } != 0
+    // SAFETY: the caller owns an outstanding reference on obj (contract).
+    if let Some(last) = unsafe { LastRef::release(obj) }
     {
-        return;
+        // SAFETY: the lock and context preconditions are this function's.
+        unsafe { last.teardown() };
     }
-    // SAFETY: refcount reached 0; nothing else references the object, apart
-    // from a `CSpace` wrapper's arena pages' `owner` back-pointer, used only
-    // for `cs_pool.lock` and `arena_free` (`free_arena_chunk`).
-    match unsafe { obj.as_ref().obj_type }
+}
+
+/// The teardown an object owes once its last reference is gone: the second
+/// half of [`release_ref`], held by the one caller whose decrement dropped
+/// that reference.
+///
+/// [`Self::release`] makes the decrement and returns the teardown only to
+/// the caller the decrement's own result names (the count reaching 0), so an
+/// object has exactly one owner of its teardown and nothing reads the count
+/// again to decide it. A caller that must order other work before the
+/// teardown's interrupt windows (the call's direct switch, `sys_ipc_call`)
+/// makes the decrement, then that work, then the teardown; every other
+/// caller uses [`release_ref`].
+#[must_use = "an object whose last reference is gone is freed only by its teardown"]
+pub struct LastRef
+{
+    obj: NonNull<KernelObjectHeader>,
+}
+
+impl LastRef
+{
+    /// Release one reference on `obj` that the caller owns
+    /// ([`KernelObjectHeader::dec_ref`]), and return the object's teardown
+    /// when it was the last. Opens no interrupt window: a decrement that
+    /// finds a sole-reference observer bound only marks the table and posts
+    /// return work.
+    ///
+    /// # Safety
+    /// `obj` carries an outstanding reference the caller owns, which this
+    /// call consumes.
+    #[inline]
+    pub unsafe fn release(obj: NonNull<KernelObjectHeader>) -> Option<Self>
     {
-        ObjectType::Thread | ObjectType::CSpaceObj | ObjectType::AddressSpace =>
+        // SAFETY: the caller owns an outstanding reference on obj, so it is
+        // live until this decrement.
+        Self::release_in(unsafe { obj.as_ref() }, &crate::cap::sole_reference::TABLE)
+    }
+
+    /// [`Self::release`] on a live `header`, against the sole-reference
+    /// `table` its observers are bound in.
+    #[inline]
+    pub(crate) fn release_in(
+        header: &KernelObjectHeader,
+        table: &crate::cap::sole_reference::SoleReferenceTable,
+    ) -> Option<Self>
+    {
+        (header.dec_ref_in(table) == 0).then(|| Self {
+            obj: NonNull::from(header),
+        })
+    }
+
+    /// Free the object: queue a `Thread`, `CSpace` or `AddressSpace` for
+    /// this CPU's deferred reclaim, and free every other type in place
+    /// ([`dealloc_object`]), which may open interrupt windows.
+    ///
+    /// # Safety
+    /// The context and lock preconditions of [`release_ref`].
+    #[cfg(not(test))]
+    pub unsafe fn teardown(self)
+    {
+        let obj = self.obj;
+        // SAFETY: refcount reached 0; nothing else references the object, apart
+        // from a `CSpace` wrapper's arena pages' `owner` back-pointer, used only
+        // for `cs_pool.lock` and `arena_free` (`free_arena_chunk`).
+        match unsafe { obj.as_ref().obj_type }
         {
-            // SAFETY: refcount 0, exclusively owned (but for a `CSpace`
-            // wrapper's arena-page `owner` back-pointer, which
-            // `push_deferred_reclaim` allows), a linkable type; the CPU is
-            // stable (syscall context with interrupts disabled, or the
-            // pinned idle thread's drain, per the contract).
-            unsafe { push_deferred_reclaim(obj) };
-        }
-        ObjectType::Memory
-        | ObjectType::Mmio
-        | ObjectType::Interrupt
-        | ObjectType::IoPort
-        | ObjectType::SchedControl
-        | ObjectType::Endpoint
-        | ObjectType::Notification
-        | ObjectType::EventQueue
-        | ObjectType::WaitSet
-        | ObjectType::SbiControl
-        | ObjectType::EntropyControl
-        | ObjectType::KernelLog
-        | ObjectType::PmuControl
-        | ObjectType::ArenaPage =>
-        {
-            // SAFETY: refcount 0; no other references exist; no lock held
-            // (contract).
-            unsafe { dealloc_object(obj) };
+            ObjectType::Thread | ObjectType::CSpaceObj | ObjectType::AddressSpace =>
+            {
+                // SAFETY: refcount 0, exclusively owned (but for a `CSpace`
+                // wrapper's arena-page `owner` back-pointer, which
+                // `push_deferred_reclaim` allows), a linkable type; the CPU is
+                // stable (syscall context with interrupts disabled, or the
+                // pinned idle thread's drain, per the contract).
+                unsafe { push_deferred_reclaim(obj) };
+            }
+            ObjectType::Memory
+            | ObjectType::Mmio
+            | ObjectType::Interrupt
+            | ObjectType::IoPort
+            | ObjectType::SchedControl
+            | ObjectType::Endpoint
+            | ObjectType::Notification
+            | ObjectType::EventQueue
+            | ObjectType::WaitSet
+            | ObjectType::SbiControl
+            | ObjectType::EntropyControl
+            | ObjectType::KernelLog
+            | ObjectType::PmuControl
+            | ObjectType::ArenaPage =>
+            {
+                // SAFETY: refcount 0; no other references exist; no lock held
+                // (contract).
+                unsafe { dealloc_object(obj) };
+            }
         }
     }
 }
@@ -6403,6 +6465,49 @@ mod tests
         assert!(h.inc_ref_if_live());
         assert_eq!(h.ref_count.load(Ordering::Relaxed), 2);
         assert_eq!(h.dec_ref(), 1);
+    }
+
+    // Defect guarded: a split release whose teardown goes to a caller other
+    // than the one whose decrement dropped the last reference (or to two
+    // callers) frees a live object or frees one twice; the call's direct
+    // switch orders its teardown after the pass by this split
+    // (`syscall::ipc::finish_call`).
+    #[test]
+    fn a_split_release_gives_the_teardown_to_the_last_release_alone()
+    {
+        let table = crate::cap::sole_reference::SoleReferenceTable::new();
+        let h = KernelObjectHeader::new(ObjectType::Endpoint);
+        h.ref_count.store(3, Ordering::Relaxed);
+        assert!(LastRef::release_in(&h, &table).is_none());
+        assert!(LastRef::release_in(&h, &table).is_none());
+        let last = LastRef::release_in(&h, &table).expect("the third of three releases is last");
+        assert_eq!(last.obj, NonNull::from(&h));
+        assert_eq!(h.ref_count.load(Ordering::Relaxed), 0);
+    }
+
+    // The same guarantee under racing releases: of N threads each dropping one
+    // of N references, exactly one receives the teardown.
+    #[test]
+    fn racing_split_releases_yield_exactly_one_teardown()
+    {
+        const N: u32 = 8;
+        for _ in 0..200
+        {
+            let table = crate::cap::sole_reference::SoleReferenceTable::new();
+            let h = KernelObjectHeader::new(ObjectType::Endpoint);
+            h.ref_count.store(N, Ordering::Relaxed);
+            let owners = std::thread::scope(|s| {
+                let handles: Vec<_> = (0..N)
+                    .map(|_| s.spawn(|| LastRef::release_in(&h, &table).is_some()))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|j| usize::from(j.join().unwrap()))
+                    .sum::<usize>()
+            });
+            assert_eq!(owners, 1);
+            assert_eq!(h.ref_count.load(Ordering::Relaxed), 0);
+        }
     }
 
     /// A model kernel object for the cascade tests: a real header followed by

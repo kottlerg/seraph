@@ -29,7 +29,8 @@
 //! It then kills logdisk through the debug authority, as `timed_rtc_restart`
 //! kills timed, and waits for svcmgr's restart of it (`restart =
 //! on_failure`). A start line is written to the files alone, never through
-//! logd, so the first file past the killed logdisk's start file that opens
+//! logd, so the first file past the killed logdisk's start file (past the
+//! oldest file held, once the count kept has deleted that one) that opens
 //! with one is the restarted logdisk's: the file before it is the newest the
 //! killed one left, and stays as it was, unless the count kept has since
 //! deleted it, while a line the phase sends after the restart reaches the
@@ -324,13 +325,17 @@ pub fn logdisk_phase(caps: &Caps)
     check_lines(&held, run);
 
     // The running logdisk's start file: no file past it opens with a start
-    // line until a restart writes one.
-    let started = held
-        .iter()
-        .rev()
-        .find(|(_, text)| opens_with_start(text))
-        .map(|(n, _)| *n)
-        .expect("logdisk: no file opens with the running logdisk's start line");
+    // line until a restart writes one. When the count kept has deleted it,
+    // every file held is the running logdisk's, and the search starts below
+    // the oldest.
+    let started = match held.iter().rev().find(|(_, text)| opens_with_start(text))
+    {
+        Some((n, _)) => *n,
+        None => held
+            .first()
+            .map(|(n, _)| n.saturating_sub(1))
+            .expect("logdisk: no file held"),
+    };
     let killed = super::crash::badge_named(authority, NAME)
         .expect("logdisk: LIST_PROCESSES lists no logdisk");
     super::logd_sinks::kill(authority, killed, "logdisk");

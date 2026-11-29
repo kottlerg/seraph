@@ -273,18 +273,13 @@ impl Journal
             .ok_or_else(|| io::Error::other("the log file is not open"))
     }
 
-    /// Write `bytes` to the file written, in a new file when a write to it
-    /// failed; a failure closes the file and leaves it to the cut it may
-    /// hold.
+    /// Write `bytes` to the file written; a failure closes the file and
+    /// leaves it to the cut it may hold, and the next page goes to a new file.
     fn write(&mut self, bytes: &[u8]) -> io::Result<()>
     {
         if bytes.is_empty()
         {
             return Ok(());
-        }
-        if self.cut
-        {
-            self.rotate()?;
         }
         let written = self.file()?.write_all(bytes);
         match written
@@ -347,6 +342,12 @@ impl Output for Journal
     /// itself.
     fn append(&mut self, lines: &[u8]) -> io::Result<()>
     {
+        // After a failed write the page starts a new file, and its sizes count
+        // from that file's.
+        if self.cut && !lines.is_empty()
+        {
+            self.rotate()?;
+        }
         let mut start = 0;
         let mut size = self.size;
         let mut at = 0;
@@ -825,8 +826,10 @@ mod tests
     }
 
     // Defect caught: a page written after a failed write appended to the file
-    // the failure may have cut, which would leave a torn line inside it, or a
-    // failed rotation leaving a gap in the numbers.
+    // the failure may have cut, which would leave a torn line inside it; such a
+    // page sized against the failed file's size, which near the bound rotated
+    // twice and left an empty file; or a failed rotation leaving a gap in the
+    // numbers.
     #[test]
     fn a_failed_write_leaves_its_file_for_a_new_one()
     {
@@ -861,6 +864,20 @@ mod tests
             fs::read_to_string(dir.join("3.log")).unwrap().as_bytes(),
             &lines(7, 1, 100)[..]
         );
+        // A failure within a page of the bound: the next page, whose last line
+        // would pass the bound in the failed file but not in a new one, goes
+        // whole to the next file.
+        journal.append(&lines(8, 39, 100)).unwrap();
+        assert_eq!(journal.number(), 3);
+        journal.file = Some(File::open(dir.join("3.log")).unwrap());
+        assert!(journal.append(&lines(47, 1, 50)).is_err());
+        journal.append(&lines(48, 3, 40)).unwrap();
+        assert_eq!(journal.number(), 4);
+        assert_eq!(
+            fs::read_to_string(dir.join("4.log")).unwrap().as_bytes(),
+            &lines(48, 3, 40)[..]
+        );
+        assert!(!dir.join("5.log").exists());
     }
 
     /// An output that keeps what it is written, or refuses it.

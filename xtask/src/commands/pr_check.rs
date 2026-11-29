@@ -66,7 +66,6 @@ pub struct Patterns
     delta_statement: Regex,
     negation: Regex,
     placeholder: Regex,
-    embed: Regex,
     release_notes: Regex,
 }
 
@@ -121,7 +120,6 @@ impl Patterns
             negation: Regex::new(r"(?i)(?:\bnot|n't)\W+(?:\w+\W+){0,2}$")?,
             // A template placeholder, `<…>`, which may span lines.
             placeholder: Regex::new(r"<[^<>]*>")?,
-            embed: Regex::new(r"include_str!|include_bytes!|global_asm!")?,
             release_notes: Regex::new(r"^docs/releases/v\d+\.\d+\.\d+\.md$")?,
         })
     }
@@ -1072,35 +1070,29 @@ pub fn own_delta_changes(delta: &str, incoming: &str) -> Vec<Change>
 }
 
 /// The changed paths (`names`, one per line) that a tracked source embeds
-/// with `include_str!`, `include_bytes!`, or `global_asm!` (`embeds`, the
-/// source lines that carry one of those macros): build input, not comment or
+/// with `include_str!` or `include_bytes!` (`embedded`, the files the
+/// tracked sources embed, `crate::embeds`): build input, not comment or
 /// Markdown (docs/testing.md § Coverage tiers).
-pub fn embedded_paths(pat: &Patterns, names: &str, embeds: &str) -> Vec<String>
+pub fn embedded_paths(names: &str, embedded: &[String]) -> Vec<String>
 {
     names
         .lines()
-        .filter(|name| !name.is_empty())
-        .filter(|name| {
-            let file = name.rsplit('/').next().unwrap_or(name);
-            embeds
-                .lines()
-                .any(|line| pat.embed.is_match(line) && line.contains(file))
-        })
+        .filter(|name| !name.is_empty() && embedded.iter().any(|e| e == name))
         .map(str::to_owned)
         .collect()
 }
 
-/// The lines of the tracked Rust sources at `head` that embed a file. `git
-/// grep` exits 1 when nothing matches, which is an empty result, not a
-/// failure.
-fn embed_lines(root: &Path, head: &str) -> Result<String>
+/// The files the tracked Rust sources at `head` embed, each a repository
+/// path, read from each source that names an embedding macro. `git grep`
+/// exits 1 when nothing matches, which is an empty result, not a failure.
+fn embedded_at(root: &Path, head: &str) -> Result<Vec<String>>
 {
     let output = Command::new("git")
         .args([
             "grep",
-            "-h",
+            "-l",
             "-E",
-            "include_str!|include_bytes!|global_asm!",
+            "include_(str|bytes)",
             head,
             "--",
             "*.rs",
@@ -1108,15 +1100,27 @@ fn embed_lines(root: &Path, head: &str) -> Result<String>
         .current_dir(root)
         .output()
         .context("failed to launch git grep")?;
-    match output.status.code()
+    let sources = match output.status.code()
     {
-        Some(0) => Ok(String::from_utf8_lossy(&output.stdout).into_owned()),
-        Some(1) => Ok(String::new()),
+        Some(0) => String::from_utf8_lossy(&output.stdout).into_owned(),
+        Some(1) => String::new(),
         _ => bail!(
             "git grep failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         ),
+    };
+    let mut embedded = Vec::new();
+    for line in sources.lines()
+    {
+        // `git grep` over a tree names each file `<tree>:<path>`.
+        let path = line
+            .strip_prefix(head)
+            .and_then(|l| l.strip_prefix(':'))
+            .unwrap_or(line);
+        let text = git(root, &["show", &format!("{head}:{path}")])?;
+        embedded.extend(crate::embeds::embedded_by(path, &text));
     }
+    Ok(embedded)
 }
 
 /// Where the validated head a body states stands relative to the PR head.
@@ -1314,7 +1318,7 @@ fn diff_u0(root: &Path, from: &str, to: &str, paths: &[&str]) -> Result<String>
 /// The delta from `validated` to `head` when no merge of the base branch lies
 /// between them: its non-comment changes and its build-embedded files,
 /// Markdown aside.
-fn read_delta(pat: &Patterns, root: &Path, validated: &str, head: &str) -> Result<Delta>
+fn read_delta(root: &Path, validated: &str, head: &str) -> Result<Delta>
 {
     let diff = diff_u0(root, validated, head, &[".", NOT_MARKDOWN])?;
     let names = git(
@@ -1323,7 +1327,7 @@ fn read_delta(pat: &Patterns, root: &Path, validated: &str, head: &str) -> Resul
     )?;
     Ok(Delta {
         changes: non_comment_changes(&diff),
-        embedded: embedded_paths(pat, &names, &embed_lines(root, head)?),
+        embedded: embedded_paths(&names, &embedded_at(root, head)?),
         moved: true,
         synced: false,
     })
@@ -1334,7 +1338,6 @@ fn read_delta(pat: &Patterns, root: &Path, validated: &str, head: &str) -> Resul
 /// compared by `own_change_difference`, so that what the merge brings from
 /// the base branch is not counted as the PR's.
 fn read_synced_delta(
-    pat: &Patterns,
     root: &Path,
     (validated, validated_base): (&str, &str),
     (head, head_base): (&str, &str),
@@ -1371,7 +1374,7 @@ fn read_synced_delta(
         .collect();
     names.sort_unstable();
     names.dedup();
-    let embedded = embedded_paths(pat, &names.join("\n"), &embed_lines(root, head)?);
+    let embedded = embedded_paths(&names.join("\n"), &embedded_at(root, head)?);
     // The mode header of an added or a deleted file, by kind.
     let file_mode = |c: &Change| {
         FILE_MODE
@@ -1470,11 +1473,11 @@ fn check_validated_head(
                 let (validated_base, head_base) = (validated_base.trim(), head_base.trim());
                 let delta = if validated_base == head_base
                 {
-                    read_delta(pat, root, &validated, head)?
+                    read_delta(root, &validated, head)?
                 }
                 else
                 {
-                    read_synced_delta(pat, root, (&validated, validated_base), (head, head_base))?
+                    read_synced_delta(root, (&validated, validated_base), (head, head_base))?
                 };
                 delta_diags(pat, body, &validated, &delta)
             }
@@ -2554,7 +2557,6 @@ mod tests
         // A placeholder spans lines and holds no angle bracket.
         assert_eq!(whole(&p.placeholder, "<a\nb>"), some("<a\nb>"));
         assert_eq!(whole(&p.placeholder, "x <a <b> c>"), some("<b>"));
-        assert!(p.embed.is_match("include_bytes!(\"x\")"));
         assert!(p.release_notes.is_match("docs/releases/v0.1.5.md"));
         assert!(!p.release_notes.is_match("docs/releases/v0.1.5.md.bak"));
         assert!(!p.release_notes.is_match("docs/releases/template.md"));
@@ -3609,10 +3611,26 @@ mod tests
     #[test]
     fn a_changed_file_a_build_embeds_is_build_input()
     {
-        let embeds = "const HELP: &str = include_str!(\"../docs/help.md\");\nlet x = 1;\n";
-        let names = "docs/help.md\ndocs/other.md\n";
-        assert_eq!(embedded_paths(&pat(), names, embeds), ["docs/help.md"]);
-        assert_eq!(embedded_paths(&pat(), names, ""), [] as [String; 0]);
+        let embedded = crate::embeds::embedded_by(
+            "tool/src/help.rs",
+            "const HELP: &str = include_str!(\"../docs/help.md\");\n",
+        );
+        let names = "tool/docs/help.md\ntool/docs/other.md\n";
+        assert_eq!(embedded_paths(names, &embedded), ["tool/docs/help.md"]);
+        assert_eq!(embedded_paths(names, &[]), [] as [String; 0]);
+        // A changed lib.rs beside a lib.rs that embeds another file is not
+        // embedded: the name a line holds is not the file it embeds.
+        let embedded = crate::embeds::embedded_by(
+            "services/init/log-levels/src/lib.rs",
+            "let c = include_str!(\"../../log-levels.conf\");\n",
+        );
+        assert_eq!(
+            embedded_paths(
+                "shared/ipc/src/lib.rs\nservices/init/log-levels.conf\n",
+                &embedded
+            ),
+            ["services/init/log-levels.conf"]
+        );
     }
 
     #[test]

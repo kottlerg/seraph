@@ -280,6 +280,22 @@ fn path_span(span: &str) -> Option<&str>
         .then(|| span.trim_end_matches('/'))
 }
 
+/// The extensions of the files a scope block names: source, assembly,
+/// linker script, manifest and document files.
+const FILE_EXTENSIONS: [&str; 10] = ["rs", "S", "s", "ld", "c", "h", "toml", "md", "json", "conf"];
+
+/// Whether a span is a file name with no directory (`dmar.rs`): no `/`,
+/// no whitespace, and one of [`FILE_EXTENSIONS`]. It names no repository
+/// path, so a scope block that holds one leaves its file out of the audit.
+fn bare_file_name(span: &str) -> bool
+{
+    !span.contains('/')
+        && !span.contains(char::is_whitespace)
+        && span
+            .rsplit_once('.')
+            .is_some_and(|(stem, ext)| !stem.is_empty() && FILE_EXTENSIONS.contains(&ext))
+}
+
 /// The word a span names when it is an identifier or a path of identifiers
 /// (`a::b::c` names `c`).
 fn identifier(span: &str) -> Option<&str>
@@ -364,58 +380,74 @@ fn expand(tree: &dyn Tree, span: &str) -> Option<Vec<String>>
 /// Resolve every item's references against the tree.
 fn resolve(section: &mut Section, tree: &dyn Tree)
 {
-    for item in section.blocks.iter_mut().flat_map(|b| b.items.iter_mut())
+    for block in &mut section.blocks
     {
-        let spans: Vec<String> = code_spans(&item.text)
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        for span in &spans
+        for item in &mut block.items
         {
-            let Some(path) = path_span(span)
-            else
+            resolve_item(item, &block.label, tree);
+        }
+    }
+}
+
+/// Resolve one item of the block `label` names against the tree. In a block
+/// whose files are the audit's scope ([`SCOPED_LABELS`]), a bare file name is
+/// a reference that resolves to nothing.
+fn resolve_item(item: &mut Item, label: &str, tree: &dyn Tree)
+{
+    let scoped = SCOPED_LABELS.contains(&label);
+    let spans: Vec<String> = code_spans(&item.text)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    for span in &spans
+    {
+        let Some(path) = path_span(span)
+        else
+        {
+            if scoped && bare_file_name(span)
             {
-                continue;
-            };
-            match expand(tree, path)
+                item.unresolved.push(span.clone());
+            }
+            continue;
+        };
+        match expand(tree, path)
+        {
+            Some(paths) =>
             {
-                Some(paths) =>
+                for p in paths
                 {
-                    for p in paths
+                    if !item.files.contains(&p) && tree.text(&p).is_some()
                     {
-                        if !item.files.contains(&p) && tree.text(&p).is_some()
-                        {
-                            item.files.push(p);
-                        }
+                        item.files.push(p);
                     }
                 }
-                None => item.unresolved.push(span.clone()),
             }
+            None => item.unresolved.push(span.clone()),
         }
-        let targets: Vec<String> = link_targets(&item.text)
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        for target in targets
+    }
+    let targets: Vec<String> = link_targets(&item.text)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    for target in targets
+    {
+        if expand(tree, &link_path(&target)).is_none()
         {
-            if expand(tree, &link_path(&target)).is_none()
-            {
-                item.unresolved.push(target);
-            }
+            item.unresolved.push(target);
         }
-        if item.files.is_empty()
+    }
+    if item.files.is_empty()
+    {
+        return;
+    }
+    let texts: Vec<String> = item.files.iter().filter_map(|f| tree.text(f)).collect();
+    for span in spans.iter().filter(|s| path_span(s).is_none())
+    {
+        if let Some(word) = identifier(span)
+            && !texts.iter().any(|t| has_word(t, word))
+            && !item.unlocated.contains(span)
         {
-            continue;
-        }
-        let texts: Vec<String> = item.files.iter().filter_map(|f| tree.text(f)).collect();
-        for span in spans.iter().filter(|s| path_span(s).is_none())
-        {
-            if let Some(word) = identifier(span)
-                && !texts.iter().any(|t| has_word(t, word))
-                && !item.unlocated.contains(span)
-            {
-                item.unlocated.push(span.clone());
-            }
+            item.unlocated.push(span.clone());
         }
     }
 }
@@ -1218,6 +1250,35 @@ mod tests
         resolve(&mut s, &tree());
         assert_eq!(s.blocks[5].items[0].unresolved, Vec::<String>::new());
         assert_eq!(unresolved(&s), ["Mitigations#3", "Mitigations#4"]);
+    }
+
+    // Defect caught: a bare file name in a scope block (`dmar.rs`) dropped
+    // without a report, so its file left the audit's scope unseen; or one in
+    // a block that is no scope refused.
+    #[test]
+    fn a_bare_file_name_in_a_scope_block_is_unresolved()
+    {
+        assert!(bare_file_name("dmar.rs"));
+        assert!(!bare_file_name("a/dmar.rs"));
+        assert!(!bare_file_name("parse_header"));
+        assert!(!bare_file_name("v0.1.6"));
+        let doc = DOC
+            .replace(
+                "(`resolve_lba` in `b/main.rs`)",
+                "(`resolve_lba` in `b/main.rs` and `dmar.rs`)",
+            )
+            .replace(
+                "- Overlap is unchecked.",
+                "- Overlap in `rimt.rs` is unchecked.",
+            );
+        let mut s = parse_section(&doc, "Disk Images").unwrap();
+        resolve(&mut s, &tree());
+        assert_eq!(s.blocks[3].items[1].unresolved, ["dmar.rs"]);
+        assert_eq!(s.blocks[5].items[0].unresolved, Vec::<String>::new());
+        assert_eq!(
+            unresolved(&s),
+            ["Mitigations#2", "Mitigations#3", "Mitigations#4"]
+        );
     }
 
     // Defect caught: a mitigation with no file, or a dangling reference,

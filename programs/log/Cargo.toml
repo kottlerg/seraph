@@ -23,13 +23,19 @@ test = false
 ipc = { path = "../../shared/ipc" }
 # `parse_level`: `--level` takes the keywords of a service's log level.
 log = { path = "../../shared/log" }
+# The slot table, the ascending walk and the follower's kernel objects.
+log-follow = { path = "../../shared/log-follow" }
 # The console format logd's sinks write, which `log` writes too.
 logd-codec = { path = "../../services/logd/codec" }
 
 [target.'cfg(target_os = "seraph")'.dependencies]
-# Follow's Notification, event queue and wait set, and the token's observer.
-syscall = { path = "../../shared/syscall" }
+# `SyscallError::OutOfMemory`, the error of a follower memmgr funds no
+# objects for.
 syscall-abi = { path = "../../abi/syscall" }
+
+[dev-dependencies]
+# The fake logd the walks are tested against.
+log-follow = { path = "../../shared/log-follow", features = ["fake"] }
 
 [lints]
 workspace = true

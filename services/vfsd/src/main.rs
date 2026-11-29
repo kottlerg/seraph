@@ -163,7 +163,7 @@ fn log_boot_device(device: &ipc::vfsd_bootstrap::BootDevice)
     match device.esp
     {
         Some(esp) => std::os::seraph::log!(
-            "boot ESP: GPT partition {} at block {} ({} blocks)",
+            "boot ESP: partition={} first_block={} blocks={}",
             esp.partition_number,
             esp.start_lba,
             esp.size_lba
@@ -361,7 +361,7 @@ fn main() -> !
     // Hold every block device devmgr serves and parse each one's GPT: the
     // boot disk is found among them, and a statement may name a partition on
     // any of them.
-    std::os::seraph::log!("querying devmgr for block devices");
+    std::os::seraph::log!(debug: "querying devmgr for block devices");
     let disks = discovery.discover(ipc_buf);
     if disks.is_empty()
     {
@@ -384,7 +384,7 @@ fn main() -> !
     let Some(namespace_ep) = std::os::seraph::create_endpoint()
     else
     {
-        std::os::seraph::log!(error: "FATAL: cannot create namespace endpoint");
+        std::os::seraph::log!(error: "FATAL: namespace endpoint creation failed");
         idle_loop();
     };
 
@@ -400,7 +400,7 @@ fn main() -> !
         syscall::cap_derive_badge(namespace_ep, syscall::RIGHTS_EP_SEND, badge)
     else
     {
-        std::os::seraph::log!(error: "FATAL: vfsd internal system-root cap derive failed");
+        std::os::seraph::log!(error: "FATAL: internal system-root cap derive failed");
         idle_loop();
     };
 
@@ -439,7 +439,7 @@ fn main() -> !
     // promptly rather than blocking forever.
     if !self_mount(runtime, ipc_buf)
     {
-        std::os::seraph::log!(warn: "root unavailable; system-root requests will fail");
+        std::os::seraph::log!(warn: "root not mounted");
     }
 
     // Spawn the service threads. Each runs the same recv/dispatch loop on
@@ -463,7 +463,7 @@ fn main() -> !
     // process (docs/process-lifecycle.md § Exit reason). A death or a class
     // change from before the loop starts stays pending in the set, so the
     // loop acts on it once it waits.
-    std::os::seraph::log!("entering the watch loop");
+    std::os::seraph::log!(debug: "entering the watch loop");
     watch::watch_loop(runtime)
 }
 
@@ -943,7 +943,7 @@ fn fallthrough_call(fallthrough: u64, msg: &IpcMessage, ipc_buf: *mut u64) -> Op
         {
             std::os::seraph::log!(
                 warn: "root fs did not answer a fall-through call within \
-                 {FALLTHROUGH_TIMEOUT_MS} ms; answering IoError"
+                 {FALLTHROUGH_TIMEOUT_MS} ms"
             );
             Some(IpcMessage::new(NsError::IoError.as_label()))
         }
@@ -1401,7 +1401,7 @@ fn resolve_role(
     let Some(boot) = rt.boot_disk
     else
     {
-        std::os::seraph::log!(warn: "{want}: no boot disk, so no partition takes the role");
+        std::os::seraph::log!(warn: "{want}: no partition: no boot disk");
         return Err(gpt::GptLookupError::NotFound);
     };
     let named = want
@@ -1588,7 +1588,7 @@ fn read_statement(root_cap: u64, ipc_buf: *mut u64) -> storage_statement::Statem
     let Some(walked) = walked
     else
     {
-        std::os::seraph::log!("storage statement {path}: none; no partition named");
+        std::os::seraph::log!("storage statement {path}: none");
         return storage_statement::Statement::new();
     };
     let data = match std::os::seraph::read_verified(
@@ -1602,7 +1602,7 @@ fn read_statement(root_cap: u64, ipc_buf: *mut u64) -> storage_statement::Statem
         Err(e) =>
         {
             std::os::seraph::log!(
-                warn: "storage statement {path}: procmgr's verified read refused it ({:?}); no partition named",
+                warn: "storage statement {path}: procmgr's verified read refused it ({:?})",
                 e.kind()
             );
             return storage_statement::Statement::new();
@@ -1630,7 +1630,7 @@ fn read_statement(root_cap: u64, ipc_buf: *mut u64) -> storage_statement::Statem
         }
         Err(e) =>
         {
-            std::os::seraph::log!(warn: "storage statement {path}: refused, {e}; no partition named");
+            std::os::seraph::log!(warn: "storage statement {path}: refused, {e}");
             storage_statement::Statement::new()
         }
     }
@@ -1668,10 +1668,11 @@ fn decline_root_disk_restart(rt: &VfsdRuntime, ipc_buf: *mut u64)
     // SAFETY: ipc_buf is the registered IPC buffer.
     match unsafe { ipc::decline_restart(rt.caps.block_class, ordinal, ipc_buf) }
     {
-        Ok(()) => std::os::seraph::log!("root disk (block ordinal {ordinal}): restart declined"),
-        Err(e) => std::os::seraph::log!(
-            warn: "root disk (block ordinal {ordinal}): restart not declined ({e:?})"
-        ),
+        Ok(()) => std::os::seraph::log!(debug: "root disk {ordinal}: driver restart declined"),
+        Err(e) =>
+        {
+            std::os::seraph::log!(warn: "root disk {ordinal}: driver restart not declined, {e:?}");
+        }
     }
 }
 
@@ -1703,7 +1704,7 @@ fn handle_mount_request(recv: &IpcMessage, ipc_buf: *mut u64, rt: &VfsdRuntime, 
     let Some(role) = MountRole::from_wire(role_byte)
     else
     {
-        std::os::seraph::log!(warn: "MOUNT: unknown role byte {role_byte}");
+        std::os::seraph::log!(warn: "MOUNT rejected: unknown role byte {role_byte}");
         reply.set_status(ipc::vfsd_errors::NOT_FOUND);
         return;
     };
@@ -1744,12 +1745,12 @@ fn request_path<'a>(recv: &'a IpcMessage, what: &str) -> Option<&'a [u8]>
     let Ok(path_len) = usize::try_from(recv.word(1))
     else
     {
-        std::os::seraph::log!(warn: "{what}: invalid path length");
+        std::os::seraph::log!(warn: "{what} rejected: invalid path length");
         return None;
     };
     if path_len == 0 || path_len > MAX_MOUNT_PATH_LEN
     {
-        std::os::seraph::log!(warn: "{what}: invalid path length");
+        std::os::seraph::log!(warn: "{what} rejected: invalid path length");
         return None;
     }
     // The path bytes start at word 2 (byte offset 16).
@@ -1761,7 +1762,7 @@ fn request_path<'a>(recv: &'a IpcMessage, what: &str) -> Option<&'a [u8]>
     {
         // The data words carry fewer path bytes than `data[1]` claims;
         // acting on the bytes that are there would name a different path.
-        std::os::seraph::log!(warn: "{what}: path shorter than its stated length");
+        std::os::seraph::log!(warn: "{what} rejected: path shorter than its stated length");
     }
     path
 }
@@ -1864,14 +1865,14 @@ fn do_unmount(rt: &VfsdRuntime, ipc_buf: *mut u64, path: &[u8], force: Force) ->
         Ok(begun) => begun,
         Err(root_backend::UnmountError::Root) =>
         {
-            std::os::seraph::log!(warn: "UNMOUNT rejected: / is never unmounted");
+            std::os::seraph::log!(warn: "UNMOUNT rejected: the root mount");
             return IpcMessage::new(ipc::vfsd_errors::UNAUTHORIZED);
         }
-        Err(root_backend::UnmountError::NotMounted | root_backend::UnmountError::InProgress) =>
+        Err(
+            e @ (root_backend::UnmountError::NotMounted | root_backend::UnmountError::InProgress),
+        ) =>
         {
-            std::os::seraph::log!(
-                warn: "UNMOUNT: no mount at the path, or its unmount or restart is under way"
-            );
+            std::os::seraph::log!(warn: "UNMOUNT rejected: {e:?}");
             return IpcMessage::new(ipc::vfsd_errors::NO_MOUNT);
         }
     };
@@ -1893,30 +1894,28 @@ fn do_unmount(rt: &VfsdRuntime, ipc_buf: *mut u64, path: &[u8], force: Force) ->
             );
             if !restored
             {
-                std::os::seraph::log!(error: "UNMOUNT: the refused unmount was not under way");
+                std::os::seraph::log!(error: "unmount: the refused unmount was not under way");
             }
             // The claims of a disk found removed may have passed this mount
             // while this request held it; its loss ends it as if those
             // claims had found it.
             if watch::unmount_if_removed(rt, mount.disk, mount.death_queue, ipc_buf)
             {
-                std::os::seraph::log!(warn: "UNMOUNT: the disk was removed during the unmount");
+                std::os::seraph::log!(warn: "unmount: the disk was removed during the unmount");
                 return IpcMessage::new(ipc::vfsd_errors::NO_MOUNT);
             }
-            std::os::seraph::log!("UNMOUNT: refused, {open} file(s) open");
+            std::os::seraph::log!(debug: "UNMOUNT refused: {open} files open");
             return IpcMessage::builder(ipc::vfsd_errors::BUSY)
                 .word(0, open)
                 .build();
         }
         DriverUnmount::Done =>
         {
-            std::os::seraph::log!(debug: "UNMOUNT: the driver released its opens");
+            std::os::seraph::log!(debug: "unmount: the driver released its opens");
         }
         DriverUnmount::Busy(_) | DriverUnmount::Failed =>
         {
-            std::os::seraph::log!(
-                warn: "UNMOUNT: the driver did not unmount; tearing it down without it"
-            );
+            std::os::seraph::log!(warn: "unmount: the driver did not unmount; tearing it down");
         }
     }
 
@@ -1938,9 +1937,7 @@ fn force_unmount(rt: &VfsdRuntime, idx: u32, mount: &Mount, ipc_buf: *mut u64)
         DriverUnmount::Done
     )
     {
-        std::os::seraph::log!(
-            warn: "forced unmount: the driver did not unmount; tearing it down without it"
-        );
+        std::os::seraph::log!(warn: "forced unmount: the driver did not unmount; tearing it down");
     }
     teardown_mount(mount, ipc_buf);
     finish_unmount(rt, idx, ipc_buf);
@@ -1991,7 +1988,7 @@ fn driver_unmount(endpoint: u64, force: Force, ipc_buf: *mut u64) -> DriverUnmou
     let Ok(send) = syscall::cap_derive(endpoint, syscall::RIGHTS_EP_SEND)
     else
     {
-        std::os::seraph::log!(warn: "UNMOUNT: driver SEND derive failed");
+        std::os::seraph::log!(warn: "unmount: driver SEND cap derive failed");
         return DriverUnmount::Failed;
     };
     let label = match force
@@ -2011,12 +2008,12 @@ fn driver_unmount(endpoint: u64, force: Force, ipc_buf: *mut u64) -> DriverUnmou
         Ok(reply) if reply.label == ipc::fs_errors::BUSY => DriverUnmount::Busy(reply.word(0)),
         Ok(reply) =>
         {
-            std::os::seraph::log!(warn: "UNMOUNT: FS_UNMOUNT answered {:#x}", reply.label);
+            std::os::seraph::log!(warn: "unmount: FS_UNMOUNT refused, label={:#x}", reply.label);
             DriverUnmount::Failed
         }
         Err(code) =>
         {
-            std::os::seraph::log!(warn: "UNMOUNT: FS_UNMOUNT call failed: code={code}");
+            std::os::seraph::log!(warn: "unmount: FS_UNMOUNT call failed, code={code:#x}");
             DriverUnmount::Failed
         }
     }
@@ -2036,10 +2033,12 @@ fn teardown_mount(mount: &Mount, ipc_buf: *mut u64)
     match syscall::event_recv_timeout(mount.death_queue, DRIVER_DEATH_TIMEOUT_MS)
     {
         Ok(reason) => std::os::seraph::log!(debug: "unmount: driver exited: reason={reason:#x}"),
-        Err(code) => std::os::seraph::log!(
-            warn: "unmount: no driver death within {DRIVER_DEATH_TIMEOUT_MS} ms (code={code}); \
-             destroying it"
-        ),
+        Err(code) =>
+        {
+            std::os::seraph::log!(
+                warn: "unmount: no driver death within {DRIVER_DEATH_TIMEOUT_MS} ms, code={code:#x}"
+            );
+        }
     }
     destroy_driver(mount, ipc_buf);
 }
@@ -2063,7 +2062,7 @@ fn destroy_driver(mount: &Mount, ipc_buf: *mut u64)
     // SAFETY: ipc_buf is the registered IPC buffer.
     if let Err(code) = unsafe { ipc::ipc_call(mount.process, &destroy, ipc_buf) }
     {
-        std::os::seraph::log!(warn: "unmount: DESTROY_PROCESS failed: code={code}");
+        std::os::seraph::log!(warn: "unmount: DESTROY_PROCESS failed, code={code:#x}");
     }
     log_cap_delete("driver process handle", mount.process);
     log_cap_delete("driver death queue", mount.death_queue);
@@ -2087,11 +2086,9 @@ fn auto_mount_role(rt: &VfsdRuntime, ipc_buf: *mut u64, want: Want<'_>, mount_pa
             // The auto-mount has no IPC caller for the returned badged SEND;
             // vfsd reaches the mount through its synthetic backend.
             log_cap_delete("auto-mount caller cap", caller_cap);
-            std::os::seraph::log!("MOUNT: {shown} auto-mounted");
+            std::os::seraph::log!("{shown} auto-mounted");
         }
-        Err(code) => std::os::seraph::log!(
-            warn: "MOUNT: {shown} not auto-mounted: code={code:#x}"
-        ),
+        Err(code) => std::os::seraph::log!(warn: "{shown} not auto-mounted, code={code:#x}"),
     }
 }
 
@@ -2108,9 +2105,7 @@ fn log_cap_delete(context: &str, slot: u64)
     }
     if let Err(code) = syscall::cap_delete(slot)
     {
-        std::os::seraph::log!(
-            warn: "MOUNT: cap_delete({context}, slot={slot}) failed: code={code}"
-        );
+        std::os::seraph::log!(warn: "cap_delete of {context} failed, slot={slot} code={code:#x}");
     }
 }
 
@@ -2229,7 +2224,7 @@ fn hold_new_disks(
     if disks.try_reserve(found.len()).is_err()
     {
         drop(disks);
-        std::os::seraph::log!(warn: "no memory to hold {} new disk(s)", found.len());
+        std::os::seraph::log!(warn: "no memory to hold {} new disks", found.len());
         discovery.rewind(first);
         for disk in found
         {
@@ -2275,7 +2270,7 @@ fn do_mount_internal(
     let (location, blk_ep) = find_partition(rt, ipc_buf, want, discover)?;
     let (partition_lba, partition_len) = (location.first_lba, location.length_lba);
     std::os::seraph::log!(
-        debug: "MOUNT: partition on disk {} LBA={partition_lba:#018x} length={partition_len:#018x}",
+        debug: "mount: partition on disk {} first_block={partition_lba} blocks={partition_len}",
         location.disk
     );
 
@@ -2295,12 +2290,12 @@ fn do_mount_internal(
     };
     if !installable
     {
-        std::os::seraph::log!(warn: "MOUNT: mount point taken or path not installable");
+        std::os::seraph::log!(warn: "mount: mount point taken or path not installable");
         return Err(ipc::vfsd_errors::TABLE_FULL);
     }
     if held
     {
-        std::os::seraph::log!(warn: "MOUNT: the partition is already mounted");
+        std::os::seraph::log!(warn: "mount: the partition is already mounted");
         return Err(ipc::vfsd_errors::TABLE_FULL);
     }
 
@@ -2312,13 +2307,13 @@ fn do_mount_internal(
         derive_and_register_partition(blk_ep, partition_lba, partition_len, ipc_buf)
     else
     {
-        std::os::seraph::log!(warn: "MOUNT: partition cap registration failed");
+        std::os::seraph::log!(warn: "mount: partition cap registration failed");
         return Err(ipc::vfsd_errors::SPAWN_FAILED);
     };
     let Ok(partition_ep) = syscall::cap_derive(partition, syscall::RIGHTS_EP_SEND_GRANT)
     else
     {
-        std::os::seraph::log!(warn: "MOUNT: partition cap derive failed");
+        std::os::seraph::log!(warn: "mount: partition cap derive failed");
         release_partition(partition, ipc_buf);
         return Err(ipc::vfsd_errors::SPAWN_FAILED);
     };
@@ -2351,7 +2346,7 @@ fn do_mount_internal(
     )
     else
     {
-        std::os::seraph::log!(warn: "MOUNT: failed to spawn fatfs");
+        std::os::seraph::log!(warn: "mount: fatfs spawn failed");
         log_cap_delete("module_cap (spawn-fail)", module_cap_for_spawn);
         release_partition(partition, ipc_buf);
         return Err(ipc::vfsd_errors::SPAWN_FAILED);
@@ -2398,7 +2393,7 @@ fn do_mount_internal(
         let Ok(c) = syscall::cap_derive_badge(driver_ep, syscall::RIGHTS_EP_SEND, root_badge)
         else
         {
-            std::os::seraph::log!(warn: "MOUNT: root fall-through cap derive failed");
+            std::os::seraph::log!(warn: "mount: root fall-through cap derive failed");
             // Revoking the endpoint also invalidates `caller_root_cap` and
             // stops the driver, which nothing would reach otherwise.
             release_failed_mount(&fatfs, partition, ipc_buf);
@@ -2464,10 +2459,7 @@ fn do_mount_internal(
         // not grow, or the watch set refused the death queue. Revoking the
         // endpoint invalidates `install_cap` and `caller_root_cap` (both
         // derive from it) and stops the driver nothing would reach.
-        std::os::seraph::log!(
-            warn: "MOUNT: synthetic-root install failed (mount point or partition taken, \
-             mount limit, no memory, or driver not observed)"
-        );
+        std::os::seraph::log!(warn: "mount: synthetic-root install failed");
         release_failed_mount(&fatfs, partition, ipc_buf);
         return Err(ipc::vfsd_errors::TABLE_FULL);
     };
@@ -2487,12 +2479,12 @@ fn do_mount_internal(
     // its install.
     if watch::unmount_if_removed(rt, location.disk, fatfs.death_queue, ipc_buf)
     {
-        std::os::seraph::log!(warn: "MOUNT: the disk was removed during the mount");
+        std::os::seraph::log!(warn: "mount: the disk was removed during the mount");
         log_cap_delete("caller cap (disk removed)", caller_root_cap.unwrap_or(0));
         return Err(ipc::vfsd_errors::NO_MOUNT);
     }
 
-    std::os::seraph::log!("MOUNT: registered");
+    std::os::seraph::log!(debug: "mount: registered");
     Ok(caller_root_cap.unwrap_or(0))
 }
 
@@ -2534,7 +2526,7 @@ impl grant::GrantOps for PartitionIo
         let revoked = syscall::cap_revoke_all(cap);
         if let Err(code) = revoked
         {
-            std::os::seraph::log!(warn: "partition cap_revoke_all failed: code={code:#x}");
+            std::os::seraph::log!(warn: "partition cap_revoke_all failed, code={code:#x}");
         }
         grant::Step::of(revoked.map(|()| true))
     }
@@ -2560,11 +2552,11 @@ impl grant::GrantOps for PartitionIo
             }
             Ok(r) =>
             {
-                std::os::seraph::log!(warn: "BLK_RETIRE_PARTITION refused: code={:#x}", r.label);
+                std::os::seraph::log!(warn: "BLK_RETIRE_PARTITION refused, label={:#x}", r.label);
             }
             Err(code) =>
             {
-                std::os::seraph::log!(warn: "BLK_RETIRE_PARTITION call failed: code={code:#x}");
+                std::os::seraph::log!(warn: "BLK_RETIRE_PARTITION call failed, code={code:#x}");
             }
         }
         grant::Step::of_retire(reply.as_ref().map(|r| r.label).map_err(|&code| code))
@@ -2601,14 +2593,14 @@ fn populate_fallthrough_caps(rt: &VfsdRuntime, ipc_buf: *mut u64, intermediates:
         else
         {
             std::os::seraph::log!(
-                warn: "MOUNT: fallthrough skip node_idx={node_idx}: no memory for its path",
+                warn: "node {node_idx}: no fall-through cap: no memory for its path"
             );
             continue;
         };
         if root_mount_cap == 0
         {
             std::os::seraph::log!(
-                warn: "MOUNT: fallthrough skip node_idx={node_idx}: no root mount installed",
+                warn: "node {node_idx}: no fall-through cap: no root mount installed"
             );
             continue;
         }
@@ -2622,8 +2614,7 @@ fn populate_fallthrough_caps(rt: &VfsdRuntime, ipc_buf: *mut u64, intermediates:
             if !stored
             {
                 std::os::seraph::log!(
-                    warn: "MOUNT: fallthrough skip node_idx={node_idx}: the node no longer \
-                     needs one",
+                    debug: "node {node_idx}: no fall-through cap: the node no longer needs one"
                 );
                 log_cap_delete("unneeded fallthrough cap", cap);
             }
@@ -2633,8 +2624,7 @@ fn populate_fallthrough_caps(rt: &VfsdRuntime, ipc_buf: *mut u64, intermediates:
             // Install validated every component as UTF-8 (`validate_name`).
             let shown = core::str::from_utf8(&path).unwrap_or("<non-UTF-8>");
             std::os::seraph::log!(
-                warn: "MOUNT: fallthrough skip node_idx={node_idx}: no directory {shown} \
-                 in the root fs",
+                warn: "node {node_idx}: no fall-through cap: no directory {shown} in the root fs"
             );
         }
     }
@@ -2753,7 +2743,7 @@ pub(crate) fn derive_and_register_partition(
     };
     if reply.label != ipc::blk_errors::SUCCESS
     {
-        std::os::seraph::log!(warn: "REGISTER_PARTITION rejected (code={})", reply.label);
+        std::os::seraph::log!(warn: "REGISTER_PARTITION refused, label={:#x}", reply.label);
         return None;
     }
     reply.caps().first().copied()

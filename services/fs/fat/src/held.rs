@@ -70,7 +70,7 @@ impl Drop for HeldRequest
         }
         let (block_time, block_calls) = cache::block_call_totals();
         std::os::seraph::log!(
-            warn: "slow request: {} (label {}) held {} ms, {} ms of it in {} block calls",
+            warn: "slow request: {} label={} held={} ms block_time={} ms block_calls={}",
             label_name(self.opcode),
             self.opcode,
             held.as_millis(),

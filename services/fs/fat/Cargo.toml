@@ -22,3 +22,6 @@ syscall-abi = { path = "../../../abi/syscall" }
 
 [lints]
 workspace = true
+
+[package.metadata.seraph]
+log-lint = true

@@ -262,7 +262,9 @@ fn spawn_pressure_thread(service: u64)
 {
     if std::os::seraph::memory_pressure_notification().is_none()
     {
-        std::os::seraph::log!(warn: "not registered for memory pressure; cache kept under pressure");
+        std::os::seraph::log!(
+            warn: "not registered for memory pressure; cache kept under memory pressure"
+        );
         return;
     }
     let Ok(wake) = syscall::cap_derive(service, syscall::RIGHTS_EP_SEND)
@@ -276,7 +278,9 @@ fn spawn_pressure_thread(service: u64)
         .spawn_backed::<HELPER_STACK_TOUCH_BYTES, _, _>(move || pressure_thread(wake))
         .is_err()
     {
-        std::os::seraph::log!(warn: "pressure thread spawn failed; cache kept under memory pressure");
+        std::os::seraph::log!(
+            warn: "pressure thread spawn failed; cache kept under memory pressure"
+        );
         let _ = syscall::cap_delete(wake);
     }
 }
@@ -300,7 +304,9 @@ fn pressure_thread(wake: u64)
             Ok(_) => continue,
             Err(e) =>
             {
-                std::os::seraph::log!(warn: "memory-pressure wait failed ({e}); cache kept under pressure");
+                std::os::seraph::log!(
+                    warn: "memory-pressure wait failed, {e}; cache kept under memory pressure"
+                );
                 break;
             }
         }
@@ -375,12 +381,16 @@ fn spawn_donation_end_thread(service: u64, ipc_buf: *mut u64)
         })
     else
     {
-        std::os::seraph::log!(warn: "no donation-end Notification; sessions swept on schedule only");
+        std::os::seraph::log!(
+            warn: "no donation-end Notification; sessions swept on schedule only"
+        );
         return;
     };
     if !register_donation_end(signal, ipc_buf)
     {
-        std::os::seraph::log!(warn: "donation-end registration refused; sessions swept on schedule only");
+        std::os::seraph::log!(
+            warn: "donation-end registration refused; sessions swept on schedule only"
+        );
         let _ = syscall::cap_delete(signal);
         return;
     }
@@ -396,7 +406,9 @@ fn spawn_donation_end_thread(service: u64, ipc_buf: *mut u64)
         .spawn_backed::<HELPER_STACK_TOUCH_BYTES, _, _>(move || donation_end_thread(signal, wake))
         .is_err()
     {
-        std::os::seraph::log!(warn: "donation-end thread spawn failed; sessions swept on schedule only");
+        std::os::seraph::log!(
+            warn: "donation-end thread spawn failed; sessions swept on schedule only"
+        );
         let _ = syscall::cap_delete(wake);
         let _ = syscall::cap_delete(signal);
     }
@@ -440,7 +452,9 @@ fn donation_end_thread(signal: u64, wake: u64)
             Err(e) if e == syscall_abi::SyscallError::Interrupted as i64 => continue,
             Err(e) =>
             {
-                std::os::seraph::log!(warn: "donation-end wait failed ({e}); sessions swept on schedule only");
+                std::os::seraph::log!(
+                    warn: "donation-end wait failed, err={e:#x}; sessions swept on schedule only"
+                );
                 break;
             }
         }
@@ -529,7 +543,7 @@ fn query_geometry(block_dev: u64, ipc_buf: *mut u64) -> Option<(u32, u64)>
     drop_caps(reply.caps());
     if reply.label != ipc::blk_errors::SUCCESS
     {
-        std::os::seraph::log!(warn: "BLK_GET_GEOMETRY refused (label={})", reply.label);
+        std::os::seraph::log!(warn: "BLK_GET_GEOMETRY refused, label={:#x}", reply.label);
         return None;
     }
     let size = u32::try_from(reply.word(0)).ok()?;
@@ -1880,7 +1894,7 @@ fn handle_unmount(
     {
         alloc::flush_fsinfo(state, cache, ipc_buf);
     }
-    std::os::seraph::log!("unmounted ({live} opens released); exiting");
+    std::os::seraph::log!("unmounted, {live} opens released");
     // SAFETY: ipc_buf is the registered IPC buffer page.
     let _ = unsafe { ipc::ipc_reply(&IpcMessage::new(ipc::fs_errors::SUCCESS), ipc_buf) };
     true

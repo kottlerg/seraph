@@ -729,7 +729,7 @@ Each AP describes its own performance counters in `kernel_entry_ap` (`perfmon::i
 after `cpu::disable_unswitched_user_state` and before its transient-execution controls, and logs
 no line. After its timer starts (`timer::init_ap`) it arms its hardlockup detector
 (`perfmon::arm_this_cpu`), logging `hardlockup: cpu<k> not armed reason=<r>` only when it does
-not arm.
+not arm on a boot whose BSP armed.
 
 The run-queue structure, idle priority, and idle-thread loop are specified in
 [scheduler.md](scheduler.md) § Run Queue Structure and § Idle Thread; the step-5

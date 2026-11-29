@@ -425,8 +425,42 @@ impl core::fmt::Display for ErrorCode
     }
 }
 
-/// Log the outcome of arming the detector on CPU `cpu`: the boot CPU logs
-/// either, an AP only a failure, which it names.
+/// Which CPU an arming outcome is of ([`arming_logged`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArmingCpu
+{
+    /// The boot CPU, which arms first.
+    Boot,
+    /// An AP, on a boot whose boot CPU armed (`boot_armed`) or did not.
+    Ap
+    {
+        boot_armed: bool
+    },
+}
+
+/// Whether an arming outcome takes a boot-log line: the boot CPU's always,
+/// so the log says whether the detector armed; an AP's only a failure on a
+/// boot whose boot CPU armed. Where the boot CPU did not arm, its line names
+/// the reason, which a platform without the detector's source gives every
+/// CPU, so an AP's line would repeat it once per CPU.
+#[must_use]
+pub const fn arming_logged(cpu: ArmingCpu, outcome: &Result<u64, NotArmed>) -> bool
+{
+    match cpu
+    {
+        ArmingCpu::Boot => true,
+        ArmingCpu::Ap { boot_armed } => boot_armed && outcome.is_err(),
+    }
+}
+
+/// Whether the boot CPU armed the detector, which it stores before any AP
+/// starts ([`log_arming`]).
+#[cfg(not(test))]
+static BOOT_ARMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Log the outcome of arming the detector on CPU `cpu`, where it takes a
+/// line ([`arming_logged`]): the boot CPU logs either, an AP a failure, which
+/// it names.
 #[cfg(not(test))]
 #[expect(
     clippy::fn_params_excessive_bools,
@@ -434,6 +468,24 @@ impl core::fmt::Display for ErrorCode
 )]
 pub(crate) fn log_arming(boot: bool, cpu: u32, outcome: Result<u64, NotArmed>)
 {
+    use core::sync::atomic::Ordering;
+    let who = if boot
+    {
+        BOOT_ARMED.store(outcome.is_ok(), Ordering::Relaxed);
+        ArmingCpu::Boot
+    }
+    else
+    {
+        // Relaxed: the boot CPU stored it before it started this AP, whose
+        // start orders it.
+        ArmingCpu::Ap {
+            boot_armed: BOOT_ARMED.load(Ordering::Relaxed),
+        }
+    };
+    if !arming_logged(who, &outcome)
+    {
+        return;
+    }
     match outcome
     {
         Ok(period) if boot => crate::kprintln!("hardlockup: armed period={} cycles", period),
@@ -465,6 +517,20 @@ pub(crate) fn log_arming(boot: bool, cpu: u32, outcome: Result<u64, NotArmed>)
 mod tests
 {
     use super::*;
+
+    // Defect caught: every AP repeating the boot CPU's reason, one line per
+    // CPU, or an AP's own failure unlogged while the boot CPU armed.
+    #[test]
+    fn an_ap_logs_a_failure_only_where_the_boot_cpu_armed()
+    {
+        let failed = Err(NotArmed::because("no-counter"));
+        assert!(arming_logged(ArmingCpu::Boot, &Ok(1)));
+        assert!(arming_logged(ArmingCpu::Boot, &failed));
+        assert!(arming_logged(ArmingCpu::Ap { boot_armed: true }, &failed));
+        assert!(!arming_logged(ArmingCpu::Ap { boot_armed: true }, &Ok(1)));
+        assert!(!arming_logged(ArmingCpu::Ap { boot_armed: false }, &failed));
+        assert!(!arming_logged(ArmingCpu::Ap { boot_armed: false }, &Ok(1)));
+    }
 
     // Defect caught: a rule that fires on an idle CPU (interrupts enabled), on
     // user mode, before the CPU's first tick, or at the grace's edge.

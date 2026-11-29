@@ -2401,10 +2401,11 @@ in-flight TLB shootdown, as the other detectors do.
 Each CPU arms at its bring-up, once its timer runs (`perfmon::arm_this_cpu`,
 `arch::current::pmu::arm_hardlockup`), and the boot log names the outcome:
 `hardlockup: armed period=N cycles` from the boot CPU, or `hardlockup: not armed reason=R` (an AP
-prints `hardlockup: cpuK not armed reason=R`, and only when it fails). The reasons of the platform
-are `no-sscofpmf` (no counter overflow interrupt), `no-sbi-pmu`, `no-sse` and `no-counter` (no
-kernel's counter the detector can program: on x86-64 QEMU's TCG, and a KVM guest without a virtual
-PMU); any other names the step the firmware refused, or on x86-64 `no-cycle-rate` (no TSC rate) or
+prints `hardlockup: cpuK not armed reason=R`, and only when it fails on a boot whose boot CPU armed,
+since a boot CPU's reason of the platform is every CPU's). The reasons of the platform are
+`no-sscofpmf` (no counter overflow interrupt), `no-sbi-pmu`, `no-sse` and `no-counter` (no kernel's
+counter the detector can program: on x86-64 QEMU's TCG, and a KVM guest without a virtual PMU); any
+other names the step the firmware refused, or on x86-64 `no-cycle-rate` (no TSC rate) or
 `no-storage` (no `HARDLOCKUP` record). The riscv64 period is measured once, on the first hart that
 arms, from `cycle` against `time` over 1 ms; the x86-64 period is taken at the TSC rate. Detection
 is opportunistic: SBI SSE and Sscofpmf are optional, and so is an x86-64 PMU

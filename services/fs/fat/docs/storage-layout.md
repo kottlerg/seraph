@@ -55,7 +55,8 @@ each mutation in [crash-safety.md](crash-safety.md).
   process-static scratch page serves the writebacks and single-sector device reads. `FS_MOUNT`
   registers both buffers as regions on the block cap (`BLK_REGISTER_REGION`, access
   `REGION_DEVICE_READS_WRITES`, after the geometry query and before the first read; a retried mount
-  registers once), and a refused registration fails the mount with `IO_ERROR`. Every read lands in a
+  registers once), and a refused registration fails the mount: with `LIMIT` when the device's region
+  bound refused it (`REGION_LIMIT`), else with `IO_ERROR`. Every read lands in a
   registered buffer and is copied out once, into its slot or the caller's buffer; no cache slot's
   page is lent to the device. A file write gathers its sectors into runs (`fat_parse::file_write`):
   sectors that follow each other on the device, across clusters at consecutive numbers, up to a page

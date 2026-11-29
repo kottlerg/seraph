@@ -125,6 +125,9 @@ pub struct RamDisk
     /// Every read and write is answered `DEVICE_STATUS_IOERR` and moves no
     /// sector.
     failing: bool,
+    /// Every `BLK_REGISTER_REGION` is refused `REGION_LIMIT`, as by a
+    /// device that holds as many regions as it admits.
+    refusing_regions: bool,
     /// `(first sector, sectors)` of every read served since the last
     /// [`RamDisk::take_reads`].
     reads: Vec<(usize, usize)>,
@@ -176,6 +179,7 @@ impl RamDisk
             sectors: BTreeMap::from([(0, Box::new(boot)), (FAT_LBA, Box::new(fat))]),
             rules: Vec::new(),
             failing: false,
+            refusing_regions: false,
             reads: Vec::new(),
             writes: Vec::new(),
         }))
@@ -245,6 +249,12 @@ impl RamDisk
     pub fn disarm(&mut self)
     {
         self.rules.clear();
+    }
+
+    /// Refuse every region registration `REGION_LIMIT` from now on.
+    pub fn refuse_regions(&mut self)
+    {
+        self.refusing_regions = true;
     }
 
     /// Fail every read and write until [`RamDisk::serve_all`].
@@ -535,7 +545,11 @@ fn region_request(
     let current = msg.word(0) == u64::from(ipc::BLK_LABELS_VERSION);
     if label == blk_labels::BLK_REGISTER_REGION
     {
-        let (status, caps) = if current
+        let (status, caps) = if current && lock(disk).refusing_regions
+        {
+            (blk_errors::REGION_LIMIT, None)
+        }
+        else if current
         {
             regions.register(ep, cap, msg.word(1))
         }

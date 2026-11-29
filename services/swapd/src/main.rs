@@ -334,7 +334,7 @@ fn transfer(swap: &Swap, label: u64, extent: Extent, buf: &Buffer) -> Transfer
         .word(2, extent.count)
         .word(3, 0)
         .build();
-    let gone = |cap: u64| syscall::cap_info(cap, syscall::CAP_INFO_TAG_RIGHTS).is_err();
+    let live = |cap: u64| syscall::cap_info(cap, syscall::CAP_INFO_TAG_RIGHTS).is_ok();
     loop
     {
         // SAFETY: `current_ipc_buf` is the calling thread's registered IPC buffer.
@@ -349,17 +349,39 @@ fn transfer(swap: &Swap, label: u64, extent: Extent, buf: &Buffer) -> Transfer
                 }
                 return outcome;
             }
-            Err(_) if gone(buf.region) || gone(swap.partition) =>
-            {
-                swap.lose();
-                return Transfer::Lost;
-            }
-            Err(e) if e == SyscallError::Interrupted as i64 =>
-            {}
             Err(e) =>
             {
-                std::os::seraph::log!(warn: "a block request failed (err={e})");
-                return Transfer::Failed;
+                let caps = if live(buf.region) && live(swap.partition)
+                {
+                    layout::Caps::Live
+                }
+                else
+                {
+                    layout::Caps::Revoked
+                };
+                let error = if e == SyscallError::Interrupted as i64
+                {
+                    layout::CallError::Interrupted
+                }
+                else
+                {
+                    layout::CallError::Other
+                };
+                match layout::after_failed_call(caps, error)
+                {
+                    None =>
+                    {}
+                    Some(Transfer::Lost) =>
+                    {
+                        swap.lose();
+                        return Transfer::Lost;
+                    }
+                    Some(outcome) =>
+                    {
+                        std::os::seraph::log!(warn: "a block request failed (err={e})");
+                        return outcome;
+                    }
+                }
             }
         }
     }

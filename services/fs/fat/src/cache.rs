@@ -125,7 +125,7 @@
 use core::num::NonZeroU64;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use ipc::{IpcMessage, blk_errors, blk_labels, memmgr_errors, memmgr_labels};
+use ipc::{IpcMessage, blk_errors, blk_labels, fs_errors, memmgr_errors, memmgr_labels};
 use std::os::seraph::{mem_map_funded, reserve_pages};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -475,18 +475,19 @@ impl PageCache
     /// first read; a buffer already registered is left as it is, so a mount
     /// retried after a failure registers nothing twice.
     ///
-    /// Returns `false` when a registration fails or the cache has no scratch
-    /// page (cache init never ran); every transfer through an unregistered
-    /// buffer fails, so the mount fails with it.
-    pub fn register_regions(block_dev: u64, ipc_buf: *mut u64) -> bool
+    /// Returns the `fs_errors` code the mount fails with when a registration
+    /// fails or the cache has no scratch page (cache init never ran), since
+    /// every transfer through an unregistered buffer fails: `LIMIT` when the
+    /// device refused a registration at its region bound (`REGION_LIMIT`),
+    /// `IO_ERROR` otherwise.
+    pub fn register_regions(block_dev: u64, ipc_buf: *mut u64) -> Result<(), u64>
     {
         BLOCK_DEV.store(block_dev, Ordering::Release);
-        SCRATCH_MEMORY
+        let scratch = SCRATCH_MEMORY.get().ok_or(fs_errors::IO_ERROR)?;
+        register_buffer(scratch, block_dev, ipc_buf)?;
+        RUN_BUFFER
             .get()
-            .is_some_and(|scratch| register_buffer(scratch, block_dev, ipc_buf))
-            && RUN_BUFFER
-                .get()
-                .is_none_or(|run| register_buffer(run, block_dev, ipc_buf))
+            .map_or(Ok(()), |run| register_buffer(run, block_dev, ipc_buf))
     }
 
     /// Set the sector size, the device's logical block size. Mount calls it
@@ -1587,18 +1588,19 @@ fn region_transfer(
 /// driver a derivation of its cap, and record the region cap. A buffer
 /// already registered is left as it is. The region's liveness cap is kept and
 /// never deleted, so the registration lasts until the fs exits or vfsd
-/// retires the partition. `false` when the derivation, the call or the
-/// registration fails.
-fn register_buffer(buffer: &DeviceBuffer, block_dev: u64, ipc_buf: *mut u64) -> bool
+/// retires the partition. The `fs_errors` code of a failed derivation, call
+/// or registration: `LIMIT` for a refusal at the device's region bound
+/// (`REGION_LIMIT`), which the log names, and `IO_ERROR` otherwise.
+fn register_buffer(buffer: &DeviceBuffer, block_dev: u64, ipc_buf: *mut u64) -> Result<(), u64>
 {
     if buffer.region.load(Ordering::Acquire) != 0
     {
-        return true;
+        return Ok(());
     }
     let Ok(lent) = syscall::cap_derive(buffer.cap, syscall::RIGHTS_MEM_MAP_RW)
     else
     {
-        return false;
+        return Err(fs_errors::IO_ERROR);
     };
     let msg = IpcMessage::builder(blk_labels::BLK_REGISTER_REGION)
         .word(0, u64::from(ipc::BLK_LABELS_VERSION))
@@ -1611,7 +1613,7 @@ fn register_buffer(buffer: &DeviceBuffer, block_dev: u64, ipc_buf: *mut u64) -> 
     {
         // The call failed, and the derivation may not have left with it.
         let _ = syscall::cap_delete(lent);
-        return false;
+        return Err(fs_errors::IO_ERROR);
     };
     // A refusal deleted the derivation in the driver.
     match (reply.label, reply.caps())
@@ -1619,7 +1621,7 @@ fn register_buffer(buffer: &DeviceBuffer, block_dev: u64, ipc_buf: *mut u64) -> 
         (blk_errors::SUCCESS, &[region, _liveness]) =>
         {
             buffer.region.store(region, Ordering::Release);
-            true
+            Ok(())
         }
         (label, caps) =>
         {
@@ -1627,8 +1629,16 @@ fn register_buffer(buffer: &DeviceBuffer, block_dev: u64, ipc_buf: *mut u64) -> 
             {
                 let _ = syscall::cap_delete(cap);
             }
+            if label == blk_errors::REGION_LIMIT
+            {
+                std::os::seraph::log!(
+                    error: "BLK_REGISTER_REGION refused: the block device holds as many regions \
+                            as it admits (REGION_LIMIT); the mount fails with LIMIT"
+                );
+                return Err(fs_errors::LIMIT);
+            }
             std::os::seraph::log!(warn: "BLK_REGISTER_REGION refused (label={label})");
-            false
+            Err(fs_errors::IO_ERROR)
         }
     }
 }
@@ -1638,12 +1648,12 @@ fn register_buffer(buffer: &DeviceBuffer, block_dev: u64, ipc_buf: *mut u64) -> 
 /// [`block_call`] asks about when a call fails.
 static BLOCK_DEV: AtomicU64 = AtomicU64::new(0);
 
-/// Set once a block call finds the block device capability revoked
-/// ([`block_call`]); never cleared, since a revoked capability does not
-/// come back.
+/// Set once a block call finds the block device gone, a region cap or the
+/// block device capability revoked ([`block_call`]); never cleared, since a
+/// revoked capability does not come back.
 static DEVICE_GONE: AtomicBool = AtomicBool::new(false);
 
-/// Whether the block device capability was found revoked: the driver has
+/// Whether the block device was found gone ([`DEVICE_GONE`]): the driver has
 /// lost its device for good and exits once it has replied to the request
 /// in flight (services/fs/docs/fs-driver-protocol.md § Loss of the block
 /// device).
@@ -1679,8 +1689,10 @@ pub fn block_call_totals() -> (Duration, u64)
 /// block capability ([`BLOCK_DEV`]). Once either names nothing
 /// (`InvalidCapability` from `SYS_CAP_INFO`), the device was taken away:
 /// vfsd revokes the block capability and retires its partition, which revokes
-/// the region caps (services/fs/docs/fs-driver-protocol.md § Loss of the
-/// block device). The device is gone for good, so the failure is logged once,
+/// the region caps, or the block driver died. A revoke of the block
+/// capability alone ends no region transfer, and is found only by a call
+/// that fails (services/fs/docs/fs-driver-protocol.md § Loss of the block
+/// device). The device is gone for good, so the failure is logged once,
 /// [`device_gone`] turns true, and every later block call fails without a
 /// syscall. A failed call through capabilities that still name their
 /// endpoint, and an error reply, are transient: the caller answers its
@@ -1713,7 +1725,7 @@ pub unsafe fn block_call(cap: u64, msg: &IpcMessage, ipc_buf: *mut u64) -> Optio
     };
     if revoked(cap) || revoked(BLOCK_DEV.load(Ordering::Acquire))
     {
-        std::os::seraph::log!(error: "block device capability revoked (call err={err}); exiting");
+        std::os::seraph::log!(error: "block device gone, a capability revoked (call err={err}); exiting");
         DEVICE_GONE.store(true, Ordering::Release);
     }
     None

@@ -390,8 +390,9 @@ The supported failure-handling primitives are:
   [`services/vfsd/docs/namespace-composition.md`](../services/vfsd/docs/namespace-composition.md#driver-death-and-device-loss)
   § Driver death and device loss.
 - **Block device revocation.** An fs driver learns that its block
-  device capability, or a region cap derived from it, was revoked at its
-  first block request afterwards:
+  device was taken from it (vfsd retired the partition, which revokes
+  the driver's region caps, beside revoking its block device capability;
+  or the block driver died) at its first block request afterwards:
   it answers that request as for any failed block access (`IO_ERROR`,
   or what the label's section names) and exits. Until a request
   reaches the device, an idle driver, or one serving requests from its

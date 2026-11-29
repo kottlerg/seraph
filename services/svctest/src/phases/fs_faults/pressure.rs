@@ -111,7 +111,7 @@ pub fn fs_pressure_release_phase(_: &Caps)
     let children_before = subtree_before.saturating_sub(own_before);
     let held = drive_low();
     // The pages held: each filled one. A stays, and so do the kept ones.
-    let floor = u64::try_from(filled.len().saturating_sub(fat_parse::RELEASE_KEEP))
+    let floor = u64::try_from(filled.len().saturating_sub(1 + fat_parse::RELEASE_KEEP))
         .expect("page count fits u64");
     let released = await_children_drop(children_before, floor);
 

@@ -162,8 +162,7 @@ pub enum Transfer
 }
 
 /// The meaning of a block request's reply `label`. A call that failed has
-/// no reply: swapd asks then whether its caps are gone
-/// (services/swapd/docs/operation.md § Disk Failure).
+/// no reply: [`after_failed_call`] says what it means.
 #[must_use]
 pub const fn transfer(label: u64) -> Transfer
 {
@@ -172,6 +171,46 @@ pub const fn transfer(label: u64) -> Transfer
         blk_errors::SUCCESS => Transfer::Done,
         blk_errors::DEVICE_FAULT => Transfer::Lost,
         _ => Transfer::Failed,
+    }
+}
+
+/// What the kernel says of the caps a failed block request named: the
+/// region cap it was sent on and the partition cap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Caps
+{
+    /// Both still name their objects.
+    Live,
+    /// One of them names nothing any more (`InvalidCapability`).
+    Revoked,
+}
+
+/// How a block request's call failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallError
+{
+    /// A stop of the calling thread interrupted it.
+    Interrupted,
+    /// Any other error.
+    Other,
+}
+
+/// What a block request whose call failed, with no reply, means, from what
+/// the kernel says of its `caps` and how the call failed: `None` when it is
+/// made again, else its outcome (services/swapd/docs/operation.md § Disk
+/// Failure). A revoked cap is the driver gone, devmgr having revoked its
+/// endpoint and with it every cap minted from it, or vfsd having retired the
+/// partition: the partition is lost however the call failed. A call through
+/// live caps that was interrupted is made again; any other failure fails that
+/// request alone.
+#[must_use]
+pub const fn after_failed_call(caps: Caps, error: CallError) -> Option<Transfer>
+{
+    match (caps, error)
+    {
+        (Caps::Revoked, _) => Some(Transfer::Lost),
+        (Caps::Live, CallError::Interrupted) => None,
+        (Caps::Live, CallError::Other) => Some(Transfer::Failed),
     }
 }
 
@@ -335,6 +374,27 @@ mod tests
         assert_eq!(transfer(blk_errors::OUT_OF_BOUNDS), Transfer::Failed);
         assert_eq!(transfer(blk_errors::DEVICE_STATUS_UNSUPP), Transfer::Failed);
         assert_eq!(transfer(blk_errors::DEVICE_FAULT), Transfer::Lost);
+    }
+
+    // The defect caught: a failed call through a revoked cap read as a
+    // passing failure, so swapd would ask the gone driver again for every
+    // chunk instead of losing the partition, or an interrupted call failing
+    // its transfer.
+    #[test]
+    fn a_failed_call_loses_the_partition_on_a_revoked_cap_and_is_made_again_when_interrupted()
+    {
+        for error in [CallError::Interrupted, CallError::Other]
+        {
+            assert_eq!(
+                after_failed_call(Caps::Revoked, error),
+                Some(Transfer::Lost)
+            );
+        }
+        assert_eq!(after_failed_call(Caps::Live, CallError::Interrupted), None);
+        assert_eq!(
+            after_failed_call(Caps::Live, CallError::Other),
+            Some(Transfer::Failed)
+        );
     }
 
     #[test]

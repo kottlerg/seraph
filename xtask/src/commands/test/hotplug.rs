@@ -99,6 +99,7 @@ use crate::qemu::{
 };
 use crate::qmp::{self, Property};
 use crate::socket_dir::SocketDir;
+use crate::sysroot::ImageHarness;
 use crate::util::{require_tool, step};
 
 /// The fixture's recipe for the device boots, as `cargo xtask build`
@@ -303,6 +304,17 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_mins(2);
 pub fn run(ctx: &Context, args: &CaseArgs) -> Result<()>
 {
     validate_sysroot_for_launch(ctx, args.arch)?;
+    if let Some(harness) = staged_harness(&ctx.sysroot)
+    {
+        bail!(
+            "the hotplug case boots its fixture with no harness beside it, and {} stages {}'s \
+             recipe, whose phases would run through the root driver's stop and the losses the \
+             case makes: restore the default staging with `cargo xtask mkdisk --arch {}` first",
+            ctx.sysroot.join(SERVICES).display(),
+            harness.name(),
+            args.arch
+        );
+    }
     // Held until the case returns, after its last QEMU has exited.
     let _host = crate::host_lock::admit_boot(ctx, &args.host, args.cpus, 1)?;
     let config = ctx.sysroot.join("config");
@@ -343,6 +355,25 @@ pub fn run(ctx: &Context, args: &CaseArgs) -> Result<()>
          boot disk shut the system down)",
     );
     Ok(())
+}
+
+/// The directory of the sysroot whose recipes svcmgr starts at boot.
+const SERVICES: &str = "config/svcmgr/services";
+
+/// The harness svcmgr launches (`ImageHarness::SUPERVISED`) whose recipe
+/// the sysroot at `sysroot` stages, if any. Such a harness runs beside the
+/// fixture in every boot of the case: its phases look up paths at `/` while
+/// the storage boots stop the root mount's driver and remove the boot disk,
+/// and its failure shuts the system down before the host has read the loss
+/// it waits for, so the case's verdict would hang on the order of two
+/// unrelated tasks. The case refuses such a sysroot.
+fn staged_harness(sysroot: &Path) -> Option<ImageHarness>
+{
+    ImageHarness::SUPERVISED.into_iter().find(|harness| {
+        harness
+            .recipe()
+            .is_some_and(|recipe| sysroot.join(SERVICES).join(recipe).is_file())
+    })
 }
 
 /// Copy each `(source, staged)` pair.
@@ -980,6 +1011,23 @@ mod tests
     use super::*;
 
     const PORT: &str = "PCI 0000:01:00.0";
+
+    // Defect caught: the case booted beside a staged harness, whose phase
+    // failed at the root driver's stop and shut the system down before vfsd's
+    // loss of its root was read, failing the case by the order of two tasks.
+    #[test]
+    fn a_sysroot_staging_a_harness_is_named()
+    {
+        let root =
+            std::env::temp_dir().join(format!("xtask-hotplug-staged-{}", std::process::id()));
+        let services = root.join(SERVICES);
+        std::fs::create_dir_all(&services).unwrap();
+        std::fs::write(services.join("vfsd.svc"), "binary = /services/vfsd\n").unwrap();
+        assert_eq!(staged_harness(&root), None);
+        std::fs::write(services.join("svctest.svc"), "binary = /tests/svctest\n").unwrap();
+        assert_eq!(staged_harness(&root), Some(ImageHarness::Svctest));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     // Defect caught: the hot-added disk's driver, a later instance of
     // `virtio-blk` than the boot disk's, read as never ready because its line

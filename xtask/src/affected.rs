@@ -412,22 +412,8 @@ fn read_of(hit: &str) -> Option<(String, String)>
     let (source, rest) = hit.split_once(':')?;
     let (_, text) = rest.split_once(':')?;
     let literal = text.split_once('"')?.1.split_once('"')?.0;
-    let dir = source.rsplit_once('/').map_or("", |(dir, _)| dir);
-    let mut parts: Vec<&str> = dir.split('/').filter(|p| !p.is_empty()).collect();
-    for part in literal.split('/')
-    {
-        match part
-        {
-            "" | "." =>
-            {}
-            ".." =>
-            {
-                parts.pop()?;
-            }
-            _ => parts.push(part),
-        }
-    }
-    Some((source.to_owned(), parts.join("/")))
+    let read = crate::embeds::resolve(source, literal)?;
+    Some((source.to_owned(), read))
 }
 
 /// Run `git` with `args` in `root` and return its output; fails on a

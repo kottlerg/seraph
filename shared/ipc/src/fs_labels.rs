@@ -251,5 +251,6 @@ pub const UNMOUNT_FORCE: u64 = 1 << 16;
 /// [`EXIT_DEVICE_GONE`], in `services/fs/docs/fs-driver-protocol.md`
 /// § Driver exit.
 pub const EXIT_UNMOUNTED: u32 = 0;
-/// Exit code of a driver that found its block device capability revoked.
+/// Exit code of a driver that found its block device gone: a region cap or
+/// its block device capability revoked.
 pub const EXIT_DEVICE_GONE: u32 = 1;

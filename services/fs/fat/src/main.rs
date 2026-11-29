@@ -480,7 +480,10 @@ fn bootstrap_caps(info: &StartupInfo, ipc_buf: *mut u64) -> Option<FatCaps>
 /// from `BLK_GET_GEOMETRY`: the cache addresses one device block per sector,
 /// so the BPB's `BytsPerSec` must equal the block size, and the volume may
 /// declare no more sectors than the partition holds
-/// ([`fat_parse::parse_bpb_geometry`]).
+/// ([`fat_parse::parse_bpb_geometry`]). The cache's device buffers are then
+/// registered with the block device ([`PageCache::register_regions`]), since
+/// every block read goes through them; a refused registration fails the mount
+/// with `LIMIT` when the device's region bound refused it, else `IO_ERROR`.
 ///
 /// On a successful FAT32 parse, also loads the `FSInfo` sector (advisory
 /// next-free / free-count hints) so the cluster allocator can seed its
@@ -494,8 +497,12 @@ fn validate_bpb(caps: &FatCaps, state: &mut FatState, cache: &PageCache, ipc_buf
         return ipc::fs_errors::IO_ERROR;
     };
     cache.set_sector_size(block_size);
+    if let Err(code) = PageCache::register_regions(caps.block_dev, ipc_buf)
+    {
+        return code;
+    }
     let mut sector_buf = [0u8; MAX_SECTOR_SIZE];
-    if !cache.read_sector(0, caps.block_dev, &mut sector_buf, ipc_buf)
+    if !cache.read_sector(0, &mut sector_buf, ipc_buf)
     {
         return ipc::fs_errors::IO_ERROR;
     }
@@ -504,7 +511,7 @@ fn validate_bpb(caps: &FatCaps, state: &mut FatState, cache: &PageCache, ipc_buf
     {
         return ipc::fs_errors::NOT_FOUND;
     }
-    alloc::load_fsinfo(state, cache, caps.block_dev, ipc_buf);
+    alloc::load_fsinfo(state, cache, ipc_buf);
     ipc::fs_errors::SUCCESS
 }
 
@@ -610,7 +617,7 @@ fn service_loop(
     let mut pending: Option<Undo> = None;
     loop
     {
-        // The last request found the block device capability revoked and
+        // The last request found the block device gone, a capability revoked, and
         // has been answered: the device is gone for good, so the driver
         // ends (fs-driver-protocol.md § Loss of the block device).
         if cache::device_gone()
@@ -685,15 +692,7 @@ fn service_loop(
         if msg.badge == 0 && opcode == fs_labels::FS_UNMOUNT
         {
             drop_caps(msg.caps());
-            let unmounted = handle_unmount(
-                &msg,
-                state,
-                opens,
-                cache,
-                caps.block_dev,
-                ipc_buf,
-                &mut reply,
-            );
+            let unmounted = handle_unmount(&msg, state, opens, cache, ipc_buf, &mut reply);
             if unmounted
             {
                 // The turn ends with the process, which runs no destructor:
@@ -739,7 +738,7 @@ fn service_loop(
             // No NS_* request carries a cap; any it does carry is deleted
             // so a caller cannot fill fatfs's CSpace with them.
             drop_caps(msg.caps());
-            let mut backend = FatfsBackend::new(state, cache, caps.block_dev, ipc_buf, nodes);
+            let mut backend = FatfsBackend::new(state, cache, ipc_buf, nodes);
             namespace_protocol::dispatch_request(&mut backend, &msg, caps.service, &mut reply);
             continue;
         }
@@ -820,16 +819,7 @@ fn service_loop(
 
         if opcode == fs_labels::FS_READ
         {
-            handle_read(
-                node_id,
-                &msg,
-                state,
-                nodes,
-                cache,
-                caps.block_dev,
-                ipc_buf,
-                &mut reply,
-            );
+            handle_read(node_id, &msg, state, nodes, cache, ipc_buf, &mut reply);
             continue;
         }
 
@@ -876,30 +866,12 @@ fn service_loop(
             }
             fs_labels::FS_WRITE =>
             {
-                handle_write(
-                    node_id,
-                    &msg,
-                    state,
-                    nodes,
-                    cache,
-                    caps.block_dev,
-                    ipc_buf,
-                    &mut reply,
-                );
+                handle_write(node_id, &msg, state, nodes, cache, ipc_buf, &mut reply);
                 continue;
             }
             fs_labels::FS_WRITE_MEMORY =>
             {
-                handle_write_memory(
-                    node_id,
-                    &msg,
-                    state,
-                    nodes,
-                    cache,
-                    caps.block_dev,
-                    ipc_buf,
-                    &mut reply,
-                );
+                handle_write_memory(node_id, &msg, state, nodes, cache, ipc_buf, &mut reply);
                 continue;
             }
             fs_labels::FS_CREATE =>
@@ -928,7 +900,6 @@ fn service_loop(
                     state,
                     nodes,
                     cache,
-                    caps.block_dev,
                     ipc_buf,
                     &mut reply,
                     caps.service,
@@ -959,7 +930,6 @@ fn service_loop(
                     state,
                     nodes,
                     cache,
-                    caps.block_dev,
                     ipc_buf,
                     &mut reply,
                     caps.service,
@@ -969,16 +939,7 @@ fn service_loop(
             }
             fs_labels::FS_TRUNCATE =>
             {
-                handle_truncate(
-                    node_id,
-                    &msg,
-                    state,
-                    nodes,
-                    cache,
-                    caps.block_dev,
-                    ipc_buf,
-                    &mut reply,
-                );
+                handle_truncate(node_id, &msg, state, nodes, cache, ipc_buf, &mut reply);
                 continue;
             }
             _ =>
@@ -1017,7 +978,6 @@ fn service_loop(
                     state,
                     nodes,
                     &mut opens_g,
-                    caps,
                     cache,
                     ipc_buf,
                     eviction,
@@ -1094,18 +1054,12 @@ fn drop_caps(caps: &[u64])
 /// either names. Resolves `node_id` against the `NodeTable` and reads from
 /// the FAT cluster chain. Inline reads touch no open: no outstanding pages,
 /// no release bookkeeping.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the request, its node, the driver state a read touches (FAT state, node table, cache, \
-              block device, IPC buffer), and the loop's reply slot"
-)]
 fn handle_read(
     node_id: NodeId,
     msg: &IpcMessage,
     state: &mut FatState,
     nodes: &NodeTable,
     cache: &PageCache,
-    block_dev: u64,
     ipc_buf: *mut u64,
     reply: &mut Reply,
 )
@@ -1137,7 +1091,6 @@ fn handle_read(
         },
         state,
         cache,
-        block_dev,
         ipc_buf,
         &mut out,
     )
@@ -1189,7 +1142,6 @@ fn read_memory_for_open(
     state: &mut FatState,
     opens: &mut Opens,
     cache: &PageCache,
-    block_dev: u64,
     ipc_buf: *mut u64,
     eviction: &EvictionState,
     reply: &mut Reply,
@@ -1239,7 +1191,7 @@ fn read_memory_for_open(
     // `u32::MAX / cluster_size` steps even on a cyclic chain.
     for _ in walked..pos.cluster_index
     {
-        if let Some(c) = next_cluster(state, cluster, cache, block_dev, ipc_buf)
+        if let Some(c) = next_cluster(state, cluster, cache, ipc_buf)
         {
             cluster = c;
         }
@@ -1296,7 +1248,6 @@ fn read_memory_for_open(
             },
             state,
             cache,
-            block_dev,
             ipc_buf,
         )
     }
@@ -1304,7 +1255,7 @@ fn read_memory_for_open(
     {
         1
     };
-    let Some(slot_idx) = cache.acquire_page_run(page_base, run, block_dev, ipc_buf)
+    let Some(slot_idx) = cache.acquire_page_run(page_base, run, ipc_buf)
     else
     {
         // Cache pressure, when every slot is held by an outstanding page:
@@ -1406,7 +1357,6 @@ fn read_run_pages(
     read: &ReadRun<'_>,
     state: &mut FatState,
     cache: &PageCache,
-    block_dev: u64,
     ipc_buf: *mut u64,
 ) -> u64
 {
@@ -1421,7 +1371,7 @@ fn read_run_pages(
     let spp = cache.sectors_per_page();
     let bound = fat_parse::run_cluster_bound(max_pages, spp, read.pos.sector_in_cluster, spc);
     let clusters = fat_parse::contiguous_clusters(read.cluster, bound, |c| {
-        next_cluster(state, c, cache, block_dev, ipc_buf)
+        next_cluster(state, c, cache, ipc_buf)
     });
     let chain_end = u64::from(state.cluster_to_sector(read.cluster))
         .saturating_add(u64::from(clusters).saturating_mul(spc.get()));
@@ -1902,7 +1852,6 @@ fn handle_unmount(
     state: &mut FatState,
     opens: &Mutex<Opens>,
     cache: &PageCache,
-    block_dev: u64,
     ipc_buf: *mut u64,
     reply: &mut Reply,
 ) -> bool
@@ -1929,7 +1878,7 @@ fn handle_unmount(
     drop(opens_g);
     if state.fat_size != 0
     {
-        alloc::flush_fsinfo(state, cache, block_dev, ipc_buf);
+        alloc::flush_fsinfo(state, cache, ipc_buf);
     }
     std::os::seraph::log!("unmounted ({live} opens released); exiting");
     // SAFETY: ipc_buf is the registered IPC buffer page.
@@ -1952,7 +1901,6 @@ fn handle_read_memory_open_cap(
     state: &mut FatState,
     nodes: &NodeTable,
     opens: &mut Opens,
-    caps: &FatCaps,
     cache: &PageCache,
     ipc_buf: *mut u64,
     eviction: &EvictionState,
@@ -1971,16 +1919,7 @@ fn handle_read_memory_open_cap(
         return None;
     }
     read_memory_for_open(
-        msg,
-        &node,
-        open,
-        state,
-        opens,
-        cache,
-        caps.block_dev,
-        ipc_buf,
-        eviction,
-        reply,
+        msg, &node, open, state, opens, cache, ipc_buf, eviction, reply,
     )
 }
 
@@ -2261,12 +2200,6 @@ fn resolve_dir_cluster(node_id: NodeId, state: &FatState, nodes: &NodeTable) -> 
 /// cluster or a chain link lies outside the data region; otherwise the
 /// errors of [`allocate_cluster`] and [`FatError::Io`] for a failed FAT or
 /// data sector read or write.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the engine takes the file's extent, the write, and the driver state it writes \
-              through (FAT state, cache, block device, IPC buffer), shared by two callers with \
-              different request shapes"
-)]
 fn write_file_bytes(
     start_cluster: u32,
     file_size: u32,
@@ -2274,7 +2207,6 @@ fn write_file_bytes(
     data: &[u8],
     state: &mut FatState,
     cache: &PageCache,
-    block_dev: u64,
     ipc_buf: *mut u64,
 ) -> Result<(u32, u32), FatError>
 {
@@ -2294,7 +2226,7 @@ fn write_file_bytes(
     let mut chain_head = start_cluster;
     if chain_head < 2
     {
-        chain_head = allocate_cluster(state, None, cache, block_dev, ipc_buf)?;
+        chain_head = allocate_cluster(state, None, cache, ipc_buf)?;
     }
     else if !state.is_data_cluster(chain_head)
     {
@@ -2318,7 +2250,7 @@ fn write_file_bytes(
     // within `u32::MAX / cluster_size` steps even on a cyclic chain.
     for _ in 0..first.cluster_index
     {
-        cluster = next_or_new_cluster(state, cluster, cache, block_dev, ipc_buf)?;
+        cluster = next_or_new_cluster(state, cluster, cache, ipc_buf)?;
     }
 
     // The run buffer: a page, the most one run write carries
@@ -2341,7 +2273,6 @@ fn write_file_bytes(
     let mut io = CacheIo {
         state,
         cache,
-        block_dev,
         ipc_buf,
     };
     fat_parse::file_write::write_range(&mut io, geometry, cluster, &write, &mut run).map_err(
@@ -2365,14 +2296,13 @@ fn next_or_new_cluster(
     state: &mut FatState,
     cluster: u32,
     cache: &PageCache,
-    block_dev: u64,
     ipc_buf: *mut u64,
 ) -> Result<u32, FatError>
 {
-    match chain_next(state, cluster, cache, block_dev, ipc_buf)?
+    match chain_next(state, cluster, cache, ipc_buf)?
     {
         Some(next) => Ok(next),
-        None => allocate_cluster(state, Some(cluster), cache, block_dev, ipc_buf),
+        None => allocate_cluster(state, Some(cluster), cache, ipc_buf),
     }
 }
 
@@ -2383,7 +2313,6 @@ struct CacheIo<'s>
 {
     state: &'s mut FatState,
     cache: &'s PageCache,
-    block_dev: u64,
     ipc_buf: *mut u64,
 }
 
@@ -2393,13 +2322,7 @@ impl fat_parse::file_write::SectorIo for CacheIo<'_>
 
     fn next_cluster(&mut self, cluster: u32) -> Result<u32, FatError>
     {
-        next_or_new_cluster(
-            self.state,
-            cluster,
-            self.cache,
-            self.block_dev,
-            self.ipc_buf,
-        )
+        next_or_new_cluster(self.state, cluster, self.cache, self.ipc_buf)
     }
 
     fn cluster_sector(&self, cluster: u32) -> u64
@@ -2409,9 +2332,7 @@ impl fat_parse::file_write::SectorIo for CacheIo<'_>
 
     fn read_sector(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), FatError>
     {
-        if self
-            .cache
-            .read_sector(lba, self.block_dev, buf, self.ipc_buf)
+        if self.cache.read_sector(lba, buf, self.ipc_buf)
         {
             Ok(())
         }
@@ -2423,9 +2344,7 @@ impl fat_parse::file_write::SectorIo for CacheIo<'_>
 
     fn write_run(&mut self, lba: u64, sectors: &[u8]) -> Result<(), FatError>
     {
-        if self
-            .cache
-            .write_run(lba, self.block_dev, sectors, self.ipc_buf)
+        if self.cache.write_run(lba, sectors, self.ipc_buf)
         {
             Ok(())
         }
@@ -2440,18 +2359,12 @@ impl fat_parse::file_write::SectorIo for CacheIo<'_>
 /// `WRITE`), `node_id` the node either names.
 /// `label[16..32]` = byte length (≤504), `data[0]` = offset, payload
 /// bytes packed from word 1 onward.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the request, its node, the driver state a write writes through (FAT state, node table, cache, \
-              block device, IPC buffer), and the loop's reply slot"
-)]
 fn handle_write(
     node_id: NodeId,
     msg: &IpcMessage,
     state: &mut FatState,
     nodes: &mut NodeTable,
     cache: &PageCache,
-    block_dev: u64,
     ipc_buf: *mut u64,
     reply: &mut Reply,
 )
@@ -2488,7 +2401,6 @@ fn handle_write(
         payload,
         state,
         cache,
-        block_dev,
         ipc_buf,
     )
     {
@@ -2502,8 +2414,7 @@ fn handle_write(
 
     if (new_cluster != node.cluster || new_size != node.size) && node.loc.sector_lba != 0
     {
-        if let Err(e) =
-            update_entry_metadata(node.loc, new_cluster, new_size, cache, block_dev, ipc_buf)
+        if let Err(e) = update_entry_metadata(node.loc, new_cluster, new_size, cache, ipc_buf)
         {
             reply_err(fat_error_to_wire(e), reply);
             return;
@@ -2531,11 +2442,6 @@ fn handle_write(
               cap to the caller in its reply"
 )]
 #[expect(
-    clippy::too_many_arguments,
-    reason = "the request, its node, the driver state a write writes through (FAT state, node table, cache, \
-              block device, IPC buffer), and the loop's reply slot"
-)]
-#[expect(
     clippy::large_stack_frames,
     reason = "the source page's 4 KiB copy before it is boxed and the `IpcMessage`s (568 B each) \
               of its reply paths, counted apart; on the 32 KiB main-thread stack of fatfs"
@@ -2546,7 +2452,6 @@ fn handle_write_memory(
     state: &mut FatState,
     nodes: &mut NodeTable,
     cache: &PageCache,
-    block_dev: u64,
     ipc_buf: *mut u64,
     reply: &mut Reply,
 )
@@ -2690,7 +2595,6 @@ fn handle_write_memory(
         buf.get(..byte_count).unwrap_or_default(),
         state,
         cache,
-        block_dev,
         ipc_buf,
     )
     {
@@ -2704,8 +2608,7 @@ fn handle_write_memory(
 
     if (new_cluster != node.cluster || new_size != node.size) && node.loc.sector_lba != 0
     {
-        if let Err(e) =
-            update_entry_metadata(node.loc, new_cluster, new_size, cache, block_dev, ipc_buf)
+        if let Err(e) = update_entry_metadata(node.loc, new_cluster, new_size, cache, ipc_buf)
         {
             reply_with(fat_error_to_wire(e), reply);
             return;
@@ -2904,7 +2807,6 @@ fn make_entry(
     name: &[u8],
     kind: NewEntryKind,
     cache: &PageCache,
-    caps: &FatCaps,
     ipc_buf: *mut u64,
 ) -> Result<(u32, DirEntryLocation), u64>
 {
@@ -2918,17 +2820,10 @@ fn make_entry(
             // changes no FAT entry, so nothing is left to free, and no
             // claimed cluster ever holds an earlier owner's bytes
             // (services/fs/fat/docs/crash-safety.md § Write ordering).
-            alloc::find_free_cluster(state, cache, caps.block_dev, ipc_buf)
+            alloc::find_free_cluster(state, cache, ipc_buf)
                 .and_then(|new_cluster| {
-                    write_dot_entries(
-                        state,
-                        new_cluster,
-                        parent_cluster,
-                        cache,
-                        caps.block_dev,
-                        ipc_buf,
-                    )?;
-                    alloc::claim_cluster(state, new_cluster, None, cache, caps.block_dev, ipc_buf)?;
+                    write_dot_entries(state, new_cluster, parent_cluster, cache, ipc_buf)?;
+                    alloc::claim_cluster(state, new_cluster, None, cache, ipc_buf)?;
                     Ok(new_cluster)
                 })
                 .map_err(fat_error_to_wire)?
@@ -2942,14 +2837,13 @@ fn make_entry(
         start_cluster,
         0,
         cache,
-        caps.block_dev,
         ipc_buf,
     )
     .map(|loc| (start_cluster, loc))
     .map_err(|e| {
         if matches!(kind, NewEntryKind::Dir)
         {
-            let _ = alloc::free_cluster_chain(state, start_cluster, cache, caps.block_dev, ipc_buf);
+            let _ = alloc::free_cluster_chain(state, start_cluster, cache, ipc_buf);
         }
         fat_error_to_wire(e)
     })
@@ -3010,16 +2904,15 @@ fn create_entry_common(
         reply_err(ipc::fs_errors::TOO_MANY_OPEN, reply);
         return;
     }
-    let (start_cluster, loc) =
-        match make_entry(state, parent_cluster, name, kind, cache, caps, ipc_buf)
+    let (start_cluster, loc) = match make_entry(state, parent_cluster, name, kind, cache, ipc_buf)
+    {
+        Ok(made) => made,
+        Err(code) =>
         {
-            Ok(made) => made,
-            Err(code) =>
-            {
-                reply_err(code, reply);
-                return;
-            }
-        };
+            reply_err(code, reply);
+            return;
+        }
+    };
     let kind_for_node = match kind
     {
         NewEntryKind::File => NodeKind::File,
@@ -3109,7 +3002,6 @@ fn create_and_open(
         prepared.name,
         state,
         cache,
-        caps,
         ipc_buf,
     )
     {
@@ -3263,12 +3155,11 @@ fn file_to_open(
     name: &[u8],
     state: &mut FatState,
     cache: &PageCache,
-    caps: &FatCaps,
     ipc_buf: *mut u64,
 ) -> Result<backend::FatNode, u64>
 {
     let found = open_existing.and_then(|rights| {
-        find_in_directory_with_location(parent_cluster, name, state, cache, caps.block_dev, ipc_buf)
+        find_in_directory_with_location(parent_cluster, name, state, cache, ipc_buf)
             .map(|found| (rights, found))
     });
     match found
@@ -3295,7 +3186,6 @@ fn file_to_open(
                 name,
                 NewEntryKind::File,
                 cache,
-                caps,
                 ipc_buf,
             )?;
             Ok(backend::FatNode {
@@ -3320,7 +3210,6 @@ fn handle_remove_node_cap(
     state: &mut FatState,
     nodes: &mut NodeTable,
     cache: &PageCache,
-    block_dev: u64,
     ipc_buf: *mut u64,
     reply: &mut Reply,
     service: u64,
@@ -3343,14 +3232,8 @@ fn handle_remove_node_cap(
         return;
     };
 
-    let Some((entry, removed_loc)) = dir::find_in_directory_with_location(
-        parent_cluster,
-        name,
-        state,
-        cache,
-        block_dev,
-        ipc_buf,
-    )
+    let Some((entry, removed_loc)) =
+        dir::find_in_directory_with_location(parent_cluster, name, state, cache, ipc_buf)
     else
     {
         reply_err_now(ipc::fs_errors::NOT_FOUND, reply, service, ipc_buf);
@@ -3359,7 +3242,7 @@ fn handle_remove_node_cap(
     let is_dir = entry.attr & 0x10 != 0;
     if is_dir
     {
-        match directory_is_empty(state, entry.cluster, cache, block_dev, ipc_buf)
+        match directory_is_empty(state, entry.cluster, cache, ipc_buf)
         {
             Ok(true) =>
             {}
@@ -3378,33 +3261,30 @@ fn handle_remove_node_cap(
 
     // A failed removal is settled by where it left the 8.3 slot
     // (services/fs/docs/fs-driver-protocol.md § Label 14: `FS_REMOVE`).
-    let removed = match remove_entry(state, parent_cluster, name, cache, block_dev, ipc_buf)
+    let removed = match remove_entry(state, parent_cluster, name, cache, ipc_buf)
     {
         Ok(r) => r,
-        Err(failure) =>
+        Err(failure) => match failed_removal_state(&failure, removed_loc, cache, ipc_buf)
         {
-            match failed_removal_state(&failure, removed_loc, cache, block_dev, ipc_buf)
+            DeviceSlotState::Live =>
             {
-                DeviceSlotState::Live =>
-                {
-                    restore_lfn_slots(&failure, removed_loc, cache, block_dev, ipc_buf);
-                    reply_err_now(fat_error_to_wire(failure.error), reply, service, ipc_buf);
-                    return;
-                }
-                DeviceSlotState::Deleted => RemovedEntry {
-                    start_cluster: entry.cluster,
-                },
-                DeviceSlotState::Unreadable =>
-                {
-                    nodes.invalidate_for_loc(removed_loc);
-                    reply_err_now(ipc::fs_errors::IO_ERROR, reply, service, ipc_buf);
-                    return;
-                }
+                restore_lfn_slots(&failure, removed_loc, cache, ipc_buf);
+                reply_err_now(fat_error_to_wire(failure.error), reply, service, ipc_buf);
+                return;
             }
-        }
+            DeviceSlotState::Deleted => RemovedEntry {
+                start_cluster: entry.cluster,
+            },
+            DeviceSlotState::Unreadable =>
+            {
+                nodes.invalidate_for_loc(removed_loc);
+                reply_err_now(ipc::fs_errors::IO_ERROR, reply, service, ipc_buf);
+                return;
+            }
+        },
     };
 
-    if let Err(e) = free_entry_data(state, &removed, cache, block_dev, ipc_buf)
+    if let Err(e) = free_entry_data(state, &removed, cache, ipc_buf)
     {
         nodes.invalidate_for_loc(removed_loc);
         reply_err_now(fat_error_to_wire(e), reply, service, ipc_buf);
@@ -3431,7 +3311,6 @@ fn failed_removal_state(
     failure: &dir::RemoveFailure,
     sfn_loc: dir::DirEntryLocation,
     cache: &PageCache,
-    block_dev: u64,
     ipc_buf: *mut u64,
 ) -> DeviceSlotState
 {
@@ -3440,7 +3319,7 @@ fn failed_removal_state(
         .last()
         .is_some_and(|slot| slot.loc == sfn_loc)
     {
-        dir::device_slot_state(sfn_loc, cache, block_dev, ipc_buf)
+        dir::device_slot_state(sfn_loc, cache, ipc_buf)
     }
     else
     {
@@ -3457,7 +3336,6 @@ fn restore_lfn_slots(
     failure: &dir::RemoveFailure,
     sfn_loc: dir::DirEntryLocation,
     cache: &PageCache,
-    block_dev: u64,
     ipc_buf: *mut u64,
 )
 {
@@ -3467,7 +3345,7 @@ fn restore_lfn_slots(
         .copied()
         .filter(|slot| slot.loc != sfn_loc)
         .collect();
-    if dir::restore_slot_first_bytes(&lfn, cache, block_dev, ipc_buf).is_err()
+    if dir::restore_slot_first_bytes(&lfn, cache, ipc_buf).is_err()
     {
         std::os::seraph::log!(warn: "could not restore an LFN slot after a failed removal");
     }
@@ -3484,7 +3362,6 @@ fn handle_rename_node_cap(
     state: &mut FatState,
     nodes: &mut NodeTable,
     cache: &PageCache,
-    block_dev: u64,
     ipc_buf: *mut u64,
     reply: &mut Reply,
     service: u64,
@@ -3527,14 +3404,8 @@ fn handle_rename_node_cap(
         return;
     }
 
-    let Some((entry, src_loc)) = dir::find_in_directory_with_location(
-        parent_cluster,
-        src_name,
-        state,
-        cache,
-        block_dev,
-        ipc_buf,
-    )
+    let Some((entry, src_loc)) =
+        dir::find_in_directory_with_location(parent_cluster, src_name, state, cache, ipc_buf)
     else
     {
         reply_err_now(ipc::fs_errors::NOT_FOUND, reply, service, ipc_buf);
@@ -3560,29 +3431,28 @@ fn handle_rename_node_cap(
         entry.cluster,
         entry.size,
         cache,
-        block_dev,
         ipc_buf,
     )
     {
         reply_err_now(fat_error_to_wire(e), reply, service, ipc_buf);
         return;
     }
-    if let Err(failure) = remove_entry(state, parent_cluster, src_name, cache, block_dev, ipc_buf)
+    if let Err(failure) = remove_entry(state, parent_cluster, src_name, cache, ipc_buf)
     {
         // Settled by where the removal left the source's 8.3 slot
         // (services/fs/docs/fs-driver-protocol.md § Label 16: `FS_RENAME`).
-        match failed_removal_state(&failure, src_loc, cache, block_dev, ipc_buf)
+        match failed_removal_state(&failure, src_loc, cache, ipc_buf)
         {
             DeviceSlotState::Live =>
             {
                 // The source survives: undo the rename, the destination's
                 // run first, so a failure part-way leaves at worst both
                 // names, never neither.
-                if remove_entry(state, parent_cluster, dst_name, cache, block_dev, ipc_buf).is_err()
+                if remove_entry(state, parent_cluster, dst_name, cache, ipc_buf).is_err()
                 {
                     std::os::seraph::log!(warn: "could not undo a failed rename's destination");
                 }
-                restore_lfn_slots(&failure, src_loc, cache, block_dev, ipc_buf);
+                restore_lfn_slots(&failure, src_loc, cache, ipc_buf);
                 reply_err_now(fat_error_to_wire(failure.error), reply, service, ipc_buf);
                 return;
             }
@@ -3614,18 +3484,12 @@ fn handle_rename_node_cap(
 /// the wire shape is forward-compatible with later extend-with-
 /// zero-fill semantics tracked by the `ruststd::fs` completeness-gaps
 /// Issue.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the request, its node, the driver state a truncate writes through (FAT state, node table, cache, \
-              block device, IPC buffer), and the loop's reply slot"
-)]
 fn handle_truncate(
     node_id: NodeId,
     msg: &IpcMessage,
     state: &mut FatState,
     nodes: &mut NodeTable,
     cache: &PageCache,
-    block_dev: u64,
     ipc_buf: *mut u64,
     reply: &mut Reply,
 )
@@ -3659,7 +3523,7 @@ fn handle_truncate(
     let entry_loc = node.loc;
 
     if entry_loc.sector_lba != 0
-        && let Err(e) = update_entry_metadata(entry_loc, 0, 0, cache, block_dev, ipc_buf)
+        && let Err(e) = update_entry_metadata(entry_loc, 0, 0, cache, ipc_buf)
     {
         reply_err(fat_error_to_wire(e), reply);
         return;
@@ -3667,7 +3531,7 @@ fn handle_truncate(
     nodes.update_size_and_cluster(node_id, 0, 0);
 
     if old_cluster >= 2
-        && let Err(e) = alloc::free_cluster_chain(state, old_cluster, cache, block_dev, ipc_buf)
+        && let Err(e) = alloc::free_cluster_chain(state, old_cluster, cache, ipc_buf)
     {
         reply_err(fat_error_to_wire(e), reply);
         return;

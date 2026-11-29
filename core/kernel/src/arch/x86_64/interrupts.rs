@@ -98,14 +98,22 @@ const APIC_LVT_PERF: usize = 0x340;
 /// Bit to mask an LVT entry (prevent delivery).
 const LVT_MASK: u32 = 1 << 16;
 
+/// The LVT performance-counter entry that delivers the counter overflow
+/// interrupt as an NMI: delivery mode NMI (100b in bits 10:8), not masked,
+/// the vector ignored.
+const LVT_PERF_NMI: u32 = 0b100 << 8;
+
 /// IST stack size: one kernel stack, [`crate::sched::KERNEL_STACK_PAGES`] pages (16 KiB), so
 /// no stack the kernel's code runs on is smaller than a thread's, the size the
 /// `large_stack_frames` threshold of `core/kernel/clippy.toml` derives from. The stacks carry
-/// the NMI path (the watchdog backtrace in `idt::ipi_nmi_backtrace_handler`, or a hardware
-/// NMI's fatal diagnostics) on IST2 and the `#DF` / `#MC` fatal path on IST1. A static
-/// call-graph bound of those paths (frame sizes from the disassembly, every indirect formatting
-/// call taken as its deepest candidate) stays under 3.7 KiB in both the debug and the release
-/// build, a quarter of the stack.
+/// the NMI path (`idt::nmi_handler`: the watchdog backtrace, the hardlockup detector's report,
+/// or an unclaimed NMI's fatal diagnostics) on IST2 and the `#DF` / `#MC` fatal path on IST1.
+/// A static call-graph bound of the backtrace and fatal paths (frame sizes from the
+/// disassembly, every indirect formatting call taken as its deepest candidate) stays under
+/// 3.7 KiB in both the debug and the release build, a quarter of the stack. The hardlockup
+/// report runs the watchdog dump and the kernel-log flush that the softlockup checks run from
+/// the timer interrupt on a thread's kernel stack, of this size too, below that thread's own
+/// frames; on IST2 it has the whole stack.
 pub(super) const IST_STACK_SIZE: usize = crate::sched::KERNEL_STACK_PAGES * crate::mm::PAGE_SIZE;
 
 /// BSP IST stacks, in BSS. The BSP installs these at Phase-5 init.
@@ -391,7 +399,7 @@ pub const IPI_VECTOR_WAKEUP: u8 = 251;
 /// allocated by [`init_nmi_backtrace_storage`] before AP bringup and read through
 /// [`nmi_backtrace_request`]. Sized to `cpu_count` rather than `MAX_CPUS`. The count
 /// protocol is specified in core/kernel/docs/scheduling-internals.md
-/// § `ipi_nmi_backtrace_stub` / `ipi_nmi_backtrace_handler`.
+/// § `nmi_stub` / `nmi_handler`.
 #[cfg(not(test))]
 static NMI_BACKTRACE_PTR: core::sync::atomic::AtomicPtr<core::sync::atomic::AtomicU32> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
@@ -594,7 +602,7 @@ pub unsafe fn send_wakeup_ipi(target_apic_id: u32)
 
 /// Send an NMI (vector 2) to a target CPU. Used by [`request_nmi_backtrace`]
 /// (core/kernel/docs/scheduling-internals.md § IPI Watchdog Ladder and
-/// § `ipi_nmi_backtrace_stub` / `ipi_nmi_backtrace_handler`).
+/// § `nmi_stub` / `nmi_handler`).
 ///
 /// # Safety
 /// `target_apic_id` must be a valid APIC ID of an online CPU.
@@ -609,10 +617,9 @@ pub unsafe fn send_nmi_to(target_apic_id: u32)
 
 // ── NMI backtraces ────────────────────────────────────────────────────────────
 
-/// Number of NMI backtraces any CPU has finished printing: `idt::ipi_nmi_backtrace_handler`
-/// increments it after its last line, and [`dump_remote_frame`] waits for it to move. The
-/// count protocol is specified in core/kernel/docs/scheduling-internals.md
-/// § `ipi_nmi_backtrace_stub` / `ipi_nmi_backtrace_handler`.
+/// Number of NMI backtraces any CPU has finished printing: `idt::nmi_handler` increments it
+/// after its last line, and [`dump_remote_frame`] waits for it to move. The count protocol is
+/// specified in core/kernel/docs/scheduling-internals.md § `nmi_stub` / `nmi_handler`.
 #[cfg(not(test))]
 pub static NMI_BACKTRACES_PRINTED: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
@@ -820,6 +827,21 @@ pub unsafe fn init_ap()
 /// No-op test stub.
 #[cfg(test)]
 pub unsafe fn init_ap() {}
+
+/// Deliver this CPU's performance-counter overflow interrupt as an NMI
+/// ([`LVT_PERF_NMI`]): the hardlockup detector's arming, and its re-arm after
+/// each overflow, since a delivery masks the entry
+/// (`pmu::arm_hardlockup`, `pmu::rearm_hardlockup`).
+///
+/// # Safety
+/// Ring 0 on a CPU whose local APIC is initialised; NMI context included.
+#[cfg(not(test))]
+pub(super) unsafe fn deliver_perf_as_nmi()
+{
+    // SAFETY: direct map / x2APIC MSRs active (contract); the LVT write is
+    // architecture-defined and touches only the performance-counter entry.
+    unsafe { apic_write(APIC_LVT_PERF, LVT_PERF_NMI) };
+}
 
 /// Disable interrupts and return the previous IF state.
 ///
@@ -1287,8 +1309,18 @@ pub fn irq_line_count() -> u32
 #[cfg(test)]
 mod tests
 {
-    use super::nameable;
+    use super::{LVT_MASK, LVT_PERF_NMI, nameable};
     use crate::irq::Remap;
+
+    // Defect caught: the overflow interrupt delivered as a fixed vector, which
+    // a CPU with interrupts masked never takes, or left masked.
+    #[test]
+    fn the_counter_overflow_is_delivered_as_an_unmasked_nmi()
+    {
+        assert_eq!((LVT_PERF_NMI >> 8) & 0b111, 0b100);
+        assert_eq!(LVT_PERF_NMI & LVT_MASK, 0);
+        assert_eq!(LVT_PERF_NMI & 0xFF, 0);
+    }
 
     const LIMIT: usize = super::super::remap::REMAP_CPU_LIMIT;
 

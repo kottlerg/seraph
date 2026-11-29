@@ -20,7 +20,8 @@
 //!   posts its "ran" bit and exits.
 //!
 //! The last CPU, not CPU 0: other threads queue on CPU 0 (every thread is
-//! created with `preferred_cpu` 0, the CPU its wakes stay on at a light load),
+//! created with `preferred_cpu` 0, the CPU its wakes stay on while it idles or
+//! while no CPU idles),
 //! and a queue that holds them beside Low has a load above the balancer's
 //! imbalance threshold, which lets even a threshold-gated pull take Low.
 //!

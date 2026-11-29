@@ -1457,8 +1457,10 @@ pass below takes it there, (P) the pass, (2) save-window pinning to
 `WakeHint::Sync` wake, the waker's CPU, under the guard below, then, for a woken
 thread at an RT level, the RT rule below, which places it on its preferred CPU when it
 runs there at once and otherwise on the CPU of the lowest rank, (4) sticky
-`preferred_cpu` when its load is within `LOAD_BALANCE_IMBALANCE_THRESHOLD`
-of the `min_load` of the waker CPU's scan window, and (5) the least-loaded CPU of that window, a tie
+`preferred_cpu` when its load is 0 (it idles), or when the `min_load` of the waker CPU's scan
+window is not 0 (no CPU of the window idles) and its load is within
+`LOAD_BALANCE_IMBALANCE_THRESHOLD` of it (`keeps_preferred`), and (5) the least-loaded CPU of that
+window, an idle one whenever one is, a tie
 going to the CPU with the fewest busy SMT siblings, then the first read (`least_loaded_cpu`;
 [scheduler.md](scheduler.md) § SMT Awareness). The window is every CPU in index order in a boot
 of up to `CPU_SCAN_WINDOW` (128) CPUs, so a tie goes to the lowest index there, and 128 CPUs
@@ -1472,14 +1474,13 @@ window"). The
 `LOAD_BALANCE_IMBALANCE_THRESHOLD` knob is shared with `try_pull_balance`,
 a busy CPU's pull ([scheduler.md](scheduler.md) § Load Balancing),
 so the wake-side stickiness and the busy-CPU pull's imbalance test
-agree on what counts as "real" load asymmetry. An idle CPU's pull
-(`try_pull_idle`) also takes a thread the stickiness left queued behind a
-running one, once that backlog has stood for a tick without a break.
-originated from the #128 investigation as an independent
-cache-warmth alignment with the documented soft-affinity intent in
-[scheduler.md](scheduler.md) § Soft Affinity; #128's actual root cause turned out
-to be unrelated (`CSpaceId` namespace exhaustion, see commits on
-that issue).
+agree on what counts as "real" load asymmetry while every CPU of the window
+is busy. While one idles, rule 4 keeps a busy preferred CPU for no thread: the
+thread goes to an idle CPU, where it runs at once, rather than queued behind a
+running thread until the idle CPU's pull (`try_pull_idle`) takes it a tick or
+more later ([scheduler.md](scheduler.md) § Thread Assignment). That pull still
+takes a thread the stickiness left queued behind a running one while no CPU
+idled, once that backlog has stood for a tick without a break.
 
 **The pass (rule P).** A wake of a fair thread (`sched::is_fair_level` of its `priority`) with a
 hint other than `WakeHint::None` passes the thread when it does not outrank the waker and the
@@ -1542,20 +1543,20 @@ holds:
   affinity, which rule 1 returns to k ahead of any exclusion, so that it would wait behind a
   recipient serving a backlog there, and a thread in a fault delivery, whose resume reply wakes it
   at once (`reply_to_fault`, `WakeHint::None`), before the handler's receive, and so by rule 4 to k
-  behind the handler. When the recipient outranks such a waker, the other rules place it with k
-  excluded, as `select_target_cpu_excluding` excludes a CPU, the RT rule's preferred pick included,
-  so the recipient's preferred CPU being k (where it last ran beside an unpinned caller) does not
-  return it there. The waker's two fields are read without a lock: `in_fault_delivery` is its own,
-  written by the waker before its delivery and read on its own CPU in the syscall that wakes the
-  recipient, and `cpu_affinity` is a placement hint, as the woken thread's is; an affinity change
-  racing the call misjudges one placement, which the pull bounds. The bit is the recipient's own
-  prediction of how it replies, written by the thread itself (`receive_on`, Relaxed) before its
-  receive can link it on the recv queue: true from `sys_ipc_reply_recv`, false from `sys_ipc_recv`.
-  The call that wakes it dequeued it under `ep.lock`, which orders the write before the guard's
-  Relaxed read. A recipient that received through `SYS_IPC_REPLY_RECV` and answers with
-  `SYS_IPC_REPLY` after all wakes that caller as any plain reply does, with `WakerRuns`: a fair
-  caller is passed on k, an RT caller it outranks goes to the other rules with k excluded, and any
-  other RT caller by the RT rule
+  behind the handler while no CPU of its window idles. When the recipient outranks such a waker,
+  the other rules place it with k excluded, as `select_target_cpu_excluding` excludes a CPU, the RT
+  rule's preferred pick included, so the recipient's preferred CPU being k (where it last ran beside
+  an unpinned caller) does not return it there. The waker's two fields are read without a lock:
+  `in_fault_delivery` is its own, written by the waker before its delivery and read on its own CPU
+  in the syscall that wakes the recipient, and `cpu_affinity` is a placement hint, as the woken
+  thread's is; an affinity change racing the call misjudges one placement, which the pull bounds.
+  The bit is the recipient's own prediction of how it replies, written by the thread itself
+  (`receive_on`, Relaxed) before its receive can link it on the recv queue: true from
+  `sys_ipc_reply_recv`, false from `sys_ipc_recv`. The call that wakes it dequeued it under
+  `ep.lock`, which orders the write before the guard's Relaxed read. A recipient that received
+  through `SYS_IPC_REPLY_RECV` and answers with `SYS_IPC_REPLY` after all wakes that caller as any
+  plain reply does, with `WakerRuns`: a fair caller is passed on k, an RT caller it outranks goes to
+  the other rules with k excluded, and any other RT caller by the RT rule
   ([scheduler.md](scheduler.md) § Thread Assignment). On the `Sync` wake of a `SYS_IPC_REPLY_RECV`
   whose receive parked, the woken thread is the caller and the bit its own latest receive's; the
   waker, parked in a receive, awaits no reply wake that the woken thread could hold off on k, so the
@@ -1602,8 +1603,9 @@ The guard reads k's `non_empty` Relaxed, holding no lock: it only decides, and e
 itself precedes the read in program order (the reader is k, in syscall or fault context with
 interrupts masked). A remote wake that links a thread on k between the guard and the link leaves
 the woken thread queued behind it when that thread is of its run queue or above; that is the
-placement rule 4 already makes (a CPU one queued thread ahead of an idle one is within the
-threshold), and the same bound clears it: the woken thread is unpinned (a pinned one returned at
+placement any wake makes whose load read a CPU stopped idling after (rule 4 makes it too while no
+CPU of the window idles: a CPU one queued thread ahead of a busy one is within the threshold), and
+the same bound clears it: the woken thread is unpinned (a pinned one returned at
 rule 1) and saved (a mid-save one returned at rule 2), so an idle CPU's pull takes it within the
 idle-pull bound of [scheduler.md](scheduler.md) § Load Balancing. The two `priority` reads are
 placement hints taken without `sched_lock` (§ Cross-CPU TCB Ownership); `enqueue_and_wake`
@@ -1637,10 +1639,10 @@ waker, whose park has committed, so the rule ranks k by its queued threads alone
 (`CpuRanks::queued`). When the guard failed because the woken thread outranks the waker (k queued a
 thread, or the thread's latest receive was a plain one), the lowest-rank scan leaves k out, so the
 rule does not place on k a thread the guard kept off it; the first branch still returns k when it is
-the thread's preferred CPU and the thread runs there at once, as rule 4 returns it within the
-threshold, except for a waker that cannot leave k, for which every rule leaves k out (above). On a
-`WakerRuns` wake the server runs on, so k ranks by the server's recorded level, and a caller the
-scan places on k still has `wake_replied`'s yield (above).
+the thread's preferred CPU and the thread runs there at once, as rule 4 returns a fair thread's
+idle preferred CPU, except for a waker that cannot leave k, for which every rule leaves k out
+(above). On a `WakerRuns` wake the server runs on, so k ranks by the server's recorded level, and a
+caller the scan places on k still has `wake_replied`'s yield (above).
 
 The rule reads every eligible CPU's `current_level` and `non_empty` Relaxed, holding no lock
 (§ Lock-free readers of a CPU's run queues). The sample is a hint that no locked step re-reads: a

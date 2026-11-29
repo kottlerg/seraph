@@ -6229,6 +6229,19 @@ fn exceeds_imbalance(theirs: u32, mine: u32) -> bool
     theirs > mine.saturating_add(LOAD_BALANCE_IMBALANCE_THRESHOLD)
 }
 
+/// The sticky rule of a fair wake (core/kernel/docs/scheduler.md § Thread
+/// Assignment): whether a thread whose preferred CPU's load is `preferred`
+/// stays on that CPU, the least load of its wake window being `least`. A load
+/// of 0 is a CPU that runs its idle thread and links nothing, where the thread
+/// runs at once. The preferred CPU is kept when it idles, and otherwise only
+/// while no CPU of the window idles and its load is within
+/// [`LOAD_BALANCE_IMBALANCE_THRESHOLD`] of the least, so that a woken thread is
+/// not left queued behind a running one while a CPU of its window idles.
+fn keeps_preferred(preferred: u32, least: u32) -> bool
+{
+    preferred == 0 || (least != 0 && !exceeds_imbalance(preferred, least))
+}
+
 /// The rule a pull re-decides under the two run-queue locks before it moves a
 /// thread (core/kernel/docs/scheduler.md § Load Balancing).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -8487,13 +8500,17 @@ fn place_by_rank_and_load(view: &impl WakeView, exclude: Option<usize>, hint: Wa
     .unwrap_or((usize::MAX, u32::MAX));
     pass_wake_window(view, window);
 
-    // Sticky preferred CPU (eligible only): stay if within the pull-balancer's
-    // imbalance threshold of the window's minimum (cache-warmth bias, #128). The
-    // eligibility guard makes a stale value fall through to the min-load path.
-    // A fair wake whose waker runs on reaches this rule only off the waker's
-    // CPU (the pass takes every other), which the exclusion then names.
+    // Sticky preferred CPU (eligible only): stay where the thread runs at once,
+    // and otherwise, while no CPU of the window idles, within the pull
+    // balancer's imbalance threshold of the window's minimum (the cache-warmth
+    // bias). A thread whose preferred CPU runs another while a CPU of the window
+    // idles goes to that idle CPU, so a producer's wake of its consumer runs the
+    // two in parallel. The eligibility guard makes a stale value fall through to
+    // the min-load path. A fair wake whose waker runs on reaches this rule only
+    // off the waker's CPU (the pass takes every other), which the exclusion
+    // then names.
     let pref = view.preferred();
-    if eligible(pref) && !exceeds_imbalance(view.load(pref), min_load)
+    if eligible(pref) && keeps_preferred(view.load(pref), min_load)
     {
         return pref;
     }
@@ -13547,6 +13564,30 @@ mod placement_tests
         assert_eq!(busy.place(None, WakeHint::WakerRuns), 2);
         let alone = Wake::new(1, 0, 0);
         assert_eq!(alone.place(None, WakeHint::WakerRuns), 0);
+    }
+
+    // The defect caught (#1560): a fair thread woken with no pass left queued
+    // behind the thread its preferred CPU runs while a CPU of its window idles,
+    // so a producer and the consumer it wakes share one CPU while another
+    // idles; or a thread moved off an idle preferred CPU, off a busy one within
+    // the threshold while no CPU idles, or onto an excluded idle CPU.
+    #[test]
+    fn a_plain_fair_wake_leaves_a_busy_preferred_cpu_only_for_an_idle_one()
+    {
+        let mut busy = Wake::new(4, 1, 1);
+        busy.loads = vec![1, 1, 0, 1];
+        assert_eq!(busy.place(None, WakeHint::None), 2);
+        let mut idle = Wake::new(4, 1, 2);
+        idle.loads = vec![0, 0, 1, 0];
+        assert_eq!(idle.place(None, WakeHint::None), 1);
+        let mut none_idle = Wake::new(4, 1, 1);
+        none_idle.loads = vec![1, 3, 2, 1];
+        assert_eq!(none_idle.place(None, WakeHint::None), 1);
+        none_idle.loads = vec![1, 4, 2, 1];
+        assert_eq!(none_idle.place(None, WakeHint::None), 0);
+        let mut excluded = Wake::new(4, 1, 1);
+        excluded.loads = vec![1, 1, 0, 1];
+        assert_eq!(excluded.place(Some(2), WakeHint::None), 1);
     }
 
     /// The highest fair level, and RT levels below and above [`WOKEN`], the

@@ -615,16 +615,17 @@ syscall the wake cannot see, runs apart and pays it on each half of every round 
 and reply carry the hint a notification cannot (below). A pipeline whose work per handoff is below
 the wake's cost pays it each time the consumer parks between handoffs: on the reference host under
 KVM at 4 CPUs, a window of `ubench.pipeline work=0` takes about five times as long as with the pair
-on one CPU (about four idle wakes per 64 items), `work=1024` breaks even, and `work=8192` takes
-about 45% less time, the two sides running in parallel. And a short-lived thread started by a
-running one starts on an idle CPU rather than behind its creator, so the start and its creator's
-wait for its exit each wake an idle CPU: `ktest.thread_lifecycle`, which starts an empty child,
-takes nearly five times as long there. A started thread has no cache warmth to keep, and one that
-runs longer than the wake gains the CPU. The wake measured there includes a vCPU's kick through the
-host, which a halted core's wake on hardware does not pay, so the break-even work on hardware can be
-lower than those rows show; but on hardware an idle CPU can also sit in a deeper idle state than the
-halt the benchmarks here are measured under (KVM's and QEMU's), and the latency of its exit, which
-the woken thread waits out, is not measured here.
+on one CPU (about four idle wakes per 64 items), `work=1024` takes about a quarter less time and
+`work=8192` about 45% less, the two sides running in parallel, so the break-even work there lies
+between 0 and 1024 iterations a side. And a short-lived thread started by a running one starts on an
+idle CPU rather than behind its creator, so the start and its creator's wait for its exit each wake
+an idle CPU: `ktest.thread_lifecycle`, which starts an empty child, takes nearly five times as long
+there. A started thread has no cache warmth to keep, and one that runs longer than the wake gains
+the CPU. The wake measured there includes a vCPU's kick through the host, which a halted core's wake
+on hardware does not pay, so the break-even work on hardware can be lower than those rows show; but
+on hardware an idle CPU can also sit in a deeper idle state than the halt the benchmarks here are
+measured under (KVM's and QEMU's), and the latency of its exit, which the woken thread waits out, is
+not measured here.
 
 An RT thread is placed where it runs at once. A CPU's rank is the higher of its running thread's
 level and its highest queued thread's, as run queues order them: the idle level lowest, every fair

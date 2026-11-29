@@ -282,6 +282,18 @@ impl TrapFrame
         }
     }
 
+    /// Step the frame of a completed syscall past the `syscall` instruction the
+    /// thread entered through, `at` being `rip` at the syscall's entry. Nothing
+    /// to do: `rip` names the next instruction for the whole syscall (SYSCALL
+    /// saved it in `rcx`).
+    #[expect(
+        clippy::unused_self,
+        reason = "the method is the x86-64 half of a cross-architecture `TrapFrame` method \
+                  (core/kernel/docs/arch-interface.md § `trap_frame`), whose riscv64 half writes \
+                  `sepc`; x86-64 needs no write"
+    )]
+    pub fn step_past_syscall(&mut self, _at: u64) {}
+
     /// Validate and sanitize a user-supplied register snapshot before it is
     /// resumed in user mode: reject a non-canonical instruction or stack
     /// pointer, force ring-3 segment selectors, and clear privilege bits from
@@ -368,6 +380,16 @@ mod tests
         assert_eq!(tf.rewind_syscall(), 0x40_1000);
         assert_eq!(tf.rip, 0x40_1000);
         tf.complete_rewound_syscall(0x40_1000);
+        assert_eq!(tf.rip, 0x40_1002);
+    }
+
+    // Defect caught: a step that moves `rip`, which already names the
+    // instruction after `syscall`, skips an instruction of the caller.
+    #[test]
+    fn a_step_leaves_rip_past_the_syscall()
+    {
+        let mut tf = syscall_frame(0x40_1002);
+        tf.step_past_syscall(0x40_1002);
         assert_eq!(tf.rip, 0x40_1002);
     }
 

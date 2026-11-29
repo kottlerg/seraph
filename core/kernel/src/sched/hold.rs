@@ -241,8 +241,8 @@ pub enum HoldOutcome
 /// marked [`HoldMark::Pending`]. It then waits, preempt-disabled with
 /// interrupts enabled, until no CPU runs a thread of the space and each one's
 /// register save has published (spin site `hold:settle`), and stores `Held`.
-/// A marked running thread leaves its CPU at its next reschedule (its slice
-/// expiry, at most one quantum, or its own park or yield), which diverts it.
+/// A marked running thread leaves its CPU at its next reschedule (its next
+/// timer tick, within one quantum, or its own park or yield), which diverts it.
 ///
 /// A pass that must wait first reads the caller, under its `sched_lock`: a
 /// caller stopped, `Exited`, or marked by a hold of its own space is waited

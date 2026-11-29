@@ -64,7 +64,8 @@ pub struct TrapFrame
 
     // ── Control/status registers ─────────────────────────────────────────────
     /// Supervisor exception PC — user-mode program counter at trap entry.
-    /// Set to `entry_point` before `return_to_user`; advanced past ecall on return.
+    /// Set to `entry_point` before `return_to_user`; stepped past the `ecall` at
+    /// the end of a completed syscall ([`TrapFrame::step_past_syscall`]).
     pub sepc: u64,
     /// Supervisor cause register (scause at trap entry).
     pub scause: u64,
@@ -223,8 +224,9 @@ impl TrapFrame
 
     /// Point a syscall frame at the `ecall` the thread entered through, so a
     /// return to user mode re-executes it, and return that address. `sepc`
-    /// already holds the `ecall`: the trap dispatcher advances it only after a
-    /// syscall that completed (`syscall::SyscallExit::Complete`).
+    /// already holds the `ecall`: the syscall dispatcher steps it past only at
+    /// the end of a syscall that completed
+    /// ([`step_past_syscall`](Self::step_past_syscall)).
     pub fn rewind_syscall(&mut self) -> u64
     {
         self.sepc
@@ -232,9 +234,10 @@ impl TrapFrame
 
     /// Undo [`rewind_syscall`](Self::rewind_syscall), whose result was `at`,
     /// when the syscall completes instead of re-executing. Nothing to undo: the
-    /// trap dispatcher advances an unchanged `sepc` past the `ecall` after a
-    /// completed syscall, and leaves a rewritten one (a fault handler's
-    /// `SYS_THREAD_WRITE_REGS`) to stand.
+    /// syscall dispatcher steps an unchanged `sepc` past the `ecall` at the end
+    /// of a completed syscall ([`step_past_syscall`](Self::step_past_syscall)),
+    /// and leaves a rewritten one (a fault handler's `SYS_THREAD_WRITE_REGS`) to
+    /// stand.
     #[expect(
         clippy::unused_self,
         reason = "the method is the riscv64 half of a cross-architecture `TrapFrame` method \
@@ -242,6 +245,21 @@ impl TrapFrame
                   `rip`; riscv64 needs no write"
     )]
     pub fn complete_rewound_syscall(&mut self, _at: u64) {}
+
+    /// Step the frame of a completed syscall past the `ecall` the thread
+    /// entered through, `at` being `sepc` at the syscall's entry, unless `sepc`
+    /// was rewritten since (a fault handler's `SYS_THREAD_WRITE_REGS`), which
+    /// stands. Until this step `sepc` names the `ecall`, as
+    /// `SYS_THREAD_READ_REGS` of the blocked thread and the handler of a
+    /// syscall-point upcall read it (docs/fault-handling.md § Delivery points).
+    pub fn step_past_syscall(&mut self, at: u64)
+    {
+        if self.sepc == at
+        {
+            // Address arithmetic: wraps, as the program counter does.
+            self.sepc = at.wrapping_add(ECALL_INSN_BYTES);
+        }
+    }
 
     /// Validate and sanitize a user-supplied register snapshot before it is
     /// resumed in user mode: reject a non-user `sepc`, clear the
@@ -280,6 +298,10 @@ impl TrapFrame
     }
 }
 
+/// Bytes of the `ecall` instruction (`0x0000_0073`), which has no compressed
+/// form.
+const ECALL_INSN_BYTES: u64 = 4;
+
 /// The `sstatus` a user thread resumes with: SPIE (bit 5) set so `sret`
 /// enables interrupts, SPP (bit 8) clear so it returns to U-mode, and SIE,
 /// SUM, MXR, FS, and VS clear. The value `return_to_user` writes for a first
@@ -306,6 +328,38 @@ mod tests
         assert_eq!(offset_of!(TrapFrame, sepc), 248);
         assert_eq!(offset_of!(TrapFrame, scause), 256);
         assert_eq!(offset_of!(TrapFrame, stval), 264);
+    }
+
+    /// A syscall frame whose saved `sepc` (the `ecall`) is `sepc`.
+    fn syscall_frame(sepc: u64) -> TrapFrame
+    {
+        // SAFETY: every field is a `u64`, for which zero is valid.
+        let mut tf: TrapFrame = unsafe { core::mem::zeroed() };
+        tf.sepc = sepc;
+        tf
+    }
+
+    // Defect caught: a step that misses a completed syscall re-executes its
+    // `ecall`, and a step by the wrong length resumes inside or past the next
+    // instruction.
+    #[test]
+    fn a_step_moves_an_unchanged_sepc_past_the_ecall()
+    {
+        let mut tf = syscall_frame(0x40_1000);
+        tf.step_past_syscall(0x40_1000);
+        assert_eq!(tf.sepc, 0x40_1004);
+    }
+
+    // Defect caught: a step that resets a rewritten `sepc` discards the
+    // instruction pointer a fault handler wrote while the thread was blocked
+    // in the syscall.
+    #[test]
+    fn a_step_leaves_a_sepc_rewritten_since_the_entry()
+    {
+        let mut tf = syscall_frame(0x40_1000);
+        tf.sepc = 0x40_5000;
+        tf.step_past_syscall(0x40_1000);
+        assert_eq!(tf.sepc, 0x40_5000);
     }
 
     // Defect caught: a WRITE_REGS frame carrying SPP, SUM, MXR, or a live FS/VS

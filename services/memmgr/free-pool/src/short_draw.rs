@@ -178,6 +178,10 @@ pub enum Take
 
 /// A victim the clock found, as background eviction weighs it.
 #[derive(Clone, Copy, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "four independent facts about one victim that take reads, each its own question; no two form states an enum would name"
+)]
 pub struct Weighed
 {
     /// The sweeps it has stayed idle ([`crate::ChunkEntry::age`]).
@@ -192,13 +196,18 @@ pub struct Weighed
     pub opens: bool,
     /// Whether the short draw protects it ([`ShortDraw::protects`]).
     pub protected: bool,
+    /// Whether its node's chain stays at its floor or above after its
+    /// eviction ([`crate::Ledger::above_floor`]), which every eviction needs
+    /// ([`crate::Ledger::begin_evict`]).
+    pub above_floor: bool,
 }
 
 /// How background eviction takes the victim `v`, with `warm_left` more
 /// younger evictions a short committed draw allows in flight ([`warm_budget`],
 /// none while no draw is short): a cold chunk background eviction takes is a
 /// job, and a younger one whose eviction opens the draw room is one too, within
-/// that budget; a protected chunk is neither.
+/// that budget; a protected chunk is neither, nor a cold one whose eviction
+/// would take its node's chain below a floor.
 #[must_use]
 pub const fn take(v: Weighed, warm_left: u64) -> Take
 {
@@ -206,7 +215,7 @@ pub const fn take(v: Weighed, warm_left: u64) -> Take
     {
         Take::No
     }
-    else if v.age >= COLD_SWEEPS && v.background
+    else if v.age >= COLD_SWEEPS && v.background && v.above_floor
     {
         Take::Cold
     }
@@ -378,6 +387,7 @@ mod tests
         background: false,
         opens: false,
         protected: false,
+        above_floor: false,
     };
 
     #[test]
@@ -392,7 +402,19 @@ mod tests
             opens: true,
             ..NONE
         };
-        // A cold chunk background eviction takes is taken as before.
+        // A cold chunk background eviction takes is taken as before, unless
+        // its eviction would take its chain below a floor.
+        assert_eq!(
+            take(
+                Weighed {
+                    background: true,
+                    above_floor: true,
+                    ..cold
+                },
+                0
+            ),
+            Take::Cold
+        );
         assert_eq!(
             take(
                 Weighed {
@@ -401,7 +423,7 @@ mod tests
                 },
                 0
             ),
-            Take::Cold
+            Take::No
         );
         assert_eq!(take(cold, 1), Take::No);
         // A younger one only when it opens the room, within a short draw's

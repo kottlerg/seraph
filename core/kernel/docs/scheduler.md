@@ -1201,9 +1201,11 @@ timer_tick():
     if a movable RT thread waits on this CPU:  // waiting_rt + find_runnable, under its lock
         try_push_waiting_rt(cpu, its level)   // § Load Balancing, "RT push"
     try_pull_balance(cpu)
-    if !reschedule: return
+    leaves = !reschedule && marked_to_leave(current)   // under current.sched_lock, below
+    if !reschedule && !leaves: return
     if preemption_disabled(): return          // see § Kernel-Mode Preemption Points
-    schedule(Requeue::Always)                 // requeue at its queue's tail, then dequeue_highest
+    schedule(reschedule ? Requeue::Always     // requeue at its queue's tail, then dequeue_highest
+                        : Requeue::Preempted) // keep its turn and slice where it is linked
 ```
 
 Only CPU 0's tick services the sleep list (`sleep_check_wakeups`) and runs the softlockup
@@ -1220,6 +1222,21 @@ This ensures that a thread alone at the highest non-empty queue is never preempt
 
 The tick does not decide a preemption by a queued thread that outranks the running one: that is
 decided at the interrupt's return to user mode, as at every other (§ Wake Preemption).
+
+**A thread marked to leave.** A tick whose slice accounting asks for no reschedule still
+deschedules the running thread when it is to leave its CPU: it is `Stopped` or `Exited`
+(`SYS_THREAD_STOP`, an object teardown), an address-space hold marked it (`HoldMark::Pending`),
+or its hard affinity names another CPU (`SYS_THREAD_SET_AFFINITY`). The tick reads the three
+fields under the thread's `sched_lock`, which it takes holding no other lock, and calls
+`schedule(Requeue::Preempted)`, whose requeue then drops the stopped or exited thread, stops the
+held one and links the moved one on its new CPU, as at any `schedule()`. The check does not
+depend on the slice or on a turn the thread runs on (§ Time Slice Policy): a fair server serving
+a backlog on its callers' lent turns charges no slice at a tick, and leaves at the tick all the
+same. The thread therefore leaves its CPU at the first tick with preemption enabled after the
+mark, or earlier at its own park or yield or at its preemption by a thread that outranks it, so
+within one tick, inside the one-slice bound `SYS_THREAD_STOP`, `SYS_THREAD_SET_AFFINITY` and
+`SYS_ASPACE_HOLD` state ([syscalls.md](syscalls.md)). A tick inside a preemption-disabled
+window leaves it there, as it leaves an expired slice (§ Kernel-Mode Preemption Points).
 
 While the sole-reference table has work, each tick posts its own CPU's `SOLE_REF` return-work
 bit, so the next return to user mode of every CPU a tick reaches makes a drain pass, whichever
@@ -1409,8 +1426,9 @@ for the whole syscall except in bounded preempt-disabled, interrupt-enabled wind
 `timer_tick` reaches a slice expiry while `percpu::preemption_disabled()` holds, it resets
 the slice and skips the switch, and the thread is rescheduled at its next slice expiry, or at its
 next return to user mode when a queued thread outranks it (§ Wake Preemption), which is decided
-only there. Kernel-mode preemption therefore happens only at a slice-expiry tick with preemption
-enabled.
+only there. A tick that finds the thread marked to leave likewise deschedules nothing there, and
+deschedules it at the first later tick with preemption enabled. Kernel-mode preemption therefore
+happens only at a slice-expiry or marked-thread tick with preemption enabled.
 The model, the spinlock hold-time bound, and lock ordering are specified in
 [scheduling-internals.md § Lock Hierarchy](scheduling-internals.md#lock-hierarchy) (its
 numbered ordering rules and the "Lock primitive" and "Bare spin locks" paragraphs).
@@ -1584,17 +1602,17 @@ Otherwise, by target state:
 - **Running** thread on a different CPU: the syscall sends a wakeup IPI to
   the **source** CPU (where the thread is currently running). The IPI itself
   does not call `schedule()`; the running thread observes the new
-  affinity at its next entry to `schedule()` — preempt-on-slice-expiry,
-  a preemption by an outranking thread (§ Wake Preemption), voluntary
-  yield, or IPC block. The re-enqueue site in `schedule()`
+  affinity at its next entry to `schedule()` — the next timer tick of its CPU
+  (§ Timer-Driven Preemption), a preemption by an outranking thread (§ Wake Preemption),
+  voluntary yield, or IPC block. The re-enqueue site in `schedule()`
   checks `cpu_affinity != current_cpu` and routes the requeue cross-CPU —
   linking the thread directly on the destination's run queue and waking it (`wake_idle_cpu`: the
   wake IPI, or the clear of its idle wake flag) — instead of doing a local enqueue
   (see [scheduling-internals.md](scheduling-internals.md) § ThreadState Transitions).
-  Worst-case latency is therefore one time slice of the thread (its slice
-  length × tick period: `TIME_SLICE_TICKS` for a thread dispatched at an
-  RT level, its level, at most 20, for one dispatched at a fair level; see
-  § Time Slice Policy), not one tick.
+  The thread leaves at the latest at its CPU's next tick (§ Timer-Driven Preemption), so
+  within one time slice of the thread (its slice length × tick period: `TIME_SLICE_TICKS` for a
+  thread dispatched at an RT level, its level, at most 20, for one dispatched at a fair level;
+  see § Time Slice Policy).
 - **Blocked / Stopped / Created**: the new affinity takes effect on the
   next enqueue (a wake, or `SYS_THREAD_START` on start or resume), whose link
   re-reads it under the thread's `sched_lock`; no migration work is needed.

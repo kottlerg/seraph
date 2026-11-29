@@ -5,9 +5,11 @@
 
 //! Kernel syscall dispatch.
 //!
-//! `dispatch` is called from the architecture-specific trap/syscall entry
-//! with a pointer to the current thread's [`TrapFrame`]. It reads the syscall
-//! number, calls the appropriate handler, and writes the return value back.
+//! `dispatch` is called by the architecture's syscall entry stub (x86-64
+//! `syscall_entry`, riscv64 `trap_entry` for an `ecall` from U-mode) with a
+//! pointer to the current thread's [`TrapFrame`]. It reads the syscall number,
+//! calls the appropriate handler, writes the return value back, and does the
+//! syscall's exit work up to the frame restore, which the stub does.
 //!
 //! # Syscall ABI
 //! The registers carrying the syscall number, arguments, and return value are
@@ -152,6 +154,23 @@ impl UserFrame
         unsafe { (*self.0.as_ptr()).syscall_nr() }
     }
 
+    /// The instruction pointer ([`TrapFrame::instruction_pointer`]).
+    fn instruction_pointer(self) -> u64
+    {
+        // SAFETY: as for `syscall_nr`.
+        unsafe { (*self.0.as_ptr()).instruction_pointer() }
+    }
+
+    /// Step the frame of a completed syscall past the syscall instruction,
+    /// unless its instruction pointer, `at` at the syscall's entry, was
+    /// rewritten since ([`TrapFrame::step_past_syscall`]).
+    fn step_past_syscall(self, at: u64)
+    {
+        // SAFETY: as for `set_return`; the frame is read again after the
+        // blocks that may have rewritten it, by this access alone.
+        unsafe { (*self.0.as_ptr()).step_past_syscall(at) };
+    }
+
     /// Syscall argument `n`.
     pub fn arg(self, n: usize) -> u64
     {
@@ -241,10 +260,13 @@ impl UserFrame
     }
 }
 
-/// How [`dispatch`] leaves the syscall frame.
+/// How a syscall leaves its frame, which decides its return work
+/// ([`finish_syscall`]) and whether [`dispatch`] steps the frame past the
+/// syscall instruction.
+#[cfg(not(test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[must_use]
-pub enum SyscallExit
+enum SyscallExit
 {
     /// The syscall completed: the frame holds its return value, and the
     /// thread continues past the syscall instruction.
@@ -257,15 +279,22 @@ pub enum SyscallExit
     Restart,
 }
 
-/// Syscall dispatcher: called from the arch-specific trap/syscall entry stub.
+/// Syscall dispatcher: called by the architecture's syscall entry stub, with no
+/// frame between them (x86-64 `syscall_entry`; riscv64 `trap_entry`, for an
+/// `ecall` from U-mode), so a syscall's kernel side is one frame on both.
 ///
 /// Reads the syscall number from `tf`, invokes the handler, and writes the
 /// return value (or negative error code) back into `tf`, or, when a
 /// restartable handler's user copy faulted and the thread's fault handler
 /// resumed it, leaves the frame to re-execute the syscall
-/// ([`SyscallExit::Restart`]). The riscv64 trap dispatcher reads the exit to
-/// decide whether to advance `sepc`; the x86-64 entry stub ignores it, since
-/// the frame's `rip` already says where to return.
+/// (`SyscallExit::Restart`). Then the syscall's exit work, all of it but
+/// the frame restore the stub makes: the return work (`finish_syscall`),
+/// and, for a syscall that completed, the step of the frame past the syscall
+/// instruction ([`TrapFrame::step_past_syscall`]; riscv64 `sepc += 4`,
+/// nothing on x86-64, whose `rip` already names the next instruction). The
+/// step follows the return work, whose delivery points (a run-limit fault, a
+/// syscall-point upcall) hand the handler the instruction pointer the syscall
+/// entered with (docs/fault-handling.md § Delivery points).
 ///
 /// A number at or past [`SYSCALL_NR_BOUND`] is refused before either match,
 /// and both read the number clamped as data (`nospec::mask_index_u64`), so a
@@ -278,15 +307,7 @@ pub enum SyscallExit
 /// currently running thread. The caller must have already switched to the
 /// kernel stack.
 #[cfg(not(test))]
-#[expect(
-    clippy::inline_always,
-    reason = "the riscv64 trap dispatcher is the one Rust caller; out of line, every syscall \
-              pays a frame and the callee-saved spills of its body, which the size of the hot \
-              handlers inlined here decides. The x86-64 entry stub names the symbol, which \
-              keeps an out-of-line copy for it"
-)]
-#[inline(always)]
-pub unsafe fn dispatch(tf: *mut TrapFrame) -> SyscallExit
+pub unsafe extern "C" fn dispatch(tf: *mut TrapFrame)
 {
     crate::arch::current::cpu::debug_assert_kernel_entry_flags();
     let frame = tf;
@@ -299,6 +320,7 @@ pub unsafe fn dispatch(tf: *mut TrapFrame) -> SyscallExit
     let tf = unsafe { UserFrame::new(tf) };
 
     let nr = tf.syscall_nr();
+    let entry_ip = tf.instruction_pointer();
     // SAFETY: syscall entry with interrupts masked, on the caller's kernel
     // stack; `frame` is its live frame.
     unsafe { stamp_syscall_entry(nr, frame) };
@@ -323,9 +345,13 @@ pub unsafe fn dispatch(tf: *mut TrapFrame) -> SyscallExit
         // held: every handler has returned.
         Err(RestartableError::Faulted(fault)) => match unsafe { deliver_copy_fault(tf, fault) }
         {
-            // SAFETY: syscall context on the caller's kernel stack with
-            // interrupts disabled; the frame is left to re-execute.
-            SyscallExit::Restart => return unsafe { finish_syscall(SyscallExit::Restart) },
+            SyscallExit::Restart =>
+            {
+                // SAFETY: syscall context on the caller's kernel stack with
+                // interrupts disabled; the frame is left to re-execute.
+                unsafe { finish_syscall(SyscallExit::Restart) };
+                return;
+            }
             SyscallExit::Complete => Err(SyscallError::InvalidAddress),
         },
     };
@@ -339,7 +365,8 @@ pub unsafe fn dispatch(tf: *mut TrapFrame) -> SyscallExit
     tf.set_return(ret_val);
     // SAFETY: syscall context on the caller's kernel stack with interrupts
     // disabled; the frame holds the return value.
-    unsafe { finish_syscall(SyscallExit::Complete) }
+    unsafe { finish_syscall(SyscallExit::Complete) };
+    tf.step_past_syscall(entry_ip);
 }
 
 /// Deliver the fault of a restartable syscall's user copy to the calling
@@ -408,8 +435,8 @@ unsafe fn deliver_copy_fault(tf: UserFrame, fault: UserCopyFault) -> SyscallExit
     SyscallExit::Complete
 }
 
-/// The dispatcher's epilogue, run after the frame holds what the thread
-/// resumes with; returns `exit`. One load and one branch on this CPU's
+/// The dispatcher's return work, run after the frame holds what the thread
+/// resumes with. One load and one branch on this CPU's
 /// return-work word for every kind of work a syscall's return owes
 /// (`percpu::return_work::AT_SYSCALL`; core/kernel/docs/scheduling-internals.md
 /// § Return Work), [`finish_syscall_work`] only when a bit is set, and the
@@ -418,7 +445,7 @@ unsafe fn deliver_copy_fault(tf: UserFrame, fault: UserCopyFault) -> SyscallExit
 /// # Safety
 /// Syscall context on the caller's kernel stack with interrupts disabled.
 #[cfg(not(test))]
-unsafe fn finish_syscall(exit: SyscallExit) -> SyscallExit
+unsafe fn finish_syscall(exit: SyscallExit)
 {
     use crate::percpu::return_work::AT_SYSCALL;
     // SAFETY: syscall context on a CPU whose per-CPU pointer is installed.
@@ -432,7 +459,6 @@ unsafe fn finish_syscall(exit: SyscallExit) -> SyscallExit
         // SAFETY: syscall context; the caller is this CPU's running thread.
         unsafe { leave_syscall() };
     }
-    exit
 }
 
 /// Mark the running thread out of its syscall: `syscall_nr` reads

@@ -113,10 +113,11 @@ keeps one reader cursor, not one per capability: whoever reads is the reader.
   them.
 - **ktest.** ktest, loaded as init, holds the root capability and is a reader: it attaches at its
   start and drains the log before each line it writes and in its waits
-  ([core/ktest/README.md](../../ktest/README.md)). A case that kills user faults on purpose
-  may declare their kill records expected: while it does, ktest counts each record of a fault at
-  the address it names instead of writing it, writes every other record whole, and the case
-  writes the count and checks it against the kills it saw.
+  ([core/ktest/README.md](../../ktest/README.md)). A case that kills user faults on purpose,
+  by stopping them while their delivery is in flight, may declare their kill records expected:
+  while it does, ktest counts each record of a fault at the address it names whose delivery a stop
+  cancelled instead of writing it, writes every other record whole, and the case writes the count
+  and checks it against the kills it saw.
 
 ---
 

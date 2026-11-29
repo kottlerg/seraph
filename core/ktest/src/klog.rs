@@ -9,17 +9,21 @@
 //! at its start ([`attach`]) and drains the log ([`drain`]) before each line
 //! it writes and in its waits, so each kernel line reaches the console whole,
 //! in order with ktest's own, rather than written by the kernel into the
-//! middle of one of them (core/kernel/docs/kernel-log.md § Readers). Only the
-//! main thread writes the console, so only it drains.
+//! middle of one of them (core/kernel/docs/kernel-log.md § Readers). Every
+//! thread that logs drains first; [`BUSY`] lets one drain run at a time, and
+//! a drain that finds another running returns at once.
 //!
-//! A case that causes user faults on purpose declares their kill records
-//! expected ([`expect_faults`]). While it is armed, the drain counts each kill
-//! record of a fault at the armed address, which `klog_expect::Matcher`
-//! recognises, instead of writing it, keeps the last one, and writes every
-//! other record whole, the lines of a group that departs from a kill record's
-//! shape included. The case ends the filter with [`end_expected_faults`],
-//! which returns the count for it to log and check, and writes the kept
-//! record on a failure ([`write_kept_fault`]).
+//! A case that kills user faults on purpose by stopping them while their
+//! delivery is in flight declares their kill records expected
+//! ([`expect_faults`]). While it is armed, the drain counts each kill record
+//! of a fault at the armed address whose delivery a stop cancelled, which
+//! `klog_expect::Matcher` recognises, instead of writing it, keeps the last
+//! one, and writes every other record whole, the lines of a group that departs
+//! from a kill record's shape included. A group's lines are held across drains
+//! until it completes or departs, so a group that departs is written after the
+//! ktest lines written meanwhile. The case ends the filter with
+//! [`end_expected_faults`], which returns the count for it to log and check,
+//! and writes the kept record on a failure ([`write_kept_fault`]).
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -125,8 +129,8 @@ struct Filter
     counted: u32,
 }
 
-/// Reached only by the main thread: by [`drain`] while it holds [`BUSY`],
-/// and by the case that arms it, between drains.
+/// Reached only while [`BUSY`] is held: by [`drain`], and by
+/// [`with_filter`] for the case that arms it.
 static mut FILTER: Filter = Filter {
     matcher: None,
     held: Group::EMPTY,
@@ -134,38 +138,70 @@ static mut FILTER: Filter = Filter {
     counted: 0,
 };
 
-/// Count the kill records of faults at `addr` from now on instead of writing
-/// them (the module docs). The records already in the log are written first.
+/// Count the kill records of faults at `addr` whose delivery a stop
+/// cancelled from now on, instead of writing them (the module docs). The
+/// records already in the log are written first.
 pub fn expect_faults(addr: u64)
 {
-    drain();
-    // SAFETY: only the main thread drains and arms the filter, and no drain
-    // runs: the one above has returned.
-    let filter = unsafe { &mut *core::ptr::addr_of_mut!(FILTER) };
-    filter.matcher = Some(Matcher::new(addr, KILL_LINES));
-    filter.held.len = 0;
-    filter.kept.len = 0;
-    filter.counted = 0;
+    with_filter(|filter| {
+        filter.matcher = Some(Matcher::new(addr, KILL_LINES));
+        filter.held.len = 0;
+        filter.kept.len = 0;
+        filter.counted = 0;
+    });
 }
 
-/// Drain, disarm the filter, and return how many kill records it counted.
+/// Drain, write the lines of any group still open, disarm the filter, and
+/// return how many kill records it counted.
 pub fn end_expected_faults() -> u32
 {
-    drain();
-    // SAFETY: as in [`expect_faults`].
-    let filter = unsafe { &mut *core::ptr::addr_of_mut!(FILTER) };
-    filter.matcher = None;
-    filter.counted
+    with_filter(|filter| {
+        write_open_group(filter);
+        filter.matcher = None;
+        filter.counted
+    })
 }
 
 /// Write the last kill record the filter counted, if any, after the records
 /// the log holds.
 pub fn write_kept_fault()
 {
-    drain();
-    // SAFETY: as in [`expect_faults`].
+    with_filter(|filter| {
+        write_open_group(filter);
+        filter.kept.write();
+    });
+}
+
+/// Drain and run `f` on the filter, holding [`BUSY`] throughout. Any thread
+/// that logs drains, so this waits out a drain another thread is running
+/// (sleeping, so a lower-priority holder on this CPU still runs).
+fn with_filter<R>(f: impl FnOnce(&mut Filter) -> R) -> R
+{
+    while BUSY.swap(true, Ordering::Acquire)
+    {
+        let _ = syscall::thread_sleep(1);
+    }
+    // SAFETY: BUSY is held, so no drain reaches FILTER or BUF until it is
+    // released below.
     let filter = unsafe { &mut *core::ptr::addr_of_mut!(FILTER) };
-    filter.kept.write();
+    let cap = CAP.load(Ordering::Relaxed);
+    if cap != 0
+    {
+        read_all(cap, filter);
+    }
+    let result = f(filter);
+    BUSY.store(false, Ordering::Release);
+    result
+}
+
+/// Write the lines of the group the matcher holds, if any: a group that is
+/// not, or not yet, a whole kill record.
+fn write_open_group(filter: &mut Filter)
+{
+    if filter.matcher.as_mut().is_some_and(Matcher::finish)
+    {
+        filter.held.write();
+    }
 }
 
 /// Write `rec`, or hold or count it when the filter is armed and it belongs
@@ -227,7 +263,8 @@ pub fn written() -> u64
 }
 
 /// Write the records the kernel holds after the last one written, each as the
-/// kernel's own console line, and acknowledge them.
+/// kernel's own console line, and acknowledge them. A drain another thread is
+/// running makes this one return at once.
 pub fn drain()
 {
     let cap = CAP.load(Ordering::Relaxed);
@@ -235,11 +272,21 @@ pub fn drain()
     {
         return;
     }
-    // SAFETY: BUSY is held, so no other drain reaches BUF or FILTER until it
-    // is released below.
-    let buf = unsafe { &mut *core::ptr::addr_of_mut!(BUF) };
-    // SAFETY: as above.
+    // SAFETY: BUSY is held, so no other drain reaches FILTER until it is
+    // released below.
     let filter = unsafe { &mut *core::ptr::addr_of_mut!(FILTER) };
+    read_all(cap, filter);
+    BUSY.store(false, Ordering::Release);
+}
+
+/// The body of a drain, run with [`BUSY`] held: read through `cap` until the
+/// log is empty or [`MAX_READS`] reads were made, passing each record to
+/// [`take`]. A group the filter holds stays open across drains, since the
+/// kernel may still be appending its lines.
+fn read_all(cap: u64, filter: &mut Filter)
+{
+    // SAFETY: the caller holds BUSY, so no other drain reaches BUF.
+    let buf = unsafe { &mut *core::ptr::addr_of_mut!(BUF) };
     for _ in 0..MAX_READS
     {
         let ack = WRITTEN.load(Ordering::Relaxed);
@@ -259,6 +306,8 @@ pub fn drain()
             let expected = WRITTEN.load(Ordering::Relaxed).saturating_add(1);
             if rec.seq > expected && expected > 1
             {
+                // The lines held come before the gap: written first.
+                write_open_group(filter);
                 crate::log_line_raw(format_args!(
                     "ktest: kernel log records {}-{} lost",
                     expected,
@@ -269,12 +318,6 @@ pub fn drain()
             WRITTEN.store(rec.seq, Ordering::Relaxed);
         }
     }
-    // A group still held when the log is empty is not a whole kill record.
-    if filter.matcher.as_mut().is_some_and(Matcher::finish)
-    {
-        filter.held.write();
-    }
-    BUSY.store(false, Ordering::Release);
 }
 
 /// Write `rec` as the kernel writes a line itself:

@@ -15,7 +15,8 @@ klog-expect/
     └── lib.rs              # Matcher, Action, X86_64_LINES, RISCV64_LINES
 ```
 
-`no_std`, no allocation; its one dependency is `syscall-abi`, for the log record type. Pure logic, host-tested by `cargo xtask test`.
+`no_std`, no allocation; its one dependency is `syscall-abi`, for the log record type. Pure
+logic, host-tested by `cargo xtask test`.
 
 ---
 

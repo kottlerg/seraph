@@ -41,9 +41,9 @@ use free_pool::{
 use syscall_abi::PAGE_SIZE;
 
 use crate::{
-    Answer, COPY_VA, COPY_WINDOW_PAGES, FaultDecline, FaultTarget, Held, MemLedger, coalesce,
-    current_pressure, ensure_slots, insert_run, map_client_chunk, map_self, pool_total_pages,
-    quiescent, recheck_deferred, release_unmapped_chunk, return_taken, select, self_aspace,
+    Answer, ChunkBuf, FaultDecline, FaultTarget, Held, MemLedger, coalesce, current_pressure,
+    ensure_slots, insert_run, map_client_chunk, map_self, pool_total_pages, quiescent,
+    recheck_deferred, release_unmapped_chunk, return_taken, select, self_aspace, write_pages,
 };
 
 /// Job slots of the compression worker: evictions in flight at once.
@@ -74,9 +74,10 @@ const CHUNK_RUNS: usize = DEMAND_CHUNK_PAGES as usize;
 /// the stream window.
 pub(crate) const EVICT_ZONE_VA: u64 = 0x0000_0001_0040_0000;
 
-/// The stream window, where the loop maps a chunk's store runs to write its
-/// stream into them or read it back for a restore. A chunk: a stream is
-/// stored only when it takes fewer pages than the chunk.
+/// The stream window, where memmgr maps a chunk's store runs to read its
+/// stream back: for a restore, a capture or a write-out. The kernel writes
+/// the stream into them ([`write_stream`]). A chunk: a stream is stored only
+/// when it takes fewer pages than the chunk.
 const STREAM_VA: u64 = EVICT_ZONE_VA + SLOTS as u64 * CHUNK_BYTES;
 
 /// Exclusive end of the eviction windows.
@@ -124,11 +125,18 @@ static BACKED: [AtomicU16; JOB_SLOTS] = [const { AtomicU16::new(0) }; JOB_SLOTS]
 /// Each done job's stream length, or [`NO_GAIN`].
 static RESULT: [AtomicUsize; JOB_SLOTS] = [const { AtomicUsize::new(NO_GAIN) }; JOB_SLOTS];
 
+/// A slot's output buffer, page-aligned, so its pages are a source the kernel
+/// writes a store run from (`SYS_MEMORY_WRITE`, [`write_stream`]).
+#[repr(C, align(4096))]
+struct Out([u8; OUT_BYTES]);
+
+const _: () = assert!(core::mem::align_of::<Out>() == PAGE_BYTES);
+
 /// Each slot's output buffer: a job slot's is the worker's while the slot is
 /// posted and G's holder's while it is done; the synchronous slot's is G's
 /// holder's. Each side reaches only the buffer of the slot it holds
 /// ([`out_buf`]), never the array whole.
-static mut OUT: [[u8; OUT_BYTES]; SLOTS] = [[0; OUT_BYTES]; SLOTS];
+static mut OUT: [Out; SLOTS] = [const { Out([0; OUT_BYTES]) }; SLOTS];
 
 /// The compressor's hash table, the worker's alone.
 static mut TABLE: HashTable = [0; HASH_ENTRIES];
@@ -187,9 +195,11 @@ fn out_buf(slot: usize) -> *mut [u8; OUT_BYTES]
     debug_assert!(slot < SLOTS);
     // A pointer to one element of `OUT`, made with no reference to the
     // array, so the worker's buffer and G's holder's never alias.
+    // `Out` is `repr(C)` with its bytes at offset 0.
     addr_of_mut!(OUT)
-        .cast::<[u8; OUT_BYTES]>()
+        .cast::<Out>()
         .wrapping_add(slot.min(SLOTS - 1))
+        .cast::<[u8; OUT_BYTES]>()
 }
 
 /// The input window of slot `slot`.
@@ -1043,8 +1053,8 @@ fn cancel(l: &mut MemLedger, job: &Job)
 }
 
 /// Store the stream of `len` bytes slot `slot` holds for `job`'s chunk:
-/// take its store pages from the pool, write the stream into them through the
-/// stream window, and swap the chunk onto them
+/// take its store pages from the pool, have the kernel write the stream into
+/// them ([`write_stream`]), and swap the chunk onto them
 /// ([`free_pool::Ledger::finish_evict`]), which returns the chunk's runs to
 /// the pool. `false` when a step fails, every store run taken back in the
 /// pool.
@@ -1084,7 +1094,7 @@ fn store(l: &mut MemLedger, job: &Job, slot: usize, len: usize) -> bool
     }
     let runs = runs.get(..n).unwrap_or(&[]);
     if ok
-        && write_stream(l, runs, slot, len)
+        && write_stream(runs, slot, len)
         && l.finish_evict(
             job.rec,
             job.reg,
@@ -1105,29 +1115,52 @@ fn store(l: &mut MemLedger, job: &Job, slot: usize, len: usize) -> bool
 }
 
 /// Write the first `len` bytes of slot `slot`'s output buffer into the
-/// store runs `runs`, in order, through the stream window.
-fn write_stream(l: &mut MemLedger, runs: &[FreeRun], slot: usize, len: usize) -> bool
+/// store runs `runs`, in order, through the kernel (`SYS_MEMORY_WRITE`),
+/// which writes whole pages: the buffer's bytes past `len` to the end of its
+/// last page are zeroed first, so the store's last page holds nothing past the
+/// stream. `false` when the runs do not hold exactly the stream's pages or a
+/// write fails.
+fn write_stream(runs: &[FreeRun], slot: usize, len: usize) -> bool
 {
-    let Some(pages) = map_stream(l, runs)
+    // SAFETY: the slot is done, or is the synchronous slot, so its output
+    // buffer is G's holder's.
+    let out = unsafe { &mut *out_buf(slot) };
+    let pages = store_pages(len);
+    let bytes = usize::try_from(pages.saturating_mul(PAGE_SIZE)).unwrap_or(usize::MAX);
+    let held = runs
+        .iter()
+        .fold(0u64, |n, r| n.saturating_add(r.page_count));
+    let Some(stream) = out.get_mut(..bytes).filter(|_| held == pages)
     else
     {
         return false;
     };
-    // SAFETY: the slot is done, or is the synchronous slot, so its output
-    // buffer is G's holder's.
-    let out = unsafe { &*out_buf(slot) };
-    let room = usize::try_from(pages.saturating_mul(PAGE_SIZE)).unwrap_or(0);
-    let src = out.get(..len).filter(|src| src.len() <= room);
-    if let Some(src) = src
+    if let Some(tail) = stream.get_mut(len..)
     {
-        // SAFETY: `map_stream` mapped `pages` pages read-write at the stream
-        // window, which nothing else refers to, and `src` fits them.
-        unsafe {
-            core::ptr::copy_nonoverlapping(src.as_ptr(), STREAM_VA as *mut u8, src.len());
-        }
+        tail.fill(0);
     }
-    unmap_stream(pages);
-    src.is_some()
+    let mut at: usize = 0;
+    for run in runs
+    {
+        let end = at.saturating_add(
+            usize::try_from(run.page_count)
+                .unwrap_or(0)
+                .saturating_mul(PAGE_BYTES),
+        );
+        let Some(src) = stream.get(at..end)
+        else
+        {
+            return false;
+        };
+        // SAFETY: each store run was just taken from the free pool, which
+        // memmgr maps nowhere in its own address space.
+        if unsafe { write_pages(run.cap_slot, 0, src) }.is_err()
+        {
+            return false;
+        }
+        at = end;
+    }
+    true
 }
 
 /// Map `runs` in order at the stream window. Returns their pages, or `None`,
@@ -1179,6 +1212,7 @@ pub(crate) fn make_resident(
     region: &DemandRegion,
     page_base: u64,
     aspace: u64,
+    buf: &mut ChunkBuf,
 ) -> Result<(), (FaultDecline, u64)>
 {
     let entry = l.chunk_at(reg, page_base);
@@ -1196,7 +1230,7 @@ pub(crate) fn make_resident(
         ChunkState::Writing if entry.is_raw() => remap_raw(l, rec, reg, region, page_base, aspace),
         ChunkState::Compressed | ChunkState::Writing =>
         {
-            restore(l, rec, reg, region, page_base, aspace, Source::Store)
+            restore(l, rec, reg, region, page_base, aspace, Source::Store, buf)
         }
         // A chunk on disk or lost is the caller's to route first
         // (`free_pool::fault_path`): memmgr cannot read a swap slot.
@@ -1267,8 +1301,9 @@ fn give_back(l: &mut MemLedger, runs: &[FrameDesc])
 /// the system reserve, once direct reclaim has made room when needed
 /// ([`admit_restore`]), or, for a chunk of a committed region, which draws
 /// from `promised`, when the draw finds its frames ([`draw_room`]); then runs
-/// covering exactly its backed pages, each filled whole through the copy
-/// window from the source, mapped into the process, and the chunk resident on
+/// covering exactly its backed pages, the source decoded into the thread's
+/// chunk buffer `buf` and each run written whole from it by the kernel
+/// ([`decode_runs`]), mapped into the process, and the chunk resident on
 /// them, its store back in the pool. The chunk's pages are charged already.
 ///
 /// # Errors
@@ -1277,9 +1312,14 @@ fn give_back(l: &mut MemLedger, runs: &[FrameDesc])
 /// finds too few free pages, [`FaultDecline::NoArenaSlot`] when the arena
 /// cannot grow for the runs' descriptors, [`FaultDecline::BudgetLimit`] when a
 /// page-table donation the map needs is refused at a max,
-/// [`FaultDecline::MapFailed`] when a map fails, the floor refuses that
-/// donation, or the source is malformed (detail 0), and
-/// [`FaultDecline::FrameRecord`] when the ledger refuses the runs. The chunk then stays as it was.
+/// [`FaultDecline::MapFailed`] when a map or the kernel's write of a run
+/// fails, the floor refuses that donation, or the source is malformed
+/// (detail 0), and [`FaultDecline::FrameRecord`] when the ledger refuses the
+/// runs. The chunk then stays as it was.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the chunk's process, region, bounds, address space, source and the thread's buffer are each a separate fact the restore needs"
+)]
 pub(crate) fn restore(
     l: &mut MemLedger,
     rec: NodeIdx,
@@ -1288,6 +1328,7 @@ pub(crate) fn restore(
     page_base: u64,
     aspace: u64,
     source: Source<'_>,
+    buf: &mut ChunkBuf,
 ) -> Result<(), (FaultDecline, u64)>
 {
     let backed = l.chunk_at(reg, page_base).backed();
@@ -1323,9 +1364,9 @@ pub(crate) fn restore(
     }
     let filled = match source
     {
-        Source::Store => fill_runs(l, entry, runs),
-        Source::Stream(stream) => decode_runs(l, &mut Decoder::new(stream), runs),
-        Source::Pages(pages) => decode_runs(l, &mut RawPages::new(pages), runs),
+        Source::Store => fill_runs(l, entry, runs, buf),
+        Source::Stream(stream) => decode_runs(&mut Decoder::new(stream), runs, buf),
+        Source::Pages(pages) => decode_runs(&mut RawPages::new(pages), runs, buf),
     };
     if let Err(e) = filled
     {
@@ -1664,8 +1705,9 @@ pub(crate) fn decode_store(l: &mut MemLedger, entry: ChunkEntry, dst: &mut [u8])
 }
 
 /// Write every byte of every page of `runs`, in page order, from the stream of
-/// the compressed or writing chunk `entry`, its store runs mapped at the stream
-/// window meanwhile ([`decode_runs`]).
+/// the compressed or writing chunk `entry`, through the chunk buffer `buf`
+/// ([`decode_runs`]), its store runs mapped at the stream window while it is
+/// decoded.
 ///
 /// # Errors
 /// As [`decode_runs`], and [`FaultDecline::MapFailed`] (detail 0) when the
@@ -1674,6 +1716,7 @@ fn fill_runs(
     l: &mut MemLedger,
     entry: ChunkEntry,
     runs: &[FrameDesc],
+    buf: &mut ChunkBuf,
 ) -> Result<(), (FaultDecline, u64)>
 {
     let mut store = [FreeRun::default(); CHUNK_RUNS];
@@ -1688,53 +1731,77 @@ fn fill_runs(
     // nothing writes while the stream is read; the empty stream maps none, and
     // a slice of no bytes reads nothing.
     let stream = unsafe { core::slice::from_raw_parts(STREAM_VA as *const u8, bytes) };
-    let result = decode_runs(l, &mut Decoder::new(stream), runs);
+    let decoded = decode_pages(&mut Decoder::new(stream), run_pages(runs), buf);
     unmap_stream(pages);
-    result
+    write_runs(runs, decoded?)
+}
+
+/// Pages of `runs`.
+fn run_pages(runs: &[FrameDesc]) -> usize
+{
+    runs.iter()
+        .fold(0usize, |n, r| n.saturating_add(r.page_count as usize))
 }
 
 /// Write every byte of every page of `runs`, in page order, from `reader`:
-/// each run mapped at the copy window, its pages read there, and unmapped.
+/// the pages decoded into the chunk buffer `buf` ([`decode_pages`]), then
+/// each run written whole from it ([`write_runs`]).
 ///
 /// # Errors
-/// [`FaultDecline::MapFailed`]: a map failed (its error's magnitude the
-/// detail), or the reader's source is malformed (detail 0).
+/// As [`decode_pages`] and [`write_runs`].
 fn decode_runs(
-    l: &mut MemLedger,
     reader: &mut impl PageReader,
     runs: &[FrameDesc],
+    buf: &mut ChunkBuf,
 ) -> Result<(), (FaultDecline, u64)>
 {
-    let mut result = Ok(());
+    write_runs(runs, decode_pages(reader, run_pages(runs), buf)?)
+}
+
+/// Decode `pages` pages from `reader` into the first pages of `buf`, in
+/// order, and return them.
+///
+/// # Errors
+/// [`FaultDecline::MapFailed`] (detail 0): `pages` exceeds the buffer, or
+/// the reader's source is malformed.
+fn decode_pages<'b>(
+    reader: &mut impl PageReader,
+    pages: usize,
+    buf: &'b mut ChunkBuf,
+) -> Result<&'b [u8], (FaultDecline, u64)>
+{
+    let dst = buf
+        .0
+        .get_mut(..pages.saturating_mul(PAGE_BYTES))
+        .ok_or((FaultDecline::MapFailed, 0))?;
+    for page in dst.as_chunks_mut::<PAGE_BYTES>().0
+    {
+        reader
+            .next_page(page)
+            .map_err(|_| (FaultDecline::MapFailed, 0))?;
+    }
+    Ok(dst)
+}
+
+/// Write `src`, a chunk's backed pages in page order, into `runs`, each run
+/// whole from its place in it, through the kernel (`SYS_MEMORY_WRITE`).
+///
+/// # Errors
+/// [`FaultDecline::MapFailed`]: a write failed (its error's magnitude the
+/// detail), or `src` holds fewer pages than `runs` (detail 0).
+fn write_runs(runs: &[FrameDesc], src: &[u8]) -> Result<(), (FaultDecline, u64)>
+{
+    let mut at: usize = 0;
     for run in runs
     {
-        let count = u64::from(run.page_count);
-        // A run covers at most a chunk, which the copy window holds.
-        debug_assert!(count <= COPY_WINDOW_PAGES);
-        // SAFETY: the copy window is memmgr's own zone, which every use
-        // leaves unmapped.
-        if let Err(e) = unsafe { map_self(l, run.cap_slot, COPY_VA, 0, count) }
-        {
-            result = Err((FaultDecline::MapFailed, e.unsigned_abs()));
-            break;
-        }
-        let decoded = (0..count).try_for_each(|p| {
-            // SAFETY: page `p` of the run is mapped read-write in the copy
-            // window, and nothing else refers to it.
-            let page = unsafe {
-                &mut *(COPY_VA.saturating_add(p.saturating_mul(PAGE_SIZE)) as *mut [u8; PAGE_BYTES])
-            };
-            reader.next_page(page)
-        });
-        // SAFETY: the span is the copy window mapped above. The unmap is
-        // inline assembly without `nomem`, so the decoded stores are made before
-        // it.
-        let _ = unsafe { syscall::mem_unmap(self_aspace(), COPY_VA, count) };
-        if decoded.is_err()
-        {
-            result = Err((FaultDecline::MapFailed, 0));
-            break;
-        }
+        let end = at.saturating_add((run.page_count as usize).saturating_mul(PAGE_BYTES));
+        let pages = src.get(at..end).ok_or((FaultDecline::MapFailed, 0))?;
+        // SAFETY: each run is one a restore took from the free pool
+        // ([`select_restore_runs`]), which memmgr maps nowhere in its own
+        // address space.
+        unsafe { write_pages(run.cap_slot, 0, pages) }
+            .map_err(|e| (FaultDecline::MapFailed, e.unsigned_abs()))?;
+        at = end;
     }
-    result
+    Ok(())
 }

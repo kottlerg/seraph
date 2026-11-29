@@ -760,8 +760,8 @@ pub const MAKE_PRIVATE: u64 = 30;
 /// memmgr posted. `UNAUTHORIZED` (caller is not procmgr); `INVALID_ARGUMENT`
 /// (unknown badge, an end not past the cursor, a cursor or an end inside a
 /// chunk, a flag bit not defined, a page count missing for a cap, or an image
-/// handle that names no live object); `OUT_OF_MEMORY_BEST_EFFORT` (a
-/// destination page could not be mapped). Specified in
+/// handle that names no live object); `OUT_OF_MEMORY_BEST_EFFORT` (the
+/// kernel did not write a destination page). Specified in
 /// `services/memmgr/docs/ipc-interface.md` § Label 31: `CAPTURE_CHUNKS`.
 pub const CAPTURE_CHUNKS: u64 = 31;
 /// [`CAPTURE_CHUNKS`] request `data[3]` bit: copy nothing, count the pages a
@@ -866,8 +866,8 @@ pub const REGISTER_DONATION_END: u64 = 34;
 /// pages; `INVALID_ARGUMENT` (no cap, a cap that is no live object handle,
 /// a first page past the object's end, or a destination page count missing
 /// for a cap); `UNAUTHORIZED` (a badge that is a handle or the swap
-/// authority); or `OUT_OF_MEMORY_BEST_EFFORT` (a destination page could not
-/// be mapped). Specified in
+/// authority); or `OUT_OF_MEMORY_BEST_EFFORT` (the kernel did not write a
+/// destination page). Specified in
 /// `services/memmgr/docs/ipc-interface.md` § Label 35: `OBJECT_READ`.
 pub const OBJECT_READ: u64 = 35;
 /// The most pages one [`OBJECT_READ`] copies.

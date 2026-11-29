@@ -1051,21 +1051,24 @@ pub const SLOW_REQUEST: Duration = Duration::from_secs(1);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bytes(pub u32);
 
-/// The binary units a `Bytes` is written in, each 1024 times the one before.
-const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
-
 impl fmt::Display for Bytes
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result
     {
+        // Each unit is 1024 times the one before; GiB is the largest a `u32`
+        // reaches.
         let mut value = self.0;
-        let mut unit = 0;
-        while value != 0 && value.is_multiple_of(1024) && unit + 1 < UNITS.len()
+        let mut unit = "B";
+        for larger in ["KiB", "MiB", "GiB"]
         {
+            if value == 0 || !value.is_multiple_of(1024)
+            {
+                break;
+            }
             value /= 1024;
-            unit += 1;
+            unit = larger;
         }
-        write!(f, "{} {}", value, UNITS[unit])
+        write!(f, "{value} {unit}")
     }
 }
 

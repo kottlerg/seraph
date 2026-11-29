@@ -603,6 +603,18 @@ const STAY_SPINNERS: usize = 2;
 /// timer ticks of 1 ms.
 const STAY_WINDOW_MS: u64 = 3;
 
+/// Running time, in milliseconds, the observer's window must hold for a poll
+/// that finds no post to count against the kernel: two ticks, so that its CPU
+/// ran user code across a tick. A gap in its spin longer than
+/// [`STAY_OFF_GAP_US`] is time its CPU was off the host, which does not count.
+const STAY_RAN_MS: u64 = 2;
+
+/// Shortest gap, in microseconds, between two reads of the observer's cycle
+/// counter that the case takes for its CPU off the host: far longer than one
+/// turn of its loop or an interrupt it takes (a tick and the pass its return
+/// makes), and shorter than a host's time slice.
+const STAY_OFF_GAP_US: u64 = 100;
+
 /// Pages of the probe pool ([`stay_probe`]) whose delete measures how fast the
 /// case's CPU clears a pool; the first attempt's pool is sized from that rate,
 /// and an attempt whose delete still ends before the observer's poll sizes the
@@ -632,11 +644,22 @@ const STAY_POSTED: u32 = 3;
 
 /// Polls inside a delete that find no post and fail
 /// [`leftover_posts_while_their_cpu_stays_in_the_kernel`]. More than one,
-/// since a correct kernel leaves one empty now and then: no CPU need take a
-/// timer tick in the window (a loaded host can hold QEMU's TCG timers off for
-/// 10 ms), and a CPU whose pass claimed the leftovers can be descheduled
-/// before it posts them, neither of which the case can see.
+/// since a correct kernel leaves one empty now and then: the platform can hold
+/// every CPU's timer tick off while the observer runs (a loaded host held
+/// QEMU's TCG timers off for 10 ms), and a CPU whose pass claimed the
+/// leftovers can be descheduled before it posts them, neither of which the
+/// case can see.
 const STAY_EMPTY: u32 = 2;
+
+/// Polls inside a delete that find no post after a window the host held the
+/// observer off for too long to run for [`STAY_RAN_MS`] ([`StayPoll::Held`]),
+/// and fail [`leftover_posts_while_their_cpu_stays_in_the_kernel`]. More than
+/// [`STAY_EMPTY`], since such a poll is weaker evidence: the host that held
+/// the observer off may have held every other CPU off with it, and a loaded
+/// host does so for several attempts in a row. A kernel whose leftovers wait
+/// leaves such polls empty as it does the others, so on a host that holds the
+/// observer off in most windows this count fails it.
+const STAY_HELD: u32 = 3;
 
 /// Microseconds the observer's poll must precede the end of the case's delete
 /// by to count: more than the delete's own return drain and the reading after
@@ -655,6 +678,10 @@ static mut OBSERVER_STACK: ChildStack = ChildStack::ZERO;
 /// counts.
 static DELETE_ENTERED: AtomicBool = AtomicBool::new(false);
 
+/// Set by the case once its delete of the pool has returned: an observer still
+/// in its window then polls at once, and its poll is late.
+static DELETE_RETURNED: AtomicBool = AtomicBool::new(false);
+
 /// Observer state: started, finished, the kernel's elapsed microseconds read
 /// just after its poll, and the entry the poll received (`NO_ENTRY` for none).
 static OBSERVER_READY: AtomicBool = AtomicBool::new(false);
@@ -663,15 +690,24 @@ static OBSERVER_POLLED_US: AtomicU64 = AtomicU64::new(u64::MAX);
 static OBSERVER_TAG: AtomicU64 = AtomicU64::new(NO_ENTRY);
 static OBSERVER_PAYLOAD: AtomicU64 = AtomicU64::new(0);
 
-/// Cycles of the observer's window, set before it starts.
+/// Cycles of the observer's window, and of the shortest gap it takes for its
+/// CPU off the host ([`STAY_OFF_GAP_US`]), set before it starts.
 static OBSERVER_WINDOW: AtomicU64 = AtomicU64::new(0);
+static OBSERVER_OFF_GAP: AtomicU64 = AtomicU64::new(0);
+
+/// What the observer's spin saw, in cycles: the time it ran, the time its CPU
+/// was off the host, and its largest gap.
+static OBSERVER_RAN: AtomicU64 = AtomicU64::new(0);
+static OBSERVER_OFF: AtomicU64 = AtomicU64::new(0);
+static OBSERVER_MAX_GAP: AtomicU64 = AtomicU64::new(0);
 
 /// [`OBSERVER_TAG`] when the observer received nothing.
 const NO_ENTRY: u64 = u64::MAX;
 
 /// Wait in user mode, with no syscall, until the case's CPU has entered the
-/// kernel for its long delete, spin for the window, then poll `queue` once and record
-/// the entry and the kernel's elapsed time after the poll; then exit.
+/// kernel for its long delete, spin for the window ([`observer_spin`]), then
+/// poll `queue` once and record the entry and the kernel's elapsed time
+/// after the poll; then exit.
 extern "C" fn stay_observer_entry(queue: u64) -> !
 {
     clear_return_work();
@@ -688,12 +724,7 @@ extern "C" fn stay_observer_entry(queue: u64) -> !
     }
     if !stopped
     {
-        let window = OBSERVER_WINDOW.load(Ordering::Relaxed);
-        let start = cycles();
-        while cycles().wrapping_sub(start) < window
-        {
-            core::hint::spin_loop();
-        }
+        observer_spin();
         // The observer's first syscall since its start: a drain at its
         // return would come too late for this receive.
         let entry = event_recv_entry(queue, TRY_ONCE);
@@ -709,6 +740,40 @@ extern "C" fn stay_observer_entry(queue: u64) -> !
     thread_exit()
 }
 
+/// The observer's spin, with no syscall: for [`OBSERVER_WINDOW`] cycles, or
+/// until [`DELETE_RETURNED`] or [`SPIN_STOP`] is set. Records the time it
+/// ran, the time its CPU was off the host (each gap between two reads of the
+/// cycle counter longer than [`OBSERVER_OFF_GAP`]) and its largest gap: a CPU
+/// the host holds off takes no tick the guest can act on until it runs again.
+fn observer_spin()
+{
+    let window = OBSERVER_WINDOW.load(Ordering::Relaxed);
+    let off_gap = OBSERVER_OFF_GAP.load(Ordering::Relaxed);
+    let start = cycles();
+    let (mut last, mut ran, mut off, mut max_gap) = (start, 0u64, 0u64, 0u64);
+    while last.wrapping_sub(start) < window
+        && !DELETE_RETURNED.load(Ordering::Acquire)
+        && !SPIN_STOP.load(Ordering::Acquire)
+    {
+        core::hint::spin_loop();
+        let now = cycles();
+        let gap = now.wrapping_sub(last);
+        last = now;
+        max_gap = max_gap.max(gap);
+        if gap > off_gap
+        {
+            off = off.saturating_add(gap);
+        }
+        else
+        {
+            ran = ran.saturating_add(gap);
+        }
+    }
+    OBSERVER_RAN.store(ran, Ordering::Relaxed);
+    OBSERVER_OFF.store(off, Ordering::Relaxed);
+    OBSERVER_MAX_GAP.store(max_gap, Ordering::Relaxed);
+}
+
 /// The leftovers of a drain pass reach their queue while the CPU that left
 /// them stays in the kernel and every other CPU the case occupies runs user
 /// code that makes no syscall: every CPU's timer tick posts its own drain bit
@@ -722,12 +787,17 @@ extern "C" fn stay_observer_entry(queue: u64) -> !
 /// attempt's pool is sized to outlast the window; a delete that still ends
 /// first is retried with a pool sized from the rate it measured. The case
 /// passes once [`STAY_POSTED`] observers polled inside a delete and found a
-/// leftover posted, and fails once [`STAY_EMPTY`] found none: a correct
-/// kernel leaves such a poll empty only now and then, when the platform held
-/// every CPU's timer tick off or a CPU stalled between its pass and its posts,
-/// and the defect leaves it posted only now and then. Memory that cannot fund
-/// that pool fails the case, as do [`STAY_ATTEMPTS`] attempts that reach
-/// neither count. The case logs the attempt that concluded and how many polls
+/// leftover posted, and fails once [`STAY_EMPTY`] found none after a window
+/// in which the observer ran user code for [`STAY_RAN_MS`]: a correct kernel
+/// leaves such a poll empty only now and then, when the platform held every
+/// CPU's timer tick off or a CPU stalled between its pass and its posts, and
+/// the defect leaves it posted only now and then. An empty poll after a window
+/// the host held the observer off for longer is weaker evidence, since its CPU
+/// need have taken no tick while it ran and the host may have held the other
+/// CPUs off too: the case fails once [`STAY_HELD`] such polls found none.
+/// Memory that cannot fund that pool fails the case, as do [`STAY_ATTEMPTS`]
+/// attempts that reach no count. The case logs each attempt's outcome and what
+/// its observer's spin saw, and the attempt that concluded with how many polls
 /// inside a delete found no post. Fails if the leftovers wait for the CPU that
 /// left them, or for an idle CPU.
 pub fn leftover_posts_while_their_cpu_stays_in_the_kernel(ctx: &TestContext) -> TestResult
@@ -773,6 +843,7 @@ fn stay_attempts(ctx: &TestContext, first: u64, rest: u64, spinners: usize) -> T
     reach_case_cpu()?;
     let per_ms = cycles_per_ms()?;
     OBSERVER_WINDOW.store(per_ms.saturating_mul(STAY_WINDOW_MS), Ordering::Relaxed);
+    OBSERVER_OFF_GAP.store(cycles_of_us(per_ms, STAY_OFF_GAP_US), Ordering::Relaxed);
     let target = per_ms.saturating_mul(STAY_TARGET_MS);
     let available = cap_info(ctx.memory_base, CAP_INFO_MEMORY_AVAILABLE)
         .map_err(|_| "stay: cap_info(available) failed")?;
@@ -785,10 +856,11 @@ fn stay_attempts(ctx: &TestContext, first: u64, rest: u64, spinners: usize) -> T
     let probe = STAY_PROBE_PAGES.min(fundable);
     let took = stay_probe(ctx, probe)?;
     let mut pages = next_stay_pages(probe, took, target, 1).min(fundable);
-    let (mut posted, mut empty) = (0u32, 0u32);
+    let (mut posted, mut empty, mut held) = (0u32, 0u32, 0u32);
     for attempt in 1..=STAY_ATTEMPTS
     {
         let (outcome, took) = stay_attempt(ctx, (first, rest), spinners, per_ms, pages)?;
+        log_stay_attempt(attempt, outcome, pages, per_ms);
         match outcome
         {
             StayPoll::Posted =>
@@ -797,7 +869,7 @@ fn stay_attempts(ctx: &TestContext, first: u64, rest: u64, spinners: usize) -> T
                 if posted >= STAY_POSTED
                 {
                     crate::log_args(format_args!(
-                        "ktest: sole_reference::leftover_posts_while_their_cpu_stays_in_the_kernel conclusive at attempt {attempt} of {STAY_ATTEMPTS} ({pages} pages, {empty} empty)"
+                        "ktest: sole_reference::leftover_posts_while_their_cpu_stays_in_the_kernel conclusive at attempt {attempt} of {STAY_ATTEMPTS} ({pages} pages, {empty} empty, {held} held)"
                     ));
                     return Ok(());
                 }
@@ -809,6 +881,15 @@ fn stay_attempts(ctx: &TestContext, first: u64, rest: u64, spinners: usize) -> T
                 if empty >= STAY_EMPTY
                 {
                     return Err(STAY_NO_POST);
+                }
+            }
+            // As for Empty, the delete outlasted the poll.
+            StayPoll::Held =>
+            {
+                held = held.saturating_add(1);
+                if held >= STAY_HELD
+                {
+                    return Err(STAY_HELD_NO_POST);
                 }
             }
             StayPoll::Late =>
@@ -828,13 +909,19 @@ fn stay_attempts(ctx: &TestContext, first: u64, rest: u64, spinners: usize) -> T
 /// Where the observer's poll of one attempt of
 /// [`leftover_posts_while_their_cpu_stays_in_the_kernel`] fell, and what it
 /// found.
+#[derive(Clone, Copy)]
 enum StayPoll
 {
     /// Inside the case's delete, with a leftover posted: the case's subject.
     Posted,
-    /// Inside the case's delete, with no post: the defect's sign, which a
-    /// correct kernel shows only now and then ([`STAY_EMPTY`]).
+    /// Inside the case's delete, with no post, after a window in which the
+    /// observer ran for [`STAY_RAN_MS`]: the defect's sign, which a correct
+    /// kernel shows only now and then ([`STAY_EMPTY`]).
     Empty,
+    /// Inside the case's delete, with no post, after a window the host held
+    /// the observer off for too long to run for [`STAY_RAN_MS`]: weaker
+    /// evidence of the defect ([`STAY_HELD`]).
+    Held,
     /// After the case's delete returned: inconclusive.
     Late,
 }
@@ -845,11 +932,50 @@ const STAY_NO_POST: &str =
     "stay: no leftover posted while their CPU stayed in the kernel, in two attempts";
 
 /// The failure of [`leftover_posts_while_their_cpu_stays_in_the_kernel`] when
+/// [`STAY_HELD`] polls inside a delete, each after a window the host held the
+/// observer off in, found no leftover posted.
+const STAY_HELD_NO_POST: &str = "stay: no leftover posted while their CPU stayed in the kernel, in three attempts \
+     whose observer the host held off";
+
+/// The failure of [`leftover_posts_while_their_cpu_stays_in_the_kernel`] when
 /// its [`STAY_ATTEMPTS`] attempts ended before [`STAY_POSTED`] polls inside
-/// a delete found a post or [`STAY_EMPTY`] found none: the case did not reach
-/// its subject often enough to judge it.
+/// a delete found a post, or [`STAY_EMPTY`] or [`STAY_HELD`] found none: the
+/// case did not reach its subject often enough to judge it.
 const STAY_INCONCLUSIVE: &str =
     "stay: inconclusive after every attempt (too few observer polls inside a delete)";
+
+/// Cycles of `us` microseconds at `per_ms` cycles a millisecond.
+fn cycles_of_us(per_ms: u64, us: u64) -> u64
+{
+    per_ms.saturating_mul(us) / 1000
+}
+
+/// Log one attempt of [`leftover_posts_while_their_cpu_stays_in_the_kernel`]:
+/// its outcome and pool, and, in microseconds at `per_ms` cycles a
+/// millisecond, the time its observer ran and was off the host during its
+/// spin, and the spin's largest gap.
+fn log_stay_attempt(attempt: u32, outcome: StayPoll, pages: u64, per_ms: u64)
+{
+    let us = |word: &AtomicU64| {
+        word.load(Ordering::Relaxed)
+            .saturating_mul(1000)
+            .checked_div(per_ms)
+            .unwrap_or(0)
+    };
+    let outcome = match outcome
+    {
+        StayPoll::Posted => "posted",
+        StayPoll::Empty => "empty",
+        StayPoll::Held => "held",
+        StayPoll::Late => "late",
+    };
+    crate::log_args(format_args!(
+        "ktest: stay attempt {attempt}: {outcome} ({pages} pages, ran_us={}, off_us={}, max_gap_us={})",
+        us(&OBSERVER_RAN),
+        us(&OBSERVER_OFF),
+        us(&OBSERVER_MAX_GAP),
+    ));
+}
 
 /// The failure of [`leftover_posts_while_their_cpu_stays_in_the_kernel`] when
 /// the source Memory cannot fund a pool whose delete outlasts the observer's
@@ -918,11 +1044,16 @@ fn stay_attempt(
     SPIN_STOP.store(false, Ordering::Release);
     SPIN_READY.store(0, Ordering::Release);
     DELETE_ENTERED.store(false, Ordering::Release);
+    DELETE_RETURNED.store(false, Ordering::Release);
     OBSERVER_READY.store(false, Ordering::Release);
     OBSERVER_DONE.store(false, Ordering::Release);
     OBSERVER_POLLED_US.store(u64::MAX, Ordering::Relaxed);
     OBSERVER_TAG.store(NO_ENTRY, Ordering::Relaxed);
     OBSERVER_PAYLOAD.store(0, Ordering::Relaxed);
+    for word in [&OBSERVER_RAN, &OBSERVER_OFF, &OBSERVER_MAX_GAP]
+    {
+        word.store(0, Ordering::Relaxed);
+    }
     let result = stay_window(
         ctx,
         queues,
@@ -934,7 +1065,8 @@ fn stay_attempt(
         pages,
     )
     .and_then(|(returned_us, took)| {
-        stay_collect(queues, returned_us).map(|outcome| (outcome, took))
+        stay_collect(queues, returned_us, per_ms.saturating_mul(STAY_RAN_MS))
+            .map(|outcome| (outcome, took))
     });
     SPIN_STOP.store(true, Ordering::Release);
     for child in children.iter_mut().flatten()
@@ -957,9 +1089,9 @@ const STAY_CHILDREN: usize = STAY_SPINNERS + 1;
 /// The window of [`stay_attempt`]: donate `pages` to `pool`, bind the
 /// queues `(first, rest)` to `object`, start the observer and the spinners
 /// into `children`, make the fall to one, delete the pool (clearing `pool`
-/// once it is gone), and wait for the observer's poll. Returns the kernel's
-/// elapsed microseconds read just after the pool's delete returned, and the
-/// cycles the delete took.
+/// once it is gone, and setting [`DELETE_RETURNED`]), and wait for the
+/// observer's poll. Returns the kernel's elapsed microseconds read just after
+/// the pool's delete returned, and the cycles the delete took.
 #[expect(
     clippy::too_many_arguments,
     reason = "the attempt's resources, which its caller releases on every path"
@@ -1012,6 +1144,7 @@ fn stay_window(
     let entered = cycles();
     let deleted = cap_delete(pool_cap);
     let took = cycles().wrapping_sub(entered);
+    DELETE_RETURNED.store(true, Ordering::Release);
     let returned_us = system_info(SystemInfoType::ElapsedUs as u64)
         .map_err(|_| "stay: system_info(ElapsedUs) failed");
     deleted.map_err(|_| "stay: pool delete failed")?;
@@ -1085,10 +1218,15 @@ fn start_stay_children(
 
 /// Receive every post of [`stay_attempt`]'s bindings on the queues
 /// `(first, rest)`, the observer's included, each once; then where the
-/// observer's poll fell and what it found. The delete's own return drains
+/// observer's poll fell, what it found, and whether its window held
+/// `ran_least` cycles of its running time. The delete's own return drains
 /// before `returned_us` is read, so a poll is inside the delete only when its
 /// reading comes [`STAY_MARGIN_US`] before that one.
-fn stay_collect((first, rest): (u64, u64), returned_us: u64) -> Result<StayPoll, &'static str>
+fn stay_collect(
+    (first, rest): (u64, u64),
+    returned_us: u64,
+    ran_least: u64,
+) -> Result<StayPoll, &'static str>
 {
     let tag = OBSERVER_TAG.load(Ordering::Relaxed);
     let mut seen_rest = [false; LEFTOVER_NODES as usize];
@@ -1125,11 +1263,13 @@ fn stay_collect((first, rest): (u64, u64), returned_us: u64) -> Result<StayPoll,
     let inside = polled_us
         .checked_add(STAY_MARGIN_US)
         .is_some_and(|bound| bound < returned_us);
-    Ok(match (inside, tag != NO_ENTRY)
+    let ran = OBSERVER_RAN.load(Ordering::Relaxed) >= ran_least;
+    Ok(match (inside, tag != NO_ENTRY, ran)
     {
-        (true, true) => StayPoll::Posted,
-        (true, false) => StayPoll::Empty,
-        (false, _) => StayPoll::Late,
+        (true, true, _) => StayPoll::Posted,
+        (true, false, true) => StayPoll::Empty,
+        (true, false, false) => StayPoll::Held,
+        (false, ..) => StayPoll::Late,
     })
 }
 

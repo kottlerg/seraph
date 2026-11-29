@@ -161,8 +161,9 @@ fn bounded(text: &str, min: u64, max: u64) -> Option<u64>
 
 /// The number of the sink's file `name`: `<n>.log`, `n` from 1 in decimal
 /// with no leading zero; `None` for any other name, which the sink leaves
-/// alone. The suffix is matched in any case: FAT keeps a name that fits its
-/// short form as that form, upper case, so `1.log` is listed as `1.LOG`.
+/// alone. The suffix is matched in any case: FAT names match without regard
+/// to case, and a FAT writer other than fatfs may store `1.log` as the
+/// upper-case short name `1.LOG`, which is still the sink's file 1.
 #[must_use]
 pub fn file_number(name: &str) -> Option<u64>
 {
@@ -712,8 +713,8 @@ mod tests
     }
 
     // Defect caught: a file of another kind taken for one of the sink's, and
-    // so deleted by its rotation, or one of its own left out, as FAT lists
-    // it: `1.log` fits the short form, which FAT keeps in upper case.
+    // so deleted by its rotation, or one of its own left out because another
+    // FAT writer stored its name as the upper-case short name.
     #[test]
     fn only_numbered_log_files_are_the_sinks()
     {

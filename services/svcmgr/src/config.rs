@@ -101,7 +101,7 @@ impl IndexedDir
             Ok(entries) => entries,
             Err(e) =>
             {
-                log!(warn: "{}: cannot list it ({:?}); files its index does not name not reported", self.dir, e.kind());
+                log!(warn: "cannot list {}: {:?}", self.dir, e.kind());
                 return;
             }
         };

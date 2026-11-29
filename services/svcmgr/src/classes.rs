@@ -44,7 +44,7 @@ pub fn configure(
 {
     if devmgr_registry == 0
     {
-        log!(warn: "no devmgr-registry source; no device class configured");
+        log!(warn: "no device class configured: no devmgr-registry source");
         return;
     }
     if server_dead(pending, endowed_servers::VFSD, ipc_buf).is_break()
@@ -72,7 +72,7 @@ pub fn configure(
     )
     else
     {
-        log!(warn: "CLASS_AUTHORITY derive failed; no device class configured");
+        log!(warn: "no device class configured: CLASS_AUTHORITY derive failed");
         return;
     };
     for filename in dir.names()
@@ -80,7 +80,7 @@ pub fn configure(
         let Some(class) = filename.strip_suffix(CLASS_FILE_SUFFIX)
         else
         {
-            log!(warn: "{CLASSES_DIR}/{filename}: named by the index but not a class file; not read");
+            log!(warn: "{CLASSES_DIR}/{filename}: named by the index but not a class file");
             continue;
         };
         if configure_one(registry, minter, &dir, class, pending, ipc_buf).is_break()
@@ -99,7 +99,7 @@ fn server_dead(pending: &[PendingRegistration], server: &str, ipc_buf: *mut u64)
 {
     if endowed_servers::death(pending, server, ipc_buf).is_some()
     {
-        log!(warn: "{server} is dead; device classes not configured");
+        log!(warn: "device class pass ended: {server} dead");
         return ControlFlow::Break(());
     }
     ControlFlow::Continue(())
@@ -127,7 +127,7 @@ fn configure_one(
         .try_reserve_exact(class.len().saturating_add(CLASS_FILE_SUFFIX.len()))
         .is_err()
     {
-        log!(warn: "class {class}: no memory for its file name; not configured");
+        log!(warn: "class {class}: no memory for its file name");
         return ControlFlow::Continue(());
     }
     filename.push_str(class);
@@ -147,7 +147,7 @@ fn configure_one(
     let Ok(contents) = core::str::from_utf8(verified.bytes())
     else
     {
-        log!(warn: "parse {CLASSES_DIR}/{filename}: not UTF-8; class not configured");
+        log!(warn: "parse {CLASSES_DIR}/{filename}: not UTF-8");
         return ControlFlow::Continue(());
     };
     let def = match parse_class(class, contents)
@@ -155,7 +155,7 @@ fn configure_one(
         Ok(d) => d,
         Err(e) =>
         {
-            log!(warn: "parse {CLASSES_DIR}/{filename}: {e}; class not configured");
+            log!(warn: "parse {CLASSES_DIR}/{filename}: {e}");
             return ControlFlow::Continue(());
         }
     };
@@ -173,7 +173,7 @@ fn configure_one(
     let Some(name) = class_publication(def.stem.as_bytes())
     else
     {
-        log!(warn: "class {class}: no memory for its name; not published");
+        log!(warn: "class {class} not published: no memory for its name");
         let _ = syscall::cap_delete(send);
         return ControlFlow::Continue(());
     };

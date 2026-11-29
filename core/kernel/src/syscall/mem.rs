@@ -1954,7 +1954,8 @@ pub fn sys_memory_write(_tf: &mut TrapFrame) -> Result<u64, SyscallError>
 mod tests
 {
     use super::{
-        BatchFailure, STORE_BATCH_PAGES, STORE_STOP_WORK, requested_rights, store_run, store_stops,
+        BatchFailure, STORE_BATCH_PAGES, STORE_STOP_WORK, StoreEnd, requested_rights, store_run,
+        store_stops,
     };
     use crate::cap::slot::{MemRights, Rights};
     use crate::percpu::return_work;

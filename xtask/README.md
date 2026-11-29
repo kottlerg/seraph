@@ -822,7 +822,7 @@ options it takes:
 | Case | Arches (boots) | Bundle | Cell | Case options |
 |---|---|---|---|---|
 | `terminal` | x86_64 (1), riscv64 (1) | init | usertest | none |
-| `wedge` | x86_64 (2), riscv64 (2) | init | usertest | none |
+| `wedge` | x86_64 (2), riscv64 (4) | init | usertest | none |
 | `cet` | x86_64 (2) | ktest | host run | none |
 | `vmgenid` | x86_64 (2) | init | usertest | none |
 | `tpm` | x86_64 (2) | init | host run | none |
@@ -959,7 +959,12 @@ KASLR slide and each CPU's hardware id from the kernel's boot lines. It then sto
 GDB remote serial protocol, moves the chosen CPU's program counter from the idle loop's halt to the
 kernel's `halt_loop`, which masks interrupts and halts for good, resumes the VM, and checks the
 watchdog's report. The first boot wedges the highest-numbered AP, the second the BSP. On x86_64
-the report must also hold the wedged CPU's NMI frame with its `rip` inside `halt_loop`.
+the report must also hold the wedged CPU's NMI frame with its `rip` inside `halt_loop`. On riscv64
+two more boots, under icount, check the hardlockup detector: each writes `j .` over `halt_loop`'s
+`wfi`, moves every CPU there in one stop, and requires each CPU's `SSE FRAME` line with its `pc`
+inside `halt_loop` before its `watchdog: cpuN hardlocked` line, and one dump; one boots at the
+case's CPU count, one at a single CPU. A boot whose `hardlockup: not armed` line names a reason of
+the platform skips that check, and any other reason fails it.
 
 It reads the kernel's symbols from the sysroot's kernel image:
 
@@ -969,10 +974,11 @@ cargo xtask mkdisk [--arch x86_64|riscv64]
 cargo xtask test wedge [--arch x86_64|riscv64] [--cpus N] [--mem MIB]
 ```
 
-The guest has at least 2 vCPUs. The boot to the READY line is bounded by five minutes, each gdbstub
-reply by twenty seconds, the search for the CPU halted in the idle loop by 100 stops 100 ms apart,
-and the report by two minutes. The case fails, killing QEMU, on any of those bounds, on a gdbstub
-it cannot reach, and on a report line that is missing or wrong.
+The guest has at least 2 vCPUs. The boot to the READY line is bounded by five minutes (ten under
+icount), each gdbstub reply by twenty seconds, the search for the CPU halted in the idle loop, or
+for every CPU halted there at once, by 100 stops 100 ms apart, and the report by two minutes (five
+for the spin boots'). The case fails, killing QEMU, on any of those bounds, on a gdbstub it cannot
+reach, and on a report line that is missing or wrong.
 
 #### The `cet` case
 

@@ -353,7 +353,8 @@ pub unsafe fn panic_write_fmt(args: core::fmt::Arguments)
     // Lock intentionally not released — caller halts immediately after.
 }
 
-/// Write a formatted string to the serial port from an NMI handler.
+/// Write a formatted string to the serial port from an NMI handler: the
+/// x86-64 NMI, or the riscv64 SBI SSE event handler (`arch::current::sse`).
 ///
 /// Unlike [`write_line`], this function does NOT spin-wait on
 /// `CONSOLE_LOCK` — an NMI can interrupt a CPU that already holds the
@@ -369,13 +370,6 @@ pub unsafe fn panic_write_fmt(args: core::fmt::Arguments)
 /// `console::init` must have been called before this function. Safe
 /// to call from inside an NMI handler regardless of whether
 /// `CONSOLE_LOCK` is held by the interrupted code.
-#[cfg_attr(
-    target_arch = "riscv64",
-    expect(
-        dead_code,
-        reason = "only the x86-64 NMI handler calls this; RISC-V has no S-mode NMI surface"
-    )
-)]
 #[cfg(not(test))]
 pub unsafe fn nmi_write_fmt(args: core::fmt::Arguments)
 {

@@ -3,10 +3,9 @@
 
 // xtask/src/commands/test/wedge.rs
 
-//! Interrupts-off wedge test (#33): one CPU of a running system is wedged in
-//! the kernel with interrupts off, and the softlockup watchdog's heartbeat
-//! cross-check must report it (core/kernel/docs/scheduling-internals.md
-//! § Softlockup Watchdog).
+//! Interrupts-off wedge test: CPUs of a running system are wedged in the
+//! kernel with interrupts off, and the softlockup watchdog must report them
+//! (core/kernel/docs/scheduling-internals.md § Softlockup Watchdog).
 //!
 //! The wedge is made at the hardware boundary, so the kernel carries no test
 //! code: the production image boots with QEMU's gdbstub on a unix socket, and
@@ -18,12 +17,24 @@
 //! thread holds no lock ([`is_idle_halt`]), so the wedge leaves no lock held
 //! for the other CPUs to spin on.
 //!
-//! Two boots: one wedges the highest-numbered AP, which the BSP's
+//! The halt boots: one wedges the highest-numbered AP, which the BSP's
 //! `ap_silence_check` reports; the other wedges the BSP, which an AP's
 //! `bsp_stall_check` reports. Each boot passes on the watchdog's whole
 //! report. On `x86_64` the report also holds the wedged CPU's own frame,
 //! printed from the NMI the observer sends it, with its `rip` inside
 //! `halt_loop`; on riscv64, which has no supervisor-mode NMI, it holds none.
+//!
+//! The spin boots, on an architecture whose hardlockup detector the test bed
+//! can run ([`spin_execution`]): the host first writes a jump to itself over
+//! `halt_loop`'s halt instruction, so a CPU moved there spins in the kernel
+//! with interrupts masked, counting cycles, and then moves every CPU in one
+//! stop, an all-CPU wedge no heartbeat check can see. Each CPU's hardlockup
+//! detector must report it: its own frame, with the pc inside `halt_loop`, and
+//! its detector line, with one dump. One boot runs at the case's CPU count,
+//! one at a single CPU. riscv64 boots them under icount, since QEMU's plain
+//! TCG fires the overflow late (docs/testing.md § Interrupts-off wedge). A
+//! boot whose log says the detector did not arm for a reason of the platform
+//! ([`PLATFORM_REASONS`]) skips its spin boot; any other reason fails it.
 //!
 //! A pure runner like the `terminal` case: it neither builds nor stages, and boots
 //! the default boot set (`terminal.svc` autostarted), idle once the terminal
@@ -42,8 +53,8 @@ use crate::commands::test::cases::CaseArgs;
 use crate::context::Context;
 use crate::guest::Guest;
 use crate::qemu::{
-    Firmware, GdbMode, InterruptRemapping, Iommu, QemuDisplay, QemuLaunchSpec, RiscvMmu, RiscvZkr,
-    X86Paging, X86ShadowStack, build_qemu_argv, validate_sysroot_for_launch,
+    Execution, Firmware, GdbMode, InterruptRemapping, Iommu, QemuDisplay, QemuLaunchSpec, RiscvMmu,
+    RiscvZkr, X86Paging, X86ShadowStack, build_qemu_argv_for, validate_sysroot_for_launch,
 };
 use crate::qemu_gdb::{Span, Stub, field_hex, function_path, le_hex};
 use crate::socket_dir::SocketDir;
@@ -61,6 +72,10 @@ const KASLR_MARKER: &str = "kaslr: slide=";
 /// (hardware id 0x..)` and `smp: AP K (hardware id 0x..) online`.
 const BSP_LINE: &str = "smp: starting ";
 const AP_LINE: &str = "smp: AP ";
+
+/// The kernel's line of a boot with one CPU, which starts no AP and prints
+/// no `smp: starting` line. QEMU numbers its only CPU 0, its hardware id.
+const SINGLE_CPU_LINE: &str = "scheduler initialised, 1 CPU";
 const HW_ID_FIELD: &str = "hardware id ";
 
 /// The last line of a watchdog report (`sched::watchdog_dump`).
@@ -69,7 +84,43 @@ const END_MARKER: &str = "=== END WATCHDOG ===";
 /// The x86-64 NMI handler's frame line (`idt::ipi_nmi_backtrace_handler`).
 const NMI_LINE: &str = "NMI BACKTRACE: cpu=";
 
-/// Budget for the boot to reach [`READY_MARKER`].
+/// The riscv64 SSE handler's frame line (`arch::riscv64::sse::print_frame`).
+const SSE_LINE: &str = "SSE FRAME: cpu=";
+
+/// The boot CPU's hardlockup lines (`sched::hardlockup::log_arming`):
+/// `hardlockup: armed period=N cycles` or `hardlockup: not armed reason=R`,
+/// and an AP's `hardlockup: cpuK not armed reason=R`.
+const ARMED_LINE: &str = "hardlockup: armed period=";
+const NOT_ARMED: &str = " not armed reason=";
+const HARDLOCKUP_TOPIC: &str = "hardlockup: ";
+
+/// The reasons a detector does not arm that are the platform's, not the
+/// kernel's: no counter overflow interrupt (Sscofpmf), no SBI PMU or SSE
+/// extension, no kernel's counter, or no delivery on the architecture.
+const PLATFORM_REASONS: [&str; 5] = [
+    "no-sscofpmf",
+    "no-sbi-pmu",
+    "no-sse",
+    "no-counter",
+    "unsupported",
+];
+
+/// The hardlockup dump's header and each CPU's detector line
+/// (`sched::hardlockup::on_overflow`).
+const HARDLOCKUP_HEADER: &str =
+    "=== WATCHDOG: hardlockup: heartbeat stalled with interrupts masked";
+const HARDLOCKUP_DETECTOR: &str = " hardlocked (last=";
+
+/// Budget for an icount boot to reach [`READY_MARKER`]: single-threaded TCG
+/// counting instructions, which reached it in about 25 s at 4 CPUs where a
+/// plain TCG boot takes about 15 s, given the plain boot's margin twice.
+const ICOUNT_BOOT_TIMEOUT: Duration = Duration::from_mins(10);
+
+/// Budget from an all-CPU wedge to every CPU's detector line: twice the
+/// heartbeat grace (16 s of guest time at up to 255 CPUs) and one overflow
+/// period, with every vCPU spinning on one host thread.
+const SPIN_REPORT_TIMEOUT: Duration = Duration::from_mins(5);
+
 const BOOT_TIMEOUT: Duration = Duration::from_mins(5);
 
 /// Time after [`READY_MARKER`] for the boot's last services to go idle.
@@ -92,10 +143,35 @@ const MOVE_RETRY: Duration = Duration::from_millis(100);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Victim
 {
-    /// The highest-numbered AP, reported by the BSP.
+    /// The highest-numbered AP, halted, reported by the BSP.
     Ap,
-    /// The BSP, reported by an AP.
+    /// The BSP, halted, reported by an AP.
     Bsp,
+    /// Every CPU, spinning, each reported by its own hardlockup detector.
+    Every,
+}
+
+/// What the boot log says of the hardlockup detector.
+#[derive(Debug, PartialEq, Eq)]
+enum Detector
+{
+    /// Armed on every CPU.
+    Armed,
+    /// Not armed on the boot CPU, for this reason.
+    NotArmed(String),
+    /// Armed on the boot CPU but not on an AP: the AP's line.
+    ApNotArmed(String),
+    /// No line names it.
+    Unnamed,
+}
+
+/// How a boot ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome
+{
+    Reported,
+    /// A spin boot whose detector did not arm, for a platform reason.
+    Skipped(String),
 }
 
 /// The kernel functions the test needs, at their link addresses.
@@ -116,6 +192,7 @@ struct Boot
     slide: u64,
     /// `(logical index, hardware id)` of every CPU, the BSP first.
     cpus: Vec<(u32, u32)>,
+    detector: Detector,
 }
 
 pub fn run(ctx: &Context, args: &CaseArgs) -> Result<()>
@@ -135,15 +212,65 @@ pub fn run(ctx: &Context, args: &CaseArgs) -> Result<()>
 
     for victim in [Victim::Ap, Victim::Bsp]
     {
-        boot_once(ctx, args, &image, victim).with_context(|| format!("wedging the {victim:?}"))?;
+        boot_once(ctx, args, &image, victim, args.cpus)
+            .with_context(|| format!("wedging the {victim:?}"))?;
     }
-    step("interrupts-off wedge test: PASS (AP and BSP reported)");
+    let mut spun = Vec::new();
+    if spin_execution(args.arch).is_some()
+    {
+        for cpus in [args.cpus, 1]
+        {
+            let outcome = boot_once(ctx, args, &image, Victim::Every, cpus)
+                .with_context(|| format!("wedging every CPU of {cpus} spinning"))?;
+            spun.push(match outcome
+            {
+                Outcome::Reported => format!("{cpus} CPU(s) spinning reported"),
+                Outcome::Skipped(reason) => format!("{cpus} CPU(s) spinning skipped: {reason}"),
+            });
+        }
+    }
+    if spun.is_empty()
+    {
+        step("interrupts-off wedge test: PASS (AP and BSP reported)");
+    }
+    else
+    {
+        step(&format!(
+            "interrupts-off wedge test: PASS (AP and BSP reported; {})",
+            spun.join("; ")
+        ));
+    }
     Ok(())
 }
 
-/// One boot: wait for the idle system, wedge `victim`, check the report.
-fn boot_once(ctx: &Context, args: &CaseArgs, image: &Image, victim: Victim) -> Result<()>
+/// How QEMU runs the spin boots of `arch`, `None` where they are not run:
+/// riscv64 under icount, where the cycle counter and its overflow agree
+/// (docs/testing.md § Interrupts-off wedge); `x86_64` has no detector
+/// delivery yet.
+fn spin_execution(arch: Arch) -> Option<Execution>
 {
+    match arch
+    {
+        Arch::Riscv64 => Some(Execution::Icount),
+        Arch::X86_64 => None,
+    }
+}
+
+/// One boot of `cpus` CPUs: wait for the idle system, wedge `victim`, check
+/// the report.
+fn boot_once(
+    ctx: &Context,
+    args: &CaseArgs,
+    image: &Image,
+    victim: Victim,
+    cpus: u32,
+) -> Result<Outcome>
+{
+    let execution = match victim
+    {
+        Victim::Every => spin_execution(args.arch).context("no spin boot on this architecture")?,
+        Victim::Ap | Victim::Bsp => Execution::Standard,
+    };
     let firmware = Firmware::prepare(ctx, args.arch)?;
     let vars = firmware.launch_vars()?;
     let disk_path = ctx.disk_image();
@@ -159,7 +286,7 @@ fn boot_once(ctx: &Context, args: &CaseArgs, image: &Image, victim: Victim) -> R
         firmware_code_path: &firmware.code,
         firmware_vars_path: vars.path(),
         smm: firmware.smm,
-        cpus: args.cpus,
+        cpus,
         threads_per_core: 1,
         mem_mib: args.mem,
         display: QemuDisplay::Headless,
@@ -178,7 +305,7 @@ fn boot_once(ctx: &Context, args: &CaseArgs, image: &Image, victim: Victim) -> R
         test_devices: false,
         hotplug_port: None,
     };
-    let qemu_args = build_qemu_argv(&spec)?;
+    let qemu_args = build_qemu_argv_for(&spec, execution)?;
     let qemu_binary = require_tool(args.arch.qemu_binary())?;
 
     step(&format!(
@@ -194,13 +321,22 @@ fn boot_once(ctx: &Context, args: &CaseArgs, image: &Image, victim: Victim) -> R
         .with_context(|| format!("spawning {}", args.arch.qemu_binary()))?;
     let mut guest = Guest::from_child(child)?;
 
+    let boot_timeout = match execution
+    {
+        Execution::Icount => ICOUNT_BOOT_TIMEOUT,
+        Execution::Standard => BOOT_TIMEOUT,
+    };
     let result = (|| {
-        let lines = guest.collect_until(READY_MARKER, BOOT_TIMEOUT)?;
+        let lines = guest.collect_until(READY_MARKER, boot_timeout)?;
         let boot = parse_boot(&lines)?;
+        if victim == Victim::Every
+        {
+            return spin_once(&mut guest, &sock_path, args.arch, image, &boot);
+        }
         let &(logical, hw_id) = match victim
         {
             Victim::Ap => boot.cpus.iter().max_by_key(|&&(cpu, _)| cpu),
-            Victim::Bsp => boot.cpus.first(),
+            Victim::Bsp | Victim::Every => boot.cpus.first(),
         }
         .context("the boot named no CPU")?;
         if victim == Victim::Ap && logical == 0
@@ -221,12 +357,282 @@ fn boot_once(ctx: &Context, args: &CaseArgs, image: &Image, victim: Victim) -> R
             logical,
             &report,
             image.halt_loop.slid(boot.slide),
-        )
+        )?;
+        Ok(Outcome::Reported)
     })();
     guest.shutdown();
-    result?;
-    step(&format!("wedge test: {victim:?} reported"));
+    let outcome = result?;
+    match &outcome
+    {
+        Outcome::Reported => step(&format!("wedge test: {victim:?} of {cpus} reported")),
+        Outcome::Skipped(reason) => step(&format!(
+            "wedge test: {victim:?} of {cpus} skipped, the hardlockup detector did not arm              (reason={reason})"
+        )),
+    }
+    Ok(outcome)
+}
+
+/// A spin boot from the idle system: check that the detector armed, make the
+/// all-CPU wedge, and check every CPU's report.
+fn spin_once(
+    guest: &mut Guest,
+    sock: &Path,
+    arch: Arch,
+    image: &Image,
+    boot: &Boot,
+) -> Result<Outcome>
+{
+    match &boot.detector
+    {
+        Detector::Armed =>
+        {}
+        Detector::NotArmed(reason) if PLATFORM_REASONS.contains(&reason.as_str()) =>
+        {
+            return Ok(Outcome::Skipped(reason.clone()));
+        }
+        Detector::NotArmed(reason) =>
+        {
+            bail!("the hardlockup detector did not arm: reason={reason}")
+        }
+        Detector::ApNotArmed(line) => bail!("an AP did not arm the hardlockup detector: {line}"),
+        Detector::Unnamed =>
+        {
+            bail!("the boot log does not say whether the hardlockup detector armed")
+        }
+    }
+    thread::sleep(SETTLE);
+    wedge_every(sock, arch, &boot.cpus, image, boot.slide)?;
+    let logical: Vec<u32> = boot.cpus.iter().map(|&(cpu, _)| cpu).collect();
+    step(&format!(
+        "Moved every CPU ({}) from the idle halt to a spinning halt_loop; waiting for the \
+         hardlockup detectors",
+        logical.len()
+    ));
+    let report = collect_every(guest, &logical, SPIN_REPORT_TIMEOUT)?;
+    check_every_report(arch, &logical, &report, image.halt_loop.slid(boot.slide))?;
+    Ok(Outcome::Reported)
+}
+
+/// Read serial lines until every CPU of `logical` has printed its detector
+/// line and the dump has ended, or `timeout` passes.
+fn collect_every(guest: &mut Guest, logical: &[u32], timeout: Duration) -> Result<Vec<String>>
+{
+    let start = std::time::Instant::now();
+    let mut lines: Vec<String> = Vec::new();
+    loop
+    {
+        let missing: Vec<u32> = logical
+            .iter()
+            .copied()
+            .filter(|cpu| !lines.iter().any(|l| l.contains(&detector_line(*cpu))))
+            .collect();
+        let ended = lines.iter().any(|l| l.contains(END_MARKER));
+        if missing.is_empty() && ended
+        {
+            return Ok(lines);
+        }
+        let remaining = timeout.saturating_sub(start.elapsed());
+        match guest.line_within(remaining)?
+        {
+            Some(line) => lines.push(line),
+            None => bail!(
+                "timed out waiting for the hardlockup reports: CPUs {missing:?} unreported, \
+                 dump {}",
+                if ended { "ended" } else { "not ended" }
+            ),
+        }
+    }
+}
+
+/// The detector line of CPU `cpu`, up to its values.
+fn detector_line(cpu: u32) -> String
+{
+    format!("watchdog: cpu{cpu}{HARDLOCKUP_DETECTOR}")
+}
+
+/// The frame line's prefix and pc field on `arch` for CPU `cpu`.
+fn frame_line(arch: Arch, cpu: u32) -> (String, &'static str)
+{
+    match arch
+    {
+        Arch::X86_64 => (format!("{NMI_LINE}{cpu} "), "rip="),
+        Arch::Riscv64 => (format!("{SSE_LINE}{cpu} "), "pc="),
+    }
+}
+
+/// Check an all-CPU wedge's report: one hardlockup dump, ended, and for each
+/// CPU of `logical` its own frame, with the pc inside `halt_loop` (its
+/// runtime span), ahead of its detector line.
+fn check_every_report(arch: Arch, logical: &[u32], lines: &[String], halt_loop: Span)
+-> Result<()>
+{
+    let find = |needle: &str| lines.iter().position(|l| l.contains(needle));
+    let headers = lines
+        .iter()
+        .filter(|l| l.contains(HARDLOCKUP_HEADER))
+        .count();
+    if headers != 1
+    {
+        bail!("the report has {headers} `{HARDLOCKUP_HEADER}` headers, not one");
+    }
+    let (Some(header_at), Some(end_at)) = (find(HARDLOCKUP_HEADER), find(END_MARKER))
+    else
+    {
+        bail!("the hardlockup dump has no `{END_MARKER}` line");
+    };
+    if end_at < header_at
+    {
+        bail!("the dump's end precedes its header");
+    }
+    for &cpu in logical
+    {
+        let detector = detector_line(cpu);
+        let Some(detector_at) = find(&detector)
+        else
+        {
+            bail!("CPU {cpu} has no `{detector}` line");
+        };
+        let (prefix, field) = frame_line(arch, cpu);
+        let Some(frame_at) = find(&prefix)
+        else
+        {
+            bail!("CPU {cpu} has no `{prefix}` frame");
+        };
+        if frame_at > detector_at
+        {
+            bail!("CPU {cpu}'s frame follows its detector line");
+        }
+        let pc = lines
+            .get(frame_at)
+            .and_then(|l| field_hex(l, field))
+            .with_context(|| format!("CPU {cpu}'s frame line has no {field}"))?;
+        if !halt_loop.contains(pc)
+        {
+            bail!(
+                "CPU {cpu}'s frame {field}{pc:#x} is outside halt_loop ({:#x}..{:#x})",
+                halt_loop.start,
+                halt_loop.end
+            );
+        }
+    }
     Ok(())
+}
+
+/// Write a jump to itself over `halt_loop`'s halt instruction, then stop the
+/// VM until every CPU of `cpus` (`(logical index, hardware id)`) is halted in
+/// the idle loop in the same stop, move them all to `halt_loop`, and resume
+/// the VM. The jump is written once, in the first stop; nothing runs
+/// `halt_loop` before the move but a fatal halt.
+fn wedge_every(
+    sock: &Path,
+    arch: Arch,
+    cpus: &[(u32, u32)],
+    image: &Image,
+    slide: u64,
+) -> Result<()>
+{
+    let target = gdb_arch(arch);
+    let pc_reg = target.pc_regnum();
+    let halt = halt_instruction(arch);
+    let halt_len = halt.len() as u64;
+    let halt_loop = image.halt_loop.slid(slide);
+    let mut patched = false;
+    for _ in 0..MOVE_ATTEMPTS
+    {
+        // Connecting stops the VM; detaching resumes it.
+        let mut stub = Stub::connect(sock, ANSWER_TIMEOUT)?;
+        stub.request(b"?")?;
+        if !patched
+        {
+            let len = usize::try_from(halt_loop.end.saturating_sub(halt_loop.start))
+                .context("halt_loop's size")?;
+            let code = stub.read_memory(halt_loop.start, len)?;
+            let at = find_halt(&code, halt, instruction_align(arch))
+                .context("no halt instruction in halt_loop")?;
+            let spin = spin_instruction(arch);
+            stub.expect_ok(
+                format!(
+                    "M{:x},{:x}:{}",
+                    halt_loop.start.wrapping_add(at as u64),
+                    spin.len(),
+                    bytes_hex(spin)
+                )
+                .as_bytes(),
+            )?;
+            patched = true;
+        }
+        let mut all_idle = true;
+        for &(_, hw_id) in cpus
+        {
+            stub.expect_ok(format!("Hg{:x}", u64::from(hw_id) + 1).as_bytes())?;
+            // As in [`wedge`]: the whole register block first.
+            stub.request(b"g")?;
+            let pc = stub.read_register(pc_reg)?;
+            let before = stub.read_memory(pc.wrapping_sub(halt_len), halt.len())?;
+            if !is_idle_halt(image, slide, pc, &before, halt)
+            {
+                all_idle = false;
+                break;
+            }
+        }
+        if all_idle
+        {
+            for &(_, hw_id) in cpus
+            {
+                stub.expect_ok(format!("Hg{:x}", u64::from(hw_id) + 1).as_bytes())?;
+                stub.request(b"g")?;
+                stub.expect_ok(format!("P{pc_reg:x}={}", le_hex(halt_loop.start)).as_bytes())?;
+            }
+            stub.expect_ok(b"D")?;
+            return Ok(());
+        }
+        stub.expect_ok(b"D")?;
+        drop(stub);
+        thread::sleep(MOVE_RETRY);
+    }
+    bail!("the CPUs were not all halted in the idle loop in any of {MOVE_ATTEMPTS} stops")
+}
+
+/// The offset of the first `halt` instruction in `code` at an offset that is
+/// a multiple of `align`.
+fn find_halt(code: &[u8], halt: &[u8], align: usize) -> Option<usize>
+{
+    code.windows(halt.len())
+        .enumerate()
+        .find(|&(at, window)| at.checked_rem(align) == Some(0) && window == halt)
+        .map(|(at, _)| at)
+}
+
+/// The architecture's instruction alignment: 1 on x86-64, 2 on riscv64
+/// (compressed instructions).
+fn instruction_align(arch: Arch) -> usize
+{
+    match arch
+    {
+        Arch::X86_64 => 1,
+        Arch::Riscv64 => 2,
+    }
+}
+
+/// A jump to itself, as it lies in memory, of the halt instruction's length
+/// or shorter: `jmp .` (`EB FE`) on x86-64, `j .` (`jal x0, 0`) on riscv64.
+fn spin_instruction(arch: Arch) -> &'static [u8]
+{
+    match arch
+    {
+        Arch::X86_64 => &[0xEB, 0xFE],
+        Arch::Riscv64 => &[0x6F, 0x00, 0x00, 0x00],
+    }
+}
+
+/// `bytes` as the remote protocol's hex.
+fn bytes_hex(bytes: &[u8]) -> String
+{
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
 }
 
 /// Stop the VM until the CPU with hardware id `hw_id` is halted in the idle
@@ -317,6 +723,7 @@ fn check_report(
 {
     let (detector, header) = match victim
     {
+        Victim::Every => bail!("an all-CPU wedge's report is checked by check_every_report"),
         Victim::Ap => (
             format!("watchdog: cpu{logical} timer heartbeat stalled"),
             "=== WATCHDOG: AP timer heartbeat stalled",
@@ -400,6 +807,12 @@ fn parse_boot(lines: &[String]) -> Result<Boot>
         .iter()
         .filter(|l| l.contains(BSP_LINE))
         .find_map(|l| field_hex(l, HW_ID_FIELD))
+        .or_else(|| {
+            lines
+                .iter()
+                .any(|l| l.trim_end().ends_with(SINGLE_CPU_LINE))
+                .then_some(0)
+        })
         .context("no `smp: starting` line naming the BSP's hardware id")?;
     let mut cpus = vec![(0, u32::try_from(bsp).context("the BSP's hardware id")?)];
     for line in lines
@@ -419,7 +832,36 @@ fn parse_boot(lines: &[String]) -> Result<Boot>
         };
         cpus.push((logical, u32::try_from(hw).context("an AP's hardware id")?));
     }
-    Ok(Boot { slide, cpus })
+    Ok(Boot {
+        slide,
+        cpus,
+        detector: parse_detector(lines),
+    })
+}
+
+/// What the boot's hardlockup lines say of the detector.
+fn parse_detector(lines: &[String]) -> Detector
+{
+    let topic = |l: &&String| l.contains(HARDLOCKUP_TOPIC);
+    if let Some(ap) = lines
+        .iter()
+        .filter(topic)
+        .find(|l| l.contains(&format!("{HARDLOCKUP_TOPIC}cpu")) && l.contains(NOT_ARMED))
+    {
+        return Detector::ApNotArmed(ap.clone());
+    }
+    for line in lines.iter().filter(topic)
+    {
+        if line.contains(ARMED_LINE)
+        {
+            return Detector::Armed;
+        }
+        if let Some((_, rest)) = line.split_once(&format!("{HARDLOCKUP_TOPIC}not armed reason="))
+        {
+            return Detector::NotArmed(rest.split_whitespace().next().unwrap_or("").to_owned());
+        }
+    }
+    Detector::Unnamed
 }
 
 /// Find `halt_loop` and the idle loop in the kernel's symbol table.
@@ -504,6 +946,22 @@ terminal: READY for injection";
         ))
         .unwrap_err();
         parse_boot(&lines("kaslr: slide=0x0 image_base=0x0")).unwrap_err();
+        parse_boot(&lines(
+            "kaslr: slide=0x0 image_base=0x0\nkernel: scheduler initialised, 2 CPUs",
+        ))
+        .unwrap_err();
+    }
+
+    #[test]
+    fn a_one_cpu_boot_is_its_bsp_alone()
+    {
+        let boot = parse_boot(&lines(
+            "[--------] kernel: kaslr: slide=0x200000 image_base=0x0\n\
+             [0.190000] kernel: scheduler initialised, 1 CPU",
+        ))
+        .unwrap();
+        assert_eq!(boot.slide, 0x20_0000);
+        assert_eq!(boot.cpus, [(0, 0)]);
     }
 
     fn image() -> Image
@@ -576,6 +1034,93 @@ kernel: === END WATCHDOG ===",
         late.swap(0, 1);
         assert!(check_report(Arch::X86_64, Victim::Ap, 3, &late, HALT_LOOP).is_err());
         assert!(check_report(Arch::X86_64, Victim::Ap, 3, &report[1..], HALT_LOOP).is_err());
+    }
+
+    // Defect caught: a spin boot run on a detector that did not arm, skipped
+    // for a kernel failure, or passed with an AP that did not arm.
+    #[test]
+    fn the_boot_lines_say_whether_the_detector_armed()
+    {
+        let armed = lines(
+            "kernel: pmu: counters=15 width=64 events=0xc3\nkernel: hardlockup: armed period=6400 cycles",
+        );
+        assert_eq!(parse_detector(&armed), Detector::Armed);
+        let no_sse = lines("kernel: hardlockup: not armed reason=no-sse");
+        assert_eq!(
+            parse_detector(&no_sse),
+            Detector::NotArmed("no-sse".to_owned())
+        );
+        let refused = lines("kernel: hardlockup: not armed reason=sse-register error=-0x2");
+        assert_eq!(
+            parse_detector(&refused),
+            Detector::NotArmed("sse-register".to_owned())
+        );
+        assert!(!PLATFORM_REASONS.contains(&"sse-register"));
+        let ap = lines(
+            "kernel: hardlockup: armed period=6400 cycles\nkernel: hardlockup: cpu3 not armed reason=sse-enable error=-0x6",
+        );
+        assert!(matches!(parse_detector(&ap), Detector::ApNotArmed(_)));
+        assert_eq!(
+            parse_detector(&lines("kernel: pmu: no counters")),
+            Detector::Unnamed
+        );
+        let boot = parse_boot(&lines(&format!(
+            "{BOOT_LOG}\nkernel: hardlockup: armed period=1 cycles"
+        )))
+        .unwrap();
+        assert_eq!(boot.detector, Detector::Armed);
+    }
+
+    // Defect caught: the spin written over another instruction, or at an odd
+    // offset a compressed stream cannot hold.
+    #[test]
+    fn the_spin_replaces_halt_loops_halt()
+    {
+        let wfi = halt_instruction(Arch::Riscv64);
+        // c.nop, an odd-offset false match, then the wfi.
+        let code = [0x01, 0x00, 0x73, 0x00, 0x50, 0x10, 0x73, 0x00, 0x50, 0x10];
+        assert_eq!(find_halt(&code, wfi, 2), Some(2));
+        let shifted = [0x00, 0x73, 0x00, 0x50, 0x10, 0x00];
+        assert_eq!(find_halt(&shifted, wfi, 2), None);
+        assert_eq!(
+            find_halt(&[0x90, 0xF4], halt_instruction(Arch::X86_64), 1),
+            Some(1)
+        );
+        assert!(spin_instruction(Arch::Riscv64).len() <= wfi.len());
+        assert_eq!(bytes_hex(spin_instruction(Arch::Riscv64)), "6f000000");
+        assert_eq!(bytes_hex(spin_instruction(Arch::X86_64)), "ebfe");
+    }
+
+    const SPIN_REPORT: &str = "\
+kernel-nmi: SSE FRAME: cpu=1 pc=0xffffffff80100004 ra=0x0 sp=0x0 sstatus=0x100
+kernel-nmi: watchdog: cpu1 hardlocked (last=900 now=9100)
+kernel-nmi: === WATCHDOG: hardlockup: heartbeat stalled with interrupts masked ===
+kernel-nmi: === END WATCHDOG ===
+kernel-nmi: SSE FRAME: cpu=0 pc=0xffffffff80100004 ra=0x0 sp=0x0 sstatus=0x100
+kernel-nmi: watchdog: cpu0 hardlocked (last=900 now=9101)";
+
+    // Defect caught: an all-CPU wedge passed with a CPU unreported, a frame
+    // outside halt_loop or after its line, or a second dump.
+    #[test]
+    fn an_all_cpu_report_needs_every_cpus_frame_and_one_dump()
+    {
+        let report = lines(SPIN_REPORT);
+        check_every_report(Arch::Riscv64, &[0, 1], &report, HALT_LOOP).unwrap();
+        assert!(check_every_report(Arch::Riscv64, &[0, 1, 2], &report, HALT_LOOP).is_err());
+        let elsewhere = Span {
+            start: 0x1000,
+            end: 0x2000,
+        };
+        assert!(check_every_report(Arch::Riscv64, &[0, 1], &report, elsewhere).is_err());
+        let mut late = report.clone();
+        late.swap(4, 5);
+        assert!(check_every_report(Arch::Riscv64, &[0, 1], &late, HALT_LOOP).is_err());
+        let mut twice = report.clone();
+        twice.push(report[2].clone());
+        assert!(check_every_report(Arch::Riscv64, &[0, 1], &twice, HALT_LOOP).is_err());
+        // An x86-64 report takes the NMI frame line.
+        assert!(check_every_report(Arch::X86_64, &[0, 1], &report, HALT_LOOP).is_err());
+        assert!(check_every_report(Arch::Riscv64, &[0, 1], &report[..4], HALT_LOOP).is_err());
     }
 
     #[test]

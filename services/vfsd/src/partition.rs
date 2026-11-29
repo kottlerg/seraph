@@ -122,9 +122,9 @@ pub fn probe(block_class: u64, ordinal: u64, ipc_buf: *mut u64) -> DiskState
         }
         BlockDeviceReply::Withdrawn => DiskState::Withdrawn,
         BlockDeviceReply::NoCap => DiskState::Present,
-        BlockDeviceReply::End(label) =>
+        BlockDeviceReply::End(e) =>
         {
-            std::os::seraph::log!(warn: "disk {ordinal}: QUERY_DEVICE refused, label={label:#x}");
+            std::os::seraph::log!(warn: "disk {ordinal}: QUERY_DEVICE failed, {e}");
             DiskState::Unknown
         }
         BlockDeviceReply::CallFailed => DiskState::Unknown,
@@ -193,11 +193,9 @@ impl Discovery
             let ordinal = self.next_ordinal;
             match query_block_device(self.block_class, ordinal, ipc_buf)
             {
-                BlockDeviceReply::End(label) =>
+                BlockDeviceReply::End(e) =>
                 {
-                    std::os::seraph::log!(
-                        debug: "disk {ordinal}: QUERY_DEVICE refused, label={label:#x}"
-                    );
+                    std::os::seraph::log!(debug: "disk {ordinal}: QUERY_DEVICE failed, {e}");
                     break;
                 }
                 BlockDeviceReply::CallFailed => break,
@@ -208,7 +206,8 @@ impl Discovery
                 BlockDeviceReply::NoCap =>
                 {
                     std::os::seraph::log!(
-                        warn: "disk {ordinal}: QUERY_DEVICE reply carried no cap"
+                        warn: "disk {ordinal}: QUERY_DEVICE failed, {}",
+                        ClassCallError::NoCap
                     );
                 }
                 BlockDeviceReply::Disk(blk_ep) =>
@@ -303,11 +302,11 @@ fn locate_disk(block_class: u64, ordinal: u64, ipc_buf: *mut u64) -> Option<PciL
 /// The outcome of one `QUERY_DEVICE` on the `block` class.
 enum BlockDeviceReply
 {
-    /// A reply other than `SUCCESS` or `WITHDRAWN`, with its label: past the
-    /// last driver, or devmgr's refusal at a live ordinal (a failed badge
-    /// derivation, an unauthorized caller, a label-version mismatch).
-    /// Discovery ends.
-    End(u64),
+    /// A reply other than `SUCCESS` or `WITHDRAWN`, as
+    /// [`ClassCallError::Refused`] with its label: past the last driver, or
+    /// devmgr's refusal at a live ordinal (a failed badge derivation, an
+    /// unauthorized caller, a label-version mismatch). Discovery ends.
+    End(ClassCallError),
     /// `WITHDRAWN`: the driver at this ordinal died after devmgr served it;
     /// discovery continues at the next ordinal.
     Withdrawn,
@@ -327,7 +326,7 @@ fn query_block_device(block_class: u64, ordinal: u64, ipc_buf: *mut u64) -> Bloc
     {
         Ok(cap) => BlockDeviceReply::Disk(cap),
         Err(ClassCallError::Refused(devmgr_errors::WITHDRAWN)) => BlockDeviceReply::Withdrawn,
-        Err(ClassCallError::Refused(label)) => BlockDeviceReply::End(label),
+        Err(e @ ClassCallError::Refused(_)) => BlockDeviceReply::End(e),
         Err(ClassCallError::NoCap) => BlockDeviceReply::NoCap,
         Err(e @ ClassCallError::Call(_)) =>
         {

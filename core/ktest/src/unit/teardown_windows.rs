@@ -548,8 +548,8 @@ pub fn mmio_withdrawal_takes_interrupts(ctx: &TestContext) -> TestResult
 /// slice, so a host that holds the probe's vCPU off after it read the walk
 /// under way lets the walk end before that probe returns, and no other probe
 /// lands inside it. A call so held is inconclusive, not failed: the rig's
-/// witness times the exit's end, and the first probe inside the walk took
-/// longer than the whole call ([`latency::Bracket`]).
+/// witness times the exit's end, and the first probe inside the walk returned
+/// after it ([`latency::Bracket`]).
 pub fn death_post_takes_interrupts(ctx: &TestContext) -> TestResult
 {
     if !latency::cpus_present()

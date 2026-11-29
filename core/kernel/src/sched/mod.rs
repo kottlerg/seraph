@@ -559,15 +559,12 @@ fn heartbeat_stall_ticks(tps: u64) -> u64
 /// Owed-wake rule: `sleep_deadline` expired past the grace window while the
 /// thread is still `Blocked` — its timer wake was claimed and then lost, or
 /// the sleep machinery never ran.
-#[cfg(not(test))]
 const OWED_RULE_EXPIRED_DEADLINE: u8 = 1;
 /// Owed-wake rule: `wake_in_flight == 1` persisting — a waker claimed the
 /// thread but its `enqueue_and_wake` never completed.
-#[cfg(not(test))]
 const OWED_RULE_WAKE_IN_FLIGHT: u8 = 2;
 /// Owed-wake rule: `wake_pending` observed on a `Blocked` thread — a coalesced
 /// wake survived past a park commit that should have consumed it.
-#[cfg(not(test))]
 const OWED_RULE_WAKE_PENDING: u8 = 3;
 
 /// Suspect capacity per owed-wake scan; a wedge involves a handful of threads.
@@ -602,6 +599,76 @@ static mut OWED_WAKE_LAST: [(*mut ThreadControlBlock, u8); OWED_WAKE_MAX] =
 /// Number of live entries in [`OWED_WAKE_LAST`].
 #[cfg(not(test))]
 static mut OWED_WAKE_LAST_COUNT: usize = 0;
+
+/// The owed-wake detector's registry walk, one batch per BSP tick
+/// ([`owed_wake_scan`]).
+#[cfg(not(test))]
+static OWED_WAKE_WALK: thread_registry::TryWalk = thread_registry::TryWalk::new();
+
+/// One owed-wake suspect: its TCB (only compared, as in [`OWED_WAKE_LAST`]),
+/// its id, and the rule it meets.
+#[cfg(not(test))]
+type OwedSuspect = (*mut ThreadControlBlock, u32, u8);
+
+/// The suspects the owed-wake pass in progress has found so far,
+/// [`OWED_WAKE_PASS_COUNT`] of them. A pass spans as many BSP ticks as the
+/// registry has batches, so its findings wait here between them. BSP-only
+/// access from `owed_wake_scan`, the CPU0-static idiom of [`OWED_WAKE_LAST`].
+#[cfg(not(test))]
+static mut OWED_WAKE_PASS: [OwedSuspect; OWED_WAKE_MAX] =
+    [(core::ptr::null_mut(), 0, 0); OWED_WAKE_MAX];
+/// Number of live entries in [`OWED_WAKE_PASS`].
+#[cfg(not(test))]
+static mut OWED_WAKE_PASS_COUNT: usize = 0;
+/// Whether an owed-wake pass is in progress (begun on a cadence tick and not
+/// yet at the registry's end). Accessed as [`OWED_WAKE_PASS`] is.
+#[cfg(not(test))]
+static mut OWED_WAKE_PASS_ACTIVE: bool = false;
+
+/// What the owed-wake detector reads of one `Blocked` thread under its
+/// `sched_lock`, and whether its park has aged past the grace window.
+#[derive(Clone, Copy)]
+struct OwedWakeRead
+{
+    ipc: IpcThreadState,
+    deadline: u64,
+    wake_in_flight: u32,
+    wake_pending: bool,
+    aged: bool,
+}
+
+/// The owed-wake rule a `Blocked` thread meets, if any
+/// (core/kernel/docs/scheduling-internals.md § Softlockup Watchdog). The
+/// expired-deadline rule measures the deadline against the sleep list's pop
+/// `horizon` ([`SLEEP_POP_HORIZON`]), not the current tick: a deadline more
+/// than `grace` ticks below it was passed by the pop, yet the thread still
+/// holds it, while a due entry that full batches have not reached yet is
+/// still listed and owed nothing. The wake-in-flight and wake-pending rules
+/// need the park `aged`; a reply or fault wait holds `wake_in_flight` for its
+/// whole park as the dealloc gate, so the wake-in-flight rule skips it.
+const fn owed_wake_rule(read: OwedWakeRead, horizon: u64, grace: u64) -> Option<u8>
+{
+    let wif_gated_state = matches!(
+        read.ipc,
+        IpcThreadState::BlockedOnReply | IpcThreadState::BlockedOnFault
+    );
+    if read.deadline != 0 && horizon > read.deadline.saturating_add(grace)
+    {
+        Some(OWED_RULE_EXPIRED_DEADLINE)
+    }
+    else if read.wake_in_flight == 1 && read.aged && !wif_gated_state
+    {
+        Some(OWED_RULE_WAKE_IN_FLIGHT)
+    }
+    else if read.wake_pending && read.aged
+    {
+        Some(OWED_RULE_WAKE_PENDING)
+    }
+    else
+    {
+        None
+    }
+}
 
 /// One CPU's diagnostic record, held in the `cpu_count`-sized `CPU_DIAG`
 /// slab: the softlockup watchdog's breadcrumbs and the CPU's idle-halt count.
@@ -1290,8 +1357,9 @@ unsafe fn cpu_has_no_work(cpu: usize) -> bool
 }
 
 /// BSP-only: tick the global counter and run the wedge detectors — the
-/// owed-wake registry scan and AP-heartbeat silence check on a coarse
-/// cadence, and one window of the all-idle softlockup check every tick. The first
+/// owed-wake registry scan, a pass begun on a coarse cadence and taken one
+/// batch per tick, the AP-heartbeat silence check on that cadence, and one
+/// window of the all-idle softlockup check every tick. The first
 /// detector to trip claims the global dump latch (`watchdog_claim_dump`).
 #[cfg(not(test))]
 fn watchdog_tick_and_check()
@@ -1308,15 +1376,21 @@ fn watchdog_tick_and_check()
         return;
     }
 
-    // Coarse-cadence detectors first; each claims the shared latch itself.
-    if now.is_multiple_of(ticks_for_ms(DETECTOR_SCAN_INTERVAL_MS))
+    // Coarse-cadence detectors first; each claims the shared latch itself. An
+    // owed-wake pass begins on the cadence and goes on one batch per tick.
+    let cadence = now.is_multiple_of(ticks_for_ms(DETECTOR_SCAN_INTERVAL_MS));
+    if cadence
     {
-        owed_wake_scan();
+        owed_wake_begin();
+    }
+    owed_wake_scan();
+    if cadence
+    {
         ap_silence_check(cpu_count);
-        if WATCHDOG_FIRED.load(core::sync::atomic::Ordering::Relaxed)
-        {
-            return;
-        }
+    }
+    if WATCHDOG_FIRED.load(core::sync::atomic::Ordering::Relaxed)
+    {
+        return;
     }
 
     // The all-idle detector: each tick reads one window of its sweep, and the
@@ -1356,19 +1430,29 @@ fn watchdog_tick_and_check()
         return;
     }
 
-    let Some(_turn) = watchdog_claim_report()
+    let Some(turn) = watchdog_claim_report()
     else
     {
         return;
     };
 
-    watchdog_dump("no non-idle dispatch on any CPU for >3s with work running or ready");
+    watchdog_dump(
+        "no non-idle dispatch on any CPU for >3s with work running or ready",
+        Some(turn),
+    );
 }
 
 /// Owed-wake detector: walk the thread registry for `Blocked` threads whose
 /// wake is provably owed but never arrived — the lost-wakeup wedge signature
-/// (#375). Three rules, each on TCB fields read under the thread's
-/// `sched_lock`, try-locked (no IPC-object dereference).
+/// (#375). Three rules ([`owed_wake_rule`]), each on TCB fields read under
+/// the thread's `sched_lock`, try-locked (no IPC-object dereference).
+///
+/// A pass begins on a cadence tick ([`owed_wake_begin`]) and walks one
+/// registry batch per BSP tick ([`thread_registry::try_walk_batch`]), keeping
+/// its suspects in [`OWED_WAKE_PASS`] between ticks, so the timer interrupt
+/// masks interrupts for one batch, whatever the number of live threads; a
+/// contended batch is retried at the next tick. The pass decides at the
+/// registry's end ([`owed_wake_decide`]).
 ///
 /// The rules, their exemptions, and their debouncing are specified in
 /// core/kernel/docs/scheduling-internals.md § Softlockup Watchdog (owed-wake
@@ -1377,6 +1461,12 @@ fn watchdog_tick_and_check()
 fn owed_wake_scan()
 {
     use core::sync::atomic::Ordering;
+    // SAFETY: CPU0-static idiom — single writer/reader (the owed-wake
+    // functions, on the BSP, behind an interrupt gate).
+    if !unsafe { OWED_WAKE_PASS_ACTIVE }
+    {
+        return;
+    }
     let now_tick = crate::arch::current::timer::current_tick();
     let tps = crate::arch::current::timer::ticks_per_second();
     if now_tick == 0 || tps == 0
@@ -1384,97 +1474,114 @@ fn owed_wake_scan()
         return;
     }
     let grace = WEDGE_GRACE_SECONDS.saturating_mul(tps);
+    let horizon = SLEEP_POP_HORIZON.load(Ordering::Relaxed);
 
-    let mut suspects = [(core::ptr::null_mut::<ThreadControlBlock>(), 0u32, 0u8); OWED_WAKE_MAX];
-    let mut count = 0usize;
+    // The pass's suspects so far, `OWED_WAKE_PASS_COUNT <= OWED_WAKE_MAX`.
+    // SAFETY: CPU0-static idiom as above; a copy, written back below.
+    let mut suspects = unsafe { core::ptr::addr_of!(OWED_WAKE_PASS).read() };
+    // SAFETY: CPU0-static idiom as above.
+    let mut count = unsafe { OWED_WAKE_PASS_COUNT };
     let collect = |t: *mut ThreadControlBlock| {
         let Some(slot) = suspects.get_mut(count)
         else
         {
-            return;
+            return thread_registry::Visit::Passed;
         };
         // SAFETY: t is a registry-walked TCB kept allocated by the registry
         // lock.
         let t_lock = unsafe { &(*t).sched_lock };
         // The `sched_lock`-owned fields are read under that lock, try-locked
         // so a wedged holder cannot stall the scan: a thread whose lock is
-        // held is not a suspect this scan (the two-scan persistence of rules 2
+        // held is not a suspect this pass (the two-pass persistence of rules 2
         // and 3 tolerates the skip).
         // SAFETY: the registry lock orders before every `sched_lock`;
         // try_lock_raw pairs with the unlock_raw in the closure.
-        let Some((state, ipc, tid, dl, wif, wp, started)) =
-            unsafe { t_lock.try_lock_raw() }.map(|saved| {
-                #[expect(
-                    clippy::multiple_unsafe_ops_per_block,
-                    reason = "fields of one allocated TCB, read under its held sched_lock"
-                )]
-                // SAFETY: t is allocated, as above. `thread_id` is immutable;
-                // the deadline and the wake flag are atomic; the rest are read
-                // under the held sched_lock.
-                let fields = unsafe {
-                    (
-                        (*t).state,
-                        (*t).ipc_state,
-                        (*t).thread_id,
-                        (*t).sleep_deadline.load(Ordering::Relaxed),
-                        (*t).wake_in_flight.load(Ordering::Relaxed),
-                        (*t).wake_pending,
-                        (*t).park_started_clock,
-                    )
-                };
-                // SAFETY: paired with the try_lock_raw above.
-                unsafe { t_lock.unlock_raw(saved) };
-                fields
-            })
+        let Some((state, tid, read, started)) = unsafe { t_lock.try_lock_raw() }.map(|saved| {
+            #[expect(
+                clippy::multiple_unsafe_ops_per_block,
+                reason = "fields of one allocated TCB, read under its held sched_lock"
+            )]
+            // SAFETY: t is allocated, as above. `thread_id` is immutable;
+            // the deadline and the wake flag are atomic; the rest are read
+            // under the held sched_lock.
+            let fields = unsafe {
+                (
+                    (*t).state,
+                    (*t).thread_id,
+                    OwedWakeRead {
+                        ipc: (*t).ipc_state,
+                        deadline: (*t).sleep_deadline.load(Ordering::Relaxed),
+                        wake_in_flight: (*t).wake_in_flight.load(Ordering::Relaxed),
+                        wake_pending: (*t).wake_pending,
+                        aged: false,
+                    },
+                    (*t).park_started_clock,
+                )
+            };
+            // SAFETY: paired with the try_lock_raw above.
+            unsafe { t_lock.unlock_raw(saved) };
+            fields
+        })
         else
         {
-            return;
+            return thread_registry::Visit::Passed;
         };
         if state != thread::ThreadState::Blocked
         {
-            return;
+            return thread_registry::Visit::Passed;
         }
-        // Reply/fault waits hold wake_in_flight = 1 for their whole
-        // (possibly indefinite) park as the dealloc gate; rule 2 does not
-        // apply to them.
-        let wif_gated_state = matches!(
-            ipc,
-            thread::IpcThreadState::BlockedOnReply | thread::IpcThreadState::BlockedOnFault
-        );
         let aged = now_tick > crate::arch::current::timer::tick_at(started).saturating_add(grace);
-        let rule = if dl != 0 && now_tick > dl.saturating_add(grace)
+        if let Some(rule) = owed_wake_rule(OwedWakeRead { aged, ..read }, horizon, grace)
         {
-            OWED_RULE_EXPIRED_DEADLINE
+            *slot = (t, tid, rule);
+            // `slot` was below OWED_WAKE_MAX, so the count stays within it.
+            count = count.saturating_add(1);
         }
-        else if wif == 1 && aged && !wif_gated_state
-        {
-            OWED_RULE_WAKE_IN_FLIGHT
-        }
-        else if wp && aged
-        {
-            OWED_RULE_WAKE_PENDING
-        }
-        else
-        {
-            return;
-        };
-        *slot = (t, tid, rule);
-        // `slot` was below OWED_WAKE_MAX, so the count stays within it.
-        count = count.saturating_add(1);
+        thread_registry::Visit::Passed
     };
     // SAFETY: the closure registers and unregisters no thread, and the only
     // lock it takes, each walked TCB's `sched_lock`, it only try-locks, as
-    // `try_for_each`'s contract allows.
-    if !unsafe { thread_registry::try_for_each(collect) }
+    // `try_walk_batch`'s contract allows.
+    let end = unsafe { thread_registry::try_walk_batch(&OWED_WAKE_WALK, collect) };
+    // SAFETY: CPU0-static idiom as above.
+    unsafe { core::ptr::addr_of_mut!(OWED_WAKE_PASS).write(suspects) };
+    // SAFETY: CPU0-static idiom as above.
+    unsafe { OWED_WAKE_PASS_COUNT = count };
+    if end != thread_registry::TryBatch::Done
     {
-        // Registry contended; keep the previous scan's suspects and retry on
-        // the next cadence.
+        // A batch left, or the registry contended: the next tick goes on.
         return;
     }
+    // SAFETY: CPU0-static idiom as above.
+    unsafe { OWED_WAKE_PASS_ACTIVE = false };
+    owed_wake_decide(suspects.get(..count).unwrap_or(&[]));
+}
 
-    // The previous scan's suspects, `OWED_WAKE_LAST_COUNT <= OWED_WAKE_MAX`.
-    // SAFETY: CPU0-static idiom — single writer/reader (this function, on
-    // the BSP, behind an interrupt gate).
+/// Begin an owed-wake pass, on a cadence tick, unless one is in progress.
+#[cfg(not(test))]
+fn owed_wake_begin()
+{
+    // SAFETY: CPU0-static idiom — single writer/reader (the owed-wake
+    // functions, on the BSP, behind an interrupt gate).
+    if unsafe { OWED_WAKE_PASS_ACTIVE }
+    {
+        return;
+    }
+    // SAFETY: CPU0-static idiom as above.
+    unsafe { OWED_WAKE_PASS_ACTIVE = true };
+    // SAFETY: CPU0-static idiom as above.
+    unsafe { OWED_WAKE_PASS_COUNT = 0 };
+}
+
+/// End an owed-wake pass that found `suspects`: report the first that meets
+/// the expired-deadline rule or that the previous pass found under the same
+/// rule (the two-pass persistence of the other rules), and keep `suspects`
+/// as the previous pass for the next.
+#[cfg(not(test))]
+fn owed_wake_decide(suspects: &[OwedSuspect])
+{
+    // The previous pass's suspects, `OWED_WAKE_LAST_COUNT <= OWED_WAKE_MAX`.
+    // SAFETY: CPU0-static idiom as above.
     let last_count = unsafe { OWED_WAKE_LAST_COUNT };
     // SAFETY: CPU0-static idiom as above.
     let seen = unsafe { &*core::ptr::addr_of!(OWED_WAKE_LAST) }
@@ -1482,21 +1589,20 @@ fn owed_wake_scan()
         .unwrap_or(&[]);
     let fire = suspects
         .iter()
-        .take(count)
         .find(|&&(t, _, rule)| rule == OWED_RULE_EXPIRED_DEADLINE || seen.contains(&(t, rule)))
         .map(|&(_, tid, rule)| (tid, rule));
 
     // SAFETY: CPU0-static idiom as above.
     let last = unsafe { &mut *core::ptr::addr_of_mut!(OWED_WAKE_LAST) };
-    for (entry, &(t, _, rule)) in last.iter_mut().zip(suspects.iter().take(count))
+    for (entry, &(t, _, rule)) in last.iter_mut().zip(suspects)
     {
         *entry = (t, rule);
     }
     // SAFETY: CPU0-static idiom as above.
-    unsafe { OWED_WAKE_LAST_COUNT = count };
+    unsafe { OWED_WAKE_LAST_COUNT = suspects.len().min(OWED_WAKE_MAX) };
 
     if let Some((tid, rule)) = fire
-        && let Some(_turn) = watchdog_claim_report()
+        && let Some(turn) = watchdog_claim_report()
     {
         let rule_name = match rule
         {
@@ -1505,7 +1611,7 @@ fn owed_wake_scan()
             _ => "wake_pending persisting while Blocked",
         };
         crate::kprintln_direct!("watchdog: owed wake lost on tid{}: {}", tid, rule_name);
-        watchdog_dump("Blocked thread whose owed wake never arrived");
+        watchdog_dump("Blocked thread whose owed wake never arrived", Some(turn));
     }
 }
 
@@ -1550,7 +1656,7 @@ fn ap_silence_check(cpu_count: usize)
             .load(core::sync::atomic::Ordering::Relaxed);
         if hb != 0
             && now_tick > hb.saturating_add(stall)
-            && let Some(_turn) = watchdog_claim_report()
+            && let Some(turn) = watchdog_claim_report()
         {
             // The silent CPU's own frame first, before this CPU prints.
             let frame = crate::arch::current::interrupts::dump_remote_frame(cpu);
@@ -1561,7 +1667,7 @@ fn ap_silence_check(cpu_count: usize)
                 now_tick,
                 frame
             );
-            watchdog_dump("AP timer heartbeat stalled");
+            watchdog_dump("AP timer heartbeat stalled", Some(turn));
             return;
         }
     }
@@ -1597,7 +1703,7 @@ fn bsp_stall_check(own_heartbeat: u64)
     {
         return;
     }
-    if let Some(_turn) = watchdog_claim_report()
+    if let Some(turn) = watchdog_claim_report()
     {
         // The BSP's own frame first, before this CPU prints.
         let frame = crate::arch::current::interrupts::dump_remote_frame(0);
@@ -1609,7 +1715,10 @@ fn bsp_stall_check(own_heartbeat: u64)
             own_heartbeat,
             frame
         );
-        watchdog_dump("BSP timer heartbeat stalled — sleep wakeups and BSP detectors dead");
+        watchdog_dump(
+            "BSP timer heartbeat stalled — sleep wakeups and BSP detectors dead",
+            Some(turn),
+        );
     }
 }
 
@@ -1618,6 +1727,15 @@ fn bsp_stall_check(own_heartbeat: u64)
 /// in interrupt context, and in an overflow handler's NMI context once
 /// [`DUMP_FROM_NMI`] is set, where every line goes through `kprintln_nmi!`
 /// ([`dump_println!`]) and the dump takes no lock that it waits for.
+///
+/// `turn` is the report's print turn (none for a hardlockup detector's dump,
+/// whose report holds its own). The registry walk is the dump's part that
+/// grows with a count callers choose, so from interrupt context it prints one
+/// batch now and the rest one batch per later tick of this CPU
+/// ([`watchdog_dump_registry`]), the report keeping `turn` until its last
+/// line, `=== END WATCHDOG ===`. From an overflow handler the walk runs to its
+/// end at once: that CPU is already hard-locked with interrupts masked, and
+/// when every CPU is, no later tick comes.
 ///
 /// Every lock the dump reads under is only try-locked, so a wedged holder
 /// cannot deadlock it (its output still takes the console lock, outside NMI
@@ -1631,7 +1749,7 @@ fn bsp_stall_check(own_heartbeat: u64)
 /// (core/kernel/docs/cross-boundary-disclosure.md § Kernel console
 /// diagnostics).
 #[cfg(not(test))]
-fn watchdog_dump(reason: &str)
+fn watchdog_dump(reason: &str, turn: Option<hardlockup::PrintTurn>)
 {
     let cpu_count = CPU_COUNT.load(core::sync::atomic::Ordering::Relaxed) as usize;
     let now = WATCHDOG_TICK_COUNTER.load(core::sync::atomic::Ordering::Relaxed);
@@ -1667,8 +1785,7 @@ fn watchdog_dump(reason: &str)
         site_line
     );
     watchdog_dump_sleep_list();
-    watchdog_dump_registry();
-    dump_println!("=== END WATCHDOG ===");
+    watchdog_dump_registry(turn);
 }
 
 /// One CPU's `current`, as the watchdog reads it under the locks that own it.
@@ -1961,8 +2078,58 @@ fn watchdog_dump_sleep_list()
     }
 }
 
+/// The dump's registry walk ([`watchdog_dump_registry`]).
+#[cfg(not(test))]
+static DUMP_WALK: thread_registry::TryWalk = thread_registry::TryWalk::new();
+
+/// The CPU, plus one, whose timer ticks carry the dump's registry walk on
+/// ([`watchdog_dump_resume`]); 0 while none does. Set once, by the CPU that
+/// began the dump, and cleared by that CPU at the dump's end. Every CPU's
+/// `timer_tick` reads it: Relaxed, since only the CPU it names acts on it.
+#[cfg(not(test))]
+static DUMP_RESUME_CPU: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Whether the dump that goes on at later ticks kept the print turn it was
+/// given (`hardlockup::PrintTurn::keep`), which its end releases. Written and
+/// read by the CPU [`DUMP_RESUME_CPU`] names: Relaxed.
+#[cfg(not(test))]
+static DUMP_TURN_KEPT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Consecutive ticks on which the dump's registry walk found the registry
+/// contended ([`watchdog_dump_resume`]). Accessed as [`DUMP_TURN_KEPT`] is.
+#[cfg(not(test))]
+static DUMP_CONTENDED_TICKS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Consecutive contended ticks after which the dump's registry walk is cut
+/// short and the dump ends: a CPU that died holding the registry lock would
+/// otherwise keep the dump, and its print turn, forever. A diagnostic bound;
+/// it bounds no capacity.
+#[cfg(not(test))]
+const WATCHDOG_DUMP_CONTENDED_TICKS: u32 = 64;
+
+/// One batch of the dump's registry walk: each thread printed costs a
+/// [`thread_registry::Visit::Acted`], so a batch prints at most
+/// `REGISTRY_BATCH_COST / VISIT_ACTED_COST` threads, which bounds the serial
+/// output one masked stretch writes.
+#[cfg(not(test))]
+fn watchdog_dump_batch() -> thread_registry::TryBatch
+{
+    let dump = |t: *mut ThreadControlBlock| {
+        // SAFETY: the walk holds the registry lock, which keeps each walked
+        // TCB allocated.
+        unsafe { watchdog_dump_thread(t) }
+    };
+    // SAFETY: the closure registers and unregisters no thread, the locks it
+    // takes (each TCB's `sched_lock` and its bound source's lock) are only
+    // try-locked and released before it prints, and the one lock it waits for
+    // is the console's leaf `CONSOLE_LOCK` in `kprintln_direct!` (none in NMI
+    // context, `dump_println!`), as `try_walk_batch`'s contract allows.
+    unsafe { thread_registry::try_walk_batch(&DUMP_WALK, dump) }
+}
+
 /// Enumerate the non-running registered threads through the live-thread
-/// registry (try-locked), each read under its own `sched_lock` (try-locked).
+/// registry (try-locked), each read under its own `sched_lock` (try-locked),
+/// then end the dump.
 ///
 /// The per-CPU `current` dump shows only each CPU's running/idle thread. The
 /// #351 victim is invisible there: it is either a `Blocked` waiter parked on
@@ -1974,24 +2141,84 @@ fn watchdog_dump_sleep_list()
 /// threads the scheduling fields say why a runnable thread is neither
 /// dispatched locally nor stolen (`context_saved`/`queued_on`/affinity /
 /// save-window pin).
+///
+/// From an overflow handler ([`DUMP_FROM_NMI`]) the walk runs to its end
+/// here, and a contended registry cuts it short. From interrupt context it
+/// prints one batch; when the registry has more, or was contended, this CPU
+/// keeps `turn` and its later ticks go on ([`watchdog_dump_resume`]).
 #[cfg(not(test))]
-fn watchdog_dump_registry()
+fn watchdog_dump_registry(turn: Option<hardlockup::PrintTurn>)
 {
+    use core::sync::atomic::Ordering;
     dump_println!("  NON-RUNNING REGISTERED THREADS:");
-    let dump = |t: *mut ThreadControlBlock| {
-        // SAFETY: the walk holds the registry lock, which keeps each walked
-        // TCB allocated.
-        unsafe { watchdog_dump_thread(t) };
-    };
-    // SAFETY: the closure registers and unregisters no thread, the locks it
-    // takes (each TCB's `sched_lock` and its bound source's lock) are only
-    // try-locked and released before it prints, and the one lock it waits for
-    // is the console's leaf `CONSOLE_LOCK` in `kprintln_direct!` (none in NMI
-    // context, `dump_println!`), as `try_for_each`'s contract allows.
-    let walked = unsafe { thread_registry::try_for_each(dump) };
-    if !walked
+    if DUMP_FROM_NMI.load(Ordering::Relaxed)
     {
-        dump_println!("    (registry walk contended; skipped or cut short)");
+        loop
+        {
+            match watchdog_dump_batch()
+            {
+                thread_registry::TryBatch::More =>
+                {}
+                thread_registry::TryBatch::Contended =>
+                {
+                    dump_println!("    (registry walk contended; skipped or cut short)");
+                    break;
+                }
+                thread_registry::TryBatch::Done => break,
+            }
+        }
+        dump_println!("=== END WATCHDOG ===");
+        return;
+    }
+    match watchdog_dump_batch()
+    {
+        thread_registry::TryBatch::Done => dump_println!("=== END WATCHDOG ==="),
+        thread_registry::TryBatch::More | thread_registry::TryBatch::Contended =>
+        {
+            let kept = turn.is_some_and(hardlockup::PrintTurn::keep);
+            DUMP_TURN_KEPT.store(kept, Ordering::Relaxed);
+            let cpu = crate::arch::current::cpu::current_cpu() as usize;
+            DUMP_RESUME_CPU.store(cpu.saturating_add(1), Ordering::Relaxed);
+        }
+    }
+}
+
+/// Carry the dump's registry walk on by one batch, from the timer tick of the
+/// CPU that began the dump ([`DUMP_RESUME_CPU`]), and end the dump at the
+/// registry's end, or after [`WATCHDOG_DUMP_CONTENDED_TICKS`] contended ticks
+/// in a row: print `=== END WATCHDOG ===` and release the print turn the dump
+/// kept.
+#[cfg(not(test))]
+fn watchdog_dump_resume()
+{
+    use core::sync::atomic::Ordering;
+    match watchdog_dump_batch()
+    {
+        thread_registry::TryBatch::More =>
+        {
+            DUMP_CONTENDED_TICKS.store(0, Ordering::Relaxed);
+            return;
+        }
+        thread_registry::TryBatch::Contended =>
+        {
+            let ticks = DUMP_CONTENDED_TICKS
+                .load(Ordering::Relaxed)
+                .saturating_add(1);
+            DUMP_CONTENDED_TICKS.store(ticks, Ordering::Relaxed);
+            if ticks < WATCHDOG_DUMP_CONTENDED_TICKS
+            {
+                return;
+            }
+            dump_println!("    (registry walk contended; cut short)");
+        }
+        thread_registry::TryBatch::Done =>
+        {}
+    }
+    dump_println!("=== END WATCHDOG ===");
+    DUMP_RESUME_CPU.store(0, Ordering::Relaxed);
+    if DUMP_TURN_KEPT.load(Ordering::Relaxed)
+    {
+        hardlockup::release_kept_turn();
     }
 }
 
@@ -2018,11 +2245,12 @@ struct ThreadSnapshot
 /// Print one registry-walked thread, unless it is `Running` (a CPU's
 /// `current`, dumped above) or `Exited`. Everything printed is copied under
 /// the thread's `sched_lock`, which is released before the first line.
+/// Returns what the visit cost the walk: `Acted` when it printed.
 ///
 /// # Safety
 /// `t` is a TCB the caller keeps allocated (the registry lock).
 #[cfg(not(test))]
-unsafe fn watchdog_dump_thread(t: *mut ThreadControlBlock)
+unsafe fn watchdog_dump_thread(t: *mut ThreadControlBlock) -> thread_registry::Visit
 {
     use core::sync::atomic::Ordering;
     // SAFETY: caller contract; `thread_id` is immutable.
@@ -2036,7 +2264,7 @@ unsafe fn watchdog_dump_thread(t: *mut ThreadControlBlock)
     else
     {
         dump_println!("    tid{} (sched_lock held)", tid);
-        return;
+        return thread_registry::Visit::Acted;
     };
     #[expect(
         clippy::multiple_unsafe_ops_per_block,
@@ -2074,12 +2302,17 @@ unsafe fn watchdog_dump_thread(t: *mut ThreadControlBlock)
     };
     // SAFETY: paired with the try_lock_raw above.
     unsafe { t_lock.unlock_raw(saved) };
-    watchdog_print_thread(tid, &snap, &decoded);
+    watchdog_print_thread(tid, &snap, &decoded)
 }
 
-/// Print a walked thread's dump lines from its snapshot.
+/// Print a walked thread's dump lines from its snapshot; returns `Acted`
+/// when it printed, `Passed` for a thread it skips.
 #[cfg(not(test))]
-fn watchdog_print_thread(tid: u32, snap: &ThreadSnapshot, decoded: &BlockedOnSnapshot)
+fn watchdog_print_thread(
+    tid: u32,
+    snap: &ThreadSnapshot,
+    decoded: &BlockedOnSnapshot,
+) -> thread_registry::Visit
 {
     match snap.state
     {
@@ -2099,6 +2332,7 @@ fn watchdog_print_thread(tid: u32, snap: &ThreadSnapshot, decoded: &BlockedOnSna
                 snap.started
             );
             watchdog_print_blocked_on(decoded);
+            thread_registry::Visit::Acted
         }
         thread::ThreadState::Ready
         | thread::ThreadState::Stopped
@@ -2117,10 +2351,13 @@ fn watchdog_print_thread(tid: u32, snap: &ThreadSnapshot, decoded: &BlockedOnSna
                 snap.wake_in_flight,
                 snap.wake_pending
             );
+            thread_registry::Visit::Acted
         }
         // Running threads are each a CPU's `current`, already dumped above.
         thread::ThreadState::Running | thread::ThreadState::Exited =>
-        {}
+        {
+            thread_registry::Visit::Passed
+        }
     }
 }
 
@@ -2420,6 +2657,25 @@ unsafe fn tcb_of_sleep_node(node: *mut deadline_heap::DeadlineNode) -> *mut Thre
     }
 }
 
+/// Most sleep-list entries one BSP tick pops and claims
+/// ([`sleep_check_wakeups`]): the tick masks interrupts for one such batch of
+/// pops and claims (each a source lock or a cancel, and a wake), whatever the
+/// number of timed parks its callers set to expire by that tick. Entries past
+/// the batch stay listed, due, and leave at the next ticks, so a due wake waits
+/// one tick per batch ahead of it in deadline order.
+#[cfg(not(test))]
+const SLEEP_WAKE_BATCH: usize = 64;
+
+/// The sleep list's pop horizon: after a BSP tick's pop, every listed entry
+/// keyed below it has been popped (`DeadlineHeap::pop_expired`). It is the
+/// tick when the pop took every due entry, else the smallest key the batch
+/// left. The owed-wake detector's expired-deadline rule measures a deadline
+/// against it, not against the current tick, so a due entry still listed
+/// behind full batches is not taken for a lost wake. Written and read only on
+/// the BSP's timer path: Relaxed.
+#[cfg(not(test))]
+static SLEEP_POP_HORIZON: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 /// Timer-dispatch sequence: odd while [`sleep_check_wakeups`] dispatches a
 /// popped batch, even otherwise. Advanced to odd under `SLEEP_LIST_LOCK` by a
 /// pop that took at least one entry, and back to even (Release) after that
@@ -2585,9 +2841,11 @@ pub fn sleep_wakeups_quiesce()
 
 /// Check sleeping threads and wake any whose deadline has passed.
 ///
-/// Called from `timer_tick()` on the BSP. Pops the expired minimum entries
-/// under the sleep list lock (clearing each `sleep_deadline` there), then
-/// claims them after releasing it.
+/// Called from `timer_tick()` on the BSP. Pops the expired minimum entries,
+/// at most [`SLEEP_WAKE_BATCH`] of them, under the sleep list lock (clearing
+/// each `sleep_deadline` there), then claims them after releasing it; the
+/// rest stay listed for the next tick, and the pop records how far it reached
+/// in [`SLEEP_POP_HORIZON`].
 ///
 /// A popped entry is a plain sleeper (`ipc_state == None`), claimed at the
 /// pop; a timed notification / event-queue waiter, which the timer
@@ -2622,18 +2880,9 @@ pub fn sleep_check_wakeups()
     // SAFETY: SLEEP_LIST is reached only under SLEEP_LIST_LOCK, held here, so
     // this is its only reference.
     let heap = unsafe { &mut *core::ptr::addr_of_mut!(SLEEP_LIST) };
-    loop
-    {
-        let node = heap.min();
-        // SAFETY: a listed node is the sleep_node of a TCB alive under the
-        // held lock.
-        if node.is_null() || unsafe { (*node).key() } > now
-        {
-            break;
-        }
-        // SAFETY: SLEEP_LIST_LOCK is held.
-        unsafe { heap.pop_min() };
-        // SAFETY: node is the sleep_node field of a TCB alive under the lock.
+    let take = |node: *mut deadline_heap::DeadlineNode| {
+        // SAFETY: node is the sleep_node field of a TCB alive under the lock,
+        // which the pop below holds while it calls this.
         let tcb = unsafe { tcb_of_sleep_node(node) };
         #[expect(
             clippy::multiple_unsafe_ops_per_block,
@@ -2720,7 +2969,13 @@ pub fn sleep_check_wakeups()
             }
         }
         last = tcb;
-    }
+    };
+    // At most SLEEP_WAKE_BATCH entries leave the list per tick, so this hold
+    // and the claims below are bounded whatever the number of sleepers due;
+    // the rest stay listed, due, for the next tick.
+    // SAFETY: SLEEP_LIST_LOCK is held, and `take` changes no heap link.
+    let horizon = unsafe { heap.pop_expired(now, SLEEP_WAKE_BATCH, take) };
+    SLEEP_POP_HORIZON.store(horizon, core::sync::atomic::Ordering::Relaxed);
 
     // A batch is in flight: the claims below lock sources through pop-time
     // pointers that hold no reference (see sleep_wakeups_quiesce).
@@ -10744,6 +10999,12 @@ pub unsafe fn timer_tick()
     this_cpu_diag()
         .tick_heartbeat
         .store(heartbeat, core::sync::atomic::Ordering::Relaxed);
+    // A watchdog dump this CPU began at an earlier tick goes on, one registry
+    // batch per tick.
+    if DUMP_RESUME_CPU.load(core::sync::atomic::Ordering::Relaxed) == cpu.saturating_add(1)
+    {
+        watchdog_dump_resume();
+    }
     if cpu != 0
     {
         bsp_stall_check(heartbeat);
@@ -14763,5 +15024,106 @@ mod leave_tests
         assert!(!affinity_moves(CPUS as u32, 1, CPUS));
         assert!(affinity_moves(0, 1, CPUS));
         assert!(!affinity_moves(1, 1, CPUS));
+    }
+}
+
+#[cfg(test)]
+mod owed_wake_tests
+{
+    use super::thread::IpcThreadState;
+    use super::{
+        OWED_RULE_EXPIRED_DEADLINE, OWED_RULE_WAKE_IN_FLIGHT, OWED_RULE_WAKE_PENDING, OwedWakeRead,
+        owed_wake_rule,
+    };
+
+    const GRACE: u64 = 800;
+
+    fn sleeper(deadline: u64) -> OwedWakeRead
+    {
+        OwedWakeRead {
+            ipc: IpcThreadState::None,
+            deadline,
+            wake_in_flight: 0,
+            wake_pending: false,
+            aged: true,
+        }
+    }
+
+    // The defect caught: the sleep list's pop takes at most a batch per tick,
+    // so a due sleeper can stay listed past its deadline plus the grace while
+    // full batches drain ahead of it; measured against the current tick its
+    // unexpired entry reads as a lost wake and the watchdog fires. Measured
+    // against the pop horizon it is owed only once the pop has passed it.
+    #[test]
+    fn an_expired_deadline_is_owed_only_once_the_pop_horizon_has_passed_it()
+    {
+        // Listed behind full batches: the horizon has not reached it.
+        assert_eq!(owed_wake_rule(sleeper(1000), 1000, GRACE), None);
+        assert_eq!(owed_wake_rule(sleeper(1000), 1000 + GRACE, GRACE), None);
+        // The pop has passed it by more than the grace: lost.
+        assert_eq!(
+            owed_wake_rule(sleeper(1000), 1001 + GRACE, GRACE),
+            Some(OWED_RULE_EXPIRED_DEADLINE)
+        );
+        // No deadline: not a sleeper.
+        assert_eq!(owed_wake_rule(sleeper(0), u64::MAX, GRACE), None);
+    }
+
+    // The defect caught: a reply or fault wait holds wake_in_flight for its
+    // whole park as the dealloc gate, so a rule that took it for a claimed,
+    // unlinked wake would fire on every long server call; and a young park
+    // must not be a suspect under either wake rule.
+    #[test]
+    fn the_wake_rules_need_an_aged_park_and_skip_the_gated_waits()
+    {
+        let claimed = |ipc, aged| OwedWakeRead {
+            ipc,
+            deadline: 0,
+            wake_in_flight: 1,
+            wake_pending: false,
+            aged,
+        };
+        assert_eq!(
+            owed_wake_rule(
+                claimed(IpcThreadState::BlockedOnNotification, true),
+                0,
+                GRACE
+            ),
+            Some(OWED_RULE_WAKE_IN_FLIGHT)
+        );
+        assert_eq!(
+            owed_wake_rule(
+                claimed(IpcThreadState::BlockedOnNotification, false),
+                0,
+                GRACE
+            ),
+            None
+        );
+        for gated in [
+            IpcThreadState::BlockedOnReply,
+            IpcThreadState::BlockedOnFault,
+        ]
+        {
+            assert_eq!(owed_wake_rule(claimed(gated, true), 0, GRACE), None);
+        }
+        let pending = OwedWakeRead {
+            wake_pending: true,
+            ..sleeper(0)
+        };
+        assert_eq!(
+            owed_wake_rule(pending, 0, GRACE),
+            Some(OWED_RULE_WAKE_PENDING)
+        );
+        assert_eq!(
+            owed_wake_rule(
+                OwedWakeRead {
+                    aged: false,
+                    ..pending
+                },
+                0,
+                GRACE
+            ),
+            None
+        );
     }
 }

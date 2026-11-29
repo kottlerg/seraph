@@ -201,14 +201,53 @@ capability onward before it died cannot have its frames freed early.
 
 A frame a client lends a driver, for one transfer or for a registered region (the memory
 capability a virtio-blk caller supplies or registers), is on the client's memmgr record, which no
-hold covers. memmgr pools it only once no other process holds a capability to it
-([services/memmgr/docs/memory-pool.md](../services/memmgr/docs/memory-pool.md#reclamation)
-§ Reclamation), so it stays out of the pool, even after the client releases it or dies, while
-devmgr's reference to it lives. That reference lives until the device can no longer write the
-frame, unless the client revokes the capability it lent, which takes devmgr's copy with it
-(the cases below).
+hold covers. devmgr holds it instead, by a mapping its lender cannot withdraw. When it starts its
+DMA thread, devmgr creates the **hold space**, an address space of its own in which no thread
+runs, and before a mapping's frames are given to the device (before the IOMMU `MAP`, or before the
+reply for an unconfined device) it maps the whole region of the capability it keeps there,
+read-only. A revoke withdraws capabilities but no mapping made through them
+([core/kernel/docs/syscalls.md](../core/kernel/docs/syscalls.md#sys_cap_revoke-15)
+§ `SYS_CAP_REVOKE`), so while the hold stands:
+
+- memmgr finds the frames mapped and keeps them on its deferred list, out of its pool and still
+  charged to the lender's budget, whatever the lender revokes or releases and if it dies
+  ([services/memmgr/docs/memory-pool.md](../services/memmgr/docs/memory-pool.md#reclamation)
+  § Reclamation, condition 4);
+- the kernel refuses every retype over the frames, so no kernel object is carved from memory a
+  device can write
+  ([core/kernel/docs/syscalls.md](../core/kernel/docs/syscalls.md#capability-syscalls)
+  § Capability Syscalls).
+
+A capability revoked before the hold is mapped, and one whose region already holds a kernel
+object, cannot be mapped there, and `DMA_MAP` refuses it (`INVALID_REQUEST`). devmgr unmaps the
+hold, and then deletes its capability, only once the device can no longer reach the frames: after
+the IOMMU `UNMAP` for a confined device, once the table no longer holds the mapping for an
+unconfined one, and at a withdrawal on the terms below. A hold whose device may still reach the
+range at a point devmgr does not see stays for the rest of the boot: one whose IOMMU `MAP` or
+`UNMAP` a withdrawal overtook, one whose `MAP` the IOMMU driver refused with `HARDWARE_TIMEOUT`
+(the unit did not complete a flush or an invalidation, so entries the map wrote, or ones it undid,
+may stand; the driver then fails the unit for the life of its instance, and devmgr refuses the
+device's later `DMA_MAP`s with `IOMMU_FAILED` until a restart of the IOMMU driver replays its
+records, so a device keeps at most one such hold per instance), and one whose `MAP` an instance
+of the IOMMU driver took and died before devmgr recorded its outcome, with no instance serving
+again to take it once more (§ IOMMU Driver Restart). Once devmgr unmaps a hold, frames their
+lender has already released leave the deferred list at memmgr's next recheck, which a
+`PROCESS_DIED`, a `RELEASE_MEMORY_CAPS` or an `UNREGISTER_REGION` makes, and any selection memmgr
+cannot otherwise satisfy makes first; no allocation is refused for them, but nothing bounds how
+long they wait on a system that makes no such request.
+
+No thread may ever run in the hold space: it would read every frame lent to a device, and an
+unmap there would have to stop the CPUs it ran on. devmgr keeps the space's only capability, with
+its `Map` right alone, inside its DMA service (`HoldSpace` in
+[services/devmgr/src/dma.rs](../services/devmgr/src/dma.rs)), which passes it to no call but the
+map and the unmap of a hold, and creating a thread in an address space takes a capability to it.
+A mapping spans at most `MAX_MAPPING_BYTES` (64 MiB) and a device holds at most
+`MAX_MAPPINGS_PER_DEVICE` ([limits.md](limits.md)), so one device's holds take at most 3 GiB of the
+hold space and about 6 MiB of devmgr's memory in page tables, however often its driver, or a client
+lending it, maps the same frames.
+
 A driver programs its device only with the device address of a DMA mapping of the frame
-(§ DMA Authorisation), and devmgr keeps a capability to the frame for each standing mapping:
+(§ DMA Authorisation), and devmgr holds the frame for each standing mapping:
 
 - **While the driver lives.** The driver maps the frame for the transfer and unmaps it only once
   the transfer completed or the device acknowledged its reset, and it holds the lent capability
@@ -221,18 +260,15 @@ A driver programs its device only with the device address of a DMA mapping of th
   ([virtio-blk README](../services/drivers/virtio/blk/README.md#grants-and-regions)
   § Grants and regions); or by the driver at the next transfer after the client revoked
   the capability it registered, which takes the driver's and devmgr's copies with it, since
-  both derive from the client's. From that revoke and the client's release of the frames until
-  the region's next transfer or its unregistration, the frames stay mapped for the device and
-  are held by no reference, so memmgr may hand them out; the region check keeps the driver
-  from programming the device at them, and does not unmap them sooner. The frames of a transfer
-  in flight whose lent capability is revoked are held by no copy devmgr keeps for that one
-  request. devmgr holding the frames of a standing mapping by a reference no lender can revoke
-  is the remaining step ([#1731](https://github.com/kottlerg/seraph/issues/1731)).
+  both derive from the client's. From that revoke until the unregistration, and for a transfer in
+  flight whose lent capability is revoked until its `DMA_UNMAP`, the frames stay mapped for the
+  device and held in the hold space, out of memmgr's pool.
 - **When the driver is gone.** A driver that dies mid-transfer, or exits after an unacknowledged
-  reset, leaves the mapping standing, and its own capability goes with its `CSpace`. When devmgr
-  withdraws the device it deletes its mapping capabilities only once the IOMMU blocks the device,
-  or once the Bus Master Enable read-back, the BAR revocation and the reset all confirm; otherwise
-  it keeps them for the rest of the boot, beside the driver's quarantined record.
+  reset, leaves the mapping standing and its frames held, and its own capability goes with its
+  `CSpace`. When devmgr withdraws the device it unmaps the holds and deletes its mapping
+  capabilities only once the IOMMU blocks the device, or once the Bus Master Enable read-back, the
+  BAR revocation and the reset all confirm; otherwise it keeps both for the rest of the boot,
+  beside the driver's quarantined record.
 
 Where an IOMMU confines the device, devmgr's first act on taking it from its driver is to withdraw
 the device's DMA authorisation (§ DMA Authorisation), which blocks the device in the IOMMU (the
@@ -266,9 +302,11 @@ capability, and no other driver one: a SEND on devmgr's DMA endpoint badged with
 badge, delivered with the driver's other per-device caps at spawn. On it the driver sends
 `DMA_MAP` (`ipc::devmgr_dma_labels`) with a Memory cap over the frames the device must reach and
 the access it needs (the device reads, or reads and writes); the cap must carry `MAP` rights,
-and `MAP|WRITE` for a device that writes. devmgr keeps the cap while the mapping stands and
-replies the device address of its first byte, which is what the driver writes into descriptors
-and rings. `DMA_UNMAP` withdraws a mapping by that address, and devmgr deletes the cap it kept.
+and `MAP|WRITE` for a device that writes. devmgr keeps the cap while the mapping stands, holds
+its frames by a read-only mapping of the cap's whole region in its hold space (§ DMA-Safe
+Teardown), and replies the device address of its first byte, which is what the driver writes into
+descriptors and rings. `DMA_UNMAP` withdraws a mapping by that address, and devmgr unmaps the
+hold and deletes the cap it kept.
 A driver maps its own rings and buffers once at setup. A block driver maps a client-lent buffer
 for the duration of the one request that uses it, or, for a staging buffer the client registers
 with it, once, at the registration: the registered region's transfers name it by a region cap and
@@ -298,10 +336,10 @@ drivers' level (`ipc::sched_policy::BOOT_DRIVER_PRIORITY`, above devmgr's own) b
 driver blocks on it. The two threads share the table of devices and mappings under one lock, held
 only around table operations and never across IPC: a mapping whose IOMMU `MAP` or `UNMAP` is in
 flight is pending in the table, so a withdrawal meanwhile neither races its commit nor deletes the
-cap the call carries. A device holds at most `MAX_MAPPINGS_PER_DEVICE` mappings
-([limits.md](limits.md)). When devmgr withdraws a driver it revokes every copy of the device's DMA
-capability, drops the device's mappings, and blocks a confined device in the IOMMU, so a request
-still queued is refused and the device reaches nothing.
+cap the call carries. A device holds at most `MAX_MAPPINGS_PER_DEVICE` mappings, each of at most
+`MAX_MAPPING_BYTES` ([limits.md](limits.md)). When devmgr withdraws a driver it revokes every copy
+of the device's DMA capability, drops the device's mappings, and blocks a confined device in the
+IOMMU, so a request still queued is refused and the device reaches nothing.
 
 ---
 

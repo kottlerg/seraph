@@ -74,8 +74,8 @@ const WAIT: Duration = Duration::from_secs(60);
 /// The pause between looks.
 const POLL: Duration = Duration::from_millis(10);
 
-/// The number of the sink's file `name`, `<n>.log`, its suffix in any case:
-/// FAT lists `1.log`, which fits its short form, as `1.LOG`.
+/// The number of the sink's file `name`, `<n>.log`, its suffix in any case, as
+/// logdisk reads it (services/logdisk/README.md § Files).
 fn number(name: &str) -> Option<u64>
 {
     let split = name.len().checked_sub(4)?;

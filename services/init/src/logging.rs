@@ -52,6 +52,7 @@ use init_sender_table::{SenderSlot, SenderTable};
 
 use ipc::log_labels::{HANDOVER_PULL, HANDOVER_RELEASE};
 use ipc::log_record::{RECORD_MAX_BYTES, Record};
+use ipc::serve::{Reply, next_request};
 use ipc::stream_labels::{
     LEVEL_INFO, LEVEL_WARN, RECORD_ACCEPTED, RECORD_REJECTED, STREAM_BYTES, STREAM_RECORD, level_of,
 };
@@ -461,7 +462,12 @@ fn recv_diag(stage: ipc::recv_guard::RecvFailureStage, _err: i64)
 /// per-message kernel-delivered badge). Also services real-logd's
 /// `HANDOVER_PULL` data drain and its terminal `HANDOVER_RELEASE`; an
 /// acknowledged release sets `HANDOVER_COMPLETE`, and the next loop
-/// iteration self-terminates the thread.
+/// iteration self-terminates the thread. Every reply ends its turn and goes
+/// through one slot: with the kernel log's wait set the slot sends alone, at
+/// the loop's top before the wait (`Reply::in_wait_set`); without it the
+/// loop is the endpoint's one receiver, and the reply rides the receive
+/// (`Reply::new`). The acknowledged release is sent alone before the exit
+/// (`Reply::send_last`).
 #[expect(
     clippy::large_stack_frames,
     reason = "the received `recv`, the `reply` and the per-arm `IpcMessage::new` replies \
@@ -478,6 +484,14 @@ fn log_receive_loop(log_ep: u64, ipc_buf_raw: *mut u64) -> !
     let mut kernel = KernelReader::start(log_ep);
     kernel.drain(history);
 
+    let mut reply = if kernel.ws == 0
+    {
+        Reply::new()
+    }
+    else
+    {
+        Reply::in_wait_set()
+    };
     let mut guard = ipc::recv_guard::RecvGuard::new(recv_diag);
     loop
     {
@@ -491,10 +505,12 @@ fn log_receive_loop(log_ep: u64, ipc_buf_raw: *mut u64) -> !
         let received = if kernel.ws == 0
         {
             // SAFETY: ipc_buf_raw is the log thread's registered IPC buffer page.
-            unsafe { ipc::ipc_recv(log_ep, ipc_buf_raw) }
+            unsafe { next_request(log_ep, &mut reply, ipc_buf_raw) }
         }
         else
         {
+            // SAFETY: ipc_buf_raw is the log thread's registered IPC buffer page.
+            unsafe { reply.flush(log_ep, ipc_buf_raw) };
             match syscall::wait_set_wait(kernel.ws)
             {
                 Ok(WS_KERNEL_LOG) =>
@@ -532,14 +548,12 @@ fn log_receive_loop(log_ep: u64, ipc_buf_raw: *mut u64) -> !
         if label_id == STREAM_BYTES
         {
             consume_bytes(senders, history, &recv, recv.badge, byte_len);
-            // SAFETY: ipc_buf_raw is the log thread's registered IPC buffer page.
-            let _ = unsafe { ipc::ipc_reply(&ipc::IpcMessage::new(0), ipc_buf_raw) };
+            reply.set_status(0);
         }
         else if label_id == STREAM_RECORD
         {
             let status = consume_record(senders, history, &recv, recv.badge, byte_len);
-            // SAFETY: ipc_buf_raw is the log thread's registered IPC buffer page.
-            let _ = unsafe { ipc::ipc_reply(&ipc::IpcMessage::new(status), ipc_buf_raw) };
+            reply.set_status(status);
         }
         else if label_id == ipc::stream_labels::STREAM_REGISTER_NAME
         {
@@ -547,8 +561,7 @@ fn log_receive_loop(log_ep: u64, ipc_buf_raw: *mut u64) -> !
             {
                 drain.name_resend.note_name_change(slot_idx);
             }
-            // SAFETY: ipc_buf_raw is the log thread's registered IPC buffer page.
-            let _ = unsafe { ipc::ipc_reply(&ipc::IpcMessage::new(0), ipc_buf_raw) };
+            reply.set_status(0);
         }
         else if label_id == HANDOVER_PULL && handover::drives_handover(recv.badge)
         {
@@ -556,9 +569,7 @@ fn log_receive_loop(log_ep: u64, ipc_buf_raw: *mut u64) -> !
             // so far are written and in the history this drain sends, and
             // real-logd reads the rest after the release.
             kernel.stop(history);
-            let reply = drain.next_chunk(senders, history);
-            // SAFETY: ipc_buf_raw is the log thread's registered IPC buffer page.
-            let _ = unsafe { ipc::ipc_reply(&reply, ipc_buf_raw) };
+            reply.set(drain.next_chunk(senders, history));
         }
         else if label_id == HANDOVER_RELEASE && handover::drives_handover(recv.badge)
         {
@@ -579,10 +590,16 @@ fn log_receive_loop(log_ep: u64, ipc_buf_raw: *mut u64) -> !
                 kernel.stop(history);
                 flush_synthetic_logd_line(b"handover complete; init-logd thread exiting");
             }
-            // SAFETY: ipc_buf_raw is the log thread's registered IPC buffer page.
-            let _ = unsafe { ipc::ipc_reply(&ipc::IpcMessage::new(status), ipc_buf_raw) };
+            reply.set_status(status);
             if status == handover::RELEASE_ACK
             {
+                // The thread exits at the loop's top and receives no more, so
+                // the acknowledgement goes alone. No flush of this slot binds
+                // a call (one sends alone, and the other loop makes none), so
+                // none is held to refuse; one would get the empty reply every
+                // label this loop does not serve gets.
+                // SAFETY: ipc_buf_raw is the log thread's registered IPC buffer page.
+                unsafe { reply.send_last(|_| 0, ipc_buf_raw) };
                 HANDOVER_COMPLETE.store(true, core::sync::atomic::Ordering::Release);
             }
         }
@@ -591,8 +608,7 @@ fn log_receive_loop(log_ep: u64, ipc_buf_raw: *mut u64) -> !
             // Unknown label, or a handover label from a log sender rather
             // than real-logd's unbadged SEND: reply empty so the sender
             // unblocks, the drain and the release untouched.
-            // SAFETY: ipc_buf_raw is the log thread's registered IPC buffer page.
-            let _ = unsafe { ipc::ipc_reply(&ipc::IpcMessage::new(0), ipc_buf_raw) };
+            reply.set_status(0);
         }
     }
 }

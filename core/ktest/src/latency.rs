@@ -60,21 +60,21 @@ const CALL_DEADLINE_US: u64 = 60_000_000;
 /// probe land inside any.
 ///
 /// A call is conclusive when the first probe issued inside it (at least the
-/// margin after its start and before its end) waited no longer than the whole
-/// call. A call is inconclusive, and does not count here, when no probe was
-/// issued inside it (the probe's CPU was off the host for the call) or when
-/// that probe outwaited the whole call (a CPU was off the host for longer than
-/// the call: a kernel that masks interrupts for the call holds a probe issued
-/// inside it for at most the rest of the call, less than the call's span).
-/// A bracketed call is judged by the same measure inside its stretch, from
-/// the probe's read of the bracket ([`Bracket`]). Only an acknowledgement
+/// margin after its start and before its end) returned before the call ended.
+/// A call is inconclusive, and does not count here, when no probe was issued
+/// inside it (the probe's CPU was off the host for the call) or when that probe
+/// returned after the call ended: a kernel that masks interrupts for the call
+/// acknowledges a probe issued inside it at the call's end at the latest, so a
+/// probe that returns later was held by its own CPU off the host, past the
+/// point where any kernel would have answered it, and tells nothing about the
+/// call. A bracketed call is judged by the same measure for the first probe
+/// issued inside its stretch ([`Bracket`]). Only an acknowledgement
 /// inside a call passes the case, so an inconclusive call cannot hide a
-/// masked stretch: under a kernel that masks the whole
-/// call, the probe in flight is acknowledged only at the call's end, and the
-/// call either counts here, when that probe was issued inside it, or is
-/// inconclusive, when it was issued before; either way no call passes, and the
-/// case fails once `ATTEMPTS` calls were conclusive or [`ATTEMPT_LIMIT`]
-/// calls were made.
+/// masked stretch: under a kernel that masks the whole call, the probe in
+/// flight is acknowledged only at the call's end, and the call either counts
+/// here, when that probe was issued inside it and returned by the call's end,
+/// or is inconclusive; either way no call passes, and the case fails once
+/// `ATTEMPTS` calls were conclusive or [`ATTEMPT_LIMIT`] calls were made.
 pub const ATTEMPTS: u32 = 4;
 /// Calls of one kind [`attempt_until_acked`] makes at most, conclusive or
 /// not: the bound that fails the case when the host keeps every call
@@ -238,7 +238,7 @@ static RESULT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static mut STACK: crate::ChildStack = crate::ChildStack::ZERO;
 static mut WITNESS_STACK: crate::ChildStack = crate::ChildStack::ZERO;
 /// Whether the first probe issued inside the next bracketed call's stretch is
-/// held past the call before its map ([`hold_next_inside_probe`]).
+/// held past the call before its unmap ([`hold_next_inside_probe`]).
 static HOLD_INSIDE_PROBE: AtomicBool = AtomicBool::new(false);
 
 /// Worker entry: measure this CPU's syscall round trip, report ready, wait for
@@ -350,8 +350,9 @@ impl Drop for Witness
 }
 
 /// Hold the first probe issued inside the next bracketed call's stretch,
-/// before its map, until longer than the whole call has passed since its read
-/// of the bracket, as a host that keeps the probe's CPU off that long would:
+/// before its unmap, until the call has ended and longer than the whole call
+/// has passed since its read of the bracket, as a host that keeps the probe's
+/// CPU off that long would:
 /// for the cases that show such a call judged inconclusive rather than
 /// failed ([`Bracket`]).
 pub fn hold_next_inside_probe()
@@ -398,14 +399,16 @@ fn hold_past_call(read: u64)
 /// stretch end before the probe returns, whatever the kernel does, and since
 /// probes run one at a time no other probe is issued inside it meanwhile. So
 /// a call is inconclusive too when the first probe issued inside the stretch
-/// took longer, from its read of the bracket to its acknowledgement, than the
-/// whole call: a kernel that masks interrupts for the stretch answers that
-/// probe at the call's next window after the stretch, or at its end, within
-/// the call's span of a read made once the stretch had begun, and a longer
-/// wait is a CPU off the host. The span is the worker's own (a [`Witness`]'s
-/// for an exit), never the probe's. As for every inconclusive call
-/// ([`ATTEMPTS`]), a call misjudged so costs an attempt and never passes a
-/// masked stretch, which only an acknowledgement inside it does.
+/// returned after the call ended: a kernel that masks interrupts for the
+/// stretch answers that probe at the call's next window after the stretch, or
+/// at its end, so the probe returns by the call's end unless its own CPU was
+/// off the host past it. The end is the worker's own clock read (a
+/// [`Witness`]'s for an exit), never the probe's. The probe maps its page
+/// before it reads the bracket, so that only its unmap, which the
+/// acknowledgement ends, and the bracket's reads lie between the read and the
+/// return. As for every inconclusive call ([`ATTEMPTS`]), a call misjudged so
+/// costs an attempt and never passes a masked stretch, which only an
+/// acknowledgement inside it does.
 pub struct Bracket<'a>
 {
     pub begun: &'a mut dyn FnMut() -> Result<bool, &'static str>,
@@ -427,22 +430,20 @@ struct Bracketed
 {
     /// A probe issued inside the stretch was acknowledged before it ended.
     acked: bool,
-    /// The read time and the acknowledgement time of the first probe issued
-    /// inside the stretch.
+    /// The read time and the return time of the first probe issued inside
+    /// the stretch.
     first: Option<(u64, u64)>,
 }
 
 impl Bracketed
 {
-    /// Whether a call of `span_us` with this outcome tells nothing about the
-    /// kernel: unacknowledged, with no probe issued inside the stretch or
-    /// with the first one held longer than the whole call ([`Bracket`]).
-    fn inconclusive(&self, span_us: u64) -> bool
+    /// Whether a call that ended at `end` with this outcome tells nothing
+    /// about the kernel: unacknowledged, with no probe issued inside the
+    /// stretch or with the first one returned after the call ended
+    /// ([`Bracket`]).
+    fn inconclusive(&self, end: u64) -> bool
     {
-        !self.acked
-            && self
-                .first
-                .is_none_or(|(read, t1)| t1.saturating_sub(read) > span_us)
+        !self.acked && self.first.is_none_or(|(_, t1)| t1 > end)
     }
 }
 
@@ -457,11 +458,13 @@ pub struct Measured
     /// before it returned.
     pub acked_inside: bool,
     /// Whether the call, unacknowledged, tells nothing about the kernel: no
-    /// probe was issued inside it, or the first one issued inside it waited
-    /// longer than the whole call ([`ATTEMPTS`]); for a bracketed call, inside
-    /// its stretch, and held longer than the whole call from its read of the
-    /// bracket ([`Bracket`]).
+    /// probe was issued inside it, or the first one issued inside it returned
+    /// after the call ended ([`ATTEMPTS`]); for a bracketed call, the first
+    /// one issued inside its stretch ([`Bracket`]).
     pub inconclusive: bool,
+    /// When the probe the call was judged by returned, in microseconds from
+    /// the call's start; `None` when no probe was issued inside it.
+    pub judged_return_us: Option<u64>,
     /// The call's return value, or `u64::MAX` on an error.
     pub result: u64,
     /// `ElapsedUs` just before and just after the call.
@@ -479,15 +482,19 @@ impl Measured
 {
     /// Judge the call by its first probe: acknowledged inside when it was
     /// acknowledged by `ack_by`; when it was not, inconclusive when no probe
-    /// was issued by `issue_by` or the first one waited longer than the
-    /// whole call ([`ATTEMPTS`]).
+    /// was issued by `issue_by` or the first one returned after the call
+    /// ended ([`ATTEMPTS`]).
     fn judge(&mut self, issue_by: u64, ack_by: u64)
     {
         self.acked_inside = self.first.is_some_and(|(_, t1)| t1 <= ack_by);
         self.inconclusive = !self.acked_inside
             && self
                 .first
-                .is_none_or(|(t0, t1)| t0 > issue_by || t1.saturating_sub(t0) > self.span_us);
+                .is_none_or(|(t0, t1)| t0 > issue_by || t1 > self.end);
+        self.judged_return_us = self
+            .first
+            .filter(|&(t0, _)| t0 <= issue_by)
+            .map(|(_, t1)| t1.saturating_sub(self.start));
     }
 
     /// The measure of a call whose kernel opens an interrupt window near
@@ -525,9 +532,8 @@ pub fn measure_call(ctx: &TestContext, call: Call) -> Result<Measured, &'static 
 
 /// [`measure_call`], judged by `bracket`: acknowledged inside when a probe
 /// was acknowledged inside its stretch; otherwise inconclusive when no probe
-/// was issued inside it, or when the first one issued inside it took longer,
-/// from its read of the bracket to its acknowledgement, than the whole call
-/// ([`Bracket`]).
+/// was issued inside it, or when the first one issued inside it returned after
+/// the call ended ([`Bracket`]).
 pub fn measure_bracketed(
     ctx: &TestContext,
     call: Call,
@@ -681,6 +687,12 @@ fn probe_worker(
     // Whether a read after an acknowledgement saw the stretch ended.
     let stretch_ended = core::cell::Cell::new(false);
     let mut probe = || -> TestResult {
+        // SAFETY: `PROBE_VA` is a scratch VA (crate docs § Scratch VAs), so
+        // the page holds no Rust object or IPC page of ktest.
+        unsafe { mem_map(frame, ctx.aspace_cap, PROBE_VA, 0, 1, MAP_WRITABLE) }
+            .map_err(|_| "latency: probe map failed")?;
+        // Read after the map, so that the map is not between the read and the
+        // unmap's issue ([`Bracket`]).
         let read = crate::elapsed_us();
         // Whether the stretch was under way before this probe's unmap.
         let inside = bracket.as_mut().map(|b| b.under_way()).transpose()? == Some(true);
@@ -688,10 +700,6 @@ fn probe_worker(
         {
             hold_past_call(read);
         }
-        // SAFETY: `PROBE_VA` is a scratch VA (crate docs § Scratch VAs), so
-        // the page holds no Rust object or IPC page of ktest.
-        unsafe { mem_map(frame, ctx.aspace_cap, PROBE_VA, 0, 1, MAP_WRITABLE) }
-            .map_err(|_| "latency: probe map failed")?;
         let t0 = crate::elapsed_us();
         // SAFETY: as for the map.
         let unmapped = unsafe { mem_unmap(ctx.aspace_cap, PROBE_VA, 1) };
@@ -774,6 +782,7 @@ fn measured_from(
         max_wait_us: max_wait,
         acked_inside: false,
         inconclusive: false,
+        judged_return_us: None,
         result: RESULT[0].load(Ordering::Relaxed),
         start,
         end,
@@ -783,7 +792,8 @@ fn measured_from(
     if let Some(bracketed) = bracketed
     {
         measured.acked_inside = bracketed.acked;
-        measured.inconclusive = bracketed.inconclusive(measured.span_us);
+        measured.inconclusive = bracketed.inconclusive(end);
+        measured.judged_return_us = bracketed.first.map(|(_, t1)| t1.saturating_sub(start));
     }
     else
     {
@@ -886,4 +896,8 @@ fn log_attempt(m: &Measured)
         "ktest: latency attempt inconclusive=",
         u64::from(m.inconclusive),
     );
+    if let Some(returned) = m.judged_return_us
+    {
+        crate::log_u64("ktest: latency attempt judged_probe_return_us=", returned);
+    }
 }

@@ -445,7 +445,11 @@ the XCR0 set of step 2 is the extended state ring 3 reaches, and the XSAVE switc
 
 Right after, the BSP describes its performance counters (`perfmon::init_this_cpu`) and logs
 `pmu: counters=<n> width=<bits> events=<mask>`, or `pmu: no counters` where it has none
-([perfmon.md](perfmon.md) § Per-CPU state).
+([perfmon.md](perfmon.md) § Per-CPU state). Once its timer runs (after step 8 below), it arms its
+hardlockup detector on the kernel counter (`perfmon::arm_this_cpu`), since the x86-64 overflow
+period is set at the TSC rate `timer::init` takes, and logs `hardlockup: armed period=<n> cycles`
+or `hardlockup: not armed reason=<r>` ([scheduling-internals.md](scheduling-internals.md)
+§ Softlockup Watchdog, detector 4).
 
 Then the BSP initialises its own interrupt-controller state that needs its per-CPU pointer
 (`interrupts::init_bsp_local`; x86-64 has none). RISC-V initialises the BSP's supervisor-level
@@ -723,7 +727,9 @@ The scratch pages and bundle layout are described in
 
 Each AP describes its own performance counters in `kernel_entry_ap` (`perfmon::init_this_cpu`),
 after `cpu::disable_unswitched_user_state` and before its transient-execution controls, and logs
-no line.
+no line. After its timer starts (`timer::init_ap`) it arms its hardlockup detector
+(`perfmon::arm_this_cpu`), logging `hardlockup: cpu<k> not armed reason=<r>` only when it does
+not arm on a boot whose BSP armed.
 
 The run-queue structure, idle priority, and idle-thread loop are specified in
 [scheduler.md](scheduler.md) § Run Queue Structure and § Idle Thread; the step-5

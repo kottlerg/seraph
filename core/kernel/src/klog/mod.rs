@@ -10,10 +10,11 @@
 //! Before a reader attaches, and after one stalls, [`print`] writes each line
 //! straight to the console as it always did. While one is attached it
 //! appends the line to the ring instead, and the next timer tick signals the
-//! reader's bound notification. Failure reports ([`print_direct`]) and the
-//! panic handler always write directly, after printing the records no reader
-//! has acknowledged ([`flush`]). The design, the lock order and the reader
-//! protocol are in `core/kernel/docs/kernel-log.md`.
+//! reader's bound notification. Failure reports ([`print_direct`]), the
+//! panic handler and the hardlockup detector's report always write directly,
+//! after printing the records no reader has acknowledged ([`flush`]). The
+//! design, the lock order and the reader protocol are in
+//! `core/kernel/docs/kernel-log.md`.
 
 pub mod ring;
 
@@ -143,6 +144,11 @@ pub enum FlushOut
     /// The serial port, through `console::panic_write_fmt`, which takes no
     /// lock: the panic handler's path.
     Panic,
+    /// The serial port, through `console::nmi_write_fmt`, which takes no
+    /// lock and leaves the console lock as it found it: the hardlockup
+    /// detector's path, in an NMI or SBI SSE handler
+    /// (`sched::hardlockup::on_overflow`).
+    Nmi,
 }
 
 /// Print, oldest first, every record no reader has acknowledged, to the
@@ -156,38 +162,48 @@ pub enum FlushOut
 /// once can print a record twice.
 pub fn flush(out: FlushOut)
 {
-    let committed = COMMITTED.load(Ordering::Acquire);
-    if RING.newest_seq() <= committed
+    flush_ring(&RING, &COMMITTED, &mut |us, args| emit(out, us, args));
+}
+
+/// [`flush`] of `ring` past the mark `committed`, each line given to `emit`
+/// with its timestamp.
+fn flush_ring<const W: usize>(
+    ring: &Ring<W>,
+    committed: &AtomicU64,
+    emit: &mut dyn FnMut(Option<u64>, core::fmt::Arguments<'_>),
+)
+{
+    let mark = committed.load(Ordering::Acquire);
+    if ring.newest_seq() <= mark
     {
         return;
     }
     let mut text = [0u8; KLOG_LINE_MAX];
-    let (mut pos, head) = RING.bounds();
+    let (mut pos, head) = ring.bounds();
     let mut expect = None;
-    let mut last = committed;
+    let mut last = mark;
     while pos < head
     {
-        let Some(m) = RING.read_unlocked(pos, expect, &mut text)
+        let Some(m) = ring.read_unlocked(pos, expect, &mut text)
         else
         {
             emit(
-                out,
                 None,
                 format_args!("klog: flush stopped at a record being overwritten"),
             );
             break;
         };
-        if m.seq > committed
+        if m.seq > mark
         {
             let line = text.get(..m.len).unwrap_or_default();
             let line = core::str::from_utf8(line).unwrap_or("<not UTF-8>");
-            emit(out, Some(m.us), format_args!("{line}"));
+            emit(Some(m.us), format_args!("{line}"));
             last = m.seq;
         }
         expect = Some(m.seq.wrapping_add(1));
         pos = pos.wrapping_add(ring::record_bytes(m.len));
     }
-    COMMITTED.fetch_max(last, Ordering::AcqRel);
+    committed.fetch_max(last, Ordering::AcqRel);
 }
 
 /// Write one flushed line to `out`.
@@ -205,6 +221,17 @@ fn emit(out: FlushOut, us: Option<u64>, args: core::fmt::Arguments)
             // SAFETY: as above; panic_write_fmt takes no lock.
             unsafe {
                 crate::console::panic_write_fmt(format_args!(
+                    "{} kernel: {}\n",
+                    crate::console::Stamp(us),
+                    args
+                ));
+            }
+        }
+        FlushOut::Nmi =>
+        {
+            // SAFETY: as above; nmi_write_fmt takes no lock.
+            unsafe {
+                crate::console::nmi_write_fmt(format_args!(
                     "{} kernel: {}\n",
                     crate::console::Stamp(us),
                     args
@@ -414,6 +441,43 @@ pub fn forget_notification(sig: *mut NotificationState)
 mod tests
 {
     use super::*;
+
+    // Defect caught: a flush that prints a record the reader acknowledged,
+    // drops one it did not, prints them out of order or without their
+    // timestamps, or leaves the mark below what it printed, so the next
+    // report prints them again.
+    #[test]
+    fn a_flush_prints_the_unacknowledged_records_once_in_order()
+    {
+        extern crate std;
+        use std::string::{String, ToString};
+        use std::vec::Vec;
+        let ring = Ring::<RING_WORDS>::new();
+        for (text, us) in [("one", 10), ("two", 20), ("three", 30)]
+        {
+            let mut w = ring.begin();
+            let _ = core::fmt::Write::write_str(&mut w, text);
+            ring.commit(w, us, LEVEL_INFO);
+        }
+        let committed = AtomicU64::new(1);
+        let mut lines: Vec<(Option<u64>, String)> = Vec::new();
+        flush_ring(&ring, &committed, &mut |us, args| {
+            lines.push((us, args.to_string()));
+        });
+        assert_eq!(
+            lines,
+            [
+                (Some(20), "two".to_string()),
+                (Some(30), "three".to_string())
+            ]
+        );
+        assert_eq!(committed.load(Ordering::Relaxed), 3);
+        lines.clear();
+        flush_ring(&ring, &committed, &mut |us, args| {
+            lines.push((us, args.to_string()));
+        });
+        assert_eq!(lines, Vec::new());
+    }
 
     // Defect caught: the lock-free check in `forget_notification` clearing a
     // binding that names another notification, or leaving the binding of the

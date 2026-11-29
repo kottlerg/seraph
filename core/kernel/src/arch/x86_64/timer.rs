@@ -751,6 +751,15 @@ pub fn ticks_per_second() -> u64
     INTERRUPT_RATE.load(Ordering::Relaxed)
 }
 
+/// The TSC rate in ticks a second, to the microsecond's whole ticks
+/// [`TSC_PER_US`] holds; 0 before [`init`] takes it. The hardlockup
+/// detector's cycle rate (`pmu::arm_hardlockup`).
+#[cfg(not(test))]
+pub fn tsc_hz() -> u64
+{
+    TSC_PER_US.load(Ordering::Relaxed).saturating_mul(1_000_000)
+}
+
 /// Return microseconds elapsed since timer calibration, or `None` if the
 /// timer has not yet been calibrated (pre-Phase 5).
 ///

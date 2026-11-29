@@ -18,6 +18,7 @@
 pub mod amd;
 pub mod intel;
 pub mod riscv;
+pub mod x86;
 
 #[cfg(feature = "client")]
 pub mod client;

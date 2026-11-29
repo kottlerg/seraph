@@ -449,6 +449,30 @@ fn release_for<R>(held: &mut Held, f: impl FnOnce() -> R) -> R
     r
 }
 
+/// The times memmgr made an evicted chunk resident under G, for a fault
+/// ([`evict::make_resident`]) or a `SWAP_RESTORE` (`disk`), a count, and the
+/// microseconds G was held across them, reported in `QUERY_POOL_STATUS`
+/// `data[28]` and `data[29]` (services/memmgr/docs/ipc-interface.md
+/// § Label 6): such a restore runs under G whole, so these show what it costs
+/// the other receive threads ([`count_restore`]).
+static RESTORES: AtomicU64 = AtomicU64::new(0);
+static RESTORE_HELD_US: AtomicU64 = AtomicU64::new(0);
+
+/// Count a restore that began at `start` ([`elapsed_us`]) and held G
+/// throughout ([`RESTORES`]).
+pub(crate) fn count_restore(start: u64)
+{
+    RESTORES.fetch_add(1, Ordering::Relaxed);
+    RESTORE_HELD_US.fetch_add(elapsed_us().saturating_sub(start), Ordering::Relaxed);
+}
+
+/// The microseconds since boot (`SystemInfoType::ElapsedUs`), `0` when the
+/// kernel refuses the read.
+pub(crate) fn elapsed_us() -> u64
+{
+    syscall::system_info(syscall_abi::SystemInfoType::ElapsedUs as u64).unwrap_or(0)
+}
+
 /// memmgr's own `AddressSpace` cap, for arena and index page maps and their
 /// page-table funding. Set once at boot, before any other thread starts, and
 /// only read after.
@@ -511,13 +535,25 @@ fn coalesce(l: &mut MemLedger)
 /// Select runs for `want` pages (see `FreePool::select`), mapping a failure to
 /// its `memmgr_errors` code. Every pool draw comes through here (a grant, a
 /// demand fault, and memmgr's own arena, index, page-table and `CSpace`
-/// growth), so a failed selection first rechecks the deferred runs, unless
-/// this section of G already has, and, when one moved to the
-/// pool, selects once more (services/memmgr/docs/memory-pool.md
-/// § Reclamation).
+/// growth), so a failed selection first drains the receive threads' caches
+/// into the pool, when they hold a run, and selects once more
+/// (services/memmgr/docs/memory-pool.md § Per-CPU caches), then rechecks the
+/// deferred runs, unless this section of G already has, and, when one moved
+/// to the pool, selects once more (§ Reclamation).
 fn select(l: &mut MemLedger, want: u32, fit: Fit) -> Result<Grant, u64>
 {
     select_pooled(l, want, fit).or_else(|code| {
+        // The receive threads' caches hold free runs the selection cannot
+        // reach: drain them into the pool first (§ Per-CPU caches).
+        if l.pool.listed_pages() > 0
+        {
+            l.pool.drain_caches(&mut l.arena);
+            coalesce(l);
+            if let Ok(grant) = select_pooled(l, want, fit)
+            {
+                return Ok(grant);
+            }
+        }
         if recheck_deferred(l) == 0
         {
             return Err(code);
@@ -2204,6 +2240,13 @@ fn handle_query_pool_status(l: &mut MemLedger, answer: &mut Answer, boot: &InitB
         l.metadata_pages().saturating_mul(PAGE_SIZE),
         l.held_pages().saturating_mul(PAGE_SIZE),
         u64::from(l.draw_short()),
+        l.pool.cached_pages().saturating_mul(PAGE_SIZE),
+        LEDGER.waits().0,
+        LEDGER.waits().1,
+        STRIPES.waits().0,
+        STRIPES.waits().1,
+        RESTORES.load(Ordering::Relaxed),
+        RESTORE_HELD_US.load(Ordering::Relaxed),
     ];
     let reply = IpcMessage::builder(memmgr_errors::SUCCESS)
         .words(0, &words)
@@ -2874,8 +2917,9 @@ fn make_page_private(
         held: need,
         committed: Some(reg),
         charged: false,
+        cache: NODE_NULL,
     };
-    let Ok(Some(frame)) = attachment_fault(l, &target, region, att, FAULT_ACCESS_WRITE, 1)
+    let Ok(frame) = private_copy_locked(l, &target, region, att)
     else
     {
         l.unpromise_copy(reg);
@@ -3023,7 +3067,7 @@ enum FaultDecline
     /// word carry the magnitude of its `SyscallError`.
     MapFailed = 9,
     /// Backing the faulting page, or the faulting page and the least
-    /// page-table funding its map needs ([`back_span`]), would take the
+    /// page-table funding its map needs ([`back_fault_span`]), would take the
     /// subtree of the process's budget node, or of an ancestor, over its max;
     /// or, for a chunk memmgr is evicting, holds raw or evicted, the page-table
     /// funding the map of its runs needs would, past what a committed region's
@@ -3111,9 +3155,7 @@ fn select_fault_run(
         }
         // The draw found a free page, so a selection can fail only to split a
         // run, as an uncommitted fault's can.
-        return select(l, pages, Fit::Contiguous)
-            .or_else(|_| select(l, pages, Fit::UpTo))
-            .map_err(|_| FaultDecline::NoFreePage);
+        return select_fault_pages(l, target, pages);
     }
     let admitted = admissible(l, target.rec, u64::from(span_pages));
     match admitted
@@ -3122,13 +3164,36 @@ fn select_fault_run(
         {
             // At most `span_pages`, so it fits a `u32`.
             let pages = u32::try_from(pages).unwrap_or(span_pages);
-            select(l, pages, Fit::Contiguous)
-                .or_else(|_| select(l, pages, Fit::UpTo))
-                .map_err(|_| FaultDecline::NoFreePage)
+            select_fault_pages(l, target, pages)
         }
         Err(ChargeError::Limit) => Err(FaultDecline::BudgetLimit),
         Err(ChargeError::Reserve) => Err(FaultDecline::NoFreePage),
     }
+}
+
+/// The run of `pages` admitted pages a fault backs: a whole chunk's from the
+/// faulting thread's cache when it holds one (services/memmgr/docs/
+/// memory-pool.md § Per-CPU caches), else one covering run of the pool's,
+/// else the largest. [`FaultDecline::NoFreePage`] when the selection fails.
+fn select_fault_pages(
+    l: &mut MemLedger,
+    target: &FaultTarget,
+    pages: u32,
+) -> Result<Grant, FaultDecline>
+{
+    if pages == DEMAND_CHUNK_PAGES
+        && let Some(run) = l.pool.cache_pop(&mut l.arena, target.cache)
+    {
+        let mut grant = Grant {
+            entries: [(0, 0, 0); free_pool::MAX_GRANT_RUNS],
+            count: 1,
+        };
+        grant.entries[0] = (run.cap_slot, DEMAND_CHUNK_PAGES, run.phys_base);
+        return Ok(grant);
+    }
+    select(l, pages, Fit::Contiguous)
+        .or_else(|_| select(l, pages, Fit::UpTo))
+        .map_err(|_| FaultDecline::NoFreePage)
 }
 
 /// Service a kernel-synthesized page fault for a demand-paged process.
@@ -3148,7 +3213,9 @@ fn select_fault_run(
 /// fault on a page an earlier run backed is resumed without backing. When no
 /// free run covers that part, the largest free run backs the pages around the
 /// faulting one ([`fault_window`]), and the process's budget node bounds the
-/// span backed ([`select_fault_run`], [`back_span`]), so a fault fails for
+/// span backed ([`select_fault_run`], [`back_fault_span`], which holds G for
+/// the bookkeeping alone and writes and maps the run with G released), so a
+/// fault fails for
 /// want of memory only when the process may take not even the faulting page,
 /// or, when the map needs page-table funding, not the faulting page and the
 /// least donation beside it
@@ -3180,8 +3247,9 @@ fn select_fault_run(
 /// its zero frame, read-only, and a write to a private one gives the page a
 /// copy of its own, or for the zero object backs the span as in any committed
 /// region ([`attachment_fault`]).
-fn handle_fault(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer)
+fn handle_fault(held: &mut Held, req: &IpcMessage, answer: &mut Answer)
 {
+    let l: &mut MemLedger = held;
     if req.word(0) != syscall_abi::FAULT_KIND_VM
     {
         decline_fault(answer, FaultDecline::NotVm, 0);
@@ -3232,18 +3300,25 @@ fn handle_fault(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer)
     if matches!(
         path,
         free_pool::FaultPath::Remap | free_pool::FaultPath::RestoreFromStore
-    ) && let Err((reason, detail)) = evict::make_resident(
-        l,
-        rec,
-        reg,
-        &region,
-        page_base,
-        aspace_cap,
-        answer.chunk_buf(),
     )
     {
-        decline_fault(answer, reason, detail);
-        return;
+        // The restore runs under G whole; its hold is counted (`RESTORES`).
+        let start = elapsed_us();
+        let made = evict::make_resident(
+            l,
+            rec,
+            reg,
+            &region,
+            page_base,
+            aspace_cap,
+            answer.chunk_buf(),
+        );
+        count_restore(start);
+        if let Err((reason, detail)) = made
+        {
+            decline_fault(answer, reason, detail);
+            return;
+        }
     }
     // The part of the faulting page's chunk no earlier run backs. None: the
     // page itself is backed, because another thread's fault on it was served
@@ -3252,7 +3327,7 @@ fn handle_fault(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer)
     // a fragmented pool, the largest free run, mapped over the part of the
     // span around the faulting page (services/memmgr/docs/memory-pool.md
     // § Demand faults).
-    let (target, span_pages) = match fault_target(l, rec, reg, &region, page_base, aspace_cap)
+    let (mut target, span_pages) = match fault_target(l, rec, reg, &region, page_base, aspace_cap)
     {
         Ok(Some(found)) => found,
         Ok(None) =>
@@ -3266,29 +3341,12 @@ fn handle_fault(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer)
             return;
         }
     };
-    let (need, committed) = (target.held, target.committed);
-    let frame = match serve_span(l, &target, &region, reg, req.word(2), span_pages)
+    target.cache = answer.cache;
+    match serve_span(held, &target, &region, reg, req.word(2), span_pages)
     {
-        Ok(Some(frame)) => frame,
-        Ok(None) =>
-        {
-            answer.set_status(syscall_abi::FAULT_REPLY_RESUME);
-            return;
-        }
-        Err((reason, detail)) =>
-        {
-            decline_fault(answer, reason, detail);
-            return;
-        }
-    };
-    // Record the run on its chunk, so it is reclaimed on death or unregister.
-    if !ensure_committed_slots(l, need, committed) || l.back_chunk(rec, reg, frame).is_err()
-    {
-        release_unmapped_chunk(l, rec, aspace_cap, frame);
-        decline_fault(answer, FaultDecline::FrameRecord, 0);
-        return;
+        Ok(()) => answer.set_status(syscall_abi::FAULT_REPLY_RESUME),
+        Err((reason, detail)) => decline_fault(answer, reason, detail),
     }
-    answer.set_status(syscall_abi::FAULT_REPLY_RESUME);
 }
 
 /// The fault on `page_base` of the region `reg` (`region`) of the process
@@ -3337,6 +3395,7 @@ fn fault_target(
         held: need,
         committed,
         charged: false,
+        cache: NODE_NULL,
     };
     // The span lies in the chunk, so its page count is at most
     // `DEMAND_CHUNK_PAGES`, and at least 1, the page.
@@ -3372,7 +3431,8 @@ fn resident_origin(
     Ok((mapped_end.max(past), true))
 }
 
-/// The demand fault [`back_span`] backs.
+/// The demand fault [`back_fault_span`] backs.
+#[derive(Clone, Copy)]
 struct FaultTarget
 {
     /// The faulting process's record.
@@ -3397,32 +3457,210 @@ struct FaultTarget
     /// after an eviction is cancelled, or a restore's
     /// (services/memmgr/docs/memory-pool.md § Eviction).
     charged: bool,
+    /// The faulting thread's cache of free demand-chunk runs, which a run of
+    /// a whole chunk comes from first ([`select_fault_pages`]); [`NODE_NULL`]
+    /// for none.
+    cache: NodeIdx,
 }
 
-/// Back the span of `target` with one run of at most `span_pages` pages
-/// around the faulting page, zeroed and mapped into the process. The run is
-/// as much of the span as the budget admits ([`select_fault_run`]). When the
-/// map needs page-table funding the budget or the reserve refuses beside a run
-/// of more than one page, the run goes back to the pool and a run smaller by
+/// Back the span of `target` in the region `reg` with one run of at most
+/// `span_pages` pages around the faulting page, written by `fill` and mapped
+/// into the process, with G held only for the bookkeeping
+/// (services/memmgr/docs/memory-pool.md § Demand faults): under G the run is
+/// selected, as much of the span as the budget admits
+/// ([`select_fault_run`]), and recorded on its chunk, charged and pinned
+/// ([`take_fault_run`]); with G released it is written and mapped, `unmap`
+/// first unmapping what the process maps where the run goes
+/// ([`place_released`]); under G again, in the turn's tail section, its chunk
+/// is unpinned, or a run that was not mapped is taken back
+/// ([`undo_fault_run`]). When the map needs page-table funding the budget or
+/// the reserve refuses beside a run of more than one page, a run smaller by
 /// the least donation backs the fault instead, so the fault is declined only
-/// when not even the faulting page and the least donation fit.
+/// when not even the faulting page and the least donation fit. The faulting
+/// process's stripe is held throughout, so no request acting for it runs
+/// between the sections.
 ///
 /// # Errors
 /// The [`FaultDecline`] and its detail word ([`decline_fault`]).
-fn back_span(
-    l: &mut MemLedger,
+fn back_fault_span(
+    held: &mut Held,
     target: &FaultTarget,
+    reg: NodeIdx,
     span_pages: u32,
-) -> Result<FrameDesc, (FaultDecline, u64)>
+    fill: Fill,
+    mut unmap: Option<(u64, u64)>,
+) -> Result<(), (FaultDecline, u64)>
 {
-    // Zero the run before the process can read it (services/memmgr/docs/
-    // memory-pool.md § Frame contents).
-    back_span_with(l, target, span_pages, |_, cap, _, pages| {
-        zero_run(cap, u64::from(pages))
-    })
+    let mut cap = span_pages;
+    loop
+    {
+        let frame = take_fault_run(held, target, reg, cap)?;
+        // The run is recorded and charged: the map's funding admits no
+        // pending pages beside it, and holds no slot for its record.
+        let placed = FaultTarget {
+            held: 0,
+            charged: true,
+            ..*target
+        };
+        let (aspace_cap, cap_slot, pages) = (
+            target.aspace_cap,
+            frame.cap_slot,
+            u64::from(frame.page_count),
+        );
+        let before = unmap.take();
+        let job = MapJob::of(&frame, 0, target.prot);
+        let placing = place_released(held, &placed, &job, 0, move || {
+            // Write the run before the process can read it (services/memmgr/
+            // docs/memory-pool.md § Frame contents).
+            match fill
+            {
+                Fill::Zero => zero_run(cap_slot, pages)?,
+                // SAFETY: `cap_slot` is a run just taken from the free pool or
+                // a cache, which memmgr maps nowhere in its own address space,
+                // so the write changes no memory memmgr reads. `src` is a page
+                // of memmgr's own view of an object frame the attachment holds
+                // ([`copy_object_page`]), which the kernel reads, mapped until
+                // the object retires, which no attached object does while the
+                // faulting process's stripe is held.
+                Fill::Copy(src) => unsafe { syscall::memory_write_all(cap_slot, 0, 1, src) }?,
+            }
+            if let Some((va, n)) = before
+            {
+                // The unmap invalidates each leaf on every CPU before it
+                // returns, so no thread of the process reads the old page
+                // through a stale entry where the run is then mapped writable.
+                // SAFETY: `aspace_cap` is a client address space procmgr
+                // delegated (`DELEGATE_ASPACE`), never memmgr's own, so the
+                // unmap changes nothing memmgr runs on.
+                unsafe { syscall::mem_unmap(aspace_cap, va, n) }?;
+            }
+            Ok(())
+        });
+        let Err(refusal) = placing
+        else
+        {
+            held.unpin_chunk(target.rec, reg, frame.va);
+            return Ok(());
+        };
+        undo_fault_run(held, target, reg, frame);
+        match refusal
+        {
+            MapRefusal::Limit | MapRefusal::Reserve(_) if frame.page_count > 1 =>
+            {
+                cap = frame
+                    .page_count
+                    .saturating_sub(CLIENT_TOPUP_MIN_PAGES)
+                    .max(1);
+            }
+            MapRefusal::Limit => return Err((FaultDecline::BudgetLimit, 0)),
+            MapRefusal::Map(e) | MapRefusal::Reserve(e) =>
+            {
+                return Err((FaultDecline::MapFailed, e.unsigned_abs()));
+            }
+        }
+    }
 }
 
-/// Back the span of `target` as [`back_span`] does, with `content` writing
+/// What a fault's run holds before it is mapped ([`back_fault_span`]).
+#[derive(Clone, Copy)]
+enum Fill
+{
+    /// Zeroes, which the kernel writes (`SYS_MEMORY_ZERO`, [`zero_run`]).
+    Zero,
+    /// A copy of the page at this address of memmgr's own view of an object
+    /// frame, which the kernel writes (`SYS_MEMORY_WRITE`).
+    Copy(u64),
+}
+
+/// Section A of a fault that backs a run ([`back_fault_span`]), under G:
+/// select the run of at most `cap` pages ([`select_fault_run`]), place it in
+/// its chunk ([`fault_window`]), and record it on the chunk of the region
+/// `reg`, charged and pinned ([`free_pool::Ledger::back_chunk_pinned`]), so
+/// every page of it is in an account while G is released and no eviction
+/// takes the chunk then. A run that cannot be recorded, mapped nowhere yet,
+/// returns to the pool, and the fault is declined with
+/// [`FaultDecline::FrameRecord`].
+///
+/// # Errors
+/// The [`FaultDecline`] and its detail word ([`decline_fault`]).
+fn take_fault_run(
+    l: &mut MemLedger,
+    target: &FaultTarget,
+    reg: NodeIdx,
+    cap: u32,
+) -> Result<FrameDesc, (FaultDecline, u64)>
+{
+    let grant = select_fault_run(l, target, cap).map_err(|reason| (reason, 0))?;
+    let (outer, pages, phys) = grant.entries[0];
+    // The run's mapped VA, which places it in its chunk.
+    let frame = FrameDesc {
+        cap_slot: outer,
+        page_count: pages,
+        phys_base: phys,
+        va: fault_window(target.span.0, target.span.1, target.page_base, pages),
+        region_id: NO_REGION_ID,
+        charge: NODE_NULL,
+    };
+    if !ensure_committed_slots(l, target.held, target.committed)
+        || l.back_chunk_pinned(target.rec, reg, frame).is_err()
+    {
+        insert_run(
+            l,
+            FreeRun {
+                cap_slot: outer,
+                page_count: u64::from(pages),
+                phys_base: phys,
+            },
+        );
+        return Err((FaultDecline::FrameRecord, 0));
+    }
+    Ok(frame)
+}
+
+/// Take back the run `frame` of a fault that did not map it whole, which
+/// [`take_fault_run`] recorded pinned on its chunk of the region `reg`:
+/// unmap whatever part of it a failed map left mapped, with G released, then
+/// under G undo its record and charge ([`free_pool::Ledger::unback_chunk`])
+/// and return it to the pool. The unmap keeps the page tables, as
+/// [`release_unmapped_chunk`]'s does. When the unmap fails, the run may still
+/// be mapped, so it is accounted to the record instead, for `PROCESS_DIED` to
+/// reclaim; with no slot for that either, it stays owned and counted in
+/// `pool_total` but out of circulation. A record the ledger refuses to undo
+/// stays, unpinned, reclaimed with its region as a mapped run is.
+fn undo_fault_run(held: &mut Held, target: &FaultTarget, reg: NodeIdx, frame: FrameDesc)
+{
+    let aspace_cap = target.aspace_cap;
+    // SAFETY: `aspace_cap` is a client address space procmgr delegated
+    // (`DELEGATE_ASPACE`), never memmgr's own, so the unmap changes nothing
+    // memmgr runs on.
+    let unmapped = release_for(held, || unsafe {
+        syscall::mem_unmap(aspace_cap, frame.va, u64::from(frame.page_count))
+    })
+    .is_ok();
+    let l: &mut MemLedger = held;
+    if l.unback_chunk(target.rec, reg, frame).is_err()
+    {
+        l.unpin_chunk(target.rec, reg, frame.va);
+        return;
+    }
+    if unmapped
+    {
+        insert_run(
+            l,
+            FreeRun {
+                cap_slot: frame.cap_slot,
+                page_count: u64::from(frame.page_count),
+                phys_base: frame.phys_base,
+            },
+        );
+    }
+    else if ensure_slots(l, 1)
+    {
+        let _ = l.push_frame(target.rec, frame);
+    }
+}
+
+/// Back the span of `target` under G, with `content` writing
 /// each run selected before it is mapped: `content(l, cap, va, pages)` for
 /// the run's Memory cap, the address it will map at and its pages, every
 /// page of which it writes. A run is mapped nowhere while `content` runs, so
@@ -3569,57 +3807,212 @@ fn map_client(
     prot: u64,
 ) -> Result<(), MapRefusal>
 {
-    let aspace_cap = target.aspace_cap;
-    // A committed region's commitment carries the run's charge already, as
-    // the budget node does for a chunk's own runs mapped back.
-    let pending = if target.committed.is_some() || target.charged
+    let job = MapJob::of(frame, offset, prot);
+    map_job_locked(
+        l,
+        target,
+        &job,
+        map_pending(target, u64::from(frame.page_count)),
+    )
+}
+
+/// The pages a map's page-table funding admits beside its donation
+/// ([`fund_client_page_tables`]): `pages`, those of the run being mapped,
+/// unless a committed region's commitment carries their charge already, or
+/// they are charged already (a chunk's own runs mapped back, a restore's, or a
+/// fault's run recorded before its map).
+const fn map_pending(target: &FaultTarget, pages: u64) -> u64
+{
+    if target.committed.is_some() || target.charged
     {
         0
     }
     else
     {
-        u64::from(frame.page_count)
-    };
-    for (first, count) in leaf_windows(frame.va, u64::from(frame.page_count))
+        pages
+    }
+}
+
+/// Maps of one Memory cap into a client address space: `pages` pages from
+/// `va`, in steps of `step` pages, each mapping the cap from its page
+/// `offset` with the protection `prot` (a run's whole span in one step, or
+/// a zero frame's one page at each page of a span). Each step is mapped one
+/// leaf-table window at a time (`free_pool::leaf_windows`), so a map the
+/// client's page-table pool cannot fund fails at one window, which is mapped
+/// again once the pool is funded.
+#[derive(Clone, Copy)]
+struct MapJob
+{
+    cap: u64,
+    va: u64,
+    offset: u64,
+    pages: u64,
+    step: u64,
+    prot: u64,
+}
+
+impl MapJob
+{
+    /// The maps of the run `frame` describes at `frame.va`, from page
+    /// `offset` of its cap, in one step.
+    fn of(frame: &FrameDesc, offset: u64, prot: u64) -> Self
     {
-        let va = frame.va.saturating_add(first.saturating_mul(PAGE_SIZE));
-        let mut rounds: u32 = 0;
-        loop
-        {
-            // SAFETY: `aspace_cap` is a client address space procmgr delegated
-            // (`DELEGATE_ASPACE`), never memmgr's own, so the map changes
-            // nothing memmgr runs on.
-            let mapped = unsafe {
-                syscall::mem_map(
-                    frame.cap_slot,
-                    aspace_cap,
-                    va,
-                    offset.saturating_add(first),
-                    count,
-                    prot,
-                )
-            };
-            let Err(e) = mapped
-            else
-            {
-                break;
-            };
-            if e != SyscallError::OutOfMemory as i64 || rounds == PT_FUND_ROUNDS
-            {
-                return Err(MapRefusal::Map(e));
-            }
-            match fund_client_page_tables(l, target, pending)
-            {
-                Ok(()) =>
-                {}
-                Err(FundRefusal::Limit) => return Err(MapRefusal::Limit),
-                Err(FundRefusal::Reserve) => return Err(MapRefusal::Reserve(e)),
-                Err(FundRefusal::Failed) => return Err(MapRefusal::Map(e)),
-            }
-            rounds = rounds.saturating_add(1);
+        Self {
+            cap: frame.cap_slot,
+            va: frame.va,
+            offset,
+            pages: u64::from(frame.page_count),
+            step: u64::from(frame.page_count),
+            prot,
         }
     }
+}
+
+/// Make the maps of `job` into the client address space `aspace_cap`, one
+/// `mem_map` per leaf-table window of each step, from the `from`th on; the
+/// ones before it are made already. Needs no G: it reads nothing of the
+/// ledger. Returns the index of the map that failed and its error.
+fn run_map_job(aspace_cap: u64, job: &MapJob, from: usize) -> Result<(), (usize, i64)>
+{
+    let step = job.step.max(1);
+    let mut index: usize = 0;
+    let mut done: u64 = 0;
+    while done < job.pages
+    {
+        let pages = step.min(job.pages.saturating_sub(done));
+        let base = job.va.saturating_add(done.saturating_mul(PAGE_SIZE));
+        for (first, count) in leaf_windows(base, pages)
+        {
+            if index >= from
+            {
+                // SAFETY: `aspace_cap` is a client address space procmgr
+                // delegated (`DELEGATE_ASPACE`), never memmgr's own, so the
+                // map changes nothing memmgr runs on.
+                let mapped = unsafe {
+                    syscall::mem_map(
+                        job.cap,
+                        aspace_cap,
+                        base.saturating_add(first.saturating_mul(PAGE_SIZE)),
+                        job.offset.saturating_add(first),
+                        count,
+                        job.prot,
+                    )
+                };
+                mapped.map_err(|e| (index, e))?;
+            }
+            index = index.saturating_add(1);
+        }
+        done = done.saturating_add(pages);
+    }
     Ok(())
+}
+
+/// After the map `index` of a job failed with `e`, `rounds` times funded
+/// already for that map: whether to fund the client's page-table pool and
+/// map again, or the refusal to end with. Funding a map again resets the
+/// count when a later map fails ([`PT_FUND_ROUNDS`] per map).
+fn fund_or_refuse(
+    l: &mut MemLedger,
+    target: &FaultTarget,
+    pending: u64,
+    e: i64,
+    rounds: u32,
+) -> Result<(), MapRefusal>
+{
+    if e != SyscallError::OutOfMemory as i64 || rounds == PT_FUND_ROUNDS
+    {
+        return Err(MapRefusal::Map(e));
+    }
+    match fund_client_page_tables(l, target, pending)
+    {
+        Ok(()) => Ok(()),
+        Err(FundRefusal::Limit) => Err(MapRefusal::Limit),
+        Err(FundRefusal::Reserve) => Err(MapRefusal::Reserve(e)),
+        Err(FundRefusal::Failed) => Err(MapRefusal::Map(e)),
+    }
+}
+
+/// Make the maps of `job` into the client address space of `target` under
+/// G, funding the client's page-table pool when the kernel reports it
+/// exhausted, as [`map_client_chunk`] describes, beside `pending` pages
+/// ([`map_pending`]).
+fn map_job_locked(
+    l: &mut MemLedger,
+    target: &FaultTarget,
+    job: &MapJob,
+    pending: u64,
+) -> Result<(), MapRefusal>
+{
+    let (mut from, mut rounds) = (0, 0u32);
+    loop
+    {
+        let Err((index, e)) = run_map_job(target.aspace_cap, job, from)
+        else
+        {
+            return Ok(());
+        };
+        if index != from
+        {
+            (from, rounds) = (index, 0);
+        }
+        fund_or_refuse(l, target, pending, e, rounds)?;
+        rounds = rounds.saturating_add(1);
+    }
+}
+
+/// Where [`place_released`]'s section with G released stopped.
+enum Placing
+{
+    /// The `prepare` step failed with this error.
+    Prepare(i64),
+    /// The map of this index failed with this error.
+    Map(usize, i64),
+}
+
+/// Run `prepare` and make the maps of `job` into the client address space
+/// of `target` with G released, as [`map_job_locked`] does under G: a map
+/// the client's page-table pool cannot fund takes G for the funding alone
+/// ([`fund_client_page_tables`], beside `pending` pages) and releases it to
+/// map again. G is held on return. A failed `prepare` maps nothing and ends
+/// with [`MapRefusal::Map`].
+///
+/// # Errors
+/// As [`map_client_chunk`]'s.
+fn place_released(
+    held: &mut Held,
+    target: &FaultTarget,
+    job: &MapJob,
+    pending: u64,
+    prepare: impl FnOnce() -> Result<(), i64>,
+) -> Result<(), MapRefusal>
+{
+    let mut prepare = Some(prepare);
+    let (mut from, mut rounds) = (0, 0u32);
+    let aspace_cap = target.aspace_cap;
+    loop
+    {
+        let placing = release_for(held, || {
+            if let Some(prepare) = prepare.take()
+            {
+                prepare().map_err(Placing::Prepare)?;
+            }
+            run_map_job(aspace_cap, job, from).map_err(|(index, e)| Placing::Map(index, e))
+        });
+        match placing
+        {
+            Ok(()) => return Ok(()),
+            Err(Placing::Prepare(e)) => return Err(MapRefusal::Map(e)),
+            Err(Placing::Map(index, e)) =>
+            {
+                if index != from
+                {
+                    (from, rounds) = (index, 0);
+                }
+                fund_or_refuse(held, target, pending, e, rounds)?;
+                rounds = rounds.saturating_add(1);
+            }
+        }
+    }
 }
 
 /// Fund the page-table growth pool of the client address space of `target`
@@ -3766,93 +4159,79 @@ fn release_unmapped_chunk(l: &mut MemLedger, rec: NodeIdx, aspace_cap: u64, fram
 }
 
 /// Serve the span of `target` in the region `reg`, `access` being the fault's
-/// access bits: back it ([`back_span`]), or, in an attachment, map its origin
-/// or give a written page a copy of its own ([`attachment_fault`]). Returns
-/// the run to record on the chunk, or `None` when the fault needs none.
+/// access bits: back it ([`back_fault_span`]), or, in an attachment, map its
+/// origin or give a written page a copy of its own ([`attachment_fault`]).
+/// Zeroing, copying and every map into the client run with G released; G is
+/// held on return, for the turn's tail.
 ///
 /// # Errors
 /// The [`FaultDecline`] and its detail word ([`decline_fault`]).
 fn serve_span(
-    l: &mut MemLedger,
+    held: &mut Held,
     target: &FaultTarget,
     region: &DemandRegion,
     reg: NodeIdx,
     access: u64,
     span_pages: u32,
-) -> Result<Option<FrameDesc>, (FaultDecline, u64)>
+) -> Result<(), (FaultDecline, u64)>
 {
-    match l.attachment(reg)
+    match held.attachment(reg)
     {
-        Some(att) => attachment_fault(l, target, region, att, access, span_pages),
-        None => back_span(l, target, span_pages).map(Some),
+        Some(att) => attachment_fault(held, target, region, reg, att, access, span_pages),
+        None => back_fault_span(held, target, reg, span_pages, Fill::Zero, None),
     }
 }
 
-/// Serve a fault in the attachment `att` (services/memmgr/docs/memory-pool.md
-/// § Memory objects), `access` being the fault's access bits. A read maps the
-/// origin's pages over the span read-only ([`map_origin`]) and asks for no
-/// record (`None`). A write, which only a private attachment admits, gives the
-/// page a copy of its object page ([`copy_object_page`]), or, for the zero
-/// object, backs the span as a committed region's fault does, once the
-/// zero-frame leaves in the span are gone; either returns the run for the
-/// caller to record on its chunk.
+/// Serve a fault in the attachment `att`, the region `reg`
+/// (services/memmgr/docs/memory-pool.md § Memory objects), `access` being the
+/// fault's access bits. A read maps the origin's pages over the span read-only
+/// ([`map_origin_released`]) and records nothing. A write, which only a
+/// private attachment admits, gives the page a copy of its object page
+/// ([`copy_object_page`]), or, for the zero object, backs the span as a
+/// committed region's fault does, once the zero-frame leaves in the span are
+/// unmapped; either records the run on its chunk ([`back_fault_span`]).
 ///
 /// # Errors
 /// The [`FaultDecline`] and its detail word ([`decline_fault`]).
 fn attachment_fault(
-    l: &mut MemLedger,
+    held: &mut Held,
     target: &FaultTarget,
     region: &DemandRegion,
+    reg: NodeIdx,
     att: Attachment,
     access: u64,
     span_pages: u32,
-) -> Result<Option<FrameDesc>, (FaultDecline, u64)>
+) -> Result<(), (FaultDecline, u64)>
 {
     if access & FAULT_ACCESS_WRITE == 0
     {
-        return map_origin(l, target, region, att).map(|_| None);
+        return map_origin_released(held, target, region, att).map(|_| ());
     }
-    if l.zero_frame(att.object).is_none()
+    if held.zero_frame(att.object).is_none()
     {
-        return copy_object_page(l, target, region, att).map(Some);
+        return copy_object_page(held, target, region, reg, att);
     }
-    // The span's pages map its zero frame or nothing. Unmap them first: the
-    // unmap invalidates each leaf on every CPU before it returns, so no thread
-    // of the process reads the zero frame through a stale entry where the run
-    // is then mapped writable.
-    // SAFETY: `aspace_cap` is a client address space procmgr delegated
-    // (`DELEGATE_ASPACE`), never memmgr's own, so the unmap changes nothing
-    // memmgr runs on.
-    unsafe { syscall::mem_unmap(target.aspace_cap, target.span.0, u64::from(span_pages)) }
-        .map_err(|e| (FaultDecline::MapFailed, e.unsigned_abs()))?;
-    back_span(l, target, span_pages).map(Some)
+    // The span's pages map its zero frame or nothing: they are unmapped
+    // before the run is mapped writable there.
+    let span = (target.span.0, u64::from(span_pages));
+    back_fault_span(held, target, reg, span_pages, Fill::Zero, Some(span))
 }
 
-/// Map the origin of the attachment `att` read-only over the part of the
-/// faulting page's chunk no write has copied (`target.span`): the pages of it
-/// that the object frame holding the faulting page holds, in one map, or the
-/// attachment's zero frame at each of its pages for the zero object. The map
-/// goes through a cap derived from memmgr's with the map right alone, deleted
-/// after it, and for an executable attachment the execute right too, mapped
-/// readable and executable. A leaf records the write and execute rights of the
-/// cap it was mapped through as its grant, so no leaf of an attachment's
-/// origin carries the write right, and `SYS_MEM_PROTECT` cannot make a page
-/// other processes map writable. An executable attachment's leaf carries the
-/// execute right, which lets a text write of `SYS_THREAD_WRITE_MEM` patch a
-/// read-only page whose frame no other leaf maps; memmgr's own view of every
-/// object frame is that other leaf, so the write is refused
-/// (services/memmgr/docs/memory-pool.md § Memory objects, Own view). The
-/// kernel keeps the mapping after the cap goes. Returns the end of the pages
-/// it mapped.
+/// The maps of the origin of the attachment `att` over the part of the
+/// faulting page's chunk no write has copied (`target.span`), through the cap
+/// they map (its frame's or its zero frame's, not yet derived), and the rights
+/// of the cap derived for them: the pages of it that the object frame holding
+/// the faulting page holds, in one step, or the attachment's zero frame at
+/// each of its pages for the zero object ([`map_origin`]).
 ///
 /// # Errors
-/// The [`FaultDecline`] and its detail word ([`decline_fault`]).
-fn map_origin(
-    l: &mut MemLedger,
+/// [`FaultDecline::NoRegion`] when no frame of the object holds the page.
+fn origin_job(
+    l: &MemLedger,
     target: &FaultTarget,
     region: &DemandRegion,
     att: Attachment,
-) -> Result<u64, (FaultDecline, u64)>
+) -> Result<(MapJob, u64), (FaultDecline, u64)>
 {
     let (start, end) = target.span;
     let (cap, offset, va, pages, step) = if let Some(zero) = l.zero_frame(att.object)
@@ -3890,96 +4269,175 @@ fn map_origin(
     {
         (syscall::RIGHTS_MEM_MAP_RX, MAP_READ | MAP_EXECUTABLE)
     };
-    let map_cap = syscall::cap_derive(cap, rights)
-        .map_err(|e| (FaultDecline::MapFailed, e.unsigned_abs()))?;
-    let mut mapped = Ok(());
-    let mut done: u64 = 0;
-    while done < pages && mapped.is_ok()
-    {
-        let frame = FrameDesc {
-            cap_slot: map_cap,
-            // A step is at most a chunk's pages.
-            page_count: u32::try_from(step).unwrap_or(1),
-            phys_base: 0,
-            va: va.saturating_add(done.saturating_mul(PAGE_SIZE)),
-            region_id: NO_REGION_ID,
-            charge: NODE_NULL,
-        };
-        mapped = map_client(l, target, &frame, offset, prot).map_err(|r| r.decline());
-        done = done.saturating_add(step);
-    }
-    let _ = syscall::cap_delete(map_cap);
-    mapped.map(|()| va.saturating_add(pages.saturating_mul(PAGE_SIZE)))
+    let job = MapJob {
+        cap,
+        va,
+        offset,
+        pages,
+        step,
+        prot,
+    };
+    Ok((job, rights))
 }
 
-/// Give the faulting page of the private attachment `att` a copy of its
-/// object page, for a write: draw one page from the region's commitment
-/// ([`select_fault_run`]), have the kernel copy the object page into it
-/// (`SYS_MEMORY_WRITE`),
-/// unmap the page's read-only leaf from the process, and map the copy with the
-/// region's protection. The unmap invalidates the leaf on every CPU before it
-/// returns, so no thread of the process reads the object page there once the
-/// copy is mapped writable (services/memmgr/docs/memory-pool.md § Memory
-/// objects). Returns the copy's run for the caller to record on its chunk.
+/// Map the origin of the attachment `att` read-only over the part of the
+/// faulting page's chunk no write has copied (`target.span`), under G
+/// ([`origin_job`]), for `MAKE_RESIDENT` ([`resident_origin`]). The map
+/// goes through a cap derived from memmgr's with the map right alone, deleted
+/// after it, and for an executable attachment the execute right too, mapped
+/// readable and executable. A leaf records the write and execute rights of the
+/// cap it was mapped through as its grant, so no leaf of an attachment's
+/// origin carries the write right, and `SYS_MEM_PROTECT` cannot make a page
+/// other processes map writable. An executable attachment's leaf carries the
+/// execute right, which lets a text write of `SYS_THREAD_WRITE_MEM` patch a
+/// read-only page whose frame no other leaf maps; memmgr's own view of every
+/// object frame is that other leaf, so the write is refused
+/// (services/memmgr/docs/memory-pool.md § Memory objects, Own view). The
+/// kernel keeps the mapping after the cap goes. Returns the end of the pages
+/// it mapped.
+///
+/// # Errors
+/// The [`FaultDecline`] and its detail word ([`decline_fault`]).
+fn map_origin(
+    l: &mut MemLedger,
+    target: &FaultTarget,
+    region: &DemandRegion,
+    att: Attachment,
+) -> Result<u64, (FaultDecline, u64)>
+{
+    let (mut job, rights) = origin_job(l, target, region, att)?;
+    let end = job.va.saturating_add(job.pages.saturating_mul(PAGE_SIZE));
+    job.cap = syscall::cap_derive(job.cap, rights)
+        .map_err(|e| (FaultDecline::MapFailed, e.unsigned_abs()))?;
+    let mapped = map_job_locked(l, target, &job, map_pending(target, job.step));
+    let _ = syscall::cap_delete(job.cap);
+    mapped.map(|()| end).map_err(|r| r.decline())
+}
+
+/// Map the origin of the attachment `att` as [`map_origin`] does, for a
+/// fault: the maps run with G released ([`place_released`]); the cap they
+/// map through is derived and deleted under G. Returns the end of the pages
+/// it mapped.
+///
+/// # Errors
+/// The [`FaultDecline`] and its detail word ([`decline_fault`]).
+fn map_origin_released(
+    held: &mut Held,
+    target: &FaultTarget,
+    region: &DemandRegion,
+    att: Attachment,
+) -> Result<u64, (FaultDecline, u64)>
+{
+    let (mut job, rights) = origin_job(held, target, region, att)?;
+    let end = job.va.saturating_add(job.pages.saturating_mul(PAGE_SIZE));
+    job.cap = syscall::cap_derive(job.cap, rights)
+        .map_err(|e| (FaultDecline::MapFailed, e.unsigned_abs()))?;
+    let mapped = place_released(held, target, &job, map_pending(target, job.step), || Ok(()));
+    let _ = syscall::cap_delete(job.cap);
+    mapped.map(|()| end).map_err(|r| r.decline())
+}
+
+/// Give the faulting page of the private attachment `att`, the region `reg`,
+/// a copy of its object page, for a write: draw one page from the region's
+/// commitment ([`select_fault_run`]) and record it on the page's chunk, then
+/// with G released have the kernel copy the object page into it
+/// (`SYS_MEMORY_WRITE`), unmap the page's read-only leaf from the process,
+/// and map the copy with the region's protection ([`back_fault_span`]). The
+/// unmap invalidates the leaf on every CPU before it returns, so no thread of
+/// the process reads the object page there once the copy is mapped writable
+/// (services/memmgr/docs/memory-pool.md § Memory objects).
 ///
 /// # Errors
 /// The [`FaultDecline`] and its detail word ([`decline_fault`]).
 fn copy_object_page(
+    held: &mut Held,
+    target: &FaultTarget,
+    region: &DemandRegion,
+    reg: NodeIdx,
+    att: Attachment,
+) -> Result<(), (FaultDecline, u64)>
+{
+    let src_va = object_page_va(held, target, region, att)?;
+    back_fault_span(
+        held,
+        target,
+        reg,
+        1,
+        Fill::Copy(src_va),
+        Some((target.page_base, 1)),
+    )
+}
+
+/// The faulting page's object page in memmgr's own view of the object of the
+/// attachment `att`: a page of the frame that holds it, whose `va` is its
+/// first page in the view, mapped until the object retires.
+///
+/// # Errors
+/// [`FaultDecline::NoRegion`] when no frame of the object holds the page,
+/// which an attachment, lying inside its object, never meets.
+fn object_page_va(
+    l: &MemLedger,
+    target: &FaultTarget,
+    region: &DemandRegion,
+    att: Attachment,
+) -> Result<u64, (FaultDecline, u64)>
+{
+    let page = target.page_base.saturating_sub(region.va_base) / PAGE_SIZE;
+    let (source, off) = l
+        .object_frame(att.object, att.first_page.saturating_add(page))
+        .ok_or((FaultDecline::NoRegion, 0))?;
+    // `off` is below the frame's page count.
+    Ok(source.va.saturating_add(off.saturating_mul(PAGE_SIZE)))
+}
+
+/// Give the page `target.page_base` of the private attachment `att` a page of
+/// its own under G, for `MAKE_PRIVATE` ([`make_page_private`]): as a write
+/// fault there does ([`attachment_fault`]), a copy of its object page, or
+/// zeroes for the zero object, written into one page of the region's
+/// commitment, the page's read-only leaf unmapped, and the page mapped with
+/// the region's protection ([`back_span_with`]). Returns the run for the
+/// caller to record on its chunk.
+///
+/// # Errors
+/// The [`FaultDecline`] and its detail word ([`decline_fault`]).
+fn private_copy_locked(
     l: &mut MemLedger,
     target: &FaultTarget,
     region: &DemandRegion,
     att: Attachment,
 ) -> Result<FrameDesc, (FaultDecline, u64)>
 {
-    let page = target.page_base.saturating_sub(region.va_base) / PAGE_SIZE;
-    // As in [`map_origin`], a frame of the object holds the page.
-    let (source, off) = l
-        .object_frame(att.object, att.first_page.saturating_add(page))
-        .ok_or((FaultDecline::NoRegion, 0))?;
-    let grant = select_fault_run(l, target, 1).map_err(|reason| (reason, 0))?;
-    let (outer, pages, phys) = grant.entries[0];
-    let run = FreeRun {
-        cap_slot: outer,
-        page_count: u64::from(pages),
-        phys_base: phys,
+    let (aspace_cap, page_base) = (target.aspace_cap, target.page_base);
+    let source = if l.zero_frame(att.object).is_some()
+    {
+        None
+    }
+    else
+    {
+        Some(object_page_va(l, target, region, att)?)
     };
-    // The copy writes the whole page, so it needs no zero. The kernel writes
-    // it (`SYS_MEMORY_WRITE`): memmgr maps no frame to write it.
-    let src_va = source.va.saturating_add(off.saturating_mul(PAGE_SIZE));
-    // SAFETY: `outer` is a run just taken from the free pool, which memmgr
-    // maps nowhere in its own address space, so the write changes no memory
-    // memmgr reads. `source` is a frame of the object the attachment holds,
-    // whose `va` is its first page in memmgr's own view and `off` is below
-    // its page count, so `src_va` is a page of the view, which the kernel
-    // reads, mapped until the object retires, which no attached object does
-    // this turn.
-    if let Err(e) = unsafe { syscall::memory_write_all(outer, 0, 1, src_va) }
-    {
-        insert_run(l, run);
-        return Err((FaultDecline::MapFailed, e.unsigned_abs()));
-    }
-    // SAFETY: `aspace_cap` is a client address space procmgr delegated
-    // (`DELEGATE_ASPACE`), never memmgr's own, so the unmap changes nothing
-    // memmgr runs on.
-    if let Err(e) = unsafe { syscall::mem_unmap(target.aspace_cap, target.page_base, 1) }
-    {
-        insert_run(l, run);
-        return Err((FaultDecline::MapFailed, e.unsigned_abs()));
-    }
-    let frame = FrameDesc {
-        cap_slot: outer,
-        page_count: pages,
-        phys_base: phys,
-        va: target.page_base,
-        region_id: NO_REGION_ID,
-        charge: NODE_NULL,
-    };
-    if let Err(refusal) = map_client_chunk(l, target, &frame)
-    {
-        release_unmapped_chunk(l, target.rec, target.aspace_cap, frame);
-        return Err(refusal.decline());
-    }
-    Ok(frame)
+    back_span_with(l, target, 1, |_, cap, _, pages| {
+        match source
+        {
+            Some(src_va) =>
+            {
+                // SAFETY: as in [`back_fault_span`]'s copy: `cap` is a run
+                // just taken from the free pool, mapped nowhere in memmgr's
+                // address space, and `src_va` a page of memmgr's own view of
+                // a frame of the attached object.
+                unsafe { syscall::memory_write_all(cap, 0, 1, src_va) }?;
+            }
+            None => zero_run(cap, u64::from(pages))?,
+        }
+        // The unmap invalidates the leaf on every CPU before it returns, so no
+        // thread of the process reads the old page once the run is mapped
+        // writable there.
+        // SAFETY: `aspace_cap` is a client address space procmgr delegated
+        // (`DELEGATE_ASPACE`), never memmgr's own, so the unmap changes
+        // nothing memmgr runs on.
+        unsafe { syscall::mem_unmap(aspace_cap, page_base, 1) }?;
+        Ok(())
+    })
 }
 
 /// Total pages of RAM memmgr owns: every page it has taken ownership of since
@@ -4092,6 +4550,13 @@ fn signal_pressure(held: &mut Held, answer: &mut Answer)
         open = draw_open(held);
     }
     let l: &mut MemLedger = held;
+    // Below NORMAL the cached runs go back to the pool, where every
+    // selection reaches them (§ Per-CPU caches).
+    if level != PressureLevel::Normal && l.pool.listed_pages() > 0
+    {
+        l.pool.drain_caches(&mut l.arena);
+        coalesce(l);
+    }
     if open
     {
         // A committed draw short from here on is noted again.
@@ -5199,6 +5664,9 @@ struct Answer
     ipc_buf: *mut u64,
     /// This thread's chunk buffer ([`Self::new`]'s contract).
     chunk_buf: *mut ChunkBuf,
+    /// This thread's cache of free demand-chunk runs (`free_pool::FreePool`),
+    /// [`NODE_NULL`] while it has none.
+    cache: NodeIdx,
 }
 
 impl Answer
@@ -5223,6 +5691,7 @@ impl Answer
             ep,
             ipc_buf,
             chunk_buf,
+            cache: NODE_NULL,
         }
     }
 
@@ -5320,6 +5789,7 @@ impl Answer
         mut held: Held,
         timeout_ms: u64,
         req: &mut IpcMessage,
+        self_cspace: u64,
     ) -> Result<(), i64>
     {
         if self.undo.is_some() || self.named.is_some()
@@ -5330,6 +5800,18 @@ impl Answer
         // G before the stripe: the reverse of the order they are taken in.
         drop(held);
         self.stripe = None;
+        if cspace_short(self_cspace)
+        {
+            // As a tail step with work to do, the top-up sends the reply
+            // first, alone; it has no undo and names no cap, which went
+            // above, so the send needs neither G nor the stripe.
+            if self.reply.is_set()
+            {
+                // SAFETY: as in flush.
+                unsafe { self.reply.flush(self.ep, self.ipc_buf) };
+            }
+            hold_cspace_headroom(self_cspace);
+        }
         // SAFETY: as in flush.
         unsafe {
             ipc::serve::next_request_timeout(
@@ -5369,15 +5851,17 @@ impl Answer
 /// covers a full reply's worth of grants many times over.
 const CSPACE_LOW_WATER: u64 = 256;
 
-/// The headroom [`hold_cspace_headroom`] keeps: [`CSPACE_LOW_WATER`], and a
-/// message's caps for every receive thread, since each receive in flight may
-/// land one message's caps in memmgr's `CSpace` whatever the others take.
+/// The headroom [`hold_cspace_headroom`] keeps: [`CSPACE_LOW_WATER`], and for
+/// every receive thread a message's caps, since each receive in flight may
+/// land one message's caps in memmgr's `CSpace` whatever the others take,
+/// and the splits of a cache refill, which runs with G released
+/// ([`refill_cache`]).
 fn cspace_low_water() -> u64
 {
-    CSPACE_LOW_WATER.saturating_add(
-        syscall_abi::CSPACE_IPC_RECV_RESERVE
-            .saturating_mul(RECEIVE_THREADS.load(Ordering::Relaxed)),
-    )
+    let per_thread =
+        syscall_abi::CSPACE_IPC_RECV_RESERVE.saturating_add(u64::from(free_pool::CACHE_CHUNKS_MAX));
+    CSPACE_LOW_WATER
+        .saturating_add(per_thread.saturating_mul(RECEIVE_THREADS.load(Ordering::Relaxed)))
 }
 
 /// Pool pages one top-up donates (`CSPACE_SLOTS_PER_PAGE` slots each).
@@ -5407,14 +5891,16 @@ fn cspace_headroom(self_cspace: u64) -> u64
 /// for this memory, which is why it funds itself from its own pool. A
 /// failed top-up (no contiguous run, or the augment refused) is retried
 /// before the next receive; a refused augment returns the frame to the pool.
-fn hold_cspace_headroom(held: &mut Held, self_cspace: u64, answer: &mut Answer)
+///
+/// The headroom is read with G released, after the turn's request and tail
+/// have taken their slots and before the next receive
+/// ([`Answer::next_request`], [`cspace_short`]), so a turn holds G across
+/// none of its reads; G is taken here only for a top-up.
+fn hold_cspace_headroom(self_cspace: u64)
 {
-    if !cspace_short(self_cspace)
-    {
-        return;
-    }
-    answer.flush(held);
-    top_up_cspace(held, self_cspace);
+    let mut held = lock_ledger();
+    top_up_cspace(&mut held, self_cspace);
+    signal_limits(&held);
 }
 
 /// Whether memmgr's own `CSpace` `self_cspace` is below the headroom
@@ -5590,7 +6076,7 @@ fn contract_cap_count(opcode: u64, attached: usize) -> usize
     }
 }
 
-fn dispatch(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer, boot: &InitBootstrap)
+fn dispatch(held: &mut Held, req: &IpcMessage, answer: &mut Answer, boot: &InitBootstrap)
 {
     // Every cap a message carries has landed in memmgr's CSpace. Delete each
     // one the label's contract does not hand to its handler before the
@@ -5607,9 +6093,10 @@ fn dispatch(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer, boot: &Ini
     if req.label == syscall_abi::FAULT_LABEL
     {
         delete_caps(attached);
-        handle_fault(l, req, answer);
+        handle_fault(held, req, answer);
         return;
     }
+    let l: &mut MemLedger = held;
     let opcode = req.label & 0xFFFF;
     let (kept, stray) = attached.split_at(contract_cap_count(opcode, attached.len()));
     delete_caps(stray);
@@ -6047,6 +6534,58 @@ fn map_chunk_buf(l: &mut MemLedger, cpu: u64) -> Option<*mut ChunkBuf>
     Some(va as *mut ChunkBuf)
 }
 
+/// A cache of free demand-chunk runs for the calling receive thread
+/// (services/memmgr/docs/memory-pool.md § Per-CPU caches), made when the
+/// thread starts to serve; [`NODE_NULL`] when the arena has no slot for
+/// it, and the thread's faults then take every run from the pool.
+fn add_cache() -> NodeIdx
+{
+    let mut held = lock_ledger();
+    let l: &mut MemLedger = &mut held;
+    if !ensure_slots(l, 1)
+    {
+        return NODE_NULL;
+    }
+    l.pool.add_cache(&mut l.arena).unwrap_or(NODE_NULL)
+}
+
+/// Refill this thread's cache of free demand-chunk runs when it holds half
+/// its bound or fewer (`free_pool::cache_bound`) and the pool is at NORMAL
+/// (services/memmgr/docs/memory-pool.md § Per-CPU caches): the reply goes
+/// first, alone ([`Answer::flush`]); under G one run of the cache's room
+/// leaves the pool, counted as cached, so the free pages, the pressure level
+/// and every admission read the same before and after; G is released for its
+/// splits into chunk runs; under G again they are filed on the cache, and
+/// what a drain since, a refused split or a full arena leaves goes back to
+/// the pool.
+fn refill_cache(held: &mut Held, answer: &mut Answer)
+{
+    let cache = answer.cache;
+    if cache == NODE_NULL || current_pressure() != PressureLevel::Normal
+    {
+        return;
+    }
+    let bound = free_pool::cache_bound(pool_total_pages(), RECEIVE_THREADS.load(Ordering::Relaxed));
+    if bound == 0 || held.pool.cache_len(&held.arena, cache) > bound / 2
+    {
+        return;
+    }
+    answer.flush(held);
+    let l: &mut MemLedger = held;
+    let Some(refill) = l.pool.begin_refill(&mut l.arena, cache, bound, split)
+    else
+    {
+        return;
+    };
+    let mut runs = release_for(held, || refill.split(split));
+    let l: &mut MemLedger = held;
+    l.pool.end_refill(&mut l.arena, cache, bound, &mut runs);
+    while let Some(run) = runs.pop()
+    {
+        insert_run(l, run);
+    }
+}
+
 /// A receive thread other than the main one: register its IPC buffer page,
 /// `ipc_page`, and serve, with the chunk buffer of its slot.
 extern "C" fn receive_entry(ipc_page: u64) -> !
@@ -6092,6 +6631,7 @@ fn serve(
     // chunk_buf its chunk buffer, mapped for it alone, and the answer stays on
     // this thread, the only one that sends through it.
     let mut answer = unsafe { Answer::new(boot.service_ep, ipc_buf, chunk_buf) };
+    answer.cache = add_cache();
     // The request buffer every receive reads into, valid while `has_req`.
     let mut req = IpcMessage::new(0);
     let mut has_req = false;
@@ -6106,15 +6646,16 @@ fn serve(
             dispatch(&mut held, &req, &mut answer, boot);
             retire_objects(&mut held, &mut answer);
         }
-        // A failed receive's turn is the top-up alone, before the retry.
+        // A failed receive's turn is the pressure step alone, and the
+        // headroom top-up before the retry (`Answer::next_request`).
         if received
         {
             evict::turn(&mut held, &mut answer);
         }
-        hold_cspace_headroom(&mut held, boot.self_cspace, &mut answer);
-        // After the top-up, which draws on the free pool too, so the level a
-        // registrant reads is the one the next receive starts from.
         signal_pressure(&mut held, &mut answer);
+        // After the pressure step, which drains the caches when the level
+        // left NORMAL, so a refill starts only at NORMAL.
+        refill_cache(&mut held, &mut answer);
         let wait = if evict::in_flight() || evict::clocking()
         {
             reclaim_wait_ms
@@ -6123,7 +6664,7 @@ fn serve(
         {
             0
         };
-        let got = answer.next_request(held, wait, &mut req);
+        let got = answer.next_request(held, wait, &mut req, boot.self_cspace);
         received = true;
         has_req = match got
         {

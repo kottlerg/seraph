@@ -237,7 +237,8 @@ The remaining constants are tuning values that bound no capacity:
 | Constant | Value | Role |
 |---|---|---|
 | `DEMAND_CHUNK_PAGES` | 16 | Pages one demand fault backs on an unfragmented pool; on a fragmented one, as many as the largest free run holds. Also the unit `SHRINK_REGION` and `DISCARD_RANGE` take, which clients read as `memmgr_labels::DEMAND_CHUNK_BYTES` |
-| `CSPACE_LOW_WATER`, `CSPACE_TOPUP_PAGES` | 256 slots plus `CSPACE_IPC_RECV_RESERVE` per receive thread, 16 pages | `CSpace` self-funding mark and step |
+| `CSPACE_LOW_WATER`, `CSPACE_TOPUP_PAGES` | 256 slots plus `CSPACE_IPC_RECV_RESERVE` and `CACHE_CHUNKS_MAX` per receive thread, 16 pages | `CSpace` self-funding mark and step |
+| `CACHE_CHUNKS_MAX`, `CACHE_POOL_SHARE` | 32 runs, 128 | A receive thread's cache of free demand-chunk runs holds at most the lesser of 32 runs and `pool_total / (128 * threads * DEMAND_CHUNK_PAGES)`, so all the caches together hold at most a 128th of the pool ([`docs/memory-pool.md`](docs/memory-pool.md) § Per-CPU caches) |
 | `ASPACE_TOPUP_PAGES`, `PT_FUND_ROUNDS` | 4 pages, 4 rounds | Page-table funding step, and retries per leaf-table window of a map, for memmgr's own maps and a demand fault's map into a process |
 | `MAX_LOAD` | 2 | Mean index chain length before a bucket split |
 | `ARENA_RETURN_RESERVE` | 1 slot | Arena slot kept for last-resort returns of a run to the pool |

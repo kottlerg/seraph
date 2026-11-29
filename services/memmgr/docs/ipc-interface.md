@@ -619,6 +619,13 @@ universal — returns aggregate counts only, no caps and no state change.
 | data[20] | `metadata_bytes` — subset of `pool_total_bytes` memmgr holds as its own metadata, charged to no node: its arena's pages, its process index's and its swap slot map's, the zero frames it keeps, its receive threads' runs, and the pages it retyped into its own page tables, `CSpace` growth and eviction worker ([`memory-pool.md`](memory-pool.md#metadata-arena) § Metadata Arena); none goes back to the free runs but a zero frame a refused request took |
 | data[21] | `held_bytes` — subset of `pool_total_bytes` the frame records of processes and memory objects hold, each charged to a budget node: grants and page-table donations, the runs backing regions, a copy a make-private drew, and an object's frames; a run on the deferred list or in the store is not counted ([`memory-pool.md`](memory-pool.md#per-process-tracking) § Per-Process Tracking) |
 | data[22] | `draw_short` — 1 while a committed draw has found too few free pages since the draw room (`data[16]`) last opened, which keeps memmgr evicting for frames until it opens again, and 0 from the turn that ends with it open; read with `data[16]` in the one reply. It is that latch alone: with it 0, memmgr may still evict while `data[3]` is below `data[8]` ([`memory-pool.md`](memory-pool.md#commit) § Commit, Overcommit) |
+| data[23] | `cached_bytes` — subset of `data[3]` the receive threads' caches hold: free runs of exactly `DEMAND_CHUNK_PAGES` pages, owned, mapped nowhere and charged to no node, a multiple of `DEMAND_CHUNK_BYTES`; drained into the free runs below `PRESSURE_NORMAL` and before a selection fails ([`memory-pool.md`](memory-pool.md#per-cpu-caches) § Per-CPU caches) |
+| data[24] | `ledger_contended` — the takes of memmgr's ledger lock that found it held, a count that only moves up, wrapping ([`memory-pool.md`](memory-pool.md#concurrency) § Concurrency) |
+| data[25] | `ledger_spins` — the spin iterations those takes made until the lock served them, a count that only moves up, wrapping |
+| data[26] | `stripe_contended` — the takes of a per-process stripe lock that found it held, a count that only moves up, wrapping |
+| data[27] | `stripe_spins` — the spin iterations those takes made, a count that only moves up, wrapping |
+| data[28] | `restores` — the times memmgr made an evicted chunk resident with its ledger lock held for the whole restore, for a fault or a `SWAP_RESTORE`, a count that only moves up, wrapping ([`memory-pool.md`](memory-pool.md#concurrency) § Concurrency) |
+| data[29] | `restore_held_us` — the microseconds the ledger lock was held across those restores, a sum that only moves up, wrapping |
 
 The all-RAM-accounted identity is `data[0] == data[1] + data[2]`: every page
 is either fixed kernel reserve or in memmgr's pool. `pool_total` counts owned
@@ -679,7 +686,12 @@ the pages in no account do not rise while it loses none; a reader that finds
 them above an earlier read once eviction has settled (`data[9]` and `data[10]`
 zero) has found pages memmgr lost. Each of the five accounts is kept as a
 running sum, so the reply costs no walk.
-`data[3]` to `data[22]` are appended after the identity terms;
+`cached_bytes` (`data[23]`) is part of `data[3]`, so no identity above moves
+when a free run enters or leaves a cache. `data[24]` to `data[29]` measure
+memmgr's locks: a reader takes two replies around a workload and reads the
+differences, the lock waits against the faults served and the restores'
+hold against the time elapsed.
+`data[3]` to `data[29]` are appended after the identity terms;
 readers needing only the identity may ignore them.
 
 ### Label 7: `REGISTER_REGION`

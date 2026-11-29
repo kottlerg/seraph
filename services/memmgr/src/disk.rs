@@ -665,7 +665,13 @@ fn handle_restore(l: &mut MemLedger, req: &IpcMessage, caps: &[u64], answer: &mu
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
         return;
     };
+    let start = crate::elapsed_us();
     let (label, word) = restore(l, req.word(0), cap, answer.chunk_buf());
+    // A restore that reached the chunk ran under G whole (`crate::RESTORES`).
+    if label == memmgr_errors::SUCCESS || label == memmgr_errors::RESTORE_DECLINED
+    {
+        crate::count_restore(start);
+    }
     reply_with_cap(answer, label, &[word], cap);
 }
 

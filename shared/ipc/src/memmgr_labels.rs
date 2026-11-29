@@ -269,6 +269,14 @@ pub const DONATE_MEMORY_CAPS: u64 = 5;
 ///   ends with it open. It is that latch alone: with it 0, memmgr may still
 ///   evict while `data[3]` is below `data[8]`. Read with `data[16]` in one
 ///   reply, which crashd's hold reads to re-ask a held commit overrun.
+/// * `data[23]` — `cached_bytes`: the part of `data[3]` the receive
+///   threads' caches of free demand-chunk runs hold.
+/// * `data[24]`, `data[25]` — the takes of memmgr's ledger lock that
+///   found it held, and their spin iterations; `data[26]`, `data[27]` the
+///   same for its per-process stripe locks. Counts that only move up.
+/// * `data[28]`, `data[29]` — the restores of evicted chunks memmgr made
+///   with its ledger lock held throughout, and the microseconds it held it
+///   across them. Counts that only move up.
 ///
 /// The pages in no account are `data[2]` less `data[3]`, `data[4]`,
 /// `data[9]`, `data[20]` and `data[21]`. memmgr keeps each page it owns
@@ -277,7 +285,7 @@ pub const DONATE_MEMORY_CAPS: u64 = 5;
 /// The all-RAM-accounted identity is `data[0] == data[1] + data[2]`: every
 /// page of RAM is either fixed kernel reserve or in memmgr's pool, with no
 /// invisible residue. A nonzero `data[0] - data[1] - data[2]` is leaked
-/// "dark" memory. `data[3]` to `data[22]` are appended fields — readers
+/// "dark" memory. `data[3]` to `data[29]` are appended fields — readers
 /// needing only the identity may ignore them.
 pub const QUERY_POOL_STATUS: u64 = 6;
 /// Register a demand-paged anonymous region for the calling process.

@@ -548,6 +548,7 @@ fn demand_fault_concurrent_phase(_: &Caps)
         .expect("demand_fault_concurrent: CPU count");
     let procs = cpus.clamp(2, 8);
     let baseline = super::swap::phase_baseline(CONCURRENT_PHASE);
+    let mut cached_seen: u64 = 0;
     let mut storm: Vec<Storming> = (0..procs).map(Storming::spawn).collect();
     for p in &mut storm
     {
@@ -574,6 +575,18 @@ fn demand_fault_concurrent_phase(_: &Caps)
         {
             p.expect(b'd');
         }
+        cached_seen = cached_seen.max(check_cached(cpus));
+    }
+    // A pool at NORMAL with room for a chunk in every CPU's cache refills a
+    // cache after the faults of a round (services/memmgr/docs/memory-pool.md
+    // § Per-CPU caches).
+    let status = super::swap::pool();
+    if status.level == ipc::memmgr_labels::PRESSURE_NORMAL && cache_room(status.total, cpus)
+    {
+        assert!(
+            cached_seen > 0,
+            "{CONCURRENT_PHASE}: no cached run after {CONCURRENT_ROUNDS} rounds of faults"
+        );
     }
     for p in &mut storm
     {
@@ -592,10 +605,42 @@ fn demand_fault_concurrent_phase(_: &Caps)
         );
     }
     super::swap::settle(CONCURRENT_PHASE, Some(&baseline));
+    check_cached(cpus);
     std::os::seraph::log!(
         "demand_fault_concurrent phase passed: procs={procs} threads={CONCURRENT_THREADS} \
-         rounds={CONCURRENT_ROUNDS} chunks={CONCURRENT_CHUNKS}"
+         rounds={CONCURRENT_ROUNDS} chunks={CONCURRENT_CHUNKS} cached={cached_seen}"
     );
+}
+
+/// The share of memmgr's pool its receive threads' caches hold at most, as a
+/// divisor (`CACHE_POOL_SHARE`, services/memmgr/free-pool/src/pool/cache.rs).
+const CACHE_POOL_SHARE: u64 = 128;
+
+/// Whether a pool of `total` bytes has room for a chunk in the cache of each
+/// of `cpus` receive threads (`free_pool::cache_bound`).
+fn cache_room(total: u64, cpus: u32) -> bool
+{
+    let chunk_bytes = DEMAND_CHUNK_PAGES * syscall_abi::PAGE_SIZE;
+    let share = CACHE_POOL_SHARE
+        .saturating_mul(u64::from(cpus))
+        .saturating_mul(chunk_bytes);
+    total >= share
+}
+
+/// Check memmgr's cached free pages (`QUERY_POOL_STATUS` `data[23]`): whole
+/// chunks, which the free pages count, so no more than they are. Returns the
+/// cached bytes.
+fn check_cached(cpus: u32) -> u64
+{
+    let status = super::swap::pool();
+    let chunk_bytes = DEMAND_CHUNK_PAGES * syscall_abi::PAGE_SIZE;
+    assert!(
+        status.cached <= status.free && status.cached.is_multiple_of(chunk_bytes),
+        "{CONCURRENT_PHASE}: {} bytes cached against {} free on {cpus} CPUs",
+        status.cached,
+        status.free
+    );
+    status.cached
 }
 
 /// Pages memmgr backs per demand fault when a free run covers them

@@ -64,7 +64,10 @@ pub use ledger::{
     SWEEP_SPAN_CHUNKS, SealError, SwapError, Victim,
 };
 pub use object_va::ObjectVa;
-pub use pool::{Fit, FreePool, Grant, GrantEntry, MAX_GRANT_RUNS, SelectError};
+pub use pool::{
+    CACHE_CHUNKS_MAX, CACHE_POOL_SHARE, Fit, FreePool, Grant, GrantEntry, MAX_GRANT_RUNS, Refill,
+    RefillRuns, SelectError, cache_bound,
+};
 pub use pressure::{
     PRESSURE_BAND_DIVISOR, PRESSURE_LOW_DIVISOR, PressureBits, PressureLevel, PressureSignal, band,
     pressure_level,

@@ -2348,10 +2348,20 @@ own, a kernel stack above a guard page with its record in the per-CPU `SSE_HARTS
 CPU reports `unsupported`. The handler re-arms the counter on every overflow and calls
 `hardlockup::on_overflow`, which fires (`hardlockup::fires`, host-tested) when the interrupted
 context ran in kernel mode with interrupts masked and the CPU's own `tick_heartbeat` is older than
-`heartbeat_stall_ticks`, the heartbeat checks' grace. A CPU with interrupts enabled takes its timer
-and stamps its heartbeat, so an idle or a busy healthy CPU never fires, whatever its counter counts,
-and a fire needs a masked stretch of at least the grace. The period sets only when the check runs:
-a wedge is reported within one period after its grace runs out.
+twice `heartbeat_stall_ticks`, the heartbeat checks' grace (`hardlockup::stall_ticks`). A CPU with
+interrupts enabled takes its timer and stamps its heartbeat, so an idle or a busy healthy CPU never
+fires, whatever its counter counts, and a fire needs a masked stretch of at least twice the grace.
+The period sets only when the check runs: a wedge is reported within one period after its two
+graces run out.
+
+The second grace orders the detectors. A CPU wedged while another CPU still ticks is the heartbeat
+checks' to report, and they do within one sweep of their grace running out (at most
+ceil((n - 1) / 128) * 0.5 s, less than the grace at every CPU count); the hardlockup detector of
+the wedged CPU fires a grace after that, the same allowance for a starved observer as the grace
+itself gives, finds the latch claimed, and adds the CPU's own frame and its `hardlocked` line
+after their report. It is the first to report only a wedge no CPU observes: the all-CPU wedge, or
+an AP wedged together with the BSP, whose `ap_silence_check` is the only check that reads an AP's
+heartbeat.
 
 A CPU that fires prints its own frame (the interrupted pc and registers) and
 `watchdog: cpuN hardlocked (last=… now=…)`, once per CPU (`CpuDiag::hardlockup_reported`); the

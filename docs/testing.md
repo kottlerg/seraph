@@ -1281,10 +1281,15 @@ QEMU (the lines are 10.2's, CI's) counts the riscv64 cycle event in host time-st
 532-563). A period the kernel measured at a few GHz of host ticks then overflows some 600 s after it
 is armed, not 2 s. Under icount both count instructions and agree; on hardware the counter and its
 overflow are one. On a plain TCG boot, the halt boots' and every other cell's, the detector arms and
-fires late, never early: a fire needs the interrupted context in kernel mode with interrupts masked
-and the CPU's own heartbeat older than `heartbeat_stall_ticks`, read when the check runs, and the
-overflow's timing decides only when that is. A CPU that is not wedged, unmasked or with a fresh
-heartbeat, is not reported whenever the check runs. The boot log names whether the detector armed.
+fires no earlier than on hardware: a fire needs the interrupted context in kernel mode with
+interrupts masked and the CPU's own heartbeat older than twice `heartbeat_stall_ticks`, read when
+the check runs, and the overflow's timing decides only when that is. The halt boots' wedged hart,
+halted in `wfi`, does take its checks within a period in CI, so its detector reports it there
+too, after the heartbeat check's report, which the case requires: the second grace puts the
+observer's report first (detector 4 of [scheduling-internals.md § Softlockup
+Watchdog](../core/kernel/docs/scheduling-internals.md#softlockup-watchdog)). A CPU that is not
+wedged, unmasked or with a fresh heartbeat, is not reported whenever the check runs. The boot log
+names whether the detector armed.
 
 A gdbstub that cannot be reached, a CPU never found in the idle halt, or a missing report line fails
 the case. The host computes the verdict and kills QEMU, as for the `terminal` case. See

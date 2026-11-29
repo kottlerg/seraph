@@ -222,11 +222,15 @@ A capability revoked before the hold is mapped, and one whose region already hol
 object, cannot be mapped there, and `DMA_MAP` refuses it (`INVALID_REQUEST`). devmgr unmaps the
 hold, and then deletes its capability, only once the device can no longer reach the frames: after
 the IOMMU `UNMAP` for a confined device, once the table no longer holds the mapping for an
-unconfined one, and at a withdrawal on the terms below. Frames their lender has already released
-then leave the deferred list at memmgr's next recheck, which a `PROCESS_DIED`, a
-`RELEASE_MEMORY_CAPS` or an `UNREGISTER_REGION` makes, and any selection memmgr cannot otherwise
-satisfy makes first; no allocation is refused for them, but nothing bounds how long they wait on a
-system that makes no such request.
+unconfined one, and at a withdrawal on the terms below. A hold whose device may still reach the
+range at a point devmgr does not see stays for the rest of the boot: one whose IOMMU `MAP` or
+`UNMAP` a withdrawal overtook, and one whose `MAP` an instance of the IOMMU driver took and died
+before devmgr recorded its outcome, with no instance serving again to take it once more
+(§ IOMMU Driver Restart). Once devmgr unmaps a hold, frames their lender has already released
+leave the deferred list at memmgr's next recheck, which a `PROCESS_DIED`, a `RELEASE_MEMORY_CAPS`
+or an `UNREGISTER_REGION` makes, and any selection memmgr cannot otherwise satisfy makes first; no
+allocation is refused for them, but nothing bounds how long they wait on a system that makes no
+such request.
 
 No thread may ever run in the hold space: it would read every frame lent to a device, and an
 unmap there would have to stop the CPUs it ran on. devmgr keeps the space's only capability, with
@@ -255,8 +259,12 @@ A driver programs its device only with the device address of a DMA mapping of th
   both derive from the client's. From that revoke until the unregistration, and for a transfer in
   flight whose lent capability is revoked until its `DMA_UNMAP`, the frames stay mapped for the
   device and held in the hold space, out of memmgr's pool.
-  or once the Bus Master Enable read-back, the BAR revocation and the reset all confirm; otherwise
-  it keeps them for the rest of the boot, beside the driver's quarantined record.
+- **When the driver is gone.** A driver that dies mid-transfer, or exits after an unacknowledged
+  reset, leaves the mapping standing and its frames held, and its own capability goes with its
+  `CSpace`. When devmgr withdraws the device it unmaps the holds and deletes its mapping
+  capabilities only once the IOMMU blocks the device, or once the Bus Master Enable read-back, the
+  BAR revocation and the reset all confirm; otherwise it keeps both for the rest of the boot,
+  beside the driver's quarantined record.
 
 Where an IOMMU confines the device, devmgr's first act on taking it from its driver is to withdraw
 the device's DMA authorisation (§ DMA Authorisation), which blocks the device in the IOMMU (the

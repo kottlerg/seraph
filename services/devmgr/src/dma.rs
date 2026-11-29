@@ -254,9 +254,11 @@ fn release_hold(shared: &Shared, mapping: &Mapping)
     }
 }
 
-/// Keep `mapping`'s hold for the rest of the boot: a withdrawal raced its
-/// IOMMU call, so the IOMMU may map the range until the withdrawal's `BLOCK`
-/// lands, which this thread does not see.
+/// Keep `mapping`'s hold for the rest of the boot: the IOMMU may map the
+/// range at a point this thread does not see, until a withdrawal that raced
+/// its IOMMU call has its `BLOCK` land, or until a restart of the IOMMU
+/// driver commits after the instance that took the call died with its
+/// outcome unrecorded.
 fn keep_hold(badge: u64, mapping: &Mapping)
 {
     std::os::seraph::log!(
@@ -783,12 +785,17 @@ fn map(msg: &IpcMessage, cap: u64, shared: &Shared) -> Result<u64, u64>
     {
         Some(handle) => match install(shared, msg.badge, handle, &mapping)
         {
-            Ok(committed) => committed,
-            Err(code) =>
+            Installed::Committed => true,
+            Installed::Withdrawn => false,
+            Installed::Refused(code) =>
             {
-                // install aborted the mapping, as for a refused one.
                 release_hold(shared, &mapping);
                 return Err(code);
+            }
+            Installed::Unknown =>
+            {
+                keep_hold(msg.badge, &mapping);
+                return Err(devmgr_dma_errors::IOMMU_FAILED);
             }
         },
         None => lock(&shared.table).commit(msg.badge, mapping.device_addr),
@@ -843,10 +850,29 @@ fn faults(shared: &Shared, badge: u64) -> IpcMessage
         .build()
 }
 
+/// How [`install`] ended.
+enum Installed
+{
+    /// The range is installed and the mapping committed.
+    Committed,
+    /// The device was withdrawn while the call was in flight; the
+    /// withdrawal's `BLOCK` removes whatever the call installed.
+    Withdrawn,
+    /// Nothing is installed: an instance that still served refused the
+    /// range, with the `devmgr_dma_errors` code to reply, or no instance
+    /// served to take the call. The mapping is aborted.
+    Refused(u64),
+    /// No serving instance recorded the outcome of a call that was made and
+    /// none served again to take it once more, so the dead instance may have
+    /// installed the range, and the units translate through its tables until
+    /// a restart commits, which this thread does not see. The mapping is
+    /// aborted.
+    Unknown,
+}
+
 /// Have the IOMMU driver install `mapping`, pending in the table for the
 /// device `badge`, in the domain `handle`, moving it a derivation of the
-/// mapping's cap, and commit it; whether the table still held it (`false`:
-/// the device was withdrawn meanwhile). The outcome is recorded under the
+/// mapping's cap, and commit it ([`Installed`]). The outcome is recorded under the
 /// table's lock only while the instance called still serves
 /// ([`IommuClient::serves`]), a `HARDWARE_TIMEOUT` only once the
 /// instance's death watch has had the time to report it dead
@@ -854,13 +880,10 @@ fn faults(shared: &Shared, badge: u64) -> IpcMessage
 /// on, the restart's replay leaves this pending mapping out, so the call is
 /// made again on the instance that serves next, at most
 /// [`crate::iommu::CALL_ATTEMPTS`] times.
-///
-/// # Errors
-/// The `devmgr_dma_errors` code when the driver does not install it, the
-/// mapping then aborted.
-fn install(shared: &Shared, badge: u64, handle: u64, mapping: &Mapping) -> Result<bool, u64>
+fn install(shared: &Shared, badge: u64, handle: u64, mapping: &Mapping) -> Installed
 {
     let addr = mapping.device_addr;
+    let mut called = false;
     if let Some(client) = shared.client()
     {
         for _ in 0..crate::iommu::CALL_ATTEMPTS
@@ -870,6 +893,7 @@ fn install(shared: &Shared, badge: u64, handle: u64, mapping: &Mapping) -> Resul
             {
                 break;
             };
+            called = true;
             let result = IommuClient::map_on(ep, handle, addr, mapping.access, mapping.cap);
             if result == Err(iommu_errors::HARDWARE_TIMEOUT)
             {
@@ -879,11 +903,22 @@ fn install(shared: &Shared, badge: u64, handle: u64, mapping: &Mapping) -> Resul
                 let mut table = lock(&shared.table);
                 client.serves(ep).then(|| match result
                 {
-                    Ok(()) => Ok(table.commit(badge, addr)),
+                    Ok(()) =>
+                    {
+                        if table.commit(badge, addr)
+                        {
+                            Installed::Committed
+                        }
+                        else
+                        {
+                            Installed::Withdrawn
+                        }
+                    }
+                    // A refusing driver installs nothing (`Backend::map`).
                     Err(code) =>
                     {
                         table.abort(badge, addr);
-                        Err(match code
+                        Installed::Refused(match code
                         {
                             iommu_errors::OUT_OF_RESOURCES => devmgr_dma_errors::OUT_OF_RESOURCES,
                             _ => devmgr_dma_errors::IOMMU_FAILED,
@@ -898,7 +933,14 @@ fn install(shared: &Shared, badge: u64, handle: u64, mapping: &Mapping) -> Resul
         }
     }
     lock(&shared.table).abort(badge, addr);
-    Err(devmgr_dma_errors::IOMMU_FAILED)
+    if called
+    {
+        Installed::Unknown
+    }
+    else
+    {
+        Installed::Refused(devmgr_dma_errors::IOMMU_FAILED)
+    }
 }
 
 /// Withdraw the device `badge`'s standing mapping at `device_addr`: have the

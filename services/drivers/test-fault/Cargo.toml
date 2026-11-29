@@ -20,5 +20,8 @@ driver-binding = { path = "../../../shared/driver-binding" }
 ipc = { path = "../../../shared/ipc" }
 syscall = { path = "../../../shared/syscall" }
 
+[package.metadata.seraph]
+log-lint = true
+
 [lints]
 workspace = true

@@ -159,13 +159,6 @@ fn bootstrap_caps(info: &StartupInfo, ipc_buf: *mut u64) -> Option<DriverCaps>
     })
 }
 
-/// Log `msg` and end the driver: it cannot serve without what failed.
-fn fail(msg: &str) -> !
-{
-    std::os::seraph::log!(error: "{}", msg);
-    syscall::thread_exit();
-}
-
 /// Map every delivered BAR range into one register window laid out as
 /// `layout` says, after checking the ranges are the layout's own
 /// ([`RegisterLayout::place`]). Returns the window's virtual address.
@@ -175,7 +168,8 @@ fn map_register_window(caps: &DriverCaps, layout: &RegisterLayout) -> u64
     let Some(placed) = layout.place(ranges)
     else
     {
-        fail("delivered BARs do not match the device's register regions");
+        std::os::seraph::log!(error: "delivered BARs do not match the device's register regions");
+        syscall::thread_exit();
     };
     let window_pages = layout.window_pages();
     // The BAR mappings live for the driver process's lifetime; the
@@ -183,7 +177,8 @@ fn map_register_window(caps: &DriverCaps, layout: &RegisterLayout) -> u64
     let Ok(window) = reserve_pages(window_pages)
     else
     {
-        fail("BAR reserve_pages failed");
+        std::os::seraph::log!(error: "BAR reserve_pages failed");
+        syscall::thread_exit();
     };
     let window_va = window.va_start();
     for (range, &offset) in ranges.iter().zip(&placed)
@@ -191,7 +186,8 @@ fn map_register_window(caps: &DriverCaps, layout: &RegisterLayout) -> u64
         let Some(range_va) = window_va.checked_add(offset)
         else
         {
-            fail("BAR range past the address space");
+            std::os::seraph::log!(error: "BAR range past the address space");
+            syscall::thread_exit();
         };
         let range_pages = range.bytes.div_ceil(PAGE_SIZE);
         // SAFETY: `window` is a fresh reservation of `window_pages` pages
@@ -205,9 +201,10 @@ fn map_register_window(caps: &DriverCaps, layout: &RegisterLayout) -> u64
         let mapped = unsafe {
             std::os::seraph::mmio_map_funded(caps.self_aspace, range.cap, range_va, range_pages)
         };
-        if mapped.is_err()
+        if let Err(e) = mapped
         {
-            fail("BAR mmio_map failed");
+            std::os::seraph::log!(error: "BAR mmio_map failed, err={e:#x}");
+            syscall::thread_exit();
         }
     }
     window_va
@@ -221,19 +218,28 @@ fn query_device_info(devmgr_ep: u64, ipc_buf: *mut u64) -> VirtioPciStartupInfo
         .word(0, u64::from(ipc::DEVMGR_LABELS_VERSION))
         .build();
     // SAFETY: ipc_buf is the registered IPC buffer.
-    let Ok(reply) = (unsafe { ipc::ipc_call(devmgr_ep, &request, ipc_buf) })
-    else
+    let reply = match unsafe { ipc::ipc_call(devmgr_ep, &request, ipc_buf) }
     {
-        fail("QUERY_DEVICE_INFO ipc_call failed");
+        Ok(reply) => reply,
+        Err(e) =>
+        {
+            std::os::seraph::log!(error: "QUERY_DEVICE_INFO failed, err={e:#x}");
+            syscall::thread_exit();
+        }
     };
     if reply.label != 0
     {
-        fail("QUERY_DEVICE_INFO returned error");
+        std::os::seraph::log!(error: "QUERY_DEVICE_INFO refused, label={:#x}", reply.label);
+        syscall::thread_exit();
     }
     match VirtioPciStartupInfo::from_device_info(reply.words())
     {
         Ok(info) => info,
-        Err(e) => fail(e.describe()),
+        Err(e) =>
+        {
+            std::os::seraph::log!(error: "{}", e.describe());
+            syscall::thread_exit();
+        }
     }
 }
 
@@ -273,9 +279,9 @@ fn dma_pages(caps: &DriverCaps, pages: u64, what: &str, ipc_buf: *mut u64) -> Dm
             std::os::seraph::log!(error: "{}: no contiguous memory", what);
             syscall::thread_exit();
         }
-        Err(_) =>
+        Err(e) =>
         {
-            std::os::seraph::log!(error: "{}: memmgr call failed", what);
+            std::os::seraph::log!(error: "{}: memmgr call failed, err={e:#x}", what);
             syscall::thread_exit();
         }
     };
@@ -307,9 +313,9 @@ fn dma_pages(caps: &DriverCaps, pages: u64, what: &str, ipc_buf: *mut u64) -> Dm
             syscall::MAP_WRITABLE,
         )
     };
-    if mapped.is_err()
+    if let Err(e) = mapped
     {
-        std::os::seraph::log!(error: "{}: mem_map failed", what);
+        std::os::seraph::log!(error: "{}: mem_map failed, err={e:#x}", what);
         syscall::thread_exit();
     }
     // SAFETY: va is mapped writable, pages * PAGE_SIZE bytes.
@@ -319,7 +325,7 @@ fn dma_pages(caps: &DriverCaps, pages: u64, what: &str, ipc_buf: *mut u64) -> Dm
     // SAFETY: ipc_buf is the registered IPC buffer page.
     let addr = unsafe {
         virtio_core::dma::map_or_exit(caps.dma_ep, memory, ipc_buf, |e| {
-            std::os::seraph::log!(error: "{}: not mapped for the device ({:?})", what, e);
+            std::os::seraph::log!(error: "{}: not mapped for the device, {}", what, e);
         })
     };
     DmaPages { va, addr }
@@ -341,7 +347,8 @@ fn init_device(transport: &PciTransport)
     let start = Instant::now();
     if !transport.try_reset(|| start.elapsed())
     {
-        fail("device reset unacknowledged");
+        std::os::seraph::log!(error: "device reset unacknowledged");
+        syscall::thread_exit();
     }
     transport.set_status(STATUS_ACKNOWLEDGE);
     transport.set_status(STATUS_ACKNOWLEDGE | STATUS_DRIVER);
@@ -352,7 +359,8 @@ fn init_device(transport: &PciTransport)
         })
         .is_none()
     {
-        fail("feature negotiation failed");
+        std::os::seraph::log!(error: "feature negotiation failed");
+        syscall::thread_exit();
     }
 }
 
@@ -388,7 +396,8 @@ fn setup_queue(
     )
     else
     {
-        fail("ring addresses past the address width");
+        std::os::seraph::log!(error: "ring addresses past the address width");
+        syscall::thread_exit();
     };
     transport.queue_set_rings(desc, avail, used);
     let routed = transport.route_queue(interrupt);
@@ -397,7 +406,8 @@ fn setup_queue(
     let notify_off = transport.queue_notify_off();
     if !transport.doorbell_in_region(notify_off)
     {
-        fail("queue doorbell outside the notification region");
+        std::os::seraph::log!(error: "queue doorbell outside the notification region");
+        syscall::thread_exit();
     }
     // SAFETY: the ring memory is zeroed, sized for `size` entries, and owned
     // by this queue for the driver's life; the offsets keep each region
@@ -413,7 +423,7 @@ fn setup_queue(
     let Some(vq) = vq
     else
     {
-        std::os::seraph::log!(error: "device offers no usable queue {} (size {})", index, size);
+        std::os::seraph::log!(error: "queue {} unusable, size={}", index, size);
         syscall::thread_exit();
     };
     (
@@ -699,11 +709,13 @@ fn start_interrupts(
     let Some(irq_notification) = create_notification()
     else
     {
-        fail("failed to create IRQ notification");
+        std::os::seraph::log!(error: "IRQ notification not created");
+        syscall::thread_exit();
     };
-    if syscall::irq_register(interrupt.cap(), irq_notification, interrupt.mode()).is_err()
+    if let Err(e) = syscall::irq_register(interrupt.cap(), irq_notification, interrupt.mode())
     {
-        fail("irq_register failed");
+        std::os::seraph::log!(error: "irq_register failed, err={e:#x}");
+        syscall::thread_exit();
     }
     let transport = PciTransport::new(window_va, layout);
     let rx_notify = Arc::clone(rx_notify);
@@ -730,7 +742,8 @@ fn start_interrupts(
         .is_ok();
     if !started
     {
-        fail("failed to start the interrupt-service thread");
+        std::os::seraph::log!(error: "interrupt-service thread not started");
+        syscall::thread_exit();
     }
     // irq_register leaves a wired line's entry masked; the first ack unmasks
     // it. An MSI-X target is never masked.
@@ -742,6 +755,7 @@ fn start_interrupts(
 
 fn service_loop(service_ep: u64, ipc_buf: *mut u64, console: &mut Console) -> !
 {
+    std::os::seraph::log!("ready");
     let mut guard = ipc::recv_guard::RecvGuard::new(recv_diag);
     let mut reply = Reply::new();
     loop
@@ -794,14 +808,16 @@ fn main() -> !
     };
     if caps.memmgr_ep == 0 || caps.devmgr_ep == 0 || caps.service_ep == 0
     {
-        fail("missing memmgr, devmgr, or service endpoint");
+        std::os::seraph::log!(error: "no memmgr, devmgr or service endpoint delivered");
+        syscall::thread_exit();
     }
 
     let pci_info = query_device_info(caps.devmgr_ep, ipc_buf);
     let Some(layout) = pci_info.register_layout(DEVICE_CONFIG)
     else
     {
-        fail("device presents no complete set of register regions");
+        std::os::seraph::log!(error: "device presents no complete set of register regions");
+        syscall::thread_exit();
     };
     let window_va = map_register_window(&caps, &layout);
     let transport = PciTransport::new(window_va, &layout);
@@ -829,7 +845,8 @@ fn main() -> !
     let Some(wake) = create_notification()
     else
     {
-        fail("failed to create notification");
+        std::os::seraph::log!(error: "wake notification not created");
+        syscall::thread_exit();
     };
     let rx_notify = Arc::new(Mutex::new(0));
 
@@ -858,12 +875,12 @@ fn main() -> !
     // and a client's RX wait relies on its own bounded timeout.
     if let Some(interrupt) = interrupt
     {
-        std::os::seraph::log!("interrupt: {}", interrupt.describe());
+        std::os::seraph::log!(debug: "interrupt: {}", interrupt.describe());
         start_interrupts(interrupt, window_va, &layout, wake, &console.rx_notify);
     }
     else
     {
-        std::os::seraph::log!(warn: "no interrupt; polling");
+        std::os::seraph::log!(warn: "no interrupt delivered, polling the queues");
     }
     console
         .transport
@@ -872,7 +889,7 @@ fn main() -> !
     // SAFETY: ipc_buf is the registered IPC buffer.
     if let Err(e) = unsafe { ipc::report_driver_ready(caps.devmgr_ep, ipc_buf) }
     {
-        std::os::seraph::log!(error: "DRIVER_READY failed ({e:?}); exiting");
+        std::os::seraph::log!(error: "DRIVER_READY failed, {e}");
         syscall::thread_exit();
     }
     service_loop(caps.service_ep, ipc_buf, &mut console);

@@ -194,9 +194,9 @@ fn map_register_window(caps: &DriverCaps, layout: &RegisterLayout) -> u64
         let mapped = unsafe {
             std::os::seraph::mmio_map_funded(caps.self_aspace, range.cap, range_va, range_pages)
         };
-        if mapped.is_err()
+        if let Err(e) = mapped
         {
-            std::os::seraph::log!(error: "BAR mmio_map failed");
+            std::os::seraph::log!(error: "BAR mmio_map failed, err={e:#x}");
             syscall::thread_exit();
         }
     }
@@ -218,15 +218,18 @@ fn query_device_info(devmgr_ep: u64, ipc_buf: *mut u64) -> VirtioPciStartupInfo
         .word(0, u64::from(ipc::DEVMGR_LABELS_VERSION))
         .build();
     // SAFETY: ipc_buf is the registered IPC buffer.
-    let Ok(reply) = (unsafe { ipc::ipc_call(devmgr_ep, &request, ipc_buf) })
-    else
+    let reply = match unsafe { ipc::ipc_call(devmgr_ep, &request, ipc_buf) }
     {
-        std::os::seraph::log!(error: "QUERY_DEVICE_INFO ipc_call failed");
-        syscall::thread_exit();
+        Ok(reply) => reply,
+        Err(e) =>
+        {
+            std::os::seraph::log!(error: "QUERY_DEVICE_INFO failed, err={e:#x}");
+            syscall::thread_exit();
+        }
     };
     if reply.label != 0
     {
-        std::os::seraph::log!(error: "QUERY_DEVICE_INFO returned error");
+        std::os::seraph::log!(error: "QUERY_DEVICE_INFO refused, label={:#x}", reply.label);
         syscall::thread_exit();
     }
     match VirtioPciStartupInfo::from_device_info(reply.words())
@@ -250,7 +253,7 @@ fn report_ready(devmgr_ep: u64, ipc_buf: *mut u64)
     // SAFETY: ipc_buf is the registered IPC buffer.
     if let Err(e) = unsafe { ipc::report_driver_ready(devmgr_ep, ipc_buf) }
     {
-        std::os::seraph::log!(error: "DRIVER_READY failed ({e:?}); exiting");
+        std::os::seraph::log!(error: "DRIVER_READY failed, {e}");
         syscall::thread_exit();
     }
 }
@@ -355,7 +358,7 @@ fn init_device(transport: &PciTransport) -> Geometry
     let Some(geometry) = Geometry::new(capacity, blk_size)
     else
     {
-        std::os::seraph::log!(error: "unsupported logical block size {blk_size:?}");
+        std::os::seraph::log!(error: "unsupported logical block size {}", virtio_blk::Bytes(blk_size.unwrap_or(512)));
         syscall::thread_exit();
     };
     geometry
@@ -371,7 +374,7 @@ fn configure_queue_size(transport: &PciTransport) -> u16
     let queue_size = QUEUE_SIZE.min(max_size);
     if queue_size < 3
     {
-        std::os::seraph::log!(error: "device requestq of {queue_size} descriptors holds no request chain");
+        std::os::seraph::log!(error: "requestq too small for a request, size={queue_size}");
         syscall::thread_exit();
     }
     transport.queue_set_size(queue_size);
@@ -388,7 +391,7 @@ fn allocate_and_map_rings(queue_size: u16, caps: &DriverCaps, ipc_buf: *mut u64)
     let Some(ring_memory) = request_memory_caps(caps.memmgr_ep, ring_pages, ipc_buf)
     else
     {
-        std::os::seraph::log!(error: "failed to allocate ring memory caps");
+        std::os::seraph::log!(error: "ring memory not allocated");
         syscall::thread_exit();
     };
     // The ring mapping lives for the driver process's lifetime; the
@@ -414,9 +417,9 @@ fn allocate_and_map_rings(queue_size: u16, caps: &DriverCaps, ipc_buf: *mut u64)
             syscall::MAP_WRITABLE,
         )
     };
-    if mapped.is_err()
+    if let Err(e) = mapped
     {
-        std::os::seraph::log!(error: "ring mem_map failed");
+        std::os::seraph::log!(error: "ring mem_map failed, err={e:#x}");
         syscall::thread_exit();
     }
     let Some(ring_bytes) = ring_pages
@@ -434,7 +437,7 @@ fn allocate_and_map_rings(queue_size: u16, caps: &DriverCaps, ipc_buf: *mut u64)
     // SAFETY: ipc_buf is the registered IPC buffer page.
     let ring_addr = unsafe {
         virtio_core::dma::map_or_exit(caps.dma_ep, ring_memory, ipc_buf, |e| {
-            std::os::seraph::log!(error: "ring memory not mapped for the device ({e:?})");
+            std::os::seraph::log!(error: "ring memory not mapped for the device, {e}");
         })
     };
     (ring_addr, ring_pages, ring_va)
@@ -515,7 +518,7 @@ fn setup_virtqueue(
     let Some(vq) = vq
     else
     {
-        std::os::seraph::log!(error: "device offers no usable requestq (queue size {queue_size})");
+        std::os::seraph::log!(error: "requestq unusable, size={queue_size}");
         syscall::thread_exit();
     };
 
@@ -529,7 +532,7 @@ fn setup_io_buffer(caps: &DriverCaps, ipc_buf: *mut u64) -> IoLayout
     let Some(data_memory) = request_memory_caps(caps.memmgr_ep, 1, ipc_buf)
     else
     {
-        std::os::seraph::log!(error: "failed to allocate data memory cap");
+        std::os::seraph::log!(error: "data memory not allocated");
         syscall::thread_exit();
     };
     // The data mapping lives for the driver process's lifetime; the
@@ -555,9 +558,9 @@ fn setup_io_buffer(caps: &DriverCaps, ipc_buf: *mut u64) -> IoLayout
             syscall::MAP_WRITABLE,
         )
     };
-    if mapped.is_err()
+    if let Err(e) = mapped
     {
-        std::os::seraph::log!(error: "data mem_map failed");
+        std::os::seraph::log!(error: "data mem_map failed, err={e:#x}");
         syscall::thread_exit();
     }
 
@@ -568,7 +571,7 @@ fn setup_io_buffer(caps: &DriverCaps, ipc_buf: *mut u64) -> IoLayout
     // SAFETY: ipc_buf is the registered IPC buffer page.
     let data_addr = unsafe {
         virtio_core::dma::map_or_exit(caps.dma_ep, data_memory, ipc_buf, |e| {
-            std::os::seraph::log!(error: "data page not mapped for the device ({e:?})");
+            std::os::seraph::log!(error: "data memory not mapped for the device, {e}");
         })
     };
     let Some(layout) = IoLayout::new(data_va, data_addr)
@@ -790,7 +793,7 @@ fn log_if_slow(transfer: &Transfer, timing: &RequestTiming)
     if timing.is_slow()
     {
         std::os::seraph::log!(
-            warn: "slow request: {} of {} blocks at sector {} (badge {:#x}) took {timing}",
+            warn: "slow request: {} blocks={} sector={} badge={:#x} {timing}",
             transfer.dir.name(),
             transfer.block_count,
             transfer.sector,
@@ -849,10 +852,10 @@ fn quiesce_device(rt: &mut BlkRuntime)
 {
     if !reset_device(rt.transport)
     {
-        std::os::seraph::log!(error: "request lost and device reset unacknowledged; exiting");
+        std::os::seraph::log!(error: "request lost, device reset unacknowledged");
         syscall::thread_exit();
     }
-    std::os::seraph::log!(warn: "request lost; device reset, failing all further I/O");
+    std::os::seraph::log!(error: "request lost, device reset and faulted");
     rt.device_faulted = true;
 }
 
@@ -1131,7 +1134,7 @@ fn register_region(
             }
             Err(e) =>
             {
-                std::os::seraph::log!(warn: "region not mapped for the device ({e:?})");
+                std::os::seraph::log!(warn: "region not mapped for the device, {e}");
                 return Err(ipc::blk_errors::DEVICE_FAULT);
             }
         };
@@ -1233,7 +1236,7 @@ fn unmap_region(dma_ep: u64, region: &Region, ipc_buf: *mut u64)
     // SAFETY: ipc_buf is the registered IPC buffer page.
     if let Err(e) = unsafe { virtio_core::dma::unmap(dma_ep, region.device_addr, ipc_buf) }
     {
-        std::os::seraph::log!(warn: "region not unmapped for the device ({e:?})");
+        std::os::seraph::log!(warn: "region not unmapped for the device, {e}");
     }
 }
 
@@ -1539,25 +1542,28 @@ fn start_sweeper(service_ep: u64) -> u64
     let Some(set) = set
     else
     {
-        std::os::seraph::log!(error: "failed to create the region sweep wait set");
+        std::os::seraph::log!(error: "region sweep wait set not created");
         syscall::thread_exit();
     };
-    let Ok(sweep_ep) = syscall::cap_derive_badge(
+    let sweep_ep = match syscall::cap_derive_badge(
         service_ep,
         syscall::RIGHTS_EP_SEND,
         virtio_blk::SWEEPER_BADGE,
     )
-    else
     {
-        std::os::seraph::log!(error: "failed to derive the region sweeper's endpoint cap");
-        syscall::thread_exit();
+        Ok(cap) => cap,
+        Err(e) =>
+        {
+            std::os::seraph::log!(error: "region sweeper endpoint cap not derived, err={e:#x}");
+            syscall::thread_exit();
+        }
     };
     let started = std::thread::Builder::new()
         .name("blk-sweep".into())
         .spawn(move || sweep(set, sweep_ep));
     if started.is_err()
     {
-        std::os::seraph::log!(error: "failed to start the region sweeper thread");
+        std::os::seraph::log!(error: "region sweeper thread not started");
         syscall::thread_exit();
     }
     set
@@ -1583,7 +1589,7 @@ fn sweep(set: u64, sweep_ep: u64)
             Err(e) if e == interrupted => continue,
             Err(e) =>
             {
-                std::os::seraph::log!(error: "region sweep wait failed: code={e:#x}");
+                std::os::seraph::log!(warn: "region sweep wait failed, err={e:#x}");
                 return;
             }
         };
@@ -1599,7 +1605,7 @@ fn sweep(set: u64, sweep_ep: u64)
                 // runtime's thread start registered.
                 if let Err(e) = unsafe { ipc::ipc_call(sweep_ep, &request, ipc_buf) }
                 {
-                    std::os::seraph::log!(warn: "region post {:#x} not delivered: code={e:#x}", entry.tag);
+                    std::os::seraph::log!(warn: "region post not delivered, tag={:#x} err={e:#x}", entry.tag);
                 }
             }
             // The readiness lapsed between the wait and the receive.
@@ -1607,7 +1613,7 @@ fn sweep(set: u64, sweep_ep: u64)
             {}
             Err(e) =>
             {
-                std::os::seraph::log!(error: "region sweep queue receive failed: code={e:#x}");
+                std::os::seraph::log!(warn: "region sweep queue receive failed, err={e:#x}");
                 return;
             }
         }
@@ -1625,9 +1631,9 @@ fn start_interrupts(interrupt: DeviceInterrupt, window_va: u64, layout: &Registe
 {
     let irq_notification = create_notification("IRQ notification");
     let completion = create_notification("completion notification");
-    if syscall::irq_register(interrupt.cap(), irq_notification, interrupt.mode()).is_err()
+    if let Err(e) = syscall::irq_register(interrupt.cap(), irq_notification, interrupt.mode())
     {
-        std::os::seraph::log!(error: "irq_register failed");
+        std::os::seraph::log!(error: "irq_register failed, err={e:#x}");
         syscall::thread_exit();
     }
     // The interrupt-service thread acknowledges every delivery of a wired
@@ -1641,7 +1647,7 @@ fn start_interrupts(interrupt: DeviceInterrupt, window_va: u64, layout: &Registe
         completion,
     )
     {
-        std::os::seraph::log!(error: "failed to start the interrupt-service thread");
+        std::os::seraph::log!(error: "interrupt-service thread not started");
         syscall::thread_exit();
     }
     // Unmask a wired line at the controller (I/O APIC / APLIC): irq_register
@@ -1665,7 +1671,7 @@ fn create_notification(what: &str) -> u64
     let Some(notification) = notification
     else
     {
-        std::os::seraph::log!(error: "failed to create the {what}");
+        std::os::seraph::log!(error: "{what} not created");
         syscall::thread_exit();
     };
     notification
@@ -1741,19 +1747,19 @@ fn main() -> !
     let Some(interrupt) = caps.interrupt
     else
     {
-        std::os::seraph::log!(error: "no interrupt, cannot operate");
+        std::os::seraph::log!(error: "no interrupt delivered");
         syscall::thread_exit();
     };
-    std::os::seraph::log!("interrupt: {}", interrupt.describe());
+    std::os::seraph::log!(debug: "interrupt: {}", interrupt.describe());
     if !transport.route_config(caps.interrupt)
     {
         std::os::seraph::log!(error: "device refused the configuration vector");
         syscall::thread_exit();
     }
     std::os::seraph::log!(
-        "capacity (blocks)={:#018x} block size={}",
+        "disk: blocks={} block_size={}",
         geometry.capacity,
-        geometry.block_size
+        virtio_blk::Bytes(geometry.block_size)
     );
 
     // Set up virtqueue and data buffer.
@@ -1762,7 +1768,6 @@ fn main() -> !
     // DRIVER_OK.
     transport
         .set_status(STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK);
-    std::os::seraph::log!("device ready");
 
     // Set up interrupt-driven completion.
     let completion = start_interrupts(interrupt, window_va, &layout);
@@ -1776,7 +1781,7 @@ fn main() -> !
     // Enter service loop.
     if caps.service_ep == 0
     {
-        std::os::seraph::log!(warn: "no service endpoint, entering idle loop");
+        std::os::seraph::log!(error: "no service endpoint delivered");
         loop
         {
             let _ = syscall::thread_yield();

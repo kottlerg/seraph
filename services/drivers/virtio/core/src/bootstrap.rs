@@ -76,7 +76,7 @@ impl DeviceInterrupt
         match *self
         {
             Self::Wired { .. } => "wired line",
-            Self::MsiX { .. } => "MSI-X, 1 vector",
+            Self::MsiX { .. } => "MSI-X",
         }
     }
 }

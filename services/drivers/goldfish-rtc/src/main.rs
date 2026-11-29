@@ -176,7 +176,7 @@ fn main() -> !
     let Some((mmio_cap, device)) = bootstrap(info.creator_endpoint, ipc_buf)
     else
     {
-        std::os::seraph::log!(error: "resource list missing or without a one-page register range");
+        std::os::seraph::log!(error: "no one-page register range delivered");
         syscall::thread_exit();
     };
 
@@ -186,7 +186,7 @@ fn main() -> !
     let Ok(range) = reserve_pages(1)
     else
     {
-        std::os::seraph::log!(error: "reserve_pages failed");
+        std::os::seraph::log!(error: "register page reserve_pages failed");
         syscall::thread_exit();
     };
     let base_va = range.va_start();
@@ -198,16 +198,18 @@ fn main() -> !
     // object or IPC page occupies. `read_epoch_ns` reaches the mapping only
     // through raw `read_volatile`, never a reference, and the reservation
     // stays held for the process's lifetime (`mmio_map` § Safety).
-    if unsafe { std::os::seraph::mmio_map_funded(info.self_aspace, mmio_cap, base_va, 1) }.is_err()
+    let mapped =
+        unsafe { std::os::seraph::mmio_map_funded(info.self_aspace, mmio_cap, base_va, 1) };
+    if let Err(e) = mapped
     {
-        std::os::seraph::log!(error: "mmio_map failed");
+        std::os::seraph::log!(error: "register page mmio_map failed, err={e:#x}");
         syscall::thread_exit();
     }
 
     // SAFETY: ipc_buf is the registered IPC buffer page.
     if let Err(e) = unsafe { ipc::report_driver_ready(device.endpoints.devmgr_query, ipc_buf) }
     {
-        std::os::seraph::log!(error: "DRIVER_READY failed ({:?}); exiting", e);
+        std::os::seraph::log!(error: "DRIVER_READY failed, {e}");
         syscall::thread_exit();
     }
     service_loop(device.endpoints.service, ipc_buf, base_va);

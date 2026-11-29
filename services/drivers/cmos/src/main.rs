@@ -256,13 +256,13 @@ fn main() -> !
     let Some((ioport_cap, device)) = bootstrap(info.creator_endpoint, ipc_buf)
     else
     {
-        std::os::seraph::log!(error: "resource list missing or without the CMOS ports");
+        std::os::seraph::log!(error: "no CMOS ports delivered");
         syscall::thread_exit();
     };
 
-    if syscall::ioport_bind(info.self_thread, ioport_cap).is_err()
+    if let Err(e) = syscall::ioport_bind(info.self_thread, ioport_cap)
     {
-        std::os::seraph::log!(error: "ioport_bind failed");
+        std::os::seraph::log!(error: "ioport_bind failed, err={e:#x}");
         syscall::thread_exit();
     }
 
@@ -271,7 +271,7 @@ fn main() -> !
     // SAFETY: ipc_buf is the registered IPC buffer page.
     if let Err(e) = unsafe { ipc::report_driver_ready(device.endpoints.devmgr_query, ipc_buf) }
     {
-        std::os::seraph::log!(error: "DRIVER_READY failed ({:?}); exiting", e);
+        std::os::seraph::log!(error: "DRIVER_READY failed, {e}");
         syscall::thread_exit();
     }
     service_loop(device.endpoints.service, century_reg, ipc_buf);

@@ -94,10 +94,11 @@ fn map_registers(aspace: u64, registers: Registers) -> Option<u64>
     // mapped, so the VA stays the registers' for the driver's life; the
     // backend reaches them only through raw volatile accesses (`mmio_map`
     // § Safety).
-    if unsafe { std::os::seraph::mmio_map_funded(aspace, registers.cap, va, registers.pages) }
-        .is_err()
+    let mapped =
+        unsafe { std::os::seraph::mmio_map_funded(aspace, registers.cap, va, registers.pages) };
+    if let Err(e) = mapped
     {
-        std::os::seraph::log!(error: "register window: mmio_map failed");
+        std::os::seraph::log!(error: "register window: mmio_map failed, err={e:#x}");
         return None;
     }
     Some(va)
@@ -151,7 +152,7 @@ fn main() -> !
         Ok(list) => list,
         Err(e) =>
         {
-            std::os::seraph::log!(error: "bootstrap failed ({:?})", e);
+            std::os::seraph::log!(error: "bootstrap failed, {:?}", e);
             syscall::thread_exit();
         }
     };
@@ -160,7 +161,7 @@ fn main() -> !
         Ok(boot) => boot,
         Err(e) =>
         {
-            std::os::seraph::log!(error: "resource list refused ({:?})", e);
+            std::os::seraph::log!(error: "resource list refused, {:?}", e);
             syscall::thread_exit();
         }
     };
@@ -203,10 +204,10 @@ fn main() -> !
         match start
         {
             Start::Reset => std::os::seraph::log!(error:
-                "IOMMU {} not set up ({:?}); every IOMMU left Bare", unit, e
+                "IOMMU {} not set up, {:?}", unit, e
             ),
             Start::Adopt => std::os::seraph::log!(error:
-                "IOMMU {} not adopted ({:?}); IOMMUs left as they stand", unit, e
+                "IOMMU {} not adopted, {:?}", unit, e
             ),
         }
         syscall::thread_exit();
@@ -221,17 +222,14 @@ fn main() -> !
         .is_err()
     {
         std::os::seraph::log!(warn:
-            "fault poll thread not started; faults are polled only when devmgr takes them"
+            "fault poll thread not started"
         );
     }
 
     // SAFETY: ipc_buf is this thread's registered IPC buffer.
     if let Err(e) = unsafe { ipc::report_driver_ready(boot.devmgr_query, ipc_buf) }
     {
-        std::os::seraph::log!(error:
-            "DRIVER_READY failed ({:?}); driver exiting",
-            e
-        );
+        std::os::seraph::log!(error: "DRIVER_READY failed, {}", e);
         shared.with(Service::disable);
         syscall::thread_exit();
     }

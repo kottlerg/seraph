@@ -11,8 +11,9 @@ RECV capability, a `RecvGuard` diagnostic hook, and a handler. `spawn` starts na
 behind a start gate and returns once each worker it started has started running its code, whatever
 another thread's `spawn` on the same pool does; `open` lets them receive, and `serve_on_current`
 opens the gate and makes the calling thread one more worker. A worker whose thread has no IPC
-buffer page logs it and exits its thread, the process and the other workers going on, so the
-hook, whose `Fatal` stage means the process exits, is not told. Each worker
+buffer page exits its thread, the process and the other workers going on; it cannot log, since a
+line is sent on that page, so `spawn` returns its `SpawnError`, and the hook, whose `Fatal`
+stage means the process exits, is not told. Each worker
 receives on its own IPC buffer page, under a `RecvGuard`
 ([IPC Design](../../docs/ipc-design.md) § Receive-Failure Policy), and calls the handler with the
 received message, its `IpcBuf`, and its `ipc::serve::Reply`, built with `Reply::pooled`: a

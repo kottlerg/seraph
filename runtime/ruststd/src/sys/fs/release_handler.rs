@@ -437,14 +437,12 @@ fn handler_main(state: &ReleaseState, started: crate::os::seraph::thread::StartS
     let ipc_buf = crate::os::seraph::current_ipc_buf();
     if ipc_buf.is_null()
     {
-        // The thread trampoline failed to register an IPC buffer; we
-        // cannot service receive-and-reply traffic. Park instead of
-        // spinning.
-        started.send();
-        loop
-        {
-            let _ = syscall::thread_yield();
-        }
+        // The thread trampoline failed to register an IPC buffer, so the
+        // thread cannot receive. It ends without signalling, which fails
+        // `runtime_spawn`: `ensure_started` deletes the endpoint and
+        // publishes nothing, and the next open tries again.
+        drop(started);
+        return;
     }
 
     let mut guard = ipc::recv_guard::RecvGuard::new(recv_diag);

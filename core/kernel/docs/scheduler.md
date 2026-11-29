@@ -598,22 +598,33 @@ index there, and 128 of them in a larger boot (§ Load Balancing, "Scan windows"
 recorded in `tcb.preferred_cpu` and used for subsequent wakeups, which place the thread by the
 same rule when they do not pass it (below).
 
-The fair rule is work-conserving, as the RT rule below is: a fair thread whose wake does not pass
-(a notification's, an interrupt's, a timer's, a wait set's, or its start) is not left queued
-behind a running thread while a CPU of its window idles. A producer that wakes its consumer and
-runs on so runs beside it, rather than holding it off until the producer blocks or an idle CPU's
-pull takes it a tick or two later (§ Load Balancing), and `ubench.pipeline` measures such a pair
+The fair rule is work-conserving, as the RT rule below is: a fair thread whose wake does not pass (a
+notification's, an interrupt's, a timer's, a wait set's, or its start) is not left queued behind a
+running thread while a CPU of its window idles. A producer that wakes its consumer and runs on so
+runs beside it, rather than holding it off until the producer blocks or an idle CPU's pull takes it
+a tick or two later (§ Load Balancing), and `ubench.pipeline` measures such a pair
 ([services/ubench/README.md](../../../services/ubench/README.md)). The rule reads nothing the
 least-load scan does not already read: the loads of the window, of which an idle CPU's is 0. Its
 costs are three. The thread gives up the warmth of its preferred CPU's caches when that CPU runs
 another thread at the wake. A handoff that finds its consumer parked wakes a thread parked on an
-idle CPU: the wake IPI or the clear of the CPU's idle wake flag, and the CPU's exit from its halt
-or wait. So an unpinned notification ping-pong, whose signaller blocks in a second syscall the
-wake cannot see, runs apart and pays that wake on each half of every round trip
-(`ktest.notification_cross_cpu`'s cost); a synchronous pair stays on one CPU through IPC, whose
-call and reply carry the hint a notification cannot (below). And on hardware an idle CPU can sit
-in a deeper idle state than the halt the benchmarks here are measured under (KVM's and QEMU's), so
-the latency of its exit, which the woken thread waits out, is not measured here.
+idle CPU: the wake IPI or the clear of the CPU's idle wake flag, and the CPU's exit from its halt or
+wait. That wake is a loss wherever the work behind it is shorter than the wake itself, and the rule
+pays it in three places. An unpinned notification ping-pong, whose signaller blocks in a second
+syscall the wake cannot see, runs apart and pays it on each half of every round trip
+(`ktest.notification_cross_cpu`'s cost); a synchronous pair stays on one CPU through IPC, whose call
+and reply carry the hint a notification cannot (below). A pipeline whose work per handoff is below
+the wake's cost pays it each time the consumer parks between handoffs: on the reference host under
+KVM at 4 CPUs, a window of `ubench.pipeline work=0` takes about five times as long as with the pair
+on one CPU (about four idle wakes per 64 items), `work=1024` breaks even, and `work=8192` takes
+about 45% less time, the two sides running in parallel. And a short-lived thread started by a
+running one starts on an idle CPU rather than behind its creator, so the start and its creator's
+wait for its exit each wake an idle CPU: `ktest.thread_lifecycle`, which starts an empty child,
+takes nearly five times as long there. A started thread has no cache warmth to keep, and one that
+runs longer than the wake gains the CPU. The wake measured there includes a vCPU's kick through the
+host, which a halted core's wake on hardware does not pay, so the break-even work on hardware can be
+lower than those rows show; but on hardware an idle CPU can also sit in a deeper idle state than the
+halt the benchmarks here are measured under (KVM's and QEMU's), and the latency of its exit, which
+the woken thread waits out, is not measured here.
 
 An RT thread is placed where it runs at once. A CPU's rank is the higher of its running thread's
 level and its highest queued thread's, as run queues order them: the idle level lowest, every fair

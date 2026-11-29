@@ -12,22 +12,12 @@ use std::io::Write;
 use std::process::ExitCode;
 
 use ipc::IpcMessage;
-use ipc::log_query::{QUERY_STALE, Subscribed, subscribe_request};
 use log_cli::{
     Command, Error, Filter, Follow, Show, Slots, USAGE, last, list_sinks, parse_args, read_up,
     set_sink,
 };
+use log_follow::Follower;
 use syscall_abi::SyscallError;
-
-/// The wait-set badge of the subscription's signal.
-const WAKE_SIGNAL: u64 = 1;
-
-/// The wait-set badge of the event queue the token's observer posts to.
-const WAKE_END: u64 = 2;
-
-/// Observer nodes, and entries, of the event queue: the current
-/// subscription's binding, and an ended one's whose post is still to come.
-const OBSERVERS: u32 = 4;
 
 /// Exit code of a refused or failed run.
 const FAILED: u8 = 1;
@@ -141,7 +131,7 @@ fn run_show(
         return follow(show, &filter, call);
     }
     let mut slots = Slots::read(call)?;
-    if let Some(sender) = show.sender.as_ref().filter(|s| !slots.any(s))
+    if let Some(sender) = show.sender.as_ref().filter(|s| !s.any_in(&slots))
     {
         eprintln!("log: no sender matches {sender}");
     }
@@ -152,121 +142,7 @@ fn run_show(
             emit(&last(count, None, &filter, &mut slots, call)?.concat());
             Ok(())
         }
-        None => read_up(&mut 0, 0, None, &filter, &mut slots, call, &mut emit),
-    }
-}
-
-/// A follower's kernel objects: the Notification logd signals, the event
-/// queue the token's sole-reference observer posts to, and the wait set
-/// of the two.
-struct Follower
-{
-    signal: u64,
-    events: u64,
-    wait: u64,
-    /// The current subscription's binding of the token's observer, the
-    /// correlator its post carries; a post of an earlier one is stale.
-    binding: u64,
-    token: u64,
-}
-
-impl Follower
-{
-    /// Make the three objects; `None` when memmgr funds none of them.
-    fn new() -> Option<Self>
-    {
-        use std::os::seraph::{
-            NOTIFICATION_RETYPE_BYTES, event_queue_retype_bytes, object_slab_retype,
-            wait_set_retype_bytes,
-        };
-        let signal = object_slab_retype(NOTIFICATION_RETYPE_BYTES, |slab| {
-            syscall::cap_create_notification(slab).ok()
-        })?;
-        let events = object_slab_retype(
-            event_queue_retype_bytes(u64::from(OBSERVERS), u64::from(OBSERVERS)),
-            |slab| syscall::event_queue_create_observed(slab, OBSERVERS, OBSERVERS).ok(),
-        )?;
-        let wait = object_slab_retype(wait_set_retype_bytes(2), |slab| {
-            syscall::wait_set_create(slab, 2).ok()
-        })?;
-        syscall::wait_set_add(wait, signal, WAKE_SIGNAL).ok()?;
-        syscall::wait_set_add(wait, events, WAKE_END).ok()?;
-        Some(Self {
-            signal,
-            events,
-            wait,
-            binding: 0,
-            token: 0,
-        })
-    }
-
-    /// Subscribe on `query`, ending the subscription held, and observe the
-    /// new token, whose fall to this reference says logd has gone or ended
-    /// the subscription (services/logd/docs/ipc-interface.md § Subscriptions).
-    fn subscribe(
-        &mut self,
-        call: &mut dyn FnMut(&IpcMessage) -> Result<IpcMessage, i64>,
-    ) -> Result<Subscribed, Error>
-    {
-        if self.token != 0
-        {
-            // The token is this process's own slot; a failed delete leaves a
-            // subscription logd ends when this process exits.
-            let _ = syscall::cap_delete(self.token);
-            self.token = 0;
-        }
-        let signal =
-            syscall::cap_derive(self.signal, syscall::RIGHTS_NTF_NOTIFY).map_err(Error::Call)?;
-        let reply = call(&subscribe_request(signal)).map_err(Error::Call)?;
-        let sub = Subscribed::decode(&reply).map_err(Error::Refused)?;
-        self.token = sub.token;
-        self.binding = self.binding.wrapping_add(1);
-        syscall::cap_bind_sole_reference(sub.token, self.events, self.binding)
-            .map_err(Error::Call)?;
-        Ok(sub)
-    }
-
-    /// Wait for the next wake: `true` once logd has retained entries,
-    /// `false` once the current subscription's token has fallen to this
-    /// reference.
-    fn wait(&self) -> Result<bool, Error>
-    {
-        loop
-        {
-            match syscall::wait_set_wait(self.wait)
-            {
-                Ok(WAKE_SIGNAL) =>
-                {
-                    // Clear the signal before the read, so an entry retained
-                    // during the read wakes the next wait.
-                    let _ = syscall::notification_try_wait(self.signal);
-                    return Ok(true);
-                }
-                Ok(WAKE_END) =>
-                {
-                    if self.current_ended()
-                    {
-                        return Ok(false);
-                    }
-                }
-                Ok(_) => (),
-                // An upcall or a stop interrupts the wait; it is taken again.
-                Err(e) if e == SyscallError::Interrupted as i64 => (),
-                Err(e) => return Err(Error::Call(e)),
-            }
-        }
-    }
-
-    /// Take every post the event queue holds; whether one is the current
-    /// binding's.
-    fn current_ended(&self) -> bool
-    {
-        let mut ended = false;
-        while let Ok(post) = syscall::event_recv_entry(self.events, syscall_abi::WAIT_TRY_ONCE)
-        {
-            ended |= post.tag == self.binding;
-        }
-        ended
+        None => read_up(&mut 0, 0, &filter, &mut slots, call, &mut emit),
     }
 }
 
@@ -277,15 +153,6 @@ struct Reading
     epoch: u64,
     slots: Option<Slots>,
     cursor: u64,
-}
-
-/// Whether `e` says the logd a call reached has ended: a read refused as
-/// another instance's, or a call its server's death woke
-/// (core/kernel/docs/ipc-internals.md). A stop of this process wakes a call
-/// the same way, which subscribing again also handles.
-fn logd_ended(e: Error) -> bool
-{
-    e == Error::Refused(QUERY_STALE) || e == Error::Call(SyscallError::Interrupted as i64)
 }
 
 /// Follow the history: subscribe, write the history before the reply's
@@ -307,7 +174,7 @@ fn follow(
         match follow_one(&mut follower, &mut reading, show, filter, call)
         {
             Ok(()) => (),
-            Err(e) if logd_ended(e) => (),
+            Err(e) if e.ends_instance() => (),
             Err(e) => return Err(e),
         }
     }
@@ -370,7 +237,7 @@ fn follow_one(
     };
     loop
     {
-        read_up(&mut r.cursor, r.epoch, None, filter, slots, call, &mut emit)?;
+        read_up(&mut r.cursor, r.epoch, filter, slots, call, &mut emit)?;
         if !follower.wait()?
         {
             return Ok(());

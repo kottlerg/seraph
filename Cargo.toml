@@ -90,6 +90,7 @@ members = [
     "shared/ipc",
     "shared/json",
     "shared/log",
+    "shared/log-follow",
     "shared/mem-fill",
     "shared/ns-client",
     "shared/pmu",

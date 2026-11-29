@@ -836,7 +836,12 @@ both are decisions, not defects:
   (§ Flush barrier): pwrmgr before a power-off or reset, acpid before the register write that enacts
   one, crashd before it declines a fault, a fault of logd's own included. A fault in a thread of
   logd that holds its state lock leaves logd unable to answer the flush: crashd's wait ends at its
-  bound, and the report's unwritten lines are lost with logd.
+  bound, and the report's unwritten lines are lost with logd. The decline ends the faulting thread
+  only, and the receive workers answer on until procmgr tears the instance down, so the lines
+  any sender sends in that gap die with it too. crashd, which made the decline, sends none: it
+  logs nothing more until procmgr no longer lists the instance
+  ([crashd operation](../../crashd/docs/operation.md) § Per Fault), and its next lines wait on
+  the endpoint for the next instance.
 
 ## Wait-set
 

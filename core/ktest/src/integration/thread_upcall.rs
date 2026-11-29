@@ -11,8 +11,11 @@
 //!      upcall handler bound, is refused with `InvalidState`.
 //!   2. **Syscall delivery.** A thread that yields in a loop takes the upcall
 //!      at a syscall's return: the handler receives `FAULT_KIND_UPCALL` with
-//!      the binding's badge, the poster's cookie, and the syscall point, and
-//!      its reply resumes the thread, which yields on.
+//!      the binding's badge, the poster's cookie, the syscall point, and the
+//!      instruction pointer of the yield's syscall instruction (on riscv64
+//!      the `ecall` itself, not yet stepped past), which
+//!      `SYS_THREAD_READ_REGS` of the held thread reads too, and its reply
+//!      resumes the thread, which yields on.
 //!   3. **Nesting and stop.** A post during a delivery is accepted and
 //!      delivered after the reply, at the same syscall return; a post to a
 //!      stopped thread is kept (a second is `QueueFull`) and delivered once
@@ -123,6 +126,9 @@ const CALL_REPLY_WORD: u64 = 0x5150_0C00;
 
 /// Child-side progress words, one per child that reports through memory.
 static YIELDS: AtomicU64 = AtomicU64::new(0);
+/// The instruction pointer the yielding child's yield reports
+/// (`arch::yield_reporting_ip`), stored after each yield returns.
+static YIELD_IP: AtomicU64 = AtomicU64::new(0);
 static MASK_STAGE: AtomicU64 = AtomicU64::new(0);
 static MASK_SLEEP: AtomicU64 = AtomicU64::new(0);
 static WAIT_STAGE: AtomicU64 = AtomicU64::new(0);
@@ -262,12 +268,36 @@ fn no_handler(ctx: &TestContext, parts: &mut Parts, ep_up: u64) -> TestResult
     bind_upcall(th, ep_up)
 }
 
-/// Phase 2: delivery at a syscall's return, then resume.
+/// Phase 2: delivery at a syscall's return, at the instruction pointer of
+/// the syscall instruction, then resume.
 fn syscall_delivery(ctx: &TestContext, th: u64, ep_up: u64) -> TestResult
 {
+    // A second count follows the first yield's return, and with it the
+    // store of the one yield site's pointer.
+    wait_for(&YIELDS, 2)?;
+    let site = YIELD_IP.load(Ordering::Acquire);
     thread_post_upcall(th, 0x5150_0001, 0)
         .map_err(|_| "integration::thread_upcall: post (syscall point) failed")?;
-    expect_upcall(ctx, ep_up, 0x5150_0001, UPCALL_POINT_SYSCALL)?;
+    let ip = expect_upcall_ip(ctx, ep_up, 0x5150_0001, UPCALL_POINT_SYSCALL)?;
+    if ip != site
+    {
+        crate::log_u64("ktest: integration::thread_upcall upcall ip=", ip);
+        crate::log_u64("ktest: integration::thread_upcall yield site=", site);
+        return Err(
+            "integration::thread_upcall: a syscall-point upcall did not report the syscall \
+             instruction's pointer",
+        );
+    }
+    let mut regs = [0u8; BUF];
+    thread_read_regs(th, &mut regs)
+        .map_err(|_| "integration::thread_upcall: thread_read_regs (held yielder) failed")?;
+    if crate::spawn::reg_word(&regs, crate::arch::IP_OFFSET)? != site
+    {
+        return Err(
+            "integration::thread_upcall: the registers of a thread held in a syscall-point \
+             upcall did not name the syscall instruction",
+        );
+    }
     let before = YIELDS.load(Ordering::Acquire);
     reply_resume(ctx)?;
     wait_for(
@@ -714,6 +744,17 @@ fn bind_upcall(th: u64, ep_up: u64) -> TestResult
 /// delivery point.
 fn expect_upcall(ctx: &TestContext, ep_up: u64, cookie: u64, point: u64) -> TestResult
 {
+    expect_upcall_ip(ctx, ep_up, cookie, point).map(|_| ())
+}
+
+/// [`expect_upcall`], returning the instruction pointer the message reports.
+fn expect_upcall_ip(
+    ctx: &TestContext,
+    ep_up: u64,
+    cookie: u64,
+    point: u64,
+) -> Result<u64, &'static str>
+{
     // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
     let msg = unsafe { ipc::ipc_recv(ep_up, ctx.ipc_buf) }
         .map_err(|_| "integration::thread_upcall: ipc_recv (upcall) failed")?;
@@ -729,7 +770,7 @@ fn expect_upcall(ctx: &TestContext, ep_up: u64, cookie: u64, point: u64) -> Test
     {
         return Err("integration::thread_upcall: an upcall arrived at the wrong point");
     }
-    Ok(())
+    Ok(msg.word(3))
 }
 
 /// Reply RESUME to the upcall or fault the controller holds.
@@ -805,7 +846,7 @@ extern "C" fn yield_entry(_arg: u64) -> !
     loop
     {
         YIELDS.fetch_add(1, Ordering::Release);
-        let _ = thread_yield();
+        YIELD_IP.store(crate::arch::yield_reporting_ip(), Ordering::Release);
     }
 }
 

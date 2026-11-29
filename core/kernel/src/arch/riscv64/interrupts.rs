@@ -20,7 +20,8 @@
 //!   `dispatch_external`
 //! - U-mode illegal instruction on an F/D/V opcode with FS Off (scause = 2) → the
 //!   first-use trap, `fpu::first_use_trap`
-//! - U-mode ecall (scause = 8) → `crate::syscall::dispatch`
+//! - U-mode ecall (scause = 8) → `crate::syscall::dispatch`, called by the vector itself
+//!   (`trap_entry`), not through `trap_dispatch`: one frame, as on x86-64
 //! - Other U-mode exceptions → spurious-TLB retry, the bound fault handler, or thread
 //!   termination
 //! - Other S-mode exceptions → the kernel spurious-TLB retry (load/store), the
@@ -74,14 +75,26 @@ mod entry
 
     use super::{
         OVERFLOW_CLAIMED, OVERFLOW_STACK, OVERFLOW_STACK_BYTES, kernel_stack_overflow,
-        trap_dispatch,
+        syscall_return_sepc_corrupt, trap_dispatch,
     };
 
     /// Naked trap entry point installed in `stvec`.
     ///
     /// Handles traps from both U-mode (ecall, page faults) and S-mode (timer,
     /// external interrupts). Saves all GPRs and CSRs to a [`TrapFrame`](super::TrapFrame), calls
-    /// `trap_dispatch`, then restores and executes `sret`.
+    /// `crate::syscall::dispatch` for an ecall from U-mode and `trap_dispatch` for every
+    /// other trap, then restores and executes `sret`.
+    ///
+    /// ## Syscall path
+    ///
+    /// An ecall from U-mode (`scause` 8) calls the syscall dispatcher directly, as
+    /// x86-64's `syscall_entry` does, so a syscall's kernel side is one frame however
+    /// large the handlers inlined into the dispatcher are. The dispatcher does the whole
+    /// of the syscall's exit work but the frame restore: the return work and the step of
+    /// `sepc` past the `ecall` (`syscall::dispatch`). After it returns, the path
+    /// checks that the frame's `sepc` is a user address, and halts with a report
+    /// (`syscall_return_sepc_corrupt`) when it is not, then takes the restore every trap
+    /// takes.
     ///
     /// ## Stack switching invariant
     ///
@@ -216,22 +229,32 @@ mod entry
             "sd x29,224(sp)",
             "sd x30,232(sp)",
             "sd x31,240(sp)",
-            // Save supervisor CSRs.
+            // Save supervisor CSRs, scause last: t0 keeps it for the dispatch.
             "csrr t0, sepc",
             "sd   t0, 248(sp)",
-            "csrr t0, scause",
-            "sd   t0, 256(sp)",
             "csrr t0, stval",
             "sd   t0, 264(sp)",
             "csrr t0, sstatus",
             "sd   t0, 272(sp)",
+            "csrr t0, scause",
+            "sd   t0, 256(sp)",
 
             // ── Dispatch ────────────────────────────────────────────────────────────
             // tp (x4) = &PER_CPU throughout dispatch (compiler treats tp as reserved).
+            // scause 8 is an ecall from U-mode (an S-mode ecall, cause 9, traps to
+            // M-mode): the syscall path. Every other cause takes trap_dispatch (7:),
+            // which returns to the restore (9:).
             "mv a0, sp",
-            "call {dispatch}",
+            "li t1, 8",
+            "bne t0, t1, 7f",
+            "call {syscall}",
+            // Bit 63 set: a kernel-half sepc, which no user address has; sret would
+            // leave for kernel text in U-mode. A corrupt frame (8:).
+            "ld t0, 248(sp)",
+            "bltz t0, 8f",
 
             // ── Restore sepc and sstatus ────────────────────────────────────────────
+            "9:",
             // Restore sstatus FIRST so SPP and SPIE match the saved trap context.
             // Without this, a context switch during dispatch can leave sstatus.SPP
             // from a different thread's trap, causing sret to return at the wrong
@@ -300,6 +323,18 @@ mod entry
             "ld x2,   8(sp)",           // restore sp last (user sp or original kernel sp)
             "sret",
 
+            // ── Every trap but a U-mode ecall ───────────────────────────────────────
+            // a0 = the frame (set above).
+            "7:",
+            "call {dispatch}",
+            "j 9b",
+
+            // ── Corrupt syscall return sepc (never returns) ─────────────────────────
+            "8:",
+            "mv a0, sp",
+            "call {corrupt}",
+            "unimp",
+
             // ── Kernel stack overflow (never returns) ───────────────────────────────
             // sp = the frame base below the floor; t0 = the floor; sscratch = the
             // interrupted t0, abandoned. The first hart to get here takes the
@@ -328,6 +363,8 @@ mod entry
             "j 6b",
 
             dispatch = sym trap_dispatch,
+            syscall = sym crate::syscall::dispatch,
+            corrupt = sym syscall_return_sepc_corrupt,
             floor = const crate::percpu::PERCPU_KERNEL_STACK_FLOOR_OFFSET,
             claim = sym OVERFLOW_CLAIMED,
             overflow_stack = sym OVERFLOW_STACK,
@@ -382,6 +419,37 @@ extern "C" fn kernel_stack_overflow(sepc: u64, stval: u64, sp: u64, floor: u64) 
         floor
     );
     crate::fatal("kernel stack overflow");
+}
+
+/// Report a syscall whose frame returns to a kernel-half `sepc` and halt: the
+/// frame is corrupt, since no user address has bit 63 set (`user_va_top` is at
+/// most `1 << 56`) and `SYS_THREAD_WRITE_REGS` refuses one
+/// (`TrapFrame::sanitize_for_user_resume`), and its `sret` would leave for kernel
+/// text in U-mode. Called by `trap_entry`'s syscall path (`trap_entry` § Syscall
+/// path) after the dispatcher returns, with `frame` the live frame.
+#[cfg(not(test))]
+extern "C" fn syscall_return_sepc_corrupt(frame: *const TrapFrame) -> !
+{
+    // SAFETY: trap_entry passes this hart's live frame, which no other path
+    // accesses while its thread runs; the reference lives for these reads,
+    // none of which can block.
+    let live = unsafe { &*frame };
+    // The kernel-range `sepc` and the frame's `ra`/`sp` are kernel VAs, and
+    // `fatal` halts only this hart: serial only
+    // (core/kernel/docs/cross-boundary-disclosure.md § Kernel console
+    // diagnostics).
+    crate::kprintln_direct!(
+        "BUG: ecall return sepc in kernel range on cpu {}",
+        super::cpu::current_cpu()
+    );
+    crate::kprintln_serial!(
+        "  sepc={:#x} ra={:#x} sp={:#x} a7={:#x}",
+        live.sepc,
+        live.ra,
+        live.sp,
+        live.a7
+    );
+    crate::fatal("TrapFrame sepc corruption");
 }
 
 /// TLB shootdown / wakeup IPI handler.
@@ -454,13 +522,14 @@ unsafe fn clear_sip_ssip()
 }
 
 /// Main trap dispatch routine, called by `trap_entry` with interrupts disabled
-/// (sstatus.SIE is cleared on trap entry): [`handle_trap`], then, for a trap
-/// taken from U-mode other than an ecall, the return to U-mode's work: for an
+/// (sstatus.SIE is cleared on trap entry) for every trap but an ecall from
+/// U-mode, which `trap_entry` sends to `syscall::dispatch` itself, and whose
+/// return is the syscall exit's (`syscall::finish_syscall`): [`handle_trap`],
+/// then, for a trap taken from U-mode, the return to U-mode's work: for an
 /// interrupt, a sole-reference drain pass, its upcall delivery point and the
 /// wake-preemption decision (`sched::interrupt_return_work`), for an exception
 /// the decision alone (`sched::exception_return_work`), each behind one test
-/// of this hart's return-work word. An ecall's return is the syscall exit's
-/// (`syscall::finish_syscall`), so a syscall makes it once.
+/// of this hart's return-work word.
 #[cfg(not(test))]
 extern "C" fn trap_dispatch(frame: *mut TrapFrame)
 {
@@ -470,9 +539,8 @@ extern "C" fn trap_dispatch(frame: *mut TrapFrame)
     // SAFETY: as for the read above.
     let sstatus_at_entry = unsafe { (*frame).sstatus };
     handle_trap(frame);
-    // SPP (bit 8) clear: the trap came from U-mode. Cause 8 (interrupt bit
-    // clear) is the U-mode ecall.
-    if sstatus_at_entry & (1 << 8) == 0 && scause != 8
+    // SPP (bit 8) clear: the trap came from U-mode.
+    if sstatus_at_entry & (1 << 8) == 0
     {
         let deliver = || {
             // A pending run-limit fault (core/kernel/docs/scheduler.md § Run
@@ -506,8 +574,8 @@ extern "C" fn trap_dispatch(frame: *mut TrapFrame)
 ///
 /// `frame` is the live frame `trap_entry` built on this hart's kernel stack.
 /// It is held as a raw pointer, and each access derives a reference for that
-/// access alone: the trap can block or be switched out (a syscall, a fault
-/// delivery, a timer-tick preemption), during which other paths access the
+/// access alone: the trap can block or be switched out (a fault delivery, a
+/// timer-tick preemption), during which other paths access the
 /// same frame through the thread's published `trap_frame`
 /// (`SYS_THREAD_READ_REGS` / `SYS_THREAD_WRITE_REGS`, the FS/VS writes of
 /// `fpu::switch_out_save` and `fpu::switch_in_restore`), so no reference may
@@ -516,8 +584,9 @@ extern "C" fn trap_dispatch(frame: *mut TrapFrame)
 #[cfg(not(test))]
 #[expect(
     clippy::inline_always,
-    reason = "trap_dispatch is the one caller; left out of line, every trap, each syscall \
-              included, pays a second frame and the callee-saved spills of this large body"
+    reason = "trap_dispatch is the one caller; left out of line, every trap but a syscall \
+              (which trap_entry sends to the syscall dispatcher) pays a second frame and the \
+              callee-saved spills of this body"
 )]
 #[inline(always)]
 fn handle_trap(frame: *mut TrapFrame)
@@ -586,33 +655,6 @@ fn handle_trap(frame: *mut TrapFrame)
             super::fpu::first_use_trap(frame);
         }
     }
-    else if cause_code == 8
-    {
-        // U-mode ecall: dispatch via the kernel syscall table.
-        // SAFETY: a single read of the live frame (see the top).
-        let sepc_before = unsafe { (*frame).sepc };
-        // SAFETY: frame is a valid TrapFrame on the kernel stack; trap_entry constructed
-        // it with correct layout; pointer passed to syscall dispatcher.
-        let exit = unsafe { crate::syscall::dispatch(frame) };
-        // Advance sepc past the ecall instruction ONLY if the syscall
-        // completed and dispatch did not modify sepc. A restart re-executes
-        // the ecall (core/kernel/docs/syscalls.md § Restartable Syscalls), and
-        // SYS_THREAD_WRITE_REGS may redirect a blocked thread to a new
-        // instruction pointer, which must not be incremented. The frame is
-        // re-read after the dispatch, which may have blocked.
-        #[expect(
-            clippy::multiple_unsafe_ops_per_block,
-            reason = "every access is to `sepc` of this hart's live trap frame, after the \
-                      dispatch returned"
-        )]
-        // SAFETY: single accesses of the live frame (see the top).
-        unsafe {
-            if exit == crate::syscall::SyscallExit::Complete && (*frame).sepc == sepc_before
-            {
-                (*frame).sepc = (*frame).sepc.wrapping_add(4);
-            }
-        }
-    }
     else
     {
         let satp_val: u64;
@@ -659,37 +701,6 @@ fn handle_trap(frame: *mut TrapFrame)
         // SAFETY: S-mode origin: frame is the live frame of the kernel thread
         // that trapped, which no other path reaches.
         unsafe { kernel_exception(frame, cause_code, scause, sstatus_val, satp_val) };
-        return;
-    }
-
-    // Sanity check: if the trap was a U-mode ecall (scause == 8), the
-    // post-dispatch sepc (ecall_pc + 4) must be in user range. A kernel
-    // address here means the TrapFrame was corrupted — sret would jump
-    // to kernel text in U-mode and immediately instruction-page-fault.
-    // Bit-63 test: the kernel half has bit 63 set in every paging mode,
-    // and no user sepc can (user_va_top <= 1 << 56). The frame is re-read
-    // here, after whatever blocking the trap did.
-    // SAFETY: the shared reference lives only for these reads, which cannot
-    // block.
-    let live = unsafe { &*frame };
-    if live.scause == 8 && live.sepc >> 63 != 0
-    {
-        // The kernel-range `sepc` and the frame's `ra`/`sp` are kernel VAs, and
-        // `fatal` halts only this hart: serial only
-        // (core/kernel/docs/cross-boundary-disclosure.md § Kernel console
-        // diagnostics).
-        crate::kprintln_direct!(
-            "BUG: ecall return sepc in kernel range on cpu {}",
-            super::cpu::current_cpu()
-        );
-        crate::kprintln_serial!(
-            "  sepc={:#x} ra={:#x} sp={:#x} a7={:#x}",
-            live.sepc,
-            live.ra,
-            live.sp,
-            live.a7
-        );
-        crate::fatal("TrapFrame sepc corruption");
     }
 }
 

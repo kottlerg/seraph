@@ -768,7 +768,11 @@ on a fault ([services/crashd/README.md](../services/crashd/README.md)). No harne
 system log from inside the guest, so `cargo xtask run --runs N --crash-reports reports|none`
 checks the blocks in each boot's serial log, with the parser of the format crashd emits
 ([services/crashd/docs/block-format.md](../services/crashd/docs/block-format.md)): every block
-must be complete and hold the fields its kind, thread, and status require.
+must be complete and hold the fields its kind, thread, and status require. That includes a block
+crashd logs across logd's restart, svctest's `logd_reserve` phase faulting a fixture's worker right
+after logd: crashd logs nothing after a decline until procmgr has torn the declined process down,
+so no line of it reaches a dying logd
+([crashd Operation § Per Fault](../services/crashd/docs/operation.md#per-fault)).
 - `--crash-reports reports` reads an svctest boot of a set that stages crashd, whose `crashd_faults`
   phase runs the `crashme` fixture
   ([services/fixtures/crashme/README.md](../services/fixtures/crashme/README.md)): the log must also

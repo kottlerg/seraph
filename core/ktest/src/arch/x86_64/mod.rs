@@ -246,6 +246,38 @@ pub fn illegal_instruction() -> !
     }
 }
 
+/// Yield (`SYS_THREAD_YIELD`) and return the instruction pointer the thread's
+/// frame holds for the whole syscall, the one `SYS_THREAD_READ_REGS` and a
+/// syscall-point upcall report: the instruction after `syscall`, which SYSCALL
+/// saves (docs/fault-handling.md § Delivery points). Out of line, so every
+/// call yields from the one `syscall`.
+#[inline(never)]
+pub fn yield_reporting_ip() -> u64
+{
+    let site: u64;
+    // SAFETY: the `syscall` issues SYS_THREAD_YIELD with rdi = rsi = 0 per
+    // the syscall ABI; it clobbers rcx and r11 and the kernel writes only rax
+    // (the result, discarded), restoring every other register, `r12`
+    // included, which holds the address after the `syscall` from the `lea`
+    // before it. No memory access of the asm's own; the kernel touches no user
+    // memory for a yield.
+    unsafe {
+        core::arch::asm!(
+            "lea r12, [rip + 2f]",
+            "syscall",
+            "2:",
+            inout("rax") syscall_abi::SYS_THREAD_YIELD => _,
+            in("rdi") 0u64,
+            in("rsi") 0u64,
+            out("rcx") _,
+            out("r11") _,
+            out("r12") site,
+            options(nostack),
+        );
+    }
+    site
+}
+
 /// What a resumed software breakpoint's handler sees: the instruction pointer
 /// the fault message reports for a breakpoint at `addr`. `#BP` is a trap, so
 /// the reported pointer is the next instruction, one byte past `int3`.

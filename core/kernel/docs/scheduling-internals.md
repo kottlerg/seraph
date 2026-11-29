@@ -16,7 +16,7 @@ concurrency claims any of them makes:
 | Doc | Owns |
 |---|---|
 | [scheduler.md](scheduler.md) | Scheduling algorithm: priority levels, the strict-priority (RT) and fair classes, FIFO-within-run-queue, time-slice policy, SMT topology preference, hard/soft affinity, idle-thread role, preemption decisions. |
-| [ipc-internals.md](ipc-internals.md) | IPC primitive object layouts, syscall paths (call/reply/recv/send/wait/post), message copy mechanism, recipient wake via `enqueue_and_wake` (no direct switch). |
+| [ipc-internals.md](ipc-internals.md) | IPC primitive object layouts, syscall paths (call/reply/recv/send/wait/post), message copy mechanism, recipient wake via `enqueue_and_wake` and the direct switch to a passed thread. |
 | [thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md) | Sleep-list storage and BSP-servicing model, `timed_out` cross-CPU protocol, lifecycle-syscall state-machine table, `dealloc_object(Thread)` cross-CPU drain protocol, the `BlockedOnReply` reply-slot claim protocol (every publisher and claimant of `reply_tcb`). |
 | **This document** | Lock hierarchy, cross-CPU TCB ownership, wake protocol invariants, BSP boot transient, IPI taxonomy, atomic ordering invariants, ThreadState transition table, process-death and parked-thread protocol. |
 
@@ -378,7 +378,10 @@ skipping levels, risks deadlock.
    (otherwise it links nothing and reports the commit superseded, or the thread `Exited`); it is
    used only where the caller owns the `→Ready` transition and has established the thread is not
    live on any CPU (`sys_thread_start` first-start/resume), since routing those through the gated
-   `enqueue_and_wake` would coalesce their `Ready` target and strand it.
+   `enqueue_and_wake` would coalesce their `Ready` target and strand it. The reserving sibling
+   `wake_passing` (§ Wake Protocol Invariants, "The direct switch") shares `enqueue_and_wake`'s
+   classification and makes the same writes under the same `sched_lock`, with the link left to
+   the waker's `schedule_passing`.
 
 10. **Pin before park: a syscall MUST drop every capability pin it holds before it parks.** A
     handler that resolves a handle holds a reference on the object it names for as long as it
@@ -1373,6 +1376,64 @@ requires not-live" gate; it is mutually exclusive with `schedule()`'s `Ready→R
 and `commit_blocked`'s `Running→Blocked` commit because all three contend for the same per-TCB
 `sched_lock`. See Lock Hierarchy rules 8 and 9.
 
+**The direct switch.** A pass made by a waker that blocks in the same syscall on the CPU k it
+runs on (`WakeHint::Sync`, `WakeLink::Front` on k: a call that binds a parked receiver, and a
+`SYS_IPC_REPLY_RECV` whose receive parks) is reserved for the waker's dispatch instead of linked
+(`sched::wake_passing`, then `sched::schedule_passing`, `core/kernel/src/sched/mod.rs`). The two
+paths, the link with `schedule()` and the direct switch, run the CPU's threads in the same order.
+
+- **The reservation.** `wake_passing` runs producer steps 1 and 2. When the CPU `locked_link_cpu`
+  reads under `sched_lock` is k and the level it reads there is fair (`links_front_here`: the
+  link would be in k's front segment), it makes step 4's writes, counts the wake's move
+  (`count_wake_move`; a wake on the waker's own CPU makes no remote or idle count), sets
+  `preferred_cpu` to k, and releases `sched_lock` with the `wake_in_flight` pin still held. It
+  takes no run-queue lock and links nothing, so no load count rises. Any other wake is
+  `enqueue_and_wake_at`'s. The caller makes the reservation before it drops its pin on the
+  source, so the binding is cleared under that pin as the link path clears it, and passes it to
+  `schedule_passing` before any return to user mode, with interrupts disabled throughout.
+- **The selection.** `schedule_passing` is `schedule()` with `Requeue::IfRunnable`. Under k's
+  run-queue lock, after the outgoing requeue and before each dequeue of the skip loop, it reads
+  `PerCpuScheduler::pass_runs_next`: no RT queue is non-empty and the fair queue's front segment is
+  empty. That is exactly when a pass linked at that point would be the thread dequeued next; the
+  host test of `run_queue` checks it against the link and the dequeue over every queue state of
+  up to three steps. When it holds, the selection takes the reserved thread with no link and no
+  dequeue, and leaves the load count, `non_empty` and the front segment's end as the link and the
+  dequeue would. When it fails, the selection is the link path's, and the reserved thread is linked
+  as a wake made then links it (`link_passed`) after the selection releases its locks and before
+  the selected thread's flip; on the `next == current` path, before the caller's interrupt state
+  is restored. A link made after the dequeue rather than before it gives the same order, the head
+  link of a deferred dispatch included (host-tested).
+- **The flip.** The dispatch flip of a reserved thread takes its `sched_lock` and dispatches it
+  when it is still `Ready` and `links_front_here` still holds; one whose registers a non-idle
+  outgoing thread may not wait for is handed back to the head of k's fair queue, as the deferred
+  dispatch hands back a dequeued thread. A thread that a priority or affinity write, a stop, a
+  hold or an exit has reached since the reservation is linked as a wake made then links it
+  (`link_passed_held`: the front segment on k, the tail of its level's queue on the CPU its
+  affinity names, or nowhere for a `Stopped` or `Exited` thread), and k then claims its idle
+  thread before that `sched_lock` is released, as the flip claims it for a dequeued thread it
+  refuses. The thread is never `Ready` on no queue once its `sched_lock` is released, and idle's
+  own `schedule()` finds what is queued at once. A re-selection is not made in idle's place: it
+  could select the outgoing thread, whose `next == current` path this `schedule()` has left.
+- **The window.** Between the reservation and the flip the thread is `Ready` and on no queue.
+  `sys_thread_set_priority` and `sys_thread_set_affinity` write their fields under its
+  `sched_lock`, and their relink (`relocate_ready_priority`, `migrate_ready_thread`) finds it on
+  no queue and leaves it to the reader under that lock that comes next, the flip or
+  `link_passed`. A stop and an address-space hold commit `Stopped` under `sched_lock` and every
+  CPU lock, which the flip and the link read. A dealloc waits on the pin. The pin is released
+  once the thread is current or linked, under its `sched_lock`; for an `Exited` thread, after
+  the unlock, as step 2's Exited arm releases it.
+- **The lock order.** The reservation takes the woken thread's `sched_lock` alone. The selection
+  holds the outgoing thread's `sched_lock` and k's run-queue lock and takes no other
+  `sched_lock` (rule 4), so it reads no field of the reserved thread but through the queue
+  predicate. The flip and the fallback link take the reserved thread's `sched_lock` with no lock
+  held, then one run-queue lock under it, the order of rule 1.
+- **Reschedules, return work and the turn.** A reschedule a wake posts on k is an RT thread
+  linked there, which the predicate reads under k's run-queue lock; one posted after the selection
+  preempts the reserved thread at its return to user mode, as it preempts a linked pass after its
+  dequeue. Return work runs at the dispatched thread's return to user mode on both paths, and
+  neither runs it before the switch. The reserved thread runs on the turn its caller lent, as a
+  front-segment pass does: neither the reservation nor the switch starts a turn.
+
 ### Target CPU selection (`select_target_cpu`)
 
 A plain wake resolves `enqueue_and_wake`'s `target_cpu` via `select_target_cpu(tcb)`; a call, a
@@ -1422,7 +1483,9 @@ tail, when the CPU it links on is still k (`WakeTarget::link_on`: a hard affinit
 `sched_lock` that sends it elsewhere links it at the tail there) and the level it reads under
 `sched_lock` is still fair. On a `Sync` wake the waker blocks in the same syscall, so k dispatches
 the thread next unless RT work is queued there; on a `WakerRuns` wake the server runs on, and k
-dispatches the thread when the server blocks, yields or expires. A `Sync` pass counts as a
+dispatches the thread when the server blocks, yields or expires; a `Sync` pass on the waker's
+CPU is reserved for the waker's dispatch and switched to directly when it would be dispatched
+next (§ Wake Protocol Invariants, "The direct switch"). A `Sync` pass counts as a
 synchronous wake placed on the waker's CPU (`SyncDecision::WakersCpu`). The pass ignores the
 save-window pin: a thread still saving on its previous CPU is linked on k, whose dispatch waits on
 the save as any dispatch does, rather than at the tail of its previous CPU behind that CPU's

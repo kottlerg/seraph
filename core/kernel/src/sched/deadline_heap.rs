@@ -85,6 +85,7 @@ impl DeadlineHeap
     }
 
     /// The node with the smallest key, or null when empty.
+    #[cfg(test)]
     pub fn min(&self) -> *mut DeadlineNode
     {
         self.root
@@ -208,6 +209,7 @@ impl DeadlineHeap
     ///
     /// # Safety
     /// The caller holds the heap's lock.
+    #[cfg(test)]
     pub unsafe fn pop_min(&mut self) -> *mut DeadlineNode
     {
         let root = self.root;
@@ -217,6 +219,47 @@ impl DeadlineHeap
             unsafe { self.remove(root) };
         }
         root
+    }
+
+    /// Unlink, in key order, up to `max` nodes whose key is at most `now`,
+    /// calling `f` on each as it is unlinked (its key still reads). Returns the
+    /// pop horizon: `now` when no node keyed at most `now` remains, else the
+    /// smallest key left, below which every node has been unlinked.
+    ///
+    /// # Safety
+    /// The caller holds the heap's lock, and `f` must not change the heap.
+    pub unsafe fn pop_expired(
+        &mut self,
+        now: u64,
+        max: usize,
+        mut f: impl FnMut(*mut DeadlineNode),
+    ) -> u64
+    {
+        let mut popped = 0usize;
+        loop
+        {
+            let node = self.root;
+            if node.is_null()
+            {
+                return now;
+            }
+            // SAFETY: the root is linked in this heap, which the caller's lock
+            // serialises.
+            let key = unsafe { (*node).key };
+            if key > now
+            {
+                return now;
+            }
+            if popped >= max
+            {
+                return key;
+            }
+            // SAFETY: the root is linked in this heap; the caller holds its
+            // lock.
+            unsafe { self.remove(node) };
+            popped = popped.saturating_add(1);
+            f(node);
+        }
     }
 
     /// Call `f` on up to `limit` linked nodes, in preorder from the minimum
@@ -476,6 +519,56 @@ mod tests
         assert_eq!(drain(&mut heap), sorted);
         assert_eq!(heap.len(), 0);
         assert!(heap.min().is_null());
+    }
+
+    // Defect guarded: a pop that takes more than its batch, or an entry not
+    // yet due, masks interrupts for a stretch the callers' sleep count sets or
+    // wakes a sleeper early; one that stops short of its batch, or misreports
+    // where it stopped, strands due sleepers or misleads the owed-wake rule
+    // that reads the horizon.
+    #[test]
+    fn pop_expired_takes_at_most_its_batch_of_due_nodes_and_reports_the_horizon()
+    {
+        let keys = scrambled(300);
+        let due: Vec<u64> = {
+            let mut d: Vec<u64> = keys.iter().copied().filter(|&k| k <= 40).collect();
+            d.sort_unstable();
+            d
+        };
+        let (mut heap, _nodes) = filled(&keys);
+        let mut popped = Vec::new();
+        let mut rounds = 0;
+        loop
+        {
+            let mut batch = Vec::new();
+            let take = |n: *mut DeadlineNode| {
+                // SAFETY: n is a live boxed node the pop just unlinked.
+                let node = unsafe { &*n };
+                assert!(!node.is_linked());
+                batch.push(node.key());
+            };
+            // SAFETY: single-threaded test owns the heap; `take` only reads
+            // the unlinked node.
+            let horizon = unsafe { heap.pop_expired(40, 16, take) };
+            assert!(batch.len() <= 16);
+            popped.extend_from_slice(&batch);
+            rounds += 1;
+            if batch.len() < 16
+            {
+                // Everything due is out: the horizon is `now`.
+                assert_eq!(horizon, 40);
+                break;
+            }
+            // A full batch stops at the smallest key left, at most `now`
+            // while due nodes remain, and no popped key exceeds it.
+            assert!(popped.iter().all(|&k| k <= horizon));
+            assert!(horizon <= 40 || popped.len() == due.len());
+        }
+        assert_eq!(popped, due);
+        assert_eq!(rounds, due.len() / 16 + 1);
+        assert_eq!(heap.len(), keys.len() - due.len());
+        // SAFETY: as above.
+        assert!(unsafe { (*heap.min()).key() } > 40);
     }
 
     // Defect guarded: removing a node that is not the root (a leftmost child,

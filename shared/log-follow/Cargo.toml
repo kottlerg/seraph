@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+# std: the reader's side of logd's query interface, shared by the programs
+# that follow the log (programs/log, services/logdisk): the slot table that
+# names each entry's sender, the ascending walk of the history, and the
+# follower's kernel objects. The table and the walk are host-tested; the
+# follower makes the syscalls and compiles only for seraph.
+[package]
+name = "log-follow"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+name = "log_follow"
+doctest = false
+
+[dependencies]
+# The query wire format and the IPC message.
+ipc = { path = "../ipc" }
+# `SyscallError::Interrupted`, the code of a call logd's death woke.
+syscall-abi = { path = "../../abi/syscall" }
+# logd's own page builders, which the fake logd answers with.
+logd-codec = { path = "../../services/logd/codec", optional = true }
+
+[target.'cfg(target_os = "seraph")'.dependencies]
+# The follower's Notification, event queue and wait set, and the token's
+# observer.
+syscall = { path = "../syscall" }
+
+[dev-dependencies]
+logd-codec = { path = "../../services/logd/codec" }
+
+[features]
+# A fake logd that answers the query and sink-control labels with logd's own
+# page builders (`log_follow::fake`), for the host tests of the crates that
+# follow the log; no image build enables it.
+fake = ["dep:logd-codec"]
+
+[lints]
+workspace = true

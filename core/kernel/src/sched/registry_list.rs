@@ -105,6 +105,19 @@ impl<T> PartialEq for Step<T>
     }
 }
 
+/// How a batch of a walk ([`RegistryList::walk_batch`]) ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchEnd
+{
+    /// The batch spent its budget with a node left to visit: the walk
+    /// resumes from the cursor.
+    More,
+    /// The walk reached the end of the list.
+    End,
+    /// The walk met a cycle ([`Step::Cycle`]).
+    Cycle,
+}
+
 #[cfg(test)]
 impl<T> core::fmt::Debug for Step<T>
 {
@@ -334,6 +347,39 @@ impl<T: RegistryNode> RegistryList<T>
         !unsafe { (*cursor).next }.is_null()
     }
 
+    /// Take the walk of `cursor` on by one batch: visit nodes with `f`, which
+    /// returns what each visit cost, until the costs reach `budget` with a
+    /// node left ([`BatchEnd::More`]), the walk reaches the end, or it meets a
+    /// cycle. A batch visits one node at least, and at most `budget` of them.
+    ///
+    /// # Safety
+    /// `cursor` is attached to a list the caller holds exclusively (its
+    /// lock) for the whole batch, and `f` neither links nor removes a node.
+    pub unsafe fn walk_batch(
+        cursor: *mut Cursor<T>,
+        budget: u32,
+        mut f: impl FnMut(*mut T) -> u32,
+    ) -> BatchEnd
+    {
+        let mut spent = 0u32;
+        loop
+        {
+            // SAFETY: the cursor is attached to a list the caller holds
+            // (contract).
+            if spent >= budget && unsafe { Self::has_next(cursor) }
+            {
+                return BatchEnd::More;
+            }
+            // SAFETY: as above.
+            match unsafe { Self::step(cursor) }
+            {
+                Step::Node(node) => spent = spent.saturating_add(f(node)),
+                Step::End => return BatchEnd::End,
+                Step::Cycle => return BatchEnd::Cycle,
+            }
+        }
+    }
+
     /// Take the walk of `cursor` one node on.
     ///
     /// # Safety
@@ -490,6 +536,54 @@ mod tests
         // SAFETY: c is attached.
         unsafe { list.detach(&raw mut c) };
         assert_eq!(list.len(), 2);
+    }
+
+    // Defect guarded: a batch that overruns its budget masks interrupts for a
+    // stretch the list's length sets, and one that loses or repeats its place
+    // when it resumes, after removals between batches, skips or revisits a
+    // thread; costs above one unit must shorten the batch.
+    #[test]
+    fn a_batched_walk_stops_at_its_budget_and_resumes_where_it_stopped()
+    {
+        let mut ns = nodes(10);
+        let mut list = RegistryList::new();
+        for i in 0..10
+        {
+            // SAFETY: as above.
+            unsafe { list.push_front(ptr(&mut ns, i)) };
+        }
+        let mut c = Cursor::new();
+        // SAFETY: as above.
+        unsafe { list.attach(&raw mut c) };
+        let mut seen = Vec::new();
+        // Odd ids cost 2, even ids 1: a budget of 4 takes 9, 8, 7 (cost 5).
+        let cost = |n: *mut Node, seen: &mut Vec<usize>| {
+            // SAFETY: a visited node is a live boxed node.
+            let id = unsafe { (*n).id };
+            seen.push(id);
+            if id % 2 == 1 { 2 } else { 1 }
+        };
+        // SAFETY: c is attached and the list is held exclusively here.
+        let end = unsafe { RegistryList::walk_batch(&raw mut c, 4, |n| cost(n, &mut seen)) };
+        assert_eq!(end, BatchEnd::More);
+        assert_eq!(seen, [9, 8, 7]);
+        // Between batches the node the cursor names next (6) and one behind
+        // it (8) go; the walk resumes at 5.
+        // SAFETY: both are linked boxed nodes.
+        assert!(unsafe { list.remove(ptr(&mut ns, 6)) });
+        // SAFETY: as above.
+        assert!(unsafe { list.remove(ptr(&mut ns, 8)) });
+        // SAFETY: as above.
+        let end = unsafe { RegistryList::walk_batch(&raw mut c, 4, |n| cost(n, &mut seen)) };
+        assert_eq!(end, BatchEnd::More);
+        assert_eq!(seen, [9, 8, 7, 5, 4, 3]);
+        // A budget that the rest exactly spends still ends the walk.
+        // SAFETY: as above.
+        let end = unsafe { RegistryList::walk_batch(&raw mut c, 4, |n| cost(n, &mut seen)) };
+        assert_eq!(end, BatchEnd::End);
+        assert_eq!(seen, [9, 8, 7, 5, 4, 3, 2, 1, 0]);
+        // SAFETY: c is attached.
+        unsafe { list.detach(&raw mut c) };
     }
 
     // Defect guarded: a node never linked, or already removed, must be a

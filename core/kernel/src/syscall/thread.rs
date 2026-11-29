@@ -2938,9 +2938,9 @@ pub fn sys_thread_read_mem(tf: UserFrame) -> Result<u64, RestartableError>
     }
     // Nothing before this copy changed anything visible outside the call,
     // so a fault re-executes it from the start.
-    // SAFETY: staged holds len initialised bytes; buf is the validated user
-    // destination span.
-    unsafe { crate::uaccess::copy_to_user_restartable(buf, staged.as_ptr(), len)? };
+    // SAFETY: syscall context; buf is the validated user destination span, of
+    // staged's len bytes; no lock is held.
+    unsafe { crate::uaccess::copy_to_caller(buf, staged)? };
     Ok(len as u64)
 }
 
@@ -2993,9 +2993,9 @@ pub fn sys_thread_write_mem(tf: UserFrame) -> Result<u64, RestartableError>
     let staged = stage.get_mut(..len).ok_or(SyscallError::InvalidArgument)?;
     // Copy in before the target is touched, so a fault re-executes a call
     // that has changed nothing.
-    // SAFETY: staged is valid for len writes; buf is the validated user
-    // source span.
-    unsafe { crate::uaccess::copy_from_user_restartable(staged.as_mut_ptr(), buf, len)? };
+    // SAFETY: syscall context; buf is the validated user source span, of
+    // staged's len bytes; no lock is held.
+    unsafe { crate::uaccess::copy_from_caller(&mut *staged, buf)? };
     {
         let pin = AspacePin::of_thread(tf.arg(0))?;
         // SAFETY: pin keeps the space allocated; [va, va + len) is in the
@@ -3092,9 +3092,10 @@ pub fn sys_thread_list_pages(tf: UserFrame) -> Result<u64, RestartableError>
     // Nothing before this copy changed anything visible outside the call,
     // so a fault re-executes it from the start; the secondary return
     // register, an argument register, is written only after it.
-    // SAFETY: staged holds `written` initialised bytes; buf is the validated
-    // user destination span, of at least that length.
-    unsafe { crate::uaccess::copy_to_user_restartable(buf, staged.as_ptr(), written)? };
+    let runs = staged.get(..written).ok_or(SyscallError::InvalidArgument)?;
+    // SAFETY: syscall context; buf is the validated user destination span, of
+    // at least `written` bytes; no lock is held.
+    unsafe { crate::uaccess::copy_to_caller(buf, runs)? };
     tf.set_ipc_return(count as u64, resume);
     Ok(count as u64)
 }
@@ -3203,9 +3204,9 @@ pub fn sys_thread_read_ext_regs(tf: UserFrame) -> Result<u64, RestartableError>
     // Nothing before this copy changed anything visible outside the call, so
     // a fault re-executes it from the start; the secondary return register,
     // an argument register, is written only after it.
-    // SAFETY: staged holds n initialised bytes; buf is the validated user
-    // destination span, of at least n bytes.
-    unsafe { crate::uaccess::copy_to_user_restartable(buf, staged.as_ptr(), n)? };
+    // SAFETY: syscall context; buf is the validated user destination span, of
+    // at least staged's n bytes; no lock is held.
+    unsafe { crate::uaccess::copy_to_caller(buf, staged)? };
     tf.set_ipc_return(n as u64, size);
     Ok(n as u64)
 }

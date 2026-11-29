@@ -604,13 +604,12 @@ fn on_demand_bind_phase(caps: &Caps)
          the bind's settle bound {bound:?}: the registry served nothing while it settled"
     );
 
-    // The watch is signalled once the bind's settle has ended and devmgr
-    // serves the fixtures; the query then names one.
-    assert_signalled(
-        watch.note,
-        ipc::devmgr_labels::SETTLE_TIMEOUT_MS + DEVICE_WAIT_MS,
-        "the bind served the test-fault fixtures",
-    );
+    // A query whose answer would name no driver waits until the bind's pass
+    // and its settle end, so this one returns at the bound with the first
+    // fixture, or at once with `NO_DEVICE` on a launch without the
+    // `pci-testdev` functions, whose bind starts nothing. Asked before the
+    // watch is waited on, which no bind that serves nothing signals, so that
+    // launch fails here, naming the flag.
     let first = match query_class(fault, 0, "test-fault")
     {
         Ok(cap) => cap,
@@ -621,6 +620,13 @@ fn on_demand_bind_phase(caps: &Caps)
         Err(label) => panic!("devmgr_on_demand_bind: test-fault ordinal 0 status {label:#x}"),
     };
     let settle = start.elapsed();
+    // devmgr signals the watch when it serves the fixtures, at the end of the
+    // settle the query above waited for.
+    assert_signalled(
+        watch.note,
+        DEVICE_WAIT_MS,
+        "the bind served the test-fault fixtures",
+    );
     assert!(
         settle >= bound,
         "devmgr_on_demand_bind: the settle ended after {settle:?}, before its bound {bound:?}, \

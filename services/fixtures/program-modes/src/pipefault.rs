@@ -17,14 +17,24 @@
 
 use std::io::Write;
 
+use syscall_abi::{PAGE_SIZE, USER_VA_FLOOR};
+
+/// The address the fixture stores to: the top page under the floor of the
+/// user range, which no address space maps (`USER_VA_FLOOR`,
+/// docs/memory-model.md § Userspace Layout). It is not null and is aligned,
+/// so the store is one the language defines and its only effect is the page
+/// fault.
+const UNMAPPED: u64 = USER_VA_FLOOR - PAGE_SIZE;
+
 pub fn main()
 {
     let mut out = std::io::stdout();
     let _ = out.write_all(b"prefix\n");
     let _ = out.flush();
-    // Force a deterministic page fault on a NULL store. Drop never runs.
-    // SAFETY: deliberate fault. Writing through a null pointer is
-    // exactly the abnormal-exit path the bridge is being tested
-    // against.
-    unsafe { core::ptr::null_mut::<u8>().write(0xAB) };
+    // SAFETY: deliberate fault. `UNMAPPED` is non-null, aligned for a byte,
+    // and lies in no Rust allocation; the page holding it is never mapped, so
+    // the volatile store, which the compiler keeps, takes a store page fault
+    // and the process dies inside `main` with its pipes still open, the
+    // abnormal-exit path the bridge is tested against.
+    unsafe { core::ptr::write_volatile(UNMAPPED as *mut u8, 0xAB) };
 }

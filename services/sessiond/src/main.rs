@@ -30,6 +30,7 @@
 //! list and stop paths stays within the touched stack, whatever the open
 //! path's frames take.
 
+use ipc::serve::Reply;
 use ipc::{
     IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors, procmgr_labels,
     sessiond_labels as sl, stop_labels as stop,
@@ -209,11 +210,16 @@ impl Sessiond
     }
 
     /// Serve the endpoint, end the sessions whose leaders ended, and end the
-    /// sessions of interfaces that ended.
+    /// sessions of interfaces that ended. The loop blocks in its wait set, so
+    /// its slot sends each reply alone ([`Reply::in_wait_set`]), before the
+    /// deaths are drained and the set is waited on.
     fn serve(mut self) -> !
     {
+        let mut reply = Reply::in_wait_set();
         loop
         {
+            // SAFETY: ipc_buf is the registered IPC buffer page.
+            unsafe { reply.flush(self.endpoint, self.ipc_buf) };
             self.drain_deaths();
             match syscall::wait_set_wait(self.wait_set)
             {
@@ -222,9 +228,7 @@ impl Sessiond
                     // SAFETY: ipc_buf is the registered IPC buffer page.
                     if let Ok(msg) = unsafe { ipc::ipc_try_recv(self.endpoint, self.ipc_buf) }
                     {
-                        let reply = self.dispatch(&msg);
-                        // SAFETY: ipc_buf is the registered IPC buffer page.
-                        let _ = unsafe { ipc::ipc_reply(&reply, self.ipc_buf) };
+                        reply.set(self.dispatch(&msg));
                     }
                 }
                 // Drained at the loop's top.

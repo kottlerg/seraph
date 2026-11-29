@@ -1,0 +1,14 @@
+# clippy.toml — Clippy settings for the log-follow crate.
+# docs/coding-standards.md § Clippy states the rule each setting serves; this
+# file restates every setting of the root clippy.toml, with the frame
+# threshold of the stack the crate's code runs on.
+
+# Every `bool` parameter is reported: a behaviour flag is replaced, and a bool
+# that is data carries an `#[expect]` naming the value.
+max-fn-params-bools = 0
+
+# 8192 bytes, the root clippy.toml's: the crate is std, so neither the kernel
+# nor init can link it, and its code runs only on a std process's stack, whose
+# main thread has 32 KiB unless it declares more (DEFAULT_PROCESS_STACK_PAGES,
+# abi/process-abi/src/lib.rs).
+stack-size-threshold = 8192

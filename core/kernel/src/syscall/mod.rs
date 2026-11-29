@@ -496,7 +496,9 @@ unsafe fn leave_syscall()
 /// never returns to userspace (core/kernel/docs/thread-lifecycle-and-sleep.md
 /// § Self-teardown); the syscall delivery point of a pending upcall
 /// (docs/fault-handling.md § Asynchronous Upcalls); the store that marks the
-/// thread out of its syscall; and the wake preemption of a thread linked on
+/// thread out of its syscall; the departure of a thread marked to leave its
+/// CPU, for a `STOPPED` that a direct-map store posted
+/// (`sched::leave_if_marked`); and the wake preemption of a thread linked on
 /// this CPU above the caller (core/kernel/docs/scheduler.md § Wake
 /// Preemption). The delivery of a pending run-limit fault precedes the upcall
 /// delivery point (core/kernel/docs/scheduler.md § Run Limit). A restarted
@@ -512,7 +514,7 @@ unsafe fn leave_syscall()
 unsafe fn finish_syscall_work(exit: SyscallExit)
 {
     use crate::percpu::return_work::{
-        AT_SYSCALL, PMU_GRANT, RECLAIM, RUN_LIMIT, SOLE_REF, UPCALL_ANY, UPCALL_SYSCALL,
+        AT_SYSCALL, PMU_GRANT, RECLAIM, RUN_LIMIT, SOLE_REF, STOPPED, UPCALL_ANY, UPCALL_SYSCALL,
     };
     let mut deliveries_taken = 0;
     crate::sched::run_return_work(
@@ -574,9 +576,16 @@ unsafe fn finish_syscall_work(exit: SyscallExit)
             }
             // SAFETY: syscall context; the caller is the running thread.
             unsafe { leave_syscall() };
+            // A live thread with STOPPED taken: a direct-map store ended for
+            // its mark to leave the CPU, which the return makes here.
             // SAFETY: syscall context on the caller's kernel stack, the frame
             // holding what the thread resumes with, no lock held and
             // interrupts disabled.
+            if work & STOPPED != 0 && unsafe { crate::sched::leave_if_marked() }
+            {
+                return true;
+            }
+            // SAFETY: as for the leave above.
             unsafe { crate::sched::preempt_if_outranked() }
         },
     );

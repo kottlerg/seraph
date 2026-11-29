@@ -36,6 +36,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use ipc::IpcMessage;
+use ipc::serve::{Reply, next_request};
 use process_table::crash_registrant::Registrant;
 use syscall_abi::{FAULT_FORWARD_REASON_WORD, FAULT_KIND_VM, FAULT_LABEL, FAULT_REPLY_KILL};
 
@@ -111,15 +112,18 @@ pub fn start()
 
 /// The decliner: receive each fault on the crash endpoint and decline it;
 /// on the handover message, answer it and park on `wake` until procmgr takes
-/// the endpoint back.
+/// the endpoint back. It is the endpoint's one receiving thread while it
+/// serves ([`Reply::new`]): a decline ends its turn and rides the next
+/// receive.
 fn decline_loop(ep: u64, wake: u64) -> !
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let mut guard = ipc::recv_guard::RecvGuard::new(crate::recv_diag);
+    let mut slot = Reply::new();
     loop
     {
         // SAFETY: ipc_buf is this thread's registered IPC buffer page.
-        let msg = match unsafe { ipc::ipc_recv(ep, ipc_buf) }
+        let msg = match unsafe { next_request(ep, &mut slot, ipc_buf) }
         {
             Ok(msg) =>
             {
@@ -134,26 +138,31 @@ fn decline_loop(ep: u64, wake: u64) -> !
         };
         if msg.label == FAULT_LABEL
         {
-            decline(&msg, ipc_buf);
+            slot.set(decline(&msg));
             continue;
         }
         // The handover: answer it, then wait for the endpoint back. A wait
         // the kernel cancels is waited again; only `take_back`'s signal
-        // ends it.
+        // ends it. The answer goes alone (`send_last`): the decliner receives
+        // nothing until the take-back, and a receive with it could bind a
+        // fault queued behind the handover, which the parked decliner would
+        // hold from the crash service. No flush ran, so the slot holds no
+        // call to refuse.
+        slot.set_status(0);
         // SAFETY: ipc_buf is this thread's registered IPC buffer page.
-        let _ = unsafe { ipc::ipc_reply(&IpcMessage::new(0), ipc_buf) };
+        unsafe { slot.send_last(|_| FAULT_REPLY_KILL, ipc_buf) };
         while !matches!(syscall::notification_wait(wake), Ok(bits) if bits != 0)
         {}
     }
 }
 
-/// Decline the fault `msg`, as if no handler were bound: a forwarded
+/// The decline of the fault `msg`, as if no handler were bound: a forwarded
 /// virtual-memory fault with the pager's reason, which the kernel prints as
 /// it did when the pager declined it, and an exception with no reason.
-fn decline(msg: &IpcMessage, ipc_buf: *mut u64)
+fn decline(msg: &IpcMessage) -> IpcMessage
 {
     let forwarded = msg.word(0) == FAULT_KIND_VM && msg.word_count() > FAULT_FORWARD_REASON_WORD;
-    let reply = if forwarded
+    if forwarded
     {
         IpcMessage::builder(FAULT_REPLY_KILL)
             .word(0, msg.word(FAULT_FORWARD_REASON_WORD))
@@ -162,9 +171,7 @@ fn decline(msg: &IpcMessage, ipc_buf: *mut u64)
     else
     {
         IpcMessage::new(FAULT_REPLY_KILL)
-    };
-    // SAFETY: ipc_buf is this thread's registered IPC buffer page.
-    let _ = unsafe { ipc::ipc_reply(&reply, ipc_buf) };
+    }
 }
 
 /// Why [`register`] refuses a crash service.

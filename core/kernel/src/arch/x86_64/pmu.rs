@@ -365,3 +365,18 @@ pub unsafe fn apply_grant(_state: &ArchPmu, reader: bool)
     reason = "reader is data: the pmu_reader flag of the thread the grant is written for"
 )]
 pub unsafe fn apply_grant(_state: &ArchPmu, _reader: bool) {}
+
+/// Arm the hardlockup detector on this CPU: x86-64 has no delivery for it
+/// yet, so it reports `unsupported`.
+///
+/// # Errors
+/// Always `unsupported`.
+///
+/// # Safety
+/// No preconditions; `unsafe` only for signature parity with the riscv64
+/// item.
+#[cfg(not(test))]
+pub unsafe fn arm_hardlockup(_state: &ArchPmu) -> Result<u64, crate::sched::hardlockup::NotArmed>
+{
+    Err(crate::sched::hardlockup::NotArmed::because("unsupported"))
+}

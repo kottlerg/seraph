@@ -320,9 +320,19 @@ Each feature is classified per architecture as one of:
   counter by privilege mode, so a user reader's counts would include the kernel's execution. A
   hart that lacks the extension, Sscofpmf or the delegation has no user counters: `SYS_PMU_INFO`
   answers `NotSupported` on that CPU (each CPU reports its own description), and where it is
-  the boot CPU the kernel logs `pmu: no counters`; nothing else depends on it. Under emulation
-  the CPU model must enable Sscofpmf (`sscofpmf=on`, [build-system.md](build-system.md) § QEMU
-  and Firmware), with which QEMU describes the events of its programmable counters.
+  the boot CPU the kernel logs `pmu: no counters`; the hardlockup detector needs them too (SBI
+  SSE, below), and nothing else depends on them. Under emulation the CPU model must enable Sscofpmf
+  (`sscofpmf=on`, [build-system.md](build-system.md) § QEMU and Firmware), with which QEMU
+  describes the events of its programmable counters.
+- **SBI Supervisor Software Events (SSE)** — the hardlockup detector
+  ([core/kernel/docs/scheduling-internals.md](../core/kernel/docs/scheduling-internals.md)
+  § Softlockup Watchdog), which reports a hart wedged in the kernel with interrupts masked when no
+  other hart is left to observe it: the SBI SSE extension with its local PMU overflow event, on a
+  hart that has the SBI PMU extension, Sscofpmf with its delegation, and a kernel counter that
+  counts S-mode cycles ([core/kernel/docs/perfmon.md](../core/kernel/docs/perfmon.md) § The kernel
+  counter). OpenSBI 1.8 offers the event on a hart with Sscofpmf. A hart without them does not arm
+  its detector, and the boot log names why (`hardlockup: not armed reason=…`); the heartbeat
+  cross-checks still report a hart wedged while another ticks.
 - **Goldfish RTC** — the wall clock: when the platform describes one, the `goldfish-rtc` driver
   answers `timed`'s wall-time reads ([services/drivers/README.md](../services/drivers/README.md)
   § Existing Drivers). It is not a boot dependency: without one, wall-time reads fail and the

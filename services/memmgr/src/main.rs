@@ -3153,7 +3153,8 @@ fn select_fault_run(
         {
             return Err(FaultDecline::CommitOverrun);
         }
-        // The draw found a free page, so a selection can fail only to split a
+        // The draw found a free page a selection reaches (a refill in flight
+        // holds none of its room), so a selection can fail only to split a
         // run, as an uncommitted fault's can.
         return select_fault_pages(l, target, pages);
     }
@@ -6552,12 +6553,13 @@ fn add_cache() -> NodeIdx
 /// Refill this thread's cache of free demand-chunk runs when it holds half
 /// its bound or fewer (`free_pool::cache_bound`) and the pool is at NORMAL
 /// (services/memmgr/docs/memory-pool.md § Per-CPU caches): the reply goes
-/// first, alone ([`Answer::flush`]); under G one run of the cache's room
-/// leaves the pool, counted as cached, so the free pages, the pressure level
-/// and every admission read the same before and after; G is released for its
-/// splits into chunk runs; under G again they are filed on the cache, and
-/// what a drain since, a refused split or a full arena leaves goes back to
-/// the pool.
+/// first, alone ([`Answer::flush`]); under G one run of the cache's room,
+/// of no more pages than leave the level NORMAL (`MemLedger::normal_room`),
+/// leaves the pool, counted as cached, and so free but out of what every
+/// admission and draw reads, since no selection reaches it; G is released
+/// for its splits into chunk runs; under G again they are filed on the
+/// cache, and what a drain since, a refused split or a full arena leaves
+/// goes back to the pool, coalesced.
 fn refill_cache(held: &mut Held, answer: &mut Answer)
 {
     let cache = answer.cache;
@@ -6572,14 +6574,16 @@ fn refill_cache(held: &mut Held, answer: &mut Answer)
     }
     answer.flush(held);
     let l: &mut MemLedger = held;
-    let Some(refill) = l.pool.begin_refill(&mut l.arena, cache, bound, split)
+    let room = l.normal_room(pool_total_pages());
+    let Some(refill) = l.pool.begin_refill(&mut l.arena, cache, bound, room, split)
     else
     {
         return;
     };
     let mut runs = release_for(held, || refill.split(split));
     let l: &mut MemLedger = held;
-    l.pool.end_refill(&mut l.arena, cache, bound, &mut runs);
+    l.pool
+        .end_refill(&mut l.arena, cache, bound, &mut runs, merge);
     while let Some(run) = runs.pop()
     {
         insert_run(l, run);

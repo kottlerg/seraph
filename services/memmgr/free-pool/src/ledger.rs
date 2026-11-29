@@ -606,14 +606,15 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         }
     }
 
-    /// The pages a commitment may still promise: the free pool and the
-    /// overcommit allowance, less `promised`, which a committed registration
-    /// or growth reads ([`Ledger::admit_commit`]).
+    /// The pages a commitment may still promise: the free pool a selection
+    /// reaches ([`FreePool::selectable_pages`]) and the overcommit allowance,
+    /// less `promised`, which a committed registration or growth reads
+    /// ([`Ledger::admit_commit`]).
     #[must_use]
     pub fn promise_free(&self) -> u64
     {
         self.pool
-            .free_pages()
+            .selectable_pages()
             .saturating_add(self.allowance())
             .saturating_sub(self.promised)
     }
@@ -622,11 +623,28 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// that takes frames now may take, which every other admission and the
     /// pressure level read. They are [`Ledger::promise_free`], and at most
     /// the free pool itself: with an allowance above 0 the free pool can be
-    /// the lesser, and the growth floor stays one of free frames.
+    /// the lesser, and the growth floor stays one of free frames. Neither
+    /// counts the run of a cache refill in flight, which no selection reaches
+    /// (`services/memmgr/docs/memory-pool.md` § Per-CPU caches).
     #[must_use]
     pub fn uncommitted_free(&self) -> u64
     {
-        self.promise_free().min(self.pool.free_pages())
+        self.promise_free().min(self.pool.selectable_pages())
+    }
+
+    /// The pages a cache refill may take off the pool with the pressure level
+    /// still `Normal` (`crate::normal_room`), out of the free pages outside
+    /// `promised` ([`Self::uncommitted_free`]) of a pool of `pool_total`
+    /// pages; so a refill takes no page a committed region is promised, nor
+    /// one of the growth floor.
+    #[must_use]
+    pub fn normal_room(&self, pool_total: u64) -> u64
+    {
+        crate::normal_room(
+            self.uncommitted_free(),
+            pool_total,
+            self.uncommitted_swapped(),
+        )
     }
 
     /// The most pages a committed draw (a fault in a committed region, or a
@@ -650,7 +668,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     #[must_use]
     pub fn draw_room(&self, floor: u64) -> u64
     {
-        let free = self.pool.free_pages();
+        let free = self.pool.selectable_pages();
         if self.overcommits()
         {
             free.saturating_sub(floor)
@@ -678,7 +696,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     #[must_use]
     pub fn frames_short(&self, floor: u64, band: u64) -> bool
     {
-        let free = self.pool.free_pages();
+        let free = self.pool.selectable_pages();
         (free < self.promised || self.short.latched()) && free <= floor.saturating_add(band)
     }
 
@@ -813,7 +831,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     {
         let free = if self.overcommits()
         {
-            self.pool.free_pages()
+            self.pool.selectable_pages()
         }
         else
         {
@@ -6022,6 +6040,66 @@ mod tests
         assert_eq!(l.chunk_at(reg, base), ChunkEntry::UNBACKED);
     }
 
+    /// A cache refill in flight takes its run out of what an admission, a
+    /// committed draw and the pressure level read, the free pages still
+    /// counting it, and takes no more than leaves the level `Normal`
+    /// (`services/memmgr/docs/memory-pool.md` § Per-CPU caches).
+    #[test]
+    fn a_refill_in_flight_is_not_admitted_against()
+    {
+        use crate::{FreeRun, PressureLevel};
+
+        const TOTAL: u64 = 4096;
+        let mut l = ledger();
+        for _ in 0..8
+        {
+            // SAFETY: VecStore grows on write.
+            unsafe { l.arena.add_page() };
+        }
+        l.pool
+            .push(
+                &mut l.arena,
+                FreeRun {
+                    cap_slot: 1,
+                    page_count: TOTAL,
+                    phys_base: 0,
+                },
+            )
+            .unwrap();
+        let rec = l.insert_process(10, NodeSpec::TOP).unwrap();
+        let cache = l.pool.add_cache(&mut l.arena).unwrap();
+        let free = l.uncommitted_free();
+        let room = l.normal_room(TOTAL);
+        assert!(room < free);
+        let mut caps = 100;
+        let mut split = |_: u64, _: u64| {
+            caps += 1;
+            Some(caps)
+        };
+        let refill = l
+            .pool
+            .begin_refill(&mut l.arena, cache, 32, room, &mut split)
+            .unwrap();
+        let taken = refill.run().page_count;
+        assert!(taken <= room);
+        assert_eq!(l.pool.free_pages(), TOTAL);
+        assert_eq!(l.uncommitted_free(), free - taken);
+        assert_eq!(l.draw_room(0), TOTAL - taken);
+        assert_eq!(
+            l.pressure_level(PressureLevel::Normal, TOTAL),
+            PressureLevel::Normal
+        );
+        assert_eq!(
+            l.admit(rec, free - taken + 1, 0, 0),
+            Err(ChargeError::Reserve)
+        );
+        let mut runs = refill.split(&mut split);
+        l.pool
+            .end_refill(&mut l.arena, cache, 32, &mut runs, |_, _| true);
+        assert_eq!(l.uncommitted_free(), free);
+        l.admit(rec, free - taken + 1, 0, 0).unwrap();
+    }
+
     /// A next value of the xorshift generator `x`.
     fn xorshift(x: &mut u64) -> u64
     {
@@ -6094,6 +6172,7 @@ mod tests
             let charged: u64 = setup.iter().map(|s| l.budget(s.0).unwrap().own).sum();
             assert_eq!(l.pool.free_pages() + charged, total);
             assert!(l.pool.listed_pages() <= l.pool.cached_pages());
+            assert!(l.pool.selectable_pages() <= l.pool.free_pages());
         };
         std::thread::scope(|s| {
             let faulting: Vec<_> = setup
@@ -6142,7 +6221,8 @@ mod tests
                                 {
                                     l.unpin_chunk(rec, reg, va);
                                 }
-                                l.pool.begin_refill(&mut l.arena, cache, BOUND, split)
+                                let room = l.normal_room(total);
+                                l.pool.begin_refill(&mut l.arena, cache, BOUND, room, split)
                             };
                             let Some(refill) = refill
                             else
@@ -6153,7 +6233,8 @@ mod tests
                             let mut l = g.lock();
                             audit(&l);
                             let l = &mut *l;
-                            l.pool.end_refill(&mut l.arena, cache, BOUND, &mut runs);
+                            l.pool
+                                .end_refill(&mut l.arena, cache, BOUND, &mut runs, |_, _| true);
                             assert_eq!(runs.pop(), None);
                         }
                     })

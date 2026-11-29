@@ -112,6 +112,22 @@ fn classify(free: u64, pool_total: u64, swapped: u64) -> PressureLevel
     }
 }
 
+/// The pages that can leave `free` pages of the free pool outside `promised`
+/// (deferred pages excluded), out of `pool_total`, with `swapped` pages of
+/// uncommitted regions swapped, and leave it at `Normal`: `free` less the
+/// least a `Normal` pool holds, the low threshold or one page above the growth
+/// floor, whichever is more; `0` for a pool below `Normal`. A worse level
+/// applies at once, so this bounds what may leave a `Normal` pool with no
+/// change of level, as a cache refill must (`services/memmgr/docs/memory-pool.md`
+/// § Per-CPU caches).
+#[must_use]
+pub fn normal_room(free: u64, pool_total: u64, swapped: u64) -> u64
+{
+    let least = (pool_total / PRESSURE_LOW_DIVISOR)
+        .max(growth_floor(pool_total, swapped).saturating_add(1));
+    free.saturating_sub(least)
+}
+
 /// The level after `prev`, for `free` pages of the free pool outside
 /// `promised` (deferred pages excluded) out of `pool_total`, with `swapped`
 /// pages of uncommitted regions swapped (`Ledger::uncommitted_swapped`).
@@ -161,6 +177,21 @@ mod tests
         assert_eq!(pressure_level(Normal, RESERVE + 1, TOTAL, 0), Low);
         assert_eq!(pressure_level(Normal, RESERVE, TOTAL, 0), Critical);
         assert_eq!(pressure_level(Normal, 0, TOTAL, 0), Critical);
+    }
+
+    #[test]
+    fn normal_room_is_what_can_leave_with_the_level_still_normal()
+    {
+        assert_eq!(normal_room(LOW + 5, TOTAL, 0), 5);
+        assert_eq!(pressure_level(Normal, LOW, TOTAL, 0), Normal);
+        assert_eq!(normal_room(LOW - 1, TOTAL, 0), 0);
+        // A restore headroom that lifts the growth floor past the low
+        // threshold bounds the room instead.
+        let swapped = TOTAL;
+        let least = LOW.max(growth_floor(TOTAL, swapped) + 1);
+        assert_eq!(normal_room(least + 7, TOTAL, swapped), 7);
+        assert_eq!(pressure_level(Normal, least, TOTAL, swapped), Normal);
+        assert_ne!(pressure_level(Normal, least - 1, TOTAL, swapped), Normal);
     }
 
     #[test]

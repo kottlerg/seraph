@@ -70,7 +70,7 @@ pub use pool::{
 };
 pub use pressure::{
     PRESSURE_BAND_DIVISOR, PRESSURE_LOW_DIVISOR, PressureBits, PressureLevel, PressureSignal, band,
-    pressure_level,
+    normal_room, pressure_level,
 };
 pub use short_draw::{SHORT_DRAW_PROTECTED, ShortDraw};
 

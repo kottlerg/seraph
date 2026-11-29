@@ -552,7 +552,10 @@ same bookkeeping: the ledger (the arena, the free pool, the deferred list, the p
 every record), and the state beside it, the eviction and disk-tier state, the pressure level and
 the draw room. All of it sits behind one ledger lock, G, a ticket spin lock that spins without
 yielding (`free_pool::lock::SpinMutex`). A thread takes G for its turn's work and releases it only
-around a send: a reply sent alone, and the receive that ends the turn (§ Receive loop). G is never
+around a send (a reply sent alone, and the receive that ends the turn, § Receive loop), a demand
+fault's write and map of its run and the unmap that takes a run back (§ Demand faults), and a cache
+refill's split (§ Per-CPU caches); each retake of G starts a new section (§ Receive loop, Sections
+of G), and another thread's section can run between two of them. G is never
 held across a receive, a reply, a wait, a sleep or a yield. A Notification send, which never
 blocks, is made under G: a limit event, a pressure broadcast, the compression worker's wake.
 Spinning is sound because no two receive threads share a CPU and no thread runs above
@@ -606,9 +609,13 @@ without one, and its faults take every run from the pool.
 
 - **Free.** A cached run is owned, mapped nowhere and charged to no node. The pool's free pages
   count it, from the refill that takes it off the lists to the fault that takes it or the drain
-  that returns it, so the all-RAM-accounted identity, the pressure level and every admission read
-  the same whether a free page is cached or listed. `QUERY_POOL_STATUS` reports the cached pages,
-  a part of the free pages, in `data[23]` ([ipc-interface.md](ipc-interface.md) § Label 6).
+  that returns it, so the all-RAM-accounted identity reads the same whether a free page is cached
+  or listed. `QUERY_POOL_STATUS` reports the cached pages, a part of the free pages, in `data[23]`
+  ([ipc-interface.md](ipc-interface.md) § Label 6). Every admission, every committed draw and the
+  pressure level read the selectable pages instead (`FreePool::selectable_pages`): the runs on
+  the lists and on a cache, which a failed selection drains. The run of a refill in flight is not
+  among them, since no selection reaches it until the refill ends, so no charge is admitted against
+  it.
 - **Bound.** A cache holds at most the lesser of `CACHE_CHUNKS_MAX` (32) runs and
   `pool_total / (CACHE_POOL_SHARE * threads * DEMAND_CHUNK_PAGES)` runs, `CACHE_POOL_SHARE` being
   128 (`free_pool::cache_bound`), so all the caches together hold at most a 128th of the pool. A
@@ -617,14 +624,19 @@ without one, and its faults take every run from the pool.
   whose cache holds half its bound or fewer refills it. The reply goes first, alone. Under G, one
   run of the cache's room leaves the pool, counted as cached, the room halved until a run covers
   it; with G released, the run is split into chunk runs; under G again, they are filed on the
-  cache. What a refused split leaves whole goes back to the pool, and so does every run of a
-  refill a drain overtook. The splits' slots are part of the `CSpace` mark (§ CSpace headroom).
+  cache. The run is at most what leaves the level at `NORMAL` (`free_pool::normal_room`): of the
+  free pages outside `promised`, the low threshold or one page above the growth floor, whichever
+  is more, stays selectable, so a refill takes no page a committed region is promised and none of
+  the growth floor. What a refused split leaves whole goes back to the pool, and so does every run
+  of a refill a drain overtook, and the pool is then coalesced. The splits' slots are part of the
+  `CSpace` mark (§ CSpace headroom).
 - **Drain.** When the level leaves `NORMAL` (§ Memory pressure), and before any selection from the
   pool fails (§ Reclamation), every cache is returned to the pool and the pool coalesced, so a
-  grant, a fault or memmgr's own growth never goes without a run because a cache holds it.
+  grant, a fault or memmgr's own growth never goes without a run because a cache holds it, and
+  none is admitted against the run of a refill in flight (Free, above).
 
 Each thread pops from and refills only its own cache; any thread drains them all. Every step is
-made under G.
+made under G but a refill's split, which runs with G released on a run no other thread reaches.
 
 ---
 
@@ -699,10 +711,11 @@ spent receive reserve (§ Reclamation). Every thread runs the steps after the re
 worker finishes is drained by whichever thread next holds G.
 
 **Sections of G.** A hold of G is a section; a thread's turn is one section, or several when it
-sends a reply alone in the middle of it. The limit event of each node a section's charges marked
-is sent at the end of that section, before G is released (§ Distribution policy), so a charge's
-event goes out before another thread's section can run. A failed selection rechecks the deferred
-list at most once per section (§ Reclamation).
+releases G in the middle of it: to send a reply alone, for a demand fault's write, map or unmap of
+its run (§ Demand faults), or for a cache refill's split (§ Per-CPU caches). The limit event of each
+node a section's charges marked is sent at the end of that section, before G is released
+(§ Distribution policy), so a charge's event goes out before another thread's section can run. A
+failed selection rechecks the deferred list at most once per section (§ Reclamation).
 
 **Work in front of a reply.** Each of steps 2 to 5 first checks whether it has work to do, and a
 step that has sends the reply alone (`SYS_IPC_REPLY`) before doing it, with G released for the send
@@ -846,9 +859,10 @@ rechecks the deferred list, oldest run first, after a failed selection has drain
 threads' caches into the pool and failed again (§ Per-CPU caches): each run that has become
 quiescent joins the free pool (and the failed selection runs once more), and each that has not goes
 to the back of the list, so successive rechecks visit every run. Only the first of these in a
-section of G rechecks; later ones in the same section find the recheck done. A section starts when a
-receive thread takes G: it is the message's handling, if any, the rest of the turn up to the next
-receive, or the `CSpace` top-up before that receive (§ Receive loop, Sections of G). A handler's
+section of G rechecks; later ones in the same section find the recheck done. A section starts each
+time a receive thread takes G: for the message's handling, if any, again after each release of G
+within the turn (a reply sent alone, a demand fault's write, map or unmap, a cache refill's split),
+and for the `CSpace` top-up before the next receive (§ Receive loop, Sections of G). A handler's
 recheck at entry therefore always runs, and so does the top-up's before a failed receive's retry,
 which is what refills a spent receive reserve. One recheck checks at most `DEFERRED_RECHECK_BATCH`
 (64) runs and spends at most `DEFERRED_RECHECK_WINDOWS` (256) mapping-count queries of up to 512

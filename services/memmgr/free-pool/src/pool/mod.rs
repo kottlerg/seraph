@@ -287,6 +287,17 @@ impl FreePool
         self.free_pages
     }
 
+    /// Pages a selection reaches: the runs on the pool's lists, and those on
+    /// a cache, which a failed selection drains into the pool first. The run
+    /// of a refill in flight ([`FreePool::begin_refill`]) is not among
+    /// them, so every admission and draw reads these rather than the free
+    /// pages.
+    #[must_use]
+    pub const fn selectable_pages(&self) -> u64
+    {
+        self.free_pages.saturating_add(self.listed)
+    }
+
     /// Runs on the list.
     #[must_use]
     pub const fn run_count(&self) -> u64

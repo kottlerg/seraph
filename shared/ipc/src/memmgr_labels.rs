@@ -242,12 +242,15 @@ pub const DONATE_MEMORY_CAPS: u64 = 5;
 ///   overrun (decline code 11) when it finds none. The draw room is open at
 ///   [`DEMAND_CHUNK_BYTES`] or more, room for any one committed draw (a
 ///   fault's, or the restore of a committed chunk), and a
-///   [`REGISTER_PRESSURE`] draw-room bit says it opened.
+///   [`REGISTER_PRESSURE`] draw-room bit says it opened. It reads `data[3]`
+///   less the run of a cache refill in flight, a part of `data[23]` no
+///   selection reaches until the refill ends.
 /// * `data[17]` — `uncommitted_free_bytes`: the free pages outside
 ///   `promised`, which a charge that takes frames now may take and the
 ///   pressure level reads: `data[3]` plus `data[15]` less `data[8]`, and
 ///   at most `data[3]`. While `data[15]` is `0` it is `data[3]` less
-///   `data[8]`; with an allowance it can be all of `data[3]`.
+///   `data[8]`; with an allowance it can be all of `data[3]`. It reads
+///   `data[3]` less the run of a cache refill in flight, as `data[16]` does.
 /// * `data[18]` — `committed_swapped_bytes`: the part of `data[8]` the
 ///   evicted chunks of committed regions hold for their restores, the subset
 ///   of `data[10]` in committed regions. An eviction or a restore of such a

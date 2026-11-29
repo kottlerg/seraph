@@ -159,10 +159,12 @@ pub fn init_storage(cpu_count: usize, allocator: &mut crate::mm::BuddyAllocator)
         }
         let stack_top =
             crate::mm::paging::phys_to_virt(stack_phys).wrapping_add(STACK_BYTES as u64);
-        // SAFETY: the slab covers cpu_count records; cpu < cpu_count, and
-        // nothing reads the slab before SSE_HARTS_PTR is published below.
+        // SAFETY: the slab covers cpu_count records; cpu < cpu_count.
+        let slot = unsafe { harts.add(cpu) };
+        // SAFETY: slot is an aligned record of the fresh slab, which nothing
+        // reads before SSE_HARTS_PTR is published below.
         unsafe {
-            harts.add(cpu).write(SseHart {
+            slot.write(SseHart {
                 percpu: 0,
                 stack_top,
                 index: 0,
@@ -189,9 +191,11 @@ pub fn check_guards(cpu_count: usize)
     for cpu in 0..cpu_count
     {
         // SAFETY: the slab holds one record for each of the boot's CPUs, and
-        // cpu is below their count; stack_top was written in Phase 4 and is
-        // never written again.
-        let top = unsafe { (*harts.add(cpu)).stack_top };
+        // cpu is below their count.
+        let slot = unsafe { harts.add(cpu) };
+        // SAFETY: slot is a live record; stack_top was written in Phase 4 and
+        // is never written again.
+        let top = unsafe { (*slot).stack_top };
         // The guard page lies directly below the stack's pages, inside the
         // block init_storage allocated, so the subtraction does not wrap.
         let guard = crate::mm::paging::virt_to_phys(top)
@@ -245,14 +249,14 @@ pub unsafe fn arm(index: u8, offset: u16, width: u8, period: u64) -> Result<(), 
     // SAFETY: the per-CPU pointer is installed (contract).
     let percpu = unsafe { crate::percpu::this_cpu() };
     let initial = crate::sched::hardlockup::initial_value(period, width);
-    // SAFETY: hart is this hart's record, which nothing else reads before the
-    // event is enabled below; its stack top, written in Phase 4, is kept.
-    unsafe {
-        (*hart).percpu = percpu as u64;
-        (*hart).index = u64::from(index);
-        (*hart).overflow_bit = 1 << offset;
-        (*hart).initial = initial;
-    }
+    // SAFETY: hart is this hart's record, which nothing else reaches before
+    // the event is enabled below; the reference ends before that.
+    let record = unsafe { &mut *hart };
+    // Its stack top, written in Phase 4, is kept.
+    record.percpu = percpu as u64;
+    record.index = u64::from(index);
+    record.overflow_bit = 1 << offset;
+    record.initial = initial;
     let entry = sse_entry as *const () as u64;
     let refused = |reason, error| {
         release_event();

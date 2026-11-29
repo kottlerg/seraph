@@ -355,6 +355,7 @@ fn cet_spec<'a>(
         display: QemuDisplay::Headless,
         gdb,
         qmp_socket: None,
+        qmp_wait: false,
         vmgenid_guid: Some("auto"),
         incoming: None,
         riscv_mmu: RiscvMmu::Sv48,

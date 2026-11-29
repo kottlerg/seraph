@@ -232,6 +232,7 @@ fn launch(
         display: QemuDisplay::Headless,
         gdb: GdbMode::Off,
         qmp_socket: None,
+        qmp_wait: false,
         vmgenid_guid: (args.arch == Arch::X86_64).then_some("auto"),
         incoming: None,
         riscv_mmu: args.riscv_mmu,

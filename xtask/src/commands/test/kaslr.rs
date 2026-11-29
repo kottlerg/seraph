@@ -87,6 +87,7 @@ fn launch(
         display: QemuDisplay::Headless,
         gdb: GdbMode::Off,
         qmp_socket: None,
+        qmp_wait: false,
         // x86-64 launches exercise the snapshot-reseed consumer by default;
         // irrelevant to KASLR but harmless.
         vmgenid_guid: if args.arch == Arch::X86_64

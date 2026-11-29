@@ -292,6 +292,7 @@ fn boot_once(
         display: QemuDisplay::Headless,
         gdb: GdbMode::Unix(&sock_path),
         qmp_socket: None,
+        qmp_wait: false,
         vmgenid_guid: Some("auto"),
         incoming: None,
         riscv_mmu: RiscvMmu::Sv48,

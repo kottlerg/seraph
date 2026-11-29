@@ -478,7 +478,8 @@ cargo xtask run --arch x86_64 --parallel 4 --runs 100 \
 
 **Output**: one line per completed run, plus a summary block. Logs for
 non-passing runs are preserved under `target/xtask/run/` as
-`OK-<run>.log`, `FAIL-<run>.log`, `HANG-<run>.log`, `ERR-<run>.log`, or `QEMU-CRASH-<run>.log`. PASS
+`OK-<run>.log`, `RESET-<run>.log`, `FAIL-<run>.log`, `HANG-<run>.log`, `ERR-<run>.log`, or
+`QEMU-CRASH-<run>.log`. PASS
 logs are discarded there (`--save-logs` keeps a copy of every log elsewhere). Beside each log it
 keeps, in either place, whose log holds a crash-report block, a run writes the block's symbolized
 report, `cargo xtask symbolize --log`'s output against the current sysroot and symbols store, as
@@ -507,7 +508,14 @@ an earlier one left under `target/xtask/run/`, so the preserved files are its ow
    at all after that line, as one the watchdog cut off there, is not judged by it, nor is a run
    killed by SIGSEGV or SIGABRT (rule 7), nor a boot with no handover (ktest)
 5. Watchdog timeout → `HANG`
-6. Exit code 0 with no marker → `OK`
+6. Exit code 0 with no marker → `RESET` when the reason of QEMU's QMP `SHUTDOWN` event is
+   `guest-reset`: the guest reset the machine (a triple fault, or a reset it asked for), which
+   `-no-reboot` turns into an exit as a power-off is. Each run serves QEMU a QMP socket that QEMU
+   waits on before it runs the guest, so no event comes before the run's watcher has connected.
+   With another reason (`guest-shutdown`, a power-off) → `OK`. A run whose watcher failed
+   after it connected reads no reason and is `OK` too, with a warning naming the error: there the
+   two cannot be told apart. A watcher that cannot connect leaves the guest unstarted, so the run
+   is a `HANG`, with the same warning. `RESET` fails the set as `OK` does
 7. Killed by SIGSEGV/SIGABRT with no marker → `QEMU-CRASH` — the host emulator
    crashed. Tallied in the summary and preserved as `QEMU-CRASH-<run>.log`. Beside a `PASS` it
    does not fail the set, as an infrastructure flake (the recurring case is the QEMU 8.2.x

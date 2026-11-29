@@ -525,9 +525,9 @@ order (`svcmgr_defs::keep_one_pmu_holder`) and clears it on every later one, whi
 without the capability and logs (`second pmu_authority ignored: <name>`).
 
 Once it has read the recipes at the handover, whatever the scan's outcome, svcmgr deletes the
-source when no recipe it keeps sets the key, and logs `PmuControl source deleted`: a system that
-measures nothing keeps no counter authority past the scan. The default image sets the key on no
-recipe, so it holds none; svctest's recipe sets it, for its `pmu_authority` phase.
+source when no recipe it keeps sets the key, and logs `PmuControl source deleted` at debug: a
+system that measures nothing keeps no counter authority past the scan. The default image sets the
+key on no recipe, so it holds none; svctest's recipe sets it, for its `pmu_authority` phase.
 
 `pmu_authority = yes` alongside `log_sink = yes` is a parser error, as for `debug_authority`. The
 key is a core role, so the [`oom_stop`](#oom_stop) rule never stops the holder.
@@ -703,7 +703,7 @@ At `HANDOVER_COMPLETE` svcmgr reads the recipes of `/config/svcmgr/services/`, p
 |---|---|---|
 | present | present | **bind only** — bind both death observers through the endowed thread cap and observer cap (devmgr and vfsd; memmgr's and procmgr's are bound at svcmgr's start on the core-death queue, [Supervision § Observing the Core Set](../../../docs/supervision.md#observing-the-core-set)); record the recipe's fixed fields on a `ServiceEntry` and its argv/env/cwd/seed, log-sink, debug-authority, stop-authority, entropy-authority, PMU-authority, `oom_stop`, `reserve` and `private_image` flags, `stop_source` class, and scheduling fields in the parallel `RestartRecipe` table for restart use. |
 | present | absent | **launching** — svcmgr launches the service via [`definitions::launch`](../src/definitions/launch.rs): walk `binary`, `CREATE_FROM_FILE` with argv/env, the scheduling fields and the create flags `reserve`, `oom_stop`, `stop_source` and `private_image` ask for (`CREATE_RESERVE`, `CREATE_NODE_HANDLE`, `CREATE_CONTAIN`, `CREATE_PRIVATE_IMAGE`), `CONFIGURE_NAMESPACE` with the namespace+cwd, bind both death observers (whatever the `restart` policy, so they are in place before the thread runs; a bind that fails destroys the child and the launch fails), `START_PROCESS`, serve the seed bootstrap rounds, and record a `ServiceEntry`. |
-| absent | present | **error** — `registered without definition: <name>; refusing to bind`. svcmgr has no recipe; an endowed name without a matching `.svc` is a configuration error. |
+| absent | present | **error** — `svcmgr: registered without definition: <name> (refusing to bind)`. svcmgr has no recipe; an endowed name without a matching `.svc` is a configuration error. |
 
 svcmgr reads the directory's signed `index` file through procmgr's `READ_VERIFIED` in the
 configuration role, then each file the index names the same way, refuses a body whose SHA-512 is
@@ -735,8 +735,8 @@ The order promises only which launch is attempted first, within the one pass:
 Out of memory changes two outcomes. When the scan has no room for the list of parsed recipes, it
 launches nothing and releases every pending registration's thread cap: each endowed service runs
 on unsupervised, and none is reported as a configuration error. When a **bind only** entry's
-`ServiceEntry` or restart recipe cannot be built, svcmgr logs `no memory for <name>'s entry;
-running unsupervised` and releases that thread cap; a **launching** entry in the same state is
+`ServiceEntry` or restart recipe cannot be built, svcmgr logs `<name> runs unsupervised: no
+memory for its entry` and releases that thread cap; a **launching** entry in the same state is
 not launched. A recipe the heap cannot copy at parse time is dropped like a malformed one.
 
 A vfsd found dead before or during the scan, which reads through vfsd, ends reconciliation as a

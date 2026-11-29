@@ -16,7 +16,9 @@
 //! A case that kills user faults on purpose by stopping them while their
 //! delivery is in flight declares their kill records expected
 //! ([`expect_faults`]). While it is armed, the drain counts each kill record
-//! of a fault at the armed address whose delivery a stop cancelled, which
+//! of a fault at the armed address whose delivery was cancelled before a
+//! reply (by a stop of the faulter, or the handler thread's destruction or
+//! later receive), which
 //! `klog_expect::Matcher` recognises, instead of writing it, keeps the last
 //! one, and writes every other record whole, the lines of a group that departs
 //! from a kill record's shape included. A group's lines are held across drains
@@ -36,6 +38,12 @@ const BUF_BYTES: usize = 4096;
 /// Reads one drain makes at most, so a kernel that appends as fast as ktest
 /// writes cannot hold it in the drain.
 const MAX_READS: u32 = 64;
+
+/// 1 ms polls [`with_filter`] waits at most, scaled ([`crate::scaled_polls`]),
+/// for a drain another thread is running: a drain makes at most
+/// [`MAX_READS`] reads, so only a thread deleted inside its drain holds
+/// [`BUSY`] this long.
+const BUSY_WAIT_MS: u32 = 1000;
 
 /// ktest's `KernelLog` capability; 0 before [`attach`], and when init's
 /// descriptors name none.
@@ -138,22 +146,35 @@ static mut FILTER: Filter = Filter {
     counted: 0,
 };
 
-/// Count the kill records of faults at `addr` whose delivery a stop
-/// cancelled from now on, instead of writing them (the module docs). The
+/// The error of a filter call that found [`BUSY`] held past [`BUSY_WAIT_MS`].
+const BUSY_STUCK: &str =
+    "klog: another thread's log drain held the reader past its bound (a thread deleted inside it)";
+
+/// Count the kill records of faults at `addr` whose delivery was cancelled
+/// before a reply from now on, instead of writing them (the module docs). The
 /// records already in the log are written first.
-pub fn expect_faults(addr: u64)
+///
+/// # Errors
+///
+/// When another thread's drain holds the reader past [`BUSY_WAIT_MS`]; the
+/// filter is then not armed.
+pub fn expect_faults(addr: u64) -> Result<(), &'static str>
 {
     with_filter(|filter| {
         filter.matcher = Some(Matcher::new(addr, KILL_LINES));
         filter.held.len = 0;
         filter.kept.len = 0;
         filter.counted = 0;
-    });
+    })
 }
 
 /// Drain, write the lines of any group still open, disarm the filter, and
 /// return how many kill records it counted.
-pub fn end_expected_faults() -> u32
+///
+/// # Errors
+///
+/// As [`expect_faults`]; the filter then stays armed.
+pub fn end_expected_faults() -> Result<u32, &'static str>
 {
     with_filter(|filter| {
         write_open_group(filter);
@@ -163,22 +184,30 @@ pub fn end_expected_faults() -> u32
 }
 
 /// Write the last kill record the filter counted, if any, after the records
-/// the log holds.
+/// the log holds; nothing when another thread's drain holds the reader past
+/// [`BUSY_WAIT_MS`].
 pub fn write_kept_fault()
 {
-    with_filter(|filter| {
+    let _ = with_filter(|filter| {
         write_open_group(filter);
         filter.kept.write();
     });
 }
 
 /// Drain and run `f` on the filter, holding [`BUSY`] throughout. Any thread
-/// that logs drains, so this waits out a drain another thread is running
-/// (sleeping, so a lower-priority holder on this CPU still runs).
-fn with_filter<R>(f: impl FnOnce(&mut Filter) -> R) -> R
+/// that logs drains, so this waits out a drain another thread is running, in
+/// 1 ms sleeps (so a lower-priority holder on this CPU still runs), for at
+/// most [`BUSY_WAIT_MS`] scaled.
+fn with_filter<R>(f: impl FnOnce(&mut Filter) -> R) -> Result<R, &'static str>
 {
+    let mut polls = crate::scaled_polls(BUSY_WAIT_MS);
     while BUSY.swap(true, Ordering::Acquire)
     {
+        if polls == 0
+        {
+            return Err(BUSY_STUCK);
+        }
+        polls = polls.saturating_sub(1);
         let _ = syscall::thread_sleep(1);
     }
     // SAFETY: BUSY is held, so no drain reaches FILTER or BUF until it is
@@ -191,7 +220,7 @@ fn with_filter<R>(f: impl FnOnce(&mut Filter) -> R) -> R
     }
     let result = f(filter);
     BUSY.store(false, Ordering::Release);
-    result
+    Ok(result)
 }
 
 /// Write the lines of the group the matcher holds, if any: a group that is

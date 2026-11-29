@@ -391,16 +391,17 @@ fn with_parts(ctx: &TestContext) -> Result<Tally, &'static str>
     let mut parts = Parts::default();
     let result = setup(ctx, &mut parts).and_then(|()| {
         let mut tally = Tally::default();
-        crate::klog::expect_faults(RESERVED_VA);
-        let ran = rounds(ctx, &mut parts, &mut tally);
+        let ran = crate::klog::expect_faults(RESERVED_VA)
+            .and_then(|()| rounds(ctx, &mut parts, &mut tally));
         let ended = finish(&mut parts, &mut tally);
-        tally.records = crate::klog::end_expected_faults();
+        let counted = crate::klog::end_expected_faults();
         if ran.is_err() || ended.is_err()
         {
             crate::klog::write_kept_fault();
         }
         ran?;
         ended?;
+        tally.records = counted?;
         Ok(tally)
     });
     let released = release(ctx, &parts);

@@ -32,8 +32,9 @@ logic, host-tested by `cargo xtask test`.
 
 ## Scope
 
-A user fault whose delivery a stop cancelled is killed, and the kernel writes its record as
-consecutive log records: the `fault unhandled` line naming the cancelled delivery, the
+A user fault whose delivery was cancelled before a reply (by a stop of the faulter, or the handler
+thread's destruction or later receive) is killed, and the kernel writes its record as consecutive
+log records: the `fault unhandled` line naming the cancelled delivery, the
 `USERSPACE FAULT` line of the same thread, and the indented register dump, whose first line names
 the faulting address ([docs/fault-handling.md](../../docs/fault-handling.md) § Delivery, Resume,
 and Kill; [core/kernel/docs/kernel-log.md](../../core/kernel/docs/kernel-log.md) § Print classes).

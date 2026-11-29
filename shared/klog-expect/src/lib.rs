@@ -6,8 +6,9 @@
 //! The matcher by which a kernel log reader recognises the kill records of
 //! user faults it caused on purpose (core/kernel/docs/kernel-log.md § Readers).
 //!
-//! A user fault whose delivery a stop cancelled is killed, and the kernel
-//! writes its record as consecutive log records: a `fault unhandled` line
+//! A user fault whose delivery was cancelled before a reply (by a stop of the
+//! faulter, or the handler thread's destruction or later receive) is killed,
+//! and the kernel writes its record as consecutive log records: a `fault unhandled` line
 //! naming the cause, the `USERSPACE FAULT` line of the same thread, and the
 //! indented register dump, whose first line names the faulting address
 //! (docs/fault-handling.md § Delivery, Resume, and Kill). A log record carries a
@@ -32,7 +33,8 @@ use syscall_abi::{KLOG_FLAG_TRUNCATED, KernelLogRecord};
 
 /// The `fault unhandled` line's prefix, before the thread id.
 const UNHANDLED: &[u8] = b"fault unhandled: tid=";
-/// The cause the matcher expects: a fault whose delivery a stop cancelled.
+/// The cause the matcher expects: a fault whose delivery was cancelled before
+/// a reply.
 const CANCELLED: &[u8] = b" delivery cancelled before a reply";
 /// The `USERSPACE FAULT` line's prefix, before the thread id.
 const USERSPACE: &[u8] = b"USERSPACE FAULT: tid=";

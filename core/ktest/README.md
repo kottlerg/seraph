@@ -15,8 +15,9 @@ and writes the kernel's records, in the kernel's own line form, before each line
 its waits ([core/kernel/docs/kernel-log.md](../kernel/docs/kernel-log.md) § Readers). A case that
 kills user faults on purpose, by stopping them while their delivery is in flight, may declare their
 kill records expected (`klog::expect_faults`): until it ends the declaration, the drain counts
-each kill record of a fault at the address it named whose delivery a stop cancelled instead of
-writing it, which `shared/klog-expect` recognises, writes every other record whole, and keeps the
+each kill record of a fault at the address it named whose delivery was cancelled before a reply
+(by a stop of the faulter, or the handler thread's destruction or later receive) instead of writing
+it, which `shared/klog-expect` recognises, writes every other record whole, and keeps the
 last counted one, which the case writes on a failure. The case logs the count and fails
 when it differs from the kills it saw; `stress::stop_fault_sender` is the one such case.
 

@@ -340,6 +340,9 @@ pub enum MapError
     NoAddressSpace,
     /// The table could not grow.
     OutOfMemory,
+    /// The IOMMU driver instance that serves the device timed out on one of
+    /// its mappings ([`DmaTable::abort_failed`]).
+    IommuFailed,
 }
 
 /// Why an unmap was refused.
@@ -424,6 +427,11 @@ struct Device
     /// held interrupt files.
     firmware: usize,
     entries: Vec<Entry>,
+    /// The IOMMU driver instance that serves the device answered one of its
+    /// `MAP`s with `HARDWARE_TIMEOUT`, which fails the unit for that
+    /// instance's life: its later mappings are refused
+    /// ([`MapError::IommuFailed`]) until the next [`DmaTable::replay`].
+    iommu_failed: bool,
 }
 
 impl Device
@@ -637,6 +645,7 @@ impl DmaTable
             reserved: kept,
             firmware: reserved.len(),
             entries: Vec::new(),
+            iommu_failed: false,
         });
         Ok(())
     }
@@ -668,6 +677,8 @@ impl DmaTable
     /// [`MapError::InvalidRequest`] for an access word [`required_rights`]
     /// refuses, an empty mapping, one past the end of the address space, or
     /// an unconfined device's mapping with no `phys`;
+    /// [`MapError::IommuFailed`] after [`Self::abort_failed`] for the device,
+    /// until the next [`Self::replay`];
     /// [`MapError::TooMany`] when the device holds its bound;
     /// [`MapError::TooLarge`] for a mapping past [`MAX_MAPPING_BYTES`];
     /// [`MapError::AddressInUse`] when an unconfined device's frames overlap
@@ -696,6 +707,10 @@ impl DmaTable
         if required_rights(access).is_none() || len == 0
         {
             return Err(MapError::InvalidRequest);
+        }
+        if device.iommu_failed
+        {
+            return Err(MapError::IommuFailed);
         }
         if device.entries.len() >= MAX_MAPPINGS_PER_DEVICE
         {
@@ -785,6 +800,21 @@ impl DmaTable
         {
             d.entries
                 .retain(|e| !(e.mapping.device_addr == device_addr && e.state == State::Pending));
+        }
+    }
+
+    /// Drop the pending mapping as [`Self::abort`] does, its `MAP` refused
+    /// with `HARDWARE_TIMEOUT` by an IOMMU driver instance that still serves,
+    /// and refuse the device's later mappings ([`MapError::IommuFailed`])
+    /// until the next [`Self::replay`]: the instance fails the unit for its
+    /// life, so a later `MAP` would be refused the same way, and devmgr could
+    /// not tell that refusal, which installs nothing, from this one.
+    pub fn abort_failed(&mut self, badge: u64, device_addr: u64)
+    {
+        self.abort(badge, device_addr);
+        if let Some(d) = self.device_mut(badge)
+        {
+            d.iommu_failed = true;
         }
     }
 
@@ -913,13 +943,17 @@ impl DmaTable
     /// again; one whose `MAP` is in flight is not, and its `MAP` is made
     /// again.
     ///
+    /// The replay is made into a new instance, which fails no unit yet, so
+    /// it also lifts every device's refusal after [`Self::abort_failed`].
+    ///
     /// # Errors
     /// The list cannot grow.
-    pub fn replay(&self) -> Result<Vec<DeviceReplay>, TryReserveError>
+    pub fn replay(&mut self) -> Result<Vec<DeviceReplay>, TryReserveError>
     {
         let mut out = Vec::new();
-        for d in &self.devices
+        for d in &mut self.devices
         {
+            d.iommu_failed = false;
             let Confinement::Domain { handle, .. } = d.confinement
             else
             {
@@ -1293,6 +1327,23 @@ mod tests
         assert_eq!(map_iova(&mut t, 7, PAGE_SIZE), Ok(IOVA_BASE + PAGE_SIZE));
         t.abort(7, pending.device_addr);
         assert!(!t.commit(7, pending.device_addr));
+        assert_eq!(map_iova(&mut t, 7, PAGE_SIZE), Ok(IOVA_BASE));
+    }
+
+    #[test]
+    fn a_map_timed_out_refuses_the_devices_later_mappings_until_a_replay()
+    {
+        let mut t = table_with(7, DOMAIN);
+        t.register(8, DOMAIN, &[]).unwrap();
+        let pending = t.reserve(7, 1, PAGE_SIZE, RW, None).unwrap();
+        t.abort_failed(7, pending.device_addr);
+        assert!(!t.commit(7, pending.device_addr));
+        assert_eq!(
+            t.reserve(7, 1, PAGE_SIZE, RW, None),
+            Err(MapError::IommuFailed)
+        );
+        assert_eq!(map_iova(&mut t, 8, PAGE_SIZE), Ok(IOVA_BASE));
+        t.replay().unwrap();
         assert_eq!(map_iova(&mut t, 7, PAGE_SIZE), Ok(IOVA_BASE));
     }
 

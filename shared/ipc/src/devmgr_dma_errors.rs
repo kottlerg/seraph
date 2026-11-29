@@ -37,9 +37,11 @@ pub const ADDRESS_IN_USE: u64 = 6;
 pub const OUT_OF_RESOURCES: u64 = 7;
 /// The IOMMU driver that confines the device did not complete the
 /// request: it refused it, it timed out, or it is dead. A refused
-/// `DMA_MAP` installs nothing; a refused `DMA_UNMAP` leaves the mapping
-/// standing. Once the IOMMU driver is dead devmgr refuses every later
-/// `DMA_MAP` of every device it confined.
+/// `DMA_MAP` gives the driver no device address; a refused `DMA_UNMAP`
+/// leaves the mapping standing. Once the IOMMU driver is dead devmgr
+/// refuses every later `DMA_MAP` of every device it confined, and once it
+/// timed out on a device's `DMA_MAP` devmgr refuses that device's later
+/// `DMA_MAP`s until the IOMMU driver restarts.
 pub const IOMMU_FAILED: u64 = 8;
 /// Unknown opcode on the DMA endpoint.
 pub const UNKNOWN_OPCODE: u64 = 0xFF;

@@ -226,13 +226,15 @@ unconfined one, and at a withdrawal on the terms below. A hold whose device may 
 range at a point devmgr does not see stays for the rest of the boot: one whose IOMMU `MAP` or
 `UNMAP` a withdrawal overtook, one whose `MAP` the IOMMU driver refused with `HARDWARE_TIMEOUT`
 (the unit did not complete a flush or an invalidation, so entries the map wrote, or ones it undid,
-may stand), and one whose `MAP` an instance of the IOMMU driver took and died before devmgr
-recorded its outcome, with no instance serving again to take it once more (§ IOMMU Driver
-Restart). Once devmgr unmaps a hold, frames their lender has already released
-leave the deferred list at memmgr's next recheck, which a `PROCESS_DIED`, a `RELEASE_MEMORY_CAPS`
-or an `UNREGISTER_REGION` makes, and any selection memmgr cannot otherwise satisfy makes first; no
-allocation is refused for them, but nothing bounds how long they wait on a system that makes no
-such request.
+may stand; the driver then fails the unit for the life of its instance, and devmgr refuses the
+device's later `DMA_MAP`s with `IOMMU_FAILED` until a restart of the IOMMU driver replays its
+records, so a device keeps at most one such hold per instance), and one whose `MAP` an instance
+of the IOMMU driver took and died before devmgr recorded its outcome, with no instance serving
+again to take it once more (§ IOMMU Driver Restart). Once devmgr unmaps a hold, frames their
+lender has already released leave the deferred list at memmgr's next recheck, which a
+`PROCESS_DIED`, a `RELEASE_MEMORY_CAPS` or an `UNREGISTER_REGION` makes, and any selection memmgr
+cannot otherwise satisfy makes first; no allocation is refused for them, but nothing bounds how
+long they wait on a system that makes no such request.
 
 No thread may ever run in the hold space: it would read every frame lent to a device, and an
 unmap there would have to stop the CPUs it ran on. devmgr keeps the space's only capability, with

@@ -870,7 +870,10 @@ enum Installed
     /// undid stay cached. Or no serving instance recorded the outcome of a
     /// call that was made and none served again to take it once more, so the
     /// dead instance may have installed the range, and the units translate
-    /// through its tables until a restart commits. The mapping is aborted.
+    /// through its tables until a restart commits. The mapping is aborted,
+    /// and after a timeout the device's later mappings are refused until a
+    /// restart replays the table (`DmaTable::abort_failed`), so a device
+    /// keeps at most one such hold per instance.
     Unknown,
 }
 
@@ -918,18 +921,19 @@ fn install(shared: &Shared, badge: u64, handle: u64, mapping: &Mapping) -> Insta
                             Installed::Withdrawn
                         }
                     }
+                    Err(iommu_errors::HARDWARE_TIMEOUT) =>
+                    {
+                        table.abort_failed(badge, addr);
+                        Installed::Unknown
+                    }
                     Err(code) =>
                     {
                         table.abort(badge, addr);
-                        match code
+                        Installed::Refused(match code
                         {
-                            iommu_errors::HARDWARE_TIMEOUT => Installed::Unknown,
-                            iommu_errors::OUT_OF_RESOURCES =>
-                            {
-                                Installed::Refused(devmgr_dma_errors::OUT_OF_RESOURCES)
-                            }
-                            _ => Installed::Refused(devmgr_dma_errors::IOMMU_FAILED),
-                        }
+                            iommu_errors::OUT_OF_RESOURCES => devmgr_dma_errors::OUT_OF_RESOURCES,
+                            _ => devmgr_dma_errors::IOMMU_FAILED,
+                        })
                     }
                 })
             };
@@ -1087,6 +1091,7 @@ fn map_error_code(e: MapError) -> u64
         }
         MapError::TooMany => devmgr_dma_errors::TOO_MANY_MAPPINGS,
         MapError::AddressInUse => devmgr_dma_errors::ADDRESS_IN_USE,
+        MapError::IommuFailed => devmgr_dma_errors::IOMMU_FAILED,
         MapError::TooLarge | MapError::NoAddressSpace | MapError::OutOfMemory =>
         {
             devmgr_dma_errors::OUT_OF_RESOURCES

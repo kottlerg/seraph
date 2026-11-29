@@ -1007,9 +1007,10 @@ pub fn sys_ipc_call(tf: UserFrame) -> Result<u64, SyscallError>
         {
             // SAFETY: woken_server is a valid TCB, pinned by the bind's claim;
             // target, a pass, came from select_wake_target with Sync, this
-            // thread's park committed; a reservation goes to the
-            // schedule_passing below, interrupts disabled throughout the
-            // syscall.
+            // thread's park committed; a reservation goes to finish_call
+            // below, which settles it (schedule_passing, or link_passed_now
+            // before a last release's teardown) with interrupts disabled from
+            // the reservation until then.
             passed = unsafe { crate::sched::wake_passing(woken_server, target) };
         }
         else
@@ -1635,9 +1636,10 @@ pub fn sys_ipc_reply_recv(tf: UserFrame) -> Result<u64, SyscallError>
         {
             // SAFETY: caller is pinned by the claim; its deposit is stamped,
             // and this is its wake. tcb is the running thread, the waker, its
-            // park committed in this syscall; its schedule() follows in
-            // deliver_after_park, which takes the reservation, with
-            // interrupts disabled throughout the syscall.
+            // park committed in this syscall, and its pin dropped before
+            // this wake; its schedule() follows in deliver_after_park, which
+            // takes the reservation, with interrupts disabled from the
+            // reservation until then.
             (false, unsafe { wake_replied_passing(caller) })
         }
         else

@@ -7352,10 +7352,12 @@ pub unsafe fn enqueue_and_wake_at(tcb: *mut ThreadControlBlock, target: WakeTarg
 /// its park's binding cleared, its placement counted, as a pass's link leaves
 /// it), linked on no run queue, and still pinned by its `wake_in_flight`, which
 /// [`schedule_passing`] releases once the thread is this CPU's current thread or
-/// linked (core/kernel/docs/scheduling-internals.md § Wake Protocol Invariants,
-/// "The direct switch").
+/// linked, or [`link_passed_now`] once it is linked
+/// (core/kernel/docs/scheduling-internals.md § Wake Protocol Invariants, "The
+/// direct switch").
 #[cfg(not(test))]
-#[must_use = "a reserved thread is on no run queue until schedule_passing dispatches or links it"]
+#[must_use = "a reserved thread is on no run queue until schedule_passing or link_passed_now \
+              settles it"]
 pub struct PassedThread
 {
     tcb: *mut ThreadControlBlock,
@@ -7364,7 +7366,8 @@ pub struct PassedThread
 #[cfg(not(test))]
 impl PassedThread
 {
-    /// The reserved thread, taken by the [`schedule_passing`] that settles it.
+    /// The reserved thread, taken by the [`schedule_passing`] or the
+    /// [`link_passed_now`] that settles it.
     fn into_tcb(self) -> *mut ThreadControlBlock
     {
         self.tcb
@@ -7395,10 +7398,10 @@ const fn links_front_here(link_cpu: usize, cpu: usize, level: u8) -> bool
 /// As for [`enqueue_and_wake_at`]. The caller is the waker, running on this CPU
 /// with its park committed (the [`WakeHint::Sync`] contract of
 /// [`select_wake_target`], which chose `target`, a [`WakeLink::Front`]
-/// link); it passes a returned
-/// [`PassedThread`] to [`schedule_passing`] before any return to user mode,
-/// with no other `schedule()` between, and keeps interrupts disabled until
-/// then.
+/// link); it settles a returned [`PassedThread`] before any return to user
+/// mode, with no other `schedule()` between, and opens no interrupt window
+/// until then: it passes it to [`schedule_passing`], or to [`link_passed_now`]
+/// and then yields by [`schedule`].
 #[cfg(not(test))]
 pub unsafe fn wake_passing(tcb: *mut ThreadControlBlock, target: WakeTarget)
 -> Option<PassedThread>
@@ -7445,7 +7448,7 @@ pub unsafe fn wake_passing(tcb: *mut ThreadControlBlock, target: WakeTarget)
         (*tcb).preferred_cpu = cpu as u32;
     }
     // The pin stays: the thread is on no queue and current nowhere until the
-    // waker's schedule_passing makes it one or the other, and the pin is what
+    // waker settles it (schedule_passing or link_passed_now), and the pin is what
     // holds dealloc_object(Thread) off it meanwhile.
     // SAFETY: tcb is valid (the caller's contract).
     let tcb_lock = unsafe { &(*tcb).sched_lock };
@@ -9409,8 +9412,8 @@ pub unsafe fn schedule(requeue: Requeue)
 ///
 /// # Safety
 /// As for [`schedule`]. `passed` comes from a [`wake_passing`] of the running
-/// thread in this syscall, after its park committed, with interrupts disabled
-/// and no `schedule()` since.
+/// thread in this syscall, after its park committed, with interrupts disabled,
+/// no interrupt window opened, and no `schedule()` since.
 #[cfg(not(test))]
 pub unsafe fn schedule_passing(passed: PassedThread)
 {

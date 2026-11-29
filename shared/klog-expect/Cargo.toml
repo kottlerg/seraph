@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+[package]
+name = "klog-expect"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+# no_std pure logic: the matcher by which a kernel log reader recognises the
+# kill records of faults it caused. Host-tested; built for every target that
+# links it.
+[lib]
+test = true
+doctest = false
+
+[dependencies]
+syscall-abi = { path = "../../abi/syscall" }
+
+[lints]
+workspace = true

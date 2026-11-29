@@ -37,14 +37,18 @@
 //! or die. Every wait is bounded; one that expires is tallied and the round
 //! proceeds.
 //!
-//! Each death writes the kernel's record of the killed fault. The controller
-//! drains the kernel log at the top of each round and in its wait for a sync
-//! answer, so those records reach the console whole and in order and the
-//! reader stays attached: between two drains a round runs at most three
-//! in-round waits of [`ROUND_WAIT_US`], far inside the kernel's
-//! `KLOG_STALL_MS` (core/kernel/docs/kernel-log.md § Readers). The in-round
-//! waits do not drain, so a console write never delays the controller's
-//! reaction to the counters inside a round.
+//! Each death writes the kernel's record of the killed fault. The case
+//! declares those records expected for its rounds ([`crate::klog::expect_faults`]
+//! at [`RESERVED_VA`]), so the drain counts them rather than writing about a
+//! thousand register dumps, and writes every other record whole. The count must
+//! equal the deaths the controller saw; a mismatch fails the case, and a failure
+//! writes the last counted record. The controller drains the kernel log at the
+//! top of each round and in its wait for a sync answer, so the reader stays
+//! attached: between two drains a round runs at most three in-round waits of
+//! [`ROUND_WAIT_US`], far inside the kernel's `KLOG_STALL_MS`
+//! (core/kernel/docs/kernel-log.md § Readers). The in-round waits do not drain,
+//! so a drain never delays the controller's reaction to the counters inside a
+//! round.
 //!
 //! A stop that cancels a fault no reply has claimed kills the faulter on
 //! restart by design (docs/fault-handling.md § Delivery, Resume, and Kill: a
@@ -247,6 +251,8 @@ struct Tally
     reply_during_stop: u32,
     /// Waits that expired.
     starved: u32,
+    /// Kill records the kernel log drain counted as expected.
+    records: u32,
 }
 
 /// How a bounded wait on the faulter ended.
@@ -318,6 +324,10 @@ fn report(tally: &Tally) -> TestResult
             tally.reply_during_stop,
         ),
         ("ktest: stress::stop_fault_sender starved=", tally.starved),
+        (
+            "ktest: stress::stop_fault_sender kill_records_counted=",
+            tally.records,
+        ),
         ("ktest: stress::stop_fault_sender completed=", progress),
         ("ktest: stress::stop_fault_sender resumed=", resumed),
         (
@@ -327,6 +337,14 @@ fn report(tally: &Tally) -> TestResult
     ]
     {
         crate::log_u64(label, u64::from(value));
+    }
+    if tally.records != tally.killed
+    {
+        crate::klog::write_kept_fault();
+        return Err(
+            "stress::stop_fault_sender: the kill records the log drain counted differ from the \
+             deaths (a record was written whole, lost, or counted for no death)",
+        );
     }
     MAP_FAILED.check(
         CELL,
@@ -373,8 +391,14 @@ fn with_parts(ctx: &TestContext) -> Result<Tally, &'static str>
     let mut parts = Parts::default();
     let result = setup(ctx, &mut parts).and_then(|()| {
         let mut tally = Tally::default();
+        crate::klog::expect_faults(RESERVED_VA);
         let ran = rounds(ctx, &mut parts, &mut tally);
         let ended = finish(&mut parts, &mut tally);
+        tally.records = crate::klog::end_expected_faults();
+        if ran.is_err() || ended.is_err()
+        {
+            crate::klog::write_kept_fault();
+        }
         ran?;
         ended?;
         Ok(tally)

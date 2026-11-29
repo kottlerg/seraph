@@ -1644,11 +1644,14 @@ pub fn sys_memory_write(tf: UserFrame) -> Result<u64, crate::uaccess::Restartabl
     }
     // SAFETY: tcb validated non-null; address_space is set at creation and
     // read-only after it.
-    let aspace = unsafe { (*tcb).address_space };
-    if aspace.is_null()
+    let aspace_ptr = unsafe { (*tcb).address_space };
+    if aspace_ptr.is_null()
     {
         return Err(SyscallError::InvalidAddress.into());
     }
+    // SAFETY: aspace_ptr is the caller's own address space, non-null, which
+    // stays allocated while its thread runs in it, for the whole call.
+    let aspace = unsafe { &*aspace_ptr };
 
     store_pages(memory_idx, offset_pages, page_count, |done, dst, len| {
         // Page `done` of the source: inside the checked range, so neither the
@@ -1656,12 +1659,11 @@ pub fn sys_memory_write(tf: UserFrame) -> Result<u64, crate::uaccess::Restartabl
         let src = src_base.wrapping_add((done as u64).wrapping_mul(PAGE_SIZE as u64));
         let pages = len / PAGE_SIZE;
         let mut pins = SourcePins::new();
-        // SAFETY: aspace is the caller's own address space, which stays
-        // allocated while its thread runs in it; [src, src + len) lies in its
-        // user half (checked above); this batch holds the destination's read
-        // lock and pins, no pt_lock, and no lock a shootdown IPI's handler
-        // takes; the pin closure takes no lock.
-        let walked = unsafe { (*aspace).pin_source_frames(src, pages, |phys| pins.push(phys)) };
+        // SAFETY: aspace stays allocated for the call (above); [src, src +
+        // len) lies in its user half (checked above); this batch holds the
+        // destination's read lock and pins, no pt_lock, and no lock a
+        // shootdown IPI's handler takes; the pin closure takes no lock.
+        let walked = unsafe { aspace.pin_source_frames(src, pages, |phys| pins.push(phys)) };
         for (index, &phys) in pins.frames().iter().enumerate()
         {
             // Page `index` of the batch: below `pages`, so the offset stays in

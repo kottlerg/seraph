@@ -434,9 +434,10 @@ hint, by an RT wake's placement on any CPU (`PerCpuScheduler::ranks`, § Target 
 RT rule"). `outranking`, the `non_empty` bits of the queues above `current_level`'s, is written with
 it by the same CPU, and by `sys_thread_set_priority` on any CPU, with every bit only, under the
 running thread's `sched_lock`; it is read by `outranked`, by its own CPU at its returns to user
-mode ([scheduler.md](scheduler.md) § Wake Preemption) and between two batches of a
-`SYS_MEMORY_ZERO`, and by the CPU that links a thread on it or moves a queued thread's level there
-(`link`, `relink`), under its `lock` (§ Return Work). `saved_lock_flags` is the interrupt word an
+mode ([scheduler.md](scheduler.md) § Wake Preemption) and between two batches of a `SYS_MEMORY_ZERO`
+or a `SYS_MEMORY_WRITE`, and by the CPU that links a thread on it or moves a queued thread's level
+there (`link`, `relink`), under its `lock` (§ Return Work). `saved_lock_flags` is the interrupt word
+an
 all-CPU-locks holder parks while it holds that CPU's lock (`lock_saving_flags`,
 `unlock_saved_flags`). `idle_pull_candidate`, the idle pull's confirmation sample,
 `idle_pull_episode`, the backlog episode that sample read, `idle_pull_held`, whether the previous
@@ -501,9 +502,9 @@ windows between two teardowns, a dying `CSpace`'s windows in its release pass, i
 and its kept-page sort and release, the windows of a death-observer chain's release, of an address
 space's frame release and of an Mmio object's mapping withdrawal, the windows of an exiting
 thread's death posts, the windows between a registry walk's batches (`thread_registry::for_each`)
-and between a multi-waiter drain's batches (`ipc::drain_in_batches`), the windows between a
-`SYS_MEMORY_ZERO`'s batches (`sys_memory_zero`), the windows between the batches of retype's
-free clear (`FreedClear` in `cap/retype.rs`), and the windows between the
+and between a multi-waiter drain's batches (`ipc::drain_in_batches`), the windows between the
+batches of a `SYS_MEMORY_ZERO` or a `SYS_MEMORY_WRITE` (`store_pages`), the windows between the
+batches of retype's free clear (`FreedClear` in `cap/retype.rs`), and the windows between the
 derivation-lock holds of
 revocation, deletion, the range splits, a move, and the teardown drain
 (`interrupt_window` in `cap/object.rs`, through
@@ -1252,13 +1253,13 @@ The return points and the bits they handle:
   and `PREEMPT` (`AT_EXCEPTION`): the counter-read grant and the preemption decision, and the
   interrupt return's work after a reschedule.
 
-One syscall reads the word before its return: `SYS_MEMORY_ZERO`, whose length the caller chooses,
-makes the one-load test between two of its batches, after an interrupt window, and ends the call
-when `STOPPED`, `UPCALL_SYSCALL`, `UPCALL_ANY` or `RUN_LIMIT` is set, or when `PREEMPT` is set and
-`PerCpuScheduler::outranked` holds, the test the preemption decision makes first: a riscv64
-shootdown IPI posts `PREEMPT` too, and ends no call
-(`syscall::mem::sys_memory_zero`; [syscalls.md](syscalls.md) § `SYS_MEMORY_ZERO` (79)). It
-clears nothing, so the syscall's return that follows takes the bits and runs their checks.
+Two syscalls read the word before their return: `SYS_MEMORY_ZERO` and `SYS_MEMORY_WRITE`, whose
+length the caller chooses, make the one-load test between two of their batches, after an interrupt
+window, and end the call when `STOPPED`, `UPCALL_SYSCALL`, `UPCALL_ANY` or `RUN_LIMIT` is set, or
+when `PREEMPT` is set and `PerCpuScheduler::outranked` holds, the test the preemption decision makes
+first: a riscv64 shootdown IPI posts `PREEMPT` too, and ends no call (`syscall::mem::store_pages`;
+[syscalls.md](syscalls.md) § `SYS_MEMORY_ZERO` (79), § `SYS_MEMORY_WRITE` (83)). They clear nothing,
+so the syscall's return that follows takes the bits and runs their checks.
 
 Rules:
 
@@ -2066,8 +2067,8 @@ take no lock:
 - `backlog` (Acquire load of the mask, then a Relaxed load of the episode): another CPU's idle
   pull, in its scan and its confirmation; its re-check under both CPUs' locks reads it exactly.
 - `outranked` (Relaxed): the owning CPU alone, with interrupts masked, at a return to user mode
-  and between two batches of a `SYS_MEMORY_ZERO` (`syscall::mem::sys_memory_zero`, after an
-  interrupt window, when `PREEMPT` is set).
+  and between two batches of a `SYS_MEMORY_ZERO` or a `SYS_MEMORY_WRITE`
+  (`syscall::mem::store_pages`, after an interrupt window, when `PREEMPT` is set).
 - `has_queued_thread` (Relaxed), through `has_no_work`: the softlockup watchdog's idle
   sample (`sched::cpu_has_no_work`, a window per BSP tick), the SMT core spread, and the idle
   pull's sibling hold.
@@ -2104,10 +2105,11 @@ Four invariants make their samples sound:
    the same way, the IPI's own return to user mode reading again, and `schedule()` decides under the
    lock; the idle pull re-reads the episode and both loads under both CPUs' locks. A stale sample
    costs them a halt the IPI ends, a return to user mode the IPI's return re-decides, a futile lock
-   round, or one pull the idle pull's bound allows, never a lost thread. `SYS_MEMORY_ZERO`'s
-   `outranked` sample between batches decides only whether the call ends early: a link it misses is
-   read again after the wake IPI, taken in the next window, at the next batch's test, or at the
-   syscall's own return, which runs the full decision, so a miss costs at most a batch; a false hit,
+   round, or one pull the idle pull's bound allows, never a lost thread. The `outranked` sample of
+   `SYS_MEMORY_ZERO` and `SYS_MEMORY_WRITE` between batches decides only whether the call ends
+   early: a link it misses is read again after the wake IPI, taken in the next window, at the next
+   batch's test, or at the syscall's own return, which runs the full decision, so a miss costs at
+   most a batch; a false hit,
    a stale level, ends the call with a short count the caller already handles. `has_no_work`'s
    consumers act on one sample with no locked step after it: a missed thread makes the watchdog
    count the tick idle and restart its stall clock (§ Softlockup Watchdog states the cost), and

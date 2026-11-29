@@ -23,10 +23,14 @@
 //!     helper from an unmapped page: the harness backs it with the helper's own
 //!     registers and resumes. `SYS_THREAD_WRITE_MEM` into a ktest static from
 //!     an unmapped page: the harness backs it with a pattern and resumes, and
-//!     the static holds the pattern.
+//!     the static holds the pattern. `SYS_MEMORY_WRITE` of one page from an
+//!     unmapped page into a pool frame: the harness backs the page with a
+//!     pattern and resumes, and the frame holds the pattern.
 //!   - **Decline.** `SYS_GETRANDOM` on an unmapped page, then on a read-only one
-//!     (a present page, which x86-64 reports): the harness declines, the call
-//!     fails with `InvalidAddress`, and the child lives to report it.
+//!     (a present page, which x86-64 reports), and `SYS_MEMORY_WRITE` from an
+//!     unmapped page: the harness declines, the call fails with
+//!     `InvalidAddress` (for `SYS_MEMORY_WRITE`, its frame unwritten), and the
+//!     child lives to report it.
 //!   - **Copy matrix.** `SYS_THREAD_READ_MEM` into, and `SYS_THREAD_WRITE_MEM`
 //!     out of, a buffer laid so that the user copy faults in each of its parts
 //!     ([`GEOMETRIES`]), declined: the fault must name the buffer's first
@@ -49,8 +53,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use ipc::IpcMessage;
 use syscall::{
     MAP_READ, cap_copy, cap_create_endpoint, cap_create_notification, cap_delete, mem_map,
-    mem_unmap, notification_send, notification_wait, notification_wait_timeout, thread_exit,
-    thread_read_regs, thread_stop, wait_set_add, wait_set_create, wait_set_wait,
+    mem_unmap, memory_zero_all, notification_send, notification_wait, notification_wait_timeout,
+    thread_exit, thread_read_regs, thread_stop, wait_set_add, wait_set_create, wait_set_wait,
 };
 use syscall_abi::{
     FAULT_ACCESS_PRESENT, FAULT_ACCESS_READ, FAULT_ACCESS_WRITE, FAULT_KIND_VM, FAULT_LABEL,
@@ -129,6 +133,9 @@ enum Call
     /// `SYS_THREAD_WRITE_MEM` of the buffer, through the helper's cap, into
     /// [`MEM_TARGET`].
     WriteMem,
+    /// `SYS_MEMORY_WRITE` of the buffer's one page into page 0 of a pool
+    /// frame.
+    MemoryWrite,
 }
 
 impl Call
@@ -143,6 +150,7 @@ impl Call
             Call::WriteRegs => "fault_syscall_buffer: call SYS_THREAD_WRITE_REGS",
             Call::ReadMem => "fault_syscall_buffer: call SYS_THREAD_READ_MEM",
             Call::WriteMem => "fault_syscall_buffer: call SYS_THREAD_WRITE_MEM",
+            Call::MemoryWrite => "fault_syscall_buffer: call SYS_MEMORY_WRITE",
         }
     }
 }
@@ -152,7 +160,7 @@ impl Call
 enum Answer
 {
     /// Back the faulting page (for `WriteRegs`, with the helper's registers;
-    /// for `WriteMem`, with [`MEM_PATTERN`]) and resume: the call re-executes
+    /// for `WriteMem` and `MemoryWrite`, with [`MEM_PATTERN`]) and resume: the call re-executes
     /// and succeeds.
     Resume,
     /// Decline: the call fails with `InvalidAddress`.
@@ -182,7 +190,7 @@ struct Spec
     premap: Option<u64>,
 }
 
-const CASES: [Spec; 10] = [
+const CASES: [Spec; 12] = [
     Spec {
         name: "fault_syscall_buffer: getrandom resumed",
         call: Call::Getrandom,
@@ -232,6 +240,14 @@ const CASES: [Spec; 10] = [
         premap: None,
     },
     Spec {
+        name: "fault_syscall_buffer: memory_write resumed",
+        call: Call::MemoryWrite,
+        answer: Answer::Resume,
+        offset: 0,
+        len: PAGE_BYTES,
+        premap: None,
+    },
+    Spec {
         name: "fault_syscall_buffer: getrandom declined",
         call: Call::Getrandom,
         answer: Answer::Decline,
@@ -246,6 +262,14 @@ const CASES: [Spec; 10] = [
         offset: 0,
         len: RANDOM_LEN,
         premap: Some(MAP_READ),
+    },
+    Spec {
+        name: "fault_syscall_buffer: memory_write declined",
+        call: Call::MemoryWrite,
+        answer: Answer::Decline,
+        offset: 0,
+        len: PAGE_BYTES,
+        premap: None,
     },
     Spec {
         name: "fault_syscall_buffer: getrandom redirected and declined",
@@ -414,6 +438,9 @@ struct CallerArgs
     len: usize,
     done: u64,
     helper: u64,
+    /// The `MemoryWrite` case's pool frame, as a handle in the child's
+    /// `CSpace`.
+    memory: u64,
 }
 
 static CALLER_ARGS: crate::spawn::ArgBlock<CallerArgs, 1> =
@@ -425,6 +452,7 @@ static CALLER_ARGS: crate::spawn::ArgBlock<CallerArgs, 1> =
         len: 0,
         done: 0,
         helper: 0,
+        memory: 0,
     });
 
 // The child of each case, and its helper; each case deletes both before the
@@ -486,6 +514,8 @@ struct Case
     caller: Option<crate::spawn::SpawnedChild>,
     helper: Option<crate::spawn::SpawnedChild>,
     frames: [Option<(u64, u64)>; 2],
+    /// The `MemoryWrite` case's destination, a pool frame mapped nowhere.
+    dest: Option<u64>,
 }
 
 impl Drop for Case
@@ -503,6 +533,12 @@ impl Drop for Case
                 // SAFETY: mem is from the pool and no longer mapped.
                 unsafe { crate::frame_pool::free(mem) };
             }
+        }
+        if let Some(mem) = self.dest.take()
+        {
+            // SAFETY: mem is from the pool, mapped nowhere, and the child
+            // holding its copy is gone.
+            unsafe { crate::frame_pool::free(mem) };
         }
         for cap in [self.ws, self.done, self.ep]
         {
@@ -528,6 +564,7 @@ impl Case
             caller: None,
             helper: None,
             frames: [None, None],
+            dest: None,
         };
         case.ep = cap_create_endpoint(ctx.memory_base)
             .map_err(|_| "fault_syscall_buffer: cap_create_endpoint failed")?;
@@ -608,7 +645,7 @@ fn run_case(ctx: &TestContext, spec: &Spec, page: u64) -> TestResult
         None => buf,
     };
 
-    let helper = if spec.call == Call::Getrandom
+    let helper = if matches!(spec.call, Call::Getrandom | Call::MemoryWrite)
     {
         None
     }
@@ -630,6 +667,14 @@ fn run_case(ctx: &TestContext, spec: &Spec, page: u64) -> TestResult
             .map_err(|_| "fault_syscall_buffer: cap_copy(helper) failed")?,
         None => 0,
     };
+    let c_memory = if spec.call == Call::MemoryWrite
+    {
+        memory_dest(&mut case.dest, caller.cs)?
+    }
+    else
+    {
+        0
+    };
     crate::bind_fault_handler(caller.th, ep, FAULT_BADGE)
         .map_err(|_| "fault_syscall_buffer: thread_set_fault_handler failed")?;
     LANDING_DONE.store(c_done, Ordering::Release);
@@ -649,6 +694,7 @@ fn run_case(ctx: &TestContext, spec: &Spec, page: u64) -> TestResult
                 len: spec.len,
                 done: c_done,
                 helper: c_helper,
+                memory: c_memory,
             },
         )
     };
@@ -682,8 +728,72 @@ fn run_case(ctx: &TestContext, spec: &Spec, page: u64) -> TestResult
     match bits
     {
         0 => Err("fault_syscall_buffer: the child did not report after the reply"),
-        BIT_OK => Ok(()),
+        BIT_OK => check_dest(ctx, &case, spec, page),
         _ => Err("fault_syscall_buffer: the child's call did not end as the reply requires"),
+    }
+}
+
+/// Allocate the `MemoryWrite` case's destination, a pool frame held in
+/// `dest` for the case's drop, zero it, and copy it into the child's
+/// `CSpace` `caller_cs`; returns the copy's handle there.
+fn memory_dest(dest: &mut Option<u64>, caller_cs: u64) -> Result<u64, &'static str>
+{
+    let mem = crate::frame_pool::alloc()
+        .ok_or("fault_syscall_buffer: frame_pool::alloc (destination) failed")?;
+    *dest = Some(mem);
+    // Pool frames are reused unscrubbed; the check after the call reads the
+    // frame against zeroes or the pattern.
+    // SAFETY: the frame is mapped nowhere.
+    unsafe { memory_zero_all(mem, 0, 1) }
+        .map_err(|_| "fault_syscall_buffer: zero the destination failed")?;
+    cap_copy(mem, caller_cs, RIGHTS_ALL)
+        .map_err(|_| "fault_syscall_buffer: cap_copy(destination) failed")
+}
+
+/// For a `MemoryWrite` case, check that its destination frame holds
+/// [`MEM_PATTERN`] when the call was resumed and its zeroes when declined,
+/// reading it through a mapping at the case's second page, which its call
+/// left unmapped.
+fn check_dest(ctx: &TestContext, case: &Case, spec: &Spec, page: u64) -> TestResult
+{
+    let Some(mem) = case.dest
+    else
+    {
+        return Ok(());
+    };
+    let va = page
+        .checked_add(PAGE_SIZE)
+        .ok_or("fault_syscall_buffer: case page past the address space")?;
+    // SAFETY: `va` is the case's second scratch page (crate docs § Scratch
+    // VAs), unmapped, so the page holds no Rust object or IPC page of ktest.
+    unsafe { mem_map(mem, ctx.aspace_cap, va, 0, 1, MAP_READ) }
+        .map_err(|_| "fault_syscall_buffer: map the destination failed")?;
+    let want = if spec.answer == Answer::Resume
+    {
+        MEM_PATTERN
+    }
+    else
+    {
+        0
+    };
+    let holds = (0..PAGE_BYTES).all(|i| {
+        // SAFETY: i < PAGE_BYTES, so the byte lies in the page mapped just
+        // above.
+        let byte = unsafe { (va as *const u8).add(i) };
+        // SAFETY: the byte is mapped, read volatile through a raw pointer; the
+        // child is gone.
+        unsafe { byte.read_volatile() == want }
+    });
+    // SAFETY: the page was mapped just above and nothing references it.
+    unsafe { mem_unmap(ctx.aspace_cap, va, 1) }
+        .map_err(|_| "fault_syscall_buffer: unmap the destination failed")?;
+    if holds
+    {
+        Ok(())
+    }
+    else
+    {
+        Err("fault_syscall_buffer: the destination does not hold what the reply requires")
     }
 }
 
@@ -709,7 +819,10 @@ fn check_fault(msg: &IpcMessage, spec: &Spec, fault_va: u64, regs: &[u8]) -> Tes
                     byte",
         );
     }
-    let access = if matches!(spec.call, Call::WriteRegs | Call::WriteMem)
+    let access = if matches!(
+        spec.call,
+        Call::WriteRegs | Call::WriteMem | Call::MemoryWrite
+    )
     {
         FAULT_ACCESS_READ
     }
@@ -752,7 +865,7 @@ fn answer_fault(
         Answer::Resume =>
         {
             case.map(1, fault_va & !(PAGE_SIZE - 1), MAP_WRITABLE)?;
-            if spec.call == Call::WriteMem
+            if matches!(spec.call, Call::WriteMem | Call::MemoryWrite)
             {
                 // SAFETY: the page at `fault_va` is mapped writable just above
                 // and holds no Rust object; the child is fault-blocked until
@@ -907,6 +1020,20 @@ extern "C" fn caller_entry(arg: u64) -> !
                         // byte inside it.
                         unsafe { byte.read_volatile() == MEM_PATTERN }
                     })
+            }
+            else
+            {
+                r == Err(SyscallError::InvalidAddress as i64)
+            }
+        }
+        Call::MemoryWrite =>
+        {
+            // SAFETY: the destination is a pool frame mapped nowhere; the
+            // source is a scratch page the handler backs, or declines.
+            let r = unsafe { syscall::memory_write(a.memory, 0, 1, a.buf) };
+            if a.succeed
+            {
+                r == Ok(1)
             }
             else
             {

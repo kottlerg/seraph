@@ -19,17 +19,24 @@
 //! (its recipe staged with a non-zero `CRASHD_OOM_STALL_MS`): without it a
 //! commit overrun kills its process at once. A child ([`WRITER_ROLE`]) commits
 //! at most [`WRITE_PAGES`] pages, so few that `promised` stays within the
-//! system reserve ([`write_pages`]); svctest then takes the free pool down to
-//! the growth floor with grants ([`super::swap::Hog`]). The free frames then
-//! cover `promised`, but a committed draw keeps off the growth floor while swap
-//! slots are registered, so the reserve stays the reserve nodes' and the
-//! restore headroom the uncommitted restores': the commitment lies past the
-//! draw room, and the child writes every page of it with an incompressible
-//! pattern, [`STEP_PAGES`] at a time. A fault memmgr cannot back at once is
-//! declined as a commit overrun (code 11) and held by crashd, and resumed once
-//! write-out frees frames above the floor. After each step svctest counts
-//! crashd's new lines in logd's history before the child goes on, so none
-//! leaves the history uncounted. svctest then returns its grants, and the child
+//! system reserve ([`write_pages`]), and writes its first [`STEP_PAGES`] of
+//! them while the free pool is above the floor; svctest then takes the free
+//! pool down to the growth floor with grants ([`super::swap::Hog`]). The free
+//! frames then cover `promised`, but a committed draw keeps off the growth
+//! floor while swap slots are registered, so the reserve stays the reserve
+//! nodes' and the restore headroom the uncommitted restores': the rest of the
+//! commitment lies past the draw room, and the child writes every page of it
+//! with an incompressible pattern, [`STEP_PAGES`] at a time. A fault memmgr
+//! cannot back at once is declined as a commit overrun (code 11) and held by
+//! crashd, and resumed once write-out frees frames above the floor. Only a
+//! committed chunk's write-out frees them: an uncommitted chunk's raises the
+//! restore headroom, and with it the floor, by at least the pages it frees
+//! until the headroom reaches the reserve (services/memmgr/docs/memory-pool.md
+//! § Eviction, Restore headroom). The child's first step leaves committed
+//! chunks resident for the first held fault's write-out to take, whichever
+//! other processes run, and each step it writes leaves them for the next.
+//! After each step svctest counts crashd's new lines in logd's history before
+//! the child goes on, so none leaves the history uncounted. svctest then returns its grants, and the child
 //! reads every page back. The phase requires the child's exit 0 (every page
 //! read back as written), crashd's lines since the phase began holding at least
 //! one hold for want of commit draw room and one resume on it, and no hold that
@@ -142,8 +149,8 @@ fn swap_commit_phase(caps: &Caps)
     let (pages, lines) = write_past_draw_room(caps.logd_query);
     std::os::seraph::log!(
         "{PHASE} phase passed (a commitment of {within} pages within the allowance admitted, one \
-         of {past} past it refused; {pages} pages written past the draw room and read back, \
-         crashd holding {} faults and resuming {} within its {stall_ms} ms stall)",
+         of {past} past it refused; {pages} pages written, all but the first {STEP_PAGES} past \
+         the draw room, and read back, crashd holding {} faults and resuming {} within its {stall_ms} ms stall)",
         lines.held,
         lines.resumed
     );
@@ -325,7 +332,7 @@ struct Writer
 impl Writer
 {
     /// Spawn the child to commit `pages` pages and wait for its `ready`, which
-    /// it prints with its commitment made.
+    /// it prints with its commitment made and its first step written.
     fn start(pages: u64) -> Self
     {
         let mut child = Command::new("/tests/svctest")
@@ -419,10 +426,10 @@ fn write_pages() -> u64
     pages
 }
 
-/// The write part: the child writes its commitment past the draw room, held
-/// by crashd where memmgr cannot back a page at once, and reads it back once
-/// svctest's grants are returned. Returns the pages written and crashd's
-/// lines.
+/// The write part: the child writes its first step, then, with the pool at the
+/// floor, the rest of its commitment past the draw room, held by crashd where
+/// memmgr cannot back a page at once, and reads it back once svctest's grants
+/// are returned. Returns the pages written and crashd's lines.
 fn write_past_draw_room(query: u64) -> (u64, Lines)
 {
     let mut lines = Lines::after(newest_seq(query));
@@ -501,13 +508,12 @@ const fn pattern(index: u64) -> u64
 /// Words of a page.
 const PAGE_WORDS: u64 = PAGE_SIZE / 8;
 
-/// Child role: commit the pages its argv's next word names and print `ready`, or
-/// exit [`WRITER_BAD_ARGS`] when it names none; on `go`, write
-/// every word of them with [`pattern`], [`STEP_PAGES`] at a time, printing
-/// `step` after each step but the last and waiting for `next`, and print
-/// `written`; on `check`, read
-/// every word back and exit 0, or [`WRITER_CORRUPT`] at the first that
-/// differs.
+/// Child role: commit the pages its argv's next word names, write every word of
+/// the first [`STEP_PAGES`] of them with [`pattern`], and print `ready`, or
+/// exit [`WRITER_BAD_ARGS`] when it names none; on `go`, write every word of
+/// the rest, [`STEP_PAGES`] at a time, printing `step` after each step but the
+/// last and waiting for `next`, and print `written`; on `check`, read every
+/// word back and exit 0, or [`WRITER_CORRUPT`] at the first that differs.
 fn writer_main() -> !
 {
     let Some(pages) = std::env::args().nth(2).and_then(|a| a.parse::<u64>().ok())
@@ -539,19 +545,25 @@ fn writer_main() -> !
             exit(WRITER_BAD_LINE);
         }
     };
-    step(&mut out, b"ready\n", "go");
-    let step_words = STEP_PAGES * PAGE_WORDS;
-    for i in 0..words
-    {
-        if i != 0 && i.is_multiple_of(step_words)
-        {
-            step(&mut out, b"step\n", "next");
-        }
+    let write = |i: u64| {
         let va = base.saturating_add(i.saturating_mul(8));
         // SAFETY: `va` is 8-aligned inside the range this process reserved
         // and registered with memmgr as a writable committed region, which no
         // Rust object aliases; memmgr backs it on the fault.
         unsafe { core::ptr::write_volatile(va as *mut u64, pattern(i)) };
+    };
+    // The first step is written before `ready`, so above the floor: its
+    // committed chunks are resident when svctest fills the pool.
+    let step_words = STEP_PAGES * PAGE_WORDS;
+    (0..step_words.min(words)).for_each(&write);
+    step(&mut out, b"ready\n", "go");
+    for i in step_words..words
+    {
+        if i != step_words && i.is_multiple_of(step_words)
+        {
+            step(&mut out, b"step\n", "next");
+        }
+        write(i);
     }
     step(&mut out, b"written\n", "check");
     for i in 0..words

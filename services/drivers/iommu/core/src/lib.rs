@@ -198,9 +198,7 @@ pub trait Backend
     /// range, the map of one page fails only before it writes the page's one
     /// leaf entry, and a success needs no command after that write, so a
     /// `Timeout` comes only from the invalidation after a failed map, which
-    /// left no entry the device can reach the page through. devmgr relies on
-    /// it, giving the page's reservation back on any refusal
-    /// (`reach_interrupt_file`).
+    /// left no entry the device can reach the page through.
     /// [`BackendError::Invalid`] from a family whose MSIs its DMA
     /// translation does not reach.
     fn map_msi(&mut self, domain: &mut Self::Domain, file: u64) -> Result<(), BackendError>;

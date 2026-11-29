@@ -449,7 +449,10 @@ impl IommuClient
     ///
     /// # Errors
     /// The driver's error label (`INVALID_REQUEST` from a family whose
-    /// messages its DMA translation does not carry); nothing is installed.
+    /// messages its DMA translation does not carry), after which nothing is
+    /// installed; `HARDWARE_TIMEOUT` also when the instance died with the
+    /// call in flight ([`Self::call`]), after which its tables may hold
+    /// the page, which the units translate through until a restart commits.
     pub fn map_msi(&self, handle: u64, file: u64) -> Result<(), u64>
     {
         self.call(&map_msi_msg(handle, file)).map(|_| ())

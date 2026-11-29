@@ -13,9 +13,9 @@
 //! event on riscv64. The architecture's handler calls [`on_overflow`] with
 //! what the interrupted frame shows, and re-arms the counter whatever the
 //! outcome. A CPU interrupted in kernel mode with interrupts masked whose own
-//! timer heartbeat is older than the heartbeat checks' grace is hardlocked
-//! ([`fires`]); it prints its own frame, and the first detector of the boot
-//! to claim the dump latch runs the dump.
+//! timer heartbeat is older than twice the heartbeat checks' grace
+//! ([`stall_ticks`]) is hardlocked ([`fires`]); it prints its own frame, and
+//! the first detector of the boot to claim the dump latch runs the dump.
 //!
 //! [`on_overflow`] runs in that context, which can interrupt any kernel code
 //! with interrupts masked, a lock holder included: it takes no lock (the dump
@@ -32,6 +32,29 @@
     )
 )]
 pub const PERIOD_SECONDS: u64 = 2;
+
+/// The heartbeat age, in ticks, past which an overflow reports its CPU
+/// hardlocked, from `grace`, the heartbeat checks' threshold: twice it. A CPU
+/// wedged while another CPU still ticks is the heartbeat checks' to report,
+/// within one sweep of their grace running out (at most
+/// `ceil((cpu_count - 1) / 128)` scans of 0.5 s, less than the grace at every
+/// CPU count). The second grace keeps this detector's report after theirs,
+/// with the allowance for a starved observer the grace itself gives, so the
+/// detector adds the wedged CPU's own frame to their report and is the first
+/// to report only a wedge no CPU observes
+/// (core/kernel/docs/scheduling-internals.md § Softlockup Watchdog).
+#[must_use]
+#[cfg_attr(
+    all(target_arch = "x86_64", not(test)),
+    expect(
+        dead_code,
+        reason = "riscv64's SSE handler is the only caller until the x86-64 overflow NMI (#1088)"
+    )
+)]
+pub const fn stall_ticks(grace: u64) -> u64
+{
+    grace.saturating_mul(2)
+}
 
 /// Whether an overflow on a CPU reports it hardlocked: the interrupted context
 /// ran in kernel mode with interrupts masked, and the CPU's own timer
@@ -272,7 +295,7 @@ pub(crate) fn on_overflow(kernel_mode: bool, interrupts_masked: bool, print_fram
         interrupts_masked,
         heartbeat,
         now,
-        super::heartbeat_stall_ticks(tps),
+        stall_ticks(super::heartbeat_stall_ticks(tps)),
     ) || crate::mm::tlb_shootdown::any_pending()
         || diag.hardlockup_reported.swap(true, Ordering::Relaxed)
     {
@@ -380,6 +403,22 @@ mod tests
         // A heartbeat stamped after now (another CPU's clock read) is fresh.
         assert!(!fires(true, true, 9_500, 9_000, stall));
         assert!(!fires(true, true, u64::MAX, u64::MAX, stall));
+    }
+
+    // Defect caught: a detector that fires at the heartbeat checks' own
+    // grace, so it races the observer that reports a CPU wedged while
+    // another ticks and its report can come first or alone.
+    #[test]
+    fn the_detector_waits_a_grace_past_the_heartbeat_checks()
+    {
+        let grace = 8_000;
+        let stall = stall_ticks(grace);
+        assert_eq!(stall, 16_000);
+        // Where the observer fires, and through the second grace, it does not.
+        assert!(!fires(true, true, 1_000, 1_000 + grace + 1, stall));
+        assert!(!fires(true, true, 1_000, 1_000 + stall, stall));
+        assert!(fires(true, true, 1_000, 1_000 + stall + 1, stall));
+        assert_eq!(stall_ticks(u64::MAX), u64::MAX);
     }
 
     // Defect caught: a period that overflows the counter's range, is zero

@@ -116,9 +116,9 @@ const HARDLOCKUP_DETECTOR: &str = " hardlocked (last=";
 /// plain TCG boot takes about 15 s, given the plain boot's margin twice.
 const ICOUNT_BOOT_TIMEOUT: Duration = Duration::from_mins(10);
 
-/// Budget from an all-CPU wedge to every CPU's detector line: the heartbeat
-/// grace (8 s of guest time at up to 128 CPUs) and one overflow period, with
-/// every vCPU spinning on one host thread; about 35 s at 4 CPUs.
+/// Budget from an all-CPU wedge to every CPU's detector line: twice the
+/// heartbeat grace (16 s of guest time at up to 255 CPUs) and one overflow
+/// period, with every vCPU spinning on one host thread.
 const SPIN_REPORT_TIMEOUT: Duration = Duration::from_mins(5);
 
 const BOOT_TIMEOUT: Duration = Duration::from_mins(5);

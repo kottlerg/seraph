@@ -279,8 +279,10 @@ impl Device
 
     /// A driver other than `held`, a thread's whose call on it failed:
     /// waited for for at most `bound`. `None` when none came in that time,
-    /// or no tracker follows the class, and the thread calls `held` again; a failure devmgr does not follow
-    /// with a withdrawal is retried so.
+    /// and the thread calls `held` again; a failure devmgr does not follow
+    /// with a withdrawal is retried so. The bound is waited out whether or
+    /// not a tracker follows the class, so it paces the retry of a driver
+    /// that fails at once.
     #[must_use]
     pub fn await_newer(&self, held: Driver, bound: Duration) -> Option<Driver>
     {
@@ -290,9 +292,10 @@ impl Device
         )
     }
 
-    /// Wait until `ready` accepts the current driver, for at most `bound`
-    /// (`None`: without one), while a tracker follows the class; that
-    /// driver, or `None` when the bound passed or no tracker follows.
+    /// Wait until `ready` accepts the current driver: for at most `bound`,
+    /// or, with no bound, while a tracker follows the class, since no driver
+    /// can come once it stops. That driver, or `None` when the bound passed
+    /// or the tracker stopped.
     fn wait_for(
         &self,
         ready: impl Fn(Option<Driver>) -> bool,
@@ -301,16 +304,17 @@ impl Device
     {
         let (lock, changed) = &*self.shared;
         let state = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        let waiting = |s: &mut State| !ready(s.driver) && s.tracker == Tracker::Following;
         let state = match bound
         {
             None => changed
-                .wait_while(state, waiting)
+                .wait_while(state, |s| {
+                    !ready(s.driver) && s.tracker == Tracker::Following
+                })
                 .unwrap_or_else(PoisonError::into_inner),
             Some(bound) =>
             {
                 changed
-                    .wait_timeout_while(state, bound, waiting)
+                    .wait_timeout_while(state, bound, |s| !ready(s.driver))
                     .unwrap_or_else(PoisonError::into_inner)
                     .0
             }

@@ -145,15 +145,41 @@ impl Record
 
 /// One measured window: an opening and a closing read of a program, as
 /// indices into the record's reads, the addresses of the two reads (the
-/// window's site: the measurement loop that read them), and the sample their
-/// values make.
+/// window's site: the measurement loop that read them), their values, and
+/// the sample those make.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Window
 {
     pub open: usize,
     pub close: usize,
     pub site: (u64, u64),
+    pub values: (u64, u64),
     pub sample: u64,
+}
+
+impl Window
+{
+    /// The window from read `open` to read `close`, each an index, an
+    /// address and a value.
+    ///
+    /// # Errors
+    /// The closing value is below the opening one.
+    fn between(open: (usize, u64, u64), close: (usize, u64, u64)) -> Result<Self>
+    {
+        let sample = close.2.checked_sub(open.2).with_context(|| {
+            format!(
+                "the counter ran backwards from read {} to read {}",
+                open.0, close.0
+            )
+        })?;
+        Ok(Self {
+            open: open.0,
+            close: close.0,
+            site: (open.1, close.1),
+            values: (open.2, close.2),
+            sample,
+        })
+    }
 }
 
 /// The windows of a program: its reads (those `in_program` takes) in order,
@@ -179,15 +205,10 @@ pub fn windows(record: &Record, in_program: impl Fn(u64) -> bool) -> Result<Vec<
         {
             bail!("a read index past the record");
         };
-        let sample = b.value.checked_sub(a.value).with_context(|| {
-            format!("the counter ran backwards from read {open} to read {close}")
-        })?;
-        out.push(Window {
-            open,
-            close,
-            site: (a.pc, b.pc),
-            sample,
-        });
+        out.push(Window::between(
+            (open, a.pc, a.value),
+            (close, b.pc, b.value),
+        )?);
     }
     Ok(out)
 }
@@ -201,9 +222,38 @@ pub struct Row
     /// The warm-up windows before the row's samples, which the benchmark
     /// read and did not keep.
     pub warm_up: usize,
-    /// Indices into the program's windows.
-    pub windows: Range<usize>,
+    /// The windows of its samples, in order: the program's own, or, for a
+    /// leg of a chain, the span of that leg in each round.
+    pub windows: Vec<Window>,
 }
+
+/// Windows of a program that one division step gives to its lines.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Group
+{
+    /// A run of windows of one site: a loop that reads the counter at the
+    /// same two addresses on every iteration.
+    Loop(Range<usize>),
+    /// `rounds` rounds of `period` windows each, the `period` sites
+    /// distinct and the same in every round: a loop that reads the counter
+    /// `2 * period` times per iteration and reports every leg between two
+    /// consecutive reads, then the total from the first read to the last.
+    Chain(Chain),
+}
+
+/// Where a chain of windows lies: from window `start`, `rounds` rounds of
+/// `period` windows each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Chain
+{
+    start: usize,
+    period: usize,
+    rounds: usize,
+}
+
+/// The most windows one round of a chain holds. `ktest.fault_round_trip`'s
+/// legs make two (four reads per round trip).
+const MAX_CHAIN_PERIOD: usize = 4;
 
 /// The line a division of the windows got furthest to and why it failed
 /// there.
@@ -226,28 +276,30 @@ struct Miss
 /// The division is the one in which every line's samples summarize to the
 /// line's own summary, trying for each run the most lines first.
 ///
+/// A benchmark that times the legs of one round trip reads the counter more
+/// than twice per iteration (`ktest.fault_round_trip placement=same`: the
+/// child's read, the handler's two, the child's again), so its windows are
+/// rounds of distinct sites repeated, a chain ([`Group::Chain`]), and its
+/// lines are every leg between two consecutive reads of a round, then the
+/// total from the round's first read to its last. Each leg's line takes the
+/// last `n` rounds' spans of that leg, the rounds before them its warm-up.
+/// Windows that read as a chain and divide no way as one are divided as runs
+/// of one window each.
+///
 /// # Errors
 /// No division of the windows into the lines' samples summarizes to every
 /// line: the pairing of the reads is not the program's, or a benchmark does
 /// not keep the last `n` windows of its loop.
 pub fn rows(lines: &[(Key, Summary)], windows: &[Window]) -> Result<Vec<Row>>
 {
-    let mut runs: Vec<Range<usize>> = Vec::new();
-    for (i, w) in windows.iter().enumerate()
-    {
-        let same = runs
-            .last()
-            .and_then(|run| windows.get(run.start))
-            .is_some_and(|first| first.site == w.site);
-        match runs.last_mut()
-        {
-            Some(run) if same => run.end = i.saturating_add(1),
-            _ => runs.push(i..i.saturating_add(1)),
-        }
-    }
+    let groups = groups(windows);
+    let runs = groups
+        .iter()
+        .filter(|g| matches!(g, Group::Loop(_)))
+        .count();
     let mut out = Vec::with_capacity(lines.len());
     let mut miss = Miss::default();
-    if divide(lines, 0, windows, &runs, &mut out, &mut miss)?
+    if divide(lines, 0, windows, &groups, &mut out, &mut miss)?
     {
         return Ok(out);
     }
@@ -255,10 +307,11 @@ pub fn rows(lines: &[(Key, Summary)], windows: &[Window]) -> Result<Vec<Row>>
         .get(miss.line)
         .map_or_else(|| "the lines".to_owned(), |(key, _)| key.to_string());
     bail!(
-        "{at}: no division of the program's {} windows ({} runs of one site) among its {} lines \
-         summarizes to every line: {}",
+        "{at}: no division of the program's {} windows ({} runs of one site, {} chains) among \
+         its {} lines summarizes to every line: {}",
         windows.len(),
-        runs.len(),
+        runs,
+        groups.len().saturating_sub(runs),
         lines.len(),
         miss.why
     )
@@ -276,18 +329,18 @@ impl Miss
     }
 }
 
-/// Give the first of `runs` to the most of `lines` (the program's lines
+/// Give the first of `groups` to the most of `lines` (the program's lines
 /// from index `first`) whose samples it holds, then the rest in turn.
 fn divide(
     lines: &[(Key, Summary)],
     first: usize,
     windows: &[Window],
-    runs: &[Range<usize>],
+    groups: &[Group],
     out: &mut Vec<Row>,
     miss: &mut Miss,
 ) -> Result<bool>
 {
-    let Some((run, rest)) = runs.split_first()
+    let Some((group, rest)) = groups.split_first()
     else
     {
         if lines.is_empty()
@@ -296,6 +349,11 @@ fn divide(
         }
         miss.note(first, || "no windows are left for it".to_owned());
         return Ok(false);
+    };
+    let run = match group
+    {
+        Group::Loop(run) => run,
+        &Group::Chain(chain) => return divide_chain(lines, first, windows, chain, rest, out, miss),
     };
     // The line counts whose samples fit the run with an equal warm-up each,
     // and that warm-up.
@@ -338,12 +396,8 @@ fn divide(
             let end = start
                 .checked_add(usize::try_from(summary.n)?)
                 .context("a window index out of range")?;
-            let mut samples: Vec<u64> = windows
-                .get(start..end)
-                .context("a run past the windows")?
-                .iter()
-                .map(|w| w.sample)
-                .collect();
+            let taken = windows.get(start..end).context("a run past the windows")?;
+            let mut samples: Vec<u64> = taken.iter().map(|w| w.sample).collect();
             let got = bench::summarize(&mut samples);
             if got.as_ref() != Some(summary)
             {
@@ -360,7 +414,7 @@ fn divide(
                 key: key.clone(),
                 summary: *summary,
                 warm_up,
-                windows: start..end,
+                windows: taken.to_vec(),
             });
             next = end;
         }
@@ -379,6 +433,227 @@ fn divide(
         out.truncate(mark);
     }
     Ok(false)
+}
+
+/// The groups a program's windows fall into, in order: each run of one
+/// site, and each chain of two or more rounds where the windows are runs of
+/// one window.
+fn groups(windows: &[Window]) -> Vec<Group>
+{
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    while let Some(first) = windows.get(at)
+    {
+        let end = (at..windows.len())
+            .find(|&i| windows.get(i).is_none_or(|w| w.site != first.site))
+            .unwrap_or(windows.len());
+        if end > at.saturating_add(1)
+        {
+            out.push(Group::Loop(at..end));
+            at = end;
+        }
+        else if let Some((period, rounds)) = chain_at(windows, at)
+        {
+            out.push(Group::Chain(Chain {
+                start: at,
+                period,
+                rounds,
+            }));
+            at = at.saturating_add(period.saturating_mul(rounds));
+        }
+        else
+        {
+            out.push(Group::Loop(at..end));
+            at = end;
+        }
+    }
+    out
+}
+
+/// The shortest chain starting at window `at`: its period, of distinct
+/// sites, and its rounds, at least two; `None` when none starts there.
+fn chain_at(windows: &[Window], at: usize) -> Option<(usize, usize)>
+{
+    (2..=MAX_CHAIN_PERIOD).find_map(|period| {
+        let round = windows.get(at..at.checked_add(period)?)?;
+        let distinct = round.iter().enumerate().all(|(i, w)| {
+            round
+                .iter()
+                .skip(i.saturating_add(1))
+                .all(|o| o.site != w.site)
+        });
+        if !distinct
+        {
+            return None;
+        }
+        let repeated = (at.checked_add(period)?..windows.len())
+            .take_while(|&i| {
+                let earlier = i.checked_sub(period).and_then(|e| windows.get(e));
+                windows
+                    .get(i)
+                    .zip(earlier)
+                    .is_some_and(|(w, e)| w.site == e.site)
+            })
+            .count();
+        let rounds = repeated.checked_div(period)?.checked_add(1)?;
+        (rounds >= 2).then_some((period, rounds))
+    })
+}
+
+/// The spans of every leg of a chain of `rounds` rounds of `period`
+/// windows from window `start`, by leg: the `2 * period - 1` spans between
+/// consecutive reads of a round, then the total from its first read to its
+/// last, each a [`Window`] per round.
+///
+/// `None` when the counter ran backwards across a span, which no leg a
+/// benchmark reports does: the windows are no chain.
+///
+/// # Errors
+/// The chain runs past the windows.
+fn chain_legs(windows: &[Window], chain: Chain) -> Result<Option<Vec<Vec<Window>>>>
+{
+    let Chain {
+        start,
+        period,
+        rounds,
+    } = chain;
+    let reads_per_round = period
+        .checked_mul(2)
+        .context("a chain period out of range")?;
+    let mut legs: Vec<Vec<Window>> = vec![Vec::with_capacity(rounds); reads_per_round];
+    for round in 0..rounds
+    {
+        let from = round
+            .checked_mul(period)
+            .and_then(|r| r.checked_add(start))
+            .context("a window index out of range")?;
+        let round_windows = from
+            .checked_add(period)
+            .and_then(|to| windows.get(from..to))
+            .context("a chain past the windows")?;
+        let reads: Vec<(usize, u64, u64)> = round_windows
+            .iter()
+            .flat_map(|w| {
+                [
+                    (w.open, w.site.0, w.values.0),
+                    (w.close, w.site.1, w.values.1),
+                ]
+            })
+            .collect();
+        let spans = reads
+            .windows(2)
+            .filter_map(|pair| match *pair
+            {
+                [open, close] => Some((open, close)),
+                _ => None,
+            })
+            .chain(reads.first().copied().zip(reads.last().copied()));
+        for (leg, (open, close)) in legs.iter_mut().zip(spans)
+        {
+            let Ok(window) = Window::between(open, close)
+            else
+            {
+                return Ok(None);
+            };
+            leg.push(window);
+        }
+    }
+    Ok(Some(legs))
+}
+
+/// Give a chain ([`Group::Chain`]) to the next `2 * period` of `lines`, one
+/// leg each, then `rest` to the lines after them; failing that, divide the
+/// chain's windows as runs of one window each.
+fn divide_chain(
+    lines: &[(Key, Summary)],
+    first: usize,
+    windows: &[Window],
+    chain: Chain,
+    rest: &[Group],
+    out: &mut Vec<Row>,
+    miss: &mut Miss,
+) -> Result<bool>
+{
+    let Chain {
+        start,
+        period,
+        rounds,
+    } = chain;
+    let legs = chain_legs(windows, chain)?.unwrap_or_default();
+    let mark = out.len();
+    let mut kept = !legs.is_empty() && legs.len() <= lines.len();
+    if legs.is_empty()
+    {
+        miss.note(first, || {
+            format!("the chain of windows from {start} has a read before an earlier one's value")
+        });
+    }
+    else if !kept
+    {
+        miss.note(first, || {
+            format!(
+                "the chain of windows from {start} has {} legs, past the lines left",
+                legs.len()
+            )
+        });
+    }
+    for (line, ((key, summary), leg)) in (first..).zip(lines.iter().zip(&legs))
+    {
+        if !kept
+        {
+            break;
+        }
+        let n = usize::try_from(summary.n)?;
+        let Some(warm_up) = leg.len().checked_sub(n)
+        else
+        {
+            miss.note(line, || {
+                format!("the chain of windows from {start} holds too few rounds")
+            });
+            kept = false;
+            break;
+        };
+        let taken = leg.get(warm_up..).context("a chain leg past its rounds")?;
+        let mut samples: Vec<u64> = taken.iter().map(|w| w.sample).collect();
+        let got = bench::summarize(&mut samples);
+        if got.as_ref() != Some(summary)
+        {
+            miss.note(line, || {
+                format!(
+                    "the chain of windows from {start}: leg {} of its last {n} rounds \
+                     summarizes to {got:?}, not to the line's {summary:?}",
+                    line.saturating_sub(first)
+                )
+            });
+            kept = false;
+            break;
+        }
+        out.push(Row {
+            key: key.clone(),
+            summary: *summary,
+            warm_up,
+            windows: taken.to_vec(),
+        });
+    }
+    if kept
+        && divide(
+            lines.get(legs.len()..).unwrap_or_default(),
+            first.saturating_add(legs.len()),
+            windows,
+            rest,
+            out,
+            miss,
+        )?
+    {
+        return Ok(true);
+    }
+    out.truncate(mark);
+    let end = start.saturating_add(period.saturating_mul(rounds));
+    let singles: Vec<Group> = (start..end)
+        .map(|i| Group::Loop(i..i.saturating_add(1)))
+        .chain(rest.iter().cloned())
+        .collect();
+    divide(lines, first, windows, &singles, out, miss)
 }
 
 #[cfg(test)]
@@ -422,12 +697,14 @@ R 1000 2 23
                     open: 0,
                     close: 1,
                     site: (0x1000, 0x1000),
+                    values: (10, 15),
                     sample: 5
                 },
                 Window {
                     open: 2,
                     close: 4,
                     site: (0x1000, 0x1000),
+                    values: (19, 23),
                     sample: 4
                 },
             ]
@@ -502,6 +779,7 @@ R 1000 1 14
             open: 0,
             close: 1,
             site: (site, site + 8),
+            values: (0, sample),
             sample,
         }
     }
@@ -526,8 +804,8 @@ R 1000 1 14
         ];
         let got = rows(&lines, &ws).unwrap();
         assert_eq!(got.len(), 2);
-        assert_eq!(got.first().unwrap().windows, 0..3);
-        assert_eq!(got[1].windows, 3..5);
+        assert_eq!(got.first().unwrap().windows, ws[0..3]);
+        assert_eq!(got[1].windows, ws[3..5]);
     }
 
     #[test]
@@ -542,9 +820,96 @@ R 1000 1 14
             (key("c"), summary(&[9, 9])),
         ];
         let got = rows(&lines, &ws).unwrap();
-        let spans: Vec<(usize, Range<usize>)> =
-            got.iter().map(|r| (r.warm_up, r.windows.clone())).collect();
-        assert_eq!(spans, [(2, 2..5), (2, 7..9), (0, 9..11)]);
+        let spans: Vec<(usize, &[Window])> = got
+            .iter()
+            .map(|r| (r.warm_up, r.windows.as_slice()))
+            .collect();
+        assert_eq!(spans, [(2, &ws[2..5]), (2, &ws[7..9]), (0, &ws[9..11])]);
+    }
+
+    /// The windows of `rounds`, each the four reads of one round trip
+    /// (values from a counter starting at 0, the reads at sites 1 to 4), as
+    /// `windows` pairs them: the first two reads, then the last two.
+    fn chain(rounds: &[[u64; 4]]) -> Vec<Window>
+    {
+        let mut ws = Vec::new();
+        let mut at = 0u64;
+        let mut index = 0usize;
+        for legs in rounds
+        {
+            let mut reads = Vec::new();
+            for (site, leg) in (1u64..).zip([0].iter().chain(&legs[..3]))
+            {
+                at += leg;
+                reads.push((index, site, at));
+                index += 1;
+            }
+            ws.push(Window::between(reads[0], reads[1]).unwrap());
+            ws.push(Window::between(reads[2], reads[3]).unwrap());
+            at += legs[3];
+        }
+        ws
+    }
+
+    // Defect caught: a benchmark whose loop reads the counter four times per
+    // iteration (fault_round_trip's legs) divided as runs of one site, each
+    // one window long, so no division held and no row of it was accounted.
+    #[test]
+    fn a_chain_of_reads_gives_each_leg_and_the_total_its_row()
+    {
+        // One warm-up round trip, then three; then a loop line of its own site.
+        let trips = [
+            [50, 60, 70, 9],
+            [5, 10, 20, 9],
+            [6, 11, 21, 9],
+            [5, 12, 20, 9],
+        ];
+        let ws = [chain(&trips), at(9, &[3, 3])].concat();
+        let lines = [
+            (key("f leg=delivery"), summary(&[5, 6, 5])),
+            (key("f leg=handler"), summary(&[10, 11, 12])),
+            (key("f leg=resume"), summary(&[20, 21, 20])),
+            (key("f leg=total"), summary(&[35, 38, 37])),
+            (key("g"), summary(&[3, 3])),
+        ];
+        let got = rows(&lines, &ws).unwrap();
+        let spans: Vec<(usize, Vec<u64>)> = got
+            .iter()
+            .map(|r| (r.warm_up, r.windows.iter().map(|w| w.sample).collect()))
+            .collect();
+        assert_eq!(
+            spans,
+            [
+                (1, vec![5, 6, 5]),
+                (1, vec![10, 11, 12]),
+                (1, vec![20, 21, 20]),
+                (1, vec![35, 38, 37]),
+                (0, vec![3, 3]),
+            ]
+        );
+        // The handler leg spans the first window's closing read to the
+        // second's opening one, the total the round's first read to its last.
+        let handler = &got[1].windows[0];
+        assert_eq!((handler.open, handler.close), (5, 6));
+        let total = &got[3].windows[0];
+        assert_eq!((total.open, total.close), (4, 7));
+    }
+
+    // Defect caught: windows that only look like a chain (two loops of one
+    // window each, alternating) refused instead of divided as runs.
+    #[test]
+    fn windows_that_divide_as_no_chain_divide_as_runs()
+    {
+        let ws = chain(&[[4, 1, 7, 1], [4, 1, 7, 1]]);
+        let lines = [
+            (key("a"), summary(&[4])),
+            (key("b"), summary(&[7])),
+            (key("c"), summary(&[4])),
+            (key("d"), summary(&[7])),
+        ];
+        let got = rows(&lines, &ws).unwrap();
+        assert_eq!(got.len(), 4);
+        assert_eq!(got[3].windows[0].sample, 7);
     }
 
     #[test]

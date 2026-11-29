@@ -58,6 +58,7 @@ mod crash_log;
 mod debug_stub;
 mod diag;
 mod disk;
+mod embeds;
 mod error;
 mod esp;
 mod fat;

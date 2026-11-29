@@ -2357,7 +2357,8 @@ behind the other, with no MSI-X vectors, on its wired interrupt line. In the two
 tears down the mount of a disk removed behind a port and mounts it again when it is added again,
 gives the data role to that disk back at its location and not to a copy of it added at another,
 and ends at the loss of its root filesystem's driver and of the boot disk. The command stages and
-unstages its own files on the current sysroot, a debug-profile build. It bounds each boot to its
+unstages its own files on the current sysroot, a debug-profile build, and refuses one that stages a
+harness svcmgr launches, which would run beside the fixture. It bounds each boot to its
 markers by five minutes, the fixture's probes and the disk's bind by three minutes after each
 hot-add, and the removal by one minute from `device_del`; it has no boot budget. The boots are the
 hotplug device cell (Device surfaces above).
@@ -2750,10 +2751,11 @@ with `cargo xtask kani --component <crate> --harness <name>` before the first pu
 under the limit the command sets on every process of the run: 12 GiB of address space, the share of
 the 16 GB of CI's `kani` runner ([GitHub's standard Linux runner for a public
 repository](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)) that leaves
-4 GB to the runner's own processes. A fit under it locally does not yet prove a fit on the runner: a
-harness has passed locally well under the limit and run out of memory on the runner under the same
-limit ([#1614](https://github.com/kottlerg/seraph/issues/1614)); a harness the limit ends in CI is
-made to fit as one it ends locally is. A run that the limit ends (an allocation failure, or a
+4 GB to the runner's own processes. The command builds the program the runner builds: it turns
+incremental compilation off, as CI's job does, since rustc inlines only without it and the inlining
+decides the program's size (a harness that validates UTF-8 made a program five times larger on the
+runner than in an incremental local build). A harness the limit ends in CI is made to fit as one
+it ends locally is. A run that the limit ends (an allocation failure, or a
 process killed) or that does not finish MUST be made to fit before the harness is pushed, by smaller
 bounds that still cover the property or by the induction form of the parser proofs below. Beside the
 memory limit, each harness has a time limit: the command stops a harness's CBMC after 10 minutes of

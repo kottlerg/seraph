@@ -644,10 +644,9 @@ fn account_boot(
         for row in rows.iter().filter(|r| gates(BenchMode::Icount, &r.key))
         {
             let reference = references.get(&row.key).copied();
-            let taken = ws.get(row.windows.clone()).context("a row's windows")?;
             let path = account_row(
                 record,
-                taken,
+                &row.windows,
                 row,
                 reference,
                 resolver,

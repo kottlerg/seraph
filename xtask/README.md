@@ -1474,7 +1474,12 @@ It kills QEMU after each boot, then removes the staged files and repacks the ima
 again, whatever the outcome. [docs/testing.md](../docs/testing.md#pci-express-hotplug-hotplug-case)
 § PCI Express hotplug lists what the fixture checks.
 
-It requires a populated sysroot:
+It requires a populated sysroot in its default staging. A harness svcmgr launches (`svctest`,
+`usertest`, `ubench`) whose recipe is staged in `config/svcmgr/services/` would run beside the
+fixture in every boot: its phases look up paths at `/` while a storage boot stops the root mount's
+driver, and its failure shuts the system down before the host has read the loss it waits for. The
+case refuses such a sysroot before it stages anything, naming the harness;
+`cargo xtask mkdisk --arch <a>` restores the default staging.
 
 ```sh
 cargo xtask build [--arch x86_64|riscv64]
@@ -1727,24 +1732,27 @@ For each selected crate it runs `cargo kani --tests -p <package>` (with `--harne
 which builds the crate in its host test configuration, as `cargo xtask test` does, and verifies each
 harness with Kani's unwinding assertions on. It runs `cargo kani` under `prlimit --as` (util-linux),
 which holds each process of the run (`cargo`, the Kani compiler, and the CBMC of each harness, which
-Kani runs one at a time) to 12 GiB of address space (`MEMORY_LIMIT_GIB`). The limit derives from the
-runner CI's `kani` jobs run on (`ubuntu-latest` for a public repository: 4 vCPUs, 16 GB), leaving
-4 GB to the runner's own processes, so a harness whose CBMC needs more fails, named as out of memory
-under the limit, where without it the runner would be shut down with no verdict. It prints Kani's
-output as it comes and judges it as well as Kani's verdict: the crate fails when `cargo kani` exits
-unsuccessfully, when a harness's verdict is not `SUCCESSFUL`, when a harness has an `UNDETERMINED`
-check or a `FAILURE` check (a `#[kani::should_panic]` harness's expected panics aside, which Kani's
-verdict names), and when Kani's closing summary is missing, counts a failure or no harness, or
-counts other harnesses than reported a verdict; a harness that Kani starts and prints no verdict for
-fails too. Kani stops each harness's CBMC after `HARNESS_TIME_LIMIT_SECS` (600 s) of
-wall-clock time, given as its unstable `--harness-timeout` (with `-Z unstable-options`), and goes
-on with the next harness; the command fails such a harness as over budget, naming it and the limit
-([docs/testing.md](../docs/testing.md#bounded-verification) § Bounded verification). Every
-selected crate runs, and the command then prints a table of every harness, by package and path,
-with its verdict and verification time, then the same table of the ten slowest, slowest first, then
-each crate's harness count and the sum of its harnesses' verification times, which size `SHARDS`
-(a `--shard` run labels the crate with its shard, `<package> K/N`, the sum being that shard's),
-and fails naming each crate that failed.
+Kani runs one at a time) to 12 GiB of address space (`MEMORY_LIMIT_GIB`). It runs `cargo kani` with
+`CARGO_INCREMENTAL=0` (`KANI_ENV`), as CI's job runs it: rustc's MIR inliner runs only in a build
+that is not incremental, and the inlining shapes the program CBMC checks, so an incremental build,
+Cargo's default on a development host, makes a smaller program than the runner's. The limit derives
+from the runner CI's `kani` jobs run on (`ubuntu-latest` for a public repository: 4 vCPUs, 16 GB),
+leaving 4 GB to the runner's own processes, so a harness whose CBMC needs more fails, named as out
+of memory under the limit, where without it the runner would be shut down with no verdict. It prints
+Kani's output as it comes and judges it as well as Kani's verdict: the crate fails when `cargo kani`
+exits unsuccessfully, when a harness's verdict is not `SUCCESSFUL`, when a harness has an
+`UNDETERMINED` check or a `FAILURE` check (a `#[kani::should_panic]` harness's expected panics
+aside, which Kani's verdict names), and when Kani's closing summary is missing, counts a failure or
+no harness, or counts other harnesses than reported a verdict; a harness that Kani starts and prints
+no verdict for fails too. Kani stops each harness's CBMC after `HARNESS_TIME_LIMIT_SECS` (600 s) of
+wall-clock time, given as its unstable `--harness-timeout` (with `-Z unstable-options`), and goes on
+with the next harness; the command fails such a harness as over budget, naming it and the limit
+([docs/testing.md](../docs/testing.md#bounded-verification) § Bounded verification). Every selected
+crate runs, and the command then prints a table of every harness, by package and path, with its
+verdict and verification time, then the same table of the ten slowest, slowest first, then each
+crate's harness count and the sum of its harnesses' verification times, which size `SHARDS` (a
+`--shard` run labels the crate with its shard, `<package> K/N`, the sum being that shard's), and
+fails naming each crate that failed.
 
 CI's `kani` jobs (`.github/workflows/kani.yml`) run the command. Their `plan` job runs `--plan` with
 `--github-output`, and with `--skip-passed` unless a dispatch's `kani-prove-all` input asks for
@@ -2141,7 +2149,8 @@ ktest is regenerated with:
 ```
 cargo xtask build --arch <a> [--release] --ktest-bench-only
 cargo xtask mkdisk --arch <a> --harness ktest
-cargo xtask run --arch <a> --icount --cpus 1 --runs 1 --save-logs target/pa-ref/<a>-<profile>
+cargo xtask run --arch <a> --icount --cpus 1 --runs 1 --timeout 300 \
+    --save-logs target/pa-ref/<a>-<profile>
 cargo xtask build --arch <a> [--release] --ktest-bench-only --limited-debug kernel,ktest
 cargo xtask mkdisk --arch <a> --harness ktest
 cargo xtask path-account trace --arch <a> [--release] --reference target/pa-ref/<a>-<profile>/*.log
@@ -2152,7 +2161,7 @@ and one of the userspace rows with:
 ```
 cargo xtask build --arch <a> [--release]
 cargo xtask mkdisk --arch <a> --harness init --ubench
-cargo xtask run --arch <a> --icount --cpus 1 --runs 1 --display framebuffer \
+cargo xtask run --arch <a> --icount --cpus 1 --runs 1 --display framebuffer --timeout 1200 \
     --save-logs target/pa-ref/user-<a>-<profile>
 cargo xtask build --arch <a> [--release] --limited-debug all
 (the same mkdisk and staging)
@@ -2196,7 +2205,12 @@ accounts the record offline:
    iterations included, which it does not keep: the windows of one loop are divided among its
    result lines in order, each line taking an equal warm-up and then its `n` samples, and the
    division must give each line exactly its summary (`n`, `min`, `p50`, `p90`, `p99`,
-   `max`).
+   `max`). A benchmark that times the legs of one round trip reads the counter more than twice
+   per iteration (`ktest.fault_round_trip placement=same`: the child, the handler twice, the
+   child again), so its windows repeat a round of distinct sites, a chain: its lines are each leg
+   between two consecutive reads of a round, then the total from the round's first read to its
+   last, each taking the last `n` rounds' spans of its leg. Windows that read as a chain and
+   divide no way as one are divided as loops of one window each.
 3. **Checks.** Each window of a gated line (`bench-check`'s gating rows of the icount mode)
    must retire exactly its sample: its instructions, less the attempts the counter did not
    count. Its p50 must lie within the gate's band of the reference count. The account takes the
@@ -2429,7 +2443,7 @@ It runs every `commit-check` rule on the PR's commits (`origin/<base>..<head>`),
 | `pr-refs-unread` | warning | Every `#N` after the start of a `Refs` list on its body line is read as a referenced Issue (a line with the word but no list, such as a rule name or prose, is not checked): one the `Refs` list does not reach, because other text stands between it and the number before it, is named with its line, since its ticks and state go unchecked. A reference into another repository is not counted. |
 | `pr-closing-in-prose` | warning | No closing reference stands inside a sentence: a closing keyword before an Issue reference closes that Issue when the PR merges, whatever the sentence says and even inside backticks. A line of closing references alone (`Fixes #N`), with or without a list or quote marker before it, is the intended form. |
 | `pr-validation` | error | The body has a `## Validation` section that names a validated head: the first word of that section that is a commit hash in the clone, the words of a quoted `compare-images` verdict line or report path aside, since they name the base commit before the head (docs/conventions.md § PR-body checklist discipline). |
-| `pr-validated-head` | error | The validated head is the PR head; or it is a commit of the branch (one the head holds and the base branch does not), the section says the delta since it is documentation or comments only (a phrase that pairs `only` with comments, Markdown, or documentation, such as `comment-only`, `Markdown only`, or `only in comments`, not after a `not` within three words and outside a template placeholder `<…>`; whether the phrase is about the delta stays with the auditor), and `git diff <validated> <head>` alters, Markdown (`*.md` in any letter case) aside, only comment lines and no file a build embeds ([docs/testing.md](../docs/testing.md) § Coverage tiers). A binary change, a mode change, and any non-blank line of a file type whose comment syntax the command does not know (it knows Rust, TOML, YAML, and shell) count as changes. When a merge of the base branch lies between the two heads, the command compares the PR's own change at each, `git diff <merge base> <validated>` and `git diff <merge base> <head>`, as multisets of changed lines per file, whitespace included, instead of the delta: they must differ only in comment or Markdown lines and in no file a build embeds, two binary changes agree only when their `index` lines match (the same blobs before and after, and the same mode), a change to a final newline alone is a change, as is a different mode for a file the PR adds or deletes at both heads (an added or deleted file is otherwise judged by its lines, so a file of comments alone stays comment-only), each difference is reported with the head it stands at; a line the PR reordered or moved within its own files since the validated head, which the multisets cannot see, is read from `git diff <validated> <head>` over those files less the sync's incoming diff, and a code line of it in a file whose own change compares equal is reported as moved or reordered; and the section must say the delta is documentation or comments only when the two differ at all. |
+| `pr-validated-head` | error | The validated head is the PR head; or it is a commit of the branch (one the head holds and the base branch does not), the section says the delta since it is documentation or comments only (a phrase that pairs `only` with comments, Markdown, or documentation, such as `comment-only`, `Markdown only`, or `only in comments`, not after a `not` within three words and outside a template placeholder `<…>`; whether the phrase is about the delta stays with the auditor), and `git diff <validated> <head>` alters, Markdown (`*.md` in any letter case) aside, only comment lines and no file a build embeds (a path a tracked Rust source at the head names as the literal argument of an `include_str!` or `include_bytes!` call outside comments and literals, resolved against that source's directory; [docs/testing.md](../docs/testing.md) § Coverage tiers). A binary change, a mode change, and any non-blank line of a file type whose comment syntax the command does not know (it knows Rust, TOML, YAML, and shell) count as changes. When a merge of the base branch lies between the two heads, the command compares the PR's own change at each, `git diff <merge base> <validated>` and `git diff <merge base> <head>`, as multisets of changed lines per file, whitespace included, instead of the delta: they must differ only in comment or Markdown lines and in no file a build embeds, two binary changes agree only when their `index` lines match (the same blobs before and after, and the same mode), a change to a final newline alone is a change, as is a different mode for a file the PR adds or deletes at both heads (an added or deleted file is otherwise judged by its lines, so a file of comments alone stays comment-only), each difference is reported with the head it stands at; a line the PR reordered or moved within its own files since the validated head, which the multisets cannot see, is read from `git diff <validated> <head>` over those files less the sync's incoming diff, and a code line of it in a file whose own change compares equal is reported as moved or reordered; and the section must say the delta is documentation or comments only when the two differ at all. |
 | `pr-validated-sync` | warning | No merge of the base branch lies between a validated head that passes `pr-validated-head` and the PR head. After one the body states that the incoming diff touches none of the PR's files, or that its change to them is comment-only (§ Syncing with `master`, which judges the incoming diff restricted to the PR's files); a reader decides the overlap and the kind of that restricted diff, the command cannot. |
 | `pr-milestone` | error | The pull request carries no milestone (§ Milestones). |
 | `pr-closes-rolling` | error | The PR closes no rolling follow-up Issue (§ Follow-up Issues). |

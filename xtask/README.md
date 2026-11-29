@@ -2649,12 +2649,14 @@ In each item, a backticked span holding a `/` and no whitespace, and not beginni
 of the running system's namespace), is a path: a tracked file, or a tracked directory, which
 stands for the files under it. Only text files count (git's test: no NUL
 byte in the first 8000 bytes), so binary fuzz seeds drop out. A path that names nothing tracked,
-and a link to a document that does not exist, is `unresolved`. A backticked identifier, or the last
-segment of a `::` path, found as a word in none of its item's files is `unlocated`: a hint for the
-document lens, not an error. The audit's scope is the files of the Mitigations and Fuzz targets
-and proof harnesses items, in order of first reference. A Mitigations item that names no file is
-`unanchored`. A section with an unanchored or unresolved item is incomplete, and the command
-refuses to print its summary without `--allow-incomplete`.
+a link to a document that does not exist, and, in a Mitigations or Fuzz targets and proof
+harnesses block, a bare file name (a span with no `/` and no whitespace whose extension is one of
+`FILE_EXTENSIONS`, a source, linker script, build or document file) are `unresolved`. A backticked
+identifier, or the last segment of a `::` path, found as a word in none of its item's files is
+`unlocated`: a hint for the document lens, not an error. The audit's scope is the files of the
+Mitigations and Fuzz targets and proof harnesses items, in order of first reference. A Mitigations
+item that names no file is `unanchored`. A section with an unanchored or unresolved item is
+incomplete, and the command refuses to print its summary without `--allow-incomplete`.
 
 The files are packed into shards in that order, never split: a shard holds at most 6 files
 (`MAX_SHARD_FILES`) and 2500 lines (`MAX_SHARD_LINES`), a file that does not fit opens the next

@@ -479,8 +479,8 @@ cargo xtask run --arch x86_64 --parallel 4 --runs 100 \
 **Output**: one line per completed run, plus a summary block. Logs for
 non-passing runs are preserved under `target/xtask/run/` as
 `OK-<run>.log`, `RESET-<run>.log`, `FAIL-<run>.log`, `HANG-<run>.log`, `ERR-<run>.log`, or
-`QEMU-CRASH-<run>.log`. PASS
-logs are discarded there (`--save-logs` keeps a copy of every log elsewhere). Beside each log it
+`QEMU-CRASH-<run>.log`. PASS logs are discarded there (`--save-logs` keeps a copy of every log
+elsewhere). Beside each log it
 keeps, in either place, whose log holds a crash-report block, a run writes the block's symbolized
 report, `cargo xtask symbolize --log`'s output against the current sysroot and symbols store, as
 `<name>.crash.txt` for `<name>.log`, and removes a stale `<name>.crash.txt` of a log without one; it

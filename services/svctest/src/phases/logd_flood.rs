@@ -282,35 +282,41 @@ impl Window
         }
     }
 
-    /// Whether every `hold` sink not `off` is served, by one `SINK_LIST`
-    /// walk, or the failure.
+    /// Whether every `hold` sink not `off` is served ([`hold_sinks_served`]).
     fn hold_sinks_served(&self) -> Result<bool, String>
     {
-        let ipc_buf = std::os::seraph::current_ipc_buf();
-        let mut served = true;
-        for index in 0u64..
-        {
-            let msg = list_request(index);
-            // SAFETY: ipc_buf is this thread's registered IPC buffer page.
-            let reply = unsafe {
-                ipc::ipc_call_timeout(self.control, &msg, ipc_buf, log::LOG_CALL_TIMEOUT_MS)
-            }
-            .map_err(|e| format!("logd_flood: SINK_LIST not answered ({e})"))?;
-            let Some((sink, more)) = decode_list_reply(&reply)
-                .map_err(|status| format!("logd_flood: SINK_LIST refused ({status:#x})"))?
-            else
-            {
-                break;
-            };
-            let holds = core::str::from_utf8(sink.settings).is_ok_and(text_holds);
-            served &= !holds || sink.state == SINK_SERVED;
-            if !more
-            {
-                break;
-            }
-        }
-        Ok(served)
+        hold_sinks_served(self.control, "logd_flood")
     }
+}
+
+/// Whether every `hold` sink not `off` is served, neither stalled nor
+/// unserved, by one `SINK_LIST` walk on `control`, a `logd.control` SEND,
+/// or the failure, which names `phase`.
+pub(super) fn hold_sinks_served(control: u64, phase: &str) -> Result<bool, String>
+{
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let mut served = true;
+    for index in 0u64..
+    {
+        let msg = list_request(index);
+        // SAFETY: ipc_buf is this thread's registered IPC buffer page.
+        let reply =
+            unsafe { ipc::ipc_call_timeout(control, &msg, ipc_buf, log::LOG_CALL_TIMEOUT_MS) }
+                .map_err(|e| format!("{phase}: SINK_LIST not answered ({e})"))?;
+        let Some((sink, more)) = decode_list_reply(&reply)
+            .map_err(|status| format!("{phase}: SINK_LIST refused ({status:#x})"))?
+        else
+        {
+            break;
+        };
+        let holds = core::str::from_utf8(sink.settings).is_ok_and(text_holds);
+        served &= !holds || sink.state == SINK_SERVED;
+        if !more
+        {
+            break;
+        }
+    }
+    Ok(served)
 }
 
 /// Run the probe with no flood and under it (see the module documentation).

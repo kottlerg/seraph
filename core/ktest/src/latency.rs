@@ -502,6 +502,7 @@ impl Measured
             .first
             .filter(|&(t0, _)| t0 <= issue_by)
             .map(|(_, t1)| t1.saturating_sub(self.start));
+        self.conclusive_calls = u32::from(!self.inconclusive);
     }
 
     /// The measure of a call whose kernel opens an interrupt window near
@@ -914,7 +915,7 @@ pub fn attempt_until_acked(
         log_attempt(&m);
         max_wait_us = max_wait_us.max(m.max_wait_us);
         let (acked, inconclusive) = (m.acked_inside, m.inconclusive);
-        conclusive = conclusive.saturating_add(m.conclusive_calls);
+        conclusive = conclusive.saturating_add(u32::from(!inconclusive));
         last = Some(Measured {
             max_wait_us,
             conclusive_calls: conclusive,

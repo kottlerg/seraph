@@ -282,7 +282,10 @@ pub const PERCPU_RETURN_WORK_OFFSET: usize = core::mem::offset_of!(PerCpuData, r
 pub mod return_work
 {
     /// The running thread may be `Exited`: a commit of `Exited` found it
-    /// `current` on this CPU (`sched::running_thread_stopped`).
+    /// `current` on this CPU (`sched::running_thread_stopped`); or it may be
+    /// marked to leave this CPU, stopped, held or moved by its affinity: a
+    /// direct-map store ended between batches for that
+    /// (`sched::leave_if_marked`).
     pub const STOPPED: u32 = 1 << 0;
     /// This CPU's deferred-reclaim stack may hold an object
     /// (`cap::object::push_deferred_reclaim`).

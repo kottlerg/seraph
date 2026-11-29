@@ -8,7 +8,7 @@
 //!
 //! Threads are spliced in at construction ([`register`]) and removed at dealloc
 //! ([`unregister`]), both under [`THREAD_REGISTRY_LOCK`]. The softlockup
-//! watchdog walks it ([`try_for_each`]) to enumerate `Blocked` waiters that the
+//! watchdog walks it ([`try_walk_batch`]) to enumerate `Blocked` waiters that the
 //! per-CPU `current` dump cannot reach: the lost-wakeup victim in #351 is a
 //! `Blocked` thread referenced only by the IPC object it parked on, invisible
 //! to a `current`-only dump. Object teardown walks it ([`for_each`]) to find
@@ -25,8 +25,9 @@
 //!
 //! A registry holds as many threads as memory backs, so no walk holds the lock
 //! for more than one batch ([`REGISTRY_BATCH_COST`]): between batches it
-//! releases the lock, and a walk made by a syscall opens an
-//! `interrupt_window`. The walk keeps its place in a cursor that
+//! releases the lock, a walk made by a syscall opens an `interrupt_window`,
+//! and a watchdog walk, which runs in interrupt context, takes one batch per
+//! call and resumes at a later tick ([`TryWalk`]). The walk keeps its place in a cursor that
 //! [`unregister`] moves past the thread it unlinks
 //! ([`super::registry_list`]), so a walk visits every thread registered for
 //! its whole span once, and none after its unregister, whatever registers and
@@ -40,7 +41,7 @@
 
 #![cfg(not(test))]
 
-use super::registry_list::{Cursor, RegistryLinks, RegistryList, RegistryNode, Step};
+use super::registry_list::{BatchEnd, Cursor, RegistryLinks, RegistryList, RegistryNode};
 use super::thread::ThreadControlBlock;
 use crate::sync::Spinlock;
 
@@ -153,7 +154,7 @@ pub unsafe fn unregister(tcb: *mut ThreadControlBlock)
     unsafe { THREAD_REGISTRY_LOCK.unlock_raw(saved) };
 }
 
-/// How a walk ended.
+/// How a blocking walk ([`for_each`]) ended.
 #[derive(PartialEq, Eq)]
 enum WalkEnd
 {
@@ -161,86 +162,103 @@ enum WalkEnd
     Complete,
     /// It met a cycle.
     Cycle,
-    /// A non-blocking walk found the lock contended between two batches.
-    Contended,
 }
 
 /// Walk the registry from its head with `cursor`, attached by the caller
 /// under the held lock, calling `f` on every thread, a batch of
 /// [`REGISTRY_BATCH_COST`] at a time. Between batches `between` releases
 /// the lock (its argument is the `lock_raw` flags), does what the walk
-/// allows without it, and returns the flags of a new hold, or `None` when it
-/// could not take the lock again; the walk then ends `Contended`, holding
-/// nothing. Otherwise the walk returns with the lock held and its flags in
-/// `saved`.
+/// allows without it, and returns the flags of a new hold. The walk returns
+/// with the lock held and its flags in `saved`.
 ///
 /// # Safety
 /// The caller holds [`THREAD_REGISTRY_LOCK`] with flags `saved`, and
 /// `cursor` is attached to the registry. `between` releases the lock
-/// passed to it and returns holding it again, or holding nothing on `None`.
+/// passed to it and returns holding it again.
 unsafe fn walk_batched(
     cursor: *mut Cursor<ThreadControlBlock>,
     saved: &mut u64,
     mut f: impl FnMut(*mut ThreadControlBlock) -> Visit,
-    mut between: impl FnMut(u64) -> Option<u64>,
+    mut between: impl FnMut(u64) -> u64,
 ) -> WalkEnd
 {
-    let mut spent = 0u32;
     loop
     {
-        // SAFETY: the lock is held and the cursor attached (contract).
-        if spent >= REGISTRY_BATCH_COST && unsafe { RegistryList::has_next(cursor) }
+        // A node a step returns is registered, and stays so while the lock is
+        // held, so `f` is given a valid TCB.
+        // SAFETY: the lock is held for the batch and the cursor attached
+        // (contract); `f` is the caller's visit, which registers and
+        // unregisters nothing.
+        match unsafe { RegistryList::walk_batch(cursor, REGISTRY_BATCH_COST, |tcb| f(tcb).cost()) }
         {
-            spent = 0;
-            let Some(flags) = between(*saved)
-            else
-            {
-                return WalkEnd::Contended;
-            };
-            *saved = flags;
-        }
-        // SAFETY: as above.
-        match unsafe { RegistryList::step(cursor) }
-        {
-            Step::Node(tcb) =>
-            {
-                // A node a step returns is registered, and stays so while the
-                // lock is held, so `f` is given a valid TCB.
-                spent = spent.saturating_add(f(tcb).cost());
-            }
-            Step::End => return WalkEnd::Complete,
-            Step::Cycle => return WalkEnd::Cycle,
+            BatchEnd::More => *saved = between(*saved),
+            BatchEnd::End => return WalkEnd::Complete,
+            BatchEnd::Cycle => return WalkEnd::Cycle,
         }
     }
 }
 
-/// The cursor of the non-blocking walk ([`try_for_each`]), in static
-/// storage so that a walk which finds the lock contended between two batches
-/// can return without the lock and leave it attached: an attached cursor
-/// stays valid wherever it is, since [`unregister`] moves it off a thread it
-/// unlinks. Owned by the holder of [`TRY_WALK_BUSY`]; its fields are reached
-/// under [`THREAD_REGISTRY_LOCK`].
-static mut TRY_WALK_CURSOR: Cursor<ThreadControlBlock> = Cursor::new();
+/// A non-blocking registry walk that resumes across calls of
+/// [`try_walk_batch`], one batch of [`REGISTRY_BATCH_COST`] per call, in
+/// static storage: its cursor stays attached between calls, wherever it is,
+/// since [`unregister`] moves it off a thread it unlinks. The walks of the
+/// watchdog (the owed-wake scan and the dump) each own one, so a walk from
+/// interrupt context masks interrupts for one batch per call, whatever the
+/// number of live threads.
+pub struct TryWalk
+{
+    /// The walk's place. Reached under [`THREAD_REGISTRY_LOCK`], by the
+    /// holder of `busy`.
+    cursor: core::cell::UnsafeCell<Cursor<ThreadControlBlock>>,
+    /// Whether `cursor` is attached. Guarded as `cursor` is.
+    attached: core::cell::UnsafeCell<bool>,
+    /// Set while a call owns the walk, so two CPUs never move one cursor.
+    busy: core::sync::atomic::AtomicBool,
+}
 
-/// Whether [`TRY_WALK_CURSOR`] is attached. Guarded by
-/// [`THREAD_REGISTRY_LOCK`].
-static mut TRY_WALK_ATTACHED: bool = false;
+// SAFETY: `cursor` and `attached` are reached only by the call that holds
+// `busy`, under THREAD_REGISTRY_LOCK; `busy` is atomic.
+unsafe impl Sync for TryWalk {}
 
-/// Set while a [`try_for_each`] walk owns [`TRY_WALK_CURSOR`].
-static TRY_WALK_BUSY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+impl TryWalk
+{
+    /// A walk that has not begun.
+    pub const fn new() -> Self
+    {
+        Self {
+            cursor: core::cell::UnsafeCell::new(Cursor::new()),
+            attached: core::cell::UnsafeCell::new(false),
+            busy: core::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
 
-/// Walk the live-thread registry, invoking `f` on each registered TCB pointer.
+/// How one call of [`try_walk_batch`] ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TryBatch
+{
+    /// The registry lock was held, or another CPU's call owned the walk: the
+    /// call visited nothing, and the walk stands where it stood.
+    Contended,
+    /// The batch spent its budget with a thread left: the next call resumes.
+    More,
+    /// The walk reached the end of the registry, or met a corrupt cycle,
+    /// which ends it early, silently (the walks are the watchdog's own
+    /// diagnostics); the next call begins a new walk at the head.
+    Done,
+}
+
+/// Take `walk` on by one batch, invoking `f` on each registered TCB pointer
+/// it reaches, which returns what its visit cost; a walk that has not begun,
+/// or whose last call ended it, begins at the head.
 ///
-/// Best-effort: if the registry lock is contended — a `register`/`unregister`
-/// or another walk's batch is in flight, or a CPU died holding it — returns
-/// `false`, at the start without walking or between two batches with the
-/// walk incomplete, rather than spinning; so does a walk that starts while
-/// another non-blocking walk (on another CPU) is in progress. The watchdog
-/// must never block. It releases the lock between batches, so no other CPU
-/// waits on it for more than one, but opens no `interrupt_window`: it runs in
-/// interrupt context. Returns `true` if the walk reached the end of the
-/// registry or met a corrupt cycle (which ends it early, silently: this is the
-/// stall dump's own diagnostic path).
+/// Never waits: a held registry lock — a `register`/`unregister` or another
+/// walk's batch in flight, or a CPU that died holding it — or a call of
+/// another CPU on the same walk returns [`TryBatch::Contended`]. The lock is
+/// held for the one batch, and no `interrupt_window` opens: the watchdog
+/// calls it in interrupt context. A walk visits every thread registered for
+/// its whole span once, across its calls, and none after its unregister; it
+/// may miss a thread registered after it began.
 ///
 /// # Safety
 /// `f` must not register, unregister or free any thread (it runs under
@@ -251,71 +269,59 @@ static TRY_WALK_BUSY: core::sync::atomic::AtomicBool = core::sync::atomic::Atomi
 /// returns. The one lock it may wait for is the kernel console's
 /// `CONSOLE_LOCK` (`kprintln_direct!`), a leaf spin lock no holder keeps across an
 /// acquisition of any other lock, so its holder never waits on this walk.
-pub unsafe fn try_for_each(mut f: impl FnMut(*mut ThreadControlBlock)) -> bool
+pub unsafe fn try_walk_batch(
+    walk: &'static TryWalk,
+    mut f: impl FnMut(*mut ThreadControlBlock) -> Visit,
+) -> TryBatch
 {
     use core::sync::atomic::Ordering;
-    if TRY_WALK_BUSY.swap(true, Ordering::Acquire)
+    if walk.busy.swap(true, Ordering::Acquire)
     {
-        return false;
+        return TryBatch::Contended;
     }
     // SAFETY: try_lock_raw never blocks; None means contended, so we back off.
-    let Some(mut saved) = (unsafe { THREAD_REGISTRY_LOCK.try_lock_raw() })
+    let Some(saved) = (unsafe { THREAD_REGISTRY_LOCK.try_lock_raw() })
     else
     {
-        TRY_WALK_BUSY.store(false, Ordering::Release);
-        return false;
+        walk.busy.store(false, Ordering::Release);
+        return TryBatch::Contended;
     };
-    let cursor = core::ptr::addr_of_mut!(TRY_WALK_CURSOR);
-    #[expect(
-        clippy::multiple_unsafe_ops_per_block,
-        reason = "the attach flag and the cursor, both owned by this walk (TRY_WALK_BUSY) and \
-                  reached under the held registry lock"
-    )]
-    // SAFETY: the lock is held and TRY_WALK_BUSY makes this walk the cursor's
-    // only user; a cursor left attached by a walk that found the lock
-    // contended is detached before it is attached again.
-    unsafe {
-        if TRY_WALK_ATTACHED
-        {
-            registry().detach(cursor);
-        }
-        registry().attach(cursor);
-        TRY_WALK_ATTACHED = true;
-    }
-    let visit = |tcb| {
-        f(tcb);
-        Visit::Passed
-    };
-    let between = |flags: u64| {
-        // The cursor stays attached across the release, and if the lock is
-        // not free again, after the walk too.
-        // SAFETY: paired with the lock_raw or try_lock_raw that returned flags.
-        unsafe { THREAD_REGISTRY_LOCK.unlock_raw(flags) };
-        // SAFETY: try_lock_raw never blocks.
-        unsafe { THREAD_REGISTRY_LOCK.try_lock_raw() }
-    };
-    // SAFETY: the lock is held with flags `saved`, the cursor is attached,
-    // and `between` releases the lock and returns holding it again or holding
-    // nothing.
-    let end = unsafe { walk_batched(cursor, &mut saved, visit, between) };
-    if end != WalkEnd::Contended
+    let cursor = walk.cursor.get();
+    let attached = walk.attached.get();
+    // SAFETY: the lock is held and `busy` makes this call the flag's only
+    // user.
+    if !unsafe { *attached }
     {
-        // A cycle ends the walk early; this is the stall dump's own diagnostic
-        // path, so the truncation is not reported further.
-        #[expect(
-            clippy::multiple_unsafe_ops_per_block,
-            reason = "the cursor and its attach flag, owned by this walk, under the held lock"
-        )]
-        // SAFETY: the lock is held and the cursor attached.
-        unsafe {
-            registry().detach(cursor);
-            TRY_WALK_ATTACHED = false;
-        }
-        // SAFETY: paired with the last lock_raw or try_lock_raw.
-        unsafe { THREAD_REGISTRY_LOCK.unlock_raw(saved) };
+        // SAFETY: the lock is held, and this call keeps no other reference.
+        let list = unsafe { registry() };
+        // SAFETY: the cursor, owned by this call, is detached and stays in its
+        // static storage until its detach.
+        unsafe { list.attach(cursor) };
+        // SAFETY: as for the read of the flag above.
+        unsafe { *attached = true };
     }
-    TRY_WALK_BUSY.store(false, Ordering::Release);
-    end != WalkEnd::Contended
+    // SAFETY: the lock is held for the batch and the cursor attached; `f`
+    // registers and unregisters nothing (contract).
+    let end = unsafe { RegistryList::walk_batch(cursor, REGISTRY_BATCH_COST, |tcb| f(tcb).cost()) };
+    let result = match end
+    {
+        BatchEnd::More => TryBatch::More,
+        BatchEnd::End | BatchEnd::Cycle =>
+        {
+            // SAFETY: the lock is held, and this call keeps no other
+            // reference.
+            let list = unsafe { registry() };
+            // SAFETY: the cursor is attached.
+            unsafe { list.detach(cursor) };
+            // SAFETY: as for the read of the flag above.
+            unsafe { *attached = false };
+            TryBatch::Done
+        }
+    };
+    // SAFETY: paired with the try_lock_raw above.
+    unsafe { THREAD_REGISTRY_LOCK.unlock_raw(saved) };
+    walk.busy.store(false, Ordering::Release);
+    result
 }
 
 /// Walk the live-thread registry, invoking `f` on every registered TCB
@@ -361,13 +367,13 @@ pub unsafe fn for_each(f: impl FnMut(*mut ThreadControlBlock) -> Visit)
         unsafe { THREAD_REGISTRY_LOCK.unlock_raw(flags) };
         crate::cap::object::interrupt_window();
         // SAFETY: lock serialises all registry access.
-        Some(unsafe { THREAD_REGISTRY_LOCK.lock_raw() })
+        unsafe { THREAD_REGISTRY_LOCK.lock_raw() }
     };
     // SAFETY: the lock is held with flags `saved`, the cursor is attached,
     // and `between` releases the lock, opens a window with none held (the
     // caller holds none, by the contract), and retakes it.
     let end = unsafe { walk_batched(cursor_ptr, &mut saved, f, between) };
-    // SAFETY: the lock is held (`between` never returns None) and the cursor
+    // SAFETY: the lock is held (`between` returns holding it) and the cursor
     // attached.
     let list = unsafe { registry() };
     // SAFETY: as above.

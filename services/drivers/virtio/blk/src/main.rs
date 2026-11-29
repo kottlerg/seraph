@@ -1485,22 +1485,32 @@ fn sweep_queue(rt: &mut BlkRuntime) -> Option<u64>
         Placement::Full => return None,
     };
     let entries = u64::from(capacity);
-    let queue = std::os::seraph::object_slab_retype(
+    // A queue past the shared slab's sizes takes a memmgr grant of its own,
+    // which a queue the driver keeps holds for the driver's life, and which a
+    // queue it gives up returns.
+    let (queue, grant) = std::os::seraph::object_slab_retype_reclaimable(
         std::os::seraph::event_queue_retype_bytes(entries, entries),
         |slab| syscall::event_queue_create_observed(slab, capacity, capacity).ok(),
     )?;
+    let give_up = |grant: Option<std::os::seraph::ObjectGrant>| {
+        let _ = syscall::cap_delete(queue);
+        if let Some(grant) = grant
+        {
+            std::os::seraph::object_slab_release(grant);
+        }
+    };
     // The sweeper finds a queue only through the wait set, and receives on it
     // only once the set returns its badge, so the queue is recorded before it
     // is added.
     if !rt.sweep.add(queue, capacity)
     {
-        let _ = syscall::cap_delete(queue);
+        give_up(grant);
         return None;
     }
     if syscall::wait_set_add(rt.sweep_set, queue, queue).is_err()
     {
         let _ = rt.sweep.forget(queue);
-        let _ = syscall::cap_delete(queue);
+        give_up(grant);
         return None;
     }
     Some(queue)

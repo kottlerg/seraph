@@ -631,28 +631,11 @@ fn isr_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
     {
         ipc::recv_guard::RecvFailureStage::First =>
         {
-            std::os::seraph::log!(warn: "interrupt wait failing (err={err}); backing off");
+            std::os::seraph::log!(warn: "interrupt: receive failing, err={err:#x}");
         }
         ipc::recv_guard::RecvFailureStage::Fatal =>
         {
-            std::os::seraph::log!(error: "interrupt wait wedged (err={err}); exiting");
-        }
-    }
-}
-
-/// `RecvGuard` diagnostic hook: one line at the start of a failure streak,
-/// one more before the fatal exit.
-fn recv_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
-{
-    match stage
-    {
-        ipc::recv_guard::RecvFailureStage::First =>
-        {
-            std::os::seraph::log!(warn: "ipc_recv failing (err={err}); backing off");
-        }
-        ipc::recv_guard::RecvFailureStage::Fatal =>
-        {
-            std::os::seraph::log!(error: "ipc_recv wedged (err={err}); exiting");
+            std::os::seraph::log!(error: "interrupt: receive wedged, err={err:#x}");
         }
     }
 }
@@ -660,7 +643,7 @@ fn recv_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
 fn service_loop(service_ep: u64, ipc_buf: *mut u64, rt: &mut InputRuntime) -> !
 {
     std::os::seraph::log!("ready");
-    let mut guard = ipc::recv_guard::RecvGuard::new(recv_diag);
+    let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
     let mut reply = Reply::new();
     loop
     {

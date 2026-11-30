@@ -70,6 +70,7 @@ version = "0.1.5"
 dependencies = [
  "driver-binding",
  "ipc",
+ "recv-pool",
  "syscall",
  "syscall-abi",
 ]
@@ -330,6 +331,7 @@ version = "0.1.5"
 dependencies = [
  "driver-binding",
  "ipc",
+ "recv-pool",
  "syscall",
  "syscall-abi",
 ]
@@ -422,6 +424,7 @@ dependencies = [
  "iommu-store",
  "ipc",
  "mmio",
+ "recv-pool",
  "syscall",
  "syscall-abi",
 ]
@@ -444,6 +447,7 @@ dependencies = [
  "iommu-core",
  "iommu-store",
  "ipc",
+ "recv-pool",
  "syscall",
  "syscall-abi",
 ]
@@ -1073,6 +1077,7 @@ dependencies = [
  "hwrng-protocol",
  "ipc",
  "mmio",
+ "recv-pool",
  "syscall",
  "syscall-abi",
 ]
@@ -1151,6 +1156,7 @@ version = "0.1.5"
 dependencies = [
  "driver-binding",
  "ipc",
+ "recv-pool",
  "syscall",
  "syscall-abi",
  "virtio-core",
@@ -1162,6 +1168,7 @@ version = "0.1.5"
 dependencies = [
  "driver-binding",
  "ipc",
+ "recv-pool",
  "syscall",
  "syscall-abi",
  "virtio-core",
@@ -1184,6 +1191,7 @@ version = "0.1.5"
 dependencies = [
  "driver-binding",
  "ipc",
+ "recv-pool",
  "syscall",
  "syscall-abi",
  "virtio-core",
@@ -1196,6 +1204,7 @@ dependencies = [
  "driver-binding",
  "hwrng-protocol",
  "ipc",
+ "recv-pool",
  "syscall",
  "syscall-abi",
  "virtio-core",

@@ -25,6 +25,7 @@
 
 mod backend;
 
+use recv_pool::log_recv_failure;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use iommu_core::Start;
@@ -102,11 +103,6 @@ fn map_registers(aspace: u64, registers: Registers) -> Option<u64>
         return None;
     }
     Some(va)
-}
-
-fn recv_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
-{
-    std::os::seraph::log!(warn: "service receive failing ({:?}, err={})", stage, err);
 }
 
 fn faults_dropped(count: u64)
@@ -234,5 +230,5 @@ fn main() -> !
         syscall::thread_exit();
     }
     // SAFETY: ipc_buf is this thread's registered IPC buffer.
-    unsafe { service::serve(boot.service_ep, ipc_buf, &*shared, recv_diag) }
+    unsafe { service::serve(boot.service_ep, ipc_buf, &*shared, log_recv_failure) }
 }

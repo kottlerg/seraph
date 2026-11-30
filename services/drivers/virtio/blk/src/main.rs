@@ -1572,7 +1572,7 @@ fn sweep(set: u64, sweep_ep: u64)
             Err(e) if e == interrupted => continue,
             Err(e) =>
             {
-                std::os::seraph::log!(warn: "region sweep wait failed, err={e:#x}");
+                std::os::seraph::log!(error: "region sweep wait failed, err={e:#x}");
                 return;
             }
         };
@@ -1596,7 +1596,7 @@ fn sweep(set: u64, sweep_ep: u64)
             {}
             Err(e) =>
             {
-                std::os::seraph::log!(warn: "region sweep queue receive failed, err={e:#x}");
+                std::os::seraph::log!(error: "region sweep queue receive failed, err={e:#x}");
                 return;
             }
         }

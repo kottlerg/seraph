@@ -132,9 +132,9 @@ impl DeviceInfoError
     {
         match self
         {
-            Self::TruncatedHeader => "QUERY_DEVICE_INFO reply truncated (header)",
-            Self::KindVersionMismatch => "QUERY_DEVICE_INFO reply kind/version mismatch",
-            Self::LengthMismatch => "QUERY_DEVICE_INFO reply length mismatch",
+            Self::TruncatedHeader => "QUERY_DEVICE_INFO reply header truncated",
+            Self::KindVersionMismatch => "QUERY_DEVICE_INFO reply kind or version mismatched",
+            Self::LengthMismatch => "QUERY_DEVICE_INFO reply length mismatched",
         }
     }
 }

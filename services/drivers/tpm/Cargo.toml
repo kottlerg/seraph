@@ -23,9 +23,14 @@ hwrng-protocol = { path = "../../../shared/hwrng-protocol" }
 # The binary's declaration note (`driver_declaration!`).
 driver-binding = { path = "../../../shared/driver-binding" }
 ipc = { path = "../../../shared/ipc" }
+# The default `RecvGuard` diagnostic hook (`log_recv_failure`).
+recv-pool = { path = "../../../shared/recv-pool" }
 mmio = { path = "../../../shared/mmio" }
 syscall = { path = "../../../shared/syscall" }
 syscall-abi = { path = "../../../abi/syscall" }
+
+[package.metadata.seraph]
+log-lint = true
 
 [lints]
 workspace = true

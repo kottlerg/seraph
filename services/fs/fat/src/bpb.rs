@@ -126,10 +126,7 @@ impl FatState
     {
         if cluster < 2
         {
-            std::os::seraph::log!(
-                warn: "cluster_to_sector({cluster}) — reserved cluster \
-                 reached; caller should filter"
-            );
+            std::os::seraph::log!(warn: "cluster_to_sector: reserved cluster {cluster}");
         }
         fat_parse::cluster_to_sector(self.data_start_sector, self.sectors_per_cluster, cluster)
     }
@@ -260,18 +257,13 @@ pub fn parse_bpb(
         }
         Err(fat_parse::BpbError::BadGeometry) =>
         {
-            std::os::seraph::log!(
-                warn: "invalid BPB: inconsistent geometry (no FAT copy or reserved sector, \
-                 sectors per cluster not a power of two, data-region start overflows, cluster \
-                 count exceeds the FAT, FAT32 root outside the data region, or volume larger \
-                 than its {partition_sectors}-sector partition)"
-            );
+            std::os::seraph::log!(warn: "invalid BPB: inconsistent geometry");
             return false;
         }
         Err(fat_parse::BpbError::Fat12) =>
         {
             std::os::seraph::log!(
-                warn: "unsupported BPB: fewer than {} clusters (FAT12)",
+                warn: "unsupported BPB: FAT12, fewer than {} clusters",
                 fat_parse::FAT16_MIN_CLUSTERS
             );
             return false;
@@ -303,13 +295,10 @@ pub fn parse_bpb(
     }
 
     std::os::seraph::log!(
-        debug: "sectors_per_cluster={:#018x}",
-        u64::from(state.sectors_per_cluster)
-    );
-    std::os::seraph::log!(debug: "total_clusters={:#018x}", u64::from(geom.total_clusters));
-    std::os::seraph::log!(
-        debug: "data_start_sector={:#018x}",
-        u64::from(state.data_start_sector)
+        debug: "geometry: sectors_per_cluster={} total_clusters={} data_start_sector={}",
+        state.sectors_per_cluster,
+        geom.total_clusters,
+        state.data_start_sector
     );
 
     true

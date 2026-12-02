@@ -195,9 +195,9 @@ fn map_register_window(caps: &DriverCaps, layout: &RegisterLayout) -> u64
         let mapped = unsafe {
             std::os::seraph::mmio_map_funded(caps.self_aspace, range.cap, range_va, range_pages)
         };
-        if mapped.is_err()
+        if let Err(e) = mapped
         {
-            std::os::seraph::log!(error: "BAR mmio_map failed");
+            std::os::seraph::log!(error: "BAR mmio_map failed, err={e:#x}");
             syscall::thread_exit();
         }
     }
@@ -215,15 +215,18 @@ fn query_device_info(devmgr_ep: u64, ipc_buf: *mut u64) -> VirtioPciStartupInfo
         .word(0, u64::from(ipc::DEVMGR_LABELS_VERSION))
         .build();
     // SAFETY: ipc_buf is the registered IPC buffer.
-    let Ok(reply) = (unsafe { ipc::ipc_call(devmgr_ep, &request, ipc_buf) })
-    else
+    let reply = match unsafe { ipc::ipc_call(devmgr_ep, &request, ipc_buf) }
     {
-        std::os::seraph::log!(error: "QUERY_DEVICE_INFO ipc_call failed");
-        syscall::thread_exit();
+        Ok(reply) => reply,
+        Err(e) =>
+        {
+            std::os::seraph::log!(error: "QUERY_DEVICE_INFO failed, err={e:#x}");
+            syscall::thread_exit();
+        }
     };
     if reply.label != 0
     {
-        std::os::seraph::log!(error: "QUERY_DEVICE_INFO returned error");
+        std::os::seraph::log!(error: "QUERY_DEVICE_INFO refused, label={:#x}", reply.label);
         syscall::thread_exit();
     }
     match VirtioPciStartupInfo::from_device_info(reply.words())
@@ -247,7 +250,7 @@ fn report_ready(devmgr_ep: u64, ipc_buf: *mut u64)
     // SAFETY: ipc_buf is the registered IPC buffer.
     if let Err(e) = unsafe { ipc::report_driver_ready(devmgr_ep, ipc_buf) }
     {
-        std::os::seraph::log!(error: "DRIVER_READY failed ({e:?}); exiting");
+        std::os::seraph::log!(error: "DRIVER_READY failed, {e}");
         syscall::thread_exit();
     }
 }
@@ -288,7 +291,7 @@ fn allocate_dma_pages(caps: &DriverCaps, pages: u64, what: &str, ipc_buf: *mut u
     let Some(memory) = request_memory_caps(caps.memmgr_ep, pages, ipc_buf)
     else
     {
-        std::os::seraph::log!(error: "failed to allocate {what} memory");
+        std::os::seraph::log!(error: "{what} memory not allocated");
         syscall::thread_exit();
     };
     let Ok(range) = reserve_pages(pages)
@@ -311,9 +314,9 @@ fn allocate_dma_pages(caps: &DriverCaps, pages: u64, what: &str, ipc_buf: *mut u
             syscall::MAP_WRITABLE,
         )
     };
-    if mapped.is_err()
+    if let Err(e) = mapped
     {
-        std::os::seraph::log!(error: "{what} mem_map failed");
+        std::os::seraph::log!(error: "{what} mem_map failed, err={e:#x}");
         syscall::thread_exit();
     }
     let Some(bytes) = pages
@@ -331,7 +334,7 @@ fn allocate_dma_pages(caps: &DriverCaps, pages: u64, what: &str, ipc_buf: *mut u
     // SAFETY: ipc_buf is the registered IPC buffer page.
     let addr = unsafe {
         virtio_core::dma::map_or_exit(caps.dma_ep, memory, ipc_buf, |e| {
-            std::os::seraph::log!(error: "{what} memory not mapped for the device ({e:?})");
+            std::os::seraph::log!(error: "{what} memory not mapped for the device, {e}");
         })
     };
     (addr, va)
@@ -425,7 +428,7 @@ fn setup_virtqueue(
     let Some(vq) = vq
     else
     {
-        std::os::seraph::log!(error: "device offers no usable requestq (queue size {queue_size})");
+        std::os::seraph::log!(error: "requestq unusable, size={queue_size}");
         syscall::thread_exit();
     };
     (vq, queue_notify_off, interrupt.filter(|_| routed))
@@ -582,12 +585,12 @@ fn start_interrupts(interrupt: DeviceInterrupt, window_va: u64, layout: &Registe
     let Some(irq_notification) = create_notification()
     else
     {
-        std::os::seraph::log!(error: "failed to create IRQ notification");
+        std::os::seraph::log!(error: "IRQ notification not created");
         syscall::thread_exit();
     };
-    if syscall::irq_register(interrupt.cap(), irq_notification, interrupt.mode()).is_err()
+    if let Err(e) = syscall::irq_register(interrupt.cap(), irq_notification, interrupt.mode())
     {
-        std::os::seraph::log!(error: "irq_register failed");
+        std::os::seraph::log!(error: "irq_register failed, err={e:#x}");
         syscall::thread_exit();
     }
     let transport = PciTransport::new(window_va, layout);
@@ -606,7 +609,7 @@ fn start_interrupts(interrupt: DeviceInterrupt, window_va: u64, layout: &Registe
         .is_ok();
     if !started
     {
-        std::os::seraph::log!(error: "failed to start the interrupt-service thread");
+        std::os::seraph::log!(error: "interrupt-service thread not started");
         syscall::thread_exit();
     }
     // irq_register leaves a wired line's entry masked; the first ack unmasks
@@ -633,36 +636,19 @@ fn isr_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
     {
         ipc::recv_guard::RecvFailureStage::First =>
         {
-            std::os::seraph::log!(warn: "interrupt wait failing (err={err}); backing off");
+            std::os::seraph::log!(warn: "interrupt: receive failing, err={err:#x}");
         }
         ipc::recv_guard::RecvFailureStage::Fatal =>
         {
-            std::os::seraph::log!(error: "interrupt wait wedged (err={err}); exiting");
-        }
-    }
-}
-
-/// `RecvGuard` diagnostic hook: one line at the start of a failure streak,
-/// one more before the fatal exit.
-fn recv_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
-{
-    match stage
-    {
-        ipc::recv_guard::RecvFailureStage::First =>
-        {
-            std::os::seraph::log!(warn: "ipc_recv failing (err={err}); backing off");
-        }
-        ipc::recv_guard::RecvFailureStage::Fatal =>
-        {
-            std::os::seraph::log!(error: "ipc_recv wedged (err={err}); exiting");
+            std::os::seraph::log!(error: "interrupt: receive wedged, err={err:#x}");
         }
     }
 }
 
 fn service_loop(service_ep: u64, ipc_buf: *mut u64, rt: &mut RngRuntime) -> !
 {
-    std::os::seraph::log!("ready, entering service loop");
-    let mut guard = ipc::recv_guard::RecvGuard::new(recv_diag);
+    std::os::seraph::log!("ready");
+    let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
     let mut reply = Reply::new();
     loop
     {
@@ -762,23 +748,22 @@ fn main() -> !
     let Some(wake) = create_notification()
     else
     {
-        std::os::seraph::log!(error: "failed to create notification");
+        std::os::seraph::log!(error: "wake notification not created");
         syscall::thread_exit();
     };
     if let Some(interrupt) = interrupt
     {
-        std::os::seraph::log!("interrupt: {}", interrupt.describe());
+        std::os::seraph::log!(debug: "interrupt: {}", interrupt.describe());
         start_interrupts(interrupt, window_va, &layout, wake);
     }
     else
     {
-        std::os::seraph::log!(warn: "no interrupt; polling the requestq");
+        std::os::seraph::log!(warn: "no interrupt delivered, polling the requestq");
     }
-    std::os::seraph::log!("device ready");
 
     if caps.service_ep == 0
     {
-        std::os::seraph::log!(warn: "no service endpoint, entering idle loop");
+        std::os::seraph::log!(error: "no service endpoint delivered");
         loop
         {
             let _ = syscall::thread_yield();

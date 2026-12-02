@@ -20,7 +20,8 @@
 //! - a region cap names its own region alone: each region's write takes that
 //!   region's contents to disk, and each region's read lands in that region;
 //! - a fifth region on the partition is refused `REGION_LIMIT`;
-//! - no count of one disk's regions but each partition's bound limits them:
+//! - one disk's regions are bounded by its live grants, each holding at most
+//!   `MAX_REGIONS_PER_PARTITION`, and by devmgr's `MAX_MAPPINGS_PER_DEVICE`:
 //!   [`MANY_GRANTS`] grants of the scratch range each register
 //!   `MAX_REGIONS_PER_PARTITION` regions, a read moves through the last, and
 //!   each grant's retire ends its regions;
@@ -491,11 +492,13 @@ fn region_limit(partition: u64)
 }
 
 /// Register [`MANY_GRANTS`] grants of the scratch range on `disk` and
-/// [`MAX_REGIONS_PER_PARTITION`] regions on each: one disk's regions are
-/// bounded by its grants alone, and they pass the bindings of virtio-blk's
-/// first sweep queue (64), so the driver makes a second. A read through the last
-/// region must succeed; each grant's retire must then end its regions, whose
-/// caps are revoked, and the grants are deleted.
+/// [`MAX_REGIONS_PER_PARTITION`] regions on each. One disk's regions are
+/// bounded by its live grants and by devmgr's `MAX_MAPPINGS_PER_DEVICE`, past
+/// which virtio-blk refuses a registration `REGION_LIMIT`; these 80 and the
+/// regions already on the disk stay under it. They pass the bindings of
+/// virtio-blk's first sweep queue (64), so the driver makes a second. A read
+/// through the last region must succeed; each grant's retire must then end its
+/// regions, whose caps are revoked, and the grants are deleted.
 fn many_regions(disk: u64)
 {
     let mut grants = Vec::with_capacity(MANY_GRANTS);

@@ -2242,10 +2242,12 @@ pub mod log {
     /// Register a display name for this process's log stream.
     /// Idempotent — re-registration with the same name is a silent
     /// no-op at the receiver. Names longer than the receiver's
-    /// per-slot buffer are truncated. A name another sender holds is
-    /// stored with a `.2` / `.3` / … suffix by init-logd, before the
-    /// handover, and as given by logd
-    /// (`ipc::stream_labels::STREAM_REGISTER_NAME`). The process keeps
+    /// per-slot buffer are truncated. init-logd, before the handover, and
+    /// logd number each instance of a display name: the first shows as
+    /// `[name]`, a later one as `[name#n]`, and a `#` in a registered
+    /// name is stored, and shown, as `_`
+    /// (`ipc::stream_labels::STREAM_REGISTER_NAME`;
+    /// `services/logd/docs/sinks.md` § Display names). The process keeps
     /// the name and registers it again whenever logd answers a log call
     /// that it holds none, as a restarted logd does, so one registration
     /// names every later line (`::log::register_name`).

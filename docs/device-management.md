@@ -331,6 +331,27 @@ it and its reserved ranges. With none, the device can reach memory only at physi
 addresses, so the address devmgr returns is the frames' physical address and the mapping is
 bookkeeping alone. The protocol and the driver's code are the same in both modes.
 
+The cost confinement adds to a block transfer is bounded. A registered-region transfer makes no
+call to devmgr or to an IOMMU driver, so the CPU does the same work for it in both modes; what an
+IOMMU adds is its translation of the device's accesses. The bound is 10%: with the IOMMU attached,
+the lowest p50 of fsbench's 4 KiB and 64 KiB frame-path writes (`fsbench.write`, the rows whose
+samples hold block transfers;
+[services/fixtures/fsbench/README.md](../services/fixtures/fsbench/README.md#method) § Method)
+is within 10% of the same under `--iommu absent`, on both architectures, measured as
+[testing.md](testing.md#benchmarks-bench-cell) § Benchmarks describes. The largest difference
+measured is 2.2%, so the bound holds five times that, and every difference measured lies within
+the measurement's own run-to-run spread. The bound has three limits:
+
+- The IOMMU measured is QEMU's software model (`intel-iommu`, `riscv-iommu-pci`), which
+  translates on the host. The bound says nothing of a hardware IOMMU: the cost of a hardware
+  IOTLB's misses per transfer is not measured.
+- Each write's sample is dominated by the wait for the device's completion, which the host's
+  storage sets, so the comparison resolves the IOMMU's cost only to within that wait's spread.
+- Nothing re-checks the bound. The `bench` cell gates no window that waits on a device, and host
+  mode gates nothing, so a change that put devmgr or IOMMU work back on the transfer path shows
+  only in review, against the rule above that a transfer makes no call to devmgr, or in a new
+  measurement.
+
 devmgr serves the DMA endpoint on a thread of its own, apart from its control thread, because that
 thread makes nested calls (a driver spawn from the root filesystem reads the binary through the
 block driver, which may be mapping a region another client registers) and settles batches whose
@@ -708,10 +729,11 @@ sets the function's Interrupt Disable in both cases. Each vector is one `Interru
 copy carries `RIGHTS_IRQ_NOTIFY` only and which the driver binds with `SYS_IRQ_REGISTER` in mode 0.
 A step that fails at the bind (a mint, a message that does not fit, an interrupt file, the table's
 pages, the configuration page) falls back: MSI-X to MSI when the function has it, else to the wired
-line, and MSI to the wired line. A step that fails after it
-mapped an interrupt file is the exception: the domain keeps the file until it is blocked (`UNMAP`
-refuses it), so a fallback would leave the device reaching a hart's file no target of its own sits
-on, and devmgr refuses the bind instead, which blocks the domain. When it withdraws the driver
+line, and MSI to the wired line. A step that fails after it mapped an interrupt file, or whose
+`MAP_MSI` failed with `HARDWARE_TIMEOUT` (the IOMMU driver may have died after mapping it), is the
+exception: the domain keeps a mapped file until it is blocked (`UNMAP` refuses it), so a fallback
+would leave the device reaching a hart's file no target of its own sits on, and devmgr refuses the
+bind instead, which blocks the domain. When it withdraws the driver
 devmgr clears MSI Enable, and MSI-X Enable with Function Mask set, beside Interrupt Disable, before
 the declared reset; it deletes its cap on the table's pages, and a target is freed once no cap to it
 remains. The table's entries keep their messages until the next bind masks and rewrites them before

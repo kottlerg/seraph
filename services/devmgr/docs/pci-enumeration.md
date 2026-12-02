@@ -232,7 +232,8 @@ For each matched device, devmgr:
    (`MAP_MSI`), before the vectors are enabled; a message that does not
    fit maps none. A step that fails falls back to MSI where the function
    has it, then to the wired line, except that one that fails after it
-   mapped an interrupt file refuses the device, logged, with its caps
+   mapped an interrupt file, or whose `MAP_MSI` failed with
+   `HARDWARE_TIMEOUT` (the file may be mapped), refuses the device, logged, with its caps
    released and its domain blocked. For the wired line it gives the
    device its own single-line `Interrupt` cap for its GSI (its
    firmware-programmed IRQ line, else the arch `INTx` fallback for the pin

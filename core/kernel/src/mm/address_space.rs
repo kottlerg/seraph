@@ -325,6 +325,16 @@ pub enum UserCopy<'a>
     },
 }
 
+/// The direction and kernel buffer of an
+/// [`AddressSpace::copy_caller_memory`].
+pub enum CallerCopy<'a>
+{
+    /// Read the caller's memory into the buffer.
+    From(&'a mut [u8]),
+    /// Write the buffer into the caller's memory.
+    To(&'a [u8]),
+}
+
 /// One page's share of a byte range: the page's base VA, the byte offset in
 /// the page, the offset in the caller's buffer, and the byte count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -412,27 +422,58 @@ pub enum SourceStop
     Saturated,
 }
 
-/// Whether `SYS_MEMORY_WRITE` may read a source page through the direct map:
-/// `leaf` is the page's user leaf ([`crate::arch::current::paging::user_leaf_flags`];
-/// `None` for a page no user leaf maps) and `phys` its frame. The page must be
-/// mapped readable, as a read of it by the caller would need, and name normal
-/// memory below `ram_top`, as [`thread_mem_page_check`] requires of a page
+/// The access a kernel copy makes to a page of the calling thread's own
+/// memory ([`caller_page_check`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallerAccess
+{
+    /// The kernel reads the page.
+    Read,
+    /// The kernel writes the page.
+    Write,
+}
+
+/// Whether the kernel may `access` a page of the calling thread's own memory
+/// through the direct map: `leaf` is the page's user leaf
+/// ([`crate::arch::current::paging::user_leaf_flags`]; `None` for a page no
+/// user leaf maps) and `phys` its frame. The leaf must grant the access, as
+/// the same access by the thread would need, and name normal memory below
+/// `ram_top`, as [`thread_mem_page_check`] requires of a page
 /// `SYS_THREAD_READ_MEM` reads.
 ///
 /// # Errors
-/// [`SourceStop::Fault`]: no leaf, or one that does not grant read.
+/// [`SourceStop::Fault`]: no leaf, or one that does not grant the access.
 /// [`SourceStop::NotRam`]: an uncacheable leaf, or a frame at or above
 /// `ram_top`.
+pub fn caller_page_check(
+    leaf: Option<crate::mm::paging::PageFlags>,
+    phys: u64,
+    ram_top: u64,
+    access: CallerAccess,
+) -> Result<(), SourceStop>
+{
+    let leaf = leaf
+        .filter(|flags| match access
+        {
+            CallerAccess::Read => flags.readable,
+            CallerAccess::Write => flags.writable,
+        })
+        .ok_or(SourceStop::Fault)?;
+    thread_mem_page_check(leaf, phys, ram_top).map_err(|_| SourceStop::NotRam)
+}
+
+/// Whether `SYS_MEMORY_WRITE` may read a source page through the direct map:
+/// [`caller_page_check`] for a read.
+///
+/// # Errors
+/// As [`caller_page_check`].
 pub fn memory_write_source_check(
     leaf: Option<crate::mm::paging::PageFlags>,
     phys: u64,
     ram_top: u64,
 ) -> Result<(), SourceStop>
 {
-    let leaf = leaf
-        .filter(|flags| flags.readable)
-        .ok_or(SourceStop::Fault)?;
-    thread_mem_page_check(leaf, phys, ram_top).map_err(|_| SourceStop::NotRam)
+    caller_page_check(leaf, phys, ram_top, CallerAccess::Read)
 }
 
 /// Whether `SYS_THREAD_READ_MEM` and `SYS_THREAD_WRITE_MEM` may copy a page
@@ -1974,6 +2015,126 @@ impl AddressSpace
         checked
     }
 
+    /// Copy between a kernel buffer and `[va, va + len)` of this address space,
+    /// the calling thread's own memory, `len` being the kernel buffer's
+    /// length, through the direct map. Every page is checked under `pt_lock`
+    /// ([`caller_page_check`]) and the bytes move under the same hold, so no
+    /// unmap or remap of the span falls between the check and the copy. The
+    /// kernel thus touches no device memory for the copy, whatever the caller
+    /// maps at `va`, and takes no fault. The copy sets no accessed or dirty
+    /// bit in the span's leaves.
+    ///
+    /// Nothing is copied when a page fails the check.
+    ///
+    /// # Errors
+    /// - [`RestartableError::Faulted`]: a page that no 4 KiB user leaf maps
+    ///   granting the access the copy makes, at which the same copy by the
+    ///   thread would fault. The fault's address is the span's first byte in
+    ///   that page, the address a copy through the thread's page tables would
+    ///   fault at.
+    /// - [`RestartableError::Failed`] with `InvalidAddress`: a page of device
+    ///   memory (an uncacheable leaf) or a frame at or above the top of RAM.
+    ///
+    /// # Safety
+    /// The address space must be the calling thread's, which keeps it
+    /// allocated for the call, and `[va, va + len)` must lie in the user half.
+    /// The caller holds no `pt_lock` and no lock a shootdown IPI's handler
+    /// takes.
+    #[cfg(not(test))]
+    pub unsafe fn copy_caller_memory(
+        &self,
+        va: u64,
+        mut copy: CallerCopy<'_>,
+    ) -> Result<(), crate::uaccess::RestartableError>
+    {
+        use crate::arch::current::paging::{translate_user_page, user_leaf_flags};
+        use crate::uaccess::{RestartableError, UserCopyFault};
+
+        let (len, access) = match &copy
+        {
+            CallerCopy::From(dst) => (dst.len(), CallerAccess::Read),
+            CallerCopy::To(src) => (src.len(), CallerAccess::Write),
+        };
+        let ram_top = crate::mm::init::ram_top();
+        crate::percpu::preempt_disable();
+        self.pt_lock();
+        let checked = page_spans(va, len).try_for_each(|span| {
+            // SAFETY: root_virt is the valid root; pt_lock is held, so no
+            // concurrent walk edits the tables.
+            let leaf = unsafe { translate_user_page(self.root_virt, span.page) };
+            let (phys, flags) = match leaf
+            {
+                Some((phys, pte)) => (phys, user_leaf_flags(pte)),
+                None => (0, None),
+            };
+            caller_page_check(flags, phys, ram_top, access).map_err(|stop| match stop
+            {
+                SourceStop::Fault => RestartableError::Faulted(UserCopyFault {
+                    // offset < len, inside the caller's span in the user half.
+                    va: va.wrapping_add(span.offset as u64),
+                    write: access == CallerAccess::Write,
+                }),
+                // The check returns no `Saturated`, which only a pin does.
+                SourceStop::NotRam | SourceStop::Saturated =>
+                {
+                    RestartableError::Failed(SyscallError::InvalidAddress)
+                }
+            })
+        });
+        if checked.is_ok()
+        {
+            for span in page_spans(va, len)
+            {
+                // SAFETY: as above; the check pass found every page mapped
+                // under this hold, so the translation repeats.
+                let Some((phys, _)) = (unsafe { translate_user_page(self.root_virt, span.page) })
+                else
+                {
+                    continue;
+                };
+                let frame = phys_to_virt(phys) as *mut u8;
+                // The check pass found the frame's leaf write-back and the
+                // frame below the top of RAM (caller_page_check), so `frame`
+                // is a mapped write-back alias of normal memory, as in
+                // copy_user_bytes. The frame is mapped in this space, which
+                // pt_lock keeps mapped and so unfreed; in_page + n <=
+                // PAGE_SIZE, and the buffer offset + n <= len, by page_spans.
+                match &mut copy
+                {
+                    CallerCopy::From(dst) =>
+                    {
+                        // SAFETY: in_page < PAGE_SIZE (page_spans), so the
+                        // offset stays in the frame's page.
+                        let from = unsafe { frame.add(span.in_page) };
+                        // SAFETY: offset + n <= len, the buffer's length
+                        // (page_spans), so the offset stays in dst.
+                        let to = unsafe { dst.as_mut_ptr().add(span.offset) };
+                        // SAFETY: from is n readable bytes of the mapped,
+                        // unfreed write-back frame and to n writable bytes of
+                        // dst (above).
+                        unsafe { core::ptr::copy_nonoverlapping(from.cast_const(), to, span.len) };
+                    }
+                    CallerCopy::To(src) =>
+                    {
+                        // SAFETY: offset + n <= len, the buffer's length
+                        // (page_spans), so the offset stays in src.
+                        let from = unsafe { src.as_ptr().add(span.offset) };
+                        // SAFETY: in_page < PAGE_SIZE (page_spans), so the
+                        // offset stays in the frame's page.
+                        let to = unsafe { frame.add(span.in_page) };
+                        // SAFETY: from is n readable bytes of src and to n
+                        // writable bytes of the mapped, unfreed write-back
+                        // frame (above).
+                        unsafe { core::ptr::copy_nonoverlapping(from, to, span.len) };
+                    }
+                }
+            }
+        }
+        self.pt_unlock();
+        crate::percpu::preempt_enable();
+        checked
+    }
+
     /// Translate the `pages` pages of this address space from `src`,
     /// page-aligned, in ascending order, for one batch of `SYS_MEMORY_WRITE`,
     /// and hand each page's frame to `pin` under `pt_lock`, which raises its
@@ -2351,6 +2512,59 @@ mod thread_mem_tests
         assert_eq!(
             memory_write_source_check(Some(normal), !(page - 1), ram_top),
             Err(SourceStop::NotRam)
+        );
+    }
+
+    // Defect caught: a kernel copy to or from the caller's own buffer that
+    // went through the caller's page tables touched whatever the leaf named,
+    // so a buffer laid on the caller's own device mapping had the kernel read
+    // or write a page of device registers with interrupts masked; and a
+    // buffer page the caller could not write taken as writable.
+    #[test]
+    fn a_caller_copy_takes_normal_memory_the_leaf_grants_the_access()
+    {
+        use crate::mm::paging::PageFlags;
+        let ram_top = 0x1000_0000;
+        let read_only = PageFlags {
+            readable: true,
+            writable: false,
+            executable: false,
+            uncacheable: false,
+        };
+        let writable = PageFlags {
+            writable: true,
+            ..read_only
+        };
+        for access in [CallerAccess::Read, CallerAccess::Write]
+        {
+            assert_eq!(
+                caller_page_check(Some(writable), 0x20_0000, ram_top, access),
+                Ok(())
+            );
+            assert_eq!(
+                caller_page_check(None, 0x20_0000, ram_top, access),
+                Err(SourceStop::Fault)
+            );
+            let device = PageFlags {
+                uncacheable: true,
+                ..writable
+            };
+            assert_eq!(
+                caller_page_check(Some(device), 0x20_0000, ram_top, access),
+                Err(SourceStop::NotRam)
+            );
+            assert_eq!(
+                caller_page_check(Some(writable), ram_top, ram_top, access),
+                Err(SourceStop::NotRam)
+            );
+        }
+        assert_eq!(
+            caller_page_check(Some(read_only), 0x20_0000, ram_top, CallerAccess::Read),
+            Ok(())
+        );
+        assert_eq!(
+            caller_page_check(Some(read_only), 0x20_0000, ram_top, CallerAccess::Write),
+            Err(SourceStop::Fault)
         );
     }
 

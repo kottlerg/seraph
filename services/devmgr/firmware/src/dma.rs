@@ -879,10 +879,12 @@ impl DmaTable
     /// the confined device `badge`, beside its firmware-reserved ranges: its
     /// domain is to map the page at its own address
     /// (`iommu_labels::MAP_MSI`), so no mapping's IOVA may overlap it. Held
-    /// before the page is mapped, so no mapping takes its IOVA meanwhile, and
-    /// let go ([`Self::release_interrupt_file`]) when the mapping fails.
-    /// Returns whether the page is newly held; `false` when the device holds
-    /// it already, so its domain maps it already.
+    /// before the page is mapped, so no mapping takes its IOVA meanwhile; let
+    /// go ([`Self::release_interrupt_file`]) when the IOMMU driver refuses the
+    /// mapping, and kept for the domain's life, as a mapped page is, when the
+    /// mapping's outcome is unknown (`HARDWARE_TIMEOUT`), since the domain may
+    /// reach the page. Returns whether the page is newly held; `false` when
+    /// the device holds it already, so its domain maps it already, or may.
     ///
     /// # Errors
     /// [`MapError::UnknownDevice`] for an unregistered badge;

@@ -4,8 +4,8 @@
 // services/svctest/src/arch/x86_64/mod.rs
 
 //! x86-64 register-file layout, as `SYS_THREAD_READ_REGS` fills it, with the
-//! registers a syscall reads, and the process name of the machine's RTC
-//! driver.
+//! registers a syscall reads, the exit reason of a store page fault, and the
+//! process name of the machine's RTC driver.
 
 /// Bytes of the register file.
 pub const REGS_SIZE: usize = syscall_abi::REGS_X86_64_SIZE;
@@ -31,6 +31,10 @@ pub const SYSCALL_INSN: &[u8] = &[0x0F, 0x05];
 
 /// The alignment an instruction may start at.
 pub const SYSCALL_INSN_ALIGN: usize = 1;
+
+/// The exit reason's offset from `EXIT_FAULT_BASE` for a store to an
+/// unmapped page: the page-fault vector, `#PF` (14).
+pub const STORE_PAGE_FAULT: u64 = 14;
 
 /// The RTC driver's process name: its install path, which devmgr creates it
 /// with as its `argv[0]`.

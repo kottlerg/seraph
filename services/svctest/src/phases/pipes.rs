@@ -189,7 +189,9 @@ pub fn pipe_fault_eof_phase(_: &Caps)
 {
     use std::io::Read;
     use std::process::{Command, Stdio};
-    use syscall::{EXIT_FAULT_BASE, EXIT_KILLED};
+    use syscall::EXIT_FAULT_BASE;
+
+    use crate::arch::current::STORE_PAGE_FAULT;
 
     let mut child = Command::new(super::PROGRAM_MODES_PATH)
         .arg("pipefault")
@@ -225,9 +227,13 @@ pub fn pipe_fault_eof_phase(_: &Caps)
     let raw = status
         .code()
         .expect("pipefault ExitStatus must carry a code") as u64;
-    assert!(
-        (EXIT_FAULT_BASE..EXIT_KILLED).contains(&raw),
-        "expected pipefault fault exit_reason in 0x1000..0x2000, got {raw:#x}"
+    // The fixture's store to an unmapped page is the one fault it makes: any
+    // other reason (an abort's trap, an illegal instruction) means it did not
+    // die by that store.
+    let page_fault = EXIT_FAULT_BASE + STORE_PAGE_FAULT;
+    assert_eq!(
+        raw, page_fault,
+        "expected pipefault's store page fault, exit_reason {page_fault:#x}, got {raw:#x}"
     );
 
     {

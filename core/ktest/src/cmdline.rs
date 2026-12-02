@@ -11,8 +11,8 @@
 //! `bench-only` feature (`cargo xtask build --ktest-bench-only`); or
 //! [`KtestConfig::SELECTED`] in a build whose environment sets
 //! `SERAPH_KTEST_ONLY` (`cargo xtask build --ktest-only`). The
-//! defaults are picked for CI: every tier runs, the VM auto-shuts down
-//! on completion, and shutdown is immediate. To preserve QEMU for
+//! defaults are picked for CI: every tier but Tier I runs, the VM
+//! auto-shuts down on completion, and shutdown is immediate. To preserve QEMU for
 //! interactive inspection (or trim the tier set),
 //! edit [`KtestConfig::DEFAULT`], run `cargo xtask build --component ktest`,
 //! then `cargo xtask mkdisk --harness ktest` so the boot bundle
@@ -65,7 +65,7 @@ pub struct KtestConfig
 impl KtestConfig
 {
     /// Compile-time configuration baked into every ktest build.
-    /// CI-friendly: full coverage, exit immediately on completion.
+    /// CI-friendly: every tier but Tier I, exit immediately on completion.
     pub const DEFAULT: KtestConfig = KtestConfig {
         shutdown_policy: ShutdownPolicy::Always,
         timeout_secs: 0,

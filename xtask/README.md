@@ -46,6 +46,7 @@ xtask/
 │   ├── image_check.rs          # The check every pack makes of the images it wrote (fsck.fat, ESP)
 │   ├── layers.rs               # The layer record: the class of each path, which sets the CI
 │   │                           #   cells a change to it owes (cells)
+│   ├── log_lint.rs             # The log message lint of the build's lint pass
 │   ├── markdown.rs             # Fenced code blocks, as lint-docs and the PR and Issue checks read
 │   │                           #   Markdown
 │   ├── path_account.rs         # The per-path instruction account: the images a boot placed,
@@ -124,8 +125,41 @@ Before it compiles, the build checks that the workspace's Rust source is formatt
 `cargo fmt` formats it (`cargo fmt --all --check`) and fails on a file that is not, printing
 rustfmt's diff, each hunk headed by the file and line, and the command that fixes it
 (`cargo fmt --all`). It rewrites no source: running the formatter is the contributor's, as
-[docs/coding-standards.md](../docs/coding-standards.md) § Formatters requires. It then runs Clippy
-over the host crates, and over each component before it builds it.
+[docs/coding-standards.md](../docs/coding-standards.md) § Formatters requires. It then checks the
+log messages of every crate whose manifest sets `log-lint = true` in its
+`[package.metadata.seraph]` table (`src/log_lint.rs`), and runs Clippy over the host crates, and
+over each component before it builds it.
+
+The log message lint reads the first string literal of each log call (`log!`, the kernel's
+`kprintln*!`, `dump_println!`, `dump_serial!` and `fatal`, init's `logging::log`, called bare
+in a file that imports or defines it, and logd's `self_log`, `fatal` and `retain_own`, whose
+level argument it skips), after the message's level keyword, and checks the properties of
+[docs/coding-standards.md](../docs/coding-standards.md#log-messages) § Log Messages that the
+literal shows by itself, each by its name:
+
+| Property | A message breaks it when it |
+|---|---|
+| `trailing-punctuation` | ends with `.` or `!` |
+| `explanation` | has a word that starts with `etc.`, `e.g.` or `i.e.` |
+| `level-word` | starts with a level word and a colon (`error:`, `warning:`), or with `FAILED` at a level from emergency to warn |
+| `sender-name` | starts with its crate's package or binary name and a colon |
+| `hex-prefix` | has a hexadecimal placeholder (`{:x}`, `{:X}`) with no `#` flag and no `0x` before it, outside a group of them joined by `:` (a PCI location or a vendor and device id) |
+| `capitalised` | starts with a capitalised word: an upper-case letter followed only by lower-case ones, not an acronym, a type name or an identifier |
+
+The rest of the section (one event, no explanation, a value's unit, the same words for one event,
+the level) needs a reader, and review judges it. The lint prints each finding as
+`<path>:<line>: <finding>` and fails the build. A call whose literal must break a property, a line
+a check matches that changes only with its check, carries an allow comment on the line right above
+it, naming the property and the reason, as a lint suppression does
+([docs/coding-standards.md](../docs/coding-standards.md) § E. Exception Policy):
+
+```rust
+// log-lint: allow(<property>[, <property>]) <the check that matches the line>
+std::os::seraph::log!(...);
+```
+
+An allow that suppresses nothing, names no property the lint knows, or gives no reason is a finding
+too. A crate that has not opted in is not read.
 
 Cargo judges each unit of the build current by the checksums of the files rustc read for it, not
 by their modification times (`.cargo/config.toml`), so a checkout, a cache restore or a `touch`
@@ -654,8 +688,8 @@ cargo xtask mkdisk [--arch x86_64|riscv64] [--repack-only] [--harness init|ktest
 | `--arch` | `x86_64` | Target architecture — must match the existing sysroot's arch tag |
 | `--repack-only` | `false` | Skip the `rootfs/` re-mirror and pack the sysroot as it stands, the repository's data files installed and its objects re-signed as every pack signs them — preserves a hand-staged service set the authoritative mirror would otherwise reconcile |
 | `--harness` | the recorded one | Record the harness whose bundle this and every later pack composes: `init` for the regular userspace init, `ktest` for the kernel-test harness |
-| `--svctest` | none | Stage the svctest boot with a fixture set, on the services layer (below): svctest's recipe, sessiond's test recipe and the set's fixture recipes copied from `config/svcmgr/tests/` into `config/svcmgr/services/`, every other fixture's recipe removed from it, oomd's test recipe copied over the default one, crashd's test recipe copied over the default one (no crashd at all for `crash-endpoint`), the test class files of `config/devmgr/tests/` copied into `config/devmgr/classes/`, and the set's record written into the staged recipe's `env` line as `SVCTEST_FIXTURES` (with `SVCTEST_PHASES` for a set that selects phases); `ci` stages every fixture, as the canonical svctest cells do, `burn-in` `memhog`, `reserve-creator` and `stopsrc`, as the burn-in cell does, `none` no fixture, and `crash-endpoint` no fixture and no crashd, with svctest running only its startup phases, `svctest_fixtures` and `crash_endpoint`; refused when a recipe the set needs is missing ([docs/testing.md](../docs/testing.md#gating) § Gating, svctest fixture sets) |
-| `--ubench` | `false` | Stage the ubench boot on the services layer, as `--svctest` stages svctest's: ubench's recipe copied from `config/svcmgr/tests/` into `config/svcmgr/services/`; conflicts with `--svctest` |
+| `--svctest` | none | Stage the svctest boot with a fixture set, on the services layer (below): svctest's recipe, sessiond's test recipe and the set's fixture recipes copied from `config/svcmgr/tests/` into `config/svcmgr/services/`, every other fixture's recipe removed from it, oomd's and logdisk's test recipes copied over the default ones, crashd's test recipe copied over the default one (no crashd at all for `crash-endpoint`), the test class files of `config/devmgr/tests/` copied into `config/devmgr/classes/`, and the set's record written into the staged recipe's `env` line as `SVCTEST_FIXTURES` (with `SVCTEST_PHASES` for a set that selects phases); `ci` stages every fixture, as the canonical svctest cells do, `burn-in` `memhog`, `reserve-creator` and `stopsrc`, as the burn-in cell does, `none` no fixture, and `crash-endpoint` no fixture and no crashd, with svctest running only its startup phases, `svctest_fixtures` and `crash_endpoint`; refused when a recipe the set needs is missing ([docs/testing.md](../docs/testing.md#gating) § Gating, svctest fixture sets) |
+| `--ubench` | `false` | Stage the ubench boot on the services layer, as `--svctest` stages svctest's: ubench's recipe copied from `config/svcmgr/tests/` into `config/svcmgr/services/`, and logdisk's recipe removed, whose writes would run beside the measurements; conflicts with `--svctest` |
 | `--knob` | none | Stage a presence-only bootloader knob in `\EFI\seraph\`, repeatable or comma-separated: `nokaslr` boots the kernel at its deterministic (un-randomized) layout ([core/boot/docs/boot-flow.md](../core/boot/docs/boot-flow.md) § Step 5d: Apply the KASLR Slide), for GDB / symbolization; `mapredo` makes the first attempt of the bootloader's steps 6 and 7 redo whatever its memory map's size ([core/boot/docs/memory-map.md](../core/boot/docs/memory-map.md) § Sizing the Entry Array). Every knob not named is removed |
 | `--log-levels` | the repository's | Install `FILE` at `/config/init/log-levels.conf` in place of `services/init/log-levels.conf`; refused, before anything changes, unless init's parser (`services/init/log-levels`) accepts every line, since init ignores a line it refuses |
 | `--block-size` | `512` | Logical block size of the authored images: `4096` writes the GPT at 4096-byte LBAs and formats every FAT volume with 4096-byte sectors (a 4Kn disk) |
@@ -1474,7 +1508,12 @@ It kills QEMU after each boot, then removes the staged files and repacks the ima
 again, whatever the outcome. [docs/testing.md](../docs/testing.md#pci-express-hotplug-hotplug-case)
 § PCI Express hotplug lists what the fixture checks.
 
-It requires a populated sysroot:
+It requires a populated sysroot in its default staging. A harness svcmgr launches (`svctest`,
+`usertest`, `ubench`) whose recipe is staged in `config/svcmgr/services/` would run beside the
+fixture in every boot: its phases look up paths at `/` while a storage boot stops the root mount's
+driver, and its failure shuts the system down before the host has read the loss it waits for. The
+case refuses such a sysroot before it stages anything, naming the harness;
+`cargo xtask mkdisk --arch <a>` restores the default staging.
 
 ```sh
 cargo xtask build [--arch x86_64|riscv64]
@@ -1727,24 +1766,27 @@ For each selected crate it runs `cargo kani --tests -p <package>` (with `--harne
 which builds the crate in its host test configuration, as `cargo xtask test` does, and verifies each
 harness with Kani's unwinding assertions on. It runs `cargo kani` under `prlimit --as` (util-linux),
 which holds each process of the run (`cargo`, the Kani compiler, and the CBMC of each harness, which
-Kani runs one at a time) to 12 GiB of address space (`MEMORY_LIMIT_GIB`). The limit derives from the
-runner CI's `kani` jobs run on (`ubuntu-latest` for a public repository: 4 vCPUs, 16 GB), leaving
-4 GB to the runner's own processes, so a harness whose CBMC needs more fails, named as out of memory
-under the limit, where without it the runner would be shut down with no verdict. It prints Kani's
-output as it comes and judges it as well as Kani's verdict: the crate fails when `cargo kani` exits
-unsuccessfully, when a harness's verdict is not `SUCCESSFUL`, when a harness has an `UNDETERMINED`
-check or a `FAILURE` check (a `#[kani::should_panic]` harness's expected panics aside, which Kani's
-verdict names), and when Kani's closing summary is missing, counts a failure or no harness, or
-counts other harnesses than reported a verdict; a harness that Kani starts and prints no verdict for
-fails too. Kani stops each harness's CBMC after `HARNESS_TIME_LIMIT_SECS` (600 s) of
-wall-clock time, given as its unstable `--harness-timeout` (with `-Z unstable-options`), and goes
-on with the next harness; the command fails such a harness as over budget, naming it and the limit
-([docs/testing.md](../docs/testing.md#bounded-verification) § Bounded verification). Every
-selected crate runs, and the command then prints a table of every harness, by package and path,
-with its verdict and verification time, then the same table of the ten slowest, slowest first, then
-each crate's harness count and the sum of its harnesses' verification times, which size `SHARDS`
-(a `--shard` run labels the crate with its shard, `<package> K/N`, the sum being that shard's),
-and fails naming each crate that failed.
+Kani runs one at a time) to 12 GiB of address space (`MEMORY_LIMIT_GIB`). It runs `cargo kani` with
+`CARGO_INCREMENTAL=0` (`KANI_ENV`), as CI's job runs it: rustc's MIR inliner runs only in a build
+that is not incremental, and the inlining shapes the program CBMC checks, so an incremental build,
+Cargo's default on a development host, makes a smaller program than the runner's. The limit derives
+from the runner CI's `kani` jobs run on (`ubuntu-latest` for a public repository: 4 vCPUs, 16 GB),
+leaving 4 GB to the runner's own processes, so a harness whose CBMC needs more fails, named as out
+of memory under the limit, where without it the runner would be shut down with no verdict. It prints
+Kani's output as it comes and judges it as well as Kani's verdict: the crate fails when `cargo kani`
+exits unsuccessfully, when a harness's verdict is not `SUCCESSFUL`, when a harness has an
+`UNDETERMINED` check or a `FAILURE` check (a `#[kani::should_panic]` harness's expected panics
+aside, which Kani's verdict names), and when Kani's closing summary is missing, counts a failure or
+no harness, or counts other harnesses than reported a verdict; a harness that Kani starts and prints
+no verdict for fails too. Kani stops each harness's CBMC after `HARNESS_TIME_LIMIT_SECS` (600 s) of
+wall-clock time, given as its unstable `--harness-timeout` (with `-Z unstable-options`), and goes on
+with the next harness; the command fails such a harness as over budget, naming it and the limit
+([docs/testing.md](../docs/testing.md#bounded-verification) § Bounded verification). Every selected
+crate runs, and the command then prints a table of every harness, by package and path, with its
+verdict and verification time, then the same table of the ten slowest, slowest first, then each
+crate's harness count and the sum of its harnesses' verification times, which size `SHARDS` (a
+`--shard` run labels the crate with its shard, `<package> K/N`, the sum being that shard's), and
+fails naming each crate that failed.
 
 CI's `kani` jobs (`.github/workflows/kani.yml`) run the command. Their `plan` job runs `--plan` with
 `--github-output`, and with `--skip-passed` unless a dispatch's `kani-prove-all` input asks for
@@ -2141,7 +2183,8 @@ ktest is regenerated with:
 ```
 cargo xtask build --arch <a> [--release] --ktest-bench-only
 cargo xtask mkdisk --arch <a> --harness ktest
-cargo xtask run --arch <a> --icount --cpus 1 --runs 1 --save-logs target/pa-ref/<a>-<profile>
+cargo xtask run --arch <a> --icount --cpus 1 --runs 1 --timeout 300 \
+    --save-logs target/pa-ref/<a>-<profile>
 cargo xtask build --arch <a> [--release] --ktest-bench-only --limited-debug kernel,ktest
 cargo xtask mkdisk --arch <a> --harness ktest
 cargo xtask path-account trace --arch <a> [--release] --reference target/pa-ref/<a>-<profile>/*.log
@@ -2152,7 +2195,7 @@ and one of the userspace rows with:
 ```
 cargo xtask build --arch <a> [--release]
 cargo xtask mkdisk --arch <a> --harness init --ubench
-cargo xtask run --arch <a> --icount --cpus 1 --runs 1 --display framebuffer \
+cargo xtask run --arch <a> --icount --cpus 1 --runs 1 --display framebuffer --timeout 1200 \
     --save-logs target/pa-ref/user-<a>-<profile>
 cargo xtask build --arch <a> [--release] --limited-debug all
 (the same mkdisk and staging)
@@ -2196,7 +2239,13 @@ accounts the record offline:
    iterations included, which it does not keep: the windows of one loop are divided among its
    result lines in order, each line taking an equal warm-up and then its `n` samples, and the
    division must give each line exactly its summary (`n`, `min`, `p50`, `p90`, `p99`,
-   `max`).
+   `max`). A benchmark that times the legs of one round trip reads the counter more than twice
+   per iteration (`ktest.fault_round_trip placement=same`: the child, the handler twice, the
+   child again), so its windows fall into rounds that open and close at the same two addresses,
+   a chain, whatever path the reads between take (the first round trip's handler takes another):
+   its lines are each leg between two consecutive reads of a round, then the total from the
+   round's first read to its last, each taking the last `n` rounds' spans of its leg. Windows
+   that read as a chain and divide no way as one are divided as loops of one window each.
 3. **Checks.** Each window of a gated line (`bench-check`'s gating rows of the icount mode)
    must retire exactly its sample: its instructions, less the attempts the counter did not
    count. Its p50 must lie within the gate's band of the reference count. The account takes the
@@ -2429,7 +2478,7 @@ It runs every `commit-check` rule on the PR's commits (`origin/<base>..<head>`),
 | `pr-refs-unread` | warning | Every `#N` after the start of a `Refs` list on its body line is read as a referenced Issue (a line with the word but no list, such as a rule name or prose, is not checked): one the `Refs` list does not reach, because other text stands between it and the number before it, is named with its line, since its ticks and state go unchecked. A reference into another repository is not counted. |
 | `pr-closing-in-prose` | warning | No closing reference stands inside a sentence: a closing keyword before an Issue reference closes that Issue when the PR merges, whatever the sentence says and even inside backticks. A line of closing references alone (`Fixes #N`), with or without a list or quote marker before it, is the intended form. |
 | `pr-validation` | error | The body has a `## Validation` section that names a validated head: the first word of that section that is a commit hash in the clone, the words of a quoted `compare-images` verdict line or report path aside, since they name the base commit before the head (docs/conventions.md § PR-body checklist discipline). |
-| `pr-validated-head` | error | The validated head is the PR head; or it is a commit of the branch (one the head holds and the base branch does not), the section says the delta since it is documentation or comments only (a phrase that pairs `only` with comments, Markdown, or documentation, such as `comment-only`, `Markdown only`, or `only in comments`, not after a `not` within three words and outside a template placeholder `<…>`; whether the phrase is about the delta stays with the auditor), and `git diff <validated> <head>` alters, Markdown (`*.md` in any letter case) aside, only comment lines and no file a build embeds ([docs/testing.md](../docs/testing.md) § Coverage tiers). A binary change, a mode change, and any non-blank line of a file type whose comment syntax the command does not know (it knows Rust, TOML, YAML, and shell) count as changes. When a merge of the base branch lies between the two heads, the command compares the PR's own change at each, `git diff <merge base> <validated>` and `git diff <merge base> <head>`, as multisets of changed lines per file, whitespace included, instead of the delta: they must differ only in comment or Markdown lines and in no file a build embeds, two binary changes agree only when their `index` lines match (the same blobs before and after, and the same mode), a change to a final newline alone is a change, as is a different mode for a file the PR adds or deletes at both heads (an added or deleted file is otherwise judged by its lines, so a file of comments alone stays comment-only), each difference is reported with the head it stands at; a line the PR reordered or moved within its own files since the validated head, which the multisets cannot see, is read from `git diff <validated> <head>` over those files less the sync's incoming diff, and a code line of it in a file whose own change compares equal is reported as moved or reordered; and the section must say the delta is documentation or comments only when the two differ at all. |
+| `pr-validated-head` | error | The validated head is the PR head; or it is a commit of the branch (one the head holds and the base branch does not), the section says the delta since it is documentation or comments only (a phrase that pairs `only` with comments, Markdown, or documentation, such as `comment-only`, `Markdown only`, or `only in comments`, not after a `not` within three words and outside a template placeholder `<…>`; whether the phrase is about the delta stays with the auditor), and `git diff <validated> <head>` alters, Markdown (`*.md` in any letter case) aside, only comment lines and no file a build embeds (a path a tracked Rust source at the head names as the literal argument of an `include_str!` or `include_bytes!` call outside comments and literals, resolved against that source's directory; [docs/testing.md](../docs/testing.md) § Coverage tiers). A binary change, a mode change, and any non-blank line of a file type whose comment syntax the command does not know (it knows Rust, TOML, YAML, and shell) count as changes. When a merge of the base branch lies between the two heads, the command compares the PR's own change at each, `git diff <merge base> <validated>` and `git diff <merge base> <head>`, as multisets of changed lines per file, whitespace included, instead of the delta: they must differ only in comment or Markdown lines and in no file a build embeds, two binary changes agree only when their `index` lines match (the same blobs before and after, and the same mode), a change to a final newline alone is a change, as is a different mode for a file the PR adds or deletes at both heads (an added or deleted file is otherwise judged by its lines, so a file of comments alone stays comment-only), each difference is reported with the head it stands at; a line the PR reordered or moved within its own files since the validated head, which the multisets cannot see, is read from `git diff <validated> <head>` over those files less the sync's incoming diff, and a code line of it in a file whose own change compares equal is reported as moved or reordered; and the section must say the delta is documentation or comments only when the two differ at all. |
 | `pr-validated-sync` | warning | No merge of the base branch lies between a validated head that passes `pr-validated-head` and the PR head. After one the body states that the incoming diff touches none of the PR's files, or that its change to them is comment-only (§ Syncing with `master`, which judges the incoming diff restricted to the PR's files); a reader decides the overlap and the kind of that restricted diff, the command cannot. |
 | `pr-milestone` | error | The pull request carries no milestone (§ Milestones). |
 | `pr-closes-rolling` | error | The PR closes no rolling follow-up Issue (§ Follow-up Issues). |
@@ -2635,12 +2684,14 @@ In each item, a backticked span holding a `/` and no whitespace, and not beginni
 of the running system's namespace), is a path: a tracked file, or a tracked directory, which
 stands for the files under it. Only text files count (git's test: no NUL
 byte in the first 8000 bytes), so binary fuzz seeds drop out. A path that names nothing tracked,
-and a link to a document that does not exist, is `unresolved`. A backticked identifier, or the last
-segment of a `::` path, found as a word in none of its item's files is `unlocated`: a hint for the
-document lens, not an error. The audit's scope is the files of the Mitigations and Fuzz targets
-and proof harnesses items, in order of first reference. A Mitigations item that names no file is
-`unanchored`. A section with an unanchored or unresolved item is incomplete, and the command
-refuses to print its summary without `--allow-incomplete`.
+a link to a document that does not exist, and, in a Mitigations or Fuzz targets and proof
+harnesses block, a bare file name (a span with no `/` and no whitespace whose extension is one of
+`FILE_EXTENSIONS`, a source, linker script, build or document file) are `unresolved`. A backticked
+identifier, or the last segment of a `::` path, found as a word in none of its item's files is
+`unlocated`: a hint for the document lens, not an error. The audit's scope is the files of the
+Mitigations and Fuzz targets and proof harnesses items, in order of first reference. A Mitigations
+item that names no file is `unanchored`. A section with an unanchored or unresolved item is
+incomplete, and the command refuses to print its summary without `--allow-incomplete`.
 
 The files are packed into shards in that order, never split: a shard holds at most 6 files
 (`MAX_SHARD_FILES`) and 2500 lines (`MAX_SHARD_LINES`), a file that does not fit opens the next

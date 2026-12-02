@@ -84,10 +84,13 @@ The sleep list is a single global min-heap of tick deadlines (`sched::deadline_h
 through the waiting TCBs' `sleep_node` fields, so it holds one entry per thread and preallocates
 nothing. A TCB is on the list after `sleep_list_add` linked its node with a non-zero
 `sleep_deadline`. The BSP timer tick pops the expired minimum entries under `SLEEP_LIST_LOCK`,
-releases the lock, and arbitrates wake claims against concurrent IPC sources: via the relevant
-source IPC lock for a Notification or EventQueue wait, through the park cancel
-(`cancel_for_timeout`) for a timed endpoint call or receive or wait-set wait, and at the pop for a
-plain sleep (`sys_thread_sleep`, which has no source).
+at most `SLEEP_WAKE_BATCH` (64) of them, releases the lock, and arbitrates wake claims against
+concurrent IPC sources: via the relevant source IPC lock for a Notification or EventQueue wait,
+through the park cancel (`cancel_for_timeout`) for a timed endpoint call or receive or wait-set
+wait, and at the pop for a plain sleep (`sys_thread_sleep`, which has no source). Entries past the
+batch stay listed, expired, and the next ticks pop them, earliest first, so the tick masks
+interrupts for one batch of pops and claims whatever the number of deadlines callers set to expire
+together, and a due wake waits one tick for each full batch ahead of it in deadline order.
 
 The list is one global heap rather than one per CPU. A per-CPU structure would add no capacity, the
 heap already has none to exhaust, and would split the dispatch sequence of invariant 9 and the
@@ -128,11 +131,12 @@ operation per expired entry, not a scan of every entry.
    in an interrupt-disabled critical section delays all timeout wakes; this is a deliberate
    simplification, not an oversight.
 
-6. **Snapshot-then-claim arbitration.** The timer pops every entry whose deadline has passed under
-   `SLEEP_LIST_LOCK`, snapshotting each entry's `(ipc_state, blocked_on_object, park_seq)` into its
-   TCB's `sleep_expiry`, linking it into the batch through that field, and clearing its
-   `sleep_deadline`; it releases the lock, then dispatches on the snapshots. A TCB is in at most one
-   batch, and batches run one at a time on CPU0, so nothing else writes a `sleep_expiry`:
+6. **Snapshot-then-claim arbitration.** The timer pops the entries whose deadline has passed, up to
+   its batch, under `SLEEP_LIST_LOCK`, snapshotting each entry's
+   `(ipc_state, blocked_on_object, park_seq)` into its TCB's `sleep_expiry`, linking it into the
+   batch through that field, and clearing its `sleep_deadline`; it releases the lock, then
+   dispatches on the snapshots. A TCB is in at most one batch, and batches run one at a time on
+   CPU0, so nothing else writes a `sleep_expiry`:
    - `None` (plain sleep): claimed at the pop — `wake_in_flight = 1` under `SLEEP_LIST_LOCK` — since
      no other waker competes.
    - `BlockedOnNotification` / `BlockedOnEventQueue`: take the source lock; claim iff the TCB is

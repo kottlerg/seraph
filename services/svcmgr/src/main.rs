@@ -41,6 +41,7 @@ mod service;
 mod stop;
 
 use definitions::reconcile::{PendingRegistration, ServiceTable};
+use ipc::serve::Reply;
 use ipc::{IpcMessage, svcmgr_labels};
 use registry::{Resolver, Visibility};
 use service::bootstrap_caps;
@@ -117,12 +118,12 @@ fn main() -> !
 
     if caps.service_ep == 0
     {
-        std::os::seraph::log!(error: "no service endpoint, halting");
+        std::os::seraph::log!(error: "no service endpoint");
         halt_loop();
     }
     if info.procmgr_endpoint == 0
     {
-        std::os::seraph::log!(error: "no procmgr endpoint, halting");
+        std::os::seraph::log!(error: "no procmgr endpoint");
         halt_loop();
     }
 
@@ -140,7 +141,7 @@ fn main() -> !
     )
     else
     {
-        std::os::seraph::log!(error: "failed to create the main wait set and first death queue");
+        std::os::seraph::log!(error: "main wait set not created");
         halt_loop();
     };
 
@@ -160,7 +161,7 @@ fn main() -> !
 
     let core_death_queue = observe_core_deaths(info, &state.pending);
 
-    std::os::seraph::log!("endowed; waiting for handover");
+    std::os::seraph::log!(debug: "waiting for handover");
 
     event_loop(info, &caps, deaths, core_death_queue, ipc_buf, &mut state);
 }
@@ -198,7 +199,7 @@ fn observe_core_deaths(info: &StartupInfo, pending: &[PendingRegistration]) -> u
     )
     else
     {
-        std::os::seraph::log!(error: "core-death queue not created; a core death is unobserved");
+        std::os::seraph::log!(error: "core-death queue not created");
         return 0;
     };
     let mut bound = bind_core_member(
@@ -231,7 +232,7 @@ fn observe_core_deaths(info: &StartupInfo, pending: &[PendingRegistration]) -> u
     }
     if !bound
     {
-        std::os::seraph::log!(error: "no core-death observer bound; a core death is unobserved");
+        std::os::seraph::log!(error: "no core-death observer bound");
         let _ = syscall::cap_delete(queue);
         return 0;
     }
@@ -249,10 +250,7 @@ fn bind_core_member(queue: u64, name: &str, thread: u64, aspace: u64, correlator
     let thread_bound = syscall::thread_bind_notification(thread, queue, correlator).is_ok();
     if !thread_bound
     {
-        std::os::seraph::log!(
-            error: "{name}'s main-thread core-death observer not bound; its main-thread exit is \
-             unobserved"
-        );
+        std::os::seraph::log!(error: "main-thread core-death observer of {name} not bound");
     }
     let aspace_bound = aspace != 0
         && syscall::aspace_bind_notification(
@@ -263,10 +261,7 @@ fn bind_core_member(queue: u64, name: &str, thread: u64, aspace: u64, correlator
         .is_ok();
     if !aspace_bound
     {
-        std::os::seraph::log!(
-            error: "{name}'s address-space core-death observer not bound; a worker fault of {name} \
-             is unobserved"
-        );
+        std::os::seraph::log!(error: "address-space core-death observer of {name} not bound");
     }
     thread_bound || aspace_bound
 }
@@ -449,7 +444,7 @@ fn publish_endowed(registry: &mut registry::Registry, cap: u64, name: &[u8], vis
     let shown = core::str::from_utf8(name).unwrap_or("?");
     if cap == 0
     {
-        std::os::seraph::log!(warn: "no {shown} source cap; not published");
+        std::os::seraph::log!(warn: "{shown} not published: no source cap");
         return;
     }
     if registry.publish(name, cap, visibility).is_err()
@@ -475,7 +470,7 @@ fn publish_minted_send(
     let shown = core::str::from_utf8(name).unwrap_or("?");
     if source == 0
     {
-        std::os::seraph::log!(warn: "no {source_name} source cap; {shown} not published");
+        std::os::seraph::log!(warn: "{shown} not published: no {source_name} source cap");
         return;
     }
     let rights = if visibility == Visibility::SeedOnlyGrant
@@ -533,13 +528,13 @@ fn install_drivers_dir(
 {
     if caps.devmgr_registry == 0
     {
-        std::os::seraph::log!(warn: "SET_DRIVERS_DIR skipped: no devmgr registry source");
+        std::os::seraph::log!(error: "SET_DRIVERS_DIR skipped: no devmgr registry source");
         return;
     }
     let root_cap = std::os::seraph::root_dir_cap();
     if root_cap == 0
     {
-        std::os::seraph::log!(warn: "SET_DRIVERS_DIR skipped: no root_dir_cap");
+        std::os::seraph::log!(error: "SET_DRIVERS_DIR skipped: no root_dir_cap");
         return;
     }
     let mut calls = DriversDirCalls {
@@ -554,10 +549,13 @@ fn install_drivers_dir(
         ipc::devmgr_labels::PLATFORM_TABLES_PATH,
     )
     {
-        drivers_dir::Outcome::Installed { .. } => std::os::seraph::log!("SET_DRIVERS_DIR ok"),
+        drivers_dir::Outcome::Installed { .. } =>
+        {
+            std::os::seraph::log!(debug: "SET_DRIVERS_DIR ok");
+        }
         drivers_dir::Outcome::Rejected =>
         {
-            std::os::seraph::log!(warn: "SET_DRIVERS_DIR rejected; no driver from the drivers dir");
+            std::os::seraph::log!(error: "SET_DRIVERS_DIR rejected");
         }
         drivers_dir::Outcome::Dead(server) =>
         {
@@ -570,18 +568,15 @@ fn install_drivers_dir(
         }
         drivers_dir::Outcome::NoDriversDir(e) =>
         {
-            std::os::seraph::log!(warn: "SET_DRIVERS_DIR: walk {DRIVERS_DIR_PATH} failed: {e}");
+            std::os::seraph::log!(error: "SET_DRIVERS_DIR: walk {DRIVERS_DIR_PATH} failed: {e}");
         }
         drivers_dir::Outcome::NotSent(why) =>
         {
-            std::os::seraph::log!(warn: "SET_DRIVERS_DIR {why}; no driver from the drivers dir");
+            std::os::seraph::log!(error: "SET_DRIVERS_DIR not sent: {why}");
         }
         drivers_dir::Outcome::Lost =>
         {
-            std::os::seraph::log!(
-                warn: "SET_DRIVERS_DIR received by devmgr and not answered; no driver from the \
-                       drivers dir"
-            );
+            std::os::seraph::log!(error: "SET_DRIVERS_DIR received by devmgr and not answered");
         }
     }
 }
@@ -766,9 +761,15 @@ fn event_loop(
     // One guard covers both spin shapes: a failing wait_set_wait, and a
     // level-triggered wait set that keeps reporting ready while the recv in
     // dispatch_ipc keeps failing. Only a successful recv counts as progress.
-    let mut guard = ipc::recv_guard::RecvGuard::new(recv_diag);
+    let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
+    // The reply of the request the last turn served. No reply rides the wait
+    // set's wait, so a turn's last reply goes alone at the top of the next
+    // pass, before its work and its wait (`Reply::in_wait_set`).
+    let mut reply = Reply::in_wait_set();
     loop
     {
+        // SAFETY: ipc_buf is the registered IPC buffer.
+        unsafe { reply.flush(caps.service_ep, ipc_buf) };
         // The retry timer of the restarts that wait for memory
         // (`MemoryWaits::poll_timer`): its deadline is kept across every
         // wake, so no stream of requests holds a timed retry off, and with no
@@ -808,7 +809,10 @@ fn event_loop(
 
         match badge
         {
-            WS_BADGE_SERVICE => dispatch_ipc(caps.service_ep, state, &restart_ctx, &mut guard),
+            WS_BADGE_SERVICE =>
+            {
+                dispatch_ipc(caps.service_ep, state, &restart_ctx, &mut guard, &mut reply);
+            }
             WS_BADGE_DEATHS => dispatch_deaths(state, &restart_ctx),
             WS_BADGE_PRESSURE =>
             {
@@ -822,7 +826,7 @@ fn event_loop(
                     retry_memory_waits(state, &restart_ctx, wake);
                 }
             }
-            _ => std::os::seraph::log!(warn: "unexpected wait-set badge"),
+            other => std::os::seraph::log!(warn: "unexpected wait-set badge {other}"),
         }
     }
 }
@@ -837,14 +841,13 @@ fn pressure_member(deaths: &death_set::DeathSet) -> u64
     let Some(notification) = std::os::seraph::memory_pressure_notification()
     else
     {
-        std::os::seraph::log!(warn: "no memory-pressure registration; no restart waits for memory");
+        std::os::seraph::log!(warn: "no memory-pressure registration");
         return 0;
     };
     if let Err(err) = deaths.add_member(notification, WS_BADGE_PRESSURE)
     {
         std::os::seraph::log!(
-            warn: "memory-pressure Notification not waited on (err={err}); no restart waits \
-             for memory"
+            warn: "memory-pressure Notification not added to the wait set, err={err:#x}"
         );
         return 0;
     }
@@ -892,33 +895,19 @@ fn retry_memory_waits(state: &mut SvcmgrState, ctx: &restart::RestartCtx, wake: 
     }
 }
 
-/// `RecvGuard` diagnostic hook: one line at the start of a failure streak,
-/// one more before the fatal exit.
-fn recv_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
-{
-    match stage
-    {
-        ipc::recv_guard::RecvFailureStage::First =>
-        {
-            std::os::seraph::log!(warn: "recv loop failing (err={err}); backing off");
-        }
-        ipc::recv_guard::RecvFailureStage::Fatal =>
-        {
-            std::os::seraph::log!(error: "recv loop wedged (err={err}); exiting");
-        }
-    }
-}
-
 /// Handle an IPC message on the service endpoint (registration, handover,
 /// discovery-registry publish/query, or a stop-authority holder's stop or
 /// list of stoppable services). `ctx` carries the procmgr /
 /// bootstrap / death-queue state the `HANDOVER_COMPLETE` →
 /// `reconcile_and_launch` path needs to spawn `.svc`-defined services.
+/// The reply is left in `reply`, empty here, for the loop to send, and
+/// sent at once where work follows it.
 fn dispatch_ipc(
     service_ep: u64,
     state: &mut SvcmgrState,
     ctx: &restart::RestartCtx,
     guard: &mut ipc::recv_guard::RecvGuard,
+    reply: &mut Reply,
 )
 {
     let ipc_buf = ctx.ipc_buf;
@@ -951,20 +940,17 @@ fn dispatch_ipc(
         {
             if !definitions::handover_permitted(msg.badge, state.handover_done)
             {
-                let reply = IpcMessage::new(ipc::svcmgr_errors::UNAUTHORIZED);
-                // SAFETY: ipc_buf is the registered IPC buffer.
-                let _ = unsafe { ipc::ipc_reply(&reply, ipc_buf) };
+                reply.set_status(ipc::svcmgr_errors::UNAUTHORIZED);
                 return;
             }
             state.handover_done = true;
-            // Reply BEFORE reconciliation: init's call returns and it
-            // proceeds to teardown / thread_exit; svcmgr then runs the
-            // (potentially slow) scan + launch path without holding
-            // init blocked on the IPC reply path.
-            let reply = IpcMessage::new(ipc::svcmgr_errors::SUCCESS);
+            // Reply before the reconciliation: init's call returns and it
+            // goes on to its teardown and exit, while svcmgr runs the
+            // (potentially slow) scan and launch path.
+            reply.set_status(ipc::svcmgr_errors::SUCCESS);
             // SAFETY: ipc_buf is the registered IPC buffer.
-            let _ = unsafe { ipc::ipc_reply(&reply, ipc_buf) };
-            std::os::seraph::log!("handover complete; scanning /config/svcmgr/services/");
+            unsafe { reply.flush(service_ep, ipc_buf) };
+            std::os::seraph::log!(debug: "handover complete");
             let reconciled = definitions::reconcile::reconcile_and_launch(
                 &mut state.pending,
                 &mut state.table,
@@ -1001,24 +987,25 @@ fn dispatch_ipc(
         }
         svcmgr_labels::PUBLISH_ENDPOINT =>
         {
-            let result = handle_publish_endpoint(&msg, &mut state.registry);
-            let reply = IpcMessage::new(result);
-            // SAFETY: ipc_buf is the registered IPC buffer.
-            let _ = unsafe { ipc::ipc_reply(&reply, ipc_buf) };
+            reply.set_status(handle_publish_endpoint(&msg, &mut state.registry));
         }
         svcmgr_labels::QUERY_ENDPOINT =>
         {
-            handle_query_endpoint(&msg, &mut state.registry, ipc_buf);
+            handle_query_endpoint(&msg, &mut state.registry, reply);
         }
-        ipc::stop_labels::STOP_CANDIDATE => stop::handle_stop_candidate(&msg, state, ctx),
-        ipc::stop_labels::LIST_CANDIDATES => stop::handle_list_candidates(&msg, state, ctx),
-        svcmgr_labels::LIST_STOP_SOURCES => stop::handle_list_stop_sources(&msg, state, ctx),
-        _ =>
+        ipc::stop_labels::STOP_CANDIDATE =>
         {
-            let reply = IpcMessage::new(ipc::svcmgr_errors::UNKNOWN_OPCODE);
-            // SAFETY: ipc_buf is the registered IPC buffer.
-            let _ = unsafe { ipc::ipc_reply(&reply, ipc_buf) };
+            stop::handle_stop_candidate(&msg, state, ctx, reply);
         }
+        ipc::stop_labels::LIST_CANDIDATES =>
+        {
+            stop::handle_list_candidates(&msg, state, ctx, reply);
+        }
+        svcmgr_labels::LIST_STOP_SOURCES =>
+        {
+            stop::handle_list_stop_sources(&msg, state, reply);
+        }
+        _ => reply.set_status(ipc::svcmgr_errors::UNKNOWN_OPCODE),
     }
 }
 
@@ -1103,42 +1090,30 @@ pub(crate) fn registry_lookup_derived(
 }
 
 /// Handle `QUERY_ENDPOINT`: look up a name in the discovery registry and
-/// reply with a derived SEND cap if found.
-fn handle_query_endpoint(msg: &IpcMessage, registry: &mut registry::Registry, ipc_buf: *mut u64)
+/// reply with a derived SEND cap if found. A reply that does not deliver the
+/// cap deletes it from svcmgr's `CSpace` (`Reply::set_or_delete_caps`), so
+/// none accumulates over svcmgr's lifetime.
+fn handle_query_endpoint(msg: &IpcMessage, registry: &mut registry::Registry, reply: &mut Reply)
 {
     let name_len = ((msg.label >> 16) & 0xFFFF) as usize;
     let name_buf = read_name_from_msg(msg, name_len);
     let Some(name) = name_buf.as_ref().and_then(|buf| buf.get(..name_len))
     else
     {
-        let reply = IpcMessage::new(ipc::svcmgr_errors::INVALID_NAME);
-        // SAFETY: ipc_buf is the registered IPC buffer.
-        let _ = unsafe { ipc::ipc_reply(&reply, ipc_buf) };
+        reply.set_status(ipc::svcmgr_errors::INVALID_NAME);
         return;
     };
     match registry_lookup_derived(registry, name, Resolver::Query)
     {
         Ok(derived) =>
         {
-            let reply = IpcMessage::builder(ipc::svcmgr_errors::SUCCESS)
-                .cap(derived)
-                .build();
-            // SAFETY: ipc_buf is the registered IPC buffer.
-            let send_result = unsafe { ipc::ipc_reply(&reply, ipc_buf) };
-            if send_result.is_err()
-            {
-                // ipc_reply did not transfer the cap out of svcmgr's
-                // CSpace; delete the freshly-derived slot to avoid
-                // cumulative leakage over svcmgr's lifetime.
-                let _ = syscall::cap_delete(derived);
-            }
+            reply.set_or_delete_caps(
+                IpcMessage::builder(ipc::svcmgr_errors::SUCCESS)
+                    .cap(derived)
+                    .build(),
+            );
         }
-        Err(code) =>
-        {
-            let reply = IpcMessage::new(code);
-            // SAFETY: ipc_buf is the registered IPC buffer.
-            let _ = unsafe { ipc::ipc_reply(&reply, ipc_buf) };
-        }
+        Err(code) => reply.set_status(code),
     }
 }
 
@@ -1164,7 +1139,7 @@ fn dispatch_deaths(state: &mut SvcmgrState, ctx: &restart::RestartCtx)
     });
     if full
     {
-        std::os::seraph::log!(warn: "a death queue drained full; resyncing services");
+        std::os::seraph::log!(warn: "death queue drained full");
         resync_deaths(state, ctx);
     }
 }
@@ -1226,7 +1201,7 @@ pub(crate) fn route_death(
     let Some(svc) = state.table.services.get(idx)
     else
     {
-        std::os::seraph::log!(warn: "death notification with unknown correlator");
+        std::os::seraph::log!(warn: "death post for unknown slot {idx}");
         return;
     };
     if !svcmgr_defs::death_tag::routes(tag, svc.active, svc.instance)
@@ -1282,8 +1257,7 @@ fn route_namespace_server_death(
 )
 {
     std::os::seraph::log!(
-        error: "{} died before reconciliation (exit reason {exit_reason:#x}); \
-         no service recipe can be read",
+        critical: "{} died before reconciliation, exit_reason={exit_reason:#x}",
         endowed_servers::VFSD
     );
     definitions::reconcile::release_unsupervised(&mut state.pending, "vfsd is dead");
@@ -1412,7 +1386,7 @@ fn initiate_graceful_shutdown(state: &mut SvcmgrState, ctx: &restart::RestartCtx
     else
     {
         std::os::seraph::log!(
-            error: "graceful shutdown impossible: no shutdown actuator; system in degraded state"
+            alert: "graceful shutdown impossible: no shutdown actuator"
         );
         return;
     };
@@ -1420,8 +1394,7 @@ fn initiate_graceful_shutdown(state: &mut SvcmgrState, ctx: &restart::RestartCtx
     else
     {
         std::os::seraph::log!(
-            error: "graceful shutdown impossible: shutdown actuator is not in the service table; \
-             system in degraded state"
+            alert: "graceful shutdown impossible: shutdown actuator not in the service table"
         );
         return;
     };
@@ -1440,8 +1413,7 @@ fn initiate_graceful_shutdown(state: &mut SvcmgrState, ctx: &restart::RestartCtx
     if !service_running(entry)
     {
         std::os::seraph::log!(
-            error: "graceful shutdown impossible: shutdown actuator {} is down; \
-             system in degraded state",
+            alert: "graceful shutdown impossible: shutdown actuator {} down",
             entry.name_str()
         );
         return;
@@ -1455,7 +1427,7 @@ fn initiate_graceful_shutdown(state: &mut SvcmgrState, ctx: &restart::RestartCtx
     else
     {
         std::os::seraph::log!(
-            error: "graceful shutdown: cannot derive a SEND on shutdown actuator {}",
+            alert: "graceful shutdown impossible: no SEND on shutdown actuator {}",
             entry.name_str()
         );
         return;
@@ -1467,7 +1439,7 @@ fn initiate_graceful_shutdown(state: &mut SvcmgrState, ctx: &restart::RestartCtx
     // On the success path the actuator powers off and this never returns.
     // On a failure path we surface the cap leak rather than ignore it.
     let _ = syscall::cap_delete(shutdown_cap);
-    std::os::seraph::log!(error: "graceful shutdown: SHUTDOWN call returned (failure path)");
+    std::os::seraph::log!(alert: "graceful shutdown impossible: SHUTDOWN call returned");
 }
 
 /// Whether `entry`'s service is running: the entry is active, holds an

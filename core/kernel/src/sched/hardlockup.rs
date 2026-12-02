@@ -210,9 +210,11 @@ impl Turn
 static TURN: Turn = Turn::new();
 
 /// The longest a reporter waits for another to finish printing, in
-/// microseconds: longer than a whole dump takes at the serial line's rate, so
-/// two reporters' lines do not interleave, and bounded, so a reporter that
-/// never finishes delays the others only once.
+/// microseconds: longer than a dump of an ordinary registry takes at the serial
+/// line's rate, so two reporters' lines do not interleave, and bounded, so a
+/// reporter that has not finished, a dump that goes on through a large
+/// registry one batch per tick or one that never ends, delays the others only
+/// once.
 #[cfg(not(test))]
 const PRINT_WAIT_US: u64 = 5_000_000;
 
@@ -245,6 +247,30 @@ impl PrintTurn
             held: taken == Taken::Held,
         }
     }
+}
+
+#[cfg(not(test))]
+impl PrintTurn
+{
+    /// Keep the turn held past this guard, for a report that goes on printing
+    /// at later timer ticks of this CPU (the watchdog dump's registry walk,
+    /// `sched::watchdog_dump_resume`), which releases it at its end with
+    /// [`release_kept_turn`]. Returns whether a turn was kept: `false` when
+    /// the take timed out, so there is none to release.
+    pub(super) fn keep(mut self) -> bool
+    {
+        let held = self.held;
+        self.held = false;
+        held
+    }
+}
+
+/// Release the turn this CPU kept with [`PrintTurn::keep`]; a CPU that does
+/// not hold the turn changes nothing.
+#[cfg(not(test))]
+pub(super) fn release_kept_turn()
+{
+    TURN.release(crate::arch::current::cpu::current_cpu());
 }
 
 #[cfg(not(test))]
@@ -335,7 +361,7 @@ impl Report for OverflowReport<'_>
     fn dump(&mut self)
     {
         super::DUMP_FROM_NMI.store(true, core::sync::atomic::Ordering::Relaxed);
-        super::watchdog_dump("hardlockup: heartbeat stalled with interrupts masked");
+        super::watchdog_dump("hardlockup: heartbeat stalled with interrupts masked", None);
     }
 }
 

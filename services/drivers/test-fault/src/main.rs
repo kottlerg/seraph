@@ -87,7 +87,7 @@ fn main() -> !
     let creator = info.creator_endpoint;
     if creator == 0
     {
-        std::os::seraph::log!("test-fault: no creator endpoint");
+        std::os::seraph::log!("no creator endpoint");
         syscall::thread_exit();
     }
 
@@ -101,7 +101,7 @@ fn main() -> !
         let Ok(round) = (unsafe { ipc::bootstrap::request_round(creator, ipc_buf) })
         else
         {
-            std::os::seraph::log!("test-fault: bootstrap round failed");
+            std::os::seraph::log!("bootstrap round failed");
             syscall::thread_exit();
         };
         match list.absorb(&round)
@@ -112,7 +112,7 @@ fn main() -> !
                 Some(test_fault_labels::ORPHAN_BAR_BYTES) => orphan(creator, ipc_buf),
                 Some(test_fault_labels::DIE_BAR_BYTES) =>
                 {
-                    std::os::seraph::log!("test-fault: exiting before the next round");
+                    std::os::seraph::log!("exiting before the next round");
                     syscall::thread_exit();
                 }
                 _ =>
@@ -120,7 +120,7 @@ fn main() -> !
             },
             Err(_) =>
             {
-                std::os::seraph::log!("test-fault: resource list does not decode");
+                std::os::seraph::log!("resource list does not decode");
                 syscall::thread_exit();
             }
         }
@@ -139,7 +139,7 @@ fn main() -> !
     // SAFETY: ipc_buf is the registered IPC buffer page.
     if let Err(e) = unsafe { ipc::report_driver_ready(eps.devmgr_query, ipc_buf) }
     {
-        std::os::seraph::log!("test-fault: DRIVER_READY failed ({:?}); exiting", e);
+        std::os::seraph::log!("DRIVER_READY failed, {}", e);
         syscall::thread_exit();
     }
     serve(eps.service, ipc_buf);
@@ -151,8 +151,8 @@ fn touch(why: &str) -> Vec<u8>
 {
     let held = std::vec![0xA5u8; test_fault_labels::HOLD_BYTES];
     std::os::seraph::log!(
-        "test-fault: holding {} bytes, {}",
-        test_fault_labels::HOLD_BYTES,
+        "holding {} MiB, role={}",
+        test_fault_labels::HOLD_BYTES >> 20,
         why
     );
     held
@@ -174,7 +174,7 @@ fn hold(held: &[u8]) -> !
 /// The hang role: never report ready.
 fn hang() -> !
 {
-    hold(&touch("never reporting ready"))
+    hold(&touch("hang"))
 }
 
 /// The orphan role: touch the memory first, so it is held whether or not
@@ -183,7 +183,7 @@ fn hang() -> !
 /// process.
 fn orphan(creator: u64, ipc_buf: *mut u64) -> !
 {
-    let held = touch("refusing the bootstrap");
+    let held = touch("orphan");
     let bad = IpcMessage::new(BAD_ROUND_LABEL);
     // SAFETY: ipc_buf is the registered IPC buffer page.
     let _ = unsafe { ipc::ipc_call(creator, &bad, ipc_buf) };
@@ -224,7 +224,7 @@ fn serve(service_ep: u64, ipc_buf: *mut u64) -> !
         if msg.label == test_fault_labels::FAULT_EXIT
         {
             let _ = syscall::thread_sleep(test_fault_labels::FAULT_EXIT_DELAY_MS);
-            std::os::seraph::log!("test-fault: exiting on FAULT_EXIT");
+            std::os::seraph::log!("exiting on FAULT_EXIT");
             syscall::thread_exit();
         }
         if msg.label == test_fault_labels::FAULT_WORKER
@@ -244,7 +244,7 @@ fn fault_worker() -> !
         .name("test-fault-worker".into())
         .spawn(|| {
             let _ = syscall::thread_sleep(test_fault_labels::FAULT_EXIT_DELAY_MS);
-            std::os::seraph::log!("test-fault: worker thread faulting on FAULT_WORKER");
+            std::os::seraph::log!("worker thread faulting on FAULT_WORKER");
             // SAFETY: deliberately invalid: the null write faults, and no
             // handler maps the null page, so the fault is terminal.
             unsafe {
@@ -253,7 +253,7 @@ fn fault_worker() -> !
         });
     if spawned.is_err()
     {
-        std::os::seraph::log!("test-fault: FAULT_WORKER thread not started; exiting");
+        std::os::seraph::log!("FAULT_WORKER thread not started");
         syscall::thread_exit();
     }
     loop

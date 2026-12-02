@@ -425,10 +425,11 @@ so its threads send no `REGISTER_THREAD` and start without waiting on one
 The shared state is behind these locks:
 
 - The table lock guards the process table and the recent-exits ring (`process::Tables`). Its holder
-  makes syscalls that do not block on another process, the create reply among them (an
-  `ipc_reply`, made under the lock so a destroy marks the child either before the reply or after
-  it), and no IPC call but the two below; every other call, to memmgr for a child or for a verified
-  read's sender, to a file server, or to the crash decliner, is made after it is released. A
+  makes syscalls that do not block on another process, the create reply among them (sent alone
+  from the worker's `Reply::pooled` slot by its `flush`, under the lock so a destroy marks the
+  child either before the reply or after it), and no IPC call but the two below; every other call,
+  to memmgr for a child or for a verified read's sender, to a file server, or to the crash
+  decliner, is made after it is released. A
   verified read derives its copy of the sender's memmgr SEND under it, a syscall, and makes its
   calls with that copy after.
 - The death-set lock guards the death queues and their wait set. A bind that grows the set funds
@@ -450,8 +451,12 @@ Under any of these locks, two IPC calls can still happen, each a departure from 
 across a call ([docs/ipc-design.md](../../docs/ipc-design.md) § Multi-threaded servers), stated
 where each lock is defined. A growth of procmgr's heap calls memmgr. A log line calls logd, bounded
 at `LOG_CALL_TIMEOUT_MS` (5 s), and at `LOG_CALL_UNANSWERED_TIMEOUT_MS` (10 ms) once a log call of
-procmgr's has gone unanswered ([docs/limits.md](../../docs/limits.md)). Neither memmgr nor logd
-calls a procmgr label, so neither call can wait on a lock procmgr holds. A wedged logd can still
+procmgr's has gone unanswered ([docs/limits.md](../../docs/limits.md)). memmgr calls no procmgr
+label. logd calls procmgr from its main thread and its resync helper, but the receive workers that
+answer a log call call no other service
+([services/logd/docs/ipc-interface.md](../logd/docs/ipc-interface.md) § Receive pool), and
+procmgr's log lines never wait on logd's hold window (`set_no_wait`), so neither call can wait on
+a lock procmgr holds. A wedged logd can still
 stall a lock's holder, and every worker that waits on the lock, for one 5 s call. So the log lines
 of the checks every worker makes before each request (a crash service gone, a debugger gone) are
 written after their locks are released, and the locks are held across a log line only on paths

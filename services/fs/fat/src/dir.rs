@@ -28,7 +28,7 @@ use crate::fat::chain_next;
 // search and mutation engine below consumes them over block I/O.
 use fat_parse::{
     ATTR_LFN, FreeRunScan, RemoveRunScan, RemoveStep, TailSet, compose_tailed_name, encode_lfn,
-    pack_lfn_slot,
+    is_strict_83_char, pack_lfn_slot, short_name_case, strict_83,
 };
 pub use fat_parse::{
     DirEntry, LfnAccum, MAX_LFN_CHARS, MAX_LFN_UTF8, lfn_checksum, name_matches, parse_dir_entry,
@@ -502,8 +502,10 @@ pub struct RemovedEntry
     pub start_cluster: u32,
 }
 
-/// Insert a new 8.3 directory entry, prefixed by an LFN run when the
-/// supplied name does not fit strict 8.3.
+/// Insert a new 8.3 directory entry, prefixed by an LFN run whenever
+/// [`short_name_case`] gives no case bits for the name: a name that is not
+/// strict 8.3, or a strict one that mixes the cases within its base or its
+/// extension, or ends in its dot.
 ///
 /// `start_cluster` is the first cluster of the new file or directory's
 /// data chain (0 for an empty file with no allocated chain). `size` is
@@ -562,7 +564,12 @@ pub fn insert_entry(
     let sfn = generate_sfn(state, parent_dir_cluster, name, cache, ipc_buf)?;
     let chksum = lfn_checksum(&sfn);
 
-    let needs_lfn = !is_strict_83_match(&sfn, name);
+    // A strict 8.3 name whose base and extension are each of one case, and
+    // that does not end in its dot, is stored as its short name alone, its
+    // case in `DIR_NTRes`, so a listing reads it back as given; any other
+    // name takes a long-name run.
+    let nt_case = short_name_case(name, &sfn);
+    let needs_lfn = nt_case.is_none();
     // At most ceil(255 / 13) = 20 slots: `encode_lfn` bounds the units.
     let lfn_slot_count = if needs_lfn
     {
@@ -608,7 +615,7 @@ pub fn insert_entry(
         NewEntryKind::File => ATTR_ARCHIVE,
         NewEntryKind::Dir => ATTR_DIRECTORY,
     };
-    let raw_83 = pack_83_entry(&sfn, attr, start_cluster, size);
+    let raw_83 = pack_83_entry(&sfn, nt_case.unwrap_or(0), attr, start_cluster, size);
     write_dir_slot(entry_slot, &raw_83, cache, ipc_buf)?;
 
     Ok(entry_slot)
@@ -892,7 +899,7 @@ pub fn write_dot_entries(
     // First sector: "." and ".." entries packed at offsets 0 and 32;
     // remaining slots zeroed (== "end of directory" sentinel for every
     // following slot). The cluster's other sectors are zeroed below.
-    let dot = pack_83_entry(b".          ", ATTR_DIRECTORY, new_dir_cluster, 0);
+    let dot = pack_83_entry(b".          ", 0, ATTR_DIRECTORY, new_dir_cluster, 0);
     let dotdot_cluster = if parent_cluster == state.root_cluster
     {
         0
@@ -901,7 +908,7 @@ pub fn write_dot_entries(
     {
         parent_cluster
     };
-    let dotdot = pack_83_entry(b"..         ", ATTR_DIRECTORY, dotdot_cluster, 0);
+    let dotdot = pack_83_entry(b"..         ", 0, ATTR_DIRECTORY, dotdot_cluster, 0);
     *slot_mut(&mut buf, 0)? = dot;
     *slot_mut(&mut buf, 32)? = dotdot;
     // A cluster holds at least one sector.
@@ -1108,12 +1115,15 @@ fn slot_mut(buf: &mut [u8; MAX_SECTOR_SIZE], offset: usize) -> Result<&mut [u8; 
         .ok_or(FatError::Corrupt)
 }
 
-fn pack_83_entry(name: &[u8; 11], attr: u8, cluster: u32, size: u32) -> [u8; 32]
+/// The 32-byte short entry of `name` with the `DIR_NTRes` case bits
+/// `nt_case` ([`short_name_case`]).
+fn pack_83_entry(name: &[u8; 11], nt_case: u8, attr: u8, cluster: u32, size: u32) -> [u8; 32]
 {
     let mut e = [0u8; 32];
     e[..11].copy_from_slice(name);
     e[11] = attr;
-    // bytes 12 (DIR_NTRes) through 19 (creation timestamps): all zero
+    e[12] = nt_case;
+    // bytes 13 through 19 (creation timestamps): all zero
     // for v0.1.0; timestamp support filed as a follow-up.
     // DIR_FstClusHI holds the high half of the little-endian cluster number,
     // DIR_FstClusLO the low half.
@@ -1128,7 +1138,9 @@ fn pack_83_entry(name: &[u8; 11], attr: u8, cluster: u32, size: u32) -> [u8; 32]
 /// Generate a short (8.3) filename for `name`, unique in the parent
 /// directory.
 ///
-/// Strict-8.3 names round-trip exactly (uppercased). Any other name gets a
+/// A strict 8.3 name is stored as its upper-case form ([`strict_83`]),
+/// with its case restored by `DIR_NTRes` or a long-name run
+/// ([`insert_entry`]). Any other name gets a
 /// basis of up to eight valid uppercased base characters and the first three
 /// valid characters after the last `.`, then the Microsoft FAT
 /// specification's numeric tail: `~N` with the basis shortened to fit, for
@@ -1149,7 +1161,7 @@ fn generate_sfn(
     ipc_buf: *mut u64,
 ) -> Result<[u8; 11], FatError>
 {
-    if let Some(strict) = try_strict_83(name)
+    if let Some(strict) = strict_83(name)
     {
         return Ok(strict);
     }
@@ -1162,56 +1174,6 @@ fn generate_sfn(
         .lowest_free()
         .and_then(|tail| compose_tailed_name(&basis, tail))
         .ok_or(FatError::NoSpace)
-}
-
-fn try_strict_83(name: &[u8]) -> Option<[u8; 11]>
-{
-    // Split at the first dot: a second dot, or a leading one (an empty
-    // base), makes the name not strict 8.3.
-    let mut parts = name.splitn(2, |&b| b == b'.');
-    let base = parts.next().unwrap_or_default();
-    let ext = parts.next().unwrap_or_default();
-    if base.is_empty()
-        || base.len() > 8
-        || ext.len() > 3
-        || ext.contains(&b'.')
-        || !base.iter().chain(ext).all(|&b| is_strict_83_char(b))
-    {
-        return None;
-    }
-    let mut out = [b' '; 11];
-    let (out_base, out_ext) = out.split_at_mut(8);
-    for (o, &b) in out_base.iter_mut().zip(base)
-    {
-        *o = to_upper(b);
-    }
-    for (o, &b) in out_ext.iter_mut().zip(ext)
-    {
-        *o = to_upper(b);
-    }
-    Some(out)
-}
-
-fn is_strict_83_char(b: u8) -> bool
-{
-    // FAT short name allowed character set, simplified to the
-    // uppercase subset: letters, digits, and a small punctuation set.
-    // Lowercase letters are allowed and uppercased on entry.
-    matches!(b,
-        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' |
-        b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'(' | b')' |
-        b'-' | b'@' | b'^' | b'_' | b'`' | b'{' | b'}' | b'~'
-    )
-}
-
-fn is_strict_83_match(sfn: &[u8; 11], name: &[u8]) -> bool
-{
-    let Some(strict) = try_strict_83(name)
-    else
-    {
-        return false;
-    };
-    strict == *sfn
 }
 
 /// The numeric-tail basis of a non-strict name: up to eight valid

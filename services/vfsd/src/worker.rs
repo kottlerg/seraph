@@ -36,7 +36,7 @@ pub fn bootstrap_loop(bootstrap_ep: u64, state: &Mutex<BootstrapState>) -> !
         syscall::thread_exit();
     }
 
-    let mut guard = ipc::recv_guard::RecvGuard::new(crate::recv_diag);
+    let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
     loop
     {
         // SAFETY: ipc_buf is the thread-registered IPC buffer page.
@@ -196,7 +196,7 @@ fn handle_create_from_file(
     if create_reply.label != 0
     {
         std::os::seraph::log!(
-            warn: "active worker: CREATE_FROM_FILE failed (code={})",
+            warn: "active worker: CREATE_FROM_FILE refused, label={:#x}",
             create_reply.label
         );
         abandon_bootstrap(bootstrap_state, badge, bootstrap_handle);

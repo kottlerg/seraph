@@ -30,3 +30,6 @@ death-set = { path = "../../../shared/death-set", features = ["model"] }
 
 [lints]
 workspace = true
+
+[package.metadata.seraph]
+log-lint = true

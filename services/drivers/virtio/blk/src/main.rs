@@ -196,7 +196,7 @@ fn map_register_window(caps: &DriverCaps, layout: &RegisterLayout) -> u64
         };
         if let Err(e) = mapped
         {
-            std::os::seraph::log!(error: "BAR mmio_map failed, err={e:#x}");
+            std::os::seraph::log!(error: "BAR mmio_map failed, err={e}");
             syscall::thread_exit();
         }
     }
@@ -223,7 +223,7 @@ fn query_device_info(devmgr_ep: u64, ipc_buf: *mut u64) -> VirtioPciStartupInfo
         Ok(reply) => reply,
         Err(e) =>
         {
-            std::os::seraph::log!(error: "QUERY_DEVICE_INFO failed, err={e:#x}");
+            std::os::seraph::log!(error: "QUERY_DEVICE_INFO failed, err={e}");
             syscall::thread_exit();
         }
     };
@@ -419,7 +419,7 @@ fn allocate_and_map_rings(queue_size: u16, caps: &DriverCaps, ipc_buf: *mut u64)
     };
     if let Err(e) = mapped
     {
-        std::os::seraph::log!(error: "ring mem_map failed, err={e:#x}");
+        std::os::seraph::log!(error: "ring mem_map failed, err={e}");
         syscall::thread_exit();
     }
     let Some(ring_bytes) = ring_pages
@@ -560,7 +560,7 @@ fn setup_io_buffer(caps: &DriverCaps, ipc_buf: *mut u64) -> IoLayout
     };
     if let Err(e) = mapped
     {
-        std::os::seraph::log!(error: "data mem_map failed, err={e:#x}");
+        std::os::seraph::log!(error: "data mem_map failed, err={e}");
         syscall::thread_exit();
     }
 
@@ -661,11 +661,11 @@ fn isr_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
     {
         ipc::recv_guard::RecvFailureStage::First =>
         {
-            std::os::seraph::log!(warn: "interrupt: receive failing, err={err:#x}");
+            std::os::seraph::log!(warn: "interrupt: receive failing, err={err}");
         }
         ipc::recv_guard::RecvFailureStage::Fatal =>
         {
-            std::os::seraph::log!(error: "interrupt: receive wedged, err={err:#x}");
+            std::os::seraph::log!(error: "interrupt: receive wedged, err={err}");
         }
     }
 }
@@ -1537,7 +1537,7 @@ fn start_sweeper(service_ep: u64) -> u64
         Ok(cap) => cap,
         Err(e) =>
         {
-            std::os::seraph::log!(error: "region sweeper endpoint cap not derived, err={e:#x}");
+            std::os::seraph::log!(error: "region sweeper endpoint cap not derived, err={e}");
             syscall::thread_exit();
         }
     };
@@ -1572,7 +1572,7 @@ fn sweep(set: u64, sweep_ep: u64)
             Err(e) if e == interrupted => continue,
             Err(e) =>
             {
-                std::os::seraph::log!(error: "region sweep wait failed, err={e:#x}");
+                std::os::seraph::log!(error: "region sweep wait failed, err={e}");
                 return;
             }
         };
@@ -1588,7 +1588,7 @@ fn sweep(set: u64, sweep_ep: u64)
                 // runtime's thread start registered.
                 if let Err(e) = unsafe { ipc::ipc_call(sweep_ep, &request, ipc_buf) }
                 {
-                    std::os::seraph::log!(warn: "region post not delivered, tag={:#x} err={e:#x}", entry.tag);
+                    std::os::seraph::log!(warn: "region post not delivered, tag={:#x} err={e}", entry.tag);
                 }
             }
             // The readiness lapsed between the wait and the receive.
@@ -1596,7 +1596,7 @@ fn sweep(set: u64, sweep_ep: u64)
             {}
             Err(e) =>
             {
-                std::os::seraph::log!(error: "region sweep queue receive failed, err={e:#x}");
+                std::os::seraph::log!(error: "region sweep queue receive failed, err={e}");
                 return;
             }
         }
@@ -1616,7 +1616,7 @@ fn start_interrupts(interrupt: DeviceInterrupt, window_va: u64, layout: &Registe
     let completion = create_notification("completion notification");
     if let Err(e) = syscall::irq_register(interrupt.cap(), irq_notification, interrupt.mode())
     {
-        std::os::seraph::log!(error: "irq_register failed, err={e:#x}");
+        std::os::seraph::log!(error: "irq_register failed, err={e}");
         syscall::thread_exit();
     }
     // The interrupt-service thread acknowledges every delivery of a wired

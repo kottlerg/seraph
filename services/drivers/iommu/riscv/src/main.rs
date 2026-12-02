@@ -99,7 +99,7 @@ fn map_registers(aspace: u64, registers: Registers) -> Option<u64>
         unsafe { std::os::seraph::mmio_map_funded(aspace, registers.cap, va, registers.pages) };
     if let Err(e) = mapped
     {
-        std::os::seraph::log!(error: "register window: mmio_map failed, err={e:#x}");
+        std::os::seraph::log!(error: "register window: mmio_map failed, err={e}");
         return None;
     }
     Some(va)

@@ -1200,9 +1200,9 @@ pub struct BootInfo
     /// segment array so the kernel can map init without an ELF parser.
     pub init_image: InitImage,
 
-    /// Additional boot modules: the bundle's entries other than `init`
-    /// (ELF images for early services, and data entries), then the
-    /// [`TRUST_STORE_MODULE`]; see the [`bundle`] module for the wire
+    /// Additional boot modules: the bundle's entries other than `init` and
+    /// the signed index (ELF images for early services, and data entries),
+    /// then the [`TRUST_STORE_MODULE`]; see the [`bundle`] module for the wire
     /// format and the `init` entry name special-cased by the bootloader.
     pub modules: ModuleSlice,
 

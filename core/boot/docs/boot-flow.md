@@ -133,19 +133,33 @@ Detail: [elf-loading.md](elf-loading.md)
 
 ### Step 4: Parse Bundle (Init ELF + Boot Modules)
 
-The bootloader walks the bundle header from step 2 twice. The first walk verifies every
-entry against the trust store under its entry name, `init` as init, an entry under `/config/`
-but a platform table (`bundle::is_configuration`) as configuration, and every other entry, the
-tables included, as a boot module
-([docs/signing.md](../../../docs/signing.md) § Which Stage Verifies What), before any entry is
-parsed or exposed; a refusal is fatal (`BootError::SignatureRefused`, naming the entry), and so
-is an entry named `trust-store` (`BootError::InvalidBundle`), a name the bootloader reserves,
-an entry whose body starts before the page boundary after the previous entry's body
-(`BootError::InvalidBundle`; bodies are in header order, no two on one page,
-[bundle.rs](../../../abi/boot-protocol/src/bundle.rs)), and a bundle with no boot-time policy
-entry `/config/boot/policy.conf` (`bundle::POLICY_ENTRY_NAME`) or with two
-(`BootError::InvalidBundle`;
-[docs/signing.md](../../../docs/signing.md) § Configuration). The second walk produces both
+The bootloader walks the bundle header from step 2 twice. The first walk (`verify_bundle`)
+checks the bundle against its signed index and verifies every entry before any entry is parsed or
+exposed, in the strict order [docs/signing.md](../../../docs/signing.md) § Which Stage Verifies
+What sets, each step only once the one before it has passed:
+
+1. The header alone (`bundle_index_entry`): at most `MAX_BOOT_MODULES + 1` entries; each body
+   starting at or past the page boundary after the previous entry's body (bodies are in header
+   order, no two on one page, [bundle.rs](../../../abi/boot-protocol/src/bundle.rs)); every name
+   `init` or an install path, so none is `trust-store`, a name the bootloader reserves; no name
+   twice; and the index entry `/config/boot/bundle.index` (`bundle::INDEX_ENTRY_NAME`) among them.
+   A failure is `BootError::InvalidBundle`.
+2. The index, verified in the configuration role under its name; only then is its verified body
+   parsed (`objsig::index`, `Names::Bundle`), a body that does not parse being
+   `BootError::InvalidBundle`.
+3. The set, on names alone (`bundle_set_matches`): every entry but the index named by the index,
+   every name of the index an entry's, and the index not naming itself. No other entry is verified
+   before the set matches.
+4. Each other entry, verified under its entry name, `init` as init, an entry under `/config/` but
+   a platform table (`bundle::is_configuration`) as configuration, and every other entry, the
+   tables included, as a boot module, its body's SHA-512 compared with its index line; and a
+   boot-time policy entry `/config/boot/policy.conf` (`bundle::POLICY_ENTRY_NAME`) among them
+   ([docs/signing.md](../../../docs/signing.md) § Configuration), its absence being
+   `BootError::InvalidBundle`.
+
+A refusal is fatal: `BootError::SignatureRefused` for an object the verifier refuses, and
+`BootError::BundleIndex` for an entry the index does not name, a name of the index the bundle
+lacks, or a body other than its line's, each naming the entry. The second walk produces both
 [`InitImage`](../../../abi/boot-protocol/src/lib.rs) and the `BootModule[]` array.
 
 **Init** is the bundle entry whose name (NUL-trimmed) equals
@@ -158,7 +172,8 @@ and file data copied in. The resulting `InitImage` is stored in
 `BootInfo.init_image`. Exactly one bundle entry MUST carry this name;
 zero or two is `BootError::InvalidBundle`.
 
-**Boot modules** are every *other* bundle entry. For each one the bootloader synthesises a
+**Boot modules** are every bundle entry but `init` and the index, which no stage after the
+bootloader reads. For each one the bootloader synthesises a
 `BootModule { name, physical_base: bundle_phys + entry.offset, size }` record directly, `size` being
 the whole signed object, its trailer included — there is no per-module allocation or copy because
 the bundle bodies are already 4096-byte aligned within the bundle allocation. At most
@@ -376,7 +391,7 @@ this donated page after consuming them. The `version` field is set to
 | `bsp_id` | APIC ID of the BSP (x86-64) or boot hart ID from `EFI_RISCV_BOOT_PROTOCOL` (RISC-V) |
 | `cpu_ids` | Physical address of the per-CPU hardware identifiers, `cpu_count` `u32`s in pages of their own allocated in step 5; `cpu_ids[0] == bsp_id` |
 | `ap_trampoline_page` | 4 KiB physical frame for AP startup code. x86-64: below 1 MiB (SIPI vector constraint). RISC-V: any 4 KiB page (SBI HSM has no placement constraint). Zero if allocation failed; the kernel then halts at Phase 8 when more than one CPU is listed ([initialization.md § Phase 8](../../kernel/docs/initialization.md)). |
-| `reclaim_ranges` | `ReclaimSlice` over a dedicated 4 KiB scratch page recording bootloader pages the kernel reclaims into the cap surface. Populated from `BootAllocations` (`BootInfo` page, module descriptor array, memory-map entry array, MMIO aperture array, the named and heuristic aperture-seed buffers, the reclaim-array page itself, the AP trampoline page), the CPU-id pages from step 5, the raw UEFI memory-map buffer from step 7 (zeroed after its last read here), the buffer of the memory map `efi_main` took at entry, which bounds every firmware-table read (zeroed after the VMGENID scan, its last reader), `page_table.reclaim_spans()` (the bootloader's page-table frame pool as one range, and on x86-64 the LA57 toggle page when one is installed), and per-gap carve-outs over the bundle allocation — the header + entry table + leading pad, the init ELF source body (no longer needed after `load_init` copied segments out), and any inter-module or trailing slack pages. Module bodies, and the `trust-store` module's pages outside the bundle, are skipped here because `cap::mint_module_memory_caps` already mints Memory caps over them; pushing them again would double-register pages in the buddy ledger. Each `ReclaimRange` carries a `flags: u32`; bit 0 (`RECLAIM_FLAG_LATE`) marks the AP trampoline entry so the kernel defers minting it until the post-SMP-bringup late-reclaim pass. All other entries are minted by `cap::mint_reclaim_memory_caps`, which `cap::init_capability_system` calls in Phase 7 after `populate_cspace` returns ([initialization.md § Phase 7](../../kernel/docs/initialization.md#phase-7-capability-system)). |
+| `reclaim_ranges` | `ReclaimSlice` over a dedicated 4 KiB scratch page recording bootloader pages the kernel reclaims into the cap surface. Populated from `BootAllocations` (`BootInfo` page, module descriptor array, memory-map entry array, MMIO aperture array, the named and heuristic aperture-seed buffers, the reclaim-array page itself, the AP trampoline page), the CPU-id pages from step 5, the raw UEFI memory-map buffer from step 7 (zeroed after its last read here), the buffer of the memory map `efi_main` took at entry, which bounds every firmware-table read (zeroed after the VMGENID scan, its last reader), `page_table.reclaim_spans()` (the bootloader's page-table frame pool as one range, and on x86-64 the LA57 toggle page when one is installed), and per-gap carve-outs over the bundle allocation — the header + entry table + leading pad, the init ELF source body (no longer needed after `load_init` copied segments out), the bundle's index body (read only by step 4's verification), and any inter-module or trailing slack pages. Module bodies, and the `trust-store` module's pages outside the bundle, are skipped here because `cap::mint_module_memory_caps` already mints Memory caps over them; pushing them again would double-register pages in the buddy ledger. Each `ReclaimRange` carries a `flags: u32`; bit 0 (`RECLAIM_FLAG_LATE`) marks the AP trampoline entry so the kernel defers minting it until the post-SMP-bringup late-reclaim pass. All other entries are minted by `cap::mint_reclaim_memory_caps`, which `cap::init_capability_system` calls in Phase 7 after `populate_cspace` returns ([initialization.md § Phase 7](../../kernel/docs/initialization.md#phase-7-capability-system)). |
 | `boot_entropy_seed` | Conditioned entropy seed for the pool, drawn from `EFI_RNG_PROTOCOL` (or a DTB `/chosen/rng-seed` fallback) in step 5c; valid for `boot_entropy_len` bytes, remainder zero. Absorbed into the kernel entropy pool at Phase 5 ([entropy.md](../../kernel/docs/entropy.md)). The separate KASLR entropy words never appear in `BootInfo`. |
 | `boot_entropy_len` | Valid leading byte count of `boot_entropy_seed`; zero when neither source yields a seed, in which case the kernel seeds from its remaining sources. |
 | `vmgenid_paddr` | Physical address of the 16-byte ACPI VMGENID GUID (QEMU VMGENID SSDT scan in step 9, run wherever an RSDP is present; only x86-64 QEMU wires the device today; see [firmware-parsing.md](firmware-parsing.md)); zero when absent. |

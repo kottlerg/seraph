@@ -239,10 +239,13 @@ pub const DONATE_MEMORY_CAPS: u64 = 5;
 /// * `data[16]` — `draw_room_bytes`: the free pages a fault on a committed
 ///   page of a process outside the system reserve may take now: all of
 ///   `data[3]` while no swap slot is registered, else those above the
-///   growth floor, `data[11]`. memmgr declines such a fault as a commit
-///   overrun (decline code 11) when it finds none. The draw room is open at
+///   committed draws' floor, `data[6]` plus the lesser of the swapped pages
+///   of uncommitted regions not lent (`data[10]` less `data[18]` and
+///   `data[30]`) and `data[6]`, which is at most the growth floor
+///   `data[11]`. memmgr declines such a fault as a commit overrun (decline
+///   code 11) when it finds none. The draw room is open at
 ///   [`DEMAND_CHUNK_BYTES`] or more, room for any one committed draw (a
-///   fault's, or the restore of a committed chunk), and a
+///   fault's, or the restore of a committed or lent chunk), and a
 ///   [`REGISTER_PRESSURE`] draw-room bit says it opened. It reads `data[3]`
 ///   less the run of a cache refill in flight, a part of `data[23]` no
 ///   selection reaches until the refill ends.
@@ -281,6 +284,12 @@ pub const DONATE_MEMORY_CAPS: u64 = 5;
 /// * `data[28]`, `data[29]` — the restores of evicted chunks memmgr made
 ///   with its ledger lock held throughout, and the microseconds it held it
 ///   across them. Counts that only move up.
+/// * `data[30]` — `lent_swapped_bytes`: the part of `data[10]` in the
+///   chunks of uncommitted regions lent to the committed draws: evicted for a
+///   committed draw that found too few free pages while the headroom the
+///   committed draws leave was short of `data[6]`. The growth floor
+///   (`data[11]`) counts them; the committed draws' floor (`data[16]`) does
+///   not, and their restores are committed draws.
 ///
 /// The pages in no account are `data[2]` less `data[3]`, `data[4]`,
 /// `data[9]`, `data[20]` and `data[21]`. memmgr keeps each page it owns
@@ -289,7 +298,7 @@ pub const DONATE_MEMORY_CAPS: u64 = 5;
 /// The all-RAM-accounted identity is `data[0] == data[1] + data[2]`: every
 /// page of RAM is either fixed kernel reserve or in memmgr's pool, with no
 /// invisible residue. A nonzero `data[0] - data[1] - data[2]` is leaked
-/// "dark" memory. `data[3]` to `data[29]` are appended fields — readers
+/// "dark" memory. `data[3]` to `data[30]` are appended fields — readers
 /// needing only the identity may ignore them.
 pub const QUERY_POOL_STATUS: u64 = 6;
 /// Register a demand-paged anonymous region for the calling process.

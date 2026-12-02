@@ -1574,7 +1574,9 @@ The `memhog` fixture (`memhog.svc`, `restart = on_failure`, `oom_stop = yes`) is
 `none` sets stage crashd, so the held-write path of that phase (a child's page fault crashd holds
 until oomd's stop frees memory), and the write part of the `memmgr_swap_commit` phase (a child's
 commitment past the draw room, its commit overruns held by crashd until write-out to swap opens
-memmgr's draw room), run in each of them. The `stopsrc` fixture (`stopsrc.svc`, `restart
+memmgr's draw room), and the `memmgr_commit_lend` phase (the same commitment written with none of
+it resident at the floor, served by uncommitted chunks lent to the committed draws), run in each of
+them. The `stopsrc` fixture (`stopsrc.svc`, `restart
 = always`, `stop_source = program`) is in both sets: svctest's `svcmgr_stop_service` phase reads
 that svcmgr lists it, beside sessiond, as a stop source of the program class and that a job it
 started ends with it, and its `oom_policy` phase has it start a job that oomd stops before memhog.

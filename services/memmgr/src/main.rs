@@ -2198,7 +2198,9 @@ fn pool_run_of(slot: u64) -> Option<FreeRun>
 /// count, which a cap memmgr kept by mistake raises for good, memmgr's
 /// metadata pages and the pages the frame records hold, and whether a
 /// committed draw found too few free pages since the draw room last opened,
-/// so memmgr evicts for frames until it opens, one snapshot so the
+/// so memmgr evicts for frames until it opens, then the receive threads'
+/// cached pages, the lock and restore counts, and the swapped pages of the
+/// chunks lent to the committed draws, one snapshot so the
 /// pool's accounts sum (services/memmgr/docs/ipc-interface.md § Label 6).
 /// Read-only; the caller asserts `system_ram == kernel_reserved + pool_total`.
 /// `pool_total` is the monotonic owned-RAM counter scaled to bytes; `free` is
@@ -2247,6 +2249,7 @@ fn handle_query_pool_status(l: &mut MemLedger, answer: &mut Answer, boot: &InitB
         STRIPES.waits().1,
         RESTORES.load(Ordering::Relaxed),
         RESTORE_HELD_US.load(Ordering::Relaxed),
+        l.lent_pages().saturating_mul(PAGE_SIZE),
     ];
     let reply = IpcMessage::builder(memmgr_errors::SUCCESS)
         .words(0, &words)
@@ -3079,7 +3082,7 @@ enum FaultDecline
     /// free pool has no frame for it even after memmgr evicted victims in its
     /// turn ([`evict::draw_room`]); while a swap service has registered
     /// swap slots, a process outside the system reserve finds only the frames
-    /// above the growth floor. Only registered swap slots, or memmgr's own
+    /// above the committed draws' floor. Only registered swap slots, or memmgr's own
     /// metadata taking the free pages `promised` counts, make it reachable
     /// (services/memmgr/docs/memory-pool.md § Commit, Overcommit).
     CommitOverrun = 11,
@@ -4506,12 +4509,12 @@ const fn pressure_wire(level: PressureLevel) -> u64
 static DRAW_OPEN: AtomicBool = AtomicBool::new(true);
 
 /// The pages a committed draw for a budget node outside the system reserve may
-/// take from the free pool now, those above the growth floor while a swap
-/// service has registered swap slots (`QUERY_POOL_STATUS` `data[16]`;
+/// take from the free pool now, those above the committed draws' floor while a
+/// swap service has registered swap slots (`QUERY_POOL_STATUS` `data[16]`;
 /// services/memmgr/docs/memory-pool.md § Commit, Overcommit).
 fn draw_room_pages(l: &MemLedger) -> u64
 {
-    l.draw_room(l.growth_floor(pool_total_pages()))
+    l.draw_room(l.draw_floor(pool_total_pages()))
 }
 
 /// Whether the draw room is open: [`free_pool::DEMAND_CHUNK_PAGES`] pages or

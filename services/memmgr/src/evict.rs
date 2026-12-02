@@ -552,7 +552,7 @@ pub(crate) fn turn(held: &mut Held, answer: &mut Answer)
     {
         let in_flight = evictor().jobs.iter().flatten().filter(|j| j.warm).count();
         warm_budget(
-            l.draw_room(l.growth_floor(total)),
+            l.draw_room(l.draw_floor(total)),
             u64::from(DEMAND_CHUNK_PAGES),
             u64::try_from(in_flight).unwrap_or(u64::MAX),
         )
@@ -561,7 +561,8 @@ pub(crate) fn turn(held: &mut Held, answer: &mut Answer)
     {
         0
     };
-    post_found(l, found, idle, warm, weigh, opens);
+    let need = if short { Need::Draw } else { Need::Frames };
+    post_found(l, found, idle, warm, weigh, need);
 }
 
 /// Post a job for each victim of `found`, in its order ([`Selection::order`]), that background
@@ -572,14 +573,14 @@ pub(crate) fn turn(held: &mut Held, answer: &mut Answer)
 /// ([`warm_budget`]); the chunks the short draw protects are taken by
 /// neither. Each victim is noted for the short draw
 /// ([`free_pool::Ledger::note_found`]), and the rest idle for a sweep or more
-/// are kept ([`keep_victims`]).
+/// are kept ([`keep_victims`]). Each eviction is made for `need` ([`begin`]).
 fn post_found(
     l: &mut MemLedger,
     found: &[Victim],
     idle: u8,
     mut warm: u64,
     weigh: impl Fn(&MemLedger, &Victim) -> Weighed,
-    opens: impl Fn(&MemLedger, NodeIdx) -> bool,
+    need: Need,
 )
 {
     let mut kept = [Victim::default(); JOB_SLOTS + VICTIM_CACHE];
@@ -593,12 +594,12 @@ fn post_found(
         {
             (Take::Cold, Some(slot)) =>
             {
-                post(l, v, slot, COLD_SWEEPS);
+                post(l, v, slot, COLD_SWEEPS, need);
                 continue;
             }
             (Take::Warm, Some(slot)) =>
             {
-                if post(l, v, slot, idle)
+                if post(l, v, slot, idle, need)
                 {
                     warm = warm.saturating_sub(1);
                 }
@@ -614,15 +615,18 @@ fn post_found(
             n = n.saturating_add(1);
         }
     }
-    keep_victims(l, kept.get(..n).unwrap_or(&[]), opens);
+    keep_victims(l, kept.get(..n).unwrap_or(&[]));
 }
 
 /// What a victim's eviction is for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Need
 {
-    /// The free pages above the growth floor: a committed draw of a process
-    /// outside the system reserve ([`free_pool::Ledger::evicting_opens`]).
+    /// The free pages above the committed draws' floor: a committed draw of a
+    /// process outside the system reserve, or background eviction while such
+    /// a draw is short, for which every eviction opens the draw room, an uncommitted chunk's being lent while the headroom that
+    /// floor leaves is short of the reserve
+    /// ([`free_pool::Ledger::evicting_opens`]).
     Draw,
     /// Free pages alone: a committed draw of a reserve node, and the restore
     /// of an uncommitted chunk ([`admit_restore`]), each of which takes any
@@ -633,38 +637,28 @@ enum Need
 /// Whether the victim `v` may still be evicted, as a chunk idle for `idle`
 /// sweeps of an eligible region of a process memmgr can unmap whose eviction
 /// leaves every budget node of the process's chain at its floor or above
-/// ([`free_pool::Ledger::above_floor`]), and whether
-/// evicting it gives what `need` asks: free pages above the growth floor
-/// ([`free_pool::Ledger::evicting_opens`]) for [`Need::Draw`], any for
-/// [`Need::Frames`].
-fn still_victim(l: &MemLedger, v: &Victim, idle: u8, need: Need) -> bool
+/// ([`free_pool::Ledger::above_floor`]). Its eviction gives what either
+/// [`Need`] asks.
+fn still_victim(l: &MemLedger, v: &Victim, idle: u8) -> bool
 {
     l.region_for(v.rec, v.page_base)
         .is_some_and(|(reg, _)| reg == v.reg)
         && l.evictable(v.rec, v.reg)
         && l.above_floor(v.rec, v.reg, v.page_base)
-        && match need
-        {
-            Need::Draw => l.evicting_opens(v.reg, pool_total_pages()),
-            Need::Frames => true,
-        }
         && l.aspace_cap(v.rec) != 0
         && l.chunk_at(v.reg, v.page_base).is_idle(idle)
 }
 
 /// Keep `found` for direct reclaim: drop the kept victims that may no longer
 /// be evicted, then add each of `found` not kept already while there is
-/// room. When there is none, a victim `opens` names (one whose eviction opens
-/// the draw room while memmgr evicts for frames, [`Need::Draw`]) takes the
-/// place of a kept one it does not name, so the victims a committed draw
-/// needs are not crowded out by those it does not.
-fn keep_victims(l: &MemLedger, found: &[Victim], opens: impl Fn(&MemLedger, NodeIdx) -> bool)
+/// room. Any kept victim serves either [`Need`].
+fn keep_victims(l: &MemLedger, found: &[Victim])
 {
     let mut evictor = evictor();
     let cache = &mut evictor.cache;
     for kept in cache.iter_mut()
     {
-        if kept.is_some_and(|v| !still_victim(l, &v, RECLAIM_IDLE_SWEEPS, Need::Frames))
+        if kept.is_some_and(|v| !still_victim(l, &v, RECLAIM_IDLE_SWEEPS))
         {
             *kept = None;
         }
@@ -675,16 +669,7 @@ fn keep_victims(l: &MemLedger, found: &[Victim], opens: impl Fn(&MemLedger, Node
         {
             continue;
         }
-        let replaces = |better: &dyn Fn(NodeIdx) -> bool| {
-            better(v.reg)
-                .then(|| cache.iter().position(|k| k.is_some_and(|k| !better(k.reg))))
-                .flatten()
-        };
-        let slot = cache
-            .iter()
-            .position(Option::is_none)
-            .or_else(|| replaces(&|reg| opens(l, reg)));
-        if let Some(k) = slot.and_then(|i| cache.get_mut(i))
+        if let Some(k) = cache.iter_mut().find(|k| k.is_none())
         {
             *k = Some(*v);
         }
@@ -692,9 +677,9 @@ fn keep_victims(l: &MemLedger, found: &[Victim], opens: impl Fn(&MemLedger, Node
 }
 
 /// Take the kept victim of the greatest age that may still be evicted,
-/// dropping each that may not, for `need` ([`still_victim`]); one that
-/// only a committed draw may take is kept for one. `None` when none is left.
-fn take_victim(l: &MemLedger, need: Need, spare: Option<(NodeIdx, u64)>) -> Option<Victim>
+/// dropping each that may not ([`still_victim`]), but the chunk at `spare`
+/// ([`spared`]), which stays kept. `None` when none is left.
+fn take_victim(l: &MemLedger, spare: Option<(NodeIdx, u64)>) -> Option<Victim>
 {
     let mut evictor = evictor();
     let cache = &mut evictor.cache;
@@ -706,12 +691,12 @@ fn take_victim(l: &MemLedger, need: Need, spare: Option<(NodeIdx, u64)>) -> Opti
         {
             continue;
         };
-        if !still_victim(l, &v, RECLAIM_IDLE_SWEEPS, Need::Frames)
+        if !still_victim(l, &v, RECLAIM_IDLE_SWEEPS)
         {
             *kept = None;
             continue;
         }
-        if !still_victim(l, &v, RECLAIM_IDLE_SWEEPS, need) || spared(l, &v, spare)
+        if spared(l, &v, spare)
         {
             continue;
         }
@@ -817,11 +802,11 @@ fn remap_target(
 
 /// Evict the chunk `v`, still idle for `idle` sweeps, through job slot
 /// `slot`: unmap it and map it at the slot's input window ([`begin`]), then
-/// post the job, which is warm ([`Job::warm`]) when `v` is younger than cold.
-/// `false` when no job was posted.
-fn post(l: &mut MemLedger, v: &Victim, slot: usize, idle: u8) -> bool
+/// post the job, which is warm ([`Job::warm`]) when `v` is younger than cold;
+/// made for `need` ([`begin`]). `false` when no job was posted.
+fn post(l: &mut MemLedger, v: &Victim, slot: usize, idle: u8, need: Need) -> bool
 {
-    let Some(job) = begin(l, v, slot, idle)
+    let Some(job) = begin(l, v, slot, idle, need)
     else
     {
         return false;
@@ -853,13 +838,14 @@ fn post(l: &mut MemLedger, v: &Victim, slot: usize, idle: u8) -> bool
 /// ([`store`]), which returns the chunk's runs to the pool. A stream that
 /// gains nothing keeps the chunk raw while the disk tier takes one
 /// ([`keep_raw`]); otherwise, or when a step fails, the chunk is mapped back.
-fn evict_now(l: &mut MemLedger, v: &Victim)
+/// The eviction is made for `need` ([`begin`]).
+fn evict_now(l: &mut MemLedger, v: &Victim, need: Need)
 {
     if accessed_since_sweep(l, v)
     {
         return;
     }
-    let Some(job) = begin(l, v, SYNC_SLOT, RECLAIM_IDLE_SWEEPS)
+    let Some(job) = begin(l, v, SYNC_SLOT, RECLAIM_IDLE_SWEEPS, need)
     else
     {
         return;
@@ -945,8 +931,11 @@ fn accessed_since_sweep(l: &mut MemLedger, v: &Victim) -> bool
 /// take below its floor, a chunk not resident), is left as it was, resident
 /// and mapped, before any unmap; a later step that fails maps its runs back
 /// and leaves it resident, or evicting when that map fails, so a fault maps
-/// it again ([`cancel`]). Returns `None` then.
-fn begin(l: &mut MemLedger, v: &Victim, slot: usize, idle: u8) -> Option<Job>
+/// it again ([`cancel`]); returns `None` then. An eviction made for
+/// [`Need::Draw`] lends a chunk of an uncommitted region while the headroom
+/// the committed draws leave is short of the reserve
+/// ([`free_pool::Ledger::begin_evict`]).
+fn begin(l: &mut MemLedger, v: &Victim, slot: usize, idle: u8, need: Need) -> Option<Job>
 {
     let (reg, region) = l
         .region_for(v.rec, v.page_base)
@@ -961,7 +950,8 @@ fn begin(l: &mut MemLedger, v: &Victim, slot: usize, idle: u8) -> Option<Job>
     let (runs, n) = chunk_runs(l, reg, v.page_base);
     let runs = runs.get(..n).unwrap_or(&[]);
     let target = remap_target(l, v.rec, aspace, (reg, &region), v.page_base, 0);
-    if l.begin_evict(v.rec, reg, v.page_base, job_id(slot))
+    let lend = (need == Need::Draw).then(pool_total_pages);
+    if l.begin_evict(v.rec, reg, v.page_base, job_id(slot), lend)
         .is_err()
     {
         return None;
@@ -1301,7 +1291,9 @@ fn give_back(l: &mut MemLedger, runs: &[FrameDesc])
 /// `promised`) cover its backed pages and, for a node outside the reserve,
 /// the system reserve, once direct reclaim has made room when needed
 /// ([`admit_restore`]), or, for a chunk of a committed region, which draws
-/// from `promised`, when the draw finds its frames ([`draw_room`]); then runs
+/// from `promised`, or a lent one, when the draw finds its frames
+/// ([`draw_room`]; services/memmgr/docs/memory-pool.md § Eviction, Lent
+/// chunks); then runs
 /// covering exactly its backed pages, the source decoded into the thread's
 /// chunk buffer `buf` and each run written whole from it by the kernel
 /// ([`decode_runs`]), mapped into the process, and the chunk resident on
@@ -1309,7 +1301,7 @@ fn give_back(l: &mut MemLedger, runs: &[FrameDesc])
 ///
 /// # Errors
 /// [`FaultDecline::NoFreePage`] when the restore is not admitted or the pool
-/// runs out, [`FaultDecline::CommitOverrun`] when a committed chunk's draw
+/// runs out, [`FaultDecline::CommitOverrun`] when a committed or lent chunk's draw
 /// finds too few free pages, [`FaultDecline::NoArenaSlot`] when the arena
 /// cannot grow for the runs' descriptors, [`FaultDecline::BudgetLimit`] when a
 /// page-table donation the map needs is refused at a max,
@@ -1332,9 +1324,13 @@ pub(crate) fn restore(
     buf: &mut ChunkBuf,
 ) -> Result<(), (FaultDecline, u64)>
 {
-    let backed = l.chunk_at(reg, page_base).backed();
+    let evicted = l.chunk_at(reg, page_base);
+    let backed = evicted.backed();
     let pages = u64::from(backed.count_ones());
-    let (admitted, short) = if l.is_committed(reg)
+    // A lent chunk's restore is a committed draw: the committed draws' floor
+    // leaves its pages out of the headroom it keeps.
+    let draws = l.restore_draws(reg, evicted);
+    let (admitted, short) = if draws
     {
         (
             draw_room(l, rec, pages, pages, None) >= pages,
@@ -1393,9 +1389,9 @@ pub(crate) fn restore(
         }
         return Err((FaultDecline::FrameRecord, 0));
     }
-    // A committed chunk restored while a draw is short is not taken again
-    // until the draw room opens, so two committed draws do not trade it.
-    if l.is_committed(reg)
+    // A committed or lent chunk restored while a draw is short is not taken
+    // again until the draw room opens, so two committed draws do not trade it.
+    if draws
     {
         l.protect_restored(reg, chunk_base);
     }
@@ -1422,10 +1418,10 @@ fn admit_restore(l: &mut MemLedger, rec: NodeIdx, pages: u64) -> bool
 /// each drawing from `promised`): as many as
 /// [`free_pool::Ledger::draw_room`] gives above [`draw_floor`]. When that is
 /// short of `least`, after the turn's deferred recheck, memmgr evicts victims
-/// in its turn as a restore's direct reclaim does, each whose eviction frees a
-/// page above the floor ([`Need::Draw`]: a committed chunk, or an uncommitted
-/// one once the restore headroom is full), any for a reserve node, until the
-/// draw fits or
+/// in its turn as a restore's direct reclaim does, for the draw
+/// ([`Need::Draw`]: a committed chunk, or an uncommitted one, lent while the
+/// headroom the committed draws leave is short of the reserve), for frames
+/// alone for a reserve node, until the draw fits or
 /// [`MAX_SYNC_VICTIMS`] have been tried (services/memmgr/docs/memory-pool.md
 /// § Commit, Overcommit); `spare`, a region and the base of a chunk of it,
 /// names the chunk a fault backs, which is never taken. With no swap slot
@@ -1453,9 +1449,10 @@ pub(crate) fn draw_room(
 }
 
 /// The free pages a committed draw for `rec` leaves while a swap service has
-/// registered swap slots ([`free_pool::Ledger::draw_room`]): the growth floor,
-/// the system reserve and the restore headroom, for a budget node outside the
-/// reserve; 0 for a reserve node.
+/// registered swap slots ([`free_pool::Ledger::draw_room`]): the committed
+/// draws' floor, the system reserve and the restore headroom of the chunks
+/// not lent ([`free_pool::Ledger::draw_floor`]), for a budget node outside
+/// the reserve; 0 for a reserve node.
 pub(crate) fn draw_floor(l: &MemLedger, rec: NodeIdx) -> u64
 {
     if l.budget(rec).is_some_and(|b| b.reserve())
@@ -1464,7 +1461,7 @@ pub(crate) fn draw_floor(l: &MemLedger, rec: NodeIdx) -> u64
     }
     else
     {
-        l.growth_floor(pool_total_pages())
+        l.draw_floor(pool_total_pages())
     }
 }
 
@@ -1485,10 +1482,10 @@ fn reserve_of(l: &MemLedger, rec: NodeIdx) -> u64
 /// Whether `fits` holds, after the turn's deferred recheck and memmgr's
 /// direct reclaim when it does not (services/memmgr/docs/memory-pool.md
 /// § Eviction, Direct reclaim): the kept victims of greatest age evicted now,
-/// one by one ([`evict_now`]), each whose eviction gives what `need` asks
-/// ([`still_victim`]) but the chunk at `spare`, which a committed draw
-/// ([`draw_room`]) never takes, until `fits` holds or [`MAX_SYNC_VICTIMS`]
-/// have been tried.
+/// one by one, each made for `need` ([`evict_now`]), each that may still be
+/// evicted ([`still_victim`]) but the chunk at `spare`, which a committed
+/// draw ([`draw_room`]) never takes, until `fits` holds or
+/// [`MAX_SYNC_VICTIMS`] have been tried.
 fn reclaim(
     l: &mut MemLedger,
     need: Need,
@@ -1507,12 +1504,12 @@ fn reclaim(
     let mut tried: usize = 0;
     while !fits(l) && tried < MAX_SYNC_VICTIMS
     {
-        let Some(v) = take_victim(l, need, spare)
+        let Some(v) = take_victim(l, spare)
         else
         {
             return false;
         };
-        evict_now(l, &v);
+        evict_now(l, &v, need);
         tried = tried.saturating_add(1);
     }
     fits(l)

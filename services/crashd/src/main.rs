@@ -186,13 +186,13 @@ fn main() -> !
             }
             _ =>
             {
-                std::os::seraph::log!(error: "no debug authority delivered; not reporting crashes");
+                std::os::seraph::log!(error: "no debug authority delivered");
                 syscall::thread_exit();
             }
         };
     if live == 0
     {
-        std::os::seraph::log!(warn: "no live-core endpoint delivered; writing no live core");
+        std::os::seraph::log!(warn: "live cores off: no live-core endpoint delivered");
     }
     let policy = core_policy();
     let stall_ms = stall_ms();
@@ -215,7 +215,7 @@ fn main() -> !
         reply: Reply::new(),
         endpoint,
     };
-    let mut guard = ipc::recv_guard::RecvGuard::new(recv_diag);
+    let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
     loop
     {
         // SAFETY: ipc_buf is the registered IPC buffer page.
@@ -257,7 +257,7 @@ fn wait_set_of(endpoint: u64, live: u64) -> Option<u64>
     {
         // Deleting the set removes the members it took.
         delete_caps(&[wait_set]);
-        std::os::seraph::log!(warn: "wait set not made; writing no live core");
+        std::os::seraph::log!(warn: "live cores off: wait set not made");
         return None;
     }
     Some(wait_set)
@@ -284,7 +284,7 @@ fn serve_both(
         reply: Reply::in_wait_set(),
         endpoint,
     };
-    let mut guard = ipc::recv_guard::RecvGuard::new(recv_diag);
+    let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
     loop
     {
         let _ = slot.flush(ipc_buf);
@@ -314,7 +314,7 @@ fn serve_both(
             {}
             Err(e) =>
             {
-                bounded(|| std::os::seraph::log!(warn: "wait failed (err={e})"));
+                bounded(|| std::os::seraph::log!(warn: "wait failed, err={e}"));
                 std::thread::sleep(Duration::from_millis(WAIT_RETRY_MS));
             }
         }
@@ -366,23 +366,6 @@ fn serve_fault(
     handle_fault(msg, policy, authority, ipc_buf, Dump::Allowed, slot);
 }
 
-/// [`ipc::recv_guard::RecvGuard`] hook of crashd's receive loop: log the first
-/// failure of a streak and the fatal one.
-fn recv_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
-{
-    match stage
-    {
-        ipc::recv_guard::RecvFailureStage::First =>
-        {
-            std::os::seraph::log!(warn: "ipc_recv failing (err={err}); backing off");
-        }
-        ipc::recv_guard::RecvFailureStage::Fatal =>
-        {
-            std::os::seraph::log!(error: "ipc_recv wedged (err={err}); exiting");
-        }
-    }
-}
-
 /// Register as the crash service: returns the `RECV` cap on procmgr's crash
 /// endpoint, or `None`, logged, when procmgr refuses.
 fn register(authority: u64, ipc_buf: *mut u64) -> Option<u64>
@@ -393,7 +376,7 @@ fn register(authority: u64, ipc_buf: *mut u64) -> Option<u64>
     )
     else
     {
-        std::os::seraph::log!(error: "register: thread cap not derived");
+        std::os::seraph::log!(error: "thread cap not derived");
         return None;
     };
     let msg = IpcMessage::builder(procmgr_labels::REGISTER_CRASH_SERVICE)
@@ -414,13 +397,13 @@ fn register(authority: u64, ipc_buf: *mut u64) -> Option<u64>
         Ok(r) =>
         {
             delete_caps(r.caps());
-            std::os::seraph::log!(error: "register refused (label={:#x})", r.label);
+            std::os::seraph::log!(error: "REGISTER_CRASH_SERVICE refused, label={:#x}", r.label);
             None
         }
         Err(e) =>
         {
             let _ = syscall::cap_delete(thread);
-            std::os::seraph::log!(error: "register call failed (err={e})");
+            std::os::seraph::log!(error: "REGISTER_CRASH_SERVICE failed, err={e}");
             None
         }
     }
@@ -445,7 +428,7 @@ fn core_policy() -> Policy
         }
         Err(_) =>
         {
-            std::os::seraph::log!(warn: "CORE_DUMP holds an empty name; core dumps off");
+            std::os::seraph::log!(warn: "CORE_DUMP holds an empty name");
             Policy::Off
         }
     }
@@ -460,9 +443,7 @@ fn stall_ms() -> u64
     let Ok(stall) = oom_hold::parse_stall(value.as_deref())
     else
     {
-        std::os::seraph::log!(
-            warn: "CRASHD_OOM_STALL_MS is not a number of milliseconds; no fault held"
-        );
+        std::os::seraph::log!(warn: "CRASHD_OOM_STALL_MS is not a number of milliseconds");
         return 0;
     };
     if stall.clamped
@@ -546,7 +527,7 @@ fn handle_fault(
                 {
                     break;
                 }
-                std::os::seraph::log!("{}", line);
+                std::os::seraph::log!(notice: "{}", line);
                 // `line` came from `lines`, so `logged` stays at most
                 // `lines.len()`.
                 logged = logged.saturating_add(1);
@@ -608,7 +589,7 @@ fn handle_fault(
     };
     for line in lines.iter().skip(resume)
     {
-        std::os::seraph::log!("{line}");
+        std::os::seraph::log!(notice: "{line}");
     }
 }
 
@@ -695,15 +676,18 @@ fn log_core(id: u64, outcome: &dump::Outcome)
     {
         dump::Outcome::Written { name, bytes, .. } =>
         {
-            std::os::seraph::log!("core id={id:016x} written /crash/{name} bytes={bytes}");
+            // log-lint: allow(hex-prefix) the id in its crash block's form (block-format.md)
+            std::os::seraph::log!(notice: "core id={id:016x} written /crash/{name} bytes={bytes}");
         }
         dump::Outcome::Failed(why) =>
         {
+            // log-lint: allow(hex-prefix) the id in its crash block's form (block-format.md)
             std::os::seraph::log!(warn: "core id={id:016x} not written: {why}");
         }
         dump::Outcome::Cancelled =>
         {
-            std::os::seraph::log!(warn: "core id={id:016x} not written: the dump passed its bound");
+            // log-lint: allow(hex-prefix) the id in its crash block's form (block-format.md)
+            std::os::seraph::log!(warn: "core id={id:016x} not written: timed out");
         }
         dump::Outcome::NotNamed => (),
     }

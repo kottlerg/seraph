@@ -82,6 +82,26 @@ fn a_complete_main_thread_report_round_trips_and_passes_the_check()
     assert_eq!(block.frames(), frames);
 }
 
+// Defect caught: a block missed once its lines carry the console's full prefix,
+// the stamp and a level's tag ahead of `[crashd] `, at a level other than info
+// (crashd logs the block at notice; services/crashd/docs/block-format.md
+// § Lines).
+#[test]
+fn a_block_under_the_console_prefix_at_any_level_is_read()
+{
+    let regs: Vec<u64> = (0..21).collect();
+    let report = main_vm_report(&regs, &[0x90], &[0x7f00_0000_1234]);
+    let plain = parse(&logged(&report));
+    for tag in ["NOTICE", "WARN  ", "INFO  "]
+    {
+        let mut log = String::new();
+        report.emit(|line| writeln!(log, "[    6.308457] {tag} [crashd] {line}").unwrap());
+        let blocks = parse(&log);
+        assert_eq!(blocks, plain, "{tag}");
+        assert_eq!(blocks[0].check(), Ok(()), "{tag}");
+    }
+}
+
 #[test]
 fn an_exception_report_names_its_class_and_aux_word()
 {

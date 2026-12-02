@@ -41,7 +41,7 @@ its two seeds and deletes the other at startup:
 - **x86-64** — pwrmgr powers off with acpid's `SLEEP` of state S5 and reboots with acpid's
   `RESET` (the FADT's `RESET_REG`), through the `acpid.power` seed
   ([acpid § Power requests](../acpid/README.md#power-requests)). Without that seed pwrmgr logs
-  `no acpid.power seed: SHUTDOWN and REBOOT cannot run` at error level at startup and serves
+  `no acpid.power seed` at error level at startup and serves
   degraded; a harness boot still passes on its marker then, and only stays up until its timeout.
 - **RISC-V** — `devmgr_labels::QUERY_SHUTDOWN_DEVICE` on the `devmgr.shutdown` seed serves a
   Reset-only derivation of devmgr's `SbiControl` cap
@@ -122,9 +122,9 @@ on logd:
   only ends that wait. Nothing on the path allocates, frees or logs; an allocation there fails,
   which ends pwrmgr without a power-off.
 - Only when the platform keeps running, or no immediate power-off is held, does pwrmgr drain what
-  was posted since, log each entry of the dead member as the end it is, `<member>: its main thread
-  ended (exit reason <reason>)` or `<member>: its address space ended (exit reason <reason>)`, then
-  `<member> died; powering off`, at error level, and power off as `SHUTDOWN` does. An entry states
+  was posted since, log `<member> died` at emergency level, then each entry of the dead member as
+  the end it is, `end=main-thread exit_reason=<reason>` or `end=address-space
+  exit_reason=<reason>`, and power off as `SHUTDOWN` does. An entry states
   only what the kernel posted: the two ends can carry different reasons, a main thread's
   `sys_thread_exit` ending no address space, and nothing gives a core member one exit reason
   ([docs/process-lifecycle.md](../../docs/process-lifecycle.md#exit-reason) § Exit reason). A

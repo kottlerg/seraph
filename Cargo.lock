@@ -90,6 +90,7 @@ dependencies = [
  "crashd-core-file",
  "crashd-oom-hold",
  "ipc",
+ "recv-pool",
  "syscall",
  "syscall-abi",
 ]
@@ -320,6 +321,7 @@ dependencies = [
  "device-tracker",
  "gdb-rsp",
  "ipc",
+ "recv-pool",
  "riscv-step",
  "syscall",
  "syscall-abi",
@@ -738,6 +740,7 @@ dependencies = [
  "ipc",
  "log",
  "logd-codec",
+ "recv-pool",
  "syscall",
  "syscall-abi",
 ]
@@ -994,6 +997,7 @@ name = "swapd"
 version = "0.1.5"
 dependencies = [
  "ipc",
+ "recv-pool",
  "swapd-layout",
  "syscall",
  "syscall-abi",
@@ -1065,6 +1069,7 @@ name = "timed"
 version = "0.1.5"
 dependencies = [
  "ipc",
+ "recv-pool",
  "syscall",
  "syscall-abi",
 ]

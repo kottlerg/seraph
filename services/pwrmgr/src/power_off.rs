@@ -78,6 +78,31 @@ pub const fn page_and_offset(address: u64) -> (u64, u64)
     (address & !(PAGE_SIZE - 1), address & (PAGE_SIZE - 1))
 }
 
+/// The form a log line gives the register, after the words of its event
+/// (docs/coding-standards.md § Log Messages): the register's name, then its
+/// location and the value written, each as `key=value`, in hexadecimal.
+impl core::fmt::Display for Target
+{
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+    {
+        match *self
+        {
+            Self::Pm1aCnt { port, slp_typ } =>
+            {
+                write!(f, "PM1a_CNT port={port:#x} slp_typ={slp_typ:#x}")
+            }
+            Self::ControlPort { port, value } =>
+            {
+                write!(f, "SLEEP_CONTROL_REG port={port:#x} value={value:#x}")
+            }
+            Self::ControlMemory { address, value } =>
+            {
+                write!(f, "SLEEP_CONTROL_REG address={address:#x} value={value:#x}")
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests
 {
@@ -136,5 +161,30 @@ mod tests
     {
         assert_eq!(page_and_offset(0xFEA0_0201), (0xFEA0_0000, 0x201));
         assert_eq!(page_and_offset(0xFEA0_1000), (0xFEA0_1000, 0));
+    }
+
+    // Defect caught: the register logged in its `Debug` form, whose port is
+    // decimal, not hexadecimal (docs/coding-standards.md § Log Messages).
+    #[test]
+    fn a_register_is_shown_in_the_log_form_of_its_values()
+    {
+        let pm1a = Target::Pm1aCnt {
+            port: 0x604,
+            slp_typ: 5,
+        };
+        assert_eq!(format!("{pm1a}"), "PM1a_CNT port=0x604 slp_typ=0x5");
+        let port = Target::ControlPort {
+            port: 0x404,
+            value: 0x34,
+        };
+        assert_eq!(format!("{port}"), "SLEEP_CONTROL_REG port=0x404 value=0x34");
+        let memory = Target::ControlMemory {
+            address: 0xfed8_0000,
+            value: 0x34,
+        };
+        assert_eq!(
+            format!("{memory}"),
+            "SLEEP_CONTROL_REG address=0xfed80000 value=0x34"
+        );
     }
 }

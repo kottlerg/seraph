@@ -19,6 +19,11 @@ ipc = { path = "../../shared/ipc" }
 layout = { package = "swapd-layout", path = "layout" }
 syscall = { path = "../../shared/syscall" }
 syscall-abi = { path = "../../abi/syscall" }
+# The default `RecvGuard` diagnostic hook (`log_recv_failure`).
+recv-pool = { path = "../../shared/recv-pool" }
+
+[package.metadata.seraph]
+log-lint = true
 
 [lints]
 workspace = true

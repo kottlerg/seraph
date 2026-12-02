@@ -249,7 +249,7 @@ fn walk_sources(stop: u64, best: &mut Best<Candidate>, ipc_buf: *mut u64) -> Res
             {
                 delete(cap);
                 std::os::seraph::log!(
-                    warn: "{}: class {code} unknown; passed over",
+                    warn: "{}: class {code} unknown",
                     shown(&name, len)
                 );
                 continue;

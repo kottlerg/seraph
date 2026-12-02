@@ -49,7 +49,7 @@ One round from svcmgr (recipe `rootfs/config/svcmgr/services/entropyd.svc`:
 | `caps[0]` | `devmgr.class.hwrng`: the `hwrng` class SEND |
 | `caps[1]` | the `EntropyControl` capability, carrying `Contribute` |
 
-Both are required; with either absent entropyd logs `bootstrap missing caps` and exits.
+Both are required; with either absent entropyd logs `bootstrap caps missing` and exits.
 
 ---
 

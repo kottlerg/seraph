@@ -616,7 +616,8 @@ fn mmio_arena_pages(bulk_mappings: u64) -> u64
 /// under way lets the walk end before that probe returns, and no other probe
 /// lands inside it. A call so held is inconclusive, not failed: the rig's
 /// witness times the exit's end, and the first probe inside the walk returned
-/// after it ([`latency::Bracket`]); the next attempt's walk is grown to
+/// more than the margin after it ([`latency::Bracket`]); the next attempt's
+/// walk is grown to
 /// outlast the probe's delay.
 pub fn death_post_takes_interrupts(ctx: &TestContext) -> TestResult
 {

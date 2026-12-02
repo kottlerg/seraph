@@ -203,7 +203,7 @@ fn map_register_window(caps: &DriverCaps, layout: &RegisterLayout) -> u64
         };
         if let Err(e) = mapped
         {
-            std::os::seraph::log!(error: "BAR mmio_map failed, err={e:#x}");
+            std::os::seraph::log!(error: "BAR mmio_map failed, err={e}");
             syscall::thread_exit();
         }
     }
@@ -223,7 +223,7 @@ fn query_device_info(devmgr_ep: u64, ipc_buf: *mut u64) -> VirtioPciStartupInfo
         Ok(reply) => reply,
         Err(e) =>
         {
-            std::os::seraph::log!(error: "QUERY_DEVICE_INFO failed, err={e:#x}");
+            std::os::seraph::log!(error: "QUERY_DEVICE_INFO failed, err={e}");
             syscall::thread_exit();
         }
     };
@@ -281,7 +281,7 @@ fn dma_pages(caps: &DriverCaps, pages: u64, what: &str, ipc_buf: *mut u64) -> Dm
         }
         Err(e) =>
         {
-            std::os::seraph::log!(error: "{}: memmgr call failed, err={e:#x}", what);
+            std::os::seraph::log!(error: "{}: memmgr call failed, err={e}", what);
             syscall::thread_exit();
         }
     };
@@ -315,7 +315,7 @@ fn dma_pages(caps: &DriverCaps, pages: u64, what: &str, ipc_buf: *mut u64) -> Dm
     };
     if let Err(e) = mapped
     {
-        std::os::seraph::log!(error: "{}: mem_map failed, err={e:#x}", what);
+        std::os::seraph::log!(error: "{}: mem_map failed, err={e}", what);
         syscall::thread_exit();
     }
     // SAFETY: va is mapped writable, pages * PAGE_SIZE bytes.
@@ -661,11 +661,11 @@ fn isr_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
     {
         ipc::recv_guard::RecvFailureStage::First =>
         {
-            std::os::seraph::log!(warn: "interrupt: receive failing, err={err:#x}");
+            std::os::seraph::log!(warn: "interrupt: receive failing, err={err}");
         }
         ipc::recv_guard::RecvFailureStage::Fatal =>
         {
-            std::os::seraph::log!(error: "interrupt: receive wedged, err={err:#x}");
+            std::os::seraph::log!(error: "interrupt: receive wedged, err={err}");
         }
     }
 }
@@ -698,7 +698,7 @@ fn start_interrupts(
     };
     if let Err(e) = syscall::irq_register(interrupt.cap(), irq_notification, interrupt.mode())
     {
-        std::os::seraph::log!(error: "irq_register failed, err={e:#x}");
+        std::os::seraph::log!(error: "irq_register failed, err={e}");
         syscall::thread_exit();
     }
     let transport = PciTransport::new(window_va, layout);

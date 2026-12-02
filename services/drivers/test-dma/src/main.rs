@@ -918,7 +918,7 @@ fn main() -> !
         unsafe { std::os::seraph::mmio_map_funded(info.self_aspace, bar_cap, regs, bar_pages) };
     if let Err(e) = mapped
     {
-        std::os::seraph::log!("BAR 0 mmio_map failed, err={e:#x}");
+        std::os::seraph::log!("BAR 0 mmio_map failed, err={e}");
         syscall::thread_exit();
     }
     let driver = Driver {
@@ -961,7 +961,7 @@ fn bind_interrupt((cap, kind, mode): (u64, InterruptKind, u64)) -> Option<Irq>
     };
     if let Err(e) = syscall::irq_register(cap, notification, mode)
     {
-        std::os::seraph::log!("irq_register failed, err={e:#x}");
+        std::os::seraph::log!("irq_register failed, err={e}");
         let _ = syscall::cap_delete(notification);
         return None;
     }

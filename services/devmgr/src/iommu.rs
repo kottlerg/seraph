@@ -2689,7 +2689,8 @@ impl Iommu
             eq,
         });
         std::os::seraph::log!(
-            notice: "IOMMU driver restarted: domains={} mappings={} holds_released={}",
+            "IOMMU driver restarted: {} domains attached again, {} mappings installed again, \
+             {} holds released",
             replayed.domains as u64,
             replayed.mappings as u64,
             released as u64

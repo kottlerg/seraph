@@ -106,7 +106,7 @@ icount report.
 | `ipc_round_trip words=0 placement=unpinned` ≤ `placement=apart` | #762: the kernel's placement of an unpinned recipient costs no more than a recipient pinned to another CPU |
 | `ipc_round_trip words=0 server=reply_recv` < `words=0` | `SYS_IPC_REPLY_RECV` saves a kernel entry |
 | `ipc_round_trip words=0 aspace=same` < `aspace=cross` | The address-space switch costs something, and only the switch differs |
-| `ipc_round_trip words=0 iopb=none` ≤ `placement=same`, and `context_switch_pair iopb=none` ≤ `iopb=bound` (x86_64; the `ipc_round_trip` half does not hold in the host-mode baselines, #1609) | #1512: a thread with no port binding pays no bitmap |
+| `ipc_round_trip words=0 iopb=none` ≤ `placement=same`, and `context_switch_pair iopb=none` ≤ `iopb=bound` (x86_64) | #1512: a thread with no port binding pays no bitmap |
 | `ipc_round_trip words=0` ≤ `fpu=both` | #1508: extended state is paid by the threads that use it |
 | `ktest.ipc_round_trip words=k` ≤ `ubench.ipc_rt words=k` | The userspace call path adds to the kernel's, never replaces it |
 

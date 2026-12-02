@@ -47,7 +47,7 @@ devmgr/
 │   ├── caps.rs                     # Bootstrap-round capability absorbers, DevmgrCaps, and the
 │   │                               #   firmware-table caps the registry's workers share
 │   ├── decls.rs                    # Driver declarations read from boot modules and the drivers
-│   │                               #   directory
+│   │                               #   directory, through the directory's signed index
 │   ├── dma.rs                      # DMA endpoint and its thread: per-device DMA caps, map/unmap
 │   ├── headroom.rs                 # devmgr's own CSpace held above its low-water mark
 │   ├── hotplug.rs                  # PCI Express hotplug: managed slots, poller, acpid's jobs,

@@ -13,8 +13,9 @@ not yet implemented.
 
 Implemented: every driver binary carries its declaration (§ Driver Declarations); init forwards
 every boot module outside its bootstrap set to devmgr untagged; devmgr reads the declarations of
-the boot modules and of the drivers-directory entries, each entry's only from a copy procmgr
-verified in the driver role, within § Declaration Bounds; it
+the boot modules and of the drivers-directory entries the directory's signed index names, each
+entry's only from a copy procmgr verified in the driver role whose body is the one the index
+holds, within § Declaration Bounds; it
 enumerates every kind of device record of § Device Records (PCI, the ACPI namespace, the SPCR,
 the boot framebuffer, a platform description table, the IOMMU family), matches the declarations
 against the records (§ Matching), binds each matched PCI, platform, and IOMMU record through one
@@ -48,11 +49,13 @@ What the core keeps is knowledge of standards and of the system's own structure:
   the class-keyed registry query, in which a device class is an opaque name the core does not
   interpret (§ Device Classes).
 
-No shared crate, no resident binary's source, and no central table grows with the number of
-drivers. Adding a driver is adding its binary; adding a device class is adding its protocol
-and its class file (§ Device Classes). The build (`xtask`) and the source tree grow with each
-module, and MAY list modules by name: they build packages, and a deployment chooses which to
-install.
+No shared crate, no resident binary's source, and no central table in the core grows with the
+number of drivers. Adding a driver is installing its binary, which the drivers directory's
+signed index then names ([signing.md](signing.md) § Configuration, Directory index), so the
+deployer's signature, not the directory's contents alone, decides which installed drivers
+bind; adding a device class is adding its protocol and its class file (§ Device Classes).
+The build (`xtask`) and the source tree grow with each module, and MAY list modules by name:
+they build packages, and a deployment chooses which to install.
 
 ---
 
@@ -239,26 +242,35 @@ devmgr collects declarations from two places:
   boot-module role the bootloader verified it in, so a key trusted for configuration alone supplies
   none ([signing.md](signing.md) § Configuration). A driver image whose note is missing or does
   not decode, a table that is rejected, and any other module are logged and released.
-- **The drivers directory.** On `SET_DRIVERS_DIR` devmgr lists `/services/drivers/`
-  (`NS_READDIR`, so svcmgr sends the subtree cap with `READDIR` beside `LOOKUP | READ`), has
-  procmgr read each entry once and verify it as a driver image under its install path
-  (`procmgr_labels::READ_VERIFIED` in the driver role), and reads the note from that verified
-  copy alone, which it then creates the driver from ([signing.md](signing.md) § Verifier
-  Discipline). An entry that does not verify is passed over, procmgr logging the refusal, and an
-  entry the listing names again is not read again. A binary whose declaration matches no
-  recorded device is not loaded.
+- **The drivers directory.** On `SET_DRIVERS_DIR` devmgr reads `/services/drivers/index`, the
+  directory's signed index, through procmgr's verified read in the configuration role, has
+  procmgr read each entry the index names once and verify it as a driver image under its
+  install path (`procmgr_labels::READ_VERIFIED` in the driver role), accepts the verified copy
+  only when its body's SHA-512 is the one the index holds for the entry, and reads the note from
+  that copy alone, which it then creates the driver from ([signing.md](signing.md) § Configuration,
+  Directory index; § Verifier Discipline). An entry that does not verify is passed over, procmgr
+  logging the refusal; one whose body is not the index's, or that the directory lacks, is
+  reported and passed over; and a file of the directory the index does not name is reported and
+  not read, which devmgr learns by listing the directory (`NS_READDIR`, so svcmgr sends the
+  subtree cap with `READDIR` beside `LOOKUP | READ`). With no index, or one procmgr refuses,
+  no driver of the directory is read, a refusal a later read can outlive being retried first
+  ([services/devmgr/docs/responsibilities.md](../services/devmgr/docs/responsibilities.md)
+  § Create retry). A binary whose declaration matches no recorded device is
+  not loaded.
 
 ### Declaration Bounds
 
 A declaration is untrusted input to devmgr, and devmgr acts only on one a key the system trusts
 signed for its driver: a boot-bundle declaration from a module the bootloader verified, a
 drivers-directory one from a copy procmgr verified in the driver role under the entry's install
-path ([signing.md](signing.md) § Threat Model). Writing `/services/drivers/` therefore supplies
-no declaration, and runs no driver, that no trusted key signed. It can still remove a signed
-driver, add one signed for its install path that the deployer did not install, or put back an
-older signed copy, since the directory's contents are not signed as a set
-([#1665](https://github.com/kottlerg/seraph/issues/1665)). The bounds below make sure a
-declaration never claims more than its device and the system's policy give it, whoever signed it:
+path whose body is the one the directory's signed index holds ([signing.md](signing.md)
+§ Threat Model). Writing `/services/drivers/` therefore supplies no declaration, and runs no
+driver, that the deployer did not install: a driver the index does not name is not read, an
+older signed copy of one it names is refused, and a removed one is reported. A whole older
+directory with its older index still verifies, as an older configuration directory does
+([signing.md](signing.md) § Threat Model, Driver removal, addition or mixing). The bounds
+below make sure a declaration never claims more than its device and the system's policy give
+it, whoever signed it:
 
 - **Resources.** devmgr carves only from the device record. A declaration selects among the
   record's resources; it cannot name an address, a port, an interrupt, or a DMA right the
@@ -404,7 +416,8 @@ at `BIND_DRIVERS`, and for a hot-added device:
 
 `BIND_DRIVERS` (gated on `BIND_AUTHORITY`) carries a directory cap and its absolute path; devmgr
 replies at once and its control thread runs a drivers-directory pass over it against the records
-still unbound, under the declaration bounds of the `SET_DRIVERS_DIR` pass, and settles the drivers
+still unbound, through that directory's signed index and under the declaration bounds of the
+`SET_DRIVERS_DIR` pass (§ Driver Declarations), and settles the drivers
 it binds within the production settle bound. A pass binds a record at most once a boot, and none
 binds it again once its driver is withdrawn; only devmgr's restart of a served driver that died and
 its retry of a start whose read or create procmgr refused start that driver again on the record,
@@ -526,7 +539,8 @@ attaches (`cargo xtask run --test-devices`), like any driver, and a test reaches
 `QUERY_DEVICE` on the test class, whose class file only a test deployment installs.
 
 - `test-dma` binds QEMU's `edu` device (PCI `1234:11e8`) in the `SET_DRIVERS_DIR` pass.
-- `test-fault` is installed in `/tests/drivers/`, which no boot-time pass reads, and binds the
+- `test-fault` is installed in `/tests/drivers/`, whose signed index a test image's pack
+  writes and which no boot-time pass reads, and binds the
   QEMU `pci-testdev` functions (PCI `1b36:0005`) only through `BIND_DRIVERS`. Each instance takes
   its role from its resource list: no BAR 2 serves, a 16 KiB BAR 2 exits once its round arrives so
   devmgr abandons that bind and goes on, a 4 KiB BAR 2 never reports ready, and an 8 KiB BAR 2

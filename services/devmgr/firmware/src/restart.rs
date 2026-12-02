@@ -222,8 +222,10 @@ pub fn same_driver(
 }
 
 /// Retries devmgr makes of one driver start whose create, or whose verified
-/// read of the driver's entry, procmgr refuses with an error a later one can
-/// outlive ([`create_retryable`] for the create), before
+/// read of the driver's entry or of its drivers directory's index, procmgr
+/// refuses with an error a later one can outlive ([`create_retryable`] for
+/// the create), and of one drivers-directory pass whose read of the index it
+/// refuses so, before
 /// it gives the start up (services/devmgr/docs/responsibilities.md § Create
 /// retry). With the delays of [`retry_delay_ms`] the retries span 63 s, the
 /// order of svcmgr's memory wait (`MEMORY_RETRY_LIMIT` retries a second
@@ -267,7 +269,8 @@ pub fn retry_delay_ms(retry: u32) -> Option<u64>
 
 /// The create retries pending, each with the monotonic time, in
 /// nanoseconds, it falls due at. A record has at most one start pending, so
-/// the list holds at most one retry per device record.
+/// the list holds at most one retry per device record, beside one per
+/// drivers-directory pass whose read of its directory's index is retried.
 #[derive(Debug)]
 pub struct Retries<T>
 {

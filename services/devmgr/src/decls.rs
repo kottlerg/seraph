@@ -12,7 +12,10 @@
 //! ([docs/signing.md](../../../docs/signing.md) § Verifier Discipline):
 //! [`verified_decl`] has procmgr read the file once and verify it as a driver
 //! image under its install path, and reads the note from that verified run,
-//! which the driver is then created from ([`VerifiedImage`]).
+//! which the driver is then created from ([`VerifiedImage`]). devmgr reads
+//! only the entries the directory's signed index names ([`DirIndex`]), and
+//! accepts a verified body only when its SHA-512 is the one the index holds
+//! for the entry (docs/signing.md § Configuration, Directory index).
 //!
 //! init forwards its boot modules untagged; [`classify_modules`] tells each
 //! by its content: an ELF executable is a driver module, and text named
@@ -34,6 +37,9 @@
 
 use std::io::ErrorKind;
 use std::os::seraph::{VerifiedData, VerifiedRole, reserve_pages};
+
+use objsig::INDEX_NAME;
+use objsig::index::{Digest, Entry, Index};
 
 use driver_binding::DRIVER_NOTE_SECTION;
 use driver_binding::decl::DriverDecl;
@@ -67,24 +73,32 @@ const MAX_ENTRY_NAME: usize = 255;
 const ELF_MAGIC: &[u8] = b"\x7fELF";
 
 /// A drivers-directory entry devmgr has not had verified: its cap on the
-/// entry's file, the file's size by the walk's size hint, and its install
-/// path, which procmgr verifies the driver's signature under. devmgr parses no
-/// byte of it: [`verified_decl`] has procmgr read and verify it. A retry of a
-/// start holds one until it is due (`crate::bind::Retry`).
+/// entry's file, the file's size by the walk's size hint, its install path,
+/// which procmgr verifies the driver's signature under, and the SHA-512 the
+/// directory's index holds for its body. devmgr parses no byte of it:
+/// [`verified_decl`] has procmgr read and verify it. A retry of a start
+/// holds one until it is due (`crate::bind::Retry`), with the digest of the
+/// index its pass read.
 pub struct DriverFile
 {
     cap: u64,
     size: u64,
     name: Box<[u8]>,
+    digest: Digest,
 }
 
 impl DriverFile
 {
     /// The entry whose file `cap` names, `size` bytes long, installed at
-    /// `name`.
-    pub const fn new(cap: u64, size: u64, name: Box<[u8]>) -> Self
+    /// `name`, whose body the directory's index gives the SHA-512 `digest`.
+    pub const fn new(cap: u64, size: u64, name: Box<[u8]>, digest: Digest) -> Self
     {
-        Self { cap, size, name }
+        Self {
+            cap,
+            size,
+            name,
+            digest,
+        }
     }
 
     /// The install path, as the log names the entry.
@@ -209,6 +223,7 @@ impl Binary
             cap,
             size: file.size,
             name: name.into_boxed_slice(),
+            digest: file.digest,
         })
     }
 
@@ -515,7 +530,8 @@ pub fn with_module<R>(
 /// Why a drivers-directory entry gave no declaration ([`verified_decl`]).
 pub enum Unread
 {
-    /// The file does not verify, is past a driver image's bound, declares no
+    /// The file does not verify, its body is not the one the directory's
+    /// index was signed with, it is past a driver image's bound, declares no
     /// driver, or was not read for a reason any later read meets again;
     /// logged, apart from a refused signature, which procmgr logs.
     Final,
@@ -527,16 +543,24 @@ pub enum Unread
 
 /// Have procmgr read the drivers-directory entry `file` and verify it as a
 /// driver image under its install path (`std::os::seraph::read_verified` in
-/// [`VerifiedRole::Driver`]), then read its declaration from the verified
-/// body alone. The entry's cap moves to procmgr on every path; devmgr keeps a
-/// copy of it, with the image or in [`Unread::Transient`]. The install path
-/// names the entry in the log.
+/// [`VerifiedRole::Driver`]), accept the verified body only when its SHA-512,
+/// which procmgr's verification checked, is the digest the directory's index
+/// holds for the entry, and then read its declaration from that body alone. A
+/// validly signed body other than the one the index was signed with (an older
+/// signed copy) is refused, and logged. The entry's cap moves to procmgr on
+/// every path; devmgr keeps a copy of it, with the image or in
+/// [`Unread::Transient`]. The install path names the entry in the log.
 ///
 /// Returns the declaration and the image as a [`Binary::Verified`] the
 /// driver is created from, or why the entry gave none ([`Unread`]).
 pub fn verified_decl(file: DriverFile) -> Result<(DriverDecl, Binary), Unread>
 {
-    let DriverFile { cap, size, name } = file;
+    let DriverFile {
+        cap,
+        size,
+        name,
+        digest,
+    } = file;
     let Ok(path) = core::str::from_utf8(&name)
     else
     {
@@ -568,6 +592,7 @@ pub fn verified_decl(file: DriverFile) -> Result<(DriverDecl, Binary), Unread>
                     cap: kept,
                     size,
                     name,
+                    digest,
                 }));
             }
             if kept != 0
@@ -577,6 +602,18 @@ pub fn verified_decl(file: DriverFile) -> Result<(DriverDecl, Binary), Unread>
             return Err(Unread::Final);
         }
     };
+    if *run.body_digest() != digest
+    {
+        std::os::seraph::log!(
+            warn: "{}: its body is not the one the directory's index was signed with; refused",
+            path
+        );
+        if kept != 0
+        {
+            let _ = syscall::cap_delete(kept);
+        }
+        return Err(Unread::Final);
+    }
     let Some(decl) = read_decl(path, run.bytes())
     else
     {
@@ -592,6 +629,7 @@ pub fn verified_decl(file: DriverFile) -> Result<(DriverDecl, Binary), Unread>
             cap: kept,
             size,
             name,
+            digest,
         },
     };
     Ok((decl, Binary::Verified(Box::new(image))))
@@ -613,6 +651,147 @@ fn read_retryable(kind: ErrorKind) -> bool
         kind,
         ErrorKind::Other | ErrorKind::TimedOut | ErrorKind::OutOfMemory | ErrorKind::QuotaExceeded
     )
+}
+
+/// A drivers directory's signed index (docs/signing.md § Configuration,
+/// Directory index), read through procmgr's verified read in the
+/// configuration role under `<directory>/index`: the name of each driver the
+/// deployer installed in the directory and the SHA-512 of its body. A pass, a
+/// restart and a retry read only the entries it names, and accept only the
+/// bodies it holds ([`verified_decl`]).
+pub struct DirIndex
+{
+    /// The index's verified body, which [`Index::parse`] accepted.
+    data: VerifiedData,
+}
+
+/// Why a drivers directory's index was not read ([`DirIndex::read`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexUnread
+{
+    /// procmgr refused the read with an error a later read can outlive
+    /// ([`read_retryable`]); the caller retries what needed the index
+    /// (services/devmgr/docs/responsibilities.md § Create retry).
+    Transient,
+    /// The directory holds no index, procmgr refused it finally, or it does
+    /// not parse; the caller reads no entry of the directory.
+    Final,
+}
+
+impl DirIndex
+{
+    /// Read the index of the drivers directory at `dir_path`, whose cap is
+    /// `dir_cap`.
+    ///
+    /// # Errors
+    /// Logged: [`IndexUnread::Transient`] when procmgr refused the read with
+    /// an error a later read can outlive, [`IndexUnread::Final`] when the
+    /// directory holds no index, procmgr refuses it otherwise, or it does not
+    /// parse.
+    pub fn read(dir_cap: u64, dir_path: &[u8], ipc_buf: *mut u64) -> Result<Self, IndexUnread>
+    {
+        let Some(path) = install_path(dir_path, INDEX_NAME)
+        else
+        {
+            std::os::seraph::log!(
+                warn: "{}/index: install path too long or not allocated",
+                dir_path.escape_ascii()
+            );
+            return Err(IndexUnread::Final);
+        };
+        let label = core::str::from_utf8(&path).unwrap_or("drivers-directory index");
+        let not_read = |kind: ErrorKind| {
+            if read_retryable(kind)
+            {
+                std::os::seraph::log!(warn: "{} not read ({:?})", label, kind);
+                return IndexUnread::Transient;
+            }
+            std::os::seraph::log!(
+                warn: "{} not read ({:?}); no driver of the directory is read",
+                label,
+                kind
+            );
+            IndexUnread::Final
+        };
+        let rights = u64::from(namespace_protocol::rights::READ);
+        // SAFETY: `ipc_buf` is devmgr's registered IPC buffer.
+        let walked = unsafe { ns_client::walk_to_file(dir_cap, INDEX_NAME, rights, ipc_buf) };
+        let Some(walked) = walked
+        else
+        {
+            return Err(not_read(ErrorKind::NotFound));
+        };
+        let data = match std::os::seraph::read_verified(
+            walked.file_cap,
+            walked.size,
+            label,
+            VerifiedRole::Configuration,
+        )
+        {
+            Ok(data) => data,
+            Err(e) => return Err(not_read(e.kind())),
+        };
+        if Index::parse(data.bytes()).is_err()
+        {
+            return Err(not_read(ErrorKind::InvalidData));
+        }
+        Ok(Self { data })
+    }
+
+    /// The entries the index names, in its order (byte order of the names).
+    pub fn entries(&self) -> impl Iterator<Item = Entry<'_>>
+    {
+        // Parsed in `read`, so this parse succeeds.
+        Index::parse(self.data.bytes())
+            .into_iter()
+            .flat_map(Index::entries)
+    }
+
+    /// The SHA-512 the index holds for the entry `name`; `None` when it
+    /// does not name it.
+    pub fn digest(&self, name: &[u8]) -> Option<Digest>
+    {
+        Index::parse(self.data.bytes())
+            .ok()
+            .and_then(|index| index.find(name))
+            .map(|entry| entry.digest)
+    }
+
+    /// Log each entry of the directory `dir_cap` names, at `dir_path`, that
+    /// is neither the index nor named by it: it is not read. The listing is
+    /// the directory server's (`NS_READDIR`, [`list_dir`]).
+    pub fn report_unnamed(&self, dir_cap: u64, dir_path: &[u8], ipc_buf: *mut u64)
+    {
+        list_dir(dir_cap, ipc_buf, |name| {
+            if name == INDEX_NAME || name == b"." || name == b".." || self.digest(name).is_some()
+            {
+                return;
+            }
+            std::os::seraph::log!(
+                warn: "{}/{}: not named by the directory's index; not read",
+                dir_path.escape_ascii(),
+                name.escape_ascii()
+            );
+        });
+    }
+}
+
+/// The install path of the drivers-directory entry `entry`: `dir_path`, `/`
+/// and `entry`. `None` when it is longer than
+/// [`ipc::procmgr_labels::CREATE_NAME_MAX`] or cannot be allocated.
+pub fn install_path(dir_path: &[u8], entry: &[u8]) -> Option<Box<[u8]>>
+{
+    let len = dir_path.len().checked_add(1)?.checked_add(entry.len())?;
+    if len > ipc::procmgr_labels::CREATE_NAME_MAX
+    {
+        return None;
+    }
+    let mut path = Vec::new();
+    path.try_reserve_exact(len).ok()?;
+    path.extend_from_slice(dir_path);
+    path.push(b'/');
+    path.extend_from_slice(entry);
+    Some(path.into_boxed_slice())
 }
 
 /// Call `visit` with the name of each entry of the directory `dir_cap`

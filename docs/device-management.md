@@ -871,17 +871,18 @@ devmgr loads driver binaries from one of two places:
   driver](../services/drivers/virtio/input/README.md), the debug port's virtio-console driver, the
   virtio-rng driver, the [TPM driver](../services/drivers/tpm/README.md), and the test-only
   `test-dma`) live at `/services/drivers/` and are created by `procmgr_labels::CREATE_PROCESS` from
-  a copy of the run procmgr verified for the file (`READ_VERIFIED`, driver role). The test-only
-  `test-fault` binary lives in `/tests/drivers/`, which no boot-time pass reads; devmgr binds it
-  only on `devmgr_labels::BIND_DRIVERS` (gated on `BIND_AUTHORITY`, which only svctest's seed-only
-  `devmgr.bind` cap carries), so a boot without svctest binds none. Every binary there carries its
-  declaration in the ELF note section `.note.seraph.driver`; devmgr reads the declaration of each
-  entry's verified body once `SET_DRIVERS_DIR` arrives and binds the PCI devices still unbound:
-  virtio-input, virtio-console, virtio-rng, and test-dma, none of which is on the read-the-disk
-  critical path, ship only there and are bound there. A device whose declaration takes its interrupt
-  as optional and for which devmgr can give no wired line (for instance, its line lies outside the
-  Interrupt range devmgr holds) is delivered a resource list with no `Interrupt` resource, and its
-  driver polls its queue. Post-handover, svcmgr walks its universal root to `/services/drivers/` and
+  a copy of the run procmgr verified for the file (`READ_VERIFIED`, driver role) that the
+  directory's signed `index` names. The test-only `test-fault` binary lives in `/tests/drivers/`,
+  which no boot-time pass reads; devmgr binds it only on `devmgr_labels::BIND_DRIVERS` (gated on
+  `BIND_AUTHORITY`, which only svctest's seed-only `devmgr.bind` cap carries), so a boot without
+  svctest binds none. Every binary there carries its declaration in the ELF note section
+  `.note.seraph.driver`; devmgr reads the declaration of each named entry's verified body once
+  `SET_DRIVERS_DIR` arrives and binds the PCI devices still unbound: virtio-input, virtio-console,
+  virtio-rng, and test-dma, none of which is on the read-the-disk critical path, ship only there
+  and are bound there. A device whose declaration takes its interrupt as optional and for which
+  devmgr can give no wired line (for instance, its line lies outside the Interrupt range devmgr
+  holds) is delivered a resource list with no `Interrupt` resource, and its driver polls its queue.
+  Post-handover, svcmgr walks its universal root to `/services/drivers/` and
   hands devmgr that subtree cap via `devmgr_labels::SET_DRIVERS_DIR` (gated by
   `DRIVERS_DIR_AUTHORITY`, minted from the devmgr-registry source init endows svcmgr with; sent at
   `LOOKUP | READ | READDIR` rights only — devmgr lists the directory and cannot reach outside the

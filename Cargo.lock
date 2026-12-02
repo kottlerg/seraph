@@ -183,6 +183,7 @@ dependencies = [
  "ipc",
  "namespace-protocol",
  "ns-client",
+ "objsig",
  "process-abi",
  "recv-pool",
  "restart-budget",

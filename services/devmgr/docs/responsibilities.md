@@ -537,18 +537,23 @@ devmgr's responsibilities are:
     thread runs the drivers-directory pass, settling the on-disk batch (above). Before the pass,
     unless a boot module's table matched, the job reads the platform description tables as
     [docs/driver-binding.md](../../../docs/driver-binding.md#platform-description-tables) § Platform
-    Description Tables describes, and deletes the directory cap. The pass lists the directory
-    (`NS_READDIR`, at most 4096 entries; an entry name the listing repeats is read once per pass)
-    and has procmgr read and verify each file once (`procmgr_labels::READ_VERIFIED` in the driver
-    role, under the entry's install path), as
-    [docs/driver-binding.md](../../../docs/driver-binding.md) § Driver Declarations describes.
-    devmgr reads the declaration from the verified body alone and creates the driver from a copy of
-    the run's Memory cap, which procmgr verifies again. A read procmgr refuses with an error a later
-    read can outlive is retried ([Create retry](#create-retry)). A file that does not verify is
-    passed over, procmgr logging the refusal. A binary with no declaration note is passed over
-    unlogged, one whose declaration matches no unbound device is not loaded, and the pass is skipped
-    when every device is bound. Each spawn is at-most-once per boot, apart from the restart of a
-    served driver that dies, which devmgr serves at the class's next ordinal ([Driver
+    Description Tables describes, and deletes the directory cap. The pass reads the directory's
+    signed index, `/services/drivers/index`, through procmgr's verified read in the configuration
+    role ([docs/signing.md](../../../docs/signing.md) § Configuration, Directory index), and lists
+    the directory (`NS_READDIR`, at most 4096 entries) only to report a file the index does not
+    name, which it does not read. It has procmgr read and verify each entry the index names, in its
+    order, once (`procmgr_labels::READ_VERIFIED` in the driver role, under the entry's install
+    path), as [docs/driver-binding.md](../../../docs/driver-binding.md) § Driver Declarations
+    describes, and accepts a body only when its SHA-512, which the reply carries, is the index
+    line's; a named entry the directory lacks or whose body differs is reported and not bound. With
+    no index, or one procmgr refuses, no driver of the directory is read. devmgr reads the
+    declaration from the verified body alone and creates the driver from a copy of the run's Memory
+    cap, which procmgr verifies again. A read procmgr refuses with an error a later read can outlive
+    is retried ([Create retry](#create-retry)). A file that does not verify is passed over, procmgr
+    logging the refusal. A binary with no declaration note is passed over unlogged, one whose
+    declaration matches no unbound device is not loaded, and the pass is skipped when every device
+    is bound. Each spawn is at-most-once per boot, apart from the restart of a served driver that
+    dies, which devmgr serves at the class's next ordinal ([Driver
     Restart](#driver-restart)), and the retries of a start whose read or create procmgr refuses with
     an error a later one can outlive ([Create retry](#create-retry)); failure, including an on-disk
     driver's death, or its overrun of the settle bound, before it reports ready, is sticky and
@@ -872,7 +877,7 @@ The death is restarted when every check passes, in this order:
    exits with a code of its own has decided to stop serving, and is not restarted.
 2. **Not declined.** The driver's consumer has not declined its restart (§ Root disk below).
 3. **Installed.** `SET_DRIVERS_DIR` has installed the drivers directory, and the driver's install
-   path is an entry of it. A boot module is named by its install path
+   path is an entry the directory's index names. A boot module is named by its install path
    ([docs/boot-media.md](../../../docs/boot-media.md)), so a driver of the boot pass restarts from
    its entry under `/services/drivers/`, never from a boot module or an image kept from boot. A
    driver started through `BIND_DRIVERS` from another directory is never restarted.
@@ -898,8 +903,9 @@ withdrawal leaves it.
 
 ### How a driver restarts
 
-The control thread runs each restart in a settle batch of its own. It reads the declaration of the
-drivers-directory entry at the dead driver's install path, and starts it only when it declares the
+The control thread runs each restart in a settle batch of its own. It reads the directory's index
+again, then the declaration of the entry it names at the dead driver's install path, from a body
+whose SHA-512 is the index's, and starts it only when it declares the
 dead driver's name and interrupt and matches the record under the drivers-directory declaration
 bounds (the auxiliary tier, no physical access, no IOMMU family key): an entry replaced by another
 driver, or by a version that declares another interrupt, is not started in its place. It binds the

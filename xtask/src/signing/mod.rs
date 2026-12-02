@@ -96,6 +96,15 @@ const CONFIG_TREES: &[(&str, &str)] = &[
     ("config/devmgr/classes", ".class"),
 ];
 
+/// The sysroot directories of driver images devmgr reads through the
+/// directory's signed index (docs/signing.md § Configuration, Directory
+/// index): the drivers directory svcmgr hands devmgr, and the test drivers
+/// directory svctest names in `BIND_DRIVERS`. [`sign_sysroot`] writes each
+/// directory's index of the driver images the kind of image the pack composes
+/// holds ([`driver_files`]), and signs it in the configuration role under
+/// `<directory>/index`; each image is signed as one of [`SIGNED_TREES`].
+const DRIVER_TREES: &[&str] = &["services/drivers", "tests/drivers"];
+
 /// The configuration files a service reads alone, through procmgr's
 /// verified read in the configuration role under the file's install path
 /// (docs/signing.md § Configuration), with no index: vfsd's storage
@@ -668,7 +677,10 @@ fn install_name(path: &Path) -> Result<String>
 /// [`CONFIG_TREES`] under its install path in the configuration role, the
 /// role of its bundle entry too, with the directory's index written from the
 /// files it holds ([`write_index`]) and signed in the configuration role
-/// under `<directory>/index`; each of [`CONFIG_FILES`] the sysroot holds
+/// under `<directory>/index`; the index of each directory of [`DRIVER_TREES`]
+/// written from the driver images it holds that the kind of image a pack of
+/// `harness` composes holds (`crate::disk::image_of`, [`driver_files`]),
+/// signed the same way; each of [`CONFIG_FILES`] the sysroot holds
 /// under its install path in the configuration role; and every other
 /// installed file a list names,
 /// `init` with the init role alone when it is the object of a signed `init`
@@ -680,7 +692,8 @@ fn install_name(path: &Path) -> Result<String>
 /// # Errors
 ///
 /// On an I/O failure; the errors of `crate::bundle::read_list`,
-/// [`Signer::sign_file`] and [`config_files`]; when an object a list puts in
+/// `crate::disk::image_of`, [`Signer::sign_file`], [`config_files`] and
+/// [`driver_files`]; when an object a list puts in
 /// the `init` slot is an entry of a list too, since an object is signed under
 /// one name.
 pub fn sign_sysroot(
@@ -726,6 +739,8 @@ pub fn sign_sysroot(
             done.insert(install);
         }
     }
+    let image = crate::disk::image_of(&ctx.sysroot, harness)?;
+    index_driver_trees(ctx, signer, image, &mut done, &mut count)?;
     for tree in DATA_TREES
     {
         for relative in tree_files(&ctx.sysroot, Path::new(tree), Files::All)?
@@ -828,6 +843,53 @@ fn sign_config_trees(
     Ok(())
 }
 
+/// Write the index of each directory of [`DRIVER_TREES`] in `ctx`'s sysroot
+/// whose index an image of kind `image` holds (`crate::layers::Image::holds`:
+/// the ktest image holds none, the default image not the test drivers
+/// directory's), of the driver images the directory holds that the image
+/// holds too ([`driver_files`]), each signed already, and sign it in the configuration
+/// role under `<directory>/index` ([`write_index`]); each index's install
+/// path goes into `done`, and each index written to `count`, with whether it
+/// changed.
+///
+/// # Errors
+///
+/// Those of [`driver_files`], [`index_entries`] and [`write_index`].
+fn index_driver_trees(
+    ctx: &BuildContext,
+    signer: &Signer,
+    image: crate::layers::Image,
+    done: &mut std::collections::HashSet<String>,
+    count: &mut dyn FnMut(bool),
+) -> Result<()>
+{
+    for tree in DRIVER_TREES
+    {
+        let relative = Path::new(tree).join(INDEX_FILE);
+        let index_install = crate::layers::install_row(&format!("{tree}/{INDEX_FILE}"))
+            .ok_or_else(|| err!("{tree}/{INDEX_FILE}: no install row of xtask/src/layers.rs"))?;
+        if !image.holds(index_install)
+        {
+            continue;
+        }
+        let Some(names) = driver_files(&ctx.sysroot, tree, image)?
+        else
+        {
+            continue;
+        };
+        let entries = index_entries(&ctx.sysroot.join(tree), &names)?;
+        let install = install_name(&relative)?;
+        count(write_index(
+            signer,
+            &ctx.sysroot.join(&relative),
+            &install,
+            &entries,
+        )?);
+        done.insert(install);
+    }
+    Ok(())
+}
+
 /// The names of the files of the configuration directory `dir`, sorted byte
 /// for byte, the order its index holds them in; the index itself, which the
 /// pack writes, is not one. `None` when `dir` is absent.
@@ -839,6 +901,71 @@ fn sign_config_trees(
 /// (`objsig::name_is_component`): a consumer reads only the files the index
 /// names, so a file it would pass over is refused here, where it was put.
 pub fn config_files(dir: &Path, suffix: &str) -> Result<Option<Vec<String>>>
+{
+    indexed_names(dir, |path, name| {
+        ensure!(
+            name.ends_with(suffix) && objsig::name_is_component(name.as_bytes()),
+            "{}: every file of {} is a `{suffix}` file, the only kind its consumer reads \
+             (docs/signing.md § Configuration)",
+            path.display(),
+            dir.display()
+        );
+        Ok(true)
+    })
+}
+
+/// The names of the driver images of the sysroot directory `tree` (one of
+/// [`DRIVER_TREES`]) of `sysroot` that an image of kind `image` holds
+/// (`crate::layers::Image::holds`), sorted byte for byte, the order its index
+/// holds them in; the index itself, which the pack writes, is not one. A
+/// driver the image does not hold is not named, so devmgr never reports a
+/// driver its image was composed without. `None` when `tree` is absent.
+///
+/// # Errors
+///
+/// On an I/O failure; when the directory holds a subdirectory or a link, or a
+/// file that is not an ELF image or whose name is not a canonical path
+/// component (`objsig::name_is_component`): devmgr reads only the driver
+/// images the index names, so a file it would pass over is refused here, where
+/// it was put; the errors of `crate::layers::installed`.
+pub fn driver_files(
+    sysroot: &Path,
+    tree: &str,
+    image: crate::layers::Image,
+) -> Result<Option<Vec<String>>>
+{
+    let dir = sysroot.join(tree);
+    indexed_names(&dir, |path, name| {
+        let mut magic = [0u8; 4];
+        let elf = fs::File::open(path)
+            .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut magic))
+            .is_ok_and(|()| magic == *b"\x7fELF");
+        ensure!(
+            elf && objsig::name_is_component(name.as_bytes()),
+            "{}: every file of {} is a driver image, the only kind devmgr reads \
+             (docs/signing.md § Configuration)",
+            path.display(),
+            dir.display()
+        );
+        let install = crate::layers::installed(&format!("{tree}/{name}"), || {
+            fs::read(path).with_context(|| format!("reading {}", path.display()))
+        })?;
+        Ok(image.holds(install))
+    })
+}
+
+/// The names of the regular files of the indexed directory `dir` that
+/// `select` keeps, given each file's path and name, sorted byte for byte; the
+/// index itself is not one. `None` when `dir` is absent.
+///
+/// # Errors
+///
+/// On an I/O failure; when `dir` holds a subdirectory or a link, or a name
+/// that is not UTF-8; those of `select`.
+fn indexed_names(
+    dir: &Path,
+    select: impl Fn(&Path, &str) -> Result<bool>,
+) -> Result<Option<Vec<String>>>
 {
     let entries = match fs::read_dir(dir)
     {
@@ -856,7 +983,7 @@ pub fn config_files(dir: &Path, suffix: &str) -> Result<Option<Vec<String>>>
             .with_context(|| format!("reading {}", path.display()))?;
         ensure!(
             kind.is_file(),
-            "{}: a configuration directory holds regular files alone, each named by the \
+            "{}: an indexed directory holds regular files alone, each named by the \
              directory's signed index (docs/signing.md § Configuration)",
             path.display()
         );
@@ -864,17 +991,10 @@ pub fn config_files(dir: &Path, suffix: &str) -> Result<Option<Vec<String>>>
             .file_name()
             .into_string()
             .map_err(|_| err!("{}: the name is not UTF-8", path.display()))?;
-        if name == INDEX_FILE
+        if name == INDEX_FILE || !select(&path, &name)?
         {
             continue;
         }
-        ensure!(
-            name.ends_with(suffix) && objsig::name_is_component(name.as_bytes()),
-            "{}: every file of {} is a `{suffix}` file, the only kind its consumer reads \
-             (docs/signing.md § Configuration)",
-            path.display(),
-            dir.display()
-        );
         names.push(name);
     }
     // Byte order: `str`'s order is its bytes'.
@@ -885,8 +1005,8 @@ pub fn config_files(dir: &Path, suffix: &str) -> Result<Option<Vec<String>>>
 /// One line of a directory index: a file's name and the SHA-512 of its body.
 pub type IndexEntry = (String, objsig::index::Digest);
 
-/// The index entries of the files `names` of the configuration directory
-/// `dir`, in the order of `names`: each name with the digest of the file's
+/// The index entries of the files `names` of the indexed directory `dir`
+/// (a configuration or a drivers directory), in the order of `names`: each name with the digest of the file's
 /// body, the file less its signature trailer ([`body_of`]), so signing a
 /// file again leaves its entry unchanged.
 ///
@@ -953,13 +1073,16 @@ fn write_index(signer: &Signer, path: &Path, install: &str, entries: &[IndexEntr
     Ok(true)
 }
 
-/// The sysroot paths of the index of each directory of [`CONFIG_TREES`],
-/// which every pack writes: the rootfs mirror's prune keeps them.
-pub fn config_indexes(sysroot: &Path) -> Vec<PathBuf>
+/// The sysroot paths of the index of each directory of [`CONFIG_TREES`] and
+/// [`DRIVER_TREES`], which every pack writes: the rootfs mirror's prune
+/// keeps them.
+pub fn signed_indexes(sysroot: &Path) -> Vec<PathBuf>
 {
     CONFIG_TREES
         .iter()
-        .map(|(tree, _)| sysroot.join(tree).join(INDEX_FILE))
+        .map(|(tree, _)| *tree)
+        .chain(DRIVER_TREES.iter().copied())
+        .map(|tree| sysroot.join(tree).join(INDEX_FILE))
         .collect()
 }
 
@@ -1573,7 +1696,9 @@ mod tests
         testing::install_lists(&ctx);
         let signer = signer(&root.join("keys"), arch);
 
-        let objects = images.len() + 1 + data.len();
+        // The images, ktest, the data files, and the drivers directory's
+        // index; the default image holds no test drivers directory.
+        let objects = images.len() + 1 + data.len() + 1;
         assert_eq!(
             sign_sysroot(&ctx, &signer, arch, Harness::Init).unwrap(),
             (objects, objects)
@@ -1623,10 +1748,11 @@ mod tests
             (objects, 0)
         );
         // Under the ktest harness, ktest is signed init and nothing else
-        // changes.
+        // changes; the ktest image holds no drivers directory, so its index
+        // is not written.
         assert_eq!(
             sign_sysroot(&ctx, &signer, arch, Harness::Ktest).unwrap(),
-            (objects, 1)
+            (objects - 1, 1)
         );
         let ktest = fs::read(ctx.sysroot.join("tests/ktest")).unwrap();
         assert!(verifies(&signer, &ktest, Role::Init, "init"));
@@ -1636,7 +1762,7 @@ mod tests
         fs::remove_file(ctx.sysroot.join(&listed[1..])).unwrap();
         assert_eq!(
             sign_sysroot(&ctx, &signer, arch, Harness::Ktest).unwrap(),
-            (objects - 1, 0)
+            (objects - 2, 0)
         );
         // An object both in an `init` slot and an entry of a list is refused.
         fs::write(
@@ -1839,6 +1965,61 @@ mod tests
                 ("oomd.svc", b"binary = z\n")
             ])
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // Defect caught: a drivers directory packed with no index, or with one
+    // naming a driver the image was composed without (devmgr then reports a
+    // missing driver on every boot of it), omitting one it holds, or holding
+    // a digest other than the driver's body's; a file devmgr would pass over
+    // packed silently into a drivers directory.
+    #[test]
+    fn a_drivers_directory_is_indexed_with_the_drivers_its_image_holds()
+    {
+        let arch = Arch::Riscv64;
+        let (rng, dma, fault) = (
+            b"\x7fELF rng".as_slice(),
+            b"\x7fELF dma".as_slice(),
+            b"\x7fELF fault".as_slice(),
+        );
+        let (root, ctx) = sysroot_of(
+            "driver-trees",
+            &[
+                ("services/drivers/virtio-rng", rng),
+                ("services/drivers/test-dma", dma),
+                ("tests/drivers/test-fault", fault),
+            ],
+        );
+        testing::install_lists(&ctx);
+        let signer = signer(&root.join("keys"), arch);
+        let index = |tree: &str| {
+            let object = fs::read(ctx.sysroot.join(tree).join("index")).unwrap();
+            let install = format!("/{tree}/index");
+            assert!(verifies(&signer, &object, Role::Configuration, &install));
+            objsig::split(&object).unwrap().body().to_vec()
+        };
+        // The default image holds no test feature: test-dma is not in it,
+        // nor the test drivers directory, whose index is not written.
+        sign_sysroot(&ctx, &signer, arch, Harness::Init).unwrap();
+        assert_eq!(index("services/drivers"), index_of(&[("virtio-rng", rng)]));
+        assert!(!ctx.sysroot.join("tests/drivers/index").exists());
+        // The ktest image holds no drivers directory: the index is left as
+        // the last pack of an image holding it wrote it.
+        sign_sysroot(&ctx, &signer, arch, Harness::Ktest).unwrap();
+        assert_eq!(index("services/drivers"), index_of(&[("virtio-rng", rng)]));
+        // A staged recipe naming a test feature makes the image a test image,
+        // which holds every driver.
+        let recipe = ctx.sysroot.join("config/svcmgr/services/usertest.svc");
+        fs::create_dir_all(recipe.parent().unwrap()).unwrap();
+        fs::write(&recipe, b"binary = /tests/usertest\n").unwrap();
+        sign_sysroot(&ctx, &signer, arch, Harness::Init).unwrap();
+        assert_eq!(
+            index("services/drivers"),
+            index_of(&[("test-dma", dma), ("virtio-rng", rng)])
+        );
+        assert_eq!(index("tests/drivers"), index_of(&[("test-fault", fault)]));
+        fs::write(ctx.sysroot.join("services/drivers/notes.txt"), b"x").unwrap();
+        sign_sysroot(&ctx, &signer, arch, Harness::Init).unwrap_err();
         let _ = fs::remove_dir_all(&root);
     }
 

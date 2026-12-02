@@ -45,8 +45,6 @@ use firmware::roster::Roster;
 use restart_budget::RestartBudget;
 use syscall_abi::PAGE_SIZE;
 
-use ipc::procmgr_labels;
-
 use crate::decls::{self, Binary, DriverFile, Unread};
 use crate::spawn::{self, MAX_BOUND_RESOURCES};
 use crate::{
@@ -286,19 +284,23 @@ pub fn boot_pass(
     }
 }
 
-/// The drivers-directory pass: list `dir_cap`, the `/services/drivers/`
-/// directory svcmgr handed devmgr, have procmgr read and verify each entry as
-/// a driver image, read the declaration of each verified one
+/// The drivers-directory pass: read the signed index of `dir_cap`, the
+/// `/services/drivers/` directory svcmgr handed devmgr or a `BIND_DRIVERS`
+/// request's directory ([`decls::DirIndex`]), have procmgr read and verify
+/// each entry the index names as a driver image, its body the one the index
+/// holds, read the declaration of each verified one
 /// ([`decls::verified_decl`]), and bind the records still unbound to them.
-/// Every verified image is released once the pass ends. An entry whose read
-/// procmgr refuses with an error a later read can outlive is read again once
-/// a delay has passed ([`queue_entry_retry`]). `dir_path` is the absolute path of the
-/// directory `dir_cap` names; each entry is named `dir_path/entry`, its install
-/// path, which procmgr verifies the driver's signature under. An entry whose
-/// name exceeds [`procmgr_labels::CREATE_NAME_MAX`] or cannot be allocated is
-/// logged and skipped, its file cap released. An entry the listing names
-/// again is skipped unread, so a directory server that repeats a name costs
-/// no second read and offers no second candidate.
+/// With no index, or one procmgr refuses or that does not parse, no entry of
+/// the directory is read, and logged; an entry the index does not name is
+/// logged and not read, and one it names that the directory lacks is logged
+/// (docs/signing.md § Configuration, Directory index). Every verified image is
+/// released once the pass ends. An entry whose read procmgr refuses with an
+/// error a later read can outlive is read again once a delay has passed
+/// ([`queue_entry_retry`]). `dir_path` is the absolute path of the directory
+/// `dir_cap` names; each entry is named `dir_path/entry`, its install path,
+/// which procmgr verifies the driver's signature under. An entry whose path
+/// exceeds [`ipc::procmgr_labels::CREATE_NAME_MAX`] or cannot be allocated is
+/// logged and skipped.
 pub fn drivers_dir_pass(
     records: &mut Records,
     dir_cap: u64,
@@ -312,38 +314,21 @@ pub fn drivers_dir_pass(
     {
         return;
     }
+    let Some(index) = decls::DirIndex::read(dir_cap, dir_path, ipc_buf)
+    else
+    {
+        return;
+    };
+    index.report_unnamed(dir_cap, dir_path, ipc_buf);
     let mut table = MatchTable::new();
-    let mut seen = firmware::binding::EntryNames::default();
-    let requested_rights = u64::from(namespace_protocol::rights::READ);
-    decls::list_dir(dir_cap, ipc_buf, |name| {
-        match seen.first_sight(name)
-        {
-            Ok(true) =>
-            {}
-            Ok(false) => return,
-            Err(_) =>
-            {
-                std::os::seraph::log!(warn: "drivers-directory entry: no memory to list it; skipped");
-                return;
-            }
-        }
-        // SAFETY: `ipc_buf` is devmgr's registered IPC buffer.
-        let walked = unsafe { ns_client::walk_to_file(dir_cap, name, requested_rights, ipc_buf) };
-        let Some(walked) = walked
+    for entry in index.entries()
+    {
+        let Some(file) = indexed_file(dir_cap, dir_path, entry.name, entry.digest, ipc_buf)
         else
         {
-            return;
+            continue;
         };
-        let label = core::str::from_utf8(name).unwrap_or("drivers-directory entry");
-        let install = install_path(dir_path, name);
-        let Some(install) = install
-        else
-        {
-            std::os::seraph::log!(warn: "{}: install path too long or no memory; skipped", label);
-            let _ = syscall::cap_delete(walked.file_cap);
-            return;
-        };
-        match decls::verified_decl(DriverFile::new(walked.file_cap, walked.size, install))
+        match decls::verified_decl(file)
         {
             Ok((decl, binary)) =>
             {
@@ -356,7 +341,7 @@ pub fn drivers_dir_pass(
             Err(Unread::Final) =>
             {}
         }
-    });
+    }
     bind_records(records, &mut table, carve, pass, ipc_buf);
     for binary in table.drain_binaries()
     {
@@ -364,22 +349,45 @@ pub fn drivers_dir_pass(
     }
 }
 
-/// The install path of the drivers-directory entry `entry`: `dir_path`, `/`
-/// and `entry`. `None` when it is longer than
-/// [`procmgr_labels::CREATE_NAME_MAX`] or cannot be allocated.
-fn install_path(dir_path: &[u8], entry: &[u8]) -> Option<Box<[u8]>>
+/// The entry `name` of the drivers directory at `dir_path`, whose cap is
+/// `dir_cap`, unread, with `digest`, the SHA-512 its index holds for it.
+/// `None`, logged, when its install path is too long or cannot be allocated,
+/// or the directory lacks it.
+fn indexed_file(
+    dir_cap: u64,
+    dir_path: &[u8],
+    name: &[u8],
+    digest: objsig::index::Digest,
+    ipc_buf: *mut u64,
+) -> Option<DriverFile>
 {
-    let len = dir_path.len().checked_add(1)?.checked_add(entry.len())?;
-    if len > procmgr_labels::CREATE_NAME_MAX
+    let Some(install) = decls::install_path(dir_path, name)
+    else
     {
+        std::os::seraph::log!(
+            warn: "{}: install path too long or no memory; skipped",
+            name.escape_ascii()
+        );
         return None;
-    }
-    let mut path = Vec::new();
-    path.try_reserve_exact(len).ok()?;
-    path.extend_from_slice(dir_path);
-    path.push(b'/');
-    path.extend_from_slice(entry);
-    Some(path.into_boxed_slice())
+    };
+    let requested_rights = u64::from(namespace_protocol::rights::READ);
+    // SAFETY: `ipc_buf` is devmgr's registered IPC buffer.
+    let walked = unsafe { ns_client::walk_to_file(dir_cap, name, requested_rights, ipc_buf) };
+    let Some(walked) = walked
+    else
+    {
+        std::os::seraph::log!(
+            warn: "{}: named by the index, not read (NotFound); not bound",
+            install.escape_ascii()
+        );
+        return None;
+    };
+    Some(DriverFile::new(
+        walked.file_cap,
+        walked.size,
+        install,
+        digest,
+    ))
 }
 
 /// What devmgr restarts a served driver from when it dies
@@ -489,9 +497,12 @@ pub fn restart(
 }
 
 /// The drivers-directory entry at `path`, the install path of the driver
-/// `label`, in the directory at `dir_path` whose cap is `dir_cap`, unread.
-/// `None`, logged, when the path is no entry of the directory, the entry is
-/// not found, or the path cannot be copied.
+/// `label`, in the directory at `dir_path` whose cap is `dir_cap`, unread,
+/// with the SHA-512 the directory's signed index holds for it, read now
+/// ([`decls::DirIndex`]), so a restart creates only the body the current
+/// index names. `None`, logged, when the path is no entry of the directory,
+/// the index is not read or does not name the entry, the entry is not found,
+/// or the path cannot be copied.
 fn installed_file(
     label: &str,
     dir_cap: u64,
@@ -506,6 +517,17 @@ fn installed_file(
         std::os::seraph::log!(warn: "{}: not installed in the drivers directory", label);
         return None;
     };
+    let index = decls::DirIndex::read(dir_cap, dir_path, ipc_buf)?;
+    let Some(digest) = index.digest(entry)
+    else
+    {
+        std::os::seraph::log!(
+            warn: "{}: not named by the directory's index; not read",
+            path.escape_ascii()
+        );
+        return None;
+    };
+    drop(index);
     let requested_rights = u64::from(namespace_protocol::rights::READ);
     // SAFETY: `ipc_buf` is devmgr's registered IPC buffer.
     let walked = unsafe { ns_client::walk_to_file(dir_cap, entry, requested_rights, ipc_buf) };
@@ -527,6 +549,7 @@ fn installed_file(
         walked.file_cap,
         walked.size,
         copy.into_boxed_slice(),
+        digest,
     ))
 }
 

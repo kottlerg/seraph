@@ -31,7 +31,14 @@
 //!   `virtio-blk`, whose one device, the boot disk, the boot pass binds from
 //!   its boot module, unsigned; procmgr refuses each at devmgr's verified
 //!   read of its declaration (`Failed(BodyHash)`, `Parse(Magic)`), before
-//!   devmgr parses a byte of it. On riscv64 the platform description table
+//!   devmgr parses a byte of it. The drivers directory's index, validly
+//!   signed, does not name one driver whose device the launch does not
+//!   attach (`tpm` on x86_64, `framebuffer` on riscv64) and names a
+//!   `removed` driver the directory lacks; the directory's copy of the IOMMU
+//!   driver (`iommu-vtd`, `iommu-riscv`), which the boot pass binds from
+//!   its boot module, is validly signed over another body than the one the
+//!   index holds. devmgr reports the driver it does not read, the one the
+//!   directory lacks, and the body it refuses. On riscv64 the platform description table
 //!   `/config/devmgr/platform/qemu-virt.platform` has a body byte flipped
 //!   too: procmgr refuses it at devmgr's verified read (`Failed(BodyHash)`),
 //!   and devmgr passes it over and adds no platform-table record.
@@ -55,11 +62,12 @@
 //! - `policy-key`: the `configuration` case's bootloader, and the bundle's
 //!   policy entry signed by the key its store trusts for every role but
 //!   configuration; the bootloader refuses it (`Failed(KeyUsage)`).
-//! - `index`: the indexes of `/config/svcmgr/services/` and
-//!   `/config/devmgr/classes/` each with a body byte flipped. procmgr refuses
-//!   both (`Failed(BodyHash)`), svcmgr reports that it read no recipe and
-//!   configured no class, and every service init registered as one without a
-//!   definition.
+//! - `index`: the indexes of `/config/svcmgr/services/`,
+//!   `/config/devmgr/classes/` and `/services/drivers/` each with a body
+//!   byte flipped. procmgr refuses each (`Failed(BodyHash)`), svcmgr reports
+//!   that it read no recipe and configured no class, devmgr that it read no
+//!   driver of the directory, and svcmgr reports every service init
+//!   registered as one without a definition.
 //!
 //! Every boot packs the default-init harness's bundle, which the pack composes
 //! from the installed files; the substitutes are written in the images alone.
@@ -159,6 +167,39 @@ const EXTRA_RECORD: &str = "programs/terminal";
 /// declaration.
 const TAMPERED_DECLARATION: &str = "services/drivers/virtio-console";
 const UNSIGNED_DRIVER: &str = "services/drivers/virtio-blk";
+/// The drivers directory devmgr reads through its signed index, which the
+/// `rootfs` case replaces with one that does not name
+/// [`unindexed_driver`] and names [`DRIVER_REMOVED`], which the directory
+/// lacks, and the `index` case with one with a body byte flipped.
+const DRIVERS_DIR: &str = "services/drivers";
+/// The driver the `rootfs` case's drivers index names that the directory
+/// lacks.
+const DRIVER_REMOVED: &str = "services/drivers/removed";
+/// The directory's copy of the IOMMU driver of `arch`, which the `rootfs`
+/// case signs validly, in the driver role and under its install path, over
+/// a body the drivers index does not hold, as an older signed copy is.
+/// devmgr binds the IOMMU from its boot module, so the copy's refusal
+/// changes no binding.
+fn replayed_driver(arch: Arch) -> &'static str
+{
+    match arch
+    {
+        Arch::X86_64 => "services/drivers/iommu-vtd",
+        Arch::Riscv64 => "services/drivers/iommu-riscv",
+    }
+}
+/// The driver of `arch` the `rootfs` case's drivers index does not name,
+/// whose device no launch of the case attaches: the TPM on x86_64 (only
+/// `test tpm` attaches one), and the framebuffer on riscv64 (a headless
+/// riscv64 launch attaches no display).
+fn unindexed_driver(arch: Arch) -> &'static str
+{
+    match arch
+    {
+        Arch::X86_64 => "services/drivers/tpm",
+        Arch::Riscv64 => "services/drivers/framebuffer",
+    }
+}
 /// The section of a driver's declaration note
 /// (`driver_binding::DRIVER_NOTE_SECTION`).
 const DRIVER_NOTE_SECTION: &[u8] = b".note.seraph.driver";
@@ -660,9 +701,10 @@ fn configuration_owed() -> Vec<String>
     ]
 }
 
-/// The `index` case: the index of each configuration directory svcmgr reads
-/// with a body byte flipped, so svcmgr reads none of its files, reports so,
-/// and reports every service init registered as one without a definition.
+/// The `index` case: the index of each configuration directory svcmgr reads,
+/// and of the drivers directory devmgr reads, with a body byte flipped, so
+/// svcmgr and devmgr read none of their files and report so, and svcmgr
+/// reports every service init registered as one without a definition.
 fn index_case(ctx: &Context, dir: &Path) -> Result<Case>
 {
     let mut substitutes = Vec::new();
@@ -670,6 +712,7 @@ fn index_case(ctx: &Context, dir: &Path) -> Result<Case>
     for (tree, consequence) in [
         (SERVICES_DIR, "no recipe is read"),
         (CLASSES_DIR, "no device class configured"),
+        (DRIVERS_DIR, "no driver of the directory is read"),
     ]
     {
         let index = format!("{tree}/index");
@@ -702,8 +745,11 @@ fn index_case(ctx: &Context, dir: &Path) -> Result<Case>
 /// the terminal each with an untrusted record before their own; two drivers
 /// of the drivers directory, one with its declaration note tampered and one
 /// unsigned, which procmgr refuses at devmgr's verified read of the
-/// declaration; on riscv64 also the platform description table, tampered,
-/// which procmgr refuses at devmgr's verified read.
+/// declaration; the drivers directory's index, validly signed, not naming
+/// one driver and naming one the directory lacks, and a driver signed over
+/// another body than the one the index holds, each of which devmgr reports;
+/// on riscv64 also the platform description table, tampered, which procmgr
+/// refuses at devmgr's verified read.
 fn rootfs_case(ctx: &Context, arch: Arch, dir: &Path, signer: &Signer) -> Result<Case>
 {
     let untrusted = untrusted_signer(ctx, arch)?;
@@ -754,6 +800,7 @@ fn rootfs_case(ctx: &Context, arch: Arch, dir: &Path, signer: &Signer) -> Result
         let name = install_name(path);
         expect.push(format!("signature verification refused: {name}: {refusal}"));
     }
+    let (drivers_index, replayed) = drivers_index_substitutes(ctx, arch, signer, &mut expect)?;
     expect.push(TERMINAL_READY.to_owned());
     let mut substitutes = vec![
         sub(ESP_KERNEL, stage(dir, "kernel.two-records", &kernel)?),
@@ -768,6 +815,14 @@ fn rootfs_case(ctx: &Context, arch: Arch, dir: &Path, signer: &Signer) -> Result
         sub(
             UNSIGNED_DRIVER,
             stage(dir, "virtio-blk.unsigned", &unsigned_driver)?,
+        ),
+        sub(
+            &format!("{DRIVERS_DIR}/index"),
+            stage(dir, "drivers-index.rootfs", &drivers_index)?,
+        ),
+        sub(
+            replayed_driver(arch),
+            stage(dir, "iommu.replayed", &replayed)?,
         ),
     ];
     if arch == Arch::Riscv64
@@ -791,6 +846,71 @@ fn rootfs_case(ctx: &Context, arch: Arch, dir: &Path, signer: &Signer) -> Result
         timeout: ROOTFS_TIMEOUT,
         answer: None,
     })
+}
+
+/// The `rootfs` case's drivers index, signed by `signer` in the
+/// configuration role under its install path: the index the pack writes for
+/// the default image (`crate::signing::driver_files`), less
+/// [`unindexed_driver`] and with [`DRIVER_REMOVED`]; and
+/// [`replayed_driver`] signed by `signer` in its roles over its body with
+/// bytes appended. The lines devmgr owes for them go to `expect`.
+fn drivers_index_substitutes(
+    ctx: &Context,
+    arch: Arch,
+    signer: &Signer,
+    expect: &mut Vec<String>,
+) -> Result<(Vec<u8>, Vec<u8>)>
+{
+    let (unindexed, replayed) = (unindexed_driver(arch), replayed_driver(arch));
+    let mut names =
+        crate::signing::driver_files(&ctx.sysroot, DRIVERS_DIR, crate::layers::Image::Default)?
+            .context("the sysroot holds no drivers directory")?;
+    for required in [unindexed, replayed]
+    {
+        ensure!(
+            names
+                .iter()
+                .any(|name| format!("{DRIVERS_DIR}/{name}") == required),
+            "the sysroot holds no {required}"
+        );
+    }
+    names.retain(|name| format!("{DRIVERS_DIR}/{name}") != unindexed);
+    let mut entries = crate::signing::index_entries(&ctx.sysroot.join(DRIVERS_DIR), &names)?;
+    // The digest of a file the directory lacks is never compared.
+    let removed = DRIVER_REMOVED.trim_start_matches(&format!("{DRIVERS_DIR}/") as &str);
+    entries.push((removed.to_owned(), objsig::index::body_digest(b"")));
+    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let index = signer.sign(
+        &crate::signing::index_body(&entries)?,
+        RoleSet::of(&[Role::Configuration]),
+        &install_name(&format!("{DRIVERS_DIR}/index")),
+    )?;
+    // Validly signed, in the roles and under the name of the installed copy,
+    // over a body the index does not hold: an older or altered signed copy.
+    let installed = read_sysroot(ctx, replayed)?;
+    let roles = objsig::split(&installed)
+        .map_err(|e| err!("{replayed}: not a signed object: {e:?}"))?
+        .records()
+        .next()
+        .context("the installed IOMMU driver carries no record")?
+        .attrs
+        .roles;
+    let mut body = crate::signing::body_of(&installed)?.to_vec();
+    body.extend_from_slice(b"a body the index was not signed with");
+    let replayed_object = signer.sign(&body, roles, &install_name(replayed))?;
+    expect.push(format!(
+        "{}: not named by the directory's index; not read",
+        install_name(unindexed)
+    ));
+    expect.push(format!(
+        "{}: named by the index, not read (NotFound); not bound",
+        install_name(DRIVER_REMOVED)
+    ));
+    expect.push(format!(
+        "{}: its body is not the one the directory's index was signed with; refused",
+        install_name(replayed)
+    ));
+    Ok((index, replayed_object))
 }
 
 /// The bytes of the sysroot file at `relative`.

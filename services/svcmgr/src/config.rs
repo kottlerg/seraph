@@ -67,7 +67,8 @@ impl IndexedDir
 
     /// Read the file `name` of the directory through procmgr's verified
     /// read, in the configuration role, under its install path, and accept
-    /// its body only when its SHA-512 is the one the index holds for `name`:
+    /// its body only when its SHA-512, which procmgr's verification checked
+    /// (`VerifiedData::body_digest`), is the one the index holds for `name`:
     /// a validly signed body other than the one the index was signed with (an
     /// older signed copy) is refused, and logged.
     ///
@@ -80,7 +81,7 @@ impl IndexedDir
         let data = read(self.dir, name)?;
         // Parsed in `open`, so this parse succeeds.
         let matches = Index::parse(self.index.bytes())
-            .is_ok_and(|index| index.matches(name.as_bytes(), data.bytes()));
+            .is_ok_and(|index| index.matches_digest(name.as_bytes(), data.body_digest()));
         if !matches
         {
             log!(

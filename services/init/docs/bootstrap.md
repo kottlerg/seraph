@@ -308,8 +308,9 @@ endowment (see the [svcmgr IPC interface](../../svcmgr/docs/ipc-interface.md)).
     on a `DRIVERS_DIR_AUTHORITY`-badged copy of the devmgr-registry source, and, when the walk finds
     it, the platform description tables' directory (`devmgr_labels::PLATFORM_TABLES_PATH`) at the
     same rights as an optional second cap. Devmgr replies SUCCESS *before* any spawn work, then
-    lists the directory, has procmgr read and verify each entry (`READ_VERIFIED` in the driver role)
-    and reads its driver declaration from the verified body, binds the PCI devices still unbound,
+    reads the directory's signed `index`, has procmgr read and verify each entry it names
+    (`READ_VERIFIED` in the driver role) and reads its driver declaration from the verified body
+    whose SHA-512 is the index's, binds the PCI devices still unbound,
     and spawns the console drivers and the per-arch RTC driver on its control thread after the reply
     (procmgr `CREATE_PROCESS` from the verified run — the binaries live on the rootfs, not in the
     boot bundle; see [Driver binary

@@ -110,10 +110,12 @@ first placement each window asks of the kernel, and the observer's own wake at i
 items. The observer is blocked for the rest of the window and takes no CPU time from the pair. At
 one CPU the three threads share the CPU and the window never idles; at more, CPU 0 halts when
 nothing else runs there, and a window counts that time only if the counter runs through a halt.
-Every window is therefore checked against the kernel's elapsed microseconds
-([shared/bench/README.md § Window rate check](../../shared/bench/README.md#window-rate-check)): one
-whose cycles fall short of its elapsed time, because the counter stopped or the thread was delayed
-between a clock read and a counter read, is left out of the samples and counted in
+Every window in which CPU 0 halted is therefore checked against the kernel's elapsed microseconds
+([shared/bench/README.md § Window rate check](../../shared/bench/README.md#window-rate-check)), its
+halts read by marks of the line's idle-halt span around it; a window in which CPU 0 did not halt
+counts as read, since its counter ran throughout. A checked window whose cycles fall short of its
+elapsed time, because the counter stopped or the thread was delayed between a clock read and a
+counter read, is left out of the samples and counted in
 `clock_stopped=`, and a line all of whose windows were left out is the benchmark's FAIL line, which
 names `window_us=`. Each line's extras, after its summary: `window_ops=`, the items a sample holds;
 `apart=`, the timed windows at whose end the two threads were last on different CPUs;
@@ -127,14 +129,16 @@ Counters](../../core/kernel/docs/scheduler.md#placement-counters) names. They ta
 own so that the result line stays within the bytes the log carries whole (below).
 
 `fault_rate` measures the demand faults the system serves per second when every CPU faults at once,
-which memmgr's one receive loop serves in turn ([memmgr Memory Pool §
+which memmgr's receive threads, one per CPU, serve together, each fault's bookkeeping in a section
+of the ledger lock G and its run's write and map with G released ([memmgr Memory Pool §
 Concurrency](../memmgr/docs/memory-pool.md#concurrency)). No one process can time the window, which
 the faults of all of them make, so ubench's thread, pinned to CPU 0, times it as `pipeline`'s
 observer does: per window it reads its counter, writes each process its start byte, reads each one's
 byte that its chunks are backed, and reads its counter again, a window row ([shared/bench/README.md
 § Window rows](../../shared/bench/README.md#window-rows)). Process 0 shares CPU 0 with the observer,
-which is blocked in its read for most of the window. Every window is checked against the kernel's
-elapsed microseconds as `pipeline`'s are, the windows left out counted in `clock_stopped=`, and a
+which is blocked in its read for most of the window. Every window in which CPU 0 halted is checked
+against the kernel's elapsed microseconds as `pipeline`'s are, the windows left out counted in
+`clock_stopped=`, and a
 line all of whose windows were left out is the benchmark's FAIL line. Each line's extras:
 `window_ops=`, the chunks a window backs; `clock_stopped=`; `window_us=`, the mean elapsed
 microseconds of a timed window, over every one; and `faults_per_s=`, `window_ops=` per `window_us=`
@@ -162,7 +166,8 @@ logs one of:
   loop ([shared/bench/README.md § Idle halts](../../shared/bench/README.md#idle-halts)): in
   `fault_fill path=grant affinity=any`, a window row whose reads the measured thread takes, over
   every window whose span closed, and in `pipeline` and `fault_rate`, whose reads a pinned observer
-  takes, over one span around the calibration, warm-up and timed windows; a window row's `n=` is the
+  takes, over one span around the calibration, warm-up and timed windows, the sum of the marks that
+  read each window's halts and the parts between them; a window row's `n=` is the
   windows that counted, and its other extras are those of § Benchmarks; a failed placement read
   leaves `remote_wakes=` out;
 - for a window row whose reads the measured thread takes and whose counted windows fall below half

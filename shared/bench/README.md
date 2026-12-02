@@ -171,27 +171,27 @@ count and benchmark, as for any row
 
 A difference of two reads on one CPU measures the window, wherever the measured threads ran in
 between, only when both reads ran on that CPU and the CPU's counter ran throughout: the CPU did not
-halt between them, or its counter runs through a halt
-([docs/testing.md § Benchmarks](../../docs/testing.md#benchmarks-bench-cell)). A row whose reads are
-taken by a thread pinned to the measuring CPU, which does not itself run the measured path, meets
-the first condition by its pin. When that thread blocks while the measured threads run, its CPU
-may halt in the window, so such a row (`ubench.pipeline`, `ubench.fault_rate`) checks each window
-against a clock that runs through a halt (§ Window rate check) and counts the windows it leaves
-out in `clock_stopped=`. A row whose reads are taken by the measured thread, with no affinity
-between them, cannot, and meets it as fsbench's rows do: pinned to the measuring CPU, the thread
-opens its idle-halt span (§ Idle halts) and takes the opening read, then clears its affinity, which
-moves nothing, so the window holds that syscall too; after the window's operations it takes the
-closing read and closes the span at once, with no blocking call between, and `WindowEnd::from_close`
+halt between them, or its counter runs through a halt ([docs/testing.md §
+Benchmarks](../../docs/testing.md#benchmarks-bench-cell)). A row whose reads are taken by a thread
+pinned to the measuring CPU, which does not itself run the measured path, meets the first condition
+by its pin. When that thread blocks while the measured threads run, its CPU may halt in the window,
+so such a row (`ubench.pipeline`, `ubench.fault_rate`) checks each window in which its CPU halted
+against a clock that runs through a halt (§ Window rate check) and counts the windows it leaves out
+in `clock_stopped=`. A row whose reads are taken by the measured thread, with no affinity between
+them, cannot, and meets it as fsbench's rows do: pinned to the measuring CPU, the thread opens its
+idle-halt span (§ Idle halts) and takes the opening read, then clears its affinity, which moves
+nothing, so the window holds that syscall too; after the window's operations it takes the closing
+read and closes the span at once, with no blocking call between, and `WindowEnd::from_close`
 classifies the window by the close. A close that fails ran on another CPU than the open (`Moved`),
 one that returns halts saw the CPU halt (`Halted`), and one that returns `0` counts the window
 (`Counted`). Such a row carries the counts of the windows it left out, `moved=` (`MOVED`) and
 `halted=` (`HALTED`), and a row whose counted windows are fewer than half its windows
 (`WindowShape::floor`) does not measure its case, only the windows that happened to stay on the CPU,
 so the benchmark logs no result line for it. A row with a baseline that no run logs is then
-`MISSING`, which fails the bench cell under icount whether the row gates or not
-([xtask/README.md § `cargo xtask bench-check`](../../xtask/README.md#cargo-xtask-bench-check)):
-its count does not gate, since the other CPUs' work moves it, but a case whose windows mostly
-leave its CPU no longer measures what its row names. fsbench's `affinity=any` rows are such rows
+`MISSING`, which fails the bench cell under icount whether the row gates or not ([xtask/README.md §
+`cargo xtask bench-check`](../../xtask/README.md#cargo-xtask-bench-check)): its count does not gate,
+since the other CPUs' work moves it, but a case whose windows mostly leave its CPU no longer
+measures what its row names. fsbench's `affinity=any` rows are such rows
 ([services/fixtures/fsbench/README.md](../../services/fixtures/fsbench/README.md)), as is ubench's
 `fault_fill path=grant affinity=any` ([services/ubench/README.md](../../services/ubench/README.md)).
 
@@ -200,17 +200,17 @@ leave its CPU no longer measures what its row names. fsbench's `affinity=any` ro
 ## Idle halts
 
 Under QEMU's icount (`cargo xtask run --icount`) a timed window that idles counts host time: while
-every vCPU idles, the guest's clock follows the host's
-([docs/testing.md § Benchmarks](../../docs/testing.md#benchmarks-bench-cell)). Every harness
-therefore calls `SYS_SYSTEM_INFO(IdleHalts)` (`syscall::idle_halts`, which answers for the
-calling CPU alone) right before a measured loop, which marks that CPU's idle-halt count in the
-calling thread, and right after it, which returns the halts since the mark, both outside every
-timed window, with the thread pinned to that CPU across both calls (a window row's thread,
-unpinned between them, is held to the CPU by the close, § Window rows) and making no other
-such call between them. The line reports that count as the extra `idle_halts=` (`IDLE_HALTS`):
-the times the CPU found no thread to run while the loop ran. The kernel counts only from the mark:
-a call that has none on its CPU (the thread's first, or one after a move) returns an error, and
-the line then carries no count.
+every vCPU idles, the guest's clock follows the host's ([docs/testing.md §
+Benchmarks](../../docs/testing.md#benchmarks-bench-cell)). Every harness therefore calls
+`SYS_SYSTEM_INFO(IdleHalts)` (`syscall::idle_halts`, which answers for the calling CPU alone) right
+before a measured loop, which marks that CPU's idle-halt count in the calling thread, and right
+after it, which returns the halts since the mark, both outside every timed window, with the thread
+pinned to that CPU across both calls (a window row's thread, unpinned between them, is held to the
+CPU by the close, § Window rows) and making no other such call between them but the marks that split
+the span into parts, whose halts the span sums (`pipeline` and `fault_rate`, below). The line
+reports that count as the extra `idle_halts=` (`IDLE_HALTS`): the times the CPU found no thread to
+run while the loop ran. The kernel counts only from the mark: a call that has none on its CPU (the
+thread's first, or one after a move) returns an error, and the line then carries no count.
 
 The span holds every timed window of the line and the untimed work of the loop between them (a
 warm-up iteration, a check, a step that readies the next sample). A count of zero says that no
@@ -225,7 +225,7 @@ where a count says that the loop waited on an event.
 | Harness | Span | CPU |
 |---|---|---|
 | [ktest](../../core/ktest/README.md) Tier 3 | `Harness::recorder`, taken right before the loop, to its `Recorder::summary`, right after; in `fault_round_trip`, `Harness::legs` to `Legs::summaries` | CPU 0 |
-| [ubench](../../services/ubench/README.md) | `IdleSpan::open` and `close` around each loop, its warm-up iterations included; in `fault_scaling` and `cow_fault`, each worker around its own loop, the line summing them; in `fault_fill path=grant affinity=any`, a window row whose reads the measured thread takes, around each window, the line summing the spans that closed (§ Window rows); in `pipeline` and `fault_rate`, one span around the calibration, warm-up and timed windows | `BENCH_CPU` (0); each worker's CPU |
+| [ubench](../../services/ubench/README.md) | `IdleSpan::open` and `close` around each loop, its warm-up iterations included; in `fault_scaling` and `cow_fault`, each worker around its own loop, the line summing them; in `fault_fill path=grant affinity=any`, a window row whose reads the measured thread takes, around each window, the line summing the spans that closed (§ Window rows); in `pipeline` and `fault_rate`, one span around the calibration, warm-up and timed windows, split by a mark on each side of each window, whose halts the window's check reads (§ Window rate check), the line summing the parts | `BENCH_CPU` (0); each worker's CPU |
 | [fsbench](../../services/fixtures/fsbench/README.md) | Around each timed loop, after its warm-up; in a window row, around each window, the line summing the spans that closed (§ Window rows) | CPU 0 |
 
 A line whose samples other threads took on their own CPUs (`ktest.tlb_shootdown_concurrent`,
@@ -247,24 +247,32 @@ halts in it. The window then counts its elapsed time only if the counter runs th
 | riscv64 `cycle` under QEMU's TCG | Runs: the host's tick counter (from QEMU's source) |
 | Either under icount | Runs: the shared icount clock, which follows the host's time while every vCPU idles ([docs/testing.md § Benchmarks](../../docs/testing.md#benchmarks-bench-cell)) |
 
-riscv64's `time` runs through a halt, but U-mode does not read it: the kernel grants `cycle`
-alone, as
+riscv64's `time` runs through a halt, but U-mode does not read it: the kernel grants `cycle` alone,
+as
 [core/kernel/docs/cross-boundary-disclosure.md](../../core/kernel/docs/cross-boundary-disclosure.md)
-records.
-Such a benchmark therefore reads, around each window, a clock that runs through a halt, the
-kernel's elapsed microseconds (`SYS_SYSTEM_INFO(ElapsedUs)`, from `rdtsc` on x86-64 and `time`
-on riscv64), and measures the counter's rate against it over a span in which its CPU is kept
-busy. `CycleRate::counted` takes a window whose cycles reach its elapsed microseconds at that
-rate, less `RATE_SLACK_MICROS` (3) for the clock's truncation to whole microseconds and its
-reads, within `RATE_TOLERANCE_PERCENT` (5); a window that falls short is left out of the samples,
-so a counter that stops in a halt shows as windows left out, never as a sample short of its time.
-The clock's reads bracket the counter's, so a window also falls short when its thread is delayed
-between a clock read and the counter read beside it by more than the slack: under QEMU without
-icount, where the host may stall a vCPU at any instruction, a short window is left out now and
-then with its counter running (`ubench.pipeline` at `work=0` on riscv64). A left-out window
-therefore says that its sample could not be shown whole, not that the counter stopped; a window
-that counted its time is never left out. On x86-64 the elapsed clock is the TSC itself, so only
-such a delay leaves a window out, and the check rests on the invariant TSC § Counters requires.
+records. Such a benchmark therefore reads, around each window, a clock that runs through a halt, the
+kernel's elapsed microseconds (`SYS_SYSTEM_INFO(ElapsedUs)`, from `rdtsc` on x86-64 and `time` on
+riscv64), and measures the counter's rate against it over a span in which its CPU is kept busy. A
+counter stops only while its CPU halts, so a window over which the CPU did not halt counted its
+elapsed time whatever its cycles: the benchmark reads the CPU's halts in each window by marks of its
+idle-halt span (§ Idle halts) on either side of the window's clock reads, and
+`CycleRate::window_counted` takes a window with no halt as read and judges any other, or one whose
+halts were not read, by `CycleRate::counted`. `CycleRate::counted` takes a window whose cycles reach
+its elapsed microseconds at that rate, less `RATE_SLACK_MICROS` (3) for the clock's truncation to
+whole microseconds and its reads, within `RATE_TOLERANCE_PERCENT` (5); a checked window that falls
+short is left out of the samples, so a counter that stops in a halt shows as windows left out, never
+as a sample short of its time. The clock's reads bracket the counter's, so a window also falls short
+when its thread is delayed between a clock read and the counter read beside it by more than the
+slack: under QEMU without icount, where the host may stall a vCPU at any instruction, a short window
+is left out now and then with its counter running (`ubench.pipeline` at `work=0` on riscv64), and
+under icount at more than one CPU the shared clock also counts the other vCPUs' instructions, which
+can fall between a clock read and a counter read in every window of a row and not in the
+calibration's span, so a row's every window can fall short of the rate with its counter running
+(`ubench.pipeline` at `work=1024` on riscv64 at 4 CPUs). The halt test keeps such a window when its
+CPU did not halt. A left-out window therefore says that its sample could not be shown whole, not
+that the counter stopped; a window that counted its time and in which its CPU did not halt is never
+left out. On x86-64 the elapsed clock is the TSC itself, so only such a delay leaves a window out,
+and the check rests on the invariant TSC § Counters requires.
 
 ---
 

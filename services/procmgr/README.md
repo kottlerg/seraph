@@ -452,9 +452,9 @@ across a call ([docs/ipc-design.md](../../docs/ipc-design.md) § Multi-threaded 
 where each lock is defined. A growth of procmgr's heap calls memmgr. A log line calls logd, bounded
 at `LOG_CALL_TIMEOUT_MS` (5 s), and at `LOG_CALL_UNANSWERED_TIMEOUT_MS` (10 ms) once a log call of
 procmgr's has gone unanswered ([docs/limits.md](../../docs/limits.md)). memmgr calls no procmgr
-label. logd calls procmgr from its main thread and its resync helper, but the receive workers that
-answer a log call call no other service
-([services/logd/docs/ipc-interface.md](../logd/docs/ipc-interface.md) § Receive pool), and
+label. logd calls procmgr from its main thread and its resync helper, but the owner thread that
+answers a log call calls no thread of logd's and no service but memmgr
+([services/logd/docs/ipc-interface.md](../logd/docs/ipc-interface.md) § Owner thread), and
 procmgr's log lines never wait on logd's hold window (`set_no_wait`), so neither call can wait on
 a lock procmgr holds. A wedged logd can still
 stall a lock's holder, and every worker that waits on the lock, for one 5 s call. So the log lines

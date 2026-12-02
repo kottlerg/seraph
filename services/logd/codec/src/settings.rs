@@ -6,7 +6,7 @@
 //! A device sink's settings and the parser of the recipe syntax that sets
 //! them ([sinks.md](../../docs/sinks.md) § Settings).
 //!
-//! logd keeps one [`SinkSettings`] per device sink, under its state lock, and
+//! logd keeps one [`SinkSettings`] per device sink, in its owner thread's state, and
 //! renders and paces the sink from it. At start it parses the sink's
 //! `LOGD_SINK_<NAME>` entry of its recipe over the sink's defaults
 //! ([`SinkKind::defaults`], [`SinkSettings::parse_over`]); an entry that does

@@ -16,8 +16,8 @@
 //!
 //! Every line is a raw `STREAM_BYTES` call on svctest's own log cap, and every
 //! call must be answered before half the stall bound (`SINK_STALL_MS`) has
-//! passed: logd answers a line once it is retained, and no receive worker
-//! waits on a sink, where a logd that wrote a line before it answered would
+//! passed: logd answers a line once it is retained, and logd's owner
+//! thread waits on no sink, where a logd that wrote a line before it answered would
 //! hold the call until the write ended or the stall bound passed.
 //!
 //! The phase runs the framebuffer cases first, then the serial case and the
@@ -67,7 +67,7 @@
 //!   update its notice of the framebuffer's drops, as for the stopped
 //!   driver, which only a writer serving the new instance does.
 //! - **Serial stopped.** The phase stops every thread of the serial driver,
-//!   the `hold` sink's, and sends more lines than logd has receive workers,
+//!   the `hold` sink's, and sends more lines than logd has receive threads,
 //!   each taken. It then sends lines until logd refuses one `WINDOW_FULL`,
 //!   which it must do once svctest's lines the stopped sink has not written
 //!   pass the hold window (`HOLD_WINDOW`), with a retry hint of 1 ms to the
@@ -158,9 +158,9 @@ pub(super) const FRAMEBUFFER_NAME: &[u8] = b"/services/drivers/framebuffer";
 /// (`--fail-also`), so no other line holds this text.
 const HIDDEN_LINE: &str = "logd_sinks: a debug line no default sink shows";
 
-/// Lines sent first while the serial driver is stopped: more than logd's four
-/// receive workers (`RECV_WORKERS`), each of which would hold one unanswered
-/// line if logd wrote a line before replying, and fewer than the hold window.
+/// Lines sent first while the serial driver is stopped: more than the one thread logd
+/// receives on, each line beyond it waiting unanswered in the endpoint's queue
+/// if logd wrote a line before replying, and fewer than the hold window.
 const SERIAL_STOP_LINES: usize = 9;
 
 /// Lines logged before each flush of the running case: enough that a writing

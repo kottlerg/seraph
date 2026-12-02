@@ -48,7 +48,7 @@ use service::bootstrap_caps;
 use std::os::seraph::{StartupInfo, startup_info};
 use svcmgr_defs::DeathTag;
 use svcmgr_defs::drivers_dir;
-use svcmgr_defs::memory_wait::{MemoryWaits, Timer, Wake};
+use svcmgr_defs::memory_wait::{MemoryWaits, Timer, Waiters, Wake};
 use syscall_abi::SyscallError;
 
 /// Monotonic time since the first call, in nanoseconds, for the windowed
@@ -773,13 +773,27 @@ fn event_loop(
         // The retry timer of the restarts that wait for memory
         // (`MemoryWaits::poll_timer`): its deadline is kept across every
         // wake, so no stream of requests holds a timed retry off, and with no
-        // restart waiting, or no level read, the wait has no timeout, so
-        // svcmgr makes no idle wake-up.
+        // restart waiting, or no level read and the log sink's not among
+        // them, the wait has no timeout, so svcmgr makes no idle wake-up.
         let waiting = state
             .table
             .services
             .iter()
-            .any(|svc| svc.memory_wait.is_some());
+            .filter_map(|svc| svc.memory_wait.as_ref())
+            .fold(Waiters::None, |waiters, wait| {
+                if wait.log_sink
+                {
+                    Waiters::LogSink
+                }
+                else if waiters == Waiters::None
+                {
+                    Waiters::Some
+                }
+                else
+                {
+                    waiters
+                }
+            });
         let mut waits = restart_ctx.memory_waits.get();
         let timer = waits.poll_timer(waiting, now_ns());
         restart_ctx.memory_waits.set(waits);
@@ -857,8 +871,9 @@ fn pressure_member(deaths: &death_set::DeathSet) -> u64
 /// Handle `wake` for the restarts that wait for memory: read memmgr's level,
 /// record it (which arms or disarms the retry timer), and when it makes a
 /// retry due (`MemoryWaits::wake`: a signal read below `CRITICAL`, or the
-/// timer at any level read) retry
-/// the restart of every waiting service (`restart::retry_memory_wait`),
+/// timer) retry the restart of every waiting service it reaches
+/// (`restart::retry_memory_wait`; the timer's at an unread level reaches the
+/// log sink alone),
 /// routing each outcome as a death's: an unrecoverable one starts the
 /// graceful shutdown once every retry is made.
 fn retry_memory_waits(state: &mut SvcmgrState, ctx: &restart::RestartCtx, wake: Wake)

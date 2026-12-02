@@ -32,7 +32,9 @@
 //!   (`should_restart`) and its create made. A refusal
 //!   ([`MemoryWaits::on_refusal`] with [`Refused::Decided`]) moves it to
 //!   *waiting* when the failure is `OUT_OF_MEMORY` and the service may wait,
-//!   and *down* otherwise.
+//!   and *down* otherwise. The log sink ([`WaitPath::LogSink`]) waits on any
+//!   failure: its permanent loss leaves the system with no log and, the sink
+//!   being critical, shuts it down, so one refused create does not decide it.
 //! - **Waiting** ([`MemoryWait`]; the entry is inactive and holds no instance,
 //!   so no death post routes to it and no reader reports it running). svcmgr's
 //!   level ([`MemoryWaits::record_level`]) decides the wake: unread, nothing
@@ -40,14 +42,19 @@
 //!   [`MEMORY_RETRY_MS`] ahead, which no other event moves, retries it when
 //!   it passes, whatever woke the main loop, and below `CRITICAL` a signal of
 //!   a change of level retries it at once too ([`MemoryWaits::wake`],
-//!   [`MemoryWaits::poll_timer`]).
+//!   [`MemoryWaits::poll_timer`]). While the log sink waits the deadline runs
+//!   whatever the level reads, and its timer's retries reach the log sink alone
+//!   while the level is unread ([`Retry::applies_to`]).
 //! - **Retry**: the create is made again, charging the budget nothing: the
 //!   death it restarts was charged. Success leaves the wait: the service runs.
 //!   A new instance that dies during its bootstrap is a new death, decided
 //!   from the start and charged. A refusal ([`Refused::Retried`]) for want of
 //!   memory moves it back to *waiting*, counting a timed retry made below
 //!   `CRITICAL`, and to *down* once the counted retries reach
-//!   [`MEMORY_RETRY_LIMIT`]; any other failure moves it to *down*.
+//!   [`MEMORY_RETRY_LIMIT`]; any other failure moves it to *down*. The log
+//!   sink's refusals, for memory or not, move it back to *waiting*, counting
+//!   every timed retry at every level, and to *down* once they reach
+//!   [`LOG_SINK_RETRY_LIMIT`].
 //! - **Down**: permanently down, as for any failure; its `critical` key
 //!   decides the rest.
 
@@ -66,6 +73,15 @@ pub const MEMORY_RETRY_MS: u64 = 1000;
 /// made at `CRITICAL` is not counted, so an episode oomd has yet to end does
 /// not count. A tuning value.
 pub const MEMORY_RETRY_LIMIT: u32 = 60;
+
+/// The timed retries of the log sink's wait after which it is permanently
+/// down: about 10 s, at [`MEMORY_RETRY_MS`], counted at every level,
+/// `CRITICAL` included. While the log sink waits no process's line is
+/// retained, so its wait is bounded in time whatever ends the episode; the
+/// bound covers a memory episode oomd ends (its grace, 2 s in the shipped and
+/// test recipes) and crashd's report of the death (its `FAULT_BOUND`, 2 s).
+/// A tuning value.
+pub const LOG_SINK_RETRY_LIMIT: u32 = 10;
 
 /// Why a restart's create failed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -116,7 +132,8 @@ impl Wake
     }
 }
 
-/// A retry of every waiting restart that a [`Wake`] makes due.
+/// A retry of the waiting restarts that a [`Wake`] makes due
+/// ([`Retry::applies_to`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Retry
 {
@@ -125,7 +142,70 @@ pub struct Retry
     /// Whether it counts against [`MEMORY_RETRY_LIMIT`]: a timed retry made
     /// while the level reads below `CRITICAL`. Signals are bounded by
     /// memmgr's changes of level, and time at `CRITICAL` is oomd's to end.
+    /// The log sink's wait counts every timed retry ([`Retry::counts`]).
     pub counted: bool,
+    /// Whether a level was read when it was made. A timed retry with the
+    /// level unread, which the timer makes only while the log sink waits,
+    /// retries the log sink alone.
+    pub level_read: bool,
+}
+
+impl Retry
+{
+    /// Whether this retry makes the create of `wait` again: every retry for
+    /// the log sink, and one made at a read level for any other service.
+    #[must_use]
+    pub const fn applies_to(&self, wait: &MemoryWait) -> bool
+    {
+        self.level_read || wait.log_sink
+    }
+
+    /// Whether a refusal of this retry of `wait` counts against its limit:
+    /// every timed retry of the log sink's, and a counted one otherwise.
+    #[must_use]
+    pub const fn counts(&self, wait: &MemoryWait) -> bool
+    {
+        if wait.log_sink
+        {
+            self.timed
+        }
+        else
+        {
+            self.counted
+        }
+    }
+}
+
+/// Which waits a refused create of a service may enter
+/// ([`MemoryWaits::on_refusal`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WaitPath
+{
+    /// A service outside the system reserve: it waits on `OUT_OF_MEMORY`
+    /// while svcmgr has the pressure Notification.
+    Ordinary,
+    /// A service created in the system reserve (`reserve = yes`), not the log
+    /// sink: it never waits, since its refusal means the reserve itself is
+    /// spent.
+    Reserve,
+    /// The log sink (`log_sink = yes`): it waits on any failure, with or
+    /// without the Notification, up to [`LOG_SINK_RETRY_LIMIT`] timed retries.
+    /// Its death's lines stay held through the wait, until a next instance
+    /// runs.
+    LogSink,
+}
+
+/// Which restarts wait, as the retry timer reads them
+/// ([`MemoryWaits::poll_timer`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Waiters
+{
+    /// No restart waits.
+    None,
+    /// Restarts wait, the log sink's not among them.
+    Some,
+    /// The log sink's restart waits, and perhaps others.
+    LogSink,
 }
 
 /// The restart whose create procmgr refused.
@@ -144,15 +224,17 @@ pub enum Refused
     },
 }
 
-/// One waiting restart: the exit reason of the death it restarts and the
-/// timed retries made of it so far.
+/// One waiting restart: the exit reason of the death it restarts, the
+/// counted retries made of it so far, and whether it is the log sink's.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct MemoryWait
 {
     /// The exit reason of the death whose restart waits.
     pub exit_reason: u64,
-    /// The retries the timer made, each refused for want of memory.
+    /// The counted retries the timer made, each refused ([`Retry::counts`]).
     pub timed_retries: u32,
+    /// Whether it is the log sink's wait ([`WaitPath::LogSink`]).
+    pub log_sink: bool,
 }
 
 /// svcmgr's side of the memory wait: whether it has the pressure
@@ -218,7 +300,8 @@ impl MemoryWaits
 
     /// Where the retry timer stands at `now_ns` (svcmgr's monotonic clock),
     /// which the main loop asks before every wait. While a restart waits
-    /// (`waiting`) and a level has been read, `CRITICAL` included, a deadline
+    /// (`waiting`) and a level has been read, `CRITICAL` included, or while
+    /// the log sink's waits whatever the level, a deadline
     /// [`MEMORY_RETRY_MS`] ahead is armed once and kept: no event before it
     /// moves it, so a stream of requests cannot hold the timed retry off.
     /// [`Timer::Wait`] gives the time left to it, at least 1 ms;
@@ -226,13 +309,15 @@ impl MemoryWaits
     /// deadline is cleared and the timer is [`Timer::Off`]: the wait has no
     /// timeout, so svcmgr makes no idle wake-up.
     #[must_use]
-    #[expect(
-        clippy::fn_params_excessive_bools,
-        reason = "`waiting` is whether any restart waits for memory, which the timer needs"
-    )]
-    pub fn poll_timer(&mut self, waiting: bool, now_ns: u64) -> Timer
+    pub fn poll_timer(&mut self, waiting: Waiters, now_ns: u64) -> Timer
     {
-        if !(waiting && self.level.is_some())
+        let armed = match waiting
+        {
+            Waiters::None => false,
+            Waiters::Some => self.level.is_some(),
+            Waiters::LogSink => true,
+        };
+        if !armed
         {
             self.deadline_ns = None;
             return Timer::Off;
@@ -250,14 +335,16 @@ impl MemoryWaits
         }
     }
 
-    /// The retry `wake` makes due, read against the level recorded on it:
-    /// none while the level is unread. A signal retries only below
-    /// `CRITICAL`, since one at `CRITICAL` is a rise to it. The timer retries
-    /// at every read level, since `CRITICAL` holds through the hysteresis band
-    /// above the growth floor, where memmgr admits a create smaller than the
-    /// margin (`services/memmgr/docs/memory-pool.md` § Allocation), and
-    /// memmgr signals nothing while the free pool moves inside the band; its
-    /// retry counts only below `CRITICAL`.
+    /// The retry `wake` makes due, read against the level recorded on it. A
+    /// signal retries only below `CRITICAL`, since one at `CRITICAL` is a rise
+    /// to it, and none while the level is unread. The timer retries at every
+    /// read level, since `CRITICAL` holds through the hysteresis band above the
+    /// growth floor, where memmgr admits a create smaller than the margin
+    /// (`services/memmgr/docs/memory-pool.md` § Allocation), and memmgr
+    /// signals nothing while the free pool moves inside the band; its retry
+    /// counts only below `CRITICAL`. A timer that fires with the level unread,
+    /// which it does only while the log sink waits, retries the log sink alone
+    /// ([`Retry::applies_to`]).
     #[must_use]
     pub fn wake(&self, wake: Wake) -> Option<Retry>
     {
@@ -267,49 +354,54 @@ impl MemoryWaits
             Wake::Signal => below.then_some(Retry {
                 timed: false,
                 counted: false,
+                level_read: true,
             }),
-            Wake::Timer => self.level.is_some().then_some(Retry {
+            Wake::Timer => Some(Retry {
                 timed: true,
                 counted: below,
+                level_read: self.level.is_some(),
             }),
         }
     }
 
-    /// Where a refused create leaves the restart: `Some` the wait it is in,
-    /// `None` down. `reserve_path` is whether the service never waits: a
-    /// service created in the system reserve (`reserve = yes`), whose refusal
-    /// means the reserve itself is spent, and the log sink, whose death's lines
-    /// svcmgr holds until a next instance runs. Without the Notification no
-    /// service waits.
+    /// Where a refused create leaves the restart of a service on `path`:
+    /// `Some` the wait it is in, `None` down ([`WaitPath`]). A reserve
+    /// service never waits. Any other service waits on `OUT_OF_MEMORY` while
+    /// svcmgr has the Notification, up to [`MEMORY_RETRY_LIMIT`] counted
+    /// retries; the log sink waits on any failure, Notification or not, up to
+    /// [`LOG_SINK_RETRY_LIMIT`].
     #[must_use]
-    #[expect(
-        clippy::fn_params_excessive_bools,
-        reason = "`reserve_path` is whether the service never waits, which the decision reads"
-    )]
     pub fn on_refusal(
         &self,
         refused: Refused,
         failure: CreateFailure,
-        reserve_path: bool,
+        path: WaitPath,
     ) -> Option<MemoryWait>
     {
-        if failure != CreateFailure::OutOfMemory || reserve_path || !self.registered
+        let (log_sink, limit) = match path
         {
-            return None;
-        }
+            WaitPath::Reserve => return None,
+            WaitPath::Ordinary if failure != CreateFailure::OutOfMemory || !self.registered =>
+            {
+                return None;
+            }
+            WaitPath::Ordinary => (false, MEMORY_RETRY_LIMIT),
+            WaitPath::LogSink => (true, LOG_SINK_RETRY_LIMIT),
+        };
         match refused
         {
             Refused::Decided { exit_reason } => Some(MemoryWait {
                 exit_reason,
                 timed_retries: 0,
+                log_sink,
             }),
             Refused::Retried { mut wait, retry } =>
             {
-                if retry.counted
+                if retry.counts(&wait)
                 {
                     wait.timed_retries = wait.timed_retries.saturating_add(1);
                 }
-                (wait.timed_retries < MEMORY_RETRY_LIMIT).then_some(wait)
+                (wait.timed_retries < limit).then_some(wait)
             }
         }
     }
@@ -327,8 +419,10 @@ mod tests
     use ipc::memmgr_labels::{PRESSURE_CRITICAL, PRESSURE_LOW, PRESSURE_NORMAL};
 
     use super::CreateFailure::{Other, OutOfMemory};
+    use super::WaitPath::{LogSink, Ordinary, Reserve};
     use super::{
-        MEMORY_RETRY_LIMIT, MEMORY_RETRY_MS, MemoryWait, MemoryWaits, Refused, Retry, Timer, Wake,
+        LOG_SINK_RETRY_LIMIT, MEMORY_RETRY_LIMIT, MEMORY_RETRY_MS, MemoryWait, MemoryWaits,
+        Refused, Retry, Timer, Waiters, Wake,
     };
     use crate::DeathTag;
     use crate::death_tag::routes;
@@ -343,14 +437,22 @@ mod tests
     const SIGNAL: Retry = Retry {
         timed: false,
         counted: false,
+        level_read: true,
     };
     const TIMER: Retry = Retry {
         timed: true,
         counted: true,
+        level_read: true,
     };
     const TIMER_AT_CRITICAL: Retry = Retry {
         timed: true,
         counted: false,
+        level_read: true,
+    };
+    const TIMER_UNREAD: Retry = Retry {
+        timed: true,
+        counted: false,
+        level_read: false,
     };
 
     fn at(level: Option<u64>) -> MemoryWaits
@@ -365,6 +467,15 @@ mod tests
         MemoryWait {
             exit_reason: KILLED,
             timed_retries: 0,
+            log_sink: false,
+        }
+    }
+
+    fn log_sink_waiting() -> MemoryWait
+    {
+        MemoryWait {
+            log_sink: true,
+            ..waiting()
         }
     }
 
@@ -382,7 +493,7 @@ mod tests
                         exit_reason: KILLED
                     },
                     OutOfMemory,
-                    false
+                    Ordinary
                 ),
                 Some(waiting())
             );
@@ -391,15 +502,15 @@ mod tests
 
     // Decided -> down.
     #[test]
-    fn a_reserve_service_the_log_sink_and_every_other_failure_are_down()
+    fn a_reserve_service_and_every_other_failure_are_down()
     {
         for level in LEVELS
         {
             let refused = Refused::Decided {
                 exit_reason: KILLED,
             };
-            assert_eq!(at(level).on_refusal(refused, OutOfMemory, true), None);
-            assert_eq!(at(level).on_refusal(refused, Other, false), None);
+            assert_eq!(at(level).on_refusal(refused, OutOfMemory, Reserve), None);
+            assert_eq!(at(level).on_refusal(refused, Other, Ordinary), None);
         }
     }
 
@@ -410,7 +521,7 @@ mod tests
         let refused = Refused::Decided {
             exit_reason: KILLED,
         };
-        assert_eq!(waits.on_refusal(refused, OutOfMemory, false), None);
+        assert_eq!(waits.on_refusal(refused, OutOfMemory, Ordinary), None);
     }
 
     // Waiting: a signal retries only once the level it leaves reads below
@@ -444,11 +555,13 @@ mod tests
     // hysteresis band, where memmgr admits a create smaller than the margin
     // above the growth floor and signals nothing as the pool moves, never
     // retried. A tick retries at every read level, counted only below
-    // CRITICAL.
+    // CRITICAL; at an unread level it reaches the log sink alone.
     #[test]
     fn a_timer_tick_retries_at_every_read_level_counted_below_critical()
     {
-        assert_eq!(at(None).wake(Wake::Timer), None);
+        assert_eq!(at(None).wake(Wake::Timer), Some(TIMER_UNREAD));
+        assert!(!TIMER_UNREAD.applies_to(&waiting()));
+        assert!(TIMER_UNREAD.applies_to(&log_sink_waiting()));
         assert_eq!(
             at(Some(PRESSURE_CRITICAL)).wake(Wake::Timer),
             Some(TIMER_AT_CRITICAL)
@@ -465,15 +578,18 @@ mod tests
     {
         for level in LEVELS
         {
-            assert_eq!(at(level).poll_timer(false, 0), Timer::Off);
+            assert_eq!(at(level).poll_timer(Waiters::None, 0), Timer::Off);
         }
-        assert_eq!(at(None).poll_timer(true, 0), Timer::Off);
+        assert_eq!(at(None).poll_timer(Waiters::Some, 0), Timer::Off);
         let full = Timer::Wait {
             ms: MEMORY_RETRY_MS,
         };
-        assert_eq!(at(Some(PRESSURE_CRITICAL)).poll_timer(true, 0), full);
-        assert_eq!(at(Some(PRESSURE_LOW)).poll_timer(true, 0), full);
-        assert_eq!(at(Some(PRESSURE_NORMAL)).poll_timer(true, 0), full);
+        assert_eq!(
+            at(Some(PRESSURE_CRITICAL)).poll_timer(Waiters::Some, 0),
+            full
+        );
+        assert_eq!(at(Some(PRESSURE_LOW)).poll_timer(Waiters::Some, 0), full);
+        assert_eq!(at(Some(PRESSURE_NORMAL)).poll_timer(Waiters::Some, 0), full);
     }
 
     // A timed retry at CRITICAL refused for want of memory waits again,
@@ -492,7 +608,7 @@ mod tests
                         retry: TIMER_AT_CRITICAL,
                     },
                     OutOfMemory,
-                    false,
+                    Ordinary,
                 )
                 .expect("a retry at CRITICAL is not counted");
         }
@@ -508,17 +624,29 @@ mod tests
     {
         let ms = 1_000_000;
         let mut waits = at(Some(PRESSURE_LOW));
-        assert_eq!(waits.poll_timer(true, 0), Timer::Wait { ms: 1000 });
+        assert_eq!(waits.poll_timer(Waiters::Some, 0), Timer::Wait { ms: 1000 });
         for t in (100..1000).step_by(100)
         {
-            assert_eq!(waits.poll_timer(true, t * ms), Timer::Wait { ms: 1000 - t });
+            assert_eq!(
+                waits.poll_timer(Waiters::Some, t * ms),
+                Timer::Wait { ms: 1000 - t }
+            );
         }
-        assert_eq!(waits.poll_timer(true, 999 * ms + 1), Timer::Wait { ms: 1 });
-        assert_eq!(waits.poll_timer(true, 1000 * ms), Timer::Due);
-        assert_eq!(waits.poll_timer(true, 1200 * ms), Timer::Wait { ms: 800 });
+        assert_eq!(
+            waits.poll_timer(Waiters::Some, 999 * ms + 1),
+            Timer::Wait { ms: 1 }
+        );
+        assert_eq!(waits.poll_timer(Waiters::Some, 1000 * ms), Timer::Due);
+        assert_eq!(
+            waits.poll_timer(Waiters::Some, 1200 * ms),
+            Timer::Wait { ms: 800 }
+        );
         // A loop that came back late finds it due at once.
-        assert_eq!(waits.poll_timer(true, 5000 * ms), Timer::Due);
-        assert_eq!(waits.poll_timer(true, 5000 * ms), Timer::Wait { ms: 1000 });
+        assert_eq!(waits.poll_timer(Waiters::Some, 5000 * ms), Timer::Due);
+        assert_eq!(
+            waits.poll_timer(Waiters::Some, 5000 * ms),
+            Timer::Wait { ms: 1000 }
+        );
     }
 
     // A level memmgr did not answer clears the deadline, and a read level
@@ -529,15 +657,24 @@ mod tests
     {
         let ms = 1_000_000;
         let mut waits = at(Some(PRESSURE_LOW));
-        assert_eq!(waits.poll_timer(true, 0), Timer::Wait { ms: 1000 });
+        assert_eq!(waits.poll_timer(Waiters::Some, 0), Timer::Wait { ms: 1000 });
         waits.record_level(Some(PRESSURE_CRITICAL));
-        assert_eq!(waits.poll_timer(true, 300 * ms), Timer::Wait { ms: 700 });
+        assert_eq!(
+            waits.poll_timer(Waiters::Some, 300 * ms),
+            Timer::Wait { ms: 700 }
+        );
         waits.record_level(None);
-        assert_eq!(waits.poll_timer(true, 500 * ms), Timer::Off);
+        assert_eq!(waits.poll_timer(Waiters::Some, 500 * ms), Timer::Off);
         waits.record_level(Some(PRESSURE_LOW));
-        assert_eq!(waits.poll_timer(true, 700 * ms), Timer::Wait { ms: 1000 });
-        assert_eq!(waits.poll_timer(false, 800 * ms), Timer::Off);
-        assert_eq!(waits.poll_timer(true, 900 * ms), Timer::Wait { ms: 1000 });
+        assert_eq!(
+            waits.poll_timer(Waiters::Some, 700 * ms),
+            Timer::Wait { ms: 1000 }
+        );
+        assert_eq!(waits.poll_timer(Waiters::None, 800 * ms), Timer::Off);
+        assert_eq!(
+            waits.poll_timer(Waiters::Some, 900 * ms),
+            Timer::Wait { ms: 1000 }
+        );
     }
 
     // Retry -> waiting: a retry on a signal refused for want of memory waits
@@ -552,7 +689,7 @@ mod tests
                 retry: SIGNAL,
             },
             OutOfMemory,
-            false,
+            Ordinary,
         );
         assert_eq!(after_signal, Some(waiting()));
         let after_timer = waits.on_refusal(
@@ -561,13 +698,13 @@ mod tests
                 retry: TIMER,
             },
             OutOfMemory,
-            false,
+            Ordinary,
         );
         assert_eq!(
             after_timer,
             Some(MemoryWait {
-                exit_reason: KILLED,
                 timed_retries: 1,
+                ..waiting()
             })
         );
     }
@@ -581,7 +718,7 @@ mod tests
             retry: TIMER,
         };
         assert_eq!(
-            at(Some(PRESSURE_LOW)).on_refusal(refused, Other, false),
+            at(Some(PRESSURE_LOW)).on_refusal(refused, Other, Ordinary),
             None
         );
     }
@@ -603,22 +740,113 @@ mod tests
                         retry: SIGNAL,
                     },
                     OutOfMemory,
-                    false,
+                    Ordinary,
                 )
                 .expect("a signal's retry is not counted");
         }
         for count in 1..MEMORY_RETRY_LIMIT
         {
             wait = waits
-                .on_refusal(Refused::Retried { wait, retry: TIMER }, OutOfMemory, false)
+                .on_refusal(
+                    Refused::Retried { wait, retry: TIMER },
+                    OutOfMemory,
+                    Ordinary,
+                )
                 .expect("below the limit");
             assert_eq!(wait.timed_retries, count);
         }
         assert_eq!(
-            waits.on_refusal(Refused::Retried { wait, retry: TIMER }, OutOfMemory, false),
+            waits.on_refusal(
+                Refused::Retried { wait, retry: TIMER },
+                OutOfMemory,
+                Ordinary
+            ),
             None
         );
         assert_eq!(wait.exit_reason, KILLED);
+    }
+
+    // The defect caught (#1874): the log sink's first refused create, for
+    // memory or not, took it permanently down, and the critical sink's loss
+    // shut the system down on that one refusal. It now waits, at every level
+    // and without the Notification too.
+    #[test]
+    fn the_log_sink_waits_on_any_refusal()
+    {
+        let refused = Refused::Decided {
+            exit_reason: KILLED,
+        };
+        for level in LEVELS
+        {
+            for failure in [OutOfMemory, Other]
+            {
+                assert_eq!(
+                    at(level).on_refusal(refused, failure, LogSink),
+                    Some(log_sink_waiting())
+                );
+            }
+        }
+        let unregistered = MemoryWaits::new(false);
+        assert_eq!(
+            unregistered.on_refusal(refused, Other, LogSink),
+            Some(log_sink_waiting())
+        );
+    }
+
+    // The log sink's wait counts every timed retry, at CRITICAL and at an
+    // unread level too, and ends down at LOG_SINK_RETRY_LIMIT, so a system
+    // with no log reaches its shutdown in a bounded time; a signal's retry is
+    // not counted.
+    #[test]
+    fn the_log_sink_wait_ends_at_its_limit_at_every_level()
+    {
+        for (level, timer) in [
+            (None, TIMER_UNREAD),
+            (Some(PRESSURE_CRITICAL), TIMER_AT_CRITICAL),
+            (Some(PRESSURE_NORMAL), TIMER),
+        ]
+        {
+            let waits = at(level);
+            let mut wait = log_sink_waiting();
+            wait = waits
+                .on_refusal(
+                    Refused::Retried {
+                        wait,
+                        retry: SIGNAL,
+                    },
+                    OutOfMemory,
+                    LogSink,
+                )
+                .expect("a signal's retry is not counted");
+            assert_eq!(wait.timed_retries, 0);
+            for count in 1..LOG_SINK_RETRY_LIMIT
+            {
+                wait = waits
+                    .on_refusal(Refused::Retried { wait, retry: timer }, Other, LogSink)
+                    .expect("below the limit");
+                assert_eq!(wait.timed_retries, count);
+            }
+            assert_eq!(
+                waits.on_refusal(Refused::Retried { wait, retry: timer }, Other, LogSink),
+                None
+            );
+        }
+    }
+
+    // The timer runs while the log sink waits, whatever the level reads, and
+    // its retry with the level unread reaches the log sink alone.
+    #[test]
+    fn the_timer_runs_while_the_log_sink_waits_at_any_level()
+    {
+        let full = Timer::Wait {
+            ms: MEMORY_RETRY_MS,
+        };
+        for level in LEVELS
+        {
+            assert_eq!(at(level).poll_timer(Waiters::LogSink, 0), full);
+        }
+        let mut unregistered = MemoryWaits::new(false);
+        assert_eq!(unregistered.poll_timer(Waiters::LogSink, 0), full);
     }
 
     // Waiting: the entry is inactive with no instance, so a late death post

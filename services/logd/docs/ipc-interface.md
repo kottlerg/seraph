@@ -998,13 +998,14 @@ dropped during a walk are covered by the next one.
 Neither the owner nor the main thread calls procmgr after startup.
 `seraph::log!` is a synchronous `ipc_call` on the master log endpoint, so while
 procmgr logs it is blocked until the owner receives; an owner's call to procmgr
-at the same moment would leave each blocked on the other, and the main thread,
-which runs the resync, calls no service but the owner, which waits on no thread
-of logd's and calls only memmgr, and devmgr, whose log calls the owner serves
-meanwhile. The
-walk therefore runs on the helper thread, and the owner keeps receiving
-procmgr's log calls throughout; procmgr answers the walk whether or not it logs
-meanwhile. The one call the main thread makes, `REGISTER_DEATH_EQ`, and the
+at the same moment would leave each blocked on the other. The main thread, which
+runs the resync, calls only the owner and devmgr, whose log calls the owner
+serves meanwhile. The owner calls no thread of logd's and no service but memmgr,
+and waits on another thread of logd's only for the runtime heap's lock, whose
+holder calls only memmgr (§ Owner thread, No call out). The walk therefore runs
+on the helper thread, and the owner keeps receiving procmgr's log calls throughout;
+procmgr answers the walk whether or not it logs meanwhile. The one call the main
+thread makes, `REGISTER_DEATH_EQ`, and the
 thread registrations of the owner and the writers precede the handover pull,
 before procmgr has a reason to log to real-logd (see
 [handover-protocol.md](handover-protocol.md) § Startup ordering); the kernel log

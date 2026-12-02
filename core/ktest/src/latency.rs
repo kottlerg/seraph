@@ -939,8 +939,10 @@ pub fn attempt_until_acked(
 /// [`attempt_until_acked`] over a fixture whose size the case chooses: `once`
 /// makes one call on a fresh fixture of the size it is given, `first` for the
 /// first call. A call inside which no probe was acknowledged gives the next
-/// call a fixture sized to last [`GROWTH_DELAYS`] of its probe's delay, at
-/// least twice its own and at most `most` ([`grown_size`]), so that a host
+/// call a fixture sized to last [`GROWTH_DELAYS`] of the longest probe delay
+/// seen in the calls so far, at least twice its own and at most `most`
+/// ([`grown_size`]): the delay of a contended host varies from call to call,
+/// and a fixture sized from a short one stays too short. So a host
 /// whose probe delay outlasts the first call, which leaves every call of that
 /// size inconclusive, still yields conclusive calls. Growth passes no call:
 /// only an acknowledgement inside one does, so a kernel that masks interrupts
@@ -952,29 +954,36 @@ pub fn attempt_growing(
 ) -> Result<Measured, &'static str>
 {
     let mut size = first.min(most);
+    let mut delay_us = 0u64;
     attempt_until_acked(|| {
         crate::log_u64("ktest: latency attempt size=", size);
         let m = once(size)?;
+        delay_us = delay_us.max(probe_delay_us(&m));
         if !m.acked_inside
         {
-            size = grown_size(size, most, &m);
+            size = grown_size(size, most, delay_us, m.span_us);
         }
         Ok(m)
     })
 }
 
-/// The fixture size after a call of `size` with measure `m`, inside which no
-/// probe was acknowledged: the size whose call, at `m`'s rate, lasts
-/// [`GROWTH_DELAYS`] of the probe's delay, at least twice `size` and at most
-/// `most`. The delay is the longer of the call's longest probe wait and the
-/// return of the probe it was judged by, counted from the call's start; a call
-/// with no span grows by twice.
-fn grown_size(size: u64, most: u64, m: &Measured) -> u64
+/// The probe delay a call with measure `m` showed: the longer of its longest
+/// probe wait and the return of the probe it was judged by, counted from the
+/// call's start.
+fn probe_delay_us(m: &Measured) -> u64
 {
-    let delay = m.max_wait_us.max(m.judged_return_us.unwrap_or(0));
+    m.max_wait_us.max(m.judged_return_us.unwrap_or(0))
+}
+
+/// The fixture size after a call of `size` that lasted `span_us`, inside
+/// which no probe was acknowledged: the size whose call, at that rate, lasts
+/// [`GROWTH_DELAYS`] of `delay_us`, at least twice `size` and at most
+/// `most`. A call with no span grows by twice.
+fn grown_size(size: u64, most: u64, delay_us: u64, span_us: u64) -> u64
+{
     let fitted = size
-        .saturating_mul(delay.saturating_mul(GROWTH_DELAYS))
-        .checked_div(m.span_us)
+        .saturating_mul(delay_us.saturating_mul(GROWTH_DELAYS))
+        .checked_div(span_us)
         .unwrap_or(0)
         .saturating_add(1);
     fitted.max(size.saturating_mul(2)).min(most)

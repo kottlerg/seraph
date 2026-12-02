@@ -83,6 +83,78 @@ pub const MEMORY_RETRY_LIMIT: u32 = 60;
 /// A tuning value.
 pub const LOG_SINK_RETRY_LIMIT: u32 = 10;
 
+/// svcmgr's line, among the log sink's held lines, for a restart the log
+/// sink's wait made: `restart of <service> waited <n> timed retries`, `<n>`
+/// the wait's timed retries (`services/svcmgr/docs/restart-protocol.md`
+/// § Decision tree). svcmgr writes the line through this type and svctest's
+/// `logd_reserve` phase reads it back with [`waited_retries`], so a reworded
+/// line cannot leave that phase matching nothing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct WaitedLine<'a>
+{
+    /// The service's name.
+    pub service: &'a str,
+    /// The wait's timed retries.
+    pub timed_retries: u32,
+}
+
+/// The text of a [`WaitedLine`] before the service's name.
+const WAITED_START: &str = "restart of ";
+/// The text of a [`WaitedLine`] between the service's name and the count.
+const WAITED_MID: &str = " waited ";
+/// The text of a [`WaitedLine`] after the count.
+const WAITED_END: &str = " timed retries";
+
+impl core::fmt::Display for WaitedLine<'_>
+{
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+    {
+        write!(
+            f,
+            "{WAITED_START}{}{WAITED_MID}{}{WAITED_END}",
+            self.service, self.timed_retries
+        )
+    }
+}
+
+/// The timed retries named by the first [`WaitedLine`] for `service` that
+/// `text` holds, wherever in `text` it starts; `None` when it holds none.
+#[must_use]
+pub fn waited_retries(text: &[u8], service: &[u8]) -> Option<u32>
+{
+    let start = WAITED_START.as_bytes();
+    let mut rest = text;
+    while let Some(at) = rest.windows(start.len()).position(|w| w == start)
+    {
+        rest = rest
+            .get(at.saturating_add(start.len())..)
+            .unwrap_or_default();
+        let count = rest
+            .strip_prefix(service)
+            .and_then(|tail| tail.strip_prefix(WAITED_MID.as_bytes()));
+        if let Some(retries) = count.and_then(count_then_end)
+        {
+            return Some(retries);
+        }
+    }
+    None
+}
+
+/// The decimal count at the start of `text` when [`WAITED_END`] follows it.
+fn count_then_end(text: &[u8]) -> Option<u32>
+{
+    let digits = text.iter().take_while(|b| b.is_ascii_digit()).count();
+    let (count, tail) = text.split_at_checked(digits)?;
+    if count.is_empty() || !tail.starts_with(WAITED_END.as_bytes())
+    {
+        return None;
+    }
+    count.iter().try_fold(0u32, |n, &d| {
+        n.checked_mul(10)?
+            .checked_add(u32::from(d.checked_sub(b'0')?))
+    })
+}
+
 /// Why a restart's create failed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CreateFailure
@@ -432,7 +504,7 @@ mod tests
     use super::WaitPath::{LogSink, Ordinary, Reserve};
     use super::{
         LOG_SINK_RETRY_LIMIT, MEMORY_RETRY_LIMIT, MEMORY_RETRY_MS, MemoryWait, MemoryWaits,
-        Refused, Retry, Timer, Waiters, Wake,
+        Refused, Retry, Timer, WaitedLine, Waiters, Wake, waited_retries,
     };
     use crate::DeathTag;
     use crate::death_tag::routes;
@@ -873,5 +945,54 @@ mod tests
         {
             assert!(!routes(DeathTag { slot: 3, instance }, false, instance));
         }
+    }
+    #[test]
+    fn a_waited_line_reads_back_its_count()
+    {
+        for retries in [0, 7, LOG_SINK_RETRY_LIMIT, u32::MAX]
+        {
+            let line = WaitedLine {
+                service: "logd",
+                timed_retries: retries,
+            }
+            .to_string();
+            assert_eq!(
+                line,
+                format!("restart of logd waited {retries} timed retries")
+            );
+            assert_eq!(waited_retries(line.as_bytes(), b"logd"), Some(retries));
+            let prefixed = format!("[svcmgr] warn: {line}\n");
+            assert_eq!(waited_retries(prefixed.as_bytes(), b"logd"), Some(retries));
+        }
+    }
+
+    #[test]
+    fn no_other_line_reads_as_a_waited_line()
+    {
+        let lines: [&[u8]; 7] = [
+            b"restart of logd given up: no memory after 10 timed retries",
+            b"restart of logd waits for memory",
+            b"restart of logdx waited 3 timed retries",
+            b"restart of memhog waited 3 timed retries",
+            b"restart of logd waited  timed retries",
+            b"restart of logd waited 3 retries",
+            b"restart of logd waited 4294967296 timed retries",
+        ];
+        for line in lines
+        {
+            assert_eq!(
+                waited_retries(line, b"logd"),
+                None,
+                "{}",
+                String::from_utf8_lossy(line)
+            );
+        }
+    }
+
+    #[test]
+    fn a_waited_line_after_a_near_miss_is_found()
+    {
+        let text = b"restart of logd waits; restart of logd waited 2 timed retries";
+        assert_eq!(waited_retries(text, b"logd"), Some(2));
     }
 }

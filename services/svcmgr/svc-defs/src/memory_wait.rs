@@ -235,6 +235,13 @@ pub struct MemoryWait
     pub timed_retries: u32,
     /// Whether it is the log sink's wait ([`WaitPath::LogSink`]).
     pub log_sink: bool,
+    /// The instances that died during their bootstrap since the death, which
+    /// the log sink's held lines count once a next instance runs (svcmgr's
+    /// `restart.rs`); `0` for any other service's wait.
+    pub bootstrap_deaths: u32,
+    /// The exit reason of the last of those instances, or `exit_reason` when
+    /// none died.
+    pub last_exit_reason: u64,
 }
 
 /// svcmgr's side of the memory wait: whether it has the pressure
@@ -275,7 +282,8 @@ const RETRY_NS: u64 = MEMORY_RETRY_MS * NS_PER_MS;
 impl MemoryWaits
 {
     /// `registered` is whether svcmgr waits on the pressure Notification;
-    /// without it no service waits. The level starts unread.
+    /// without it no service waits but the log sink ([`WaitPath::LogSink`]).
+    /// The level starts unread.
     #[must_use]
     #[expect(
         clippy::fn_params_excessive_bools,
@@ -394,6 +402,8 @@ impl MemoryWaits
                 exit_reason,
                 timed_retries: 0,
                 log_sink,
+                bootstrap_deaths: 0,
+                last_exit_reason: exit_reason,
             }),
             Refused::Retried { mut wait, retry } =>
             {
@@ -468,6 +478,8 @@ mod tests
             exit_reason: KILLED,
             timed_retries: 0,
             log_sink: false,
+            bootstrap_deaths: 0,
+            last_exit_reason: KILLED,
         }
     }
 

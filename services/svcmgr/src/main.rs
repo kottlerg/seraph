@@ -848,7 +848,8 @@ fn event_loop(
 /// Add the Notification memmgr signals on a change of its pressure level
 /// (`std::os::seraph::memory_pressure_notification`) to the main wait set
 /// under [`WS_BADGE_PRESSURE`], and return it; `0`, logged, when svcmgr has no
-/// registration or the add fails. Without it no restart waits for memory
+/// registration or the add fails. Without it no restart waits for memory but
+/// the log sink's, which waits on any failure of its create
 /// (`svcmgr_defs::memory_wait`).
 fn pressure_member(deaths: &death_set::DeathSet) -> u64
 {
@@ -1249,6 +1250,7 @@ pub(crate) fn route_death(
         tag,
         table.recipes.get(idx).and_then(Option::as_ref),
         registry,
+        None,
     );
     if matches!(outcome, restart::DeathOutcome::Unrecoverable)
     {

@@ -542,7 +542,8 @@ pub struct RestartCtx
     /// (`std::os::seraph::memory_pressure_notification`), in svcmgr's main
     /// wait set, which wakes a restart that waits for memory
     /// ([`retry_memory_wait`]). `0` when svcmgr has none, or could not add it
-    /// to the wait set; no restart then waits for memory.
+    /// to the wait set; no restart then waits for memory but the log sink's,
+    /// which waits on any failure of its create (`WaitPath::LogSink`).
     pub pressure_notification: u64,
     /// svcmgr's side of the memory wait (`svcmgr_defs::memory_wait`): whether
     /// it has the Notification, and memmgr's level as it last read it, which
@@ -575,7 +576,13 @@ pub struct RestartCtx
 /// A create procmgr refuses for want of memory moves the restart into the
 /// memory wait (`svcmgr_defs::memory_wait`), which [`retry_memory_wait`]
 /// retries, unless the service may not wait; every other failure ends the
-/// service down.
+/// service down. The log sink's restart enters the wait on any failure of its
+/// create. `waited` is the log sink's wait when a retry of it made an instance
+/// that died during its bootstrap ([`retry_memory_wait`]): its death's held
+/// lines then name the death the wait restarted, count the instances that
+/// died since, and report the wait, and a further wait carries its count of
+/// timed retries on, so the log sink's whole wait stays within
+/// `LOG_SINK_RETRY_LIMIT`. `None` for a routed death.
 ///
 /// Returns a [`DeathOutcome`] the caller routes:
 ///
@@ -594,6 +601,7 @@ pub fn handle_death(
     tag: DeathTag,
     recipe: Option<&RestartRecipe>,
     registry: &mut registry::Registry,
+    waited: Option<MemoryWait>,
 ) -> DeathOutcome
 {
     // The log sink's death leaves the master log endpoint with no receiver
@@ -619,11 +627,13 @@ pub fn handle_death(
     {
         DeathLines::Written
     };
-    // The routed death, and the deaths of the instances that died during
-    // their bootstrap since, with the reason of the last.
-    let routed_reason = exit_reason;
+    // The routed death (for a death after a wait, the one the wait
+    // restarted), and the deaths of the instances that died during their
+    // bootstrap since, with the reason of the last.
+    let routed_reason = waited.map_or(exit_reason, |w| w.exit_reason);
     let mut exit_reason = exit_reason;
-    let mut bootstrap_deaths: u32 = 0;
+    let mut bootstrap_deaths: u32 = waited.map_or(0, |w| w.bootstrap_deaths.saturating_add(1));
+    let waited_retries = waited.map(|w| w.timed_retries);
     loop
     {
         if lines == DeathLines::Written
@@ -657,7 +667,7 @@ pub fn handle_death(
         {
             svc.active = false;
             let refused = Refused::Decided { exit_reason };
-            let Some(wait) = refused_create(ctx, refused, failure, recipe)
+            let Some(mut wait) = refused_create(ctx, refused, failure, recipe)
             else
             {
                 if failure == CreateFailure::OutOfMemory
@@ -669,6 +679,13 @@ pub fn handle_death(
                 }
                 return permanent_death_outcome(svc, lines, Down::Lost);
             };
+            if lines == DeathLines::Held
+            {
+                wait.exit_reason = routed_reason;
+                wait.bootstrap_deaths = bootstrap_deaths;
+                wait.last_exit_reason = exit_reason;
+                wait.timed_retries = waited_retries.unwrap_or(0);
+            }
             svc.memory_wait = Some(wait);
             // The log sink's wait writes its line with the held ones, once a
             // next instance runs (`retry_memory_wait`).
@@ -700,18 +717,13 @@ pub fn handle_death(
 
     if lines == DeathLines::Held
     {
-        std::os::seraph::log::receiver_restarted();
-        log_death(svc, routed_reason);
-        if bootstrap_deaths != 0
-        {
-            std::os::seraph::log!(
-                warn: "{} died during its bootstrap {bootstrap_deaths} time(s), last \
-                 exit_reason={exit_reason:#018x}",
-                svc.name_str()
-            );
-        }
-        let attempt = svc.restart_count;
-        std::os::seraph::log!(debug: "restarting {}, attempt {attempt}", svc.name_str());
+        write_held_lines(
+            svc,
+            routed_reason,
+            bootstrap_deaths,
+            exit_reason,
+            waited_retries,
+        );
     }
     std::os::seraph::log!("service restarted: {}", svc.name_str());
     DeathOutcome::Restarted
@@ -781,18 +793,13 @@ pub fn retry_memory_wait(
             svc.restart_count = svc.restart_count.saturating_add(1);
             if lines == DeathLines::Held
             {
-                // As `handle_death`'s held lines: the client last timed out
-                // on the dead instance, so it waits for this one as for a
-                // first line.
-                std::os::seraph::log::receiver_restarted();
-                log_death(svc, wait.exit_reason);
-                std::os::seraph::log!(
-                    warn: "restart of {} waited {} timed retries",
-                    svc.name_str(),
-                    wait.timed_retries
+                write_held_lines(
+                    svc,
+                    wait.exit_reason,
+                    wait.bootstrap_deaths,
+                    wait.last_exit_reason,
+                    Some(wait.timed_retries),
                 );
-                let attempt = svc.restart_count;
-                std::os::seraph::log!(debug: "restarting {}, attempt {attempt}", svc.name_str());
             }
             std::os::seraph::log!("service restarted: {}", svc.name_str());
             Some(DeathOutcome::Restarted)
@@ -809,7 +816,10 @@ pub fn retry_memory_wait(
                 slot,
                 instance: svc.instance,
             };
-            Some(handle_death(svc, reason, ctx, tag, recipe, registry))
+            let waited = (lines == DeathLines::Held).then_some(wait);
+            Some(handle_death(
+                svc, reason, ctx, tag, recipe, registry, waited,
+            ))
         }
     }
 }
@@ -866,6 +876,42 @@ enum DeathLines
     Written,
     /// Held until the next instance runs; dropped when none follows.
     Held,
+}
+
+/// Write the log sink's held lines once its next instance runs
+/// ([`DeathLines::Held`]): tell the log client that the receiver restarted,
+/// since it last timed out on the dead instance and must wait for this one as
+/// for a first line, then the death of `routed_reason`, the
+/// `bootstrap_deaths` instances that died during their bootstrap since, the
+/// last with `last_reason`, the timed retries of the memory wait it took
+/// (`waited`), and the restart's attempt.
+fn write_held_lines(
+    svc: &ServiceEntry,
+    routed_reason: u64,
+    bootstrap_deaths: u32,
+    last_reason: u64,
+    waited: Option<u32>,
+)
+{
+    std::os::seraph::log::receiver_restarted();
+    log_death(svc, routed_reason);
+    if bootstrap_deaths != 0
+    {
+        std::os::seraph::log!(
+            warn: "{} died during its bootstrap {bootstrap_deaths} time(s), last \
+             exit_reason={last_reason:#018x}",
+            svc.name_str()
+        );
+    }
+    if let Some(retries) = waited
+    {
+        std::os::seraph::log!(
+            warn: "restart of {} waited {retries} timed retries",
+            svc.name_str()
+        );
+    }
+    let attempt = svc.restart_count;
+    std::os::seraph::log!(debug: "restarting {}, attempt {attempt}", svc.name_str());
 }
 
 /// Log the death of `svc` and its exit reason.

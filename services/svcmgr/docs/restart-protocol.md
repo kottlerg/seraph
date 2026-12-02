@@ -311,7 +311,10 @@ wait is one state machine, `svcmgr_defs::memory_wait` (host-tested over every tr
   with no end, and it goes down once they reach `LOG_SINK_RETRY_LIMIT`, about 10 s. Its wait writes
   no line while no receiver exists: once a next instance runs, svcmgr writes the death's held lines
   (§ Supervision hierarchy), then `restart of logd waited <n> timed retries` and
-  `service restarted`; when the wait ends down, none.
+  `service restarted`; when the wait ends down, none. An instance a retry makes that dies during
+  its bootstrap is a new death, charged to the budget; a wait it enters carries the timed retries on,
+  so the log sink's whole wait stays within the limit, and its held lines name the death the wait
+  restarted and count the instances that died since.
 - **Down.** `permanent_death_outcome`: `critical` decides the rest, an `Unrecoverable` outcome
   starting the graceful shutdown.
 

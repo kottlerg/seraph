@@ -203,7 +203,7 @@ pub fn check_guards(cpu_count: usize)
             .wrapping_sub(crate::mm::PAGE_SIZE as u64);
         if crate::mm::stack_guard::is_mapped(guard)
         {
-            crate::fatal("Phase 8: an SSE stack's guard page is mapped");
+            crate::fatal("an SSE stack's guard page is mapped");
         }
     }
 }

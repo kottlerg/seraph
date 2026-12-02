@@ -609,7 +609,7 @@ pub unsafe fn start_ap(
     let Ok(root_pa) = u32::try_from(crate::mm::paging::kernel_root_table_pa())
     else
     {
-        crate::fatal("smp: kernel root page table above 4 GiB; the AP CR3 load is 32-bit");
+        crate::fatal("smp: kernel root page table above 4 GiB");
     };
 
     // SAFETY: setup_trampoline called; direct map active.

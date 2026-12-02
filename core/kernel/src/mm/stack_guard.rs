@@ -187,9 +187,9 @@ mod live
     {
         for _ in 0..frames
         {
-            let frame = allocator.alloc(0).unwrap_or_else(|| {
-                crate::fatal("Phase 4: out of memory for the guard-table reserve")
-            });
+            let frame = allocator
+                .alloc(0)
+                .unwrap_or_else(|| crate::fatal("out of memory for the guard-table reserve"));
             // Each frame is pushed under its own hold, so the lock's hold is
             // the push alone, never a buddy allocation.
             RESERVE.with(|list| {

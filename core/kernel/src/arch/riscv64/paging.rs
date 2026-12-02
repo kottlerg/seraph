@@ -689,7 +689,7 @@ pub unsafe fn enable_tagged_tlb() -> usize
     let bits = unsafe { super::cpu::probe_asid_bits() };
     if bits == 0
     {
-        crate::fatal("RISC-V ASID-tagged TLB unsupported — required by the platform baseline");
+        crate::fatal("RISC-V ASID-tagged TLB unsupported");
     }
     1usize << bits
 }
@@ -732,12 +732,7 @@ pub unsafe fn verify_paging_extensions()
         if km.hart_caps & bit == 0
         {
             crate::kprintln!("paging: {name} not advertised for every hart");
-            crate::fatal(
-                "RVA23 supervisor paging extensions (Svpbmt, Svinval, Svnapot) \
-                 not advertised for every hart — required; there is no fallback \
-                 path. Check firmware tables (ACPI RHCT / DTB) or the QEMU -cpu \
-                 selection (svpbmt=on,svinval=on,svnapot=on).",
-            );
+            crate::fatal("RVA23 supervisor paging extensions not advertised for every hart");
         }
     }
 }

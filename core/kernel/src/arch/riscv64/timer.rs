@@ -109,18 +109,12 @@ pub unsafe fn init(period_us: u64)
 
     if km.hart_caps & boot_protocol::HART_CAP_SSTC == 0
     {
-        crate::fatal(
-            "Sstc (stimecmp) not advertised for every hart — required (RVA23); \
-             the SBI-timer path was removed. Check firmware tables (ACPI RHCT / \
-             DTB) or the QEMU -cpu selection.",
-        );
+        // log-lint: allow(capitalised) Sstc is the extension's name
+        crate::fatal("Sstc not advertised for every hart, required by RVA23");
     }
     if km.timebase_freq == 0 || km.timebase_freq > u64::from(u32::MAX)
     {
-        crate::fatal(
-            "timebase-frequency undiscovered or out of range — the bootloader \
-             must provide it (ACPI RHCT / DTB); there is no compiled-in default.",
-        );
+        crate::fatal("timebase-frequency undiscovered or out of range");
     }
 
     let freq = km.timebase_freq;

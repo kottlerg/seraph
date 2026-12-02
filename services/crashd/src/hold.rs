@@ -50,7 +50,7 @@ use syscall_abi::{
 
 use crate::{
     Dump, Slot, WAIT_RETRY_MS, WAKE_FAULT, WAKE_LIVE, bounded, delete_caps, guarded, handle_fault,
-    now_ms, recv_diag,
+    now_ms,
 };
 
 /// The wait-set badge of the memory-pressure Notification.
@@ -182,7 +182,7 @@ impl Hold
         let Some(pressure) = std::os::seraph::memory_pressure_notification()
         else
         {
-            std::os::seraph::log!(warn: "no memory-pressure registration; no fault held");
+            std::os::seraph::log!(warn: "fault hold off: no memory-pressure registration");
             return None;
         };
         let mut endpoints = [0u64; SLOTS];
@@ -192,7 +192,7 @@ impl Hold
             else
             {
                 delete_caps(&endpoints);
-                std::os::seraph::log!(warn: "hold endpoints not made; no fault held");
+                std::os::seraph::log!(warn: "fault hold off: hold endpoints not made");
                 return None;
             };
             *slot = cap;
@@ -212,7 +212,7 @@ impl Hold
             // Deleting the set removes the members it took.
             delete_caps(&[wait_set]);
             delete_caps(&endpoints);
-            std::os::seraph::log!(warn: "hold wait set not made; no fault held");
+            std::os::seraph::log!(warn: "fault hold off: hold wait set not made");
             return None;
         }
         // A change signalled before now is in the read made here.
@@ -224,7 +224,7 @@ impl Hold
             wait_set,
             pressure,
             rooms: read_rooms(),
-            guard: RecvGuard::new(recv_diag),
+            guard: RecvGuard::new(recv_pool::log_recv_failure),
         })
     }
 
@@ -305,7 +305,7 @@ impl Hold
                 {}
                 Err(e) =>
                 {
-                    bounded(|| std::os::seraph::log!(warn: "hold wait failed (err={e})"));
+                    bounded(|| std::os::seraph::log!(warn: "hold wait failed, err={e}"));
                     std::thread::sleep(std::time::Duration::from_millis(WAIT_RETRY_MS));
                 }
             }
@@ -469,7 +469,7 @@ impl Hold
         if let Err(e) = syscall::wait_set_add(self.wait_set, target, badge)
         {
             bounded(|| {
-                std::os::seraph::log!(warn: "hold slot {slot} not watched (err={e})");
+                std::os::seraph::log!(warn: "hold slot {slot} not watched, err={e}");
             });
         }
         // The repeat of a re-asked fault is held again, wherever a slot is
@@ -640,8 +640,7 @@ impl Hold
             {
                 bounded(|| {
                     std::os::seraph::log!(
-                        warn: "fault badge={} addr={:#x} not delivered to its hold in {} ms; \
-                               slot {slot} endpoint replaced",
+                        warn: "fault badge={} addr={:#x} not delivered to its hold in {} ms, slot={slot}",
                         fault.badge,
                         fault.addr(),
                         held_ms(&held)

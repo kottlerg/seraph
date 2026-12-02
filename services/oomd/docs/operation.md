@@ -22,10 +22,10 @@ clock's state is made, touches 32 KiB of its stack (`STACK_TOUCH_BYTES`) and 16 
 logs one line:
 
 ```
-[oomd] watching memory: stopping after 2000 ms critical, one per 5000 ms
+[oomd] watching memory: mode=stop grace=2000 ms cooldown=5000 ms
 ```
 
-`stopping` reads `advising only (OOMD_STOP=no)` in advice mode. After this oomd allocates nothing:
+`mode=stop` reads `mode=advise` in advice mode. After this oomd allocates nothing:
 its walk of the stop sources, its stop and its log lines use the stack and the IPC buffer, and
 the caps a walk receives take CSpace slots, which come from the CSpace's own donated pool and never
 from memmgr at the call: `fund_cspace_slot_budget` is the only call that asks memmgr for them, and
@@ -95,15 +95,15 @@ stopped service's death, svcmgr's teardown and memmgr's reclaim of its pages the
 the level before oomd stops another. An act:
 
 1. walks the stop sources ([Stop Sources](#stop-sources)) and keeps the candidate stopped first.
-   With none, it logs `memory critical for <ms> ms: nothing to stop`, once per rise to
+   With none, it logs `memory critical for <ms> ms: nothing to stop` as an alert, once per rise to
    `CRITICAL`, and ends;
 2. reads the level again, and ends when it no longer reads `CRITICAL`, since the walk took calls
    to each source;
-3. with `OOMD_STOP=no`, logs `would stop <name>: <pages> pages, memory critical for <ms> ms
-   (OOMD_STOP=no)` and ends;
+3. with `OOMD_STOP=no`, logs `would stop <name>: <pages> pages, memory critical for <ms> ms` at
+   notice and ends;
 4. stops the candidate through its source, then logs `stopped <name>: <pages> pages, memory
-   critical for <ms> ms`, or `stop of <name> failed: <why>` as a warning. The stop is made before
-   its line, so a log write that waits does not delay it.
+   critical for <ms> ms` at notice, or `stop of <name> failed: <why>` as a warning. The stop is
+   made before its line, so a log write that waits does not delay it.
 
 oomd stops at most one candidate per cooldown and never one no source lists. It holds no fault:
 crashd holds the faults memmgr declines, and resumes each when the memory it waits for is there: the

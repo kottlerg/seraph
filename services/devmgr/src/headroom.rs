@@ -81,6 +81,6 @@ pub fn hold_and_report()
     let _ = hold();
     if HEADROOM.failure_to_report()
     {
-        std::os::seraph::log!(warn: "CSpace headroom top-up failed; retrying before each operation");
+        std::os::seraph::log!(warn: "CSpace headroom top-up failed");
     }
 }

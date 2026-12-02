@@ -14,6 +14,9 @@
 
 use std::os::seraph::process::ChildExt;
 use std::os::seraph::startup_info;
+use std::time::Duration;
+
+use syscall_abi::SyscallError;
 
 use crate::bootstrap::Caps;
 use crate::runner::Phase;
@@ -114,14 +117,10 @@ fn logd_reclaim_child_main() -> !
 
     std::os::seraph::log::register_name(LOGD_RECLAIM_NAME);
     let cap = std::os::seraph::log::acquire();
-    let ipc_buf = std::os::seraph::current_ipc_buf();
     let send = |id: u64, bytes: &[u8]| {
         let label = id | ((bytes.len() as u64) << 16) | level_bits(LEVEL_INFO);
         let msg = ipc::IpcMessage::builder(label).bytes(0, bytes).build();
-        // SAFETY: `ipc_buf` is the kernel-registered IPC buffer page.
-        unsafe { ipc::ipc_call(cap, &msg, ipc_buf) }
-            .expect("logd_reclaim child: log send failed")
-            .label
+        logd_child_send(cap, &msg, "logd_reclaim child").label
     };
     send(STREAM_BYTES, LOGD_PARTIAL_TEXT);
     // A message length of 5 with no message bytes after it.
@@ -185,6 +184,12 @@ pub fn logd_death_forward_phase(caps: &Caps)
             .arg(LOGD_RECLAIM_ROLE)
             .status()
             .expect("logd_death_forward: spawn failed");
+        assert_ne!(
+            exited.code(),
+            Some(LOGD_UNANSWERED_EXIT_CODE),
+            "logd_death_forward: logd did not answer the child's send within {} ms",
+            logd_call_bound_ms()
+        );
         assert_eq!(
             exited.code(),
             Some(LOGD_RECLAIM_EXIT_CODE),
@@ -217,8 +222,8 @@ pub fn logd_death_forward_phase(caps: &Caps)
     );
     let status = status.expect("logd_death_forward: no child ran");
     std::os::seraph::log!(
-        "logd_death_forward: children's slots retired, numbered 1 to {LOGD_RECLAIM_CHILDREN}, \
-         with their history: {status}"
+        "logd_death_forward: children 1 to {LOGD_RECLAIM_CHILDREN} retired with their history, \
+         status={status}"
     );
 }
 
@@ -228,13 +233,64 @@ pub(crate) fn logd_query_call(cap: u64, msg: &ipc::IpcMessage) -> ipc::IpcMessag
     try_logd_query_call(cap, msg).unwrap_or_else(|e| panic!("{e}"))
 }
 
-/// One logd query call on `cap`, or the failure.
-fn try_logd_query_call(cap: u64, msg: &ipc::IpcMessage) -> Result<ipc::IpcMessage, String>
+/// How long svctest waits for logd to answer one call: a query of
+/// [`try_logd_query_call`], or a stream send of a child of svctest's
+/// ([`logd_child_send`]). A served logd answers in milliseconds; one with no
+/// receiver on the master endpoint, as while svcmgr restarts it, answers
+/// none, and an unbounded call would hold svctest from its failure line and
+/// its shutdown request. The bound svctest's log client gives a line
+/// (`log::LOG_CALL_TIMEOUT_MS`). A test wait bound.
+pub(crate) const LOGD_CALL_BOUND: Duration = Duration::from_millis(5000);
+
+/// [`LOGD_CALL_BOUND`] in milliseconds, as `ipc::ipc_call_timeout` takes it.
+pub(crate) fn logd_call_bound_ms() -> u32
+{
+    u32::try_from(LOGD_CALL_BOUND.as_millis()).unwrap_or(u32::MAX)
+}
+
+/// The code a child of svctest exits with when logd does not answer one of
+/// its stream sends within [`LOGD_CALL_BOUND`] ([`logd_child_send`]).
+pub(crate) const LOGD_UNANSWERED_EXIT_CODE: i32 = 0x3d;
+
+/// One stream send of a child of svctest's to logd on `cap`, bounded by
+/// [`LOGD_CALL_BOUND`]: the reply, or, unanswered, an exit with
+/// [`LOGD_UNANSWERED_EXIT_CODE`], which the parent names. Any other failure
+/// panics. `what` names the child in a failure.
+pub(crate) fn logd_child_send(cap: u64, msg: &ipc::IpcMessage, what: &str) -> ipc::IpcMessage
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
     // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
-    unsafe { ipc::ipc_call(cap, msg, ipc_buf) }
-        .map_err(|e| format!("logd_death_forward: query ipc_call failed ({e})"))
+    match unsafe { ipc::ipc_call_timeout(cap, msg, ipc_buf, logd_call_bound_ms()) }
+    {
+        Ok(reply) => reply,
+        Err(e) if e == SyscallError::WouldBlock as i64 =>
+        {
+            std::process::exit(LOGD_UNANSWERED_EXIT_CODE)
+        }
+        Err(e) => panic!("{what}: log send failed ({e})"),
+    }
+}
+
+/// One logd query call on `cap`, bounded by [`LOGD_CALL_BOUND`], or the
+/// failure.
+pub(crate) fn try_logd_query_call(
+    cap: u64,
+    msg: &ipc::IpcMessage,
+) -> Result<ipc::IpcMessage, String>
+{
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let bound = logd_call_bound_ms();
+    // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
+    unsafe { ipc::ipc_call_timeout(cap, msg, ipc_buf, bound) }.map_err(|e| {
+        if e == SyscallError::WouldBlock as i64
+        {
+            format!("logd query {:#x} not answered within {bound} ms", msg.label)
+        }
+        else
+        {
+            format!("logd query {:#x} failed, err={e}", msg.label)
+        }
+    })
 }
 
 /// Every slot named [`LOGD_RECLAIM_NAME`], live or retired, as (badge, state,
@@ -303,8 +359,8 @@ fn logd_slot_entries(query: u64) -> Vec<ipc::log_query::SlotEntry>
 
 /// The slot serials of `badge`'s live slot and its retired slot, either
 /// `None` when it has none, read across the `QUERY_SLOTS` pages without
-/// allocating.
-fn logd_serials_of(query: u64, badge: u64) -> [Option<u64>; 2]
+/// allocating, or a failed or refused read.
+fn try_logd_serials_of(query: u64, badge: u64) -> Result<[Option<u64>; 2], String>
 {
     use ipc::log_query::{
         QUERY_OK, SLOT_LIVE, reply_more, reply_status, slot_entry, slots_request,
@@ -314,13 +370,14 @@ fn logd_serials_of(query: u64, badge: u64) -> [Option<u64>; 2]
     let mut after = None;
     loop
     {
-        let reply = logd_query_call(query, &slots_request(after));
-        assert_eq!(
-            reply_status(reply.label),
-            QUERY_OK,
-            "logd_death_forward: QUERY_SLOTS refused ({:#x})",
-            reply.label
-        );
+        let reply = try_logd_query_call(query, &slots_request(after))?;
+        if reply_status(reply.label) != QUERY_OK
+        {
+            return Err(format!(
+                "logd_death_forward: QUERY_SLOTS refused ({:#x})",
+                reply.label
+            ));
+        }
         let mut index = 0usize;
         while let Some(entry) = slot_entry(&reply, index)
         {
@@ -336,7 +393,7 @@ fn logd_serials_of(query: u64, badge: u64) -> [Option<u64>; 2]
         }
         if !reply_more(reply.label) || index == 0
         {
-            return serials;
+            return Ok(serials);
         }
     }
 }
@@ -433,10 +490,26 @@ pub(crate) fn logd_history_each(
     each: impl FnMut(&ipc::log_query::HistoryEntryView<'_>) -> bool,
 )
 {
+    try_logd_history_of(query, badge, each).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// [`logd_history_each`], but return a failed or refused read, an
+/// unanswered one included ([`LOGD_CALL_BOUND`]), instead of panicking, so
+/// a phase that polls a restarting logd can read it again.
+pub(crate) fn try_logd_history_of(
+    query: u64,
+    badge: Option<u64>,
+    each: impl FnMut(&ipc::log_query::HistoryEntryView<'_>) -> bool,
+) -> Result<(), String>
+{
     // An entry names its slot by serial: the badge's slots, live and retired,
     // are the ones a one-badge walk may return.
-    let serials = badge.map(|b| logd_serials_of(query, b));
-    walk_history(query, badge, serials, each).unwrap_or_else(|e| panic!("{e}"));
+    let serials = match badge
+    {
+        Some(b) => Some(try_logd_serials_of(query, b)?),
+        None => None,
+    };
+    walk_history(query, badge, serials, each)
 }
 
 /// Give each entry of the whole history, newest first, to `each`, as
@@ -597,7 +670,6 @@ pub fn init_cspace_released_phase(_: &Caps)
                 "init's CSpace was not released at its reap (probe outcome {})",
                 reply.word(1)
             );
-            std::os::seraph::log!("init_cspace_released passed");
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(POLL_INTERVAL_MS));
@@ -835,7 +907,7 @@ pub fn spawn_phase(_: &Caps)
         .expect("spawn /tests/fixtures/programs/spawn-target failed");
 
     let id = child.process_handle();
-    std::os::seraph::log!("spawned /tests/fixtures/programs/spawn-target handle={id:#x}");
+    std::os::seraph::log!("spawned /tests/fixtures/programs/spawn-target handle={id}");
 
     {
         let ipc_buf = std::os::seraph::current_ipc_buf();
@@ -866,11 +938,11 @@ pub fn spawn_phase(_: &Caps)
             }
             other => panic!("expected ALIVE or EXITED, got {other}"),
         }
-        std::os::seraph::log!("query_process pre-wait passed (state={state})");
+        std::os::seraph::log!("spawn: query_process before the wait, state={state}");
     }
 
     let status = child.wait().expect("child wait failed");
-    std::os::seraph::log!("child exited: {status}");
+    std::os::seraph::log!("spawn: child exited: {status}");
     assert!(
         status.success(),
         "child /tests/fixtures/programs/spawn-target did not exit cleanly: {status}"
@@ -881,7 +953,7 @@ pub fn spawn_phase(_: &Caps)
         again.is_some(),
         "try_wait after wait must surface cached status"
     );
-    std::os::seraph::log!("try_wait phase passed");
+    std::os::seraph::log!("spawn: try_wait passed");
 
     {
         let ipc_buf = std::os::seraph::current_ipc_buf();
@@ -905,10 +977,8 @@ pub fn spawn_phase(_: &Caps)
             exit_reason, 0,
             "clean child must report exit_reason=0, got {exit_reason:#x}"
         );
-        std::os::seraph::log!("auto_reap (EXITED) passed");
+        std::os::seraph::log!("spawn: auto_reap passed");
     }
-
-    std::os::seraph::log!("spawn phase passed");
 }
 
 pub fn command_cwd_inherit_phase(_: &Caps)
@@ -927,7 +997,6 @@ pub fn command_cwd_inherit_phase(_: &Caps)
         "cwd-inherit child exit code {code}: \
          4=current_dir_cap zero, 5=relative open failed (see cwd_child_main)"
     );
-    std::os::seraph::log!("command_cwd_inherit phase passed");
 }
 
 pub fn command_cwd_missing_phase(_: &Caps)
@@ -944,7 +1013,6 @@ pub fn command_cwd_missing_phase(_: &Caps)
         std::io::ErrorKind::NotFound,
         "expected NotFound from cwd walk failure, got {err:?}",
     );
-    std::os::seraph::log!("command_cwd_missing phase passed");
 }
 
 pub fn command_invalid_elf_loop_phase(_: &Caps)
@@ -971,7 +1039,6 @@ pub fn command_invalid_elf_loop_phase(_: &Caps)
         0,
         "spawn-target after invalid-ELF loop exited non-zero",
     );
-    std::os::seraph::log!("command_invalid_elf_loop phase passed");
 }
 
 /// Fixture the blob cells spawn: svctest itself, re-entered through
@@ -1071,7 +1138,6 @@ pub fn command_blobs_large_phase(_: &Caps)
         "large-blob child exit {status}: {BLOBS_CHILD_BAD_ARGV}=argv mismatch, \
          {BLOBS_CHILD_BAD_ENV}=env mismatch (see blobs_large_child_main)"
     );
-    std::os::seraph::log!("command_blobs_large phase passed");
 }
 
 /// The process ABI defines argv and env as UTF-8 strings, so std refuses a
@@ -1104,7 +1170,6 @@ pub fn command_non_utf8_refused_phase(_: &Caps)
         std::io::ErrorKind::InvalidInput,
         "a non-UTF-8 env value must surface as InvalidInput, got {err:?}"
     );
-    std::os::seraph::log!("command_non_utf8_refused phase passed");
 }
 
 /// `Command::spawn`, `Child::kill`, and dropping an unwaited `Child` each
@@ -1176,7 +1241,6 @@ pub fn command_from_spawned_thread_phase(_: &Caps)
     spawner
         .join()
         .expect("command_from_spawned_thread child panicked");
-    std::os::seraph::log!("command_from_spawned_thread phase passed");
 }
 
 /// The `procmgr_process_state` value and exit reason procmgr reports for the
@@ -1216,7 +1280,6 @@ pub fn stdio_file_unsupported_phase(_: &Caps)
         ErrorKind::Unsupported,
         "Stdio::from(File) spawn error must be Unsupported, got {err:?}"
     );
-    std::os::seraph::log!("stdio_file_unsupported phase passed");
 }
 
 /// Rounds of each refused request in [`procmgr_refusals_phase`]: the phase
@@ -1906,7 +1969,6 @@ pub fn procmgr_refusals_phase(_: &Caps)
          {UNDELIVERABLE_CALL_FAILED}=the create call failed, \
          {UNDELIVERABLE_GRANT_FAILED}=a reserve-spending grant failed"
     );
-    std::os::seraph::log!("procmgr_refusals phase passed");
 }
 
 /// procmgr refuses, with `INVALID_ARGUMENT`, a `CREATE_FROM_FILE` whose argv
@@ -2270,7 +2332,6 @@ pub fn procmgr_dma_hold_phase(_: &Caps)
         "a held child's pages were not back in the pool after RELEASE_HOLD in any of \
          {DMA_HOLD_WINDOWS} windows"
     );
-    std::os::seraph::log!("procmgr_dma_hold phase passed");
 }
 
 /// `QUERY_PROCESS` polls for the verified module's child to exit. A test wait bound.
@@ -2463,7 +2524,7 @@ pub fn create_process_verifies_module_phase(_: &Caps)
     edit_grant(grant, pages, image.len(), &flip);
 
     super::memmgr::release_grant(grant, region_id);
-    std::os::seraph::log!("create_process_verifies_module phase passed ({pages} pages)");
+    std::os::seraph::log!("create_process_verifies_module: {pages} pages verified");
 }
 
 /// procmgr refuses a `CREATE_FROM_FILE` of `/tests/fixtures/programs/spawn-target` under another
@@ -2488,7 +2549,6 @@ pub fn create_from_file_refuses_wrong_name_phase(_: &Caps)
         procmgr_errors::SIGNATURE_REFUSED,
         "CREATE_FROM_FILE under a different name",
     );
-    std::os::seraph::log!("create_from_file_refuses_wrong_name phase passed");
 }
 
 /// `CONFIGURE_PIPE` cells on a child created (and never started) through raw

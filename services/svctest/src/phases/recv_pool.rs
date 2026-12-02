@@ -86,7 +86,7 @@ fn diag(stage: RecvFailureStage, err: i64)
         RecvFailureStage::First => "first failure",
         RecvFailureStage::Fatal => "fatal",
     };
-    std::os::seraph::log!("recv_pool: worker receive {stage}: error {err}");
+    std::os::seraph::log!("recv_pool: worker receive {stage} failed, err={err}");
 }
 
 fn fail_reply() -> IpcMessage
@@ -338,9 +338,6 @@ fn recv_pool_phase(_: &Caps)
         "recv_pool: {} failures: {failures:?}",
         failures.len()
     );
-    std::os::seraph::log!(
-        "recv_pool phase passed ({WORKERS} workers, {CLIENTS} clients, {ROUNDS} rounds each)"
-    );
 }
 
 /// The live slots named `svctest`, as badges, across every `QUERY_SLOTS`
@@ -406,7 +403,7 @@ fn logd_concurrent_phase(caps: &Caps)
     }
     let elapsed = start.elapsed();
     std::os::seraph::log!(
-        "logd_concurrent: {} records from {THREADS} threads in {}.{:03} ms",
+        "logd_concurrent: records={} threads={THREADS} took={}.{:03} ms",
         THREADS * LINES,
         elapsed.as_millis(),
         elapsed.as_micros() % 1000
@@ -463,7 +460,7 @@ fn logd_concurrent_phase(caps: &Caps)
         *prev = n;
     }
     std::os::seraph::log!(
-        "logd_concurrent phase passed ({} burst records retained whole and in order)",
+        "logd_concurrent: {} burst records retained in order",
         records.len()
     );
 }

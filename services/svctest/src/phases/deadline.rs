@@ -48,5 +48,4 @@ pub fn deadline_phase(_: &Caps)
         "deadline: exited non-clean: {:?}",
         status.code()
     );
-    std::os::seraph::log!("deadline phase passed");
 }

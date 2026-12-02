@@ -37,7 +37,7 @@ fn with_mapped<R>(
     let Ok(range) = reserve_pages(page_count)
     else
     {
-        std::os::seraph::log!(warn: "firmware table: no VA for {} pages; not read", page_count);
+        std::os::seraph::log!(warn: "firmware table not read: no VA for {} pages", page_count);
         return None;
     };
     let va = range.va_start();
@@ -56,7 +56,7 @@ fn with_mapped<R>(
     if mapped.is_err()
     {
         std::os::seraph::log!(
-            warn: "firmware table: mapping {} pages at page {} failed; not read",
+            warn: "firmware table not read: mapping {} pages at page {} failed",
             page_count,
             first_page
         );
@@ -152,7 +152,7 @@ fn read_xsdt_phys(firmware: &Firmware) -> Option<u64>
         .checked_add(firmware_tables::acpi::RSDP_LEN)
         .is_none_or(|end| end > page_bytes)
     {
-        std::os::seraph::log!(warn: "RSDP straddles its page; ACPI unavailable");
+        std::os::seraph::log!(warn: "ACPI unavailable: RSDP straddles its page");
         return None;
     }
     with_mapped(firmware, firmware.rsdp_memory_cap, 0, 1, |page| {
@@ -169,7 +169,7 @@ fn read_xsdt_entries(firmware: &Firmware, xsdt_phys: u64) -> Option<Vec<u64>>
         let mut entries = Vec::new();
         if entries.try_reserve(xsdt.len() / 8).is_err()
         {
-            std::os::seraph::log!(warn: "XSDT: no memory for its entry list; ACPI unavailable");
+            std::os::seraph::log!(warn: "ACPI unavailable: no memory for the XSDT entry list");
             return None;
         }
         entries.extend(firmware_tables::acpi::iter_xsdt_entries(xsdt));
@@ -365,7 +365,7 @@ fn discover_ecams_acpi(firmware: &Firmware) -> Vec<EcamLocation>
                 if found.try_reserve(1).is_err()
                 {
                     std::os::seraph::log!(
-                        warn: "MCFG: no memory to record segment {} ECAM; not scanned",
+                        warn: "ECAM segment {} not scanned, no memory to record it from the MCFG",
                         loc.segment
                     );
                     continue;
@@ -376,10 +376,7 @@ fn discover_ecams_acpi(firmware: &Firmware) -> Vec<EcamLocation>
         });
         if read.is_none()
         {
-            std::os::seraph::log!(
-                warn: "MCFG at {:#x} unreadable; its segments not scanned",
-                tbl_phys
-            );
+            std::os::seraph::log!(warn: "MCFG at {:#x} unreadable", tbl_phys);
         }
     }
     found
@@ -401,7 +398,7 @@ fn discover_ecams_dtb(firmware: &Firmware) -> Vec<EcamLocation>
         let found = fdt.find_pci_ecams().ok();
         if found.is_none()
         {
-            std::os::seraph::log!(warn: "DTB: no memory for the ECAM list; DTB ECAMs not scanned");
+            std::os::seraph::log!(warn: "DTB ECAM windows not scanned, no memory for their list");
         }
         found
     });

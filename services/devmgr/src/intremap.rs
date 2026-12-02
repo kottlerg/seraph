@@ -74,7 +74,7 @@ impl InterruptRemap
     fn write(&self, cap: u64, level: bool, source: u16) -> Result<(), NotRemapped>
     {
         let entry = syscall::cap_info(cap, CAP_INFO_IRQ_REMAP_ENTRY).map_err(|e| {
-            std::os::seraph::log!(warn: "interrupt remapping entry not read ({})", e);
+            std::os::seraph::log!(warn: "interrupt remapping entry not read, err={}", e);
             NotRemapped
         })?;
         let (handle, vector, apic_id) = remap_entry_unpack(entry);
@@ -82,7 +82,7 @@ impl InterruptRemap
             .remap_set(handle, apic_id, vector, level, source)
             .map_err(|code| {
                 std::os::seraph::log!(
-                    warn: "interrupt remapping entry {} not written ({})",
+                    warn: "interrupt remapping entry {} not written, err={}",
                     u64::from(handle),
                     code
                 );
@@ -142,7 +142,7 @@ impl InterruptRemap
         let (handle, _, _) = remap_entry_unpack(entry);
         self.client.remap_clear(handle).map_err(|code| {
             std::os::seraph::log!(
-                warn: "interrupt remapping entry {} not cleared ({})",
+                warn: "interrupt remapping entry {} not cleared, err={}",
                 u64::from(handle),
                 code
             );
@@ -163,7 +163,7 @@ pub fn enable(
 {
     let (flags, sources) = iommu.io_apic_sources()?;
     let off = |why: &str| {
-        std::os::seraph::log!(warn: "interrupt remapping off ({}): device messages unchecked", why);
+        std::os::seraph::log!(warn: "interrupt remapping off: {}", why);
     };
     if !flags.interrupt_remapping
     {
@@ -230,10 +230,7 @@ pub fn enable(
         Err(code) =>
         {
             let _ = syscall::cap_delete(table);
-            std::os::seraph::log!(
-                warn: "interrupt remapping off (table not set up: {}): device messages unchecked",
-                code
-            );
+            std::os::seraph::log!(warn: "interrupt remapping off: table not set up, err={}", code);
             return None;
         }
     };
@@ -249,7 +246,7 @@ pub fn enable(
     {
         client.remap_off();
         std::os::seraph::log!(
-            warn: "interrupt remapping off (kernel refused the switch: {}): device messages unchecked",
+            warn: "interrupt remapping off: kernel refused the switch, err={}",
             e
         );
         return None;

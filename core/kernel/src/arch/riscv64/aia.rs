@@ -171,8 +171,7 @@ pub fn init_eid_storage(cpu_count: usize, allocator: &mut crate::mm::BuddyAlloca
     {
         crate::fatal(
             "riscv64: no supervisor-level IMSIC reported, or its identity count is \
-             outside 63..=2047; AIA (APLIC and IMSIC) is required. Check the firmware \
-             tables (ACPI MADT / DTB) or the QEMU machine (aia=aplic-imsic).",
+             outside 63..=2047",
         );
     }
     let row_len = imsic.ids as usize + 1;
@@ -236,18 +235,12 @@ pub unsafe fn init_bsp()
     let km = crate::platform::kernel_mmio();
     if km.hart_caps & boot_protocol::HART_CAP_SSAIA == 0
     {
-        crate::fatal(
-            "riscv64: Ssaia not advertised for every hart; AIA is required. Check the \
-             firmware tables (ACPI RHCT / DTB) or the QEMU -cpu selection (ssaia=on).",
-        );
+        crate::fatal("riscv64: Ssaia not advertised for every hart");
     }
     let Some(sources) = aplic_sources_for(km.aplic.sources)
     else
     {
-        crate::fatal(
-            "riscv64: no supervisor-level APLIC domain reported; AIA is required. Check \
-             the firmware tables (ACPI MADT / DTB) or the QEMU machine (aia=aplic-imsic).",
-        );
+        crate::fatal("riscv64: no supervisor-level APLIC domain reported");
     };
     if km.aplic.base == 0 || km.aplic.size < APLIC_MIN_WINDOW
     {
@@ -303,10 +296,7 @@ pub unsafe fn init_hart(hart: u32)
     // installed.
     if !unsafe { super::cpu::imsic_csrs_reachable() }
     {
-        crate::fatal(
-            "AIA: siselect, sireg or stopei not accessible from S-mode (the firmware left \
-             mstateen0.CSRIND or mstateen0.IMSIC clear) — required",
-        );
+        crate::fatal("AIA: siselect, sireg or stopei not accessible from S-mode");
     }
     let words = imsic_reg_words(IMSIC_IDS.load(Ordering::Relaxed)) as usize;
     // The k-th 64-bit pending and enable registers, every second select on RV64.

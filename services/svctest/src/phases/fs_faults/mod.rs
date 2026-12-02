@@ -118,7 +118,6 @@ pub fn fs_block_faults_phase(_: &Caps)
     unmount_forced_releases_opens();
     revoked_service_ends_driver();
     region_limit_fails_mount();
-    std::os::seraph::log!("fs_block_faults phase passed");
 }
 
 /// A device that refuses fatfs's region registrations at its region bound

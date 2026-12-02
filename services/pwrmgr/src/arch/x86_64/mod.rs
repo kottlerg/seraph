@@ -69,7 +69,7 @@ pub fn resolve(bootstrap: &Bootstrap, _ipc_buf: *mut u64) -> Option<Actuator>
     {
         // Loud: a boot whose final shutdown cannot run still passes on its
         // harness marker, so this line is what shows the missing seed.
-        std::os::seraph::log!(error: "no acpid.power seed: SHUTDOWN and REBOOT cannot run");
+        std::os::seraph::log!(error: "no acpid.power seed");
         return None;
     }
     Some(Actuator {
@@ -143,14 +143,14 @@ pub fn resolve_power_off(actuator: Option<&Actuator>, ipc_buf: *mut u64) -> Opti
             Ok(reply) => reply,
             Err(e) =>
             {
-                std::os::seraph::log!(error: "QUERY_SLEEP failed (acpid call err={e})");
+                std::os::seraph::log!(error: "QUERY_SLEEP failed, err={e}");
                 return None;
             }
         };
     let cap = reply.caps().first().copied();
     if reply.label != acpid_errors::SUCCESS
     {
-        std::os::seraph::log!(error: "QUERY_SLEEP refused (acpid replied {:#x})", reply.label);
+        std::os::seraph::log!(error: "QUERY_SLEEP refused, label={:#x}", reply.label);
         return None;
     }
     let target = Target::from_answer(reply.word(2), reply.word(0), reply.word(1));
@@ -161,7 +161,7 @@ pub fn resolve_power_off(actuator: Option<&Actuator>, ipc_buf: *mut u64) -> Opti
         {
             let _ = syscall::cap_delete(cap);
         }
-        std::os::seraph::log!(error: "QUERY_SLEEP answer malformed");
+        std::os::seraph::log!(error: "QUERY_SLEEP reply malformed");
         return None;
     };
     let power_off = match target
@@ -186,7 +186,7 @@ pub fn resolve_power_off(actuator: Option<&Actuator>, ipc_buf: *mut u64) -> Opti
     };
     if power_off.is_none()
     {
-        std::os::seraph::log!(error: "sleep register {target:?} not usable");
+        std::os::seraph::log!(error: "sleep register not usable: {target}");
     }
     power_off
 }
@@ -357,7 +357,7 @@ pub fn watch_events(act: Actuator)
         .spawn(move || events(&act));
     if let Err(e) = spawned
     {
-        std::os::seraph::log!(error: "power-button thread not spawned: {e}");
+        std::os::seraph::log!(warn: "power-button thread not spawned: {e}");
     }
 }
 
@@ -391,15 +391,12 @@ fn events(act: &Actuator)
             {}
             Ok(reply) =>
             {
-                std::os::seraph::log!(
-                    "not watching the power button (acpid replied {:#x})",
-                    reply.label
-                );
+                std::os::seraph::log!("power button watch ended, label={:#x}", reply.label);
                 return;
             }
             Err(e) =>
             {
-                std::os::seraph::log!(warn: "WAIT_EVENT failed (err={e}); calling again");
+                std::os::seraph::log!(warn: "WAIT_EVENT failed, err={e}");
                 std::thread::sleep(WAIT_EVENT_RETRY);
             }
         }
@@ -423,14 +420,12 @@ fn call(act: &Actuator, label: u64, arg: u64, op: &str, ipc_buf: *mut u64)
         Ok(reply) if reply.label == acpid_errors::SUCCESS => crate::await_reset(op),
         Ok(reply) =>
         {
-            std::os::seraph::log!(error: "{op} failed (acpid replied {:#x})", reply.label);
+            std::os::seraph::log!(error: "{op} refused, label={:#x}", reply.label);
         }
         Err(e) if e == syscall_abi::SyscallError::WouldBlock as i64 =>
         {
-            std::os::seraph::log!(
-                error: "{op} failed (acpid did not answer within {ACPID_CALL_TIMEOUT_MS} ms)"
-            );
+            std::os::seraph::log!(error: "{op} timed out after {ACPID_CALL_TIMEOUT_MS} ms");
         }
-        Err(e) => std::os::seraph::log!(error: "{op} failed (acpid call err={e})"),
+        Err(e) => std::os::seraph::log!(error: "{op} failed, err={e}"),
     }
 }

@@ -142,7 +142,7 @@ fn main() -> !
     let Some(leader) = std::env::args().nth(1)
     else
     {
-        std::os::seraph::log!(error: "no leader: the recipe's argv names none");
+        std::os::seraph::log!(error: "no leader in argv");
         syscall::thread_exit();
     };
     std::os::seraph::thread::touch_stack::<STACK_TOUCH_BYTES>();
@@ -151,7 +151,7 @@ fn main() -> !
     {
         syscall::thread_exit();
     };
-    std::os::seraph::log!("serving; sessions led by {}", sessiond.leader);
+    std::os::seraph::log!("serving sessions led by {}", sessiond.leader);
     sessiond.serve()
 }
 
@@ -194,8 +194,8 @@ impl Sessiond
         // The keys' generations start at a draw of this instance's own, so a
         // stop source's key an earlier instance handed out names none of
         // this one's candidates but by chance (`Slots::seeded`).
-        let seed = syscall::random_u64().unwrap_or_else(|_| {
-            std::os::seraph::log!(warn: "no random draw; session keys start unseeded");
+        let seed = syscall::random_u64().unwrap_or_else(|e| {
+            std::os::seraph::log!(warn: "session key seed not drawn, err={e}");
             0
         });
         Some(Self {
@@ -244,7 +244,7 @@ impl Sessiond
                 {}
                 Err(e) =>
                 {
-                    std::os::seraph::log!(warn: "wait failed (err={e})");
+                    std::os::seraph::log!(warn: "wait failed, err={e}");
                     let _ = syscall::thread_sleep(WAIT_RETRY_MS);
                 }
             }
@@ -441,12 +441,12 @@ impl Sessiond
         {
             Ok(key) =>
             {
-                std::os::seraph::log!("session {} opened", slot_of_key(key));
+                std::os::seraph::log!(debug: "session {} opened", slot_of_key(key));
                 IpcMessage::builder(sl::SUCCESS).word(0, key).build()
             }
             Err(code) =>
             {
-                std::os::seraph::log!(warn: "session not opened (code {code})");
+                std::os::seraph::log!(warn: "session not opened, code={code:#x}");
                 IpcMessage::builder(sl::CREATE_FAILED).word(0, code).build()
             }
         }
@@ -1063,7 +1063,7 @@ impl Sessiond
                         Ok(procmgr_errors::SUCCESS) =>
                         {
                             std::os::seraph::log!(
-                                "job {badge:#x} of session {} stopped for a stop-authority holder",
+                                notice: "job {badge} of session {} stopped for a stop-authority holder",
                                 slot_of_key(session)
                             );
                             return IpcMessage::new(stop::SUCCESS);

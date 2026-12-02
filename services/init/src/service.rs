@@ -440,7 +440,8 @@ fn acpi_region_caps(info: &InitInfo) -> impl Iterator<Item = (u64, u64, u64)> + 
 
 /// The `(base, size)` of every extent of RAM memmgr pools, now or once init's
 /// reap donates it: every Memory cap init holds but the firmware-table ones
-/// (the RSDP page, the DTB, the ACPI reclaimable regions), which no one pools.
+/// (the RSDP page, the DTB, the ACPI reclaimable regions) and the
+/// persistent-store region, which no one pools.
 /// The descriptors give the usable-RAM caps (the bootstrap arenas and every
 /// run init splits are carved from them), the boot modules, and the
 /// bootloader and bundle reclaim ranges; init's segment, stack, and `InitInfo`
@@ -459,6 +460,7 @@ fn pooled_extents(info: &InitInfo) -> impl Iterator<Item = (u64, u64)> + '_
             d.cap_type == CapType::Memory
                 && !(info.acpi_rsdp_memory_cap != 0 && d.slot == info.acpi_rsdp_memory_cap)
                 && !(info.dtb_memory_cap != 0 && d.slot == info.dtb_memory_cap)
+                && !(info.pstore_memory_cap != 0 && d.slot == info.pstore_memory_cap)
                 && !(d.slot >= acpi_lo && d.slot < acpi_hi)
         })
         .map(|d| (d.aux0, d.aux1));
@@ -2137,8 +2139,9 @@ fn finish_init_reap_handoff(
     // The walk skips caps init does not solely own or that are not RAM: the
     // consumed/forwarded usable-RAM prefix (below `mem_reap_floor` —
     // `MemoryAlloc` arenas and the memory caps `finalize_memmgr` already forwarded;
-    // memmgr keeps them alive) and the firmware read-only caps (RSDP/ACPI/DTB;
-    // owns_memory=false). The usable-RAM *tail* at or above the floor — free
+    // memmgr keeps them alive), the firmware read-only caps (RSDP/ACPI/DTB;
+    // owns_memory=false), and the persistent-store cap (owns_memory=false),
+    // which init's reap deletes with its CSpace. The usable-RAM *tail* at or above the floor — free
     // memory caps that did not fit the single bootstrap round — IS donated here, so
     // every page of RAM reaches memmgr's pool. Boot-module Memory caps are also
     // included: init is their sole owner once every loader has copied the ELF
@@ -2198,6 +2201,7 @@ fn finish_init_reap_handoff(
             }
             if (info.acpi_rsdp_memory_cap != 0 && s == info.acpi_rsdp_memory_cap)
                 || (info.dtb_memory_cap != 0 && s == info.dtb_memory_cap)
+                || (info.pstore_memory_cap != 0 && s == info.pstore_memory_cap)
                 || (info.acpi_region_memory_count != 0 && s >= acpi_lo && s < acpi_hi)
             {
                 continue;

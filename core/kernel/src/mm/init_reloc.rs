@@ -43,7 +43,7 @@ pub fn apply_relro(
     {
         return Ok(());
     }
-    let overflow = "Phase 9: RELRO range overflow";
+    let overflow = "RELRO range overflow";
     let ro_start = relro_vaddr.checked_add(bias).ok_or(overflow)? & !0xFFF;
     let ro_end = relro_vaddr
         .checked_add(bias)
@@ -54,7 +54,7 @@ pub fn apply_relro(
     // The live segments, and the free slots a split's tail takes in order.
     let (live, free) = segments
         .split_at_mut_checked(*count as usize)
-        .ok_or("Phase 9: init segment count exceeds INIT_MAX_SEGMENTS")?;
+        .ok_or("init segment count exceeds INIT_MAX_SEGMENTS")?;
     let mut free = free.iter_mut();
     for slot in live
     {
@@ -79,7 +79,7 @@ pub fn apply_relro(
             let Some(tail) = free.next()
             else
             {
-                return Err("Phase 9: RELRO split exceeds INIT_MAX_SEGMENTS");
+                return Err("RELRO split exceeds INIT_MAX_SEGMENTS");
             };
             // Split at the page-aligned range end: in-page offsets stay
             // preserved because head_size shifts phys and virt equally.
@@ -149,7 +149,7 @@ pub fn apply(
         || !rela_size.is_multiple_of(elf::RELA_ENTRY_SIZE as u64)
         || rela_size > elf::MAX_RELA_TABLE_SIZE
     {
-        return Err("Phase 9: init .rela.dyn table malformed");
+        return Err("init .rela.dyn table malformed");
     }
     #[expect(
         clippy::cast_possible_truncation,
@@ -168,13 +168,13 @@ pub fn apply(
         )
     };
     let iter = elf::relative_relocs(table, crate::arch::current::EXPECTED_ELF_MACHINE)
-        .map_err(|_| "Phase 9: init .rela.dyn table malformed")?;
+        .map_err(|_| "init .rela.dyn table malformed")?;
     let mut applied = 0u64;
     for record in iter
     {
-        let rela = record.map_err(|_| "Phase 9: init image carries a non-RELATIVE relocation")?;
+        let rela = record.map_err(|_| "init image carries a non-RELATIVE relocation")?;
         let phys = resolve_target(segments, rela.offset)
-            .ok_or("Phase 9: init relocation target outside writable segments")?;
+            .ok_or("init relocation target outside writable segments")?;
         let value = bias.wrapping_add(rela.addend.cast_unsigned());
         // SAFETY: resolve_target bounds the 8-byte write inside a loaded RW
         // segment; the direct map covers it; the boot thread is the only writer of

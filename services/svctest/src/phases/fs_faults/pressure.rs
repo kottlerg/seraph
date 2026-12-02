@@ -140,8 +140,8 @@ pub fn fs_pressure_release_phase(_: &Caps)
     }
     fs.stop();
     std::os::seraph::log!(
-        "fs_pressure_release passed: {released} pages given back at Low of {} the cache \
-         held, the mapped page and {} idle ones kept",
+        "fs_pressure_release: cache pages given back at Low, released={released} cached={} \
+         kept_idle={}",
         filled.len(),
         fat_parse::RELEASE_KEEP
     );

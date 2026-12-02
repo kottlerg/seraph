@@ -176,12 +176,8 @@ const POOLED_TABLE: u64 = 1 << 8;
 const PBMT_MASK: u64 = super::encoding::PTE_PBMT_MASK;
 /// U bit (bit 4): the page is reachable from U-mode.
 const USER: u64 = super::encoding::PTE_USER;
-/// PBMT=IO: non-cacheable, non-idempotent, strongly-ordered (channel 0) —
-/// the device-MMIO memory type, the analogue of x86-64 PCD|PWT (strong UC).
-/// NC (01) is deliberately unused: `PageFlags` carries a single
-/// `uncacheable` bool today, and device correctness under the
-/// `shared/mmio` I/O fences requires the IO type.
-const PBMT_IO: u64 = 0b10 << 61;
+/// PBMT=IO, the device-MMIO memory type (`encoding::PTE_PBMT_IO`).
+const PBMT_IO: u64 = super::encoding::PTE_PBMT_IO;
 
 // ── PageTableEntry ────────────────────────────────────────────────────────────
 
@@ -211,9 +207,10 @@ impl PageTableEntry
     ///
     /// `phys` must be 4 KiB-aligned.
     ///
-    /// `flags.uncacheable` selects the Svpbmt IO memory type (see
-    /// [`PBMT_IO`]); a clear flag leaves PBMT=PMA, deferring to the
-    /// platform's physical memory attributes.
+    /// `flags.cache` selects the Svpbmt memory type
+    /// (`encoding::pbmt_bits`): PMA, deferring to the platform's physical
+    /// memory attributes, for write-back; NC for write-through; IO for
+    /// uncacheable.
     pub fn new_page(phys: u64, flags: PageFlags) -> Self
     {
         debug_assert!(phys & 0xFFF == 0, "page PA not 4 KiB-aligned");
@@ -232,10 +229,7 @@ impl PageTableEntry
         {
             bits |= EXECUTE;
         }
-        if flags.uncacheable
-        {
-            bits |= PBMT_IO;
-        }
+        bits |= super::encoding::pbmt_bits(flags.cache);
         Self(bits)
     }
 
@@ -689,7 +683,7 @@ pub unsafe fn enable_tagged_tlb() -> usize
     let bits = unsafe { super::cpu::probe_asid_bits() };
     if bits == 0
     {
-        crate::fatal("RISC-V ASID-tagged TLB unsupported — required by the platform baseline");
+        crate::fatal("RISC-V ASID-tagged TLB unsupported");
     }
     1usize << bits
 }
@@ -732,12 +726,7 @@ pub unsafe fn verify_paging_extensions()
         if km.hart_caps & bit == 0
         {
             crate::kprintln!("paging: {name} not advertised for every hart");
-            crate::fatal(
-                "RVA23 supervisor paging extensions (Svpbmt, Svinval, Svnapot) \
-                 not advertised for every hart — required; there is no fallback \
-                 path. Check firmware tables (ACPI RHCT / DTB) or the QEMU -cpu \
-                 selection (svpbmt=on,svinval=on,svnapot=on).",
-            );
+            crate::fatal("RVA23 supervisor paging extensions not advertised for every hart");
         }
     }
 }
@@ -863,7 +852,7 @@ pub unsafe fn map_user_page(
 /// demote any NAPOT group the slot belongs to (so the prior PTE read for
 /// classification is always a plain per-page leaf), install the new leaf
 /// with the U bit and the RSW bits of `grant`, classify the rewrite, and opportunistically promote the
-/// containing group when the new mapping is uncacheable. `None`, installing
+/// containing group when the new mapping is uncacheable (IO). `None`, installing
 /// nothing, when [`entry_mut`] finds no slot.
 #[cfg(not(test))]
 fn install_user_leaf(
@@ -884,7 +873,7 @@ fn install_user_leaf(
     let prior = slot.0;
     *slot = pte;
     let outcome = classify_user_map(prior, pte.0);
-    if flags.uncacheable
+    if flags.cache == crate::mm::paging::CacheMode::Uncacheable
     {
         try_promote_napot_64k(l0, virt);
     }
@@ -1749,7 +1738,7 @@ const DIRECT_RAM: PageFlags = PageFlags {
     readable: true,
     writable: true,
     executable: false,
-    uncacheable: false,
+    cache: crate::mm::paging::CacheMode::WriteBack,
 };
 
 /// Leave the direct-map page at `virt` invalid. When a 2 MiB megapage maps
@@ -1954,7 +1943,7 @@ pub unsafe fn flush_kernel_page(virt: u64)
 /// `Err(PagingError::NotGranted)`, leaving the leaf's rights as they were, if
 /// `flags` asks for W or X the leaf's grant lacks. On success, rewrites the leaf PTE with the
 /// rights of `flags` (preserving the physical address, the USER bit, the
-/// grant, and the leaf's memory type (PBMT), whatever `flags.uncacheable`
+/// grant, and the leaf's memory type (PBMT), whatever `flags.cache`
 /// says; `encoding::protected_leaf`), calls `flush_page`, and returns the
 /// [`MapOutcome`](crate::mm::paging::MapOutcome) classifying the rights change
 /// (a same-frame rewrite, so never `Fresh`).
@@ -2107,7 +2096,7 @@ fn pte_permits_user_access(pte: u64, access: UserAccess) -> bool
 
 /// The access a user leaf PTE (from [`translate_user_page`]) grants, or
 /// `None` when it is not valid or not user-accessible: R, W and X as they are,
-/// and `uncacheable` for a PBMT other than PMA (the decoder is
+/// and `cache` the memory type its PBMT selects (the decoder is
 /// `encoding::user_leaf_flags`).
 pub fn user_leaf_flags(pte: u64) -> Option<PageFlags>
 {
@@ -2264,7 +2253,7 @@ mod tests
             readable: true,
             writable: true,
             executable: false,
-            uncacheable: false,
+            cache: crate::mm::paging::CacheMode::WriteBack,
         };
         let pte = PageTableEntry::new_page(0x2000, flags);
         assert!(pte.is_present());
@@ -2280,7 +2269,7 @@ mod tests
             readable: true,
             writable: false,
             executable: true,
-            uncacheable: false,
+            cache: crate::mm::paging::CacheMode::WriteBack,
         };
         let pte = PageTableEntry::new_page(0x3000, flags);
         assert!(pte.0 & READ != 0);
@@ -2295,7 +2284,7 @@ mod tests
             readable: true,
             writable: true,
             executable: false,
-            uncacheable: true,
+            cache: crate::mm::paging::CacheMode::Uncacheable,
         };
         let pte = PageTableEntry::new_page(0x4000, flags);
         assert_eq!(pte.0 & PBMT_MASK, PBMT_IO);
@@ -2310,10 +2299,26 @@ mod tests
             readable: true,
             writable: true,
             executable: false,
-            uncacheable: false,
+            cache: crate::mm::paging::CacheMode::WriteBack,
         };
         let pte = PageTableEntry::new_page(0x5000, flags);
         assert_eq!(pte.0 & PBMT_MASK, 0);
+    }
+
+    // Defect caught: a write-through leaf left PMA (cached, so a reset loses
+    // its newest stores) or made IO (device ordering on RAM).
+    #[test]
+    fn new_page_write_through_sets_pbmt_nc()
+    {
+        let flags = PageFlags {
+            readable: true,
+            writable: true,
+            executable: false,
+            cache: crate::mm::paging::CacheMode::WriteThrough,
+        };
+        let pte = PageTableEntry::new_page(0x6000, flags);
+        assert_eq!(pte.0 & PBMT_MASK, 0b01 << 61);
+        assert_eq!(pte.phys_addr(), 0x6000);
     }
 
     // ── NAPOT promotion / demotion ────────────────────────────────────────────
@@ -2322,7 +2327,7 @@ mod tests
         readable: true,
         writable: true,
         executable: false,
-        uncacheable: true,
+        cache: crate::mm::paging::CacheMode::Uncacheable,
     };
 
     /// A level-0 table with `n` consecutive leaves at `start` mapping
@@ -2400,7 +2405,7 @@ mod tests
             16,
             0x1_0000,
             PageFlags {
-                uncacheable: false,
+                cache: crate::mm::paging::CacheMode::WriteBack,
                 ..MMIO_FLAGS
             },
         );

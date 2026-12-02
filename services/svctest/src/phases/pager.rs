@@ -229,7 +229,6 @@ fn pager_refused_access_phase(_: &Caps)
     );
     std::os::seraph::unreserve_pages(range);
     assert_ram_identity();
-    std::os::seraph::log!("pager_refused_access_declined phase passed");
 }
 
 /// Bind this thread to its pager cap with a forged badge word, then with the
@@ -275,7 +274,7 @@ fn pager_forged_badge_phase(_: &Caps)
         plain, 0,
         "the same bind with the reserved badge word 0 must succeed"
     );
-    std::os::seraph::log!("pager_forged_badge_refused phase passed (forged bind -> {refused})");
+    std::os::seraph::log!("pager_forged_badge_refused: forged bind refused, err={refused}");
 }
 
 fn demand_paging_phase(_: &Caps)
@@ -296,7 +295,6 @@ fn demand_paging_phase(_: &Caps)
     // The child has exited; procmgr's PROCESS_DIED reclaims its demand frames.
     // memmgr's accounting identity must remain closed across the cycle.
     assert_ram_identity();
-    std::os::seraph::log!("demand_paging phase passed");
 }
 
 /// The child empties its address space's page-table pool after registering a
@@ -324,7 +322,6 @@ fn demand_paging_pt_drain_phase(_: &Caps)
     // The pages memmgr donated to the child's page-table pool are accounted to
     // its record and reclaimed with it; the identity must hold.
     assert_ram_identity();
-    std::os::seraph::log!("demand_paging_pt_drain phase passed");
 }
 
 /// The child registers, fills and tears down a demand region twice, the second
@@ -352,7 +349,6 @@ fn demand_paging_teardown_phase(_: &Caps)
     // The frames memmgr reclaimed at the teardown went back to its pool; the
     // identity must hold.
     assert_ram_identity();
-    std::os::seraph::log!("demand_paging_teardown phase passed");
 }
 
 #[expect(
@@ -381,7 +377,6 @@ fn demand_paging_segfault_phase(_: &Caps)
         raw >= EXIT_FAULT_BASE,
         "expected a fault/kill exit_reason >= {EXIT_FAULT_BASE:#x}, got {raw:#x}"
     );
-    std::os::seraph::log!("demand_paging_segfault phase passed (exit_reason={raw:#x})");
 }
 
 #[expect(
@@ -421,7 +416,6 @@ fn demand_paging_pinned_phase(_: &Caps)
     // The child died with no demand frames mapped (no handler ever backed a
     // page); memmgr reclaims its record on PROCESS_DIED. The identity must hold.
     assert_ram_identity();
-    std::os::seraph::log!("demand_paging_pinned phase passed (exit_reason={raw:#x})");
 }
 
 /// Assert `system_ram == kernel_reserved + pool_total` via memmgr
@@ -607,7 +601,7 @@ fn demand_fault_concurrent_phase(_: &Caps)
     super::swap::settle(CONCURRENT_PHASE, Some(&baseline));
     check_cached(cpus);
     std::os::seraph::log!(
-        "demand_fault_concurrent phase passed: procs={procs} threads={CONCURRENT_THREADS} \
+        "demand_fault_concurrent: procs={procs} threads={CONCURRENT_THREADS} \
          rounds={CONCURRENT_ROUNDS} chunks={CONCURRENT_CHUNKS} cached={cached_seen}"
     );
 }
@@ -739,7 +733,7 @@ fn demand_paging_sparse_region_phase(_: &Caps)
     );
     assert_ram_identity();
     std::os::seraph::log!(
-        "demand_paging_sparse_region phase passed ({} chunks touched of {SPARSE_CHUNKS})",
+        "demand_paging_sparse_region: {} of {SPARSE_CHUNKS} chunks touched",
         SPARSE_TOUCHES.saturating_add(1)
     );
 }
@@ -838,9 +832,9 @@ fn demand_fault_fragmented_phase(_: &Caps)
     );
     assert_ram_identity();
     std::os::seraph::log!(
-        "demand_fault_fragmented: {grants} grants drew {drawn_pages} pages and {hole_count} holes \
-         left {free} free bytes, {uncommitted} outside promised, in runs of at most {largest} over \
-         a {floor}-page growth floor; {FRAGMENTED_REGION_PAGES} demand pages backed"
+        "demand_fault_fragmented: fragmented pool, grants={grants} drawn={drawn_pages} pages \
+         holes={hole_count} free={free} bytes uncommitted={uncommitted} largest_run={largest} \
+         floor={floor} pages demand_pages={FRAGMENTED_REGION_PAGES}"
     );
 }
 
@@ -913,9 +907,9 @@ fn cspace_topup_fragmented_phase(_: &Caps)
     );
     assert_ram_identity();
     std::os::seraph::log!(
-        "cspace_topup_fragmented: {grants} grants drew {drawn_pages} pages and {hole_count} holes \
-         left {free} free bytes, {uncommitted} outside promised, in runs of at most {largest} over \
-         a {floor}-page growth floor; headroom {before} -> {after} slots"
+        "cspace_topup_fragmented: fragmented pool, grants={grants} drawn={drawn_pages} pages \
+         holes={hole_count} free={free} bytes uncommitted={uncommitted} largest_run={largest} \
+         floor={floor} pages headroom={before}->{after} slots"
     );
 }
 

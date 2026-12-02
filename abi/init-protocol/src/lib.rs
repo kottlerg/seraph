@@ -135,7 +135,11 @@ pub mod property;
 ///     [`CapDescriptor`] alone (no [`InitInfo`] field). Field layout
 ///     unchanged; an init built against v21 would read the new descriptor's
 ///     type byte as no [`CapType`] at all.
-pub const INIT_PROTOCOL_VERSION: u32 = 22;
+/// v23: Added `pstore_memory_cap` after `dtb_memory_cap`: the handle of the
+///     persistent-store region's `Memory` cap (Map and Write, mappings
+///     write through to memory), or zero when the boot has no region. Every
+///     field after it moves 8 bytes on.
+pub const INIT_PROTOCOL_VERSION: u32 = 23;
 
 /// Length of [`InitModuleName::name`], matching
 /// `boot_protocol::BOOT_MODULE_NAME_LEN` (256, `objsig::NAME_MAX`) so the
@@ -300,6 +304,16 @@ pub struct InitInfo
     /// or zero if no DTB was supplied (pure-ACPI platforms).
     pub dtb_memory_cap: u64,
 
+    // ── Persistent store (added in protocol v23) ────────────────────────
+    /// Handle of the `Memory` cap covering the persistent-store region,
+    /// RAM that keeps its bytes across a warm reset where the platform
+    /// allows, or zero when the boot has none. It carries Map and Write and
+    /// no other right, and every mapping of it, or of a cap derived or split
+    /// from it, writes through to memory. Its first
+    /// `syscall::PSTORE_HEADER_BYTES` hold the kernel's `PstoreHeader`
+    /// (docs/capability-model.md § Initial Capability Distribution).
+    pub pstore_memory_cap: u64,
+
     // ── Init self-reclaim cap surfaces (added in protocol v6) ───────────
     /// First slot of init's user stack `Memory` caps.
     ///
@@ -339,7 +353,7 @@ pub struct InitInfo
     ///
     /// The complement of all reclaimable RAM: kernel image, direct-map
     /// metadata, SEED reserve, kernel page tables, per-CPU/idle structures,
-    /// retype metadata, and buddy residue. A reported quantity for
+    /// retype metadata, buddy residue, and the persistent-store region. A reported quantity for
     /// accounting, never itself a capability.
     pub kernel_reserved_bytes: u64,
 
@@ -614,7 +628,7 @@ mod tests
     #[test]
     fn init_protocol_struct_sizes_are_stable()
     {
-        assert_eq!(core::mem::size_of::<InitInfo>(), 264);
+        assert_eq!(core::mem::size_of::<InitInfo>(), 272);
         assert_eq!(core::mem::size_of::<InitBootDevice>(), 48);
         assert_eq!(core::mem::size_of::<InitModuleName>(), 264);
         assert_eq!(core::mem::size_of::<CapDescriptor>(), 32);

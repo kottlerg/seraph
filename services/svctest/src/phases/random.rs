@@ -151,8 +151,6 @@ pub fn random_phase(_: &Caps)
         status.success(),
         "child hash seed matched parent — per-process seed not divergent: {status}"
     );
-
-    std::os::seraph::log!("random phase passed");
 }
 
 /// Concurrent `SYS_GETRANDOM` under reseed pressure (#395). Four threads each
@@ -202,8 +200,6 @@ pub fn random_contention_phase(_: &Caps)
             );
         }
     }
-
-    std::os::seraph::log!("random contention phase passed");
 }
 
 pub fn aslr_layout_phase(_: &Caps)
@@ -235,6 +231,4 @@ pub fn aslr_layout_phase(_: &Caps)
         status.success(),
         "child bootstrap layout matched parent — ASLR not divergent: {status}"
     );
-
-    std::os::seraph::log!("aslr layout divergence phase passed");
 }

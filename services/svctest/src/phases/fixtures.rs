@@ -67,7 +67,7 @@ fn fixtures_phase(_caps: &Caps)
     {
         if !super::svcmgr::recipe_staged(recipe, phase)
         {
-            std::os::seraph::log!("{phase}: {recipe} is not staged: svctest drives that service");
+            std::os::seraph::log!("{phase}: {recipe} not staged");
             disagree = disagree.saturating_add(1);
         }
     }
@@ -80,17 +80,13 @@ fn fixtures_phase(_caps: &Caps)
     {
         (true, false) =>
         {
-            std::os::seraph::log!(
-                "{phase}: {CRASHD_STAGED_PATH} is not staged: the crashd phases need crashd's \
-                 svctest recipe"
-            );
+            std::os::seraph::log!("{phase}: {CRASHD_STAGED_PATH} not staged");
             disagree = disagree.saturating_add(1);
         }
         (false, true) =>
         {
             std::os::seraph::log!(
-                "{phase}: {CRASHD_STAGED_PATH} is staged: the run of {PHASES_ENV}={} needs \
-                 procmgr's crash endpoint free",
+                "{phase}: {CRASHD_STAGED_PATH} staged, {PHASES_ENV}={}",
                 selection.as_deref().unwrap_or_default()
             );
             disagree = disagree.saturating_add(1);
@@ -103,7 +99,7 @@ fn fixtures_phase(_caps: &Caps)
         "{phase}: the image disagrees with {ENV}={record} on {disagree} recipes (lines above)"
     );
     let _ = DECLARED.set(declared);
-    std::os::seraph::log!("{phase}: {ENV}={record}: the image stages exactly these fixtures");
+    std::os::seraph::log!("{phase}: {ENV}={record} matches the staged fixtures");
 }
 
 /// Whether the staged set declares `fixture`, and so whether its recipe is

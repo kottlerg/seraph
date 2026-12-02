@@ -344,7 +344,6 @@ fn checkpoint_phase(_: &Caps)
     child.finish();
 
     pinned();
-    std::os::seraph::log!("procmgr_checkpoint phase passed");
 }
 
 /// A complete checkpoint of the child `handle` names, taken once the child

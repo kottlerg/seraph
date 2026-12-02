@@ -180,7 +180,12 @@ pub use layout::{collect_mmio_direct_map_regions, direct_map_ceiling, max_ram_ad
 /// v25: `hart_caps` gained bit 5 ([`HART_CAP_ZAWRS`]). No layout change. The
 ///     kernel's idle loop waits with `WRS.NTO` on its idle wake word when it is
 ///     confirmed, and with `WFI` otherwise.
-pub const BOOT_PROTOCOL_VERSION: u32 = 25;
+/// v26: Added `pstore` ([`PstoreRegion`]), appended to `BootInfo`: the
+///     persistent-store region the bootloader reserves as `Loaded` memory at
+///     the base an earlier boot recorded, its size [`PSTORE_REGION_BYTES`], and
+///     [`PSTORE_FRESH`] when no earlier boot's bytes can be in it; all zero when
+///     the bootloader reserved none.
+pub const BOOT_PROTOCOL_VERSION: u32 = 26;
 
 // ── Memory map ───────────────────────────────────────────────────────────────
 
@@ -1154,6 +1159,123 @@ impl BootDevice
     }
 }
 
+// ── Persistent store (protocol version 26) ──────────────────────────────────
+
+/// Size in bytes of the persistent-store region ([`PstoreRegion`]): 16 pages.
+/// The kernel owns the first page (its header, `PstoreHeader` in
+/// abi/syscall); the rest holds logd's ring of retained log entries.
+pub const PSTORE_REGION_BYTES: u64 = 64 * 1024;
+
+/// [`PstoreRegion::flags`] bit 0: the bootloader reserved the region at a base
+/// no earlier boot recorded, so its bytes are not an earlier boot's and the
+/// kernel zeroes them.
+pub const PSTORE_FRESH: u32 = 1 << 0;
+
+/// The persistent-store region: RAM the bootloader reserves at the same
+/// physical base on every boot, so that what one boot writes there can be
+/// read on the next boot after a warm reset (core/boot/docs/boot-flow.md
+/// § Persistent store). The memory map reports it as [`MemoryType::Loaded`];
+/// the kernel keeps it out of the RAM it hands out and gives it to init as
+/// one Memory capability whose mappings write through to memory.
+///
+/// All zero when the bootloader reserved none: the `nopstore` knob, or a
+/// reservation the firmware refused.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PstoreRegion
+{
+    /// Physical base address; page-aligned.
+    pub physical_base: u64,
+    /// Size in bytes: [`PSTORE_REGION_BYTES`], or zero when absent.
+    pub size: u64,
+    /// [`PSTORE_FRESH`]; no other bit is defined.
+    pub flags: u32,
+    /// Zero.
+    pub reserved: u32,
+}
+
+/// Why the kernel refuses a [`PstoreRegion`] (`PstoreRegion::check`).
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PstoreDefect
+{
+    /// A flag other than [`PSTORE_FRESH`], or a nonzero `reserved`.
+    UnknownFlags = 0,
+    /// The base is not page-aligned.
+    Unaligned = 1,
+    /// The size is not [`PSTORE_REGION_BYTES`].
+    WrongSize = 2,
+    /// No single `Loaded` memory-map entry holds the whole region.
+    NotLoaded = 3,
+    /// The region overlaps another range the `BootInfo` names.
+    Overlaps = 4,
+}
+
+impl PstoreRegion
+{
+    /// The record of a boot with no region.
+    pub const NONE: Self = Self {
+        physical_base: 0,
+        size: 0,
+        flags: 0,
+        reserved: 0,
+    };
+
+    /// Whether the bootloader reserved a region (a nonzero size).
+    #[must_use]
+    pub const fn is_present(&self) -> bool
+    {
+        self.size != 0
+    }
+
+    /// Check a present region against the memory map `map` and the other
+    /// physical ranges `(base, size)` the `BootInfo` names, `others`.
+    ///
+    /// # Errors
+    /// The first [`PstoreDefect`] the region carries, in the order the
+    /// variants are declared.
+    pub fn check(
+        &self,
+        map: &[MemoryMapEntry],
+        mut others: impl Iterator<Item = (u64, u64)>,
+    ) -> Result<(), PstoreDefect>
+    {
+        const PAGE: u64 = 4096;
+        if self.flags & !PSTORE_FRESH != 0 || self.reserved != 0
+        {
+            return Err(PstoreDefect::UnknownFlags);
+        }
+        if !self.physical_base.is_multiple_of(PAGE)
+        {
+            return Err(PstoreDefect::Unaligned);
+        }
+        if self.size != PSTORE_REGION_BYTES
+        {
+            return Err(PstoreDefect::WrongSize);
+        }
+        let base = self.physical_base;
+        let end = base.checked_add(self.size).ok_or(PstoreDefect::NotLoaded)?;
+        let held = map.iter().any(|e| {
+            e.memory_type == MemoryType::Loaded
+                && e.physical_base <= base
+                && e.physical_base
+                    .checked_add(e.size)
+                    .is_some_and(|e_end| end <= e_end)
+        });
+        if !held
+        {
+            return Err(PstoreDefect::NotLoaded);
+        }
+        if others.any(|(o_base, o_size)| {
+            o_size != 0 && o_base < end && base < o_base.saturating_add(o_size)
+        })
+        {
+            return Err(PstoreDefect::Overlaps);
+        }
+        Ok(())
+    }
+}
+
 // ── BootInfo ─────────────────────────────────────────────────────────────────
 
 /// Boot information structure populated by the bootloader and passed to the
@@ -1367,6 +1489,13 @@ pub struct BootInfo
     /// writes, and carries it to init unchanged; the kernel itself acts on
     /// none of it.
     pub boot_device: BootDevice,
+
+    // ── Persistent store (added in protocol version 26) ───────────────────────
+    /// The persistent-store region ([`PstoreRegion`]), or
+    /// [`PstoreRegion::NONE`]. The kernel checks it at Phase 2
+    /// ([`PstoreRegion::check`]); a region that fails is left unused, as
+    /// `Loaded` memory, and the boot goes on without one.
+    pub pstore: PstoreRegion,
 }
 
 // Hard size budget: the bootloader writes `BootInfo` into one page, and the
@@ -1441,6 +1570,108 @@ mod tests
         assert_eq!(core::mem::size_of::<ImsicLayout>(), 16);
         assert_eq!(core::mem::size_of::<BootModule>(), 272);
         assert_eq!(core::mem::size_of::<BootDevice>(), 48);
+        assert_eq!(core::mem::size_of::<PstoreRegion>(), 24);
+    }
+
+    /// A present region at 1 MiB with the one `Loaded` entry that holds it.
+    fn region_in_map() -> (PstoreRegion, [MemoryMapEntry; 2])
+    {
+        let region = PstoreRegion {
+            physical_base: 0x10_0000,
+            size: PSTORE_REGION_BYTES,
+            flags: PSTORE_FRESH,
+            reserved: 0,
+        };
+        let map = [
+            MemoryMapEntry {
+                physical_base: 0,
+                size: 0x10_0000,
+                memory_type: MemoryType::Usable,
+            },
+            MemoryMapEntry {
+                physical_base: 0x10_0000,
+                size: 0x2_0000,
+                memory_type: MemoryType::Loaded,
+            },
+        ];
+        (region, map)
+    }
+
+    #[test]
+    fn a_pstore_region_inside_a_loaded_entry_touching_its_neighbours_passes()
+    {
+        let (region, map) = region_in_map();
+        // Ranges that end at the region's base or start at its end do not overlap.
+        let others = [(0xF_0000, 0x1_0000), (0x11_0000, 0x1000), (0x10_4000, 0)];
+        assert_eq!(region.check(&map, others.into_iter()), Ok(()));
+    }
+
+    #[test]
+    fn a_pstore_region_with_a_defect_is_refused_naming_it()
+    {
+        let (good, map) = region_in_map();
+        let none = core::iter::empty();
+        let flags = PstoreRegion {
+            flags: 1 << 1,
+            ..good
+        };
+        assert_eq!(flags.check(&map, none), Err(PstoreDefect::UnknownFlags));
+        let reserved = PstoreRegion {
+            reserved: 1,
+            ..good
+        };
+        assert_eq!(
+            reserved.check(&map, core::iter::empty()),
+            Err(PstoreDefect::UnknownFlags)
+        );
+        let unaligned = PstoreRegion {
+            physical_base: 0x10_0800,
+            ..good
+        };
+        assert_eq!(
+            unaligned.check(&map, core::iter::empty()),
+            Err(PstoreDefect::Unaligned)
+        );
+        let small = PstoreRegion {
+            size: 0x1000,
+            ..good
+        };
+        assert_eq!(
+            small.check(&map, core::iter::empty()),
+            Err(PstoreDefect::WrongSize)
+        );
+        // Half in the Usable entry below, half in the Loaded one.
+        let straddles = PstoreRegion {
+            physical_base: 0xF_8000,
+            ..good
+        };
+        assert_eq!(
+            straddles.check(&map, core::iter::empty()),
+            Err(PstoreDefect::NotLoaded)
+        );
+        // Past the Loaded entry's end.
+        let past = PstoreRegion {
+            physical_base: 0x11_8000,
+            ..good
+        };
+        assert_eq!(
+            past.check(&map, core::iter::empty()),
+            Err(PstoreDefect::NotLoaded)
+        );
+        // An end past the address space.
+        let wraps = PstoreRegion {
+            physical_base: u64::MAX - 0xFFF,
+            ..good
+        };
+        assert_eq!(
+            wraps.check(&map, core::iter::empty()),
+            Err(PstoreDefect::NotLoaded)
+        );
+        let overlapped = [(0x10_F000, 0x2000)];
+        assert_eq!(
+            good.check(&map, overlapped.into_iter()),
+            Err(PstoreDefect::Overlaps)
+        );
     }
 
     /// A record with both parts present, as QEMU's virtio-blk boot reports it.

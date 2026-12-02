@@ -80,7 +80,7 @@ of init's roots moved over IPC, revocable only through the root; the per-service
 § Per-stage authority transfers. At the
 init-reap handoff init moves only its kernel-object caps and the reclaimable
 Memory caps it solely owns to procmgr (see "Init reap" below). The remaining
-root caps stay in init's CSpace: the firmware caps;
+root caps stay in init's CSpace: the firmware caps; the persistent-store cap;
 the `Interrupt`, `IoPort`, `SbiControl`, `EntropyControl`, `KernelLog`, `PmuControl`, and `Mmio`
 roots; and both halves of the split `SchedControl` root (the baseline band init delegated and the
 elevated remainder it keeps). The kernel keeps no reference on that CSpace once init runs: it is an
@@ -220,8 +220,8 @@ boot-module ELF sources) in further `REGISTER_INIT_TEARDOWN` rounds, sends
 `INIT_TEARDOWN_DONE`, then
 `sys_thread_exit`s. The usable-RAM prefix init consumed or forwarded at
 `finalize_memmgr` (already memmgr's), apart from the one page named below, and
-the firmware read-only caps (RSDP/ACPI/DTB) are excluded; the usable-RAM tail
-init did not forward in memmgr's bootstrap round, the free remainders
+the firmware read-only caps (RSDP/ACPI/DTB) and the persistent-store cap are excluded; the
+usable-RAM tail init did not forward in memmgr's bootstrap round, the free remainders
 `MemoryAlloc` abandoned while carving bootstrap arenas, and the page
 `MemoryAlloc` gave before `finalize_memmgr` for the spawned services'
 `SERAPH_LOG` entries, when the log-level configuration set a level

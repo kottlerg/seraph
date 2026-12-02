@@ -56,14 +56,14 @@ fn main() -> !
         Ok([cap]) if cap != 0 => cap,
         _ =>
         {
-            std::os::seraph::log!(error: "no stop authority delivered; stopping nothing");
+            std::os::seraph::log!(error: "no stop authority delivered");
             syscall::thread_exit();
         }
     };
     let Some(pressure) = std::os::seraph::memory_pressure_notification()
     else
     {
-        std::os::seraph::log!(error: "no memory-pressure registration; stopping nothing");
+        std::os::seraph::log!(error: "no memory-pressure registration");
         syscall::thread_exit();
     };
     let config = config();
@@ -78,11 +78,11 @@ fn main() -> !
     }
     let mode = match config.mode
     {
-        Mode::Stop => "stopping",
-        Mode::Advise => "advising only (OOMD_STOP=no)",
+        Mode::Stop => "stop",
+        Mode::Advise => "advise",
     };
     std::os::seraph::log!(
-        "watching memory: {mode} after {} ms critical, one per {} ms",
+        "watching memory: mode={mode} grace={} ms cooldown={} ms",
         config.grace_ms,
         config.cooldown_ms
     );
@@ -106,7 +106,7 @@ fn config() -> Config
     let stop = policy::parse_stop(std::env::var("OOMD_STOP").ok().as_deref());
     if stop.read == Read::Invalid
     {
-        std::os::seraph::log!(warn: "OOMD_STOP is neither yes nor no; advising only");
+        std::os::seraph::log!(warn: "OOMD_STOP is neither yes nor no");
     }
     Config {
         grace_ms: grace.value,
@@ -122,10 +122,7 @@ fn warn_ms(name: &str, setting: policy::Setting<u64>)
     {
         Read::Invalid =>
         {
-            std::os::seraph::log!(
-                warn: "{name} is not a number of milliseconds; {} ms",
-                setting.value
-            );
+            std::os::seraph::log!(warn: "{name} is not a number of milliseconds");
         }
         Read::Clamped =>
         {
@@ -173,7 +170,7 @@ fn serve(config: Config, pressure: u64, authority: u64, ipc_buf: *mut u64) -> !
             {}
             Err(e) =>
             {
-                std::os::seraph::log!(warn: "pressure wait failed (err={e})");
+                std::os::seraph::log!(warn: "pressure wait failed, err={e}");
                 std::thread::sleep(std::time::Duration::from_millis(WAIT_RETRY_MS));
             }
         }
@@ -188,7 +185,7 @@ fn log_transition(transition: Transition)
     {
         Transition::Began(Level::Critical) | Transition::Critical =>
         {
-            std::os::seraph::log!("memory critical");
+            std::os::seraph::log!(warn: "memory critical");
         }
         Transition::Began(_) =>
         {
@@ -218,7 +215,7 @@ fn act_on(act: Act, stop: u64, ipc_buf: *mut u64)
         if act.first
         {
             std::os::seraph::log!(
-                "memory critical for {} ms: nothing to stop",
+                alert: "memory critical for {} ms: nothing to stop",
                 act.critical_ms
             );
         }
@@ -239,8 +236,7 @@ fn act_on(act: Act, stop: u64, ipc_buf: *mut u64)
         Mode::Advise =>
         {
             std::os::seraph::log!(
-                "would stop {name}: {pages} pages, memory critical for {critical_ms} ms \
-                 (OOMD_STOP=no)"
+                notice: "would stop {name}: {pages} pages, memory critical for {critical_ms} ms"
             );
         }
         Mode::Stop => match source::stop(&candidate, ipc_buf)
@@ -248,7 +244,7 @@ fn act_on(act: Act, stop: u64, ipc_buf: *mut u64)
             Ok(()) =>
             {
                 std::os::seraph::log!(
-                    "stopped {name}: {pages} pages, memory critical for {critical_ms} ms"
+                    notice: "stopped {name}: {pages} pages, memory critical for {critical_ms} ms"
                 );
             }
             Err(why) =>

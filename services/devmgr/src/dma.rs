@@ -376,7 +376,10 @@ impl DmaService
                 .unwrap_or_else(PoisonError::into_inner);
             if requesters.try_reserve(1).is_err()
             {
-                std::os::seraph::log!(warn: "DMA table full; device {} not given DMA", device_badge);
+                std::os::seraph::log!(
+                    warn: "device {}: not given DMA, DMA table full",
+                    device_badge
+                );
                 return None;
             }
             requesters.push((device_badge, requester_id));
@@ -385,7 +388,7 @@ impl DmaService
             .register(device_badge, confinement, reserved)
             .is_err()
         {
-            std::os::seraph::log!(warn: "DMA table full; device {} not given DMA", device_badge);
+            std::os::seraph::log!(warn: "device {}: not given DMA, DMA table full", device_badge);
             self.shared.forget(device_badge);
             return None;
         }
@@ -393,7 +396,7 @@ impl DmaService
             syscall::cap_derive_badge(self.ep, syscall::RIGHTS_EP_SEND_GRANT, device_badge)
         else
         {
-            std::os::seraph::log!(warn: "DMA capability not derived for device {}", device_badge);
+            std::os::seraph::log!(warn: "device {}: DMA capability not derived", device_badge);
             lock(&self.shared.table).withdraw(device_badge);
             self.shared.forget(device_badge);
             return None;
@@ -484,7 +487,7 @@ impl DmaGrant
             Err(e) =>
             {
                 std::os::seraph::log!(
-                    warn: "device {}: interrupt file {:#x} not held ({:?})",
+                    warn: "device {}: interrupt file {:#x} not held, err={:?}",
                     self.device_badge,
                     file,
                     e
@@ -499,7 +502,7 @@ impl DmaGrant
             Some(Err(code)) =>
             {
                 std::os::seraph::log!(
-                    warn: "device {}: interrupt file {:#x} not mapped ({})",
+                    warn: "device {}: interrupt file {:#x} not mapped, err={}",
                     self.device_badge,
                     file,
                     code
@@ -513,7 +516,7 @@ impl DmaGrant
             None =>
             {
                 std::os::seraph::log!(
-                    warn: "device {}: interrupt file {:#x} not mapped (no IOMMU driver)",
+                    warn: "device {}: interrupt file {:#x} not mapped, no IOMMU driver",
                     self.device_badge,
                     file
                 );
@@ -542,7 +545,7 @@ impl DmaGrant
         if syscall::cap_revoke_all(self.cap).is_err()
         {
             std::os::seraph::log!(
-                warn: "DMA capability of device {} not fully revoked",
+                warn: "device {}: DMA capability not fully revoked",
                 self.device_badge
             );
         }
@@ -657,10 +660,10 @@ fn serve(ep: u64, shared: &Shared)
     let ipc_buf = std::os::seraph::current_ipc_buf();
     if ipc_buf.is_null()
     {
-        std::os::seraph::log!(warn: "DMA thread has no IPC buffer; DMA requests go unserved");
+        std::os::seraph::log!(error: "DMA thread not serving: no IPC buffer");
         return;
     }
-    let mut guard = RecvGuard::new(crate::recv_diag);
+    let mut guard = RecvGuard::new(recv_pool::log_recv_failure);
     let mut slot = Reply::new();
     #[expect(
         clippy::infinite_loop,
@@ -689,7 +692,7 @@ fn serve(ep: u64, shared: &Shared)
         }
         match msg.label
         {
-            devmgr_dma_labels::DMA_MAP => handle_map(&msg, shared, ipc_buf, &mut slot),
+            devmgr_dma_labels::DMA_MAP => handle_map(&msg, shared, ep, ipc_buf, &mut slot),
             devmgr_dma_labels::DMA_FAULTS =>
             {
                 release_caps(msg.caps());
@@ -725,11 +728,13 @@ fn serve(ep: u64, shared: &Shared)
     }
 }
 
-/// Serve a `DMA_MAP`: map the carried Memory cap, which devmgr keeps while
-/// the mapping stands, and reply its device address. A refused request
-/// deletes the cap; a reply the caller cannot take undoes the mapping and
-/// deletes it too.
-fn handle_map(msg: &IpcMessage, shared: &Shared, ipc_buf: *mut u64, slot: &mut Reply)
+/// Serve a `DMA_MAP` on `ep`: map the carried Memory cap, which devmgr keeps
+/// while the mapping stands, and reply its device address. A refused request
+/// deletes the cap. The reply is sent now, from the slot of the endpoint's one
+/// receiving thread ([`Reply::flush`]), so that a reply the caller cannot take
+/// ([`Reply::undelivered`]) undoes the mapping, and deletes the cap, before
+/// the next request is served.
+fn handle_map(msg: &IpcMessage, shared: &Shared, ep: u64, ipc_buf: *mut u64, slot: &mut Reply)
 {
     let Some((&cap, extra)) = msg.caps().split_first()
     else
@@ -748,11 +753,14 @@ fn handle_map(msg: &IpcMessage, shared: &Shared, ipc_buf: *mut u64, slot: &mut R
             return;
         }
     };
-    let reply_msg = IpcMessage::builder(devmgr_dma_errors::SUCCESS)
-        .word(0, device_addr)
-        .build();
+    slot.set(
+        IpcMessage::builder(devmgr_dma_errors::SUCCESS)
+            .word(0, device_addr)
+            .build(),
+    );
     // SAFETY: ipc_buf is this thread's registered IPC buffer.
-    if unsafe { ipc::ipc_reply(&reply_msg, ipc_buf) }.is_err()
+    unsafe { slot.flush(ep, ipc_buf) };
+    if slot.undelivered()
     {
         let _ = unmap(shared, msg.badge, device_addr);
     }

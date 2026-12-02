@@ -13,7 +13,8 @@
 //! through halts, the kernel's elapsed microseconds, around each window, and
 //! measures the counter's rate against that clock over a span in which the
 //! CPU did not halt. A window whose cycles fall short of its elapsed time at
-//! that rate, by more than the check's tolerance, did not count all of it.
+//! that rate, by more than the check's tolerance, did not count all of it,
+//! unless its CPU did not halt in it, when its counter ran throughout.
 
 /// The percentage by which a window's cycles may fall short of its elapsed
 /// time at the measured rate: the rate's own error and the elapsed clock's
@@ -71,6 +72,18 @@ impl CycleRate
         let floor = expected.saturating_mul(u128::from(FLOOR_PERCENT)) / 100;
         u128::from(cycles) >= floor
     }
+
+    /// Whether a window of `cycles`, read between two reads of the elapsed
+    /// clock `micros` apart, over which its CPU halted `halts` times, counted
+    /// its elapsed time. A counter stops only while its CPU halts, so a window
+    /// whose CPU did not halt (`Some(0)`) counted it whatever its rate; one
+    /// whose CPU halted, or whose halts were not read (`None`), is judged by
+    /// [`CycleRate::counted`].
+    #[must_use]
+    pub fn window_counted(&self, cycles: u64, micros: u64, halts: Option<u64>) -> bool
+    {
+        halts == Some(0) || self.counted(cycles, micros)
+    }
 }
 
 #[cfg(test)]
@@ -106,6 +119,20 @@ mod tests
         let rate = CycleRate::new(1_000, 1).unwrap();
         assert!(rate.counted(0, RATE_SLACK_MICROS));
         assert!(!rate.counted(0, RATE_SLACK_MICROS + 1));
+    }
+
+    #[test]
+    fn a_window_whose_cpu_did_not_halt_counts_whatever_its_rate()
+    {
+        // 1000 cycles per microsecond; 90_000 cycles in 100 us is below the
+        // floor (92_150), as the clock's reads around a window that other
+        // vCPUs' instructions lengthen under icount leave it.
+        let rate = CycleRate::new(2_000_000, 2_000).unwrap();
+        assert!(rate.window_counted(90_000, 100, Some(0)));
+        assert!(!rate.window_counted(90_000, 100, Some(1)));
+        assert!(!rate.window_counted(90_000, 100, None));
+        assert!(rate.window_counted(100_000, 100, Some(3)));
+        assert!(rate.window_counted(100_000, 100, None));
     }
 
     #[test]

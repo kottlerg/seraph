@@ -16,8 +16,8 @@
 //!
 //! Every line is a raw `STREAM_BYTES` call on svctest's own log cap, and every
 //! call must be answered before half the stall bound (`SINK_STALL_MS`) has
-//! passed: logd answers a line once it is retained, and no receive worker
-//! waits on a sink, where a logd that wrote a line before it answered would
+//! passed: logd answers a line once it is retained, and logd's owner
+//! thread waits on no sink, where a logd that wrote a line before it answered would
 //! hold the call until the write ended or the stall bound passed.
 //!
 //! The phase runs the framebuffer cases first, then the serial case and the
@@ -67,7 +67,7 @@
 //!   update its notice of the framebuffer's drops, as for the stopped
 //!   driver, which only a writer serving the new instance does.
 //! - **Serial stopped.** The phase stops every thread of the serial driver,
-//!   the `hold` sink's, and sends more lines than logd has receive workers,
+//!   the `hold` sink's, and sends more lines than logd has receive threads,
 //!   each taken. It then sends lines until logd refuses one `WINDOW_FULL`,
 //!   which it must do once svctest's lines the stopped sink has not written
 //!   pass the hold window (`HOLD_WINDOW`), with a retry hint of 1 ms to the
@@ -158,9 +158,9 @@ pub(super) const FRAMEBUFFER_NAME: &[u8] = b"/services/drivers/framebuffer";
 /// (`--fail-also`), so no other line holds this text.
 const HIDDEN_LINE: &str = "logd_sinks: a debug line no default sink shows";
 
-/// Lines sent first while the serial driver is stopped: more than logd's four
-/// receive workers (`RECV_WORKERS`), each of which would hold one unanswered
-/// line if logd wrote a line before replying, and fewer than the hold window.
+/// Lines sent first while the serial driver is stopped: more than the one thread logd
+/// receives on, each line beyond it waiting unanswered in the endpoint's queue
+/// if logd wrote a line before replying, and fewer than the hold window.
 const SERIAL_STOP_LINES: usize = 9;
 
 /// Lines logged before each flush of the running case: enough that a writing
@@ -239,8 +239,7 @@ pub fn logd_sinks_phase(caps: &Caps)
     let (taken, hint) = checked.unwrap_or_else(|e| panic!("{e}"));
     restored.unwrap_or_else(|e| panic!("{e}"));
     std::os::seraph::log!(
-        "logd_sinks: {taken} lines taken while the serial driver was stopped, one refused with a \
-         {hint} ms hint and taken once the sink stalled"
+        "logd_sinks: {taken} lines taken with the serial driver stopped, hint={hint} ms"
     );
 
     let hidden = HIDDEN_LINE.as_bytes().to_vec();
@@ -270,8 +269,8 @@ fn framebuffer_cases(caps: &Caps)
     retained_seq(caps.logd_query, &lines, "framebuffer stopped");
     let dropped = await_fb_notice(caps.logd_query, &notices, "the stopped driver's start");
     std::os::seraph::log!(
-        "logd_sinks: {FLOOD_LINES} lines taken while the framebuffer driver was stopped, \
-         {dropped} counted dropped"
+        "logd_sinks: {FLOOD_LINES} lines taken with the framebuffer driver stopped, \
+         dropped={dropped}"
     );
 
     kill(authority, fb, "framebuffer");
@@ -301,8 +300,7 @@ fn framebuffer_cases(caps: &Caps)
     retained_seq(caps.logd_query, &lines, "restarted framebuffer stopped");
     let dropped = await_fb_notice(caps.logd_query, &notices, "the restarted driver's start");
     std::os::seraph::log!(
-        "logd_sinks: logd's framebuffer writer took up the restarted driver, {dropped} lines \
-         counted dropped"
+        "logd_sinks: framebuffer writer took up the restarted driver, dropped={dropped}"
     );
 }
 
@@ -591,7 +589,7 @@ pub fn logd_flush_phase(caps: &Caps)
     let (hint, took) = answered.unwrap_or_else(|e| panic!("{e}"));
     restored.unwrap_or_else(|e| panic!("{e}"));
     std::os::seraph::log!(
-        "logd_flush: pending with a {hint} ms hint, then flushed in {} ms with the serial driver \
+        "logd_flush: pending with a {hint} ms hint, flushed in {} ms with the serial driver \
          stopped",
         took.as_millis()
     );

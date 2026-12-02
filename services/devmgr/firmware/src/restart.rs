@@ -35,6 +35,7 @@ use ipc::procmgr_errors;
 use syscall_abi::EXIT_FAULT_BASE;
 
 use crate::binding::{RecordKeys, Source, decl_rank};
+use crate::pci_records::{PciRecords, RecordState};
 use crate::served::{Lookup, Served};
 
 /// A device record: a PCI record or a platform record, by its index in its
@@ -219,6 +220,23 @@ pub fn same_driver(
     decl.name == *name
         && decl.interrupt == interrupt
         && decl_rank(decl, Source::DriversDir, record).is_some()
+}
+
+/// Whether a start of a driver again on `record`, a restart's or a retry's,
+/// is made: the record is still bound, by `pci` for a PCI record and by
+/// `platform`, the platform records' states in record order, for a platform
+/// record. A record removed while its start was pending (a hotplug removal)
+/// is not, so no step of the start, the read of the drivers directory's index
+/// first, is made for it.
+#[must_use]
+pub fn record_still_bound(record: RecordId, pci: &PciRecords, platform: &[RecordState]) -> bool
+{
+    let state = match record
+    {
+        RecordId::Pci(index) => pci.state(index),
+        RecordId::Platform(index) => platform.get(index).copied(),
+    };
+    state == Some(RecordState::Bound)
 }
 
 /// Retries devmgr makes of one driver start whose create, or whose verified
@@ -425,6 +443,7 @@ mod tests
 
     use super::*;
     use crate::binding::PciIdentity;
+    use crate::pci_records::tests::function;
 
     const DIR: &[u8] = b"/services/drivers";
     const FAULT: u64 = EXIT_FAULT_BASE + 14;
@@ -818,5 +837,33 @@ mod tests
         left.sort_unstable();
         assert_eq!(left, [1, 3]);
         assert!(held.is_empty());
+    }
+
+    #[test]
+    fn a_start_again_is_made_only_on_a_record_still_bound()
+    {
+        let mut pci = PciRecords::new(vec![
+            function((0, 0, 1, 0), 1, None),
+            function((0, 0, 2, 0), 1, None),
+            function((0, 0, 3, 0), 1, None),
+        ])
+        .expect("states allocated");
+        assert!(pci.mark_bound(0));
+        assert!(pci.mark_bound(1));
+        assert!(pci.remove(1));
+        assert!(record_still_bound(RecordId::Pci(0), &pci, &[]));
+        assert!(
+            !record_still_bound(RecordId::Pci(1), &pci, &[]),
+            "removed while its restart was pending"
+        );
+        assert!(!record_still_bound(RecordId::Pci(2), &pci, &[]), "unbound");
+        assert!(
+            !record_still_bound(RecordId::Pci(3), &pci, &[]),
+            "past the last record"
+        );
+        let platform = [RecordState::Bound, RecordState::Removed];
+        assert!(record_still_bound(RecordId::Platform(0), &pci, &platform));
+        assert!(!record_still_bound(RecordId::Platform(1), &pci, &platform));
+        assert!(!record_still_bound(RecordId::Platform(2), &pci, &platform));
     }
 }

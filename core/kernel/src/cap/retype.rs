@@ -1315,7 +1315,7 @@ pub fn boot_retype_body<T>(seed: &MemoryObject, body: T) -> NonNull<KernelObject
     let Ok(offset) = retype_allocate(seed, bytes)
     else
     {
-        crate::fatal("Phase 7: seed Memory cap too small for boot mint");
+        crate::fatal("seed Memory cap too small for boot mint");
     };
     // An offset `retype_allocate` returned lies inside the seed's RAM region,
     // so the sum cannot wrap.

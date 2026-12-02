@@ -245,7 +245,7 @@ impl<W: PhysWindow> BuddyAllocator<W>
         if !self.populated
         {
             #[cfg(not(test))]
-            crate::fatal("buddy: allocation before the allocator is populated (Phase 3)");
+            crate::fatal("buddy: allocation before the allocator is populated");
             #[cfg(test)]
             return None;
         }

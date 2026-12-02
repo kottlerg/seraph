@@ -20,6 +20,7 @@ use std::fmt::{self, Write as _};
 use bench::{IDLE_HALTS, Unit, parse_line};
 
 use crate::error::{Result, bail, ensure};
+use crate::host_lock::REFERENCE_CLOCKSOURCE;
 use crate::timing::TRAILER_PREFIX;
 
 crate::argparse::value_enum! {
@@ -104,6 +105,9 @@ pub struct RunLog
     pub icount: bool,
     /// The trailer's `outcome=`.
     pub outcome: String,
+    /// The trailer's `clocksource=`: the host kernel's clocksource when the
+    /// run ended; `None` in a log saved before the trailer recorded it.
+    pub clocksource: Option<String>,
     /// Each result line's measurement, unit, p50 and `idle_halts=` extra,
     /// `None` for a line without one.
     pub lines: Vec<(Key, Unit, u64, Option<u64>)>,
@@ -149,6 +153,7 @@ pub fn parse_run(text: &str) -> Result<RunLog>
         accel: field("accel")?,
         icount: fields.get("icount") == Some(&"on"),
         outcome: field("outcome")?,
+        clocksource: fields.get("clocksource").map(|s| (*s).to_string()),
         lines: Vec::new(),
         failed: Vec::new(),
     };
@@ -291,8 +296,9 @@ pub struct RunSet
 /// # Errors
 /// No run, runs of two architectures, a run that did not pass, a run of the
 /// other mode (icount mode takes `icount=on` runs; host mode takes `x86_64`
-/// runs under a native accelerator), no result line in any run, or a
-/// measurement whose unit differs between runs.
+/// runs under a native accelerator, on a host whose clocksource was
+/// `REFERENCE_CLOCKSOURCE`), no result line in any run, or a measurement
+/// whose unit differs between runs.
 pub fn gather(mode: BenchMode, runs: &[RunLog]) -> Result<RunSet>
 {
     let Some(first) = runs.first()
@@ -331,6 +337,7 @@ pub fn gather(mode: BenchMode, runs: &[RunLog]) -> Result<RunSet>
                     if run.icount { "on" } else { "off" }
                 );
                 ensure!(run.arch == "x86_64", "host mode measures x86_64 only");
+                check_clocksource(n, run.clocksource.as_deref())?;
             }
         }
         let suites: BTreeSet<&str> = run
@@ -390,6 +397,27 @@ pub fn gather(mode: BenchMode, runs: &[RunLog]) -> Result<RunSet>
         failed,
         idled,
     })
+}
+
+/// Refuse host-mode run `n` unless the host's clocksource was
+/// `REFERENCE_CLOCKSOURCE` when it ended: on another, KVM keeps no stable
+/// guest TSC, and the run's times read that state
+/// (`crate::host_lock::REFERENCE_CLOCKSOURCE`).
+fn check_clocksource(n: usize, clocksource: Option<&str>) -> Result<()>
+{
+    match clocksource
+    {
+        Some(REFERENCE_CLOCKSOURCE) => Ok(()),
+        Some(other) => bail!(
+            "run {n} ran on host clocksource {other}, not {REFERENCE_CLOCKSOURCE}: the host \
+             kernel had marked its TSC unstable, so its times read that state; measure again \
+             after the host reboots"
+        ),
+        None => bail!(
+            "run {n}'s trailer records no clocksource=, so whether the host kept time on \
+             {REFERENCE_CLOCKSOURCE} is unknown: measure again with this xtask"
+        ),
+    }
 }
 
 /// One line of a baseline file: a measurement's unit and stored p50.
@@ -1194,7 +1222,7 @@ mod tests
     {
         let text = format!(
             "{}\n{TRAILER_PREFIX}arch=riscv64 cpus={cpus} accel=tcg icount={icount} run=1 \
-             outcome=PASS wall_s=1.0\n",
+             outcome=PASS wall_s=1.0 clocksource=tsc\n",
             body.join("\n")
         );
         parse_run(&text).unwrap()
@@ -2011,5 +2039,35 @@ mod tests
         assert_eq!(all[&key("kept", "", 4)], 300);
         assert_eq!(all[&other], 4000);
         assert_eq!(all.len(), 3);
+    }
+
+    // Defect caught: a host-mode comparison or rewrite taking runs measured
+    // while the host kept time on another clocksource than the TSC, or runs
+    // whose trailer does not say.
+    #[test]
+    fn host_mode_refuses_a_run_off_the_reference_clocksource_or_one_that_does_not_say()
+    {
+        let run = |clocksource: Option<&str>| {
+            let mut run = log(4, "off", &[line("a", 4, 300)]);
+            run.arch = "x86_64".to_string();
+            run.accel = "kvm".to_string();
+            run.clocksource = clocksource.map(str::to_string);
+            run
+        };
+        gather(BenchMode::Host, &[run(Some("tsc"))]).unwrap();
+        let off = gather(BenchMode::Host, &[run(Some("tsc")), run(Some("acpi_pm"))])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            off.contains("run 2 ran on host clocksource acpi_pm"),
+            "{off}"
+        );
+        let unsaid = gather(BenchMode::Host, &[run(None)])
+            .unwrap_err()
+            .to_string();
+        assert!(unsaid.contains("records no clocksource="), "{unsaid}");
+        let mut icount = log(1, "on", &[line("a", 1, 100)]);
+        icount.clocksource = None;
+        gather(BenchMode::Icount, &[icount]).unwrap();
     }
 }

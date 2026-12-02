@@ -225,6 +225,63 @@ pub(crate) fn check_init_logd_window(log: &str) -> Result<usize>
     bail!("no line of {INIT_LOGD}'s reads {INIT_LOGD_LAST:?}");
 }
 
+/// The words of svcmgr's line that it launched the serial clients, which name
+/// why its wait for the log sink ended (`svcmgr_defs::serial_clients`).
+/// Kept in sync with `services/svcmgr/src/main.rs`.
+const SERIAL_CLIENTS_RELEASED: &str = "serial clients released: ";
+
+/// The reason in svcmgr's line when the log sink's signal ended the wait.
+const RELEASED_BY_SIGNAL: &str = "log sink open";
+
+/// Check that svcmgr launched the serial clients of `log`, a boot's serial
+/// log, on the log sink's signal that its console writers are open: its one
+/// [`SERIAL_CLIENTS_RELEASED`] line reads [`RELEASED_BY_SIGNAL`], not that no
+/// log sink runs nor that the bound passed, and follows init-logd's last line,
+/// [`INIT_LOGD_LAST`], so a log sink had taken the console over
+/// (`docs/console-model.md` § Ownership across the boot lifecycle, item 4).
+pub(crate) fn check_serial_clients_release(log: &str) -> Result<()>
+{
+    let mut handed_over = false;
+    for (number, line) in (1usize..).zip(log.lines().map(|l| l.trim_end_matches('\r')))
+    {
+        let Some((name, text)) = console_line(line)
+        else
+        {
+            continue;
+        };
+        if name == Some(INIT_LOGD) && text == INIT_LOGD_LAST
+        {
+            handed_over = true;
+            continue;
+        }
+        let Some(reason) = text.strip_prefix(SERIAL_CLIENTS_RELEASED)
+        else
+        {
+            continue;
+        };
+        if name != Some("svcmgr")
+        {
+            continue;
+        }
+        if reason != RELEASED_BY_SIGNAL
+        {
+            bail!(
+                "log line {number}: svcmgr launched the serial clients without the log sink's signal: {:?}",
+                excerpt(line)
+            );
+        }
+        if !handed_over
+        {
+            bail!(
+                "log line {number}: svcmgr launched the serial clients before {INIT_LOGD}'s last line: {:?}",
+                excerpt(line)
+            );
+        }
+        return Ok(());
+    }
+    bail!("no line of svcmgr's reads {SERIAL_CLIENTS_RELEASED:?}");
+}
+
 /// `line` after a leading `[<digits>.<6 digits>] ` stamp, its seconds
 /// right-aligned with spaces or not.
 fn strip_stamp(line: &str) -> Option<&str>
@@ -499,5 +556,38 @@ mod tests
         let body = vec!["[1.000100] INFO   [svctest] whole-lines t=0 n=0 len=4 abc".to_string()];
         let err = check_log(&window(&body, 1, 1), TAG).unwrap_err();
         assert!(format!("{err}").contains("cut numbered line"), "{err}");
+    }
+
+    fn released(reason: &str) -> String
+    {
+        init_logd_window(&[&format!(
+            "[1.000000] INFO   [svctest] serial clients released: {reason}"
+        )]) + &format!("\r\n[2.100000] INFO   [svcmgr] serial clients released: {reason}\r\n")
+    }
+
+    // Defect caught: svcmgr launching the serial clients without waiting for
+    // the log sink, which prints no release line (#1861), or ending the wait
+    // by its bound or for want of a log sink, all read as the order kept.
+    #[test]
+    fn the_serial_clients_are_released_by_the_log_sinks_signal()
+    {
+        check_serial_clients_release(&released("log sink open")).unwrap();
+        for reason in ["no log sink runs", "no log sink open signal in 8000 ms"]
+        {
+            let err = check_serial_clients_release(&released(reason)).unwrap_err();
+            assert!(
+                format!("{err}").contains("without the log sink's signal"),
+                "{err}"
+            );
+        }
+        let err = check_serial_clients_release(&init_logd_window(&[])).unwrap_err();
+        assert!(format!("{err}").contains("no line of svcmgr's"), "{err}");
+        let early = "[1.000000] INFO   [svcmgr] serial clients released: log sink open\n\
+                     [2.000000] INFO   [init-logd] handover complete; init-logd thread exiting\n";
+        let err = check_serial_clients_release(early).unwrap_err();
+        assert!(
+            format!("{err}").contains("before init-logd's last line"),
+            "{err}"
+        );
     }
 }

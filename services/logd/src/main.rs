@@ -136,6 +136,11 @@ struct BootCaps
     /// wall clock once ([`read_wall_clock`]). Zero leaves the boot wall
     /// offset unknown.
     timed: u64,
+    /// A signal-only Notification svcmgr waits on, which logd signals once its
+    /// sinks are open ([`signal_sink_open`]): svcmgr launches the services
+    /// that write the console through the serial driver only then. Zero
+    /// signals nothing.
+    sink_open: u64,
 }
 
 fn bootstrap_caps(creator_endpoint: u64, ipc_buf: *mut u64) -> Option<BootCaps>
@@ -156,7 +161,8 @@ fn bootstrap_caps(creator_endpoint: u64, ipc_buf: *mut u64) -> Option<BootCaps>
         fb_class,
         kernel_log,
         timed,
-    ] = unsafe { ipc::bootstrap::request_slots::<7>(creator_endpoint, ipc_buf) }.ok()?;
+        sink_open,
+    ] = unsafe { ipc::bootstrap::request_slots::<8>(creator_endpoint, ipc_buf) }.ok()?;
     if log_ep_recv == 0
     {
         return None;
@@ -169,6 +175,7 @@ fn bootstrap_caps(creator_endpoint: u64, ipc_buf: *mut u64) -> Option<BootCaps>
         fb_class,
         kernel_log,
         timed,
+        sink_open,
     })
 }
 
@@ -326,6 +333,7 @@ fn main() -> !
         // release reached it, and holding longer would only lose the lines):
         // the sinks write the journal from here on.
         let _ = owned(open_output);
+        signal_sink_open(caps.sink_open);
 
         let mut buf = SerialFmt::new();
         let _ = write!(
@@ -342,6 +350,7 @@ fn main() -> !
         // the prior instance is not recoverable. No init-logd writes the UART,
         // so the sinks write at once.
         let _ = owned(open_output);
+        signal_sink_open(caps.sink_open);
         self_log("started (restart); no handover source, serving fresh");
     }
 
@@ -3675,6 +3684,25 @@ fn open_output(st: &mut LogdState)
 {
     st.open = true;
 }
+
+/// Tell svcmgr, through its Notification `sink_open` (bootstrap slot 7), that
+/// the sinks are open: no init-logd writes the UART any more, so svcmgr may
+/// launch the services that write the console through the serial driver
+/// (`services/svcmgr/docs/service-definitions.md` § Launch order). Then drop
+/// the cap, which has no other use. `0` signals nothing.
+fn signal_sink_open(sink_open: u64)
+{
+    if sink_open == 0
+    {
+        return;
+    }
+    let _ = syscall::notification_send(sink_open, SINK_OPEN_BIT);
+    let _ = syscall::cap_delete(sink_open);
+}
+
+/// The bit logd signals svcmgr's Notification with ([`signal_sink_open`]);
+/// svcmgr reads any bit as the signal.
+const SINK_OPEN_BIT: u64 = 1;
 
 /// How long each call of a [`write_line`] may wait for its answer.
 #[derive(Clone, Copy)]

@@ -944,6 +944,7 @@ version = "0.1.5"
 dependencies = [
  "death-set",
  "ipc",
+ "logd-codec",
  "namespace-protocol",
  "objsig",
  "process-abi",

@@ -284,6 +284,11 @@ fn boot(ctx: &Context, args: &CaseArgs, layout: DiskLayout) -> Result<()>
                 .map(|_| ())
                 .context("terminal interactive test: init-logd's window holds a torn line")
         })
+        .and_then(|()| {
+            crate::whole_lines::check_serial_clients_release(&test.log).context(
+                "terminal interactive test: the terminal launched without the log sink's signal",
+            )
+        })
         .map_err(|e| explain_exit(e, &mut child, stderr.as_mut()));
 
     let _ = child.kill();

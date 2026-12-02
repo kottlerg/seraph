@@ -73,6 +73,10 @@ ipc = { path = "../shared/ipc" }
 [dev-dependencies]
 # The normalized exception codes crash_check's tests build reports with.
 syscall-abi = { path = "../abi/syscall" }
+# svcmgr's configuration directories (`SERVICES_DIR`, `class::CLASSES_DIR`),
+# which the classifier's test ties its copies of the paths to; a test-only
+# dependency, so the xtask binary is not rebuilt when the crate changes.
+svcmgr-defs = { path = "../services/svcmgr/svc-defs" }
 
 [lints]
 workspace = true

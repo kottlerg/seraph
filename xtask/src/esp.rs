@@ -79,6 +79,10 @@ crate::argparse::value_enum! {
         /// steps 6 and 7 whatever its memory map's size.
         #[value(name = "mapredo")]
         MapRedo,
+        /// `\EFI\seraph\nopstore`: the bootloader reserves no persistent-store
+        /// region.
+        #[value(name = "nopstore")]
+        NoPstore,
     }
 }
 
@@ -1002,8 +1006,9 @@ mod tests
                 .filter(|knob| knob_path(ctx, *knob).is_file())
                 .collect()
         };
-        set_knobs(&ctx, &[Knob::NoKaslr, Knob::MapRedo]).unwrap();
-        assert_eq!(staged(&ctx), [Knob::NoKaslr, Knob::MapRedo]);
+        set_knobs(&ctx, &[Knob::NoKaslr, Knob::MapRedo, Knob::NoPstore]).unwrap();
+        assert_eq!(staged(&ctx), [Knob::NoKaslr, Knob::MapRedo, Knob::NoPstore]);
+        assert_eq!(Knob::NoPstore.name(), "nopstore");
         set_knobs(&ctx, &[Knob::MapRedo]).unwrap();
         assert_eq!(staged(&ctx), [Knob::MapRedo]);
         set_knobs(&ctx, &[]).unwrap();

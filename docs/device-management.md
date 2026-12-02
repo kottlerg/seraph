@@ -895,7 +895,7 @@ devmgr loads driver binaries from one of two places:
   [`services/svcmgr/docs/ipc-interface.md`](../services/svcmgr/docs/ipc-interface.md). Devmgr
   replies SUCCESS before doing any spawn work so svcmgr never blocks on driver bring-up; the actual
   walk + verified reads + `CREATE_PROCESS` + bootstrap rounds, and the settle of those drivers, run
-  on devmgr's control thread after `ipc_reply`, while its registry workers go on serving; a query
+  on devmgr's control thread after the reply, while its registry workers go on serving; a query
   that would find no driver waits until the settle has ended. The spawn is at-most-once per boot,
   apart from the restart of a served driver that dies, which devmgr serves at the class's next
   ordinal ([Driver Restart](../services/devmgr/docs/responsibilities.md#driver-restart)), and the

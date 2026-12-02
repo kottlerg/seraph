@@ -1491,9 +1491,11 @@ impl Registry
             // Idempotent re-send: keep the originals, drop the new ones.
             release();
         }
-        reply_status(ipc::devmgr_errors::SUCCESS, ipc_buf);
+        reply.set_status(ipc::devmgr_errors::SUCCESS);
         if installed
         {
+            // SAFETY: ipc_buf is this worker's registered IPC buffer.
+            unsafe { reply.flush(self.endpoint, ipc_buf) };
             self.signal_jobs();
         }
     }
@@ -1731,7 +1733,9 @@ impl Registry
             refuse(ipc::devmgr_errors::INVALID_REQUEST);
             return;
         }
-        reply_status(ipc::devmgr_errors::SUCCESS, ipc_buf);
+        reply.set_status(ipc::devmgr_errors::SUCCESS);
+        // SAFETY: ipc_buf is this worker's registered IPC buffer.
+        unsafe { reply.flush(self.endpoint, ipc_buf) };
         self.signal_jobs();
     }
 }
@@ -1801,69 +1805,58 @@ fn instance_ordinal(msg: &IpcMessage) -> Option<usize>
     usize::try_from(msg.words().get(1).copied().unwrap_or(0)).ok()
 }
 
-/// `QUERY_DEVICE_INFO` handler, on a settle batch's driver endpoint: reply
-/// the catalog entry the caller's badge names (badge == entry index + 1), or
-/// `INVALID_REQUEST` when it names none or one that carries no startup info.
-fn reply_device_info(catalog: &DeviceCatalog, msg: &IpcMessage, ipc_buf: *mut u64)
+/// `QUERY_DEVICE_INFO` handler, on a settle batch's driver endpoint: set in
+/// `reply` the catalog entry the caller's badge names (badge == entry
+/// index + 1), or `INVALID_REQUEST` when it names none or one that carries
+/// no startup info.
+fn reply_device_info(catalog: &DeviceCatalog, msg: &IpcMessage, reply: &mut Reply)
 {
     let dev_idx = usize::try_from(msg.badge.wrapping_sub(1)).unwrap_or(usize::MAX);
     if msg.word(0) != u64::from(ipc::DEVMGR_LABELS_VERSION)
     {
-        reply_status(ipc::devmgr_errors::LABEL_VERSION_MISMATCH, ipc_buf);
+        return reply.set_status(ipc::devmgr_errors::LABEL_VERSION_MISMATCH);
     }
-    else if let Some(entry) = catalog
+    let Some(entry) = catalog
         .entries
         .get(dev_idx)
         .filter(|e| e.kind != NO_INFO_KIND)
-    {
-        // Reply schema: word[0] = kind, word[1] = version, word[2] =
-        // byte_len, word[3..] = payload bytes packed contiguously as u64.
-        // Devmgr does not interpret the payload — driver-side deserialise.
-        let byte_len = entry.byte_len as usize;
-        let word_count = byte_len.div_ceil(8);
-        let mut words = [0u64; 3 + MAX_DEVICE_INFO_PAYLOAD / 8];
-        words[0] = u64::from(entry.kind);
-        words[1] = u64::from(entry.version);
-        words[2] = u64::from(entry.byte_len);
-        let Some(payload) = entry.payload.get(..byte_len)
-        else
-        {
-            reply_status(ipc::devmgr_errors::INVALID_REQUEST, ipc_buf);
-            return;
-        };
-        for (word, chunk) in words.iter_mut().skip(3).zip(payload.chunks(8))
-        {
-            let mut buf = [0u8; 8];
-            for (b, &c) in buf.iter_mut().zip(chunk)
-            {
-                *b = c;
-            }
-            *word = u64::from_le_bytes(buf);
-        }
-        let Some(used) = words.get(..word_count.saturating_add(3))
-        else
-        {
-            reply_status(ipc::devmgr_errors::INVALID_REQUEST, ipc_buf);
-            return;
-        };
-        let reply = IpcMessage::builder(ipc::devmgr_errors::SUCCESS)
-            .words(0, used)
-            .build();
-        // SAFETY: ipc_buf is the registered IPC buffer.
-        let _ = unsafe { ipc::ipc_reply(&reply, ipc_buf) };
-    }
     else
     {
-        reply_status(ipc::devmgr_errors::INVALID_REQUEST, ipc_buf);
+        return reply.set_status(ipc::devmgr_errors::INVALID_REQUEST);
+    };
+    // Reply schema: word[0] = kind, word[1] = version, word[2] =
+    // byte_len, word[3..] = payload bytes packed contiguously as u64.
+    // Devmgr does not interpret the payload — driver-side deserialise.
+    let byte_len = entry.byte_len as usize;
+    let word_count = byte_len.div_ceil(8);
+    let mut words = [0u64; 3 + MAX_DEVICE_INFO_PAYLOAD / 8];
+    words[0] = u64::from(entry.kind);
+    words[1] = u64::from(entry.version);
+    words[2] = u64::from(entry.byte_len);
+    let Some(payload) = entry.payload.get(..byte_len)
+    else
+    {
+        return reply.set_status(ipc::devmgr_errors::INVALID_REQUEST);
+    };
+    for (word, chunk) in words.iter_mut().skip(3).zip(payload.chunks(8))
+    {
+        let mut buf = [0u8; 8];
+        for (b, &c) in buf.iter_mut().zip(chunk)
+        {
+            *b = c;
+        }
+        *word = u64::from_le_bytes(buf);
     }
-}
-
-/// Send a bodyless status reply (no caps) on the current request.
-fn reply_status(code: u64, ipc_buf: *mut u64)
-{
-    let reply = IpcMessage::new(code);
-    // SAFETY: ipc_buf is the registered IPC buffer.
-    let _ = unsafe { ipc::ipc_reply(&reply, ipc_buf) };
+    let Some(used) = words.get(..word_count.saturating_add(3))
+    else
+    {
+        return reply.set_status(ipc::devmgr_errors::INVALID_REQUEST);
+    };
+    reply.set(
+        IpcMessage::builder(ipc::devmgr_errors::SUCCESS)
+            .words(0, used)
+            .build(),
+    );
 }
 
 /// `QUERY_ACPI_TABLE` handler: locate the requested ACPI table and reply

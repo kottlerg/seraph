@@ -62,6 +62,10 @@ A machine's floor above the store's is fatal (`BootError::FloorAboveStore`), and
 malformed variable (`BootError::FloorMalformed`), before any object is loaded; a read the
 firmware fails is one warning, and the boot runs on the store's floor.
 
+Next, before any other allocation of the boot but the buffer of the entry memory-map snapshot,
+the bootloader reserves the persistent-store region (§ Persistent store below), unless the
+`\EFI\seraph\nopstore` knob is present.
+
 Detail: [uefi-environment.md](uefi-environment.md)
 
 ### Step 2: Load Bootstrap Bundle
@@ -370,7 +374,7 @@ Pointer and resource-address fields hold physical addresses; `init_image` carrie
 unbiased link virtual addresses, and the only kernel virtual addresses are the
 KASLR-biased `kernel_virtual_base` and `direct_map_base`, which the kernel scrubs from
 this donated page after consuming them. The `version` field is set to
-`BOOT_PROTOCOL_VERSION` (currently `25`). Fields are populated as follows:
+`BOOT_PROTOCOL_VERSION` (currently `26`). Fields are populated as follows:
 
 | Field | Source |
 |---|---|
@@ -397,6 +401,7 @@ this donated page after consuming them. The `version` field is set to
 | `vmgenid_paddr` | Physical address of the 16-byte ACPI VMGENID GUID (QEMU VMGENID SSDT scan in step 9, run wherever an RSDP is present; only x86-64 QEMU wires the device today; see [firmware-parsing.md](firmware-parsing.md)); zero when absent. |
 | `direct_map_base` | KASLR-chosen direct-map virtual base — a 1 GiB-aligned base at or above the paging mode's kernel-half floor, chosen in step 9 from the KASLR entropy and the final memory map. A KASLR secret; the kernel scrubs it at Phase 5, after its Phase-3 consumers have run. |
 | `kaslr_flags` | `KASLR_*` status bits: which layout dimensions were randomized, the entropy source, and any skip reason (knob / window-limited); `KASLR_IMAGE_RANDOMIZED` marks a slide drawn from entropy whichever slot it selected, so an `ET_EXEC` image with entropy carries its source bits with that bit clear. Zero means an entirely un-randomized layout. |
+| `pstore` | The persistent-store region reserved in step 1 (§ Persistent store): its physical base, `PSTORE_REGION_BYTES`, and `PSTORE_FRESH` when it was placed at a base no earlier boot recorded; all zero when none was reserved |
 
 All arrays pointed to by `BootInfo` fields reside in bootloader `EfiLoaderData`
 allocations, which the translated memory map marks as `Loaded`, ensuring they survive
@@ -429,6 +434,59 @@ chooses to reclaim it ([memory-map.md](memory-map.md)).
 Slices within `BootInfo` (`memory_map`, `modules`, `mmio_apertures`, `reclaim_ranges`) point to
 separately allocated physical regions. These regions must also remain readable until
 the kernel has consumed them.
+
+---
+
+## Persistent store
+
+The persistent-store region is `PSTORE_REGION_BYTES` (64 KiB) of RAM that the bootloader
+reserves at the same physical base on every boot, so that what one boot writes there can be read
+by the next after a warm reset, which leaves RAM as it was. The kernel owns its first page, a
+header holding a boot count; the rest is for the system log's previous-boot record
+([initialization.md § Phase 7](../../kernel/docs/initialization.md#phase-7-capability-system)).
+The bootloader never writes the region's bytes.
+
+The base is remembered in the UEFI variable `SeraphPstore` under the Seraph vendor GUID: eight
+bytes, the base little-endian, with exactly the attributes non-volatile and boot-services access
+([uefi-environment.md](uefi-environment.md) § Variable Services). Without runtime access, no
+operating system can set it. `pstore::reserve` runs before any other allocation of the boot but
+one: the buffer of the memory-map snapshot that `efi_main` takes at entry
+([firmware-parsing.md](firmware-parsing.md) § Table Bounds), which the firmware places
+(`AllocateAnyPages`). That buffer is the only allocation of the boot that can hold the base an
+earlier boot recorded, and only a base the `AllocateAnyPages` fallback below chose, in which case
+the region is placed afresh. The reservation runs as follows:
+
+1. It reads the variable. Another length, other attributes, or a base that is zero, not
+   page-aligned, or wraps the address space is ignored and later overwritten.
+2. With a recorded base, it asks the firmware for the region at that base
+   (`AllocatePages(AllocateAddress)`, `EfiLoaderData`). When the firmware gives it, the region
+   is kept, and nothing is written.
+3. Otherwise it places the region afresh, records the new base in the variable, and reports the
+   region fresh (`PSTORE_FRESH`): no earlier boot's bytes are in it, and the kernel zeroes it.
+   It reads the firmware's memory map, takes the largest run of conventional memory, and asks
+   for the region 64 MiB above the run's base (`pstore::PLACEMENT_OFFSET`), or at the run's
+   middle in a run under 128 MiB, rounded down to a multiple of 64 KiB (`pstore::placement`,
+   `AllocateAddress`); when the firmware refuses that, it reserves the region anywhere
+   (`AllocateAnyPages`). Firmware takes its own pages from the ends of free memory, EDK2
+   top-down from the top of the highest run and at fixed addresses low in RAM, and a page it takes
+   and frees on a later boot, before the bootloader runs, does not keep its bytes (OVMF overwrites
+   it on every boot at the top, where `AllocateAnyPages` puts the region). The offset keeps the
+   region clear of both ends, and keeps the rest of the run above it in one piece, the largest
+   piece of RAM the kernel hands out
+   ([initialization.md § Phase 7](../../kernel/docs/initialization.md#phase-7-capability-system)),
+   which a region in the run's middle would halve.
+4. When the firmware gives no pages, or refuses the variable write, the boot has no region: the
+   pages of a refused write are freed, since the next boot could not find them. Neither stops the
+   boot.
+
+Each outcome is one console line under the `pstore:` topic. The size never comes from the
+variable. The region is `EfiLoaderData`, so the memory map reports it as `Loaded`, and the kernel
+keeps it out of the RAM it hands out ([memory-map.md](memory-map.md)).
+
+The presence-only knob `\EFI\seraph\nopstore` (staged by `cargo xtask mkdisk --knob nopstore`)
+switches the reservation off: no variable is read or written, an existing one is left as it is,
+`BootInfo.pstore` is all zero, and the system runs with no region. The knob is unsigned, so whoever
+can write the ESP can switch the region off; that costs a diagnostic, not a protection.
 
 ---
 

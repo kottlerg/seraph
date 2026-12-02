@@ -237,8 +237,10 @@ fn run_capped(
 /// Run `command` in a process group of its own until it ends, its exit
 /// status, or until `stop`, polled every [`CAP_POLL`], gives a reason:
 /// then every process of the group is sent `SIGKILL` before the command's
-/// own process is reaped, and the reason is returned. A failed kill of the
-/// group is an error, since the group may still run.
+/// own process is reaped, and the reason is returned. A kill that finds no
+/// process of the group (`ESRCH`; a host may skip the command's process
+/// once it has ended unreaped) leaves nothing running; any other failed kill
+/// of the group is an error, since the group may still run.
 fn run_until(
     command: &mut Command,
     stop: &dyn Fn() -> Option<Stop>,
@@ -254,8 +256,7 @@ fn run_until(
         if let Some(why) = stop()
         {
             // The group's id is the child's pid, negated for `kill` to name
-            // the group. The child is not reaped yet, so the group still
-            // exists.
+            // the group.
             let group = i32::try_from(child.id())
                 .ok()
                 .and_then(i32::checked_neg)
@@ -263,9 +264,9 @@ fn run_until(
             // SAFETY: `kill` takes two integers and touches no memory of
             // this process.
             let sent = unsafe { crate::sys::unix::kill(group, crate::sys::unix::SIGKILL) };
-            if sent != 0
+            let error = std::io::Error::last_os_error();
+            if sent != 0 && error.raw_os_error() != Some(crate::sys::unix::ESRCH)
             {
-                let error = std::io::Error::last_os_error();
                 let _ = child.kill();
                 child.wait()?;
                 bail!("killing the process group {}: {error}", child.id());

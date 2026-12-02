@@ -47,6 +47,9 @@ pub mod unix
     /// `SIGKILL`: 9 on every Unix.
     pub const SIGKILL: c_int = 9;
 
+    /// `ESRCH` (no such process): 3 on every host this module names.
+    pub const ESRCH: c_int = 3;
+
     /// `SIG_ERR`: `(sighandler_t)-1` on every Unix.
     pub const SIG_ERR: usize = usize::MAX;
 

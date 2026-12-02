@@ -29,8 +29,7 @@ thread's. The rules a server's threads follow, whether or not they use this crat
 The gate exists because a spawned thread's start in the runtime can wait on procmgr
 ([runtime/ruststd/README.md](../../runtime/ruststd/README.md) § Thread registration). A service
 procmgr may be waiting on spawns its workers while something else still serves its endpoint, and
-opens the gate when it takes the endpoint over, as logd does
-([logd IPC Interface](../../services/logd/docs/ipc-interface.md) § Receive pool).
+opens the gate when it takes the endpoint over.
 
 The crate spawns `std` threads and reads each thread's page through `std::os::seraph`, so its
 contents compile only for seraph and no host test reaches them; svctest's `recv_pool` phase
@@ -55,7 +54,6 @@ shared/recv-pool/
 | Document | Content |
 |---|---|
 | [docs/ipc-design.md](../../docs/ipc-design.md) | Multi-threaded servers, the call/reply binding, and the receive-failure policy |
-| [services/logd/docs/ipc-interface.md](../../services/logd/docs/ipc-interface.md) | logd's receive pool |
 | [services/procmgr/README.md](../../services/procmgr/README.md) | procmgr's request workers (§ Concurrency) |
 
 ---

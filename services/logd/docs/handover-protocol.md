@@ -64,14 +64,14 @@ under the sender's name ([`ipc-interface.md`](ipc-interface.md)
 
 logd creates its death-notification `EventQueue` and registers it with procmgr
 (`REGISTER_DEATH_EQ`) before it issues the first `HANDOVER_PULL`. The handover ends with
-init-logd exiting, which lets procmgr reap init; that reap logs, and until logd's receive workers
-start receiving the master log endpoint has no reader. Registering first, while init-logd still
+init-logd exiting, which lets procmgr reap init; that reap logs, and until logd's owner thread
+starts receiving the master log endpoint has no reader. Registering first, while init-logd still
 serves the endpoint and procmgr is not yet reaping init, keeps logd from blocking on procmgr in
 that window, which would deadlock against procmgr blocking on the unread log endpoint. For the same
-reason logd spawns its receive workers before the pull, behind the receive pool's gate: each
-worker's start waits on procmgr's thread registration, and the spawn returns once every worker
-has started ([`ipc-interface.md`](ipc-interface.md) § Receive pool). After the release, logd has
-no further procmgr dependency before it opens the gate, so its workers drain the reap's log line
+reason logd spawns its owner thread before the pull, behind a gate: the thread's start waits on
+procmgr's thread registration, and the spawn returns once it has started
+([`ipc-interface.md`](ipc-interface.md) § Owner thread). After the release, logd has
+no further procmgr dependency before it opens the gate, so its owner drains the reap's log line
 (see [`main.rs`](../src/main.rs)).
 
 Until init-logd acknowledges the release, it writes each line it forwards to the UART directly, byte
@@ -282,8 +282,8 @@ On `RELEASE_ACK` init-logd writes its last line, replies, sets `HANDOVER_COMPLET
 next loop iteration calls `sys_thread_exit`; on `RELEASE_PENDING` real-logd drains again and repeats
 the release, as the previous section describes. A call that runs out of
 `HANDOVER_CALL_TIMEOUT_MS` ends the drain as a failed call does; a restarted logd minted the SEND
-after init-logd exited but before procmgr's reap (its receive workers wait behind the receive
-pool's gate, so no thread receives) ends its transfer with nothing pulled, after at most one bound
+after init-logd exited but before procmgr's reap (its owner thread waits behind the gate, so no
+thread receives) ends its transfer with nothing pulled, after at most one bound
 on the pull and one on the release. A release that runs out may have been taken, and init-logd
 may have answered it, acknowledged or deferred, after the expiry, so real-logd does not take it as
 unreached: it drains again, and releases again if init-logd answers any call of that drain. An

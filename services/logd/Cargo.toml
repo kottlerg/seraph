@@ -22,8 +22,6 @@ logd-codec = { path = "codec" }
 # The sender slots and their bounded history, extracted so they are
 # host-testable.
 logd-slot-table = { path = "slot-table" }
-# The worker pool that receives on the master log endpoint.
-recv-pool = { path = "../../shared/recv-pool" }
 syscall = { path = "../../shared/syscall" }
 syscall-abi = { path = "../../abi/syscall" }
 

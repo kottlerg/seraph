@@ -538,7 +538,7 @@ or the restart fails), since no receiver is left to take them. Before it writes
 them it tells its log client that the receiver restarted
 (`std::os::seraph::log::receiver_restarted`): a line svcmgr wrote while the dead
 instance received nothing, as when it died in its handover from init-logd before its
-receive workers started, timed out and left svcmgr's later calls at the short bound,
+owner thread started receiving, timed out and left svcmgr's later calls at the short bound,
 which the new instance's start outlasts, so the held lines would be dropped. The one line
 written before the respawn is a first launch's death before its bootstrap
 request (§ Death detection), which init-logd, still serving the endpoint,

@@ -858,9 +858,9 @@ own, and neither spawn can deadlock with such a request:
   helper that walks `QUERY_LIVE_PROCESSES` after its death queue may have dropped a post
   ([services/logd/docs/ipc-interface.md](../../services/logd/docs/ipc-interface.md) § Death-queue
   resync). The helper registers as every spawned thread does. It exists to call procmgr: its
-  registration waits on procmgr exactly as its query would, while logd's receive workers, which
-  serve procmgr's write, go on without it. Those workers, logd's first spawned threads, register
-  before logd opens its receive pool, and logd waits for each to start (§ Receive pool there).
+  registration waits on procmgr exactly as its query would, while logd's owner thread, which
+  serves procmgr's write, goes on without it. That thread, logd's first spawned thread, registers
+  before logd opens its gate, and logd waits for it to start (§ Owner thread there).
   procmgr writes lines serving a registration as it does serving any request: those of the checks
   a worker makes before each request (a crash service gone, a debugger gone, a crash binding not
   restored, and a refused `CSpace` top-up, once per streak of refusals;

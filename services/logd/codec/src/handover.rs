@@ -341,7 +341,7 @@ pub fn encode_done() -> IpcMessage
 /// its reply together. A restarted logd is minted the handover SEND until
 /// procmgr reports init reaped, which follows init-logd's exit by the reap's
 /// own steps; a logd started in between calls an endpoint no thread receives
-/// on (its own receive workers wait behind their gate), and the bound ends
+/// on (its own owner thread waits behind its gate), and the bound ends
 /// that call. A tuning bound: it bounds no capacity. It is long enough that
 /// init-logd, which answers each call after the lines queued ahead of it,
 /// answers within it on a loaded system; a call that runs out ends the drain

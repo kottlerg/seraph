@@ -6,8 +6,8 @@
 //! Which entries a logd query page carries (`services/logd/docs/ipc-interface.md`
 //! § Queries): [`slot_page`] for `QUERY_SLOTS`, [`history_page`] for
 //! `QUERY_HISTORY`. Each selects from logd's state, without allocating, the
-//! page after the request's resume point, so a logd receive worker answers a
-//! query from the state logd owns. The pages are built with `ipc::log_query`,
+//! page after the request's resume point, so logd's owner thread answers a
+//! query from the state it holds. The pages are built with `ipc::log_query`,
 //! the wire format the client reads.
 
 use ipc::log_query::{

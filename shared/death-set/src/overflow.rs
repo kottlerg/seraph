@@ -243,7 +243,7 @@ mod tests
     // The defect caught: a watch shared by several takers that misses a
     // dropped post (a count not started again after it reports, so the takes
     // after a drop never reach the ring again; a count compared past the
-    // ring). Takes are serialised, as logd's are under its state lock.
+    // ring). Takes are serialised, as logd's are in its owner thread.
     #[test]
     fn every_dropped_post_is_followed_by_a_take_the_watch_reports()
     {

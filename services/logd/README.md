@@ -34,9 +34,8 @@ under its sender's name, the first after the restart included
   so every pre-existing badged SEND cap continues to work without
   re-derivation or re-registration (see
   [`docs/handover-protocol.md`](docs/handover-protocol.md)). logd
-  receives on it from a pool of worker threads, each on its own IPC
-  buffer page, spawned before the handover pull and receiving after it
-  (see [`docs/ipc-interface.md`](docs/ipc-interface.md) § Receive pool).
+  receives on it from one owner thread, spawned before the handover pull and receiving after it
+  (see [`docs/ipc-interface.md`](docs/ipc-interface.md) § Owner thread).
 
 * **Driver-mediated serial writer.** logd emits received log lines
   and its own diagnostics through the userspace serial driver
@@ -132,8 +131,8 @@ under its sender's name, the first after the restart included
   `LOG_QUERY_AUTHORITY` or `LOG_FOLLOW_AUTHORITY` (`QUERY_SLOTS` and `QUERY_HISTORY` on either),
   which svcmgr mints from its master-log source and publishes seed-only as `logd.query` and
   `logd.follow`. `SINK_LIST` and `SINK_SET` read and set the sinks' settings, and are served only
-  on a SEND badged `LOG_CONTROL_AUTHORITY`, published seed-only as `logd.control`. A receive worker
-  answers them from the state logd owns and calls no other service to do so (see
+  on a SEND badged `LOG_CONTROL_AUTHORITY`, published seed-only as `logd.control`. The owner thread
+  answers them from the state it holds and calls no other service to do so (see
   [`docs/ipc-interface.md`](docs/ipc-interface.md) § Queries, § Subscriptions and § Sink control).
 * **Flush barrier.** `LOG_FLUSH` answers whether the sink that holds the log (serial) has written
   the lines logd had taken when the barrier was first asked, `FLUSHED` at once when no sink holds it
@@ -161,9 +160,9 @@ under its sender's name, the first after the restart included
   took a full queue's worth starts a resync: a helper thread walks procmgr's
   live badges (`QUERY_LIVE_PROCESSES`) and logd evicts the slots it snapshotted
   before the walk that the walk did not list. The walk runs on its own thread:
-  no receive worker calls procmgr after startup, since procmgr's own synchronous
-  log calls would deadlock against it (see [`docs/ipc-interface.md`](docs/ipc-interface.md)
-  § Death-queue resync).
+  neither the owner thread nor the main thread calls procmgr after startup, since
+  procmgr's own synchronous log calls would deadlock against it (see
+  [`docs/ipc-interface.md`](docs/ipc-interface.md) § Death-queue resync).
 
 * **Debuggable.** The maintainer decided that logd does not declare itself
   undebuggable to procmgr (`procmgr_labels::DECLARE_NO_DEBUG`): every
@@ -171,7 +170,7 @@ under its sender's name, the first after the restart included
   logd, but every log call is bounded (`LOG_CALL_TIMEOUT_MS`, then `LOG_CALL_UNANSWERED_TIMEOUT_MS`,
   [shared/log](../../shared/log/README.md)), so a holder that stops logd
   waits on its own lines for at most that bound and drops them. A fault of
-  logd therefore reaches the crash service, whose report the receive workers
+  logd therefore reaches the crash service, whose report the threads
   logd has left serve, and svcmgr restarts logd once the fault is declined
   ([docs/supervision.md](../../docs/supervision.md)); a debug-authority
   holder can attach to it.
@@ -194,7 +193,7 @@ under its sender's name, the first after the restart included
   (`procmgr_labels::DECLARE_NO_CORE`) at startup, before it spawns a
   thread: a core dump stops every thread of its process but the faulting
   one, and every process's log output, the crash service's line of the
-  dump's outcome included, waits on logd's receive workers. The crash
+  dump's outcome included, waits on logd's owner thread. The crash
   service reports a fault of logd and writes no core of it, whatever its
   `CORE_DUMP` setting names
   ([services/crashd/docs/operation.md](../crashd/docs/operation.md)
@@ -271,7 +270,6 @@ its lifetime, and deletes the `timed` SEND once it has read the wall clock (see
 | [docs/bootstrap.md](../../docs/bootstrap.md) | init-logd's boot role and the init → svcmgr handover that precedes logd's launch |
 | [docs/process-lifecycle.md](../../docs/process-lifecycle.md) | Death-notification cascade logd subscribes to |
 | [docs/ipc-design.md](../../docs/ipc-design.md) | Endpoint identity, cap transfer semantics that make the init-logd handover possible, and the rules of multi-threaded servers |
-| [shared/recv-pool/README.md](../../shared/recv-pool/README.md) | The worker pool logd receives on the master log endpoint with |
 | [docs/console-model.md](../../docs/console-model.md) | Console output ownership; logd as the serial driver's primary client and a framebuffer-driver consumer |
 | [services/init/README.md](../init/README.md) | init-logd's role + termination, and the reserved log-sink sources init endows svcmgr |
 | [services/svcmgr/README.md](../svcmgr/README.md) | svcmgr's launch + supervision of logd from the `log_sink` recipe |

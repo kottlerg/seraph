@@ -908,7 +908,7 @@ pub(crate) fn release_caps(caps: &[u64])
 /// caps past `caps[0]`.
 ///
 /// It writes no log line: the registering logd waits on this reply before its
-/// receive workers take the log endpoint.
+/// owner thread takes the log endpoint.
 fn handle_register_death_eq(req: &IpcMessage, reply: &mut Reply)
 {
     let caps = req.caps();

@@ -80,7 +80,7 @@ The block and the dump's line are logged before the decline, so the kernel's dia
 kill does not land among them on the serial console. logd answers a log call once it holds the
 line and writes it later, and the lines it holds unwritten die with it; the wait of step 6 is
 what lets the block of a fault of logd's own, which the decline ends, reach the serial console.
-The decline ends only the faulting thread, and logd's receive workers go on answering until procmgr
+The decline ends only the faulting thread, and logd's owner thread goes on answering until procmgr
 tears the process down; the wait of step 8 keeps crashd's next lines, the next fault's block and
 the rest of a block whose report ran out, from that dying instance. A log call made while no
 instance receives waits on the endpoint, which svcmgr's master-log source keeps a Receive right
@@ -384,7 +384,7 @@ serving a `CREATE_FROM_FILE` read); a log write is refused while a sink that hol
 written enough of crashd's earlier lines, and is sent again after logd's retry hint ([logd IPC
 interface](../../logd/docs/ipc-interface.md#hold-window) § Hold window); the wait for the log lasts
 until the sink holding the log has written the block, or that sink stalls (`SINK_STALL_MS`). A fault
-in a thread of logd that holds logd's state lock leaves logd unable to answer the wait: it ends at
+of logd's owner thread leaves logd unable to answer the wait: it ends at
 the deadline, the fault is declined, and the block's lines logd had not written are lost with logd.
 Every call of the step carries the time left as its `SYS_IPC_CALL` timeout, so the kernel ends the
 one waiting at the deadline (`WouldBlock`): crashd's own requests, the attach and the stack walk's

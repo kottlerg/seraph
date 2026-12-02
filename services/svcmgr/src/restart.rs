@@ -604,7 +604,7 @@ pub fn handle_death(
     // since then no receiver is left to take them.
     //
     // A line svcmgr wrote while the dead instance received nothing (one
-    // that died before its receive workers started, in its handover from
+    // that died before its owner thread started receiving, in its handover from
     // init-logd) timed out, and after a timeout the log client bounds each
     // call by a few milliseconds until one is answered, less than the new
     // instance takes to start receiving. svcmgr therefore tells the client

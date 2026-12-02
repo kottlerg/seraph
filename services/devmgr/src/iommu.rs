@@ -695,10 +695,7 @@ impl IommuClient
         self.phase_changed.notify_all();
         if before != Phase::Failed
         {
-            std::os::seraph::log!(
-                warn: "IOMMU driver not served with translation on: every later DMA_MAP refused, \
-                       confined devices withdrawn"
-            );
+            std::os::seraph::log!(critical: "IOMMU driver failed: confined devices withdrawn");
         }
         before != Phase::Failed
     }
@@ -848,7 +845,7 @@ fn remap_set_msg(entry: &RemapEntry) -> IpcMessage
 fn drain(ep: u64)
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
-    let mut guard = ipc::recv_guard::RecvGuard::new(crate::recv_diag);
+    let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
     let mut reply = Reply::new();
     loop
     {
@@ -1134,7 +1131,7 @@ impl Iommu
             Placement::Untranslated =>
             {
                 std::os::seraph::log!(
-                    warn: "{}: no remapping unit translates the device; unconfined",
+                    warn: "{}: device unconfined, no remapping unit translates it",
                     name
                 );
                 Ok(None)
@@ -1142,17 +1139,14 @@ impl Iommu
             Placement::Renamed =>
             {
                 std::os::seraph::log!(
-                    warn: "{}: the firmware gives the device another IOMMU device ID; refused",
+                    warn: "{}: refused, the firmware gives the device another IOMMU device ID",
                     name
                 );
                 Err(Refused)
             }
             Placement::NotProgrammed =>
             {
-                std::os::seraph::log!(
-                    warn: "{}: its remapping unit is not programmed; refused",
-                    name
-                );
+                std::os::seraph::log!(warn: "{}: refused, its remapping unit not programmed", name);
                 Err(Refused)
             }
         }
@@ -1197,7 +1191,7 @@ impl Iommu
         if !has_iova_space(limit)
         {
             std::os::seraph::log!(
-                warn: "{}: DMA address width leaves no IOVA above {:#x}; refused",
+                warn: "{}: refused, DMA address width leaves no IOVA above {:#x}",
                 name,
                 firmware::dma::IOVA_BASE
             );
@@ -1212,7 +1206,7 @@ impl Iommu
             Err(code) =>
             {
                 std::os::seraph::log!(
-                    warn: "{}: IOMMU ATTACH refused ({}); not spawned",
+                    warn: "{}: not spawned, IOMMU ATTACH refused, err={}",
                     name,
                     code
                 );
@@ -1224,7 +1218,7 @@ impl Iommu
             if let Err(code) = self.client.map_reserved(handle, r.base, r.len)
             {
                 std::os::seraph::log!(
-                    warn: "{}: firmware-reserved range {:#x}..{:#x} not mapped ({}); refused",
+                    warn: "{}: refused, firmware-reserved range {:#x}..{:#x} not mapped, err={}",
                     name,
                     r.base,
                     r.base.saturating_add(r.len),
@@ -1234,7 +1228,7 @@ impl Iommu
                 return Err(Refused);
             }
             std::os::seraph::log!(
-                "{}: firmware-reserved range {:#x}..{:#x} identity-mapped",
+                debug: "{}: firmware-reserved range {:#x}..{:#x} identity-mapped",
                 name,
                 r.base,
                 r.base.saturating_add(r.len)
@@ -1269,7 +1263,7 @@ impl Iommu
         let Some(regions) = self.topology.reserved_regions(pci_dev.segment, target)
         else
         {
-            std::os::seraph::log!(warn: "{}: reserved regions not read (no memory); refused", name);
+            std::os::seraph::log!(warn: "{}: refused, reserved regions not read, no memory", name);
             return Err(Refused);
         };
         if regions.is_empty()
@@ -1280,8 +1274,7 @@ impl Iommu
         else
         {
             std::os::seraph::log!(
-                warn: "{}: firmware-reserved regions not checked \
-                       (pooled memory not known); refused",
+                warn: "{}: refused, firmware-reserved regions not checked, pooled memory not known",
                 name
             );
             return Err(Refused);
@@ -1290,26 +1283,25 @@ impl Iommu
             match e
             {
                 ReservedError::Pooled(r) => std::os::seraph::log!(
-                    warn: "{}: firmware-reserved range {:#x}..{:#x} overlaps pooled memory; \
-                     refused (platform error)",
+                    warn: "{}: refused, firmware-reserved range {:#x}..{:#x} overlaps pooled memory",
                     name,
                     r.base,
                     r.base.saturating_add(r.len)
                 ),
                 ReservedError::PastWidth { base, last } => std::os::seraph::log!(
-                    warn: "{}: firmware-reserved region {:#x}..={:#x} \
-                           past the unit's width; refused",
+                    warn: "{}: refused, firmware-reserved region {:#x}..={:#x} past the unit's \
+                           width",
                     name,
                     base,
                     last
                 ),
                 ReservedError::TooMany => std::os::seraph::log!(
-                    warn: "{}: more than {} firmware-reserved ranges; refused",
+                    warn: "{}: refused, more than {} firmware-reserved ranges",
                     name,
                     firmware::dma::MAX_RESERVED_RANGES_PER_DEVICE as u64
                 ),
                 ReservedError::OutOfMemory => std::os::seraph::log!(
-                    warn: "{}: reserved ranges not built (no memory); refused",
+                    warn: "{}: refused, reserved ranges not built, no memory",
                     name
                 ),
             }
@@ -1388,7 +1380,7 @@ impl Iommu
         if tracked.is_err()
         {
             std::os::seraph::log!(
-                warn: "IOMMU: no memory to count the faults of requester {:#x}; logged only",
+                warn: "IOMMU: faults of requester {:#x} not counted, no memory",
                 rid
             );
         }
@@ -1462,10 +1454,10 @@ fn take_and_log(client: &IommuClient, counts: &Mutex<firmware::dma::FaultCounts>
         }
         else
         {
-            "; no live DMA grant, not counted"
+            ", not counted: no live DMA grant"
         };
         std::os::seraph::log!(
-            warn: "IOMMU fault: device {}:{}:{}.{} reason {:#x} {} {:#x}{}",
+            warn: "IOMMU fault: device {}:{}:{}.{} reason={:#x} {}={:#x}{}",
             rid >> 16,
             (rid >> 8) & 0xff,
             (rid >> 3) & 0x1f,
@@ -1695,7 +1687,7 @@ fn vtd_units(
                 let _ = syscall::cap_delete(cap);
             }
             std::os::seraph::log!(
-                warn: "VT-d unit at {:#x} not handed over; its devices are refused",
+                warn: "VT-d unit at {:#x} not handed over, its devices refused",
                 unit.register_base
             );
             unit_index.push(None);
@@ -1742,7 +1734,7 @@ fn riscv_units(
         {
             let f = iommu.function;
             std::os::seraph::log!(
-                warn: "RISC-V IOMMU {}:{}:{}.{} not handed over; its devices are refused",
+                warn: "RISC-V IOMMU {}:{}:{}.{} not handed over, its devices refused",
                 iommu.segment,
                 f.bus,
                 f.device,
@@ -1898,9 +1890,7 @@ fn not_ready(requirement: DmaConfinement)
     match requirement
     {
         DmaConfinement::Opportunistic => std::os::seraph::log!(
-            warn: "IOMMU driver not ready after its bootstrap: DMA-capable devices run \
-             unconfined, except those behind a unit it turned translation on for \
-             before it failed, which that unit blocks"
+            error: "IOMMU driver not ready after its bootstrap: DMA-capable devices run unconfined"
         ),
         DmaConfinement::Required =>
         {
@@ -1961,8 +1951,7 @@ pub fn bring_up(
     if !decl.dma || !grants.phys_access
     {
         std::os::seraph::log!(
-            warn: "{}: declares no DMA or no physical access, \
-                   which the IOMMU driver needs; not bound",
+            warn: "{}: not bound, declares no DMA or no physical access",
             decl.name.as_str()
         );
         unconfined("IOMMU driver not started");
@@ -2117,8 +2106,7 @@ fn launch(
     if !client.mark_ready(badge)
     {
         std::os::seraph::log!(
-            warn: "IOMMU driver died before devmgr took its ready report: every DMA_MAP of a \
-                   device it confines is refused, and no restart is made"
+            critical: "IOMMU driver died before its ready report was taken, not restarted"
         );
     }
     let units = handed.units.len();
@@ -2177,7 +2165,7 @@ fn copy_image(caps: &caps::DevmgrCaps, module: &Binary) -> Option<Binary>
     let name = name.clone();
     if written != Some(true)
     {
-        std::os::seraph::log!(warn: "IOMMU driver image not copied; the driver is not restarted");
+        std::os::seraph::log!(warn: "IOMMU driver image not copied, no restart possible");
         let _ = syscall::cap_delete(copy);
         return None;
     }
@@ -2259,7 +2247,7 @@ fn take_family_driver(
         if table.add(decl, Source::BootModule, binary, 0).is_err()
         {
             std::os::seraph::log!(
-                warn: "{}: no memory to consider the driver; not bound",
+                warn: "{}: not bound, no memory to consider the driver",
                 decl.name.as_str()
             );
             let _ = syscall::cap_delete(cap);
@@ -2272,7 +2260,7 @@ fn take_family_driver(
         {
             let candidates = table.candidates();
             std::os::seraph::log!(
-                warn: "IOMMU record: {} and {} match it equally; neither bound",
+                warn: "IOMMU record: neither bound, {} and {} match it equally",
                 candidates.get(first).map_or("", |c| c.decl.name.as_str()),
                 candidates.get(second).map_or("", |c| c.decl.name.as_str())
             );
@@ -2450,7 +2438,7 @@ fn spawn_and_settle(
     let (Some(batch), Some(device_badge), Ok(())) = (batch, badge, roster.try_reserve_one())
     else
     {
-        std::os::seraph::log!(warn: "IOMMU driver: no settle batch or badge; not spawned");
+        std::os::seraph::log!(warn: "IOMMU driver: not spawned, no settle batch or badge");
         return Settled::NotStarted;
     };
     let config = spawn::BoundSpawnConfig {
@@ -2499,7 +2487,7 @@ fn spawn_and_settle(
     let Ok(kept_handle) = syscall::cap_derive(child.process_handle, syscall::RIGHTS_ALL)
     else
     {
-        std::os::seraph::log!(warn: "IOMMU driver: process handle not kept; destroyed");
+        std::os::seraph::log!(warn: "IOMMU driver destroyed: process handle not kept");
         spawn::destroy_held(child, ipc_buf);
         return Settled::NotReady(None);
     };
@@ -2724,7 +2712,7 @@ impl Iommu
     {
         let outcome = self.replay(ep, units, dma)?;
         call_on(ep, &request(iommu_labels::COMMIT).build()).map_err(|code| {
-            std::os::seraph::log!(warn: "IOMMU restart: COMMIT failed ({})", code);
+            std::os::seraph::log!(warn: "IOMMU restart: COMMIT failed, err={}", code);
         })?;
         Ok(outcome)
     }
@@ -2770,7 +2758,7 @@ impl Iommu
             if let Replay::Absent(code) = replay
             {
                 std::os::seraph::log!(
-                    warn: "IOMMU restart: device {}'s domain not rebuilt ({})",
+                    warn: "IOMMU restart: domain of device {} not rebuilt, err={}",
                     device.badge,
                     code
                 );
@@ -2778,8 +2766,8 @@ impl Iommu
             if outcome.add(device.badge, device.handle, replay).is_err()
             {
                 std::os::seraph::log!(
-                    warn: "IOMMU restart: device {}'s domain neither rebuilt nor blocked, \
-                           or not recorded",
+                    warn: "IOMMU restart: domain of device {} neither rebuilt nor blocked, or not \
+                           recorded",
                     device.badge
                 );
                 return Err(());
@@ -2807,7 +2795,7 @@ impl Iommu
                 if let Err(code) = call_on(ep, &remap_set_msg(entry))
                 {
                     std::os::seraph::log!(
-                        warn: "IOMMU restart: remapping entry {} not written ({})",
+                        warn: "IOMMU restart: remapping entry {} not written, err={}",
                         u64::from(entry.handle),
                         code
                     );
@@ -2880,9 +2868,7 @@ fn start_fault_log(client: &Arc<IommuClient>, faults: &Arc<Mutex<firmware::dma::
         });
     if started.is_err()
     {
-        std::os::seraph::log!(
-            warn: "IOMMU fault-log thread not started; faults are logged on request"
-        );
+        std::os::seraph::log!(warn: "IOMMU fault-log thread not started");
     }
 }
 

@@ -376,7 +376,10 @@ impl DmaService
                 .unwrap_or_else(PoisonError::into_inner);
             if requesters.try_reserve(1).is_err()
             {
-                std::os::seraph::log!(warn: "DMA table full; device {} not given DMA", device_badge);
+                std::os::seraph::log!(
+                    warn: "device {}: not given DMA, DMA table full",
+                    device_badge
+                );
                 return None;
             }
             requesters.push((device_badge, requester_id));
@@ -385,7 +388,7 @@ impl DmaService
             .register(device_badge, confinement, reserved)
             .is_err()
         {
-            std::os::seraph::log!(warn: "DMA table full; device {} not given DMA", device_badge);
+            std::os::seraph::log!(warn: "device {}: not given DMA, DMA table full", device_badge);
             self.shared.forget(device_badge);
             return None;
         }
@@ -393,7 +396,7 @@ impl DmaService
             syscall::cap_derive_badge(self.ep, syscall::RIGHTS_EP_SEND_GRANT, device_badge)
         else
         {
-            std::os::seraph::log!(warn: "DMA capability not derived for device {}", device_badge);
+            std::os::seraph::log!(warn: "device {}: DMA capability not derived", device_badge);
             lock(&self.shared.table).withdraw(device_badge);
             self.shared.forget(device_badge);
             return None;
@@ -484,7 +487,7 @@ impl DmaGrant
             Err(e) =>
             {
                 std::os::seraph::log!(
-                    warn: "device {}: interrupt file {:#x} not held ({:?})",
+                    warn: "device {}: interrupt file {:#x} not held, err={:?}",
                     self.device_badge,
                     file,
                     e
@@ -499,7 +502,7 @@ impl DmaGrant
             Some(Err(code)) =>
             {
                 std::os::seraph::log!(
-                    warn: "device {}: interrupt file {:#x} not mapped ({})",
+                    warn: "device {}: interrupt file {:#x} not mapped, err={}",
                     self.device_badge,
                     file,
                     code
@@ -513,7 +516,7 @@ impl DmaGrant
             None =>
             {
                 std::os::seraph::log!(
-                    warn: "device {}: interrupt file {:#x} not mapped (no IOMMU driver)",
+                    warn: "device {}: interrupt file {:#x} not mapped, no IOMMU driver",
                     self.device_badge,
                     file
                 );
@@ -542,7 +545,7 @@ impl DmaGrant
         if syscall::cap_revoke_all(self.cap).is_err()
         {
             std::os::seraph::log!(
-                warn: "DMA capability of device {} not fully revoked",
+                warn: "device {}: DMA capability not fully revoked",
                 self.device_badge
             );
         }
@@ -657,10 +660,10 @@ fn serve(ep: u64, shared: &Shared)
     let ipc_buf = std::os::seraph::current_ipc_buf();
     if ipc_buf.is_null()
     {
-        std::os::seraph::log!(warn: "DMA thread has no IPC buffer; DMA requests go unserved");
+        std::os::seraph::log!(error: "DMA thread not serving: no IPC buffer");
         return;
     }
-    let mut guard = RecvGuard::new(crate::recv_diag);
+    let mut guard = RecvGuard::new(recv_pool::log_recv_failure);
     let mut slot = Reply::new();
     #[expect(
         clippy::infinite_loop,

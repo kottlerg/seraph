@@ -116,6 +116,10 @@ pub fn phases() -> &'static [Phase]
 {
     &[
         Phase {
+            name: "logd_call_bound",
+            run: logd_call_bound_phase,
+        },
+        Phase {
             name: "logd_reserve",
             run: logd_reserve_phase,
         },
@@ -160,6 +164,52 @@ const MEMHOG_STOP_LINE: &[u8] = b"stop memhog: stopped for a stop-authority hold
 /// wait bound.
 const RESERVE_HOLD: Duration = Duration::from_secs(5);
 
+/// How much later than `super::procmgr::LOGD_CALL_BOUND` the
+/// `logd_call_bound` phase lets its call return: the kernel's timeout tick and
+/// the phase's own scheduling. A test wait bound.
+const CALL_BOUND_SLACK: Duration = Duration::from_millis(1000);
+
+/// Require svctest's logd query call (`super::procmgr::try_logd_query_call`)
+/// to fail within its bound, `super::procmgr::LOGD_CALL_BOUND`, against an
+/// endpoint svctest holds the receive side of and never receives on, as the
+/// master log endpoint is while no logd instance receives: the restart phases'
+/// waits poll a restarting logd through it, so an unbounded call there would
+/// hold svctest from its failure line and its shutdown request.
+fn logd_call_bound_phase(_: &Caps)
+{
+    let phase = "logd_call_bound";
+    let endpoint =
+        std::os::seraph::create_endpoint().unwrap_or_else(|| panic!("{phase}: an endpoint"));
+    let bound = super::procmgr::LOGD_CALL_BOUND;
+    let start = Instant::now();
+    let result =
+        super::procmgr::try_logd_query_call(endpoint, &ipc::log_query::slots_request(None));
+    let took = start.elapsed();
+    let _ = syscall::cap_delete(endpoint);
+    let Err(failure) = result
+    else
+    {
+        panic!("{phase}: a query no one received was answered");
+    };
+    assert!(
+        took >= bound.saturating_sub(CALL_BOUND_SLACK),
+        "{phase}: the query failed after {} ms, before its {} ms bound ({failure})",
+        took.as_millis(),
+        bound.as_millis()
+    );
+    assert!(
+        took < bound.saturating_add(CALL_BOUND_SLACK),
+        "{phase}: the query failed after {} ms, not within its {} ms bound and {} ms ({failure})",
+        took.as_millis(),
+        bound.as_millis(),
+        CALL_BOUND_SLACK.as_millis()
+    );
+    std::os::seraph::log!(
+        "logd_call_bound: an unanswered query failed after {} ms",
+        took.as_millis()
+    );
+}
+
 /// Kill logd while memory is critical and require its next instance to run
 /// and serve before the level falls (see the module documentation).
 pub fn logd_reserve_phase(caps: &Caps)
@@ -200,13 +250,14 @@ pub fn logd_reserve_phase(caps: &Caps)
          not made while memory was critical"
     );
     let stopped_us =
-        line_after(caps.logd_query, MEMHOG_STOP_LINE, killed_us).unwrap_or_else(|| {
+        line_after(caps.logd_query, MEMHOG_STOP_LINE, killed_us).unwrap_or_else(|last| {
             panic!(
                 "{phase}: logd's next instance, restarted at {restarted_us} us, holds no {:?} line \
              stamped after {killed_us} us within {} s: svcmgr stopped memhog before logd's death \
-             reached it, and the faulted instance took the line",
+             reached it, and the faulted instance took the line{}",
                 String::from_utf8_lossy(MEMHOG_STOP_LINE),
-                RESTART_TIMEOUT.as_secs()
+                RESTART_TIMEOUT.as_secs(),
+                last_failure(last.as_deref())
             )
         });
     let next = super::crash::badge_named(authority, LOGD_NAME)
@@ -269,10 +320,11 @@ const WALL_CLOCK_SLACK_US: u64 = 2_000_000;
 fn check_wall_clock_notice(query: u64)
 {
     let start = Instant::now();
+    let mut last = None;
     let notice = loop
     {
         let mut notice = None;
-        super::procmgr::logd_history_each(query, Some(LOG_BADGE_LOGD), |entry| {
+        let read = super::procmgr::try_logd_history_of(query, Some(LOG_BADGE_LOGD), |entry| {
             if entry.bytes.starts_with(WALL_CLOCK_PREFIX)
             {
                 notice = Some(String::from_utf8_lossy(entry.bytes).trim_end().to_owned());
@@ -280,14 +332,18 @@ fn check_wall_clock_notice(query: u64)
             }
             true
         });
-        if let Some(notice) = notice
+        match (read, notice)
         {
-            break notice;
+            (Ok(()), Some(notice)) => break notice,
+            (Ok(()), None) =>
+            {}
+            (Err(e), _) => last = Some(e),
         }
         assert!(
             start.elapsed() < RESTART_TIMEOUT,
-            "logd_restart: the new instance logged no wall clock notice within {} s",
-            RESTART_TIMEOUT.as_secs()
+            "logd_restart: the new instance logged no wall clock notice within {} s{}",
+            RESTART_TIMEOUT.as_secs(),
+            last_failure(last.as_deref())
         );
         std::thread::sleep(POLL_INTERVAL);
     };
@@ -400,14 +456,10 @@ fn name_probe_child_main() -> !
     };
 
     let cap = std::os::seraph::log::acquire();
-    let ipc_buf = std::os::seraph::current_ipc_buf();
     let send = |id: u64, bytes: &[u8]| {
         let label = id | ((bytes.len() as u64) << 16) | level_bits(LEVEL_INFO);
         let msg = ipc::IpcMessage::builder(label).bytes(0, bytes).build();
-        // SAFETY: `ipc_buf` is the kernel-registered IPC buffer page.
-        unsafe { ipc::ipc_call(cap, &msg, ipc_buf) }
-            .expect("logd name probe: log send failed")
-            .label
+        super::procmgr::logd_child_send(cap, &msg, "logd name probe").label
     };
     // svctest's `main` registered `svctest` for this child before the role
     // dispatch: an empty name leaves its slot holding none.
@@ -450,6 +502,12 @@ fn check_name_probe(query: u64)
         .arg(NAME_PROBE_ROLE)
         .status()
         .expect("logd_restart: spawning the name probe failed");
+    assert_ne!(
+        status.code(),
+        Some(super::procmgr::LOGD_UNANSWERED_EXIT_CODE),
+        "logd_restart: logd did not answer the name probe's send within {} ms",
+        super::procmgr::logd_call_bound_ms()
+    );
     assert_eq!(
         status.code(),
         Some(NAME_PROBE_EXIT_CODE),
@@ -569,30 +627,60 @@ fn fault_main(threads: &[u64], what: &str)
 }
 
 /// Wait until the history of logd's instance after `killed` holds every line
-/// of [`SVCMGR_LINES`], which svcmgr writes once it has restarted logd.
-/// `phase` names the phase in a failure.
+/// of [`SVCMGR_LINES`], which svcmgr writes once it has restarted logd. A
+/// read that fails, one logd does not answer within its bound included
+/// (`super::procmgr::LOGD_CALL_BOUND`), is taken as a logd not yet serving. At
+/// [`RESTART_TIMEOUT`] it fails naming what `LIST_PROCESSES` showed and the last
+/// failed read. `phase` names the phase in a failure.
 fn await_restart(query: u64, authority: u64, killed: u64, phase: &str)
 {
     let start = Instant::now();
+    let mut last = None;
     loop
     {
         let next = super::crash::badge_named(authority, LOGD_NAME).filter(|&b| b != killed);
         if next.is_some()
         {
-            let history = super::procmgr::logd_history(query, None);
-            if SVCMGR_LINES
-                .iter()
-                .all(|line| history.iter().any(|(_, bytes)| contains(bytes, line)))
+            let mut held = [false; SVCMGR_LINES.len()];
+            match super::procmgr::try_logd_history_of(query, None, |entry| {
+                for (seen, line) in held.iter_mut().zip(SVCMGR_LINES)
+                {
+                    *seen |= contains(entry.bytes, line);
+                }
+                true
+            })
             {
-                return;
+                Ok(()) if held.iter().all(|&seen| seen) => return,
+                Ok(()) =>
+                {}
+                Err(e) => last = Some(e),
             }
         }
-        assert!(
-            start.elapsed() < RESTART_TIMEOUT,
-            "{phase}: no next logd instance holding svcmgr's restart lines"
-        );
+        if start.elapsed() >= RESTART_TIMEOUT
+        {
+            match next
+            {
+                None => panic!(
+                    "{phase}: LIST_PROCESSES lists no next logd instance within {} s",
+                    RESTART_TIMEOUT.as_secs()
+                ),
+                Some(badge) => panic!(
+                    "{phase}: the next logd instance, process {badge:#x}, holds no svcmgr restart \
+                     lines within {} s{}",
+                    RESTART_TIMEOUT.as_secs(),
+                    last_failure(last.as_deref())
+                ),
+            }
+        }
         std::thread::sleep(POLL_INTERVAL);
     }
+}
+
+/// The clause a polling wait's failure ends with: the last failed read of
+/// logd, or nothing when every read was answered.
+fn last_failure(last: Option<&str>) -> String
+{
+    last.map_or_else(String::new, |e| format!("; the last read failed: {e}"))
 }
 
 /// The stamp of the oldest entry of logd's history, through `query`, that is
@@ -601,38 +689,48 @@ fn await_restart(query: u64, authority: u64, killed: u64, phase: &str)
 /// `phase` names the phase in a failure.
 pub(super) fn await_line_after(query: u64, line: &[u8], after_us: u64, phase: &str) -> u64
 {
-    line_after(query, line, after_us).unwrap_or_else(|| {
+    line_after(query, line, after_us).unwrap_or_else(|last| {
         panic!(
-            "{phase}: logd's history holds no {:?} line stamped after {after_us} us",
-            String::from_utf8_lossy(line)
+            "{phase}: logd's history holds no {:?} line stamped after {after_us} us{}",
+            String::from_utf8_lossy(line),
+            last_failure(last.as_deref())
         )
     })
 }
 
 /// The stamp of the oldest entry of logd's history, through `query`, that is
 /// stamped at or after `after_us` and holds `line`, read every
-/// [`POLL_INTERVAL`] until one is there; `None` when none is there within
-/// [`RESTART_TIMEOUT`].
-fn line_after(query: u64, line: &[u8], after_us: u64) -> Option<u64>
+/// [`POLL_INTERVAL`] until one is there. A failed read, one logd does not
+/// answer within its bound included, is read again. `Err` when none is there
+/// within [`RESTART_TIMEOUT`], with the last failed read, if any.
+fn line_after(query: u64, line: &[u8], after_us: u64) -> Result<u64, Option<String>>
 {
     let start = Instant::now();
+    let mut last = None;
     loop
     {
         // Newest first: the last match read is the oldest.
-        let oldest = super::procmgr::logd_history_with(query, None, |entry| {
-            (entry.us >= after_us && contains(entry.bytes, line)).then_some(entry.us)
+        let mut oldest = None;
+        match super::procmgr::try_logd_history_of(query, None, |entry| {
+            if entry.us >= after_us && contains(entry.bytes, line)
+            {
+                oldest = Some(entry.us);
+            }
+            true
         })
-        .into_iter()
-        .rev()
-        .flatten()
-        .next();
-        if oldest.is_some()
         {
-            return oldest;
+            Ok(()) =>
+            {
+                if let Some(us) = oldest
+                {
+                    return Ok(us);
+                }
+            }
+            Err(e) => last = Some(e),
         }
         if start.elapsed() >= RESTART_TIMEOUT
         {
-            return None;
+            return Err(last);
         }
         std::thread::sleep(POLL_INTERVAL);
     }

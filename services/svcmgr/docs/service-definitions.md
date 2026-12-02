@@ -630,7 +630,8 @@ as memory comes free, the death charged to the restart budget once, until the wa
 retries leaves it down ([Restart Protocol § Decision tree](restart-protocol.md#decision-tree), the
 memory wait); a reserve
 service's create refused for want of memory leaves it permanently down, and a `critical = yes` one
-shuts the system down.
+shuts the system down, except the log sink's, whose restart waits on any failure of its create until
+`LOG_SINK_RETRY_LIMIT` timed retries leave it down (the same section, the log sink's wait).
 Five recipes of the default image set the key. oomd's lists and stops
 services ([services/oomd/docs/operation.md](../../oomd/docs/operation.md)), sessiond's lists and
 stops sessions and jobs ([docs/session-supervision.md](../../../docs/session-supervision.md)),

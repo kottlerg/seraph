@@ -393,7 +393,6 @@ fn restore_phase(caps: &Caps)
     refused_restores(authority, badge, &checkpoint);
     drop(checkpoint);
     child.finish();
-    std::os::seraph::log!("procmgr_restore phase passed");
 }
 
 /// Each value that holds a capability refuses the child's quiesce until it

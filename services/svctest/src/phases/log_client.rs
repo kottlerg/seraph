@@ -81,7 +81,7 @@ fn wedged_receiver_phase(_: &Caps)
     }
     let later = start.elapsed();
     std::os::seraph::log!(
-        "log_wedged_receiver: first call {first:?}, {LATER_CALLS} later calls {later:?}"
+        "log_wedged_receiver: first={first:?} later_calls={LATER_CALLS} later={later:?}"
     );
     assert!(
         later < bound,

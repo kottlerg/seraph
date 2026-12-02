@@ -159,8 +159,8 @@ fn stray_caps_phase(caps: &Caps)
     if data_named_for_data_path()
     {
         std::os::seraph::log!(
-            "vfsd_namespace_stray_caps: skipped: the storage statement names the data \
-             partition for /data alone, so it cannot mount over {SHADOWED_DIR}"
+            "phase=vfsd_namespace_stray_caps skipped: storage statement names the data partition \
+             for /data"
         );
         return;
     }

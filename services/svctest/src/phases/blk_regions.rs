@@ -418,7 +418,7 @@ fn blk_regions_phase(caps: &Caps)
     retire_after_revoke(disk, partition);
 
     let _ = syscall::cap_delete(disk);
-    std::os::seraph::log!("blk_regions phase passed ({block}-byte blocks)");
+    std::os::seraph::log!("blk_regions: blocks of {block} bytes");
 }
 
 /// Register the scratch partition on the whole-disk cap `disk`: the

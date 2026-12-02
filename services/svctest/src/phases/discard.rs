@@ -147,7 +147,6 @@ fn discard_range_phase(caps: &Caps)
         children_reclaimed(children, "the heap-release child");
     });
     crate::phases::memmgr::ram_accounted_identity_phase(caps);
-    std::os::seraph::log!("memmgr_discard_range phase passed");
 }
 
 /// Reserve `pages` pages and register them as a committed region; panics

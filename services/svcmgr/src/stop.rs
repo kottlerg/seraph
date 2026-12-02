@@ -164,7 +164,7 @@ pub(crate) fn handle_stop_candidate(
         return;
     }
     std::os::seraph::log!(
-        "stop {}: stopped for a stop-authority holder",
+        notice: "stop {}: stopped for a stop-authority holder",
         svc.name_str()
     );
     reply.set_status(stop_labels::SUCCESS);

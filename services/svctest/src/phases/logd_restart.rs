@@ -226,8 +226,7 @@ pub fn logd_reserve_phase(caps: &Caps)
     let took = restarted_us.saturating_sub(killed_us) / 1000;
     let lead = stopped_us.saturating_sub(restarted_us) / 1000;
     std::os::seraph::log!(
-        "logd_reserve phase passed (logd killed while memory was critical, and restarted and \
-         serving {took} ms later, {lead} ms before svcmgr stopped memhog)"
+        "logd_reserve: logd restarted at critical memory, took={took} ms lead={lead} ms"
     );
     creates.finish(phase);
 }

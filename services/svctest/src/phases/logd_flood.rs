@@ -355,7 +355,7 @@ fn logd_flood_phase(caps: &Caps)
     for (seen, flood) in [(&quiet, "no"), (&flooded, "yes")]
     {
         std::os::seraph::log!(
-            "logd_flood: probe window waits flood={flood} drain_ms={} waits={} wait_ms={}",
+            "logd_flood: probe window waits, flood={flood} drained={} ms waits={} waited={} ms",
             seen.drained.as_millis(),
             seen.waits,
             seen.waited.as_millis()
@@ -391,9 +391,9 @@ fn logd_flood_phase(caps: &Caps)
     let median = quantile(&quiet.took, 50);
     let slowest = quantile(&flooded.took, 100);
     std::os::seraph::log!(
-        "logd_flood: probe calls with no flood: median {} us, 99th percentile {} us, slowest {} \
-         us; under {FLOOD_THREADS} flooding threads and a resender: median {} us, 99th \
-         percentile {} us, slowest {} us",
+        "logd_flood: probe call latency, quiet_median={} us quiet_p99={} us quiet_slowest={} us \
+         flooded_median={} us flooded_p99={} us flooded_slowest={} us \
+         flood_threads={FLOOD_THREADS}",
         median.as_micros(),
         quantile(&quiet.took, 99).as_micros(),
         quantile(&quiet.took, 100).as_micros(),
@@ -600,7 +600,7 @@ fn resender_main() -> !
         }
         sent = sent.saturating_add(1);
     }
-    std::os::seraph::log!("{TAG}: the resender sent {sent} lines, refused {refused} times");
+    std::os::seraph::log!("{TAG}: resender lines sent={sent} refused={refused}");
     std::process::exit(
         if refused > 0
         {

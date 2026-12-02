@@ -293,8 +293,8 @@ impl Checks
         }
         let shown = |staged: bool| if staged { "ok" } else { "not staged" };
         std::os::seraph::log!(
-            "{phase}: creates while memory was critical passed (own create refused OUT_OF_MEMORY \
-             after {attempts} attempts; reserve create: {}; worker restart after the window: {})",
+            "{phase}: creates at critical memory, attempts={attempts} reserve_create={} \
+             worker_restart={}",
             shown(self.creator.is_some()),
             shown(self.worker.is_some())
         );
@@ -318,18 +318,20 @@ pub fn reentry_main(role: &str)
     }
 }
 
-/// [`ipc::recv_guard::RecvGuard`] hook of the fixture's receive loop.
+/// [`ipc::recv_guard::RecvGuard`] hook of the fixture's receive loop: the
+/// words of `recv_pool::log_recv_failure` at info, the level of a line of a
+/// fixture svctest runs (services/logd/docs/ipc-interface.md § Levels).
 fn recv_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
 {
     match stage
     {
         ipc::recv_guard::RecvFailureStage::First =>
         {
-            std::os::seraph::log!(warn: "ipc_recv failing (err={err}); backing off");
+            std::os::seraph::log!("receive failing, err={err}");
         }
         ipc::recv_guard::RecvFailureStage::Fatal =>
         {
-            std::os::seraph::log!(error: "ipc_recv wedged (err={err}); exiting");
+            std::os::seraph::log!("receive wedged, err={err}");
         }
     }
 }
@@ -353,7 +355,7 @@ fn fixture_main() -> !
         .map_or(0, |[cap]| cap);
     if service == 0
     {
-        std::os::seraph::log!(error: "no service endpoint");
+        std::os::seraph::log!(info: "no service endpoint");
         syscall::thread_exit();
     }
     std::os::seraph::log!("serving");
@@ -418,7 +420,7 @@ fn reserve_create(files: &mut Files, next: &mut usize) -> u64
     let Some(reply) = create_spawn_target(file, size, procmgr_labels::CREATE_RESERVE)
     else
     {
-        std::os::seraph::log!(warn: "CREATE_FROM_FILE | CREATE_RESERVE returned no reply");
+        std::os::seraph::log!(info: "CREATE_FROM_FILE | CREATE_RESERVE returned no reply");
         return CREATE_FAILED;
     };
     if reply.label == procmgr_errors::SUCCESS

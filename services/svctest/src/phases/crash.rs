@@ -719,7 +719,7 @@ pub fn crash_endpoint_phase(caps: &Caps)
     if reply.label == procmgr_errors::CRASH_SERVICE_PRESENT
     {
         first.end();
-        std::os::seraph::log!("crash_endpoint: a crash service is registered; refusal checked");
+        std::os::seraph::log!("crash_endpoint: refusal checked with a crash service registered");
         return;
     }
     assert_eq!(
@@ -784,5 +784,4 @@ pub fn crash_endpoint_phase(caps: &Caps)
         "crash_endpoint: attach to a badge no process carries"
     );
     let _ = syscall::cap_delete(endpoint);
-    std::os::seraph::log!("crash_endpoint phase passed");
 }

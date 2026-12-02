@@ -436,7 +436,7 @@ fn part_c(
 {
     let authority = caps.debug_authority;
     let on_disk = to_disk(authority, hog, fixture, ready, process, &[]);
-    std::os::seraph::log!("{PHASE}: part C: {on_disk} bytes of the fixture's main region on disk");
+    std::os::seraph::log!("{PHASE}: part C: {on_disk} bytes of the main region on disk");
     require_snapshot(authority, process, ready, PHASE);
     assert_eq!(
         pool().on_disk,
@@ -488,9 +488,8 @@ fn swapd_phase(caps: &Caps)
     assert!(status.success(), "{PHASE}: the fixture exited {status:?}");
     let end = settle_resident(authority, PHASE, Some(&baseline));
     std::os::seraph::log!(
-        "swapd phase passed ({free0} slots free at the start, {written} chunks on disk before \
-         the restart and every one faulted back through the next instance, {} pages in no \
-         account against {} at the start)",
+        "swapd: chunks faulted back through the next instance, free_at_start={free0} slots \
+         written={written} chunks unaccounted={} pages start_unaccounted={} pages",
         end / PAGE_SIZE,
         baseline.unaccounted / PAGE_SIZE
     );

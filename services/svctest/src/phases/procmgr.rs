@@ -217,8 +217,8 @@ pub fn logd_death_forward_phase(caps: &Caps)
     );
     let status = status.expect("logd_death_forward: no child ran");
     std::os::seraph::log!(
-        "logd_death_forward: children's slots retired, numbered 1 to {LOGD_RECLAIM_CHILDREN}, \
-         with their history: {status}"
+        "logd_death_forward: children 1 to {LOGD_RECLAIM_CHILDREN} retired with their history, \
+         status={status}"
     );
 }
 
@@ -597,7 +597,6 @@ pub fn init_cspace_released_phase(_: &Caps)
                 "init's CSpace was not released at its reap (probe outcome {})",
                 reply.word(1)
             );
-            std::os::seraph::log!("init_cspace_released passed");
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(POLL_INTERVAL_MS));
@@ -835,7 +834,7 @@ pub fn spawn_phase(_: &Caps)
         .expect("spawn /tests/fixtures/programs/spawn-target failed");
 
     let id = child.process_handle();
-    std::os::seraph::log!("spawned /tests/fixtures/programs/spawn-target handle={id:#x}");
+    std::os::seraph::log!("spawned /tests/fixtures/programs/spawn-target handle={id}");
 
     {
         let ipc_buf = std::os::seraph::current_ipc_buf();
@@ -866,11 +865,11 @@ pub fn spawn_phase(_: &Caps)
             }
             other => panic!("expected ALIVE or EXITED, got {other}"),
         }
-        std::os::seraph::log!("query_process pre-wait passed (state={state})");
+        std::os::seraph::log!("spawn: query_process before the wait, state={state}");
     }
 
     let status = child.wait().expect("child wait failed");
-    std::os::seraph::log!("child exited: {status}");
+    std::os::seraph::log!("spawn: child exited: {status}");
     assert!(
         status.success(),
         "child /tests/fixtures/programs/spawn-target did not exit cleanly: {status}"
@@ -881,7 +880,7 @@ pub fn spawn_phase(_: &Caps)
         again.is_some(),
         "try_wait after wait must surface cached status"
     );
-    std::os::seraph::log!("try_wait phase passed");
+    std::os::seraph::log!("spawn: try_wait passed");
 
     {
         let ipc_buf = std::os::seraph::current_ipc_buf();
@@ -905,10 +904,8 @@ pub fn spawn_phase(_: &Caps)
             exit_reason, 0,
             "clean child must report exit_reason=0, got {exit_reason:#x}"
         );
-        std::os::seraph::log!("auto_reap (EXITED) passed");
+        std::os::seraph::log!("spawn: auto_reap passed");
     }
-
-    std::os::seraph::log!("spawn phase passed");
 }
 
 pub fn command_cwd_inherit_phase(_: &Caps)
@@ -927,7 +924,6 @@ pub fn command_cwd_inherit_phase(_: &Caps)
         "cwd-inherit child exit code {code}: \
          4=current_dir_cap zero, 5=relative open failed (see cwd_child_main)"
     );
-    std::os::seraph::log!("command_cwd_inherit phase passed");
 }
 
 pub fn command_cwd_missing_phase(_: &Caps)
@@ -944,7 +940,6 @@ pub fn command_cwd_missing_phase(_: &Caps)
         std::io::ErrorKind::NotFound,
         "expected NotFound from cwd walk failure, got {err:?}",
     );
-    std::os::seraph::log!("command_cwd_missing phase passed");
 }
 
 pub fn command_invalid_elf_loop_phase(_: &Caps)
@@ -971,7 +966,6 @@ pub fn command_invalid_elf_loop_phase(_: &Caps)
         0,
         "spawn-target after invalid-ELF loop exited non-zero",
     );
-    std::os::seraph::log!("command_invalid_elf_loop phase passed");
 }
 
 /// Fixture the blob cells spawn: svctest itself, re-entered through
@@ -1071,7 +1065,6 @@ pub fn command_blobs_large_phase(_: &Caps)
         "large-blob child exit {status}: {BLOBS_CHILD_BAD_ARGV}=argv mismatch, \
          {BLOBS_CHILD_BAD_ENV}=env mismatch (see blobs_large_child_main)"
     );
-    std::os::seraph::log!("command_blobs_large phase passed");
 }
 
 /// The process ABI defines argv and env as UTF-8 strings, so std refuses a
@@ -1104,7 +1097,6 @@ pub fn command_non_utf8_refused_phase(_: &Caps)
         std::io::ErrorKind::InvalidInput,
         "a non-UTF-8 env value must surface as InvalidInput, got {err:?}"
     );
-    std::os::seraph::log!("command_non_utf8_refused phase passed");
 }
 
 /// `Command::spawn`, `Child::kill`, and dropping an unwaited `Child` each
@@ -1176,7 +1168,6 @@ pub fn command_from_spawned_thread_phase(_: &Caps)
     spawner
         .join()
         .expect("command_from_spawned_thread child panicked");
-    std::os::seraph::log!("command_from_spawned_thread phase passed");
 }
 
 /// The `procmgr_process_state` value and exit reason procmgr reports for the
@@ -1216,7 +1207,6 @@ pub fn stdio_file_unsupported_phase(_: &Caps)
         ErrorKind::Unsupported,
         "Stdio::from(File) spawn error must be Unsupported, got {err:?}"
     );
-    std::os::seraph::log!("stdio_file_unsupported phase passed");
 }
 
 /// Rounds of each refused request in [`procmgr_refusals_phase`]: the phase
@@ -1906,7 +1896,6 @@ pub fn procmgr_refusals_phase(_: &Caps)
          {UNDELIVERABLE_CALL_FAILED}=the create call failed, \
          {UNDELIVERABLE_GRANT_FAILED}=a reserve-spending grant failed"
     );
-    std::os::seraph::log!("procmgr_refusals phase passed");
 }
 
 /// procmgr refuses, with `INVALID_ARGUMENT`, a `CREATE_FROM_FILE` whose argv
@@ -2270,7 +2259,6 @@ pub fn procmgr_dma_hold_phase(_: &Caps)
         "a held child's pages were not back in the pool after RELEASE_HOLD in any of \
          {DMA_HOLD_WINDOWS} windows"
     );
-    std::os::seraph::log!("procmgr_dma_hold phase passed");
 }
 
 /// `QUERY_PROCESS` polls for the verified module's child to exit. A test wait bound.
@@ -2463,7 +2451,7 @@ pub fn create_process_verifies_module_phase(_: &Caps)
     edit_grant(grant, pages, image.len(), &flip);
 
     super::memmgr::release_grant(grant, region_id);
-    std::os::seraph::log!("create_process_verifies_module phase passed ({pages} pages)");
+    std::os::seraph::log!("create_process_verifies_module: {pages} pages verified");
 }
 
 /// procmgr refuses a `CREATE_FROM_FILE` of `/tests/fixtures/programs/spawn-target` under another
@@ -2488,7 +2476,6 @@ pub fn create_from_file_refuses_wrong_name_phase(_: &Caps)
         procmgr_errors::SIGNATURE_REFUSED,
         "CREATE_FROM_FILE under a different name",
     );
-    std::os::seraph::log!("create_from_file_refuses_wrong_name phase passed");
 }
 
 /// `CONFIGURE_PIPE` cells on a child created (and never started) through raw

@@ -491,7 +491,6 @@ fn snapshot_phase(caps: &Caps)
     let badge = child.badge;
     child.finish();
     refusals(authority, badge);
-    std::os::seraph::log!("procmgr_snapshot phase passed");
 }
 
 /// Snapshot the child and check the object; see the module documentation.

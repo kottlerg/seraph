@@ -394,8 +394,7 @@ pub fn logdisk_phase(caps: &Caps)
         "logdisk: {left}.log, the killed logdisk's last, changed after the restart"
     );
     std::os::seraph::log!(
-        "logdisk phase passed ({LINES} lines in seq order, files {:?} to {newest}, restart opened \
-         {opened}.log)",
+        "logdisk: lines={LINES} first_file={:?} newest_file={newest} reopened={opened}.log",
         held.first().map(|(n, _)| *n)
     );
 }

@@ -119,7 +119,7 @@ pub fn identity() -> &'static [Phase]
 pub fn alloc_phase(_: &Caps)
 {
     let boxed: Box<u64> = Box::new(0xDEAD_BEEF_CAFE_BABE);
-    std::os::seraph::log!("Box<u64>={:#018x}", *boxed);
+    std::os::seraph::log!("alloc: Box<u64>={:#018x}", *boxed);
 
     let mut v: Vec<u64> = Vec::new();
     for i in 0u64..64
@@ -127,33 +127,32 @@ pub fn alloc_phase(_: &Caps)
         v.push(i);
     }
     let sum: u64 = v.iter().sum();
-    std::os::seraph::log!("Vec sum(0..64)={sum:#018x}");
+    std::os::seraph::log!("alloc: Vec sum(0..64)={sum}");
     let popped = v.pop().unwrap_or(0);
-    std::os::seraph::log!("Vec::pop={popped:#018x}");
+    std::os::seraph::log!("alloc: Vec::pop={popped}");
 
     let mut s = String::new();
     for _ in 0..8
     {
         s.push_str("seraph ");
     }
-    std::os::seraph::log!("String::len={:#018x}", s.len() as u64);
+    std::os::seraph::log!("alloc: String::len={}", s.len() as u64);
 
     let mut m: BTreeMap<u64, u64> = BTreeMap::new();
     for k in 0u64..16
     {
         m.insert(k, k.checked_mul(100).expect("BTreeMap value overflowed"));
     }
-    std::os::seraph::log!("BTreeMap::len={:#018x}", m.len() as u64);
+    std::os::seraph::log!("alloc: BTreeMap::len={}", m.len() as u64);
     if let Some(&v10) = m.get(&10)
     {
-        std::os::seraph::log!("BTreeMap[10]={v10:#018x}");
+        std::os::seraph::log!("alloc: BTreeMap[10]={v10}");
     }
 
     drop(boxed);
     drop(v);
     drop(s);
     drop(m);
-    std::os::seraph::log!("dealloc churn complete");
 }
 
 pub fn churn_phase(_: &Caps)
@@ -203,7 +202,6 @@ pub fn churn_phase(_: &Caps)
         }
     }
     drop(keep);
-    std::os::seraph::log!("churn phase passed ({ITERS} iters)");
 }
 
 #[expect(
@@ -249,8 +247,6 @@ pub fn alloc_grow_phase(_: &Caps)
 
     let post: Vec<u32> = (0..4096u32).collect();
     assert_eq!(post.last().copied(), Some(4095));
-
-    std::os::seraph::log!("alloc_grow phase passed ({BIG} bytes + 8 KiB interleaved)");
 }
 
 /// Call memmgr over svctest's own badged endpoint, panicking with `what` if
@@ -418,7 +414,7 @@ pub fn memory_usage_phase(_: &Caps)
         "usage after a {USAGE_GRANT_PAGES}-page grant (before {own})"
     );
     assert_eq!(released, own, "usage after the grant's release");
-    std::os::seraph::log!("memory usage {own} -> {granted} -> {released} pages, no max");
+    std::os::seraph::log!("memmgr_memory_usage: usage {own} -> {granted} -> {released} pages");
 }
 
 /// A `DONATE_MEMORY_CAPS` from a client other than procmgr is refused with
@@ -444,7 +440,6 @@ pub fn donate_unauthorized_phase(_: &Caps)
     );
 
     release_grant(grant, region_id);
-    std::os::seraph::log!("non-procmgr donation refused with UNAUTHORIZED");
 }
 
 /// Page-sized wait sets [`object_slab_release_phase`] creates and deletes.
@@ -527,8 +522,8 @@ pub fn object_slab_release_phase(_: &Caps)
         );
     }
     std::os::seraph::log!(
-        "object_slab_release: {RELEASE_CHURN} page-sized wait sets released, \
-         charge back to {base} pages after each"
+        "object_slab_release: {RELEASE_CHURN} page-sized wait sets released, charge back to {base} \
+         pages after each"
     );
 }
 
@@ -571,7 +566,6 @@ pub fn grant_retyped_unmappable_phase(_: &Caps)
     std::os::seraph::unreserve_pages(range);
     // The donation holds its own reference on the grant's memory.
     syscall::cap_delete(grant).expect("cap_delete of grant");
-    std::os::seraph::log!("retyped grant page refused by mem_map");
 }
 
 /// `std::os::seraph::fund_cspace_slot_budget` raises svctest's own `CSpace`
@@ -595,7 +589,7 @@ pub fn cspace_slot_budget_phase(_: &Caps)
         after >= want,
         "CSpace headroom {after} after funding falls short of {want}"
     );
-    std::os::seraph::log!("CSpace headroom funded {before} -> {after} (asked {want})");
+    std::os::seraph::log!("cspace_headroom: headroom funded {before} -> {after}, asked={want}");
 }
 
 /// The low-water mark the [`cspace_headroom_phase`] holds svctest's `CSpace`
@@ -676,8 +670,8 @@ pub fn cspace_headroom_phase(_: &Caps)
         "the CSpace held {copies} more slots without growing past {before}"
     );
     std::os::seraph::log!(
-        "CSpace held past its start: {copies} copies from headroom {start_headroom}, capacity \
-         {before} -> {after}"
+        "cspace_slot_budget: CSpace held past its start, copies={copies} \
+         start_headroom={start_headroom} capacity={before}->{after}"
     );
 }
 
@@ -713,8 +707,8 @@ pub fn cspace_zero_slots_phase(_: &Caps)
             Ok(headroom) =>
             {
                 std::os::seraph::log!(
-                    "CSpace wedge {wedge}: funded from zero free slots to headroom {headroom}, \
-                     {} copies and {} grants held",
+                    "cspace_zero_slots: wedge {wedge} funded from zero free slots, \
+                     headroom={headroom} copies={} grants={}",
                     copies.len(),
                     grants.len()
                 );
@@ -1035,8 +1029,8 @@ pub fn stray_cap_flood_phase(_: &Caps)
         "QUERY_POOL_STATUS status after the flood"
     );
     std::os::seraph::log!(
-        "memmgr answered {total_calls} calls carrying {} stray caps; its used CSpace slots rose \
-         by at most {largest_rise} across a case, against a slack of {STRAY_CAP_SLACK}",
+        "memmgr_stray_cap_flood: used CSpace slots within the slack, calls={total_calls} \
+         stray_caps={} largest_rise={largest_rise} slack={STRAY_CAP_SLACK}",
         total_calls
             .checked_mul(MSG_CAP_SLOTS_MAX)
             .expect("stray cap total overflowed")
@@ -1096,7 +1090,8 @@ pub fn ram_accounted_identity_phase(_: &Caps)
         if system_ram == kernel_reserved.saturating_add(pool_total)
         {
             std::os::seraph::log!(
-                "ram_accounted_identity passed: system_ram={system_ram} == kernel_reserved={kernel_reserved} + pool_total={pool_total} (residual=0)"
+                "ram_accounted_identity: system_ram={system_ram} kernel_reserved={kernel_reserved} \
+                 pool_total={pool_total}"
             );
             return;
         }
@@ -1400,8 +1395,8 @@ pub fn frame_reclaim_live_object_phase(_: &Caps)
         "frame_reclaim_live_object: endpoint page after its last SEND went",
     );
     std::os::seraph::log!(
-        "frame_reclaim_live_object: dead child's endpoint page held ({baseline} -> {after_kill} \
-         deferred bytes), then pooled once the SEND went"
+        "frame_reclaim_live_object: endpoint page pooled once the SEND went, deferred {baseline} \
+         -> {after_kill} bytes"
     );
 }
 
@@ -1473,8 +1468,8 @@ pub fn frame_reclaim_mapped_release_phase(_: &Caps)
         "frame_reclaim_mapped_release: released page after its mapping went",
     );
     std::os::seraph::log!(
-        "frame_reclaim_mapped_release: mapped released page held ({baseline} -> {held} deferred \
-         bytes), then pooled once unmapped"
+        "frame_reclaim_mapped_release: released page pooled once unmapped, deferred {baseline} -> \
+         {held} bytes"
     );
 }
 
@@ -1524,8 +1519,8 @@ pub fn frame_reclaim_held_cap_release_phase(_: &Caps)
         "frame_reclaim_held_cap_release: released page after its last other cap went",
     );
     std::os::seraph::log!(
-        "frame_reclaim_held_cap_release: released page held by a live cap ({baseline} -> {held} \
-         deferred bytes), then pooled once the cap went"
+        "frame_reclaim_held_cap_release: released page pooled once the cap went, deferred \
+         {baseline} -> {held} bytes"
     );
 }
 
@@ -1640,9 +1635,6 @@ pub fn phys_base_withheld_phase(_: &Caps)
     }
 
     release_grant(grant, region_id);
-    std::os::seraph::log!(
-        "phys_base_withheld: grant carries a region id, PHYS_BASE and ASPACE_QUERY refused"
-    );
 }
 
 /// Role token for [`scrub_child_main`].
@@ -1912,8 +1904,8 @@ pub fn frame_scrub_phase(_: &Caps)
          ({page_marker}) in the grants drawn after a release"
     );
     std::os::seraph::log!(
-        "memmgr_frame_scrub: {} grant pages and {SCRUB_DEMAND_PAGES} demand pages after a death, \
-         {SCRUB_PAGE_DRAWS} grant pages after a release, all zero",
+        "memmgr_frame_scrub: pages read zero, grant_after_death={} \
+         demand_after_death={SCRUB_DEMAND_PAGES} grant_after_release={SCRUB_PAGE_DRAWS}",
         u64::from(SCRUB_PAGES).saturating_mul(SCRUB_DRAWS as u64)
     );
 }
@@ -2261,9 +2253,5 @@ pub fn pressure_phase(_: &Caps)
     // 5. A draw-room bit alone is no change of level.
     draw_room_bit_alone(runtime_sig);
 
-    std::os::seraph::log!(
-        "memmgr_pressure: Normal -> Low at {low_free} of {total} pages free -> Normal, each \
-         change signalled to the registration in place, the last wait outlasting stops of its \
-         thread, and a draw-room bit alone ending no wait for a change of level"
-    );
+    std::os::seraph::log!("memmgr_pressure: Normal -> Low at {low_free} of {total} pages free");
 }

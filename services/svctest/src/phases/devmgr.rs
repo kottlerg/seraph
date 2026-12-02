@@ -345,7 +345,7 @@ fn device_location_phase(caps: &Caps)
         "location: the serial driver's UART is a platform device"
     );
     std::os::seraph::log!(
-        "devmgr_device_location passed: keyboard at {:04x}:{:02x}:{:02x}.{}, serial on none",
+        "devmgr_device_location: keyboard at {:04x}:{:02x}:{:02x}.{}",
         keyboard.segment,
         keyboard.bus,
         keyboard.device,
@@ -685,11 +685,8 @@ fn on_demand_bind_phase(caps: &Caps)
     let _ = syscall::cap_delete(watch.note);
 
     std::os::seraph::log!(
-        "devmgr_on_demand_bind passed: settle ended at its bound after {settle:?}, \
-         never-ready and refusing fixtures destroyed, bind abandoned for the fixture that died \
-         before its bootstrap request, dead driver withdrawn, later ordinal \
-         kept, driver whose worker thread faulted withdrawn, second bind settled after \
-         {rebind:?}, watch signalled on serve and withdrawals"
+        "devmgr_on_demand_bind: settled at its bound after {settle:?}, rebind settled after \
+         {rebind:?}"
     );
 }
 
@@ -913,13 +910,12 @@ fn dma_confinement_phase(caps: &Caps)
     if !probe.confined
     {
         std::os::seraph::log!(
-            "devmgr_dma_confinement passed unconfined: outcome {outcome}, device address {iova:#x}"
+            "devmgr_dma_confinement: unconfined, outcome={outcome} iova={iova:#x}"
         );
         return;
     }
     std::os::seraph::log!(
-        "devmgr_dma_confinement passed: mapped copy arrived at IOVA {iova:#x}, \
-         the copy after its unmap faulted ({faults} faults)"
+        "devmgr_dma_confinement: copy after its unmap faulted, iova={iova:#x} faults={faults}"
     );
 }
 
@@ -990,7 +986,6 @@ fn assert_dma_probe(caps: &Caps, phase: &str) -> DmaProbe
 fn msi_delivery_phase(caps: &Caps)
 {
     assert_msi_delivered(caps, "devmgr_msi_delivery");
-    std::os::seraph::log!("devmgr_msi_delivery passed: the edu device's MSI was delivered");
 }
 
 /// Run `INTERRUPT_PROBE` on the fixture and assert that it holds the device's
@@ -1044,7 +1039,7 @@ fn msi_forge_phase(caps: &Caps)
             !made,
             "{PHASE}: the fixture forged a message for an unconfined device"
         );
-        std::os::seraph::log!("{PHASE} passed unconfined: no forged write is made");
+        std::os::seraph::log!("{PHASE}: unconfined, no forged write");
         return;
     }
     let (own, forged_delivered) = (probe.word(2) != 0, probe.word(3) != 0);
@@ -1083,8 +1078,7 @@ fn msi_forge_phase(caps: &Caps)
         );
     }
     std::os::seraph::log!(
-        "{PHASE} passed: own message at {address:#x} delivered, forged message at {forged:#x} \
-         not delivered ({faults} faults)"
+        "{PHASE}: forged message not delivered, own={address:#x} forged={forged:#x} faults={faults}"
     );
 }
 
@@ -1122,9 +1116,7 @@ fn msi_churn_phase(caps: &Caps)
         "devmgr_msi_churn: after the bound notification's and the binding's deletes under \
          raises, the next binding received no interrupt"
     );
-    std::os::seraph::log!(
-        "devmgr_msi_churn passed: both cases' next bindings received the MSI ({raises} raises)"
-    );
+    std::os::seraph::log!("devmgr_msi_churn: next bindings received the MSI, raises={raises}");
 }
 
 /// The line devmgr logs when it restarted the IOMMU driver
@@ -1273,7 +1265,7 @@ fn iommu_restart_phase(caps: &Caps)
             let _ = stream_words(caps, DMA_STREAM_STOP, PHASE);
         }
         std::os::seraph::log!(
-            "{PHASE} skipped: no IOMMU confines the edu device (stream started {started})"
+            "phase={PHASE} skipped: no IOMMU confines the edu device, stream_started={started}"
         );
         return;
     }
@@ -1312,9 +1304,8 @@ fn iommu_restart_phase(caps: &Caps)
     assert_msi_delivered(caps, PHASE);
     super::fs_ipc::assert_bootstrap_bundle_header(PHASE);
     std::os::seraph::log!(
-        "{PHASE} passed: {arrived} stream rounds arrived across the restart ({domains} domains \
-         attached again, {mappings} mappings installed again, {holds} holds released), none \
-         failed, no fault; DMA, interrupt and filesystem read served after it"
+        "{PHASE}: stream across the IOMMU restart, rounds={arrived} domains={domains} \
+         mappings={mappings} holds={holds}"
     );
 }
 
@@ -1366,7 +1357,4 @@ fn msi_release_phase(caps: &Caps)
         "devmgr_msi_release: the exited fixture was not withdrawn"
     );
     crate::phases::memmgr::ram_accounted_identity_phase(caps);
-    std::os::seraph::log!(
-        "devmgr_msi_release passed: the fixture's target was released and RAM stays accounted"
-    );
 }

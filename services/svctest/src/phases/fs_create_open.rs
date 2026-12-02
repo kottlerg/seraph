@@ -156,7 +156,6 @@ fn fs_create_open_phase(_: &Caps)
     cwd_at_max(svctest, ipc_buf);
     send_only_root(svctest, ipc_buf);
     let _ = syscall::cap_delete(svctest);
-    std::os::seraph::log!("fs_create_open phase passed");
 }
 
 /// A SEND-only copy of the session cap `session`, for a request to move.

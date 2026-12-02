@@ -119,7 +119,6 @@ fn mount_deny_phase(caps: &Caps)
         "vfsd_mount_deny: {FRESH} exists after a refused MOUNT"
     );
     assert_mounts_answer("vfsd_mount_deny");
-    std::os::seraph::log!("vfsd mount-deny phase passed (UNAUTHORIZED, nothing mounted)");
 }
 
 /// `MOUNT` of the root role at `/` and of the data role at `/esp`, both
@@ -154,9 +153,6 @@ fn mount_rejects_mounted_paths_phase(caps: &Caps)
         }
     }
     assert_mounts_answer("vfsd_mount_rejects");
-    std::os::seraph::log!(
-        "vfsd mounted-path phase passed ({REJECT_ROUNDS} rounds of TABLE_FULL, mounts answer)"
-    );
 }
 
 /// `MOUNT` of the data role at a fresh path, while the data partition is
@@ -198,10 +194,6 @@ fn mount_rejects_mounted_partition_phase(caps: &Caps)
         "vfsd_mount_rejects_partition: {FRESH} exists after a refused MOUNT"
     );
     assert_mounts_answer("vfsd_mount_rejects_partition");
-    std::os::seraph::log!(
-        "vfsd mounted-partition phase passed ({REJECT_ROUNDS} rounds of {name}, nothing \
-         mounted)"
-    );
 }
 
 /// `MOUNT` whose stated path length exceeds the path bytes the data words
@@ -222,7 +214,6 @@ fn mount_short_path_phase(caps: &Caps)
         "MOUNT with path_len past its data must reply NOT_FOUND (got {label:#x})"
     );
     assert_mounts_answer("vfsd_mount_short_path");
-    std::os::seraph::log!("vfsd short-path phase passed (NOT_FOUND)");
 }
 
 /// Send `GET_SWAP_PARTITION` with `version` on `cap`: the reply label and
@@ -274,8 +265,4 @@ fn swap_partition_phase(caps: &Caps)
         "{WHAT}: a stale version must reply LABEL_VERSION_MISMATCH (got {label:#x})"
     );
     assert!(got.is_empty(), "{WHAT}: the version refusal carried a cap");
-    std::os::seraph::log!(
-        "vfsd swap-partition phase passed (deny and mount refused UNAUTHORIZED; stale version \
-         refused LABEL_VERSION_MISMATCH)"
-    );
 }

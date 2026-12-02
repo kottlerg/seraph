@@ -239,8 +239,7 @@ pub fn logd_sinks_phase(caps: &Caps)
     let (taken, hint) = checked.unwrap_or_else(|e| panic!("{e}"));
     restored.unwrap_or_else(|e| panic!("{e}"));
     std::os::seraph::log!(
-        "logd_sinks: {taken} lines taken while the serial driver was stopped, one refused with a \
-         {hint} ms hint and taken once the sink stalled"
+        "logd_sinks: {taken} lines taken with the serial driver stopped, hint={hint} ms"
     );
 
     let hidden = HIDDEN_LINE.as_bytes().to_vec();
@@ -270,8 +269,8 @@ fn framebuffer_cases(caps: &Caps)
     retained_seq(caps.logd_query, &lines, "framebuffer stopped");
     let dropped = await_fb_notice(caps.logd_query, &notices, "the stopped driver's start");
     std::os::seraph::log!(
-        "logd_sinks: {FLOOD_LINES} lines taken while the framebuffer driver was stopped, \
-         {dropped} counted dropped"
+        "logd_sinks: {FLOOD_LINES} lines taken with the framebuffer driver stopped, \
+         dropped={dropped}"
     );
 
     kill(authority, fb, "framebuffer");
@@ -301,8 +300,7 @@ fn framebuffer_cases(caps: &Caps)
     retained_seq(caps.logd_query, &lines, "restarted framebuffer stopped");
     let dropped = await_fb_notice(caps.logd_query, &notices, "the restarted driver's start");
     std::os::seraph::log!(
-        "logd_sinks: logd's framebuffer writer took up the restarted driver, {dropped} lines \
-         counted dropped"
+        "logd_sinks: framebuffer writer took up the restarted driver, dropped={dropped}"
     );
 }
 
@@ -591,7 +589,7 @@ pub fn logd_flush_phase(caps: &Caps)
     let (hint, took) = answered.unwrap_or_else(|e| panic!("{e}"));
     restored.unwrap_or_else(|e| panic!("{e}"));
     std::os::seraph::log!(
-        "logd_flush: pending with a {hint} ms hint, then flushed in {} ms with the serial driver \
+        "logd_flush: pending with a {hint} ms hint, flushed in {} ms with the serial driver \
          stopped",
         took.as_millis()
     );

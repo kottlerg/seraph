@@ -141,17 +141,14 @@ fn swap_commit_phase(caps: &Caps)
     else
     {
         std::os::seraph::log!(
-            "{PHASE} phase passed (a commitment of {within} pages within the allowance \
-             admitted, one of {past} past it refused; crashd not holding, no write)"
+            "{PHASE}: crashd not holding, within={within} pages admitted, past={past} pages refused"
         );
         return;
     };
     let (pages, lines) = write_past_draw_room(caps.logd_query);
     std::os::seraph::log!(
-        "{PHASE} phase passed (a commitment of {within} pages within the allowance admitted, one \
-         of {past} past it refused; {pages} pages written, all but the first {STEP_PAGES} past \
-         the draw room, and read back, crashd holding {} faults and resuming {} within its \
-         {stall_ms} ms stall)",
+        "{PHASE}: writes past the draw room read back, within={within} past={past} written={pages} \
+         pages first_step={STEP_PAGES} pages held={} resumed={} stall={stall_ms} ms",
         lines.held,
         lines.resumed
     );

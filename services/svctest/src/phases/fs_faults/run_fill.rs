@@ -65,9 +65,7 @@ pub fn fs_run_fill_phase(_: &Caps)
     failed_run_read_fills_its_page(&disk);
     cursor_retired_by_fat_change(&disk);
     std::os::seraph::log!(
-        "fs_run_fill passed: {reads} data reads for a {FILE_PAGES}-page scan, the longest \
-         {longest} sectors; a read off the sequence filled one page; a failed run read \
-         filled its page alone and runs went on; a cursor did not outlive a FAT change"
+        "fs_run_fill: data reads={reads} for a {FILE_PAGES}-page scan, longest={longest} sectors"
     );
 }
 

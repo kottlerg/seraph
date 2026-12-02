@@ -25,7 +25,7 @@ pub fn pwrmgr_cap_deny_phase(caps: &Caps)
     let pwrmgr_noauth_cap = caps.pwrmgr_noauth;
     if pwrmgr_noauth_cap == 0
     {
-        std::os::seraph::log!("pwrmgr cap-deny phase skipped: no no-authority cap");
+        std::os::seraph::log!("phase=pwrmgr_cap_deny skipped: no no-authority cap");
         return;
     }
 
@@ -41,7 +41,6 @@ pub fn pwrmgr_cap_deny_phase(caps: &Caps)
         "pwrmgr SHUTDOWN through no-authority cap must reply UNAUTHORIZED (got {:#x})",
         reply.label
     );
-    std::os::seraph::log!("pwrmgr cap-deny phase passed (UNAUTHORIZED reply)");
 }
 
 /// The `reboot` role, run by the `reboot` test recipe
@@ -79,10 +78,10 @@ pub fn reentry_main(role: &str)
     match unsafe { ipc::ipc_call(cap, &msg, ipc_buf) }
     {
         Ok(r) => std::os::seraph::log!(
-            "reboot fixture: pwrmgr REBOOT returned (label={:#x})",
+            "reboot fixture: pwrmgr REBOOT answered, label={:#x}",
             r.label
         ),
-        Err(e) => std::os::seraph::log!("reboot fixture: pwrmgr REBOOT ipc_call failed ({e})"),
+        Err(e) => std::os::seraph::log!("reboot fixture: pwrmgr REBOOT failed, err={e}"),
     }
     std::process::exit(1);
 }
@@ -105,7 +104,7 @@ pub fn request_shutdown(pwrmgr_auth_cap: u64)
 {
     if pwrmgr_auth_cap == 0
     {
-        std::os::seraph::log!("pwrmgr SHUTDOWN skipped: no authority cap");
+        std::os::seraph::log!("shutdown not requested: no pwrmgr authority cap");
         return;
     }
 
@@ -116,10 +115,7 @@ pub fn request_shutdown(pwrmgr_auth_cap: u64)
     let reply = unsafe { ipc::ipc_call(pwrmgr_auth_cap, &msg, ipc_buf) };
     match reply
     {
-        Ok(r) => std::os::seraph::log!(
-            "pwrmgr SHUTDOWN returned unexpectedly (label={:#x})",
-            r.label
-        ),
-        Err(_) => std::os::seraph::log!("pwrmgr SHUTDOWN ipc_call failed"),
+        Ok(r) => std::os::seraph::log!("pwrmgr SHUTDOWN answered, label={:#x}", r.label),
+        Err(e) => std::os::seraph::log!("pwrmgr SHUTDOWN failed, err={e}"),
     }
 }

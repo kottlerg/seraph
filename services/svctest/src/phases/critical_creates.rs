@@ -293,8 +293,8 @@ impl Checks
         }
         let shown = |staged: bool| if staged { "ok" } else { "not staged" };
         std::os::seraph::log!(
-            "{phase}: creates while memory was critical passed (own create refused OUT_OF_MEMORY \
-             after {attempts} attempts; reserve create: {}; worker restart after the window: {})",
+            "{phase}: creates at critical memory, attempts={attempts} reserve_create={} \
+             worker_restart={}",
             shown(self.creator.is_some()),
             shown(self.worker.is_some())
         );
@@ -318,22 +318,6 @@ pub fn reentry_main(role: &str)
     }
 }
 
-/// [`ipc::recv_guard::RecvGuard`] hook of the fixture's receive loop.
-fn recv_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
-{
-    match stage
-    {
-        ipc::recv_guard::RecvFailureStage::First =>
-        {
-            std::os::seraph::log!(warn: "ipc_recv failing (err={err}); backing off");
-        }
-        ipc::recv_guard::RecvFailureStage::Fatal =>
-        {
-            std::os::seraph::log!(error: "ipc_recv wedged (err={err}); exiting");
-        }
-    }
-}
-
 /// The reserve-creator fixture: serve [`PREPARE`] and [`CREATE`] on the
 /// endpoint its recipe provides, which svcmgr delivers in bootstrap slot 0.
 /// Its node is a reserve node, so it may allocate.
@@ -353,13 +337,13 @@ fn fixture_main() -> !
         .map_or(0, |[cap]| cap);
     if service == 0
     {
-        std::os::seraph::log!(error: "no service endpoint");
+        std::os::seraph::log!(info: "no service endpoint");
         syscall::thread_exit();
     }
     std::os::seraph::log!("serving");
     let mut files: Files = [(0, 0); ATTEMPTS];
     let mut next = 0;
-    let mut guard = ipc::recv_guard::RecvGuard::new(recv_diag);
+    let mut guard = ipc::recv_guard::RecvGuard::new(::recv_pool::log_recv_failure);
     loop
     {
         // SAFETY: ipc_buf is the registered IPC buffer page.
@@ -418,7 +402,7 @@ fn reserve_create(files: &mut Files, next: &mut usize) -> u64
     let Some(reply) = create_spawn_target(file, size, procmgr_labels::CREATE_RESERVE)
     else
     {
-        std::os::seraph::log!(warn: "CREATE_FROM_FILE | CREATE_RESERVE returned no reply");
+        std::os::seraph::log!(info: "CREATE_FROM_FILE | CREATE_RESERVE returned no reply");
         return CREATE_FAILED;
     };
     if reply.label == procmgr_errors::SUCCESS

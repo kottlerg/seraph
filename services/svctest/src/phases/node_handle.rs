@@ -109,7 +109,6 @@ fn node_handles_phase(_: &Caps)
     child_node();
     shared_sub_node();
     reaped_children_destroyed();
-    std::os::seraph::log!("memmgr_node_handles phase passed");
 }
 
 /// Call `target` with `msg` and return memmgr's reply.

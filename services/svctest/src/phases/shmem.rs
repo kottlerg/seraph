@@ -74,6 +74,4 @@ pub fn shmem_phase(_: &Caps)
     let drained = reader.read(&mut sink);
     assert_eq!(drained, CAP, "reader must drain capacity");
     assert!(sink.iter().all(|&b| b == 0xAA), "drained bytes mismatch");
-
-    std::os::seraph::log!("shmem phase passed");
 }

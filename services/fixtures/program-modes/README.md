@@ -467,7 +467,8 @@ below, which it makes in this order:
   logs the time from the first write to the sink's report, the throughput, and both ends' sends and
   waits.
 
-After the child exits successfully the phase logs `pipestress phase passed`.
+After the child exits successfully the phase returns, and svctest's runner logs
+`phase=pipestress passed`.
 
 ---
 
@@ -775,7 +776,7 @@ for the exit status. A pinned run's panic message names its mode with ` (pinned)
   [Process Lifecycle § Exit reason](../../../docs/process-lifecycle.md#exit-reason) (otherwise
   `death reason is not a fault class`), so a Fault or Killed reason passes.
 
-After the eleven runs it logs `threadstack phase passed`.
+After the eleven runs the phase returns, and svctest's runner logs `phase=threadstack passed`.
 
 ---
 

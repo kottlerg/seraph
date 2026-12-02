@@ -53,5 +53,4 @@ pub fn debugger_phase(_: &Caps)
         "debugger: exited non-clean: {:?}",
         status.code()
     );
-    std::os::seraph::log!("debugger phase passed");
 }

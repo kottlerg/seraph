@@ -176,5 +176,4 @@ pub fn threadstack_phase(_: &Caps)
     check_grow("eager-grow", Paging::Pinned);
     check_overflow("guard", Paging::Pinned);
     check_overflow("eager-bigframe", Paging::Pinned);
-    std::os::seraph::log!("threadstack phase passed");
 }

@@ -164,7 +164,8 @@ pub fn system_time_phase(_: &Caps)
 
     let (y, mo, dd, hh, mm, ss) = epoch_to_ymdhms(secs);
     std::os::seraph::log!(
-        "SystemTime phase passed ({y:04}-{mo:02}-{dd:02}T{hh:02}:{mm:02}:{ss:02}Z, sys_delta={sys_delta:?}, mono_bounds=[{mono_min:?}, {mono_max:?}], slack={slack:?})"
+        "system_time: wall clock {y:04}-{mo:02}-{dd:02}T{hh:02}:{mm:02}:{ss:02}Z, \
+         sys_delta={sys_delta:?} mono_bounds=[{mono_min:?}, {mono_max:?}] slack={slack:?}"
     );
 }
 
@@ -251,8 +252,7 @@ pub fn rtc_create_retry_phase(caps: &Caps)
     );
     let took = retried_us.saturating_sub(refused_us) / 1000;
     std::os::seraph::log!(
-        "rtc_create_retry phase passed (the RTC driver's restart refused while memory was \
-         critical; its first create retry {took} ms later)"
+        "rtc_create_retry: first create retry {took} ms after the refused restart"
     );
 }
 
@@ -416,7 +416,5 @@ pub fn timed_rtc_restart_phase(caps: &Caps)
         (SYSTEM_TIME_AFTER_2024_SECS..SYSTEM_TIME_BEFORE_2100_SECS).contains(&secs),
         "timed_rtc_restart: the restarted timed gives {secs}s, outside 2024 to 2100"
     );
-    std::os::seraph::log!(
-        "timed_rtc_restart phase passed (RTC driver and timed restarted, wall clock {secs}s)"
-    );
+    std::os::seraph::log!("timed_rtc_restart: wall clock {secs} s after the restarts");
 }

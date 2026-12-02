@@ -596,8 +596,7 @@ fn log_receive_loop(log_ep: u64, ipc_buf_raw: *mut u64) -> !
                 // The thread exits at the loop's top and receives no more, so
                 // the acknowledgement goes alone. No flush of this slot binds
                 // a call (one sends alone, and the other loop makes none), so
-                // none is held to refuse; one would get the empty reply every
-                // label this loop does not serve gets.
+                // none is held to refuse.
                 // SAFETY: ipc_buf_raw is the log thread's registered IPC buffer page.
                 unsafe { reply.send_last(|_| 0, ipc_buf_raw) };
                 HANDOVER_COMPLETE.store(true, core::sync::atomic::Ordering::Release);
@@ -605,10 +604,18 @@ fn log_receive_loop(log_ep: u64, ipc_buf_raw: *mut u64) -> !
         }
         else
         {
-            // Unknown label, or a handover label from a log sender rather
-            // than real-logd's unbadged SEND: reply empty so the sender
-            // unblocks, the drain and the release untouched.
-            reply.set_status(0);
+            // A label init-logd does not serve, a handover label from a log
+            // sender rather than real-logd's unbadged SEND among them: the
+            // refusal its protocol reads as one, the drain and the release
+            // untouched.
+            reply.set(handover::unserved_reply(&recv));
+        }
+        // init-logd keeps no capability a message moves, a `LOG_SUBSCRIBE`'s
+        // signal among them, so no sender fills init's CSpace and with it the
+        // receive reserve this loop receives into.
+        for &cap in recv.caps()
+        {
+            let _ = syscall::cap_delete(cap);
         }
     }
 }

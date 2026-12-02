@@ -417,7 +417,7 @@ bits 16-31, and in bit 32 whether more entries follow this page:
 | `QUERY_DENIED` | 1 | the badge carries no authority the label is served on |
 | `QUERY_VERSION_MISMATCH` | 2 | `data[0]` is not logd's `LOG_LABELS_VERSION` |
 | `QUERY_INVALID` | 3 | a request word holds a value the label does not define, or a capability the label does not take |
-| `QUERY_STALE` | 4 | an ascending walk names another logd instance's epoch (§ Subscriptions) |
+| `QUERY_STALE` | 4 | an ascending walk names another logd instance's epoch (§ Subscriptions), or init-logd answered, before the handover |
 | `QUERY_FULL` | 5 | the subscription pool the badge draws from is full |
 | `QUERY_NO_SINK` | 6 | `SINK_SET` names no sink logd has |
 
@@ -453,10 +453,10 @@ this across its pages:
 A client that needs one consistent view walks again once the state it waits
 for is reached.
 
-init-logd, which holds the endpoint's RECV until the handover, answers every
-label it does not serve with an empty `label = 0` reply, which reads as an empty
-last page. A caller that runs before logd has taken the endpoint sees no slots
-and no history.
+init-logd, which holds the endpoint's RECV until the handover, serves no query:
+it refuses an authorised one `QUERY_STALE`, as an instance the caller does not
+follow ([handover-protocol.md](handover-protocol.md) § Answers before the
+release). A caller that runs before logd has taken the endpoint asks again.
 
 ### `log_labels::QUERY_SLOTS` (16)
 
@@ -799,8 +799,9 @@ The reply's label is its status:
   since the lines it marked went with the instance that held them. An instance reads every token
   as a number of its own: one above the next `seq` it would issue (from before logd restarted,
   while the new instance has retained fewer entries) answers `FLUSHED`, and a lower one waits on
-  the new instance's entries up to it, within the same bounds. `FLUSHED` is 0, so the empty reply
-  that init-logd gives a label it does not serve reads as flushed.
+  the new instance's entries up to it, within the same bounds. Before the handover, init-logd
+  answers an authorised flush `FLUSHED`: it writes each line it takes to the UART before it
+  answers ([handover-protocol.md](handover-protocol.md) § Answers before the release).
 - **Flushed.** The log is flushed for a token once the cursor of every holding `hold` sink, serial's
   by default, is at or past it: every entry before it that the sink shows written, or given up
   (§ Output sinks). A sink that holds nobody (stalled, unserved, absent, `off`, or written inline)

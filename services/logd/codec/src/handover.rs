@@ -13,9 +13,16 @@
 //! wire format is specified in
 //! [handover-protocol.md](../../docs/handover-protocol.md).
 
-use ipc::IpcMessage;
+use ipc::log_flush::{FLUSH_DENIED, FlushAnswer};
+use ipc::log_labels::{
+    HANDOVER_PULL, HANDOVER_RELEASE, LOG_CONTROL_AUTHORITY, LOG_FLUSH, LOG_FLUSH_AUTHORITY,
+    LOG_FOLLOW_AUTHORITY, LOG_QUERY_AUTHORITY, LOG_SUBSCRIBE, QUERY_HISTORY, QUERY_SLOTS,
+    SINK_LIST, SINK_SET,
+};
+use ipc::log_query::{QUERY_DENIED, QUERY_STALE, QUERY_VERSION_MISMATCH};
 use ipc::log_record::RECORD_MAX_BYTES;
 use ipc::stream_labels::{level_bits, level_of};
+use ipc::{IpcMessage, LOG_LABELS_VERSION};
 use syscall_abi::MSG_DATA_WORDS_MAX;
 
 /// `HANDOVER_PULL` reply status: more chunks follow.
@@ -70,11 +77,80 @@ pub const HANDOVER_SENDER_BADGE: u64 = 0;
 /// Whether a request that arrived with badge `badge` may drive the handover
 /// (`HANDOVER_PULL`, `HANDOVER_RELEASE`): only real-logd's unbadged SEND
 /// may, so a log sender can neither pull the drain nor end init-logd. Any
-/// other sender's handover label is answered as an unknown label.
+/// other sender's handover label is refused [`HANDOVER_REFUSED`]
+/// ([`unserved_reply`]).
 #[must_use]
 pub const fn drives_handover(badge: u64) -> bool
 {
     badge == HANDOVER_SENDER_BADGE
+}
+
+/// init-logd's answer to a request on the master log endpoint that it does
+/// not serve: any label but the stream labels, and the handover labels on
+/// real-logd's SEND (`services/logd/docs/handover-protocol.md` § Answers
+/// before the release). Each of logd's protocols gets the answer it reads
+/// as a refusal, never the empty reply that reads as success in every one:
+///
+/// * `QUERY_SLOTS`, `QUERY_HISTORY` and `LOG_SUBSCRIBE`, and `SINK_LIST` and
+///   `SINK_SET`: `QUERY_DENIED` on a badge without the label's authority,
+///   `QUERY_VERSION_MISMATCH` for another version, and otherwise
+///   `QUERY_STALE`, which a follower reads as the end of the logd instance it
+///   reached and subscribes again.
+/// * `LOG_FLUSH`: `FLUSH_DENIED` on a badge without `LOG_FLUSH_AUTHORITY`,
+///   the request's own refusal for one that does not decode, and otherwise
+///   `FLUSHED`, the answer that holds: init-logd writes each line it takes
+///   before it answers the sender.
+/// * `HANDOVER_PULL` and `HANDOVER_RELEASE`: [`HANDOVER_REFUSED`].
+/// * Any other label, `GET_LOG_CAP` included, the empty reply: no protocol
+///   is spoken with it, and `GET_LOG_CAP`'s caller finds no capability in it.
+#[must_use]
+pub fn unserved_reply(msg: &IpcMessage) -> IpcMessage
+{
+    match msg.label & STATUS_MASK
+    {
+        QUERY_SLOTS | QUERY_HISTORY | LOG_SUBSCRIBE =>
+        {
+            query_refusal(msg, LOG_QUERY_AUTHORITY | LOG_FOLLOW_AUTHORITY)
+        }
+        SINK_LIST | SINK_SET => query_refusal(msg, LOG_CONTROL_AUTHORITY),
+        LOG_FLUSH =>
+        {
+            if msg.badge & LOG_FLUSH_AUTHORITY == 0
+            {
+                return ipc::log_flush::refusal(FLUSH_DENIED);
+            }
+            match ipc::log_flush::decode_request(msg)
+            {
+                Ok(token) => FlushAnswer::Flushed {
+                    token: token.unwrap_or(0),
+                }
+                .reply(),
+                Err(status) => ipc::log_flush::refusal(status),
+            }
+        }
+        HANDOVER_PULL | HANDOVER_RELEASE => IpcMessage::new(HANDOVER_REFUSED),
+        _ => IpcMessage::new(0),
+    }
+}
+
+/// The refusal of a request of one of the `ipc::log_query` statuses' labels,
+/// which `authority` authorises: as logd refuses it, and `QUERY_STALE` where
+/// logd would serve it.
+fn query_refusal(msg: &IpcMessage, authority: u64) -> IpcMessage
+{
+    let status = if msg.badge & authority == 0
+    {
+        QUERY_DENIED
+    }
+    else if msg.word(0) != u64::from(LOG_LABELS_VERSION)
+    {
+        QUERY_VERSION_MISMATCH
+    }
+    else
+    {
+        QUERY_STALE
+    };
+    ipc::log_query::refusal(status)
 }
 
 /// `HANDOVER_RELEASE` reply status: released; init-logd exits.
@@ -82,6 +158,11 @@ pub const RELEASE_ACK: u64 = 0;
 /// `HANDOVER_RELEASE` reply status: a display name changed after its slot was
 /// sent; init-logd keeps serving and real-logd pulls again before releasing.
 pub const RELEASE_PENDING: u64 = 1;
+
+/// `HANDOVER_PULL` and `HANDOVER_RELEASE` reply status: refused, to a sender
+/// that does not drive the handover ([`drives_handover`]). It is neither a
+/// chunk's status nor a release's, so no caller reads it as either.
+pub const HANDOVER_REFUSED: u64 = 2;
 
 /// Number of times init-logd answers `HANDOVER_RELEASE` with
 /// [`RELEASE_PENDING`] before it acknowledges regardless, so a sender that
@@ -595,6 +676,124 @@ mod tests
         {
             assert!(!super::drives_handover(badge));
         }
+    }
+
+    /// `msg` as received with `badge`.
+    fn badged(mut msg: ipc::IpcMessage, badge: u64) -> ipc::IpcMessage
+    {
+        msg.badge = badge;
+        msg
+    }
+
+    /// Defect caught: init-logd answered every label it does not serve with
+    /// the empty reply, which reads as success in each of logd's protocols,
+    /// so an external sink whose `LOG_SUBSCRIBE` reached it before the
+    /// handover read a subscription with no token and stopped following.
+    #[test]
+    fn init_logd_refuses_a_query_it_does_not_serve_as_stale()
+    {
+        use ipc::log_labels::{LOG_FOLLOW_AUTHORITY, LOG_QUERY_AUTHORITY, QUERY_HISTORY};
+        use ipc::log_query::{
+            QUERY_DENIED, QUERY_STALE, QUERY_VERSION_MISMATCH, Subscribed, reply_status,
+            slots_request, subscribe_request,
+        };
+
+        for badge in [LOG_FOLLOW_AUTHORITY, LOG_QUERY_AUTHORITY]
+        {
+            let reply = super::unserved_reply(&badged(subscribe_request(5), badge));
+            assert_eq!(Subscribed::decode(&reply).err(), Some(QUERY_STALE));
+            let reply = super::unserved_reply(&badged(slots_request(None), badge));
+            assert_eq!(reply_status(reply.label), QUERY_STALE);
+            let history = ipc::IpcMessage::builder(QUERY_HISTORY)
+                .word(0, u64::from(ipc::LOG_LABELS_VERSION))
+                .build();
+            let reply = super::unserved_reply(&badged(history, badge));
+            assert_eq!(reply_status(reply.label), QUERY_STALE);
+        }
+        let reply = super::unserved_reply(&badged(
+            subscribe_request(5),
+            ipc::log_badges::LOG_BADGE_FIRST_CHILD,
+        ));
+        assert_eq!(Subscribed::decode(&reply).err(), Some(QUERY_DENIED));
+        let other = ipc::IpcMessage::builder(ipc::log_labels::QUERY_SLOTS)
+            .word(0, u64::from(ipc::LOG_LABELS_VERSION) + 1)
+            .build();
+        let reply = super::unserved_reply(&badged(other, LOG_QUERY_AUTHORITY));
+        assert_eq!(reply_status(reply.label), QUERY_VERSION_MISMATCH);
+    }
+
+    #[test]
+    fn init_logd_refuses_sink_control_as_stale()
+    {
+        use ipc::log_control::{decode_list_reply, list_request};
+        use ipc::log_labels::{LOG_CONTROL_AUTHORITY, LOG_QUERY_AUTHORITY, SINK_SET};
+        use ipc::log_query::{QUERY_DENIED, QUERY_STALE, reply_status};
+
+        let reply = super::unserved_reply(&badged(list_request(0), LOG_CONTROL_AUTHORITY));
+        assert_eq!(decode_list_reply(&reply).err(), Some(QUERY_STALE));
+        let reply = super::unserved_reply(&badged(list_request(0), LOG_QUERY_AUTHORITY));
+        assert_eq!(decode_list_reply(&reply).err(), Some(QUERY_DENIED));
+        let set = ipc::IpcMessage::builder(SINK_SET)
+            .word(0, u64::from(ipc::LOG_LABELS_VERSION))
+            .build();
+        let reply = super::unserved_reply(&badged(set, LOG_CONTROL_AUTHORITY));
+        assert_eq!(reply_status(reply.label), QUERY_STALE);
+    }
+
+    /// init-logd writes each line it takes before it answers, so a flush it
+    /// answers is flushed; a request logd refuses, it refuses the same way.
+    #[test]
+    fn init_logd_answers_an_authorised_flush_flushed()
+    {
+        use ipc::log_flush::{FLUSH_DENIED, FLUSH_VERSION_MISMATCH, FlushAnswer, request};
+        use ipc::log_labels::{LOG_FLUSH, LOG_FLUSH_AUTHORITY, LOG_QUERY_AUTHORITY};
+
+        let reply = super::unserved_reply(&badged(request(None), LOG_FLUSH_AUTHORITY));
+        assert_eq!(
+            FlushAnswer::decode(&reply),
+            Ok(FlushAnswer::Flushed { token: 0 })
+        );
+        let reply = super::unserved_reply(&badged(request(Some(7)), LOG_FLUSH_AUTHORITY));
+        assert_eq!(
+            FlushAnswer::decode(&reply),
+            Ok(FlushAnswer::Flushed { token: 7 })
+        );
+        let reply = super::unserved_reply(&badged(request(None), LOG_QUERY_AUTHORITY));
+        assert_eq!(FlushAnswer::decode(&reply), Err(FLUSH_DENIED));
+        let other = ipc::IpcMessage::builder(LOG_FLUSH)
+            .word(0, u64::from(ipc::LOG_LABELS_VERSION) + 1)
+            .build();
+        let reply = super::unserved_reply(&badged(other, LOG_FLUSH_AUTHORITY));
+        assert_eq!(FlushAnswer::decode(&reply), Err(FLUSH_VERSION_MISMATCH));
+    }
+
+    /// Defect caught: a log sender's `HANDOVER_RELEASE` got the empty reply,
+    /// which reads `RELEASE_ACK` while init-logd went on serving.
+    #[test]
+    fn init_logd_refuses_a_senders_handover_label()
+    {
+        use ipc::log_labels::{GET_LOG_CAP, HANDOVER_PULL, HANDOVER_RELEASE};
+
+        for label in [HANDOVER_PULL, HANDOVER_RELEASE]
+        {
+            let msg = badged(
+                ipc::IpcMessage::new(label),
+                ipc::log_badges::LOG_BADGE_FIRST_CHILD,
+            );
+            let reply = super::unserved_reply(&msg);
+            assert_eq!(reply.label, super::HANDOVER_REFUSED);
+            assert!(!super::is_done(reply.label));
+            assert!(!super::is_release_pending(reply.label));
+            assert_ne!(reply.label, super::RELEASE_ACK);
+            assert_ne!(reply.label & 0xFFFF, super::REPLY_MORE);
+        }
+        let msg = badged(
+            ipc::IpcMessage::new(GET_LOG_CAP),
+            ipc::log_badges::LOG_BADGE_FIRST_CHILD,
+        );
+        let reply = super::unserved_reply(&msg);
+        assert_eq!(reply.label, 0);
+        assert_eq!(reply.caps(), &[] as &[u64]);
     }
 
     use super::*;

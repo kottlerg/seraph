@@ -9,28 +9,41 @@
 //! it runs in user mode again (core/kernel/docs/syscalls.md
 //! § `SYS_MEMORY_ZERO` (79), § `SYS_THREAD_STOP` (20)).
 //!
-//! A zeroer pinned to [`TARGET_CPU`] zeroes all [`PIECE_PAGES`] pages of a
-//! piece in one call, which it starts once the stopper runs. A stopper pinned
-//! to [`STOP_CPU`] spins until the piece's first page reads zero, so the call
-//! is under way, reads the first page of the second-last batch, and stops the
-//! zeroer. `SYS_THREAD_STOP` returns once the zeroer has left its CPU; the
-//! stopper then records whether the zeroer's call had returned to user mode.
-//! The harness restarts the zeroer, which records its count and exits.
+//! A zeroer pinned to [`TARGET_CPU`] loops until the harness ends the loop:
+//! it writes the pattern to the first and the last word of every batch of a
+//! piece, zeroes all [`PIECE_PAGES`] pages in one call, and records the
+//! call's count and then the call. A stopper pinned to [`STOP_CPU`] waits for
+//! the first recorded call, then for the first batch's head to read the
+//! pattern and then zero, so a later call is under way, stops the zeroer, and
+//! records the calls recorded once the stop has returned, that is once the
+//! zeroer has left its CPU. The harness then ends the zeroer's loop and
+//! restarts it; the zeroer records the call it was in, if any, and exits.
 //!
-//! An attempt is conclusive when the late page still held the pattern, so the
-//! stop was issued with at least two batches left, and the stop completed
-//! with the zeroer's call not yet back in user mode. A conclusive attempt
-//! passes when the call returned a count short of the piece, at a batch
-//! boundary, with exactly that prefix zeroed and the rest intact. A kernel
-//! that runs the call to its end whatever stops its caller returns the whole
-//! piece and fails. An attempt in which the stop came too late, or the call
-//! was back in user mode first, is inconclusive and is made again, up to
-//! [`ATTEMPT_LIMIT`] attempts: a call can end for another reason (a
-//! preemption) just before the stop reaches it, and a thread the stop finds
-//! in user mode runs on until its next tick. A kernel whose return from a
-//! store that ended for the stop does not deschedule the caller lets every
-//! zeroer back into user mode first, so no attempt is conclusive and the case
-//! fails.
+//! The zeroer spends almost all its time inside a call, so the stop finds it
+//! there however long the host holds the stopper's vCPU before the stop
+//! lands. The call it was in returned to user mode only after the restart
+//! when the zeroer recorded exactly one call after the stop. An attempt is
+//! conclusive when that call returned a count short of the piece: it passes
+//! when the count is at a batch boundary, with the batches below it zeroed
+//! and the rest intact.
+//!
+//! An attempt is inconclusive, and made again, up to [`ATTEMPT_LIMIT`]
+//! attempts, when the stop marked the zeroer during its call's last batch, so
+//! the call ended whole, or found it in user mode and a tick took it off its
+//! CPU before its next call stored a batch. The first is one batch of the
+//! call's 512. The second needs the stop to land in the pattern writes, which
+//! store two words of each batch where the call stores all of its 64 KiB, and
+//! a tick to follow it there. A slower accelerator or a loaded host stretches
+//! the zeroer's loop as a whole, or holds a vCPU at a point of it that its
+//! share of the loop's time chooses, so neither share depends on the cell
+//! that runs the case (TCG, KVM, and KVM on CET shadow stacks; both
+//! architectures): most attempts are conclusive, and [`ATTEMPT_LIMIT`]
+//! inconclusive attempts in a row do not happen while the kernel is right. A
+//! kernel that runs the call to its end whatever stops its caller returns the
+//! whole piece every time, and one whose return from a store that ended for
+//! the stop does not deschedule the caller lets the zeroer record that call,
+//! and run on, in user mode before the stop completes, so no attempt is
+//! conclusive and the case fails.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -59,41 +72,40 @@ const STOP_CPU: u32 = 0;
 const PIECE_PAGES: u64 = 8192;
 /// Pages of one batch of `SYS_MEMORY_ZERO` (core/kernel/docs/syscalls.md).
 const BATCH_PAGES: u64 = 16;
-/// The page the stopper reads before its stop: the first of the second-last
-/// batch.
-const LATE_PAGE: u64 = PIECE_PAGES - 2 * BATCH_PAGES;
+/// Batches of the piece.
+const PIECE_BATCHES: u64 = PIECE_PAGES / BATCH_PAGES;
 /// The scratch VA the piece is mapped at (crate docs § Scratch VAs).
 const PIECE_VA: u64 = 0x1_7800_0000;
 /// The word the first and last word of every page hold before a zero.
 const PATTERN: u64 = 0x5A5A_A5A5_3C3C_C3C3;
 /// Attempts made at most before the case fails for want of a conclusive one.
 const ATTEMPT_LIMIT: u32 = 16;
-/// The stopper's wait for the first page to read zero (ms), applied through
-/// [`crate::scaled_bound`]: far past the first batch of a call that started.
-const FIRST_PAGE_TIMEOUT_MS: u64 = 10_000;
+/// The stopper's wait for a call of the zeroer under way after its first
+/// recorded one (ms), applied through [`crate::scaled_bound`]: far past two
+/// calls of the whole piece.
+const FIRST_CALL_TIMEOUT_MS: u64 = 10_000;
 /// 5 s windows the harness waits, at most, for a report.
 const REPORT_WINDOWS: u32 = 12;
 
 /// `done` bits.
 const ZEROER_DONE: u64 = 1 << 0;
-/// The stop returned with the zeroer's call not yet back in user mode.
-const STOPPED_IN_CALL: u64 = 1 << 1;
-/// The stop returned after the zeroer's call had returned to user mode.
-const STOPPED_AFTER_RETURN: u64 = 1 << 2;
-/// The stop was issued with fewer than two batches left, or after the call
-/// had returned, or the stop was refused.
-const STOP_INCONCLUSIVE: u64 = 1 << 3;
-/// The first page never read zero.
-const STOP_TIMED_OUT: u64 = 1 << 4;
-const STOP_BITS: u64 = STOPPED_IN_CALL | STOPPED_AFTER_RETURN | STOP_INCONCLUSIVE | STOP_TIMED_OUT;
+/// The stop returned, and [`STOP_CALLS`] holds the calls recorded then.
+const STOPPED: u64 = 1 << 1;
+/// The stop was refused.
+const STOP_REFUSED: u64 = 1 << 2;
+/// No call of the zeroer was under way after a recorded one in time.
+const STOP_TIMED_OUT: u64 = 1 << 3;
+const STOP_BITS: u64 = STOPPED | STOP_REFUSED | STOP_TIMED_OUT;
 
-/// Set by the stopper once it runs: the zeroer starts its call only then, so
-/// the stopper watches the call from its first batch.
-static GO: AtomicU32 = AtomicU32::new(0);
-/// Set by the zeroer once its call has returned.
-static RETURNED: AtomicU32 = AtomicU32::new(0);
-/// The zeroer's count, or `u64::MAX` on an error.
+/// Set by the harness once the stop has reported: the zeroer ends its loop
+/// at its next test of it.
+static QUIT: AtomicU32 = AtomicU32::new(0);
+/// The calls of the zeroer that returned to user mode and were recorded.
+static CALLS: AtomicU64 = AtomicU64::new(0);
+/// The count of the zeroer's last recorded call, or `u64::MAX` on an error.
 static COUNT: AtomicU64 = AtomicU64::new(0);
+/// [`CALLS`] as the stopper read it once its stop returned.
+static STOP_CALLS: AtomicU64 = AtomicU64::new(0);
 
 /// The caps a child holds, in its own `CSpace`, and its deadline.
 #[derive(Clone, Copy)]
@@ -103,7 +115,7 @@ struct Args
     cap: u64,
     /// `done` (notify).
     done: u64,
-    /// The stopper's wait for the first page (ms).
+    /// The stopper's wait for a call after the first recorded one (ms).
     timeout_ms: u64,
 }
 
@@ -135,38 +147,73 @@ fn last_word(page: u64) -> *mut u64
         .wrapping_add(PAGE_SIZE - 8) as *mut u64
 }
 
-/// Stopper: wait for the first page to read zero, stop the zeroer, and report
-/// whether its call had returned to user mode when the stop completed.
+/// Write the pattern to the first word and the last word of every batch of
+/// the piece: those of its first page and its last.
+fn write_pattern()
+{
+    for batch in 0..PIECE_BATCHES
+    {
+        // SAFETY: the piece is mapped at PIECE_VA, which no reference covers,
+        // and only the zeroer touches it while the children run.
+        unsafe { batch_head(batch).write_volatile(PATTERN) };
+        // SAFETY: as above.
+        unsafe { batch_tail(batch).write_volatile(PATTERN) };
+    }
+}
+
+/// The first word of batch `batch` of the piece: that of its first page.
+fn batch_head(batch: u64) -> *mut u64
+{
+    // Bounded: `batch` < PIECE_BATCHES, so the page lies in the piece.
+    first_word(batch.wrapping_mul(BATCH_PAGES))
+}
+
+/// The last word of batch `batch` of the piece: that of its last page.
+fn batch_tail(batch: u64) -> *mut u64
+{
+    // Bounded: `batch` < PIECE_BATCHES, so the page lies in the piece.
+    last_word(
+        batch
+            .wrapping_mul(BATCH_PAGES)
+            .wrapping_add(BATCH_PAGES - 1),
+    )
+}
+
+/// Stopper: wait for a call of the zeroer under way after its first
+/// recorded one, stop the zeroer, and record the calls recorded once the
+/// stop has returned.
 extern "C" fn stopper(arg: u64) -> !
 {
     // SAFETY: arg is this child's ARGS entry, published before its start.
     let a: Args = unsafe { spawn::child_args(arg) };
-    GO.store(1, Ordering::Release);
     let deadline = crate::elapsed_us().saturating_add(a.timeout_ms.saturating_mul(1000));
+    // The first batch's head: the pattern once a pass of the pattern
+    // writes has begun, zero once the call after it has stored its first
+    // batch.
+    let mut patterned = false;
     let outcome = loop
     {
-        // SAFETY: the piece is mapped at PIECE_VA for the attempt, and no
-        // reference covers it. A word the zero is writing may read torn,
-        // which is neither zero nor the pattern.
-        let first = unsafe { first_word(0).read_volatile() };
-        if first == 0
+        if CALLS.load(Ordering::Acquire) != 0
         {
-            // SAFETY: as above.
-            let late = unsafe { first_word(LATE_PAGE).read_volatile() };
-            let returned = RETURNED.load(Ordering::Acquire) != 0;
-            let stopped = thread_stop(a.cap).is_ok();
-            break if late != PATTERN || returned || !stopped
+            // SAFETY: the piece is mapped at PIECE_VA for the attempt, and no
+            // reference covers it. A word the zeroer is writing may read
+            // torn, which is neither zero nor the pattern.
+            let head = unsafe { batch_head(0).read_volatile() };
+            patterned |= head == PATTERN;
+            if patterned && head == 0
             {
-                STOP_INCONCLUSIVE
+                break if thread_stop(a.cap).is_ok()
+                {
+                    // The stop has returned, so the zeroer is off its CPU
+                    // and records nothing until its restart.
+                    STOP_CALLS.store(CALLS.load(Ordering::Acquire), Ordering::Relaxed);
+                    STOPPED
+                }
+                else
+                {
+                    STOP_REFUSED
+                };
             }
-            else if RETURNED.load(Ordering::Acquire) == 0
-            {
-                STOPPED_IN_CALL
-            }
-            else
-            {
-                STOPPED_AFTER_RETURN
-            };
         }
         if crate::elapsed_us() > deadline
         {
@@ -178,22 +225,22 @@ extern "C" fn stopper(arg: u64) -> !
     thread_exit();
 }
 
-/// Zeroer: once the stopper runs, zero the whole piece in one call, record
-/// the count, report.
+/// Zeroer: until the harness asks it to end, write the pattern and zero the
+/// whole piece in one call, recording the call's count and then the call;
+/// report.
 extern "C" fn zeroer(arg: u64) -> !
 {
     // SAFETY: arg is this child's ARGS entry, published before its start.
     let a: Args = unsafe { spawn::child_args(arg) };
-    // Alone on its CPU, the zeroer waits for the stopper by spinning.
-    while GO.load(Ordering::Acquire) == 0
+    while QUIT.load(Ordering::Acquire) == 0
     {
-        core::hint::spin_loop();
+        write_pattern();
+        // SAFETY: the piece's only mapping is the scratch one at PIECE_VA,
+        // which no reference covers.
+        let count = unsafe { memory_zero(a.cap, 0, PIECE_PAGES) }.unwrap_or(u64::MAX);
+        COUNT.store(count, Ordering::Relaxed);
+        CALLS.fetch_add(1, Ordering::Release);
     }
-    // SAFETY: the piece's only mapping is the scratch one at PIECE_VA, which
-    // no reference covers; the stopper's are volatile reads.
-    let count = unsafe { memory_zero(a.cap, 0, PIECE_PAGES) }.unwrap_or(u64::MAX);
-    COUNT.store(count, Ordering::Relaxed);
-    RETURNED.store(1, Ordering::Release);
     notification_send(a.done, ZEROER_DONE).ok();
     thread_exit();
 }
@@ -223,7 +270,7 @@ fn start_child(
             Args {
                 cap,
                 done,
-                timeout_ms: crate::scaled_bound(FIRST_PAGE_TIMEOUT_MS),
+                timeout_ms: crate::scaled_bound(FIRST_CALL_TIMEOUT_MS),
             },
         )
     };
@@ -329,19 +376,14 @@ fn attempts(ctx: &TestContext, piece: u64) -> TestResult
     Err("memory_zero_stop: no attempt of ATTEMPT_LIMIT was conclusive")
 }
 
-/// One attempt on a freshly patterned piece.
+/// One attempt: start the children, let the stop report, end the zeroer's
+/// loop, restart it, and judge.
 fn attempt(ctx: &TestContext, piece: u64) -> Result<Attempt, &'static str>
 {
-    for page in 0..PIECE_PAGES
-    {
-        // SAFETY: the piece is mapped at PIECE_VA, which no reference covers.
-        unsafe { first_word(page).write_volatile(PATTERN) };
-        // SAFETY: as above.
-        unsafe { last_word(page).write_volatile(PATTERN) };
-    }
-    GO.store(0, Ordering::Relaxed);
-    RETURNED.store(0, Ordering::Relaxed);
+    QUIT.store(0, Ordering::Relaxed);
+    CALLS.store(0, Ordering::Relaxed);
     COUNT.store(0, Ordering::Relaxed);
+    STOP_CALLS.store(0, Ordering::Relaxed);
     let done = cap_create_notification(ctx.memory_base)
         .map_err(|_| "memory_zero_stop: cap_create_notification (done) failed")?;
     let outcome = (|| {
@@ -364,6 +406,9 @@ fn attempt(ctx: &TestContext, piece: u64) -> Result<Attempt, &'static str>
             STOP_CPU,
         )?;
         let mut bits = await_group(done, 0, STOP_BITS);
+        // The zeroer ends its loop once it next tests the flag: a zeroer the
+        // stop holds once restarted, one the stop missed at once.
+        QUIT.store(1, Ordering::Release);
         // A zeroer the stop held goes on to its report; one that was not
         // stopped refuses the start.
         thread_start(zeroer.th).ok();
@@ -376,8 +421,8 @@ fn attempt(ctx: &TestContext, piece: u64) -> Result<Attempt, &'static str>
     outcome
 }
 
-/// Judge an attempt from its children's `bits`, the zeroer's count and the
-/// piece's pages.
+/// Judge an attempt from its children's `bits`, the calls recorded, the
+/// zeroer's last count and the piece's pages.
 fn judge(bits: u64) -> Result<Attempt, &'static str>
 {
     if bits & ZEROER_DONE == 0 || bits & STOP_BITS == 0
@@ -385,44 +430,65 @@ fn judge(bits: u64) -> Result<Attempt, &'static str>
         crate::log_u64("memory_zero_stop: bits=", bits);
         return Err("memory_zero_stop: the children did not report");
     }
+    if bits & STOP_TIMED_OUT != 0
+    {
+        return Err("memory_zero_stop: no second call of the zeroer got under way");
+    }
+    if bits & STOP_REFUSED != 0
+    {
+        return Err("memory_zero_stop: the stop of the running zeroer was refused");
+    }
     let count = COUNT.load(Ordering::Relaxed);
     if count == u64::MAX || count == 0
     {
         return Err("memory_zero_stop: the zeroer's call failed");
     }
-    if bits & STOP_TIMED_OUT != 0
+    let calls = CALLS.load(Ordering::Relaxed);
+    let stop_calls = STOP_CALLS.load(Ordering::Relaxed);
+    // The stop took the zeroer off its CPU in user mode, after it recorded a
+    // call and before its next one began.
+    if calls == stop_calls
     {
-        return Err("memory_zero_stop: the piece's first page never read zero");
+        return Ok(Attempt::Inconclusive);
     }
-    // A call that returned to user mode before the stop completed ended for
-    // another reason (a preemption, say) before the stop reached it, and its
-    // caller ran on until its next tick, as a thread the stop found in user
-    // mode does.
-    if bits & (STOP_INCONCLUSIVE | STOPPED_AFTER_RETURN) != 0
+    if calls != stop_calls.saturating_add(1)
+    {
+        crate::log_u64(
+            "memory_zero_stop: calls after the stop=",
+            calls.saturating_sub(stop_calls),
+        );
+        return Err("memory_zero_stop: the zeroer made calls while stopped");
+    }
+    // The stop marked the zeroer during its call's last batch, which ends the
+    // call whole, or found it in user mode before its last call.
+    if count >= PIECE_PAGES
     {
         return Ok(Attempt::Inconclusive);
     }
     crate::log_u64("memory_zero_stop: count=", count);
-    if count >= PIECE_PAGES
-    {
-        return Err("memory_zero_stop: the call ran to its end past a stop of its caller");
-    }
     if !count.is_multiple_of(BATCH_PAGES)
     {
         return Err("memory_zero_stop: the call stopped inside a batch");
     }
-    for page in 0..PIECE_PAGES
+    for batch in 0..PIECE_BATCHES
     {
-        let want = if page < count { 0 } else { PATTERN };
+        let want = if batch.wrapping_mul(BATCH_PAGES) < count
+        {
+            0
+        }
+        else
+        {
+            PATTERN
+        };
         // SAFETY: the piece is mapped at PIECE_VA, which no reference covers,
         // and every child has been reaped.
-        let first = unsafe { first_word(page).read_volatile() };
+        let head = unsafe { batch_head(batch).read_volatile() };
         // SAFETY: as above.
-        let last = unsafe { last_word(page).read_volatile() };
-        if first != want || last != want
+        let tail = unsafe { batch_tail(batch).read_volatile() };
+        if head != want || tail != want
         {
-            crate::log_u64("memory_zero_stop: page=", page);
-            return Err("memory_zero_stop: the pages zeroed are not the count's prefix");
+            crate::log_u64("memory_zero_stop: batch=", batch);
+            return Err("memory_zero_stop: the batches zeroed are not the count's prefix");
         }
     }
     Ok(Attempt::Passed)

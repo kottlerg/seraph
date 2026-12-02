@@ -779,7 +779,8 @@ const ANOMALY_LEVELS: [&str; 5] = ["EMERG", "ALERT", "CRIT", "ERROR", "WARN"];
 /// configuration directories ([`CONFIG_DIRS`]), or a directory's index, that
 /// it did not apply, if there is one: a line of svcmgr at warn or a more
 /// severe level whose text names a path of such a directory. svcmgr reports
-/// each file it refuses, cannot parse or does not read so, and logs no other
+/// each file it refuses, cannot parse, does not read or drops so, and a pass
+/// that applies no file of a directory, and logs no other
 /// line naming such a path at those levels (`services/svcmgr/src/config.rs`).
 /// The boot runs without what the file configures (a service, a device
 /// class), so the run fails wherever the line falls, before its pass marker
@@ -2081,6 +2082,10 @@ mod tests
             "WARN   [svcmgr] /config/devmgr/classes/rtc.class: named by the index, not read \
              (InvalidData); class not configured",
             "WARN   [svcmgr] parse /config/devmgr/classes/rtc.class: line 1: unknown key `verb`",
+            "WARN   [svcmgr] /config/svcmgr/services/logd.svc: no memory to list",
+            "WARN   [svcmgr] /config/svcmgr/services: no memory to parse 14 recipes",
+            "WARN   [svcmgr] /config/devmgr/classes/rtc.class: MINT_CLASS_SEND failed, -12",
+            "WARN   [svcmgr] /config/devmgr/classes: device class pass ended, devmgr dead",
             "ERROR  [svcmgr] parse /config/svcmgr/services/logd.svc: not UTF-8",
         ];
         for refusal in refusals

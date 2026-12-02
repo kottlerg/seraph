@@ -245,13 +245,13 @@ pub fn reconcile_and_launch(
         }
         if entries.try_reserve(1).is_err()
         {
-            log!(warn: "no memory to list {name}");
+            log!(warn: "{SERVICES_DIR}/{name}: no memory to list");
             continue;
         }
         let Some(name) = try_string(name)
         else
         {
-            log!(warn: "no memory to list {name}");
+            log!(warn: "{SERVICES_DIR}/{name}: no memory to list");
             continue;
         };
         // Within the slot reserved above, so the push cannot grow.
@@ -266,7 +266,7 @@ pub fn reconcile_and_launch(
     let Some(mut defs) = parse_recipes(&dir, &entries, pending, ctx.ipc_buf)?
     else
     {
-        log!(warn: "no memory to parse {} recipes", entries.len());
+        log!(warn: "{SERVICES_DIR}: no memory to parse {} recipes", entries.len());
         release_unsupervised(pending, "no memory for the recipes");
         return Ok(Reconciled::Running);
     };

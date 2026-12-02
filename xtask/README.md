@@ -541,7 +541,8 @@ an earlier one left under `target/xtask/run/`, so the preserved files are its ow
    (the recipes) and `/config/devmgr/classes/` (devmgr's class files), or of a directory's index,
    that it did not apply: a `[svcmgr]` line at `WARN` or a more severe level whose text names a
    path of one of them, anywhere in the log → `FAIL`, its reason naming the line. svcmgr logs each
-   such file it refuses, cannot parse or does not read on such a line
+   such file it refuses, cannot parse, does not read or drops, and a pass that applies no file of a
+   directory, on such a line
    ([services/svcmgr/docs/service-definitions.md](../services/svcmgr/docs/service-definitions.md)
    § Reconciliation and § Device class files), and the boot runs on without what the file
    configures, so a pass marker before or after the line does not make the run a `PASS`. A live

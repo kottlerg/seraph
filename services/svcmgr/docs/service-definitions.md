@@ -664,10 +664,11 @@ endowed badge-0 devmgr-registry source, and publishes the class SEND devmgr repl
 as `devmgr.class.<stem>`, `<stem>` being the file name without `.class`
 (`ipc::published_names::DEVMGR_CLASS_PREFIX`). A service reaches a class only when its `seed` line
 names that publication. A file that cannot be parsed, or whose class devmgr refuses, is logged and
-skipped. The reports of a file or an index svcmgr does not read, or a file it cannot parse, are
-lines at warn naming the install path, as the recipes' are (§ Reconciliation), and a boot that logs
-one fails `cargo xtask run --runs` the same way. The files are read through vfsd and the classes
-minted by devmgr, and either found dead ends the pass ([restart-protocol.md § Death
+skipped. Each report of a file or an index svcmgr does not read, a file it cannot parse, or a class
+it does not configure or publish is a line at warn naming the file's install path, and a pass that
+configures no class names the directory, as the recipes' reports do (§ Reconciliation); a boot that
+logs one fails `cargo xtask run --runs` the same way. The files are read through vfsd and the
+classes minted by devmgr, and either found dead ends the pass ([restart-protocol.md § Death
 detection](restart-protocol.md#death-detection)).
 
 The grammar is the `.svc` grammar: line-oriented `key = value`, `#` comments, an unknown or

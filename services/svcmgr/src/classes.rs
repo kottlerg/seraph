@@ -47,7 +47,7 @@ pub fn configure(
 {
     if devmgr_registry == 0
     {
-        log!(warn: "no device class configured: no devmgr-registry source");
+        log!(warn: "{CLASSES_DIR}: no device class configured, no devmgr-registry source");
         return;
     }
     if server_dead(pending, endowed_servers::VFSD, ipc_buf).is_break()
@@ -75,7 +75,7 @@ pub fn configure(
     )
     else
     {
-        log!(warn: "no device class configured: CLASS_AUTHORITY derive failed");
+        log!(warn: "{CLASSES_DIR}: no device class configured, CLASS_AUTHORITY derive failed");
         return;
     };
     for filename in dir.names()
@@ -102,7 +102,7 @@ fn server_dead(pending: &[PendingRegistration], server: &str, ipc_buf: *mut u64)
 {
     if endowed_servers::death(pending, server, ipc_buf).is_some()
     {
-        log!(warn: "device class pass ended: {server} dead");
+        log!(warn: "{CLASSES_DIR}: device class pass ended, {server} dead");
         return ControlFlow::Break(());
     }
     ControlFlow::Continue(())
@@ -130,7 +130,7 @@ fn configure_one(
         .try_reserve_exact(class.len().saturating_add(CLASS_FILE_SUFFIX.len()))
         .is_err()
     {
-        log!(warn: "class {class}: no memory for its file name");
+        log!(warn: "{CLASSES_DIR}/{class}{CLASS_FILE_SUFFIX}: no memory for its file name");
         return ControlFlow::Continue(());
     }
     filename.push_str(class);
@@ -169,20 +169,20 @@ fn configure_one(
             Ok(send) => send,
             Err(e) =>
             {
-                log!(warn: "class {class}: MINT_CLASS_SEND failed, {e}");
+                log!(warn: "{CLASSES_DIR}/{filename}: MINT_CLASS_SEND failed, {e}");
                 return server_dead(pending, endowed_servers::DEVMGR, ipc_buf);
             }
         };
     let Some(name) = class_publication(def.stem.as_bytes())
     else
     {
-        log!(warn: "class {class} not published: no memory for its name");
+        log!(warn: "{CLASSES_DIR}/{filename}: class not published, no memory for its name");
         let _ = syscall::cap_delete(send);
         return ControlFlow::Continue(());
     };
     if registry.publish(&name, send, Visibility::SeedOnly).is_err()
     {
-        log!(warn: "class {class}: publish failed");
+        log!(warn: "{CLASSES_DIR}/{filename}: class publish failed");
         let _ = syscall::cap_delete(send);
     }
     ControlFlow::Continue(())

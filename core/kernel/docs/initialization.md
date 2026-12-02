@@ -81,18 +81,27 @@ again.
    (arch::current::speculation::select_mitigations), then set the boot CPU's per-CPU
    controls (arch::current::speculation::apply_mitigations_this_cpu) (x86-64; nothing on
    RISC-V)
+6. Hold the boot CPU to the memory types the paging encoders select
+   (arch::current::cpu::establish_memory_types): on x86-64, read IA32_PAT and, when it is
+   not PAT_LAYOUT (the power-on layout: WB, WT, UC-, UC in entries 0 to 3 and again in 4 to
+   7), write it by the SDM sequence (caches disabled and flushed with wbinvd, TLBs flushed,
+   the write, then the same again) and read it back; nothing on RISC-V, where Svpbmt
+   encodes the type in the leaf
 ```
 
 The step-3 gate and the baseline it enforces are defined in
 [platform-requirements.md](../../../docs/platform-requirements.md) § Boot-Time Feature Gate. The
 step-5 table and controls are defined in [transient-execution.md](transient-execution.md); each AP
-sets its own per-CPU controls in `kernel_entry_ap`, before it enters user mode.
+sets its own per-CPU controls in `kernel_entry_ap`, before it enters user mode. The step-6 memory
+types are those [arch-interface.md](arch-interface.md) § `paging` defines; each AP establishes
+its own in `kernel_entry_ap`, right after it loads the IDT.
 
 The early console is allocation-free and output-only.
 
 **Failure mode:** If no output device is found, initialisation continues silently.
 This is not fatal — a headless system is valid. A missing required feature halts
-with a descriptive message.
+with a descriptive message. An IA32_PAT write that does not read back halts with
+"FATAL: pat: IA32_PAT write not kept, cpu=<k> value=<v>"; an AP halts the same way.
 
 **Completion criterion:** `console::init()` has returned and `verify_baseline`
 has accepted the platform.
@@ -124,6 +133,15 @@ has accepted the platform.
 3. Emit the merged memory map and a DRAM summary (usable, loaded, firmware-reserved,
    ACPI-reclaimable, plus persistent and MMIO-window totals when present) in scaled
    KiB/MiB/GiB units (mm::init::print_memory_map)
+4. Accept or refuse the persistent-store region (mm::pstore::accept), while BootInfo's
+   pointers are identity-mapped: BootInfo.pstore all zero logs "pstore: no region";
+   otherwise PstoreRegion::check requires a page-aligned base, PSTORE_REGION_BYTES,
+   no flag but PSTORE_FRESH, a span inside one Loaded memory-map entry, and no overlap with
+   any other range BootInfo names (the kernel image, BootInfo itself, its memory-map and
+   CPU-id arrays, the AP trampoline page, the init segments, the boot modules, the reclaim
+   ranges, the framebuffer, and the device tree blob's header). A refused region logs
+   "pstore: region refused, <defect>", stays Loaded memory no one uses, and the boot runs
+   with no region ([boot-flow.md](../../boot/docs/boot-flow.md) § Persistent store)
 ```
 
 The buddy allocator's free-list links live in the free pages
@@ -187,7 +205,13 @@ again from the recorded BootInfo address.
      below the stack base derived from the entry stack pointer, when that base holds
      HANDOFF_STACK_BASE_MARK; [memory-internals.md](memory-internals.md) § Kernel Stack
      Guards)
+   - The 2 MiB chunks holding an accepted persistent-store region (Phase 2) are mapped as
+     4 KiB pages, the region's write-through and the rest write-back: the region has no
+     write-back alias, since one frame under two memory types is undefined on x86-64
+     (Intel SDM Vol. 3A, PAT) (mm::paging::direct_map_page_flags;
+     mm::paging::stage2_table_bound counts their tables)
    - Permissions: readable, writable, not executable; write-back except those MMIO pages
+     and the persistent-store region
    direct_map_base() is the runtime KASLR-chosen base from BootInfo — a
    1 GiB-aligned base at or above the paging mode's kernel-half floor
    (0xFFFF800000000000 at x86-64 4-level and Sv48, 0xFF00000000000000 at x86-64
@@ -541,6 +565,12 @@ Phase 7.
 ## Phase 7: Capability System
 
 ```
+0. Write the persistent-store region's header through the direct map
+   (mm::pstore::init_header), before its capability exists: zero the whole region when
+   BootInfo flags it PSTORE_FRESH or its header's magic or version is not this kernel's
+   (syscall_abi::PstoreHeader), and start the boot count at 0; otherwise raise the boot
+   count by one. One line reports it: "pstore: 64 KiB region zeroed, fresh", "... zeroed,
+   header invalid", or "pstore: 64 KiB region kept, boot count <n>"
 1. Seed the kernel page-table pool and reserve init's INIT_STACK_PAGES stack frames from the
    pristine buddy, then reserve init's InitInfo region, sized for this boot
    (`cap::reserve_init_backing`): the buddy counts its coalesced extents without draining
@@ -602,7 +632,11 @@ Phase 7.
    e. Map-only Memory capabilities over firmware tables (not retypable, not
       buddy-backed): one per `AcpiReclaimable` memory-map region (as many
       as the map reports), then the page holding `BootInfo.acpi_rsdp`, then the
-      `BootInfo.device_tree` blob.
+      `BootInfo.device_tree` blob. Then, when Phase 2 accepted one, a Memory
+      capability over the persistent-store region carrying Map and Write (not
+      retypable, not buddy-backed; `InitInfo.pstore_memory_cap`). Every user mapping
+      of its frames is write-through, whatever capability maps it
+      (`PageFlags::for_frame`).
    f. One root IoPort capability (x86-64 only, Use rights) covering the full
       64K I/O port space, which init subdivides for services that need port
       I/O; or one SbiControl capability (RISC-V only) carrying every

@@ -366,7 +366,7 @@ endowment (see the [svcmgr IPC interface](../../svcmgr/docs/ipc-interface.md)).
   `REGISTER_INIT_TEARDOWN` rounds, then send `INIT_TEARDOWN_DONE`
   (`finish_init_reap_handoff` in `../src/service.rs`). The usable-RAM
   prefix already forwarded to memmgr (below the reap floor), the
-  firmware read-only caps, and init's own bootstrap backing
+  firmware read-only caps, the persistent-store cap, and init's own bootstrap backing
   (arena-forwarded to memmgr at `finalize_memmgr`) are excluded.
 - Call `sys_thread_exit`. Procmgr's `INIT_REAP_CORRELATOR` death
   observers are bound on both init threads by the first

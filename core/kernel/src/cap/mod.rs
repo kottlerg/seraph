@@ -532,9 +532,9 @@ const fn init_info_pages(descriptors: usize, modules: usize) -> usize
 /// Descriptors Phases 7 and 8 write besides one per RAM extent, ACPI
 /// region, MMIO aperture, boot module and reclaim range: the console UART
 /// `Mmio` cap, the `SchedControl`, root `Interrupt`, `EntropyControl`,
-/// `KernelLog` and `PmuControl` caps, the RSDP and DTB `Memory` caps, the root
-/// `IoPort` or `SbiControl` cap, and two to spare.
-const FIXED_BOOT_DESCRIPTORS: usize = 11;
+/// `KernelLog` and `PmuControl` caps, the RSDP, DTB and persistent-store
+/// `Memory` caps, the root `IoPort` or `SbiControl` cap, and two to spare.
+const FIXED_BOOT_DESCRIPTORS: usize = 12;
 
 /// The most descriptors this boot's Phases 7 and 8 can write into the
 /// `InitInfo` block: one per drained RAM extent (at most `ram_extents`), per
@@ -3740,6 +3740,7 @@ mod tests
             true, // root Interrupt
             info.acpi_rsdp != 0,
             crate::mm::init::dtb_extent().is_some(),
+            crate::mm::pstore::span().is_some(),
             crate::arch::current::platform::console_mmio().is_some(),
             crate::arch::current::HAS_IO_PORTS,
             crate::arch::current::HAS_SBI,

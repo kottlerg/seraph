@@ -353,7 +353,7 @@ pub struct InitInfo
     ///
     /// The complement of all reclaimable RAM: kernel image, direct-map
     /// metadata, SEED reserve, kernel page tables, per-CPU/idle structures,
-    /// retype metadata, and buddy residue. A reported quantity for
+    /// retype metadata, buddy residue, and the persistent-store region. A reported quantity for
     /// accounting, never itself a capability.
     pub kernel_reserved_bytes: u64,
 
@@ -628,7 +628,7 @@ mod tests
     #[test]
     fn init_protocol_struct_sizes_are_stable()
     {
-        assert_eq!(core::mem::size_of::<InitInfo>(), 264);
+        assert_eq!(core::mem::size_of::<InitInfo>(), 272);
         assert_eq!(core::mem::size_of::<InitBootDevice>(), 48);
         assert_eq!(core::mem::size_of::<InitModuleName>(), 264);
         assert_eq!(core::mem::size_of::<CapDescriptor>(), 32);

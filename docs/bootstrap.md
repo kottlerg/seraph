@@ -37,6 +37,8 @@ override knob
 the optional presence-only `\EFI\seraph\mapredo` test knob, which makes the
 first memory-map attempt redo
 ([memory-map.md § Sizing the Entry Array](../core/boot/docs/memory-map.md#sizing-the-entry-array)),
+the optional presence-only `\EFI\seraph\nopstore` knob, which boots with no persistent-store
+region ([boot-flow.md § Persistent store](../core/boot/docs/boot-flow.md#persistent-store)),
 the optional trust request `\EFI\seraph\trust-request`, which enrols roots and revokes key ids
 ([signing.md § Trust Store](signing.md#trust-store)),
 and the bootloader binary itself, a copy of its installed file `/boot/boot.efi`
@@ -70,7 +72,7 @@ and per-phase failure behavior are in
 [`core/kernel/docs/initialization.md`](../core/kernel/docs/initialization.md). Phase 7
 is the capability-minting phase: the kernel mints the initial capability
 set from `BootInfo.memory_map` (via the drained buddy), `mmio_apertures`,
-`kernel_mmio` (the RISC-V console UART), `acpi_rsdp`, `device_tree`,
+`kernel_mmio` (the RISC-V console UART), `acpi_rsdp`, `device_tree`, `pstore`,
 `modules`, and the `reclaim_ranges` entries without `RECLAIM_FLAG_LATE`,
 and populates the root CSpace that Phase 9 hands to init (see
 [initialization.md § Phase 7](../core/kernel/docs/initialization.md#phase-7-capability-system);

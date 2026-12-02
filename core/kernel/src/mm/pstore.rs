@@ -53,7 +53,10 @@ fn cache_mode_in(span: Option<(u64, u64)>, phys: u64) -> CacheMode
 {
     match span
     {
-        Some((base, size)) if phys >= base && phys - base < size => CacheMode::WriteThrough,
+        Some((base, size)) if phys.checked_sub(base).is_some_and(|off| off < size) =>
+        {
+            CacheMode::WriteThrough
+        }
         _ => CacheMode::WriteBack,
     }
 }
@@ -79,6 +82,10 @@ fn defect_words(defect: PstoreDefect) -> &'static str
 /// `info` is read through the bootloader's identity map, and `info_phys` is
 /// its own physical address.
 #[cfg(not(test))]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the memory map count → usize: usize is 64 bits on every Seraph target, so the cast is exact"
+)]
 pub fn accept(info: &boot_protocol::BootInfo, info_phys: u64)
 {
     let region = info.pstore;
@@ -121,6 +128,10 @@ pub fn accept(_info: &boot_protocol::BootInfo, _info_phys: u64) {}
 /// Every pointer `info` holds must be readable at its value (the identity
 /// map before Phase 3), and Phase 0 must have validated `info`.
 #[cfg(not(test))]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the module and reclaim counts → usize: usize is 64 bits on every Seraph target, so the cast is exact"
+)]
 unsafe fn boot_ranges(
     info: &boot_protocol::BootInfo,
     info_phys: u64,
@@ -261,6 +272,10 @@ pub fn header_action(flags: u32, header: &PstoreHeader) -> HeaderAction
 /// direct-map pages write-through and before the region's capability exists,
 /// so nothing else reads or writes it.
 #[cfg(not(test))]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the region size, 64 KiB, → usize: usize is 64 bits on every Seraph target, so the cast is exact"
+)]
 pub fn init_header()
 {
     let Some((base, size)) = span()
@@ -273,7 +288,7 @@ pub fn init_header()
     // SAFETY: the direct map covers the accepted region (Phase 3), whose
     // base is page-aligned, and no other code touches it before Phase 7
     // mints its capability.
-    let header = unsafe { core::ptr::read_volatile(header_ptr) };
+    let header = unsafe { core::ptr::read(header_ptr) };
     let action = header_action(FLAGS.load(Ordering::Relaxed), &header);
     let boot_count = match action
     {
@@ -292,7 +307,7 @@ pub fn init_header()
         boot_count,
     };
     // SAFETY: as above.
-    unsafe { core::ptr::write_volatile(header_ptr, written) };
+    unsafe { core::ptr::write(header_ptr, written) };
     // The header's stores reach memory before any later store of this boot.
     core::sync::atomic::fence(Ordering::SeqCst);
     let kib = size / 1024;

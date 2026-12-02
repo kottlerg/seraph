@@ -94,8 +94,9 @@ init (see [process-lifecycle.md](../../../docs/process-lifecycle.md) §"Init rea
 
 Every other `Loaded` page is permanent: the bootloader's own loaded image
 (firmware-allocated as `EfiLoaderCode` / `EfiLoaderData`; it contains the
-handoff trampoline), the kernel image, and the kernel handoff stack with its guard page
-(the stack is kept as the BSP boot stack).
+handoff trampoline), the kernel image, the kernel handoff stack with its guard page
+(the stack is kept as the BSP boot stack), and the persistent-store region, which the kernel
+hands init as one Memory capability.
 
 Two scratch allocations never reach the final map: the kernel ELF file read
 buffer, freed in step 3 once `load_kernel` has copied the image out, and, on
@@ -124,6 +125,8 @@ The `Loaded` allocations are:
 - Translated `MemoryMapEntry` array (`BootInfo.memory_map`).
 - Reclaim-array page (the `BootInfo.reclaim_ranges` backing).
 - AP trampoline page, when allocated.
+- The persistent-store region (`BootInfo.pstore`, 64 KiB), when reserved
+  ([boot-flow.md](boot-flow.md) § Persistent store).
 - Kernel handoff stack (`KERNEL_STACK_PAGES`, 64 KiB) and the guard page below it.
 - Page-table frames allocated for the initial mapping (see
   [page-tables.md](page-tables.md)).

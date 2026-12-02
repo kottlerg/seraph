@@ -845,12 +845,11 @@ pub unsafe fn establish_memory_types(cpu: u32)
     let flush_tlb = || {
         if cr4 & CR4_PGE != 0
         {
-            // SAFETY: clearing and restoring PGE changes only which
-            // translations are cached.
-            unsafe {
-                write_cr4(cr4 & !CR4_PGE);
-                write_cr4(cr4);
-            }
+            // SAFETY: clearing PGE changes only which translations are
+            // cached.
+            unsafe { write_cr4(cr4 & !CR4_PGE) };
+            // SAFETY: restores the CR4 this function read.
+            unsafe { write_cr4(cr4) };
         }
         else
         {
@@ -860,18 +859,16 @@ pub unsafe fn establish_memory_types(cpu: u32)
         }
     };
     // SAFETY: ring 0 with interrupts disabled (caller); caching is disabled
-    // only across the write and restored after it, and `wbinvd` writes every
-    // dirty line back before it invalidates, so no store is lost.
-    unsafe {
-        super::fpu::write_cr0((cr0 | CR0_CD) & !CR0_NW);
-        core::arch::asm!("wbinvd", options(nostack, preserves_flags));
-    }
+    // only across the write and restored after it.
+    unsafe { super::fpu::write_cr0((cr0 | CR0_CD) & !CR0_NW) };
+    // SAFETY: ring 0; `wbinvd` writes every dirty line back before it
+    // invalidates, so no store is lost.
+    unsafe { core::arch::asm!("wbinvd", options(nostack, preserves_flags)) };
     flush_tlb();
-    // SAFETY: as above; PAT_LAYOUT holds only valid memory-type encodings.
-    unsafe {
-        write_msr(IA32_PAT, PAT_LAYOUT);
-        core::arch::asm!("wbinvd", options(nostack, preserves_flags));
-    }
+    // SAFETY: ring 0; PAT_LAYOUT holds only valid memory-type encodings.
+    unsafe { write_msr(IA32_PAT, PAT_LAYOUT) };
+    // SAFETY: as for the first `wbinvd`.
+    unsafe { core::arch::asm!("wbinvd", options(nostack, preserves_flags)) };
     flush_tlb();
     // SAFETY: restores the CR0 this function read.
     unsafe { super::fpu::write_cr0(cr0) };

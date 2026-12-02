@@ -459,7 +459,7 @@ Run Seraph's tests: without a case, check formatting and lint the test code (and
 Usage: xtask test [OPTIONS] [CASE]
 
 Arguments:
-  [CASE]  The host-driven QEMU case to run against the populated sysroot (see xtask/README.md for each). Without a case or `--cell`, `test` checks formatting, lints the test code (and over the whole workspace the host crates) and runs the unit tests [possible values: terminal, kaslr, signing, dma-confinement, rollback, enrolment, secureboot, wedge, vmgenid, hotplug, storage-roles, cet, tpm, shutdown, debug-port]
+  [CASE]  The host-driven QEMU case to run against the populated sysroot (see xtask/README.md for each). Without a case or `--cell`, `test` checks formatting, lints the test code (and over the whole workspace the host crates) and runs the unit tests [possible values: terminal, kaslr, pstore, signing, dma-confinement, rollback, enrolment, secureboot, wedge, vmgenid, hotplug, storage-roles, cet, tpm, shutdown, debug-port]
 
 Options:
       --cell <TESTER>            Run every case the CI validate cell of TESTER runs on `--arch`, in the registry's order, each whatever another's outcome, and fail when one failed [possible values: svctest, usertest, ktest]
@@ -492,6 +492,7 @@ Arguments:
           Possible values:
           - terminal:        Keyboard and serial input through the terminal, and keyboard input again after a restart of the input driver
           - kaslr:           The kernel's randomized layout differs between boots, and the `nokaslr` knob gives the deterministic one
+          - pstore:          The persistent-store region keeps its bytes across a warm reset and its boot count rises, and the `nopstore` knob switches it off
           - signing:         Each signature verifier refuses a tampered kernel, a tampered bundle entry, a bundle without its boot-time policy or with one signed by a key not trusted for configuration, a revoked key, and tampered, wrong-role and foreign-signed rootfs images
           - dma-confinement: With the boot policy requiring DMA confinement, devmgr gives no driver to a device no IOMMU unit confines, and the boot set runs behind the IOMMU
           - rollback:        The bootloader writes the machine's security floor in firmware storage, raises it, and refuses itself below it
@@ -970,7 +971,7 @@ Options:
       --harness <HARNESS>        Record the harness whose bundle this and every later pack composes from the installed files its bundle list names: `init` for the userspace init, `ktest` for the kernel-test harness. Omit to keep the recorded harness (`init` after `cargo xtask build`) [possible values: init, ktest]
       --svctest <SET>            Stage the svctest boot with the fixture set SET on the services layer: every recipe that starts a program, or another services-layer harness, removed from `config/svcmgr/services/`; svctest's recipe, sessiond's test recipe, the set's fixture recipes, crashd's test recipe (no crashd for `crash-endpoint`), and oomd's test recipe copied into it from `config/svcmgr/tests/`, every other fixture's recipe removed from it; the test class files of `config/devmgr/tests/` copied into `config/devmgr/classes/`; and the set's record written into the staged recipe's `env` line as `SVCTEST_FIXTURES`, with `SVCTEST_PHASES` for a set that selects phases, which svctest checks the image against. The pack then leaves the programs layer out of the image. Refused when a recipe the set needs is missing [possible values: ci, burn-in, none, crash-endpoint]
       --ubench                   Stage the ubench boot: ubench's recipe copied from `config/svcmgr/tests/` into `config/svcmgr/services/` on the services layer, as `--svctest` stages svctest's: every recipe that starts a program, or another services-layer harness, removed, and sessiond's test recipe staged over its default. The pack then leaves the programs layer out of the image
-      --knob <KNOB>              Stage a bootloader knob in `\EFI\seraph\`: `nokaslr` boots the kernel at its deterministic (un-randomized) layout, for GDB and symbolization; `mapredo` makes the bootloader redo the first attempt of its steps 6 and 7. Repeatable, or comma-separated. The image carries exactly the knobs named: every other is removed [possible values: nokaslr, mapredo]
+      --knob <KNOB>              Stage a bootloader knob in `\EFI\seraph\`: `nokaslr` boots the kernel at its deterministic (un-randomized) layout, for GDB and symbolization; `mapredo` makes the bootloader redo the first attempt of its steps 6 and 7; `nopstore` makes it reserve no persistent-store region. Repeatable, or comma-separated. The image carries exactly the knobs named: every other is removed [possible values: nokaslr, mapredo, nopstore]
       --log-levels <FILE>        Install FILE as the log-level configuration init reads (`/config/init/log-levels.conf`) in place of the repository's `services/init/log-levels.conf`, which mkdisk installs without it. Refused unless init's parser accepts every line
       --block-size <BLOCK_SIZE>  Logical block size of the authored images: the unit of their GPT LBAs and the sector size of their FAT volumes. `run` and the other launchers present the disk device at the size the image's GPT has [default: 512] [possible values: 512, 4096]
       --split-data               Author the data and swap partitions on a second image, `disk-data.img`, and only the ESP and root partitions on `disk.img`, and stage the storage statement naming the two; boot the pair with `--second-disk disk-data.img`. Without it `disk.img` carries all four, and the statement the split layout staged and a `disk-data.img` an earlier authoring left are removed
@@ -1013,11 +1014,12 @@ Options:
           Stage the ubench boot: ubench's recipe copied from `config/svcmgr/tests/` into `config/svcmgr/services/` on the services layer, as `--svctest` stages svctest's: every recipe that starts a program, or another services-layer harness, removed, and sessiond's test recipe staged over its default. The pack then leaves the programs layer out of the image
 
       --knob <KNOB>
-          Stage a bootloader knob in `\EFI\seraph\`: `nokaslr` boots the kernel at its deterministic (un-randomized) layout, for GDB and symbolization; `mapredo` makes the bootloader redo the first attempt of its steps 6 and 7. Repeatable, or comma-separated. The image carries exactly the knobs named: every other is removed
+          Stage a bootloader knob in `\EFI\seraph\`: `nokaslr` boots the kernel at its deterministic (un-randomized) layout, for GDB and symbolization; `mapredo` makes the bootloader redo the first attempt of its steps 6 and 7; `nopstore` makes it reserve no persistent-store region. Repeatable, or comma-separated. The image carries exactly the knobs named: every other is removed
 
           Possible values:
-          - nokaslr: `\EFI\seraph\nokaslr`: the bootloader boots the kernel at its deterministic (un-randomized) layout
-          - mapredo: `\EFI\seraph\mapredo`: the bootloader redoes the first attempt of its steps 6 and 7 whatever its memory map's size
+          - nokaslr:  `\EFI\seraph\nokaslr`: the bootloader boots the kernel at its deterministic (un-randomized) layout
+          - mapredo:  `\EFI\seraph\mapredo`: the bootloader redoes the first attempt of its steps 6 and 7 whatever its memory map's size
+          - nopstore: `\EFI\seraph\nopstore`: the bootloader reserves no persistent-store region
 
       --log-levels <FILE>
           Install FILE as the log-level configuration init reads (`/config/init/log-levels.conf`) in place of the repository's `services/init/log-levels.conf`, which mkdisk installs without it. Refused unless init's parser accepts every line

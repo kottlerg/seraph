@@ -223,6 +223,23 @@ pub struct PageFlags
     pub cache: CacheMode,
 }
 
+impl PageFlags
+{
+    /// These flags with the memory type of the RAM frame at `phys`
+    /// ([`crate::mm::pstore::cache_mode`]): write-through inside the
+    /// persistent-store region, write-back elsewhere. The type is the frame's,
+    /// so every user mapping of a RAM frame takes it this way, whatever
+    /// capability maps it.
+    #[must_use]
+    pub fn for_frame(self, phys: u64) -> Self
+    {
+        Self {
+            cache: crate::mm::pstore::cache_mode(phys),
+            ..self
+        }
+    }
+}
+
 /// The most a user leaf may ever allow: the Write and Execute rights of the
 /// capability that installed it, kept in two software bits of the leaf.
 ///

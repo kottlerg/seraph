@@ -562,9 +562,10 @@ states, and render each record they read from the kernel's log ring the same way
 `[kernel]` line. A line the kernel's print macros write to the console themselves, as they do
 before a reader attaches (the first example), reads `[S.NNNNNN] kernel: <text>`, its stamp
 `[--------]` before the kernel's timer is calibrated
-([core/kernel/src/console.rs](../core/kernel/src/console.rs) `write_line`); the hardlockup
-detector's NMI lines read `kernel-nmi: <text>`, and a panic's lines start `PANIC`. A line longer
-than the column limit continues on an indented line.
+([core/kernel/src/console.rs](../core/kernel/src/console.rs) `write_line`). A line
+`kprintln_nmi!` writes reads `kernel-nmi: <text>`, and a panic's report starts with a line that
+begins `PANIC at` or `PANIC:` and continues on indented lines. A line longer than the column
+limit continues on an indented line.
 
 ```
 kernel: MMIO: 261 MiB address-space windows outside DRAM (PCIe MMCFG / LAPIC / APLIC / CLINT /

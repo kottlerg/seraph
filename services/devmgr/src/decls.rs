@@ -694,8 +694,7 @@ impl DirIndex
         else
         {
             std::os::seraph::log!(
-                warn: "{}/index: install path too long or no memory; no driver of the \
-                       directory is read",
+                warn: "{}/index: install path too long or not allocated",
                 dir_path.escape_ascii()
             );
             return Err(IndexUnread::Final);

@@ -386,7 +386,7 @@ fn indexed_file(
     else
     {
         std::os::seraph::log!(
-            warn: "{}: install path too long or no memory; skipped",
+            warn: "{}: install path too long or not allocated",
             name.escape_ascii()
         );
         return None;
@@ -830,7 +830,7 @@ pub fn retry(
         Retry::Restart(source) =>
         {
             std::os::seraph::log!(
-                "{}: index read retry {} of {}",
+                "{}: index read retry attempt={} limit={}",
                 source.name.as_str(),
                 source.create_retries,
                 CREATE_RETRY_LIMIT
@@ -844,7 +844,7 @@ pub fn retry(
         }) =>
         {
             std::os::seraph::log!(
-                "{}: index read retry {} of {}",
+                "{}: index read retry attempt={} limit={}",
                 dir_path.escape_ascii(),
                 reads,
                 CREATE_RETRY_LIMIT
@@ -1059,7 +1059,7 @@ fn queue_restart_retry(mut source: RestartSource, pass: &mut Pass) -> bool
     else
     {
         std::os::seraph::log!(
-            warn: "{}: drivers-directory index not read after {} retries; not restarted",
+            warn: "{}: index read given up after {} retries",
             name.as_str(),
             CREATE_RETRY_LIMIT
         );
@@ -1068,7 +1068,7 @@ fn queue_restart_retry(mut source: RestartSource, pass: &mut Pass) -> bool
     };
     source.create_retries = retry;
     std::os::seraph::log!(
-        warn: "{}: drivers-directory index not read; retry {} of {} in {} ms",
+        warn: "{}: index read retry queued attempt={} limit={} delay={} ms",
         name.as_str(),
         retry,
         CREATE_RETRY_LIMIT,
@@ -1093,7 +1093,7 @@ fn queue_dir_retry(dir_cap: u64, dir_path: &[u8], reads: u32, pass: &mut Pass) -
     else
     {
         std::os::seraph::log!(
-            warn: "{}/index not read after {} retries; no driver of the directory is read",
+            warn: "{}: index read given up after {} retries",
             label,
             CREATE_RETRY_LIMIT
         );
@@ -1102,18 +1102,21 @@ fn queue_dir_retry(dir_cap: u64, dir_path: &[u8], reads: u32, pass: &mut Pass) -
     let mut path = Vec::new();
     if path.try_reserve_exact(dir_path.len()).is_err()
     {
-        std::os::seraph::log!(warn: "{}: no memory to hold its pass's retry; given up", label);
+        std::os::seraph::log!(warn: "{}: no memory for the index read retry", label);
         return false;
     }
     path.extend_from_slice(dir_path);
-    let Ok(copy) = syscall::cap_derive(dir_cap, syscall::RIGHTS_ALL)
-    else
+    let copy = match syscall::cap_derive(dir_cap, syscall::RIGHTS_ALL)
     {
-        std::os::seraph::log!(warn: "{}: its cap not copied; its pass is not retried", label);
-        return false;
+        Ok(copy) => copy,
+        Err(e) =>
+        {
+            std::os::seraph::log!(warn: "{}: directory cap not copied, err={}", label, e);
+            return false;
+        }
     };
     std::os::seraph::log!(
-        warn: "{}/index not read; pass retry {} of {} in {} ms",
+        warn: "{}: index read retry queued attempt={} limit={} delay={} ms",
         label,
         retry,
         CREATE_RETRY_LIMIT,

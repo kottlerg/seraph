@@ -91,7 +91,7 @@ Managing a slot and leaving it to the firmware each keep capabilities: the held 
 a managed slot the derivation of the port's configuration page the poller holds. While devmgr's
 `CSpace` headroom is short of its mark and its top-up was refused
 ([responsibilities.md](responsibilities.md#cspace-headroom) § `CSpace` headroom), a slot whose
-grant has come therefore waits (`firmware::hotplug::held_grant`), logged `its grant waits` once,
+grant has come therefore waits (`firmware::hotplug::held_grant`), logged `grant deferred` once,
 and a later turn settles it. Until then the poller does not watch the slot, and acpid's jobs for it
 are refused as for any slot still waiting (§ ACPI Hotplug).
 
@@ -169,7 +169,7 @@ control thread runs it in order with the others, each to its end before the next
 
 - a port that is no slot of the boot scan is answered `NO_DEVICE`, and a job for a slot the
   firmware does not drive (managed, waiting for its grant, or not managed) `REFUSED`, each logged;
-- an add job runs the add path (§ Add Job), logged `card added (the firmware's device check)`. One
+- an add job runs the add path (§ Add Job), logged `card added, firmware device check`. One
   for a slot behind which live records lie already, a repeat of the firmware's for a card already
   recorded, records nothing, logged; one the `CSpace` headroom refuses is answered
   `OUT_OF_RESOURCES` (§ Add Job);
@@ -220,7 +220,7 @@ An add job keeps capabilities: the configuration page of each function it reads 
 of its BARs. While devmgr's `CSpace` headroom is short of its mark and its top-up was refused
 ([responsibilities.md](responsibilities.md#cspace-headroom) § `CSpace` headroom), the job is
 refused before it reads a function (`firmware::headroom::hotplug_refusal`), logged `card not
-added, nothing recorded`: acpid's is answered `OUT_OF_RESOURCES`, and a managed slot's card stays
+added`: acpid's is answered `OUT_OF_RESOURCES`, and a managed slot's card stays
 powered and unrecorded until its removal, after which a press or a new insertion adds it again
 (§ Removal). A removal job runs whatever the headroom.
 

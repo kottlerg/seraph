@@ -322,16 +322,14 @@ impl SettleBatch
                 watch,
                 catalog,
                 ipc_buf,
-                guard: RecvGuard::new(crate::recv_diag),
+                guard: RecvGuard::new(recv_pool::log_recv_failure),
                 on_other_death,
             };
             let end = roster::settle(&mut events, roster);
             let _ = deaths.remove_member(self.driver_ep);
             drop(timer);
             end.unwrap_or_else(|e| {
-                std::os::seraph::log!(
-                    warn: "settle: wait set failed (err={e}); pending not served"
-                );
+                std::os::seraph::log!(warn: "settle: wait set failed, err={e}");
                 SettleEnd::Settled
             })
         }
@@ -343,8 +341,7 @@ impl SettleBatch
         if reopen && let Err(e) = watch.open_jobs()
         {
             std::os::seraph::log!(
-                warn: "settle: job notification not re-added to the wait set (err={e}); \
-                 jobs wait for a death to wake the control thread"
+                warn: "settle: job notification not re-added to the wait set, err={e}"
             );
         }
         end
@@ -384,14 +381,12 @@ impl<'a> Timer<'a>
         )
         else
         {
-            std::os::seraph::log!(warn: "settle: timer notification not created; settle unbounded");
+            std::os::seraph::log!(warn: "settle unbounded: timer notification not created");
             return None;
         };
         if deaths.add_member(sig, WS_BADGE_TIMER).is_err()
         {
-            std::os::seraph::log!(
-                warn: "settle: timer not added to the wait set; settle unbounded"
-            );
+            std::os::seraph::log!(warn: "settle unbounded: timer not added to the wait set");
             let _ = syscall::cap_delete(sig);
             return None;
         }
@@ -399,7 +394,7 @@ impl<'a> Timer<'a>
         let Ok(copy) = syscall::cap_derive(sig, syscall::RIGHTS_ALL)
         else
         {
-            std::os::seraph::log!(warn: "settle: timer cap not derived; settle unbounded");
+            std::os::seraph::log!(warn: "settle unbounded: timer cap not derived");
             return None;
         };
         let spawned = std::thread::Builder::new().spawn(move || {
@@ -409,7 +404,7 @@ impl<'a> Timer<'a>
         });
         if spawned.is_err()
         {
-            std::os::seraph::log!(warn: "settle: timer thread not started; settle unbounded");
+            std::os::seraph::log!(warn: "settle unbounded: timer thread not started");
             let _ = syscall::cap_delete(copy);
             return None;
         }
@@ -474,7 +469,7 @@ impl<T> SettleEvents<T> for BatchEvents<'_>
     fn on_death(&mut self, badge: u64, reason: u64)
     {
         std::os::seraph::log!(
-            warn: "settle: driver of device {} died before the batch settled (reason={:#x})",
+            warn: "settle: driver of device {} died before the batch settled, exit_reason={:#x}",
             badge,
             reason
         );

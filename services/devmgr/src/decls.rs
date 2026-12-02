@@ -280,7 +280,7 @@ fn read_decl(name: &str, bytes: &[u8]) -> Option<DriverDecl>
         Ok(decl) => Some(decl),
         Err(e) =>
         {
-            std::os::seraph::log!(warn: "{}: driver declaration rejected ({:?})", name, e);
+            std::os::seraph::log!(warn: "{}: driver declaration rejected, err={:?}", name, e);
             None
         }
     }
@@ -364,7 +364,7 @@ pub fn classify_modules(caps: &mut caps::DevmgrCaps) -> BootModules
             }
             Some(Classified::Driver(_) | Classified::Table(_)) =>
             {
-                std::os::seraph::log!(warn: "boot module: no memory to record it; released");
+                std::os::seraph::log!(warn: "boot module released: no memory to record it");
             }
             Some(Classified::Neither) | None =>
             {}
@@ -373,7 +373,7 @@ pub fn classify_modules(caps: &mut caps::DevmgrCaps) -> BootModules
     }
     if !policy_seen
     {
-        std::os::seraph::log!(error: "boot policy: no policy module; every requirement on");
+        std::os::seraph::log!(error: "boot policy: every requirement on, no policy module");
     }
     let policy = policy.unwrap_or(boot_policy::Policy::FAIL_CLOSED);
     caps.dma_confinement = policy.dma_confinement;
@@ -395,14 +395,14 @@ fn read_policy(bytes: &[u8]) -> Option<boot_policy::Policy>
         Err(boot_policy::ModuleError::Trailer(e)) =>
         {
             std::os::seraph::log!(
-                error: "boot policy: not a signed object ({:?}); every requirement on",
+                error: "boot policy: every requirement on, not a signed object, err={:?}",
                 e
             );
             None
         }
         Err(boot_policy::ModuleError::Policy(e)) =>
         {
-            std::os::seraph::log!(error: "boot policy: refused ({}); every requirement on", e);
+            std::os::seraph::log!(error: "boot policy: every requirement on, refused, err={}", e);
             None
         }
     }
@@ -434,13 +434,13 @@ fn classify(name: &[u8], bytes: &[u8]) -> Classified
         {
             return Classified::Driver(decl);
         }
-        std::os::seraph::log!(warn: "boot module: an executable with no declaration; released");
+        std::os::seraph::log!(warn: "boot module released: an executable with no declaration");
         return Classified::Neither;
     }
     if !boot_protocol::bundle::is_platform_table(name)
     {
         std::os::seraph::log!(
-            warn: "boot module: neither an executable nor named as a platform table; released"
+            warn: "boot module released: neither an executable nor named as a platform table"
         );
         return Classified::Neither;
     }
@@ -450,7 +450,7 @@ fn classify(name: &[u8], bytes: &[u8]) -> Classified
         Err(ModuleError::Trailer(e)) =>
         {
             std::os::seraph::log!(
-                warn: "boot module: neither an executable nor a signed table ({:?}); released",
+                warn: "boot module released: neither an executable nor a signed table, err={:?}",
                 e
             );
             Classified::Neither
@@ -458,13 +458,16 @@ fn classify(name: &[u8], bytes: &[u8]) -> Classified
         Err(ModuleError::NotText) =>
         {
             std::os::seraph::log!(
-                warn: "boot module: neither an executable nor a text table; released"
+                warn: "boot module released: neither an executable nor a text table"
             );
             Classified::Neither
         }
         Err(ModuleError::Table(e)) =>
         {
-            std::os::seraph::log!(warn: "boot module: platform table rejected ({:?}); released", e);
+            std::os::seraph::log!(
+                warn: "boot module released: platform table rejected, err={:?}",
+                e
+            );
             Classified::Neither
         }
     }
@@ -491,7 +494,7 @@ pub fn with_module<R>(
     let Ok(range) = reserve_pages(pages)
     else
     {
-        std::os::seraph::log!(warn: "boot module: no VA to read it");
+        std::os::seraph::log!(warn: "boot module not read: no VA");
         return None;
     };
     let va = range.va_start();
@@ -509,7 +512,7 @@ pub fn with_module<R>(
     };
     if mapped.is_err()
     {
-        std::os::seraph::log!(warn: "boot module: not mapped; not read");
+        std::os::seraph::log!(warn: "boot module not read: not mapped");
         // SAFETY: the span is this call's own reservation, which no
         // reference reaches.
         unsafe { crate::unmap_window(caps.self_aspace, range) };
@@ -564,13 +567,17 @@ pub fn verified_decl(file: DriverFile) -> Result<(DriverDecl, Binary), Unread>
     let Ok(path) = core::str::from_utf8(&name)
     else
     {
-        std::os::seraph::log!(warn: "drivers-directory entry: install path not UTF-8; skipped");
+        std::os::seraph::log!(warn: "drivers-directory entry skipped: install path not UTF-8");
         let _ = syscall::cap_delete(cap);
         return Err(Unread::Final);
     };
     if size == 0 || size > ipc::procmgr_labels::READ_VERIFIED_IMAGE_MAX
     {
-        std::os::seraph::log!(warn: "{}: {} bytes, past a driver image's bound; skipped", path, size);
+        std::os::seraph::log!(
+            warn: "{}: driver image skipped, {} bytes past its bound",
+            path,
+            size
+        );
         let _ = syscall::cap_delete(cap);
         return Err(Unread::Final);
     }
@@ -584,7 +591,7 @@ pub fn verified_decl(file: DriverFile) -> Result<(DriverDecl, Binary), Unread>
             let kind = e.kind();
             if kind != ErrorKind::InvalidData
             {
-                std::os::seraph::log!(warn: "{}: driver image not read ({:?})", path, kind);
+                std::os::seraph::log!(warn: "{}: driver image not read, err={:?}", path, kind);
             }
             if kept != 0 && read_retryable(kind)
             {

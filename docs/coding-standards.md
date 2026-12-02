@@ -555,19 +555,21 @@ pass markers ([testing.md](testing.md#reporting-marker) § Reporting marker) and
 marker, which a line reporting the system halting carries, and on which `cargo xtask run` fails a
 boot ([xtask/README.md](../xtask/README.md#cargo-xtask-run) § `cargo xtask run`).
 
-Each example shows a line before and after these rules. The after line is in the default console
-layout of the logging design. init-logd and logd render a line as
-`[sec.usfrac] LEVEL  [name] <line>`, the seconds right-aligned to five columns and the tag padded
-to six columns, as ipc-interface.md § Levels states. The kernel's records, which logd reads from
-the kernel's log ring, take the same layout as `[kernel]` lines; a line the kernel writes to the
-console itself reads `[S.NNNNNN] kernel: <text>`
-([core/kernel/docs/kernel-log.md](../core/kernel/docs/kernel-log.md#print-classes) § Print
-classes). A line longer than the column limit continues on an indented line.
+Each example shows a line before and after these rules, the after line as the console shows it.
+init-logd and logd render a line as `[sec.usfrac] LEVEL  [name] <line>`, the seconds
+right-aligned to five columns and the tag padded to six columns, as ipc-interface.md § Levels
+states, and render each record they read from the kernel's log ring the same way, as a
+`[kernel]` line. A line the kernel's print macros write to the console themselves, as they do
+before a reader attaches (the first example), reads `[S.NNNNNN] kernel: <text>`, its stamp
+`[--------]` before the kernel's timer is calibrated
+([core/kernel/src/console.rs](../core/kernel/src/console.rs) `write_line`); the hardlockup
+detector's NMI lines read `kernel-nmi: <text>`, and a panic's lines start `PANIC`. A line longer
+than the column limit continues on an indented line.
 
 ```
 kernel: MMIO: 261 MiB address-space windows outside DRAM (PCIe MMCFG / LAPIC / APLIC / CLINT /
     etc. — not RAM)
-[--------] INFO   [kernel] mmio: 261 MiB outside DRAM
+[--------] kernel: mmio: 261 MiB outside DRAM
 
 [6.308457] WARN   [svcmgr] svcmgr: crasher-boot died during its bootstrap (exit reason 0x2000)
 [    6.308457] WARN   [svcmgr] crasher-boot died in bootstrap, exit reason 0x2000

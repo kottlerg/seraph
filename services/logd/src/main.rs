@@ -244,7 +244,7 @@ fn main() -> !
     let Some((internal_send, _)) = internal_send
     else
     {
-        fatal("FATAL: internal SEND derive failed; halting");
+        fatal("FATAL: internal SEND derive failed");
         syscall::thread_exit();
     };
 
@@ -292,7 +292,7 @@ fn main() -> !
     let Some(owner) = Owner::spawn(caps.log_ep_recv, logd)
     else
     {
-        fatal("FATAL: owner thread start failed; halting");
+        fatal("FATAL: owner thread start failed");
         syscall::thread_exit();
     };
     // The sinks' writers, spawned now for the same reason as the owner; they

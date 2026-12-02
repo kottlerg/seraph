@@ -653,7 +653,8 @@ a client's request. The owner receives on its own IPC buffer page and keeps
 - **Why one owner.** A server thread that waits mid-request on a lock of its own process is woken
   at the tail of a CPU's fair queue, outside the bound a call to a service keeps
   ([core/kernel/docs/scheduler.md](../../../core/kernel/docs/scheduler.md) § Service Call
-  Latency). The owner waits on nothing but its receive, so a call to logd blocks only in IPC. A
+  Latency). The owner waits on nothing but its receive, the runtime heap's lock and the heap's
+  memmgr calls (No call out, below), so a call to logd blocks only in IPC but for those. A
   pool of receive workers that share one state lock does not: measured with four such workers
   under the mixed load of svctest's `fair_load` phase (seven threads spinning and seven calling
   logd, 4 vCPUs, x86_64, three boots), the lock was taken 560k to 750k times a second, almost all
@@ -998,8 +999,9 @@ Neither the owner nor the main thread calls procmgr after startup.
 `seraph::log!` is a synchronous `ipc_call` on the master log endpoint, so while
 procmgr logs it is blocked until the owner receives; an owner's call to procmgr
 at the same moment would leave each blocked on the other, and the main thread,
-which runs the resync, calls no service but the owner, which waits on none, and
-devmgr, whose log calls the owner serves meanwhile. The
+which runs the resync, calls no service but the owner, which waits on no thread
+of logd's and calls only memmgr, and devmgr, whose log calls the owner serves
+meanwhile. The
 walk therefore runs on the helper thread, and the owner keeps receiving
 procmgr's log calls throughout; procmgr answers the walk whether or not it logs
 meanwhile. The one call the main thread makes, `REGISTER_DEATH_EQ`, and the

@@ -124,6 +124,7 @@ fn boot(ctx: &Context, args: &CaseArgs, layout: DiskLayout) -> Result<()>
         display: QemuDisplay::Headless,
         gdb: GdbMode::Off,
         qmp_socket: Some(&sock),
+        qmp_wait: false,
         vmgenid_guid: Some("auto"),
         incoming: None,
         riscv_mmu: RiscvMmu::Sv48,

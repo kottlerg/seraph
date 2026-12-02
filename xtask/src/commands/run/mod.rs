@@ -147,6 +147,7 @@ fn boot_qemu(
             GdbMode::Off
         },
         qmp_socket: None,
+        qmp_wait: false,
         vmgenid_guid: Some("auto"),
         incoming: None,
         riscv_mmu: launch.riscv_mmu,
@@ -252,13 +253,14 @@ fn forward_qemu_stdout<R: Read>(mut from: R, output: QemuOutput) -> Result<()>
     {
         let mut s = sink;
         copy(&mut from, &mut s).context("forwarding QEMU stdout")?;
-        s.flush().context("flushing host stdout")?;
+        s.finish().context("flushing host stdout")?;
     }
     else
     {
         let mut gated = LineGate::new(sink, BOOT_MARKER);
         copy(&mut from, &mut gated).context("forwarding QEMU stdout")?;
         gated.flush().context("flushing host stdout")?;
+        gated.get_mut().finish().context("flushing host stdout")?;
     }
     Ok(())
 }

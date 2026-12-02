@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (C) 2026 George Kottler <mail@kottlerg.com>
 
-// services/memmgr/free-pool/src/pool.rs
+// services/memmgr/free-pool/src/pool/mod.rs
 
 //! The free pool: arena-backed free runs, filed by physical base and by size.
 //!
@@ -24,6 +24,10 @@ use syscall_abi::{MSG_CAP_SLOTS_MAX, PAGE_SIZE};
 
 use crate::FreeRun;
 use crate::arena::{Arena, NODE_NULL, Node, NodeIdx, SlotStore};
+
+mod cache;
+
+pub use cache::{CACHE_CHUNKS_MAX, CACHE_POOL_SHARE, Refill, RefillRuns, cache_bound};
 
 /// Runs one grant reply can carry: the IPC reply-side cap-slot capacity.
 pub const MAX_GRANT_RUNS: usize = MSG_CAP_SLOTS_MAX;
@@ -167,7 +171,8 @@ const fn row_start(row: usize) -> usize
 }
 
 /// The free pool: the physical-order list's head, the size classes' list
-/// heads and bitmaps, and the running totals.
+/// heads and bitmaps, the running totals, and the receive threads' caches of
+/// free demand-chunk runs (`cache`).
 pub struct FreePool
 {
     head: NodeIdx,
@@ -177,8 +182,19 @@ pub struct FreePool
     class_bits: [u8; ROWS],
     /// Bit `r`: row `r` holds a run.
     row_bits: u64,
+    /// Pages of the runs on the pool's lists.
     free_pages: u64,
     runs: u64,
+    /// The first cache node ([`Node::Cache`]), chained through the cache
+    /// nodes' slot links; [`NODE_NULL`] while no receive thread has one.
+    caches: NodeIdx,
+    /// Pages of the cached runs, on a cache or in a refill in flight.
+    cached: u64,
+    /// Pages of the runs on a cache.
+    listed: u64,
+    /// Drains so far ([`FreePool::drain_caches`]): a refill that began
+    /// before the last drain files no run on a cache.
+    drains: u64,
 }
 
 // Every bit of a row's class word names a class of that row.
@@ -218,6 +234,7 @@ pub(crate) fn pooled_of<S: SlotStore>(arena: &Arena<S>, idx: NodeIdx) -> Option<
         | Node::Object(_)
         | Node::ZeroFrame(_)
         | Node::Reclaim(_)
+        | Node::Cache(_)
         | Node::Holder(_) => None,
     }
 }
@@ -245,16 +262,40 @@ impl FreePool
             row_bits: 0,
             free_pages: 0,
             runs: 0,
+            caches: NODE_NULL,
+            cached: 0,
+            listed: 0,
+            drains: 0,
         }
     }
 
-    /// Pages in free runs: owned by memmgr and lent to no process. Falls on
+    /// Pages in free runs: owned by memmgr and lent to no process, on the
+    /// pool's lists or cached ([`FreePool::cached_pages`]). Falls on
     /// allocation, rises on reclamation; the observable `QUERY_POOL_STATUS`
     /// reports as `free`.
     #[must_use]
     pub const fn free_pages(&self) -> u64
     {
+        self.free_pages.saturating_add(self.cached)
+    }
+
+    /// Pages of the runs on the pool's lists, which a selection takes from:
+    /// the free pages less the cached ones.
+    #[must_use]
+    pub const fn pooled_pages(&self) -> u64
+    {
         self.free_pages
+    }
+
+    /// Pages a selection reaches: the runs on the pool's lists, and those on
+    /// a cache, which a failed selection drains into the pool first. The run
+    /// of a refill in flight ([`FreePool::begin_refill`]) is not among
+    /// them, so every admission and draw reads these rather than the free
+    /// pages.
+    #[must_use]
+    pub const fn selectable_pages(&self) -> u64
+    {
+        self.free_pages.saturating_add(self.listed)
     }
 
     /// Runs on the list.
@@ -326,17 +367,44 @@ impl FreePool
     /// list, found by a walk, and at the head of its size class.
     fn link_sorted<S: SlotStore>(&mut self, arena: &mut Arena<S>, idx: NodeIdx, run: FreeRun)
     {
-        let mut prev = NODE_NULL;
-        let mut cur = self.head;
+        let (prev, cur) = Self::position_after(arena, NODE_NULL, self.head, run.phys_base);
+        self.link_at(arena, idx, run, prev, cur);
+    }
+
+    /// The physical-order position of a run at `phys_base`, walking on from
+    /// `cur`, the run after `prev` ([`NODE_NULL`] and the head from the
+    /// start): the last run at or below `phys_base` and the one after it.
+    fn position_after<S: SlotStore>(
+        arena: &Arena<S>,
+        mut prev: NodeIdx,
+        mut cur: NodeIdx,
+        phys_base: u64,
+    ) -> (NodeIdx, NodeIdx)
+    {
         while let Some(p) = pooled_of(arena, cur)
         {
-            if p.run.phys_base > run.phys_base
+            if p.run.phys_base > phys_base
             {
                 break;
             }
             prev = cur;
             cur = arena.get(cur).next;
         }
+        (prev, cur)
+    }
+
+    /// File `run` in slot `idx` between `prev` and `cur`, its neighbours on
+    /// the physical-order list ([`NODE_NULL`] at an end), and at the head of
+    /// its size class.
+    fn link_at<S: SlotStore>(
+        &mut self,
+        arena: &mut Arena<S>,
+        idx: NodeIdx,
+        run: FreeRun,
+        prev: NodeIdx,
+        cur: NodeIdx,
+    )
+    {
         arena.set(
             idx,
             crate::arena::Slot {

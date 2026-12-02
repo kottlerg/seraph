@@ -178,6 +178,15 @@ pub enum ResizeError
     Attached,
 }
 
+/// How [`Ledger::back_chunk_as`] records a run: already mapped, or pinned
+/// until its map ([`Ledger::back_chunk_pinned`]).
+#[derive(Clone, Copy)]
+enum Backing
+{
+    Mapped,
+    Pinned,
+}
+
 /// Why [`Ledger::back_chunk`] recorded no run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackError
@@ -597,14 +606,15 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         }
     }
 
-    /// The pages a commitment may still promise: the free pool and the
-    /// overcommit allowance, less `promised`, which a committed registration
-    /// or growth reads ([`Ledger::admit_commit`]).
+    /// The pages a commitment may still promise: the free pool a selection
+    /// reaches ([`FreePool::selectable_pages`]) and the overcommit allowance,
+    /// less `promised`, which a committed registration or growth reads
+    /// ([`Ledger::admit_commit`]).
     #[must_use]
     pub fn promise_free(&self) -> u64
     {
         self.pool
-            .free_pages()
+            .selectable_pages()
             .saturating_add(self.allowance())
             .saturating_sub(self.promised)
     }
@@ -613,11 +623,28 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// that takes frames now may take, which every other admission and the
     /// pressure level read. They are [`Ledger::promise_free`], and at most
     /// the free pool itself: with an allowance above 0 the free pool can be
-    /// the lesser, and the growth floor stays one of free frames.
+    /// the lesser, and the growth floor stays one of free frames. Neither
+    /// counts the run of a cache refill in flight, which no selection reaches
+    /// (`services/memmgr/docs/memory-pool.md` § Per-CPU caches).
     #[must_use]
     pub fn uncommitted_free(&self) -> u64
     {
-        self.promise_free().min(self.pool.free_pages())
+        self.promise_free().min(self.pool.selectable_pages())
+    }
+
+    /// The pages a cache refill may take off the pool with the pressure level
+    /// still `Normal` (`crate::normal_room`), out of the free pages outside
+    /// `promised` ([`Self::uncommitted_free`]) of a pool of `pool_total`
+    /// pages; so a refill takes no page a committed region is promised, nor
+    /// one of the growth floor.
+    #[must_use]
+    pub fn normal_room(&self, pool_total: u64) -> u64
+    {
+        crate::normal_room(
+            self.uncommitted_free(),
+            pool_total,
+            self.uncommitted_swapped(),
+        )
     }
 
     /// The most pages a committed draw (a fault in a committed region, or a
@@ -641,7 +668,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     #[must_use]
     pub fn draw_room(&self, floor: u64) -> u64
     {
-        let free = self.pool.free_pages();
+        let free = self.pool.selectable_pages();
         if self.overcommits()
         {
             free.saturating_sub(floor)
@@ -669,7 +696,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     #[must_use]
     pub fn frames_short(&self, floor: u64, band: u64) -> bool
     {
-        let free = self.pool.free_pages();
+        let free = self.pool.selectable_pages();
         (free < self.promised || self.short.latched()) && free <= floor.saturating_add(band)
     }
 
@@ -804,7 +831,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     {
         let free = if self.overcommits()
         {
-            self.pool.free_pages()
+            self.pool.selectable_pages()
         }
         else
         {
@@ -866,6 +893,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             | Node::Object(_)
             | Node::ZeroFrame(_)
             | Node::Reclaim(_)
+            | Node::Cache(_)
             | Node::Holder(_) => None,
         }
     }
@@ -893,6 +921,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             | Node::Object(_)
             | Node::ZeroFrame(_)
             | Node::Reclaim(_)
+            | Node::Cache(_)
             | Node::Holder(_) => None,
         }
     }
@@ -921,6 +950,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             | Node::Object(_)
             | Node::ZeroFrame(_)
             | Node::Reclaim(_)
+            | Node::Cache(_)
             | Node::Holder(_) => None,
         }
     }
@@ -973,6 +1003,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             | Node::Object(_)
             | Node::ZeroFrame(_)
             | Node::Reclaim(_)
+            | Node::Cache(_)
             | Node::Holder(_) => None,
         }
     }
@@ -1184,6 +1215,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             | Node::Object(_)
             | Node::ZeroFrame(_)
             | Node::Reclaim(_)
+            | Node::Cache(_)
             | Node::Holder(_) => None,
         }
     }
@@ -1213,6 +1245,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             | Node::Object(_)
             | Node::ZeroFrame(_)
             | Node::Reclaim(_)
+            | Node::Cache(_)
             | Node::Holder(_) => None,
         }
     }
@@ -1900,6 +1933,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             | Node::Disk(_)
             | Node::ZeroFrame(_)
             | Node::Reclaim(_)
+            | Node::Cache(_)
             | Node::Holder(_) => None,
         }
     }
@@ -3523,6 +3557,38 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         frame: FrameDesc,
     ) -> Result<(), BackError>
     {
+        self.back_chunk_as(rec, reg, frame, Backing::Mapped)
+    }
+
+    /// Record `frame` as [`Ledger::back_chunk`] does, before memmgr maps
+    /// it, and pin its chunk ([`ChunkEntry::pin`]), so no eviction takes the
+    /// chunk while the run is written and mapped with G released
+    /// (`services/memmgr/docs/memory-pool.md` § Demand faults). The chunk's
+    /// pages count in no evictable resident total while it is pinned. The
+    /// fault ends with [`Ledger::unpin_chunk`] once the run is mapped, or
+    /// with [`Ledger::unback_chunk`] when it is not.
+    ///
+    /// # Errors
+    /// As [`Ledger::back_chunk`]'s.
+    pub fn back_chunk_pinned(
+        &mut self,
+        rec: NodeIdx,
+        reg: NodeIdx,
+        frame: FrameDesc,
+    ) -> Result<(), BackError>
+    {
+        self.back_chunk_as(rec, reg, frame, Backing::Pinned)
+    }
+
+    /// [`Ledger::back_chunk`], pinning the chunk for [`Backing::Pinned`].
+    fn back_chunk_as(
+        &mut self,
+        rec: NodeIdx,
+        reg: NodeIdx,
+        frame: FrameDesc,
+        backing: Backing,
+    ) -> Result<(), BackError>
+    {
         let charged = self.record(rec).ok_or(BackError::NoRecord)?.budget;
         let mut node = self.region_node(reg).ok_or(BackError::NoRegion)?;
         let region = node.region;
@@ -3560,6 +3626,11 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         let backed = entry
             .back(first, frame.page_count, run)
             .map_err(BackError::Chunk)?;
+        let backed = match backing
+        {
+            Backing::Pinned => backed.pin(),
+            Backing::Mapped => backed,
+        };
         if !chunk::set_entry(&mut self.arena, &mut node.table, height, index, backed)
         {
             self.arena.free(run);
@@ -3574,6 +3645,95 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         else
         {
             budget::charge(&mut self.arena, charged, u64::from(frame.page_count));
+        }
+        Ok(())
+    }
+
+    /// Unpin the chunk of region `reg` holding `va`, which
+    /// [`Ledger::back_chunk_pinned`] pinned, once its run is mapped: its pages
+    /// count in its evictable resident total again, and eviction may take it.
+    /// Nothing for a region slot that holds no region.
+    pub fn unpin_chunk(&mut self, rec: NodeIdx, reg: NodeIdx, va: u64)
+    {
+        let Some(mut node) = self.region_node(reg)
+        else
+        {
+            return;
+        };
+        let height = chunk::table_height(chunk_count(&node.region));
+        let index = chunk_index(&node.region, va);
+        let entry = chunk::entry(&self.arena, node.table, height, index);
+        let unpinned = entry.unpin();
+        if unpinned == entry
+            || !chunk::set_entry(&mut self.arena, &mut node.table, height, index, unpinned)
+        {
+            return;
+        }
+        self.arena.set_node(reg, Node::Region(node));
+        self.count_entry(rec, &node, entry, unpinned);
+    }
+
+    /// Take back the record of `frame` that [`Ledger::back_chunk_pinned`]
+    /// made, for a fault that did not map it: the run leaves the head of its
+    /// chunk's run list and its descriptor slot is freed, its pages leave the
+    /// chunk's mask ([`ChunkEntry::unback`]), and its charge goes back to the
+    /// budget node of `rec`, or, in a committed region, its pages to
+    /// `promised`. The chunk is unpinned. The chunk's path in the table stays
+    /// until the region is torn down. Either all of it is undone or nothing
+    /// changes.
+    ///
+    /// # Errors
+    /// [`BackError::NoRecord`], [`BackError::NoRegion`] and
+    /// [`BackError::Outside`] as [`Ledger::back_chunk`]'s, and
+    /// [`BackError::Chunk`] when the run is not the head of its chunk's run
+    /// list or the chunk's entry refuses the undo.
+    pub fn unback_chunk(
+        &mut self,
+        rec: NodeIdx,
+        reg: NodeIdx,
+        frame: FrameDesc,
+    ) -> Result<(), BackError>
+    {
+        let charged = self.record(rec).ok_or(BackError::NoRecord)?.budget;
+        let mut node = self.region_node(reg).ok_or(BackError::NoRegion)?;
+        let region = node.region;
+        if frame.va < region.va_base || frame.va >= region.va_base.saturating_add(region.len)
+        {
+            return Err(BackError::Outside);
+        }
+        let (chunk_base, _) = chunk_for(&region, frame.va);
+        let first = u32::try_from(frame.va.saturating_sub(chunk_base) / PAGE_SIZE)
+            .map_err(|_| BackError::Outside)?;
+        let height = chunk::table_height(chunk_count(&region));
+        let index = chunk_index(&region, frame.va);
+        let entry = chunk::entry(&self.arena, node.table, height, index);
+        let head = entry.runs();
+        let recorded = head != NODE_NULL
+            && matches!(self.arena.get(head).node, Node::Frame(f)
+                if f.cap_slot == frame.cap_slot && f.va == frame.va && f.page_count == frame.page_count);
+        if !recorded
+        {
+            return Err(BackError::Chunk(ChunkError::Window));
+        }
+        let next = self.arena.get(head).next;
+        let unbacked = entry
+            .unback(first, frame.page_count, next)
+            .map_err(BackError::Chunk)?;
+        // The chunk's leaf exists, so the write takes no slot.
+        if !chunk::set_entry(&mut self.arena, &mut node.table, height, index, unbacked)
+        {
+            return Err(BackError::NoSlot);
+        }
+        self.arena.free(head);
+        self.arena.set_node(reg, Node::Region(node));
+        self.count_entry(rec, &node, entry, unbacked);
+        if self.commit_at(node.commit).is_some()
+        {
+            self.promised = self.promised.saturating_add(u64::from(frame.page_count));
+        }
+        else
+        {
+            budget::uncharge(&mut self.arena, charged, u64::from(frame.page_count));
         }
         Ok(())
     }
@@ -5777,6 +5937,355 @@ mod tests
         assert_eq!(l.arena.get(head.next).next, NODE_NULL);
     }
 
+    /// The pages charged to the record's node and its evictable resident
+    /// pages.
+    fn charged_and_resident(l: &Ledger<VecStore, VecWords>, rec: NodeIdx) -> (u64, u64)
+    {
+        let node = l.record(rec).unwrap().budget;
+        let own = l.budget(rec).unwrap().own;
+        (
+            own,
+            budget::reclaim(&l.arena, node).map_or(0, |r| r.resident),
+        )
+    }
+
+    #[test]
+    fn a_pinned_back_charges_at_once_and_counts_resident_only_once_unpinned()
+    {
+        let (mut l, _, rec, reg) = backed_ledger();
+        let before = charged_and_resident(&l, rec);
+        let va = BASE + 5 * CHUNK;
+        l.back_chunk_pinned(rec, reg, frame(7, 16, 0x7_0000, va))
+            .unwrap();
+        let pinned = l.chunk_at(reg, va);
+        assert!(pinned.pinned());
+        assert_eq!(pinned.backed(), 0xFFFF);
+        // Charged while pinned, not yet evictable.
+        assert_eq!(charged_and_resident(&l, rec), (before.0 + 16, before.1));
+        assert_eq!(
+            l.begin_evict(rec, reg, va, 1),
+            Err(SwapError::Chunk(ChunkError::Pinned))
+        );
+        l.unpin_chunk(rec, reg, va);
+        assert!(!l.chunk_at(reg, va).pinned());
+        assert_eq!(
+            charged_and_resident(&l, rec),
+            (before.0 + 16, before.1 + 16)
+        );
+        // A second unpin changes nothing.
+        l.unpin_chunk(rec, reg, va);
+        assert_eq!(
+            charged_and_resident(&l, rec),
+            (before.0 + 16, before.1 + 16)
+        );
+    }
+
+    #[test]
+    fn unback_chunk_is_the_exact_reverse_of_a_pinned_back()
+    {
+        let (mut l, _, rec, reg) = backed_ledger();
+        // A part of chunk 63, whose pages 1 to 3 another run holds, and a
+        // whole chunk no run held.
+        for (va, pages) in [
+            (BASE + 63 * CHUNK + 4 * PAGE_SIZE, 12),
+            (BASE + 9 * CHUNK, 16),
+        ]
+        {
+            let entry = l.chunk_at(reg, va);
+            let counts = charged_and_resident(&l, rec);
+            let free = l.arena.free_count();
+            let run = frame(8, pages, 0x8_0000, va);
+            l.back_chunk_pinned(rec, reg, run).unwrap();
+            // Only the run at the head of the list is taken back.
+            assert!(
+                l.unback_chunk(rec, reg, frame(9, pages, 0x9_0000, va))
+                    .is_err()
+            );
+            l.unback_chunk(rec, reg, run).unwrap();
+            let after = l.chunk_at(reg, va);
+            assert_eq!(after.backed(), entry.backed());
+            assert_eq!(after.runs(), entry.runs());
+            assert!(!after.pinned());
+            assert_eq!(charged_and_resident(&l, rec), counts);
+            // The descriptor's slot is free again; the path nodes stay.
+            assert!(l.arena.free_count() <= free);
+            assert!(l.arena.free_count() + 3 >= free);
+        }
+        // An unbacked chunk has no run to take back.
+        let va = BASE + 20 * CHUNK;
+        assert!(
+            l.unback_chunk(rec, reg, frame(8, 16, 0x8_0000, va))
+                .is_err()
+        );
+        assert!(
+            l.unback_chunk(rec, NODE_NULL, frame(8, 16, 0x8_0000, va))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn unback_chunk_returns_a_committed_run_to_promised()
+    {
+        let (mut l, _, rec, _) = backed_ledger();
+        let base = BASE + 128 * CHUNK;
+        l.add_region(rec, region(base, 4 * CHUNK), Commit::Committed)
+            .unwrap();
+        let reg = l.region_exact(rec, base, 4 * CHUNK).unwrap();
+        let promised = l.promised();
+        let run = frame(8, 16, 0x8_0000, base);
+        l.back_chunk_pinned(rec, reg, run).unwrap();
+        assert_eq!(l.promised(), promised.saturating_sub(16));
+        l.unback_chunk(rec, reg, run).unwrap();
+        assert_eq!(l.promised(), promised);
+        assert_eq!(l.chunk_at(reg, base), ChunkEntry::UNBACKED);
+    }
+
+    /// A cache refill in flight takes its run out of what an admission, a
+    /// committed draw and the pressure level read, the free pages still
+    /// counting it, and takes no more than leaves the level `Normal`
+    /// (`services/memmgr/docs/memory-pool.md` § Per-CPU caches).
+    #[test]
+    fn a_refill_in_flight_is_not_admitted_against()
+    {
+        use crate::{FreeRun, PressureLevel};
+
+        const TOTAL: u64 = 4096;
+        let mut l = ledger();
+        for _ in 0..8
+        {
+            // SAFETY: VecStore grows on write.
+            unsafe { l.arena.add_page() };
+        }
+        l.pool
+            .push(
+                &mut l.arena,
+                FreeRun {
+                    cap_slot: 1,
+                    page_count: TOTAL,
+                    phys_base: 0,
+                },
+            )
+            .unwrap();
+        let rec = l.insert_process(10, NodeSpec::TOP).unwrap();
+        let cache = l.pool.add_cache(&mut l.arena).unwrap();
+        let free = l.uncommitted_free();
+        let room = l.normal_room(TOTAL);
+        assert!(room < free);
+        let mut caps = 100;
+        let mut split = |_: u64, _: u64| {
+            caps += 1;
+            Some(caps)
+        };
+        let refill = l
+            .pool
+            .begin_refill(&mut l.arena, cache, 32, room, &mut split)
+            .unwrap();
+        let taken = refill.run().page_count;
+        assert!(taken <= room);
+        assert_eq!(l.pool.free_pages(), TOTAL);
+        assert_eq!(l.uncommitted_free(), free - taken);
+        assert_eq!(l.draw_room(0), TOTAL - taken);
+        assert_eq!(
+            l.pressure_level(PressureLevel::Normal, TOTAL),
+            PressureLevel::Normal
+        );
+        assert_eq!(
+            l.admit(rec, free - taken + 1, 0, 0),
+            Err(ChargeError::Reserve)
+        );
+        let mut runs = refill.split(&mut split);
+        l.pool
+            .end_refill(&mut l.arena, cache, 32, &mut runs, |_, _| true);
+        assert_eq!(l.uncommitted_free(), free);
+        l.admit(rec, free - taken + 1, 0, 0).unwrap();
+    }
+
+    /// A next value of the xorshift generator `x`.
+    fn xorshift(x: &mut u64) -> u64
+    {
+        *x ^= *x << 13;
+        *x ^= *x >> 7;
+        *x ^= *x << 17;
+        *x
+    }
+
+    /// The fault path of memmgr's receive threads as a model on host threads
+    /// under the real ledger lock (`services/memmgr/docs/memory-pool.md`
+    /// § Demand faults, § Per-CPU caches): each faulting thread acts for its
+    /// own process, as its stripe makes it, and takes a run from its cache or
+    /// the pool and records it pinned under G (section A), releases G for the
+    /// write and the map, and under G again unpins the chunk or takes the run
+    /// back (section B), refilling its cache with G released for the splits.
+    /// An evictor and a drainer run beside them. Every section of G finds
+    /// every page in an account (the free pool, the caches and refills in
+    /// flight, or a charge), and no eviction begins on a pinned chunk.
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one model: the setup, the faulting threads, the evictor and the final audit share its state"
+    )]
+    fn threads_backing_off_the_lock_keep_every_page_accounted()
+    {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        use crate::lock::SpinMutex;
+        use crate::{Fit, FreeRun};
+
+        const THREADS: u64 = 4;
+        const FAULTS: u64 = 96;
+        const CHUNKS: u64 = 128;
+        const BOUND: u32 = 8;
+        let mut l = ledger();
+        for _ in 0..64
+        {
+            // SAFETY: VecStore grows on write.
+            unsafe { l.arena.add_page() };
+        }
+        let total = (THREADS * CHUNKS + 64) * u64::from(crate::DEMAND_CHUNK_PAGES);
+        l.pool
+            .push(
+                &mut l.arena,
+                FreeRun {
+                    cap_slot: 1,
+                    page_count: total,
+                    phys_base: 0,
+                },
+            )
+            .unwrap();
+        let mut setup = Vec::new();
+        for t in 0..THREADS
+        {
+            let rec = l.insert_process(10 + t, NodeSpec::TOP).unwrap();
+            let base = BASE + t * CHUNKS * CHUNK;
+            l.add_region(rec, region(base, CHUNKS * CHUNK), Commit::Uncommitted)
+                .unwrap();
+            let reg = l.region_exact(rec, base, CHUNKS * CHUNK).unwrap();
+            let cache = l.pool.add_cache(&mut l.arena).unwrap();
+            setup.push((rec, reg, base, cache));
+        }
+        let g = SpinMutex::new(l);
+        let caps = AtomicU64::new(100);
+        let split = |_: u64, _: u64| Some(caps.fetch_add(1, Ordering::Relaxed));
+        let evicted = AtomicU64::new(0);
+        let done = AtomicBool::new(false);
+        let audit = |l: &Ledger<VecStore, VecWords>| {
+            let charged: u64 = setup.iter().map(|s| l.budget(s.0).unwrap().own).sum();
+            assert_eq!(l.pool.free_pages() + charged, total);
+            assert!(l.pool.listed_pages() <= l.pool.cached_pages());
+            assert!(l.pool.selectable_pages() <= l.pool.free_pages());
+        };
+        std::thread::scope(|s| {
+            let faulting: Vec<_> = setup
+                .iter()
+                .enumerate()
+                .map(|(t, &(rec, reg, base, cache))| {
+                    let (g, split, audit) = (&g, &split, &audit);
+                    s.spawn(move || {
+                        let mut x = 0x9E37_79B9_7F4A_7C15 ^ (t as u64 + 1);
+                        for i in 0..FAULTS
+                        {
+                            let va = base + i * CHUNK;
+                            let (run, f) = {
+                                let mut l = g.lock();
+                                audit(&l);
+                                let l = &mut *l;
+                                let run =
+                                    l.pool.cache_pop(&mut l.arena, cache).unwrap_or_else(|| {
+                                        let grant = l
+                                            .pool
+                                            .select(&mut l.arena, 16, Fit::Contiguous, split)
+                                            .unwrap();
+                                        let (cap_slot, _, phys_base) = grant.entries[0];
+                                        FreeRun {
+                                            cap_slot,
+                                            page_count: 16,
+                                            phys_base,
+                                        }
+                                    });
+                                let f = frame(run.cap_slot, 16, run.phys_base, va);
+                                l.back_chunk_pinned(rec, reg, f).unwrap();
+                                (run, f)
+                            };
+                            // The write and the map, with G released.
+                            std::thread::yield_now();
+                            let refill = {
+                                let mut l = g.lock();
+                                audit(&l);
+                                let l = &mut *l;
+                                if xorshift(&mut x) % 4 == 0
+                                {
+                                    l.unback_chunk(rec, reg, f).unwrap();
+                                    l.pool.push(&mut l.arena, run).unwrap();
+                                }
+                                else
+                                {
+                                    l.unpin_chunk(rec, reg, va);
+                                }
+                                let room = l.normal_room(total);
+                                l.pool.begin_refill(&mut l.arena, cache, BOUND, room, split)
+                            };
+                            let Some(refill) = refill
+                            else
+                            {
+                                continue;
+                            };
+                            let mut runs = refill.split(split);
+                            let mut l = g.lock();
+                            audit(&l);
+                            let l = &mut *l;
+                            l.pool
+                                .end_refill(&mut l.arena, cache, BOUND, &mut runs, |_, _| true);
+                            assert_eq!(runs.pop(), None);
+                        }
+                    })
+                })
+                .collect();
+            s.spawn(|| {
+                let mut x = 0x2545_F491_4F6C_DD1D;
+                while !done.load(Ordering::Relaxed)
+                {
+                    let mut l = g.lock();
+                    audit(&l);
+                    let l = &mut *l;
+                    let pick = xorshift(&mut x);
+                    let &(rec, reg, base, _) = &setup[(pick % THREADS) as usize];
+                    let va = base + (pick >> 8) % FAULTS * CHUNK;
+                    let entry = l.chunk_at(reg, va);
+                    if l.begin_evict(rec, reg, va, 1).is_ok()
+                    {
+                        assert!(!entry.pinned(), "an eviction began on a pinned chunk");
+                        evicted.fetch_add(1, Ordering::Relaxed);
+                        l.cancel_evict(rec, reg, va).unwrap();
+                    }
+                    if pick % 16 == 0
+                    {
+                        l.pool.drain_caches(&mut l.arena);
+                    }
+                }
+            });
+            for t in faulting
+            {
+                t.join().unwrap();
+            }
+            done.store(true, Ordering::Relaxed);
+        });
+        let l = g.lock();
+        audit(&l);
+        let backed: u64 = setup
+            .iter()
+            .map(|&(_, reg, base, _)| {
+                (0..FAULTS)
+                    .filter(|i| l.chunk_at(reg, base + i * CHUNK).backed() == 0xFFFF)
+                    .count() as u64
+            })
+            .sum();
+        let charged: u64 = setup.iter().map(|s| l.budget(s.0).unwrap().own).sum();
+        assert_eq!(charged, backed * 16);
+        assert!(setup.iter().all(|&(_, reg, base, _)| {
+            (0..FAULTS).all(|i| !l.chunk_at(reg, base + i * CHUNK).pinned())
+        }));
+    }
+
     #[test]
     fn next_chunk_with_entry_skips_the_chunks_with_none()
     {
@@ -6511,6 +7020,7 @@ mod tests
                 | Node::Object(_)
                 | Node::ZeroFrame(_)
                 | Node::Reclaim(_)
+                | Node::Cache(_)
                 | Node::Holder(_)
                 | Node::ChunkDir(_)
                 | Node::Chunk(_) => (),

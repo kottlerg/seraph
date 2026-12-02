@@ -12,7 +12,8 @@
 //! test), and
 //! `system_powerdown` (the power-button test), `system_reset` (the persistent-store
 //! test); and waits for the
-//! `SHUTDOWN` event (the reboot and power-button tests) and the
+//! `SHUTDOWN` event (the reboot and power-button tests, and the classified
+//! run, `commands/run/classified.rs`) and the
 //! `DEVICE_DELETED` event (the hotplug test).
 //!
 //! Hand-rolled (no JSON dependency): the messages are fixed strings or
@@ -89,6 +90,15 @@ impl Client
     /// `reason`.
     fn wait_shutdown(&mut self, timeout: Duration) -> Result<String>
     {
+        self.watch_shutdown(timeout)?
+            .context("QMP connection closed before the SHUTDOWN event")
+    }
+
+    /// Wait up to `timeout` for QEMU's `SHUTDOWN` event and return its
+    /// `reason`; `None` when QEMU closes the connection first, as it does
+    /// when it is killed.
+    fn watch_shutdown(&mut self, timeout: Duration) -> Result<Option<String>>
+    {
         let start = Instant::now();
         loop
         {
@@ -100,10 +110,18 @@ impl Client
                 .get_ref()
                 .set_read_timeout(Some(left))
                 .context("setting QMP read timeout")?;
-            let line = read_line(&mut self.reader).context("waiting for the SHUTDOWN event")?;
+            let mut line = String::new();
+            let read = self
+                .reader
+                .read_line(&mut line)
+                .context("waiting for the SHUTDOWN event")?;
+            if read == 0
+            {
+                return Ok(None);
+            }
             if let Some(reason) = shutdown_reason(&line)
             {
-                return Ok(reason.to_owned());
+                return Ok(Some(reason.to_owned()));
             }
         }
     }
@@ -254,6 +272,15 @@ fn pmemsave_command(base: u64, size: u64, path: &Path) -> Result<String>
 pub fn wait_shutdown(socket: &Path, timeout: Duration) -> Result<String>
 {
     Client::connect(socket)?.wait_shutdown(timeout)
+}
+
+/// Connect, then wait up to `timeout` for QEMU's `SHUTDOWN` event, as
+/// [`wait_shutdown`] does: its `reason`, or `None` when QEMU closed the
+/// connection without one, as a QEMU that is killed does. Fails when the
+/// connection or the handshake fails, or no event comes within `timeout`.
+pub fn watch_shutdown(socket: &Path, timeout: Duration) -> Result<Option<String>>
+{
+    Client::connect(socket)?.watch_shutdown(timeout)
 }
 
 /// Press the guest's power button (`system_powerdown`, the ACPI fixed

@@ -149,6 +149,7 @@ fn launch(
         display: QemuDisplay::Headless,
         gdb: GdbMode::Off,
         qmp_socket: None,
+        qmp_wait: false,
         vmgenid_guid: Some("auto"),
         incoming: None,
         riscv_mmu: RiscvMmu::Sv48,

@@ -1004,6 +1004,11 @@ pub struct QemuLaunchSpec<'a>
     /// (`-qmp unix:<path>,server,nowait`) so a host harness can drive the
     /// guest — the interactive-input test injects keys this way.
     pub qmp_socket: Option<&'a Path>,
+    /// With [`Self::qmp_socket`], QEMU waits for a client to connect before
+    /// it runs the guest (`-qmp unix:<path>,server=on,wait=on`), so the
+    /// client sees every event QEMU emits: the classified run reads its
+    /// `SHUTDOWN` event this way. Ignored without a socket.
+    pub qmp_wait: bool,
     /// VMGENID device GUID (`-device vmgenid,guid=<value>`; `"auto"` =
     /// host-random). `x86_64` only — the `riscv64` `virt` machine has no
     /// VMGENID ACPI support in QEMU — and launch sites pass `Some("auto")` by
@@ -1121,6 +1126,27 @@ pub fn build_qemu_argv_with_tpm(spec: &QemuLaunchSpec, tpm: Option<Tpm<'_>>)
     build_argv(spec, tpm, Execution::Standard)
 }
 
+/// The `-qmp` arguments of `spec`'s QMP socket, none without one: a server
+/// QEMU waits on for its client before it runs the guest with
+/// [`QemuLaunchSpec::qmp_wait`], one it does not wait on otherwise.
+fn qmp_args(spec: &QemuLaunchSpec) -> Vec<String>
+{
+    let Some(sock) = spec.qmp_socket
+    else
+    {
+        return Vec::new();
+    };
+    let server = if spec.qmp_wait
+    {
+        "server=on,wait=on"
+    }
+    else
+    {
+        "server,nowait"
+    };
+    vec!["-qmp".into(), format!("unix:{},{server}", sock.display())]
+}
+
 /// The argv of a launch: `spec`'s machine, `tpm` attached when it is set, run
 /// as `execution` says.
 fn build_argv(
@@ -1233,13 +1259,7 @@ fn build_argv(
         args.extend(debug_port_args(port, spec.iommu));
     }
 
-    if let Some(sock) = spec.qmp_socket
-    {
-        args.extend([
-            "-qmp".into(),
-            format!("unix:{},server,nowait", sock.display()),
-        ]);
-    }
+    args.extend(qmp_args(spec));
 
     if let Some(uri) = spec.incoming
     {
@@ -2050,6 +2070,7 @@ mod tests
             display: QemuDisplay::Headless,
             gdb: GdbMode::Off,
             qmp_socket: None,
+            qmp_wait: false,
             vmgenid_guid: None,
             incoming: None,
             riscv_mmu: RiscvMmu::Sv48,
@@ -2300,6 +2321,7 @@ mod tests
             display: QemuDisplay::Headless,
             gdb: GdbMode::Off,
             qmp_socket: None,
+            qmp_wait: false,
             vmgenid_guid: Some("auto"),
             incoming: Some("exec:cat state.bin"),
             riscv_mmu: RiscvMmu::Sv48,
@@ -2342,6 +2364,7 @@ mod tests
             display: QemuDisplay::Headless,
             gdb: GdbMode::Off,
             qmp_socket: None,
+            qmp_wait: false,
             vmgenid_guid: None,
             incoming: None,
             riscv_mmu: RiscvMmu::Sv48,

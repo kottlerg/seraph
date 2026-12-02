@@ -194,10 +194,11 @@ pub struct InitReapState
 /// A holder can make two IPC calls, departures from holding no lock across
 /// a call: a growth of procmgr's heap calls memmgr, and the log line of a
 /// refused round calls logd, bounded at `LOG_CALL_TIMEOUT_MS`. Neither
-/// waits on the lock: memmgr does not call procmgr, and logd's receive
-/// workers, which answer a log call, call no other service, while
-/// procmgr's log lines never wait on logd's hold window (`set_no_wait`;
-/// `process::Tables`).
+/// waits on the lock: memmgr does not call procmgr, and logd's owner
+/// thread, which answers a log call, calls no thread of logd's and no
+/// service but memmgr (`services/logd/docs/ipc-interface.md` § Owner
+/// thread), while procmgr's log lines never wait on logd's hold window
+/// (`set_no_wait`; `process::Tables`).
 static STATE: Mutex<InitReap<InitReapState>> = Mutex::new(InitReap::Empty);
 
 /// Refuse a handoff request through the worker's slot `reply`, and dispose

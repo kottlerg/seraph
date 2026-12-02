@@ -331,7 +331,9 @@ pub fn reconcile_and_launch(
 /// Read and parse the recipe file of each of `entries`, `.svc` file names
 /// the index of `dir` (the services directory) names, each through procmgr's
 /// verified read ([`IndexedDir::read`]). A recipe that is missing, that
-/// procmgr refuses, or that does not parse is dropped with a log line.
+/// procmgr refuses, or that does not parse is dropped with a log line, at warn
+/// and naming its path, as every report of a configuration file svcmgr does
+/// not apply is ([`crate::config`]).
 /// `None` when the heap cannot hold the list of parsed recipes. The files are
 /// read through vfsd, whose liveness is read from its registration in
 /// `pending` after every read that fails ([`endowed_servers::death`]).

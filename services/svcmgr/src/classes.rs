@@ -27,7 +27,10 @@ use crate::endowed_servers;
 /// The class files are those the directory's signed index names, each read
 /// through procmgr's verified read ([`IndexedDir`]); an index that is missing
 /// or refused configures no class, logged. A file that is missing, refused or
-/// does not parse, or whose class devmgr refuses, is logged and skipped.
+/// does not parse, or whose class devmgr refuses, is logged and skipped. The
+/// reports of an index or a file not read, or a file that does not parse, are
+/// at warn and name its path, as every report of a configuration file svcmgr
+/// does not apply is ([`crate::config`]).
 ///
 /// The files are read through vfsd and each class is minted by devmgr, so the
 /// liveness of both is read from their registrations in `pending` before the

@@ -664,8 +664,11 @@ endowed badge-0 devmgr-registry source, and publishes the class SEND devmgr repl
 as `devmgr.class.<stem>`, `<stem>` being the file name without `.class`
 (`ipc::published_names::DEVMGR_CLASS_PREFIX`). A service reaches a class only when its `seed` line
 names that publication. A file that cannot be parsed, or whose class devmgr refuses, is logged and
-skipped. The files are read through vfsd and the classes minted by devmgr, and either found dead
-ends the pass ([restart-protocol.md § Death detection](restart-protocol.md#death-detection)).
+skipped. The reports of a file or an index svcmgr does not read, or a file it cannot parse, are
+lines at warn naming the install path, as the recipes' are (§ Reconciliation), and a boot that logs
+one fails `cargo xtask run --runs` the same way. The files are read through vfsd and the classes
+minted by devmgr, and either found dead ends the pass ([restart-protocol.md § Death
+detection](restart-protocol.md#death-detection)).
 
 The grammar is the `.svc` grammar: line-oriented `key = value`, `#` comments, an unknown or
 repeated key an error. The class name is the `class` key, or the file stem (the file name without
@@ -711,7 +714,12 @@ not the one its index line holds, and parses only the bodies it accepts. It repo
 a named file that is missing, refused, or whose body does not match its line, as it does a file
 that does not parse, and reports a file of the directory the index does not name without reading it.
 When the index is missing or refused it reads no file of the directory: no recipe is launched, and
-each service init registered is reported as registered without definition.
+each service init registered is reported as registered without definition. Each of these reports is
+a line at warn naming the install path of the file, or of the index or the directory, and svcmgr
+logs no line naming a path of the directory at warn or a more severe level for any other event:
+`cargo xtask run --runs` fails a boot that logs one, before or after its pass marker
+([xtask/README.md](../../../xtask/README.md#cargo-xtask-run) § `cargo xtask run`), so the level and
+the path are fixed parts of these lines.
 
 svcmgr launches the **launching** entries in launch order, which
 `svcmgr_defs::launch_order` computes over every parsed recipe: providers (a non-empty

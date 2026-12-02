@@ -177,11 +177,11 @@ pub fn teardown_driver(endpoint: u64)
 {
     if let Err(code) = syscall::cap_revoke_all(endpoint)
     {
-        std::os::seraph::log!(warn: "driver teardown: cap_revoke_all failed, code={code:#x}");
+        std::os::seraph::log!(warn: "driver teardown: cap_revoke_all failed, code={code}");
     }
     if let Err(code) = syscall::cap_delete(endpoint)
     {
-        std::os::seraph::log!(warn: "driver teardown: cap_delete failed, code={code:#x}");
+        std::os::seraph::log!(warn: "driver teardown: cap_delete failed, code={code}");
     }
 }
 
@@ -281,7 +281,7 @@ fn probe_driver(endpoint: u64, ipc_buf: *mut u64) -> Option<u64>
             {
                 std::os::seraph::log!(
                     warn: "fatfs FS_MOUNT probe not answered within {PROBE_TIMEOUT_MS} ms, \
-                     code={code:#x}"
+                     code={code}"
                 );
                 return None;
             }

@@ -99,7 +99,7 @@ impl WatchSet
         };
         if let Err(code) = syscall::wait_set_add(set, note, CLASS_WATCH_BADGE)
         {
-            std::os::seraph::log!(error: "class watch not added to the watch set, code={code:#x}");
+            std::os::seraph::log!(error: "class watch not added to the watch set, code={code}");
             let _ = syscall::cap_delete(set);
             let _ = syscall::cap_delete(note);
             return None;
@@ -118,7 +118,7 @@ impl WatchSet
             Err(code) =>
             {
                 std::os::seraph::log!(
-                    warn: "death queue not added to the watch set, code={code:#x}"
+                    warn: "death queue not added to the watch set, code={code}"
                 );
                 false
             }
@@ -131,7 +131,7 @@ impl WatchSet
     {
         if let Err(code) = syscall::wait_set_remove(self.set, death_queue)
         {
-            std::os::seraph::log!(warn: "death queue not in the watch set, code={code:#x}");
+            std::os::seraph::log!(warn: "death queue not in the watch set, code={code}");
         }
     }
 }

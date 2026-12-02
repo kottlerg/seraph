@@ -23,6 +23,9 @@ longer holds, and writes the count as one drop line, `disk: <n> lines dropped`, 
 line it writes ([sinks.md](../logd/docs/sinks.md) § Drops). An entry below its level, or a
 `relayed` one its settings do not show, is skipped, uncounted.
 
+A subscription refused `QUERY_STALE` or interrupted is made again after a 10 ms pause: before
+logd's handover, init-logd refuses it so ([handover-protocol.md](../logd/docs/handover-protocol.md)
+§ Answers before the release), and logdisk follows logd from its oldest entry once logd serves.
 When the logd instance it follows ends (its subscription's token falls, or a read is refused
 `QUERY_STALE` or interrupted), logdisk subscribes to the next one, writes
 `disk: logd restarted; the lines it held unread are lost, uncounted`, and reads the new instance

@@ -214,7 +214,12 @@ configuration directory (`CONFIG_TREES` in `src/signing/mod.rs`: `config/svcmgr/
 files are `.svc` recipes, and `config/devmgr/classes/`, whose files are `.class` files) under its
 install path in the configuration role, the directory's `index`, which the pack writes from the
 files the directory holds and signs in the configuration role under `<dir>/index` (a subdirectory or
-a file of another suffix in those directories fails the pack), and every other file a bundle list
+a file of another suffix in those directories fails the pack), the drivers directories' index
+(`DRIVER_TREES` in `src/signing/mod.rs`: `services/drivers/` and `tests/drivers/`), which the pack
+writes from the driver images the directory holds that the image it composes holds (`test-dma` and
+`tests/drivers/` only in a test image), naming each with the SHA-512 of its signed body, and signs
+in the configuration role under `<dir>/index` (a subdirectory or a file that is not an ELF image
+fails the pack), and every other file a bundle list
 names, the configuration files installed under `/config/` (the configuration role, in which the
 bootloader verifies a bundle entry under `/config/`, a platform table excepted). A pack refuses a
 bundle whose list does not name the boot-time policy `/config/boot/policy.conf`, or whose policy
@@ -485,7 +490,7 @@ boots ktest, which runs no svcmgr to launch the stub.
 | `--fail-grace-secs` | `10` | After the first `--fail` match, or the first death line of rule 2 below, wait this many seconds (bounded by `--timeout`) before SIGKILL, so the trailing fault dump still lands in the log. A crashed run thus aborts ~grace seconds after the first match instead of idling to `--timeout` |
 | `--hold-on-hang` | off | On a hard-timeout `HANG` (no `--fail` match), do not kill QEMU: print the attach instructions and block until the instance is terminated externally, preserving the wedged guest for a debugger. Pair with `--debug-listen`. Requires `--parallel 1` |
 | `--ktest-only-ok` | off | Accept an image whose ktest a focused build made (`build --ktest-only`), as the image's pack recorded it in `sysroot/.image-harness`, whatever ktest a later build installed: without it `--runs` refuses such an image, since a focused boot validates nothing, and with it the default `--pass` is the focused run's marker. Refused for an image that boots no focused ktest |
-| `--save-logs` | off | Also copy every run's log, whatever its outcome, to `DIR/<arch>-<cpus>cpu-<run>.log`, with a trailer line `[run] arch=<a> cpus=<n> accel=<kvm\|tcg\|...> icount=<on\|off> run=<r> outcome=<STATUS> wall_s=<secs>` appended. DIR is created if absent and never purged, and a file of the same name is overwritten. The copies are what `ktest-timing`, `bench-check` and `bench-baseline` read |
+| `--save-logs` | off | Also copy every run's log, whatever its outcome, to `DIR/<arch>-<cpus>cpu-<run>.log`, with a trailer line `[run] arch=<a> cpus=<n> accel=<kvm\|tcg\|...> icount=<on\|off> run=<r> outcome=<STATUS> wall_s=<secs> clocksource=<name>` appended, `clocksource` being the host kernel's clocksource as the run ended (`/sys/devices/system/clocksource/clocksource0/current_clocksource`, `unknown` on a host that reports none). DIR is created if absent and never purged, and a file of the same name is overwritten. The copies are what `ktest-timing`, `bench-check` and `bench-baseline` read |
 
 The default `--fail` regex matches the cross-harness terminal marker
 `[<harness>] SOME TESTS FAILED` ([docs/testing.md](../docs/testing.md)) plus the
@@ -1283,10 +1288,10 @@ ESP's or the sysroot's files (`disk::create_disk_image_substituting`):
 | `bundle` | the bundle with a body byte of its `/services/drivers/virtio-blk` entry flipped | `SERAPH BOOT FATAL: signature verification refused: /services/drivers/virtio-blk: Failed(BodyHash)` |
 | `policy-missing` | the bundle without its `/config/boot/policy.conf` entry | `` SERAPH BOOT FATAL: bootstrap.bundle is malformed or missing: bundle missing `/config/boot/policy.conf` entry `` |
 | `revoked` | both ESP copies of the bootloader, built under the build's trust store with the signing key's id revoked | `SERAPH BOOT FATAL: signature verification refused: kernel: Failed(Revoked)` |
-| `rootfs` | `/services/timed` with a body byte flipped, `/services/pwrmgr` signed with the data role alone, `/services/crashd` signed by a key no anchor holds; the kernel and `/programs/terminal` each with a record of that key before their own; `/services/drivers/virtio-console` with a byte of its declaration note flipped and the drivers directory's `/services/drivers/virtio-blk` unsigned; on riscv64 also `/config/devmgr/platform/qemu-virt.platform` with a body byte flipped | procmgr's `signature verification refused: <path>: <refusal>` (`Failed(BodyHash)`, `Failed(Role)`, `Untrusted`) and svcmgr's `create: "<path>" refused: its signature did not verify` for each of the three, and `terminal: READY for injection`, and procmgr's `signature verification refused: /services/drivers/virtio-console: Failed(BodyHash)` and `signature verification refused: /services/drivers/virtio-blk: Parse(Magic)`; on riscv64 also procmgr's `signature verification refused: /config/devmgr/platform/qemu-virt.platform: Failed(BodyHash)` and devmgr's `platform table /config/devmgr/platform/qemu-virt.platform: procmgr's verified read refused it (InvalidData); passed over` and `no platform description table for this machine; no platform-table records` |
+| `rootfs` | `/services/timed` with a body byte flipped, `/services/pwrmgr` signed with the data role alone, `/services/crashd` signed by a key no anchor holds; the kernel and `/programs/terminal` each with a record of that key before their own; `/services/drivers/virtio-console` with a byte of its declaration note flipped and the drivers directory's `/services/drivers/virtio-blk` unsigned; `/services/drivers/index`, validly signed, not naming one driver whose device the launch does not attach (`tpm` on x86_64, `framebuffer` on riscv64) and naming a `removed` driver the directory lacks; the directory's copy of the IOMMU driver (`iommu-vtd` on x86_64, `iommu-riscv` on riscv64; bound from its boot module) validly signed over another body; on riscv64 also `/config/devmgr/platform/qemu-virt.platform` with a body byte flipped | procmgr's `signature verification refused: <path>: <refusal>` (`Failed(BodyHash)`, `Failed(Role)`, `Untrusted`) and svcmgr's `create: "<path>" refused: its signature did not verify` for each of the three, and `terminal: READY for injection`, and procmgr's `signature verification refused: /services/drivers/virtio-console: Failed(BodyHash)` and `signature verification refused: /services/drivers/virtio-blk: Parse(Magic)`, and devmgr's `/services/drivers/<tpm|framebuffer>: not named by the directory's index; not read`, `/services/drivers/removed: named by the index, not read (NotFound); not bound` and `/services/drivers/<iommu>: its body is not the one the directory's index was signed with; refused`; on riscv64 also procmgr's `signature verification refused: /config/devmgr/platform/qemu-virt.platform: Failed(BodyHash)` and devmgr's `platform table /config/devmgr/platform/qemu-virt.platform: procmgr's verified read refused it (InvalidData); passed over` and `no platform description table for this machine; no platform-table records` |
 | `configuration` | a bootloader built under the build's trust store with two more anchors, one trusted for every role but configuration and one for configuration alone; in `/config/svcmgr/services/`, `timed.svc` with a body byte flipped, `pwrmgr.svc` unsigned, `crashd.svc` signed by the first anchor's key, `oomd.svc` signed by the second's, which signs `/services/oomd` as a service too, `entropyd.svc` validly signed over a body other than the one the index holds, and an index, validly signed, that names a `removed.svc` the directory lacks and omits the `swapd.svc` it holds; `/config/devmgr/classes/rtc.class` with a body byte flipped | procmgr's `signature verification refused: <path>: <refusal>` for `timed.svc` (`Failed(BodyHash)`), `pwrmgr.svc` (`Parse(Magic)`), `crashd.svc` (`Failed(KeyUsage)`) and `rtc.class` (`Failed(BodyHash)`), each followed by svcmgr's `<path>: named by the index, not read (InvalidData); dropped` (for `rtc.class`, `...; class not configured`); procmgr's refusal of `/services/oomd` (`Failed(KeyUsage)`) and svcmgr's `create: "/services/oomd" refused: its signature did not verify`; svcmgr's `/config/svcmgr/services/entropyd.svc: its body is not the one the directory's index was signed with; refused`, followed by its `named by the index, not read (InvalidData); dropped`; `/config/svcmgr/services/removed.svc: named by the index, not read (NotFound); dropped`; `/config/svcmgr/services/swapd.svc: not named by the directory's index; not read`; and `terminal: READY for injection` |
 | `policy-key` | the `configuration` boot's bootloader; the bundle with its `/config/boot/policy.conf` entry signed in the configuration role by the key that bootloader's store trusts for every role but configuration | `SERAPH BOOT FATAL: signature verification refused: /config/boot/policy.conf: Failed(KeyUsage)` |
-| `index` | the indexes of `/config/svcmgr/services/` and `/config/devmgr/classes/` each with a body byte flipped | procmgr's `signature verification refused: <index path>: Failed(BodyHash)` for each, svcmgr's `<index path> not read (InvalidData); no recipe is read` and `<index path> not read (InvalidData); no device class configured`, and `svcmgr: registered without definition: ` |
+| `index` | the indexes of `/config/svcmgr/services/`, `/config/devmgr/classes/` and `/services/drivers/` each with a body byte flipped | procmgr's `signature verification refused: <index path>: Failed(BodyHash)` for each, svcmgr's `<index path> not read (InvalidData); no recipe is read` and `<index path> not read (InvalidData); no device class configured`, devmgr's `/services/drivers/index not read (InvalidData); no driver of the directory is read`, and `svcmgr: registered without definition: ` |
 
 The untrusted key is a local identity generated for the run in a directory under the host's
 temporary directory, outside the work tree, and removed again. A boot passes once every owed line
@@ -2059,7 +2064,7 @@ cargo xtask bench-check --mode icount|host [--baselines DIR] [--write-env FILE]
 | `--baselines` | `xtask/baselines/bench` | The baselines root, which holds `<mode>/<arch>/` |
 | `--write-env` | | Write this host's environment to `FILE`, in the `ENV` file's format below |
 | `--skip-suite` | none | Leave out the baselines of this suite, whose boot did not run (`ktest` when the `bench` cell skips its ktest boots); repeatable; a log that measures the suite fails the command |
-| `LOG...` | | The saved logs, one per run, all of one architecture, of any boot that logs result lines (ktest's bench-only image, the ubench suite's); each must carry the trailer of a passing run of the mode (`icount=on` for `icount`; `icount=off` and an accelerator other than `tcg` for `host`) |
+| `LOG...` | | The saved logs, one per run, all of one architecture, of any boot that logs result lines (ktest's bench-only image, the ubench suite's); each must carry the trailer of a passing run of the mode (`icount=on` for `icount`; `icount=off`, an accelerator other than `tcg` and `clocksource=tsc` for `host`) |
 
 A measurement is a result line's `<suite>.<name>` and variant parameters
 ([shared/bench/README.md § Result line](../shared/bench/README.md#result-line)) at one CPU count.
@@ -2100,7 +2105,10 @@ whose lines lack the count, then a
   only.
 - **host.** Each measurement's band is its line in `BANDS`, a percentage of its baseline,
   calibrated on the reference host (`<suite>.<name> [<variant> ...] cpus=<k> band=<percent>`).
-  Nothing gates: the command reports and succeeds.
+  Nothing gates: the command reports and succeeds. A log whose trailer records another
+  clocksource than `tsc` (`REFERENCE_CLOCKSOURCE`, `src/host_lock.rs`), or none, fails the
+  command, naming the run: its times read a host whose kernel had marked its TSC unstable
+  ([docs/testing.md](../docs/testing.md#benchmarks-bench-cell) § Benchmarks).
 
 **Baseline format.** `xtask/baselines/bench/<mode>/<arch>/<suite>.<name>`, one file per
 benchmark: `#` comment lines, then one line per measurement,
@@ -2108,8 +2116,8 @@ benchmark: `#` comment lines, then one line per measurement,
 line's order. Beside them, `ENV` records the environment the counts were measured in as
 `key<TAB>value` lines: `rustc` (`rustc -V`) and `qemu` (the first line of
 `qemu-system-<arch> --version`), and in host mode `host-cpu`, `host-kernel` and `accel` as
-`ktest-timing`'s baseline records them. A baseline is never edited by hand:
-`cargo xtask bench-baseline` writes it.
+`ktest-timing`'s baseline records them, and `clocksource`, the one the logs' trailers record. A
+baseline is never edited by hand: `cargo xtask bench-baseline` writes it.
 
 ---
 
@@ -2960,13 +2968,19 @@ to itself, and so does a boot started with `--alone` or `--timing`.
 | Build | No `--timing` boot runs, and no timing grant is outstanding that it is not under (below) | 32 (`BUILD_LOAD_MAX`) |
 | Small boot | No boot that needs the host to itself runs, no QEMU of more than 4 vCPUs runs, and the QEMUs running plus its own are at most 3 (`SMALL_BOOTS_MAX`) | 16 (`SMALL_BOOT_LOAD_MAX`) |
 | Small boot, `--alone` | No QEMU runs | 16 (`SMALL_BOOT_LOAD_MAX`) |
-| More than 4 vCPUs (`SMALL_BOOT_VCPUS_MAX`), more than 3 QEMUs, or `--timing` | No QEMU runs | 10 (`LARGE_BOOT_LOAD_MAX`) |
+| More than 4 vCPUs (`SMALL_BOOT_VCPUS_MAX`), more than 3 QEMUs, or `--timing` | No QEMU runs; for `--timing`, the host keeps time on `tsc` (below) | 10 (`LARGE_BOOT_LOAD_MAX`) |
 
 While a boot that needs the host to itself runs, every other boot is refused, and while a
 `--timing` boot runs, every build is too. The QEMUs running are counted two ways, and the
 larger count holds: from the holder records below, and on Linux from `/proc`, by the whole
 program name `qemu-system-*` and its `-smp` value, so a QEMU no `xtask` command started counts
-too. A refusal names what is in the way: the holder, the count, or the load read and its limit.
+too. A `--timing` boot is refused, too, when the host kernel keeps time on another clocksource than
+`tsc` (`REFERENCE_CLOCKSOURCE`), as
+`/sys/devices/system/clocksource/clocksource0/current_clocksource` reports it: its clocksource
+watchdog has marked the TSC unstable, KVM then keeps no stable guest TSC, and the state lasts until
+the host reboots (`tsc=reliable` on the host kernel's command line would exempt the TSC from the
+watchdog); a host that reports none is not refused on it. A refusal names
+what is in the way: the holder, the count, the load read and its limit, or the clocksource read.
 
 The lock lives in `seraph-host/` in the checkout's git common directory, which every worktree
 shares (in `target/xtask/host/` outside a git checkout):

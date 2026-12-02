@@ -53,6 +53,17 @@ pub const SMALL_BOOT_LOAD_MAX: f64 = 16.0;
 /// measurement, starts under.
 pub const LARGE_BOOT_LOAD_MAX: f64 = 10.0;
 
+/// The host clocksource a timing-sensitive measurement starts on. While the
+/// host kernel keeps time on the TSC, KVM keeps every guest's TSC stable;
+/// once its clocksource watchdog marks the TSC unstable and moves to another
+/// clocksource, KVM warns that a guest's TSC is no longer reliable, and the
+/// reference host's cross-CPU wake and demand-fault times moved by 25% to 25
+/// times (#1822, #1860) until it rebooted.
+pub const REFERENCE_CLOCKSOURCE: &str = "tsc";
+
+/// Where the host kernel reports the clocksource it keeps time on.
+const CLOCKSOURCE_FILE: &str = "/sys/devices/system/clocksource/clocksource0/current_clocksource";
+
 /// The most vCPUs a QEMU of a small boot has.
 pub const SMALL_BOOT_VCPUS_MAX: u32 = 4;
 
@@ -168,6 +179,8 @@ pub struct Probe
     pub load: Option<f64>,
     /// The vCPU count of each `qemu-system-*` process running.
     pub qemus: Vec<u32>,
+    /// The host kernel's clocksource ([`clocksource`]), when it reports one.
+    pub clocksource: Option<String>,
 }
 
 /// Whether one boot of `vcpus` vCPUs and `qemus` QEMUs in `mode` needs the
@@ -208,6 +221,23 @@ fn check_load(load: Option<f64>, max: f64, name: &str, what: &str) -> Result<(),
     {
         Some(load) if load >= max => Err(format!(
             "the 1-minute load average is {load:.2}, not under {max} ({name}), the limit for {what}"
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Refuse a timing-sensitive measurement on a host whose clocksource is not
+/// [`REFERENCE_CLOCKSOURCE`]; a host that reports none is not refused.
+fn check_clocksource(clocksource: Option<&str>) -> Result<(), String>
+{
+    match clocksource
+    {
+        Some(source) if source != REFERENCE_CLOCKSOURCE => Err(format!(
+            "the host's clocksource is {source}, not {REFERENCE_CLOCKSOURCE} \
+             (REFERENCE_CLOCKSOURCE): the host kernel marked its TSC unstable, so KVM keeps no \
+             stable guest TSC and a timing measurement would read that state; it lasts until the \
+             host reboots, and tsc=reliable on the host kernel's command line keeps the \
+             clocksource watchdog from marking the TSC again"
         )),
         _ => Ok(()),
     }
@@ -345,6 +375,10 @@ fn decide_boot(
              boots (SMALL_BOOTS_MAX) that run side by side"
         ));
     }
+    if mode == BootMode::Timing
+    {
+        check_clocksource(probe.clocksource.as_deref())?;
+    }
     let (max, name, what) = boot_load_max(vcpus, qemus, mode);
     check_load(probe.load, max, name, what)
 }
@@ -468,7 +502,18 @@ pub fn probe_host() -> Probe
     Probe {
         load: load_average(),
         qemus: running_qemus(),
+        clocksource: clocksource(),
     }
+}
+
+/// The clocksource the host kernel keeps time on, or `None` on a host that
+/// reports none.
+pub fn clocksource() -> Option<String>
+{
+    fs::read_to_string(CLOCKSOURCE_FILE)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 // ── The lock directory ────────────────────────────────────────────────────────
@@ -1218,6 +1263,7 @@ mod tests
         Probe {
             load: Some(1.0),
             qemus: Vec::new(),
+            clocksource: None,
         }
     }
 
@@ -1226,6 +1272,7 @@ mod tests
         Probe {
             load: Some(load),
             qemus: Vec::new(),
+            clocksource: None,
         }
     }
 
@@ -1285,6 +1332,7 @@ mod tests
         let observed = Probe {
             load: Some(1.0),
             qemus: vec![4, 2, 1],
+            clocksource: None,
         };
         assert!(decide(&small, &[], &observed, None).is_err());
         // A `run --runs` wave takes as many places as it starts QEMUs.
@@ -1308,6 +1356,7 @@ mod tests
         let unregistered = Probe {
             load: Some(1.0),
             qemus: vec![2],
+            clocksource: None,
         };
         assert!(decide(&large, &[], &unregistered, None).is_err());
 
@@ -1319,6 +1368,7 @@ mod tests
         let observed_large = Probe {
             load: Some(1.0),
             qemus: vec![16],
+            clocksource: None,
         };
         assert!(decide(&boot(1, 1, BootMode::Shared), &[], &observed_large, None).is_err());
     }
@@ -1866,6 +1916,7 @@ mod tests
         let unregistered = Probe {
             load: Some(1.0),
             qemus: vec![4, 2],
+            clocksource: None,
         };
         let err = wait_quiet(
             &dir,
@@ -1954,5 +2005,32 @@ mod tests
         assert_eq!(lineage.first(), Some(&std::process::id()));
         #[cfg(target_os = "linux")]
         assert_eq!(lineage.get(1), Some(&std::os::unix::process::parent_id()));
+    }
+
+    // Defect caught: a timing measurement admitted on a host whose kernel had
+    // moved off the TSC, whose times then read that state rather than the
+    // change measured.
+    #[test]
+    fn a_timing_boot_is_refused_off_the_reference_clocksource_and_other_boots_are_not()
+    {
+        let off = Probe {
+            clocksource: Some("acpi_pm".to_string()),
+            ..quiet()
+        };
+        let refusal = decide(&boot(4, 1, BootMode::Timing), &[], &off, None).unwrap_err();
+        assert!(
+            refusal.contains("acpi_pm") && refusal.contains("REFERENCE_CLOCKSOURCE"),
+            "{refusal}"
+        );
+        for mode in [BootMode::Shared, BootMode::Alone]
+        {
+            decide(&boot(4, 1, mode), &[], &off, None).unwrap();
+        }
+        let on = Probe {
+            clocksource: Some(REFERENCE_CLOCKSOURCE.to_string()),
+            ..quiet()
+        };
+        decide(&boot(4, 1, BootMode::Timing), &[], &on, None).unwrap();
+        decide(&boot(4, 1, BootMode::Timing), &[], &quiet(), None).unwrap();
     }
 }

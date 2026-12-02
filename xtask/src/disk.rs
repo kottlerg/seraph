@@ -429,7 +429,7 @@ const STAGED_RECIPES: &str = "config/svcmgr/services";
 /// # Errors
 /// When the staged recipes are two harnesses' (`services_layer`), or a staged
 /// recipe cannot be read, or its name or text is not UTF-8.
-fn image_of(sysroot: &Path, harness: Harness) -> Result<Image>
+pub fn image_of(sysroot: &Path, harness: Harness) -> Result<Image>
 {
     if matches!(harness, Harness::Ktest)
     {

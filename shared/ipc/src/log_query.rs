@@ -42,7 +42,9 @@ pub const QUERY_VERSION_MISMATCH: u64 = 2;
 pub const QUERY_INVALID: u64 = 3;
 /// Reply status: an ascending [`QUERY_HISTORY`] walk names an instance epoch
 /// that is not the answering logd's: the logd instance the caller followed is
-/// gone, and with it the `seq` numbering of its cursor.
+/// gone, and with it the `seq` numbering of its cursor. init-logd, which
+/// serves no query, refuses every authorised one so before the handover
+/// (`services/logd/docs/handover-protocol.md` § Answers before the release).
 pub const QUERY_STALE: u64 = 4;
 /// Reply status: the [`LOG_SUBSCRIBE`] pool the request's badge draws from is
 /// full.

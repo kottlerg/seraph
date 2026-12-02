@@ -197,7 +197,7 @@ impl Device
                 {}
                 Err(e) =>
                 {
-                    std::os::seraph::log!(warn: "{what} class watch wait failed, err={e:#x}");
+                    std::os::seraph::log!(warn: "{what} class watch wait failed, err={e}");
                     self.stop(note, Tracker::Stopped);
                     return;
                 }

@@ -245,7 +245,7 @@ fn main() -> !
 
     if let Err(e) = syscall::ioport_bind(info.self_thread, ioport_cap)
     {
-        std::os::seraph::log!(error: "ioport_bind failed, err={e:#x}");
+        std::os::seraph::log!(error: "ioport_bind failed, err={e}");
         syscall::thread_exit();
     }
 

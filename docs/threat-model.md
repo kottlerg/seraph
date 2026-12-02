@@ -351,12 +351,13 @@ loader reached only through such an image is a defect, not an attack.
   in `core/boot/src/main.rs`), procmgr every image it creates (`services/procmgr/src/image.rs`);
   init loads memmgr and procmgr only from boot modules the bootloader verified
   ([signing.md](signing.md) § Verifier Discipline).
-- devmgr parses no byte of a drivers-directory file before procmgr has verified it: procmgr reads
-  each entry once into a run only memmgr can write and verifies it in the driver role under its
-  install path (`procmgr_labels::READ_VERIFIED`, refused to a reader whose policy loads no driver);
-  devmgr runs `elf::validate_executable`, `elf::find_note_streaming` and the declaration decoder
-  over the verified body alone, and creates the driver from the same run, which procmgr verifies
-  again (`verified_decl` in `services/devmgr/src/decls.rs`;
+- devmgr parses no byte of a drivers-directory file before procmgr has verified it: it reads only
+  the entries the directory's signed index names, and procmgr reads each entry once into a run only
+  memmgr can write and verifies it in the driver role under its install path
+  (`procmgr_labels::READ_VERIFIED`, refused to a reader whose policy loads no driver); devmgr runs
+  `elf::validate_executable`, `elf::find_note_streaming` and the declaration decoder over the
+  verified body alone, once its SHA-512 is the index line's, and creates the driver from the same
+  run, which procmgr verifies again (`verified_decl` in `services/devmgr/src/decls.rs`;
   [driver-binding.md](driver-binding.md) § Declaration Bounds).
 - The ELF parser, `shared/elf`, reads only inside the slice it is given: `validate_executable`
   checks the identification, the type, the machine and the program-header table's bounds;
@@ -402,11 +403,10 @@ loader reached only through such an image is a defect, not an attack.
 
 **Gaps.**
 
-- The set of images in `/services/drivers/` is not signed: the storage writer can remove a driver,
-  add one signed for its install path that the deployer did not install, or put back an older
-  signed copy whose security version the floor admits, and so change or block which driver a
-  device binds, though every driver devmgr binds is signed
-  ([#1665](https://github.com/kottlerg/seraph/issues/1665)).
+- A whole older `/services/drivers/` directory with its older signed index, at a security version
+  the floor admits, verifies, so the storage writer can put back the drivers the deployer once
+  installed, as for a configuration directory
+  ([#1416](https://github.com/kottlerg/seraph/issues/1416)).
 
 ---
 
@@ -654,9 +654,6 @@ and the verifier), `shared/crypto` (the primitives), `core/boot/src/main.rs`,
   floor included ([signing.md](signing.md) § Rollback Floor); and an older signed configuration
   directory at an admitted security version verifies
   ([#1416](https://github.com/kottlerg/seraph/issues/1416)).
-- The set of drivers in `/services/drivers/` is not signed, so an attacker adds, removes or rolls
-  back signed drivers there (§ ELF Loading,
-  [#1665](https://github.com/kottlerg/seraph/issues/1665)).
 - Secure Boot and a TPM are not required by the platform floor
   ([#1420](https://github.com/kottlerg/seraph/issues/1420)), and no project root key signs releases
   yet ([#1073](https://github.com/kottlerg/seraph/issues/1073)).

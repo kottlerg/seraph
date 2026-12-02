@@ -185,7 +185,7 @@ fn main() -> !
         unsafe { std::os::seraph::mmio_map_funded(info.self_aspace, mmio_cap, base_va, 1) };
     if let Err(e) = mapped
     {
-        std::os::seraph::log!(error: "register page mmio_map failed, err={e:#x}");
+        std::os::seraph::log!(error: "register page mmio_map failed, err={e}");
         syscall::thread_exit();
     }
 

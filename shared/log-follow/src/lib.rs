@@ -48,7 +48,8 @@ pub enum Error
 impl Error
 {
     /// Whether the error says the logd instance a call reached has ended: a
-    /// read refused as another instance's (`QUERY_STALE`), or a call its
+    /// read refused as another instance's (`QUERY_STALE`), as init-logd
+    /// refuses every one before logd's handover, or a call its
     /// server's death woke (`Interrupted`, core/kernel/docs/ipc-internals.md).
     /// A stop of the calling process wakes a call the same way, which
     /// subscribing again also handles.

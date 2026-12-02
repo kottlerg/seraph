@@ -244,7 +244,8 @@ anything under `/tests/` ([Harnesses](#harnesses)), and the install rows of
 Under `/services/drivers/` is [`test-dma`](../services/drivers/test-dma/README.md), the test-only
 driver of the `edu` DMA test device. Under `/tests/drivers/` is
 [`test-fault`](../services/drivers/test-fault/README.md), a test-only fault-injection driver that
-no drivers-directory pass at boot reads: devmgr binds it only through `BIND_DRIVERS`. Under
+no drivers-directory pass at boot reads: devmgr binds it only through `BIND_DRIVERS`, from the
+signed index a test image's pack writes in that directory. Under
 `/tests/fixtures/` are the test fixtures the harnesses spawn, sourced from
 [`services/fixtures/`](../services/fixtures/README.md): under `/tests/fixtures/programs/` the ones
 spawned as programs, `crashme`, `debugger`, `fsbench`, `leader`, `program-modes`, `spawn-target`,
@@ -743,9 +744,17 @@ CPUs with `--timing` under the exclusive grant (`cargo xtask run --arch x86_64 -
 <dir>/ubench`, since both name their logs by architecture, CPU count and run), and `cargo xtask
 bench-check --mode host <dir>/ktest/*.log <dir>/ubench/*.log`, which reports each measurement's
 lowest p50 against its baseline under `xtask/baselines/bench/host/x86_64/` and its band in `BANDS`
-there. Host mode gates nothing: no CI runner is the reference host, and the time one session reads
-bounds no other host's, so its report is evidence that a PR's body accounts for, not a check its CI
-run makes. riscv64 has no host mode: the reference host has no riscv64 KVM and no riscv64 hardware.
+there. A host-mode time is taken only while the reference host's kernel keeps time on the TSC
+(`REFERENCE_CLOCKSOURCE`, `xtask/src/host_lock.rs`): once its clocksource watchdog marks the TSC
+unstable and moves to another clocksource, KVM keeps no stable guest TSC, and until the host
+reboots the cross-CPU wake and demand-fault times read that state, by 25% to 25 times. So a
+`--timing` boot is refused on another clocksource, each saved log's trailer records the host's
+clocksource, and `bench-check --mode host` and `bench-baseline --host` refuse a log that records
+another or none. The watchdog can mark the TSC again in any boot of the host, since its kernel
+command line does not exempt the TSC from it. Host mode gates nothing: no CI runner is the
+reference host, and the time one session reads bounds no other host's, so its report is evidence
+that a PR's body accounts for, not a check its CI run makes. riscv64 has no host mode: the
+reference host has no riscv64 KVM and no riscv64 hardware.
 
 A PR states a performance purpose when its body states that its purpose is to make a benchmarked
 path faster, or rests a claim on the time a benchmark measures. Such a PR, unless its changes
@@ -1101,7 +1110,12 @@ sysroot itself is never changed:
    `virtio-console`, whose device the launch does not attach, with a byte of its declaration note
    flipped, and the directory's copy of `virtio-blk`, whose one device, the boot disk, the boot
    pass binds from its boot module, unsigned. procmgr refuses each at devmgr's verified read
-   (`Failed(BodyHash)`, `Parse(Magic)`). On riscv64 the platform description table
+   (`Failed(BodyHash)`, `Parse(Magic)`). The directory's index, validly signed, does not name one
+   driver whose device the launch does not attach (`tpm` on x86-64, `framebuffer` on riscv64) and
+   names a `removed` driver the directory lacks, and the directory's copy of the IOMMU driver
+   (`iommu-vtd`, `iommu-riscv`), which the boot pass binds from its boot module, is validly signed
+   over another body than the index's: devmgr reports the driver it does not read, the one the
+   directory lacks, and the body it refuses. On riscv64 the platform description table
    `/config/devmgr/platform/qemu-virt.platform` also has a body byte flipped: procmgr refuses
    devmgr's verified read of it, `Failed(BodyHash)`, and devmgr passes it over and adds no
    platform-table record.
@@ -1121,10 +1135,10 @@ sysroot itself is never changed:
 7. `policy-key`: the `configuration` boot's bootloader, and the bundle's policy entry signed in
    the configuration role by the key its store trusts for every role but configuration. The
    bootloader refuses the entry, `Failed(KeyUsage)`.
-8. `index`: the indexes of `/config/svcmgr/services/` and `/config/devmgr/classes/` each with a
-   body byte flipped. procmgr refuses both (`Failed(BodyHash)`), svcmgr reports that it read no
-   recipe and configured no class, and reports every service init registered as one without a
-   definition.
+8. `index`: the indexes of `/config/svcmgr/services/`, `/config/devmgr/classes/` and
+   `/services/drivers/` each with a body byte flipped. procmgr refuses each (`Failed(BodyHash)`),
+   svcmgr reports that it read no recipe and configured no class, devmgr that it read no driver of
+   the directory, and svcmgr reports every service init registered as one without a definition.
 
 A boot passes when every line it owes appears, and fails on any other refusal or fatal line, or at
 its deadline. The images are packed again from the sysroot afterwards, whatever the outcome. See

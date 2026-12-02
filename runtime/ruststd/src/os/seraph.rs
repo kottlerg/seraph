@@ -1103,6 +1103,8 @@ pub struct VerifiedData {
     len: usize,
     cap: u64,
     region: u64,
+    /// The SHA-512 of the body, which procmgr's verification checked.
+    digest: [u8; 64],
     /// The run's cap, which a quiesce point refuses.
     _held: checkpoint::Held<{ checkpoint::CAP }>,
 }
@@ -1134,6 +1136,17 @@ impl VerifiedData {
     #[must_use]
     pub fn cap(&self) -> u64 {
         self.cap
+    }
+
+    /// The SHA-512 of the body: the signed attribute procmgr's verification
+    /// compared with the hash of the bytes it read
+    /// (`procmgr_labels::READ_VERIFIED_DIGEST_WORD`). A directory index's
+    /// line is compared with it (docs/signing.md § Configuration, Directory
+    /// index), with no second hash of the body.
+    #[stable(feature = "seraph_ext", since = "1.0.0")]
+    #[must_use]
+    pub fn body_digest(&self) -> &[u8; 64] {
+        &self.digest
     }
 }
 
@@ -1277,7 +1290,8 @@ pub fn read_verified(
         return Err(Error::new(kind, "seraph: verified read refused"));
     }
     let (body_len, region, pages) = (reply.word(0), reply.word(1), reply.word(2));
-    let [cap] = *caps else {
+    let digest = ipc::procmgr_labels::reply_digest(reply.words());
+    let (Some(digest), [cap]) = (digest, caps) else {
         for &cap in caps {
             let _ = syscall::cap_delete(cap);
         }
@@ -1285,8 +1299,16 @@ pub fn read_verified(
     };
     // From here the value owns the cap and the region, so every exit
     // releases them.
-    let mut data =
-        VerifiedData { range: None, pages, len: 0, cap, region, _held: checkpoint::Held::new() };
+    let cap = *cap;
+    let mut data = VerifiedData {
+        range: None,
+        pages,
+        len: 0,
+        cap,
+        region,
+        digest,
+        _held: checkpoint::Held::new(),
+    };
     let bytes = pages.checked_mul(syscall_abi::PAGE_SIZE);
     let whole = bytes.is_some_and(|bytes| {
         syscall::cap_info(cap, syscall::CAP_INFO_MEMORY_SIZE) == Ok(bytes) && body_len <= bytes

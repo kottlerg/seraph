@@ -453,7 +453,7 @@ fn donation_end_thread(signal: u64, wake: u64)
             Err(e) =>
             {
                 std::os::seraph::log!(
-                    warn: "donation-end wait failed, err={e:#x}; sessions swept on schedule only"
+                    warn: "donation-end wait failed, err={e}; sessions swept on schedule only"
                 );
                 break;
             }

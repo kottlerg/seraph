@@ -847,7 +847,7 @@ fn pressure_member(deaths: &death_set::DeathSet) -> u64
     if let Err(err) = deaths.add_member(notification, WS_BADGE_PRESSURE)
     {
         std::os::seraph::log!(
-            warn: "memory-pressure Notification not added to the wait set, err={err:#x}"
+            warn: "memory-pressure Notification not added to the wait set, err={err}"
         );
         return 0;
     }

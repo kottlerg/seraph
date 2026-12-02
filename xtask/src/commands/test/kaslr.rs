@@ -284,6 +284,6 @@ mod tests
     #[test]
     fn ignores_non_kaslr_lines()
     {
-        assert!(parse_kaslr_line("kernel: Phase 1: Early Console").is_none());
+        assert!(parse_kaslr_line("[--------] kernel: mmio: 261 MiB outside DRAM").is_none());
     }
 }

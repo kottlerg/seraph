@@ -306,13 +306,14 @@ mod tests
         out
     }
 
-    /// The record `seq` with `flags` and `text`.
+    /// The record `seq` with `flags` and `text`, at warn, the level the
+    /// kernel writes a kill record's lines at.
     fn rec(seq: u64, flags: u8, text: &[u8]) -> KernelLogRecord<'_>
     {
         KernelLogRecord {
             seq,
             us: 0,
-            level: 6,
+            level: 4,
             flags,
             text,
         }

@@ -1745,8 +1745,13 @@ mod tests
     #[test]
     fn entropy_selftest_fail_classifies_fail()
     {
-        let log = "[0.42] kernel: entropy: SELFTEST FAIL: cpus 0 and 1 match\n";
-        assert!(matches!(classify_log(log), Status::Fail));
+        // The kernel writes the line at critical: directly before logd takes
+        // its records, and as logd renders the record after.
+        let direct = "[    0.420000] kernel: entropy: SELFTEST FAIL, CPU samples equal, cpus=0,1\n";
+        assert!(matches!(classify_log(direct), Status::Fail));
+        let record =
+            "[    0.420000] CRIT   [kernel] entropy: SELFTEST FAIL, CPU samples equal, cpus=0,1\n";
+        assert!(matches!(classify_log(record), Status::Fail));
     }
 
     #[test]

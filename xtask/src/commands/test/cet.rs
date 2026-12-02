@@ -649,10 +649,7 @@ mod tests
                     qemu-system-x86_64: Host doesn't support requested features\n";
         assert!(refusal(qemu).unwrap().contains("cet-ss"));
         assert_eq!(refusal("qemu-system-x86_64: some other warning"), None);
-        let off = lines(
-            "kernel: tagged-tlb ok\nkernel: syscall ok\n[0.1] ktest: starting\n[ktest] ALL TESTS \
-             PASSED",
-        );
+        let off = lines("[0.1] ktest: starting\n[ktest] ALL TESTS PASSED");
         let err = check_ktest(&off).unwrap_err().to_string();
         assert!(err.contains("CET_SS"), "{err}");
     }

@@ -228,9 +228,11 @@ mod tests
         let mut log = String::new();
         report.emit(|line| write!(log, "[2.5] [crashd] {line}\r\n").unwrap());
         let tid = report.id;
+        // The kernel's lines are records at warn, as logd renders them.
         writeln!(
             log,
-            "[2.4] fault unhandled: tid={tid} handler declined, reason={:#x}",
+            "[    2.400000] WARN   [kernel] fault unhandled: tid={tid} handler declined, \
+             reason={:#x}",
             report.id
         )
         .unwrap();
@@ -241,8 +243,9 @@ mod tests
         };
         write!(
             log,
-            "[2.4] USERSPACE FAULT: tid={tid} cpu=0 cause=#UD (vec=6 err=0x0)\n  rip=0x1  \
-             cr2={cr2:#018x}  fs_base=0x0\n  rsi=0x0000000000000000  rbp=0x0  rsp={:#018x}\n",
+            "[    2.400000] WARN   [kernel] USERSPACE FAULT: tid={tid} cpu=0 cause=#UD (vec=6 \
+             err=0x0)\n[    2.400000] WARN   [kernel]   rip=0x1  cr2={cr2:#018x}  fs_base=0x0\n\
+             [    2.400000] WARN   [kernel]   rsi=0x0000000000000000  rbp=0x0  rsp={:#018x}\n",
             report.regs.get(RSP).copied().unwrap_or(0)
         )
         .unwrap();

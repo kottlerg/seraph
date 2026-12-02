@@ -62,8 +62,9 @@ A machine's floor above the store's is fatal (`BootError::FloorAboveStore`), and
 malformed variable (`BootError::FloorMalformed`), before any object is loaded; a read the
 firmware fails is one warning, and the boot runs on the store's floor.
 
-Next, before any other allocation of the boot, the bootloader reserves the persistent-store
-region (§ Persistent store below), unless the `\EFI\seraph\nopstore` knob is present.
+Next, before any other allocation of the boot but the buffer of the entry memory-map snapshot,
+the bootloader reserves the persistent-store region (§ Persistent store below), unless the
+`\EFI\seraph\nopstore` knob is present.
 
 Detail: [uefi-environment.md](uefi-environment.md)
 
@@ -433,8 +434,12 @@ The bootloader never writes the region's bytes.
 The base is remembered in the UEFI variable `SeraphPstore` under the Seraph vendor GUID: eight
 bytes, the base little-endian, with exactly the attributes non-volatile and boot-services access
 ([uefi-environment.md](uefi-environment.md) § Variable Services). Without runtime access, no
-operating system can set it. `pstore::reserve` runs before any other allocation of the boot, so
-the boot itself has not taken the base an earlier boot recorded:
+operating system can set it. `pstore::reserve` runs before any other allocation of the boot but
+one: the buffer of the memory-map snapshot that `efi_main` takes at entry
+([firmware-parsing.md](firmware-parsing.md) § Table Bounds), which the firmware places
+(`AllocateAnyPages`). That buffer is the only allocation of the boot that can hold the base an
+earlier boot recorded, and only a base the `AllocateAnyPages` fallback below chose, in which case
+the region is placed afresh. The reservation runs as follows:
 
 1. It reads the variable. Another length, other attributes, or a base that is zero, not
    page-aligned, or wraps the address space is ignored and later overwritten.

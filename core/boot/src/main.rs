@@ -1982,8 +1982,9 @@ unsafe fn nokaslr_override(ctx: &UefiContext) -> KaslrOverride
 }
 
 /// Reserve the persistent-store region (`pstore::reserve`) unless the
-/// `\EFI\seraph\nopstore` knob is present; the first allocation of the boot,
-/// so that the base an earlier boot recorded is not yet taken by this one.
+/// `\EFI\seraph\nopstore` knob is present; the first allocation of the boot
+/// after the entry memory-map snapshot's buffer, so that no other allocation
+/// of this boot has taken the base an earlier boot recorded.
 ///
 /// # Safety
 /// `ctx.esp_root` must be a valid ESP root directory handle, and `ctx.st`

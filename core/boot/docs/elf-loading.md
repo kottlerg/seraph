@@ -36,6 +36,7 @@ bootloader carries five hardcoded ESP path constants in
 | Kernel | `\EFI\seraph\kernel` |
 | Bootstrap bundle | `\EFI\seraph\bootstrap.bundle` |
 | KASLR override knob | `\EFI\seraph\nokaslr` (presence-only) |
+| Persistent-store off knob | `\EFI\seraph\nopstore` (presence-only; [boot-flow.md](boot-flow.md#persistent-store)) |
 | Steps 6 and 7 redo test knob | `\EFI\seraph\mapredo` (presence-only; [memory-map.md](memory-map.md#sizing-the-entry-array)) |
 | Trust request | `\EFI\seraph\trust-request` (optional; [docs/signing.md](../../../docs/signing.md) § Trust Store) |
 

@@ -30,6 +30,7 @@ pub mod memory_write;
 pub mod memory_zero;
 pub mod mm;
 pub mod notification;
+pub mod pstore;
 pub mod retype;
 pub mod sole_reference;
 pub mod sysinfo;
@@ -64,6 +65,10 @@ pub fn run_all(ctx: &TestContext)
     run_test!(
         "boot_reclaim::drained_ram_frames_are_zero",
         boot_reclaim::drained_ram_frames_are_zero(ctx)
+    );
+    run_test!(
+        "pstore::region_cap_maps_and_keeps_a_record",
+        pstore::region_cap_maps_and_keeps_a_record(ctx)
     );
     run_test!(
         "boot_device::init_info_carries_the_boot_device",

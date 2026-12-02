@@ -15,6 +15,7 @@ mod host;
 mod hotplug;
 mod kaslr;
 mod lanes;
+mod pstore;
 mod rollback;
 mod secureboot;
 mod shutdown;

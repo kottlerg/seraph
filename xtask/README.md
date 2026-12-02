@@ -703,7 +703,7 @@ blocks, and under a second at 4096.
 
 ```
 cargo xtask mkdisk [--arch x86_64|riscv64] [--repack-only] [--harness init|ktest] \
-    [--svctest ci|burn-in|none|crash-endpoint | --ubench] [--knob nokaslr|mapredo]... \
+    [--svctest ci|burn-in|none|crash-endpoint | --ubench] [--knob nokaslr|mapredo|nopstore]... \
     [--log-levels FILE] \
     [--block-size 512|4096] [--split-data]
 ```
@@ -715,7 +715,7 @@ cargo xtask mkdisk [--arch x86_64|riscv64] [--repack-only] [--harness init|ktest
 | `--harness` | the recorded one | Record the harness whose bundle this and every later pack composes: `init` for the regular userspace init, `ktest` for the kernel-test harness |
 | `--svctest` | none | Stage the svctest boot with a fixture set, on the services layer (below): svctest's recipe, sessiond's test recipe and the set's fixture recipes copied from `config/svcmgr/tests/` into `config/svcmgr/services/`, every other fixture's recipe removed from it, oomd's and logdisk's test recipes copied over the default ones, crashd's test recipe copied over the default one (no crashd at all for `crash-endpoint`), the test class files of `config/devmgr/tests/` copied into `config/devmgr/classes/`, and the set's record written into the staged recipe's `env` line as `SVCTEST_FIXTURES` (with `SVCTEST_PHASES` for a set that selects phases); `ci` stages every fixture, as the canonical svctest cells do, `burn-in` `memhog`, `reserve-creator` and `stopsrc`, as the burn-in cell does, `none` no fixture, and `crash-endpoint` no fixture and no crashd, with svctest running only its startup phases, `svctest_fixtures` and `crash_endpoint`; refused when a recipe the set needs is missing ([docs/testing.md](../docs/testing.md#gating) § Gating, svctest fixture sets) |
 | `--ubench` | `false` | Stage the ubench boot on the services layer, as `--svctest` stages svctest's: ubench's recipe copied from `config/svcmgr/tests/` into `config/svcmgr/services/`, and logdisk's recipe removed, whose writes would run beside the measurements; conflicts with `--svctest` |
-| `--knob` | none | Stage a presence-only bootloader knob in `\EFI\seraph\`, repeatable or comma-separated: `nokaslr` boots the kernel at its deterministic (un-randomized) layout ([core/boot/docs/boot-flow.md](../core/boot/docs/boot-flow.md) § Step 5d: Apply the KASLR Slide), for GDB / symbolization; `mapredo` makes the first attempt of the bootloader's steps 6 and 7 redo whatever its memory map's size ([core/boot/docs/memory-map.md](../core/boot/docs/memory-map.md) § Sizing the Entry Array). Every knob not named is removed |
+| `--knob` | none | Stage a presence-only bootloader knob in `\EFI\seraph\`, repeatable or comma-separated: `nokaslr` boots the kernel at its deterministic (un-randomized) layout ([core/boot/docs/boot-flow.md](../core/boot/docs/boot-flow.md) § Step 5d: Apply the KASLR Slide), for GDB / symbolization; `mapredo` makes the first attempt of the bootloader's steps 6 and 7 redo whatever its memory map's size ([core/boot/docs/memory-map.md](../core/boot/docs/memory-map.md) § Sizing the Entry Array); `nopstore` makes the bootloader reserve no persistent-store region. Every knob not named is removed |
 | `--log-levels` | the repository's | Install `FILE` at `/config/init/log-levels.conf` in place of `services/init/log-levels.conf`; refused, before anything changes, unless init's parser (`services/init/log-levels`) accepts every line, since init ignores a line it refuses |
 | `--block-size` | `512` | Logical block size of the authored images: `4096` writes the GPT at 4096-byte LBAs and formats every FAT volume with 4096-byte sectors (a 4Kn disk) |
 | `--split-data` | `false` | Author the data and swap partitions on `disk-data.img` and the ESP and root on `disk.img`, both at `--block-size`, and stage the storage statement naming the two on the disk at the second disk's slot; omit to author all four on `disk.img` and remove a stale `disk-data.img` and the staged statement |
@@ -886,6 +886,7 @@ options it takes:
 | `vmgenid` | x86_64 (2) | init | usertest | none |
 | `tpm` | x86_64 (2) | init | host run | none |
 | `kaslr` | x86_64 (3), riscv64 (3) | ktest | ktest | `--riscv-mmu`, `--x86-paging` |
+| `pstore` | x86_64 (3), riscv64 (3) | ktest | ktest | none |
 | `shutdown` | x86_64 (9), riscv64 (8) | init | usertest | `--cause` |
 | `debug-port` | x86_64 (2), riscv64 (2) | init | host run | `--port`, `--gdb` |
 | `signing` | x86_64 (8), riscv64 (8) | init | usertest | `--release` |
@@ -897,18 +898,18 @@ options it takes:
 | `storage-roles` | x86_64 (4), riscv64 (4) | init | usertest | none |
 
 Before a case runs, `test` checks that the case runs on the architecture, that the sysroot was built
-for it, and that the recorded harness is the case's bundle (`ktest` for `kaslr` and `cet`, `init`
-for every other), and when it is not, names the `cargo xtask mkdisk --arch A --harness X` that
-records it. A case is a pure runner: it builds nothing but the `signing` case's revoking and
+for it, and that the recorded harness is the case's bundle (`ktest` for `kaslr`, `pstore` and `cet`,
+`init` for every other), and when it is not, names the `cargo xtask mkdisk --arch A --harness X`
+that records it. A case is a pure runner: it builds nothing but the `signing` case's revoking and
 role-scoped bootloaders and the `rollback` case's raising one, boots the sysroot as the last pack
 left it but for a staged trust request, which the runner sets aside (above), stages and removes only
 what it needs itself, and leaves the images in the layout it found them in; the sections below state
 each one's staging. A new host-driven QEMU test is a case, added to the registry and to `TestCase`
 in `src/cli.rs`, not a command; `cargo xtask lint-docs` fails until the table above, a section of
 its own below, a heading of [docs/testing.md](../docs/testing.md#gating) § Gating, and the cell
-table of its § Coverage tiers
-state it (its `md-test-cells` rule, [§ `cargo xtask lint-docs`](#cargo-xtask-lint-docs)). See
-[docs/testing.md](../docs/testing.md) for the harness model.
+table of its § Coverage tiers state it (its `md-test-cells` rule, [§ `cargo xtask
+lint-docs`](#cargo-xtask-lint-docs)). See [docs/testing.md](../docs/testing.md) for the harness
+model.
 
 Every unix socket a case (or `capture-acpi`) has QEMU or `swtpm` serve, a QMP socket or QEMU's
 gdbstub, is in a directory of its own, `seraph-sock-<pid>-<n>` under the host's temporary directory
@@ -1156,6 +1157,29 @@ whose floor the `nokaslr` boot expects.
 
 See [docs/testing.md](../docs/testing.md#kaslr-randomization-kaslr-case) § KASLR randomization for
 the harness model and [docs/memory-model.md](../docs/memory-model.md) for the randomized layout.
+
+#### The `pstore` case
+
+Verify that the 64 KiB persistent-store region of RAM keeps its bytes across a warm reset at the
+same base, that its boot count rises, and that the `nopstore` knob switches it off, on either arch.
+Boots the ktest bundle headless on one QEMU with a QMP socket and without `-no-reboot`, on a fresh
+copy of the firmware variable store. Boot 1 must show the bootloader's `region placed fresh` line,
+the kernel's `zeroed, fresh` line and ktest's `boot count 0, previous record absent` line. A QMP
+`system_reset` restarts the guest on the same serial stream, and boot 2 must show `region kept`,
+the kernel's `region kept, boot count 1` and ktest's `boot count 1, previous record found`. Then
+stages the `nopstore` knob, repacks the disk images in the layout they have, boots a second QEMU,
+and requires the bootloader's `switched off by the nopstore knob` line, the kernel's
+`pstore: no region` and ktest's `ktest: pstore: no region`; the knob is removed and the images
+packed again on every path. Each boot's serial log is saved under
+`target/xtask/test/pstore/<arch>/`, and a failure names the line that was missing or wrong.
+
+```sh
+cargo xtask build [--arch x86_64|riscv64]
+cargo xtask mkdisk --harness ktest [--arch x86_64|riscv64]
+cargo xtask test pstore [--arch x86_64|riscv64] [--cpus N] [--mem MIB]
+```
+
+See [docs/testing.md](../docs/testing.md#persistent-store-pstore-case) § Persistent store.
 
 #### The `shutdown` case
 

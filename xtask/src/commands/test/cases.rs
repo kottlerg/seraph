@@ -123,8 +123,8 @@ pub fn case(case: TestCase) -> Case
 {
     use super::dma_confinement;
     use super::{
-        cet, debug_port, enrolment, hotplug, kaslr, rollback, secureboot, shutdown, signing,
-        storage_roles, terminal, tpm, vmgenid, wedge,
+        cet, debug_port, enrolment, hotplug, kaslr, pstore, rollback, secureboot, shutdown,
+        signing, storage_roles, terminal, tpm, vmgenid, wedge,
     };
     match case
     {
@@ -144,6 +144,16 @@ pub fn case(case: TestCase) -> Case
             options: &[CaseOption::RiscvMmu, CaseOption::X86Paging],
             weight: None,
             run: kaslr::run,
+        },
+        // Two boots on one QEMU across a warm reset, then a boot with the
+        // `nopstore` knob.
+        TestCase::Pstore => Case {
+            arches: &[(Arch::X86_64, 3), (Arch::Riscv64, 3)],
+            bundle: Harness::Ktest,
+            cell: Cell::Ci(Tester::Ktest),
+            options: &[],
+            weight: None,
+            run: pstore::run,
         },
         // The kernel, bundle, policy-missing, revoked, rootfs, configuration,
         // policy-key and index boots.
@@ -702,7 +712,7 @@ mod tests
         );
         for arch in [Arch::X86_64, Arch::Riscv64]
         {
-            assert_eq!(cell_cases(Tester::Ktest, arch), [Kaslr]);
+            assert_eq!(cell_cases(Tester::Ktest, arch), [Kaslr, Pstore]);
             assert_eq!(cell_cases(Tester::Svctest, arch), []);
         }
     }

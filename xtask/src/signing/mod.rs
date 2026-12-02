@@ -1054,7 +1054,10 @@ pub fn index_body(entries: &[IndexEntry]) -> Result<Vec<u8>>
 ///
 /// # Errors
 ///
-/// On an I/O failure and the errors of [`index_body`] and [`Signer::sign`].
+/// On an I/O failure and the errors of [`index_body`] and [`Signer::sign`];
+/// when the signed index is longer than procmgr's verified read admits
+/// (`ipc::procmgr_labels::READ_VERIFIED_MAX`), since no reader could then
+/// read it and every file of its directory would go unread.
 fn write_index(signer: &Signer, path: &Path, install: &str, entries: &[IndexEntry])
 -> Result<bool>
 {
@@ -1065,6 +1068,15 @@ fn write_index(signer: &Signer, path: &Path, install: &str, entries: &[IndexEntr
             install,
         )
         .with_context(|| format!("signing {}", path.display()))?;
+    let bound = ipc::procmgr_labels::READ_VERIFIED_MAX;
+    ensure!(
+        u64::try_from(object.len()).is_ok_and(|len| len <= bound),
+        "{}: the signed index of {} entries is {} bytes, past READ_VERIFIED_MAX ({bound}), \
+         which procmgr's verified read admits",
+        path.display(),
+        entries.len(),
+        object.len()
+    );
     if fs::read(path).is_ok_and(|held| held == object)
     {
         return Ok(false);
@@ -1343,6 +1355,31 @@ mod tests
 
     use super::testing::{config, counter, scratch, signer, work_tree};
     use super::*;
+
+    /// An index whose signed object is longer than procmgr's verified read
+    /// admits (`READ_VERIFIED_MAX`) is refused at the pack, naming its path
+    /// and the bound, and nothing is written; one within it is written.
+    #[test]
+    fn an_index_past_the_verified_read_bound_is_refused()
+    {
+        let root = scratch("index-bound");
+        let signer = signer(&root.join("keys"), Arch::Riscv64);
+        let entries = |count: usize| -> Vec<IndexEntry> {
+            (0..count)
+                .map(|i| (format!("driver-{i:04}"), [0x5a; 64]))
+                .collect()
+        };
+        let small = root.join("small");
+        assert!(write_index(&signer, &small, "/services/drivers/index", &entries(10)).unwrap());
+        let large = root.join("large");
+        let refused = write_index(&signer, &large, "/services/drivers/index", &entries(400))
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("READ_VERIFIED_MAX"), "{refused}");
+        assert!(refused.contains("large"), "{refused}");
+        assert!(!large.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     /// Two calls of `testing::scratch` with one tag, which a clock reading of
     /// the same value used to give one directory, give two distinct

@@ -546,7 +546,8 @@ devmgr's responsibilities are:
     path), as [docs/driver-binding.md](../../../docs/driver-binding.md) § Driver Declarations
     describes, and accepts a body only when its SHA-512, which the reply carries, is the index
     line's; a named entry the directory lacks or whose body differs is reported and not bound. With
-    no index, or one procmgr refuses, no driver of the directory is read. devmgr reads the
+    no index, or one procmgr refuses, no driver of the directory is read; a read of the index
+    procmgr refuses with an error a later read can outlive is retried first. devmgr reads the
     declaration from the verified body alone and creates the driver from a copy of the run's Memory
     cap, which procmgr verifies again. A read procmgr refuses with an error a later read can outlive
     is retried ([Create retry](#create-retry)). A file that does not verify is passed over, procmgr
@@ -927,25 +928,26 @@ and not served, as any batch's driver is, and its death is not restarted.
 ### Create retry
 
 A driver's start, a restart's included, whose create, or whose read of the driver's
-drivers-directory entry, procmgr refuses with an error a later attempt can outlive is retried
-within a bound, beside the restart rules above. The policy is
+drivers-directory entry or of the directory's signed index, procmgr refuses with an error a later
+attempt can outlive is retried within a bound, beside the restart rules above, and so is a
+drivers-directory pass whose read of the index procmgr refuses so. The policy is
 `services/devmgr/firmware/src/restart.rs`, host-tested there: `create_retryable` and
 `retry_delay_ms`, and `Retries`, the list of pending retries. Which refusals of the read are
 retried is `read_retryable` in `services/devmgr/src/decls.rs`.
 
-- **What is retried.** A create procmgr answered with the reply label `OUT_OF_MEMORY` (memory
+-  **What is retried.** A create procmgr answered with the reply label `OUT_OF_MEMORY` (memory
   pressure), and a verified read of the driver's entry (`procmgr_labels::READ_VERIFIED` in the
-  driver role) refused for want of memory or of room under a max, or because the file was not read
-  (procmgr's `IO_ERROR`: the file failed or did not answer in time, as a file server under load
-  does), or a read call not answered in time. devmgr creates every driver from a Memory cap
-  (`CREATE_PROCESS`), which reads no file, so a file server's stall reaches the read and not the
-  create. Any other refusal is final: a refused signature, an image that is no valid ELF, a
-  malformed request. So is devmgr's own failure before the call, and a driver that started and
-  failed its bootstrap. A create call that fails, rather than being answered, is never retried:
-  the call can end after procmgr acted on it (a stop of devmgr's thread interrupting it), so devmgr
-  cannot tell whether a child exists, and a retry could create a second one. Only a reply label
-  proves that procmgr answered and created nothing. A read creates nothing, so a read call that
-  fails is retried as a refused read is.
+  driver role), or of the drivers directory's index (in the configuration role), refused for want of
+  memory or of room under a max, or because the file was not read (procmgr's `IO_ERROR`: the file
+  failed or did not answer in time, as a file server under load does), or a read call not answered
+  in time. devmgr creates every driver from a Memory cap (`CREATE_PROCESS`), which reads no file, so
+  a file server's stall reaches the read and not the create. Any other refusal is final: a refused
+  signature, an image that is no valid ELF, a malformed request. So is devmgr's own failure before
+  the call, and a driver that started and failed its bootstrap. A create call that fails, rather
+  than being answered, is never retried: the call can end after procmgr acted on it (a stop of
+  devmgr's thread interrupting it), so devmgr cannot tell whether a child exists, and a retry could
+  create a second one. Only a reply label proves that procmgr answered and created nothing. A read
+  creates nothing, so a read call that fails is retried as a refused read is.
 - **The bound.** `CREATE_RETRY_LIMIT` retries, the first `CREATE_RETRY_FIRST_MS` after the
   refusal and each later one after twice the delay before it
   ([docs/limits.md](../../../docs/limits.md)); the refused reads and the refused creates of one
@@ -963,19 +965,23 @@ retried is `read_retryable` in `services/devmgr/src/decls.rs`.
   which devmgr cannot carve again once released, are kept with it; a PCI record's are released and
   carved again by the retry's bind, as a restart's are. A retry holds no copy of the image: it has
   procmgr read and verify the entry again, and starts the driver only when the declaration it reads
-  still names the same driver and matches the record, as a restart checks. Each retry runs as a
-  restart runs, in a settle batch of its own on the control thread, counted a registry job while
-  it runs, so a `QUERY_DEVICE` that would find no driver waits for its settle, and its instance is
-  served at the class's next ordinal.
+  still names the same driver and matches the record, as a restart checks. A restart whose read of
+  the index was refused is made again whole: it reads the index, then the entry the index names. A
+  pass whose read of the index was refused is run again with a copy of the directory's cap and its
+  path, which a `BIND_DRIVERS` pass deletes once it ends, and binds the records still unbound. Each
+  retry runs as a restart runs, in a settle batch of its own on the control thread, counted a
+  registry job while it runs, so a `QUERY_DEVICE` that would find no driver waits for its settle,
+  and its instance is served at the class's next ordinal.
 - **The record.** A start's record is bound at its first refused create, so no drivers-directory,
   `BIND_DRIVERS` or hotplug pass takes it while its retry is pending; a restart's is bound
   throughout. A retry whose record was removed meanwhile (a hotplug removal) is not made, and its
-  caps are released. Once the retries are given up the record stays bound with no driver. An entry
-  whose read a pass could not complete is read again on the same delays, and its driver then binds
-  the records still unbound that its declaration matches. The pass binds its other entries'
-  drivers without it, so a driver of the same pass that also matches one of those records (one the
-  unread entry would have outranked, or tied with) binds it first, for the boot, as can a driver
-  of a later pass.
+  caps are released. Once the retries are given up the record stays bound with no driver. A pass
+  whose read of the index was refused leaves its records unbound meanwhile, for it or any pass to
+  bind, and once its retries are given up no driver of the directory is read. An entry whose read a
+  pass could not complete is read again on the same delays, and its driver then binds the records
+  still unbound that its declaration matches. The pass binds its other entries' drivers without it,
+  so a driver of the same pass that also matches one of those records (one the unread entry would
+  have outranked, or tied with) binds it first, for the boot, as can a driver of a later pass.
 - **Which starts.** Every start from a drivers directory: the drivers-directory pass, a
   `BIND_DRIVERS` pass, a hot-added function's bind (the hotplug add job binds through the
   drivers-directory pass), and every restart. A boot-pass start is not retried: its binary is a

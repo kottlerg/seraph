@@ -665,13 +665,30 @@ pub struct DirIndex
     data: VerifiedData,
 }
 
+/// Why a drivers directory's index was not read ([`DirIndex::read`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexUnread
+{
+    /// procmgr refused the read with an error a later read can outlive
+    /// ([`read_retryable`]); the caller retries what needed the index
+    /// (services/devmgr/docs/responsibilities.md § Create retry).
+    Transient,
+    /// The directory holds no index, procmgr refused it finally, or it does
+    /// not parse; the caller reads no entry of the directory.
+    Final,
+}
+
 impl DirIndex
 {
     /// Read the index of the drivers directory at `dir_path`, whose cap is
-    /// `dir_cap`. `None`, logged, when the directory holds none, procmgr
-    /// refuses it, or it does not parse: the caller then reads no entry of
-    /// the directory.
-    pub fn read(dir_cap: u64, dir_path: &[u8], ipc_buf: *mut u64) -> Option<Self>
+    /// `dir_cap`.
+    ///
+    /// # Errors
+    /// Logged: [`IndexUnread::Transient`] when procmgr refused the read with
+    /// an error a later read can outlive, [`IndexUnread::Final`] when the
+    /// directory holds no index, procmgr refuses it otherwise, or it does not
+    /// parse.
+    pub fn read(dir_cap: u64, dir_path: &[u8], ipc_buf: *mut u64) -> Result<Self, IndexUnread>
     {
         let Some(path) = install_path(dir_path, INDEX_NAME)
         else
@@ -681,15 +698,21 @@ impl DirIndex
                        directory is read",
                 dir_path.escape_ascii()
             );
-            return None;
+            return Err(IndexUnread::Final);
         };
         let label = core::str::from_utf8(&path).unwrap_or("drivers-directory index");
         let not_read = |kind: ErrorKind| {
+            if read_retryable(kind)
+            {
+                std::os::seraph::log!(warn: "{} not read ({:?})", label, kind);
+                return IndexUnread::Transient;
+            }
             std::os::seraph::log!(
                 warn: "{} not read ({:?}); no driver of the directory is read",
                 label,
                 kind
             );
+            IndexUnread::Final
         };
         let rights = u64::from(namespace_protocol::rights::READ);
         // SAFETY: `ipc_buf` is devmgr's registered IPC buffer.
@@ -697,8 +720,7 @@ impl DirIndex
         let Some(walked) = walked
         else
         {
-            not_read(ErrorKind::NotFound);
-            return None;
+            return Err(not_read(ErrorKind::NotFound));
         };
         let data = match std::os::seraph::read_verified(
             walked.file_cap,
@@ -708,18 +730,13 @@ impl DirIndex
         )
         {
             Ok(data) => data,
-            Err(e) =>
-            {
-                not_read(e.kind());
-                return None;
-            }
+            Err(e) => return Err(not_read(e.kind())),
         };
         if Index::parse(data.bytes()).is_err()
         {
-            not_read(ErrorKind::InvalidData);
-            return None;
+            return Err(not_read(ErrorKind::InvalidData));
         }
-        Some(Self { data })
+        Ok(Self { data })
     }
 
     /// The entries the index names, in its order (byte order of the names).

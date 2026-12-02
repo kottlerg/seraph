@@ -802,12 +802,14 @@ takes a declaration only from a body whose SHA-512, which procmgr's reply carrie
 bind, a named driver that is missing, that procmgr refuses, or whose body does not match its line;
 it reports a file of the directory the index does not name, and does not read it. When the index is
 missing, refused, or does not parse, devmgr reads no driver of the directory, reports so, and binds
-only the drivers it holds as boot modules. A restart of a driver from the directory reads the index
-again and creates the driver only from the body it now holds, so a restart never binds a copy the
-deployer's index does not name ([driver-binding.md](driver-binding.md) § Principle). The pack
-writes a drivers directory's index from the driver images the directory holds that the image it
-composes holds (§ Signing), so adding a driver to a system is installing its image and signing the
-directory's index again.
+only the drivers it holds as boot modules; a read procmgr refuses with an error a later read can
+outlive is retried first, as a refused read of a driver is ([services/devmgr
+responsibilities](../services/devmgr/docs/responsibilities.md) § Create retry). A restart of a
+driver from the directory reads the index again and creates the driver only from the body it now
+holds, so a restart never binds a copy the deployer's index does not name
+([driver-binding.md](driver-binding.md) § Principle). The pack writes a drivers directory's index
+from the driver images the directory holds that the image it composes holds (§ Signing), so adding a
+driver to a system is installing its image and signing the directory's index again.
 
 **Roles and anchors.** A consumer of configuration accepts a chain to any anchor whose usage holds
 the configuration role, and no binary is accepted in it. An anchor's usage scopes it by role

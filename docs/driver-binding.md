@@ -253,7 +253,9 @@ devmgr collects declarations from two places:
   reported and passed over; and a file of the directory the index does not name is reported and
   not read, which devmgr learns by listing the directory (`NS_READDIR`, so svcmgr sends the
   subtree cap with `READDIR` beside `LOOKUP | READ`). With no index, or one procmgr refuses,
-  no driver of the directory is read. A binary whose declaration matches no recorded device is
+  no driver of the directory is read, a refusal a later read can outlive being retried first
+  ([services/devmgr/docs/responsibilities.md](../services/devmgr/docs/responsibilities.md)
+  § Create retry). A binary whose declaration matches no recorded device is
   not loaded.
 
 ### Declaration Bounds

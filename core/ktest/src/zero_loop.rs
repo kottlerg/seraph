@@ -9,8 +9,9 @@
 //! A zeroer thread runs [`ZeroLoop::run`]: until the case ends the loop, it
 //! writes [`PATTERN`] to the first and the last word of every batch of a
 //! piece of [`PIECE_PAGES`] pages, zeroes the whole piece in one call, and
-//! records the call's count and then the call. Another CPU watches the loop
-//! ([`ZeroLoop::later_call_under_way`]) and acts on the zeroer once a call
+//! records the call's count and then the call, counting each call as begun
+//! just before it makes it. Another CPU watches those counts, never the piece
+//! ([`ZeroLoop::later_call_under_way`]), and acts on the zeroer once a call
 //! after the first recorded one is under way: the zeroer is inside a call
 //! almost all of the time, so the action finds it there however long the host
 //! holds the acting CPU before it lands. The calls recorded before and after
@@ -40,6 +41,8 @@ pub struct ZeroLoop
     /// Set once the loop is to end: the zeroer tests it before its pattern
     /// writes and before its call.
     quit: AtomicU32,
+    /// The calls begun: the zeroer counts each just before it makes it.
+    begun: AtomicU64,
     /// The calls that returned to user mode and were recorded.
     calls: AtomicU64,
     /// The count of the last recorded call, or `u64::MAX` on an error.
@@ -54,6 +57,7 @@ impl ZeroLoop
         Self {
             va,
             quit: AtomicU32::new(0),
+            begun: AtomicU64::new(0),
             calls: AtomicU64::new(0),
             count: AtomicU64::new(0),
         }
@@ -63,6 +67,7 @@ impl ZeroLoop
     pub fn reset(&self)
     {
         self.quit.store(0, Ordering::Relaxed);
+        self.begun.store(0, Ordering::Relaxed);
         self.calls.store(0, Ordering::Relaxed);
         self.count.store(0, Ordering::Relaxed);
     }
@@ -118,7 +123,7 @@ impl ZeroLoop
     ///
     /// # Safety
     /// The piece is mapped writable at the loop's VA, no reference covers it,
-    /// and no other thread writes it.
+    /// and no other thread accesses it.
     unsafe fn write_pattern(&self)
     {
         for batch in 0..PIECE_BATCHES
@@ -137,7 +142,7 @@ impl ZeroLoop
     ///
     /// # Safety
     /// `piece`'s only mapping is the one at the loop's VA, writable, which no
-    /// reference covers, and no other thread writes it while the loop runs.
+    /// reference covers, and no other thread accesses it while the loop runs.
     pub unsafe fn run(&self, piece: u64)
     {
         while !self.quitting()
@@ -148,6 +153,7 @@ impl ZeroLoop
             {
                 break;
             }
+            self.begun.fetch_add(1, Ordering::Release);
             // SAFETY: the piece's only mapping is the one at the loop's VA,
             // which no reference covers (contract).
             let count = unsafe { memory_zero(piece, 0, PIECE_PAGES) }.unwrap_or(u64::MAX);
@@ -156,26 +162,14 @@ impl ZeroLoop
         }
     }
 
-    /// Whether a call after the first recorded one is under way: a recorded
-    /// call, then the first batch's head read as the pattern (a pass of the
-    /// pattern writes has begun, which `patterned` keeps between polls), then
-    /// as zero (the call after it has stored its first batch). Polled by a
-    /// thread on another CPU; `patterned` starts false.
-    ///
-    /// # Safety
-    /// The piece is mapped at the loop's VA, and no reference covers it.
-    pub unsafe fn later_call_under_way(&self, patterned: &mut bool) -> bool
+    /// Whether a call after the first recorded one is under way: the zeroer
+    /// has begun its second call, so it is inside it, or a few instructions
+    /// short of it, unless the call already returned. Polled by a thread on
+    /// another CPU, which reads only the loop's atomics and never the piece
+    /// while a call may run (`memory_zero`'s contract).
+    pub fn later_call_under_way(&self) -> bool
     {
-        if self.calls() == 0
-        {
-            return false;
-        }
-        // SAFETY: the word lies in the piece, mapped with no reference
-        // covering it (contract). A word the zeroer is writing may read torn,
-        // which is neither zero nor the pattern.
-        let head = unsafe { self.batch_head(0).read_volatile() };
-        *patterned |= head == PATTERN;
-        *patterned && head == 0
+        self.begun.load(Ordering::Acquire) >= 2
     }
 
     /// Check that the batches below `count` read zero and the rest the
@@ -183,7 +177,7 @@ impl ZeroLoop
     ///
     /// # Safety
     /// The piece is mapped at the loop's VA, no reference covers it, and no
-    /// thread writes it.
+    /// other thread accesses it.
     pub unsafe fn check_prefix(&self, count: u64) -> Result<(), u64>
     {
         for batch in 0..PIECE_BATCHES

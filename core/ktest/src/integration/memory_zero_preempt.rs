@@ -137,12 +137,9 @@ extern "C" fn signaller(arg: u64) -> !
     // SAFETY: arg is this child's ARGS entry, published before its start.
     let a: Args = unsafe { spawn::child_args(arg) };
     let deadline = crate::elapsed_us().saturating_add(a.timeout_ms.saturating_mul(1000));
-    let mut patterned = false;
     let outcome = loop
     {
-        // SAFETY: the piece is mapped at PIECE_VA for the attempt, and no
-        // reference covers it.
-        if unsafe { LOOP.later_call_under_way(&mut patterned) }
+        if LOOP.later_call_under_way()
         {
             notification_send(a.cap, 1).ok();
             break SIGNALLED;
@@ -163,7 +160,7 @@ extern "C" fn zeroer(arg: u64) -> !
     // SAFETY: arg is this child's ARGS entry, published before its start.
     let a: Args = unsafe { spawn::child_args(arg) };
     // SAFETY: the piece's only mapping is the scratch one at PIECE_VA, which
-    // no reference covers, and only the zeroer writes it while it runs.
+    // no reference covers, and only the zeroer accesses it while it runs.
     unsafe { LOOP.run(a.cap) };
     notification_send(a.done, ZEROER_DONE).ok();
     thread_exit();

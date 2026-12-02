@@ -5,7 +5,9 @@
 
 //! The `cargo xtask run --whole-lines <TAG>` check of a passing run's log:
 //! the console stays whole while userspace and the kernel write at once
-//! (docs/console-model.md; svctest's `console_whole_lines` phase).
+//! (docs/console-model.md; svctest's `console_whole_lines` phase). The
+//! `terminal` case also checks init-logd's window of its boot's log
+//! ([`check_init_logd_window`]).
 //!
 //! The window runs from the first line whose text is `<TAG> begin` to the
 //! first line after it whose text starts `<TAG> end `. Every line inside it
@@ -135,10 +137,17 @@ pub(crate) fn split_level_tag(text: &str) -> Option<(&'static str, &str)>
 /// tags or `kernel: `; `None` for a line of any other shape.
 fn console_text(line: &str) -> Option<&str>
 {
+    console_line(line).map(|(_, text)| text)
+}
+
+/// The sender's name and the text of a console line, the name `None` for the
+/// kernel's own `kernel: ` line; `None` for a line of any other shape.
+fn console_line(line: &str) -> Option<(Option<&str>, &str)>
+{
     let rest = strip_stamp(line)?;
     if let Some(text) = rest.strip_prefix("kernel: ")
     {
-        return Some(text);
+        return Some((None, text));
     }
     let name_and_text = strip_level_tag(rest)?.strip_prefix('[')?;
     let close = name_and_text.find(']')?;
@@ -147,9 +156,73 @@ fn console_text(line: &str) -> Option<&str>
     {
         return None;
     }
-    name_and_text
+    let text = name_and_text
         .get(close.saturating_add(1)..)?
-        .strip_prefix(' ')
+        .strip_prefix(' ')?;
+    Some((Some(name), text))
+}
+
+/// The name init-logd writes its own lines under. Kept in sync with
+/// `services/init/src/logging.rs`.
+const INIT_LOGD: &str = "init-logd";
+
+/// init-logd's last line, which it writes before it acknowledges real logd's
+/// release (`services/logd/docs/handover-protocol.md` § Startup ordering).
+/// Kept in sync with `services/init/src/logging.rs`.
+const INIT_LOGD_LAST: &str = "handover complete; init-logd thread exiting";
+
+/// Check init-logd's window of `log`, a boot's serial log: from the first line
+/// init-logd writes under its own name to its last, [`INIT_LOGD_LAST`], every
+/// line must be one console line, with no second stamp and no control byte.
+/// init-logd writes the UART directly in that window, so a byte another
+/// userspace writer sent the serial driver meanwhile breaks one of its lines
+/// (`docs/console-model.md` § Ownership across the boot lifecycle, items 3
+/// and 4). Returns the count of lines in the window.
+pub(crate) fn check_init_logd_window(log: &str) -> Result<usize>
+{
+    let is_own = |line: &str, text: Option<&str>| {
+        console_line(line)
+            .is_some_and(|(name, t)| name == Some(INIT_LOGD) && text.is_none_or(|want| t == want))
+    };
+    let mut lines = (1usize..)
+        .zip(log.lines().map(|l| l.trim_end_matches('\r')))
+        .skip_while(|&(_, line)| !is_own(line, None))
+        .peekable();
+    if lines.peek().is_none()
+    {
+        bail!("no line of {INIT_LOGD}'s own");
+    }
+    let mut inside = 0usize;
+    for (number, line) in lines
+    {
+        inside = inside.saturating_add(1);
+        if let Some(at) = line.bytes().position(|b| b.is_ascii_control())
+        {
+            bail!(
+                "log line {number}: a control byte at byte {at}: {:?}",
+                excerpt(line)
+            );
+        }
+        if console_text(line).is_none()
+        {
+            bail!(
+                "log line {number}: not one console line: {:?}",
+                excerpt(line)
+            );
+        }
+        if let Some(stamp) = second_stamp(line)
+        {
+            bail!(
+                "log line {number}: a second line starts at byte {stamp}: {:?}",
+                excerpt(line)
+            );
+        }
+        if is_own(line, Some(INIT_LOGD_LAST))
+        {
+            return Ok(inside);
+        }
+    }
+    bail!("no line of {INIT_LOGD}'s reads {INIT_LOGD_LAST:?}");
 }
 
 /// `line` after a leading `[<digits>.<6 digits>] ` stamp, its seconds
@@ -353,6 +426,71 @@ mod tests
         assert!(format!("{err}").contains("no line reads"), "{err}");
         let err = check_log("[1.000000] INFO   [svctest] whole-lines begin\n", TAG).unwrap_err();
         assert!(format!("{err}").contains("no line after"), "{err}");
+    }
+
+    fn init_logd_window(body: &[&str]) -> String
+    {
+        let mut log = vec![
+            "[0.100000] INFO   [init] init: loading memmgr",
+            "\u{1b}[0mtorn before the window",
+            "[0.200000] INFO   [init-logd] badge=1 registered name='init'",
+        ];
+        log.extend_from_slice(body);
+        log.push("[2.000000] INFO   [init-logd] handover complete; init-logd thread exiting");
+        log.push("\u{1b}[0m$ ");
+        log.join("\r\n")
+    }
+
+    // Defect caught: the window missing its bounds, so a boot whose writers
+    // collide outside them, or one with no init-logd line at all, passes.
+    #[test]
+    fn init_logd_window_runs_from_its_first_line_to_its_last()
+    {
+        let body = [
+            "[1.000000] INFO   [svcmgr] reconcile done",
+            "[1.000100] INFO   [kernel] fault unhandled: tid=7",
+            "[1.000200] kernel: USERSPACE FAULT: tid=7",
+        ];
+        assert_eq!(check_init_logd_window(&init_logd_window(&body)).unwrap(), 5);
+        let err = check_init_logd_window("[0.1] INFO   [init] x").unwrap_err();
+        assert!(
+            format!("{err}").contains("no line of init-logd's own"),
+            "{err}"
+        );
+        let cut = "[0.200000] INFO   [init-logd] badge=1 registered name='init'\n";
+        let err = check_init_logd_window(cut).unwrap_err();
+        assert!(
+            format!("{err}").contains("reads \"handover complete"),
+            "{err}"
+        );
+    }
+
+    // Defect caught: the terminal's `ESC [ 0 m` inside one of init-logd's
+    // lines read as part of its text (#1861).
+    #[test]
+    fn a_control_byte_in_init_logd_window_fails()
+    {
+        let body = ["[    2.\u{1b}[0m409078] INFO   [svcmgr] PmuControl source deleted"];
+        let err = check_init_logd_window(&init_logd_window(&body)).unwrap_err();
+        assert!(
+            format!("{err}").contains("log line 4: a control byte at byte 7"),
+            "{err}"
+        );
+        let body = ["[2.409078] INFO   [svcmgr] PmuControl \u{1b}[0msource deleted"];
+        let err = check_init_logd_window(&init_logd_window(&body)).unwrap_err();
+        assert!(format!("{err}").contains("a control byte"), "{err}");
+    }
+
+    // Defect caught: another writer's bytes that hold no control byte, a
+    // line of their own or a line inside another, passing in the window.
+    #[test]
+    fn a_torn_line_in_init_logd_window_fails()
+    {
+        let err = check_init_logd_window(&init_logd_window(&["$ "])).unwrap_err();
+        assert!(format!("{err}").contains("not one console line"), "{err}");
+        let body = ["[1.000100] INFO   [svcmgr] reconc[1.000150] INFO   [vfsd] mounted"];
+        let err = check_init_logd_window(&init_logd_window(&body)).unwrap_err();
+        assert!(format!("{err}").contains("second line starts"), "{err}");
     }
 
     #[test]

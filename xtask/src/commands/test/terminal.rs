@@ -33,6 +33,12 @@
 //! exercises a built-in whose output and the shell's `$ ` prompt are asserted
 //! on serial.
 //!
+//! Once the rounds pass, the case checks init-logd's window of the boot's
+//! serial log (`whole_lines::check_init_logd_window`): the terminal writes
+//! the UART through the serial driver, and none of its bytes may reach it while
+//! init-logd still writes it directly (docs/console-model.md § Ownership
+//! across the boot lifecycle).
+//!
 //! A pure runner: it does not build, and stages only the GDB stub, which it
 //! removes again, repacking the disk images in the layout they had.
 //! `terminal.svc` ships in the default boot set, so a plain `cargo xtask build`
@@ -267,11 +273,17 @@ fn boot(ctx: &Context, args: &CaseArgs, layout: DiskLayout) -> Result<()>
         qemu_stdin,
         round: Round::Boot,
         transcript: String::new(),
+        log: String::new(),
         stub: None,
     };
     let driven = test
         .drive(&rx)
         .and_then(|()| test.passed())
+        .and_then(|()| {
+            crate::whole_lines::check_init_logd_window(&test.log)
+                .map(|_| ())
+                .context("terminal interactive test: init-logd's window holds a torn line")
+        })
         .map_err(|e| explain_exit(e, &mut child, stderr.as_mut()));
 
     let _ = child.kill();
@@ -296,6 +308,8 @@ struct Test<'a>
     round: Round,
     /// The serial lines since the current round started.
     transcript: String,
+    /// Every serial line of the boot.
+    log: String,
     /// The connection to the GDB stub, once it has attached.
     stub: Option<Stub>,
 }
@@ -342,6 +356,8 @@ impl Test<'_>
             }
             self.transcript.push_str(&line);
             self.transcript.push('\n');
+            self.log.push_str(&line);
+            self.log.push('\n');
             self.advance(&line)?;
         }
         Ok(())

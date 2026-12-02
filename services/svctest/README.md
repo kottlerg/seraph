@@ -35,6 +35,7 @@ services/svctest/
     ├── bootstrap.rs           # Decodes the creator-endpoint bootstrap rounds into `Caps`
     ├── runner.rs              # `Phase` type, per-phase log envelope, failure hooks, markers
     ├── reentry.rs             # argv-role dispatch into each phase module's child mode
+    ├── thread_util.rs         # Thread-control helpers shared across phase modules
     ├── arch/
     │   ├── mod.rs             # Arch dispatch: the one file with `cfg(target_arch)`
     │   ├── x86_64/mod.rs      # Register-file size and instruction-pointer offset

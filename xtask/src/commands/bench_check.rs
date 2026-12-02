@@ -146,8 +146,8 @@ pub(crate) fn write_file(path: &Path, content: &str) -> Result<()>
 }
 
 /// The environment the runs' counts depend on: the compiler and QEMU for an
-/// icount count; the host's CPU, kernel and accelerator settings too for a
-/// host-mode time.
+/// icount count; the host's CPU, kernel and accelerator settings, and the
+/// clocksource the runs' trailers record, too for a host-mode time.
 pub(crate) fn host_env(
     ctx: &BuildContext,
     mode: BenchMode,
@@ -187,6 +187,12 @@ pub(crate) fn host_env(
             ("host-cpu".to_string(), host_cpu()),
             ("host-kernel".to_string(), first_line("uname", &["-sr"])),
             ("accel".to_string(), accel_settings(accel)),
+            (
+                "clocksource".to_string(),
+                runs.first()
+                    .and_then(|r| r.clocksource.clone())
+                    .unwrap_or_else(|| "unknown".to_string()),
+            ),
         ]);
     }
     Ok(env)

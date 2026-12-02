@@ -211,7 +211,7 @@ pub fn serve(
         let Ok(job) = jobs.recv()
         else
         {
-            std::os::seraph::log!(error: "the work channel closed; exiting");
+            std::os::seraph::log!(critical: "the work channel closed; exiting");
             syscall::process_exit(1);
         };
         match job
@@ -337,12 +337,12 @@ impl HotplugServer
             let Some(slot) = hotplug::target(ns, &target)
             else
             {
-                std::os::seraph::log!(warn: "Notify({at}, {value:#x}) dropped: no such object");
+                std::os::seraph::log!(warn: "{at}: Notify({value:#x}) dropped: no such object");
                 continue;
             };
             if self.slots.holds(slot, event)
             {
-                std::os::seraph::log!(debug: "Notify({at}, {value:#x}) dropped: its slot holds it");
+                std::os::seraph::log!(debug: "{at}: Notify({value:#x}) dropped: its slot holds it");
                 continue;
             }
             let route = hotplug::route(
@@ -355,7 +355,7 @@ impl HotplugServer
                 Ok(route) => hotplug::port(route, |f| hotplug::secondary_bus(platform, f)),
                 Err(why) =>
                 {
-                    std::os::seraph::log!(warn: "Notify({at}, {value:#x}) dropped: {why:?}");
+                    std::os::seraph::log!(warn: "{at}: Notify({value:#x}) dropped: {why:?}");
                     continue;
                 }
             };
@@ -363,7 +363,7 @@ impl HotplugServer
             else
             {
                 std::os::seraph::log!(
-                    warn: "Notify({at}, {value:#x}) dropped: a bridge above it reads no bus"
+                    warn: "{at}: Notify({value:#x}) dropped: a bridge above it reads no bus"
                 );
                 continue;
             };
@@ -393,7 +393,7 @@ impl HotplugServer
                 {}
                 Held::NoMemory =>
                 {
-                    std::os::seraph::log!(warn: "Notify({at}, {value:#x}) dropped: no memory to hold it");
+                    std::os::seraph::log!(warn: "{at}: Notify({value:#x}) dropped: no memory to hold it");
                 }
             }
         }
@@ -627,7 +627,7 @@ fn watch(
             Err(e) =>
             {
                 std::os::seraph::log!(
-                    warn: "the SCI could not be taken (err={e}, mode {:#x})",
+                    warn: "the SCI could not be taken (err={e:#x}, mode={:#x})",
                     events.mode()
                 );
                 None
@@ -652,7 +652,7 @@ fn watch(
         let _ = syscall::irq_ack(events.sci());
         if let Err(e) = syscall::notification_wait(notification)
         {
-            std::os::seraph::log!(error: "waiting for the SCI failed (err={e}); exiting");
+            std::os::seraph::log!(error: "waiting for the SCI failed (err={e:#x}); exiting");
             return;
         }
     }

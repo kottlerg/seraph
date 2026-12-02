@@ -3070,7 +3070,7 @@ fn log_self_teardown(tcb: *mut crate::sched::thread::ThreadControlBlock, what: &
     if tf.is_null()
     {
         crate::kprintln!(
-            "sched: self-teardown deferred reclaim ({what}): tid={tid} (no trap frame)"
+            warn: "sched: self-teardown deferred reclaim, object={what} tid={tid} trap_frame=none"
         );
         return;
     }
@@ -3079,8 +3079,8 @@ fn log_self_teardown(tcb: *mut crate::sched::thread::ThreadControlBlock, what: &
     // SAFETY: tf non-null; it is the caller's saved userspace frame.
     let nr = unsafe { (*tf).syscall_nr() };
     crate::kprintln!(
-        "sched: self-teardown deferred reclaim ({what}): tid={tid} user_rip=0x{rip:x} \
-         syscall_nr={nr}"
+        warn: "sched: self-teardown deferred reclaim, object={what} tid={tid} user_rip={rip:#x} \
+               syscall_nr={nr}"
     );
 }
 

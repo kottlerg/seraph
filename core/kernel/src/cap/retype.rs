@@ -465,9 +465,9 @@ unsafe fn try_pop_subpage(
     if !subpage_link_ok(head, memory.size)
     {
         crate::kprintln_serial!(
-            "RETYPE SUBPAGE FREE-LIST CORRUPT: memory.base=0x{:x} size=0x{:x} bin={:?} head=0x{:x}",
+            warn: "retype: subpage free list corrupt, base={:#x} size={} bin={:?} head={:#x}",
             memory.base,
-            memory.size,
+            crate::klog::ByteSize(memory.size),
             bin,
             head
         );
@@ -482,9 +482,9 @@ unsafe fn try_pop_subpage(
     if !subpage_link_ok(next, memory.size)
     {
         crate::kprintln_serial!(
-            "RETYPE SUBPAGE FREE-LIST CORRUPT: memory.base=0x{:x} size=0x{:x} bin={:?} next=0x{:x}",
+            warn: "retype: subpage free list corrupt, base={:#x} size={} bin={:?} next={:#x}",
             memory.base,
-            memory.size,
+            crate::klog::ByteSize(memory.size),
             bin,
             next
         );
@@ -543,9 +543,9 @@ fn report_page_list_corrupt(memory: &MemoryObject, cur: u64, prev_end: u64)
     if !PAGE_LIST_CORRUPT_REPORTED.swap(true, Ordering::Relaxed)
     {
         crate::kprintln_serial!(
-            "RETYPE PAGE FREE-LIST CORRUPT: memory.base=0x{:x} size=0x{:x} cur=0x{:x} prev_end=0x{:x}",
+            warn: "retype: page free list corrupt, base={:#x} size={} cur={:#x} prev_end={:#x}",
             memory.base,
-            memory.size,
+            crate::klog::ByteSize(memory.size),
             cur,
             prev_end
         );

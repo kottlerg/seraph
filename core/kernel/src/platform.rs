@@ -21,6 +21,7 @@
 use boot_protocol::{BootInfo, KernelMmio, MemoryMapEntry, MemoryType, MmioAperture};
 use core::cell::UnsafeCell;
 
+use crate::klog::ByteSize;
 use crate::mm::{PAGE_SIZE, paging::phys_to_virt};
 use crate::{kprintln, kprintln_serial};
 
@@ -148,7 +149,7 @@ fn validate_apertures_inner(info: &'static BootInfo) -> ValidatedApertures
 
     if ap.count == 0
     {
-        kprintln!("mmio apertures: 0 validated (0 skipped)");
+        kprintln!("mmio: apertures validated, accepted=0 skipped=0");
         return ValidatedApertures::empty();
     }
 
@@ -193,7 +194,7 @@ fn validate_apertures_inner(info: &'static BootInfo) -> ValidatedApertures
 
     let counts = report_apertures(raw, mmap);
     kprintln!(
-        "mmio apertures: {} validated ({} skipped)",
+        "mmio: apertures validated, accepted={} skipped={}",
         counts.accepted,
         counts.skipped
     );
@@ -240,13 +241,14 @@ fn report_apertures(raw: &[MmioAperture], mmap: &[MemoryMapEntry]) -> ApertureCo
         if let Some(ram) = ram_overlap(entry, mmap)
         {
             kprintln_serial!(
-                "  aperture[{}]: range {:#x}+{:#x} intersects {:?} memory {:#x}+{:#x}, skipping",
+                warn: "mmio: aperture overlaps memory, index={} base={:#x} size={} memory_type={:?} \
+                       memory_base={:#x} memory_size={}",
                 i,
                 entry.phys_base,
-                entry.size,
+                ByteSize(entry.size),
                 ram.memory_type,
                 ram.physical_base,
-                ram.size
+                ByteSize(ram.size)
             );
             counts.skipped = counts.skipped.saturating_add(1);
             continue;
@@ -328,27 +330,27 @@ fn report_fault(index: usize, ap: &MmioAperture, fault: ApertureFault)
         ApertureFault::UnalignedBase =>
         {
             kprintln_serial!(
-                "  aperture[{}]: base {:#x} is not page-aligned, skipping",
+                warn: "mmio: aperture base not page-aligned, index={} base={:#x}",
                 index,
                 ap.phys_base
             );
         }
-        ApertureFault::EmptySize => kprintln!("  aperture[{}]: size is zero, skipping", index),
+        ApertureFault::EmptySize => kprintln!(warn: "mmio: aperture size zero, index={}", index),
         ApertureFault::UnalignedSize =>
         {
             kprintln_serial!(
-                "  aperture[{}]: size {:#x} is not page-aligned, skipping",
+                warn: "mmio: aperture size not page-aligned, index={} size={}",
                 index,
-                ap.size
+                ByteSize(ap.size)
             );
         }
         ApertureFault::Wraps =>
         {
             kprintln_serial!(
-                "  aperture[{}]: range {:#x}+{:#x} wraps u64, skipping",
+                warn: "mmio: aperture range wraps, index={} base={:#x} size={}",
                 index,
                 ap.phys_base,
-                ap.size
+                ByteSize(ap.size)
             );
         }
     }

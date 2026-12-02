@@ -256,7 +256,7 @@ pub unsafe fn init_bsp()
     APLIC_BASE.store(km.aplic.base, Ordering::Relaxed);
     APLIC_SOURCES.store(sources, Ordering::Relaxed);
     crate::kprintln!(
-        "aia: APLIC {} sources (MSI delivery), IMSIC {} identities per hart",
+        "aia: APLIC up, sources={} delivery=MSI imsic_identities={}",
         sources,
         IMSIC_IDS.load(Ordering::Relaxed)
     );

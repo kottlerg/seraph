@@ -339,7 +339,7 @@ mod live
         // SAFETY: as above.
         let pl0_ssp = unsafe { cpu::read_msr(IA32_PL0_SSP) };
         crate::kprintln_serial!(
-            "  cet: s_cet={:#x}  int_ssp_table={:#018x}  pl0_ssp={:#018x}",
+            emergency: "  cet: s_cet={:#x}  int_ssp_table={:#018x}  pl0_ssp={:#018x}",
             s_cet,
             table,
             pl0_ssp

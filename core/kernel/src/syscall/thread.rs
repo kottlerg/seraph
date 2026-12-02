@@ -785,7 +785,8 @@ unsafe fn warn_slow_drain(
         cur_tid
     });
     crate::kprintln!(
-        "kernel: sys_thread_stop spin >100ms target_tid={} state={} run_cpu={} cur_tid={}",
+        warn: "sched: spin over 100 ms, site=sys_thread_stop target_tid={} state={} run_cpu={} \
+               cur_tid={}",
         tid,
         OrHeld(st),
         run_cpu,

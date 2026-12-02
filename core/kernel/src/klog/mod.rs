@@ -31,9 +31,77 @@ use syscall::KLOG_STALL_MS;
 /// Bytes of the kernel log ring.
 pub const KLOG_RING_BYTES: usize = 16 * 1024;
 
-/// The severity every kernel line takes until the print sites carry their
-/// own (RFC 5424 informational).
-pub const LEVEL_INFO: u8 = 6;
+/// A kernel line's severity, as RFC 5424 numbers it and a record's level byte
+/// carries it (`syscall::KernelLogRecord::level`). The placement rule is
+/// services/logd/docs/ipc-interface.md § Levels. The kernel has no debug
+/// level: a line it writes directly passes no filter, so a debug line would
+/// show in every boot until a reader attaches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Level
+{
+    /// The system cannot go on.
+    Emergency = 0,
+    /// An operator must act now.
+    Alert = 1,
+    /// A component lost, with the system degrading around it.
+    Critical = 2,
+    /// A failure the kernel does not recover from in the part it concerns.
+    Error = 3,
+    /// An anomaly the kernel recovers from or degrades around.
+    Warn = 4,
+    /// A significant normal event, shown once.
+    Notice = 5,
+    /// Lifecycle a default boot shows once per event.
+    Info = 6,
+}
+
+impl Level
+{
+    /// The level a record's level byte holds; a byte past informational,
+    /// which the kernel never writes, reads as informational.
+    #[must_use]
+    pub fn of_record(byte: u8) -> Self
+    {
+        match byte
+        {
+            0 => Self::Emergency,
+            1 => Self::Alert,
+            2 => Self::Critical,
+            3 => Self::Error,
+            4 => Self::Warn,
+            5 => Self::Notice,
+            _ => Self::Info,
+        }
+    }
+}
+
+/// A byte count in the form a size takes in a log message: the largest binary
+/// unit that gives a whole number (docs/coding-standards.md § Log Messages),
+/// `4 KiB`, `261 MiB`, `3 B`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ByteSize(pub u64);
+
+impl core::fmt::Display for ByteSize
+{
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+    {
+        // Each unit is 1024 times the one before; EiB is the largest a `u64`
+        // reaches.
+        let mut value = self.0;
+        let mut unit = "B";
+        for larger in ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"]
+        {
+            if value == 0 || !value.is_multiple_of(1024)
+            {
+                break;
+            }
+            value /= 1024;
+            unit = larger;
+        }
+        write!(f, "{value} {unit}")
+    }
+}
 
 /// The ring, in words.
 const RING_WORDS: usize = KLOG_RING_BYTES / 8;
@@ -90,7 +158,7 @@ fn load_cursor() -> Cursor
 ///
 /// The line is formed under [`KLOG_LOCK`], straight into the ring or onto the
 /// console, so a `Display` implementation it formats must not print.
-pub fn print(sink: Sink, args: core::fmt::Arguments)
+pub fn print(level: Level, sink: Sink, args: core::fmt::Arguments)
 {
     // SAFETY: released below on every path; no lock that is taken under
     // KLOG_LOCK is held here (the console lock is only ever taken after it).
@@ -101,7 +169,7 @@ pub fn print(sink: Sink, args: core::fmt::Arguments)
         let mut w = RING.begin();
         let _ = core::fmt::Write::write_fmt(&mut w, args);
         let us = us.unwrap_or(0);
-        let seq = RING.commit(w, us, LEVEL_INFO);
+        let seq = RING.commit(w, us, level as u8);
         let mut c = load_cursor();
         c.on_append(seq, us);
         SINCE_US.store(c.since_us, Ordering::Relaxed);
@@ -112,7 +180,7 @@ pub fn print(sink: Sink, args: core::fmt::Arguments)
         // Written under KLOG_LOCK, so an attach (which takes it) finds no
         // line half written directly and no line both written and appended.
         // SAFETY: the console is initialised before any line is printed.
-        unsafe { crate::console::write_line(sink, us, args) };
+        unsafe { crate::console::write_line(sink, us, level, args) };
     }
     // SAFETY: paired with lock_raw above.
     unsafe { KLOG_LOCK.unlock_raw(saved) };
@@ -121,18 +189,18 @@ pub fn print(sink: Sink, args: core::fmt::Arguments)
 /// [`print`] for a userspace fault diagnostic, which written directly goes to
 /// the serial port only: the path of `kprintln_fault!`, as a function a
 /// register dump shared with kernel traps can take.
-pub fn print_fault(args: core::fmt::Arguments)
+pub fn print_fault(level: Level, args: core::fmt::Arguments)
 {
-    print(Sink::Serial, args);
+    print(level, Sink::Serial, args);
 }
 
 /// Print one line directly to the console, after the records no reader has
 /// acknowledged ([`flush`]). The path of `kprintln_direct!`.
-pub fn print_direct(args: core::fmt::Arguments)
+pub fn print_direct(level: Level, args: core::fmt::Arguments)
 {
     flush(FlushOut::Console);
     // SAFETY: the console is initialised before any line is printed.
-    unsafe { crate::console::write_line(Sink::Console, crate::console::now_us(), args) };
+    unsafe { crate::console::write_line(Sink::Console, crate::console::now_us(), level, args) };
 }
 
 /// Where [`flush`] writes.
@@ -162,15 +230,17 @@ pub enum FlushOut
 /// once can print a record twice.
 pub fn flush(out: FlushOut)
 {
-    flush_ring(&RING, &COMMITTED, &mut |us, args| emit(out, us, args));
+    flush_ring(&RING, &COMMITTED, &mut |us, level, args| {
+        emit(out, us, level, args);
+    });
 }
 
 /// [`flush`] of `ring` past the mark `committed`, each line given to `emit`
-/// with its timestamp.
+/// with its timestamp and its level.
 fn flush_ring<const W: usize>(
     ring: &Ring<W>,
     committed: &AtomicU64,
-    emit: &mut dyn FnMut(Option<u64>, core::fmt::Arguments<'_>),
+    emit: &mut dyn FnMut(Option<u64>, Level, core::fmt::Arguments<'_>),
 )
 {
     let mark = committed.load(Ordering::Acquire);
@@ -189,6 +259,7 @@ fn flush_ring<const W: usize>(
         {
             emit(
                 None,
+                Level::Warn,
                 format_args!("klog: flush stopped at a record being overwritten"),
             );
             break;
@@ -197,7 +268,11 @@ fn flush_ring<const W: usize>(
         {
             let line = text.get(..m.len).unwrap_or_default();
             let line = core::str::from_utf8(line).unwrap_or("<not UTF-8>");
-            emit(Some(m.us), format_args!("{line}"));
+            emit(
+                Some(m.us),
+                Level::of_record(m.level),
+                format_args!("{line}"),
+            );
             last = m.seq;
         }
         expect = Some(m.seq.wrapping_add(1));
@@ -207,14 +282,14 @@ fn flush_ring<const W: usize>(
 }
 
 /// Write one flushed line to `out`.
-fn emit(out: FlushOut, us: Option<u64>, args: core::fmt::Arguments)
+fn emit(out: FlushOut, us: Option<u64>, level: Level, args: core::fmt::Arguments)
 {
     match out
     {
         FlushOut::Console =>
         {
             // SAFETY: the console is initialised before any record exists.
-            unsafe { crate::console::write_line(Sink::Serial, us, args) };
+            unsafe { crate::console::write_line(Sink::Serial, us, level, args) };
         }
         FlushOut::Panic =>
         {
@@ -346,7 +421,7 @@ fn stall_check()
     if stalled
     {
         crate::kprintln!(
-            "klog: reader stalled at record {} for {} ms",
+            warn: "klog: reader stalled, record={} stalled_for={} ms",
             c.seen().saturating_add(1),
             now.saturating_sub(c.since_us) / 1000
         );
@@ -444,8 +519,8 @@ mod tests
 
     // Defect caught: a flush that prints a record the reader acknowledged,
     // drops one it did not, prints them out of order or without their
-    // timestamps, or leaves the mark below what it printed, so the next
-    // report prints them again.
+    // timestamps or their levels, or leaves the mark below what it printed,
+    // so the next report prints them again.
     #[test]
     fn a_flush_prints_the_unacknowledged_records_once_in_order()
     {
@@ -453,30 +528,76 @@ mod tests
         use std::string::{String, ToString};
         use std::vec::Vec;
         let ring = Ring::<RING_WORDS>::new();
-        for (text, us) in [("one", 10), ("two", 20), ("three", 30)]
+        for (text, us, level) in [
+            ("one", 10, Level::Info),
+            ("two", 20, Level::Warn),
+            ("three", 30, Level::Emergency),
+        ]
         {
             let mut w = ring.begin();
             let _ = core::fmt::Write::write_str(&mut w, text);
-            ring.commit(w, us, LEVEL_INFO);
+            ring.commit(w, us, level as u8);
         }
         let committed = AtomicU64::new(1);
-        let mut lines: Vec<(Option<u64>, String)> = Vec::new();
-        flush_ring(&ring, &committed, &mut |us, args| {
-            lines.push((us, args.to_string()));
+        let mut lines: Vec<(Option<u64>, Level, String)> = Vec::new();
+        flush_ring(&ring, &committed, &mut |us, level, args| {
+            lines.push((us, level, args.to_string()));
         });
         assert_eq!(
             lines,
             [
-                (Some(20), "two".to_string()),
-                (Some(30), "three".to_string())
+                (Some(20), Level::Warn, "two".to_string()),
+                (Some(30), Level::Emergency, "three".to_string())
             ]
         );
         assert_eq!(committed.load(Ordering::Relaxed), 3);
         lines.clear();
-        flush_ring(&ring, &committed, &mut |us, args| {
-            lines.push((us, args.to_string()));
+        flush_ring(&ring, &committed, &mut |us, level, args| {
+            lines.push((us, level, args.to_string()));
         });
         assert_eq!(lines, Vec::new());
+    }
+
+    // Defect caught: a record's level byte read back as another level, so a
+    // flushed line or a reader shows it at the wrong severity.
+    #[test]
+    fn a_level_survives_its_record_byte()
+    {
+        for level in [
+            Level::Emergency,
+            Level::Alert,
+            Level::Critical,
+            Level::Error,
+            Level::Warn,
+            Level::Notice,
+            Level::Info,
+        ]
+        {
+            assert_eq!(Level::of_record(level as u8), level);
+        }
+        assert_eq!(Level::of_record(7), Level::Info);
+    }
+
+    // Defect caught: a size printed in a unit that leaves a fraction, or in a
+    // smaller unit than a whole number allows.
+    #[test]
+    fn a_size_takes_the_largest_whole_binary_unit()
+    {
+        extern crate std;
+        use std::string::ToString;
+        for (bytes, text) in [
+            (0, "0 B"),
+            (3, "3 B"),
+            (1536, "1536 B"),
+            (4096, "4 KiB"),
+            (261 << 20, "261 MiB"),
+            (3 << 30, "3 GiB"),
+            ((1 << 30) + 4096, "262145 KiB"),
+            (1 << 60, "1 EiB"),
+        ]
+        {
+            assert_eq!(ByteSize(bytes).to_string(), text);
+        }
     }
 
     // Defect caught: the lock-free check in `forget_notification` clearing a

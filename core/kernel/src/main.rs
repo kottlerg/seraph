@@ -159,19 +159,19 @@ fn report_kaslr(flags: u32, image_base: u64, dm_base: u64)
 
     if flags & KASLR_DISABLED_BY_KNOB != 0
     {
-        kprintln!("kaslr: disabled by knob");
+        kprintln!(notice: "kaslr: disabled by knob");
     }
     else if flags & KASLR_IMAGE_RANDOMIZED != 0
     {
-        kprintln!("kaslr: image randomized ({source})");
+        kprintln!("kaslr: image randomized, entropy={source}");
     }
     else if flags & (KASLR_ENTROPY_FW_RNG | KASLR_ENTROPY_DTB_SEED) != 0
     {
-        kprintln!("kaslr: image at link base (fixed image; {source})");
+        kprintln!(warn: "kaslr: image at link base, reason=fixed-image entropy={source}");
     }
     else
     {
-        kprintln!("kaslr: image at link base (no kaslr entropy)");
+        kprintln!(warn: "kaslr: image at link base, reason=no-entropy");
     }
 
     if flags & KASLR_DM_RANDOMIZED != 0
@@ -180,7 +180,7 @@ fn report_kaslr(flags: u32, image_base: u64, dm_base: u64)
     }
     else if flags & KASLR_DM_WINDOW_LIMITED != 0
     {
-        kprintln!("kaslr: direct map at mode base (window limited)");
+        kprintln!(warn: "kaslr: direct map at mode base, reason=window-limited");
     }
     else
     {
@@ -275,6 +275,7 @@ pub extern "C" fn kernel_entry(boot_info: *const BootInfo) -> !
     // so the banner and the queryable version are guaranteed to stay in sync.
     let kver = ::syscall::KERNEL_VERSION;
     let (kmaj, kmin, kpat) = (kver >> 32, (kver >> 16) & 0xFFFF, kver & 0xFFFF);
+    // log-lint: allow(capitalised) the banner xtask/src/timing.rs matches
     kprintln!(
         "Seraph kernel v{}.{}.{} ({})",
         kmaj,
@@ -282,7 +283,6 @@ pub extern "C" fn kernel_entry(boot_info: *const BootInfo) -> !
         kpat,
         arch::current::ARCH_NAME
     );
-    kprintln!("Phase 1: Early Console");
     kprintln!("boot protocol v{}", info.version);
     report_kaslr(kaslr_flags, kaslr_image_base, kaslr_dm_base);
 
@@ -293,7 +293,6 @@ pub extern "C" fn kernel_entry(boot_info: *const BootInfo) -> !
     unsafe {
         arch::current::cpu::verify_baseline();
     }
-    kprintln!("baseline ok");
     // Run the boot CPU on the kernel's own segment descriptors (x86-64: the
     // BSP's GDT without its TSS, which Phase 5 adds; riscv64: no-op), so the
     // `#GP` a fault-tolerant MSR access of the step below recovers from is
@@ -329,7 +328,6 @@ pub extern "C" fn kernel_entry(boot_info: *const BootInfo) -> !
     // SAFETY: single-threaded boot phase; FRAME_ALLOCATOR static mut not
     // accessed elsewhere; mutable borrow is exclusive.
     let allocator = unsafe { &mut *core::ptr::addr_of_mut!(mm::FRAME_ALLOCATOR) };
-    kprintln!("Phase 2: Memory Map Parsing");
     mm::init::init_physical_memory(info);
     mm::init::print_memory_map(info);
 
@@ -502,11 +500,6 @@ unsafe fn kernel_entry_post_rebase(
     // direct physical map is active; framebuffer physical base from validated
     // BootInfo.
     unsafe { console::rebase_framebuffer(fb_phys) };
-    kprintln!("Phase 3: Kernel Page Tables");
-    // The direct-map base is a KASLR secret and the console mirrors to the
-    // userspace-visible framebuffer; report_kaslr already logged it on the
-    // serial-only path at Phase 1.
-    kprintln!("page tables active");
 
     // Populate the buddy allocator from the Phase-2 free ranges, less the
     // device tree blob; nothing allocates before this
@@ -534,7 +527,6 @@ unsafe fn kernel_entry_post_rebase(
     // and § Phase 7). `BOOT_TABLE_POOL` (the BSS seed of the Phase 3 tables) is
     // part of the kernel image and cannot be freed to buddy; its unused portion
     // is accepted waste.
-    kprintln!("Phase 4: Typed-Memory Cap Surface (no kernel heap)");
 
     // Cache `BootInfo.kernel_mmio` so Phase 5 arch hardware init can read
     // bootloader-discovered MMIO bases instead of compile-time defaults. This
@@ -632,14 +624,12 @@ unsafe fn kernel_entry_post_rebase(
     }
 
     // ── Phase 5: architecture hardware initialization ─────────────────────────
-    kprintln!("Phase 5: Architecture Hardware Initialisation");
     // SAFETY: single-threaded boot phase; direct map and per-CPU storage
     // active; called once during initialization; dependencies (Phases 2-4)
     // completed.
     unsafe {
         arch::current::interrupts::init(allocator);
     }
-    kprintln!("interrupts ok");
     // Size the IRQ routing table from the interrupt controllers the init above
     // discovered (x86-64: the I/O APICs' GSIs; riscv64: the APLIC's sources),
     // and allocate one delivery gate per boot CPU, before any line is routed or
@@ -678,7 +668,6 @@ unsafe fn kernel_entry_post_rebase(
     // `current_cpu()` (and thus the panic-context dump) is safe from here.
     #[cfg(not(test))]
     PANIC_DUMP_READY.store(true, core::sync::atomic::Ordering::Release);
-    kprintln!("percpu ok");
     // Report the boot CPU's extended-state save-area size, which sizes every
     // Thread slot (`sched::thread_slot`) and so the Phase 7 seed reserve:
     // x86-64 the XSAVE size of the components `interrupts::init` enabled,
@@ -735,7 +724,6 @@ unsafe fn kernel_entry_post_rebase(
     unsafe {
         arch::current::paging::verify_paging_extensions();
     }
-    kprintln!("paging-ext ok");
     // Choose the idle loop's wait (x86-64 MWAIT, riscv64 Zawrs WRS.NTO, where
     // every CPU has it) before any AP starts and any idle thread runs.
     #[cfg(not(test))]
@@ -756,7 +744,6 @@ unsafe fn kernel_entry_post_rebase(
         // allocator; called once before any tagged activate.
         unsafe { mm::tag_allocator::enable(hw_tags, boot_cpu_count as usize, allocator) };
     }
-    kprintln!("tagged-tlb ok");
     // Turn shadow stacks on for the BSP, decided in Phase 4, before the timer
     // enables interrupts: from here every return on this CPU is checked.
     // `enable` returns without a `ret`, and this function never returns, so
@@ -779,7 +766,6 @@ unsafe fn kernel_entry_post_rebase(
     unsafe {
         arch::current::syscall::init();
     }
-    kprintln!("syscall ok");
     // Enable preemption timer at 1 ms period (both architectures).
     // The slice lengths it times are in core/kernel/docs/scheduler.md
     // § Time Slice Policy.
@@ -790,7 +776,6 @@ unsafe fn kernel_entry_post_rebase(
     unsafe {
         arch::current::timer::init(1_000);
     }
-    kprintln!("timer ok");
     // Arm the BSP's hardlockup detector now that its timer runs: the x86-64
     // overflow period is set at the TSC rate `timer::init` took.
     #[cfg(not(test))]
@@ -856,7 +841,6 @@ unsafe fn kernel_entry_post_rebase(
     // Validate mmio_apertures from BootInfo before Phase 7 mints caps from
     // them. (kernel_mmio was cached in Phase 4 so Phase 5 arch init can
     // read it.)
-    kprintln!("Phase 6: Platform Resource Validation");
     // SAFETY: single-threaded boot Phase 6; first and only call.
     let mmio_apertures = unsafe { platform::validate_mmio_apertures(boot_info_phys) };
 
@@ -865,7 +849,6 @@ unsafe fn kernel_entry_post_rebase(
     // boot-provided hardware resources. `cspace_layout` is held `mut` so
     // the late-reclaim pass at the end of Phase 8 can append the AP
     // trampoline cap to its descriptor table before Phase 9 consumes it.
-    kprintln!("Phase 7: Capability System");
     let mut cspace_layout = cap::init_capability_system(mmio_apertures, boot_info_phys);
     kprintln!(
         "capability system initialised, {} slots populated",
@@ -878,7 +861,6 @@ unsafe fn kernel_entry_post_rebase(
     // APs are not yet started; sched::init initialises an idle TCB for every CPU
     // in the per-CPU storage allocated in Phase 4, so AP startup can call
     // sched::ap_enter without allocating.
-    kprintln!("Phase 8: Scheduler and SMP Bringup");
     // SAFETY: the single boot thread, once, after Phases 3 and 4;
     // boot_cpu_count is the count init_storage sized the slabs for.
     let cpu_count = unsafe { sched::init(boot_cpu_count) };
@@ -986,7 +968,7 @@ unsafe fn kernel_entry_post_rebase(
                 if !online
                 {
                     kprintln!(
-                        "smp: CPU {} (hardware id {:#x}) did not come online within {} ms",
+                        emergency: "smp: CPU did not come online, cpu={} hardware_id={:#x} waited={} ms",
                         cpu_idx,
                         hw_id,
                         AP_ONLINE_BUDGET_US / 1_000
@@ -995,7 +977,7 @@ unsafe fn kernel_entry_post_rebase(
                 }
             }
 
-            kprintln!("smp: all {} AP(s) online", ap_count);
+            kprintln!("smp: {} APs online", ap_count);
         }
 
         // Every CPU has recorded its core key: each AP before the APS_READY
@@ -1061,8 +1043,6 @@ unsafe fn kernel_entry_post_rebase(
     // kernel_entry is never invoked.
     #[cfg(not(test))]
     {
-        kprintln!("Phase 9: Init Creation and Scheduler Entry");
-
         if init_image.segment_count == 0 || init_image.entry_point == 0
         {
             fatal("Phase 9: init image missing or has no entry point");
@@ -1211,7 +1191,7 @@ unsafe fn kernel_entry_post_rebase(
                 );
             }
             kprintln!(
-                "init: aspace cap={} + {} memory caps",
+                "init: address space ready, aspace_cap={} memory_caps={}",
                 aspace_slot.get(),
                 seg_count,
             );
@@ -1264,7 +1244,7 @@ unsafe fn kernel_entry_post_rebase(
             let boot_device_in = boot_info_for_fb.boot_device;
             if let Err(defect) = boot_device_in.check()
             {
-                kprintln!("Phase 9: BootInfo.boot_device: {}", defect.as_str());
+                kprintln!(emergency: "bootinfo: boot_device malformed, {}", defect.as_str());
                 fatal("Phase 9: malformed BootInfo.boot_device");
             }
             let init_boot_device = init_protocol::InitBootDevice {
@@ -1449,7 +1429,7 @@ unsafe fn kernel_entry_post_rebase(
             }
 
             kprintln!(
-                "init: info at {:#x} ({} cap descriptors, {} pages)",
+                "init: InitInfo mapped, va={:#x} descriptors={} pages={}",
                 init_layout.init_info_va,
                 desc_count,
                 info_pages,
@@ -1596,10 +1576,10 @@ unsafe fn kernel_entry_post_rebase(
             (*info_ptr).kernel_reserved_bytes = kernel_reserved;
         }
         kprintln!(
-            "init: system_ram={} KiB, kernel_reserved={} KiB, pool={} KiB",
-            system_ram / 1024,
-            kernel_reserved / 1024,
-            cap::owns_memory_minted_bytes() / 1024,
+            "init: memory accounted, system_ram={} kernel_reserved={} pool={}",
+            klog::ByteSize(system_ram),
+            klog::ByteSize(kernel_reserved),
+            klog::ByteSize(cap::owns_memory_minted_bytes()),
         );
 
         // Every page Phase 8/9 consumes was reserved before the Phase-7 drain, so
@@ -1971,12 +1951,13 @@ unsafe fn kernel_entry_post_rebase(
             .load(core::sync::atomic::Ordering::Acquire);
         let kstack_bytes = u64::from(boot_cpu_count).saturating_mul(KERNEL_STACK_BYTES);
         kprintln!(
-            "ledger: caps_available={} KiB, seed_available={} KiB, kstack_total={} KiB ({} CPUs × {} KiB)",
-            cap_available_bytes / 1024,
-            seed_available_bytes / 1024,
-            kstack_bytes / 1024,
+            "ledger: at handoff, caps_available={} seed_available={} kstack_total={} cpus={} \
+             kstack={}",
+            klog::ByteSize(cap_available_bytes),
+            klog::ByteSize(seed_available_bytes),
+            klog::ByteSize(kstack_bytes),
             boot_cpu_count,
-            (sched::KERNEL_STACK_PAGES * mm::PAGE_SIZE / 1024) as u64,
+            klog::ByteSize((sched::KERNEL_STACK_PAGES * mm::PAGE_SIZE) as u64),
         );
 
         // Hand off to the scheduler. Never returns. APs are already
@@ -2185,7 +2166,7 @@ pub extern "C" fn kernel_entry_ap(cpu_id: u32, ist1_top: u64, ist2_top: u64) -> 
 /// permanently. Never returns.
 pub(crate) fn fatal(msg: &str) -> !
 {
-    kprintln_direct!("FATAL: {}", msg);
+    kprintln_direct!(emergency: "FATAL: {}", msg);
     arch::current::cpu::halt_loop();
 }
 
@@ -2234,7 +2215,7 @@ fn pie_rebase_init_image(mut image: boot_protocol::InitImage) -> boot_protocol::
     }
     else
     {
-        kprintln!("init: entropy unseeded; image bias degraded to window base");
+        kprintln!(warn: "init: image bias at window base, reason=entropy-unseeded");
         process_layout::IMAGE_WINDOW.base
     };
 
@@ -2258,7 +2239,7 @@ fn pie_rebase_init_image(mut image: boot_protocol::InitImage) -> boot_protocol::
 
     match mm::init_reloc::apply(segments, bias, image.rela_phys, image.rela_size)
     {
-        Ok(count) => kprintln!("init: PIE bias={:#x} ({} relocations)", bias, count),
+        Ok(count) => kprintln!("init: PIE bias={:#x} relocations={}", bias, count),
         Err(msg) => fatal(msg),
     }
 
@@ -2343,9 +2324,7 @@ unsafe fn panic_context_dump()
     {
         // SAFETY: panic path; lock-bypassing serial write.
         unsafe {
-            console::panic_write_fmt(format_args!(
-                "  context: cpu={cpu} (no current thread; backtrace skipped)\n"
-            ));
+            console::panic_write_fmt(format_args!("  context: cpu={cpu} thread=none\n"));
         }
         return;
     }
@@ -2480,9 +2459,7 @@ unsafe fn backtrace_scan(stack_top: u64)
     };
     // SAFETY: panic path; lock-bypassing serial write.
     unsafe {
-        console::panic_write_fmt(format_args!(
-            "  backtrace (kernel-text words on stack; addr2line offline):\n"
-        ));
+        console::panic_write_fmt(format_args!("  backtrace:\n"));
     }
     let text_words = (start..top)
         .step_by(8)

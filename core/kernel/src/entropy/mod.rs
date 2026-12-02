@@ -146,7 +146,10 @@ mod imp
         {
             pool::absorb(boot_seed);
             seeded = true;
-            crate::kprintln!("entropy: seeded from boot seed ({} bytes)", boot_seed.len());
+            crate::kprintln!(
+                "entropy: seeded from boot seed, {}",
+                crate::klog::ByteSize(boot_seed.len() as u64)
+            );
         }
 
         let hw_available = hw::hw_rng_available();
@@ -179,23 +182,23 @@ mod imp
             if health.trusted()
             {
                 seeded = true;
-                crate::kprintln!("entropy: seeded from hardware RNG ({words} words)");
+                crate::kprintln!("entropy: seeded from hardware RNG, {words} words");
             }
             else if seeded
             {
                 // The subsystem proceeds on the firmware boot seed absorbed
                 // above, plus jitter (core/kernel/docs/entropy.md § Health tests).
-                crate::kprintln!("entropy: hardware RNG not trusted; using boot seed and jitter");
+                crate::kprintln!(warn: "entropy: hardware RNG not trusted, sources=boot-seed,jitter");
             }
             else
             {
-                crate::kprintln!("entropy: hardware RNG not trusted; using jitter only");
+                crate::kprintln!(warn: "entropy: hardware RNG not trusted, sources=jitter");
             }
         }
 
         if !seeded && !hw_available
         {
-            crate::kprintln!("entropy: no seeded source; using jitter (graceful degradation)");
+            crate::kprintln!(warn: "entropy: no seeded source, sources=jitter");
         }
 
         boot_jitter_scrape();

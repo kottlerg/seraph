@@ -33,14 +33,14 @@
 //! `marker.len() - 1` bytes, so a marker that straddles the cut still
 //! matches; the marker line the gate then emits starts at the kept tail.
 //!
-//! Composition with `FilterWriter`: the gate sits **after** the filter
-//! (i.e. filter wraps inner; gate wraps filter). This ordering matters
-//! because the filter never modifies a Seraph-style ASCII marker line,
-//! so the gate's substring match remains correct, and bytes pre-gate
-//! are also screened for control sequences before being either dropped
-//! by the gate or passed through. A debug assertion in `LineGate::new`
-//! enforces the marker is plain ASCII with no `ESC` byte, locking in
-//! this invariant.
+//! Composition with `FilterWriter`: the gate wraps the filter (the
+//! filter wraps the host stdout), so QEMU's bytes reach the gate first.
+//! The gate matches the marker in the raw stream, which is correct
+//! because the marker line is plain ASCII, and every byte the gate
+//! passes is then screened for control sequences by the filter, whose
+//! end of stream the caller marks through `LineGate::get_mut`. A debug
+//! assertion in `LineGate::new` enforces the marker is plain ASCII with
+//! no `ESC` byte, locking in this invariant.
 
 use std::io::{self, Write};
 
@@ -91,6 +91,13 @@ impl<W: Write> LineGate<W>
             line: Vec::new(),
             opened: false,
         }
+    }
+
+    /// The wrapped writer, to end its stream once the gate's input has
+    /// ended (`FilterWriter::finish`).
+    pub fn get_mut(&mut self) -> &mut W
+    {
+        &mut self.inner
     }
 }
 

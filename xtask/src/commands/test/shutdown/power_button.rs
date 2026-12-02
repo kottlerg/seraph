@@ -127,6 +127,7 @@ fn launch(qemu_binary: &Path, ctx: &Context, args: &CaseArgs, sock: &Path) -> Re
         display: QemuDisplay::Headless,
         gdb: GdbMode::Off,
         qmp_socket: Some(sock),
+        qmp_wait: false,
         vmgenid_guid: Some("auto"),
         incoming: None,
         riscv_mmu: RiscvMmu::Sv48,

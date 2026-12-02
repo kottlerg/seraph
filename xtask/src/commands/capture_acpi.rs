@@ -174,6 +174,7 @@ pub fn run(ctx: &Context, args: &CaptureAcpiArgs) -> Result<()>
         display: QemuDisplay::Headless,
         gdb: GdbMode::Off,
         qmp_socket: Some(&sock),
+        qmp_wait: false,
         vmgenid_guid: vmgenid_guid(arch),
         incoming: None,
         riscv_mmu: RiscvMmu::Sv48,

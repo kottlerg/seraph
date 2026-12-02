@@ -30,17 +30,19 @@ const WINDOW_PAGES: u64 = 16;
 const PAGE_SIZE: u64 = 0x1000;
 
 /// Whether `slot` names a Memory cap that `InitInfo` identifies: a drained-RAM
-/// cap, a firmware-table cap (RSDP, DTB, ACPI region), or a boot-module cap.
+/// cap, a firmware-table cap (RSDP, DTB, ACPI region), the persistent-store
+/// cap, or a boot-module cap.
 /// The descriptor array's other Memory caps are the reclaim caps
 /// (`core/kernel/docs/initialization.md` § Phase 7 and § Phase 8); the RAM
-/// caps are checked separately, through the frame pool, and the firmware and
-/// module caps carry content by design.
+/// caps are checked separately, through the frame pool, and the firmware,
+/// persistent-store and module caps carry content by design.
 fn is_named_memory_cap(info: &InitInfo, slot: u64) -> bool
 {
     let in_range = |base: u64, count: u64| slot >= base && slot < base.saturating_add(count);
     in_range(info.memory_base, info.memory_count)
         || (info.acpi_rsdp_memory_cap != 0 && slot == info.acpi_rsdp_memory_cap)
         || (info.dtb_memory_cap != 0 && slot == info.dtb_memory_cap)
+        || (info.pstore_memory_cap != 0 && slot == info.pstore_memory_cap)
         || in_range(info.acpi_region_memory_base, info.acpi_region_memory_count)
         || crate::init_info::module_names(info)
             .iter()

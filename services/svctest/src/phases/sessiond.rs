@@ -348,10 +348,6 @@ fn sessiond_phase(caps: &Caps)
     session_life(operator, send, phase);
     session_stop(operator, send, phase);
     let _ = syscall::cap_delete(send);
-    std::os::seraph::log!(
-        "sessiond phase passed (gates; caps checked; a session ran, its job was stopped, its \
-         leader exited; a second session was stopped)"
-    );
 }
 
 /// The badge gates, and the refusal of an open under an unregistered nonce.

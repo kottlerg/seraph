@@ -32,6 +32,7 @@ mod firmware;
 mod framebuffer;
 mod memory_map;
 mod paging;
+mod pstore;
 mod rollback;
 mod secure_boot;
 mod signing;
@@ -57,8 +58,8 @@ use boot_firmware::seeds::Seeds;
 use boot_protocol::{
     BOOT_MODULE_NAME_LEN, BOOT_PROTOCOL_VERSION, BootDevice, BootInfo, BootModule, FramebufferInfo,
     InitImage, KernelMmio, MAX_CPUS, MAX_RECLAIM_RANGES, MemoryMapEntry, MemoryMapSlice,
-    MmioAperture, MmioApertureSlice, ModuleSlice, RECLAIM_FLAG_LATE, ReclaimRange, ReclaimSlice,
-    TRUST_STORE_MODULE, bundle,
+    MmioAperture, MmioApertureSlice, ModuleSlice, PstoreRegion, RECLAIM_FLAG_LATE, ReclaimRange,
+    ReclaimSlice, TRUST_STORE_MODULE, bundle,
 };
 use objsig::Role;
 
@@ -94,6 +95,20 @@ static NOKASLR_PATH: [u16; 20] = [
     b's' as u16, b'e' as u16, b'r' as u16, b'a' as u16, b'p' as u16,
     b'h' as u16, b'\\' as u16, b'n' as u16, b'o' as u16, b'k' as u16,
     b'a' as u16, b's' as u16, b'l' as u16, b'r' as u16, 0u16,
+];
+
+/// `\EFI\seraph\nopstore` as a NUL-terminated UTF-16 path: the presence of
+/// this file switches the persistent-store reservation off, with no variable
+/// read or written (staged by `cargo xtask mkdisk --knob nopstore`).
+// rustfmt::skip keeps the UTF-16 code units in rows of five, which rustfmt would
+// spread one per line.
+#[rustfmt::skip]
+static NOPSTORE_PATH: [u16; 21] = [
+    b'\\' as u16, b'E' as u16, b'F' as u16, b'I' as u16, b'\\' as u16,
+    b's' as u16, b'e' as u16, b'r' as u16, b'a' as u16, b'p' as u16,
+    b'h' as u16, b'\\' as u16, b'n' as u16, b'o' as u16, b'p' as u16,
+    b's' as u16, b't' as u16, b'o' as u16, b'r' as u16, b'e' as u16,
+    0u16,
 ];
 
 /// `\EFI\seraph\mapredo` as a NUL-terminated UTF-16 path — the presence of
@@ -654,6 +669,9 @@ unsafe fn boot_sequence(
         &mut unsafe { FirmwareVariables::new(ctx.st) },
         builtin.security_floor(),
     )?;
+    // SAFETY: ctx.esp_root is a valid FAT directory handle; ctx.st and ctx.bs
+    // are valid pre-exit.
+    let pstore = unsafe { step2a_reserve_pstore(&ctx) };
     // SAFETY: ctx.bs is valid pre-exit.
     let workspace = unsafe { TrustWorkspace::allocate(&ctx, &builtin)? };
     // SAFETY: ctx.esp_root is a valid FAT directory handle.
@@ -753,6 +771,7 @@ unsafe fn boot_sequence(
             &uefi_map,
             snapshot,
             &page_table,
+            pstore,
         )?;
     }
     // Scrub the bootloader's own copies of the KASLR entropy words
@@ -1962,6 +1981,30 @@ unsafe fn nokaslr_override(ctx: &UefiContext) -> KaslrOverride
     }
 }
 
+/// Reserve the persistent-store region (`pstore::reserve`) unless the
+/// `\EFI\seraph\nopstore` knob is present; the first allocation of the boot
+/// after the entry memory-map snapshot's buffer, so that no other allocation
+/// of this boot has taken the base an earlier boot recorded.
+///
+/// # Safety
+/// `ctx.esp_root` must be a valid ESP root directory handle, and `ctx.st`
+/// and `ctx.bs` valid before `ExitBootServices`.
+unsafe fn step2a_reserve_pstore(ctx: &UefiContext) -> PstoreRegion
+{
+    // SAFETY: caller contract; the path is NUL-terminated UTF-16.
+    if unsafe { knob_present(ctx, &NOPSTORE_PATH, "\\EFI\\seraph\\nopstore") }
+    {
+        bprintln!("[--------] boot: pstore: switched off by the nopstore knob");
+        return PstoreRegion::NONE;
+    }
+    // SAFETY: ctx.st and ctx.bs are valid pre-exit (caller contract), and
+    // both values are dropped at the end of the statement.
+    pstore::reserve(
+        &mut unsafe { FirmwareVariables::new(ctx.st) },
+        &mut unsafe { pstore::FirmwareFrames::new(ctx.bs) },
+    )
+}
+
 /// Whether the presence-only knob file at `path` (NUL-terminated UTF-16,
 /// named `name` in logs) exists on the ESP. A failed open reads as an absent
 /// knob; the handle of a successful one is closed at once.
@@ -2630,6 +2673,7 @@ unsafe fn step9_populate_boot_info(
     uefi_map: &uefi::MemoryMapResult,
     snapshot: Snapshot,
     page_table: &arch::current::BootPageTable,
+    pstore: PstoreRegion,
 ) -> Result<(), BootError>
 {
     bprintln!("[--------] boot: step 9/10: populate BootInfo");
@@ -3072,6 +3116,7 @@ unsafe fn step9_populate_boot_info(
                 direct_map_base,
                 kaslr_flags,
                 boot_device: *boot_device,
+                pstore,
             },
         );
     }

@@ -234,8 +234,8 @@ fn spin_load(probe_cpu: u32, cpus: u64) -> (Probe, Rate)
         (probed, blocks)
     });
     std::os::seraph::log!(
-        "fair_load: fair-load-spin: {LOAD_THREADS} spinners ran {blocks} blocks; the witness, \
-         {SPINNERS_ON_PROBE_CPU} on CPU {probe_cpu}, took {} steps in {} us",
+        "fair_load: spin load, spinners={LOAD_THREADS} blocks={blocks} probe_cpu={probe_cpu} \
+         probe_cpu_spinners={SPINNERS_ON_PROBE_CPU} witness_steps={} took={} us",
         probed.1.steps,
         probed.1.over.as_micros()
     );
@@ -296,8 +296,7 @@ fn judge(probe: &Probe, rate: &Rate, quiet_median: Duration)
         let expected = expected_steps(rate, took);
         let miss = advanced.saturating_mul(MISS_SHARE) >= expected;
         std::os::seraph::log!(
-            "fair_load: a timed call took {} us; the witness advanced {advanced} of the \
-             {expected} steps its rate gives: {}",
+            "fair_load: timed call took {} us, advanced={advanced} expected={expected} cause={}",
             took.as_micros(),
             if miss
             {
@@ -356,7 +355,7 @@ fn report(what: &str, probe: &Probe)
     for (service, took) in [("timed", &probe.timed), ("logd", &probe.logd)]
     {
         std::os::seraph::log!(
-            "fair_load: {what}: {service} calls {} median {} us p90 {} us p99 {} us slowest {} us",
+            "fair_load: {what}: {service} calls={} median={} us p90={} us p99={} us slowest={} us",
             took.len(),
             quantile(took, 50).as_micros(),
             quantile(took, 90).as_micros(),
@@ -456,7 +455,7 @@ fn run_load(load: &Load) -> !
         (blocks, calls)
     });
     std::os::seraph::log!(
-        "fair_load: {}: {} spinners ran {blocks} blocks, {} callers made {calls} calls",
+        "fair_load: {}: spinners={} blocks={blocks} callers={} calls={calls}",
         load.role,
         load.spinners,
         load.callers

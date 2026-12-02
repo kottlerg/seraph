@@ -674,7 +674,7 @@ pub fn sys_mmio_map(tf: UserFrame) -> Result<u64, SyscallError>
         readable: true,
         writable,
         executable: false,
-        uncacheable: true,
+        cache: crate::mm::paging::CacheMode::Uncacheable,
     };
     let grant = LeafGrant::of(page_flags);
 

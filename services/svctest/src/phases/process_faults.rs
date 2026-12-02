@@ -41,7 +41,7 @@ pub fn stack_overflow_phase(_: &Caps)
         .expect("spawn program-modes stackoverflow failed");
 
     let id = child.process_handle();
-    std::os::seraph::log!("spawned program-modes stackoverflow handle={id:#x}");
+    std::os::seraph::log!("spawned program-modes stackoverflow handle={id}");
 
     let status = child.wait().expect("stackoverflow wait failed");
     std::os::seraph::log!("stackoverflow exited: {status}");
@@ -77,10 +77,8 @@ pub fn stack_overflow_phase(_: &Caps)
             exit_reason, raw,
             "auto-reap exit_reason {exit_reason:#x} does not match spawner-observed {raw:#x}"
         );
-        std::os::seraph::log!("auto_reap_fault (EXITED) passed");
+        std::os::seraph::log!("stack_overflow: auto_reap passed");
     }
-
-    std::os::seraph::log!("stack_overflow phase passed (exit_reason={raw:#x})");
 }
 
 /// `PT_GNU_RELRO` enforcement (#39): a write into `.data.rel.ro` must fault.
@@ -115,6 +113,4 @@ pub fn relro_write_phase(_: &Caps)
         (EXIT_FAULT_BASE..EXIT_KILLED).contains(&raw),
         "expected fault exit_reason in 0x1000..0x2000, got {raw:#x}"
     );
-
-    std::os::seraph::log!("relro_write phase passed (exit_reason={raw:#x})");
 }

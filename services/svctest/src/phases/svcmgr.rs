@@ -113,7 +113,6 @@ fn svcmgr_worker_fault_restart_phase(_caps: &Caps)
         "svcmgr_worker_fault_restart: the same instance answered after its worker faulted"
     );
     let _ = syscall::cap_delete(fixture);
-    std::os::seraph::log!("svcmgr worker-fault-restart phase passed (restarted instance answered)");
 }
 
 /// The boot-fault fixture's token, which an instance that finds it removes
@@ -193,10 +192,6 @@ fn svcmgr_boot_death_phase(_caps: &Caps)
 
     write_token();
     let _ = syscall::cap_delete(fixture);
-    std::os::seraph::log!(
-        "svcmgr boot-death phase passed (deaths before the bootstrap request routed on the \
-         first launch and a restart)"
-    );
 }
 
 /// The name the one-shot fixture provides.
@@ -259,9 +254,6 @@ fn svcmgr_one_shot_death_phase(caps: &Caps)
     );
     let _ =
         super::logd_restart::await_line_after(caps.logd_query, ONE_SHOT_LINES[1], died_us, phase);
-    std::os::seraph::log!(
-        "svcmgr one-shot-death phase passed (death of a restart = never service logged, no restart)"
-    );
 }
 
 /// Whether the file at `path` is there; a stat error other
@@ -731,7 +723,7 @@ fn svcmgr_stop_service_phase(caps: &Caps)
     }
     if !staged
     {
-        std::os::seraph::log!("svcmgr stop-service gates and refusals passed");
+        std::os::seraph::log!("svcmgr_stop_service: gates and refusals passed");
         fixtures::skip(phase, Fixture::CrasherWorker);
         return;
     }
@@ -758,10 +750,6 @@ fn svcmgr_stop_service_phase(caps: &Caps)
         "{phase}: STOP_CANDIDATE of the stopped instance's key replied {label:#x}"
     );
     let _ = syscall::cap_delete(fixture);
-    std::os::seraph::log!(
-        "svcmgr stop-service phase passed (gates, refusals, sources, crasher-worker stopped and \
-         restarted)"
-    );
 }
 
 /// The recipe's fifth and sixth seeds (`vfsd.mount`, `vfsd.deny`) fill
@@ -781,7 +769,6 @@ fn svcmgr_second_seed_round_phase(caps: &Caps)
              name unresolved"
         );
     }
-    std::os::seraph::log!("svcmgr second-seed-round phase passed (slots 4 and 5 present)");
 }
 
 /// The registry SEND procmgr installed in svctest's `ProcessInfo`, and the
@@ -818,7 +805,6 @@ fn svcmgr_handover_refused_phase(_caps: &Caps)
         "svcmgr HANDOVER_COMPLETE after the handover must reply UNAUTHORIZED (got {:#x})",
         reply.label
     );
-    std::os::seraph::log!("svcmgr handover-refused phase passed (UNAUTHORIZED reply)");
 }
 
 /// `PUBLISH_ENDPOINT` through the per-process SEND must fail the
@@ -841,7 +827,6 @@ fn svcmgr_publish_gate_phase(_caps: &Caps)
         "svcmgr PUBLISH_ENDPOINT through the per-process SEND must reply UNAUTHORIZED (got {:#x})",
         reply.label
     );
-    std::os::seraph::log!("svcmgr publish-gate phase passed (UNAUTHORIZED reply)");
 }
 
 /// The SEND svcmgr publishes under `svcmgr` must be badged and lack
@@ -906,7 +891,6 @@ fn svcmgr_published_send_badged_phase(_caps: &Caps)
         ipc::svcmgr_errors::UNAUTHORIZED,
         "PUBLISH_ENDPOINT through the published svcmgr SEND must reply UNAUTHORIZED (got {publish_label:#x})"
     );
-    std::os::seraph::log!("svcmgr published-send phase passed (badged, no PUBLISH_AUTHORITY)");
 }
 
 /// Calls of one stray-cap case. Each call through a svcmgr that kept the
@@ -1031,10 +1015,6 @@ fn svcmgr_stray_cap_flood_phase(caps: &Caps)
             }
         }
     }
-    std::os::seraph::log!(
-        "svcmgr stray-cap phase passed ({} cases, {STRAY_CAP_CALLS} calls each)",
-        STRAY_CAP_CASES.len()
-    );
 }
 
 /// The names `svcmgr_seed_only_names_refused_phase` checks `QUERY_ENDPOINT`
@@ -1166,9 +1146,4 @@ fn svcmgr_seed_only_names_refused_phase(caps: &Caps)
             let _ = syscall::cap_delete(cap);
         }
     }
-    std::os::seraph::log!(
-        "svcmgr seed-only phase passed ({} refused, {} public resolved)",
-        SEED_ONLY_NAMES.len(),
-        PUBLIC_NAMES.len()
-    );
 }

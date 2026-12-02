@@ -166,11 +166,13 @@ pub fn sys_mem_map(tf: UserFrame) -> Result<u64, SyscallError>
     }
 
     let (writable, executable) = permissions?;
+    // The memory type is each frame's own (`PageFlags::for_frame`), set in the
+    // mapping loop.
     let page_flags = PageFlags {
         readable: true,
         writable,
         executable,
-        uncacheable: false,
+        cache: crate::mm::paging::CacheMode::WriteBack,
     };
     // Each leaf records the cap's Write and Execute, whatever `prot_bits`
     // asked for: the most a later SYS_MEM_PROTECT may make of it, and what a
@@ -219,7 +221,7 @@ pub fn sys_mem_map(tf: UserFrame) -> Result<u64, SyscallError>
         // SAFETY: virt is in user range (validated above); phys is a 4 KiB-aligned
         // frame of a Memory cap confirmed by the kernel at capability creation;
         // aso wraps aspace, both resolved from the same capability.
-        unsafe { aspace.map_page_pooled(virt, phys, page_flags, grant, aso) }
+        unsafe { aspace.map_page_pooled(virt, phys, page_flags.for_frame(phys), grant, aso) }
             .map_err(|()| SyscallError::OutOfMemory)?;
     }
 
@@ -528,7 +530,7 @@ pub fn sys_mem_protect(tf: UserFrame) -> Result<u64, SyscallError>
         readable: true,
         writable,
         executable,
-        uncacheable: false,
+        cache: crate::mm::paging::CacheMode::WriteBack,
     };
 
     // SAFETY: caller_cspace validated; lookup_cap checks tag and rights.

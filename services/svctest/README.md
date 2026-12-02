@@ -531,6 +531,16 @@ once it has registered a name, a line with it accepted; the phase requires logd'
 child to hold the two accepted lines alone. Last, it runs the `logd_death_forward` check again,
 against the new instance's fresh table and the death queue it registered.
 
+Every logd query svctest makes through `caps[6]`, and every stream send of the
+`logd-name-probe-child` and `logd-reclaim-child`, is bounded by `LOGD_CALL_BOUND` (5 s): a query
+not answered within it fails, and a child whose send is not answered within it exits with a code of
+its own, which the phase names. The `logd_reserve` and `logd_restart` phases' waits for the new
+instance take a failed read as a logd not yet serving and read again until their 30 s bound, then
+fail naming whether `LIST_PROCESSES` lists a next instance, and the last failed read, so svctest
+reaches its failure line and its shutdown request whatever logd does. The `logd_call_bound` phase,
+before both, requires an unanswered query to fail within the bound: it queries an endpoint svctest
+holds the receive side of and never receives on.
+
 The `logd_reserve` phase, just before it, skips when the staged fixture set does not declare
 `memhog`. It requires logd's budget node to be a system-reserve node, as logd's recipe's
 `reserve = yes` makes it ([`.svc` Service Definitions](../svcmgr/docs/service-definitions.md) §

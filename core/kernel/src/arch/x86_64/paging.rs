@@ -38,7 +38,7 @@ pub use boot_protocol::x86_paging::PagingDepth;
 use boot_protocol::x86_paging::next_level_boundary;
 use boot_protocol::x86_paging::table_index;
 
-use crate::mm::paging::{LeafGrant, PageFlags, PagingError, PoolState, UserAccess};
+use crate::mm::paging::{CacheMode, LeafGrant, PageFlags, PagingError, PoolState, UserAccess};
 
 // ── PTE bit constants ─────────────────────────────────────────────────────────
 
@@ -49,11 +49,12 @@ const WRITABLE: u64 = 1 << 1;
 /// User/Supervisor — 1 makes the entry reachable from ring 3; a user page needs
 /// it in its leaf and in every table entry on the walk to it.
 const USER: u64 = 1 << 2;
-/// Page Write-Through — used with PCD to select strong uncacheable memory type.
+/// Page Write-Through — alone it selects PAT entry 1, write-through (WT); with
+/// PCD, PAT entry 3, strong uncacheable (UC), under the power-on PAT layout
+/// that `cpu::establish_memory_types` holds every CPU to.
 const PWT: u64 = 1 << 3;
 /// Page Cache Disable — with PWT clear it selects UC- (PAT entry 2); combined
-/// with PWT it selects strong UC (PAT entry 3) under the power-on default PAT,
-/// which the kernel does not reprogram.
+/// with PWT it selects strong UC (PAT entry 3) under the power-on PAT layout.
 const PCD: u64 = 1 << 4;
 /// Accessed (A) — the processor sets it on the first access through a leaf;
 /// the kernel pre-sets it in every leaf it builds, as on RISC-V, so a leaf the
@@ -85,6 +86,38 @@ const GRANT_WRITE: u64 = 1 << 52;
 const GRANT_EXECUTE: u64 = 1 << 53;
 /// Mask extracting the physical page number from bits \[51:12\].
 const PHYS_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+
+/// The PWT and PCD bits of a leaf of memory type `cache`, under the power-on
+/// PAT layout (`cpu::establish_memory_types`): none for write-back (entry 0),
+/// PWT for write-through (entry 1), and PCD|PWT for strong uncacheable
+/// (entry 3), which MMIO mappings need.
+const fn memory_type_bits(cache: CacheMode) -> u64
+{
+    match cache
+    {
+        CacheMode::WriteBack => 0,
+        CacheMode::WriteThrough => PWT,
+        CacheMode::Uncacheable => PCD | PWT,
+    }
+}
+
+/// The memory type a leaf's PWT and PCD bits select under the power-on PAT
+/// layout: PCD set, with PWT (UC) or without (UC-), is uncacheable.
+const fn memory_type_of(pte: u64) -> CacheMode
+{
+    if pte & PCD != 0
+    {
+        CacheMode::Uncacheable
+    }
+    else if pte & PWT != 0
+    {
+        CacheMode::WriteThrough
+    }
+    else
+    {
+        CacheMode::WriteBack
+    }
+}
 
 // ── PageTableEntry ────────────────────────────────────────────────────────────
 
@@ -130,13 +163,7 @@ impl PageTableEntry
         {
             bits |= NO_EXECUTE;
         }
-        if flags.uncacheable
-        {
-            // PCD|PWT selects PAT entry 3, the strong uncacheable (UC) memory type
-            // under the power-on default PAT (the kernel does not reprogram
-            // IA32_PAT). Required for MMIO mappings.
-            bits |= PCD | PWT;
-        }
+        bits |= memory_type_bits(flags.cache);
         Self(bits)
     }
 
@@ -168,12 +195,9 @@ impl PageTableEntry
         {
             bits |= NO_EXECUTE;
         }
-        if flags.uncacheable
-        {
-            // For large pages, bit 12 in the PDE is the PAT bit, but PCD|PWT
-            // still select the strong UC type when PAT is in default config.
-            bits |= PCD | PWT;
-        }
+        // A large leaf's PAT bit is bit 12, which stays clear, so PCD and PWT
+        // select the same entries as in a 4 KiB leaf.
+        bits |= memory_type_bits(flags.cache);
         Self(bits)
     }
 
@@ -1614,7 +1638,7 @@ const DIRECT_RAM: PageFlags = PageFlags {
     readable: true,
     writable: true,
     executable: false,
-    uncacheable: false,
+    cache: CacheMode::WriteBack,
 };
 
 /// Fill `table` with the 512 4 KiB direct-map entries of the 2 MiB chunk at
@@ -1920,7 +1944,7 @@ const KEPT_BY_PROTECT: u64 = MEMORY_TYPE | GRANT_WRITE | GRANT_EXECUTE;
 /// asks for write or execute that `prior`'s grant lacks.
 ///
 /// The new leaf keeps `prior`'s frame, grant and memory type, whatever
-/// `flags.uncacheable` says: an uncacheable device leaf of `SYS_MMIO_MAP`
+/// `flags.cache` says: an uncacheable device leaf of `SYS_MMIO_MAP`
 /// stays uncacheable, which `SYS_THREAD_READ_MEM` and `SYS_THREAD_WRITE_MEM`
 /// rely on to refuse device memory (`AddressSpace::copy_user_bytes`), and the
 /// grant stays what the installing capability carried.
@@ -2127,8 +2151,9 @@ fn pte_permits_user_access(pte: u64, access: UserAccess) -> bool
 /// The access a user leaf PTE (from [`translate_user_page`]) grants, or
 /// `None` when it is not present or not user-accessible. `readable` is always
 /// set, since x86-64 has no read-disable bit; `executable` is NX clear; and
-/// `uncacheable` is PCD or PWT set, a memory type other than write-back under
-/// the power-on PAT the kernel keeps.
+/// `cache` reads PWT and PCD back under the power-on PAT layout the kernel
+/// holds (`memory_type_bits`): PWT alone is write-through, and PCD, with PWT
+/// or without (UC-), uncacheable.
 pub fn user_leaf_flags(pte: u64) -> Option<PageFlags>
 {
     if pte & PRESENT == 0 || pte & USER == 0
@@ -2139,7 +2164,7 @@ pub fn user_leaf_flags(pte: u64) -> Option<PageFlags>
         readable: true,
         writable: pte & WRITABLE != 0,
         executable: pte & NO_EXECUTE == 0,
-        uncacheable: pte & (PCD | PWT) != 0,
+        cache: memory_type_of(pte),
     })
 }
 
@@ -2288,7 +2313,7 @@ mod tests
             readable: true,
             writable: false,
             executable: true,
-            uncacheable: false,
+            cache: CacheMode::WriteBack,
         };
         let pte = PageTableEntry::new_page(0x2000, flags);
         assert!(pte.is_present());
@@ -2303,7 +2328,7 @@ mod tests
             readable: true,
             writable: true,
             executable: false,
-            uncacheable: false,
+            cache: CacheMode::WriteBack,
         };
         let pte = PageTableEntry::new_page(0x3000, flags);
         assert!(pte.is_present());
@@ -2318,11 +2343,59 @@ mod tests
             readable: true,
             writable: false,
             executable: false,
-            uncacheable: true,
+            cache: CacheMode::Uncacheable,
         };
         let pte = PageTableEntry::new_page(0x4000, flags);
         assert!(pte.0 & PCD != 0, "PCD must be set for uncacheable");
         assert!(pte.0 & PWT != 0, "PWT must be set for uncacheable");
+    }
+
+    // Defect caught: an encoder whose PWT and PCD bits select, under the
+    // IA32_PAT layout every CPU is held to, another type than the one asked
+    // for (a write-back RAM leaf made uncacheable, an MMIO leaf cached).
+    #[test]
+    fn each_memory_type_selects_its_entry_of_the_pat_layout()
+    {
+        /// The PAT memory-type encodings (Intel SDM Vol. 3A, PAT).
+        const WB: u64 = 6;
+        const WT: u64 = 4;
+        const UC: u64 = 0;
+        for (cache, want) in [
+            (CacheMode::WriteBack, WB),
+            (CacheMode::WriteThrough, WT),
+            (CacheMode::Uncacheable, UC),
+        ]
+        {
+            let bits = memory_type_bits(cache);
+            let index = u64::from(bits & PWT != 0) | (u64::from(bits & PCD != 0) << 1);
+            let entry = (super::super::cpu::PAT_LAYOUT >> (index * 8)) & 0xFF;
+            assert_eq!(entry, want, "{cache:?}");
+        }
+    }
+
+    // Defect caught: a write-through leaf encoded with PCD (an uncached type,
+    // a slower log path) or without PWT (write-back, whose stores a reset
+    // loses in the caches), in a 4 KiB or a 2 MiB leaf.
+    #[test]
+    fn write_through_sets_pwt_alone_in_both_leaf_sizes()
+    {
+        let flags = PageFlags {
+            readable: true,
+            writable: true,
+            executable: false,
+            cache: CacheMode::WriteThrough,
+        };
+        for pte in [
+            PageTableEntry::new_page(0x4000, flags),
+            PageTableEntry::new_large_page(0x20_0000, flags),
+        ]
+        {
+            assert_eq!(pte.0 & (PCD | PWT), PWT);
+        }
+        assert_eq!(
+            memory_type_of(PageTableEntry::new_page(0x4000, flags).0),
+            CacheMode::WriteThrough
+        );
     }
 
     #[test]
@@ -2332,7 +2405,7 @@ mod tests
             readable: true,
             writable: false,
             executable: false,
-            uncacheable: false,
+            cache: CacheMode::WriteBack,
         };
         let pte = PageTableEntry::new_page(0x4000, flags);
         assert_eq!(pte.0 & PCD, 0, "PCD must be clear for cacheable");
@@ -2346,7 +2419,7 @@ mod tests
             readable: true,
             writable: true,
             executable: false,
-            uncacheable: false,
+            cache: CacheMode::WriteBack,
         };
         let pte = PageTableEntry::new_large_page(0x20_0000, flags);
         assert!(pte.0 & LARGE_PAGE != 0);
@@ -2359,7 +2432,7 @@ mod tests
             readable: true,
             writable: true,
             executable: false,
-            uncacheable: false,
+            cache: CacheMode::WriteBack,
         };
         assert!(PageTableEntry::new_page(0x3000, flags).0 & ACCESSED != 0);
         assert!(PageTableEntry::new_large_page(0x20_0000, flags).0 & ACCESSED != 0);
@@ -2504,13 +2577,15 @@ mod tests
         assert!(user_leaf_flags(PRESENT | WRITABLE).is_none());
         assert!(user_leaf_flags(USER | WRITABLE).is_none());
         let rx = user_leaf_flags(PRESENT | USER).unwrap();
-        assert!(rx.readable && rx.executable && !rx.writable && !rx.uncacheable);
+        assert!(rx.readable && rx.executable && !rx.writable && rx.cache == CacheMode::WriteBack);
         let rw = user_leaf_flags(PRESENT | USER | WRITABLE | NO_EXECUTE).unwrap();
         assert!(rw.writable && !rw.executable);
         let uc = user_leaf_flags(PRESENT | USER | NO_EXECUTE | PCD | PWT).unwrap();
-        assert!(uc.uncacheable);
+        assert_eq!(uc.cache, CacheMode::Uncacheable);
+        let uc_minus = user_leaf_flags(PRESENT | USER | NO_EXECUTE | PCD).unwrap();
+        assert_eq!(uc_minus.cache, CacheMode::Uncacheable);
         let wt = user_leaf_flags(PRESENT | USER | NO_EXECUTE | PWT).unwrap();
-        assert!(wt.uncacheable);
+        assert_eq!(wt.cache, CacheMode::WriteThrough);
     }
 
     // Defect caught: a protect that rebuilt the leaf from its new rights alone
@@ -2525,29 +2600,32 @@ mod tests
             readable: true,
             writable: false,
             executable: false,
-            uncacheable: false,
+            cache: CacheMode::WriteBack,
         };
         let device_flags = PageFlags {
             writable: true,
-            uncacheable: true,
+            cache: CacheMode::Uncacheable,
             ..read_only
         };
         let device = new_user_leaf(phys, device_flags, LeafGrant::of(device_flags)).0;
         let protected = protected_leaf(device, read_only).unwrap();
         let flags = user_leaf_flags(protected).unwrap();
-        assert!(flags.uncacheable && !flags.writable);
+        assert!(flags.cache == CacheMode::Uncacheable && !flags.writable);
         assert_eq!(PageTableEntry(protected).phys_addr(), phys);
 
         let ram = new_user_leaf(phys, read_only, LeafGrant::default()).0;
         let protected = protected_leaf(
             ram,
             PageFlags {
-                uncacheable: true,
+                cache: CacheMode::Uncacheable,
                 ..read_only
             },
         )
         .unwrap();
-        assert!(!user_leaf_flags(protected).unwrap().uncacheable);
+        assert_eq!(
+            user_leaf_flags(protected).unwrap().cache,
+            CacheMode::WriteBack
+        );
     }
 
     // Defect caught (#868): a permission change that let a leaf take write or
@@ -2564,7 +2642,7 @@ mod tests
             readable: true,
             writable,
             executable,
-            uncacheable: false,
+            cache: CacheMode::WriteBack,
         };
         let read_only = rights(false, false);
         let write = LeafGrant {

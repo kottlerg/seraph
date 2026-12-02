@@ -67,10 +67,7 @@ pub fn pipes_phase(_: &Caps)
             status.success(),
             "spawn-target did not exit cleanly: {status}"
         );
-        std::os::seraph::log!(
-            "pipes: spawn-target capture ok ({} bytes)",
-            stdout_bytes.len()
-        );
+        std::os::seraph::log!("pipes: spawn-target captured {} bytes", stdout_bytes.len());
     }
 
     // ── (2) stdiotest round-trip ──────────────────────────────────────
@@ -172,13 +169,11 @@ pub fn pipes_phase(_: &Caps)
             "Command::output captured zero stdout bytes"
         );
         std::os::seraph::log!(
-            "pipes: Command::output ok ({} stdout, {} stderr)",
+            "pipes: Command::output captured stdout={} stderr={} bytes",
             output.stdout.len(),
             output.stderr.len(),
         );
     }
-
-    std::os::seraph::log!("pipes phase passed");
 }
 
 #[expect(
@@ -200,7 +195,7 @@ pub fn pipe_fault_eof_phase(_: &Caps)
         .expect("spawn program-modes pipefault failed");
 
     let id = child.process_handle();
-    std::os::seraph::log!("spawned program-modes pipefault handle={id:#x}");
+    std::os::seraph::log!("spawned program-modes pipefault handle={id}");
 
     let mut stdout = child.stdout.take().expect("piped stdout missing");
     let mut bytes = Vec::new();
@@ -218,10 +213,7 @@ pub fn pipe_fault_eof_phase(_: &Caps)
         "pipefault stdout missing prefix: {:?}",
         String::from_utf8_lossy(&bytes)
     );
-    std::os::seraph::log!(
-        "pipe_fault_eof: drained {} bytes, EOF observed without hang",
-        bytes.len()
-    );
+    std::os::seraph::log!("pipe_fault_eof: EOF after {} bytes", bytes.len());
 
     let status = child.wait().expect("pipefault wait failed");
     let raw = status
@@ -255,6 +247,4 @@ pub fn pipe_fault_eof_phase(_: &Caps)
             "auto-reap exit_reason {exit_reason:#x} disagrees with spawner-observed {raw:#x}"
         );
     }
-
-    std::os::seraph::log!("pipe_fault_eof phase passed (exit_reason={raw:#x})");
 }

@@ -97,7 +97,7 @@ fn recv_wedge_phase(_: &Caps)
         .expect("spawn program-modes capexhaust failed");
 
     let id = child.process_handle();
-    std::os::seraph::log!("spawned program-modes capexhaust handle={id:#x}");
+    std::os::seraph::log!("spawned program-modes capexhaust handle={id}");
 
     let status = child.wait().expect("capexhaust wait failed");
     std::os::seraph::log!("capexhaust exited: {status}");
@@ -136,8 +136,6 @@ fn recv_wedge_phase(_: &Caps)
             "auto-reap exit_reason {exit_reason:#x} does not match spawner-observed {raw:#x}"
         );
     }
-
-    std::os::seraph::log!("recv_wedge phase passed (exit_reason={raw:#x})");
 }
 
 /// Spawn the `recv-wedge-thread` child, whose `RecvGuard` escalates on a
@@ -209,8 +207,6 @@ fn recv_wedge_thread_phase(_: &Caps)
     );
     let _ = syscall::cap_delete(queue);
     drop(child);
-
-    std::os::seraph::log!("recv_wedge_thread phase passed (exit_reason={raw:#x})");
 }
 
 /// Spawn the `recv-wedge-thread` child. A function of its own, so the

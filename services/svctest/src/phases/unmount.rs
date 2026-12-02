@@ -258,7 +258,6 @@ fn unmount_refusals_phase(caps: &Caps)
         expected,
         "/data/test.txt changed across refused UNMOUNTs"
     );
-    std::os::seraph::log!("vfsd unmount refusals passed (nothing unmounted)");
 }
 
 /// With files open on `/data`, an unforced `UNMOUNT` replies `BUSY` with the
@@ -324,7 +323,7 @@ fn unmount_busy_then_forced_phase(caps: &Caps)
     drop(large);
     drop(listing);
     std::os::seraph::log!(
-        "vfsd unmount busy-then-forced passed (BUSY with {} open, then stale handles)",
+        "vfsd_unmount_busy_then_forced: unmount refused BUSY with {} handles open",
         reply.word(0)
     );
 }
@@ -364,8 +363,8 @@ fn unmount_falls_through_phase(caps: &Caps)
     if data_named_for_data_path()
     {
         std::os::seraph::log!(
-            "vfsd unmount fall-through passed (/data absent; no mount over {SHADOWED_DIR}: \
-             the storage statement names the data partition for /data alone)"
+            "vfsd_unmount_falls_through: shadow case skipped: storage statement names the data \
+             partition for /data"
         );
         return;
     }
@@ -410,7 +409,9 @@ fn unmount_falls_through_phase(caps: &Caps)
         Some(std::io::ErrorKind::NotFound),
         "{shadowed_test} still resolves after the unmount"
     );
-    std::os::seraph::log!("vfsd unmount fall-through passed (/data absent, {SHADOWED_DIR} back)");
+    std::os::seraph::log!(
+        "vfsd_unmount_falls_through: {SHADOWED_DIR} visible again with /data unmounted"
+    );
 }
 
 /// The data partition mounts at `/data` again: its files read as before the
@@ -433,7 +434,6 @@ fn unmount_remount_phase(caps: &Caps)
         std::fs::metadata("/data/svctest/large.bin").is_ok_and(|m| m.is_file()),
         "/data/svctest/large.bin missing after the remount"
     );
-    std::os::seraph::log!("vfsd unmount remount passed (/data mounted again, cwd restored)");
 }
 
 /// A child maps a cache page of `/data/test.txt` read-only and records its
@@ -475,7 +475,9 @@ fn unmount_stale_mapping_phase(caps: &Caps)
         Some(3) => "bytes changed",
         _ => "no voluntary exit (fault or kill)",
     };
-    std::os::seraph::log!("stale mapping across a forced unmount: {outcome} ({status})");
+    std::os::seraph::log!(
+        "vfsd_unmount_stale_mapping: read after a forced unmount: {outcome}, status={status}"
+    );
     assert!(
         status.success(),
         "the child must read its mapped page's stale bytes after the forced unmount: {outcome} \
@@ -484,7 +486,6 @@ fn unmount_stale_mapping_phase(caps: &Caps)
 
     mount_data(caps, "/data");
     std::env::set_current_dir("/data").expect("set_current_dir(/data) after the remount");
-    std::os::seraph::log!("vfsd unmount stale-mapping passed ({outcome})");
 }
 
 /// vfsd restarts the fs driver of a mount below `/` that dies, as long as
@@ -561,8 +562,8 @@ fn driver_death_phase(caps: &Caps)
     );
     std::env::set_current_dir("/data").expect("set_current_dir(/data) after the remount");
     std::os::seraph::log!(
-        "vfsd driver death passed ({} restarts in {restarted_in} ms, then the budget spent: /data \
-         fell through in {fell_through} ms, the disk held, mounted again)",
+        "vfsd_driver_death: restart budget spent, restarts={} restarted_in={restarted_in} ms \
+         fell_through={fell_through} ms",
         restart_budget::RESTART_BURST
     );
 }

@@ -220,14 +220,23 @@ pub unsafe fn verify_baseline()
     let probe = super::sbi::sbi_call(SBI_EXT_BASE, SBI_PROBE_EXTENSION, SBI_EXT_HSM, 0, 0);
     if probe.error != 0 || probe.value == 0
     {
-        crate::fatal("SBI HSM extension not present — required to start secondary harts");
+        crate::fatal("SBI HSM extension not present");
     }
     let probe = super::sbi::sbi_call(SBI_EXT_BASE, SBI_PROBE_EXTENSION, SBI_EXT_RFENCE, 0, 0);
     if probe.error != 0 || probe.value == 0
     {
-        crate::fatal("SBI RFENCE extension not present — required for remote fence.i");
+        crate::fatal("SBI RFENCE extension not present");
     }
 }
+
+/// Hold this hart to the memory types the paging encoders select. A no-op on
+/// RISC-V: the Svpbmt types PMA, NC and IO a leaf's PBMT field names are fixed
+/// by the architecture, with no register that remaps them (x86-64 programs
+/// its `IA32_PAT` here).
+///
+/// # Safety
+/// No preconditions; `unsafe` only for signature parity with the x86-64 item.
+pub unsafe fn establish_memory_types(_cpu: u32) {}
 
 /// SBI RFENCE extension ID — ASCII "RFNC".
 const SBI_EXT_RFENCE: u64 = 0x5246_4E43;
@@ -518,10 +527,10 @@ pub unsafe fn disable_unswitched_user_state()
     {
         Ok(()) =>
         {}
-        Err(StateEnableError::Inaccessible) => crate::fatal(
-            "Ssstateen: sstateen0 not accessible from S-mode (no Ssstateen, or the firmware \
-             left mstateen0.SE0 clear) — required (RVA23)",
-        ),
+        Err(StateEnableError::Inaccessible) =>
+        {
+            crate::fatal("sstateen0 not accessible from S-mode, required by RVA23")
+        }
         Err(StateEnableError::Kept(value)) =>
         {
             crate::kprintln!(
@@ -529,7 +538,7 @@ pub unsafe fn disable_unswitched_user_state()
                 value,
                 SSTATEEN0_USER_ENABLES
             );
-            crate::fatal("Ssstateen: sstateen0 kept a U-mode state enable set");
+            crate::fatal("sstateen0 kept a U-mode state enable set");
         }
     }
 
@@ -542,10 +551,10 @@ pub unsafe fn disable_unswitched_user_state()
     {
         Ok(()) =>
         {}
-        Err(StateEnableError::Inaccessible) => crate::fatal(
-            "senvcfg not accessible from S-mode (the firmware left mstateen0.ENVCFG clear, \
-             or the hart has no senvcfg) — required (RVA23)",
-        ),
+        Err(StateEnableError::Inaccessible) =>
+        {
+            crate::fatal("senvcfg not accessible from S-mode, required by RVA23")
+        }
         Err(StateEnableError::Kept(value)) =>
         {
             crate::kprintln!(

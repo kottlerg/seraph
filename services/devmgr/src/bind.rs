@@ -506,7 +506,9 @@ pub fn restart(
 /// [`restart`] describes: a restart's start, and the retry of one whose
 /// read of the directory's index procmgr refused with an error a later read
 /// can outlive, which this queues ([`queue_restart_retry`]), counted with
-/// the start's refused reads and creates. Returns as [`restart`] does.
+/// the start's refused reads and creates. A record removed meanwhile (a
+/// hotplug removal) is not started, and the index is not read for it;
+/// `source`'s caps are then released. Returns as [`restart`] does.
 fn start_installed(
     records: &Records,
     source: RestartSource,
@@ -518,6 +520,12 @@ fn start_installed(
 ) -> bool
 {
     let name = source.name;
+    if !record_still_bound(records, source.record)
+    {
+        std::os::seraph::log!(warn: "{}: not started, its device removed", name.as_str());
+        source.release();
+        return false;
+    }
     let file = installed_file(name.as_str(), dir_cap, dir_path, &source.path, ipc_buf);
     let started = match file
     {
@@ -621,20 +629,7 @@ fn start_record(
 {
     let (name, interrupt) = (source.name, source.interrupt);
     let label = name.as_str();
-    let present = match source.record
-    {
-        RecordId::Pci(at) =>
-        {
-            records.pci.devices().get(at).is_some()
-                && records.pci.state(at) == Some(RecordState::Bound)
-        }
-        RecordId::Platform(index) =>
-        {
-            records.platform.records().get(index).is_some()
-                && records.platform_states.get(index) == Some(&RecordState::Bound)
-        }
-    };
-    if !present
+    if !record_still_bound(records, source.record)
     {
         std::os::seraph::log!(warn: "{}: not started, its device removed", label);
         file.release();
@@ -696,6 +691,14 @@ fn start_record(
     };
     candidate.binary.release();
     started
+}
+
+/// Whether the start of a driver again on `record` is made: the record is
+/// still bound ([`firmware::restart::record_still_bound`]), not removed
+/// while the start was pending.
+fn record_still_bound(records: &Records, record: RecordId) -> bool
+{
+    firmware::restart::record_still_bound(record, &records.pci, &records.platform_states)
 }
 
 // ── Retries ─────────────────────────────────────────────────────────────────

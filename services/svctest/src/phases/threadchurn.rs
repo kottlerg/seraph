@@ -39,7 +39,6 @@ pub fn threadchurn_phase(_: &Caps)
 {
     run(Paging::Demand);
     run(Paging::Pinned);
-    std::os::seraph::log!("threadchurn phase passed");
 }
 
 /// Run the fixture as `paging` says and fail the phase unless it reports

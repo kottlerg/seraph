@@ -1550,6 +1550,10 @@ most a later `SYS_MEM_PROTECT` may make of the page, and what a `THREAD_MEM_TEXT
 [memory-internals.md § Leaf Grant](memory-internals.md#leaf-grant)). A page mapped through a
 Map-only cap stays read-only and never executable.
 
+Each page takes its frame's memory type: write-through inside the persistent-store region
+(`InitInfo.pstore_memory_cap`, and any cap derived from it), write-back elsewhere, whatever cap
+maps it (see [arch-interface.md § `paging`](arch-interface.md#paging--archcurrentpaging)).
+
 An executable mapping synchronises instruction fetch on every CPU before its first leaf is
 installed, so bytes written to its frames before the call run as written (see
 [docs/memory-model.md § Instruction-Fetch Coherence](../../../docs/memory-model.md#instruction-fetch-coherence)).
@@ -1948,8 +1952,9 @@ caller's page-table lock, and raises each page's frame count in the frame map, a
 § `SYS_MEM_MAP` takes of its range ([memory-internals.md](memory-internals.md) § Frame Map
 Table). It then releases the page-table lock and copies each pinned frame through the direct map
 into the destination's, so the call takes no user access and no fault in the kernel. A source
-page must be mapped by a 4 KiB user leaf that grants read, of normal memory (a write-back leaf, as
-`SYS_MEM_MAP` installs; never a `SYS_MMIO_MAP` mapping, whose leaf is uncacheable), naming a
+page must be mapped by a 4 KiB user leaf that grants read, of normal memory (a write-back or
+write-through leaf, as `SYS_MEM_MAP` installs; never a `SYS_MMIO_MAP` mapping, whose leaf is
+uncacheable), naming a
 frame below the top of RAM. The kernel reads no device memory for the call, and a batch copies
 at most 16 pages of RAM with interrupts masked. The walk stops at the first page that fails these
 conditions, and the batch copies the pages before it. A pinned frame stays reserved until the
@@ -4518,7 +4523,7 @@ intact (see [capability-internals.md](capability-internals.md) § Safe Delegatio
 | `KLOG_READ_MAX` | 16384 | Most bytes one `SYS_KERNEL_LOG_READ` writes |
 | `KLOG_STALL_MS` | 1000 | Milliseconds an attached kernel log reader may leave a record unread, measured from its append or from the reader's last read of a new record when that came later, before the kernel writes its lines directly |
 | `PMU_CONFIGURE_MAX` | 8 | Most events one `SYS_PMU_CONFIGURE` takes |
-| `BOOT_PROTOCOL_VERSION` | 25 | Expected version in `BootInfo.version` |
+| `BOOT_PROTOCOL_VERSION` | 26 | Expected version in `BootInfo.version` |
 
 The values are those of the [`abi/syscall`](../../../abi/syscall/src/lib.rs) and
 [`abi/boot-protocol`](../../../abi/boot-protocol/src/lib.rs) crates, which are the

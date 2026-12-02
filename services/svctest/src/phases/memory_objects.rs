@@ -289,13 +289,11 @@ fn memory_objects_phase(_: &Caps)
     release(handle, sealed, attached);
     zero_object();
     run_limited_child();
-    std::os::seraph::log!("memmgr_memory_objects phase passed");
 }
 
 fn large_object_phase(_: &Caps)
 {
     large_object();
-    std::os::seraph::log!("memmgr_large_object phase passed");
 }
 
 /// Fill a two-page and a one-page grant with the pattern of object pages 0

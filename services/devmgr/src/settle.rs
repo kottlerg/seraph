@@ -40,6 +40,7 @@ use firmware::roster::{
 };
 use ipc::IpcMessage;
 use ipc::recv_guard::RecvGuard;
+use ipc::serve::Reply;
 
 use crate::DeviceCatalog;
 
@@ -323,6 +324,7 @@ impl SettleBatch
                 catalog,
                 ipc_buf,
                 guard: RecvGuard::new(recv_pool::log_recv_failure),
+                reply: Reply::in_wait_set(),
                 on_other_death,
             };
             let end = roster::settle(&mut events, roster);
@@ -429,6 +431,9 @@ struct BatchEvents<'a>
     catalog: &'a DeviceCatalog,
     ipc_buf: *mut u64,
     guard: RecvGuard,
+    /// The reply to the driver call last served, sent alone before the
+    /// loop's next wait, since no reply rides the wait set's wait.
+    reply: Reply,
     on_other_death: &'a mut dyn FnMut(DeathPost),
 }
 
@@ -460,7 +465,9 @@ impl<T> SettleEvents<T> for BatchEvents<'_>
             Ok(msg) =>
             {
                 self.guard.on_success();
-                serve_driver(&msg, roster, self.catalog, self.ipc_buf);
+                serve_driver(&msg, roster, self.catalog, &mut self.reply);
+                // SAFETY: ipc_buf is the registered IPC buffer.
+                unsafe { self.reply.flush(self.batch.driver_ep, self.ipc_buf) };
             }
             Err(e) => self.guard.on_failure(e),
         }
@@ -483,12 +490,12 @@ impl<T> SettleEvents<T> for BatchEvents<'_>
 
 /// Serve one driver call on the private endpoint: `QUERY_DEVICE_INFO` from
 /// the catalog, `DRIVER_READY` against `roster`, as the host-tested
-/// [`roster::answer_driver_call`] decides.
+/// [`roster::answer_driver_call`] decides, its answer set in `reply`.
 fn serve_driver<T>(
     msg: &IpcMessage,
     roster: &mut Roster<T>,
     catalog: &DeviceCatalog,
-    ipc_buf: *mut u64,
+    reply: &mut Reply,
 )
 {
     let labels = DriverLabels {
@@ -500,7 +507,7 @@ fn serve_driver<T>(
     {
         DriverReply::DeviceInfo =>
         {
-            crate::reply_device_info(catalog, msg, ipc_buf);
+            crate::reply_device_info(catalog, msg, reply);
             return;
         }
         DriverReply::VersionMismatch => ipc::devmgr_errors::LABEL_VERSION_MISMATCH,
@@ -508,5 +515,5 @@ fn serve_driver<T>(
         DriverReply::ReadyRefused => ipc::devmgr_errors::INVALID_REQUEST,
         DriverReply::UnknownLabel => ipc::devmgr_errors::UNKNOWN_OPCODE,
     };
-    crate::reply_status(code, ipc_buf);
+    reply.set_status(code);
 }

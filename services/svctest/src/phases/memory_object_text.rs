@@ -177,7 +177,6 @@ fn memory_object_text_phase(caps: &Caps)
         "memory_object_text: OBJECT_RELEASE replied {released:#x}"
     );
     let _ = syscall::cap_delete(handle);
-    std::os::seraph::log!("memmgr_memory_object_text phase passed");
 }
 
 /// Write [`CODE`] into a one-page grant, unmap it, and seal it; the object

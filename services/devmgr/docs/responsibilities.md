@@ -974,10 +974,11 @@ retried is `read_retryable` in `services/devmgr/src/decls.rs`.
   and its instance is served at the class's next ordinal.
 - **The record.** A start's record is bound at its first refused create, so no drivers-directory,
   `BIND_DRIVERS` or hotplug pass takes it while its retry is pending; a restart's is bound
-  throughout. A retry whose record was removed meanwhile (a hotplug removal) is not made, and its
-  caps are released. Once the retries are given up the record stays bound with no driver. A pass
-  whose read of the index was refused leaves its records unbound meanwhile, for it or any pass to
-  bind, and once its retries are given up no driver of the directory is read. An entry whose read a
+  throughout. A retry whose record was removed meanwhile (a hotplug removal) is not made, its read
+  of the index included, and its caps are released. Once the retries are given up the record stays
+  bound with no driver. A pass whose read of the index was refused leaves its records unbound
+  meanwhile, for it or any pass to bind, and once its retries are given up no driver of the
+  directory is read. An entry whose read a
   pass could not complete is read again on the same delays, and its driver then binds the records
   still unbound that its declaration matches. The pass binds its other entries' drivers without it,
   so a driver of the same pass that also matches one of those records (one the unread entry would

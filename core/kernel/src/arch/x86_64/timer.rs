@@ -506,10 +506,7 @@ pub unsafe fn init(period_us: u64)
                 PitNote(pit),
                 base_mhz
             );
-            crate::fatal(
-                "timer: no TSC rate source (CPUID leaf 0x15 crystal, 8254 PIT, CPUID leaf 0x16 \
-                 base frequency)",
-            );
+            crate::fatal("timer: no TSC rate source");
         }
     };
     BOOT_TSC.store(read_tsc(), Ordering::Relaxed);

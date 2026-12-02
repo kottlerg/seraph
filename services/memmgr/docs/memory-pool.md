@@ -591,7 +591,7 @@ and its map into the client, the kernel calls that are most of a fault's cost, r
 under the faulting process's stripe alone, the chunk pinned against eviction. `MAKE_PRIVATE` and
 `FILL_REGION` write and map their runs under G. A fault that makes an evicted chunk resident, and a
 `SWAP_RESTORE`, hold G for the whole restore (§ Eviction); moving the restore off G is
-[#RESTOREISSUE](https://github.com/kottlerg/seraph/issues/RESTOREISSUE). `QUERY_POOL_STATUS` reports
+[#1859](https://github.com/kottlerg/seraph/issues/1859). `QUERY_POOL_STATUS` reports
 the contended takes of G and of the stripes and the spins they cost, and the restores and the time
 they held G, in `data[24]` to `data[29]` ([ipc-interface.md](ipc-interface.md) § Label 6), so a
 measurement shows what each lock costs.

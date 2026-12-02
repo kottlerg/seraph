@@ -300,7 +300,8 @@ what the run is:
 - A boot of more than 4 vCPUs, and any timing-sensitive measurement: the exclusive grant
   (orchestrated), passed as `--grant <holder>` with the holder the grant names to every build and
   boot the grant covers, and `--timing` for a measurement. The command admits it only with no QEMU
-  running and the load under 10.
+  running and the load under 10, and a `--timing` boot only while the host keeps time on the
+  `tsc` clocksource (`xtask/README.md` § Host launch rules).
 
 `--host-override` is the maintainer's, for interactive use; a worker does not pass it. While another
 worker holds the grant, the commands refuse your boots, and under a timing grant your builds too,

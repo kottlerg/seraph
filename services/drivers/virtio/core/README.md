@@ -45,7 +45,7 @@ virtio/core/
     ├── isr.rs            # Interrupt-service loop (wired: bounded wait, ISR read, acknowledge,
     │                     #   signal; MSI-X: wait, signal)
     ├── pci.rs            # Modern PCI transport register access, MSI-X vector routing, the
-    │                     #   decode of a configuration read (config_word_addr, settle)
+    │                     #   decode of a configuration read (config_word_addr, settle, settle_with)
     ├── property.rs       # The decoders' contract over any input (virtio_core_holds), for the
     │                     #   fuzz target, the replay test and the proofs; test, Kani and fuzz
     │                     #   builds only

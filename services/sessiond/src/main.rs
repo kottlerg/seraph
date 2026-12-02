@@ -30,6 +30,7 @@
 //! list and stop paths stays within the touched stack, whatever the open
 //! path's frames take.
 
+use ipc::serve::Reply;
 use ipc::{
     IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors, procmgr_labels,
     sessiond_labels as sl, stop_labels as stop,
@@ -141,7 +142,7 @@ fn main() -> !
     let Some(leader) = std::env::args().nth(1)
     else
     {
-        std::os::seraph::log!(error: "no leader: the recipe's argv names none");
+        std::os::seraph::log!(error: "no leader in argv");
         syscall::thread_exit();
     };
     std::os::seraph::thread::touch_stack::<STACK_TOUCH_BYTES>();
@@ -150,7 +151,7 @@ fn main() -> !
     {
         syscall::thread_exit();
     };
-    std::os::seraph::log!("serving; sessions led by {}", sessiond.leader);
+    std::os::seraph::log!("serving sessions led by {}", sessiond.leader);
     sessiond.serve()
 }
 
@@ -193,8 +194,8 @@ impl Sessiond
         // The keys' generations start at a draw of this instance's own, so a
         // stop source's key an earlier instance handed out names none of
         // this one's candidates but by chance (`Slots::seeded`).
-        let seed = syscall::random_u64().unwrap_or_else(|_| {
-            std::os::seraph::log!(warn: "no random draw; session keys start unseeded");
+        let seed = syscall::random_u64().unwrap_or_else(|e| {
+            std::os::seraph::log!(warn: "session key seed not drawn, err={e}");
             0
         });
         Some(Self {
@@ -209,11 +210,16 @@ impl Sessiond
     }
 
     /// Serve the endpoint, end the sessions whose leaders ended, and end the
-    /// sessions of interfaces that ended.
+    /// sessions of interfaces that ended. The loop blocks in its wait set, so
+    /// its slot sends each reply alone ([`Reply::in_wait_set`]), before the
+    /// deaths are drained and the set is waited on.
     fn serve(mut self) -> !
     {
+        let mut reply = Reply::in_wait_set();
         loop
         {
+            // SAFETY: ipc_buf is the registered IPC buffer page.
+            unsafe { reply.flush(self.endpoint, self.ipc_buf) };
             self.drain_deaths();
             match syscall::wait_set_wait(self.wait_set)
             {
@@ -222,9 +228,7 @@ impl Sessiond
                     // SAFETY: ipc_buf is the registered IPC buffer page.
                     if let Ok(msg) = unsafe { ipc::ipc_try_recv(self.endpoint, self.ipc_buf) }
                     {
-                        let reply = self.dispatch(&msg);
-                        // SAFETY: ipc_buf is the registered IPC buffer page.
-                        let _ = unsafe { ipc::ipc_reply(&reply, self.ipc_buf) };
+                        reply.set(self.dispatch(&msg));
                     }
                 }
                 // Drained at the loop's top.
@@ -240,7 +244,7 @@ impl Sessiond
                 {}
                 Err(e) =>
                 {
-                    std::os::seraph::log!(warn: "wait failed (err={e})");
+                    std::os::seraph::log!(warn: "wait failed, err={e}");
                     let _ = syscall::thread_sleep(WAIT_RETRY_MS);
                 }
             }
@@ -437,12 +441,12 @@ impl Sessiond
         {
             Ok(key) =>
             {
-                std::os::seraph::log!("session {} opened", slot_of_key(key));
+                std::os::seraph::log!(debug: "session {} opened", slot_of_key(key));
                 IpcMessage::builder(sl::SUCCESS).word(0, key).build()
             }
             Err(code) =>
             {
-                std::os::seraph::log!(warn: "session not opened (code {code})");
+                std::os::seraph::log!(warn: "session not opened, code={code:#x}");
                 IpcMessage::builder(sl::CREATE_FAILED).word(0, code).build()
             }
         }
@@ -1059,7 +1063,7 @@ impl Sessiond
                         Ok(procmgr_errors::SUCCESS) =>
                         {
                             std::os::seraph::log!(
-                                "job {badge:#x} of session {} stopped for a stop-authority holder",
+                                notice: "job {badge} of session {} stopped for a stop-authority holder",
                                 slot_of_key(session)
                             );
                             return IpcMessage::new(stop::SUCCESS);

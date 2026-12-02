@@ -100,7 +100,7 @@ fn start(
         if module.faults > 0
         {
             std::os::seraph::log!(
-                warn: "module-level code: {} of {} terms faulted, first {:?}",
+                warn: "module-level code faulted: faults={} terms={} first={:?}",
                 module.faults,
                 module.terms,
                 module.first_fault
@@ -170,7 +170,7 @@ fn start(
         );
     }
     std::os::seraph::log!(
-        "ready: {tables} tables, {} devices present, {} _INI run, {} host bridges, {} PCI-to-PCI bridges with a _PRT",
+        "ready: tables={tables} devices={} ini_run={} host_bridges={} prt_bridges={}",
         walk.present.len(),
         walk.initialized,
         bridges.len(),
@@ -241,7 +241,7 @@ fn load(devmgr: &Devmgr, aspace: u64) -> Option<(Namespace, usize)>
             Err(CallError::Status(devmgr_errors::NO_DEVICE)) => break,
             Err(e) =>
             {
-                std::os::seraph::log!(warn: "SSDT {index} not served: {e:?}");
+                std::os::seraph::log!(warn: "SSDT {index} not served, {e}");
                 break;
             }
         }
@@ -250,7 +250,7 @@ fn load(devmgr: &Devmgr, aspace: u64) -> Option<(Namespace, usize)>
     if faults > 0
     {
         std::os::seraph::log!(
-            warn: "{faults} of {methods} methods did not parse, first {:?}",
+            warn: "methods did not parse: faults={faults} methods={methods} first={:?}",
             first.map(|(node, fault)| (path(&ns, node), fault))
         );
     }
@@ -267,7 +267,7 @@ fn load_one(ns: &mut Namespace, aspace: u64, view: &TableView, what: &str) -> bo
             if report.faults > 0
             {
                 std::os::seraph::log!(
-                    warn: "{what} at {:#x}: {} faults, first {:?}",
+                    warn: "{what} faulted: phys={:#x} faults={} first={:?}",
                     view.table_phys,
                     report.faults,
                     report.first_fault
@@ -448,12 +448,12 @@ fn report(result: Result<(), CallError>, at: &str, what: &str)
 {
     match result
     {
-        Ok(()) => std::os::seraph::log!("{at}: devmgr holds the {what}"),
+        Ok(()) => std::os::seraph::log!(debug: "{at}: devmgr holds the {what}"),
         Err(e) if e.refused() =>
         {
-            std::os::seraph::log!(warn: "{at}: devmgr refused the {what}, which disagrees with its boot records");
+            std::os::seraph::log!(warn: "{at}: devmgr refused the {what}");
         }
-        Err(e) => std::os::seraph::log!(warn: "{at}: push of the {what} failed: {e:?}"),
+        Err(e) => std::os::seraph::log!(warn: "{at}: push of the {what} failed, {e}"),
     }
 }
 

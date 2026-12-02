@@ -31,11 +31,15 @@
 //!     unmapped page: the harness declines, the call fails with
 //!     `InvalidAddress` (for `SYS_MEMORY_WRITE`, its frame unwritten), and the
 //!     child lives to report it.
-//!   - **Copy matrix.** `SYS_THREAD_READ_MEM` into, and `SYS_THREAD_WRITE_MEM`
-//!     out of, a buffer laid so that the user copy faults in each of its parts
-//!     ([`GEOMETRIES`]), declined: the fault must name the buffer's first
-//!     unmapped byte exactly, the address the copy derives from its count of
-//!     bytes not copied, so a count from the wrong byte fails the case.
+//!   - **Copy matrix.** Declined copies whose fault must name the buffer's
+//!     first unmapped byte exactly. `SYS_THREAD_READ_REGS` into, and
+//!     `SYS_THREAD_WRITE_REGS` out of, a buffer laid so that the user copy
+//!     faults in each of its parts ([`COPY_USER_GEOMETRIES`]): the copy derives
+//!     the address from its count of bytes not copied, so a count from the
+//!     wrong byte fails the case. `SYS_THREAD_READ_MEM` into, and
+//!     `SYS_THREAD_WRITE_MEM` out of, a buffer whose first or second page is
+//!     unmapped ([`CALLER_GEOMETRIES`]), which those calls copy through the
+//!     direct map.
 //!   - **Redirect.** The harness rewrites the child's instruction pointer to a
 //!     landing function and declines, or resumes without backing the page:
 //!     either way the child continues at the landing, not after or at the
@@ -300,125 +304,165 @@ struct Geometry
     premap: Option<u64>,
 }
 
-/// The copy matrix's buffers, each faulting in one part of riscv64's
-/// `copy_user` (core/kernel/src/arch/riscv64/cpu.rs): its first access, its
-/// 64-byte block loop at each of a block's eight words, its word loop, its byte
-/// tail after words, and its byte loop, which a buffer at any other offset of a
-/// word takes. The kernel stages the thread-memory syscalls' bytes in an
-/// 8-byte-aligned buffer, so a buffer at an aligned offset takes the word path.
+/// The register-copy matrix's buffers, each faulting in one part of riscv64's
+/// `copy_user` (core/kernel/src/arch/riscv64/cpu.rs) as `SYS_THREAD_READ_REGS`
+/// and `SYS_THREAD_WRITE_REGS` run it on a register frame, which is 8-byte
+/// aligned and a whole number of words: its first access, its 64-byte block
+/// loop at each of a block's eight words, its word loop after the blocks, and
+/// its byte loop, which a buffer at any other offset of a word takes. The byte
+/// tail after words runs the same byte loop, which no frame copy reaches.
 /// x86-64's `rep movsb` faults at the same bytes.
-const GEOMETRIES: [Geometry; 19] = [
+const COPY_USER_GEOMETRIES: [Geometry; 18] = [
     Geometry {
         name: "fault_syscall_buffer: copy matrix, first byte unmapped, aligned",
         offset: 0,
-        len: MEM_LEN,
+        len: FRAME_BYTES,
         premap: None,
     },
     Geometry {
         name: "fault_syscall_buffer: copy matrix, first byte unmapped, unaligned",
         offset: 3,
-        len: MEM_LEN,
+        len: FRAME_BYTES,
         premap: None,
     },
     Geometry {
         name: "fault_syscall_buffer: copy matrix, block word 0",
         offset: PAGE_SIZE - 64,
-        len: MEM_LEN,
+        len: FRAME_BYTES,
         premap: Some(MAP_WRITABLE),
     },
     Geometry {
         name: "fault_syscall_buffer: copy matrix, block word 1",
         offset: PAGE_SIZE - 8,
-        len: MEM_LEN,
+        len: FRAME_BYTES,
         premap: Some(MAP_WRITABLE),
     },
     Geometry {
         name: "fault_syscall_buffer: copy matrix, block word 2",
         offset: PAGE_SIZE - 16,
-        len: MEM_LEN,
+        len: FRAME_BYTES,
         premap: Some(MAP_WRITABLE),
     },
     Geometry {
         name: "fault_syscall_buffer: copy matrix, block word 3",
         offset: PAGE_SIZE - 24,
-        len: MEM_LEN,
+        len: FRAME_BYTES,
         premap: Some(MAP_WRITABLE),
     },
     Geometry {
         name: "fault_syscall_buffer: copy matrix, block word 4",
         offset: PAGE_SIZE - 32,
-        len: MEM_LEN,
+        len: FRAME_BYTES,
         premap: Some(MAP_WRITABLE),
     },
     Geometry {
         name: "fault_syscall_buffer: copy matrix, block word 5",
         offset: PAGE_SIZE - 40,
-        len: MEM_LEN,
+        len: FRAME_BYTES,
         premap: Some(MAP_WRITABLE),
     },
     Geometry {
         name: "fault_syscall_buffer: copy matrix, block word 6",
         offset: PAGE_SIZE - 48,
-        len: MEM_LEN,
+        len: FRAME_BYTES,
         premap: Some(MAP_WRITABLE),
     },
     Geometry {
         name: "fault_syscall_buffer: copy matrix, block word 7",
         offset: PAGE_SIZE - 56,
-        len: MEM_LEN,
+        len: FRAME_BYTES,
         premap: Some(MAP_WRITABLE),
     },
     Geometry {
         name: "fault_syscall_buffer: copy matrix, word loop",
-        offset: PAGE_SIZE - 8,
-        len: 40,
-        premap: Some(MAP_WRITABLE),
-    },
-    Geometry {
-        name: "fault_syscall_buffer: copy matrix, byte tail after words",
-        offset: PAGE_SIZE - 16,
-        len: 21,
+        offset: PAGE_SIZE - FRAME_WORDS_AT - 8,
+        len: FRAME_BYTES,
         premap: Some(MAP_WRITABLE),
     },
     Geometry {
         name: "fault_syscall_buffer: copy matrix, unaligned offset 1",
         offset: PAGE_SIZE - 63,
-        len: MEM_LEN,
+        len: FRAME_BYTES,
         premap: Some(MAP_WRITABLE),
     },
     Geometry {
         name: "fault_syscall_buffer: copy matrix, unaligned offset 2",
         offset: PAGE_SIZE - 62,
-        len: MEM_LEN,
+        len: FRAME_BYTES,
         premap: Some(MAP_WRITABLE),
     },
     Geometry {
         name: "fault_syscall_buffer: copy matrix, unaligned offset 3",
         offset: PAGE_SIZE - 61,
-        len: MEM_LEN,
+        len: FRAME_BYTES,
         premap: Some(MAP_WRITABLE),
     },
     Geometry {
         name: "fault_syscall_buffer: copy matrix, unaligned offset 4",
         offset: PAGE_SIZE - 60,
-        len: MEM_LEN,
+        len: FRAME_BYTES,
         premap: Some(MAP_WRITABLE),
     },
     Geometry {
         name: "fault_syscall_buffer: copy matrix, unaligned offset 5",
         offset: PAGE_SIZE - 59,
-        len: MEM_LEN,
+        len: FRAME_BYTES,
         premap: Some(MAP_WRITABLE),
     },
     Geometry {
         name: "fault_syscall_buffer: copy matrix, unaligned offset 6",
         offset: PAGE_SIZE - 58,
-        len: MEM_LEN,
+        len: FRAME_BYTES,
         premap: Some(MAP_WRITABLE),
     },
     Geometry {
         name: "fault_syscall_buffer: copy matrix, unaligned offset 7",
         offset: PAGE_SIZE - 57,
+        len: FRAME_BYTES,
+        premap: Some(MAP_WRITABLE),
+    },
+];
+
+/// Bytes of a register frame that `copy_user`'s 64-byte blocks copy; its
+/// word loop starts there.
+const FRAME_WORDS_AT: u64 = crate::arch::TRAP_FRAME_BYTES / 64 * 64;
+
+// The register-copy matrix needs two blocks (`block word 0` faults in the
+// second) and two words after them (`word loop` faults at the second).
+const _: () = assert!(
+    FRAME_WORDS_AT >= 128
+        && crate::arch::TRAP_FRAME_BYTES - FRAME_WORDS_AT >= 16
+        && crate::arch::TRAP_FRAME_BYTES % 8 == 0
+);
+
+/// The thread-memory matrix's buffers. `SYS_THREAD_READ_MEM` and
+/// `SYS_THREAD_WRITE_MEM` copy the caller's buffer through the direct map,
+/// which finds every page of the span before it copies a byte
+/// (docs/fault-handling.md § Kernel Copies): the fault names the first byte of
+/// the first page it finds unmapped, the buffer's own first byte when that is
+/// its first page.
+const CALLER_GEOMETRIES: [Geometry; 4] = [
+    Geometry {
+        name: "fault_syscall_buffer: copy matrix, caller copy, first byte unmapped, aligned",
+        offset: 0,
+        len: MEM_LEN,
+        premap: None,
+    },
+    Geometry {
+        name: "fault_syscall_buffer: copy matrix, caller copy, first byte unmapped, unaligned",
+        offset: 3,
+        len: MEM_LEN,
+        premap: None,
+    },
+    Geometry {
+        name: "fault_syscall_buffer: copy matrix, caller copy, second page unmapped, aligned",
+        offset: PAGE_SIZE - 64,
+        len: MEM_LEN,
+        premap: Some(MAP_WRITABLE),
+    },
+    Geometry {
+        name: "fault_syscall_buffer: copy matrix, caller copy, second page unmapped, unaligned",
+        offset: PAGE_SIZE - 61,
         len: MEM_LEN,
         premap: Some(MAP_WRITABLE),
     },
@@ -462,17 +506,21 @@ static mut HELPER_STACK: ChildStack = ChildStack::ZERO;
 
 pub fn run(ctx: &TestContext) -> TestResult
 {
-    let matrix = [Call::ReadMem, Call::WriteMem]
+    let matrix = [Call::ReadRegs, Call::WriteRegs]
         .into_iter()
-        .flat_map(|call| {
-            GEOMETRIES.iter().map(move |g| Spec {
-                name: g.name,
-                call,
-                answer: Answer::Decline,
-                offset: g.offset,
-                len: g.len,
-                premap: g.premap,
-            })
+        .flat_map(|call| COPY_USER_GEOMETRIES.iter().map(move |g| (call, g)))
+        .chain(
+            [Call::ReadMem, Call::WriteMem]
+                .into_iter()
+                .flat_map(|call| CALLER_GEOMETRIES.iter().map(move |g| (call, g))),
+        )
+        .map(|(call, g)| Spec {
+            name: g.name,
+            call,
+            answer: Answer::Decline,
+            offset: g.offset,
+            len: g.len,
+            premap: g.premap,
         });
     let mut failed = None;
     for (i, spec) in CASES.iter().copied().chain(matrix).enumerate()
@@ -966,7 +1014,14 @@ extern "C" fn caller_entry(arg: u64) -> !
         {
             // SAFETY: as for `Getrandom`.
             let r = unsafe { syscall::thread_read_regs_raw(a.helper, a.buf as *mut u8, a.len) };
-            r == Ok((FRAME_BYTES as u64, syscall_abi::THREAD_REGS_STOPPED))
+            if a.succeed
+            {
+                r == Ok((FRAME_BYTES as u64, syscall_abi::THREAD_REGS_STOPPED))
+            }
+            else
+            {
+                r == Err(SyscallError::InvalidAddress as i64)
+            }
         }
         Call::WriteRegs =>
         {
@@ -975,7 +1030,14 @@ extern "C" fn caller_entry(arg: u64) -> !
             // before resuming, so the helper is written back where it
             // stopped.
             let r = unsafe { syscall::thread_write_regs_raw(a.helper, a.buf as *const u8, a.len) };
-            r.is_ok()
+            if a.succeed
+            {
+                r.is_ok()
+            }
+            else
+            {
+                r == Err(SyscallError::InvalidAddress as i64)
+            }
         }
         Call::ReadMem =>
         {

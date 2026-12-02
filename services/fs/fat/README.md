@@ -108,7 +108,7 @@ come before a reply left for the next receive is sent, is logged once that turn 
 naming its label and saying how much of its time its block calls took and how many it made:
 
 ```text
-slow request: FS_REMOVE (label 14) held 12034 ms, 11870 ms of it in 2311 block calls
+slow request: FS_REMOVE label=14 held=12034 ms block_time=11870 ms block_calls=2311
 ```
 
 The bound is vfsd's bound on the driver's answer to `FS_UNMOUNT` (`FS_UNMOUNT_TIMEOUT_MS`,

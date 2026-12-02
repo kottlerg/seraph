@@ -10,8 +10,8 @@ master log endpoint (bootstrap `cap[1]`, unbadged) and calls
 `log_labels::HANDOVER_PULL` repeatedly on it. Init-logd serves the two
 handover labels only on that unbadged SEND
 (`logd_codec::handover::drives_handover`); from a log sender's badged SEND
-it answers them as an unknown label, with an empty reply, so no sender can
-pull the drain or end init-logd. Init-logd's receive loop,
+it refuses them `HANDOVER_REFUSED` (§ Answers before the release), so no
+sender can pull the drain or end init-logd. Init-logd's receive loop,
 on seeing the label, replies one chunk at a time until its captured
 state is drained (`DONE`). Real-logd then issues
 `log_labels::HANDOVER_RELEASE`; init-logd breaks its loop and calls
@@ -112,6 +112,8 @@ end, and its serial writes can then interleave with init-logd's.
   (see [Termination](#termination)).
 * Every handover call, pull and release, is bounded by `HANDOVER_CALL_TIMEOUT_MS` (1000 ms),
   the wait for a receiver and for the reply together.
+* A pull or a release on any other SEND than real-logd's unbadged one is refused
+  `label = HANDOVER_REFUSED (2)`, which is neither a chunk's status nor a release's.
 
 Bits 16-31 of the reply label (`(byte_len << 16)`) carry the
 inline byte length on `SLOT`, `LINE`, `RECORD`, and `COUNT` chunk kinds, and bits
@@ -119,6 +121,30 @@ inline byte length on `SLOT`, `LINE`, `RECORD`, and `COUNT` chunk kinds, and bit
 convention
 ([`ipc-interface.md`](ipc-interface.md) § Levels). Real-logd masks the
 bottom 16 bits to extract the status code.
+
+## Answers before the release
+
+Until it acknowledges the release, init-logd receives on the master log endpoint, so every client of
+logd's interface can reach it: a sink that subscribes at its start, a flush before an early
+power-off. It serves the stream labels and real-logd's handover, and answers every other label
+with the reply its protocol reads as a refusal, or, for the flush barrier, with the answer that
+holds, never with an empty reply that reads as success (`logd_codec::handover::unserved_reply`,
+host-tested):
+
+| Label | init-logd's answer |
+|---|---|
+| `QUERY_SLOTS`, `QUERY_HISTORY`, `LOG_SUBSCRIBE` | `QUERY_DENIED` on a badge without `LOG_QUERY_AUTHORITY` or `LOG_FOLLOW_AUTHORITY`, `QUERY_VERSION_MISMATCH` for another version, otherwise `QUERY_STALE` |
+| `SINK_LIST`, `SINK_SET` | `QUERY_DENIED` on a badge without `LOG_CONTROL_AUTHORITY`, `QUERY_VERSION_MISMATCH` for another version, otherwise `QUERY_STALE` |
+| `LOG_FLUSH` | `FLUSH_DENIED` on a badge without `LOG_FLUSH_AUTHORITY`, `FLUSH_VERSION_MISMATCH` or `FLUSH_INVALID` for a request logd would refuse so, otherwise `FLUSHED` |
+| `HANDOVER_PULL`, `HANDOVER_RELEASE` on a log sender's SEND | `HANDOVER_REFUSED` |
+| `GET_LOG_CAP`, and a label no protocol defines | the empty reply, which carries no capability |
+
+`QUERY_STALE` is the answer a follower already reads as the end of the logd instance it reached
+([ipc-interface.md](ipc-interface.md) § Subscriptions): it subscribes again, and reaches logd once
+the handover is done. `FLUSHED` holds for init-logd, which writes each line it takes to the UART
+before it answers its sender. init-logd keeps no capability a message moves, a `LOG_SUBSCRIBE`'s
+signal among them: it deletes each, so a sender that asks again does not fill init's CSpace and the
+receive reserve init-logd receives into.
 
 ## Chunk kinds
 
@@ -332,7 +358,8 @@ cleared when its notification was freed, and the new one's bind replaces any bin
 
 ## Reference
 
-The wire contract — the reply, chunk-kind, and release-status codes,
+The wire contract — the reply, chunk-kind, release-status, and refusal codes, init-logd's answers
+before the release,
 `MAX_RELEASE_DEFERRALS`, `RELEASE_RETRY_BUDGET_US`, `HANDOVER_CALL_TIMEOUT_MS`, the sender's chunk
 encoders, history ring, and record of names to send again, and the
 receiver's chunk decoder — is defined once, in

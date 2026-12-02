@@ -999,7 +999,9 @@ pub const MAKE_RESIDENT: u64 = 30;
 /// under the name, for this architecture.
 ///
 /// Replies `SUCCESS` with `data[0]` the body's length, `data[1]` the
-/// run's region id on the sender's account and `data[2]` its pages, and
+/// run's region id on the sender's account, `data[2]` its pages, from word
+/// [`READ_VERIFIED_DIGEST_WORD`] the SHA-512 of the body the verification
+/// checked, in [`READ_VERIFIED_DIGEST_WORDS`] words, and
 /// `caps[0]` a Memory cap on the run carrying `RIGHTS_MEM_MAP` alone, whose
 /// first `data[0]` bytes are the verified body; procmgr keeps no cap on the
 /// run, so no process but memmgr can write it. The sender unmaps it,
@@ -1134,6 +1136,44 @@ pub const READ_VERIFIED_CONFIGURATION: u64 = 8;
 /// run (docs/driver-binding.md § Driver Declarations): role 5, driver, in the
 /// numbering of docs/signing.md § Signed Attributes.
 pub const READ_VERIFIED_DRIVER: u64 = 5;
+
+/// The first data word of a [`READ_VERIFIED`] reply holding the SHA-512 of
+/// the verified body, the signed attribute the verification compared with
+/// the body's own hash (docs/signing.md § Signed Attributes): the 64 bytes
+/// in order, eight to a word, each word's first byte its least significant.
+pub const READ_VERIFIED_DIGEST_WORD: usize = 3;
+
+/// How many data words of a [`READ_VERIFIED`] reply hold the body's
+/// SHA-512, from [`READ_VERIFIED_DIGEST_WORD`].
+pub const READ_VERIFIED_DIGEST_WORDS: usize = 8;
+
+/// The [`READ_VERIFIED_DIGEST_WORDS`] words of a [`READ_VERIFIED`] reply
+/// that carry `digest`, a body's SHA-512, from [`READ_VERIFIED_DIGEST_WORD`].
+#[must_use]
+pub fn digest_words(digest: &[u8; 64]) -> [u64; READ_VERIFIED_DIGEST_WORDS]
+{
+    let mut words = [0u64; READ_VERIFIED_DIGEST_WORDS];
+    for (word, bytes) in words.iter_mut().zip(digest.as_chunks::<8>().0)
+    {
+        *word = u64::from_le_bytes(*bytes);
+    }
+    words
+}
+
+/// The body's SHA-512 a [`READ_VERIFIED`] reply carries in `words`, its
+/// data words; `None` when it has too few to hold it.
+#[must_use]
+pub fn reply_digest(words: &[u64]) -> Option<[u8; 64]>
+{
+    let end = READ_VERIFIED_DIGEST_WORD.checked_add(READ_VERIFIED_DIGEST_WORDS)?;
+    let held = words.get(READ_VERIFIED_DIGEST_WORD..end)?;
+    let mut digest = [0u8; 64];
+    for (bytes, word) in digest.as_chunks_mut::<8>().0.iter_mut().zip(held)
+    {
+        *bytes = word.to_le_bytes();
+    }
+    Some(digest)
+}
 
 /// The data word of a [`READ_VERIFIED`] request holding the name block's
 /// length, whose bytes follow.
@@ -1288,6 +1328,28 @@ mod proofs
 mod tests
 {
     use crate::{IpcMessage, MSG_DATA_WORDS_MAX, procmgr_labels, svcmgr_labels};
+
+    // Defect caught: procmgr and its reader disagreeing on the digest's word
+    // order or byte order, so every indexed file is refused as a body the
+    // index was not signed with, or a reply too short read as a digest.
+    #[test]
+    fn a_read_verified_digest_round_trips_through_its_reply_words()
+    {
+        let digest: [u8; 64] = core::array::from_fn(|i| u8::try_from(i).unwrap());
+        let reply = IpcMessage::builder(0)
+            .word(0, 1)
+            .words(
+                procmgr_labels::READ_VERIFIED_DIGEST_WORD,
+                &procmgr_labels::digest_words(&digest),
+            )
+            .build();
+        assert_eq!(procmgr_labels::reply_digest(reply.words()), Some(digest));
+        let short = reply
+            .words()
+            .get(..procmgr_labels::READ_VERIFIED_DIGEST_WORD + 7)
+            .unwrap();
+        assert_eq!(procmgr_labels::reply_digest(short), None);
+    }
 
     #[test]
     fn a_create_name_block_follows_every_other_create_word()

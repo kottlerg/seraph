@@ -562,6 +562,7 @@ fn listed_harnesses(root: &Path, package: &str) -> Result<Vec<String>>
     .to_vec();
     let status = Command::new("prlimit")
         .args(limited(args))
+        .envs(KANI_ENV)
         .current_dir(&dir)
         .status()
         .context("failed to launch prlimit (util-linux), which runs cargo kani")?;
@@ -1273,6 +1274,29 @@ fn kani_args(package: &str, filter: &Filter) -> Vec<String>
     args
 }
 
+/// The environment every `cargo kani` of a run is given, whatever the
+/// caller's. `CARGO_INCREMENTAL=0`: rustc's MIR inliner runs only in a
+/// build that is not incremental, and the inlining shapes the program CBMC
+/// checks (a loop inlined into each caller is unwound once per call site), so
+/// a development host's incremental build, Cargo's default, made a program
+/// several times smaller than CI's, whose cache action turns incremental
+/// builds off. Both now build the program the job builds, so a harness sized
+/// on the development host is sized on CI's program (docs/testing.md
+/// § Bounded verification).
+const KANI_ENV: [(&str, &str); 1] = [("CARGO_INCREMENTAL", "0")];
+
+/// The command that verifies the harnesses `filter` takes of `package`:
+/// `cargo kani` under [`MEMORY_LIMIT_GIB`], in [`KANI_ENV`], from `root`.
+fn kani_command(root: &Path, package: &str, filter: &Filter) -> Command
+{
+    let mut command = Command::new("prlimit");
+    command
+        .args(limited(kani_args(package, filter)))
+        .envs(KANI_ENV)
+        .current_dir(root);
+    command
+}
+
 /// Run Kani over one crate under [`MEMORY_LIMIT_GIB`], printing its output as
 /// it comes, add each harness's outcome to `outcomes`, and fail on what
 /// [`Judge`] finds.
@@ -1284,9 +1308,7 @@ fn verify(
 ) -> Result<()>
 {
     step(&format!("Kani: {}", harnessed.package));
-    let mut child = Command::new("prlimit")
-        .args(limited(kani_args(&harnessed.package, filter)))
-        .current_dir(root)
+    let mut child = kani_command(root, &harnessed.package, filter)
         .stdout(Stdio::piped())
         .spawn()
         .context("failed to launch prlimit (util-linux), which runs cargo kani")?;
@@ -2269,6 +2291,24 @@ mod tests
                 "a::proofs::one"
             ]
         );
+    }
+
+    // Defect caught: Kani run in the caller's incremental setting, which
+    // decides rustc's MIR inlining, so the development host built a smaller
+    // program than CI's and sized a harness CI then ran out of memory on.
+    #[test]
+    fn cargo_kani_builds_without_incremental_compilation()
+    {
+        let command = kani_command(Path::new("/"), "pkg", &Filter::All);
+        let envs: Vec<(&std::ffi::OsStr, Option<&std::ffi::OsStr>)> = command.get_envs().collect();
+        assert_eq!(
+            envs,
+            [(
+                std::ffi::OsStr::new("CARGO_INCREMENTAL"),
+                Some(std::ffi::OsStr::new("0"))
+            )]
+        );
+        assert_eq!(command.get_program(), "prlimit");
     }
 
     // Defect caught: a run with another Kani release than the pin, or with

@@ -123,8 +123,8 @@ fn main() -> !
     {
         Ok(_) => match end.recv()
         {
-            Ok(thread) => std::os::seraph::log!(error: "the {thread} thread ended; exiting"),
-            Err(_) => std::os::seraph::log!(error: "every thread ended; exiting"),
+            Ok(thread) => std::os::seraph::log!(critical: "the {thread} thread ended; exiting"),
+            Err(_) => std::os::seraph::log!(critical: "every thread ended; exiting"),
         },
         Err(e) => std::os::seraph::log!(error: "evaluation thread not spawned: {e}; exiting"),
     }

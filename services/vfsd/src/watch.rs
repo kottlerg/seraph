@@ -82,7 +82,7 @@ impl WatchSet
             Ok(watch) => watch.note,
             Err(e) =>
             {
-                std::os::seraph::log!(error: "block class watch refused: {e:?}");
+                std::os::seraph::log!(error: "block class watch refused, {e}");
                 return None;
             }
         };
@@ -99,7 +99,7 @@ impl WatchSet
         };
         if let Err(code) = syscall::wait_set_add(set, note, CLASS_WATCH_BADGE)
         {
-            std::os::seraph::log!(error: "class watch not added to the watch set: code={code}");
+            std::os::seraph::log!(error: "class watch not added to the watch set, code={code}");
             let _ = syscall::cap_delete(set);
             let _ = syscall::cap_delete(note);
             return None;
@@ -117,7 +117,9 @@ impl WatchSet
             Ok(()) => true,
             Err(code) =>
             {
-                std::os::seraph::log!(warn: "death queue not added to the watch set: code={code}");
+                std::os::seraph::log!(
+                    warn: "death queue not added to the watch set, code={code}"
+                );
                 false
             }
         }
@@ -129,7 +131,7 @@ impl WatchSet
     {
         if let Err(code) = syscall::wait_set_remove(self.set, death_queue)
         {
-            std::os::seraph::log!(warn: "death queue not in the watch set: code={code}");
+            std::os::seraph::log!(warn: "death queue not in the watch set, code={code}");
         }
     }
 }
@@ -145,7 +147,7 @@ pub fn watch_loop(rt: &'static VfsdRuntime) -> !
         syscall::thread_exit();
     }
 
-    let mut guard = ipc::recv_guard::RecvGuard::new(crate::recv_diag);
+    let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
     loop
     {
         let badge = match syscall::wait_set_wait(rt.watch.set)

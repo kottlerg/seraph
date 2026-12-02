@@ -67,6 +67,23 @@ pub enum Fault
     Code(u32),
 }
 
+/// The fault in the log form of its value: its kind, and the step or the
+/// response code it carries as `key=value` (docs/coding-standards.md
+/// § Log Messages).
+impl core::fmt::Display for Fault
+{
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+    {
+        match self
+        {
+            Self::Timeout(step) => write!(f, "timeout, step={step:?}"),
+            Self::Protocol(step) => write!(f, "protocol fault, step={step:?}"),
+            Self::Malformed => f.write_str("malformed response"),
+            Self::Code(code) => write!(f, "response code={code:#x}"),
+        }
+    }
+}
+
 /// Poll `ready` until it holds, pausing on `wait` between reads.
 ///
 /// # Errors
@@ -95,6 +112,24 @@ mod tests
 {
     use super::*;
     use crate::sim::Polls;
+
+    // Defect caught: a fault logged in its `Debug` form, whose values are
+    // not `key=value` and whose response code is not hexadecimal
+    // (docs/coding-standards.md § Log Messages).
+    #[test]
+    fn a_fault_reads_in_its_log_form()
+    {
+        assert_eq!(
+            Fault::Timeout(Step::Execute).to_string(),
+            "timeout, step=Execute"
+        );
+        assert_eq!(
+            Fault::Protocol(Step::Locality).to_string(),
+            "protocol fault, step=Locality"
+        );
+        assert_eq!(Fault::Malformed.to_string(), "malformed response");
+        assert_eq!(Fault::Code(0x922).to_string(), "response code=0x922");
+    }
 
     #[test]
     fn poll_ends_at_the_bound_when_the_condition_never_holds()

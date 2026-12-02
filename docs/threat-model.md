@@ -26,9 +26,10 @@ Each boundary's section names its **Attacker**, its **Assets**, its **Assumption
 verification), and its **Gaps**. A gap is a way the attacker can still reach an asset, or a part of
 the boundary that no test or proof covers. § Attackers Out of Scope lists the attackers no section
 is held against yet. The files a section's Mitigations and Fuzz targets and proof harnesses name
-in backticks, and the files under a directory they name, are the scope of the section's threat
-audit ([conventions.md](conventions.md) § Threat audit); a mitigation that names no file is a
-defect of this document.
+in backticks, each by its path from the repository root, and the files under a directory they
+name, are the scope of the section's threat audit ([conventions.md](conventions.md) § Threat
+audit); a mitigation that names no file, or that names one by its bare file name, is a defect of
+this document.
 
 Implementation status: every section is provisional until the hardening milestone, v0.13.0
 ([#686](https://github.com/kottlerg/seraph/issues/686)), audits the whole attack surface against
@@ -165,8 +166,9 @@ service executes as built, since procmgr verified it.
   backs off and ends the process when a failure persists, so a wedged receive cannot spin
   ([ipc-design.md](ipc-design.md) § Receive-Failure Policy; `shared/ipc/src/recv_guard.rs`).
 - The variable-length wire formats are decoded by code the sender and the receiver share, in
-  `shared/ipc` (`log_record.rs`, `log_query.rs`, `log_control.rs`, `procmgr_snapshot.rs`,
-  `memmgr_capture.rs` and the label modules), `shared/namespace-protocol` and
+  `shared/ipc` (`shared/ipc/src/log_record.rs`, `shared/ipc/src/log_query.rs`,
+  `shared/ipc/src/log_control.rs`, `shared/ipc/src/procmgr_snapshot.rs`,
+  `shared/ipc/src/memmgr_capture.rs` and the label modules), `shared/namespace-protocol` and
   `shared/hwrng-protocol`.
 
 **Fuzz targets and proof harnesses.**
@@ -201,9 +203,10 @@ service executes as built, since procmgr verified it.
   candidates, procmgr's process and child list entries, a PCI function word, a `MINT_CLASS_SEND`
   request's class name, an input event word, the reason a `QUERY_PROCESS` answer gives, and the
   decoders inside the syscall wrappers: a creator's bootstrap round, its positional slots and a
-  child's request (`bootstrap.rs`), devmgr's replies to a driver's ready, class and DMA calls
-  (`devmgr_client.rs`, `devmgr_dma_client.rs`), and procmgr's `MAKE_RESIDENT` and
-  `MAKE_PRIVATE` replies (`procmgr_debug_client.rs`); CI's gating `fuzz` job runs it as it runs
+  child's request (`shared/ipc/src/bootstrap.rs`), devmgr's replies to a driver's ready, class
+  and DMA calls (`shared/ipc/src/devmgr_client.rs`, `shared/ipc/src/devmgr_dma_client.rs`), and
+  procmgr's `MAKE_RESIDENT` and `MAKE_PRIVATE` replies
+  (`shared/ipc/src/procmgr_debug_client.rs`); CI's gating `fuzz` job runs it as it runs
   `hwrng-protocol`.
 - The `proofs` modules of `shared/ipc` prove the same decoders: a record and a history reply by
   their steps (each field at any offset of a payload past its longest key, and its length prefixes
@@ -348,12 +351,13 @@ loader reached only through such an image is a defect, not an attack.
   in `core/boot/src/main.rs`), procmgr every image it creates (`services/procmgr/src/image.rs`);
   init loads memmgr and procmgr only from boot modules the bootloader verified
   ([signing.md](signing.md) § Verifier Discipline).
-- devmgr parses no byte of a drivers-directory file before procmgr has verified it: procmgr reads
-  each entry once into a run only memmgr can write and verifies it in the driver role under its
-  install path (`procmgr_labels::READ_VERIFIED`, refused to a reader whose policy loads no driver);
-  devmgr runs `elf::validate_executable`, `elf::find_note_streaming` and the declaration decoder
-  over the verified body alone, and creates the driver from the same run, which procmgr verifies
-  again (`verified_decl` in `services/devmgr/src/decls.rs`;
+- devmgr parses no byte of a drivers-directory file before procmgr has verified it: it reads only
+  the entries the directory's signed index names, and procmgr reads each entry once into a run only
+  memmgr can write and verifies it in the driver role under its install path
+  (`procmgr_labels::READ_VERIFIED`, refused to a reader whose policy loads no driver); devmgr runs
+  `elf::validate_executable`, `elf::find_note_streaming` and the declaration decoder over the
+  verified body alone, once its SHA-512 is the index line's, and creates the driver from the same
+  run, which procmgr verifies again (`verified_decl` in `services/devmgr/src/decls.rs`;
   [driver-binding.md](driver-binding.md) § Declaration Bounds).
 - The ELF parser, `shared/elf`, reads only inside the slice it is given: `validate_executable`
   checks the identification, the type, the machine and the program-header table's bounds;
@@ -399,11 +403,10 @@ loader reached only through such an image is a defect, not an attack.
 
 **Gaps.**
 
-- The set of images in `/services/drivers/` is not signed: the storage writer can remove a driver,
-  add one signed for its install path that the deployer did not install, or put back an older
-  signed copy whose security version the floor admits, and so change or block which driver a
-  device binds, though every driver devmgr binds is signed
-  ([#1665](https://github.com/kottlerg/seraph/issues/1665)).
+- A whole older `/services/drivers/` directory with its older signed index, at a security version
+  the floor admits, verifies, so the storage writer can put back the drivers the deployer once
+  installed, as for a configuration directory
+  ([#1416](https://github.com/kottlerg/seraph/issues/1416)).
 
 ---
 
@@ -547,9 +550,9 @@ describes the remapping units truly.
 - A driver takes a used-ring element only for a chain it has outstanding, with its length clamped
   to the chain's device-writable buffers, and refuses a used index past its outstanding chains,
   freeing nothing on a refusal; it reads each device-written field once and never reads back the
-  descriptor table or the available index, and reads a 64-bit configuration field only whole under
-  one configuration generation (`Chains::take_used` in
-  `services/drivers/virtio/core/src/virtqueue.rs`, `settle` in
+  descriptor table or the available index, and reads a 64-bit configuration field only whole, and
+  fields it reads together only all, under one configuration generation (`Chains::take_used` in
+  `services/drivers/virtio/core/src/virtqueue.rs`, `settle` and `settle_with` in
   `services/drivers/virtio/core/src/pci.rs`).
 - A block driver that loses a request resets its device before it gives the client's memory back,
   and exits without replying when the device does not acknowledge the reset (`quiesce_device` in
@@ -563,11 +566,11 @@ describes the remapping units truly.
   reads of a configuration word and of a 64-bit configuration field, from the seeds in
   `services/drivers/virtio/core/fuzz/virtio-core/seeds/`; CI's gating `fuzz` job runs it on a pull
   request whose change can affect it and the campaign for 30 minutes.
-- The `proofs` modules of `services/drivers/virtio/core/src/virtqueue.rs` and `pci.rs` prove, by
-  induction over a queue's life, that every chain submitted and every used element taken keeps the
-  queue's bookkeeping consistent and frees only an outstanding chain, and the placement of a
-  configuration word and the settling of a 64-bit read ([testing.md](testing.md) § Bounded
-  verification); CI's `kani` jobs run them.
+- The `proofs` modules of `services/drivers/virtio/core/src/virtqueue.rs` and
+  `services/drivers/virtio/core/src/pci.rs` prove, by induction over a queue's life, that every
+  chain submitted and every used element taken keeps the queue's bookkeeping consistent and frees
+  only an outstanding chain, and the placement of a configuration word and the settling of a 64-bit
+  read ([testing.md](testing.md) § Bounded verification); CI's `kani` jobs run them.
 - The booted `dma-confinement` and `hotplug` cases test the confinement policy and hot-add
   ([testing.md](testing.md) § Gating).
 - svctest's `blk_regions` phase tests the hold: a registered region's frames whose lender revoked
@@ -626,9 +629,10 @@ and the verifier), `shared/crypto` (the primitives), `core/boot/src/main.rs`,
   its records, `Attributes::parse`, `Certificate::parse`, `TrustStore::parse`,
   `EnrolledStore::parse` and `TrustRequest::parse`. CI's gating `fuzz` job runs it on a pull
   request whose change can affect it and the campaign for 30 minutes.
-- The `proofs` modules of `shared/objsig/src/trailer.rs`, `attrs.rs`, `cert.rs`, `store.rs` and
-  `enrol.rs` prove the same property by induction over each walk ([testing.md](testing.md)
-  § Bounded verification); CI's `kani` jobs run them. The footer, the record cut and the close
+- The `proofs` modules of `shared/objsig/src/trailer.rs`, `shared/objsig/src/attrs.rs`,
+  `shared/objsig/src/cert.rs`, `shared/objsig/src/store.rs` and `shared/objsig/src/enrol.rs` prove
+  the same property by induction over each walk ([testing.md](testing.md) § Bounded
+  verification); CI's `kani` jobs run them. The footer, the record cut and the close
   are proven on any input up to their bounds, a record's decode on any fields of each certificate
   length, the attributes on any input of up to 103 bytes, the certificate on any input, each
   store's header layout on any input up to one anchor and one revoked key id, an anchor's check on
@@ -650,9 +654,6 @@ and the verifier), `shared/crypto` (the primitives), `core/boot/src/main.rs`,
   floor included ([signing.md](signing.md) § Rollback Floor); and an older signed configuration
   directory at an admitted security version verifies
   ([#1416](https://github.com/kottlerg/seraph/issues/1416)).
-- The set of drivers in `/services/drivers/` is not signed, so an attacker adds, removes or rolls
-  back signed drivers there (§ ELF Loading,
-  [#1665](https://github.com/kottlerg/seraph/issues/1665)).
 - Secure Boot and a TPM are not required by the platform floor
   ([#1420](https://github.com/kottlerg/seraph/issues/1420)), and no project root key signs releases
   yet ([#1073](https://github.com/kottlerg/seraph/issues/1073)).

@@ -609,7 +609,7 @@ pub(crate) fn resolve_seeds(
             Ok(cap) => caps.push(cap),
             Err(code) =>
             {
-                std::os::seraph::log!(warn: "launch {svc_name}: seed {name:?} unresolved (code={code})");
+                std::os::seraph::log!(warn: "launch {svc_name}: seed {name:?} unresolved, code={code}");
                 caps.push(0);
             }
         }

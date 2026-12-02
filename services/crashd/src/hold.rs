@@ -41,6 +41,7 @@
 use core_file::policy::Policy;
 use ipc::IpcMessage;
 use ipc::recv_guard::RecvGuard;
+use ipc::serve::Reply;
 use oom_hold::{Admit, Ended, Found, Held, Holds, Key, Refusal, Room, Rooms, SLOTS, Waits, Why};
 use syscall_abi::{
     FAULT_FORWARD_REASON_WORD, FAULT_KIND_VM, FAULT_LABEL, FAULT_REPLY_KILL, FAULT_REPLY_REDIRECT,
@@ -48,8 +49,8 @@ use syscall_abi::{
 };
 
 use crate::{
-    Dump, WAIT_RETRY_MS, WAKE_FAULT, WAKE_LIVE, bounded, delete_caps, guarded, handle_fault,
-    now_ms, recv_diag,
+    Dump, Slot, WAIT_RETRY_MS, WAKE_FAULT, WAKE_LIVE, bounded, delete_caps, guarded, handle_fault,
+    now_ms,
 };
 
 /// The wait-set badge of the memory-pressure Notification.
@@ -181,7 +182,7 @@ impl Hold
         let Some(pressure) = std::os::seraph::memory_pressure_notification()
         else
         {
-            std::os::seraph::log!(warn: "no memory-pressure registration; no fault held");
+            std::os::seraph::log!(warn: "fault hold off: no memory-pressure registration");
             return None;
         };
         let mut endpoints = [0u64; SLOTS];
@@ -191,7 +192,7 @@ impl Hold
             else
             {
                 delete_caps(&endpoints);
-                std::os::seraph::log!(warn: "hold endpoints not made; no fault held");
+                std::os::seraph::log!(warn: "fault hold off: hold endpoints not made");
                 return None;
             };
             *slot = cap;
@@ -211,7 +212,7 @@ impl Hold
             // Deleting the set removes the members it took.
             delete_caps(&[wait_set]);
             delete_caps(&endpoints);
-            std::os::seraph::log!(warn: "hold wait set not made; no fault held");
+            std::os::seraph::log!(warn: "fault hold off: hold wait set not made");
             return None;
         }
         // A change signalled before now is in the read made here.
@@ -223,7 +224,7 @@ impl Hold
             wait_set,
             pressure,
             rooms: read_rooms(),
-            guard: RecvGuard::new(recv_diag),
+            guard: RecvGuard::new(recv_pool::log_recv_failure),
         })
     }
 
@@ -232,7 +233,10 @@ impl Hold
     /// deadline passed, then wait for a fault, a live-core request, a signal
     /// from memmgr, or the next deadline. A live core delays the holds' ends
     /// and the faults that arrive meanwhile by at most the dump's bound, as a
-    /// crash core does.
+    /// crash core does. Each reply goes through one slot that sends alone
+    /// ([`Reply::in_wait_set`]), and a turn's last reply is sent at the loop's
+    /// top, before the holds' ends receive from their endpoints, since a
+    /// receive would release a caller whose reply is still owed.
     fn serve(
         mut self,
         endpoint: u64,
@@ -242,15 +246,20 @@ impl Hold
         ipc_buf: *mut u64,
     ) -> !
     {
+        let mut reply = Slot {
+            reply: Reply::in_wait_set(),
+            endpoint,
+        };
         loop
         {
+            let _ = reply.flush(ipc_buf);
             self.refresh_rooms();
-            self.end_opened(policy, authority, ipc_buf);
+            self.end_opened(policy, authority, ipc_buf, &mut reply);
             while let Some(slot) = self.holds.due(now_ms())
             {
-                self.end(slot, Why::Due, policy, authority, ipc_buf);
+                self.end(slot, Why::Due, policy, authority, ipc_buf, &mut reply);
             }
-            self.end_reasked(policy, authority, ipc_buf);
+            self.end_reasked(policy, authority, ipc_buf, &mut reply);
             // 0 waits without bound; a deadline due within the millisecond
             // waits one.
             let timeout = self
@@ -265,7 +274,7 @@ impl Hold
                     let received = unsafe { ipc::ipc_try_recv(endpoint, ipc_buf) };
                     if let Some(msg) = guarded(&mut self.guard, &received)
                     {
-                        self.dispatch(msg, policy, authority, ipc_buf);
+                        self.dispatch(msg, policy, authority, ipc_buf, &mut reply);
                     }
                 }
                 Ok(WAKE_LIVE) =>
@@ -275,7 +284,7 @@ impl Hold
                     if let Some(msg) = guarded(&mut self.guard, &received)
                     {
                         let dump = self.dump();
-                        crate::live::serve(msg, authority, ipc_buf, dump);
+                        crate::live::serve(msg, authority, ipc_buf, dump, &mut reply);
                     }
                 }
                 // A held fault reached its slot's endpoint; memory that came
@@ -296,7 +305,7 @@ impl Hold
                 {}
                 Err(e) =>
                 {
-                    bounded(|| std::os::seraph::log!(warn: "hold wait failed (err={e})"));
+                    bounded(|| std::os::seraph::log!(warn: "hold wait failed, err={e}"));
                     std::thread::sleep(std::time::Duration::from_millis(WAIT_RETRY_MS));
                 }
             }
@@ -337,14 +346,21 @@ impl Hold
     /// Answer the fault `msg` from the crash endpoint: hold a holdable one,
     /// or resume it at once when the memory it waits for came back since
     /// memmgr declined it; report and decline every other.
-    fn dispatch(&mut self, msg: &IpcMessage, policy: &Policy, authority: u64, ipc_buf: *mut u64)
+    fn dispatch(
+        &mut self,
+        msg: &IpcMessage,
+        policy: &Policy,
+        authority: u64,
+        ipc_buf: *mut u64,
+        reply: &mut Slot,
+    )
     {
         if msg.label != FAULT_LABEL
         {
             // Only procmgr holds a SEND on the endpoint, and it sends crashd
-            // none; answer anything else without acting on it.
-            // SAFETY: ipc_buf is the registered IPC buffer page.
-            let _ = unsafe { ipc::ipc_reply(&IpcMessage::new(FAULT_REPLY_KILL), ipc_buf) };
+            // none; answer anything else without acting on it, the turn's
+            // last act.
+            reply.set(&IpcMessage::new(FAULT_REPLY_KILL));
             return;
         }
         self.refresh_rooms();
@@ -352,7 +368,7 @@ impl Hold
         else
         {
             let dump = self.dump();
-            handle_fault(msg, policy, authority, ipc_buf, dump);
+            handle_fault(msg, policy, authority, ipc_buf, dump, reply);
             return;
         };
         let now = now_ms();
@@ -370,12 +386,11 @@ impl Hold
         {
             Admit::Hold { slot, deadline } =>
             {
-                self.redirect(slot, fault, deadline.saturating_sub(now), ipc_buf);
+                self.redirect(slot, fault, deadline.saturating_sub(now), ipc_buf, reply);
             }
             Admit::Resume =>
             {
-                // SAFETY: ipc_buf is the registered IPC buffer page.
-                let _ = unsafe { ipc::ipc_reply(&IpcMessage::new(FAULT_REPLY_RESUME), ipc_buf) };
+                let _ = reply.send_now(&IpcMessage::new(FAULT_REPLY_RESUME), ipc_buf);
                 bounded(|| {
                     std::os::seraph::log!(
                         "fault badge={} addr={:#x} resumed at once: {}",
@@ -401,14 +416,22 @@ impl Hold
                     );
                 });
                 let dump = self.dump();
-                handle_fault(msg, policy, authority, ipc_buf, dump);
+                handle_fault(msg, policy, authority, ipc_buf, dump, reply);
             }
         }
     }
 
     /// Redirect the fault whose reply crashd holds to `slot`'s endpoint, which
-    /// [`Holds::admit`] gave it for `stall_ms`.
-    fn redirect(&mut self, slot: usize, fault: Message, stall_ms: u64, ipc_buf: *mut u64)
+    /// [`Holds::admit`] gave it for `stall_ms`, through `reply`, sent at once:
+    /// its outcome decides the hold.
+    fn redirect(
+        &mut self,
+        slot: usize,
+        fault: Message,
+        stall_ms: u64,
+        ipc_buf: *mut u64,
+        reply: &mut Slot,
+    )
     {
         let Some(&target) = self.endpoints.get(slot)
         else
@@ -420,14 +443,15 @@ impl Hold
             .word(0, u64::try_from(slot).unwrap_or(u64::MAX))
             .cap(target)
             .build();
-        // SAFETY: ipc_buf is the registered IPC buffer page.
-        if let Err(e) = unsafe { ipc::ipc_reply(&redirect, ipc_buf) }
+        // The endpoint's cap stays crashd's when the reply is not delivered:
+        // the slot keeps it.
+        if !reply.send_now(&redirect, ipc_buf)
         {
             // The reply claimed the fault: it is unhandled, its thread killed.
             let _ = self.holds.cancel(slot);
             bounded(|| {
                 std::os::seraph::log!(
-                    warn: "fault badge={} addr={:#x} not held: redirect failed (err={e})",
+                    warn: "fault badge={} addr={:#x} not held: redirect not delivered",
                     fault.badge,
                     fault.addr()
                 );
@@ -445,7 +469,7 @@ impl Hold
         if let Err(e) = syscall::wait_set_add(self.wait_set, target, badge)
         {
             bounded(|| {
-                std::os::seraph::log!(warn: "hold slot {slot} not watched (err={e})");
+                std::os::seraph::log!(warn: "hold slot {slot} not watched, err={e}");
             });
         }
         // The repeat of a re-asked fault is held again, wherever a slot is
@@ -467,7 +491,7 @@ impl Hold
     }
 
     /// End every hold whose memory is there and whose fault has arrived.
-    fn end_opened(&mut self, policy: &Policy, authority: u64, ipc_buf: *mut u64)
+    fn end_opened(&mut self, policy: &Policy, authority: u64, ipc_buf: *mut u64, reply: &mut Slot)
     {
         let mut opened = [false; SLOTS];
         for slot in self.holds.opened(self.rooms)
@@ -479,7 +503,7 @@ impl Hold
         }
         for (slot, _) in opened.iter().enumerate().filter(|(_, open)| **open)
         {
-            self.end(slot, Why::RoomOpened, policy, authority, ipc_buf);
+            self.end(slot, Why::RoomOpened, policy, authority, ipc_buf, reply);
         }
     }
 
@@ -488,7 +512,7 @@ impl Hold
     /// ([`Holds::reasks`]). Each read crashd makes is followed by this, at the
     /// loop's top: after a signal from memmgr, after a fault it dispatched,
     /// and after a held fault arrived.
-    fn end_reasked(&mut self, policy: &Policy, authority: u64, ipc_buf: *mut u64)
+    fn end_reasked(&mut self, policy: &Policy, authority: u64, ipc_buf: *mut u64, reply: &mut Slot)
     {
         let mut reask = [false; SLOTS];
         for slot in self.holds.reasks(self.rooms)
@@ -500,7 +524,7 @@ impl Hold
         }
         for (slot, _) in reask.iter().enumerate().filter(|(_, ask)| **ask)
         {
-            self.end(slot, Why::Reask, policy, authority, ipc_buf);
+            self.end(slot, Why::Reask, policy, authority, ipc_buf, reply);
         }
     }
 
@@ -508,8 +532,18 @@ impl Hold
     /// endpoint, and resume it, or report and decline it, or, when it is no
     /// longer queued there, free the slot, or, when it has not arrived by its
     /// deadline, replace the slot's endpoint. Memory that came back before the
-    /// fault arrived leaves the hold as it is.
-    fn end(&mut self, slot: usize, why: Why, policy: &Policy, authority: u64, ipc_buf: *mut u64)
+    /// fault arrived leaves the hold as it is. The fault's reply goes through
+    /// `reply`, empty here, and is sent at once: a log line follows it, and
+    /// the next end's receive would release its caller.
+    fn end(
+        &mut self,
+        slot: usize,
+        why: Why,
+        policy: &Policy,
+        authority: u64,
+        ipc_buf: *mut u64,
+        reply: &mut Slot,
+    )
     {
         let Some(&target) = self.endpoints.get(slot)
         else
@@ -554,8 +588,7 @@ impl Hold
         {
             Ended::Resume(held) =>
             {
-                // SAFETY: ipc_buf is the registered IPC buffer page.
-                let _ = unsafe { ipc::ipc_reply(&IpcMessage::new(FAULT_REPLY_RESUME), ipc_buf) };
+                let _ = reply.send_now(&IpcMessage::new(FAULT_REPLY_RESUME), ipc_buf);
                 bounded(|| {
                     std::os::seraph::log!(
                         "fault badge={} addr={:#x} resumed after {} ms: {}",
@@ -568,8 +601,7 @@ impl Hold
             }
             Ended::Reasked(held) =>
             {
-                // SAFETY: ipc_buf is the registered IPC buffer page.
-                let _ = unsafe { ipc::ipc_reply(&IpcMessage::new(FAULT_REPLY_RESUME), ipc_buf) };
+                let _ = reply.send_now(&IpcMessage::new(FAULT_REPLY_RESUME), ipc_buf);
                 bounded(|| {
                     std::os::seraph::log!(
                         "fault badge={} addr={:#x} re-asked after {} ms: no commit draw room \
@@ -591,7 +623,7 @@ impl Hold
                     );
                 });
                 let dump = self.dump();
-                handle_fault(&fault.rebuilt(), policy, authority, ipc_buf, dump);
+                handle_fault(&fault.rebuilt(), policy, authority, ipc_buf, dump, reply);
             }
             Ended::Withdrawn(held) =>
             {
@@ -608,8 +640,7 @@ impl Hold
             {
                 bounded(|| {
                     std::os::seraph::log!(
-                        warn: "fault badge={} addr={:#x} not delivered to its hold in {} ms; \
-                               slot {slot} endpoint replaced",
+                        warn: "fault badge={} addr={:#x} not delivered to its hold in {} ms, slot={slot}",
                         fault.badge,
                         fault.addr(),
                         held_ms(&held)

@@ -449,9 +449,10 @@ const ROOTFS_MANAGED_ROOTS: &[&str] = &["config", "data"];
 
 /// Directories the image holds empty, which `rootfs/` cannot carry since git
 /// tracks no empty directory: `crash/`, where crashd writes cores
-/// (services/crashd/docs/operation.md § Core Dump). The disk packer copies a
-/// sysroot directory, empty or not.
-const EMPTY_DIRS: &[&str] = &["crash"];
+/// (services/crashd/docs/operation.md § Core Dump), and `log/`, where
+/// logdisk writes the log (services/logdisk/README.md). The disk packer
+/// copies a sysroot directory, empty or not.
+const EMPTY_DIRS: &[&str] = &["crash", "log"];
 
 /// Mirror `rootfs/` into the sysroot (skipping README.md), install the data
 /// files of `arch` ([`install_data_files`]), create
@@ -511,9 +512,9 @@ pub fn install_rootfs(ctx: &BuildContext, arch: Arch) -> Result<()>
     keep.insert(synthesise_svctest_large_bin(ctx)?);
     keep.insert(synthesise_svctest_bench_bin(ctx)?);
     keep.insert(synthesise_svctest_verified(ctx)?);
-    // Each configuration directory's index, which every pack writes afresh
-    // from the files the directory holds then.
-    keep.extend(crate::signing::config_indexes(&ctx.sysroot));
+    // Each configuration and drivers directory's index, which every pack
+    // writes afresh from the files the directory holds then.
+    keep.extend(crate::signing::signed_indexes(&ctx.sysroot));
     for dir in EMPTY_DIRS
     {
         let dst = ctx.sysroot.join(dir);
@@ -892,10 +893,13 @@ mod tests
             bin_dir.join("procmgr").exists(),
             "build-owned binary untouched"
         );
-        assert!(
-            sysroot.join("crash").is_dir(),
-            "empty image directory created"
-        );
+        for dir in ["crash", "log"]
+        {
+            assert!(
+                sysroot.join(dir).is_dir(),
+                "empty image directory {dir} created"
+            );
+        }
         // Defect caught: a data file not installed, or pruned as a file with
         // no `rootfs/` source, so the bundle that names it cannot be composed.
         assert!(data.len() >= 2, "riscv64 installs a platform table");

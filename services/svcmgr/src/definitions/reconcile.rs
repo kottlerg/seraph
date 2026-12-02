@@ -207,7 +207,7 @@ pub fn reconcile_and_launch(
         endowed_servers::death(pending, endowed_servers::VFSD, ctx.ipc_buf).map_or(Ok(()), Err)
     };
     server_death(pending)?;
-    log!("svcmgr: scanning {SERVICES_DIR} through its index");
+    log!(debug: "scanning {SERVICES_DIR}");
 
     let dir = match IndexedDir::open(SERVICES_DIR)
     {
@@ -215,6 +215,7 @@ pub fn reconcile_and_launch(
         Err(e) =>
         {
             server_death(pending)?;
+            // log-lint: allow(sender-name) the signing case `index` (xtask/src/commands/test/signing.rs)
             log!(
                 warn: "svcmgr: {SERVICES_DIR}/index not read ({:?}); no recipe is read",
                 e.kind()
@@ -239,18 +240,18 @@ pub fn reconcile_and_launch(
     {
         if !is_recipe_name(name)
         {
-            log!(warn: "svcmgr: {SERVICES_DIR}/{name}: named by the index but not a recipe; not read");
+            log!(warn: "{SERVICES_DIR}/{name}: named by the index but not a recipe");
             continue;
         }
         if entries.try_reserve(1).is_err()
         {
-            log!(warn: "svcmgr: no memory to list {name}; dropped");
+            log!(warn: "no memory to list {name}");
             continue;
         }
         let Some(name) = try_string(name)
         else
         {
-            log!(warn: "svcmgr: no memory to list {name}; dropped");
+            log!(warn: "no memory to list {name}");
             continue;
         };
         // Within the slot reserved above, so the push cannot grow.
@@ -265,13 +266,13 @@ pub fn reconcile_and_launch(
     let Some(mut defs) = parse_recipes(&dir, &entries, pending, ctx.ipc_buf)?
     else
     {
-        log!(warn: "svcmgr: no memory to parse {} recipes", entries.len());
+        log!(warn: "no memory to parse {} recipes", entries.len());
         release_unsupervised(pending, "no memory for the recipes");
         return Ok(Reconciled::Running);
     };
     svcmgr_defs::launch_order(&mut defs, |def| {
         log!(
-            warn: "svcmgr: {} is in a seed cycle; launched before a provider it seeds from",
+            warn: "seed cycle: {} launched before a provider it seeds from",
             def.name
         );
     });
@@ -280,14 +281,14 @@ pub fn reconcile_and_launch(
     // any later one is a configuration error, launched without the cap.
     svcmgr_defs::keep_one_entropy_holder(&mut defs, |def| {
         log!(
-            warn: "svcmgr: {} also declares entropy_authority; not given",
+            warn: "second entropy_authority ignored: {}",
             def.name
         );
     });
     // One PMU-authority holder, chosen the same way.
     svcmgr_defs::keep_one_pmu_holder(&mut defs, |def| {
         log!(
-            warn: "svcmgr: {} also declares pmu_authority; not given",
+            warn: "second pmu_authority ignored: {}",
             def.name
         );
     });
@@ -316,7 +317,7 @@ pub fn reconcile_and_launch(
             else
             {
                 log!(
-                    warn: "svcmgr: {} also declares shutdown_actuator; not recognised",
+                    warn: "second shutdown_actuator ignored: {}",
                     def.name
                 );
             }
@@ -362,6 +363,7 @@ fn parse_recipes(
                 {
                     return Err(exit_reason);
                 }
+                // log-lint: allow(sender-name) the signing case `configuration` (xtask/src/commands/test/signing.rs)
                 log!(
                     warn: "svcmgr: {}/{filename}: named by the index, not read ({:?}); dropped",
                     dir.dir(),
@@ -373,14 +375,14 @@ fn parse_recipes(
         let Ok(contents) = core::str::from_utf8(verified.bytes())
         else
         {
-            log!(warn: "svcmgr: parse {}/{filename}: not UTF-8", dir.dir());
+            log!(warn: "parse {}/{filename}: not UTF-8", dir.dir());
             continue;
         };
         match parse(service_name, contents)
         {
             // Within the capacity reserved above, so the push cannot grow.
             Ok(d) => defs.push(d),
-            Err(e) => log!(warn: "svcmgr: parse {}/{filename}: {e}", dir.dir()),
+            Err(e) => log!(warn: "parse {}/{filename}: {e}", dir.dir()),
         }
     }
     Ok(Some(defs))
@@ -408,10 +410,7 @@ fn record_shutdown_actuator(
         {
             table.shutdown_actuator = Some(ShutdownActuator { slot, badge });
         }
-        _ => log!(
-            warn: "svcmgr: shutdown actuator {service} has no supervised endpoint; \
-             graceful shutdown unavailable"
-        ),
+        _ => log!(error: "shutdown actuator {service} has no supervised endpoint"),
     }
 }
 
@@ -448,7 +447,7 @@ fn handle_definition(
         .find(|p| !p.consumed && p.matches(&def.name))
     {
         slot.consumed = true;
-        log!("svcmgr: bind only: {}", def.name);
+        log!(debug: "bind only: {}", def.name);
         // init-created service: init endowed its thread cap and the cap
         // its address space is observed through. Bind happens after the fact
         // (the thread has been running since its bootstrap spawn);
@@ -457,6 +456,7 @@ fn handle_definition(
     }
 
     // Not registered by init → svcmgr launches it.
+    // log-lint: allow(sender-name) the shutdown case's LAUNCHING_MARKER (xtask/src/commands/test/shutdown/core_death.rs)
     log!("svcmgr: launching: {}", def.name);
 
     // Every launch is supervised, a `restart = never` one included, whose
@@ -480,7 +480,7 @@ fn handle_definition(
     else
     {
         log!(
-            warn: "svcmgr: no memory for a service-table slot; dropping {}",
+            warn: "no memory for {}'s service-table slot",
             def.name
         );
         return None;
@@ -492,7 +492,7 @@ fn handle_definition(
     let (Some(mut entry), Some(mut recipe)) = (build_entry(def), recipe_from(def))
     else
     {
-        log!(warn: "svcmgr: no memory for {}'s entry; not launched", def.name);
+        log!(warn: "no memory for {}'s entry", def.name);
         return None;
     };
     recipe.shutdown_actuator = role == launch::Role::ShutdownActuator;
@@ -500,7 +500,7 @@ fn handle_definition(
     let Some(launched) = launch::launch(def, ctx, registry, tag, role)
     else
     {
-        log!(warn: "svcmgr: launch failed: {}", def.name);
+        log!(error: "launch failed: {}", def.name);
         return None;
     };
 
@@ -531,6 +531,7 @@ fn handle_definition(
 /// bootstrap`.
 fn log_boot_death(def: &Definition, exit_reason: u64)
 {
+    // log-lint: allow(sender-name) the shutdown case's BOOT_DEATH_MARKER (xtask/src/commands/test/shutdown/core_death.rs)
     log!(
         warn: "svcmgr: {} died during its bootstrap (exit reason {exit_reason:#x})",
         def.name
@@ -584,7 +585,7 @@ fn bind_only(
     else
     {
         log!(
-            warn: "svcmgr: no memory for a service-table slot; dropping {}",
+            warn: "no memory for {}'s service-table slot",
             def.name
         );
         release();
@@ -594,7 +595,7 @@ fn bind_only(
     else
     {
         log!(
-            warn: "svcmgr: no memory for {}'s entry; running unsupervised",
+            warn: "{} runs unsupervised: no memory for its entry",
             def.name
         );
         release();
@@ -610,7 +611,7 @@ fn bind_only(
     {
         // Recorded all the same: a revoked thread cap is a death the resync
         // after reconciliation routes.
-        log!(warn: "svcmgr: bind death-notification failed for {}", def.name);
+        log!(warn: "bind only {}: death observer bind failed", def.name);
     }
     entry.thread_cap = pending.thread_cap;
     let bound = match pending.observer
@@ -630,7 +631,7 @@ fn bind_only(
     if !bound
     {
         log!(
-            warn: "svcmgr: no address-space observer for {}; only its main thread's death is seen",
+            warn: "no address-space observer for {}",
             def.name
         );
     }
@@ -756,7 +757,7 @@ pub fn release_unsupervised(pending: &mut [PendingRegistration], reason: &str)
     for slot in pending.iter_mut().filter(|p| !p.consumed)
     {
         log!(
-            warn: "svcmgr: {reason}; {} runs unsupervised",
+            warn: "{} runs unsupervised: {reason}",
             slot.name_str()
         );
         release_registration(slot);
@@ -776,6 +777,7 @@ fn report_orphans(pending: &[PendingRegistration])
     {
         if !slot.consumed
         {
+            // log-lint: allow(sender-name) the signing case `index` (xtask/src/commands/test/signing.rs)
             log!(
                 warn: "svcmgr: registered without definition: {} (refusing to bind)",
                 slot.name_str()

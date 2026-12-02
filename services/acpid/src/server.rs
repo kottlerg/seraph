@@ -211,7 +211,7 @@ pub fn serve(
         let Ok(job) = jobs.recv()
         else
         {
-            std::os::seraph::log!(error: "the work channel closed; exiting");
+            std::os::seraph::log!(critical: "the work channel closed; exiting");
             syscall::process_exit(1);
         };
         match job
@@ -337,12 +337,12 @@ impl HotplugServer
             let Some(slot) = hotplug::target(ns, &target)
             else
             {
-                std::os::seraph::log!(warn: "Notify({at}, {value:#x}) dropped: no such object");
+                std::os::seraph::log!(warn: "{at}: Notify({value:#x}) dropped: no such object");
                 continue;
             };
             if self.slots.holds(slot, event)
             {
-                std::os::seraph::log!(debug: "Notify({at}, {value:#x}) dropped: its slot holds it");
+                std::os::seraph::log!(debug: "{at}: Notify({value:#x}) dropped: its slot holds it");
                 continue;
             }
             let route = hotplug::route(
@@ -355,7 +355,7 @@ impl HotplugServer
                 Ok(route) => hotplug::port(route, |f| hotplug::secondary_bus(platform, f)),
                 Err(why) =>
                 {
-                    std::os::seraph::log!(warn: "Notify({at}, {value:#x}) dropped: {why:?}");
+                    std::os::seraph::log!(warn: "{at}: Notify({value:#x}) dropped: {why:?}");
                     continue;
                 }
             };
@@ -363,7 +363,7 @@ impl HotplugServer
             else
             {
                 std::os::seraph::log!(
-                    warn: "Notify({at}, {value:#x}) dropped: a bridge above it reads no bus"
+                    warn: "{at}: Notify({value:#x}) dropped: a bridge above it reads no bus"
                 );
                 continue;
             };
@@ -393,7 +393,7 @@ impl HotplugServer
                 {}
                 Held::NoMemory =>
                 {
-                    std::os::seraph::log!(warn: "Notify({at}, {value:#x}) dropped: no memory to hold it");
+                    std::os::seraph::log!(warn: "{at}: Notify({value:#x}) dropped: no memory to hold it");
                 }
             }
         }
@@ -488,7 +488,7 @@ fn run_hotplug_methods(
         }
         (Err(e), _) =>
         {
-            std::os::seraph::log!(warn: "hotplug: {what} of {at}: devmgr's job failed: {e:?}");
+            std::os::seraph::log!(warn: "hotplug: {what} of {at}: devmgr's job failed, {e}");
             Outcome::Failed
         }
     };
@@ -627,7 +627,7 @@ fn watch(
             Err(e) =>
             {
                 std::os::seraph::log!(
-                    warn: "the SCI could not be taken (err={e}, mode {:#x})",
+                    warn: "the SCI could not be taken, err={e} mode={:#x}",
                     events.mode()
                 );
                 None
@@ -652,7 +652,7 @@ fn watch(
         let _ = syscall::irq_ack(events.sci());
         if let Err(e) = syscall::notification_wait(notification)
         {
-            std::os::seraph::log!(error: "waiting for the SCI failed (err={e}); exiting");
+            std::os::seraph::log!(error: "waiting for the SCI failed, err={e}; exiting");
             return;
         }
     }
@@ -700,7 +700,7 @@ fn dispatch(gpe: u16, armed: &Armed, ns: Option<&mut Namespace>, platform: &mut 
 fn receive(service: u64, mailbox: &Mailbox, work: &Sender<Work>) -> !
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
-    let mut guard = ipc::recv_guard::RecvGuard::new(recv_diag);
+    let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
     // The other receiver threads (`RECEIVERS`) receive on `service` too.
     let mut slot = Reply::pooled();
     loop
@@ -722,7 +722,7 @@ fn receive(service: u64, mailbox: &Mailbox, work: &Sender<Work>) -> !
         }
         match power::decode(msg.label, msg.badge, msg.word(0), msg.word(1))
         {
-            Ok(Request::WaitEvent) => wait_event(mailbox, work, ipc_buf, &mut slot),
+            Ok(Request::WaitEvent) => wait_event(mailbox, work, service, ipc_buf, &mut slot),
             Ok(Request::QuerySleep(state)) =>
             {
                 reply_sleep_control(ask_sleep(state, work), &mut slot);
@@ -786,8 +786,17 @@ fn reply_sleep_control(control: Result<SleepControl, u64>, slot: &mut Reply)
 /// `WAIT_EVENT`: wait until an event is pending, or a later `WAIT_EVENT`
 /// supersedes this one, and reply. A delivered power-button press is
 /// cleared and the button enabled again; one whose reply fails, its caller
-/// gone, is posted again for the next `WAIT_EVENT`.
-fn wait_event(mailbox: &Mailbox, work: &Sender<Work>, ipc_buf: *mut u64, slot: &mut Reply)
+/// gone, is posted again for the next `WAIT_EVENT`. Either follows the
+/// reply, which reads its outcome, so the events' reply is sent first
+/// through `slot`, alone from a receiver's pooled slot, while a call waiting
+/// on `service` stays queued for the next free receiver.
+fn wait_event(
+    mailbox: &Mailbox,
+    work: &Sender<Work>,
+    service: u64,
+    ipc_buf: *mut u64,
+    slot: &mut Reply,
+)
 {
     let mut mail = mailbox.lock();
     if !mail.waitable
@@ -821,17 +830,16 @@ fn wait_event(mailbox: &Mailbox, work: &Sender<Work>, ipc_buf: *mut u64, slot: &
     let msg = IpcMessage::builder(acpid_errors::SUCCESS)
         .word(0, events)
         .build();
+    slot.set(msg);
     // SAFETY: `ipc_buf` is this thread's registered IPC buffer.
-    if unsafe { ipc::ipc_reply(&msg, ipc_buf) }.is_ok()
-    {
-        if events & acpid_labels::EVENT_POWER_BUTTON != 0
-        {
-            let _ = work.send(Work::Rearm);
-        }
-    }
-    else
+    unsafe { slot.flush(service, ipc_buf) };
+    if slot.undelivered()
     {
         mailbox.post(events);
+    }
+    else if events & acpid_labels::EVENT_POWER_BUTTON != 0
+    {
+        let _ = work.send(Work::Rearm);
     }
 }
 
@@ -842,7 +850,7 @@ fn wait_event(mailbox: &Mailbox, work: &Sender<Work>, ipc_buf: *mut u64, slot: &
 pub fn refuse(service: u64) -> !
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
-    let mut guard = ipc::recv_guard::RecvGuard::new(recv_diag);
+    let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
     let mut slot = Reply::new();
     loop
     {
@@ -1033,22 +1041,5 @@ fn reset(power: &Power) -> u64
     {
         std::os::seraph::log!(warn: "RESET refused: no RESET_REG");
         acpid_errors::NO_DEVICE
-    }
-}
-
-/// `RecvGuard` diagnostic hook: one line at the start of a failure streak,
-/// one more before the fatal exit.
-fn recv_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
-{
-    match stage
-    {
-        ipc::recv_guard::RecvFailureStage::First =>
-        {
-            std::os::seraph::log!(warn: "ipc_recv failing (err={err}); backing off");
-        }
-        ipc::recv_guard::RecvFailureStage::Fatal =>
-        {
-            std::os::seraph::log!(error: "ipc_recv wedged (err={err}); exiting");
-        }
     }
 }

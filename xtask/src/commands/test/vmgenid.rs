@@ -112,6 +112,7 @@ fn launch(
         display: QemuDisplay::Headless,
         gdb: GdbMode::Off,
         qmp_socket: Some(sock_path),
+        qmp_wait: false,
         vmgenid_guid: Some(guid),
         incoming,
         riscv_mmu: RiscvMmu::Sv48,

@@ -62,6 +62,23 @@ pub struct Driver
     pub generation: u64,
 }
 
+/// The tracker thread's state, which [`Device::start`] waits on until the
+/// thread has looked at its IPC buffer page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tracker
+{
+    /// Spawned, not yet running its loop.
+    Starting,
+    /// Waiting on the class watch: a change of driver is followed.
+    Following,
+    /// The thread had no IPC buffer page and ended; it cannot log, so
+    /// [`Device::start`] logs it.
+    NoPage,
+    /// No tracker follows the class: none was started, or its watch wait
+    /// failed. The driver last resolved stands for the run.
+    Stopped,
+}
+
 /// The tracker's state, which every user reads under its lock.
 struct State
 {
@@ -69,6 +86,7 @@ struct State
     driver: Option<Driver>,
     /// The generation the next resolved driver takes.
     next_generation: u64,
+    tracker: Tracker,
 }
 
 /// One class's current driver, shared by the threads that call it.
@@ -76,17 +94,16 @@ struct State
 pub struct Device
 {
     shared: Arc<(Mutex<State>, Condvar)>,
-    /// Whether a tracker thread follows the class; without one the first
-    /// resolve stands for the run.
-    tracked: bool,
 }
 
 impl Device
 {
     /// Follow the class whose class SEND is `class_send`, named `what` in
     /// the client's lines: register its watch, resolve its first live
-    /// driver, and start the tracker thread. A refused watch, or a tracker
-    /// that cannot be spawned, leaves the first resolve for the run, logged.
+    /// driver, and start the tracker thread, returning once the thread
+    /// follows the watch or has ended. A refused watch, a tracker that cannot
+    /// be spawned or has no IPC buffer page, and a later failed watch wait
+    /// leave the driver last resolved for the run, logged.
     ///
     /// # Safety
     /// `ipc_buf` must point to the calling thread's registered IPC buffer
@@ -96,22 +113,18 @@ impl Device
         // SAFETY: the caller guarantees ipc_buf is the registered IPC buffer.
         let watch = unsafe { ipc::watch_class(class_send, ipc_buf) }
             .inspect_err(|e| {
-                std::os::seraph::log!(
-                    warn: "{what} class watch refused ({e:?}); resolved once"
-                );
+                std::os::seraph::log!(warn: "{what} class watch refused, {e}");
             })
             .ok();
         let shared = Arc::new((
             Mutex::new(State {
                 driver: None,
                 next_generation: 0,
+                tracker: Tracker::Stopped,
             }),
             Condvar::new(),
         ));
-        let mut device = Self {
-            shared,
-            tracked: false,
-        };
+        let device = Self { shared };
         // SAFETY: as above.
         let first = unsafe { ipc::refresh_device(class_send, None, ipc_buf) };
         device.apply(first, what);
@@ -120,32 +133,60 @@ impl Device
         {
             return device;
         };
+        device.lock().tracker = Tracker::Starting;
         let tracker = device.clone();
         let spawned = std::thread::Builder::new()
             .name(format!("{what}-tracker"))
             .spawn(move || tracker.track(class_send, watch.note, what));
-        if spawned.is_ok()
+        if spawned.is_err()
         {
-            device.tracked = true;
+            std::os::seraph::log!(warn: "{what} tracker spawn failed");
+            device.stop(watch.note, Tracker::Stopped);
+            return device;
         }
-        else
+        let (lock, changed) = &*device.shared;
+        let state = changed
+            .wait_while(lock.lock().unwrap_or_else(PoisonError::into_inner), |s| {
+                s.tracker == Tracker::Starting
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        if state.tracker == Tracker::NoPage
         {
-            std::os::seraph::log!(warn: "{what} tracker not spawned; resolved once");
-            let _ = syscall::cap_delete(watch.note);
+            std::os::seraph::log!(warn: "{what} tracker has no IPC buffer page");
         }
+        drop(state);
         device
     }
 
+    fn lock(&self) -> std::sync::MutexGuard<'_, State>
+    {
+        self.shared.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// End the following of the class: record `tracker` (`NoPage` or
+    /// `Stopped`), wake every waiting thread, and delete the watch `note`.
+    fn stop(&self, note: u64, tracker: Tracker)
+    {
+        self.lock().tracker = tracker;
+        self.shared.1.notify_all();
+        let _ = syscall::cap_delete(note);
+    }
+
     /// The tracker thread: wait on the class watch `note` and look at the
-    /// class again on each signal. Returns only when the wait fails.
+    /// class again on each signal. Returns only when the thread has no IPC
+    /// buffer page or the wait fails, having stopped the following.
     fn track(&self, class_send: u64, note: u64, what: &'static str)
     {
         let ipc_buf = std::os::seraph::current_ipc_buf();
         if ipc_buf.is_null()
         {
-            std::os::seraph::log!(error: "{what} tracker has no IPC buffer");
+            // A line sent from this thread would be dropped (it is sent on
+            // the page), so `start` logs it.
+            self.stop(note, Tracker::NoPage);
             return;
         }
+        self.lock().tracker = Tracker::Following;
+        self.shared.1.notify_all();
         loop
         {
             match syscall::notification_wait_timeout(note, 0)
@@ -156,9 +197,8 @@ impl Device
                 {}
                 Err(e) =>
                 {
-                    std::os::seraph::log!(
-                        error: "{what} class watch wait failed ({e}); no longer followed"
-                    );
+                    std::os::seraph::log!(warn: "{what} class watch wait failed, err={e}");
+                    self.stop(note, Tracker::Stopped);
                     return;
                 }
             }
@@ -180,13 +220,12 @@ impl Device
             Ok(Refresh::Lost) => None,
             Err(e) =>
             {
-                std::os::seraph::log!(warn: "{what} device query failed ({e:?})");
+                std::os::seraph::log!(warn: "{what} device query failed, {e}");
                 return;
             }
         };
-        let (lock, changed) = &*self.shared;
         let old = {
-            let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut state = self.lock();
             let generation = state.next_generation;
             state.next_generation = generation.wrapping_add(1);
             let driver = next.map(|(ordinal, cap)| Driver {
@@ -196,14 +235,14 @@ impl Device
             });
             core::mem::replace(&mut state.driver, driver)
         };
-        changed.notify_all();
+        self.shared.1.notify_all();
         match next
         {
             Some((ordinal, _)) =>
             {
                 std::os::seraph::log!("{what} driver at ordinal {ordinal}");
             }
-            None => std::os::seraph::log!(warn: "{what} driver withdrawn; none served"),
+            None => std::os::seraph::log!(warn: "{what} driver withdrawn"),
         }
         if let Some(old) = old
         {
@@ -212,16 +251,17 @@ impl Device
     }
 
     /// The current driver, `None` while the class serves none.
+    #[must_use]
     pub fn current(&self) -> Option<Driver>
     {
-        let (lock, _) = &*self.shared;
-        lock.lock().unwrap_or_else(PoisonError::into_inner).driver
+        self.lock().driver
     }
 
     /// The first driver, for a class the client cannot run without: the
     /// current one, or, while the class serves none, the first the tracker
     /// resolves, waited for without a bound and logged once as `what`.
-    /// `None` when no tracker follows the class and none was resolved.
+    /// `None` when no tracker follows the class, or the tracker stops, and
+    /// none was resolved.
     #[must_use]
     pub fn await_first(&self, what: &str) -> Option<Driver>
     {
@@ -229,18 +269,20 @@ impl Device
         {
             return Some(driver);
         }
-        if !self.tracked
+        if self.lock().tracker != Tracker::Following
         {
             return None;
         }
-        std::os::seraph::log!("no {what} device yet; waiting for devmgr to serve one");
+        std::os::seraph::log!("{what} device not yet served");
         self.wait_for(|driver| driver.is_some(), None)
     }
 
     /// A driver other than `held`, a thread's whose call on it failed:
     /// waited for for at most `bound`. `None` when none came in that time,
     /// and the thread calls `held` again; a failure devmgr does not follow
-    /// with a withdrawal is retried so.
+    /// with a withdrawal is retried so. The bound is waited out whether or
+    /// not a tracker follows the class, so it paces the retry of a driver
+    /// that fails at once.
     #[must_use]
     pub fn await_newer(&self, held: Driver, bound: Duration) -> Option<Driver>
     {
@@ -250,8 +292,10 @@ impl Device
         )
     }
 
-    /// Wait until `ready` accepts the current driver, for at most `bound`
-    /// (`None`: without one); that driver, or `None` when the bound passed.
+    /// Wait until `ready` accepts the current driver: for at most `bound`,
+    /// or, with no bound, while a tracker follows the class, since no driver
+    /// can come once it stops. That driver, or `None` when the bound passed
+    /// or the tracker stopped.
     fn wait_for(
         &self,
         ready: impl Fn(Option<Driver>) -> bool,
@@ -263,7 +307,9 @@ impl Device
         let state = match bound
         {
             None => changed
-                .wait_while(state, |s| !ready(s.driver))
+                .wait_while(state, |s| {
+                    !ready(s.driver) && s.tracker == Tracker::Following
+                })
                 .unwrap_or_else(PoisonError::into_inner),
             Some(bound) =>
             {

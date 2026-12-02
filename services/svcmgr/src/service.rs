@@ -478,7 +478,7 @@ fn ingest_substrate(round: &ipc::bootstrap::BootstrapRound, pending: &mut Vec<Pe
         reject("no memory for a pending registration");
         return;
     };
-    std::os::seraph::log!("endowed: {name}");
+    std::os::seraph::log!(debug: "endowed: {name}");
     pending.push(PendingRegistration {
         name,
         thread_cap: substrate.thread,

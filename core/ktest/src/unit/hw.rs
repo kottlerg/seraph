@@ -11,10 +11,13 @@
 //! `SYS_CAP_INFO`. The per-architecture `SYS_IOPORT_BIND`,
 //! `SYS_IOPORT_SPLIT`, and `SYS_SBI_CALL` tests live behind `crate::arch`.
 //!
-//! Tests that require specific hardware capability types (`Mmio`, Interrupt,
-//! `IoPort`) look up a matching boot cap among the `InitInfo` descriptors
-//! ([`boot_caps`]). If none is found in the current boot configuration, the
-//! test is skipped and reports Ok.
+//! Tests that require an `Mmio` or an Interrupt cap look up a matching boot
+//! cap among the `InitInfo` descriptors ([`boot_caps`]). If none is found in
+//! the current boot configuration, the test is skipped and reports Ok. An
+//! `IoPort` cap comes from `crate::arch` instead (`io_port_cap`; on x86-64
+//! the wide cap and the carves of `arch/x86_64/ioport.rs`): serial init's
+//! carve of COM1 consumes the root `IoPort` boot cap at startup, so its
+//! descriptor's handle no longer resolves.
 //! Skips are logged to serial so they are visible in the test run output.
 
 use init_protocol::{CapDescriptor, CapType, InitInfo};

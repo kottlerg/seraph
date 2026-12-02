@@ -175,7 +175,7 @@ pub(crate) fn delete_unheld_pmu_source(ctx: &RestartCtx, recipes: &[Option<Resta
     if source != 0
     {
         let _ = syscall::cap_delete(source);
-        std::os::seraph::log!("PmuControl source deleted");
+        std::os::seraph::log!(debug: "PmuControl source deleted");
     }
 }
 
@@ -369,7 +369,7 @@ fn create_from_file(
         Ok(r) => r,
         Err(e) =>
         {
-            std::os::seraph::log!(warn: "create: CREATE_FROM_FILE ipc failed (err={e})");
+            std::os::seraph::log!(warn: "create: CREATE_FROM_FILE call failed, err={e}");
             delete_caps(&[file_cap, badged_creator]);
             return Err(CreateFailure::Other);
         }
@@ -634,13 +634,21 @@ pub fn handle_death(
         {
             svc.active = false;
             release_instance(svc, ctx);
-            return permanent_death_outcome(svc, lines);
+            let down = if policy_restarts(svc.restart_policy, exit_reason)
+            {
+                Down::Lost
+            }
+            else
+            {
+                Down::Ended
+            };
+            return permanent_death_outcome(svc, lines, down);
         }
 
         if lines == DeathLines::Written
         {
-            let attempt = u64::from(svc.restart_count.saturating_add(1));
-            std::os::seraph::log!("restarting (attempt {attempt:#018x})");
+            let attempt = svc.restart_count.saturating_add(1);
+            std::os::seraph::log!(debug: "restarting {}, attempt {attempt}", svc.name_str());
         }
 
         let respawn = restart_process(svc, ctx, tag.slot, recipe, registry);
@@ -654,15 +662,15 @@ pub fn handle_death(
                 if failure == CreateFailure::OutOfMemory
                 {
                     std::os::seraph::log!(
-                        warn: "restart of {} refused for want of memory; it does not wait",
+                        warn: "restart of {} refused for want of memory",
                         svc.name_str()
                     );
                 }
-                return permanent_death_outcome(svc, lines);
+                return permanent_death_outcome(svc, lines, Down::Lost);
             };
             svc.memory_wait = Some(wait);
             std::os::seraph::log!(
-                warn: "restart of {} waits for memory: create refused for want of memory",
+                warn: "restart of {} waits for memory",
                 svc.name_str()
             );
             return DeathOutcome::WaitingForMemory;
@@ -678,7 +686,7 @@ pub fn handle_death(
         };
         if lines == DeathLines::Written
         {
-            std::os::seraph::log!("  the new instance died during its bootstrap");
+            std::os::seraph::log!(warn: "{} died during its bootstrap", svc.name_str());
         }
         bootstrap_deaths = bootstrap_deaths.saturating_add(1);
         exit_reason = reason;
@@ -691,12 +699,13 @@ pub fn handle_death(
         if bootstrap_deaths != 0
         {
             std::os::seraph::log!(
-                "  {bootstrap_deaths} later instance(s) died during their bootstrap; last \
-                 exit_reason={exit_reason:#018x}"
+                warn: "{} died during its bootstrap {bootstrap_deaths} time(s), last \
+                 exit_reason={exit_reason:#018x}",
+                svc.name_str()
             );
         }
-        let attempt = u64::from(svc.restart_count);
-        std::os::seraph::log!("restarting (attempt {attempt:#018x})");
+        let attempt = svc.restart_count;
+        std::os::seraph::log!(debug: "restarting {}, attempt {attempt}", svc.name_str());
     }
     std::os::seraph::log!("service restarted: {}", svc.name_str());
     DeathOutcome::Restarted
@@ -724,7 +733,7 @@ pub fn retry_memory_wait(
     if !retry.timed
     {
         std::os::seraph::log!(
-            "memory level fell; retrying the restart of {}",
+            debug: "restart of {} retried: memory level fell",
             svc.name_str()
         );
     }
@@ -741,13 +750,16 @@ pub fn retry_memory_wait(
             if failure == CreateFailure::OutOfMemory
             {
                 std::os::seraph::log!(
-                    warn: "restart of {} given up: no memory for its create after {} timed \
-                     retries",
+                    warn: "restart of {} given up: no memory after {} timed retries",
                     svc.name_str(),
                     svcmgr_defs::memory_wait::MEMORY_RETRY_LIMIT
                 );
             }
-            Some(permanent_death_outcome(svc, DeathLines::Written))
+            Some(permanent_death_outcome(
+                svc,
+                DeathLines::Written,
+                Down::Lost,
+            ))
         }
         Respawn::Started =>
         {
@@ -760,10 +772,7 @@ pub fn retry_memory_wait(
         {
             svc.active = true;
             svc.restart_count = svc.restart_count.saturating_add(1);
-            std::os::seraph::log!(
-                "  the new instance of {} died during its bootstrap",
-                svc.name_str()
-            );
+            std::os::seraph::log!(warn: "{} died during its bootstrap", svc.name_str());
             let tag = DeathTag {
                 slot,
                 instance: svc.instance,
@@ -832,8 +841,10 @@ fn log_death(svc: &ServiceEntry, exit_reason: u64)
 /// budget exhausted, or restart failed). `system_critical` alone decides
 /// whether the system can continue without it: `true` → `Unrecoverable`
 /// (caller initiates graceful shutdown); `false` → `Degraded` (continue).
-/// With [`DeathLines::Held`] (the log-sink service) it writes no line.
-fn permanent_death_outcome(svc: &ServiceEntry, lines: DeathLines) -> DeathOutcome
+/// `down` says whether the service ended as its policy wants or was lost,
+/// which sets the level of a non-critical service's line. With
+/// [`DeathLines::Held`] (the log-sink service) it writes no line.
+fn permanent_death_outcome(svc: &ServiceEntry, lines: DeathLines, down: Down) -> DeathOutcome
 {
     if svc.system_critical
     {
@@ -848,14 +859,43 @@ fn permanent_death_outcome(svc: &ServiceEntry, lines: DeathLines) -> DeathOutcom
     }
     else
     {
-        if lines == DeathLines::Written
+        match (lines, down)
         {
-            std::os::seraph::log!(
-                warn: "service down: {}; system continues degraded",
-                svc.name_str()
-            );
+            (DeathLines::Held, _) =>
+            {}
+            (DeathLines::Written, Down::Ended) =>
+            {
+                std::os::seraph::log!("service down: {}", svc.name_str());
+            }
+            (DeathLines::Written, Down::Lost) =>
+            {
+                std::os::seraph::log!(critical: "service down: {}", svc.name_str());
+            }
         }
         DeathOutcome::Degraded
+    }
+}
+
+/// How a service came to be permanently down.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Down
+{
+    /// Its restart policy wants no restart for this death.
+    Ended,
+    /// Its restart policy wants a restart that svcmgr cannot make: no restart
+    /// source, its budget spent, or the restart failed.
+    Lost,
+}
+
+/// Whether the restart policy `policy` restarts a service that died with
+/// `exit_reason`.
+fn policy_restarts(policy: u8, exit_reason: u64) -> bool
+{
+    match policy
+    {
+        POLICY_ALWAYS => true,
+        POLICY_ON_FAILURE => exit_reason >= syscall_abi::EXIT_FAULT_BASE,
+        _ => false,
     }
 }
 
@@ -864,14 +904,7 @@ fn permanent_death_outcome(svc: &ServiceEntry, lines: DeathLines) -> DeathOutcom
 /// With [`DeathLines::Held`] (the log-sink service) it writes no line.
 fn should_restart(svc: &mut ServiceEntry, exit_reason: u64, lines: DeathLines) -> bool
 {
-    let restart = match svc.restart_policy
-    {
-        POLICY_ALWAYS => true,
-        POLICY_ON_FAILURE => exit_reason >= syscall_abi::EXIT_FAULT_BASE,
-        _ => false,
-    };
-
-    if !restart
+    if !policy_restarts(svc.restart_policy, exit_reason)
     {
         if lines == DeathLines::Written
         {
@@ -884,7 +917,7 @@ fn should_restart(svc: &mut ServiceEntry, exit_reason: u64, lines: DeathLines) -
     {
         if lines == DeathLines::Written
         {
-            std::os::seraph::log!(warn: "no restart source (vfs_path), cannot restart");
+            std::os::seraph::log!(warn: "restart {}: no vfs_path", svc.name_str());
         }
         return false;
     }
@@ -893,7 +926,14 @@ fn should_restart(svc: &mut ServiceEntry, exit_reason: u64, lines: DeathLines) -
     {
         if lines == DeathLines::Written
         {
-            std::os::seraph::log!(warn: "restart budget spent for this window");
+            if svc.system_critical
+            {
+                std::os::seraph::log!(alert: "restart budget spent: {}", svc.name_str());
+            }
+            else
+            {
+                std::os::seraph::log!(warn: "restart budget spent: {}", svc.name_str());
+            }
         }
         return false;
     }
@@ -990,7 +1030,7 @@ fn restart_process(
     let tag = DeathTag { slot, instance };
     if !bind_instance_observers(ctx, new_thread_cap, process_handle, tag.correlator())
     {
-        std::os::seraph::log!(warn: "failed to bind the new instance's death observers");
+        std::os::seraph::log!(warn: "restart {}: death observer bind failed", svc.name_str());
         destroy_partial_child(process_handle, new_thread_cap, ctx.ipc_buf);
         delete_caps(&[node_handle]);
         return Respawn::Failed(CreateFailure::Other);
@@ -1035,7 +1075,7 @@ fn restart_process(
         }
         Err(ServeFailure::Refused(_)) =>
         {
-            std::os::seraph::log!(warn: "bootstrap serve failed");
+            std::os::seraph::log!(warn: "restart {}: bootstrap serve failed", svc.name_str());
             // A round MOVES its caps on success; on failure they may or
             // may not have been consumed. Best-effort delete is safe
             // (delete of an already-transferred slot is a no-op). The
@@ -1132,7 +1172,7 @@ fn restart_boot_caps(
         let Ok(recv) = syscall::cap_derive(svc.provided_endpoint, syscall::RIGHTS_EP_RECEIVE)
         else
         {
-            std::os::seraph::log!(warn: "restart: provider RECV derive failed");
+            std::os::seraph::log!(warn: "restart {}: provider RECV derive failed", svc.name_str());
             delete_caps(&restart_caps);
             return None;
         };
@@ -1171,7 +1211,7 @@ fn create_process(
 {
     if svc.vfs_path.is_empty()
     {
-        std::os::seraph::log!(warn: "restart: no vfs_path source for {}", svc.name_str());
+        std::os::seraph::log!(warn: "restart {}: no vfs_path", svc.name_str());
         return Err(CreateFailure::Other);
     }
     let path_str = svc.vfs_path.as_str();
@@ -1300,7 +1340,7 @@ pub fn apply_namespace_policy(
         }
         _ =>
         {
-            std::os::seraph::log!(warn: "ns policy: unknown ns_policy_kind");
+            std::os::seraph::log!(warn: "ns policy: unknown ns_policy_kind {}", svc.ns_policy_kind);
             destroy_partial_child(process_handle, thread_cap, ctx.ipc_buf);
             return false;
         }
@@ -1386,7 +1426,7 @@ pub(crate) fn configure_namespace_caps(
         }
         Err(_) =>
         {
-            std::os::seraph::log!(warn: "ns policy: CONFIGURE_NAMESPACE syscall failed");
+            std::os::seraph::log!(warn: "ns policy: CONFIGURE_NAMESPACE call failed");
             destroy_partial_child(process_handle, thread_cap, ctx.ipc_buf);
             false
         }

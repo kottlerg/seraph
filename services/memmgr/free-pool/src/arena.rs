@@ -356,6 +356,22 @@ const _: () = assert!(size_of::<Reclaim>() <= size_of::<ProcessRecord>());
 const _: () = assert!(size_of::<FrameDesc>() <= size_of::<ProcessRecord>());
 const _: () = assert!(size_of::<HolderLink>() <= size_of::<ProcessRecord>());
 const _: () = assert!(size_of::<PooledRun>() <= size_of::<ProcessRecord>());
+const _: () = assert!(size_of::<CacheNode>() <= size_of::<ProcessRecord>());
+
+/// A receive thread's cache of free demand-chunk runs
+/// (`services/memmgr/docs/memory-pool.md` § Per-CPU caches): its runs, each
+/// a [`Node::Run`] slot of exactly `DEMAND_CHUNK_PAGES` pages, chained
+/// through their slots' `next` links in ascending physical order. The cache
+/// nodes are chained through their own slots' `next` links from the free pool
+/// ([`crate::FreePool`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheNode
+{
+    /// The first run, the lowest physical base; [`NODE_NULL`] when empty.
+    pub runs: NodeIdx,
+    /// Runs on the cache.
+    pub count: u32,
+}
 
 /// Where a write stands ([`DiskNode`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -440,6 +456,8 @@ pub enum Node
     /// A process holding grants charged to the node of the handle state
     /// whose holder list this slot is on.
     Holder(HolderLink),
+    /// A receive thread's cache of free demand-chunk runs.
+    Cache(CacheNode),
 }
 
 /// An arena slot: a payload plus the index of the next slot on whichever

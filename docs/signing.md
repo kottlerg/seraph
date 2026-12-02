@@ -45,7 +45,8 @@ feature, and core/boot enables it as a dev-dependency only, since its host tests
 xtask's keys and signing of § Signing are implemented: every build signs the kernel, every ELF image
 of the root filesystem, the files of its data trees and the data files the bundle lists name, each
 once, in the sysroot, under the role set and the name of § Signed Attributes, the configuration
-files of § Configuration with the index of each of their directories, composes the ESP by copying
+files of § Configuration with the index of each of their directories, the index of each drivers
+directory (§ Configuration, Directory index), composes the ESP by copying
 the installed files, builds the trust store at the path § Signing names, and embeds it in the
 bootloader. The bootloader verifies the kernel and every bundle entry against that store, each entry
 under `/config/` but a platform table in the configuration role, refuses a bundle without the
@@ -56,9 +57,10 @@ Signature Policy in procmgr), and verifies a data file in the data role, a confi
 configuration role, or a driver image in the driver role for a reader whose policy loads drivers, at
 its reader's request (`procmgr_labels::READ_VERIFIED`, § Verifier Discipline), which svctest's
 `procmgr_read_verified` phase exercises on both architectures, which devmgr uses for the platform
-description tables and for each driver image of the drivers directory, whose declaration it reads
-from the verified copy before it binds the driver, and which svcmgr uses for its service recipes and
-device class files, read through each directory's signed index (§ Configuration). The override that
+description tables and for the drivers directory's signed index and each driver image it names,
+whose declaration devmgr reads from the verified copy before it binds the driver, and which svcmgr
+uses for its service recipes and device class files, read through each directory's signed index
+(§ Configuration). The override that
 § Signature Policy in procmgr describes is design intent, not yet implemented: no creator can hold
 it, so procmgr creates no process from an image that does not verify. `cargo xtask test signing`
 boots each refusal on both architectures: a tampered kernel, a tampered bundle entry, a revoked
@@ -66,11 +68,14 @@ signing key, a bundle without its boot-time policy, and a policy signed by a key
 configuration role in the bootloader; a tampered service, one signed without a role its creator's
 policy admits and one signed by an untrusted key in procmgr, beside a kernel and a program whose
 untrusted record both verifiers skip; a drivers-directory driver whose declaration note is tampered
-with and one unsigned, each refused at devmgr's verified read of its declaration; configuration
+with and one unsigned, each refused at devmgr's verified read of its declaration, and a drivers
+index that omits a present driver and names a missing one beside a driver validly signed over a
+body other than its index line's; configuration
 files tampered with, unsigned, or signed by a key not trusted for the configuration role, a service
 signed by a key trusted for configuration alone, a recipe validly signed over a body other than its
-index line's, and a directory index that names a missing file and omits a present one; and both
-indexes tampered with ([testing.md](testing.md) § Gating, Signature refusals). The bootloader keeps
+index line's, and a directory index that names a missing file and omits a present one; and the
+indexes of both configuration directories and of the drivers directory tampered with
+([testing.md](testing.md) § Gating, Signature refusals). The bootloader keeps
 the machine's security floor in a boot-services-only UEFI variable, raises it, and refuses itself
 below it (§ Rollback Floor); `cargo xtask test rollback` boots the floor written, raised, and
 refusing an older bootloader on both architectures ([testing.md](testing.md) § Gating, Rollback
@@ -119,14 +124,14 @@ trusted to execute as built.
 | **Tampering.** Change the bytes of a signed object. | The signed attributes carry the SHA-512 of the body and the body's length; the verifier hashes the bytes it will load. | None within the chain. |
 | **Signature substitution.** Copy a valid record onto another body. | The record signs the body's hash, so it verifies only over the body it was made for. | None. |
 | **Object swap.** Put one legitimately signed object where another is expected (a signed program in place of a service, `fatfs` in place of `procmgr`). | The signed attributes carry the object's roles and name; the verifier requires a role its caller accepts and the name it is loading. | An image packed with a test harness in its `init` slot carries the harness signed `init` (§ Signing); a system whose store trusts the key that signed that image boots the harness if it is copied into its own `init` slot. |
-| **Replay.** Replace an object with an older, legitimately signed one that has a known vulnerability. | The signed attributes carry a security version; the trust store sets a floor, a key's certificate bounds the versions it may sign, and a compromised key is revoked. | Without Secure Boot, a whole older image boots whose bootloader ignores the machine's floor in firmware storage (§ Rollback Floor); with it, every Seraph bootloader the firmware admits refuses itself below that floor. A platform whose firmware refuses the floor's write keeps the build-time floor alone. |
+| **Replay.** Replace an object with an older, legitimately signed one that has a known vulnerability. | The signed attributes carry a security version; the trust store sets a floor, a key's certificate bounds the versions it may sign, and a compromised key is revoked. | Without Secure Boot, a whole older image boots whose bootloader ignores the machine's floor in firmware storage (§ Rollback Floor); with it, every Seraph bootloader the firmware admits refuses itself below that floor. A platform whose firmware refuses the floor's write, or fails its read, never raises the machine's floor, so there even under Secure Boot a whole older image boots, its bootloader carrying its own lower floor. |
 | **Key compromise.** Steal a signing key. | A key signs only the object roles and security versions its certificate names; the chain is at most two keys deep; a revoked key id is refused. | Revocation reaches a system whose bootloader carries the updated trust store, or that has applied a trust request revoking the key id (§ Trust Store). A key trusted for the enrolment role enrols roots on every system that trusts it, so its compromise is that of the systems' stores. A locally generated root's compromise is its builder's own risk. |
 | **Verifier bypass.** Reach a path that loads without verifying, or that continues after a failed check. | Every check has one exit on failure and no fallback; the verifier returns the body only on success, and loaders read only what it returns. | None. |
 | **Carrier confusion.** Duplicate, nested, truncated or malformed trailers, or bytes after the trailer. | The footer and every record parse strictly; any parse error rejects the whole object; a body that itself ends in a trailer is rejected. | None. |
 | **TOCTOU.** Change the bytes between verification and use. | The verifier reads the object once into memory no other process can write, verifies that copy, and the loader parses and loads only from it. | None. |
 | **Trust-store substitution.** Replace the roots the system trusts. | The built-in trust store is built into the bootloader; replacing it means replacing the bootloader. The enrolled store lies in a variable boot services alone reach, and changes only by a trust request that a key the store trusts signed in the enrolment role, or that someone at the console confirms after seeing each change (§ Trust Store). | Without Secure Boot, an attacker who can write the ESP replaces the bootloader and its roots: the chain is as strong as the ESP's integrity (§ Secure Boot). Someone at the console who confirms a request an attacker placed on the ESP enrols its roots. An attacker at the firmware's shell can delete the enrolled store, and its revocations with it. |
 | **Configuration tampering.** Change a policy-bearing configuration file (`/config/svcmgr/services/*.svc`) so a verified binary runs under altered policy. | Each policy-bearing file is signed in the configuration role, which no binary is accepted in, and its consumer has procmgr verify it before it parses it (§ Configuration). | None within the chain. |
-| **Driver removal, addition or mixing.** Delete a driver from `/services/drivers/`, add a signed one beside the drivers it holds, or put back an older signed copy of one. | devmgr reads a driver's declaration only from a copy procmgr verified in the driver role under the entry's install path, and creates the driver from that copy, so every driver it binds is signed for the path it is installed at (§ Verifier Discipline). | The directory has no signed index: an attacker can remove a driver, add one signed for its install path that the deployer did not install, or put back an older signed copy whose security version the floor admits, and a more specific or an equally specific declaration among them changes or blocks a device's binding ([driver-binding.md](driver-binding.md) § Matching). Binding the directory's contents to the deployer's consent is [#1665](https://github.com/kottlerg/seraph/issues/1665). |
+| **Driver removal, addition or mixing.** Delete a driver from `/services/drivers/`, add a signed one beside the drivers it holds, or put back an older signed copy of one. | The directory's signed index names each driver it held at signing time with the SHA-512 of its body; devmgr reads only the drivers the index names, takes a driver's declaration only from a copy procmgr verified in the driver role under the entry's install path whose body is the one the index holds, creates the driver from that copy, and reports a named driver that is missing and a driver the index does not name (§ Configuration, Directory index; § Verifier Discipline). | A whole older directory with its older index, all signed at a security version the machine's floor admits, verifies, as an older configuration directory does (Configuration removal, addition or mixing, below). |
 | **Configuration removal, addition or mixing.** Delete a recipe from a configuration directory, add one beside the files it holds, or put back an older signed copy of one. | The directory's signed index names each file it held at signing time with the SHA-512 of its body; the consumer reads only the files the index names, refuses a body whose hash is not its line's, and reports a named file that is missing and a file the index does not name (§ Configuration). | A whole older directory with its older index, all signed at a security version the machine's floor admits, verifies: the floor rises only with a revoking release (§ Rollback Floor), so the configuration of any release since the last raise is accepted. An index whose freshness a TPM counter attests is [#1416](https://github.com/kottlerg/seraph/issues/1416). |
 
 ---
@@ -145,7 +150,8 @@ trusted to execute as built.
 | Every image procmgr creates, from a file or a Memory cap | procmgr | The store the bootloader hands forward | The roles the creator's policy allows; the name the creator gives, an install path |
 | A data file a process reads from the root filesystem as trusted input (a platform description table devmgr reads) | procmgr, at the reader's request (`procmgr_labels::READ_VERIFIED`) | The same store | data, its install path |
 | A policy-bearing configuration file, and the index of its directory (§ Configuration) | procmgr, at its consumer's request (`procmgr_labels::READ_VERIFIED`) | The same store | configuration, its install path |
-| A driver image of the drivers directory, whose declaration devmgr reads before it binds the driver ([driver-binding.md](driver-binding.md) § Driver Declarations) | procmgr, at devmgr's request (`procmgr_labels::READ_VERIFIED`), and again when devmgr creates the driver from that copy | The same store | driver, its install path |
+| The index of a drivers directory (§ Configuration, Directory index) | procmgr, at devmgr's request (`procmgr_labels::READ_VERIFIED`) | The same store | configuration, `<directory>/index` |
+| A driver image the drivers directory's index names, whose declaration devmgr reads before it binds the driver ([driver-binding.md](driver-binding.md) § Driver Declarations) | procmgr, at devmgr's request (`procmgr_labels::READ_VERIFIED`), and again when devmgr creates the driver from that copy; devmgr compares the body's SHA-512, which the reply carries, with the index's | The same store | driver, its install path |
 
 The bundle container itself is not signed: the bootloader parses its header with the bounds-checking
 parser of [`abi/boot-protocol::bundle`](../abi/boot-protocol/src/bundle.rs) and verifies each entry
@@ -733,6 +739,7 @@ and acts on it with authority. Each is signed, and verified by its consumer befo
 | `/config/devmgr/platform/*.platform`, the platform description tables | devmgr | data (§ Verifier Discipline) |
 | `/config/init/log-levels.conf`, the log-level configuration | init, from its boot module | configuration, verified by the bootloader (below) |
 | `/config/boot/policy.conf`, the boot-time policy | devmgr, from its boot module | configuration, verified by the bootloader (below) |
+| `/services/drivers/index` and, in a test image, `/tests/drivers/index`, the drivers directories' indexes | devmgr | configuration, as a directory index (below); each driver image it names is signed in the driver role |
 | `/config/vfsd/storage.conf`, the storage statement | vfsd, through procmgr's verified read | configuration, under its install path; no index, since its removal withdraws the roles it gives and grants none ([storage.md](storage.md) § GPT Role-GUID Discovery) |
 
 No guest reads the other files under `config/`, so none is signed: the bundle lists, which xtask
@@ -764,8 +771,10 @@ does (§ Threat Model, Configuration removal, addition or mixing); a policy whos
 counter attests is [#1416](https://github.com/kottlerg/seraph/issues/1416).
 
 **Directory index.** A per-file signature does not show that a file was removed: a consumer that
-lists a directory starts a system without the recipe an attacker deleted. Each directory svcmgr
-reads therefore holds a file `index` beside the files it names, signed in the configuration role
+lists a directory starts a system without the recipe an attacker deleted, and one that binds the
+drivers it finds binds a driver an attacker added. Each directory svcmgr reads, and each drivers
+directory devmgr reads (`/services/drivers/`, and `/tests/drivers/` in a test image), therefore
+holds a file `index` beside the files it names, signed in the configuration role
 under `<directory>/index`: UTF-8 text, one line per file, each ending in `\n`: the file's name,
 one space, and the 128 lowercase hex digits of the SHA-512 of its body, the file less its signature
 trailer, so signing a file again leaves its line unchanged. The names are strictly ascending byte
@@ -785,6 +794,22 @@ service init registered as one without a definition, which it does not supervise
 it configures no device class. procmgr's refusal and svcmgr's report of each are logged lines on
 the console ([svcmgr Service Definitions](../services/svcmgr/docs/service-definitions.md)
 § Reconciliation).
+
+devmgr reads a drivers directory's index the same way, then each driver image the index names, in
+its order, through procmgr's verified read in the driver role under the image's install path, and
+takes a declaration only from a body whose SHA-512, which procmgr's reply carries
+(`procmgr_labels::READ_VERIFIED`), is the one the index holds for it. It reports, and does not
+bind, a named driver that is missing, that procmgr refuses, or whose body does not match its line;
+it reports a file of the directory the index does not name, and does not read it. When the index is
+missing, refused, or does not parse, devmgr reads no driver of the directory, reports so, and binds
+only the drivers it holds as boot modules; a read procmgr refuses with an error a later read can
+outlive is retried first, as a refused read of a driver is ([services/devmgr
+responsibilities](../services/devmgr/docs/responsibilities.md) § Create retry). A restart of a
+driver from the directory reads the index again and creates the driver only from the body it now
+holds, so a restart never binds a copy the deployer's index does not name
+([driver-binding.md](driver-binding.md) § Principle). The pack writes a drivers directory's index
+from the driver images the directory holds that the image it composes holds (§ Signing), so adding a
+driver to a system is installing its image and signing the directory's index again.
 
 **Roles and anchors.** A consumer of configuration accepts a chain to any anchor whose usage holds
 the configuration role, and no binary is accepted in it. An anchor's usage scopes it by role
@@ -898,7 +923,12 @@ from the files the directory then holds and their bodies, and signs it the same 
 (§ Configuration); a subdirectory, or a file of another suffix, fails the pack. Every single
 configuration file a guest reads through the verified read (`CONFIG_FILES` in
 `xtask/src/signing/mod.rs`: `/config/vfsd/storage.conf`, the storage statement, when staged) is
-signed with the configuration role under its install path, with no index. Every path that
+signed with the configuration role under its install path, with no index. The pack writes the
+index of each drivers directory (`DRIVER_TREES` in `xtask/src/signing/mod.rs`:
+`/services/drivers/` and `/tests/drivers/`) whose index the image it composes holds, naming each
+driver image of the directory that image holds (a test driver only in a test image) with the
+SHA-512 of its signed body, and signs it with the configuration role under `<directory>/index`; a
+subdirectory, or a file that is not an ELF image, fails the pack. Every path that
 stages a file into a configuration directory (`mkdisk --repack-only`, the debug stub, the harness
 test cases) stages it before the pack, so the pack signs it and names it in the index. The ESP is
 composed by copying installed files and signs nothing, so each object on it, each bundle entry

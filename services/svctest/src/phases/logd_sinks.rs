@@ -27,7 +27,12 @@
 //! floods can leave that sink behind. The serial case then stops the sink's
 //! driver with none of svctest's lines unwritten, and the phases before this
 //! one, whose whole-lines windows the boot checks, have their lines on
-//! serial before it. The framebuffer cases run before the serial case
+//! serial before it. Once the driver runs again, and before the case is
+//! judged, the phase waits on the barrier so a third time: the stop leaves
+//! the sink stalled, and a flush, a failing phase's power-off among them,
+//! does not wait on a stalled sink (`services/logd/docs/ipc-interface.md`
+//! § Flush barrier), so a power-off then would cut the console, a failure's
+//! marker with it. The framebuffer cases run before the serial case
 //! because it leaves the serial sink stalled, holding no sender, until the
 //! write in flight at its driver's stop returns
 //! (`services/logd/docs/sinks.md` § Pace): their lines, which serial shows
@@ -89,17 +94,26 @@
 //!   of another version `FLUSH_VERSION_MISMATCH`.
 //! - **Serial running.** After a burst of svctest's lines, a flush is
 //!   answered `FLUSH_PENDING`, then `FLUSHED` within the log client's
-//!   bound, asked again with its token. The serial sink that the first phase
-//!   stalled answers a flush `FLUSHED` at once until its write in flight
-//!   returns, so the burst and the flush are repeated until the sink holds the
-//!   flush, within twice the stall bound. The flushed sink then holds none of
-//!   svctest's lines, so the next case's line is taken within its window.
+//!   bound, asked again with its token. A serial sink that a stop of its
+//!   driver stalled holds nobody until its write in flight returns, so it
+//!   would answer a flush `FLUSHED` at once and pace no burst: a burst logged then
+//!   would add lines serial shows to svctest's lines it has not written, and
+//!   past svctest's share of the history (`PER_SLOT_HISTORY_MIN`) evict the
+//!   serial case's lines from the console. Each burst is therefore logged
+//!   only once `SINK_LIST` (`logd.control`) reports every `hold` sink
+//!   served, and the burst and the flush are repeated, while a flush is
+//!   answered `FLUSHED` at once, until the sink holds the flush, within twice
+//!   the stall bound. The flushed sink then holds none of svctest's lines, so
+//!   the next case's line is taken within its window.
 //! - **Serial stopped.** With every thread of the serial driver stopped, a
 //!   line svctest logs is retained and not written, and a flush started then
 //!   is answered `FLUSH_PENDING`, with a retry hint of 1 ms to the stall
 //!   bound. Asked again with its token, it is answered `FLUSHED` while the
 //!   driver is still stopped, once the sink is stalled, within twice the
 //!   stall bound: logd does not hold a flush on a sink that writes nothing.
+//!   Once the driver runs again, and before the case is judged, the phase
+//!   waits on the barrier as the running case does, so a later failure's
+//!   marker reaches serial.
 
 use std::time::{Duration, Instant};
 
@@ -198,14 +212,13 @@ pub fn logd_sinks_phase(caps: &Caps)
     assert_ne!(authority, 0, "logd_sinks: no debug authority");
     assert_ne!(caps.logd_query, 0, "logd_sinks: no logd.query seed");
     assert_ne!(caps.logd_flush, 0, "logd_sinks: no logd.flush seed");
+    assert_ne!(caps.logd_control, 0, "logd_sinks: no logd.control seed");
 
     // Each case starts with logd's serial sink holding senders and holding
     // none of svctest's lines; see the module documentation.
-    flush_while_running(caps.logd_flush, "logd_sinks", DEATH_TIMEOUT)
-        .unwrap_or_else(|e| panic!("{e}"));
+    flush_while_running(caps, "logd_sinks", DEATH_TIMEOUT).unwrap_or_else(|e| panic!("{e}"));
     framebuffer_cases(caps);
-    flush_while_running(caps.logd_flush, "logd_sinks", DEATH_TIMEOUT)
-        .unwrap_or_else(|e| panic!("{e}"));
+    flush_while_running(caps, "logd_sinks", DEATH_TIMEOUT).unwrap_or_else(|e| panic!("{e}"));
 
     let serial = super::crash::badge_named(authority, SERIAL_NAME)
         .expect("logd_sinks: LIST_PROCESSES lists no serial driver");
@@ -214,12 +227,20 @@ pub fn logd_sinks_phase(caps: &Caps)
     let stopped = serial_stopped(Instant::now());
     start(&threads, "serial");
     detach(authority, serial, threads, "serial");
-    let (lines, hint) = stopped.unwrap_or_else(|e| panic!("{e}"));
-    retained_seq(caps.logd_query, &lines, "serial stopped");
+    // The case's last line is looked up before the restore, whose bursts can
+    // evict it from svctest's share of the history once the sink has written
+    // it.
+    let checked = stopped.and_then(|(lines, hint)| {
+        find_retained(caps.logd_query, &lines, "serial stopped").map(|_| (lines.len(), hint))
+    });
+    // The sink is stalled until its write in flight returns; a failure's
+    // marker reaches serial only once it holds senders again.
+    let restored = flush_while_running(caps, "logd_sinks", DEATH_TIMEOUT);
+    let (taken, hint) = checked.unwrap_or_else(|e| panic!("{e}"));
+    restored.unwrap_or_else(|e| panic!("{e}"));
     std::os::seraph::log!(
-        "logd_sinks: {} lines taken while the serial driver was stopped, one refused with a \
-         {hint} ms hint and taken once the sink stalled",
-        lines.len()
+        "logd_sinks: {taken} lines taken while the serial driver was stopped, one refused with a \
+         {hint} ms hint and taken once the sink stalled"
     );
 
     let hidden = HIDDEN_LINE.as_bytes().to_vec();
@@ -438,14 +459,26 @@ fn send_line(text: &[u8], level: u64, case: &str, i: usize) -> Result<Answer, St
 /// `seq`.
 fn retained_seq(query: u64, lines: &[Vec<u8>], case: &str) -> u64
 {
-    let last = lines.last().expect("logd_sinks: no line sent");
-    super::procmgr::logd_history_with(query, None, |entry| {
-        (entry.seq, entry.bytes.starts_with(last))
-    })
-    .into_iter()
-    .find_map(|(seq, found)| found.then_some(seq))
-    .unwrap_or_else(|| {
-        panic!("logd_sinks: the last line sent with the {case} is not in logd's history")
+    find_retained(query, lines, case).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// The `seq` of the last of `lines` in logd's history, read through `query`,
+/// or the failure.
+fn find_retained(query: u64, lines: &[Vec<u8>], case: &str) -> Result<u64, String>
+{
+    let last = lines
+        .last()
+        .ok_or_else(|| format!("logd_sinks: no line sent with the {case}"))?;
+    let mut found = None;
+    super::procmgr::try_logd_history_each(query, |entry| {
+        if entry.bytes.starts_with(last)
+        {
+            found = Some(entry.seq);
+        }
+        found.is_none()
+    })?;
+    found.ok_or_else(|| {
+        format!("logd_sinks: the last line sent with the {case} is not in logd's history")
     })
 }
 
@@ -511,6 +544,7 @@ pub fn logd_flush_phase(caps: &Caps)
     assert_ne!(authority, 0, "logd_flush: no debug authority");
     assert_ne!(flush, 0, "logd_flush: no logd.flush seed");
     assert_ne!(caps.logd_query, 0, "logd_flush: no logd.query seed");
+    assert_ne!(caps.logd_control, 0, "logd_flush: no logd.control seed");
 
     let call = |cap: u64, msg: &IpcMessage| flush_call(cap, msg).unwrap_or_else(|e| panic!("{e}"));
     let denied = call(caps.logd_query, &ipc::log_flush::request(None));
@@ -534,7 +568,7 @@ pub fn logd_flush_phase(caps: &Caps)
     );
 
     let took =
-        flush_while_running(flush, "logd_flush", LOG_CALL_BOUND).unwrap_or_else(|e| panic!("{e}"));
+        flush_while_running(caps, "logd_flush", LOG_CALL_BOUND).unwrap_or_else(|e| panic!("{e}"));
     std::os::seraph::log!(
         "logd_flush: flushed in {} ms with the serial driver running",
         took.as_millis()
@@ -551,7 +585,11 @@ pub fn logd_flush_phase(caps: &Caps)
     let answered = flush_while_stopped(flush);
     start(&threads, "serial");
     detach(authority, serial, threads, "serial");
+    // As after the serial case of `logd_sinks`: the next phase's failure
+    // marker reaches serial only once the sink holds senders again.
+    let restored = flush_while_running(caps, "logd_flush", DEATH_TIMEOUT);
     let (hint, took) = answered.unwrap_or_else(|e| panic!("{e}"));
+    restored.unwrap_or_else(|e| panic!("{e}"));
     std::os::seraph::log!(
         "logd_flush: pending with a {hint} ms hint, then flushed in {} ms with the serial driver \
          stopped",
@@ -559,34 +597,45 @@ pub fn logd_flush_phase(caps: &Caps)
     );
 }
 
-/// With the serial driver running: log [`RUNNING_BURST`] lines and start a
+/// With the serial driver running: once every `hold` sink is served
+/// (`SINK_LIST` on `logd.control`), log [`RUNNING_BURST`] lines and start a
 /// flush, until one is pending, then ask again with its token until it is
-/// flushed, within `within`. A flush answered `FLUSHED` at once is one the
-/// sink did not hold, since it is still stalled from the serial case or wrote
-/// the burst before the call (`services/logd/docs/ipc-interface.md` § Flush
-/// barrier); the burst is repeated after 10 ms for twice the stall bound.
-/// `phase` names the phase in the burst's lines and the failure. The time
-/// from the pending answer to flushed, or the first failure.
-fn flush_while_running(flush: u64, phase: &str, within: Duration) -> Result<Duration, String>
+/// flushed, within `within`, through `logd.flush`. A sink that is stalled,
+/// as serial is from the serial case until its write in flight returns, or
+/// unserved holds nobody: it paces no sender, so a burst logged then would
+/// add to svctest's lines it has not written, past svctest's share of the
+/// history (`services/logd/docs/sinks.md` § Pace), and it answers a flush
+/// `FLUSHED` at once. No burst is logged while one is; a served sink paces
+/// each burst within svctest's window. A flush answered `FLUSHED` at once
+/// with every `hold` sink served is one the sink wrote the burst before
+/// (`services/logd/docs/ipc-interface.md` § Flush barrier). Both are tried
+/// again after 10 ms for twice the stall bound. `phase` names the phase in
+/// the burst's lines and the failure. The time from the pending answer to
+/// flushed, or the first failure.
+fn flush_while_running(caps: &Caps, phase: &str, within: Duration) -> Result<Duration, String>
 {
     let start_at = Instant::now();
     loop
     {
-        for i in 0..RUNNING_BURST
+        if super::logd_flood::hold_sinks_served(caps.logd_control, phase)?
         {
-            std::os::seraph::log!(
-                "{phase}: line {i} before a flush with the serial driver running"
-            );
-        }
-        let answer = flush_answer(flush, None)?;
-        if matches!(answer, FlushAnswer::Pending { .. })
-        {
-            return await_flushed(flush, answer, within);
+            for i in 0..RUNNING_BURST
+            {
+                std::os::seraph::log!(
+                    "{phase}: line {i} before a flush with the serial driver running"
+                );
+            }
+            let answer = flush_answer(caps.logd_flush, None)?;
+            if matches!(answer, FlushAnswer::Pending { .. })
+            {
+                return await_flushed(caps.logd_flush, answer, within);
+            }
         }
         if start_at.elapsed() > STALL_BOUND.saturating_mul(2)
         {
             return Err(format!(
-                "{phase}: no flush pending with the serial driver running within {} ms",
+                "{phase}: no flush pending with the serial driver running and every hold sink \
+                 served within {} ms",
                 STALL_BOUND.saturating_mul(2).as_millis()
             ));
         }

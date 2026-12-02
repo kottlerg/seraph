@@ -21,7 +21,8 @@ cursor moving once the entry is sent) and the framebuffer's `skip` pace, the dro
 serial, name generation and `live` and `relayed` origins, the reads, subscriptions and sink
 control of § Queries, follow and control, and the `logd.query`, `logd.follow` and `logd.control`
 names ([ipc-interface.md](ipc-interface.md) § Levels, § Output sinks, § Hold window, § Flush
-barrier, § Queries, § Subscriptions, § Sink control).
+barrier, § Queries, § Subscriptions, § Sink control), and the disk sink, an external sink of
+§ External sinks, as the service logdisk ([services/logdisk/README.md](../../logdisk/README.md)).
 
 Everything else this document states is design intent, not yet implemented, unless a sentence names
 it as built. Each section names the Issue that builds it. Until an Issue lands,
@@ -145,7 +146,8 @@ serial and framebuffer device sinks' writers, serial's answers to `STALLED` and 
 `LOG_FLUSH` ([ipc-interface.md](ipc-interface.md) § Output sinks, § Hold window, § Flush
 barrier), and each device sink's settings, the `off` level, the framebuffer's level and its
 emergency walk (#1493), and `SINK_LIST`, `SINK_SET`, the severity filter and subscriptions
-(#1494). Design intent: external sinks (#1496, #1499), and pstore (#1498).*
+(#1494), and the disk sink, an external sink (#1496). Design intent: the network sink (#1499),
+and pstore (#1498).*
 
 A sink is one output of the log. Every sink, inside logd or outside it, follows one contract: it
 reads the history in `seq` order through a cursor, shows the entries at or above its level, renders
@@ -292,6 +294,9 @@ sinks it has, and with no `hold` sink no sender is ever held.
 
 ### External sinks
 
+*Built (#1496): the disk sink, logdisk ([services/logdisk/README.md](../../logdisk/README.md)).
+Design intent: the network sink (#1499).*
+
 An external sink is a process that follows the history through the query interface
 (§ Queries, follow and control) with the `logd.follow` authority its recipe seeds, which also
 serves every read of `logd.query`. It is always `skip`.
@@ -313,7 +318,15 @@ An external sink:
 
 A reply `QUERY_STALE`, or a post on its event queue that says logd's reference has gone, means the
 logd instance it followed is gone: it subscribes again, counts the entries it cannot account for as
-an unknown gap, and starts from the new instance's oldest entry.
+an unknown gap, and starts from the new instance's oldest entry. Before logd's handover, init-logd
+refuses a subscription `QUERY_STALE` too ([handover-protocol.md](handover-protocol.md) § Answers
+before the release), so a sink that starts then subscribes again, after a pause that keeps it from
+spinning against init-logd's one thread, until logd serves.
+
+An external sink takes its settings from an entry of its own recipe in the syntax of § Settings,
+`LOGD_SINK_<NAME>` with its own name, without the keys it cannot take (`pace` and `backlog`, and
+`colour` for an output with none), and names its drop lines with that name: the disk sink's entry
+is `LOGD_SINK_DISK`, and its drop line `disk: <n> lines dropped`.
 
 ---
 
@@ -330,7 +343,8 @@ configuration, and replayed on every restart. logd reads no file.
 LOGD_SINK_<NAME>=<key>=<value>,<key>=<value>,...
 ```
 
-`<NAME>` is the sink's name in upper case: `SERIAL`, `FRAMEBUFFER`, `PSTORE`.
+`<NAME>` is the sink's name in upper case: `SERIAL`, `FRAMEBUFFER`, `PSTORE`. An external sink
+reads its entry from its own recipe (§ External sinks): `DISK` from logdisk's.
 
 | Key | Values | Meaning |
 |---|---|---|
@@ -481,8 +495,7 @@ message longer than the transport carries is cut at a character boundary of MSG.
 
 ## Wall time
 
-*Built (#1493) for logd's device sinks; an external sink's reading of the offset is design intent
-with the external sinks (§ External sinks).*
+*Built (#1493) for logd's device sinks, and (#1496) for the disk sink (§ External sinks).*
 
 - svcmgr's `log_sink` round carries in slot 6 the SEND of the `timed` publication, absent when no
   recipe provides `timed` ([service-definitions.md](../../svcmgr/docs/service-definitions.md) §
@@ -672,7 +685,7 @@ Each later sink is built against the interface above and changes none of it.
 
 | Sink | Needs | Provided by |
 |---|---|---|
-| Disk (#1496) | every entry in `seq` order from its start, `relayed` and `previous` included; the gaps it could not read; each entry's sender name after the sender died; to learn of a logd restart; wall time for its timestamps | the ascending unfiltered walk from `seq` 0, the oldest, the dense `seq`, the slot serial and `QUERY_SLOTS`, the token and the epoch, its own `timed` seed |
+| Disk (#1496, built) | every entry in `seq` order from its start, `relayed` and `previous` included; the gaps it could not read; each entry's sender name after the sender died; to learn of a logd restart; wall time for its timestamps | the ascending unfiltered walk from `seq` 0, the oldest, the dense `seq`, the slot serial and `QUERY_SLOTS`, the token and the epoch, its own `timed` seed |
 | Network syslog (#1499, #1500) | the RFC 5424 fields of each entry; the facility, severity and host name; APP-NAME and PROCID per instance; TLS | the record and § The rfc5424 format; its own recipe's settings; the TLS stack in its own process (#1500), none in logd |
 | pstore (#1498) | each entry as a record at memory speed; a way to bring the previous boot's entries back | a device sink inside logd; the `previous` origin |
 | Serial transmit (#1497, built) | nothing from logd's interface; for the serial sink, a write answered once its bytes have left the UART (§ Device sinks), while a plain write is answered once its bytes are in the transmit ring | the serial driver's `SERIAL_WRITE_SENT` flag (label bit 32) on `SERIAL_WRITE_BYTES`, which logd's serial sink ends each line with as a zero-length barrier (#1703, built), so `LOG_FLUSH` waits for the `hold` sinks' cursors alone |
@@ -682,4 +695,5 @@ Each later sink is built against the interface above and changes none of it.
 ## Summarized By
 
 [programs/log/README.md](../../../programs/log/README.md),
-[services/logd/README.md](../README.md), [logd IPC interface](ipc-interface.md)
+[services/logd/README.md](../README.md), [logd IPC interface](ipc-interface.md),
+[services/logdisk/README.md](../../logdisk/README.md)

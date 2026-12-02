@@ -43,11 +43,13 @@ the sysroot at `sysroot/data/svctest/{large.bin, bench.bin}` and
 procmgr's verified read, which every pack signs
 ([docs/signing.md](../docs/signing.md) § Signing); they are not stored
 under `rootfs/` since they are deterministic build artifacts.
-It also creates `sysroot/crash/` empty, which git cannot carry here: the
-directory crashd writes cores to
-([services/crashd/docs/core-format.md](../services/crashd/docs/core-format.md)).
-The build never prunes it, so cores written to a disk image survive until
-the image is rebuilt.
+It also creates `sysroot/crash/` and `sysroot/log/` empty, which git cannot
+carry here: the directories crashd writes cores to
+([services/crashd/docs/core-format.md](../services/crashd/docs/core-format.md))
+and logdisk writes the log to
+([services/logdisk/README.md](../services/logdisk/README.md)). The build never
+prunes them, so the cores and the log files written to a disk image survive
+until the image is rebuilt.
 
 The bootloader's `bootstrap.bundle` (init plus every boot module) is
 composed by every pack of the disk image and written to

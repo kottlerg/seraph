@@ -901,7 +901,7 @@ fn main() -> !
     let Some((bar_cap, bar_pages, irq, eps)) = receive(info.creator_endpoint, ipc_buf)
     else
     {
-        std::os::seraph::log!("test-dma: bootstrap caps missing");
+        std::os::seraph::log!("no bootstrap caps delivered");
         syscall::thread_exit();
     };
     let Ok(range) = reserve_pages(bar_pages)
@@ -916,9 +916,9 @@ fn main() -> !
     // through raw volatile accesses (`mmio_map` § Safety).
     let mapped =
         unsafe { std::os::seraph::mmio_map_funded(info.self_aspace, bar_cap, regs, bar_pages) };
-    if mapped.is_err()
+    if let Err(e) = mapped
     {
-        std::os::seraph::log!("test-dma: BAR 0 not mapped");
+        std::os::seraph::log!("BAR 0 mmio_map failed, err={e}");
         syscall::thread_exit();
     }
     let driver = Driver {
@@ -931,13 +931,10 @@ fn main() -> !
     };
     if driver.read32(IDENT) != IDENT_EDU
     {
-        std::os::seraph::log!("test-dma: the device is not an edu device");
+        std::os::seraph::log!("device not an edu device");
         syscall::thread_exit();
     }
-    std::os::seraph::log!(
-        "test-dma: interrupt {:?}",
-        driver.irq.get().map(|irq| irq.kind)
-    );
+    std::os::seraph::log!("interrupt: kind={:?}", driver.irq.get().map(|irq| irq.kind));
     // SAFETY: ipc_buf is the registered IPC buffer page.
     if unsafe { ipc::report_driver_ready(eps.devmgr_query, ipc_buf) }.is_err()
     {
@@ -959,12 +956,12 @@ fn bind_interrupt((cap, kind, mode): (u64, InterruptKind, u64)) -> Option<Irq>
     let Some(notification) = notification
     else
     {
-        std::os::seraph::log!("test-dma: no notification for the interrupt");
+        std::os::seraph::log!("no notification for the interrupt");
         return None;
     };
-    if syscall::irq_register(cap, notification, mode).is_err()
+    if let Err(e) = syscall::irq_register(cap, notification, mode)
     {
-        std::os::seraph::log!("test-dma: interrupt not bound");
+        std::os::seraph::log!("irq_register failed, err={e}");
         let _ = syscall::cap_delete(notification);
         return None;
     }
@@ -1026,7 +1023,7 @@ fn forge_reply(forge: Option<Forge>) -> IpcMessage
     };
     let made = f.forged != 0;
     std::os::seraph::log!(
-        "test-dma: forged-message probe made={}, own message at {:#x} delivered={}, forged at {:#x} delivered={}, faults={}",
+        "forged-message probe: made={} own={:#x} own_delivered={} forged={:#x} forged_delivered={} faults={}",
         made,
         f.address,
         f.own_delivered,
@@ -1091,11 +1088,7 @@ fn serve(driver: &Driver, service_ep: u64, ipc_buf: *mut u64) -> !
             test_dma_labels::INTERRUPT_PROBE =>
             {
                 let (delivered, kind) = driver.interrupt_probe();
-                std::os::seraph::log!(
-                    "test-dma: interrupt probe {:?}, delivered={}",
-                    kind,
-                    delivered
-                );
+                std::os::seraph::log!("interrupt probe: kind={:?} delivered={}", kind, delivered);
                 IpcMessage::builder(ipc::devmgr_errors::SUCCESS)
                     .word(0, u64::from(delivered))
                     .word(1, kind.map_or(0, |k| k as u64))
@@ -1105,7 +1098,7 @@ fn serve(driver: &Driver, service_ep: u64, ipc_buf: *mut u64) -> !
             {
                 let (passed, kind, raises) = driver.interrupt_churn();
                 std::os::seraph::log!(
-                    "test-dma: interrupt churn {:?}, cases passed={:#x}, raises={}",
+                    "interrupt churn: kind={:?} passed={:#x} raises={}",
                     kind,
                     passed,
                     raises
@@ -1125,7 +1118,7 @@ fn serve(driver: &Driver, service_ep: u64, ipc_buf: *mut u64) -> !
                 Some((outcome, landed, iova, faults)) =>
                 {
                     std::os::seraph::log!(
-                        "test-dma: probe outcome {} at device address {:#x}, copy after unmap landed={}, confined={}, faults={}",
+                        "DMA probe: outcome={} iova={:#x} landed={} confined={} faults={}",
                         outcome,
                         iova,
                         landed,
@@ -1161,7 +1154,7 @@ fn serve(driver: &Driver, service_ep: u64, ipc_buf: *mut u64) -> !
             // message-signaled target, with its interrupt asserted.
             driver.write32(IRQ_RAISE, PROBE_STATUS);
             let _ = syscall::thread_sleep(test_dma_labels::EXIT_DELAY_MS);
-            std::os::seraph::log!("test-dma: exiting on FIXTURE_EXIT");
+            std::os::seraph::log!("exiting on FIXTURE_EXIT");
             syscall::thread_exit();
         }
     }

@@ -57,6 +57,7 @@ use firmware::dma::{
     Confinement, DeviceReplay, DmaTable, IommuBlock, MapError, Mapping, ReservedRange, UnmapError,
     check_access,
 };
+use firmware::pci::FileUnreached;
 use ipc::recv_guard::RecvGuard;
 use ipc::serve::{Reply, next_request};
 use ipc::{IpcMessage, devmgr_dma_errors, devmgr_dma_labels, iommu_errors};
@@ -444,13 +445,17 @@ impl DmaGrant
     /// them (riscv64): hold the page out of the device's IOVA space
     /// ([`DmaTable::hold_interrupt_file`]), then have the IOMMU driver map it
     /// in the device's domain at its own address (`MAP_MSI`), once per file.
-    /// An unconfined device reaches every file already. Returns `Some(true)`
+    /// An unconfined device reaches every file already. Returns `Ok(true)`
     /// when this call mapped the file, which the domain then keeps for its
     /// life (`UNMAP` refuses it; only its `BLOCK` removes it), and
-    /// `Some(false)` when the device reached it already; `None`, logged,
-    /// when the table refuses the page or the driver's `MAP_MSI` fails, the
-    /// page then let go of.
-    pub fn reach_interrupt_file(&self, file: u64) -> Option<bool>
+    /// `Ok(false)` when the device reached it already. Fails, logged, with
+    /// [`FileUnreached::Refused`] when the table refuses the page, no IOMMU
+    /// driver is known, or the driver refuses `MAP_MSI`, the page then let
+    /// go of; with [`FileUnreached::Unknown`] when `MAP_MSI` fails with
+    /// `HARDWARE_TIMEOUT`, whose call may have mapped the file before its
+    /// instance died, the page then held for the domain's life as a mapped
+    /// one is.
+    pub fn reach_interrupt_file(&self, file: u64) -> Result<bool, FileUnreached>
     {
         let held = {
             let mut table = lock(&self.shared.table);
@@ -459,13 +464,23 @@ impl DmaGrant
                 Some(Confinement::Domain { handle, .. }) => table
                     .hold_interrupt_file(self.device_badge, file)
                     .map(|newly| newly.then_some(handle)),
-                _ => return (!self.confined).then_some(false),
+                _ =>
+                {
+                    return if self.confined
+                    {
+                        Err(FileUnreached::Refused)
+                    }
+                    else
+                    {
+                        Ok(false)
+                    };
+                }
             }
         };
         let handle = match held
         {
             Ok(Some(handle)) => handle,
-            Ok(None) => return Some(false),
+            Ok(None) => return Ok(false),
             Err(e) =>
             {
                 std::os::seraph::log!(
@@ -474,26 +489,39 @@ impl DmaGrant
                     file,
                     e
                 );
-                return None;
+                return Err(FileUnreached::Refused);
             }
         };
-        let mapped = self
-            .shared
-            .client()
-            .ok_or(iommu_errors::HARDWARE_TIMEOUT)
-            .and_then(|c| c.map_msi(handle, file));
-        if let Err(code) = mapped
+        // With no client no `MAP_MSI` was sent, so nothing was mapped.
+        let refused = match self.shared.client().map(|c| c.map_msi(handle, file))
         {
-            std::os::seraph::log!(
-                warn: "device {}: interrupt file {:#x} not mapped ({})",
-                self.device_badge,
-                file,
-                code
-            );
-            lock(&self.shared.table).release_interrupt_file(self.device_badge, file);
-            return None;
-        }
-        Some(true)
+            Some(Ok(())) => return Ok(true),
+            Some(Err(code)) =>
+            {
+                std::os::seraph::log!(
+                    warn: "device {}: interrupt file {:#x} not mapped ({})",
+                    self.device_badge,
+                    file,
+                    code
+                );
+                if code == iommu_errors::HARDWARE_TIMEOUT
+                {
+                    return Err(FileUnreached::Unknown);
+                }
+                FileUnreached::Refused
+            }
+            None =>
+            {
+                std::os::seraph::log!(
+                    warn: "device {}: interrupt file {:#x} not mapped (no IOMMU driver)",
+                    self.device_badge,
+                    file
+                );
+                FileUnreached::Refused
+            }
+        };
+        lock(&self.shared.table).release_interrupt_file(self.device_badge, file);
+        Err(refused)
     }
 
     /// Withdraw the device's DMA: revoke every copy of its DMA capability

@@ -10,6 +10,7 @@ dependencies = [
  "ipc",
  "log",
  "mmio",
+ "recv-pool",
  "syscall",
  "syscall-abi",
 ]
@@ -70,6 +71,7 @@ version = "0.1.5"
 dependencies = [
  "driver-binding",
  "ipc",
+ "recv-pool",
  "syscall",
  "syscall-abi",
 ]
@@ -89,6 +91,7 @@ dependencies = [
  "crashd-core-file",
  "crashd-oom-hold",
  "ipc",
+ "recv-pool",
  "syscall",
  "syscall-abi",
 ]
@@ -182,6 +185,7 @@ dependencies = [
  "ipc",
  "namespace-protocol",
  "ns-client",
+ "objsig",
  "process-abi",
  "recv-pool",
  "restart-budget",
@@ -239,6 +243,7 @@ dependencies = [
  "fatfs-parse",
  "ipc",
  "namespace-protocol",
+ "recv-pool",
  "syscall",
  "syscall-abi",
 ]
@@ -318,6 +323,7 @@ dependencies = [
  "device-tracker",
  "gdb-rsp",
  "ipc",
+ "recv-pool",
  "riscv-step",
  "syscall",
  "syscall-abi",
@@ -329,6 +335,7 @@ version = "0.1.5"
 dependencies = [
  "driver-binding",
  "ipc",
+ "recv-pool",
  "syscall",
  "syscall-abi",
 ]
@@ -421,6 +428,7 @@ dependencies = [
  "iommu-store",
  "ipc",
  "mmio",
+ "recv-pool",
  "syscall",
  "syscall-abi",
 ]
@@ -443,6 +451,7 @@ dependencies = [
  "iommu-core",
  "iommu-store",
  "ipc",
+ "recv-pool",
  "syscall",
  "syscall-abi",
 ]
@@ -478,6 +487,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "klog-expect"
+version = "0.1.5"
+dependencies = [
+ "syscall-abi",
+]
+
+[[package]]
 name = "ktest"
 version = "0.1.5"
 dependencies = [
@@ -487,6 +503,7 @@ dependencies = [
  "font",
  "init-protocol",
  "ipc",
+ "klog-expect",
  "pmu",
  "process-layout",
  "riscv-step",
@@ -515,6 +532,16 @@ version = "0.1.5"
 dependencies = [
  "ipc",
  "log",
+ "log-follow",
+ "logd-codec",
+ "syscall-abi",
+]
+
+[[package]]
+name = "log-follow"
+version = "0.1.5"
+dependencies = [
+ "ipc",
  "logd-codec",
  "syscall",
  "syscall-abi",
@@ -557,6 +584,17 @@ dependencies = [
  "death-set",
  "ipc",
  "logd-codec",
+]
+
+[[package]]
+name = "logdisk"
+version = "0.1.5"
+dependencies = [
+ "ipc",
+ "log-follow",
+ "logd-codec",
+ "syscall",
+ "syscall-abi",
 ]
 
 [[package]]
@@ -703,6 +741,7 @@ dependencies = [
  "ipc",
  "log",
  "logd-codec",
+ "recv-pool",
  "syscall",
  "syscall-abi",
 ]
@@ -890,6 +929,7 @@ dependencies = [
  "ipc",
  "namespace-protocol",
  "objsig",
+ "recv-pool",
  "registry",
  "restart-budget",
  "svcmgr-defs",
@@ -958,6 +998,7 @@ name = "swapd"
 version = "0.1.5"
 dependencies = [
  "ipc",
+ "recv-pool",
  "swapd-layout",
  "syscall",
  "syscall-abi",
@@ -1029,6 +1070,7 @@ name = "timed"
 version = "0.1.5"
 dependencies = [
  "ipc",
+ "recv-pool",
  "syscall",
  "syscall-abi",
 ]
@@ -1041,6 +1083,7 @@ dependencies = [
  "hwrng-protocol",
  "ipc",
  "mmio",
+ "recv-pool",
  "syscall",
  "syscall-abi",
 ]
@@ -1074,6 +1117,7 @@ dependencies = [
  "ipc",
  "namespace-protocol",
  "ns-client",
+ "recv-pool",
  "storage-statement",
  "syscall",
  "syscall-abi",
@@ -1118,6 +1162,7 @@ version = "0.1.5"
 dependencies = [
  "driver-binding",
  "ipc",
+ "recv-pool",
  "syscall",
  "syscall-abi",
  "virtio-core",
@@ -1129,6 +1174,7 @@ version = "0.1.5"
 dependencies = [
  "driver-binding",
  "ipc",
+ "recv-pool",
  "syscall",
  "syscall-abi",
  "virtio-core",
@@ -1151,6 +1197,7 @@ version = "0.1.5"
 dependencies = [
  "driver-binding",
  "ipc",
+ "recv-pool",
  "syscall",
  "syscall-abi",
  "virtio-core",
@@ -1163,6 +1210,7 @@ dependencies = [
  "driver-binding",
  "hwrng-protocol",
  "ipc",
+ "recv-pool",
  "syscall",
  "syscall-abi",
  "virtio-core",

@@ -28,6 +28,20 @@ pub enum ReadyError
     Refused(u64),
 }
 
+/// The error in the log form of its value (docs/coding-standards.md § Log
+/// Messages), so every driver that logs it gives it in the same words.
+impl core::fmt::Display for ReadyError
+{
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+    {
+        match self
+        {
+            Self::Call(err) => write!(f, "err={err}"),
+            Self::Refused(label) => write!(f, "label={label:#x}"),
+        }
+    }
+}
+
 /// Report a driver's device set up to devmgr: [`devmgr_labels::DRIVER_READY`]
 /// on `devmgr_ep`, the devmgr query cap of the driver's bootstrap. A driver calls it
 /// immediately before its service loop, since devmgr serves the driver's
@@ -83,6 +97,23 @@ pub enum ClassCallError
     Refused(u64),
     /// devmgr replied `SUCCESS` with no cap.
     NoCap,
+}
+
+/// The form a log line gives the error, after the words of its event
+/// (docs/coding-standards.md § Log Messages): `err=-5` for a failed call,
+/// `label=0x…` for devmgr's refusal, `no cap` for a `SUCCESS` reply
+/// without one.
+impl core::fmt::Display for ClassCallError
+{
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+    {
+        match self
+        {
+            Self::Call(err) => write!(f, "err={err}"),
+            Self::Refused(label) => write!(f, "label={label:#x}"),
+            Self::NoCap => f.write_str("no cap"),
+        }
+    }
 }
 
 /// Send [`devmgr_labels::QUERY_DEVICE`] on the class SEND `class_send` for
@@ -613,9 +644,35 @@ mod tests
 {
     extern crate std;
 
+    use std::format;
     use std::vec::Vec;
 
     use super::*;
+
+    #[test]
+    fn a_class_call_error_is_shown_in_the_log_form_of_its_value()
+    {
+        assert_eq!(format!("{}", ClassCallError::Call(-5)), "err=-5");
+        assert_eq!(
+            format!("{}", ClassCallError::Refused(devmgr_errors::WITHDRAWN)),
+            format!("label={:#x}", devmgr_errors::WITHDRAWN)
+        );
+        assert_eq!(format!("{}", ClassCallError::NoCap), "no cap");
+    }
+
+    // Defect caught: a failed ready report logged in its `Debug` form,
+    // whose reply label is decimal, not hexadecimal, or with its syscall
+    // error in hexadecimal, not its signed decimal (docs/coding-standards.md
+    // § Log Messages).
+    #[test]
+    fn a_ready_error_is_shown_in_the_log_form_of_its_value()
+    {
+        assert_eq!(format!("{}", ReadyError::Call(-5)), "err=-5");
+        assert_eq!(
+            format!("{}", ReadyError::Refused(devmgr_errors::INVALID_REQUEST)),
+            format!("label={:#x}", devmgr_errors::INVALID_REQUEST)
+        );
+    }
 
     #[test]
     fn a_class_call_reply_yields_its_cap_or_why_not()

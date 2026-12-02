@@ -20,6 +20,7 @@
 //! service endpoint badged with the stop bit. See
 //! `services/svcmgr/docs/ipc-interface.md` § Stop authority.
 
+use ipc::serve::Reply;
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors, procmgr_labels};
 use ipc::{stop_labels, svcmgr_errors, svcmgr_labels};
 use svcmgr_defs::DeathTag;
@@ -31,14 +32,6 @@ use crate::{
     SvcmgrState, observed_death, process_death_reason, route_death, service_running,
     substrate_alive,
 };
-
-/// Reply `code` with no words and no caps.
-fn reply(code: u64, ipc_buf: *mut u64)
-{
-    let msg = IpcMessage::new(code);
-    // SAFETY: ipc_buf is the registered IPC buffer.
-    let _ = unsafe { ipc::ipc_reply(&msg, ipc_buf) };
-}
 
 /// The facts the eligibility rule reads for the service in table slot
 /// `idx`, from its entry, its restart recipe, and whether it is the
@@ -77,7 +70,8 @@ fn stoppable(state: &SvcmgrState, idx: usize) -> bool
 
 /// Handle `stop_labels::STOP_CANDIDATE`: stop the service whose key,
 /// `data[0]`, names its table slot and instance (a `DeathTag` correlator),
-/// reply, then route its death through its restart policy.
+/// reply, then route its death through its restart policy. Each reply goes
+/// through `reply`, empty here, and one that work follows is sent at once.
 ///
 /// In order: a badge without `STOP_AUTHORITY` is `UNAUTHORIZED`; a key
 /// whose slot holds no service, or a service the rule refuses, or whose
@@ -93,12 +87,17 @@ fn stoppable(state: &SvcmgrState, idx: usize) -> bool
 /// ([`route_death`]): the restart policy and budget decide whether the
 /// service restarts. A death post of the destroyed instance that arrives
 /// later carries its instance and is dropped.
-pub(crate) fn handle_stop_candidate(msg: &IpcMessage, state: &mut SvcmgrState, ctx: &RestartCtx)
+pub(crate) fn handle_stop_candidate(
+    msg: &IpcMessage,
+    state: &mut SvcmgrState,
+    ctx: &RestartCtx,
+    reply: &mut Reply,
+)
 {
     let ipc_buf = ctx.ipc_buf;
     if msg.badge & stop_labels::STOP_AUTHORITY == 0
     {
-        reply(stop_labels::UNAUTHORIZED, ipc_buf);
+        reply.set_status(stop_labels::UNAUTHORIZED);
         return;
     }
     let key = msg.word(0);
@@ -107,20 +106,22 @@ pub(crate) fn handle_stop_candidate(msg: &IpcMessage, state: &mut SvcmgrState, c
     let Some(svc) = state.table.services.get(idx)
     else
     {
-        std::os::seraph::log!("stop of key {key:#x} refused: no service in slot {idx}");
-        reply(stop_labels::NO_CANDIDATE, ipc_buf);
+        std::os::seraph::log!(warn: "stop of key {key:#x} refused: no service in slot {idx}");
+        reply.set_status(stop_labels::NO_CANDIDATE);
         return;
     };
     if let Some(refusal) = stop_facts(state, idx).and_then(|f| stop_refusal(&f))
     {
-        std::os::seraph::log!("stop {} refused: {}", svc.name_str(), refusal.reason());
-        reply(stop_labels::NO_CANDIDATE, ipc_buf);
+        std::os::seraph::log!(warn: "stop {} refused: {}", svc.name_str(), refusal.reason());
+        reply.set_status(stop_labels::NO_CANDIDATE);
         return;
     }
     if !service_running(svc)
     {
-        std::os::seraph::log!("stop {} refused: not running", svc.name_str());
-        reply(stop_labels::NO_CANDIDATE, ipc_buf);
+        std::os::seraph::log!(warn: "stop {} refused: not running", svc.name_str());
+        reply.set_status(stop_labels::NO_CANDIDATE);
+        // SAFETY: ipc_buf is the registered IPC buffer.
+        unsafe { reply.flush(ctx.service_ep, ipc_buf) };
         // A death the kernel shows that no post has routed yet is routed
         // now, as the shutdown path does for its actuator.
         if svc.active
@@ -135,18 +136,18 @@ pub(crate) fn handle_stop_candidate(msg: &IpcMessage, state: &mut SvcmgrState, c
     if tag.instance != svc.instance
     {
         std::os::seraph::log!(
-            "stop {} refused: instance {} is gone (instance {} runs)",
+            warn: "stop {} refused: instance gone, asked={} running={}",
             svc.name_str(),
             tag.instance,
             svc.instance
         );
-        reply(stop_labels::NO_CANDIDATE, ipc_buf);
+        reply.set_status(stop_labels::NO_CANDIDATE);
         return;
     }
     if !substrate_alive(state) || svc.process_handle == 0
     {
         std::os::seraph::log!(warn: "stop {} refused: procmgr cannot be called", svc.name_str());
-        reply(stop_labels::UNAVAILABLE, ipc_buf);
+        reply.set_status(stop_labels::UNAVAILABLE);
         return;
     }
 
@@ -159,14 +160,16 @@ pub(crate) fn handle_stop_candidate(msg: &IpcMessage, state: &mut SvcmgrState, c
             warn: "stop {} refused: procmgr did not destroy the process",
             svc.name_str()
         );
-        reply(stop_labels::UNAVAILABLE, ipc_buf);
+        reply.set_status(stop_labels::UNAVAILABLE);
         return;
     }
     std::os::seraph::log!(
         "stop {}: stopped for a stop-authority holder",
         svc.name_str()
     );
-    reply(stop_labels::SUCCESS, ipc_buf);
+    reply.set_status(stop_labels::SUCCESS);
+    // SAFETY: ipc_buf is the registered IPC buffer.
+    unsafe { reply.flush(ctx.service_ep, ipc_buf) };
     route_death(tag, syscall_abi::EXIT_KILLED, state, ctx);
 }
 
@@ -188,18 +191,17 @@ fn cursor_of(msg: &IpcMessage) -> usize
     usize::try_from(msg.word(0)).unwrap_or(usize::MAX)
 }
 
-/// Reply `SUCCESS` (`code`) with the page's `count`, the `next` cursor,
-/// the entries in `words` past the header, `per_entry` words each, and
-/// `caps`.
-fn reply_page(
+/// The `SUCCESS` (`code`) reply of a page: the page's `count`, the `next`
+/// cursor, the entries in `words` past the header, `per_entry` words each,
+/// and `caps`.
+fn page(
     code: u64,
     words: &mut [u64],
     count: usize,
     next: usize,
     per_entry: usize,
     caps: &[u64],
-    ipc_buf: *mut u64,
-) -> bool
+) -> IpcMessage
 {
     let used = count.saturating_mul(per_entry).saturating_add(2);
     if let [count_word, next_word, ..] = words
@@ -212,8 +214,7 @@ fn reply_page(
     {
         builder = builder.cap(cap);
     }
-    // SAFETY: ipc_buf is the registered IPC buffer.
-    unsafe { ipc::ipc_reply(&builder.build(), ipc_buf) }.is_ok()
+    builder.build()
 }
 
 /// Handle `stop_labels::LIST_CANDIDATES`: one page of the services a stop
@@ -228,17 +229,22 @@ fn reply_page(
 /// `stop_labels::LIST_CANDIDATES_PAGE` entries, the reply's `data[1]`
 /// naming the slot the next call starts at, or at the table's end. Slots are
 /// never reused, so a cursor names the same place for svcmgr's lifetime.
-pub(crate) fn handle_list_candidates(msg: &IpcMessage, state: &SvcmgrState, ctx: &RestartCtx)
+pub(crate) fn handle_list_candidates(
+    msg: &IpcMessage,
+    state: &SvcmgrState,
+    ctx: &RestartCtx,
+    reply: &mut Reply,
+)
 {
     let ipc_buf = ctx.ipc_buf;
     if msg.badge & stop_labels::STOP_AUTHORITY == 0
     {
-        reply(stop_labels::UNAUTHORIZED, ipc_buf);
+        reply.set_status(stop_labels::UNAUTHORIZED);
         return;
     }
     if !substrate_alive(state)
     {
-        reply(stop_labels::UNAVAILABLE, ipc_buf);
+        reply.set_status(stop_labels::UNAVAILABLE);
         return;
     }
     let cursor = cursor_of(msg);
@@ -271,7 +277,7 @@ pub(crate) fn handle_list_candidates(msg: &IpcMessage, state: &SvcmgrState, ctx:
         else
         {
             std::os::seraph::log!(
-                warn: "list candidates: no usage for {}; left out",
+                warn: "list candidates: no usage for {}",
                 svc.name_str()
             );
             continue;
@@ -288,15 +294,14 @@ pub(crate) fn handle_list_candidates(msg: &IpcMessage, state: &SvcmgrState, ctx:
             count = count.saturating_add(1);
         }
     }
-    let _ = reply_page(
+    reply.set(page(
         stop_labels::SUCCESS,
         &mut words,
         count,
         next,
         stop_labels::CANDIDATE_WORDS,
         &[],
-        ipc_buf,
-    );
+    ));
 }
 
 /// Handle `svcmgr_labels::LIST_STOP_SOURCES`: one page of the running
@@ -311,12 +316,11 @@ pub(crate) fn handle_list_candidates(msg: &IpcMessage, state: &SvcmgrState, ctx:
 /// carries, the reply's `data[1]` naming the slot the next call starts at,
 /// or at the table's end. The reply moves each SEND out of svcmgr's
 /// `CSpace`; a reply that does not deliver deletes them.
-pub(crate) fn handle_list_stop_sources(msg: &IpcMessage, state: &SvcmgrState, ctx: &RestartCtx)
+pub(crate) fn handle_list_stop_sources(msg: &IpcMessage, state: &SvcmgrState, reply: &mut Reply)
 {
-    let ipc_buf = ctx.ipc_buf;
     if msg.badge & stop_labels::STOP_AUTHORITY == 0
     {
-        reply(svcmgr_errors::UNAUTHORIZED, ipc_buf);
+        reply.set_status(svcmgr_errors::UNAUTHORIZED);
         return;
     }
     let cursor = cursor_of(msg);
@@ -359,7 +363,7 @@ pub(crate) fn handle_list_stop_sources(msg: &IpcMessage, state: &SvcmgrState, ct
         else
         {
             std::os::seraph::log!(
-                warn: "list stop sources: no SEND for {}; left out",
+                warn: "list stop sources: no SEND for {}",
                 svc.name_str()
             );
             continue;
@@ -381,19 +385,12 @@ pub(crate) fn handle_list_stop_sources(msg: &IpcMessage, state: &SvcmgrState, ct
         }
     }
     let sent = caps.get(..count).unwrap_or_default();
-    if !reply_page(
+    reply.set_or_delete_caps(page(
         svcmgr_errors::SUCCESS,
         &mut words,
         count,
         next,
         svcmgr_labels::STOP_SOURCE_WORDS,
         sent,
-        ipc_buf,
-    )
-    {
-        for &cap in sent
-        {
-            let _ = syscall::cap_delete(cap);
-        }
-    }
+    ));
 }

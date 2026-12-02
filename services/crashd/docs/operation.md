@@ -291,7 +291,7 @@ The threads it stopped stay stopped: the decline that follows ends the process, 
 every thread. The core's names, budgets and contents are in [core-format.md](core-format.md).
 
 After the block, before the decline, crashd logs one line of the dump's outcome, carrying the
-block's `id`:
+block's `id`, a written core at notice and one not written as a warning:
 
 ```
 core id=<id> written /crash/<name> bytes=<size>
@@ -364,7 +364,7 @@ the next core, and a request that passed its bound `TIMED_OUT`
 of the outcome:
 
 ```
-live core of <name> badge=<badge> written /crash/<file> bytes=<size>[ (incomplete)]
+live core of <name> badge=<badge> written /crash/<file> bytes=<size>[, incomplete]
 live core of <name> not written: <reason>
 ```
 
@@ -411,7 +411,7 @@ it, and so does a live core ([Live Core](#live-core)), which delays the faults t
 by at most that bound. Its calls, the attach, the process list, the resident requests, and the
 runtime's file-system calls, each carry the time left, and the one it waits in ends at the deadline:
 crashd's own end `WouldBlock`, and the runtime's file calls fail `TimedOut`. crashd then starts no
-further request, writes no core, logs `not written: the dump passed its bound`, and declines. What
+further request, writes no core, logs `not written: timed out`, and declines. What
 the dump leaves: a request the driver had received before the deadline may still be carried out (a
 write lands, a file is created); the core file's close, as it is dropped, is not sent past the
 deadline: the runtime keeps the open and sends its close at crashd's next file open or at its exit

@@ -612,13 +612,20 @@ universal — returns aggregate counts only, no caps and no state change.
 | data[13] | `swap_slots_free` — the swap slots registered and not taken; `0` while no swap service is registered (§ Labels 22 to 26) |
 | data[14] | `evictions` — the evictions memmgr has begun, background or direct, a count (not bytes) that only moves up, wrapping ([`memory-pool.md`](memory-pool.md#eviction) § Eviction) |
 | data[15] | `allowance_bytes` — the overcommit allowance, what `promised` may exceed `data[3]` by: a chunk's pages for every free swap slot (`data[13]`), less the pages compression already freed from the chunks evicted and not on disk, plus the pages of the evicted chunks of committed regions; `0` while no swap service is registered ([`memory-pool.md`](memory-pool.md#commit) § Commit, Overcommit) |
-| data[16] | `draw_room_bytes` — the free pages a fault on a committed page of a process outside the system reserve may take now: all of `data[3]` while no swap slot is registered, else those above the growth floor, `data[11]`; open at `DEMAND_CHUNK_BYTES` or more, room for any one committed draw ([`memory-pool.md`](memory-pool.md#commit) § Commit, Overcommit) |
-| data[17] | `uncommitted_free_bytes` — the free pages outside `promised`, which every admission but a commitment's reads and the pressure level is computed from: the lesser of `data[3]` plus `data[15]` less `data[8]`, and `data[3]`; `data[3]` less `data[8]` while `data[15]` is `0` ([`memory-pool.md`](memory-pool.md#commit) § Commit, Promised) |
+| data[16] | `draw_room_bytes` — the free pages a fault on a committed page of a process outside the system reserve may take now: all of `data[3]` while no swap slot is registered, else those above the growth floor, `data[11]`; open at `DEMAND_CHUNK_BYTES` or more, room for any one committed draw ([`memory-pool.md`](memory-pool.md#commit) § Commit, Overcommit); it reads `data[3]` less the run of a cache refill in flight, a part of `data[23]` no selection reaches until the refill ends ([`memory-pool.md`](memory-pool.md#per-cpu-caches) § Per-CPU caches) |
+| data[17] | `uncommitted_free_bytes` — the free pages outside `promised`, which every admission but a commitment's reads and the pressure level is computed from: the lesser of `data[3]` plus `data[15]` less `data[8]`, and `data[3]`; `data[3]` less `data[8]` while `data[15]` is `0` ([`memory-pool.md`](memory-pool.md#commit) § Commit, Promised); it reads `data[3]` less the run of a cache refill in flight, a part of `data[23]` no selection reaches until the refill ends ([`memory-pool.md`](memory-pool.md#per-cpu-caches) § Per-CPU caches) |
 | data[18] | `committed_swapped_bytes` — the part of `data[8]` the evicted chunks of committed regions hold for their restores: the subset of `data[10]` in committed regions, which `promised` holds again once a chunk holds no frame of its own ([`memory-pool.md`](memory-pool.md#commit) § Commit, Overcommit); the rest of `data[8]` is the commitments' pages never backed or discarded and their page-table and metadata bounds |
 | data[19] | `cspace_used_slots` — the used slots of memmgr's own `CSpace` (`CAP_INFO_CSPACE_USED`), a count, not bytes: the caps memmgr holds, its free runs' and grants' among them, so a cap it kept by mistake raises it for good ([`memory-pool.md`](memory-pool.md#cspace-headroom) § CSpace headroom; § Capability Transfer) |
 | data[20] | `metadata_bytes` — subset of `pool_total_bytes` memmgr holds as its own metadata, charged to no node: its arena's pages, its process index's and its swap slot map's, the zero frames it keeps, its receive threads' runs, and the pages it retyped into its own page tables, `CSpace` growth and eviction worker ([`memory-pool.md`](memory-pool.md#metadata-arena) § Metadata Arena); none goes back to the free runs but a zero frame a refused request took |
 | data[21] | `held_bytes` — subset of `pool_total_bytes` the frame records of processes and memory objects hold, each charged to a budget node: grants and page-table donations, the runs backing regions, a copy a make-private drew, and an object's frames; a run on the deferred list or in the store is not counted ([`memory-pool.md`](memory-pool.md#per-process-tracking) § Per-Process Tracking) |
 | data[22] | `draw_short` — 1 while a committed draw has found too few free pages since the draw room (`data[16]`) last opened, which keeps memmgr evicting for frames until it opens again, and 0 from the turn that ends with it open; read with `data[16]` in the one reply. It is that latch alone: with it 0, memmgr may still evict while `data[3]` is below `data[8]` ([`memory-pool.md`](memory-pool.md#commit) § Commit, Overcommit) |
+| data[23] | `cached_bytes` — subset of `data[3]` the receive threads' caches hold: free runs of exactly `DEMAND_CHUNK_PAGES` pages, owned, mapped nowhere and charged to no node, a multiple of `DEMAND_CHUNK_BYTES`; drained into the free runs below `PRESSURE_NORMAL` and before a selection fails ([`memory-pool.md`](memory-pool.md#per-cpu-caches) § Per-CPU caches) |
+| data[24] | `ledger_contended` — the takes of memmgr's ledger lock that found it held, a count that only moves up, wrapping ([`memory-pool.md`](memory-pool.md#concurrency) § Concurrency) |
+| data[25] | `ledger_spins` — the spin iterations those takes made until the lock served them, a count that only moves up, wrapping |
+| data[26] | `stripe_contended` — the takes of a per-process stripe lock that found it held, a count that only moves up, wrapping |
+| data[27] | `stripe_spins` — the spin iterations those takes made, a count that only moves up, wrapping |
+| data[28] | `restores` — the times memmgr made an evicted chunk resident with its ledger lock held for the whole restore, for a fault or a `SWAP_RESTORE`, a count that only moves up, wrapping ([`memory-pool.md`](memory-pool.md#concurrency) § Concurrency) |
+| data[29] | `restore_held_us` — the microseconds the ledger lock was held across those restores, a sum that only moves up, wrapping |
 
 The all-RAM-accounted identity is `data[0] == data[1] + data[2]`: every page
 is either fixed kernel reserve or in memmgr's pool. `pool_total` counts owned
@@ -650,7 +657,8 @@ declined, once `data[17]` less the request would fall below it, and the level is
 level memmgr last signalled to the `REGISTER_PRESSURE` registrants, so a
 registrant woken by its bit reads here the level the bit announced, or a later
 one. `promised_bytes` (`data[8]`) is held for the committed regions' faults:
-a commitment is admitted against `data[3]` plus `data[15]` less it, and every
+a commitment is admitted against `data[3]` (less the run of a cache refill in flight, as
+`data[16]` and `data[17]` read it) plus `data[15]` less it, and every
 other admission reads `data[17]`, so while `data[15]` is `0` a free page it
 counts is refused to every other charge. `store_bytes` (`data[9]`) and `swapped_bytes`
 (`data[10]`) rise as memmgr evicts cold chunks under pressure and fall as
@@ -679,7 +687,12 @@ the pages in no account do not rise while it loses none; a reader that finds
 them above an earlier read once eviction has settled (`data[9]` and `data[10]`
 zero) has found pages memmgr lost. Each of the five accounts is kept as a
 running sum, so the reply costs no walk.
-`data[3]` to `data[22]` are appended after the identity terms;
+`cached_bytes` (`data[23]`) is part of `data[3]`, so no identity above moves
+when a free run enters or leaves a cache. `data[24]` to `data[29]` measure
+memmgr's locks: a reader takes two replies around a workload and reads the
+differences, the lock waits against the faults served and the restores'
+hold against the time elapsed.
+`data[3]` to `data[29]` are appended after the identity terms;
 readers needing only the identity may ignore them.
 
 ### Label 7: `REGISTER_REGION`

@@ -295,7 +295,7 @@ pub(crate) unsafe fn load_elf_segment_into_child(
     else
     {
         std::os::seraph::log!(
-            warn: "load_elf_segment: VA reserve failed vaddr=0x{:x} pages={}",
+            warn: "elf segment: VA reserve failed: vaddr={:#x} pages={}",
             first_page_vaddr,
             num_pages
         );
@@ -317,7 +317,7 @@ pub(crate) unsafe fn load_elf_segment_into_child(
             Err(code) =>
             {
                 std::os::seraph::log!(
-                    warn: "load_elf_segment: alloc refused ({code}) vaddr=0x{:x}",
+                    warn: "elf segment: page alloc refused: code={code} vaddr={:#x}",
                     first_page_vaddr.saturating_add(i.saturating_mul(PAGE_SIZE))
                 );
                 return Err(code);
@@ -339,7 +339,7 @@ pub(crate) unsafe fn load_elf_segment_into_child(
         if mapped.is_err()
         {
             std::os::seraph::log!(
-                warn: "load_elf_segment: scratch map failed vaddr=0x{:x}",
+                warn: "elf segment: scratch map failed: vaddr={:#x}",
                 first_page_vaddr.saturating_add(i.saturating_mul(PAGE_SIZE))
             );
             return Err(procmgr_errors::MAP_FAILED);
@@ -383,7 +383,7 @@ pub(crate) unsafe fn load_elf_segment_into_child(
         else
         {
             std::os::seraph::log!(
-                warn: "load_elf_segment: derive None vaddr=0x{:x} prot=0x{:x}",
+                warn: "elf segment: page cap not derived: vaddr={:#x} prot={:#x}",
                 page_vaddr,
                 page_prot
             );
@@ -406,8 +406,7 @@ pub(crate) unsafe fn load_elf_segment_into_child(
         if let Err(e) = mapped
         {
             std::os::seraph::log!(
-                warn: "load_elf_segment: mem_map err={} vaddr=0x{:x}",
-                e,
+                warn: "elf segment: map failed: err={e} vaddr={:#x}",
                 page_vaddr
             );
             return Err(procmgr_errors::MAP_FAILED);

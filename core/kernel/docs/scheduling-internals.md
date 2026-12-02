@@ -130,12 +130,15 @@ skipping levels, risks deadlock.
    began, which no caller owes a visit (§ Thread Registry); and it takes at
    most as many steps as the registry held when it began, so a list corrupted
    into a cycle is detected (fatal) rather than walked forever. The softlockup
-   watchdog walks the registry via `try_for_each` (a non-blocking `try_lock`,
-   so a contended or CPU-died lock degrades to a skipped or cut-short section
-   rather than a hang), in the same batches, releasing the lock between them
-   and try-locking it again with no window (it runs in interrupt context), and
-   under it only try-locks each walked thread's `sched_lock` and,
-   under that, the lock of the source the thread is bound to; the one lock it
+   watchdog walks the registry via `try_walk_batch` (a non-blocking `try_lock`,
+   so a contended or CPU-died lock degrades to a deferred or cut-short section
+   rather than a hang), one batch per call on a cursor of its own
+   (`TryWalk`) that stays attached to the registry between calls: its
+   owed-wake scan and its dump each walk one batch per timer tick (the dump
+   from an overflow handler walks its batches back to back, try-locking the
+   lock again with no window), so the timer interrupt holds the lock for one
+   batch whatever the number of live threads; under it the walk only try-locks each walked thread's
+   `sched_lock` and, under that, the lock of the source the thread is bound to; the one lock it
    waits for under the registry lock is the console's `CONSOLE_LOCK`
    (`kprintln_direct!`, which under it first writes the unread kernel log
    records, reading the ring without its lock), a leaf no holder keeps across
@@ -1232,7 +1235,7 @@ its own state as it did before the word existed. A bit says only that a check ma
 
 | Bit | Producer | CPU it posts |
 |---|---|---|
-| `STOPPED` | `commit_state_under_all_locks` committing `Exited`, and `dealloc_object(Thread)`'s `Exited` write, for a thread `current` on a CPU | that CPU, found under every CPU lock |
+| `STOPPED` | `commit_state_under_all_locks` committing `Exited`, and `dealloc_object(Thread)`'s `Exited` write, for a thread `current` on a CPU; a `SYS_MEMORY_ZERO` or `SYS_MEMORY_WRITE` that ends early with its caller marked to leave its CPU (`syscall::mem::store_pages`, below) | that CPU, found under every CPU lock; its own |
 | `RECLAIM` | `cap::object::push_deferred_reclaim` | its own |
 | `SOLE_REF` | a decrement that marks the sole-reference table or fires its observers (`KernelObjectHeader::dec_ref`), a drain pass that leaves work, and the timer tick while the table has work (`sched::timer_tick`) | its own |
 | `UPCALL_SYSCALL`, `UPCALL_ANY` | `ipc::upcall::post` for a `Running`, unmasked target; `schedule()`'s dispatch of a thread with an unmasked upcall pending; the unmask (`upcall::set_mask`) | the target's `preferred_cpu`; the dispatching CPU; its own |
@@ -1245,8 +1248,9 @@ The return points and the bits they handle:
 - A syscall's return (`syscall::finish_syscall`): every bit (`AT_SYSCALL`). Its out-of-line path
   runs the stopped check, the deferred-reclaim drain with the sole-reference pass, the stopped check
   again, the counter-read grant, the delivery of a pending run-limit fault, the syscall delivery
-  point, and the preemption decision. A restarted syscall is no delivery point, so the run-limit
-  and upcall bits it took are posted again for the re-execution's return.
+  point, and the preemption decision, which a taken `STOPPED` precedes with a reschedule of a live
+  caller marked to leave its CPU (`sched::leave_if_marked`). A restarted syscall is no delivery
+  point, so the run-limit and upcall bits it took are posted again for the re-execution's return.
 - The return from an interrupt taken in user mode (`sched::interrupt_return_work`): `SOLE_REF`,
   `RUN_LIMIT`, `UPCALL_ANY`, `PMU_GRANT` and `PREEMPT` (`AT_INTERRUPT`): the counter-read grant,
   the sole-reference pass, the delivery of a pending run-limit fault, the interrupt delivery point
@@ -1261,8 +1265,13 @@ length the caller chooses, make the one-load test between two of their batches, 
 window, and end the call when `STOPPED`, `UPCALL_SYSCALL`, `UPCALL_ANY` or `RUN_LIMIT` is set, or
 when `PREEMPT` is set and `PerCpuScheduler::outranked` holds, the test the preemption decision makes
 first: a riscv64 shootdown IPI posts `PREEMPT` too, and ends no call (`syscall::mem::store_pages`;
-[syscalls.md](syscalls.md) § `SYS_MEMORY_ZERO` (79), § `SYS_MEMORY_WRITE` (83)). They clear nothing,
-so the syscall's return that follows takes the bits and runs their checks.
+[syscalls.md](syscalls.md) § `SYS_MEMORY_ZERO` (79), § `SYS_MEMORY_WRITE` (83)). They also end it
+when the caller is marked to leave its CPU (`sched::current_leaves_cpu`, the test the tick makes:
+`Stopped`, held, or moved by its hard affinity), which posts no bit, and then post `STOPPED`
+themselves, whatever else ends the call, so the syscall's return reschedules the caller
+(`sched::leave_if_marked`) and the stop, hold or move completes there rather than at the caller's
+next tick. They clear nothing, so the syscall's return
+that follows takes the bits and runs their checks.
 
 Rules:
 
@@ -1283,8 +1292,9 @@ Rules:
    bits and runs again while one is set (`sched::run_return_work`). The kinds that belong to the
    thread rather than to a CPU follow it there: the dispatch posts a pending upcall, the switch to
    the thread a pending run-limit fault, and an `Exited` thread is never dispatched again.
-4. `STOPPED` is posted under every CPU lock, by the commit that found the thread `current`, to
-   every CPU that has it `current`: a CPU that claimed it in its voluntary-block window has it
+4. An `Exited` commit posts `STOPPED` under every CPU lock, by the commit that found the thread
+   `current`, to every CPU that has it `current` (a store's post is its own CPU's, for its own
+   caller): a CPU that claimed it in its voluntary-block window has it
    `current` beside the parking CPU until that CPU's register save (§ Cross-CPU TCB Ownership).
    With every CPU lock held, no other CPU makes it `current` before the posts, and it is never
    dispatched again.
@@ -2290,8 +2300,8 @@ below), which prints through `kprintln_nmi!`: each CPU's `current` under that CP
 `scheduler.lock` (which keeps the thread allocated, § Cross-CPU TCB Ownership step 8) and the
 thread's own `sched_lock`; the sleep-list entries' ids and deadlines under `SLEEP_LIST_LOCK` (a
 leaf, so nothing is taken under it; the threads' states are printed by the registry walk), copied
-there and printed after the unlock; the walked threads under the registry walk's `try_for_each` and
-each thread's `sched_lock`, copied there and printed after that `sched_lock` is released (still
+there and printed after the unlock; the walked threads under the registry walk's `try_walk_batch`
+and each thread's `sched_lock`, copied there and printed after that `sched_lock` is released (still
 under the registry lock); and a `Blocked` thread's blocking source under that `sched_lock` (whose
 observed binding keeps the source allocated, the argument of `ipc::lock_bound_source`) and the
 source's own lock. The owed-wake detector (2 below) reads the walked threads' `sched_lock`-owned
@@ -2299,6 +2309,16 @@ fields under each thread's try-locked `sched_lock`, skipping a thread whose lock
 scan. The dump names threads by id and prints no kernel pointer through `kprintln_direct!`, as
 [cross-boundary-disclosure.md § Kernel console
 diagnostics](cross-boundary-disclosure.md#kernel-console-diagnostics) requires.
+
+The registry walk is the one part of the dump whose length its callers choose, the number of live
+threads, so the dump walks it one batch per tick (`try_walk_batch`, `REGISTRY_BATCH_COST`, a printed
+thread costing `VISIT_ACTED_COST`, so at most 8 threads a batch): the tick whose detector fired
+prints the header, the CPUs, the sleep list and the first batch, and each later tick of the same CPU
+prints the next batch (`watchdog_dump_resume`), the dump keeping its print turn until
+`=== END WATCHDOG ===`. A registry contended for `WATCHDOG_DUMP_CONTENDED_TICKS` (64) ticks in a row
+cuts the walk short and ends the dump. From an overflow handler (4 below) the walk runs to its end
+at once: that CPU is already hard-locked with interrupts masked, and when every CPU is, no later
+tick comes.
 
 Four detectors feed the latch:
 
@@ -2369,20 +2389,25 @@ its CPUs over several ticks. Its windows are these:
 **2. Owed-wake detector (BSP, every `DETECTOR_SCAN_INTERVAL_MS`, 0.5 s).** Detects a single
 `Blocked` thread whose wake is provably owed but never arrived — the lost-wakeup wedge signature
 (#375), which the all-idle check never reports: while other threads run some CPU still
-dispatches, and a system whose every thread is blocked is idle to it. Walks the live-thread
-registry reading each thread's fields under its `sched_lock`, try-locked (a thread whose lock is
-held is skipped for that scan), with no IPC-object dereference. Three rules: expired
-`sleep_deadline` past the 8 s grace window (`WEDGE_GRACE_SECONDS`, unscaled; rules 2 and 3 also
-require the park to be older than it; a healthy sleeper is claimed, and its deadline cleared, within
-one BSP tick); `wake_in_flight` stuck set (a waker claimed the thread but its `enqueue_and_wake`
-never completed — normally microseconds); and `wake_pending` observed while `Blocked` (a coalesced
-wake survived the park commit that must consume it). The `wake_in_flight` rule exempts
-`BlockedOnReply` and `BlockedOnFault`: those states hold the flag from block entry until the reply
-as the dealloc gate (#160), so it is steady-state there rather than an in-flight wake — a client
-parked in a long blocking RPC (a console read held by its server until input arrives) must not fire
-the rule. The deadline rule is debounced by its grace window; the other two must persist across two
-consecutive scans (`OWED_WAKE_LAST`, keyed by TCB pointer) so a legitimately mid-wake observation
-cannot false-positive.
+dispatches, and a system whose every thread is blocked is idle to it. A pass begins on
+the cadence tick and walks the live-thread registry one batch per BSP tick (`try_walk_batch`; a
+contended batch is tried again at the next tick) until the registry's end, where it decides, so the
+timer interrupt reads one batch whatever the number of live threads. It reads each thread's fields
+under its `sched_lock`, try-locked (a thread whose lock is held is skipped for that pass), with no
+IPC-object dereference. Three rules: an expired `sleep_deadline` more than the 8 s grace window
+(`WEDGE_GRACE_SECONDS`, unscaled; rules 2 and 3 also require the park to be older than it) below
+the sleep list's pop horizon (`SLEEP_POP_HORIZON`: the tick of the last pop that took every due
+entry, else the smallest deadline its batch left), not the current tick, since a healthy sleeper is
+claimed, and its deadline cleared, by the first BSP tick whose batch reaches it, and a due entry
+behind full batches is still listed and owed nothing yet; `wake_in_flight` stuck set (a waker
+claimed the thread but its `enqueue_and_wake` never completed — normally microseconds); and
+`wake_pending` observed while `Blocked` (a coalesced wake survived the park commit that must consume
+it). The `wake_in_flight` rule exempts `BlockedOnReply` and `BlockedOnFault`: those states hold the
+flag from block entry until the reply as the dealloc gate (#160), so it is steady-state there rather
+than an in-flight wake — a client parked in a long blocking RPC (a console read held by its server
+until input arrives) must not fire the rule. The deadline rule is debounced by its grace window; the
+other two must persist across two consecutive passes (`OWED_WAKE_LAST`, keyed by TCB pointer) so a
+legitimately mid-wake observation cannot false-positive.
 Indefinite waits (endpoint recv loops, reply waits) match no rule. Each park commit stamps
 `park_started_clock` with the raw clock (`timer::clock_now`), which the age checks and the dump
 convert to a tick (`timer::tick_at`), so a park pays no division.
@@ -2471,14 +2496,15 @@ console lock, and the dump switches its own lines to it (`DUMP_FROM_NMI`). Every
 takes one print turn (`hardlockup::PrintTurn`, a wait of at most 5 s each), so no two reports' lines
 interleave, although a detector's lines write past the console lock and the CPUs of an all-CPU wedge
 overflow together: the all-idle, owed-wake and heartbeat checks take it with the latch
-(`watchdog_claim_report`) and hold it through their whole report, and each detector takes it for its
-own lines. The turn records its holder, so a detector that interrupts its own CPU's report prints at
-once instead of waiting on itself. An observer that holds the turn while it waits for a wedged
-x86-64 CPU's frame waits on no turn: the CPU prints that frame from the NMI before its own overflow
-check. Under its turn, before its frame, a CPU that fires flushes the kernel log's unprinted records
-through the same writer ([kernel-log.md](kernel-log.md) § Flush), so the console shows what the
-kernel logged before the wedge (`hardlockup::report`, whose order is host-tested). It defers to an
-in-flight TLB shootdown, as the other detectors do.
+(`watchdog_claim_report`) and hold it through their whole report, a dump's registry walk, which goes
+on at the later ticks of the CPU that began it, until its last line, `=== END WATCHDOG ===`, and
+each detector takes it for its own lines. The turn records its holder, so a detector that interrupts
+its own CPU's report prints at once instead of waiting on itself. An observer that holds the turn
+while it waits for a wedged x86-64 CPU's frame waits on no turn: the CPU prints that frame from the
+NMI before its own overflow check. Under its turn, before its frame, a CPU that fires flushes the
+kernel log's unprinted records through the same writer ([kernel-log.md](kernel-log.md) § Flush), so
+the console shows what the kernel logged before the wedge (`hardlockup::report`, whose order is
+host-tested). It defers to an in-flight TLB shootdown, as the other detectors do.
 
 Each CPU arms at its bring-up, once its timer runs (`perfmon::arm_this_cpu`,
 `arch::current::pmu::arm_hardlockup`), and the boot log names the outcome:
@@ -2583,8 +2609,9 @@ Relaxed counter increment per BSP tick and two early-exit loops over one sweep
 window of at most `CPU_SCAN_WINDOW` (128) CPUs (the idle sample, which stops at
 the first CPU with work, and, once the system has not been seen idle for the
 threshold, the dispatch-stamp scan, which stops at the first CPU with a recent
-dispatch); the registry scan and the AP-stamp sweep, one window of at most 128
-APs per scan, run only on the 0.5 s cadence; one plain stamp store per park commit;
+dispatch); the AP-stamp sweep, one window of at most 128 APs per scan, runs only
+on the 0.5 s cadence, and the registry scan, which that cadence starts, walks one
+batch per BSP tick until the pass ends; one plain stamp store per park commit;
 three Relaxed stores per syscall (the dispatcher's `syscall_nr` stamp on the
 running TCB at entry and exit, which
 feeds the lock-holder line, and its per-CPU `note_cpu_syscall` stamp at
@@ -2690,12 +2717,16 @@ corrupted into a cycle is detected when a walk outruns it. `for_each` blocks on
 the lock, opens an interrupt window between batches, and visits every node:
 teardown must not skip a thread, and a cycle halts the kernel (`fatal`), since a
 thread it cannot reach could still be running on the object being freed.
-`try_for_each` takes the lock with a non-blocking `try_lock`, before the walk
-and again between batches, without a window (it runs in the watchdog's interrupt
-context), on the one cursor the watchdog's walks share: if the lock is contended
-(a register, unregister or other walk in flight) or a CPU died holding it, the
-walk is skipped or cut short rather than spun on, since the watchdog must never
-block, and a cycle ends it.
+`try_walk_batch` walks one batch per call, taking the lock with a non-blocking
+`try_lock` (it runs in the watchdog's interrupt context), on a cursor
+(`TryWalk`) of its caller's that stays attached to the registry between calls,
+as `for_each`'s does across its windows: the owed-wake scan and the dump each
+own one, and each calls once per timer tick until the walk ends. If the lock is
+contended (a register, unregister or other walk in flight) the call reports it
+and the caller tries again at its next tick; the dump cuts its walk short after
+`WATCHDOG_DUMP_CONTENDED_TICKS` (64) contended ticks in a row, so a CPU that
+died holding the lock ends it rather than keeping it forever, since the watchdog
+must never block, and a cycle ends a walk.
 
 **Object teardown (`stop_threads_bound_to`).** Deleting the last capability to
 a `CSpace` or `AddressSpace` must not free storage a bound thread is still

@@ -90,10 +90,7 @@ impl Swap
     {
         if !self.lost.swap(true, Ordering::AcqRel)
         {
-            std::os::seraph::log!(
-                error: "swap partition lost: the block driver fails every request or is gone; \
-                        faults on chunks on disk are forwarded, and nothing more is written"
-            );
+            std::os::seraph::log!(critical: "swap partition lost");
         }
     }
 }
@@ -120,7 +117,7 @@ fn main()
             }
             _ =>
             {
-                std::os::seraph::log!(error: "bootstrap caps missing; no swap to disk");
+                std::os::seraph::log!(error: "bootstrap caps missing");
                 std::process::exit(1);
             }
         };
@@ -130,7 +127,7 @@ fn main()
     let slots = geometry.slots();
     if slots == 0
     {
-        std::os::seraph::log!(warn: "the swap partition holds no slot; swap stays in RAM");
+        std::os::seraph::log!(warn: "swap partition holds no slot");
         std::process::exit(0);
     }
     let restore_buf = buffer(partition, ipc_buf);
@@ -179,7 +176,7 @@ fn partition(vfsd: u64, ipc_buf: *mut u64) -> u64
         .build();
     // SAFETY: ipc_buf is the registered IPC buffer page.
     let reply = unsafe { ipc::ipc_call(vfsd, &msg, ipc_buf) }
-        .unwrap_or_else(|e| fail(format_args!("GET_SWAP_PARTITION failed (err={e})")));
+        .unwrap_or_else(|e| fail(format_args!("GET_SWAP_PARTITION failed, err={e}")));
     match (reply.label, reply.caps().first())
     {
         (vfsd_errors::SUCCESS, Some(&cap)) => cap,
@@ -188,7 +185,7 @@ fn partition(vfsd: u64, ipc_buf: *mut u64) -> u64
             std::os::seraph::log!("no swap partition; swap stays in RAM");
             std::process::exit(0);
         }
-        (label, _) => fail(format_args!("GET_SWAP_PARTITION replied {label:#x}")),
+        (label, _) => fail(format_args!("GET_SWAP_PARTITION refused, label={label:#x}")),
     }
 }
 
@@ -200,14 +197,17 @@ fn geometry(partition: u64, ipc_buf: *mut u64) -> Geometry
         .build();
     // SAFETY: ipc_buf is the registered IPC buffer page.
     let reply = unsafe { ipc::ipc_call(partition, &msg, ipc_buf) }
-        .unwrap_or_else(|e| fail(format_args!("BLK_GET_GEOMETRY failed (err={e})")));
+        .unwrap_or_else(|e| fail(format_args!("BLK_GET_GEOMETRY failed, err={e}")));
     if reply.label != ipc::blk_errors::SUCCESS
     {
-        fail(format_args!("BLK_GET_GEOMETRY replied {:#x}", reply.label));
+        fail(format_args!(
+            "BLK_GET_GEOMETRY refused, label={:#x}",
+            reply.label
+        ));
     }
     Geometry::new(reply.word(0), reply.word(1)).unwrap_or_else(|| {
         fail(format_args!(
-            "the swap partition's block size {} divides no slot",
+            "swap partition block size {} divides no slot",
             reply.word(0)
         ))
     })
@@ -231,11 +231,8 @@ struct Buffer
 fn buffer(partition: u64, ipc_buf: *mut u64) -> Buffer
 {
     let cap = grant();
-    let lent = syscall::cap_derive(cap, syscall::RIGHTS_MEM_MAP_RW).unwrap_or_else(|e| {
-        fail(format_args!(
-            "deriving a buffer's lent cap failed (err={e})"
-        ))
-    });
+    let lent = syscall::cap_derive(cap, syscall::RIGHTS_MEM_MAP_RW)
+        .unwrap_or_else(|e| fail(format_args!("buffer lent cap derive failed, err={e}")));
     let msg = IpcMessage::builder(blk_labels::BLK_REGISTER_REGION)
         .word(0, u64::from(ipc::BLK_LABELS_VERSION))
         .word(1, blk_labels::REGION_DEVICE_READS_WRITES)
@@ -243,11 +240,13 @@ fn buffer(partition: u64, ipc_buf: *mut u64) -> Buffer
         .build();
     // SAFETY: ipc_buf is the registered IPC buffer page.
     let reply = unsafe { ipc::ipc_call(partition, &msg, ipc_buf) }
-        .unwrap_or_else(|e| fail(format_args!("BLK_REGISTER_REGION failed (err={e})")));
+        .unwrap_or_else(|e| fail(format_args!("BLK_REGISTER_REGION failed, err={e}")));
     match (reply.label, reply.caps())
     {
         (ipc::blk_errors::SUCCESS, &[region, _liveness]) => Buffer { cap, region },
-        (label, _) => fail(format_args!("BLK_REGISTER_REGION replied {label:#x}")),
+        (label, _) => fail(format_args!(
+            "BLK_REGISTER_REGION refused, label={label:#x}"
+        )),
     }
 }
 
@@ -266,7 +265,7 @@ fn grant() -> u64
     match (reply.label, reply.caps().first())
     {
         (memmgr_errors::SUCCESS, Some(&cap)) => cap,
-        (label, _) => fail(format_args!("a buffer's grant replied {label:#x}")),
+        (label, _) => fail(format_args!("buffer grant refused, label={label:#x}")),
     }
 }
 
@@ -286,9 +285,9 @@ fn want_notification() -> u64
 fn register(memmgr: u64, recv: u64, want: u64, slots: u64, ipc_buf: *mut u64) -> u64
 {
     let send = syscall::cap_derive_badge(recv, syscall::RIGHTS_EP_SEND, REDIRECT_BADGE)
-        .unwrap_or_else(|e| fail(format_args!("deriving the redirect SEND failed (err={e})")));
+        .unwrap_or_else(|e| fail(format_args!("redirect SEND derive failed, err={e}")));
     let notify = syscall::cap_derive(want, syscall::RIGHTS_NTF_NOTIFY)
-        .unwrap_or_else(|e| fail(format_args!("deriving the want Notify failed (err={e})")));
+        .unwrap_or_else(|e| fail(format_args!("want Notify derive failed, err={e}")));
     let msg = IpcMessage::builder(memmgr_labels::SWAP_REGISTER)
         .word(0, slots)
         .word(1, WANT_BITS)
@@ -297,10 +296,13 @@ fn register(memmgr: u64, recv: u64, want: u64, slots: u64, ipc_buf: *mut u64) ->
         .build();
     // SAFETY: ipc_buf is the registered IPC buffer page.
     let reply = unsafe { ipc::ipc_call(memmgr, &msg, ipc_buf) }
-        .unwrap_or_else(|e| fail(format_args!("SWAP_REGISTER failed (err={e})")));
+        .unwrap_or_else(|e| fail(format_args!("SWAP_REGISTER failed, err={e}")));
     if reply.label != memmgr_errors::SUCCESS
     {
-        fail(format_args!("SWAP_REGISTER replied {:#x}", reply.label));
+        fail(format_args!(
+            "SWAP_REGISTER refused, label={:#x}",
+            reply.label
+        ));
     }
     reply.word(0)
 }
@@ -311,7 +313,7 @@ fn call(ep: u64, msg: &IpcMessage, what: &str) -> IpcMessage
 {
     // SAFETY: `current_ipc_buf` is the calling thread's registered IPC buffer.
     unsafe { ipc::ipc_call(ep, msg, std::os::seraph::current_ipc_buf()) }
-        .unwrap_or_else(|e| fail(format_args!("{what} failed (err={e})")))
+        .unwrap_or_else(|e| fail(format_args!("{what} failed, err={e}")))
 }
 
 /// Move `extent` between the partition and the buffer `buf` with the block
@@ -378,7 +380,7 @@ fn transfer(swap: &Swap, label: u64, extent: Extent, buf: &Buffer) -> Transfer
                     }
                     Some(outcome) =>
                     {
-                        std::os::seraph::log!(warn: "a block request failed (err={e})");
+                        std::os::seraph::log!(warn: "block request failed, err={e}");
                         return outcome;
                     }
                 }
@@ -499,11 +501,11 @@ fn recv_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
     {
         ipc::recv_guard::RecvFailureStage::First =>
         {
-            std::os::seraph::log!(warn: "receive failing (err={err}); backing off");
+            recv_pool::log_recv_failure(stage, err);
         }
         ipc::recv_guard::RecvFailureStage::Fatal =>
         {
-            fail(format_args!("receive wedged (err={err})"));
+            fail(format_args!("receive wedged, err={err}"));
         }
     }
 }
@@ -579,10 +581,7 @@ fn write_out(swap: &Swap, pressure: u64, mut buf: Buffer) -> !
                     if !unwritten_logged
                     {
                         unwritten_logged = true;
-                        std::os::seraph::log!(
-                            warn: "a slot was not written; the write-out waits after each slot it cannot \
-                                   write"
-                        );
+                        std::os::seraph::log!(warn: "slot not written");
                     }
                     let _ = syscall::notification_wait_timeout(pressure, wait);
                 }
@@ -600,7 +599,7 @@ fn write_out(swap: &Swap, pressure: u64, mut buf: Buffer) -> !
             }
             AfterTake::Refused =>
             {
-                std::os::seraph::log!(warn: "SWAP_TAKE refused ({:#x})", reply.label);
+                std::os::seraph::log!(warn: "SWAP_TAKE refused, label={:#x}", reply.label);
                 empty = 0;
                 let _ = syscall::notification_wait_timeout(pressure, layout::FULL_BACKOFF_MS);
             }
@@ -629,7 +628,7 @@ fn write_slot(swap: &Swap, slot: u64, len: u64, buf: &Buffer) -> Transfer
     let reply = call(swap.memmgr, &msg, "SWAP_DONE");
     if reply.label != memmgr_errors::SUCCESS
     {
-        std::os::seraph::log!(warn: "SWAP_DONE of slot {slot} replied {:#x}", reply.label);
+        std::os::seraph::log!(warn: "slot {slot}: SWAP_DONE refused, label={:#x}", reply.label);
     }
     outcome
 }

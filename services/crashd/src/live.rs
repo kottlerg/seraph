@@ -32,7 +32,7 @@ use ipc::{
 use syscall_abi::{PAGE_SIZE, SyscallError};
 
 use crate::dump::{self, CORE_BYTES_MAX, CORE_THREADS_MAX, EHDR_BYTES, Outcome};
-use crate::{Dump, arch, deadline_in, delete_caps, expired, word_at};
+use crate::{Dump, Slot, arch, deadline_in, delete_caps, expired, word_at};
 
 /// Pages of the object crashd attaches at once to copy a run's bytes: 64,
 /// 256 KiB. Its pages count against crashd's budget node's max while
@@ -77,8 +77,9 @@ enum Fail
 /// write a live core of the process it names when its badge carries the
 /// authority, its name block and account are well formed, and `dump` allows
 /// a core, then log how it ended. Every cap the request carried is deleted
-/// before the reply, the account once procmgr has taken it.
-pub fn serve(msg: &IpcMessage, authority: u64, ipc_buf: *mut u64, dump: Dump)
+/// before the reply, the account once procmgr has taken it. The reply, the
+/// turn's last act, is left in `slot` for the loop to send.
+pub fn serve(msg: &IpcMessage, authority: u64, ipc_buf: *mut u64, dump: Dump, slot: &mut Slot)
 {
     let reply = match check(msg, dump)
     {
@@ -116,8 +117,7 @@ pub fn serve(msg: &IpcMessage, authority: u64, ipc_buf: *mut u64, dump: Dump)
             }
         }
     };
-    // SAFETY: ipc_buf is the registered IPC buffer page.
-    let _ = unsafe { ipc::ipc_reply(&reply, ipc_buf) };
+    slot.set(&reply);
 }
 
 /// The name and the account of a well-formed request crashd may serve now,
@@ -170,11 +170,11 @@ fn log(name: &[u8], ended: &Result<Written, Fail>)
     crate::bounded(|| match ended
     {
         Ok(core) => std::os::seraph::log!(
-            "live core of {name} badge={} written /crash/{} bytes={}{}",
+            notice: "live core of {name} badge={} written /crash/{} bytes={}{}",
             core.process,
             core.file,
             core.bytes,
-            if core.complete { "" } else { " (incomplete)" }
+            if core.complete { "" } else { ", incomplete" }
         ),
         Err(Fail::NotFound) =>
         {
@@ -182,14 +182,14 @@ fn log(name: &[u8], ended: &Result<Written, Fail>)
         }
         Err(Fail::NoCore) =>
         {
-            std::os::seraph::log!(warn: "live core of {name} not written: the process declared no core");
+            std::os::seraph::log!(warn: "live core of {name} not written: no core declared");
         }
         Err(Fail::Refused(label)) => std::os::seraph::log!(
-            warn: "live core of {name} not written: {} (label={label:#x})",
+            warn: "live core of {name} not written: {}, label={label:#x}",
             refusal(*label)
         ),
         Err(Fail::AttachRefused(label)) => std::os::seraph::log!(
-            warn: "live core of {name} not written: {} (label={label:#x})",
+            warn: "live core of {name} not written: {}, label={label:#x}",
             attach_refusal(*label)
         ),
         Err(Fail::NotWritten(why)) =>
@@ -198,7 +198,7 @@ fn log(name: &[u8], ended: &Result<Written, Fail>)
         }
         Err(Fail::TimedOut) =>
         {
-            std::os::seraph::log!(warn: "live core of {name} not written: it passed its bound");
+            std::os::seraph::log!(warn: "live core of {name} not written: timed out");
         }
     });
 }
@@ -445,11 +445,11 @@ fn refusal(code: u64) -> &'static str
 {
     match code
     {
-        procmgr_errors::NOT_ATTACHABLE => "the process declared itself undebuggable",
-        procmgr_errors::SPACE_HELD => "the process is held by another capture",
-        procmgr_errors::LIMIT => "the account's max refused the snapshot's frames",
-        procmgr_errors::OUT_OF_MEMORY => "the account did not fund the snapshot",
-        _ => "the snapshot was refused",
+        procmgr_errors::NOT_ATTACHABLE => "undebuggable",
+        procmgr_errors::SPACE_HELD => "held by another capture",
+        procmgr_errors::LIMIT => "snapshot over the account's max",
+        procmgr_errors::OUT_OF_MEMORY => "snapshot not funded",
+        _ => "snapshot refused",
     }
 }
 
@@ -458,12 +458,9 @@ fn attach_refusal(code: u64) -> &'static str
 {
     match code
     {
-        procmgr_errors::NOT_ATTACHABLE =>
-        {
-            "the process declared itself undebuggable since the capture"
-        }
-        procmgr_errors::OUT_OF_MEMORY => "procmgr could not attach the process",
-        _ => "the attach after the capture was refused",
+        procmgr_errors::NOT_ATTACHABLE => "undebuggable since the capture",
+        procmgr_errors::OUT_OF_MEMORY => "attach failed",
+        _ => "attach refused",
     }
 }
 

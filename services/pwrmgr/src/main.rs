@@ -43,6 +43,7 @@ mod arch;
 mod caps;
 
 use core::sync::atomic::{AtomicU64, Ordering};
+use ipc::serve::{Reply, next_request};
 use ipc::{IpcMessage, pwrmgr_errors, pwrmgr_labels};
 use pwrmgr::guard::AllocGuard;
 use std::alloc::System;
@@ -98,13 +99,13 @@ fn main() -> !
     let Some(bootstrap) = caps::request_bootstrap(info, ipc_buf)
     else
     {
-        std::os::seraph::log!(error: "bootstrap failed, exiting");
+        std::os::seraph::log!(error: "bootstrap failed");
         syscall::thread_exit();
     };
 
     if bootstrap.service_ep == 0
     {
-        std::os::seraph::log!(error: "no service endpoint, exiting");
+        std::os::seraph::log!(error: "no service endpoint");
         syscall::thread_exit();
     }
     LOG_FLUSH.store(bootstrap.log_flush, Ordering::Relaxed);
@@ -120,7 +121,7 @@ fn main() -> !
     }
     else
     {
-        std::os::seraph::log!(warn: "ready (degraded: no shutdown actuator)");
+        std::os::seraph::log!(warn: "ready without a shutdown actuator");
     }
 
     let (wait_set, power_off) = arm_core_death(
@@ -130,11 +131,24 @@ fn main() -> !
         ipc_buf,
     );
 
-    let mut guard = ipc::recv_guard::RecvGuard::new(recv_diag);
+    // With the wait set, the set's wait is pwrmgr's one blocking point, and
+    // each reply is sent alone before it (`Reply::in_wait_set`); without it,
+    // pwrmgr is its endpoint's one receiver, and a reply rides the receive.
+    let mut reply = if wait_set == 0
+    {
+        Reply::new()
+    }
+    else
+    {
+        Reply::in_wait_set()
+    };
+    let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
     loop
     {
         if wait_set != 0
         {
+            // SAFETY: ipc_buf is the registered IPC buffer.
+            unsafe { reply.flush(bootstrap.service_ep, ipc_buf) };
             match syscall::wait_set_wait(wait_set)
             {
                 Ok(WAKE_CORE_DEATH) =>
@@ -156,7 +170,7 @@ fn main() -> !
                 }
             }
         }
-        let msg = match receive(bootstrap.service_ep, wait_set, ipc_buf)
+        let msg = match receive(bootstrap.service_ep, wait_set, &mut reply, ipc_buf)
         {
             Ok(Some(msg)) => msg,
             Ok(None) => continue,
@@ -167,21 +181,27 @@ fn main() -> !
             }
         };
         guard.on_success();
-        serve(&msg, actuator.as_ref(), ipc_buf);
+        serve(&msg, actuator.as_ref(), ipc_buf, &mut reply);
     }
 }
 
 /// Serve one request, `msg`: `SHUTDOWN` or `REBOOT` through `actuator` for a
-/// caller whose badge carries `SHUTDOWN_AUTHORITY`. Returns, replying, only
-/// when the request is refused or the platform keeps running.
-fn serve(msg: &IpcMessage, actuator: Option<&arch::current::Actuator>, ipc_buf: *mut u64)
+/// caller whose badge carries `SHUTDOWN_AUTHORITY`. Returns only when the
+/// request is refused or the platform keeps running, with its reply, the
+/// turn's last act, left in `reply`.
+fn serve(
+    msg: &IpcMessage,
+    actuator: Option<&arch::current::Actuator>,
+    ipc_buf: *mut u64,
+    reply: &mut Reply,
+)
 {
     let authorized = msg.badge & pwrmgr_labels::SHUTDOWN_AUTHORITY != 0;
     match msg.label
     {
         pwrmgr_labels::SHUTDOWN | pwrmgr_labels::REBOOT if !authorized =>
         {
-            reject(pwrmgr_errors::UNAUTHORIZED, ipc_buf);
+            reply.set_status(pwrmgr_errors::UNAUTHORIZED);
         }
         pwrmgr_labels::SHUTDOWN =>
         {
@@ -193,7 +213,7 @@ fn serve(msg: &IpcMessage, actuator: Option<&arch::current::Actuator>, ipc_buf: 
             }
             // Reached here → no actuator or shutdown failed. Reply so
             // the caller does not hang on its ipc_call.
-            reject(pwrmgr_errors::INVALID_REQUEST, ipc_buf);
+            reply.set_status(pwrmgr_errors::INVALID_REQUEST);
         }
         pwrmgr_labels::REBOOT =>
         {
@@ -203,23 +223,29 @@ fn serve(msg: &IpcMessage, actuator: Option<&arch::current::Actuator>, ipc_buf: 
                 drain_log(FLUSH_BOUND_MS);
                 arch::current::reboot(act, ipc_buf);
             }
-            reject(pwrmgr_errors::INVALID_REQUEST, ipc_buf);
+            reply.set_status(pwrmgr_errors::INVALID_REQUEST);
         }
-        _ => reject(pwrmgr_errors::UNKNOWN_OPCODE, ipc_buf),
+        _ => reply.set_status(pwrmgr_errors::UNKNOWN_OPCODE),
     }
 }
 
-/// Receive a request on `service_ep`. With a wait set pwrmgr has been woken
-/// for the endpoint, and a wake is readiness that can lapse before the
-/// receive (its caller stopped or destroyed in between): the receive does not
-/// block, and `Ok(None)` is nothing to take, so the wait, where a core death
-/// is seen, stays pwrmgr's one blocking point.
-fn receive(service_ep: u64, wait_set: u64, ipc_buf: *mut u64) -> Result<Option<IpcMessage>, i64>
+/// Receive a request on `service_ep`, sending `reply`'s reply with the
+/// receive when it holds one. With a wait set pwrmgr has been woken for the
+/// endpoint, after its reply was sent, and a wake is readiness that can lapse
+/// before the receive (its caller stopped or destroyed in between): the
+/// receive does not block, and `Ok(None)` is nothing to take, so the wait,
+/// where a core death is seen, stays pwrmgr's one blocking point.
+fn receive(
+    service_ep: u64,
+    wait_set: u64,
+    reply: &mut Reply,
+    ipc_buf: *mut u64,
+) -> Result<Option<IpcMessage>, i64>
 {
     if wait_set == 0
     {
         // SAFETY: ipc_buf is the registered IPC buffer.
-        return unsafe { ipc::ipc_recv(service_ep, ipc_buf) }.map(Some);
+        return unsafe { next_request(service_ep, reply, ipc_buf) }.map(Some);
     }
     // SAFETY: ipc_buf is the registered IPC buffer.
     match unsafe { ipc::ipc_try_recv(service_ep, ipc_buf) }
@@ -245,7 +271,7 @@ fn observe_core(service_ep: u64, core_death: u64) -> u64
 {
     if core_death == 0
     {
-        std::os::seraph::log!(error: "no core-death queue; a core death is unobserved");
+        std::os::seraph::log!(error: "no core-death queue");
         return 0;
     }
     let wait_set = std::os::seraph::object_slab_retype(
@@ -263,7 +289,7 @@ fn observe_core(service_ep: u64, core_death: u64) -> u64
             // Deleting the set removes the members it took.
             let _ = syscall::cap_delete(wait_set);
         }
-        std::os::seraph::log!(error: "core-death wait set not made; a core death is unobserved");
+        std::os::seraph::log!(error: "core-death wait set not made");
         return 0;
     }
     wait_set
@@ -296,14 +322,14 @@ fn arm_core_death(
     match (power_off.is_some(), pinned)
     {
         (true, true) => std::os::seraph::log!("core-death power-off armed"),
-        (true, false) => std::os::seraph::log!(
-            error: "core-death power-off not armed: pwrmgr is demand-paged, so a core death can \
-             fault it on memmgr"
-        ),
-        (false, _) => std::os::seraph::log!(
-            error: "core-death power-off not armed: no immediate power-off; a core death takes \
-             the ordinary shutdown"
-        ),
+        (true, false) =>
+        {
+            std::os::seraph::log!(error: "core-death power-off not armed: demand-paged");
+        }
+        (false, _) =>
+        {
+            std::os::seraph::log!(error: "core-death power-off not armed: no immediate power-off");
+        }
     }
     (wait_set, power_off)
 }
@@ -348,15 +374,15 @@ fn core_died(
     deaths.drain(next);
     let first = deaths.first().and_then(|d| d.member);
     let member = first.map_or("a core member", pwrmgr::core_death::CoreMember::name);
+    std::os::seraph::log!(emergency: "{member} died");
     for d in deaths.of(first)
     {
         std::os::seraph::log!(
-            error: "{member}: {} (exit reason {:#x})",
+            emergency: "end={} exit_reason={:#x}",
             d.end.name(),
             d.exit_reason
         );
     }
-    std::os::seraph::log!(error: "{member} died; powering off");
     if power_off.is_some()
     {
         std::os::seraph::log!(error: "core-death power-off did not take effect");
@@ -368,7 +394,7 @@ fn core_died(
             drain_log(CORE_DEATH_FLUSH_BOUND_MS);
             arch::current::shutdown(act, ipc_buf);
         }
-        None => std::os::seraph::log!(error: "{member} died; no shutdown actuator to power off"),
+        None => std::os::seraph::log!(error: "no shutdown actuator to power off"),
     }
 }
 
@@ -408,28 +434,4 @@ pub(crate) fn await_reset(op: &str)
 {
     std::thread::sleep(RESET_GRACE);
     std::os::seraph::log!(error: "{op} did not take effect");
-}
-
-/// `RecvGuard` diagnostic hook: one line at the start of a failure streak,
-/// one more before the fatal exit.
-fn recv_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
-{
-    match stage
-    {
-        ipc::recv_guard::RecvFailureStage::First =>
-        {
-            std::os::seraph::log!(warn: "ipc_recv failing (err={err}); backing off");
-        }
-        ipc::recv_guard::RecvFailureStage::Fatal =>
-        {
-            std::os::seraph::log!(error: "ipc_recv wedged (err={err}); exiting");
-        }
-    }
-}
-
-fn reject(code: u64, ipc_buf: *mut u64)
-{
-    let reply = IpcMessage::new(code);
-    // SAFETY: ipc_buf is the registered IPC buffer.
-    let _ = unsafe { ipc::ipc_reply(&reply, ipc_buf) };
 }

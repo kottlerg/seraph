@@ -25,6 +25,20 @@ pub enum DmaError
     Refused(u64),
 }
 
+/// The error in the log form of its value (docs/coding-standards.md § Log
+/// Messages), so every driver that logs it gives it in the same words.
+impl core::fmt::Display for DmaError
+{
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+    {
+        match self
+        {
+            Self::Call(err) => write!(f, "err={err}"),
+            Self::Refused(label) => write!(f, "label={label:#x}"),
+        }
+    }
+}
+
 /// Map the frames of `memory_cap` for the device whose DMA capability
 /// `dma_ep` is ([`devmgr_dma_labels::DMA_MAP`]) with `access`, and return the
 /// device address of their first byte. The call moves `memory_cap` to
@@ -189,5 +203,29 @@ mod proofs
     fn every_dma_reply_is_read_exactly()
     {
         property::dma_replies_hold(&property::any_message::<3>());
+    }
+}
+
+#[cfg(test)]
+mod tests
+{
+    extern crate std;
+
+    use std::format;
+
+    use super::*;
+
+    // Defect caught: a failed DMA mapping logged in its `Debug` form,
+    // whose reply label is decimal, not hexadecimal, or with its syscall
+    // error in hexadecimal, not its signed decimal (docs/coding-standards.md
+    // § Log Messages).
+    #[test]
+    fn a_dma_error_is_shown_in_the_log_form_of_its_value()
+    {
+        assert_eq!(format!("{}", DmaError::Call(-5)), "err=-5");
+        assert_eq!(
+            format!("{}", DmaError::Refused(devmgr_dma_errors::OUT_OF_RESOURCES)),
+            format!("label={:#x}", devmgr_dma_errors::OUT_OF_RESOURCES)
+        );
     }
 }

@@ -102,7 +102,7 @@ impl Store
         };
         if offset.checked_add(len).is_none_or(|end| end > PAGE_SIZE)
         {
-            std::os::seraph::log!(warn: "table pages: flush past the end of {:#x} refused", phys);
+            std::os::seraph::log!(warn: "table pages: flush past the page end refused, phys={:#x}", phys);
             return;
         }
         if let Some(start) = self.va(phys).and_then(|va| va.checked_add(offset))
@@ -223,11 +223,14 @@ impl Store
             .word(0, arg)
             .build();
         // SAFETY: `ipc_buf` is the calling thread's registered IPC buffer.
-        let Ok(reply) = (unsafe { ipc::ipc_call(self.memmgr_ep, &request, ipc_buf) })
-        else
+        let reply = match unsafe { ipc::ipc_call(self.memmgr_ep, &request, ipc_buf) }
         {
-            std::os::seraph::log!(warn: "table pages: memmgr call failed");
-            return false;
+            Ok(reply) => reply,
+            Err(e) =>
+            {
+                std::os::seraph::log!(warn: "table pages: memmgr call failed, err={e}");
+                return false;
+            }
         };
         let cap = reply.caps().first().copied();
         let Some(cap) = cap.filter(|_| reply.label == memmgr_errors::SUCCESS && reply.word(0) == 1)
@@ -255,12 +258,15 @@ impl Store
             let _ = syscall::cap_delete(cap);
             return false;
         }
-        let Ok(phys) = syscall::cap_info(cap, syscall::CAP_INFO_MEMORY_PHYS_BASE)
-        else
+        let phys = match syscall::cap_info(cap, syscall::CAP_INFO_MEMORY_PHYS_BASE)
         {
-            std::os::seraph::log!(warn: "table pages: no physical base");
-            let _ = syscall::cap_delete(cap);
-            return false;
+            Ok(phys) => phys,
+            Err(e) =>
+            {
+                std::os::seraph::log!(warn: "table pages: physical base not read, err={e}");
+                let _ = syscall::cap_delete(cap);
+                return false;
+            }
         };
         let Ok(range) = reserve_pages(pages)
         else
@@ -276,9 +282,9 @@ impl Store
         let mapped = unsafe {
             std::os::seraph::mem_map_funded(cap, self.aspace, va, 0, pages, syscall::MAP_WRITABLE)
         };
-        if mapped.is_err()
+        if let Err(e) = mapped
         {
-            std::os::seraph::log!(warn: "table pages: mapping failed");
+            std::os::seraph::log!(warn: "table pages: mem_map failed, err={e}");
             // A failed map may leave the pages it mapped before failing, and
             // deleting a Memory cap does not unmap them, so they are unmapped
             // first; the range returns to the arena only once nothing is
@@ -332,7 +338,7 @@ impl TableStore for Store
         let Some(va) = self.va(phys)
         else
         {
-            std::os::seraph::log!(warn: "table pages: {:#x} is no table page", phys);
+            std::os::seraph::log!(warn: "table pages: not a table page, phys={:#x}", phys);
             *self.sink = [0; TABLE_WORDS];
             return &mut self.sink;
         };

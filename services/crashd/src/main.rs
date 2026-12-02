@@ -36,6 +36,7 @@ use std::time::{Duration, Instant};
 use core_file::notes::Cause;
 use core_file::policy::Policy;
 use crash_report::{Access, Fault, Image, Report, Status, Thread};
+use ipc::serve::{Reply, next_request};
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
 use syscall_abi::{
     FAULT_FORWARD_REASON_WORD, FAULT_KIND_VM, FAULT_LABEL, FAULT_REPLY_KILL, MAX_THREAD_MEM_COPY,
@@ -111,6 +112,45 @@ const WAKE_LIVE: u64 = 1;
 /// wait failed with an error a retry does not clear at once.
 const WAIT_RETRY_MS: u64 = 100;
 
+/// crashd's thread's reply slot, with the crash endpoint, which its flush
+/// receives on from the slot of the loop on that endpoint alone, crashd's one
+/// receiver there ([`Reply::new`]). The loops that block in a wait set build
+/// it with [`Reply::in_wait_set`], whose flush sends alone, and flush it
+/// before each wait. Every reply crashd's thread makes goes through it, those
+/// to the faults it receives from its hold endpoints too: the thread holds one
+/// caller at a time, whichever endpoint it received from.
+pub(crate) struct Slot
+{
+    reply: Reply,
+    endpoint: u64,
+}
+
+impl Slot
+{
+    /// Leave `msg` as the reply to the thread's caller, for the loop to send.
+    pub(crate) fn set(&mut self, msg: &IpcMessage)
+    {
+        self.reply.set(*msg);
+    }
+
+    /// Send the reply now, before work that follows it, and return whether it
+    /// reached its caller ([`Reply::undelivered`]).
+    pub(crate) fn flush(&mut self, ipc_buf: *mut u64) -> bool
+    {
+        // SAFETY: ipc_buf is the registered IPC buffer page, as every
+        // caller's own contract states.
+        unsafe { self.reply.flush(self.endpoint, ipc_buf) };
+        !self.reply.undelivered()
+    }
+
+    /// [`Self::set`], then [`Self::flush`].
+    pub(crate) fn send_now(&mut self, msg: &IpcMessage, ipc_buf: *mut u64) -> bool
+    {
+        self.set(msg);
+        self.flush(ipc_buf)
+    }
+}
+
 fn main() -> !
 {
     std::os::seraph::log::register_name(b"crashd");
@@ -146,13 +186,13 @@ fn main() -> !
             }
             _ =>
             {
-                std::os::seraph::log!(error: "no debug authority delivered; not reporting crashes");
+                std::os::seraph::log!(error: "no debug authority delivered");
                 syscall::thread_exit();
             }
         };
     if live == 0
     {
-        std::os::seraph::log!(warn: "no live-core endpoint delivered; writing no live core");
+        std::os::seraph::log!(warn: "live cores off: no live-core endpoint delivered");
     }
     let policy = core_policy();
     let stall_ms = stall_ms();
@@ -171,11 +211,15 @@ fn main() -> !
         serve_both(wait_set, endpoint, live, &policy, authority, ipc_buf);
     }
 
-    let mut guard = ipc::recv_guard::RecvGuard::new(recv_diag);
+    let mut slot = Slot {
+        reply: Reply::new(),
+        endpoint,
+    };
+    let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
     loop
     {
         // SAFETY: ipc_buf is the registered IPC buffer page.
-        let msg = match unsafe { ipc::ipc_recv(endpoint, ipc_buf) }
+        let msg = match unsafe { next_request(endpoint, &mut slot.reply, ipc_buf) }
         {
             Ok(msg) =>
             {
@@ -188,7 +232,7 @@ fn main() -> !
                 continue;
             }
         };
-        serve_fault(&msg, &policy, authority, ipc_buf);
+        serve_fault(&msg, &policy, authority, ipc_buf, &mut slot);
     }
 }
 
@@ -213,7 +257,7 @@ fn wait_set_of(endpoint: u64, live: u64) -> Option<u64>
     {
         // Deleting the set removes the members it took.
         delete_caps(&[wait_set]);
-        std::os::seraph::log!(warn: "wait set not made; writing no live core");
+        std::os::seraph::log!(warn: "live cores off: wait set not made");
         return None;
     }
     Some(wait_set)
@@ -236,9 +280,14 @@ fn serve_both(
     ipc_buf: *mut u64,
 ) -> !
 {
-    let mut guard = ipc::recv_guard::RecvGuard::new(recv_diag);
+    let mut slot = Slot {
+        reply: Reply::in_wait_set(),
+        endpoint,
+    };
+    let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
     loop
     {
+        let _ = slot.flush(ipc_buf);
         match syscall::wait_set_wait(wait_set)
         {
             Ok(WAKE_FAULT) =>
@@ -247,7 +296,7 @@ fn serve_both(
                 let received = unsafe { ipc::ipc_try_recv(endpoint, ipc_buf) };
                 if let Some(msg) = guarded(&mut guard, &received)
                 {
-                    serve_fault(msg, policy, authority, ipc_buf);
+                    serve_fault(msg, policy, authority, ipc_buf, &mut slot);
                 }
             }
             Ok(WAKE_LIVE) =>
@@ -256,7 +305,7 @@ fn serve_both(
                 let received = unsafe { ipc::ipc_try_recv(live, ipc_buf) };
                 if let Some(msg) = guarded(&mut guard, &received)
                 {
-                    live::serve(msg, authority, ipc_buf, Dump::Allowed);
+                    live::serve(msg, authority, ipc_buf, Dump::Allowed, &mut slot);
                 }
             }
             Ok(_) =>
@@ -265,7 +314,7 @@ fn serve_both(
             {}
             Err(e) =>
             {
-                bounded(|| std::os::seraph::log!(warn: "wait failed (err={e})"));
+                bounded(|| std::os::seraph::log!(warn: "wait failed, err={e}"));
                 std::thread::sleep(Duration::from_millis(WAIT_RETRY_MS));
             }
         }
@@ -298,34 +347,23 @@ fn guarded<'a>(
 
 /// Answer `msg`, received on the crash endpoint, with no hold: report and
 /// decline a fault.
-fn serve_fault(msg: &IpcMessage, policy: &Policy, authority: u64, ipc_buf: *mut u64)
+fn serve_fault(
+    msg: &IpcMessage,
+    policy: &Policy,
+    authority: u64,
+    ipc_buf: *mut u64,
+    slot: &mut Slot,
+)
 {
     if msg.label != FAULT_LABEL
     {
         // Only procmgr holds a SEND on the endpoint, and it sends crashd
-        // none; answer anything else without acting on it.
-        // SAFETY: ipc_buf is the registered IPC buffer page.
-        let _ = unsafe { ipc::ipc_reply(&IpcMessage::new(FAULT_REPLY_KILL), ipc_buf) };
+        // none; answer anything else without acting on it, the turn's last
+        // act.
+        slot.set(&IpcMessage::new(FAULT_REPLY_KILL));
         return;
     }
-    handle_fault(msg, policy, authority, ipc_buf, Dump::Allowed);
-}
-
-/// [`ipc::recv_guard::RecvGuard`] hook of crashd's receive loop: log the first
-/// failure of a streak and the fatal one.
-fn recv_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
-{
-    match stage
-    {
-        ipc::recv_guard::RecvFailureStage::First =>
-        {
-            std::os::seraph::log!(warn: "ipc_recv failing (err={err}); backing off");
-        }
-        ipc::recv_guard::RecvFailureStage::Fatal =>
-        {
-            std::os::seraph::log!(error: "ipc_recv wedged (err={err}); exiting");
-        }
-    }
+    handle_fault(msg, policy, authority, ipc_buf, Dump::Allowed, slot);
 }
 
 /// Register as the crash service: returns the `RECV` cap on procmgr's crash
@@ -338,7 +376,7 @@ fn register(authority: u64, ipc_buf: *mut u64) -> Option<u64>
     )
     else
     {
-        std::os::seraph::log!(error: "register: thread cap not derived");
+        std::os::seraph::log!(error: "thread cap not derived");
         return None;
     };
     let msg = IpcMessage::builder(procmgr_labels::REGISTER_CRASH_SERVICE)
@@ -359,13 +397,13 @@ fn register(authority: u64, ipc_buf: *mut u64) -> Option<u64>
         Ok(r) =>
         {
             delete_caps(r.caps());
-            std::os::seraph::log!(error: "register refused (label={:#x})", r.label);
+            std::os::seraph::log!(error: "REGISTER_CRASH_SERVICE refused, label={:#x}", r.label);
             None
         }
         Err(e) =>
         {
             let _ = syscall::cap_delete(thread);
-            std::os::seraph::log!(error: "register call failed (err={e})");
+            std::os::seraph::log!(error: "REGISTER_CRASH_SERVICE failed, err={e}");
             None
         }
     }
@@ -390,7 +428,7 @@ fn core_policy() -> Policy
         }
         Err(_) =>
         {
-            std::os::seraph::log!(warn: "CORE_DUMP holds an empty name; core dumps off");
+            std::os::seraph::log!(warn: "CORE_DUMP holds an empty name");
             Policy::Off
         }
     }
@@ -405,9 +443,7 @@ fn stall_ms() -> u64
     let Ok(stall) = oom_hold::parse_stall(value.as_deref())
     else
     {
-        std::os::seraph::log!(
-            warn: "CRASHD_OOM_STALL_MS is not a number of milliseconds; no fault held"
-        );
+        std::os::seraph::log!(warn: "CRASHD_OOM_STALL_MS is not a number of milliseconds");
         return 0;
     };
     if stall.clamped
@@ -451,8 +487,16 @@ enum Dump
 /// decline, so the kernel's serial diagnostic of the kill, which the decline triggers,
 /// does not land among them. A report that passes its deadline ends there:
 /// the thread is declined at once, with no dump, and the block's remaining
-/// lines follow, when nothing can wait on the faulting thread any more.
-fn handle_fault(msg: &IpcMessage, policy: &Policy, authority: u64, ipc_buf: *mut u64, dump: Dump)
+/// lines follow, when nothing can wait on the faulting thread any more. The
+/// decline goes through `slot` and is sent at once, before that wait.
+fn handle_fault(
+    msg: &IpcMessage,
+    policy: &Policy,
+    authority: u64,
+    ipc_buf: *mut u64,
+    dump: Dump,
+    slot: &mut Slot,
+)
 {
     let id = report_id();
     let ip = msg.word(3);
@@ -483,7 +527,7 @@ fn handle_fault(msg: &IpcMessage, policy: &Policy, authority: u64, ipc_buf: *mut
                 {
                     break;
                 }
-                std::os::seraph::log!("{}", line);
+                std::os::seraph::log!(notice: "{}", line);
                 // `line` came from `lines`, so `logged` stays at most
                 // `lines.len()`.
                 logged = logged.saturating_add(1);
@@ -527,8 +571,7 @@ fn handle_fault(msg: &IpcMessage, policy: &Policy, authority: u64, ipc_buf: *mut
     await_log_written(deadline, ipc_buf);
 
     let decline = IpcMessage::builder(FAULT_REPLY_KILL).word(0, id).build();
-    // SAFETY: ipc_buf is the registered IPC buffer page.
-    let _ = unsafe { ipc::ipc_reply(&decline, ipc_buf) };
+    let _ = slot.send_now(&decline, ipc_buf);
     if gathered.image.is_some()
     {
         await_teardown(gathered.badge, authority, ipc_buf);
@@ -546,7 +589,7 @@ fn handle_fault(msg: &IpcMessage, policy: &Policy, authority: u64, ipc_buf: *mut
     };
     for line in lines.iter().skip(resume)
     {
-        std::os::seraph::log!("{line}");
+        std::os::seraph::log!(notice: "{line}");
     }
 }
 
@@ -633,15 +676,18 @@ fn log_core(id: u64, outcome: &dump::Outcome)
     {
         dump::Outcome::Written { name, bytes, .. } =>
         {
-            std::os::seraph::log!("core id={id:016x} written /crash/{name} bytes={bytes}");
+            // log-lint: allow(hex-prefix) the id in its crash block's form (block-format.md)
+            std::os::seraph::log!(notice: "core id={id:016x} written /crash/{name} bytes={bytes}");
         }
         dump::Outcome::Failed(why) =>
         {
+            // log-lint: allow(hex-prefix) the id in its crash block's form (block-format.md)
             std::os::seraph::log!(warn: "core id={id:016x} not written: {why}");
         }
         dump::Outcome::Cancelled =>
         {
-            std::os::seraph::log!(warn: "core id={id:016x} not written: the dump passed its bound");
+            // log-lint: allow(hex-prefix) the id in its crash block's form (block-format.md)
+            std::os::seraph::log!(warn: "core id={id:016x} not written: timed out");
         }
         dump::Outcome::NotNamed => (),
     }

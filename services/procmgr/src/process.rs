@@ -118,9 +118,13 @@ impl Drop for BadgeReservation<'_>
 /// § Concurrency). Every holder of the lock makes only syscalls that do not
 /// block on another process, and an IPC call is made after the lock is
 /// released, with two departures: a growth of procmgr's heap calls memmgr,
-/// and a log line calls logd, bounded at `LOG_CALL_TIMEOUT_MS`. Neither
-/// memmgr nor logd calls procmgr, so neither call waits on the lock; the
-/// checks every worker makes before each request log after the release.
+/// and a log line calls logd, bounded at `LOG_CALL_TIMEOUT_MS`. memmgr does
+/// not call procmgr. logd does, from its main thread and its resync helper,
+/// but the receive workers that answer a log call call no other service
+/// (`services/logd/docs/ipc-interface.md` § Receive pool), and procmgr's
+/// log lines never wait on logd's hold window (`set_no_wait` in `main`),
+/// so neither call waits on the lock; the checks every worker makes before
+/// each request log after the release.
 ///
 /// A destroy waits on `ended`, with the lock released, for the teardown
 /// tails begun before it to end ([`Tables::await_teardowns`]); each tail
@@ -303,7 +307,7 @@ fn forward_death_to_logd(badge: u64, exit_reason: u64)
         Ok(()) | Err(QUEUE_FULL) => (),
         Err(e) =>
         {
-            std::os::seraph::log!(warn: "death forward to logd failed (badge={badge}, err={e})");
+            std::os::seraph::log!(warn: "death forward to logd failed, badge={badge} err={e}");
         }
     }
 }
@@ -2358,7 +2362,7 @@ fn finalize_creation(
     }
     else if image_ref != 0 || restored.is_some()
     {
-        std::os::seraph::log!(warn: "shared image or restore without a pager; spawn refused");
+        std::os::seraph::log!(warn: "spawn refused: shared image or restore without a pager");
         let _ = syscall::cap_delete(thread_for_caller);
         let _ = syscall::cap_delete(process_handle);
         return Err(procmgr_errors::OUT_OF_MEMORY);
@@ -2456,7 +2460,7 @@ fn bind_death_observers(
     let bound = crate::lock(deaths).bind_thread(child_thread, badge);
     if let Err(e) = bound
     {
-        std::os::seraph::log!(warn: "main-thread death bind failed (err={e}); spawn refused");
+        std::os::seraph::log!(warn: "main-thread death bind failed, err={e}");
         return Err(procmgr_errors::OUT_OF_MEMORY);
     }
 
@@ -2473,7 +2477,7 @@ fn bind_death_observers(
     let bound = crate::lock(deaths).bind_aspace(child_aspace, badge);
     if let Err(e) = bound
     {
-        std::os::seraph::log!(warn: "address-space death bind failed (err={e}); spawn refused");
+        std::os::seraph::log!(warn: "address-space death bind failed, err={e}");
         return Err(procmgr_errors::OUT_OF_MEMORY);
     }
     Ok(())

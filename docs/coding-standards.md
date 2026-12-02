@@ -516,10 +516,15 @@ The levels, and which one a line takes, are in
 [services/logd/docs/ipc-interface.md § Levels](../services/logd/docs/ipc-interface.md#levels),
 including the lines an xtask check or a CI pattern matches, which change only with their check.
 These rules govern every new or changed message; existing messages are brought to them
-separately.
+separately. In a crate whose manifest opts in, `cargo xtask build` checks the rules that a
+message's literal shows by itself
+([xtask/README.md](../xtask/README.md#cargo-xtask-build) § `cargo xtask build`).
 
 - A message MUST report one event: what happened, to what, and the values needed to act on it,
   and nothing else.
+- A report of one event that takes several lines (a register dump, a crash report, a scheduler
+  dump) states the event on its first line; each later line carries only values of it, as
+  `key=value`, and the rules on what a message reports apply to the report as a whole.
 - A message MUST NOT explain: no definition of a term, no reason a value is what it is, no list
   of examples in parentheses, no "etc.", no advice. What a thing means belongs in the
   documentation.
@@ -529,9 +534,10 @@ separately.
   with no period and no exclamation mark, and is at most one clause. An optional topic, a
   subsystem's name in lower case, comes first, followed by a colon (`mmio: 261 MiB outside DRAM`).
 - A value MUST take its one form: a size in the largest binary unit that gives a whole number
-  (`4 KiB`, `261 MiB`); an address, a mask or an error code in hexadecimal with `0x`; a count or
-  an id in decimal; a duration with its unit (`12 ms`). A message that carries more than two
-  values gives each named value as `key=value`.
+  (`4 KiB`, `261 MiB`); an address, a mask, a reply label or a hardware status in hexadecimal
+  with `0x`; an error code in the form its definition gives it (a syscall error as its signed
+  decimal, `err=-5`); a count or an id in decimal; a duration with its unit (`12 ms`). A message
+  that carries more than two values gives each named value as `key=value`.
 - The same event MUST have the same words wherever it is logged, and no variable part splits
   them, so that one search for those words finds every instance. The values follow them; only the
   name of what the event happened to, or the size or count it concerns, comes before them.
@@ -549,17 +555,22 @@ pass markers ([testing.md](testing.md#reporting-marker) § Reporting marker) and
 marker, which a line reporting the system halting carries, and on which `cargo xtask run` fails a
 boot ([xtask/README.md](../xtask/README.md#cargo-xtask-run) § `cargo xtask run`).
 
-Each example shows a line before and after these rules. The after line is in the default console
-layout of the logging design. init-logd and logd render a line as
-`[sec.usfrac] LEVEL  [name] <line>`, the seconds right-aligned to five columns and the tag padded
-to six columns, as ipc-interface.md § Levels states; the kernel's own lines in the same layout are
-design intent, not yet implemented. A line longer than the column limit continues on an
-indented line.
+Each example shows a line before and after these rules, the after line as the console shows it.
+init-logd and logd render a line as `[sec.usfrac] LEVEL  [name] <line>`, the seconds
+right-aligned to five columns and the tag padded to six columns, as ipc-interface.md § Levels
+states, and render each record they read from the kernel's log ring the same way, as a
+`[kernel]` line. A line the kernel's print macros write to the console themselves, as they do
+before a reader attaches (the first example), reads `[S.NNNNNN] kernel: <text>`, its stamp
+`[--------]` before the kernel's timer is calibrated
+([core/kernel/src/console.rs](../core/kernel/src/console.rs) `write_line`). A line
+`kprintln_nmi!` writes reads `kernel-nmi: <text>`, and a panic's report starts with a line that
+begins `PANIC at` or `PANIC:` and continues on indented lines. A line longer than the column
+limit continues on an indented line.
 
 ```
 kernel: MMIO: 261 MiB address-space windows outside DRAM (PCIe MMCFG / LAPIC / APLIC / CLINT /
     etc. — not RAM)
-[--------] INFO   [kernel] mmio: 261 MiB outside DRAM
+[--------] kernel: mmio: 261 MiB outside DRAM
 
 [6.308457] WARN   [svcmgr] svcmgr: crasher-boot died during its bootstrap (exit reason 0x2000)
 [    6.308457] WARN   [svcmgr] crasher-boot died in bootstrap, exit reason 0x2000
@@ -839,7 +850,8 @@ capacity: usize,
 mandated lint groups and treats all warnings as errors. The command's options are listed
 in [xtask/README.md](../xtask/README.md) § `cargo xtask build`. `cargo xtask test` runs Clippy
 over test code the same way (§ Clippy) before it runs the unit tests. Both check the formatting
-of the Rust source first (§ Formatters).
+of the Rust source first (§ Formatters), and `cargo xtask build` then the log messages of the
+crates that opt in (§ Log Messages).
 
 ---
 

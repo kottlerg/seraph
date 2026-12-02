@@ -303,6 +303,9 @@ pub(super) struct Pool
     metadata: u64,
     /// `data[21]`: the pages memmgr's frame records hold.
     held: u64,
+    /// `data[23]`: the free pages memmgr's receive threads hold cached,
+    /// which `free` counts.
+    pub(super) cached: u64,
 }
 
 impl Pool
@@ -434,6 +437,7 @@ pub(super) fn pool() -> Pool
         committed_swapped: reply.word(18),
         metadata: reply.word(20),
         held: reply.word(21),
+        cached: reply.word(23),
     }
 }
 

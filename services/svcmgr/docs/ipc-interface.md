@@ -177,8 +177,8 @@ to teardown), then runs
      `reserve` and `private_image` flags, `stop_source` class, and scheduling fields in the parallel
      `RestartRecipe` table.
    * **defined only** — launch via [`definitions::launch`](../src/definitions/launch.rs).
-   * **parked without definition** — log `registered without
-     definition: <name>; refusing to bind`.
+   * **parked without definition** — log `svcmgr: registered without
+     definition: <name> (refusing to bind)`.
 3. After reconciliation the supervision loop continues unchanged.
 
 See [service-definitions.md](service-definitions.md) for the

@@ -1580,7 +1580,10 @@ procmgr serves it as follows:
    the sender's account.
 
 **Reply (success):** `data[0]` the verified body's length, the body being the run's first `data[0]`
-bytes; `data[1]` the run's region id on the sender's account; `data[2]` its pages; cap[0] the
+bytes; `data[1]` the run's region id on the sender's account; `data[2]` its pages; `data[3..11]` the
+body's SHA-512, the digest the verification checked, as eight little-endian `u64` words
+(`procmgr_labels::READ_VERIFIED_DIGEST_WORD` = 3, `READ_VERIFIED_DIGEST_WORDS` = 8; the helpers
+`procmgr_labels::digest_words` and `reply_digest` encode and decode them); cap[0] the
 map-only Memory cap. The sender maps it read-only and parses only the body. A file read this way is
 never code to its reader: only a create runs a driver image, and verifies it again. When it is done
 it unmaps the run, deletes the cap and names the region to memmgr's `RELEASE_MEMORY_CAPS` on its own

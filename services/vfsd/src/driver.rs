@@ -102,7 +102,7 @@ pub fn spawn_fatfs_driver(
 {
     if caps.bootstrap_ep == 0
     {
-        std::os::seraph::log!(warn: "spawn_fatfs: worker thread not initialised");
+        std::os::seraph::log!(warn: "fatfs spawn: worker thread not initialised");
         let _ = syscall::cap_delete(partition_ep);
         return None;
     }
@@ -118,7 +118,7 @@ pub fn spawn_fatfs_driver(
     let Some(death_queue) = new_death_queue()
     else
     {
-        std::os::seraph::log!(warn: "spawn_fatfs: death queue creation failed");
+        std::os::seraph::log!(warn: "fatfs spawn: death queue creation failed");
         let _ = syscall::cap_delete(partition_ep);
         teardown_driver(endpoint);
         return None;
@@ -177,11 +177,11 @@ pub fn teardown_driver(endpoint: u64)
 {
     if let Err(code) = syscall::cap_revoke_all(endpoint)
     {
-        std::os::seraph::log!(warn: "driver teardown: cap_revoke_all failed: code={code}");
+        std::os::seraph::log!(warn: "driver teardown: cap_revoke_all failed, code={code}");
     }
     if let Err(code) = syscall::cap_delete(endpoint)
     {
-        std::os::seraph::log!(warn: "driver teardown: cap_delete failed: code={code}");
+        std::os::seraph::log!(warn: "driver teardown: cap_delete failed, code={code}");
     }
 }
 
@@ -273,26 +273,26 @@ fn probe_driver(endpoint: u64, ipc_buf: *mut u64) -> Option<u64>
         .word(0, u64::from(FS_LABELS_VERSION))
         .build();
     // SAFETY: ipc_buf is the registered IPC buffer page.
-    let mount_reply = match unsafe {
-        ipc::ipc_call_timeout(send, &mount_msg, ipc_buf, PROBE_TIMEOUT_MS)
-    }
-    {
-        Ok(reply) => reply,
-        Err(code) =>
+    let mount_reply =
+        match unsafe { ipc::ipc_call_timeout(send, &mount_msg, ipc_buf, PROBE_TIMEOUT_MS) }
         {
-            std::os::seraph::log!(
-                warn: "fatfs FS_MOUNT probe not answered within {PROBE_TIMEOUT_MS} ms (code={code})"
-            );
-            return None;
-        }
-    };
+            Ok(reply) => reply,
+            Err(code) =>
+            {
+                std::os::seraph::log!(
+                    warn: "fatfs FS_MOUNT probe not answered within {PROBE_TIMEOUT_MS} ms, \
+                     code={code}"
+                );
+                return None;
+            }
+        };
     if mount_reply.label != 0
     {
-        std::os::seraph::log!(warn: "fatfs FS_MOUNT probe failed (label={})", mount_reply.label);
+        std::os::seraph::log!(warn: "fatfs FS_MOUNT probe refused, label={:#x}", mount_reply.label);
         return None;
     }
 
-    std::os::seraph::log!("fatfs driver started");
+    std::os::seraph::log!(debug: "fatfs driver started");
     Some(send)
 }
 
@@ -489,7 +489,10 @@ fn spawn_via_module(
     };
     if create_reply.label != 0
     {
-        std::os::seraph::log!(warn: "fatfs CREATE_PROCESS failed");
+        std::os::seraph::log!(
+            warn: "fatfs CREATE_PROCESS refused, label={:#x}",
+            create_reply.label
+        );
         pool.abandon_bootstrap(badge, handle);
         return None;
     }
@@ -574,9 +577,7 @@ fn driver_argv_env(mount_path: &[u8]) -> Option<ArgvEnvCap>
         Ok(argv_env) => argv_env,
         Err(e) =>
         {
-            std::os::seraph::log!(
-                warn: "fatfs spawn: argv/env not built ({e}); driver unnamed, logs at info"
-            );
+            std::os::seraph::log!(warn: "fatfs spawn: argv/env not built, {e}; driver unnamed");
             None
         }
     }

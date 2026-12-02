@@ -3,8 +3,8 @@
 
 // shared/objsig/src/index.rs
 
-//! The index of a configuration directory (docs/signing.md
-//! § Configuration): the name of each file the directory holds and the
+//! The index of a configuration directory or of a drivers directory
+//! (docs/signing.md § Configuration, Directory index): the name of each file the directory holds and the
 //! SHA-512 of its body, signed like any object, so a consumer that reads the
 //! directory through its index detects a file removed from it, one added
 //! beside the files it names, and one whose body is not the body the index
@@ -134,13 +134,14 @@ impl<'a> Index<'a>
         self.find(name).is_some()
     }
 
-    /// Whether the index names `name` with the digest of `body`: the body
-    /// is the one the index was signed with.
+    /// Whether the index names `name` with `digest`, the SHA-512 of a body
+    /// ([`body_digest`]): the body is the one the index was signed with. A
+    /// reader of a file procmgr verified compares the digest procmgr checked
+    /// (`procmgr_labels::READ_VERIFIED`), and hashes nothing itself.
     #[must_use]
-    pub fn matches(self, name: &[u8], body: &[u8]) -> bool
+    pub fn matches_digest(self, name: &[u8], digest: &Digest) -> bool
     {
-        self.find(name)
-            .is_some_and(|entry| entry.digest == body_digest(body))
+        self.find(name).is_some_and(|entry| entry.digest == *digest)
     }
 
     /// How many names the index holds.
@@ -328,10 +329,11 @@ mod tests
         ];
         let out = encoded(&entries).unwrap();
         let index = Index::parse(&out).unwrap();
-        assert!(index.matches(b"a.svc", b"binary = /a\n"));
-        assert!(!index.matches(b"a.svc", b"binary = /a\n# edited\n"));
-        assert!(!index.matches(b"a.svc", b"binary = /b\n"));
-        assert!(!index.matches(b"c.svc", b"binary = /a\n"));
+        let matches = |name: &[u8], body: &[u8]| index.matches_digest(name, &body_digest(body));
+        assert!(matches(b"a.svc", b"binary = /a\n"));
+        assert!(!matches(b"a.svc", b"binary = /a\n# edited\n"));
+        assert!(!matches(b"a.svc", b"binary = /b\n"));
+        assert!(!matches(b"c.svc", b"binary = /a\n"));
     }
 
     // Defect caught: an empty index refused, or read as naming one empty

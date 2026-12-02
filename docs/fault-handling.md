@@ -482,6 +482,13 @@ fault:
   the A or D bit the access needs, which the kernel sets) is retried in the kernel, as a
   user-mode fault is, and reaches neither the handler nor the caller.
 
+`SYS_THREAD_READ_MEM`, `SYS_THREAD_WRITE_MEM`, `SYS_THREAD_LIST_PAGES`, `SYS_THREAD_READ_EXT_REGS`
+and `SYS_KERNEL_LOG_READ` copy through the kernel's map of RAM, after a check of the buffer's pages
+in the caller's page tables under the address space's page-table lock, so a copy of up to a page or
+more never reads or writes device memory: a page no leaf maps with the access takes the fault path
+above, and a page whose leaf maps device memory or a frame above the top of RAM fails the syscall
+with `InvalidAddress` at once, which no handler's reply changes.
+
 The kernel cannot tell an address the pager registered from one it did not; the handler's reply
 decides, as for a user-mode access. The registered IPC buffer page
 ([syscalls.md § `SYS_IPC_BUFFER_SET`](../core/kernel/docs/syscalls.md#sys_ipc_buffer_set-42)) is

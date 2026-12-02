@@ -153,7 +153,6 @@ fn fs_sessions_phase(_: &Caps)
     let _ = syscall::cap_delete(node);
     fs_remove(svctest, NAME.as_bytes(), ipc_buf).expect("fs_sessions: cleanup");
     let _ = syscall::cap_delete(svctest);
-    std::os::seraph::log!("fs_sessions phase passed");
 }
 
 /// Write a one-page file at `/data/svctest/` [`NAME`] and return the

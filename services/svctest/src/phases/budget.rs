@@ -150,7 +150,6 @@ fn memory_max_phase(_: &Caps)
         "memmgr's free pool did not return to its level after the budget child's destroy in any \
          of {POOL_WINDOWS} windows"
     );
-    std::os::seraph::log!("procmgr_memory_max phase passed");
 }
 
 /// The file cap and size of `/<dir>/<name>`.

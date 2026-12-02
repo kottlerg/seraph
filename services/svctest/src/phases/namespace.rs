@@ -85,7 +85,7 @@ fn sandbox_child_main() -> !
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => std::process::exit(0),
         Err(e) =>
         {
-            std::os::seraph::log!("sandbox-child: unexpected open error kind {:?}", e.kind());
+            std::os::seraph::log!("sandbox-child: open failed, kind={:?}", e.kind());
             std::process::exit(2)
         }
     }
@@ -167,7 +167,7 @@ pub fn ns_phase(caps: &Caps)
     let root_fs = caps.root_fs;
     if root_fs == 0
     {
-        std::os::seraph::log!("ns phase skipped: no root-fs cap delivered");
+        std::os::seraph::log!("phase=ns skipped: no root-fs cap");
         return;
     }
 
@@ -275,8 +275,6 @@ pub fn ns_phase(caps: &Caps)
     std::os::seraph::log!("ns: NS_LOOKUP without LOOKUP right → PERMISSION_DENIED");
 
     let _ = syscall::cap_delete(programs_cap);
-
-    std::os::seraph::log!("ns phase passed");
 }
 
 pub fn ns_system_root_phase(_: &Caps)
@@ -287,7 +285,7 @@ pub fn ns_system_root_phase(_: &Caps)
         "root_dir_cap() returned 0 — ProcessInfo.system_root_cap was \
          not delivered (init→procmgr→child plumbing regression)"
     );
-    std::os::seraph::log!("ns_system_root: root_dir_cap()={system_root_cap:#x}");
+    std::os::seraph::log!("ns_system_root: root_dir_cap()={system_root_cap}");
 
     let ipc_buf = std::os::seraph::current_ipc_buf();
 
@@ -327,7 +325,6 @@ pub fn ns_system_root_phase(_: &Caps)
     let _ = syscall::cap_delete(esp_cap);
 
     system_root_readdir_index_bound(system_root_cap, ipc_buf);
-    std::os::seraph::log!("ns_system_root phase passed");
 }
 
 /// `NS_READDIR` on the synthetic root lists its local mount (`/esp`) and
@@ -405,7 +402,7 @@ pub fn ns_mount_boundary_phase(_: &Caps)
         kind, 1,
         "ns_mount_boundary: /config must be Dir (transparent root delegation regression?)"
     );
-    std::os::seraph::log!("ns_mount_boundary: NS_LOOKUP /config (delegated) ok");
+    std::os::seraph::log!("ns_mount_boundary: NS_LOOKUP /config ok");
 
     let (svcmgr_cap, kind, _size) = ns_lookup(config_cap, b"svcmgr", 0xFFFF, ipc_buf)
         .expect("ns_mount_boundary: NS_LOOKUP(config, \"svcmgr\") failed");
@@ -423,7 +420,7 @@ pub fn ns_mount_boundary_phase(_: &Caps)
         kind, 0,
         "ns_mount_boundary: /config/svcmgr/services/logd.svc must be File"
     );
-    std::os::seraph::log!("ns_mount_boundary: NS_LOOKUP logd.svc ok (size_hint={size_hint})");
+    std::os::seraph::log!("ns_mount_boundary: NS_LOOKUP logd.svc ok, size_hint={size_hint}");
 
     let (size, _mtime, kind) =
         ns_stat(file_cap, ipc_buf).expect("ns_mount_boundary: NS_STAT logd.svc failed");
@@ -434,7 +431,6 @@ pub fn ns_mount_boundary_phase(_: &Caps)
     let _ = syscall::cap_delete(services_cap);
     let _ = syscall::cap_delete(svcmgr_cap);
     let _ = syscall::cap_delete(config_cap);
-    std::os::seraph::log!("ns_mount_boundary phase passed");
 }
 
 pub fn ns_multi_component_phase(_: &Caps)
@@ -457,14 +453,14 @@ pub fn ns_multi_component_phase(_: &Caps)
         kind, 1,
         "ns_multi_component: /esp must be Dir (terminal mount)"
     );
-    std::os::seraph::log!("ns_multi_component: NS_LOOKUP /esp (terminal mount) ok");
+    std::os::seraph::log!("ns_multi_component: NS_LOOKUP /esp ok");
 
     let (efi_cap, kind, _) = ns_lookup(esp_cap, b"EFI", 0xFFFF, ipc_buf)
         .expect("ns_multi_component: NS_LOOKUP(/esp, EFI) failed");
     assert_eq!(kind, 1, "ns_multi_component: /esp/EFI must be Dir");
     let _ = syscall::cap_delete(efi_cap);
     let _ = syscall::cap_delete(esp_cap);
-    std::os::seraph::log!("ns_multi_component: NS_LOOKUP /esp/EFI (terminal contents) ok");
+    std::os::seraph::log!("ns_multi_component: NS_LOOKUP /esp/EFI ok");
 
     multi_component_lookups(system_root_cap, ipc_buf);
 
@@ -477,7 +473,6 @@ pub fn ns_multi_component_phase(_: &Caps)
         body.contains("srv-test-marker"),
         "ns_multi_component: marker missing from /data/test.txt body: {body:?}"
     );
-    std::os::seraph::log!("ns_multi_component phase passed");
 }
 
 /// One `NS_LOOKUP` of several components walks as far as the server that
@@ -547,7 +542,7 @@ pub fn ns_sandbox_phase(_: &Caps)
     let root = std::os::seraph::root_dir_cap();
     if root == 0
     {
-        std::os::seraph::log!("ns_sandbox phase skipped: no root_dir_cap");
+        std::os::seraph::log!("phase=ns_sandbox skipped: no root_dir_cap");
         return;
     }
 
@@ -573,7 +568,6 @@ pub fn ns_sandbox_phase(_: &Caps)
          observed). 1 = open succeeded (attenuation failed), 2 = different error, 3 = no \
          system_root_cap delivered to child"
     );
-    std::os::seraph::log!("ns_sandbox phase passed");
 }
 
 pub fn ns_fixtures_subtree_phase(_: &Caps)
@@ -584,7 +578,7 @@ pub fn ns_fixtures_subtree_phase(_: &Caps)
     let root = std::os::seraph::root_dir_cap();
     if root == 0
     {
-        std::os::seraph::log!("ns_fixtures_subtree phase skipped: no root_dir_cap");
+        std::os::seraph::log!("phase=ns_fixtures_subtree skipped: no root_dir_cap");
         return;
     }
 
@@ -628,7 +622,6 @@ pub fn ns_fixtures_subtree_phase(_: &Caps)
          3 = /data/test.txt failed with unexpected error kind, \
          4 = no system_root_cap delivered to child"
     );
-    std::os::seraph::log!("ns_fixtures_subtree phase passed");
 }
 
 pub fn ns_startup_cwd_phase(_: &Caps)
@@ -650,7 +643,6 @@ pub fn ns_startup_cwd_phase(_: &Caps)
         "ns_startup_cwd: test.txt should be a file (kind=0), got {kind}",
     );
     let _ = syscall::cap_delete(file_cap);
-    std::os::seraph::log!("ns_startup_cwd phase passed");
 }
 
 // There is no ns_fallthrough_attenuation_phase here: the in-tree boot has

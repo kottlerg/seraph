@@ -144,7 +144,6 @@ pub fn fs_open_phase(_: &Caps)
         ),
     }
     std::os::seraph::log!("fs_open: nonexistent path → NotFound");
-    std::os::seraph::log!("fs_open phase passed");
 }
 
 /// Read the bootstrap bundle header (the first 16 bytes carry `SRPHBNDL`
@@ -204,8 +203,6 @@ pub fn fs_release_on_close_phase(_: &Caps)
             );
         }
     }
-
-    std::os::seraph::log!("fs_release_on_close phase passed (8 cycles)");
 }
 
 /// A node cap closed and kept past its file's removal never reaches the
@@ -267,7 +264,6 @@ pub fn fs_removed_node_id_stays_dead_phase(_: &Caps)
     let _ = syscall::cap_delete(cap_b);
     fs_remove(svctest, name_b, ipc_buf).expect("cleanup epochb");
     let _ = syscall::cap_delete(svctest);
-    std::os::seraph::log!("fs_removed_node_id_stays_dead phase passed");
 }
 
 /// Timed iterations the `fs_crossover_bench` phase asks of `fsbench`, of every
@@ -286,7 +282,6 @@ pub fn fs_crossover_bench_phase(_: &Caps)
         .expect("spawn /tests/fixtures/programs/fsbench failed");
     let status = child.wait().expect("fsbench wait failed");
     assert!(status.success(), "fsbench did not exit cleanly: {status}");
-    std::os::seraph::log!("fs_crossover_bench phase passed");
 }
 
 #[expect(
@@ -393,7 +388,6 @@ pub fn fs_rights_attenuation_phase(_: &Caps)
 
     let _ = syscall::cap_delete(full_cap);
     let _ = syscall::cap_delete(data_cap);
-    std::os::seraph::log!("fs_rights_attenuation phase passed");
 }
 
 pub fn fs_write_phase(_: &Caps)
@@ -423,7 +417,6 @@ pub fn fs_write_phase(_: &Caps)
     let _ = syscall::cap_delete(rd_cap);
     let _ = fs_remove(svctest, name, ipc_buf);
     let _ = syscall::cap_delete(svctest);
-    std::os::seraph::log!("fs_write phase passed");
 }
 
 pub fn fs_create_remove_phase(_: &Caps)
@@ -459,7 +452,6 @@ pub fn fs_create_remove_phase(_: &Caps)
     );
 
     let _ = syscall::cap_delete(svctest);
-    std::os::seraph::log!("fs_create_remove phase passed");
 }
 
 pub fn fs_mkdir_phase(_: &Caps)
@@ -506,7 +498,6 @@ pub fn fs_mkdir_phase(_: &Caps)
     fs_remove(svctest, dname, ipc_buf).expect("FS_REMOVE mkd (now empty)");
     let _ = syscall::cap_delete(dir_cap2);
     let _ = syscall::cap_delete(svctest);
-    std::os::seraph::log!("fs_mkdir phase passed");
 }
 
 pub fn fs_rename_phase(_: &Caps)
@@ -554,7 +545,6 @@ pub fn fs_rename_phase(_: &Caps)
 
     fs_remove(svctest, dst, ipc_buf).expect("cleanup dst");
     let _ = syscall::cap_delete(svctest);
-    std::os::seraph::log!("fs_rename phase passed");
 }
 
 /// A name no FAT long name can hold, though `validate_name` takes it: its
@@ -822,7 +812,6 @@ pub fn fs_invalid_names_phase(_: &Caps)
     let _ = syscall::cap_delete(dir);
     fs_remove(svctest, dname, ipc_buf).expect("cleanup invn");
     let _ = syscall::cap_delete(svctest);
-    std::os::seraph::log!("fs_invalid_names phase passed");
 }
 
 /// Client-controlled lengths fatfs must bound before use: an inline
@@ -904,7 +893,6 @@ pub fn fs_request_bounds_phase(_: &Caps)
     let _ = syscall::cap_delete(cap);
     fs_remove(svctest, name, ipc_buf).expect("cleanup bounds.bin");
     let _ = syscall::cap_delete(svctest);
-    std::os::seraph::log!("fs_request_bounds phase passed");
 }
 
 #[expect(
@@ -1014,7 +1002,6 @@ pub fn fs_write_memory_phase(_: &Caps)
 
     fs_remove(svctest, name, ipc_buf).expect("cleanup wrtf");
     let _ = syscall::cap_delete(svctest);
-    std::os::seraph::log!("fs_write_memory phase passed");
 }
 
 pub fn fs_write_cache_coherence_phase(_: &Caps)
@@ -1040,7 +1027,6 @@ pub fn fs_write_cache_coherence_phase(_: &Caps)
     let _ = syscall::cap_delete(cap);
     fs_remove(svctest, name, ipc_buf).expect("cleanup coh");
     let _ = syscall::cap_delete(svctest);
-    std::os::seraph::log!("fs_write_cache_coherence phase passed");
 }
 
 #[expect(
@@ -1250,8 +1236,6 @@ pub fn fs_write_invariants_phase(_: &Caps)
         let _ = syscall::cap_delete(svctest);
         std::os::seraph::log!("fs_write_invariants: FAT chain past EOC ok");
     }
-
-    std::os::seraph::log!("fs_write_invariants phase passed");
 }
 
 pub fn fs_open_relative_phase(_: &Caps)
@@ -1298,8 +1282,6 @@ pub fn fs_open_relative_phase(_: &Caps)
         buf.len() as u64,
         "absolute and relative opens disagree on size",
     );
-
-    std::os::seraph::log!("fs_open_relative phase passed");
 }
 
 /// A name that needs an LFN run, created in a fresh directory whose
@@ -1338,7 +1320,6 @@ pub fn fs_long_name_insert_phase(_: &Caps)
     let _ = syscall::cap_delete(dir);
     fs_remove(svctest, dname, ipc_buf).expect("cleanup lfnd");
     let _ = syscall::cap_delete(svctest);
-    std::os::seraph::log!("fs_long_name_insert phase passed");
 }
 
 /// `FS_READ_MEMORY` at `offset` with `cookie` through a fresh open of file
@@ -1399,7 +1380,6 @@ pub fn fs_memory_read_tracks_size_phase(_: &Caps)
     let _ = syscall::cap_delete(cap);
     fs_remove(svctest, name, ipc_buf).expect("cleanup mrsize");
     let _ = syscall::cap_delete(svctest);
-    std::os::seraph::log!("fs_memory_read_tracks_size phase passed");
 }
 
 /// A write that would end past `u32::MAX` bytes, the largest size a FAT
@@ -1434,7 +1414,6 @@ pub fn fs_write_size_bound_phase(_: &Caps)
     let _ = syscall::cap_delete(cap);
     fs_remove(svctest, name, ipc_buf).expect("cleanup bigoff");
     let _ = syscall::cap_delete(svctest);
-    std::os::seraph::log!("fs_write_size_bound phase passed");
 }
 
 /// fatfs keeps no cap an accepted request carries unless the label records
@@ -1508,7 +1487,6 @@ pub fn fs_carried_caps_dropped_phase(_: &Caps)
     let _ = syscall::cap_delete(cap);
     fs_remove(svctest, name, ipc_buf).expect("cleanup capdrop");
     let _ = syscall::cap_delete(svctest);
-    std::os::seraph::log!("fs_carried_caps_dropped phase passed");
 }
 
 /// fatfs's quarantine bound, the one definition fatfs itself uses.
@@ -1699,7 +1677,8 @@ fn take_outstanding(open: u64, index: usize, ipc_buf: *mut u64) -> Option<(u64, 
     if reply.label != ipc::fs_errors::SUCCESS
     {
         std::os::seraph::log!(
-            "slot reuse: FS_READ_MEMORY {index} refused with label {} at svctest CSpace headroom {}",
+            "fs_mapping_survives_slot_reuse: FS_READ_MEMORY {index} refused, label={:#x} \
+             headroom={}",
             reply.label,
             std::os::seraph::cspace_slot_headroom(startup_info().self_cspace)
         );
@@ -1764,8 +1743,8 @@ fn opens_outstanding(node_cap: u64, open: u64, slots: usize, ipc_buf: *mut u64)
         .expect("slot reuse: outstanding cap count overflowed");
     let need_slots = u64::try_from(need).expect("slot reuse: cap count past u64");
     std::os::seraph::log!(
-        "slot reuse: {opens} opens hold {held} pages outstanding past {unfunded} free slots \
-         and the {reserve}-slot receive reserve"
+        "fs_mapping_survives_slot_reuse: opens={opens} held={held} pages unfunded={unfunded} slots \
+         receive_reserve={reserve} slots"
     );
     assert!(
         std::os::seraph::fund_cspace_slot_budget(cspace, need_slots),
@@ -1970,5 +1949,5 @@ pub fn fs_mapping_survives_slot_reuse_phase(_: &Caps)
     let _ = syscall::cap_delete(node_cap);
     fs_remove(svctest, name, ipc_buf).expect("cleanup slotreuse");
     let _ = syscall::cap_delete(svctest);
-    std::os::seraph::log!("fs_mapping_survives_slot_reuse phase passed (held {count})");
+    std::os::seraph::log!("fs_mapping_survives_slot_reuse: {count} mappings held");
 }

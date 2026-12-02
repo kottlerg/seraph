@@ -20,7 +20,10 @@
 //! ([`crate::sysroot::recorded_image_harnesses`]): the default `--pass` is the
 //! terminal marker of the one harness the image boots, and svcmgr's line for
 //! the death of a harness it launches, before the run's pass marker, fails
-//! the run ([`harness_death`]). An image whose ktest a focused build made, as
+//! the run ([`harness_death`]). Of svcmgr it knows the directories it reads
+//! its configuration from: svcmgr's report of a file there it did not apply
+//! fails the run, wherever it falls ([`config_refusal`]). An image
+//! whose ktest a focused build made, as
 //! its pack recorded it (`crate::sysroot::recorded_image_ktest_selection`),
 //! runs only with `--ktest-only-ok`, and then passes on the focused run's
 //! marker ([`check_focus`]).
@@ -758,6 +761,72 @@ fn names_death(line: &str, names: &[&str]) -> bool
     })
 }
 
+/// The sender tag of svcmgr's lines, as init-logd and logd write it after the
+/// level tag.
+const SVCMGR_SENDER: &str = "[svcmgr] ";
+
+/// The configuration directories svcmgr reads through their signed indexes
+/// (`services/svcmgr/src/config.rs`): its recipes and devmgr's class files.
+/// Kept in sync with `svcmgr_defs::SERVICES_DIR` and
+/// `svcmgr_defs::class::CLASSES_DIR`, which a test checks.
+const CONFIG_DIRS: [&str; 2] = ["/config/svcmgr/services", "/config/devmgr/classes"];
+
+/// The level tags of a line that reports an anomaly or worse: warn and each
+/// more severe level (`services/logd/docs/ipc-interface.md` § Levels).
+const ANOMALY_LEVELS: [&str; 5] = ["EMERG", "ALERT", "CRIT", "ERROR", "WARN"];
+
+/// The first line of `log` on which svcmgr reports a file of one of its
+/// configuration directories ([`CONFIG_DIRS`]), or a directory's index, that
+/// it did not apply, if there is one: a line of svcmgr at warn or a more
+/// severe level whose text names a path of such a directory. svcmgr reports
+/// each file it refuses, cannot parse, does not read or drops so, and a pass
+/// that applies no file of a directory, and logs no other
+/// line naming such a path at those levels (`services/svcmgr/src/config.rs`).
+/// The boot runs without what the file configures (a service, a device
+/// class), so the run fails wherever the line falls, before its pass marker
+/// or after it.
+fn config_refusal(log: &str) -> Option<String>
+{
+    log.lines()
+        .find(|line| is_config_refusal(line))
+        .map(|line| line.trim_end_matches('\r').to_string())
+}
+
+/// Whether `line` is one [`config_refusal`] reads: a stamp, a level tag of
+/// [`ANOMALY_LEVELS`], svcmgr's sender tag, and a text that names a path of
+/// one of [`CONFIG_DIRS`].
+fn is_config_refusal(line: &str) -> bool
+{
+    let Some((level, rest)) = line
+        .trim_start()
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once("] "))
+        .and_then(|(_, rest)| crate::whole_lines::split_level_tag(rest))
+    else
+    {
+        return false;
+    };
+    ANOMALY_LEVELS.contains(&level)
+        && rest
+            .strip_prefix(SVCMGR_SENDER)
+            .is_some_and(|text| CONFIG_DIRS.iter().any(|dir| names_path_in(text, dir)))
+}
+
+/// Whether `text` names `dir` or a path under it: `dir`, then the text's
+/// end, a `/`, or another character no path component continues with.
+fn names_path_in(text: &str, dir: &str) -> bool
+{
+    text.match_indices(dir).any(|(at, _)| {
+        !text
+            .get(at.saturating_add(dir.len())..)
+            .is_some_and(|after| {
+                after.starts_with(|c: char| {
+                    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')
+                })
+            })
+    })
+}
+
 /// The checks a run whose `--pass` pattern matched must also pass: each
 /// `--require` pattern matching a line of its log, the `--crash-reports`
 /// check of its report blocks, and the `--whole-lines` check of its console.
@@ -1025,18 +1094,21 @@ enum OnHang
 /// Two deadlines apply, whichever comes first:
 /// - the hard `timeout` (a run still alive here is classified `HANG`);
 /// - a `fail_grace` window armed on the first `--fail` match in the live
-///   log, or on svcmgr's line for a harness's death before its pass marker
-///   ([`harness_death`]). A crashed guest halts without shutting QEMU down,
-///   and a system whose harness died idles, so without this either would
-///   idle to `timeout`; the grace window bounds that idle while still
+///   log, on svcmgr's line for a harness's death before its pass marker
+///   ([`harness_death`]), or on its report of a configuration file it did
+///   not apply ([`config_refusal`]). A crashed guest halts without shutting
+///   QEMU down, and a system whose harness died idles, so without this either
+///   would idle to `timeout`; the grace window bounds that idle while still
 ///   letting the multi-line fault dump finish landing in the log before the
-///   kill.
+///   kill. A boot that refused a configuration file has failed already, so
+///   the window spares it the rest of its run.
 ///
 /// Returns `(exit_code, was_hung)`: `exit_code` is the process's reported
 /// status (or 137 on a watchdog kill, matching SIGKILL semantics);
 /// `was_hung` marks any watchdog kill (hard timeout or grace). `classify`
-/// disambiguates — a grace kill carries the `--fail` marker or the death
-/// line in the final log read, so it resolves to `FAIL`, not `HANG`.
+/// disambiguates — a grace kill carries the `--fail` marker, the death
+/// line or the refusal line in the final log read, so it resolves to
+/// `FAIL`, not `HANG`.
 ///
 /// With [`OnHang::Hold`], a hard-timeout expiry (no `--fail` marker seen)
 /// does not kill the instance: the attach instructions are printed and the
@@ -1100,8 +1172,9 @@ fn wait_with_timeout(
     }
 }
 
-/// Best-effort live scan of the per-run log for the `--fail` marker or a
-/// harness's death before its pass marker ([`harness_death`]).
+/// Best-effort live scan of the per-run log for the `--fail` marker, a
+/// harness's death before its pass marker ([`harness_death`]), or svcmgr's
+/// report of a configuration file it did not apply ([`config_refusal`]).
 ///
 /// Reuses the whole-file `read_log` (the verdict authority in `classify`)
 /// rather than incremental tailing: the scan runs only until the first
@@ -1122,7 +1195,12 @@ fn failure_present(log_path: &Path, last_len: &mut u64, markers: &Markers) -> bo
     *last_len = len;
     match read_log(log_path)
     {
-        Ok(text) => markers.fail.is_match(&text) || harness_death(&text, markers).is_some(),
+        Ok(text) =>
+        {
+            markers.fail.is_match(&text)
+                || harness_death(&text, markers).is_some()
+                || config_refusal(&text).is_some()
+        }
         Err(_) => false,
     }
 }
@@ -1191,6 +1269,15 @@ fn classify(exit_rc: i32, hung: bool, log: &str, markers: &Markers) -> (Status, 
         return (
             Status::Fail,
             Some(format!("the harness died before its pass marker: {line}")),
+        );
+    }
+    // svcmgr did not apply a file of its configuration: the boot ran without
+    // what the file configures, whatever marker it reached.
+    if let Some(line) = config_refusal(log)
+    {
+        return (
+            Status::Fail,
+            Some(format!("svcmgr did not apply a configuration file: {line}")),
         );
     }
     // Pass marker beats watchdog: a kernel that prints PASS and then idles
@@ -1955,6 +2042,132 @@ mod tests
             classify(0, true, passed, &markers).0,
             Status::Pass
         ));
+    }
+
+    // Defect caught: the classifier's copy of svcmgr's configuration
+    // directories drifting from the paths svcmgr reads, so its refusals of
+    // files of a moved directory pass unread.
+    #[test]
+    fn the_configuration_directories_are_the_ones_svcmgr_reads()
+    {
+        assert_eq!(
+            CONFIG_DIRS,
+            [svcmgr_defs::SERVICES_DIR, svcmgr_defs::class::CLASSES_DIR]
+        );
+    }
+
+    // Defect caught: a boot in which svcmgr refused, or could not parse, a
+    // recipe or a class file passing on its pass marker, so a cell whose
+    // staging broke a recipe boots without that service and passes; a
+    // refusal line read only before the marker, or only at one level.
+    #[test]
+    fn a_configuration_file_svcmgr_did_not_apply_fails_the_run()
+    {
+        let markers = markers(&[ImageHarness::Usertest]);
+        let refusals = [
+            "WARN   [svcmgr] parse /config/svcmgr/services/logd.svc: not UTF-8",
+            "WARN   [svcmgr] parse /config/svcmgr/services/logd.svc: line 4: unknown key `sink`",
+            "WARN   [svcmgr] /config/svcmgr/services/logd.svc: its body is not the one the \
+             directory's index was signed with; refused",
+            "WARN   [svcmgr] svcmgr: /config/svcmgr/services/logd.svc: named by the index, not \
+             read (InvalidData); dropped",
+            "WARN   [svcmgr] svcmgr: /config/svcmgr/services/index not read (InvalidData); no \
+             recipe is read",
+            "WARN   [svcmgr] /config/svcmgr/services/stray.svc: not named by the directory's \
+             index; not read",
+            "WARN   [svcmgr] /config/svcmgr/services/notes: named by the index but not a recipe",
+            "WARN   [svcmgr] cannot list /config/svcmgr/services: NotFound",
+            "WARN   [svcmgr] /config/devmgr/classes/index not read (NotFound); no device class \
+             configured",
+            "WARN   [svcmgr] /config/devmgr/classes/rtc.class: named by the index, not read \
+             (InvalidData); class not configured",
+            "WARN   [svcmgr] parse /config/devmgr/classes/rtc.class: line 1: unknown key `verb`",
+            "WARN   [svcmgr] /config/svcmgr/services/logd.svc: no memory to list",
+            "WARN   [svcmgr] /config/svcmgr/services: no memory to parse 14 recipes",
+            "WARN   [svcmgr] /config/devmgr/classes/rtc.class: MINT_CLASS_SEND failed, -12",
+            "WARN   [svcmgr] /config/devmgr/classes: device class pass ended, devmgr dead",
+            "CRIT   [svcmgr] /config/svcmgr/services: no recipe read, vfsd died before reconciliation, exit_reason=0x0",
+            "ERROR  [svcmgr] parse /config/svcmgr/services/logd.svc: not UTF-8",
+        ];
+        for refusal in refusals
+        {
+            let line = format!("[    6.250000] {refusal}");
+            for log in [
+                format!("{line}\n[   20.000000] INFO   [usertest] ALL TESTS PASSED\n"),
+                format!("[   20.000000] INFO   [usertest] ALL TESTS PASSED\n{line}\r\n"),
+            ]
+            {
+                for hung in [false, true]
+                {
+                    let (status, reason) = classify(0, hung, &log, &markers);
+                    assert!(matches!(status, Status::Fail), "{refusal}: {status:?}");
+                    assert_eq!(
+                        reason.as_deref(),
+                        Some(format!("svcmgr did not apply a configuration file: {line}").as_str()),
+                    );
+                }
+            }
+        }
+    }
+
+    // Defect caught: a passing boot failed by a line that reports no refused
+    // configuration: svcmgr's own steps below warn, another sender's line, a
+    // path outside svcmgr's configuration directories, or one a directory's
+    // name only begins.
+    #[test]
+    fn only_svcmgr_s_anomaly_lines_naming_its_configuration_fail_the_run()
+    {
+        let markers = markers(&[ImageHarness::Usertest]);
+        let others = [
+            "DEBUG  [svcmgr] scanning /config/svcmgr/services",
+            "INFO   [svcmgr] parse /config/svcmgr/services/logd.svc: not UTF-8",
+            "NOTICE [svcmgr] /config/devmgr/classes/rtc.class: class not configured",
+            "WARN   [devmgr] /config/devmgr/classes/rtc.class: named by the index, not read \
+             (InvalidData); class not configured",
+            "WARN   [devmgr] /services/drivers/tpm: not named by the directory's index; not read",
+            "WARN   [svcmgr] /config/svcmgr/tests/svctest.svc: not named by the directory's index; \
+             not read",
+            "WARN   [svcmgr] /config/svcmgr/services-old/logd.svc: not read",
+            "WARN   [svcmgr] seed cycle: pwrmgr launched before a provider it seeds from",
+            "kernel: /config/svcmgr/services/logd.svc",
+            "WARN   [svcmgr-shadow] /config/svcmgr/services/logd.svc: not read",
+        ];
+        for other in others
+        {
+            let log = format!(
+                "[    6.250000] {other}\n[   20.000000] INFO   [usertest] ALL TESTS PASSED\n"
+            );
+            let (status, reason) = classify(0, true, &log, &markers);
+            assert!(
+                matches!(status, Status::Pass),
+                "{other}: {status:?} {reason:?}"
+            );
+        }
+    }
+
+    // Defect caught: a refused configuration file that does not arm the grace
+    // window, so the boot runs on to its pass marker or the cell's budget.
+    #[test]
+    fn a_configuration_file_svcmgr_did_not_apply_arms_the_grace_window()
+    {
+        let path =
+            std::env::temp_dir().join(format!("seraph-config-refusal-{}.log", std::process::id()));
+        let markers = markers(&[ImageHarness::Usertest]);
+        let mut last_len = 0u64;
+        std::fs::write(
+            &path,
+            "[    6.0] DEBUG  [svcmgr] scanning /config/svcmgr/services\n",
+        )
+        .unwrap();
+        assert!(!failure_present(&path, &mut last_len, &markers));
+        std::fs::write(
+            &path,
+            "[    6.0] DEBUG  [svcmgr] scanning /config/svcmgr/services\n\
+             [    6.1] WARN   [svcmgr] parse /config/svcmgr/services/logd.svc: not UTF-8\n",
+        )
+        .unwrap();
+        assert!(failure_present(&path, &mut last_len, &markers));
+        let _ = std::fs::remove_file(&path);
     }
 
     // Defect caught: the death of another service read as the harness's (a

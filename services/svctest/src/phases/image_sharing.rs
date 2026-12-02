@@ -172,7 +172,7 @@ fn image_sharing_phase(caps: &Caps)
         );
     }
     std::os::seraph::log!(
-        "image_sharing: a shared instance took {} KiB, a private one {} KiB; sharing saved {} KiB",
+        "procmgr_image_sharing: instance cost, shared={} KiB private={} KiB saved={} KiB",
         shared_cost / 1024,
         private_cost / 1024,
         private_cost.saturating_sub(shared_cost) / 1024
@@ -185,7 +185,6 @@ fn image_sharing_phase(caps: &Caps)
     {
         child.finish();
     }
-    std::os::seraph::log!("procmgr_image_sharing phase passed");
 }
 
 /// The default child `first`'s text it has not run: a page of it that is

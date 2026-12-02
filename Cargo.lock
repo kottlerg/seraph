@@ -1236,6 +1236,7 @@ dependencies = [
  "restart-budget",
  "seraph-path-account-plugin",
  "storage-statement",
+ "svcmgr-defs",
  "svctest-fixtures",
  "syscall-abi",
  "vfsd-gpt",

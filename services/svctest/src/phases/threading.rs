@@ -123,7 +123,7 @@ pub fn threading_phase(_: &Caps)
 
     let final_value = *counter.lock().expect("mutex poisoned");
     std::os::seraph::log!(
-        "threading workers joined, counter={:#018x} expected={:#018x}",
+        "threading: workers joined, counter={} expected={}",
         u64::from(final_value),
         u64::from(2 * ITERS),
     );
@@ -133,7 +133,6 @@ pub fn threading_phase(_: &Caps)
         "threading test: counter mismatch (expected {})",
         2 * ITERS
     );
-    std::os::seraph::log!("threading phase passed");
 }
 
 pub fn stdio_spawned_phase(_: &Caps)
@@ -142,7 +141,6 @@ pub fn stdio_spawned_phase(_: &Caps)
         std::os::seraph::log!("stdio_spawned marker line");
     });
     handle.join().expect("stdio_spawned worker thread panicked");
-    std::os::seraph::log!("stdio_spawned phase passed");
 }
 
 #[expect(
@@ -173,7 +171,6 @@ pub fn alloc_spawned_phase(_: &Caps)
         }
     });
     handle.join().expect("alloc_spawned worker thread panicked");
-    std::os::seraph::log!("alloc_spawned phase passed ({BIG} bytes)");
 }
 
 pub fn tls_macro_phase(_: &Caps)
@@ -196,7 +193,7 @@ pub fn tls_macro_phase(_: &Caps)
         c.set(v);
         s
     });
-    std::os::seraph::log!("thread_local! Vec<u32> sum(0..8)={sum:#018x}");
+    std::os::seraph::log!("tls_macro: sum(0..8)={sum}");
     assert_eq!(sum, 28, "thread_local! macro sum mismatch");
 
     let handle = thread::spawn(|| {
@@ -219,8 +216,7 @@ pub fn tls_macro_phase(_: &Caps)
     let (was_empty, got) = handle.join().expect("tls_macro child panicked");
     assert!(was_empty, "child thread_local! should start empty");
     assert_eq!(got, 0xAAu32 + 0xBBu32, "child thread_local! sum mismatch");
-    std::os::seraph::log!("thread_local! child sum={got:#018x}");
-    std::os::seraph::log!("thread_local! macro phase passed");
+    std::os::seraph::log!("tls_macro: child sum={got}");
 }
 
 /// A spawned thread's `thread::current()` is the thread its `JoinHandle`
@@ -277,10 +273,9 @@ pub fn thread_identity_phase(_: &Caps)
         "unpark through the handle did not wake the child's park"
     );
     std::os::seraph::log!(
-        "thread_identity: unparked after {:#x} us",
+        "thread_identity: unparked after {} us",
         u64::try_from(parked_for.as_micros()).unwrap_or(u64::MAX)
     );
-    std::os::seraph::log!("thread_identity phase passed");
 }
 
 /// A spawned thread's `thread_local!` destructors run when it exits, before
@@ -308,7 +303,6 @@ pub fn tls_destructors_phase(_: &Caps)
         dropped.load(Ordering::Acquire),
         "a spawned thread's thread_local! value was not dropped at exit"
     );
-    std::os::seraph::log!("tls_destructors phase passed");
 }
 
 /// Two readers queued behind a held write lock both acquire once it is
@@ -355,7 +349,6 @@ pub fn rwlock_queued_readers_phase(_: &Caps)
     drop(held);
     let shared = lock.try_read().expect("try_read on a free lock");
     drop(shared);
-    std::os::seraph::log!("rwlock_queued_readers phase passed");
 }
 
 /// Waiters the fan-out phases queue: more than the 16 wakes a bounded
@@ -419,7 +412,6 @@ pub fn condvar_notify_all_fanout_phase(_: &Caps)
     {
         w.join().expect("condvar waiter panicked");
     }
-    std::os::seraph::log!("condvar_notify_all_fanout phase passed");
 }
 
 /// Lock the fan-out state and count the calling thread among its waiters. The
@@ -512,7 +504,6 @@ pub fn once_waiter_fanout_phase(_: &Caps)
     {
         w.join().expect("once waiter panicked");
     }
-    std::os::seraph::log!("once_waiter_fanout phase passed");
 }
 
 /// Shared state of `condvar_timed_middle_waiter`: threads that have queued on
@@ -631,7 +622,6 @@ pub fn condvar_timed_middle_waiter_phase(_: &Caps)
     {
         w.join().expect("condvar untimed waiter panicked");
     }
-    std::os::seraph::log!("condvar_timed_middle_waiter phase passed");
 }
 
 /// How long `sync_handoff_stress` waits for one of its workers to report: far
@@ -680,7 +670,6 @@ pub fn sync_handoff_stress_phase(_: &Caps)
     mutex_handoff_stress();
     condvar_ping_pong_stress();
     rwlock_handoff_stress();
-    std::os::seraph::log!("sync_handoff_stress phase passed");
 }
 
 /// Workers increment one `Mutex` counter, each yielding with the lock held
@@ -854,7 +843,6 @@ pub fn spawn_at_priority_phase(_: &Caps)
         .spawn_at_priority(5, || 5u32)
         .expect("spawn_at_priority(5) within the band failed");
     assert_eq!(within.join().expect("level-5 child panicked"), 5);
-    std::os::seraph::log!("spawn_at_priority phase passed");
 }
 
 /// Bytes of a spawned thread's stack in use when the [`touch_stack_phase`]
@@ -913,7 +901,7 @@ pub fn touch_stack_phase(_: &Caps)
     .join()
     .expect("touch_stack: the thread panicked");
     std::os::seraph::log!(
-        "touch_stack: charge {:#x} pages before the touch, {:#x} after it, {:#x} after the work",
+        "touch_stack: charge before={} touched={} worked={} pages",
         before,
         touched,
         worked
@@ -926,7 +914,6 @@ pub fn touch_stack_phase(_: &Caps)
         worked <= touched,
         "touch_stack: work at the touched depth took pages"
     );
-    std::os::seraph::log!("touch_stack phase passed");
 }
 
 /// `BuilderExt::spawn_backed` returns only once the new thread holds its
@@ -993,8 +980,7 @@ pub fn spawn_backed_phase(_: &Caps)
     stop.store(true, Ordering::Release);
     assert_eq!(child.join().expect("spawn_backed: the thread panicked"), 3);
     std::os::seraph::log!(
-        "spawn_backed: charge {:#x} pages before the spawn, {:#x} after it, {:#x} after the \
-         thread's work",
+        "spawn_backed: charge before={} spawned={} worked={} pages",
         before,
         spawned,
         worked
@@ -1025,7 +1011,6 @@ pub fn spawn_backed_phase(_: &Caps)
         .spawn(|| 7u32)
         .expect("plain spawn after the backed spawns failed: stale spawn level");
     assert_eq!(plain.join().expect("plain child panicked"), 7);
-    std::os::seraph::log!("spawn_backed phase passed");
 }
 
 /// Pin the calling thread to `cpu` and yield, so the pin takes effect before
@@ -1075,12 +1060,11 @@ pub fn heap_lock_priority_contention_phase(_: &Caps)
     waiter.join().expect("waiter panicked");
     let allocations = holder.join().expect("allocating thread panicked");
     std::os::seraph::log!(
-        "heap_lock_priority_contention: cpu {} waiter rounds {} holder allocations {:#x}",
+        "heap_lock_priority_contention: cpu={} waiter_rounds={} holder_allocations={}",
         u64::from(cpu),
         u64::from(CONTENDER_ROUNDS),
         allocations
     );
-    std::os::seraph::log!("heap_lock_priority_contention phase passed");
 }
 
 /// The contending waiter's level: the floor of the strict-priority class, and
@@ -1156,7 +1140,7 @@ pub fn timeout_phase(_: &Caps)
         "timeout returned too early: {elapsed:?}",
     );
     std::os::seraph::log!(
-        "wait_timeout: timed_out after {:#x} us",
+        "wait_timeout: timed out after {} us",
         u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX)
     );
 
@@ -1189,8 +1173,7 @@ pub fn timeout_phase(_: &Caps)
         "notify did not wake early: {elapsed:?}",
     );
     std::os::seraph::log!(
-        "wait_timeout: notified after {:#x} us",
+        "wait_timeout: notified after {} us",
         u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX)
     );
-    std::os::seraph::log!("timeout phase passed");
 }

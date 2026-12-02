@@ -85,13 +85,11 @@ fn main()
         {
             Mismatch::Missing(name) =>
             {
-                std::os::seraph::log!(
-                    "  {name}: FAIL (named in {TESTERS}, absent from {TESTERS_DIR})"
-                );
+                std::os::seraph::log!("{name}: FAIL, not in {TESTERS_DIR}");
             }
             Mismatch::Unnamed(name) =>
             {
-                std::os::seraph::log!("  {name}: FAIL (in {TESTERS_DIR}, not named in {TESTERS})");
+                std::os::seraph::log!("{name}: FAIL, not named in {TESTERS}");
             }
         }
         failed = failed.saturating_add(1);
@@ -105,18 +103,18 @@ fn main()
         {
             Ok(()) =>
             {
-                std::os::seraph::log!("  {name}: PASS");
+                std::os::seraph::log!("{name}: PASS");
                 passed = passed.saturating_add(1);
             }
             Err(reason) =>
             {
-                std::os::seraph::log!("  {name}: FAIL ({reason})");
+                std::os::seraph::log!("{name}: FAIL, {reason}");
                 failed = failed.saturating_add(1);
             }
         }
     }
 
-    std::os::seraph::log!("passed={passed} failed={failed}");
+    std::os::seraph::log!("testers passed={passed} failed={failed}");
     if failed == 0
     {
         std::os::seraph::log!("ALL TESTS PASSED");
@@ -166,7 +164,7 @@ fn discover_testers() -> Vec<String>
         Ok(it) => it,
         Err(e) =>
         {
-            std::os::seraph::log!("cannot read {TESTERS_DIR}: {e}");
+            std::os::seraph::log!("{TESTERS_DIR} read failed, err={e}");
             return Vec::new();
         }
     };
@@ -425,7 +423,7 @@ fn shutdown(pwrmgr_auth: u64)
 {
     if pwrmgr_auth == 0
     {
-        std::os::seraph::log!("pwrmgr shutdown skipped: no authority cap");
+        std::os::seraph::log!("shutdown not requested: no pwrmgr authority cap");
         return;
     }
     let info = startup_info();
@@ -439,10 +437,7 @@ fn shutdown(pwrmgr_auth: u64)
     let reply = unsafe { ipc::ipc_call(pwrmgr_auth, &msg, ipc_buf) };
     match reply
     {
-        Ok(r) => std::os::seraph::log!(
-            "pwrmgr SHUTDOWN returned unexpectedly (label={:#x})",
-            r.label
-        ),
-        Err(_) => std::os::seraph::log!("pwrmgr SHUTDOWN ipc_call failed"),
+        Ok(r) => std::os::seraph::log!("pwrmgr SHUTDOWN answered, label={:#x}", r.label),
+        Err(e) => std::os::seraph::log!("pwrmgr SHUTDOWN failed, err={e}"),
     }
 }

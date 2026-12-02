@@ -119,8 +119,6 @@ pub fn exit_code_phase(_: &Caps)
         .expect("spawn /tests/svctest exit-code-zero failed");
     assert!(zero.success(), "exit(0) child must report success: {zero}");
     assert_eq!(zero.code(), Some(0), "exit(0) code mismatch: {zero:?}");
-
-    std::os::seraph::log!("exit_code phase passed (code={NONZERO_CODE})");
 }
 
 /// Spawn the `exit-code-thread` child, whose spawned thread calls
@@ -147,8 +145,6 @@ pub fn exit_code_thread_phase(_: &Caps)
     );
     assert_reaped_with(id, THREAD_CODE);
     drop(child);
-
-    std::os::seraph::log!("exit_code_thread phase passed (code={THREAD_CODE})");
 }
 
 /// Spawn the `exit-code-thread-race` child twice, once with its stdio
@@ -182,8 +178,6 @@ pub fn exit_code_thread_race_phase(_: &Caps)
         assert_reaped_with(id, THREAD_CODE);
         drop(child);
     }
-
-    std::os::seraph::log!("exit_code_thread_race phase passed (code={THREAD_CODE})");
 }
 
 /// Spin until this process's address space has ended, which a spawned

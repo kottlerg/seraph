@@ -19,14 +19,14 @@ The recipe's env entry `TESTERS` names the testers the image holds, entries join
 hand rather than derived from the build, so a build or a staging that drops or renames a tester
 fails the run instead of shrinking it. Before any tester starts, `usertest` compares the files
 under `/tests/programs/` with the list: each tester named and absent, and each present and
-unnamed, is a FAIL line of its own (`<tester>: FAIL (named in TESTERS, absent from
-/tests/programs)`, `<tester>: FAIL (in /tests/programs, not named in TESTERS)`), and an unnamed
-one is not run. An empty or missing list, a tester named twice, and a `TESTER_SEEDS` entry for a
-tester the list does not name fail the run before any tester starts.
+unnamed, is a FAIL line of its own (`<tester>: FAIL, not in /tests/programs`,
+`<tester>: FAIL, not named in TESTERS`), and an unnamed one is not run. An empty or missing list,
+a tester named twice, and a `TESTER_SEEDS` entry for a tester the list does not name fail the run
+before any tester starts.
 
 The env entry `TESTER_BOUND_MS` bounds each tester's run, from its spawn to its exit and the end
 of both its output streams. A tester still running at the bound is killed and reported as
-`<tester>: FAIL (no exit within <ms> ms)`, and the testers after it run. A tester that exits
+`<tester>: FAIL, no exit within <ms> ms`, and the testers after it run. A tester that exits
 while a process it started holds its output open fails at the bound too, with nothing to kill.
 After a kill, the run waits five seconds more for the tester's end and its streams' close, and
 goes on without them, the reason naming what stayed open. The bound is 4000 ms, 2.6 times the

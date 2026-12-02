@@ -79,7 +79,6 @@ fn object_io_phase(_: &Caps)
         "{PHASE}: OBJECT_RELEASE replied {released:#x}"
     );
     syscall::cap_delete(handle).expect("object_io: deleting the object handle");
-    std::os::seraph::log!("memmgr_object_io phase passed");
 }
 
 /// The `OBJECT_READ` flags and pages of the object `handle` names, read

@@ -100,7 +100,9 @@ pub fn growth_zones_phase(_: &Caps)
             "heap {heap_va:#x} stayed below the fixed tier in a {top:#x} user half"
         );
     }
-    std::os::seraph::log!("growth zones: top={top:#x} heap={heap_va:#x} arena={arena_va:#x}");
+    std::os::seraph::log!(
+        "growth_zones_follow_user_half: top={top:#x} heap={heap_va:#x} arena={arena_va:#x}"
+    );
 }
 
 /// A spawned thread's IPC buffer is a page of its own in the reservation
@@ -140,7 +142,7 @@ pub fn spawned_ipc_buffer_in_arena_phase(_: &Caps)
         outer, inner,
         "two live threads share the IPC buffer {outer:#x}"
     );
-    std::os::seraph::log!("spawned IPC buffers in the arena: {outer:#x} {inner:#x}");
+    std::os::seraph::log!("spawned_ipc_buffer_in_arena: outer={outer:#x} inner={inner:#x}");
 }
 
 /// One allocation far larger than the free heap tail plus any single grow
@@ -179,7 +181,6 @@ pub fn large_single_allocation_phase(_: &Caps)
     assert_eq!(big.get(LARGE / 2).copied(), Some(0xA5));
     assert_eq!(big.last().copied(), Some(0x5A));
     drop(big);
-    std::os::seraph::log!("large single allocation passed ({LARGE} bytes)");
 }
 
 /// Freed reservations leave more holes than any fixed run table holds, and
@@ -228,7 +229,6 @@ pub fn reservation_holes_reused_phase(_: &Caps)
         leaked, 0,
         "{leaked} of {HOLES} freed reservation holes were never reused"
     );
-    std::os::seraph::log!("reservation holes reused ({HOLES} holes)");
 }
 
 /// svctest's main TLS block is wider than a page: the loader maps all of it,
@@ -262,7 +262,10 @@ pub fn wide_main_tls_phase(_: &Caps)
     WIDE_TLS.with_borrow(|block| {
         assert_eq!((block[0], block[WIDE_TLS_BYTES - 1]), (0x11, 0x22));
     });
-    std::os::seraph::log!("wide main TLS passed ({} bytes)", info.tls_template_memsz);
+    std::os::seraph::log!(
+        "wide_main_tls: TLS template of {} bytes",
+        info.tls_template_memsz
+    );
 }
 
 /// The loader's parser reads the stack note std's `stack_pages!` emits:
@@ -288,5 +291,4 @@ pub fn stack_note_parsed_phase(_: &Caps)
         Some(crate::SVCTEST_STACK_PAGES),
         "the loader's parser did not read svctest's declared stack pages"
     );
-    std::os::seraph::log!("stack note parsed ({} pages)", crate::SVCTEST_STACK_PAGES);
 }

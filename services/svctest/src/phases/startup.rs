@@ -67,7 +67,7 @@ pub fn args_phase(_: &Caps)
     let collected: Vec<String> = std::env::args().collect();
     for (i, a) in collected.iter().enumerate()
     {
-        std::os::seraph::log!("argv[{i}]={a:?}");
+        std::os::seraph::log!("args: argv[{i}]={a:?}");
     }
     assert_eq!(
         collected.len(),
@@ -102,7 +102,6 @@ pub fn args_phase(_: &Caps)
     assert_eq!(both.len(), 0, "len after both ends met");
     assert_eq!(both.next(), None, "front walk crossed the back walk");
     assert_eq!(both.next_back(), None, "back walk crossed the front walk");
-    std::os::seraph::log!("args phase passed");
 }
 
 pub fn env_phase(_: &Caps)
@@ -159,8 +158,6 @@ pub fn env_phase(_: &Caps)
     }
     assert!(env::var("FOO").is_err(), "removed key must return Err");
     assert_eq!(entries(), 3, "three entries must remain");
-
-    std::os::seraph::log!("env phase passed");
 }
 
 pub fn stack_envelope_phase(_: &Caps)
@@ -212,7 +209,7 @@ pub fn stack_envelope_phase(_: &Caps)
     );
 
     std::os::seraph::log!(
-        "stack envelope phase passed (pages={}, top={:#x})",
+        "stack_envelope: pages={} top={:#x}",
         info.stack_pages,
         info.stack_top_vaddr
     );
@@ -239,8 +236,8 @@ pub fn tls_main_phase(_: &Caps)
 
     let init = TLS_INIT;
     let bss = TLS_BSS;
-    std::os::seraph::log!("TLS_INIT ={init:#018x}");
-    std::os::seraph::log!("TLS_BSS  ={bss:#018x}");
+    std::os::seraph::log!("tls_main: TLS_INIT={init:#018x}");
+    std::os::seraph::log!("tls_main: TLS_BSS={bss:#018x}");
     assert_eq!(init, 0xDEAD_BEEF_CAFE_BABE, "TLS_INIT tdata readback");
     assert_eq!(bss, 0, "TLS_BSS tbss readback");
     for i in 1..=4u32
@@ -248,7 +245,6 @@ pub fn tls_main_phase(_: &Caps)
         TLS_COUNTER.set(i);
         assert_eq!(TLS_COUNTER.get(), i, "TLS_COUNTER set/get");
     }
-    std::os::seraph::log!("TLS main-thread phase passed");
 }
 
 pub fn env_cwd_unset_phase(_: &Caps)
@@ -266,5 +262,4 @@ pub fn env_cwd_unset_phase(_: &Caps)
         std::io::ErrorKind::Unsupported,
         "std::env::current_dir() pre-set should be Unsupported, got {err:?}",
     );
-    std::os::seraph::log!("env_cwd_unset phase passed");
 }

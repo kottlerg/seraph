@@ -791,25 +791,7 @@ fn event_loop(
         // wake, so no stream of requests holds a timed retry off, and with no
         // restart waiting, or no level read and the log sink's not among
         // them, the wait has no timeout, so svcmgr makes no idle wake-up.
-        let waiting = state
-            .table
-            .services
-            .iter()
-            .filter_map(|svc| svc.memory_wait.as_ref())
-            .fold(Waiters::None, |waiters, wait| {
-                if wait.log_sink
-                {
-                    Waiters::LogSink
-                }
-                else if waiters == Waiters::None
-                {
-                    Waiters::Some
-                }
-                else
-                {
-                    waiters
-                }
-            });
+        let waiting = memory_waiters(state);
         let mut waits = restart_ctx.memory_waits.get();
         let timer = waits.poll_timer(waiting, now_ns());
         restart_ctx.memory_waits.set(waits);
@@ -882,6 +864,31 @@ fn event_loop(
             other => std::os::seraph::log!(warn: "unexpected wait-set badge {other}"),
         }
     }
+}
+
+/// Which services wait for memory to restart: none, some, or the log sink
+/// among them (`MemoryWaits::poll_timer`).
+fn memory_waiters(state: &SvcmgrState) -> Waiters
+{
+    state
+        .table
+        .services
+        .iter()
+        .filter_map(|svc| svc.memory_wait.as_ref())
+        .fold(Waiters::None, |waiters, wait| {
+            if wait.log_sink
+            {
+                Waiters::LogSink
+            }
+            else if waiters == Waiters::None
+            {
+                Waiters::Some
+            }
+            else
+            {
+                waiters
+            }
+        })
 }
 
 /// Add the Notification memmgr signals on a change of its pressure level

@@ -84,7 +84,7 @@ bundle format itself is specified in
 
 ## Memory Allocation Strategy
 
-All bootloader-owned allocation before `ExitBootServices` goes through `AllocatePages`. Two
+All bootloader-owned allocation before `ExitBootServices` goes through `AllocatePages`. Three
 allocation modes are used:
 
 **`AllocateAnyPages`** — the firmware selects a free physical page range. Used for
@@ -93,10 +93,16 @@ referenced in place inside it), the kernel file buffer, the kernel image span on
 init image segments, the page-table frame pool on RISC-V (and the paging-mode probe root
 and the AP trampoline page), the `BootInfo` page, the module
 descriptor array, the `MemoryMapEntry` array, the `MmioAperture` array, the kernel stack,
-the reclaim-range array, and the memory map buffers (the one taken at entry and step 7's). The
+the reclaim-range array, the persistent-store region when its placement is refused, and the
+memory map buffers (the one taken at entry, the persistent-store placement's, and step 7's). The
 kernel image is placed as one contiguous span and its base recorded in
 `BootInfo.kernel_physical_base`, so kernel placement does not depend on a fixed firmware layout;
 see [elf-loading.md](elf-loading.md) for the placement sequence.
+
+**`AllocateAddress`** — the firmware gives the range at a given base, or refuses it. Used only
+for the persistent-store region: at the base an earlier boot recorded, then at its placement in
+the largest free run, then `AllocateAnyPages` when both are refused
+([boot-flow.md](boot-flow.md) § Persistent store).
 
 **`AllocateMaxAddress`** — the firmware selects a free range whose uppermost address is at
 or below a bound. Used only on x86-64: for the AP-startup trampoline, whose SIPI vector must
@@ -122,7 +128,9 @@ each zeroed first: the kernel ELF file buffer, once step 3 has copied the image 
 on RISC-V, the paging-mode probe root, once the mode is negotiated
 ([memory-map.md](memory-map.md) § Allocation-Class Classification). The only other
 deallocation before `ExitBootServices` is `FreePool` on the pool buffers firmware returns
-from `LocateHandleBuffer` and GOP `QueryMode`. Every other allocation is made once and
+from `LocateHandleBuffer` and GOP `QueryMode`. A persistent-store region whose base the
+firmware refused to record is freed unzeroed, since the bootloader never wrote it
+([boot-flow.md](boot-flow.md) § Persistent store). Every other allocation is made once and
 kept; the bootloader does not implement a heap, and the scratch it keeps past
 `ExitBootServices` is recorded in `BootInfo.reclaim_ranges` for the kernel to reclaim.
 
@@ -195,8 +203,9 @@ type in Seraph's memory model is authoritative there.
 
 The bootloader reads the firmware's UEFI Secure Boot state
 ([docs/signing.md](../../../docs/signing.md) § Secure Boot), reads and writes the machine's security
-floor ([docs/signing.md](../../../docs/signing.md) § Rollback Floor), and reads and writes the
-enrolled trust store ([docs/signing.md](../../../docs/signing.md) § Trust Store), through the
+floor ([docs/signing.md](../../../docs/signing.md) § Rollback Floor), reads and writes the base of
+the persistent-store region ([boot-flow.md](boot-flow.md) § Persistent store), and reads and writes
+the enrolled trust store ([docs/signing.md](../../../docs/signing.md) § Trust Store), through the
 `VariableServices` trait of [`core/boot/src/uefi.rs`](../src/uefi.rs). `FirmwareVariables`
 implements it over the system table's `RuntimeServices->GetVariable`, `SetVariable` and
 `QueryVariableInfo`; host tests implement it over a store in memory. `GetVariable` returns one of
@@ -209,22 +218,23 @@ the call fails without being made.
 
 Every Seraph variable is named under the Seraph vendor GUID (`SERAPH_VENDOR_GUID`) and carries
 `NON_VOLATILE | BOOTSERVICE_ACCESS` and never `RUNTIME_ACCESS`, so nothing reaches it once boot
-services have exited. The Secure Boot state is the firmware's `SecureBoot` and `SetupMode`,
-under the global variable GUID (`EFI_GLOBAL_VARIABLE_GUID`), each one byte of 0 or 1 with
+services have exited. The Secure Boot state is the firmware's `SecureBoot` and `SetupMode`, under
+the global variable GUID (`EFI_GLOBAL_VARIABLE_GUID`), each one byte of 0 or 1 with
 `BOOTSERVICE_ACCESS | RUNTIME_ACCESS` and not `NON_VOLATILE`, as the firmware sets them; the
-bootloader reads them and never writes them. A `SecureBoot` of another shape, a non-volatile
-copy among them, reads as `unknown`, never as `on`; with `SecureBoot` at 0, a `SetupMode` of
-another shape, or none, reads as `off` with that as its reason
-(`core/boot/src/secure_boot.rs`). Every variable call is made before `ExitBootServices`, and none
-after it: the state is read right after step 1 of [boot-flow.md](boot-flow.md), the floor
-once the trust store parses, the enrolled store once the kernel and the bundle are read (step 3),
-the enrolled store written when a trust request is applied, before any object is verified for
-loading, and the floor written once every object has verified (step 4), ahead of the memory-map
-reads of steps 6 and 7. The enrolled store is the variable `TrustStore`; before writing it the
-bootloader queries the firmware's largest variable, where `QueryVariableInfo` answers, and refuses
-the request when the store would not fit. A variable service the firmware lacks or fails is a
-warning, a logged state or a refused request, not a halt; only a floor that refuses the
-bootloader, a malformed floor, or a malformed enrolled store is fatal.
+bootloader reads them and never writes them. A `SecureBoot` of another shape, a non-volatile copy
+among them, reads as `unknown`, never as `on`; with `SecureBoot` at 0, a `SetupMode` of another
+shape, or none, reads as `off` with that as its reason (`core/boot/src/secure_boot.rs`). Every
+variable call is made before `ExitBootServices`, and none after it: the state is read right after
+step 1 of [boot-flow.md](boot-flow.md), the floor once the trust store parses, the persistent-store
+base (`SeraphPstore`) right after the floor, and written there when the region moves, the enrolled
+store once the kernel and the bundle are read (step 3), the enrolled store written when a trust
+request is applied, before any object is verified for loading, and the floor written once every
+object has verified (step 4), ahead of the memory-map reads of steps 6 and 7. The enrolled store is
+the variable `TrustStore`; before writing it the bootloader queries the firmware's largest variable,
+where `QueryVariableInfo` answers, and refuses the request when the store would not fit. A variable
+service the firmware lacks or fails is a warning, a logged state, a refused request or a boot with
+no persistent-store region, not a halt; only a floor that refuses the bootloader, a malformed floor,
+or a malformed enrolled store is fatal.
 
 ---
 

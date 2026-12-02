@@ -132,6 +132,10 @@ Each feature is classified per architecture as one of:
 - **UEFI firmware and ACPI 2.0+ (XSDT, MADT)** — the boot and hardware-discovery path. There is no
   BIOS or RSDT fallback.
 - **COM1 16550 UART at I/O port `0x3F8`** — the boot/console serial device.
+- **PAT** — page attribute table, part of every x86-64 CPU. The kernel holds every CPU's
+  `IA32_PAT` to the power-on layout, writing it when firmware left another value, and halts when
+  the write does not read back (`cpu::establish_memory_types`;
+  [arch-interface.md](../core/kernel/docs/arch-interface.md) § `paging`).
 
 ### Opportunistic
 
@@ -209,12 +213,18 @@ Each feature is classified per architecture as one of:
   mode from `satp`. Its 64 PiB halves meet the 526 TB target of
   [#177](https://github.com/kottlerg/seraph/issues/177); without it the 4-level 128 TiB halves
   cap direct-mapped RAM and each process's virtual address space below that target.
+- **RAM kept across a warm reset, and a non-volatile UEFI variable** — the persistent-store
+  region ([core/boot/docs/boot-flow.md](../core/boot/docs/boot-flow.md) § Persistent store): the
+  bootloader records the region's base in a non-volatile variable and asks for the same pages on
+  the next boot. Firmware that scrubs RAM at a reset, or places its own data there, leaves the
+  region fresh at each boot; without variable storage the boot runs with no region. The region
+  is mapped write-through (PAT entry 1).
 
 ### Unsupported
 
 - **AVX-512 / x86-64-v4** — server-class; never required, never depended upon.
 - **1 GiB huge pages, global pages (`PGE`), MTRR reprogramming, HPET, the legacy 8259 PIC** —
-  not used. (The kernel relies on firmware's default PAT and leaves the 8259 masked.)
+  not used. (The kernel leaves the 8259 masked.)
 - **`FSGSBASE`** — kept disabled: the kernel clears `CR4.FSGSBASE` on every CPU, because its
   paranoid NMI / `#DB` / `#DF` / `#MC` entry depends on ring 3 being unable to set a
   kernel-half GS base; without `FSGSBASE` ring 3 can change it only by loading a GDT selector,
@@ -354,6 +364,12 @@ Each feature is classified per architecture as one of:
   hart's succeeded, halts the boot, since its description is wrong (design intent;
   not yet enabled, and not buildable until the toolchain emits the shadow-stack instructions;
   [core/kernel/docs/return-address-integrity.md](../core/kernel/docs/return-address-integrity.md)).
+- **RAM kept across a warm reset, and a non-volatile UEFI variable** — the persistent-store
+  region ([core/boot/docs/boot-flow.md](../core/boot/docs/boot-flow.md) § Persistent store): the
+  bootloader records the region's base in a non-volatile variable and asks for the same pages on
+  the next boot. Firmware that scrubs RAM at a reset, or places its own data there, leaves the
+  region fresh at each boot; without variable storage the boot runs with no region. The region
+  is mapped Svpbmt NC, non-cacheable main memory.
 
 ### Unsupported
 

@@ -12,6 +12,15 @@
 //! directory the index does not name. A file the index names but the
 //! directory lacks, that procmgr refuses, or whose body does not match its
 //! line, is reported by the caller, which passes it over.
+//!
+//! Every report of a file or an index of a configuration directory that
+//! svcmgr does not apply, here and in the callers (`definitions::reconcile`,
+//! `classes`), is a line at warn naming its install path, a pass that applies
+//! no file of the directory is reported naming the directory, and no other line
+//! at warn or a more severe level names a path of such a directory:
+//! `cargo xtask run --runs` fails a boot on such a line
+//! (`xtask/src/commands/run/classified.rs` `config_refusal`), so the level and
+//! the path are fixed parts of these lines.
 
 use std::fs;
 use std::io;

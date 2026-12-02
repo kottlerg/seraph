@@ -1274,7 +1274,8 @@ fn route_namespace_server_death(
 )
 {
     std::os::seraph::log!(
-        critical: "{} died before reconciliation, exit_reason={exit_reason:#x}",
+        critical: "{}: no recipe read, {} died before reconciliation, exit_reason={exit_reason:#x}",
+        definitions::SERVICES_DIR,
         endowed_servers::VFSD
     );
     definitions::reconcile::release_unsupervised(&mut state.pending, "vfsd is dead");

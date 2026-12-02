@@ -1421,7 +1421,8 @@ fn serve_internal(st: &mut LogdState, logd: &Logd, msg: &IpcMessage, reply: &mut
                 Wrote::Lost
             };
             sink.advance(st, msg.word(1), wrote);
-            0
+            reply.set(sink.serve_next(st));
+            return;
         }
         (internal::WRITER_RELEASE, Some(sink)) =>
         {
@@ -3158,8 +3159,10 @@ impl Sink
     /// driver comes up ([`Self::attach`]). An entry the driver lost with its
     /// endpoint is written again, whole, to the driver resolved next; until
     /// one is, the sink counts as writing it, so it stalls past
-    /// [`SINK_STALL_MS`]. Told there is nothing to write, it waits on its
-    /// Notification, which the next retention signals.
+    /// [`SINK_STALL_MS`]. It settles each entry it wrote with the call that
+    /// asks for its next step ([`internal::WRITER_DONE`]), so an entry costs
+    /// it one call to the owner. Told there is nothing to write, it waits on
+    /// its Notification, which the next retention signals.
     fn run_writer(&self) -> !
     {
         let ipc_buf = emit_ipc_buf();
@@ -3169,6 +3172,9 @@ impl Sink
         let index = self.index as u64;
         let mut out = LineBuf::new();
         let mut held = 0u64;
+        // The entry written last, with whether the driver took it whole,
+        // which the call that asks for the next step settles.
+        let mut settle: Option<(u64, u64)> = None;
         loop
         {
             let cap = self.driver.await_cap();
@@ -3177,12 +3183,21 @@ impl Sink
                 held = cap;
                 let _ = internal::call_words(internal::WRITER_ATTACH, &[index]);
             }
-            let Some(reply) = internal::call_words(internal::WRITER_NEXT, &[index])
+            let asked = match settle
+            {
+                Some((seq, lost)) =>
+                {
+                    internal::call_words(internal::WRITER_DONE, &[index, seq, lost])
+                }
+                None => internal::call_words(internal::WRITER_NEXT, &[index]),
+            };
+            let Some(reply) = asked
             else
             {
                 let _ = syscall::notification_wait_timeout(note, u64::from(SINK_STALL_MS));
                 continue;
             };
+            settle = None;
             match reply.label
             {
                 internal::NEXT_DROPS =>
@@ -3195,14 +3210,11 @@ impl Sink
                 internal::NEXT_ENTRY =>
                 {
                     let seq = reply.word(0);
-                    let wrote = self.write_taken(cap, &mut out, ipc_buf);
-                    match wrote
+                    match self.write_taken(cap, &mut out, ipc_buf)
                     {
-                        Wrote::All | Wrote::Lost =>
+                        wrote @ (Wrote::All | Wrote::Lost) =>
                         {
-                            let lost = u64::from(wrote != Wrote::All);
-                            let _ =
-                                internal::call_words(internal::WRITER_DONE, &[index, seq, lost]);
+                            settle = Some((seq, u64::from(wrote != Wrote::All)));
                         }
                         Wrote::Gone =>
                         {

@@ -42,7 +42,8 @@ pub const WRITER_NEXT: u64 = 7;
 /// still holds it, 0 otherwise.
 pub const WRITER_ENTRY: u64 = 8;
 /// The writer settled the entry it took (word 0: the sink's index, word 1:
-/// its `seq`, word 2: 1 when the driver did not take it whole).
+/// its `seq`, word 2: 1 when the driver did not take it whole), and asks for
+/// its next step, answered as [`WRITER_NEXT`].
 pub const WRITER_DONE: u64 = 9;
 /// The writer gives up the entry it took, which a driver lost with its
 /// endpoint (word 0: the sink's index).

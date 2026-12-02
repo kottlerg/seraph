@@ -105,7 +105,7 @@ fn main()
     .is_ok_and(|r| r.label == procmgr_errors::SUCCESS);
     if !declared
     {
-        std::os::seraph::log!(error: "DECLARE_NO_DEBUG not accepted; exiting");
+        std::os::seraph::log!(error: "DECLARE_NO_DEBUG refused");
         return;
     }
     // The recipe's seed is `devmgr.class.debug-port`; `debug_authority = yes`
@@ -115,32 +115,30 @@ fn main()
         (unsafe { ipc::bootstrap::request_slots::<2>(info.creator_endpoint, ipc_buf) })
     else
     {
-        std::os::seraph::log!(error: "no bootstrap caps; exiting");
+        std::os::seraph::log!(error: "bootstrap caps missing");
         return;
     };
     let Some(name) = std::env::args().nth(1)
     else
     {
-        std::os::seraph::log!(error: "no target name in argv; exiting");
+        std::os::seraph::log!(error: "no target name in argv");
         return;
     };
     if debug_port_class == 0 || debug == 0
     {
-        std::os::seraph::log!(
-            error: "devmgr.class.debug-port or the debug authority missing; exiting"
-        );
+        std::os::seraph::log!(error: "devmgr.class.debug-port or the debug authority missing");
         return;
     }
     let Some(port) = Port::open(debug_port_class, ipc_buf)
     else
     {
-        std::os::seraph::log!(error: "no debug port served; exiting");
+        std::os::seraph::log!(error: "no debug port served");
         return;
     };
     let Some(endpoint) = std::os::seraph::create_endpoint()
     else
     {
-        std::os::seraph::log!(error: "no fault endpoint; exiting");
+        std::os::seraph::log!(error: "no fault endpoint");
         return;
     };
     let (events_tx, events) = channel();
@@ -312,7 +310,7 @@ fn start_receiver(id: usize, endpoint: u64, events: Sender<Stop>) -> Option<Send
             let ipc_buf = std::os::seraph::current_ipc_buf();
             // The other receivers receive on `endpoint` too.
             let mut slot = Reply::pooled();
-            let mut guard = ipc::recv_guard::RecvGuard::new(recv_diag);
+            let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
             loop
             {
                 // SAFETY: ipc_buf is this thread's registered IPC buffer.
@@ -347,23 +345,6 @@ fn start_receiver(id: usize, endpoint: u64, events: Sender<Stop>) -> Option<Send
         })
         .ok()?;
     Some(reply_tx)
-}
-
-/// `RecvGuard` diagnostic hook of the fault receivers: one line at the start
-/// of a failure streak, one more before the fatal exit.
-fn recv_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
-{
-    match stage
-    {
-        ipc::recv_guard::RecvFailureStage::First =>
-        {
-            std::os::seraph::log!(warn: "receiver ipc_recv failing (err={err}); backing off");
-        }
-        ipc::recv_guard::RecvFailureStage::Fatal =>
-        {
-            std::os::seraph::log!(error: "receiver ipc_recv wedged (err={err}); exiting");
-        }
-    }
 }
 
 // ── The kernel the session drives ────────────────────────────────────────────
@@ -482,9 +463,7 @@ impl Kernel for Sys
         // held one is answered, and the serve loop asks again at each wait.
         if !started && !self.receiver_short
         {
-            std::os::seraph::log!(
-                warn: "a fault receiver could not be started; a stop waits for one"
-            );
+            std::os::seraph::log!(warn: "fault receiver not started");
         }
         self.receiver_short = !started;
     }
@@ -562,7 +541,7 @@ impl Kernel for Sys
         if !self.ensure_receiver(slot)
         {
             std::os::seraph::log!(
-                warn: "a fault receiver could not be started; thread {} is left unbound",
+                warn: "thread {} left unbound: fault receiver not started",
                 slot.saturating_add(1)
             );
             return false;
@@ -574,7 +553,7 @@ impl Kernel for Sys
             Err(e) =>
             {
                 std::os::seraph::log!(
-                    warn: "thread {} left unbound: badge derive refused ({e:?})",
+                    warn: "thread {} left unbound: badge derive failed, err={e}",
                     slot.saturating_add(1)
                 );
                 return false;
@@ -589,7 +568,7 @@ impl Kernel for Sys
         if let Err(e) = bound
         {
             std::os::seraph::log!(
-                warn: "thread {} left unbound: fault handler bind refused ({e:?})",
+                warn: "thread {} left unbound: fault handler bind failed, err={e}",
                 slot.saturating_add(1)
             );
         }
@@ -683,7 +662,7 @@ impl Kernel for Sys
         self.step = None;
         if ARCH == gdb_rsp::target::Arch::X86_64
         {
-            std::os::seraph::log!(warn: "a step's thread never stopped; its trap flag stays set");
+            std::os::seraph::log!(warn: "step abandoned with its trap flag set");
         }
     }
 
@@ -805,7 +784,7 @@ impl Stub
             // attaches again.
             let restored = session.detach(&mut self.sys);
             std::os::seraph::log!(
-                warn: "{} not started within the attach's wait; detached (crash bindings restored: {restored})",
+                warn: "detached from {}: not started within the attach's wait (crash bindings restored: {restored})",
                 self.name
             );
             return;

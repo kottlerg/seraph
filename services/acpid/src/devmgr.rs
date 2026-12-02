@@ -10,28 +10,7 @@
 
 use ipc::{IpcMessage, devmgr_errors, devmgr_labels};
 
-/// Why a call returned no result.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CallError
-{
-    /// The IPC itself failed, with the kernel's error.
-    Transport(i64),
-    /// devmgr replied this status.
-    Status(u64),
-    /// A `SUCCESS` reply without the capability or a word its label
-    /// promises.
-    Malformed,
-}
-
-impl CallError
-{
-    /// Whether devmgr's policy refused the request
-    /// (`devmgr_errors::REFUSED`).
-    pub const fn refused(self) -> bool
-    {
-        matches!(self, Self::Status(devmgr_errors::REFUSED))
-    }
-}
+pub use acpid::CallError;
 
 /// A table served by `QUERY_ACPI_TABLE`: a read-only Memory capability over
 /// its region and where the table sits in it.

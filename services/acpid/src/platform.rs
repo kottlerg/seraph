@@ -147,7 +147,7 @@ impl<'a> Platform<'a>
             Err(e) =>
             {
                 std::os::seraph::log!(
-                    warn: "region grant failed: {} {:#x}+{:#x}: {e:?}",
+                    warn: "region grant failed: {} {:#x}+{:#x}, {e}",
                     space_name(space),
                     region.base,
                     region.len

@@ -27,7 +27,7 @@ svcmgr starts sessiond from `rootfs/config/svcmgr/services/sessiond.svc`:
 | `stop_source` | `program` | svcmgr lists sessiond to oomd as the source of the program class, and creates it contained |
 | `reserve` | `yes` | sessiond lists and stops while the pool outside the system reserve is spent |
 
-sessiond has no default leader: it logs `no leader: the recipe's argv names none` and exits when
+sessiond has no default leader: it logs `no leader in argv` and exits when
 `argv[1]` is absent. The test recipe `rootfs/config/svcmgr/tests/sessiond.svc`, which `mkdisk
 --svctest` and `mkdisk --ubench` stage over this one, names the fixture
 `/tests/fixtures/programs/leader`: it prints the prompt `$ `, answers `echo` and `exit`, starts a

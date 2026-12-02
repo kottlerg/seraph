@@ -83,8 +83,8 @@ impl End
     {
         match self
         {
-            Self::MainThread => "its main thread ended",
-            Self::AddressSpace => "its address space ended",
+            Self::MainThread => "main-thread",
+            Self::AddressSpace => "address-space",
         }
     }
 }

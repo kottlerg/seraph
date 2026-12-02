@@ -170,8 +170,10 @@ under its sender's name, the first after the restart included
   logd, but every log call is bounded (`LOG_CALL_TIMEOUT_MS`, then `LOG_CALL_UNANSWERED_TIMEOUT_MS`,
   [shared/log](../../shared/log/README.md)), so a holder that stops logd
   waits on its own lines for at most that bound and drops them. A fault of
-  logd therefore reaches the crash service, whose report the threads
-  logd has left serve, and svcmgr restarts logd once the fault is declined
+  logd therefore reaches the crash service, whose report logd's owner
+  thread serves after a fault of another of logd's threads (after a fault
+  of the owner the report's lines end at their calls' bound), and svcmgr
+  restarts logd once the fault is declined
   ([docs/supervision.md](../../docs/supervision.md)); a debug-authority
   holder can attach to it.
 

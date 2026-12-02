@@ -674,21 +674,31 @@ a client's request. The owner receives on its own IPC buffer page and keeps
   wake after the reply, which links a caller pinned off the owner's CPU at the tail of its CPU's
   fair queue. The lock serialises such a pool already, so one owner costs it only its parallel IPC
   copies.
-- **No call out.** The owner's only IPC is the receive and the reply on its endpoint. Everything
-  else it does is a non-blocking syscall: a notification send, a non-blocking receive on the death
-  and subscriptions queues, a kernel log read, the derive, bind and delete of a subscription. It
-  makes no IPC call, takes no lock and waits on no notification, so every chain of calls among
-  logd's threads ends at the owner, and none can deadlock. A debug build asserts that the owner
-  makes none of the calls of logd's own threads.
-- **Start.** logd spawns the owner, the sinks' writers and the kernel log reader before the
-  handover pull, while init-logd still serves the endpoint. The main thread owns the state until
+- **No call out.** The owner's IPC on its endpoint is the receive and the reply. Everything else
+  it does is a non-blocking syscall (a notification send, a non-blocking receive on the death and
+  subscriptions queues, a kernel log read, the derive, bind and delete of a subscription) or the
+  runtime heap's work. It calls no thread of logd's and waits on no notification. The one lock it
+  takes is the heap's, as it allocates a retained line's bytes and frees an evicted entry's, and
+  the heap's growth and its return of pages call memmgr under that lock
+  ([runtime/ruststd/README.md](../../../runtime/ruststd/README.md)). memmgr logs nothing and
+  calls no logd thread, so every chain of calls among logd's threads ends at the owner or at
+  memmgr, and none can deadlock. logd's other threads take the heap lock only to start and in a
+  death-queue resync (its helper thread, the helper's list of live processes and the channel that
+  returns it, § Death-queue resync), so outside a resync the owner is its only taker; a resync's
+  holder that waits for a CPU while it holds the lock is the one wait of the request path on
+  another thread. A debug build asserts that the owner makes none of the calls of logd's own
+  threads.
+- **Start.** logd spawns the owner and the sinks' writers before the handover pull, while
+  init-logd still serves the endpoint. The main thread owns the state until
   the release is acknowledged, then hands it to the owner, which receives from then on (the gate,
   [handover-protocol.md](handover-protocol.md) § Startup ordering). A spawned thread's start waits
   on procmgr's thread registration
   ([runtime/ruststd/README.md](../../../runtime/ruststd/README.md) § Thread registration): spawned
   after the pull, the owner could be waiting on procmgr while procmgr waits on the unread log
-  endpoint to log its reap of init. The writers and the reader wait on their notifications until
-  the gate, and the calls to the owner start only then.
+  endpoint to log its reap of init. The kernel log reader is spawned after the pull: a plain spawn
+  does not wait for the new thread's start, so the main thread goes on to open the gate, and the
+  reader's registration completes once the owner serves procmgr's log calls. The writers and the
+  reader wait on their notifications until the gate, and the calls to the owner start only then.
 - **Lent buffers.** A writer lends the owner a buffer for each of its calls: the owner copies the
   entry at the writer's cursor, the walk back before an emergency entry and the sink's settings
   into it, and the writer renders and writes the entry outside the owner (§ Output sinks). The
@@ -988,14 +998,15 @@ Neither the owner nor the main thread calls procmgr after startup.
 `seraph::log!` is a synchronous `ipc_call` on the master log endpoint, so while
 procmgr logs it is blocked until the owner receives; an owner's call to procmgr
 at the same moment would leave each blocked on the other, and the main thread,
-which runs the resync, calls no service but the owner, which waits on none. The
+which runs the resync, calls no service but the owner, which waits on none, and
+devmgr, whose log calls the owner serves meanwhile. The
 walk therefore runs on the helper thread, and the owner keeps receiving
 procmgr's log calls throughout; procmgr answers the walk whether or not it logs
 meanwhile. The one call the main thread makes, `REGISTER_DEATH_EQ`, and the
-thread registrations of the owner, the writers and the kernel log reader precede
-the handover pull, before procmgr has a reason to
-log to real-logd (see [handover-protocol.md](handover-protocol.md) § Startup
-ordering).
+thread registrations of the owner and the writers precede the handover pull,
+before procmgr has a reason to log to real-logd (see
+[handover-protocol.md](handover-protocol.md) § Startup ordering); the kernel log
+reader's registration follows it, and no thread waits for it (§ Owner thread).
 
 ---
 

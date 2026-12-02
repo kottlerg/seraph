@@ -80,9 +80,11 @@ The block and the dump's line are logged before the decline, so the kernel's dia
 kill does not land among them on the serial console. logd answers a log call once it holds the
 line and writes it later, and the lines it holds unwritten die with it; the wait of step 6 is
 what lets the block of a fault of logd's own, which the decline ends, reach the serial console.
-The decline ends only the faulting thread, and logd's owner thread goes on answering until procmgr
-tears the process down; the wait of step 8 keeps crashd's next lines, the next fault's block and
-the rest of a block whose report ran out, from that dying instance. A log call made while no
+The decline ends only the faulting thread: after a fault of another thread of logd's, its owner
+thread goes on answering until procmgr tears the process down, and after a fault of the owner no
+thread answers, so the block's calls end at their bound (step 6). The wait of step 8 keeps
+crashd's next lines, the next fault's block and the rest of a block whose report ran out, from
+that dying instance. A log call made while no
 instance receives waits on the endpoint, which svcmgr's master-log source keeps a Receive right
 on, until logd's next instance takes it, within the call's bound: the next fault's own 2 s, or a
 log call's for the rest of a block, so a block across logd's restart reaches the log whole.

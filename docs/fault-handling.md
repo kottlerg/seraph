@@ -933,7 +933,9 @@ format, the contract the host-side symbolizer reads, in
   service, which reports it, and writes its core when the service's `CORE_DUMP` names it. The
   maintainer decided that logd does not declare itself undebuggable: the service's log calls to it
   are bounded ([Console Model](console-model.md)), so a fault of logd reaches the crash service,
-  whose report the threads logd has left serve, and which writes no core of logd (below),
+  whose report logd's owner thread serves after a fault of another of logd's threads (after a
+  fault of the owner the report's lines end at their calls' bound), and which writes no core of
+  logd (below),
   and logd's supervisor restarts it once the service declines the fault
   ([Supervision](supervision.md)). A process created `CREATE_PINNED`, or whose pager binding failed,
   has no virtual-memory handler: its page faults, which no pager forwards, kill it unreported.

@@ -222,13 +222,9 @@ fn main() -> !
     std::os::seraph::set_panic_sink(panic_to_serial);
     let internal_send = internal::derive(startup.log_send_cap, caps.log_ep_recv);
     let _ = syscall::cap_delete(startup.log_send_cap);
-    match internal_send
+    if let Some((_, badge)) = internal_send
     {
-        Some((_, badge)) =>
-        {
-            let _ = owned(|st| st.internal = badge);
-        }
-        None => retain_own(LEVEL_WARN, b"internal SEND derive failed"),
+        let _ = owned(|st| st.internal = badge);
     }
 
     // Register the serial and framebuffer class watches and resolve both
@@ -242,6 +238,15 @@ fn main() -> !
     // sink's cursor, within the history's bounds; the main thread resolves it
     // again when devmgr signals its class's watch.
     let watches = resolve_output_drivers(caps.serial_class, caps.fb_class, ipc_buf);
+    // Without the copy no thread of logd's reaches the owner: no line would be
+    // written and no death or subscription drained, so logd halts for svcmgr
+    // to restart it.
+    let Some((internal_send, _)) = internal_send
+    else
+    {
+        fatal("FATAL: internal SEND derive failed; halting");
+        syscall::thread_exit();
+    };
 
     let mut table = SlotTable::with_bounds(bounds);
 
@@ -341,7 +346,7 @@ fn main() -> !
     }
 
     let klog = start_kernel_reader(caps.kernel_log);
-    owner.open(internal_send.map(|(send, _)| send), klog);
+    owner.open(internal_send, klog);
     start_wall_clock_reader(caps.timed);
     let mut resync = Resync::new(caps.procmgr_death_auth_send, resync_note);
     control_loop(ws_cap, logd, &mut resync, watches, ipc_buf);
@@ -1245,16 +1250,13 @@ impl Owner
     /// endpoint from here, let logd's threads call it on `send`, and start
     /// the writers and the kernel log reader (`klog`, its notification; 0
     /// for none), which wait for that.
-    fn open(self, send: Option<u64>, klog: u64)
+    fn open(self, send: u64, klog: u64)
     {
         if let Some(state) = OWNED.with_borrow_mut(Option::take)
         {
             let _ = self.gate.send(state);
         }
-        if let Some(send) = send
-        {
-            internal::publish(send);
-        }
+        internal::publish(send);
         for sink in SINKS
         {
             if sink.writer.load(Ordering::Acquire)
@@ -1271,8 +1273,9 @@ impl Owner
 
 /// The owner thread's loop: receive each request on `endpoint`, serve it
 /// from the state the thread owns, and send its reply with the next receive.
-/// It waits on nothing but that receive: no lock, no Notification, and no
-/// call (`services/logd/docs/ipc-interface.md` § Owner thread).
+/// It waits on no Notification and calls no thread of logd's; the one lock it
+/// takes is the runtime heap's, as it allocates a retained line and frees an
+/// evicted one (`services/logd/docs/ipc-interface.md` § Owner thread).
 fn serve_owner(endpoint: u64, logd: &Logd, ipc_buf: *mut u64) -> !
 {
     let mut guard = RecvGuard::new(recv_diag);
@@ -1406,21 +1409,17 @@ fn serve_internal(st: &mut LogdState, logd: &Logd, msg: &IpcMessage, reply: &mut
         }
         (internal::WRITER_ATTACH, Some(sink)) =>
         {
+            if msg.word(1) != 0
+            {
+                sink.advance(st, msg.word(2), settled(msg.word(3)));
+            }
             sink.attach(st);
             0
         }
         (internal::WRITER_ENTRY, Some(sink)) => u64::from(sink.copy_entry(st, msg.word(1))),
         (internal::WRITER_DONE, Some(sink)) =>
         {
-            let wrote = if msg.word(2) == 0
-            {
-                Wrote::All
-            }
-            else
-            {
-                Wrote::Lost
-            };
-            sink.advance(st, msg.word(1), wrote);
+            sink.advance(st, msg.word(1), settled(msg.word(2)));
             reply.set(sink.serve_next(st));
             return;
         }
@@ -1432,6 +1431,13 @@ fn serve_internal(st: &mut LogdState, logd: &Logd, msg: &IpcMessage, reply: &mut
         _ => 0,
     };
     reply.set_status(status);
+}
+
+/// The write a writer settled, from its call's word that is 1 when the driver
+/// did not take the entry whole.
+fn settled(lost: u64) -> Wrote
+{
+    if lost == 0 { Wrote::All } else { Wrote::Lost }
 }
 
 /// What logd did with a sender's `STREAM_BYTES` or `STREAM_RECORD`
@@ -2183,8 +2189,21 @@ fn read_wall_clock(timed: u64)
 /// records stall.
 fn read_kernel_log(ntf: u64)
 {
-    while syscall::notification_wait(ntf).is_ok_and(|bits| bits & KERNEL_START_BIT == 0)
-    {}
+    // The start: a wait a stop of the thread interrupts is waited again.
+    loop
+    {
+        match syscall::notification_wait(ntf)
+        {
+            Ok(bits) if bits & KERNEL_START_BIT != 0 => break,
+            Err(e) if e != syscall_abi::SyscallError::Interrupted as i64 =>
+            {
+                let _ = syscall::cap_delete(ntf);
+                return;
+            }
+            Ok(_) | Err(_) =>
+            {}
+        }
+    }
     loop
     {
         let Some(pulled) = internal::call_words(internal::KERNEL_PULL, &[])
@@ -3181,7 +3200,14 @@ impl Sink
             if cap != held
             {
                 held = cap;
-                let _ = internal::call_words(internal::WRITER_ATTACH, &[index]);
+                // The attach settles the entry written last first, so the
+                // attach counts no written entry as dropped.
+                let (seq, lost) = settle.unwrap_or((0, 0));
+                let words = [index, u64::from(settle.is_some()), seq, lost];
+                if internal::call_words(internal::WRITER_ATTACH, &words).is_some()
+                {
+                    settle = None;
+                }
             }
             let asked = match settle
             {

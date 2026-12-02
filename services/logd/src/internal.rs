@@ -32,7 +32,9 @@ pub const END_SUBSCRIPTIONS: u64 = 3;
 pub const RESYNC_SNAPSHOT: u64 = 4;
 /// Evict every slot of the snapshot that the live list in [`LIVE`] lacks.
 pub const RESYNC_EVICT: u64 = 5;
-/// A sink's driver came up (word 0: the sink's index).
+/// A sink's driver came up (word 0: the sink's index). When word 1 is 1 it
+/// first settles the entry the writer wrote last, as [`WRITER_DONE`] does
+/// (word 2: its `seq`, word 3: 1 when the driver did not take it whole).
 pub const WRITER_ATTACH: u64 = 6;
 /// A writer's next step (word 0: the sink's index), answered
 /// [`NEXT_IDLE`], [`NEXT_DROPS`] or [`NEXT_ENTRY`].

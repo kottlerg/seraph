@@ -996,6 +996,12 @@ pub struct QemuLaunchSpec<'a>
     /// them as SMT siblings, which the kernel's core spread reads
     /// (core/kernel/docs/scheduler.md § SMT Awareness). Divides `cpus`.
     pub threads_per_core: u32,
+    /// NUMA nodes the machine presents ([`numa_args`]): 1 presents no
+    /// topology, so the firmware names none and the kernel takes the machine
+    /// as one node; above 1 each node is a socket of an equal, contiguous
+    /// share of the vCPUs and the memory. Divides `cpus` into whole cores and
+    /// `mem_mib`.
+    pub numa_nodes: u32,
     /// Guest memory size in MiB.
     pub mem_mib: u32,
     pub display: QemuDisplay,
@@ -1069,14 +1075,15 @@ fn leading_devices(spec: &QemuLaunchSpec) -> Vec<String>
     }
 }
 
-/// The `-smp` value for `cpus` vCPUs of `threads_per_core` threads each:
-/// the bare count for one thread per core, else `<cpus>,threads=<n>`, from
-/// which QEMU derives the cores.
+/// The `-smp` value for `cpus` vCPUs of `threads_per_core` threads each in
+/// `sockets` sockets: the bare count for one thread per core in one socket,
+/// else the count with `sockets=<n>` and `threads=<n>` for the parts above
+/// one, from which QEMU derives the cores.
 ///
 /// # Errors
 /// Fails when `cpus` is 0 or past the boot protocol's `MAX_CPUS`, or when
 /// `threads_per_core` does not divide it into whole cores.
-fn smp_arg(cpus: u32, threads_per_core: u32) -> Result<String>
+fn smp_arg(cpus: u32, threads_per_core: u32, sockets: u32) -> Result<String>
 {
     // The boot protocol caps a BootInfo's CPU count at MAX_CPUS; a guest with
     // more vCPUs than that would boot with the surplus dropped.
@@ -1091,14 +1098,100 @@ fn smp_arg(cpus: u32, threads_per_core: u32) -> Result<String>
             "--threads-per-core {threads_per_core} does not divide --cpus {cpus} into whole cores"
         );
     }
-    if threads_per_core == 1
+    let mut parts = vec![cpus.to_string()];
+    if sockets > 1
     {
-        Ok(cpus.to_string())
+        parts.push(format!("sockets={sockets}"));
     }
+    if threads_per_core > 1
+    {
+        parts.push(format!("threads={threads_per_core}"));
+    }
+    Ok(parts.join(","))
+}
+
+/// The relative distance `-numa dist` gives every pair of distinct nodes.
+/// It is not 20, the remote distance the kernel takes when the firmware gives
+/// no distances, so a boot's reported distances show that the firmware's were
+/// read.
+pub const NUMA_REMOTE_DISTANCE: u32 = 21;
+
+/// The `-object` and `-numa` arguments of `spec`'s NUMA nodes, none for one
+/// node: node `i` is a RAM backend of `mem_mib / numa_nodes` MiB
+/// (`numa-mem<i>`) and the `cpus / numa_nodes` vCPUs from `i` times that
+/// count, and every pair of nodes is [`NUMA_REMOTE_DISTANCE`] apart. QEMU
+/// lists each node in the firmware's tables (the ACPI SRAT and SLIT, and the
+/// device tree's `numa-node-id` and `distance-map`), and builds each node as
+/// a socket of its own (`smp_arg`'s `sockets`).
+///
+/// # Errors
+/// Fails when `numa_nodes` is 0 or past the boot protocol's
+/// `MAX_NUMA_NODES`, or does not divide `cpus` into whole cores or
+/// `mem_mib` into whole MiB.
+fn numa_args(spec: &QemuLaunchSpec) -> Result<Vec<String>>
+{
+    let nodes = spec.numa_nodes;
+    if nodes == 0 || usize::try_from(nodes).map_or(true, |n| n > boot_protocol::MAX_NUMA_NODES)
+    {
+        bail!(
+            "--numa-nodes {nodes} out of range: must be 1..={} (boot-protocol MAX_NUMA_NODES)",
+            boot_protocol::MAX_NUMA_NODES
+        );
+    }
+    if nodes == 1
+    {
+        return Ok(Vec::new());
+    }
+    let whole_cores =
+        |per_node: u32| per_node != 0 && per_node.is_multiple_of(spec.threads_per_core.max(1));
+    let Some(cpus_per_node) = spec
+        .cpus
+        .checked_div(nodes)
+        .filter(|&per_node| spec.cpus.is_multiple_of(nodes) && whole_cores(per_node))
     else
     {
-        Ok(format!("{cpus},threads={threads_per_core}"))
+        bail!(
+            "--numa-nodes {nodes} does not divide --cpus {} into whole cores of \
+             --threads-per-core {}",
+            spec.cpus,
+            spec.threads_per_core
+        );
+    };
+    let Some(mib_per_node) = spec
+        .mem_mib
+        .checked_div(nodes)
+        .filter(|_| spec.mem_mib.is_multiple_of(nodes))
+    else
+    {
+        bail!(
+            "--numa-nodes {nodes} does not divide --mem {} into whole MiB",
+            spec.mem_mib
+        );
+    };
+    let mut args = Vec::new();
+    // Node `node` holds the vCPUs from `node * cpus_per_node`, which stays
+    // below `cpus`, a u32.
+    for (node, first) in (0..nodes).zip((0..spec.cpus).step_by(cpus_per_node as usize))
+    {
+        let last = first.saturating_add(cpus_per_node).saturating_sub(1);
+        args.extend([
+            "-object".into(),
+            format!("memory-backend-ram,id=numa-mem{node},size={mib_per_node}M"),
+            "-numa".into(),
+            format!("node,nodeid={node},cpus={first}-{last},memdev=numa-mem{node}"),
+        ]);
     }
+    for src in 0..nodes
+    {
+        for dst in (0..nodes).skip_while(|&dst| dst <= src)
+        {
+            args.extend([
+                "-numa".into(),
+                format!("dist,src={src},dst={dst},val={NUMA_REMOTE_DISTANCE}"),
+            ]);
+        }
+    }
+    Ok(args)
 }
 
 /// Construct the full QEMU argv for a launch spec.
@@ -1161,7 +1254,8 @@ fn build_argv(
             "a TPM is attached on x86_64 only: QEMU's TPM devices sit in the PC Client TPM range"
         );
     }
-    let smp = smp_arg(spec.cpus, spec.threads_per_core)?;
+    let numa = numa_args(spec)?;
+    let smp = smp_arg(spec.cpus, spec.threads_per_core, spec.numa_nodes)?;
     if spec.mem_mib == 0
     {
         bail!("--mem 0 is not a bootable guest memory size");
@@ -1175,6 +1269,7 @@ fn build_argv(
         "-smp".into(),
         smp,
     ];
+    args.extend(numa);
     args.extend(leading_devices(spec));
     args.extend([
         "-drive".into(),
@@ -2066,6 +2161,7 @@ mod tests
             smm: false,
             cpus,
             threads_per_core: 1,
+            numa_nodes: 1,
             mem_mib,
             display: QemuDisplay::Headless,
             gdb: GdbMode::Off,
@@ -2317,6 +2413,7 @@ mod tests
             smm: false,
             cpus: 4,
             threads_per_core: 1,
+            numa_nodes: 1,
             mem_mib: 512,
             display: QemuDisplay::Headless,
             gdb: GdbMode::Off,
@@ -2360,6 +2457,7 @@ mod tests
             smm: false,
             cpus: 4,
             threads_per_core: 1,
+            numa_nodes: 1,
             mem_mib: 512,
             display: QemuDisplay::Headless,
             gdb: GdbMode::Off,

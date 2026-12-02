@@ -395,6 +395,13 @@ pub const INIT_MAX_SEGMENTS: usize = 8;
 /// consumers may assume `cpu_count <= MAX_CPUS`.
 pub const MAX_CPUS: usize = 8192;
 
+/// Maximum number of NUMA nodes a `BootInfo` names: a sanity ceiling, above
+/// any shipping machine (an eight-socket part split four ways per socket has
+/// 32 nodes, and memory-only nodes add a few more) with headroom. It bounds
+/// the node distance matrix, `node_count` squared bytes. A producer whose
+/// firmware names more nodes hands the kernel none.
+pub const MAX_NUMA_NODES: usize = 256;
+
 /// [`InitImage::flags`] bit 0: init is a position-independent executable
 /// (`ET_DYN`). The kernel chooses a load bias, applies the image's
 /// `RELATIVE` relocations (located by [`InitImage::rela_phys`] /

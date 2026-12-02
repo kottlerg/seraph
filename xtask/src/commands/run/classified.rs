@@ -286,6 +286,7 @@ fn run_waves(
             let arch = args.launch.arch;
             let cpus = args.launch.cpus;
             let threads_per_core = args.launch.threads_per_core;
+            let numa_nodes = args.launch.numa_nodes;
             let mem_mib = args.launch.mem;
             let riscv_mmu = args.launch.riscv_mmu;
             let riscv_zkr = args.launch.riscv_zkr;
@@ -356,6 +357,7 @@ fn run_waves(
                     smm: firmware.smm,
                     cpus,
                     threads_per_core,
+                    numa_nodes,
                     mem_mib,
                     display,
                     gdb: if debug_listen

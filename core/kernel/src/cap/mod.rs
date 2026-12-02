@@ -2453,7 +2453,7 @@ fn populate_cspace(
             cspace,
             MemRights::MAP | MemRights::WRITE,
             ptr,
-            "Phase 7: cannot allocate Memory capability for the persistent-store region",
+            "cannot allocate Memory capability for the persistent-store region",
         );
         push_descriptor(
             &mut desc_count,

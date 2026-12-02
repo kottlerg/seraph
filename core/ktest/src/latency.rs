@@ -12,7 +12,9 @@
 //! overlaps must be acknowledged within [`LATENCY_BOUND_US`], and a probe
 //! issued once the call was under way must be acknowledged before the call
 //! returned ([`check_measured`]); for a call too short to be sure of a probe
-//! inside it, before one of several calls returned ([`attempt_until_acked`]).
+//! inside it, before one of several calls returned ([`attempt_until_acked`]),
+//! each on a fixture grown until the call outlasts the probe's delay when the
+//! case sizes its fixture ([`attempt_growing`]).
 //! A kernel that masks interrupts for the whole call acknowledges a probe
 //! issued inside it only once the call returns, so it fails the second check
 //! whatever the host's scheduling.
@@ -82,6 +84,11 @@ pub const ATTEMPTS: u32 = 4;
 /// leaves every call inconclusive, each with the message of a measure with no
 /// conclusive call ([`Measured::conclusive_calls`]).
 pub const ATTEMPT_LIMIT: u32 = 16;
+/// Probe delays the call on a grown fixture is sized to last
+/// ([`attempt_growing`]): the first probe issued inside a call is issued up to
+/// one delay after its start and returns one delay later, and the other two
+/// are margin for a delay that varies from probe to probe.
+const GROWTH_DELAYS: u64 = 4;
 /// The probe's page (crate docs § Scratch VAs).
 const PROBE_VA: u64 = 0x1_6600_0000;
 const PROBE_CPU: u32 = 0;
@@ -927,6 +934,50 @@ pub fn attempt_until_acked(
         }
     }
     last.ok_or("latency: ATTEMPT_LIMIT made no call")
+}
+
+/// [`attempt_until_acked`] over a fixture whose size the case chooses: `once`
+/// makes one call on a fresh fixture of the size it is given, `first` for the
+/// first call. A call inside which no probe was acknowledged gives the next
+/// call a fixture sized to last [`GROWTH_DELAYS`] of its probe's delay, at
+/// least twice its own and at most `most` ([`grown_size`]), so that a host
+/// whose probe delay outlasts the first call, which leaves every call of that
+/// size inconclusive, still yields conclusive calls. Growth passes no call:
+/// only an acknowledgement inside one does, so a kernel that masks interrupts
+/// for the whole call fails at every size.
+pub fn attempt_growing(
+    first: u64,
+    most: u64,
+    mut once: impl FnMut(u64) -> Result<Measured, &'static str>,
+) -> Result<Measured, &'static str>
+{
+    let mut size = first.min(most);
+    attempt_until_acked(|| {
+        crate::log_u64("ktest: latency attempt size=", size);
+        let m = once(size)?;
+        if !m.acked_inside
+        {
+            size = grown_size(size, most, &m);
+        }
+        Ok(m)
+    })
+}
+
+/// The fixture size after a call of `size` with measure `m`, inside which no
+/// probe was acknowledged: the size whose call, at `m`'s rate, lasts
+/// [`GROWTH_DELAYS`] of the probe's delay, at least twice `size` and at most
+/// `most`. The delay is the longer of the call's longest probe wait and the
+/// return of the probe it was judged by, counted from the call's start; a call
+/// with no span grows by twice.
+fn grown_size(size: u64, most: u64, m: &Measured) -> u64
+{
+    let delay = m.max_wait_us.max(m.judged_return_us.unwrap_or(0));
+    let fitted = size
+        .saturating_mul(delay.saturating_mul(GROWTH_DELAYS))
+        .checked_div(m.span_us)
+        .unwrap_or(0)
+        .saturating_add(1);
+    fitted.max(size.saturating_mul(2)).min(most)
 }
 
 /// Log one attempt's own measure, before the attempts' longest probe wait is

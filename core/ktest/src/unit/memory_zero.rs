@@ -35,8 +35,13 @@ use crate::{TestContext, TestResult};
 const ZERO_VA: u64 = 0x1_7000_0000;
 /// Pages of the piece the functional cases zero.
 const PIECE_PAGES: u64 = 48;
-/// Pages of the piece the latency case zeroes: 32 MiB, 512 batches.
+/// Pages of the piece the latency case zeroes first: 32 MiB, 512 batches.
 const LATENCY_PIECE_PAGES: u64 = 8192;
+/// The most pages a later latency attempt zeroes, 4 times
+/// [`LATENCY_PIECE_PAGES`] (128 MiB): an attempt inside which no probe was
+/// acknowledged grows the next one's zero until the call outlasts the probe's
+/// delay (`latency::attempt_growing`).
+const MOST_LATENCY_PIECE_PAGES: u64 = 4 * LATENCY_PIECE_PAGES;
 /// The word every byte of a piece holds before a zero.
 const PATTERN: u64 = 0xA5A5_5A5A_C3C3_3C3C;
 /// `u64` words in a page.
@@ -290,27 +295,29 @@ pub fn refuses_a_deleted_handle(ctx: &TestContext) -> TestResult
     Ok(())
 }
 
-/// A zero of 8,192 pages takes the interrupts pending on its CPU between
-/// batches: a TLB shootdown of the calling CPU issued while it runs is
-/// acknowledged before it returns, within the rig's bound.
+/// A zero of 8,192 pages, or of more up to [`MOST_LATENCY_PIECE_PAGES`] once a
+/// call was too short for the probe's delay, takes the interrupts pending on
+/// its CPU between batches: a TLB shootdown of the calling CPU issued while it
+/// runs is acknowledged before it returns, within the rig's bound. Each call
+/// zeroes a piece of its own size.
 pub fn zero_takes_interrupts(ctx: &TestContext) -> TestResult
 {
     if !latency::cpus_present()
     {
         return Ok(());
     }
-    let piece = Piece::split(ctx, LATENCY_PIECE_PAGES)?;
-    let m = latency::attempt_until_acked(|| {
+    let m = latency::attempt_growing(LATENCY_PIECE_PAGES, MOST_LATENCY_PIECE_PAGES, |pages| {
+        let piece = Piece::split(ctx, pages)?;
         let m = latency::measure_call(
             ctx,
             Call::Zero {
                 memory: piece.cap,
                 offset: 0,
-                pages: LATENCY_PIECE_PAGES,
+                pages,
             },
         )?;
         // A count, never an error: the worker's call zeroes at least a batch.
-        if m.result == u64::MAX || m.result == 0 || m.result > LATENCY_PIECE_PAGES
+        if m.result == u64::MAX || m.result == 0 || m.result > pages
         {
             return Err("memory_zero: the rig's zero failed");
         }

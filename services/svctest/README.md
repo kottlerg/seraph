@@ -358,7 +358,7 @@ zero.
 | `caps[19]` | `devmgr.class.rtc` | `rtc_create_retry` phase: the `rtc` class SEND, on which it waits for devmgr to serve the RTC driver its create retry started; drivers stray-cap phase: the SEND its RTC cases flood |
 | `caps[20]` | `svcmgr.grant` | svcmgr stray-cap phase: the `SEND\|GRANT` on svcmgr's service endpoint, under the published `svcmgr` SEND's badge, on which it sends requests that carry caps |
 | `caps[21]` | `crashd.core` (`SEND\|GRANT`) | `crashd_live_core` phase: `LIVE_CORE` of `crashme live`, `crashme live-no-core` and `crashme live-declare`; zero in a boot that stages no crashd |
-| `caps[22]` | `logd.flush`      | `logd_flush` phase: checks logd's flush barrier; `logd_sinks` phase: waits on it before its framebuffer cases and before its serial case; `logd_flood` phase: its probe waits on it for room in its hold window, beside `SINK_LIST` on `caps[24]`; svcmgr seed-only check |
+| `caps[22]` | `logd.flush`      | `logd_flush` phase: checks logd's flush barrier; `logd_sinks` phase: waits on it before its framebuffer cases, before its serial case and after it; `logd_flood` phase: its probe waits on it for room in its hold window, beside `SINK_LIST` on `caps[24]`; svcmgr seed-only check |
 | `caps[23]` | `logd.follow` (`SEND\|GRANT`) | `logd_follow` phase: `LOG_FOLLOW_AUTHORITY`-badged cap on the master log endpoint; fills the external sinks' subscription pool beside the subscription logdisk holds, requires one more refused `QUERY_FULL`, and a subscription again once a token is deleted; svcmgr seed-only check |
 | `caps[24]` | `logd.control` (`SEND`) | `logd_control` phase: `SINK_LIST` and `SINK_SET`, which sets the framebuffer sink's level and back and turns it off and on again; `logd_follow` phase: `LOG_SUBSCRIBE` on it must refuse `QUERY_DENIED`; `logd_flood` phase: `SINK_LIST`, to read whether the `hold` sinks are served; `logd_sinks` and `logd_flush` phases: `SINK_LIST`, to log the burst before each flush of their running case only while the `hold` sinks are served; svcmgr seed-only check |
 | `caps[25]` | `devmgr.class.block` | `blk_regions` phase: the `block` class SEND, on which `QUERY_DEVICE` answers with the first live device's `MOUNT_AUTHORITY`-badged whole-disk cap, to register a scratch partition in the GPT gap |
@@ -471,10 +471,13 @@ sent after the restart in the files.
 The `logd_flush` phase ([`logd_sinks.rs`](src/phases/logd_sinks.rs) states its cases) checks logd's
 flush barrier through `caps[22]`: `LOG_FLUSH` on `caps[6]` and `QUERY_SLOTS` on `caps[22]` are
 refused, and a flush is answered `FLUSHED` with the serial driver running, after a burst of lines
-logged only while `SINK_LIST` on `caps[24]` reports every `hold` sink served, since a sink still
-stalled from the `logd_sinks` phase's serial case paces no burst. With the serial driver
-stopped through `caps[26]`, a flush is answered `FLUSH_PENDING` before the stall bound has passed
-and `FLUSHED` within twice it.
+logged only while `SINK_LIST` on `caps[24]` reports every `hold` sink served, since a sink that a
+stop of its driver stalled paces no burst. With the serial driver stopped through `caps[26]`, a
+flush is answered `FLUSH_PENDING` before the stall bound has passed and `FLUSHED` within twice
+it. After each serial stop, this phase's and `logd_sinks`'s, the phase that stopped the driver
+waits on the barrier with the driver running before it judges the case: the stop leaves the serial
+sink stalled, and a power-off does not wait on a stalled sink, so a failure's marker would not
+reach serial.
 
 `caps[4]` and `caps[5]` are SENDs on vfsd's service endpoint, badged `MOUNT_AUTHORITY` and the
 no-authority `DENY_BADGE` (services/vfsd/docs/vfs-ipc-interface.md § Endpoint). The vfsd phases

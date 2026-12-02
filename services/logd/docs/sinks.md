@@ -317,7 +317,10 @@ An external sink:
 
 A reply `QUERY_STALE`, or a post on its event queue that says logd's reference has gone, means the
 logd instance it followed is gone: it subscribes again, counts the entries it cannot account for as
-an unknown gap, and starts from the new instance's oldest entry.
+an unknown gap, and starts from the new instance's oldest entry. Before logd's handover, init-logd
+refuses a subscription `QUERY_STALE` too ([handover-protocol.md](handover-protocol.md) § Answers
+before the release), so a sink that starts then subscribes again, after a pause that keeps it from
+spinning against init-logd's one thread, until logd serves.
 
 An external sink takes its settings from an entry of its own recipe in the syntax of § Settings,
 `LOGD_SINK_<NAME>` with its own name, without the keys it cannot take (`pace` and `backlog`, and

@@ -77,11 +77,13 @@
 //! stop. A create of the next instance that procmgr refuses moves logd's
 //! restart into the log sink's memory wait (`svcmgr_defs::memory_wait`), and
 //! svcmgr serves events meanwhile: a stop asked for then is served during the
-//! wait, and its line, written while no logd receives, is dropped. Before the
-//! two order checks, the phase therefore fails naming the refused create and
-//! the wait when the new instance's history holds svcmgr's line for a restart
-//! the wait made (`svcmgr_defs::memory_wait::WaitedLine`) stamped after the
-//! kill.
+//! wait, and its line, written while no logd receives, is dropped, while a
+//! timed retry the wait makes at `CRITICAL` can restart logd before the stop.
+//! Before the two order checks, the phase therefore fails naming the refused
+//! create and the wait when the new instance's history holds svcmgr's line for
+//! a restart the wait made (`svcmgr_defs::memory_wait::WaitedLine`) stamped
+//! after the kill, and names the stop as served during the wait only when no
+//! stop line follows that line.
 //!
 //! The kill comes first in the window: oomd stops the fixture its grace after
 //! the level reads `CRITICAL` (`OOMD_GRACE_MS`, 2 s in its test recipe), and
@@ -251,13 +253,24 @@ pub fn logd_reserve_phase(caps: &Caps)
         let _ = syscall::cap_delete(cap);
     }
     await_restart(caps.logd_query, authority, killed, phase);
-    if let Some((waited_us, retries)) = waited_line_after(caps.logd_query, killed_us, phase)
+    let waited = oldest_after(caps.logd_query, killed_us, phase, |bytes| {
+        svcmgr_defs::memory_wait::waited_retries(bytes, LOGD_NAME)
+    });
+    if let Some((waited_us, retries)) = waited
     {
+        let stop = oldest_after(caps.logd_query, waited_us, phase, |bytes| {
+            contains(bytes, MEMHOG_STOP_LINE).then_some(())
+        })
+        .map_or_else(
+            || String::from("svcmgr served memhog's stop during the wait, while no logd received"),
+            |(stopped_us, ())| {
+                format!("a retry restarted logd before svcmgr's stop of memhog at {stopped_us} us")
+            },
+        );
         panic!(
             "{phase}: svcmgr restarted logd through the log sink's memory wait, after {retries} \
              timed retries (its line stamped at {waited_us} us): procmgr refused the create of \
-             logd's next instance while memory was critical, and svcmgr served memhog's stop \
-             during the wait"
+             logd's next instance while memory was critical; {stop}"
         );
     }
     let restarted_us = await_line_after(caps.logd_query, SVCMGR_LINES[1], killed_us, phase);
@@ -701,15 +714,21 @@ fn last_failure(last: Option<&str>) -> String
     last.map_or_else(String::new, |e| format!("; the last read failed: {e}"))
 }
 
-/// The stamp and the timed retries of the oldest entry of logd's history,
-/// through `query`, that is stamped at or after `after_us` and holds svcmgr's
-/// line for a restart of logd the log sink's memory wait made
-/// (`svcmgr_defs::memory_wait::WaitedLine`); `None` when an answered read
-/// holds none. svcmgr writes the line before its `service restarted` line, so
-/// a history [`await_restart`] has seen hold that one holds it too. A failed
-/// read is read again every [`POLL_INTERVAL`], for up to [`RESTART_TIMEOUT`].
-/// `phase` names the phase in a failure.
-fn waited_line_after(query: u64, after_us: u64, phase: &str) -> Option<(u64, u32)>
+/// The stamp of the oldest entry of logd's history, through `query`, that is
+/// stamped at or after `after_us` and that `matches` reads a value from, with
+/// that value; `None` when one answered read holds none. The `logd_reserve`
+/// phase reads svcmgr's line for a restart of logd the log sink's memory wait
+/// made (`svcmgr_defs::memory_wait::WaitedLine`) with it: svcmgr writes that
+/// line before its `service restarted` line, so a history [`await_restart`]
+/// has seen hold that one holds it too. A failed read is read again every
+/// [`POLL_INTERVAL`], for up to [`RESTART_TIMEOUT`]. `phase` names the phase in
+/// a failure.
+fn oldest_after<T>(
+    query: u64,
+    after_us: u64,
+    phase: &str,
+    mut matches: impl FnMut(&[u8]) -> Option<T>,
+) -> Option<(u64, T)>
 {
     let start = Instant::now();
     loop
@@ -718,10 +737,9 @@ fn waited_line_after(query: u64, after_us: u64, phase: &str) -> Option<(u64, u32
         let mut oldest = None;
         let read = super::procmgr::try_logd_history_of(query, None, |entry| {
             if entry.us >= after_us
-                && let Some(retries) =
-                    svcmgr_defs::memory_wait::waited_retries(entry.bytes, LOGD_NAME)
+                && let Some(value) = matches(entry.bytes)
             {
-                oldest = Some((entry.us, retries));
+                oldest = Some((entry.us, value));
             }
             true
         });

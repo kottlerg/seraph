@@ -44,6 +44,9 @@ pub mod unix
     /// BSDs, illumos and Solaris).
     pub const SIGINT: c_int = 2;
 
+    /// `SIGKILL`: 9 on every Unix.
+    pub const SIGKILL: c_int = 9;
+
     /// `SIG_ERR`: `(sighandler_t)-1` on every Unix.
     pub const SIG_ERR: usize = usize::MAX;
 
@@ -232,6 +235,11 @@ pub mod unix
         /// return value is the previous `sighandler_t`, which can also be
         /// `SIG_DFL`, `SIG_IGN` or [`SIG_ERR`], so it is read as an integer.
         pub fn signal(signum: c_int, handler: extern "C" fn(c_int)) -> usize;
+
+        /// `kill(2)`: sends `sig` to the process `pid`, or, for a negative
+        /// `pid`, to every process of the group `-pid`; 0 once it is sent,
+        /// else -1. `pid_t` is an `int` on every host this module names.
+        pub fn kill(pid: c_int, sig: c_int) -> c_int;
 
         /// `fcntl(2)`, variadic as C declares it: [`F_GETFD`] takes no
         /// third argument, [`F_SETFD`] an `int`.

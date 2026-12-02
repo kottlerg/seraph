@@ -692,7 +692,7 @@ fn serve(ep: u64, shared: &Shared)
         }
         match msg.label
         {
-            devmgr_dma_labels::DMA_MAP => handle_map(&msg, shared, ipc_buf, &mut slot),
+            devmgr_dma_labels::DMA_MAP => handle_map(&msg, shared, ep, ipc_buf, &mut slot),
             devmgr_dma_labels::DMA_FAULTS =>
             {
                 release_caps(msg.caps());
@@ -728,11 +728,13 @@ fn serve(ep: u64, shared: &Shared)
     }
 }
 
-/// Serve a `DMA_MAP`: map the carried Memory cap, which devmgr keeps while
-/// the mapping stands, and reply its device address. A refused request
-/// deletes the cap; a reply the caller cannot take undoes the mapping and
-/// deletes it too.
-fn handle_map(msg: &IpcMessage, shared: &Shared, ipc_buf: *mut u64, slot: &mut Reply)
+/// Serve a `DMA_MAP` on `ep`: map the carried Memory cap, which devmgr keeps
+/// while the mapping stands, and reply its device address. A refused request
+/// deletes the cap. The reply is sent now, from the slot of the endpoint's one
+/// receiving thread ([`Reply::flush`]), so that a reply the caller cannot take
+/// ([`Reply::undelivered`]) undoes the mapping, and deletes the cap, before
+/// the next request is served.
+fn handle_map(msg: &IpcMessage, shared: &Shared, ep: u64, ipc_buf: *mut u64, slot: &mut Reply)
 {
     let Some((&cap, extra)) = msg.caps().split_first()
     else
@@ -751,11 +753,14 @@ fn handle_map(msg: &IpcMessage, shared: &Shared, ipc_buf: *mut u64, slot: &mut R
             return;
         }
     };
-    let reply_msg = IpcMessage::builder(devmgr_dma_errors::SUCCESS)
-        .word(0, device_addr)
-        .build();
+    slot.set(
+        IpcMessage::builder(devmgr_dma_errors::SUCCESS)
+            .word(0, device_addr)
+            .build(),
+    );
     // SAFETY: ipc_buf is this thread's registered IPC buffer.
-    if unsafe { ipc::ipc_reply(&reply_msg, ipc_buf) }.is_err()
+    unsafe { slot.flush(ep, ipc_buf) };
+    if slot.undelivered()
     {
         let _ = unmap(shared, msg.badge, device_addr);
     }

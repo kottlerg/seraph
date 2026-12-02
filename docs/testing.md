@@ -546,6 +546,18 @@ In CI the `ktest` cell's `cargo xtask test --cell ktest` runs it (both arches, b
 after the cell's own boot and a plain `cargo xtask mkdisk`, which drops the `mapredo` knob of the
 cell's staging.
 
+### Persistent store (`pstore` case)
+
+The 64 KiB persistent-store region of RAM must keep its bytes across a warm reset at the same base.
+`cargo xtask test pstore [--arch]` (both arches, on the ktest bundle) boots one QEMU without
+`-no-reboot` on a fresh variable store: boot 1 must show the region placed fresh and ktest's boot
+count 0 with no previous record, and after a QMP `system_reset` boot 2 must show it kept, boot
+count 1, and the record boot 1 wrote. A second QEMU with the `\EFI\seraph\nopstore` knob staged
+must show the bootloader's knob line and no region in the kernel and in ktest. See
+[xtask/README.md § The `pstore` case](../xtask/README.md#the-pstore-case) for the command. In CI
+the `ktest` cell's `cargo xtask test --cell ktest` runs it (both arches, both profiles), after
+the `kaslr` case.
+
 ### Steps 6 and 7 redo (ktest cell)
 
 The bootloader redoes its steps 6 and 7 (frees every allocation of both and
@@ -1603,12 +1615,13 @@ boots, the `enrolment` case's six boots, the `secureboot` case's four boots, the
 boots (two on x86_64, four on riscv64), on x86_64 the `vmgenid` case's save/restore boot pair, the
 `storage-roles` case's five boots, and the `shutdown` case's boots, nine on x86_64 (the reboot, the
 power button and the seven core deaths) and eight on riscv64. The `ktest` cell's cases are the
-`kaslr` case's three boots; the `svctest` cell has none. The terminal and wedge boots have *no*
-shutdown-invoking harness: the `terminal` and `wedge` cases compute the verdict host-side and kill
-QEMU themselves. The reboot boot's fixture invokes `REBOOT`, the host reads the reset over QMP, and
-QEMU exits on its own. Each core-death boot is powered off by the death it makes, read over QMP, and
-QEMU exits on its own. The power-button boot is powered off by its press: the host presses the
-button over QMP, reads the power-off there, and QEMU exits on its own.
+`kaslr` case's three boots and the `pstore` case's three; the `svctest` cell has none. The terminal
+and wedge boots have *no* shutdown-invoking harness: the `terminal` and `wedge` cases compute the
+verdict host-side and kill QEMU themselves. The reboot boot's fixture invokes `REBOOT`, the host
+reads the reset over QMP, and QEMU exits on its own. Each core-death boot is powered off by the
+death it makes, read over QMP, and QEMU exits on its own. The power-button boot is powered off by
+its press: the host presses the button over QMP, reads the power-off there, and QEMU exits on its
+own.
 
 A local run of a cell takes `--lanes` as CI does when the host allows it: each lane's boots are
 small boots of the host launch rules
@@ -1690,7 +1703,7 @@ registry runs it on (its `md-test-cells` rule).
 |---|---|---|---|---|---|
 | `svctest` | Canonical | x86_64, riscv64; debug, release | the main set with the test devices (`--test-devices`); svctest staged with its fixtures (`crasher`, `crasher-worker`, `crasher-boot`, `crasher-once`, `memhog`, `reserve-creator`, `stopsrc`), crashd's test recipe, oomd's test recipe and logdisk's test recipe; in release, QEMU std VGA with no window (`--display framebuffer`), failing on `framebuffer case skipped` | none | the services harness: the main set's drivers and the test devices, in release the framebuffer driver and the framebuffer cases of svctest's drivers and `logd_sinks` phases (Framebuffer cell below), in debug the boot with no display, DMA confinement and MSI delivery, the filesystem, the restart, out-of-memory, and stop-source paths its fixtures drive, the crash reports of its boot ([Crash reports](#crash-reports)), and the console's whole lines ([Console whole lines](#console-whole-lines)) |
 | `usertest` | Canonical | x86_64, riscv64; debug, release | the main set; usertest staged; vfsd at debug (`mkdisk --log-levels`) | `terminal`, `signing`, `dma-confinement`, `rollback`, `enrolment`, `secureboot`, `wedge`, `vmgenid` (x86_64), `storage-roles`, `shutdown` | the programs surface, a boot with no crash report ([Crash reports](#crash-reports)), the delivery of log levels ([Log levels](#log-levels-usertest-cell)), and what each case covers (Gating) |
-| `ktest` | Canonical | x86_64, riscv64; debug, release | the composed ktest bundle with the `mapredo` knob; on riscv64 debug with `--idle-wait on`, and on x86_64 debug a second boot, of a focused ktest with `--idle-wait on` | `kaslr` | the kernel tests, the bootloader's redo of steps 6 and 7 ([Steps 6 and 7 redo](#steps-6-and-7-redo-ktest-cell)), KASLR, and the monitored idle wait ([Idle wait](#idle-wait-ktest-cell)) |
+| `ktest` | Canonical | x86_64, riscv64; debug, release | the composed ktest bundle with the `mapredo` knob; on riscv64 debug with `--idle-wait on`, and on x86_64 debug a second boot, of a focused ktest with `--idle-wait on` | `kaslr`, `pstore` | the kernel tests, the bootloader's redo of steps 6 and 7 ([Steps 6 and 7 redo](#steps-6-and-7-redo-ktest-cell)), KASLR, the persistent-store region across a warm reset ([Persistent store](#persistent-store-pstore-case)), and the monitored idle wait ([Idle wait](#idle-wait-ktest-cell)) |
 | `bench` | Canonical | x86_64, riscv64; release | the bench-only ktest bundle, then the init image with ubench staged and a framebuffer, each under icount (`--icount`), at 1 CPU (three runs) and 4 CPUs (one) | none | each kernel and userspace benchmark's instruction count against its baseline ([Benchmarks](#benchmarks-bench-cell)), and ktest's Tier I counts, exact at 1 CPU ([core/ktest/README.md § Tier I](../core/ktest/README.md#tier-i--archrun_icount)) |
 | boundary | Local and release host runs | x86_64, riscv64; debug, and release at release runs | the ktest bundle at 16 and at 128 CPUs | none | the CPU-count surface (Boundary surface below) |
 | memory | Local and release host runs | x86_64 or riscv64; debug | the current sysroot at 4 CPUs and 1024 MiB | none | the memory surface (Memory surface below) |

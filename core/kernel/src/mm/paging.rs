@@ -184,16 +184,32 @@ impl From<PagingError> for BootTableError
     }
 }
 
-/// Page permission flags for a mapping.
+/// The memory type a leaf selects (core/kernel/docs/arch-interface.md
+/// § `paging`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CacheMode
+{
+    /// Cached, write-back: RAM. x86-64 PWT and PCD clear (PAT entry 0, WB);
+    /// RISC-V Svpbmt PMA, the platform's attributes for main memory.
+    #[default]
+    WriteBack,
+    /// Every store reaches memory without a writeback: the persistent-store
+    /// region ([`crate::mm::pstore`]), whose bytes must survive a reset
+    /// that discards the caches. x86-64 PWT alone (PAT entry 1, WT: reads
+    /// cached, writes through); RISC-V Svpbmt NC (non-cacheable, idempotent,
+    /// weakly ordered main memory).
+    WriteThrough,
+    /// Device memory: x86-64 PCD|PWT (PAT entry 3, strong UC); RISC-V Svpbmt
+    /// IO (non-cacheable, non-idempotent, strongly ordered), so MMIO
+    /// attributes never depend on the firmware's MTRRs or the platform PMAs.
+    Uncacheable,
+}
+
+/// Page permission flags and memory type for a mapping.
 ///
 /// On x86-64, `readable` has no effect (all present pages are readable);
 /// it is included for cross-architecture symmetry with RISC-V which
 /// has an explicit R bit.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "PageFlags is a cross-arch PTE flag set; each bool is a distinct architectural \
-              attribute. A bitfield enum would need extra decode logic at every call site"
-)]
 #[derive(Clone, Copy, Debug)]
 pub struct PageFlags
 {
@@ -203,13 +219,25 @@ pub struct PageFlags
     pub writable: bool,
     /// Page is executable (if `false`, the NX/X bit blocks instruction fetch).
     pub executable: bool,
-    /// Force device/uncacheable memory type.
-    ///
-    /// On x86-64: sets PCD|PWT in the PTE (strong uncacheable).
-    /// On RISC-V: sets the Svpbmt IO memory type (PTE bits \[62:61\] = 10 —
-    /// non-cacheable, non-idempotent, strongly ordered), making MMIO
-    /// attributes explicit rather than dependent on platform PMAs.
-    pub uncacheable: bool,
+    /// The leaf's memory type.
+    pub cache: CacheMode,
+}
+
+impl PageFlags
+{
+    /// These flags with the memory type of the RAM frame at `phys`
+    /// ([`crate::mm::pstore::cache_mode`]): write-through inside the
+    /// persistent-store region, write-back elsewhere. The type is the frame's,
+    /// so every user mapping of a RAM frame takes it this way, whatever
+    /// capability maps it.
+    #[must_use]
+    pub fn for_frame(self, phys: u64) -> Self
+    {
+        Self {
+            cache: crate::mm::pstore::cache_mode(phys),
+            ..self
+        }
+    }
 }
 
 /// The most a user leaf may ever allow: the Write and Execute rights of the
@@ -629,7 +657,9 @@ pub fn span_table_bound(start: u64, end: u64, leaf_shift: u32) -> u64
 /// table per kernel-MMIO region below `direct_top` and one for the direct-map
 /// `hole` when it lies below it (each splits its 2 MiB chunk), and 4 KiB
 /// mappings of every region above it, of the framebuffer span `fb` when it
-/// lies above, and of the AP trampoline page (identity-mapped).
+/// lies above, and of the AP trampoline page (identity-mapped), plus one leaf
+/// table for each 2 MiB chunk the `write_through` span (the persistent-store
+/// region) touches below `direct_top` (each splits its chunk).
 ///
 /// The tables are indexed by virtual address, `dm_base + phys` in the direct
 /// map, and `dm_base` is only 1 GiB-aligned, so every span is counted at its
@@ -643,6 +673,7 @@ pub fn stage2_table_bound(
     fb: Option<(u64, u64)>,
     trampoline: u64,
     hole: Option<u64>,
+    write_through: Option<(u64, u64)>,
 ) -> u64
 {
     // Every term is a table count of a 64-bit address space, far below the
@@ -675,6 +706,12 @@ pub fn stage2_table_bound(
         let end = trampoline.saturating_add(PAGE_SIZE as u64);
         frames = frames.saturating_add(span_table_bound(trampoline, end, 12));
     }
+    if let Some((base, size)) = write_through.filter(|&(base, size)| size != 0 && base < direct_top)
+    {
+        let last = base.saturating_add(size).saturating_sub(1);
+        let chunks = (last >> 21).saturating_sub(base >> 21).saturating_add(1);
+        frames = frames.saturating_add(chunks);
+    }
     frames
 }
 
@@ -689,28 +726,49 @@ fn span_overlaps_regions(base: u64, len: u64, regions: &[(u64, u64)]) -> bool
         .any(|&(r_base, r_size)| r_base < end && base < r_base.saturating_add(r_size))
 }
 
-/// Flags of the direct-map page at `phys`: read-write, never executable, and
+/// Flags of the direct-map page at `phys`: read-write, never executable,
 /// uncacheable exactly when the page overlaps one of the kernel's own MMIO
-/// `regions`, so their memory type never depends on the firmware's MTRRs
+/// `regions`, so their memory type never depends on the firmware's MTRRs, and
+/// otherwise write-through exactly when it overlaps the `write_through` span
+/// (the persistent-store region, `mm::pstore::span`), so the direct map holds
+/// no write-back alias of a frame a user mapping writes through
 /// (`core/kernel/docs/arch-interface.md` § `paging`).
-fn direct_map_page_flags(phys: u64, regions: &[(u64, u64)]) -> PageFlags
+fn direct_map_page_flags(
+    phys: u64,
+    regions: &[(u64, u64)],
+    write_through: Option<(u64, u64)>,
+) -> PageFlags
 {
+    let page = PAGE_SIZE as u64;
+    let cache = if span_overlaps_regions(phys, page, regions)
+    {
+        CacheMode::Uncacheable
+    }
+    else if span_overlaps_regions(phys, page, write_through.as_slice())
+    {
+        CacheMode::WriteThrough
+    }
+    else
+    {
+        CacheMode::WriteBack
+    };
     PageFlags {
         readable: true,
         writable: true,
         executable: false,
-        uncacheable: span_overlaps_regions(phys, PAGE_SIZE as u64, regions),
+        cache,
     }
 }
 
-/// What the direct map maps at a page other than plain RAM: the kernel's own
-/// MMIO `regions`, uncacheable, and the one `hole` page it leaves unmapped
-/// (the handoff stack's guard). A 2 MiB chunk holding either is mapped in
-/// 4 KiB pages.
+/// What the direct map maps at a page other than plain write-back RAM: the
+/// kernel's own MMIO `regions`, uncacheable, the `write_through` span,
+/// write-through, and the one `hole` page it leaves unmapped (the handoff
+/// stack's guard). A 2 MiB chunk holding any of them is mapped in 4 KiB pages.
 #[derive(Clone, Copy)]
 struct DirectMapLayout<'a>
 {
     mmio: &'a [(u64, u64)],
+    write_through: Option<(u64, u64)>,
     hole: Option<u64>,
 }
 
@@ -721,6 +779,7 @@ impl DirectMapLayout<'_>
     fn splits_chunk(&self, chunk: u64) -> bool
     {
         span_overlaps_regions(chunk, LARGE_PAGE_SIZE, self.mmio)
+            || span_overlaps_regions(chunk, LARGE_PAGE_SIZE, self.write_through.as_slice())
             || self
                 .hole
                 .is_some_and(|h| (chunk..chunk.saturating_add(LARGE_PAGE_SIZE)).contains(&h))
@@ -729,7 +788,8 @@ impl DirectMapLayout<'_>
     /// Flags of the 4 KiB page at `page`, or `None` for the hole.
     fn page_flags(&self, page: u64) -> Option<PageFlags>
     {
-        (self.hole != Some(page)).then(|| direct_map_page_flags(page, self.mmio))
+        (self.hole != Some(page))
+            .then(|| direct_map_page_flags(page, self.mmio, self.write_through))
     }
 }
 
@@ -921,8 +981,11 @@ pub fn init_kernel_page_tables(info: &BootInfo) -> Result<(), BootTableError>
     let mmio_regions = mmio_slots.get(..mmio_count).unwrap_or(&mmio_slots);
     // The handoff stack's guard, left out of the direct map.
     let hole = find_handoff_guard();
+    // The persistent-store region Phase 1 accepted, mapped write-through.
+    let write_through = crate::mm::pstore::span();
     let layout = DirectMapLayout {
         mmio: mmio_regions,
+        write_through,
         hole,
     };
 
@@ -937,6 +1000,7 @@ pub fn init_kernel_page_tables(info: &BootInfo) -> Result<(), BootTableError>
         fb,
         trampoline,
         hole,
+        write_through,
     );
     let carve = crate::mm::init::find_boot_table_carve(info, carve_frames)
         .ok_or(BootTableError::NoTableCarve)?;
@@ -989,7 +1053,8 @@ pub fn init_kernel_page_tables(info: &BootInfo) -> Result<(), BootTableError>
     )?;
 
     // Direct physical map of [0, max_phys_rounded) in 2 MiB pages, except a
-    // chunk holding a kernel MMIO page or the hole (`map_direct_chunk`). The
+    // chunk holding a kernel MMIO page, the write-through span or the hole
+    // (`map_direct_chunk`). The
     // carve's own chunks are mapped already.
     for phys in (0..max_phys_rounded).step_by(LARGE_PAGE_SIZE as usize)
     {
@@ -1004,6 +1069,7 @@ pub fn init_kernel_page_tables(info: &BootInfo) -> Result<(), BootTableError>
     {
         let plain = DirectMapLayout {
             mmio: &[],
+            write_through: None,
             hole: None,
         };
         map_direct_pages(root_va, dm_base, (fb_phys, fb_bytes), plain, &mut pool)?;
@@ -1085,7 +1151,7 @@ fn map_ap_trampoline(root_va: u64, trampoline: u64, pool: &mut PoolState)
         readable: true,
         writable: true,
         executable: true,
-        uncacheable: false,
+        cache: CacheMode::WriteBack,
     };
     arch_paging::map_page(root_va, trampoline, trampoline, rwx, pool)
 }
@@ -1124,7 +1190,7 @@ fn map_direct_chunk(
     {
         return map_direct_pages(root_va, dm_base, (phys, LARGE_PAGE_SIZE), layout, pool);
     }
-    let rw = direct_map_page_flags(phys, &[]);
+    let rw = direct_map_page_flags(phys, &[], None);
     // The direct map ends below the kernel image
     // (`check_direct_map_below_image`), so the address does not wrap.
     arch_paging::map_large_page(root_va, dm_base.wrapping_add(phys), phys, rw, pool)
@@ -1256,7 +1322,7 @@ fn map_kernel_image(root_va: u64, info: &BootInfo, pool: &mut PoolState)
         readable: true,
         writable: false,
         executable: true,
-        uncacheable: false,
+        cache: CacheMode::WriteBack,
     };
     let text_start = core::ptr::addr_of!(__text_start) as u64;
     let text_end = core::ptr::addr_of!(__text_end) as u64;
@@ -1267,7 +1333,7 @@ fn map_kernel_image(root_va: u64, info: &BootInfo, pool: &mut PoolState)
         readable: true,
         writable: false,
         executable: false,
-        uncacheable: false,
+        cache: CacheMode::WriteBack,
     };
     let rodata_start = core::ptr::addr_of!(__rodata_start) as u64;
     let rodata_end = core::ptr::addr_of!(__rodata_end) as u64;
@@ -1278,7 +1344,7 @@ fn map_kernel_image(root_va: u64, info: &BootInfo, pool: &mut PoolState)
         readable: true,
         writable: true,
         executable: false,
-        uncacheable: false,
+        cache: CacheMode::WriteBack,
     };
     let data_start = core::ptr::addr_of!(__data_start) as u64;
     let bss_end = core::ptr::addr_of!(__bss_end) as u64;
@@ -1325,7 +1391,7 @@ fn map_boot_stack(root_va: u64, info: &BootInfo, pool: &mut PoolState) -> Result
         readable: true,
         writable: true,
         executable: false,
-        uncacheable: false,
+        cache: CacheMode::WriteBack,
     };
     for virt in (lo..hi).step_by(PAGE_SIZE)
     {
@@ -1380,7 +1446,7 @@ mod tests
             readable: true,
             writable,
             executable,
-            uncacheable: false,
+            cache: CacheMode::WriteBack,
         };
         let none = LeafGrant::default();
         let write = LeafGrant {
@@ -1442,11 +1508,42 @@ mod tests
     fn direct_map_marks_exactly_the_kernel_mmio_pages_uncacheable()
     {
         let regions = [LAPIC];
-        assert!(direct_map_page_flags(LAPIC.0, &regions).uncacheable);
-        assert!(!direct_map_page_flags(LAPIC.0 - 0x1000, &regions).uncacheable);
-        assert!(!direct_map_page_flags(LAPIC.0 + 0x1000, &regions).uncacheable);
-        let wb = direct_map_page_flags(LAPIC.0, &[]);
-        assert!(wb.writable && !wb.executable && !wb.uncacheable);
+        let cache = |phys| direct_map_page_flags(phys, &regions, None).cache;
+        assert_eq!(cache(LAPIC.0), CacheMode::Uncacheable);
+        assert_eq!(cache(LAPIC.0 - 0x1000), CacheMode::WriteBack);
+        assert_eq!(cache(LAPIC.0 + 0x1000), CacheMode::WriteBack);
+        let wb = direct_map_page_flags(LAPIC.0, &[], None);
+        assert!(wb.writable && !wb.executable && wb.cache == CacheMode::WriteBack);
+    }
+
+    // Defect caught: a direct map that keeps a write-back alias of a
+    // persistent-store page (two memory types on one frame, which the x86-64
+    // SDM leaves undefined), that marks a page outside the region, or that
+    // maps the chunks holding it as large write-back pages.
+    #[test]
+    fn direct_map_writes_through_exactly_the_pstore_pages_and_splits_their_chunks()
+    {
+        // 64 KiB straddling a 2 MiB boundary.
+        let span = (0x4020_0000 - 0x8000, 0x1_0000);
+        let layout = DirectMapLayout {
+            mmio: &[],
+            write_through: Some(span),
+            hole: None,
+        };
+        let cache = |phys| layout.page_flags(phys).unwrap().cache;
+        assert_eq!(cache(span.0 - 0x1000), CacheMode::WriteBack);
+        assert_eq!(cache(span.0 + span.1), CacheMode::WriteBack);
+        for page in (span.0..span.0 + span.1).step_by(0x1000)
+        {
+            assert_eq!(cache(page), CacheMode::WriteThrough, "{page:#x}");
+        }
+        assert!(layout.splits_chunk(0x4000_0000));
+        assert!(layout.splits_chunk(0x4020_0000));
+        assert!(!layout.splits_chunk(0x4040_0000));
+        assert!(!layout.splits_chunk(0x3FE0_0000));
+        // A kernel MMIO page stays uncacheable whatever span holds it.
+        let both = direct_map_page_flags(LAPIC.0, &[LAPIC], Some((LAPIC.0, 0x1_0000)));
+        assert_eq!(both.cache, CacheMode::Uncacheable);
     }
 
     #[test]
@@ -1671,6 +1768,7 @@ mod tests
         let hole = 0x4060_3000;
         let layout = DirectMapLayout {
             mmio: &[],
+            write_through: None,
             hole: Some(hole),
         };
         let chunk = hole & !(LARGE_PAGE_SIZE - 1);
@@ -1725,8 +1823,8 @@ mod tests
         let misaligned = aligned + (511 << 30);
         // [511 GiB, 1111 GiB) touches three 512 GiB blocks; [0, 600 GiB) two.
         assert_eq!(
-            stage2_table_bound(misaligned, top, &[], None, 0, None)
-                - stage2_table_bound(aligned, top, &[], None, 0, None),
+            stage2_table_bound(misaligned, top, &[], None, 0, None, None)
+                - stage2_table_bound(aligned, top, &[], None, 0, None, None),
             1
         );
     }
@@ -1744,14 +1842,18 @@ mod tests
         let regions = [lapic, high_mmio];
         // The handoff stack's guard, in a chunk of its own.
         let hole = Some((3 << 30) + 0x5000);
+        // The persistent-store region, across a 2 MiB boundary, so it splits
+        // two chunks.
+        let pstore = Some(((5 << 30) - 0x8000, 0x1_0000));
         let layout = DirectMapLayout {
             mmio: &regions,
+            write_through: pstore,
             hole,
         };
         // A KASLR base that is 1 GiB- but not 512 GiB-aligned, so the virtual
         // spans touch more 512 GiB blocks than the physical ones.
         let dm = 0xFFFF_8000_0000_0000 + (511 << 30);
-        let bound = stage2_table_bound(dm, top, &regions, Some(fb), trampoline, hole);
+        let bound = stage2_table_bound(dm, top, &regions, Some(fb), trampoline, hole, pstore);
         let frames = bound as usize + 1; // plus the root
         let buf = make_test_pool_buf(frames);
         let mut pool = PoolState::new_for_test(aligned_start(&buf), frames);
@@ -1772,7 +1874,7 @@ mod tests
             }
             else
             {
-                let flags = direct_map_page_flags(phys, &[]);
+                let flags = direct_map_page_flags(phys, &[], None);
                 crate::arch::current::paging::map_large_page(
                     root_va,
                     dm + phys,
@@ -1789,7 +1891,7 @@ mod tests
             for page in (base..base + len).step_by(0x1000)
             {
                 let va = if base == trampoline { page } else { dm + page };
-                let flags = direct_map_page_flags(page, &regions);
+                let flags = direct_map_page_flags(page, &regions, None);
                 map(root_va, va, page, flags, &mut pool).unwrap();
             }
         }

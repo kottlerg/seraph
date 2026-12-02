@@ -80,7 +80,8 @@ pub struct ServiceEntry
     /// Whether this service is currently active.
     pub active: bool,
     /// The restart's memory wait, when procmgr refused its create for want of
-    /// memory (`svcmgr_defs::memory_wait`;
+    /// memory, or, for the log sink, its create failed in any way
+    /// (`svcmgr_defs::memory_wait`;
     /// `services/svcmgr/docs/restart-protocol.md` § Decision tree). The entry
     /// is inactive and holds no instance meanwhile. `None` otherwise.
     pub memory_wait: Option<svcmgr_defs::memory_wait::MemoryWait>,

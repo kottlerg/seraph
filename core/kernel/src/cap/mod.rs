@@ -1122,6 +1122,40 @@ pub(crate) fn init_stack_phys(i: usize) -> u64
     phys
 }
 
+/// Drain every free page of the buddy into `out`, one Memory descriptor per
+/// coalesced extent, each extent cut at the NUMA range boundaries so no RAM
+/// cap spans two nodes (`numa::next_boundary`), then seal the buddy: memmgr
+/// owns all dynamic RAM from here, and a later free into the buddy (a
+/// destroyed `owns_memory` cap) is an accounting violation the seal trips.
+/// The extent count, or the overflow when `out` holds too few slots.
+#[cfg(not(test))]
+fn drain_into_descriptors(
+    out: &mut [CapDescriptor],
+) -> Result<usize, crate::mm::buddy::DrainOverflow>
+{
+    crate::mm::with_frame_allocator(|alloc| {
+        // Each extent fills one descriptor slot, as the Memory descriptor
+        // `populate_cspace` completes in place. The drain hands out indices
+        // below the `out.len()` it is given and reports more extents as an
+        // overflow, so every index has its slot.
+        let drained =
+            alloc.drain_coalesced(out.len(), crate::numa::next_boundary, |i, base, size| {
+                if let Some(slot) = out.get_mut(i)
+                {
+                    *slot = CapDescriptor {
+                        slot: 0,
+                        cap_type: init_protocol::CapType::Memory,
+                        pad: [0; 7],
+                        aux0: base,
+                        aux1: size,
+                    };
+                }
+            });
+        alloc.seal();
+        drained
+    })
+}
+
 /// Drain user-cap RAM from the buddy as coalesced extents and install
 /// [`SEED_MEMORY`] at the base of the largest, reserving its first
 /// [`seed_reserve_bytes`] for kernel-internal cap-identity storage. Zeroes
@@ -1186,32 +1220,7 @@ pub(crate) unsafe fn drain_and_install_seed(counts: &DescriptorCounts) -> usize
     // SAFETY: single-threaded Phase 7; the array was pointed at the block
     // `reserve_init_backing` just reserved, and nothing else borrows it.
     let out = unsafe { descriptor_slots_mut() };
-    let drained = crate::mm::with_frame_allocator(|alloc| {
-        // Each extent fills one descriptor slot, as the Memory descriptor
-        // `populate_cspace` completes in place.
-        // The drain hands out indices below the `out.len()` it is given and
-        // reports more extents as an overflow, so every index has its slot.
-        // Each extent is cut at the NUMA range boundaries, so no RAM cap spans
-        // two nodes (`numa::next_boundary`).
-        let drained =
-            alloc.drain_coalesced(out.len(), crate::numa::next_boundary, |i, base, size| {
-                if let Some(slot) = out.get_mut(i)
-                {
-                    *slot = CapDescriptor {
-                        slot: 0,
-                        cap_type: init_protocol::CapType::Memory,
-                        pad: [0; 7],
-                        aux0: base,
-                        aux1: size,
-                    };
-                }
-            });
-        // The drain emptied the buddy; seal it. memmgr owns all dynamic RAM
-        // from here. A later free into the buddy (a destroyed `owns_memory`
-        // cap) is an accounting violation that the seal trips.
-        alloc.seal();
-        drained
-    });
+    let drained = drain_into_descriptors(out);
     // The one capacity check the in-place mint relies on: every extent has
     // its own slot, so `populate_cspace` can complete descriptor i over
     // extent i (see there). Later descriptors fail in `push_descriptor`.

@@ -181,33 +181,36 @@ pub fn sys_system_info(tf: UserFrame) -> Result<u64, SyscallError>
         {
             crate::sched::stages::query(tf.arg(1)).ok_or(SyscallError::InvalidArgument)
         }
-        18 =>
-        // NodeCount — a fact of the machine's topology, the same for every
-        // caller (core/kernel/docs/cross-boundary-disclosure.md).
+        18..=20 =>
+        // NodeCount, CpuNode, NodeDistance — facts of the machine's topology,
+        // the same for every caller
+        // (core/kernel/docs/cross-boundary-disclosure.md).
         {
-            Ok(u64::from(crate::numa::node_count()))
-        }
-        19 =>
-        // CpuNode — arg1's node, a fact of the machine's topology. The index
-        // is read clamped as data inside `numa::cpu_node`, past its bound
-        // check.
-        {
-            let cpu = usize::try_from(tf.arg(1)).map_err(|_| SyscallError::InvalidArgument)?;
-            crate::numa::cpu_node(cpu)
-                .map(u64::from)
-                .ok_or(SyscallError::InvalidArgument)
-        }
-        20 =>
-        // NodeDistance — the distance from arg1's node to arg2's, a fact of
-        // the machine's topology.
-        {
-            let node = |arg: u64| u32::try_from(arg).map_err(|_| SyscallError::InvalidArgument);
-            crate::numa::distance(node(tf.arg(1))?, node(tf.arg(2))?)
-                .map(u64::from)
-                .ok_or(SyscallError::InvalidArgument)
+            numa_info(kind, tf.arg(1), tf.arg(2))
         }
         _ => Err(SyscallError::InvalidArgument),
     }
+}
+
+/// The NUMA arms of [`sys_system_info`]: `NodeCount` (18), `CpuNode` (19)
+/// of the CPU `a1`, and `NodeDistance` (20) from node `a1` to node `a2`;
+/// `InvalidArgument` for a CPU or a node past its count. Each index is read
+/// clamped as data inside `numa`, past its bound check.
+#[cfg(not(test))]
+fn numa_info(kind: u64, a1: u64, a2: u64) -> Result<u64, SyscallError>
+{
+    let node = |arg: u64| u32::try_from(arg).map_err(|_| SyscallError::InvalidArgument);
+    let answer = match kind
+    {
+        18 => Some(crate::numa::node_count()),
+        19 =>
+        {
+            let cpu = usize::try_from(a1).map_err(|_| SyscallError::InvalidArgument)?;
+            crate::numa::cpu_node(cpu)
+        }
+        _ => crate::numa::distance(node(a1)?, node(a2)?).map(u32::from),
+    };
+    answer.map(u64::from).ok_or(SyscallError::InvalidArgument)
 }
 
 /// `SYS_ASPACE_QUERY` (41): translate a user virtual address in an address space.

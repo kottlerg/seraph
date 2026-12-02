@@ -1114,12 +1114,12 @@ fn smp_arg(cpus: u32, threads_per_core: u32, sockets: u32) -> Result<String>
 /// It is not 20, the remote distance the kernel takes when the firmware gives
 /// no distances, so a boot's reported distances show that the firmware's were
 /// read.
-pub const NUMA_REMOTE_DISTANCE: u32 = 21;
+pub const QEMU_NUMA_DISTANCE: u32 = 21;
 
 /// The `-object` and `-numa` arguments of `spec`'s NUMA nodes, none for one
 /// node: node `i` is a RAM backend of `mem_mib / numa_nodes` MiB
 /// (`numa-mem<i>`) and the `cpus / numa_nodes` vCPUs from `i` times that
-/// count, and every pair of nodes is [`NUMA_REMOTE_DISTANCE`] apart. QEMU
+/// count, and every pair of nodes is [`QEMU_NUMA_DISTANCE`] apart. QEMU
 /// lists each node in the firmware's tables (the ACPI SRAT and SLIT, and the
 /// device tree's `numa-node-id` and `distance-map`), and builds each node as
 /// a socket of its own (`smp_arg`'s `sockets`).
@@ -1187,7 +1187,7 @@ fn numa_args(spec: &QemuLaunchSpec) -> Result<Vec<String>>
         {
             args.extend([
                 "-numa".into(),
-                format!("dist,src={src},dst={dst},val={NUMA_REMOTE_DISTANCE}"),
+                format!("dist,src={src},dst={dst},val={QEMU_NUMA_DISTANCE}"),
             ]);
         }
     }

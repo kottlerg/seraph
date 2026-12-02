@@ -475,7 +475,7 @@ fn unregister_scratch(ordinal: u64, region: u64, liveness: u64, ipc_buf: *mut u6
         Err(e) =>
         {
             std::os::seraph::log!(
-                warn: "disk {ordinal}: BLK_UNREGISTER_REGION ipc_call failed, err={e:#x}"
+                warn: "disk {ordinal}: BLK_UNREGISTER_REGION ipc_call failed, err={e}"
             );
         }
     }

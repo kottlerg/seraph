@@ -43,6 +43,7 @@ mod ipc_util;
 mod phases;
 mod reentry;
 mod runner;
+mod thread_util;
 
 /// svctest's main-thread stack, declared in its `.note.seraph.stack` note
 /// rather than left to the loader's default, so the stack-note phase

@@ -312,7 +312,7 @@ The full procmgr IPC specification is in
   through its own open and verifies it.
 - `READ_VERIFIED(file_cap, file_size, role, name)` → the verified body of a data,
   configuration or driver file, read-only, in frames on the sender's account; procmgr verifies the
-  copy in the role the request names under `name`.
+  copy in the role the request names under `name`; the reply also carries the body's SHA-512.
 - `START_PROCESS(process_handle)` — start a previously created process
 - `CONFIGURE_NAMESPACE(process_handle)` — install root and (optional)
   cwd caps on the child before start; the sole path that writes

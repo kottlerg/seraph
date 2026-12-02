@@ -1934,10 +1934,12 @@ const PRESSURE_OWN_BIT: u64 = 1 << 5;
 const DRAW_ROOM_ONLY_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// How many times [`pressure_phase`] stops and starts the thread waiting in
-/// [`std::os::seraph::wait_memory_pressure`], and the sleep before each stop,
-/// which lets the thread reach its wait first.
+/// [`std::os::seraph::wait_memory_pressure`].
 const PRESSURE_WAITER_STOPS: u32 = 3;
-const PRESSURE_WAITER_STOP_GAP: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// How long [`stop_parked_waiter`] sleeps after a look that finds its waiter
+/// not parked in its wait, before it looks again.
+const PRESSURE_WAITER_LOOK_GAP: std::time::Duration = std::time::Duration::from_millis(1);
 
 /// memmgr's `QUERY_POOL_STATUS` pool total, the free pages outside
 /// `promised`, and the pressure level (`data[2]`, `data[17]` and
@@ -2016,11 +2018,24 @@ pub(crate) fn take_pages(pages: u64) -> Vec<(u64, u64)>
     held
 }
 
-/// Release the grants `held` while a helper thread waits for the level to
-/// change ([`std::os::seraph::wait_memory_pressure`]), having stopped and
-/// started the helper first while it waits, and return the level its wait
-/// returned.
-fn release_under_stopped_waiter(held: Vec<(u64, u64)>) -> std::os::seraph::MemoryPressure
+/// Spawn a helper thread that waits for the level to change
+/// ([`std::os::seraph::wait_memory_pressure`]) on the runtime's Notification
+/// `sig`, and stop and start it [`PRESSURE_WAITER_STOPS`] times, each time
+/// once it is parked in that wait; return its handle.
+///
+/// A stop of a thread blocked on a fault, before its handler replies, kills
+/// it when it is next started (`docs/fault-handling.md` § Delivery, Resume,
+/// and Kill), and at `Low` memmgr evicts pages of svctest's in the
+/// background, so the helper can be blocked on a fault at any of its own
+/// instructions. A thread parked in the wait is blocked on no fault, so each
+/// stop is made only once [`crate::thread_util::parked_in_syscall`] reads it
+/// parked there, and cancels the wait alone. The caller keeps a
+/// registration other than the runtime's in place meanwhile, so memmgr
+/// signals `sig` nothing and no wake can end the wait between the look and
+/// the stop.
+fn stop_parked_waiter(
+    sig: u64,
+) -> std::thread::JoinHandle<std::io::Result<std::os::seraph::MemoryPressure>>
 {
     let (cap_tx, cap_rx) = std::sync::mpsc::channel();
     let waiter = std::thread::spawn(move || {
@@ -2030,24 +2045,31 @@ fn release_under_stopped_waiter(held: Vec<(u64, u64)>) -> std::os::seraph::Memor
         std::os::seraph::wait_memory_pressure(Some(PRESSURE_WAIT))
     });
     let waiter_cap = cap_rx.recv().expect("the waiter's cap");
-    for _ in 0..PRESSURE_WAITER_STOPS
+    for stop in 1..=PRESSURE_WAITER_STOPS
     {
-        std::thread::sleep(PRESSURE_WAITER_STOP_GAP);
-        if waiter.is_finished()
+        let looked = std::time::Instant::now();
+        while !crate::thread_util::parked_in_syscall(
+            waiter_cap,
+            syscall_abi::SYS_NOTIFICATION_WAIT,
+            sig,
+        )
         {
-            break;
+            assert!(
+                !waiter.is_finished(),
+                "the waiter's wait returned before stop {stop} of {PRESSURE_WAITER_STOPS}, \
+                 with no change of level signalled to it"
+            );
+            assert!(
+                looked.elapsed() < PRESSURE_WAIT,
+                "the waiter was not parked in its wait {PRESSURE_WAIT:?} before stop {stop} \
+                 of {PRESSURE_WAITER_STOPS}"
+            );
+            std::thread::sleep(PRESSURE_WAITER_LOOK_GAP);
         }
         syscall::thread_stop(waiter_cap).expect("stopping the waiter");
         syscall::thread_start(waiter_cap).expect("starting the waiter");
     }
-    for (cap, id) in held
-    {
-        release_grant(cap, id);
-    }
     waiter
-        .join()
-        .expect("joining the waiter")
-        .expect("wait on the runtime's Notification across stops of its thread")
 }
 
 /// Step 1 of [`pressure_phase`]: memmgr refuses, with `INVALID_ARGUMENT`, a
@@ -2132,13 +2154,14 @@ fn draw_room_bit_alone(sig: u64)
 ///    then takes grants until the free pages outside `promised` sit below the
 ///    low threshold and above the reserve: the second Notification receives its bit, the level
 ///    reads `Low`, and the runtime's Notification receives nothing.
-/// 4. svctest registers the runtime's Notification again, and a helper thread
-///    waits on it ([`std::os::seraph::wait_memory_pressure`]). svctest stops
-///    and starts the helper while it waits, which cancels the blocked wait
-///    with `Interrupted` (docs/fault-handling.md § Asynchronous Upcalls), and
-///    then releases the grants: the wait outlasts the stops and returns at
-///    the runtime's bit, the level reads `Normal`, and the second
-///    Notification receives nothing more.
+/// 4. A helper thread waits on the runtime's Notification
+///    ([`std::os::seraph::wait_memory_pressure`]). svctest stops and starts
+///    the helper, each time once `SYS_THREAD_READ_REGS` reads it parked in
+///    the wait, which cancels the blocked wait with `Interrupted`
+///    (docs/fault-handling.md § Asynchronous Upcalls). svctest then registers
+///    the runtime's Notification again and releases the grants: the wait
+///    outlasts the stops and returns at the runtime's bit, the level reads
+///    `Normal`, and the second Notification receives nothing more.
 /// 5. A wake of the runtime's Notification that carries only its draw-room
 ///    bit (`std::os::seraph::COMMIT_DRAW_ROOM_BIT`), sent by svctest, does
 ///    not end `wait_memory_pressure`, which takes it and times out; one that
@@ -2207,7 +2230,9 @@ pub fn pressure_phase(_: &Caps)
         "the replaced registration was signalled"
     );
 
-    // 4. The runtime's registration again; release, back to Normal.
+    // 4. Stops of a waiter on the runtime's Notification, then the runtime's
+    // registration again; release, back to Normal.
+    let waiter = stop_parked_waiter(runtime_sig);
     assert_eq!(
         register_pressure(
             notify_only(runtime_sig),
@@ -2217,7 +2242,14 @@ pub fn pressure_phase(_: &Caps)
         ipc::memmgr_errors::SUCCESS,
         "REGISTER_PRESSURE restoring the runtime's"
     );
-    let level = release_under_stopped_waiter(held);
+    for (cap, id) in held
+    {
+        release_grant(cap, id);
+    }
+    let level = waiter
+        .join()
+        .expect("joining the waiter")
+        .expect("wait on the runtime's Notification across stops of its thread");
     assert_eq!(level, MemoryPressure::Normal, "level after the release");
     assert_eq!(
         take_bits(own_sig),

@@ -11,6 +11,7 @@
 
 use std::path::Path;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use ipc::IpcMessage;
 use ipc::log_query::{HistoryRequest, Walk};
@@ -28,6 +29,13 @@ const DIR: &str = "/";
 
 /// Exit code of a sink that cannot run.
 const FAILED: u8 = 1;
+
+/// The pause before subscribing again after an answer that ends the logd
+/// instance reached. Before logd's handover, init-logd answers a subscription
+/// that way; a pause keeps the sink from spinning against init-logd's one
+/// thread while it serves the boot, and is short beside the handover's tens
+/// of milliseconds, which the sink then follows from the oldest entry.
+const RESUBSCRIBE_PAUSE: Duration = Duration::from_millis(10);
 
 fn main() -> ExitCode
 {
@@ -65,7 +73,7 @@ fn main() -> ExitCode
         match follow_one(&mut follower, &mut reading, &mut sink, &mut call)
         {
             Ok(()) => (),
-            Err(e) if e.ends_instance() => (),
+            Err(e) if e.ends_instance() => std::thread::sleep(RESUBSCRIBE_PAUSE),
             Err(e) =>
             {
                 std::os::seraph::log!(error: "following logd failed ({e:?}); writing no log");

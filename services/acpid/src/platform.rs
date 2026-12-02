@@ -386,11 +386,11 @@ impl Host for Platform<'_>
             Kept::Kept | Kept::Repeat =>
             {}
             Kept::NotHotplug => std::os::seraph::log!(
-                debug: "Notify({}, {value:#x}) dropped: not a hotplug event",
+                debug: "{}: Notify({value:#x}) dropped: not a hotplug event",
                 path_text(path)
             ),
             Kept::NoMemory => std::os::seraph::log!(
-                warn: "Notify({}, {value:#x}) dropped: no memory to keep it",
+                warn: "{}: Notify({value:#x}) dropped: no memory to hold it",
                 path_text(path)
             ),
         }

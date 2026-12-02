@@ -428,12 +428,9 @@ fn do_reap(state: InitReapState, memmgr_ep: u64, ipc_buf: *mut u64)
 
     // 6. Summary line so the operator can confirm the reap actually ran.
     std::os::seraph::log!(
-        "init reaped: donated {} caps = {} pages ({} KiB) to memmgr; \
-         pool reclaim total {} pages",
+        "init reaped: donated_caps={} donated_pages={} pool_reclaim_pages={}",
         donated_caps,
         donated_pages,
-        // `donated_pages` is a sum of memmgr-reported page counts.
-        donated_pages.saturating_mul(4),
         pool_total,
     );
 }

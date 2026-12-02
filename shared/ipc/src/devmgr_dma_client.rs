@@ -33,7 +33,7 @@ impl core::fmt::Display for DmaError
     {
         match self
         {
-            Self::Call(err) => write!(f, "err={err:#x}"),
+            Self::Call(err) => write!(f, "err={err}"),
             Self::Refused(label) => write!(f, "label={label:#x}"),
         }
     }
@@ -216,12 +216,13 @@ mod tests
     use super::*;
 
     // Defect caught: a failed DMA mapping logged in its `Debug` form,
-    // whose error code and reply label are decimal, not hexadecimal
-    // (docs/coding-standards.md § Log Messages).
+    // whose reply label is decimal, not hexadecimal, or with its syscall
+    // error in hexadecimal, not its signed decimal (docs/coding-standards.md
+    // § Log Messages).
     #[test]
     fn a_dma_error_is_shown_in_the_log_form_of_its_value()
     {
-        assert_eq!(format!("{}", DmaError::Call(-5)), "err=0xfffffffffffffffb");
+        assert_eq!(format!("{}", DmaError::Call(-5)), "err=-5");
         assert_eq!(
             format!("{}", DmaError::Refused(devmgr_dma_errors::OUT_OF_RESOURCES)),
             format!("label={:#x}", devmgr_dma_errors::OUT_OF_RESOURCES)

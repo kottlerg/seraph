@@ -36,7 +36,7 @@ impl core::fmt::Display for ReadyError
     {
         match self
         {
-            Self::Call(err) => write!(f, "err={err:#x}"),
+            Self::Call(err) => write!(f, "err={err}"),
             Self::Refused(label) => write!(f, "label={label:#x}"),
         }
     }
@@ -100,7 +100,7 @@ pub enum ClassCallError
 }
 
 /// The form a log line gives the error, after the words of its event
-/// (docs/coding-standards.md § Log Messages): `err=0x…` for a failed call,
+/// (docs/coding-standards.md § Log Messages): `err=-5` for a failed call,
 /// `label=0x…` for devmgr's refusal, `no cap` for a `SUCCESS` reply
 /// without one.
 impl core::fmt::Display for ClassCallError
@@ -109,7 +109,7 @@ impl core::fmt::Display for ClassCallError
     {
         match self
         {
-            Self::Call(err) => write!(f, "err={err:#x}"),
+            Self::Call(err) => write!(f, "err={err}"),
             Self::Refused(label) => write!(f, "label={label:#x}"),
             Self::NoCap => f.write_str("no cap"),
         }
@@ -652,10 +652,7 @@ mod tests
     #[test]
     fn a_class_call_error_is_shown_in_the_log_form_of_its_value()
     {
-        assert_eq!(
-            format!("{}", ClassCallError::Call(-5)),
-            "err=0xfffffffffffffffb"
-        );
+        assert_eq!(format!("{}", ClassCallError::Call(-5)), "err=-5");
         assert_eq!(
             format!("{}", ClassCallError::Refused(devmgr_errors::WITHDRAWN)),
             format!("label={:#x}", devmgr_errors::WITHDRAWN)
@@ -664,15 +661,13 @@ mod tests
     }
 
     // Defect caught: a failed ready report logged in its `Debug` form,
-    // whose error code and reply label are decimal, not hexadecimal
-    // (docs/coding-standards.md § Log Messages).
+    // whose reply label is decimal, not hexadecimal, or with its syscall
+    // error in hexadecimal, not its signed decimal (docs/coding-standards.md
+    // § Log Messages).
     #[test]
     fn a_ready_error_is_shown_in_the_log_form_of_its_value()
     {
-        assert_eq!(
-            format!("{}", ReadyError::Call(-5)),
-            "err=0xfffffffffffffffb"
-        );
+        assert_eq!(format!("{}", ReadyError::Call(-5)), "err=-5");
         assert_eq!(
             format!("{}", ReadyError::Refused(devmgr_errors::INVALID_REQUEST)),
             format!("label={:#x}", devmgr_errors::INVALID_REQUEST)

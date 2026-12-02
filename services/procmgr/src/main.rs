@@ -399,7 +399,7 @@ pub fn register_with_memmgr(
         }
         if label != 0
         {
-            std::os::seraph::log!(warn: "memmgr refused the child's registration ({label})");
+            std::os::seraph::log!(warn: "memmgr refused the child's registration: label={label:#x}");
         }
         return process::MemmgrRegistration::NONE;
     }
@@ -453,7 +453,7 @@ pub fn memmgr_alloc_page(memmgr_send: u64, ipc_buf: *mut u64) -> Result<u64, u64
 {
     if memmgr_send == 0
     {
-        std::os::seraph::log!(warn: "alloc_page: memmgr_send=0");
+        std::os::seraph::log!(warn: "page alloc: no memmgr endpoint");
         return Err(procmgr_errors::OUT_OF_MEMORY);
     }
     let msg = IpcMessage::builder(memmgr_labels::REQUEST_MEMORY_CAPS)
@@ -465,14 +465,14 @@ pub fn memmgr_alloc_page(memmgr_send: u64, ipc_buf: *mut u64) -> Result<u64, u64
         Ok(r) => r,
         Err(e) =>
         {
-            std::os::seraph::log!(warn: "alloc_page: ipc_call err={}", e);
+            std::os::seraph::log!(warn: "page alloc: memmgr call failed: err={:#x}", e);
             return Err(procmgr_errors::OUT_OF_MEMORY);
         }
     };
     if reply.label != memmgr_errors::SUCCESS
     {
         std::os::seraph::log!(
-            warn: "alloc_page: memmgr label={} pool: total={} runs={} max={}",
+            warn: "page alloc refused: label={:#x} pool_total={} pool_runs={} pool_max={}",
             reply.label,
             reply.word(0),
             reply.word(1),
@@ -483,7 +483,7 @@ pub fn memmgr_alloc_page(memmgr_send: u64, ipc_buf: *mut u64) -> Result<u64, u64
     if reply.word(0) != 1
     {
         std::os::seraph::log!(
-            warn: "alloc_page: count={} caps={}",
+            warn: "page alloc: malformed memmgr reply: count={} caps={}",
             reply.word(0),
             reply.caps().len()
         );
@@ -2161,7 +2161,7 @@ fn refuse_unarmed_create(
         }
         HoldRefusal::NotFound =>
         {
-            std::os::seraph::log!(warn: "held-reclaim child missing from the table; refusing the create");
+            std::os::seraph::log!(warn: "held-reclaim child missing from the table");
         }
         HoldRefusal::NoToken =>
         {
@@ -2495,37 +2495,57 @@ fn handle_read_verified(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, r
         image::Shape::Contiguous,
     )
     .and_then(|buffer| {
-        let body_len = image::verify(ctx, buffer.bytes(), read.name, read.roles())
-            .map_err(|_| procmgr_errors::SIGNATURE_REFUSED)?
-            .body
-            .len();
+        let verified = image::verify(ctx, buffer.bytes(), read.name, read.roles())
+            .map_err(|_| procmgr_errors::SIGNATURE_REFUSED)?;
+        let (body_len, digest) = (verified.body.len(), verified.attrs.body_hash);
         let run = buffer.into_read_only()?;
-        Ok((body_len, run))
+        Ok((body_len, digest, run))
     });
     match result
     {
-        Ok((body_len, run)) =>
+        Ok((body_len, digest, run)) =>
         {
-            let answer = IpcMessage::builder(procmgr_errors::SUCCESS)
-                .word(0, body_len as u64)
-                .word(1, run.region)
-                .word(2, run.pages)
-                .cap(run.cap)
-                .build();
-            if !reply_now(reply, &answer, ctx.self_endpoint, ipc_buf)
-            {
-                // The cap stayed in procmgr's CSpace: the sender is gone or
-                // could not take it, so the run goes back to its account.
-                let _ = syscall::cap_delete(run.cap);
-                let msg = IpcMessage::builder(memmgr_labels::RELEASE_MEMORY_CAPS)
-                    .word(0, 1)
-                    .word(1, run.region)
-                    .build();
-                // SAFETY: ipc_buf is the registered IPC buffer page.
-                let _ = unsafe { ipc::ipc_call(memmgr.cap(), &msg, ipc_buf) };
-            }
+            reply_verified_run(body_len, &digest, &run, memmgr.cap(), ctx, ipc_buf, reply);
         }
         Err(code) => reply.set_status(code),
+    }
+}
+
+/// Reply to a `READ_VERIFIED` with the verified run `run`, whose body is
+/// `body_len` bytes long with the SHA-512 `digest`, moving its cap to the
+/// sender. A run the reply cannot deliver goes back to the sender's account,
+/// which `memmgr` names.
+fn reply_verified_run(
+    body_len: usize,
+    digest: &[u8; 64],
+    run: &image::ReadOnlyRun,
+    memmgr: u64,
+    ctx: &ProcmgrCtx,
+    ipc_buf: *mut u64,
+    reply: &mut Reply,
+)
+{
+    let answer = IpcMessage::builder(procmgr_errors::SUCCESS)
+        .word(0, body_len as u64)
+        .word(1, run.region)
+        .word(2, run.pages)
+        .words(
+            procmgr_labels::READ_VERIFIED_DIGEST_WORD,
+            &procmgr_labels::digest_words(digest),
+        )
+        .cap(run.cap)
+        .build();
+    if !reply_now(reply, &answer, ctx.self_endpoint, ipc_buf)
+    {
+        // The cap stayed in procmgr's CSpace: the sender is gone or could not
+        // take it, so the run goes back to its account.
+        let _ = syscall::cap_delete(run.cap);
+        let msg = IpcMessage::builder(memmgr_labels::RELEASE_MEMORY_CAPS)
+            .word(0, 1)
+            .word(1, run.region)
+            .build();
+        // SAFETY: ipc_buf is the registered IPC buffer page.
+        let _ = unsafe { ipc::ipc_call(memmgr, &msg, ipc_buf) };
     }
 }
 

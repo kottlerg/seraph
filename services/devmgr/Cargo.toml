@@ -26,6 +26,8 @@ firmware = { path = "firmware", package = "devmgr-firmware" }
 firmware-tables = { path = "../../shared/firmware-tables" }
 ipc = { path = "../../shared/ipc" }
 namespace-protocol = { path = "../../shared/namespace-protocol" }
+# The signed index of a drivers directory (`objsig::index`).
+objsig = { path = "../../shared/objsig" }
 # The `seraph` note owner and the driver note's type.
 process-abi = { path = "../../abi/process-abi" }
 # The registry's worker pool.

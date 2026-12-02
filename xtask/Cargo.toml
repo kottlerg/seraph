@@ -64,13 +64,15 @@ init-log-levels = { path = "../services/init/log-levels" }
 # svctest's fixture sets: `mkdisk --svctest` stages a set and writes its record
 # into the staged svctest recipe with the crate svctest checks the image with.
 svctest-fixtures = { path = "../services/svctest/fixtures" }
+# procmgr's verified-read bound (`procmgr_labels::READ_VERIFIED_MAX`), which
+# the pack holds each signed directory index to; and, for the qemu tests, the
+# `test-fault` fixture's role BAR lengths, which they check the test launch's
+# `pci-testdev` functions against.
+ipc = { path = "../shared/ipc" }
 
 [dev-dependencies]
 # The normalized exception codes crash_check's tests build reports with.
 syscall-abi = { path = "../abi/syscall" }
-# The `test-fault` fixture's role BAR lengths, which the qemu tests check the
-# test launch's `pci-testdev` functions against.
-ipc = { path = "../shared/ipc" }
 
 [lints]
 workspace = true

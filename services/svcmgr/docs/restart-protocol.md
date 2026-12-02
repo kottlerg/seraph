@@ -54,21 +54,24 @@ the same, so a death no observer reports is found by a resync (§ Death
 detection).
 
 The WaitSet holds the service endpoint (badge 0), every death queue
-(badge 1), and the Notification memmgr signals on a change of its pressure
-level (badge 2; § Decision tree, the memory wait), and svcmgr's death-queue
-set (`DeathSet`, the
+(badge 1), the Notification memmgr signals on a change of its pressure
+level (badge 2; § Decision tree, the memory wait), and the Notification the log sink signals once
+its console writers are open (badge 3;
+[service-definitions.md § Serial clients](service-definitions.md#serial-clients)). svcmgr's
+death-queue set (`DeathSet`, the
 [`shared/death-set`](../../../shared/death-set/README.md) crate, sized by
 [`src/death_queues.rs`](../src/death_queues.rs)) owns it: it starts with
-room for four members (two queues beside the endpoint and the Notification), and when the
+room for four members (one queue beside the endpoint and the two Notifications, the
+memory-pressure one and the log sink's open one), and when the
 queues fill it, svcmgr creates one with
 twice the members, up to `WAIT_SET_MAX_MEMBERS` (1024), moves every member
 across, and deletes the old one; the event loop waits on whichever is
-current, and every boot widens it once its queues pass the second. The kernel
+current, and every boot widens it once its queues pass the first. The kernel
 queues a member that is already ready when it is added, so the move loses no
 pending request or death post. A deleted sub-page wait set's bytes return to
 the runtime's pooled object-slab page; a page-sized set's (32 members or
 more) dedicated grant returns to memmgr through
-`std::os::seraph::object_slab_release`. Up to 1022 queues hold more nodes
+`std::os::seraph::object_slab_release`. Up to 1021 queues hold more nodes
 than svcmgr's `CSpace` has slots. On wakeup svcmgr drains every queue and
 routes each payload to its `ServiceEntry` via the correlator, then
 dispatches through [`restart::handle_death`](../src/restart.rs). The service

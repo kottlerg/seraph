@@ -3688,7 +3688,7 @@ fn open_output(st: &mut LogdState)
 /// Tell svcmgr, through its Notification `sink_open` (bootstrap slot 7), that
 /// the sinks are open: no init-logd writes the UART any more, so svcmgr may
 /// launch the services that write the console through the serial driver
-/// (`services/svcmgr/docs/service-definitions.md` § Launch order). Then drop
+/// (`services/svcmgr/docs/service-definitions.md` § Serial clients). Then drop
 /// the cap, which has no other use. `0` signals nothing.
 fn signal_sink_open(sink_open: u64)
 {

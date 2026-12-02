@@ -11580,7 +11580,7 @@ pub unsafe fn enter() -> !
     let tcb = unsafe { sched.dequeue_highest() };
     if tcb.is_null()
     {
-        crate::fatal("sched::enter: run queue empty — init TCB not enqueued");
+        crate::fatal("sched::enter: run queue empty");
     }
     // Disable interrupts before naming init the running thread, so no
     // interrupt runs between set_running's two stores, and before entering

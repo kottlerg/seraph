@@ -42,6 +42,7 @@ core/boot/
     ├── signing.rs              # Embedded trust store; signature verification of loaded objects
     ├── enrolment.rs            # Enrolled trust store in a UEFI variable; trust requests
     ├── rollback.rs             # The machine's security floor in a boot-services UEFI variable
+    ├── pstore.rs               # The persistent-store region; its base in a UEFI variable
     ├── secure_boot.rs          # The firmware's UEFI Secure Boot state, read and logged
     ├── boot_device.rs          # The boot device record: device-path walk and reduction
     └── arch/
@@ -187,9 +188,9 @@ The CPU state established at the kernel entry point is specified in
   IRQ descriptors, no PCI enumeration. Namespace evaluation and
   device-level assignment are userspace's responsibility. Extraction scope is in
   [core/boot/docs/firmware-parsing.md](docs/firmware-parsing.md).
-- **No boot menu.** The kernel, bundle, `nokaslr` knob, `mapredo` test knob and trust
-  request ESP paths are hardcoded and are the only files the bootloader opens, so there is no
-  boot configuration file beyond the two presence-only knobs
+- **No boot menu.** The kernel, bundle, `nokaslr` knob, `nopstore` knob, `mapredo` test knob
+  and trust request ESP paths are hardcoded and are the only files the bootloader opens, so there
+  is no boot configuration file beyond the three presence-only knobs
   ([core/boot/docs/elf-loading.md](docs/elf-loading.md) § File Paths). The one question the
   bootloader asks at the console is whether to apply a trust request no signature authorizes
   ([core/boot/docs/uefi-environment.md](docs/uefi-environment.md) § Console Input). There is no

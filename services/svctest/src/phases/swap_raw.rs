@@ -412,9 +412,8 @@ fn swap_raw_phase(caps: &Caps)
     buf.release();
     let end = settle_resident(authority, PHASE, Some(&baseline));
     std::os::seraph::log!(
-        "memmgr_swap_raw phase passed ({raw_count} chunks raw, one written and restored, one \
-         cancelled in flight, {written} written by swapd and faulted back, {} pages in no \
-         account against {} at the start)",
+        "memmgr_swap_raw: raw={raw_count} chunks swapd_written={written} chunks unaccounted={} \
+         pages start_unaccounted={} pages",
         end / PAGE_SIZE,
         baseline.unaccounted / PAGE_SIZE
     );

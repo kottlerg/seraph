@@ -687,7 +687,8 @@ jobs:
         # tester runs (xtask/README.md § `cargo xtask test`; docs/testing.md
         # § Coverage tiers): on usertest the terminal, wedge, shutdown,
         # signing, dma-confinement, rollback, enrolment, secureboot and
-        # storage-roles cases, and vmgenid on x86_64; on ktest the kaslr case;
+        # storage-roles cases, and vmgenid on x86_64; on ktest the kaslr and
+        # pstore cases;
         # svctest has none. Each case boots its bundle's image unstaged, but
         # for what the case stages itself, so the plain repack first
         # re-mirrors rootfs (dropping the staged

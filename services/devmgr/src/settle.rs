@@ -40,6 +40,7 @@ use firmware::roster::{
 };
 use ipc::IpcMessage;
 use ipc::recv_guard::RecvGuard;
+use ipc::serve::Reply;
 
 use crate::DeviceCatalog;
 
@@ -322,16 +323,15 @@ impl SettleBatch
                 watch,
                 catalog,
                 ipc_buf,
-                guard: RecvGuard::new(crate::recv_diag),
+                guard: RecvGuard::new(recv_pool::log_recv_failure),
+                reply: Reply::in_wait_set(),
                 on_other_death,
             };
             let end = roster::settle(&mut events, roster);
             let _ = deaths.remove_member(self.driver_ep);
             drop(timer);
             end.unwrap_or_else(|e| {
-                std::os::seraph::log!(
-                    warn: "settle: wait set failed (err={e}); pending not served"
-                );
+                std::os::seraph::log!(warn: "settle: wait set failed, err={e}");
                 SettleEnd::Settled
             })
         }
@@ -343,8 +343,7 @@ impl SettleBatch
         if reopen && let Err(e) = watch.open_jobs()
         {
             std::os::seraph::log!(
-                warn: "settle: job notification not re-added to the wait set (err={e}); \
-                 jobs wait for a death to wake the control thread"
+                warn: "settle: job notification not re-added to the wait set, err={e}"
             );
         }
         end
@@ -384,14 +383,12 @@ impl<'a> Timer<'a>
         )
         else
         {
-            std::os::seraph::log!(warn: "settle: timer notification not created; settle unbounded");
+            std::os::seraph::log!(warn: "settle unbounded: timer notification not created");
             return None;
         };
         if deaths.add_member(sig, WS_BADGE_TIMER).is_err()
         {
-            std::os::seraph::log!(
-                warn: "settle: timer not added to the wait set; settle unbounded"
-            );
+            std::os::seraph::log!(warn: "settle unbounded: timer not added to the wait set");
             let _ = syscall::cap_delete(sig);
             return None;
         }
@@ -399,7 +396,7 @@ impl<'a> Timer<'a>
         let Ok(copy) = syscall::cap_derive(sig, syscall::RIGHTS_ALL)
         else
         {
-            std::os::seraph::log!(warn: "settle: timer cap not derived; settle unbounded");
+            std::os::seraph::log!(warn: "settle unbounded: timer cap not derived");
             return None;
         };
         let spawned = std::thread::Builder::new().spawn(move || {
@@ -409,7 +406,7 @@ impl<'a> Timer<'a>
         });
         if spawned.is_err()
         {
-            std::os::seraph::log!(warn: "settle: timer thread not started; settle unbounded");
+            std::os::seraph::log!(warn: "settle unbounded: timer thread not started");
             let _ = syscall::cap_delete(copy);
             return None;
         }
@@ -434,6 +431,9 @@ struct BatchEvents<'a>
     catalog: &'a DeviceCatalog,
     ipc_buf: *mut u64,
     guard: RecvGuard,
+    /// The reply to the driver call last served, sent alone before the
+    /// loop's next wait, since no reply rides the wait set's wait.
+    reply: Reply,
     on_other_death: &'a mut dyn FnMut(DeathPost),
 }
 
@@ -465,7 +465,9 @@ impl<T> SettleEvents<T> for BatchEvents<'_>
             Ok(msg) =>
             {
                 self.guard.on_success();
-                serve_driver(&msg, roster, self.catalog, self.ipc_buf);
+                serve_driver(&msg, roster, self.catalog, &mut self.reply);
+                // SAFETY: ipc_buf is the registered IPC buffer.
+                unsafe { self.reply.flush(self.batch.driver_ep, self.ipc_buf) };
             }
             Err(e) => self.guard.on_failure(e),
         }
@@ -474,7 +476,7 @@ impl<T> SettleEvents<T> for BatchEvents<'_>
     fn on_death(&mut self, badge: u64, reason: u64)
     {
         std::os::seraph::log!(
-            warn: "settle: driver of device {} died before the batch settled (reason={:#x})",
+            warn: "settle: driver of device {} died before the batch settled, exit_reason={:#x}",
             badge,
             reason
         );
@@ -488,12 +490,12 @@ impl<T> SettleEvents<T> for BatchEvents<'_>
 
 /// Serve one driver call on the private endpoint: `QUERY_DEVICE_INFO` from
 /// the catalog, `DRIVER_READY` against `roster`, as the host-tested
-/// [`roster::answer_driver_call`] decides.
+/// [`roster::answer_driver_call`] decides, its answer set in `reply`.
 fn serve_driver<T>(
     msg: &IpcMessage,
     roster: &mut Roster<T>,
     catalog: &DeviceCatalog,
-    ipc_buf: *mut u64,
+    reply: &mut Reply,
 )
 {
     let labels = DriverLabels {
@@ -505,7 +507,7 @@ fn serve_driver<T>(
     {
         DriverReply::DeviceInfo =>
         {
-            crate::reply_device_info(catalog, msg, ipc_buf);
+            crate::reply_device_info(catalog, msg, reply);
             return;
         }
         DriverReply::VersionMismatch => ipc::devmgr_errors::LABEL_VERSION_MISMATCH,
@@ -513,5 +515,5 @@ fn serve_driver<T>(
         DriverReply::ReadyRefused => ipc::devmgr_errors::INVALID_REQUEST,
         DriverReply::UnknownLabel => ipc::devmgr_errors::UNKNOWN_OPCODE,
     };
-    crate::reply_status(code, ipc_buf);
+    reply.set_status(code);
 }

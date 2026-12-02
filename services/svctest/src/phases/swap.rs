@@ -1306,9 +1306,8 @@ fn swap_phase(caps: &Caps)
     let during = pool().evictions.saturating_sub(evictions);
     hog.fill_to_low();
     std::os::seraph::log!(
-        "{PHASE}: snapshot complete with the chunk at {evicted:#x} of the main region evicted, \
-         {during} evictions begun during it, its frames from a room of {room_pages} pages in \
-         {room_grants} grants"
+        "{PHASE}: snapshot with a chunk evicted, chunk={evicted:#x} evictions_during={during} \
+         room={room_pages} pages room_grants={room_grants}"
     );
 
     // The fixture reads everything while the hog holds the level.
@@ -1328,9 +1327,8 @@ fn swap_phase(caps: &Caps)
 
     let peaks = &hog.peaks;
     std::os::seraph::log!(
-        "memmgr_swap phase passed (store peak {} pages, swapped peak {} pages, hogged {} pages, \
-         {from_headroom} chunks restored from the headroom at CRITICAL, {} pages in no account \
-         against {} at the start)",
+        "memmgr_swap: peaks store={} swapped={} hogged={} pages, headroom_restores={from_headroom} \
+         unaccounted={} pages start_unaccounted={} pages",
         peaks.store,
         peaks.swapped,
         peaks.hogged,
@@ -1370,8 +1368,8 @@ fn require_swap_room(status: &Pool, want: u64)
         status.free_slots
     );
     std::os::seraph::log!(
-        "{PHASE}: {} swap slots free hold {room} pages of the {need} the phase must swap \
-         (reserve {reserve} pages, {promised} promised)",
+        "{PHASE}: swap room, free_slots={} room={room} pages need={need} pages reserve={reserve} \
+         pages promised={promised}",
         status.free_slots
     );
 }
@@ -1569,9 +1567,7 @@ pub(super) fn await_swapped(hog: &mut Hog, fixture: &mut Fixture, want: u64)
         if swapped >= want && status.swapped > 0 && status.store > 0
         {
             std::os::seraph::log!(
-                "{PHASE}: the fixture reports {:?} (its main region's swapped pages, its \
-                 node's charged and swapped pages); memmgr holds {} bytes swapped in a store of \
-                 {} bytes, reserve {} pages",
+                "{PHASE}: fixture counts {:?}, swapped={} bytes store={} bytes reserve={} pages",
                 line.trim(),
                 status.swapped,
                 status.store,

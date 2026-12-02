@@ -434,10 +434,12 @@ pub unsafe fn direct_map_page_present(virt: u64) -> bool;
 
 /// The access a user leaf PTE (from `translate_user_page`) grants, as
 /// `PageFlags`, or `None` when it is not present or not user-accessible.
-/// `readable` is always set on x86-64; `uncacheable` is set for a non-default
-/// memory type (PCD or PWT on x86-64, a PBMT other than PMA on RISC-V). The
-/// thread-memory copies (`AddressSpace::copy_user_bytes`) gate on it, and the
-/// page listing (`AddressSpace::list_pages`) reports it.
+/// `readable` is always set on x86-64; `cache` is the leaf's memory type
+/// (`memory_type_of`): on x86-64 PWT alone is `WriteThrough` and PCD, with or
+/// without PWT, `Uncacheable`; on RISC-V PBMT=NC is `WriteThrough` and IO, or
+/// the reserved encoding, `Uncacheable`. The thread-memory copies
+/// (`AddressSpace::copy_user_bytes`) refuse an `Uncacheable` leaf, and the page
+/// listing (`AddressSpace::list_pages`) reports that refusal.
 pub fn user_leaf_flags(pte: u64) -> Option<PageFlags>;
 
 /// The grant a user leaf PTE (from `translate_user_page`) records: the Write
@@ -466,12 +468,27 @@ Which paging and TLB features each architecture requires, and which it uses oppo
 is specified in [platform-requirements.md](../../../docs/platform-requirements.md) § x86-64
 Classification and § riscv64 Classification.
 
-`PageFlags` (`mm::paging`) is an architecture-neutral bitfield with fields `readable`,
-`writable`, `executable`, and `uncacheable`. `readable` is meaningful only on RISC-V (x86-64
-has no read-disable bit); `uncacheable` selects the device memory type explicitly on both
-architectures — PCD|PWT (strong UC) on x86-64, Svpbmt PBMT=IO on RISC-V — so MMIO
-attributes do not depend on platform PMAs. Phase 3 maps the kernel's own x86-64 MMIO pages
-(the xAPIC and I/O APIC registers) `uncacheable` in the direct map: a 2 MiB direct-map chunk
+`PageFlags` (`mm::paging`) is an architecture-neutral record with fields `readable`,
+`writable`, `executable`, and `cache`, a `CacheMode`. `readable` is meaningful only on RISC-V
+(x86-64 has no read-disable bit). `cache` selects the leaf's memory type explicitly on both
+architectures, so the type does not depend on platform PMAs (`memory_type_bits` on x86-64,
+`encoding::pbmt_bits` on RISC-V):
+
+| `CacheMode` | x86-64 | RISC-V | Used for |
+|---|---|---|---|
+| `WriteBack` | neither PWT nor PCD (PAT entry 0, WB) | PBMT=PMA | RAM |
+| `WriteThrough` | PWT (PAT entry 1, WT) | PBMT=NC | the persistent-store region |
+| `Uncacheable` | PCD and PWT (PAT entry 3, strong UC) | PBMT=IO | device memory |
+
+`WriteThrough` makes every store reach memory as it is made, so a warm reset, which keeps RAM
+and drops the caches, keeps it: x86-64 WT caches reads and writes stores through; RISC-V NC is
+non-cacheable main memory, idempotent and weakly ordered, whose reads are uncached too. The x86-64
+column holds because every CPU is held to `cpu::PAT_LAYOUT`, the power-on layout
+(`cpu::establish_memory_types`, § `cpu`). A RAM frame's type is the frame's own:
+`PageFlags::for_frame` gives `WriteThrough` inside the persistent-store region and `WriteBack`
+elsewhere (`mm::pstore::cache_mode`), for the direct map and for every user mapping, since one
+frame mapped under two types is undefined on x86-64. Phase 3 maps the kernel's own x86-64 MMIO
+pages (the xAPIC and I/O APIC registers) `Uncacheable` in the direct map: a 2 MiB direct-map chunk
 holding one is mapped as 4 KiB pages, the MMIO pages strong UC and the rest write-back, so
 their memory type does not depend on the firmware's MTRRs. The riscv64 APLIC, IMSIC and UART stay in
 the large-page direct map and take their device memory type from the platform PMAs
@@ -818,6 +835,21 @@ CS-keyed stubs do not depend on it. `FSGSBASE` is classified unsupported in
 ```rust
 /// The 0-based logical CPU index used by arch-neutral code (`PerCpuData::cpu_id`).
 pub fn current_cpu() -> u32;
+
+/// Hold this CPU, the logical CPU `cpu`, to the memory types the paging
+/// encoders select (§ `paging`), before it touches a page through a leaf of
+/// another type than write-back. x86-64 reads IA32_PAT and, when it is not
+/// `PAT_LAYOUT`, writes it by the SDM sequence (CR0.CD set with NW clear,
+/// `wbinvd`, a TLB flush, the write, `wbinvd` and a TLB flush again, CR0
+/// restored); a value that does not read back prints
+/// "FATAL: pat: IA32_PAT write not kept, cpu=<k> value=<v>" and halts. RISC-V
+/// does nothing: Svpbmt encodes the type in the leaf. The BSP calls it in
+/// Phase 1, each AP in `kernel_entry_ap` right after it loads the IDT.
+pub unsafe fn establish_memory_types(cpu: u32);
+
+/// x86-64: the IA32_PAT value every CPU is held to, the power-on layout
+/// (WB, WT, UC-, UC in entries 0 to 3 and again in 4 to 7).
+pub const PAT_LAYOUT: u64 = 0x0007_0406_0007_0406;
 
 /// The core key of logical CPU `cpu`, called on that CPU: equal for exactly the logical CPUs
 /// that share one core. x86-64 shifts the x2APIC ID right by the SMT level's shift from CPUID

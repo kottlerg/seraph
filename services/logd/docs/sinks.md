@@ -167,9 +167,10 @@ each in its format, and writes it to its output.
 
 ### Cursor and order
 
-- A receive worker retains an entry under the state lock and replies; it renders, writes and waits
-  for nothing. A sink's writer copies the next entry above its cursor out of the history, with its
-  slot's name, under the state lock, renders it outside every lock, and writes it.
+- The owner thread retains an entry and replies; it renders, writes and waits for nothing. A sink's
+  writer asks the owner for the next entry above its cursor, which the owner copies out of the
+  history, with its slot's name, into a buffer the writer lends it; the writer renders it outside
+  the owner and writes it.
 - Every sink writes in `seq` order. Lines of different senders therefore reach every output in
   one order, the order the history holds them in.
 - A sink whose cursor's next `seq` is no longer in the history counts the missing entries as
@@ -227,8 +228,8 @@ drop line to its own output in its own format.
 ### Device sinks
 
 Device sinks run inside logd, each with its own writer thread, the only logd thread that calls its
-driver. A device sink whose writer cannot be spawned is written inline by the thread that retains
-each entry, each write bounded by `SINK_STALL_MS`.
+driver. A device sink whose writer cannot be spawned is absent: it writes nothing and holds
+nobody, and the failure is logged at warn.
 
 | Sink | Level | Format | Pace | Backlog | Relayed | Colour |
 |---|---|---|---|---|---|---|
@@ -377,7 +378,7 @@ reads its entry from its own recipe (§ External sinks): `DISK` from logdisk's.
   level applies from the handover on, and serial does not show the `relayed` entries init-logd
   wrote.
 - The settings live in logd's state, one `SinkSettings` per device sink (`LogdState::settings`,
-  under the state lock), the defaults with the recipe's entry applied at start. A sink's writer
+  held by the owner thread), the defaults with the recipe's entry applied at start. A sink's writer
   reads them at each entry it takes, so a change there applies from the next entry on; `SINK_SET`
   changes them there, through the same parser.
 - `SINK_SET` (§ Queries, follow and control) changes a setting for the life of the logd instance; a
@@ -501,9 +502,9 @@ message longer than the transport carries is cut at a character boundary of MSG.
   `log_sink`).
 - A helper thread of logd calls `timed_labels::GET_WALL_TIME` once, with no bound, and stores the
   boot wall offset, the wall time less the uptime of the same instant (`read_wall_clock`), then
-  deletes the SEND. timed answers from memory; its own log calls are served by logd's receive
-  workers, which wait on no call of logd's, so the call cannot deadlock. No receive worker and not
-  the main thread calls timed.
+  deletes the SEND. timed answers from memory; its own log calls are served by logd's owner
+  thread, which waits on no call of logd's, so the call cannot deadlock. Neither the owner thread
+  nor the main thread calls timed.
 - On the answer, logd logs one notice line giving the wall time and the uptime it corresponds to,
   so every uptime in a capture converts:
   `[    3.201440] NOTICE [logd] wall clock 2026-11-25T09:01:11Z at uptime 3.201440`.
@@ -572,11 +573,11 @@ waits on no sink's progress for a sender.
 *Built (#1494; [ipc-interface.md](ipc-interface.md) § Queries, § Subscriptions, § Sink control;
 the instance number in `QUERY_SLOTS` rows, #1492), but for the previous slots (#1498).*
 
-All of these are answered by a receive worker from logd's state under the state lock, with no call
+All of these are answered by the owner thread from logd's state, with no call
 out, as the queries are today.
 
 All of these are served on SENDs that may carry `GRANT`, so any holder can move logd any
-capability with any label. A receive worker deletes every capability that arrives with a message,
+capability with any label. The owner thread deletes every capability that arrives with a message,
 whatever its label, but the two a `LOG_SUBSCRIBE` it accepts keeps, so no sender can fill logd's
 capability space.
 

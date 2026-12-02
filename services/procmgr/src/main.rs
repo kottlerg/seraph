@@ -189,9 +189,13 @@ fn main() -> !
         syscall::thread_exit();
     }
 
-    let pool = recv_pool::RecvPool::new(boot.service_ep, recv_diag, move |req, buf, reply| {
-        dispatch_ipc(req, buf.as_ptr(), ctx, reply);
-    });
+    let pool = recv_pool::RecvPool::new(
+        boot.service_ep,
+        recv_pool::log_recv_failure,
+        move |req, buf, reply| {
+            dispatch_ipc(req, buf.as_ptr(), ctx, reply);
+        },
+    );
     // The main thread is the last worker, so a failed spawn leaves at least
     // one serving.
     if let Err(e) = pool.spawn("procmgr-recv", RECV_WORKERS - 1)
@@ -227,7 +231,7 @@ fn reap_loop(ctx: &ProcmgrCtx) -> !
     // replacement of the wait set cancels (`Interrupted`, or
     // `InvalidCapability` for a wait that began after the delete) counts
     // once, and the next pass reads the new set.
-    let mut guard = ipc::recv_guard::RecvGuard::new(recv_diag);
+    let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
     let mut batch: Vec<syscall::DeathEvent> = Vec::new();
     loop
     {
@@ -465,7 +469,7 @@ pub fn memmgr_alloc_page(memmgr_send: u64, ipc_buf: *mut u64) -> Result<u64, u64
         Ok(r) => r,
         Err(e) =>
         {
-            std::os::seraph::log!(warn: "page alloc: memmgr call failed: err={:#x}", e);
+            std::os::seraph::log!(warn: "page alloc: memmgr call failed: err={e}");
             return Err(procmgr_errors::OUT_OF_MEMORY);
         }
     };
@@ -638,23 +642,6 @@ fn hold_cspace_headroom(self_cspace: u64) -> process_table::Headroom
     else
     {
         process_table::Headroom::Short
-    }
-}
-
-/// `RecvGuard` diagnostic hook: one line at the start of a failure streak,
-/// one more before the fatal exit.
-fn recv_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
-{
-    match stage
-    {
-        ipc::recv_guard::RecvFailureStage::First =>
-        {
-            std::os::seraph::log!(warn: "recv loop failing (err={err}); backing off");
-        }
-        ipc::recv_guard::RecvFailureStage::Fatal =>
-        {
-            std::os::seraph::log!(error: "recv loop wedged (err={err}); exiting");
-        }
     }
 }
 
@@ -916,7 +903,7 @@ pub(crate) fn release_caps(caps: &[u64])
 /// caps past `caps[0]`.
 ///
 /// It writes no log line: the registering logd waits on this reply before its
-/// receive workers take the log endpoint.
+/// owner thread takes the log endpoint.
 fn handle_register_death_eq(req: &IpcMessage, reply: &mut Reply)
 {
     let caps = req.caps();

@@ -151,7 +151,6 @@ fn heap_commit_phase(caps: &Caps)
         children_reclaimed(children, "the heap-commit hog");
     });
     crate::phases::memmgr::ram_accounted_identity_phase(caps);
-    std::os::seraph::log!("memmgr_heap_commit phase passed");
 }
 
 /// memmgr's `QUERY_POOL_STATUS` free total, promised total and growth floor

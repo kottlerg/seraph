@@ -50,6 +50,9 @@ pub const ALLOCATE_ANY_PAGES: u32 = 0;
 /// Allocate pages at or below a specified maximum physical address
 /// (`AllocateMaxAddress`). Referenced only by `allocate_typed_max_addr`.
 pub const ALLOCATE_MAX_ADDRESS: u32 = 1;
+/// Allocate pages at exactly a specified physical address
+/// (`AllocateAddress`). Referenced only by [`allocate_pages_at`].
+pub const ALLOCATE_ADDRESS: u32 = 2;
 
 /// Memory type used for every bootloader allocation but the x86-64 LA57
 /// toggle page ([`allocate_code_pages_max_addr`]).
@@ -1026,6 +1029,43 @@ pub unsafe fn allocate_pages(bs: *mut EfiBootServices, count: usize) -> Result<u
         return Err(BootError::OutOfMemory);
     }
     Ok(addr)
+}
+
+/// Allocate `count` pages at exactly the `phys` physical address
+/// (`AllocateAddress`), as `EfiLoaderData`: the persistent-store region at the
+/// base an earlier boot recorded (`crate::pstore`).
+///
+/// # Errors
+/// The status the firmware refused the allocation with: the range is in use,
+/// is not RAM, or does not exist.
+///
+/// # Safety
+/// `bs` must be a valid pointer to UEFI boot services (before
+/// `ExitBootServices`).
+pub unsafe fn allocate_pages_at(
+    bs: *mut EfiBootServices,
+    phys: u64,
+    count: usize,
+) -> Result<(), EfiStatus>
+{
+    let mut addr: u64 = phys;
+    // SAFETY: `bs` points to valid boot services (caller contract), so the `allocate_pages` entry
+    // is readable.
+    let allocate_pages_fn = unsafe { (*bs).allocate_pages };
+    // SAFETY: bs is valid; addr is an in-out parameter holding the address.
+    let status = unsafe {
+        allocate_pages_fn(
+            ALLOCATE_ADDRESS,
+            EFI_LOADER_DATA,
+            count,
+            core::ptr::addr_of_mut!(addr),
+        )
+    };
+    if status != EFI_SUCCESS
+    {
+        return Err(status);
+    }
+    Ok(())
 }
 
 /// Allocate `count` pages lying wholly at or below the `max_phys` physical

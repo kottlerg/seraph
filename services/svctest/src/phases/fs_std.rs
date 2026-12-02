@@ -109,7 +109,6 @@ pub fn std_write_phase(_: &Caps)
     let got = std::fs::read(path).expect("std::fs::read");
     assert_eq!(&got[..], b"hello std::fs");
     std::fs::remove_file(path).expect("cleanup");
-    std::os::seraph::log!("std_write phase passed");
 }
 
 pub fn std_create_phase(_: &Caps)
@@ -125,7 +124,6 @@ pub fn std_create_phase(_: &Caps)
     let got = std::fs::read(path).expect("readback");
     assert_eq!(&got[..], b"create-data");
     std::fs::remove_file(path).expect("cleanup");
-    std::os::seraph::log!("std_create phase passed");
 }
 
 pub fn std_truncate_phase(_: &Caps)
@@ -146,7 +144,6 @@ pub fn std_truncate_phase(_: &Caps)
     assert_eq!(got.len(), 5, "size must reflect post-truncate length");
     assert_eq!(&got[..], b"short");
     std::fs::remove_file(path).expect("cleanup");
-    std::os::seraph::log!("std_truncate phase passed");
 }
 
 pub fn std_append_phase(_: &Caps)
@@ -165,7 +162,6 @@ pub fn std_append_phase(_: &Caps)
     let got = std::fs::read(path).expect("readback");
     assert_eq!(&got[..], b"head tail");
     std::fs::remove_file(path).expect("cleanup");
-    std::os::seraph::log!("std_append phase passed");
 }
 
 pub fn std_mkdir_remove_phase(_: &Caps)
@@ -181,7 +177,6 @@ pub fn std_mkdir_remove_phase(_: &Caps)
     assert_eq!(err.kind(), std::io::ErrorKind::DirectoryNotEmpty);
     std::fs::remove_file(f).expect("remove inner");
     std::fs::remove_dir(d).expect("remove now-empty dir");
-    std::os::seraph::log!("std_mkdir_remove phase passed");
 }
 
 pub fn std_rename_phase(_: &Caps)
@@ -199,7 +194,6 @@ pub fn std_rename_phase(_: &Caps)
     let got = std::fs::read(b).expect("read new name");
     assert_eq!(&got[..], b"renameme");
     std::fs::remove_file(b).expect("cleanup");
-    std::os::seraph::log!("std_rename phase passed");
 }
 
 /// Leaf length that passes `validate_name` on its own while two such names
@@ -220,7 +214,6 @@ pub fn std_rename_names_too_long_phase(_: &Caps)
         std::io::ErrorKind::InvalidFilename,
         "oversize rename pair must surface as InvalidFilename, got {err:?}"
     );
-    std::os::seraph::log!("std_rename_names_too_long phase passed");
 }
 
 pub fn std_remove_dir_all_phase(_: &Caps)
@@ -246,7 +239,6 @@ pub fn std_remove_dir_all_phase(_: &Caps)
         std::fs::read(f2).is_err(),
         "leaf.bin must be gone after remove_dir_all"
     );
-    std::os::seraph::log!("std_remove_dir_all phase passed");
 }
 
 pub fn std_bulk_write_phase(_: &Caps)
@@ -274,7 +266,6 @@ pub fn std_bulk_write_phase(_: &Caps)
         assert_eq!(b, u8::try_from(i & 0xFF).unwrap_or(0), "byte {i} mismatch");
     }
     std::fs::remove_file(path).expect("cleanup");
-    std::os::seraph::log!("std_bulk_write phase passed");
 }
 
 /// Frame-path writes (over 504 bytes) [`std_frame_write_pool_phase`] and
@@ -458,9 +449,8 @@ pub fn std_frame_write_pool_phase(_: &Caps)
          writes: {written} pages)"
     );
     std::os::seraph::log!(
-        "std_frame_write_pool phase passed (charge {base} pages, {written} after the writes, \
-         {rechecks} rechecks; write-frame memmgr calls {calls_written} for the writes, \
-         {calls_dropped} with the drop)"
+        "std_frame_write_pool: charge base={base} written={written} pages, rechecks={rechecks} \
+         frame_calls_written={calls_written} frame_calls_dropped={calls_dropped}"
     );
 }
 
@@ -510,8 +500,8 @@ pub fn std_frame_write_past_deadline_phase(_: &Caps)
          after the writes: {written} pages)"
     );
     std::os::seraph::log!(
-        "std_frame_write_past_deadline phase passed (charge {base} pages, {written} after the \
-         writes, {rechecks} rechecks)"
+        "std_frame_write_past_deadline: charge base={base} written={written} pages, \
+         rechecks={rechecks}"
     );
 }
 
@@ -562,7 +552,6 @@ pub fn std_read_dir_phase(_: &Caps)
     assert!(saw_a && saw_b && saw_sub, "missing entries");
 
     std::fs::remove_dir_all(d).expect("cleanup");
-    std::os::seraph::log!("std_read_dir phase passed");
 }
 
 pub fn std_metadata_phase(_: &Caps)
@@ -584,7 +573,6 @@ pub fn std_metadata_phase(_: &Caps)
     assert!(!std::fs::exists("/data/svctest/__definitely_not_here__").expect("exists missing"));
 
     std::fs::remove_file(f).expect("cleanup");
-    std::os::seraph::log!("std_metadata phase passed");
 }
 
 #[expect(
@@ -645,8 +633,6 @@ pub fn std_open_options_invalid_phase(_: &Caps)
         create_new_no_write.unwrap_err().kind(),
         std::io::ErrorKind::InvalidInput
     );
-
-    std::os::seraph::log!("std_open_options_invalid phase passed");
 }
 
 /// Badge of the spawner's stop SEND on the fake fs endpoint.
@@ -804,7 +790,6 @@ pub fn std_release_matched_by_open_phase(_: &Caps)
         "a repeated release of a stalled cookie waited again ({repeat_rtt:?} after \
          {first_rtt:?})"
     );
-    std::os::seraph::log!("std_release_matched_by_open phase passed");
 }
 
 /// `release-child`: open `/a` and `/b` from the fake fs root its spawner
@@ -1191,7 +1176,6 @@ pub fn std_frame_write_interrupted_phase(_: &Caps)
         "each FS_WRITE_MEMORY's page must hold that write's bytes and zeros after them"
     );
     assert_eq!(report.closes, 1, "the File's drop must send one FS_CLOSE");
-    std::os::seraph::log!("std_frame_write_interrupted phase passed");
 }
 
 /// `write-child`: open `/a` for writing from the fake fs root its spawner

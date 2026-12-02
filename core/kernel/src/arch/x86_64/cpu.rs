@@ -487,11 +487,11 @@ pub unsafe fn enable_smep_smap()
     let umip_present = (ecx >> 2) & 1 != 0;
     if !smep_present
     {
-        crate::fatal("SMEP not supported by CPU — required");
+        crate::fatal("SMEP not supported by CPU");
     }
     if !smap_present
     {
-        crate::fatal("SMAP not supported by CPU — required");
+        crate::fatal("SMAP not supported by CPU");
     }
     // Bit 20 = SMEP, bit 21 = SMAP.
     let mut cr4 = (read_cr4() & !CR4_USER_CONTROLS_DENIED) | (1 << 20) | (1 << 21);
@@ -703,81 +703,63 @@ pub unsafe fn verify_baseline()
         // x86-64-v3 instruction baseline.
         (
             basic & (1 << 28) != 0,
-            "AVX not supported by CPU — required (x86-64-v3)",
+            "AVX not supported by CPU, required by x86-64-v3",
         ),
         (
             structured & (1 << 5) != 0,
-            "AVX2 not supported by CPU — required (x86-64-v3)",
+            "AVX2 not supported by CPU, required by x86-64-v3",
         ),
         (
             basic & (1 << 12) != 0,
-            "FMA not supported by CPU — required (x86-64-v3)",
+            "FMA not supported by CPU, required by x86-64-v3",
         ),
         (
             structured & (1 << 3) != 0,
-            "BMI1 not supported by CPU — required (x86-64-v3)",
+            "BMI1 not supported by CPU, required by x86-64-v3",
         ),
         (
             structured & (1 << 8) != 0,
-            "BMI2 not supported by CPU — required (x86-64-v3)",
+            "BMI2 not supported by CPU, required by x86-64-v3",
         ),
         (
             basic & (1 << 22) != 0,
-            "MOVBE not supported by CPU — required (x86-64-v3)",
+            "MOVBE not supported by CPU, required by x86-64-v3",
         ),
         (
             basic & (1 << 29) != 0,
-            "F16C not supported by CPU — required (x86-64-v3)",
+            "F16C not supported by CPU, required by x86-64-v3",
         ),
         (
             basic & (1 << 23) != 0,
-            "POPCNT not supported by CPU — required (x86-64-v3)",
+            "POPCNT not supported by CPU, required by x86-64-v3",
         ),
         (
             basic & (1 << 13) != 0,
-            "CMPXCHG16B not supported by CPU — required (x86-64-v3)",
+            "CMPXCHG16B not supported by CPU, required by x86-64-v3",
         ),
         (
             ext.2 & (1 << 5) != 0,
-            "LZCNT not supported by CPU — required (x86-64-v3)",
+            "LZCNT not supported by CPU, required by x86-64-v3",
         ),
         (
             basic & (1 << 26) != 0,
-            "XSAVE not supported by CPU — required (x86-64-v3)",
+            "XSAVE not supported by CPU, required by x86-64-v3",
         ),
         // Privilege and W^X substrate.
-        (
-            ext.3 & (1 << 29) != 0,
-            "long mode not supported by CPU — required",
-        ),
-        (
-            ext.3 & (1 << 11) != 0,
-            "SYSCALL not supported by CPU — required",
-        ),
-        (ext.3 & (1 << 20) != 0, "NX not supported by CPU — required"),
+        (ext.3 & (1 << 29) != 0, "long mode not supported by CPU"),
+        (ext.3 & (1 << 11) != 0, "SYSCALL not supported by CPU"),
+        (ext.3 & (1 << 20) != 0, "NX not supported by CPU"),
         // Supervisor isolation.
-        (
-            structured & (1 << 7) != 0,
-            "SMEP not supported by CPU — required",
-        ),
-        (
-            structured & (1 << 20) != 0,
-            "SMAP not supported by CPU — required",
-        ),
+        (structured & (1 << 7) != 0, "SMEP not supported by CPU"),
+        (structured & (1 << 20) != 0, "SMAP not supported by CPU"),
         // Topology enumeration.
         (
             max_leaf >= 0x0B,
-            "CPUID topology leaf 0x0B not supported by CPU — required",
+            "CPUID topology leaf 0x0B not supported by CPU",
         ),
         // Hardware entropy sources.
-        (
-            basic & (1 << 30) != 0,
-            "RDRAND not supported by CPU — required",
-        ),
-        (
-            structured & (1 << 18) != 0,
-            "RDSEED not supported by CPU — required",
-        ),
+        (basic & (1 << 30) != 0, "RDRAND not supported by CPU"),
+        (structured & (1 << 18) != 0, "RDSEED not supported by CPU"),
     ];
     for (present, feature) in checks
     {
@@ -799,6 +781,95 @@ pub unsafe fn verify_baseline()
 /// no-op in host unit tests.
 #[cfg(test)]
 pub unsafe fn verify_baseline() {}
+
+// ── Memory types (PAT) ────────────────────────────────────────────────────────
+
+/// `IA32_PAT`: the eight memory types a leaf's PAT, PCD and PWT bits select.
+#[cfg(not(test))]
+const IA32_PAT: u32 = 0x277;
+
+/// The `IA32_PAT` layout the paging encoders select from
+/// (`paging::memory_type_bits`), the value the architecture gives it at
+/// power-on and reset: entries 0 to 3 are WB (6), WT (4), UC- (7) and UC (0),
+/// and entries 4 to 7 repeat them.
+pub const PAT_LAYOUT: u64 = 0x0007_0406_0007_0406;
+
+/// Hold this CPU's `IA32_PAT` to [`PAT_LAYOUT`], so a leaf's PWT and PCD
+/// bits select the memory type the kernel encoded on every CPU, whatever the
+/// firmware left there. A CPU that already holds it is left as it is;
+/// another is rewritten by the sequence the Intel SDM (Vol. 3A, Memory Cache
+/// Control, Programming the PAT) gives for a memory-type change (caching disabled, caches written back and
+/// invalidated, TLBs flushed with global entries, and both again after the
+/// write), and the boot halts naming the CPU `cpu` when the value does not
+/// read back.
+///
+/// # Safety
+/// Ring 0 on the CPU `cpu` names, with interrupts disabled, once, before it
+/// touches a page through a leaf with PWT or PCD set.
+#[cfg(not(test))]
+pub unsafe fn establish_memory_types(cpu: u32)
+{
+    /// `CR0.CD` (cache disable).
+    const CR0_CD: u64 = 1 << 30;
+    /// `CR0.NW` (not write-through).
+    const CR0_NW: u64 = 1 << 29;
+    /// `CR4.PGE` (global pages); a write that changes it flushes every TLB
+    /// entry, global ones and those of every PCID included.
+    const CR4_PGE: u64 = 1 << 7;
+
+    // SAFETY: ring 0 per the caller; IA32_PAT exists on every x86-64 CPU.
+    if unsafe { read_msr(IA32_PAT) } == PAT_LAYOUT
+    {
+        return;
+    }
+    let cr0 = super::fpu::read_cr0();
+    let cr4 = read_cr4();
+    let flush_tlb = || {
+        if cr4 & CR4_PGE != 0
+        {
+            // SAFETY: clearing PGE changes only which translations are
+            // cached.
+            unsafe { write_cr4(cr4 & !CR4_PGE) };
+            // SAFETY: restores the CR4 this function read.
+            unsafe { write_cr4(cr4) };
+        }
+        else
+        {
+            // SAFETY: a CR3 reload with its own value only drops cached
+            // translations.
+            unsafe { super::paging::flush_tlb_all() };
+        }
+    };
+    // SAFETY: ring 0 with interrupts disabled (caller); caching is disabled
+    // only across the write and restored after it.
+    unsafe { super::fpu::write_cr0((cr0 | CR0_CD) & !CR0_NW) };
+    // SAFETY: ring 0; `wbinvd` writes every dirty line back before it
+    // invalidates, so no store is lost.
+    unsafe { core::arch::asm!("wbinvd", options(nostack, preserves_flags)) };
+    flush_tlb();
+    // SAFETY: ring 0; PAT_LAYOUT holds only valid memory-type encodings.
+    unsafe { write_msr(IA32_PAT, PAT_LAYOUT) };
+    // SAFETY: as for the first `wbinvd`.
+    unsafe { core::arch::asm!("wbinvd", options(nostack, preserves_flags)) };
+    flush_tlb();
+    // SAFETY: restores the CR0 this function read.
+    unsafe { super::fpu::write_cr0(cr0) };
+    // SAFETY: as for the first read.
+    let kept = unsafe { read_msr(IA32_PAT) };
+    if kept != PAT_LAYOUT
+    {
+        crate::kprintln_direct!(
+            "FATAL: pat: IA32_PAT write not kept, cpu={} value={:#x}",
+            cpu,
+            kept
+        );
+        halt_loop();
+    }
+}
+
+/// Test-build stub: `IA32_PAT` is a privileged register.
+#[cfg(test)]
+pub unsafe fn establish_memory_types(_cpu: u32) {}
 
 /// Make instruction fetch on every CPU see the stores made before the call
 /// (`mm::icache::sync_user_code`). Nothing to do on x86-64: instruction fetch

@@ -311,9 +311,7 @@ fn driver_argv_env(name: &[u8]) -> Option<ArgvEnvCap>
         Ok(argv_env) => argv_env,
         Err(e) =>
         {
-            std::os::seraph::log!(
-                warn: "driver spawn: argv and env not built ({e}); driver unnamed, logs at info"
-            );
+            std::os::seraph::log!(warn: "driver spawn: argv and env not built, err={e}");
             None
         }
     }
@@ -503,7 +501,7 @@ fn serve_list_round(
         Err(ipc::bootstrap::ServeFailure::ChildDied(reason)) =>
         {
             std::os::seraph::log!(
-                warn: "driver died during its bootstrap (exit reason {reason:#x}); bind abandoned"
+                warn: "driver died during its bootstrap, exit_reason={reason:#x}"
             );
             false
         }
@@ -678,7 +676,7 @@ pub fn spawn_bound_driver(config: &BoundSpawnConfig, ipc_buf: *mut u64) -> Drive
     let Ok(reply) = reply
     else
     {
-        std::os::seraph::log!(warn: "driver create ipc_call failed");
+        std::os::seraph::log!(warn: "driver create call failed");
         // A call refused before delivery moved no cap, so the badged creator
         // is still devmgr's; after delivery its handle is stale and the
         // delete fails closed.
@@ -691,14 +689,14 @@ pub fn spawn_bound_driver(config: &BoundSpawnConfig, ipc_buf: *mut u64) -> Drive
     if reply.label == procmgr_errors::SIGNATURE_REFUSED
     {
         std::os::seraph::log!(
-            warn: "{}: signature refused; not started",
+            warn: "{}: not started, signature refused",
             core::str::from_utf8(name).unwrap_or("driver")
         );
         return DriverSpawn::Refused(reply.label);
     }
     if reply.label != 0
     {
-        std::os::seraph::log!(warn: "driver create failed ({:#x})", reply.label);
+        std::os::seraph::log!(warn: "driver create failed, err={}", reply.label);
         return DriverSpawn::Refused(reply.label);
     }
 
@@ -863,6 +861,6 @@ pub fn spawn_bound_driver(config: &BoundSpawnConfig, ipc_buf: *mut u64) -> Drive
         std::os::seraph::log!(warn: "driver death observer bind failed");
         return DriverSpawn::Unbootstrapped(child_guard.keep_held());
     }
-    std::os::seraph::log!("driver started");
+    std::os::seraph::log!(debug: "driver started");
     DriverSpawn::Bootstrapped(child_guard.keep_held())
 }

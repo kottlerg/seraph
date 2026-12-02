@@ -674,7 +674,7 @@ const FDT_MAGIC: u32 = 0xd00d_feed;
 const FDT_SIZE_PREFIX: usize = 8;
 
 /// Size of the version-17 FDT header; no valid blob is smaller.
-const FDT_HEADER_BYTES: u64 = 40;
+pub(crate) const FDT_HEADER_BYTES: u64 = 40;
 
 /// Why `BootInfo.device_tree` does not name a usable blob.
 #[derive(Debug, PartialEq, Eq)]
@@ -772,7 +772,7 @@ fn dtb_fatal(phys: u64, err: &DtbError) -> !
             );
         }
     }
-    crate::fatal("Phase 3: BootInfo.device_tree names no valid FDT blob")
+    crate::fatal("BootInfo.device_tree names no valid FDT blob")
 }
 
 // ── Alignment utilities ───────────────────────────────────────────────────────

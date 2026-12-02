@@ -480,12 +480,16 @@ pub fn memory_write_source_check(
 /// whose user leaf grants `leaf` and names the frame at `phys`, through the
 /// direct map, which covers RAM below `ram_top`.
 ///
-/// The leaf must be write-back: an uncacheable leaf is device memory, which
-/// `SYS_MMIO_MAP` installs and no permission change turns write-back, so a
-/// write-back leaf names normal memory (a Memory capability's frame, or RAM
-/// the kernel mapped for init). The frame must also lie below `ram_top`: a
-/// Memory capability over firmware memory, such as the ACPI RSDP page, maps
-/// write-back and may lie above RAM, where the direct map does not reach.
+/// The leaf must not be uncacheable: an uncacheable leaf is device memory,
+/// which `SYS_MMIO_MAP` installs and no permission change turns cacheable,
+/// so any other leaf names normal memory (a Memory capability's frame, or RAM
+/// the kernel mapped for init). A write-through leaf names the
+/// persistent-store region, RAM whose direct-map pages write through as well
+/// (`mm::paging::direct_map_page_flags`), so a copy through the direct map
+/// sees and leaves what the leaf does. The frame must also lie below
+/// `ram_top`: a Memory capability over firmware memory, such as the ACPI
+/// RSDP page, maps write-back and may lie above RAM, where the direct map
+/// does not reach.
 ///
 /// # Errors
 /// `InvalidAddress`: the leaf is uncacheable, or the frame is at or above
@@ -496,7 +500,8 @@ pub fn thread_mem_page_check(
     ram_top: u64,
 ) -> Result<(), SyscallError>
 {
-    if leaf.uncacheable || phys.saturating_add(PAGE_SIZE as u64) > ram_top
+    if leaf.cache == crate::mm::paging::CacheMode::Uncacheable
+        || phys.saturating_add(PAGE_SIZE as u64) > ram_top
     {
         return Err(SyscallError::InvalidAddress);
     }
@@ -1234,19 +1239,19 @@ impl AddressSpace
                 readable: true,
                 writable: false,
                 executable: false,
-                uncacheable: false,
+                cache: crate::mm::paging::CacheMode::WriteBack,
             },
             SegmentFlags::ReadWrite => crate::mm::paging::PageFlags {
                 readable: true,
                 writable: true,
                 executable: false,
-                uncacheable: false,
+                cache: crate::mm::paging::CacheMode::WriteBack,
             },
             SegmentFlags::ReadExecute => crate::mm::paging::PageFlags {
                 readable: true,
                 writable: false,
                 executable: true,
-                uncacheable: false,
+                cache: crate::mm::paging::CacheMode::WriteBack,
             },
         };
 
@@ -1967,15 +1972,16 @@ impl AddressSpace
                     continue;
                 };
                 let frame = phys_to_virt(phys) as *mut u8;
-                // The check pass found the frame's leaf write-back and the
-                // frame below the top of RAM (thread_mem_page_check). A
-                // write-back user leaf names normal memory (a Memory
-                // capability's frame, or RAM the kernel mapped for init):
-                // SYS_MMIO_MAP installs device frames uncacheable, and
-                // protect_user_page keeps a leaf's memory type. The direct map
-                // covers every frame below the top of RAM but the kernel's
-                // stack guard pages, which no user leaf maps, so `frame` is a
-                // mapped write-back alias of it. The frame is mapped in this
+                // The check pass found the frame's leaf not uncacheable and
+                // the frame below the top of RAM (thread_mem_page_check). Such
+                // a user leaf names normal memory (a Memory capability's
+                // frame, or RAM the kernel mapped for init): SYS_MMIO_MAP
+                // installs device frames uncacheable, and protect_user_page
+                // keeps a leaf's memory type. The direct map covers every
+                // frame below the top of RAM but the kernel's stack guard
+                // pages, which no user leaf maps, so `frame` is a mapped alias
+                // of it, of the frame's own memory type
+                // (mm::paging::direct_map_page_flags). The frame is mapped in this
                 // space, which pt_lock keeps mapped and so unfreed;
                 // in_page + n <= PAGE_SIZE, and the buffer offset + n <= len,
                 // by page_spans.
@@ -2463,7 +2469,7 @@ mod thread_mem_tests
             readable: true,
             writable: false,
             executable: false,
-            uncacheable: false,
+            cache: crate::mm::paging::CacheMode::WriteBack,
         };
         assert_eq!(
             memory_write_source_check(Some(normal), 0x20_0000, ram_top),
@@ -2498,7 +2504,7 @@ mod thread_mem_tests
             Err(SourceStop::Fault)
         );
         let device = PageFlags {
-            uncacheable: true,
+            cache: crate::mm::paging::CacheMode::Uncacheable,
             ..normal
         };
         assert_eq!(
@@ -2529,7 +2535,7 @@ mod thread_mem_tests
             readable: true,
             writable: false,
             executable: false,
-            uncacheable: false,
+            cache: crate::mm::paging::CacheMode::WriteBack,
         };
         let writable = PageFlags {
             writable: true,
@@ -2546,7 +2552,7 @@ mod thread_mem_tests
                 Err(SourceStop::Fault)
             );
             let device = PageFlags {
-                uncacheable: true,
+                cache: crate::mm::paging::CacheMode::Uncacheable,
                 ..writable
             };
             assert_eq!(
@@ -2658,7 +2664,7 @@ mod thread_mem_tests
             readable: true,
             writable,
             executable: !writable,
-            uncacheable: false,
+            cache: crate::mm::paging::CacheMode::WriteBack,
         };
         let rx = crate::mm::paging::LeafGrant {
             writable: false,
@@ -2697,7 +2703,7 @@ mod thread_mem_tests
             readable: true,
             writable: false,
             executable: false,
-            uncacheable: false,
+            cache: crate::mm::paging::CacheMode::WriteBack,
         };
         let check = |grant| thread_mem_write_check(read_only, grant, TextWrite::Permitted, || 1);
         assert_eq!(
@@ -2755,14 +2761,27 @@ mod thread_mem_tests
     fn a_copy_takes_only_a_write_back_page_below_the_top_of_ram()
     {
         let page = PAGE_SIZE as u64;
-        let leaf = |uncacheable| crate::mm::paging::PageFlags {
+        let leaf = |uncacheable: bool| crate::mm::paging::PageFlags {
             readable: true,
             writable: true,
             executable: false,
-            uncacheable,
+            cache: if uncacheable
+            {
+                crate::mm::paging::CacheMode::Uncacheable
+            }
+            else
+            {
+                crate::mm::paging::CacheMode::WriteBack
+            },
         };
         let top = 16 * page;
         thread_mem_page_check(leaf(false), 15 * page, top).unwrap();
+        // A write-through leaf is the persistent-store region's RAM.
+        let write_through = crate::mm::paging::PageFlags {
+            cache: crate::mm::paging::CacheMode::WriteThrough,
+            ..leaf(false)
+        };
+        thread_mem_page_check(write_through, 15 * page, top).unwrap();
         assert_eq!(
             thread_mem_page_check(leaf(true), page, top),
             Err(SyscallError::InvalidAddress)
@@ -2861,11 +2880,18 @@ mod thread_mem_tests
     {
         let page = PAGE_SIZE as u64;
         let top = 16 * page;
-        let leaf = |writable, executable, uncacheable| crate::mm::paging::PageFlags {
+        let leaf = |writable, executable, uncacheable: bool| crate::mm::paging::PageFlags {
             readable: true,
             writable,
             executable,
-            uncacheable,
+            cache: if uncacheable
+            {
+                crate::mm::paging::CacheMode::Uncacheable
+            }
+            else
+            {
+                crate::mm::paging::CacheMode::WriteBack
+            },
         };
         assert_eq!(
             page_run_prot(leaf(true, false, false), page, top),

@@ -114,7 +114,6 @@ pub fn pipestress_phase(_: &Caps)
         "pipestress: spawner exited non-zero: {:?}; captured stdout: {out:?}",
         status.code()
     );
-    std::os::seraph::log!("pipestress phase passed");
 }
 
 fn used_slots() -> u64
@@ -181,13 +180,13 @@ fn spawner_main()
         if done % 50 == 0
         {
             peak = peak.max(used_slots());
-            std::os::seraph::log!("pipestress: {done} / {ITERATIONS} iterations");
+            std::os::seraph::log!("pipestress: {done} of {ITERATIONS} iterations");
         }
     }
 
     peak = peak.max(used_slots());
     let growth = peak.saturating_sub(baseline);
-    std::os::seraph::log!("pipestress: slots baseline {baseline} peak {peak} growth {growth}");
+    std::os::seraph::log!("pipestress: slots baseline={baseline} peak={peak} growth={growth}");
     if growth > SLOT_SLACK
     {
         fail(
@@ -285,8 +284,9 @@ fn doorbell_trial()
         .unwrap_or(0)
         / 1024;
     std::os::seraph::log!(
-        "pipestress: doorbell: {DOORBELL_WRITES} writes of {DOORBELL_WRITE_BYTES} B in \
-         {micros} us, {kib_per_s} KiB/s; writer {} sends {} waits; reader {} sends {} waits",
+        "pipestress: doorbell, writes={DOORBELL_WRITES} write_bytes={DOORBELL_WRITE_BYTES} \
+         took={micros} us rate={kib_per_s} KiB/s writer_sends={} writer_waits={} reader_sends={} \
+         reader_waits={}",
         writer.sends,
         writer.waits,
         reader.sends,

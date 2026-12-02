@@ -100,8 +100,8 @@ Framing, command parsing, and the target descriptions are `shared/gdb-rsp`
    all-stop's last read of it, at most `START_POLL` before its end, holds no stop, and once
    started it would run while GDB took it for stopped. The stub detaches from such a target
    instead, logs
-   `<name> not started within the attach's wait; detached (crash bindings restored: <bool>)`, and
-   counts the attach as failed.
+   `detached from <name>: not started within the attach's wait (crash bindings restored: <bool>)`,
+   and counts the attach as failed.
 
 When the walk or the attach fails, the stub serves the port detached: `?` reports the target
 exited, and the next `qSupported`, a new GDB connection, tries the walk and the attach again,

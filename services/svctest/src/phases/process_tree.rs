@@ -455,7 +455,6 @@ pub fn subtree_destroy_phase(_: &Caps)
     {
         node.release();
     }
-    std::os::seraph::log!("process_tree_destroy phase passed");
 }
 
 /// `DESTROY_CHILD` destroys the child its badge names with every process
@@ -504,7 +503,6 @@ pub fn destroy_child_phase(_: &Caps)
     {
         node.release();
     }
-    std::os::seraph::log!("process_tree_destroy_child phase passed");
 }
 
 /// The children of a process that exits take its parent as theirs: a middle
@@ -543,7 +541,6 @@ pub fn reparent_phase(_: &Caps)
     {
         node.release();
     }
-    std::os::seraph::log!("process_tree_reparent phase passed");
 }
 
 /// Rounds of [`destroy_after_end_phase`]: each races svctest's destroy
@@ -600,7 +597,6 @@ pub fn destroy_after_end_phase(_: &Caps)
             node.release();
         }
     }
-    std::os::seraph::log!("process_tree_destroy_after_end phase passed");
 }
 
 /// The end of a process created with `CREATE_CONTAIN` destroys what is left
@@ -644,7 +640,6 @@ pub fn contain_phase(_: &Caps)
     {
         node.release();
     }
-    std::os::seraph::log!("process_tree_contain phase passed");
 }
 
 /// argv[1] of [`end_queue_child_main`]; argv[2] names how it ends: `exit`,
@@ -930,7 +925,6 @@ pub fn end_queue_phase(_: &Caps)
         );
     }
     let _ = syscall::cap_delete(queue);
-    std::os::seraph::log!("process_tree_end_queue phase passed");
 }
 
 /// argv[1] of [`exit_fault_child_main`].
@@ -988,10 +982,9 @@ pub fn end_posted_once_phase(_: &Caps)
             "process_tree: {what} posted {reason:#x}, neither its exit code nor a fault class"
         );
         expect_no_post(node.relay, &format!("a second end of {what}"));
-        std::os::seraph::log!(debug: "{what}: one end posted, {reason:#x}");
+        std::os::seraph::log!(info: "{what}: one end posted, reason={reason:#x}");
         destroy(node.handle, &what);
         expect_no_post(node.relay, &format!("an end of {what} after its destroy"));
         node.release();
     }
-    std::os::seraph::log!("process_tree_end_posted_once phase passed");
 }

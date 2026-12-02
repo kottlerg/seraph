@@ -1459,8 +1459,11 @@ the rule of § Thread Assignment and the turn of § Time Slice Policy:
 - **The precondition.** The bound holds for a service whose request path blocks only in IPC. A
   server thread that waits mid-request on a lock or a condition variable of its own process is
   woken by a notification wake, which links at the tail of its CPU's queue behind the fair threads
-  there, and the lock's holder runs on no caller's turn. Such a service is outside the bound:
-  logd's receive workers wait on its state lock mid-request (#1772).
+  there, and the lock's holder runs on no caller's turn. Such a service is outside the bound. logd
+  keeps the precondition by holding its state in one owner thread that receives every request and
+  waits on no other thread of logd's, but for the runtime heap's lock, which logd's other threads
+  take only to start and in a death-queue resync
+  ([logd IPC interface](../../../services/logd/docs/ipc-interface.md) § Owner thread).
 - **A turn that runs out.** A caller whose turn runs out during the request is sent to the tail
   by the reply, where it starts a fresh turn (§ Time Slice Policy), so a thread that calls in a
   loop runs ahead of its CPU's queue for at most one turn between two tail links.

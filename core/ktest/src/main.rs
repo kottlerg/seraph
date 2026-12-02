@@ -77,6 +77,7 @@ mod spawn;
 mod stress;
 mod tally;
 mod unit;
+mod zero_loop;
 
 /// `SYS_SYSTEM_INFO(InstructionCacheSyncs)` as ktest's entry reads it, before
 /// ktest maps anything: the kernel's instruction-fetch synchronisations of the

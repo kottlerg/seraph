@@ -450,7 +450,7 @@ impl RestartSource
         if copy.try_reserve_exact(path.len()).is_err()
         {
             std::os::seraph::log!(
-                warn: "{}: no memory to keep its install path; it is not restarted",
+                warn: "{}: no restart possible, install path not kept",
                 candidate.decl.name.as_str()
             );
             return None;
@@ -506,7 +506,9 @@ pub fn restart(
 /// [`restart`] describes: a restart's start, and the retry of one whose
 /// read of the directory's index procmgr refused with an error a later read
 /// can outlive, which this queues ([`queue_restart_retry`]), counted with
-/// the start's refused reads and creates. Returns as [`restart`] does.
+/// the start's refused reads and creates. A record removed meanwhile (a
+/// hotplug removal) is not started, and the index is not read for it;
+/// `source`'s caps are then released. Returns as [`restart`] does.
 fn start_installed(
     records: &Records,
     source: RestartSource,
@@ -518,6 +520,12 @@ fn start_installed(
 ) -> bool
 {
     let name = source.name;
+    if !record_still_bound(records, source.record)
+    {
+        std::os::seraph::log!(warn: "{}: not started, its device removed", name.as_str());
+        source.release();
+        return false;
+    }
     let file = installed_file(name.as_str(), dir_cap, dir_path, &source.path, ipc_buf);
     let started = match file
     {
@@ -531,7 +539,7 @@ fn start_installed(
     };
     if !started
     {
-        std::os::seraph::log!(warn: "{}: not restarted", name.as_str());
+        std::os::seraph::log!(critical: "{}: not restarted", name.as_str());
     }
     started
 }
@@ -621,22 +629,9 @@ fn start_record(
 {
     let (name, interrupt) = (source.name, source.interrupt);
     let label = name.as_str();
-    let present = match source.record
+    if !record_still_bound(records, source.record)
     {
-        RecordId::Pci(at) =>
-        {
-            records.pci.devices().get(at).is_some()
-                && records.pci.state(at) == Some(RecordState::Bound)
-        }
-        RecordId::Platform(index) =>
-        {
-            records.platform.records().get(index).is_some()
-                && records.platform_states.get(index) == Some(&RecordState::Bound)
-        }
-    };
-    if !present
-    {
-        std::os::seraph::log!(warn: "{}: its device was removed; not started", label);
+        std::os::seraph::log!(warn: "{}: not started, its device removed", label);
         file.release();
         source.release();
         return false;
@@ -696,6 +691,14 @@ fn start_record(
     };
     candidate.binary.release();
     started
+}
+
+/// Whether the start of a driver again on `record` is made: the record is
+/// still bound ([`firmware::restart::record_still_bound`]), not removed
+/// while the start was pending.
+fn record_still_bound(records: &Records, record: RecordId) -> bool
+{
+    firmware::restart::record_still_bound(record, &records.pci, &records.platform_states)
 }
 
 // ── Retries ─────────────────────────────────────────────────────────────────
@@ -830,7 +833,7 @@ pub fn retry(
         Retry::Restart(source) =>
         {
             std::os::seraph::log!(
-                "{}: index read retry attempt={} limit={}",
+                debug: "{}: index read retry attempt={} limit={}",
                 source.name.as_str(),
                 source.create_retries,
                 CREATE_RETRY_LIMIT
@@ -844,7 +847,7 @@ pub fn retry(
         }) =>
         {
             std::os::seraph::log!(
-                "{}: index read retry attempt={} limit={}",
+                debug: "{}: index read retry attempt={} limit={}",
                 dir_path.escape_ascii(),
                 reads,
                 CREATE_RETRY_LIMIT
@@ -874,7 +877,7 @@ fn retry_entry(
 {
     let EntryRetry { file, reads } = retry;
     std::os::seraph::log!(
-        "{}: read retry {} of {}",
+        debug: "{}: read retry attempt={} limit={}",
         file.label(),
         reads,
         CREATE_RETRY_LIMIT
@@ -933,14 +936,14 @@ fn queue_retry(
     };
     if candidate.source == Source::BootModule
     {
-        std::os::seraph::log!(warn: "{}: a boot module's create is not retried", name);
+        std::os::seraph::log!(warn: "{}: create not retried, a boot module", name);
         release_kept(platform);
         return false;
     }
     let Some(mut source) = restart
     else
     {
-        std::os::seraph::log!(warn: "{}: no install path kept; its create is not retried", name);
+        std::os::seraph::log!(warn: "{}: create not retried, no install path kept", name);
         release_kept(platform);
         return false;
     };
@@ -960,7 +963,7 @@ fn queue_retry(
     let Some(file) = candidate.binary.retry_file()
     else
     {
-        std::os::seraph::log!(warn: "{}: binary not kept; its create is not retried", name);
+        std::os::seraph::log!(warn: "{}: create not retried, binary not kept", name);
         release_kept(platform);
         return false;
     };
@@ -992,7 +995,7 @@ fn queue_read_retry(file: DriverFile, mut source: RestartSource, pass: &mut Pass
     else
     {
         std::os::seraph::log!(
-            warn: "{}: driver image not read after {} retries; given up",
+            warn: "{}: driver image read given up after {} retries",
             name.as_str(),
             CREATE_RETRY_LIMIT
         );
@@ -1002,7 +1005,7 @@ fn queue_read_retry(file: DriverFile, mut source: RestartSource, pass: &mut Pass
     };
     source.create_retries = retry;
     std::os::seraph::log!(
-        warn: "{}: driver image not read; retry {} of {} in {} ms",
+        warn: "{}: driver image not read, retry queued attempt={} limit={} delay={} ms",
         name.as_str(),
         retry,
         CREATE_RETRY_LIMIT,
@@ -1024,7 +1027,7 @@ fn queue_entry_retry(file: DriverFile, reads: u32, pass: &mut Pass) -> bool
     else
     {
         std::os::seraph::log!(
-            warn: "{}: driver image not read after {} retries; given up",
+            warn: "{}: driver image read given up after {} retries",
             file.label(),
             CREATE_RETRY_LIMIT
         );
@@ -1032,7 +1035,7 @@ fn queue_entry_retry(file: DriverFile, reads: u32, pass: &mut Pass) -> bool
         return false;
     };
     std::os::seraph::log!(
-        warn: "{}: driver image not read; retry {} of {} in {} ms",
+        warn: "{}: driver image not read, retry queued attempt={} limit={} delay={} ms",
         file.label(),
         retry,
         CREATE_RETRY_LIMIT,
@@ -1140,7 +1143,7 @@ fn hold_retry(pass: &mut Pass, delay_ms: u64, retry: Retry) -> bool
     let due_ns = crate::now_ns().saturating_add(delay_ms.saturating_mul(1_000_000));
     if let Err((_, held)) = pass.retries.push(due_ns, retry)
     {
-        std::os::seraph::log!(warn: "{}: no memory to hold its retry; given up", held.name());
+        std::os::seraph::log!(warn: "{}: retry dropped, no memory to hold it", held.name());
         held.release();
         return false;
     }
@@ -1172,7 +1175,7 @@ fn collect(
     if added.is_err()
     {
         std::os::seraph::log!(
-            warn: "{}: no memory to consider the driver; not bound",
+            warn: "{}: not bound, no memory to consider the driver",
             name.as_str()
         );
         if cap != 0
@@ -1225,7 +1228,7 @@ fn bind_records(
                 if let (Some(a), Some(b)) = (candidates.get(first), candidates.get(second))
                 {
                     std::os::seraph::log!(
-                        warn: "platform record {}: {} and {} match it equally; neither bound",
+                        warn: "platform record {}: neither bound, {} and {} match it equally",
                         index,
                         a.decl.name.as_str(),
                         b.decl.name.as_str()
@@ -1282,7 +1285,7 @@ fn bind_pci_records(
                 if let (Some(a), Some(b)) = (candidates.get(first), candidates.get(second))
                 {
                     std::os::seraph::log!(
-                        warn: "PCI {}:{}:{}.{}: {} and {} match it equally; neither bound",
+                        warn: "PCI {}:{}:{}.{}: neither bound, {} and {} match it equally",
                         pci_dev.segment,
                         pci_dev.bus,
                         pci_dev.dev,
@@ -1316,8 +1319,7 @@ fn bind_pci_records(
                         && bound_counts.note_pci(&candidate.decl.name, at).is_err()
                     {
                         std::os::seraph::log!(
-                            warn: "{}: no memory to keep its instance; its device's removal \
-                                   does not return it",
+                            warn: "{}: instance not kept, no memory",
                             candidate.decl.name.as_str()
                         );
                     }
@@ -1375,7 +1377,7 @@ fn bind_platform(
     let Some(class) = decl.class
     else
     {
-        std::os::seraph::log!(warn: "{}: declares no device class; not bound", name);
+        std::os::seraph::log!(warn: "{}: not bound, declares no device class", name);
         release_kept(kept);
         return false;
     };
@@ -1384,11 +1386,11 @@ fn bind_platform(
     let grants = granted(decl, candidate.source);
     if decl.dma
     {
-        std::os::seraph::log!(warn: "{}: the record has no DMA resource; no DMA granted", name);
+        std::os::seraph::log!(warn: "{}: no DMA granted, the record has no DMA resource", name);
     }
     if pass.roster.try_reserve_one().is_err()
     {
-        std::os::seraph::log!(warn: "{}: no memory to record the driver; not bound", name);
+        std::os::seraph::log!(warn: "{}: not bound, no memory to record the driver", name);
         release_kept(kept);
         return false;
     }
@@ -1405,14 +1407,14 @@ fn bind_platform(
     let Some(service_ep) = crate::create_service_endpoint()
     else
     {
-        std::os::seraph::log!(warn: "{}: no service endpoint; not bound", name);
+        std::os::seraph::log!(warn: "{}: not bound, no service endpoint", name);
         dev_caps.release();
         return false;
     };
     let Some(source) = candidate.binary.source_copy()
     else
     {
-        std::os::seraph::log!(warn: "{}: binary cap not copied; not bound", name);
+        std::os::seraph::log!(warn: "{}: not bound, binary cap not copied", name);
         let _ = syscall::cap_delete(service_ep);
         dev_caps.release();
         return false;
@@ -1488,13 +1490,13 @@ fn carve_platform_device(
     // As for a PCI record's carves (`carve_pci_device`).
     if !crate::headroom::hold()
     {
-        std::os::seraph::log!(warn: "{}: CSpace short of its headroom; not bound", name);
+        std::os::seraph::log!(warn: "{}: not bound, CSpace short of its headroom", name);
         return None;
     }
     let Some(mut dev) = PlatformDeviceCaps::empty()
     else
     {
-        std::os::seraph::log!(warn: "{}: no memory for the device's resources; not bound", name);
+        std::os::seraph::log!(warn: "{}: not bound, no memory for the device's resources", name);
         return None;
     };
     for resource in record.resources()
@@ -1525,7 +1527,7 @@ fn carve_platform_device(
         else
         {
             std::os::seraph::log!(
-                warn: "{}: a register range of the record not carved; not bound",
+                warn: "{}: not bound, a register range of the record not carved",
                 name
             );
             dev.release();
@@ -1534,7 +1536,7 @@ fn carve_platform_device(
         if !dev.push(carved)
         {
             std::os::seraph::log!(
-                warn: "{}: more resources than a driver is delivered; not bound",
+                warn: "{}: not bound, more resources than a driver is delivered",
                 name
             );
             dev.release();
@@ -1552,17 +1554,14 @@ fn carve_platform_device(
                 mode,
             })
             {
-                std::os::seraph::log!(warn: "{}: no room for the interrupt; not bound", name);
+                std::os::seraph::log!(warn: "{}: not bound, no room for the interrupt", name);
                 dev.release();
                 return None;
             }
         }
         None if decl.interrupt.need == InterruptNeed::Required =>
         {
-            std::os::seraph::log!(
-                warn: "{}: no interrupt line for the device, which the driver requires; not bound",
-                name
-            );
+            std::os::seraph::log!(warn: "{}: not bound, no interrupt line for the device", name);
             dev.release();
             return None;
         }
@@ -1593,7 +1592,7 @@ fn renew_platform_device(
     let Some(badge) = badge
     else
     {
-        std::os::seraph::log!(warn: "{}: catalog entry not added; not bound", name);
+        std::os::seraph::log!(warn: "{}: not bound, catalog entry not added", name);
         dev.release();
         return None;
     };
@@ -1639,12 +1638,12 @@ fn platform_wired(
         Ok(cap) => Some((cap, mode)),
         Err(crate::ExclusiveLineError::Carve(e)) =>
         {
-            std::os::seraph::log!(warn: "{}: no IRQ cap for line {:#x} ({:?})", name, gsi, e);
+            std::os::seraph::log!(warn: "{}: no IRQ cap for line {}, err={:?}", name, gsi, e);
             None
         }
         Err(crate::ExclusiveLineError::Route(e)) =>
         {
-            std::os::seraph::log!(warn: "{}: line {:#x} not routed ({})", name, gsi, e);
+            std::os::seraph::log!(warn: "{}: line {} not routed, err={}", name, gsi, e);
             None
         }
     }
@@ -1772,7 +1771,7 @@ fn bind_pci(
     let Some(class) = decl.class
     else
     {
-        std::os::seraph::log!(warn: "{}: declares no device class; not bound", name);
+        std::os::seraph::log!(warn: "{}: not bound, declares no device class", name);
         return false;
     };
     // No PCI record is an IOMMU record: physical access is never granted
@@ -1780,7 +1779,7 @@ fn bind_pci(
     let grants = granted(decl, candidate.source);
     if pass.roster.try_reserve_one().is_err()
     {
-        std::os::seraph::log!(warn: "{}: no memory to record the driver; not bound", name);
+        std::os::seraph::log!(warn: "{}: not bound, no memory to record the driver", name);
         return false;
     }
     let Some(mut dev_caps) = carve_pci_device(name, pci_dev, records, decl, carve)
@@ -1791,14 +1790,14 @@ fn bind_pci(
     let Some(service_ep) = crate::create_service_endpoint()
     else
     {
-        std::os::seraph::log!(warn: "{}: no service endpoint; not bound", name);
+        std::os::seraph::log!(warn: "{}: not bound, no service endpoint", name);
         dev_caps.release(&mut carve.caps.slot_bars);
         return false;
     };
     let Some(source) = candidate.binary.source_copy()
     else
     {
-        std::os::seraph::log!(warn: "{}: binary cap not copied; not bound", name);
+        std::os::seraph::log!(warn: "{}: not bound, binary cap not copied", name);
         let _ = syscall::cap_delete(service_ep);
         dev_caps.release(&mut carve.caps.slot_bars);
         return false;
@@ -1889,7 +1888,7 @@ fn carve_pci_device(
     // leaves too few for them, so the record is not bound.
     if !crate::headroom::hold()
     {
-        std::os::seraph::log!(warn: "{}: CSpace short of its headroom; not bound", name);
+        std::os::seraph::log!(warn: "{}: not bound, CSpace short of its headroom", name);
         return None;
     }
     let Ok(virtio) = virtio_layout(name, pci_dev, decl)
@@ -1901,7 +1900,7 @@ fn carve_pci_device(
     let Some(mut dev) = PciDeviceCaps::empty(carve.caps.self_aspace, address)
     else
     {
-        std::os::seraph::log!(warn: "{}: no memory for the device's resources; not bound", name);
+        std::os::seraph::log!(warn: "{}: not bound, no memory for the device's resources", name);
         return None;
     };
     if fill_pci_device(
@@ -1943,7 +1942,7 @@ fn fill_pci_device(
     let Some(badge) = catalog_entry(pci_dev, virtio, carve.catalog)
     else
     {
-        std::os::seraph::log!(warn: "{}: catalog entry not added; not bound", name);
+        std::os::seraph::log!(warn: "{}: not bound, catalog entry not added", name);
         return None;
     };
     dev.device_badge = badge;
@@ -1957,17 +1956,14 @@ fn fill_pci_device(
     else
     {
         std::os::seraph::log!(
-            warn: "{}: interrupt files mapped for vectors not given; not bound",
+            warn: "{}: not bound, interrupt files mapped for vectors not given",
             name
         );
         return None;
     };
     if given.is_none() && decl.interrupt.need == InterruptNeed::Required
     {
-        std::os::seraph::log!(
-            warn: "{}: no interrupt for the device, which the driver requires; not bound",
-            name
-        );
+        std::os::seraph::log!(warn: "{}: not bound, no interrupt for the device", name);
         return None;
     }
     dev.reset = match decl.reset
@@ -1983,7 +1979,7 @@ fn fill_pci_device(
             if reset.is_none()
             {
                 std::os::seraph::log!(
-                    warn: "{}: the device offers no VirtIO status register to reset it by",
+                    warn: "{}: no VirtIO status register to reset the device by",
                     name
                 );
             }
@@ -1994,7 +1990,7 @@ fn fill_pci_device(
         .config
         .prepare_for_bind(decl.dma, given == Some(InterruptKind::Wired))
     {
-        std::os::seraph::log!(warn: "{}: configuration page not mapped; not bound", name);
+        std::os::seraph::log!(warn: "{}: not bound, configuration page not mapped", name);
         return None;
     }
     Some(())
@@ -2023,10 +2019,7 @@ fn virtio_layout(
     let layout = pci_dev.virtio_info.register_layout(device_config);
     if layout.is_none()
     {
-        std::os::seraph::log!(
-            warn: "{}: the device presents no complete VirtIO register layout; not bound",
-            name
-        );
+        std::os::seraph::log!(warn: "{}: not bound, no complete VirtIO register layout", name);
         return Err(());
     }
     Ok(layout)
@@ -2092,18 +2085,18 @@ fn carve_bars(
         {
             let phys = bar_phys.checked_add(offset)?;
             std::os::seraph::log!(
-                debug: "{}: BAR {} +{:#x} phys={:#018x} size={:#018x}",
+                debug: "{}: BAR {} offset={:#x} phys={:#x}..{:#x}",
                 name,
                 index,
                 offset,
                 phys,
-                bytes
+                phys.saturating_add(bytes)
             );
             let Some(span) = crate::carve_bar(caps, phys, bytes)
             else
             {
                 std::os::seraph::log!(
-                    warn: "{}: BAR {} not covered by any aperture; not bound",
+                    warn: "{}: not bound, BAR {} outside every aperture",
                     name,
                     index
                 );
@@ -2134,7 +2127,7 @@ fn carve_bars(
             else
             {
                 std::os::seraph::log!(
-                    warn: "{}: VirtIO BAR {} is not an MMIO BAR; not bound",
+                    warn: "{}: not bound, VirtIO BAR {} not an MMIO BAR",
                     name,
                     aperture.bar
                 );
@@ -2207,7 +2200,7 @@ fn grant_dma(
     });
     if grant.is_none()
     {
-        std::os::seraph::log!(warn: "{}: no DMA grant; not bound", name);
+        std::os::seraph::log!(warn: "{}: not bound, no DMA grant", name);
         if let (Confinement::Domain { handle, .. }, Some(i)) = (confinement, caps.iommu.as_ref())
         {
             i.client().block(handle);
@@ -2276,7 +2269,12 @@ fn give_interrupt(
         plan = firmware::pci::fallback(step, msi);
         if let Some(next) = plan
         {
-            std::os::seraph::log!(warn: "{}: {:?} not given; trying {:?}", name, step, next);
+            std::os::seraph::log!(
+                warn: "{}: {:?} interrupt not given, trying {:?}",
+                name,
+                step,
+                next
+            );
         }
     }
     Ok(None)
@@ -2341,8 +2339,7 @@ fn give_wired(
     else
     {
         std::os::seraph::log!(
-            warn: "PCI {}:{}:{}.{}: no wired line: its Interrupt Line is unset, and it has no \
-                   pin or no route devmgr holds names it",
+            warn: "PCI {}:{}:{}.{}: no wired line, Interrupt Line unset and no pin or route",
             pci_dev.segment,
             pci_dev.bus,
             pci_dev.dev,
@@ -2455,7 +2452,7 @@ fn mint_messages(
             Err(e) =>
             {
                 std::os::seraph::log!(
-                    warn: "{}: interrupt target {} of {} not minted ({})",
+                    warn: "{}: interrupt target {} of {} not minted, err={}",
                     name,
                     messages.len().saturating_add(1),
                     count,
@@ -2666,7 +2663,7 @@ fn msix_table(
     else
     {
         std::os::seraph::log!(
-            warn: "{}: MSI-X table of BAR {} not covered by any aperture",
+            warn: "{}: MSI-X table of BAR {} outside every aperture",
             name,
             msix.table_bar
         );
@@ -2694,7 +2691,7 @@ fn acquire_single_irq_cap(gsi: u32, irq_range: &mut IrqRangeAllocator) -> Option
         Ok(cap) =>
         {
             std::os::seraph::log!(
-                debug: "IRQ cap for GSI {:#x}, mode {:#x}",
+                debug: "IRQ cap for GSI {}, mode={:#x}",
                 u64::from(gsi),
                 irq_range.line_mode(gsi)
             );
@@ -2703,14 +2700,14 @@ fn acquire_single_irq_cap(gsi: u32, irq_range: &mut IrqRangeAllocator) -> Option
         Err(LineError::Hold(HoldError::Split(CarveError::NotCovered))) =>
         {
             std::os::seraph::log!(
-                warn: "GSI {:#x} not in the held IRQ range (or no range); no IRQ cap",
+                warn: "GSI {}: no IRQ cap, outside the held IRQ range",
                 u64::from(gsi)
             );
             None
         }
         Err(e) =>
         {
-            std::os::seraph::log!(warn: "no IRQ cap for GSI {:#x} ({:?})", u64::from(gsi), e);
+            std::os::seraph::log!(warn: "GSI {}: no IRQ cap, err={:?}", u64::from(gsi), e);
             None
         }
     }
@@ -2782,10 +2779,7 @@ pub fn carve_function_config(
     let Some(cap) = carved
     else
     {
-        std::os::seraph::log!(
-            warn: "{}: no configuration-space cap for the device; refused",
-            name
-        );
+        std::os::seraph::log!(warn: "{}: refused, no configuration-space cap for the device", name);
         return None;
     };
     Some(FunctionConfig {
@@ -3106,9 +3100,7 @@ impl PciDeviceCaps
             StopReset::Flr => self.config.function_level_reset(),
             StopReset::None =>
             {
-                std::os::seraph::log!(
-                    warn: "device reset: the driver declares no reset; not reset"
-                );
+                std::os::seraph::log!(warn: "device reset skipped: the driver declares no reset");
                 false
             }
         };
@@ -3182,7 +3174,7 @@ fn release_hold(
     else
     {
         std::os::seraph::log!(
-            warn: "device {} not confirmed quiet; its driver's memory stays held for the boot",
+            warn: "device {}: not confirmed quiet, driver memory held for the boot",
             dev_caps.device_badge
         );
         spawn::destroy_held(child, ipc_buf);
@@ -3328,7 +3320,7 @@ impl DeviceReset
         let Some(confirmed) = confirmed
         else
         {
-            std::os::seraph::log!(warn: "device reset: its status BAR not mapped; not reset");
+            std::os::seraph::log!(warn: "device reset skipped: status BAR not mapped");
             return false;
         };
         if !confirmed
@@ -3624,7 +3616,7 @@ impl FunctionConfig
         let programmed = programmed == Some(true);
         if !programmed
         {
-            std::os::seraph::log!(warn: "MSI-X: table not programmed; MSI-X disabled");
+            std::os::seraph::log!(warn: "MSI-X disabled: table not programmed");
         }
         let finished = self.mapped("MSI-X", |va| {
             // SAFETY: `va` is the configuration page mapped for this closure.
@@ -3723,14 +3715,14 @@ impl FunctionConfig
         let Some(read_back) = read_back
         else
         {
-            std::os::seraph::log!(warn: "bus master: configuration page not mapped; not cleared");
+            std::os::seraph::log!(warn: "bus master not cleared: configuration page not mapped");
             return false;
         };
         let cleared = firmware::pci::bus_master_confirmed_clear(read_back);
         if !cleared
         {
             std::os::seraph::log!(
-                warn: "bus master: not confirmed clear (command={:#06x})",
+                warn: "bus master: not confirmed clear, command={:#06x}",
                 read_back
             );
         }
@@ -3824,9 +3816,7 @@ impl FunctionConfig
         });
         if !matches!(initiated, Some(Some(())))
         {
-            std::os::seraph::log!(
-                warn: "function level reset: not supported by the device; not reset"
-            );
+            std::os::seraph::log!(warn: "function level reset: not supported by the device");
             return false;
         }
         let _ = syscall::thread_sleep(firmware::pci::FLR_COMPLETION_MS);

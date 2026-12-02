@@ -78,6 +78,38 @@ impl Iterator for RawDescriptors<'_>
     }
 }
 
+// ── Largest free run ─────────────────────────────────────────────────────────
+
+/// The largest run of conventional memory in `uefi_map`, as `(base, bytes)`
+/// ([`largest_run`]); `None` when the map has none. Adjacent descriptors are
+/// not merged. The persistent-store placement reads it
+/// (`crate::pstore::placement`).
+///
+/// # Safety
+/// As for [`translate_memory_map`]'s `uefi_map` (the contract of
+/// `RawDescriptors::new`).
+pub unsafe fn largest_conventional(uefi_map: &crate::uefi::MemoryMapResult) -> Option<(u64, u64)>
+{
+    // SAFETY: forwarded caller contract.
+    let descriptors = unsafe { RawDescriptors::new(uefi_map) };
+    largest_run(
+        descriptors
+            .filter(|d| d.memory_type == EFI_CONVENTIONAL_MEMORY)
+            .filter_map(|d| Some((d.physical_start, d.number_of_pages.checked_mul(4096)?))),
+    )
+}
+
+/// The largest of `runs`, as `(base, bytes)`, the first of them when several
+/// are as large; `None` when there are none.
+pub fn largest_run(runs: impl Iterator<Item = (u64, u64)>) -> Option<(u64, u64)>
+{
+    runs.fold(None, |best, run| match best
+    {
+        Some(kept) if kept.1 >= run.1 => Some(kept),
+        _ => Some(run),
+    })
+}
+
 // ── Memory map translation ───────────────────────────────────────────────────
 
 /// Translate a UEFI memory map into the boot protocol's `MemoryMapEntry` format.
@@ -582,6 +614,23 @@ mod tests
     const SEEDS_PER_CLASS: usize = 256;
 
     // ── translate_memory_type ─────────────────────────────────────────────────
+
+    // Defect caught: the persistent-store placement made in a run that is
+    // not the largest free one, or not the first of equal ones, or in memory
+    // that is not free.
+    #[test]
+    fn the_largest_run_is_the_first_of_the_largest()
+    {
+        use super::largest_run;
+        assert_eq!(largest_run([].into_iter()), None);
+        let runs = [
+            (0x1000, 0x2000),
+            (0x10_0000, 0x8000),
+            (0x20_0000, 0x8000),
+            (0x30_0000, 0x10),
+        ];
+        assert_eq!(largest_run(runs.into_iter()), Some((0x10_0000, 0x8000)));
+    }
 
     #[test]
     fn conventional_memory_maps_to_usable()

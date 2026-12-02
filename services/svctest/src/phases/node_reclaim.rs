@@ -133,9 +133,10 @@ fn node_reclaim_phase(caps: &Caps)
     release_refused(heavy, "the heavy sub-node");
     let end = settle_resident(authority, PHASE, Some(&baseline));
     std::os::seraph::log!(
-        "{PHASE} phase passed (evictable resident pages under pressure: weight {LIGHT_WEIGHT} \
-         {light_start} to {light_end}, weight {HEAVY_WEIGHT} {heavy_start} to {heavy_end}; \
-         {} pages in no account against {} at the start)",
+        "{PHASE}: evictable resident pages under pressure, \
+         weight_{LIGHT_WEIGHT}={light_start}->{light_end} \
+         weight_{HEAVY_WEIGHT}={heavy_start}->{heavy_end} unaccounted={} pages \
+         start_unaccounted={} pages",
         end / PAGE_SIZE,
         baseline.unaccounted / PAGE_SIZE
     );

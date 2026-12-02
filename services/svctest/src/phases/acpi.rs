@@ -182,7 +182,7 @@ fn host_bridges_phase(caps: &Caps)
             "{at}: the _CRS check covered no boot function ({b:?})"
         );
     }
-    std::os::seraph::log!("acpi host bridges: {found:?}");
+    std::os::seraph::log!("acpi_host_bridges: found={found:?}");
 }
 
 fn authority_deny_phase(caps: &Caps)
@@ -263,5 +263,4 @@ fn power_deny_phase(_caps: &Caps)
         );
     }
     let _ = syscall::cap_delete(deny);
-    std::os::seraph::log!("acpid power-deny phase passed (UNAUTHORIZED replies)");
 }

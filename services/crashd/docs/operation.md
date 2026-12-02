@@ -80,9 +80,11 @@ The block and the dump's line are logged before the decline, so the kernel's dia
 kill does not land among them on the serial console. logd answers a log call once it holds the
 line and writes it later, and the lines it holds unwritten die with it; the wait of step 6 is
 what lets the block of a fault of logd's own, which the decline ends, reach the serial console.
-The decline ends only the faulting thread, and logd's receive workers go on answering until procmgr
-tears the process down; the wait of step 8 keeps crashd's next lines, the next fault's block and
-the rest of a block whose report ran out, from that dying instance. A log call made while no
+The decline ends only the faulting thread: after a fault of another thread of logd's, its owner
+thread goes on answering until procmgr tears the process down, and after a fault of the owner no
+thread answers, so the block's calls end at their bound (step 6). The wait of step 8 keeps
+crashd's next lines, the next fault's block and the rest of a block whose report ran out, from
+that dying instance. A log call made while no
 instance receives waits on the endpoint, which svcmgr's master-log source keeps a Receive right
 on, until logd's next instance takes it, within the call's bound: the next fault's own 2 s, or a
 log call's for the rest of a block, so a block across logd's restart reaches the log whole.
@@ -289,7 +291,7 @@ The threads it stopped stay stopped: the decline that follows ends the process, 
 every thread. The core's names, budgets and contents are in [core-format.md](core-format.md).
 
 After the block, before the decline, crashd logs one line of the dump's outcome, carrying the
-block's `id`:
+block's `id`, a written core at notice and one not written as a warning:
 
 ```
 core id=<id> written /crash/<name> bytes=<size>
@@ -362,7 +364,7 @@ the next core, and a request that passed its bound `TIMED_OUT`
 of the outcome:
 
 ```
-live core of <name> badge=<badge> written /crash/<file> bytes=<size>[ (incomplete)]
+live core of <name> badge=<badge> written /crash/<file> bytes=<size>[, incomplete]
 live core of <name> not written: <reason>
 ```
 
@@ -384,7 +386,7 @@ serving a `CREATE_FROM_FILE` read); a log write is refused while a sink that hol
 written enough of crashd's earlier lines, and is sent again after logd's retry hint ([logd IPC
 interface](../../logd/docs/ipc-interface.md#hold-window) § Hold window); the wait for the log lasts
 until the sink holding the log has written the block, or that sink stalls (`SINK_STALL_MS`). A fault
-in a thread of logd that holds logd's state lock leaves logd unable to answer the wait: it ends at
+of logd's owner thread leaves logd unable to answer the wait: it ends at
 the deadline, the fault is declined, and the block's lines logd had not written are lost with logd.
 Every call of the step carries the time left as its `SYS_IPC_CALL` timeout, so the kernel ends the
 one waiting at the deadline (`WouldBlock`): crashd's own requests, the attach and the stack walk's
@@ -409,7 +411,7 @@ it, and so does a live core ([Live Core](#live-core)), which delays the faults t
 by at most that bound. Its calls, the attach, the process list, the resident requests, and the
 runtime's file-system calls, each carry the time left, and the one it waits in ends at the deadline:
 crashd's own end `WouldBlock`, and the runtime's file calls fail `TimedOut`. crashd then starts no
-further request, writes no core, logs `not written: the dump passed its bound`, and declines. What
+further request, writes no core, logs `not written: timed out`, and declines. What
 the dump leaves: a request the driver had received before the deadline may still be carried out (a
 write lands, a file is created); the core file's close, as it is dropped, is not sent past the
 deadline: the runtime keeps the open and sends its close at crashd's next file open or at its exit

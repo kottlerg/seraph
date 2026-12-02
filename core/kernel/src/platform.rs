@@ -155,7 +155,7 @@ fn validate_apertures_inner(info: &'static BootInfo) -> ValidatedApertures
 
     if ap.entries.is_null()
     {
-        crate::fatal("Phase 6: mmio_apertures.entries is null with non-zero count");
+        crate::fatal("mmio_apertures.entries is null with non-zero count");
     }
 
     let mmap: &'static [MemoryMapEntry] = if info.memory_map.count == 0
@@ -180,7 +180,7 @@ fn validate_apertures_inner(info: &'static BootInfo) -> ValidatedApertures
     if aperture_slice_end(entries_phys, ap.count)
         .is_none_or(|slice_end| !slice_in_boot_memory(entries_phys, slice_end, mmap))
     {
-        crate::fatal("Phase 6: mmio_apertures slice falls outside Usable/Loaded memory");
+        crate::fatal("mmio_apertures slice falls outside Usable/Loaded memory");
     }
 
     // SAFETY: slice verified to lie within Usable/Loaded physical memory;

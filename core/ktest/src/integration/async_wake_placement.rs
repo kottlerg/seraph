@@ -22,26 +22,40 @@
 //! ## How this exercises it
 //!
 //! Needs 2 CPUs (skips otherwise). The harness pins itself to the last CPU, P.
-//! A worker at the default fair level runs on P, clears its affinity, so that
-//! P is its preferred CPU, reads its own placement counts
-//! (`CAP_INFO_THREAD_PLACEMENT`) and parks on a notification. The harness,
-//! blocked meanwhile, waits a further millisecond for the worker's switch-out,
-//! sends the notification from P, where it runs on, and only then blocks for
-//! the worker's report. The worker records the CPU it woke on and the growth
-//! of its wake-move and pull counts across the park, pins itself back to P,
-//! and parks again, for [`ROUNDS`] rounds.
+//! A worker at the default fair level runs on P, reads its own placement counts
+//! (`CAP_INFO_THREAD_PLACEMENT`) while still pinned there, clears its
+//! affinity, so that P is its preferred CPU, and parks on a notification. The
+//! harness, blocked meanwhile, waits a further millisecond for the worker's
+//! switch-out, sends the notification from P, where it runs on, and only then
+//! blocks for the worker's report. The worker records the CPU it woke on and
+//! the growth of its wake-move and pull counts since that read, pins itself
+//! back to P, and parks again, for [`ROUNDS`] rounds.
+//!
+//! A last round, [`PULLED_ROUND`], has an idle CPU pull the worker before it
+//! parks: once the worker has cleared its affinity, the harness, at an RT
+//! level above the worker's, spins on P without a syscall that blocks, so the
+//! worker stands queued there until an idle CPU's pull takes it
+//! (core/kernel/docs/scheduler.md § Load Balancing), and it parks on that
+//! CPU. The wake then finds that CPU, its preferred one, idle, and keeps it
+//! there with no wake move.
 //!
 //! ## Pass criterion
 //!
-//! A round that woke off P was moved off it by its wake: its wake-move count
-//! grew by 1. Its pull count does not judge it: an idle CPU's pull takes a
-//! thread queued on another CPU that has not run it within a tick, the idle CPU
-//! the wake linked it on included (core/kernel/docs/scheduler.md § Load
-//! Balancing), so a pull can follow the wake's move before the worker runs. At
-//! least half the rounds wake off P (a round whose send beat the park takes the
-//! bits without a wake, and stays on P). Without the rule every wake links the
-//! worker on P behind the harness, with no wake move, and it runs there when the
-//! harness blocks or off P only when a pull takes it.
+//! A round that woke off P was moved off it by its wake, its wake-move count
+//! grown by 1, or by a pull, its wake-move count grown by 0 and its pull count
+//! by at least 1; a round off P with neither fails. A pull does not judge a
+//! round: an idle CPU's pull takes a thread queued on another CPU that has not
+//! run it within a tick, the idle CPU the wake linked it on included, so a pull
+//! can follow the wake's move before the worker runs; and the harness, whose RT
+//! wake from its timed wait preempts the worker on P, can leave it queued there
+//! between its unpin and its park, so a pull can take it before the wake, which
+//! then keeps it on the idle CPU the pull chose. The counts cannot tell that
+//! pull from one after a wake that left the worker on P. At least half the
+//! [`ROUNDS`] rounds are moved off P by their wake (a round whose send beat
+//! the park takes the bits without a wake, and stays on P); without the rule
+//! every wake links the worker on its preferred CPU, with no wake move. The
+//! pulled round wakes off P with its pull count grown, and is judged by the
+//! same rule.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -53,8 +67,14 @@ use syscall_abi::SystemInfoType;
 
 use crate::{ChildStack, TestContext, TestResult, spawn};
 
-/// Wakes placed, one per round.
+/// Wakes placed, one per round, before [`PULLED_ROUND`].
 const ROUNDS: u32 = 16;
+
+/// The round in which an idle CPU pulls the worker off P before it parks.
+const PULLED_ROUND: u32 = ROUNDS + 1;
+
+/// Rounds recorded: [`ROUNDS`], then [`PULLED_ROUND`].
+const RECORDED: usize = PULLED_ROUND as usize;
 
 /// `SYS_THREAD_SET_AFFINITY`'s value clearing a hard affinity.
 const AFFINITY_ANY: u32 = u32::MAX;
@@ -67,15 +87,24 @@ const MAX_YIELDS: u32 = 64;
 const PARK_POLLS: u32 = 2_000;
 const REPORT_POLLS: u32 = 2_000;
 
+/// Wall-time budget (µs) the harness holds P in [`PULLED_ROUND`] for an idle
+/// CPU to pull the queued worker: the idle pull's one-tick confirmation and its
+/// try-lock retries, a few ms, with room for a slow emulated host. Applied
+/// through [`crate::scaled_bound`].
+const PULL_BUDGET_US: u64 = 50_000;
+
 /// The round the worker is about to park for (1-based; 0 before the first).
 static PARKING: AtomicU32 = AtomicU32::new(0);
 
+/// The round in which the worker, its affinity cleared, waits on P for a pull
+/// ([`PULLED_ROUND`]; 0 before it).
+static AWAITING_PULL: AtomicU32 = AtomicU32::new(0);
+
 /// The CPU the worker woke on in each round, and the growth of its wake-move
-/// and pull counts across that round's park.
-static WOKE_ON: [AtomicU32; ROUNDS as usize] =
-    [const { AtomicU32::new(u32::MAX) }; ROUNDS as usize];
-static MOVES: [AtomicU32; ROUNDS as usize] = [const { AtomicU32::new(0) }; ROUNDS as usize];
-static PULLS: [AtomicU32; ROUNDS as usize] = [const { AtomicU32::new(0) }; ROUNDS as usize];
+/// and pull counts from its read before that round's unpin to its wake.
+static WOKE_ON: [AtomicU32; RECORDED] = [const { AtomicU32::new(u32::MAX) }; RECORDED];
+static MOVES: [AtomicU32; RECORDED] = [const { AtomicU32::new(0) }; RECORDED];
+static PULLS: [AtomicU32; RECORDED] = [const { AtomicU32::new(0) }; RECORDED];
 
 /// Syscall failures in the worker.
 static WORKER_ERRORS: AtomicU32 = AtomicU32::new(0);
@@ -180,6 +209,7 @@ fn rounds(
 ) -> TestResult
 {
     PARKING.store(0, Ordering::Release);
+    AWAITING_PULL.store(0, Ordering::Release);
     WORKER_ERRORS.store(0, Ordering::Release);
     for woke_on in &WOKE_ON
     {
@@ -222,6 +252,8 @@ fn rounds(
     {
         wake_round(round, go, done)?;
     }
+    hold_for_pull(PULLED_ROUND, done)?;
+    wake_round(PULLED_ROUND, go, done)?;
     if WORKER_ERRORS.load(Ordering::Acquire) != 0
     {
         return Err("async_wake_placement: a worker syscall failed");
@@ -259,32 +291,118 @@ fn wake_round(round: u32, go: u64, done: u64) -> TestResult
     Err("async_wake_placement: the worker never reported its wake")
 }
 
-/// Fail a round that woke off `home` with no wake move, or a run of rounds of
-/// which fewer than half woke off `home`.
+/// `PULLED_ROUND`: block until the worker has cleared its affinity for
+/// `round` and stands queued on this CPU behind this thread, whose RT wake from
+/// its timed wait preempted it, then hold the CPU, with no syscall that
+/// blocks, until the worker reaches its park, which it does only off this CPU,
+/// once an idle CPU has pulled it.
+fn hold_for_pull(round: u32, done: u64) -> TestResult
+{
+    let mut unpinned = false;
+    for _ in 0..crate::scaled_polls(PARK_POLLS)
+    {
+        let _ = notification_wait_timeout(done, 1);
+        if AWAITING_PULL.load(Ordering::Acquire) == round
+        {
+            unpinned = true;
+            break;
+        }
+    }
+    if !unpinned
+    {
+        return Err("async_wake_placement: the worker never cleared its affinity for the pull");
+    }
+    let budget_us = crate::scaled_bound(PULL_BUDGET_US);
+    let start = elapsed_us().ok_or("async_wake_placement: system_info(ElapsedUs) failed")?;
+    while PARKING.load(Ordering::Acquire) != round
+    {
+        let now = elapsed_us().ok_or("async_wake_placement: system_info(ElapsedUs) failed")?;
+        if now.wrapping_sub(start) > budget_us
+        {
+            return Err("async_wake_placement: no idle CPU pulled the worker off its CPU");
+        }
+    }
+    Ok(())
+}
+
+/// Microseconds since boot, `None` when the read fails.
+fn elapsed_us() -> Option<u64>
+{
+    system_info(SystemInfoType::ElapsedUs as u64).ok()
+}
+
+/// What moved the worker off P in a round that woke off it.
+enum Left
+{
+    /// Its wake: one wake move.
+    Wake,
+    /// A pull, before its park or after a wake that kept it on P: no wake
+    /// move, and a pull.
+    Pull,
+}
+
+/// What `moves` wake moves and `pulls` pulls, a round's growth of each, say
+/// moved the worker off P in a round that woke off it; `None` when they
+/// account for no move.
+fn left_by(moves: u32, pulls: u32) -> Option<Left>
+{
+    match (moves, pulls)
+    {
+        (1, _) => Some(Left::Wake),
+        (0, 1..) => Some(Left::Pull),
+        _ => None,
+    }
+}
+
+/// Fail a round that woke off `home` by neither a wake move nor a pull, a
+/// [`PULLED_ROUND`] that no pull took off `home`, or a run of [`ROUNDS`]
+/// rounds of which fewer than half their wake moved off `home`.
 fn check(home: u32) -> TestResult
 {
     let mut placed = 0u32;
-    for ((woke_on, moves), pulls) in WOKE_ON.iter().zip(&MOVES).zip(&PULLS)
+    let mut pulled = 0u32;
+    for (round, ((woke_on, moves), pulls)) in
+        (1..=PULLED_ROUND).zip(WOKE_ON.iter().zip(&MOVES).zip(&PULLS))
     {
         let cpu = woke_on.load(Ordering::Acquire);
+        let moves = moves.load(Ordering::Acquire);
+        let pulls = pulls.load(Ordering::Acquire);
+        if round == PULLED_ROUND && (cpu == home || pulls == 0)
+        {
+            crate::log_args(format_args!(
+                "ktest: async_wake_placement pull round woke unpulled cpu={cpu} wake_moves={moves} pulls={pulls}"
+            ));
+            return Err(
+                "async_wake_placement: no pull took the worker off its CPU before its park",
+            );
+        }
         if cpu == home
         {
             continue;
         }
-        let moves = moves.load(Ordering::Acquire);
-        let pulls = pulls.load(Ordering::Acquire);
-        if moves != 1
+        let Some(left) = left_by(moves, pulls)
+        else
         {
             crate::log_args(format_args!(
-                "ktest: async_wake_placement woke on CPU {cpu} with wake_moves={moves} pulls={pulls}"
+                "ktest: async_wake_placement round left its CPU unexplained round={round} cpu={cpu} wake_moves={moves} pulls={pulls}"
             ));
             return Err(
-                "async_wake_placement: a round left the worker's CPU by other than its wake",
+                "async_wake_placement: a round left the worker's CPU by neither its wake nor a pull",
             );
+        };
+        if round == PULLED_ROUND
+        {
+            continue;
         }
-        placed = placed.saturating_add(1);
+        match left
+        {
+            Left::Wake => placed = placed.saturating_add(1),
+            Left::Pull => pulled = pulled.saturating_add(1),
+        }
     }
-    crate::log_u64("ktest: async_wake_placement placed=", u64::from(placed));
+    crate::log_args(format_args!(
+        "ktest: async_wake_placement placed={placed} pulled={pulled}"
+    ));
     if placed < ROUNDS / 2
     {
         return Err(
@@ -325,10 +443,12 @@ fn record(round: u32, cpu: u32, before: [u32; 2], after: [u32; 2])
     }
 }
 
-/// Each round: clear this thread's affinity (it stays on `home` until it
-/// parks), read its counts, publish the round, park on `go`, record the CPU
-/// the wake placed it on and the counts' growth, pin back to `home`, return
-/// there, and report on `done`.
+/// Each round: read this thread's counts while pinned to `home`, so that no
+/// pull before the read moves it, clear its affinity (it stays on `home` until
+/// it parks, unless a pull takes it), in [`PULLED_ROUND`] wait for a pull
+/// ([`await_pull`]), publish the round, park on `go`, record the CPU the wake
+/// placed it on and the counts' growth, pin back to `home`, return there, and
+/// report on `done`.
 extern "C" fn worker_entry(arg: u64) -> !
 {
     // SAFETY: `arg` is the entry `rounds` published for this worker.
@@ -336,13 +456,17 @@ extern "C" fn worker_entry(arg: u64) -> !
     let fail = || {
         WORKER_ERRORS.fetch_add(1, Ordering::AcqRel);
     };
-    for round in 1..=ROUNDS
+    for round in 1..=PULLED_ROUND
     {
+        let before = counts(me);
         if thread_set_affinity(me, AFFINITY_ANY).is_err()
         {
             fail();
         }
-        let before = counts(me);
+        if round == PULLED_ROUND
+        {
+            await_pull(round, home);
+        }
         PARKING.store(round, Ordering::Release);
         if notification_wait(go).is_err()
         {
@@ -364,4 +488,25 @@ extern "C" fn worker_entry(arg: u64) -> !
         }
     }
     thread_exit()
+}
+
+/// Publish that this thread, its affinity cleared, waits in `round` for a
+/// pull, and run until a CPU other than `home` runs it, or for the pull
+/// budget, past which it parks where it is and [`check`] fails the round.
+fn await_pull(round: u32, home: u32)
+{
+    AWAITING_PULL.store(round, Ordering::Release);
+    let budget_us = crate::scaled_bound(PULL_BUDGET_US);
+    let Some(start) = elapsed_us()
+    else
+    {
+        return;
+    };
+    while current_cpu() == home
+    {
+        if elapsed_us().is_none_or(|now| now.wrapping_sub(start) > budget_us)
+        {
+            return;
+        }
+    }
 }

@@ -27,6 +27,11 @@ syscall-abi = { path = "../../abi/syscall" }
 [target.'cfg(target_os = "seraph")'.dependencies]
 device-tracker = { path = "../../shared/device-tracker" }
 syscall = { path = "../../shared/syscall" }
+# The default `RecvGuard` diagnostic hook (`log_recv_failure`).
+recv-pool = { path = "../../shared/recv-pool" }
+
+[package.metadata.seraph]
+log-lint = true
 
 [lints]
 workspace = true

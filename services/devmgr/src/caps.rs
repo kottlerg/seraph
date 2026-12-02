@@ -345,9 +345,9 @@ fn absorb_aperture_round(
         if caps.apertures.insert(slot, base, size) != Ok(true)
         {
             std::os::seraph::log!(
-                warn: "aperture {:#x}+{:#x} not recorded (empty range or no memory); released",
+                warn: "aperture {:#x}..{:#x} not recorded, empty or no memory",
                 base,
-                size
+                base.saturating_add(size)
             );
             let _ = syscall::cap_delete(slot);
         }
@@ -378,9 +378,9 @@ fn absorb_acpi_region_round(
         if firmware.acpi_regions.try_reserve(1).is_err()
         {
             std::os::seraph::log!(
-                warn: "ACPI region {:#x}+{:#x} not recorded (no memory); released",
+                warn: "ACPI region {:#x}..{:#x} not recorded, no memory",
                 base,
-                size
+                base.saturating_add(size)
             );
             let _ = syscall::cap_delete(slot);
             continue;
@@ -409,7 +409,7 @@ fn absorb_ram_extent_round(
     };
     if pooled.try_reserve(n).is_err()
     {
-        std::os::seraph::log!(warn: "pooled RAM extents not recorded (no memory)");
+        std::os::seraph::log!(warn: "pooled RAM extents not recorded, no memory");
         caps.pooled = None;
         return;
     }
@@ -447,7 +447,7 @@ fn absorb_module_round(
         let Some(&bytes) = sizes.get(i.saturating_add(2))
         else
         {
-            std::os::seraph::log!(warn: "boot module without its size; released");
+            std::os::seraph::log!(warn: "boot module released: no size");
             let _ = syscall::cap_delete(slot);
             continue;
         };
@@ -460,7 +460,7 @@ fn absorb_module_round(
         let Some(words) = words
         else
         {
-            std::os::seraph::log!(warn: "boot module without its name; released");
+            std::os::seraph::log!(warn: "boot module released: no name");
             let _ = syscall::cap_delete(slot);
             continue;
         };
@@ -472,14 +472,14 @@ fn absorb_module_round(
         let len = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
         if len == 0
         {
-            std::os::seraph::log!(warn: "boot module with an empty name; released");
+            std::os::seraph::log!(warn: "boot module released: empty name");
             let _ = syscall::cap_delete(slot);
             continue;
         }
         let mut name = Vec::new();
         if name.try_reserve_exact(len).is_err() || caps.modules.try_reserve(1).is_err()
         {
-            std::os::seraph::log!(warn: "boot module not recorded (no memory); released");
+            std::os::seraph::log!(warn: "boot module released: no memory to record it");
             let _ = syscall::cap_delete(slot);
             continue;
         }

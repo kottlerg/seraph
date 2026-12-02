@@ -294,17 +294,6 @@ fn stop_case(caps: &Caps, fixture: u64, config: oomd_policy::Config, before: Lin
         "{phase}: oomd advised in its stop mode"
     );
     let critical_ms = after.last_stop_critical_ms.unwrap_or(0);
-    let job_line = if job.is_some()
-    {
-        format!(
-            "; the session's job, stopsrc's job and the sessions ({sessions}) stopped first, in that \
-             order"
-        )
-    }
-    else
-    {
-        format!("; the session's job and the sessions ({sessions}) stopped first, in that order")
-    };
     assert!(
         critical_ms >= config.grace_ms,
         "{phase}: oomd stopped memhog after {critical_ms} ms critical, inside its {} ms grace",
@@ -321,15 +310,15 @@ fn stop_case(caps: &Caps, fixture: u64, config: oomd_policy::Config, before: Lin
             "{phase}: crashd logged no resumed fault for oom-touch's held write"
         );
         std::os::seraph::log!(
-            "oom phase passed (memhog hogged {pages} pages; oomd stopped it after {critical_ms} \
-             ms critical{job_line}; oom-touch's write held {held_ms} ms and resumed)"
+            "oom_policy: memhog stopped, hogged={pages} pages critical={critical_ms} ms \
+             sessions_stopped_first={sessions} held={held_ms} ms"
         );
     }
     else
     {
         std::os::seraph::log!(
-            "oom phase passed (memhog hogged {pages} pages; oomd stopped it after {critical_ms} \
-             ms critical{job_line}; crashd holds no fault, no held write)"
+            "oom_policy: memhog stopped, hogged={pages} pages critical={critical_ms} ms \
+             sessions_stopped_first={sessions}, crashd not holding"
         );
     }
 }
@@ -393,8 +382,7 @@ fn no_stop_case(
     let advice = after.advice.saturating_sub(before.advice);
     assert!(advice >= 1, "{phase}: oomd named nothing it would stop");
     std::os::seraph::log!(
-        "oom phase passed (OOMD_STOP=no: memhog held {pages} pages for {watch_ms} ms unstopped, oomd \
-         advised {advice} times; stopped by svctest)"
+        "oom_policy: OOMD_STOP=no, memhog held {pages} pages for {watch_ms} ms, advice={advice}"
     );
 }
 

@@ -15,7 +15,7 @@ acpid/
 │   ├── startup.md        # The start-up sequence, the interrupt model, failures, restart
 │   └── devmgr.md         # Capabilities, region grants, configuration access, pushes, checks
 └── src/
-    ├── lib.rs            # Host-tested library: `Failure`, `Why`
+    ├── lib.rs            # Host-tested library: `Failure`, `Why`, devmgr's `CallError`
     ├── power.rs          # Power requests: decode, `\_S5_`, `\_PTS`
     ├── events.rs         # The fixed power button and the GPEs: arm, scan, dispatch, re-enable
     ├── hotplug.rs        # PCI hotplug: the `Notify` values, the slot's port, `_EJ0` and `_OST`

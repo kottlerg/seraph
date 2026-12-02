@@ -98,7 +98,6 @@ fn charge_node_phase(_: &Caps)
     owner_death(top, sig);
     release_refused(top, "the phase's sub-node");
     let _ = syscall::cap_delete(sig);
-    std::os::seraph::log!("memmgr_charge_node phase passed");
 }
 
 /// Register `notify` as svctest's donation-end Notification with

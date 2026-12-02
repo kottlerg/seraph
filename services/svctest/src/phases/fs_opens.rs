@@ -175,7 +175,6 @@ pub fn fs_close_isolates_opens_phase(_: &Caps)
     }
     fs_remove(svctest, name.as_bytes(), ipc_buf).expect("cleanup opens.bin");
     let _ = syscall::cap_delete(svctest);
-    std::os::seraph::log!("fs_close_isolates_opens phase passed");
 }
 
 /// Label of the message that stops a release handler thread.
@@ -430,7 +429,7 @@ pub fn fs_eviction_routes_release_to_its_open_phase(_: &Caps)
     let _ = syscall::cap_delete(node);
     let _ = syscall::cap_delete(svctest);
     std::os::seraph::log!(
-        "fs_eviction_routes_release_to_its_open phase passed ({} releases)",
+        "fs_eviction_routes_release_to_its_open: {} releases routed",
         releases.len()
     );
 }
@@ -721,7 +720,7 @@ pub fn fs_reclaims_dead_opens_phase(_: &Caps)
     }
     fs_remove(svctest, RECLAIM_NAME.as_bytes(), ipc_buf).expect("cleanup reclaim.bin");
     let _ = syscall::cap_delete(svctest);
-    std::os::seraph::log!("fs_reclaims_dead_opens phase passed (swept within {sessions} sessions)");
+    std::os::seraph::log!("fs_reclaims_dead_opens: dead opens swept within {sessions} sessions");
 }
 
 /// Spawn an `open-reclaim-child` on `node` with a release SEND on a new

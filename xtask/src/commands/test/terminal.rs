@@ -452,8 +452,6 @@ impl Test<'_>
         Ok(())
     }
 
-    /// Start `round` on a cleared transcript, so its assertions cannot be
-    /// met by the output of an earlier one.
     /// Whether the current round has seen the shell's prompt: in its
     /// transcript, or, in the keyboard round, before the terminal's
     /// [`READY_MARKER`] ([`Self::early_prompt`]).
@@ -462,6 +460,8 @@ impl Test<'_>
         self.transcript.contains(PROMPT) || (self.round == Round::Keyboard && self.early_prompt)
     }
 
+    /// Start `round` on a cleared transcript, so its assertions cannot be
+    /// met by the output of an earlier one.
     fn next(&mut self, round: Round)
     {
         self.round = round;

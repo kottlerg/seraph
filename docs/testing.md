@@ -244,7 +244,8 @@ anything under `/tests/` ([Harnesses](#harnesses)), and the install rows of
 Under `/services/drivers/` is [`test-dma`](../services/drivers/test-dma/README.md), the test-only
 driver of the `edu` DMA test device. Under `/tests/drivers/` is
 [`test-fault`](../services/drivers/test-fault/README.md), a test-only fault-injection driver that
-no drivers-directory pass at boot reads: devmgr binds it only through `BIND_DRIVERS`. Under
+no drivers-directory pass at boot reads: devmgr binds it only through `BIND_DRIVERS`, from the
+signed index a test image's pack writes in that directory. Under
 `/tests/fixtures/` are the test fixtures the harnesses spawn, sourced from
 [`services/fixtures/`](../services/fixtures/README.md): under `/tests/fixtures/programs/` the ones
 spawned as programs, `crashme`, `debugger`, `fsbench`, `leader`, `program-modes`, `spawn-target`,
@@ -1109,7 +1110,12 @@ sysroot itself is never changed:
    `virtio-console`, whose device the launch does not attach, with a byte of its declaration note
    flipped, and the directory's copy of `virtio-blk`, whose one device, the boot disk, the boot
    pass binds from its boot module, unsigned. procmgr refuses each at devmgr's verified read
-   (`Failed(BodyHash)`, `Parse(Magic)`). On riscv64 the platform description table
+   (`Failed(BodyHash)`, `Parse(Magic)`). The directory's index, validly signed, does not name one
+   driver whose device the launch does not attach (`tpm` on x86-64, `framebuffer` on riscv64) and
+   names a `removed` driver the directory lacks, and the directory's copy of the IOMMU driver
+   (`iommu-vtd`, `iommu-riscv`), which the boot pass binds from its boot module, is validly signed
+   over another body than the index's: devmgr reports the driver it does not read, the one the
+   directory lacks, and the body it refuses. On riscv64 the platform description table
    `/config/devmgr/platform/qemu-virt.platform` also has a body byte flipped: procmgr refuses
    devmgr's verified read of it, `Failed(BodyHash)`, and devmgr passes it over and adds no
    platform-table record.
@@ -1129,10 +1135,10 @@ sysroot itself is never changed:
 7. `policy-key`: the `configuration` boot's bootloader, and the bundle's policy entry signed in
    the configuration role by the key its store trusts for every role but configuration. The
    bootloader refuses the entry, `Failed(KeyUsage)`.
-8. `index`: the indexes of `/config/svcmgr/services/` and `/config/devmgr/classes/` each with a
-   body byte flipped. procmgr refuses both (`Failed(BodyHash)`), svcmgr reports that it read no
-   recipe and configured no class, and reports every service init registered as one without a
-   definition.
+8. `index`: the indexes of `/config/svcmgr/services/`, `/config/devmgr/classes/` and
+   `/services/drivers/` each with a body byte flipped. procmgr refuses each (`Failed(BodyHash)`),
+   svcmgr reports that it read no recipe and configured no class, devmgr that it read no driver of
+   the directory, and svcmgr reports every service init registered as one without a definition.
 
 A boot passes when every line it owes appears, and fails on any other refusal or fatal line, or at
 its deadline. The images are packed again from the sysroot afterwards, whatever the outcome. See

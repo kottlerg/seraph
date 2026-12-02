@@ -110,7 +110,7 @@ impl Register
             Ok(reply) => reply,
             Err(e) =>
             {
-                std::os::seraph::log!(warn: "no {name} ({e:?})");
+                std::os::seraph::log!(warn: "no {name}, {e}");
                 return None;
             }
         };
@@ -251,7 +251,7 @@ impl Power
             }
             Err(e) =>
             {
-                std::os::seraph::log!("no PM1a control block ({e:?})");
+                std::os::seraph::log!("no PM1a control block, {e}");
                 None
             }
         };
@@ -455,7 +455,7 @@ impl Events
             Ok(pm1) => pm1,
             Err(e) =>
             {
-                std::os::seraph::log!(warn: "no PM1a event block ({e:?}); no events");
+                std::os::seraph::log!(warn: "no PM1a event block, {e}; no events");
                 return None;
             }
         };
@@ -474,7 +474,7 @@ impl Events
             }
             Err(e) =>
             {
-                std::os::seraph::log!("no GPE0 block ({e:?})");
+                std::os::seraph::log!("no GPE0 block, {e}");
                 None
             }
         };
@@ -500,7 +500,7 @@ impl Events
             bind(thread, pm1.cap).and_then(|()| gpe0.map_or(Ok(()), |g| bind(thread, g.cap)));
         if let Err(e) = bound
         {
-            std::os::seraph::log!(warn: "event blocks not bound (err={e:#x}); no events");
+            std::os::seraph::log!(warn: "event blocks not bound, err={e}; no events");
             release(&[Some(pm1.cap), gpe0.map(|g| g.cap)]);
             return None;
         }
@@ -513,7 +513,7 @@ impl Events
             Ok(sci) => sci,
             Err(e) =>
             {
-                std::os::seraph::log!(warn: "no SCI ({e:?}); no events");
+                std::os::seraph::log!(warn: "no SCI, {e}; no events");
                 acpid::events::clear(&mut Ports { layout }, &layout);
                 release(&[Some(pm1.cap), gpe0.map(|g| g.cap)]);
                 return None;

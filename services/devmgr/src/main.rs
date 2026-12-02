@@ -473,7 +473,16 @@ fn run_jobs(
     while let Some(retry) = registry.take_due_retry(now)
     {
         restart_iommu_if_due(registry, tables, watch, ipc_buf);
-        retry_driver(retry, records, tables, watch, registry, ipc_buf);
+        retry_driver(
+            retry,
+            records,
+            tables,
+            drivers_dir_cap,
+            drivers_dir_path.as_bytes(),
+            watch,
+            registry,
+            ipc_buf,
+        );
     }
     if jobs.bind
     {
@@ -3095,14 +3104,25 @@ fn restart_driver(
 /// Retry the start `retry` holds, once its delay has passed, in a settle
 /// batch of its own, on the control thread, as `run_jobs` runs it: a
 /// start's record bound to the same driver, read and verified again from its
-/// entry, or the records still unbound bound to an entry's driver
-/// ([`bind::retry`]), and the batch settled and served ([`settle_batch`]), the new instance at
-/// its class's next ordinal. The retry is counted a job while it runs, so a
-/// query that would find no driver waits for its settle, as for a restart's.
+/// entry; the records still unbound bound to an entry's driver; a restart
+/// whose read of the drivers directory's index was refused made again
+/// through `dir_cap`, the drivers directory at `dir_path`; or a pass whose
+/// read of the index was refused made again ([`bind::retry`]); and the batch
+/// settled and served ([`settle_batch`]), the new instance at its class's
+/// next ordinal. The retry is counted a job while it runs, so a query that
+/// would find no driver waits for its settle, as for a restart's.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the retry takes its retry, the records, the carve tables, the drivers directory's \
+              cap and path a restart's retry reads, and the watch, registry and IPC buffer its \
+              batch settles with"
+)]
 fn retry_driver(
     retry: bind::Retry,
     records: &mut bind::Records,
     carve: &mut bind::Carve,
+    dir_cap: u64,
+    dir_path: &[u8],
     watch: &mut settle::DriverWatch,
     registry: &Registry,
     ipc_buf: *mut u64,
@@ -3121,6 +3141,8 @@ fn retry_driver(
     bind::retry(
         records,
         retry,
+        dir_cap,
+        dir_path,
         carve,
         &mut bind::Pass {
             batch: &batch,

@@ -189,9 +189,13 @@ fn main() -> !
         syscall::thread_exit();
     }
 
-    let pool = recv_pool::RecvPool::new(boot.service_ep, recv_diag, move |req, buf, reply| {
-        dispatch_ipc(req, buf.as_ptr(), ctx, reply);
-    });
+    let pool = recv_pool::RecvPool::new(
+        boot.service_ep,
+        recv_pool::log_recv_failure,
+        move |req, buf, reply| {
+            dispatch_ipc(req, buf.as_ptr(), ctx, reply);
+        },
+    );
     // The main thread is the last worker, so a failed spawn leaves at least
     // one serving.
     if let Err(e) = pool.spawn("procmgr-recv", RECV_WORKERS - 1)
@@ -227,7 +231,7 @@ fn reap_loop(ctx: &ProcmgrCtx) -> !
     // replacement of the wait set cancels (`Interrupted`, or
     // `InvalidCapability` for a wait that began after the delete) counts
     // once, and the next pass reads the new set.
-    let mut guard = ipc::recv_guard::RecvGuard::new(recv_diag);
+    let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
     let mut batch: Vec<syscall::DeathEvent> = Vec::new();
     loop
     {
@@ -465,7 +469,7 @@ pub fn memmgr_alloc_page(memmgr_send: u64, ipc_buf: *mut u64) -> Result<u64, u64
         Ok(r) => r,
         Err(e) =>
         {
-            std::os::seraph::log!(warn: "page alloc: memmgr call failed: err={:#x}", e);
+            std::os::seraph::log!(warn: "page alloc: memmgr call failed: err={e}");
             return Err(procmgr_errors::OUT_OF_MEMORY);
         }
     };
@@ -638,23 +642,6 @@ fn hold_cspace_headroom(self_cspace: u64) -> process_table::Headroom
     else
     {
         process_table::Headroom::Short
-    }
-}
-
-/// `RecvGuard` diagnostic hook: one line at the start of a failure streak,
-/// one more before the fatal exit.
-fn recv_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
-{
-    match stage
-    {
-        ipc::recv_guard::RecvFailureStage::First =>
-        {
-            std::os::seraph::log!(warn: "recv loop failing (err={err}); backing off");
-        }
-        ipc::recv_guard::RecvFailureStage::Fatal =>
-        {
-            std::os::seraph::log!(error: "recv loop wedged (err={err}); exiting");
-        }
     }
 }
 
@@ -2495,37 +2482,57 @@ fn handle_read_verified(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, r
         image::Shape::Contiguous,
     )
     .and_then(|buffer| {
-        let body_len = image::verify(ctx, buffer.bytes(), read.name, read.roles())
-            .map_err(|_| procmgr_errors::SIGNATURE_REFUSED)?
-            .body
-            .len();
+        let verified = image::verify(ctx, buffer.bytes(), read.name, read.roles())
+            .map_err(|_| procmgr_errors::SIGNATURE_REFUSED)?;
+        let (body_len, digest) = (verified.body.len(), verified.attrs.body_hash);
         let run = buffer.into_read_only()?;
-        Ok((body_len, run))
+        Ok((body_len, digest, run))
     });
     match result
     {
-        Ok((body_len, run)) =>
+        Ok((body_len, digest, run)) =>
         {
-            let answer = IpcMessage::builder(procmgr_errors::SUCCESS)
-                .word(0, body_len as u64)
-                .word(1, run.region)
-                .word(2, run.pages)
-                .cap(run.cap)
-                .build();
-            if !reply_now(reply, &answer, ctx.self_endpoint, ipc_buf)
-            {
-                // The cap stayed in procmgr's CSpace: the sender is gone or
-                // could not take it, so the run goes back to its account.
-                let _ = syscall::cap_delete(run.cap);
-                let msg = IpcMessage::builder(memmgr_labels::RELEASE_MEMORY_CAPS)
-                    .word(0, 1)
-                    .word(1, run.region)
-                    .build();
-                // SAFETY: ipc_buf is the registered IPC buffer page.
-                let _ = unsafe { ipc::ipc_call(memmgr.cap(), &msg, ipc_buf) };
-            }
+            reply_verified_run(body_len, &digest, &run, memmgr.cap(), ctx, ipc_buf, reply);
         }
         Err(code) => reply.set_status(code),
+    }
+}
+
+/// Reply to a `READ_VERIFIED` with the verified run `run`, whose body is
+/// `body_len` bytes long with the SHA-512 `digest`, moving its cap to the
+/// sender. A run the reply cannot deliver goes back to the sender's account,
+/// which `memmgr` names.
+fn reply_verified_run(
+    body_len: usize,
+    digest: &[u8; 64],
+    run: &image::ReadOnlyRun,
+    memmgr: u64,
+    ctx: &ProcmgrCtx,
+    ipc_buf: *mut u64,
+    reply: &mut Reply,
+)
+{
+    let answer = IpcMessage::builder(procmgr_errors::SUCCESS)
+        .word(0, body_len as u64)
+        .word(1, run.region)
+        .word(2, run.pages)
+        .words(
+            procmgr_labels::READ_VERIFIED_DIGEST_WORD,
+            &procmgr_labels::digest_words(digest),
+        )
+        .cap(run.cap)
+        .build();
+    if !reply_now(reply, &answer, ctx.self_endpoint, ipc_buf)
+    {
+        // The cap stayed in procmgr's CSpace: the sender is gone or could not
+        // take it, so the run goes back to its account.
+        let _ = syscall::cap_delete(run.cap);
+        let msg = IpcMessage::builder(memmgr_labels::RELEASE_MEMORY_CAPS)
+            .word(0, 1)
+            .word(1, run.region)
+            .build();
+        // SAFETY: ipc_buf is the registered IPC buffer page.
+        let _ = unsafe { ipc::ipc_call(memmgr, &msg, ipc_buf) };
     }
 }
 

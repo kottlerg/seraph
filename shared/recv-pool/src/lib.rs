@@ -43,8 +43,8 @@ pub fn log_recv_failure(stage: RecvFailureStage, err: i64)
 {
     match stage
     {
-        RecvFailureStage::First => std::os::seraph::log!(warn: "receive failing, err={err:#x}"),
-        RecvFailureStage::Fatal => std::os::seraph::log!(error: "receive wedged, err={err:#x}"),
+        RecvFailureStage::First => std::os::seraph::log!(warn: "receive failing, err={err}"),
+        RecvFailureStage::Fatal => std::os::seraph::log!(error: "receive wedged, err={err}"),
     }
 }
 

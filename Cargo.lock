@@ -10,6 +10,7 @@ dependencies = [
  "ipc",
  "log",
  "mmio",
+ "recv-pool",
  "syscall",
  "syscall-abi",
 ]
@@ -184,6 +185,7 @@ dependencies = [
  "ipc",
  "namespace-protocol",
  "ns-client",
+ "objsig",
  "process-abi",
  "recv-pool",
  "restart-budget",

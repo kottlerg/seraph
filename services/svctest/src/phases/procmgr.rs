@@ -225,10 +225,16 @@ pub fn logd_death_forward_phase(caps: &Caps)
 /// One logd query call on `cap`; a failed call panics.
 pub(crate) fn logd_query_call(cap: u64, msg: &ipc::IpcMessage) -> ipc::IpcMessage
 {
+    try_logd_query_call(cap, msg).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// One logd query call on `cap`, or the failure.
+fn try_logd_query_call(cap: u64, msg: &ipc::IpcMessage) -> Result<ipc::IpcMessage, String>
+{
     let ipc_buf = std::os::seraph::current_ipc_buf();
     // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
     unsafe { ipc::ipc_call(cap, msg, ipc_buf) }
-        .unwrap_or_else(|e| panic!("logd_death_forward: query ipc_call failed ({e})"))
+        .map_err(|e| format!("logd_death_forward: query ipc_call failed ({e})"))
 }
 
 /// Every slot named [`LOGD_RECLAIM_NAME`], live or retired, as (badge, state,
@@ -424,39 +430,63 @@ pub(crate) fn logd_history_with<T>(
 pub(crate) fn logd_history_each(
     query: u64,
     badge: Option<u64>,
-    mut each: impl FnMut(&ipc::log_query::HistoryEntryView<'_>) -> bool,
+    each: impl FnMut(&ipc::log_query::HistoryEntryView<'_>) -> bool,
 )
+{
+    // An entry names its slot by serial: the badge's slots, live and retired,
+    // are the ones a one-badge walk may return.
+    let serials = badge.map(|b| logd_serials_of(query, b));
+    walk_history(query, badge, serials, each).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// Give each entry of the whole history, newest first, to `each`, as
+/// [`logd_history_each`] does for `None`, but return a failed or refused
+/// read instead of panicking, so a phase can judge it at a point of its own.
+pub(crate) fn try_logd_history_each(
+    query: u64,
+    each: impl FnMut(&ipc::log_query::HistoryEntryView<'_>) -> bool,
+) -> Result<(), String>
+{
+    walk_history(query, None, None, each)
+}
+
+/// The walk of [`logd_history_each`]: the history of `badge`, whose entries
+/// must name one of `serials` when it is given, or of every badge for `None`.
+fn walk_history(
+    query: u64,
+    badge: Option<u64>,
+    serials: Option<[Option<u64>; 2]>,
+    mut each: impl FnMut(&ipc::log_query::HistoryEntryView<'_>) -> bool,
+) -> Result<(), String>
 {
     use ipc::log_query::{
         HistoryEntries, HistoryRequest, QUERY_OK, Walk, reply_more, reply_status,
     };
 
-    // An entry names its slot by serial: the badge's slots, live and retired,
-    // are the ones a one-badge walk may return.
-    let serials = badge.map(|b| logd_serials_of(query, b));
     let mut req = HistoryRequest {
         badge,
         ..HistoryRequest::default()
     };
     loop
     {
-        let reply = logd_query_call(query, &req.message());
-        assert_eq!(
-            reply_status(reply.label),
-            QUERY_OK,
-            "logd_death_forward: QUERY_HISTORY refused ({:#x})",
-            reply.label
-        );
+        let reply = try_logd_query_call(query, &req.message())?;
+        if reply_status(reply.label) != QUERY_OK
+        {
+            return Err(format!(
+                "logd_death_forward: QUERY_HISTORY refused ({:#x})",
+                reply.label
+            ));
+        }
         let mut read = false;
         for entry in HistoryEntries::new(&reply)
         {
-            assert!(
-                serials.is_none_or(|s| s.contains(&Some(entry.serial))),
-                "logd_death_forward: another badge's entry"
-            );
+            if !serials.is_none_or(|s| s.contains(&Some(entry.serial)))
+            {
+                return Err(String::from("logd_death_forward: another badge's entry"));
+            }
             if !each(&entry)
             {
-                return;
+                return Ok(());
             }
             read = true;
             req.walk = Walk::Down {
@@ -465,12 +495,14 @@ pub(crate) fn logd_history_each(
         }
         if !reply_more(reply.label)
         {
-            return;
+            return Ok(());
         }
-        assert!(
-            read,
-            "logd_death_forward: QUERY_HISTORY page empty but more"
-        );
+        if !read
+        {
+            return Err(String::from(
+                "logd_death_forward: QUERY_HISTORY page empty but more",
+            ));
+        }
     }
 }
 

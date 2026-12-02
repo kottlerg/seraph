@@ -469,12 +469,15 @@ fn find_retained(query: u64, lines: &[Vec<u8>], case: &str) -> Result<u64, Strin
     let last = lines
         .last()
         .ok_or_else(|| format!("logd_sinks: no line sent with the {case}"))?;
-    super::procmgr::logd_history_with(query, None, |entry| {
-        (entry.seq, entry.bytes.starts_with(last))
-    })
-    .into_iter()
-    .find_map(|(seq, found)| found.then_some(seq))
-    .ok_or_else(|| {
+    let mut found = None;
+    super::procmgr::try_logd_history_each(query, |entry| {
+        if entry.bytes.starts_with(last)
+        {
+            found = Some(entry.seq);
+        }
+        found.is_none()
+    })?;
+    found.ok_or_else(|| {
         format!("logd_sinks: the last line sent with the {case} is not in logd's history")
     })
 }

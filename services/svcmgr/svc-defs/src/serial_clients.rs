@@ -16,8 +16,8 @@
 //! or its handover attempts have ended. The log sink signals a Notification
 //! svcmgr gives it in its bootstrap round when it opens them, and svcmgr's main
 //! loop leaves the wait ([`SinkOpenWait::poll`]) by one of three exits
-//! ([`Release`]): that signal; no log-sink instance running, since none will
-//! signal; or [`SINK_OPEN_BOUND_MS`] passing, an anomaly svcmgr logs at warn.
+//! ([`Release`]): that signal; no log-sink instance running or to be restarted
+//! ([`log_sink_present`]), since none will signal; or [`SINK_OPEN_BOUND_MS`] passing, an anomaly svcmgr logs at warn.
 
 use logd_codec::handover::{HANDOVER_CALL_TIMEOUT_MS, RELEASE_RETRY_BUDGET_US};
 
@@ -137,6 +137,22 @@ pub struct SinkOpenWait
     deadline_ns: u64,
 }
 
+/// Whether a log-sink entry counts as an instance that runs or will be
+/// restarted, for [`SinkOpenWait::poll`]'s `sink_present`: `active` (running,
+/// or dead with its death not yet routed), or with its restart waiting for
+/// memory (`waits_for_memory`, `crate::memory_wait`), which ends in a running
+/// instance or in the entry marked down. An entry marked down, or whose launch
+/// failed, is neither.
+#[must_use]
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "the two flags are the entry's two states that each lead to a running log sink"
+)]
+pub const fn log_sink_present(active: bool, waits_for_memory: bool) -> bool
+{
+    active || waits_for_memory
+}
+
 impl SinkOpenWait
 {
     /// A wait begun at `now_ns` (svcmgr's monotonic clock).
@@ -150,7 +166,7 @@ impl SinkOpenWait
 
     /// Where the wait stands at `now_ns`: `signalled` is whether the log
     /// sink's Notification carries a signal, `sink_present` whether a
-    /// log-sink instance runs or will be restarted (an active entry). The
+    /// log-sink instance runs or will be restarted ([`log_sink_present`]). The
     /// signal releases first, whatever else holds: a log sink opened its
     /// writers, so init-logd writes the UART no more. Then an absent log
     /// sink, then the passed deadline. Otherwise [`Step::Wait`] gives the
@@ -333,6 +349,28 @@ mod tests
         // And one read past the deadline: the sink did open.
         let late = 5 * MS + SINK_OPEN_BOUND_NS;
         assert_eq!(wait.poll(true, true, late), Step::Release(Release::Signal));
+    }
+
+    #[test]
+    fn a_log_sink_waiting_for_memory_holds_the_serial_clients()
+    {
+        assert!(log_sink_present(true, false));
+        assert!(log_sink_present(false, true));
+        assert!(!log_sink_present(false, false));
+        // A log sink whose restart waits for memory keeps the wait open until
+        // its bound, so init-logd's window stays closed to the serial clients.
+        let wait = SinkOpenWait::new(0);
+        let present = log_sink_present(false, true);
+        assert_eq!(
+            wait.poll(false, present, MS),
+            Step::Wait {
+                ms: SINK_OPEN_BOUND_MS - 1
+            }
+        );
+        assert_eq!(
+            wait.poll(false, present, SINK_OPEN_BOUND_NS),
+            Step::Release(Release::Bound)
+        );
     }
 
     #[test]

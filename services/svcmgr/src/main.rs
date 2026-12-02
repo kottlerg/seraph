@@ -945,8 +945,8 @@ fn sink_open_member(deaths: &death_set::DeathSet) -> u64
 /// (`svcmgr_defs::serial_clients::SinkOpenWait::poll`), `signalled` being
 /// whether the log sink's Notification carried a signal; `None` when no
 /// serial client waits. A log sink is present while an entry whose recipe sets
-/// `log_sink` is active: running, or dead with its death not yet routed, and
-/// so restarted or marked down once it is.
+/// `log_sink` is active or its restart waits for memory
+/// (`svcmgr_defs::serial_clients::log_sink_present`).
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "`signalled` is whether the log sink's Notification carried a signal, which the wait reads"
@@ -954,12 +954,19 @@ fn sink_open_member(deaths: &death_set::DeathSet) -> u64
 fn poll_serial_clients(state: &SvcmgrState, signalled: bool) -> Option<Step>
 {
     let deferred = state.deferred.as_ref()?;
-    let sink_present = state
-        .table
-        .services
-        .iter()
-        .zip(&state.table.recipes)
-        .any(|(svc, recipe)| svc.active && recipe.as_ref().is_some_and(|r| r.log_sink));
+    let sink_present =
+        state
+            .table
+            .services
+            .iter()
+            .zip(&state.table.recipes)
+            .any(|(svc, recipe)| {
+                recipe.as_ref().is_some_and(|r| r.log_sink)
+                    && svcmgr_defs::serial_clients::log_sink_present(
+                        svc.active,
+                        svc.memory_wait.is_some(),
+                    )
+            });
     Some(deferred.wait.poll(signalled, sink_present, now_ns()))
 }
 

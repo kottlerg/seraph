@@ -803,10 +803,10 @@ memory ([restart-protocol.md § Decision tree](restart-protocol.md#decision-tree
 its endpoint and routes deaths throughout the wait.
 
 A log sink that dies before it signals is waited for through its restart, under the same
-deadline; one marked down ends the wait by the second exit. A restarted log sink signals again once
-its writers are open, which svcmgr, with no serial client left to launch, ignores. When svcmgr could
-not create the Notification or add it to its wait set, which it logs at warn, no recipe is
-deferred and slot 7 is absent from the log sink's round.
+deadline, a restart waiting for memory included; one marked down ends the wait by the second exit.
+A restarted log sink signals again once its writers are open, which svcmgr, with no serial client
+left to launch, ignores. When svcmgr could not create the Notification or add it to its wait set,
+which it logs at warn, no recipe is deferred and slot 7 is absent from the log sink's round.
 
 The shutdown actuator can be a serial client, or seed a name one provides, and is then recorded only
 once they launch. A graceful shutdown that a `critical` service's unrecoverable death starts while

@@ -15,10 +15,11 @@
 //! consumer's word that the window's items have passed, and reads again. Both
 //! reads are on one CPU, so a window is the elapsed counter time on that CPU
 //! wherever the pair ran. That CPU halts in a window when nothing else runs
-//! there, so every window is also checked against the kernel's elapsed
-//! microseconds, a clock that runs through halts ([`bench::CycleRate`]), and a
-//! window whose counter did not count its elapsed time is left out of the
-//! samples (services/ubench/README.md § Benchmarks).
+//! there, so every window in which that CPU halted is also checked against the
+//! kernel's elapsed microseconds, a clock that runs through halts
+//! ([`bench::CycleRate::window_counted`]), and a window whose counter did not
+//! count its elapsed time is left out of the samples
+//! (services/ubench/README.md § Benchmarks).
 
 use std::hint::black_box;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -526,7 +527,7 @@ fn observe(counters: &Counters, chan: &Channel) -> Result<Measured, String>
     let mut clock_stopped = 0u64;
     let mut elapsed = 0u64;
     let mut before = [[0u32; COUNT_VIEWS.len()]; 2];
-    let idle = IdleSpan::open();
+    let mut idle = IdleSpan::open();
     let rate = calibrate(counters, timed)?;
     for i in 0..WARMUP_WINDOWS + WINDOWS
     {
@@ -534,13 +535,17 @@ fn observe(counters: &Counters, chan: &Channel) -> Result<Measured, String>
         {
             before = counts(threads)?;
         }
+        // The halts of BENCH_CPU in the window alone: the mark before it ends
+        // the span's part since the last window.
+        let _ = idle.mark();
         let (cycles, micros) = window(counters, chan)?;
+        let halts = idle.mark();
         if i < WARMUP_WINDOWS
         {
             continue;
         }
         elapsed = elapsed.saturating_add(micros);
-        if rate.counted(cycles, micros)
+        if rate.window_counted(cycles, micros, halts)
         {
             samples.push(cycles);
         }

@@ -5,3 +5,4 @@ qemu	QEMU emulator version 11.1.3
 host-cpu	12th Gen Intel(R) Core(TM) i9-12900K (16 host CPUs)
 host-kernel	Linux 7.3.0-273-linux-tkg
 accel	kvm kvm.halt_poll_ns=200000 kvm_intel.enable_apicv=Y kvm_intel.enable_ipiv=N kvm_intel.ept=Y kvm_intel.ple_gap=0 kvm_intel.ple_window=0
+clocksource	tsc

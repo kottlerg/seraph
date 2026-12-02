@@ -458,6 +458,7 @@ fn run_waves(
                         accel,
                         execution,
                         run: run_id,
+                        clocksource: crate::host_lock::clocksource(),
                     };
                     save_log(dir, &log_path, &saved, &outcome)?;
                     kept_logs.push(dir.join(saved_log_name(&saved)));
@@ -1324,6 +1325,10 @@ struct SavedRun
     /// trailer records as `icount=on` or `icount=off`.
     execution: Execution,
     run: u32,
+    /// The host kernel's clocksource when the run ended
+    /// (`crate::host_lock::clocksource`), which a host-mode comparison
+    /// requires to be `REFERENCE_CLOCKSOURCE`.
+    clocksource: Option<String>,
 }
 
 /// File name `--save-logs` gives a run's copy: `<arch>-<cpus>cpu-<run>.log`.
@@ -1343,7 +1348,7 @@ pub(crate) fn saved_log_file(arch: Arch, cpus: u32, run: u32) -> String
 fn trailer_line(saved: &SavedRun, outcome: &RunOutcome) -> String
 {
     format!(
-        "{}arch={} cpus={} accel={} icount={} run={} outcome={} wall_s={:.3}",
+        "{}arch={} cpus={} accel={} icount={} run={} outcome={} wall_s={:.3} clocksource={}",
         crate::timing::TRAILER_PREFIX,
         saved.arch,
         saved.cpus,
@@ -1355,7 +1360,8 @@ fn trailer_line(saved: &SavedRun, outcome: &RunOutcome) -> String
         },
         saved.run,
         outcome.status.label().replace(' ', "_"),
-        outcome.elapsed.as_secs_f64()
+        outcome.elapsed.as_secs_f64(),
+        saved.clocksource.as_deref().unwrap_or("unknown")
     )
 }
 
@@ -2277,6 +2283,7 @@ mod tests
             accel: "tcg",
             execution: Execution::Icount,
             run: 2,
+            clocksource: Some("tsc".to_string()),
         };
         let outcome = RunOutcome {
             run: 2,
@@ -2295,6 +2302,8 @@ mod tests
         assert_eq!(t.cpus, Some(65));
         assert_eq!(t.accel.as_deref(), Some("tcg"));
         assert!((t.wall_secs.unwrap() - 71.25).abs() < 1e-9);
+        let run = crate::benchmark::parse_run(&text).unwrap();
+        assert_eq!(run.clocksource.as_deref(), Some("tsc"));
     }
 
     // SIGKILL (our own timeout kill, or OOM) is NOT a tolerated QEMU crash.

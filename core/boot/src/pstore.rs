@@ -11,10 +11,11 @@
 //! The base is remembered in one UEFI variable, [`PSTORE_VARIABLE`] under
 //! [`SERAPH_VENDOR_GUID`], non-volatile and reachable by boot services alone:
 //! its eight bytes are the base, little-endian. [`reserve`] reads it before
-//! any other allocation of the boot and reserves that base again; when there
-//! is none, or the firmware no longer gives that base, it places the region
-//! afresh ([`placement`]), reports it fresh, and records the new base. The bootloader never
-//! writes the region's bytes, and the size never comes from the variable.
+//! any other allocation of the boot but the buffer of the entry memory-map
+//! snapshot, and reserves that base again; when there is none, or the firmware
+//! no longer gives that base, it places the region afresh ([`placement`]),
+//! reports it fresh, and records the new base. The bootloader never writes the
+//! region's bytes, and the size never comes from the variable.
 
 use boot_protocol::{PSTORE_FRESH, PSTORE_REGION_BYTES, PstoreRegion};
 

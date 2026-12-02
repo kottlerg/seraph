@@ -48,13 +48,14 @@ pub const FAULT_OUTCOME_PENDING: u8 = 0;
 /// [`ThreadControlBlock::fault_outcome`] value: resume (re-execute / continue).
 pub const FAULT_OUTCOME_RESUME: u8 = 1;
 /// [`ThreadControlBlock::fault_outcome`] value: unhandled with no reply
-/// (handler thread destroyed, binding severed, or thread cancelled): the
-/// faulting thread is killed, or its restartable syscall fails.
+/// (handler thread destroyed, binding severed, or the delivery released by a
+/// later receive of the handler): the faulting thread is killed, or its
+/// restartable syscall fails.
 pub const FAULT_OUTCOME_KILL: u8 = 2;
 /// [`ThreadControlBlock::fault_outcome`] value: the binding changed while the
-/// delivery was in flight; [`fault_dispatch`] delivers the fault again under
-/// the binding current then (docs/fault-handling.md § Delivery, Resume, and
-/// Kill).
+/// delivery was in flight, or a stop of the faulting thread cancelled it;
+/// [`fault_dispatch`] delivers the fault again under the binding current then
+/// (docs/fault-handling.md § Delivery, Resume, and Kill).
 pub const FAULT_OUTCOME_REDELIVER: u8 = 3;
 /// [`ThreadControlBlock::fault_outcome`] value: unhandled because the handler
 /// replied [`syscall::FAULT_REPLY_KILL`]. Taken as [`FAULT_OUTCOME_KILL`] is;
@@ -200,8 +201,7 @@ pub enum KillCause
     /// read it.
     BindingCleared,
     /// The delivery was cancelled before any reply claimed it (handler thread
-    /// destroyed, a later receive on the handler thread, or a stop of the
-    /// faulting thread).
+    /// destroyed, or a later receive on the handler thread).
     Cancelled,
     /// The handler replied [`syscall::FAULT_REPLY_KILL`], with the reason its
     /// reply's data word 0 carried, if it sent one; or a VM-class handler

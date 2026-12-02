@@ -423,11 +423,11 @@ fn recv_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
     {
         ipc::recv_guard::RecvFailureStage::First => __emit_at(
             ipc::stream_labels::LEVEL_WARN,
-            core::format_args!("fs-release: receive failing, err={err:#x}"),
+            core::format_args!("fs-release: receive failing, err={err}"),
         ),
         ipc::recv_guard::RecvFailureStage::Fatal => __emit_at(
             ipc::stream_labels::LEVEL_ERROR,
-            core::format_args!("fs-release: receive wedged, err={err:#x}"),
+            core::format_args!("fs-release: receive wedged, err={err}"),
         ),
     }
 }

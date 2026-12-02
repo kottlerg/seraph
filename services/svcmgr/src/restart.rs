@@ -369,7 +369,7 @@ fn create_from_file(
         Ok(r) => r,
         Err(e) =>
         {
-            std::os::seraph::log!(warn: "create: CREATE_FROM_FILE call failed, err={e:#x}");
+            std::os::seraph::log!(warn: "create: CREATE_FROM_FILE call failed, err={e}");
             delete_caps(&[file_cap, badged_creator]);
             return Err(CreateFailure::Other);
         }

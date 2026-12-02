@@ -1507,7 +1507,7 @@ fn self_mount(rt: &VfsdRuntime, ipc_buf: *mut u64) -> bool
         }
         Err(code) =>
         {
-            std::os::seraph::log!(error: "FATAL: root self-mount failed: code={code:#x}");
+            std::os::seraph::log!(error: "FATAL: root self-mount failed: code={code}");
             return false;
         }
     }
@@ -1995,7 +1995,7 @@ fn driver_unmount(endpoint: u64, force: Force, ipc_buf: *mut u64) -> DriverUnmou
         }
         Err(code) =>
         {
-            std::os::seraph::log!(warn: "unmount: FS_UNMOUNT call failed, code={code:#x}");
+            std::os::seraph::log!(warn: "unmount: FS_UNMOUNT call failed, code={code}");
             DriverUnmount::Failed
         }
     }
@@ -2018,7 +2018,7 @@ fn teardown_mount(mount: &Mount, ipc_buf: *mut u64)
         Err(code) =>
         {
             std::os::seraph::log!(
-                warn: "unmount: no driver death within {DRIVER_DEATH_TIMEOUT_MS} ms, code={code:#x}"
+                warn: "unmount: no driver death within {DRIVER_DEATH_TIMEOUT_MS} ms, code={code}"
             );
         }
     }
@@ -2044,7 +2044,7 @@ fn destroy_driver(mount: &Mount, ipc_buf: *mut u64)
     // SAFETY: ipc_buf is the registered IPC buffer.
     if let Err(code) = unsafe { ipc::ipc_call(mount.process, &destroy, ipc_buf) }
     {
-        std::os::seraph::log!(warn: "unmount: DESTROY_PROCESS failed, code={code:#x}");
+        std::os::seraph::log!(warn: "unmount: DESTROY_PROCESS failed, code={code}");
     }
     log_cap_delete("driver process handle", mount.process);
     log_cap_delete("driver death queue", mount.death_queue);
@@ -2070,7 +2070,7 @@ fn auto_mount_role(rt: &VfsdRuntime, ipc_buf: *mut u64, want: Want<'_>, mount_pa
             log_cap_delete("auto-mount caller cap", caller_cap);
             std::os::seraph::log!("{shown} auto-mounted");
         }
-        Err(code) => std::os::seraph::log!(warn: "{shown} not auto-mounted, code={code:#x}"),
+        Err(code) => std::os::seraph::log!(warn: "{shown} not auto-mounted, code={code}"),
     }
 }
 
@@ -2087,7 +2087,7 @@ fn log_cap_delete(context: &str, slot: u64)
     }
     if let Err(code) = syscall::cap_delete(slot)
     {
-        std::os::seraph::log!(warn: "cap_delete of {context} failed, slot={slot} code={code:#x}");
+        std::os::seraph::log!(warn: "cap_delete of {context} failed, slot={slot} code={code}");
     }
 }
 
@@ -2508,7 +2508,7 @@ impl grant::GrantOps for PartitionIo
         let revoked = syscall::cap_revoke_all(cap);
         if let Err(code) = revoked
         {
-            std::os::seraph::log!(warn: "partition cap_revoke_all failed, code={code:#x}");
+            std::os::seraph::log!(warn: "partition cap_revoke_all failed, code={code}");
         }
         grant::Step::of(revoked.map(|()| true))
     }
@@ -2538,7 +2538,7 @@ impl grant::GrantOps for PartitionIo
             }
             Err(code) =>
             {
-                std::os::seraph::log!(warn: "BLK_RETIRE_PARTITION call failed, code={code:#x}");
+                std::os::seraph::log!(warn: "BLK_RETIRE_PARTITION call failed, code={code}");
             }
         }
         grant::Step::of_retire(reply.as_ref().map(|r| r.label).map_err(|&code| code))

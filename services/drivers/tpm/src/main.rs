@@ -257,7 +257,7 @@ fn map_window(self_aspace: u64, cap: u64, bytes: u64) -> Window
     // § Safety).
     if let Err(e) = unsafe { std::os::seraph::mmio_map_funded(self_aspace, cap, va, pages) }
     {
-        std::os::seraph::log!(error: "register window mmio_map failed, err={e:#x}");
+        std::os::seraph::log!(error: "register window mmio_map failed, err={e}");
         syscall::thread_exit();
     }
     let Ok(len) = usize::try_from(bytes)

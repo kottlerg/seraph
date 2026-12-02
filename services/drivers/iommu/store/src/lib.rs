@@ -228,7 +228,7 @@ impl Store
             Ok(reply) => reply,
             Err(e) =>
             {
-                std::os::seraph::log!(warn: "table pages: memmgr call failed, err={e:#x}");
+                std::os::seraph::log!(warn: "table pages: memmgr call failed, err={e}");
                 return false;
             }
         };
@@ -263,7 +263,7 @@ impl Store
             Ok(phys) => phys,
             Err(e) =>
             {
-                std::os::seraph::log!(warn: "table pages: physical base not read, err={e:#x}");
+                std::os::seraph::log!(warn: "table pages: physical base not read, err={e}");
                 let _ = syscall::cap_delete(cap);
                 return false;
             }
@@ -284,7 +284,7 @@ impl Store
         };
         if let Err(e) = mapped
         {
-            std::os::seraph::log!(warn: "table pages: mem_map failed, err={e:#x}");
+            std::os::seraph::log!(warn: "table pages: mem_map failed, err={e}");
             // A failed map may leave the pages it mapped before failing, and
             // deleting a Memory cap does not unmap them, so they are unmapped
             // first; the range returns to the arena only once nothing is

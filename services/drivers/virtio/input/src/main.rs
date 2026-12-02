@@ -192,7 +192,7 @@ fn map_register_window(caps: &DriverCaps, layout: &RegisterLayout) -> u64
         };
         if let Err(e) = mapped
         {
-            std::os::seraph::log!(error: "BAR mmio_map failed, err={e:#x}");
+            std::os::seraph::log!(error: "BAR mmio_map failed, err={e}");
             syscall::thread_exit();
         }
     }
@@ -214,7 +214,7 @@ fn query_device_info(devmgr_ep: u64, ipc_buf: *mut u64) -> VirtioPciStartupInfo
         Ok(reply) => reply,
         Err(e) =>
         {
-            std::os::seraph::log!(error: "QUERY_DEVICE_INFO failed, err={e:#x}");
+            std::os::seraph::log!(error: "QUERY_DEVICE_INFO failed, err={e}");
             syscall::thread_exit();
         }
     };
@@ -355,7 +355,7 @@ fn allocate_and_map_rings(queue_size: u16, caps: &DriverCaps, ipc_buf: *mut u64)
     };
     if let Err(e) = mapped
     {
-        std::os::seraph::log!(error: "ring mem_map failed, err={e:#x}");
+        std::os::seraph::log!(error: "ring mem_map failed, err={e}");
         syscall::thread_exit();
     }
     let Some(ring_bytes) = ring_pages
@@ -484,7 +484,7 @@ fn setup_event_buffers(caps: &DriverCaps, buf_count: u16, ipc_buf: *mut u64) -> 
     };
     if let Err(e) = mapped
     {
-        std::os::seraph::log!(error: "event buffer mem_map failed, err={e:#x}");
+        std::os::seraph::log!(error: "event buffer mem_map failed, err={e}");
         syscall::thread_exit();
     }
     // SAFETY: va is mapped writable, one page.
@@ -593,7 +593,7 @@ fn start_interrupts(interrupt: DeviceInterrupt, window_va: u64, layout: &Registe
     };
     if let Err(e) = syscall::irq_register(interrupt.cap(), irq_notification, interrupt.mode())
     {
-        std::os::seraph::log!(error: "irq_register failed, err={e:#x}");
+        std::os::seraph::log!(error: "irq_register failed, err={e}");
         syscall::thread_exit();
     }
     let transport = PciTransport::new(window_va, layout);
@@ -631,11 +631,11 @@ fn isr_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
     {
         ipc::recv_guard::RecvFailureStage::First =>
         {
-            std::os::seraph::log!(warn: "interrupt: receive failing, err={err:#x}");
+            std::os::seraph::log!(warn: "interrupt: receive failing, err={err}");
         }
         ipc::recv_guard::RecvFailureStage::Fatal =>
         {
-            std::os::seraph::log!(error: "interrupt: receive wedged, err={err:#x}");
+            std::os::seraph::log!(error: "interrupt: receive wedged, err={err}");
         }
     }
 }

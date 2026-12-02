@@ -318,6 +318,24 @@ pub fn reentry_main(role: &str)
     }
 }
 
+/// [`ipc::recv_guard::RecvGuard`] hook of the fixture's receive loop: the
+/// words of `recv_pool::log_recv_failure` at info, the level of a line of a
+/// fixture svctest runs (services/logd/docs/ipc-interface.md § Levels).
+fn recv_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
+{
+    match stage
+    {
+        ipc::recv_guard::RecvFailureStage::First =>
+        {
+            std::os::seraph::log!("receive failing, err={err}");
+        }
+        ipc::recv_guard::RecvFailureStage::Fatal =>
+        {
+            std::os::seraph::log!("receive wedged, err={err}");
+        }
+    }
+}
+
 /// The reserve-creator fixture: serve [`PREPARE`] and [`CREATE`] on the
 /// endpoint its recipe provides, which svcmgr delivers in bootstrap slot 0.
 /// Its node is a reserve node, so it may allocate.
@@ -343,7 +361,7 @@ fn fixture_main() -> !
     std::os::seraph::log!("serving");
     let mut files: Files = [(0, 0); ATTEMPTS];
     let mut next = 0;
-    let mut guard = ipc::recv_guard::RecvGuard::new(::recv_pool::log_recv_failure);
+    let mut guard = ipc::recv_guard::RecvGuard::new(recv_diag);
     loop
     {
         // SAFETY: ipc_buf is the registered IPC buffer page.

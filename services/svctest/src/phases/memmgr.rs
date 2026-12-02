@@ -589,7 +589,7 @@ pub fn cspace_slot_budget_phase(_: &Caps)
         after >= want,
         "CSpace headroom {after} after funding falls short of {want}"
     );
-    std::os::seraph::log!("cspace_headroom: headroom funded {before} -> {after}, asked={want}");
+    std::os::seraph::log!("cspace_slot_budget: headroom funded {before} -> {after}, asked={want}");
 }
 
 /// The low-water mark the [`cspace_headroom_phase`] holds svctest's `CSpace`
@@ -670,7 +670,7 @@ pub fn cspace_headroom_phase(_: &Caps)
         "the CSpace held {copies} more slots without growing past {before}"
     );
     std::os::seraph::log!(
-        "cspace_slot_budget: CSpace held past its start, copies={copies} \
+        "cspace_headroom: CSpace held past its start, copies={copies} \
          start_headroom={start_headroom} capacity={before}->{after}"
     );
 }

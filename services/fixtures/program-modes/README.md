@@ -669,8 +669,8 @@ order, and a run's panic message names it with ` (pinned)` for the pinned run:
 - the child's exit status is a success; otherwise it panics with `threadchurn: fixture exited
   non-zero` and the exit code.
 
-A failed spawn, read, or wait panics the phase as well. After both runs it logs `threadchurn phase
-passed`.
+A failed spawn, read, or wait panics the phase as well. After both runs the phase returns, and
+svctest's runner logs `phase=threadchurn passed`.
 
 ---
 

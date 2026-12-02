@@ -274,6 +274,7 @@ fn boot(ctx: &Context, args: &CaseArgs, layout: DiskLayout) -> Result<()>
         round: Round::Boot,
         transcript: String::new(),
         log: String::new(),
+        early_prompt: false,
         stub: None,
     };
     let driven = test
@@ -315,6 +316,11 @@ struct Test<'a>
     transcript: String,
     /// Every serial line of the boot.
     log: String,
+    /// Whether the shell's first prompt reached the serial stream before the
+    /// terminal's [`READY_MARKER`] line, which passes through logd's journal
+    /// while the prompt goes to the serial driver directly, so it can come
+    /// first; the keyboard round counts it as its prompt.
+    early_prompt: bool,
     /// The connection to the GDB stub, once it has attached.
     stub: Option<Stub>,
 }
@@ -330,7 +336,7 @@ impl Test<'_>
             return Ok(());
         }
         let saw_child = self.transcript.contains(CHILD_LINE);
-        let saw_prompt = self.transcript.contains(PROMPT);
+        let saw_prompt = self.saw_prompt();
         let saw_echo = is_subsequence(&self.transcript, ECHO_SUBSEQUENCE);
         bail!(
             "terminal interactive test: incomplete within {}s (failed at {}; \
@@ -388,12 +394,13 @@ impl Test<'_>
     fn advance(&mut self, line: &str) -> Result<()>
     {
         let round_done = self.transcript.contains(CHILD_LINE)
-            && self.transcript.contains(PROMPT)
+            && self.saw_prompt()
             && is_subsequence(&self.transcript, ECHO_SUBSEQUENCE);
         match self.round
         {
             Round::Boot if line.contains(READY_MARKER) =>
             {
+                self.early_prompt = self.transcript.contains(PROMPT);
                 self.next(Round::Keyboard);
                 qmp::inject_events(self.qmp, EVENTS).context("QMP key injection failed")?;
             }
@@ -447,6 +454,14 @@ impl Test<'_>
 
     /// Start `round` on a cleared transcript, so its assertions cannot be
     /// met by the output of an earlier one.
+    /// Whether the current round has seen the shell's prompt: in its
+    /// transcript, or, in the keyboard round, before the terminal's
+    /// [`READY_MARKER`] ([`Self::early_prompt`]).
+    fn saw_prompt(&self) -> bool
+    {
+        self.transcript.contains(PROMPT) || (self.round == Round::Keyboard && self.early_prompt)
+    }
+
     fn next(&mut self, round: Round)
     {
         self.round = round;

@@ -983,7 +983,10 @@ releases the driver, waits for the guest to print
 sequence (`help`, a stray `x`, Backspace, Return) via QMP `input-send-event`,
 and asserts — host-side — that the terminal's local echo, the shell's `$ `
 prompt, and the relayed `help` output (`shell built-ins:`) appear on the serial
-stream. After the keyboard round passes, the transcript is cleared and the same
+stream. The shell's first prompt goes to the serial driver directly while the
+terminal's READY line passes through logd's journal, so the prompt can come
+first; the keyboard round counts a prompt seen before the READY line. After the
+keyboard round passes, the transcript is cleared and the same
 sequence is written to the guest UART over QEMU's bidirectional `-serial stdio`,
 with the same echo, prompt, and `shell built-ins:` assertions (the serial RX
 round, #291). It then kills the virtio-input driver through the stub, moving its

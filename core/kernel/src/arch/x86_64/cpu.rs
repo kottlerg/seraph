@@ -800,6 +800,98 @@ pub unsafe fn verify_baseline()
 #[cfg(test)]
 pub unsafe fn verify_baseline() {}
 
+// ── Memory types (PAT) ────────────────────────────────────────────────────────
+
+/// `IA32_PAT`: the eight memory types a leaf's PAT, PCD and PWT bits select.
+#[cfg(not(test))]
+const IA32_PAT: u32 = 0x277;
+
+/// The `IA32_PAT` layout the paging encoders select from
+/// (`paging::memory_type_bits`), the value the architecture gives it at
+/// power-on and reset: entries 0 to 3 are WB (6), WT (4), UC- (7) and UC (0),
+/// and entries 4 to 7 repeat them.
+pub const PAT_LAYOUT: u64 = 0x0007_0406_0007_0406;
+
+/// Hold this CPU's `IA32_PAT` to [`PAT_LAYOUT`], so a leaf's PWT and PCD
+/// bits select the memory type the kernel encoded on every CPU, whatever the
+/// firmware left there. A CPU that already holds it is left as it is;
+/// another is rewritten by the sequence the Intel SDM (Vol. 3A, Memory Cache
+/// Control, Programming the PAT) gives for a memory-type change (caching disabled, caches written back and
+/// invalidated, TLBs flushed with global entries, and both again after the
+/// write), and the boot halts naming the CPU `cpu` when the value does not
+/// read back.
+///
+/// # Safety
+/// Ring 0 on the CPU `cpu` names, with interrupts disabled, once, before it
+/// touches a page through a leaf with PWT or PCD set.
+#[cfg(not(test))]
+pub unsafe fn establish_memory_types(cpu: u32)
+{
+    /// `CR0.CD` (cache disable).
+    const CR0_CD: u64 = 1 << 30;
+    /// `CR0.NW` (not write-through).
+    const CR0_NW: u64 = 1 << 29;
+    /// `CR4.PGE` (global pages); a write that changes it flushes every TLB
+    /// entry, global ones and those of every PCID included.
+    const CR4_PGE: u64 = 1 << 7;
+
+    // SAFETY: ring 0 per the caller; IA32_PAT exists on every x86-64 CPU.
+    if unsafe { read_msr(IA32_PAT) } == PAT_LAYOUT
+    {
+        return;
+    }
+    let cr0 = super::fpu::read_cr0();
+    let cr4 = read_cr4();
+    let flush_tlb = || {
+        if cr4 & CR4_PGE != 0
+        {
+            // SAFETY: clearing and restoring PGE changes only which
+            // translations are cached.
+            unsafe {
+                write_cr4(cr4 & !CR4_PGE);
+                write_cr4(cr4);
+            }
+        }
+        else
+        {
+            // SAFETY: a CR3 reload with its own value only drops cached
+            // translations.
+            unsafe { super::paging::flush_tlb_all() };
+        }
+    };
+    // SAFETY: ring 0 with interrupts disabled (caller); caching is disabled
+    // only across the write and restored after it, and `wbinvd` writes every
+    // dirty line back before it invalidates, so no store is lost.
+    unsafe {
+        super::fpu::write_cr0((cr0 | CR0_CD) & !CR0_NW);
+        core::arch::asm!("wbinvd", options(nostack, preserves_flags));
+    }
+    flush_tlb();
+    // SAFETY: as above; PAT_LAYOUT holds only valid memory-type encodings.
+    unsafe {
+        write_msr(IA32_PAT, PAT_LAYOUT);
+        core::arch::asm!("wbinvd", options(nostack, preserves_flags));
+    }
+    flush_tlb();
+    // SAFETY: restores the CR0 this function read.
+    unsafe { super::fpu::write_cr0(cr0) };
+    // SAFETY: as for the first read.
+    let kept = unsafe { read_msr(IA32_PAT) };
+    if kept != PAT_LAYOUT
+    {
+        crate::kprintln_direct!(
+            "FATAL: pat: IA32_PAT write not kept, cpu={} value={:#x}",
+            cpu,
+            kept
+        );
+        halt_loop();
+    }
+}
+
+/// Test-build stub: `IA32_PAT` is a privileged register.
+#[cfg(test)]
+pub unsafe fn establish_memory_types(_cpu: u32) {}
+
 /// Make instruction fetch on every CPU see the stores made before the call
 /// (`mm::icache::sync_user_code`). Nothing to do on x86-64: instruction fetch
 /// is coherent with stores on every CPU, and code another CPU modified needs

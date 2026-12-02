@@ -15,7 +15,7 @@
 //! Pure functions of their arguments with no dependency on the rest of the
 //! arch module.
 
-use crate::mm::paging::{LeafGrant, PagingError};
+use crate::mm::paging::{CacheMode, LeafGrant, PagingError};
 
 /// Split a hart ID into the SBI `(hart_mask, hart_mask_base)` pair.
 ///
@@ -334,8 +334,39 @@ pub(super) fn kernel_leaf_permits(pte: u64, access: KernelAccess) -> bool
 /// PTE bit U: the page is reachable from U-mode.
 pub(super) const PTE_USER: u64 = 1 << 4;
 /// Svpbmt PBMT field, bits \[62:61\]: zero (PMA) is the platform's memory
-/// type, which every RAM mapping uses; NC and IO are the non-cacheable types.
+/// type, which RAM mappings use; NC and IO are the non-cacheable types.
 pub(super) const PTE_PBMT_MASK: u64 = 0b11 << 61;
+/// PBMT=NC (01): non-cacheable, idempotent, weakly ordered main memory, the
+/// write-through type ([`CacheMode::WriteThrough`]): every store reaches
+/// memory, and the region it maps is RAM.
+pub(super) const PTE_PBMT_NC: u64 = 0b01 << 61;
+/// PBMT=IO (10): non-cacheable, non-idempotent, strongly ordered (channel 0),
+/// the device-MMIO type, the analogue of x86-64 PCD|PWT (strong UC), which
+/// device correctness under the `shared/mmio` I/O fences requires.
+pub(super) const PTE_PBMT_IO: u64 = 0b10 << 61;
+
+/// The PBMT bits of a leaf of memory type `cache`.
+pub(super) const fn pbmt_bits(cache: CacheMode) -> u64
+{
+    match cache
+    {
+        CacheMode::WriteBack => 0,
+        CacheMode::WriteThrough => PTE_PBMT_NC,
+        CacheMode::Uncacheable => PTE_PBMT_IO,
+    }
+}
+
+/// The memory type a leaf's PBMT field selects: PMA is write-back, NC
+/// write-through, and IO or the reserved encoding (11) uncacheable.
+pub(super) const fn memory_type_of(pte: u64) -> CacheMode
+{
+    match pte & PTE_PBMT_MASK
+    {
+        0 => CacheMode::WriteBack,
+        PTE_PBMT_NC => CacheMode::WriteThrough,
+        _ => CacheMode::Uncacheable,
+    }
+}
 
 /// RSW bit 8 of a user leaf: its [`LeafGrant`] holds write. The RSW field,
 /// bits \[9:8\], is the only one the privileged specification leaves to
@@ -396,8 +427,8 @@ pub(super) fn protected_leaf(prior: u64, new: u64) -> Result<u64, PagingError>
 }
 
 /// The access the user leaf PTE `pte` grants, or `None` when it is not valid
-/// or not user-accessible (`paging::user_leaf_flags`). `uncacheable` is set
-/// for any PBMT other than PMA.
+/// or not user-accessible (`paging::user_leaf_flags`). `cache` is the type
+/// its PBMT field selects ([`memory_type_of`]).
 pub(super) fn user_leaf_flags(pte: u64) -> Option<crate::mm::paging::PageFlags>
 {
     if pte & PTE_VALID == 0 || pte & PTE_USER == 0
@@ -408,7 +439,7 @@ pub(super) fn user_leaf_flags(pte: u64) -> Option<crate::mm::paging::PageFlags>
         readable: pte & PTE_READ != 0,
         writable: pte & PTE_WRITE != 0,
         executable: pte & PTE_EXECUTE != 0,
-        uncacheable: pte & PTE_PBMT_MASK != 0,
+        cache: memory_type_of(pte),
     })
 }
 
@@ -627,15 +658,39 @@ mod tests
         assert!(user_leaf_flags(PTE_VALID | PTE_READ | PTE_WRITE).is_none());
         assert!(user_leaf_flags(PTE_USER | PTE_READ).is_none());
         let rx = user_leaf_flags(PTE_VALID | PTE_USER | PTE_READ | PTE_EXECUTE).unwrap();
-        assert!(rx.readable && rx.executable && !rx.writable && !rx.uncacheable);
+        assert!(rx.readable && rx.executable && !rx.writable && rx.cache == CacheMode::WriteBack);
         let x_only = user_leaf_flags(PTE_VALID | PTE_USER | PTE_EXECUTE).unwrap();
         assert!(!x_only.readable && x_only.executable);
         let rw = user_leaf_flags(PTE_VALID | PTE_USER | PTE_READ | PTE_WRITE).unwrap();
         assert!(rw.writable && !rw.executable);
         let io = user_leaf_flags(PTE_VALID | PTE_USER | PTE_READ | (0b10 << 61)).unwrap();
-        assert!(io.uncacheable);
+        assert_eq!(io.cache, CacheMode::Uncacheable);
         let nc = user_leaf_flags(PTE_VALID | PTE_USER | PTE_READ | (0b01 << 61)).unwrap();
-        assert!(nc.uncacheable);
+        assert_eq!(nc.cache, CacheMode::WriteThrough);
+        let reserved = user_leaf_flags(PTE_VALID | PTE_USER | PTE_READ | (0b11 << 61)).unwrap();
+        assert_eq!(reserved.cache, CacheMode::Uncacheable);
+    }
+
+    // Defect caught: a write-through leaf encoded as PMA (cached, so a reset
+    // loses its newest stores) or as IO (strongly ordered device memory), or
+    // a type that does not read back as itself.
+    #[test]
+    fn each_memory_type_encodes_its_pbmt_and_reads_back()
+    {
+        assert_eq!(pbmt_bits(CacheMode::WriteBack), 0);
+        assert_eq!(pbmt_bits(CacheMode::WriteThrough), 0b01 << 61);
+        assert_eq!(pbmt_bits(CacheMode::Uncacheable), 0b10 << 61);
+        for cache in [
+            CacheMode::WriteBack,
+            CacheMode::WriteThrough,
+            CacheMode::Uncacheable,
+        ]
+        {
+            assert_eq!(
+                memory_type_of(pbmt_bits(cache) | PTE_VALID | PTE_READ),
+                cache
+            );
+        }
     }
 
     // Defect caught: a protect that rebuilt the leaf from its new rights alone
@@ -651,12 +706,15 @@ mod tests
         let read_only = PTE_VALID | PTE_USER | PTE_READ | ppn;
         let protected = protected_leaf(device, read_only).unwrap();
         let flags = user_leaf_flags(protected).unwrap();
-        assert!(flags.uncacheable && !flags.writable);
+        assert!(flags.cache == CacheMode::Uncacheable && !flags.writable);
         assert_eq!(protected & !(PTE_PBMT_MASK | PTE_GRANT_WRITE), read_only);
 
         let ram = PTE_VALID | PTE_USER | PTE_READ | ppn;
         let protected = protected_leaf(ram, read_only | (0b10 << 61)).unwrap();
-        assert!(!user_leaf_flags(protected).unwrap().uncacheable);
+        assert_eq!(
+            user_leaf_flags(protected).unwrap().cache,
+            CacheMode::WriteBack
+        );
     }
 
     // Defect caught (#868): a permission change that let a leaf take W or X
@@ -889,12 +947,12 @@ mod proofs
     use core::cell::Cell;
 
     use super::{
-        KernelAccess, PTE_EXECUTE, PTE_GRANT_EXECUTE, PTE_GRANT_WRITE, PTE_PBMT_MASK, PTE_READ,
-        PTE_USER, PTE_VALID, PTE_WRITE, SSTATUS_FS_MASK, SeedError, SeedPoll, decode_seed,
-        grant_bits, is_first_use_trap, kernel_leaf_permits, page_round_up, protected_leaf,
-        sbi_hart_mask, seed_word, user_leaf_flags, user_leaf_grant,
+        KernelAccess, PTE_EXECUTE, PTE_GRANT_EXECUTE, PTE_GRANT_WRITE, PTE_PBMT_MASK, PTE_PBMT_NC,
+        PTE_READ, PTE_USER, PTE_VALID, PTE_WRITE, SSTATUS_FS_MASK, SeedError, SeedPoll,
+        decode_seed, grant_bits, is_first_use_trap, kernel_leaf_permits, page_round_up,
+        protected_leaf, sbi_hart_mask, seed_word, user_leaf_flags, user_leaf_grant,
     };
-    use crate::mm::paging::{LeafGrant, PagingError};
+    use crate::mm::paging::{CacheMode, LeafGrant, PagingError};
 
     /// The `OPST` field of a `seed` CSR value.
     fn opst(value: u64) -> u64
@@ -972,7 +1030,14 @@ mod proofs
                 assert_eq!(flags.readable, pte & PTE_READ != 0);
                 assert_eq!(flags.writable, pte & PTE_WRITE != 0);
                 assert_eq!(flags.executable, pte & PTE_EXECUTE != 0);
-                assert_eq!(flags.uncacheable, pte & PTE_PBMT_MASK != 0);
+                assert_eq!(
+                    flags.cache == CacheMode::WriteBack,
+                    pte & PTE_PBMT_MASK == 0
+                );
+                assert_eq!(
+                    flags.cache == CacheMode::WriteThrough,
+                    pte & PTE_PBMT_MASK == PTE_PBMT_NC
+                );
             }
             None => assert!(pte & PTE_VALID == 0 || pte & PTE_USER == 0),
         }

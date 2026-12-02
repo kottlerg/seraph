@@ -229,6 +229,15 @@ pub unsafe fn verify_baseline()
     }
 }
 
+/// Hold this hart to the memory types the paging encoders select. A no-op on
+/// RISC-V: the Svpbmt types PMA, NC and IO a leaf's PBMT field names are fixed
+/// by the architecture, with no register that remaps them (x86-64 programs
+/// its `IA32_PAT` here).
+///
+/// # Safety
+/// No preconditions; `unsafe` only for signature parity with the x86-64 item.
+pub unsafe fn establish_memory_types(_cpu: u32) {}
+
 /// SBI RFENCE extension ID — ASCII "RFNC".
 const SBI_EXT_RFENCE: u64 = 0x5246_4E43;
 

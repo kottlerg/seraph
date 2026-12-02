@@ -1628,6 +1628,10 @@ pub struct CSpaceLayout
     /// Slot index of the RO `Memory` cap covering the DTB blob.
     /// Zero if `BootInfo.device_tree` is zero.
     pub dtb_memory_slot: u32,
+    /// Slot index of the `Memory` cap (Map and Write) covering the
+    /// persistent-store region. Zero when the boot has none
+    /// (`mm::pstore::span`).
+    pub pstore_memory_slot: u32,
     /// Total number of populated slots.
     pub total_populated: usize,
     /// Number of valid entries in the `InitInfo` descriptor array for this
@@ -1995,7 +1999,7 @@ fn mint_acpi_region_caps(
         {
             continue;
         };
-        let ptr = mint_phase7_body(firmware_table_memory(aligned_base, size));
+        let ptr = mint_phase7_body(unowned_memory(aligned_base, size));
         let slot = insert_or_fatal(
             cspace,
             MemRights::MAP,
@@ -2021,17 +2025,18 @@ fn mint_acpi_region_caps(
     (base, count)
 }
 
-/// The body of a read-only Memory cap over the firmware table at
-/// `[base, base + size)`: not retypable, and not buddy-backed.
-fn firmware_table_memory(base: u64, size: u64) -> MemoryObject
+/// The body of a Memory cap over `[base, base + size)`, memory the buddy
+/// never owned (a firmware table, or the persistent-store region): not
+/// retypable, and not buddy-backed.
+fn unowned_memory(base: u64, size: u64) -> MemoryObject
 {
     MemoryObject {
         header: KernelObjectHeader::with_ancestor(ObjectType::Memory, seed_header_nn()),
         base,
         size,
-        // Firmware table: not retypable; cap minted without RETYPE.
+        // Not retypable; the cap is minted without RETYPE.
         available_bytes: core::sync::atomic::AtomicU64::new(0),
-        // Firmware-reserved memory; not buddy-backed.
+        // Not buddy-backed.
         owns_memory: core::sync::atomic::AtomicBool::new(false),
         allocator: crate::cap::retype::RetypeAllocator::new_inline(),
         lock: AtomicU32::new(0),
@@ -2384,7 +2389,7 @@ fn populate_cspace(
     let acpi_rsdp_memory_slot: u32 = if info.acpi_rsdp != 0
     {
         let page_base = info.acpi_rsdp & !0xFFF;
-        let ptr = mint_phase7_body(firmware_table_memory(page_base, 0x1000));
+        let ptr = mint_phase7_body(unowned_memory(page_base, 0x1000));
         let slot = insert_or_fatal(
             cspace,
             MemRights::MAP,
@@ -2413,7 +2418,7 @@ fn populate_cspace(
     // the buddy.
     let dtb_memory_slot: u32 = if let Some((dtb_base, dtb_size)) = crate::mm::init::dtb_extent()
     {
-        let ptr = mint_phase7_body(firmware_table_memory(dtb_base, dtb_size));
+        let ptr = mint_phase7_body(unowned_memory(dtb_base, dtb_size));
         let slot = insert_or_fatal(
             cspace,
             MemRights::MAP,
@@ -2428,6 +2433,36 @@ fn populate_cspace(
                 pad: [0; 7],
                 aux0: dtb_base,
                 aux1: dtb_size,
+            },
+        );
+        slot
+    }
+    else
+    {
+        0
+    };
+
+    // Memory cap over the persistent-store region Phase 2 accepted, Map and
+    // Write only: its frames are mapped, never retyped, and every mapping of
+    // them writes through (`mm::pstore::cache_mode`). Phase 7 wrote its
+    // header before this (`mm::pstore::init_header`).
+    let pstore_memory_slot: u32 = if let Some((base, size)) = crate::mm::pstore::span()
+    {
+        let ptr = mint_phase7_body(unowned_memory(base, size));
+        let slot = insert_or_fatal(
+            cspace,
+            MemRights::MAP | MemRights::WRITE,
+            ptr,
+            "Phase 7: cannot allocate Memory capability for the persistent-store region",
+        );
+        push_descriptor(
+            &mut desc_count,
+            CapDescriptor {
+                slot: u64::from(slot),
+                cap_type: CapType::Memory,
+                pad: [0; 7],
+                aux0: base,
+                aux1: size,
             },
         );
         slot
@@ -2580,6 +2615,7 @@ fn populate_cspace(
         acpi_region_memory_base,
         acpi_region_memory_count,
         dtb_memory_slot,
+        pstore_memory_slot,
         total_populated: cspace.populated_count(),
         descriptor_count: desc_count,
     }

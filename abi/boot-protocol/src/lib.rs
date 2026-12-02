@@ -1222,6 +1222,7 @@ impl PstoreRegion
     };
 
     /// Whether the bootloader reserved a region (a nonzero size).
+    #[must_use]
     pub const fn is_present(&self) -> bool
     {
         self.size != 0
@@ -1257,7 +1258,9 @@ impl PstoreRegion
         let held = map.iter().any(|e| {
             e.memory_type == MemoryType::Loaded
                 && e.physical_base <= base
-                && e.physical_base.checked_add(e.size).is_some_and(|e_end| end <= e_end)
+                && e.physical_base
+                    .checked_add(e.size)
+                    .is_some_and(|e_end| end <= e_end)
         });
         if !held
         {
@@ -1608,25 +1611,67 @@ mod tests
     {
         let (good, map) = region_in_map();
         let none = core::iter::empty();
-        let flags = PstoreRegion { flags: 1 << 1, ..good };
+        let flags = PstoreRegion {
+            flags: 1 << 1,
+            ..good
+        };
         assert_eq!(flags.check(&map, none), Err(PstoreDefect::UnknownFlags));
-        let reserved = PstoreRegion { reserved: 1, ..good };
-        assert_eq!(reserved.check(&map, core::iter::empty()), Err(PstoreDefect::UnknownFlags));
-        let unaligned = PstoreRegion { physical_base: 0x10_0800, ..good };
-        assert_eq!(unaligned.check(&map, core::iter::empty()), Err(PstoreDefect::Unaligned));
-        let small = PstoreRegion { size: 0x1000, ..good };
-        assert_eq!(small.check(&map, core::iter::empty()), Err(PstoreDefect::WrongSize));
+        let reserved = PstoreRegion {
+            reserved: 1,
+            ..good
+        };
+        assert_eq!(
+            reserved.check(&map, core::iter::empty()),
+            Err(PstoreDefect::UnknownFlags)
+        );
+        let unaligned = PstoreRegion {
+            physical_base: 0x10_0800,
+            ..good
+        };
+        assert_eq!(
+            unaligned.check(&map, core::iter::empty()),
+            Err(PstoreDefect::Unaligned)
+        );
+        let small = PstoreRegion {
+            size: 0x1000,
+            ..good
+        };
+        assert_eq!(
+            small.check(&map, core::iter::empty()),
+            Err(PstoreDefect::WrongSize)
+        );
         // Half in the Usable entry below, half in the Loaded one.
-        let straddles = PstoreRegion { physical_base: 0xF_8000, ..good };
-        assert_eq!(straddles.check(&map, core::iter::empty()), Err(PstoreDefect::NotLoaded));
+        let straddles = PstoreRegion {
+            physical_base: 0xF_8000,
+            ..good
+        };
+        assert_eq!(
+            straddles.check(&map, core::iter::empty()),
+            Err(PstoreDefect::NotLoaded)
+        );
         // Past the Loaded entry's end.
-        let past = PstoreRegion { physical_base: 0x11_8000, ..good };
-        assert_eq!(past.check(&map, core::iter::empty()), Err(PstoreDefect::NotLoaded));
+        let past = PstoreRegion {
+            physical_base: 0x11_8000,
+            ..good
+        };
+        assert_eq!(
+            past.check(&map, core::iter::empty()),
+            Err(PstoreDefect::NotLoaded)
+        );
         // An end past the address space.
-        let wraps = PstoreRegion { physical_base: u64::MAX - 0xFFF, ..good };
-        assert_eq!(wraps.check(&map, core::iter::empty()), Err(PstoreDefect::NotLoaded));
+        let wraps = PstoreRegion {
+            physical_base: u64::MAX - 0xFFF,
+            ..good
+        };
+        assert_eq!(
+            wraps.check(&map, core::iter::empty()),
+            Err(PstoreDefect::NotLoaded)
+        );
         let overlapped = [(0x10_F000, 0x2000)];
-        assert_eq!(good.check(&map, overlapped.into_iter()), Err(PstoreDefect::Overlaps));
+        assert_eq!(
+            good.check(&map, overlapped.into_iter()),
+            Err(PstoreDefect::Overlaps)
+        );
     }
 
     /// A record with both parts present, as QEMU's virtio-blk boot reports it.

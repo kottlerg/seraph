@@ -319,6 +319,14 @@ pub extern "C" fn kernel_entry(boot_info: *const BootInfo) -> !
     unsafe {
         arch::current::speculation::apply_mitigations_this_cpu();
     }
+    // Hold the boot CPU to the memory types the paging encoders select
+    // (x86-64: IA32_PAT; riscv64: no-op), before Phase 3 maps the
+    // persistent-store region write-through.
+    // SAFETY: ring 0 / S-mode on the boot CPU (index 0), once, with
+    // interrupts disabled, before any leaf with PWT or PCD set is touched.
+    unsafe {
+        arch::current::cpu::establish_memory_types(0);
+    }
 
     // ── Phase 2: physical memory ────────────────────────────────────────────
     // Parse the memory map and subtract reserved regions, keeping the free
@@ -332,6 +340,9 @@ pub extern "C" fn kernel_entry(boot_info: *const BootInfo) -> !
     kprintln!("Phase 2: Memory Map Parsing");
     mm::init::init_physical_memory(info);
     mm::init::print_memory_map(info);
+    // Accept or refuse the persistent-store region while `info`'s pointers
+    // are identity-mapped: Phase 3 maps an accepted one write-through.
+    mm::pstore::accept(info, core::ptr::from_ref(info) as u64);
 
     // ── Phase 3: kernel page tables ─────────────────────────────────────────
     // Replace the bootloader's minimal page tables with the kernel's own,
@@ -866,6 +877,8 @@ unsafe fn kernel_entry_post_rebase(
     // the late-reclaim pass at the end of Phase 8 can append the AP
     // trampoline cap to its descriptor table before Phase 9 consumes it.
     kprintln!("Phase 7: Capability System");
+    // The persistent-store region's header, before its capability exists.
+    mm::pstore::init_header();
     let mut cspace_layout = cap::init_capability_system(mmio_apertures, boot_info_phys);
     kprintln!(
         "capability system initialised, {} slots populated",
@@ -1294,7 +1307,7 @@ unsafe fn kernel_entry_post_rebase(
                 readable: true,
                 writable: false,
                 executable: false,
-                uncacheable: false,
+                cache: crate::mm::paging::CacheMode::WriteBack,
             };
 
             // The InitInfo region is one physically contiguous extent, reserved
@@ -1369,6 +1382,7 @@ unsafe fn kernel_entry_post_rebase(
             info.acpi_region_memory_base = u64::from(cspace_layout.acpi_region_memory_base);
             info.acpi_region_memory_count = u64::from(cspace_layout.acpi_region_memory_count);
             info.dtb_memory_cap = u64::from(cspace_layout.dtb_memory_slot);
+            info.pstore_memory_cap = u64::from(cspace_layout.pstore_memory_slot);
             info.boot_device = init_boot_device;
             info.framebuffer = init_framebuffer;
             // Patched below: thread_cap and cspace_cap once those caps are
@@ -1473,7 +1487,7 @@ unsafe fn kernel_entry_post_rebase(
                 readable: true,
                 writable: true,
                 executable: false,
-                uncacheable: false,
+                cache: crate::mm::paging::CacheMode::WriteBack,
             };
 
             // SAFETY: ROOT_CSPACE initialised in Phase 7; single-threaded boot.
@@ -2054,6 +2068,17 @@ pub extern "C" fn kernel_entry_ap(cpu_id: u32, ist1_top: u64, ist2_top: u64) -> 
     // handlers registered; IDT is shared across all CPUs (x86-64 arch).
     unsafe {
         arch::current::idt::load();
+    }
+
+    // Hold this AP to the memory types the paging encoders select, as the
+    // BSP did in Phase 1 (x86-64: IA32_PAT; riscv64: no-op). A CPU whose
+    // write does not take halts here by name, and the BSP's wait for it then
+    // halts the boot.
+    // SAFETY: ring 0 / S-mode on this AP with interrupts disabled, once, before
+    // it touches a page through a leaf with PWT or PCD set (its APIC comes
+    // next).
+    unsafe {
+        arch::current::cpu::establish_memory_types(cpu_id);
     }
 
     // 4. Software-enable local APIC and mask all LVT entries.

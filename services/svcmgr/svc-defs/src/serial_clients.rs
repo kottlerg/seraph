@@ -35,10 +35,10 @@ const HANDOVER_ATTEMPTS_MS: u64 =
 /// The bound, in milliseconds, on svcmgr's wait for the log sink's signal that
 /// its console writers are open. Twice [`HANDOVER_ATTEMPTS_MS`]: the first is
 /// the handover attempts' own bound; the second covers the log sink's steps
-/// before them (its bootstrap round, the journal bounds memmgr answers, its
-/// settings read through vfsd, and the serial and framebuffer drivers it
-/// resolves through devmgr, taking the driver devmgr serves at once and
-/// waiting for none to appear), which carry no bound of their own and take a
+/// before them (its bootstrap round, the journal bounds memmgr answers, and
+/// the serial and framebuffer drivers it resolves through devmgr, taking the
+/// driver devmgr serves at once and waiting for none to appear), which carry
+/// no bound of their own and take a
 /// fraction of a second on a healthy boot. A tuning bound: it bounds no
 /// capacity, and running out costs only the order it keeps.
 pub const SINK_OPEN_BOUND_MS: u64 = 2 * HANDOVER_ATTEMPTS_MS;

@@ -283,7 +283,7 @@ fn swizzle(pin: u8, dev: u8) -> u8
 }
 
 #[cfg(test)]
-mod tests
+pub(crate) mod tests
 {
     use super::*;
     use virtio_core::VirtioPciStartupInfo;
@@ -292,7 +292,7 @@ mod tests
 
     /// A function at `(segment, bus, dev, func)` with `INTx` pin `pin`, a
     /// bridge to `bridge` (secondary, subordinate) when given.
-    fn function(at: (u16, u8, u8, u8), pin: u8, bridge: Option<(u8, u8)>) -> PciDevice
+    pub(crate) fn function(at: (u16, u8, u8, u8), pin: u8, bridge: Option<(u8, u8)>) -> PciDevice
     {
         PciDevice {
             segment: at.0,

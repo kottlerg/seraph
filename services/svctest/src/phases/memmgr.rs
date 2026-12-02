@@ -2015,13 +2015,13 @@ pub(crate) fn take_pages(pages: u64) -> Vec<(u64, u64)>
 /// `sig`, and stop and start it [`PRESSURE_WAITER_STOPS`] times, each time
 /// once it is parked in that wait; return its handle.
 ///
-/// A stop of a thread blocked on a fault, before its handler replies, kills
-/// it when it is next started (`docs/fault-handling.md` § Delivery, Resume,
-/// and Kill), and at `Low` memmgr evicts pages of svctest's in the
-/// background, so the helper can be blocked on a fault at any of its own
-/// instructions. A thread parked in the wait is blocked on no fault, so each
-/// stop is made only once [`crate::thread_util::parked_in_syscall`] reads it
-/// parked there, and cancels the wait alone. The caller keeps a
+/// At `Low` memmgr evicts pages of svctest's in the background, so the
+/// helper can be blocked on a fault at any of its own instructions, and a
+/// stop there cancels the fault's delivery, which the start makes again
+/// (`docs/fault-handling.md` § Delivery, Resume, and Kill), not the wait. So
+/// each stop is made only once [`crate::thread_util::parked_in_syscall`]
+/// reads the helper parked in the wait, and cancels the wait, the case the
+/// phase drives. The caller keeps a
 /// registration other than the runtime's in place meanwhile, so memmgr
 /// signals `sig` nothing and no wake can end the wait between the look and
 /// the stop.

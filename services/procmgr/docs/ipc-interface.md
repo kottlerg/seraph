@@ -928,7 +928,7 @@ guarantees), and svcmgr mints it for each logd launch alone. A forward holds
 the queue's lock across its post, and a registration swaps the cap under the
 same lock, so no post reaches a cap the registration then deletes
 ([README](../README.md) § Concurrency). procmgr writes no log line serving the
-request: logd waits on the reply before its receive workers take the log
+request: logd waits on the reply before its owner thread takes the log
 endpoint. procmgr deletes every cap a refused request carried, and any cap
 past `caps[0]`.
 

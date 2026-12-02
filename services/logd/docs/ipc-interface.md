@@ -7,8 +7,8 @@ spawn time, per [`docs/process-lifecycle.md`](../../../docs/process-lifecycle.md
 § ProcessInfo / InitInfo Handover Discipline, or installed by init for
 itself / procmgr-self, per
 [`services/init/docs/bootstrap.md`](../../init/docs/bootstrap.md) § Raw
-bootstrap). The labels documented below are the ones logd's receive
-workers dispatch on (§ Receive pool).
+bootstrap). The labels documented below are the ones logd's owner
+thread dispatches on (§ Owner thread).
 
 logd additionally calls procmgr's
 [`procmgr_labels::REGISTER_DEATH_EQ`](../../procmgr/docs/ipc-interface.md)
@@ -54,7 +54,7 @@ once through `cap[6]`, then deletes it.
 
 | Cap holder | Right | Purpose |
 |---|---|---|
-| logd's receive workers | `RECV` | each receives on the endpoint with `ipc_recv` (§ Receive pool) |
+| logd's owner thread | `RECV` | receives on the endpoint, the only thread that does (§ Owner thread) |
 | every userspace sender | `SEND` (badged) | `STREAM_BYTES`, `STREAM_RECORD`, `STREAM_REGISTER_NAME` |
 | a service that seeds `logd.query` | `SEND|GRANT` badged `LOG_QUERY_AUTHORITY` | `QUERY_SLOTS`, `QUERY_HISTORY` (§ Queries), `LOG_SUBSCRIBE` from the `SUBSCRIBERS_MAX` pool (§ Subscriptions) |
 | a service that seeds `logd.follow` (an external sink) | `SEND|GRANT` badged `LOG_FOLLOW_AUTHORITY` | `QUERY_SLOTS`, `QUERY_HISTORY`, `LOG_SUBSCRIBE` from the `SINK_SUBSCRIBERS_MAX` pool |
@@ -73,7 +73,7 @@ bits 32-35 (§ Levels), and, once it has registered a display name, bit 36
 arrive in the IPC message's data words, packed at word 0. logd
 appends the bytes to the slot keyed by the kernel-delivered
 `msg.badge`; every `\n` flushes the slot's partial buffer as one
-line, retained under the state lock in logd's history as the slot's entry with
+line, retained in logd's history as the slot's entry with
 its level and time. Each sink whose level shows the entry renders it in the sink's own format,
 by default the console format `[sec.usfrac] LEVEL  [name] <line>\r\n` (§ Levels;
 [sinks.md](sinks.md) § Settings), when its writer reaches it, and writes it to its driver: the
@@ -321,7 +321,7 @@ cap, sends no bit and is never refused.
 
 One-shot init-logd → real-logd state transfer. Documented in
 [`handover-protocol.md`](handover-protocol.md). real-logd is the caller,
-not a handler: its receive workers dispatch only `STREAM_BYTES`,
+not a handler: its owner thread dispatches only `STREAM_BYTES`,
 `STREAM_RECORD`, `STREAM_REGISTER_NAME`, `QUERY_SLOTS`, and `QUERY_HISTORY`,
 and any other label, this one included, gets an empty reply. init-logd is the
 only receiver of the label.
@@ -407,9 +407,9 @@ verb bit: procmgr redraws a process badge that does
 `LOG_BADGE_PROCMGR` carry none. A query on any other badge is refused with
 `QUERY_DENIED`.
 
-A receive worker answers a query, a subscription (§ Subscriptions) and a sink
+The owner thread answers a query, a subscription (§ Subscriptions) and a sink
 control request (§ Sink control) from the table, the history and the sinks' state
-logd owns, as it serves the stream labels (§ Receive pool), and calls no other
+it owns, as it serves the stream labels (§ Owner thread), and calls no other
 service to answer it, so none of them waits on another service (§ Death-queue
 resync gives the deadlock a call to procmgr would risk). The wire format is
 defined in `ipc::log_query` and `ipc::log_control`. Every request carries
@@ -428,7 +428,7 @@ bits 16-31, and in bit 32 whether more entries follow this page:
 | `QUERY_NO_SINK` | 6 | `SINK_SET` names no sink logd has |
 
 `logd.query` and `logd.follow` carry `GRANT`, so any holder can move logd any
-capability with any label. A receive worker deletes every capability that
+capability with any label. The owner deletes every capability that
 arrives with a request, whatever its label, but the two a `LOG_SUBSCRIBE` it
 accepts keeps, so no sender can fill logd's capability space.
 
@@ -564,13 +564,13 @@ reply carries no entries, and one capability:
 | `data[2]` | the `seq` of the oldest entry the history holds, or `data[3]` when it holds none |
 | `data[3]` | the `seq` the next entry retained takes |
 
-logd signals every subscriber's Notification, bit 0, after it retains an entry,
-from the thread that retained it. The signals coalesce: a subscriber reads
+logd's owner signals every subscriber's Notification, bit 0, after it retains
+an entry. The signals coalesce: a subscriber reads
 everything after its cursor on each wake. A `STREAM_BYTES` message that
 completes no line retains no entry and signals no one.
 
 **The subscriber's end.** logd makes one token Notification per subscription
-index at start, so a receive worker makes no object to answer, and keeps its own
+index at start, so the owner makes no object to answer, and keeps its own
 capability to each. For a subscription it derives the subscriber's copy, then
 binds a sole-reference observer
 (`SYS_CAP_BIND_SOLE_REFERENCE`,
@@ -637,45 +637,92 @@ The string is a list of `key=value` items in the recipe's syntax, applied over
 the sink's current settings by the parser that reads the recipe, so a key it
 does not name keeps its value. A name no sink has is refused `QUERY_NO_SINK`; a
 string that is not UTF-8 or does not parse is refused `QUERY_INVALID` and
-changes nothing. A string that parses becomes the sink's settings at once, under
-the state lock: the writers and the kernel log reader are woken, since the sink
+changes nothing. A string that parses becomes the sink's settings at once: the
+writers and the kernel log reader are woken, since the sink
 may now show or hold differently, and logd records the change in its own
 notice line, `<sink>: settings set to <string>`, which the sinks show as any
 other entry.
 
-## Receive pool
+## Owner thread
 
-logd serves the master log endpoint from `RECV_WORKERS` (4) receive workers, a `shared/recv-pool`
-pool ([shared/recv-pool/README.md](../../../shared/recv-pool/README.md)). The count is a
-concurrency setting, not a capacity: senders beyond it queue on the endpoint. Each worker receives
-on its own IPC buffer page and keeps [IPC Design](../../../docs/ipc-design.md) § Multi-threaded
-servers: it drains the death queue (§ Wait-set), serves the request, and replies before it receives
-again.
+logd serves the master log endpoint from one thread, the owner, which alone holds logd's state: the
+badge table, the retired slots, the recently evicted badges (§ Wait-set), the history, each sink's
+cursor and settings, the subscriptions (§ Subscriptions), the death drain's count, and the kernel
+log's read cursor. It holds them with no lock. Every other thread of logd's reaches the state only
+by a call to the owner on logd's own endpoint (`services/logd/src/internal.rs`), on a copy of the
+SEND procmgr seeded logd with: the call carries logd's own process badge, which no other sender's
+SEND carries, and the owner serves a message under that badge as one of these calls and any other as
+a client's request. The owner receives on its own IPC buffer page and keeps
+[IPC Design](../../../docs/ipc-design.md) § Multi-threaded servers: it drains the death queue
+(§ Wait-set) before a client's request, serves the message, and replies with its next receive.
 
-- **Start.** logd spawns the workers before the handover pull, while init-logd still serves the
-  endpoint, and they receive once logd opens the pool's gate after the release
-  ([handover-protocol.md](handover-protocol.md) § Startup ordering). A spawned thread's start waits
+- **Why one owner.** A server thread that waits mid-request on a lock of its own process is woken
+  at the tail of a CPU's fair queue, outside the bound a call to a service keeps
+  ([core/kernel/docs/scheduler.md](../../../core/kernel/docs/scheduler.md) § Service Call
+  Latency). The owner waits on nothing but its receive, the runtime heap's lock and the heap's
+  memmgr calls (No call out, below), so a call to logd blocks only in IPC but for those. A
+  pool of receive workers that share one state lock does not: measured with four such workers
+  under the mixed load of svctest's `fair_load` phase (seven threads spinning and seven calling
+  logd, 4 vCPUs, x86_64, three boots), the lock was taken 560k to 750k times a second, almost all
+  by the workers, for about 0.4 µs each, a quarter of the wall time:
+
+  | Thread | Holds/s | Hold time/s | Longest hold | Longest wait | Waits over 1 ms (3 s) |
+  |---|---|---|---|---|---|
+  | receive worker | 560k-750k | 226-264 ms | 15.2 ms | 363 ms | 215-246 |
+  | serial writer | 260-480 | under 0.5 ms | 32 µs | 217 ms | 24-28 |
+  | kernel log reader, main | under 250 | under 0.3 ms | 19 µs | 1.6 ms | under 2 |
+
+  In each of the 830 worker waits over 1 ms, the hold released just before the waiter took the
+  lock was under 1 ms: the long waits are the parked waiter's own wake at the tail while running
+  workers took the lock again. Holds over 1 ms, a worker that lost its CPU holding the lock, were
+  the smaller effect (47, the longest 15.2 ms). The probe's logd calls under that load took a
+  median of 20 to 22 ms. Under the same load the owner receives a call within about 10 µs of its
+  send and serves it in about 10 µs, and the median stays at 20 ms: the wait is the probe's own
+  wake after the reply, which links a caller pinned off the owner's CPU at the tail of its CPU's
+  fair queue. The lock serialises such a pool already, so one owner costs it only its parallel IPC
+  copies.
+- **No call out.** The owner's IPC on its endpoint is the receive and the reply. Everything else
+  it does is a non-blocking syscall (a notification send, a non-blocking receive on the death and
+  subscriptions queues, a kernel log read, the derive, bind and delete of a subscription) or the
+  runtime heap's work. It calls no thread of logd's and waits on no notification. The one lock it
+  takes is the heap's, as it allocates a retained line's bytes and frees an evicted entry's, and
+  the heap's growth and its return of pages call memmgr under that lock
+  ([runtime/ruststd/README.md](../../../runtime/ruststd/README.md)). memmgr logs nothing and
+  calls no logd thread, so every chain of calls among logd's threads ends at the owner or at
+  memmgr, and none can deadlock. logd's other threads take the heap lock only to start and in a
+  death-queue resync (its helper thread, the helper's list of live processes and the channel that
+  returns it, § Death-queue resync), so outside a resync the owner is its only taker; a resync's
+  holder that waits for a CPU while it holds the lock is the one wait of the request path on
+  another thread. A debug build asserts that the owner makes none of the calls of logd's own
+  threads.
+- **Start.** logd spawns the owner and the sinks' writers before the handover pull, while
+  init-logd still serves the endpoint. The main thread owns the state until
+  the release is acknowledged, then hands it to the owner, which receives from then on (the gate,
+  [handover-protocol.md](handover-protocol.md) § Startup ordering). A spawned thread's start waits
   on procmgr's thread registration
   ([runtime/ruststd/README.md](../../../runtime/ruststd/README.md) § Thread registration): spawned
-  after the pull, every worker could be waiting on procmgr while procmgr waits on the unread log
-  endpoint to log its reap of init.
-- **State.** The badge table, the retired slots, the recently evicted badges (§ Wait-set), the
-  history, each sink's cursor, and the death drain's count are under one lock. A worker takes it
-  to complete and retain a line or a record, to record a name, or to answer a query; no thread
-  holds it across an IPC call, and no worker renders or writes a line.
-- **Output.** A worker retains the lines a message completes in the history (§ History), wakes the
-  sink writers, and replies. It waits on no sink: a log call returns once its lines are retained,
-  whatever the drivers do (§ Output sinks). A message the sender's window does not admit is
-  refused `WINDOW_FULL` before anything of it is consumed (§ Hold window).
-- **Order.** A line takes its `seq` (§ History) under the state lock as it is retained, and each
-  sink writes the history in `seq` order (§ Output sinks), so the lines of different workers reach
-  every driver in `seq` order. A worker replies only once the lines a message completed are
-  retained, so the lines of one sender thread whose calls are answered keep their order. A log
-  call is bounded ([shared/log/README.md](../../../shared/log/README.md)), and one that times out
-  after a worker received it ends that worker's binding, not its service of the message: the
-  sender's next call, served by another worker, can be retained first, so it takes the smaller
-  `seq`, and the bytes of a timed-out `STREAM_BYTES` chunk can join the slot's partial line after
-  those of a later chunk. Two threads of one process share a slot (§ Levels).
+  after the pull, the owner could be waiting on procmgr while procmgr waits on the unread log
+  endpoint to log its reap of init. The kernel log reader is spawned after the pull: a plain spawn
+  does not wait for the new thread's start, so the main thread goes on to open the gate, and the
+  reader's registration completes once the owner serves procmgr's log calls. The writers and the
+  reader wait on their notifications until the gate, and the calls to the owner start only then.
+- **Lent buffers.** A writer lends the owner a buffer for each of its calls: the owner copies the
+  entry at the writer's cursor, the walk back before an emergency entry and the sink's settings
+  into it, and the writer renders and writes the entry outside the owner (§ Output sinks). The
+  writer uses the buffer only between its calls and the owner only during one, so neither waits
+  for the other.
+- **Output.** The owner retains the lines a message completes in the history (§ History), wakes
+  each writer it last told there was nothing to write, signals the subscribers, and replies. It
+  waits on no sink: a log call returns once its lines are retained, whatever the drivers do
+  (§ Output sinks). A message the sender's window does not admit is refused `WINDOW_FULL` before
+  anything of it is consumed (§ Hold window).
+- **Order.** A line takes its `seq` (§ History) as the owner retains it, and each sink writes the
+  history in `seq` order (§ Output sinks), so every driver writes the lines in the order the owner
+  served their messages. The owner serves one message at a time, to its end, in the order it
+  receives them, so the lines of one sender thread keep their order. A log call is bounded
+  ([shared/log/README.md](../../../shared/log/README.md)); one that times out before the owner
+  receives it is not delivered, and one that times out after is served whole before the sender's
+  next. Two threads of one process share a slot (§ Levels).
 
 ## Output sinks
 
@@ -687,17 +734,19 @@ backlog, `relayed` and colour, come from logd's recipe over the defaults of
 [sinks.md](sinks.md) § Device sinks, a `SINK_SET` (§ Sink control) changes them while logd
 runs, and they live in logd's state (`LogdState::settings`,
 [sinks.md](sinks.md) § Settings); a sink writes the entries at or above its level and passes the
-others. No receive worker, and no other thread of logd's,
+others. Neither the owner nor any other thread of logd's but the sink's writer
 waits on a driver: a driver that is slow, stopped by a debugger, or dead costs logd its own
 writer, and the entries the history drops before the writer reaches them.
 
-- **Writer.** The writer takes the state lock, copies the entry at its cursor, releases the lock,
-  renders and writes the entry, then moves the cursor past it under the lock. It sleeps on a
-  condition variable of the state lock, signalled on each retention. The history counts, for each
-  sink, the entries the sink shows that it evicted before the writer reached them, and the writer
-  reports them as dropped. The writers are spawned
-  beside the receive workers, before the handover pull, and write once init-logd has acknowledged
-  the release (at once on a restart).
+- **Writer.** The writer asks the owner for its next step: the owner copies the entry at the
+  writer's cursor into the writer's lent buffer (§ Owner thread), the writer renders and writes
+  it, then reports it written, and the owner moves the cursor past it. Told there is nothing to
+  write, the writer waits on a notification of its own, which the owner signals on the next
+  retention. The history counts, for each sink, the entries the sink shows that it evicted before
+  the writer reached them, and the writer reports them as dropped. The writers are spawned beside
+  the owner, before the handover pull, and write once init-logd has acknowledged the release (at
+  once on a restart). A sink whose writer cannot be spawned is absent: it writes nothing and holds
+  nobody, and logd logs the failure at warn.
 - **Serial: `hold` by default, at info.** The serial sink writes an entry's chunks as plain writes,
   then one zero-length write with `serial_labels::SERIAL_WRITE_SENT`, a barrier the driver answers
   once every byte before it has left the UART ([serial
@@ -726,14 +775,12 @@ writer, and the entries the history drops before the writer reaches them.
 - **Relayed entries.** The entries of init-logd's handover table (§ History) were written to the
   serial console by init-logd already: the serial sink passes them (`relayed=no`), its cursor
   starting at the table's next `seq`, and the framebuffer (`relayed=yes`) writes those it shows.
-- **Inline.** A sink whose writer cannot be spawned is written by the thread that retains an entry,
-  one thread at a time, each write bounded by `SINK_STALL_MS` from its start; such a sink holds
-  nobody.
-- **Kernel reader.** The thread that reads the kernel's log ring retains each record, and before
-  it acknowledges a read waits until every holding `hold` sink's cursor, serial's by default, has
-  passed the read's last entry, so the kernel's ring does not run ahead of the serial console.
+- **Kernel reader.** The kernel log reader has the owner read the kernel's log ring and retain
+  each record, and before the next read, which acknowledges the last, waits on its notification
+  until every holding `hold` sink's cursor, serial's by default, has passed the read's last
+  entry, so the kernel's ring does not run ahead of the serial console.
 - **Panic sink.** logd's own panic and allocation-failure output goes to the serial driver
-  directly, outside the history and with no lock taken, each call bounded by `SINK_STALL_MS`.
+  directly, outside the history and the owner, each call bounded by `SINK_STALL_MS`.
 
 ## Hold window
 
@@ -779,8 +826,8 @@ The recipes of the holders above seed it, and no other. A request on any other b
 included, is refused `FLUSH_DENIED`, and a query on `logd.flush` is refused `QUERY_DENIED`
 (§ Queries).
 
-A receive worker answers at once and waits on nothing. It reads the `hold` sinks' cursors and the
-history's next `seq` under the state lock, and the writers' state, and calls no service. A flush
+The owner answers at once and waits on nothing. It reads the `hold` sinks' cursors, the history's
+next `seq` and the writers' state, and calls no service. A flush
 does not wait inside logd: the caller asks again. The wire format is defined in `ipc::log_flush`.
 
 | Request word | Content |
@@ -810,7 +857,7 @@ The reply's label is its status:
   answers ([handover-protocol.md](handover-protocol.md) § Answers before the release).
 - **Flushed.** The log is flushed for a token once the cursor of every holding `hold` sink, serial's
   by default, is at or past it: every entry before it that the sink shows written, or given up
-  (§ Output sinks). A sink that holds nobody (stalled, unserved, absent, `off`, or written inline)
+  (§ Output sinks). A sink that holds nobody (stalled, unserved, absent or `off`)
   is not waited for, so with none holding the log is flushed at once. So no driver is required,
   and one that does not answer holds a flush for `SINK_STALL_MS` at most. Written means sent: the
   serial writer ends each entry with its `SERIAL_WRITE_SENT` barrier. A sink whose driver has just
@@ -841,10 +888,10 @@ both are decisions, not defects:
 - **logd's own death.** The entries logd holds unwritten die with it; a restarted logd starts with
   a history of its own. The processes that end logd, or the machine, wait on the flush barrier first
   (§ Flush barrier): pwrmgr before a power-off or reset, acpid before the register write that enacts
-  one, crashd before it declines a fault, a fault of logd's own included. A fault in a thread of
-  logd that holds its state lock leaves logd unable to answer the flush: crashd's wait ends at its
-  bound, and the report's unwritten lines are lost with logd. The decline ends the faulting thread
-  only, and the receive workers answer on until procmgr tears the instance down, so the lines
+  one, crashd before it declines a fault, a fault of logd's own included. A fault of logd's owner
+  thread leaves logd unable to answer the flush: crashd's wait ends at its bound, and the report's
+  unwritten lines are lost with logd. The decline ends the faulting thread only, and after a fault
+  of another thread the owner answers on until procmgr tears the instance down, so the lines
   any sender sends in that gap die with it too. crashd, which made the decline, sends none: it
   logs nothing more until procmgr no longer lists the instance
   ([crashd operation](../../crashd/docs/operation.md) § Per Fault), and its next lines wait on
@@ -864,13 +911,13 @@ logd's main thread waits on a `WaitSet` of up to 5 members:
 logd serves on without the subscriptions' queue, and then refuses every
 `LOG_SUBSCRIBE` `QUERY_FULL`.
 
-Each receive worker drains the death queue before it serves a request. The main thread drains the
-queue when it is ready, so deaths no request follows are drained too. Each take from the queue is
-made, with its eviction, under the state lock (§ Receive pool).
+The owner drains the death queue before it serves a client's request, and when the main thread finds
+the queue ready and calls it to, so deaths no request follows are drained too. Each take from the
+queue is made, with its eviction, by the owner (§ Owner thread).
 
-A worker can still serve a request after its sender's eviction: the request was received before
-the sender's death, and the death was taken, by this worker or another thread, before the worker
-took the state lock; a resync's eviction can fall in the same place. logd keeps the badges of its
+The owner can still serve a request after its sender's eviction: the request was sent before the
+sender's death, and the owner took the death before it received the request; a resync's eviction
+can fall in the same place. logd keeps the badges of its
 last `EVICTED_BADGES` (128) evictions, by a death or a resync, whether or not the badge had a slot
 ([`lib.rs`](../slot-table/src/lib.rs)). A `STREAM_BYTES`, `STREAM_RECORD` or
 `STREAM_REGISTER_NAME` whose badge has no live slot and is among them is the evicted sender's, and
@@ -927,44 +974,49 @@ badge, and a reader finds the process's log name in this line for that badge
 
 logd's death `EventQueue` has a fixed tuning capacity (`DEATH_EQ_CAPACITY`,
 128), not one sized from any process count. procmgr drops a post the full
-queue refuses, which would leave that sender's slot unevicted. The takes since one
-last found the queue empty, by any thread, are counted; when they reach a full
+queue refuses, which would leave that sender's slot unevicted. The owner counts the
+takes since one last found the queue empty; when they reach a full
 queue's worth, as one drain from a full queue would take, the drain may have
 followed such a drop (a dropped post leaves a full queue of events behind it for
 that drain or the next), so it asks the main thread for a resync
 (`RESYNC_REQUESTED`), counts again from zero, and the main thread starts it:
 
-1. logd snapshots the badges of its child slots: every badge at or above
-   `log_badges::LOG_BADGE_FIRST_CHILD` with no `ipc::VERB_BIT_MASK` bit, which
-   only procmgr-spawned children carry. A `LOG_QUERY_AUTHORITY` badge (§ Queries)
-   that sent a stream label has a slot but is no candidate.
+1. The owner, at the main thread's call, snapshots the badges of its child
+   slots: every badge at or above `log_badges::LOG_BADGE_FIRST_CHILD` with no
+   `ipc::VERB_BIT_MASK` bit, which only procmgr-spawned children carry. A
+   `LOG_QUERY_AUTHORITY` badge (§ Queries) that sent a stream label has a slot
+   but is no candidate.
 2. A helper thread walks procmgr's live badges with
    [`QUERY_LIVE_PROCESSES`](../../procmgr/docs/ipc-interface.md) through the
    `DEATH_EQ_AUTHORITY` cap, page by page, checking that each page ascends past
    the cursor, sends the list back over a channel, and signals the resync
    notification.
-3. On that wake the main thread evicts every snapshot badge the walk did not
-   list, logging `reclaim (resync): badge=<badge> name=<name>` for each (a
-   record with the message `reclaim (resync):` and the death drain's fields
-   but `exit_reason`). A slot created after the
-   snapshot is no candidate, so a sender that starts during the walk keeps its
-   slot. A failed walk evicts nothing.
+3. On that wake the main thread lends the owner the list, and the owner evicts
+   every snapshot badge the walk did not list, logging
+   `reclaim (resync): badge=<badge> name=<name>` for each (a record with the
+   message `reclaim (resync):` and the death drain's fields but `exit_reason`).
+   A slot created after the snapshot is no candidate, so a sender that starts
+   during the walk keeps its slot. A failed walk evicts nothing.
 
 One walk runs at a time. A request for a resync while one is in flight marks
 another due, and it starts as soon as the current walk ends, so the deaths
 dropped during a walk are covered by the next one.
 
-No receive worker and not the main thread calls procmgr after startup.
+Neither the owner nor the main thread calls procmgr after startup.
 `seraph::log!` is a synchronous `ipc_call` on the master log endpoint, so while
-procmgr logs it is blocked until a worker receives; a worker's call to procmgr
-at the same moment would leave each blocked on the other, and the main thread,
-which drains deaths and runs the resync, waits on no other service. The walk
-therefore runs on the helper thread, and the workers keep receiving procmgr's
-log calls throughout; procmgr answers the walk whether or not it logs meanwhile.
-The one call the main thread makes, `REGISTER_DEATH_EQ`, and the workers'
-thread registrations precede the handover pull, before procmgr has a reason to
-log to real-logd (see [handover-protocol.md](handover-protocol.md) § Startup
-ordering).
+procmgr logs it is blocked until the owner receives; an owner's call to procmgr
+at the same moment would leave each blocked on the other. The main thread, which
+runs the resync, calls only the owner and devmgr, whose log calls the owner
+serves meanwhile. The owner calls no thread of logd's and no service but memmgr,
+and waits on another thread of logd's only for the runtime heap's lock, whose
+holder calls only memmgr (§ Owner thread, No call out). The walk therefore runs
+on the helper thread, and the owner keeps receiving procmgr's log calls throughout;
+procmgr answers the walk whether or not it logs meanwhile. The one call the main
+thread makes, `REGISTER_DEATH_EQ`, and the
+thread registrations of the owner and the writers precede the handover pull,
+before procmgr has a reason to log to real-logd (see
+[handover-protocol.md](handover-protocol.md) § Startup ordering); the kernel log
+reader's registration follows it, and no thread waits for it (§ Owner thread).
 
 ---
 

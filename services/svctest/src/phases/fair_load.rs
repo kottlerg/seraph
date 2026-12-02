@@ -19,8 +19,11 @@
 //! one within [`SLOWEST_BOUND`], and their median within [`MEDIAN_FACTOR`]
 //! times the quiet median; each run logs the median, p90, p99 and slowest
 //! call. timed's request path blocks only in IPC, the precondition of that
-//! bound; logd's waits on its own state lock mid-request, so its calls, and
-//! every call under the other two loads, are logged and not judged.
+//! bound. logd's does too, but a reply from logd's owner thread, kept running
+//! on another CPU by its callers, links the pinned probe at the tail of its
+//! own CPU's fair queue (`WakeTarget::link_on`), outside that bound; so
+//! logd's calls, and every call under the other two loads, are logged and not
+//! judged.
 //!
 //! The spinners pinned beside the probe are the witness that tells a call the
 //! kernel delayed from one the host delayed. They count their progress in

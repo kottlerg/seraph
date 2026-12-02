@@ -708,10 +708,7 @@ unsafe fn cache_vlenb()
     let v = unsafe { read_vlenb() };
     if v == 0 || v > VLENB_SPEC_MAX || !v.is_power_of_two()
     {
-        crate::fatal(
-            "RISC-V vlenb is zero, above 8192, or not a power of two: the boot hart's Vector \
-             extension is unusable",
-        );
+        crate::fatal("RISC-V vlenb is zero, above 8192, or not a power of two");
     }
     VLENB.store(v, core::sync::atomic::Ordering::Relaxed);
     // At most 304 + 32 * 8192 bytes: the bound above keeps it in range.

@@ -362,7 +362,7 @@ mod live
     {
         let phys = allocator
             .alloc(0)
-            .unwrap_or_else(|| crate::fatal("Phase 5: out of memory for the handoff shadow stack"));
+            .unwrap_or_else(|| crate::fatal("out of memory for the handoff shadow stack"));
         let top = crate::mm::paging::phys_to_virt(phys).wrapping_add(PAGE);
         let token = top.wrapping_sub(8);
         // SAFETY: the page is fresh from the buddy, this call's alone, and
@@ -372,7 +372,7 @@ mod live
         // stores to it from here on but the shadow-stack accesses enable allows.
         if unsafe { crate::mm::stack_guard::shadow_on_boot_cpu(phys) }.is_err()
         {
-            crate::fatal("Phase 5: cannot give the handoff shadow stack its leaf");
+            crate::fatal("cannot give the handoff shadow stack its leaf");
         }
         // SAFETY: Phase 5 on the BSP with interrupts disabled; `CET_SS` present
         // (decide); both pages have the shadow-stack encoding.

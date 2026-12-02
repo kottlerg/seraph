@@ -1825,7 +1825,7 @@ mod tests
     #[test]
     fn boot_phase_fatal_classifies_fail()
     {
-        let log = "[0.10] kernel: FATAL: Phase 9: init image missing or has no entry point\n";
+        let log = "[0.10] kernel: FATAL: init image missing or has no entry point\n";
         assert!(matches!(classify_log(log), Status::Fail));
     }
 

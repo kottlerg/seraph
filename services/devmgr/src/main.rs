@@ -92,7 +92,8 @@ fn main() -> !
     };
 
     std::os::seraph::log!(
-        "got {} apertures, {} ACPI regions, irq_range={:#x}, rsdp={:#x}, dtb={:#x}",
+        debug: "boot capabilities: apertures={} acpi_regions={} irq_range_cap={} rsdp_cap={} \
+                dtb_cap={}",
         caps.apertures.spans().len() as u64,
         caps.firmware.acpi_regions.len() as u64,
         caps.irq_range_cap,
@@ -222,7 +223,7 @@ fn main() -> !
     start_registry_workers(&registry);
     std::os::seraph::log!("enumeration complete, registry open");
 
-    let mut guard = ipc::recv_guard::RecvGuard::new(recv_diag);
+    let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
     loop
     {
         headroom::hold_and_report();
@@ -309,9 +310,7 @@ fn enumerate_records(
     }
     if windows_scanned == 0
     {
-        std::os::seraph::log!(
-            error: "no PCI ECAM window located or enumerated via ACPI or DTB, halting"
-        );
+        std::os::seraph::log!(error: "no PCI ECAM window found, halting");
         halt_loop();
     }
     std::os::seraph::log!(
@@ -354,23 +353,27 @@ fn start_registry_workers(registry: &Arc<Registry>)
 {
     let pool = {
         let shared = Arc::clone(registry);
-        recv_pool::RecvPool::new(registry.endpoint, recv_diag, move |msg, buf, reply| {
-            shared.handle(msg, buf.as_ptr(), reply);
-        })
+        recv_pool::RecvPool::new(
+            registry.endpoint,
+            recv_pool::log_recv_failure,
+            move |msg, buf, reply| {
+                shared.handle(msg, buf.as_ptr(), reply);
+            },
+        )
     };
     match pool.spawn("devmgr-registry", REGISTRY_WORKERS)
     {
         Ok(_) =>
         {}
         Err(e) if e.running > 0 => std::os::seraph::log!(
-            warn: "{} of {} registry workers started ({}); serving on those",
+            warn: "registry workers started: {} of {}, err={}",
             e.running as u64,
             REGISTRY_WORKERS as u64,
             e.error
         ),
         Err(e) =>
         {
-            std::os::seraph::log!(error: "no registry worker started ({}), halting", e.error);
+            std::os::seraph::log!(error: "no registry worker started, err={}, halting", e.error);
             halt_loop();
         }
     }
@@ -553,7 +556,7 @@ fn restart_iommu(
         }
         Err(why) =>
         {
-            std::os::seraph::log!(warn: "IOMMU driver not restarted: {}", why);
+            std::os::seraph::log!(critical: "IOMMU driver not restarted: {}", why);
             registry.fail_iommu(&mut tables.caps.slot_bars, ipc_buf);
         }
     }
@@ -865,7 +868,7 @@ impl Registry
             for retry in batch.drain()
             {
                 std::os::seraph::log!(
-                    warn: "{}: no memory to hold its create retry; given up",
+                    warn: "{}: retry dropped, no memory to hold it",
                     retry.name()
                 );
                 retry.release();
@@ -948,14 +951,11 @@ impl Registry
                         Some(refused) => refused,
                     }
                 }
-                DriverState::Dead => (
-                    spawned.driver,
-                    "driver died before its batch settled; not served",
-                ),
-                DriverState::Pending => (
-                    spawned.driver,
-                    "driver reported neither ready nor death before the settle ended; destroyed",
-                ),
+                DriverState::Dead => (spawned.driver, "not served, died before its batch settled"),
+                DriverState::Pending =>
+                {
+                    (spawned.driver, "destroyed, not ready when the settle ended")
+                }
             };
             std::os::seraph::log!(warn: "{}: {}", name.as_str(), why);
             driver.withdraw(held, ipc_buf);
@@ -1020,7 +1020,7 @@ impl Registry
             {
                 let _ = syscall::cap_delete(record.process_handle);
                 std::os::seraph::log!(
-                    warn: "iommu: served driver of device {} died (reason={:#x})",
+                    warn: "iommu: driver of device {} died, exit_reason={:#x}",
                     post.badge,
                     reason
                 );
@@ -1029,7 +1029,7 @@ impl Registry
             Some((Some(class), mut driver)) =>
             {
                 std::os::seraph::log!(
-                    warn: "{}: served driver of device {} died (reason={:#x}); withdrawn",
+                    warn: "{}: driver of device {} died, exit_reason={:#x}",
                     class.as_str(),
                     post.badge,
                     reason
@@ -1047,12 +1047,23 @@ impl Registry
                 match restarted
                 {
                     Ok(()) => std::os::seraph::log!(
-                        "{}: device {}'s driver restarts",
+                        notice: "{}: driver of device {} restarting",
                         class.as_str(),
                         post.badge
                     ),
+                    // A driver that stopped by its own decision, or whose consumer
+                    // declined its restart, is not a lost component.
+                    Err(
+                        why @ (firmware::restart::Refusal::Exited
+                        | firmware::restart::Refusal::Declined),
+                    ) => std::os::seraph::log!(
+                        warn: "{}: driver of device {} not restarted: {}",
+                        class.as_str(),
+                        post.badge,
+                        why
+                    ),
                     Err(why) => std::os::seraph::log!(
-                        warn: "{}: device {}'s driver not restarted: {}",
+                        critical: "{}: driver of device {} not restarted: {}",
                         class.as_str(),
                         post.badge,
                         why
@@ -1133,7 +1144,7 @@ impl Registry
         };
         if let Err(why) = firmware::iommu_restart::after_death(death)
         {
-            std::os::seraph::log!(warn: "IOMMU driver not restarted: {}", why);
+            std::os::seraph::log!(critical: "IOMMU driver not restarted: {}", why);
             self.fail_iommu(held, ipc_buf);
             return;
         }
@@ -1156,8 +1167,8 @@ impl Registry
         if let Some((Some(class), driver)) = taken
         {
             std::os::seraph::log!(
-                warn: "{}: device {}'s domain not rebuilt by the restarted IOMMU driver; \
-                       its driver withdrawn",
+                warn: "{}: driver of device {} withdrawn, domain not rebuilt after the IOMMU \
+                       restart",
                 class.as_str(),
                 badge
             );
@@ -1191,10 +1202,7 @@ impl Registry
             {
                 break;
             };
-            std::os::seraph::log!(
-                warn: "{}: its device's IOMMU is gone; withdrawn",
-                class.as_str()
-            );
+            std::os::seraph::log!(warn: "{}: withdrawn, its device's IOMMU gone", class.as_str());
             driver.withdraw(held, ipc_buf);
         }
     }
@@ -1220,7 +1228,7 @@ impl Registry
         };
         let (segment, bus, dev, func) = address;
         std::os::seraph::log!(
-            "{}: its device {}:{}:{}.{} is removed; withdrawn",
+            "{}: withdrawn, device {}:{}:{}.{} removed",
             class.as_str(),
             segment,
             bus,
@@ -1267,11 +1275,11 @@ impl Registry
             match mismatch
             {
                 Mismatch::NoDriver => std::os::seraph::log!(
-                    warn: "class {}: configured; no driver of it is served",
+                    warn: "class {}: configured, no driver served",
                     class.as_str()
                 ),
                 Mismatch::NotConfigured => std::os::seraph::log!(
-                    warn: "class {}: a driver of it is served; no class file configures it",
+                    warn: "class {}: driver served, no class file configures it",
                     class.as_str()
                 ),
             }
@@ -1476,7 +1484,7 @@ impl Registry
         let installed = self.lock().install_drivers_dir(new_cap, tables_cap, &path);
         if installed
         {
-            std::os::seraph::log!("devmgr: SET_DRIVERS_DIR cap installed");
+            std::os::seraph::log!("drivers directory installed");
         }
         else
         {
@@ -1850,23 +1858,6 @@ fn reply_device_info(catalog: &DeviceCatalog, msg: &IpcMessage, ipc_buf: *mut u6
     }
 }
 
-/// `RecvGuard` diagnostic hook: one line at the start of a failure streak,
-/// one more before the fatal exit.
-fn recv_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
-{
-    match stage
-    {
-        ipc::recv_guard::RecvFailureStage::First =>
-        {
-            std::os::seraph::log!(warn: "ipc_recv failing (err={err}); backing off");
-        }
-        ipc::recv_guard::RecvFailureStage::Fatal =>
-        {
-            std::os::seraph::log!(error: "ipc_recv wedged (err={err}); exiting");
-        }
-    }
-}
-
 /// Send a bodyless status reply (no caps) on the current request.
 fn reply_status(code: u64, ipc_buf: *mut u64)
 {
@@ -1961,10 +1952,10 @@ fn enumerate_ecam(
 ) -> bool
 {
     std::os::seraph::log!(
-        debug: "devmgr: ECAM segment {} phys={:#x} size={:#x} buses {}..={}",
+        debug: "ECAM segment {}: phys={:#x}..{:#x} buses={}..={}",
         loc.segment,
         loc.phys_base,
-        loc.size,
+        loc.phys_base.saturating_add(loc.size),
         loc.start_bus,
         loc.end_bus
     );
@@ -1974,7 +1965,7 @@ fn enumerate_ecam(
     else
     {
         std::os::seraph::log!(
-            warn: "no aperture covers ECAM segment {}; not scanned",
+            warn: "ECAM segment {} not scanned, no aperture covers it",
             loc.segment
         );
         return false;
@@ -1998,7 +1989,7 @@ fn enumerate_ecam(
             if firmware::hotplug::slots(&ecam, found, slots).is_err()
             {
                 std::os::seraph::log!(
-                    warn: "ECAM segment {}: no memory to hold its hotplug slots; some not managed",
+                    warn: "ECAM segment {}: hotplug slots not all managed, no memory",
                     loc.segment
                 );
             }
@@ -2048,7 +2039,7 @@ fn with_mmio_mapped<R>(
     let Ok(range) = reserve_pages(pages)
     else
     {
-        std::os::seraph::log!(warn: "{}: no VA to map it", what);
+        std::os::seraph::log!(warn: "{}: not mapped, no VA", what);
         return None;
     };
     let va = range.va_start();
@@ -2109,7 +2100,7 @@ fn keep_ecam(caps: &mut caps::DevmgrCaps, loc: &firmware_tables::EcamLocation, e
     else
     {
         std::os::seraph::log!(
-            warn: "ECAM segment {}: configuration space not kept; its devices get no driver",
+            warn: "ECAM segment {}: configuration space not kept, its devices unbound",
             loc.segment
         );
     }
@@ -2147,9 +2138,9 @@ pub fn carve_bar(caps: &mut caps::DevmgrCaps, phys: u64, size: u64) -> Option<Sp
         Err(e) =>
         {
             std::os::seraph::log!(
-                warn: "MMIO carve of {:#x}+{:#x} failed ({}); remainders kept",
+                warn: "MMIO carve of {:#x}..{:#x} failed, {}",
                 phys,
-                size,
+                phys.saturating_add(size),
                 if e == CarveError::NoMemory
                 {
                     "no memory"
@@ -2253,7 +2244,7 @@ impl IrqRangeAllocator
         // A range cap starts at line 0 (init derives it from the root range).
         if range_slot != 0 && ranges.insert(range_slot, 0, Self::RANGE_END_BOUND) != Ok(true)
         {
-            std::os::seraph::log!(warn: "IRQ range not recorded (no memory); no device IRQs");
+            std::os::seraph::log!(warn: "no device IRQs: IRQ range not recorded, no memory");
         }
         let mint = if range_slot == 0
         {
@@ -2263,7 +2254,7 @@ impl IrqRangeAllocator
         {
             syscall::cap_derive(range_slot, syscall::RIGHTS_IRQ_MINT).unwrap_or_else(|_| {
                 std::os::seraph::log!(
-                    warn: "IRQ mint authority not derived; no message-signaled interrupts"
+                    warn: "no message-signaled interrupts: IRQ mint authority not derived"
                 );
                 0
             })
@@ -2675,7 +2666,7 @@ fn record_spawned(
     if let Err(spawned) = roster.add(spawned.badge, spawned)
     {
         std::os::seraph::log!(
-            warn: "{}: driver not recorded; device not served",
+            warn: "{}: device not served, driver not recorded",
             spawned.name.as_str()
         );
         spawned.driver.withdraw(held, ipc_buf);
@@ -2738,7 +2729,7 @@ impl ServedDrivers
             .is_some_and(bind::PciDeviceCaps::confined);
         if confined && self.iommu_failed()
         {
-            return Some((spawned.driver, "its device's IOMMU is gone; withdrawn"));
+            return Some((spawned.driver, "withdrawn, its device's IOMMU gone"));
         }
         let serves = spawned.serves;
         let list = match serves
@@ -2749,11 +2740,11 @@ impl ServedDrivers
         let Some(list) = list
         else
         {
-            return Some((spawned.driver, "no room for the driver's class; destroyed"));
+            return Some((spawned.driver, "destroyed, no room for its class"));
         };
         if list.try_reserve(1).is_err()
         {
-            return Some((spawned.driver, "no room to serve the driver; destroyed"));
+            return Some((spawned.driver, "destroyed, no room to serve it"));
         }
         // Room was reserved just above, so the push holds.
         let _ = list.push(spawned.badge, spawned.driver);
@@ -2934,7 +2925,7 @@ fn spawn_boot_drivers(
     let Some(batch) = settle::SettleBatch::new()
     else
     {
-        std::os::seraph::log!(warn: "boot batch: no settle batch; no driver spawned");
+        std::os::seraph::log!(warn: "boot batch: no driver spawned, no settle batch");
         // A retained module cap pins the pool run init donated it from.
         for (_, module) in modules
         {
@@ -3010,7 +3001,7 @@ fn spawn_dir_drivers(
     let Some(batch) = settle::SettleBatch::new()
     else
     {
-        std::os::seraph::log!(warn: "{}: no settle batch; no driver spawned", what);
+        std::os::seraph::log!(warn: "{}: no driver spawned, no settle batch", what);
         return;
     };
     let mut roster = Roster::new();
@@ -3065,10 +3056,7 @@ fn restart_driver(
     let Some(batch) = settle::SettleBatch::new()
     else
     {
-        std::os::seraph::log!(
-            warn: "{}: no settle batch; not restarted",
-            source.name.as_str()
-        );
+        std::os::seraph::log!(critical: "{}: not restarted, no settle batch", source.name.as_str());
         source.release();
         return;
     };
@@ -3131,7 +3119,7 @@ fn retry_driver(
     let Some(batch) = settle::SettleBatch::new()
     else
     {
-        std::os::seraph::log!(warn: "{}: no settle batch; create not retried", retry.name());
+        std::os::seraph::log!(warn: "{}: create not retried, no settle batch", retry.name());
         retry.release();
         return;
     };
@@ -3186,7 +3174,7 @@ fn refuse_translatable_aspace(self_aspace: u64)
         }
         Err(e) =>
         {
-            std::os::seraph::log!(error: "own address space rights unreadable ({e}), halting");
+            std::os::seraph::log!(error: "own address space rights unreadable, err={e}, halting");
             halt_loop();
         }
     }

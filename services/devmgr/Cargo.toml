@@ -41,3 +41,7 @@ virtio-core = { path = "../drivers/virtio/core" }
 
 [lints]
 workspace = true
+
+[package.metadata.seraph]
+# The log message lint of `cargo xtask build` reads this crate's log calls.
+log-lint = true

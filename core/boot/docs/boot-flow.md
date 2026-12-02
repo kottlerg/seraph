@@ -449,13 +449,17 @@ the region is placed afresh. The reservation runs as follows:
 3. Otherwise it places the region afresh, records the new base in the variable, and reports the
    region fresh (`PSTORE_FRESH`): no earlier boot's bytes are in it, and the kernel zeroes it.
    It reads the firmware's memory map, takes the largest run of conventional memory, and asks
-   for the region at the run's middle, rounded down to a multiple of 64 KiB
-   (`pstore::placement`, `AllocateAddress`); when the firmware refuses that, it reserves the
-   region anywhere (`AllocateAnyPages`). Firmware takes its own pages from the ends of free
-   memory, EDK2 top-down from the top of the highest run and at fixed addresses low in RAM, and a
-   page it takes and frees on a later boot, before the bootloader runs, does not keep its bytes
-   (OVMF overwrites it on every boot at the top, where `AllocateAnyPages` puts the region). The
-   middle of the largest run is the farthest from both ends.
+   for the region 64 MiB above the run's base (`pstore::PLACEMENT_OFFSET`), or at the run's
+   middle in a run under 128 MiB, rounded down to a multiple of 64 KiB (`pstore::placement`,
+   `AllocateAddress`); when the firmware refuses that, it reserves the region anywhere
+   (`AllocateAnyPages`). Firmware takes its own pages from the ends of free memory, EDK2
+   top-down from the top of the highest run and at fixed addresses low in RAM, and a page it takes
+   and frees on a later boot, before the bootloader runs, does not keep its bytes (OVMF overwrites
+   it on every boot at the top, where `AllocateAnyPages` puts the region). The offset keeps the
+   region clear of both ends, and keeps the rest of the run above it in one piece, the largest
+   piece of RAM the kernel hands out
+   ([initialization.md § Phase 7](../../kernel/docs/initialization.md#phase-7-capability-system)),
+   which a region in the run's middle would halve.
 4. When the firmware gives no pages, or refuses the variable write, the boot has no region: the
    pages of a refused write are freed, since the next boot could not find them. Neither stops the
    boot.

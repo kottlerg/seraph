@@ -89,22 +89,28 @@ pub fn decode(read: VariableRead, buffer: [u8; PSTORE_VARIABLE_LEN]) -> Recorded
     }
 }
 
+/// How far above the base of the largest free run a fresh region goes
+/// ([`placement`]): 64 MiB, or the run's middle in a run under twice that.
+pub const PLACEMENT_OFFSET: u64 = 64 * 1024 * 1024;
+
 /// Where a fresh region goes inside the run of `bytes` free bytes at `base`:
-/// at the run's middle, rounded down to a multiple of the region's size, so
-/// that it lies inside one 2 MiB direct-map chunk. `None` when it does not
-/// fit there.
+/// [`PLACEMENT_OFFSET`] above the run's base, or at the run's middle when that
+/// is lower, rounded down to a multiple of the region's size, so that it lies
+/// inside one 2 MiB direct-map chunk. `None` when it does not fit there.
 ///
 /// Firmware takes its own pages from the ends of free memory: EDK2 allocates
 /// top-down from the top of the highest run, and at fixed addresses low in
 /// RAM. A page it takes and frees again on a later boot, before the
 /// bootloader runs, loses its contents (a debug EDK2 fills it with `0xAF`), so
 /// a region at the top of free memory, where `AllocateAnyPages` puts it, is
-/// lost at every reset. The middle of the largest free run is the farthest
-/// from both ends.
+/// lost at every reset. The offset keeps the region clear of both ends, and
+/// keeps all of the run above it but the region in one piece: the kernel hands
+/// out the largest piece of RAM whole, and a region in the run's middle would
+/// halve it.
 pub fn placement(base: u64, bytes: u64) -> Option<u64>
 {
-    let middle = base.checked_add(bytes / 2)?;
-    let start = middle.checked_sub(middle % PSTORE_REGION_BYTES)?;
+    let target = base.checked_add(PLACEMENT_OFFSET.min(bytes / 2))?;
+    let start = target.checked_sub(target % PSTORE_REGION_BYTES)?;
     let fits =
         start >= base && start.checked_add(PSTORE_REGION_BYTES)? <= base.checked_add(bytes)?;
     fits.then_some(start)
@@ -540,12 +546,17 @@ mod tests
 
     // Defect caught: a fresh region placed at an end of free memory, where
     // the firmware's own allocations on the next boot overwrite it (the top,
-    // where AllocateAnyPages puts it), or placed across the run's end or a
-    // 2 MiB chunk boundary.
+    // where AllocateAnyPages puts it), in the middle of a large run, which
+    // halves the largest piece of RAM the kernel hands out, or placed across
+    // the run's end or a 2 MiB chunk boundary.
     #[test]
-    fn a_fresh_region_goes_to_the_middle_of_the_run_on_its_own_alignment()
+    fn a_fresh_region_goes_its_offset_into_the_run_on_its_own_alignment()
     {
-        assert_eq!(placement(0x0150_0000, 0x1BF0_0000), Some(0x0F48_0000));
+        // The largest run of a 512 MiB x86_64 guest under OVMF.
+        assert_eq!(placement(0x0090_0000, 0x1A15_B000), Some(0x0490_0000));
+        assert_eq!(placement(0x0150_0000, 0x1BF0_0000), Some(0x0550_0000));
+        assert_eq!(placement(0x0150_0000, 0x0800_0000), Some(0x0550_0000));
+        assert_eq!(placement(0x0150_0000, 0x07F0_0000), Some(0x0548_0000));
         assert_eq!(placement(0x1000, 0x2_0000), Some(0x1_0000));
         assert_eq!(placement(0x1_0000, PSTORE_REGION_BYTES), Some(0x1_0000));
         assert_eq!(placement(0x1000, PSTORE_REGION_BYTES), None);
@@ -554,6 +565,7 @@ mod tests
         for (base, bytes) in [(0x0150_0000u64, 0x1BF0_0000u64), (0x1_2345_6000, 0x7_7000)]
         {
             let start = placement(base, bytes).expect("fits");
+            assert!(start - base <= PLACEMENT_OFFSET.min(bytes / 2));
             assert_eq!(start % PSTORE_REGION_BYTES, 0);
             assert!(start >= base && start + PSTORE_REGION_BYTES <= base + bytes);
             assert_eq!(
@@ -569,15 +581,15 @@ mod tests
     fn a_fresh_region_takes_its_placement_and_falls_back_to_anywhere()
     {
         let run = (0x0400_0000, 0x0800_0000);
-        let middle = placement(run.0, run.1).expect("fits");
+        let placed = placement(run.0, run.1).expect("fits");
         let mut store = Store::default();
-        let mut pages = Pages::new(&[middle], Some(A));
+        let mut pages = Pages::new(&[placed], Some(A));
         pages.largest = Some(run);
         assert_eq!(
             reserve(&mut store, &mut pages),
-            region(middle, PSTORE_FRESH)
+            region(placed, PSTORE_FRESH)
         );
-        assert_eq!(pages.held, vec![(middle, PSTORE_PAGES)]);
+        assert_eq!(pages.held, vec![(placed, PSTORE_PAGES)]);
         let mut store = Store::default();
         let mut pages = Pages::new(&[], Some(A));
         pages.largest = Some(run);

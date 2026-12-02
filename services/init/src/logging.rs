@@ -532,14 +532,10 @@ fn log_receive_loop(log_ep: u64, ipc_buf_raw: *mut u64) -> !
                 Err(e) => Err(e),
             }
         };
-        let recv = match received
+        let Ok(recv) = received.inspect_err(|&e| guard.on_failure(e))
+        else
         {
-            Ok(recv) => recv,
-            Err(e) =>
-            {
-                guard.on_failure(e);
-                continue;
-            }
+            continue;
         };
         guard.on_success();
 
@@ -610,13 +606,18 @@ fn log_receive_loop(log_ep: u64, ipc_buf_raw: *mut u64) -> !
             // untouched.
             reply.set(handover::unserved_reply(&recv));
         }
-        // init-logd keeps no capability a message moves, a `LOG_SUBSCRIBE`'s
-        // signal among them, so no sender fills init's CSpace and with it the
-        // receive reserve this loop receives into.
-        for &cap in recv.caps()
-        {
-            let _ = syscall::cap_delete(cap);
-        }
+        delete_moved_caps(&recv);
+    }
+}
+
+/// Delete every capability `recv` moved into init's `CSpace`. init-logd keeps
+/// none, a `LOG_SUBSCRIBE`'s signal among them, so no sender fills init's
+/// `CSpace` and with it the receive reserve the log loop receives into.
+fn delete_moved_caps(recv: &ipc::IpcMessage)
+{
+    for &cap in recv.caps()
+    {
+        let _ = syscall::cap_delete(cap);
     }
 }
 

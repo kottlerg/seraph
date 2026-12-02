@@ -2018,32 +2018,6 @@ pub(crate) fn take_pages(pages: u64) -> Vec<(u64, u64)>
     held
 }
 
-/// Whether `thread` is parked in `SYS_NOTIFICATION_WAIT` on the Notification
-/// `sig`, as `SYS_THREAD_READ_REGS` reads it: blocked in that syscall, whose
-/// frame still holds the syscall number and the cap it entered with. A thread
-/// that runs, or is blocked on a fault, reads otherwise.
-fn parked_in_wait(thread: u64, sig: u64) -> bool
-{
-    use crate::arch::current::{REGS_SIZE, SYSCALL_ARG0_OFFSET, SYSCALL_NR_OFFSET};
-
-    let mut regs = [0u8; REGS_SIZE];
-    let held = match syscall::thread_read_regs(thread, &mut regs)
-    {
-        Ok((_, held)) => held,
-        // Running, or between its states: not parked.
-        Err(e) if e == syscall_abi::SyscallError::InvalidState as i64 => return false,
-        Err(e) => panic!("reading the waiter's registers failed ({e})"),
-    };
-    let word = |offset: usize| {
-        regs.get(offset..offset.saturating_add(8))
-            .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
-            .map(u64::from_ne_bytes)
-    };
-    held == syscall_abi::THREAD_REGS_SYSCALL
-        && word(SYSCALL_NR_OFFSET) == Some(syscall_abi::SYS_NOTIFICATION_WAIT)
-        && word(SYSCALL_ARG0_OFFSET) == Some(sig)
-}
-
 /// Spawn a helper thread that waits for the level to change
 /// ([`std::os::seraph::wait_memory_pressure`]) on the runtime's Notification
 /// `sig`, and stop and start it [`PRESSURE_WAITER_STOPS`] times, each time
@@ -2054,7 +2028,8 @@ fn parked_in_wait(thread: u64, sig: u64) -> bool
 /// and Kill), and at `Low` memmgr evicts pages of svctest's in the
 /// background, so the helper can be blocked on a fault at any of its own
 /// instructions. A thread parked in the wait is blocked on no fault, so each
-/// stop is made only then and cancels the wait alone. The caller keeps a
+/// stop is made only once [`crate::thread_util::parked_in_syscall`] reads it
+/// parked there, and cancels the wait alone. The caller keeps a
 /// registration other than the runtime's in place meanwhile, so memmgr
 /// signals `sig` nothing and no wake can end the wait between the look and
 /// the stop.
@@ -2073,7 +2048,11 @@ fn stop_parked_waiter(
     for stop in 1..=PRESSURE_WAITER_STOPS
     {
         let looked = std::time::Instant::now();
-        while !parked_in_wait(waiter_cap, sig)
+        while !crate::thread_util::parked_in_syscall(
+            waiter_cap,
+            syscall_abi::SYS_NOTIFICATION_WAIT,
+            sig,
+        )
         {
             assert!(
                 !waiter.is_finished(),

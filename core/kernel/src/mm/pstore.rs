@@ -91,7 +91,7 @@ pub fn accept(info: &boot_protocol::BootInfo, info_phys: u64)
     let region = info.pstore;
     if !region.is_present()
     {
-        crate::kprintln!("pstore: no region");
+        crate::kprintln!(info: "pstore: no region");
         return;
     }
     // SAFETY: Phase 0 validated the memory map: non-null, with `count`
@@ -110,7 +110,7 @@ pub fn accept(info: &boot_protocol::BootInfo, info_phys: u64)
             SIZE.store(region.size, Ordering::Relaxed);
             FLAGS.store(region.flags, Ordering::Relaxed);
         }
-        Err(defect) => crate::kprintln!("pstore: region refused, {}", defect_words(defect)),
+        Err(defect) => crate::kprintln!(warn: "pstore: region refused, {}", defect_words(defect)),
     }
 }
 
@@ -315,15 +315,15 @@ pub fn init_header()
     {
         HeaderAction::Zero(ZeroReason::Fresh) =>
         {
-            crate::kprintln!("pstore: {} KiB region zeroed, fresh", kib);
+            crate::kprintln!(info: "pstore: {} KiB region zeroed, fresh", kib);
         }
         HeaderAction::Zero(ZeroReason::HeaderInvalid) =>
         {
-            crate::kprintln!("pstore: {} KiB region zeroed, header invalid", kib);
+            crate::kprintln!(warn: "pstore: {} KiB region zeroed, header invalid", kib);
         }
         HeaderAction::Raise(count) =>
         {
-            crate::kprintln!("pstore: {} KiB region kept, boot count {}", kib, count);
+            crate::kprintln!(info: "pstore: {} KiB region kept, boot count {}", kib, count);
         }
     }
 }

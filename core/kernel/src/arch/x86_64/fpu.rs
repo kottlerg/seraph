@@ -149,7 +149,7 @@ pub unsafe fn enable_xsave()
     let xsave_present = (ecx >> 26) & 1 != 0;
     if !xsave_present
     {
-        crate::fatal("XSAVE not supported by CPU — required for x86-64-v3 baseline");
+        crate::fatal("XSAVE not supported by CPU, required by x86-64-v3");
     }
 
     // Set CR4.OSFXSR + OSXMMEXCPT + OSXSAVE. The first is required for any

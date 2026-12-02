@@ -488,7 +488,7 @@ fn run_hotplug_methods(
         }
         (Err(e), _) =>
         {
-            std::os::seraph::log!(warn: "hotplug: {what} of {at}: devmgr's job failed: {e:?}");
+            std::os::seraph::log!(warn: "hotplug: {what} of {at}: devmgr's job failed, {e}");
             Outcome::Failed
         }
     };
@@ -627,7 +627,7 @@ fn watch(
             Err(e) =>
             {
                 std::os::seraph::log!(
-                    warn: "the SCI could not be taken (err={e:#x}, mode={:#x})",
+                    warn: "the SCI could not be taken, err={e} mode={:#x}",
                     events.mode()
                 );
                 None
@@ -652,7 +652,7 @@ fn watch(
         let _ = syscall::irq_ack(events.sci());
         if let Err(e) = syscall::notification_wait(notification)
         {
-            std::os::seraph::log!(error: "waiting for the SCI failed (err={e:#x}); exiting");
+            std::os::seraph::log!(error: "waiting for the SCI failed, err={e}; exiting");
             return;
         }
     }
@@ -700,7 +700,7 @@ fn dispatch(gpe: u16, armed: &Armed, ns: Option<&mut Namespace>, platform: &mut 
 fn receive(service: u64, mailbox: &Mailbox, work: &Sender<Work>) -> !
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
-    let mut guard = ipc::recv_guard::RecvGuard::new(recv_diag);
+    let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
     // The other receiver threads (`RECEIVERS`) receive on `service` too.
     let mut slot = Reply::pooled();
     loop
@@ -850,7 +850,7 @@ fn wait_event(
 pub fn refuse(service: u64) -> !
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
-    let mut guard = ipc::recv_guard::RecvGuard::new(recv_diag);
+    let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
     let mut slot = Reply::new();
     loop
     {
@@ -1041,22 +1041,5 @@ fn reset(power: &Power) -> u64
     {
         std::os::seraph::log!(warn: "RESET refused: no RESET_REG");
         acpid_errors::NO_DEVICE
-    }
-}
-
-/// `RecvGuard` diagnostic hook: one line at the start of a failure streak,
-/// one more before the fatal exit.
-fn recv_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
-{
-    match stage
-    {
-        ipc::recv_guard::RecvFailureStage::First =>
-        {
-            std::os::seraph::log!(warn: "ipc_recv failing (err={err}); backing off");
-        }
-        ipc::recv_guard::RecvFailureStage::Fatal =>
-        {
-            std::os::seraph::log!(error: "ipc_recv wedged (err={err}); exiting");
-        }
     }
 }

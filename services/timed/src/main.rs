@@ -95,13 +95,13 @@ fn service_loop(service_ep: u64, ipc_buf: *mut u64, offset: Option<u64>) -> !
 {
     if offset.is_some()
     {
-        std::os::seraph::log!("ready, offset computed");
+        std::os::seraph::log!("ready");
     }
     else
     {
-        std::os::seraph::log!("ready, no RTC — replies WALL_CLOCK_UNAVAILABLE");
+        std::os::seraph::log!(warn: "ready without a wall clock");
     }
-    let mut guard = ipc::recv_guard::RecvGuard::new(recv_diag);
+    let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
     let mut reply = Reply::new();
     loop
     {
@@ -117,23 +117,6 @@ fn service_loop(service_ep: u64, ipc_buf: *mut u64, offset: Option<u64>) -> !
         };
         guard.on_success();
         handle_request(&msg, offset, &mut reply);
-    }
-}
-
-/// `RecvGuard` diagnostic hook: one line at the start of a failure streak,
-/// one more before the fatal exit.
-fn recv_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
-{
-    match stage
-    {
-        ipc::recv_guard::RecvFailureStage::First =>
-        {
-            std::os::seraph::log!(warn: "ipc_recv failing (err={err}); backing off");
-        }
-        ipc::recv_guard::RecvFailureStage::Fatal =>
-        {
-            std::os::seraph::log!(error: "ipc_recv wedged (err={err}); exiting");
-        }
     }
 }
 
@@ -193,7 +176,7 @@ fn main() -> !
     let Some(caps) = bootstrap_caps(info.creator_endpoint, ipc_buf)
     else
     {
-        std::os::seraph::log!(error: "bootstrap missing caps");
+        std::os::seraph::log!(error: "bootstrap caps missing");
         syscall::thread_exit();
     };
 

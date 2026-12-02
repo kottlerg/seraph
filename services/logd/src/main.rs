@@ -14,24 +14,25 @@
 //! diagnostics and panic output to the serial driver, in the README's
 //! § Role and `docs/console-model.md`. `main` follows that order: the
 //! core-path declaration (`procmgr_labels::DECLARE_NO_CORE`), bootstrap
-//! caps, the panic sink, the dropped `log_send_cap`, the output drivers'
+//! caps, the panic sink, the SEND logd's threads call its owner thread on
+//! ([`internal`]) and the dropped `log_send_cap`, the output drivers'
 //! class watches and resolution (the serial sink a halt writes to), the
-//! death EQ and its registration, the wait set, the receive pool's workers
-//! (spawned behind its gate, `services/logd/docs/ipc-interface.md`
-//! § Receive pool), the output sinks' writer threads ([`Sink`]), the handover
+//! output sinks' writer threads ([`Sink`]), the death EQ and its
+//! registration, the wait set, the owner thread (spawned behind its gate,
+//! `services/logd/docs/ipc-interface.md` § Owner thread), the handover
 //! pull, the opening of the sinks once init-logd stops writing the UART
 //! ([`open_output`]), the kernel log reader's thread ([`read_kernel_log`]),
-//! then the gate's opening and the control loop. logd's journal, its
-//! history, is retained from the first line logd logs about itself: the
-//! machine's RAM, read from memmgr before it, sizes it ([`history_bounds`]).
+//! then the gate's opening, which hands logd's state to the owner
+//! ([`Owner::open`]), and the control loop. logd's journal, its history, is
+//! retained from the first line logd logs about itself: the machine's RAM,
+//! read from memmgr before it, sizes it ([`history_bounds`]).
 
 mod handover;
+mod internal;
 
+use core::cell::RefCell;
 use core::fmt::Write;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
-use std::time::{Duration, Instant};
-
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use death_set::OverflowWatch;
 use ipc::log_badges::LOG_BADGE_LOGD;
 use ipc::log_control::{SINK_SERVED, SINK_STALLED, SINK_UNSERVED, SetRequest, SinkView};
@@ -45,7 +46,8 @@ use ipc::log_query::{
     Subscribed, Walk as HistoryWalk, decode_slots_request, decode_subscribe_request, refusal,
 };
 use ipc::log_record::{RECORD_MAX_BYTES, Record};
-use ipc::serve::Reply;
+use ipc::recv_guard::RecvGuard;
+use ipc::serve::{Reply, next_request};
 use ipc::stream_labels::{
     LEVEL_EMERGENCY, LEVEL_INFO, LEVEL_NOTICE, LEVEL_WARN, NAME_UNKNOWN, RECORD_ACCEPTED,
     RECORD_REJECTED, STREAM_BYTES, STREAM_RECORD, STREAM_REGISTER_NAME, WINDOW_FULL, level_of,
@@ -61,8 +63,9 @@ use logd_codec::settings::{
     SinkKind, SinkSettings,
 };
 use logd_codec::sink::SINK_STALL_MS;
-use recv_pool::{IpcBuf, RecvPool, SpawnError};
 use std::os::seraph::startup_info;
+use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 use syscall::RIGHTS_EQ_POST;
 
 use logd_slot_table::{
@@ -100,10 +103,6 @@ const RESYNC_WALK_DONE: u64 = 1;
 /// Resync-notification bit a death drain signals when it may have followed a
 /// dropped post: the main thread then starts a [`Resync`].
 const RESYNC_REQUESTED: u64 = 2;
-
-/// Workers receiving on the master log endpoint: a concurrency setting, not
-/// a capacity. Senders beyond it queue on the endpoint.
-const RECV_WORKERS: usize = 4;
 
 /// Caps real-logd receives from svcmgr's bootstrap round; an absent slot is `0`.
 struct BootCaps
@@ -185,7 +184,7 @@ fn main() -> !
 
     // A core dump stops every thread of its process but the faulting one, and
     // every process's log output, the crash service's line of the dump's
-    // outcome included, waits on logd's receive workers: declare this process
+    // outcome included, waits on logd's owner thread: declare this process
     // on the core path before it spawns a thread, so the crash service reports
     // a fault of logd and writes no core of it
     // (`procmgr_labels::DECLARE_NO_CORE`). A refusal leaves a dump of logd to
@@ -205,9 +204,10 @@ fn main() -> !
         syscall::thread_exit();
     };
 
-    // The journal's bounds, before the first line logd retains.
+    // The journal's bounds, before the first line logd retains. The main
+    // thread owns the state until the owner thread takes it at the gate.
     let bounds = history_bounds(startup.memmgr_endpoint, ipc_buf);
-    let _ = STATE.set(Mutex::new(LogdState::new(bounds)));
+    take_ownership(LogdState::new(bounds));
     // Each sink's settings and the host name, from logd's recipe, before a
     // sink writes.
     load_settings();
@@ -216,37 +216,50 @@ fn main() -> !
     // panic / alloc-error / precondition output to the serial driver (the
     // path `self_log` already uses) via the std panic sink, and drop the
     // procmgr-seeded badged SEND so no path — panic, alloc-error, or a stray
-    // `log!` — can self-IPC into the endpoint logd receives on.
+    // `log!` — can self-IPC into the endpoint logd receives on. logd's own
+    // threads call the owner thread on a copy of it first, which only
+    // [`internal::call`] uses.
     std::os::seraph::set_panic_sink(panic_to_serial);
+    let internal_send = internal::derive(startup.log_send_cap, caps.log_ep_recv);
     let _ = syscall::cap_delete(startup.log_send_cap);
+    if let Some((_, badge)) = internal_send
+    {
+        let _ = owned(|st| st.internal = badge);
+    }
 
     // Register the serial and framebuffer class watches and resolve both
     // drivers through devmgr first: a halt on any later step writes its
     // `FATAL` line and the lines logd retained before it, and the panic sink
     // its output, only to a resolved serial driver. This runs while init-logd
     // still drains the log endpoint: after the release the endpoint has no
-    // reader until the receive pool's gate opens, and devmgr may then be
+    // reader until the owner thread's gate opens, and devmgr may then be
     // logging (`services/devmgr/docs/responsibilities.md`, the on-disk
     // settle). Until a driver is resolved the journal keeps the lines for its
     // sink's cursor, within the history's bounds; the main thread resolves it
     // again when devmgr signals its class's watch.
     let watches = resolve_output_drivers(caps.serial_class, caps.fb_class, ipc_buf);
-    // The sinks' classes are known now: each served sink's cursor is its mark
-    // from here, on a restart too, where no handover install sets them.
-    state().sync_marks();
+    // Without the copy no thread of logd's reaches the owner: no line would be
+    // written and no death or subscription drained, so logd halts for svcmgr
+    // to restart it.
+    let Some((internal_send, _)) = internal_send
+    else
+    {
+        fatal("FATAL: internal SEND derive failed");
+        syscall::thread_exit();
+    };
 
     let mut table = SlotTable::with_bounds(bounds);
 
     // Set up the death-notification queue + wait set and register with procmgr
     // BEFORE pulling the handover. The pull causes init-logd to exit, which
-    // triggers procmgr's init-reap; that reap logs, and until logd's receive
-    // workers receive there is no other reader on the log endpoint. Registering
-    // here — while init's main has already exited but init-logd is still
-    // serving, so procmgr is not yet reaping init — keeps logd from blocking on
-    // procmgr in that window, which would deadlock against procmgr blocking on
-    // the unmanned log endpoint. After the pull, logd opens the receive pool's
-    // gate with no further procmgr dependency, so its workers drain the reap's
-    // log line.
+    // triggers procmgr's init-reap; that reap logs, and until logd's owner
+    // thread receives there is no other reader on the log endpoint.
+    // Registering here — while init's main has already exited but init-logd
+    // is still serving, so procmgr is not yet reaping init — keeps logd from
+    // blocking on procmgr in that window, which would deadlock against
+    // procmgr blocking on the unmanned log endpoint. After the pull, logd
+    // opens the owner thread's gate with no further procmgr dependency, so the
+    // owner drains the reap's log line.
     let Some(death_eq) = create_death_eq()
     else
     {
@@ -271,48 +284,33 @@ fn main() -> !
         syscall::thread_exit()
     });
 
-    // Spawn the receive workers now, while init-logd still serves the log
-    // endpoint: each one's start in the runtime waits on procmgr, which may
-    // be waiting on the log endpoint once the pull below ends
-    // (`services/logd/docs/ipc-interface.md` § Receive pool). They receive
+    // Spawn the owner thread now, while init-logd still serves the log
+    // endpoint: its start in the runtime waits on procmgr, which may be
+    // waiting on the log endpoint once the pull below ends
+    // (`services/logd/docs/ipc-interface.md` § Owner thread). It receives
     // once the gate opens, after the pull.
-    let pool = RecvPool::new(
-        caps.log_ep_recv,
-        recv_diag,
-        move |msg: &IpcMessage, _: IpcBuf, reply: &mut Reply| {
-            serve_request(logd, msg, reply);
-        },
-    );
-    match pool.spawn("logd-recv", RECV_WORKERS)
+    let Some(owner) = Owner::spawn(caps.log_ep_recv, logd)
+    else
     {
-        Ok(_) => (),
-        Err(SpawnError { running: 0, .. }) =>
-        {
-            fatal("FATAL: no receive worker could be spawned; halting");
-            syscall::thread_exit();
-        }
-        Err(SpawnError { running, .. }) =>
-        {
-            let mut buf = SerialFmt::new();
-            let _ = write!(
-                buf,
-                "{running} of {RECV_WORKERS} receive workers spawned; serving with them"
-            );
-            self_log(buf.as_str());
-        }
-    }
-    // The sinks' writers, spawned now for the same reason as the receive
-    // workers; they write once the sinks open.
+        fatal("FATAL: owner thread start failed");
+        syscall::thread_exit();
+    };
+    // The sinks' writers, spawned now for the same reason as the owner; they
+    // ask it for entries once the gate opens. Each spawned sink's cursor is
+    // its mark from here, on a restart too, where no handover install sets
+    // them.
     spawn_writers();
+    let _ = owned(LogdState::sync_marks);
 
     if caps.log_ep_handover_send != 0
     {
         // First launch, or a restart before procmgr reported init reaped:
         // pull init-logd's accrued boot history, release init-logd, then drop
         // the single-use SEND so logd carries no SEND cap to its own log
-        // endpoint. Until the release, init-logd writes the UART beside this
-        // logd. Every handover call is bounded, so an init-logd that exited
-        // after svcmgr minted the SEND ends the transfer with nothing pulled.
+        // endpoint but the owner's. Until the release, init-logd writes the
+        // UART beside this logd. Every handover call is bounded, so an
+        // init-logd that exited after svcmgr minted the SEND ends the transfer
+        // with nothing pulled.
         self_log("started; pulling init-logd handover state");
         // Drain, then the terminal release: init-logd exits on an acknowledged
         // release, not on the drain's DONE, so a dropped data chunk cannot
@@ -327,7 +325,7 @@ fn main() -> !
         // Init-logd has acknowledged the release and writes no more (or no
         // release reached it, and holding longer would only lose the lines):
         // the sinks write the journal from here on.
-        open_output();
+        let _ = owned(open_output);
 
         let mut buf = SerialFmt::new();
         let _ = write!(
@@ -343,19 +341,19 @@ fn main() -> !
         // restart before that). Serve a fresh table; in-flight history from
         // the prior instance is not recoverable. No init-logd writes the UART,
         // so the sinks write at once.
-        open_output();
+        let _ = owned(open_output);
         self_log("started (restart); no handover source, serving fresh");
     }
 
-    start_kernel_reader(caps.kernel_log, logd);
-    pool.open();
+    let klog = start_kernel_reader(caps.kernel_log);
+    owner.open(internal_send, klog);
     start_wall_clock_reader(caps.timed);
     let mut resync = Resync::new(caps.procmgr_death_auth_send, resync_note);
     control_loop(ws_cap, logd, &mut resync, watches, ipc_buf);
 }
 
-/// The caps logd's receive workers and its main thread share; the state
-/// they share is [`STATE`].
+/// The caps logd's owner thread and its main thread share; the state is the
+/// owner's ([`owned`]).
 struct Logd
 {
     /// RECV on the death-notification `EventQueue`.
@@ -374,42 +372,46 @@ struct Logd
     subscription_tokens: [u64; SUBSCRIPTIONS],
 }
 
-/// The badge table with the journal, the death-drain count, and the sinks'
-/// cursors, under one lock: every worker's request, every drain step and
-/// every sink's step takes it, and none holds it across an IPC call
-/// (`services/logd/docs/ipc-interface.md` § Receive pool). Set by `main`
-/// once the history's bounds are known, before logd retains a line.
-static STATE: OnceLock<Mutex<LogdState>> = OnceLock::new();
-
-/// Signalled when an entry is retained and when the sinks open: the writers'
-/// wake.
-static RETAINED: Condvar = Condvar::new();
-
-/// Signalled when a sink's cursor moves: the kernel log reader's wake
-/// ([`await_hold_passed`]).
-static PROGRESS: Condvar = Condvar::new();
-
-/// The state lock ([`STATE`]); the floor's bounds when `main` has not set it.
-fn state() -> MutexGuard<'static, LogdState>
-{
-    STATE
-        .get_or_init(|| Mutex::new(LogdState::new(Bounds::FLOOR)))
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
+thread_local! {
+    /// logd's state, on the thread that owns it: the main thread from its
+    /// start until the gate hands it to the owner thread ([`Owner::open`]),
+    /// and the owner from then on. No other thread reaches it but by a call to
+    /// the owner ([`internal`]), so it takes no lock
+    /// (`services/logd/docs/ipc-interface.md` § Owner thread).
+    static OWNED: RefCell<Option<LogdState>> = const { RefCell::new(None) };
 }
 
-/// What [`STATE`] guards.
+/// Make the calling thread the owner of `state`.
+fn take_ownership(state: LogdState)
+{
+    OWNED.set(Some(state));
+}
+
+/// Run `f` on logd's state when the calling thread owns it; `None` when it
+/// does not. Not called inside another `f`: the state is borrowed once.
+fn owned<R>(f: impl FnOnce(&mut LogdState) -> R) -> Option<R>
+{
+    OWNED.with_borrow_mut(|state| state.as_mut().map(f))
+}
+
+/// Whether the calling thread owns logd's state, or is using it now.
+fn owns_state() -> bool
+{
+    OWNED.with(|state| state.try_borrow().map_or(true, |state| state.is_some()))
+}
+
+/// logd's state, which its owner holds ([`owned`]).
 struct LogdState
 {
     table: SlotTable,
-    /// The death events taken since a take last found the queue empty, by
-    /// any thread, as one thread's drain from a ready queue to an empty one
-    /// would take them ([`drain_deaths`]).
+    /// The death events taken since a take last found the queue empty, as
+    /// one drain from a ready queue to an empty one would take them
+    /// ([`drain_deaths`]).
     deaths: OverflowWatch,
     /// Each device sink's place in the journal, in [`SINKS`]' order.
     cursors: [Cursor; MARKS],
     /// Each device sink's settings, in [`SINKS`]' order: the one place they
-    /// live, which the sink's writer reads under this lock
+    /// live, which the owner copies to the sink's writer with each entry
     /// (`services/logd/docs/sinks.md` § Settings).
     settings: [SinkSettings; MARKS],
     /// Whether the sinks write the journal: set once init-logd writes the
@@ -419,6 +421,22 @@ struct LogdState
     /// § Subscriptions): the monotonic time this logd started, in
     /// microseconds since boot, never 0, which no other instance shares.
     epoch: u64,
+    /// The subscriptions ([`answer_subscribe`]).
+    subs: Subscriptions,
+    /// Each sink whose writer was last told there is nothing to write, in
+    /// [`SINKS`]' order: the next retention wakes it ([`Self::retained`]).
+    idle: [bool; MARKS],
+    /// The kernel log the owner reads for the kernel log reader
+    /// ([`pull_kernel`]); `None` when there is none to read.
+    klog: Option<KernelLog>,
+    /// Whether the kernel log reader waits for a sink's progress
+    /// ([`hold_passed`]): a cursor's move wakes it ([`Self::progressed`]).
+    klog_waits: bool,
+    /// The child slots a resync's walk began with ([`internal::RESYNC_SNAPSHOT`]).
+    resync_snapshot: Vec<u64>,
+    /// The badge of the calls logd's own threads make to the owner
+    /// ([`internal`]); 0 when there are none.
+    internal: u64,
 }
 
 impl LogdState
@@ -436,6 +454,15 @@ impl LogdState
             settings: SINKS.map(|sink| sink.kind.defaults()),
             open: false,
             epoch: elapsed_us().max(1),
+            subs: Subscriptions {
+                slots: [None; SUBSCRIPTIONS],
+                generations: [0; SUBSCRIPTIONS],
+            },
+            idle: [false; MARKS],
+            klog: None,
+            klog_waits: false,
+            resync_snapshot: Vec::new(),
+            internal: 0,
         };
         state.sync_marks();
         state
@@ -468,13 +495,13 @@ impl LogdState
     }
 
     /// `sink`'s mark: none for a sink whose class the bootstrap carried
-    /// not, or whose level is `off`.
+    /// not, whose writer does not run, or whose level is `off`.
     fn mark_of(&self, sink: &Sink) -> Option<Mark>
     {
         let settings = self.settings.get(sink.index)?;
         let cursor = self.cursors.get(sink.index)?;
         let least = settings.level?;
-        (sink.driver.class() != 0).then_some(Mark {
+        (sink.driver.class() != 0 && sink.writer.load(Ordering::Acquire)).then_some(Mark {
             from: cursor.next,
             taken: cursor.taken,
             least,
@@ -492,6 +519,57 @@ impl LogdState
                 .get(sink.index)
                 .is_some_and(|settings| sink.holding(settings))
         })
+    }
+
+    /// Retain the text line `text` at `level` in logd's own slot, then wake
+    /// the writers and the subscribers ([`Self::retained`]). Never refused:
+    /// logd's own lines are not held to a window.
+    fn retain_own(&mut self, level: u64, text: &[u8])
+    {
+        push_own(&mut self.table, level, text);
+        self.retained();
+    }
+
+    /// After an entry is retained: wake each writer told there was nothing to
+    /// write, and signal the subscribers.
+    fn retained(&mut self)
+    {
+        self.wake_idle_writers();
+        signal_subscribers(&self.subs);
+    }
+
+    /// Wake each writer told there was nothing to write, which then asks
+    /// again ([`Sink::run_writer`]).
+    fn wake_idle_writers(&mut self)
+    {
+        for (sink, idle) in SINKS.iter().zip(&mut self.idle)
+        {
+            if core::mem::take(idle)
+            {
+                let _ = syscall::notification_send(sink.note.load(Ordering::Acquire), WRITER_WAKE);
+            }
+        }
+    }
+
+    /// A sink's cursor moved, or what holds changed: wake the kernel log
+    /// reader when it waits for that ([`hold_passed`]).
+    fn progressed(&mut self)
+    {
+        if core::mem::take(&mut self.klog_waits)
+            && let Some(klog) = &self.klog
+        {
+            let _ = syscall::notification_send(klog.ntf, KERNEL_PROGRESS_BIT);
+        }
+    }
+}
+
+/// Retain the text line `text` at `level` in logd's own slot of `table`,
+/// waking no one: the caller does once its retentions are done.
+fn push_own(table: &mut SlotTable, level: u64, text: &[u8])
+{
+    if let Some((slot, history)) = table.sender_slot(LOG_BADGE_LOGD)
+    {
+        let _ = history.push_text(slot, LOG_BADGE_LOGD, elapsed_us(), level, text);
     }
 }
 
@@ -514,12 +592,12 @@ fn load_settings()
         {
             Ok(settings) =>
             {
-                let mut st = state();
-                if let Some(slot) = st.settings.get_mut(sink.index)
-                {
-                    *slot = settings;
-                }
-                drop(st);
+                let _ = owned(|st| {
+                    if let Some(slot) = st.settings.get_mut(sink.index)
+                    {
+                        *slot = settings;
+                    }
+                });
             }
             Err(e) =>
             {
@@ -548,18 +626,6 @@ fn load_settings()
 /// `LOGD_HOSTNAME`; unset while the recipe sets none.
 static HOST: OnceLock<HostName> = OnceLock::new();
 
-impl Logd
-{
-    #[expect(
-        clippy::unused_self,
-        reason = "the state is a static, so it exists for the lines logd logs before `Logd`                   does; the method keeps the callers' one way to the lock"
-    )]
-    fn lock(&self) -> MutexGuard<'static, LogdState>
-    {
-        state()
-    }
-}
-
 /// Install `table`, the handover's, as logd's: the entries logd retained
 /// before it, which no sink has read since the sinks are not open, are
 /// retained after its own ([`SlotTable::absorb`]). A sink that passes
@@ -568,21 +634,22 @@ impl Logd
 /// init-logd evicted after writing them, not the sink's drops.
 fn install_table(table: SlotTable)
 {
-    let mut st = state();
-    let relayed_end = table.history().next_seq();
-    let earlier = core::mem::replace(&mut st.table, table);
-    st.table.absorb(earlier);
-    let LogdState {
-        cursors, settings, ..
-    } = &mut *st;
-    for (cursor, settings) in cursors.iter_mut().zip(settings.iter())
-    {
-        if settings.relayed == Relayed::Pass
+    let _ = owned(|st| {
+        let relayed_end = table.history().next_seq();
+        let earlier = core::mem::replace(&mut st.table, table);
+        st.table.absorb(earlier);
+        let LogdState {
+            cursors, settings, ..
+        } = &mut *st;
+        for (cursor, settings) in cursors.iter_mut().zip(settings.iter())
         {
-            cursor.next = cursor.next.max(relayed_end);
+            if settings.relayed == Relayed::Pass
+            {
+                cursor.next = cursor.next.max(relayed_end);
+            }
         }
-    }
-    st.sync_marks();
+        st.sync_marks();
+    });
 }
 
 /// The history's bounds for the machine's RAM, as memmgr reports it
@@ -638,7 +705,7 @@ fn create_resync_note() -> Option<u64>
 /// (`WS_BADGE_DEATH`), the resync notification (`WS_BADGE_RESYNC`), each
 /// class watch registered (`WS_BADGE_WATCHES`; 0 for one that is not), and
 /// the subscriptions' event queue (`WS_BADGE_SUBSCRIPTIONS`; 0 when there is
-/// none). The log endpoint is the receive workers', outside the set.
+/// none). The log endpoint is the owner thread's, outside the set.
 fn create_wait_set(logd: &Logd, watches: [u64; 2]) -> Option<u64>
 {
     // The set's member capacity: the members above.
@@ -700,8 +767,8 @@ fn create_wait_set(logd: &Logd, watches: [u64; 2]) -> Option<u64>
 }
 
 /// Create each subscription index's token ([`Logd::subscription_tokens`]),
-/// at start, so a receive worker makes no object and calls no service to
-/// answer `LOG_SUBSCRIBE`. An index whose token cannot be made is logged and
+/// at start, so the owner makes no object and calls no service to answer
+/// `LOG_SUBSCRIBE`. An index whose token cannot be made is logged and
 /// takes no subscription.
 fn create_subscription_tokens() -> [u64; SUBSCRIPTIONS]
 {
@@ -788,9 +855,10 @@ fn register_with_procmgr(procmgr_send: u64, death_eq: u64, ipc_buf: *mut u64)
     }
 }
 
-/// The main thread's loop: drain deaths when the death queue is ready, so a
-/// queue no request wakes a worker for still empties, run the [`Resync`] on
-/// its notification's bits, and resolve an output driver again when devmgr
+/// The main thread's loop: have the owner drain deaths when the death queue
+/// is ready, so a queue no request wakes the owner for still empties, and end
+/// subscriptions when theirs is ([`internal`]), run the [`Resync`] on its
+/// notification's bits, and resolve an output driver again when devmgr
 /// signals its class watch ([`OutputDriver::refresh`]; `watches` in
 /// [`resolve_output_drivers`]'s order), on `ipc_buf`, the main thread's IPC
 /// buffer page.
@@ -817,8 +885,14 @@ fn control_loop(
         guard.on_success();
         match badge
         {
-            WS_BADGE_DEATH => drain_deaths(logd),
-            WS_BADGE_SUBSCRIPTIONS => end_subscriptions(logd.subscriptions_eq),
+            WS_BADGE_DEATH =>
+            {
+                let _ = internal::call(&IpcMessage::new(internal::DRAIN_DEATHS));
+            }
+            WS_BADGE_SUBSCRIPTIONS =>
+            {
+                let _ = internal::call(&IpcMessage::new(internal::END_SUBSCRIPTIONS));
+            }
             WS_BADGE_RESYNC =>
             {
                 // Take and clear the signalled bits: the wait set reports the
@@ -827,11 +901,11 @@ fn control_loop(
                 let bits = syscall::notification_wait_timeout(logd.resync_note, 1).unwrap_or(0);
                 if bits & RESYNC_WALK_DONE != 0
                 {
-                    resync.finish(logd);
+                    resync.finish();
                 }
                 if bits & RESYNC_REQUESTED != 0
                 {
-                    resync.start(logd);
+                    resync.start();
                 }
             }
             badge =>
@@ -858,11 +932,12 @@ fn control_loop(
 /// § Death-queue resync): after a drain that may have followed a full queue,
 /// evict the slots of children procmgr no longer lists as live.
 ///
-/// The main thread owns it. The walk of procmgr's live badges
+/// The main thread runs it. The walk of procmgr's live badges
 /// (`QUERY_LIVE_PROCESSES`) runs on a helper thread, which sends its result
-/// over a channel and signals [`RESYNC_WALK_DONE`]; the main thread then
-/// evicts from the snapshot it took before the walk began. Why neither the
-/// main thread nor a receive worker calls procmgr is
+/// over a channel and signals [`RESYNC_WALK_DONE`]; the main thread then has
+/// the owner evict from the snapshot it took before the walk began
+/// ([`internal::RESYNC_SNAPSHOT`], [`internal::RESYNC_EVICT`]). Why neither
+/// the main thread nor the owner calls procmgr is
 /// `services/logd/docs/ipc-interface.md` § Death-queue resync.
 struct Resync
 {
@@ -871,9 +946,9 @@ struct Resync
     procmgr_send: u64,
     /// Notification in the wait set the helper signals when it is done.
     note: u64,
-    /// The walk in flight: the slot snapshot taken before it began and the
-    /// channel its live list arrives on (`None` when the walk failed).
-    in_flight: Option<(Vec<u64>, LiveReceiver)>,
+    /// The channel the walk in flight sends its live list on (`None` when
+    /// the walk failed); the owner holds the walk's snapshot.
+    in_flight: Option<LiveReceiver>,
     /// Whether a walk runs now or is due after the current one.
     gate: logd_codec::resync::WalkGate,
 }
@@ -897,42 +972,26 @@ impl Resync
     /// Ask for a resync: start the helper's walk now, or, with one already
     /// in flight, mark another due, which [`Self::finish`] starts once the
     /// current walk ends.
-    fn start(&mut self, logd: &Logd)
+    fn start(&mut self)
     {
         if self.procmgr_send != 0 && self.gate.request()
         {
-            self.begin(logd);
+            self.begin();
         }
     }
 
-    /// Snapshot the child slots and spawn the helper's walk; the gate has
-    /// already counted it in flight, and is told when it cannot begin.
-    fn begin(&mut self, logd: &Logd)
+    /// Have the owner snapshot the child slots, and spawn the helper's walk;
+    /// the gate has already counted it in flight, and is told when it cannot
+    /// begin.
+    fn begin(&mut self)
     {
-        let mut snapshot: Vec<u64> = Vec::new();
-        let reserved = {
-            let state = logd.lock();
-            let reserved = snapshot.try_reserve(state.table.slots.len()).is_ok();
-            if reserved
-            {
-                snapshot.extend(
-                    state
-                        .table
-                        .slots
-                        .keys()
-                        .copied()
-                        .filter(|&b| logd_codec::resync::is_resync_candidate(b)),
-                );
-            }
-            reserved
-        };
-        if !reserved
+        let snapshot = internal::call(&IpcMessage::new(internal::RESYNC_SNAPSHOT));
+        if snapshot.is_none_or(|reply| reply.label != 0)
         {
             self_log("resync skipped: no memory for the slot snapshot");
             self.gate.abandon();
             return;
         }
-        snapshot.sort_unstable();
         let (tx, rx) = std::sync::mpsc::channel();
         let (procmgr_send, note) = (self.procmgr_send, self.note);
         let spawned = std::thread::Builder::new().spawn(move || {
@@ -941,7 +1000,7 @@ impl Resync
         });
         if spawned.is_ok()
         {
-            self.in_flight = Some((snapshot, rx));
+            self.in_flight = Some(rx);
         }
         else
         {
@@ -950,12 +1009,12 @@ impl Resync
         }
     }
 
-    /// On the helper's signal, once its result is in, evict every snapshot
-    /// slot the walk did not list, then start the walk a drain marked due
-    /// meanwhile.
-    fn finish(&mut self, logd: &Logd)
+    /// On the helper's signal, once its result is in, have the owner evict
+    /// every snapshot slot the walk did not list, then start the walk a drain
+    /// marked due meanwhile.
+    fn finish(&mut self)
     {
-        let Some((snapshot, rx)) = self.in_flight.take()
+        let Some(rx) = self.in_flight.take()
         else
         {
             return;
@@ -966,59 +1025,87 @@ impl Resync
             Err(std::sync::mpsc::TryRecvError::Empty) =>
             {
                 // Signalled before the result landed; wait for the next one.
-                self.in_flight = Some((snapshot, rx));
+                self.in_flight = Some(rx);
                 return;
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
         };
         match live
         {
-            Some(live) => evict_missing(&snapshot, &live, logd),
+            Some(live) =>
+            {
+                *internal::LIVE.lender() = live;
+                let _ = internal::call(&IpcMessage::new(internal::RESYNC_EVICT));
+                // The list's memory is freed here, not by the owner.
+                drop(core::mem::take(&mut *internal::LIVE.lender()));
+            }
             None => self_log("resync: live-process walk failed; slots kept"),
         }
         if self.gate.finished()
         {
-            self.begin(logd);
+            self.begin();
         }
     }
 }
 
-/// Evict every `snapshot` slot whose badge the walk's ascending `live` list
-/// lacks, logging each reclaim line once the lock is released.
-fn evict_missing(snapshot: &[u64], live: &[u64], logd: &Logd)
+/// Snapshot the child slots for a resync's walk ([`internal::RESYNC_SNAPSHOT`]);
+/// `false` when there is no memory for it.
+fn take_snapshot(st: &mut LogdState) -> bool
 {
-    for badge in logd_codec::resync::evictable(snapshot, live)
+    let LogdState {
+        table,
+        resync_snapshot: snapshot,
+        ..
+    } = st;
+    snapshot.clear();
+    if snapshot.try_reserve(table.slots.len()).is_err()
     {
-        let evicted = logd
-            .lock()
+        return false;
+    }
+    snapshot.extend(
+        table
+            .slots
+            .keys()
+            .copied()
+            .filter(|&b| logd_codec::resync::is_resync_candidate(b)),
+    );
+    snapshot.sort_unstable();
+    true
+}
+
+/// Evict every slot of the resync's snapshot whose badge `live`, the walk's
+/// ascending list, lacks, logging each reclaim line.
+fn evict_missing(st: &mut LogdState, live: &[u64])
+{
+    let snapshot = core::mem::take(&mut st.resync_snapshot);
+    for badge in logd_codec::resync::evictable(&snapshot, live)
+    {
+        let evicted = st
             .table
             .retire(badge, Eviction::Resync)
             .map(|slot| slot.name().to_vec());
         if let Some(name) = evicted
         {
-            log_reclaim(badge, Cause::Resync, &name);
+            log_reclaim(st, badge, Cause::Resync, &name);
         }
     }
+    st.resync_snapshot = snapshot;
 }
 
 /// Log the reclaim line for the evicted slot of `badge`, named `name`, as a
 /// record of logd's (`logd_codec::reclaim`), so the name cannot read as a
 /// further field.
-fn log_reclaim(badge: u64, cause: Cause, name: &[u8])
+fn log_reclaim(st: &mut LogdState, badge: u64, cause: Cause, name: &[u8])
 {
     let w = ReclaimLine { badge, cause, name }.record();
     // A record `RecordWriter` built decodes.
     if let Ok(record) = Record::decode(w.as_bytes())
     {
+        if let Some((slot, history)) = st.table.sender_slot(LOG_BADGE_LOGD)
         {
-            let mut st = state();
-            if let Some((slot, history)) = st.table.sender_slot(LOG_BADGE_LOGD)
-            {
-                let _ =
-                    history.push_record(slot, LOG_BADGE_LOGD, elapsed_us(), LEVEL_INFO, &record);
-            }
+            let _ = history.push_record(slot, LOG_BADGE_LOGD, elapsed_us(), LEVEL_INFO, &record);
         }
-        retained();
+        st.retained();
     }
 }
 
@@ -1072,43 +1159,37 @@ fn recv_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
     self_log(buf.as_str());
 }
 
-/// Non-blocking drain of the death event queue, run by a receive worker
-/// before each request and by the main thread when the queue is ready. Each
-/// death event procmgr posts carries the exit reason and the dead process's
-/// full badge as the correlator (`syscall::DeathEvent`); the drain evicts the
-/// slot of exactly that badge.
+/// Non-blocking drain of the death event queue, run by the owner before each
+/// client's request and when the main thread finds the queue ready
+/// ([`internal::DRAIN_DEATHS`]). Each death event procmgr posts carries the
+/// exit reason and the dead process's full badge as the correlator
+/// (`syscall::DeathEvent`); the drain evicts the slot of exactly that badge
+/// and logs its reclaim line.
 ///
-/// Each take is made under the state lock, with its eviction, and the reclaim
-/// line is written after the lock is released. [`LogdState::deaths`] counts
-/// the takes since one last found the queue empty, whichever thread made them
-/// (`death_set::OverflowWatch`). When it reaches a full queue's worth, the
-/// queue may have filled, and a post to a full queue is dropped, so the drain
-/// asks the main thread for a [`Resync`] ([`RESYNC_REQUESTED`]) and counts
-/// again from zero.
-fn drain_deaths(logd: &Logd)
+/// [`LogdState::deaths`] counts the takes since one last found the queue
+/// empty (`death_set::OverflowWatch`). When it reaches a full queue's worth,
+/// the queue may have filled, and a post to a full queue is dropped, so the
+/// drain asks the main thread for a [`Resync`] ([`RESYNC_REQUESTED`]) and
+/// counts again from zero.
+fn drain_deaths(st: &mut LogdState, logd: &Logd)
 {
     loop
     {
-        let (badge, exit_reason, evicted, full) = {
-            let mut state = logd.lock();
-            let Ok(death) = syscall::event_try_recv_death(logd.death_eq)
-            else
-            {
-                state.deaths.found_empty();
-                return;
-            };
-            let full = state.deaths.took();
-            let exit_reason = death.exit_reason;
-            let evicted = state
-                .table
-                .retire(death.correlator, Eviction::Death { exit_reason })
-                .map(|slot| slot.name().to_vec());
-            drop(state);
-            (death.correlator, exit_reason, evicted, full)
+        let Ok(death) = syscall::event_try_recv_death(logd.death_eq)
+        else
+        {
+            st.deaths.found_empty();
+            return;
         };
+        let full = st.deaths.took();
+        let exit_reason = death.exit_reason;
+        let evicted = st
+            .table
+            .retire(death.correlator, Eviction::Death { exit_reason })
+            .map(|slot| slot.name().to_vec());
         if let Some(name) = evicted
         {
-            log_reclaim(badge, Cause::Death { exit_reason }, &name);
+            log_reclaim(st, death.correlator, Cause::Death { exit_reason }, &name);
         }
         if full
         {
@@ -1118,55 +1199,152 @@ fn drain_deaths(logd: &Logd)
                 "death queue gave up {DEATH_EQ_CAPACITY} events (its capacity) since it was last \
                  empty; resyncing"
             );
-            self_log(buf.as_str());
+            st.retain_own(LEVEL_INFO, buf.as_str().as_bytes());
             let _ = syscall::notification_send(logd.resync_note, RESYNC_REQUESTED);
         }
     }
 }
 
-/// The receive workers' handler (`services/logd/docs/ipc-interface.md`
-/// § Receive pool): drain the death queue, then serve `msg` and leave its
-/// reply for the worker to send with its next receive.
-fn serve_request(logd: &Logd, msg: &IpcMessage, reply: &mut Reply)
+/// The owner thread (`services/logd/docs/ipc-interface.md` § Owner thread):
+/// spawned behind its gate, through which the main thread hands it logd's
+/// state.
+struct Owner
 {
-    drain_deaths(logd);
+    /// The gate: the state, sent once.
+    gate: std::sync::mpsc::Sender<LogdState>,
+}
+
+impl Owner
+{
+    /// Spawn the owner thread, to receive on `endpoint`, the log endpoint's
+    /// RECV, and return once it runs: its start in the runtime can wait on
+    /// procmgr (`runtime/ruststd/README.md` § Thread registration). `None`
+    /// when it cannot be spawned or has no IPC buffer page.
+    fn spawn(endpoint: u64, logd: &'static Logd) -> Option<Self>
+    {
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<bool>();
+        let (gate, state_rx) = std::sync::mpsc::channel::<LogdState>();
+        std::thread::Builder::new()
+            .name("logd-owner".into())
+            .spawn(move || {
+                let ipc_buf = emit_ipc_buf();
+                let _ = started_tx.send(!ipc_buf.is_null());
+                let Ok(state) = state_rx.recv()
+                else
+                {
+                    syscall::thread_exit();
+                };
+                if ipc_buf.is_null()
+                {
+                    syscall::thread_exit();
+                }
+                take_ownership(state);
+                serve_owner(endpoint, logd, ipc_buf)
+            })
+            .ok()?;
+        started_rx.recv().ok().filter(|&served| served)?;
+        Some(Self { gate })
+    }
+
+    /// Open the gate: hand logd's state to the owner, which serves the log
+    /// endpoint from here, let logd's threads call it on `send`, and start
+    /// the writers and the kernel log reader (`klog`, its notification; 0
+    /// for none), which wait for that.
+    fn open(self, send: u64, klog: u64)
+    {
+        if let Some(state) = OWNED.with_borrow_mut(Option::take)
+        {
+            let _ = self.gate.send(state);
+        }
+        internal::publish(send);
+        for sink in SINKS
+        {
+            if sink.writer.load(Ordering::Acquire)
+            {
+                let _ = syscall::notification_send(sink.note.load(Ordering::Acquire), WRITER_WAKE);
+            }
+        }
+        if klog != 0
+        {
+            let _ = syscall::notification_send(klog, KERNEL_START_BIT);
+        }
+    }
+}
+
+/// The owner thread's loop: receive each request on `endpoint`, serve it
+/// from the state the thread owns, and send its reply with the next receive.
+/// It waits on no Notification and calls no thread of logd's; the one lock it
+/// takes is the runtime heap's, as it allocates a retained line and frees an
+/// evicted one (`services/logd/docs/ipc-interface.md` § Owner thread).
+fn serve_owner(endpoint: u64, logd: &Logd, ipc_buf: *mut u64) -> !
+{
+    let mut guard = RecvGuard::new(recv_diag);
+    let mut reply = Reply::new();
+    loop
+    {
+        // SAFETY: ipc_buf is this thread's registered IPC buffer page.
+        let msg = match unsafe { next_request(endpoint, &mut reply, ipc_buf) }
+        {
+            Ok(msg) => msg,
+            Err(e) =>
+            {
+                guard.on_failure(e);
+                continue;
+            }
+        };
+        guard.on_success();
+        let _ = owned(|st| serve_request(st, logd, &msg, &mut reply));
+    }
+}
+
+/// The owner's handler: serve a call of logd's own threads
+/// ([`serve_internal`]), or drain the death queue and serve a client's
+/// `msg`, leaving its reply in `reply`.
+fn serve_request(st: &mut LogdState, logd: &Logd, msg: &IpcMessage, reply: &mut Reply)
+{
+    if st.internal != 0 && msg.badge == st.internal
+    {
+        serve_internal(st, logd, msg, reply);
+        return;
+    }
+    drain_deaths(st, logd);
     let label_id = msg.label & 0xFFFF;
     let byte_len = ((msg.label >> 16) & 0xFFFF) as usize;
     if label_id == STREAM_BYTES
     {
-        consume_bytes(logd, msg.badge, msg, byte_len).reply(reply);
+        consume_bytes(st, msg.badge, msg, byte_len).reply(reply);
     }
     else if label_id == STREAM_RECORD
     {
-        consume_record(logd, msg.badge, msg, byte_len).reply(reply);
+        consume_record(st, msg.badge, msg, byte_len).reply(reply);
     }
     else if label_id == STREAM_REGISTER_NAME
     {
-        register_name(logd, msg.badge, msg, byte_len);
+        register_name(st, msg.badge, msg, byte_len);
         reply.set_status(0);
     }
     else if label_id == QUERY_SLOTS || label_id == QUERY_HISTORY
     {
-        reply.set(answer_query(&logd.lock(), msg));
+        reply.set(answer_query(st, msg));
     }
     else if label_id == LOG_SUBSCRIBE
     {
-        if answer_subscribe(logd, msg, reply)
+        if answer_subscribe(st, logd, msg, reply)
         {
             return;
         }
     }
     else if label_id == SINK_LIST
     {
-        reply.set(answer_sink_list(msg));
+        reply.set(answer_sink_list(st, msg));
     }
     else if label_id == SINK_SET
     {
-        reply.set(answer_sink_set(msg));
+        reply.set(answer_sink_set(st, msg));
     }
     else if label_id == LOG_FLUSH
     {
-        reply.set(answer_flush(msg));
+        reply.set(answer_flush(st, msg));
     }
     else
     {
@@ -1181,6 +1359,85 @@ fn serve_request(logd: &Logd, msg: &IpcMessage, reply: &mut Reply)
     {
         let _ = syscall::cap_delete(cap);
     }
+}
+
+/// Serve a call of one of logd's own threads ([`internal`]), leaving its
+/// answer in `reply`. A call names a sink by its index; one that names none,
+/// or finds its lender's buffer held, is answered as having nothing to do.
+fn serve_internal(st: &mut LogdState, logd: &Logd, msg: &IpcMessage, reply: &mut Reply)
+{
+    let sink = usize::try_from(msg.word(0))
+        .ok()
+        .and_then(|index| SINKS.get(index));
+    let status = match (msg.label, sink)
+    {
+        (internal::OWN_LINE, _) =>
+        {
+            let (level, text) = internal::decode_own_line(msg);
+            st.retain_own(level, text);
+            0
+        }
+        (internal::DRAIN_DEATHS, _) =>
+        {
+            drain_deaths(st, logd);
+            0
+        }
+        (internal::END_SUBSCRIPTIONS, _) =>
+        {
+            end_subscriptions(st, logd.subscriptions_eq);
+            0
+        }
+        (internal::RESYNC_SNAPSHOT, _) => u64::from(!take_snapshot(st)),
+        (internal::RESYNC_EVICT, _) =>
+        {
+            if let Some(live) = internal::LIVE.owner()
+            {
+                evict_missing(st, &live);
+            }
+            0
+        }
+        (internal::KERNEL_PULL, _) =>
+        {
+            reply.set(pull_kernel(st));
+            return;
+        }
+        (internal::KERNEL_PASSED, _) => u64::from(hold_passed(st, msg.word(0))),
+        (internal::WRITER_NEXT, Some(sink)) =>
+        {
+            reply.set(sink.serve_next(st));
+            return;
+        }
+        (internal::WRITER_ATTACH, Some(sink)) =>
+        {
+            if msg.word(1) != 0
+            {
+                sink.advance(st, msg.word(2), settled(msg.word(3)));
+            }
+            sink.attach(st);
+            0
+        }
+        (internal::WRITER_ENTRY, Some(sink)) => u64::from(sink.copy_entry(st, msg.word(1))),
+        (internal::WRITER_DONE, Some(sink)) =>
+        {
+            sink.advance(st, msg.word(1), settled(msg.word(2)));
+            reply.set(sink.serve_next(st));
+            return;
+        }
+        (internal::WRITER_RELEASE, Some(sink)) =>
+        {
+            sink.release_taken(st);
+            0
+        }
+        _ => 0,
+    };
+    reply.set_status(status);
+}
+
+/// The write a writer settled, from its call's word that is 1 when the driver
+/// did not take the entry whole.
+fn settled(lost: u64) -> Wrote
+{
+    if lost == 0 { Wrote::All } else { Wrote::Lost }
 }
 
 /// What logd did with a sender's `STREAM_BYTES` or `STREAM_RECORD`
@@ -1212,7 +1469,7 @@ impl Consumed
 }
 
 /// The refusal of a message from `badge` at `level` that completes `lines`
-/// lines, read under the state lock `st`: `WINDOW_FULL` with its retry hint
+/// lines, read from the state `st`: `WINDOW_FULL` with its retry hint
 /// when a `hold` sink holds senders and the message would take the sender's
 /// entries one of them shows and has not written past its window
 /// ([`admit`]); `None` when the message is taken. Allocates nothing and
@@ -1249,7 +1506,7 @@ fn slowest_entry_us(holding: [bool; MARKS]) -> u64
 
 /// Answer a `QUERY_SLOTS` or `QUERY_HISTORY` request from the slot table
 /// and history logd owns (`services/logd/docs/ipc-interface.md` § Queries),
-/// under the state lock the caller holds. It reads only that state and calls
+/// from the owner's state `st`. It reads only that state and calls
 /// no other service, so a query never waits on one. `QUERY_DENIED` for a badge
 /// with neither `LOG_QUERY_AUTHORITY` nor `LOG_FOLLOW_AUTHORITY`;
 /// `QUERY_STALE` for an ascending walk that names another instance's epoch.
@@ -1309,28 +1566,12 @@ struct Subscription
 /// The subscriptions, by index, the `logd.query` pool's first
 /// (`SUBSCRIBERS_MAX`), then the `logd.follow` pool's
 /// (`SINK_SUBSCRIBERS_MAX`), with each index's generation, which the
-/// correlator of its index's token's binding carries. A leaf lock: no other lock is
-/// taken under it, and the state lock is never held when it is taken but by
-/// [`retain_notice`]'s signal.
+/// correlator of its index's token's binding carries. Part of the owner's
+/// state ([`LogdState::subs`]).
 struct Subscriptions
 {
     slots: [Option<Subscription>; SUBSCRIPTIONS],
     generations: [u32; SUBSCRIPTIONS],
-}
-
-static SUBSCRIBERS: Mutex<Subscriptions> = Mutex::new(Subscriptions {
-    slots: [None; SUBSCRIPTIONS],
-    generations: [0; SUBSCRIPTIONS],
-});
-
-/// The subscriptions held, so that a retention with none takes no lock
-/// ([`signal_subscribers`]).
-static SUBSCRIBED: AtomicUsize = AtomicUsize::new(0);
-
-/// The subscriptions' lock ([`SUBSCRIBERS`]).
-fn subscribers() -> MutexGuard<'static, Subscriptions>
-{
-    SUBSCRIBERS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The correlator of subscription `index`'s binding in its `generation`.
@@ -1389,7 +1630,7 @@ impl Subscriptions
 /// `reply`, and returns whether the request's signal is kept; a refusal keeps
 /// none. A reply that does not reach the subscriber deletes the token's copy,
 /// which ends the subscription.
-fn answer_subscribe(logd: &Logd, msg: &IpcMessage, reply: &mut Reply) -> bool
+fn answer_subscribe(st: &mut LogdState, logd: &Logd, msg: &IpcMessage, reply: &mut Reply) -> bool
 {
     let Some(pool) = subscription_pool(msg.badge)
     else
@@ -1411,7 +1652,7 @@ fn answer_subscribe(logd: &Logd, msg: &IpcMessage, reply: &mut Reply) -> bool
         reply.set(refusal(QUERY_INVALID));
         return false;
     }
-    let (index, token) = match take_subscription(logd, pool, signal)
+    let (index, token) = match take_subscription(&mut st.subs, logd, pool, signal)
     {
         Ok(taken) => taken,
         Err(status) =>
@@ -1420,31 +1661,25 @@ fn answer_subscribe(logd: &Logd, msg: &IpcMessage, reply: &mut Reply) -> bool
             return false;
         }
     };
-    let answer = {
-        let st = state();
-        let next = st.table.history().next_seq();
-        Subscribed {
-            token,
-            index: index as u64,
-            epoch: st.epoch,
-            oldest: st.table.history_up(0).next().map_or(next, |r| r.entry.seq),
-            next,
-        }
+    let next = st.table.history().next_seq();
+    let answer = Subscribed {
+        token,
+        index: index as u64,
+        epoch: st.epoch,
+        oldest: st.table.history_up(0).next().map_or(next, |r| r.entry.seq),
+        next,
     };
     reply.set_or_delete_caps(answer.reply());
     true
 }
 
-/// Take a free index of `pool` whose token exists for `signal`: derive the
-/// subscriber's copy of the index's token, with no rights, and bind a
-/// sole-reference observer on logd's to the subscriptions' event queue, so
-/// the subscription ends when no copy is left. Returns the index and the
-/// copy; `QUERY_FULL` when no index is free or the bind fails.
-#[expect(
-    clippy::significant_drop_tightening,
-    reason = "the lock is held across the bind, so a post of the binding finds the subscription"
-)]
+/// Take a free index of `pool` in `subs` whose token exists for `signal`:
+/// derive the subscriber's copy of the index's token, with no rights, and
+/// bind a sole-reference observer on logd's to the subscriptions' event
+/// queue, so the subscription ends when no copy is left. Returns the index
+/// and the copy; `QUERY_FULL` when no index is free or the bind fails.
 fn take_subscription(
+    subs: &mut Subscriptions,
     logd: &Logd,
     pool: core::ops::Range<usize>,
     signal: u64,
@@ -1455,8 +1690,7 @@ fn take_subscription(
     {
         return Err(QUERY_FULL);
     }
-    let mut subs = subscribers();
-    let Subscriptions { slots, generations } = &mut *subs;
+    let Subscriptions { slots, generations } = subs;
     let free = pool.clone().find(|&i| {
         slots.get(i).is_some_and(Option::is_none)
             && logd
@@ -1479,32 +1713,22 @@ fn take_subscription(
     // subscription ended only when no copy was left.
     let copy = syscall::cap_derive(token, 0).map_err(|_| QUERY_FULL)?;
     *generation = generation.wrapping_add(1);
-    // Under the lock, so the post of a copy deleted at once finds the
-    // subscription ([`end_subscriptions`]). The pool's observer nodes match
-    // its indices, and each returns with its binding's post, before the index
-    // is free again.
+    // A post of the binding is drained by the owner too
+    // ([`end_subscriptions`]), so it finds the subscription. The pool's
+    // observer nodes match its indices, and each returns with its binding's
+    // post, before the index is free again.
     if syscall::cap_bind_sole_reference(token, eq, correlator(index, *generation)).is_err()
     {
         let _ = syscall::cap_delete(copy);
         return Err(QUERY_FULL);
     }
     *slot = Some(Subscription { signal });
-    SUBSCRIBED.fetch_add(1, Ordering::Relaxed);
     Ok((index, copy))
 }
 
-/// Signal every subscriber's Notification: an entry was retained. Taken
-/// after each retention, with the state lock released but by
-/// [`retain_notice`]; no lock when there is no subscription.
-fn signal_subscribers()
+/// Signal every subscriber's Notification in `subs`: an entry was retained.
+fn signal_subscribers(subs: &Subscriptions)
 {
-    if SUBSCRIBED.load(Ordering::Relaxed) == 0
-    {
-        return;
-    }
-    // Held across the sends: an ended subscription's signal is deleted only
-    // after it leaves the table, so no send names a deleted capability.
-    let subs = subscribers();
     for sub in subs.slots.iter().flatten()
     {
         // A signal the subscriber revoked fails; its subscription ends with
@@ -1517,25 +1741,24 @@ fn signal_subscribers()
 /// subscriptions' event queue: the subscriber deleted its copy of the token,
 /// or died, and the token fell to logd's one reference. Deletes its signal;
 /// the token stays its index's, for the next subscription there.
-/// A post for an index since reused, by its generation, is dropped. The main
-/// thread's, on its wait set's `WS_BADGE_SUBSCRIPTIONS`.
-fn end_subscriptions(eq: u64)
+/// A post for an index since reused, by its generation, is dropped. The
+/// owner's, when the main thread finds the queue ready
+/// ([`internal::END_SUBSCRIPTIONS`]).
+fn end_subscriptions(st: &mut LogdState, eq: u64)
 {
     while let Ok(post) = syscall::event_recv_entry(eq, u64::MAX)
     {
-        let ended = subscribers().end(post.tag);
-        if let Some(sub) = ended
+        if let Some(sub) = st.subs.end(post.tag)
         {
-            SUBSCRIBED.fetch_sub(1, Ordering::Relaxed);
             let _ = syscall::cap_delete(sub.signal);
         }
     }
 }
 
 /// Answer a `SINK_LIST` request (`services/logd/docs/ipc-interface.md`
-/// § Sink control) from the sink's settings and cursor under the state lock.
+/// § Sink control) from the sink's settings and cursor in the state `st`.
 /// `QUERY_DENIED` for a badge without `LOG_CONTROL_AUTHORITY`.
-fn answer_sink_list(msg: &IpcMessage) -> IpcMessage
+fn answer_sink_list(st: &LogdState, msg: &IpcMessage) -> IpcMessage
 {
     if msg.badge & LOG_CONTROL_AUTHORITY == 0
     {
@@ -1551,14 +1774,8 @@ fn answer_sink_list(msg: &IpcMessage) -> IpcMessage
     {
         return ipc::log_control::list_end();
     };
-    let (settings, cursor) = {
-        let st = state();
-        (
-            st.settings.get(sink.index).copied(),
-            st.cursors.get(sink.index).copied(),
-        )
-    };
-    let (Some(settings), Some(cursor)) = (settings, cursor)
+    let (Some(&settings), Some(&cursor)) =
+        (st.settings.get(sink.index), st.cursors.get(sink.index))
     else
     {
         return ipc::log_control::list_end();
@@ -1578,12 +1795,12 @@ fn answer_sink_list(msg: &IpcMessage) -> IpcMessage
 
 /// Answer a `SINK_SET` request (`services/logd/docs/ipc-interface.md`
 /// § Sink control): parse its settings string over the named sink's settings
-/// and, when it parses, make them the sink's, under the state lock, and wake
-/// the writers and the kernel reader, whose sinks may hold differently now.
+/// and, when it parses, make them the sink's, and wake the writers and the
+/// kernel reader, whose sinks may hold differently now.
 /// `QUERY_DENIED` for a badge without `LOG_CONTROL_AUTHORITY`,
 /// `QUERY_NO_SINK` for a name no sink has, `QUERY_INVALID` for a string that
 /// does not parse, which changes nothing.
-fn answer_sink_set(msg: &IpcMessage) -> IpcMessage
+fn answer_sink_set(st: &mut LogdState, msg: &IpcMessage) -> IpcMessage
 {
     if msg.badge & LOG_CONTROL_AUTHORITY == 0
     {
@@ -1604,39 +1821,36 @@ fn answer_sink_set(msg: &IpcMessage) -> IpcMessage
     {
         return refusal(QUERY_INVALID);
     };
+    let Some(current) = st.settings.get_mut(sink.index)
+    else
     {
-        let mut st = state();
-        let Some(current) = st.settings.get_mut(sink.index)
-        else
-        {
-            return refusal(QUERY_NO_SINK);
-        };
-        let Ok(settings) = current.parse_over(sink.kind, text)
-        else
-        {
-            return refusal(QUERY_INVALID);
-        };
-        let turned_on = current.level.is_none() && settings.level.is_some();
-        *current = settings;
-        if turned_on
-        {
-            st.start_at_newest(sink.index);
-        }
-        st.sync_marks();
+        return refusal(QUERY_NO_SINK);
+    };
+    let Ok(settings) = current.parse_over(sink.kind, text)
+    else
+    {
+        return refusal(QUERY_INVALID);
+    };
+    let turned_on = current.level.is_none() && settings.level.is_some();
+    *current = settings;
+    if turned_on
+    {
+        st.start_at_newest(sink.index);
     }
-    RETAINED.notify_all();
-    PROGRESS.notify_all();
+    st.sync_marks();
+    st.wake_idle_writers();
+    st.progressed();
     let mut line = SerialFmt::new();
     let _ = write!(line, "{}: settings set to {text}", sink.what);
-    retain_own(LEVEL_NOTICE, line.as_str().as_bytes());
+    st.retain_own(LEVEL_NOTICE, line.as_str().as_bytes());
     IpcMessage::new(ipc::log_query::reply_label(QUERY_OK, 0, false))
 }
 
 /// Answer a `LOG_FLUSH` request (`services/logd/docs/ipc-interface.md`
-/// § Flush barrier) from the `hold` sink's cursor, at once, under the state
-/// lock, so a flush waits on nothing. `FLUSH_DENIED` for a badge without
+/// § Flush barrier) from the `hold` sink's cursor in the state `st`, at
+/// once, so a flush waits on nothing. `FLUSH_DENIED` for a badge without
 /// `LOG_FLUSH_AUTHORITY`.
-fn answer_flush(msg: &IpcMessage) -> IpcMessage
+fn answer_flush(st: &LogdState, msg: &IpcMessage) -> IpcMessage
 {
     if msg.badge & LOG_FLUSH_AUTHORITY == 0
     {
@@ -1644,7 +1858,7 @@ fn answer_flush(msg: &IpcMessage) -> IpcMessage
     }
     match ipc::log_flush::decode_request(msg)
     {
-        Ok(token) => flush_answer(token).reply(),
+        Ok(token) => flush_answer(st, token).reply(),
         Err(status) => ipc::log_flush::refusal(status),
     }
 }
@@ -1652,25 +1866,20 @@ fn answer_flush(msg: &IpcMessage) -> IpcMessage
 /// The answer to a flush for `token`, or for a new one (`None`): the `seq`
 /// the next retained entry takes. Flushed once every `hold` sink's cursor is
 /// at or past the token, a sink that holds nobody (stalled, unserved,
-/// absent, `off`, or written inline, [`Sink::holding`]) not waited for, and
-/// at once for a token past every entry retained, one of an earlier logd
-/// instance's; pending otherwise, with the entries' expected time as the
-/// retry hint.
-fn flush_answer(token: Option<u64>) -> FlushAnswer
+/// absent, or `off`, [`Sink::holding`]) not waited for, and at once for a
+/// token past every entry retained, one of an earlier logd instance's;
+/// pending otherwise, with the entries' expected time as the retry hint.
+fn flush_answer(st: &LogdState, token: Option<u64>) -> FlushAnswer
 {
-    let (token, next, behind, holding) = {
-        let st = state();
-        let next = st.table.history().next_seq();
-        let holding = st.holding();
-        let behind = SINKS
-            .iter()
-            .zip(&holding)
-            .filter(|&(_, &holds)| holds)
-            .filter_map(|(sink, _)| st.cursors.get(sink.index).map(|c| c.next))
-            .min();
-        drop(st);
-        (token.unwrap_or(next), next, behind, holding)
-    };
+    let next = st.table.history().next_seq();
+    let holding = st.holding();
+    let behind = SINKS
+        .iter()
+        .zip(&holding)
+        .filter(|&(_, &holds)| holds)
+        .filter_map(|(sink, _)| st.cursors.get(sink.index).map(|c| c.next))
+        .min();
+    let token = token.unwrap_or(next);
     match behind
     {
         Some(cursor) if cursor < token && token <= next => FlushAnswer::Pending {
@@ -1695,9 +1904,8 @@ fn flush_answer(token: Option<u64>) -> FlushAnswer
 /// so a chunk longer than `LINE_BUF_SIZE` produces multiple
 /// lines rather than truncated output (matches init-logd's behaviour).
 ///
-/// The message is consumed whole under the state lock, then the writers are
-/// woken; no sink's write is waited for (`services/logd/docs/ipc-interface.md`
-/// § Receive pool).
+/// The message is consumed whole, then the writers are woken; no sink's write
+/// is waited for (`services/logd/docs/ipc-interface.md` § Owner thread).
 ///
 /// Answers 0; `NAME_UNKNOWN` for a message that carries `SENDER_NAMED` from a
 /// sender whose name logd does not hold ([`SlotTable::name_lost`]), so its
@@ -1705,12 +1913,7 @@ fn flush_answer(token: Option<u64>) -> FlushAnswer
 /// (`services/logd/docs/ipc-interface.md` § `stream_labels::STREAM_REGISTER_NAME`);
 /// or `WINDOW_FULL` for a message past the sender's window
 /// ([`window_refusal`]). Nothing is consumed of a refused message.
-#[expect(
-    clippy::significant_drop_tightening,
-    reason = "the sender's `slot` and the `history` borrow through the guard to the end of the \
-              byte loop: the hold serialises the slot's partial line and the history"
-)]
-fn consume_bytes(logd: &Logd, badge: u64, msg: &IpcMessage, byte_len: usize) -> Consumed
+fn consume_bytes(st: &mut LogdState, badge: u64, msg: &IpcMessage, byte_len: usize) -> Consumed
 {
     const STREAM_CHUNK_SIZE: usize = syscall_abi::MSG_DATA_WORDS_MAX * 8;
 
@@ -1718,14 +1921,14 @@ fn consume_bytes(logd: &Logd, badge: u64, msg: &IpcMessage, byte_len: usize) -> 
     let n = byte_len.min(bytes.len()).min(STREAM_CHUNK_SIZE);
     let level = level_of(msg.label);
     let text = bytes.get(..n).unwrap_or_default();
-    let lines = {
-        let mut st = logd.lock();
+    let before = st.table.history().next_seq();
+    {
         if sender_named(msg.label) && st.table.name_lost(badge)
         {
             return Consumed::Status(NAME_UNKNOWN);
         }
         let lines = lines_completed(st.table.partial_len(badge), text);
-        if let Some(refused) = window_refusal(&st, badge, lines, level)
+        if let Some(refused) = window_refusal(st, badge, lines, level)
         {
             return refused;
         }
@@ -1752,31 +1955,24 @@ fn consume_bytes(logd: &Logd, badge: u64, msg: &IpcMessage, byte_len: usize) -> 
                 }
             }
         }
-        lines
-    };
-    // A message that completes no line retains no entry: no subscriber has
-    // anything new to read.
-    wake_writers();
-    if lines > 0
+    }
+    // A message that completes no line retains no entry: no writer or
+    // subscriber has anything new to read.
+    if st.table.history().next_seq() != before
     {
-        signal_subscribers();
+        st.retained();
     }
     Consumed::Status(0)
 }
 
 /// Retain one `STREAM_RECORD` message's record in the slot's history, with
-/// its field table, under the state lock, then wake the writers. The record
+/// its field table, then wake the writers. The record
 /// does not touch the slot's partial text line. Answers `RECORD_ACCEPTED`;
 /// `RECORD_REJECTED` for a payload longer than a record or than the message,
 /// or one `ipc::log_record` refuses, which is not retained; or
 /// `NAME_UNKNOWN` or `WINDOW_FULL`, of a record not retained either, as
 /// [`consume_bytes`] answers.
-#[expect(
-    clippy::significant_drop_tightening,
-    reason = "the sender's `slot` and the `history` borrow through the guard to the record's \
-              retention: the hold serialises the slot's name and the history"
-)]
-fn consume_record(logd: &Logd, badge: u64, msg: &IpcMessage, byte_len: usize) -> Consumed
+fn consume_record(st: &mut LogdState, badge: u64, msg: &IpcMessage, byte_len: usize) -> Consumed
 {
     let bytes = msg.data_bytes();
     if byte_len > RECORD_MAX_BYTES || byte_len > bytes.len()
@@ -1790,12 +1986,11 @@ fn consume_record(logd: &Logd, badge: u64, msg: &IpcMessage, byte_len: usize) ->
     };
     let level = level_of(msg.label);
     {
-        let mut st = logd.lock();
         if sender_named(msg.label) && st.table.name_lost(badge)
         {
             return Consumed::Status(NAME_UNKNOWN);
         }
-        if let Some(refused) = window_refusal(&st, badge, 1, level)
+        if let Some(refused) = window_refusal(st, badge, 1, level)
         {
             return refused;
         }
@@ -1808,7 +2003,7 @@ fn consume_record(logd: &Logd, badge: u64, msg: &IpcMessage, byte_len: usize) ->
         };
         let _ = history.push_record(slot, badge, elapsed_us(), level, &record);
     }
-    retained();
+    st.retained();
     Consumed::Status(RECORD_ACCEPTED)
 }
 
@@ -1827,23 +2022,52 @@ const KERNEL_READ_BYTES: usize = 4096;
 
 /// The bit the kernel signals the kernel log reader's notification with.
 const KERNEL_LOG_BIT: u64 = 1;
+/// The bit the owner signals the kernel log reader's notification with when a
+/// sink's cursor moves while the reader waits for it ([`LogdState::progressed`]).
+const KERNEL_PROGRESS_BIT: u64 = 2;
+/// The bit the main thread signals the kernel log reader's notification with
+/// once the owner serves ([`Owner::open`]): the reader's start.
+const KERNEL_START_BIT: u64 = 4;
+
+/// The kernel log, which the owner reads for the kernel log reader
+/// ([`pull_kernel`]).
+struct KernelLog
+{
+    /// A `KernelLog` cap carrying `Read`.
+    cap: u64,
+    /// The reader's notification, bound as the kernel log's.
+    ntf: u64,
+    /// The last record retained, which the next read acknowledges.
+    cursor: logd_codec::kernel::Cursor,
+    /// One read's records.
+    buf: Vec<u8>,
+}
 
 /// Name the kernel's slot `kernel`: it holds the kernel's lines init-logd
-/// kept and those read from here on. Then start the kernel log reader's
-/// thread ([`read_kernel_log`]) through `cap`, a `KernelLog` cap carrying
-/// `Read`, with a notification bound as the kernel log's. With no cap, or
-/// when the notification, the binding or the thread cannot be had, say so;
-/// the kernel then writes its lines itself once the records init-logd left
-/// unread stall (`KLOG_STALL_MS`).
-fn start_kernel_reader(cap: u64, logd: &'static Logd)
+/// kept and those read from here on. Then, when logd's threads can call the
+/// owner (`internal`), bind a notification as the kernel log's, keep `cap`,
+/// a `KernelLog` cap carrying `Read`, in the state for the owner to read
+/// through, and spawn the kernel log reader's thread ([`read_kernel_log`]),
+/// which waits for its start. Returns the notification, which
+/// [`Owner::open`] signals; 0, said, with no cap, or when the notification,
+/// the binding or the thread cannot be had, and the kernel then writes its
+/// lines itself once the records init-logd left unread stall
+/// (`KLOG_STALL_MS`). Run by the main thread while it owns the state.
+fn start_kernel_reader(cap: u64) -> u64
 {
-    logd.lock()
-        .table
-        .register_name(ipc::log_badges::LOG_BADGE_KERNEL, KERNEL_NAME);
+    let internal = owned(|st| st.internal != 0).unwrap_or(false);
+    let _ = owned(|st| {
+        st.table
+            .register_name(ipc::log_badges::LOG_BADGE_KERNEL, KERNEL_NAME);
+    });
     if cap == 0
     {
         self_log("klog: no KernelLog capability");
-        return;
+        return 0;
+    }
+    if !internal
+    {
+        return 0;
     }
     let Some(ntf) =
         std::os::seraph::object_slab_retype(std::os::seraph::NOTIFICATION_RETYPE_BYTES, |slab| {
@@ -1852,21 +2076,31 @@ fn start_kernel_reader(cap: u64, logd: &'static Logd)
     else
     {
         self_log("klog: notification create failed");
-        return;
+        return 0;
     };
     if let Err(e) = syscall::kernel_log_bind(cap, ntf, KERNEL_LOG_BIT)
     {
         let _ = syscall::cap_delete(ntf);
         self_log(logd_codec::kernel::failed_text("bind", e).as_str());
-        return;
+        return 0;
     }
-    let spawned = std::thread::Builder::new().spawn(move || read_kernel_log(cap, ntf, logd));
+    let spawned = std::thread::Builder::new().spawn(move || read_kernel_log(ntf));
     if spawned.is_err()
     {
         // The notification's deletion clears the binding.
         let _ = syscall::cap_delete(ntf);
         self_log("klog: reader spawn failed");
+        return 0;
     }
+    let _ = owned(|st| {
+        st.klog = Some(KernelLog {
+            cap,
+            ntf,
+            cursor: logd_codec::kernel::Cursor::new(),
+            buf: std::vec![0u8; KERNEL_READ_BYTES],
+        });
+    });
+    ntf
 }
 
 /// The boot wall offset (`services/logd/docs/sinks.md` § Wall time): the
@@ -1905,9 +2139,8 @@ fn start_wall_clock_reader(timed: u64)
 /// with no bound), store the boot wall offset, and retain the notice that
 /// names the wall time and its uptime; `WALL_CLOCK_UNAVAILABLE` leaves the
 /// offset unknown and is retained at notice too. Its own thread: timed's log
-/// calls are served by the receive workers, which wait on no call of
-/// logd's, so the call cannot deadlock (`services/logd/docs/sinks.md`
-/// § Wall time).
+/// calls are served by the owner thread, which waits on no call of logd's,
+/// so the call cannot deadlock (`services/logd/docs/sinks.md` § Wall time).
 fn read_wall_clock(timed: u64)
 {
     let ipc_buf = emit_ipc_buf();
@@ -1943,45 +2176,65 @@ fn read_wall_clock(timed: u64)
     }
 }
 
-/// The kernel log reader (`docs/console-model.md` item 4): read the records
-/// the kernel appended and retain each as the kernel's lines in the kernel's
-/// slot (`LOG_BADGE_KERNEL`), which the sinks write as a sender's; then wait
-/// for the kernel's signal. Each read acknowledges the records read before
-/// it, so the reader reads again only once the `hold` sink has written their
-/// lines or holds nobody ([`await_hold_passed`]): a record is acknowledged
-/// once its line is on the wire or its sink stalled. A kernel line is never
-/// refused. A failed read ends the thread, and the kernel writes its lines
-/// itself once the records stall.
-fn read_kernel_log(cap: u64, ntf: u64, logd: &Logd)
+/// The kernel log reader (`docs/console-model.md` item 4), on notification
+/// `ntf`: once the owner serves, have it read the records the kernel
+/// appended and retain each as the kernel's lines in the kernel's slot
+/// (`LOG_BADGE_KERNEL`), which the sinks write as a sender's
+/// ([`internal::KERNEL_PULL`]); then wait for the kernel's signal. Each read
+/// acknowledges the records read before it, so the reader has the owner read
+/// again only once the `hold` sink has written their lines or holds nobody
+/// ([`internal::KERNEL_PASSED`]): a record is acknowledged once its line is
+/// on the wire or its sink stalled. A kernel line is never refused. A failed
+/// read ends the thread, and the kernel writes its lines itself once the
+/// records stall.
+fn read_kernel_log(ntf: u64)
 {
-    let mut buf = std::vec![0u8; KERNEL_READ_BYTES];
-    let mut cursor = logd_codec::kernel::Cursor::new();
+    // The start: a wait a stop of the thread interrupts is waited again.
     loop
     {
-        match syscall::kernel_log_read(cap, 0, cursor.ack(), &mut buf)
+        match syscall::notification_wait(ntf)
         {
-            Ok(0) =>
+            Ok(bits) if bits & KERNEL_START_BIT != 0 => break,
+            Err(e) if e != syscall_abi::SyscallError::Interrupted as i64 =>
+            {
+                let _ = syscall::cap_delete(ntf);
+                return;
+            }
+            Ok(_) | Err(_) =>
+            {}
+        }
+    }
+    loop
+    {
+        let Some(pulled) = internal::call_words(internal::KERNEL_PULL, &[])
+        else
+        {
+            let _ = syscall::cap_delete(ntf);
+            return;
+        };
+        match pulled.label
+        {
+            internal::PULLED_EMPTY =>
             {
                 // An append after this read signals the notification at the
                 // next tick, so a wait begun after it still wakes.
                 let _ = syscall::notification_wait(ntf);
             }
-            Ok(n) =>
+            internal::PULLED_STALE =>
+            {}
+            internal::PULLED_KEPT =>
             {
-                let mut last = None;
-                for record in syscall_abi::kernel_log_records(buf.get(..n).unwrap_or_default())
+                let kept = pulled.word(0);
+                // A sink's progress wakes the wait; the bound lets a write
+                // that has run past the stall bound since be seen.
+                while internal::call_words(internal::KERNEL_PASSED, &[kept])
+                    .is_some_and(|reply| reply.label == 0)
                 {
-                    last = keep_kernel_record(&record, &mut cursor, logd).or(last);
-                }
-                retained();
-                if let Some(seq) = last
-                {
-                    await_hold_passed(seq);
+                    let _ = syscall::notification_wait_timeout(ntf, u64::from(SINK_STALL_MS));
                 }
             }
-            Err(e) =>
+            _ =>
             {
-                self_log(logd_codec::kernel::failed_text("read", e).as_str());
                 let _ = syscall::cap_delete(ntf);
                 return;
             }
@@ -1989,14 +2242,80 @@ fn read_kernel_log(cap: u64, ntf: u64, logd: &Logd)
     }
 }
 
-/// Retain `record` as the kernel's line, stamped with its own time, in parts
-/// of at most `LINE_BUF_SIZE` bytes, each kept in the kernel's slot; a gap
-/// before it is named in a warning line of logd's. The `seq` of its last
-/// part; `None` for a stale record.
+/// Read the kernel log for the kernel log reader ([`internal::KERNEL_PULL`]),
+/// acknowledging the records of the last read, and retain each record read;
+/// the answer's label, with the last record's entry `seq` in word 0 for
+/// [`internal::PULLED_KEPT`]. A failed read is logged, and the kernel log
+/// forgotten.
+fn pull_kernel(st: &mut LogdState) -> IpcMessage
+{
+    let LogdState { klog, table, .. } = st;
+    let Some(reader) = klog.as_mut()
+    else
+    {
+        return IpcMessage::new(internal::PULLED_FAILED);
+    };
+    match syscall::kernel_log_read(reader.cap, 0, reader.cursor.ack(), &mut reader.buf)
+    {
+        Ok(0) => IpcMessage::new(internal::PULLED_EMPTY),
+        Ok(n) =>
+        {
+            let mut last = None;
+            for record in syscall_abi::kernel_log_records(reader.buf.get(..n).unwrap_or_default())
+            {
+                last = keep_kernel_record(table, &record, &mut reader.cursor).or(last);
+            }
+            st.retained();
+            last.map_or_else(
+                || IpcMessage::new(internal::PULLED_STALE),
+                |seq| {
+                    IpcMessage::builder(internal::PULLED_KEPT)
+                        .word(0, seq)
+                        .build()
+                },
+            )
+        }
+        Err(e) =>
+        {
+            st.klog = None;
+            st.retain_own(
+                LEVEL_INFO,
+                logd_codec::kernel::failed_text("read", e)
+                    .as_str()
+                    .as_bytes(),
+            );
+            IpcMessage::new(internal::PULLED_FAILED)
+        }
+    }
+}
+
+/// Whether every holding `hold` sink's cursor has passed entry `seq`, or the
+/// sink stops holding (stalled, unserved, absent, `off`): the kernel log
+/// reader's wait before it acknowledges the records it retained
+/// (`services/logd/docs/sinks.md` § The kernel's lines). When not, the next
+/// move of a cursor wakes the reader ([`LogdState::progressed`]).
+fn hold_passed(st: &mut LogdState, seq: u64) -> bool
+{
+    let holding = st.holding();
+    let waiting = SINKS.iter().zip(holding).any(|(sink, holds)| {
+        holds
+            && st
+                .cursors
+                .get(sink.index)
+                .is_some_and(|cursor| cursor.next <= seq)
+    });
+    st.klog_waits = waiting;
+    !waiting
+}
+
+/// Retain `record` in `table` as the kernel's line, stamped with its own
+/// time, in parts of at most `LINE_BUF_SIZE` bytes, each kept in the kernel's
+/// slot; a gap before it is named in a warning line of logd's. The `seq` of
+/// its last part; `None` for a stale record.
 fn keep_kernel_record(
+    table: &mut SlotTable,
     record: &syscall_abi::KernelLogRecord<'_>,
     cursor: &mut logd_codec::kernel::Cursor,
-    logd: &Logd,
 ) -> Option<u64>
 {
     match cursor.accept(record.seq)
@@ -2007,19 +2326,18 @@ fn keep_kernel_record(
         Accept::AfterGap { first, last } =>
         {
             let text = logd_codec::kernel::gap_text(first, last);
-            retain_own(LEVEL_WARN, text.as_str().as_bytes());
+            push_own(table, LEVEL_WARN, text.as_str().as_bytes());
         }
     }
     let level = logd_codec::kernel::level(record.level);
     let line = KernelLine::new(record);
     let badge = ipc::log_badges::LOG_BADGE_KERNEL;
-    let mut st = logd.lock();
     let mut last = None;
     for part in line.parts()
     {
         // The kernel's badge is no process's, so no eviction takes it and the
         // slot is always there (`SlotTable::sender_slot`).
-        if let Some((slot, history)) = st.table.sender_slot(badge)
+        if let Some((slot, history)) = table.sender_slot(badge)
         {
             last = Some(history.push_text(slot, badge, record.us, level, part));
         }
@@ -2034,15 +2352,14 @@ fn keep_kernel_record(
 /// serial and name generation (`QUERY_HISTORY`), so a rename changes the
 /// slot's one current name and number (`QUERY_SLOTS`), which every line of
 /// the sender then renders under, earlier ones included.
-fn register_name(logd: &Logd, badge: u64, msg: &IpcMessage, byte_len: usize)
+fn register_name(st: &mut LogdState, badge: u64, msg: &IpcMessage, byte_len: usize)
 {
     let bytes = msg.data_bytes();
     let n = byte_len.min(bytes.len()).min(MAX_NAME_LEN);
     let mut name = [0u8; MAX_NAME_LEN];
     let len = logd_codec::instance::stored_name(bytes.get(..n).unwrap_or_default(), &mut name);
     // An evicted sender's name is dropped (`SlotTable::register_name`).
-    logd.lock()
-        .table
+    st.table
         .register_name(badge, name.get(..len).unwrap_or_default());
 }
 
@@ -2052,9 +2369,9 @@ fn register_name(logd: &Logd, badge: u64, msg: &IpcMessage, byte_len: usize)
 /// SEND and the driver's SEND. Only the main thread resolves
 /// ([`Self::start`] before the handover pull, then [`Self::refresh`] from
 /// [`control_loop`] when devmgr signals the class's `WATCH_CLASS` watch);
-/// the emit path only reads [`Self::cap`], so no receive worker waits on
-/// devmgr. A worker blocked on devmgr's reply while devmgr's control thread
-/// waits on a log call that worker would serve could deadlock the two: a
+/// the owner and the writers only read [`Self::cap`], so the owner never
+/// waits on devmgr. An owner blocked on devmgr's reply while devmgr's control
+/// thread waits on a log call the owner would serve would deadlock the two: a
 /// query devmgr receives during a bind pass, whose answer would name no
 /// driver, waits for the pass's settle.
 struct OutputDriver
@@ -2226,10 +2543,11 @@ impl OutputDriver
 
 /// A device sink: an output driver and the cursor through which its writer
 /// thread reads logd's journal ([`Sink::run_writer`]), the only thread that
-/// calls the driver once it runs, so a driver that is slow, stopped by a
-/// debugger, or dead holds that thread alone
-/// (`services/logd/docs/ipc-interface.md` § Output sinks). Its settings are
-/// in [`LogdState::settings`].
+/// calls the driver once the owner serves, so a driver that is slow, stopped
+/// by a debugger, or dead holds that thread alone
+/// (`services/logd/docs/ipc-interface.md` § Output sinks). Its cursor and
+/// settings are in the owner's state ([`LogdState::cursors`],
+/// [`LogdState::settings`]), which the writer reaches by calls to the owner.
 struct Sink
 {
     /// The driver, as resolved through devmgr.
@@ -2252,17 +2570,15 @@ struct Sink
     /// The sink's cursor in [`LogdState::cursors`] and its settings in
     /// [`LogdState::settings`].
     index: usize,
-    /// Whether the writer thread runs; until it does, or when it could not be
-    /// spawned, the entries are written by the thread that retains each
-    /// ([`Self::write_inline`]).
+    /// Whether the writer thread runs; a sink whose writer could not be
+    /// spawned is absent, and writes nothing.
     writer: AtomicBool,
-    /// Whether a thread is writing the sink's entries inline, so no two
-    /// write at once. A flag, not a lock held across the calls: a thread
-    /// waits for it, and makes its calls, only until its deadline. The panic
-    /// sink does not take it ([`panic_to_serial`]).
-    inline_busy: Mutex<bool>,
-    /// Signalled when an inline write ends and [`Self::inline_busy`] clears.
-    inline_free: Condvar,
+    /// The writer's Notification, which the owner signals when an entry is
+    /// retained after it was told there was nothing to write, and the main
+    /// thread once the owner serves ([`WRITER_WAKE`]); 0 while none.
+    note: AtomicU64,
+    /// The entry the owner copies for the writer, lent for each of its calls.
+    lent: internal::Lent<WriterLent>,
     /// When the writer started the entry it is writing, or the wait for the
     /// driver that replaces one whose call failed, on [`elapsed_us`]'s clock;
     /// [`NOT_WRITING`] otherwise ([`Self::holding`]).
@@ -2272,10 +2588,26 @@ struct Sink
     entry_us: AtomicU64,
 }
 
+/// The bit a writer's Notification is signalled with ([`Sink::note`]).
+const WRITER_WAKE: u64 = 1;
+
+/// What a writer lends the owner: the entry it takes, the walk back before an
+/// emergency entry, and the entry of the walk it writes. The writer renders
+/// from it in place, so no copy of an entry is on its stack.
+struct WriterLent
+{
+    /// The entry the writer takes.
+    taken: Taken,
+    /// The walk back before an emergency entry.
+    walk: Walk,
+    /// One entry of the walk, in the settings of [`Self::taken`].
+    context: Taken,
+}
+
 /// [`Sink::write_started_us`] while the writer writes nothing.
 const NOT_WRITING: u64 = u64::MAX;
 
-/// A sink's place in the journal, under the state lock.
+/// A sink's place in the journal, in the owner thread's state.
 #[derive(Clone, Copy, Default)]
 struct Cursor
 {
@@ -2339,8 +2671,9 @@ enum Step
     Entry(u64),
 }
 
-/// An entry a writer copied out of the journal under the state lock, to
-/// render outside it, with the settings of its sink at the copy.
+/// An entry the owner copied out of the journal for a writer, to render
+/// outside it, with the settings of its sink at the copy.
+#[derive(Clone, Copy)]
 struct Taken
 {
     us: u64,
@@ -2416,6 +2749,7 @@ impl Taken
 
 /// The `seq`s of the entries an emergency walk writes before the emergency
 /// entry, oldest first (`services/logd/docs/sinks.md` § Device sinks).
+#[derive(Clone, Copy)]
 struct Walk
 {
     seqs: [u64; BACKLOG_MAX as usize],
@@ -2560,7 +2894,7 @@ fn copy_into(dst: &mut [u8], src: &[u8]) -> usize
     src.len().min(dst.len())
 }
 
-/// [`SINK_STALL_MS`] from now: the end of an inline write.
+/// [`SINK_STALL_MS`] from now: the end of the halt write.
 fn stall_deadline() -> Instant
 {
     let now = Instant::now();
@@ -2570,6 +2904,10 @@ fn stall_deadline() -> Instant
 
 impl Sink
 {
+    #[expect(
+        clippy::large_stack_frames,
+        reason = "evaluated at compile time only, to build the SINKS static; no thread runs it"
+    )]
     const fn new(
         op: u64,
         sent: u64,
@@ -2588,8 +2926,12 @@ impl Sink
             kind,
             index,
             writer: AtomicBool::new(false),
-            inline_busy: Mutex::new(false),
-            inline_free: Condvar::new(),
+            note: AtomicU64::new(0),
+            lent: internal::Lent::new(WriterLent {
+                taken: Taken::new(),
+                walk: Walk::new(),
+                context: Taken::new(),
+            }),
             write_started_us: AtomicU64::new(NOT_WRITING),
             entry_us: AtomicU64::new(0),
         }
@@ -2598,8 +2940,8 @@ impl Sink
     /// Whether the sink holds senders, a flush and the kernel reader now, in
     /// `settings`: a `hold` sink not `off` whose class the bootstrap carried,
     /// whose writer runs and is served, and whose current write is not older
-    /// than [`SINK_STALL_MS`]. A sink that is stalled, unserved, absent,
-    /// `off`, or written inline holds nobody.
+    /// than [`SINK_STALL_MS`]. A sink that is stalled, unserved, absent, or
+    /// `off` holds nobody.
     fn holding(&self, settings: &SinkSettings) -> bool
     {
         if settings.pace != Pace::Hold
@@ -2615,11 +2957,14 @@ impl Sink
     }
 
     /// The sink's state as `SINK_LIST` reports it: unserved while no driver
-    /// of its class is resolved, or its class is absent; stalled while its
-    /// current write is older than [`SINK_STALL_MS`]; served otherwise.
+    /// of its class is resolved, or its class is absent, or its writer does
+    /// not run; stalled while its current write is older than
+    /// [`SINK_STALL_MS`]; served otherwise.
     fn state(&self) -> u8
     {
-        if self.driver.class() == 0 || self.driver.cap() == 0
+        if self.driver.class() == 0
+            || !self.writer.load(Ordering::Acquire)
+            || self.driver.cap() == 0
         {
             return SINK_UNSERVED;
         }
@@ -2637,7 +2982,7 @@ impl Sink
         }
     }
 
-    /// The writer's next step from its cursor, under the state lock `st`
+    /// The writer's next step from its cursor in the owner's state `st`
     /// ([`Self::step`]), then the sink's mark moved with the cursor, and the
     /// kernel reader woken when the cursor passed entries.
     fn next(&self, st: &mut LogdState, taken: &mut Taken, walk: &mut Walk) -> Step
@@ -2647,7 +2992,7 @@ impl Sink
         st.sync_marks();
         if st.cursors.get(self.index).map(|c| c.next) != before
         {
-            PROGRESS.notify_all();
+            st.progressed();
         }
         step
     }
@@ -2656,10 +3001,10 @@ impl Sink
     /// counted for the sink, pass the entries it does not show (below its
     /// level, or `relayed` ones it passes), report drops (a `hold` sink's
     /// before the next entry it writes, a `skip` sink's as its notice in the
-    /// journal, [`retain_notice`], which wakes the writers), and copy the
-    /// next entry it shows into `taken`, and for an emergency entry the
-    /// walk back before it into `walk`. An `off` sink's cursor follows the
-    /// newest entry, and it counts no drops.
+    /// journal, [`retain_notice`]), and copy the next entry it shows into
+    /// `taken`, and for an emergency entry the walk back before it into
+    /// `walk`. An `off` sink's cursor follows the newest entry, and it counts
+    /// no drops.
     fn step(&self, st: &mut LogdState, taken: &mut Taken, walk: &mut Walk) -> Step
     {
         let LogdState {
@@ -2709,7 +3054,6 @@ impl Sink
             if cursor.dropped > 0 && settings.pace == Pace::Skip
             {
                 retain_notice(self.what, cursor, table);
-                RETAINED.notify_all();
             }
             return Step::Idle;
         };
@@ -2727,34 +3071,94 @@ impl Sink
         Step::Entry(seq)
     }
 
+    /// The owner's answer to the writer's [`internal::WRITER_NEXT`]: its next
+    /// step, the entry and the walk copied into its lent buffer. A notice the
+    /// step retained wakes the other writers and the subscribers; a writer
+    /// told there is nothing to write is woken by the next retention.
+    fn serve_next(&self, st: &mut LogdState) -> IpcMessage
+    {
+        let Some(mut lent) = self.lent.owner()
+        else
+        {
+            return IpcMessage::new(internal::NEXT_IDLE);
+        };
+        let before = st.table.history().next_seq();
+        let WriterLent { taken, walk, .. } = &mut *lent;
+        let step = if st.open
+        {
+            self.next(st, taken, walk)
+        }
+        else
+        {
+            Step::Idle
+        };
+        if st.table.history().next_seq() != before
+        {
+            st.retained();
+        }
+        match step
+        {
+            Step::Idle =>
+            {
+                if let Some(idle) = st.idle.get_mut(self.index)
+                {
+                    *idle = true;
+                }
+                IpcMessage::new(internal::NEXT_IDLE)
+            }
+            Step::Drops(dropped, settings, instance) =>
+            {
+                taken.settings = settings;
+                IpcMessage::builder(internal::NEXT_DROPS)
+                    .word(0, dropped)
+                    .word(1, u64::from(instance))
+                    .build()
+            }
+            Step::Entry(seq) => IpcMessage::builder(internal::NEXT_ENTRY)
+                .word(0, seq)
+                .build(),
+        }
+    }
+
+    /// The owner's answer to the writer's [`internal::WRITER_ENTRY`]: copy
+    /// the entry `seq` of a walk into the writer's lent buffer, in the
+    /// settings of the entry it took; `false` when the journal no longer
+    /// holds it.
+    fn copy_entry(&self, st: &LogdState, seq: u64) -> bool
+    {
+        let Some(mut lent) = self.lent.owner()
+        else
+        {
+            return false;
+        };
+        let WriterLent { taken, context, .. } = &mut *lent;
+        copy_held(st, seq, taken.settings, context)
+    }
+
     /// Move the cursor past entry `seq`, counting it as dropped when the
     /// driver did not take it whole (`wrote`), and move the sink's mark with
     /// it.
-    fn advance(&self, seq: u64, wrote: Wrote)
+    fn advance(&self, st: &mut LogdState, seq: u64, wrote: Wrote)
     {
+        if let Some(cursor) = st.cursors.get_mut(self.index)
         {
-            let mut st = state();
-            if let Some(cursor) = st.cursors.get_mut(self.index)
+            cursor.next = cursor.next.max(seq.saturating_add(1));
+            cursor.taken = None;
+            if let Some(end) = cursor.walk_end.take()
             {
-                cursor.next = cursor.next.max(seq.saturating_add(1));
-                cursor.taken = None;
-                if let Some(end) = cursor.walk_end.take()
-                {
-                    cursor.walked = cursor.walked.max(end);
-                }
-                cursor.drop_entries(u64::from(wrote != Wrote::All));
+                cursor.walked = cursor.walked.max(end);
             }
-            st.sync_marks();
+            cursor.drop_entries(u64::from(wrote != Wrote::All));
         }
-        PROGRESS.notify_all();
+        st.sync_marks();
+        st.progressed();
     }
 
     /// Give up the entry the writer copied, which a driver lost with its
     /// endpoint: the writer takes it again from the journal for the next
     /// driver, and its eviction meanwhile is the sink's drop.
-    fn release_taken(&self)
+    fn release_taken(&self, st: &mut LogdState)
     {
-        let mut st = state();
         if let Some(cursor) = st.cursors.get_mut(self.index)
         {
             cursor.taken = None;
@@ -2763,140 +3167,140 @@ impl Sink
         st.sync_marks();
     }
 
-    /// The writer thread: wait until the sinks open and a driver is served,
-    /// take each entry above the cursor that the sink shows, in `seq` order,
-    /// render it outside every lock, and write it with calls that have no
-    /// bound ([`write_line`]), so an entry is written once, when the driver
+    /// The writer thread: wait until the owner serves, then until a driver is
+    /// served, have the owner copy each entry above the cursor that the sink
+    /// shows, in `seq` order ([`internal::WRITER_NEXT`]), render it outside
+    /// the owner, and write it with calls that have no bound
+    /// ([`write_line`]), so an entry is written once, when the driver
     /// answers, however long it is stopped. Before an emergency entry it
     /// writes the entries of its walk back ([`Walk`]). A `skip` sink's cursor
     /// starts at most its `backlog` behind the newest entry each time a
     /// driver comes up ([`Self::attach`]). An entry the driver lost with its
     /// endpoint is written again, whole, to the driver resolved next; until
     /// one is, the sink counts as writing it, so it stalls past
-    /// [`SINK_STALL_MS`].
+    /// [`SINK_STALL_MS`]. It settles each entry it wrote with the call that
+    /// asks for its next step ([`internal::WRITER_DONE`]), so an entry costs
+    /// it one call to the owner. Told there is nothing to write, it waits on
+    /// its Notification, which the next retention signals.
     fn run_writer(&self) -> !
     {
         let ipc_buf = emit_ipc_buf();
-        let mut taken = Taken::new();
-        let mut context = Taken::new();
-        let mut walk = Walk::new();
+        let note = self.note.load(Ordering::Acquire);
+        // The start: the main thread's signal once the owner serves.
+        let _ = syscall::notification_wait(note);
+        let index = self.index as u64;
         let mut out = LineBuf::new();
         let mut held = 0u64;
+        // The entry written last, with whether the driver took it whole,
+        // which the call that asks for the next step settles.
+        let mut settle: Option<(u64, u64)> = None;
         loop
         {
             let cap = self.driver.await_cap();
             if cap != held
             {
                 held = cap;
-                self.attach();
-            }
-            let step = {
-                let mut st = state();
-                loop
+                // The attach settles the entry written last first, so the
+                // attach counts no written entry as dropped.
+                let (seq, lost) = settle.unwrap_or((0, 0));
+                let words = [index, u64::from(settle.is_some()), seq, lost];
+                if internal::call_words(internal::WRITER_ATTACH, &words).is_some()
                 {
-                    if st.open
-                    {
-                        match self.next(&mut st, &mut taken, &mut walk)
-                        {
-                            Step::Idle =>
-                            {}
-                            step @ (Step::Drops(..) | Step::Entry(_)) => break step,
-                        }
-                    }
-                    st = RETAINED.wait(st).unwrap_or_else(PoisonError::into_inner);
+                    settle = None;
                 }
-            };
-            // A drop notice the step retained is another sink's to write.
-            RETAINED.notify_all();
-            match step
+            }
+            let asked = match settle
             {
-                Step::Idle =>
-                {}
-                Step::Drops(dropped, settings, instance) =>
+                Some((seq, lost)) =>
                 {
-                    let tag = drop_line(self.what, dropped, &settings, instance, &mut out);
+                    internal::call_words(internal::WRITER_DONE, &[index, seq, lost])
+                }
+                None => internal::call_words(internal::WRITER_NEXT, &[index]),
+            };
+            let Some(reply) = asked
+            else
+            {
+                let _ = syscall::notification_wait_timeout(note, u64::from(SINK_STALL_MS));
+                continue;
+            };
+            settle = None;
+            match reply.label
+            {
+                internal::NEXT_DROPS =>
+                {
+                    let settings = self.lent.lender().taken.settings;
+                    let instance = u32::try_from(reply.word(1)).unwrap_or(0);
+                    let tag = drop_line(self.what, reply.word(0), &settings, instance, &mut out);
                     let _ = self.write_driver(cap, &out, tag, ipc_buf);
                 }
-                Step::Entry(seq) =>
+                internal::NEXT_ENTRY =>
                 {
-                    let walked = Self::write_walk(
-                        &walk,
-                        &taken.settings,
-                        &mut context,
-                        &mut out,
-                        |line, tag| self.write_driver(cap, line, tag, ipc_buf),
-                    );
-                    let wrote = if walked == Wrote::Gone
+                    let seq = reply.word(0);
+                    match self.write_taken(cap, &mut out, ipc_buf)
                     {
-                        Wrote::Gone
-                    }
-                    else
-                    {
-                        let tag = taken.render(&mut out);
-                        self.write_driver(cap, &out, tag, ipc_buf)
-                    };
-                    match wrote
-                    {
-                        Wrote::All | Wrote::Lost => self.advance(seq, wrote),
+                        wrote @ (Wrote::All | Wrote::Lost) =>
+                        {
+                            settle = Some((seq, u64::from(wrote != Wrote::All)));
+                        }
                         Wrote::Gone =>
                         {
-                            self.release_taken();
+                            let _ = internal::call_words(internal::WRITER_RELEASE, &[index]);
                             self.write_started_us.store(elapsed_us(), Ordering::Relaxed);
                             self.driver.await_other(cap);
                             self.write_started_us.store(NOT_WRITING, Ordering::Relaxed);
                         }
                     }
                 }
+                _ =>
+                {
+                    let _ = syscall::notification_wait(note);
+                }
             }
         }
     }
 
-    /// Write the entries of `walk` the journal still holds, each copied into
-    /// `context` under the state lock and rendered in `settings` into `out`
-    /// outside it,
-    /// through `write`; `Wrote::Gone` once a write finds the driver gone,
-    /// which ends the walk.
-    fn write_walk(
-        walk: &Walk,
-        settings: &SinkSettings,
-        context: &mut Taken,
-        out: &mut LineBuf,
-        mut write: impl FnMut(&LineBuf, Option<Tag>) -> Wrote,
-    ) -> Wrote
+    /// Write the walk back the owner lent with the entry the writer took,
+    /// each entry of it the journal still holds ([`Self::ask_entry`]), and
+    /// then that entry, rendering each in place in the lent buffer;
+    /// `Wrote::Gone` once a write finds the driver gone, which ends the walk.
+    fn write_taken(&self, cap: u64, out: &mut LineBuf, ipc_buf: *mut u64) -> Wrote
     {
-        for &seq in walk.seqs()
+        let walked = self.lent.lender().walk.seqs().len();
+        for at in 0..walked
         {
-            let held = {
-                let st = state();
-                match st.table.history().entry_from(seq)
-                {
-                    Some((at, entry)) if at == seq =>
-                    {
-                        context.copy(entry, st.table.name_of(entry.badge), *settings);
-                        true
-                    }
-                    _ => false,
-                }
+            let Some(seq) = self.lent.lender().walk.seqs().get(at).copied()
+            else
+            {
+                break;
             };
-            if !held
+            if !self.ask_entry(seq)
             {
                 continue;
             }
-            let tag = context.render(out);
-            if write(out, tag) == Wrote::Gone
+            let tag = self.lent.lender().context.render(out);
+            if self.write_driver(cap, out, tag, ipc_buf) == Wrote::Gone
             {
                 return Wrote::Gone;
             }
         }
-        Wrote::All
+        let tag = self.lent.lender().taken.render(out);
+        self.write_driver(cap, out, tag, ipc_buf)
+    }
+
+    /// Have the owner copy the entry `seq` of the writer's walk into the lent
+    /// buffer ([`internal::WRITER_ENTRY`]); `false` when the journal no longer
+    /// holds it.
+    fn ask_entry(&self, seq: u64) -> bool
+    {
+        internal::call_words(internal::WRITER_ENTRY, &[self.index as u64, seq])
+            .is_some_and(|reply| reply.label == 1)
     }
 
     /// A driver came up: a `skip` sink's cursor starts at most its `backlog`
     /// entries before the newest ([`logd_codec::sink::attach_cursor`]), the
     /// entries passed that it shows counted as dropped.
-    fn attach(&self)
+    fn attach(&self, st: &mut LogdState)
     {
-        let mut st = state();
         {
             let LogdState {
                 table,
@@ -3019,50 +3423,41 @@ impl Sink
         write_line(cap, self.op, self.sent, tail, ipc_buf, bound)
     }
 
-    /// Write the entries above the cursor from the calling thread, for a sink
-    /// with no writer, with no other inline write between its calls
-    /// ([`Self::inline_busy`]): the wait for that turn and every call end
-    /// [`SINK_STALL_MS`] from now, so the caller waits on the sink for that
-    /// long at most. An entry the driver did not take whole is passed and
-    /// counted as dropped. Nothing is written before the sinks open, or while
-    /// no driver is resolved: the entries wait in the journal for the next
-    /// inline write.
-    fn write_inline(&self)
+    /// Write the entries above the cursor from the main thread on its way to
+    /// a halt, while it owns the state `st` and no writer has started: every
+    /// call ends [`SINK_STALL_MS`] from now, so the halt waits on the sink
+    /// for that long at most. An entry the driver did not take whole is passed
+    /// and counted as dropped. Nothing is written before the sinks open, or
+    /// while no driver is resolved.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the guard's fields are borrowed for the whole write, which the lint does not see through the destructuring"
+    )]
+    fn write_halt(&self, st: &mut LogdState)
     {
         let ipc_buf = emit_ipc_buf();
-        if ipc_buf.is_null() || self.driver.class() == 0 || self.writer.load(Ordering::Acquire)
+        if ipc_buf.is_null() || self.driver.class() == 0
         {
             return;
         }
-        let deadline = stall_deadline();
-        if !self.take_inline_turn(deadline)
-        {
-            return;
-        }
-        let bound = Bound::By(deadline);
-        let mut taken = Taken::new();
-        let mut context = Taken::new();
-        let mut walk = Walk::new();
+        let bound = Bound::By(stall_deadline());
+        // No writer reads its buffer before the owner serves, so the halt
+        // copies into it.
+        let mut lent = self.lent.lender();
+        let WriterLent {
+            taken,
+            walk,
+            context,
+        } = &mut *lent;
         let mut out = LineBuf::new();
-        while bound.next_ms().is_some()
+        while bound.next_ms().is_some() && st.open
         {
             let cap = self.driver.cap();
             if cap == 0
             {
                 break;
             }
-            let step = {
-                let mut st = state();
-                if !st.open
-                {
-                    break;
-                }
-                let step = self.next(&mut st, &mut taken, &mut walk);
-                drop(st);
-                step
-            };
-            RETAINED.notify_all();
-            match step
+            match self.next(st, taken, walk)
             {
                 Step::Idle => break,
                 Step::Drops(dropped, settings, instance) =>
@@ -3072,49 +3467,35 @@ impl Sink
                 }
                 Step::Entry(seq) =>
                 {
-                    let _ = Self::write_walk(
-                        &walk,
-                        &taken.settings,
-                        &mut context,
-                        &mut out,
-                        |line, tag| self.write_coloured(cap, line.bytes(), tag, ipc_buf, bound),
-                    );
+                    for &at in walk.seqs()
+                    {
+                        if copy_held(st, at, taken.settings, context)
+                        {
+                            let tag = context.render(&mut out);
+                            let _ = self.write_coloured(cap, out.bytes(), tag, ipc_buf, bound);
+                        }
+                    }
                     let tag = taken.render(&mut out);
                     let wrote = self.write_coloured(cap, out.bytes(), tag, ipc_buf, bound);
-                    self.advance(seq, wrote);
+                    self.advance(st, seq, wrote);
                 }
             }
         }
-        *self
-            .inline_busy
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = false;
-        self.inline_free.notify_one();
     }
+}
 
-    /// Wait until no other thread writes the sink inline, then take the turn;
-    /// `false` when `deadline` passes first.
-    fn take_inline_turn(&self, deadline: Instant) -> bool
+/// Copy the entry `seq` the journal of `st` still holds into `context`, in
+/// `settings`; `false` when it holds it no more.
+fn copy_held(st: &LogdState, seq: u64, settings: SinkSettings, context: &mut Taken) -> bool
+{
+    match st.table.history().entry_from(seq)
     {
-        let mut busy = self
-            .inline_busy
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        while *busy
+        Some((at, entry)) if at == seq =>
         {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero()
-            {
-                return false;
-            }
-            busy = self
-                .inline_free
-                .wait_timeout(busy, left)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
+            context.copy(entry, st.table.name_of(entry.badge), settings);
+            true
         }
-        *busy = true;
-        true
+        _ => false,
     }
 }
 
@@ -3122,7 +3503,8 @@ impl Sink
 /// so every sink and the history carry the count: add `cursor`'s count to the
 /// sink's notice while the journal still holds it ahead of the cursor, and
 /// otherwise retain a new one, carrying the count of a notice evicted before
-/// the sink reached it (`services/logd/docs/sinks.md` § Drops).
+/// the sink reached it (`services/logd/docs/sinks.md` § Drops). The caller
+/// wakes the writers and the subscribers.
 fn retain_notice(what: &str, cursor: &mut Cursor, table: &mut SlotTable)
 {
     let dropped = core::mem::take(&mut cursor.dropped);
@@ -3153,16 +3535,13 @@ fn retain_notice(what: &str, cursor: &mut Cursor, table: &mut SlotTable)
         {
             return;
         };
-        let seq = history.push_text(
+        history.push_text(
             slot,
             LOG_BADGE_LOGD,
             elapsed_us(),
             LEVEL_NOTICE,
             text.as_str().as_bytes(),
-        );
-        // Under the state lock, which the subscriptions' lock nests in.
-        signal_subscribers();
-        seq
+        )
     };
     cursor.notice = Some((seq, total));
 }
@@ -3228,10 +3607,11 @@ static SINKS: [&Sink; MARKS] = [&SERIAL, &FB];
 const SERIAL_CHUNK: usize = syscall_abi::MSG_DATA_WORDS_MAX * 8;
 
 /// The calling thread's registered IPC buffer, for the sink calls: the main
-/// thread, each receive worker, the resync helper, the kernel log reader and
-/// each writer own one, so a call from any thread (the panic sink included)
-/// uses its own page (`docs/ipc-design.md` § Multi-threaded servers). Null
-/// before the thread has one; the caller then drops the bytes.
+/// thread, the owner, the resync helper, the kernel log reader, the wall
+/// clock reader and each writer own one, so a call from any thread (the
+/// panic sink included) uses its own page (`docs/ipc-design.md`
+/// § Multi-threaded servers). Null before the thread has one; the caller then
+/// drops the bytes.
 fn emit_ipc_buf() -> *mut u64
 {
     std::os::seraph::current_ipc_buf()
@@ -3248,100 +3628,52 @@ fn resolve_output_drivers(serial_class: u64, fb_class: u64, ipc_buf: *mut u64) -
     ]
 }
 
-/// Spawn each sink's writer thread ([`Sink::run_writer`]) for a sink whose
-/// class the bootstrap carried. A sink whose writer cannot be spawned is
-/// written by the threads that retain entries ([`Sink::write_inline`]).
+/// Spawn each sink's writer thread ([`Sink::run_writer`]), with the
+/// Notification it waits on, for a sink whose class the bootstrap carried,
+/// when logd's threads can call the owner (`internal`). A sink whose writer
+/// cannot be spawned is absent.
 fn spawn_writers()
 {
+    let internal = owned(|st| st.internal != 0).unwrap_or(false);
     for sink in SINKS
     {
-        if sink.driver.class() == 0
+        if sink.driver.class() == 0 || !internal
         {
             continue;
         }
-        let spawned = std::thread::Builder::new().spawn(move || {
-            sink.run_writer();
-        });
-        if spawned.is_ok()
+        let note = std::os::seraph::object_slab_retype(
+            std::os::seraph::NOTIFICATION_RETYPE_BYTES,
+            |slab| syscall::cap_create_notification(slab).ok(),
+        )
+        .unwrap_or(0);
+        sink.note.store(note, Ordering::Release);
+        let spawned = (note != 0)
+            .then(|| {
+                std::thread::Builder::new().spawn(move || {
+                    sink.run_writer();
+                })
+            })
+            .is_some_and(|spawned| spawned.is_ok());
+        if spawned
         {
             sink.writer.store(true, Ordering::Release);
         }
         else
         {
             let mut buf = SerialFmt::new();
-            let _ = write!(
-                buf,
-                "{} writer spawn failed; its lines are written inline",
-                sink.what
-            );
-            self_log(buf.as_str());
+            let _ = write!(buf, "{} writer start failed", sink.what);
+            retain_own(LEVEL_WARN, buf.as_str().as_bytes());
         }
     }
 }
 
-/// Open the sinks: from now on their writers, or the inline writes, write
-/// the journal. Called once init-logd has acknowledged the handover release
-/// and writes the UART no more, at once on a restart, and on a halt.
-fn open_output()
+/// Open the sinks in the state `st`: from now on their writers write the
+/// journal. Called once init-logd has acknowledged the handover release and
+/// writes the UART no more, at once on a restart, and on a halt, while the
+/// main thread owns the state.
+fn open_output(st: &mut LogdState)
 {
-    state().open = true;
-    RETAINED.notify_all();
-    write_inline_sinks();
-}
-
-/// After an entry is retained: wake the writers, write the sinks that have
-/// none inline, and signal the subscribers. Called with the state lock
-/// released.
-fn retained()
-{
-    wake_writers();
-    signal_subscribers();
-}
-
-/// Wake the writers, and write the sinks that have none inline.
-fn wake_writers()
-{
-    RETAINED.notify_all();
-    write_inline_sinks();
-}
-
-/// Write each sink that has no writer thread inline ([`Sink::write_inline`]).
-fn write_inline_sinks()
-{
-    for sink in SINKS
-    {
-        sink.write_inline();
-    }
-}
-
-/// Wait until every holding `hold` sink's cursor has passed entry `seq`, or
-/// the sink stops holding (stalled, unserved, absent, `off`): the kernel log
-/// reader's wait before it acknowledges the records it retained
-/// (`services/logd/docs/sinks.md` § The kernel's lines).
-fn await_hold_passed(seq: u64)
-{
-    let mut st = state();
-    loop
-    {
-        let holding = st.holding();
-        let waiting = SINKS.iter().zip(holding).any(|(sink, holds)| {
-            holds
-                && st
-                    .cursors
-                    .get(sink.index)
-                    .is_some_and(|cursor| cursor.next <= seq)
-        });
-        if !waiting
-        {
-            return;
-        }
-        // A sink's progress wakes the wait; the bound lets a write that has
-        // run past the stall bound since be seen.
-        st = PROGRESS
-            .wait_timeout(st, Duration::from_millis(u64::from(SINK_STALL_MS)))
-            .unwrap_or_else(PoisonError::into_inner)
-            .0;
-    }
+    st.open = true;
 }
 
 /// How long each call of a [`write_line`] may wait for its answer.
@@ -3353,7 +3685,7 @@ enum Bound
     /// Each call for this many milliseconds: the panic sink's calls. A
     /// `STALLED` answer ends the write.
     Each(u32),
-    /// Every call ending by this instant: an inline write's calls. A
+    /// Every call ending by this instant: the halt write's calls. A
     /// `STALLED` answer is asked again until then.
     By(Instant),
 }
@@ -3505,10 +3837,10 @@ fn call_chunk(cap: u64, op: u64, chunk: &[u8], ipc_buf: *mut u64, timeout_ms: u3
 {
     let label = op | ((chunk.len() as u64) << 16);
     let msg = IpcMessage::builder(label).bytes(0, chunk).build();
-    // SAFETY: ipc_buf is the calling thread's registered IPC buffer page. A
-    // worker calls here (inline) after it has served its request, which was
-    // copied out of the page as it was received, and its pending reply stays
-    // bound across this call (`docs/ipc-design.md` § Multi-threaded servers).
+    // SAFETY: ipc_buf is the calling thread's registered IPC buffer page, on
+    // which the thread holds no request: a writer, the main thread's halt
+    // write, or the panic sink, which writes after a request was copied out of
+    // the page as it was received.
     match unsafe { ipc::ipc_call_timeout(cap, &msg, ipc_buf, timeout_ms) }
     {
         Ok(reply) if reply.label == WRITE_SUCCESS => Answer::Taken,
@@ -3595,10 +3927,11 @@ impl LineBuf
 /// journal, each call bounded by [`SINK_STALL_MS`], so a stopped driver
 /// delays a panicking thread's end by that bound per call rather than for
 /// good; drops them while no driver is resolved. Must stay non-allocating
-/// and panic-free: it runs from the panic path, and takes no lock, so a panic
-/// on a thread that holds the state lock still reaches the driver. Its calls
-/// use the calling thread's own IPC buffer ([`emit_ipc_buf`]), so a panic or
-/// allocation failure on any thread never touches another's.
+/// and panic-free: it runs from the panic path, and reaches neither the state
+/// nor the owner, so a panic on any thread, the owner's included, still
+/// reaches the driver. Its calls use the calling thread's own IPC buffer
+/// ([`emit_ipc_buf`]), so a panic or allocation failure on any thread never
+/// touches another's.
 fn panic_to_serial(bytes: &[u8])
 {
     let ipc_buf = emit_ipc_buf();
@@ -3625,33 +3958,38 @@ fn panic_to_serial(bytes: &[u8])
 /// line does. logd's diagnostics take this path in place of `seraph::log!`,
 /// which would self-IPC into the endpoint logd serves. A payload longer than
 /// `LINE_BUF_SIZE` bytes was cut at a character boundary by its
-/// [`SerialFmt`]. Must not be called with the state lock held.
+/// [`SerialFmt`]. Not called inside [`owned`].
 fn self_log(payload: &str)
 {
     retain_own(LEVEL_INFO, payload.as_bytes());
 }
 
-/// Retain the text line `text` at `level` in logd's slot, then wake the
-/// writers ([`retained`]). Never refused: logd's own lines are not held to a
-/// window.
+/// Retain the text line `text` at `level` in logd's slot: at once on the
+/// thread that owns the state ([`LogdState::retain_own`]), and by a call to
+/// the owner on any other ([`internal::OWN_LINE`]), dropped while it cannot
+/// be made. Never refused: logd's own lines are not held to a window. Not
+/// called inside [`owned`].
 fn retain_own(level: u64, text: &[u8])
 {
+    if owned(|st| st.retain_own(level, text)).is_none()
     {
-        let mut st = state();
-        if let Some((slot, history)) = st.table.sender_slot(LOG_BADGE_LOGD)
-        {
-            let _ = history.push_text(slot, LOG_BADGE_LOGD, elapsed_us(), level, text);
-        }
+        internal::own_line(level, text);
     }
-    retained();
 }
 
-/// Self-log `payload` on the way to a halt: open the sinks first, since
-/// nothing would later, so the line and those before it are written.
+/// Self-log `payload` on the main thread's way to a halt, before the owner
+/// serves: open the sinks, since nothing would later, and write the line and
+/// those before it to them ([`Sink::write_halt`]).
 fn fatal(payload: &str)
 {
-    open_output();
     self_log(payload);
+    let _ = owned(|st| {
+        open_output(st);
+        for sink in SINKS
+        {
+            sink.write_halt(st);
+        }
+    });
 }
 
 /// Stack-buffer `fmt::Write` target for one-shot formatted diagnostics,

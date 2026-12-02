@@ -272,15 +272,15 @@ After this phase, the kernel can access any physical frame at `direct_map_base()
 All kernel pointers derived from physical addresses use this translation.
 
 **Failure mode:** No free piece holding the carve is fatal before the switch:
-"FATAL: Phase 3: no free RAM range holds the page-table carve". Running out of table frames
-is fatal: "FATAL: Phase 3: boot page-table frames exhausted"; in stage 1 it means a seed too
+"FATAL: no free RAM range holds the page-table carve". Running out of table frames
+is fatal: "FATAL: boot page-table frames exhausted"; in stage 1 it means a seed too
 small for the kernel image, and stage 2 cannot run out, since the carve is an upper bound
 (a host test checks the bound against the tables a large direct map allocates). A direct
 map that would
 overlap the kernel image window halts with
-"FATAL: Phase 3: direct map would overlap the kernel image window". A
+"FATAL: direct map would overlap the kernel image window". A
 `boot_info.device_tree` naming no valid FDT blob inside the direct-mapped span halts with
-"FATAL: Phase 3: BootInfo.device_tree names no valid FDT blob", after a line giving its
+"FATAL: BootInfo.device_tree names no valid FDT blob", after a line giving its
 address, the reason, and the span's end.
 
 **Completion criterion:** The kernel is executing with its own page tables active, and
@@ -552,9 +552,9 @@ Validates `mmio_apertures` before Phase 7 mints capabilities from it
 ```
 
 **Failure mode:** Null `entries` when `count > 0` halts with
-"FATAL: Phase 6: mmio_apertures.entries is null with non-zero count"; an entries slice not
+"FATAL: mmio_apertures.entries is null with non-zero count"; an entries slice not
 wholly inside Usable/Loaded memory halts with
-"FATAL: Phase 6: mmio_apertures slice falls outside Usable/Loaded memory". Individual bad
+"FATAL: mmio_apertures slice falls outside Usable/Loaded memory". Individual bad
 entries (malformed, or intersecting RAM): emit a warning and skip; each counts as skipped.
 
 **Completion criterion:** The validated aperture view is available to
@@ -580,13 +580,13 @@ Phase 7.
    FIXED_BOOT_DESCRIPTORS more (`cap::init_info_descriptor_bound`), in the fewest pages that hold
    them past the header and a boot-module name table of one entry per module, one contiguous zeroed
    extent. A boot whose bound passes INIT_INFO_DESCRIPTOR_CAPACITY, the 7,482 slots of the
-   protocol's INIT_INFO_MAX_PAGES = 64 ceiling past a full name table, halts with "FATAL: Phase 7:
-   boot descriptors exceed the InitInfo region ceiling". Then drain the remaining buddy RAM as
+   protocol's INIT_INFO_MAX_PAGES = 64 ceiling past a full name table, halts with "FATAL: boot
+   descriptors exceed the InitInfo region ceiling". Then drain the remaining buddy RAM as
    address-sorted, maximal contiguous extents (`BuddyAllocator::drain_coalesced`), seal the buddy,
    and install SEED_MEMORY over the front seed_reserve_bytes() of the largest drained extent
    (`cap::drain_and_install_seed`). The drain writes each extent into a slot of the region's
    descriptor array, the 32-byte slots past the header and the name table, extent i in slot i; more
-   extents than slots halt the boot with "FATAL: Phase 7: drained RAM extents exceed the InitInfo
+   extents than slots halt the boot with "FATAL: drained RAM extents exceed the InitInfo
    descriptor capacity", the one check the in-place mint of step 3a relies on. Every capability
    Phases 7 and 8 mint then has its descriptor written into that array, in place, so no copy of it
    exists, and a boot whose capabilities outnumber the slots halts by name in Phase 7 or 8 ("cap:
@@ -689,11 +689,11 @@ sealed buddy in
 [userspace-memory-model.md § Ownership Boundaries](../../../docs/userspace-memory-model.md#ownership-boundaries).
 
 **Failure mode:** An allocation or insertion failure during CSpace construction halts
-through `fatal` with a message naming the failed site (for example "Phase 7: cannot allocate
+through `fatal` with a message naming the failed site (for example "cannot allocate
 Mmio capability for aperture"). A run of caps `InitInfo` names as a `base`/`count` range (the
 RAM Memory caps, the hardware caps, the ACPI-region Memory caps) whose members do not land in
 consecutive slots also halts, naming the run and the first slot out of place (for example
-"Phase 7: RAM Memory caps are not in consecutive slots").
+"RAM Memory caps are not in consecutive slots").
 
 **Completion criterion:** Root CSpace exists and contains capabilities for all
 boot-provided hardware resources, including the reclaimable Memory caps
@@ -788,8 +788,8 @@ is reclaim-safe by the time Phase 9 consumes `cspace_layout`.
 slab, and the idle stacks come from the Phase 4 per-CPU storage, and a failure to allocate
 them halts in Phase 4. Step 7 retypes the late-reclaim Memory cap's body from `SEED_MEMORY`
 and inserts the cap into the root CSpace; a SEED or CSpace failure there halts through
-`fatal`. Step 8 halts on a mapped guard page ("Phase 8: the handoff stack's guard page is
-mapped", "Phase 8: an idle stack's guard page is mapped"). A rejected `start_ap` (riscv64,
+`fatal`. Step 8 halts on a mapped guard page ("the handoff stack's guard page is
+mapped", "an idle stack's guard page is mapped"). A rejected `start_ap` (riscv64,
 where SBI reports a hart it cannot start), or a zero `BootInfo.ap_trampoline_page` with more
 than one CPU listed, is fatal: every CPU the boot
 reported is assumed online from Phase 8 on (IPI targets, scheduler placement, affinity), so a
@@ -814,14 +814,15 @@ an AP that cannot be an APLIC MSI target (a
 firmware hart id past the target's hart index, or outside the reported IMSIC layout) halts
 itself the same way at its IMSIC file's initialisation, before announcing itself, as does an
 AP whose firmware keeps the AIA CSRs from S-mode ("AIA: siselect, sireg or stopei not
-accessible from S-mode …", from the same initialisation), an
+accessible from S-mode", from the same initialisation), an
 AP whose `vlenb` differs from the boot hart's ("a secondary hart's vlenb differs from the boot
 hart's"), one without the Vector extension, which takes a fatal illegal-instruction trap at its
 `vlenb` read, one whose `sstateen0` the kernel cannot write or that does not read back
-("Ssstateen: sstateen0 not accessible from S-mode …" or "Ssstateen: sstateen0 kept a U-mode
-state enable set", from `cpu::disable_unswitched_user_state` in `kernel_entry_ap`), one whose
+("sstateen0 not accessible from S-mode, required by RVA23" or "sstateen0 kept a U-mode state
+enable set", from `cpu::disable_unswitched_user_state` in `kernel_entry_ap`), one whose
 `senvcfg` the kernel cannot write or that does not read back ("senvcfg not accessible from
-S-mode …" or "senvcfg kept a U-mode environment enable set", from the same call), or one
+S-mode, required by RVA23" or "senvcfg kept a U-mode environment enable set", from the same
+call), or one
 without an ASID-tagged TLB ("RISC-V ASID-tagged TLB unsupported", from
 `paging::enable_tagged_tlb` in `kernel_entry_ap`).
 An entropy self-test FAIL (step 5) is printed and the boot continues; the
@@ -971,15 +972,15 @@ the reap-time donation of the segment, InitInfo, and stack pages in
 
 **Failure mode:** Allocation failure halts with a diagnostic message identifying the
 failed step. Invalid init_image (zero segment_count or zero entry_point) halts with
-"Phase 9: init image missing or has no entry point". A `reclaim_ranges` count above
+"init image missing or has no entry point". A `reclaim_ranges` count above
 `MAX_RECLAIM_RANGES` halts at step 6 with
-"Phase 9: reclaim_ranges count exceeds MAX_RECLAIM_RANGES". A guard page below init's kernel
-stack the direct map cannot unmap halts with "Phase 9: cannot unmap init's kernel stack guard
+"reclaim_ranges count exceeds MAX_RECLAIM_RANGES". A guard page below init's kernel
+stack the direct map cannot unmap halts with "cannot unmap init's kernel stack guard
 page". Init's segment, stack, or
-InitInfo-region Memory caps not landing in consecutive slots halts with "Phase 9: init segment
+InitInfo-region Memory caps not landing in consecutive slots halts with "init segment
 Memory caps are not in consecutive slots" (or the stack's or InitInfo's equivalent). A
 `BootInfo.boot_device` that fails `BootDevice::check` prints "Phase 9: BootInfo.boot_device:
-<defect>" and halts with "FATAL: Phase 9: malformed BootInfo.boot_device".
+<defect>" and halts with "FATAL: malformed BootInfo.boot_device".
 
 **Completion criterion:** Init is executing in user mode (ring-3 / U-mode).
 

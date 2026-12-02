@@ -99,13 +99,13 @@ fn main() -> !
     let Some(bootstrap) = caps::request_bootstrap(info, ipc_buf)
     else
     {
-        std::os::seraph::log!(error: "bootstrap failed, exiting");
+        std::os::seraph::log!(error: "bootstrap failed");
         syscall::thread_exit();
     };
 
     if bootstrap.service_ep == 0
     {
-        std::os::seraph::log!(error: "no service endpoint, exiting");
+        std::os::seraph::log!(error: "no service endpoint");
         syscall::thread_exit();
     }
     LOG_FLUSH.store(bootstrap.log_flush, Ordering::Relaxed);
@@ -121,7 +121,7 @@ fn main() -> !
     }
     else
     {
-        std::os::seraph::log!(warn: "ready (degraded: no shutdown actuator)");
+        std::os::seraph::log!(warn: "ready without a shutdown actuator");
     }
 
     let (wait_set, power_off) = arm_core_death(
@@ -142,7 +142,7 @@ fn main() -> !
     {
         Reply::in_wait_set()
     };
-    let mut guard = ipc::recv_guard::RecvGuard::new(recv_diag);
+    let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
     loop
     {
         if wait_set != 0
@@ -271,7 +271,7 @@ fn observe_core(service_ep: u64, core_death: u64) -> u64
 {
     if core_death == 0
     {
-        std::os::seraph::log!(error: "no core-death queue; a core death is unobserved");
+        std::os::seraph::log!(error: "no core-death queue");
         return 0;
     }
     let wait_set = std::os::seraph::object_slab_retype(
@@ -289,7 +289,7 @@ fn observe_core(service_ep: u64, core_death: u64) -> u64
             // Deleting the set removes the members it took.
             let _ = syscall::cap_delete(wait_set);
         }
-        std::os::seraph::log!(error: "core-death wait set not made; a core death is unobserved");
+        std::os::seraph::log!(error: "core-death wait set not made");
         return 0;
     }
     wait_set
@@ -322,14 +322,14 @@ fn arm_core_death(
     match (power_off.is_some(), pinned)
     {
         (true, true) => std::os::seraph::log!("core-death power-off armed"),
-        (true, false) => std::os::seraph::log!(
-            error: "core-death power-off not armed: pwrmgr is demand-paged, so a core death can \
-             fault it on memmgr"
-        ),
-        (false, _) => std::os::seraph::log!(
-            error: "core-death power-off not armed: no immediate power-off; a core death takes \
-             the ordinary shutdown"
-        ),
+        (true, false) =>
+        {
+            std::os::seraph::log!(error: "core-death power-off not armed: demand-paged");
+        }
+        (false, _) =>
+        {
+            std::os::seraph::log!(error: "core-death power-off not armed: no immediate power-off");
+        }
     }
     (wait_set, power_off)
 }
@@ -374,15 +374,15 @@ fn core_died(
     deaths.drain(next);
     let first = deaths.first().and_then(|d| d.member);
     let member = first.map_or("a core member", pwrmgr::core_death::CoreMember::name);
+    std::os::seraph::log!(emergency: "{member} died");
     for d in deaths.of(first)
     {
         std::os::seraph::log!(
-            error: "{member}: {} (exit reason {:#x})",
+            emergency: "end={} exit_reason={:#x}",
             d.end.name(),
             d.exit_reason
         );
     }
-    std::os::seraph::log!(error: "{member} died; powering off");
     if power_off.is_some()
     {
         std::os::seraph::log!(error: "core-death power-off did not take effect");
@@ -394,7 +394,7 @@ fn core_died(
             drain_log(CORE_DEATH_FLUSH_BOUND_MS);
             arch::current::shutdown(act, ipc_buf);
         }
-        None => std::os::seraph::log!(error: "{member} died; no shutdown actuator to power off"),
+        None => std::os::seraph::log!(error: "no shutdown actuator to power off"),
     }
 }
 
@@ -434,21 +434,4 @@ pub(crate) fn await_reset(op: &str)
 {
     std::thread::sleep(RESET_GRACE);
     std::os::seraph::log!(error: "{op} did not take effect");
-}
-
-/// `RecvGuard` diagnostic hook: one line at the start of a failure streak,
-/// one more before the fatal exit.
-fn recv_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
-{
-    match stage
-    {
-        ipc::recv_guard::RecvFailureStage::First =>
-        {
-            std::os::seraph::log!(warn: "ipc_recv failing (err={err}); backing off");
-        }
-        ipc::recv_guard::RecvFailureStage::Fatal =>
-        {
-            std::os::seraph::log!(error: "ipc_recv wedged (err={err}); exiting");
-        }
-    }
 }

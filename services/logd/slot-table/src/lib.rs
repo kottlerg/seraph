@@ -12,8 +12,8 @@
 //! a sender back while a `hold` sink has not written its entries ([`admit`];
 //! § Hold window), and the retired slots eviction leaves (§ Retired slots),
 //! which logd's queries read (§ Queries).
-//! Nothing here makes a syscall: logd's receive workers and main thread drive
-//! it under logd's state lock.
+//! Nothing here makes a syscall: logd's owner thread alone drives
+//! it, with no lock.
 //!
 //! Slots are keyed by the kernel-delivered badge on every IPC message —
 //! the same `u64` procmgr uses as the child's process badge and posts as
@@ -127,7 +127,7 @@ impl Default for Bounds
 pub const RETIRED_SLOTS: usize = 64;
 
 /// Number of evicted badges logd remembers, with or without a slot, so a
-/// sender's message a receive worker received before the sender's eviction
+/// sender's message the owner received before the sender's eviction
 /// and serves after it does not create its slot again
 /// ([`SlotTable::sender_slot`]). A tuning value that bounds no capacity: past
 /// it, such a message creates a live slot, which the next resync evicts. Its
@@ -1012,11 +1012,11 @@ impl SlotTable
     /// The live slot of the sender `badge`, created when absent, and the
     /// history, for a caller that retains entries of the slot while it holds
     /// it; `None` when the badge has no live slot and is among the recent
-    /// evictions ([`EVICTED_BADGES`]). A receive worker may serve a sender's
-    /// message after another thread evicted the sender, its death having been
-    /// taken between the message's receipt and the worker's turn at the state
-    /// lock; the message is then the dead sender's, and logd drops it rather
-    /// than give the badge a live slot again
+    /// evictions ([`EVICTED_BADGES`]). logd's owner may serve a sender's
+    /// message after it evicted the sender, the death drain before the
+    /// message's service having taken its death; the message is then the
+    /// dead sender's, and logd drops it rather than give the badge a live
+    /// slot again
     /// (`services/logd/docs/ipc-interface.md` § Wait-set). procmgr draws
     /// process badges at random, so a new process takes a recently evicted
     /// badge only by chance.

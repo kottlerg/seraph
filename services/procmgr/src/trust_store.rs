@@ -47,7 +47,7 @@ fn copy_out(self_aspace: u64, cap: u64, len: u64) -> Option<Vec<u8>>
 {
     let (scratch, pages) = map_module(cap, self_aspace)
         .inspect_err(|code| {
-            std::os::seraph::log!(error: "trust store cap not mapped: code={:#x}", code);
+            std::os::seraph::log!(error: "trust store cap not mapped: code={code}");
         })
         .ok()?;
     if len == 0 || len > pages.saturating_mul(PAGE_SIZE)

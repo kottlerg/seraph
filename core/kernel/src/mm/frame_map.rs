@@ -337,7 +337,7 @@ pub unsafe fn init(
     // SAFETY: each chunk is zeroed and permanently owned; the boot thread is alone.
     if unsafe { FRAME_MAP.populate(ram, alloc_chunk) }.is_err()
     {
-        crate::fatal("Phase 4: buddy exhausted allocating the frame map table");
+        crate::fatal("buddy exhausted allocating the frame map table");
     }
 }
 

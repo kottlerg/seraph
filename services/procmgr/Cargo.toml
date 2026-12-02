@@ -14,7 +14,8 @@ test = false
 process_table = { path = "process-table", package = "procmgr-process-table" }
 # The death-queue set and the wait set the reaper waits on (`DeathSet`).
 death-set = { path = "../../shared/death-set" }
-# The request workers that receive on the service endpoint (`RecvPool`).
+# The request workers that receive on the service endpoint (`RecvPool`),
+# and the default `RecvGuard` diagnostic hook (`log_recv_failure`).
 recv-pool = { path = "../../shared/recv-pool" }
 process-abi = { path = "../../abi/process-abi" }
 process-layout = { path = "../../shared/process-layout" }

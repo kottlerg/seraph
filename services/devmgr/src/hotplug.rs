@@ -199,9 +199,15 @@ impl Hotplug
             if let Some(&(_, ib, id, ifn)) = iommu.iter().find(|&&a| slot.holds(a))
             {
                 std::os::seraph::log!(
-                    warn: "hotplug: slot {}:{}:{}.{}: the IOMMU function {}:{}.{} lies behind it; \
-                           not managed",
-                    s, b, d, f, ib, id, ifn
+                    warn: "hotplug: slot {}:{}:{}.{}: not managed, IOMMU function {}:{}.{} behind \
+                           it",
+                    s,
+                    b,
+                    d,
+                    f,
+                    ib,
+                    id,
+                    ifn
                 );
                 continue;
             }
@@ -214,9 +220,15 @@ impl Hotplug
                     && !w.inside(apertures)
                 {
                     std::os::seraph::log!(
-                        warn: "hotplug: slot {}:{}:{}.{}: {} window {:#x}..{:#x} outside every \
-                               aperture; closed",
-                        s, b, d, f, what, w.base, w.end
+                        warn: "hotplug: slot {}:{}:{}.{}: {} window {:#x}..{:#x} closed, outside \
+                               every aperture",
+                        s,
+                        b,
+                        d,
+                        f,
+                        what,
+                        w.base,
+                        w.end
                     );
                     *window = None;
                 }
@@ -228,7 +240,7 @@ impl Hotplug
             }
             let (base, end) = slot.memory.map_or((0, 0), |w| (w.base, w.end));
             std::os::seraph::log!(
-                "hotplug: slot {}:{}:{}.{} (bus {}, memory {:#x}..{:#x}): found",
+                "hotplug: slot {}:{}:{}.{} found, bus={} memory={:#x}..{:#x}",
                 s,
                 b,
                 d,
@@ -318,9 +330,12 @@ impl Hotplug
                 {
                     let (_, _, d, f) = slot.port;
                     std::os::seraph::log!(
-                        warn: "hotplug: slot {}:{}:{}.{}: CSpace short of its headroom; its grant \
-                               waits",
-                        s, b, d, f
+                        warn: "hotplug: slot {}:{}:{}.{}: grant deferred, CSpace short of its \
+                               headroom",
+                        s,
+                        b,
+                        d,
+                        f
                     );
                 }
                 if let Some(candidate) = self.candidates.get_mut(index)
@@ -360,8 +375,11 @@ impl Hotplug
         {
             let (s, b, d, f) = port;
             std::os::seraph::log!(
-                warn: "hotplug: acpid's event of port {}:{}:{}.{}: no hotplug slot there",
-                s, b, d, f
+                warn: "hotplug: port {}:{}:{}.{}: acpid event dropped, no hotplug slot there",
+                s,
+                b,
+                d,
+                f
             );
             let _ = reply.send(Reply::status(errors::NO_DEVICE));
             return;
@@ -399,8 +417,11 @@ impl Hotplug
         else
         {
             std::os::seraph::log!(
-                warn: "hotplug: slot {}:{}:{}.{}: no configuration page for the port; not managed",
-                s, b, d, f
+                warn: "hotplug: slot {}:{}:{}.{}: not managed, no configuration page for the port",
+                s,
+                b,
+                d,
+                f
             );
             return Grant::Unmanaged;
         };
@@ -409,9 +430,12 @@ impl Hotplug
         {
             let _ = syscall::cap_delete(page);
             std::os::seraph::log!(
-                warn: "hotplug: slot {}:{}:{}.{}: the BAR pages of the functions behind it could \
-                       not be held; not managed",
-                s, b, d, f
+                warn: "hotplug: slot {}:{}:{}.{}: not managed, BAR pages of the functions behind \
+                       it not held",
+                s,
+                b,
+                d,
+                f
             );
             return Grant::Unmanaged;
         };
@@ -436,8 +460,11 @@ impl Hotplug
             let _ = syscall::cap_delete(page);
             release(caps, &held);
             std::os::seraph::log!(
-                warn: "hotplug: slot {}:{}:{}.{}: no poller; not managed",
-                s, b, d, f
+                warn: "hotplug: slot {}:{}:{}.{}: not managed, no poller",
+                s,
+                b,
+                d,
+                f
             );
             return Grant::Unmanaged;
         }
@@ -508,14 +535,16 @@ impl Hotplug
             if matches!(owner, Owner::Acpi(_)) && grant != Grant::Firmware
             {
                 std::os::seraph::log!(
-                    warn: "hotplug: slot {}:{}:{}.{}: acpid's {} refused: the firmware does not \
-                           drive the slot ({})",
-                    s, b, d, f,
+                    warn: "hotplug: slot {}:{}:{}.{}: acpid's {} refused, slot state: {}",
+                    s,
+                    b,
+                    d,
+                    f,
                     if removal { "eject request" } else { "device check" },
                     match grant
                     {
                         Grant::Waiting => "no grant yet",
-                        Grant::Managed => "devmgr manages it",
+                        Grant::Managed => "managed",
                         Grant::Firmware | Grant::Unmanaged => "not managed",
                     }
                 );
@@ -586,8 +615,7 @@ fn run_add(
         if records.live_pci().any(|r| slot.holds(address(r)))
         {
             std::os::seraph::log!(
-                "hotplug: slot {}:{}:{}.{}: the firmware reports a card, whose functions \
-                 are recorded; nothing added",
+                debug: "hotplug: slot {}:{}:{}.{}: device check found the recorded card",
                 s,
                 b,
                 d,
@@ -597,7 +625,7 @@ fn run_add(
             return;
         }
         std::os::seraph::log!(
-            "hotplug: slot {}:{}:{}.{}: card added (the firmware's device check)",
+            "hotplug: slot {}:{}:{}.{}: card added, firmware device check",
             s,
             b,
             d,
@@ -608,9 +636,11 @@ fn run_add(
         && !crate::headroom::hold()
     {
         std::os::seraph::log!(
-            warn: "hotplug: slot {}:{}:{}.{}: CSpace short of its headroom; card not \
-                   added, nothing recorded",
-            s, b, d, f
+            warn: "hotplug: slot {}:{}:{}.{}: card not added, CSpace short of its headroom",
+            s,
+            b,
+            d,
+            f
         );
         owner.reply(Reply::status(code));
         return;
@@ -641,7 +671,7 @@ fn bind_added(
     if dir == 0
     {
         std::os::seraph::log!(
-            "hotplug: drivers directory not installed; its pass binds the functions added"
+            debug: "hotplug: added functions wait for the drivers-directory pass"
         );
         return;
     }
@@ -669,9 +699,12 @@ fn firmware(slot: Slot, osc: Osc, records: &bind::Records, caps: &mut caps::Devm
     if hold_behind(&slot, records, caps).is_none()
     {
         std::os::seraph::log!(
-            warn: "hotplug: slot {}:{}:{}.{}: the BAR pages of the functions behind it could not \
-                   be held; not managed",
-            s, b, d, f
+            warn: "hotplug: slot {}:{}:{}.{}: not managed, BAR pages of the functions behind it \
+                   not held",
+            s,
+            b,
+            d,
+            f
         );
         return Grant::Unmanaged;
     }
@@ -715,7 +748,7 @@ fn start_poller(posted: mpsc::Sender<Job>, job_note: u64, aspace: u64) -> Option
         });
     if started.is_err()
     {
-        std::os::seraph::log!(warn: "hotplug: poller thread not started; no slot is managed");
+        std::os::seraph::log!(warn: "hotplug: poller thread not started, no slot managed");
         return None;
     }
     Some(Poller {
@@ -775,8 +808,11 @@ fn add_polled(managed: &mut Vec<Polled>, slot: Polled)
         let _ = syscall::cap_delete(slot.page);
         let (s, b, d, f) = slot.slot.port;
         std::os::seraph::log!(
-            warn: "hotplug: no memory to poll slot {}:{}:{}.{}; not watched",
-            s, b, d, f
+            warn: "hotplug: slot {}:{}:{}.{}: not watched, no memory to poll it",
+            s,
+            b,
+            d,
+            f
         );
         return;
     }
@@ -845,8 +881,7 @@ fn poll(slot: &mut Polled, aspace: u64, posted: &mpsc::Sender<Job>, job_note: u6
             Action::Blink =>
             {
                 std::os::seraph::log!(
-                    "hotplug: slot {}:{}:{}.{}: attention button pressed; removal in {} ms \
-                     unless pressed again",
+                    "hotplug: slot {}:{}:{}.{}: attention button pressed, removal in {} ms",
                     seg,
                     b,
                     d,
@@ -859,7 +894,7 @@ fn poll(slot: &mut Polled, aspace: u64, posted: &mpsc::Sender<Job>, job_note: u6
             Action::Cancel =>
             {
                 std::os::seraph::log!(
-                    "hotplug: slot {}:{}:{}.{}: attention button pressed again; removal cancelled",
+                    "hotplug: slot {}:{}:{}.{}: removal cancelled, attention button pressed again",
                     seg,
                     b,
                     d,
@@ -895,9 +930,11 @@ fn poll(slot: &mut Polled, aspace: u64, posted: &mpsc::Sender<Job>, job_note: u6
             Action::PowerUp =>
             {
                 std::os::seraph::log!(
-                    warn: "hotplug: slot {}:{}:{}.{}: card present but its link did not come up; \
-                           slot powered off until the card is removed",
-                    seg, b, d, f
+                    warn: "hotplug: slot {}:{}:{}.{}: powered off, card link down",
+                    seg,
+                    b,
+                    d,
+                    f
                 );
                 let control = control();
                 set_control(regs, &s, control, hp::power_off(control, s.capabilities));
@@ -1149,8 +1186,9 @@ fn add(slot: &Slot, records: &mut bind::Records, caps: &mut caps::DevmgrCaps) ->
         if hp::free_ranges(caps.apertures.spans(), slot, &mut free).is_err()
         {
             std::os::seraph::log!(
-                warn: "hotplug: bus {}:{}: no memory for the free ranges; nothing more added",
-                segment, bus
+                warn: "hotplug: bus {}:{}: functions not added, no memory for the free ranges",
+                segment,
+                bus
             );
             break;
         }
@@ -1174,8 +1212,9 @@ fn add(slot: &Slot, records: &mut bind::Records, caps: &mut caps::DevmgrCaps) ->
                 if func == 0
                 {
                     std::os::seraph::log!(
-                        warn: "hotplug: bus {}:{}: no function answers; nothing added",
-                        segment, bus
+                        warn: "hotplug: bus {}:{}: no function answers",
+                        segment,
+                        bus
                     );
                 }
             }
@@ -1196,18 +1235,27 @@ fn add(slot: &Slot, records: &mut bind::Records, caps: &mut caps::DevmgrCaps) ->
                     hp::Unplaced::NoRoom(r) => (r, "the slot's windows have no room for it"),
                 };
                 std::os::seraph::log!(
-                    warn: "hotplug: {}:{}:0.{} {:04x}:{:04x}: BAR {} not placed ({}); not \
-                           recorded, no driver",
-                    segment, bus, func, vendor, id, register, what
+                    warn: "hotplug: {}:{}:0.{} {:04x}:{:04x} not recorded, BAR {} not placed: {}",
+                    segment,
+                    bus,
+                    func,
+                    vendor,
+                    id,
+                    register,
+                    what
                 );
             }
             Some(hp::Found::NotProgrammed(device)) =>
             {
                 let (vendor, id) = at(&device);
                 std::os::seraph::log!(
-                    warn: "hotplug: {}:{}:0.{} {:04x}:{:04x}: BARs did not read back as written; \
-                           not recorded, no driver",
-                    segment, bus, func, vendor, id
+                    warn: "hotplug: {}:{}:0.{} {:04x}:{:04x} not recorded, BARs did not read back \
+                           as written",
+                    segment,
+                    bus,
+                    func,
+                    vendor,
+                    id
                 );
             }
         }
@@ -1253,9 +1301,13 @@ fn admit(
     )
     {
         std::os::seraph::log!(
-            warn: "hotplug: {}:{}:0.{} {:04x}:{:04x}: BAR pages not held ({:?}); not recorded, no \
-                   driver",
-            segment, bus, func, vendor, id, e
+            warn: "hotplug: {}:{}:0.{} {:04x}:{:04x} not recorded, BAR pages not held, err={:?}",
+            segment,
+            bus,
+            func,
+            vendor,
+            id,
+            e
         );
         return false;
     }
@@ -1277,8 +1329,12 @@ fn admit(
         Admission::Bridge =>
         {
             std::os::seraph::log!(
-                warn: "hotplug: {}:{}:0.{} {:04x}:{:04x} is a bridge; not descended into",
-                segment, bus, func, vendor, id
+                warn: "hotplug: {}:{}:0.{} {:04x}:{:04x} not descended into, a bridge",
+                segment,
+                bus,
+                func,
+                vendor,
+                id
             );
             false
         }
@@ -1286,8 +1342,13 @@ fn admit(
         {
             release(caps, spans);
             std::os::seraph::log!(
-                warn: "hotplug: {}:{}:0.{} {:04x}:{:04x} not recorded: {}",
-                segment, bus, func, vendor, id, hp::refusal(e)
+                warn: "hotplug: {}:{}:0.{} {:04x}:{:04x} not recorded, {}",
+                segment,
+                bus,
+                func,
+                vendor,
+                id,
+                hp::refusal(e)
             );
             false
         }
@@ -1368,10 +1429,7 @@ fn release(caps: &mut caps::DevmgrCaps, spans: &[(u64, u64)])
     }
     if kept > 0
     {
-        std::os::seraph::log!(
-            warn: "hotplug: {} held BAR spans not returned; they stay held",
-            kept
-        );
+        std::os::seraph::log!(warn: "hotplug: {} held BAR spans not returned", kept);
     }
 }
 
@@ -1423,9 +1481,12 @@ fn remove(
         Err((returned, error)) =>
         {
             std::os::seraph::log!(
-                warn: "hotplug: slot {}:{}:{}.{}: held BAR pages not all returned ({:?}); the \
-                       rest stay held",
-                s, b, d, f, error
+                warn: "hotplug: slot {}:{}:{}.{}: held BAR pages not all returned, err={:?}",
+                s,
+                b,
+                d,
+                f,
+                error
             );
             returned
         }
@@ -1459,8 +1520,8 @@ fn behind(slot: &Slot, records: &bind::Records, caps: &mut caps::DevmgrCaps) -> 
         {
             let (s, b, d, f) = slot.port;
             std::os::seraph::log!(
-                "hotplug: slot {}:{}:{}.{}: {}:{}:{}.{} {:04x}:{:04x} no longer reads as \
-                 recorded; its card is removed, and a card present then added",
+                "hotplug: slot {}:{}:{}.{}: card replaced, {}:{}:{}.{} {:04x}:{:04x} no longer \
+                 reads as recorded",
                 s,
                 b,
                 d,
@@ -1493,8 +1554,11 @@ fn with_function<R>(
     else
     {
         std::os::seraph::log!(
-            warn: "hotplug: {}:{}:{}.{}: no configuration page; not read",
-            segment, bus, dev, func
+            warn: "hotplug: {}:{}:{}.{}: not read, no configuration page",
+            segment,
+            bus,
+            dev,
+            func
         );
         return None;
     };

@@ -1119,7 +1119,7 @@ fn check_direct_map_below_image(info: &BootInfo, dm_base: u64)
         .checked_add(ceiling)
         .is_none_or(|end| end > info.kernel_virtual_base)
     {
-        crate::fatal("Phase 3: direct map would overlap the kernel image window");
+        crate::fatal("direct map would overlap the kernel image window");
     }
 }
 

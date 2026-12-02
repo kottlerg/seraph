@@ -810,7 +810,7 @@ fn dtb_fatal(phys: u64, err: &DtbError) -> !
             );
         }
     }
-    crate::fatal("Phase 3: BootInfo.device_tree names no valid FDT blob")
+    crate::fatal("BootInfo.device_tree names no valid FDT blob")
 }
 
 // ── Alignment utilities ───────────────────────────────────────────────────────

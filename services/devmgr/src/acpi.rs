@@ -489,18 +489,18 @@ impl AcpiService
         match facs_phys
         {
             Some(base) => std::os::seraph::log!(
-                "FACS at {:#x}: {}",
+                debug: "FACS at {:#x}: {}",
                 base,
                 if tables::acpi_region_holds(firmware, base)
                 {
-                    "in an ACPI region devmgr holds"
+                    "in a held ACPI region"
                 }
                 else
                 {
-                    "outside every ACPI region devmgr holds"
+                    "outside every held ACPI region"
                 }
             ),
-            None => std::os::seraph::log!("no FACS: the FADT names none"),
+            None => std::os::seraph::log!(debug: "FACS: none named by the FADT"),
         }
         Self {
             jobs,
@@ -689,7 +689,9 @@ impl AcpiService
             }
             Err(e) =>
             {
-                std::os::seraph::log!(warn: "SCI (SCI_INT {sci_int}, GSI {gsi}) not served: {e:?}");
+                std::os::seraph::log!(
+                    warn: "SCI not served, sci_int={sci_int} gsi={gsi} err={e:?}"
+                );
                 Reply::status(errors::NO_DEVICE)
             }
         }
@@ -813,7 +815,7 @@ impl AcpiService
             return false;
         };
         std::os::seraph::log!(
-            warn: "acpid: region {:?} {:#x}..{:#x} refused: it overlaps {:?} {:#x}..{:#x}",
+            warn: "acpid: region {:?} {:#x}..{:#x} refused, overlaps {:?} {:#x}..{:#x}",
             range.space,
             range.base,
             range.end,
@@ -900,7 +902,7 @@ impl AcpiService
             Err(CarveError::NotCovered) =>
             {
                 std::os::seraph::log!(
-                    warn: "acpid: memory {:#x}..{:#x} refused: no aperture devmgr holds covers it",
+                    warn: "acpid: memory {:#x}..{:#x} refused, no aperture covers it",
                     range.base,
                     range.end
                 );
@@ -917,7 +919,7 @@ impl AcpiService
         match self.bridges.push_osc(segment, bus, osc)
         {
             Some(Push::Kept) if osc.evaluated => std::os::seraph::log!(
-                "acpid: bridge {}:{} _OSC grants control {:#x} of {:#x} asked (status {:#x})",
+                debug: "acpid: bridge {}:{} _OSC control={:#x} asked={:#x} status={:#x}",
                 segment,
                 bus,
                 osc.control,
@@ -925,12 +927,12 @@ impl AcpiService
                 osc.status
             ),
             Some(Push::Kept) => std::os::seraph::log!(
-                "acpid: bridge {}:{} has no _OSC, or it failed: no native control granted",
+                debug: "acpid: bridge {}:{}: no native control, _OSC absent or failed",
                 segment,
                 bus
             ),
             Some(Push::Differs) => std::os::seraph::log!(
-                warn: "acpid: bridge {}:{} _OSC result differs from the first; the first is kept",
+                warn: "acpid: bridge {}:{} _OSC result differs from the first, first kept",
                 segment,
                 bus
             ),
@@ -962,7 +964,7 @@ impl AcpiService
             {
                 let checked = covered(&self.bridges).unwrap_or(0);
                 std::os::seraph::log!(
-                    "acpid: bridge {}:{} {} agree with {} boot functions; kept",
+                    debug: "acpid: bridge {}:{} {} agree with {} boot functions",
                     segment,
                     bus,
                     what,
@@ -974,7 +976,7 @@ impl AcpiService
             Some(Push::Differs) =>
             {
                 std::os::seraph::log!(
-                    warn: "acpid: bridge {}:{} {} differ from the first; the first is kept",
+                    warn: "acpid: bridge {}:{} {} differ from the first, first kept",
                     segment,
                     bus,
                     what
@@ -1054,7 +1056,7 @@ fn config(
         {
             let (segment, bus, dev, func) = function;
             std::os::seraph::log!(
-                warn: "acpid: configuration write at {:#x} of {}:{}:{}.{} refused (record {:?})",
+                warn: "acpid: configuration write at {:#x} of {}:{}:{}.{} refused, record={:?}",
                 offset,
                 segment,
                 bus,

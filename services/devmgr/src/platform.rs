@@ -267,9 +267,7 @@ pub fn read_tables(
         grant
     });
     appended.unwrap_or_else(|| {
-        std::os::seraph::log!(
-            warn: "no memory for the platform table's records; none added, nothing granted"
-        );
+        std::os::seraph::log!(warn: "platform table records not added: no memory");
         false
     })
 }
@@ -293,7 +291,7 @@ fn read_table(
     let Ok(entry) = core::str::from_utf8(entry)
     else
     {
-        std::os::seraph::log!(warn: "platform table: an entry not named in UTF-8; passed over");
+        std::os::seraph::log!(warn: "platform table: entry name not UTF-8");
         return None;
     };
     let path = format!("{PLATFORM_TABLES_PATH}/{entry}");
@@ -304,7 +302,7 @@ fn read_table(
     let Some(walked) = walked
     else
     {
-        std::os::seraph::log!(warn: "platform table {}: not opened; passed over", path);
+        std::os::seraph::log!(warn: "platform table {}: not opened", path);
         return None;
     };
     let data = match std::os::seraph::read_verified(
@@ -335,7 +333,7 @@ fn read_table(
         Ok(_) => None,
         Err(e) =>
         {
-            std::os::seraph::log!(warn: "platform table {}: rejected ({:?}); passed over", path, e);
+            std::os::seraph::log!(warn: "platform table {}: rejected, err={:?}", path, e);
             None
         }
     }
@@ -384,7 +382,7 @@ fn add(
     if added == Added::Full
     {
         std::os::seraph::log!(
-            warn: "platform record set full ({} records); a device is not recorded",
+            warn: "platform device not recorded: record set full at {} records",
             firmware::records::MAX_PLATFORM_RECORDS
         );
     }
@@ -429,17 +427,21 @@ fn log_record(index: usize, record: &firmware::records::PlatformRecord)
         {
             CrsResource::Mmio { base, size } =>
             {
-                std::os::seraph::log!(debug: "  mmio {:#x}+{:#x}", base, size);
+                std::os::seraph::log!(
+                    debug: "  mmio={:#x}..{:#x}",
+                    base,
+                    base.saturating_add(size)
+                );
             }
             CrsResource::IoPort { base, count } =>
             {
-                std::os::seraph::log!(debug: "  io {:#x}+{}", base, count);
+                std::os::seraph::log!(debug: "  io={:#x}..{:#x}", base, base.saturating_add(count));
             }
             CrsResource::Interrupt {
                 line, mode, isa, ..
             } =>
             {
-                std::os::seraph::log!(debug: "  irq {} mode {:#x} isa {}", line, mode, isa);
+                std::os::seraph::log!(debug: "  irq={} mode={:#x} isa={}", line, mode, isa);
             }
         }
     }

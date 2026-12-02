@@ -195,7 +195,7 @@ pub unsafe fn init_cspace_registry(alloc: &mut crate::mm::BuddyAllocator)
         chunks.checked_mul(core::mem::size_of::<AtomicPtr<registry::RegistryEntry>>())
     else
     {
-        crate::fatal("Phase 4: CSpace registry chunk table size overflows");
+        crate::fatal("CSpace registry chunk table size overflows");
     };
     let table = crate::sched::alloc_zeroed_slab::<AtomicPtr<registry::RegistryEntry>>(
         table_bytes,
@@ -210,7 +210,7 @@ pub unsafe fn init_cspace_registry(alloc: &mut crate::mm::BuddyAllocator)
         let Some(phys) = alloc.alloc(registry::REGISTRY_CHUNK_ORDER)
         else
         {
-            crate::fatal("Phase 4: buddy exhausted allocating the CSpace registry");
+            crate::fatal("buddy exhausted allocating the CSpace registry");
         };
         let entries = phys_to_virt(phys) as *mut registry::RegistryEntry;
         // SAFETY: the block is freshly allocated, owned by the registry for
@@ -219,7 +219,7 @@ pub unsafe fn init_cspace_registry(alloc: &mut crate::mm::BuddyAllocator)
         // the boot thread is alone.
         if unsafe { CSPACE_REGISTRY.install_chunk(entries) }.is_err()
         {
-            crate::fatal("Phase 4: CSpace registry chunk table full");
+            crate::fatal("CSpace registry chunk table full");
         }
     }
 }
@@ -979,7 +979,7 @@ fn reserve_init_backing(counts: &DescriptorCounts)
         {
             let page = alloc
                 .alloc(0)
-                .unwrap_or_else(|| crate::fatal("Phase 7: out of memory reserving init stack"));
+                .unwrap_or_else(|| crate::fatal("out of memory reserving init stack"));
             slot.store(page, core::sync::atomic::Ordering::Relaxed);
         }
 
@@ -990,7 +990,7 @@ fn reserve_init_backing(counts: &DescriptorCounts)
                 counts.modules,
                 init_protocol::INIT_MAX_NAMED_MODULES
             );
-            crate::fatal("Phase 7: more boot modules than INIT_MAX_NAMED_MODULES");
+            crate::fatal("more boot modules than INIT_MAX_NAMED_MODULES");
         }
         // Saturates: a saturated bound passes the ceiling check below.
         let bound = counts.bound(alloc.coalesced_extent_count().saturating_add(2));
@@ -1002,7 +1002,7 @@ fn reserve_init_backing(counts: &DescriptorCounts)
                 init_protocol::INIT_INFO_MAX_PAGES,
                 INIT_INFO_DESCRIPTOR_CAPACITY
             );
-            crate::fatal("Phase 7: boot descriptors exceed the InitInfo region ceiling");
+            crate::fatal("boot descriptors exceed the InitInfo region ceiling");
         }
         // At most INIT_INFO_MAX_PAGES (checked above: the capacity is the
         // ceiling's with a full name table), so the block's page count and
@@ -1012,7 +1012,7 @@ fn reserve_init_backing(counts: &DescriptorCounts)
         let order = block_pages.trailing_zeros() as usize;
         let info = alloc
             .alloc(order)
-            .unwrap_or_else(|| crate::fatal("Phase 7: out of memory reserving InitInfo block"));
+            .unwrap_or_else(|| crate::fatal("out of memory reserving InitInfo block"));
         let region_bytes = (pages as u64).saturating_mul(PAGE_BYTES);
         // The power of two at or above `pages` is never below it.
         let tail = (block_pages.saturating_sub(pages) as u64).saturating_mul(PAGE_BYTES);
@@ -1111,7 +1111,7 @@ pub(crate) fn init_stack_phys(i: usize) -> u64
     let Some(slot) = INIT_STACK_PHYS.get(i)
     else
     {
-        crate::fatal("Phase 9: init stack page index past INIT_STACK_PAGES");
+        crate::fatal("init stack page index past INIT_STACK_PAGES");
     };
     let phys = slot.swap(0, core::sync::atomic::Ordering::Relaxed);
     debug_assert!(phys != 0, "init stack page consumed before it was reserved");
@@ -1214,14 +1214,14 @@ pub(crate) unsafe fn drain_and_install_seed(counts: &DescriptorCounts) -> usize
             overflow.extents,
             descriptor_capacity()
         );
-        crate::fatal("Phase 7: drained RAM extents exceed the InitInfo descriptor capacity")
+        crate::fatal("drained RAM extents exceed the InitInfo descriptor capacity")
     });
 
     // The drain emitted `extent_count` <= `out.len()` extents (its contract).
     let Some(extents) = out.get_mut(..extent_count)
     else
     {
-        crate::fatal("Phase 7: drained RAM extents exceed the InitInfo descriptor capacity");
+        crate::fatal("drained RAM extents exceed the InitInfo descriptor capacity");
     };
 
     // The largest extent hosts the seed; every other extent is exposed
@@ -1229,7 +1229,7 @@ pub(crate) unsafe fn drain_and_install_seed(counts: &DescriptorCounts) -> usize
     let Some(seed) = extents.iter_mut().max_by_key(|d| d.aux1)
     else
     {
-        crate::fatal("Phase 7: no drained RAM extents to seed Memory caps");
+        crate::fatal("no drained RAM extents to seed Memory caps");
     };
     let (seed_base, seed_extent_size) = (seed.aux0, seed.aux1);
     let reserve = seed_reserve_bytes();
@@ -1241,7 +1241,7 @@ pub(crate) unsafe fn drain_and_install_seed(counts: &DescriptorCounts) -> usize
     )
     else
     {
-        crate::fatal("Phase 7: largest drained RAM extent too small to host the seed reserve");
+        crate::fatal("largest drained RAM extent too small to host the seed reserve");
     };
 
     // SAFETY: first and only call; single-threaded Phase 7.
@@ -2004,13 +2004,13 @@ fn mint_acpi_region_caps(
             cspace,
             MemRights::MAP,
             ptr,
-            "Phase 7: cannot allocate Memory capability for ACPI region",
+            "cannot allocate Memory capability for ACPI region",
         );
         extend_slot_run_or_fatal(
             &mut base,
             count,
             slot,
-            "Phase 7: ACPI region Memory caps are not in consecutive slots",
+            "ACPI region Memory caps are not in consecutive slots",
         );
         record(CapDescriptor {
             slot: u64::from(slot),
@@ -2141,7 +2141,7 @@ fn populate_cspace(
         let Some(extents) = unsafe { descriptor_slots_mut() }.get_mut(..ram_extents)
         else
         {
-            crate::fatal("Phase 7: drained RAM extents exceed the InitInfo descriptor capacity");
+            crate::fatal("drained RAM extents exceed the InitInfo descriptor capacity");
         };
         complete_extent_descriptors(extents, |cap_base, cap_size| {
             let ptr = mint_phase7_body(MemoryObject {
@@ -2166,13 +2166,13 @@ fn populate_cspace(
                 cspace,
                 MemRights::BOOT_RAM,
                 ptr,
-                "Phase 7: cannot allocate Memory capability for usable memory",
+                "cannot allocate Memory capability for usable memory",
             );
             extend_slot_run_or_fatal(
                 &mut memory_base,
                 memory_count,
                 slot,
-                "Phase 7: RAM Memory caps are not in consecutive slots",
+                "RAM Memory caps are not in consecutive slots",
             );
             note_owns_memory_minted(cap_size);
             // One per inserted cap, so the CSpace's slot count bounds it.
@@ -2225,13 +2225,13 @@ fn populate_cspace(
             cspace,
             MemRights::BOOT_RAM,
             ptr,
-            "Phase 7: cannot allocate Memory capability for usable memory",
+            "cannot allocate Memory capability for usable memory",
         );
         extend_slot_run_or_fatal(
             &mut memory_base,
             memory_count,
             slot,
-            "Phase 7: RAM Memory caps are not in consecutive slots",
+            "RAM Memory caps are not in consecutive slots",
         );
         push_descriptor(
             &mut desc_count,
@@ -2270,13 +2270,13 @@ fn populate_cspace(
             cspace,
             MmioRights::MAP | MmioRights::WRITE,
             ptr,
-            "Phase 7: cannot allocate Mmio capability for console UART",
+            "cannot allocate Mmio capability for console UART",
         );
         extend_slot_run_or_fatal(
             &mut hw_cap_base,
             hw_cap_count,
             slot,
-            "Phase 7: hardware caps are not in consecutive slots",
+            "hardware caps are not in consecutive slots",
         );
         hw_cap_count = hw_cap_count.saturating_add(1);
         push_descriptor(
@@ -2298,13 +2298,13 @@ fn populate_cspace(
             cspace,
             MmioRights::MAP | MmioRights::WRITE,
             ptr,
-            "Phase 7: cannot allocate Mmio capability for aperture",
+            "cannot allocate Mmio capability for aperture",
         );
         extend_slot_run_or_fatal(
             &mut hw_cap_base,
             hw_cap_count,
             slot,
-            "Phase 7: hardware caps are not in consecutive slots",
+            "hardware caps are not in consecutive slots",
         );
         push_descriptor(
             &mut desc_count,
@@ -2332,7 +2332,7 @@ fn populate_cspace(
         cspace,
         SchedRights::NONE,
         ptr,
-        "Phase 7: cannot allocate SchedControl capability",
+        "cannot allocate SchedControl capability",
     );
     push_descriptor(
         &mut desc_count,
@@ -2363,7 +2363,7 @@ fn populate_cspace(
         cspace,
         IrqRights::NOTIFY | IrqRights::MINT,
         irq_ptr,
-        "Phase 7: cannot allocate root Interrupt range capability",
+        "cannot allocate root Interrupt range capability",
     );
     push_descriptor(
         &mut desc_count,
@@ -2394,7 +2394,7 @@ fn populate_cspace(
             cspace,
             MemRights::MAP,
             ptr,
-            "Phase 7: cannot allocate Memory capability for ACPI RSDP page",
+            "cannot allocate Memory capability for ACPI RSDP page",
         );
         push_descriptor(
             &mut desc_count,
@@ -2423,7 +2423,7 @@ fn populate_cspace(
             cspace,
             MemRights::MAP,
             ptr,
-            "Phase 7: cannot allocate Memory capability for DTB blob",
+            "cannot allocate Memory capability for DTB blob",
         );
         push_descriptor(
             &mut desc_count,
@@ -2483,7 +2483,7 @@ fn populate_cspace(
             cspace,
             IoPortRights::USE,
             ptr,
-            "Phase 7: cannot allocate root IoPort capability",
+            "cannot allocate root IoPort capability",
         );
         push_descriptor(
             &mut desc_count,
@@ -2513,7 +2513,7 @@ fn populate_cspace(
                 | SbiRights::BASE
                 | SbiRights::DBCN,
             ptr,
-            "Phase 7: cannot allocate SbiControl capability",
+            "cannot allocate SbiControl capability",
         );
         push_descriptor(
             &mut desc_count,
@@ -2542,7 +2542,7 @@ fn populate_cspace(
         cspace,
         EntropyRights::CONTRIBUTE,
         ptr,
-        "Phase 7: cannot allocate EntropyControl capability",
+        "cannot allocate EntropyControl capability",
     );
     push_descriptor(
         &mut desc_count,
@@ -2565,7 +2565,7 @@ fn populate_cspace(
         cspace,
         KlogRights::READ,
         ptr,
-        "Phase 7: cannot allocate KernelLog capability",
+        "cannot allocate KernelLog capability",
     );
     push_descriptor(
         &mut desc_count,
@@ -2590,7 +2590,7 @@ fn populate_cspace(
         cspace,
         PmuRights::CONFIGURE,
         ptr,
-        "Phase 7: cannot allocate PmuControl capability",
+        "cannot allocate PmuControl capability",
     );
     push_descriptor(
         &mut desc_count,
@@ -2671,7 +2671,7 @@ fn mint_module_memory_caps(cspace: &mut CSpace, boot_info: &BootInfo, layout: &m
         let Some((aligned_base, rounded_size)) = page_span(module.physical_base, module.size)
         else
         {
-            crate::fatal("Phase 7: a boot module passes the end of the address space");
+            crate::fatal("a boot module passes the end of the address space");
         };
 
         // Register the module's pages as managed-but-not-free so the buddy's
@@ -2723,7 +2723,7 @@ fn mint_module_memory_caps(cspace: &mut CSpace, boot_info: &BootInfo, layout: &m
             cspace,
             MemRights::BOOT_RAM,
             ptr,
-            "Phase 7: cannot allocate Memory capability for boot module",
+            "cannot allocate Memory capability for boot module",
         );
         note_owns_memory_minted(rounded_size);
         push_descriptor(
@@ -2742,7 +2742,7 @@ fn mint_module_memory_caps(cspace: &mut CSpace, boot_info: &BootInfo, layout: &m
         let Some(name) = names.get_mut(name_count as usize)
         else
         {
-            crate::fatal("Phase 7: more boot modules than the InitInfo name table holds");
+            crate::fatal("more boot modules than the InitInfo name table holds");
         };
         *name = init_protocol::InitModuleName {
             slot: u64::from(slot),
@@ -2867,11 +2867,8 @@ impl ReclaimPass
     {
         match self
         {
-            Self::Phase7 => "Phase 7: cannot allocate Memory capability for reclaimed boot scratch",
-            Self::Late =>
-            {
-                "Phase 8: cannot allocate Memory capability for late-reclaimed boot scratch"
-            }
+            Self::Phase7 => "cannot allocate Memory capability for reclaimed boot scratch",
+            Self::Late => "cannot allocate Memory capability for late-reclaimed boot scratch",
         }
     }
 }
@@ -3105,7 +3102,7 @@ pub(crate) unsafe fn scrub_reclaim_ranges(boot_info_phys: u64)
     }
     if count > MAX_RECLAIM_RANGES
     {
-        crate::fatal("Phase 9: reclaim_ranges count exceeds MAX_RECLAIM_RANGES");
+        crate::fatal("reclaim_ranges count exceeds MAX_RECLAIM_RANGES");
     }
 
     let array_phys = slice.entries as u64;
@@ -3119,7 +3116,7 @@ pub(crate) unsafe fn scrub_reclaim_ranges(boot_info_phys: u64)
         .and_then(|end| end.checked_next_multiple_of(PAGE_BYTES))
     else
     {
-        crate::fatal("Phase 9: the reclaim array passes the end of the address space");
+        crate::fatal("the reclaim array passes the end of the address space");
     };
     let mut span_covered = [false; RECLAIM_ARRAY_MAX_SPAN_PAGES];
     let entries = phys_to_virt(array_phys) as *const ReclaimRange;
@@ -3173,7 +3170,7 @@ unsafe fn scrub_outside_span(
     let Some(hi) = lo.checked_add(u64::from(range.page_count).saturating_mul(PAGE_BYTES))
     else
     {
-        crate::fatal("Phase 9: a reclaim range passes the end of the address space");
+        crate::fatal("a reclaim range passes the end of the address space");
     };
     let (outside, inside) = split_around_span(lo, hi, span_lo, span_hi);
     for (start, end) in outside

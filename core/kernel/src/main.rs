@@ -359,11 +359,11 @@ pub extern "C" fn kernel_entry(boot_info: *const BootInfo) -> !
         {}
         Err(mm::paging::BootTableError::NoTableCarve) =>
         {
-            fatal("Phase 3: no free RAM range holds the page-table carve");
+            fatal("no free RAM range holds the page-table carve");
         }
         Err(mm::paging::BootTableError::OutOfFrames) =>
         {
-            fatal("Phase 3: boot page-table frames exhausted");
+            fatal("boot page-table frames exhausted");
         }
     }
 
@@ -1078,7 +1078,7 @@ unsafe fn kernel_entry_post_rebase(
 
         if init_image.segment_count == 0 || init_image.entry_point == 0
         {
-            fatal("Phase 9: init image missing or has no entry point");
+            fatal("init image missing or has no entry point");
         }
 
         // PIE init (#39): draw the load bias, relocate the image in place
@@ -1122,7 +1122,7 @@ unsafe fn kernel_entry_post_rebase(
             // image; its data lives in bootloader-loaded memory accessible via
             // the direct physical map (Phase 3).
             unsafe { init_as.map_segment(seg) }
-                .unwrap_or_else(|()| fatal("Phase 9: failed to map init segment"));
+                .unwrap_or_else(|()| fatal("failed to map init segment"));
         }
         // The bootloader loaded init's segments, and the PIE rebase above
         // relocated them, through data stores; instruction fetch on every hart
@@ -1139,12 +1139,12 @@ unsafe fn kernel_entry_post_rebase(
 
             // SAFETY: ROOT_CSPACE initialized in Phase 7, still owned by kernel
             // (not yet transferred to init); single-threaded boot phase.
-            let cs = unsafe { cap::root_cspace_mut() }
-                .unwrap_or_else(|| fatal("Phase 9: ROOT_CSPACE missing"));
+            let cs =
+                unsafe { cap::root_cspace_mut() }.unwrap_or_else(|| fatal("ROOT_CSPACE missing"));
 
             let aspace_slot = cs
                 .insert_cap_typed(AsRights::MAP | AsRights::READ, init_as_obj_nn)
-                .unwrap_or_else(|_| fatal("Phase 9: cannot insert init AddressSpace cap"));
+                .unwrap_or_else(|_| fatal("cannot insert init AddressSpace cap"));
 
             // Memory caps for each init segment (phys base + size + permissions).
             // Minted reclaimable: full byte ledger + `owns_memory = true` +
@@ -1186,7 +1186,7 @@ unsafe fn kernel_entry_post_rebase(
                 let size_aligned = in_page_off
                     .checked_add(seg.size)
                     .and_then(|bytes| bytes.checked_next_multiple_of(PAGE_BYTES))
-                    .unwrap_or_else(|| fatal("Phase 9: an init segment's size wraps"));
+                    .unwrap_or_else(|| fatal("an init segment's size wraps"));
                 // SAFETY: segment phys range is disjoint from buddy
                 // free list (excluded in `core/kernel/src/mm/init.rs` `collect_exclusions`)
                 // and from boot module ranges; single-threaded boot.
@@ -1210,7 +1210,7 @@ unsafe fn kernel_entry_post_rebase(
                 });
                 let slot = cs
                     .insert_cap_typed(rights, fo_nn)
-                    .unwrap_or_else(|_| fatal("Phase 9: cannot insert init segment Memory cap"));
+                    .unwrap_or_else(|_| fatal("cannot insert init segment Memory cap"));
                 cap::note_owns_memory_minted(size_aligned);
                 #[expect(
                     clippy::cast_possible_truncation,
@@ -1220,7 +1220,7 @@ unsafe fn kernel_entry_post_rebase(
                     &mut seg_base,
                     i as u32,
                     slot.get(),
-                    "Phase 9: init segment Memory caps are not in consecutive slots",
+                    "init segment Memory caps are not in consecutive slots",
                 );
             }
             kprintln!(
@@ -1278,7 +1278,7 @@ unsafe fn kernel_entry_post_rebase(
             if let Err(defect) = boot_device_in.check()
             {
                 kprintln!("Phase 9: BootInfo.boot_device: {}", defect.as_str());
-                fatal("Phase 9: malformed BootInfo.boot_device");
+                fatal("malformed BootInfo.boot_device");
             }
             let init_boot_device = init_protocol::InitBootDevice {
                 flags: boot_device_in.flags,
@@ -1331,19 +1331,15 @@ unsafe fn kernel_entry_post_rebase(
             let descriptors_offset = descriptors_offset as u32;
             for pg in 0..info_pages
             {
-                let phys = pages_above(block_phys, pg, "Phase 9: InitInfo extent wraps");
-                let map_va = pages_above(
-                    init_layout.init_info_va,
-                    pg,
-                    "Phase 9: InitInfo window wraps",
-                );
+                let phys = pages_above(block_phys, pg, "InitInfo extent wraps");
+                let map_va = pages_above(init_layout.init_info_va, pg, "InitInfo window wraps");
                 // SAFETY: init_as_ptr is the AddressSpace retyped above, which
                 // nothing frees or reaches mutably during Phase 9.
                 let init_as = unsafe { &*init_as_ptr };
                 // SAFETY: map_va lies in init's InitInfo window, in the user
                 // half; phys is a page of the contiguous extent.
                 unsafe { init_as.map_page(map_va, phys, flags) }
-                    .unwrap_or_else(|()| fatal("Phase 9: failed to map InitInfo page"));
+                    .unwrap_or_else(|()| fatal("failed to map InitInfo page"));
             }
             let info_base = mm::paging::phys_to_virt(block_phys) as *mut u8;
 
@@ -1397,11 +1393,11 @@ unsafe fn kernel_entry_post_rebase(
             // (RETYPE + owns_memory=true + full ledger).
             // SAFETY: ROOT_CSPACE initialised in Phase 7; single-threaded boot.
             let cs = unsafe { cap::root_cspace_mut() }
-                .unwrap_or_else(|| fatal("Phase 9: ROOT_CSPACE missing for InitInfo mint"));
+                .unwrap_or_else(|| fatal("ROOT_CSPACE missing for InitInfo mint"));
             let mut info_memory_base_slot: u32 = 0;
             for pg in 0..info_pages
             {
-                let phys = pages_above(block_phys, pg, "Phase 9: InitInfo extent wraps");
+                let phys = pages_above(block_phys, pg, "InitInfo extent wraps");
                 // No register_owned_range: these pages came from the buddy
                 // (reserved at Phase 7), so they are already in `total_pages`.
                 // `register_owned_range` would double-count.
@@ -1429,7 +1425,7 @@ unsafe fn kernel_entry_post_rebase(
                 // fails the consumer's fault.
                 let slot = cs
                     .insert_cap_typed(MemRights::BOOT_RAM, fo_nn)
-                    .unwrap_or_else(|_| fatal("Phase 9: cannot insert InitInfo Memory cap"));
+                    .unwrap_or_else(|_| fatal("cannot insert InitInfo Memory cap"));
                 cap::note_owns_memory_minted(mm::PAGE_SIZE as u64);
                 #[expect(
                     clippy::cast_possible_truncation,
@@ -1439,7 +1435,7 @@ unsafe fn kernel_entry_post_rebase(
                     &mut info_memory_base_slot,
                     pg as u32,
                     slot.get(),
-                    "Phase 9: InitInfo Memory caps are not in consecutive slots",
+                    "InitInfo Memory caps are not in consecutive slots",
                 );
             }
 
@@ -1492,7 +1488,7 @@ unsafe fn kernel_entry_post_rebase(
 
             // SAFETY: ROOT_CSPACE initialised in Phase 7; single-threaded boot.
             let cs = unsafe { cap::root_cspace_mut() }
-                .unwrap_or_else(|| fatal("Phase 9: ROOT_CSPACE missing for stack mint"));
+                .unwrap_or_else(|| fatal("ROOT_CSPACE missing for stack mint"));
 
             let mut base_slot: u32 = 0;
             // Page `i` lies `i + 1` pages below the stack top.
@@ -1512,7 +1508,7 @@ unsafe fn kernel_entry_post_rebase(
 
                 virt = virt
                     .checked_sub(PAGE_BYTES)
-                    .unwrap_or_else(|| fatal("Phase 9: init stack window wraps"));
+                    .unwrap_or_else(|| fatal("init stack window wraps"));
                 // SAFETY: init_as_ptr is the AddressSpace retyped above, which
                 // nothing frees or reaches mutably during Phase 9.
                 let init_as = unsafe { &*init_as_ptr };
@@ -1520,7 +1516,7 @@ unsafe fn kernel_entry_post_rebase(
                 unsafe {
                     init_as
                         .map_page(virt, phys, rw_flags)
-                        .unwrap_or_else(|()| fatal("Phase 9: failed to map init stack page"));
+                        .unwrap_or_else(|()| fatal("failed to map init stack page"));
                 }
 
                 // Mint a reclaimable Memory cap covering this page.
@@ -1550,7 +1546,7 @@ unsafe fn kernel_entry_post_rebase(
                 // satisfy a downstream RX map and fails the consumer's fault.
                 let slot = cs
                     .insert_cap_typed(MemRights::BOOT_RAM, fo_nn)
-                    .unwrap_or_else(|_| fatal("Phase 9: cannot insert init stack Memory cap"));
+                    .unwrap_or_else(|_| fatal("cannot insert init stack Memory cap"));
                 cap::note_owns_memory_minted(mm::PAGE_SIZE as u64);
                 #[expect(
                     clippy::cast_possible_truncation,
@@ -1560,7 +1556,7 @@ unsafe fn kernel_entry_post_rebase(
                     &mut base_slot,
                     i as u32,
                     slot.get(),
-                    "Phase 9: init stack Memory caps are not in consecutive slots",
+                    "init stack Memory caps are not in consecutive slots",
                 );
             }
             // The `STACK_GUARD_PAGES` guard pages below the stack are left
@@ -1641,7 +1637,7 @@ unsafe fn kernel_entry_post_rebase(
             let bytes = sched::thread_slot::thread_slot_bytes();
             let seed = cap::seed_memory_ref();
             let offset = cap::retype::retype_allocate(seed, bytes)
-                .unwrap_or_else(|_| fatal("Phase 9: SEED too small for init Thread slab"));
+                .unwrap_or_else(|_| fatal("SEED too small for init Thread slab"));
             // The slab's `bytes` lie inside SEED's range, so neither its base
             // nor any offset into it below wraps.
             let block_phys = seed.base.wrapping_add(offset);
@@ -1672,7 +1668,7 @@ unsafe fn kernel_entry_post_rebase(
                 (unsafe { mm::stack_guard::hole(block_phys, init_shadow_phys) })
             else
             {
-                fatal("Phase 9: cannot unmap init's kernel stack guard page");
+                fatal("cannot unmap init's kernel stack guard page");
             };
             let kstack_top = block_virt.wrapping_add(sched::thread_slot::WRAPPER_OFFSET);
             let stack_floor = block_virt.wrapping_add(sched::thread_slot::STACK_OFFSET);
@@ -1849,9 +1845,9 @@ unsafe fn kernel_entry_post_rebase(
 
             // SAFETY: ROOT_CSPACE initialized in Phase 7; single-threaded boot.
             let cs = unsafe { cap::root_cspace_mut() }
-                .unwrap_or_else(|| fatal("Phase 9: ROOT_CSPACE missing for Thread cap"));
+                .unwrap_or_else(|| fatal("ROOT_CSPACE missing for Thread cap"));
             cs.insert_cap_typed(ThreadRights::CONTROL, init_thread_obj_nn)
-                .unwrap_or_else(|_| fatal("Phase 9: cannot insert init Thread cap"))
+                .unwrap_or_else(|_| fatal("cannot insert init Thread cap"))
                 .get()
         };
 
@@ -1869,10 +1865,10 @@ unsafe fn kernel_entry_post_rebase(
 
             // SAFETY: ROOT_CSPACE initialized in Phase 7; single-threaded boot.
             let cs = unsafe { cap::root_cspace_mut() }
-                .unwrap_or_else(|| fatal("Phase 9: ROOT_CSPACE missing for CSpace cap"));
+                .unwrap_or_else(|| fatal("ROOT_CSPACE missing for CSpace cap"));
             let cs_kobj_ptr: *mut CSpaceKernelObject = cs
                 .kobj_ptr()
-                .unwrap_or_else(|| fatal("Phase 9: ROOT_CSPACE wrapper not wired"));
+                .unwrap_or_else(|| fatal("ROOT_CSPACE wrapper not wired"));
             // SAFETY: cs_kobj_ptr is in-place inside the SEED slab; header at offset 0.
             let cs_nn = unsafe { NonNull::new_unchecked(cs_kobj_ptr.cast::<KernelObjectHeader>()) };
             // The self-cap takes over the CSpace's creation reference, the
@@ -1890,7 +1886,7 @@ unsafe fn kernel_entry_post_rebase(
                 CsRights::INSERT | CsRights::DELETE | CsRights::DERIVE,
                 cs_nn,
             )
-            .unwrap_or_else(|_| fatal("Phase 9: cannot insert init CSpace cap"))
+            .unwrap_or_else(|_| fatal("cannot insert init CSpace cap"))
             .get()
         };
 
@@ -1921,7 +1917,7 @@ unsafe fn kernel_entry_post_rebase(
         let init_cspace_ptr = unsafe { cap::take_root_cspace() };
         if init_cspace_ptr.is_null()
         {
-            fatal("Phase 9: ROOT_CSPACE missing");
+            fatal("ROOT_CSPACE missing");
         }
         // SAFETY: init_cspace_ptr is non-null (checked above) and names the
         // root CSpace, wired in Phase 7 and held by init's self-cap.
@@ -2222,7 +2218,7 @@ fn init_segments(image: &boot_protocol::InitImage) -> &[boot_protocol::InitSegme
     image
         .segments
         .get(..image.segment_count as usize)
-        .unwrap_or_else(|| fatal("Phase 9: init segment count exceeds the segment table"))
+        .unwrap_or_else(|| fatal("init segment count exceeds the segment table"))
 }
 
 /// The address `pages` pages above `base`, inside a span the kernel reserved;
@@ -2271,14 +2267,14 @@ fn pie_rebase_init_image(mut image: boot_protocol::InitImage) -> boot_protocol::
         let Some(seg_end) = seg.virt_addr.checked_add(seg.size)
         else
         {
-            fatal("Phase 9: PIE init segment wraps the address space");
+            fatal("PIE init segment wraps the address space");
         };
         span_min = span_min.min(seg.virt_addr);
         span_end = span_end.max(seg_end);
     }
     if !process_layout::validate_image_placement(bias, span_min, span_end)
     {
-        fatal("Phase 9: PIE init image placement invalid");
+        fatal("PIE init image placement invalid");
     }
 
     match mm::init_reloc::apply(segments, bias, image.rela_phys, image.rela_size)
@@ -2291,7 +2287,7 @@ fn pie_rebase_init_image(mut image: boot_protocol::InitImage) -> boot_protocol::
     // the image zone, so no segment's sum wraps; the entry point is not
     // placement-checked, so its sum can. Every sum is checked, and a wrap
     // halts the boot.
-    let overflow = "Phase 9: PIE init bias wraps the address space";
+    let overflow = "PIE init bias wraps the address space";
     let count = segments.len();
     for seg in image.segments.iter_mut().take(count)
     {
@@ -2440,7 +2436,7 @@ fn check_stack_guards(cpu_count: usize)
 {
     if mm::paging::handoff_guard_phys().is_some_and(mm::stack_guard::is_mapped)
     {
-        fatal("Phase 8: the handoff stack's guard page is mapped");
+        fatal("the handoff stack's guard page is mapped");
     }
     for cpu in 0..cpu_count
     {
@@ -2453,7 +2449,7 @@ fn check_stack_guards(cpu_count: usize)
             .wrapping_sub(PAGE_BYTES);
         if mm::stack_guard::is_mapped(guard)
         {
-            fatal("Phase 8: an idle stack's guard page is mapped");
+            fatal("an idle stack's guard page is mapped");
         }
     }
     #[cfg(target_arch = "riscv64")]

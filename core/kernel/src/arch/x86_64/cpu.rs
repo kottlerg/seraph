@@ -487,11 +487,11 @@ pub unsafe fn enable_smep_smap()
     let umip_present = (ecx >> 2) & 1 != 0;
     if !smep_present
     {
-        crate::fatal("SMEP not supported by CPU — required");
+        crate::fatal("SMEP not supported by CPU");
     }
     if !smap_present
     {
-        crate::fatal("SMAP not supported by CPU — required");
+        crate::fatal("SMAP not supported by CPU");
     }
     // Bit 20 = SMEP, bit 21 = SMAP.
     let mut cr4 = (read_cr4() & !CR4_USER_CONTROLS_DENIED) | (1 << 20) | (1 << 21);
@@ -703,81 +703,63 @@ pub unsafe fn verify_baseline()
         // x86-64-v3 instruction baseline.
         (
             basic & (1 << 28) != 0,
-            "AVX not supported by CPU — required (x86-64-v3)",
+            "AVX not supported by CPU, required by x86-64-v3",
         ),
         (
             structured & (1 << 5) != 0,
-            "AVX2 not supported by CPU — required (x86-64-v3)",
+            "AVX2 not supported by CPU, required by x86-64-v3",
         ),
         (
             basic & (1 << 12) != 0,
-            "FMA not supported by CPU — required (x86-64-v3)",
+            "FMA not supported by CPU, required by x86-64-v3",
         ),
         (
             structured & (1 << 3) != 0,
-            "BMI1 not supported by CPU — required (x86-64-v3)",
+            "BMI1 not supported by CPU, required by x86-64-v3",
         ),
         (
             structured & (1 << 8) != 0,
-            "BMI2 not supported by CPU — required (x86-64-v3)",
+            "BMI2 not supported by CPU, required by x86-64-v3",
         ),
         (
             basic & (1 << 22) != 0,
-            "MOVBE not supported by CPU — required (x86-64-v3)",
+            "MOVBE not supported by CPU, required by x86-64-v3",
         ),
         (
             basic & (1 << 29) != 0,
-            "F16C not supported by CPU — required (x86-64-v3)",
+            "F16C not supported by CPU, required by x86-64-v3",
         ),
         (
             basic & (1 << 23) != 0,
-            "POPCNT not supported by CPU — required (x86-64-v3)",
+            "POPCNT not supported by CPU, required by x86-64-v3",
         ),
         (
             basic & (1 << 13) != 0,
-            "CMPXCHG16B not supported by CPU — required (x86-64-v3)",
+            "CMPXCHG16B not supported by CPU, required by x86-64-v3",
         ),
         (
             ext.2 & (1 << 5) != 0,
-            "LZCNT not supported by CPU — required (x86-64-v3)",
+            "LZCNT not supported by CPU, required by x86-64-v3",
         ),
         (
             basic & (1 << 26) != 0,
-            "XSAVE not supported by CPU — required (x86-64-v3)",
+            "XSAVE not supported by CPU, required by x86-64-v3",
         ),
         // Privilege and W^X substrate.
-        (
-            ext.3 & (1 << 29) != 0,
-            "long mode not supported by CPU — required",
-        ),
-        (
-            ext.3 & (1 << 11) != 0,
-            "SYSCALL not supported by CPU — required",
-        ),
-        (ext.3 & (1 << 20) != 0, "NX not supported by CPU — required"),
+        (ext.3 & (1 << 29) != 0, "long mode not supported by CPU"),
+        (ext.3 & (1 << 11) != 0, "SYSCALL not supported by CPU"),
+        (ext.3 & (1 << 20) != 0, "NX not supported by CPU"),
         // Supervisor isolation.
-        (
-            structured & (1 << 7) != 0,
-            "SMEP not supported by CPU — required",
-        ),
-        (
-            structured & (1 << 20) != 0,
-            "SMAP not supported by CPU — required",
-        ),
+        (structured & (1 << 7) != 0, "SMEP not supported by CPU"),
+        (structured & (1 << 20) != 0, "SMAP not supported by CPU"),
         // Topology enumeration.
         (
             max_leaf >= 0x0B,
-            "CPUID topology leaf 0x0B not supported by CPU — required",
+            "CPUID topology leaf 0x0B not supported by CPU",
         ),
         // Hardware entropy sources.
-        (
-            basic & (1 << 30) != 0,
-            "RDRAND not supported by CPU — required",
-        ),
-        (
-            structured & (1 << 18) != 0,
-            "RDSEED not supported by CPU — required",
-        ),
+        (basic & (1 << 30) != 0, "RDRAND not supported by CPU"),
+        (structured & (1 << 18) != 0, "RDSEED not supported by CPU"),
     ];
     for (present, feature) in checks
     {

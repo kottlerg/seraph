@@ -39,8 +39,8 @@ use syscall::{
     memory_split, mmio_map, system_info, thread_bind_notification,
 };
 use syscall_abi::{
-    CAP_INFO_MEMORY_AVAILABLE, CAP_INFO_MEMORY_SIZE, CAP_INFO_SOLE_REFERENCE, MAP_WRITABLE,
-    PAGE_SIZE, RIGHTS_ALL, SystemInfoType,
+    CAP_INFO_MEMORY_AVAILABLE, CAP_INFO_MEMORY_SIZE, CAP_INFO_SOLE_REFERENCE,
+    CSPACE_IPC_RECV_RESERVE, MAP_WRITABLE, PAGE_SIZE, RIGHTS_ALL, SystemInfoType,
 };
 
 use crate::latency::{self, Bracket, Call, Measured};
@@ -80,11 +80,13 @@ const MAPPED_ASPACE_PAGES: u64 = MAPPED_TABLES + 16;
 /// Mappings of the `Mmio` case's object into its bulk address space at its
 /// first attempt, each a record the withdrawal visits a window apart.
 const BULK_MAPPINGS: u64 = 1024;
-/// The most bulk mappings a later attempt of the `Mmio` case makes, 64 times
+/// The most bulk mappings a later attempt of the `Mmio` case makes, 8 times
 /// [`BULK_MAPPINGS`]: an attempt inside which no probe was acknowledged grows
 /// the next one's withdrawal until the call outlasts the probe's delay
-/// (`latency::attempt_growing`).
-const MOST_BULK_MAPPINGS: u64 = 64 * BULK_MAPPINGS;
+/// (`latency::attempt_growing`). Each map scans the object's records, so a
+/// fixture's setup grows with the square of its mappings: 64 times the first
+/// attempt's at this ceiling.
+const MOST_BULK_MAPPINGS: u64 = 8 * BULK_MAPPINGS;
 /// Pages of the `Mmio` case's bulk address space beyond one page table per
 /// [`REGION_PAGES`] of its mappings: the tables above them and the pool's
 /// spare.
@@ -262,7 +264,11 @@ fn cascade_once(ctx: &TestContext, endpoints: u64) -> Result<Measured, &'static 
     // the `CSpace`, and with it every endpoint, is gone.
     let piece = Piece::split(ctx, endpoint_piece_pages(endpoints)?)?;
     let whole = available(piece.cap)?;
-    let pages = crate::cspace_geometry::pages_to_cover(endpoints).saturating_add(1);
+    // Each move keeps the receive reserve free after it, and page 0 of the
+    // donation is the CSpace's wrapper.
+    let pages =
+        crate::cspace_geometry::pages_to_cover(endpoints.saturating_add(CSPACE_IPC_RECV_RESERVE))
+            .saturating_add(1);
     let mut dying = Owned(
         cap_create_cspace(ctx.memory_base, 0, pages)
             .map_err(|_| "teardown_windows::cascade: create the dying CSpace failed")?,

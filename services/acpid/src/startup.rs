@@ -241,7 +241,7 @@ fn load(devmgr: &Devmgr, aspace: u64) -> Option<(Namespace, usize)>
             Err(CallError::Status(devmgr_errors::NO_DEVICE)) => break,
             Err(e) =>
             {
-                std::os::seraph::log!(warn: "SSDT {index} not served: {e:?}");
+                std::os::seraph::log!(warn: "SSDT {index} not served, {e}");
                 break;
             }
         }
@@ -453,7 +453,7 @@ fn report(result: Result<(), CallError>, at: &str, what: &str)
         {
             std::os::seraph::log!(warn: "{at}: devmgr refused the {what}");
         }
-        Err(e) => std::os::seraph::log!(warn: "{at}: push of the {what} failed: {e:?}"),
+        Err(e) => std::os::seraph::log!(warn: "{at}: push of the {what} failed, {e}"),
     }
 }
 

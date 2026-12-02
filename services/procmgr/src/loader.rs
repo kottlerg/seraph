@@ -317,7 +317,7 @@ pub(crate) unsafe fn load_elf_segment_into_child(
             Err(code) =>
             {
                 std::os::seraph::log!(
-                    warn: "elf segment: page alloc refused: code={code:#x} vaddr={:#x}",
+                    warn: "elf segment: page alloc refused: code={code} vaddr={:#x}",
                     first_page_vaddr.saturating_add(i.saturating_mul(PAGE_SIZE))
                 );
                 return Err(code);
@@ -406,8 +406,7 @@ pub(crate) unsafe fn load_elf_segment_into_child(
         if let Err(e) = mapped
         {
             std::os::seraph::log!(
-                warn: "elf segment: map failed: err={:#x} vaddr={:#x}",
-                e,
+                warn: "elf segment: map failed: err={e} vaddr={:#x}",
                 page_vaddr
             );
             return Err(procmgr_errors::MAP_FAILED);

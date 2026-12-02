@@ -118,7 +118,7 @@ pub fn start()
 fn decline_loop(ep: u64, wake: u64) -> !
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
-    let mut guard = ipc::recv_guard::RecvGuard::new(crate::recv_diag);
+    let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
     let mut slot = Reply::new();
     loop
     {

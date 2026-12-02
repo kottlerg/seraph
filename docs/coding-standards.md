@@ -522,6 +522,9 @@ message's literal shows by itself
 
 - A message MUST report one event: what happened, to what, and the values needed to act on it,
   and nothing else.
+- A report of one event that takes several lines (a register dump, a crash report, a scheduler
+  dump) states the event on its first line; each later line carries only values of it, as
+  `key=value`, and the rules on what a message reports apply to the report as a whole.
 - A message MUST NOT explain: no definition of a term, no reason a value is what it is, no list
   of examples in parentheses, no "etc.", no advice. What a thing means belongs in the
   documentation.
@@ -531,9 +534,10 @@ message's literal shows by itself
   with no period and no exclamation mark, and is at most one clause. An optional topic, a
   subsystem's name in lower case, comes first, followed by a colon (`mmio: 261 MiB outside DRAM`).
 - A value MUST take its one form: a size in the largest binary unit that gives a whole number
-  (`4 KiB`, `261 MiB`); an address, a mask or an error code in hexadecimal with `0x`; a count or
-  an id in decimal; a duration with its unit (`12 ms`). A message that carries more than two
-  values gives each named value as `key=value`.
+  (`4 KiB`, `261 MiB`); an address, a mask, a reply label or a hardware status in hexadecimal
+  with `0x`; an error code in the form its definition gives it (a syscall error as its signed
+  decimal, `err=-5`); a count or an id in decimal; a duration with its unit (`12 ms`). A message
+  that carries more than two values gives each named value as `key=value`.
 - The same event MUST have the same words wherever it is logged, and no variable part splits
   them, so that one search for those words finds every instance. The values follow them; only the
   name of what the event happened to, or the size or count it concerns, comes before them.
@@ -554,9 +558,11 @@ boot ([xtask/README.md](../xtask/README.md#cargo-xtask-run) § `cargo xtask run`
 Each example shows a line before and after these rules. The after line is in the default console
 layout of the logging design. init-logd and logd render a line as
 `[sec.usfrac] LEVEL  [name] <line>`, the seconds right-aligned to five columns and the tag padded
-to six columns, as ipc-interface.md § Levels states; the kernel's own lines in the same layout are
-design intent, not yet implemented. A line longer than the column limit continues on an
-indented line.
+to six columns, as ipc-interface.md § Levels states. The kernel's records, which logd reads from
+the kernel's log ring, take the same layout as `[kernel]` lines; a line the kernel writes to the
+console itself reads `[S.NNNNNN] kernel: <text>`
+([core/kernel/docs/kernel-log.md](../core/kernel/docs/kernel-log.md#print-classes) § Print
+classes). A line longer than the column limit continues on an indented line.
 
 ```
 kernel: MMIO: 261 MiB address-space windows outside DRAM (PCIe MMCFG / LAPIC / APLIC / CLINT /

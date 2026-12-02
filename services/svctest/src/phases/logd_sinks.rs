@@ -227,16 +227,20 @@ pub fn logd_sinks_phase(caps: &Caps)
     let stopped = serial_stopped(Instant::now());
     start(&threads, "serial");
     detach(authority, serial, threads, "serial");
+    // The case's last line is looked up before the restore, whose bursts can
+    // evict it from svctest's share of the history once the sink has written
+    // it.
+    let checked = stopped.and_then(|(lines, hint)| {
+        find_retained(caps.logd_query, &lines, "serial stopped").map(|_| (lines.len(), hint))
+    });
     // The sink is stalled until its write in flight returns; a failure's
     // marker reaches serial only once it holds senders again.
     let restored = flush_while_running(caps, "logd_sinks", DEATH_TIMEOUT);
-    let (lines, hint) = stopped.unwrap_or_else(|e| panic!("{e}"));
+    let (taken, hint) = checked.unwrap_or_else(|e| panic!("{e}"));
     restored.unwrap_or_else(|e| panic!("{e}"));
-    retained_seq(caps.logd_query, &lines, "serial stopped");
     std::os::seraph::log!(
-        "logd_sinks: {} lines taken while the serial driver was stopped, one refused with a \
-         {hint} ms hint and taken once the sink stalled",
-        lines.len()
+        "logd_sinks: {taken} lines taken while the serial driver was stopped, one refused with a \
+         {hint} ms hint and taken once the sink stalled"
     );
 
     let hidden = HIDDEN_LINE.as_bytes().to_vec();
@@ -455,14 +459,23 @@ fn send_line(text: &[u8], level: u64, case: &str, i: usize) -> Result<Answer, St
 /// `seq`.
 fn retained_seq(query: u64, lines: &[Vec<u8>], case: &str) -> u64
 {
-    let last = lines.last().expect("logd_sinks: no line sent");
+    find_retained(query, lines, case).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// The `seq` of the last of `lines` in logd's history, read through `query`,
+/// or the failure.
+fn find_retained(query: u64, lines: &[Vec<u8>], case: &str) -> Result<u64, String>
+{
+    let last = lines
+        .last()
+        .ok_or_else(|| format!("logd_sinks: no line sent with the {case}"))?;
     super::procmgr::logd_history_with(query, None, |entry| {
         (entry.seq, entry.bytes.starts_with(last))
     })
     .into_iter()
     .find_map(|(seq, found)| found.then_some(seq))
-    .unwrap_or_else(|| {
-        panic!("logd_sinks: the last line sent with the {case} is not in logd's history")
+    .ok_or_else(|| {
+        format!("logd_sinks: the last line sent with the {case} is not in logd's history")
     })
 }
 

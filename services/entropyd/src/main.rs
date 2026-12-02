@@ -136,23 +136,23 @@ impl Log
         {
             Failure::Query(e) =>
             {
-                std::os::seraph::log!(warn: "QUERY_DEVICE at ordinal {ordinal} failed: {e:?}");
+                std::os::seraph::log!(warn: "hwrng ordinal {ordinal}: QUERY_DEVICE failed, {e}");
             }
             Failure::Call(e) =>
             {
-                std::os::seraph::log!(warn: "READ at hwrng ordinal {ordinal} failed (err={e})");
+                std::os::seraph::log!(warn: "hwrng ordinal {ordinal}: READ failed, err={e}");
             }
             Failure::Refused(label) =>
             {
-                std::os::seraph::log!(warn: "READ at hwrng ordinal {ordinal} refused ({label})");
+                std::os::seraph::log!(warn: "hwrng ordinal {ordinal}: READ refused, label={label:#x}");
             }
             Failure::Malformed =>
             {
-                std::os::seraph::log!(warn: "READ at hwrng ordinal {ordinal}: malformed reply");
+                std::os::seraph::log!(warn: "hwrng ordinal {ordinal}: READ reply malformed");
             }
             Failure::Contribute(e) =>
             {
-                std::os::seraph::log!(warn: "entropy contribution refused (err={e})");
+                std::os::seraph::log!(warn: "entropy contribution refused, err={e}");
             }
         }
     }
@@ -247,7 +247,7 @@ fn main() -> !
     let Some(caps) = bootstrap_caps(info.creator_endpoint, ipc_buf)
     else
     {
-        std::os::seraph::log!(error: "bootstrap missing caps");
+        std::os::seraph::log!(error: "bootstrap caps missing");
         syscall::thread_exit();
     };
 
@@ -259,7 +259,7 @@ fn main() -> !
         Ok(watch) => Some(watch),
         Err(e) =>
         {
-            std::os::seraph::log!(warn: "WATCH_CLASS failed ({e:?}); no driver served later is fed");
+            std::os::seraph::log!(warn: "hwrng class watch refused, {e}");
             None
         }
     };
@@ -277,7 +277,7 @@ fn main() -> !
         let Some(watch) = watch
         else
         {
-            std::os::seraph::log!("no hwrng driver and no class watch; exiting");
+            std::os::seraph::log!("exiting with no hwrng driver and no class watch");
             syscall::thread_exit();
         };
         loop
@@ -289,7 +289,7 @@ fn main() -> !
                 {}
                 Err(e) =>
                 {
-                    std::os::seraph::log!(error: "class watch wait failed (err={e}); exiting");
+                    std::os::seraph::log!(error: "hwrng class watch wait failed, err={e}");
                     std::process::exit(1);
                 }
             }

@@ -170,11 +170,11 @@ fn log(name: &[u8], ended: &Result<Written, Fail>)
     crate::bounded(|| match ended
     {
         Ok(core) => std::os::seraph::log!(
-            "live core of {name} badge={} written /crash/{} bytes={}{}",
+            notice: "live core of {name} badge={} written /crash/{} bytes={}{}",
             core.process,
             core.file,
             core.bytes,
-            if core.complete { "" } else { " (incomplete)" }
+            if core.complete { "" } else { ", incomplete" }
         ),
         Err(Fail::NotFound) =>
         {
@@ -182,14 +182,14 @@ fn log(name: &[u8], ended: &Result<Written, Fail>)
         }
         Err(Fail::NoCore) =>
         {
-            std::os::seraph::log!(warn: "live core of {name} not written: the process declared no core");
+            std::os::seraph::log!(warn: "live core of {name} not written: no core declared");
         }
         Err(Fail::Refused(label)) => std::os::seraph::log!(
-            warn: "live core of {name} not written: {} (label={label:#x})",
+            warn: "live core of {name} not written: {}, label={label:#x}",
             refusal(*label)
         ),
         Err(Fail::AttachRefused(label)) => std::os::seraph::log!(
-            warn: "live core of {name} not written: {} (label={label:#x})",
+            warn: "live core of {name} not written: {}, label={label:#x}",
             attach_refusal(*label)
         ),
         Err(Fail::NotWritten(why)) =>
@@ -198,7 +198,7 @@ fn log(name: &[u8], ended: &Result<Written, Fail>)
         }
         Err(Fail::TimedOut) =>
         {
-            std::os::seraph::log!(warn: "live core of {name} not written: it passed its bound");
+            std::os::seraph::log!(warn: "live core of {name} not written: timed out");
         }
     });
 }
@@ -445,11 +445,11 @@ fn refusal(code: u64) -> &'static str
 {
     match code
     {
-        procmgr_errors::NOT_ATTACHABLE => "the process declared itself undebuggable",
-        procmgr_errors::SPACE_HELD => "the process is held by another capture",
-        procmgr_errors::LIMIT => "the account's max refused the snapshot's frames",
-        procmgr_errors::OUT_OF_MEMORY => "the account did not fund the snapshot",
-        _ => "the snapshot was refused",
+        procmgr_errors::NOT_ATTACHABLE => "undebuggable",
+        procmgr_errors::SPACE_HELD => "held by another capture",
+        procmgr_errors::LIMIT => "snapshot over the account's max",
+        procmgr_errors::OUT_OF_MEMORY => "snapshot not funded",
+        _ => "snapshot refused",
     }
 }
 
@@ -458,12 +458,9 @@ fn attach_refusal(code: u64) -> &'static str
 {
     match code
     {
-        procmgr_errors::NOT_ATTACHABLE =>
-        {
-            "the process declared itself undebuggable since the capture"
-        }
-        procmgr_errors::OUT_OF_MEMORY => "procmgr could not attach the process",
-        _ => "the attach after the capture was refused",
+        procmgr_errors::NOT_ATTACHABLE => "undebuggable since the capture",
+        procmgr_errors::OUT_OF_MEMORY => "attach failed",
+        _ => "attach refused",
     }
 }
 

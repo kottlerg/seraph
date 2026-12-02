@@ -31,6 +31,8 @@ ipc = { path = "../../shared/ipc" }
 log = { path = "../../shared/log" }
 # The barrier that orders the firmware's register writes to mapped memory.
 mmio = { path = "../../shared/mmio" }
+# The default `RecvGuard` diagnostic hook (`log_recv_failure`).
+recv-pool = { path = "../../shared/recv-pool" }
 syscall = { path = "../../shared/syscall" }
 syscall-abi = { path = "../../abi/syscall" }
 

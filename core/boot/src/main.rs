@@ -1027,14 +1027,15 @@ fn bundle_body(bytes: &[u8], start: u64, len: u64) -> Option<&[u8]>
     bytes.get(start..start.checked_add(len)?)
 }
 
-/// Walk the bundle header twice. The first walk verifies every entry through
-/// `verifier` under its entry name in the role [`verify_bundle`] chooses
-/// (`init` as init, configuration as configuration, every other entry, which
-/// an install path names, as a boot module); the second, once
-/// every entry has passed, ELF-loads the body of the entry named
-/// [`bundle::INIT_ENTRY_NAME`] into a fresh set of segment pages and exposes
-/// every other entry, its trailer included, as a [`BootModule`] referencing the
-/// bundle allocation in place. Last, `store_bytes` is copied into a page
+/// Walk the bundle header twice. The first walk, [`verify_bundle`], checks
+/// the bundle against its signed index and verifies every entry through
+/// `verifier` under its entry name, in the role it chooses (`init` as init,
+/// configuration as configuration, every other entry, which an install path
+/// names, as a boot module); the second, once every entry has passed,
+/// ELF-loads the body of the entry named [`bundle::INIT_ENTRY_NAME`] into a
+/// fresh set of segment pages and exposes every entry but `init` and the
+/// index ([`bundle::INDEX_ENTRY_NAME`]), its trailer included, as a
+/// [`BootModule`] referencing the bundle allocation in place. Last, `store_bytes` is copied into a page
 /// allocation of its own, the trust-store module.
 ///
 /// # Safety

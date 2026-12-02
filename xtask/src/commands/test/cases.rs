@@ -145,14 +145,14 @@ pub fn case(case: TestCase) -> Case
             weight: None,
             run: kaslr::run,
         },
-        // The kernel, bundle, policy-missing, revoked, rootfs, configuration,
-        // policy-key and index boots.
+        // The kernel, bundle, bundle-added, bundle-mixed, policy-missing,
+        // revoked, rootfs, configuration, policy-key and index boots.
         TestCase::Signing => Case {
-            arches: &[(Arch::X86_64, 8), (Arch::Riscv64, 8)],
+            arches: &[(Arch::X86_64, 10), (Arch::Riscv64, 10)],
             bundle: Harness::Init,
             cell: Cell::Ci(Tester::Usertest),
             options: &[CaseOption::Release],
-            weight: Some(95),
+            weight: Some(110),
             run: signing::run,
         },
         // The boot with no IOMMU, refused, then the boot behind one.

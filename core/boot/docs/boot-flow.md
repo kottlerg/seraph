@@ -380,7 +380,7 @@ this donated page after consuming them. The `version` field is set to
 | `kernel_virtual_base` | KASLR-biased kernel image virtual base (link base + slide from step 5d) |
 | `kernel_size` | Total span of kernel ELF LOAD segments from step 3 |
 | `init_image` | Pre-parsed init ELF segments and entry point from step 4 |
-| `modules` | Name, physical base, and size of each non-`init` bundle entry from step 4, at most `MAX_BOOT_MODULES - 1` (`MAX_BOOT_MODULES` is 85; a larger bundle fails step 4 by name), in an array step 6 allocates at the bundle's size, then the `trust-store` module step 4 allocated; never empty |
+| `modules` | Name, physical base, and size of each bundle entry but `init` and the index from step 4, at most `MAX_BOOT_MODULES - 1` (`MAX_BOOT_MODULES` is 85; a larger bundle fails step 4 by name), in an array step 6 allocates at the bundle's size, then the `trust-store` module step 4 allocated; never empty |
 | `framebuffer` | GOP framebuffer from step 1 (zeroed if GOP is absent) |
 | `boot_device` | Boot device record from step 1: the ESP's GPT descriptor (partition number, first block, size in blocks, partition GUID) and its controller's PCI location, each flagged present or all zero |
 | `acpi_rsdp` | Physical address of ACPI RSDP from step 5; zero if GUID absent |

@@ -492,7 +492,7 @@ Arguments:
           Possible values:
           - terminal:        Keyboard and serial input through the terminal, and keyboard input again after a restart of the input driver
           - kaslr:           The kernel's randomized layout differs between boots, and the `nokaslr` knob gives the deterministic one
-          - signing:         Each signature verifier refuses a tampered kernel, a tampered bundle entry, a bundle without its boot-time policy or with one signed by a key not trusted for configuration, a revoked key, and tampered, wrong-role and foreign-signed rootfs images
+          - signing:         Each signature verifier refuses a tampered kernel, a tampered bundle entry, a bundle entry its signed index does not name or holds with another body, a bundle without its boot-time policy or with one signed by a key not trusted for configuration, a revoked key, and tampered, wrong-role and foreign-signed rootfs images
           - dma-confinement: With the boot policy requiring DMA confinement, devmgr gives no driver to a device no IOMMU unit confines, and the boot set runs behind the IOMMU
           - rollback:        The bootloader writes the machine's security floor in firmware storage, raises it, and refuses itself below it
           - enrolment:       The bootloader enrols roots and revokes the build's through trust requests on the ESP, signed for enrolment or confirmed at the console, and the revocation holds on the next boot

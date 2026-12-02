@@ -10,36 +10,51 @@
 //!
 //! A zeroer at [`ZEROER_PRIORITY`] and a waiter at [`WAITER_PRIORITY`] are
 //! pinned to [`TARGET_CPU`]; the waiter, started first, blocks on `wake`.
-//! The zeroer zeroes all [`PIECE_PAGES`] pages of a piece in one call. A
-//! signaller pinned to [`SIGNAL_CPU`] spins until the piece's first page
-//! reads zero, so the call is under way, signals `wake`, and then reads the
-//! first page of the second-last batch: when it still holds the pattern, the
-//! wake was posted with at least two batches left, and the attempt is
-//! conclusive. The waiter records whether the zeroer's call had returned when
-//! it ran.
+//! The zeroer runs the zeroing loop ([`crate::zero_loop`]). A signaller
+//! pinned to [`SIGNAL_CPU`] waits for a call after the loop's first to be
+//! under way and signals `wake`. The waiter records the calls recorded when
+//! it runs, ends the loop, and exits; the zeroer then records the call it was
+//! in, if any, and exits.
 //!
-//! A conclusive attempt passes when the call returned a count short of the
-//! piece, at a batch boundary, with exactly that prefix zeroed and the rest
-//! intact, and the waiter ran before the zeroer resumed. A kernel that runs
-//! the call to its end whatever outranks it returns the whole piece and fails.
-//! An attempt in which the signal came too late, or the call returned before
-//! the wake (a stop the contract allows for other reasons), is inconclusive
-//! and is made again, up to [`ATTEMPT_LIMIT`] attempts; a run with no
-//! conclusive attempt fails.
+//! The zeroer is inside a call almost all of the time, so the wake finds it
+//! there however long the host holds the signaller's vCPU before the wake
+//! lands. The call it was in returned to user mode only after the waiter ran
+//! when the zeroer recorded exactly one call after the waiter's record. An
+//! attempt is conclusive when that call returned a count short of the piece:
+//! it passes when the count is at a batch boundary, with the batches below it
+//! zeroed and the rest intact.
+//!
+//! An attempt is inconclusive, and made again, up to [`ATTEMPT_LIMIT`]
+//! attempts, when the wake landed during the call's last batch, so the call
+//! ended whole, or found the zeroer in user mode, in its pattern writes,
+//! where the waiter runs at once. The first is one batch of the call's 512;
+//! the second is the pattern writes' share of the loop, which store two
+//! words of each batch where the call stores all of its 64 KiB. A slower
+//! accelerator or a loaded host stretches the loop as a whole, or holds a
+//! vCPU at a point of it that its share of the loop's time chooses, so
+//! neither share depends on the cell that runs the case (TCG, KVM, and KVM on
+//! CET shadow stacks; both architectures): most attempts are conclusive, and
+//! [`ATTEMPT_LIMIT`] inconclusive attempts in a row do not happen while the
+//! kernel is right. A kernel that runs the call to its end whatever outranks
+//! it returns the whole piece every time, and one that lets the caller of a
+//! call that ended for the wake back into user mode before the waiter runs
+//! lets the zeroer record that call first, so no attempt is conclusive and
+//! the case fails.
 //!
 //! Needs 2 CPUs and the `SchedControl` cap (skips otherwise).
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use syscall::{
     cap_copy, cap_create_notification, cap_delete, cap_info, mem_map, mem_unmap, memory_merge,
-    memory_split, memory_zero, notification_send, notification_wait, notification_wait_timeout,
-    system_info, thread_exit,
+    memory_split, notification_send, notification_wait, notification_wait_timeout, system_info,
+    thread_exit,
 };
 use syscall_abi::{
     CAP_INFO_MEMORY_SIZE, MAP_WRITABLE, PAGE_SIZE, RIGHTS_MEM_MAP_RW, SystemInfoType,
 };
 
+use crate::zero_loop::{BATCH_PAGES, PIECE_PAGES, ZeroLoop};
 use crate::{ChildStack, TestContext, TestResult, spawn};
 
 /// Level of the waiter and the signaller: an RT level above
@@ -51,39 +66,31 @@ const ZEROER_PRIORITY: u8 = 22;
 const TARGET_CPU: u32 = 1;
 /// The CPU of the signaller.
 const SIGNAL_CPU: u32 = 0;
-/// Pages of the piece the zeroer zeroes: 32 MiB, 512 batches of 16 pages.
-const PIECE_PAGES: u64 = 8192;
-/// Pages of one batch of `SYS_MEMORY_ZERO` (core/kernel/docs/syscalls.md).
-const BATCH_PAGES: u64 = 16;
-/// The page the signaller reads after its signal: the first of the
-/// second-last batch.
-const LATE_PAGE: u64 = PIECE_PAGES - 2 * BATCH_PAGES;
 /// The scratch VA the piece is mapped at (crate docs § Scratch VAs).
 const PIECE_VA: u64 = 0x1_7400_0000;
-/// The word the first and last word of every page hold before a zero.
-const PATTERN: u64 = 0x5A5A_A5A5_3C3C_C3C3;
 /// Attempts made at most before the case fails for want of a conclusive one.
 const ATTEMPT_LIMIT: u32 = 16;
-/// The signaller's wait for the first page to read zero (ms), applied through
-/// [`crate::scaled_bound`]: far past the first batch of a call that started.
-const FIRST_PAGE_TIMEOUT_MS: u64 = 10_000;
+/// The signaller's wait for a call after the loop's first to be under way
+/// (ms), applied through [`crate::scaled_bound`]: far past two calls of the
+/// whole piece.
+const UNDER_WAY_TIMEOUT_MS: u64 = 10_000;
 /// 5 s windows the harness waits, at most, for an attempt's children.
 const REPORT_WINDOWS: u32 = 12;
 
 /// `done` bits.
 const ZEROER_DONE: u64 = 1 << 0;
-const WAITER_BEFORE_RETURN: u64 = 1 << 1;
-const WAITER_AFTER_RETURN: u64 = 1 << 2;
-const SIGNAL_CONCLUSIVE: u64 = 1 << 3;
-const SIGNAL_LATE: u64 = 1 << 4;
-const SIGNAL_TIMED_OUT: u64 = 1 << 5;
-const WAITER_BITS: u64 = WAITER_BEFORE_RETURN | WAITER_AFTER_RETURN;
-const SIGNAL_BITS: u64 = SIGNAL_CONCLUSIVE | SIGNAL_LATE | SIGNAL_TIMED_OUT;
+/// The waiter ran, and [`WAITER_CALLS`] holds the calls recorded then.
+const WAITER_RAN: u64 = 1 << 1;
+/// The signaller signalled `wake`.
+const SIGNALLED: u64 = 1 << 2;
+/// No call after the loop's first was under way in time.
+const SIGNAL_TIMED_OUT: u64 = 1 << 3;
+const SIGNAL_BITS: u64 = SIGNALLED | SIGNAL_TIMED_OUT;
 
-/// Set by the zeroer once its call has returned.
-static RETURNED: AtomicU32 = AtomicU32::new(0);
-/// The zeroer's count, or `u64::MAX` on an error.
-static COUNT: AtomicU64 = AtomicU64::new(0);
+/// The zeroer's loop over the piece.
+static LOOP: ZeroLoop = ZeroLoop::new(PIECE_VA);
+/// The calls of [`LOOP`] recorded when the waiter ran.
+static WAITER_CALLS: AtomicU64 = AtomicU64::new(0);
 
 /// The caps a child holds, in its own `CSpace`, and its deadline.
 #[derive(Clone, Copy)]
@@ -93,7 +100,7 @@ struct Args
     cap: u64,
     /// `done` (notify).
     done: u64,
-    /// The signaller's wait for the first page (ms).
+    /// The signaller's wait for a call after the loop's first (ms).
     timeout_ms: u64,
 }
 
@@ -109,66 +116,36 @@ static ARGS: spawn::ArgBlock<Args, 3> = spawn::ArgBlock::new(NO_ARGS);
 /// Stacks, indexed as [`ARGS`].
 static mut STACKS: [ChildStack; 3] = [const { ChildStack::ZERO }; 3];
 
-/// The first word of page `page` of the piece's mapping.
-fn first_word(page: u64) -> *mut u64
-{
-    // Bounded: `page` < PIECE_PAGES, so the address lies in the mapping.
-    PIECE_VA.wrapping_add(page.wrapping_mul(PAGE_SIZE)) as *mut u64
-}
-
-/// The last word of page `page` of the piece's mapping.
-fn last_word(page: u64) -> *mut u64
-{
-    // Bounded: `page` < PIECE_PAGES, so the address lies in the mapping.
-    PIECE_VA
-        .wrapping_add(page.wrapping_mul(PAGE_SIZE))
-        .wrapping_add(PAGE_SIZE - 8) as *mut u64
-}
-
-/// Waiter: block on `wake`, report whether the zeroer's call had returned.
+/// Waiter: block on `wake`, record the calls recorded, end the loop.
 extern "C" fn waiter(arg: u64) -> !
 {
     // SAFETY: arg is this child's ARGS entry, published before its start.
     let a: Args = unsafe { spawn::child_args(arg) };
     notification_wait(a.cap).ok();
-    let seen = if RETURNED.load(Ordering::Acquire) == 0
-    {
-        WAITER_BEFORE_RETURN
-    }
-    else
-    {
-        WAITER_AFTER_RETURN
-    };
-    notification_send(a.done, seen).ok();
+    // The zeroer shares this CPU and is outranked, so it records nothing
+    // until the waiter has exited.
+    WAITER_CALLS.store(LOOP.calls(), Ordering::Relaxed);
+    LOOP.quit();
+    notification_send(a.done, WAITER_RAN).ok();
     thread_exit();
 }
 
-/// Signaller: wait for the first page to read zero, signal `wake`, and
-/// report whether the second-last batch had begun.
+/// Signaller: wait for a call after the loop's first to be under way, and
+/// signal `wake`.
 extern "C" fn signaller(arg: u64) -> !
 {
     // SAFETY: arg is this child's ARGS entry, published before its start.
     let a: Args = unsafe { spawn::child_args(arg) };
     let deadline = crate::elapsed_us().saturating_add(a.timeout_ms.saturating_mul(1000));
+    let mut patterned = false;
     let outcome = loop
     {
         // SAFETY: the piece is mapped at PIECE_VA for the attempt, and no
-        // reference covers it. A word the zero is writing may read torn,
-        // which is neither zero nor the pattern.
-        let first = unsafe { first_word(0).read_volatile() };
-        if first == 0
+        // reference covers it.
+        if unsafe { LOOP.later_call_under_way(&mut patterned) }
         {
             notification_send(a.cap, 1).ok();
-            // SAFETY: as above.
-            let late = unsafe { first_word(LATE_PAGE).read_volatile() };
-            break if late == PATTERN
-            {
-                SIGNAL_CONCLUSIVE
-            }
-            else
-            {
-                SIGNAL_LATE
-            };
+            break SIGNALLED;
         }
         if crate::elapsed_us() > deadline
         {
@@ -180,16 +157,14 @@ extern "C" fn signaller(arg: u64) -> !
     thread_exit();
 }
 
-/// Zeroer: zero the whole piece in one call, record the count, report.
+/// Zeroer: run the zeroing loop until the waiter ends it, then report.
 extern "C" fn zeroer(arg: u64) -> !
 {
     // SAFETY: arg is this child's ARGS entry, published before its start.
     let a: Args = unsafe { spawn::child_args(arg) };
     // SAFETY: the piece's only mapping is the scratch one at PIECE_VA, which
-    // no reference covers; the signaller's are volatile reads.
-    let count = unsafe { memory_zero(a.cap, 0, PIECE_PAGES) }.unwrap_or(u64::MAX);
-    COUNT.store(count, Ordering::Relaxed);
-    RETURNED.store(1, Ordering::Release);
+    // no reference covers, and only the zeroer writes it while it runs.
+    unsafe { LOOP.run(a.cap) };
     notification_send(a.done, ZEROER_DONE).ok();
     thread_exit();
 }
@@ -220,7 +195,7 @@ fn start_child(
             Args {
                 cap,
                 done,
-                timeout_ms: crate::scaled_bound(FIRST_PAGE_TIMEOUT_MS),
+                timeout_ms: crate::scaled_bound(UNDER_WAY_TIMEOUT_MS),
             },
         )
     };
@@ -325,18 +300,11 @@ fn attempts(ctx: &TestContext, piece: u64) -> TestResult
     Err("memory_zero_preempt: no attempt of ATTEMPT_LIMIT was conclusive")
 }
 
-/// One attempt on a freshly patterned piece.
+/// One attempt: start the children, let the waiter end the loop, and judge.
 fn attempt(ctx: &TestContext, piece: u64) -> Result<Attempt, &'static str>
 {
-    for page in 0..PIECE_PAGES
-    {
-        // SAFETY: the piece is mapped at PIECE_VA, which no reference covers.
-        unsafe { first_word(page).write_volatile(PATTERN) };
-        // SAFETY: as above.
-        unsafe { last_word(page).write_volatile(PATTERN) };
-    }
-    RETURNED.store(0, Ordering::Relaxed);
-    COUNT.store(0, Ordering::Relaxed);
+    LOOP.reset();
+    WAITER_CALLS.store(0, Ordering::Relaxed);
     let wake = cap_create_notification(ctx.memory_base)
         .map_err(|_| "memory_zero_preempt: cap_create_notification (wake) failed")?;
     let done = cap_create_notification(ctx.memory_base)
@@ -357,13 +325,14 @@ fn attempt(ctx: &TestContext, piece: u64) -> Result<Attempt, &'static str>
             done,
             TARGET_CPU,
         )?;
-        let mut bits = await_groups(done, 0, &[ZEROER_DONE, SIGNAL_BITS]);
-        if bits & WAITER_BITS == 0
+        let mut bits = await_groups(done, 0, &[SIGNAL_BITS]);
+        if bits & SIGNALLED == 0
         {
-            // A signaller that timed out never woke the waiter.
+            // A signaller that timed out never woke the waiter, which ends
+            // the loop.
             notification_send(wake, 1).ok();
-            bits = await_groups(done, bits, &[ZEROER_DONE, SIGNAL_BITS, WAITER_BITS]);
         }
+        bits = await_groups(done, bits, &[SIGNAL_BITS, WAITER_RAN, ZEROER_DONE]);
         drop(zeroer);
         drop(signaller);
         drop(waiter);
@@ -374,39 +343,45 @@ fn attempt(ctx: &TestContext, piece: u64) -> Result<Attempt, &'static str>
     outcome
 }
 
-/// Judge an attempt from its children's `bits`, the zeroer's count and the
-/// piece's pages.
+/// Judge an attempt from its children's `bits`, the calls recorded, the
+/// zeroer's last count and the piece's batches.
 fn judge(bits: u64) -> Result<Attempt, &'static str>
 {
-    if bits & ZEROER_DONE == 0 || bits & SIGNAL_BITS == 0 || bits & WAITER_BITS == 0
+    if bits & ZEROER_DONE == 0 || bits & SIGNAL_BITS == 0 || bits & WAITER_RAN == 0
     {
         crate::log_u64("memory_zero_preempt: bits=", bits);
         return Err("memory_zero_preempt: the children did not report");
     }
-    let count = COUNT.load(Ordering::Relaxed);
+    if bits & SIGNAL_TIMED_OUT != 0
+    {
+        return Err("memory_zero_preempt: no second call of the zeroer got under way");
+    }
+    let count = LOOP.count();
     if count == u64::MAX || count == 0
     {
         return Err("memory_zero_preempt: the zeroer's call failed");
     }
-    if bits & SIGNAL_TIMED_OUT != 0
-    {
-        return Err("memory_zero_preempt: the piece's first page never read zero");
-    }
-    if bits & SIGNAL_LATE != 0
+    let calls = LOOP.calls();
+    let waiter_calls = WAITER_CALLS.load(Ordering::Relaxed);
+    // The wake found the zeroer in user mode, and the waiter ended the loop
+    // before its next call.
+    if calls == waiter_calls
     {
         return Ok(Attempt::Inconclusive);
     }
+    if calls != waiter_calls.saturating_add(1)
+    {
+        crate::log_u64(
+            "memory_zero_preempt: calls after the waiter=",
+            calls.saturating_sub(waiter_calls),
+        );
+        return Err("memory_zero_preempt: the zeroer made calls after the waiter ended its loop");
+    }
+    // The wake landed during the call's last batch, which ends the call
+    // whole, or found the zeroer in user mode between that call's return and
+    // its record.
     if count >= PIECE_PAGES
     {
-        crate::log_u64("memory_zero_preempt: count=", count);
-        return Err(
-            "memory_zero_preempt: the call ran to its end past the wake of a thread that outranks it",
-        );
-    }
-    if bits & WAITER_AFTER_RETURN != 0
-    {
-        // The call returned before the wake, or the stop did not let the
-        // waiter run first; the first is allowed, so neither is judged.
         return Ok(Attempt::Inconclusive);
     }
     crate::log_u64("memory_zero_preempt: count=", count);
@@ -414,19 +389,12 @@ fn judge(bits: u64) -> Result<Attempt, &'static str>
     {
         return Err("memory_zero_preempt: the call stopped inside a batch");
     }
-    for page in 0..PIECE_PAGES
+    // SAFETY: the piece is mapped at PIECE_VA, which no reference covers, and
+    // every child has been reaped.
+    if let Err(batch) = unsafe { LOOP.check_prefix(count) }
     {
-        let want = if page < count { 0 } else { PATTERN };
-        // SAFETY: the piece is mapped at PIECE_VA, which no reference covers,
-        // and every child has been reaped.
-        let first = unsafe { first_word(page).read_volatile() };
-        // SAFETY: as above.
-        let last = unsafe { last_word(page).read_volatile() };
-        if first != want || last != want
-        {
-            crate::log_u64("memory_zero_preempt: page=", page);
-            return Err("memory_zero_preempt: the pages zeroed are not the count's prefix");
-        }
+        crate::log_u64("memory_zero_preempt: batch=", batch);
+        return Err("memory_zero_preempt: the batches zeroed are not the count's prefix");
     }
     Ok(Attempt::Passed)
 }

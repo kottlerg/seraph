@@ -53,12 +53,13 @@ use crate::uefi::{
 use boot_firmware::acpi::vmgenid_guid;
 use boot_firmware::cpus::{cpu_id_capacity, place_cpu_ids};
 use boot_firmware::dtb::Tree;
+use boot_firmware::numa::{Built, Refusal};
 use boot_firmware::seeds::Seeds;
 use boot_protocol::{
     BOOT_MODULE_NAME_LEN, BOOT_PROTOCOL_VERSION, BootDevice, BootInfo, BootModule, FramebufferInfo,
-    InitImage, KernelMmio, MAX_CPUS, MAX_RECLAIM_RANGES, MemoryMapEntry, MemoryMapSlice,
-    MmioAperture, MmioApertureSlice, ModuleSlice, RECLAIM_FLAG_LATE, ReclaimRange, ReclaimSlice,
-    TRUST_STORE_MODULE, bundle,
+    InitImage, KernelMmio, MAX_CPUS, MAX_NUMA_NODES, MAX_NUMA_RANGES, MAX_RECLAIM_RANGES,
+    MemoryMapEntry, MemoryMapSlice, MmioAperture, MmioApertureSlice, ModuleSlice, NumaInfo,
+    NumaRange, RECLAIM_FLAG_LATE, ReclaimRange, ReclaimSlice, TRUST_STORE_MODULE, bundle,
 };
 use objsig::Role;
 
@@ -185,12 +186,12 @@ const MEM_MAP_ATTEMPTS: usize = 3;
 const MAX_IDENTITY_REGIONS: usize = 64;
 
 /// Most entries step 9 records in `BootInfo.reclaim_ranges`: the `BootInfo`,
-/// module, memory-map entry, aperture, named-seed, heuristic-seed, CPU-id and
-/// reclaim-array pages, the raw map buffer, the entry map's buffer, the
-/// page-table pool, the x86-64 LA57 toggle page and the AP trampoline page
-/// (thirteen), and one bundle gap before, between and after the at most
+/// module, memory-map entry, aperture, named-seed, heuristic-seed, CPU-id,
+/// NUMA and reclaim-array pages, the raw map buffer, the entry map's buffer,
+/// the page-table pool, the x86-64 LA57 toggle page and the AP trampoline page
+/// (fourteen), and one bundle gap before, between and after the at most
 /// [`MAX_BUNDLE_MODULES`] module bodies.
-const MAX_RECLAIM_ENTRIES: usize = 13 + MAX_BUNDLE_MODULES + 1;
+const MAX_RECLAIM_ENTRIES: usize = 14 + MAX_BUNDLE_MODULES + 1;
 
 // The reclaim array's page holds every entry step 9 can record, so the
 // overflow halt in step 9 is unreachable.
@@ -440,6 +441,13 @@ struct CpuTopology
     ids_phys: u64,
     /// Pages of the allocation at `ids_phys`, recorded as a reclaim range.
     ids_pages: usize,
+    /// The NUMA topology ([`step5_discover_numa`], `BootInfo.numa`).
+    numa: NumaInfo,
+    /// Physical base of the pages that hold the NUMA arrays, recorded as a
+    /// reclaim range; 0 with none.
+    numa_phys: u64,
+    /// Pages at `numa_phys`.
+    numa_pages: usize,
 }
 
 /// Conditioned early-boot entropy drawn from UEFI `EFI_RNG_PROTOCOL` or, as a
@@ -682,7 +690,9 @@ unsafe fn boot_sequence(
     let tables = snapshot.map();
     // SAFETY: ctx.st is valid; firmware tables are identity-mapped by UEFI
     // and nothing writes them.
-    let cpus = unsafe { step5_discover_cpu_topology(&ctx, &firm, tables)? };
+    let mut cpus = unsafe { step5_discover_cpu_topology(&ctx, &firm, tables)? };
+    // SAFETY: as above; `cpus` is step 5's.
+    unsafe { step5_discover_numa(&ctx, &firm, tables, &mut cpus)? };
     // Negotiate the paging mode before step 6 fixes the table hierarchy depth
     // and step 10 installs it: Sv39/Sv48/Sv57 on riscv64, 4- or 5-level on
     // x86-64, where a depth other than the firmware's also reserves the LA57
@@ -1602,6 +1612,9 @@ unsafe fn step5_discover_cpu_topology(
             count,
             ids_phys,
             ids_pages,
+            numa: NumaInfo::NONE,
+            numa_phys: 0,
+            numa_pages: 0,
         });
     }
     // SAFETY: caller contract.
@@ -1643,6 +1656,9 @@ unsafe fn step5_discover_cpu_topology(
         count,
         ids_phys,
         ids_pages,
+        numa: NumaInfo::NONE,
+        numa_phys: 0,
+        numa_pages: 0,
     })
 }
 
@@ -1677,6 +1693,278 @@ unsafe fn allocate_cpu_ids(
     // valid, and nothing else references them.
     let ids = unsafe { core::slice::from_raw_parts_mut(phys as *mut u32, capacity.max(1)) };
     Ok((ids, phys, pages))
+}
+
+// ── Step 5: NUMA topology ────────────────────────────────────────────────────
+
+/// Where the arrays of [`NumaInfo`] lie in the one allocation that holds
+/// them: the CPU nodes at its start, then the ranges, then the distance
+/// matrix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NumaLayout
+{
+    /// Byte offset of the [`NumaRange`] array, 8-aligned.
+    ranges_off: usize,
+    /// Byte offset of the distance matrix.
+    matrix_off: usize,
+    /// Bytes of the distance matrix: the most nodes the CPUs and ranges can
+    /// name, squared.
+    matrix_len: usize,
+    /// Pages of the allocation.
+    pages: usize,
+}
+
+/// The layout of the NUMA arrays for `cpus` CPUs and `ranges` ranges, at
+/// most [`MAX_CPUS`] and [`MAX_NUMA_RANGES`]: every node holds a CPU or a
+/// range, so the nodes number at most their sum, and at most
+/// [`MAX_NUMA_NODES`].
+fn numa_layout(cpus: usize, ranges: usize) -> NumaLayout
+{
+    // Each count is bounded, so no product below nears usize::MAX.
+    let ranges_off = cpus
+        .saturating_mul(size_of::<u32>())
+        .next_multiple_of(align_of::<NumaRange>());
+    let matrix_off = ranges_off.saturating_add(ranges.saturating_mul(size_of::<NumaRange>()));
+    let nodes = cpus.saturating_add(ranges).min(MAX_NUMA_NODES);
+    let matrix_len = nodes.saturating_mul(nodes);
+    NumaLayout {
+        ranges_off,
+        matrix_off,
+        matrix_len,
+        pages: matrix_off.saturating_add(matrix_len).div_ceil(4096).max(1),
+    }
+}
+
+/// The firmware's statement of the NUMA topology, read through the boot's
+/// table map.
+enum NumaSource<'t>
+{
+    /// The ACPI SRAT, with the MADT that maps a RINTC affinity's UID to its
+    /// hart and the SLIT that gives the distances, each when present.
+    Acpi
+    {
+        srat: &'t [u8],
+        madt: &'t [u8],
+        slit: Option<&'t [u8]>,
+    },
+    /// The device tree's `numa-node-id`s and `distance-map`.
+    Tree(Tree<'t>),
+}
+
+impl NumaSource<'_>
+{
+    /// The RAM ranges the source names.
+    fn range_count(&self) -> usize
+    {
+        match self
+        {
+            Self::Acpi { srat, .. } => boot_firmware::numa::srat_range_count(srat),
+            Self::Tree(tree) => tree.memory_ranges(&mut []).unwrap_or(0),
+        }
+    }
+
+    /// Fill `cpu_domains`, parallel to `cpu_ids`, and `ranges`, sized by
+    /// [`Self::range_count`], with the source's domains, then build them
+    /// with its distances into `matrix` ([`boot_firmware::numa::build`]).
+    fn build(
+        &self,
+        cpu_ids: &[u32],
+        cpu_domains: &mut [u32],
+        ranges: &mut [NumaRange],
+        matrix: &mut [u8],
+    ) -> Result<Built, Refusal>
+    {
+        match self
+        {
+            Self::Acpi { srat, madt, slit } =>
+            {
+                boot_firmware::numa::srat_cpu_domains(srat, madt, cpu_ids, cpu_domains);
+                let _ = boot_firmware::numa::srat_ranges(srat, ranges);
+                boot_firmware::numa::build(
+                    cpu_domains,
+                    ranges,
+                    |a, b| slit.and_then(|s| boot_firmware::numa::slit_distance(s, a, b)),
+                    matrix,
+                )
+            }
+            Self::Tree(tree) =>
+            {
+                tree.cpu_domains(cpu_ids, cpu_domains);
+                let _ = tree.memory_ranges(ranges);
+                let built = boot_firmware::numa::build(
+                    cpu_domains,
+                    ranges,
+                    |a, b| tree.numa_distance(a, b),
+                    matrix,
+                );
+                tables::report_limits(tree);
+                built
+            }
+        }
+    }
+}
+
+/// Read the NUMA topology into `cpus` (`BootInfo.numa`): the source that
+/// gave the CPUs, the ACPI SRAT and SLIT when the RSDP was found, else the
+/// device tree, builds the arrays in pages of their own
+/// ([`boot_firmware::numa::build`]). A firmware that names no topology, or
+/// one the build refuses, leaves [`NumaInfo::NONE`] and no pages.
+///
+/// # Errors
+/// [`BootError::OutOfMemory`] when the pages cannot be allocated.
+///
+/// # Safety
+/// As [`step5_discover_cpu_topology`], which filled `cpus`.
+unsafe fn step5_discover_numa(
+    ctx: &UefiContext,
+    firm: &FirmwareInfo,
+    tables: TableMap<'_>,
+    cpus: &mut CpuTopology,
+) -> Result<(), BootError>
+{
+    let source = if firm.acpi_rsdp != 0
+    {
+        // SAFETY: caller contract.
+        let acpi = unsafe { Acpi::new(tables, firm.acpi_rsdp) };
+        let table = |signature| acpi.as_ref().and_then(|a| a.table(signature));
+        table(*b"SRAT").map(|srat| NumaSource::Acpi {
+            srat,
+            madt: table(*b"APIC").unwrap_or_default(),
+            slit: table(*b"SLIT"),
+        })
+    }
+    else
+    {
+        // SAFETY: caller contract.
+        unsafe { tables::device_tree(tables, firm.device_tree) }
+            .and_then(Tree::new)
+            .map(NumaSource::Tree)
+    };
+    let Some(source) = source
+    else
+    {
+        return Ok(());
+    };
+    let range_count = source.range_count();
+    if range_count > MAX_NUMA_RANGES
+    {
+        bprintln!("[--------] boot: numa: topology dropped: ranges past {MAX_NUMA_RANGES}");
+        return Ok(());
+    }
+    let cpu_count = cpus.count.max(1) as usize;
+    let layout = numa_layout(cpu_count, range_count);
+    // SAFETY: bs is valid (caller contract).
+    let phys = unsafe { allocate_pages(ctx.bs, layout.pages)? };
+    // SAFETY: allocate_pages returned `layout.pages` identity-mapped pages this
+    // allocation owns and nothing else references.
+    unsafe { core::ptr::write_bytes(phys as *mut u8, 0, layout.pages.saturating_mul(4096)) };
+    // SAFETY: `cpus.ids_phys` holds `cpu_count` ids (step 5's allocation, at
+    // least one slot), which nothing writes while they are read here.
+    let cpu_ids = unsafe { core::slice::from_raw_parts(cpus.ids_phys as *const u32, cpu_count) };
+    // SAFETY: the pages were allocated and zeroed above for this layout.
+    let (cpu_domains, ranges, matrix) =
+        unsafe { numa_arrays(phys, &layout, cpu_count, range_count) };
+    match source.build(cpu_ids, cpu_domains, ranges, matrix)
+    {
+        Ok(built) =>
+        {
+            // Bounded by MAX_NUMA_RANGES.
+            let range_count = u32::try_from(built.range_count).unwrap_or(0);
+            let at = |off: usize| phys.saturating_add(off as u64);
+            cpus.numa = NumaInfo {
+                node_count: built.node_count,
+                range_count,
+                cpu_nodes: phys,
+                ranges: if range_count > 0
+                {
+                    at(layout.ranges_off)
+                }
+                else
+                {
+                    0
+                },
+                distances: if built.distances
+                {
+                    at(layout.matrix_off)
+                }
+                else
+                {
+                    0
+                },
+            };
+            cpus.numa_phys = phys;
+            cpus.numa_pages = layout.pages;
+            bprintln!(
+                "[--------] boot: numa: nodes={} ranges={range_count} distances={}",
+                built.node_count,
+                if built.distances
+                {
+                    "firmware"
+                }
+                else
+                {
+                    "default"
+                }
+            );
+        }
+        Err(refusal) =>
+        {
+            report_numa_refusal(refusal);
+            // SAFETY: bs is valid; the pages are this function's, unused
+            // past the build.
+            unsafe { free_pages(ctx.bs, phys, layout.pages)? };
+        }
+    }
+    Ok(())
+}
+
+/// The three NUMA arrays in the pages at `phys`, laid out as `layout` for
+/// `cpu_count` CPUs and `range_count` ranges ([`numa_layout`]).
+///
+/// # Safety
+/// `phys` is an identity-mapped allocation of `layout.pages` zeroed pages,
+/// page-aligned, that nothing else references while the arrays live.
+unsafe fn numa_arrays<'a>(
+    phys: u64,
+    layout: &NumaLayout,
+    cpu_count: usize,
+    range_count: usize,
+) -> (&'a mut [u32], &'a mut [NumaRange], &'a mut [u8])
+{
+    let at = |off: usize| phys.saturating_add(off as u64);
+    // SAFETY: caller contract: the first `cpu_count` u32s of the pages, which
+    // the layout puts before `ranges_off`; zero bytes are a valid u32.
+    let cpu_nodes = unsafe { core::slice::from_raw_parts_mut(phys as *mut u32, cpu_count) };
+    // SAFETY: caller contract: `range_count` ranges from the 8-aligned
+    // `ranges_off`, before `matrix_off`; zero bytes are a valid NumaRange.
+    let ranges = unsafe {
+        core::slice::from_raw_parts_mut(at(layout.ranges_off) as *mut NumaRange, range_count)
+    };
+    // SAFETY: caller contract: `matrix_len` bytes from `matrix_off`, which
+    // end within the layout's pages.
+    let matrix = unsafe {
+        core::slice::from_raw_parts_mut(at(layout.matrix_off) as *mut u8, layout.matrix_len)
+    };
+    (cpu_nodes, ranges, matrix)
+}
+
+/// Report why the NUMA build handed the kernel no topology; a firmware that
+/// names no domain needs no line.
+fn report_numa_refusal(refusal: Refusal)
+{
+    match refusal
+    {
+        Refusal::NoDomain =>
+        {}
+        Refusal::TooManyNodes =>
+        {
+            bprintln!("[--------] boot: numa: topology dropped: nodes past {MAX_NUMA_NODES}");
+        }
+        Refusal::OverlappingRanges =>
+        {
+            bprintln!("[--------] boot: numa: topology dropped: ranges overlap");
+        }
+    }
 }
 
 // ── Step 5b: AP trampoline allocation ────────────────────────────────────────
@@ -2971,6 +3259,15 @@ unsafe fn step9_populate_boot_info(
     {
         push_reclaim(cpus.ids_phys, cpus.ids_pages as u32, 0)?;
     }
+    // NUMA pages: the kernel copies them at Phase 4, before init runs.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the arrays are bounded by MAX_CPUS, MAX_NUMA_RANGES and MAX_NUMA_NODES: a few \
+                  dozen pages at most, far below u32::MAX"
+    )]
+    {
+        push_reclaim(cpus.numa_phys, cpus.numa_pages as u32, 0)?;
+    }
     // AP trampoline page: flagged `RECLAIM_FLAG_LATE`; the kernel mints it after
     // SMP bringup (core/kernel/docs/initialization.md § Phase 8: Scheduler and
     // SMP Bringup).
@@ -3072,6 +3369,7 @@ unsafe fn step9_populate_boot_info(
                 direct_map_base,
                 kaslr_flags,
                 boot_device: *boot_device,
+                numa: cpus.numa,
             },
         );
     }
@@ -3181,7 +3479,7 @@ mod tests
         MAX_MODULES, MEM_MAP_ATTEMPTS, MapRedo, ModuleBody, ModulesLoad, ReclaimRange,
         allocation_regions, aperture_array_capacity, attempt_stands, bundle_body,
         choose_kaslr_layout, entry_array_pages, framebuffer_aperture, handoff_stack_span,
-        knob_redoes, map_buffer_fits, memory_map, module_array_pages, module_regions,
+        knob_redoes, map_buffer_fits, memory_map, module_array_pages, module_regions, numa_layout,
         push_reclaim_range, scrub, step6_and_7_spans, uefi, verify_bundle,
     };
     use crate::signing::Verifier;
@@ -3897,6 +4195,26 @@ mod tests
         assert_eq!(seeded.phys_base, 0x8000_0000);
         assert_eq!(seeded.size, 0x4000);
         assert!(framebuffer_aperture(&fb(u64::MAX - 0x10, 4096, 3)).is_none());
+    }
+
+    #[test]
+    fn numa_layout_places_the_arrays_and_sizes_the_allocation()
+    {
+        let l = numa_layout(1, 0);
+        assert_eq!(
+            (l.ranges_off, l.matrix_off, l.matrix_len, l.pages),
+            (8, 8, 1, 1)
+        );
+        let l = numa_layout(3, 2);
+        assert_eq!(
+            (l.ranges_off, l.matrix_off, l.matrix_len, l.pages),
+            (16, 64, 25, 1)
+        );
+        let l = numa_layout(8192, 1024);
+        assert_eq!(
+            (l.ranges_off, l.matrix_off, l.matrix_len, l.pages),
+            (32768, 57344, 65536, 30)
+        );
     }
 
     #[test]

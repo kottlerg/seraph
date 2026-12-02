@@ -366,6 +366,7 @@ fn cpu_reading<'a>(mut s: CpuState<'a>, name: &[u8], data: &'a [u8]) -> CpuState
         b"riscv,isa-extensions" => s.isa_extensions = data,
         b"riscv,isa" => s.isa = data,
         b"mmu-type" => s.mmu = mmu_type(data),
+        b"numa-node-id" if data.len() >= 4 => s.numa_node = be32(data, 0),
         _ =>
         {}
     }
@@ -399,6 +400,7 @@ pub(crate) fn cpu_step_holds<'a, const D: usize>(
                 isa_extensions: s.isa_extensions,
                 isa: s.isa,
                 mmu: s.mmu,
+                numa_node: s.numa_node,
             }),
             _ => None,
         },

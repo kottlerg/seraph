@@ -34,6 +34,7 @@ pub mod acpi;
 pub mod cpus;
 pub mod dtb;
 pub mod isa;
+pub mod numa;
 #[cfg(any(test, kani, fuzzing))]
 pub mod property;
 pub mod region;

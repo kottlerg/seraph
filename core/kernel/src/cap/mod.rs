@@ -993,7 +993,11 @@ fn reserve_init_backing(counts: &DescriptorCounts)
             crate::fatal("more boot modules than INIT_MAX_NAMED_MODULES");
         }
         // Saturates: a saturated bound passes the ceiling check below.
-        let bound = counts.bound(alloc.coalesced_extent_count().saturating_add(2));
+        let bound = counts.bound(
+            alloc
+                .coalesced_extent_count(crate::numa::next_boundary)
+                .saturating_add(2),
+        );
         if bound > INIT_INFO_DESCRIPTOR_CAPACITY
         {
             crate::kprintln!(
@@ -1187,18 +1191,21 @@ pub(crate) unsafe fn drain_and_install_seed(counts: &DescriptorCounts) -> usize
         // `populate_cspace` completes in place.
         // The drain hands out indices below the `out.len()` it is given and
         // reports more extents as an overflow, so every index has its slot.
-        let drained = alloc.drain_coalesced(out.len(), |i, base, size| {
-            if let Some(slot) = out.get_mut(i)
-            {
-                *slot = CapDescriptor {
-                    slot: 0,
-                    cap_type: init_protocol::CapType::Memory,
-                    pad: [0; 7],
-                    aux0: base,
-                    aux1: size,
-                };
-            }
-        });
+        // Each extent is cut at the NUMA range boundaries, so no RAM cap spans
+        // two nodes (`numa::next_boundary`).
+        let drained =
+            alloc.drain_coalesced(out.len(), crate::numa::next_boundary, |i, base, size| {
+                if let Some(slot) = out.get_mut(i)
+                {
+                    *slot = CapDescriptor {
+                        slot: 0,
+                        cap_type: init_protocol::CapType::Memory,
+                        pad: [0; 7],
+                        aux0: base,
+                        aux1: size,
+                    };
+                }
+            });
         // The drain emptied the buddy; seal it. memmgr owns all dynamic RAM
         // from here. A later free into the buddy (a destroyed `owns_memory`
         // cap) is an accounting violation that the seal trips.

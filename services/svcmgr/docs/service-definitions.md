@@ -751,7 +751,8 @@ not launched. A recipe the heap cannot copy at parse time is dropped like a malf
 A vfsd found dead before or during the scan, which reads through vfsd, ends reconciliation as a
 scan with no room for the parsed list does: nothing is recorded or launched, every pending
 registration is released, and svcmgr routes vfsd's death as system death
-([restart-protocol.md § Death detection](restart-protocol.md#death-detection)).
+([restart-protocol.md § Death detection](restart-protocol.md#death-detection)) on a critical line
+naming the directory, so this pass too is reported as the others are.
 
 ## Relevant Design Documents
 

@@ -2086,6 +2086,7 @@ mod tests
             "WARN   [svcmgr] /config/svcmgr/services: no memory to parse 14 recipes",
             "WARN   [svcmgr] /config/devmgr/classes/rtc.class: MINT_CLASS_SEND failed, -12",
             "WARN   [svcmgr] /config/devmgr/classes: device class pass ended, devmgr dead",
+            "CRIT   [svcmgr] /config/svcmgr/services: no recipe read, vfsd died before reconciliation, exit_reason=0x0",
             "ERROR  [svcmgr] parse /config/svcmgr/services/logd.svc: not UTF-8",
         ];
         for refusal in refusals

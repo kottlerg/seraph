@@ -301,7 +301,7 @@ fn take_back_if_gone(registrant: &mut Registrant) -> bool
 /// [`REGISTRATION`] is released.
 fn log_taken_back()
 {
-    std::os::seraph::log!("crash service gone; declining faults again");
+    std::os::seraph::log!(warn: "crash service gone; declining faults again");
 }
 
 /// Undo `registered`, whose `RECV` cap never reached the service (the reply

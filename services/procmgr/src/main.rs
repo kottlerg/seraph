@@ -399,7 +399,7 @@ pub fn register_with_memmgr(
         }
         if label != 0
         {
-            std::os::seraph::log!(warn: "memmgr refused the child's registration ({label})");
+            std::os::seraph::log!(warn: "memmgr refused the child's registration: label={label:#x}");
         }
         return process::MemmgrRegistration::NONE;
     }
@@ -453,7 +453,7 @@ pub fn memmgr_alloc_page(memmgr_send: u64, ipc_buf: *mut u64) -> Result<u64, u64
 {
     if memmgr_send == 0
     {
-        std::os::seraph::log!(warn: "alloc_page: memmgr_send=0");
+        std::os::seraph::log!(warn: "page alloc: no memmgr endpoint");
         return Err(procmgr_errors::OUT_OF_MEMORY);
     }
     let msg = IpcMessage::builder(memmgr_labels::REQUEST_MEMORY_CAPS)
@@ -465,14 +465,14 @@ pub fn memmgr_alloc_page(memmgr_send: u64, ipc_buf: *mut u64) -> Result<u64, u64
         Ok(r) => r,
         Err(e) =>
         {
-            std::os::seraph::log!(warn: "alloc_page: ipc_call err={}", e);
+            std::os::seraph::log!(warn: "page alloc: memmgr call failed: err={:#x}", e);
             return Err(procmgr_errors::OUT_OF_MEMORY);
         }
     };
     if reply.label != memmgr_errors::SUCCESS
     {
         std::os::seraph::log!(
-            warn: "alloc_page: memmgr label={} pool: total={} runs={} max={}",
+            warn: "page alloc refused: label={:#x} pool_total={} pool_runs={} pool_max={}",
             reply.label,
             reply.word(0),
             reply.word(1),
@@ -483,7 +483,7 @@ pub fn memmgr_alloc_page(memmgr_send: u64, ipc_buf: *mut u64) -> Result<u64, u64
     if reply.word(0) != 1
     {
         std::os::seraph::log!(
-            warn: "alloc_page: count={} caps={}",
+            warn: "page alloc: malformed memmgr reply: count={} caps={}",
             reply.word(0),
             reply.caps().len()
         );
@@ -2161,7 +2161,7 @@ fn refuse_unarmed_create(
         }
         HoldRefusal::NotFound =>
         {
-            std::os::seraph::log!(warn: "held-reclaim child missing from the table; refusing the create");
+            std::os::seraph::log!(warn: "held-reclaim child missing from the table");
         }
         HoldRefusal::NoToken =>
         {

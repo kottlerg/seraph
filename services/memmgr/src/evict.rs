@@ -811,6 +811,7 @@ fn remap_target(
         held,
         committed: l.is_committed(reg).then_some(reg),
         charged: true,
+        cache: NODE_NULL,
     }
 }
 

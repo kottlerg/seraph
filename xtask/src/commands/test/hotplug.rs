@@ -511,6 +511,7 @@ fn boot(
         display: QemuDisplay::Headless,
         gdb: GdbMode::Off,
         qmp_socket: Some(&sock_path),
+        qmp_wait: false,
         vmgenid_guid: Some("auto"),
         incoming: None,
         riscv_mmu: RiscvMmu::Sv48,

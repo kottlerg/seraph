@@ -272,6 +272,7 @@ pub fn node<S: SlotStore>(arena: &Arena<S>, idx: NodeIdx) -> Option<BudgetNode>
         | Node::Object(_)
         | Node::ZeroFrame(_)
         | Node::Reclaim(_)
+        | Node::Cache(_)
         | Node::Holder(_) => None,
     }
 }

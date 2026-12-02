@@ -37,8 +37,8 @@
 //! - DEC private modes outside the blocklist (notably `?25` cursor
 //!   visibility).
 //! - All plain bytes including `\r`, `\n`, `\t`, `\b`.
-//! - `ESC X` for `X` other than `[`, `]`, `c` (charset selection,
-//!   etc.).
+//! - `ESC X` for `X` other than `[`, a string introducer and `c`
+//!   (charset selection, etc.).
 //!
 //! Conservative composition rule: when one CSI private-mode sequence
 //! mixes blocklisted and non-blocklisted modes (e.g. `CSI ? 25;1049 h`),
@@ -46,14 +46,35 @@
 //! one sequence is not idiomatic and is safer to discard wholesale than
 //! to attempt to rewrite.
 //!
-//! Interrupted sequences: an `ESC` inside an escape sequence ends it.
-//! The buffered bytes are dropped and the `ESC` starts a fresh sequence,
-//! screened on its own, so a blocklisted sequence cannot reach the tty
-//! nested inside another (`ESC ESC c`, `ESC [ ESC c`, `ESC ] 4;x ESC c`).
-//! For an `ESC` or a CSI this matches the terminal, which cancels the
-//! interrupted sequence too. An OSC whose `ESC` is not followed by `\` is
-//! unterminated; a terminal may still dispatch it, but the filter drops
-//! it, since a malformed OSC is safer discarded than emitted.
+//! String sequences: an OSC (`ESC ]`) and the other control strings, DCS
+//! (`ESC P`), SOS (`ESC X`), PM (`ESC ^`) and APC (`ESC _`), are buffered
+//! until their terminator, ST (`ESC \`), or BEL for an OSC. Only the OSC
+//! titles above are dropped; every other complete string passes through.
+//!
+//! What is lost: the filter drops only a complete sequence on the lists
+//! above. A sequence that does not complete is abandoned and written
+//! without its leading `ESC`: every other byte of it reaches the inner
+//! writer as text, and nothing of it can act on a tty as a sequence. A
+//! sequence is abandoned at:
+//!
+//! - an `ESC` inside it that does not end it (in a string, an `ESC` not
+//!   followed by `\`). That `ESC` opens a fresh sequence, screened on its
+//!   own, so a blocklisted sequence cannot reach the tty nested inside
+//!   another (`ESC ESC c`, `ESC [ ESC c`, `ESC ] 4;x ESC c`);
+//! - a byte its grammar does not carry: after `ESC` or in a CSI, a C0
+//!   control (`0x00`-`0x1f`) or `0x7f` and above; in a string, a C0
+//!   control other than an OSC's BEL. A terminal runs such a control inside
+//!   the sequence and goes on with it, but a title or a control string a
+//!   firmware sends carries none, so a sequence holding one is noise or two
+//!   writers' bytes interleaved;
+//! - the byte that would take it past `MAX_PENDING_BYTES`;
+//! - the end of the stream ([`FilterWriter::finish`]).
+//!
+//! The byte that ends an abandoned sequence is then handled as the first
+//! byte after it. So a malformed sequence costs one byte, its `ESC`: a
+//! console line that two writers interleave, one's `ESC` landing before
+//! the other's `]` as an OSC opener, keeps its text up to its line end,
+//! where buffering it to the cap would drop the rest of a boot's output.
 //!
 //! The filter is a pure byte-stream parser — no I/O beyond the wrapped
 //! writer, no platform code, no allocation beyond a small reusable
@@ -74,57 +95,78 @@
 //!   `TerminalGuard` (`term/guard.rs`) restores termios + winsize on
 //!   drop as a catch-all.
 //! - **Pending buffer is bounded** (`MAX_PENDING_BYTES`). A producer
-//!   that opens a sequence and never finishes it cannot make the
-//!   filter grow without limit; once the cap is exceeded the buffered
-//!   bytes, and the byte that overflowed the cap, are dropped and the
-//!   parser resyncs to `Ground`, whatever that byte is.
+//!   that opens a sequence and never finishes it cannot make the filter
+//!   grow without limit: the sequence is abandoned at the cap, as above.
 
 use std::io::{self, Write};
 
 /// Maximum bytes the parser will buffer for a single in-progress
 /// sequence. A well-formed CSI is ~10 bytes and a well-formed OSC
 /// title is ~100 bytes; 64 KiB is two orders of magnitude beyond any
-/// real producer. A sequence that exceeds the cap is dropped and the
-/// parser resyncs to `Ground` — preferable to unbounded growth on a
-/// malformed or hostile stream.
+/// real producer. A sequence that reaches the cap is abandoned (see the
+/// module docs) rather than grown without limit.
 const MAX_PENDING_BYTES: usize = 64 * 1024;
 
-/// CSI / OSC parser state. Bytes that arrive mid-sequence are buffered
-/// in `FilterWriter::pending` until the sequence completes; at that
-/// point the buffered bytes are either emitted to the inner writer or
-/// dropped as a unit.
+/// `ESC`, which opens every sequence the filter screens.
+const ESC: u8 = 0x1b;
+
+/// BEL, which ends an OSC as ST does.
+const BEL: u8 = 0x07;
+
+/// CSI / string parser state. Bytes that arrive mid-sequence are
+/// buffered in `FilterWriter::pending` until the sequence completes; at
+/// that point the buffered bytes are either emitted to the inner writer
+/// or dropped as a unit, and a sequence that does not complete is
+/// abandoned ([`FilterWriter::abandon`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State
 {
     /// Outside any escape sequence. Bytes pass through directly.
     Ground,
     /// Saw `ESC`. The next byte selects the sequence type
-    /// (`[` = CSI, `]` = OSC, `c` = RIS, `ESC` = restart, anything
-    /// else = pass through).
+    /// (`[` = CSI, `]` = OSC, `P` `X` `^` `_` = the other strings,
+    /// `c` = RIS, `ESC` = restart, anything else = pass through).
     Esc,
     /// Saw `ESC [`, collecting params / intermediates until a final
-    /// byte in `0x40..=0x7e` ends the CSI sequence; an `ESC` cancels it
-    /// and restarts.
+    /// byte in `0x40..=0x7e` ends the CSI sequence.
     Csi,
-    /// Saw `ESC ]`, collecting OSC body until BEL (`0x07`) or the
-    /// start of an ST terminator (`ESC \`).
-    Osc,
-    /// Saw `ESC ] ... ESC`, waiting for the trailing `\` that
-    /// completes the ST terminator; any other byte drops the OSC and
-    /// is handled as the byte after a fresh `ESC`.
-    OscEsc,
+    /// Saw a string introducer (`ESC ]`, `ESC P`, `ESC X`, `ESC ^`,
+    /// `ESC _`), collecting its body until ST (`ESC \`), or BEL for an
+    /// OSC.
+    Str,
+    /// Saw a string's body and then `ESC`, waiting for the `\` that
+    /// completes the ST terminator.
+    StrEsc,
+}
+
+/// Whether `b`, after `ESC`, opens a string sequence: OSC, DCS, SOS,
+/// PM or APC.
+const fn opens_string(b: u8) -> bool
+{
+    matches!(b, b']' | b'P' | b'X' | b'^' | b'_')
+}
+
+/// Whether `b` is a byte the escape and CSI grammar does not carry: a
+/// C0 control, `ESC` among them, or `0x7f` and above.
+const fn foreign_to_csi(b: u8) -> bool
+{
+    b < 0x20 || b >= 0x7f
 }
 
 /// `Write` adapter that drops dangerous terminal-control sequences
-/// from the byte stream and passes everything else through unchanged.
+/// from the byte stream and passes everything else through, losing at
+/// most the `ESC` of a sequence that does not complete.
 ///
-/// See the module docs for the full drop / pass-through rules.
+/// See the module docs for the full drop / pass-through rules. Call
+/// [`Self::finish`] at the end of the stream, so a sequence still open
+/// there reaches the inner writer as text.
 pub struct FilterWriter<W: Write>
 {
     inner: W,
     state: State,
     /// Bytes consumed since the start of an in-progress sequence,
-    /// including the leading `ESC`. Empty in `State::Ground`.
+    /// including the leading `ESC`. Empty in `State::Ground`. An `ESC`
+    /// is held only at its start and, in `State::StrEsc`, at its end.
     pending: Vec<u8>,
 }
 
@@ -142,91 +184,172 @@ impl<W: Write> FilterWriter<W>
         }
     }
 
-    /// Append `b` to `pending`, dropping the entire in-progress
-    /// sequence (and `b` with it) and resyncing to `Ground` if the cap
-    /// is exceeded. Protects against unbounded growth on malformed
-    /// input.
-    ///
-    /// Returns `false` when it resynced: the caller MUST then skip the
-    /// state transition `b` would otherwise drive, or it overrides the
-    /// resync (an overflowing `ESC` in an OSC would leave the parser in
-    /// `OscEsc` with an empty `pending`, and the next byte, itself
-    /// possibly an `ESC` opening a blocklisted sequence, would be
-    /// emitted raw).
-    fn push_pending(&mut self, b: u8) -> bool
+    /// End the stream: abandon a sequence still open, so its bytes after
+    /// the `ESC` reach the inner writer, and flush the inner writer.
+    pub fn finish(&mut self) -> io::Result<()>
     {
-        if self.pending.len() >= MAX_PENDING_BYTES
+        if self.state != State::Ground
         {
+            self.abandon()?;
+            // The `ESC` a string's `ESC` reopened is alone: nothing follows it.
             self.pending.clear();
             self.state = State::Ground;
-            return false;
         }
-        self.pending.push(b);
-        true
+        self.inner.flush()
     }
 
-    /// Drop the in-progress sequence and start a fresh one at the `ESC`
-    /// that interrupted it, so the new sequence is screened on its own
-    /// instead of being emitted inside the old one (`ESC [ ESC c` would
-    /// otherwise reach the tty as a RIS). For an `ESC` or a CSI the
-    /// terminal cancels the interrupted sequence too, so nothing it would
-    /// act on is lost; an interrupted OSC, which a terminal may dispatch,
-    /// is dropped on purpose as malformed (see the module docs).
-    fn restart_at_esc(&mut self)
+    /// Abandon the in-progress sequence: write its bytes after the
+    /// leading `ESC` to the inner writer as text and return to `Ground`.
+    /// In `StrEsc`, the trailing `ESC` is not written: it opens a fresh
+    /// sequence (`State::Esc`), as an `ESC` that ends a sequence does.
+    fn abandon(&mut self) -> io::Result<()>
     {
+        let reopen = self.state == State::StrEsc;
+        if reopen
+        {
+            self.pending.pop();
+        }
+        let result = match self.pending.get(1..)
+        {
+            Some(text) if !text.is_empty() => self.inner.write_all(text),
+            _ => Ok(()),
+        };
         self.pending.clear();
-        self.pending.push(0x1b);
-        self.state = State::Esc;
+        self.state = State::Ground;
+        if reopen
+        {
+            self.pending.push(ESC);
+            self.state = State::Esc;
+        }
+        result
+    }
+
+    /// Resolve a completed escape sequence: emit it to `inner` if
+    /// permitted, or drop the buffered bytes otherwise. Always clears
+    /// `pending` and returns to `Ground`.
+    fn complete(&mut self) -> io::Result<()>
+    {
+        let result = if should_drop(&self.pending)
+        {
+            Ok(())
+        }
+        else
+        {
+            self.inner.write_all(&self.pending)
+        };
+        self.pending.clear();
+        self.state = State::Ground;
+        result
+    }
+
+    /// Handle one byte outside a run of ground bytes: an `ESC` in
+    /// `Ground`, a byte inside a sequence, or the byte that ended an
+    /// abandoned one.
+    fn byte(&mut self, b: u8) -> io::Result<()>
+    {
+        if self.state != State::Ground && self.pending.len() >= MAX_PENDING_BYTES
+        {
+            self.abandon()?;
+        }
+        match self.state
+        {
+            State::Ground =>
+            {
+                if b == ESC
+                {
+                    self.pending.push(b);
+                    self.state = State::Esc;
+                    Ok(())
+                }
+                else
+                {
+                    self.inner.write_all(&[b])
+                }
+            }
+            State::Esc => self.esc_byte(b),
+            State::Csi =>
+            {
+                if foreign_to_csi(b)
+                {
+                    // An `ESC` opens a fresh sequence once this one is
+                    // abandoned; any other byte is written as text.
+                    self.abandon()?;
+                    return self.byte(b);
+                }
+                self.pending.push(b);
+                // Final byte (0x40..=0x7e) ends the CSI sequence.
+                if (0x40..=0x7e).contains(&b)
+                {
+                    self.complete()?;
+                }
+                Ok(())
+            }
+            State::Str =>
+            {
+                let osc = self.pending.get(1) == Some(&b']');
+                if b == BEL && osc
+                {
+                    self.pending.push(b);
+                    return self.complete();
+                }
+                if b == ESC
+                {
+                    self.pending.push(b);
+                    self.state = State::StrEsc;
+                    return Ok(());
+                }
+                if b < 0x20
+                {
+                    self.abandon()?;
+                    return self.byte(b);
+                }
+                self.pending.push(b);
+                Ok(())
+            }
+            State::StrEsc =>
+            {
+                if b == b'\\'
+                {
+                    // Proper ST: resolve the string as a unit.
+                    self.pending.push(b);
+                    return self.complete();
+                }
+                // The ESC did not start an ST: the string is abandoned, and
+                // the ESC opens a fresh sequence whose next byte is `b`.
+                self.abandon()?;
+                self.esc_byte(b)
+            }
+        }
     }
 
     /// Handle `b`, the byte after an `ESC`; `pending` holds that `ESC`.
     fn esc_byte(&mut self, b: u8) -> io::Result<()>
     {
-        if b == 0x1b
+        if foreign_to_csi(b)
         {
-            // `ESC ESC`: the second restarts the escape, and the first,
-            // a lone `ESC`, is dropped rather than emitted where it could
-            // combine with whatever follows a later dropped sequence.
-            self.restart_at_esc();
-            return Ok(());
+            // `ESC ESC`: the first, a lone `ESC`, is abandoned (it holds no
+            // other byte) and the second restarts the escape. A control or a
+            // high byte abandons the `ESC` and is written as text, so the
+            // `ESC` cannot combine with what follows (`ESC CR c` is a RIS to
+            // a terminal, which runs the CR inside the escape).
+            self.abandon()?;
+            return self.byte(b);
         }
-        if !self.push_pending(b)
-        {
-            return Ok(());
-        }
+        self.pending.push(b);
         match b
         {
             b'[' => self.state = State::Csi,
-            b']' => self.state = State::Osc,
+            _ if opens_string(b) => self.state = State::Str,
             b'c' =>
             {
                 // RIS — full terminal reset. Drop.
                 self.pending.clear();
                 self.state = State::Ground;
             }
-            _ =>
-            {
-                // Other ESC X — pass through (charset switches, etc.).
-                self.flush_pending()?;
-                self.state = State::Ground;
-            }
+            // Other ESC X — pass through (charset switches, etc.).
+            _ => self.complete()?,
         }
         Ok(())
-    }
-
-    /// Resolve a completed escape sequence: emit it to `inner` if
-    /// permitted, or drop the buffered bytes otherwise. Always clears
-    /// `pending`.
-    fn flush_pending(&mut self) -> io::Result<()>
-    {
-        if should_drop(&self.pending)
-        {
-            self.pending.clear();
-            return Ok(());
-        }
-        let result = self.inner.write_all(&self.pending);
-        self.pending.clear();
-        result
     }
 }
 
@@ -240,82 +363,16 @@ impl<W: Write> Write for FilterWriter<W>
 
         for (i, &b) in buf.iter().enumerate()
         {
-            match self.state
+            if self.state == State::Ground && b != ESC
             {
-                State::Ground =>
-                {
-                    if b == 0x1b
-                    {
-                        if let Some(start) = ground_start.take()
-                        {
-                            self.inner.write_all(ground_run(buf, start..i)?)?;
-                        }
-                        self.state = State::Esc;
-                        let buffered = self.push_pending(b);
-                        debug_assert!(buffered, "pending is empty in Ground");
-                    }
-                    else
-                    {
-                        ground_start.get_or_insert(i);
-                    }
-                }
-                State::Esc => self.esc_byte(b)?,
-                State::Csi =>
-                {
-                    if b == 0x1b
-                    {
-                        self.restart_at_esc();
-                        continue;
-                    }
-                    if !self.push_pending(b)
-                    {
-                        continue;
-                    }
-                    // Final byte (0x40..=0x7e) ends the CSI sequence.
-                    if (0x40..=0x7e).contains(&b)
-                    {
-                        self.flush_pending()?;
-                        self.state = State::Ground;
-                    }
-                }
-                State::Osc =>
-                {
-                    if !self.push_pending(b)
-                    {
-                        continue;
-                    }
-                    if b == 0x07
-                    {
-                        self.flush_pending()?;
-                        self.state = State::Ground;
-                    }
-                    else if b == 0x1b
-                    {
-                        self.state = State::OscEsc;
-                    }
-                }
-                State::OscEsc =>
-                {
-                    if b == b'\\'
-                    {
-                        // Proper ST: resolve the OSC as a unit.
-                        if !self.push_pending(b)
-                        {
-                            continue;
-                        }
-                        self.flush_pending()?;
-                        self.state = State::Ground;
-                    }
-                    else
-                    {
-                        // The ESC did not start an ST: the OSC is
-                        // unterminated and is dropped, and the ESC opens
-                        // a fresh sequence whose next byte is `b`.
-                        self.restart_at_esc();
-                        self.esc_byte(b)?;
-                    }
-                }
+                ground_start.get_or_insert(i);
+                continue;
             }
+            if let Some(start) = ground_start.take()
+            {
+                self.inner.write_all(ground_run(buf, start..i)?)?;
+            }
+            self.byte(b)?;
         }
 
         if let Some(start) = ground_start
@@ -328,9 +385,9 @@ impl<W: Write> Write for FilterWriter<W>
     fn flush(&mut self) -> io::Result<()>
     {
         // Mid-sequence pending bytes stay buffered across flush; only
-        // the inner writer is flushed. CSI/OSC bytes that have not yet
+        // the inner writer is flushed. CSI/string bytes that have not yet
         // reached a final byte have ambiguous emit/drop status and must
-        // not leak.
+        // not leak; [`Self::finish`] resolves them at the end.
         self.inner.flush()
     }
 }
@@ -432,14 +489,16 @@ mod tests
 {
     use super::*;
 
-    /// Run `input` through a fresh `FilterWriter` and return the bytes
-    /// that reached the inner writer.
+    /// Run `input` through a fresh `FilterWriter` as a whole stream
+    /// ([`FilterWriter::finish`] at its end) and return the bytes that
+    /// reached the inner writer.
     fn run(input: &[u8]) -> Vec<u8>
     {
         let mut out = Vec::new();
         {
             let mut w = FilterWriter::new(&mut out);
             w.write_all(input).unwrap();
+            w.finish().unwrap();
         }
         out
     }
@@ -455,8 +514,16 @@ mod tests
             {
                 w.write_all(&[b]).unwrap();
             }
+            w.finish().unwrap();
         }
         out
+    }
+
+    /// `input` without its `ESC` bytes: what the filter writes of a
+    /// stream whose only sequences it abandons.
+    fn without_esc(input: &[u8]) -> Vec<u8>
+    {
+        input.iter().copied().filter(|&b| b != ESC).collect()
     }
 
     #[test]
@@ -672,9 +739,9 @@ mod tests
     fn pending_buffer_is_bounded_against_runaway_sequence()
     {
         // Open an OSC and emit MAX_PENDING_BYTES+16 bytes without a
-        // terminator. The parser must drop the buffered bytes and
-        // resync to Ground rather than grow without limit. After the
-        // resync, a fresh well-formed blocklisted sequence is
+        // terminator. The parser must abandon the sequence at the cap,
+        // writing its bytes after the ESC, rather than grow without
+        // limit. After it, a fresh well-formed blocklisted sequence is
         // recognized and stripped, proving the state machine is
         // functional again.
         let mut input = Vec::with_capacity(MAX_PENDING_BYTES + 64);
@@ -694,6 +761,9 @@ mod tests
             !out.windows(5).any(|w| w == b"1049h"),
             "post-resync alt-screen sequence leaked",
         );
+        let mut kept = input[1..MAX_PENDING_BYTES + 16].to_vec();
+        kept.extend_from_slice(b"hello\n");
+        assert!(out == kept, "the abandoned OSC lost bytes");
     }
 
     #[test]
@@ -701,16 +771,19 @@ mod tests
     {
         // Fill `pending` to the cap with an unterminated OSC so that the
         // next byte, an ESC, is the one that overflows it. The parser must
-        // resync to Ground rather than enter `OscEsc`: there, a following
-        // `ESC c` (RIS) would be emitted raw, a lone ESC as a one-byte
-        // "sequence" and the `c` as plain text, resetting the host tty.
+        // abandon the OSC and let that ESC open a fresh sequence rather
+        // than enter `StrEsc`: there, a following `ESC c` (RIS) would be
+        // emitted raw, a lone ESC as a one-byte "sequence" and the `c` as
+        // plain text, resetting the host tty.
         let mut input = Vec::with_capacity(MAX_PENDING_BYTES + 16);
         input.extend_from_slice(b"\x1b]0;");
         input.resize(MAX_PENDING_BYTES, b'A');
         input.push(0x1b);
         input.extend_from_slice(b"\x1bcok");
 
-        assert_eq!(run(&input), b"ok");
+        let mut expected = input[1..MAX_PENDING_BYTES].to_vec();
+        expected.extend_from_slice(b"ok");
+        assert_eq!(run(&input), expected);
     }
 
     #[test]
@@ -725,20 +798,22 @@ mod tests
     fn esc_inside_csi_cancels_it_and_screens_the_new_sequence()
     {
         // Buffered as a CSI parameter, the inner ESC would make `c` (RIS)
-        // or `[` the CSI's final byte and let the inner sequence out.
-        assert_eq!(run(b"\x1b[\x1bcok"), b"ok");
-        assert_eq!(run(b"\x1b[\x1b[8;24;80tok"), b"ok");
+        // or `[` the CSI's final byte and let the inner sequence out. The
+        // abandoned CSI keeps its `[`.
+        assert_eq!(run(b"\x1b[\x1bcok"), b"[ok");
+        assert_eq!(run(b"\x1b[\x1b[8;24;80tok"), b"[ok");
     }
 
     #[test]
-    fn osc_interrupted_by_esc_is_dropped_and_the_new_sequence_screened()
+    fn osc_interrupted_by_esc_is_abandoned_and_the_new_sequence_screened()
     {
         // An ESC not followed by `\` does not end the OSC as ST; emitted
         // with the OSC 4 it interrupted, `ESC c` or the alt-screen toggle
-        // would reach the tty. A safe sequence after it still passes.
-        assert_eq!(run(b"\x1b]4;x\x1bcok"), b"ok");
-        assert_eq!(run_one_byte_at_a_time(b"\x1b]4;x\x1b[?1049hok"), b"ok");
-        assert_eq!(run(b"\x1b]4;x\x1b[31mred"), b"\x1b[31mred");
+        // would reach the tty. The OSC's text is kept without its ESC, and
+        // a safe sequence after it still passes.
+        assert_eq!(run(b"\x1b]4;x\x1bcok"), b"]4;xok");
+        assert_eq!(run_one_byte_at_a_time(b"\x1b]4;x\x1b[?1049hok"), b"]4;xok");
+        assert_eq!(run(b"\x1b]4;x\x1b[31mred"), b"]4;x\x1b[31mred");
     }
 
     #[test]
@@ -749,5 +824,120 @@ mod tests
         // reset. Only the window-manipulation should be removed.
         let input = b"\x1b[8;25;80t\x1b[1;1H\x1b[2J\x1b[0m";
         assert_eq!(run(input), b"\x1b[1;1H\x1b[2J\x1b[0m");
+    }
+
+    #[test]
+    fn interleaved_esc_before_a_bracket_keeps_the_rest_of_the_line()
+    {
+        // Two writers drive the UART at once, one a log line directly and
+        // the other `ESC [ 0 m` through the serial driver, and their bytes
+        // interleave: the ESC lands before the line's `]`, so the stream
+        // holds `ESC ]`, an OSC opener no terminator follows. That line and
+        // every line after it, the pass marker included, reach the log
+        // without the ESC.
+        let input = b"[    2.109791] INFO   [svcmgr\x1b] svcmgr: bi[0mnd only: vfsd\r\n\
+                      [    2.893401] INFO   [usertest] ALL TESTS PASSED\r\n";
+        assert_eq!(run(input), without_esc(input));
+        assert_eq!(run_one_byte_at_a_time(input), without_esc(input));
+    }
+
+    #[test]
+    fn unterminated_strings_keep_their_text()
+    {
+        // OSC, DCS, SOS, PM, APC: a string a line end interrupts is
+        // abandoned at the control, and only its ESC is lost.
+        for &intro in b"]PX^_"
+        {
+            let mut input = b"a\x1b".to_vec();
+            input.push(intro);
+            input.extend_from_slice(b"body\r\nrest of the run\r\n");
+            assert_eq!(
+                run(&input),
+                without_esc(&input),
+                "introducer {}",
+                intro as char
+            );
+            assert_eq!(
+                run_one_byte_at_a_time(&input),
+                without_esc(&input),
+                "introducer {}",
+                intro as char
+            );
+        }
+    }
+
+    #[test]
+    fn strings_open_at_end_of_stream_keep_their_text()
+    {
+        for &intro in b"]PX^_"
+        {
+            let mut input = b"a\x1b".to_vec();
+            input.push(intro);
+            input.extend_from_slice(b"0;open at the end");
+            assert_eq!(
+                run(&input),
+                without_esc(&input),
+                "introducer {}",
+                intro as char
+            );
+        }
+        // An ST cut after its ESC loses that ESC too.
+        assert_eq!(run(b"a\x1bPbody\x1b"), b"aPbody");
+        assert_eq!(run(b"a\x1b"), b"a");
+        assert_eq!(run(b"a\x1b[12;"), b"a[12;");
+    }
+
+    #[test]
+    fn terminated_strings_outside_the_blocklist_pass_through()
+    {
+        for &intro in b"PX^_"
+        {
+            let mut input = b"\x1b".to_vec();
+            input.push(intro);
+            input.extend_from_slice(b"payload\x1b\\after");
+            assert_eq!(run(&input), input, "introducer {}", intro as char);
+            assert_eq!(
+                run_one_byte_at_a_time(&input),
+                input,
+                "introducer {}",
+                intro as char
+            );
+        }
+    }
+
+    #[test]
+    fn bel_ends_only_an_osc()
+    {
+        // BEL is an OSC's terminator; in another string it is a control
+        // that abandons it.
+        assert_eq!(run(b"\x1bPdcs\x07rest"), b"Pdcs\x07rest");
+        assert_eq!(run(b"\x1b]0;title\x07rest"), b"rest");
+    }
+
+    #[test]
+    fn a_title_osc_broken_by_a_control_is_abandoned_not_emitted()
+    {
+        // The abandoned title reaches the inner writer as text, without
+        // the ESC that would make a tty take it as a title.
+        assert_eq!(run(b"\x1b]0;evil\ntitle\x07ok"), b"]0;evil\ntitle\x07ok");
+    }
+
+    #[test]
+    fn a_control_or_high_byte_after_esc_abandons_it()
+    {
+        // A terminal runs the CR inside the escape, so emitted raw the pair
+        // would make the next `c` a RIS.
+        assert_eq!(run(b"\x1b\rc"), b"\rc");
+        assert_eq!(run(b"\x1b\xc3\xa9"), b"\xc3\xa9");
+    }
+
+    #[test]
+    fn a_csi_holding_a_control_or_high_byte_is_abandoned()
+    {
+        assert_eq!(run(b"\x1b[3\n1m"), b"[3\n1m");
+        assert_eq!(run(b"\x1b[8;\xff24;80t"), b"[8;\xff24;80t");
+        // A blocklisted CSI cut by a control is abandoned as text, never
+        // emitted as the sequence.
+        assert!(!run(b"\x1b[?10\r49h").contains(&ESC));
     }
 }

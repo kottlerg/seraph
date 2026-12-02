@@ -20,7 +20,54 @@ use core::cell::UnsafeCell;
 use core::hint::spin_loop;
 use core::mem::MaybeUninit;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+
+/// The waits of a lock's takers: the takes that found the lock held or
+/// waited for, and the spin iterations they made until it served them
+/// (`services/memmgr/docs/memory-pool.md` § Concurrency). A take that finds
+/// the lock free counts nothing, so an uncontended lock pays no shared write.
+pub struct LockWaits
+{
+    contended: AtomicU64,
+    spins: AtomicU64,
+}
+
+impl LockWaits
+{
+    /// No wait counted.
+    #[must_use]
+    pub const fn new() -> Self
+    {
+        Self {
+            contended: AtomicU64::new(0),
+            spins: AtomicU64::new(0),
+        }
+    }
+
+    /// The takes that waited and their spin iterations so far.
+    #[must_use]
+    pub fn read(&self) -> (u64, u64)
+    {
+        (
+            self.contended.load(Ordering::Relaxed),
+            self.spins.load(Ordering::Relaxed),
+        )
+    }
+
+    fn count(&self, spins: u64)
+    {
+        self.contended.fetch_add(1, Ordering::Relaxed);
+        self.spins.fetch_add(spins, Ordering::Relaxed);
+    }
+}
+
+impl Default for LockWaits
+{
+    fn default() -> Self
+    {
+        Self::new()
+    }
+}
 
 /// A FIFO spin lock with no data of its own.
 pub struct TicketLock
@@ -50,6 +97,23 @@ impl TicketLock
         while self.serving.load(Ordering::Acquire) != ticket
         {
             spin_loop();
+        }
+    }
+
+    /// Take the lock as [`Self::lock`] does, counting the wait in `waits`
+    /// when it was held or waited for.
+    pub fn lock_counted(&self, waits: &LockWaits)
+    {
+        let ticket = self.next.fetch_add(1, Ordering::Relaxed);
+        let mut spins: u64 = 0;
+        while self.serving.load(Ordering::Acquire) != ticket
+        {
+            spin_loop();
+            spins = spins.saturating_add(1);
+        }
+        if spins != 0
+        {
+            waits.count(spins);
         }
     }
 
@@ -101,6 +165,7 @@ impl Default for TicketLock
 pub struct SpinMutex<T>
 {
     lock: TicketLock,
+    waits: LockWaits,
     value: UnsafeCell<T>,
 }
 
@@ -116,16 +181,26 @@ impl<T> SpinMutex<T>
     {
         Self {
             lock: TicketLock::new(),
+            waits: LockWaits::new(),
             value: UnsafeCell::new(value),
         }
     }
 
     /// Take the lock and reach the value through the guard, which releases
-    /// the lock when it drops.
+    /// the lock when it drops. A take that waits is counted ([`Self::waits`]).
     pub fn lock(&self) -> SpinGuard<'_, T>
     {
-        self.lock.lock();
+        self.lock.lock_counted(&self.waits);
         SpinGuard { mutex: self }
+    }
+
+    /// The takes of the lock that waited, and their spin iterations, so far:
+    /// those of [`Self::lock`] and of every retake after
+    /// [`SpinGuard::unlocked`].
+    #[must_use]
+    pub fn waits(&self) -> (u64, u64)
+    {
+        self.waits.read()
     }
 
     /// Whether some thread holds the lock.
@@ -150,20 +225,20 @@ impl<T> SpinGuard<'_, T>
     /// across it, and `f` reaches the value only by taking the lock itself.
     pub fn unlocked<R>(&mut self, f: impl FnOnce() -> R) -> R
     {
-        /// Takes the lock again when it drops.
-        struct Relock<'a>(&'a TicketLock);
+        /// Takes the lock again when it drops, counting the wait.
+        struct Relock<'a>(&'a TicketLock, &'a LockWaits);
 
         impl Drop for Relock<'_>
         {
             fn drop(&mut self)
             {
-                self.0.lock();
+                self.0.lock_counted(self.1);
             }
         }
 
         // SAFETY: the guard exists, so this thread holds the lock.
         unsafe { self.mutex.lock.unlock() };
-        let _relock = Relock(&self.mutex.lock);
+        let _relock = Relock(&self.mutex.lock, &self.mutex.waits);
         f()
     }
 }
@@ -205,6 +280,8 @@ impl<T> Drop for SpinGuard<'_, T>
 pub struct Stripes
 {
     locks: [TicketLock; STRIPES],
+    /// The waits of every stripe's takers together.
+    waits: LockWaits,
 }
 
 /// Stripe locks in a [`Stripes`]. A tuning value that bounds no capacity:
@@ -219,7 +296,16 @@ impl Stripes
     {
         Self {
             locks: [const { TicketLock::new() }; STRIPES],
+            waits: LockWaits::new(),
         }
+    }
+
+    /// The takes of any stripe that waited, and their spin iterations, so
+    /// far ([`Self::lock`]).
+    #[must_use]
+    pub fn waits(&self) -> (u64, u64)
+    {
+        self.waits.read()
     }
 
     /// The stripe `key` takes: a mix of every bit of the key, so keys that
@@ -249,11 +335,12 @@ impl Stripes
         &self.locks[Self::of(key)]
     }
 
-    /// Take the stripe of `key`, released when the guard drops.
+    /// Take the stripe of `key`, released when the guard drops. A take that
+    /// waits is counted ([`Self::waits`]).
     pub fn lock(&self, key: u64) -> StripeGuard<'_>
     {
         let lock = self.stripe(key);
-        lock.lock();
+        lock.lock_counted(&self.waits);
         StripeGuard { lock }
     }
 
@@ -485,6 +572,64 @@ mod tests
     use std::thread;
 
     use super::*;
+
+    #[test]
+    fn a_take_counts_a_wait_only_when_it_found_the_lock_held()
+    {
+        let m = Arc::new(SpinMutex::new(0u64));
+        for _ in 0..4
+        {
+            *m.lock() += 1;
+        }
+        assert_eq!(m.waits(), (0, 0));
+        let waiting = Arc::new(AtomicBool::new(false));
+        let held = m.lock();
+        let taker = {
+            let (m, waiting) = (Arc::clone(&m), Arc::clone(&waiting));
+            thread::spawn(move || {
+                waiting.store(true, Ordering::Release);
+                *m.lock() += 1;
+            })
+        };
+        while !waiting.load(Ordering::Acquire)
+        {
+            spin_loop();
+        }
+        // Long enough for the taker to draw its ticket and spin.
+        thread::sleep(std::time::Duration::from_millis(20));
+        drop(held);
+        taker.join().unwrap();
+        let (contended, spins) = m.waits();
+        assert_eq!(contended, 1);
+        assert!(spins > 0);
+        assert_eq!(*m.lock(), 5);
+        assert_eq!(m.waits().0, 1);
+    }
+
+    #[test]
+    fn stripes_count_the_waits_of_every_stripe_together()
+    {
+        let s = Arc::new(Stripes::new());
+        drop(s.lock(1));
+        assert_eq!(s.waits(), (0, 0));
+        let waiting = Arc::new(AtomicBool::new(false));
+        let held = s.lock(7);
+        let taker = {
+            let (s, waiting) = (Arc::clone(&s), Arc::clone(&waiting));
+            thread::spawn(move || {
+                waiting.store(true, Ordering::Release);
+                drop(s.lock(7));
+            })
+        };
+        while !waiting.load(Ordering::Acquire)
+        {
+            spin_loop();
+        }
+        thread::sleep(std::time::Duration::from_millis(20));
+        drop(held);
+        taker.join().unwrap();
+        assert_eq!(s.waits().0, 1);
+    }
 
     #[test]
     fn a_mutex_serialises_every_increment_of_many_threads()

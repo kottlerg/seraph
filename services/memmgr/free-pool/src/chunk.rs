@@ -383,6 +383,48 @@ impl ChunkEntry
         })
     }
 
+    /// The reverse of [`Self::back`] for the run at the head of the run list
+    /// that backs the `pages` pages from page `first`, `next` being the run
+    /// after it: those pages leave the mask, and the chunk, unpinned, keeps
+    /// `next` as the head of its run list, or is unbacked when no page of it
+    /// holds data any more.
+    ///
+    /// # Errors
+    /// [`ChunkError::State`] when the chunk is not resident, and
+    /// [`ChunkError::Window`] when the window is empty, leaves the chunk, or
+    /// covers a page the chunk does not hold.
+    pub fn unback(self, first: u32, pages: u32, next: NodeIdx) -> Result<Self, ChunkError>
+    {
+        match self.state
+        {
+            ChunkState::Resident =>
+            {}
+            ChunkState::Unbacked
+            | ChunkState::Evicting
+            | ChunkState::Compressed
+            | ChunkState::Raw
+            | ChunkState::Writing
+            | ChunkState::OnDisk
+            | ChunkState::Lost => return Err(ChunkError::State),
+        }
+        let window = Self::window(first, pages).ok_or(ChunkError::Window)?;
+        if self.backed & window != window
+        {
+            return Err(ChunkError::Window);
+        }
+        let backed = self.backed & !window;
+        if backed == 0
+        {
+            return Ok(Self::UNBACKED);
+        }
+        Ok(Self {
+            backed,
+            pinned: false,
+            link: next,
+            ..self
+        })
+    }
+
     /// Start evicting a resident chunk under the job slot `job`: its runs stay
     /// on the entry, unmapped, until the eviction finishes or a fault cancels
     /// it. A job slot holds one eviction at a time, so the slot names the
@@ -776,6 +818,7 @@ fn child<S: SlotStore>(arena: &Arena<S>, dir: NodeIdx, pos: usize) -> NodeIdx
         | Node::Object(_)
         | Node::ZeroFrame(_)
         | Node::Reclaim(_)
+        | Node::Cache(_)
         | Node::Holder(_) => NODE_NULL,
     }
 }
@@ -836,6 +879,7 @@ pub fn entry<S: SlotStore>(arena: &Arena<S>, root: NodeIdx, height: u32, index: 
             | Node::Object(_)
             | Node::ZeroFrame(_)
             | Node::Reclaim(_)
+            | Node::Cache(_)
             | Node::Holder(_),
         )
         | None => ChunkEntry::UNBACKED,
@@ -977,6 +1021,7 @@ pub fn release<S: SlotStore>(
             | Node::Object(_)
             | Node::ZeroFrame(_)
             | Node::Reclaim(_)
+            | Node::Cache(_)
             | Node::Holder(_) =>
             {
                 continue;

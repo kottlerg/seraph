@@ -26,7 +26,7 @@
 //! marker ([`check_focus`]).
 
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -46,7 +46,9 @@ use crate::qemu::{
     Firmware, GdbMode, QemuLaunchSpec, SecondDisk, SecondSlot, build_qemu_argv_for,
     validate_sysroot_for_launch,
 };
+use crate::qmp;
 use crate::regex::Regex;
+use crate::socket_dir::SocketDir;
 use crate::sysroot::ImageHarness;
 use crate::term::filter::FilterWriter;
 use crate::util::{require_tool, step};
@@ -68,6 +70,11 @@ enum Status
 {
     Pass,
     Ok,
+    /// QEMU exited cleanly with no marker after a guest reset: the reason
+    /// of its QMP `SHUTDOWN` event was `guest-reset` (a triple fault, or
+    /// a reset the guest asked for), which `-no-reboot` turns into an exit
+    /// ([`shutdown_status`]).
+    Reset,
     Fail,
     Hang,
     Err(i32),
@@ -89,9 +96,10 @@ impl Status
     /// through `log_prefix`, so the purge of earlier runs' logs cannot
     /// drift from the names `finalize_log` writes. A new variant MUST be
     /// added here.
-    const ALL: [Status; 6] = [
+    const ALL: [Status; 7] = [
         Status::Pass,
         Status::Ok,
+        Status::Reset,
         Status::Fail,
         Status::Hang,
         Status::Err(0),
@@ -104,6 +112,7 @@ impl Status
         {
             Status::Pass => "PASS".into(),
             Status::Ok => "OK".into(),
+            Status::Reset => "RESET".into(),
             Status::Fail => "FAIL".into(),
             Status::Hang => "HANG".into(),
             Status::Err(rc) => format!("ERR rc={rc}"),
@@ -122,6 +131,7 @@ impl Status
             // log lost diagnostic context on a real CI flake debugging
             // round (see commit message for PR #138).
             Status::Ok => Some("OK"),
+            Status::Reset => Some("RESET"),
             Status::Fail => Some("FAIL"),
             Status::Hang => Some("HANG"),
             Status::Err(_) => Some("ERR"),
@@ -325,6 +335,11 @@ fn run_waves(
                     })?;
                 }
                 let vars = firmware.launch_vars()?;
+                // The run's QMP socket, which QEMU waits on before it runs
+                // the guest, so the shutdown watcher sees its SHUTDOWN event
+                // whenever it comes; held until the QEMU has exited.
+                let sockets = SocketDir::create()?;
+                let qmp_socket = sockets.socket("run.qmp")?;
 
                 let spec = QemuLaunchSpec {
                     arch,
@@ -351,7 +366,8 @@ fn run_waves(
                     {
                         GdbMode::Off
                     },
-                    qmp_socket: None,
+                    qmp_socket: Some(qmp_socket.as_path()),
+                    qmp_wait: true,
                     vmgenid_guid: Some("auto"),
                     incoming: None,
                     riscv_mmu,
@@ -399,6 +415,11 @@ fn run_waves(
                     .take()
                     .context("QEMU stdout was piped but unavailable")?;
                 let forwarder = spawn_stdout_forwarder(qemu_stdout, log_file, slot)?;
+                let watcher = spawn_shutdown_watcher(
+                    qmp_socket.clone(),
+                    timeout.saturating_add(fail_grace),
+                    slot,
+                )?;
 
                 let (exit_rc, hung) = wait_with_timeout(
                     &mut child.0,
@@ -412,10 +433,12 @@ fn run_waves(
                 // sees the complete byte stream even when the watchdog
                 // killed QEMU mid-write.
                 join_forwarder(forwarder, run_id);
+                let reason = join_shutdown_watcher(watcher, run_id);
                 let elapsed = started.elapsed();
 
                 let log_text = read_log(&log_path).unwrap_or_default();
                 let (status, matched) = classify(exit_rc, hung, &log_text, &markers);
+                let status = shutdown_status(status, reason.as_deref());
                 let (status, matched) = checks.judge(status, matched, &log_text);
 
                 let outcome = RunOutcome {
@@ -435,6 +458,7 @@ fn run_waves(
                         accel,
                         execution,
                         run: run_id,
+                        clocksource: crate::host_lock::clocksource(),
                     };
                     save_log(dir, &log_path, &saved, &outcome)?;
                     kept_logs.push(dir.join(saved_log_name(&saved)));
@@ -466,10 +490,11 @@ fn run_waves(
     if set_failure(&summary)
     {
         bail!(
-            "run: {}/{} runs passed (ok={} fail={} hang={} err={} qemu_crash={})",
+            "run: {}/{} runs passed (ok={} reset={} fail={} hang={} err={} qemu_crash={})",
             summary.pass,
             runs,
             summary.ok,
+            summary.reset,
             summary.fail,
             summary.hang,
             summary.err,
@@ -483,6 +508,7 @@ struct Summary
 {
     pass: u32,
     ok: u32,
+    reset: u32,
     fail: u32,
     hang: u32,
     err: u32,
@@ -498,6 +524,7 @@ fn set_failure(summary: &Summary) -> bool
 {
     let failures = summary
         .ok
+        .saturating_add(summary.reset)
         .saturating_add(summary.fail)
         .saturating_add(summary.hang)
         .saturating_add(summary.err);
@@ -882,10 +909,49 @@ fn spawn_stdout_forwarder(
             let mut sink = FilterWriter::new(log_sink);
             std::io::copy(&mut child_stdout, &mut sink)
                 .context("forwarding QEMU stdout into per-slot log")?;
-            sink.flush().context("flushing per-slot log")?;
+            sink.finish().context("ending per-slot log")?;
             Ok(())
         })
         .context("spawning stdout forwarder thread")
+}
+
+/// Spawn a thread that connects to the run's QMP socket, which QEMU waits
+/// on before it runs the guest, and waits up to `timeout` for QEMU's
+/// `SHUTDOWN` event ([`qmp::watch_shutdown`]). Named `shutdown-<slot>`,
+/// as the forwarder is.
+fn spawn_shutdown_watcher(
+    socket: PathBuf,
+    timeout: Duration,
+    slot: u32,
+) -> Result<JoinHandle<Result<Option<String>>>>
+{
+    thread::Builder::new()
+        .name(format!("shutdown-{slot}"))
+        .spawn(move || qmp::watch_shutdown(&socket, timeout))
+        .context("spawning QMP shutdown watcher thread")
+}
+
+/// Join a shutdown watcher: the `SHUTDOWN` event's reason; `None` when
+/// QEMU ended without one (a watchdog kill) or the watcher failed, which is
+/// reported. A watcher that cannot connect leaves the guest unstarted, so
+/// that run is a `HANG` with this warning.
+fn join_shutdown_watcher(handle: JoinHandle<Result<Option<String>>>, run_id: u32)
+-> Option<String>
+{
+    match handle.join()
+    {
+        Ok(Ok(reason)) => reason,
+        Ok(Err(err)) =>
+        {
+            eprintln!("run {run_id}: QMP shutdown watcher: {err:#}");
+            None
+        }
+        Err(_) =>
+        {
+            eprintln!("run {run_id}: QMP shutdown watcher panicked");
+            None
+        }
+    }
 }
 
 /// A spawned QEMU, killed and reaped when it goes out of scope: a worker
@@ -1177,6 +1243,20 @@ fn classify(exit_rc: i32, hung: bool, log: &str, markers: &Markers) -> (Status, 
     (Status::Err(exit_rc), None)
 }
 
+/// `status` after the reason of QEMU's `SHUTDOWN` event: a clean exit with
+/// no marker (`OK`) whose reason is `guest-reset` is a `RESET`. Under
+/// `-no-reboot` a guest reset ends QEMU as a power-off does, with exit code
+/// 0, so only the event tells them apart. Every other status, and an `OK`
+/// with another reason or none read, is `status`.
+fn shutdown_status(status: Status, reason: Option<&str>) -> Status
+{
+    match (status, reason)
+    {
+        (Status::Ok, Some("guest-reset")) => Status::Reset,
+        (status, _) => status,
+    }
+}
+
 /// The reason a run without its pass marker lost its userspace console at the
 /// logd handover: its log has init-logd's last line ([`HANDOVER_MARKER`]) and
 /// no userspace line after it, so real-logd, which owns the console from
@@ -1245,6 +1325,10 @@ struct SavedRun
     /// trailer records as `icount=on` or `icount=off`.
     execution: Execution,
     run: u32,
+    /// The host kernel's clocksource when the run ended
+    /// (`crate::host_lock::clocksource`), which a host-mode comparison
+    /// requires to be `REFERENCE_CLOCKSOURCE`.
+    clocksource: Option<String>,
 }
 
 /// File name `--save-logs` gives a run's copy: `<arch>-<cpus>cpu-<run>.log`.
@@ -1264,7 +1348,7 @@ pub(crate) fn saved_log_file(arch: Arch, cpus: u32, run: u32) -> String
 fn trailer_line(saved: &SavedRun, outcome: &RunOutcome) -> String
 {
     format!(
-        "{}arch={} cpus={} accel={} icount={} run={} outcome={} wall_s={:.3}",
+        "{}arch={} cpus={} accel={} icount={} run={} outcome={} wall_s={:.3} clocksource={}",
         crate::timing::TRAILER_PREFIX,
         saved.arch,
         saved.cpus,
@@ -1276,7 +1360,8 @@ fn trailer_line(saved: &SavedRun, outcome: &RunOutcome) -> String
         },
         saved.run,
         outcome.status.label().replace(' ', "_"),
-        outcome.elapsed.as_secs_f64()
+        outcome.elapsed.as_secs_f64(),
+        saved.clocksource.as_deref().unwrap_or("unknown")
     )
 }
 
@@ -1397,6 +1482,7 @@ fn print_summary(args: &RunArgs, runs: u32, workdir: &Path, outcomes: &[RunOutco
     let mut summary = Summary {
         pass: 0,
         ok: 0,
+        reset: 0,
         fail: 0,
         hang: 0,
         err: 0,
@@ -1409,6 +1495,7 @@ fn print_summary(args: &RunArgs, runs: u32, workdir: &Path, outcomes: &[RunOutco
         {
             Status::Pass => summary.pass = summary.pass.saturating_add(1),
             Status::Ok => summary.ok = summary.ok.saturating_add(1),
+            Status::Reset => summary.reset = summary.reset.saturating_add(1),
             Status::Fail => summary.fail = summary.fail.saturating_add(1),
             Status::Hang => summary.hang = summary.hang.saturating_add(1),
             Status::Err(_) => summary.err = summary.err.saturating_add(1),
@@ -1427,8 +1514,14 @@ fn print_summary(args: &RunArgs, runs: u32, workdir: &Path, outcomes: &[RunOutco
         args.launch.arch, args.parallel, runs, args.timeout
     );
     println!(
-        "pass={}  ok={}  fail={}  hang={}  err={}  qemu_crash={}",
-        summary.pass, summary.ok, summary.fail, summary.hang, summary.err, summary.qemu_crash,
+        "pass={}  ok={}  reset={}  fail={}  hang={}  err={}  qemu_crash={}",
+        summary.pass,
+        summary.ok,
+        summary.reset,
+        summary.fail,
+        summary.hang,
+        summary.err,
+        summary.qemu_crash,
     );
     if summary.qemu_crash > 0
     {
@@ -1907,6 +2000,44 @@ mod tests
         ));
     }
 
+    // Defect caught: a guest reset under `-no-reboot`, which ends QEMU with
+    // exit code 0 and no marker, read as the clean power-off `OK` is; or a
+    // marker no longer deciding a run whose guest then reset.
+    #[test]
+    fn a_clean_exit_after_a_guest_reset_is_a_reset()
+    {
+        let log = "[    2.102117] INFO   [usertest] starting\n";
+        let markers = default_markers();
+        let ok = || classify(0, false, log, &markers).0;
+        assert!(matches!(
+            shutdown_status(ok(), Some("guest-reset")),
+            Status::Reset
+        ));
+        assert!(matches!(
+            shutdown_status(ok(), Some("guest-shutdown")),
+            Status::Ok
+        ));
+        assert!(matches!(shutdown_status(ok(), None), Status::Ok));
+        assert!(matches!(
+            shutdown_status(Status::Pass, Some("guest-reset")),
+            Status::Pass
+        ));
+        assert!(matches!(
+            shutdown_status(Status::Hang, Some("guest-reset")),
+            Status::Hang
+        ));
+        let reset = Summary {
+            pass: 1,
+            ok: 0,
+            reset: 1,
+            fail: 0,
+            hang: 0,
+            err: 0,
+            qemu_crash: 0,
+        };
+        assert!(set_failure(&reset));
+    }
+
     // Defect caught: a set whose only run crashed QEMU exiting 0, so a CI
     // cell is green with no test run; or a crash beside a pass failing the
     // set the tolerance exists for.
@@ -1916,6 +2047,7 @@ mod tests
         let summary = |pass, qemu_crash, hang| Summary {
             pass,
             ok: 0,
+            reset: 0,
             fail: 0,
             hang,
             err: 0,
@@ -2151,6 +2283,7 @@ mod tests
             accel: "tcg",
             execution: Execution::Icount,
             run: 2,
+            clocksource: Some("tsc".to_string()),
         };
         let outcome = RunOutcome {
             run: 2,
@@ -2169,6 +2302,8 @@ mod tests
         assert_eq!(t.cpus, Some(65));
         assert_eq!(t.accel.as_deref(), Some("tcg"));
         assert!((t.wall_secs.unwrap() - 71.25).abs() < 1e-9);
+        let run = crate::benchmark::parse_run(&text).unwrap();
+        assert_eq!(run.clocksource.as_deref(), Some("tsc"));
     }
 
     // SIGKILL (our own timeout kill, or OOM) is NOT a tolerated QEMU crash.

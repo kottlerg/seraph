@@ -307,7 +307,7 @@ fn forward_death_to_logd(badge: u64, exit_reason: u64)
         Ok(()) | Err(QUEUE_FULL) => (),
         Err(e) =>
         {
-            std::os::seraph::log!(warn: "death forward to logd failed (badge={badge}, err={e})");
+            std::os::seraph::log!(warn: "death forward to logd failed (badge={badge}, err={e:#x})");
         }
     }
 }
@@ -2362,7 +2362,7 @@ fn finalize_creation(
     }
     else if image_ref != 0 || restored.is_some()
     {
-        std::os::seraph::log!(warn: "shared image or restore without a pager; spawn refused");
+        std::os::seraph::log!(warn: "spawn refused: shared image or restore without a pager");
         let _ = syscall::cap_delete(thread_for_caller);
         let _ = syscall::cap_delete(process_handle);
         return Err(procmgr_errors::OUT_OF_MEMORY);
@@ -2460,7 +2460,7 @@ fn bind_death_observers(
     let bound = crate::lock(deaths).bind_thread(child_thread, badge);
     if let Err(e) = bound
     {
-        std::os::seraph::log!(warn: "main-thread death bind failed (err={e}); spawn refused");
+        std::os::seraph::log!(warn: "main-thread death bind failed (err={e:#x})");
         return Err(procmgr_errors::OUT_OF_MEMORY);
     }
 
@@ -2477,7 +2477,7 @@ fn bind_death_observers(
     let bound = crate::lock(deaths).bind_aspace(child_aspace, badge);
     if let Err(e) = bound
     {
-        std::os::seraph::log!(warn: "address-space death bind failed (err={e}); spawn refused");
+        std::os::seraph::log!(warn: "address-space death bind failed (err={e:#x})");
         return Err(procmgr_errors::OUT_OF_MEMORY);
     }
     Ok(())

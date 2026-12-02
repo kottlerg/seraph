@@ -744,9 +744,17 @@ CPUs with `--timing` under the exclusive grant (`cargo xtask run --arch x86_64 -
 <dir>/ubench`, since both name their logs by architecture, CPU count and run), and `cargo xtask
 bench-check --mode host <dir>/ktest/*.log <dir>/ubench/*.log`, which reports each measurement's
 lowest p50 against its baseline under `xtask/baselines/bench/host/x86_64/` and its band in `BANDS`
-there. Host mode gates nothing: no CI runner is the reference host, and the time one session reads
-bounds no other host's, so its report is evidence that a PR's body accounts for, not a check its CI
-run makes. riscv64 has no host mode: the reference host has no riscv64 KVM and no riscv64 hardware.
+there. A host-mode time is taken only while the reference host's kernel keeps time on the TSC
+(`REFERENCE_CLOCKSOURCE`, `xtask/src/host_lock.rs`): once its clocksource watchdog marks the TSC
+unstable and moves to another clocksource, KVM keeps no stable guest TSC, and until the host
+reboots the cross-CPU wake and demand-fault times read that state, by 25% to 25 times. So a
+`--timing` boot is refused on another clocksource, each saved log's trailer records the host's
+clocksource, and `bench-check --mode host` and `bench-baseline --host` refuse a log that records
+another or none. The watchdog can mark the TSC again in any boot of the host, since its kernel
+command line does not exempt the TSC from it. Host mode gates nothing: no CI runner is the
+reference host, and the time one session reads bounds no other host's, so its report is evidence
+that a PR's body accounts for, not a check its CI run makes. riscv64 has no host mode: the
+reference host has no riscv64 KVM and no riscv64 hardware.
 
 A PR states a performance purpose when its body states that its purpose is to make a benchmarked
 path faster, or rests a claim on the time a benchmark measures. Such a PR, unless its changes
@@ -2248,7 +2256,7 @@ host emulator, is run again and the re-run's outcome stands (`run --runs` exits 
 with no `PASS`, whatever its `QEMU-CRASH` count, and tolerates a `QEMU-CRASH` only beside a
 `PASS`); a run that ran beside another QEMU and
 HANGs or fails a timing check is run again once with no other QEMU beside it (`--alone`), and the
-re-run's outcome stands; `OK` and `ERR` count as failures. The
+re-run's outcome stands; `OK`, `RESET` and `ERR` count as failures. The
 PR's own diff at a head is the diff from that head's merge base with the fetched `master` to the
 head (after `git fetch origin`, `git diff $(git merge-base <head> origin/master) <head>`), so it
 excludes what a merge or rebase from `master` brings in. A run's surface is the surface that owes

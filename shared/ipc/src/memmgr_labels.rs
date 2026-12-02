@@ -200,8 +200,9 @@ pub const DONATE_MEMORY_CAPS: u64 = 5;
 ///   ([`REGION_COMMIT`]) can still take from the free runs: their pages
 ///   that hold no frame yet, with bounds on the page tables and metadata
 ///   they can need. A commitment is admitted against `data[3]` plus
-///   `data[15]` less this; every other admission reads the free pages
-///   outside `promised`, `data[17]`.
+///   `data[15]` less this, `data[3]` read less the run of a cache refill
+///   in flight as `data[16]` reads it; every other admission reads the free
+///   pages outside `promised`, `data[17]`.
 /// * `data[9]` — `store_bytes`: the subset of `pool_total_bytes` the
 ///   compressed store holds, the stored pages of every evicted chunk.
 /// * `data[10]` — `swapped_bytes`: the pages of every evicted chunk, in
@@ -242,12 +243,15 @@ pub const DONATE_MEMORY_CAPS: u64 = 5;
 ///   overrun (decline code 11) when it finds none. The draw room is open at
 ///   [`DEMAND_CHUNK_BYTES`] or more, room for any one committed draw (a
 ///   fault's, or the restore of a committed chunk), and a
-///   [`REGISTER_PRESSURE`] draw-room bit says it opened.
+///   [`REGISTER_PRESSURE`] draw-room bit says it opened. It reads `data[3]`
+///   less the run of a cache refill in flight, a part of `data[23]` no
+///   selection reaches until the refill ends.
 /// * `data[17]` — `uncommitted_free_bytes`: the free pages outside
 ///   `promised`, which a charge that takes frames now may take and the
 ///   pressure level reads: `data[3]` plus `data[15]` less `data[8]`, and
 ///   at most `data[3]`. While `data[15]` is `0` it is `data[3]` less
-///   `data[8]`; with an allowance it can be all of `data[3]`.
+///   `data[8]`; with an allowance it can be all of `data[3]`. It reads
+///   `data[3]` less the run of a cache refill in flight, as `data[16]` does.
 /// * `data[18]` — `committed_swapped_bytes`: the part of `data[8]` the
 ///   evicted chunks of committed regions hold for their restores, the subset
 ///   of `data[10]` in committed regions. An eviction or a restore of such a
@@ -269,6 +273,14 @@ pub const DONATE_MEMORY_CAPS: u64 = 5;
 ///   ends with it open. It is that latch alone: with it 0, memmgr may still
 ///   evict while `data[3]` is below `data[8]`. Read with `data[16]` in one
 ///   reply, which crashd's hold reads to re-ask a held commit overrun.
+/// * `data[23]` — `cached_bytes`: the part of `data[3]` the receive
+///   threads' caches of free demand-chunk runs hold.
+/// * `data[24]`, `data[25]` — the takes of memmgr's ledger lock that
+///   found it held, and their spin iterations; `data[26]`, `data[27]` the
+///   same for its per-process stripe locks. Counts that only move up.
+/// * `data[28]`, `data[29]` — the restores of evicted chunks memmgr made
+///   with its ledger lock held throughout, and the microseconds it held it
+///   across them. Counts that only move up.
 ///
 /// The pages in no account are `data[2]` less `data[3]`, `data[4]`,
 /// `data[9]`, `data[20]` and `data[21]`. memmgr keeps each page it owns
@@ -277,7 +289,7 @@ pub const DONATE_MEMORY_CAPS: u64 = 5;
 /// The all-RAM-accounted identity is `data[0] == data[1] + data[2]`: every
 /// page of RAM is either fixed kernel reserve or in memmgr's pool, with no
 /// invisible residue. A nonzero `data[0] - data[1] - data[2]` is leaked
-/// "dark" memory. `data[3]` to `data[22]` are appended fields — readers
+/// "dark" memory. `data[3]` to `data[29]` are appended fields — readers
 /// needing only the identity may ignore them.
 pub const QUERY_POOL_STATUS: u64 = 6;
 /// Register a demand-paged anonymous region for the calling process.

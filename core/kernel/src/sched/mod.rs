@@ -7583,7 +7583,7 @@ unsafe fn pull_unpinned_ready(_src_cpu: usize, _dst_cpu: usize, _rule: PullRule)
 pub unsafe fn enqueue_and_wake(tcb: *mut ThreadControlBlock, target_cpu: usize)
 {
     // SAFETY: the caller's contract is wake_linking's.
-    unsafe { wake_linking::<false>(tcb, target_cpu) };
+    unsafe { wake_linking::<LINK_TAIL>(tcb, target_cpu) };
 }
 
 /// Release the wake-in-flight pin on `tcb`, which lets a waiting
@@ -7603,25 +7603,59 @@ unsafe fn release_wake_pin(tcb: *mut ThreadControlBlock)
     }
 }
 
-/// [`enqueue_and_wake`] at the placement `target` of [`select_wake_target`]:
-/// a [`WakeLink::Front`] link, a pass, goes into the front segment of the
+/// [`enqueue_and_wake`] at the placement `target` of [`select_wake_target`]
+/// or [`select_reply_target`]: a [`WakeLink::Front`] link, a pass, or a
+/// [`WakeLink::Home`] link, a home pass, goes into the front segment of the
 /// fair queue of `target.cpu` when the link is made there and the level read
-/// under `sched_lock` is still fair; any other link goes to the tail.
+/// under `sched_lock` is still fair, and a home pass then asks that CPU to
+/// displace the thread it runs; any other link goes to the tail.
 ///
 /// # Safety
 /// As for [`enqueue_and_wake`], with `target.cpu` as `target_cpu`.
 #[cfg(not(test))]
 pub unsafe fn enqueue_and_wake_at(tcb: *mut ThreadControlBlock, target: WakeTarget)
 {
-    if target.link == WakeLink::Front
+    match target.link
     {
-        // SAFETY: the caller's contract is wake_linking's.
-        unsafe { wake_linking::<true>(tcb, target.cpu) };
+        WakeLink::Front =>
+        {
+            // SAFETY: the caller's contract is wake_linking's.
+            unsafe { wake_linking::<LINK_FRONT>(tcb, target.cpu) };
+        }
+        WakeLink::Tail =>
+        {
+            // SAFETY: as above.
+            unsafe { wake_linking::<LINK_TAIL>(tcb, target.cpu) };
+        }
+        WakeLink::Home =>
+        {
+            // SAFETY: as above.
+            unsafe { wake_linking::<LINK_HOME>(tcb, target.cpu) };
+        }
     }
-    else
+}
+
+/// The code of a [`WakeLink::Tail`] link in the per-link copies of the wake
+/// ([`wake_linking`], [`link_woken`]).
+#[cfg(not(test))]
+const LINK_TAIL: u8 = 0;
+/// The code of a [`WakeLink::Front`] link, as for [`LINK_TAIL`].
+#[cfg(not(test))]
+const LINK_FRONT: u8 = 1;
+/// The code of a [`WakeLink::Home`] link, as for [`LINK_TAIL`].
+#[cfg(not(test))]
+const LINK_HOME: u8 = 2;
+
+/// The link a per-link copy of the wake makes for its code `link`
+/// ([`LINK_TAIL`], [`LINK_FRONT`], [`LINK_HOME`]).
+#[cfg(not(test))]
+const fn wake_link_of(link: u8) -> WakeLink
+{
+    match link
     {
-        // SAFETY: as above.
-        unsafe { wake_linking::<false>(tcb, target.cpu) };
+        LINK_FRONT => WakeLink::Front,
+        LINK_HOME => WakeLink::Home,
+        _ => WakeLink::Tail,
     }
 }
 
@@ -7704,7 +7738,7 @@ pub unsafe fn wake_passing(tcb: *mut ThreadControlBlock, target: WakeTarget)
     {
         // SAFETY: tcb is valid and its sched_lock held, with the flags
         // lock_for_wake returned; link_cpu is locked_link_cpu's over cpu.
-        unsafe { link_woken::<true>(tcb, cpu, link_cpu, sched_saved) };
+        unsafe { link_woken::<LINK_FRONT>(tcb, cpu, link_cpu, sched_saved) };
         return None;
     }
     // Counted against this CPU before the retarget below, as the link counts.
@@ -7734,13 +7768,14 @@ pub unsafe fn wake_passing(tcb: *mut ThreadControlBlock, target: WakeTarget)
     Some(PassedThread { tcb })
 }
 
-/// The wake of [`enqueue_and_wake_at`], one copy for a pass (`FRONT`) and
-/// one for a tail link, so a tail wake carries none of the pass's tests.
+/// The wake of [`enqueue_and_wake_at`], one copy for each link code `LINK`
+/// ([`LINK_TAIL`], [`LINK_FRONT`], [`LINK_HOME`]), so a tail wake carries
+/// none of a pass's tests.
 ///
 /// # Safety
 /// As for [`enqueue_and_wake`].
 #[cfg(not(test))]
-unsafe fn wake_linking<const FRONT: bool>(tcb: *mut ThreadControlBlock, target_cpu: usize)
+unsafe fn wake_linking<const LINK: u8>(tcb: *mut ThreadControlBlock, target_cpu: usize)
 {
     if target_cpu >= MAX_CPUS
     {
@@ -7761,7 +7796,7 @@ unsafe fn wake_linking<const FRONT: bool>(tcb: *mut ThreadControlBlock, target_c
     let link_cpu = unsafe { locked_link_cpu(tcb, target_cpu) };
     // SAFETY: tcb is valid and its sched_lock held, with the flags
     // lock_for_wake returned; link_cpu is locked_link_cpu's over target_cpu.
-    unsafe { link_woken::<FRONT>(tcb, target_cpu, link_cpu, sched_saved) };
+    unsafe { link_woken::<LINK>(tcb, target_cpu, link_cpu, sched_saved) };
 }
 
 /// Take `tcb`'s `sched_lock` for a wake and settle every wake that links
@@ -7907,9 +7942,12 @@ unsafe fn lock_for_wake(tcb: *mut ThreadControlBlock) -> Option<u64>
 
 /// The link of a wake [`lock_for_wake`] left to its caller: on `link_cpu`,
 /// the CPU [`locked_link_cpu`] chose over the waker's `target_cpu`, in the
-/// front segment for a pass (`FRONT`) made there at a fair level, else at the
-/// tail. Writes the wake under both locks, releases the pin and both locks,
-/// and wakes `link_cpu` when it is another CPU's.
+/// front segment for a pass or a home pass (`LINK` [`LINK_FRONT`] or
+/// [`LINK_HOME`]) made there at a fair level, else at the tail. A home pass
+/// linked there then asks `link_cpu` to displace the thread it runs
+/// (`PerCpuScheduler::request_displacement`). Writes the wake under both
+/// locks, releases the pin and both locks, and wakes `link_cpu` when it is
+/// another CPU's.
 ///
 /// # Safety
 /// As for [`enqueue_and_wake`]; the caller holds `tcb`'s `sched_lock`, taken
@@ -7922,7 +7960,7 @@ unsafe fn lock_for_wake(tcb: *mut ThreadControlBlock) -> Option<u64>
               frame and the spills of its locked section"
 )]
 #[inline(always)]
-unsafe fn link_woken<const FRONT: bool>(
+unsafe fn link_woken<const LINK: u8>(
     tcb: *mut ThreadControlBlock,
     target_cpu: usize,
     link_cpu: usize,
@@ -7931,17 +7969,17 @@ unsafe fn link_woken<const FRONT: bool>(
 {
     // SAFETY: tcb is valid (the caller's contract).
     let tcb_lock = unsafe { &(*tcb).sched_lock };
-    let link = if FRONT
+    let link = if LINK == LINK_TAIL
     {
-        WakeTarget {
-            cpu: target_cpu,
-            link: WakeLink::Front,
-        }
-        .link_on(link_cpu)
+        WakeLink::Tail
     }
     else
     {
-        WakeLink::Tail
+        WakeTarget {
+            cpu: target_cpu,
+            link: wake_link_of(LINK),
+        }
+        .link_on(link_cpu)
     };
     let target_cpu = link_cpu;
     // A link on this CPU, the waker's (every pass, and most wakes): it reaches
@@ -7986,8 +8024,8 @@ unsafe fn link_woken<const FRONT: bool>(
     // SAFETY: both locks held; tcb is valid.
     if unsafe { sched.enqueue_woken(tcb, priority, link) }
     {
-        // A fair thread linked at the tail starts a fresh turn; a pass runs on
-        // the turn it has. Written before the CPU lock's release publishes the
+        // A fair thread linked at the tail starts a fresh turn; a pass or a
+        // home pass runs on the turn it has. Written before the CPU lock's release publishes the
         // link to the dispatcher.
         if link == WakeLink::Tail
         {
@@ -8003,6 +8041,14 @@ unsafe fn link_woken<const FRONT: bool>(
             // SAFETY: both locks held; tcb valid; sched is target_cpu's
             // scheduler, another CPU's.
             unsafe { count_remote_wake(tcb, sched) };
+            // A home pass of a fair thread asks its CPU to displace the
+            // thread it runs, under that CPU's lock, which its schedule()
+            // holds where it selects the thread it runs.
+            if LINK == LINK_HOME && link == WakeLink::Home && is_fair_level(priority)
+            {
+                // SAFETY: sched's lock is held.
+                unsafe { sched.request_displacement() };
+            }
         }
         // Retarget preferred_cpu only when this call created the link, so the
         // field always names the surviving link's CPU (#359). Its consumers —
@@ -8357,6 +8403,13 @@ pub enum WakeLink
     /// thread (core/kernel/docs/scheduling-internals.md § Wake Protocol
     /// Invariants, "The pass").
     Front,
+    /// A home pass: in the front segment of the fair queue of the CPU the
+    /// woken thread's hard affinity names, another than the waker's, for a
+    /// reply to a fair caller pinned there while its turn lasts; that CPU
+    /// displaces the fair thread it runs at its next return to user mode
+    /// ([`Requeue::Displaced`]; core/kernel/docs/scheduling-internals.md
+    /// § Wake Protocol Invariants, "The home pass").
+    Home,
 }
 
 /// A wake's placement ([`select_wake_target`]): the CPU and the link.
@@ -8381,8 +8434,9 @@ impl WakeTarget
     }
 
     /// The link a thread takes on `cpu`: this target's when `cpu` is its CPU,
-    /// else the tail. A pass holds only on the CPU it was chosen for, whose
-    /// waker runs there; a hard affinity read under the thread's `sched_lock`
+    /// else the tail. A pass holds only on the CPU it was chosen for, the
+    /// waker's, and a home pass only on the CPU the thread was pinned to when
+    /// it was chosen; a hard affinity read under the thread's `sched_lock`
     /// that sends it elsewhere links it at the tail.
     pub fn link_on(self, cpu: usize) -> WakeLink
     {
@@ -8458,6 +8512,26 @@ pub unsafe fn select_wake_target(
 ) -> WakeTarget
 {
     place_wake(&KernelWake { tcb }, exclude, hint)
+}
+
+/// [`select_wake_target`] for a reply's wake of its caller, the reply to a
+/// fault included: as for any wake, but a fair caller pinned to a CPU other
+/// than the waker's is passed home there ([`WakeLink::Home`]) when `hint`
+/// is not [`WakeHint::None`], its turn not having run out, where a wake of
+/// any other kind links it at the tail (core/kernel/docs/scheduling-internals.md
+/// § Wake Protocol Invariants, "The home pass").
+///
+/// # Safety
+/// As for [`select_wake_target`].
+#[cfg(not(test))]
+#[inline]
+pub unsafe fn select_reply_target(
+    tcb: *mut ThreadControlBlock,
+    exclude: Option<usize>,
+    hint: WakeHint,
+) -> WakeTarget
+{
+    place_reply_wake(&KernelWake { tcb }, exclude, hint)
 }
 
 /// What [`WakeView::waker_can_move`] reads of the waker.
@@ -8602,9 +8676,35 @@ fn pass_wake_window(view: &impl WakeView, window: ScanWindow)
 /// "Target CPU selection" orders them.
 fn place_wake(view: &impl WakeView, exclude: Option<usize>, hint: WakeHint) -> WakeTarget
 {
+    place_wake_of::<false>(view, exclude, hint)
+}
+
+/// The placement decision of [`select_reply_target`]: [`place_wake`]'s, with
+/// the home pass ([`home_passes`]) for a caller pinned off the waker's CPU.
+fn place_reply_wake(view: &impl WakeView, exclude: Option<usize>, hint: WakeHint) -> WakeTarget
+{
+    place_wake_of::<true>(view, exclude, hint)
+}
+
+/// [`place_wake`] (`REPLY` false) and [`place_reply_wake`] (`REPLY` true),
+/// one copy each, so a wake that is no reply carries none of the home pass's
+/// tests.
+#[expect(
+    clippy::inline_always,
+    reason = "the body of both placements; inlined into each, the constant `REPLY` folds the \
+              home pass's test away from every wake that is no reply"
+)]
+#[inline(always)]
+fn place_wake_of<const REPLY: bool>(
+    view: &impl WakeView,
+    exclude: Option<usize>,
+    hint: WakeHint,
+) -> WakeTarget
+{
     // Hard affinity wins, even when it names the excluded CPU: affinity is a
     // correctness constraint, not a placement hint. A thread pinned to the
-    // waker's CPU is passed there as an unpinned one would be.
+    // waker's CPU is passed there as an unpinned one would be; a reply passes
+    // one pinned elsewhere home.
     let affinity = view.affinity();
     if affinity != AFFINITY_ANY
     {
@@ -8616,12 +8716,31 @@ fn place_wake(view: &impl WakeView, exclude: Option<usize>, hint: WakeHint) -> W
                 link: WakeLink::Front,
             }
         }
+        else if REPLY && home_passes(view, hint, cpu)
+        {
+            WakeTarget {
+                cpu,
+                link: WakeLink::Home,
+            }
+        }
         else
         {
             WakeTarget::tail(cpu)
         };
     }
     place_unpinned(view, exclude, hint)
+}
+
+/// Whether a reply wake of `hint` passes its caller home to `cpu`, the CPU
+/// its hard affinity names ([`WakeLink::Home`]): the caller's turn has not
+/// run out (a hint other than [`WakeHint::None`]), `cpu` is another than
+/// the waker's and below the CPU count, and the caller is fair.
+fn home_passes(view: &impl WakeView, hint: WakeHint, cpu: usize) -> bool
+{
+    hint != WakeHint::None
+        && cpu != view.this_cpu()
+        && cpu < view.cpu_count()
+        && is_fair_level(view.level())
 }
 
 /// Whether a wake of `hint` passes its thread ([`WakeLink::Front`]) on the
@@ -9450,6 +9569,15 @@ pub enum Requeue
     /// its slice (core/kernel/docs/scheduler.md § Wake Preemption), when its
     /// requeue links it at all.
     Preempted,
+    /// A home pass linked a thread in this CPU's front segment and asked it to
+    /// displace the running fair thread ([`WakeLink::Home`]), which its return
+    /// to user mode does ([`preempt_if_outranked`]): place the current thread
+    /// back in the run queue at its priority, right behind the front segment
+    /// and ahead of every other queued thread, so it keeps its turn and the rest
+    /// of its slice and runs after the passed threads
+    /// (core/kernel/docs/scheduler.md § Wake Preemption), when its requeue links
+    /// it at all.
+    Displaced,
     /// The caller parked, stopped, or exited the current thread: requeue it
     /// only if a concurrent wake has already made it runnable again.
     IfRunnable,
@@ -9457,8 +9585,9 @@ pub enum Requeue
 
 /// Link `current`, the thread [`schedule`] on this CPU is leaving, back on
 /// this CPU's run queue for `priority`: at the head for
-/// [`Requeue::Preempted`], at the tail otherwise. Returns whether the link was
-/// created, as `PerCpuScheduler::enqueue` does.
+/// [`Requeue::Preempted`], right behind the front segment for
+/// [`Requeue::Displaced`], at the tail otherwise. Returns whether the link
+/// was created, as `PerCpuScheduler::enqueue` does.
 ///
 /// # Safety
 /// As for `PerCpuScheduler::enqueue`: the caller holds `sched.lock`, and
@@ -9470,15 +9599,23 @@ unsafe fn requeue_local(
     requeue: Requeue,
 ) -> bool
 {
-    if requeue == Requeue::Preempted
+    match requeue
     {
-        // SAFETY: the caller's contract is enqueue_at_head's.
-        unsafe { sched.enqueue_at_head(current, priority) }
-    }
-    else
-    {
-        // SAFETY: the caller's contract is enqueue's.
-        unsafe { sched.enqueue(current, priority) }
+        Requeue::Preempted =>
+        {
+            // SAFETY: the caller's contract is enqueue_at_head's.
+            unsafe { sched.enqueue_at_head(current, priority) }
+        }
+        Requeue::Displaced =>
+        {
+            // SAFETY: the caller's contract is enqueue_displaced's.
+            unsafe { sched.enqueue_displaced(current, priority) }
+        }
+        Requeue::Always | Requeue::IfRunnable =>
+        {
+            // SAFETY: the caller's contract is enqueue's.
+            unsafe { sched.enqueue(current, priority) }
+        }
     }
 }
 
@@ -10135,7 +10272,11 @@ unsafe fn schedule_dispatch<const PASS: bool>(requeue: Requeue, passed: *mut Thr
     // Claim `next` as current under the CPU lock, but DEFER its Running flip: the
     // Ready→Running write goes under `next.sched_lock` after the CPU lock is
     // released, so it serialises with enqueue_and_wake / set_state on the same
-    // per-TCB lock (a flip here under the CPU lock would data-race them).
+    // per-TCB lock (a flip here under the CPU lock would data-race them). A
+    // home pass's displacement request names the thread this CPU runs as its
+    // lock found it, so the switch clears it under the same lock: a request
+    // made from here on names `next`.
+    sched.clear_displacement();
     // SAFETY: `sched` is this CPU's scheduler; interrupts are disabled.
     unsafe { set_running(sched, next) };
 
@@ -11256,7 +11397,9 @@ pub unsafe fn leave_if_marked() -> bool
 
 /// Reschedule when a thread queued on this CPU outranks the running one
 /// ([`run_queue::PerCpuScheduler::outranked`]), the running thread keeping its
-/// turn ([`Requeue::Preempted`]); returns whether it rescheduled. Called by the
+/// turn ([`Requeue::Preempted`]), or when a home pass asked this CPU to
+/// displace the running fair thread ([`displace_if_requested`],
+/// [`Requeue::Displaced`]); returns whether it rescheduled. Called by the
 /// out-of-line return work of a syscall, an interrupt or an exception taken
 /// from user mode ([`interrupt_return_work`], [`exception_return_work`],
 /// `syscall::finish_syscall`), which a set return-work bit sends there: a
@@ -11287,10 +11430,65 @@ pub unsafe fn preempt_if_outranked() -> bool
     let sched = unsafe { crate::percpu::current_scheduler() };
     if !sched.outranked()
     {
-        return false;
+        // SAFETY: the caller's contract is displace_if_requested's.
+        return unsafe { displace_if_requested(sched) };
     }
     // SAFETY: the caller's contract is preempt_outranked's.
     unsafe { preempt_outranked(sched) }
+}
+
+/// The home pass's half of [`preempt_if_outranked`], for a running thread no
+/// queued thread outranks: one load and a branch when no home pass asked this
+/// CPU to displace it (`PerCpuScheduler::displacement_requested`), and
+/// otherwise [`displace_requested`]. Returns whether it rescheduled.
+///
+/// # Safety
+/// As for [`preempt_if_outranked`]; `sched` is this CPU's scheduler.
+#[cfg(not(test))]
+#[inline]
+unsafe fn displace_if_requested(sched: &PerCpuScheduler) -> bool
+{
+    if !sched.displacement_requested()
+    {
+        return false;
+    }
+    // SAFETY: the caller's contract is displace_requested's.
+    unsafe { displace_requested(sched) }
+}
+
+/// Displace the running thread for the thread a home pass linked in this
+/// CPU's front segment ([`WakeLink::Home`]), with [`Requeue::Displaced`],
+/// when the request names it and it runs at a fair level, recorded and not
+/// stale (`PerCpuScheduler::takes_displacement`); the request is taken either
+/// way. Does nothing during the BSP boot transient or while preemption is
+/// disabled, and then posts `percpu::return_work::PREEMPT` again, keeping the
+/// request, so a later return decides (core/kernel/docs/scheduler.md § Wake
+/// Preemption).
+///
+/// # Safety
+/// As for [`preempt_if_outranked`]; `sched` is this CPU's scheduler.
+#[cfg(not(test))]
+#[cold]
+#[inline(never)]
+unsafe fn displace_requested(sched: &PerCpuScheduler) -> bool
+{
+    if BOOT_TRANSIENT_ACTIVE.load(core::sync::atomic::Ordering::Acquire)
+        || crate::percpu::preemption_disabled()
+    {
+        // SAFETY: this CPU's per-CPU pointer is installed and interrupts are
+        // disabled (contract).
+        unsafe { crate::percpu::post_return_work(crate::percpu::return_work::PREEMPT) };
+        return false;
+    }
+    if !sched.takes_displacement(sched.current())
+    {
+        return false;
+    }
+    // SAFETY: kernel context on the running thread's kernel stack with no lock
+    // held (contract); schedule() switches away and returns when this thread
+    // is dispatched again.
+    unsafe { schedule(Requeue::Displaced) };
+    true
 }
 
 /// The rest of [`preempt_if_outranked`]'s decision, after its test hit.
@@ -11330,13 +11528,25 @@ unsafe fn preempt_outranked(sched: &PerCpuScheduler) -> bool
         unsafe { lock.unlock_raw(saved) };
         if !sched.outranked()
         {
-            return false;
+            // SAFETY: the caller's contract is displace_if_requested's.
+            return unsafe { displace_if_requested(sched) };
         }
     }
+    // A fair thread a home pass asked this CPU to displace goes behind the
+    // front segment, as its displacement would put it, so the thread passed
+    // home there runs before it once the outranking thread is done.
+    let requeue = if sched.displacement_requested() && sched.takes_displacement(current)
+    {
+        Requeue::Displaced
+    }
+    else
+    {
+        Requeue::Preempted
+    };
     // SAFETY: kernel context on the running thread's kernel stack with no lock
     // held (contract); schedule() switches away and returns when this thread
     // is dispatched again.
-    unsafe { schedule(Requeue::Preempted) };
+    unsafe { schedule(requeue) };
     true
 }
 

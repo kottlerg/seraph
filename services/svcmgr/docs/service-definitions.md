@@ -807,6 +807,12 @@ its writers are open, which svcmgr, with no serial client left to launch, ignore
 not create the Notification or add it to its wait set, which it logs at warn, no recipe is
 deferred and slot 7 is absent from the log sink's round.
 
+The shutdown actuator can be a serial client, or seed a name one provides, and is then recorded only
+once they launch. A graceful shutdown that a `critical` service's unrecoverable death starts while
+the serial clients wait, and no actuator is recorded, is held until they have launched, with the
+line `graceful shutdown held until the serial clients launch`; with the actuator recorded it starts
+at once ([restart-protocol.md § Death detection](restart-protocol.md#death-detection)).
+
 With no log-sink instance there is no handover: init-logd writes the UART for the life of the
 boot, and the serial clients, launched at once, can write inside its lines. svcmgr logs
 `monitoring <n> service(s) after reconciliation` once the serial clients have launched.

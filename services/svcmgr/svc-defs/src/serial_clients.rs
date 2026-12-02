@@ -181,6 +181,21 @@ impl SinkOpenWait
     }
 }
 
+/// Whether svcmgr holds a graceful shutdown until the serial clients have
+/// launched: when no shutdown actuator is recorded yet and serial clients are
+/// still to launch, since the actuator may be one of them, or seed a name one
+/// of them provides. With the actuator recorded, or none deferred, the
+/// shutdown starts at once.
+#[must_use]
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "the decision reads two facts of svcmgr's state, each a yes or no"
+)]
+pub const fn shutdown_waits_for_release(actuator_recorded: bool, clients_deferred: bool) -> bool
+{
+    !actuator_recorded && clients_deferred
+}
+
 /// The main loop's wait timeout in milliseconds from two timers' (0: none):
 /// the shorter of them, or the one that is set.
 #[must_use]
@@ -348,6 +363,15 @@ mod tests
             wait.poll(false, true, at + MS),
             Step::Release(Release::Bound)
         );
+    }
+
+    #[test]
+    fn a_shutdown_waits_only_for_a_deferred_actuator()
+    {
+        assert!(shutdown_waits_for_release(false, true));
+        assert!(!shutdown_waits_for_release(true, true));
+        assert!(!shutdown_waits_for_release(false, false));
+        assert!(!shutdown_waits_for_release(true, false));
     }
 
     #[test]

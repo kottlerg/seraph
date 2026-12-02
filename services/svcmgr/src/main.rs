@@ -108,6 +108,7 @@ fn main() -> !
         registry: registry::Registry::new(),
         handover_done: false,
         deferred: None,
+        shutdown_held: false,
     };
 
     let Some(caps) = bootstrap_caps(info, ipc_buf, &mut state.pending)
@@ -738,6 +739,10 @@ pub struct SvcmgrState
     /// has opened its console writers, and svcmgr's wait for that
     /// (`svcmgr_defs::serial_clients`); `None` when none waits.
     pub deferred: Option<definitions::reconcile::Deferred>,
+    /// A graceful shutdown [`initiate_graceful_shutdown`] held until the
+    /// serial clients have launched, since no shutdown actuator was recorded
+    /// while they waited (`svcmgr_defs::serial_clients::shutdown_waits_for_release`).
+    pub shutdown_held: bool,
 }
 
 /// Main event loop: dispatches IPC registrations and death notifications.
@@ -969,8 +974,9 @@ fn release_serial_clients(state: &mut SvcmgrState, ctx: &restart::RestartCtx, re
 /// End the reconciliation once every recipe it launches is launched, the
 /// serial clients included: delete the PMU source when no recipe svcmgr keeps
 /// holds the key, and log the count of monitored services. A death routed
-/// during the launches that was unrecoverable starts the graceful shutdown
-/// now, the shutdown actuator having been recorded.
+/// during the launches that was unrecoverable, or a shutdown held while the
+/// serial clients waited, starts the graceful shutdown now, the shutdown
+/// actuator having been recorded.
 fn finish_reconciliation(
     state: &mut SvcmgrState,
     ctx: &restart::RestartCtx,
@@ -982,7 +988,8 @@ fn finish_reconciliation(
         "monitoring {} service(s) after reconciliation",
         state.table.services.len()
     );
-    if reconciled == definitions::reconcile::Reconciled::Unrecoverable
+    let held = core::mem::take(&mut state.shutdown_held);
+    if held || reconciled == definitions::reconcile::Reconciled::Unrecoverable
     {
         initiate_graceful_shutdown(state, ctx);
     }
@@ -1107,7 +1114,8 @@ fn dispatch_ipc(
             // reconciliation, and the shutdown waits for the actuator to be
             // recorded. With serial clients still to launch, the recipes are
             // finished with once they are (`release_serial_clients`), and the
-            // shutdown starts now.
+            // shutdown starts now when the actuator is recorded, and is held
+            // until then otherwise (`initiate_graceful_shutdown`).
             match deferred
             {
                 None => finish_reconciliation(state, ctx, reconciled),
@@ -1520,8 +1528,24 @@ pub(crate) fn substrate_alive(state: &SvcmgrState) -> bool
 /// would block svcmgr with no receiver to answer. An actuator that dies
 /// during the call still leaves svcmgr blocked. No fallback raw-shutdown path
 /// exists.
+///
+/// While serial clients wait to launch and no actuator is recorded, the
+/// actuator may be one of them: the shutdown is held, logged, and started once
+/// they have launched ([`finish_reconciliation`]).
 fn initiate_graceful_shutdown(state: &mut SvcmgrState, ctx: &restart::RestartCtx)
 {
+    if svcmgr_defs::serial_clients::shutdown_waits_for_release(
+        state.table.shutdown_actuator.is_some(),
+        state.deferred.is_some(),
+    )
+    {
+        if !state.shutdown_held
+        {
+            std::os::seraph::log!("graceful shutdown held until the serial clients launch");
+        }
+        state.shutdown_held = true;
+        return;
+    }
     let Some(actuator) = state.table.shutdown_actuator
     else
     {

@@ -126,8 +126,11 @@ the caps of the rounds it did not serve and routes the death at once through
   next lines. Until procmgr reports init reaped, each restart of it is served the first launch's
   round, with the `HANDOVER_PULL` SEND, since init-logd may still wait for the handover
   (§ Supervision hierarchy). An unrecoverable outcome starts the graceful
-  shutdown once reconciliation ends, when the shutdown actuator is recorded. svcmgr logs a death
-  on the first launch at once (`svcmgr: <name> died during its bootstrap`), the log sink's
+  shutdown once reconciliation ends, when the shutdown actuator is recorded; while the serial
+  clients wait to launch, it starts then when the actuator is already recorded, and otherwise once
+  they have launched
+  ([service-definitions.md § Serial clients](service-definitions.md#serial-clients)). svcmgr logs
+  a death on the first launch at once (`svcmgr: <name> died during its bootstrap`), the log sink's
   included: no instance of the log sink has taken the
   handover then, so init-logd still receives the line.
 - On a restart the dead new instance is a death of its own, decided by the same steps

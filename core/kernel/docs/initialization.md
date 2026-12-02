@@ -550,8 +550,8 @@ Phase 7.
    FIXED_BOOT_DESCRIPTORS more (`cap::init_info_descriptor_bound`), in the fewest pages that hold
    them past the header and a boot-module name table of one entry per module, one contiguous zeroed
    extent. A boot whose bound passes INIT_INFO_DESCRIPTOR_CAPACITY, the 7,482 slots of the
-   protocol's INIT_INFO_MAX_PAGES = 64 ceiling past a full name table, halts with "FATAL: Phase 7:
-   boot descriptors exceed the InitInfo region ceiling". Then drain the remaining buddy RAM as
+   protocol's INIT_INFO_MAX_PAGES = 64 ceiling past a full name table, halts with "FATAL: boot
+   descriptors exceed the InitInfo region ceiling". Then drain the remaining buddy RAM as
    address-sorted, maximal contiguous extents (`BuddyAllocator::drain_coalesced`), seal the buddy,
    and install SEED_MEMORY over the front seed_reserve_bytes() of the largest drained extent
    (`cap::drain_and_install_seed`). The drain writes each extent into a slot of the region's

@@ -80,9 +80,8 @@ pub fn chain_next(
     {
         let (fat_sector, entry_offset) = state.fat_entry_location(cluster).unwrap_or_default();
         std::os::seraph::log!(
-            warn: "FAT chain at cluster {cluster} points to cluster {val} outside \
-             the data region (fat_sector={fat_sector}, entry_offset={entry_offset}) \
-             — possible block-read corruption"
+            warn: "FAT chain at cluster {cluster} points outside the data region, next={val} \
+             fat_sector={fat_sector} entry_offset={entry_offset}"
         );
         return Err(FatError::Corrupt);
     }

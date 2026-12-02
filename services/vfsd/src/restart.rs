@@ -66,7 +66,9 @@ pub fn restart_mount(rt: &'static VfsdRuntime, idx: u32, dead: &Mount, ipc_buf: 
     crate::destroy_driver(dead, ipc_buf);
     if cut.is_err()
     {
-        std::os::seraph::log!(warn: "restart: partition grant not retired");
+        std::os::seraph::log!(
+            critical: "restart: partition grant not retired; tearing the mount down"
+        );
         abandon(rt, idx, ipc_buf);
         return;
     }
@@ -77,7 +79,7 @@ pub fn restart_mount(rt: &'static VfsdRuntime, idx: u32, dead: &Mount, ipc_buf: 
         .spawn(move || respawn(rt, idx, &kept));
     if spawned.is_err()
     {
-        std::os::seraph::log!(warn: "restart: thread not started; tearing the mount down");
+        std::os::seraph::log!(critical: "restart: thread not started; tearing the mount down");
         abandon(rt, idx, ipc_buf);
     }
 }
@@ -131,7 +133,9 @@ fn start_driver(
     let Some(path) = path
     else
     {
-        std::os::seraph::log!(warn: "restart: no memory for the mount's path; tearing it down");
+        std::os::seraph::log!(
+            critical: "restart: no memory for the mount's path; tearing the mount down"
+        );
         return None;
     };
     let Some(partition) = crate::held_disk_cap(rt, dead.disk).and_then(|blk_ep| {
@@ -139,13 +143,17 @@ fn start_driver(
     })
     else
     {
-        std::os::seraph::log!(warn: "restart: partition not registered");
+        std::os::seraph::log!(
+            critical: "restart: partition not registered; tearing the mount down"
+        );
         return None;
     };
     let Ok(partition_ep) = syscall::cap_derive(partition, syscall::RIGHTS_EP_SEND_GRANT)
     else
     {
-        std::os::seraph::log!(warn: "restart: partition cap derive failed; tearing the mount down");
+        std::os::seraph::log!(
+            critical: "restart: partition cap derive failed; tearing the mount down"
+        );
         crate::release_partition(partition, ipc_buf);
         return None;
     };
@@ -161,7 +169,9 @@ fn start_driver(
     )
     else
     {
-        std::os::seraph::log!(warn: "restart: the driver did not start; tearing the mount down");
+        std::os::seraph::log!(
+            critical: "restart: the driver did not start; tearing the mount down"
+        );
         crate::release_partition(partition, ipc_buf);
         return None;
     };
@@ -216,7 +226,7 @@ fn land(
         // Revoking the new endpoint invalidates `fatfs.send` and stops the
         // driver, which nothing would reach otherwise.
         std::os::seraph::log!(
-            warn: "restart of {shown}: the new driver is not observed; tearing the mount down"
+            critical: "restart of {shown}: the new driver is not observed; tearing the mount down"
         );
         crate::release_partition(partition, ipc_buf);
         driver::teardown_driver(fatfs.endpoint);
@@ -230,7 +240,7 @@ fn land(
         std::os::seraph::log!(warn: "restart of {shown}: the disk was removed during the restart");
         return;
     }
-    std::os::seraph::log!("{shown}: fs driver restarted");
+    std::os::seraph::log!(notice: "{shown}: fs driver restarted");
 }
 
 /// Turn the restart of the mount at node `idx` into its removal: the tree

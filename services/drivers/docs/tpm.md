@@ -136,7 +136,8 @@ The driver serves `hwrng_protocol::READ` on its service endpoint as
 [shared/hwrng-protocol/README.md](../../../shared/hwrng-protocol/README.md) specifies: gated by
 `READ_AUTHORITY`, at most `min(n, MAX_READ_BYTES)` bytes per reply, `UNKNOWN_OPCODE` for
 any other label, and every capability a request carries deleted before the reply. Its log names
-the interface it found, the probe's success, and the first `READ` answered with bytes.
+the interface it found and the first `READ` answered with bytes, and, at debug, the probe's
+success.
 
 ---
 

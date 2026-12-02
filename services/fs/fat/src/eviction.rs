@@ -151,7 +151,7 @@ impl EvictionState
         {
             drop(q);
             std::os::seraph::log!(
-                warn: "eviction enqueue: no memory; dropped req (open={:?}, cookie={}, slot={})",
+                warn: "eviction enqueue: no memory; request dropped, open={:?} cookie={} slot={}",
                 req.open,
                 req.cookie,
                 req.slot_idx

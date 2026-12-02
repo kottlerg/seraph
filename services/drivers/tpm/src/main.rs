@@ -244,7 +244,7 @@ fn map_window(self_aspace: u64, cap: u64, bytes: u64) -> Window
     let Ok(range) = reserve_pages(pages)
     else
     {
-        std::os::seraph::log!(error: "reserve_pages failed");
+        std::os::seraph::log!(error: "register window reserve_pages failed");
         syscall::thread_exit();
     };
     let va = range.va_start();
@@ -255,9 +255,9 @@ fn map_window(self_aspace: u64, cap: u64, bytes: u64) -> Window
     // it: VA no Rust object or IPC page occupies. `Window` reaches the mapping
     // only through raw volatile accesses, never a reference (`mmio_map`
     // § Safety).
-    if unsafe { std::os::seraph::mmio_map_funded(self_aspace, cap, va, pages) }.is_err()
+    if let Err(e) = unsafe { std::os::seraph::mmio_map_funded(self_aspace, cap, va, pages) }
     {
-        std::os::seraph::log!(error: "mmio_map failed");
+        std::os::seraph::log!(error: "register window mmio_map failed, err={e:#x}");
         syscall::thread_exit();
     }
     let Ok(len) = usize::try_from(bytes)
@@ -285,7 +285,7 @@ fn open(window: Window, phys: u64) -> Device
             let Some(crb) = Crb::new(window, phys, window.len)
             else
             {
-                std::os::seraph::log!(error: "CRB buffers lie outside the register window; not driven");
+                std::os::seraph::log!(error: "CRB buffers outside the register window");
                 syscall::thread_exit();
             };
             std::os::seraph::log!("CRB interface (interface id {id:#x})");
@@ -293,7 +293,7 @@ fn open(window: Window, phys: u64) -> Device
         }
         None =>
         {
-            std::os::seraph::log!(error: "interface id {id:#x} names no interface this driver speaks");
+            std::os::seraph::log!(error: "unsupported interface, id={id:#x}");
             syscall::thread_exit();
         }
     }
@@ -359,7 +359,7 @@ impl Reader
                 }
                 if self.failing
                 {
-                    std::os::seraph::log!("TPM reads again");
+                    std::os::seraph::log!("READ answered again");
                     self.failing = false;
                 }
                 reply_bytes(out.get(..n).unwrap_or_default(), reply);
@@ -368,7 +368,7 @@ impl Reader
             {
                 if !self.failing
                 {
-                    std::os::seraph::log!(warn: "READ failed ({fault:?}); answering NOT_READY");
+                    std::os::seraph::log!(warn: "READ failed, {fault}");
                     self.failing = true;
                 }
                 reply_status(hwrng_errors::NOT_READY, reply);
@@ -377,27 +377,10 @@ impl Reader
     }
 }
 
-/// `RecvGuard` diagnostic hook: one line at the start of a failure streak,
-/// one more before the fatal exit.
-fn recv_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
-{
-    match stage
-    {
-        ipc::recv_guard::RecvFailureStage::First =>
-        {
-            std::os::seraph::log!(warn: "ipc_recv failing (err={err}); backing off");
-        }
-        ipc::recv_guard::RecvFailureStage::Fatal =>
-        {
-            std::os::seraph::log!(error: "ipc_recv wedged (err={err}); exiting");
-        }
-    }
-}
-
 fn service_loop(service_ep: u64, ipc_buf: *mut u64, reader: &mut Reader) -> !
 {
-    std::os::seraph::log!("ready, entering service loop");
-    let mut guard = ipc::recv_guard::RecvGuard::new(recv_diag);
+    std::os::seraph::log!("ready");
+    let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
     let mut reply = Reply::new();
     loop
     {
@@ -450,7 +433,7 @@ fn main() -> !
     let Some((cap, phys, bytes, device)) = bootstrap(info.creator_endpoint, ipc_buf)
     else
     {
-        std::os::seraph::log!(error: "resource list missing or without a TPM register window");
+        std::os::seraph::log!(error: "no TPM register window delivered");
         syscall::thread_exit();
     };
     let window = map_window(info.self_aspace, cap, bytes);
@@ -462,15 +445,15 @@ fn main() -> !
     let mut probe = [0u8; PROBE_BYTES];
     if let Err(fault) = session.get_random(&mut probe, &mut Deadline::new(PROBE_WAIT))
     {
-        std::os::seraph::log!(error: "TPM probe failed ({fault:?}); not driven");
+        std::os::seraph::log!(error: "probe failed, {fault}");
         syscall::thread_exit();
     }
-    std::os::seraph::log!("TPM 2.0 answers TPM2_GetRandom");
+    std::os::seraph::log!(debug: "probe answered");
 
     // SAFETY: ipc_buf is the registered IPC buffer page.
     if let Err(e) = unsafe { ipc::report_driver_ready(device.endpoints.devmgr_query, ipc_buf) }
     {
-        std::os::seraph::log!(error: "DRIVER_READY failed ({e:?}); exiting");
+        std::os::seraph::log!(error: "DRIVER_READY failed, {e}");
         syscall::thread_exit();
     }
     let mut reader = Reader {

@@ -16,8 +16,12 @@ each mutation in [crash-safety.md](crash-safety.md).
   consistent. Best-effort FSInfo write-back after every allocation /
   free.
 * **Directory mutation** (`src/dir.rs`): `insert_entry` / `remove_entry`
-  / `update_entry_metadata`. Strict-8.3 short names round-trip
-  exactly; non-strict names take the specification's numeric tail
+  / `update_entry_metadata`. A strict 8.3 name is stored as its
+  upper-case short name; one whose base and extension are each of one
+  case is stored with the `DIR_NTRes` case bits (`0x08` base, `0x10`
+  extension, `fat_parse::short_name_case`) and no LFN run, and one that
+  mixes the cases in a part, or ends in its dot, takes an LFN run, so every
+  name reads back as given. Non-strict names take the specification's numeric tail
   (`~1` to `~999999`, the basis shortened to fit) at the lowest tail no
   short name in the directory carries for that basis, found in one pass
   (`fat_parse::TailSet`; a directory's 65536-entry cap always leaves one

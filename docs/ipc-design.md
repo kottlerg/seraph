@@ -70,7 +70,11 @@ CPU, and a fair caller of an RT server is passed onto the server's CPU, and runs
 parks, or on an idle CPU that pulls it within the idle pull's bound of 2 + 2k + 2d + 2r + w idle
 ticks ([scheduler.md](../core/kernel/docs/scheduler.md) § Load Balancing). A thread of a
 multi-threaded server sends it alone, so a waiting call stays queued for the next free thread
-(§ Multi-threaded servers).
+(§ Multi-threaded servers), and so does a loop that waits in a wait set over its endpoint and other
+sources, before each wait, so a waiting call is taken when the set reports the endpoint, in turn
+with the set's other sources. A thread that stops receiving, to exit or to park while another
+receiver takes its endpoint, sends its last reply alone, so no receive binds a call it would not
+serve.
 
 A server that needs to delegate work may make a downstream call before replying: the pending reply
 stays bound to the receiving thread until that thread replies, and the downstream call does not

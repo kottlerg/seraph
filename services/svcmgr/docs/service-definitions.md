@@ -286,9 +286,9 @@ through `QUERY_ENDPOINT`, which refuses a seed-only name and never yields `GRANT
 | `vfsd.swap` | svcmgr (endowed `SWAP_AUTHORITY` SEND) | `SWAP_AUTHORITY`-badged SEND on vfsd's service endpoint, the `GET_SWAP_PARTITION` surface (seeded by swapd's recipe; by svctest's too, to drive only the stale-version refusal of `GET_SWAP_PARTITION`) | no |
 | `memmgr.swap` | svcmgr (endowed `SWAP_AUTHORITY` `SEND\|GRANT`) | `SWAP_AUTHORITY`-badged `SEND\|GRANT` on memmgr's endpoint, the swap labels of memmgr's disk tier; its seeds keep `GRANT` (seeded by swapd's recipe; by svctest's too, as a second swap client that registers nothing) | no |
 | `sessiond.operator` | svcmgr (`sessiond.svc` provider) | `:grant`-badged `SEND\|GRANT` on sessiond's service endpoint, the operator authority, which carries no stop bit (seeded by terminal and svctest) | no |
-| `crashd.core` | svcmgr (`crashd.svc` provider) | `:grant`-badged (`LIVE_CORE_AUTHORITY`) `SEND\|GRANT` on crashd's live-core endpoint, the authority to ask for a live core, whose request moves the account the capture is charged to (seeded by usertest only) | no |
+| `crashd.core` | svcmgr (`crashd.svc` provider) | `:grant`-badged (`LIVE_CORE_AUTHORITY`) `SEND\|GRANT` on crashd's live-core endpoint, the authority to ask for a live core, whose request moves the account the capture is charged to (seeded by svctest only) | no |
 | `logd.query` | svcmgr (minted from the reserved master-log source) | `LOG_QUERY_AUTHORITY`-badged `SEND\|GRANT` on the master log endpoint: logd's `QUERY_SLOTS`, `QUERY_HISTORY` and `LOG_SUBSCRIBE` from the `SUBSCRIBERS_MAX` pool ([logd IPC interface](../../logd/docs/ipc-interface.md) § Queries, § Subscriptions); its seeds keep `GRANT`, since `LOG_SUBSCRIBE` moves a signal to logd (seeded by svctest, and by usertest for the log tester, which passes it to `/programs/log`) | no |
-| `logd.follow` | svcmgr (minted from the reserved master-log source) | `LOG_FOLLOW_AUTHORITY`-badged (bit 60) `SEND\|GRANT` on the master log endpoint, for external sinks: the same reads and `LOG_SUBSCRIBE` from the `SINK_SUBSCRIBERS_MAX` pool ([logd IPC interface](../../logd/docs/ipc-interface.md) § Queries, § Subscriptions); its seeds keep `GRANT` (seeded by svctest only) | no |
+| `logd.follow` | svcmgr (minted from the reserved master-log source) | `LOG_FOLLOW_AUTHORITY`-badged (bit 60) `SEND\|GRANT` on the master log endpoint, for external sinks: the same reads and `LOG_SUBSCRIBE` from the `SINK_SUBSCRIBERS_MAX` pool ([logd IPC interface](../../logd/docs/ipc-interface.md) § Queries, § Subscriptions); its seeds keep `GRANT` (seeded by logdisk's recipe and svctest's) | no |
 | `logd.control` | svcmgr (minted from the reserved master-log source) | `LOG_CONTROL_AUTHORITY`-badged (bit 61) SEND on the master log endpoint: logd's `SINK_LIST` and `SINK_SET` ([logd IPC interface](../../logd/docs/ipc-interface.md) § Sink control; seeded by svctest, and by usertest for the log tester, which passes it to `/programs/log`) | no |
 | `logd.flush` | svcmgr (minted from the reserved master-log source) | `LOG_FLUSH_AUTHORITY`-badged SEND on the master log endpoint: logd's `LOG_FLUSH` barrier ([logd IPC interface](../../logd/docs/ipc-interface.md) § Flush barrier; seeded by pwrmgr, which waits on it before a power-off or reset, acpid, which waits on it before the register write of one, crashd, which waits on it before it declines a fault, and svctest) | no |
 
@@ -398,10 +398,10 @@ only by this key; its code names no service.
 The actuator is restarted: the parser rejects the key on a `restart = never` recipe, a name that
 is not one of the recipe's `provides` entries, an entry without `:auth` (a `:grant` entry among
 them), a value of more than one name, and a repeated key. Only the first recipe that declares the
-key, in reconciliation's launch order, is the actuator; svcmgr logs each later one (`<service> also
-declares shutdown_actuator; not recognised`) and launches it as an ordinary service. An actuator
-whose entry holds no service endpoint (one init spawned, which svcmgr only binds) is not recorded,
-and svcmgr logs that graceful shutdown is unavailable.
+key, in reconciliation's launch order, is the actuator; svcmgr logs each later one (`second
+shutdown_actuator ignored: <service>`) and launches it as an ordinary service. An actuator whose
+entry holds no service endpoint (one init spawned, which svcmgr only binds) is not recorded, and
+svcmgr logs `shutdown actuator <service> has no supervised endpoint` at error.
 
 svcmgr calls the actuator only while it runs: its entry is active and the kernel reports its
 thread not exited. The actuator's service endpoint outlives it, so a call to a dead actuator would
@@ -492,7 +492,7 @@ this key is the only path that delivers it, and svcmgr never publishes the sourc
 
 One service holds the authority. svcmgr keeps the key on the first recipe that sets it in launch
 order (`svcmgr_defs::keep_one_entropy_holder`) and clears it on every later one, which it launches
-without the capability and logs (`<name> also declares entropy_authority; not given`). The
+without the capability and logs (`second entropy_authority ignored: <name>`). The
 default image's holder is entropyd ([services/entropyd/README.md](../../entropyd/README.md)).
 
 `entropy_authority = yes` alongside `log_sink = yes` is a parser error, as for `debug_authority`.
@@ -522,12 +522,12 @@ is the only path that delivers it, and svcmgr never publishes the source.
 
 One service holds the authority. svcmgr keeps the key on the first recipe that sets it in launch
 order (`svcmgr_defs::keep_one_pmu_holder`) and clears it on every later one, which it launches
-without the capability and logs (`<name> also declares pmu_authority; not given`).
+without the capability and logs (`second pmu_authority ignored: <name>`).
 
 Once it has read the recipes at the handover, whatever the scan's outcome, svcmgr deletes the
-source when no recipe it keeps sets the key, and logs `PmuControl source deleted`: a system that
-measures nothing keeps no counter authority past the scan. The default image sets the key on no
-recipe, so it holds none; svctest's recipe sets it, for its `pmu_authority` phase.
+source when no recipe it keeps sets the key, and logs `PmuControl source deleted` at debug: a
+system that measures nothing keeps no counter authority past the scan. The default image sets the
+key on no recipe, so it holds none; svctest's recipe sets it, for its `pmu_authority` phase.
 
 `pmu_authority = yes` alongside `log_sink = yes` is a parser error, as for `debug_authority`. The
 key is a core role, so the [`oom_stop`](#oom_stop) rule never stops the holder.
@@ -703,7 +703,7 @@ At `HANDOVER_COMPLETE` svcmgr reads the recipes of `/config/svcmgr/services/`, p
 |---|---|---|
 | present | present | **bind only** — bind both death observers through the endowed thread cap and observer cap (devmgr and vfsd; memmgr's and procmgr's are bound at svcmgr's start on the core-death queue, [Supervision § Observing the Core Set](../../../docs/supervision.md#observing-the-core-set)); record the recipe's fixed fields on a `ServiceEntry` and its argv/env/cwd/seed, log-sink, debug-authority, stop-authority, entropy-authority, PMU-authority, `oom_stop`, `reserve` and `private_image` flags, `stop_source` class, and scheduling fields in the parallel `RestartRecipe` table for restart use. |
 | present | absent | **launching** — svcmgr launches the service via [`definitions::launch`](../src/definitions/launch.rs): walk `binary`, `CREATE_FROM_FILE` with argv/env, the scheduling fields and the create flags `reserve`, `oom_stop`, `stop_source` and `private_image` ask for (`CREATE_RESERVE`, `CREATE_NODE_HANDLE`, `CREATE_CONTAIN`, `CREATE_PRIVATE_IMAGE`), `CONFIGURE_NAMESPACE` with the namespace+cwd, bind both death observers (whatever the `restart` policy, so they are in place before the thread runs; a bind that fails destroys the child and the launch fails), `START_PROCESS`, serve the seed bootstrap rounds, and record a `ServiceEntry`. |
-| absent | present | **error** — `registered without definition: <name>; refusing to bind`. svcmgr has no recipe; an endowed name without a matching `.svc` is a configuration error. |
+| absent | present | **error** — `svcmgr: registered without definition: <name> (refusing to bind)`. svcmgr has no recipe; an endowed name without a matching `.svc` is a configuration error. |
 
 svcmgr reads the directory's signed `index` file through procmgr's `READ_VERIFIED` in the
 configuration role, then each file the index names the same way, refuses a body whose SHA-512 is
@@ -720,7 +720,7 @@ each one after every provider whose name it seeds. svcmgr publishes a provided n
 its provider has launched, so this order is what lets one provider seed another's name: pwrmgr
 seeds `acpid.power`, so acpid launches first. A seed naming a name no recipe provides orders
 nothing. When providers seed each other in a cycle, the first of them in name order is placed
-first, which svcmgr logs (`<name> is in a seed cycle; launched before a provider it seeds from`),
+first, which svcmgr logs (`seed cycle: <name> launched before a provider it seeds from`),
 and its seeds of the others' names resolve to nothing at its launch.
 
 The order promises only which launch is attempted first, within the one pass:
@@ -735,8 +735,8 @@ The order promises only which launch is attempted first, within the one pass:
 Out of memory changes two outcomes. When the scan has no room for the list of parsed recipes, it
 launches nothing and releases every pending registration's thread cap: each endowed service runs
 on unsupervised, and none is reported as a configuration error. When a **bind only** entry's
-`ServiceEntry` or restart recipe cannot be built, svcmgr logs `no memory for <name>'s entry;
-running unsupervised` and releases that thread cap; a **launching** entry in the same state is
+`ServiceEntry` or restart recipe cannot be built, svcmgr logs `<name> runs unsupervised: no
+memory for its entry` and releases that thread cap; a **launching** entry in the same state is
 not launched. A recipe the heap cannot copy at parse time is dropped like a malformed one.
 
 A vfsd found dead before or during the scan, which reads through vfsd, ends reconciliation as a

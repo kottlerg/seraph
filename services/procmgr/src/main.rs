@@ -737,7 +737,7 @@ fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &m
             // reaper's of this process and of its subtree among them, so the
             // reply follows memmgr's reclaim whatever the destroy found.
             let _ = process::destroy_process(badge, ctx.memmgr_ep, ipc_buf, &ctx.tables);
-            reply_empty(ipc_buf, procmgr_errors::SUCCESS);
+            reply_status_now(reply, procmgr_errors::SUCCESS, ctx.self_endpoint, ipc_buf);
             // A destroyed process may have been the crash service or an
             // attached debugger.
             reap_checks(ctx);
@@ -757,7 +757,7 @@ fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &m
                 {
                     procmgr_errors::INVALID_BADGE
                 };
-            reply_empty(ipc_buf, code);
+            reply_status_now(reply, code, ctx.self_endpoint, ipc_buf);
             reap_checks(ctx);
         }
 
@@ -819,17 +819,17 @@ fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &m
 
         procmgr_labels::SNAPSHOT =>
         {
-            handle_snapshot(&req, ipc_buf, ctx);
+            handle_snapshot(&req, ipc_buf, ctx, reply);
         }
 
         procmgr_labels::QUIESCE =>
         {
-            handle_quiesce(&req, ipc_buf, ctx);
+            handle_quiesce(&req, ipc_buf, ctx, reply);
         }
 
         procmgr_labels::CHECKPOINT =>
         {
-            handle_checkpoint(&req, ipc_buf, ctx);
+            handle_checkpoint(&req, ipc_buf, ctx, reply);
         }
 
         procmgr_labels::CONFIGURE_PIPE =>
@@ -858,12 +858,12 @@ fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &m
 
         procmgr_labels::REGISTER_INIT_TEARDOWN =>
         {
-            init_reap::handle_register(&req, ipc_buf, &ctx.deaths, reply);
+            init_reap::handle_register(&req, ipc_buf, ctx.self_endpoint, &ctx.deaths, reply);
         }
 
         procmgr_labels::INIT_TEARDOWN_DONE =>
         {
-            init_reap::handle_done(&req, ipc_buf, reply);
+            init_reap::handle_done(&req, reply);
         }
 
         procmgr_labels::QUERY_INIT_REAP =>
@@ -872,7 +872,15 @@ fn dispatch_ipc(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &m
         }
 
         // The debug-authority and thread-registry labels, and unknown opcodes.
-        _ => dispatch_debug(&req, ipc_buf, &ctx.tables, ctx.memmgr_ep, headroom, reply),
+        _ => dispatch_debug(
+            &req,
+            ipc_buf,
+            &ctx.tables,
+            ctx.memmgr_ep,
+            headroom,
+            ctx.self_endpoint,
+            reply,
+        ),
     }
 }
 
@@ -950,20 +958,22 @@ fn handle_register_death_eq(req: &IpcMessage, reply: &mut Reply)
 /// under the table lock: each makes syscalls (`ATTACH_PROCESS`'s reply among
 /// them), and a failed rebind's log line
 /// (services/procmgr/README.md § Concurrency). `headroom` is the request's
-/// hold of procmgr's `CSpace`, which `REGISTER_THREAD` reads.
+/// hold of procmgr's `CSpace`, which `REGISTER_THREAD` reads; `service_ep`
+/// is the endpoint the worker serves, which a reply sent before work names.
 fn dispatch_debug(
     req: &IpcMessage,
     ipc_buf: *mut u64,
     tables: &process::Tables,
     memmgr_ep: u64,
     headroom: process_table::Headroom,
+    service_ep: u64,
     reply: &mut Reply,
 )
 {
     let label = req.label & 0xFFFF;
     if label == procmgr_labels::REGISTER_CRASH_SERVICE
     {
-        handle_register_crash_service(req, ipc_buf, reply);
+        handle_register_crash_service(req, ipc_buf, service_ep, reply);
         return;
     }
     if label == procmgr_labels::MAKE_RESIDENT
@@ -988,7 +998,7 @@ fn dispatch_debug(
                 .split_first()
                 .map_or((0, &[][..]), |(&c, rest)| (c, rest));
             release_caps(extra);
-            handle_attach_process(req, ipc_buf, table, watch, reply);
+            handle_attach_process(req, ipc_buf, table, watch, service_ep, reply);
         }
         procmgr_labels::LIST_PROCESSES =>
         {
@@ -1071,8 +1081,15 @@ fn handle_register_thread(
 /// endpoint; `CRASH_SERVICE_PRESENT` while a registered service lives;
 /// `OUT_OF_MEMORY` when the `RECV` cap cannot be derived or the decliner
 /// cannot be parked. Caps past `caps[0]`, and every cap of a refused
-/// request, are deleted.
-fn handle_register_crash_service(req: &IpcMessage, ipc_buf: *mut u64, reply: &mut Reply)
+/// request, are deleted. The reply is sent before the registration's log
+/// line, alone from the worker's slot ([`reply_now`]), and one that does not
+/// reach the caller undoes the registration.
+fn handle_register_crash_service(
+    req: &IpcMessage,
+    ipc_buf: *mut u64,
+    service_ep: u64,
+    reply: &mut Reply,
+)
 {
     let caps = req.caps();
     if !process_table::debug_authorized(req.badge)
@@ -1092,8 +1109,7 @@ fn handle_register_crash_service(req: &IpcMessage, ipc_buf: *mut u64, reply: &mu
             let answer = IpcMessage::builder(procmgr_errors::SUCCESS)
                 .cap(registered.recv)
                 .build();
-            // SAFETY: ipc_buf is the registered IPC buffer page.
-            if unsafe { ipc::ipc_reply(&answer, ipc_buf) }.is_err()
+            if !reply_now(reply, &answer, service_ep, ipc_buf)
             {
                 // The caller holds no RECV cap, so the registration is
                 // undone and the decliner receives again.
@@ -1128,11 +1144,14 @@ fn handle_register_crash_service(req: &IpcMessage, ipc_buf: *mut u64, reply: &mu
 /// `watch` is the debugger watch `caps[0]` carried (`0`: none), which this
 /// takes: an attach that succeeds keeps it as the target's, from before its
 /// reply is sent (`process::watch_debugger`), and every other deletes it.
+/// The reply goes under the table lock, alone from the worker's slot
+/// ([`reply_now`]), since what follows it reads whether it was delivered.
 fn handle_attach_process(
     req: &IpcMessage,
     ipc_buf: *mut u64,
     table: &mut process::ProcessTable,
     watch: u64,
+    service_ep: u64,
     reply: &mut Reply,
 )
 {
@@ -1178,10 +1197,7 @@ fn handle_attach_process(
         named.index_in(entry),
         derived.get(..n).unwrap_or_default(),
     );
-    let send = || {
-        // SAFETY: ipc_buf is the registered IPC buffer page.
-        unsafe { ipc::ipc_reply(&answer, ipc_buf) }.is_ok()
-    };
+    let send = || reply_now(reply, &answer, service_ep, ipc_buf);
     if !process::watch_debugger(entry, watch, send)
     {
         // The caller holds none of the caps, so the attach did not succeed,
@@ -1826,12 +1842,26 @@ fn resync_deaths(memmgr_ep: u64, ipc_buf: *mut u64, tables: &process::Tables)
     }
 }
 
-/// Reply with the given label code and no data / no caps.
-fn reply_empty(ipc_buf: *mut u64, code: u64)
+/// Send `msg` now through the worker's slot `reply`, for a handler with work
+/// after its reply, and return whether it reached the caller
+/// ([`Reply::undelivered`]). The pool's slot is `Reply::pooled`, so the flush
+/// sends it alone and a call waiting on `service_ep` stays queued for the
+/// next free worker (shared/ipc/README.md § Serving).
+fn reply_now(reply: &mut Reply, msg: &IpcMessage, service_ep: u64, ipc_buf: *mut u64) -> bool
 {
-    let msg = IpcMessage::new(code);
-    // SAFETY: ipc_buf is the registered IPC buffer page.
-    let _ = unsafe { ipc::ipc_reply(&msg, ipc_buf) };
+    reply.set(*msg);
+    // SAFETY: ipc_buf is the worker's registered IPC buffer page.
+    unsafe { reply.flush(service_ep, ipc_buf) };
+    !reply.undelivered()
+}
+
+/// [`reply_now`] of a reply that carries the label `code` alone.
+fn reply_status_now(reply: &mut Reply, code: u64, service_ep: u64, ipc_buf: *mut u64) -> bool
+{
+    reply.set_status(code);
+    // SAFETY: ipc_buf is the worker's registered IPC buffer page.
+    unsafe { reply.flush(service_ep, ipc_buf) };
+    !reply.undelivered()
 }
 
 /// Handle `CONFIGURE_PIPE` — install one direction's shmem-backed
@@ -2113,12 +2143,14 @@ fn arm_held_reclaim(result: &process::CreateResult, ctx: &ProcmgrCtx) -> Result<
 /// Refuse a `CREATE_DMA_HOLD` create whose hold [`arm_held_reclaim`] could
 /// not arm, for the reason `why`: delete both reply caps, destroy the child,
 /// which has not run (on `NotFound` the table holds no entry for the teardown
-/// to take, so nothing more is released), and answer `OUT_OF_MEMORY`.
+/// to take, so nothing more is released), and answer `OUT_OF_MEMORY`, sent
+/// before the create's log line ([`reply_status_now`]).
 fn refuse_unarmed_create(
     result: &process::CreateResult,
     why: HoldRefusal,
     ipc_buf: *mut u64,
     ctx: &ProcmgrCtx,
+    reply: &mut Reply,
 )
 {
     match why
@@ -2143,7 +2175,12 @@ fn refuse_unarmed_create(
         let _ = syscall::cap_delete(result.node_handle);
     }
     process::destroy_created(result.badge, ctx.memmgr_ep, ipc_buf, &ctx.tables);
-    reply_empty(ipc_buf, procmgr_errors::OUT_OF_MEMORY);
+    reply_status_now(
+        reply,
+        procmgr_errors::OUT_OF_MEMORY,
+        ctx.self_endpoint,
+        ipc_buf,
+    );
 }
 
 /// Arm the held reclaim of a created child when its create `label` carries
@@ -2154,6 +2191,7 @@ fn arm_and_reply_create(
     result: &process::CreateResult,
     ipc_buf: *mut u64,
     ctx: &ProcmgrCtx,
+    reply: &mut Reply,
 )
 {
     let release_token = if label & procmgr_labels::CREATE_DMA_HOLD == 0
@@ -2167,12 +2205,12 @@ fn arm_and_reply_create(
             Ok(token) => Some(token),
             Err(why) =>
             {
-                refuse_unarmed_create(result, why, ipc_buf, ctx);
+                refuse_unarmed_create(result, why, ipc_buf, ctx, reply);
                 return;
             }
         }
     };
-    reply_create_result(result, release_token, ipc_buf, ctx.memmgr_ep, &ctx.tables);
+    reply_create_result(result, release_token, ipc_buf, ctx, reply);
 }
 
 /// Reply with a successful process creation result, or destroy the child
@@ -2184,7 +2222,9 @@ fn arm_and_reply_create(
 /// `INVALID_ARGUMENT`, as for a create a destroy marked before its insert,
 /// or after it, once the creator holds the child. Until the answer the
 /// destroy leaves the entry to this create, so a refused create deletes the
-/// death relay unposted. `ipc_reply` does not block on the caller.
+/// death relay unposted. The reply is sent alone from the worker's slot
+/// ([`reply_now`]), which does not block on the caller, and every answer,
+/// the refusal too, goes before the create's log line.
 ///
 /// Reply caps: `[process_handle, thread, release_token?, node_handle?]`, the
 /// token only for a `CREATE_DMA_HOLD` child and the node handle only for a
@@ -2199,8 +2239,8 @@ fn reply_create_result(
     result: &process::CreateResult,
     release_token: Option<u64>,
     ipc_buf: *mut u64,
-    memmgr_ep: u64,
-    tables: &process::Tables,
+    ctx: &ProcmgrCtx,
+    reply: &mut Reply,
 )
 {
     let mut msg = IpcMessage::builder(procmgr_errors::SUCCESS)
@@ -2216,9 +2256,8 @@ fn reply_create_result(
         msg = msg.cap(result.node_handle);
     }
     let msg = msg.build();
-    let answer = tables.lock().table.answer_create(result.badge, || {
-        // SAFETY: ipc_buf is the registered IPC buffer page.
-        unsafe { ipc::ipc_reply(&msg, ipc_buf) }.is_ok()
+    let answer = ctx.tables.lock().table.answer_create(result.badge, || {
+        reply_now(reply, &msg, ctx.self_endpoint, ipc_buf)
     });
     if answer != process_table::CreateAnswer::Answered
     {
@@ -2237,10 +2276,15 @@ fn reply_create_result(
             let _ = syscall::cap_delete(result.node_handle);
         }
         // No handle to this child survives, so nothing can query its exit.
-        process::destroy_created(result.badge, memmgr_ep, ipc_buf, tables);
+        process::destroy_created(result.badge, ctx.memmgr_ep, ipc_buf, &ctx.tables);
         if answer == process_table::CreateAnswer::Refused
         {
-            reply_empty(ipc_buf, procmgr_errors::INVALID_ARGUMENT);
+            reply_status_now(
+                reply,
+                procmgr_errors::INVALID_ARGUMENT,
+                ctx.self_endpoint,
+                ipc_buf,
+            );
         }
     }
 }
@@ -2349,7 +2393,7 @@ fn handle_create(
     {
         Ok(result) =>
         {
-            arm_and_reply_create(label, &result, ipc_buf, ctx);
+            arm_and_reply_create(label, &result, ipc_buf, ctx, reply);
             log_spawn(&result, checked.sched);
         }
         Err(code) =>
@@ -2468,8 +2512,7 @@ fn handle_read_verified(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, r
                 .word(2, run.pages)
                 .cap(run.cap)
                 .build();
-            // SAFETY: ipc_buf is the registered IPC buffer page.
-            if unsafe { ipc::ipc_reply(&answer, ipc_buf) }.is_err()
+            if !reply_now(reply, &answer, ctx.self_endpoint, ipc_buf)
             {
                 // The cap stayed in procmgr's CSpace: the sender is gone or
                 // could not take it, so the run goes back to its account.
@@ -2498,7 +2541,7 @@ fn handle_read_verified(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, r
 /// another cap that took the slot. The capture holds no lock, and takes this
 /// worker for its length. The account cap is deleted on every path, and
 /// every cap past it at once. An object the reply cannot deliver is released.
-fn handle_snapshot(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx)
+fn handle_snapshot(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
 {
     let caps = req.caps();
     let account = process::CapGuard::new(caps.first().copied().unwrap_or(0));
@@ -2517,7 +2560,7 @@ fn handle_snapshot(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx)
     let captured = target.and_then(|target| {
         snapshot::capture(&capture_context(ctx, ipc_buf), &target, account.cap(), None)
     });
-    let _ = reply_captured(captured, ipc_buf);
+    let _ = reply_captured(captured, ipc_buf, ctx.self_endpoint, reply);
 }
 
 /// Handle `QUIESCE`: record or end the sender's quiesce point
@@ -2528,7 +2571,7 @@ fn handle_snapshot(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx)
 /// of a refused request, are deleted; an ended point's Notification is
 /// deleted after the table lock. A point whose entry reply cannot be
 /// delivered is ended again: its sender is no longer waiting at it.
-fn handle_quiesce(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx)
+fn handle_quiesce(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
 {
     let caps = req.caps();
     let notify = process::CapGuard::new(caps.first().copied().unwrap_or(0));
@@ -2570,9 +2613,7 @@ fn handle_quiesce(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx)
             }
         }
     };
-    let msg = IpcMessage::new(code);
-    // SAFETY: ipc_buf is the registered IPC buffer page.
-    let delivered = unsafe { ipc::ipc_reply(&msg, ipc_buf) }.is_ok();
+    let delivered = reply_status_now(reply, code, ctx.self_endpoint, ipc_buf);
     if let Some(generation) = recorded.filter(|_| !delivered)
     {
         let freed = ctx
@@ -2607,7 +2648,7 @@ fn is_notify_cap(cap: u64) -> bool
 /// complete capture whose reply is delivered signals that copy, so the process
 /// learns a checkpoint of its point reached its controller; any other outcome
 /// signals nothing. The copy is deleted on every path.
-fn handle_checkpoint(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx)
+fn handle_checkpoint(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx, reply: &mut Reply)
 {
     use ipc::procmgr_snapshot::{
         CHECKPOINT_NO_CORE, CHECKPOINT_NO_DEBUG, CHECKPOINT_PRIVATE_IMAGE, Checkpoint, Image,
@@ -2689,7 +2730,7 @@ fn handle_checkpoint(req: &IpcMessage, ipc_buf: *mut u64, ctx: &ProcmgrCtx)
         Err(code) => (Err(code), process::CapGuard::new(0)),
     };
     let complete = captured.as_ref().is_ok_and(|c| c.complete);
-    if reply_captured(captured, ipc_buf) && complete
+    if reply_captured(captured, ipc_buf, ctx.self_endpoint, reply) && complete
     {
         let _ = syscall::notification_send(notify.cap(), 1);
     }
@@ -2749,10 +2790,18 @@ fn with_image(mut target: snapshot::Target, image_ref: u64) -> snapshot::Target
     target
 }
 
-/// Reply to a capture's sender with its object, or with its error; return
-/// whether a reply with the object was delivered. An object the reply cannot
-/// deliver is released: the sender is gone or could not take the handle.
-fn reply_captured(captured: Result<snapshot::Captured, u64>, ipc_buf: *mut u64) -> bool
+/// Reply to a capture's sender with its object, or with its error, through
+/// the worker's slot `reply`, sent now ([`reply_now`]): the release of an
+/// undelivered object and the caller's deletion of the account cap follow it.
+/// Return whether a reply with the object was delivered. An object the reply
+/// cannot deliver is released: the sender is gone or could not take the
+/// handle.
+fn reply_captured(
+    captured: Result<snapshot::Captured, u64>,
+    ipc_buf: *mut u64,
+    service_ep: u64,
+    reply: &mut Reply,
+) -> bool
 {
     match captured
     {
@@ -2766,13 +2815,12 @@ fn reply_captured(captured: Result<snapshot::Captured, u64>, ipc_buf: *mut u64) 
             {
                 0
             };
-            let reply = IpcMessage::builder(procmgr_errors::SUCCESS)
+            let answer = IpcMessage::builder(procmgr_errors::SUCCESS)
                 .word(0, captured.pages)
                 .word(1, complete)
                 .cap(captured.handle)
                 .build();
-            // SAFETY: ipc_buf is the registered IPC buffer page.
-            let delivered = unsafe { ipc::ipc_reply(&reply, ipc_buf) }.is_ok();
+            let delivered = reply_now(reply, &answer, service_ep, ipc_buf);
             if !delivered
             {
                 snapshot::release_object(captured.handle, ipc_buf);
@@ -2781,7 +2829,7 @@ fn reply_captured(captured: Result<snapshot::Captured, u64>, ipc_buf: *mut u64) 
         }
         Err(code) =>
         {
-            reply_empty(ipc_buf, code);
+            reply_status_now(reply, code, service_ep, ipc_buf);
             false
         }
     }

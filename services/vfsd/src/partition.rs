@@ -122,9 +122,9 @@ pub fn probe(block_class: u64, ordinal: u64, ipc_buf: *mut u64) -> DiskState
         }
         BlockDeviceReply::Withdrawn => DiskState::Withdrawn,
         BlockDeviceReply::NoCap => DiskState::Present,
-        BlockDeviceReply::End(label) =>
+        BlockDeviceReply::End(e) =>
         {
-            std::os::seraph::log!(warn: "disk {ordinal}: QUERY_DEVICE replied {label}");
+            std::os::seraph::log!(warn: "disk {ordinal}: QUERY_DEVICE failed, {e}");
             DiskState::Unknown
         }
         BlockDeviceReply::CallFailed => DiskState::Unknown,
@@ -193,30 +193,28 @@ impl Discovery
             let ordinal = self.next_ordinal;
             match query_block_device(self.block_class, ordinal, ipc_buf)
             {
-                BlockDeviceReply::End(label) =>
+                BlockDeviceReply::End(e) =>
                 {
-                    std::os::seraph::log!(
-                        debug: "disk {ordinal}: QUERY_DEVICE replied {label}; disk discovery ends"
-                    );
+                    std::os::seraph::log!(debug: "disk {ordinal}: QUERY_DEVICE failed, {e}");
                     break;
                 }
                 BlockDeviceReply::CallFailed => break,
                 BlockDeviceReply::Withdrawn =>
                 {
-                    std::os::seraph::log!(warn: "disk {ordinal}: driver withdrawn; skipped");
+                    std::os::seraph::log!(warn: "disk {ordinal}: driver withdrawn");
                 }
                 BlockDeviceReply::NoCap =>
                 {
-                    std::os::seraph::log!(warn: "disk {ordinal}: QUERY_DEVICE reply carried no cap");
+                    std::os::seraph::log!(
+                        warn: "disk {ordinal}: QUERY_DEVICE failed, {}",
+                        ClassCallError::NoCap
+                    );
                 }
                 BlockDeviceReply::Disk(blk_ep) =>
                 {
                     if disks.try_reserve(1).is_err()
                     {
-                        std::os::seraph::log!(
-                            warn: "disk {ordinal}: no memory for the disk list; \
-                             not visible until a later discovery"
-                        );
+                        std::os::seraph::log!(warn: "disk {ordinal}: no memory for the disk list");
                         let _ = syscall::cap_delete(blk_ep);
                         break;
                     }
@@ -295,7 +293,7 @@ fn locate_disk(block_class: u64, ordinal: u64, ipc_buf: *mut u64) -> Option<PciL
         }
         Err(e) =>
         {
-            std::os::seraph::log!(warn: "disk {ordinal}: QUERY_DEVICE_LOCATION failed: {e:?}");
+            std::os::seraph::log!(warn: "disk {ordinal}: QUERY_DEVICE_LOCATION failed, {e}");
             None
         }
     }
@@ -304,11 +302,11 @@ fn locate_disk(block_class: u64, ordinal: u64, ipc_buf: *mut u64) -> Option<PciL
 /// The outcome of one `QUERY_DEVICE` on the `block` class.
 enum BlockDeviceReply
 {
-    /// A reply other than `SUCCESS` or `WITHDRAWN`, with its label: past the
-    /// last driver, or devmgr's refusal at a live ordinal (a failed badge
-    /// derivation, an unauthorized caller, a label-version mismatch).
-    /// Discovery ends.
-    End(u64),
+    /// A reply other than `SUCCESS` or `WITHDRAWN`, as
+    /// [`ClassCallError::Refused`] with its label: past the last driver, or
+    /// devmgr's refusal at a live ordinal (a failed badge derivation, an
+    /// unauthorized caller, a label-version mismatch). Discovery ends.
+    End(ClassCallError),
     /// `WITHDRAWN`: the driver at this ordinal died after devmgr served it;
     /// discovery continues at the next ordinal.
     Withdrawn,
@@ -328,11 +326,11 @@ fn query_block_device(block_class: u64, ordinal: u64, ipc_buf: *mut u64) -> Bloc
     {
         Ok(cap) => BlockDeviceReply::Disk(cap),
         Err(ClassCallError::Refused(devmgr_errors::WITHDRAWN)) => BlockDeviceReply::Withdrawn,
-        Err(ClassCallError::Refused(label)) => BlockDeviceReply::End(label),
+        Err(e @ ClassCallError::Refused(_)) => BlockDeviceReply::End(e),
         Err(ClassCallError::NoCap) => BlockDeviceReply::NoCap,
-        Err(ClassCallError::Call(_)) =>
+        Err(e @ ClassCallError::Call(_)) =>
         {
-            std::os::seraph::log!(warn: "disk {ordinal}: QUERY_DEVICE ipc_call failed");
+            std::os::seraph::log!(warn: "disk {ordinal}: QUERY_DEVICE failed, {e}");
             BlockDeviceReply::CallFailed
         }
     }
@@ -444,7 +442,9 @@ fn register_scratch(
             {
                 let _ = syscall::cap_delete(cap);
             }
-            std::os::seraph::log!(warn: "disk {ordinal}: BLK_REGISTER_REGION refused (label={label})");
+            std::os::seraph::log!(
+                warn: "disk {ordinal}: BLK_REGISTER_REGION refused, label={label:#x}"
+            );
             None
         }
     }
@@ -468,13 +468,15 @@ fn unregister_scratch(ordinal: u64, region: u64, liveness: u64, ipc_buf: *mut u6
         Ok(reply) =>
         {
             std::os::seraph::log!(
-                warn: "disk {ordinal}: BLK_UNREGISTER_REGION refused (label={})",
+                warn: "disk {ordinal}: BLK_UNREGISTER_REGION refused, label={:#x}",
                 reply.label
             );
         }
         Err(e) =>
         {
-            std::os::seraph::log!(warn: "disk {ordinal}: BLK_UNREGISTER_REGION ipc_call failed ({e})");
+            std::os::seraph::log!(
+                warn: "disk {ordinal}: BLK_UNREGISTER_REGION ipc_call failed, err={e:#x}"
+            );
         }
     }
     let _ = syscall::cap_delete(region);
@@ -551,14 +553,14 @@ fn parse_gpt(
     else
     {
         std::os::seraph::log!(
-            warn: "disk {ordinal}: GPT parse failed: no supported block geometry; no partitions"
+            warn: "disk {ordinal}: GPT parse failed: no supported block geometry"
         );
         return Vec::new();
     };
     let Some((region, liveness)) = register_scratch(ordinal, blk_ep, scratch_cap, ipc_buf)
     else
     {
-        std::os::seraph::log!(warn: "disk {ordinal}: GPT parse failed: no scratch region; no partitions");
+        std::os::seraph::log!(warn: "disk {ordinal}: GPT parse failed: no scratch region");
         return Vec::new();
     };
     let read = read_gpt(block_size, blocks, |lba, block| {
@@ -571,8 +573,7 @@ fn parse_gpt(
         Err([primary, backup]) =>
         {
             std::os::seraph::log!(
-                warn: "disk {ordinal}: GPT parse failed: primary {primary}; backup {backup}; \
-                 no partitions"
+                warn: "disk {ordinal}: GPT parse failed: primary {primary}; backup {backup}"
             );
             return Vec::new();
         }
@@ -580,26 +581,23 @@ fn parse_gpt(
     if let (GptCopy::Backup, Some(fault)) = (gpt.copy, gpt.primary_fault)
     {
         std::os::seraph::log!(
-            warn: "disk {ordinal}: GPT: primary invalid ({fault}); using the backup GPT"
+            warn: "disk {ordinal}: GPT: primary invalid ({fault}); using the backup"
         );
     }
     for entry in &gpt.scan.entries
     {
         std::os::seraph::log!(
-            debug: "disk {ordinal}: GPT: partition at LBA {:#018x} length {:#018x}",
+            debug: "disk {ordinal}: GPT: partition first_block={} blocks={}",
             entry.first_lba,
             entry.length_lba
         );
     }
     if gpt.scan.stop == Some(ScanStop::OutOfMemory)
     {
-        std::os::seraph::log!(
-            warn: "disk {ordinal}: GPT: no memory for the partition list; \
-             later partitions are not visible"
-        );
+        std::os::seraph::log!(warn: "disk {ordinal}: GPT: no memory for the partition list");
     }
     std::os::seraph::log!(
-        "disk {ordinal}: GPT: partitions found: {} of {} entries",
+        "disk {ordinal}: GPT read, partitions={} entries={}",
         gpt.scan.entries.len(),
         gpt.header.num_parts
     );

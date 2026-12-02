@@ -550,9 +550,9 @@ describes the remapping units truly.
 - A driver takes a used-ring element only for a chain it has outstanding, with its length clamped
   to the chain's device-writable buffers, and refuses a used index past its outstanding chains,
   freeing nothing on a refusal; it reads each device-written field once and never reads back the
-  descriptor table or the available index, and reads a 64-bit configuration field only whole under
-  one configuration generation (`Chains::take_used` in
-  `services/drivers/virtio/core/src/virtqueue.rs`, `settle` in
+  descriptor table or the available index, and reads a 64-bit configuration field only whole, and
+  fields it reads together only all, under one configuration generation (`Chains::take_used` in
+  `services/drivers/virtio/core/src/virtqueue.rs`, `settle` and `settle_with` in
   `services/drivers/virtio/core/src/pci.rs`).
 - A block driver that loses a request resets its device before it gives the client's memory back,
   and exits without replying when the device does not acknowledge the reset (`quiesce_device` in

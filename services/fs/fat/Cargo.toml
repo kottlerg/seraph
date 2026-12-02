@@ -17,8 +17,13 @@ test = false
 fat_parse = { path = "fat-parse", package = "fatfs-parse" }
 ipc = { path = "../../../shared/ipc" }
 namespace-protocol = { path = "../../../shared/namespace-protocol" }
+# The default `RecvGuard` diagnostic hook (`log_recv_failure`).
+recv-pool = { path = "../../../shared/recv-pool" }
 syscall = { path = "../../../shared/syscall" }
 syscall-abi = { path = "../../../abi/syscall" }
 
 [lints]
 workspace = true
+
+[package.metadata.seraph]
+log-lint = true

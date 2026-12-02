@@ -60,7 +60,8 @@ pub enum RecvFailureStage
 ///
 /// The diagnostic hook is a plain `fn` pointer, invoked at most twice per
 /// streak ([`RecvFailureStage::First`] and [`RecvFailureStage::Fatal`]).
-/// Services with log access pass a hook that logs; services without one
+/// Services with log access pass a hook that logs, a std service
+/// `recv_pool::log_recv_failure` unless its line needs a topic; services without one
 /// (memmgr) pass an empty hook — their signal is the kernel's rate-limited
 /// recv-failure line plus the loud death itself.
 pub struct RecvGuard

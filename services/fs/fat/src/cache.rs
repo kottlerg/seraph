@@ -1590,7 +1590,7 @@ fn region_transfer(
 /// never deleted, so the registration lasts until the fs exits or vfsd
 /// retires the partition. The `fs_errors` code of a failed derivation, call
 /// or registration: `LIMIT` for a refusal at the device's region bound
-/// (`REGION_LIMIT`), which the log names, and `IO_ERROR` otherwise.
+/// (`REGION_LIMIT`, the label the log gives), and `IO_ERROR` otherwise.
 fn register_buffer(buffer: &DeviceBuffer, block_dev: u64, ipc_buf: *mut u64) -> Result<(), u64>
 {
     if buffer.region.load(Ordering::Acquire) != 0
@@ -1629,15 +1629,11 @@ fn register_buffer(buffer: &DeviceBuffer, block_dev: u64, ipc_buf: *mut u64) -> 
             {
                 let _ = syscall::cap_delete(cap);
             }
+            std::os::seraph::log!(error: "BLK_REGISTER_REGION refused, label={label:#x}");
             if label == blk_errors::REGION_LIMIT
             {
-                std::os::seraph::log!(
-                    error: "BLK_REGISTER_REGION refused: the block device holds as many regions \
-                            as it admits (REGION_LIMIT); the mount fails with LIMIT"
-                );
                 return Err(fs_errors::LIMIT);
             }
-            std::os::seraph::log!(warn: "BLK_REGISTER_REGION refused (label={label})");
             Err(fs_errors::IO_ERROR)
         }
     }
@@ -1725,7 +1721,7 @@ pub unsafe fn block_call(cap: u64, msg: &IpcMessage, ipc_buf: *mut u64) -> Optio
     };
     if revoked(cap) || revoked(BLOCK_DEV.load(Ordering::Acquire))
     {
-        std::os::seraph::log!(error: "block device gone, a capability revoked (call err={err}); exiting");
+        std::os::seraph::log!(error: "block device gone, err={err:#x}; exiting");
         DEVICE_GONE.store(true, Ordering::Release);
     }
     None

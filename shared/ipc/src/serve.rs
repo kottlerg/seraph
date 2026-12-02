@@ -12,14 +12,18 @@
 //! (`docs/ipc-design.md` § The Call/Reply Model). A handler with work after
 //! its reply, or one that must answer before something it does next, and a
 //! loop with work before its next receive, send the slot's reply first
-//! ([`Reply::flush`]). On the slot of a loop that is its endpoint's one
-//! receiving thread ([`Reply::new`]) the flush sends with a receive that
-//! does not wait, and the call that receive binds is the one the next
-//! [`next_request`] returns; on the slot of a thread that shares its
-//! endpoint with other receiving threads ([`Reply::pooled`]) it sends the
-//! reply alone, so a waiting call stays queued for the next free thread. A
-//! thread about to exit sends its last reply alone ([`Reply::send_last`]). With the slot
-//! empty, [`next_request`] is [`crate::ipc_recv`]. A loop whose receive
+//! ([`Reply::flush`]). The flush sends with a receive that does not wait,
+//! and holds the call that receive binds for the next [`next_request`], only
+//! where this thread would serve that call next: on the slot of a loop that
+//! is its endpoint's one receiving thread and blocks in that receive
+//! ([`Reply::new`]). Everywhere else it sends the reply alone and binds no
+//! call: on the slot of a thread that shares its endpoint with other
+//! receiving threads ([`Reply::pooled`]), and on that of a loop that blocks
+//! in a wait set over its endpoint and other sources ([`Reply::in_wait_set`]),
+//! which flushes before each wait. A thread that stops receiving on its
+//! endpoint, to exit or to park while another receiver takes the endpoint,
+//! sends its reply alone ([`Reply::send_last`]). With the slot empty,
+//! [`next_request`] is [`crate::ipc_recv`]. A loop whose receive
 //! waits a bounded time uses [`next_request_timeout`], and one that undoes a
 //! request's effect when its reply does not reach the caller reads
 //! [`Reply::undelivered`] after the send.
@@ -40,7 +44,8 @@ use crate::IpcMessage;
 ///
 /// One per receiving thread, owned by its loop, which builds it for the
 /// endpoint's receivers: [`Reply::new`] when the loop is the endpoint's one
-/// receiving thread, [`Reply::pooled`] when other threads receive on it too.
+/// receiving thread, [`Reply::pooled`] when other threads receive on it too,
+/// and [`Reply::in_wait_set`] when the loop blocks in a wait set.
 /// It holds at most one reply, to the caller the thread's last receive bound,
 /// or, after a [`Reply::flush`] whose receive bound a call, that call, for
 /// the next receive to return.
@@ -55,9 +60,10 @@ pub struct Reply
     /// Delete the reply's caps from this thread's `CSpace` when the reply is
     /// not delivered ([`Self::set_or_delete_caps`]).
     delete_caps: bool,
-    /// Other threads receive on the loop's endpoint ([`Self::pooled`]): a
-    /// flush sends the reply alone.
-    pooled: bool,
+    /// A flush sends the reply alone and binds no call: the next call this
+    /// thread serves is not the one a receive would bind ([`Self::pooled`],
+    /// [`Self::in_wait_set`]).
+    sends_alone: bool,
 }
 
 /// What a [`Reply`] holds. One field carries both whether a reply waits and
@@ -113,7 +119,7 @@ impl Reply
             msg: IpcMessage::new(0),
             state: Slot::Empty,
             delete_caps: false,
-            pooled: false,
+            sends_alone: false,
         }
     }
 
@@ -127,7 +133,25 @@ impl Reply
     pub const fn pooled() -> Self
     {
         Self {
-            pooled: true,
+            sends_alone: true,
+            ..Self::new()
+        }
+    }
+
+    /// An empty slot, for a loop that blocks in a wait set over its endpoint
+    /// and other sources, and takes a request with a receive once the set
+    /// reports the endpoint: its [`Self::flush`] sends the reply alone, with
+    /// no receive, and the loop flushes before each wait, since no reply rides
+    /// the set's wait. A receive there would bind a call the set's next wake
+    /// does not report, and that call would be served ahead of the set's other
+    /// sources. A [`next_request`] on this slot still sends a set reply with
+    /// its receive, for a loop that receives on its endpoint alone when the
+    /// set is not made.
+    #[must_use]
+    pub const fn in_wait_set() -> Self
+    {
+        Self {
+            sends_alone: true,
             ..Self::new()
         }
     }
@@ -253,11 +277,11 @@ impl Reply
     /// fails, holds none, and leaves the next receive to report a failure that
     /// lasts. The send's fallbacks are those of [`next_request_timeout`].
     ///
-    /// From the slot of a thread that shares its endpoint with other receiving
-    /// threads ([`Self::pooled`]), the reply goes alone (`SYS_IPC_REPLY`) and
-    /// `ep` is not used, so a waiting call stays in the endpoint's queue for
-    /// the next free thread. The caller's wake is placed as after the other
-    /// send (above).
+    /// From any other slot the reply goes alone (`SYS_IPC_REPLY`) and `ep` is
+    /// not used, so a waiting call stays in the endpoint's queue: for the next
+    /// free thread of a pool ([`Self::pooled`]), or for the receive a wait
+    /// set's wake leads to ([`Self::in_wait_set`]). The caller's wake is
+    /// placed as after the other send (above).
     ///
     /// Either way the outcome is [`Self::undelivered`]'s, and the caps of an
     /// undelivered reply set with [`Self::set_or_delete_caps`] are deleted.
@@ -277,17 +301,23 @@ impl Reply
     }
 
     /// Send the reply now, alone (`SYS_IPC_REPLY`), when one is set, for a
-    /// thread that receives no more requests: one about to exit. A plain reply
-    /// waits behind nothing there, since the thread parks for good, and a
-    /// receive would bind a call the exit then fails with `Interrupted` and
-    /// its caps lost, where the endpoint's queue would have kept it. Any other
-    /// send before work is [`Self::flush`]. The outcome is
-    /// [`Self::undelivered`]'s; the caps of an undelivered reply set with
-    /// [`Self::set_or_delete_caps`] are deleted. A call an earlier
-    /// [`Self::flush`] bound, which the slot holds and the thread will not
-    /// serve, is answered alone with the status `refusal` picks for it, the
-    /// one its protocol gives for a failure to serve it, and the caps it
-    /// carried into this thread's `CSpace` are deleted.
+    /// thread that stops receiving on its endpoint: one about to exit, or one
+    /// that parks while another receiver takes the endpoint, until it is
+    /// handed back. A receive would bind a call this thread does not serve
+    /// while it is stopped: the exit fails that call with `Interrupted` and
+    /// its caps lost, and the park holds it from the endpoint's other
+    /// receiver, where the endpoint's queue would have kept it for whichever
+    /// receiver comes next. Any other send before work is [`Self::flush`].
+    /// The outcome is [`Self::undelivered`]'s; the caps of an undelivered
+    /// reply set with [`Self::set_or_delete_caps`] are deleted. A call an
+    /// earlier [`Self::flush`] bound, which the slot holds and the thread will
+    /// not serve, is answered alone with the status `refusal` picks for it,
+    /// the one its protocol gives for a failure to serve it, and the caps it
+    /// carried into this thread's `CSpace` are deleted; for a thread that
+    /// parks, that is the answer it gives a request while it is not serving.
+    /// The slot is left with no reply set and no call held, so a thread that
+    /// receives again after its park goes on with [`next_request`] on the
+    /// same slot.
     ///
     /// # Safety
     /// `ipc_buf` must point to the calling thread's 4 KiB-aligned IPC buffer
@@ -345,7 +375,7 @@ impl Reply
         {
             return;
         }
-        if self.pooled
+        if self.sends_alone
         {
             self.send_alone(kernel);
             return;
@@ -958,6 +988,101 @@ mod tests
             &[Some(Call::Reply(REPLY)), Some(Call::Delete(CAP))]
         );
         assert!(reply.undelivered());
+    }
+
+    // The defect caught: a wait-set loop's flush that receives, binding a call
+    // the set's next wake does not report (served ahead of the set's other
+    // sources), that sends twice or from an empty slot, or an undelivered
+    // flushed reply not reported or keeping the caps it was set to delete;
+    // or a slot of that kind whose reply does not ride the plain receive of
+    // the loop's no-set mode.
+    #[test]
+    fn a_wait_set_flush_sends_alone_and_a_set_reply_rides_a_plain_receive()
+    {
+        let mut kernel = Script::new();
+        let mut reply = Reply::in_wait_set();
+        reply.set(reply_msg());
+        reply.flush_with(&mut kernel, EP);
+        assert!(!reply.is_set());
+        assert!(!reply.holds_call());
+        assert!(!reply.undelivered());
+        reply.flush_with(&mut kernel, EP);
+        Reply::in_wait_set().flush_with(&mut kernel, EP);
+        assert_eq!(kernel.calls(), &[Some(Call::Reply(REPLY))]);
+
+        let mut kernel = Script::new();
+        kernel.reply = Err(err(SyscallError::QuotaExceeded));
+        let mut reply = Reply::in_wait_set();
+        reply.set_or_delete_caps(reply_msg());
+        reply.flush_with(&mut kernel, EP);
+        assert!(reply.undelivered());
+        assert_eq!(
+            kernel.calls(),
+            &[Some(Call::Reply(REPLY)), Some(Call::Delete(CAP))]
+        );
+
+        let mut kernel = Script::new();
+        let mut reply = Reply::in_wait_set();
+        reply.set(reply_msg());
+        assert_eq!(
+            next_with(&mut kernel, EP, &mut reply),
+            Ok(Next::Received(NEXT))
+        );
+        assert_eq!(
+            next_with(&mut kernel, EP, &mut reply),
+            Ok(Next::Received(NEXT))
+        );
+        assert_eq!(
+            kernel.calls(),
+            &[Some(Call::ReplyRecv(REPLY)), Some(Call::Recv)]
+        );
+    }
+
+    // The defect caught: a thread that parks after its last send and then
+    // receives again on the same slot, and finds the last reply sent again, a
+    // refused held call returned as a request, or its next reply not riding
+    // the receive.
+    #[test]
+    fn a_slot_serves_again_after_a_last_send()
+    {
+        let mut kernel = Script::new();
+        let mut reply = with_reply();
+        reply.send_last_with(&mut kernel, |_| REFUSAL);
+        assert_eq!(
+            next_with(&mut kernel, EP, &mut reply),
+            Ok(Next::Received(NEXT))
+        );
+        reply.set(reply_msg());
+        assert_eq!(
+            next_with(&mut kernel, EP, &mut reply),
+            Ok(Next::Received(NEXT))
+        );
+        assert_eq!(
+            kernel.calls(),
+            &[
+                Some(Call::Reply(REPLY)),
+                Some(Call::Recv),
+                Some(Call::ReplyRecv(REPLY))
+            ]
+        );
+
+        let mut kernel = Script::new();
+        let mut reply = with_reply();
+        reply.flush_with(&mut kernel, EP);
+        reply.send_last_with(&mut kernel, |_| REFUSAL);
+        assert!(!reply.holds_call());
+        assert_eq!(
+            next_with(&mut kernel, EP, &mut reply),
+            Ok(Next::Received(NEXT))
+        );
+        assert_eq!(
+            kernel.calls(),
+            &[
+                Some(Call::ReplyRecv(REPLY)),
+                Some(Call::Reply(REFUSAL)),
+                Some(Call::Recv)
+            ]
+        );
     }
 
     // The defect caught: an exit that leaves a call its flush bound unanswered

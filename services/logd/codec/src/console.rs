@@ -43,8 +43,9 @@ pub struct Entry<'a>
     pub wall: Option<u64>,
     /// Its level, an `ipc::stream_labels::LEVEL_*` code.
     pub level: u64,
-    /// The sender's badge.
-    pub badge: u64,
+    /// The sender's badge; `None` for an entry whose slot an external sink
+    /// could not resolve ([sinks.md](../../docs/sinks.md) § External sinks).
+    pub badge: Option<u64>,
     /// The sender's name, empty for one that registered none.
     pub name: &'a [u8],
     /// The instance number of the sender's name, which the `name` field shows
@@ -115,7 +116,11 @@ pub fn write(
                 }
             }
             Field::Name => write_name(entry.name, entry.instance, &mut |b| c.put(b)),
-            Field::Procid => write_hex(entry.badge, &mut |b| c.put(b)),
+            Field::Procid => match entry.badge
+            {
+                Some(badge) => write_hex(badge, &mut |b| c.put(b)),
+                None => c.put(b'?'),
+            },
             Field::Msg =>
             {
                 if let Some(msg) = msg.take()
@@ -190,7 +195,7 @@ mod tests
         us: 6_308_457,
         wall: None,
         level: LEVEL_NOTICE,
-        badge: 0x2a,
+        badge: Some(0x2a),
         name: b"svcmgr",
         instance: 1,
         host: None,
@@ -225,7 +230,8 @@ mod tests
     }
 
     // Defect caught: a field list written out of its order, a field written
-    // twice or left out, or the tag padded at the end of a line.
+    // twice or left out, the tag padded at the end of a line, or an
+    // unresolved sender's procid written as another sender's badge.
     #[test]
     fn a_field_list_writes_its_fields_in_order_and_pads_the_tag_only_before_another()
     {
@@ -249,13 +255,23 @@ mod tests
         );
         let named = Entry {
             host: Some(b"node-1"),
-            badge: 0,
+            badge: Some(0),
             name: b"",
             ..ENTRY
         };
         assert_eq!(
             line(&fields("host:procid:name:msg"), &named, "m").0,
             "node-1 0 [?] m"
+        );
+        let unresolved = Entry {
+            badge: None,
+            name: b"",
+            instance: 0,
+            ..ENTRY
+        };
+        assert_eq!(
+            line(&fields("procid:name:msg"), &unresolved, "m").0,
+            "? [?] m"
         );
     }
 

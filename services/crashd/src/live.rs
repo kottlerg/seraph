@@ -32,7 +32,7 @@ use ipc::{
 use syscall_abi::{PAGE_SIZE, SyscallError};
 
 use crate::dump::{self, CORE_BYTES_MAX, CORE_THREADS_MAX, EHDR_BYTES, Outcome};
-use crate::{Dump, arch, deadline_in, delete_caps, expired, word_at};
+use crate::{Dump, Slot, arch, deadline_in, delete_caps, expired, word_at};
 
 /// Pages of the object crashd attaches at once to copy a run's bytes: 64,
 /// 256 KiB. Its pages count against crashd's budget node's max while
@@ -77,8 +77,9 @@ enum Fail
 /// write a live core of the process it names when its badge carries the
 /// authority, its name block and account are well formed, and `dump` allows
 /// a core, then log how it ended. Every cap the request carried is deleted
-/// before the reply, the account once procmgr has taken it.
-pub fn serve(msg: &IpcMessage, authority: u64, ipc_buf: *mut u64, dump: Dump)
+/// before the reply, the account once procmgr has taken it. The reply, the
+/// turn's last act, is left in `slot` for the loop to send.
+pub fn serve(msg: &IpcMessage, authority: u64, ipc_buf: *mut u64, dump: Dump, slot: &mut Slot)
 {
     let reply = match check(msg, dump)
     {
@@ -116,8 +117,7 @@ pub fn serve(msg: &IpcMessage, authority: u64, ipc_buf: *mut u64, dump: Dump)
             }
         }
     };
-    // SAFETY: ipc_buf is the registered IPC buffer page.
-    let _ = unsafe { ipc::ipc_reply(&reply, ipc_buf) };
+    slot.set(&reply);
 }
 
 /// The name and the account of a well-formed request crashd may serve now,

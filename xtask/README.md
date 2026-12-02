@@ -46,6 +46,7 @@ xtask/
 │   ├── image_check.rs          # The check every pack makes of the images it wrote (fsck.fat, ESP)
 │   ├── layers.rs               # The layer record: the class of each path, which sets the CI
 │   │                           #   cells a change to it owes (cells)
+│   ├── log_lint.rs             # The log message lint of the build's lint pass
 │   ├── markdown.rs             # Fenced code blocks, as lint-docs and the PR and Issue checks read
 │   │                           #   Markdown
 │   ├── path_account.rs         # The per-path instruction account: the images a boot placed,
@@ -124,8 +125,41 @@ Before it compiles, the build checks that the workspace's Rust source is formatt
 `cargo fmt` formats it (`cargo fmt --all --check`) and fails on a file that is not, printing
 rustfmt's diff, each hunk headed by the file and line, and the command that fixes it
 (`cargo fmt --all`). It rewrites no source: running the formatter is the contributor's, as
-[docs/coding-standards.md](../docs/coding-standards.md) § Formatters requires. It then runs Clippy
-over the host crates, and over each component before it builds it.
+[docs/coding-standards.md](../docs/coding-standards.md) § Formatters requires. It then checks the
+log messages of every crate whose manifest sets `log-lint = true` in its
+`[package.metadata.seraph]` table (`src/log_lint.rs`), and runs Clippy over the host crates, and
+over each component before it builds it.
+
+The log message lint reads the first string literal of each log call (`log!`, the kernel's
+`kprintln*!`, `dump_println!`, `dump_serial!` and `fatal`, init's `logging::log`, called bare
+in a file that imports or defines it, and logd's `self_log`, `fatal` and `retain_own`, whose
+level argument it skips), after the message's level keyword, and checks the properties of
+[docs/coding-standards.md](../docs/coding-standards.md#log-messages) § Log Messages that the
+literal shows by itself, each by its name:
+
+| Property | A message breaks it when it |
+|---|---|
+| `trailing-punctuation` | ends with `.` or `!` |
+| `explanation` | has a word that starts with `etc.`, `e.g.` or `i.e.` |
+| `level-word` | starts with a level word and a colon (`error:`, `warning:`), or with `FAILED` at a level from emergency to warn |
+| `sender-name` | starts with its crate's package or binary name and a colon |
+| `hex-prefix` | has a hexadecimal placeholder (`{:x}`, `{:X}`) with no `#` flag and no `0x` before it, outside a group of them joined by `:` (a PCI location or a vendor and device id) |
+| `capitalised` | starts with a capitalised word: an upper-case letter followed only by lower-case ones, not an acronym, a type name or an identifier |
+
+The rest of the section (one event, no explanation, a value's unit, the same words for one event,
+the level) needs a reader, and review judges it. The lint prints each finding as
+`<path>:<line>: <finding>` and fails the build. A call whose literal must break a property, a line
+a check matches that changes only with its check, carries an allow comment on the line right above
+it, naming the property and the reason, as a lint suppression does
+([docs/coding-standards.md](../docs/coding-standards.md) § E. Exception Policy):
+
+```rust
+// log-lint: allow(<property>[, <property>]) <the check that matches the line>
+std::os::seraph::log!(...);
+```
+
+An allow that suppresses nothing, names no property the lint knows, or gives no reason is a finding
+too. A crate that has not opted in is not read.
 
 Cargo judges each unit of the build current by the checksums of the files rustc read for it, not
 by their modification times (`.cargo/config.toml`), so a checkout, a cache restore or a `touch`
@@ -662,8 +696,8 @@ cargo xtask mkdisk [--arch x86_64|riscv64] [--repack-only] [--harness init|ktest
 | `--arch` | `x86_64` | Target architecture — must match the existing sysroot's arch tag |
 | `--repack-only` | `false` | Skip the `rootfs/` re-mirror and pack the sysroot as it stands, the repository's data files installed and its objects re-signed as every pack signs them — preserves a hand-staged service set the authoritative mirror would otherwise reconcile |
 | `--harness` | the recorded one | Record the harness whose bundle this and every later pack composes: `init` for the regular userspace init, `ktest` for the kernel-test harness |
-| `--svctest` | none | Stage the svctest boot with a fixture set, on the services layer (below): svctest's recipe, sessiond's test recipe and the set's fixture recipes copied from `config/svcmgr/tests/` into `config/svcmgr/services/`, every other fixture's recipe removed from it, oomd's test recipe copied over the default one, crashd's test recipe copied over the default one (no crashd at all for `crash-endpoint`), the test class files of `config/devmgr/tests/` copied into `config/devmgr/classes/`, and the set's record written into the staged recipe's `env` line as `SVCTEST_FIXTURES` (with `SVCTEST_PHASES` for a set that selects phases); `ci` stages every fixture, as the canonical svctest cells do, `burn-in` `memhog`, `reserve-creator` and `stopsrc`, as the burn-in cell does, `none` no fixture, and `crash-endpoint` no fixture and no crashd, with svctest running only its startup phases, `svctest_fixtures` and `crash_endpoint`; refused when a recipe the set needs is missing ([docs/testing.md](../docs/testing.md#gating) § Gating, svctest fixture sets) |
-| `--ubench` | `false` | Stage the ubench boot on the services layer, as `--svctest` stages svctest's: ubench's recipe copied from `config/svcmgr/tests/` into `config/svcmgr/services/`; conflicts with `--svctest` |
+| `--svctest` | none | Stage the svctest boot with a fixture set, on the services layer (below): svctest's recipe, sessiond's test recipe and the set's fixture recipes copied from `config/svcmgr/tests/` into `config/svcmgr/services/`, every other fixture's recipe removed from it, oomd's and logdisk's test recipes copied over the default ones, crashd's test recipe copied over the default one (no crashd at all for `crash-endpoint`), the test class files of `config/devmgr/tests/` copied into `config/devmgr/classes/`, and the set's record written into the staged recipe's `env` line as `SVCTEST_FIXTURES` (with `SVCTEST_PHASES` for a set that selects phases); `ci` stages every fixture, as the canonical svctest cells do, `burn-in` `memhog`, `reserve-creator` and `stopsrc`, as the burn-in cell does, `none` no fixture, and `crash-endpoint` no fixture and no crashd, with svctest running only its startup phases, `svctest_fixtures` and `crash_endpoint`; refused when a recipe the set needs is missing ([docs/testing.md](../docs/testing.md#gating) § Gating, svctest fixture sets) |
+| `--ubench` | `false` | Stage the ubench boot on the services layer, as `--svctest` stages svctest's: ubench's recipe copied from `config/svcmgr/tests/` into `config/svcmgr/services/`, and logdisk's recipe removed, whose writes would run beside the measurements; conflicts with `--svctest` |
 | `--knob` | none | Stage a presence-only bootloader knob in `\EFI\seraph\`, repeatable or comma-separated: `nokaslr` boots the kernel at its deterministic (un-randomized) layout ([core/boot/docs/boot-flow.md](../core/boot/docs/boot-flow.md) § Step 5d: Apply the KASLR Slide), for GDB / symbolization; `mapredo` makes the first attempt of the bootloader's steps 6 and 7 redo whatever its memory map's size ([core/boot/docs/memory-map.md](../core/boot/docs/memory-map.md) § Sizing the Entry Array). Every knob not named is removed |
 | `--log-levels` | the repository's | Install `FILE` at `/config/init/log-levels.conf` in place of `services/init/log-levels.conf`; refused, before anything changes, unless init's parser (`services/init/log-levels`) accepts every line, since init ignores a line it refuses |
 | `--block-size` | `512` | Logical block size of the authored images: `4096` writes the GPT at 4096-byte LBAs and formats every FAT volume with 4096-byte sectors (a 4Kn disk) |

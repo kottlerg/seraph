@@ -297,6 +297,7 @@ rootfs/config/svcmgr/
 │   ├── stopsrc.svc           # stop-source fixture; co-staged with svctest
 │   ├── crashd.svc            # crashd naming crashme; co-staged with svctest
 │   ├── oomd.svc              # oomd with a 1000 ms cooldown; co-staged with svctest
+│   ├── logdisk.svc           # logdisk with 32 KiB files; co-staged with svctest
 │   ├── debug-echo.svc        # debug-port fixture; staged by `debug-port` case
 │   ├── hotplug-check.svc     # hotplug fixture; staged by `hotplug` case
 │   ├── hotplug-check-disk.svc # hotplug fixture's disk mode; staged by `hotplug` case
@@ -372,16 +373,20 @@ set does not declare skips, or skips the part the fixture drives, and logs
 
 Every set stages oomd's test recipe, `tests/oomd.svc`, over the default one: the same service with
 `OOMD_COOLDOWN_MS=1000` in place of the default's 5000, the grace (2000 ms) and `OOMD_STOP=yes`
-unchanged. The `ci`, `burn-in` and `none` sets stage crashd's test recipe, `tests/crashd.svc`, over
-the default one: the same service with `CORE_DUMP=crashme`, so crashd writes a core of each
-`crashme` death, and `CRASHD_OOM_STALL_MS=5000`, which svctest's `crashd_oom_hold` phase reads as
-the least time a fault memmgr declined for want of memory is held before the hold times out, still
-longer than oomd's grace and cooldown together (3000 ms); svctest's `crashd_*` phases check them
-([Crash reports](#crash-reports)), and its `crashd.core` seed is the authority for the live cores.
-The `crash-endpoint` set stages no crashd, so procmgr's crash endpoint is free for svctest's
-`crash_endpoint` phase; the set records `SVCTEST_PHASES=crash_endpoint` in svctest's recipe, and
-`svctest_fixtures` fails an image with crashd staged when that record is set, and one without
-crashd when it is not.
+unchanged. Every set also stages logdisk's test recipe, `tests/logdisk.svc`, over the default one:
+the same service with `LOGDISK_FILE_BYTES=32768` and `LOGDISK_FILES=64` in place of the default's
+1048576 and 4, so svctest's `logdisk` phase sees a rotation within the lines it logs and its restart
+of logdisk leaves the earlier file in place. The ubench staging removes logdisk's recipe, whose
+writes would run beside the measurements. The `ci`, `burn-in` and `none` sets stage crashd's test
+recipe, `tests/crashd.svc`, over the default one: the same service with `CORE_DUMP=crashme`, so
+crashd writes a core of each `crashme` death, and `CRASHD_OOM_STALL_MS=5000`, which svctest's
+`crashd_oom_hold` phase reads as the least time a fault memmgr declined for want of memory is held
+before the hold times out, still longer than oomd's grace and cooldown together (3000 ms); svctest's
+`crashd_*` phases check them ([Crash reports](#crash-reports)), and its `crashd.core` seed is the
+authority for the live cores. The `crash-endpoint` set stages no crashd, so procmgr's crash endpoint
+is free for svctest's `crash_endpoint` phase; the set records `SVCTEST_PHASES=crash_endpoint` in
+svctest's recipe, and `svctest_fixtures` fails an image with crashd staged when that record is set,
+and one without crashd when it is not.
 
 The usertest boot stages no crashd test recipe and runs no faulting fixture. Its testers, `hello`,
 `shell` and `log`, are the three under `/tests/programs/`; it is staged by hand and booted with
@@ -598,7 +603,7 @@ when one misses ([core/ktest/README.md § Tier I](../core/ktest/README.md#tier-i
 The userspace paths are measured by the
 [`ubench`](../services/ubench/README.md) suite, in a boot of the regular init image with its
 recipe (`/config/svcmgr/tests/ubench.svc`) staged by `cargo xtask mkdisk --ubench`, which leaves
-no program in the image; it logs its own
+no program and no logdisk in the image; it logs its own
 lines and fsbench's.
 
 CI's `bench` cell, one per architecture, takes both in the release profile from its architecture's
@@ -1291,10 +1296,13 @@ second wedges the BSP, which an AP reports.
 Two spin boots follow, which check the hardlockup detector (detector 4 of [scheduling-internals.md §
 Softlockup Watchdog](../core/kernel/docs/scheduling-internals.md#softlockup-watchdog)): the all-CPU
 wedge, which no heartbeat check can see. Each boot reads the detector's boot line
-(`hardlockup: armed` or `hardlockup: not armed reason=`), writes a jump to itself over `halt_loop`'s
-halt instruction in the first stop (`j .` over riscv64's `wfi`, `jmp .` over x86_64's `hlt`), so a
-CPU moved there spins in the kernel with interrupts masked, counting cycles, and moves every CPU,
-each found in the idle halt in the same stop, to `halt_loop`. It checks each CPU's own frame line
+(`hardlockup: armed` or `hardlockup: not armed reason=`) and, in a stop that finds every CPU in
+the idle halt, writes a jump to itself over `halt_loop`'s halt instruction (`j .` over riscv64's
+`wfi`, `jmp .` over x86_64's `hlt`), so a CPU moved there spins in the kernel with interrupts
+masked, counting cycles, and moves every CPU to `halt_loop`. It reads and writes `halt_loop`
+through one of those CPUs, selected: QEMU translates a debug access through the selected CPU's
+current mode, and a CPU stopped in user mode, or on riscv64 in the firmware's M-mode, does not
+translate the kernel's addresses. It checks each CPU's own frame line
 (`SSE FRAME` on riscv64, `NMI BACKTRACE` on x86_64), with its pc inside `halt_loop`, before that
 CPU's `watchdog: cpuN hardlocked` line, and one dump. One boot runs at the case's CPU count and one
 at a single CPU. A boot whose detector did not arm for a reason of the platform (`no-sscofpmf`,
@@ -1659,7 +1667,7 @@ registry runs it on (its `md-test-cells` rule).
 
 | Cell | Tier | Architectures | Launch | Cases | Covers |
 |---|---|---|---|---|---|
-| `svctest` | Canonical | x86_64, riscv64; debug, release | the main set with the test devices (`--test-devices`); svctest staged with its fixtures (`crasher`, `crasher-worker`, `crasher-boot`, `crasher-once`, `memhog`, `reserve-creator`, `stopsrc`), crashd's test recipe and oomd's test recipe; in release, QEMU std VGA with no window (`--display framebuffer`), failing on `framebuffer case skipped` | none | the services harness: the main set's drivers and the test devices, in release the framebuffer driver and the framebuffer cases of svctest's drivers and `logd_sinks` phases (Framebuffer cell below), in debug the boot with no display, DMA confinement and MSI delivery, the filesystem, the restart, out-of-memory, and stop-source paths its fixtures drive, the crash reports of its boot ([Crash reports](#crash-reports)), and the console's whole lines ([Console whole lines](#console-whole-lines)) |
+| `svctest` | Canonical | x86_64, riscv64; debug, release | the main set with the test devices (`--test-devices`); svctest staged with its fixtures (`crasher`, `crasher-worker`, `crasher-boot`, `crasher-once`, `memhog`, `reserve-creator`, `stopsrc`), crashd's test recipe, oomd's test recipe and logdisk's test recipe; in release, QEMU std VGA with no window (`--display framebuffer`), failing on `framebuffer case skipped` | none | the services harness: the main set's drivers and the test devices, in release the framebuffer driver and the framebuffer cases of svctest's drivers and `logd_sinks` phases (Framebuffer cell below), in debug the boot with no display, DMA confinement and MSI delivery, the filesystem, the restart, out-of-memory, and stop-source paths its fixtures drive, the crash reports of its boot ([Crash reports](#crash-reports)), and the console's whole lines ([Console whole lines](#console-whole-lines)) |
 | `usertest` | Canonical | x86_64, riscv64; debug, release | the main set; usertest staged; vfsd at debug (`mkdisk --log-levels`) | `terminal`, `signing`, `dma-confinement`, `rollback`, `enrolment`, `secureboot`, `wedge`, `vmgenid` (x86_64), `storage-roles`, `shutdown` | the programs surface, a boot with no crash report ([Crash reports](#crash-reports)), the delivery of log levels ([Log levels](#log-levels-usertest-cell)), and what each case covers (Gating) |
 | `ktest` | Canonical | x86_64, riscv64; debug, release | the composed ktest bundle with the `mapredo` knob; on riscv64 debug with `--idle-wait on`, and on x86_64 debug a second boot, of a focused ktest with `--idle-wait on` | `kaslr` | the kernel tests, the bootloader's redo of steps 6 and 7 ([Steps 6 and 7 redo](#steps-6-and-7-redo-ktest-cell)), KASLR, and the monitored idle wait ([Idle wait](#idle-wait-ktest-cell)) |
 | `bench` | Canonical | x86_64, riscv64; release | the bench-only ktest bundle, then the init image with ubench staged and a framebuffer, each under icount (`--icount`), at 1 CPU (three runs) and 4 CPUs (one) | none | each kernel and userspace benchmark's instruction count against its baseline ([Benchmarks](#benchmarks-bench-cell)), and ktest's Tier I counts, exact at 1 CPU ([core/ktest/README.md § Tier I](../core/ktest/README.md#tier-i--archrun_icount)) |
@@ -1873,7 +1881,9 @@ or body):
   NMI backtrace request and the watchdog's wait for it (`nmi_backtrace_request`,
   `request_nmi_backtrace`, `dump_remote_frame`, `NMI_BACKTRACES_PRINTED`, and
   `REMOTE_FRAME_BUDGET_US`), the
-  `IPI_VECTOR_*` constants, the x86_64 `ipi_*` stubs and handlers in `idt.rs`, the x86_64 ICR and
+  `IPI_VECTOR_*` constants, the x86_64 `ipi_*` stubs and handlers in `idt.rs`, the x86_64 NMI
+  entry and the decision of its sources (`nmi_stub` and `nmi_handler` in `idt.rs`, and
+  `nmi_sources` and `nmi_plan` in `pmu.rs`), the x86_64 ICR and
   x2APIC primitives and the mode they set (`apic_send_icr`, `wait_icr_idle`,
   `enable_x2apic_this_cpu`, `X2APIC_ENABLED`, `x2apic_supported`, `x2apic_enabled`,
   and `x2apic_wrmsr_fence`), `ICR_IDLE_BUDGET_US`, the bounded-wait helpers the ack and ICR
@@ -1942,7 +1952,7 @@ S="$S|step5_discover_cpu_topology|start_ap|discover_boot_hart_id|bsp_hardware_id
 S="$S|sbi_hart_start|kernel_entry_ap|init_ap(_[a-z_]+)?|send_(wakeup|tlb_shootdown|init)_ipi"
 S="$S|send_sipi|send_nmi_to|sbi_send_ipi_to|sbi_hart_mask|wait_for_ack|IpiWaitCtx"
 S="$S|nmi_backtrace_request|request_nmi_backtrace|dump_remote_frame|NMI_BACKTRACES_PRINTED"
-S="$S|REMOTE_FRAME_BUDGET_US"
+S="$S|REMOTE_FRAME_BUDGET_US|nmi_stub|nmi_handler|nmi_sources|nmi_plan"
 S="$S|IPI_VECTOR_[A-Z_]+|ipi_[a-z_]+_(stub|handler)|apic_send_icr|wait_icr_idle"
 S="$S|enable_x2apic_this_cpu|X2APIC_ENABLED|x2apic_supported|x2apic_enabled"
 S="$S|x2apic_wrmsr_fence|ICR_IDLE_BUDGET_US|WaitTimer|spin_until|MAX_SPINS_PER_UNIT"
@@ -2439,18 +2449,18 @@ cargo xtask run --arch <arch> --iommu absent --runs 1 --timeout 840 \
 ```
 
 **Large-memory cell.** One svctest boot, on each architecture, at 4 CPUs and 8192 MiB, staged as the
-canonical svctest cell stages it (`mkdisk --svctest ci`, its fixtures, crashd's test recipe and
-oomd's, with the test devices) on a debug-profile sysroot; the release host runs boot it once each,
-and no pull request owes it. svctest's phases size their work by the guest's RAM against margins
-that stay fixed, so a cost that grows with RAM overtakes such a margin only above some RAM size, and
-only a boot above that size finds the defect; the memory variation's 1024 MiB can lie below that
-size. No changed line identifies a sizing of that kind, so no surface could owe the cell to a pull
-request without a judgement call; the release host runs boot it whatever the release's pull requests
-touched, as they boot the boundary set. At 8192 MiB every byte count sized by RAM is past 2^32 as
-well, and real hardware has that much RAM. Its budget, 11340 s, is the larger of three times its
-riscv64 boot on the reference host (3777 s) and that boot plus 100 s, rounded up to a minute, the
-rule the disk variations' budget follows; a change to that boot's time re-derives it. The x86_64
-boot, under KVM, takes 690 s on the reference host.
+canonical svctest cell stages it (`mkdisk --svctest ci`, its fixtures, crashd's test recipe, oomd's
+and logdisk's, with the test devices) on a debug-profile sysroot; the release host runs boot it once
+each, and no pull request owes it. svctest's phases size their work by the guest's RAM against
+margins that stay fixed, so a cost that grows with RAM overtakes such a margin only above some RAM
+size, and only a boot above that size finds the defect; the memory variation's 1024 MiB can lie
+below that size. No changed line identifies a sizing of that kind, so no surface could owe the cell
+to a pull request without a judgement call; the release host runs boot it whatever the release's
+pull requests touched, as they boot the boundary set. At 8192 MiB every byte count sized by RAM is
+past 2^32 as well, and real hardware has that much RAM. Its budget, 11340 s, is the larger of three
+times its riscv64 boot on the reference host (3777 s) and that boot plus 100 s, rounded up to a
+minute, the rule the disk variations' budget follows; a change to that boot's time re-derives it.
+The x86_64 boot, under KVM, takes 690 s on the reference host.
 
 ```sh
 # Large-memory cell, per architecture (clean between architectures):

@@ -43,7 +43,7 @@ query endpoint, and the device's DMA capability (read by
 `virtio_core::bootstrap::DeliveredDevice`). The driver maps the ranges into one register window
 and reaches each region through its own BAR's mapping. Under MSI-X it routes the requestq to vector
 0 and configuration changes to `NO_VECTOR`, and exits if the device refuses either; it logs the
-interrupt it was given (`interrupt: MSI-X, 1 vector` or `interrupt: wired line`). Once
+interrupt it was given at debug (`interrupt: MSI-X` or `interrupt: wired line`). Once
 its device is set up, immediately before its service loop, the driver reports
 `DRIVER_READY` on the devmgr query endpoint; devmgr serves the driver's
 endpoint only after that report, so a driver that exits in its device setup
@@ -424,13 +424,14 @@ matches the VirtIO 1.2 §2.9.3 driver-notification contract.
 
 A region transfer that takes one second or longer, from its submission to the device to its
 completion, is logged before its reply as a warning with what ended the last completion wait
-before the completion was found (an interrupt the interrupt-service thread relayed, the wait's end
-with no signal, a failed wait, or no wait at all) and how many waits there were. A transfer makes
-no call to devmgr, so the device's work is all of its time (one line, wrapped here):
+before the completion was found (`interrupt`, an interrupt the interrupt-service thread relayed;
+`wait-end`, the wait's end with no signal; `wait-failed`, a failed wait; or `first-poll`, no wait
+at all) and how many waits there were. A transfer makes no call to devmgr, so the device's work is
+all of its time (one line, wrapped here):
 
 ```text
-slow request: read of 8 blocks at sector 34816 (badge 0x4000000000000003) took 1204 ms
-    (completion by interrupt, wait count 1)
+slow request: read blocks=8 sector=34816 badge=0x4000000000000003 time=1204 ms
+    completion=interrupt waits=1
 ```
 
 The badge is the region cap's (bit 62 set). A request lost

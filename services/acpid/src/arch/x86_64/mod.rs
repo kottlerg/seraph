@@ -500,7 +500,7 @@ impl Events
             bind(thread, pm1.cap).and_then(|()| gpe0.map_or(Ok(()), |g| bind(thread, g.cap)));
         if let Err(e) = bound
         {
-            std::os::seraph::log!(warn: "event blocks not bound (err={e}); no events");
+            std::os::seraph::log!(warn: "event blocks not bound (err={e:#x}); no events");
             release(&[Some(pm1.cap), gpe0.map(|g| g.cap)]);
             return None;
         }

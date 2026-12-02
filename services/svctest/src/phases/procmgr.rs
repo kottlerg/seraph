@@ -14,6 +14,9 @@
 
 use std::os::seraph::process::ChildExt;
 use std::os::seraph::startup_info;
+use std::time::Duration;
+
+use syscall_abi::SyscallError;
 
 use crate::bootstrap::Caps;
 use crate::runner::Phase;
@@ -114,14 +117,10 @@ fn logd_reclaim_child_main() -> !
 
     std::os::seraph::log::register_name(LOGD_RECLAIM_NAME);
     let cap = std::os::seraph::log::acquire();
-    let ipc_buf = std::os::seraph::current_ipc_buf();
     let send = |id: u64, bytes: &[u8]| {
         let label = id | ((bytes.len() as u64) << 16) | level_bits(LEVEL_INFO);
         let msg = ipc::IpcMessage::builder(label).bytes(0, bytes).build();
-        // SAFETY: `ipc_buf` is the kernel-registered IPC buffer page.
-        unsafe { ipc::ipc_call(cap, &msg, ipc_buf) }
-            .expect("logd_reclaim child: log send failed")
-            .label
+        logd_child_send(cap, &msg, "logd_reclaim child").label
     };
     send(STREAM_BYTES, LOGD_PARTIAL_TEXT);
     // A message length of 5 with no message bytes after it.
@@ -185,6 +184,12 @@ pub fn logd_death_forward_phase(caps: &Caps)
             .arg(LOGD_RECLAIM_ROLE)
             .status()
             .expect("logd_death_forward: spawn failed");
+        assert_ne!(
+            exited.code(),
+            Some(LOGD_UNANSWERED_EXIT_CODE),
+            "logd_death_forward: logd did not answer the child's send within {} ms",
+            logd_call_bound_ms()
+        );
         assert_eq!(
             exited.code(),
             Some(LOGD_RECLAIM_EXIT_CODE),
@@ -228,13 +233,64 @@ pub(crate) fn logd_query_call(cap: u64, msg: &ipc::IpcMessage) -> ipc::IpcMessag
     try_logd_query_call(cap, msg).unwrap_or_else(|e| panic!("{e}"))
 }
 
-/// One logd query call on `cap`, or the failure.
-fn try_logd_query_call(cap: u64, msg: &ipc::IpcMessage) -> Result<ipc::IpcMessage, String>
+/// How long svctest waits for logd to answer one call: a query of
+/// [`try_logd_query_call`], or a stream send of a child of svctest's
+/// ([`logd_child_send`]). A served logd answers in milliseconds; one with no
+/// receiver on the master endpoint, as while svcmgr restarts it, answers
+/// none, and an unbounded call would hold svctest from its failure line and
+/// its shutdown request. The bound svctest's log client gives a line
+/// (`log::LOG_CALL_TIMEOUT_MS`). A test wait bound.
+pub(crate) const LOGD_CALL_BOUND: Duration = Duration::from_millis(5000);
+
+/// [`LOGD_CALL_BOUND`] in milliseconds, as `ipc::ipc_call_timeout` takes it.
+pub(crate) fn logd_call_bound_ms() -> u32
+{
+    u32::try_from(LOGD_CALL_BOUND.as_millis()).unwrap_or(u32::MAX)
+}
+
+/// The code a child of svctest exits with when logd does not answer one of
+/// its stream sends within [`LOGD_CALL_BOUND`] ([`logd_child_send`]).
+pub(crate) const LOGD_UNANSWERED_EXIT_CODE: i32 = 0x3d;
+
+/// One stream send of a child of svctest's to logd on `cap`, bounded by
+/// [`LOGD_CALL_BOUND`]: the reply, or, unanswered, an exit with
+/// [`LOGD_UNANSWERED_EXIT_CODE`], which the parent names. Any other failure
+/// panics. `what` names the child in a failure.
+pub(crate) fn logd_child_send(cap: u64, msg: &ipc::IpcMessage, what: &str) -> ipc::IpcMessage
 {
     let ipc_buf = std::os::seraph::current_ipc_buf();
     // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
-    unsafe { ipc::ipc_call(cap, msg, ipc_buf) }
-        .map_err(|e| format!("logd_death_forward: query ipc_call failed ({e})"))
+    match unsafe { ipc::ipc_call_timeout(cap, msg, ipc_buf, logd_call_bound_ms()) }
+    {
+        Ok(reply) => reply,
+        Err(e) if e == SyscallError::WouldBlock as i64 =>
+        {
+            std::process::exit(LOGD_UNANSWERED_EXIT_CODE)
+        }
+        Err(e) => panic!("{what}: log send failed ({e})"),
+    }
+}
+
+/// One logd query call on `cap`, bounded by [`LOGD_CALL_BOUND`], or the
+/// failure.
+pub(crate) fn try_logd_query_call(
+    cap: u64,
+    msg: &ipc::IpcMessage,
+) -> Result<ipc::IpcMessage, String>
+{
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let bound = logd_call_bound_ms();
+    // SAFETY: `ipc_buf` is this thread's registered IPC buffer page.
+    unsafe { ipc::ipc_call_timeout(cap, msg, ipc_buf, bound) }.map_err(|e| {
+        if e == SyscallError::WouldBlock as i64
+        {
+            format!("logd query {:#x} not answered within {bound} ms", msg.label)
+        }
+        else
+        {
+            format!("logd query {:#x} failed, err={e}", msg.label)
+        }
+    })
 }
 
 /// Every slot named [`LOGD_RECLAIM_NAME`], live or retired, as (badge, state,
@@ -303,8 +359,8 @@ fn logd_slot_entries(query: u64) -> Vec<ipc::log_query::SlotEntry>
 
 /// The slot serials of `badge`'s live slot and its retired slot, either
 /// `None` when it has none, read across the `QUERY_SLOTS` pages without
-/// allocating.
-fn logd_serials_of(query: u64, badge: u64) -> [Option<u64>; 2]
+/// allocating, or a failed or refused read.
+fn try_logd_serials_of(query: u64, badge: u64) -> Result<[Option<u64>; 2], String>
 {
     use ipc::log_query::{
         QUERY_OK, SLOT_LIVE, reply_more, reply_status, slot_entry, slots_request,
@@ -314,13 +370,14 @@ fn logd_serials_of(query: u64, badge: u64) -> [Option<u64>; 2]
     let mut after = None;
     loop
     {
-        let reply = logd_query_call(query, &slots_request(after));
-        assert_eq!(
-            reply_status(reply.label),
-            QUERY_OK,
-            "logd_death_forward: QUERY_SLOTS refused ({:#x})",
-            reply.label
-        );
+        let reply = try_logd_query_call(query, &slots_request(after))?;
+        if reply_status(reply.label) != QUERY_OK
+        {
+            return Err(format!(
+                "logd_death_forward: QUERY_SLOTS refused ({:#x})",
+                reply.label
+            ));
+        }
         let mut index = 0usize;
         while let Some(entry) = slot_entry(&reply, index)
         {
@@ -336,7 +393,7 @@ fn logd_serials_of(query: u64, badge: u64) -> [Option<u64>; 2]
         }
         if !reply_more(reply.label) || index == 0
         {
-            return serials;
+            return Ok(serials);
         }
     }
 }
@@ -433,10 +490,26 @@ pub(crate) fn logd_history_each(
     each: impl FnMut(&ipc::log_query::HistoryEntryView<'_>) -> bool,
 )
 {
+    try_logd_history_of(query, badge, each).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// [`logd_history_each`], but return a failed or refused read, an
+/// unanswered one included ([`LOGD_CALL_BOUND`]), instead of panicking, so
+/// a phase that polls a restarting logd can read it again.
+pub(crate) fn try_logd_history_of(
+    query: u64,
+    badge: Option<u64>,
+    each: impl FnMut(&ipc::log_query::HistoryEntryView<'_>) -> bool,
+) -> Result<(), String>
+{
     // An entry names its slot by serial: the badge's slots, live and retired,
     // are the ones a one-badge walk may return.
-    let serials = badge.map(|b| logd_serials_of(query, b));
-    walk_history(query, badge, serials, each).unwrap_or_else(|e| panic!("{e}"));
+    let serials = match badge
+    {
+        Some(b) => Some(try_logd_serials_of(query, b)?),
+        None => None,
+    };
+    walk_history(query, badge, serials, each)
 }
 
 /// Give each entry of the whole history, newest first, to `each`, as

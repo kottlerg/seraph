@@ -534,7 +534,7 @@ mod tests
     #[test]
     fn parses_each_kernel_line()
     {
-        let p = |s| parse_kernel_line(&format!("[   0.100] kernel: pstore: {s}"));
+        let p = |s| parse_kernel_line(&format!("[    0.100000] INFO   [kernel] pstore: {s}"));
         assert_eq!(p("no region"), Some(KernelLine::NoRegion));
         assert_eq!(p("region refused, bad size"), Some(KernelLine::Refused));
         assert_eq!(
@@ -600,7 +600,7 @@ mod tests
     {
         let boot = parse_boot(&lines(&[
             "[--------] boot: pstore: 64 KiB region kept",
-            "[ 0.2] kernel: pstore: 64 KiB region kept, boot count 1",
+            "[    0.200000] INFO   [kernel] pstore: 64 KiB region kept, boot count 1",
             "ktest: pstore: 64 KiB region, boot count 1, previous record found",
         ]));
         let want = Boot {

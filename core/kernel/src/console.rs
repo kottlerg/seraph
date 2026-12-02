@@ -171,20 +171,18 @@ pub enum Sink
     Serial,
 }
 
-/// A line's timestamp, `[S.NNNNNN]`: whole seconds (variable width) and
-/// zero-padded microseconds since timer calibration, or `[--------]` before
-/// it (8 dashes, the width of `[0.000000]`).
-pub struct Stamp(pub Option<u64>);
-
-impl core::fmt::Display for Stamp
+/// The prefix of a line the kernel writes itself, `[sec.usfrac] LEVEL  [kernel] `,
+/// the shape the log receivers give a kernel log record
+/// (`console_prefix::Prefix`; services/logd/docs/sinks.md § The console
+/// format): `us` microseconds since timer calibration, or
+/// `console_prefix::NO_STAMP`'s dashes before it, then the tag of `level`.
+#[must_use]
+pub fn prefix(us: Option<u64>, level: Level) -> console_prefix::Prefix<'static>
 {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-    {
-        match self.0
-        {
-            None => f.write_str("[--------]"),
-            Some(us) => write!(f, "[{}.{:06}]", us / 1_000_000, us % 1_000_000),
-        }
+    console_prefix::Prefix {
+        us,
+        level: level.severity(),
+        name: console_prefix::KERNEL_NAME,
     }
 }
 
@@ -202,20 +200,20 @@ pub fn now_us() -> Option<u64>
     }
 }
 
-/// Write one kernel line to `sink`: the timestamp, `kernel: `, the text and
-/// a newline, under one hold of `CONSOLE_LOCK`, so no other CPU's line falls
+/// Write one kernel line at `level` to `sink`: its [`prefix`], the text and a
+/// newline, under one hold of `CONSOLE_LOCK`, so no other CPU's line falls
 /// inside it. Each call disables interrupts, acquires the lock, writes,
 /// releases, and restores the caller's interrupt state (see `CONSOLE_LOCK`).
 ///
 /// # Safety
 /// `console::init` must have been called before this function.
 #[cfg(not(test))]
-pub unsafe fn write_line(sink: Sink, us: Option<u64>, _level: Level, args: core::fmt::Arguments)
+pub unsafe fn write_line(sink: Sink, us: Option<u64>, level: Level, args: core::fmt::Arguments)
 {
     use core::fmt::Write;
 
     let saved = console_lock_acquire();
-    let line = format_args!("{} kernel: {}\n", Stamp(us), args);
+    let line = format_args!("{}{}\n", prefix(us, level), args);
     match sink
     {
         Sink::Console =>
@@ -244,12 +242,26 @@ pub fn print_serial(level: Level, args: core::fmt::Arguments)
     unsafe { write_line(Sink::Serial, now_us(), level, args) };
 }
 
-/// Write one kernel line from an NMI handler: the path of `kprintln_nmi!`
-/// (see [`nmi_write_fmt`]).
-pub fn print_nmi(_level: Level, args: core::fmt::Arguments)
+/// Write one kernel line at `level` from an NMI handler: the path of
+/// `kprintln_nmi!` (see [`nmi_write_fmt`]). The stamp is a read of the
+/// clock, which takes no lock.
+pub fn print_nmi(level: Level, args: core::fmt::Arguments)
 {
     // SAFETY: the console is initialised before any NMI dispatch.
-    unsafe { nmi_write_fmt(format_args!("kernel-nmi: {args}\n")) };
+    unsafe { nmi_write_fmt(format_args!("{}{args}\n", prefix(now_us(), level))) };
+}
+
+/// Write one line of the panic report at `level` with its [`prefix`],
+/// through [`panic_write_fmt`]. The stamp is a read of the clock, which takes
+/// no lock.
+///
+/// # Safety
+/// As for [`panic_write_fmt`].
+#[cfg(not(test))]
+pub unsafe fn print_panic(level: Level, args: core::fmt::Arguments)
+{
+    // SAFETY: the caller meets panic_write_fmt's contract.
+    unsafe { panic_write_fmt(format_args!("{}{args}\n", prefix(now_us(), level))) };
 }
 
 /// No-op stub for test builds.
@@ -465,8 +477,8 @@ macro_rules! __klog_args {
 /// same format arguments as `std::println!`, after an optional level keyword,
 /// as `seraph::log!` takes one: `kprintln!(warn: "...")`; without one the
 /// line is at info. Every print macro takes the keyword the same way. Written
-/// directly, the line is `[S.NNNNNN] kernel: <text>` on the serial port and
-/// the framebuffer.
+/// directly, the line is `[    S.NNNNNN] LEVEL  [kernel] <text>` ([`console::prefix`])
+/// on the serial port and the framebuffer.
 #[macro_export]
 macro_rules! kprintln {
     ($($arg:tt)*) => {

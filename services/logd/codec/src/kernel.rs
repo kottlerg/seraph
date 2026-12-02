@@ -21,8 +21,9 @@ use syscall_abi::{KLOG_FLAG_TRUNCATED, KLOG_LINE_MAX, KernelLogRecord};
 
 use crate::{BoundedStr, LINE_BUF_SIZE};
 
-/// The sender name the kernel's lines are written and kept under.
-pub const KERNEL_NAME: &[u8] = b"kernel";
+/// The sender name the kernel's lines are written and kept under, the one the
+/// kernel's own lines carry (`console_prefix::KERNEL_NAME`).
+pub const KERNEL_NAME: &[u8] = console_prefix::KERNEL_NAME.as_bytes();
 
 /// The name a sender that registers [`KERNEL_NAME`] is stored under, so no
 /// process writes lines that read as the kernel's.

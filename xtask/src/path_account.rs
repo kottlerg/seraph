@@ -905,8 +905,8 @@ fn		f	1
     fn a_serial_log_places_the_kernel_and_each_named_process()
     {
         let lines: Vec<String> = [
-            "[--------] kernel: kaslr: slide=0x7fa00000 image_base=0xffffffffffa00000",
-            "[0.253334] kernel: init: PIE bias=0x339d749000 relocations=20",
+            "[------------] INFO   [kernel] kaslr: slide=0x7fa00000 image_base=0xffffffffffa00000",
+            "[    0.253334] INFO   [kernel] init: PIE bias=0x339d749000 relocations=20",
             "[0.282779] [init] init: memmgr image bias=0x36fde57000",
             "[0.283550] [init] init: procmgr image bias=0x30c0606000",
             "[0.350848] [procmgr] spawn image bias=0x34aeaa4000 (devmgr)",

@@ -439,7 +439,7 @@ mod tests
     #[test]
     fn expecting_none_passes_a_log_without_blocks_and_fails_one_with_a_block()
     {
-        let quiet = "[1.0] kernel: USERSPACE FAULT: tid=27 cpu=1 cause=#PF\n";
+        let quiet = "[    1.000000] WARN   [kernel] USERSPACE FAULT: tid=27 cpu=1 cause=#PF\n";
         assert_eq!(check_log(quiet, CrashReportExpect::None).unwrap(), 0);
         let regs = [0u64; 21];
         check_log(&fixture_reports(&regs), CrashReportExpect::None).unwrap_err();

@@ -58,6 +58,14 @@ pub enum Level
 
 impl Level
 {
+    /// The level's RFC 5424 severity, as a record's level byte and the console
+    /// prefix (`console_prefix::tag`) number it.
+    #[must_use]
+    pub const fn severity(self) -> u64
+    {
+        self as u64
+    }
+
     /// The level a record's level byte holds; a byte past informational,
     /// which the kernel never writes, reads as informational.
     #[must_use]
@@ -296,8 +304,8 @@ fn emit(out: FlushOut, us: Option<u64>, level: Level, args: core::fmt::Arguments
             // SAFETY: as above; panic_write_fmt takes no lock.
             unsafe {
                 crate::console::panic_write_fmt(format_args!(
-                    "{} kernel: {}\n",
-                    crate::console::Stamp(us),
+                    "{}{}\n",
+                    crate::console::prefix(us, level),
                     args
                 ));
             }
@@ -307,8 +315,8 @@ fn emit(out: FlushOut, us: Option<u64>, level: Level, args: core::fmt::Arguments
             // SAFETY: as above; nmi_write_fmt takes no lock.
             unsafe {
                 crate::console::nmi_write_fmt(format_args!(
-                    "{} kernel: {}\n",
-                    crate::console::Stamp(us),
+                    "{}{}\n",
+                    crate::console::prefix(us, level),
                     args
                 ));
             }

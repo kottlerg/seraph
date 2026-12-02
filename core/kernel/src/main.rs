@@ -2345,7 +2345,10 @@ unsafe fn panic_context_dump()
     {
         // SAFETY: panic path; lock-bypassing serial write.
         unsafe {
-            console::panic_write_fmt(format_args!("  context: cpu={cpu} thread=none\n"));
+            console::print_panic(
+                klog::Level::Emergency,
+                format_args!("  context: cpu={cpu} thread=none"),
+            );
         }
         return;
     }
@@ -2366,7 +2369,10 @@ unsafe fn panic_context_dump()
     };
     // SAFETY: panic path; lock-bypassing serial write.
     unsafe {
-        console::panic_write_fmt(format_args!("  context: cpu={cpu} tid={tid}\n"));
+        console::print_panic(
+            klog::Level::Emergency,
+            format_args!("  context: cpu={cpu} tid={tid}"),
+        );
     }
     if !tf.is_null()
     {
@@ -2396,9 +2402,12 @@ unsafe fn panic_context_dump()
         let (a0, a1, a2) = (frame.arg(0), frame.arg(1), frame.arg(2));
         // SAFETY: panic path; lock-bypassing serial write.
         unsafe {
-            console::panic_write_fmt(format_args!(
-                "  last user entry: ip={ip:#x} syscall_nr={nr} args=[{a0:#x}, {a1:#x}, {a2:#x}]\n"
-            ));
+            console::print_panic(
+                klog::Level::Emergency,
+                format_args!(
+                    "  last user entry: ip={ip:#x} syscall_nr={nr} args=[{a0:#x}, {a1:#x}, {a2:#x}]"
+                ),
+            );
         }
     }
     // SAFETY: cur non-null; kernel_stack_top bounds the scan to mapped stack.
@@ -2480,7 +2489,7 @@ unsafe fn backtrace_scan(stack_top: u64)
     };
     // SAFETY: panic path; lock-bypassing serial write.
     unsafe {
-        console::panic_write_fmt(format_args!("  backtrace:\n"));
+        console::print_panic(klog::Level::Emergency, format_args!("  backtrace:"));
     }
     let text_words = (start..top)
         .step_by(8)
@@ -2492,7 +2501,7 @@ unsafe fn backtrace_scan(stack_top: u64)
     {
         // SAFETY: panic path; lock-bypassing serial write.
         unsafe {
-            console::panic_write_fmt(format_args!("    {val:#018x}\n"));
+            console::print_panic(klog::Level::Emergency, format_args!("    {val:#018x}"));
         }
     }
 }
@@ -2510,25 +2519,31 @@ fn panic(info: &PanicInfo) -> !
     // The kernel log records no reader has acknowledged come first, read
     // without the log's lock, so the lines before the panic precede it.
     klog::flush(klog::FlushOut::Panic);
+    // A blank line first, so the report starts on a line of its own after a
+    // line another CPU left half written.
+    // SAFETY: panic handler runs once per panic; panic_write_fmt bypasses
+    // CONSOLE_LOCK to avoid deadlock; writes directly to serial port.
+    unsafe { console::panic_write_fmt(format_args!("\n")) };
     if let Some(loc) = info.location()
     {
-        // SAFETY: panic handler runs once per panic; panic_write_fmt bypasses
-        // CONSOLE_LOCK to avoid deadlock; writes directly to serial port.
+        // SAFETY: as for the blank line; print_panic writes through
+        // panic_write_fmt.
         unsafe {
-            console::panic_write_fmt(format_args!(
-                "\nPANIC at {}:{}: {}\n",
-                loc.file(),
-                loc.line(),
-                info.message()
-            ));
+            console::print_panic(
+                klog::Level::Emergency,
+                format_args!("PANIC at {}:{}: {}", loc.file(), loc.line(), info.message()),
+            );
         }
     }
     else
     {
-        // SAFETY: panic handler runs once per panic; panic_write_fmt bypasses
-        // CONSOLE_LOCK to avoid deadlock; writes directly to serial port.
+        // SAFETY: as for the blank line; print_panic writes through
+        // panic_write_fmt.
         unsafe {
-            console::panic_write_fmt(format_args!("\nPANIC: {}\n", info.message()));
+            console::print_panic(
+                klog::Level::Emergency,
+                format_args!("PANIC: {}", info.message()),
+            );
         }
     }
     // Best-effort context: CPU, current thread, its last user-mode entry frame,

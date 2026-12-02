@@ -487,7 +487,7 @@ boots ktest, which runs no svcmgr to launch the stub.
 | `--require` | (none) | A regex a line of the log must match for the run to pass; repeatable, each must match a line. A run whose `--pass` matched but whose log has no line matching one of them is `FAIL`, its reason naming the pattern |
 | `--crash-reports` | (none) | Check the crash service's report blocks in each passing run's log: every block must be complete and hold the fields its kind, thread, and status require, read with `shared/crash-report`, the crate crashd emits them with ([services/crashd/docs/block-format.md](../services/crashd/docs/block-format.md)). `reports` also requires one `vm` and one `exception` block of the `crashme` fixture's main thread and one `exception` block of a `spawned` thread (its `worker` mode), found through the badge logd's `reclaim:` line names it by, each complete, its walk starting at its instruction pointer, matched by the kernel's `handler declined, reason=0x<id>` line, and carrying the stack pointer the kernel's `USERSPACE FAULT` register dump of that line's thread prints, so the block read the thread the kernel killed; the `vm` block's `addr` must also be the faulting address that dump prints (`cr2` on x86_64, `stval` on riscv64). `none` requires no block at all. A run whose check fails is `FAIL`, its reason the check's; a `QEMU-CRASH` run is not checked. CI's svctest boot passes `reports`, its `crash-endpoint` svctest boot and its usertest boot `none`; the model is in [docs/testing.md](../docs/testing.md) § Crash reports |
 | `--whole-lines` | (none) | Check the console in each passing run's log between the lines `<TAG> begin` and `<TAG> end ...`: every line there is one console line, and each sender's numbered lines arrive whole, in order, none missing. Repeatable: each tag's window is checked. A run whose check fails is `FAIL`, its reason the check's, naming the tag; a `QEMU-CRASH` run is not checked. CI's svctest boot passes `--whole-lines whole-lines --whole-lines serial-burst --whole-lines log-flood`, the tags svctest's `console_whole_lines`, `serial_transmit` and `logd_flood` phases log ([services/svctest/README.md](../services/svctest/README.md); the console is in [docs/console-model.md](../docs/console-model.md)) |
-| `--fail-grace-secs` | `10` | After the first `--fail` match, or the first death line of rule 2 below, wait this many seconds (bounded by `--timeout`) before SIGKILL, so the trailing fault dump still lands in the log. A crashed run thus aborts ~grace seconds after the first match instead of idling to `--timeout` |
+| `--fail-grace-secs` | `10` | After the first `--fail` match, the first death line of rule 2 below, or the first refusal line of rule 3, wait this many seconds (bounded by `--timeout`) before SIGKILL, so the trailing fault dump still lands in the log. A crashed run thus aborts ~grace seconds after the first match instead of idling to `--timeout` |
 | `--hold-on-hang` | off | On a hard-timeout `HANG` (no `--fail` match), do not kill QEMU: print the attach instructions and block until the instance is terminated externally, preserving the wedged guest for a debugger. Pair with `--debug-listen`. Requires `--parallel 1` |
 | `--ktest-only-ok` | off | Accept an image whose ktest a focused build made (`build --ktest-only`), as the image's pack recorded it in `sysroot/.image-harness`, whatever ktest a later build installed: without it `--runs` refuses such an image, since a focused boot validates nothing, and with it the default `--pass` is the focused run's marker. Refused for an image that boots no focused ktest |
 | `--save-logs` | off | Also copy every run's log, whatever its outcome, to `DIR/<arch>-<cpus>cpu-<run>.log`, with a trailer line `[run] arch=<a> cpus=<n> accel=<kvm\|tcg\|...> icount=<on\|off> run=<r> outcome=<STATUS> wall_s=<secs> clocksource=<name>` appended, `clocksource` being the host kernel's clocksource as the run ended (`/sys/devices/system/clocksource/clocksource0/current_clocksource`, `unknown` on a host that reports none). DIR is created if absent and never purged, and a file of the same name is overwritten. The copies are what `ktest-timing`, `bench-check` and `bench-baseline` read |
@@ -537,17 +537,29 @@ an earlier one left under `target/xtask/run/`, so the preserved files are its ow
    pass marker, the harness's own exit after a `SHUTDOWN` that pwrmgr answered, changes nothing,
    and a marker a restarted instance logs after the death does not make the run a `PASS`. ktest
    has no supervisor to log its death: a fault of its own thread stays a `HANG`
-3. `--pass` regex matches → `PASS` (even if QEMU was watchdog-killed,
+3. svcmgr's report of a file of one of its configuration directories, `/config/svcmgr/services/`
+   (the recipes) and `/config/devmgr/classes/` (devmgr's class files), or of a directory's index,
+   that it did not apply: a `[svcmgr]` line at `WARN` or a more severe level whose text names a
+   path of one of them, anywhere in the log → `FAIL`, its reason naming the line. svcmgr logs each
+   such file it refuses, cannot parse, does not read or drops, and a pass that applies no file of a
+   directory, on such a line
+   ([services/svcmgr/docs/service-definitions.md](../services/svcmgr/docs/service-definitions.md)
+   § Reconciliation and § Device class files), and the boot runs on without what the file
+   configures, so a pass marker before or after the line does not make the run a `PASS`. A live
+   match arms the `--fail-grace-secs` kill as rule 1's does. The check is always on: `--fail`
+   does not replace it. The `signing` case, whose boots refuse such files on purpose, boots
+   through its own judge, not `run`
+4. `--pass` regex matches → `PASS` (even if QEMU was watchdog-killed,
    which is the normal case for kernels that idle after success), unless a `--require` pattern
    matches no line of the log or the `--crash-reports` or `--whole-lines` check fails → `FAIL`, its
    reason naming the pattern or the defect
-4. init-logd's last line, `handover complete; init-logd thread exiting`, with no userspace line
+5. init-logd's last line, `handover complete; init-logd thread exiting`, with no userspace line
    (`[<seconds>] LEVEL  [<name>] ...`) after it → `FAIL`, its reason naming the lost console:
    real-logd, which owns the console from the handover on, wrote nothing to it. A run with nothing
    at all after that line, as one the watchdog cut off there, is not judged by it, nor is a run
-   killed by SIGSEGV or SIGABRT (rule 7), nor a boot with no handover (ktest)
-5. Watchdog timeout → `HANG`
-6. Exit code 0 with no marker → `RESET` when the reason of QEMU's QMP `SHUTDOWN` event is
+   killed by SIGSEGV or SIGABRT (rule 8), nor a boot with no handover (ktest)
+6. Watchdog timeout → `HANG`
+7. Exit code 0 with no marker → `RESET` when the reason of QEMU's QMP `SHUTDOWN` event is
    `guest-reset`: the guest reset the machine (a triple fault, or a reset it asked for), which
    `-no-reboot` turns into an exit as a power-off is. Each run serves QEMU a QMP socket that QEMU
    waits on before it runs the guest, so no event comes before the run's watcher has connected.
@@ -555,7 +567,7 @@ an earlier one left under `target/xtask/run/`, so the preserved files are its ow
    after it connected reads no reason and is `OK` too, with a warning naming the error: there the
    two cannot be told apart. A watcher that cannot connect leaves the guest unstarted, so the run
    is a `HANG`, with the same warning. `RESET` fails the set as `OK` does
-7. Killed by SIGSEGV/SIGABRT with no marker → `QEMU-CRASH` — the host emulator
+8. Killed by SIGSEGV/SIGABRT with no marker → `QEMU-CRASH` — the host emulator
    crashed. Tallied in the summary and preserved as `QEMU-CRASH-<run>.log`. Beside a `PASS` it
    does not fail the set, as an infrastructure flake (the recurring case is the QEMU 8.2.x
    multi-threaded-TCG segfault,
@@ -563,7 +575,7 @@ an earlier one left under `target/xtask/run/`, so the preserved files are its ow
    `PASS` fails whatever its `QEMU-CRASH` count, so a `--runs 1` boot that crashes QEMU exits
    non-zero, since QEMU also aborts on assertions in its device models that a guest can trigger.
    SIGKILL is excluded (the `--timeout` kill, or an OOM).
-8. Other exit code → `ERR rc=<n>` (a signal death is reported as `128 + signum`,
+9. Other exit code → `ERR rc=<n>` (a signal death is reported as `128 + signum`,
    e.g. `139` for SIGSEGV)
 
 ---

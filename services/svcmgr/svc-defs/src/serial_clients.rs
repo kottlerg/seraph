@@ -20,6 +20,7 @@
 //! ([`log_sink_present`]), since none will signal; or [`SINK_OPEN_BOUND_MS`] passing, an anomaly svcmgr logs at warn.
 
 use logd_codec::handover::{HANDOVER_CALL_TIMEOUT_MS, RELEASE_RETRY_BUDGET_US};
+use logd_codec::sink_open::CONSOLE_WRITERS_OPEN;
 
 use crate::Definition;
 
@@ -151,6 +152,16 @@ pub struct SinkOpenWait
 pub const fn log_sink_present(active: bool, waits_for_memory: bool) -> bool
 {
     active || waits_for_memory
+}
+
+/// Whether the bits taken from svcmgr's log-sink open Notification carry the
+/// log sink's signal that its console writers are open
+/// ([`CONSOLE_WRITERS_OPEN`]); a bit the log sink signals for another event is
+/// no such signal.
+#[must_use]
+pub const fn writers_open(bits: u64) -> bool
+{
+    bits & CONSOLE_WRITERS_OPEN != 0
 }
 
 impl SinkOpenWait
@@ -349,6 +360,16 @@ mod tests
         // And one read past the deadline: the sink did open.
         let late = 5 * MS + SINK_OPEN_BOUND_NS;
         assert_eq!(wait.poll(true, true, late), Step::Release(Release::Signal));
+    }
+
+    #[test]
+    fn only_the_writers_open_bit_is_the_signal()
+    {
+        assert!(writers_open(CONSOLE_WRITERS_OPEN));
+        assert!(writers_open(CONSOLE_WRITERS_OPEN | (1 << 1)));
+        assert!(!writers_open(0));
+        assert!(!writers_open(1 << 1));
+        assert!(!writers_open(!CONSOLE_WRITERS_OPEN));
     }
 
     #[test]

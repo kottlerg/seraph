@@ -3696,13 +3696,9 @@ fn signal_sink_open(sink_open: u64)
     {
         return;
     }
-    let _ = syscall::notification_send(sink_open, SINK_OPEN_BIT);
+    let _ = syscall::notification_send(sink_open, logd_codec::sink_open::CONSOLE_WRITERS_OPEN);
     let _ = syscall::cap_delete(sink_open);
 }
-
-/// The bit logd signals svcmgr's Notification with ([`signal_sink_open`]);
-/// svcmgr reads any bit as the signal.
-const SINK_OPEN_BIT: u64 = 1;
 
 /// How long each call of a [`write_line`] may wait for its answer.
 #[derive(Clone, Copy)]

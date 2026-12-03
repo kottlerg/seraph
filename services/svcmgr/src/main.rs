@@ -855,7 +855,7 @@ fn event_loop(
             {
                 let bits =
                     syscall::notification_try_wait(restart_ctx.sink_open_notification).unwrap_or(0);
-                if bits != 0
+                if svcmgr_defs::serial_clients::writers_open(bits)
                     && let Some(Step::Release(release)) = poll_serial_clients(state, true)
                 {
                     release_serial_clients(state, &restart_ctx, release);

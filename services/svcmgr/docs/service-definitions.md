@@ -777,7 +777,9 @@ holds among the deferred recipes too (`svcmgr_defs::serial_clients::defer_serial
 svcmgr creates a Notification at its start, adds it to its main wait set
 ([ipc-interface.md § Death notification](ipc-interface.md#death-notification)), and gives the log
 sink a signal-only copy in slot 7 of its round ([`log_sink`](#log_sink)) on every launch. The log
-sink signals it once its writers are open and deletes it. svcmgr's wait ends by one of three exits
+sink signals its bit `CONSOLE_WRITERS_OPEN` (`logd_codec::sink_open`) once its writers are open and
+deletes it. svcmgr tests that bit alone (`svcmgr_defs::serial_clients::writers_open`), so a bit
+signalled for another event releases nothing. svcmgr's wait ends by one of three exits
 (`svcmgr_defs::serial_clients::SinkOpenWait`), each logged on its own line before the serial
 clients launch:
 

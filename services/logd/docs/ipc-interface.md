@@ -33,7 +33,7 @@ The shape mirrors the README's "Bootstrap caps" table:
 | 4 | the `framebuffer` class `SEND`, derived from the `devmgr.class.framebuffer` publication (resolves the framebuffer driver via `QUERY_DEVICE`) |
 | 5 | a `KernelLog` cap carrying `Read`, derived with `RIGHTS_KLOG_READ` from the `KernelLog` source svcmgr holds (reads the kernel's console lines; [`handover-protocol.md`](handover-protocol.md) § Kernel log); absent when svcmgr holds none |
 | 6 | the `timed` `SEND`, derived from the `timed` publication (reads the wall clock once; [`sinks.md`](sinks.md) § Wall time); absent when no recipe provides `timed` |
-| 7 | a signal-only copy of svcmgr's log-sink open Notification (signalled once logd's console writers are open; [`handover-protocol.md`](handover-protocol.md) § Startup ordering); absent when svcmgr has none |
+| 7 | a signal-only copy of svcmgr's log-sink open Notification (signalled with `logd_codec::sink_open::CONSOLE_WRITERS_OPEN` once logd's console writers are open; [`handover-protocol.md`](handover-protocol.md) § Startup ordering); absent when svcmgr has none |
 
 Every (re)launch mints `cap[0]` fresh from svcmgr's persistent master-log
 source, so a restarted logd re-attaches its RECV to the same endpoint

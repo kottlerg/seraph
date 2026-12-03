@@ -456,8 +456,10 @@ const HOLD_KINDS: usize = 4;
 static HOLDS: HoldTimes<HOLD_KINDS> = HoldTimes::new();
 
 /// The cycle counter of this CPU, which times a hold of G ([`HOLDS`]). A
-/// hold is taken and released on one CPU, since every receive thread runs on
-/// its own, so its ticks are that CPU's alone.
+/// hold is taken and released on one CPU, since only the receive threads
+/// take G and each runs on its own CPU from before its first hold (the main
+/// thread pins itself to CPU 0 before `ledger_init`), so its ticks are that
+/// CPU's alone.
 fn hold_ticks() -> u64
 {
     bench::Counters::open().read().cycles
@@ -6464,6 +6466,14 @@ fn main(startup: &StartupInfo, sched_control: u64) -> !
         syscall::thread_exit();
     };
 
+    // The main thread is CPU 0's receive thread; each other CPU gets its own
+    // (services/memmgr/docs/memory-pool.md § Receive threads). It moves there
+    // before its first hold of G, so every hold is timed on one CPU
+    // ([`hold_ticks`]): a running thread leaves its CPU for the one its
+    // affinity names at its next schedule, which the yield makes now.
+    let _ = syscall::thread_set_affinity(startup.self_thread, 0);
+    let _ = syscall::thread_yield();
+
     // The ledger maps arena and index pages into memmgr's own AS; record the
     // cap and draw the arena base before the first run is ingested (whose
     // insert carves the first arena page).
@@ -6500,9 +6510,8 @@ fn main(startup: &StartupInfo, sched_control: u64) -> !
     // before (services/memmgr/docs/memory-pool.md § Eviction).
     let _ = evict::start_worker(l, startup.self_cspace, sched_control);
 
-    // The main thread is CPU 0's receive thread; each other CPU gets its own
-    // (services/memmgr/docs/memory-pool.md § Receive threads). The threads
-    // read the bootstrap from `BOOT`, set before any of them starts. A
+    // The other receive threads read the bootstrap from `BOOT`, set before
+    // any of them starts. A
     // receive thread with no chunk buffer could restore no chunk: memmgr
     // refuses to serve without the main thread's, as without its boot records.
     let Some(chunk_buf) = map_chunk_buf(l, 0)
@@ -6510,7 +6519,6 @@ fn main(startup: &StartupInfo, sched_control: u64) -> !
     {
         syscall::thread_exit();
     };
-    let _ = syscall::thread_set_affinity(startup.self_thread, 0);
     let _ = BOOT.set(boot);
     start_receive_threads(l, startup.self_cspace, sched_control);
     drop(held);

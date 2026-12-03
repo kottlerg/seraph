@@ -1058,9 +1058,11 @@ impl AddressSpace
     /// Used by:
     /// - [`map_segment`](Self::map_segment) and the Phase 9 init bootstrap
     ///   (image, `InitInfo`, stack) — PT pages come from `kernel_pt_pool`.
-    /// - The map syscalls go through [`map_page_pooled`](Self::map_page_pooled):
-    ///   every address space records its create-time donation before it is
-    ///   published (`AddressSpaceObject::require_create_donation`).
+    /// - The map syscalls go through [`map_page_pooled`](Self::map_page_pooled),
+    ///   and `SYS_MEM_MAP` through [`map_group_pooled`](Self::map_group_pooled)
+    ///   for a whole group: every address space records its create-time
+    ///   donation before it is published
+    ///   (`AddressSpaceObject::require_create_donation`).
     ///
     /// # Errors
     /// `Err(())` when `virt` lies outside the user range

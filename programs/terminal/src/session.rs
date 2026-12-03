@@ -93,7 +93,7 @@ impl Client
             Ok(stdio) => stdio,
             Err(e) =>
             {
-                std::os::seraph::log!(warn: "terminal: session streams not made ({e})");
+                std::os::seraph::log!(warn: "session streams not made: {e}");
                 std::thread::sleep(RETRY);
                 return None;
             }
@@ -115,7 +115,7 @@ impl Client
         else
         {
             stdio.refused();
-            std::os::seraph::log!(warn: "terminal: OPEN_SESSION call failed");
+            std::os::seraph::log!(warn: "OPEN_SESSION call failed");
             std::thread::sleep(RETRY);
             return None;
         };
@@ -136,9 +136,7 @@ impl Client
                 if !self.pressure_logged
                 {
                     self.pressure_logged = true;
-                    std::os::seraph::log!(
-                        "terminal: memory is critical; waiting to open a session"
-                    );
+                    std::os::seraph::log!("OPEN_SESSION refused, memory critical");
                 }
                 // A process with no pressure registration cannot wait for a
                 // change: it asks again after the plain retry wait.
@@ -153,7 +151,7 @@ impl Client
             {
                 stdio.refused();
                 std::os::seraph::log!(
-                    warn: "terminal: OPEN_SESSION refused ({label}, code {})",
+                    warn: "OPEN_SESSION refused, label={label:#x}, code={}",
                     reply.word(0)
                 );
                 std::thread::sleep(RETRY);
@@ -221,7 +219,7 @@ impl Client
         let Some(reply) = call(self.operator, req)
         else
         {
-            std::os::seraph::log!(warn: "terminal: {what} call failed");
+            std::os::seraph::log!(warn: "{what} call failed");
             return Err(Unstarted::Lost);
         };
         match reply.label
@@ -234,7 +232,7 @@ impl Client
                     self.nonce = 0;
                 }
                 std::os::seraph::log!(
-                    warn: "terminal: {what} refused ({label}, code {})",
+                    warn: "{what} refused, label={label:#x}, code={}",
                     reply.word(0)
                 );
                 Err(Unstarted::Ended)
@@ -251,7 +249,7 @@ impl Client
             self.end_queue = register_end_queue().unwrap_or(0);
             if self.end_queue == 0
             {
-                std::os::seraph::log!(warn: "terminal: end queue not registered");
+                std::os::seraph::log!(warn: "end queue not registered");
                 return false;
             }
         }
@@ -282,7 +280,7 @@ impl Client
                 // sessiond deletes the cap of a refused request; a failed
                 // call may have moved nothing.
                 let _ = syscall::cap_delete(recv);
-                std::os::seraph::log!(warn: "terminal: REGISTER_INTERFACE refused ({other:?})");
+                std::os::seraph::log!(warn: "REGISTER_INTERFACE refused: {other:?}");
                 false
             }
         }

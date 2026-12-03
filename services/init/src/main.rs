@@ -58,6 +58,7 @@ pub(crate) fn thread_retype_pages() -> u64
     let Some(pages) = query_thread_retype_pages()
     else
     {
+        // log-lint: allow(sender-name) init's UART path before init-logd adds no sender name
         logging::log("init: FATAL: cannot query the Thread retype size");
         syscall::thread_exit();
     };
@@ -97,6 +98,7 @@ pub(crate) fn endpoint_retype_class() -> u64
     let Some(class) = query_endpoint_retype_class()
     else
     {
+        // log-lint: allow(sender-name) init's UART path before init-logd adds no sender name
         logging::log("init: FATAL: cannot query the Endpoint retype size");
         syscall::thread_exit();
     };
@@ -176,6 +178,7 @@ fn keep_send_rights(ep: u64, rights: u64) -> u64
     };
     if syscall::cap_delete(ep).is_err()
     {
+        // log-lint: allow(sender-name) init's UART path before init-logd adds no sender name
         logging::log("init: cannot delete a server endpoint's full-rights cap");
     }
     kept
@@ -270,6 +273,7 @@ pub(crate) unsafe fn serve_child(
 /// serving the master log endpoint, so the line reaches the console.
 pub(crate) fn bootstrap_death(name: &[u8], reason: u64) -> !
 {
+    // log-lint: allow(sender-name) supervision.md, init's bootstrap.md give the line
     logging::log_parts(&[
         b"init: FATAL: ",
         name,
@@ -374,14 +378,14 @@ fn trust_store_for_procmgr(info: &InitInfo) -> Option<(u64, u64)>
     let Some(slot) = find_module_by_name(info, boot_protocol::TRUST_STORE_MODULE)
     else
     {
-        logging::log("init: no trust-store boot module; procmgr receives no trust store");
+        logging::log("no trust-store boot module");
         return None;
     };
     let len = bootstrap::descriptor_for(info, slot).map(|d| d.aux1)?;
     let Ok(cap) = syscall::cap_derive(slot, syscall::RIGHTS_MEM_MAP)
     else
     {
-        logging::log("init: trust-store cap derive failed; procmgr receives no trust store");
+        logging::log("trust-store cap derive failed");
         return None;
     };
     Some((cap, len))
@@ -708,17 +712,20 @@ fn run(info_ptr: u64) -> !
 
     if !thread_known
     {
+        // log-lint: allow(sender-name) init's UART path before init-logd adds no sender name
         logging::log("init: FATAL: cannot query the Thread retype size");
         syscall::thread_exit();
     }
     if !endpoint_known
     {
+        // log-lint: allow(sender-name) init's UART path before init-logd adds no sender name
         logging::log("init: FATAL: cannot query the Endpoint retype size");
         syscall::thread_exit();
     }
     let Some(mut init_arena) = init_arena
     else
     {
+        // log-lint: allow(sender-name) init's UART path before init-logd adds no sender name
         logging::log("init: FATAL: cannot carve init bootstrap arena");
         syscall::thread_exit();
     };
@@ -726,6 +733,7 @@ fn run(info_ptr: u64) -> !
     {
         // The syscall error is the negative `SyscallError` code; its
         // magnitude is logged.
+        // log-lint: allow(sender-name) init's UART path before init-logd adds no sender name
         bootstrap::log_hex(
             "init: FATAL: cannot fund init's own CSpace, error ",
             err.unsigned_abs(),
@@ -750,6 +758,7 @@ fn run(info_ptr: u64) -> !
     };
     if placed.is_none()
     {
+        // log-lint: allow(sender-name) init's UART path before init-logd adds no sender name
         logging::log("init: FATAL: cannot place IPC buffer page");
         syscall::thread_exit();
     }
@@ -758,6 +767,7 @@ fn run(info_ptr: u64) -> !
     // raw `ipc_buf` pointer.
     if unsafe { syscall::ipc_buffer_set(INIT_IPC_BUF_VA) }.is_err()
     {
+        // log-lint: allow(sender-name) init's UART path before init-logd adds no sender name
         logging::log("init: FATAL: ipc_buffer_set failed");
         syscall::thread_exit();
     }
@@ -770,18 +780,21 @@ fn run(info_ptr: u64) -> !
     let Ok(init_bootstrap_ep) = syscall::cap_create_endpoint(endpoint_slab())
     else
     {
+        // log-lint: allow(sender-name) init's UART path before init-logd adds no sender name
         logging::log("init: FATAL: cannot create init bootstrap endpoint");
         syscall::thread_exit();
     };
     let Ok(procmgr_service_ep) = syscall::cap_create_endpoint(endpoint_slab())
     else
     {
+        // log-lint: allow(sender-name) init's UART path before init-logd adds no sender name
         logging::log("init: FATAL: cannot create procmgr service endpoint");
         syscall::thread_exit();
     };
     let Ok(memmgr_service_ep) = syscall::cap_create_endpoint(endpoint_slab())
     else
     {
+        // log-lint: allow(sender-name) init's UART path before init-logd adds no sender name
         logging::log("init: FATAL: cannot create memmgr service endpoint");
         syscall::thread_exit();
     };
@@ -796,6 +809,7 @@ fn run(info_ptr: u64) -> !
     let Ok(svcmgr_service_ep) = syscall::cap_create_endpoint(endpoint_slab())
     else
     {
+        // log-lint: allow(sender-name) init's UART path before init-logd adds no sender name
         logging::log("init: FATAL: cannot create svcmgr service endpoint");
         syscall::thread_exit();
     };
@@ -817,6 +831,7 @@ fn run(info_ptr: u64) -> !
     let Ok(log_ep) = syscall::cap_create_endpoint(endpoint_slab())
     else
     {
+        // log-lint: allow(sender-name) init's UART path before init-logd adds no sender name
         logging::log("init: FATAL: cannot create log endpoint");
         syscall::thread_exit();
     };
@@ -843,6 +858,7 @@ fn run(info_ptr: u64) -> !
     )
     else
     {
+        // log-lint: allow(sender-name) init's UART path before init-logd adds no sender name
         logging::log("init: FATAL: cannot derive badged log SEND");
         syscall::thread_exit();
     };
@@ -867,7 +883,7 @@ fn run(info_ptr: u64) -> !
     )
     else
     {
-        logging::log("init: FATAL: SchedControl baseline split failed");
+        logging::log("FATAL: SchedControl baseline split failed");
         syscall::thread_exit();
     };
 

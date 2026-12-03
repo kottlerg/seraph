@@ -67,7 +67,7 @@ fn choose_child_layout() -> ProcessLayout
     let entropy = draw_layout_entropy();
     if entropy.is_none()
     {
-        log("init: layout entropy draw failed; using default layout");
+        log("child layout at default, reason=draw-failed");
     }
     choose_process_layout(entropy.as_ref())
 }
@@ -81,7 +81,7 @@ fn choose_image_bias_or_default() -> u64
     {
         return process_layout::choose_image_bias(r);
     }
-    log("init: image-bias entropy draw failed; using window base");
+    log("image bias at window base, reason=draw-failed");
     process_layout::IMAGE_WINDOW.base
 }
 
@@ -1019,7 +1019,7 @@ pub fn bootstrap_memmgr(
     let Some(module_pages) = module_scratch_pages(module_size)
     else
     {
-        log("init: FATAL: memmgr module too large for the scratch region");
+        log("memmgr module too large for the scratch region");
         return None;
     };
 
@@ -1064,6 +1064,7 @@ pub fn bootstrap_memmgr(
             return None;
         }
         // Load-bias observability: debugging correlates through this line.
+        // log-lint: allow(sender-name) xtask core_death.rs MEMMGR_BIAS and path_account.rs match it
         log_hex("init: memmgr image bias=", bias);
     }
     let entry = elf::entry_point(ehdr).checked_add(bias)?;
@@ -1118,7 +1119,7 @@ pub fn bootstrap_memmgr(
         unsafe { load_elf_into_arena(&mut arena, ehdr, module_bytes, mm_aspace, bias, rela) }?;
     if applied_relocs != total_relocs
     {
-        log("init: memmgr reloc application mismatch");
+        log("memmgr reloc application mismatch");
         return None;
     }
     // SAFETY: the module's scratch mapping; `module_bytes` and the header
@@ -1367,14 +1368,14 @@ pub fn finalize_memmgr(
         let Ok(packed) = syscall::cap_info(src_slot, syscall::CAP_INFO_TAG_RIGHTS)
         else
         {
-            log("init: cap_info failed on RAM Memory cap before memmgr forward");
+            log("RAM Memory cap cap_info failed");
             return None;
         };
         // Packed value is `(tag << 32) | rights`; `RIGHTS_MEM_RETYPE` is a
         // low-bit-position right so the u64 mask is exact.
         if packed & syscall::RIGHTS_MEM_RETYPE == 0
         {
-            log("init: RAM Memory cap missing RIGHTS_MEM_RETYPE before memmgr forward");
+            log("RAM Memory cap lacks RIGHTS_MEM_RETYPE");
             return None;
         }
         let Ok(dst_slot) = syscall::cap_move(src_slot, mm.mm_cspace, 0)
@@ -1886,7 +1887,7 @@ pub fn bootstrap_procmgr(
     let Some(module_pages) = module_scratch_pages(module_size)
     else
     {
-        log("init: FATAL: procmgr module too large for the scratch region");
+        log("procmgr module too large for the scratch region");
         return None;
     };
 
@@ -1928,6 +1929,7 @@ pub fn bootstrap_procmgr(
             return None;
         }
         // Load-bias observability: debugging correlates through this line.
+        // log-lint: allow(sender-name) xtask/README.md § cargo xtask run (--gdb) names it
         log_hex("init: procmgr image bias=", bias);
     }
     let entry = elf::entry_point(ehdr).checked_add(bias)?;
@@ -1985,7 +1987,7 @@ pub fn bootstrap_procmgr(
         unsafe { load_elf_into_arena(&mut arena, ehdr, module_bytes, pm_aspace, bias, rela) }?;
     if applied_relocs != total_relocs
     {
-        log("init: procmgr reloc application mismatch");
+        log("procmgr reloc application mismatch");
         return None;
     }
 

@@ -272,6 +272,23 @@ fn reach<'a>(root: &'a Package, edges: impl Fn(&Package) -> Vec<&'a Package>) ->
 /// checkout, or shares no history with `HEAD`.
 pub fn changed_files(root: &Path, base: &str) -> Result<Vec<String>>
 {
+    let merge_base = merge_base(root, base)?;
+    let diff = git(
+        root,
+        &["diff", "--name-only", "--no-renames", &merge_base, "--"],
+    )?;
+    Ok(diff
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+/// The merge base of `base` and `HEAD`, the commit [`changed_files`] takes
+/// the change from. Fails when `base` names no commit of the checkout, or
+/// shares no history with `HEAD`.
+pub fn merge_base(root: &Path, base: &str) -> Result<String>
+{
     let verified = git(
         root,
         &[
@@ -290,21 +307,7 @@ pub fn changed_files(root: &Path, base: &str) -> Result<Vec<String>>
     let commit = verified.trim();
     let merge_base = git(root, &["merge-base", commit, "HEAD"])
         .with_context(|| format!("{base} shares no history with HEAD"))?;
-    let diff = git(
-        root,
-        &[
-            "diff",
-            "--name-only",
-            "--no-renames",
-            merge_base.trim(),
-            "--",
-        ],
-    )?;
-    Ok(diff
-        .lines()
-        .filter(|l| !l.is_empty())
-        .map(str::to_owned)
-        .collect())
+    Ok(merge_base.trim().to_owned())
 }
 
 /// The workspace's packages, from `cargo metadata --no-deps`.

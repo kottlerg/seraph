@@ -1748,7 +1748,7 @@ verification) with the pinned Kani release.
 
 ```
 cargo xtask kani [--component <CRATE> [--harness <NAME> | --shard <K/N>]] [--list]
-cargo xtask kani --component <CRATE> --shard <K/N> --pass-record <DIR>
+cargo xtask kani --component <CRATE> --shard <K/N> --pass-record <DIR> [--reuse-parts]
 cargo xtask kani --since <COMMIT> [--list]
 cargo xtask kani --plan [--since <COMMIT>] [--skip-passed] [--github-output <FILE>]
 cargo xtask kani --pin
@@ -1763,7 +1763,8 @@ cargo xtask kani --pin
 | `--list` | `false` | Print the package of each crate the run would verify, one a line, and exit, verifying nothing; needs no Kani |
 | `--plan` | `false` | Print the jobs CI's matrix runs for the crates the run would verify (below), one `<package> <K/N>` a line, and exit, verifying nothing; needs no Kani; takes `--since` only |
 | `--skip-passed` | `false` | With `--plan`, leave out each job whose pass a run of this repository stored (below), printing the run that proved it; reads GitHub with `gh` |
-| `--pass-record <DIR>` | none | With `--shard`, when the harnesses judged are exactly the shard's and all passed, write the record of the job's pass to `DIR/kani-pass-<key>.txt` (below) |
+| `--pass-record <DIR>` | none | With `--shard`, write the record of each harness that passes, as its outcome becomes final, to `DIR/kani-part-<key>.txt`, and, when every harness of the shard passed or a stored part holds it, the record of the job's pass to `DIR/kani-pass-<key>.txt` (below) |
+| `--reuse-parts` | `false` | With `--pass-record`, first read the stored parts of the job's key (below) and verify only the shard's harnesses none records as passed; reads GitHub with `gh` |
 | `--github-output <FILE>` | none | With `--plan`, append the workflow's outputs to FILE (`$GITHUB_OUTPUT`): `matrix`, an `include` list of `package` and `shard`, and `owed`, whether it holds a job |
 | `--pin` | `false` | Print the pinned release (`KANI_VERSION`) and exit, verifying nothing; takes no other option |
 
@@ -1782,8 +1783,8 @@ gives the path dependencies (of every kind and target: a superset of what its te
 or is a file one of those packages names in an `include!`, `include_str!`, `include_bytes!` or
 `#[path]` string literal, Markdown included: a document no source reads changes no build. Every
 crate is affected when a changed file is an input of every proof, one that can change a harness's
-verdict or what is stored as one: an input of every build (the workspace `Cargo.toml` and
-`Cargo.lock`, `rust-toolchain.toml`, `.cargo/config.toml`), the command's own source,
+verdict or what is stored as one: an input of every build that the command takes whole
+(`rust-toolchain.toml`, `.cargo/config.toml`), the command's own source,
 `xtask/src/commands/kani.rs`, which holds the Kani pin, the arguments and the memory limit it runs
 `cargo kani` with, and the judge of Kani's output, or `.github/workflows/kani.yml`, whose `prove`
 job runs the command and stores its pass. What decides only which crates are verified, or whether a
@@ -1791,11 +1792,14 @@ job runs them (the selection in `xtask/src/affected.rs`, the other workflows), i
 change to it alone selects no crate, save one: a change to `.github/workflows/build-test.yml`, which
 calls CI's `kani` jobs, also selects the crate with the fewest harnesses (the first by directory
 among equals), whose jobs `--skip-passed` keeps whatever passes are stored, so the call is
-exercised. The change is taken from the merge base of `<COMMIT>` and `HEAD`, so a branch behind
-`<COMMIT>` is charged its own change alone. A package's build script, features and `cfg` settings
-lie in its directory or the workspace manifest, so a change to them selects it. A commit the
-checkout does not hold fails the command, so a shallow clone never narrows the run. With no crate
-affected the command verifies nothing and does not check the installed release.
+exercised. The workspace `Cargo.lock` and `Cargo.toml` are inputs of every build that the command
+takes by each crate's share of them (below): a change to one selects each crate whose share of it
+differs between the merge base and the working tree, and each crate a source of whose closure reads
+it, which takes it whole. The change is taken from the merge base of `<COMMIT>` and `HEAD`, so a
+branch behind `<COMMIT>` is charged its own change alone. A package's build script, features and
+`cfg` settings lie in its directory or the workspace manifest, so a change to them selects it. A
+commit the checkout does not hold fails the command, so a shallow clone never narrows the run. With
+no crate affected the command verifies nothing and does not check the installed release.
 
 It then checks that `cargo kani --version` names `KANI_VERSION`, and
 fails naming the install commands ([docs/build-system.md](../docs/build-system.md#toolchain)
@@ -1814,11 +1818,51 @@ A job's pass key ([docs/testing.md](../docs/testing.md#bounded-verification) § 
 Stored passes) is the first 64 hex digits of the SHA-512 of `PASS_SCHEME`, the package, the shard,
 the Kani release, the arguments of `cargo kani` for the crate, the memory limit, and the path and
 content of each tracked file whose change `--since` counts as selecting the crate, the inputs of
-every proof among them. With `--pass-record`, the command takes the key before Kani runs, and after
-a run in which every harness of the shard ran and passed, and no other, writes
-`kani-pass-<key>.txt`: the key's fields, the run GitHub Actions names in its environment, and each
-harness with its time. It writes nothing when a harness did not pass, and fails, naming the
-harnesses, when the run judged other harnesses than the shard's. With `--skip-passed`, the plan asks
+every proof among them, the workspace `Cargo.lock` and `Cargo.toml` each by the crate's share of it
+in place of its content, save a file that a source of the crate's closure reads (`include!`,
+`include_str!`, `include_bytes!` or `#[path]`), which is an input of its build and enters whole.
+
+A crate's share of `Cargo.lock` is what of the lock its build reads: the lines before the first
+table, which hold the format `version`, since the format decides how Cargo reads the rest; the
+`[metadata]` table, which older formats use for checksums; and the `[[package]]` entries the lock's
+`dependencies` edges reach from the crate's own (the path package of its name), each whole, its
+checksum included. The lock lists every edge of every kind (normal, build, dev) on every target, so
+the entries reached are all that any build of the crate resolves; a test checks this against
+`cargo metadata`'s resolve graph of the repository's own lock, every edge kind on every target, for
+every harnessed crate, and a package it finds outside a share fails the test. `[[patch.unused]]`
+entries are left out: they record patches that no package resolves to, which no build reads. A lock
+the command cannot read that way (another table, an entry key other than `name`, `version`,
+`source`, `checksum` and `dependencies`, a dependency that names no entry or more than one, or
+no path package of the crate's name or more than one) has no share, and the whole file is the input.
+
+A crate's share of `Cargo.toml` is the manifest without the `members` and `default-members`
+arrays of its `[workspace]` table; every other line stays in, `[workspace.dependencies]`,
+`[patch]`, the profiles, the lints and `exclude` among them. The strip assumes that a member's
+build reads the member list only for which packages are members: a path dependency inside the
+workspace is a member whatever the list says, what the list adds to a build's resolution lies in
+the lock, whose share the key holds, and Cargo gives a member no setting through the list (a
+setting for one package is a table of its own, `[profile.<p>.package.<name>]`, which stays in). A
+manifest whose `[workspace]` table holds no `members` array, or whose arrays are not one quoted
+path an item, has no share, and the whole file is the input.
+
+With `--pass-record`, the command takes the key before Kani runs, and after a run in which every
+harness of the shard passed, in the run or in a stored part (below), and no other harness ran,
+writes `kani-pass-<key>.txt`: the key's fields, the run GitHub Actions names in its environment,
+each harness the run proved with its time, and each harness a part held with the run that proved
+it. It writes nothing when a harness did not pass, and fails, naming the harnesses, when the run
+judged other harnesses than the shard's less those the parts hold. While Kani runs, it also writes
+`kani-part-<key>.txt`, the key's fields, one `reused: <harness> run=<run>` line for each harness
+it reused, and one `passed: <harness>` line for each harness that passed, added when the harness's
+outcome is final: when the next harness starts or Kani's summary
+comes, since a timeout or an out-of-memory line after a verdict still changes it. A line of that
+kind that comes after the next harness started changes no outcome and fails the crate as a line no
+harness takes. CI stores the part of a job that did not pass whole. With `--reuse-parts`, the
+command first asks GitHub for the artifacts `kani-part-<key>` as `--skip-passed` asks for a pass
+(below), reads the newest five (`gh run download`), each only when its first line names the
+part, and verifies only the shard's harnesses that none records as passed, or runs no `cargo
+kani` when none is left; a failed request or an unreadable part reuses nothing. With `--shard`, it
+prints a line `Kani: shard harnesses` with the counts of the shard's harnesses listed, reused,
+proved and failed. With `--skip-passed`, the plan asks
 GitHub (`gh api`, `GET /repos/{owner}/{repo}/actions/artifacts` with the name) for each job's
 `kani-pass-<key>`, and leaves the job out when the reply holds an artifact of exactly that name that
 has not expired and whose run's head repository is the repository itself; a failed request leaves
@@ -1858,10 +1902,12 @@ every job: in `build-test.yml`, `--since` the base its `select` job found, with 
 `kani-since` input, and with no `--since` when there is none; in `burnin.yml` with no `--since`.
 When the plan holds no job it says so in a notice on the run and no `prove` job runs; otherwise each
 `prove` job installs the release `--pin` prints, runs `--component <package> --shard <K/N>
---pass-record`, and uploads the record as the artifact `kani-pass-<key>`, kept 90 days, and
-`kani-result` judges them ([docs/build-system.md](../docs/build-system.md#continuous-integration) §
-Continuous Integration). The release host runs run the command with no option, which reads no stored
-pass.
+--pass-record`, with `--reuse-parts` when the plan ran with `--skip-passed`, writes the counts
+line to the job's summary, and uploads the record as the artifact `kani-pass-<key>`, kept 90 days,
+or, when the job failed or was cancelled, its part as the artifact `kani-part-<key>`, kept 90 days,
+and `kani-result` judges them
+([docs/build-system.md](../docs/build-system.md#continuous-integration) § Continuous Integration).
+The release host runs run the command with no option, which reads no stored pass.
 
 The development host carries the pinned release, which the maintainer installs, and an assistant
 session runs `cargo xtask kani` there. A session installs nothing (`cargo install` is outside the

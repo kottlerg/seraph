@@ -671,7 +671,8 @@ so the bytes are on the wire before a power-off. Each call, the query included, 
 what is left of the print's bound when that is less (`svcmgr_defs::emergency::call_bound_ms`). The
 print stops at the first call that fails or once its bound is spent, logs nothing, and deletes both
 SENDs, so svcmgr holds no driver cap between prints. A boot with no serial driver prints nothing;
-the down lines of a kill at `owner` are then logged instead (§ Hung log sink).
+the down lines of a kill at `owner` whose destroy is not made or not answered are then logged
+instead (§ Hung log sink, step 4).
 
 ## Hung log sink
 

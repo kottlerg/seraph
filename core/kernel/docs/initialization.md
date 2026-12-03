@@ -238,9 +238,8 @@ again from the recorded BootInfo address.
    (header + entry table + 4 KiB pad, init ELF source body, and any
    inter-module or trailing slack — module bodies are excluded because
    `mint_module_memory_caps` already covers them).
-8. Emit: "page tables active" (the direct-map base is a KASLR secret and is
-   reported only on the serial-only path at Phase 1, never via the
-   framebuffer-mirrored console)
+8. The direct-map base is a KASLR secret and is reported only on the serial-only path at
+   Phase 1, never via the framebuffer-mirrored console
 9. Populate the buddy allocator (mm::init::populate_buddy), the first act of Phase 3 once
    the new tables are active; nothing allocates from Phase 2 until it, and an allocation
    before it halts the kernel:
@@ -299,8 +298,7 @@ address, the reason, and the span's end.
    ([capability-internals.md](capability-internals.md) § Body Arena).
    The phase carries no setup cost; the machinery is live once `SEED_MEMORY`
    is installed in Phase 7.
-2. Emit: "Phase 4: Typed-Memory Cap Surface (no kernel heap)"
-3. Cache the bootloader-discovered kernel MMIO bases from `BootInfo` for
+2. Cache the bootloader-discovered kernel MMIO bases from `BootInfo` for
    Phase 5 (`platform::capture_kernel_mmio`), and seed the guard-table reserve, one frame
    per 2 MiB chunk of RAM, from which the kernel-stack guard pages split the direct map
    (`mm::stack_guard::seed`; [memory-internals.md](memory-internals.md) § Kernel Stack
@@ -309,7 +307,7 @@ address, the reason, and the span's end.
    on riscv64 (`shadow_stack::decide`;
    [return-address-integrity.md](return-address-integrity.md)); with them on, every
    Thread slot ends in a shadow-stack page (`thread_slot::set_shadow_stack_pages`)
-4. Fix every CPU set's width at the boot's CPU count (`cpu_mask::set_boot_cpu_count`,
+3. Fix every CPU set's width at the boot's CPU count (`cpu_mask::set_boot_cpu_count`,
    `cpu_count.div_ceil(64)` words), then allocate per-CPU subsystem storage from the buddy
    allocator while it still holds large contiguous blocks (before the Phase-7 user-cap
    drain): the scheduler slabs (per-CPU schedulers, idle TCBs, idle-stack tops plus one idle
@@ -325,7 +323,7 @@ address, the reason, and the span's end.
    (`entropy::init_storage`); then the per-CPU syscall scratch buffers, 4 KiB each
    (`syscall::scratch::init_storage`); then the SMT topology's per-CPU core-key slots (8 B each)
    and sibling-ring entries (4 B each) (`topology::init_storage`)
-5. Check, copy and publish the NUMA topology (`numa::init`), after the per-CPU storage and before
+4. Check, copy and publish the NUMA topology (`numa::init`), after the per-CPU storage and before
    the frame map table and the Phase-7 drain, which cuts RAM at the topology's range boundaries.
    The block `BootInfo.numa` names is checked as untrusted input: its counts within
    `MAX_NUMA_NODES` and `MAX_NUMA_RANGES`, its arrays in RAM and aligned, every CPU's node and
@@ -335,15 +333,15 @@ address, the reason, and the span's end.
    passes is copied into kernel storage (the per-CPU `NUMA_CPU_NODES` slab and zeroed slabs for the
    range table and the distance matrix) and logged as "numa: nodes=N ranges=R
    distances=firmware|default". An all-zero block logs "numa: nodes=1 ranges=0 distances=default";
-   a block that fails a check is dropped with "numa: topology dropped: <reason>", and the machine
+   a block that fails a check is dropped with "numa: topology dropped, <reason>", and the machine
    is one node. The boot never refuses on a NUMA block
-6. Allocate the frame map table: a chunk table with one slot per GiB of the DRAM span,
+5. Allocate the frame map table: a chunk table with one slot per GiB of the DRAM span,
    and one 1 MiB chunk of per-frame user-mapping counts for each GiB that holds RAM
    (`mm::frame_map::init`; see [memory-internals.md](memory-internals.md) § Frame Map Table)
-7. Allocate the `CSpace` registry arena: a chunk table sized from DRAM, and one 1 MiB chunk
+6. Allocate the `CSpace` registry arena: a chunk table sized from DRAM, and one 1 MiB chunk
    of 65,536 registry entries per 65,536 pages of DRAM (`cap::init_cspace_registry`; see
    [capability-internals.md](capability-internals.md) § CSpace Registry)
-8. Copy `BootInfo.cpu_ids` into the APIC-ID slab (`percpu::init_apic_ids`), so Phase 5
+7. Copy `BootInfo.cpu_ids` into the APIC-ID slab (`percpu::init_apic_ids`), so Phase 5
    can name the BSP by its hardware id (the riscv64 IMSIC file the APLIC targets)
 ```
 
@@ -578,7 +576,6 @@ Validates `mmio_apertures` before Phase 7 mints capabilities from it
    - Every other entry is accepted. Nothing is copied: Phase 7 mints from the BootInfo
      list through the same filter (platform::ValidatedApertures), so no aperture count is
      bounded.
-5. Emit: "mmio apertures: N validated (M skipped)".
 ```
 
 **Failure mode:** Null `entries` when `count > 0` halts with
@@ -632,7 +629,7 @@ Phase 7.
    drained extent exposed to userspace (each drained extent, and the seed extent's tail past the
    reserve) is zeroed through the direct map before step 3 mints it: free RAM still holds what
    firmware and the bootloader left there, the UEFI stack among it, and the buddy's free-list
-   headers. The "Phase 7: drained" line reports the time the zeroing took
+   headers. The "cap: RAM drained to userspace" line reports the time the zeroing took
 2. Boot-retype the root CSpace from SEED_MEMORY (`boot_retype_cspace`, `root_cspace_init_pages()`
    pages: one wrapper page plus a slot-page pool holding at least every capability body the boot
    mints (`boot_body_bound`), ROOT_CSPACE_BOOT_EXTRA_SLOTS = 4 (slot 0 and init's AddressSpace,
@@ -889,7 +886,7 @@ calls `sched::enter()`.
       unresolvable is fatal), bias every segment virt_addr and the
       entry point, then seal PT_GNU_RELRO: writable segments covered by
       the relro range flip to Read (splitting at the range end if it
-      lands mid-segment). Logged as "init: PIE bias=0x… (N relocations)".
+      lands mid-segment). Logged as "init: PIE bias=0x… relocations=N".
 2. Create the init address space (`boot_retype_aspace`): carve a slab from
    the SEED Memory cap; page 0 holds the wrapper object and the in-place
    `AddressSpace`, page 1 the zeroed root page table with kernel root
@@ -1012,7 +1009,7 @@ stack the direct map cannot unmap halts with "cannot unmap init's kernel stack g
 page". Init's segment, stack, or
 InitInfo-region Memory caps not landing in consecutive slots halts with "init segment
 Memory caps are not in consecutive slots" (or the stack's or InitInfo's equivalent). A
-`BootInfo.boot_device` that fails `BootDevice::check` prints "Phase 9: BootInfo.boot_device:
+`BootInfo.boot_device` that fails `BootDevice::check` prints "bootinfo: boot_device malformed,
 <defect>" and halts with "FATAL: malformed BootInfo.boot_device".
 
 **Completion criterion:** Init is executing in user mode (ring-3 / U-mode).

@@ -892,7 +892,7 @@ pub unsafe fn verify_paging_extensions()
     {
         if km.hart_caps & bit == 0
         {
-            crate::kprintln!("paging: {name} not advertised for every hart");
+            crate::kprintln!(emergency: "paging: {name} not advertised for every hart");
             crate::fatal("RVA23 supervisor paging extensions not advertised for every hart");
         }
     }

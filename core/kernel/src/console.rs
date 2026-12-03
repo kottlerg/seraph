@@ -23,6 +23,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::arch::current::console::{serial_init, serial_write_byte};
 use crate::framebuffer::FramebufferWriter;
+use crate::klog::Level;
 use crate::mm::paging::phys_to_virt;
 use boot_protocol::BootInfo;
 
@@ -170,20 +171,18 @@ pub enum Sink
     Serial,
 }
 
-/// A line's timestamp, `[S.NNNNNN]`: whole seconds (variable width) and
-/// zero-padded microseconds since timer calibration, or `[--------]` before
-/// it (8 dashes, the width of `[0.000000]`).
-pub struct Stamp(pub Option<u64>);
-
-impl core::fmt::Display for Stamp
+/// The prefix of a line the kernel writes itself, `[sec.usfrac] LEVEL  [kernel] `,
+/// the shape the log receivers give a kernel log record
+/// (`console_prefix::Prefix`; services/logd/docs/sinks.md § The console
+/// format): `us` microseconds since timer calibration, or
+/// `console_prefix::NO_STAMP`'s dashes before it, then the tag of `level`.
+#[must_use]
+pub fn prefix(us: Option<u64>, level: Level) -> console_prefix::Prefix<'static>
 {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-    {
-        match self.0
-        {
-            None => f.write_str("[--------]"),
-            Some(us) => write!(f, "[{}.{:06}]", us / 1_000_000, us % 1_000_000),
-        }
+    console_prefix::Prefix {
+        us,
+        level: level.severity(),
+        name: console_prefix::KERNEL_NAME,
     }
 }
 
@@ -201,20 +200,20 @@ pub fn now_us() -> Option<u64>
     }
 }
 
-/// Write one kernel line to `sink`: the timestamp, `kernel: `, the text and
-/// a newline, under one hold of `CONSOLE_LOCK`, so no other CPU's line falls
+/// Write one kernel line at `level` to `sink`: its [`prefix`], the text and a
+/// newline, under one hold of `CONSOLE_LOCK`, so no other CPU's line falls
 /// inside it. Each call disables interrupts, acquires the lock, writes,
 /// releases, and restores the caller's interrupt state (see `CONSOLE_LOCK`).
 ///
 /// # Safety
 /// `console::init` must have been called before this function.
 #[cfg(not(test))]
-pub unsafe fn write_line(sink: Sink, us: Option<u64>, args: core::fmt::Arguments)
+pub unsafe fn write_line(sink: Sink, us: Option<u64>, level: Level, args: core::fmt::Arguments)
 {
     use core::fmt::Write;
 
     let saved = console_lock_acquire();
-    let line = format_args!("{} kernel: {}\n", Stamp(us), args);
+    let line = format_args!("{}{}\n", prefix(us, level), args);
     match sink
     {
         Sink::Console =>
@@ -237,15 +236,39 @@ pub unsafe fn write_line(sink: Sink, us: Option<u64>, args: core::fmt::Arguments
 /// hot path costs its caller one call.
 #[cold]
 #[inline(never)]
-pub fn print_serial(args: core::fmt::Arguments)
+pub fn print_serial(level: Level, args: core::fmt::Arguments)
 {
     // SAFETY: the console is initialised before any line is printed.
-    unsafe { write_line(Sink::Serial, now_us(), args) };
+    unsafe { write_line(Sink::Serial, now_us(), level, args) };
+}
+
+/// Write one kernel line at `level` from an NMI handler: the path of
+/// `kprintln_nmi!` (see [`nmi_write_fmt`]). The stamp is a read of the
+/// clock, which takes no lock.
+pub fn print_nmi(level: Level, args: core::fmt::Arguments)
+{
+    // SAFETY: the console is initialised before any NMI dispatch.
+    unsafe { nmi_write_fmt(format_args!("{}{args}\n", prefix(now_us(), level))) };
+}
+
+/// Write one line of the panic report at `level` with its [`prefix`],
+/// through [`panic_write_fmt`]. The stamp is a read of the clock, which takes
+/// no lock.
+///
+/// # Safety
+/// As for [`panic_write_fmt`].
+#[cfg(not(test))]
+pub unsafe fn print_panic(level: Level, args: core::fmt::Arguments)
+{
+    // SAFETY: the caller meets panic_write_fmt's contract.
+    unsafe { panic_write_fmt(format_args!("{}{args}\n", prefix(now_us(), level))) };
 }
 
 /// No-op stub for test builds.
 #[cfg(test)]
-pub unsafe fn write_line(_sink: Sink, _us: Option<u64>, _args: core::fmt::Arguments) {}
+pub unsafe fn write_line(_sink: Sink, _us: Option<u64>, _level: Level, _args: core::fmt::Arguments)
+{
+}
 
 /// Disable interrupts, then spin until `CONSOLE_LOCK` is claimed. Returns the
 /// saved interrupt state for [`console_lock_release`].
@@ -396,18 +419,74 @@ pub unsafe fn nmi_write_fmt(_args: core::fmt::Arguments) {}
 #[cfg(test)]
 pub unsafe fn panic_write_fmt(_args: core::fmt::Arguments) {}
 
+/// The level a print macro's arguments name: a leading `emergency:`,
+/// `alert:`, `critical:`, `error:`, `warn:`, `notice:` or `info:`, and
+/// info without one (services/logd/docs/ipc-interface.md § Levels). A leading
+/// `debug:` is refused at compile time: the kernel has no debug level
+/// (`crate::klog::Level`).
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __klog_level {
+    (emergency: $($rest:tt)+) => {
+        $crate::klog::Level::Emergency
+    };
+    (alert: $($rest:tt)+) => {
+        $crate::klog::Level::Alert
+    };
+    (critical: $($rest:tt)+) => {
+        $crate::klog::Level::Critical
+    };
+    (error: $($rest:tt)+) => {
+        $crate::klog::Level::Error
+    };
+    (warn: $($rest:tt)+) => {
+        $crate::klog::Level::Warn
+    };
+    (notice: $($rest:tt)+) => {
+        $crate::klog::Level::Notice
+    };
+    (info: $($rest:tt)+) => {
+        $crate::klog::Level::Info
+    };
+    ($($rest:tt)*) => {
+        $crate::klog::Level::Info
+    };
+}
+
+/// The format arguments of a print macro's arguments, after the level
+/// keyword [`__klog_level!`] reads.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __klog_args {
+    (emergency: $($rest:tt)+) => { format_args!($($rest)+) };
+    (alert: $($rest:tt)+) => { format_args!($($rest)+) };
+    (critical: $($rest:tt)+) => { format_args!($($rest)+) };
+    (error: $($rest:tt)+) => { format_args!($($rest)+) };
+    (warn: $($rest:tt)+) => { format_args!($($rest)+) };
+    (notice: $($rest:tt)+) => { format_args!($($rest)+) };
+    (info: $($rest:tt)+) => { format_args!($($rest)+) };
+    ($($rest:tt)*) => { format_args!($($rest)*) };
+}
+
 /// Print one line to the kernel console, or, while a reader is attached to
 /// the kernel log, append it as a log record (`crate::klog::print`).
 ///
 /// For an address-free kernel line: it carries no kernel virtual address, no
 /// KASLR-derived value and no physical address, since a log record reaches
 /// userspace (`core/kernel/docs/kernel-log.md` § Print classes). Accepts the
-/// same format arguments as `std::println!`. Written directly, the line is
-/// `[S.NNNNNN] kernel: <text>` on the serial port and the framebuffer.
+/// same format arguments as `std::println!`, after an optional level keyword,
+/// as `seraph::log!` takes one: `kprintln!(warn: "...")`; without one the
+/// line is at info. Every print macro takes the keyword the same way. Written
+/// directly, the line is `[    S.NNNNNN] LEVEL  [kernel] <text>` ([`console::prefix`])
+/// on the serial port and the framebuffer.
 #[macro_export]
 macro_rules! kprintln {
     ($($arg:tt)*) => {
-        $crate::klog::print($crate::console::Sink::Console, format_args!($($arg)*))
+        $crate::klog::print(
+            $crate::__klog_level!($($arg)*),
+            $crate::console::Sink::Console,
+            $crate::__klog_args!($($arg)*),
+        )
     };
 }
 
@@ -417,7 +496,11 @@ macro_rules! kprintln {
 #[macro_export]
 macro_rules! kprintln_fault {
     ($($arg:tt)*) => {
-        $crate::klog::print($crate::console::Sink::Serial, format_args!($($arg)*))
+        $crate::klog::print(
+            $crate::__klog_level!($($arg)*),
+            $crate::console::Sink::Serial,
+            $crate::__klog_args!($($arg)*),
+        )
     };
 }
 
@@ -429,7 +512,7 @@ macro_rules! kprintln_fault {
 #[macro_export]
 macro_rules! kprintln_serial {
     ($($arg:tt)*) => {
-        $crate::console::print_serial(format_args!($($arg)*))
+        $crate::console::print_serial($crate::__klog_level!($($arg)*), $crate::__klog_args!($($arg)*))
     };
 }
 
@@ -441,7 +524,7 @@ macro_rules! kprintln_serial {
 #[macro_export]
 macro_rules! kprintln_direct {
     ($($arg:tt)*) => {
-        $crate::klog::print_direct(format_args!($($arg)*))
+        $crate::klog::print_direct($crate::__klog_level!($($arg)*), $crate::__klog_args!($($arg)*))
     };
 }
 
@@ -452,11 +535,7 @@ macro_rules! kprintln_direct {
 /// line-by-line.
 #[macro_export]
 macro_rules! kprintln_nmi {
-    ($($arg:tt)*) => {{
-        let _args = format_args!("kernel-nmi: {}\n", format_args!($($arg)*));
-        // SAFETY: console is initialised before any NMI dispatch.
-        unsafe {
-            $crate::console::nmi_write_fmt(_args);
-        }
-    }};
+    ($($arg:tt)*) => {
+        $crate::console::print_nmi($crate::__klog_level!($($arg)*), $crate::__klog_args!($($arg)*))
+    };
 }

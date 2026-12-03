@@ -26,6 +26,7 @@ use boot_protocol::{BootInfo, BootModule, MemoryMapEntry, MemoryType};
 use super::buddy::{BuddyAllocator, PAGE_SIZE};
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use crate::klog::ByteSize;
 use crate::{kprintln, kprintln_serial};
 
 /// Whether a memory-map entry of type `ty` is DRAM (`Usable`, `Loaded`,
@@ -84,16 +85,15 @@ fn compute_dram_bounds(entries: &[boot_protocol::MemoryMapEntry]) -> (u64, u64)
     }
 }
 
-/// Print one merged memory map line.
+/// Print one merged memory map line, a value line of the memory map report.
 fn print_memory_line(idx: usize, start: u64, end: u64, ty: MemoryType)
 {
-    let size_kib = end.saturating_sub(start) / 1024;
     kprintln_serial!(
-        "  [{:3}]  {:#018x} - {:#018x}  {:8} KiB  {}",
+        "  index={} start={:#018x} end={:#018x} size={} type={}",
         idx,
         start,
         end,
-        size_kib,
+        crate::klog::ByteSize(end.saturating_sub(start)),
         memory_type_name(ty)
     );
 }
@@ -141,14 +141,9 @@ pub fn dram_bounds() -> (u64, u64)
 /// Must be called before Phase 3 activates the kernel page tables; the
 /// `memory_map.entries` pointer is a physical address covered by the
 /// bootloader's identity map, which is replaced in Phase 3.
-#[expect(
-    clippy::too_many_lines,
-    reason = "a flat, sequential memory-map dump; the per-type tallying, run-merging, and \
-              summary print read as one unit and gain nothing from being split across helpers"
-)]
 pub fn print_memory_map(info: &BootInfo)
 {
-    kprintln!("Memory map:");
+    kprintln!("mm: firmware memory map");
 
     // SAFETY: Phase 0 validated entries is non-null and count > 0. The memory
     // map region is identity-mapped by the bootloader at handoff.
@@ -245,62 +240,24 @@ pub fn print_memory_map(info: &BootInfo)
         .saturating_add(acpi_bytes)
         .saturating_add(persistent_bytes);
     SYSTEM_RAM_BYTES.store(dram_total_bytes, core::sync::atomic::Ordering::Relaxed);
-    let (dram_v, dram_u) = scaled_unit(dram_total_bytes);
-    let (use_v, use_u) = scaled_unit(usable_bytes);
-    let (lod_v, lod_u) = scaled_unit(loaded_bytes);
-    let (res_v, res_u) = scaled_unit(reserved_bytes);
-    let (acp_v, acp_u) = scaled_unit(acpi_bytes);
     kprintln!(
-        "RAM: {} {} DRAM = usable {} {} + loaded {} {} + firmware-reserved {} {} + \
-         acpi-reclaimable {} {}",
-        dram_v,
-        dram_u,
-        use_v,
-        use_u,
-        lod_v,
-        lod_u,
-        res_v,
-        res_u,
-        acp_v,
-        acp_u,
+        "mm: RAM found, dram={} usable={} loaded={} firmware_reserved={} acpi_reclaimable={}",
+        ByteSize(dram_total_bytes),
+        ByteSize(usable_bytes),
+        ByteSize(loaded_bytes),
+        ByteSize(reserved_bytes),
+        ByteSize(acpi_bytes),
     );
     if persistent_bytes > 0
     {
-        let (per_v, per_u) = scaled_unit(persistent_bytes);
-        kprintln!("RAM: persistent {} {}", per_v, per_u);
+        kprintln!(
+            "mm: persistent memory found, {}",
+            ByteSize(persistent_bytes)
+        );
     }
     if mmio_bytes > 0
     {
-        let (mm_v, mm_u) = scaled_unit(mmio_bytes);
-        kprintln!(
-            "MMIO: {} {} address-space windows outside DRAM (PCIe MMCFG / LAPIC / APLIC / CLINT \
-             / etc. — not RAM)",
-            mm_v,
-            mm_u,
-        );
-    }
-}
-
-/// Pick the largest base-1024 unit (`KiB`, `MiB`, `GiB`) such that the
-/// scaled value is at least 1, returning `(value, "unit")`. Sub-KiB
-/// inputs round to zero KiB rather than displaying bytes — boot-time
-/// memory totals are never that small in practice.
-fn scaled_unit(bytes: u64) -> (u64, &'static str)
-{
-    const KIB: u64 = 1024;
-    const MIB: u64 = 1024 * KIB;
-    const GIB: u64 = 1024 * MIB;
-    if bytes >= GIB
-    {
-        (bytes / GIB, "GiB")
-    }
-    else if bytes >= MIB
-    {
-        (bytes / MIB, "MiB")
-    }
-    else
-    {
-        (bytes / KIB, "KiB")
+        kprintln!("mmio: {} outside DRAM", ByteSize(mmio_bytes));
     }
 }
 
@@ -789,24 +746,29 @@ fn dtb_fatal(phys: u64, err: &DtbError) -> !
         DtbError::HeaderPastSpan =>
         {
             kprintln_serial!(
-                "Phase 3: device tree at {phys:#x}: header past the direct map end {top:#x}"
+                emergency: "mm: device tree header past the direct map, phys={phys:#x} \
+                            direct_map_end={top:#x}"
             );
         }
         DtbError::BadMagic(magic) =>
         {
-            kprintln_serial!("Phase 3: device tree at {phys:#x}: bad FDT magic {magic:#010x}");
+            kprintln_serial!(
+                emergency: "mm: device tree magic wrong, phys={phys:#x} magic={magic:#010x}"
+            );
         }
         DtbError::TooSmall(size) =>
         {
             kprintln_serial!(
-                "Phase 3: device tree at {phys:#x}: totalsize {size} below the FDT header"
+                emergency: "mm: device tree smaller than its header, phys={phys:#x} totalsize={}",
+                crate::klog::ByteSize(size)
             );
         }
         DtbError::PastSpan(size) =>
         {
             kprintln_serial!(
-                "Phase 3: device tree at {phys:#x}: totalsize {size:#x} runs past the direct \
-                 map end {top:#x}"
+                emergency: "mm: device tree past the direct map, phys={phys:#x} totalsize={} \
+                            direct_map_end={top:#x}",
+                crate::klog::ByteSize(size)
             );
         }
     }

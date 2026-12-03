@@ -79,8 +79,11 @@ of init's roots moved over IPC, revocable only through the root; the per-service
 [services/init/docs/bootstrap.md](../services/init/docs/bootstrap.md#per-stage-authority-transfers)
 § Per-stage authority transfers. At the
 init-reap handoff init moves only its kernel-object caps and the reclaimable
-Memory caps it solely owns to procmgr (see "Init reap" below). The remaining
-root caps stay in init's CSpace: the firmware caps; the persistent-store cap;
+Memory caps it solely owns to procmgr (see "Init reap" below). The
+persistent-store cap is not init's by then: the terminal `LOGD_SOURCES` round of the svcmgr
+handover (below) moves it to svcmgr, which holds it for the system's life, and it is left to
+init's reap only when that round moved nothing (a failed endowment). The remaining
+root caps stay in init's CSpace: the firmware caps;
 the `Interrupt`, `IoPort`, `SbiControl`, `EntropyControl`, `KernelLog`, `PmuControl`, and `Mmio`
 roots; and both halves of the split `SchedControl` root (the baseline band init delegated and the
 elevated remainder it keeps). The kernel keeps no reference on that CSpace once init runs: it is an

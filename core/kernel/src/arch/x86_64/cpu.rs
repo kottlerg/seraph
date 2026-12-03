@@ -859,7 +859,7 @@ pub unsafe fn establish_memory_types(cpu: u32)
     if kept != PAT_LAYOUT
     {
         crate::kprintln_direct!(
-            "FATAL: pat: IA32_PAT write not kept, cpu={} value={:#x}",
+            emergency: "FATAL: pat: IA32_PAT write not kept, cpu={} value={:#x}",
             cpu,
             kept
         );

@@ -320,7 +320,7 @@ pub unsafe fn init(allocator: &mut crate::mm::BuddyAllocator)
         }
     }
     crate::kprintln!(
-        "interrupts: local APIC mode = {}",
+        "apic: {} mode",
         if x2apic_enabled() { "x2APIC" } else { "xAPIC" }
     );
 
@@ -716,7 +716,7 @@ pub unsafe fn wait_for_ack(mut cond: impl FnMut() -> bool, ctx: &IpiWaitCtx<'_>)
         if elapsed_ms >= 5_000
         {
             crate::kprintln_direct!(
-                "IPI WATCHDOG: target_cpu={} op={} elapsed_ms={} — never acked",
+                emergency: "ipi: never acked, target_cpu={} op={} waited={} ms",
                 ctx.target_cpu,
                 ctx.op_name,
                 elapsed_ms

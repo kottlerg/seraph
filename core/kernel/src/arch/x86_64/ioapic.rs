@@ -688,7 +688,7 @@ pub unsafe fn init()
         };
 
         crate::kprintln_serial!(
-            "ioapic[{}]: base={:#x} id={:#x} gsi_base={} pins={}",
+            "ioapic: found, index={} base={:#x} id={:#x} gsi_base={} pins={}",
             i,
             entry.phys_base,
             ioapic_id,
@@ -698,7 +698,7 @@ pub unsafe fn init()
         if entry.gsi_base.saturating_add(pin_count) > super::ROOT_IRQ_COUNT
         {
             crate::kprintln!(
-                "ioapic[{}]: GSIs from {} lie past the Interrupt id space ({}); not routable",
+                warn: "ioapic: GSIs past the interrupt id space not routable, index={} first={} limit={}",
                 i,
                 super::ROOT_IRQ_COUNT.max(entry.gsi_base),
                 super::ROOT_IRQ_COUNT

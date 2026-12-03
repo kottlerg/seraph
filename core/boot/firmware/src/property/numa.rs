@@ -844,15 +844,11 @@ fn named_domains(cpus: &[u32], ranges: &[NumaRange]) -> ([u32; MAX_SLOTS], usize
     (distinct, count)
 }
 
-/// Why the build refuses `ranges`, which name `count` distinct domains, when it
-/// does: none named, or a range on a node that wraps or starts before an
-/// earlier one (by base) ends.
+/// Why the build refuses `ranges`, whose kept ones and the CPUs name `count`
+/// distinct domains, when it does: a range on a node that wraps or starts
+/// before an earlier one (by base) ends, else no domain named.
 fn refusal_reading(count: usize, ranges: &[NumaRange]) -> Option<Refusal>
 {
-    if count == 0
-    {
-        return Some(Refusal::NoDomain);
-    }
     let mut on_nodes = [UNTOUCHED; MAX_RANGES];
     let mut len = 0usize;
     for r in ranges.iter().filter(|r| r.node != NO_DOMAIN)
@@ -871,7 +867,11 @@ fn refusal_reading(count: usize, ranges: &[NumaRange]) -> Option<Refusal>
     let overlaps = on_nodes
         .windows(2)
         .any(|w| matches!(w, [a, b] if b.base < a.base.saturating_add(a.size)));
-    (wraps || overlaps).then_some(Refusal::OverlappingRanges)
+    if wraps || overlaps
+    {
+        return Some(Refusal::OverlappingRanges);
+    }
+    (count == 0).then_some(Refusal::NoDomain)
 }
 
 /// The matrix the `distance` between the `distinct` domains gives, row-major by
@@ -980,7 +980,9 @@ fn build_holds(input: &[u8])
     let cpus = cpus.get(..cpu_count).unwrap_or_default();
     let all = ranges.get(..range_count).unwrap_or_default();
 
-    let (distinct, count) = named_domains(cpus, all);
+    let (kept_raw, kept_count) = kept_reading(all);
+    let kept_raw = kept_raw.get(..kept_count).unwrap_or_default();
+    let (distinct, count) = named_domains(cpus, kept_raw);
     let distinct = distinct.get(..count).unwrap_or_default();
     let (want_matrix, fillable) = fill_holds(distinct, matrix_len, distance);
 
@@ -1010,6 +1012,36 @@ fn build_holds(input: &[u8])
     assert_eq!(refusal, None, "built {built:?}");
     assert_eq!(usize::try_from(built.node_count), Ok(count));
     assert_eq!(built.distances, fillable);
+    built_arrays_hold(
+        cpus,
+        cpu_nodes.get(..cpu_count).unwrap_or_default(),
+        kept_raw,
+        out.get(..built.range_count).unwrap_or_default(),
+        distinct,
+    );
+    if fillable
+    {
+        assert_eq!(
+            matrix.get(..count.saturating_mul(count)),
+            want_matrix.get(..count.saturating_mul(count))
+        );
+    }
+}
+
+/// Check the CPUs' nodes `cpu_nodes` and the `kept` ranges the build wrote
+/// for the CPU domains `cpus` and the ranges `kept_raw` that
+/// [`kept_reading`] gives, whose domains are `distinct`: each CPU on its
+/// domain's node or node 0, the ranges [`kept_ranges_hold`] checks, and
+/// every node holding a CPU or a range.
+fn built_arrays_hold(
+    cpus: &[u32],
+    cpu_nodes: &[u32],
+    kept_raw: &[NumaRange],
+    kept: &[NumaRange],
+    distinct: &[u32],
+)
+{
+    let count = distinct.len();
     let node_of = |domain: u32| {
         distinct
             .iter()
@@ -1029,29 +1061,27 @@ fn build_holds(input: &[u8])
         assert_eq!(Some(*node), want);
         assert!(usize::try_from(*node).is_ok_and(|n| n < count));
     }
-    kept_ranges_hold(
-        all,
-        out.get(..built.range_count).unwrap_or_default(),
-        count,
-        &node_of,
-    );
-    if fillable
+    let mut want = [UNTOUCHED; MAX_RANGES];
+    for (w, r) in want.iter_mut().zip(kept_raw)
     {
-        assert_eq!(
-            matrix.get(..count.saturating_mul(count)),
-            want_matrix.get(..count.saturating_mul(count))
-        );
+        *w = NumaRange {
+            node: node_of(r.node).unwrap_or(u32::MAX),
+            ..*r
+        };
+    }
+    kept_ranges_hold(want.get(..kept_raw.len()).unwrap_or_default(), kept, count);
+    // Every node holds a CPU or a kept range.
+    for node in (0u32..).take(count)
+    {
+        assert!(cpu_nodes.contains(&node) || kept.iter().any(|r| r.node == node));
     }
 }
 
-/// The ranges the build keeps for the `input` ranges, refused by none: those
-/// of a node, by node id, ascending by base, each run of adjacent ones of one
-/// node joined, then each cut to its whole pages ([`whole_pages`]). Returns
-/// them and how many.
-fn kept_reading(
-    input: &[NumaRange],
-    node_of: &impl Fn(u32) -> Option<u32>,
-) -> ([NumaRange; MAX_RANGES], usize)
+/// The ranges the build keeps for the `input` ranges, refused by none, with
+/// their firmware domains: those of a domain, ascending by base, each run of
+/// adjacent ones of one domain joined, then each cut to its whole pages
+/// ([`whole_pages`]), one that holds none dropped. Returns them and how many.
+fn kept_reading(input: &[NumaRange]) -> ([NumaRange; MAX_RANGES], usize)
 {
     let mut on_nodes = [UNTOUCHED; MAX_RANGES];
     let mut len = 0usize;
@@ -1059,10 +1089,7 @@ fn kept_reading(
     {
         if let Some(slot) = on_nodes.get_mut(len)
         {
-            *slot = NumaRange {
-                node: node_of(r.node).unwrap_or(u32::MAX),
-                ..*r
-            };
+            *slot = *r;
             len = len.saturating_add(1);
         }
     }
@@ -1102,16 +1129,10 @@ fn kept_reading(
     (kept, count)
 }
 
-/// Check the `kept` ranges the build wrote for the `input` ranges against
-/// them: whole pages, ascending by base, not overlapping, with no two
-/// adjacent ranges of one node, every node below `count`, and the ranges
-/// [`kept_reading`] gives.
-fn kept_ranges_hold(
-    input: &[NumaRange],
-    kept: &[NumaRange],
-    count: usize,
-    node_of: &impl Fn(u32) -> Option<u32>,
-)
+/// Check the `kept` ranges the build wrote: whole pages, ascending by base,
+/// not overlapping, with no two adjacent ranges of one node, every node below
+/// `count`, and the ranges `want` ([`kept_reading`]'s, by node id).
+fn kept_ranges_hold(want: &[NumaRange], kept: &[NumaRange], count: usize)
 {
     for r in kept
     {
@@ -1131,8 +1152,7 @@ fn kept_ranges_hold(
             assert!(!(end == b.base && a.node == b.node));
         }
     }
-    let (want, want_count) = kept_reading(input, node_of);
-    assert_eq!(Some(kept), want.get(..want_count));
+    assert_eq!(kept, want);
 }
 
 /// Check the build over `MAX_NUMA_NODES` and one more distinct domains of

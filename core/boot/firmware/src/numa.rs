@@ -12,12 +12,12 @@
 //!
 //! A source hands the build each CPU's firmware domain, [`NO_DOMAIN`] for a
 //! CPU it gives none, and each RAM range with its domain in
-//! [`NumaRange::node`]. The build numbers the distinct domains densely in
-//! ascending order ([`Domains`]), sorts the ranges, refuses overlapping ones
-//! and joins adjacent ones of one node ([`place_range`]), cuts each to whole
-//! pages ([`page_ranges`]), puts a CPU of no
-//! domain on node 0, and fills the distance matrix when the source gives a
-//! well-formed distance for every pair of nodes ([`distance_holds`]).
+//! [`NumaRange::node`]. The build sorts the ranges, refuses overlapping ones
+//! and joins adjacent ones of one domain ([`place_range`]), cuts each to
+//! whole pages ([`page_ranges`]), numbers the distinct domains the CPUs and
+//! the kept ranges name densely in ascending order ([`Domains`]), puts a CPU
+//! of no domain on node 0, and fills the distance matrix when the source gives
+//! a well-formed distance for every pair of nodes ([`distance_holds`]).
 
 use boot_protocol::{MAX_NUMA_NODES, NUMA_LOCAL_DISTANCE, NumaRange};
 use firmware_tables::acpi::{SDT_HDR_LEN, madt_structure, sdt_length, sdt_signature};
@@ -426,7 +426,7 @@ pub struct Built
 }
 
 /// Place the range `next`, on node `node`, after the `kept` ranges at the
-/// front of `ranges`, which hold node ids and ascend by base: join it to the
+/// front of `ranges`, which ascend by base: join it to the
 /// last when it starts where that one ends on the same node, else write it
 /// at index `kept`. Returns the ranges kept after it.
 ///
@@ -561,9 +561,11 @@ pub fn fill_distances<const N: usize>(
 /// each CPU's domain or [`NO_DOMAIN`], becomes each CPU's node (node 0 for
 /// [`NO_DOMAIN`]); `ranges`, each with its domain in `node`, becomes the
 /// ranges by node id, ascending by base, adjacent ones of one node joined,
-/// each cut inward to whole pages ([`page_ranges`]), at its front; and `matrix` takes the distances `distance` gives between
-/// domains ([`fill_distances`]). A range of domain [`NO_DOMAIN`] is on no
-/// node and left out.
+/// each cut inward to whole pages ([`page_ranges`]), at its front; and
+/// `matrix` takes the distances `distance` gives between domains
+/// ([`fill_distances`]). A range of domain [`NO_DOMAIN`] is on no node and
+/// left out. The nodes are the domains the CPUs and the kept ranges name, so
+/// a domain named only by ranges that hold no whole page is none.
 ///
 /// # Errors
 /// [`Refusal`]: no domain, more than [`MAX_NUMA_NODES`], or overlapping
@@ -575,11 +577,29 @@ pub fn build(
     matrix: &mut [u8],
 ) -> Result<Built, Refusal>
 {
+    // The ranges are placed, joined and cut by domain, which names a node
+    // one to one, and numbered once the domains left are known: a domain
+    // whose ranges hold no whole page and no CPU names is no node.
+    ranges.sort_unstable_by_key(|r| r.base);
+    let mut kept = 0usize;
+    for at in 0..ranges.len()
+    {
+        let Some(&next) = ranges.get(at)
+        else
+        {
+            break;
+        };
+        if next.node != NO_DOMAIN
+        {
+            kept = place_range(ranges, kept, next, next.node)?;
+        }
+    }
+    let kept = page_ranges(ranges, kept);
     let mut domains = Domains::<MAX_NUMA_NODES>::new();
     let named = cpu_domains
         .iter()
         .copied()
-        .chain(ranges.iter().map(|r| r.node))
+        .chain(ranges.iter().take(kept).map(|r| r.node))
         .filter(|&d| d != NO_DOMAIN);
     for domain in named
     {
@@ -592,22 +612,11 @@ pub fn build(
     {
         return Err(Refusal::NoDomain);
     }
-    ranges.sort_unstable_by_key(|r| r.base);
-    let mut kept = 0usize;
-    for at in 0..ranges.len()
+    // Every kept range's domain was added above.
+    for range in ranges.iter_mut().take(kept)
     {
-        let Some(&next) = ranges.get(at)
-        else
-        {
-            break;
-        };
-        // Every domain but NO_DOMAIN was added above.
-        if let Some(node) = domains.node(next.node).filter(|_| next.node != NO_DOMAIN)
-        {
-            kept = place_range(ranges, kept, next, node)?;
-        }
+        range.node = domains.node(range.node).unwrap_or(0);
     }
-    let kept = page_ranges(ranges, kept);
     for domain in cpu_domains.iter_mut()
     {
         *domain = domains
@@ -1031,6 +1040,27 @@ mod tests
         assert_eq!(ranges[0], range(0x2000, 0x1000, 0));
         assert_eq!(ranges[1], range(0x4000, 0x4000, 1));
         assert_eq!(ranges[2], range(0xb000, 0x1000, 0));
+    }
+
+    // Defect caught: a node numbered for a domain whose only range holds no
+    // whole page, which the kernel refuses as a node with no CPU or range.
+    #[test]
+    fn build_numbers_no_node_for_a_range_of_no_whole_page()
+    {
+        let mut cpus = [4u32];
+        let mut ranges = [range(0xc00, 0x1000, 9), range(0x4000, 0x2000, 4)];
+        let built = build(&mut cpus, &mut ranges, |_, _| None, &mut []).unwrap();
+        assert_eq!(built.node_count, 1);
+        assert_eq!(built.range_count, 1);
+        assert_eq!(cpus, [0]);
+        assert_eq!(ranges[0], range(0x4000, 0x2000, 0));
+
+        let mut cpus = [NO_DOMAIN];
+        let mut ranges = [range(0xc00, 0x1000, 9)];
+        assert_eq!(
+            build(&mut cpus, &mut ranges, |_, _| None, &mut []),
+            Err(Refusal::NoDomain)
+        );
     }
 
     #[test]

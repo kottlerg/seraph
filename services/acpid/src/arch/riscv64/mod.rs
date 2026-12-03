@@ -55,7 +55,7 @@ impl Power
         clippy::unused_self,
         reason = "mirrors the x86-64 `Power`, whose methods read its blocks"
     )]
-    pub const fn sleep(&self, _state: u8, _slp_typ: u16) -> bool
+    pub const fn sleep(&self, _state: u8, _slp_typ: u16, _flush: ipc::log_flush::Flush) -> bool
     {
         false
     }
@@ -75,7 +75,7 @@ impl Power
         clippy::unused_self,
         reason = "mirrors the x86-64 `Power`, whose methods read its blocks"
     )]
-    pub const fn reset(&self) -> bool
+    pub const fn reset(&self, _flush: ipc::log_flush::Flush) -> bool
     {
         false
     }

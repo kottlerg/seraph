@@ -198,10 +198,12 @@ Every path that installs or removes a user leaf keeps it, on both architectures,
 code's comments refer here rather than restate it:
 
 - **Install.** `AddressSpace::map_page` and `map_page_pooled` raise the new frame's count before
-  the leaf is written, so the count covers the leaf from the moment any CPU can walk it. These
-  two functions back every user mapping: `SYS_MEM_MAP`, `SYS_MMIO_MAP`, and the Phase-9
-  bootstrap maps of init's address space. Both refuse a page outside the user range
-  `[USER_VA_FLOOR, user_va_top)` before the count is raised, so no path installs a leaf below the
+  the leaf is written, so the count covers the leaf from the moment any CPU can walk it, and
+  `map_group_pooled` raises the counts of all 16 frames of a group before it writes any leaf and
+  lowers them again when it writes none (§ NAPOT Contiguity (RISC-V)). These three functions back
+  every user mapping: `SYS_MEM_MAP`, `SYS_MMIO_MAP`, and the Phase-9 bootstrap maps of init's
+  address space. Each refuses a page outside the user range `[USER_VA_FLOOR, user_va_top)`, or a
+  group with any page outside it, before a count is raised, so no path installs a leaf below the
   floor ([docs/memory-model.md § Userspace Layout](../../../docs/memory-model.md#userspace-layout)).
 - **Replace.** A map over a present leaf lowers the replaced frame's count after the rewrite's
   TLB invalidation (the remote shootdown when the rewrite needs one) has completed.
@@ -393,8 +395,8 @@ and which no other leaf use claims: bits 52 (Write) and 53 (Execute) on x86-64
 `POOLED_TABLE` (bit 9 on x86-64, bit 8 on RISC-V), is set only in table entries (§ Page Table
 Node Ownership); on RISC-V, where it shares bit 8 with the grant, every reader of it tells a table
 entry from a leaf first. User leaves are 4 KiB pages only; a RISC-V NAPOT run
-promotes only members whose non-PPN bits, the grant included, are identical, and a demotion
-copies them, so the grant survives both.
+promotes only members whose bits outside the PPN and the A and D bits (`MEMBER_OWN`), the grant
+included, are identical, and a demotion copies them, so the grant survives both.
 
 ---
 
@@ -403,8 +405,9 @@ copies them, so the grant survives both.
 Every leaf the kernel builds carries the accessed bit (A): `PageTableEntry::new_page` and
 `new_large_page` set it on both architectures, as does the x86-64 shadow-stack leaf
 (`new_shadow_stack_page`), and on RISC-V `new_page` sets the dirty bit (D) too on a writable leaf.
-A leaf the kernel installs or rewrites therefore reads accessed until `SYS_ASPACE_HARVEST` clears
-A, the only path that clears it on a user leaf.
+A leaf the kernel installs, or rewrites for a map or a permission change, therefore reads accessed
+until `SYS_ASPACE_HARVEST` clears A, the only path that clears it on a user leaf. A NAPOT promotion
+or demotion keeps each slot's A and D (§ NAPOT Contiguity (RISC-V)).
 
 **Harvest.** `sys_aspace_harvest` runs in three steps:
 
@@ -414,8 +417,19 @@ A, the only path that clears it on a user leaf.
 2. The bitmap is copied to the caller. The copy is restartable, and a fault on it finds nothing
    changed.
 3. `AddressSpace::clear_accessed` walks again under `pt_lock` and clears A on the reported pages
-   that are still mapped (`clear_user_accessed`). It demotes a NAPOT member first (§ NAPOT
-   Contiguity (RISC-V)).
+   that are still mapped (`clear_user_accessed`).
+
+**NAPOT groups.** On RISC-V a member of a 64 KiB group reads accessed when any member of its group
+has A set (`napot_group_accessed`): a hart may set A on whichever alias it read, so a page's own
+slot does not say whether that page was accessed. A harvest therefore reports every page of a group
+when any was accessed, and the pager learns accessed state per 64 KiB group, the granule memmgr ages
+demand chunks at. The clear changes each reported member's A in place and does not demote the
+group, and clears a group only when the range covers it whole and the read reported every page of
+it (`napot_group_clearable`): a hart may have recorded an access to a page outside the range, or to
+one the read did not report (a group promoted between the read and the clear), on a member that
+would be cleared, so the group keeps reading accessed until such a harvest, an over-report and never
+an under-report. A demotion gives every page of the group
+the A and D any member holds (§ NAPOT Contiguity (RISC-V)), for the same reason.
 
 Each update of a leaf's A or D bit is an atomic read-modify-write of the leaf word (`leaf_word`),
 because the other writers of those bits do not take `pt_lock`: the hardware page walker, and on
@@ -423,7 +437,8 @@ RISC-V the fault path below. A range is at most `MAX_HARVEST_PAGES` (4096) pages
 bitmap on the kernel stack (512 bytes) and each hold of the lock.
 
 **No flush.** Clearing A needs no TLB invalidation. A CPU that caches the translation keeps using
-it, and the next harvest reports the page only if a page walk has set A again. A stale entry costs
+it, and the next harvest reports the page only if a page walk has set A again. A cached NAPOT entry
+covers its whole group, so it hides accesses to every page of the group. A stale entry costs
 the pager accuracy (a hot page can look cold, be evicted, and fault back), never correctness.
 
 **RISC-V without Svadu.** The kernel requires Svade
@@ -432,15 +447,16 @@ clear, or a store finds D clear, the hart raises a page fault instead of setting
 reaches `paging::user_fault_is_spurious` from both the U-mode fault path and the kernel-copy fault
 path (`kernel_exception`, for a copy to or from a user page). If the live leaf is user-accessible
 and permits the access, the walk sets the missing bits with one compare-and-swap of the leaf word
-(`svade_update`) and reports the fault spurious. The caller then flushes the local entry and
+(`svade_update`) and reports the fault spurious. On a NAPOT member it sets them on every alias of
+the group instead (§ NAPOT Contiguity (RISC-V), Interleavings with the fault path), and reports the
+fault spurious even when the faulting slot already holds them, since the hart may have read another
+alias. The caller then flushes the local entry and
 retries. No such fault reaches a fault handler or fails a copy.
 
 The swap runs without `pt_lock`. SIE is clear and the space is active on this hart, so a teardown
 cannot reuse the table's frame before this hart acknowledges the teardown's shootdown. A swap that
 loses a race also reports the fault spurious, and the retried access faults again if it still
-needs the bit. A NAPOT member never lacks A: a group is promoted only from leaves that carry it,
-and a harvest demotes before it clears. The walk therefore reports a NAPOT member without A as a
-genuine fault rather than set one member's bit. On a Svadu hart with `menvcfg.ADUE` set, the
+needs the bit. On a Svadu hart with `menvcfg.ADUE` set, the
 hardware sets the bits and this path never runs. The kernel makes no SBI call to change ADUE.
 
 ---
@@ -475,32 +491,81 @@ caches, so x86-64 keeps the window; `paging::VA_INVAL_DROPS_TABLE_CACHES`).
 
 ### NAPOT Contiguity (RISC-V)
 
-Uncacheable (PBMT=IO) user mappings are opportunistically coalesced into Svnapot 64 KiB
-groups: when a leaf install completes an index-aligned run of 16 identically-attributed,
-physically-contiguous 4 KiB leaves on a 64 KiB-aligned base, the arch layer rewrites the
-group as one NAPOT translation (N bit set, `ppn[3:0]` carrying the size encoding), letting
-hardware cache one TLB entry for the window. Only the MMIO map path produces eligible
-runs, so eligibility is gated on PBMT=IO.
+User mappings are opportunistically coalesced into Svnapot 64 KiB groups: when a leaf install or a
+permission change leaves an index-aligned run of 16 valid 4 KiB leaves that agree in every bit
+outside the PPN and the A and D bits, with PPNs contiguous from a 64 KiB-aligned base, the arch
+layer rewrites the group as one NAPOT translation (N bit set, `ppn[3:0]` carrying the size
+encoding), letting hardware cache one TLB entry for the window (`try_promote_napot_64k`). The
+memory type takes no part beyond agreeing, so a cacheable run coalesces as an MMIO one does. memmgr
+backs a demand chunk of a 64 KiB-aligned region from a 64 KiB-aligned run where it can
+([services/memmgr/docs/memory-pool.md](../../../services/memmgr/docs/memory-pool.md) § Per-CPU
+caches), which is what makes demand-paged memory eligible.
 
-Two invariants keep the hint transparent:
+A `SYS_MEM_MAP` call writes a group it covers whole without that rewrite: each window of its range
+whose VA and frame are both 64 KiB-aligned and whose 16 frames take one memory type
+(`PageFlags::for_frames`) goes to `AddressSpace::map_group_pooled`, which raises the 16 frames'
+mapping counts and, in one `pt_lock` hold and one descent (`map_user_group_pooled`), checks that
+all 16 slots are invalid before it writes any (`install_napot_group`). It stores the 16 per-page
+leaves, then, after a store-store fence, turns each slot into its member of the group by one atomic
+XOR of the N bit and `ppn[3:0]` that keeps the slot's A and D, so that no slot is a member while
+another slot of its group is still invalid, and a hart sees each slot as its per-page leaf or as its
+member, which translate its VA alike. A window with a slot in use, a saturated mapping count, or no
+page-table frame left is written by neither and mapped page by page, so the call leaves what
+mapping page by page leaves. A group completed across calls, or around a page already mapped, still
+forms by the rewrite when its last leaf is installed. The window costs one lock hold and one descent
+in place of 16 installs, each of which ran the promotion check.
 
-- **Promotion and demotion need no flush of their own.** Both encodings translate every
-  VA in the group identically, so a cached pre-rewrite entry is benignly stale; each slot
-  rewrite is one aligned u64 store, so the lock-free spurious-fault walk sees a correct
-  view mid-rewrite either way.
-- **Writers demote before divergence.** Any unmap, permission change, or remap touching a
-  NAPOT member first restores the 16 per-page PTEs, then modifies its slot — partially
-  rewriting a live group would leave siblings whose cached 64 KiB entry still translates
-  the modified VA. The writer's ordinary per-VA (or span-wide) invalidation then also
-  kills any cached group entry, since an `sfence.vma`/`sinval.vma` naming any address
-  inside a NAPOT range must invalidate a covering cached translation. A harvest also
-  demotes before it clears a member's A bit, and invalidates nothing: a cached group entry
-  then only hides later accesses from the next harvest (§ Accessed Bits).
+A and D are each member's own (`MEMBER_OWN`): a hart may set them on whichever alias it read, so
+promotion and demotion rewrite each slot with one compare-and-swap loop that keeps the slot's
+current A and D, and a member reads accessed when any member of its group has A (§ Accessed Bits).
+Since a member's own bits do not say which page was accessed or written, a demotion then sets on
+every page the A and D that any member holds, one atomic OR per slot.
+
+Three invariants keep the hint transparent:
+
+- **Promotion and demotion need no flush of their own.** Both encodings translate every VA in the
+  group identically, so a cached pre-rewrite entry is benignly stale; each slot rewrite is one
+  aligned u64 compare-and-swap, so the lock-free spurious-fault walk sees a correct view
+  mid-rewrite either way.
+- **Writers demote before divergence.** Any unmap, permission change, or remap touching a NAPOT
+  member first restores the 16 per-page PTEs, then modifies its slot — partially rewriting a live
+  group would leave siblings whose cached 64 KiB entry still translates the modified VA. The
+  writer's ordinary per-VA (or span-wide) invalidation then also kills any cached group entry,
+  since an `sfence.vma`/`sinval.vma` naming any address inside a NAPOT range must invalidate a
+  covering cached translation. A permission change or remap that leaves the group eligible again
+  promotes it again.
+- **Only A and D change without `pt_lock`.** Promotion, demotion, every map, unmap and permission
+  change, and a harvest's clear of A run under the address space's `pt_lock`. The writers that do
+  not take it, the hardware walker on a Svadu hart and the Svade fault path (§ Accessed Bits),
+  change only the A and D bits of a slot, each with one atomic update of the leaf word.
+
+**Interleavings with the fault path.** On a Svade hart the fault path sets the missing bits on every
+alias of the group, slot by slot, each by a compare-and-swap that applies only while the slot still
+holds the alias word the walk read, outside A and D (`napot_set_bits`). Against each writer under
+`pt_lock`:
+
+- *Demotion.* Each slot's swap and the demotion's swap of that slot are ordered: a bit set first is
+  kept by the demotion's swap, and the demotion's OR of the group's bits, which reads every slot
+  after all the swaps, gives it to every page; a slot demoted first no longer holds the alias word,
+  so the fault path skips it. The retried access then walks the demoted leaf and faults again only
+  when that leaf still lacks the bit, which the per-page path then sets.
+- *Unmap.* The unmap demotes, then clears the slot; a cleared or demoted slot never matches the
+  alias word, so the fault path cannot set a bit on it or make it valid again.
+- *Harvest.* The clear of A is an atomic AND on each member of a group the range covers whole and
+  the read reported whole. A bit the fault path sets
+  after the clear is reported by the next harvest; one set between the harvest's read and its clear
+  is lost, as for any leaf ([syscalls.md §
+  `SYS_ASPACE_HARVEST`](syscalls.md#sys_aspace_harvest-66)).
+- *Promotion.* The fault path sets bits on all aliases only after it read a member word; before
+  promotion it updates the one slot, and promotion's swap keeps that slot's A and D.
 
 Readers decode both shapes: `translate_user_page` reconstructs a NAPOT member's PA bits
-\[15:12\] from the VA; the fault classifier and teardown walks are N-agnostic (a NAPOT
-member carries the same V/U/R/W/X bits, and leaf-vs-table discrimination is by R/W/X), except
-that the classifier sets no A bit on a NAPOT member (§ Accessed Bits).
+\[15:12\] from the VA; the teardown walks are N-agnostic (a NAPOT member carries the same V/U/R/W/X
+bits, and leaf-vs-table discrimination is by R/W/X), and the fault classifier sets the missing bits
+on every alias of a NAPOT member (`napot_set_bits`, § Accessed Bits). The frame map counts each
+member as one leaf of its own frame, so promotion and demotion change no count, and a teardown
+releases each member's frame (§ Frame Map Table).
+
 
 ### Context Switch TLB Handling
 

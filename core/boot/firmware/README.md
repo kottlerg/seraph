@@ -48,7 +48,8 @@ property and its three drivers ([docs/testing.md](../../../docs/testing.md#fuzzi
 the layout its specification gives, on any input. Its drivers are the fuzz target
 `boot-firmware` (`xtask/fuzz/targets`), which starts from the seeds under
 `fuzz/boot-firmware/seeds/` (QEMU's q35 and `virt` tables and device tree, the same machines'
-SRAT, SLIT and device tree with two NUMA nodes, and hand-built memory maps, TPM2 tables, a VMGENID
+SRAT, SLIT and device tree with two NUMA nodes, the `virt` device tree with its supervisor-level
+APLIC at base 0, and hand-built memory maps, TPM2 tables, a VMGENID
 SSDT and CPU lists); the replay of those seeds and any
 `fuzz/boot-firmware/regressions/` in the crate's tests; and the Kani proofs in each module's
 `proofs`, whose comments state their bounds and the walks the fuzz target checks instead.

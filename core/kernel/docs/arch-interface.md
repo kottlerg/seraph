@@ -181,6 +181,25 @@ pub unsafe fn map_user_page_pooled(
     aso: &AddressSpaceObject,
 ) -> Result<MapOutcome, ()>;
 
+/// Pages one `map_user_group_pooled` call maps: 16 on RISC-V, one Svnapot
+/// 64 KiB group; 1 on x86-64, which has no group and never takes that path.
+pub const USER_MAP_GROUP_PAGES: usize;
+
+/// As `map_user_page_pooled` for the `USER_MAP_GROUP_PAGES` pages from
+/// `virt` to the contiguous frames from `phys`, both aligned to the group,
+/// written as one group under the `pt_lock` the caller holds: `true` once
+/// every page is mapped, `false` with no leaf written when a page of the
+/// window is already mapped or no page-table frame is left
+/// (memory-internals.md § NAPOT Contiguity (RISC-V)). x86-64 returns `false`.
+pub unsafe fn map_user_group_pooled(
+    root_virt: u64,
+    virt: u64,
+    phys: u64,
+    flags: PageFlags,
+    grant: LeafGrant,
+    aso: &AddressSpaceObject,
+) -> bool;
+
 /// Change permissions on an existing user mapping without changing the frame,
 /// the mapping's memory type, or its grant; `PagingError::NotGranted`, with
 /// the leaf unchanged, when `flags` asks for write or execute the grant lacks.
@@ -224,8 +243,9 @@ pub unsafe fn for_each_user_leaf(
 /// Pass the VA of each present 4 KiB leaf in `[virt_base, virt_base +
 /// page_count * 4 KiB)` whose accessed bit is set to `on_accessed`, in VA
 /// order, changing nothing; the read half of `SYS_ASPACE_HARVEST`
-/// (core/kernel/docs/memory-internals.md § Accessed Bits). The caller holds
-/// the address space's `pt_lock`.
+/// (core/kernel/docs/memory-internals.md § Accessed Bits). On RISC-V a NAPOT
+/// member reads accessed when any member of its group has A set. The caller
+/// holds the address space's `pt_lock`.
 pub unsafe fn read_user_accessed(
     root_virt: u64,
     virt_base: u64,
@@ -235,7 +255,8 @@ pub unsafe fn read_user_accessed(
 
 /// Clear the accessed bit of each present 4 KiB leaf in the span whose VA
 /// `reported` names, with an atomic update of the leaf word, and flush no TLB
-/// entry. RISC-V demotes a NAPOT member first. The caller holds `pt_lock`.
+/// entry. RISC-V clears a NAPOT member in place, without demoting its group.
+/// The caller holds `pt_lock`.
 pub unsafe fn clear_user_accessed(
     root_virt: u64,
     virt_base: u64,
@@ -609,7 +630,9 @@ pub fn are_enabled() -> bool;
 /// (IDT on x86-64; `stvec` on RISC-V). `init_ap` does the per-AP equivalent.
 /// `allocator` is the boot allocator: x86-64 allocates from it the kept low dword
 /// of each discovered GSI's I/O APIC redirection entry, which its `mask` and
-/// `unmask` write; RISC-V allocates nothing.
+/// `unmask` write; RISC-V allocates from it the route words, one per interrupt id
+/// below `irq_line_count` (`aia::id_count`, one past the highest id an admitted
+/// APLIC domain implements), indexed by id (`aia::init_route_storage`).
 pub unsafe fn init(allocator: &mut mm::BuddyAllocator);
 pub unsafe fn init_ap();
 /// Initialise the BSP's own interrupt-controller state that needs its per-CPU
@@ -620,8 +643,9 @@ pub unsafe fn init_bsp_local();
 
 /// Acknowledge / mask / unmask an external interrupt line. On x86-64, `mask` and
 /// `unmask` take a GSI at the I/O APIC, and `acknowledge` writes the local-APIC
-/// EOI and ignores `irq`. On RISC-V, `irq` is an APLIC source: `mask` and
-/// `unmask` clear and set its enable in the APLIC domain, `unmask` also pending
+/// EOI and ignores `irq`. On RISC-V, `irq` is an interrupt id, the source
+/// `irq - gsi_base` of the APLIC domain that implements it: `mask` and
+/// `unmask` clear and set its enable in that domain, `unmask` also pending
 /// again a level-sensitive source still asserted (the APLIC in MSI delivery mode
 /// does not), and `acknowledge` does nothing, the trap's IMSIC claim having
 /// cleared the identity. `unmask` is reached, under the routing
@@ -646,9 +670,9 @@ pub fn unmask(irq: u32);
 /// trigger and polarity word) and leave it masked at the controller; the
 /// driver unmasks via `SYS_IRQ_ACK`. x86-64 assigns the GSI a device IDT vector
 /// of the chosen CPU and installs its IOAPIC redirection entry with `mode`'s
-/// trigger and polarity bits; RISC-V assigns the source a target hart and the
-/// lowest free identity in that hart's IMSIC file, and programs its APLIC source
-/// mode from `mode` and its target register from the two. Returns the CPU and
+/// trigger and polarity bits; RISC-V assigns the id's APLIC source a target hart
+/// and the lowest free identity in that hart's IMSIC file, and programs the
+/// source's mode from `mode` and its target register from the two. Returns the CPU and
 /// slot (`irq::Target`), which `irq` keeps for `unroute_device_irq`. Fails with
 /// `irq::RouteError::NoSuchLine` for a line no discovered controller implements,
 /// `Exhausted` when no eligible CPU has a free slot (x86-64: a free device
@@ -686,7 +710,8 @@ pub fn message_address(target: irq::Target) -> Option<u64>;
 pub fn message_data(target: irq::Target) -> u32;
 /// Number of interrupt lines the discovered controllers implement, which sizes
 /// the `irq` routing table (`irq::init_table`) at Phase 5: one past the highest I/O APIC GSI on
-/// x86-64 (capped at `ROOT_IRQ_COUNT`), the APLIC's `riscv,num-sources` plus one on RISC-V.
+/// x86-64 (capped at `ROOT_IRQ_COUNT`), one past the highest id an admitted APLIC domain
+/// implements on RISC-V.
 pub fn irq_line_count() -> u32;
 
 /// Switch the formats the kernel hands out (`irq::Remap`: off, on with 8-bit
@@ -1304,18 +1329,21 @@ pub const ARCH_NAME: &str;
 /// (`EM_X86_64` / `EM_RISCV`); `mm::init_reloc` checks relocations against it.
 pub const EXPECTED_ELF_MACHINE: u16;
 
-/// External-interrupt id range (GSIs 0..=32767 on x86-64; APLIC sources 1..=1023
-/// on RISC-V, the specification's). `SYS_IRQ_REGISTER` refuses an id outside it
+/// External-interrupt id range (GSIs 0..=32767 on x86-64; ids 1..=32767 on
+/// RISC-V, each the source `id - gsi_base` of an APLIC domain,
+/// [abi/boot-protocol/README.md](../../../abi/boot-protocol/README.md) § riscv64
+/// Interrupt Ids). `SYS_IRQ_REGISTER` refuses an id outside it
 /// with `InvalidArgument`, and within it an id no discovered controller
 /// implements (`irq_line_count`).
 pub const MIN_IRQ_ID: u32;
 pub const MAX_IRQ_ID: u32;
 
 /// Width of the root `Interrupt` range capability minted at Phase 7, the
-/// interrupt id space (32768 on x86-64: `MAX_IOAPICS` I/O APICs of 256 pins;
-/// 1024 on RISC-V, the APLIC id space). The discovered controllers implement
-/// fewer; a split names the other ids, `SYS_IRQ_REGISTER` refuses them, and the
-/// Interrupt teardown leaves their routing untouched.
+/// interrupt id space (32768 on both: on x86-64 `MAX_IOAPICS` I/O APICs of 256
+/// pins, on RISC-V `MAX_APLICS` APLIC domains of up to 1023 sources). The
+/// discovered controllers implement fewer; a split names the other ids,
+/// `SYS_IRQ_REGISTER` refuses them, and the Interrupt teardown leaves their
+/// routing untouched.
 pub const ROOT_IRQ_COUNT: u32;
 
 /// Whether the architecture has an I/O port space — `IoPort` capabilities and

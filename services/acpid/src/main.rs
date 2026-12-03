@@ -40,10 +40,13 @@ const FLUSH_BOUND_MS: u32 = log::LOG_CALL_TIMEOUT_MS;
 /// Wait, at most [`FLUSH_BOUND_MS`], for logd to write every line acpid
 /// logged before the call (logd's flush barrier, `LOG_FLUSH`): a log call
 /// returns once logd holds the line, and the register write that follows
-/// ends the machine and the lines logd holds unwritten with it. A refused,
-/// failed or timed-out wait returns all the same, and the caller writes
+/// ends the machine and the lines logd holds unwritten with it. `flush` is
+/// the request's kind: the orderly end of a power-off or reset pwrmgr marked
+/// orderly (`acpid_labels::END_ORDERLY`), on which logd clears its
+/// persistent store, or a plain barrier. A refused, failed or timed-out wait
+/// returns all the same, and the caller writes
 /// (`services/logd/docs/ipc-interface.md` § Flush barrier).
-pub fn flush_log()
+pub fn flush_log(flush: ipc::log_flush::Flush)
 {
     let cap = LOG_FLUSH.load(Ordering::Relaxed);
     if cap == 0
@@ -54,6 +57,7 @@ pub fn flush_log()
     let start = Instant::now();
     ipc::log_flush::wait(
         FLUSH_BOUND_MS,
+        flush,
         || u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
         // SAFETY: ipc_buf is this thread's registered IPC buffer page.
         |request, timeout| unsafe { ipc::ipc_call_timeout(cap, request, ipc_buf, timeout) }.ok(),

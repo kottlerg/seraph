@@ -20,7 +20,7 @@
 use core::cell::Cell;
 
 use boot_protocol::riscv_paging::PagingMode;
-use boot_protocol::{AplicDomain, ImsicLayout};
+use boot_protocol::{AplicDomain, AplicDomains, ImsicLayout};
 use firmware_tables::bytes::{be_u32, be_u64};
 use firmware_tables::fdt::{Fdt, FdtEvent, compatible_contains};
 
@@ -686,9 +686,11 @@ pub fn timebase_value(data: &[u8]) -> Option<u64>
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DtbAia
 {
-    /// The APLIC domain that forwards to the supervisor-level IMSIC; zero
-    /// when there is none.
-    pub aplic: AplicDomain,
+    /// The APLIC domains that forward to the supervisor-level IMSIC, in
+    /// ascending order of their window's base, each `gsi_base` the sum of the
+    /// sources of those before it (`abi/boot-protocol/README.md` § riscv64
+    /// Interrupt Ids); those past `MAX_APLICS` are counted in `dropped`.
+    pub aplics: AplicDomains,
     /// The supervisor-level IMSIC layout; zero when there is none, or when
     /// [`Self::off_layout_hart`] is set.
     pub imsic: ImsicLayout,
@@ -705,7 +707,7 @@ impl DtbAia
 {
     /// Nothing found.
     pub const NONE: Self = Self {
-        aplic: AplicDomain::zero(),
+        aplics: AplicDomains::zero(),
         imsic: ImsicLayout::zero(),
         imsic_regs: ([(0, 0); MAX_REG_ENTRIES], 0),
         off_layout_hart: None,
@@ -1249,10 +1251,10 @@ impl<'a> Tree<'a>
 
     /// The supervisor's AIA interrupt controllers: the first IMSIC node
     /// (`riscv,imsics`) whose `interrupts-extended` names only the supervisor
-    /// external interrupt ([`is_supervisor_imsic`]), and the first APLIC node
-    /// (`riscv,aplic`) with a `reg` whose `msi-parent` is that IMSIC. The
-    /// machine-level IMSIC and APLIC, which the SBI firmware keeps, are never
-    /// reported.
+    /// external interrupt ([`is_supervisor_imsic`]), and every APLIC node
+    /// (`riscv,aplic`) with a `reg` whose `msi-parent` is that IMSIC
+    /// ([`Self::supervisor_aplics`]). The machine-level IMSIC and APLICs, which
+    /// the SBI firmware keeps, are never reported.
     ///
     /// The IMSIC layout ([`imsic_layout`]) is reported only when every
     /// enabled hart's `riscv,cpu-intc` appears in the IMSIC's
@@ -1281,19 +1283,7 @@ impl<'a> Tree<'a>
         found.imsic_regs = (imsic.reg_entries, imsic.reg_count);
         if imsic.aia.phandle != 0
         {
-            self.for_each_compatible(b"riscv,aplic", |node| match node.first_reg()
-            {
-                Some((base, size)) if node.aia.msi_parent == imsic.aia.phandle =>
-                {
-                    found.aplic = AplicDomain {
-                        base,
-                        size,
-                        sources: u64::from(node.aia.num_sources),
-                    };
-                    false
-                }
-                _ => true,
-            });
+            found.aplics = self.supervisor_aplics(imsic.aia.phandle);
         }
         let Some(layout) = imsic_layout(&imsic)
         else
@@ -1325,11 +1315,72 @@ impl<'a> Tree<'a>
         found
     }
 
+    /// Each `riscv,aplic` node with a `reg` whose `msi-parent` is
+    /// `imsic_phandle`, as `(tree position among them, base, size, sources)`.
+    fn for_each_aplic_of(&self, imsic_phandle: u32, mut f: impl FnMut(u32, u64, u64, u32))
+    {
+        let mut position = 0u32;
+        self.for_each_compatible(b"riscv,aplic", |node| {
+            if let Some((base, size)) = node.first_reg()
+                && node.aia.msi_parent == imsic_phandle
+            {
+                f(position, base, size, node.aia.num_sources);
+                // A tree's nodes number far below u32::MAX.
+                position = position.saturating_add(1);
+            }
+            true
+        });
+    }
+
+    /// The APLIC domains that forward to the IMSIC `imsic_phandle`: ordered by
+    /// their window's base, tree order between equal bases, each `gsi_base` the
+    /// sum of the `riscv,num-sources` of those before it, the riscv64
+    /// interrupt-id rule for a devicetree (`abi/boot-protocol/README.md`
+    /// § riscv64 Interrupt Ids). The first `MAX_APLICS` in that order are kept
+    /// and the rest counted in `dropped`. Each kept domain takes one walk of
+    /// the tree's APLIC nodes, which selects the next in order, so no list of
+    /// them is built.
+    #[must_use]
+    pub fn supervisor_aplics(&self, imsic_phandle: u32) -> AplicDomains
+    {
+        let mut domains = AplicDomains::zero();
+        let mut total = 0u32;
+        self.for_each_aplic_of(imsic_phandle, |_, _, _, _| total = total.saturating_add(1));
+        let mut previous: Option<(u64, u32)> = None;
+        let mut gsi_base = 0u32;
+        while (domains.count as usize) < boot_protocol::MAX_APLICS
+        {
+            let mut next: Option<((u64, u32), u64, u32)> = None;
+            self.for_each_aplic_of(imsic_phandle, |position, base, size, sources| {
+                let key = (base, position);
+                if previous.is_none_or(|p| key > p) && next.is_none_or(|(n, _, _)| key < n)
+                {
+                    next = Some((key, size, sources));
+                }
+            });
+            let Some((key, size, sources)) = next
+            else
+            {
+                break;
+            };
+            domains.push(AplicDomain {
+                base: key.0,
+                size,
+                sources,
+                gsi_base,
+            });
+            gsi_base = gsi_base.saturating_add(sources);
+            previous = Some(key);
+        }
+        domains.dropped = total.saturating_sub(domains.count);
+        domains
+    }
+
     /// Add the tree's aperture seeds to `seeds` (named seeds only): the first
     /// `reg` window of each `riscv,clint0`, `sifive,clint0` and `ns16550a`
     /// node; of each `pci-host-ecam-generic` node its ECAM window (first
     /// `reg`) and each 32-bit and 64-bit MMIO `ranges` window; of each
-    /// `virtio,mmio` node its first `reg`; and the supervisor-level APLIC's
+    /// `virtio,mmio` node its first `reg`; and each supervisor-level APLIC's
     /// window and its IMSIC's `reg` windows ([`Self::aia`]), never the
     /// machine-level ones.
     pub fn seeds(&self, seeds: &mut Seeds<'_>)
@@ -1368,7 +1419,10 @@ impl<'a> Tree<'a>
             true
         });
         let aia = self.aia();
-        seeds.named(aia.aplic.base, aia.aplic.size);
+        for aplic in aia.aplics.as_slice()
+        {
+            seeds.named(aplic.base, aplic.size);
+        }
         let (regs, count) = aia.imsic_regs;
         for &(base, size) in regs.get(..count).unwrap_or_default()
         {
@@ -1996,12 +2050,13 @@ mod tests
     {
         let found = aia(QEMU_VIRT_AIA_DTB);
         assert_eq!(
-            found.aplic,
-            AplicDomain {
+            found.aplics.as_slice(),
+            [AplicDomain {
                 base: 0xd00_0000,
                 size: 0x8000,
                 sources: 96,
-            }
+                gsi_base: 0,
+            }]
         );
         assert_eq!(
             found.imsic,
@@ -2029,6 +2084,112 @@ mod tests
         assert!(
             !s.iter().any(|&(b, _)| b == 0xc00_0000 || b == 0x2400_0000),
             "{s:x?}"
+        );
+    }
+
+    /// The DTB QEMU 11.1 `virt` builds with `aia=aplic-imsic`, 4 harts and
+    /// two sockets (`dumpdtb`, its `rng-seed` zeroed): an APLIC pair per
+    /// socket, the supervisor-level ones at `0xd00_8000` (socket 1, first in
+    /// tree order) and `0xd00_0000` (socket 0), 96 sources each.
+    const QEMU_VIRT_AIA_NUMA2_DTB: &[u8] = include_bytes!("../testdata/qemu-virt-aia-numa2.dtb");
+
+    // Defect caught: only one domain of a multi-socket machine reported, so
+    // the lines of the others reach no domain the kernel knows; the domains
+    // numbered in tree order, which QEMU writes socket 1 first, so the
+    // devicetree's ids differ from the ones QEMU's ACPI tables give the same
+    // lines (socket 1's from 96); or a machine-level domain reported or
+    // seeded.
+    #[test]
+    fn the_qemu_virt_numa2_dtb_reports_each_socket_aplic_in_base_order()
+    {
+        let domain = |base, gsi_base| AplicDomain {
+            base,
+            size: 0x8000,
+            sources: 96,
+            gsi_base,
+        };
+        let found = aia(QEMU_VIRT_AIA_NUMA2_DTB);
+        assert_eq!(
+            found.aplics.as_slice(),
+            [domain(0xd00_0000, 0), domain(0xd00_8000, 96)]
+        );
+        assert_eq!(found.aplics.dropped, 0);
+        assert_ne!(found.imsic, ImsicLayout::zero());
+        let s = seeds(QEMU_VIRT_AIA_NUMA2_DTB);
+        for base in [0xd00_0000, 0xd00_8000]
+        {
+            assert!(s.contains(&(base, 0x8000)), "{s:x?}");
+        }
+        assert!(
+            !s.iter().any(|&(b, _)| b == 0xc00_0000 || b == 0xc00_8000),
+            "{s:x?}"
+        );
+    }
+
+    /// A tree of one `riscv,aplic` node per `(base, sources)`, in that order,
+    /// each with `msi-parent` `0x21`.
+    fn aplic_tree(aplics: &[(u64, u32)]) -> Vec<u8>
+    {
+        let mut b = FdtBuilder::new();
+        b.begin_node(b"");
+        for &(base, sources) in aplics
+        {
+            b.begin_node(b"interrupt-controller");
+            b.prop(b"compatible", b"riscv,aplic\0");
+            b.prop(
+                b"reg",
+                &[base.to_be_bytes(), 0x4000u64.to_be_bytes()].concat(),
+            );
+            b.prop(b"msi-parent", &0x21u32.to_be_bytes());
+            b.prop(b"riscv,num-sources", &sources.to_be_bytes());
+            b.end_node();
+        }
+        b.end_node();
+        b.finish()
+    }
+
+    // Defect caught: `gsi_base` summed in tree order rather than base order,
+    // two domains at one base both dropped or both given the first's
+    // `gsi_base`, or the domains past MAX_APLICS chosen by tree order rather
+    // than base order, so a reader that applies the rule to the whole tree
+    // (devmgr) numbers the kept domains differently.
+    #[test]
+    fn supervisor_aplics_number_by_base_and_keep_the_lowest()
+    {
+        let blob = aplic_tree(&[(0x3000, 7), (0x1000, 5), (0x3000, 2), (0x2000, 11)]);
+        let tree = Tree::new(&blob).expect("valid FDT");
+        let got: Vec<(u64, u32, u32)> = tree
+            .supervisor_aplics(0x21)
+            .as_slice()
+            .iter()
+            .map(|a| (a.base, a.sources, a.gsi_base))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (0x1000, 5, 0),
+                (0x2000, 11, 5),
+                (0x3000, 7, 16),
+                (0x3000, 2, 23)
+            ]
+        );
+        assert!(tree.supervisor_aplics(0x22).is_empty());
+
+        // MAX_APLICS + 1 domains written highest base first: the highest is
+        // the one dropped.
+        let max = u32::try_from(boot_protocol::MAX_APLICS).unwrap();
+        let many: Vec<(u64, u32)> = (0..=u64::from(max))
+            .rev()
+            .map(|i| (0x1000_0000 + i * 0x4000, 4))
+            .collect();
+        let blob = aplic_tree(&many);
+        let domains = Tree::new(&blob).expect("valid FDT").supervisor_aplics(0x21);
+        assert_eq!(domains.as_slice().len(), boot_protocol::MAX_APLICS);
+        assert_eq!(domains.dropped, 1);
+        let last = domains.as_slice().last().copied().unwrap();
+        assert_eq!(
+            (last.base, last.gsi_base),
+            (0x1000_0000 + (u64::from(max) - 1) * 0x4000, 4 * (max - 1))
         );
     }
 
@@ -2161,13 +2322,15 @@ mod tests
     fn the_aplic_is_the_one_whose_msi_parent_is_the_supervisor_imsic()
     {
         assert_eq!(
-            aia(&aia_tree(&[0, 1], 0x21, Some(true))).aplic.base,
-            0xd00_0000
+            aia(&aia_tree(&[0, 1], 0x21, Some(true)))
+                .aplics
+                .as_slice()
+                .iter()
+                .map(|a| a.base)
+                .collect::<Vec<_>>(),
+            [0xd00_0000]
         );
-        assert_eq!(
-            aia(&aia_tree(&[0, 1], 0x20, Some(true))).aplic,
-            AplicDomain::zero()
-        );
+        assert!(aia(&aia_tree(&[0, 1], 0x20, Some(true))).aplics.is_empty());
     }
 
     #[test]

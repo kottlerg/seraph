@@ -627,8 +627,8 @@ fn merge_refusals(ctx: &TestContext, p: Pieces, made: &mut [u64; 4]) -> TestResu
 /// deleting it leaves the kernel's routing table alone.
 ///
 /// The root Interrupt cap spans more ids than the controllers implement on
-/// both architectures: on riscv64 the APLIC's 1024-id space against the sources
-/// its `riscv,num-sources` reports, on x86-64 32768 GSIs against the pins the I/O APICs
+/// both architectures: on riscv64 the 32768-id space against the ids
+/// the APLIC domains implement, on x86-64 32768 GSIs against the pins the I/O APICs
 /// report, which size the kernel's routing table. Each id of
 /// `crate::arch::UNROUTABLE_IRQ_IDS` is isolated as a single-id cap split off a
 /// derived copy of the first cap whose range contains it, so the original range

@@ -69,8 +69,8 @@ pub use pool::{
     RefillRuns, SelectError, cache_bound,
 };
 pub use pressure::{
-    PRESSURE_BAND_DIVISOR, PRESSURE_LOW_DIVISOR, PressureBits, PressureLevel, PressureSignal, band,
-    normal_room, pressure_level,
+    PRESSURE_BAND_DIVISOR, PRESSURE_LOW_DIVISOR, PressureBits, PressureLevel, PressureSignal,
+    PressureState, band, normal_room, pressure_level,
 };
 pub use short_draw::{SHORT_DRAW_PROTECTED, ShortDraw};
 

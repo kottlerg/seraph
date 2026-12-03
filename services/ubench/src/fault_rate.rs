@@ -22,13 +22,18 @@
 //! Around each timed window, outside its counter reads, the observer also
 //! reads memmgr's lock-wait counts (`QUERY_POOL_STATUS`), and after each
 //! result line logs how much they grew over the timed windows
-//! (services/ubench/README.md § Benchmarks).
+//! (services/ubench/README.md § Benchmarks). It reads memmgr's holds of its
+//! ledger lock by kind the same way, and logs, for each kind, the holds, the
+//! holds memmgr timed, the time the holds held the lock, estimated from the
+//! timed ones, and the median over the windows of a window's mean timed
+//! hold, which a window in which a CPU of the guest stopped running while it
+//! held the lock moves no more than any other window.
 
 use std::io::{Read, Write};
 use std::os::seraph::startup_info;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-use bench::{Counters, Value, WINDOW_OPS_KEY};
+use bench::{Counters, CycleRate, Value, WINDOW_OPS_KEY, summarize};
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels};
 
 use crate::harness::{IdleSpan, Outcome, calibrate, elapsed_us, report, skip};
@@ -64,6 +69,43 @@ const LOCK_WAITS: [(&str, usize); 4] = [
     ("stripe_contended", 26),
     ("stripe_spins", 27),
 ];
+
+/// The kinds of hold of memmgr's ledger lock the `fault_rate holds:` lines
+/// report, one line each, in this order: the kind's name and the
+/// `QUERY_POOL_STATUS` data word of its holds, the two words after it
+/// holding the holds memmgr timed and their cycle-counter ticks
+/// (services/memmgr/docs/ipc-interface.md § Label 6).
+const HOLD_KINDS: [(&str, usize); 4] = [
+    ("fault_take", 31),
+    ("fault_end", 34),
+    ("refill", 37),
+    ("other", 40),
+];
+
+/// One kind of [`HOLD_KINDS`] over the timed windows.
+#[derive(Default)]
+struct KindHolds
+{
+    /// How much its holds grew, summed.
+    holds: u64,
+    /// How much its timed holds grew, summed.
+    timed: u64,
+    /// How much the timed holds' ticks grew, summed.
+    ticks: u64,
+    /// Each window's ticks per timed hold, of the windows with a timed hold
+    /// of the kind.
+    per_hold: Vec<u64>,
+}
+
+/// memmgr's counts that a window's growth is read from.
+struct PoolCounts
+{
+    /// The counts of [`LOCK_WAITS`], in its order.
+    waits: [u64; LOCK_WAITS.len()],
+    /// The holds, timed holds and their ticks of each kind of
+    /// [`HOLD_KINDS`], in its order.
+    holds: [(u64, u64, u64); HOLD_KINDS.len()],
+}
 
 /// Run the benchmark: one result line per process count the CPUs online
 /// allow, a SKIP line for each other.
@@ -111,6 +153,12 @@ struct Measured
     /// How much each count of [`LOCK_WAITS`] grew over the timed windows,
     /// summed.
     lock_waits: [u64; LOCK_WAITS.len()],
+    /// Each kind of [`HOLD_KINDS`] over the timed windows.
+    holds: [KindHolds; HOLD_KINDS.len()],
+    /// The counter's rate, which converts the holds' ticks: memmgr's
+    /// receive threads read the same counter on their own CPUs, which
+    /// advances at the rate it does on [`BENCH_CPU`].
+    rate: CycleRate,
 }
 
 /// Measure `procs` processes and log their line.
@@ -161,6 +209,24 @@ fn line(counters: &Counters, cpus: u32, procs: u32) -> Outcome
         "fault_rate locks: procs={procs} cpus={cpus} {}",
         waits.join(" ")
     );
+    for ((kind, _), held) in HOLD_KINDS.iter().zip(measured.holds)
+    {
+        let mut per_hold = held.per_hold;
+        let median = summarize(&mut per_hold).map_or(0, |s| s.p50);
+        // The timed holds' mean stands for every hold of the kind.
+        let mean_ns = measured
+            .rate
+            .nanos(held.ticks)
+            .checked_div(held.timed)
+            .unwrap_or(0);
+        std::os::seraph::log!(
+            "fault_rate holds: procs={procs} cpus={cpus} kind={kind} holds={} timed={} held_us={} median_ns={}",
+            held.holds,
+            held.timed,
+            mean_ns.saturating_mul(held.holds) / 1000,
+            measured.rate.nanos(median)
+        );
+    }
     Ok(())
 }
 
@@ -174,6 +240,7 @@ fn observe(counters: &Counters, storm: &mut Storm) -> Result<Measured, String>
     let mut clock_stopped = 0u64;
     let mut elapsed = 0u64;
     let mut lock_waits = [0u64; LOCK_WAITS.len()];
+    let mut holds: [KindHolds; HOLD_KINDS.len()] = core::array::from_fn(|_| KindHolds::default());
     let mut idle = IdleSpan::open();
     let rate = calibrate(counters, timed)?;
     for i in 0..WARMUP_WINDOWS + WINDOWS
@@ -184,11 +251,11 @@ fn observe(counters: &Counters, storm: &mut Storm) -> Result<Measured, String>
             storm.expect_all(b'r')?;
         }
         let timed_window = i >= WARMUP_WINDOWS;
-        // The lock waits of the window alone: read after the processes
-        // replaced their regions and before the window starts them.
-        let waits_before = if timed_window
+        // The lock waits and holds of the window alone: read after the
+        // processes replaced their regions and before the window starts them.
+        let counts_before = if timed_window
         {
-            Some(read_lock_waits()?)
+            Some(read_pool_counts()?)
         }
         else
         {
@@ -199,16 +266,29 @@ fn observe(counters: &Counters, storm: &mut Storm) -> Result<Measured, String>
         let _ = idle.mark();
         let (cycles, micros) = window(counters, storm)?;
         let halts = idle.mark();
-        let Some(before) = waits_before
+        let Some(before) = counts_before
         else
         {
             continue;
         };
-        let after = read_lock_waits()?;
-        for ((sum, now), then) in lock_waits.iter_mut().zip(after).zip(before)
+        let after = read_pool_counts()?;
+        // Each count only moves up, wrapping (ipc-interface.md § Label 6).
+        for ((sum, now), then) in lock_waits.iter_mut().zip(after.waits).zip(before.waits)
         {
-            // Each count only moves up, wrapping (ipc-interface.md § Label 6).
             *sum = sum.saturating_add(now.wrapping_sub(then));
+        }
+        for ((kind, now), then) in holds.iter_mut().zip(after.holds).zip(before.holds)
+        {
+            let grown = now.0.wrapping_sub(then.0);
+            let timed = now.1.wrapping_sub(then.1);
+            let ticks = now.2.wrapping_sub(then.2);
+            kind.holds = kind.holds.saturating_add(grown);
+            kind.timed = kind.timed.saturating_add(timed);
+            kind.ticks = kind.ticks.saturating_add(ticks);
+            if let Some(per_hold) = ticks.checked_div(timed)
+            {
+                kind.per_hold.push(per_hold);
+            }
         }
         elapsed = elapsed.saturating_add(micros);
         if rate.window_counted(cycles, micros, halts)
@@ -227,11 +307,13 @@ fn observe(counters: &Counters, storm: &mut Storm) -> Result<Measured, String>
         window_us: elapsed / WINDOWS,
         idle_halts,
         lock_waits,
+        holds,
+        rate,
     })
 }
 
-/// memmgr's lock-wait counts now, in the order of [`LOCK_WAITS`].
-fn read_lock_waits() -> Result<[u64; LOCK_WAITS.len()], String>
+/// memmgr's lock-wait counts and holds now.
+fn read_pool_counts() -> Result<PoolCounts, String>
 {
     let memmgr = startup_info().memmgr_endpoint;
     let ipc_buf = std::os::seraph::current_ipc_buf();
@@ -243,15 +325,29 @@ fn read_lock_waits() -> Result<[u64; LOCK_WAITS.len()], String>
     {
         return Err(format!("QUERY_POOL_STATUS: label={:#x}", reply.label));
     }
-    let last = LOCK_WAITS.iter().map(|&(_, word)| word).max().unwrap_or(0);
+    let last = LOCK_WAITS
+        .iter()
+        .map(|&(_, word)| word)
+        .chain(HOLD_KINDS.iter().map(|&(_, word)| word.saturating_add(2)))
+        .max()
+        .unwrap_or(0);
     if reply.word_count() <= last
     {
         return Err(format!(
-            "QUERY_POOL_STATUS: words={} lock_waits_word={last}",
+            "QUERY_POOL_STATUS: words={} last_word={last}",
             reply.word_count()
         ));
     }
-    Ok(LOCK_WAITS.map(|(_, word)| reply.word(word)))
+    Ok(PoolCounts {
+        waits: LOCK_WAITS.map(|(_, word)| reply.word(word)),
+        holds: HOLD_KINDS.map(|(_, word)| {
+            (
+                reply.word(word),
+                reply.word(word.saturating_add(1)),
+                reply.word(word.saturating_add(2)),
+            )
+        }),
+    })
 }
 
 /// One window: the counter read, every process started, each one's word that

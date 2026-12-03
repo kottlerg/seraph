@@ -6,7 +6,8 @@
 //! Tier 1 tests for memory management syscalls.
 //!
 //! Covers: `SYS_MEMORY_SPLIT`, `SYS_MEMORY_MERGE`, `SYS_MEM_MAP`, `SYS_MEM_UNMAP`,
-//! `SYS_MEM_PROTECT`, `SYS_ASPACE_QUERY`, `SYS_ASPACE_HARVEST`.
+//! `SYS_MEM_PROTECT`, `SYS_ASPACE_QUERY`, `SYS_ASPACE_HARVEST`, and the 64 KiB NAPOT
+//! groups those calls form, demote and re-form on riscv64.
 //!
 //! Memory cap layout after `aspace_cap`: the kernel mints one segment Memory
 //! cap per init LOAD segment at Phase 9, in program-header order
@@ -34,10 +35,13 @@
 //! maps segment caps read-only through `mem_map`.
 
 use syscall::{
-    MAP_READ, MAP_WRITABLE, RIGHTS_ALL, aspace_query, cap_copy, cap_create_cspace, cap_delete,
-    cap_derive, cap_info, mem_map, mem_unmap,
+    MAP_READ, MAP_WRITABLE, RIGHTS_ALL, aspace_query, cap_copy, cap_create_aspace,
+    cap_create_cspace, cap_delete, cap_derive, cap_info, cap_info_memory_mappings, mem_map,
+    mem_unmap,
 };
-use syscall_abi::{CAP_INFO_MEMORY_SIZE, PAGE_SIZE, SyscallError, USER_VA_FLOOR};
+use syscall_abi::{
+    CAP_INFO_MEMORY_PHYS_BASE, CAP_INFO_MEMORY_SIZE, PAGE_SIZE, SyscallError, USER_VA_FLOOR,
+};
 
 use crate::{TestContext, TestResult};
 
@@ -1073,4 +1077,581 @@ pub fn aspace_harvest_kernel_copy_sets_accessed(ctx: &TestContext) -> TestResult
         return Err("aspace_harvest: the kernel copy should set the page's accessed bit");
     }
     Ok(())
+}
+
+// ── 64 KiB NAPOT groups ──────────────────────────────────────────────────────
+
+/// Scratch VA (crate docs § Scratch VAs) of the NAPOT tests' group: 64 KiB
+/// aligned, so the 16 pages of a 64 KiB-aligned physical run mapped there
+/// form one group. The page after the group stays unmapped.
+const NAPOT_VA: u64 = 0x1_9400_0000;
+
+/// Scratch VA of a second mapping of the group's frames, one page past a
+/// 64 KiB boundary, so its pages never form a group: each reaches its frame
+/// through a translation of its own.
+const NAPOT_ALIAS_VA: u64 = 0x1_9500_1000;
+
+/// Pages of one 64 KiB group.
+const NAPOT_PAGES: usize = 16;
+
+/// Bytes of one 64 KiB group.
+const NAPOT_BYTES: u64 = 0x1_0000;
+
+/// The offset bits of an address within its 64 KiB group.
+const NAPOT_OFFSET_MASK: u64 = 0xFFFF;
+
+/// Whether the kernel coalesces a group into one translation: on riscv64,
+/// whose kernel requires Svnapot of every hart.
+const NAPOT_COALESCES: bool = cfg!(target_arch = "riscv64");
+
+/// [`NAPOT_PAGES`] frames from a 64 KiB-aligned physical address, split off
+/// the top of `memory_base` and merged back by [`NapotRun::release`].
+struct NapotRun
+{
+    cap: u64,
+    phys: u64,
+}
+
+impl NapotRun
+{
+    /// Split the run off `memory_base`, with whatever lies above it.
+    fn split(ctx: &TestContext, case: &'static str) -> Result<Self, &'static str>
+    {
+        let base = cap_info(ctx.memory_base, CAP_INFO_MEMORY_PHYS_BASE).map_err(|_| case)?;
+        let end = base.checked_add(memory_size(ctx.memory_base)).ok_or(case)?;
+        let phys = end.checked_sub(NAPOT_BYTES).ok_or(case)? & !NAPOT_OFFSET_MASK;
+        let keep = phys
+            .checked_sub(base)
+            .filter(|&keep| keep > 0)
+            .ok_or(case)?;
+        let cap = syscall::memory_split(ctx.memory_base, keep).map_err(|_| case)?;
+        Ok(NapotRun { cap, phys })
+    }
+
+    /// Merge the run back into `memory_base`; every mapping of it is gone.
+    fn release(self, ctx: &TestContext, case: &'static str) -> TestResult
+    {
+        syscall::memory_merge(ctx.memory_base, self.cap).map_err(|_| case)
+    }
+
+    /// Map pages `first..first + count` of the run at the same pages from
+    /// `va` in `aspace`, writable.
+    ///
+    /// # Safety
+    /// `va` is a scratch VA (crate docs § Scratch VAs) when `aspace` is
+    /// ktest's own.
+    unsafe fn map(&self, aspace: u64, va: u64, first: usize, count: usize) -> Result<(), i64>
+    {
+        // SAFETY: the caller's contract.
+        unsafe {
+            mem_map(
+                self.cap,
+                aspace,
+                napot_page(va, first),
+                first as u64,
+                count as u64,
+                MAP_WRITABLE,
+            )
+        }
+    }
+
+    /// The physical address of the run's page `i`.
+    fn page_phys(&self, i: usize) -> u64
+    {
+        napot_page(self.phys, i)
+    }
+}
+
+/// Page `i` from `base`; `i` is at most [`NAPOT_PAGES`], so the sum stays
+/// in the scratch band or the run.
+fn napot_page(base: u64, i: usize) -> u64
+{
+    (i as u64).wrapping_mul(PAGE_SIZE).wrapping_add(base)
+}
+
+/// Harvest `pages` pages from the group's page `first`, returning the
+/// call's count and the bitmap (bit `i` for page `first + i`).
+fn napot_harvest(aspace: u64, first: usize, pages: usize) -> Result<(u64, [u8; 3]), i64>
+{
+    let mut bitmap = [0u8; 3];
+    let count = syscall::aspace_harvest(
+        aspace,
+        napot_page(NAPOT_VA, first),
+        pages as u64,
+        &mut bitmap,
+    )?;
+    Ok((count, bitmap))
+}
+
+/// Harvest the group and the unmapped page after it.
+fn napot_harvest_group(ctx: &TestContext) -> Result<(u64, [u8; 3]), i64>
+{
+    napot_harvest(ctx.aspace_cap, 0, NAPOT_PAGES + 1)
+}
+
+/// The harvest that reports exactly `pages`.
+fn napot_report(pages: &[usize]) -> (u64, [u8; 3])
+{
+    let mut bitmap = [0u8; 3];
+    for &page in pages
+    {
+        if let Some(byte) = bitmap.get_mut(page / 8)
+        {
+            *byte |= 1 << (page % 8);
+        }
+    }
+    (pages.len() as u64, bitmap)
+}
+
+/// The harvest of a coalesced group after a touch of `pages`: every page of
+/// the group where the kernel coalesces it, since a hart may set A on any
+/// alias, else `pages` alone.
+fn napot_group_report(pages: &[usize]) -> (u64, [u8; 3])
+{
+    const ALL: [usize; NAPOT_PAGES] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    if NAPOT_COALESCES && !pages.is_empty()
+    {
+        napot_report(&ALL)
+    }
+    else
+    {
+        napot_report(pages)
+    }
+}
+
+/// Store `value` to the first byte of page `i` from `va`.
+fn napot_store(va: u64, i: usize, value: u8)
+{
+    let ptr = napot_page(va, i) as *mut u8;
+    // SAFETY: the page is mapped writable by the calling test and holds no
+    // Rust object; any byte is valid there.
+    unsafe { ptr.write_volatile(value) };
+}
+
+/// Load the first byte of page `i` from `va`.
+fn napot_load(va: u64, i: usize) -> u8
+{
+    let ptr = napot_page(va, i) as *const u8;
+    // SAFETY: as for `napot_store`; the read is volatile through a raw pointer.
+    unsafe { ptr.read_volatile() }
+}
+
+/// Whether each mapped page of the group translates to its own frame of
+/// `run`, `except` the page given; that one is not checked.
+fn napot_translates(ctx: &TestContext, run: &NapotRun, except: Option<usize>) -> bool
+{
+    (0..NAPOT_PAGES)
+        .filter(|&i| Some(i) != except)
+        .all(|i| aspace_query(ctx.aspace_cap, napot_page(NAPOT_VA, i)) == Ok(run.page_phys(i)))
+}
+
+/// Unmap the group and its alias from ktest's address space, both always.
+fn napot_unmap_all(ctx: &TestContext) -> Result<(), i64>
+{
+    // SAFETY: both spans are scratch VAs (crate docs § Scratch VAs), and no
+    // Rust reference into them is live.
+    let group = unsafe { mem_unmap(ctx.aspace_cap, NAPOT_VA, NAPOT_PAGES as u64) };
+    // SAFETY: as above.
+    let alias = unsafe { mem_unmap(ctx.aspace_cap, NAPOT_ALIAS_VA, NAPOT_PAGES as u64) };
+    group.and(alias)
+}
+
+/// Sixteen pages of a 64 KiB-aligned physical run mapped at a 64 KiB-aligned
+/// VA form one group: on riscv64 a touch of one page reads as a touch of the
+/// whole group, on x86-64 of that page alone, and each page reaches its own
+/// frame (core/kernel/docs/memory-internals.md § NAPOT Contiguity (RISC-V)).
+///
+/// The group's fresh leaves read accessed, and a harvest clears them without
+/// demoting the group. A span that cuts the group reads the group and clears
+/// none of its members, since a hart may have recorded an access to a page
+/// outside the span on a member inside it: an over-report and never an
+/// under-report (core/kernel/docs/syscalls.md § `SYS_ASPACE_HARVEST`). Each page is touched while no translation of it
+/// is cached, as [`aspace_harvest_reports_touched_pages`] does; the bytes
+/// are checked last, through a mapping of the same frames that never forms a
+/// group.
+pub fn napot_group_coalesces(ctx: &TestContext) -> TestResult
+{
+    const CASE: &str = "mm::napot_group_coalesces: setup failed";
+    let run = NapotRun::split(ctx, CASE)?;
+    let result = napot_coalesce_case(ctx, &run);
+    let unmapped = napot_unmap_all(ctx);
+    let released = run.release(ctx, CASE);
+    result?;
+    unmapped.map_err(|_| "mm::napot_group_coalesces: mem_unmap failed")?;
+    released
+}
+
+/// [`napot_group_coalesces`]'s checks on `run`.
+fn napot_coalesce_case(ctx: &TestContext, run: &NapotRun) -> TestResult
+{
+    const MAP_FAILED: &str = "mm::napot_group_coalesces: mem_map failed";
+    const HALF: [usize; NAPOT_PAGES / 2] = [0, 1, 2, 3, 4, 5, 6, 7];
+    let all: [usize; NAPOT_PAGES] = core::array::from_fn(|i| i);
+    // SAFETY: `NAPOT_VA` is a scratch VA (crate docs § Scratch VAs).
+    unsafe { run.map(ctx.aspace_cap, NAPOT_VA, 0, NAPOT_PAGES) }.map_err(|_| MAP_FAILED)?;
+    // SAFETY: `NAPOT_ALIAS_VA` is a scratch VA (crate docs § Scratch VAs).
+    unsafe { run.map(ctx.aspace_cap, NAPOT_ALIAS_VA, 0, NAPOT_PAGES) }.map_err(|_| MAP_FAILED)?;
+    if !napot_translates(ctx, run, None)
+    {
+        return Err("mm::napot_group_coalesces: a page does not translate to its own frame");
+    }
+    if napot_harvest_group(ctx) != Ok(napot_report(&all))
+    {
+        return Err("mm::napot_group_coalesces: the group's fresh pages should read accessed");
+    }
+    if napot_harvest_group(ctx) != Ok(napot_report(&[]))
+    {
+        return Err("mm::napot_group_coalesces: a second harvest should report no page");
+    }
+
+    napot_store(NAPOT_VA, 3, 0x33);
+    if napot_harvest_group(ctx) != Ok(napot_group_report(&[3]))
+    {
+        return Err("mm::napot_group_coalesces: a touch should read as a touch of the group");
+    }
+
+    // Two spans that cut the group between them cover it: each reads the
+    // group, and neither clears a member.
+    napot_store(NAPOT_VA, 0, 0x30);
+    let (low, high) = if NAPOT_COALESCES
+    {
+        (napot_report(&HALF), napot_report(&HALF))
+    }
+    else
+    {
+        (napot_report(&[0]), napot_report(&[]))
+    };
+    if napot_harvest(ctx.aspace_cap, 0, HALF.len()) != Ok(low)
+        || napot_harvest(ctx.aspace_cap, HALF.len(), HALF.len()) != Ok(high)
+    {
+        return Err("mm::napot_group_coalesces: a span that cuts the group should read the group");
+    }
+    let whole = if NAPOT_COALESCES
+    {
+        napot_group_report(&[0])
+    }
+    else
+    {
+        napot_report(&[])
+    };
+    if napot_harvest_group(ctx) != Ok(whole)
+    {
+        return Err("mm::napot_group_coalesces: a span that cuts the group should clear no member");
+    }
+    if napot_harvest_group(ctx) != Ok(napot_report(&[]))
+    {
+        return Err("mm::napot_group_coalesces: a harvest of the whole group should clear it");
+    }
+
+    let tag = |i: usize| u8::try_from(i).map_or(0, |i| 0x40 | i);
+    for i in all
+    {
+        napot_store(NAPOT_ALIAS_VA, i, tag(i));
+    }
+    if !all.iter().all(|&i| napot_load(NAPOT_VA, i) == tag(i))
+    {
+        return Err("mm::napot_group_coalesces: a page of the group reads another frame");
+    }
+    Ok(())
+}
+
+/// A writer that makes one page of a group diverge demotes the group, and a
+/// writer that makes it whole again re-forms it: a partial unmap, a protect
+/// of one page and back, and a remap of one page to another frame and back.
+/// After each step every page translates to its frame, and a touch of one
+/// page reads as that page alone while the group is demoted and as the
+/// group once it is whole (core/kernel/docs/memory-internals.md § NAPOT
+/// Contiguity (RISC-V)). Each touch is of a page not touched before.
+pub fn napot_group_demotes_and_reforms(ctx: &TestContext) -> TestResult
+{
+    const CASE: &str = "mm::napot_group_demotes_and_reforms: setup failed";
+    let run = NapotRun::split(ctx, CASE)?;
+    let frame = crate::frame_pool::alloc().ok_or(CASE);
+    let result = frame.and_then(|frame| napot_demote_case(ctx, &run, frame));
+    let unmapped = napot_unmap_all(ctx);
+    if let Ok(frame) = frame
+        && cap_info_memory_mappings(frame, 0, 1) == Ok(0)
+    {
+        // SAFETY: the kernel reports no address space maps the frame.
+        unsafe { crate::frame_pool::free(frame) };
+    }
+    let released = run.release(ctx, CASE);
+    result?;
+    unmapped.map_err(|_| "mm::napot_group_demotes_and_reforms: mem_unmap failed")?;
+    released
+}
+
+/// [`napot_group_demotes_and_reforms`]'s checks on `run`, with `frame` a
+/// pool frame for the remap.
+fn napot_demote_case(ctx: &TestContext, run: &NapotRun, frame: u64) -> TestResult
+{
+    const FAIL: &str = "mm::napot_group_demotes_and_reforms: a call failed";
+    let aspace = ctx.aspace_cap;
+    // Clears the group's accessed bits, and checks that nothing set one since.
+    let cleared = || {
+        napot_harvest_group(ctx).map_err(|_| FAIL)?;
+        (napot_harvest_group(ctx) == Ok(napot_report(&[])))
+            .then_some(())
+            .ok_or("mm::napot_group_demotes_and_reforms: a harvest left a page accessed")
+    };
+    let touched = |page: usize, expected: (u64, [u8; 3]), err: &'static str| {
+        napot_store(NAPOT_VA, page, 0x50);
+        (napot_harvest_group(ctx) == Ok(expected))
+            .then_some(())
+            .ok_or(err)
+    };
+    // SAFETY: `NAPOT_VA` is a scratch VA (crate docs § Scratch VAs).
+    unsafe { run.map(aspace, NAPOT_VA, 0, NAPOT_PAGES) }.map_err(|_| FAIL)?;
+    cleared()?;
+
+    // A partial unmap.
+    // SAFETY: as above; no Rust reference into the page is live.
+    unsafe { mem_unmap(aspace, napot_page(NAPOT_VA, 5), 1) }.map_err(|_| FAIL)?;
+    if aspace_query(aspace, napot_page(NAPOT_VA, 5)).is_ok() || !napot_translates(ctx, run, Some(5))
+    {
+        return Err("mm::napot_group_demotes_and_reforms: a partial unmap changed another page");
+    }
+    touched(
+        9,
+        napot_report(&[9]),
+        "mm::napot_group_demotes_and_reforms: a partially unmapped group still reads as one",
+    )?;
+    // SAFETY: as above.
+    unsafe { run.map(aspace, NAPOT_VA, 5, 1) }.map_err(|_| FAIL)?;
+    cleared()?;
+    touched(
+        11,
+        napot_group_report(&[11]),
+        "mm::napot_group_demotes_and_reforms: a group mapped whole again does not read as one",
+    )?;
+
+    // A protect of one page, and back.
+    // SAFETY: as above; the page holds no Rust object a read-only page refuses.
+    unsafe { syscall::mem_protect(run.cap, aspace, napot_page(NAPOT_VA, 7), 1, MAP_READ) }
+        .map_err(|_| FAIL)?;
+    cleared()?;
+    touched(
+        12,
+        napot_report(&[12]),
+        "mm::napot_group_demotes_and_reforms: a group with one page protected still reads as one",
+    )?;
+    // SAFETY: as above.
+    unsafe { syscall::mem_protect(run.cap, aspace, napot_page(NAPOT_VA, 7), 1, MAP_WRITABLE) }
+        .map_err(|_| FAIL)?;
+    cleared()?;
+    touched(
+        13,
+        napot_group_report(&[13]),
+        "mm::napot_group_demotes_and_reforms: a group protected back does not read as one",
+    )?;
+
+    // A remap of one page to another frame, and back.
+    // SAFETY: as above; no Rust reference into the page is live.
+    unsafe { mem_map(frame, aspace, napot_page(NAPOT_VA, 2), 0, 1, MAP_WRITABLE) }
+        .map_err(|_| FAIL)?;
+    let frame_phys = cap_info(frame, CAP_INFO_MEMORY_PHYS_BASE).map_err(|_| FAIL)?;
+    if aspace_query(aspace, napot_page(NAPOT_VA, 2)) != Ok(frame_phys)
+        || !napot_translates(ctx, run, Some(2))
+    {
+        return Err("mm::napot_group_demotes_and_reforms: a remap changed another page");
+    }
+    cleared()?;
+    touched(
+        14,
+        napot_report(&[14]),
+        "mm::napot_group_demotes_and_reforms: a group with one page remapped still reads as one",
+    )?;
+    // SAFETY: as above.
+    unsafe { run.map(aspace, NAPOT_VA, 2, 1) }.map_err(|_| FAIL)?;
+    if !napot_translates(ctx, run, None)
+    {
+        return Err("mm::napot_group_demotes_and_reforms: a page does not translate to its frame");
+    }
+    cleared()?;
+    touched(
+        15,
+        napot_group_report(&[15]),
+        "mm::napot_group_demotes_and_reforms: a group remapped back does not read as one",
+    )
+}
+
+/// A group forms whichever way its pages are mapped, and a map call that
+/// covers a whole group leaves what the page-by-page loop leaves
+/// (core/kernel/docs/memory-internals.md § NAPOT Contiguity (RISC-V)): 16
+/// one-page calls form it after the fact, a whole-group call over a group
+/// one page of which is already mapped maps it page by page and forms it, and
+/// a whole-group call in an address space with no page-table frame left fails
+/// with no page of the group mapped and no frame counted.
+pub fn napot_group_map_paths(ctx: &TestContext) -> TestResult
+{
+    const CASE: &str = "mm::napot_group_map_paths: setup failed";
+    let run = NapotRun::split(ctx, CASE)?;
+    let result = napot_map_paths_case(ctx, &run).and_then(|()| napot_map_failure_case(ctx, &run));
+    let unmapped = napot_unmap_all(ctx);
+    let released = run.release(ctx, CASE);
+    result?;
+    unmapped.map_err(|_| "mm::napot_group_map_paths: mem_unmap failed")?;
+    released
+}
+
+/// [`napot_group_map_paths`]'s two mapped paths on `run`, in ktest's own
+/// address space.
+fn napot_map_paths_case(ctx: &TestContext, run: &NapotRun) -> TestResult
+{
+    const FAIL: &str = "mm::napot_group_map_paths: a call failed";
+    let aspace = ctx.aspace_cap;
+    let formed = |page: usize, err: &'static str| {
+        napot_harvest_group(ctx).map_err(|_| FAIL)?;
+        if !napot_translates(ctx, run, None)
+        {
+            return Err("mm::napot_group_map_paths: a page does not translate to its own frame");
+        }
+        napot_store(NAPOT_VA, page, 0x60);
+        (napot_harvest_group(ctx) == Ok(napot_group_report(&[page])))
+            .then_some(())
+            .ok_or(err)
+    };
+
+    for i in 0..NAPOT_PAGES
+    {
+        // SAFETY: `NAPOT_VA` is a scratch VA (crate docs § Scratch VAs).
+        unsafe { run.map(aspace, NAPOT_VA, i, 1) }.map_err(|_| FAIL)?;
+    }
+    formed(
+        4,
+        "mm::napot_group_map_paths: a group mapped one page per call does not read as one",
+    )?;
+
+    // SAFETY: as above; no Rust reference into the group is live.
+    unsafe { mem_unmap(aspace, NAPOT_VA, NAPOT_PAGES as u64) }.map_err(|_| FAIL)?;
+    // SAFETY: as above.
+    unsafe { run.map(aspace, NAPOT_VA, 6, 1) }.map_err(|_| FAIL)?;
+    // SAFETY: as above.
+    unsafe { run.map(aspace, NAPOT_VA, 0, NAPOT_PAGES) }.map_err(|_| FAIL)?;
+    formed(
+        8,
+        "mm::napot_group_map_paths: a group mapped whole over a mapped page does not read as one",
+    )?;
+    // SAFETY: as above.
+    unsafe { mem_unmap(aspace, NAPOT_VA, NAPOT_PAGES as u64) }.map_err(|_| FAIL)
+}
+
+/// [`napot_group_map_paths`]'s failed whole-group call: in a new address
+/// space whose page-table pool one-page maps at successive 1 GiB regions
+/// have drained, a call mapping `run` as a group in a region none of them
+/// reached needs a page-table frame, and fails with nothing of the group left.
+fn napot_map_failure_case(ctx: &TestContext, run: &NapotRun) -> TestResult
+{
+    const FAIL: &str = "mm::napot_group_map_paths: a failure case call failed";
+    const OUT_OF_MEMORY: i64 = SyscallError::OutOfMemory as i64;
+    /// One-page maps tried before the pool must be drained; the pool of a
+    /// four-page donation backs at most two.
+    const PROBES: u64 = 16;
+    const GIB: u64 = 1 << 30;
+    let frame = crate::frame_pool::alloc().ok_or(FAIL)?;
+    let checked = cap_create_aspace(ctx.memory_base, 0, 4)
+        .map_err(|_| FAIL)
+        .and_then(|other| {
+            let drained = (1..=PROBES).any(|k| {
+                // SAFETY: `other` is an address space this test created, which
+                // runs nothing of ktest's.
+                let probe = unsafe {
+                    mem_map(
+                        frame,
+                        other,
+                        NAPOT_VA.wrapping_add(k.wrapping_mul(GIB)),
+                        0,
+                        1,
+                        MAP_WRITABLE,
+                    )
+                };
+                probe == Err(OUT_OF_MEMORY)
+            });
+            // SAFETY: as above.
+            let group = unsafe { run.map(other, NAPOT_VA, 0, NAPOT_PAGES) };
+            let none_mapped =
+                (0..NAPOT_PAGES).all(|i| aspace_query(other, napot_page(NAPOT_VA, i)).is_err());
+            let counted = cap_info_memory_mappings(run.cap, 0, NAPOT_PAGES as u64);
+            let deleted = cap_delete(other).map_err(|_| FAIL);
+            if !drained
+            {
+                return Err("mm::napot_group_map_paths: the page-table pool never drained");
+            }
+            deleted?;
+            if group != Err(OUT_OF_MEMORY) || !none_mapped || counted != Ok(0)
+            {
+                return Err(
+                    "mm::napot_group_map_paths: a whole-group map with no page-table frame left \
+                     did not fail with OutOfMemory, or left a page mapped or a frame counted",
+                );
+            }
+            Ok(())
+        });
+    // SAFETY: the address space the frame was mapped into is deleted, or was
+    // never created.
+    unsafe { crate::frame_pool::free(frame) };
+    checked
+}
+
+/// The frame map counts each page of a group as one leaf, through a partial
+/// unmap and a remap of it, and an address space's teardown releases every
+/// page of a group it maps (core/kernel/docs/memory-internals.md § Frame Map
+/// Table).
+pub fn napot_group_teardown_releases_frames(ctx: &TestContext) -> TestResult
+{
+    const CASE: &str = "mm::napot_group_teardown_releases_frames: setup failed";
+    let run = NapotRun::split(ctx, CASE)?;
+    let result = napot_teardown_case(ctx, &run);
+    let released = if cap_info_memory_mappings(run.cap, 0, NAPOT_PAGES as u64) == Ok(0)
+    {
+        run.release(ctx, CASE)
+    }
+    else
+    {
+        Err("mm::napot_group_teardown_releases_frames: the run stays mapped")
+    };
+    result?;
+    released
+}
+
+/// [`napot_group_teardown_releases_frames`]'s checks on `run`.
+fn napot_teardown_case(ctx: &TestContext, run: &NapotRun) -> TestResult
+{
+    let other = cap_create_aspace(ctx.memory_base, 0, 8).map_err(|_| NAPOT_TEARDOWN_FAIL)?;
+    let counts = napot_counts_in(run, other);
+    cap_delete(other).map_err(|_| NAPOT_TEARDOWN_FAIL)?;
+    let after = napot_mappings(run)?;
+    if counts? != [16, 15, 16] || after != 0
+    {
+        return Err(
+            "mm::napot_group_teardown_releases_frames: the counts did not follow the group \
+             (16, 15, 16, then 0 after teardown)",
+        );
+    }
+    Ok(())
+}
+
+/// [`napot_group_teardown_releases_frames`]'s error for a call that failed.
+const NAPOT_TEARDOWN_FAIL: &str = "mm::napot_group_teardown_releases_frames: a call failed";
+
+/// The user leaves naming a frame of `run`, over all its pages.
+fn napot_mappings(run: &NapotRun) -> Result<u64, &'static str>
+{
+    cap_info_memory_mappings(run.cap, 0, NAPOT_PAGES as u64).map_err(|_| NAPOT_TEARDOWN_FAIL)
+}
+
+/// Map `run` as a group in `other`, unmap one page and map it again,
+/// returning the run's mappings count after each step.
+fn napot_counts_in(run: &NapotRun, other: u64) -> Result<[u64; 3], &'static str>
+{
+    // SAFETY: `other` is an address space this test created, which runs
+    // nothing of ktest's.
+    unsafe { run.map(other, NAPOT_VA, 0, NAPOT_PAGES) }.map_err(|_| NAPOT_TEARDOWN_FAIL)?;
+    let whole = napot_mappings(run)?;
+    // SAFETY: as above.
+    unsafe { mem_unmap(other, napot_page(NAPOT_VA, 4), 1) }.map_err(|_| NAPOT_TEARDOWN_FAIL)?;
+    let partial = napot_mappings(run)?;
+    // SAFETY: as above.
+    unsafe { run.map(other, NAPOT_VA, 4, 1) }.map_err(|_| NAPOT_TEARDOWN_FAIL)?;
+    Ok([whole, partial, napot_mappings(run)?])
 }

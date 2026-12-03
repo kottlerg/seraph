@@ -21,6 +21,7 @@
 
 use core::cell::UnsafeCell;
 use core::hint::spin_loop;
+use core::marker::PhantomData;
 use core::mem::MaybeUninit;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -318,8 +319,10 @@ impl Default for ReaderSlot
 /// sees the mark: no shared hold overlaps an exclusive one. Waiting
 /// exclusive takers therefore hold off new shared takes.
 ///
-/// The slots are installed once ([`Self::install_readers`]), before the
-/// first shared take; until then the lock takes exclusive holds alone.
+/// The slots are installed once, under an exclusive hold
+/// ([`Self::install_readers`]), so every exclusive taker served after reads
+/// them; until then no shared take is made and the lock takes exclusive
+/// holds alone.
 pub struct SpinRwLock<T>
 {
     writer: TicketLock,
@@ -335,9 +338,11 @@ pub struct SpinRwLock<T>
 }
 
 // SAFETY: an exclusive guard exists only while its thread holds the ticket
-// and no shared guard exists, so a mutable reference to the value aliases no
-// other reference; shared guards, which give only shared references to
-// threads at once, are taken only when `T: Sync` (`SpinRwLock::read`);
+// and no shared guard exists, and it is `Sync` only when `T` is, so a
+// mutable reference to the value aliases no other reference and a shared one
+// reaches other threads only when `T: Sync`; shared guards, which give
+// shared references to threads at once, are taken only when `T: Sync`
+// (`SpinRwLock::read`);
 // moving the value's access between threads needs `T: Send`.
 unsafe impl<T: Send> Sync for SpinRwLock<T> {}
 
@@ -357,14 +362,22 @@ impl<T> SpinRwLock<T>
     }
 
     /// Install the slots shared takers mark ([`Self::read`]), one for each
-    /// thread that takes the lock shared.
+    /// thread that takes the lock shared. The install is made under an
+    /// exclusive hold, so it waits for any exclusive hold in flight, and
+    /// every exclusive taker served after it, ordered after it by the
+    /// ticket, scans the slots; no shared take precedes it, since a shared
+    /// take with no slots installed panics.
     ///
     /// # Errors
     /// `slots` back when slots were installed already.
     pub fn install_readers(&self, slots: &'static [ReaderSlot])
     -> Result<(), &'static [ReaderSlot]>
     {
-        self.readers.set(slots)
+        self.take_exclusive();
+        let installed = self.readers.set(slots);
+        // SAFETY: taken just above.
+        unsafe { self.release_exclusive() };
+        installed
     }
 
     /// Take the lock exclusively and reach the value through the guard,
@@ -373,7 +386,10 @@ impl<T> SpinRwLock<T>
     pub fn write(&self) -> SpinWriteGuard<'_, T>
     {
         self.take_exclusive();
-        SpinWriteGuard { lock: self }
+        SpinWriteGuard {
+            lock: self,
+            _exclusive: PhantomData,
+        }
     }
 
     /// The exclusive takes that waited, and their spin iterations, so far:
@@ -505,6 +521,9 @@ impl<T: Sync> SpinRwLock<T>
 pub struct SpinWriteGuard<'a, T>
 {
     lock: &'a SpinRwLock<T>,
+    /// Makes the guard `Sync` only when `T` is, as a `&mut T` is: a shared
+    /// reference to the guard hands out `&T`.
+    _exclusive: PhantomData<&'a mut T>,
 }
 
 impl<T> SpinWriteGuard<'_, T>
@@ -755,7 +774,10 @@ impl<T> Claim<T>
             !self.claimed.swap(true, Ordering::Acquire),
             "a value claimed twice at once"
         );
-        Claimed { claim: self }
+        Claimed {
+            claim: self,
+            _exclusive: PhantomData,
+        }
     }
 }
 
@@ -763,6 +785,9 @@ impl<T> Claim<T>
 pub struct Claimed<'a, T>
 {
     claim: &'a Claim<T>,
+    /// Makes the guard `Sync` only when `T` is, as a `&mut T` is: a shared
+    /// reference to the guard hands out `&T`.
+    _exclusive: PhantomData<&'a mut T>,
 }
 
 impl<T> Deref for Claimed<'_, T>
@@ -1426,5 +1451,60 @@ mod tests
         let l = SpinRwLock::new(0u32);
         assert!(l.install_readers(slots(1)).is_ok());
         assert!(l.install_readers(slots(1)).is_err());
+    }
+
+    /// Compiles only for a type that is not `Sync`: for a `Sync` type both
+    /// impls apply and the call's parameter is ambiguous.
+    trait AmbiguousIfSync<A>
+    {
+        fn not_sync() {}
+    }
+
+    impl<T: ?Sized> AmbiguousIfSync<()> for T {}
+
+    impl<T: ?Sized + Sync> AmbiguousIfSync<u8> for T {}
+
+    fn is_sync<T: Sync>() {}
+
+    // Defect caught: a guard that is `Sync` for a value that is not, so that
+    // threads sharing a reference to the guard reach a `Cell` at once.
+    #[test]
+    fn a_guard_is_shared_between_threads_only_when_its_value_may_be()
+    {
+        <SpinWriteGuard<'static, std::cell::Cell<u32>> as AmbiguousIfSync<_>>::not_sync();
+        <Claimed<'static, std::cell::Cell<u32>> as AmbiguousIfSync<_>>::not_sync();
+        is_sync::<SpinWriteGuard<'static, u32>>();
+        is_sync::<Claimed<'static, u32>>();
+    }
+
+    // Defect caught: an install that lands while an exclusive hold is in
+    // flight, whose taker scanned no slot, so a shared take after the install
+    // enters beside it.
+    #[test]
+    fn installing_reader_slots_waits_for_an_exclusive_hold_in_flight()
+    {
+        let l = Arc::new(SpinRwLock::new(0u32));
+        let held = l.write();
+        let (installed, started) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let setter = {
+            let (l, installed, started) =
+                (Arc::clone(&l), Arc::clone(&installed), Arc::clone(&started));
+            thread::spawn(move || {
+                started.store(true, Ordering::Release);
+                assert!(l.install_readers(slots(1)).is_ok());
+                installed.store(true, Ordering::Release);
+            })
+        };
+        await_flag(&started);
+        thread::sleep(std::time::Duration::from_millis(20));
+        assert!(!installed.load(Ordering::Acquire));
+        assert!(l.readers.get().is_none());
+        drop(held);
+        setter.join().unwrap();
+        assert!(l.readers.get().is_some());
+        assert_eq!(*l.read(0), 0);
     }
 }

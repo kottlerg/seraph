@@ -569,8 +569,9 @@ finding it set, it takes its mark back and waits for the flag to clear. Both sid
 read in sequentially consistent order, so either the shared taker sees the flag or the exclusive
 taker sees the mark, and no shared hold overlaps an exclusive one; a test runs every interleaving
 of the two protocols to check it. An exclusive take reads each installed slot, and a shared take
-writes only its own. The slots are installed once, before the first shared take; memmgr installs
-none and takes no shared hold, so each of its takes costs the ticket and the flag's two stores.
+writes only its own. The slots are installed once, under an exclusive hold, so every exclusive
+taker served after the install reads them, and a shared take before it panics; memmgr installs none
+and takes no shared hold, so each of its takes costs the ticket and the flag's two stores.
 A thread that holds G in either mode takes it again in neither.
 
 Per-process exclusion is a stripe: one of `STRIPES` (256) ticket locks

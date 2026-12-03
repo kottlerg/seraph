@@ -274,8 +274,9 @@ mod devmgr_client;
 
 pub use devmgr_client::{
     ClassCallError, ClassWatch, ReadyError, Refresh, await_device, class_name_of, decline_restart,
-    first_device, first_device_from, first_device_timeout, mint_class_send, query_device,
-    query_device_location, query_device_timeout, refresh_device, report_driver_ready, watch_class,
+    first_device, first_device_from, first_device_from_within, first_device_timeout,
+    mint_class_send, query_device, query_device_location, query_device_timeout, refresh_device,
+    report_driver_ready, watch_class, watch_class_timeout,
 };
 
 pub mod device_info_kind;

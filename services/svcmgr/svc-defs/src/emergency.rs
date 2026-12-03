@@ -115,6 +115,7 @@ mod tests
     fn a_debug_line_is_not_printed()
     {
         let held = HeldLines {
+            hang: None,
             routed_reason: 0x2000,
             bootstrap_deaths: 0,
             last_reason: 0x2000,

@@ -12,20 +12,21 @@
 //! the [`Launched`] handles; for a supervised launch [`launch`] binds
 //! the service's death observers itself, before `START_PROCESS`.
 
-use ipc::bootstrap::ServeFailure;
+use ipc::bootstrap::{RoundEnd, ServeFailure};
 use ipc::procmgr_labels;
 use registry::{Resolver, Visibility};
 use svcmgr_defs::DeathTag;
 use svcmgr_defs::class::class_publication;
-use svcmgr_defs::sink_watch::Kind;
+use svcmgr_defs::held_lines::Down;
+use svcmgr_defs::sink_watch::{Killed, Kind, SinkStart};
 
 use super::{Definition, NamespaceShape, ProvidedName, build_blob, cwd_rights};
 use crate::registry_lookup_derived;
 use crate::restart::{
     CreatedProcess, RestartCtx, StartupBlobs, bind_instance_observers, caps_death,
-    create_label_bits, destroy_partial_child, mint_core_death_recv, mint_debug_authority,
-    mint_entropy_authority, mint_pmu_authority, mint_stop_authority, start_process,
-    walk_and_create_from_file,
+    create_label_bits, destroy_partial_child, kill_hung_round, mint_core_death_recv,
+    mint_debug_authority, mint_entropy_authority, mint_pmu_authority, mint_stop_authority,
+    start_process, walk_and_create_from_file,
 };
 
 /// Outcome of a successful launch — the bits svcmgr records on the
@@ -45,6 +46,11 @@ pub struct Launched
     /// the caller routes as the service's death; `None` for a child that took
     /// them.
     pub died: Option<u64>,
+    /// A log-sink child that hung before its bootstrap request and that
+    /// procmgr did not destroy (`restart::kill_hung_sink`): the caller ends
+    /// the log sink down with no further call to procmgr
+    /// (`restart::hung_sink_down`), not routing `died`.
+    pub not_destroyed: Option<Down>,
 }
 
 /// Whether a launch is of the recognised shutdown actuator, which owns the
@@ -101,31 +107,36 @@ pub(crate) fn assemble_boot_caps(provided_recv: u64, seeds: Vec<u64>) -> Vec<u64
 /// Shared by the launch and restart paths.
 ///
 /// Each round's wait for the child's request is watched
-/// ([`ipc::bootstrap::serve_round_watched`]): every
+/// ([`ipc::bootstrap::serve_round_until`]): every
 /// [`ipc::bootstrap::WATCH_POLL_MS`] svcmgr reads the child's main thread
 /// through `thread_cap` ([`caps_death`]), so a child that dies before a
 /// request ends the serve
 /// instead of holding svcmgr's only thread, and with it every death svcmgr
 /// routes, for good. The read is svcmgr's own `cap_info`, which no other
-/// service answers. A live child that sends no request is still waited for.
+/// service answers. Then `deadline_ns`, svcmgr's monotonic time, is read: a
+/// live child that has sent no request by then ends the serve
+/// ([`RoundEnd::Stopped`]), and with no deadline it is waited for. svcmgr
+/// gives the log sink's kill deadline (`SinkStart::kill_deadline_ns`), and
+/// no other service a deadline.
 ///
 /// # Errors
-/// The [`ServeFailure`] of the first round that fails: the child's death,
-/// or the round's refusal; the caps of the rounds after it are still the
-/// caller's.
+/// The [`RoundEnd`] of the first round that fails: the child's death, the
+/// round's refusal, or the deadline passed; the caps of the rounds after it
+/// are still the caller's.
 pub(crate) fn serve_boot_slots(
     ctx: &RestartCtx,
     child_badge: u64,
     thread_cap: u64,
     slots: &[u64],
-) -> Result<(), ServeFailure>
+    deadline_ns: Option<u64>,
+) -> Result<(), RoundEnd<()>>
 {
     let rounds = ipc::bootstrap::slot_round_count(slots.len());
     for (k, packed) in ipc::bootstrap::slot_rounds(slots).enumerate()
     {
         // SAFETY: `ctx.ipc_buf` is the registered IPC buffer.
         unsafe {
-            ipc::bootstrap::serve_round_watched(
+            ipc::bootstrap::serve_round_until(
                 ctx.bootstrap_ep,
                 child_badge,
                 ctx.ipc_buf,
@@ -134,6 +145,11 @@ pub(crate) fn serve_boot_slots(
                 &[packed.presence()],
                 ipc::bootstrap::WATCH_POLL_MS,
                 || caps_death(thread_cap, 0),
+                || {
+                    deadline_ns
+                        .is_some_and(|at| crate::now_ns() >= at)
+                        .then_some(())
+                },
             )
         }?;
     }
@@ -564,10 +580,39 @@ fn launch_created(
         return None;
     }
 
-    let died = match serve_boot_slots(ctx, created.child_badge, created.thread_cap, &boot_caps)
+    // The log sink's round ends at its kill deadline (`SinkStart::kill_deadline_ns`).
+    let sink = def
+        .log_sink
+        .then(|| SinkStart::new(Kind::Launch, created_ns));
+    let deadline_ns = sink.and_then(|start| start.kill_deadline_ns());
+    let mut process_handle = created.process_handle;
+    let mut not_destroyed = None;
+    let died = match serve_boot_slots(
+        ctx,
+        created.child_badge,
+        created.thread_cap,
+        &boot_caps,
+        deadline_ns,
+    )
     {
         Ok(()) => None,
-        Err(ServeFailure::ChildDied(exit_reason)) =>
+        Err(RoundEnd::Stopped(())) =>
+        {
+            // The log sink hung before its bootstrap request. A destroy
+            // procmgr did not make ends the log sink down.
+            delete_caps(&boot_caps);
+            let start = SinkStart::new(Kind::Launch, created_ns);
+            match kill_hung_round(&def.name, start, &mut process_handle, ctx, registry)
+            {
+                Killed::Route { exit_reason } => Some(exit_reason),
+                Killed::Down(down) =>
+                {
+                    not_destroyed = Some(down);
+                    Some(syscall_abi::EXIT_KILLED)
+                }
+            }
+        }
+        Err(RoundEnd::Failed(ServeFailure::ChildDied(exit_reason))) =>
         {
             // The caps of the rounds not served are still svcmgr's (deleting
             // a transferred slot is a no-op). The dead child is the caller's
@@ -577,7 +622,7 @@ fn launch_created(
             delete_caps(&boot_caps);
             Some(exit_reason)
         }
-        Err(ServeFailure::Refused(_)) =>
+        Err(RoundEnd::Failed(ServeFailure::Refused(_))) =>
         {
             std::os::seraph::log!(warn: "launch {}: bootstrap serve failed", def.name);
             // The started child is blocked in its bootstrap request; destroy
@@ -604,10 +649,11 @@ fn launch_created(
 
     Some(Launched {
         thread_cap: created.thread_cap,
-        process_handle: created.process_handle,
+        process_handle,
         provided_endpoint,
         node_handle: created.node_handle,
         died,
+        not_destroyed,
     })
 }
 

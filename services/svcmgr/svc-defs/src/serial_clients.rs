@@ -30,7 +30,7 @@ use crate::Definition;
 /// ([`RELEASE_RETRY_BUDGET_US`]) and the call of its last attempt, which may
 /// start just before the budget ends, and the pull that follows an unanswered
 /// release (`logd_codec::handover::run_rounds`).
-const HANDOVER_ATTEMPTS_MS: u64 =
+pub(crate) const HANDOVER_ATTEMPTS_MS: u64 =
     3 * HANDOVER_CALL_TIMEOUT_MS as u64 + RELEASE_RETRY_BUDGET_US / 1000;
 
 /// The bound, in milliseconds, on svcmgr's wait for the log sink's signal that

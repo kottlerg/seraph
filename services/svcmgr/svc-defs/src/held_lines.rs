@@ -19,7 +19,7 @@ use ipc::stream_labels::{
 };
 
 use crate::memory_wait::{Waited, WaitedLine};
-use crate::sink_watch::NotOpenLine;
+use crate::sink_watch::{Hang, HungLine, NotOpenLine};
 
 /// One line svcmgr writes of a death, a restart decision, or the log sink's
 /// start.
@@ -69,6 +69,12 @@ pub enum Line<'a>
     {
         service: &'a str
     },
+    /// The log sink's restart was given up: procmgr did not answer the
+    /// destroy of its hung instance within its bound, or refused it.
+    NotDestroyed
+    {
+        service: &'a str, answered: bool
+    },
     /// A critical service is down for good: svcmgr starts the graceful
     /// shutdown.
     Unrecoverable
@@ -84,6 +90,8 @@ pub enum Line<'a>
     /// A restarted log sink did not open its gate within its bound
     /// ([`NotOpenLine`]).
     NotOpen(NotOpenLine<'a>),
+    /// svcmgr killed a hung log-sink instance ([`HungLine`]).
+    Hung(HungLine<'a>),
 }
 
 impl Line<'_>
@@ -120,9 +128,10 @@ impl Line<'_>
             Self::BootstrapDeaths { .. }
             | Self::Waited(_)
             | Self::NoPath { .. }
-            | Self::GivenUp { .. } => LEVEL_WARN,
+            | Self::GivenUp { .. }
+            | Self::NotDestroyed { .. } => LEVEL_WARN,
             Self::Restarting { .. } => LEVEL_DEBUG,
-            Self::Unrecoverable { .. } | Self::NotOpen(_) => LEVEL_ERROR,
+            Self::Unrecoverable { .. } | Self::NotOpen(_) | Self::Hung(_) => LEVEL_ERROR,
         }
     }
 }
@@ -153,6 +162,11 @@ impl fmt::Display for Line<'_>
             Self::NoPath { service } => write!(f, "restart {service}: no vfs_path"),
             Self::BudgetSpent { service, .. } => write!(f, "restart budget spent: {service}"),
             Self::GivenUp { service } => write!(f, "restart of {service} given up: create failed"),
+            Self::NotDestroyed { service, answered } =>
+            {
+                let how = if *answered { "refused" } else { "unanswered" };
+                write!(f, "restart of {service} given up: destroy {how}")
+            }
             Self::Unrecoverable { service } =>
             {
                 write!(
@@ -162,6 +176,7 @@ impl fmt::Display for Line<'_>
             }
             Self::Down { service, .. } => write!(f, "service down: {service}"),
             Self::NotOpen(line) => line.fmt(f),
+            Self::Hung(line) => line.fmt(f),
         }
     }
 }
@@ -179,6 +194,13 @@ pub enum Down
     /// Its restart's create failed and the restart was not retried, or its
     /// retries ended.
     GivenUp,
+    /// procmgr did not destroy its hung instance: no answer within the
+    /// destroy's bound (`answered` false), or a refusal
+    /// (`crate::sink_watch::Destroy`).
+    NotDestroyed
+    {
+        answered: bool
+    },
 }
 
 /// A service as the lines of its permanent death name it: its name, and
@@ -214,6 +236,10 @@ impl Down
                 critical,
             },
             Self::GivenUp => Line::GivenUp { service: name },
+            Self::NotDestroyed { answered } => Line::NotDestroyed {
+                service: name,
+                answered,
+            },
         }
     }
 
@@ -238,12 +264,14 @@ impl Down
 }
 
 /// The facts of a log sink's death that svcmgr holds until a next instance
-/// runs: the routed death's reason, the instances that died during their
+/// runs: the hang svcmgr killed an instance for since the routed death, if
+/// it did; the routed death's reason, the instances that died during their
 /// bootstrap since, the last one's reason, and what the memory wait that made
 /// the restart reports of itself, if one did.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct HeldLines
 {
+    pub hang: Option<Hang>,
     pub routed_reason: u64,
     pub bootstrap_deaths: u32,
     pub last_reason: u64,
@@ -251,15 +279,16 @@ pub struct HeldLines
 }
 
 /// The most lines [`HeldLines`] gives for one outcome.
-pub const HELD_LINES_MAX: usize = 6;
+pub const HELD_LINES_MAX: usize = 7;
 
 impl HeldLines
 {
-    /// The lines of the death itself, then of the bootstrap deaths and the
-    /// wait when there were any.
-    fn death<'a>(&self, service: &'a str) -> [Option<Line<'a>>; 4]
+    /// The line of the hang when there was one, the lines of the death
+    /// itself, then of the bootstrap deaths and the wait when there were any.
+    fn death<'a>(&self, service: &'a str) -> [Option<Line<'a>>; 5]
     {
         [
+            self.hang.map(|hang| Line::Hung(HungLine { service, hang })),
             Some(Line::Died { service }),
             Some(Line::ExitReason {
                 exit_reason: self.routed_reason,
@@ -289,12 +318,13 @@ impl HeldLines
         attempt: u32,
     ) -> impl Iterator<Item = Line<'a>> + use<'a>
     {
-        let [a, b, c, d] = self.death(service);
+        let [hung, died, reason, bootstrap, waited] = self.death(service);
         [
-            a,
-            b,
-            c,
-            d,
+            hung,
+            died,
+            reason,
+            bootstrap,
+            waited,
             Some(Line::Restarting { service, attempt }),
             None,
         ]
@@ -310,12 +340,13 @@ impl HeldLines
         down: Down,
     ) -> impl Iterator<Item = Line<'a>> + use<'a>
     {
-        let [a, b, c, d] = self.death(service.name);
+        let [hung, died, reason, bootstrap, waited] = self.death(service.name);
         [
-            a,
-            b,
-            c,
-            d,
+            hung,
+            died,
+            reason,
+            bootstrap,
+            waited,
             Some(down.line(service)),
             Some(down.last_line(service)),
         ]
@@ -329,6 +360,7 @@ mod tests
 {
     use super::*;
     use crate::memory_wait::CreateFailure;
+    use crate::sink_watch::Reached;
 
     const KILLED: u64 = 0x2000;
     const FAULT: u64 = 0x1_0000_0003;
@@ -339,6 +371,7 @@ mod tests
     }
 
     const HELD: HeldLines = HeldLines {
+        hang: None,
         routed_reason: KILLED,
         bootstrap_deaths: 0,
         last_reason: KILLED,
@@ -462,6 +495,11 @@ mod tests
     fn no_outcome_gives_more_than_the_maximum()
     {
         let full = HeldLines {
+            hang: Some(Hang {
+                reached: Reached::Owner,
+                after_ms: 12_000,
+                destroy_ms: Some(3),
+            }),
             bootstrap_deaths: 1,
             waited: Some(Waited {
                 timed_retries: 1,
@@ -488,5 +526,59 @@ mod tests
     {
         assert!(!Down::Policy.lost());
         assert!(Down::NoPath.lost() && Down::BudgetSpent.lost() && Down::GivenUp.lost());
+        assert!(Down::NotDestroyed { answered: false }.lost());
+    }
+
+    #[test]
+    fn a_hang_comes_first_in_the_held_lines()
+    {
+        let held = HeldLines {
+            hang: Some(Hang {
+                reached: Reached::Round,
+                after_ms: 12_001,
+                destroy_ms: Some(3),
+            }),
+            ..HELD
+        };
+        assert_eq!(
+            texts(held.restarted("logd", 1)),
+            [
+                (
+                    LEVEL_ERROR,
+                    "log sink hung: logd reached=round after=12001 ms destroy=3 ms".to_owned()
+                ),
+                (LEVEL_INFO, "service died: logd".to_owned()),
+                (LEVEL_INFO, "  exit_reason=0x0000000000002000".to_owned()),
+                (LEVEL_DEBUG, "restarting logd, attempt 1".to_owned()),
+            ]
+        );
+        assert_eq!(held.died("logd").count(), 3);
+    }
+
+    #[test]
+    fn a_destroy_not_made_ends_with_its_line()
+    {
+        let service = Service {
+            name: "logd",
+            critical: true,
+        };
+        let line = |answered| {
+            let down = Down::NotDestroyed { answered };
+            (down.line(service).level(), down.line(service).to_string())
+        };
+        assert_eq!(
+            line(false),
+            (
+                LEVEL_WARN,
+                "restart of logd given up: destroy unanswered".to_owned()
+            )
+        );
+        assert_eq!(
+            line(true),
+            (
+                LEVEL_WARN,
+                "restart of logd given up: destroy refused".to_owned()
+            )
+        );
     }
 }

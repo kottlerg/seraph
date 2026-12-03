@@ -8,26 +8,67 @@
 //! the instance signals on the log-sink open Notification
 //! (`logd_codec::sink_open`). From it svcmgr names the step an instance
 //! reached ([`Reached`]), logs the time to each step once the gate opens
-//! ([`SinkStart::times`]), and watches a restarted instance that has no
-//! handover source for its gate ([`SinkStart::poll`]): one that has not
-//! opened it within [`SINK_OPEN_BOUND_MS`] of its round is reported on the
-//! console once, with the step it reached
-//! (`services/svcmgr/docs/restart-protocol.md` § Log sink start and emergency print).
+//! ([`SinkStart::times`]), and keeps two deadlines ([`SinkStart::poll`]):
+//!
+//! - **The report:** a restarted instance that has no handover source and has
+//!   not opened its gate within [`SINK_OPEN_BOUND_MS`] of its round is
+//!   reported on the console once, with the step it reached.
+//! - **The kill:** an instance of any kind whose start stops advancing is
+//!   killed as hung ([`SinkStart::kill_deadline_ns`]): at its last step plus
+//!   [`SINK_STEP_BOUND_MS`], and at its creation plus [`SINK_START_CAP_MS`]
+//!   at the latest. svcmgr's destroy of it is bounded by
+//!   [`SINK_DESTROY_BOUND_MS`], and what follows is [`Destroy::killed`].
+//!
+//! The rules are `services/svcmgr/docs/restart-protocol.md` § Log sink start
+//! and emergency print, and § Hung log sink.
 //!
 //! A time is the one at which svcmgr read the bit, not the one at which the
 //! instance sent it: bits sent between two reads are read together.
 
 use core::fmt;
 
+use ipc::procmgr_errors;
 use logd_codec::sink_open::{CONSOLE_WRITERS_OPEN, GATE_OPEN, OWNER_STARTED};
+use syscall_abi::{EXIT_KILLED, SyscallError};
 
-use crate::serial_clients::SINK_OPEN_BOUND_MS;
+use crate::held_lines::Down;
+use crate::serial_clients::{HANDOVER_ATTEMPTS_MS, SINK_OPEN_BOUND_MS};
 
 /// Nanoseconds per millisecond.
 const NS_PER_MS: u64 = 1_000_000;
 
 /// [`SINK_OPEN_BOUND_MS`] in nanoseconds.
 const SINK_OPEN_BOUND_NS: u64 = SINK_OPEN_BOUND_MS * NS_PER_MS;
+
+/// The longest, in milliseconds, a log-sink instance's start stays at one
+/// step before svcmgr kills it as hung: from its creation, or from the last
+/// step svcmgr read, to the next ([`SinkStart::kill_deadline_ns`]). A tuning
+/// bound, twice the worst healthy step measured under load and at least the
+/// [`HANDOVER_ATTEMPTS_MS`] the writers step of an instance with a handover
+/// source may take (docs/limits.md).
+pub const SINK_STEP_BOUND_MS: u64 = 12_000;
+
+/// The longest, in milliseconds, from a log-sink instance's creation to its
+/// gate before svcmgr kills it as hung, however its start advances. Set by
+/// the restart budget: `RESTART_BURST` kills, each this cap, the emergency
+/// print's bound, [`SINK_DESTROY_BOUND_MS`] and the worst create, fit in one
+/// `RESTART_WINDOW_NS`, so a hang that persists ends the log sink down
+/// (docs/limits.md).
+pub const SINK_START_CAP_MS: u64 = 13_000;
+
+/// The bound, in milliseconds, on svcmgr's `DESTROY_PROCESS` of a hung
+/// log-sink instance ([`Destroy`]). A tuning bound above the measured destroy
+/// times (docs/limits.md).
+pub const SINK_DESTROY_BOUND_MS: u32 = 2_000;
+
+const _: () = assert!(SINK_STEP_BOUND_MS >= HANDOVER_ATTEMPTS_MS);
+const _: () = assert!(SINK_STEP_BOUND_MS <= SINK_START_CAP_MS);
+
+/// [`SINK_STEP_BOUND_MS`] in nanoseconds.
+const SINK_STEP_BOUND_NS: u64 = SINK_STEP_BOUND_MS * NS_PER_MS;
+
+/// [`SINK_START_CAP_MS`] in nanoseconds.
+const SINK_START_CAP_NS: u64 = SINK_START_CAP_MS * NS_PER_MS;
 
 /// How svcmgr started a log-sink instance.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -93,23 +134,55 @@ impl Reached
     }
 }
 
-/// Where svcmgr's watch of a restarted log sink's gate stands
+/// Where svcmgr's watch of a log-sink instance's start stands
 /// ([`SinkStart::poll`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Watch
 {
-    /// Nothing to wait for: the instance is not watched, its gate is open, or
-    /// the report was made.
+    /// Nothing to wait for: the gate is open, or the report and the kill are
+    /// each made or not owed.
     Idle,
     /// The main loop waits at most `ms` milliseconds, at least 1.
     Wait
     {
         ms: u64
     },
-    /// The bound passed with the gate closed as far as svcmgr has read: read
+    /// A deadline passed with the gate closed as far as svcmgr has read: read
     /// the open Notification, pass its bits to [`SinkStart::on_bits`], then
-    /// call [`SinkStart::report`].
+    /// call [`SinkStart::due`].
     Due,
+}
+
+/// What a deadline that passed owes ([`SinkStart::due`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Due
+{
+    /// The report of a restarted instance whose gate is still closed
+    /// ([`NotOpenLine`]), with the step it reached.
+    Report(Reached),
+    /// The kill of a hung instance ([`Kill`]).
+    Kill(Kill),
+}
+
+/// The kill of a hung log-sink instance: its hang, and whether svcmgr prints
+/// it ([`HungLine`]) before its destroy, which takes the instance's retained
+/// lines with it: when the report was not made.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Kill
+{
+    pub hang: Hang,
+    pub print: bool,
+}
+
+/// A hung log-sink instance as svcmgr names it: the step it reached, the
+/// milliseconds from its creation to the kill, and once svcmgr has destroyed
+/// it, the milliseconds procmgr took to answer the destroy.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Hang
+{
+    pub reached: Reached,
+    pub after_ms: u64,
+    pub destroy_ms: Option<u64>,
 }
 
 /// The milliseconds from an instance's creation to each step svcmgr has read,
@@ -200,6 +273,99 @@ impl fmt::Display for NotOpenLine<'_>
     }
 }
 
+/// svcmgr's line when it kills a hung log-sink instance:
+/// `log sink hung: <service> reached=<step> after=<ms> ms`, and
+/// ` destroy=<ms> ms` after it once procmgr answered the destroy.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct HungLine<'a>
+{
+    pub service: &'a str,
+    pub hang: Hang,
+}
+
+impl fmt::Display for HungLine<'_>
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result
+    {
+        write!(
+            f,
+            "log sink hung: {} reached={} after={} ms",
+            self.service,
+            self.hang.reached.name(),
+            self.hang.after_ms
+        )?;
+        match self.hang.destroy_ms
+        {
+            Some(ms) => write!(f, " destroy={ms} ms"),
+            None => Ok(()),
+        }
+    }
+}
+
+/// How procmgr answered svcmgr's `DESTROY_PROCESS` of a hung log-sink
+/// instance, bounded by [`SINK_DESTROY_BOUND_MS`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Destroy
+{
+    /// procmgr destroyed the process.
+    Answered,
+    /// No answer within the bound.
+    Unanswered,
+    /// procmgr refused the destroy, the call failed otherwise, or svcmgr
+    /// could not call procmgr.
+    Refused,
+}
+
+/// What svcmgr does once it has killed, or tried to kill, a hung log-sink
+/// instance ([`Destroy::killed`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Killed
+{
+    /// Route the instance's death with `exit_reason` through the restart
+    /// protocol.
+    Route
+    {
+        exit_reason: u64
+    },
+    /// End the log sink down for `Down`, with no further call to procmgr:
+    /// a procmgr that did not destroy the instance cannot be relied on to
+    /// create the next.
+    Down(Down),
+}
+
+impl Destroy
+{
+    /// The destroy as svcmgr read it: `None` when svcmgr could not call
+    /// procmgr (the substrate is down, or svcmgr holds no process handle of
+    /// the instance), else the call's reply label or its error.
+    #[must_use]
+    pub const fn read(call: Option<Result<u64, i64>>) -> Self
+    {
+        match call
+        {
+            Some(Ok(label)) if label == procmgr_errors::SUCCESS => Self::Answered,
+            Some(Err(e)) if e == SyscallError::WouldBlock as i64 => Self::Unanswered,
+            _ => Self::Refused,
+        }
+    }
+
+    /// What follows the destroy: an answered one routes the death as
+    /// `EXIT_KILLED`, as any death is routed; an unanswered or refused one
+    /// ends the log sink down.
+    #[must_use]
+    pub const fn killed(self) -> Killed
+    {
+        match self
+        {
+            Self::Answered => Killed::Route {
+                exit_reason: EXIT_KILLED,
+            },
+            Self::Unanswered => Killed::Down(Down::NotDestroyed { answered: false }),
+            Self::Refused => Killed::Down(Down::NotDestroyed { answered: true }),
+        }
+    }
+}
+
 /// svcmgr's record of one log-sink instance's start, on its monotonic clock
 /// in nanoseconds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -211,8 +377,20 @@ pub struct SinkStart
     owner_ns: Option<u64>,
     writers_ns: Option<u64>,
     gate_ns: Option<u64>,
-    /// The watch's report was made.
+    /// The watch's report was made, or is owed no more.
     reported: bool,
+    /// The kill was due and taken.
+    killed: bool,
+}
+
+/// The later of `last` and `at`, `last` when `at` is `None`.
+const fn later(last: u64, at: Option<u64>) -> u64
+{
+    match at
+    {
+        Some(at) if at > last => at,
+        _ => last,
+    }
 }
 
 /// `at` as the milliseconds since `from`, rounded up.
@@ -239,6 +417,7 @@ impl SinkStart
             writers_ns: None,
             gate_ns: None,
             reported: false,
+            killed: false,
         }
     }
 
@@ -317,23 +496,72 @@ impl SinkStart
         }
     }
 
-    /// Where the watch of the instance's gate stands at `now_ns`. Only a
-    /// [`Kind::Restart`] instance whose round was served is watched; its
-    /// deadline is [`SINK_OPEN_BOUND_MS`] after the round. The report comes
-    /// once: after [`SinkStart::report`] has made it the watch is idle.
-    #[must_use]
-    pub const fn poll(&self, now_ns: u64) -> Watch
+    /// The report's deadline: [`SINK_OPEN_BOUND_MS`] after the round of a
+    /// [`Kind::Restart`] instance; `None` for another kind, before the round,
+    /// and once the gate is open or the report made.
+    const fn report_deadline_ns(&self) -> Option<u64>
     {
         let Some(round_ns) = self.round_ns
         else
         {
-            return Watch::Idle;
+            return None;
         };
         if !matches!(self.kind, Kind::Restart) || self.gate_ns.is_some() || self.reported
         {
-            return Watch::Idle;
+            return None;
         }
-        let deadline_ns = round_ns.saturating_add(SINK_OPEN_BOUND_NS);
+        Some(round_ns.saturating_add(SINK_OPEN_BOUND_NS))
+    }
+
+    /// The time the instance's start last advanced: its creation, its round,
+    /// or the read of its last step bit.
+    const fn last_step_ns(&self) -> u64
+    {
+        later(
+            later(later(self.created_ns, self.round_ns), self.owner_ns),
+            self.writers_ns,
+        )
+    }
+
+    /// The kill's deadline, for every kind: the earlier of the last step
+    /// plus [`SINK_STEP_BOUND_MS`] and the creation plus
+    /// [`SINK_START_CAP_MS`]; `None` once the gate is open or the kill taken.
+    /// A start that advances is so killed only at the cap, and one stuck at a
+    /// step one step bound after it reached it. Before the round it bounds
+    /// svcmgr's bootstrap round of the instance.
+    #[must_use]
+    pub const fn kill_deadline_ns(&self) -> Option<u64>
+    {
+        if self.gate_ns.is_some() || self.killed
+        {
+            return None;
+        }
+        let step = self.last_step_ns().saturating_add(SINK_STEP_BOUND_NS);
+        let cap = self.created_ns.saturating_add(SINK_START_CAP_NS);
+        Some(if step < cap { step } else { cap })
+    }
+
+    /// Where the watch of the instance's start stands at `now_ns`: the
+    /// earlier of the report's deadline and the kill's.
+    #[must_use]
+    pub const fn poll(&self, now_ns: u64) -> Watch
+    {
+        let deadline_ns = match (self.report_deadline_ns(), self.kill_deadline_ns())
+        {
+            (Some(report), Some(kill)) =>
+            {
+                if report < kill
+                {
+                    report
+                }
+                else
+                {
+                    kill
+                }
+            }
+            (Some(at), None) | (None, Some(at)) => at,
+            (None, None) => return Watch::Idle,
+        };
         if now_ns >= deadline_ns
         {
             return Watch::Due;
@@ -344,20 +572,45 @@ impl SinkStart
         }
     }
 
-    /// After a [`Watch::Due`], once svcmgr has read the open Notification
-    /// and passed its bits to [`SinkStart::on_bits`]: the step to report
-    /// when the gate is still closed at `now_ns`, the report then made and the
-    /// watch idle from now on; `None` when that read opened the gate or the
-    /// watch is not due. A gate bit the instance sent before the deadline,
-    /// while svcmgr was busy, so cancels the report.
-    pub const fn report(&mut self, now_ns: u64) -> Option<Reached>
+    /// The instance as hung at `now_ns`: the step it reached, and the time
+    /// since its creation.
+    #[must_use]
+    pub const fn hang(&self, now_ns: u64) -> Hang
     {
-        if !matches!(self.poll(now_ns), Watch::Due)
-        {
-            return None;
+        Hang {
+            reached: self.reached(),
+            after_ms: now_ns.saturating_sub(self.created_ns).div_ceil(NS_PER_MS),
+            destroy_ms: None,
         }
-        self.reported = true;
-        Some(self.reached())
+    }
+
+    /// After a [`Watch::Due`], once svcmgr has read the open Notification
+    /// and passed its bits to [`SinkStart::on_bits`]: what is owed at
+    /// `now_ns`, then recorded as made; `None` when that read opened the
+    /// gate or nothing is due. The kill comes before the report when both are
+    /// due, and carries the print when the report was not made. A gate bit
+    /// the instance sent before a deadline, while svcmgr was busy, so cancels
+    /// the report and the kill. Each is made once.
+    pub const fn due(&mut self, now_ns: u64) -> Option<Due>
+    {
+        if let Some(kill) = self.kill_deadline_ns()
+            && now_ns >= kill
+        {
+            self.killed = true;
+            let print = !self.reported;
+            self.reported = true;
+            return Some(Due::Kill(Kill {
+                hang: self.hang(now_ns),
+                print,
+            }));
+        }
+        if let Some(report) = self.report_deadline_ns()
+            && now_ns >= report
+        {
+            self.reported = true;
+            return Some(Due::Report(self.reached()));
+        }
+        None
     }
 }
 
@@ -428,21 +681,34 @@ mod tests
     }
 
     #[test]
-    fn only_a_restart_with_no_handover_source_is_watched()
+    fn only_a_restart_with_no_handover_source_is_reported()
     {
         for kind in [Kind::Launch, Kind::HandoverRestart]
         {
             let mut start = SinkStart::new(kind, 0);
             start.round_served(0);
-            assert_eq!(start.poll(SINK_OPEN_BOUND_NS + MS), Watch::Idle);
+            assert_eq!(
+                start.poll(SINK_OPEN_BOUND_NS + MS),
+                Watch::Wait {
+                    ms: SINK_STEP_BOUND_MS - SINK_OPEN_BOUND_MS - 1
+                },
+                "only the kill's deadline is armed"
+            );
+            assert_eq!(start.due(SINK_OPEN_BOUND_NS + MS), None);
         }
     }
 
     #[test]
-    fn the_watch_starts_at_the_round()
+    fn the_report_starts_at_the_round()
     {
         let start = SinkStart::new(Kind::Restart, 0);
-        assert_eq!(start.poll(SINK_OPEN_BOUND_NS * 4), Watch::Idle);
+        assert_eq!(
+            start.poll(SINK_OPEN_BOUND_NS),
+            Watch::Wait {
+                ms: SINK_STEP_BOUND_MS - SINK_OPEN_BOUND_MS
+            },
+            "before the round, only the kill's deadline is armed"
+        );
         let mut start = start;
         start.round_served(2 * MS);
         assert_eq!(
@@ -464,9 +730,18 @@ mod tests
         start.round_served(0);
         let _ = start.on_bits(OWNER_STARTED, MS);
         assert_eq!(start.poll(SINK_OPEN_BOUND_NS), Watch::Due);
-        assert_eq!(start.report(SINK_OPEN_BOUND_NS), Some(Reached::Owner));
-        assert_eq!(start.poll(SINK_OPEN_BOUND_NS + MS), Watch::Idle);
-        assert_eq!(start.report(SINK_OPEN_BOUND_NS + MS), None);
+        assert_eq!(
+            start.due(SINK_OPEN_BOUND_NS),
+            Some(Due::Report(Reached::Owner))
+        );
+        // The kill's deadline stays armed.
+        assert_eq!(
+            start.poll(SINK_OPEN_BOUND_NS + MS),
+            Watch::Wait {
+                ms: SINK_STEP_BOUND_MS - SINK_OPEN_BOUND_MS
+            }
+        );
+        assert_eq!(start.due(SINK_OPEN_BOUND_NS + MS), None);
     }
 
     // The defect caught (PR #1943's review): the watch reported the step from
@@ -481,7 +756,7 @@ mod tests
         let _ = start.on_bits(OWNER_STARTED, MS);
         assert_eq!(start.poll(SINK_OPEN_BOUND_NS + MS), Watch::Due);
         assert!(start.on_bits(CONSOLE_WRITERS_OPEN | GATE_OPEN, SINK_OPEN_BOUND_NS + MS));
-        assert_eq!(start.report(SINK_OPEN_BOUND_NS + MS), None);
+        assert_eq!(start.due(SINK_OPEN_BOUND_NS + MS), None);
         assert_eq!(start.poll(SINK_OPEN_BOUND_NS + 2 * MS), Watch::Idle);
     }
 
@@ -489,10 +764,13 @@ mod tests
     fn no_report_before_the_deadline()
     {
         let mut start = SinkStart::new(Kind::Restart, 0);
-        assert_eq!(start.report(SINK_OPEN_BOUND_NS), None);
+        assert_eq!(start.due(SINK_OPEN_BOUND_NS), None);
         start.round_served(0);
-        assert_eq!(start.report(SINK_OPEN_BOUND_NS - 1), None);
-        assert_eq!(start.report(SINK_OPEN_BOUND_NS), Some(Reached::Round));
+        assert_eq!(start.due(SINK_OPEN_BOUND_NS - 1), None);
+        assert_eq!(
+            start.due(SINK_OPEN_BOUND_NS),
+            Some(Due::Report(Reached::Round))
+        );
     }
 
     #[test]
@@ -555,5 +833,262 @@ mod tests
         assert_eq!(OWNER_STARTED & GATE_OPEN, 0);
         assert_eq!(CONSOLE_WRITERS_OPEN & GATE_OPEN, 0);
         assert!(Reached::Created < Reached::Round && Reached::Writers < Reached::Gate);
+    }
+
+    const STEP: u64 = SINK_STEP_BOUND_NS;
+    const CAP: u64 = SINK_START_CAP_NS;
+
+    /// The hang of an instance that reached `reached`, killed `after_ns`
+    /// after its creation at 0.
+    const fn hang(reached: Reached, after_ns: u64) -> Hang
+    {
+        Hang {
+            reached,
+            after_ms: after_ns.div_ceil(MS),
+            destroy_ms: None,
+        }
+    }
+
+    /// The kill of [`hang`] that prints.
+    const fn kill(reached: Reached, after_ns: u64) -> Due
+    {
+        Due::Kill(Kill {
+            hang: hang(reached, after_ns),
+            print: true,
+        })
+    }
+
+    /// The kill of [`hang`] that does not print: the report was made.
+    const fn kill_reported(reached: Reached, after_ns: u64) -> Due
+    {
+        Due::Kill(Kill {
+            hang: hang(reached, after_ns),
+            print: false,
+        })
+    }
+
+    // The defect caught (#1896): a log-sink instance that hung before its
+    // gate held the log endpoint for the rest of the boot, since svcmgr acted
+    // only on its death.
+    #[test]
+    fn a_start_stuck_at_each_step_is_killed_one_step_bound_after_it()
+    {
+        // The step reached, and the bits that bring the instance there 1 ms
+        // after its round at 1 ms.
+        for (reached, bits) in [
+            (Reached::Round, 0),
+            (Reached::Owner, OWNER_STARTED),
+            (Reached::Writers, OWNER_STARTED | CONSOLE_WRITERS_OPEN),
+        ]
+        {
+            for kind in [Kind::Launch, Kind::HandoverRestart, Kind::Restart]
+            {
+                let mut start = SinkStart::new(kind, 0);
+                start.round_served(MS);
+                let _ = start.on_bits(bits, 2 * MS);
+                let at = if bits == 0 { MS } else { 2 * MS } + STEP;
+                assert_eq!(
+                    start.kill_deadline_ns(),
+                    Some(at),
+                    "{kind:?} at {reached:?}"
+                );
+                if kind == Kind::Restart
+                {
+                    let _ = start.due(SINK_OPEN_BOUND_NS + MS);
+                }
+                assert_eq!(start.due(at - 1), None);
+                assert_eq!(start.poll(at - 1), Watch::Wait { ms: 1 });
+                assert_eq!(start.poll(at), Watch::Due);
+                assert_eq!(
+                    start.due(at),
+                    if kind == Kind::Restart
+                    {
+                        Some(kill_reported(reached, at))
+                    }
+                    else
+                    {
+                        Some(kill(reached, at))
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_start_stuck_before_its_round_is_killed_one_step_bound_after_its_creation()
+    {
+        let mut start = SinkStart::new(Kind::Restart, 5 * MS);
+        assert_eq!(start.kill_deadline_ns(), Some(5 * MS + STEP));
+        assert_eq!(
+            start.due(5 * MS + STEP),
+            Some(Due::Kill(Kill {
+                hang: Hang {
+                    reached: Reached::Created,
+                    after_ms: SINK_STEP_BOUND_MS,
+                    destroy_ms: None,
+                },
+                print: true,
+            }))
+        );
+    }
+
+    #[test]
+    fn a_start_that_advances_is_killed_at_the_cap()
+    {
+        let mut start = SinkStart::new(Kind::Launch, 0);
+        // Each step comes just inside the step bound of the last.
+        start.round_served(STEP - MS);
+        let _ = start.on_bits(OWNER_STARTED, CAP - MS);
+        assert_eq!(start.kill_deadline_ns(), Some(CAP));
+        assert_eq!(start.due(CAP - 1), None);
+        assert_eq!(start.due(CAP), Some(kill(Reached::Owner, CAP)));
+    }
+
+    #[test]
+    fn the_kill_prints_only_when_the_report_was_not_made()
+    {
+        // Reported at the round's bound: the kill does not print again.
+        let mut start = SinkStart::new(Kind::Restart, 0);
+        start.round_served(0);
+        assert_eq!(
+            start.due(SINK_OPEN_BOUND_NS),
+            Some(Due::Report(Reached::Round))
+        );
+        assert_eq!(start.due(STEP), Some(kill_reported(Reached::Round, STEP)));
+
+        // A report and a kill due at once: the kill, which prints.
+        let mut start = SinkStart::new(Kind::Restart, 0);
+        start.round_served(CAP - SINK_OPEN_BOUND_NS);
+        assert_eq!(start.due(CAP), Some(kill(Reached::Round, CAP)));
+        assert_eq!(
+            start.due(CAP + MS),
+            None,
+            "the report is not made after the kill"
+        );
+    }
+
+    #[test]
+    fn the_kill_is_made_once_and_ends_the_watch()
+    {
+        let mut start = SinkStart::new(Kind::Launch, 0);
+        assert_eq!(start.due(STEP), Some(kill(Reached::Created, STEP)));
+        assert_eq!(start.kill_deadline_ns(), None);
+        assert_eq!(start.poll(CAP * 2), Watch::Idle);
+        assert_eq!(start.due(CAP * 2), None);
+    }
+
+    // The read at the deadline comes before the decision, as for the report:
+    // a gate opened while svcmgr was busy is no hang.
+    #[test]
+    fn a_gate_read_at_the_kill_deadline_cancels_the_kill()
+    {
+        let mut start = SinkStart::new(Kind::HandoverRestart, 0);
+        start.round_served(MS);
+        assert_eq!(start.poll(CAP), Watch::Due);
+        assert!(start.on_bits(OWNER_STARTED | CONSOLE_WRITERS_OPEN | GATE_OPEN, CAP));
+        assert_eq!(start.due(CAP), None);
+        assert_eq!(start.kill_deadline_ns(), None);
+        assert_eq!(start.poll(CAP * 2), Watch::Idle);
+    }
+
+    // A step read late, at the deadline, re-arms the kill one step bound
+    // later, within the cap.
+    #[test]
+    fn a_step_read_at_the_kill_deadline_rearms_it()
+    {
+        let mut start = SinkStart::new(Kind::Launch, 0);
+        start.round_served(MS);
+        let _ = start.on_bits(OWNER_STARTED, MS + STEP);
+        assert_eq!(start.due(MS + STEP), None);
+        assert_eq!(start.kill_deadline_ns(), Some(CAP));
+    }
+
+    #[test]
+    fn the_hung_line_names_the_step_and_the_times()
+    {
+        let mut line = HungLine {
+            service: "logd",
+            hang: Hang {
+                reached: Reached::Writers,
+                after_ms: 12_001,
+                destroy_ms: None,
+            },
+        };
+        assert_eq!(
+            line.to_string(),
+            "log sink hung: logd reached=writers after=12001 ms"
+        );
+        line.hang.destroy_ms = Some(4);
+        assert_eq!(
+            line.to_string(),
+            "log sink hung: logd reached=writers after=12001 ms destroy=4 ms"
+        );
+    }
+
+    #[test]
+    fn an_answered_destroy_routes_the_death_as_a_kill()
+    {
+        let read = Destroy::read(Some(Ok(procmgr_errors::SUCCESS)));
+        assert_eq!(read, Destroy::Answered);
+        assert_eq!(
+            read.killed(),
+            Killed::Route {
+                exit_reason: EXIT_KILLED
+            }
+        );
+    }
+
+    #[test]
+    fn an_unanswered_destroy_ends_the_sink_down()
+    {
+        let read = Destroy::read(Some(Err(SyscallError::WouldBlock as i64)));
+        assert_eq!(read, Destroy::Unanswered);
+        assert_eq!(
+            read.killed(),
+            Killed::Down(Down::NotDestroyed { answered: false })
+        );
+    }
+
+    #[test]
+    fn a_refused_or_uncalled_destroy_ends_the_sink_down()
+    {
+        for call in [
+            Some(Ok(procmgr_errors::SUCCESS + 1)),
+            Some(Err(SyscallError::InvalidCapability as i64)),
+            None,
+        ]
+        {
+            let read = Destroy::read(call);
+            assert_eq!(read, Destroy::Refused, "{call:?}");
+            assert_eq!(
+                read.killed(),
+                Killed::Down(Down::NotDestroyed { answered: true })
+            );
+        }
+    }
+
+    /// The worst create of a log-sink instance, in milliseconds, that the
+    /// budget's arithmetic takes: the measured worst, rounded up
+    /// (docs/limits.md, the `SINK_START_CAP_MS` row).
+    const WORST_CREATE_MS: u64 = 2_000;
+
+    // A hang that persists is ended down by the restart budget only when
+    // `RESTART_BURST` kills fit in one window: otherwise the window reopens
+    // between kills and the hung instance is restarted for good.
+    #[test]
+    fn restart_burst_kills_fit_in_one_restart_window()
+    {
+        use crate::emergency::PRINT_CALL_MS;
+        use restart_budget::{RESTART_BURST, RESTART_WINDOW_NS};
+
+        // The kill's print resolves the driver and makes one call that fails
+        // at worst, each bounded.
+        let print_ms = 2 * u64::from(PRINT_CALL_MS);
+        let per_kill_ms =
+            SINK_START_CAP_MS + print_ms + u64::from(SINK_DESTROY_BOUND_MS) + WORST_CREATE_MS;
+        assert!(
+            u64::from(RESTART_BURST) * per_kill_ms < RESTART_WINDOW_NS / NS_PER_MS,
+            "{RESTART_BURST} x {per_kill_ms} ms"
+        );
     }
 }

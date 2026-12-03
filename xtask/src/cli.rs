@@ -601,6 +601,13 @@ args! {
         #[arg(long, default_value = "1")]
         pub threads_per_core: u32,
 
+        /// NUMA nodes in the guest's machine (QEMU `-numa`); must divide
+        /// `--cpus` into whole cores and `--mem`. Above 1 each node is a
+        /// socket with an equal, contiguous share of the vCPUs and the memory,
+        /// and the firmware's tables name the nodes, which the kernel reports.
+        #[arg(long, default_value = "1")]
+        pub numa_nodes: u32,
+
         /// Guest memory size in MiB (QEMU -m).
         #[arg(long, default_value = "512")]
         pub mem: u32,
@@ -1253,11 +1260,18 @@ args! {
         #[arg(long, requires = "plan")]
         pub skip_passed: bool,
 
-        /// With --shard, when the harnesses judged are exactly the shard's and
-        /// all passed, write the record of the job's pass to DIR, as the file
-        /// CI stores it as: kani-pass-<key>.txt.
+        /// With --shard, write to DIR the record of each harness that passes,
+        /// as it passes (kani-part-<key>.txt), and, when every harness of the
+        /// shard passed or a stored part holds it, the record of the job's
+        /// pass, as the file CI stores it as: kani-pass-<key>.txt.
         #[arg(long, value_name = "DIR", requires = "shard")]
         pub pass_record: Option<PathBuf>,
+
+        /// With --pass-record, first read the stored parts of the job's key
+        /// (artifacts kani-part-<key>, read with gh) and verify only the
+        /// shard's harnesses no part records as passed.
+        #[arg(long, requires = "pass_record")]
+        pub reuse_parts: bool,
 
         /// With --plan, append the workflow's outputs to FILE
         /// (`$GITHUB_OUTPUT`): the matrix and whether it holds a job.

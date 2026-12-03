@@ -193,8 +193,9 @@ services/svctest/
         │                      #   next instance; all-RAM-accounted identity
         ├── swap_commit.rs     # Commitment backed by swap slots: admitted past the free pages by
         │                      #   the overcommit allowance and refused past it; with crashd's
-        │                      #   hold, a child writes a commitment past the draw room, its
-        │                      #   commit overruns held until write-out opens the draw room
+        │                      #   hold, a child writes a commitment past the draw room and reads
+        │                      #   it back, served by direct reclaim or a hold, neither required;
+        │                      #   then one cold at the floor, served by lent chunks
         ├── shmem.rs           # Kernel shared-memory objects
         ├── pipes.rs           # Kernel pipes: piped stdio, death-bridge EOF; `stdiotest` output
         ├── namespace.rs       # vfsd namespace protocol, sandboxing, startup cwd
@@ -300,20 +301,18 @@ phase (`caps[4]` and `caps[5]`), the svcmgr stray-cap phase (`caps[20]`), the vf
 phases (`caps[4]`, `caps[5]`), the `vfsd_namespace_stray_caps` phase (`caps[4]`), the
 `logd_death_forward`, `logd_concurrent`, `logd_reserve`, `logd_restart`, `logd_sinks`,
 `entropyd_contribution`, `devmgr_on_demand_bind`, `devmgr_iommu_restart`, `rtc_create_retry`,
-`oom_policy`, and `memmgr_swap_commit` phases (`caps[6]`), the `logd_follow` phase (`caps[6]`,
-`caps[23]`, and `caps[24]`), the `logd_control` phase (`caps[6]` and `caps[24]`), the
-`logd_flood`, `logd_sinks` and `logd_flush` phases (`caps[22]` and `caps[24]`), the
-`rtc_create_retry` phase (`caps[19]`), the vfsd swap-partition phase (`caps[14]`), the
-`blk_regions` phase (`caps[25]`), the
-`memmgr_swap_client`, `memmgr_swap_raw` and `swapd` phases (`caps[18]`), the `sessiond_operator`
-phase and the `oom_policy` phase's session case (`caps[15]` and `caps[27]`), the `crash_endpoint`,
-`logd_reserve`, `logd_restart`, `logd_sinks`, `logd_flush`, `memmgr_swap`, `memmgr_node_reclaim`,
-`memmgr_swap_client`,
-`memmgr_swap_raw`, `swapd`, `vfsd_driver_death`, `rtc_create_retry`, `procmgr_snapshot`, and
-`timed_rtc_restart` and `logdisk` phases, and the drivers hwrng restart phase (`caps[26]`), the
-`svcmgr_stop_service` phase (`caps[27]`, and `caps[26]` with `stopsrc` staged), and the no-stop
-cases of the `oom_policy`, `logd_reserve` and `rtc_create_retry` phases (`caps[27]`), and the
-`pmu_authority` phase (`caps[28]`), instead fail
+`oom_policy`, `memmgr_swap_commit` and `memmgr_commit_lend` phases (`caps[6]`), the `logd_follow`
+phase (`caps[6]`, `caps[23]`, and `caps[24]`), the `logd_control` phase (`caps[6]` and `caps[24]`),
+the `logd_flood`, `logd_sinks` and `logd_flush` phases (`caps[22]` and `caps[24]`), the
+`rtc_create_retry` phase (`caps[19]`), the vfsd swap-partition phase (`caps[14]`), the `blk_regions`
+phase (`caps[25]`), the `memmgr_swap_client`, `memmgr_swap_raw` and `swapd` phases (`caps[18]`), the
+`sessiond_operator` phase and the `oom_policy` phase's session case (`caps[15]` and `caps[27]`), the
+`crash_endpoint`, `logd_reserve`, `logd_restart`, `logd_sinks`, `logd_flush`, `memmgr_swap`,
+`memmgr_node_reclaim`, `memmgr_swap_client`, `memmgr_swap_raw`, `swapd`, `vfsd_driver_death`,
+`rtc_create_retry`, `procmgr_snapshot`, and `timed_rtc_restart` and `logdisk` phases, and the
+drivers hwrng restart phase (`caps[26]`), the `svcmgr_stop_service` phase (`caps[27]`, and
+`caps[26]` with `stopsrc` staged), and the no-stop cases of the `oom_policy`, `logd_reserve` and
+`rtc_create_retry` phases (`caps[27]`), and the `pmu_authority` phase (`caps[28]`), instead fail
 their assertions. The seed-only phase thus fails the run on a zero `caps[1]` before the terminal
 pwrmgr shutdown phase, so that phase's own zero-cap skip is not reached; the panic hook's `SHUTDOWN`
 is then skipped for the same zero cap, and the run ends idle.
@@ -344,7 +343,7 @@ zero.
 | `caps[3]` | `devmgr.bind`     | devmgr class-deny, bind-deny, and on-demand-bind phases: the `SEND\|GRANT` registry cap `BIND_DRIVERS` needs |
 | `caps[4]` | `vfsd.mount`      | vfsd `MOUNT` rejection phases; vfsd unmount phases: `UNMOUNT`, the remounts, and the fs-driver death phase's remount; `vfsd_namespace_stray_caps` phase: its `UNMOUNT` and both its `MOUNT`s |
 | `caps[5]` | `vfsd.deny`       | vfsd `MOUNT` deny phase; `UNMOUNT` deny case |
-| `caps[6]` | `logd.query` (`SEND\|GRANT`) | `logd_death_forward`, `logd_concurrent`, `logd_reserve`, `logd_restart`, `logd_sinks`, `entropyd_contribution`, `devmgr_on_demand_bind`, `devmgr_iommu_restart`, `rtc_create_retry`, `oom_policy`, `memmgr_swap_commit`, `vfsd_driver_death` phases: read logd's slots and history; `logd_flush` phase: the `logd.query` SEND `LOG_FLUSH` must refuse; `logd_follow` phase: `LOG_SUBSCRIBE` from the interactive pool, the signalled lines read oldest first with and without the severity filter, and `QUERY_STALE` on another epoch; `logd_control` phase: `SINK_LIST` and `SINK_SET` must refuse `QUERY_DENIED` |
+| `caps[6]` | `logd.query` (`SEND\|GRANT`) | `logd_death_forward`, `logd_concurrent`, `logd_reserve`, `logd_restart`, `logd_sinks`, `entropyd_contribution`, `devmgr_on_demand_bind`, `devmgr_iommu_restart`, `rtc_create_retry`, `oom_policy`, `memmgr_swap_commit`, `memmgr_commit_lend`, `vfsd_driver_death` phases: read logd's slots and history; `logd_flush` phase: the `logd.query` SEND `LOG_FLUSH` must refuse; `logd_follow` phase: `LOG_SUBSCRIBE` from the interactive pool, the signalled lines read oldest first with and without the severity filter, and `QUERY_STALE` on another epoch; `logd_control` phase: `SINK_LIST` and `SINK_SET` must refuse `QUERY_DENIED` |
 | `caps[7]` | `devmgr.class.serial` | device-location and drivers stray-cap phases, and the `serial_transmit` phase: the `serial` class SEND |
 | `caps[8]` | `devmgr.class.input` | input-ordinal, device-location, and drivers stray-cap phases: the `input` class SEND |
 | `caps[9]` | `devmgr.class.test-dma` | DMA confinement and MSI delivery, forge, churn, and release phases: the `test-dma` class SEND |
@@ -670,13 +669,19 @@ session whose leader runs `/tests/fixtures/programs/crashme oom-hold 512`, a job
 the set declares `stopsrc`, the phase first sends the fixture `EXIT`, waits for its restarted
 instance's new nonce, so the source oomd finds started after oomd, and has it start a job of 64
 pages; oomd must then log one `stopped stopsrc-job: ` line before its stop of memhog, and the
-fixture must report the job stopped. When crashd is staged with a stall, a child
-(`/tests/fixtures/programs/crashme oom-touch 1024`) writes the pages of a demand region in turn
-during the fill, and crashd logs the write memmgr declines held, then resumed; the child's `go`
-waits until sessiond lists no candidate, so crashd's hold covers only memhog's stop. The pages
-oomd's last stop freed lie above the reserve until memhog's next top-up takes them back, and the
-child's writes spend them, so one write is always declined. The phase first checks that crashd's
-stall outlasts what oomd takes from the write to memhog's stop: a cooldown. With `OOMD_STOP=no`, it
+fixture must report the job stopped. When crashd is staged with a stall and `stopsrc` is declared,
+a child (`/tests/fixtures/programs/crashme oom-touch 1024`) writes the pages of a demand region in
+turn during the fill, and crashd logs the write memmgr declines held, then resumed. After starting
+stopsrc's job and before the fill, the phase sets stopsrc's gate, which oomd stops after every job
+and session and before every service and fails to stop while it is set, so oomd stops nothing past
+it and logs a failed stop of `stopsrc-gate` at each act. Once sessiond lists no candidate, the
+phase sends the child its `go`, then waits, allocating nothing, for crashd's `held` line for the
+child's badge, and withdraws the gate: oomd's next act stops memhog, and crashd resumes the write.
+The pages oomd's last stop freed lie above the reserve until memhog's next top-up takes them back,
+and the child's writes spend them, so one write is always declined, however late it comes. The
+phase first checks that crashd's stall outlasts what oomd takes from the gate's withdrawal to
+memhog's stop: a cooldown. With crashd staged but `stopsrc` not, the phase skips the held write and
+logs `phase=oom_policy skipped: <stopsrc's recipe> not staged`. With `OOMD_STOP=no`, it
 checks that memhog stays running and the level stays `CRITICAL` past the grace, the cooldown and
 2000 ms, that oomd logged at least one `would stop ` line, which names the operator session while
 one is open, and no stop, and then stops memhog itself through `caps[27]`, by the key svcmgr listed
@@ -754,7 +759,7 @@ unmatched token falls through to the normal run.
 | `checkpoint-pinned`         | `checkpoint`   | `procmgr_checkpoint` (pinned; sends `QUIESCE`, reports the reply) |
 | `restore-child`             | `restore`      | `procmgr_restore` (holds each value on command, quiesces, reports its restore) |
 | `swap-fixture`              | `swap`         | `memmgr_swap`, `memmgr_swap_client`, `memmgr_swap_raw`, `swapd` (evicted regions, threads) |
-| `swap-commit-writer`        | `swap_commit`  | `memmgr_swap_commit` (writes past the draw room) |
+| `swap-commit-writer`        | `swap_commit`  | `memmgr_swap_commit`, `memmgr_commit_lend` (writes past the draw room) |
 | `blk-region-child`          | `blk_regions`  | `blk_regions` (registers a region, killed)  |
 | `fair-load-flood`           | `fair_load`    | `fair_load` (seven threads calling logd)    |
 | `fair-load-mixed`           | `fair_load`    | `fair_load` (seven threads calling logd, beside svctest's own spinners) |

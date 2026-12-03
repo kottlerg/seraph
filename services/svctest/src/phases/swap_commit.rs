@@ -28,20 +28,39 @@
 //! commitment lies past the draw room, and the child writes every page of it
 //! with an incompressible pattern, [`STEP_PAGES`] at a time. A fault memmgr
 //! cannot back at once is declined as a commit overrun (code 11) and held by
-//! crashd, and resumed once write-out frees frames above the floor. Only a
-//! committed chunk's write-out frees them: an uncommitted chunk's raises the
-//! restore headroom, and with it the floor, by at least the pages it frees
-//! until the headroom reaches the reserve (services/memmgr/docs/memory-pool.md
-//! § Eviction, Restore headroom). The child's first step leaves committed
-//! chunks resident for the first held fault's write-out to take, whichever
-//! other processes run, and each step it writes leaves them for the next.
+//! crashd, and resumed once write-out frees frames above the committed draws'
+//! floor: a committed chunk's, or an uncommitted chunk's evicted for the short
+//! draw and so lent to it, which raises no floor the committed draws read
+//! (services/memmgr/docs/memory-pool.md § Eviction, Lent chunks). The child's
+//! first step leaves committed chunks resident for a held fault's write-out to
+//! take, whichever other processes run, and each step it writes leaves them
+//! for the next.
 //! After each step svctest counts crashd's new lines in logd's history before
 //! the child goes on, so none leaves the history uncounted. svctest then
 //! returns its grants, and the child reads every page back. The phase
-//! requires the child's exit 0 (every page read back as written), crashd's
-//! lines since the phase began holding at least one hold for want of commit
-//! draw room and one resume on it, and no hold that timed out, no fault crashd
-//! did not hold, and no crash report: no process was killed.
+//! requires the child's exit 0 (every page read back as written), and in
+//! crashd's lines since the phase began no hold that timed out, no fault
+//! crashd did not hold, and no crash report: no process was killed. It
+//! requires no hold: memmgr's direct reclaim takes the kept victims of any
+//! process for a short draw, lending each uncommitted one, so it may serve
+//! every draw past the draw room at once, and a draw it serves is held by no
+//! one (services/memmgr/docs/memory-pool.md § Eviction, Direct reclaim). It
+//! therefore does not test the hold and its resume. It logs the draw room
+//! read right after the fill (`QUERY_POOL_STATUS` `data[16]`), the holds, the
+//! resumes, and the most lent pages it read (`data[30]`) after a step.
+//!
+//! The `memmgr_commit_lend` phase ([`LEND_PHASE`]) runs right after it, with
+//! crashd holding, and writes the same commitment with no step written before
+//! the fill: none of the child's committed chunks is resident when its first
+//! committed draw meets the pool at the floor, so with no other process's
+//! committed chunk evictable only uncommitted chunks can serve the draw. An
+//! eviction made for the short draw lends such a chunk, which raises no floor
+//! the committed draws read, and opens the draw room by the frames it frees
+//! (services/memmgr/docs/memory-pool.md § Eviction, Lent chunks). No chunk of
+//! svctest's own is lent: svctest declared itself undebuggable, so memmgr's
+//! code-11 decline of a lent chunk's restore would reach no crash service and
+//! kill it, and procmgr marked it no-lend at the declaration. The phase
+//! requires and logs what the write part of `memmgr_swap_commit` does.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::seraph::{reserve_pages, unreserve_pages};
@@ -57,8 +76,10 @@ use crate::runner::Phase;
 
 /// The phase's name, which its failure messages carry.
 const PHASE: &str = "memmgr_swap_commit";
+/// The name of the phase that writes with no step written before the fill.
+const LEND_PHASE: &str = "memmgr_commit_lend";
 /// argv[1] of the child that commits and writes past the draw room; argv[2]
-/// is the pages it commits.
+/// is the pages it commits, argv[3] the pages it writes before the fill.
 const WRITER_ROLE: &str = "swap-commit-writer";
 
 /// The most pages the child commits and writes: 16 MiB, which memmgr backs by
@@ -112,15 +133,21 @@ const WRITER_BAD_LINE: i32 = 3;
 const WRITER_CORRUPT: i32 = 4;
 /// The child's exit code: its range could not be reserved.
 const WRITER_RESERVE_FAILED: i32 = 5;
-/// The child's exit code: its argv named no page count.
+/// The child's exit code: its argv named no page count, or no first step.
 const WRITER_BAD_ARGS: i32 = 6;
 
 pub fn phases() -> &'static [Phase]
 {
-    &[Phase {
-        name: PHASE,
-        run: swap_commit_phase,
-    }]
+    &[
+        Phase {
+            name: PHASE,
+            run: swap_commit_phase,
+        },
+        Phase {
+            name: LEND_PHASE,
+            run: commit_lend_phase,
+        },
+    ]
 }
 
 /// Child-mode dispatch for the argv token this module owns. A match
@@ -145,13 +172,64 @@ fn swap_commit_phase(caps: &Caps)
         );
         return;
     };
-    let (pages, lines) = write_past_draw_room(caps.logd_query);
+    let w = write_past_draw_room(caps.logd_query, PHASE, STEP_PAGES);
     std::os::seraph::log!(
-        "{PHASE}: writes past the draw room read back, within={within} past={past} written={pages} \
-         pages first_step={STEP_PAGES} pages held={} resumed={} stall={stall_ms} ms",
-        lines.held,
-        lines.resumed
+        "{PHASE}: writes past the draw room read back, within={within} past={past} written={} \
+         pages first_step={STEP_PAGES} pages room={} pages held={} resumed={} lent={} pages \
+         stall={stall_ms} ms",
+        w.pages,
+        w.room,
+        w.lines.held,
+        w.lines.resumed,
+        w.lent
     );
+}
+
+/// The `memmgr_commit_lend` phase: with crashd holding, the commitment
+/// written with no step written before the fill.
+fn commit_lend_phase(caps: &Caps)
+{
+    let Some(stall_ms) = super::oom::crashd_stall(LEND_PHASE)
+    else
+    {
+        std::os::seraph::log!("{LEND_PHASE}: crashd not holding, skipped");
+        return;
+    };
+    let w = write_past_draw_room(caps.logd_query, LEND_PHASE, 0);
+    std::os::seraph::log!(
+        "{LEND_PHASE}: writes from a cold commitment at the floor read back, written={} pages \
+         room={} pages held={} resumed={} lent={} pages stall={stall_ms} ms",
+        w.pages,
+        w.room,
+        w.lines.held,
+        w.lines.resumed,
+        w.lent
+    );
+}
+
+/// The pages of the `QUERY_POOL_STATUS` word `word`, a byte count: `data[16]`
+/// the draw room, `data[30]` the swapped pages of the chunks memmgr lent to
+/// the committed draws.
+fn status_word_pages(word: usize) -> u64
+{
+    let reply = super::swap::memmgr_call(
+        &IpcMessage::new(memmgr_labels::QUERY_POOL_STATUS),
+        "QUERY_POOL_STATUS",
+    );
+    reply.word(word) / PAGE_SIZE
+}
+
+/// What the write part of a phase gives its log line.
+struct Written
+{
+    /// The pages the child committed and wrote.
+    pages: u64,
+    /// crashd's lines since the write part began.
+    lines: Lines,
+    /// The draw room in pages read right after the fill (`data[16]`).
+    room: u64,
+    /// The most lent pages read after a step (`data[30]`).
+    lent: u64,
 }
 
 // ── Admission ────────────────────────────────────────────────────────────────
@@ -318,9 +396,10 @@ fn newest_seq(query: u64) -> u64
         .unwrap_or(0)
 }
 
-/// The child and its pipes.
+/// The child and its pipes, and the phase that runs it.
 struct Writer
 {
+    phase: &'static str,
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
@@ -329,20 +408,23 @@ struct Writer
 
 impl Writer
 {
-    /// Spawn the child to commit `pages` pages and wait for its `ready`, which
-    /// it prints with its commitment made and its first step written.
-    fn start(pages: u64) -> Self
+    /// Spawn the child for `phase` to commit `pages` pages and wait for its
+    /// `ready`, which it prints with its commitment made and its first
+    /// `first` pages written.
+    fn start(phase: &'static str, pages: u64, first: u64) -> Self
     {
         let mut child = Command::new("/tests/svctest")
             .arg(WRITER_ROLE)
             .arg(pages.to_string())
+            .arg(first.to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
-            .unwrap_or_else(|e| panic!("{PHASE}: spawning the writer failed: {e:?}"));
+            .unwrap_or_else(|e| panic!("{phase}: spawning the writer failed: {e:?}"));
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
         let mut writer = Self {
+            phase,
             child,
             stdin,
             stdout,
@@ -357,7 +439,7 @@ impl Writer
     {
         self.stdin
             .write_all(cmd)
-            .unwrap_or_else(|e| panic!("{PHASE}: write to the writer: {e:?}"));
+            .unwrap_or_else(|e| panic!("{}: write to the writer: {e:?}", self.phase));
     }
 
     /// Read the child's next line during the write: `true` for `written`,
@@ -374,9 +456,9 @@ impl Writer
             {
                 let status = self.child.wait().ok();
                 panic!(
-                    "{PHASE}: the writer printed {:?} during the write and exited {status:?} (a \
+                    "{}: the writer printed {:?} during the write and exited {status:?} (a \
                      fault=it was killed)",
-                    self.line
+                    self.phase, self.line
                 );
             }
         }
@@ -391,11 +473,11 @@ impl Writer
         {
             let status = self.child.wait().ok();
             panic!(
-                "{PHASE}: the writer printed {:?} for {want:?} and exited {status:?} \
+                "{}: the writer printed {:?} for {want:?} and exited {status:?} \
                  ({WRITER_COMMIT_REFUSED}=its commitment refused, {WRITER_RESERVE_FAILED}=its \
                  range not reserved, {WRITER_BAD_ARGS}=no page count in its argv, a fault=it was \
                  killed)",
-                self.line
+                self.phase, self.line
             );
         }
     }
@@ -407,7 +489,7 @@ impl Writer
 /// floor, which holds the reserve, the free frames then cover `promised`, and
 /// the write shows that a committed draw keeps off the floor all the same
 /// (services/memmgr/docs/memory-pool.md § Commit, Overcommit).
-fn write_pages() -> u64
+fn write_pages(phase: &str) -> u64
 {
     let s = super::swap::pool();
     let (promised, reserve) = (s.promised / PAGE_SIZE, s.reserve / PAGE_SIZE);
@@ -418,77 +500,78 @@ fn write_pages() -> u64
     let pages = pages.saturating_sub(pages.checked_rem(STEP_PAGES).unwrap_or(0));
     assert!(
         pages >= MIN_WRITE_PAGES,
-        "{PHASE}: a reserve of {reserve} pages with {promised} promised leaves room for a \
+        "{phase}: a reserve of {reserve} pages with {promised} promised leaves room for a \
          commitment of {pages} pages, below {MIN_WRITE_PAGES}"
     );
     pages
 }
 
-/// The write part: the child writes its first step, then, with the pool at the
-/// floor, the rest of its commitment past the draw room, held by crashd where
-/// memmgr cannot back a page at once, and reads it back once svctest's grants
-/// are returned. Returns the pages written and crashd's lines.
-fn write_past_draw_room(query: u64) -> (u64, Lines)
+/// The write part of `phase`: the child writes its first `first` pages,
+/// then, with the pool at the floor, the rest of its commitment past the draw
+/// room, held by crashd where memmgr cannot back a page at once, and reads it
+/// back once svctest's grants are returned. It requires no hold, since
+/// direct reclaim may serve every draw at once, and so does not test the hold
+/// and its resume.
+fn write_past_draw_room(query: u64, phase: &'static str, first: u64) -> Written
 {
     let mut lines = Lines::after(newest_seq(query));
-    let pages = write_pages();
-    let mut writer = Writer::start(pages);
+    let pages = write_pages(phase);
+    let mut writer = Writer::start(phase, pages, first);
     let (_, promised, _, allowance) = status_pages();
     assert!(
         allowance >= promised,
-        "{PHASE}: an allowance of {allowance} pages below the {promised} pages promised with the \
+        "{phase}: an allowance of {allowance} pages below the {promised} pages promised with the \
          writer's {pages} committed: the grants would leave free frames above the growth floor"
     );
     let mut hog = super::swap::Hog::new();
     std::os::seraph::thread::touch_stack::<STACK_TOUCH_BYTES>();
     // From here until the grants are returned the pool stands at the floor:
     // svctest allocates nothing new.
-    let filled = hog.fill_to_floor();
+    hog.fill_to_floor();
+    let room = status_word_pages(16);
+    let mut lent = 0;
     writer.send(b"go\n");
     while !writer.written()
     {
         lines.read(query);
+        lent = lent.max(status_word_pages(30));
         writer.send(b"next\n");
     }
     lines.read(query);
+    lent = lent.max(status_word_pages(30));
     hog.release_all();
     writer.send(b"check\n");
     let status = writer
         .child
         .wait()
-        .unwrap_or_else(|e| panic!("{PHASE}: waiting for the writer failed: {e:?}"));
+        .unwrap_or_else(|e| panic!("{phase}: waiting for the writer failed: {e:?}"));
     assert!(
         status.success(),
-        "{PHASE}: the writer exited {status:?} after its read-back ({WRITER_CORRUPT}=a page read \
+        "{phase}: the writer exited {status:?} after its read-back ({WRITER_CORRUPT}=a page read \
          back other than written, {WRITER_BAD_LINE}=a line from svctest was not the one expected)"
     );
     let waited = Instant::now();
     loop
     {
         lines.read(query);
-        if (lines.held > 0 && lines.resumed >= lines.held) || waited.elapsed() > LOG_WAIT
+        if lines.resumed >= lines.held || waited.elapsed() > LOG_WAIT
         {
             break;
         }
         std::thread::sleep(LOG_POLL);
     }
-    assert!(
-        lines.held > 0 && lines.resumed > 0,
-        "{PHASE}: crashd logged {} holds and {} resumes for want of commit draw room: no write \
-         past the draw room was declined and held (the fill left {} pages free against a floor \
-         of {})",
-        lines.held,
-        lines.resumed,
-        filled.free / PAGE_SIZE,
-        filled.floor / PAGE_SIZE
-    );
     assert_eq!(
         (lines.timed_out, lines.not_held, lines.crashes),
         (0, 0, 0),
-        "{PHASE}: crashd logged holds that timed out, faults it did not hold, and crash reports \
+        "{phase}: crashd logged holds that timed out, faults it did not hold, and crash reports \
          while the writer ran"
     );
-    (pages, lines)
+    Written {
+        pages,
+        lines,
+        room,
+        lent,
+    }
 }
 
 // ── The write part, child side ───────────────────────────────────────────────
@@ -507,14 +590,16 @@ const fn pattern(index: u64) -> u64
 const PAGE_WORDS: u64 = PAGE_SIZE / 8;
 
 /// Child role: commit the pages its argv's next word names, write every word of
-/// the first [`STEP_PAGES`] of them with [`pattern`], and print `ready`, or
-/// exit [`WRITER_BAD_ARGS`] when it names none; on `go`, write every word of
-/// the rest, [`STEP_PAGES`] at a time, printing `step` after each step but the
-/// last and waiting for `next`, and print `written`; on `check`, read every
-/// word back and exit 0, or [`WRITER_CORRUPT`] at the first that differs.
+/// as many of them as the word after names with [`pattern`], 0 or
+/// [`STEP_PAGES`], and print `ready`, or exit [`WRITER_BAD_ARGS`] when either
+/// word is missing; on `go`, write every word of the rest, [`STEP_PAGES`] at
+/// a time, printing `step` after each step but the last and waiting for
+/// `next`, and print `written`; on `check`, read every word back and exit 0,
+/// or [`WRITER_CORRUPT`] at the first that differs.
 fn writer_main() -> !
 {
-    let Some(pages) = std::env::args().nth(2).and_then(|a| a.parse::<u64>().ok())
+    let arg = |n: usize| std::env::args().nth(n).and_then(|a| a.parse::<u64>().ok());
+    let (Some(pages), Some(first)) = (arg(2), arg(3))
     else
     {
         exit(WRITER_BAD_ARGS)
@@ -550,14 +635,15 @@ fn writer_main() -> !
         // Rust object aliases; memmgr backs it on the fault.
         unsafe { core::ptr::write_volatile(va as *mut u64, pattern(i)) };
     };
-    // The first step is written before `ready`, so above the floor: its
-    // committed chunks are resident when svctest fills the pool.
+    // The first `first` pages are written before `ready`, so above the
+    // floor: their committed chunks are resident when svctest fills the pool.
     let step_words = STEP_PAGES * PAGE_WORDS;
-    (0..step_words.min(words)).for_each(&write);
+    let first_words = first.saturating_mul(PAGE_WORDS).min(words);
+    (0..first_words).for_each(&write);
     step(&mut out, b"ready\n", "go");
-    for i in step_words..words
+    for i in first_words..words
     {
-        if i != step_words && i.is_multiple_of(step_words)
+        if i != first_words && i.is_multiple_of(step_words)
         {
             step(&mut out, b"step\n", "next");
         }

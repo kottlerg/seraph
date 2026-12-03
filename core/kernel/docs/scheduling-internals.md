@@ -1267,8 +1267,10 @@ The return points and the bits they handle:
 Two syscalls read the word before their return: `SYS_MEMORY_ZERO` and `SYS_MEMORY_WRITE`, whose
 length the caller chooses, make the one-load test between two of their batches, after an interrupt
 window, and end the call when `STOPPED`, `UPCALL_SYSCALL`, `UPCALL_ANY` or `RUN_LIMIT` is set, or
-when `PREEMPT` is set and `PerCpuScheduler::outranked` holds, the test the preemption decision makes
-first: a riscv64 shootdown IPI posts `PREEMPT` too, and ends no call (`syscall::mem::store_pages`;
+when `PREEMPT` is set and `PerCpuScheduler::outranked` or `PerCpuScheduler::owes_displacement`
+holds, the tests the preemption decision makes (a queued thread outranks the caller, or a home
+pass's displacement request names it; [scheduler.md](scheduler.md) § Wake Preemption): a riscv64
+shootdown IPI posts `PREEMPT` too, and ends no call (`syscall::mem::store_pages`;
 [syscalls.md](syscalls.md) § `SYS_MEMORY_ZERO` (79), § `SYS_MEMORY_WRITE` (83)). They also end it
 when the caller is marked to leave its CPU (`sched::current_leaves_cpu`, the test the tick makes:
 `Stopped`, held, or moved by its hard affinity), which posts no bit, and then post `STOPPED`

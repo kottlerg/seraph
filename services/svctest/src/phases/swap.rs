@@ -935,6 +935,58 @@ fn parse_ready(line: &str) -> Ready
     }
 }
 
+/// With the hog at the floor, hold the level at `CRITICAL` until at least
+/// `want` bytes on disk are the fixture's main region's, for at most
+/// `bound`, failing in `phase`'s name: those bytes, and what the last round
+/// saw, for a later message.
+///
+/// `SWAP_TAKE`'s hand walks every process's chunks, so the chunks swapd
+/// writes first may be other processes'. Each round therefore counts only
+/// bytes that must be the main region's: memmgr's bytes on disk, which its
+/// swapped total holds, less every swapped byte outside the main region,
+/// which is at most that total less the main region's swapped pages the
+/// fixture reports. The fixture's count, a lower bound read before the pool's,
+/// does not fall while the level is held: nothing touches the main region
+/// then, and memmgr restores a chunk only for a fault or a request on it. The
+/// hog takes back, each round, the pages a write returned, so swapd writes on
+/// until the bound is met.
+pub(super) fn main_to_disk(
+    hog: &mut Hog,
+    fixture: &mut Fixture,
+    want: u64,
+    bound: Duration,
+    phase: &str,
+) -> (u64, String)
+{
+    let start = Instant::now();
+    loop
+    {
+        fixture.send("swapped");
+        let main_lower = parse_swapped(&fixture.line(None, "swapped"));
+        let status = pool();
+        let elsewhere = status
+            .swapped
+            .saturating_sub(main_lower.saturating_mul(PAGE_SIZE));
+        let main_on_disk = status.on_disk.saturating_sub(elsewhere);
+        let seen = format!(
+            "{} bytes on disk, {} bytes swapped, at least {main_lower} pages of them the main \
+             region's",
+            status.on_disk, status.swapped
+        );
+        if main_on_disk >= want
+        {
+            return (main_on_disk, seen);
+        }
+        assert!(
+            start.elapsed() < bound,
+            "{phase}: {seen}: {main_on_disk} bytes of the main region on disk {bound:?} into \
+             CRITICAL, {want} awaited"
+        );
+        std::thread::sleep(HOG_TICK);
+        let _ = hog.fill_to_floor();
+    }
+}
+
 /// The pages of its main region the fixture reports swapped, at least, from its
 /// `swapped <n> <charged> <node swapped>` line.
 fn parse_swapped(line: &str) -> u64

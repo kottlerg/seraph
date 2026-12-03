@@ -200,6 +200,7 @@ bootstrap slot 0, touches its stack, logs `serving`, and serves, on any badge,
 | `PROBE` (1) | `SUCCESS`, word 0 a per-instance random nonce, word 1 the job's state (`JOB_NONE` 0, `JOB_RUNNING` 1, `JOB_STOPPED` 2), word 2 the running job's key or 0 |
 | `START_JOB` (2) | Start a job of `data[0]` pages: `SUCCESS` with word 0 the job's key once the fixture's budget subtree holds that many pages beyond its own node; `JOB_FAILED` when the child is not created or does not hold them within 10 s, and is destroyed; `BUSY` while a job runs |
 | `EXIT` (3) | `SUCCESS`, then the fixture exits with status 0, leaving a running job to procmgr, which destroys it with the fixture since svcmgr creates the fixture contained; `restart = always` restarts it |
+| `GATE` (4) | `SUCCESS` after setting the gate (`data[0]` non-zero) or withdrawing it (0), logging `gate set` or `gate withdrawn`; a new instance starts with no gate |
 | any other | `UNKNOWN_OPCODE` |
 
 and, on a badge carrying `stop_labels::STOP_AUTHORITY`, the shared stop labels as well
@@ -207,13 +208,15 @@ and, on a badge carrying `stop_labels::STOP_AUTHORITY`, the shared stop labels a
 
 | Label | Reply |
 |---|---|
-| `STOP_CANDIDATE` (5) | `SUCCESS` once the job the key names is destroyed through the process handle the fixture holds as its creator; `NO_CANDIDATE` for any other key, or with no job running; `UNAVAILABLE` when procmgr does not destroy it |
-| `LIST_CANDIDATES` (6) | `SUCCESS` with one entry while a job runs, at cursor 0: its key, `RANK_JOB`, the pages the fixture's subtree holds beyond its own node (memmgr's `QUERY_MEMORY_USAGE`), and the name `stopsrc-job`; no entry otherwise |
+| `STOP_CANDIDATE` (5) | `SUCCESS` once the job the key names is destroyed through the process handle the fixture holds as its creator; `NO_CANDIDATE` for any other key, or with no job running; `UNAVAILABLE` when procmgr does not destroy it, and for the gate's key while the gate is set, logging `stop of the gate refused: svctest holds it` |
+| `LIST_CANDIDATES` (6) | `SUCCESS`, at cursor 0, with an entry while a job runs: its key, `RANK_JOB`, the pages the fixture's subtree holds beyond its own node (memmgr's `QUERY_MEMORY_USAGE`), and the name `stopsrc-job`; and, after it, while the gate is set, the gate's entry: the instance's nonce minus 1 as its key, `RANK_GATE` (`RANK_SESSION` + 1), 0 pages, and the name `stopsrc-gate`; no entry otherwise |
 
 `STOP_CANDIDATE` and `LIST_CANDIDATES` on any other badge, the `:deny` SEND any process can
 query among them, reply `UNAUTHORIZED`. A job's key is new for each job of an instance, counted up
 from the instance's nonce, so a key an earlier instance handed out names a later one's job only by
-chance. The job is the fixture's own binary run as
+chance. The gate ranks after every job and session of the program class and before every service,
+so oomd stops it after them; while it is set oomd's stop of it fails, and oomd stops nothing past
+it. The job is the fixture's own binary run as
 `/tests/fixtures/service-modes stopsrc job <pages>`, so
 procmgr lists it under `/tests/fixtures/service-modes`: it touches that many pages
 of heap and sleeps until it is destroyed.
@@ -222,7 +225,8 @@ svctest's `svcmgr_stop_service` phase reads that svcmgr lists the fixture as a s
 program class, that the stop labels and `PROBE` answer on the SEND svcmgr hands out, that the
 stop labels refuse on the `:deny` one, and that a job the fixture started is gone once the fixture
 has exited. Its `oom_policy` phase has the fixture exit, so the instance svcmgr restarts starts
-after oomd, and start a job before memhog fills memory: oomd stops the job before memhog, and the
+after oomd, start a job before memhog fills memory, and, while crashd holds a write, set the gate
+and withdraw it to decide when oomd moves on to memhog: oomd stops the job before memhog, and the
 fixture reports it stopped ([services/svctest/README.md](../../svctest/README.md)). A fixture that
 lacks its endpoint or nonce logs an error and exits.
 

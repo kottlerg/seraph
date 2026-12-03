@@ -9,7 +9,8 @@
 //!
 //! An entry records which pages of its chunk hold data (the backed mask), the
 //! chunk's [`ChunkState`], a pin flag, a two-bit age, the job slot of an
-//! eviction in flight, whether its pages are held raw, and a link: the head of
+//! eviction in flight, whether its pages are held raw, whether it is lent to
+//! the committed draws, and a link: the head of
 //! the list of runs that back the chunk while it is resident or evicting, or
 //! hold it while it is raw, or the store handle of its compressed pages, the
 //! head of the list of store runs that hold its stream ([`crate::store`]),
@@ -127,6 +128,13 @@ pub struct ChunkEntry
     /// Whether the chunk's pages are held raw, from [`Self::finish_raw`]
     /// until it is resident again or lost.
     raw: bool,
+    /// Whether the chunk is lent to the committed draws, from
+    /// [`Self::lend`] while it is evicting until it is resident again or
+    /// freed: a chunk of an uncommitted region evicted for a short committed
+    /// draw, whose swapped pages the committed draws' floor leaves out and
+    /// whose restore is a committed draw
+    /// (`services/memmgr/docs/memory-pool.md` § Eviction, Lent chunks).
+    lent: bool,
     /// The head of the run list while resident, evicting or raw, and while a
     /// raw chunk is writing; the store handle while compressed, and while a
     /// compressed chunk is writing; [`NODE_NULL`] while unbacked, on disk or
@@ -153,6 +161,7 @@ impl ChunkEntry
         age: 0,
         job: 0,
         raw: false,
+        lent: false,
         link: NODE_NULL,
         disk: NODE_NULL,
         tag: [0; TAG_BYTES],
@@ -185,6 +194,14 @@ impl ChunkEntry
     pub const fn is_raw(&self) -> bool
     {
         self.raw
+    }
+
+    /// Whether the chunk is lent to the committed draws ([`Self::lend`]):
+    /// evicting, compressed, raw, writing, on disk or lost after it was lent.
+    #[must_use]
+    pub const fn is_lent(&self) -> bool
+    {
+        self.lent
     }
 
     /// The head of the chunk's run list, linked through the runs' slot `next`
@@ -453,8 +470,41 @@ impl ChunkEntry
         }
     }
 
+    /// Lend an evicting chunk to the committed draws: it stays lent through
+    /// every evicted state until it is resident again ([`Self::cancel_evict`],
+    /// [`Self::restore`]) or freed.
+    ///
+    /// # Errors
+    /// [`ChunkError::State`] for a chunk that is not evicting.
+    pub fn lend(self) -> Result<Self, ChunkError>
+    {
+        match self.state
+        {
+            ChunkState::Evicting => Ok(Self { lent: true, ..self }),
+            ChunkState::Unbacked
+            | ChunkState::Resident
+            | ChunkState::Compressed
+            | ChunkState::Raw
+            | ChunkState::Writing
+            | ChunkState::OnDisk
+            | ChunkState::Lost => Err(ChunkError::State),
+        }
+    }
+
+    /// The chunk lent no more, in whatever state it is: its owner was marked
+    /// no-lend after it was lent ([`crate::Ledger::mark_no_lend`]).
+    #[must_use]
+    pub const fn unlend(self) -> Self
+    {
+        Self {
+            lent: false,
+            ..self
+        }
+    }
+
     /// A fault on an evicting chunk: its runs are mapped again and it is
-    /// resident, with the faulting access resetting its age.
+    /// resident, with the faulting access resetting its age; a lent chunk is
+    /// lent no more.
     ///
     /// # Errors
     /// [`ChunkError::State`] for a chunk that is not evicting.
@@ -466,6 +516,7 @@ impl ChunkEntry
                 state: ChunkState::Resident,
                 age: 0,
                 job: 0,
+                lent: false,
                 ..self
             }),
             ChunkState::Unbacked
@@ -533,7 +584,7 @@ impl ChunkEntry
     /// `runs`, with the same mask: its pages restored into fresh runs, or, for
     /// a raw chunk not yet on disk, its own runs mapped back. Its store handle,
     /// disk node and tag are gone, so the caller settles them first
-    /// ([`Self::store`], [`Self::disk`]).
+    /// ([`Self::store`], [`Self::disk`]), and a lent chunk is lent no more.
     ///
     /// # Errors
     /// [`ChunkError::State`] for a chunk in another state.
@@ -547,6 +598,7 @@ impl ChunkEntry
                     state: ChunkState::Resident,
                     age: 0,
                     raw: false,
+                    lent: false,
                     link: runs,
                     disk: NODE_NULL,
                     tag: [0; TAG_BYTES],
@@ -643,7 +695,8 @@ impl ChunkEntry
     }
 
     /// An on-disk chunk's bytes failed authentication when read back: the
-    /// chunk is lost, its disk node gone.
+    /// chunk is lost, its disk node gone. A lent chunk stays lent, its pages
+    /// counted as lent until it is freed.
     ///
     /// # Errors
     /// [`ChunkError::State`] for a chunk that is not on disk.

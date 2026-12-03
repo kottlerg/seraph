@@ -35,6 +35,20 @@ pub const START_JOB: u64 = 2;
 /// running job is left to procmgr, which destroys it with the fixture,
 /// since svcmgr creates a stop source contained.
 pub const EXIT: u64 = 3;
+/// Set the gate (`data[0]` non-zero) or withdraw it (0), and reply
+/// [`SUCCESS`]. While set, the fixture lists the gate, under
+/// [`GATE_NAME`], after its job at [`RANK_GATE`], and refuses its stop
+/// `crate::stop_labels::UNAVAILABLE`: the gate is stopped after every job
+/// and session of the program class and before every service, and while it
+/// is set an act of oomd's stops no candidate stopped after it. A new
+/// instance starts with no gate.
+pub const GATE: u64 = 4;
+/// The name the fixture lists its gate under.
+pub const GATE_NAME: &[u8] = b"stopsrc-gate";
+/// The gate's rank in the program class: after every job
+/// (`crate::stop_labels::RANK_JOB`) and whole session
+/// (`crate::stop_labels::RANK_SESSION`).
+pub const RANK_GATE: u64 = crate::stop_labels::RANK_SESSION + 1;
 /// [`PROBE`]: no job has run in this instance.
 pub const JOB_NONE: u64 = 0;
 /// [`PROBE`]: the job runs, and the fixture lists it.
@@ -56,4 +70,6 @@ const _: () = core::assert!(
         && START_JOB != crate::stop_labels::LIST_CANDIDATES
         && EXIT != crate::stop_labels::STOP_CANDIDATE
         && EXIT != crate::stop_labels::LIST_CANDIDATES
+        && GATE != crate::stop_labels::STOP_CANDIDATE
+        && GATE != crate::stop_labels::LIST_CANDIDATES
 );

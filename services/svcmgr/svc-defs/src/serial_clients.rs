@@ -40,8 +40,19 @@ pub(crate) const HANDOVER_ATTEMPTS_MS: u64 =
 /// the serial and framebuffer drivers it resolves through devmgr, taking the
 /// driver devmgr serves at once and waiting for none to appear, which
 /// `DRIVER_RESOLVE_MS` bounds together), which take a fraction of a second on
-/// a healthy boot. A tuning bound: it bounds no capacity, and running out
-/// costs only the order it keeps.
+/// a healthy boot. A tuning bound: it bounds no capacity, and running out of
+/// the serial clients' wait costs only the order it keeps.
+///
+/// The same bound times svcmgr's report of a restarted log-sink instance with
+/// no handover source whose gate is still closed (`crate::sink_watch`), where
+/// the handover the derivation above counts is not made: past it svcmgr prints
+/// a `log sink not open` line and the death's held lines on the serial driver.
+/// svcmgr holds those lines until it reads the instance's gate bit
+/// (`crate::held_lines::SinkHeld`), so a gate that opens before the report
+/// logs them with its open line, and one that opens after it logs its open
+/// line alone. A healthy restarted instance opens its gate well within it
+/// (under 150 ms from its creation in CI's svctest cells, as svcmgr's open line
+/// reports).
 pub const SINK_OPEN_BOUND_MS: u64 = 2 * HANDOVER_ATTEMPTS_MS;
 
 /// Nanoseconds per millisecond.

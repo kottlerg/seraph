@@ -132,6 +132,7 @@ fn boot_qemu(
         smm: false,
         cpus: launch.cpus,
         threads_per_core: launch.threads_per_core,
+        numa_nodes: launch.numa_nodes,
         mem_mib: launch.mem,
         display: args.display.unwrap_or(QemuDisplay::Window),
         gdb: if args.gdb

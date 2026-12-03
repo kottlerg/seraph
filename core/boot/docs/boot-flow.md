@@ -218,7 +218,7 @@ Both GUIDs are searched unconditionally; absent entries produce a zero field in
 opaque physical addresses (`BootInfo.acpi_rsdp`, `BootInfo.device_tree`); see
 [firmware-parsing.md](firmware-parsing.md).
 
-The bootloader extracts two narrow views from the tables discovered here for
+The bootloader extracts three narrow views from the tables discovered here for
 the kernel's own consumption:
 
 - **CPU topology** — MADT Local APIC / Local x2APIC / `RINTC` entries (ACPI)
@@ -226,6 +226,19 @@ the kernel's own consumption:
   Derived here in step 5: a first walk counts the enabled CPU entries, which sizes the
   `cpu_ids` pages (one more for a BSP the table omits, at most `MAX_CPUS`), and a second
   fills them; their address and the count are written into `BootInfo` in step 9.
+- **NUMA topology** — read after the CPU topology, from the ACPI SRAT when an RSDP exists (with the
+  MADT, to map a RINTC affinity's ACPI processor UID to its hart, and the SLIT when present), else
+  from the device tree's `numa-node-id` properties on cpu and memory nodes and its `/distance-map`.
+  Node ids are dense, in ascending order of the firmware's domain. A CPU the firmware names no
+  domain for is on node 0, and RAM outside every range is on no node. Each range is cut inward to
+  whole pages, so a page that a range covers only in part, or that two ranges share, is on no node.
+  The per-CPU node array, the RAM ranges and the distance matrix are built in pages of their own,
+  which `BootInfo.numa` names. The distances are the firmware's when every pair is well-formed (10
+  on the diagonal, above 10 elsewhere), else none. A firmware that gives no SRAT or no
+  `numa-node-id` gives no topology; one whose ranges outnumber `MAX_NUMA_RANGES`, whose nodes
+  outnumber `MAX_NUMA_NODES` or whose ranges overlap gives the kernel none either, with the console
+  line `boot: numa: topology dropped: ...`, and the boot continues. A topology logs
+  `boot: numa: nodes=N ranges=R distances=firmware|default`.
 - **`kernel_mmio`** — arch-specific MMIO bases: LAPIC / IOAPIC on x86-64
   (from MADT), UART (SPCR) and the supervisor-level APLIC
   domain and IMSIC layout (MADT) on RISC-V, or DTB compatible nodes, plus
@@ -374,7 +387,7 @@ Pointer and resource-address fields hold physical addresses; `init_image` carrie
 unbiased link virtual addresses, and the only kernel virtual addresses are the
 KASLR-biased `kernel_virtual_base` and `direct_map_base`, which the kernel scrubs from
 this donated page after consuming them. The `version` field is set to
-`BOOT_PROTOCOL_VERSION` (currently `26`). Fields are populated as follows:
+`BOOT_PROTOCOL_VERSION` (currently `27`). Fields are populated as follows:
 
 | Field | Source |
 |---|---|
@@ -394,8 +407,9 @@ this donated page after consuming them. The `version` field is set to
 | `cpu_count` | Count of distinct hardware IDs among the enabled or online-capable Local APIC / Local x2APIC entries from MADT (x86-64) or the enabled RINTC entries (RISC-V), the BSP counted once whether or not the MADT lists it, capped at `MAX_CPUS`; or the DTB hart count (RISC-V); always ≥ 1 |
 | `bsp_id` | APIC ID of the BSP (x86-64) or boot hart ID from `EFI_RISCV_BOOT_PROTOCOL` (RISC-V) |
 | `cpu_ids` | Physical address of the per-CPU hardware identifiers, `cpu_count` `u32`s in pages of their own allocated in step 5; `cpu_ids[0] == bsp_id` |
+| `numa` | `NumaInfo` from step 5: the node count, the range count, and the physical addresses of the per-CPU node array (`cpu_count` `u32`s parallel to `cpu_ids`), the RAM ranges (`NumaRange` `{base, size, node}`: page-aligned, ascending, non-overlapping, adjacent ranges of one node joined) and the `node_count` squared distance bytes (row-major; zero when the firmware gave none), all in pages of their own. All zero (`NumaInfo::NONE`) names no topology: the kernel takes one node. The kernel checks and copies the block at Phase 4 ([initialization.md § Phase 4](../../kernel/docs/initialization.md)). |
 | `ap_trampoline_page` | 4 KiB physical frame for AP startup code. x86-64: below 1 MiB (SIPI vector constraint). RISC-V: any 4 KiB page (SBI HSM has no placement constraint). Zero if allocation failed; the kernel then halts at Phase 8 when more than one CPU is listed ([initialization.md § Phase 8](../../kernel/docs/initialization.md)). |
-| `reclaim_ranges` | `ReclaimSlice` over a dedicated 4 KiB scratch page recording bootloader pages the kernel reclaims into the cap surface. Populated from `BootAllocations` (`BootInfo` page, module descriptor array, memory-map entry array, MMIO aperture array, the named and heuristic aperture-seed buffers, the reclaim-array page itself, the AP trampoline page), the CPU-id pages from step 5, the raw UEFI memory-map buffer from step 7 (zeroed after its last read here), the buffer of the memory map `efi_main` took at entry, which bounds every firmware-table read (zeroed after the VMGENID scan, its last reader), `page_table.reclaim_spans()` (the bootloader's page-table frame pool as one range, and on x86-64 the LA57 toggle page when one is installed), and per-gap carve-outs over the bundle allocation — the header + entry table + leading pad, the init ELF source body (no longer needed after `load_init` copied segments out), the bundle's index body (read only by step 4's verification), and any inter-module or trailing slack pages. Module bodies, and the `trust-store` module's pages outside the bundle, are skipped here because `cap::mint_module_memory_caps` already mints Memory caps over them; pushing them again would double-register pages in the buddy ledger. Each `ReclaimRange` carries a `flags: u32`; bit 0 (`RECLAIM_FLAG_LATE`) marks the AP trampoline entry so the kernel defers minting it until the post-SMP-bringup late-reclaim pass. All other entries are minted by `cap::mint_reclaim_memory_caps`, which `cap::init_capability_system` calls in Phase 7 after `populate_cspace` returns ([initialization.md § Phase 7](../../kernel/docs/initialization.md#phase-7-capability-system)). |
+| `reclaim_ranges` | `ReclaimSlice` over a dedicated 4 KiB scratch page recording bootloader pages the kernel reclaims into the cap surface. Populated from `BootAllocations` (`BootInfo` page, module descriptor array, memory-map entry array, MMIO aperture array, the named and heuristic aperture-seed buffers, the reclaim-array page itself, the AP trampoline page), the CPU-id and NUMA pages from step 5, the raw UEFI memory-map buffer from step 7 (zeroed after its last read here), the buffer of the memory map `efi_main` took at entry, which bounds every firmware-table read (zeroed after the VMGENID scan, its last reader), `page_table.reclaim_spans()` (the bootloader's page-table frame pool as one range, and on x86-64 the LA57 toggle page when one is installed), and per-gap carve-outs over the bundle allocation — the header + entry table + leading pad, the init ELF source body (no longer needed after `load_init` copied segments out), the bundle's index body (read only by step 4's verification), and any inter-module or trailing slack pages. Module bodies, and the `trust-store` module's pages outside the bundle, are skipped here because `cap::mint_module_memory_caps` already mints Memory caps over them; pushing them again would double-register pages in the buddy ledger. Each `ReclaimRange` carries a `flags: u32`; bit 0 (`RECLAIM_FLAG_LATE`) marks the AP trampoline entry so the kernel defers minting it until the post-SMP-bringup late-reclaim pass. All other entries are minted by `cap::mint_reclaim_memory_caps`, which `cap::init_capability_system` calls in Phase 7 after `populate_cspace` returns ([initialization.md § Phase 7](../../kernel/docs/initialization.md#phase-7-capability-system)). |
 | `boot_entropy_seed` | Conditioned entropy seed for the pool, drawn from `EFI_RNG_PROTOCOL` (or a DTB `/chosen/rng-seed` fallback) in step 5c; valid for `boot_entropy_len` bytes, remainder zero. Absorbed into the kernel entropy pool at Phase 5 ([entropy.md](../../kernel/docs/entropy.md)). The separate KASLR entropy words never appear in `BootInfo`. |
 | `boot_entropy_len` | Valid leading byte count of `boot_entropy_seed`; zero when neither source yields a seed, in which case the kernel seeds from its remaining sources. |
 | `vmgenid_paddr` | Physical address of the 16-byte ACPI VMGENID GUID (QEMU VMGENID SSDT scan in step 9, run wherever an RSDP is present; only x86-64 QEMU wires the device today; see [firmware-parsing.md](firmware-parsing.md)); zero when absent. |

@@ -621,8 +621,9 @@ impl RestartCtx
 /// ([`release_instance`]). A `restart = never` service takes this path on
 /// every death, its clean exit included: its death is logged as any other's,
 /// and it is never restarted. For the log-sink service (`recipe.log_sink`)
-/// the death's lines are written only once the new instance runs, and none
-/// when no instance follows (`services/svcmgr/docs/restart-protocol.md`
+/// the death's lines are written only once the new instance runs, or, when
+/// no instance follows, at once with the down lines
+/// ([`permanent_death_outcome`]; `services/svcmgr/docs/restart-protocol.md`
 /// § Supervision hierarchy). `tag` is the death tag the routed post
 /// carried: the restarted instance's observers are bound under the same slot
 /// and the next instance, so its death routes back to the same
@@ -804,7 +805,10 @@ pub fn handle_death(
 /// retries reach their limit; any other failure leaves the service
 /// permanently down. The log sink's wait takes any refusal and writes no line
 /// until a next instance runs, then the death's held lines and its own, as
-/// [`handle_death`] writes them; when none follows it writes none. `None` when
+/// [`handle_death`] writes them; when none follows it writes them at once
+/// with the given-up line and the last line, as [`permanent_death_outcome`]
+/// writes them: logged while init-logd may still serve the log endpoint,
+/// printed on the serial driver otherwise. `None` when
 /// the service waits for nothing, or `retry` does not reach its wait
 /// ([`Retry::applies_to`]).
 pub fn retry_memory_wait(
@@ -958,7 +962,8 @@ enum DeathLines
 {
     /// Written as the handler goes.
     Written,
-    /// Held until the next instance runs; dropped when none follows.
+    /// Held until the next instance runs; written with the down lines when
+    /// none follows ([`permanent_death_outcome`]).
     Held,
 }
 

@@ -607,17 +607,35 @@ mod tests
         put(&esp, "EFI/seraph/boot.efi", b"MZ bootloader");
         put(&esp, "EFI/BOOT/BOOTRISCV64.EFI", b"MZ bootloader");
         put(&esp, "EFI/seraph/kernel", b"\x7fELF kernel");
-        bundle::write_bundle(
+        let index = write_indexed(
             &esp.join("EFI/seraph/bootstrap.bundle"),
-            2,
             &[
-                ("init".to_owned(), b"\x7fELF init".to_vec()),
-                ("/services/vfsd".to_owned(), b"\x7fELF vfsd".to_vec()),
+                ("init", b"\x7fELF init"),
+                ("/services/vfsd", b"\x7fELF vfsd"),
             ],
-        )
-        .unwrap();
+        );
+        put(&root, &bundle::INDEX_NAME[1..], &index);
         pack(&image, &esp, &root, &dir.join("data"));
         (esp, root, image)
+    }
+
+    /// Write at `path` the bundle of the `(name, object)` entries `entries`
+    /// and, last, their index, unsigned, which it returns.
+    fn write_indexed(path: &Path, entries: &[(&str, &[u8])]) -> Vec<u8>
+    {
+        let mut lines: Vec<crate::signing::IndexEntry> = entries
+            .iter()
+            .map(|(name, object)| ((*name).to_owned(), objsig::index::body_digest(object)))
+            .collect();
+        lines.sort();
+        let index = crate::signing::index_body_as(&lines, objsig::Names::Bundle).unwrap();
+        let mut all: Vec<(String, Vec<u8>)> = entries
+            .iter()
+            .map(|(name, object)| ((*name).to_owned(), object.to_vec()))
+            .collect();
+        all.push((bundle::INDEX_NAME.to_owned(), index.clone()));
+        bundle::write_bundle(path, u32::try_from(all.len()).unwrap(), &all).unwrap();
+        index
     }
 
     /// The ESP check of the image at `image` against its root partition.
@@ -772,12 +790,11 @@ mod tests
         let dir = scratch("kernel");
         let (esp, sysroot, image) = fixture(&dir);
         let empty = dir.join("empty");
-        bundle::write_bundle(
+        let index = write_indexed(
             &esp.join("EFI/seraph/bootstrap.bundle"),
-            1,
-            &[("init".to_owned(), b"\x7fELF ktest".to_vec())],
-        )
-        .unwrap();
+            &[("init", b"\x7fELF ktest")],
+        );
+        put(&sysroot, &bundle::INDEX_NAME[1..], &index);
         pack(&image, &esp, &empty, &empty);
         let volumes = Volumes::read(&image, None).unwrap();
         check_contents(&volumes, Image::Kernel).unwrap();
@@ -789,15 +806,14 @@ mod tests
             "config/bundle/ktest.list",
             b"init /tests/ktest\n/services/vfsd\n",
         );
-        bundle::write_bundle(
+        let index = write_indexed(
             &esp.join("EFI/seraph/bootstrap.bundle"),
-            2,
             &[
-                ("init".to_owned(), b"\x7fELF ktest".to_vec()),
-                ("/services/vfsd".to_owned(), b"\x7fELF vfsd".to_vec()),
+                ("init", b"\x7fELF ktest"),
+                ("/services/vfsd", b"\x7fELF vfsd"),
             ],
-        )
-        .unwrap();
+        );
+        put(&sysroot, &bundle::INDEX_NAME[1..], &index);
         pack(&image, &esp, &empty, &empty);
         let volumes = Volumes::read(&image, None).unwrap();
         let error = format!(

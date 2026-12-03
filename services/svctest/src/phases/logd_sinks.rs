@@ -67,9 +67,10 @@
 //!   update its notice of the framebuffer's drops, as for the stopped
 //!   driver, which only a writer serving the new instance does.
 //! - **Serial stopped.** The phase stops every thread of the serial driver,
-//!   the `hold` sink's, and sends more lines than logd has receive threads,
-//!   each taken. It then sends lines until logd refuses one `WINDOW_FULL`,
-//!   which it must do once svctest's lines the stopped sink has not written
+//!   the `hold` sink's, and sends more lines than the one thread logd
+//!   receives on, each taken. It then sends lines until logd refuses one
+//!   `WINDOW_FULL`, which it must do once svctest's lines the stopped sink has
+//!   not written
 //!   pass the hold window (`HOLD_WINDOW`), with a retry hint of 1 ms to the
 //!   stall bound. Once the stall bound has passed the sink is stalled and
 //!   holds no sender: the refused line, sent again, is taken. The last line

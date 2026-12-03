@@ -429,10 +429,13 @@ is.
 
 - The bundle header is parsed by `abi/boot-protocol`'s `bundle` module, which refuses an entry past
   the end of the file or off a page boundary, and the bootloader verifies every entry under its
-  entry name before it uses any, refuses entry bodies out of order or sharing a page, a second or
-  missing `init`, a missing boot-time policy, and an entry not named by an install path
-  (`verify_bundle` in `core/boot/src/main.rs`; [signing.md](signing.md) § Which Stage Verifies
-  What).
+  entry name before it uses any, refuses entry bodies out of order or sharing a page, two entries
+  of one name, a missing `init`, a missing boot-time policy, and an entry not named by an install
+  path. The bundle's signed index names every other entry with the SHA-512 of its body: the
+  bootloader verifies it before it parses it, refuses an entry the index does not name and a name
+  of the index the bundle lacks before it verifies any other entry, and refuses an entry whose body
+  is not its line's (`verify_bundle` in `core/boot/src/main.rs`; [signing.md](signing.md) § Which
+  Stage Verifies What).
 - The kernel checks the `BootInfo` it receives before it uses it (`validate_boot_info` in
   `core/kernel/src/validate.rs`); this is a consistency check on a trusted producer, not a defence
   against this attacker.
@@ -498,8 +501,10 @@ is.
 
 **Gaps.**
 
-- The bundle header is unsigned, so the attacker can drop an entry, which fails the boot when it is
-  needed ([signing.md](signing.md) § Which Stage Verifies What).
+- The bundle header is unsigned, and the index binds the entries to one another but not to the
+  boot: a whole other signed bundle with its own index, at a security version the machine's floor
+  admits, verifies, as an older signed configuration directory does (§ Boot-Chain Signatures,
+  Gaps; [signing.md](signing.md) § Threat Model).
 
 ---
 
@@ -625,9 +630,10 @@ and the verifier), `shared/crypto` (the primitives), `core/boot/src/main.rs`,
 
 - `objsig` (`xtask/fuzz/targets/src/bin/objsig.rs`) drives `objsig::property::objsig_holds` over
   an input read as a signed object, signed attributes, a certificate, a trust store, an enrolled
-  store and a trust request, from the seeds in `shared/objsig/fuzz/objsig/seeds/`: `split` and
-  its records, `Attributes::parse`, `Certificate::parse`, `TrustStore::parse`,
-  `EnrolledStore::parse` and `TrustRequest::parse`. CI's gating `fuzz` job runs it on a pull
+  store, a trust request and a directory or bundle index, from the seeds in
+  `shared/objsig/fuzz/objsig/seeds/`: `split` and its records, `Attributes::parse`,
+  `Certificate::parse`, `TrustStore::parse`, `EnrolledStore::parse`, `TrustRequest::parse`, and
+  `index::Index::parse_as` under each names rule. CI's gating `fuzz` job runs it on a pull
   request whose change can affect it and the campaign for 30 minutes.
 - The `proofs` modules of `shared/objsig/src/trailer.rs`, `shared/objsig/src/attrs.rs`,
   `shared/objsig/src/cert.rs`, `shared/objsig/src/store.rs` and `shared/objsig/src/enrol.rs` prove
@@ -652,8 +658,8 @@ and the verifier), `shared/crypto` (the primitives), `core/boot/src/main.rs`,
   delete the enrolled store; on a platform whose firmware refuses the floor's write, the machine's
   floor never rises, so even under Secure Boot a whole older image boots, its bootloader and older
   floor included ([signing.md](signing.md) § Rollback Floor); and an older signed configuration
-  directory at an admitted security version verifies
-  ([#1416](https://github.com/kottlerg/seraph/issues/1416)).
+  directory, or a whole other signed bootstrap bundle with its index, at an admitted security
+  version verifies ([#1416](https://github.com/kottlerg/seraph/issues/1416)).
 - Secure Boot and a TPM are not required by the platform floor
   ([#1420](https://github.com/kottlerg/seraph/issues/1420)), and no project root key signs releases
   yet ([#1073](https://github.com/kottlerg/seraph/issues/1073)).

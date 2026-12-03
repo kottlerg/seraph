@@ -71,11 +71,11 @@ their slot names, `kernel` and `init`, since the bootloader loads them by slot, 
 
 The ESP is derived state. It holds the bootloader (at `\EFI\seraph\boot.efi` and at the UEFI
 fallback path), the kernel (`\EFI\seraph\kernel`), and the bootstrap bundle
-(`\EFI\seraph\bootstrap.bundle`), whose entries are byte copies of installed files chosen by a
-list in configuration. Beside them it holds only the bootloader's presence-only knobs, which
-carry no content ([bootstrap.md](bootstrap.md)), and, when one is staged, a trust request
-(`\EFI\seraph\trust-request`), which changes the trust store the bootloader keeps in firmware
-storage ([signing.md](signing.md) § Trust Store).
+(`\EFI\seraph\bootstrap.bundle`), whose entries are byte copies of installed files chosen by a list
+in configuration, and the bundle's signed index, which the compose appends. Beside them it holds
+only the bootloader's presence-only knobs, which carry no content ([bootstrap.md](bootstrap.md)),
+and, when one is staged, a trust request (`\EFI\seraph\trust-request`), which changes the trust
+store the bootloader keeps in firmware storage ([signing.md](signing.md) § Trust Store).
 
 Composing the ESP copies files. It never signs, needs no key, and writes nothing secret: every
 object on the ESP is signed and public, and the trust stores the bootloader verifies against are
@@ -85,16 +85,16 @@ only objects that carry the boot-module role, or, under `/config/` (a platform t
 configuration role; the bootloader refuses an entry without it, so writing the list cannot make an
 object bootable that its signer did not permit.
 
-An ESP whose objects all equal their installed files verifies as those files do. Composition
-checks that equality once it has written the ESP, and refuses an ESP it cannot establish it for:
-one whose object is missing, differs from its installed file or copies one that is not installed,
-whose bundle holds an entry its list does not name or lacks one it names, or that holds any other
-file than an empty presence-only knob in `\EFI\seraph\` or a trust request at
-`\EFI\seraph\trust-request`. Once it has written the disk image, the
-pack makes the same check of the image, its ESP against the installed files (those of its root
-partition, or the sysroot's for the kernel layer's image, whose root and data partitions hold no
-file), read back by xtask's FAT reader, after `fsck.fat -n` has checked every FAT volume of
-it, so a pack that wrote one side alone, or wrote a volume an independent reader refuses, fails
+An ESP whose objects all equal their installed files verifies as those files do. Composition checks
+that equality once it has written the ESP, and refuses an ESP it cannot establish it for: one whose
+object is missing, differs from its installed file or copies one that is not installed, whose bundle
+holds an entry its list does not name, its signed index apart, or lacks one it names, or that holds
+any other file than an empty presence-only knob in `\EFI\seraph\` or a trust request at
+`\EFI\seraph\trust-request`. Once it has written the disk image, the pack makes the same check of
+the image, its ESP against the installed files (those of its root partition, or the sysroot's for
+the kernel layer's image, whose root and data partitions hold no file), read back by xtask's FAT
+reader, after `fsck.fat -n` has checked every FAT volume of it, so a pack that wrote one side alone,
+or wrote a volume an independent reader refuses, fails
 ([xtask/README.md](../xtask/README.md#the-image-check) § The image check).
 
 ---
@@ -108,6 +108,9 @@ loading from it, and nothing else. On the default boot that is:
   the root is mounted;
 - the boot-time policy, `/config/boot/policy.conf`, which every bundle carries: the bootloader
   refuses a bundle without it ([signing.md](signing.md) § Configuration);
+- the bundle's signed index, `/config/boot/bundle.index`, which names every other entry: the
+  bootloader refuses a bundle with an entry the index does not name, and exposes the index as no
+  boot module ([signing.md](signing.md) § Which Stage Verifies What);
 - memmgr and procmgr, which init loads itself, and devmgr and vfsd, which it starts through
   procmgr ([process-lifecycle.md](process-lifecycle.md) § Userspace Boot Order);
 - the IOMMU driver of the architecture, which devmgr binds before any DMA-capable driver maps a

@@ -90,9 +90,14 @@ pub fn cpu_count() -> Result<u32, String>
 /// The idle-halt count of the CPU the calling thread runs on, marked right
 /// before a measured loop, whose halts since the mark [`IdleSpan::close`]
 /// reads right after it (shared/bench/README.md § Idle halts). The thread is
-/// pinned to that CPU for the whole loop and makes no other `IdleHalts` call
-/// in it.
-pub struct IdleSpan(());
+/// pinned to that CPU for the whole loop and makes no `IdleHalts` call in it
+/// but through the span: [`IdleSpan::mark`] reads the halts of a part of the
+/// loop, a window, and the span sums every part.
+pub struct IdleSpan
+{
+    /// The halts read so far, `None` once a read failed.
+    halts: Option<u64>,
+}
 
 impl IdleSpan
 {
@@ -101,17 +106,27 @@ impl IdleSpan
     pub fn open() -> Self
     {
         let _ = syscall::idle_halts();
-        Self(())
+        Self { halts: Some(0) }
+    }
+
+    /// The halts of the CPU since the span's previous call, which this call
+    /// adds to the span's count; `None` when the read failed, and the span
+    /// then has no count.
+    pub fn mark(&mut self) -> Option<u64>
+    {
+        let halts = syscall::idle_halts().ok();
+        self.halts = self.halts.zip(halts).map(|(sum, h)| sum.saturating_add(h));
+        halts
     }
 
     /// The halts of the CPU since [`IdleSpan::open`], read where the
-    /// measured loop ends; `None` when the read failed, and the line then
+    /// measured loop ends; `None` when a read failed, and the line then
     /// carries no `idle_halts=`.
-    pub fn close(self) -> Option<u64>
+    pub fn close(mut self) -> Option<u64>
     {
-        // The span ends here: its marker is consumed, so a span is closed once.
-        let Self(()) = self;
-        syscall::idle_halts().ok()
+        // The span ends here: it is consumed, so a span is closed once.
+        let _ = self.mark();
+        self.halts
     }
 }
 

@@ -584,9 +584,11 @@ fn frame_pages_of(node: &Node) -> u64
 /// For every index below the slot count the owning [`Arena`] has carved,
 /// [`SlotStore::slot_ptr`] MUST return null or a pointer to the storage that
 /// [`SlotStore::read`] and [`SlotStore::write`] reach for that index,
-/// aligned for [`Slot`] and valid for reads and writes, through `&self`,
-/// for as long as the store lives. [`Arena`]'s safe counter accessors
-/// ([`Arena::count`], [`Arena::set_count`]) read and write through it.
+/// aligned for [`Slot`] and valid for reads and writes through `&self`
+/// until the store's next call that takes `&mut self` ([`SlotStore::write`],
+/// [`SlotStore::replace`]), which may move the storage. [`Arena`]'s safe
+/// counter accessors ([`Arena::count`], [`Arena::set_count`]) read and write
+/// through it, never across such a call.
 pub unsafe trait SlotStore
 {
     /// Read the slot at `idx`.
@@ -876,10 +878,11 @@ impl<S: SlotStore> Arena<S>
         // slot for `Slot`, whose alignment is 8, and the payload and each
         // counter lie at multiples of 8 in it), initialised (every byte of a
         // `BudgetCells` is a counter's, written with the slot), and valid for
-        // reads and writes through `&self` as long as the store, so the
-        // arena, lives (the `SlotStore` contract); the caller's contract keeps
-        // every store through it from overlapping a non-atomic access of the
-        // slot.
+        // reads and writes through `&self` until the store's next `&mut self`
+        // call (the `SlotStore` contract), which cannot come while the
+        // returned reference, borrowed from `&self`, lives; the caller's
+        // contract keeps every store through it from overlapping a
+        // non-atomic access of the slot.
         Some(unsafe { AtomicU64::from_ptr(word) })
     }
 
@@ -1005,7 +1008,9 @@ pub(crate) mod test_store
 
     // SAFETY: `slot_ptr` returns the cell of slot `idx`, which `read` and
     // `write` reach, aligned for `Slot` and writable through `UnsafeCell`;
-    // a carved index lies below the vector's length, which never shrinks.
+    // a carved index lies below the vector's length, and the vector moves
+    // its cells only when it grows, in `write` and `replace`, which take
+    // `&mut self`.
     unsafe impl SlotStore for VecStore
     {
         unsafe fn read(&self, idx: NodeIdx) -> Slot

@@ -270,14 +270,16 @@ wait is one state machine, `svcmgr_defs::memory_wait` (host-tested over every tr
 | State | Event | Next state |
 |---|---|---|
 | decided (step 1 charged the death's restart to the budget) | create refused `OUT_OF_MEMORY`, the service outside the reserve and not the log sink, svcmgr holding the pressure Notification | waiting |
-| decided | any other create failure, or one of a reserve service, of the log sink, or with no Notification | down |
+| decided, the log sink | its create refused or failed in any way, with or without the Notification | waiting (the log sink's wait) |
+| decided | any other create failure, or one of a reserve service other than the log sink, or with no Notification | down |
 | waiting | a signal (a change of level) read below `CRITICAL` | retry (on a signal) |
 | waiting | a signal read at `CRITICAL` | waiting |
-| waiting, level read | the retry deadline, armed `MEMORY_RETRY_MS` (1 s) ahead and moved by no other event, passes, whatever woke the main loop | retry (timed, counted only when the level reads below `CRITICAL`); the next deadline armed |
-| waiting | the level reads unread (memmgr did not answer) | waiting; deadline cleared, no timer |
+| waiting, level read, or the log sink waiting | the retry deadline, armed `MEMORY_RETRY_MS` (1 s) ahead and moved by no other event, passes, whatever woke the main loop | retry (timed, counted only when the level reads below `CRITICAL`, and always for the log sink; with the level unread, of the log sink alone); the next deadline armed |
+| waiting, the log sink not waiting | the level reads unread (memmgr did not answer) | waiting; deadline cleared, no timer |
 | retry | the new instance runs | restarted |
 | retry | the new instance dies during its bootstrap | a new death: step 1, charged |
 | retry | create refused `OUT_OF_MEMORY` | waiting, a counted retry counted; down once the counted retries reach `MEMORY_RETRY_LIMIT` (60) |
+| retry, the log sink | create refused or failed in any way | waiting, a timed retry counted; down once the timed retries reach `LOG_SINK_RETRY_LIMIT` (10) |
 | retry | any other failure | down |
 
 - **Waiting.** The entry is inactive, holds no instance, and records the death's exit reason and
@@ -300,6 +302,19 @@ wait is one state machine, `svcmgr_defs::memory_wait` (host-tested over every tr
   counted: an episode oomd has yet to end spends none of the limit. A retry's refusal for want of
   memory logs nothing, so a wait that holds at `CRITICAL` adds no line per timed retry; the wait's
   own lines (`waits for memory`, `given up`, `service restarted`) report it.
+- **The log sink's wait.** The log sink's permanent loss leaves the system with no log and, the
+  sink being `critical = yes`, shuts it down, so one refused create, a sample of a reserve drawn
+  for a moment or of a call that timed out, does not decide it. The log sink waits on any failure
+  of its create, with or without the Notification, and its retry deadline runs whatever the level
+  reads; a timed retry made with the level unread retries the log sink alone. Every timed retry of
+  its wait is counted, at `CRITICAL` too, since a system with no log must not wait on an episode
+  with no end, and it goes down once they reach `LOG_SINK_RETRY_LIMIT`, about 10 s. Its wait writes
+  no line while no receiver exists: once a next instance runs, svcmgr writes the death's held lines
+  (§ Supervision hierarchy), then `restart of logd waited <n> timed retries` and
+  `service restarted`; when the wait ends down, none. An instance a retry makes that dies during
+  its bootstrap is a new death, charged to the budget; a wait it enters carries the timed retries
+  on, so the log sink's whole wait stays within the limit, and its held lines name the death the
+  wait restarted and count the instances that died since.
 - **Down.** `permanent_death_outcome`: `critical` decides the rest, an `Unrecoverable` outcome
   starting the graceful shutdown.
 
@@ -536,7 +551,8 @@ the rest `LOG_CALL_UNANSWERED_TIMEOUT_MS`, per
 once the new instance has started and been served its bootstrap round,
 with one line counting the instances that died during their bootstrap
 before it, and none when no instance follows (the policy or the budget refuses the restart,
-or the restart fails), since no receiver is left to take them. Before it writes
+or its restart's memory wait ends down, § Decision tree), since no receiver is left to take them.
+While that wait holds, svcmgr writes none of them. Before it writes
 them it tells its log client that the receiver restarted
 (`std::os::seraph::log::receiver_restarted`): a line svcmgr wrote while the dead
 instance received nothing, as when it died in its handover from init-logd before its

@@ -6,7 +6,7 @@
 //! Signature refusal test: each verifier of docs/signing.md refuses an object
 //! that does not verify, and the boot reports the refusal it is owed.
 //!
-//! The case boots the current sysroot eight times, each from disk images
+//! The case boots the current sysroot ten times, each from disk images
 //! that carry objects no build makes, written in place of the sysroot's
 //! through [`crate::disk::create_disk_image_substituting`]:
 //!
@@ -14,8 +14,17 @@
 //!   it (`Failed(BodyHash)`).
 //! - `bundle`: the `/services/drivers/virtio-blk` entry of the bundle with a
 //!   body byte flipped; the bootloader refuses it (`Failed(BodyHash)`).
+//! - `bundle-added`: the bundle with an entry its signed index does not
+//!   name, the serial driver `/services/drivers/serial` validly signed under
+//!   its install path in the driver and boot-module roles, as a boot-bundle
+//!   driver is; the bootloader refuses the bundle before it verifies that
+//!   entry, so devmgr is never handed it.
+//! - `bundle-mixed`: the bundle's `/services/drivers/virtio-blk` entry
+//!   validly signed over another body than the one the index names, as an
+//!   entry of another signed bundle is; the bootloader refuses the bundle.
 //! - `policy-missing`: the bundle without its boot-time policy entry,
-//!   `/config/boot/policy.conf`; the bootloader refuses the bundle.
+//!   `/config/boot/policy.conf`, and with its index signed again without it;
+//!   the bootloader refuses the bundle.
 //! - `revoked`: a bootloader built under the build's trust store with the
 //!   signing key revoked; it refuses the kernel (`Failed(Revoked)`).
 //! - `rootfs`: `/services/timed` with a body byte flipped, `/services/pwrmgr`
@@ -213,8 +222,21 @@ const TABLE_REFUSED: &str = "platform table /config/devmgr/platform/qemu-virt.pl
                              verified read refused it (InvalidData); passed over";
 const NO_TABLE: &str = "no platform description table for this machine; no platform-table records";
 
-/// The bundle entry the `bundle` case tampers with.
+/// The bundle entry the `bundle` case tampers with, and the one the
+/// `bundle-mixed` case signs over another body.
 const BUNDLE_ENTRY: &str = "/services/drivers/virtio-blk";
+
+/// The driver the `bundle-added` case adds to the bundle, which no bundle
+/// list names: a console, outside the bootstrap closure
+/// (docs/boot-media.md § The Bootstrap Closure), installed on both
+/// architectures.
+const ADDED_DRIVER: &str = "services/drivers/serial";
+
+/// The bootloader's reasons for a bundle entry its signed index does not
+/// name, and for one whose body is not the one the index names
+/// (`bundle_set_matches` and `verify_bundle` in `core/boot/src/main.rs`).
+const NOT_INDEXED: &str = "the index does not name it";
+const NOT_INDEXED_BODY: &str = "its body is not the one the index names";
 
 /// The bundle's boot-time policy entry
 /// (`boot_protocol::bundle::POLICY_ENTRY_NAME`).
@@ -364,7 +386,13 @@ fn prepare(ctx: &Context, args: &CaseArgs, dir: &Path) -> Result<Vec<Case>>
         name: "policy-missing",
         substitutes: vec![sub(
             BUNDLE,
-            bundle_with_policy(dir, "bootstrap.bundle.no-policy", &init_bundle, None)?,
+            bundle_with_policy(
+                dir,
+                "bootstrap.bundle.no-policy",
+                &init_bundle,
+                None,
+                &signer,
+            )?,
         )],
         expect: vec![POLICY_MISSING.to_owned()],
         timeout: BOOTLOADER_TIMEOUT,
@@ -374,11 +402,13 @@ fn prepare(ctx: &Context, args: &CaseArgs, dir: &Path) -> Result<Vec<Case>>
     Ok(vec![
         kernel_case,
         bundle_case,
+        bundle_added_case(ctx, dir, &init_bundle, &signer)?,
+        bundle_mixed_case(dir, &init_bundle, &signer)?,
         policy_missing,
         revoked_case(ctx, args, dir, &signer)?,
         rootfs_case(ctx, args.arch, dir, &signer)?,
         configuration_case(ctx, dir, &signer, &scoped)?,
-        policy_key_case(dir, &init_bundle, &scoped)?,
+        policy_key_case(dir, &init_bundle, &scoped, &signer)?,
         index_case(ctx, dir)?,
     ])
 }
@@ -420,10 +450,105 @@ fn role_scoped(ctx: &Context, args: &CaseArgs, dir: &Path, signer: &Signer) -> R
     })
 }
 
+/// The `bundle-added` case: `bundle` with [`ADDED_DRIVER`] added, signed by
+/// `signer` under its install path in the driver and boot-module roles, and
+/// its index as it was, which does not name it.
+fn bundle_added_case(ctx: &Context, dir: &Path, bundle: &[u8], signer: &Signer) -> Result<Case>
+{
+    let name = install_name(ADDED_DRIVER);
+    let installed = read_sysroot(ctx, ADDED_DRIVER)?;
+    let object = signer.sign(
+        crate::signing::body_of(&installed)?,
+        RoleSet::of(&[Role::Driver, Role::BootModule]),
+        &name,
+    )?;
+    Ok(Case {
+        name: "bundle-added",
+        substitutes: vec![sub(
+            BUNDLE,
+            bundle_with_entry(dir, "bootstrap.bundle.added", bundle, &name, &object)?,
+        )],
+        expect: vec![index_refusal(&name, NOT_INDEXED)],
+        timeout: BOOTLOADER_TIMEOUT,
+        answer: None,
+    })
+}
+
+/// The `bundle-mixed` case: `bundle` with its [`BUNDLE_ENTRY`] entry signed
+/// by `signer`, in the roles and under the name it was signed with, over its
+/// body with one byte appended, and its index as it was.
+fn bundle_mixed_case(dir: &Path, bundle: &[u8], signer: &Signer) -> Result<Case>
+{
+    let entries = crate::bundle::parse_entries(bundle)?;
+    let (_, object) = entries
+        .iter()
+        .find(|(name, _)| name == BUNDLE_ENTRY)
+        .with_context(|| format!("the bundle holds no entry {BUNDLE_ENTRY}"))?;
+    let roles = objsig::split(object)
+        .map_err(|e| err!("the entry {BUNDLE_ENTRY} is not a signed object ({e:?})"))?
+        .records()
+        .next()
+        .with_context(|| format!("the entry {BUNDLE_ENTRY} carries no record"))?
+        .attrs
+        .roles;
+    let mut body = crate::signing::body_of(object)?.to_vec();
+    body.push(0);
+    let other = signer.sign(&body, roles, BUNDLE_ENTRY)?;
+    Ok(Case {
+        name: "bundle-mixed",
+        substitutes: vec![sub(
+            BUNDLE,
+            bundle_with_entry(dir, "bootstrap.bundle.mixed", bundle, BUNDLE_ENTRY, &other)?,
+        )],
+        expect: vec![index_refusal(BUNDLE_ENTRY, NOT_INDEXED_BODY)],
+        timeout: BOOTLOADER_TIMEOUT,
+        answer: None,
+    })
+}
+
+/// Write to `dir/file` the bundle `bundle` with its entry `name` replaced by
+/// `object`, or, when it has none, `object` added as `name` before its
+/// index; every other entry, the index among them, as it was. Returns its
+/// path.
+///
+/// # Errors
+/// When `bundle` does not parse, or the write fails.
+fn bundle_with_entry(
+    dir: &Path,
+    file: &str,
+    bundle: &[u8],
+    name: &str,
+    object: &[u8],
+) -> Result<PathBuf>
+{
+    let mut entries: Vec<(String, Vec<u8>)> = crate::bundle::parse_entries(bundle)?
+        .into_iter()
+        .map(|(entry, body)| (entry, body.to_vec()))
+        .collect();
+    if let Some(slot) = entries.iter_mut().find(|(entry, _)| entry == name)
+    {
+        slot.1 = object.to_vec();
+    }
+    else
+    {
+        let at = entries
+            .iter()
+            .position(|(entry, _)| entry == crate::bundle::INDEX_NAME)
+            .unwrap_or(entries.len());
+        entries.insert(at, (name.to_owned(), object.to_vec()));
+    }
+    let count = u32::try_from(entries.len()).context("entry count past u32")?;
+    let path = dir.join(file);
+    crate::bundle::write_bundle(&path, count, &entries)?;
+    Ok(path)
+}
+
 /// The `policy-key` case: the [`RoleScoped`] bootloader, and `bundle` with
 /// its policy entry signed in the configuration role by the key that
-/// bootloader's store trusts for every role but configuration.
-fn policy_key_case(dir: &Path, bundle: &[u8], scoped: &RoleScoped) -> Result<Case>
+/// bootloader's store trusts for every role but configuration, and its index
+/// signed again by `signer` ([`bundle_with_policy`]).
+fn policy_key_case(dir: &Path, bundle: &[u8], scoped: &RoleScoped, signer: &Signer)
+-> Result<Case>
 {
     let entries = crate::bundle::parse_entries(bundle)?;
     let (_, policy) = entries
@@ -438,7 +563,13 @@ fn policy_key_case(dir: &Path, bundle: &[u8], scoped: &RoleScoped) -> Result<Cas
     let mut substitutes = scoped.bootloader.clone();
     substitutes.push(sub(
         BUNDLE,
-        bundle_with_policy(dir, "bootstrap.bundle.policy-key", bundle, Some(&foreign))?,
+        bundle_with_policy(
+            dir,
+            "bootstrap.bundle.policy-key",
+            bundle,
+            Some(&foreign),
+            signer,
+        )?,
     ));
     Ok(Case {
         name: "policy-key",
@@ -451,16 +582,20 @@ fn policy_key_case(dir: &Path, bundle: &[u8], scoped: &RoleScoped) -> Result<Cas
 
 /// Write to `dir/name` the bundle `bundle` with its [`POLICY`] entry
 /// replaced by `policy`, or left out when `policy` is `None`, every other
-/// entry as it was; returns its path.
+/// entry as it was, and, last, the bundle's index of its entries then
+/// (`crate::bundle::index_body_of`) signed by `signer` in the
+/// configuration role in place of its own, so the bootloader refuses the
+/// bundle for the policy alone; returns its path.
 ///
 /// # Errors
-/// When `bundle` does not parse or holds no [`POLICY`] entry, or the
-/// write fails.
+/// When `bundle` does not parse or holds no [`POLICY`] entry, the index
+/// cannot be signed, or the write fails.
 pub(super) fn bundle_with_policy(
     dir: &Path,
     name: &str,
     bundle: &[u8],
     policy: Option<&[u8]>,
+    signer: &Signer,
 ) -> Result<PathBuf>
 {
     let entries = crate::bundle::parse_entries(bundle)?;
@@ -468,8 +603,9 @@ pub(super) fn bundle_with_policy(
         entries.iter().any(|(entry, _)| entry == POLICY),
         "the bundle holds no entry {POLICY}"
     );
-    let kept: Vec<(String, Vec<u8>)> = entries
+    let mut kept: Vec<(String, Vec<u8>)> = entries
         .into_iter()
+        .filter(|(entry, _)| entry != crate::bundle::INDEX_NAME)
         .filter_map(|(entry, body)| {
             if entry != POLICY
             {
@@ -478,6 +614,12 @@ pub(super) fn bundle_with_policy(
             policy.map(|policy| (entry, policy.to_vec()))
         })
         .collect();
+    let index = signer.sign(
+        &crate::bundle::index_body_of(&kept)?,
+        RoleSet::of(&[Role::Configuration]),
+        crate::bundle::INDEX_NAME,
+    )?;
+    kept.push((crate::bundle::INDEX_NAME.to_owned(), index));
     let count = u32::try_from(kept.len()).context("entry count past u32")?;
     let path = dir.join(name);
     crate::bundle::write_bundle(&path, count, &kept)?;
@@ -970,6 +1112,14 @@ fn install_name(path: &str) -> String
 fn boot_refusal(object: &str, refusal: &str) -> String
 {
     format!("{BOOT_FATAL}signature verification refused: {object}: {refusal}")
+}
+
+/// The bootloader's fatal line for the bundle entry `object` refused by the
+/// bundle's signed index for `reason` (`BootError::BundleIndex` in
+/// `core/boot/src/error.rs`).
+fn index_refusal(object: &str, reason: &str) -> String
+{
+    format!("{BOOT_FATAL}bootstrap.bundle does not match its signed index: {object}: {reason}")
 }
 
 /// `object`, a signed object, with the middle byte of its body inverted and
@@ -1529,22 +1679,33 @@ mod tests
     }
 
     // Defect caught: a rewritten bundle that loses, reorders or alters an
-    // entry other than the policy, or keeps the policy it was told to drop.
+    // entry other than the policy and the index, keeps the policy it was told
+    // to drop, or keeps an index that names the entries it held before, so
+    // the bootloader refuses it for the index rather than the policy; or an
+    // entry added or replaced elsewhere than asked, or the index changed.
     #[test]
-    fn a_bundle_with_another_policy_changes_that_entry_alone()
+    fn a_bundle_with_another_policy_or_entry_changes_that_entry_alone()
     {
         let root = crate::signing::testing::scratch("test-signing-policy");
         fs::create_dir_all(&root).unwrap();
-        let entries = vec![
-            ("init".to_owned(), signed(b"\x7fELF init")),
+        let signer = crate::signing::testing::signer(&root.join("keys"), Arch::X86_64);
+        let sign = |body: &[u8]| {
+            signer
+                .sign(body, RoleSet::of(&[Role::Service]), "/services/x")
+                .unwrap()
+        };
+        let mut entries = vec![
+            ("init".to_owned(), sign(b"\x7fELF init")),
             (
                 POLICY.to_owned(),
-                signed(b"dma-confinement = opportunistic\n"),
+                sign(b"dma-confinement = opportunistic\n"),
             ),
-            (BUNDLE_ENTRY.to_owned(), signed(b"\x7fELF blk")),
+            (BUNDLE_ENTRY.to_owned(), sign(b"\x7fELF blk")),
         ];
+        let index = sign(&crate::bundle::index_body_of(&entries).unwrap());
+        entries.push((crate::bundle::INDEX_NAME.to_owned(), index));
         let path = root.join("bundle");
-        crate::bundle::write_bundle(&path, 3, &entries).unwrap();
+        crate::bundle::write_bundle(&path, 4, &entries).unwrap();
         let bundle = fs::read(&path).unwrap();
         let owned = |bytes: &[u8]| -> Vec<(String, Vec<u8>)> {
             crate::bundle::parse_entries(bytes)
@@ -1553,23 +1714,68 @@ mod tests
                 .map(|(name, body)| (name, body.to_vec()))
                 .collect()
         };
+        // The entries but the index, and the index's body, which names them.
+        let split = |bytes: &[u8]| {
+            let mut all = owned(bytes);
+            let (name, index) = all.pop().unwrap();
+            assert_eq!(name, crate::bundle::INDEX_NAME);
+            let body = crate::signing::body_of(&index).unwrap().to_vec();
+            assert_eq!(body, crate::bundle::index_body_of(&all).unwrap());
+            (all, body)
+        };
 
         let dropped =
-            fs::read(bundle_with_policy(&root, "dropped", &bundle, None).unwrap()).unwrap();
-        let mut without = entries.clone();
-        without.remove(1);
-        assert_eq!(owned(&dropped), without);
-
-        let other = signed(b"dma-confinement = required\n");
-        let replaced =
-            fs::read(bundle_with_policy(&root, "replaced", &bundle, Some(&other)).unwrap())
+            fs::read(bundle_with_policy(&root, "dropped", &bundle, None, &signer).unwrap())
                 .unwrap();
-        let mut with = entries.clone();
-        with[1].1.clone_from(&other);
-        assert_eq!(owned(&replaced), with);
+        let mut without = entries[..3].to_vec();
+        without.remove(1);
+        assert_eq!(split(&dropped).0, without);
 
-        bundle_with_policy(&root, "none", &dropped, None).unwrap_err();
+        let other = sign(b"dma-confinement = required\n");
+        let replaced = fs::read(
+            bundle_with_policy(&root, "replaced", &bundle, Some(&other), &signer).unwrap(),
+        )
+        .unwrap();
+        let mut with = entries[..3].to_vec();
+        with[1].1.clone_from(&other);
+        assert_eq!(split(&replaced).0, with);
+
+        bundle_with_policy(&root, "none", &dropped, None, &signer).unwrap_err();
+
+        // An entry added before the index, and one replaced in its place,
+        // the index as it was.
+        let added = sign(b"\x7fELF serial");
+        let with_added = fs::read(
+            bundle_with_entry(&root, "added", &bundle, "/services/drivers/serial", &added).unwrap(),
+        )
+        .unwrap();
+        let mut want = entries.clone();
+        want.insert(3, ("/services/drivers/serial".to_owned(), added));
+        assert_eq!(owned(&with_added), want);
+        let mixed = sign(b"\x7fELF blk\0");
+        let with_mixed =
+            fs::read(bundle_with_entry(&root, "mixed", &bundle, BUNDLE_ENTRY, &mixed).unwrap())
+                .unwrap();
+        let mut want = entries.clone();
+        want[2].1.clone_from(&mixed);
+        assert_eq!(owned(&with_mixed), want);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    // Defect caught: an index refusal line the case owes that the bootloader
+    // does not print, so the case fails a bootloader that refuses as owed.
+    #[test]
+    fn the_index_refusal_is_the_bootloader_s()
+    {
+        assert_eq!(
+            index_refusal(BUNDLE_ENTRY, NOT_INDEXED_BODY),
+            "SERAPH BOOT FATAL: bootstrap.bundle does not match its signed index: \
+             /services/drivers/virtio-blk: its body is not the one the index names"
+        );
+        assert_eq!(
+            format!("/{ADDED_DRIVER}").as_bytes(),
+            b"/services/drivers/serial".as_slice()
+        );
     }
 
     /// A 64-bit ELF image holding a section name table and, as its second

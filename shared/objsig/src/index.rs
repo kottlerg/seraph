@@ -4,9 +4,11 @@
 // shared/objsig/src/index.rs
 
 //! The index of a configuration directory or of a drivers directory
-//! (docs/signing.md § Configuration, Directory index): the name of each file the directory holds and the
-//! SHA-512 of its body, signed like any object, so a consumer that reads the
-//! directory through its index detects a file removed from it, one added
+//! (docs/signing.md § Configuration, Directory index), and of the bootstrap
+//! bundle (docs/signing.md § Which Stage Verifies What): the name of each file
+//! the directory holds, or of each entry the bundle holds, and the SHA-512 of
+//! its body, signed like any object, so a consumer that reads the directory or
+//! the bundle through its index detects a file removed from it, one added
 //! beside the files it names, and one whose body is not the body the index
 //! was signed with (an older signed copy among them).
 //!
@@ -15,8 +17,10 @@
 //! SHA-512 of the file's body, the file less its signature trailer
 //! ([`body_digest`]), so signing a file again leaves its line unchanged. The
 //! names are strictly ascending byte for byte, so the index has one encoding
-//! and names no file twice. A name is one path component in the canonical
-//! form ([`crate::name_is_component`]) and never [`INDEX_NAME`]. An index
+//! and names no file twice. A name is one its [`Names`] admits: in a
+//! directory's index, one path component in the canonical form
+//! ([`crate::name_is_component`]) and never [`INDEX_NAME`]; in the bundle's,
+//! `init` or an install path ([`crate::name_is_install_path`]). An index
 //! naming no file is empty.
 
 use crate::EncodeError;
@@ -46,20 +50,52 @@ pub enum IndexError
     /// A line does not end in one space and [`DIGEST_HEX_LEN`] lowercase
     /// hex digits.
     Digest,
-    /// A name is not one path component in the canonical form.
+    /// A name is not one the index's [`Names`] admits.
     Name,
-    /// A name is [`INDEX_NAME`].
+    /// A name of a directory's index is [`INDEX_NAME`].
     SelfNamed,
     /// A name does not follow the one before it in byte order: a duplicate,
     /// or names out of order.
     Order,
 }
 
+/// The names an index holds, by what it indexes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Names
+{
+    /// The files of one directory, beside the index: each one path component
+    /// in the canonical form ([`crate::name_is_component`]), never
+    /// [`INDEX_NAME`].
+    Directory,
+    /// The entries of the bootstrap bundle: `init`, the slot the bootloader
+    /// loads by name, or an install path in the canonical form
+    /// ([`crate::name_is_install_path`]).
+    Bundle,
+}
+
+impl Names
+{
+    /// `Ok` when `name` is one of these names; else the rule it breaks.
+    fn admit(self, name: &[u8]) -> Result<(), IndexError>
+    {
+        match self
+        {
+            Self::Directory if !crate::name_is_component(name) => Err(IndexError::Name),
+            Self::Directory if name == INDEX_NAME => Err(IndexError::SelfNamed),
+            Self::Bundle if name != b"init" && !crate::name_is_install_path(name) =>
+            {
+                Err(IndexError::Name)
+            }
+            Self::Directory | Self::Bundle => Ok(()),
+        }
+    }
+}
+
 /// One line of an index: a file's name and the digest of its body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Entry<'a>
 {
-    /// The file's name, one path component.
+    /// The file's or the bundle entry's name, one its [`Names`] admits.
     pub name: &'a [u8],
     /// The SHA-512 of the file's body ([`body_digest`]).
     pub digest: Digest,
@@ -75,12 +111,26 @@ pub struct Index<'a>
 
 impl<'a> Index<'a>
 {
-    /// Parse `bytes`, an index's body, checking every rule of the format.
+    /// Parse `bytes`, a directory index's body ([`Names::Directory`]),
+    /// checking every rule of the format.
     ///
     /// # Errors
     ///
-    /// The first rule a line breaks, in the order of the lines.
+    /// Those of [`Self::parse_as`].
     pub fn parse(bytes: &'a [u8]) -> Result<Self, IndexError>
+    {
+        Self::parse_as(bytes, Names::Directory)
+    }
+
+    /// Parse `bytes`, an index's body whose names are `names`, checking
+    /// every rule of the format.
+    ///
+    /// # Errors
+    ///
+    /// The first rule a line breaks, in the order of the lines:
+    /// `Unterminated` before any line, then, for each line, `Digest`, the
+    /// name's rule of `names` (`Name`, `SelfNamed`), and `Order`.
+    pub fn parse_as(bytes: &'a [u8], names: Names) -> Result<Self, IndexError>
     {
         if !bytes.is_empty() && !bytes.ends_with(b"\n")
         {
@@ -90,14 +140,7 @@ impl<'a> Index<'a>
         for line in lines(bytes)
         {
             let entry = entry(line).ok_or(IndexError::Digest)?;
-            if !crate::name_is_component(entry.name)
-            {
-                return Err(IndexError::Name);
-            }
-            if entry.name == INDEX_NAME
-            {
-                return Err(IndexError::SelfNamed);
-            }
+            names.admit(entry.name)?;
             if previous.is_some_and(|before| before >= entry.name)
             {
                 return Err(IndexError::Order);
@@ -207,16 +250,28 @@ pub fn encoded_len(entries: &[Entry<'_>]) -> Option<usize>
     })
 }
 
-/// Write the index of `entries`, which are in the order the index holds
-/// them, into `out`; returns its length.
+/// Write the directory index of `entries` ([`Names::Directory`]) into `out`
+/// ([`encode_as`]).
+///
+/// # Errors
+///
+/// Those of [`encode_as`].
+pub fn encode(entries: &[Entry<'_>], out: &mut [u8]) -> Result<usize, EncodeError>
+{
+    encode_as(entries, out, Names::Directory)
+}
+
+/// Write the index of `entries`, whose names are `names` and which are in
+/// the order the index holds them, into `out`; returns its length.
 ///
 /// # Errors
 ///
 /// `BufferTooSmall` when `out` is shorter than [`encoded_len`];
 /// `TooLong` when that length overflows; `Index` when the result would not
-/// parse ([`Index::parse`]): a name that is not a component, is
-/// [`INDEX_NAME`], or is not strictly after the one before it.
-pub fn encode(entries: &[Entry<'_>], out: &mut [u8]) -> Result<usize, EncodeError>
+/// parse ([`Index::parse_as`] under `names`): a name `names` does not
+/// admit, or one not strictly after the one before it.
+pub fn encode_as(entries: &[Entry<'_>], out: &mut [u8], names: Names)
+-> Result<usize, EncodeError>
 {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let len = encoded_len(entries).ok_or(EncodeError::TooLong)?;
@@ -245,7 +300,7 @@ pub fn encode(entries: &[Entry<'_>], out: &mut [u8]) -> Result<usize, EncodeErro
         put(b'\n')?;
     }
     let written = out.get(..len).ok_or(EncodeError::BufferTooSmall)?;
-    Index::parse(written).map_err(|_| EncodeError::Index)?;
+    Index::parse_as(written, names).map_err(|_| EncodeError::Index)?;
     Ok(len)
 }
 
@@ -384,6 +439,52 @@ mod tests
         assert_eq!(Index::parse(&not_utf8), Err(IndexError::Name));
         // A space within a name is the name's: the digest follows the last.
         Index::parse(line("a b.svc", '0').as_bytes()).unwrap();
+    }
+
+    // Defect caught: a bundle index that refuses the names a bundle's entries
+    // carry (`init`, an install path), or admits one no entry can carry (a
+    // bare component, a relative or unresolved path), or a directory's rule
+    // applied to it or its rule to a directory's index.
+    #[test]
+    fn a_bundle_index_names_init_and_install_paths()
+    {
+        let names: [&[u8]; 4] = [
+            b"/config/boot/policy.conf",
+            b"/services/devmgr",
+            b"/services/drivers/virtio-blk",
+            b"init",
+        ];
+        let entries: Vec<Entry<'_>> = names.iter().map(|name| entry_of(name)).collect();
+        let mut out = std::vec![0u8; 2048];
+        let len = encode_as(&entries, &mut out, Names::Bundle).unwrap();
+        let index = Index::parse_as(&out[..len], Names::Bundle).unwrap();
+        assert!(index.entries().eq(entries.iter().copied()));
+        assert!(index.matches_digest(b"init", &body_digest(b"init")));
+        assert_eq!(Index::parse(&out[..len]), Err(IndexError::Name));
+        for (name, error) in [
+            ("devmgr", IndexError::Name),
+            ("services/devmgr", IndexError::Name),
+            ("/services/../devmgr", IndexError::Name),
+            ("/services/", IndexError::Name),
+            ("/", IndexError::Name),
+            ("", IndexError::Name),
+        ]
+        {
+            assert_eq!(
+                Index::parse_as(line(name, '0').as_bytes(), Names::Bundle),
+                Err(error),
+                "{name:?}"
+            );
+        }
+        // `index` is a directory's own name, not a bundle's.
+        assert_eq!(
+            Index::parse_as(line("index", '0').as_bytes(), Names::Bundle),
+            Err(IndexError::Name)
+        );
+        assert_eq!(
+            encode_as(&[entry_of(b"/b"), entry_of(b"/a")], &mut out, Names::Bundle),
+            Err(EncodeError::Index)
+        );
     }
 
     // Defect caught: an encoder that writes an index its parser refuses, or

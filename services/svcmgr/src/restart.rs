@@ -1874,10 +1874,8 @@ pub(crate) fn bind_instance_observers(
 ) -> bool
 {
     // The death set logs a widening of the wait set or a queue it creates.
-    crate::sink_bound::bounded(|| {
-        ctx.deaths.bind_thread(thread_cap, correlator).is_ok()
-            && bind_fault_observer(&ctx.deaths, process_handle, correlator, ctx.ipc_buf)
-    })
+    crate::sink_bound::bounded(|| ctx.deaths.bind_thread(thread_cap, correlator)).is_ok()
+        && bind_fault_observer(&ctx.deaths, process_handle, correlator, ctx.ipc_buf)
 }
 
 /// The exit reason of a service the kernel shows dead in the caps svcmgr holds
@@ -1948,8 +1946,9 @@ pub(crate) fn bind_fault_observer(
     ipc_buf: *mut u64,
 ) -> bool
 {
-    deaths
-        .bind_with(|queue| {
+    // The death set logs a widening of the wait set or a queue it creates.
+    crate::sink_bound::bounded(|| {
+        deaths.bind_with(|queue| {
             let post = syscall::cap_derive(queue, syscall::RIGHTS_EQ_POST)?;
             let msg = IpcMessage::builder(procmgr_labels::BIND_DEATH_OBSERVER)
                 .word(0, correlator)
@@ -1973,5 +1972,6 @@ pub(crate) fn bind_fault_observer(
                 }
             }
         })
-        .is_ok()
+    })
+    .is_ok()
 }

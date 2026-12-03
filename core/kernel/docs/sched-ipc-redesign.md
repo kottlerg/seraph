@@ -353,8 +353,9 @@ each change; the binding statement of the resulting invariants is
   the residual cross-CPU double-dispatch the burn-in chased: a second waker links
   the thread on the stale-`preferred_cpu` CPU while it is already linked here.
 
-- **`set_state_under_all_locks` and the `dealloc_object(Thread)` arm** acquire
-  `(*tcb).sched_lock` first (outermost), then all CPU locks ascending. Lifecycle
+- **`set_state_under_all_locks` and the `dealloc_object(Thread)` arm (through
+  `commit_cancelling_park`)** acquire `(*tcb).sched_lock` first (outermost), then all CPU locks
+  ascending. Lifecycle
   Stopped/Exited now serializes with wake/commit/dispatch on the same per-TCB
   lock — the other half of the `schedule()` data-race fix. dealloc's lifetime
   gates (the not-current scan, the `context_saved` spin, the `wake_in_flight`

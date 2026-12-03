@@ -36,6 +36,7 @@ mod load_balance_handoff_steal;
 mod msg_inject_delete_race;
 mod mutual_stop;
 mod priority_dealloc_race;
+mod recv_thread_delete_call;
 mod reply_caller_delete;
 mod retype_concurrent;
 mod sleep_list_wide;
@@ -170,7 +171,9 @@ fn rotation_slot(cycle: u32, cycles: u32, span: u32) -> u32
 /// Run all stress tests.
 #[expect(
     clippy::large_stack_frames,
-    reason = "no large local: the estimate sums the temporaries of its `run_integration_test!` \
+    clippy::too_many_lines,
+    reason = "one `run_integration_test!` line per cell runs the dispatch past the line limit; \
+              no large local: the estimate sums the temporaries of its `run_integration_test!` \
               expansions (the logged names, the closure passed to `run_isolated` and its \
               `TestResult`, about 220 B each), and the compiled frame is under 1 KiB; on init's 16 \
               KiB stack"
@@ -221,6 +224,10 @@ pub fn run_all(ctx: &TestContext)
     );
     run_integration_test!("stress::stop_source_delete", stop_source_delete::run(ctx));
     run_integration_test!("stress::reply_caller_delete", reply_caller_delete::run(ctx));
+    run_integration_test!(
+        "stress::recv_thread_delete_call",
+        recv_thread_delete_call::run(ctx)
+    );
     run_integration_test!(
         "stress::thread_cap_delete_under_use",
         thread_cap_delete_under_use::run(ctx)

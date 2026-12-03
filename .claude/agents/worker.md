@@ -139,7 +139,8 @@ orchestrator as one pick with its reasons, its downsides and what you read, and 
 everything that does not depend on the answer, on your pick. Hand back for it only when nothing
 else is left. Draft an Issue body in the scratchpad and name its path with the milestone it
 takes under docs/conventions.md § Milestones: the current one, a later one only when it depends
-on an Issue of that milestone (the body names it), or none only when it cannot be worked on now,
+on an Issue of that milestone or a planning Issue assigns it that planned milestone (the body
+names it), or none only when it cannot be worked on now,
 the body then carrying the `No milestone: <reason>` line `cargo xtask issue-file` checks. Filing
 is the orchestrator's.
 

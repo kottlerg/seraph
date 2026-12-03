@@ -1336,7 +1336,8 @@ background ([Eviction](#eviction), Selection), so write-out to swap brings the d
 the level stays `CRITICAL`. That eviction also serves a held commit overrun, which runs no direct
 reclaim of its own while crashd holds it: while a draw is short every eviction is made for it, so it
 takes any evictable chunk, an uncommitted one lent, but no uncommitted chunk of a process marked
-no-lend, which is not lent, short of a full restore headroom the committed draws leave
+no-lend, which is not lent, nor any uncommitted chunk while no swap slot is registered, short of a
+full restore headroom the committed draws leave
 ([Eviction](#eviction), Lent chunks), one short of cold, one accessed since the last sweep once the
 clock finds no other, never the chunk the held fault backs ([Eviction](#eviction), Selection). When
 a draw finds no page, memmgr

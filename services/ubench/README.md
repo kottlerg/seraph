@@ -164,9 +164,13 @@ sets, which neither case chooses. With no hardware event
 counter on a line ([shared/bench/README.md § Event
 counters](../../shared/bench/README.md#event-counters)) that difference is how the cost is read.
 Under icount both cases count the same instructions, and their lines guard the loop and the absence
-of a fault in it. Each read takes its address from the one before it, so no two walks overlap and
-no prefetcher predicts the next line. The windows run whole laps of the cycle, so the chase ends at
-its first word, which the case checks after its last window.
+of a fault in it. On the reference host the host-mode `mib=256` line is bimodal from boot to boot:
+of the five boots its baseline was taken from, three read a p50 of 385k to 532k cycles and two
+1.57M to 1.77M, so its band is wide. A comparison of a mechanism with it, such as large pages, reads
+both lines of the same boot and not the stored baseline. Each read takes its address from the one
+before it, so no two walks overlap and no prefetcher predicts the next line. The windows run whole
+laps of the cycle, so the chase ends at its first word, which the case checks after its last
+window.
 
 Before its windows the benchmark backs every page of the region by a store, so no timed read
 faults, and it holds the region resident: memmgr sweeps, harvests and evicts only while its

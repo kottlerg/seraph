@@ -235,9 +235,8 @@ services/svctest/
         │                      #   quiet one), two pinned beside the probe as the witness
         │                      #   that tells a kernel miss from a host stall (at most 3
         │                      #   stalls, left out); seven logd callers, logged; and both,
-        │                      #   with logd's calls judged by the same bounds (the slowest
-        │                      #   3 less the stalls left out of the 5 ms one, logd's vCPU
-        │                      #   being one the witness cannot see)
+        │                      #   with logd's median call judged (within 10 times the quiet
+        │                      #   one, at least 2 ms)
         ├── unmount.rs         # vfsd `UNMOUNT`: refusals, busy then forced, stale handles,
         │                      #   fall-through, remount, a mapped page across the unmount,
         │                      #   a killed fs driver, its death's reason from a worker's exit

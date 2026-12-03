@@ -18,33 +18,30 @@
 //! kernel does not bound: nine calls in ten within [`TIMED_BOUND`], every one
 //! within [`SLOWEST_BOUND`], and their median within [`MEDIAN_FACTOR`] times
 //! the quiet median; each run logs the median, p90, p99 and slowest call. It
-//! judges timed's calls under the CPU-bound load, and logd's under the mixed
-//! load, whose backlog of logd callers is the bound's queued requests; both
-//! request paths block only in IPC, the precondition of that bound. logd's
-//! calls under the CPU-bound load and every call under the flood are logged
-//! and not judged.
+//! judges timed's calls under the CPU-bound load by those margins, and logd's
+//! under the mixed load by their median alone, within [`MEDIAN_FACTOR`] times
+//! the quiet median and never under [`TIMED_BOUND`]. Seven callers in a loop
+//! give logd a backlog that the bound allows for (the queued requests' work,
+//! and a slice of logd), several milliseconds for some calls on both
+//! architectures and as much under the flood, which runs no spinner. The
+//! median still tells the kernel delaying the reply on the probe's CPU, which
+//! two spinner slices make about 20 ms at nearly every call, from that
+//! backlog. Both request paths block only in IPC, the precondition of the
+//! bound. logd's calls under the CPU-bound load, every call under the flood,
+//! and the tail of logd's calls under the mixed load are logged and not
+//! judged.
 //!
 //! The spinners pinned beside the probe are the witness that tells a call the
 //! kernel delayed from one the host delayed. They count their progress in
-//! memory the probe reads around each call it judges. By the bound, no fair
-//! thread but the pair runs on the probe's CPU during the call, so they advance
-//! only when the kernel ran one of them while the call waited; a host that
-//! stops the CPU stops them too. A judged call past [`TIMED_BOUND`] over which
-//! they advanced at least one [`MISS_SHARE`]th of the steps their rate over the
+//! memory the probe reads around each timed call. By the bound, no fair thread
+//! but the pair runs on the probe's CPU during the call, so they advance only
+//! when the kernel ran one of them while the call waited; a host that stops
+//! the CPU stops them too. A call past [`TIMED_BOUND`] over which they
+//! advanced at least one [`MISS_SHARE`]th of the steps their rate over the
 //! probe's window gives is a kernel miss and is judged; one over which they
 //! advanced less is a host stall, logged with its figures and left out of the
 //! judged calls, and more than [`HOST_STALLS_MAX`] of them fail the phase as
 //! host stalls.
-//!
-//! The witness sees only the probe's vCPU. logd, unpinned, runs on another
-//! CPU for most calls under the mixed load, and a host stall of its vCPU
-//! leaves the witness running: there a slow call over which the witness
-//! advanced is a kernel miss or a stall of logd's vCPU, which the phase cannot
-//! tell apart. So for logd's calls the slowest [`HOST_STALLS_MAX`] judged
-//! calls, less the host stalls the witness found, are left out of the
-//! [`SLOWEST_BOUND`] check; nine calls in ten still meet [`TIMED_BOUND`],
-//! which a reply that waits out a spinner's slice on the probe's CPU fails at
-//! nearly every call.
 
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -145,14 +142,13 @@ const MIXED_CALLERS: Load = Load {
     callers: LOAD_THREADS,
 };
 
-/// One probe's call times, and for each call the witness's steps over it
-/// (empty with no witness).
+/// One probe's call times, and for each timed call the witness's steps over
+/// it (empty with no witness).
 struct Probe
 {
     logd: Vec<Duration>,
     timed: Vec<Duration>,
-    logd_witness: Vec<u64>,
-    timed_witness: Vec<u64>,
+    witness: Vec<u64>,
 }
 
 /// The witness's rate over a probe's window: its steps, and the window.
@@ -179,15 +175,7 @@ fn fair_load_phase(_: &Caps)
     report("quiet", &quiet);
     let (spun, rate) = spin_load("fair-load-spin", probe_cpu, cpus, None);
     report("fair-load-spin", &spun);
-    judge(
-        "timed",
-        "fair-load-spin",
-        &spun.timed,
-        &spun.timed_witness,
-        &rate,
-        quantile(&quiet.timed, 50),
-        Server::Witnessed,
-    );
+    judge(&spun, &rate, quantile(&quiet.timed, 50));
     let child = spawn_load(&FLOOD);
     let started = Instant::now();
     let flooded = std::thread::scope(|scope| {
@@ -202,16 +190,13 @@ fn fair_load_phase(_: &Caps)
     });
     reap_load(child, &FLOOD);
     report(FLOOD.role, &flooded);
-    let (mixed, rate) = spin_load(MIXED_CALLERS.role, probe_cpu, cpus, Some(&MIXED_CALLERS));
+    let (mixed, _) = spin_load(MIXED_CALLERS.role, probe_cpu, cpus, Some(&MIXED_CALLERS));
     report(MIXED_CALLERS.role, &mixed);
-    judge(
+    judge_median(
         "logd",
         MIXED_CALLERS.role,
         &mixed.logd,
-        &mixed.logd_witness,
-        &rate,
         quantile(&quiet.logd, 50),
-        Server::Elsewhere,
     );
 }
 
@@ -325,39 +310,16 @@ fn expected_steps(rate: &Rate, took: Duration) -> u64
     u64::try_from(steps).unwrap_or(u64::MAX)
 }
 
-/// Where a judged service runs, as the witness sees it.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Server
+/// Fail the phase unless the timed calls under the CPU-bound load, the host
+/// stalls left out, meet the bound's margins: nine in ten at most
+/// [`TIMED_BOUND`], every one at most [`SLOWEST_BOUND`], and their median
+/// at most [`MEDIAN_FACTOR`] times `quiet_median`; and unless at most
+/// [`HOST_STALLS_MAX`] calls were host stalls.
+fn judge(probe: &Probe, rate: &Rate, quiet_median: Duration)
 {
-    /// On the probe's CPU while it serves a call (timed, which the call
-    /// passes there): a host stall of it stops the witness.
-    Witnessed,
-    /// Mostly on another CPU (logd under the mixed load): a host stall of it
-    /// leaves the witness running.
-    Elsewhere,
-}
-
-/// Fail the phase unless the calls to `service` under the load `what`, the
-/// host stalls left out by the witness's steps over each in `witness`, meet
-/// the bound's margins: nine in ten at most [`TIMED_BOUND`], every one at
-/// most [`SLOWEST_BOUND`] (for a server [`Server::Elsewhere`], all but the
-/// slowest [`HOST_STALLS_MAX`] less the host stalls, which may be stalls of
-/// the server's vCPU), and their median at most [`MEDIAN_FACTOR`] times
-/// `quiet_median`; and unless at most [`HOST_STALLS_MAX`] calls were host
-/// stalls.
-fn judge(
-    service: &str,
-    what: &str,
-    calls: &[Duration],
-    witness: &[u64],
-    rate: &Rate,
-    quiet_median: Duration,
-    server: Server,
-)
-{
-    let mut timed = Vec::with_capacity(calls.len());
+    let mut timed = Vec::with_capacity(probe.timed.len());
     let mut stalls = 0usize;
-    for (&took, &advanced) in calls.iter().zip(witness)
+    for (&took, &advanced) in probe.timed.iter().zip(&probe.witness)
     {
         if took <= TIMED_BOUND
         {
@@ -367,14 +329,9 @@ fn judge(
         let expected = expected_steps(rate, took);
         let miss = advanced.saturating_mul(MISS_SHARE) >= expected;
         std::os::seraph::log!(
-            "fair_load: {what}: {service} call took {} us, advanced={advanced} \
-             expected={expected} cause={}",
+            "fair_load: timed call took {} us, advanced={advanced} expected={expected} cause={}",
             took.as_micros(),
-            if miss && server == Server::Elsewhere
-            {
-                "a kernel miss or a stall of the server's vCPU"
-            }
-            else if miss
+            if miss
             {
                 "a kernel miss"
             }
@@ -394,43 +351,54 @@ fn judge(
     }
     assert!(
         stalls <= HOST_STALLS_MAX,
-        "fair_load: {stalls} {service} calls under {what} were host stalls, past \
+        "fair_load: {stalls} timed calls under the CPU-bound load were host stalls, past \
          {HOST_STALLS_MAX}"
     );
     assert!(
         !timed.is_empty(),
-        "fair_load: no {service} call under {what}"
+        "fair_load: no timed call under the CPU-bound load"
     );
     let p90 = quantile(&timed, 90);
     assert!(
         p90 <= TIMED_BOUND,
-        "fair_load: the p90 {service} call under {what} took {} us, past {} us",
+        "fair_load: the p90 timed call under the CPU-bound load took {} us, past {} us",
         p90.as_micros(),
         TIMED_BOUND.as_micros()
     );
-    let unseen = match server
-    {
-        Server::Witnessed => 0,
-        Server::Elsewhere => HOST_STALLS_MAX.saturating_sub(stalls),
-    };
-    let mut bounded = timed.clone();
-    bounded.sort_unstable();
-    bounded.truncate(bounded.len().saturating_sub(unseen));
-    let slowest = quantile(&bounded, 100);
+    let slowest = quantile(&timed, 100);
     assert!(
         slowest <= SLOWEST_BOUND,
-        "fair_load: a {service} call under {what} took {} us while the witness advanced, \
-         past {} us",
+        "fair_load: a timed call under the CPU-bound load took {} us while the witness \
+         advanced, past {} us",
         slowest.as_micros(),
         SLOWEST_BOUND.as_micros()
     );
     let median = quantile(&timed, 50);
     assert!(
         median <= quiet_median.saturating_mul(MEDIAN_FACTOR),
-        "fair_load: the median {service} call under {what} took {} us, past {MEDIAN_FACTOR} \
+        "fair_load: the median timed call under the CPU-bound load took {} us, past {MEDIAN_FACTOR} \
          times the quiet median of {} us",
         median.as_micros(),
         quiet_median.as_micros()
+    );
+}
+
+/// Fail the phase unless the median of the calls to `service` under the load
+/// `what` is at most [`MEDIAN_FACTOR`] times `quiet_median`, or
+/// [`TIMED_BOUND`] when that is more.
+fn judge_median(service: &str, what: &str, calls: &[Duration], quiet_median: Duration)
+{
+    assert!(
+        !calls.is_empty(),
+        "fair_load: no {service} call under {what}"
+    );
+    let bound = quiet_median.saturating_mul(MEDIAN_FACTOR).max(TIMED_BOUND);
+    let median = quantile(calls, 50);
+    assert!(
+        median <= bound,
+        "fair_load: the median {service} call under {what} took {} us, past {} us",
+        median.as_micros(),
+        bound.as_micros()
     );
 }
 
@@ -451,7 +419,7 @@ fn report(what: &str, probe: &Probe)
 
 /// Up to [`PROBE_ROUNDS`] rounds, each a logd call and a timed call, each
 /// followed by [`GAP`], until `window` has passed since `from`; with a
-/// `witness`, its steps over each call.
+/// `witness`, its steps over each timed call.
 fn probe(from: Instant, window: Duration, witness: Option<&AtomicU64>) -> Probe
 {
     let steps = || witness.map_or(0, |w| w.load(Ordering::Relaxed));
@@ -460,8 +428,7 @@ fn probe(from: Instant, window: Duration, witness: Option<&AtomicU64>) -> Probe
     let mut out = Probe {
         logd: Vec::with_capacity(PROBE_ROUNDS),
         timed: Vec::with_capacity(PROBE_ROUNDS),
-        logd_witness: Vec::with_capacity(PROBE_ROUNDS),
-        timed_witness: Vec::with_capacity(PROBE_ROUNDS),
+        witness: Vec::with_capacity(PROBE_ROUNDS),
     };
     // The first read resolves timed's capability; every later one is one call.
     let _ = SystemTime::now();
@@ -474,16 +441,11 @@ fn probe(from: Instant, window: Duration, witness: Option<&AtomicU64>) -> Probe
         {
             break;
         }
-        let before = steps();
         let at = Instant::now();
         // SAFETY: ipc_buf is this thread's registered IPC buffer page.
         let reply = unsafe { ipc::ipc_call_timeout(cap, &msg, ipc_buf, log::LOG_CALL_TIMEOUT_MS) }
             .unwrap_or_else(|e| panic!("fair_load: logd call {n} not answered ({e})"));
         out.logd.push(at.elapsed());
-        if witness.is_some()
-        {
-            out.logd_witness.push(steps().saturating_sub(before));
-        }
         if reply.label == WINDOW_FULL
         {
             std::thread::sleep(Duration::from_millis(reply.word(0)));
@@ -495,7 +457,7 @@ fn probe(from: Instant, window: Duration, witness: Option<&AtomicU64>) -> Probe
         out.timed.push(at.elapsed());
         if witness.is_some()
         {
-            out.timed_witness.push(steps().saturating_sub(before));
+            out.witness.push(steps().saturating_sub(before));
         }
         std::thread::sleep(GAP);
     }

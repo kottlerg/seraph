@@ -95,8 +95,8 @@ longer, and a slow driver pass neither has a healthy logd killed nor makes a con
 mandatory. A call left unanswered within it logd makes again once its gate is open, without a
 bound, since devmgr's own log lines no longer wait on logd then: it registers the class watch it
 could not, adds it to its wait set, resolves the driver from ordinal 0, and logs
-`<sink> driver resolved after the gate: start bound 1000 ms passed`. The history holds the lines meanwhile, and the sink
-writes them to the driver resolved. It also retains each line it self-logs
+`<sink> driver resolved after the gate: start bound 1000 ms passed`. The history holds the lines
+meanwhile, and the sink writes them to the driver resolved. It also retains each line it self-logs
 in the history, under the reserved badge `LOG_BADGE_LOGD` in a slot named `logd`, and its writers
 open, and write those lines in order with the time each was logged, once init-logd acknowledges
 the release (`handover::transfer` returns). The history's bounds apply to them as to any entry.

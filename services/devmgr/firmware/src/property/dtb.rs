@@ -710,8 +710,93 @@ fn read_aplic_line(nodes: &[NodeInfo<'_>], aplic: &NodeInfo<'_>, source: u32) ->
     u32::try_from(before.checked_add(u64::from(source))?).ok()
 }
 
+/// Whether `n` is a supervisor-level APLIC domain of the IMSIC whose `phandle`
+/// is `imsic`, 0 being none: an APLIC with a `reg` whose `msi-parent` is
+/// `imsic`.
+fn domain(n: &NodeInfo<'_>, imsic: u32) -> bool
+{
+    imsic != 0 && n.aplic && n.base.is_some() && n.msi_parent == imsic
+}
+
+/// [`dtb::supervisor_imsic`] takes a node whose `compatible` holds
+/// `riscv,imsics` and whose `interrupts-extended` is the supervisor external
+/// interrupt's; [`dtb::supervisor_domain`] takes, for a `phandle` `imsic`
+/// other than 0, a node whose `compatible` holds `riscv,aplic`, that has a
+/// `reg`, and whose `msi-parent` is `imsic`.
+pub(crate) fn kind_holds(n: &NodeInfo<'_>, imsic: u32)
+{
+    assert_eq!(
+        dtb::supervisor_imsic(n),
+        n.imsic && n.supervisor_ext,
+        "an IMSIC judged against its node"
+    );
+    assert_eq!(
+        dtb::supervisor_domain(n, imsic),
+        domain(n, imsic),
+        "an APLIC domain judged against its node"
+    );
+}
+
+/// [`dtb::gsi_step`] adds to `sum` the sources of `n` when it is a
+/// supervisor-level domain of `imsic` before `aplic` (by `reg` base, then
+/// tree order), none when the sum passes 32 bits. Returns the sum.
+pub(crate) fn gsi_step_holds(
+    sum: u32,
+    n: &NodeInfo<'_>,
+    aplic: &NodeInfo<'_>,
+    imsic: u32,
+) -> Option<u32>
+{
+    kind_holds(n, imsic);
+    let before = n.base < aplic.base || (n.base == aplic.base && n.start < aplic.start);
+    let expected = if domain(n, imsic) && before
+    {
+        u32::try_from(u64::from(sum).checked_add(u64::from(n.sources))?).ok()
+    }
+    else
+    {
+        Some(sum)
+    };
+    assert_eq!(
+        dtb::gsi_step(sum, n, aplic, imsic),
+        expected,
+        "a domain's share of a gsi_base judged against its node"
+    );
+    expected
+}
+
+/// [`dtb::domain_line`] gives `gsi_base + source` when `aplic` is a
+/// supervisor-level domain of `imsic` and `source` is in
+/// `1..=riscv,num-sources`, none otherwise or when the sum passes 32 bits.
+/// Returns the id.
+pub(crate) fn domain_line_holds(
+    aplic: &NodeInfo<'_>,
+    imsic: u32,
+    gsi_base: u32,
+    source: u32,
+) -> Option<u32>
+{
+    kind_holds(aplic, imsic);
+    let expected = if domain(aplic, imsic) && source >= 1 && source <= aplic.sources
+    {
+        u32::try_from(u64::from(gsi_base).checked_add(u64::from(source))?).ok()
+    }
+    else
+    {
+        None
+    };
+    assert_eq!(
+        dtb::domain_line(aplic, imsic, gsi_base, source),
+        expected,
+        "an APLIC source's id judged against its domain"
+    );
+    expected
+}
+
 /// [`dtb::aplic_line`] numbers `source` of `aplic` among `nodes` as
-/// [`read_aplic_line`] does. Returns the id.
+/// [`read_aplic_line`] does, each of its steps judged on the way:
+/// [`kind_holds`] for the IMSIC's search, [`gsi_step_holds`] for each node of
+/// the sum and [`domain_line_holds`] for the id. Returns the id.
 pub(crate) fn aplic_line_holds(
     nodes: &[NodeInfo<'_>],
     aplic: &NodeInfo<'_>,
@@ -719,6 +804,27 @@ pub(crate) fn aplic_line_holds(
 ) -> Option<u32>
 {
     let expected = read_aplic_line(nodes, aplic, source);
+    let mut imsic = None;
+    for n in nodes
+    {
+        kind_holds(n, 0);
+        if imsic.is_none() && dtb::supervisor_imsic(n)
+        {
+            imsic = Some(n.phandle);
+        }
+    }
+    let stepped = imsic.and_then(|imsic| {
+        let mut gsi_base = 0u32;
+        for n in nodes
+        {
+            gsi_base = gsi_step_holds(gsi_base, n, aplic, imsic)?;
+        }
+        domain_line_holds(aplic, imsic, gsi_base, source)
+    });
+    assert_eq!(
+        stepped, expected,
+        "an APLIC source's steps judged against its domains"
+    );
     assert_eq!(
         dtb::aplic_line(nodes, aplic, source),
         expected,
@@ -734,8 +840,9 @@ pub(crate) fn aplic_line_holds(
 /// the map before its `phandle`, whose parent no node of `nodes` is (a
 /// `phandle` of 0 is none), whose parent has no `#interrupt-cells`, or
 /// that runs past the map; at one whose child cells are not `key` it goes
-/// on to the next entry; at one that are, it gives the id of the first cell
-/// of the specifier, when the parent has one. Returns the step.
+/// on to the next entry; at one that are, it gives the index of the first
+/// node with the parent's `phandle` and the first cell of the specifier,
+/// when it has one. Returns the step.
 pub(crate) fn map_entry_holds(
     nodes: &[NodeInfo<'_>],
     map: &[u8],
@@ -746,9 +853,19 @@ pub(crate) fn map_entry_holds(
     let read = || {
         let fixed = at.checked_add(20).filter(|&f| f <= map.len())?;
         let phandle = be32(map, fixed.checked_sub(4)?)?;
-        let parent = nodes
-            .iter()
-            .find(|n| phandle != 0 && n.phandle == phandle)?;
+        if phandle == 0
+        {
+            return None;
+        }
+        let mut parent = None;
+        for (i, n) in nodes.iter().enumerate()
+        {
+            if parent.is_none() && n.phandle == phandle
+            {
+                parent = Some((i, n));
+            }
+        }
+        let (index, parent) = parent?;
         let pac = usize::try_from(parent.addr_cells.unwrap_or(0)).ok()?;
         let pic = usize::try_from(parent.int_cells?).ok()?;
         let specifier = fixed.checked_add(pac.checked_mul(4)?)?;
@@ -767,15 +884,18 @@ pub(crate) fn map_entry_holds(
         {
             return Some(MapStep::Next(next));
         }
-        let line = if pic >= 1
+        let source = if pic >= 1
         {
-            aplic_line_holds(nodes, parent, be32(map, specifier)?)
+            Some(be32(map, specifier)?)
         }
         else
         {
             None
         };
-        Some(MapStep::Matched(line))
+        Some(MapStep::Matched {
+            parent: index,
+            source,
+        })
     };
     let expected = read().unwrap_or(MapStep::Stop);
     assert_eq!(
@@ -788,7 +908,8 @@ pub(crate) fn map_entry_holds(
 
 /// The line of the interrupt-map entry of `map` that `child` matches under
 /// `mask`: the first entry [`map_entry_holds`] matches, read from the
-/// map's start, ending at an entry that stops the read; none for a short mask.
+/// map's start, ending at an entry that stops the read, its line the one
+/// [`aplic_line_holds`] gives its parent and source; none for a short mask.
 fn route_line(
     nodes: &[NodeInfo<'_>],
     map: &[u8],
@@ -803,7 +924,10 @@ fn route_line(
         match map_entry_holds(nodes, map, at, key)
         {
             MapStep::Next(next) => at = next,
-            MapStep::Matched(line) => return line,
+            MapStep::Matched { parent, source } =>
+            {
+                return aplic_line_holds(nodes, nodes.get(parent)?, source?);
+            }
             MapStep::Stop => return None,
         }
     }

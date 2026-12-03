@@ -423,7 +423,8 @@ pub(crate) fn node_prop<'a>(
 /// The line of the interrupt-map entry that `child` (three address cells
 /// and the pin) matches under `mask`, per
 /// [`PciRootRoutes::find_pci_root_routes`]: [`map_entry`] from the map's
-/// first entry to the one that matches or ends the read.
+/// first entry to the one that matches or ends the read, the line of a match
+/// [`aplic_line`]'s for its parent and source.
 fn map_line(nodes: &[NodeInfo<'_>], map: &[u8], mask: Option<&[u8]>, child: [u32; 4])
 -> Option<u32>
 {
@@ -434,7 +435,10 @@ fn map_line(nodes: &[NodeInfo<'_>], map: &[u8], mask: Option<&[u8]>, child: [u32
         match map_entry(nodes, map, at, key)
         {
             MapStep::Next(next) => at = next,
-            MapStep::Matched(line) => return line,
+            MapStep::Matched { parent, source } =>
+            {
+                return aplic_line(nodes, nodes.get(parent)?, source?);
+            }
             MapStep::Stop => return None,
         }
     }
@@ -468,19 +472,26 @@ pub(crate) enum MapStep
 {
     /// The entry does not match: the next entry is at this offset.
     Next(usize),
-    /// The entry matches: its line, none when it is not a route.
-    Matched(Option<u32>),
+    /// The entry matches: its parent's index among the nodes, and the first
+    /// cell of its parent specifier, none when the specifier has no cell.
+    Matched
+    {
+        /// The parent's index among the nodes.
+        parent: usize,
+        /// The first cell of the parent specifier.
+        source: Option<u32>,
+    },
     /// The entry ends the map's read.
     Stop,
 }
 
 /// Read the `interrupt-map` entry at `at` of `map` against `key`, per
 /// [`PciRootRoutes::find_pci_root_routes`]: its child unit address and
-/// specifier (four cells), its parent's `phandle`, then the parent's
-/// address and specifier, sized by the parent's `#address-cells` (0 when
-/// absent) and `#interrupt-cells`. The read stops at an entry whose parent
-/// no node of `nodes` is, whose parent has no `#interrupt-cells`, or that
-/// runs past the map.
+/// specifier (four cells), its parent's `phandle`, the first node of
+/// `nodes` that has it, then the parent's address and specifier, sized by
+/// the parent's `#address-cells` (0 when absent) and `#interrupt-cells`.
+/// The read stops at an entry whose parent no node of `nodes` is, whose
+/// parent has no `#interrupt-cells`, or that runs past the map.
 pub(crate) fn map_entry(nodes: &[NodeInfo<'_>], map: &[u8], at: usize, key: [u32; 4]) -> MapStep
 {
     let Some(fixed) = at.checked_add(20).filter(|&f| f <= map.len())
@@ -489,7 +500,10 @@ pub(crate) fn map_entry(nodes: &[NodeInfo<'_>], map: &[u8], at: usize, key: [u32
         return MapStep::Stop;
     };
     let phandle = be_u32(map, fixed.saturating_sub(4));
-    let Some(parent) = nodes.iter().find(|n| phandle != 0 && n.phandle == phandle)
+    let Some((index, parent)) = nodes
+        .iter()
+        .enumerate()
+        .find(|(_, n)| phandle != 0 && n.phandle == phandle)
     else
     {
         return MapStep::Stop;
@@ -519,35 +533,75 @@ pub(crate) fn map_entry(nodes: &[NodeInfo<'_>], map: &[u8], at: usize, key: [u32
     {
         return MapStep::Next(next);
     }
-    MapStep::Matched(
-        (pic >= 1)
-            .then(|| aplic_line(nodes, parent, be_u32(map, specifier)))
-            .flatten(),
-    )
+    MapStep::Matched {
+        parent: index,
+        source: (pic >= 1).then(|| be_u32(map, specifier)),
+    }
 }
 
 /// The interrupt id of `source` of the APLIC node `aplic`, per
 /// [`PciRootRoutes::find_pci_root_routes`]: `None` unless it is a
-/// supervisor-level domain and `source` one of its sources.
+/// supervisor-level domain and `source` one of its sources. The IMSIC is
+/// the first node [`supervisor_imsic`] takes, the `gsi_base` the sum
+/// [`gsi_step`] takes over every node, and the line [`domain_line`]'s.
 pub(crate) fn aplic_line(nodes: &[NodeInfo<'_>], aplic: &NodeInfo<'_>, source: u32) -> Option<u32>
 {
-    let imsic = nodes
-        .iter()
-        .find(|n| n.imsic && n.supervisor_ext)
-        .filter(|n| n.phandle != 0)?;
-    let supervisor =
-        |n: &NodeInfo<'_>| n.aplic && n.base.is_some() && n.msi_parent == imsic.phandle;
-    if !supervisor(aplic) || !(1..=aplic.sources).contains(&source)
+    let imsic = nodes.iter().find(|n| supervisor_imsic(n))?.phandle;
+    let mut gsi_base = 0u32;
+    for n in nodes
+    {
+        gsi_base = gsi_step(gsi_base, n, aplic, imsic)?;
+    }
+    domain_line(aplic, imsic, gsi_base, source)
+}
+
+/// Whether `n` is an IMSIC of the supervisor external interrupt: its
+/// `compatible` holds `riscv,imsics` and its `interrupts-extended` names
+/// at least one hart and only that interrupt.
+pub(crate) const fn supervisor_imsic(n: &NodeInfo<'_>) -> bool
+{
+    n.imsic && n.supervisor_ext
+}
+
+/// Whether `n` is a supervisor-level APLIC domain of the IMSIC whose
+/// `phandle` is `imsic` (0 is none): its `compatible` holds
+/// `riscv,aplic`, it has a `reg`, and its `msi-parent` is `imsic`.
+pub(crate) fn supervisor_domain(n: &NodeInfo<'_>, imsic: u32) -> bool
+{
+    imsic != 0 && n.aplic && n.base.is_some() && n.msi_parent == imsic
+}
+
+/// One node of the sum of the sources of the supervisor-level domains of
+/// `imsic` before `aplic`: `sum` plus the node's `riscv,num-sources`
+/// when it is such a domain ordered before `aplic` by `reg` base and then
+/// by tree order, else `sum`; none when the sum overflows.
+pub(crate) fn gsi_step(sum: u32, n: &NodeInfo<'_>, aplic: &NodeInfo<'_>, imsic: u32)
+-> Option<u32>
+{
+    if supervisor_domain(n, imsic) && (n.base, n.start) < (aplic.base, aplic.start)
+    {
+        sum.checked_add(n.sources)
+    }
+    else
+    {
+        Some(sum)
+    }
+}
+
+/// The interrupt id of `source` of `aplic`, whose domains before it hold
+/// `gsi_base` sources: `gsi_base + source` when `aplic` is a
+/// supervisor-level domain of `imsic` and `source` is in
+/// `1..=riscv,num-sources`, else none.
+pub(crate) fn domain_line(
+    aplic: &NodeInfo<'_>,
+    imsic: u32,
+    gsi_base: u32,
+    source: u32,
+) -> Option<u32>
+{
+    if !supervisor_domain(aplic, imsic) || !(1..=aplic.sources).contains(&source)
     {
         return None;
-    }
-    let key = |n: &NodeInfo<'_>| (n.base, n.start);
-    let mut gsi_base = 0u32;
-    for domain in nodes
-        .iter()
-        .filter(|n| supervisor(n) && key(n) < key(aplic))
-    {
-        gsi_base = gsi_base.checked_add(domain.sources)?;
     }
     gsi_base.checked_add(source)
 }
@@ -1486,11 +1540,13 @@ mod tests
 /// segments, and for the root buses' routes the node table's step over the
 /// block from any state, the take of a property into a node, the masking of a
 /// child, the read of one `interrupt-map` entry against any nodes of at most 2,
-/// and the numbering of an APLIC source among any of at most 3. What lies
-/// outside the proofs is the loops that drive the steps: `Fdt::events` from one
-/// token to the next, the walks of `find_pci_ecams`, `extract_ecam` and
-/// `node_table` over it, `map_line`'s loop over the entries of a map, the loops
-/// of `find_pci_root_routes` over the windows, devices and pins, and the
+/// and the steps of an APLIC source's numbering: the kind of a node, its share
+/// of a `gsi_base`, and the id of a source of its domain. What lies outside the
+/// proofs is the loops that drive the steps: `Fdt::events` from one token to
+/// the next, the walks of `find_pci_ecams`, `extract_ecam` and `node_table`
+/// over it, `map_line`'s loop over the entries of a map, `aplic_line`'s search
+/// for the IMSIC and its sum over the nodes, the loops of
+/// `find_pci_root_routes` over the windows, devices and pins, and the
 /// collection of the windows and the routes; the fuzz target `devmgr-firmware`,
 /// the replay of the checked-in inputs and the unit tests check them. The
 /// blob's header, its tokens, a `reg` and the `compatible` match are proven in
@@ -1862,12 +1918,10 @@ mod proofs
     /// Every `interrupt-map` entry at any offset of a map of up to 28 bytes is
     /// read against any key among at most 2 nodes of any fields: 28 bytes hold
     /// an entry of its 5 fixed cells and 2 cells of the parent's address and
-    /// specifier, in any split of the parent's cell sizes. 2 nodes hold a
-    /// parent found beside another node, a `phandle` two nodes share, and a
-    /// parent beside the IMSIC its numbering needs; the numbering among more
-    /// domains is `every_aplic_source_is_numbered_by_its_domains`'s. The loops
-    /// are the search of the nodes, the comparison of the key's 4 cells and
-    /// the APLIC's search and sum over the nodes.
+    /// specifier, in any split of the parent's cell sizes, and 2 nodes hold a
+    /// parent found beside another node and a `phandle` two nodes share. The
+    /// loops are the search of the nodes and the comparison of the key's 4
+    /// cells.
     #[kani::proof]
     #[kani::unwind(5)]
     fn every_map_entry_reads_as_its_cells()
@@ -1881,18 +1935,29 @@ mod proofs
         property::map_entry_holds(&all[..count], &bytes[..len], kani::any(), kani::any());
     }
 
-    /// Every source of any node is numbered, among at most 3 nodes of any
-    /// fields, as the APLIC domains number it: the domains before it are those
-    /// of the nodes, and 3 hold the node and two others. The loops are the
-    /// search of the nodes and the sum over them.
+    /// Every node is judged an IMSIC of the supervisor external interrupt, and
+    /// a supervisor-level APLIC domain of any `phandle`, by its fields alone.
+    /// No loop.
     #[kani::proof]
-    #[kani::unwind(6)]
-    fn every_aplic_source_is_numbered_by_its_domains()
+    fn every_node_is_judged_by_its_kind()
     {
-        let all = [any_node(), any_node(), any_node()];
-        let count: usize = kani::any();
-        kani::assume(count <= all.len());
-        property::aplic_line_holds(&all[..count], &any_node(), kani::any());
+        property::kind_holds(&any_node(), kani::any());
+    }
+
+    /// Every node of any fields adds its sources to any sum of a `gsi_base`
+    /// before any APLIC of any IMSIC as its kind and order say. No loop.
+    #[kani::proof]
+    fn every_gsi_step_takes_its_node()
+    {
+        let _ = property::gsi_step_holds(kani::any(), &any_node(), &any_node(), kani::any());
+    }
+
+    /// Every source of any node of any IMSIC, after any `gsi_base`, is
+    /// numbered as its domain says. No loop.
+    #[kani::proof]
+    fn every_aplic_source_is_numbered_by_its_domain()
+    {
+        let _ = property::domain_line_holds(&any_node(), kani::any(), kani::any(), kani::any());
     }
 }
 

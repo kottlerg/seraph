@@ -630,7 +630,8 @@ pub fn are_enabled() -> bool;
 /// (IDT on x86-64; `stvec` on RISC-V). `init_ap` does the per-AP equivalent.
 /// `allocator` is the boot allocator: x86-64 allocates from it the kept low dword
 /// of each discovered GSI's I/O APIC redirection entry, which its `mask` and
-/// `unmask` write; RISC-V allocates nothing.
+/// `unmask` write; RISC-V allocates from it one route word for each interrupt id
+/// its admitted APLIC domains cover (`aia::init_route_storage`).
 pub unsafe fn init(allocator: &mut mm::BuddyAllocator);
 pub unsafe fn init_ap();
 /// Initialise the BSP's own interrupt-controller state that needs its per-CPU

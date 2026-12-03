@@ -338,7 +338,7 @@ fn publish_provided(
         let Ok(send) = derived
         else
         {
-            std::os::seraph::log!(
+            crate::log!(
                 warn: "launch {svc_name}: provider SEND derive for {:?} failed",
                 p.name
             );
@@ -363,7 +363,7 @@ fn publish_provided(
             .publish(p.name.as_bytes(), send, visibility)
             .is_err()
         {
-            std::os::seraph::log!(warn: "launch {svc_name}: publish {:?} failed", p.name);
+            crate::log!(warn: "launch {svc_name}: publish {:?} failed", p.name);
             let _ = syscall::cap_delete(send);
         }
     }
@@ -396,7 +396,7 @@ fn assemble_provided_boot_caps(
         let Some(ep) = std::os::seraph::create_endpoint()
         else
         {
-            std::os::seraph::log!(warn: "launch {}: provider endpoint create failed", def.name);
+            crate::log!(warn: "launch {}: provider endpoint create failed", def.name);
             destroy_partial_child(created.process_handle, created.thread_cap, ctx.ipc_buf);
             return None;
         };
@@ -438,7 +438,7 @@ fn assemble_provided_boot_caps(
         let Ok(recv) = syscall::cap_derive(provided_endpoint, syscall::RIGHTS_EP_RECEIVE)
         else
         {
-            std::os::seraph::log!(warn: "launch {}: provider RECV derive failed", def.name);
+            crate::log!(warn: "launch {}: provider RECV derive failed", def.name);
             delete_caps(&seed_caps);
             let _ = syscall::cap_delete(provided_endpoint);
             destroy_partial_child(created.process_handle, created.thread_cap, ctx.ipc_buf);
@@ -559,7 +559,7 @@ fn launch_created(
         bind_target.correlator(),
     )
     {
-        std::os::seraph::log!(warn: "launch {}: death observer bind failed", def.name);
+        crate::log!(warn: "launch {}: death observer bind failed", def.name);
         destroy_partial_child(created.process_handle, created.thread_cap, ctx.ipc_buf);
         return None;
     }
@@ -637,7 +637,7 @@ fn launch_created(
         }
         Err(RoundEnd::Failed(ServeFailure::Refused(_))) =>
         {
-            std::os::seraph::log!(warn: "launch {}: bootstrap serve failed", def.name);
+            crate::log!(warn: "launch {}: bootstrap serve failed", def.name);
             // The started child is blocked in its bootstrap request; destroy
             // it rather than leave it waiting on a round that will not come.
             delete_caps(&boot_caps);
@@ -693,7 +693,7 @@ pub(crate) fn resolve_seeds(
             Ok(cap) => caps.push(cap),
             Err(code) =>
             {
-                std::os::seraph::log!(warn: "launch {svc_name}: seed {name:?} unresolved, code={code}");
+                crate::log!(warn: "launch {svc_name}: seed {name:?} unresolved, code={code}");
                 caps.push(0);
             }
         }
@@ -717,7 +717,7 @@ fn configure_namespace(def: &Definition, created: &CreatedProcess, ctx: &Restart
         {
             if def.cwd.is_some()
             {
-                std::os::seraph::log!(warn: "launch {}: cwd with namespace=none rejected", def.name);
+                crate::log!(warn: "launch {}: cwd with namespace=none rejected", def.name);
                 destroy_partial_child(process_handle, thread_cap, ctx.ipc_buf);
                 return false;
             }
@@ -730,14 +730,14 @@ fn configure_namespace(def: &Definition, created: &CreatedProcess, ctx: &Restart
     let root_cap = std::os::seraph::root_dir_cap();
     if root_cap == 0
     {
-        std::os::seraph::log!(warn: "launch {}: no root_dir_cap configured", def.name);
+        crate::log!(warn: "launch {}: no root_dir_cap configured", def.name);
         destroy_partial_child(process_handle, thread_cap, ctx.ipc_buf);
         return false;
     }
     let Some(info) = std::os::seraph::try_startup_info()
     else
     {
-        std::os::seraph::log!(warn: "launch {}: no startup info for cap_copy", def.name);
+        crate::log!(warn: "launch {}: no startup info for cap_copy", def.name);
         destroy_partial_child(process_handle, thread_cap, ctx.ipc_buf);
         return false;
     };
@@ -749,7 +749,7 @@ fn configure_namespace(def: &Definition, created: &CreatedProcess, ctx: &Restart
             let Ok(c) = syscall::cap_copy(root_cap, info.self_cspace, syscall::RIGHTS_EP_SEND)
             else
             {
-                std::os::seraph::log!(warn: "launch {}: cap_copy of root failed", def.name);
+                crate::log!(warn: "launch {}: cap_copy of root failed", def.name);
                 destroy_partial_child(process_handle, thread_cap, ctx.ipc_buf);
                 return false;
             };
@@ -762,7 +762,7 @@ fn configure_namespace(def: &Definition, created: &CreatedProcess, ctx: &Restart
                 Ok(c) => c,
                 Err(e) =>
                 {
-                    std::os::seraph::log!(
+                    crate::log!(
                         warn: "launch {}: subtree walk {:?} failed: {e}",
                         def.name,
                         path

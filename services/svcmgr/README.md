@@ -64,6 +64,8 @@ svcmgr/
 │   │                              # reconciliation records them
 │   ├── service.rs                 # ServiceEntry, RestartRecipe, SvcmgrCaps,
 │   │                              # restart-policy constants
+│   ├── sink_bound.rs              # svcmgr's log calls (the crate's log!)
+│   │                              # under the log-sink watch's deadline
 │   ├── restart.rs                 # Shared spawn primitives
 │   │                              # (walk_and_create_from_file, mint_child_creator,
 │   │                              # configure_namespace_caps, start_process),

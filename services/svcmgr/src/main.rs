@@ -30,6 +30,18 @@
 //!
 //! See `svcmgr/docs/ipc-interface.md` and `svcmgr/docs/restart-protocol.md`.
 
+/// std's `log!`, made under the deadline of the watch of a log-sink
+/// instance's start while it runs (`sink_bound::bounded`): every log call
+/// svcmgr's own code makes goes through it. The death set's and the receive
+/// guard's, made in libraries on svcmgr's thread, are wrapped where svcmgr
+/// calls them.
+macro_rules! log {
+    ($($arg:tt)*) => {
+        $crate::sink_bound::bounded(|| std::os::seraph::log!($($arg)*))
+    };
+}
+pub(crate) use log;
+
 mod arch;
 mod classes;
 mod config;
@@ -39,6 +51,7 @@ mod emergency;
 mod endowed_servers;
 mod restart;
 mod service;
+mod sink_bound;
 mod stop;
 
 use definitions::reconcile::{PendingRegistration, ServiceTable};
@@ -122,16 +135,16 @@ fn main() -> !
         syscall::thread_exit();
     };
 
-    std::os::seraph::log!("started");
+    crate::log!("started");
 
     if caps.service_ep == 0
     {
-        std::os::seraph::log!(error: "no service endpoint");
+        crate::log!(error: "no service endpoint");
         halt_loop();
     }
     if info.procmgr_endpoint == 0
     {
-        std::os::seraph::log!(error: "no procmgr endpoint");
+        crate::log!(error: "no procmgr endpoint");
         halt_loop();
     }
 
@@ -149,7 +162,7 @@ fn main() -> !
     )
     else
     {
-        std::os::seraph::log!(error: "main wait set not created");
+        crate::log!(error: "main wait set not created");
         halt_loop();
     };
 
@@ -169,7 +182,7 @@ fn main() -> !
 
     let core_death_queue = observe_core_deaths(info, &state.pending);
 
-    std::os::seraph::log!(debug: "waiting for handover");
+    crate::log!(debug: "waiting for handover");
 
     event_loop(info, &caps, deaths, core_death_queue, ipc_buf, &mut state);
 }
@@ -207,7 +220,7 @@ fn observe_core_deaths(info: &StartupInfo, pending: &[PendingRegistration]) -> u
     )
     else
     {
-        std::os::seraph::log!(error: "core-death queue not created");
+        crate::log!(error: "core-death queue not created");
         return 0;
     };
     let mut bound = bind_core_member(
@@ -240,7 +253,7 @@ fn observe_core_deaths(info: &StartupInfo, pending: &[PendingRegistration]) -> u
     }
     if !bound
     {
-        std::os::seraph::log!(error: "no core-death observer bound");
+        crate::log!(error: "no core-death observer bound");
         let _ = syscall::cap_delete(queue);
         return 0;
     }
@@ -258,7 +271,7 @@ fn bind_core_member(queue: u64, name: &str, thread: u64, aspace: u64, correlator
     let thread_bound = syscall::thread_bind_notification(thread, queue, correlator).is_ok();
     if !thread_bound
     {
-        std::os::seraph::log!(error: "main-thread core-death observer of {name} not bound");
+        crate::log!(error: "main-thread core-death observer of {name} not bound");
     }
     let aspace_bound = aspace != 0
         && syscall::aspace_bind_notification(
@@ -269,7 +282,7 @@ fn bind_core_member(queue: u64, name: &str, thread: u64, aspace: u64, correlator
         .is_ok();
     if !aspace_bound
     {
-        std::os::seraph::log!(error: "address-space core-death observer of {name} not bound");
+        crate::log!(error: "address-space core-death observer of {name} not bound");
     }
     thread_bound || aspace_bound
 }
@@ -324,11 +337,11 @@ fn publish_well_known(registry: &mut registry::Registry, caps: &service::SvcmgrC
                 .publish(ipc::published_names::SVCMGR, send, Visibility::Public)
                 .is_err()
             {
-                std::os::seraph::log!(warn: "publish svcmgr failed");
+                crate::log!(warn: "publish svcmgr failed");
                 let _ = syscall::cap_delete(send);
             }
         }
-        Err(_) => std::os::seraph::log!(warn: "derive svcmgr SEND failed"),
+        Err(_) => crate::log!(warn: "derive svcmgr SEND failed"),
     }
     // svcmgr.grant — the published `svcmgr` SEND's badge on a `SEND|GRANT`:
     // no verb bit, so every label it reaches answers as through `svcmgr`,
@@ -452,12 +465,12 @@ fn publish_endowed(registry: &mut registry::Registry, cap: u64, name: &[u8], vis
     let shown = core::str::from_utf8(name).unwrap_or("?");
     if cap == 0
     {
-        std::os::seraph::log!(warn: "{shown} not published: no source cap");
+        crate::log!(warn: "{shown} not published: no source cap");
         return;
     }
     if registry.publish(name, cap, visibility).is_err()
     {
-        std::os::seraph::log!(warn: "publish {shown} failed");
+        crate::log!(warn: "publish {shown} failed");
         let _ = syscall::cap_delete(cap);
     }
 }
@@ -478,7 +491,7 @@ fn publish_minted_send(
     let shown = core::str::from_utf8(name).unwrap_or("?");
     if source == 0
     {
-        std::os::seraph::log!(warn: "{shown} not published: no {source_name} source cap");
+        crate::log!(warn: "{shown} not published: no {source_name} source cap");
         return;
     }
     let rights = if visibility == Visibility::SeedOnlyGrant
@@ -495,11 +508,11 @@ fn publish_minted_send(
         {
             if registry.publish(name, send, visibility).is_err()
             {
-                std::os::seraph::log!(warn: "publish {shown} failed");
+                crate::log!(warn: "publish {shown} failed");
                 let _ = syscall::cap_delete(send);
             }
         }
-        Err(_) => std::os::seraph::log!(warn: "derive {shown} cap failed"),
+        Err(_) => crate::log!(warn: "derive {shown} cap failed"),
     }
 }
 
@@ -536,13 +549,13 @@ fn install_drivers_dir(
 {
     if caps.devmgr_registry == 0
     {
-        std::os::seraph::log!(error: "SET_DRIVERS_DIR skipped: no devmgr registry source");
+        crate::log!(error: "SET_DRIVERS_DIR skipped: no devmgr registry source");
         return;
     }
     let root_cap = std::os::seraph::root_dir_cap();
     if root_cap == 0
     {
-        std::os::seraph::log!(error: "SET_DRIVERS_DIR skipped: no root_dir_cap");
+        crate::log!(error: "SET_DRIVERS_DIR skipped: no root_dir_cap");
         return;
     }
     let mut calls = DriversDirCalls {
@@ -559,11 +572,11 @@ fn install_drivers_dir(
     {
         drivers_dir::Outcome::Installed { .. } =>
         {
-            std::os::seraph::log!(debug: "SET_DRIVERS_DIR ok");
+            crate::log!(debug: "SET_DRIVERS_DIR ok");
         }
         drivers_dir::Outcome::Rejected =>
         {
-            std::os::seraph::log!(error: "SET_DRIVERS_DIR rejected");
+            crate::log!(error: "SET_DRIVERS_DIR rejected");
         }
         drivers_dir::Outcome::Dead(server) =>
         {
@@ -572,19 +585,19 @@ fn install_drivers_dir(
                 drivers_dir::Server::Vfsd => endowed_servers::VFSD,
                 drivers_dir::Server::Devmgr => endowed_servers::DEVMGR,
             };
-            std::os::seraph::log!(warn: "SET_DRIVERS_DIR skipped: {server} is dead");
+            crate::log!(warn: "SET_DRIVERS_DIR skipped: {server} is dead");
         }
         drivers_dir::Outcome::NoDriversDir(e) =>
         {
-            std::os::seraph::log!(error: "SET_DRIVERS_DIR: walk {DRIVERS_DIR_PATH} failed: {e}");
+            crate::log!(error: "SET_DRIVERS_DIR: walk {DRIVERS_DIR_PATH} failed: {e}");
         }
         drivers_dir::Outcome::NotSent(why) =>
         {
-            std::os::seraph::log!(error: "SET_DRIVERS_DIR not sent: {why}");
+            crate::log!(error: "SET_DRIVERS_DIR not sent: {why}");
         }
         drivers_dir::Outcome::Lost =>
         {
-            std::os::seraph::log!(error: "SET_DRIVERS_DIR received by devmgr and not answered");
+            crate::log!(error: "SET_DRIVERS_DIR received by devmgr and not answered");
         }
     }
 }
@@ -778,7 +791,7 @@ fn event_loop(
         pressure_notification,
         memory_waits: core::cell::Cell::new(MemoryWaits::new(pressure_notification != 0)),
         sink_open_notification,
-        sink_start: core::cell::Cell::new(None),
+        sink_start: sink_bound::WatchedStart::new(),
         sink_held: core::cell::Cell::new(None),
         sink_hang: core::cell::Cell::new(None),
         sink_kill_lines: core::cell::Cell::new(KillLines::Printed),
@@ -788,7 +801,7 @@ fn event_loop(
     // One guard covers both spin shapes: a failing wait_set_wait, and a
     // level-triggered wait set that keeps reporting ready while the recv in
     // dispatch_ipc keeps failing. Only a successful recv counts as progress.
-    let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
+    let mut guard = ipc::recv_guard::RecvGuard::new(sink_bound::log_recv_failure);
     // The reply of the request the last turn served. No reply rides the wait
     // set's wait, so a turn's last reply goes alone at the top of the next
     // pass, before its work and its wait (`Reply::in_wait_set`).
@@ -838,7 +851,7 @@ fn event_loop(
                 }
             }
             WS_BADGE_SINK_OPEN => read_sink_open(state, &restart_ctx),
-            other => std::os::seraph::log!(warn: "unexpected wait-set badge {other}"),
+            other => crate::log!(warn: "unexpected wait-set badge {other}"),
         }
     }
 }
@@ -890,8 +903,11 @@ fn sink_steps(state: &SvcmgrState, ctx: &restart::RestartCtx, bits: u64)
     {
         return;
     };
-    if start.on_bits(bits, now_ns())
-        && let Some(service) = log_sink_name(&state.table)
+    let opened = start.on_bits(bits, now_ns());
+    // Recorded first: the lines below go to the instance whose gate opened,
+    // under no deadline of its watch (`sink_bound::bounded`).
+    ctx.sink_start.set(Some(start));
+    if opened && let Some(service) = log_sink_name(&state.table)
     {
         if let Some(mut held) = ctx.sink_held.get()
         {
@@ -903,9 +919,8 @@ fn sink_steps(state: &SvcmgrState, ctx: &restart::RestartCtx, bits: u64)
             kind: start.kind(),
             times: start.times(),
         };
-        std::os::seraph::log!("{line}");
+        crate::log!("{line}");
     }
-    ctx.sink_start.set(Some(start));
 }
 
 /// A deadline of the log-sink instance's watch passed, and the open
@@ -1168,12 +1183,12 @@ fn pressure_member(deaths: &death_set::DeathSet) -> u64
     let Some(notification) = std::os::seraph::memory_pressure_notification()
     else
     {
-        std::os::seraph::log!(warn: "no memory-pressure registration");
+        crate::log!(warn: "no memory-pressure registration");
         return 0;
     };
-    if let Err(err) = deaths.add_member(notification, WS_BADGE_PRESSURE)
+    if let Err(err) = sink_bound::bounded(|| deaths.add_member(notification, WS_BADGE_PRESSURE))
     {
-        std::os::seraph::log!(
+        crate::log!(
             warn: "memory-pressure Notification not added to the wait set, err={err}"
         );
         return 0;
@@ -1193,12 +1208,12 @@ fn sink_open_member(deaths: &death_set::DeathSet) -> u64
         })
     else
     {
-        std::os::seraph::log!(warn: "log-sink open Notification not created");
+        crate::log!(warn: "log-sink open Notification not created");
         return 0;
     };
-    if let Err(err) = deaths.add_member(notification, WS_BADGE_SINK_OPEN)
+    if let Err(err) = sink_bound::bounded(|| deaths.add_member(notification, WS_BADGE_SINK_OPEN))
     {
-        std::os::seraph::log!(
+        crate::log!(
             warn: "log-sink open Notification not added to the wait set, err={err}"
         );
         let _ = syscall::cap_delete(notification);
@@ -1249,9 +1264,9 @@ fn release_serial_clients(state: &mut SvcmgrState, ctx: &restart::RestartCtx, re
     };
     match release
     {
-        Release::Signal => std::os::seraph::log!("serial clients released: log sink open"),
-        Release::NoSink => std::os::seraph::log!("serial clients released: no log sink runs"),
-        Release::Bound => std::os::seraph::log!(
+        Release::Signal => crate::log!("serial clients released: log sink open"),
+        Release::NoSink => crate::log!("serial clients released: no log sink runs"),
+        Release::Bound => crate::log!(
             warn: "serial clients released: no log sink open signal in {SINK_OPEN_BOUND_MS} ms"
         ),
     }
@@ -1279,7 +1294,7 @@ fn finish_reconciliation(
 )
 {
     restart::delete_unheld_pmu_source(ctx, &state.table.recipes);
-    std::os::seraph::log!(
+    crate::log!(
         "monitoring {} service(s) after reconciliation",
         state.table.services.len()
     );
@@ -1387,7 +1402,7 @@ fn dispatch_ipc(
             reply.set_status(ipc::svcmgr_errors::SUCCESS);
             // SAFETY: ipc_buf is the registered IPC buffer.
             unsafe { reply.flush(service_ep, ipc_buf) };
-            std::os::seraph::log!(debug: "handover complete");
+            crate::log!(debug: "handover complete");
             let reconciled = definitions::reconcile::reconcile_and_launch(
                 &mut state.pending,
                 &mut state.table,
@@ -1582,7 +1597,7 @@ fn dispatch_deaths(state: &mut SvcmgrState, ctx: &restart::RestartCtx)
     });
     if full
     {
-        std::os::seraph::log!(warn: "death queue drained full");
+        crate::log!(warn: "death queue drained full");
         resync_deaths(state, ctx);
     }
 }
@@ -1644,7 +1659,7 @@ pub(crate) fn route_death(
     let Some(svc) = state.table.services.get(idx)
     else
     {
-        std::os::seraph::log!(warn: "death post for unknown slot {idx}");
+        crate::log!(warn: "death post for unknown slot {idx}");
         return;
     };
     if !svcmgr_defs::death_tag::routes(tag, svc.active, svc.instance)
@@ -1700,7 +1715,7 @@ fn route_namespace_server_death(
     exit_reason: u64,
 )
 {
-    std::os::seraph::log!(
+    crate::log!(
         critical: "{}: no recipe read, {} died before reconciliation, exit_reason={exit_reason:#x}",
         definitions::SERVICES_DIR,
         endowed_servers::VFSD
@@ -1838,7 +1853,7 @@ fn initiate_graceful_shutdown(state: &mut SvcmgrState, ctx: &restart::RestartCtx
     {
         if !state.shutdown_held
         {
-            std::os::seraph::log!("graceful shutdown held until the serial clients launch");
+            crate::log!("graceful shutdown held until the serial clients launch");
         }
         state.shutdown_held = true;
         return;
@@ -1846,7 +1861,7 @@ fn initiate_graceful_shutdown(state: &mut SvcmgrState, ctx: &restart::RestartCtx
     let Some(actuator) = state.table.shutdown_actuator
     else
     {
-        std::os::seraph::log!(
+        crate::log!(
             alert: "graceful shutdown impossible: no shutdown actuator"
         );
         return;
@@ -1854,7 +1869,7 @@ fn initiate_graceful_shutdown(state: &mut SvcmgrState, ctx: &restart::RestartCtx
     let Some(entry) = state.table.services.get(actuator.slot)
     else
     {
-        std::os::seraph::log!(
+        crate::log!(
             alert: "graceful shutdown impossible: shutdown actuator not in the service table"
         );
         return;
@@ -1873,7 +1888,7 @@ fn initiate_graceful_shutdown(state: &mut SvcmgrState, ctx: &restart::RestartCtx
     };
     if !service_running(entry)
     {
-        std::os::seraph::log!(
+        crate::log!(
             alert: "graceful shutdown impossible: shutdown actuator {} down",
             entry.name_str()
         );
@@ -1887,7 +1902,7 @@ fn initiate_graceful_shutdown(state: &mut SvcmgrState, ctx: &restart::RestartCtx
     )
     else
     {
-        std::os::seraph::log!(
+        crate::log!(
             alert: "graceful shutdown impossible: no SEND on shutdown actuator {}",
             entry.name_str()
         );
@@ -1900,7 +1915,7 @@ fn initiate_graceful_shutdown(state: &mut SvcmgrState, ctx: &restart::RestartCtx
     // On the success path the actuator powers off and this never returns.
     // On a failure path we surface the cap leak rather than ignore it.
     let _ = syscall::cap_delete(shutdown_cap);
-    std::os::seraph::log!(alert: "graceful shutdown impossible: SHUTDOWN call returned");
+    crate::log!(alert: "graceful shutdown impossible: SHUTDOWN call returned");
 }
 
 /// Whether `entry`'s service is running: the entry is active, holds an

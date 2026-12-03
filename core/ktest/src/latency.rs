@@ -12,10 +12,22 @@
 //! overlaps must be acknowledged within [`LATENCY_BOUND_US`], and a probe
 //! issued once the call was under way must be acknowledged before the call
 //! returned ([`check_measured`]); for a call too short to be sure of a probe
-//! inside it, before one of several calls returned ([`attempt_until_acked`]).
+//! inside it, before one of several calls returned ([`attempt_until_acked`]),
+//! each on a fixture grown until the call outlasts the probe's delay when the
+//! case sizes its fixture ([`attempt_growing`]).
 //! A kernel that masks interrupts for the whole call acknowledges a probe
 //! issued inside it only once the call returns, so it fails the second check
 //! whatever the host's scheduling.
+//!
+//! The probe's delay is the host's: a host that holds the probe's vCPU off
+//! leaves the call without a probe answered inside it whatever the kernel
+//! does. The two causes leave different evidence. A kernel that masks the call
+//! answers the probe in flight at the call's return, so that probe returns
+//! within the margin of the worker's own end read; a host that held the probe
+//! off shows as a probe issued late in the call, or one returned well past
+//! its end. Only the first counts against the case's conclusive calls; the
+//! second is inconclusive, and the attempts end on a wall-clock budget
+//! ([`ATTEMPT_BUDGET_US`]) rather than a count.
 //!
 //! A call that opens other windows besides the ones under test is judged by
 //! a [`Bracket`] instead ([`measure_bracketed`]): two reads of kernel state
@@ -59,29 +71,43 @@ const CALL_DEADLINE_US: u64 = 60_000_000;
 /// interrupts taken; a kernel that masks them for the whole call lets no
 /// probe land inside any.
 ///
-/// A call is conclusive when the first probe issued inside it (at least the
-/// margin after its start and before its end) returned before the call ended.
-/// A call is inconclusive, and does not count here, when no probe was issued
-/// inside it (the probe's CPU was off the host for the call) or when that probe
-/// returned after the call ended: a kernel that masks interrupts for the call
-/// acknowledges a probe issued inside it at the call's end at the latest, so a
-/// probe that returns later was held by its own CPU off the host, past the
-/// point where any kernel would have answered it, and tells nothing about the
-/// call. A bracketed call is judged by the same measure for the first probe
-/// issued inside its stretch ([`Bracket`]). Only an acknowledgement
-/// inside a call passes the case, so an inconclusive call cannot hide a
-/// masked stretch: under a kernel that masks the whole call, the probe in
-/// flight is acknowledged only at the call's end, and the call either counts
-/// here, when that probe was issued inside it and returned by the call's end,
-/// or is inconclusive; either way no call passes, and the case fails once
-/// `ATTEMPTS` calls were conclusive or [`ATTEMPT_LIMIT`] calls were made.
+/// The margin is the worker's own: eight of its syscall round trips and
+/// 10 us, measured on its CPU before the call. A call is conclusive when its
+/// probe had ample time to be answered inside it and returned no later than
+/// the margin after the call's end: the first probe issued at least the margin
+/// after the call's start, issued in the first half of the call (`issue_by`
+/// of [`Measured::judge`]); or the probe already in flight when the call was
+/// the margin under way, held past the point by which a kernel taking
+/// interrupts would have answered it. A kernel that masks interrupts for the
+/// call answers the probe in flight at the call's return, before the worker's
+/// end read or within the margin after it, so such a call counts here.
+///
+/// A call is inconclusive, and does not count here, when its probe returned
+/// more than the margin after the call's end (the probe's CPU was held off the
+/// host past the point where any kernel would have answered it), or when no
+/// probe was issued in the call's first half (the probe's CPU was off the host
+/// as the call began). Neither tells anything about the kernel. A bracketed
+/// call is judged by the same margin for the first probe issued inside its
+/// stretch ([`Bracket`]). Only an acknowledgement inside a call passes the
+/// case, so an inconclusive call cannot hide a masked stretch: under a kernel
+/// that masks the whole call no call passes, and the case fails once
+/// `ATTEMPTS` calls were conclusive or [`ATTEMPT_BUDGET_US`] has passed.
 pub const ATTEMPTS: u32 = 4;
-/// Calls of one kind [`attempt_until_acked`] makes at most, conclusive or
-/// not: the bound that fails the case when the host keeps every call
-/// inconclusive, or when a kernel that masks interrupts for the whole call
-/// leaves every call inconclusive, each with the message of a measure with no
-/// conclusive call ([`Measured::conclusive_calls`]).
-pub const ATTEMPT_LIMIT: u32 = 16;
+/// Wall-clock time [`attempt_until_acked`] spends making calls of one kind,
+/// in microseconds (stretched by `scaled_bound`), checked after each call:
+/// the bound that fails the case when the host keeps every call inconclusive,
+/// or when a kernel that masks interrupts for the whole call leaves every call
+/// inconclusive on such a host, each with the message of a measure with no
+/// conclusive call ([`Measured::conclusive_calls`]). Inconclusive calls do not
+/// count against [`ATTEMPTS`], and a count of them would end a case on a
+/// loaded host whose fast cell makes hundreds of calls in the time a slow cell
+/// makes a few, so time, not a count, bounds them.
+pub const ATTEMPT_BUDGET_US: u64 = 10_000_000;
+/// Probe delays the call on a grown fixture is sized to last
+/// ([`attempt_growing`]): the first probe issued inside a call is issued up to
+/// one delay after its start and returns one delay later, and the other two
+/// are margin for a delay that varies from probe to probe.
+const GROWTH_DELAYS: u64 = 4;
 /// The probe's page (crate docs § Scratch VAs).
 const PROBE_VA: u64 = 0x1_6600_0000;
 const PROBE_CPU: u32 = 0;
@@ -361,16 +387,19 @@ pub fn hold_next_inside_probe()
     HOLD_INSIDE_PROBE.store(true, Ordering::Relaxed);
 }
 
-/// Spin until the call has ended and more than its span has passed since
-/// `read`, or until the call's deadline has passed since `read`.
-fn hold_past_call(read: u64)
+/// Spin until the call has ended, more than its span has passed since
+/// `read` and more than `margin` since the call's end, or until the call's
+/// deadline has passed since `read`.
+fn hold_past_call(read: u64, margin: u64)
 {
     let deadline = crate::scaled_bound(CALL_DEADLINE_US);
     loop
     {
-        let held = crate::elapsed_us().saturating_sub(read);
+        let now = crate::elapsed_us();
+        let held = now.saturating_sub(read);
         let (start, end) = (START.load(Ordering::Acquire), END.load(Ordering::Acquire));
-        if (end != 0 && held > end.saturating_sub(start)) || held > deadline
+        let past = end != 0 && held > end.saturating_sub(start) && now > end.saturating_add(margin);
+        if past || held > deadline
         {
             break;
         }
@@ -400,10 +429,10 @@ fn hold_past_call(read: u64)
 /// stretch end before the probe returns, whatever the kernel does, and since
 /// probes run one at a time no other probe is issued inside it meanwhile. So
 /// a call is inconclusive too when the first probe issued inside the stretch
-/// returned after the call ended: a kernel that masks interrupts for the
-/// stretch answers that probe at the call's next window after the stretch, or
-/// at its end, so the probe returns by the call's end unless its own CPU was
-/// off the host past it. The end is the worker's own clock read (a
+/// returned more than the margin after the call ended ([`ATTEMPTS`]): a kernel
+/// that masks interrupts for the stretch answers that probe at the call's next
+/// window after the stretch, or at its end, so the probe returns by the margin
+/// after the call's end unless its own CPU was off the host past it. The end is the worker's own clock read (a
 /// [`Witness`]'s for an exit), never the probe's. The probe maps its page
 /// before it reads the bracket, so that only its unmap, which the
 /// acknowledgement ends, and the bracket's reads lie between the read and the
@@ -440,11 +469,50 @@ impl Bracketed
 {
     /// Whether a call that ended at `end` with this outcome tells nothing
     /// about the kernel: unacknowledged, with no probe issued inside the
-    /// stretch or with the first one returned after the call ended
-    /// ([`Bracket`]).
-    fn inconclusive(&self, end: u64) -> bool
+    /// stretch or with the first one returned more than `margin` after the
+    /// call ended ([`Bracket`]).
+    fn inconclusive(&self, end: u64, margin: u64) -> bool
     {
-        !self.acked && self.first.is_none_or(|(_, t1)| t1 > end)
+        !self.acked
+            && self
+                .first
+                .is_none_or(|(_, t1)| t1 > end.saturating_add(margin))
+    }
+}
+
+/// The probes that judge a call without a bracket ([`Measured::judge`]).
+#[derive(Clone, Copy, Default)]
+struct Probes
+{
+    /// The issue and acknowledgement times of the first probe issued
+    /// `margin` after the call's start. Probes run one at a time, so it is
+    /// also the first of them acknowledged.
+    first: Option<(u64, u64)>,
+    /// The issue and acknowledgement times of the probe in flight as the call
+    /// got under way: issued before `margin` after its start, returned after
+    /// it.
+    held: Option<(u64, u64)>,
+}
+
+impl Probes
+{
+    /// Note a probe issued at `t0` and returned at `t1`, against a call that
+    /// started at `start` (`0` while it has not) with the worker's `margin`.
+    fn note(&mut self, start: u64, margin: u64, (t0, t1): (u64, u64))
+    {
+        if start == 0
+        {
+            return;
+        }
+        let under_way = start.saturating_add(margin);
+        if t0 >= under_way && self.first.is_none()
+        {
+            self.first = Some((t0, t1));
+        }
+        if t0 < under_way && t1 >= under_way && self.held.is_none()
+        {
+            self.held = Some((t0, t1));
+        }
     }
 }
 
@@ -458,10 +526,10 @@ pub struct Measured
     /// Whether a probe issued once the call was under way was acknowledged
     /// before it returned.
     pub acked_inside: bool,
-    /// Whether the call, unacknowledged, tells nothing about the kernel: no
-    /// probe was issued inside it, or the first one issued inside it returned
-    /// after the call ended ([`ATTEMPTS`]); for a bracketed call, the first
-    /// one issued inside its stretch ([`Bracket`]).
+    /// Whether the call, unacknowledged, tells nothing about the kernel: its
+    /// probe was issued too late in it, or returned more than the margin after
+    /// the call ended ([`ATTEMPTS`]); for a bracketed call, the first probe
+    /// issued inside its stretch ([`Bracket`]).
     pub inconclusive: bool,
     /// When the probe the call was judged by returned, in microseconds from
     /// the call's start; `None` when no probe was issued inside it.
@@ -483,25 +551,29 @@ pub struct Measured
     /// The issue and acknowledgement times of the first probe issued
     /// `margin` after the call's start.
     first: Option<(u64, u64)>,
+    /// The issue and acknowledgement times of the probe issued before
+    /// `margin` after the call's start and returned after it: the probe in
+    /// flight as the call got under way.
+    held: Option<(u64, u64)>,
 }
 
 impl Measured
 {
-    /// Judge the call by its first probe: acknowledged inside when it was
-    /// acknowledged by `ack_by`; when it was not, inconclusive when no probe
-    /// was issued by `issue_by` or the first one returned after the call
-    /// ended ([`ATTEMPTS`]).
+    /// Judge the call by its probes: acknowledged inside when the first probe
+    /// issued `margin` after its start was acknowledged by `ack_by`. When it
+    /// was not, conclusive when that probe was issued by `issue_by`, or the
+    /// probe in flight as the call got under way was held past `ack_by`, and
+    /// either returned no later than `margin` after the call ended; otherwise
+    /// inconclusive ([`ATTEMPTS`]).
     fn judge(&mut self, issue_by: u64, ack_by: u64)
     {
+        let by_end = self.end.saturating_add(self.margin);
         self.acked_inside = self.first.is_some_and(|(_, t1)| t1 <= ack_by);
-        self.inconclusive = !self.acked_inside
-            && self
-                .first
-                .is_none_or(|(t0, t1)| t0 > issue_by || t1 > self.end);
-        self.judged_return_us = self
-            .first
-            .filter(|&(t0, _)| t0 <= issue_by)
-            .map(|(_, t1)| t1.saturating_sub(self.start));
+        let first = self.first.filter(|&(t0, _)| t0 <= issue_by);
+        let held = self.held.filter(|&(_, t1)| t1 > ack_by);
+        let answered_by_end = first.or(held).is_some_and(|(_, t1)| t1 <= by_end);
+        self.inconclusive = !self.acked_inside && !answered_by_end;
+        self.judged_return_us = first.or(held).map(|(_, t1)| t1.saturating_sub(self.start));
         self.conclusive_calls = u32::from(!self.inconclusive);
     }
 
@@ -510,7 +582,8 @@ impl Measured
     /// returns its pool after the drain): the first probe counts as
     /// acknowledged inside only when it was acknowledged in the first half
     /// of the call, and the call is inconclusive when no probe was issued in
-    /// its first quarter. A kernel that masks interrupts until that late
+    /// its first quarter, or when its probe returned more than the margin
+    /// after the call's end. A kernel that masks interrupts until that late
     /// window holds a probe issued in the first quarter past the half.
     #[must_use]
     pub fn judged_by_first_half(mut self) -> Self
@@ -540,8 +613,8 @@ pub fn measure_call(ctx: &TestContext, call: Call) -> Result<Measured, &'static 
 
 /// [`measure_call`], judged by `bracket`: acknowledged inside when a probe
 /// was acknowledged inside its stretch; otherwise inconclusive when no probe
-/// was issued inside it, or when the first one issued inside it returned after
-/// the call ended ([`Bracket`]).
+/// was issued inside it, or when the first one issued inside it returned more
+/// than the margin after the call ended ([`Bracket`]).
 pub fn measure_bracketed(
     ctx: &TestContext,
     call: Call,
@@ -705,10 +778,7 @@ fn probe_worker(
         .ok_or("latency: probe margin out of range")?;
 
     let mut max_wait = 0u64;
-    // The issue and acknowledgement times of the first probe issued `margin`
-    // after the call's start. Probes run one at a time, so it is also the
-    // first of them acknowledged.
-    let mut first_after_start: Option<(u64, u64)> = None;
+    let mut seen = Probes::default();
     let mut bracketed = Bracketed::default();
     // Whether a read after an acknowledgement saw the stretch ended.
     let stretch_ended = core::cell::Cell::new(false);
@@ -724,7 +794,7 @@ fn probe_worker(
         let inside = probe_inside(ctx, bracket.as_deref_mut())?;
         if hold && inside && bracketed.first.is_none()
         {
-            hold_past_call(read);
+            hold_past_call(read, margin);
         }
         let t0 = crate::elapsed_us();
         // SAFETY: as for the map.
@@ -748,10 +818,7 @@ fn probe_worker(
         {
             max_wait = max_wait.max(t1.wrapping_sub(t0));
         }
-        if start != 0 && t0 >= start.saturating_add(margin) && first_after_start.is_none()
-        {
-            first_after_start = Some((t0, t1));
-        }
+        seen.note(start, margin, (t0, t1));
         Ok(())
     };
     GO.store(true, Ordering::Release);
@@ -788,49 +855,156 @@ fn probe_worker(
     Ok(measured_from(
         margin,
         max_wait,
-        first_after_start,
+        seen,
         bracket.is_some().then_some(bracketed),
     ))
 }
 
 /// The measure of the call just probed, read from the worker's words:
 /// judged by `bracketed`, what the probes saw of a bracket's stretch, when
-/// there is one, and otherwise by the first probe issued `margin` after the
-/// call's start, `first_after_start`.
+/// there is one, and otherwise by `probes`: the first probe issued `margin`
+/// after the call's start, and the probe in flight as the call got under way.
 fn measured_from(
     margin: u64,
     max_wait: u64,
-    first_after_start: Option<(u64, u64)>,
+    probes: Probes,
     bracketed: Option<Bracketed>,
 ) -> Measured
 {
-    let (start, end) = (START.load(Ordering::Acquire), END.load(Ordering::Acquire));
+    let call = (START.load(Ordering::Acquire), END.load(Ordering::Acquire));
+    let mut measured = judged(call, margin, probes, bracketed);
+    measured.max_wait_us = max_wait;
+    measured.result = RESULT[0].load(Ordering::Relaxed);
+    measured
+}
+
+/// The judgement of a call that started and ended at `call`'s times, with
+/// the worker's `margin`, by `bracketed` when there is one and otherwise by
+/// `probes` ([`measured_from`]); no probe wait and no result.
+fn judged(
+    (start, end): (u64, u64),
+    margin: u64,
+    probes: Probes,
+    bracketed: Option<Bracketed>,
+) -> Measured
+{
     let mut measured = Measured {
         span_us: end.saturating_sub(start),
-        max_wait_us: max_wait,
+        max_wait_us: 0,
         acked_inside: false,
         inconclusive: false,
         judged_return_us: None,
         conclusive_calls: 0,
-        result: RESULT[0].load(Ordering::Relaxed),
+        result: 0,
         start,
         end,
         margin,
-        first: first_after_start,
+        first: probes.first,
+        held: probes.held,
     };
     if let Some(bracketed) = bracketed
     {
         measured.acked_inside = bracketed.acked;
-        measured.inconclusive = bracketed.inconclusive(end);
+        measured.inconclusive = bracketed.inconclusive(end, margin);
         measured.judged_return_us = bracketed.first.map(|(_, t1)| t1.saturating_sub(start));
     }
     else
     {
+        // A probe issued in the call's first half had at least half the call
+        // to be answered in: enough for any kernel that opens its windows a
+        // batch apart, so one answered only at the end shows a masked call.
         let inside_by = end.saturating_sub(margin);
-        measured.judge(inside_by, inside_by);
+        let issue_by = start.saturating_add(measured.span_us / 2).min(inside_by);
+        measured.judge(issue_by, inside_by);
     }
     measured.conclusive_calls = u32::from(!measured.inconclusive);
     measured
+}
+
+/// The rig's judgement tells a kernel that masked a call from a host that
+/// held the probe's CPU off, on synthetic probe times of a 10 ms call with a
+/// 50 us margin: a probe answered at the call's end, issued early in it or in
+/// flight as it began, is conclusive; one returned well past the end, or issued
+/// in the call's second half, is inconclusive; one answered inside passes.
+pub fn judgement_separates_masking_from_a_held_probe(_ctx: &TestContext) -> TestResult
+{
+    let none = Probes::default();
+    let plain = |first, held| Probes { first, held };
+    let stretch = |first| {
+        Some(Bracketed {
+            acked: false,
+            first,
+        })
+    };
+    judged_as(
+        plain(Some((1_100, 1_300)), None),
+        None,
+        (true, false),
+        "answered inside",
+    )?;
+    judged_as(
+        plain(None, Some((990, 11_010))),
+        None,
+        (false, false),
+        "in flight, answered at the end",
+    )?;
+    judged_as(
+        plain(Some((1_100, 10_990)), None),
+        None,
+        (false, false),
+        "issued early, answered at the end",
+    )?;
+    judged_as(
+        plain(Some((1_100, 16_000)), None),
+        None,
+        (false, true),
+        "held off past the end",
+    )?;
+    judged_as(
+        plain(Some((7_000, 11_010)), None),
+        None,
+        (false, true),
+        "issued in the second half",
+    )?;
+    judged_as(
+        plain(Some((1_300, 16_000)), Some((990, 1_200))),
+        None,
+        (false, true),
+        "in flight, answered early",
+    )?;
+    judged_as(none, None, (false, true), "no probe")?;
+    judged_as(
+        none,
+        stretch(Some((2_000, 11_040))),
+        (false, false),
+        "stretch probe answered at the end",
+    )?;
+    judged_as(
+        none,
+        stretch(Some((2_000, 11_051))),
+        (false, true),
+        "stretch probe held off past the end",
+    )
+}
+
+/// Judge a 10 ms call from 1000 us to 11000 us with a 50 us margin by
+/// `probes`, or by `bracketed` when there is one, and check that it is judged
+/// `(acknowledged inside, inconclusive)` as `expected`; log `what` when not.
+#[inline(never)]
+fn judged_as(
+    probes: Probes,
+    bracketed: Option<Bracketed>,
+    expected: (bool, bool),
+    what: &'static str,
+) -> TestResult
+{
+    let m = judged((1_000, 11_000), 50, probes, bracketed);
+    if (m.acked_inside, m.inconclusive) == expected
+    {
+        return Ok(());
+    }
+    crate::log(what);
+    Err("latency: a synthetic call was judged wrongly")
 }
 
 /// The results of the worker's call, when it made the call: its return
@@ -898,35 +1072,89 @@ pub fn cpus_present() -> bool
 }
 
 /// Make the calls `once` measures until one sees a probe acknowledged inside
-/// it, `ATTEMPTS` of them were conclusive, or `ATTEMPT_LIMIT` were made, and
-/// return the last call's measure with the longest probe wait of them all:
-/// every call's probes count against `LATENCY_BOUND_US`, and only a
-/// conclusive call counts against `ATTEMPTS`.
+/// it, `ATTEMPTS` of them were conclusive, or `ATTEMPT_BUDGET_US` has passed
+/// since the first began, and return the last call's measure with the longest
+/// probe wait of them all: every call's probes count against
+/// `LATENCY_BOUND_US`, and only a conclusive call counts against `ATTEMPTS`.
 pub fn attempt_until_acked(
     mut once: impl FnMut() -> Result<Measured, &'static str>,
 ) -> Result<Measured, &'static str>
 {
+    let budget = crate::scaled_bound(ATTEMPT_BUDGET_US);
+    let begun = crate::elapsed_us();
     let mut max_wait_us = 0;
     let mut conclusive = 0u32;
-    let mut last = None;
-    for _ in 0..ATTEMPT_LIMIT
+    loop
     {
         let m = once()?;
         log_attempt(&m);
         max_wait_us = max_wait_us.max(m.max_wait_us);
         let (acked, inconclusive) = (m.acked_inside, m.inconclusive);
         conclusive = conclusive.saturating_add(u32::from(!inconclusive));
-        last = Some(Measured {
+        let last = Measured {
             max_wait_us,
             conclusive_calls: conclusive,
             ..m
-        });
-        if acked || (!inconclusive && conclusive >= ATTEMPTS)
+        };
+        let spent = crate::elapsed_us().saturating_sub(begun);
+        if acked || (!inconclusive && conclusive >= ATTEMPTS) || spent >= budget
         {
-            break;
+            return Ok(last);
         }
     }
-    last.ok_or("latency: ATTEMPT_LIMIT made no call")
+}
+
+/// [`attempt_until_acked`] over a fixture whose size the case chooses: `once`
+/// makes one call on a fresh fixture of the size it is given, `first` for the
+/// first call. A call inside which no probe was acknowledged gives the next
+/// call a fixture sized to last [`GROWTH_DELAYS`] of the longest probe delay
+/// seen in the calls so far, at least twice its own and at most `most`
+/// ([`grown_size`]): the delay of a contended host varies from call to call,
+/// and a fixture sized from a short one stays too short. So a host
+/// whose probe delay outlasts the first call, which leaves every call of that
+/// size inconclusive, still yields conclusive calls. Growth passes no call:
+/// only an acknowledgement inside one does, so a kernel that masks interrupts
+/// for the whole call fails at every size.
+pub fn attempt_growing(
+    first: u64,
+    most: u64,
+    mut once: impl FnMut(u64) -> Result<Measured, &'static str>,
+) -> Result<Measured, &'static str>
+{
+    let mut size = first.min(most);
+    let mut delay_us = 0u64;
+    attempt_until_acked(|| {
+        crate::log_u64("ktest: latency attempt size=", size);
+        let m = once(size)?;
+        delay_us = delay_us.max(probe_delay_us(&m));
+        if !m.acked_inside
+        {
+            size = grown_size(size, most, delay_us, m.span_us);
+        }
+        Ok(m)
+    })
+}
+
+/// The probe delay a call with measure `m` showed: the longer of its longest
+/// probe wait and the return of the probe it was judged by, counted from the
+/// call's start.
+fn probe_delay_us(m: &Measured) -> u64
+{
+    m.max_wait_us.max(m.judged_return_us.unwrap_or(0))
+}
+
+/// The fixture size after a call of `size` that lasted `span_us`, inside
+/// which no probe was acknowledged: the size whose call, at that rate, lasts
+/// [`GROWTH_DELAYS`] of `delay_us`, at least twice `size` and at most
+/// `most`. A call with no span grows by twice.
+fn grown_size(size: u64, most: u64, delay_us: u64, span_us: u64) -> u64
+{
+    let fitted = size
+        .saturating_mul(delay_us.saturating_mul(GROWTH_DELAYS))
+        .checked_div(span_us)
+        .unwrap_or(0)
+        .saturating_add(1);
+    fitted.max(size.saturating_mul(2)).min(most)
 }
 
 /// Log one attempt's own measure, before the attempts' longest probe wait is

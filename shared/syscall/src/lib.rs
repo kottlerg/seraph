@@ -1645,20 +1645,22 @@ pub unsafe fn thread_configure_with_tls(
 /// § `SYS_ASPACE_HOLD` (71)). A thread the hold stopped, not one a stop
 /// stopped, is refused with `InvalidArgument`.
 ///
-/// A `Stopped` thread whose fault episode a stop cancelled before any reply
-/// claimed it, or whose handler's claiming reply was `FAULT_REPLY_KILL` (or a
-/// `FAULT_REPLY_FORWARD` of a delivery other than a virtual-memory one, of one
-/// with no exception handler bound, or of the fault of a restartable syscall's
-/// user copy, or a `FAULT_REPLY_REDIRECT` that named no endpoint), is not
-/// resumed: starting it kills it as an unhandled fault, which posts its death
-/// observers and, when the fault is its address space's terminal end (the
-/// first fault or exit of any of its threads), the space's observers, or, for the fault of a restartable syscall's user
-/// copy, fails that syscall with `InvalidAddress` (docs/fault-handling.md
-/// § Delivery, Resume, and Kill). Starting one whose claiming reply was a
-/// `FAULT_REPLY_REDIRECT` that named an endpoint delivers the fault there. An
-/// upcall delivery (`FAULT_KIND_UPCALL`) that a stop cancelled, or
+/// A `Stopped` thread whose fault or upcall delivery a stop cancelled before
+/// any reply claimed it has the delivery made again, under the binding current
+/// then, and takes the outcome its handler's reply gives it ([`thread_stop`]).
+/// A `Stopped` thread whose handler's claiming reply was `FAULT_REPLY_KILL` (or
+/// a `FAULT_REPLY_FORWARD` of a delivery other than a virtual-memory one, of
+/// one with no exception handler bound, or of the fault of a restartable
+/// syscall's user copy, or a `FAULT_REPLY_REDIRECT` that named no endpoint), is
+/// not resumed: starting it kills it as an unhandled fault, which posts its
+/// death observers and, when the fault is its address space's terminal end (the
+/// first fault or exit of any of its threads), the space's observers, or, for
+/// the fault of a restartable syscall's user copy, fails that syscall with
+/// `InvalidAddress` (docs/fault-handling.md § Delivery, Resume, and Kill).
+/// Starting one whose claiming reply was a `FAULT_REPLY_REDIRECT` that named an
+/// endpoint delivers the fault there. An upcall delivery (`FAULT_KIND_UPCALL`)
 /// that the claiming reply declined (`FAULT_REPLY_KILL`, or
-/// `FAULT_REPLY_FORWARD`, a decline for an upcall), drops the upcall instead,
+/// `FAULT_REPLY_FORWARD`, a decline for an upcall) drops the upcall instead,
 /// and the start resumes the thread at its registers (docs/fault-handling.md
 /// § Asynchronous Upcalls).
 ///
@@ -3092,12 +3094,15 @@ pub fn ioport_bind(thread_cap: u64, ioport_cap: u64) -> Result<(), i64>
 /// contract is in `core/kernel/docs/syscalls.md` § `SYS_THREAD_STOP`. A thread may stop
 /// itself (pass its own thread cap).
 ///
-/// If the thread is blocked on a fault, its fault episode is cancelled with a
-/// kill outcome, unless the handler's reply claimed it first, in which case
-/// that reply's outcome is kept; no syscall returns on the target, and the
-/// outcome takes effect at the next [`thread_start`], which kills the thread
-/// on a kill outcome (for the fault of a restartable syscall's user copy,
-/// fails that syscall with `InvalidAddress`), resumes its faulting
+/// If the thread is blocked on a fault, its delivery is cancelled, unless the
+/// handler's reply claimed it first, in which case that reply's outcome is
+/// kept; no syscall returns on the target. A handler that received the
+/// cancelled delivery finds no pending reply, and the next [`thread_start`]
+/// delivers the fault again under the binding current then, so a stop and a
+/// start never kill a thread whose fault a handler would have resolved. A
+/// kept outcome takes effect at the next [`thread_start`], which kills the
+/// thread on `FAULT_REPLY_KILL` (for the fault of a restartable syscall's
+/// user copy, fails that syscall with `InvalidAddress`), resumes its faulting
 /// instruction on `FAULT_REPLY_RESUME`, and on `FAULT_REPLY_FORWARD` delivers
 /// the fault through the thread's exception-class handler when the reply
 /// answered the virtual-memory class's delivery of a fault other than a kernel
@@ -3105,12 +3110,13 @@ pub fn ioport_bind(thread_cap: u64, ioport_cap: u64) -> Result<(), i64>
 /// outcome; on `FAULT_REPLY_REDIRECT` it delivers the fault to the endpoint
 /// the reply named, or takes the kill outcome when it named none, as
 /// [`thread_start`] says (docs/fault-handling.md § Delivery, Resume, and
-/// Kill). A thread blocked in an upcall delivery is never killed: the upcall
-/// is settled or dropped and the start resumes the thread at its registers,
-/// except after a `FAULT_REPLY_REDIRECT` that named an endpoint, when the
-/// start delivers the upcall there and the thread stays fault-blocked until
-/// that endpoint's reply disposes of it (docs/fault-handling.md
-/// § Asynchronous Upcalls).
+/// Kill). A thread blocked in an upcall delivery is never killed: a stop
+/// before any reply makes the start deliver the upcall again, and otherwise
+/// the upcall is settled or dropped and the start resumes the thread at its
+/// registers, except after a `FAULT_REPLY_REDIRECT` that named an endpoint,
+/// when the start delivers the upcall there and the thread stays
+/// fault-blocked until that endpoint's reply disposes of it
+/// (docs/fault-handling.md § Asynchronous Upcalls).
 ///
 /// If the thread is running on another CPU, the call returns once that CPU
 /// has descheduled it and published its register save, or once an object
@@ -4217,10 +4223,11 @@ pub fn thread_bind_notification(
 ///   passes its capability and headroom checks while the fault reply is
 ///   pending.
 ///
-/// A stop of the faulting thread defers the terminal fault: it cancels the
-/// episode before any reply claims it, or keeps a claimed `KILL`, and the
-/// fault takes effect, and is posted, only if the thread is started again
-/// (docs/fault-handling.md § Delivery, Resume, and Kill). The fault of a
+/// A stop of the faulting thread after a `KILL` reply claimed the fault
+/// defers the terminal fault, which takes effect, and is posted, only if the
+/// thread is started again; a stop before any reply cancels the delivery,
+/// and the start delivers the fault again (docs/fault-handling.md
+/// § Delivery, Resume, and Kill). The fault of a
 /// restartable syscall's copy of a user buffer is never terminal: in each of
 /// these cases it fails that syscall with `InvalidAddress` and posts nothing
 /// (docs/fault-handling.md § Kernel Copies).

@@ -237,12 +237,13 @@ impl EndpointState
 /// Tear down a rendezvous reply linkage whose park commit was refused
 /// (`ParkCommit::RefusedStop`: a concurrent stop or exit, never a pending
 /// upcall, which a call's park waits out; or `ParkCommit::RefusedWake`: a
-/// coalesced wake; either refusal cancels the call): CAS the server's `reply_tcb` back to null (the caller's own dealloc
-/// may have beaten us; if so it owns the teardown). On the CAS win (the
-/// episode claim), stamp the cancelled disposition so the caller's resume
-/// takes the error path, clear a timed call's deadline, which its sleep-list
-/// add then refuses, and release the wake-in-flight claim so its dealloc can
-/// proceed (#160). On a loss, another claimant owns the wake and the deadline,
+/// coalesced wake; either refusal cancels the call): CAS the server's
+/// `reply_tcb` back to null (the caller's own dealloc may have beaten us; if
+/// so it owns the teardown). On the CAS win (the episode claim), stamp the
+/// stopped disposition (`stamp_stopped_deposit`) so the caller's resume takes
+/// the error path, or a fault delivery is made again, clear a timed call's
+/// deadline, which its sleep-list add then refuses, and release the
+/// wake-in-flight claim so its dealloc can proceed (#160). On a loss, another claimant owns the wake and the deadline,
 /// and will clear both. Either way, republish `context_saved` (the park never
 /// happened).
 ///
@@ -273,7 +274,7 @@ unsafe fn rollback_uncommitted_call(
         // SAFETY: caller is a valid TCB per the caller contract, and the CAS
         // win is its episode's exclusive claim.
         unsafe {
-            crate::sched::thread::stamp_cancelled_deposit(
+            crate::sched::thread::stamp_stopped_deposit(
                 caller,
                 crate::sched::thread::ParkKind::of_blocked(parked_state),
             );
@@ -631,7 +632,7 @@ pub unsafe fn endpoint_call(
         let kind = unsafe { crate::sched::thread::ParkKind::of_sender(caller) };
         // SAFETY: as above, this teardown is the episode's exclusive claimant
         // (a failed park commit's binding teardown under the held ep.lock).
-        unsafe { crate::sched::thread::stamp_cancelled_deposit(caller, kind) };
+        unsafe { crate::sched::thread::stamp_stopped_deposit(caller, kind) };
         // SAFETY: caller is a valid TCB; context_saved is an atomic.
         unsafe {
             (*caller)
@@ -852,14 +853,15 @@ unsafe fn bind_next_sender(
         // Refused: the caller is dying or stopped, and nothing was published.
         // The send-queue dequeue above is the episode claim (and why a
         // concurrent cancel_ipc_block's unlink lost and did not stamp): a
-        // STOPPED caller resumes on restart via this disposition. Stamp
+        // STOPPED caller resumes on restart via this disposition, a stopped
+        // faulter delivering its fault again. Stamp
         // before releasing the wake-in-flight gate — after the release a
         // dying caller's dealloc may free the TCB. The refusal already
         // removed a timed call's entry. Then skip this dead sender.
         // SAFETY: caller validated; ep.lock held, and the send-queue dequeue
         // is the episode's exclusive claim.
         unsafe {
-            crate::sched::thread::stamp_cancelled_deposit(
+            crate::sched::thread::stamp_stopped_deposit(
                 caller,
                 crate::sched::thread::ParkKind::of_blocked(parked),
             );

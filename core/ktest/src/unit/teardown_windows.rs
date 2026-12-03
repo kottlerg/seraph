@@ -39,25 +39,37 @@ use syscall::{
     memory_split, mmio_map, system_info, thread_bind_notification,
 };
 use syscall_abi::{
-    CAP_INFO_MEMORY_AVAILABLE, CAP_INFO_MEMORY_SIZE, CAP_INFO_SOLE_REFERENCE, MAP_WRITABLE,
-    PAGE_SIZE, RIGHTS_ALL, SystemInfoType,
+    CAP_INFO_MEMORY_AVAILABLE, CAP_INFO_MEMORY_SIZE, CAP_INFO_SOLE_REFERENCE,
+    CSPACE_IPC_RECV_RESERVE, MAP_WRITABLE, PAGE_SIZE, RIGHTS_ALL, SystemInfoType,
 };
 
 use crate::latency::{self, Bracket, Call, Measured};
 use crate::{TestContext, TestResult};
 
-/// Endpoints whose last capabilities the cascade case's dying `CSpace`
+/// Endpoints whose last capabilities the cascade case's first dying `CSpace`
 /// holds: as many teardowns, each popped from the cascade.
-const ENDPOINTS: u32 = 4096;
+const ENDPOINTS: u64 = 4096;
+/// The most endpoints a later attempt's dying `CSpace` holds, 32 times
+/// [`ENDPOINTS`]: an attempt inside which no probe was acknowledged grows the
+/// next one's cascade until the call outlasts the probe's delay
+/// (`latency::attempt_growing`), within 16 MiB of endpoints at the 128-byte
+/// size class of up to 224 CPUs.
+const MOST_ENDPOINTS: u64 = 32 * ENDPOINTS;
 /// Pages of margin the cascade case's Memory piece holds beyond the pages its
-/// [`ENDPOINTS`] endpoints take ([`endpoint_piece_pages`]).
+/// endpoints take ([`endpoint_piece_pages`]).
 const ENDPOINT_PIECE_MARGIN_PAGES: u64 = 64;
 /// Copies of one notification between the release-pass case's first and last
 /// slots: 293 slot leaves, 73 batches of the kernel's `RELEASE_BATCH_LEAVES`.
 const RELEASED_COPIES: u32 = 16_384;
-/// Death-observer nodes of the bulk queue the observer case binds, 64
-/// batches of the kernel's `OBSERVER_BATCH_NODES`.
-const OBSERVERS: u32 = 4096;
+/// Death-observer nodes of the bulk queue the observer and death-post cases
+/// bind first, 64 batches of the kernel's `OBSERVER_BATCH_NODES`.
+const OBSERVERS: u64 = 4096;
+/// The most bulk nodes a later attempt of those cases binds, 64 times
+/// [`OBSERVERS`] (10 MiB of 40-byte nodes, within the kernel's
+/// `EVENT_QUEUE_MAX_CAPACITY`): an attempt inside which no probe was
+/// acknowledged grows the next one's chain until the call outlasts the probe's
+/// delay (`latency::attempt_growing`).
+const MOST_OBSERVERS: u64 = 64 * OBSERVERS;
 /// Pages of the region the frame-release case maps, one leaf table's worth.
 const REGION_PAGES: u64 = 512;
 /// Leaf tables the frame-release case fills, each a window apart.
@@ -65,17 +77,25 @@ const MAPPED_TABLES: u64 = 256;
 /// Pages of the frame-release case's address space: its leaf tables, the
 /// tables above them, and the pool's spare.
 const MAPPED_ASPACE_PAGES: u64 = MAPPED_TABLES + 16;
-/// Mappings of the `Mmio` case's object into its bulk address space, each a
-/// record the withdrawal visits a window apart.
+/// Mappings of the `Mmio` case's object into its bulk address space at its
+/// first attempt, each a record the withdrawal visits a window apart.
 const BULK_MAPPINGS: u64 = 1024;
+/// The most bulk mappings a later attempt of the `Mmio` case makes, 8 times
+/// [`BULK_MAPPINGS`]: an attempt inside which no probe was acknowledged grows
+/// the next one's withdrawal until the call outlasts the probe's delay
+/// (`latency::attempt_growing`). Each map scans the object's records, so a
+/// fixture's setup grows with the square of its mappings: 64 times the first
+/// attempt's at this ceiling.
+const MOST_BULK_MAPPINGS: u64 = 8 * BULK_MAPPINGS;
+/// Pages of the `Mmio` case's bulk address space beyond one page table per
+/// [`REGION_PAGES`] of its mappings: the tables above them and the pool's
+/// spare.
+const BULK_SPACE_EXTRA_PAGES: u64 = 14;
 /// Bulk mappings made before the `Mmio` case's last address space's: the
 /// inline records but the first, and the first spill chunk but its last
 /// record, so that the last address space holds the record the withdrawal
 /// visits last (the oldest chunk's last).
 const BULK_BEFORE_LAST: u64 = 3 + 6;
-/// Pages donated to ktest's `CSpace` for the `Mmio` case's spill chunks:
-/// seven records a chunk, 31 chunks an arena page, and a spare.
-const MMIO_ARENA_PAGES: u64 = BULK_MAPPINGS / 7 / 31 + 2;
 /// Base of the mappings in the fresh address spaces the frame-release and
 /// `Mmio` cases make, inside every paging mode's user range; no thread runs
 /// in them.
@@ -203,63 +223,79 @@ pub(crate) fn run(
     latency::check_measured(line, &m)
 }
 
-/// Pages of the Memory piece the cascade case retypes its endpoints from:
-/// [`ENDPOINTS`] endpoints of this boot's debit
+/// Pages of the Memory piece the cascade case retypes `endpoints` endpoints
+/// from: that many of this boot's debit
 /// (`SystemInfoType::EndpointRetypeBytes`, which the CPU count sizes) in its
 /// size class, and [`ENDPOINT_PIECE_MARGIN_PAGES`].
-fn endpoint_piece_pages() -> Result<u64, &'static str>
+fn endpoint_piece_pages(endpoints: u64) -> Result<u64, &'static str>
 {
     let debit = system_info(SystemInfoType::EndpointRetypeBytes as u64)
         .map_err(|_| "teardown_windows::cascade: system_info(EndpointRetypeBytes) failed")?;
     syscall_abi::retype_class_bytes(debit)
-        .checked_mul(u64::from(ENDPOINTS))
+        .checked_mul(endpoints)
         .map(|bytes| bytes.div_ceil(PAGE_SIZE))
         .and_then(|pages| pages.checked_add(ENDPOINT_PIECE_MARGIN_PAGES))
         .ok_or("teardown_windows::cascade: the endpoint piece's size overflows")
 }
 
 /// The dealloc cascade of a `CSpace` holding the last capabilities to
-/// [`ENDPOINTS`] endpoints takes interrupts between their teardowns. The
-/// endpoints are retyped from a piece of their own, whose available bytes
-/// rise at the first teardown and are whole again at the last.
+/// [`ENDPOINTS`] endpoints, or to more up to [`MOST_ENDPOINTS`] once a
+/// call was too short for the probe's delay, takes interrupts between their
+/// teardowns. Each call's endpoints are retyped from a piece of their own,
+/// whose available bytes rise at the first teardown and are whole again at
+/// the last.
 pub fn cascade_takes_interrupts(ctx: &TestContext) -> TestResult
 {
     if !latency::cpus_present()
     {
         return Ok(());
     }
-    let piece = Piece::split(ctx, endpoint_piece_pages()?)?;
+    let m = latency::attempt_growing(ENDPOINTS, MOST_ENDPOINTS, |endpoints| {
+        cascade_once(ctx, endpoints)
+    })?;
+    latency::check_measured("ktest: teardown_windows call=cascade", &m)
+}
+
+/// One call of [`cascade_takes_interrupts`] over `endpoints` endpoints, on a
+/// fresh fixture.
+fn cascade_once(ctx: &TestContext, endpoints: u64) -> Result<Measured, &'static str>
+{
+    // Declared before the dying `CSpace`, so that it is merged back only after
+    // the `CSpace`, and with it every endpoint, is gone.
+    let piece = Piece::split(ctx, endpoint_piece_pages(endpoints)?)?;
     let whole = available(piece.cap)?;
-    run("ktest: teardown_windows call=cascade", || {
-        let pages = crate::cspace_geometry::pages_to_cover(u64::from(ENDPOINTS)).saturating_add(1);
-        let mut dying = Owned(
-            cap_create_cspace(ctx.memory_base, 0, pages)
-                .map_err(|_| "teardown_windows::cascade: create the dying CSpace failed")?,
-        );
-        for _ in 0..ENDPOINTS
+    // Each move keeps the receive reserve free after it, and page 0 of the
+    // donation is the CSpace's wrapper.
+    let pages =
+        crate::cspace_geometry::pages_to_cover(endpoints.saturating_add(CSPACE_IPC_RECV_RESERVE))
+            .saturating_add(1);
+    let mut dying = Owned(
+        cap_create_cspace(ctx.memory_base, 0, pages)
+            .map_err(|_| "teardown_windows::cascade: create the dying CSpace failed")?,
+    );
+    for _ in 0..endpoints
+    {
+        let endpoint = cap_create_endpoint(piece.cap)
+            .map_err(|_| "teardown_windows::cascade: create an endpoint failed")?;
+        if cap_move(endpoint, dying.0, 0).is_err()
         {
-            let endpoint = cap_create_endpoint(piece.cap)
-                .map_err(|_| "teardown_windows::cascade: create an endpoint failed")?;
-            if cap_move(endpoint, dying.0, 0).is_err()
-            {
-                cap_delete(endpoint).ok();
-                return Err("teardown_windows::cascade: move an endpoint failed");
-            }
+            cap_delete(endpoint).ok();
+            return Err("teardown_windows::cascade: move an endpoint failed");
         }
-        let held = available(piece.cap)?;
-        let m = delete_bracketed(
-            ctx,
-            &mut dying,
-            || Ok(available(piece.cap)? != held),
-            || Ok(available(piece.cap)? == whole),
-            "teardown_windows::cascade: the worker's delete failed",
-        )?;
-        if available(piece.cap)? != whole
-        {
-            return Err("teardown_windows::cascade: an endpoint outlived its CSpace");
-        }
-        Ok(m)
-    })
+    }
+    let held = available(piece.cap)?;
+    let m = delete_bracketed(
+        ctx,
+        &mut dying,
+        || Ok(available(piece.cap)? != held),
+        || Ok(available(piece.cap)? == whole),
+        "teardown_windows::cascade: the worker's delete failed",
+    )?;
+    if available(piece.cap)? != whole
+    {
+        return Err("teardown_windows::cascade: an endpoint outlived its CSpace");
+    }
+    Ok(m)
 }
 
 /// A dying `CSpace`'s release pass over [`RELEASED_COPIES`] copies takes
@@ -320,17 +356,19 @@ pub fn release_pass_takes_interrupts(ctx: &TestContext) -> TestResult
 /// A dying thread's release of its death-observer chain takes interrupts
 /// between its batches of nodes. The chain is walked newest binding first:
 /// `first`'s binding, made last, then [`OBSERVERS`] bindings of a bulk
-/// queue, then `last`'s, made first; each queue is sole once its node's
-/// reference is released.
+/// queue (more, up to [`MOST_OBSERVERS`], once a call was too short for the
+/// probe's delay), then `last`'s, made first; each queue is sole once its
+/// node's reference is released.
 pub fn observer_release_takes_interrupts(ctx: &TestContext) -> TestResult
 {
     if !latency::cpus_present()
     {
         return Ok(());
     }
-    run("ktest: teardown_windows call=observer_release", || {
-        observer_release_once(ctx)
-    })
+    let m = latency::attempt_growing(OBSERVERS, MOST_OBSERVERS, |observers| {
+        observer_release_once(ctx, observers)
+    })?;
+    latency::check_measured("ktest: teardown_windows call=observer_release", &m)
 }
 
 /// A delete of [`observer_release_takes_interrupts`]'s thread whose first
@@ -344,19 +382,22 @@ pub fn observer_release_held_probe_is_inconclusive(ctx: &TestContext) -> TestRes
         return Ok(());
     }
     latency::hold_next_inside_probe();
-    let m = observer_release_once(ctx)?;
+    let m = observer_release_once(ctx, OBSERVERS)?;
     held_probe_judged("ktest: teardown_windows call=observer_release_held", &m)
 }
 
-/// One call of [`observer_release_takes_interrupts`] on a fresh fixture.
-fn observer_release_once(ctx: &TestContext) -> Result<Measured, &'static str>
+/// One call of [`observer_release_takes_interrupts`] with `observers` bulk
+/// bindings, on a fresh fixture.
+fn observer_release_once(ctx: &TestContext, observers: u64) -> Result<Measured, &'static str>
 {
-    let queue = |observers: u32| {
-        event_queue_create_observed(ctx.memory_base, 1, observers)
+    let queue = |nodes: u64| {
+        let nodes = u32::try_from(nodes)
+            .map_err(|_| "teardown_windows::observer_release: observer count out of range")?;
+        event_queue_create_observed(ctx.memory_base, 1, nodes)
             .map(Owned)
             .map_err(|_| "teardown_windows::observer_release: create a queue failed")
     };
-    let (first, last, bulk) = (queue(1)?, queue(1)?, queue(OBSERVERS)?);
+    let (first, last, bulk) = (queue(1)?, queue(1)?, queue(observers)?);
     let mut thread = Owned(
         cap_create_thread(ctx.memory_base, ctx.aspace_cap, ctx.cspace_cap, 0, 0)
             .map_err(|_| "teardown_windows::observer_release: create the thread failed")?,
@@ -366,7 +407,7 @@ fn observer_release_once(ctx: &TestContext) -> Result<Measured, &'static str>
             .map_err(|_| "teardown_windows::observer_release: bind an observer failed")
     };
     bind(last.0, 0)?;
-    for correlator in 0..u64::from(OBSERVERS)
+    for correlator in 0..observers
     {
         bind(bulk.0, correlator)?;
     }
@@ -465,7 +506,9 @@ pub fn frame_release_takes_interrupts(ctx: &TestContext) -> TestResult
 /// address spaces: `first`'s mapping takes the first inline record, the
 /// withdrawal's first, and `last`'s the first spill chunk's last record,
 /// the withdrawal's last, with [`BULK_MAPPINGS`] mappings into a bulk space
-/// between them; each space is sole once its record's reference is released.
+/// between them (more, up to [`MOST_BULK_MAPPINGS`], once a call was too
+/// short for the probe's delay); each space is sole once its record's
+/// reference is released.
 pub fn mmio_withdrawal_takes_interrupts(ctx: &TestContext) -> TestResult
 {
     if !latency::cpus_present()
@@ -483,16 +526,30 @@ pub fn mmio_withdrawal_takes_interrupts(ctx: &TestContext) -> TestResult
     {
         return Err("teardown_windows::mmio_withdrawal: no Mmio cap covers MMIO_PROBE_PHYS");
     };
-    // The spill chunks come from ktest's own CSpace's arena.
-    cap_create_cspace(ctx.memory_base, ctx.cspace_cap, MMIO_ARENA_PAGES)
-        .map_err(|_| "teardown_windows::mmio_withdrawal: fund ktest's arena failed")?;
-    run("ktest: teardown_windows call=mmio_withdrawal", || {
+    // Arena pages donated to ktest's own `CSpace` so far: the spill chunks come
+    // from its arena, and a grown attempt donates the pages it needs beyond them.
+    let mut funded = 0u64;
+    let m = latency::attempt_growing(BULK_MAPPINGS, MOST_BULK_MAPPINGS, |bulk_mappings| {
+        let arena = mmio_arena_pages(bulk_mappings);
+        if arena > funded
+        {
+            cap_create_cspace(
+                ctx.memory_base,
+                ctx.cspace_cap,
+                arena.saturating_sub(funded),
+            )
+            .map_err(|_| "teardown_windows::mmio_withdrawal: fund ktest's arena failed")?;
+            funded = arena;
+        }
         let space = |pages: u64| {
             cap_create_aspace(ctx.memory_base, 0, pages)
                 .map(Owned)
                 .map_err(|_| "teardown_windows::mmio_withdrawal: create a space failed")
         };
-        let (first, last, bulk) = (space(8)?, space(8)?, space(16)?);
+        let bulk_pages = bulk_mappings
+            .div_ceil(REGION_PAGES)
+            .saturating_add(BULK_SPACE_EXTRA_PAGES);
+        let (first, last, bulk) = (space(8)?, space(8)?, space(bulk_pages)?);
         let mut granted = Owned(
             cap_derive(boot_cap, RIGHTS_ALL)
                 .map_err(|_| "teardown_windows::mmio_withdrawal: derive the object failed")?,
@@ -514,7 +571,7 @@ pub fn mmio_withdrawal_takes_interrupts(ctx: &TestContext) -> TestResult
             map(bulk.0, place)?;
         }
         map(last.0, 0)?;
-        for place in BULK_BEFORE_LAST..BULK_MAPPINGS
+        for place in BULK_BEFORE_LAST..bulk_mappings
         {
             map(bulk.0, place)?;
         }
@@ -534,12 +591,22 @@ pub fn mmio_withdrawal_takes_interrupts(ctx: &TestContext) -> TestResult
             return Err("teardown_windows::mmio_withdrawal: a mapping outlived its object");
         }
         Ok(m)
-    })
+    })?;
+    latency::check_measured("ktest: teardown_windows call=mmio_withdrawal", &m)
+}
+
+/// Pages donated to ktest's `CSpace` for `bulk_mappings` mappings' spill
+/// chunks: seven records a chunk, 31 chunks an arena page, and a spare.
+fn mmio_arena_pages(bulk_mappings: u64) -> u64
+{
+    (bulk_mappings / 7 / 31).saturating_add(2)
 }
 
 /// A thread's exit posts its death to every observer bound to it, taking
 /// interrupts between batches of nodes. The rig's worker is bound to `last`
-/// first, to a bulk queue [`OBSERVERS`] times, and to `first` last, and the
+/// first, to a bulk queue [`OBSERVERS`] times (more, up to
+/// [`MOST_OBSERVERS`], once a call was too short for the probe's delay), and
+/// to `first` last, and the
 /// walk posts newest binding first, so `first`'s queue receives the walk's
 /// first post and `last`'s the last of the case's own (the rig's witness, bound
 /// before them, receives the walk's very last); then the worker exits.
@@ -549,16 +616,19 @@ pub fn mmio_withdrawal_takes_interrupts(ctx: &TestContext) -> TestResult
 /// under way lets the walk end before that probe returns, and no other probe
 /// lands inside it. A call so held is inconclusive, not failed: the rig's
 /// witness times the exit's end, and the first probe inside the walk returned
-/// after it ([`latency::Bracket`]).
+/// more than the margin after it ([`latency::Bracket`]); the next attempt's
+/// walk is grown to
+/// outlast the probe's delay.
 pub fn death_post_takes_interrupts(ctx: &TestContext) -> TestResult
 {
     if !latency::cpus_present()
     {
         return Ok(());
     }
-    run("ktest: teardown_windows call=death_post", || {
-        death_post_once(ctx)
-    })
+    let m = latency::attempt_growing(OBSERVERS, MOST_OBSERVERS, |observers| {
+        death_post_once(ctx, observers)
+    })?;
+    latency::check_measured("ktest: teardown_windows call=death_post", &m)
 }
 
 /// An exit of [`death_post_takes_interrupts`]'s worker whose first probe
@@ -572,26 +642,29 @@ pub fn death_post_held_probe_is_inconclusive(ctx: &TestContext) -> TestResult
         return Ok(());
     }
     latency::hold_next_inside_probe();
-    let m = death_post_once(ctx)?;
+    let m = death_post_once(ctx, OBSERVERS)?;
     held_probe_judged("ktest: teardown_windows call=death_post_held", &m)
 }
 
-/// One exit of [`death_post_takes_interrupts`] on a fresh fixture.
-fn death_post_once(ctx: &TestContext) -> Result<Measured, &'static str>
+/// One exit of [`death_post_takes_interrupts`] with `observers` bulk
+/// bindings, on a fresh fixture.
+fn death_post_once(ctx: &TestContext, observers: u64) -> Result<Measured, &'static str>
 {
-    let queue = |observers: u32| {
-        event_queue_create_observed(ctx.memory_base, 1, observers)
+    let queue = |nodes: u64| {
+        let nodes = u32::try_from(nodes)
+            .map_err(|_| "teardown_windows::death_post: observer count out of range")?;
+        event_queue_create_observed(ctx.memory_base, 1, nodes)
             .map(Owned)
             .map_err(|_| "teardown_windows::death_post: create a queue failed")
     };
-    let (first, last, bulk) = (queue(1)?, queue(1)?, queue(OBSERVERS)?);
+    let (first, last, bulk) = (queue(1)?, queue(1)?, queue(observers)?);
     let mut setup = |thread: u64| -> TestResult {
         let bind = |queue: u64, correlator: u64| {
             thread_bind_notification(thread, queue, correlator)
                 .map_err(|_| "teardown_windows::death_post: bind an observer failed")
         };
         bind(last.0, 0)?;
-        for correlator in 0..u64::from(OBSERVERS)
+        for correlator in 0..observers
         {
             bind(bulk.0, correlator)?;
         }

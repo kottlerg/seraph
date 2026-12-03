@@ -23,7 +23,7 @@ use free_pool::{
     ArenaLayout, Attachment, CHUNK_BYTES, ChargeError, Commit, CommitNeed, DEMAND_CHUNK_PAGES,
     DemandRegion, Evict, Fit, FrameDesc, FreeRun, Grant, Ledger, MAX_GRANT_RUNS, NO_MAX,
     NO_REGION_ID, NODE_NULL, Node, NodeError, NodeHandle, NodeIdx, NodeSpec, PT_DONATION_PAGES,
-    PressureBits, PressureLevel, PressureSignal, RecheckBudget, RegionError, ResidentPath,
+    PressureBits, PressureLevel, PressureState, RecheckBudget, RegionError, ResidentPath,
     ResizeError, SealError, SelectError, Share, SlotStore, WordStore, ZERO_FRAME_SPAN, arena::Slot,
     chunk::table_height, chunk_count, chunk_for, commit::grow_need, commit::regrow_need,
     fault_window, leaf_windows, pending_from, region_grants, reserve_pages,
@@ -4498,9 +4498,10 @@ fn pool_total_add(pages: u64)
 
 // ── Memory pressure ──────────────────────────────────────────────────────────
 
-/// The pressure level memmgr last signalled, as its wire value
-/// ([`pressure_wire`]). Written and read only under G.
-static PRESSURE: AtomicU64 = AtomicU64::new(memmgr_labels::PRESSURE_NORMAL);
+/// The pressure level the last turn read, as its wire value
+/// ([`pressure_wire`]), the level memmgr last signalled
+/// ([`signal_pressure`]). Written and read only under G.
+static PRESSURE: AtomicU64 = AtomicU64::new(pressure_wire(PressureState::START.level));
 
 /// The pressure level [`signal_pressure`] last computed, at the end of the
 /// last turn that ran it.
@@ -4525,9 +4526,19 @@ const fn pressure_wire(level: PressureLevel) -> u64
     }
 }
 
-/// Whether the draw room memmgr last read was open ([`draw_open`]). Written
-/// and read only under G.
-static DRAW_OPEN: AtomicBool = AtomicBool::new(true);
+/// Whether the draw room the last turn read was open
+/// ([`free_pool::Ledger::draw_open`]). Written and read only under G.
+static DRAW_OPEN: AtomicBool = AtomicBool::new(PressureState::START.draw_open);
+
+/// The state the last turn recorded ([`signal_pressure`]): the level and
+/// whether the draw room was open.
+fn last_pressure_state() -> PressureState
+{
+    PressureState {
+        level: current_pressure(),
+        draw_open: DRAW_OPEN.load(Ordering::Relaxed),
+    }
+}
 
 /// The pages a committed draw for a budget node outside the system reserve may
 /// take from the free pool now, those above the committed draws' floor while a
@@ -4538,19 +4549,10 @@ fn draw_room_pages(l: &MemLedger) -> u64
     l.draw_room(l.draw_floor(pool_total_pages()))
 }
 
-/// Whether the draw room is open: [`free_pool::DEMAND_CHUNK_PAGES`] pages or
-/// more, room for any one committed draw, a fault's or a committed chunk's
-/// restore, so a fault declined as a commit overrun that crashd resumes on the
-/// opening finds its draw there (`ipc::memmgr_labels::QUERY_POOL_STATUS`
-/// `data[16]`).
-fn draw_open(l: &MemLedger) -> bool
-{
-    draw_room_pages(l) >= u64::from(free_pool::DEMAND_CHUNK_PAGES)
-}
-
 /// Recompute the pressure level from the free pages outside `promised`, and
-/// the draw room, after a receive thread's turn, and, when the level
-/// changed or the draw room opened ([`draw_open`]), send every registrant the
+/// the draw room, after a receive thread's turn
+/// ([`free_pool::Ledger::pressure_state`]), and, when the level changed or
+/// the draw room opened ([`PressureState::signal`]), send every registrant the
 /// bits it registered for what happened, its level bits for the change and
 /// its draw-room bits for the opening ([`PressureBits::for_signal`])
 /// (services/memmgr/docs/memory-pool.md § Memory pressure). A Notification
@@ -4559,44 +4561,38 @@ fn draw_open(l: &MemLedger) -> bool
 /// costs a turn only on such a change.
 fn signal_pressure(held: &mut Held, answer: &mut Answer)
 {
-    let mut prev = current_pressure();
-    let mut was_open = DRAW_OPEN.load(Ordering::Relaxed);
-    let mut level = held.pressure_level(prev, pool_total_pages());
-    let mut open = draw_open(held);
-    if level != prev || (open && !was_open)
+    let mut last = last_pressure_state();
+    let mut now = held.pressure_state(last, pool_total_pages());
+    if last.signal(now).any()
     {
         // A broadcast is due: the reply goes first, and everything is read
         // again past the undo its failure ran and what other receive threads
         // recorded while the flush released G.
         answer.flush(held);
-        prev = current_pressure();
-        was_open = DRAW_OPEN.load(Ordering::Relaxed);
-        level = held.pressure_level(prev, pool_total_pages());
-        open = draw_open(held);
+        last = last_pressure_state();
+        now = held.pressure_state(last, pool_total_pages());
     }
     let l: &mut MemLedger = held;
     // Below NORMAL the cached runs go back to the pool, where every
     // selection reaches them (§ Per-CPU caches).
-    if level != PressureLevel::Normal && l.pool.listed_pages() > 0
+    if now.level != PressureLevel::Normal && l.pool.listed_pages() > 0
     {
         l.pool.drain_caches(&mut l.arena);
         coalesce(l);
     }
-    if open
+    if now.draw_open
     {
         // A committed draw short from here on is noted again.
         l.clear_short_draw();
     }
-    DRAW_OPEN.store(open, Ordering::Relaxed);
-    let signal = PressureSignal {
-        level: level != prev,
-        draw_room: open && !was_open,
-    };
-    if !signal.level && !signal.draw_room
+    DRAW_OPEN.store(now.draw_open, Ordering::Relaxed);
+    // Without a change of level this stores the level already stored.
+    PRESSURE.store(pressure_wire(now.level), Ordering::Relaxed);
+    let signal = last.signal(now);
+    if !signal.any()
     {
         return;
     }
-    PRESSURE.store(pressure_wire(level), Ordering::Relaxed);
     l.for_each_pressure(signal, |cap, bits| {
         let _ = syscall::notification_send(cap, bits);
     });

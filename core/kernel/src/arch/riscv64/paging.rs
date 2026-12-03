@@ -330,6 +330,18 @@ fn napot_template(group: &[u64; NAPOT_64K_PAGES]) -> Option<u64>
 /// [memory-internals.md](../../../docs/memory-internals.md) § NAPOT Contiguity (RISC-V).
 fn try_promote_napot_64k(l0: &mut [PageTableEntry; 512], virt: u64)
 {
+    // Every map and protect of a user page comes here, and most groups are
+    // not eligible: reject on the group's first and last slots before
+    // reading all 16 (a group filled in VA order completes at its last slot).
+    let first = vpn_index(0, virt) & !(NAPOT_64K_PAGES - 1);
+    let end_eligible = |i: usize, l0: &mut [PageTableEntry; 512]| {
+        l0.get_mut(i)
+            .is_some_and(|slot| leaf_word(slot).load(Ordering::Relaxed) & (VALID | NAPOT) == VALID)
+    };
+    if !end_eligible(first, l0) || !end_eligible(first | (NAPOT_64K_PAGES - 1), l0)
+    {
+        return;
+    }
     let Some(group) = napot_group(l0, virt)
     else
     {
@@ -1522,15 +1534,14 @@ pub unsafe fn read_user_accessed(
                 return;
             };
             let word = leaf_word(slot).load(Ordering::Relaxed);
-            let accessed = if word & NAPOT != 0
+            // One test decides a present leaf that is not a NAPOT member.
+            let accessed = match word & (VALID | ACCESSED | NAPOT)
             {
-                napot_group_accessed(l0, va)
-            }
-            else
-            {
-                word & ACCESSED != 0
+                w if w == VALID | ACCESSED => true,
+                w if w & (VALID | NAPOT) == VALID | NAPOT => napot_group_accessed(l0, va),
+                _ => false,
             };
-            if word & VALID != 0 && accessed
+            if accessed
             {
                 on_accessed(va);
             }
@@ -1573,12 +1584,19 @@ pub unsafe fn clear_user_accessed(
     // SAFETY: as for read_user_accessed (caller's contract).
     unsafe {
         for_each_leaf_slot(root_virt, virt_base, page_count, &mut |l0, va| {
-            if !is_present_at(l0, va) || !reported(va)
+            let Some(slot) = entry_mut(l0, 0, va)
+            else
+            {
+                return;
+            };
+            let word = leaf_word(slot).load(Ordering::Relaxed);
+            if word & VALID == 0 || !reported(va)
             {
                 return;
             }
-            if is_napot(l0, va)
+            if word & NAPOT != 0
             {
+                // A NAPOT member: its group is cleared whole or not at all.
                 let start = va & !(NAPOT_64K_BYTES - 1);
                 let clearable = match judged
                 {
@@ -1591,19 +1609,9 @@ pub unsafe fn clear_user_accessed(
                     return;
                 }
             }
-            if let Some(slot) = entry_mut(l0, 0, va)
-            {
-                leaf_word(slot).fetch_and(!ACCESSED, Ordering::Relaxed);
-            }
+            leaf_word(slot).fetch_and(!ACCESSED, Ordering::Relaxed);
         });
     }
-}
-
-/// Whether `va`'s slot in the leaf table `l0` holds a present leaf.
-#[cfg(not(test))]
-fn is_present_at(l0: &[PageTableEntry; 512], va: u64) -> bool
-{
-    entry(l0, 0, va).is_some_and(PageTableEntry::is_present)
 }
 
 /// Pass each page VA of `[virt_base, virt_base + page_count * 4 KiB)` that a

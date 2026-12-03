@@ -1225,8 +1225,10 @@ args! {
         /// HEAD to the working tree can affect: each crate whose package, a
         /// package in its dependency closure, or a file one of them reads, the
         /// change touches; every crate when it touches an input of every proof
-        /// (an input of every build, this command's source, or
-        /// `.github/workflows/kani.yml`); and, when it touches
+        /// taken whole (`rust-toolchain.toml`, `.cargo/config.toml`, this
+        /// command's source, or `.github/workflows/kani.yml`); each crate whose
+        /// share of the workspace `Cargo.lock` or `Cargo.toml` the change moves,
+        /// or a source of whose closure reads the file; and, when it touches
         /// `.github/workflows/build-test.yml`, the crate with the fewest
         /// harnesses, whose jobs run whatever passes are stored.
         #[arg(long, value_name = "COMMIT", conflicts_with_all = ["component", "harness"])]

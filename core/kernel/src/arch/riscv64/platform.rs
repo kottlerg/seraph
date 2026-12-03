@@ -128,7 +128,12 @@ mod tests
     fn riscv_direct_map_always_empty()
     {
         let mut km = KernelMmio::zero();
-        km.aplic.base = 0xC000_0000;
+        km.aplics.push(boot_protocol::AplicDomain {
+            base: 0xC000_0000,
+            size: 0x8000,
+            sources: 96,
+            gsi_base: 0,
+        });
         km.uart_base = 0x1000_0000;
         let mut out = [(0u64, 0u64); 4];
         assert_eq!(collect_mmio_direct_map_regions(&km, &mut out), 0);

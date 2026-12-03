@@ -441,11 +441,18 @@ kernel code, per [arch-interface.md](arch-interface.md) § `cpu`.
    while it runs on a CPU with a user configuration; perfmon.md § The grant; each AP writes the
    same in interrupts::init_ap)
 5. Initialise AIA (`aia::init_bsp`): halt unless every hart advertises Ssaia
-   (`HART_CAP_SSAIA`) and the bootloader reported a supervisor-level APLIC domain
-   (`BootInfo.kernel_mmio.aplic`) of 1..=1023 sources with a register window of at least
-   16 KiB; put the domain in MSI delivery mode with every source disabled and inactive,
-   enable it, and halt if it does not read back MSI delivery mode. The BSP's IMSIC file is
-   initialised after its per-CPU install (below)
+   (`HART_CAP_SSAIA`); then admit each supervisor-level APLIC domain the bootloader reported
+   (`BootInfo.kernel_mmio.aplics`) whose register window is at least 16 KiB, whose source
+   count is in 1..=1023, and whose interrupt ids (`gsi_base + 1..=gsi_base + sources`,
+   [abi/boot-protocol/README.md](../../../abi/boot-protocol/README.md) § riscv64 Interrupt Ids)
+   are below `ROOT_IRQ_COUNT` and disjoint from an admitted domain's; put each in MSI delivery
+   mode with every source disabled and inactive, enable it, and keep it if it reads back MSI
+   delivery mode. A refused domain is logged with its base and the check it failed
+   (`aia: APLIC domain refused base=<base> check=<check>`), and the domains the bootloader
+   could not hand over are counted in a log line; the boot halts when no domain is admitted.
+   The BSP's IMSIC file is initialised, and the domains probed, after its per-CPU install
+   (below). Then allocate the per-id route words, one per id below the highest an admitted
+   domain implements (`aia::init_route_storage`)
 6. Arm stimecmp (Sstc) for the initial tick, using the bootloader-discovered
    timebase; halts if Sstc or the timebase was not discovered
 7. Enable interrupts (set sstatus.SIE)
@@ -455,7 +462,8 @@ On both architectures, right after the interrupt-controller step, the BSP alloca
 routing table from the buddy allocator (`irq::init_table`, one zero-filled run of pages through
 `sched::alloc_zeroed_slab`), before any line is routed; its failure is fatal. The table holds one
 entry per line the discovered controllers implement (`interrupts::irq_line_count`: the I/O APICs'
-GSIs on x86-64, the APLIC's sources on RISC-V; `irq::IrqRoute`, 40 B), plus one delivery gate
+GSIs on x86-64, on RISC-V every id through the highest an admitted APLIC domain implements;
+`irq::IrqRoute`, 40 B), plus one delivery gate
 per boot CPU (`irq::DeliveryGate`, 64 B). A message-signaled target takes no entry: its state is
 funded by its minter, and the kernel reserves nothing per target at boot beyond the controllers'
 per-CPU slot rows (Phase 4) and the gates.
@@ -499,6 +507,16 @@ reads the per-CPU stack floor and the recovery reads `current_cpu()`; nothing ne
 earlier, since interrupts stay disabled until the timer step and no line is routed or message
 target minted before Phase 9. Each AP initialises its file the same way in `interrupts::init_ap`
 (Phase 8).
+
+Right after the BSP's file, RISC-V probes each admitted APLIC domain (`aia::probe_domains`;
+[aia.rs](../src/arch/riscv64/aia.rs) module doc § Probe): it puts one of the domain's sources in
+Detached mode (Edge1 where Detached does not read back), targets it at an identity of the BSP's
+file, sets its pending bit through `setipnum`, and waits up to 10 ms for the identity's bit in
+the file's `eip` registers, then makes the source inactive and clears the bit. The kernel cannot
+read a supervisor-level domain's MSI address configuration, which the M-mode firmware programs,
+and the forward proves that it reaches the BSP's file. A domain whose forward does not arrive is
+logged as refused (`check=probe`) and implements no id; the boot halts when none is left, with a
+`FATAL:` line naming the first refused domain's base and check.
 
 Within the architecture hardware path, after interrupt and per-CPU setup and before the
 syscall entry and preemption timer are configured, the BSP checks the boot-gated paging
@@ -642,7 +660,7 @@ Phase 7.
       elevated remainder and delegates copies per policy (see
       [capability-model.md § SchedControl](../../../docs/capability-model.md))
    d. One root Interrupt range capability (Notify and Mint rights) covering every valid
-      IRQ id on the architecture (ROOT_IRQ_COUNT: 32768 on x86-64, 1024 on RISC-V);
+      IRQ id on the architecture (ROOT_IRQ_COUNT: 32768 on both);
       userspace narrows it to single-IRQ children via SYS_IRQ_SPLIT.
    e. Map-only Memory capabilities over firmware tables (not retypable, not
       buddy-backed): one per `AcpiReclaimable` memory-map region (as many

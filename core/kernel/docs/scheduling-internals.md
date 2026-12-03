@@ -1429,9 +1429,10 @@ paths, the link with `schedule()` and the direct switch, run the CPU's threads i
   link of a deferred dispatch included (host-tested).
 - **The flip.** The dispatch flip of a reserved thread takes its `sched_lock` and dispatches it
   when it is still `Ready` and `links_front_here` still holds; one whose registers a non-idle
-  outgoing thread may not wait for is handed back to the head of k's fair queue, as the deferred
-  dispatch hands back a dequeued thread. A thread that a priority or affinity write, a stop, a
-  hold or an exit has reached since the reservation is linked as a wake made then links it
+  outgoing thread may not wait for is handed back with `sched::hand_back` (to the head of k's
+  fair queue, or right behind the front segment when a home pass's request names it), as the
+  deferred dispatch hands back a dequeued thread. A thread that a priority or affinity write, a
+  stop, a hold or an exit has reached since the reservation is linked as a wake made then links it
   (`link_passed_held`: the front segment on k, the tail of its level's queue on the CPU its
   affinity names, or nowhere for a `Stopped` or `Exited` thread), and k then claims its idle
   thread before that `sched_lock` is released, as the flip claims it for a dequeued thread it

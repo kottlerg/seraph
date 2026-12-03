@@ -9270,9 +9270,10 @@ fn outgoing_may_wait(sched: &PerCpuScheduler, current: *mut ThreadControlBlock) 
 /// it. Under `passed`'s `sched_lock` it runs `passed` while it is still
 /// `Ready` and a pass made now would still link it in this CPU's front segment
 /// ([`links_front_here`]), as the link path's flip runs the thread it
-/// dequeued; it hands `passed` back to the head of the fair queue when its
-/// registers are not yet published to an outgoing thread that may not wait for
-/// them, as that flip's deferred dispatch does; and it links `passed` as a
+/// dequeued; it hands `passed` back with [`hand_back`] (to the head of the
+/// fair queue, or right behind the front segment when a home pass's request
+/// names it) when its registers are not yet published to an outgoing thread
+/// that may not wait for them, as that flip's deferred dispatch does; and it links `passed` as a
 /// wake made now would ([`link_passed_held`]) when a priority or affinity
 /// write since the reservation leaves it no pass here, or a stop, a hold or an
 /// exit has taken it. Returns whether `passed` runs; when it does not, this

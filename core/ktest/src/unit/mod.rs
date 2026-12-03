@@ -344,6 +344,10 @@ pub fn run_all(ctx: &TestContext)
         cap_batches::cspace_drain_takes_interrupts(ctx)
     );
     run_test!(
+        "latency::judgement_separates_masking_from_a_held_probe",
+        crate::latency::judgement_separates_masking_from_a_held_probe(ctx)
+    );
+    run_test!(
         "teardown_windows::cascade_takes_interrupts",
         teardown_windows::cascade_takes_interrupts(ctx)
     );

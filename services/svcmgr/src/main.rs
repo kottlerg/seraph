@@ -49,6 +49,7 @@ use std::os::seraph::{StartupInfo, startup_info};
 use svcmgr_defs::DeathTag;
 use svcmgr_defs::drivers_dir;
 use svcmgr_defs::memory_wait::{MemoryWaits, Timer, Waiters, Wake};
+use svcmgr_defs::serial_clients::{Release, SINK_OPEN_BOUND_MS, Step};
 use syscall_abi::SyscallError;
 
 /// Monotonic time since the first call, in nanoseconds, for the windowed
@@ -106,6 +107,8 @@ fn main() -> !
         pending: Vec::new(),
         registry: registry::Registry::new(),
         handover_done: false,
+        deferred: None,
+        shutdown_held: false,
     };
 
     let Some(caps) = bootstrap_caps(info, ipc_buf, &mut state.pending)
@@ -128,13 +131,13 @@ fn main() -> !
     }
 
     // The main wait set, holding the service endpoint, room for the
-    // memory-pressure Notification (`event_loop`), and the first death queue;
-    // further queues join it as pools run out, and it is replaced by a wider
-    // one as they fill it.
+    // memory-pressure Notification and the log sink's open Notification
+    // (`event_loop`), and the first death queue; further queues join it as
+    // pools run out, and it is replaced by a wider one as they fill it.
     let Some(deaths) = death_set::DeathSet::new(
         caps.service_ep,
         WS_BADGE_SERVICE,
-        1,
+        2,
         WS_BADGE_DEATHS,
         death_queues::DEATHS_EQ_CAPACITY,
         death_queues::FIRST_POOL_OBSERVERS,
@@ -704,6 +707,9 @@ const WS_BADGE_DEATHS: u64 = 1;
 /// `WaitSet` badge for the Notification memmgr signals on a change of its
 /// pressure level.
 const WS_BADGE_PRESSURE: u64 = 2;
+/// `WaitSet` badge for the Notification the log sink signals once its
+/// console writers are open (`RestartCtx::sink_open_notification`).
+const WS_BADGE_SINK_OPEN: u64 = 3;
 
 /// Monitored service table, pending-registration table, discovery
 /// registry, and handover flag. Held across the event loop for the
@@ -729,6 +735,14 @@ pub struct SvcmgrState
     /// rejected so reconciliation cannot launch a second instance of every
     /// defined service.
     pub handover_done: bool,
+    /// The serial clients the reconciliation left to launch once the log sink
+    /// has opened its console writers, and svcmgr's wait for that
+    /// (`svcmgr_defs::serial_clients`); `None` when none waits.
+    pub deferred: Option<definitions::reconcile::Deferred>,
+    /// A graceful shutdown [`initiate_graceful_shutdown`] held until the
+    /// serial clients have launched, since no shutdown actuator was recorded
+    /// while they waited (`svcmgr_defs::serial_clients::shutdown_waits_for_release`).
+    pub shutdown_held: bool,
 }
 
 /// Main event loop: dispatches IPC registrations and death notifications.
@@ -742,6 +756,7 @@ fn event_loop(
 ) -> !
 {
     let pressure_notification = pressure_member(&deaths);
+    let sink_open_notification = sink_open_member(&deaths);
     let restart_ctx = restart::RestartCtx {
         procmgr_ep: info.procmgr_endpoint,
         service_ep: caps.service_ep,
@@ -756,6 +771,7 @@ fn event_loop(
         core_death_queue,
         pressure_notification,
         memory_waits: core::cell::Cell::new(MemoryWaits::new(pressure_notification != 0)),
+        sink_open_notification,
     };
 
     // One guard covers both spin shapes: a failing wait_set_wait, and a
@@ -775,29 +791,11 @@ fn event_loop(
         // wake, so no stream of requests holds a timed retry off, and with no
         // restart waiting, or no level read and the log sink's not among
         // them, the wait has no timeout, so svcmgr makes no idle wake-up.
-        let waiting = state
-            .table
-            .services
-            .iter()
-            .filter_map(|svc| svc.memory_wait.as_ref())
-            .fold(Waiters::None, |waiters, wait| {
-                if wait.log_sink
-                {
-                    Waiters::LogSink
-                }
-                else if waiters == Waiters::None
-                {
-                    Waiters::Some
-                }
-                else
-                {
-                    waiters
-                }
-            });
+        let waiting = memory_waiters(state);
         let mut waits = restart_ctx.memory_waits.get();
         let timer = waits.poll_timer(waiting, now_ns());
         restart_ctx.memory_waits.set(waits);
-        let timeout_ms = match timer
+        let memory_ms = match timer
         {
             Timer::Off => 0,
             Timer::Wait { ms } => ms,
@@ -807,6 +805,19 @@ fn event_loop(
                 continue;
             }
         };
+        // The serial clients' wait for the log sink's signal: its bound and an
+        // absent log sink are read before every wait, the signal on its badge.
+        let sink_open_ms = match poll_serial_clients(state, false)
+        {
+            None => 0,
+            Some(Step::Wait { ms }) => ms,
+            Some(Step::Release(release)) =>
+            {
+                release_serial_clients(state, &restart_ctx, release);
+                continue;
+            }
+        };
+        let timeout_ms = svcmgr_defs::serial_clients::shorter_timeout(memory_ms, sink_open_ms);
         // Read every time: a bind that grows the death queues may have
         // replaced the wait set.
         let badge = match syscall::wait_set_wait_timeout(restart_ctx.deaths.ws_cap(), timeout_ms)
@@ -840,9 +851,44 @@ fn event_loop(
                     retry_memory_waits(state, &restart_ctx, wake);
                 }
             }
+            WS_BADGE_SINK_OPEN =>
+            {
+                let bits =
+                    syscall::notification_try_wait(restart_ctx.sink_open_notification).unwrap_or(0);
+                if svcmgr_defs::serial_clients::writers_open(bits)
+                    && let Some(Step::Release(release)) = poll_serial_clients(state, true)
+                {
+                    release_serial_clients(state, &restart_ctx, release);
+                }
+            }
             other => std::os::seraph::log!(warn: "unexpected wait-set badge {other}"),
         }
     }
+}
+
+/// Which services wait for memory to restart: none, some, or the log sink
+/// among them (`MemoryWaits::poll_timer`).
+fn memory_waiters(state: &SvcmgrState) -> Waiters
+{
+    state
+        .table
+        .services
+        .iter()
+        .filter_map(|svc| svc.memory_wait.as_ref())
+        .fold(Waiters::None, |waiters, wait| {
+            if wait.log_sink
+            {
+                Waiters::LogSink
+            }
+            else if waiters == Waiters::None
+            {
+                Waiters::Some
+            }
+            else
+            {
+                waiters
+            }
+        })
 }
 
 /// Add the Notification memmgr signals on a change of its pressure level
@@ -867,6 +913,115 @@ fn pressure_member(deaths: &death_set::DeathSet) -> u64
         return 0;
     }
     notification
+}
+
+/// Create the Notification the log sink signals once its console writers are
+/// open and add it to the main wait set under [`WS_BADGE_SINK_OPEN`], and
+/// return it; `0`, logged, when it cannot be made or added. Without it no
+/// serial client waits for the log sink (`svcmgr_defs::serial_clients`).
+fn sink_open_member(deaths: &death_set::DeathSet) -> u64
+{
+    let Some(notification) =
+        std::os::seraph::object_slab_retype(std::os::seraph::NOTIFICATION_RETYPE_BYTES, |slab| {
+            syscall::cap_create_notification(slab).ok()
+        })
+    else
+    {
+        std::os::seraph::log!(warn: "log-sink open Notification not created");
+        return 0;
+    };
+    if let Err(err) = deaths.add_member(notification, WS_BADGE_SINK_OPEN)
+    {
+        std::os::seraph::log!(
+            warn: "log-sink open Notification not added to the wait set, err={err}"
+        );
+        let _ = syscall::cap_delete(notification);
+        return 0;
+    }
+    notification
+}
+
+/// Where the serial clients' wait for the log sink's signal stands
+/// (`svcmgr_defs::serial_clients::SinkOpenWait::poll`), `signalled` being
+/// whether the log sink's Notification carried a signal; `None` when no
+/// serial client waits. A log sink is present while an entry whose recipe sets
+/// `log_sink` is active or its restart waits for memory
+/// (`svcmgr_defs::serial_clients::log_sink_present`).
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "`signalled` is whether the log sink's Notification carried a signal, which the wait reads"
+)]
+fn poll_serial_clients(state: &SvcmgrState, signalled: bool) -> Option<Step>
+{
+    let deferred = state.deferred.as_ref()?;
+    let sink_present =
+        state
+            .table
+            .services
+            .iter()
+            .zip(&state.table.recipes)
+            .any(|(svc, recipe)| {
+                recipe.as_ref().is_some_and(|r| r.log_sink)
+                    && svcmgr_defs::serial_clients::log_sink_present(
+                        svc.active,
+                        svc.memory_wait.is_some(),
+                    )
+            });
+    Some(deferred.wait.poll(signalled, sink_present, now_ns()))
+}
+
+/// End the serial clients' wait for `release`: log which exit ended it, the
+/// bound's at warn, then launch them
+/// (`definitions::reconcile::launch_deferred`) and finish the
+/// reconciliation ([`finish_reconciliation`]).
+fn release_serial_clients(state: &mut SvcmgrState, ctx: &restart::RestartCtx, release: Release)
+{
+    let Some(deferred) = state.deferred.take()
+    else
+    {
+        return;
+    };
+    match release
+    {
+        Release::Signal => std::os::seraph::log!("serial clients released: log sink open"),
+        Release::NoSink => std::os::seraph::log!("serial clients released: no log sink runs"),
+        Release::Bound => std::os::seraph::log!(
+            warn: "serial clients released: no log sink open signal in {SINK_OPEN_BOUND_MS} ms"
+        ),
+    }
+    let reconciled = definitions::reconcile::launch_deferred(
+        &deferred,
+        &mut state.pending,
+        &mut state.table,
+        ctx,
+        &mut state.registry,
+    );
+    finish_reconciliation(state, ctx, reconciled);
+    resync_deaths(state, ctx);
+}
+
+/// End the reconciliation once every recipe it launches is launched, the
+/// serial clients included: delete the PMU source when no recipe svcmgr keeps
+/// holds the key, and log the count of monitored services. A death routed
+/// during the launches that was unrecoverable, or a shutdown held while the
+/// serial clients waited, starts the graceful shutdown now, the shutdown
+/// actuator having been recorded.
+fn finish_reconciliation(
+    state: &mut SvcmgrState,
+    ctx: &restart::RestartCtx,
+    reconciled: definitions::reconcile::Reconciled,
+)
+{
+    restart::delete_unheld_pmu_source(ctx, &state.table.recipes);
+    std::os::seraph::log!(
+        "monitoring {} service(s) after reconciliation",
+        state.table.services.len()
+    );
+    let held = core::mem::take(&mut state.shutdown_held);
+    if held || reconciled == definitions::reconcile::Reconciled::Unrecoverable
+    {
+        initiate_graceful_shutdown(state, ctx);
+    }
 }
 
 /// Handle `wake` for the restarts that wait for memory: read memmgr's level,
@@ -973,29 +1128,35 @@ fn dispatch_ipc(
                 ctx,
                 &mut state.registry,
             );
-            // The recipes are read now, on every outcome: the PMU source
-            // stays only for a recipe svcmgr keeps that holds the key.
-            restart::delete_unheld_pmu_source(ctx, &state.table.recipes);
-            let reconciled = match reconciled
+            let (reconciled, deferred) = match reconciled
             {
                 Ok(reconciled) => reconciled,
                 Err(exit_reason) =>
                 {
+                    // No recipe was read: the PMU source is held for none.
+                    restart::delete_unheld_pmu_source(ctx, &state.table.recipes);
                     route_namespace_server_death(state, ctx, exit_reason);
                     return;
                 }
             };
-            std::os::seraph::log!(
-                "monitoring {} service(s) after reconciliation",
-                state.table.services.len()
-            );
             // A critical service that died during its bootstrap rounds and
             // that svcmgr could not recover: its death was routed during the
             // reconciliation, and the shutdown waits for the actuator to be
-            // recorded.
-            if reconciled == definitions::reconcile::Reconciled::Unrecoverable
+            // recorded. With serial clients still to launch, the recipes are
+            // finished with once they are (`release_serial_clients`), and the
+            // shutdown starts now when the actuator is recorded, and is held
+            // until then otherwise (`initiate_graceful_shutdown`).
+            match deferred
             {
-                initiate_graceful_shutdown(state, ctx);
+                None => finish_reconciliation(state, ctx, reconciled),
+                Some(deferred) =>
+                {
+                    state.deferred = Some(deferred);
+                    if reconciled == definitions::reconcile::Reconciled::Unrecoverable
+                    {
+                        initiate_graceful_shutdown(state, ctx);
+                    }
+                }
             }
             // A devmgr that died before its bind is recorded with the caps
             // init endowed; route its death now.
@@ -1398,8 +1559,24 @@ pub(crate) fn substrate_alive(state: &SvcmgrState) -> bool
 /// would block svcmgr with no receiver to answer. An actuator that dies
 /// during the call still leaves svcmgr blocked. No fallback raw-shutdown path
 /// exists.
+///
+/// While serial clients wait to launch and no actuator is recorded, the
+/// actuator may be one of them: the shutdown is held, logged, and started once
+/// they have launched ([`finish_reconciliation`]).
 fn initiate_graceful_shutdown(state: &mut SvcmgrState, ctx: &restart::RestartCtx)
 {
+    if svcmgr_defs::serial_clients::shutdown_waits_for_release(
+        state.table.shutdown_actuator.is_some(),
+        state.deferred.is_some(),
+    )
+    {
+        if !state.shutdown_held
+        {
+            std::os::seraph::log!("graceful shutdown held until the serial clients launch");
+        }
+        state.shutdown_held = true;
+        return;
+    }
     let Some(actuator) = state.table.shutdown_actuator
     else
     {

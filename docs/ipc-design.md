@@ -290,8 +290,9 @@ capability left ([§ Endpoints](#endpoints)) is unhandled at once, and so is one
 the last such capability goes. A change of the binding of the fault's class before a reply claims
 the fault cancels the delivery, and the fault is delivered again under the binding current then,
 unhandled when none is bound. A stop of the thread before any reply claims the fault cancels the
-episode, and a stop after a reply claims it leaves that reply's disposition; in both cases the
-thread is resumed, or its fault left unhandled, only if it is started again. This reuses the
+delivery in the same way, and the fault is delivered again when the thread is next started; a stop
+after a reply claims it leaves that reply's disposition, which takes effect only if the thread is
+started again. This reuses the
 call/reply machinery above — the suspended thread occupies the caller's role and the handler
 services it with the ordinary receive/reply cycle. See [Fault Handling](fault-handling.md).
 

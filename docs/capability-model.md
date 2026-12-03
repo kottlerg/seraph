@@ -1165,12 +1165,11 @@ death-observer set (mirroring the per-thread death observers). A fault of a thre
 terminal when:
 
 - no fault handler is bound;
-- the handler replies `KILL`;
+- the handler replies `KILL`; or
 - the fault episode is cancelled: by destruction of the handler thread (deletion of its last
   Thread capability), by the loss of the handler endpoint's last Receive-right capability, or its
   destruction, while the fault is still queued on it, or by a later receive on the handler thread
-  that passes its capability and headroom checks while the fault reply is pending; or
-- the faulting thread is stopped before any reply claims the fault, which cancels the episode.
+  that passes its capability and headroom checks while the fault reply is pending.
 
 On the first terminal end of the address space, a terminal fault or a `SYS_ASPACE_EXIT` by any
 thread in it, the kernel posts the end's reason (`EXIT_FAULT_BASE + vector` on x86-64,
@@ -1179,9 +1178,10 @@ encoded exit code for an exit) to each bound observer. The address space dies on
 terminal fault or exit of another of its threads posts nothing to them. Every terminal fault and
 every `SYS_ASPACE_EXIT` exits its calling thread, and the kernel stops no other thread.
 `SYS_THREAD_EXIT` ends only the caller and posts only its thread's observers. A stopped faulting
-thread is the exception in timing only: whether the stop cancelled the episode or a `KILL` reply had
-already claimed it, the terminal fault takes effect, and is posted, only if the thread is started
-again (see [Fault Handling](fault-handling.md#delivery-resume-and-kill)). The fault of a restartable
+thread is the exception in timing only: when a `KILL` reply had already claimed the fault, the
+terminal fault takes effect, and is posted, only if the thread is started again; a stop before any
+reply cancels the delivery instead, and the start delivers the fault again (see
+[Fault Handling](fault-handling.md#delivery-resume-and-kill)). The fault of a restartable
 syscall's copy of a user buffer is never terminal: in each of the cases above it fails that syscall
 with `InvalidAddress`, the thread runs on, and nothing is posted (see
 [Fault Handling § Kernel Copies](fault-handling.md#kernel-copies)).

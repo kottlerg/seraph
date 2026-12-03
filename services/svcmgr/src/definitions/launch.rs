@@ -153,7 +153,7 @@ pub(crate) enum LaunchKind
     Restart,
 }
 
-/// Mint the seven bootstrap caps real-logd expects, from the reserved
+/// Mint the eight bootstrap caps real-logd expects, from the reserved
 /// log-sink sources svcmgr holds for the system's life, from the
 /// `devmgr.class.*` publications ([`crate::classes`]) and from the `timed`
 /// publication:
@@ -173,7 +173,11 @@ pub(crate) enum LaunchKind
 ///   * `[5]` a `KernelLog` cap carrying `Read`, through which logd reads the
 ///     kernel's console lines (`services/logd/README.md` § Bootstrap caps);
 ///   * `[6]` the `timed` SEND, through which logd reads the wall clock once
-///     (`services/logd/docs/sinks.md` § Wall time).
+///     (`services/logd/docs/sinks.md` § Wall time);
+///   * `[7]` a signal-only copy of the Notification svcmgr waits on for the
+///     serial clients (`RestartCtx::sink_open_notification`), which logd
+///     signals once its console writers are open
+///     (`svcmgr_defs::serial_clients`).
 ///
 /// A publication is named by its class file's stem, not by the class the
 /// file configures; these two carry the `serial` and `framebuffer` classes
@@ -241,6 +245,14 @@ pub(crate) fn mint_logd_boot_caps(
     {
         0
     };
+    let sink_open = if ctx.sink_open_notification != 0
+    {
+        syscall::cap_derive(ctx.sink_open_notification, syscall::RIGHTS_NTF_NOTIFY).unwrap_or(0)
+    }
+    else
+    {
+        0
+    };
     std::vec![
         recv,
         handover_send,
@@ -248,7 +260,8 @@ pub(crate) fn mint_logd_boot_caps(
         serial,
         framebuffer,
         kernel_log,
-        timed
+        timed,
+        sink_open
     ]
 }
 

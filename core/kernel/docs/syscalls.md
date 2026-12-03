@@ -633,20 +633,21 @@ which a longer received message overwrites from word 0 (§ Calling Convention).
 3. The receive, as `SYS_IPC_RECV`, with every timeout mode. The binding was consumed in part 2, so
    the receive releases no pending caller.
 
-The reply's caller is then woken, with what is left of its turn
-([scheduler.md](scheduler.md) § Time Slice Policy): onto this thread's CPU when the receive parked,
-under the guard of a synchronous wake, and otherwise (the receive bound a queued caller, a try-once
-found none, or the receive failed) with this thread running on. A fair caller is then passed,
-whatever this thread's class: linked in the front segment of this CPU's fair queue, it runs when
-this thread blocks, and this thread does not yield. Any other caller goes by the placement rules
+The reply's caller is then woken, with what is left of its turn ([scheduler.md](scheduler.md) § Time
+Slice Policy): onto this thread's CPU when the receive parked, under the guard of a synchronous
+wake, and otherwise (the receive bound a queued caller, a try-once found none, or the receive
+failed) with this thread running on. A fair caller is then passed, whatever this thread's class:
+linked in the front segment of this CPU's fair queue, it runs when this thread blocks, and this
+thread does not yield; a fair caller pinned to another CPU is passed home instead, linked in the
+front segment of that CPU's fair queue, and that CPU displaces the fair thread it runs
+([scheduler.md](scheduler.md) § Wake Preemption). Any other caller goes by the placement rules
 ([scheduling-internals.md](scheduling-internals.md) § Target CPU selection); one placed at the tail
 of this thread's CPU, at this thread's level or above, runs before this thread returns to user mode.
 When this thread outranks an RT caller, the reply wake leaves this thread's CPU out unless the
-caller is pinned to it. A call that finds this thread parked in the receive runs it
-on the caller's CPU when that CPU queues nothing else, even when this thread outranks the caller,
-provided the caller has no hard affinity and is not in a fault delivery, since a reply sent this way
-places the caller's wake by whether the receive parks ([scheduler.md](scheduler.md) § Thread
-Assignment).
+caller is pinned to it. A call that finds this thread parked in the receive runs it on the caller's
+CPU when that CPU queues nothing else, even when this thread outranks the caller, provided the
+caller has no hard affinity and is not in a fault delivery, since a reply sent this way places the
+caller's wake by whether the receive parks ([scheduler.md](scheduler.md) § Thread Assignment).
 
 **Capability requirement:** `endpoint_cap` must have Receive rights; the reply needs the implicit
 reply capability, as for `SYS_IPC_REPLY`.
@@ -2074,8 +2075,10 @@ slot is taken before the two are freed).
 
 Transition a thread from `Created` or `Stopped` state to `Ready` and enqueue it for scheduling,
 or, with `THREAD_START_SUSPENDED`, a configured `Created` thread to `Stopped`.
-Starting a thread whose fault episode a stop cancelled (before any reply claimed it), or whose
-handler's claiming reply was `FAULT_REPLY_KILL` (or a `FAULT_REPLY_FORWARD` of a delivery other
+Starting a thread whose fault or upcall delivery a stop cancelled (before any reply claimed it)
+delivers it again, under the binding current then, and the delivery takes the outcome its handler
+gives it (§ `SYS_THREAD_STOP` (20)). Starting a thread whose handler's claiming reply was
+`FAULT_REPLY_KILL` (or a `FAULT_REPLY_FORWARD` of a delivery other
 than a virtual-memory one, of one with no exception handler bound, or of the fault of a
 restartable syscall's user copy, or a `FAULT_REPLY_REDIRECT` that named no endpoint), kills it as
 an unhandled fault, which posts its death observers and, when the fault is its address space's
@@ -2085,9 +2088,8 @@ copy, fails that syscall with `InvalidAddress` (see
 [docs/fault-handling.md](../../../docs/fault-handling.md#delivery-resume-and-kill) § Delivery,
 Resume, and Kill). Starting one whose claiming reply was a `FAULT_REPLY_REDIRECT` that named an
 endpoint delivers the fault to that endpoint. An upcall delivery (`FAULT_KIND_UPCALL`) is no fault:
-one a stop cancelled, or that the claiming reply declined (`FAULT_REPLY_KILL`, or
-`FAULT_REPLY_FORWARD`, which is a decline for an upcall), drops the upcall, and the start resumes
-the thread at its registers
+one that the claiming reply declined (`FAULT_REPLY_KILL`, or `FAULT_REPLY_FORWARD`, which is a
+decline for an upcall) drops the upcall, and the start resumes the thread at its registers
 ([docs/fault-handling.md](../../../docs/fault-handling.md#asynchronous-upcalls) § Asynchronous
 Upcalls).
 A stopped thread whose blocked syscall a waker claimed before the stop is restarted only once that
@@ -2151,9 +2153,21 @@ the target never runs again and a later `SYS_THREAD_START` returns `InvalidArgum
 **Return:** `rax`/`a0`: 0 on success; `SyscallError` on failure.
 
 A fault-blocked target's fault episode, unless the handler's reply claimed it first, is cancelled
-with a kill outcome (no syscall returns) and the thread is left `Stopped`; the next
-`SYS_THREAD_START` then kills it as an unhandled fault (for the fault of a restartable syscall's
-user copy, fails that syscall with `InvalidAddress`). A thread whose handler's reply claimed the
+for redelivery (no syscall returns) and the thread is left `Stopped`. A handler that received the
+cancelled delivery finds no pending reply (its `SYS_IPC_REPLY` fails with `InvalidCapability`),
+and the next `SYS_THREAD_START` delivers the fault again under the binding current then, as a
+binding change does
+([docs/fault-handling.md](../../../docs/fault-handling.md#delivery-resume-and-kill) § Delivery,
+Resume, and Kill): the handler bound then receives the fault message with the badge of the cap
+bound then, and the fault takes the outcome that handler's reply gives it. A stop and a start
+therefore never kill a thread whose fault a handler would have resolved: a demand-paged thread's
+page fault is served, and a restartable syscall's copy fault restarts the syscall on a resume.
+The redelivered message reports the fault as the thread took it, whatever registers
+`SYS_THREAD_WRITE_REGS` wrote while the thread was stopped; those take effect at the resume that
+follows the redelivery's reply, so a debugger that moves a stopped thread off its fault takes the
+fault itself by binding the fault's class to its own endpoint before the start
+([docs/fault-handling.md](../../../docs/fault-handling.md#debugging) § Debugging). A thread whose
+handler's reply claimed the
 fault first keeps that reply's outcome: when next started it resumes its faulting instruction on
 `FAULT_REPLY_RESUME`, takes the unhandled outcome on `FAULT_REPLY_KILL`, and on
 `FAULT_REPLY_FORWARD` delivers the fault through its exception class when the reply answered the
@@ -2162,8 +2176,9 @@ bound, and otherwise takes the unhandled outcome; on `FAULT_REPLY_REDIRECT` it d
 the endpoint the reply named, or takes the unhandled outcome when the reply named none (see
 [docs/fault-handling.md](../../../docs/fault-handling.md#delivery-resume-and-kill) § Delivery,
 Resume, and Kill). A target blocked in an upcall delivery (`FAULT_KIND_UPCALL`) is killed in
-neither case: a stop that cancels the delivery drops the upcall, and any other reply that claimed
-it first settles it, so the thread resumes at its registers when next started; after a
+neither case: a stop that cancels the delivery delivers the upcall again at the next start, its
+cookie unchanged, and any other reply that claimed it first settles it, so the thread resumes at
+its registers once the upcall is settled; after a
 `FAULT_REPLY_REDIRECT` that named an endpoint, the start delivers the upcall there instead, and the
 thread stays fault-blocked until that endpoint's reply disposes of it, then resumes at its
 registers (for a delivery at the syscall point, its syscall returns its own result;
@@ -2175,11 +2190,12 @@ A target that blocks while the stop is in progress is cancelled the same way, ne
 as a waiter (see [thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md) § `sys_thread_stop`
 Cross-CPU Stop Protocol). A target waiting on an endpoint (queued to send or receive), a
 notification, an event queue, or a wait set whose last capability is deleted concurrently is
-claimed either by the stop or by the object's teardown, and both stamp the same cancellation: on
-restart its syscall returns `Interrupted`, or a queued fault sender is killed (a restartable
-syscall's copy fault fails that syscall with `InvalidAddress`, and a queued upcall delivery has its
-upcall dropped and resumes;
-[docs/fault-handling.md](../../../docs/fault-handling.md#asynchronous-upcalls) § Asynchronous
+claimed either by the stop or by the object's teardown. On restart its syscall returns
+`Interrupted` either way. A queued fault sender the stop claimed delivers its fault again at the
+start, as above; one the endpoint's teardown claimed takes the unhandled outcome: it is killed, a
+restartable syscall's copy fault fails that syscall with `InvalidAddress`, and a queued upcall
+delivery has its upcall dropped and resumes
+([docs/fault-handling.md](../../../docs/fault-handling.md#asynchronous-upcalls) § Asynchronous
 Upcalls). A thread running on
 another CPU is marked `Stopped` under every CPU's scheduler lock, and the call returns once that
 CPU has descheduled it and published its register save, at its next timer tick, at its
@@ -2529,7 +2545,10 @@ Write register state into a stopped thread from a caller-supplied buffer.
 The thread MUST be in `Stopped` state, or fault-blocked awaiting a fault-handler
 reply (`BlockedOnFault`) — the latter lets a bound fault handler advance the PC
 or otherwise edit the faulting thread before replying (see
-[`docs/fault-handling.md`](../../../docs/fault-handling.md)). A thread blocked in a syscall in any
+[`docs/fault-handling.md`](../../../docs/fault-handling.md)). A write to a thread a stop left in a
+cancelled fault or upcall delivery takes effect when the handler of the delivery the next start
+makes resumes it; that delivery's message still reports the fault as taken
+([`SYS_THREAD_STOP`](#sys_thread_stop-20)). A thread blocked in a syscall in any
 other state, which `SYS_THREAD_READ_REGS` reads, is refused with `InvalidState`: the syscall's
 return still writes the frame. So is a thread an address-space hold stopped, which resumes its
 delivery or syscall at the release ([`SYS_ASPACE_HOLD`](#sys_aspace_hold-71)). The kernel sanitizes

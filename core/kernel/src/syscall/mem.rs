@@ -1408,8 +1408,9 @@ enum StoreEnd
 /// [`STORE_STOP_WORK`], or on `PREEMPT` when `outranked`, consulted only
 /// then, says a thread queued on this CPU outranks the caller
 /// (`PerCpuScheduler::outranked`, the test the return's preemption decision
-/// makes first, true for any queued thread while the level is stale), and
-/// otherwise goes on.
+/// makes first, true for any queued thread while the level is stale) or a
+/// home pass asks this CPU to displace it
+/// (`PerCpuScheduler::owes_displacement`), and otherwise goes on.
 fn store_stops(
     pending: u32,
     outranked: impl FnOnce() -> bool,
@@ -1607,8 +1608,11 @@ fn store_pages<E: From<SyscallError>>(
             || {
                 // SAFETY: as for the word; the window has closed, so
                 // interrupts are masked, as `PerCpuScheduler::outranked`
-                // reads them.
-                unsafe { crate::percpu::current_scheduler() }.outranked()
+                // and `PerCpuScheduler::owes_displacement` read them.
+                let sched = unsafe { crate::percpu::current_scheduler() };
+                // A home pass's displacement ends the call as a preemption
+                // does.
+                sched.outranked() || sched.owes_displacement()
             },
             || {
                 // SAFETY: syscall context on this CPU, between batches, with

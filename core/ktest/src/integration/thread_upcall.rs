@@ -35,8 +35,9 @@
 //!   8. **Recursion.** An upcall posted while the thread's page fault is held
 //!      waits for the fault: it is delivered after the fault's reply, at the
 //!      thread's next syscall. A stop of the thread during an upcall delivery
-//!      drops the upcall: the handler's late reply finds no pending reply, and
-//!      after a restart the thread takes a new post.
+//!      cancels it: the handler's late reply finds no pending reply, the
+//!      restart delivers the upcall again with its cookie, and after its reply
+//!      the thread takes a new post.
 //!   9. **Calls.** An upcall never cuts a call: a call posted while queued on
 //!      an endpoint, one posted while awaiting the reply to a message the
 //!      controller received, and one entered with the upcall already pending
@@ -449,7 +450,7 @@ fn cancel_during_block(ctx: &TestContext, parts: &mut Parts, ep_up: u64, never: 
 }
 
 /// Phase 8: an upcall waits for a held fault, and a stop during an upcall
-/// delivery drops the upcall.
+/// delivery makes the start deliver it again.
 #[expect(
     clippy::large_stack_frames,
     reason = "the received `fault` and the reply `IpcMessage` (568 B each), the `Result` \
@@ -487,7 +488,7 @@ fn recursion(ctx: &TestContext, parts: &mut Parts, ep_up: u64, ep_vm: u64) -> Te
         return Err("integration::thread_upcall: the upcall did not wait for the fault");
     }
 
-    // A stop during the delivery drops the upcall.
+    // A stop during the delivery cancels it; the start delivers it again.
     thread_stop(th).map_err(|_| "integration::thread_upcall: thread_stop failed")?;
     // SAFETY: ctx.ipc_buf is the registered per-thread IPC buffer.
     if unsafe { ipc::ipc_reply(&IpcMessage::new(FAULT_REPLY_RESUME), ctx.ipc_buf) }.is_ok()
@@ -495,6 +496,8 @@ fn recursion(ctx: &TestContext, parts: &mut Parts, ep_up: u64, ep_vm: u64) -> Te
         return Err("integration::thread_upcall: a stopped delivery took its reply");
     }
     thread_start(th).map_err(|_| "integration::thread_upcall: thread_start failed")?;
+    expect_upcall(ctx, ep_up, 0x5150_0008, UPCALL_POINT_SYSCALL)?;
+    reply_resume(ctx)?;
     let before = FAULT_YIELDS.load(Ordering::Acquire);
     wait_for(
         &FAULT_YIELDS,
@@ -503,7 +506,7 @@ fn recursion(ctx: &TestContext, parts: &mut Parts, ep_up: u64, ep_vm: u64) -> Te
             .ok_or("integration::thread_upcall: fault-yield count overflows")?,
     )?;
     thread_post_upcall(th, 0x5150_0009, 0)
-        .map_err(|_| "integration::thread_upcall: post after a dropped upcall failed")?;
+        .map_err(|_| "integration::thread_upcall: post after the redelivered upcall failed")?;
     expect_upcall(ctx, ep_up, 0x5150_0009, UPCALL_POINT_SYSCALL)?;
     reply_resume(ctx)
 }

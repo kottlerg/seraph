@@ -89,7 +89,10 @@ terminal/
   (`/config/svcmgr/services/terminal.svc`), `critical = no`,
   `restart = on_failure`, `namespace = none`, seeded with the input,
   framebuffer and serial class SENDs and `sessiond.operator`. It autostarts on
-  a normal `cargo xtask run`. It is never bundled into the ESP and init never
+  a normal `cargo xtask run`, launched by svcmgr once logd has opened its
+  console writers, since it writes the serial driver
+  ([svcmgr service definitions](../../services/svcmgr/docs/service-definitions.md#serial-clients)
+  § Serial clients). It is never bundled into the ESP and init never
   loads it.
 
 ## Architecture

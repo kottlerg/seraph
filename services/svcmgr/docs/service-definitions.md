@@ -340,8 +340,9 @@ A log-sink service's bootstrap round is **not** assembled from `seed` or
 at handover (the master-log endpoint source, the procmgr `SEND|GRANT`
 death-auth source and the `KernelLog` source — see
 [`process-lifecycle.md`](../../../docs/process-lifecycle.md)) and from
-its `devmgr.class.serial`, `devmgr.class.framebuffer` and `timed` publications. The round has
-seven positional slots, carried with a presence word as
+its `devmgr.class.serial`, `devmgr.class.framebuffer` and `timed` publications, and from the
+Notification it waits on for the [serial clients](#serial-clients). The round has
+eight positional slots, carried with a presence word as
 [`seed`](#seed) describes, so an absent slot rides as no cap:
 
 | Index | Cap |
@@ -353,14 +354,16 @@ seven positional slots, carried with a presence word as
 | 4 | the `framebuffer` class SEND, derived from the `devmgr.class.framebuffer` publication (logd resolves the framebuffer driver via `QUERY_DEVICE`) |
 | 5 | a `KernelLog` cap carrying `Read`, derived with `RIGHTS_KLOG_READ` from the endowed `KernelLog` source (logd reads the kernel's console lines through it; see [logd handover protocol](../../logd/docs/handover-protocol.md#kernel-log)) |
 | 6 | the `timed` SEND, derived from the `timed` publication (logd reads the wall clock once through it; see [logd sinks](../../logd/docs/sinks.md#wall-time)) |
+| 7 | a signal-only copy of svcmgr's log-sink open Notification, derived with `RIGHTS_NTF_NOTIFY` (logd signals it once its console writers are open, then deletes it; see [Serial clients](#serial-clients)) |
 
 Because these slots are svcmgr-minted, `seed` and `provides` have no
 position in the round; declaring either alongside `log_sink = yes` is a
 parser error. The same svcmgr-minted round drives the first launch (`cap[1]` present, history pulled
 from init-logd per the [logd handover protocol](../../logd/docs/handover-protocol.md)). A slot whose
 source is absent from the endowment or not published (slots 3 and 4 when no class file configured
-the class, slot 5 when init held no `KernelLog`, slot 6 when no recipe provides `timed`), or whose
-derive fails, is absent from the round; logd requires only `cap[0]`.
+the class, slot 5 when init held no `KernelLog`, slot 6 when no recipe provides `timed`, slot 7 when
+svcmgr has no log-sink open Notification), or whose derive fails, is absent from the round; logd
+requires only `cap[0]`.
 svcmgr holds the master-log source and the `KernelLog` source for the system's life, so the round
 also drives every restart (`cap[1]` absent and the history pull skipped once
 procmgr reports init reaped; present, with the pull, on a
@@ -731,7 +734,9 @@ its provider has launched, so this order is what lets one provider seed another'
 seeds `acpid.power`, so acpid launches first. A seed naming a name no recipe provides orders
 nothing. When providers seed each other in a cycle, the first of them in name order is placed
 first, which svcmgr logs (`seed cycle: <name> launched before a provider it seeds from`),
-and its seeds of the others' names resolve to nothing at its launch.
+and its seeds of the others' names resolve to nothing at its launch. The serial clients and the
+recipes that seed their names come after every other launching entry, once the log sink has
+opened its console writers ([Serial clients](#serial-clients)).
 
 The order promises only which launch is attempted first, within the one pass:
 
@@ -754,6 +759,66 @@ scan with no room for the parsed list does: nothing is recorded or launched, eve
 registration is released, and svcmgr routes vfsd's death as system death
 ([restart-protocol.md § Death detection](restart-protocol.md#death-detection)) on a critical line
 naming the directory, so this pass too is reported as the others are.
+
+## Serial clients
+
+A **serial client** is a recipe, other than the log sink's, that seeds `devmgr.class.serial`: it
+writes the console through the serial driver, as the terminal and svctest do. init-logd writes the
+UART by direct port writes until it acknowledges the log sink's `HANDOVER_RELEASE`, and the two
+writers share no lock, so a serial client's bytes written in that window would land inside
+init-logd's lines ([console model](../../../docs/console-model.md) § Ownership across the boot
+lifecycle). svcmgr therefore launches the serial clients after every other **launching** entry,
+and only once the log sink has opened its console writers, which it does once init-logd has
+acknowledged the release, or once its handover attempts have ended without that
+([logd handover protocol](../../logd/docs/handover-protocol.md#startup-ordering)). A recipe that
+seeds a name a deferred recipe provides is deferred with it, after its provider, so launch order
+holds among the deferred recipes too (`svcmgr_defs::serial_clients::defer_serial_clients`).
+
+svcmgr creates a Notification at its start, adds it to its main wait set
+([ipc-interface.md § Death notification](ipc-interface.md#death-notification)), and gives the log
+sink a signal-only copy in slot 7 of its round ([`log_sink`](#log_sink)) on every launch. The log
+sink signals its bit `CONSOLE_WRITERS_OPEN` (`logd_codec::sink_open`) once its writers are open and
+deletes it. svcmgr tests that bit alone (`svcmgr_defs::serial_clients::writers_open`), so a bit
+signalled for another event releases nothing. svcmgr's wait ends by one of three exits
+(`svcmgr_defs::serial_clients::SinkOpenWait`), each logged on its own line before the serial
+clients launch:
+
+| Exit | Line | Level |
+|---|---|---|
+| the log sink signals | `serial clients released: log sink open` | info |
+| no log-sink instance runs: no recipe sets `log_sink`, its launch failed, or it is marked down | `serial clients released: no log sink runs` | info |
+| `SINK_OPEN_BOUND_MS` (8000 ms) passes with no signal | `serial clients released: no log sink open signal in 8000 ms` | warn |
+
+The bound is derived from the log sink's handover bounds
+([logd handover protocol](../../logd/docs/handover-protocol.md#call-shape) § Call shape): when
+init-logd answers none of its calls, the attempts end after at most three calls of
+`HANDOVER_CALL_TIMEOUT_MS` (1000 ms; the pull, the release's last attempt, which can start just
+before the release's retry budget ends, and the pull that follows a release that ran out) and the
+retry budget `RELEASE_RETRY_BUDGET_US` (1 s), 4000 ms in all. The bound is twice that: the
+second half covers the log sink's steps before the handover (its bootstrap round, its journal's
+bounds from memmgr, and its resolution of the serial and framebuffer drivers through devmgr, which
+takes the driver devmgr serves at once and waits for none to appear), which carry no bound of their
+own and take a fraction of a second on a healthy boot.
+The bound is a tuning bound: running out costs only the order it keeps, and the serial clients
+then can write beside init-logd. It shares the main loop's timed wait with a restart waiting for
+memory ([restart-protocol.md § Decision tree](restart-protocol.md#decision-tree)), so svcmgr serves
+its endpoint and routes deaths throughout the wait.
+
+A log sink that dies before it signals is waited for through its restart, under the same
+deadline, a restart waiting for memory included; one marked down ends the wait by the second exit.
+A restarted log sink signals again once its writers are open, which svcmgr, with no serial client
+left to launch, ignores. When svcmgr could not create the Notification or add it to its wait set,
+which it logs at warn, no recipe is deferred and slot 7 is absent from the log sink's round.
+
+The shutdown actuator can be a serial client, or seed a name one provides, and is then recorded only
+once they launch. A graceful shutdown that a `critical` service's unrecoverable death starts while
+the serial clients wait, and no actuator is recorded, is held until they have launched, with the
+line `graceful shutdown held until the serial clients launch`; with the actuator recorded it starts
+at once ([restart-protocol.md § Death detection](restart-protocol.md#death-detection)).
+
+With no log-sink instance there is no handover: init-logd writes the UART for the life of the
+boot, and the serial clients, launched at once, can write inside its lines. svcmgr logs
+`monitoring <n> service(s) after reconciliation` once the serial clients have launched.
 
 ## Relevant Design Documents
 

@@ -89,7 +89,6 @@ members = [
     "shared/recv-pool",
     "shared/syscall",
     "shared/ipc",
-    "shared/klog-expect",
     "shared/json",
     "shared/log",
     "shared/log-follow",

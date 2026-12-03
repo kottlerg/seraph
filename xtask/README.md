@@ -987,7 +987,10 @@ releases the driver, waits for the guest to print
 sequence (`help`, a stray `x`, Backspace, Return) via QMP `input-send-event`,
 and asserts — host-side — that the terminal's local echo, the shell's `$ `
 prompt, and the relayed `help` output (`shell built-ins:`) appear on the serial
-stream. After the keyboard round passes, the transcript is cleared and the same
+stream. The shell's first prompt goes to the serial driver directly while the
+terminal's READY line passes through logd's journal, so the prompt can come
+first; the keyboard round counts a prompt seen before the READY line. After the
+keyboard round passes, the transcript is cleared and the same
 sequence is written to the guest UART over QEMU's bidirectional `-serial stdio`,
 with the same echo, prompt, and `shell built-ins:` assertions (the serial RX
 round, #291). It then kills the virtio-input driver through the stub, moving its
@@ -995,8 +998,14 @@ main thread to program counter 0, waits for the terminal's
 `[terminal] input driver at ordinal 1` line once devmgr has restarted it, and
 injects the key sequence again on a cleared transcript, with the echo and
 `shell built-ins:` assertions (the input restart round). The stub's recipe is
-removed and the disk images repacked in the layout they had afterwards. The case fails on an
-injection or stub error or the 300 s timeout. This
+removed and the disk images repacked in the layout they had afterwards. Once the rounds pass, the
+case checks the boot's serial log: init-logd's window, from its first line to
+`handover complete; init-logd thread exiting`, holds whole console lines only, and svcmgr's
+`serial clients released: log sink open` line follows that last line, so the terminal was
+launched on logd's signal and not on the bound
+([svcmgr service definitions](../services/svcmgr/docs/service-definitions.md#serial-clients)
+§ Serial clients). The case fails on an injection or stub error, a failed log check, or the
+300 s timeout. This
 subsumes the former standalone keyboard smoke test: the echoed `help` proves
 keysym decode, and Return/Backspace prove the named-key decodes.
 

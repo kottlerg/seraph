@@ -45,7 +45,11 @@
 //! process for a short draw, lending each uncommitted one, so it may serve
 //! every draw past the draw room at once, and a draw it serves is held by no
 //! one (services/memmgr/docs/memory-pool.md § Eviction, Direct reclaim). It
-//! therefore does not test the hold and its resume. It logs the draw room
+//! therefore does not test the hold and its resume, whose decisions the host
+//! tests of memmgr's `free-pool` crate (a short draw closes the draw room,
+//! and each opening is signalled to the registrations that asked for it) and
+//! crashd's `oom-hold` crate (a commit overrun is held on the draw room and
+//! resumed on its opening) test. It logs the draw room
 //! read right after the fill (`QUERY_POOL_STATUS` `data[16]`), the holds, the
 //! resumes, and the most lent pages it read (`data[30]`) after a step.
 //!

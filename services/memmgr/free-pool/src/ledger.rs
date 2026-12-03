@@ -74,7 +74,8 @@ use crate::pool::FreePool;
 use crate::short_draw::{ShortDraw, Weighed};
 use crate::{
     CHUNK_BYTES, DEMAND_CHUNK_PAGES, DemandRegion, Evict, FreeRun, PressureBits, PressureLevel,
-    PressureSignal, chunk_count, chunk_for, chunk_index, region_contains, regions_overlap,
+    PressureSignal, PressureState, chunk_count, chunk_for, chunk_index, region_contains,
+    regions_overlap,
 };
 
 use syscall_abi::{MAX_HARVEST_PAGES, PAGE_SIZE};
@@ -863,6 +864,33 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             pool_total,
             self.uncommitted_swapped(),
         )
+    }
+
+    /// Whether the draw room is open in a pool of `pool_total` pages: the
+    /// free pages a committed draw for a node outside the system reserve may
+    /// take ([`Self::draw_room`] above [`Self::draw_floor`]) are
+    /// [`DEMAND_CHUNK_PAGES`] or more, room for any one committed draw, a
+    /// fault's or a committed chunk's restore, so a fault declined as a commit
+    /// overrun that is resumed on the opening finds its draw there
+    /// (`ipc::memmgr_labels::QUERY_POOL_STATUS` `data[16]`).
+    #[must_use]
+    pub fn draw_open(&self, pool_total: u64) -> bool
+    {
+        self.draw_room(self.draw_floor(pool_total)) >= u64::from(DEMAND_CHUNK_PAGES)
+    }
+
+    /// What a turn reads after `last`, the state the last turn recorded, in a
+    /// pool of `pool_total` pages: the level after `last`'s
+    /// ([`Self::pressure_level`]) and whether the draw room is open
+    /// ([`Self::draw_open`]). [`PressureState::signal`] gives what the turn
+    /// signals (`services/memmgr/docs/memory-pool.md` § Memory pressure).
+    #[must_use]
+    pub fn pressure_state(&self, last: PressureState, pool_total: u64) -> PressureState
+    {
+        PressureState {
+            level: self.pressure_level(last.level, pool_total),
+            draw_open: self.draw_open(pool_total),
+        }
     }
 
     /// Whether the free pool admits the restore of `pages` pages of an
@@ -7978,6 +8006,66 @@ mod tests
         assert!(l.restore_draws(open, l.chunk_at(open, BASE)));
         assert!(!m.restore_draws(m_open, m.chunk_at(m_open, BASE)));
         assert_eq!(pool_pages(&l), pool_pages(&m));
+    }
+
+    // The defect caught: memmgr not signalling the draw room's opening to the
+    // registrations that asked for it, or signalling it short of a demand
+    // chunk or on its closing, after a committed draw was found short (the
+    // commit overrun the crash service holds until the opening), so the held
+    // fault times out, or is resumed into another decline.
+    #[test]
+    fn a_short_draw_closes_the_draw_room_unsignalled_and_each_opening_is_signalled_once()
+    {
+        let total = 4096;
+        let (mut l, [rec, open, _], _) = short_draw_ledger(total);
+        l.set_pressure(
+            rec,
+            40,
+            PressureBits {
+                level: 0b01,
+                draw_room: 0b10,
+            },
+        )
+        .unwrap();
+        let sent = |l: &Ledger<VecStore, VecWords>, signal| {
+            let mut seen = Vec::new();
+            l.for_each_pressure(signal, |cap, bits| seen.push((cap, bits)));
+            seen
+        };
+        // The draw room taken to 0 pages: the turn reads it closed, and its
+        // closing is signalled to no one.
+        let room = l.draw_room(l.draw_floor(total));
+        if room > 0
+        {
+            take(&mut l, u32::try_from(room).unwrap(), crate::Fit::Contiguous);
+        }
+        assert_eq!(l.draw_room(l.draw_floor(total)), 0);
+        let level = l.pressure_level(PressureLevel::Normal, total);
+        let mut last = PressureState {
+            level,
+            draw_open: true,
+        };
+        let mut turn = |l: &Ledger<VecStore, VecWords>| {
+            let now = l.pressure_state(last, total);
+            let signal = last.signal(now);
+            last = now;
+            (now.draw_open, sent(l, signal))
+        };
+        assert_eq!(turn(&l), (false, vec![]));
+        // An eviction for the draw lends an uncommitted chunk and frees its
+        // frames: the room is a demand chunk, open, and the opening is
+        // signalled with the draw-room bits, once.
+        assert!(evict_for_draw(&mut l, rec, open, 0, 1, 0, total));
+        assert_eq!(l.draw_room(l.draw_floor(total)), 16);
+        assert_eq!(turn(&l), (true, vec![(40, 0b10)]));
+        assert_eq!(turn(&l), (true, vec![]));
+        // A page short of a demand chunk is closed again, unsignalled, and the
+        // next opening is signalled again.
+        take(&mut l, 1, crate::Fit::Contiguous);
+        assert_eq!(turn(&l), (false, vec![]));
+        assert!(evict_for_draw(&mut l, rec, open, 1, 2, 0, total));
+        assert_eq!(turn(&l), (true, vec![(40, 0b10)]));
+        assert_eq!(l.pressure_level(level, total), level);
     }
 
     // Defect guarded: a chunk of a process that declared itself undebuggable

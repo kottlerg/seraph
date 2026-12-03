@@ -982,16 +982,21 @@ enum DeathLines
 /// now when the log endpoint has one while the instance starts
 /// (`Kind::receives_before_gate`), and otherwise keep them owed
 /// ([`RestartCtx::sink_held`]) for svcmgr to log at the instance's gate
-/// (`crate::sink_steps`) or print first. Either way, tell the log client now
-/// that the receiver restarted, so a line svcmgr writes before the gate waits
-/// for it under the first call's bound rather than being dropped at the bound
-/// a call the dead instance left unanswered set
+/// (`crate::sink_steps`) or print first. Either way, unless svcmgr killed an
+/// instance as hung since the routed death
+/// (`HeldLines::receiver_restarted_at_start`), tell the log client now that
+/// the receiver restarted, so a line svcmgr writes before the gate waits for
+/// it under the first call's bound rather than being dropped at the bound a
+/// call the dead instance left unanswered set
 /// (`services/svcmgr/docs/restart-protocol.md` § Log sink start and emergency
 /// print).
 fn write_held_lines(svc: &ServiceEntry, ctx: &RestartCtx, held: HeldLines)
 {
     ctx.sink_hang.set(None);
-    std::os::seraph::log::receiver_restarted();
+    if held.receiver_restarted_at_start()
+    {
+        std::os::seraph::log::receiver_restarted();
+    }
     let mut owed = SinkHeld::new(held, svc.restart_count);
     if ctx
         .sink_start

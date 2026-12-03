@@ -84,9 +84,9 @@
 //! gate bit, serving a stop asked for meanwhile first. A stop line svcmgr
 //! writes before that gate waits for it within a log call's bound rather than
 //! being dropped, since svcmgr tells its log client that the receiver
-//! restarted when it creates the instance
-//! (`services/svcmgr/docs/restart-protocol.md` § Log sink start and emergency
-//! print). The phase's report dates the restart by the instance's creation,
+//! restarted when it creates the instance after a death that is not its kill
+//! of a hung instance (`services/svcmgr/docs/restart-protocol.md` § Log sink
+//! start and emergency print). The phase's report dates the restart by the instance's creation,
 //! which svcmgr's open line gives: its stamp less its gate time. A create of
 //! the next instance that fails in any way, procmgr's refusal for want of memory or any other failure, moves logd's restart into
 //! the log sink's memory wait (`svcmgr_defs::memory_wait`), and svcmgr serves

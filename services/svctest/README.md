@@ -568,13 +568,13 @@ takes. No stamp gives that order: every line the new instance holds is stamped a
 and svcmgr holds its `service restarted: logd` line until it reads the instance's gate bit, serving
 a stop asked for meanwhile first. A stop line written before the gate waits for it within a log
 call's bound, since svcmgr tells its log client that the receiver restarted when it creates the
-instance (the same document, § Log sink start and emergency print). The phase's report dates the
-restart by the instance's creation: the stamp of svcmgr's `log sink open: logd` line less its gate
-time. A create of the next instance that fails in any way, procmgr's refusal for want of memory or
-any other failure, moves the restart into the log sink's memory wait: svcmgr serves a stop asked for
-during the wait, and its line, written while no logd receives, is dropped, while a timed retry at
-`CRITICAL` can restart logd before the stop. So before the order check the phase fails naming the
-wait when the new instance holds svcmgr's
+instance after a death that is not its kill of a hung instance (the same document, § Log sink start
+and emergency print). The phase's report dates the restart by the instance's creation: the stamp of
+svcmgr's `log sink open: logd` line less its gate time. A create of the next instance that fails in
+any way, procmgr's refusal for want of memory or any other failure, moves the restart into the log
+sink's memory wait: svcmgr serves a stop asked for during the wait, and its line, written while no
+logd receives, is dropped, while a timed retry at `CRITICAL` can restart logd before the stop. So
+before the order check the phase fails naming the wait when the new instance holds svcmgr's
 `restart of logd waited <n> timed retries, first_failure=<failure>` line stamped after the kill: it
 reports the failure the line names, `out-of-memory` for procmgr's refusal for want of memory and
 `other` for any other, and, when no stop line follows that line, the stop as served during the wait

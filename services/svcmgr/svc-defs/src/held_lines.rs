@@ -283,6 +283,21 @@ pub const HELD_LINES_MAX: usize = 7;
 
 impl HeldLines
 {
+    /// Whether svcmgr tells its log client that the receiver restarted as soon
+    /// as the next instance starts (`log::receiver_restarted`), so a line it
+    /// writes before that instance's gate waits for it under the first call's
+    /// bound: unless svcmgr killed an instance as hung since the routed death.
+    /// After such a kill a line written before the gate keeps the bound a call
+    /// the hung instance left unanswered set, as it would have before the
+    /// restart, so a next instance that hangs too holds svcmgr's main loop no
+    /// longer than the watch of its start counts
+    /// (`services/svcmgr/docs/restart-protocol.md` § Hung log sink).
+    #[must_use]
+    pub const fn receiver_restarted_at_start(&self) -> bool
+    {
+        self.hang.is_none()
+    }
+
     /// The line of the hang when there was one, the lines of the death
     /// itself, then of the bootstrap deaths and the wait when there were any.
     fn death<'a>(&self, service: &'a str) -> [Option<Line<'a>>; 5]
@@ -540,6 +555,27 @@ mod tests
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn the_receiver_restarts_at_the_start_unless_an_instance_was_killed_as_hung()
+    {
+        assert!(HELD.receiver_restarted_at_start());
+        let after_bootstrap_deaths = HeldLines {
+            bootstrap_deaths: 2,
+            last_reason: FAULT,
+            ..HELD
+        };
+        assert!(after_bootstrap_deaths.receiver_restarted_at_start());
+        let after_hang = HeldLines {
+            hang: Some(Hang {
+                reached: Reached::Round,
+                after_ms: 12_000,
+                destroy_ms: Some(3),
+            }),
+            ..HELD
+        };
+        assert!(!after_hang.receiver_restarted_at_start());
     }
 
     #[test]

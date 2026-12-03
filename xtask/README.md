@@ -1195,24 +1195,24 @@ See [docs/testing.md](../docs/testing.md#persistent-store-pstore-case) § Persis
 
 #### The `pstore-logd` case
 
-Verify that lines logd retained before the kernel took its fatal path are shown after the warm
-reset that follows it, and that an orderly end clears them, on either arch. Stages the
-`pstore-writer` fixture's recipe (`rootfs/config/svcmgr/tests/pstore-writer.svc`: svctest's
-`pstore-writer` role, seeded with `pwrmgr.shutdown` and `logd.query`) into the default boot set,
-repacks the disk images in the layout they have, and boots one QEMU headless with a QMP socket and
-the gdbstub on a unix socket, without `-no-reboot`, on a fresh copy of the firmware variable store.
-In boot 1 the fixture, finding no slot of a previous boot in logd's table, logs 16
-`mark index=<i> nonce=<n>` lines and `marks written count=16 nonce=<n>`. The host then stops the
-VM over the gdbstub, moves the boot CPU from the idle loop's halt to address 0, as the `wedge` case
-moves a CPU, and waits for the kernel's `KERNEL EXCEPTION:` report of the instruction fault
-before a QMP `system_reset`. Boot 2 must show the kernel's `region kept, boot count 1` and,
+Verify that lines logd retained before the kernel took its fatal path are shown after the warm reset
+that follows it, and that an orderly end clears them, on either arch. Stages the `pstore-writer`
+fixture's recipe (`rootfs/config/svcmgr/tests/pstore-writer.svc`: svctest's `pstore-writer` role,
+seeded with `pwrmgr.shutdown` and `logd.query`) into the default boot set, repacks the disk images
+in the layout they have, and boots one QEMU headless with a QMP socket and the gdbstub on a unix
+socket, without `-no-reboot`, on a fresh copy of the firmware variable store. In boot 1 the fixture,
+finding no slot of a previous boot in logd's table, logs 16 `mark index=<i> nonce=<n>` lines and
+`marks written count=16 nonce=<n>`. The host then stops the VM over the gdbstub, moves the boot CPU
+from the idle loop's halt to address 0, as the `wedge` case moves a CPU, and waits for the end of
+the kernel's report of the instruction fault, the fatal path's `FATAL: unhandled kernel exception`
+line, before a QMP `system_reset`. Boot 2 must show the kernel's `region kept, boot count 1` and,
 between logd's `previous boot: <n> lines follow` and `previous boot: end`, every mark with the
 nonce; the fixture, finding the previous boot's slots, logs `reboot requested previous_slots=<n>`
-and sends pwrmgr `REBOOT`, an orderly end that clears logd's ring before the reset. Boot 3 must
-show the kernel's `region kept, boot count 2` and no `previous boot` line before the fixture's
-marks again. The fixture's recipe is removed and the images packed again on every path. The serial
-log is saved under `target/xtask/test/pstore-logd/<arch>/boots.log`, and a failure names what was
-missing or wrong.
+and sends pwrmgr `REBOOT`, an orderly end that clears logd's ring before the reset. Boot 3 must show
+the kernel's `region kept, boot count 2` and no `previous boot` line before the fixture's marks
+again. The fixture's recipe is removed and the images packed again on every path. The serial log is
+saved under `target/xtask/test/pstore-logd/<arch>/boots.log`, and a failure names what was missing
+or wrong.
 
 ```sh
 cargo xtask build [--arch x86_64|riscv64]

@@ -26,6 +26,7 @@ bin = [
     { name = "planted-length", path = "src/bin/planted-length.rs", test = false },
     { name = "planted-magic", path = "src/bin/planted-magic.rs", test = false },
     { name = "planted-nested", path = "src/bin/planted-nested.rs", test = false },
+    { name = "pstore", path = "src/bin/pstore.rs", test = false },
     { name = "storage-statement", path = "src/bin/storage-statement.rs", test = false },
     { name = "virtio-core", path = "src/bin/virtio-core.rs", test = false },
 ]
@@ -49,6 +50,7 @@ fuzz-engine = { path = "../engine" }
 hwrng-protocol = { path = "../../../shared/hwrng-protocol" }
 init-protocol = { path = "../../../abi/init-protocol" }
 ipc = { path = "../../../shared/ipc" }
+logd-codec = { path = "../../../services/logd/codec" }
 namespace-protocol = { path = "../../../shared/namespace-protocol" }
 objsig = { path = "../../../shared/objsig" }
 storage-statement = { path = "../../../shared/storage-statement" }

@@ -93,6 +93,8 @@ pub mod logd_present
     pub const PROCMGR_DEATH_AUTH: u64 = 1 << 1;
     /// The `KernelLog` source carrying `Read`.
     pub const KERNEL_LOG: u64 = 1 << 2;
+    /// The persistent-store region's `Memory` source carrying Map and Write.
+    pub const PSTORE_MEMORY: u64 = 1 << 3;
 }
 
 /// Values of a `SUBSTRATE` round's observer word (`data[2]`): which cap,
@@ -195,6 +197,10 @@ pub struct LogdSources
     /// `KernelLog` source carrying `Read`, derived from the root
     /// capability the kernel mints into init, or `0`.
     pub kernel_log_source: u64,
+    /// The persistent-store region's `Memory` capability carrying Map and
+    /// Write (`init_protocol::InitInfo::pstore_memory_cap`), moved from init,
+    /// or `0` when the boot has no region.
+    pub pstore_memory_source: u64,
 }
 
 /// One encoded round: the caps to transfer, none of them `0`, and the data
@@ -466,7 +472,8 @@ pub fn encode_logd_sources(sources: &LogdSources) -> Round
             sources.procmgr_death_auth_source,
             logd_present::PROCMGR_DEATH_AUTH,
         )
-        | round.push_optional(sources.kernel_log_source, logd_present::KERNEL_LOG);
+        | round.push_optional(sources.kernel_log_source, logd_present::KERNEL_LOG)
+        | round.push_optional(sources.pstore_memory_source, logd_present::PSTORE_MEMORY);
     round.data[1] = presence;
     round
 }
@@ -612,7 +619,7 @@ pub fn decode_logd_sources(caps: &[u64], data: &[u64]) -> Result<LogdSources, De
         return Err(DecodeError::Malformed);
     };
     let slots = ipc::bootstrap::spread_slots(caps, presence).map_err(|_| DecodeError::Malformed)?;
-    if presence >> 3 != 0
+    if presence >> 4 != 0
     {
         return Err(DecodeError::Malformed);
     }
@@ -620,6 +627,7 @@ pub fn decode_logd_sources(caps: &[u64], data: &[u64]) -> Result<LogdSources, De
         master_log_source: slots[0],
         procmgr_death_auth_source: slots[1],
         kernel_log_source: slots[2],
+        pstore_memory_source: slots[3],
     })
 }
 
@@ -689,13 +697,14 @@ mod tests
     #[test]
     fn logd_sources_round_trip_with_every_source_present_or_absent()
     {
-        for mask in 0u64..8
+        for mask in 0u64..16
         {
             let pick = |bit: u64, cap: u64| if mask & bit != 0 { cap } else { 0 };
             let sent = LogdSources {
                 master_log_source: pick(1, 0x31),
                 procmgr_death_auth_source: pick(2, 0x32),
                 kernel_log_source: pick(4, 0x33),
+                pstore_memory_source: pick(8, 0x34),
             };
             let round = encode_logd_sources(&sent);
             assert_eq!(decode_logd_sources(round.caps(), round.data()), Ok(sent));
@@ -715,6 +724,7 @@ mod tests
             master_log_source: 0x31,
             procmgr_death_auth_source: 0,
             kernel_log_source: 0,
+            pstore_memory_source: 0,
         });
         assert_eq!(logd.caps(), &[0x31]);
         assert_eq!(logd.data()[1], logd_present::MASTER_LOG);
@@ -827,6 +837,7 @@ mod tests
             master_log_source: 0,
             procmgr_death_auth_source: 0,
             kernel_log_source: 0,
+            pstore_memory_source: 0,
         });
         assert_eq!(
             decode_logd_sources(&[0x31], none.data()),
@@ -837,7 +848,7 @@ mod tests
     #[test]
     fn a_presence_bit_with_no_slot_is_malformed()
     {
-        let data = [kind::LOGD_SOURCES, logd_present::MASTER_LOG | (1 << 3)];
+        let data = [kind::LOGD_SOURCES, logd_present::MASTER_LOG | (1 << 4)];
         assert_eq!(
             decode_logd_sources(&[0x31, 0x32], &data),
             Err(DecodeError::Malformed)
@@ -860,6 +871,7 @@ mod tests
             master_log_source: 0,
             procmgr_death_auth_source: 0,
             kernel_log_source: 0,
+            pstore_memory_source: 0,
         });
         assert_eq!(
             CapsDecoder::new().push(logd.caps(), logd.data()),
@@ -948,6 +960,7 @@ mod tests
             master_log_source: 0x31,
             procmgr_death_auth_source: 0,
             kernel_log_source: 0,
+            pstore_memory_source: 0,
         });
         assert_eq!(
             decode_substrate(logd.caps(), logd.data()),

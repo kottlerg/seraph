@@ -34,7 +34,13 @@
 //! Before every power-off and reset pwrmgr waits on logd's flush barrier
 //! (`LOG_FLUSH`, through its `logd.flush` seed; [`drain_log`]), so the lines
 //! logged before it, the test harness's pass marker and crash reports among
-//! them, reach the serial console before the machine stops.
+//! them, reach the serial console before the machine stops. A `SHUTDOWN`, a
+//! `REBOOT` and the power button are an orderly end, and that wait, and
+//! acpid's before its writes, asks for it: logd then clears its persistent
+//! store, so the next boot shows no previous boot. When the power-off or
+//! reset returns, pwrmgr asks logd to reopen the store
+//! ([`orderly_end_failed`]). The power-off of a core death is not an
+//! orderly end, and leaves the store for the next boot to show.
 //!
 //! See `services/pwrmgr/README.md` for the design and future-scope
 //! sketch.
@@ -43,6 +49,7 @@ mod arch;
 mod caps;
 
 use core::sync::atomic::{AtomicU64, Ordering};
+use ipc::log_flush::Flush;
 use ipc::serve::{Reply, next_request};
 use ipc::{IpcMessage, pwrmgr_errors, pwrmgr_labels};
 use pwrmgr::guard::AllocGuard;
@@ -208,8 +215,9 @@ fn serve(
             std::os::seraph::log!("SHUTDOWN requested");
             if let Some(act) = actuator
             {
-                drain_log(FLUSH_BOUND_MS);
-                arch::current::shutdown(act, ipc_buf);
+                drain_log(FLUSH_BOUND_MS, Flush::OrderlyEnd);
+                arch::current::shutdown(act, Flush::OrderlyEnd, ipc_buf);
+                orderly_end_failed();
             }
             // Reached here → no actuator or shutdown failed. Reply so
             // the caller does not hang on its ipc_call.
@@ -220,8 +228,9 @@ fn serve(
             std::os::seraph::log!("REBOOT requested");
             if let Some(act) = actuator
             {
-                drain_log(FLUSH_BOUND_MS);
-                arch::current::reboot(act, ipc_buf);
+                drain_log(FLUSH_BOUND_MS, Flush::OrderlyEnd);
+                arch::current::reboot(act, Flush::OrderlyEnd, ipc_buf);
+                orderly_end_failed();
             }
             reply.set_status(pwrmgr_errors::INVALID_REQUEST);
         }
@@ -366,7 +375,7 @@ fn core_died(
     deaths.drain(next);
     if let Some(power_off) = power_off
     {
-        drain_log(CORE_DEATH_FLUSH_BOUND_MS);
+        drain_log(CORE_DEATH_FLUSH_BOUND_MS, Flush::Barrier);
         arch::current::power_off_now(power_off);
     }
     ALLOCATOR.disarm();
@@ -391,8 +400,8 @@ fn core_died(
     {
         Some(act) =>
         {
-            drain_log(CORE_DEATH_FLUSH_BOUND_MS);
-            arch::current::shutdown(act, ipc_buf);
+            drain_log(CORE_DEATH_FLUSH_BOUND_MS, Flush::Barrier);
+            arch::current::shutdown(act, Flush::Barrier, ipc_buf);
         }
         None => std::os::seraph::log!(error: "no shutdown actuator to power off"),
     }
@@ -401,13 +410,15 @@ fn core_died(
 /// Wait, for at most `bound_ms`, until logd has written the lines it took
 /// before the wait to the sinks that hold the log (its flush barrier,
 /// `ipc::log_labels::LOG_FLUSH`, through [`LOG_FLUSH`]), so a power-off or
-/// reset that follows does not cut them off. Returns at once without the
+/// reset that follows does not cut them off; `flush` is the request's kind,
+/// the orderly end of a requested power-off or reset or a plain barrier.
+/// Returns at once without the
 /// seed, and as soon as logd answers flushed, refuses, or does not answer;
 /// the steps are `ipc::log_flush::wait`'s. Logs, allocates and frees nothing,
 /// since the core-death power-off runs it with [`ALLOCATOR`] armed: the
 /// request and reply are on the stack, and the clock and the sleep are
 /// system calls.
-pub(crate) fn drain_log(bound_ms: u32)
+pub(crate) fn drain_log(bound_ms: u32, flush: Flush)
 {
     let cap = LOG_FLUSH.load(Ordering::Relaxed);
     if cap == 0
@@ -418,11 +429,22 @@ pub(crate) fn drain_log(bound_ms: u32)
     let start = Instant::now();
     ipc::log_flush::wait(
         bound_ms,
+        flush,
         || u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
         // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer.
         |request, timeout| unsafe { ipc::ipc_call_timeout(cap, request, ipc_buf, timeout) }.ok(),
         |ms| std::thread::sleep(Duration::from_millis(ms)),
     );
+}
+
+/// The orderly end pwrmgr asked for did not happen: the power-off or reset
+/// returned and the platform runs on. A flush with `RESUME` tells logd to
+/// reopen its persistent store, which the orderly end's flush cleared, so a
+/// failure that follows is kept for the next boot
+/// (`services/logd/docs/sinks.md` § Persistent store, The orderly end).
+pub(crate) fn orderly_end_failed()
+{
+    drain_log(FLUSH_BOUND_MS, Flush::Resume);
 }
 
 /// Wait out [`RESET_GRACE`] after a power-off or reset request (`op`) that

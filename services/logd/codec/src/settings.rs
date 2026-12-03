@@ -16,6 +16,7 @@
 
 use core::fmt;
 
+use ipc::log_query::{ORIGIN_LIVE, ORIGIN_PREVIOUS, ORIGIN_RELAYED};
 use ipc::stream_labels::{LEVEL_CRITICAL, LEVEL_DEBUG, LEVEL_INFO, level_or_info};
 
 /// The largest `backlog` a sink takes.
@@ -50,6 +51,10 @@ pub enum SinkKind
     Serial,
     /// The framebuffer.
     Framebuffer,
+    /// The persistent store, a ring of records in RAM that survives a warm
+    /// reset ([sinks.md](../../docs/sinks.md) § Persistent store). It takes
+    /// only `level` and `relayed`.
+    Pstore,
 }
 
 impl SinkKind
@@ -62,14 +67,17 @@ impl SinkKind
         {
             Self::Serial => "LOGD_SINK_SERIAL",
             Self::Framebuffer => "LOGD_SINK_FRAMEBUFFER",
+            Self::Pstore => "LOGD_SINK_PSTORE",
         }
     }
 
     /// The sink's settings when its recipe sets none: serial at info,
-    /// `console`, `hold`, no backlog, `relayed` entries passed, no colour;
-    /// the framebuffer at critical, `console`, `skip`, a backlog of
-    /// [`FRAMEBUFFER_BACKLOG`], `relayed` entries shown, the level tag
-    /// coloured.
+    /// `console`, `hold`, no backlog, `relayed` entries passed, `previous`
+    /// entries shown, no colour; the framebuffer at critical, `console`,
+    /// `skip`, a backlog of [`FRAMEBUFFER_BACKLOG`], `relayed` entries
+    /// shown, `previous` entries passed, the level tag coloured; the
+    /// persistent store at debug, `skip`, `relayed` entries shown, and
+    /// `previous` entries passed, which it never writes.
     #[must_use]
     pub const fn defaults(self) -> SinkSettings
     {
@@ -83,8 +91,10 @@ impl SinkKind
                 pace: Pace::Hold,
                 backlog: 0,
                 relayed: Relayed::Pass,
+                previous: Previous::Show,
                 colour: Colour::Off,
                 facility: FACILITY_DAEMON,
+                keys: Key::ALL_BITS,
             },
             Self::Framebuffer => SinkSettings {
                 level: Some(LEVEL_CRITICAL),
@@ -94,8 +104,23 @@ impl SinkKind
                 pace: Pace::Skip,
                 backlog: FRAMEBUFFER_BACKLOG,
                 relayed: Relayed::Show,
+                previous: Previous::Pass,
                 colour: Colour::On,
                 facility: FACILITY_DAEMON,
+                keys: Key::ALL_BITS,
+            },
+            Self::Pstore => SinkSettings {
+                level: Some(LEVEL_DEBUG),
+                format: Format::Console,
+                fields: Fields::DEFAULT,
+                time: Time::Uptime,
+                pace: Pace::Skip,
+                backlog: 0,
+                relayed: Relayed::Show,
+                previous: Previous::Pass,
+                colour: Colour::Off,
+                facility: FACILITY_DAEMON,
+                keys: Key::Level.bit() | Key::Relayed.bit(),
             },
         }
     }
@@ -143,10 +168,65 @@ pub enum Pace
     Skip,
 }
 
+/// Where a retained entry came from ([sinks.md](../../docs/sinks.md) § The
+/// record).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin
+{
+    /// Retained by this logd instance.
+    Live,
+    /// Installed from init-logd's handover: init-logd wrote it to the console
+    /// itself.
+    Relayed,
+    /// Installed from the previous boot's persistent store: no console of
+    /// this boot has shown it, and its time is that boot's.
+    Previous,
+}
+
+impl Origin
+{
+    /// The origin code a `QUERY_HISTORY` entry carries.
+    #[must_use]
+    pub const fn wire(self) -> u8
+    {
+        match self
+        {
+            Self::Live => ORIGIN_LIVE,
+            Self::Relayed => ORIGIN_RELAYED,
+            Self::Previous => ORIGIN_PREVIOUS,
+        }
+    }
+
+    /// The origin a `QUERY_HISTORY` entry's code names; `None` for a code
+    /// no origin has.
+    #[must_use]
+    pub const fn of_wire(code: u8) -> Option<Self>
+    {
+        match code
+        {
+            ORIGIN_LIVE => Some(Self::Live),
+            ORIGIN_RELAYED => Some(Self::Relayed),
+            ORIGIN_PREVIOUS => Some(Self::Previous),
+            _ => None,
+        }
+    }
+}
+
 /// What a sink does with a `relayed` entry, one init-logd wrote to the
 /// console before the handover.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Relayed
+{
+    /// Shows it.
+    Show,
+    /// Passes it, as one it does not show.
+    Pass,
+}
+
+/// What a sink does with a `previous` entry, one of the previous boot's,
+/// installed from the persistent store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Previous
 {
     /// Shows it.
     Show,
@@ -294,25 +374,33 @@ pub struct SinkSettings
     pub backlog: u16,
     /// What the sink does with `relayed` entries.
     pub relayed: Relayed,
+    /// What the sink does with `previous` entries.
+    pub previous: Previous,
     /// Whether the level tag is coloured.
     pub colour: Colour,
     /// The rfc5424 format's facility for every entry but the kernel's.
     pub facility: u8,
+    /// The keys the sink takes, by their [`Key::bit`]: every key, or the
+    /// persistent store's two. `parse_over` refuses another as unknown, and
+    /// `Display` writes only these.
+    keys: u16,
 }
 
 impl SinkSettings
 {
-    /// Whether the sink shows an entry at `level`, of a `relayed` origin
-    /// or not: at or above its level, and for a `relayed` entry, only when
-    /// the sink shows those.
+    /// Whether the sink shows an entry at `level` of `origin`: at or above
+    /// its level, and for a `relayed` or a `previous` entry, only when the
+    /// sink shows those.
     #[must_use]
-    #[expect(
-        clippy::fn_params_excessive_bools,
-        reason = "relayed is data: the entry's origin"
-    )]
-    pub fn shows(&self, level: u64, relayed: bool) -> bool
+    pub fn shows(&self, level: u64, origin: Origin) -> bool
     {
-        self.shows_level(level) && (!relayed || self.relayed == Relayed::Show)
+        self.shows_level(level)
+            && match origin
+            {
+                Origin::Live => true,
+                Origin::Relayed => self.relayed == Relayed::Show,
+                Origin::Previous => self.previous == Previous::Show,
+            }
     }
 
     /// Whether the sink's level admits an entry at `level`; a code past the
@@ -325,30 +413,26 @@ impl SinkSettings
     }
 
     /// Whether the emergency walk (`services/logd/docs/sinks.md` § Device
-    /// sinks) writes an entry at `level`, of a `relayed` origin or not,
-    /// that the sink has not written: one these settings would show at
-    /// informational and do not show at their level. A `relayed` entry a
-    /// sink passes is never one: init-logd wrote it to the sink's device
-    /// itself, or the sink hides those.
+    /// sinks) writes an entry at `level` of `origin` that the sink has not
+    /// written: one these settings would show at informational and do not
+    /// show at their level. A `relayed` or `previous` entry a sink passes is
+    /// never one: init-logd wrote it to the sink's device itself, or the sink
+    /// hides those.
     #[must_use]
-    #[expect(
-        clippy::fn_params_excessive_bools,
-        reason = "relayed is data: the entry's origin"
-    )]
-    pub fn walks(&self, level: u64, relayed: bool) -> bool
+    pub fn walks(&self, level: u64, origin: Origin) -> bool
     {
         let at_info = Self {
             level: Some(LEVEL_INFO),
             ..*self
         };
-        at_info.shows(level, relayed) && !self.shows(level, relayed)
+        at_info.shows(level, origin) && !self.shows(level, origin)
     }
 
     /// These settings with each `key=value` of `text` applied, items
     /// separated by `,`; the error names the first item that does not
     /// apply, and then nothing of `text` is applied. Each key is given at
     /// most once. `colour=yes` is refused for a sink whose driver draws no
-    /// colour.
+    /// colour, and a key the sink does not take as unknown.
     ///
     /// # Errors
     ///
@@ -365,7 +449,9 @@ impl SinkSettings
             {
                 return Err(SettingsError::Malformed(item));
             };
-            let setting = Key::of(key).ok_or(SettingsError::UnknownKey(key))?;
+            let setting = Key::of(key)
+                .filter(|k| kind.defaults().keys & k.bit() != 0)
+                .ok_or(SettingsError::UnknownKey(key))?;
             if seen & setting.bit() != 0
             {
                 return Err(SettingsError::Repeated(key));
@@ -434,15 +520,11 @@ impl SinkSettings
             }
             Key::Backlog =>
             {
-                let Some(backlog) = decimal(value).and_then(|n| u16::try_from(n).ok())
+                let Some(backlog) = at_most(value, BACKLOG_MAX)
                 else
                 {
                     return false;
                 };
-                if backlog > BACKLOG_MAX
-                {
-                    return false;
-                }
                 self.backlog = backlog;
             }
             Key::Relayed =>
@@ -451,6 +533,15 @@ impl SinkSettings
                 {
                     "yes" => Relayed::Show,
                     "no" => Relayed::Pass,
+                    _ => return false,
+                };
+            }
+            Key::Previous =>
+            {
+                self.previous = match value
+                {
+                    "yes" => Previous::Show,
+                    "no" => Previous::Pass,
                     _ => return false,
                 };
             }
@@ -465,20 +556,24 @@ impl SinkSettings
             }
             Key::Facility =>
             {
-                let Some(facility) = decimal(value).and_then(|n| u8::try_from(n).ok())
+                let Some(facility) = at_most(value, FACILITY_MAX)
                 else
                 {
                     return false;
                 };
-                if facility > FACILITY_MAX
-                {
-                    return false;
-                }
                 self.facility = facility;
             }
         }
         true
     }
+}
+
+/// The decimal number `value` reads as, when it is at most `max`.
+fn at_most<T: TryFrom<u64> + PartialOrd + Copy>(value: &str, max: T) -> Option<T>
+{
+    decimal(value)
+        .and_then(|n| T::try_from(n).ok())
+        .filter(|n| *n <= max)
 }
 
 /// The name of each level in the recipe syntax, by its `LEVEL_*` code: the
@@ -498,61 +593,72 @@ const LEVEL_NAMES: [&str; 8] = [
 /// at its longest value.
 pub const RENDERED_SETTINGS_MAX: usize = 160;
 
-/// The settings in the recipe syntax, every key given, so that
+/// The settings in the recipe syntax, every key the sink takes given, so that
 /// [`SinkSettings::parse_over`] reads them back to these settings over any
 /// settings of the same sink.
 impl fmt::Display for SinkSettings
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result
     {
-        let level = match self.level
+        let yes = |shown: bool| if shown { "yes" } else { "no" };
+        let mut first = true;
+        for key in Key::ALL
         {
-            None => "off",
-            Some(level) => usize::try_from(level)
-                .ok()
-                .and_then(|i| LEVEL_NAMES.get(i))
-                .copied()
-                .unwrap_or("info"),
-        };
-        let format = match self.format
-        {
-            Format::Console => "console",
-            Format::Rfc5424 => "rfc5424",
-        };
-        write!(f, "level={level},format={format},fields=")?;
-        for (i, field) in self.fields.as_slice().iter().enumerate()
-        {
-            if i > 0
+            if self.keys & key.bit() == 0
             {
-                f.write_str(":")?;
+                continue;
             }
-            f.write_str(field.key())?;
+            if !first
+            {
+                f.write_str(",")?;
+            }
+            first = false;
+            write!(f, "{}=", key.name())?;
+            match key
+            {
+                Key::Level => f.write_str(match self.level
+                {
+                    None => "off",
+                    Some(level) => usize::try_from(level)
+                        .ok()
+                        .and_then(|i| LEVEL_NAMES.get(i))
+                        .copied()
+                        .unwrap_or("info"),
+                })?,
+                Key::Format => f.write_str(match self.format
+                {
+                    Format::Console => "console",
+                    Format::Rfc5424 => "rfc5424",
+                })?,
+                Key::Fields =>
+                {
+                    for (i, field) in self.fields.as_slice().iter().enumerate()
+                    {
+                        if i > 0
+                        {
+                            f.write_str(":")?;
+                        }
+                        f.write_str(field.key())?;
+                    }
+                }
+                Key::Time => f.write_str(match self.time
+                {
+                    Time::Uptime => "uptime",
+                    Time::Wall => "wall",
+                })?,
+                Key::Pace => f.write_str(match self.pace
+                {
+                    Pace::Hold => "hold",
+                    Pace::Skip => "skip",
+                })?,
+                Key::Backlog => write!(f, "{}", self.backlog)?,
+                Key::Relayed => f.write_str(yes(self.relayed == Relayed::Show))?,
+                Key::Previous => f.write_str(yes(self.previous == Previous::Show))?,
+                Key::Colour => f.write_str(yes(self.colour == Colour::On))?,
+                Key::Facility => write!(f, "{}", self.facility)?,
+            }
         }
-        let time = match self.time
-        {
-            Time::Uptime => "uptime",
-            Time::Wall => "wall",
-        };
-        let pace = match self.pace
-        {
-            Pace::Hold => "hold",
-            Pace::Skip => "skip",
-        };
-        let relayed = match self.relayed
-        {
-            Relayed::Show => "yes",
-            Relayed::Pass => "no",
-        };
-        let colour = match self.colour
-        {
-            Colour::On => "yes",
-            Colour::Off => "no",
-        };
-        write!(
-            f,
-            ",time={time},pace={pace},backlog={},relayed={relayed},colour={colour},facility={}",
-            self.backlog, self.facility
-        )
+        Ok(())
     }
 }
 
@@ -588,31 +694,55 @@ enum Key
     Pace,
     Backlog,
     Relayed,
+    Previous,
     Colour,
     Facility,
 }
 
 impl Key
 {
+    /// Every key, in the order `Display` writes them.
+    const ALL: [Self; 10] = [
+        Self::Level,
+        Self::Format,
+        Self::Fields,
+        Self::Time,
+        Self::Pace,
+        Self::Backlog,
+        Self::Relayed,
+        Self::Previous,
+        Self::Colour,
+        Self::Facility,
+    ];
+
+    /// The bits of every key.
+    const ALL_BITS: u16 = (1 << 10) - 1;
+
+    /// The key's name in the recipe syntax.
+    const fn name(self) -> &'static str
+    {
+        match self
+        {
+            Self::Level => "level",
+            Self::Format => "format",
+            Self::Fields => "fields",
+            Self::Time => "time",
+            Self::Pace => "pace",
+            Self::Backlog => "backlog",
+            Self::Relayed => "relayed",
+            Self::Previous => "previous",
+            Self::Colour => "colour",
+            Self::Facility => "facility",
+        }
+    }
+
     /// The key `key` names.
     fn of(key: &str) -> Option<Self>
     {
-        Some(match key
-        {
-            "level" => Self::Level,
-            "format" => Self::Format,
-            "fields" => Self::Fields,
-            "time" => Self::Time,
-            "pace" => Self::Pace,
-            "backlog" => Self::Backlog,
-            "relayed" => Self::Relayed,
-            "colour" => Self::Colour,
-            "facility" => Self::Facility,
-            _ => return None,
-        })
+        Self::ALL.into_iter().find(|k| k.name() == key)
     }
 
-    /// The key's bit in the set of keys a string has given.
+    /// The key's bit in a set of keys.
     const fn bit(self) -> u16
     {
         match self
@@ -626,6 +756,7 @@ impl Key
             Self::Colour => 1 << 6,
             Self::Facility => 1 << 7,
             Self::Time => 1 << 8,
+            Self::Previous => 1 << 9,
         }
     }
 }
@@ -733,7 +864,7 @@ mod tests
     {
         let s = serial(
             "level=warn,format=rfc5424,fields=msg:name,pace=skip,backlog=256,\
-             relayed=yes,colour=no,facility=23,time=wall",
+             relayed=yes,colour=no,facility=23,time=wall,previous=no",
         )
         .unwrap();
         assert_eq!(s.level, Some(LEVEL_WARN));
@@ -745,6 +876,7 @@ mod tests
         assert_eq!(s.colour, Colour::Off);
         assert_eq!(s.facility, 23);
         assert_eq!(s.time, Time::Wall);
+        assert_eq!(s.previous, Previous::Pass);
         assert_eq!(serial("time=uptime").unwrap().time, Time::Uptime);
     }
 
@@ -800,11 +932,78 @@ mod tests
     fn a_relayed_entry_is_shown_only_by_a_sink_that_shows_them()
     {
         let serial = SinkKind::Serial.defaults();
-        assert!(serial.shows(LEVEL_INFO, false));
-        assert!(!serial.shows(LEVEL_INFO, true));
+        assert!(serial.shows(LEVEL_INFO, Origin::Live));
+        assert!(!serial.shows(LEVEL_INFO, Origin::Relayed));
         let fb = SinkKind::Framebuffer.defaults();
-        assert!(fb.shows(LEVEL_CRITICAL, true));
-        assert!(!fb.shows(LEVEL_ERROR, true));
+        assert!(fb.shows(LEVEL_CRITICAL, Origin::Relayed));
+        assert!(!fb.shows(LEVEL_ERROR, Origin::Relayed));
+    }
+
+    // Defect caught: the previous boot's entries hidden from serial, which
+    // is where they are read after a crash, shown on the framebuffer of a
+    // healthy boot, or written back to the persistent store, which would
+    // carry them into every later boot.
+    #[test]
+    fn a_previous_entry_is_shown_only_by_a_sink_that_shows_them()
+    {
+        let defaults = SinkKind::Serial.defaults();
+        assert!(defaults.shows(LEVEL_INFO, Origin::Previous));
+        assert!(!defaults.shows(LEVEL_DEBUG, Origin::Previous));
+        assert!(
+            !serial("previous=no")
+                .unwrap()
+                .shows(LEVEL_INFO, Origin::Previous)
+        );
+        let fb = SinkKind::Framebuffer.defaults();
+        assert!(!fb.shows(LEVEL_EMERGENCY, Origin::Previous));
+        assert!(!fb.walks(LEVEL_INFO, Origin::Previous));
+        let pstore = SinkKind::Pstore.defaults();
+        assert!(!pstore.shows(LEVEL_EMERGENCY, Origin::Previous));
+        assert!(pstore.shows(LEVEL_DEBUG, Origin::Live));
+        assert!(pstore.shows(LEVEL_DEBUG, Origin::Relayed));
+    }
+
+    // Defect caught: an origin code read as another origin, so a previous
+    // boot's entry renders as this boot's.
+    #[test]
+    fn an_origin_round_trips_its_code()
+    {
+        for origin in [Origin::Live, Origin::Relayed, Origin::Previous]
+        {
+            assert_eq!(Origin::of_wire(origin.wire()), Some(origin));
+        }
+        assert_eq!(Origin::of_wire(3), None);
+    }
+
+    // Defect caught: the persistent store given a key it does not act on, so
+    // a recipe sets something that does nothing, or its settings listed with
+    // keys `SINK_SET` then refuses.
+    #[test]
+    fn the_persistent_store_takes_its_level_and_relayed_alone()
+    {
+        let pstore = SinkKind::Pstore.defaults();
+        assert_eq!(pstore.to_string(), "level=debug,relayed=yes");
+        let set = pstore
+            .parse_over(SinkKind::Pstore, "level=warn,relayed=no")
+            .unwrap();
+        assert_eq!((set.level, set.relayed), (Some(LEVEL_WARN), Relayed::Pass));
+        assert_eq!(
+            pstore.parse_over(SinkKind::Pstore, &set.to_string()),
+            Ok(set)
+        );
+        for key in [
+            "format", "fields", "time", "pace", "backlog", "previous", "colour", "facility",
+        ]
+        {
+            let text = format!("{key}=no");
+            assert_eq!(
+                pstore.parse_over(SinkKind::Pstore, &text),
+                Err(SettingsError::UnknownKey(key)),
+                "{text}"
+            );
+        }
+        assert!(!text_holds(&pstore.to_string()));
+        assert_eq!(SinkKind::Pstore.env_key(), "LOGD_SINK_PSTORE");
     }
 
     // Defect caught: the emergency walk writing an entry the sink showed, a
@@ -814,16 +1013,22 @@ mod tests
     fn the_emergency_walk_takes_what_info_shows_and_the_level_hides()
     {
         let fb = SinkKind::Framebuffer.defaults();
-        assert!(fb.walks(LEVEL_INFO, false));
-        assert!(fb.walks(LEVEL_ERROR, true), "the framebuffer shows relayed");
-        assert!(!fb.walks(LEVEL_CRITICAL, false), "shown already");
-        assert!(!fb.walks(LEVEL_DEBUG, false));
+        assert!(fb.walks(LEVEL_INFO, Origin::Live));
+        assert!(
+            fb.walks(LEVEL_ERROR, Origin::Relayed),
+            "the framebuffer shows relayed"
+        );
+        assert!(!fb.walks(LEVEL_CRITICAL, Origin::Live), "shown already");
+        assert!(!fb.walks(LEVEL_DEBUG, Origin::Live));
         let warn = serial("level=warn,backlog=8").unwrap();
-        assert!(warn.walks(LEVEL_NOTICE, false));
-        assert!(!warn.walks(LEVEL_NOTICE, true), "init-logd wrote it");
-        assert!(!warn.walks(LEVEL_WARN, false));
+        assert!(warn.walks(LEVEL_NOTICE, Origin::Live));
+        assert!(
+            !warn.walks(LEVEL_NOTICE, Origin::Relayed),
+            "init-logd wrote it"
+        );
+        assert!(!warn.walks(LEVEL_WARN, Origin::Live));
         let off = serial("level=off").unwrap();
-        assert!(off.walks(LEVEL_INFO, false));
+        assert!(off.walks(LEVEL_INFO, Origin::Live));
     }
 
     // Defect caught: a malformed string half applied, or applied at all, or
@@ -848,6 +1053,7 @@ mod tests
             ("backlog=-1", "backlog", "-1"),
             ("backlog=", "backlog", ""),
             ("relayed=maybe", "relayed", "maybe"),
+            ("previous=1", "previous", "1"),
             ("facility=24", "facility", "24"),
             ("facility=+3", "facility", "+3"),
             ("time=utc", "time", "utc"),
@@ -953,6 +1159,12 @@ mod tests
             SinkKind::Serial.defaults(),
             SinkKind::Framebuffer.defaults(),
         ];
+        assert!(
+            SinkKind::Serial
+                .defaults()
+                .to_string()
+                .contains(",previous=yes,")
+        );
         for (kind, text) in [
             (
                 SinkKind::Serial,
@@ -999,6 +1211,7 @@ mod tests
             fields: Fields::parse("procid:host:level:name:time:msg").unwrap(),
             backlog: BACKLOG_MAX,
             relayed: Relayed::Show,
+            previous: Previous::Show,
             colour: Colour::On,
             facility: FACILITY_MAX,
             ..SinkKind::Framebuffer.defaults()

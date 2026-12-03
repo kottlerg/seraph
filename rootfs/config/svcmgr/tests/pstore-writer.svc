@@ -1,0 +1,16 @@
+# /tests/svctest pstore-writer — the pstore-logd case's fixture.
+#
+# Recipe lives under /config/svcmgr/tests/, which svcmgr does NOT scan.
+# The pstore-logd case stages it into /config/svcmgr/services/ for its one
+# QEMU, whose boots it judges across a kernel fault and a warm reset.
+# svctest's pstore-writer role reads logd's slot table through logd.query:
+# with no slot of the previous boot it logs its marked lines and exits; with
+# one it sends pwrmgr REBOOT through pwrmgr.shutdown, the
+# SHUTDOWN_AUTHORITY-tokened SEND, an orderly end that clears logd's
+# persistent store. See xtask/README.md § The `pstore-logd` case.
+binary    = /tests/svctest
+argv      = svctest pstore-writer
+restart   = never
+critical  = no
+namespace = none
+seed      = pwrmgr.shutdown logd.query

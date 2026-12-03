@@ -305,6 +305,7 @@ dependencies = [
  "hwrng-protocol",
  "init-protocol",
  "ipc",
+ "logd-codec",
  "namespace-protocol",
  "objsig",
  "storage-statement",

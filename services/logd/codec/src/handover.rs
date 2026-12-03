@@ -119,10 +119,12 @@ pub fn unserved_reply(msg: &IpcMessage) -> IpcMessage
             {
                 return ipc::log_flush::refusal(FLUSH_DENIED);
             }
+            // init-logd holds no persistent store, so an orderly end clears
+            // nothing here and a resume reopens nothing.
             match ipc::log_flush::decode_request(msg)
             {
-                Ok(token) => FlushAnswer::Flushed {
-                    token: token.unwrap_or(0),
+                Ok(request) => FlushAnswer::Flushed {
+                    token: request.token.unwrap_or(0),
                 }
                 .reply(),
                 Err(status) => ipc::log_flush::refusal(status),
@@ -745,26 +747,38 @@ mod tests
     #[test]
     fn init_logd_answers_an_authorised_flush_flushed()
     {
-        use ipc::log_flush::{FLUSH_DENIED, FLUSH_VERSION_MISMATCH, FlushAnswer, request};
+        use ipc::log_flush::{
+            FLUSH_DENIED, FLUSH_INVALID, FLUSH_VERSION_MISMATCH, Flush, FlushAnswer, request,
+        };
         use ipc::log_labels::{LOG_FLUSH, LOG_FLUSH_AUTHORITY, LOG_QUERY_AUTHORITY};
 
-        let reply = super::unserved_reply(&badged(request(None), LOG_FLUSH_AUTHORITY));
-        assert_eq!(
-            FlushAnswer::decode(&reply),
-            Ok(FlushAnswer::Flushed { token: 0 })
-        );
-        let reply = super::unserved_reply(&badged(request(Some(7)), LOG_FLUSH_AUTHORITY));
-        assert_eq!(
-            FlushAnswer::decode(&reply),
-            Ok(FlushAnswer::Flushed { token: 7 })
-        );
-        let reply = super::unserved_reply(&badged(request(None), LOG_QUERY_AUTHORITY));
+        for kind in [Flush::Barrier, Flush::OrderlyEnd, Flush::Resume]
+        {
+            let reply = super::unserved_reply(&badged(request(None, kind), LOG_FLUSH_AUTHORITY));
+            assert_eq!(
+                FlushAnswer::decode(&reply),
+                Ok(FlushAnswer::Flushed { token: 0 })
+            );
+            let reply = super::unserved_reply(&badged(request(Some(7), kind), LOG_FLUSH_AUTHORITY));
+            assert_eq!(
+                FlushAnswer::decode(&reply),
+                Ok(FlushAnswer::Flushed { token: 7 })
+            );
+        }
+        let reply =
+            super::unserved_reply(&badged(request(None, Flush::Barrier), LOG_QUERY_AUTHORITY));
         assert_eq!(FlushAnswer::decode(&reply), Err(FLUSH_DENIED));
         let other = ipc::IpcMessage::builder(LOG_FLUSH)
             .word(0, u64::from(ipc::LOG_LABELS_VERSION) + 1)
             .build();
         let reply = super::unserved_reply(&badged(other, LOG_FLUSH_AUTHORITY));
         assert_eq!(FlushAnswer::decode(&reply), Err(FLUSH_VERSION_MISMATCH));
+        let unknown = ipc::IpcMessage::builder(LOG_FLUSH)
+            .word(0, u64::from(ipc::LOG_LABELS_VERSION))
+            .word(1, 8)
+            .build();
+        let reply = super::unserved_reply(&badged(unknown, LOG_FLUSH_AUTHORITY));
+        assert_eq!(FlushAnswer::decode(&reply), Err(FLUSH_INVALID));
     }
 
     /// Defect caught: a log sender's `HANDOVER_RELEASE` got the empty reply,

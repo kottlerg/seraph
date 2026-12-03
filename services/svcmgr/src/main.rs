@@ -31,8 +31,10 @@
 //! See `svcmgr/docs/ipc-interface.md` and `svcmgr/docs/restart-protocol.md`.
 
 /// std's `log!`, made under the deadline of the watch of a log-sink
-/// instance's start while it runs (`sink_bound::bounded`): every log call of
-/// svcmgr's goes through it.
+/// instance's start while it runs (`sink_bound::bounded`): every log call
+/// svcmgr's own code makes goes through it. The death set's and the receive
+/// guard's, made in libraries on svcmgr's thread, are wrapped where svcmgr
+/// calls them.
 macro_rules! log {
     ($($arg:tt)*) => {
         $crate::sink_bound::bounded(|| std::os::seraph::log!($($arg)*))
@@ -799,7 +801,7 @@ fn event_loop(
     // One guard covers both spin shapes: a failing wait_set_wait, and a
     // level-triggered wait set that keeps reporting ready while the recv in
     // dispatch_ipc keeps failing. Only a successful recv counts as progress.
-    let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
+    let mut guard = ipc::recv_guard::RecvGuard::new(sink_bound::log_recv_failure);
     // The reply of the request the last turn served. No reply rides the wait
     // set's wait, so a turn's last reply goes alone at the top of the next
     // pass, before its work and its wait (`Reply::in_wait_set`).
@@ -1184,7 +1186,7 @@ fn pressure_member(deaths: &death_set::DeathSet) -> u64
         crate::log!(warn: "no memory-pressure registration");
         return 0;
     };
-    if let Err(err) = deaths.add_member(notification, WS_BADGE_PRESSURE)
+    if let Err(err) = sink_bound::bounded(|| deaths.add_member(notification, WS_BADGE_PRESSURE))
     {
         crate::log!(
             warn: "memory-pressure Notification not added to the wait set, err={err}"
@@ -1209,7 +1211,7 @@ fn sink_open_member(deaths: &death_set::DeathSet) -> u64
         crate::log!(warn: "log-sink open Notification not created");
         return 0;
     };
-    if let Err(err) = deaths.add_member(notification, WS_BADGE_SINK_OPEN)
+    if let Err(err) = sink_bound::bounded(|| deaths.add_member(notification, WS_BADGE_SINK_OPEN))
     {
         crate::log!(
             warn: "log-sink open Notification not added to the wait set, err={err}"

@@ -14,6 +14,11 @@
 //! calls, the namespace walk and the create of a restart among them, keep
 //! their own bounds.
 //!
+//! Every log call svcmgr's own code makes goes through the crate's `log!`; the
+//! libraries that log on svcmgr's thread, the death set (`death_set::DeathSet`
+//! widening its wait set or creating a queue) and the receive guard's hook
+//! ([`log_recv_failure`]), are put under [`bounded`] where svcmgr calls them.
+//!
 //! The record of the running instance's start (`RestartCtx::sink_start`) is
 //! copied here, on svcmgr's thread, whenever it changes, so the crate's `log!`
 //! reads it at every call.
@@ -72,4 +77,11 @@ pub(crate) fn bounded<R>(log: impl FnOnce() -> R) -> R
         Some(deadline) => std::os::seraph::with_call_deadline(deadline, log),
         None => log(),
     }
+}
+
+/// The main loop's receive guard hook (`ipc::recv_guard::RecvGuard`):
+/// `recv_pool::log_recv_failure` under [`bounded`].
+pub(crate) fn log_recv_failure(stage: ipc::recv_guard::RecvFailureStage, err: i64)
+{
+    bounded(|| recv_pool::log_recv_failure(stage, err));
 }

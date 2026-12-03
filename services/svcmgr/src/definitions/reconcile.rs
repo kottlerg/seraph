@@ -693,10 +693,10 @@ fn bind_only(
     // A core member's observers are on the core-death queue, not svcmgr's.
     let core = svcmgr_defs::core_death_correlator(pending.name_str()).is_some();
     if !core
-        && ctx
-            .deaths
-            .bind_thread(pending.thread_cap, tag.correlator())
-            .is_err()
+        && crate::sink_bound::bounded(|| {
+            ctx.deaths.bind_thread(pending.thread_cap, tag.correlator())
+        })
+        .is_err()
     {
         // Recorded all the same: a revoked thread cap is a death the resync
         // after reconciliation routes.

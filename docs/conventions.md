@@ -661,11 +661,11 @@ the toolchain pin, the command that holds the Kani pin, the arguments Kani runs 
 of its output, and `kani.yml`, whose `prove` job runs that command and stores its pass. The
 workspace manifest and lock file count by each crate's share of them (the lock entries its build
 resolves, the manifest less its member lists), so a change to one proves only the crates whose share
-it changes. The other workflows decide whether a job runs, not what a harness proves, so they are
-inputs of every build but of no proof; a change to `build-test.yml`, which calls the `kani` jobs,
-also has them prove the crate with the fewest harnesses, past any pass stored for it, so the call is
-exercised. The `summary` job reports the run: it fails when a job failed or was cancelled, or was
-skipped although the change owed it.
+it changes, and those a source of whose closure reads it whole. The other workflows decide whether a
+job runs, not what a harness proves, so they are inputs of every build but of no proof; a change to
+`build-test.yml`, which calls the `kani` jobs, also has them prove the crate with the fewest
+harnesses, past any pass stored for it, so the call is exercised. The `summary` job reports the run:
+it fails when a job failed or was cancelled, or was skipped although the change owed it.
 
 The `kani-result` check gates a pull request on the bounded proofs of the crates the change can
 affect, not on the whole set, which burn-in checks against the stored passes and the release host

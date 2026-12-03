@@ -1794,12 +1794,12 @@ calls CI's `kani` jobs, also selects the crate with the fewest harnesses (the fi
 among equals), whose jobs `--skip-passed` keeps whatever passes are stored, so the call is
 exercised. The workspace `Cargo.lock` and `Cargo.toml` are inputs of every build that the command
 takes by each crate's share of them (below): a change to one selects each crate whose share of it
-differs between the merge base and the working tree. The change is taken from the merge base of
-`<COMMIT>` and `HEAD`, so a branch behind `<COMMIT>` is charged its own change alone. A package's
-build script, features and `cfg` settings lie in its directory or the workspace manifest, so a
-change to them selects it. A commit the
-checkout does not hold fails the command, so a shallow clone never narrows the run. With no crate
-affected the command verifies nothing and does not check the installed release.
+differs between the merge base and the working tree, and each crate a source of whose closure reads
+it, which takes it whole. The change is taken from the merge base of `<COMMIT>` and `HEAD`, so a
+branch behind `<COMMIT>` is charged its own change alone. A package's build script, features and
+`cfg` settings lie in its directory or the workspace manifest, so a change to them selects it. A
+commit the checkout does not hold fails the command, so a shallow clone never narrows the run. With
+no crate affected the command verifies nothing and does not check the installed release.
 
 It then checks that `cargo kani --version` names `KANI_VERSION`, and
 fails naming the install commands ([docs/build-system.md](../docs/build-system.md#toolchain)

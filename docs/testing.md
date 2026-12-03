@@ -2734,19 +2734,20 @@ configuration, the toolchain pin, the command's own source, which holds the Kani
 and the judge, and `kani.yml`, whose `prove` job runs the command and stores its pass, Stored passes
 below). The workspace manifest and lock file count by each crate's share of them: a change to one
 selects the crates whose share it changes (a lock entry their builds resolve, or a line of the
-manifest other than its member lists), and no other. A change to `build-test.yml`, which calls the
-jobs, also selects the crate with the fewest harnesses, whose jobs run past any stored pass, so the
-call is exercised. On a push to `master` the plan runs the same selection from the newest commit
-whose `master` run passed, so a harness a red or cancelled `master` run left unproven stays owed
-until a run proves it. A dispatch of `build-test.yml` selects from its `kani-since` input, and
-`burnin.yml` and a dispatch without that input select every crate. The plan gives one `prove` job to
-each crate it selects, or to each shard of a crate split below, and none to a crate it does not
-select: a run that selects none runs no `prove` job and says so in a notice. The `kani-result` job
-runs in every run and judges them: it fails when the plan failed, or a `prove` job failed, ran past
-its timeout or was cancelled, so it can be a required check, which a matrix job that runs only when
-owed cannot be. A pull request is gated on the proofs of the crates its change can affect. Burn-in
-runs every job of the whole set that no stored pass covers, and the release host runs prove the
-whole set past every stored pass (§ Coverage tiers;
+manifest other than its member lists), and the crates a source of whose closure reads the file
+(`include!`, `include_str!`, `include_bytes!` or `#[path]`), which take it whole, and no other. A
+change to `build-test.yml`, which calls the jobs, also selects the crate with the fewest harnesses,
+whose jobs run past any stored pass, so the call is exercised. On a push to `master` the plan runs
+the same selection from the newest commit whose `master` run passed, so a harness a red or cancelled
+`master` run left unproven stays owed until a run proves it. A dispatch of `build-test.yml` selects
+from its `kani-since` input, and `burnin.yml` and a dispatch without that input select every crate.
+The plan gives one `prove` job to each crate it selects, or to each shard of a crate split below,
+and none to a crate it does not select: a run that selects none runs no `prove` job and says so in a
+notice. The `kani-result` job runs in every run and judges them: it fails when the plan failed, or a
+`prove` job failed, ran past its timeout or was cancelled, so it can be a required check, which a
+matrix job that runs only when owed cannot be. A pull request is gated on the proofs of the crates
+its change can affect. Burn-in runs every job of the whole set that no stored pass covers, and the
+release host runs prove the whole set past every stored pass (§ Coverage tiers;
 [conventions.md](conventions.md#release-production) § Release Production), so a change the selection
 or a key missed is found before a tag.
 
@@ -2771,24 +2772,24 @@ the memory limit, and the path and content of each input of the crate's verifica
 file whose change selects the crate (Where the proofs run above, by the same test the selection
 applies, which a host test checks file by file over the tree), so the workspace manifest, lock file,
 Cargo configuration and toolchain pin, the command's own source and `kani.yml` among them, the
-manifest and the lock file by the crate's share of them in place of their content
+manifest and the lock file by the crate's share of them in place of their content, save one a source
+of the crate's closure reads, which enters whole
 ([xtask/README.md](../xtask/README.md#cargo-xtask-kani) § `cargo xtask kani` says what a share
 holds; a host test checks that the lock share holds every package Cargo resolves for the crate). A
 `prove` job in which every harness of its shard passed, in the job or in a stored part below, and no
-other ran, writes the key's record
-(`cargo xtask kani --pass-record`) and uploads it as the workflow artifact `kani-pass-<key>`, whose
-content gives the key's fields, the run, its head and each harness's time to whoever audits the
-pass; a job that failed, ran past a limit or its timeout, or was cancelled stores no pass, and one
-that judged other harnesses than its shard's fails. The plan (`--skip-passed`) asks GitHub for the
-artifacts of exactly that name, one request a job, and takes a pass only from one that has not
-expired and that a run of this repository made, its head repository the repository itself: a fork's
-run, which can upload an artifact of any name, never counts. A job a pass covers runs no `prove`
-job, and the plan's log names its pass and the run that proved it. A pass is found by its name from
-any run, so every CI run respects the stored passes: a pull request's, a push to `master`, burn-in
-on a tag, and a dispatch. The `kani-prove-all` input of a dispatch of `build-test.yml` or
-`burnin.yml` proves every job the plan selects, stored passes or not. The jobs of the crate a change
-to `build-test.yml` selects for having the fewest harnesses (above) run whatever passes are stored,
-since that workflow is no input of the key.
+other ran, writes the key's record (`cargo xtask kani --pass-record`) and uploads it as the workflow
+artifact `kani-pass-<key>`, whose content gives the key's fields, the run, its head and each
+harness's time to whoever audits the pass; a job that failed, ran past a limit or its timeout, or
+was cancelled stores no pass, and one that judged other harnesses than its shard's fails. The plan
+(`--skip-passed`) asks GitHub for the artifacts of exactly that name, one request a job, and takes a
+pass only from one that has not expired and that a run of this repository made, its head repository
+the repository itself: a fork's run, which can upload an artifact of any name, never counts. A job a
+pass covers runs no `prove` job, and the plan's log names its pass and the run that proved it. A
+pass is found by its name from any run, so every CI run respects the stored passes: a pull
+request's, a push to `master`, burn-in on a tag, and a dispatch. The `kani-prove-all` input of a
+dispatch of `build-test.yml` or `burnin.yml` proves every job the plan selects, stored passes or
+not. The jobs of the crate a change to `build-test.yml` selects for having the fewest harnesses
+(above) run whatever passes are stored, since that workflow is no input of the key.
 
 A pass is kept 90 days, the longest GitHub keeps an artifact of a public repository, and a run that
 uses it does not store it again: each job in use is proved again once a quarter, when its pass

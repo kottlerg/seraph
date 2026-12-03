@@ -25,8 +25,10 @@ use svcmgr_defs::sink_watch::KillLines;
 use crate::registry_lookup_derived;
 
 /// Write `lines` as `how` says: logged ([`log_bounded`]) while init-logd
-/// still serves the log endpoint, printed ([`print`]) otherwise. Either way
-/// they take no longer than `PRINT_BOUND_MS`, which the hung log sink's kill
+/// still serves the log endpoint, printed ([`print`]) when no init-logd is
+/// beside the log sink, and not at all for `KillLines::Held`, whose lines
+/// go with a later write. Either way they take no longer than
+/// `PRINT_BOUND_MS`, which the hung log sink's kill
 /// counts (`svcmgr_defs::sink_watch::SINK_START_CAP_MS`).
 pub(crate) fn write<'a>(
     how: KillLines,
@@ -39,6 +41,8 @@ pub(crate) fn write<'a>(
     {
         KillLines::Logged => log_bounded(lines),
         KillLines::Printed => print(registry, ipc_buf, lines),
+        KillLines::Held =>
+        {}
     }
 }
 

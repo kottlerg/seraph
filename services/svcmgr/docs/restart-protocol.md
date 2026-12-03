@@ -689,14 +689,19 @@ while svcmgr was busy counts and moves the deadline. When none did:
 1. svcmgr writes `log sink hung: <name> reached=<step> after=<ms> ms` at error, `<step>` the last
    step it read and `<ms>` the time since `START_PROCESS`, unless its report already named the
    step, then the held lines the instance still owes (§ Supervision hierarchy). It writes first,
-   since the destroy takes the instance's retained lines with it. An instance of kind `launch` or
-   `handover-restart` killed at `created` or `round` has not begun its handover, so init-logd
-   still serves the log endpoint and is the UART's only userspace writer: svcmgr logs the lines,
-   which init-logd takes at once. Otherwise it prints them on the serial driver (§ Log sink start
-   and emergency print): an instance of kind `restart` has no init-logd beside it, and from the
-   owner step on the handover may already have released init-logd, so a log call could wait on an
-   endpoint no one drains (`svcmgr_defs::sink_watch::kill_lines`). Logged, the lines' calls are
-   bounded together by `PRINT_BOUND_MS`, as the print is.
+   since the destroy takes the instance's retained lines with it. How it writes them follows the
+   UART's writer (`svcmgr_defs::sink_watch::kill_lines`):
+   - An instance of kind `launch` or `handover-restart` killed at `created` or `round` has not
+     begun its handover, so init-logd still serves the log endpoint and is the UART's only
+     userspace writer: svcmgr logs the lines, which init-logd takes at once, their calls bounded
+     together by `PRINT_BOUND_MS`, as the print is.
+   - Such an instance killed at `owner` may be inside its handover, with init-logd released or
+     not: a log call could go to an endpoint no one drains, and a print could land beside
+     init-logd's lines. svcmgr writes nothing at the kill; the hang goes with the held lines of
+     the death the destroy routes (step 3), or with the down lines (step 4).
+   - Otherwise svcmgr prints them on the serial driver (§ Log sink start and emergency print): an
+     instance of kind `restart` has no init-logd beside it, and one at `writers` follows
+     init-logd's acknowledged release.
 2. When the instance's death is already posted, svcmgr routes it as any death. Otherwise, while
    memmgr and procmgr are alive as far as svcmgr knows, it sends `DESTROY_PROCESS` on the
    instance's process handle, bounded by `SINK_DESTROY_BOUND_MS` (2000 ms)
@@ -704,12 +709,17 @@ while svcmgr was busy counts and moves the deadline. When none did:
 3. **Answered:** svcmgr routes the death as `EXIT_KILLED` through the decision tree (§ Decision
    tree), charged to the restart budget as any death. The death's held lines start with the hang,
    `log sink hung: <name> reached=<step> after=<ms> ms destroy=<ms> ms`, the last field the
-   destroy's time.
+   destroy's time. After a kill at `owner` they are the hang's only write. When the next instance
+   has a handover source they are logged at once, and lost in the one case where init-logd has
+   exited on its release while procmgr does not yet report init reaped
+   (`svcmgr_defs::log_sink_handover_owed`).
 4. **Unanswered, refused, or not made:** the log sink ends down at once, with the reason
    `restart of <name> given up: destroy unanswered` (or `destroy refused`) at warn after the
    hang line, and the down lines of § Log sink start and emergency print. svcmgr makes no further
    call to procmgr on that path, since the next instance's create is a call to the same procmgr: it
-   writes the lines as it wrote the hang, logged or printed, without the `QUERY_INIT_REAP` query.
+   writes the lines as it wrote the hang, logged or printed, and logs them after a kill at `owner`
+   (`sink_watch::not_destroyed_lines`), without the `QUERY_INIT_REAP` query: init-logd takes them
+   when it still serves, and they are lost when the handover released it.
    A `critical = yes` sink then starts the graceful shutdown.
 
 **Counting.** A kill is a death, and the protocol gains no rule for it. From one hung instance's

@@ -979,7 +979,9 @@ fn write_sink_lines(
 /// (`services/svcmgr/docs/restart-protocol.md` § Hung log sink): write the
 /// hang first when the report was not made, since the destroy takes
 /// the instance's retained lines with it, logged while init-logd still serves
-/// the log endpoint (`kill_lines`) and printed otherwise; then, when the
+/// the log endpoint and printed when no init-logd is beside the instance, or
+/// written later, with the death's held lines or its down lines, when its
+/// handover may be under way (`kill_lines`); then, when the
 /// kernel already shows
 /// the instance dead, route that death; otherwise destroy it, bounded
 /// (`restart::kill_hung_sink`), the call made only while memmgr and procmgr
@@ -994,7 +996,9 @@ fn kill_hung_sink(state: &mut SvcmgrState, ctx: &restart::RestartCtx, kill: Kill
     let lines = ctx.sink_start.get().map_or(KillLines::Printed, |start| {
         kill_lines(start.kind(), hang.reached)
     });
-    if print
+    // A kill whose lines are held writes nothing: the hang goes with the
+    // held lines of the death it routes, or with its down lines.
+    if print && lines != KillLines::Held
     {
         write_sink_lines(state, ctx, lines, |service| {
             Line::Hung(HungLine { service, hang })

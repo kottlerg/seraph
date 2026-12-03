@@ -120,29 +120,60 @@ pub enum KillLines
     Logged,
     /// Printed on the serial driver (`crate::emergency`).
     Printed,
+    /// Not written at the kill: the hang goes with the held lines of the
+    /// death the kill routes (`crate::held_lines::HeldLines::hang`), which
+    /// svcmgr writes where the log endpoint's receiver is known. Its down
+    /// lines, when the destroy is not made or not answered and there is no
+    /// death to route, go as [`not_destroyed_lines`] says.
+    Held,
 }
 
 /// How svcmgr writes the lines of a hung instance's kill (its hang line, and
-/// its down lines when its destroy is not made or not answered): logged only
-/// for an instance with a handover source ([`Kind::receives_before_gate`])
-/// killed before its owner bit, and printed on the serial driver
-/// (`crate::emergency`) otherwise. Its handover has not begun, so init-logd still
-/// serves the log endpoint and is the UART's only userspace writer
+/// its down lines when its destroy is not made or not answered):
+///
+/// - [`KillLines::Logged`] for an instance with a handover source
+///   ([`Kind::receives_before_gate`]) killed before its owner bit.
+/// - [`KillLines::Held`] for such an instance killed after its owner bit
+///   and before its writers opened, since its handover may or may not have
+///   released init-logd.
+/// - [`KillLines::Printed`] for every other: an instance of kind
+///   [`Kind::Restart`], with no init-logd beside it, and one whose writers
+///   opened, after init-logd acknowledged its release.
+///
+/// Before its owner bit an instance has not begun its handover, so init-logd
+/// still serves the log endpoint and is the UART's only userspace writer
 /// (`docs/console-model.md` § Ownership across the boot lifecycle): it takes
-/// the lines at once and writes them whole. From the owner bit on, the
-/// handover may have released init-logd, and a log call could wait out its
-/// bound on an endpoint no one drains and be dropped, so svcmgr prints, as
-/// for an instance with no handover source.
+/// the lines at once and writes them whole. Between its owner bit and its
+/// writers a log call could go to an endpoint no one drains, and a print
+/// could land beside init-logd's lines, so the kill writes neither.
 #[must_use]
 pub const fn kill_lines(kind: Kind, reached: Reached) -> KillLines
 {
-    if kind.receives_before_gate() && matches!(reached, Reached::Created | Reached::Round)
+    if !kind.receives_before_gate()
     {
-        KillLines::Logged
+        return KillLines::Printed;
     }
-    else
+    match reached
     {
-        KillLines::Printed
+        Reached::Created | Reached::Round => KillLines::Logged,
+        Reached::Owner => KillLines::Held,
+        Reached::Writers | Reached::Gate => KillLines::Printed,
+    }
+}
+
+/// How svcmgr writes the down lines of a kill written as `kill` says when
+/// its destroy is not made or not answered, so that the log sink ends down
+/// with no death to route and no question to procmgr: as the kill's, and for
+/// [`KillLines::Held`], with no later delivery left, logged: init-logd
+/// takes them when it still serves, and they are dropped when its handover
+/// released it.
+#[must_use]
+pub const fn not_destroyed_lines(kill: KillLines) -> KillLines
+{
+    match kill
+    {
+        KillLines::Logged | KillLines::Held => KillLines::Logged,
+        KillLines::Printed => KillLines::Printed,
     }
 }
 
@@ -1115,13 +1146,13 @@ mod tests
     }
 
     #[test]
-    fn a_hang_is_logged_only_while_init_logd_serves()
+    fn a_kill_writes_its_lines_only_where_their_writer_is_known()
     {
         for kind in [Kind::Launch, Kind::HandoverRestart]
         {
             assert_eq!(kill_lines(kind, Reached::Created), KillLines::Logged);
             assert_eq!(kill_lines(kind, Reached::Round), KillLines::Logged);
-            assert_eq!(kill_lines(kind, Reached::Owner), KillLines::Printed);
+            assert_eq!(kill_lines(kind, Reached::Owner), KillLines::Held);
             assert_eq!(kill_lines(kind, Reached::Writers), KillLines::Printed);
         }
         for reached in [
@@ -1133,6 +1164,40 @@ mod tests
         {
             assert_eq!(kill_lines(Kind::Restart, reached), KillLines::Printed);
         }
+    }
+
+    // At the owner step the kill writes nothing. An answered destroy routes a
+    // death whose held lines open with the hang; one not made or not answered
+    // ends the log sink down with its down lines written at once.
+    #[test]
+    fn a_hang_at_the_owner_step_goes_with_the_held_lines_or_the_down_lines()
+    {
+        use crate::held_lines::{HeldLines, Line};
+
+        for kind in [Kind::Launch, Kind::HandoverRestart]
+        {
+            let kill = kill_lines(kind, Reached::Owner);
+            assert_eq!(kill, KillLines::Held);
+
+            let hang = Hang {
+                reached: Reached::Owner,
+                after_ms: 12_001,
+                destroy_ms: Some(3),
+            };
+            let held = HeldLines {
+                hang: Some(hang),
+                routed_reason: syscall_abi::EXIT_KILLED,
+                bootstrap_deaths: 0,
+                last_reason: syscall_abi::EXIT_KILLED,
+                waited: None,
+            };
+            let first = held.restarted("logd", 1).next();
+            assert!(matches!(first, Some(Line::Hung(HungLine { hang: h, .. })) if h == hang));
+
+            assert_eq!(not_destroyed_lines(kill), KillLines::Logged);
+        }
+        assert_eq!(not_destroyed_lines(KillLines::Logged), KillLines::Logged);
+        assert_eq!(not_destroyed_lines(KillLines::Printed), KillLines::Printed);
     }
 
     #[test]

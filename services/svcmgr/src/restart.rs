@@ -35,6 +35,7 @@ use svcmgr_defs::held_lines::{Down, HeldLines, Line, Service, SinkHeld};
 use svcmgr_defs::memory_wait::{CreateFailure, MemoryWait, MemoryWaits, Refused, Retry, WaitPath};
 use svcmgr_defs::sink_watch::{
     Destroy, Hang, HungLine, KillLines, Killed, Kind, SINK_DESTROY_BOUND_MS, SinkStart, kill_lines,
+    not_destroyed_lines,
 };
 use syscall_abi::SyscallError;
 
@@ -1070,7 +1071,8 @@ pub(crate) fn log_line(line: &Line<'_>)
 /// no log sink will take a line, and it prints them on the serial driver
 /// itself (`crate::emergency`). After a kill whose destroy procmgr did not
 /// answer or refused (`Down::NotDestroyed`) it asks procmgr nothing: it
-/// writes them as it wrote the kill's ([`RestartCtx::sink_kill_lines`]).
+/// writes them as the kill's lines say
+/// (`svcmgr_defs::sink_watch::not_destroyed_lines`).
 fn permanent_death_outcome(
     svc: &ServiceEntry,
     ctx: &RestartCtx,
@@ -1089,12 +1091,13 @@ fn permanent_death_outcome(
     {
         (DeathLines::Written, _) => log_line(&down.last_line(service_of(svc))),
         // A procmgr that did not destroy a hung log-sink instance is not
-        // called again, so the lines go as the kill's went
-        // (`RestartCtx::sink_kill_lines`), with no question to procmgr.
+        // called again, so the lines go as the kill's say
+        // (`svcmgr_defs::sink_watch::not_destroyed_lines`), with no question
+        // to procmgr.
         (DeathLines::Held, Down::NotDestroyed { .. }) =>
         {
             crate::emergency::write(
-                ctx.sink_kill_lines.get(),
+                not_destroyed_lines(ctx.sink_kill_lines.get()),
                 registry,
                 ctx.ipc_buf,
                 held_lines(),
@@ -1319,8 +1322,8 @@ pub(crate) fn kill_hung_sink(
 /// End the log sink down after a kill procmgr did not answer or refused
 /// ([`kill_hung_sink`]): the entry inactive, its instance released with no
 /// call to procmgr (its process handle is already released), and the held
-/// lines of the kill, its hang first, written with `down`'s: logged when the
-/// kill's lines were, printed otherwise ([`permanent_death_outcome`]).
+/// lines of the kill, its hang first, written with `down`'s as the kill's
+/// lines say ([`permanent_death_outcome`]).
 pub(crate) fn hung_sink_down(
     svc: &mut ServiceEntry,
     ctx: &RestartCtx,

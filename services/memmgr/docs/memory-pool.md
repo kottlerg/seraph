@@ -595,7 +595,15 @@ under the faulting process's stripe alone, the chunk pinned against eviction. `M
 [#1859](https://github.com/kottlerg/seraph/issues/1859). `QUERY_POOL_STATUS` reports
 the contended takes of G and of the stripes and the spins they cost, and the restores and the time
 they held G, in `data[24]` to `data[29]` ([ipc-interface.md](ipc-interface.md) § Label 6), so a
-measurement shows what each lock costs.
+measurement shows what each lock costs. It reports every hold of G by kind too, in `data[31]` to
+`data[42]`: a fault's holds until its map, its hold after it, a cache refill's holds, and every
+other hold, each kind's count, and of a sample of them, one hold in 16 picked at random as it is
+taken, the count and the ticks of the holder's cycle counter they lasted, so a measurement shows
+which sections of the fault path hold G and for how long. Timing one hold in 16 costs the path a
+sixteenth of what timing each would: the two counter reads fall inside the hold, and at many CPUs
+G's holds are the path's serial part. Only a holder that excludes every other counts a hold, so
+the counts are written by one holder at a time and add no shared write that concurrent holders
+would contend for.
 
 ---
 
@@ -1561,7 +1569,8 @@ send ORs the bits into the Notification and never blocks, so no client can hold 
 yet taken coalesce: a registrant that wakes with its level bits knows the level changed at least
 once, perhaps back to where it was, and with its draw-room bits that the draw room opened, and reads
 the level and the draw room, which `QUERY_POOL_STATUS` returns in `data[7]` and `data[16]`. The
-host-tested `free-pool` module `pressure` chooses the bits (`PressureBits`). A send that
+draw room's closing is signalled to no one. The host-tested `free-pool` module `pressure` decides
+what a turn signals (`PressureState`) and chooses the bits (`PressureBits`). A send that
 fails, to a cap the client revoked, is dropped. The broadcast walks every record through the index,
 a cost paid only on such a change.
 

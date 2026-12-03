@@ -771,6 +771,7 @@ fn event_loop(
         master_log_source: caps.master_log_source,
         procmgr_death_auth_source: caps.procmgr_death_auth_source,
         kernel_log_source: caps.kernel_log_source,
+        pstore_memory_source: caps.pstore_memory_source,
         entropy_source: caps.entropy_source,
         pmu_source: core::cell::Cell::new(caps.pmu_source),
         core_death_queue,

@@ -25,10 +25,11 @@
 //! of an executable one, procmgr's snapshot of a live child, and what a mapped
 //! cache page reads across a forced unmount.
 //!
-//! Two roles are launched by svcmgr from a test recipe, not spawned by a
+//! Three roles are launched by svcmgr from a test recipe, not spawned by a
 //! phase, so each argv token must match its recipe's `argv`: `reboot`, from
-//! the `reboot` recipe the `shutdown` case's reboot boot stages, and
-//! `reserve-creator`, from the `reserve-creator` recipe
+//! the `reboot` recipe the `shutdown` case's reboot boot stages,
+//! `pstore-writer`, from the `pstore-writer` recipe the `pstore-logd` case
+//! stages, and `reserve-creator`, from the `reserve-creator` recipe
 //! (`rootfs/config/svcmgr/tests/`) that the `logd_reserve` phase uses.
 //!
 //! The child-mode function for each role lives in the phase module that
@@ -47,7 +48,7 @@ use crate::phases;
 /// The roles svcmgr launches from a test recipe, which can start before the
 /// harness itself (`svcmgr_defs::launch_order` starts a provider ahead of a
 /// pure consumer, such as svctest).
-const RECIPE_ROLES: [&str; 2] = ["reboot", "reserve-creator"];
+const RECIPE_ROLES: [&str; 3] = ["reboot", "reserve-creator", phases::pstore_writer::ROLE];
 
 /// The display name svctest registers with logd when run with `role` as
 /// argv[1]: a recipe role's own token, since it can start first and would
@@ -100,6 +101,7 @@ pub fn dispatch(role: &str)
     phases::swap_commit::reentry_main(role);
     phases::unmount::reentry_main(role);
     phases::pwrmgr::reentry_main(role);
+    phases::pstore_writer::reentry_main(role);
     phases::logd_restart::reentry_main(role);
     phases::logd_flood::reentry_main(role);
     phases::critical_creates::reentry_main(role);

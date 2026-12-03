@@ -30,6 +30,7 @@
 
 mod handover;
 mod internal;
+mod pstore;
 
 use core::cell::RefCell;
 use core::fmt::Write;
@@ -37,7 +38,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use death_set::OverflowWatch;
 use ipc::log_badges::LOG_BADGE_LOGD;
 use ipc::log_control::{SINK_SERVED, SINK_STALLED, SINK_UNSERVED, SetRequest, SinkView};
-use ipc::log_flush::{FLUSH_DENIED, FlushAnswer};
+use ipc::log_flush::{FLUSH_DENIED, Flush, FlushAnswer};
 use ipc::log_labels::{
     LOG_CONTROL_AUTHORITY, LOG_FLUSH, LOG_FLUSH_AUTHORITY, LOG_FOLLOW_AUTHORITY,
     LOG_QUERY_AUTHORITY, LOG_SUBSCRIBE, QUERY_HISTORY, QUERY_SLOTS, SINK_LIST, SINK_SET,
@@ -143,6 +144,10 @@ struct BootCaps
     /// open, and reads the step a start reached from the others. Zero signals
     /// nothing.
     sink_open: u64,
+    /// A `Memory` cap carrying Map and Write over the persistent-store
+    /// region, which logd keeps its ring in ([`pstore::start`]). Zero runs
+    /// no persistent-store sink.
+    pstore: u64,
 }
 
 fn bootstrap_caps(creator_endpoint: u64, ipc_buf: *mut u64) -> Option<BootCaps>
@@ -164,7 +169,8 @@ fn bootstrap_caps(creator_endpoint: u64, ipc_buf: *mut u64) -> Option<BootCaps>
         kernel_log,
         timed,
         sink_open,
-    ] = unsafe { ipc::bootstrap::request_slots::<8>(creator_endpoint, ipc_buf) }.ok()?;
+        pstore,
+    ] = unsafe { ipc::bootstrap::request_slots::<9>(creator_endpoint, ipc_buf) }.ok()?;
     if log_ep_recv == 0
     {
         return None;
@@ -178,6 +184,7 @@ fn bootstrap_caps(creator_endpoint: u64, ipc_buf: *mut u64) -> Option<BootCaps>
         kernel_log,
         timed,
         sink_open,
+        pstore,
     })
 }
 
@@ -323,13 +330,14 @@ fn main() -> !
         unsafe { handover::transfer(caps.log_ep_handover_send, ipc_buf, &mut table) };
         let _ = syscall::cap_delete(caps.log_ep_handover_send);
         let (slots, entries) = (table.slots.len(), table.history().len());
-        // The handover's entries go before logd's own lines, which are newer.
-        install_table(table);
+        // The handover's entries go before logd's own lines, which are newer,
+        // and the previous boot's after both, so serial, which passes the
+        // handover's, writes them.
+        let relayed_end = install_table(table);
         // Init-logd has acknowledged the release and writes no more (or no
         // release reached it, and holding longer would only lose the lines):
         // the sinks write the journal from here on.
-        let _ = owned(open_output);
-        signal_step(caps.sink_open, logd_codec::sink_open::CONSOLE_WRITERS_OPEN);
+        open_sinks(caps.pstore, relayed_end, caps.sink_open);
 
         let mut buf = SerialFmt::new();
         let _ = write!(
@@ -345,8 +353,7 @@ fn main() -> !
         // restart before that). Serve a fresh table; in-flight history from
         // the prior instance is not recoverable. No init-logd writes the UART,
         // so the sinks write at once.
-        let _ = owned(open_output);
-        signal_step(caps.sink_open, logd_codec::sink_open::CONSOLE_WRITERS_OPEN);
+        open_sinks(caps.pstore, 0, caps.sink_open);
         self_log("started (restart); no handover source, serving fresh");
     }
 
@@ -486,6 +493,12 @@ struct LogdState
     /// The badge of the calls logd's own threads make to the owner
     /// ([`internal`]); 0 when there are none.
     internal: u64,
+    /// The persistent-store sink; `None` when the boot has no region, or
+    /// logd could not map it ([`pstore::start`]).
+    pstore: Option<pstore::Sink>,
+    /// The persistent-store sink's settings (`LOGD_SINK_PSTORE`), kept
+    /// whether or not the sink runs, as `SINK_LIST` reports them.
+    pstore_settings: SinkSettings,
 }
 
 impl LogdState
@@ -512,6 +525,8 @@ impl LogdState
             klog_waits: false,
             resync_snapshot: Vec::new(),
             internal: 0,
+            pstore: None,
+            pstore_settings: SinkKind::Pstore.defaults(),
         };
         state.sync_marks();
         state
@@ -555,6 +570,7 @@ impl LogdState
             taken: cursor.taken,
             least,
             relayed: settings.relayed,
+            previous: settings.previous,
             pace: settings.pace,
         })
     }
@@ -579,10 +595,12 @@ impl LogdState
         self.retained();
     }
 
-    /// After an entry is retained: wake each writer told there was nothing to
-    /// write, and signal the subscribers.
+    /// After an entry is retained: write it to the persistent store, wake
+    /// each writer told there was nothing to write, and signal the
+    /// subscribers.
     fn retained(&mut self)
     {
+        pstore::write(self);
         self.wake_idle_writers();
         signal_subscribers(&self.subs);
     }
@@ -629,20 +647,29 @@ fn push_own(table: &mut SlotTable, level: u64, text: &[u8])
 /// one.
 fn load_settings()
 {
-    for sink in SINKS
+    let kinds = SINKS
+        .iter()
+        .map(|sink| (sink.kind, Some(sink.index)))
+        .chain([(SinkKind::Pstore, None)]);
+    for (kind, index) in kinds
     {
-        let key = sink.kind.env_key();
+        let key = kind.env_key();
         let Ok(text) = std::env::var(key)
         else
         {
             continue;
         };
-        match sink.kind.defaults().parse_over(sink.kind, &text)
+        match kind.defaults().parse_over(kind, &text)
         {
             Ok(settings) =>
             {
                 let _ = owned(|st| {
-                    if let Some(slot) = st.settings.get_mut(sink.index)
+                    let slot = match index
+                    {
+                        Some(index) => st.settings.get_mut(index),
+                        None => Some(&mut st.pstore_settings),
+                    };
+                    if let Some(slot) = slot
                     {
                         *slot = settings;
                     }
@@ -680,10 +707,11 @@ static HOST: OnceLock<HostName> = OnceLock::new();
 /// retained after its own ([`SlotTable::absorb`]). A sink that passes
 /// `relayed` entries starts after the handover's, every one of which
 /// init-logd wrote to its device: the `seq` gaps among them are lines
-/// init-logd evicted after writing them, not the sink's drops.
-fn install_table(table: SlotTable)
+/// init-logd evicted after writing them, not the sink's drops. Returns the
+/// `seq` after the handover's entries.
+fn install_table(table: SlotTable) -> u64
 {
-    let _ = owned(|st| {
+    owned(|st| {
         let relayed_end = table.history().next_seq();
         let earlier = core::mem::replace(&mut st.table, table);
         st.table.absorb(earlier);
@@ -698,7 +726,9 @@ fn install_table(table: SlotTable)
             }
         }
         st.sync_marks();
-    });
+        relayed_end
+    })
+    .unwrap_or(0)
 }
 
 /// The history's bounds for the machine's RAM, as memmgr reports it
@@ -1818,29 +1848,50 @@ fn answer_sink_list(st: &LogdState, msg: &IpcMessage) -> IpcMessage
         Ok(index) => index,
         Err(status) => return refusal(status),
     };
-    let Some(sink) = usize::try_from(index).ok().and_then(|i| SINKS.get(i))
+    let Ok(index) = usize::try_from(index)
     else
     {
         return ipc::log_control::list_end();
     };
-    let (Some(&settings), Some(&cursor)) =
-        (st.settings.get(sink.index), st.cursors.get(sink.index))
+    // The device sinks with writers, then the persistent store.
+    let row = if let Some(sink) = SINKS.get(index)
+    {
+        let (Some(&settings), Some(&cursor)) =
+            (st.settings.get(sink.index), st.cursors.get(sink.index))
+        else
+        {
+            return ipc::log_control::list_end();
+        };
+        (sink.state(), cursor.next, cursor.drops, sink.what, settings)
+    }
+    else if index == SINKS.len()
+    {
+        let (state, next, drops) = st.pstore.as_ref().map_or((SINK_UNSERVED, 0, 0), |sink| {
+            (SINK_SERVED, sink.next, sink.drops)
+        });
+        (state, next, drops, PSTORE_NAME, st.pstore_settings)
+    }
     else
     {
         return ipc::log_control::list_end();
     };
+    let (state, cursor, drops, what, settings) = row;
     let mut text = logd_codec::BoundedStr::<RENDERED_SETTINGS_MAX>::new();
     let _ = write!(text, "{settings}");
     let view = SinkView {
-        state: sink.state(),
-        cursor: cursor.next,
-        drops: cursor.drops,
-        name: sink.what.as_bytes(),
+        state,
+        cursor,
+        drops,
+        name: what.as_bytes(),
         settings: text.as_str().as_bytes(),
     };
-    let more = sink.index.saturating_add(1) < SINKS.len();
-    view.reply(more).unwrap_or_else(|| refusal(QUERY_INVALID))
+    view.reply(index < SINKS.len())
+        .unwrap_or_else(|| refusal(QUERY_INVALID))
 }
+
+/// The persistent-store sink's name in `SINK_LIST`, `SINK_SET` and logd's
+/// lines about it.
+const PSTORE_NAME: &str = "pstore";
 
 /// Answer a `SINK_SET` request (`services/logd/docs/ipc-interface.md`
 /// § Sink control): parse its settings string over the named sink's settings
@@ -1860,46 +1911,65 @@ fn answer_sink_set(st: &mut LogdState, msg: &IpcMessage) -> IpcMessage
         Ok(req) => req,
         Err(status) => return refusal(status),
     };
-    let Some(sink) = SINKS.iter().find(|s| s.what.as_bytes() == req.name)
-    else
-    {
-        return refusal(QUERY_NO_SINK);
-    };
     let Ok(text) = core::str::from_utf8(req.settings)
     else
     {
         return refusal(QUERY_INVALID);
     };
-    let Some(current) = st.settings.get_mut(sink.index)
-    else
+    let what = if req.name == PSTORE_NAME.as_bytes()
     {
-        return refusal(QUERY_NO_SINK);
-    };
-    let Ok(settings) = current.parse_over(sink.kind, text)
-    else
-    {
-        return refusal(QUERY_INVALID);
-    };
-    let turned_on = current.level.is_none() && settings.level.is_some();
-    *current = settings;
-    if turned_on
-    {
-        st.start_at_newest(sink.index);
+        let Ok(settings) = st.pstore_settings.parse_over(SinkKind::Pstore, text)
+        else
+        {
+            return refusal(QUERY_INVALID);
+        };
+        // A sink turned on starts after the newest entry, as a device
+        // sink does ([`LogdState::start_at_newest`]); an `off` one already
+        // follows it ([`pstore::write`]).
+        st.pstore_settings = settings;
+        PSTORE_NAME
     }
-    st.sync_marks();
-    st.wake_idle_writers();
-    st.progressed();
+    else
+    {
+        let Some(sink) = SINKS.iter().find(|s| s.what.as_bytes() == req.name)
+        else
+        {
+            return refusal(QUERY_NO_SINK);
+        };
+        let Some(current) = st.settings.get_mut(sink.index)
+        else
+        {
+            return refusal(QUERY_NO_SINK);
+        };
+        let Ok(settings) = current.parse_over(sink.kind, text)
+        else
+        {
+            return refusal(QUERY_INVALID);
+        };
+        let turned_on = current.level.is_none() && settings.level.is_some();
+        *current = settings;
+        if turned_on
+        {
+            st.start_at_newest(sink.index);
+        }
+        st.sync_marks();
+        st.wake_idle_writers();
+        st.progressed();
+        sink.what
+    };
     let mut line = SerialFmt::new();
-    let _ = write!(line, "{}: settings set to {text}", sink.what);
+    let _ = write!(line, "{what}: settings set to {text}");
     st.retain_own(LEVEL_NOTICE, line.as_str().as_bytes());
     IpcMessage::new(ipc::log_query::reply_label(QUERY_OK, 0, false))
 }
 
 /// Answer a `LOG_FLUSH` request (`services/logd/docs/ipc-interface.md`
 /// § Flush barrier) from the `hold` sink's cursor in the state `st`, at
-/// once, so a flush waits on nothing. `FLUSH_DENIED` for a badge without
-/// `LOG_FLUSH_AUTHORITY`.
-fn answer_flush(st: &LogdState, msg: &IpcMessage) -> IpcMessage
+/// once, so a flush waits on nothing; one that marks an orderly end first
+/// clears the persistent store ([`pstore::end`]), and one that marks the
+/// end's failure reopens it ([`pstore::resume`]). `FLUSH_DENIED` for a badge
+/// without `LOG_FLUSH_AUTHORITY`.
+fn answer_flush(st: &mut LogdState, msg: &IpcMessage) -> IpcMessage
 {
     if msg.badge & LOG_FLUSH_AUTHORITY == 0
     {
@@ -1907,7 +1977,17 @@ fn answer_flush(st: &LogdState, msg: &IpcMessage) -> IpcMessage
     }
     match ipc::log_flush::decode_request(msg)
     {
-        Ok(token) => flush_answer(st, token).reply(),
+        Ok(request) =>
+        {
+            match request.kind
+            {
+                Flush::OrderlyEnd => pstore::end(st),
+                Flush::Resume => pstore::resume(st),
+                Flush::Barrier =>
+                {}
+            }
+            flush_answer(st, request.token).reply()
+        }
         Err(status) => ipc::log_flush::refusal(status),
     }
 }
@@ -2830,6 +2910,9 @@ struct Taken
     name_len: usize,
     instance: u32,
     settings: SinkSettings,
+    /// Whether the entry is the previous boot's, whose `us` is that boot's
+    /// clock: it shows its uptime, never this boot's wall time.
+    previous: bool,
 }
 
 impl Taken
@@ -2841,6 +2924,7 @@ impl Taken
             level: 0,
             badge: 0,
             record: false,
+            previous: false,
             bytes: [0; ENTRY_MAX_BYTES],
             len: 0,
             name: [0; MAX_NAME_LEN],
@@ -2858,6 +2942,7 @@ impl Taken
         self.level = entry.level;
         self.badge = entry.badge;
         self.record = matches!(entry.kind, logd_slot_table::EntryKind::Record { .. });
+        self.previous = entry.origin == Origin::Previous;
         self.len = copy_into(&mut self.bytes, &entry.bytes);
         self.name_len = copy_into(&mut self.name, name);
         self.instance = instance;
@@ -2871,7 +2956,14 @@ impl Taken
         out.clear();
         let entry = logd_codec::console::Entry {
             us: self.us,
-            wall: wall_of(self.us),
+            wall: if self.previous
+            {
+                None
+            }
+            else
+            {
+                wall_of(self.us)
+            },
             level: self.level,
             badge: Some(self.badge),
             name: self.name.get(..self.name_len).unwrap_or_default(),
@@ -2921,7 +3013,7 @@ impl Walk
             history.walk_back(
                 seq,
                 walked,
-                |entry| settings.walks(entry.level, entry.origin == Origin::Relayed),
+                |entry| settings.walks(entry.level, entry.origin),
                 out,
             )
         });
@@ -3183,12 +3275,12 @@ impl Sink
                     table.name_of(LOG_BADGE_LOGD).1,
                 );
             }
-            if !settings.shows(entry.level, entry.origin == Origin::Relayed)
+            if !settings.shows(entry.level, entry.origin)
             {
                 cursor.next = seq.saturating_add(1);
                 continue;
             }
-            taken.copy(entry, table.name_of(entry.badge), settings);
+            taken.copy(entry, table.name_of_entry(entry), settings);
             found = Some(seq);
             break;
         }
@@ -3468,7 +3560,7 @@ impl Sink
             let passed = table
                 .history()
                 .between(cursor.next, start)
-                .filter(|(_, entry)| settings.shows(entry.level, entry.origin == Origin::Relayed))
+                .filter(|(_, entry)| settings.shows(entry.level, entry.origin))
                 .count();
             cursor.drop_entries(passed as u64);
             cursor.next = cursor.next.max(start);
@@ -3636,7 +3728,7 @@ fn copy_held(st: &LogdState, seq: u64, settings: SinkSettings, context: &mut Tak
     {
         Some((at, entry)) if at == seq =>
         {
-            context.copy(entry, st.table.name_of(entry.badge), settings);
+            context.copy(entry, st.table.name_of_entry(entry), settings);
             true
         }
         _ => false,
@@ -3841,6 +3933,18 @@ fn spawn_writers()
 fn open_output(st: &mut LogdState)
 {
     st.open = true;
+}
+
+/// Start the persistent-store sink on the region of `region` (bootstrap slot
+/// 8), past the journal's first `relayed_end` entries ([`pstore::start`]),
+/// open the sinks ([`open_output`]), and tell svcmgr through `sink_open` that
+/// the console writers are open. Run by the main thread while it owns the
+/// state, once no init-logd writes the UART.
+fn open_sinks(region: u64, relayed_end: u64, sink_open: u64)
+{
+    pstore::start(region, relayed_end);
+    let _ = owned(open_output);
+    signal_step(sink_open, logd_codec::sink_open::CONSOLE_WRITERS_OPEN);
 }
 
 /// Tell svcmgr, through its Notification `sink_open` (bootstrap slot 7), that

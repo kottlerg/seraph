@@ -73,6 +73,21 @@ impl CycleRate
         u128::from(cycles) >= floor
     }
 
+    /// The nanoseconds `cycles` of the counter take at this rate, rounded
+    /// down; `u64::MAX` for a count past it.
+    #[must_use]
+    pub fn nanos(&self, cycles: u64) -> u64
+    {
+        // The product saturates only for a rate measured over more than 2^54
+        // microseconds, and `new` refused a zero divisor.
+        let nanos = u128::from(cycles)
+            .saturating_mul(u128::from(self.micros))
+            .saturating_mul(1000)
+            .checked_div(u128::from(self.cycles))
+            .unwrap_or(0);
+        u64::try_from(nanos).unwrap_or(u64::MAX)
+    }
+
     /// Whether a window of `cycles`, read between two reads of the elapsed
     /// clock `micros` apart, over which its CPU halted `halts` times, counted
     /// its elapsed time. A counter stops only while its CPU halts, so a window
@@ -90,6 +105,18 @@ impl CycleRate
 mod tests
 {
     use super::{CycleRate, RATE_SLACK_MICROS};
+
+    // Defect guarded: the rate applied inverted, or a product that overflows
+    // a u64 for a count of a few seconds at a GHz counter.
+    #[test]
+    fn nanos_converts_cycles_at_the_rate()
+    {
+        // 3000 cycles per microsecond.
+        let rate = CycleRate::new(3_000_000, 1_000).unwrap();
+        assert_eq!(rate.nanos(4_500), 1_500);
+        assert_eq!(rate.nanos(30_000_000_000), 10_000_000_000);
+        assert_eq!(rate.nanos(u64::MAX), u64::MAX / 3);
+    }
 
     #[test]
     fn a_rate_needs_cycles_and_micros()

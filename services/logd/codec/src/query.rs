@@ -11,8 +11,8 @@
 //! the wire format the client reads.
 
 use ipc::log_query::{
-    HISTORY_BYTES_MAX, HistoryEntryView, HistoryPage, HistoryRequest, SLOT_NAME_MAX, SlotCursor,
-    SlotFields, SlotPage,
+    HISTORY_BYTES_MAX, HistoryEntryView, HistoryPage, HistoryRequest, ORIGIN_PREVIOUS,
+    SLOT_NAME_MAX, SLOT_PREVIOUS, SlotCursor, SlotFields, SlotPage,
 };
 use ipc::log_record::RECORD_MAX_BYTES;
 
@@ -24,18 +24,30 @@ const _: () = assert!(MAX_NAME_LEN == SLOT_NAME_MAX);
 const _: () = assert!(HISTORY_BYTES_MAX >= LINE_BUF_SIZE && HISTORY_BYTES_MAX >= RECORD_MAX_BYTES);
 
 /// The `QUERY_SLOTS` page after `after` (from the first entry when `None`):
-/// the rows `rows()` yields, ascending by badge and then state, as many as one
-/// page holds, and whether any row follows them. `rows` walks logd's slots
-/// afresh, in any order; it is called once per entry the page takes, and once
-/// more.
+/// the rows `rows()` yields, ascending by badge and then state, then the
+/// previous boot's (`SLOT_PREVIOUS`), whose badges are that boot's, ascending
+/// by serial, as many as one page holds, and whether any row follows them. A
+/// cursor at a previous slot holds its serial in place of the badge
+/// (`SlotEntry::cursor`). `rows` walks logd's slots afresh, in any order; it
+/// is called once per entry the page takes, and once more.
 pub fn slot_page<'a, F, I>(rows: F, after: Option<SlotCursor>) -> (SlotPage, bool)
 where
     F: Fn() -> I,
     I: Iterator<Item = SlotFields<'a>>,
 {
-    let key = |r: &SlotFields<'_>| (r.badge, r.state);
+    let order = |badge: u64, state: u8, serial: u64| {
+        if state == SLOT_PREVIOUS
+        {
+            (true, serial, state)
+        }
+        else
+        {
+            (false, badge, state)
+        }
+    };
+    let key = |r: &SlotFields<'_>| order(r.badge, r.state, r.serial);
     let mut page = SlotPage::default();
-    let mut cursor = after.map(|c| (c.badge, c.state));
+    let mut cursor = after.map(|c| order(c.badge, c.state, c.badge));
     loop
     {
         let next = rows()
@@ -67,7 +79,8 @@ pub struct HistoryRow<'a>
 /// order of `req`'s walk from its start (newest first from before its
 /// `before`, or oldest first from its `from`), those that match its badge
 /// and its level, as many whole entries as one reply holds, and whether a
-/// matching entry follows them.
+/// matching entry follows them. A badge names a sender of this boot, so an
+/// entry of the previous boot, whose badge is that boot's, matches none.
 pub fn history_page<'a>(
     walk: impl Iterator<Item = HistoryRow<'a>>,
     req: &HistoryRequest,
@@ -75,7 +88,10 @@ pub fn history_page<'a>(
 {
     let mut page = HistoryPage::default();
     let matching = walk
-        .filter(|r| req.badge.is_none_or(|b| r.badge == b))
+        .filter(|r| {
+            req.badge
+                .is_none_or(|b| r.badge == b && r.entry.origin != ORIGIN_PREVIOUS)
+        })
         .filter(|r| req.least.is_none_or(|least| r.entry.level <= least));
     for row in matching
     {
@@ -92,7 +108,8 @@ mod tests
 {
     use ipc::log_query::{
         ENTRY_RECORD, ENTRY_TEXT, HistoryEntries, ORIGIN_LIVE, SLOT_EVICTED_DEATH,
-        SLOT_EVICTED_RESYNC, SLOT_LIVE, SLOTS_PAGE, Walk, reply_count, reply_more, slot_entry,
+        SLOT_EVICTED_RESYNC, SLOT_LIVE, SLOT_PREVIOUS, SLOTS_PAGE, Walk, reply_count, reply_more,
+        slot_entry,
     };
 
     use super::*;
@@ -156,6 +173,66 @@ mod tests
         let mut want = table.clone();
         want.sort_by_key(|r| (r.0, r.1));
         assert_eq!(out, want);
+    }
+
+    // Defect caught: a previous slot sorted among the live ones by the
+    // previous boot's badge, which a live slot or another previous slot can
+    // share, so a resume at one of them skips or repeats slots.
+    #[test]
+    fn slot_walk_lists_the_previous_slots_last_by_serial_across_pages()
+    {
+        // Live 5 and 900; previous slots of badges 5 and 7, more than a page
+        // of them, in no order, several under one badge.
+        let mut table = vec![(900u64, SLOT_LIVE, 1u64), (5, SLOT_LIVE, 2)];
+        let previous: Vec<u64> = (0..SLOTS_PAGE as u64 + 3)
+            .map(|i| 100 + (i * 37) % 101)
+            .collect();
+        for (i, &serial) in previous.iter().enumerate()
+        {
+            table.push((if i % 2 == 0 { 5 } else { 7 }, SLOT_PREVIOUS, serial));
+        }
+        let rows = || {
+            table.iter().map(|&(badge, state, serial)| SlotFields {
+                badge,
+                state,
+                exit_reason: 0,
+                serial,
+                generation: 0,
+                instance: 0,
+                name: b"p",
+            })
+        };
+        let mut out = Vec::new();
+        let mut after = None;
+        loop
+        {
+            let (page, more) = slot_page(rows, after);
+            let reply = page.reply(more);
+            for i in 0..reply_count(reply.label)
+            {
+                let e = slot_entry(&reply, i).expect("entry");
+                out.push((e.badge, e.state, e.serial));
+                after = Some(e.cursor());
+            }
+            if !reply_more(reply.label)
+            {
+                break;
+            }
+        }
+        let mut want = previous.clone();
+        want.sort_unstable();
+        want.dedup();
+        assert_eq!(
+            want.len(),
+            previous.len(),
+            "the test's serials are distinct"
+        );
+        let mut expected = vec![(5, SLOT_LIVE, 2), (900, SLOT_LIVE, 1)];
+        expected.extend(want.iter().map(|&serial| {
+            let at = previous.iter().position(|&s| s == serial).unwrap_or(0);
+            (if at % 2 == 0 { 5 } else { 7 }, SLOT_PREVIOUS, serial)
+        }));
+        assert_eq!(out, expected);
     }
 
     #[test]
@@ -404,5 +481,36 @@ mod tests
         let (page, more) = history_page(walk_of(&store, UP).into_iter(), &req);
         assert!(!more);
         assert_eq!(reply_count(page.reply(more).label), 1);
+    }
+
+    // A previous boot's badge is that boot's: a filter by a badge of this
+    // boot never matches it, though the numbers are equal.
+    #[test]
+    fn a_badge_filter_matches_no_entry_of_the_previous_boot()
+    {
+        let store = history();
+        let rows = walk_of(&store, UP).into_iter().map(|mut r| {
+            if r.entry.seq <= 3
+            {
+                r.entry.origin = ORIGIN_PREVIOUS;
+            }
+            r
+        });
+        let req = HistoryRequest {
+            badge: Some(8),
+            walk: UP,
+            ..HistoryRequest::default()
+        };
+        let (page, more) = history_page(rows.clone(), &req);
+        let reply = page.reply(more);
+        let seqs: Vec<u64> = HistoryEntries::new(&reply).map(|e| e.seq).collect();
+        assert_eq!(seqs, [6, 8]);
+        let all = HistoryRequest {
+            walk: UP,
+            ..HistoryRequest::default()
+        };
+        let (page, more) = history_page(rows, &all);
+        let reply = page.reply(more);
+        assert_eq!(HistoryEntries::new(&reply).next().map(|e| e.seq), Some(1));
     }
 }

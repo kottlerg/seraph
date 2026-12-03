@@ -25,15 +25,16 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ops::Bound;
 
 use ipc::log_query::{
-    ENTRY_RECORD, ENTRY_TEXT, HistoryEntryView, ORIGIN_LIVE, ORIGIN_RELAYED, SLOT_EVICTED_DEATH,
-    SLOT_EVICTED_RESYNC, SLOT_LIVE, SlotFields,
+    ENTRY_RECORD, ENTRY_TEXT, HistoryEntryView, SLOT_EVICTED_DEATH, SLOT_EVICTED_RESYNC, SLOT_LIVE,
+    SLOT_PREVIOUS, SlotFields,
 };
 use ipc::log_record::{FieldSpan, RECORD_MAX_BYTES, Record, Span};
 use ipc::stream_labels::level_or_info;
 use logd_codec::history::ENTRY_MAX_BYTES;
-use logd_codec::instance::{NAME_COUNTERS, NameCount, NameCounters};
+use logd_codec::instance::{NAME_COUNTERS, NameCount, NameCounters, stored_name};
 use logd_codec::query::HistoryRow;
-use logd_codec::settings::{Pace, Relayed};
+pub use logd_codec::settings::Origin;
+use logd_codec::settings::{Pace, Previous, Relayed};
 pub use logd_codec::{LINE_BUF_SIZE, MAX_NAME_LEN};
 
 /// The least bytes of history logd retains ([`Bounds::bytes`]), every live
@@ -208,31 +209,6 @@ pub struct HistoryEntry
     pub bytes: Box<[u8]>,
     /// Where the entry came from.
     pub origin: Origin,
-}
-
-/// Where a retained entry came from (`services/logd/docs/sinks.md` § The
-/// record).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Origin
-{
-    /// Retained by this logd instance.
-    Live,
-    /// Installed from init-logd's handover: init-logd wrote it to the console
-    /// itself.
-    Relayed,
-}
-
-impl Origin
-{
-    /// The origin code a `QUERY_HISTORY` entry carries.
-    const fn wire(self) -> u8
-    {
-        match self
-        {
-            Self::Live => ORIGIN_LIVE,
-            Self::Relayed => ORIGIN_RELAYED,
-        }
-    }
 }
 
 impl HistoryEntry
@@ -425,6 +401,8 @@ pub struct Mark
     pub least: u64,
     /// Whether the sink shows `relayed` entries.
     pub relayed: Relayed,
+    /// Whether the sink shows `previous` entries.
+    pub previous: Previous,
     /// The sink's pace: a `hold` sink's mark keeps the entries it shows and
     /// has not written.
     pub pace: Pace,
@@ -433,12 +411,17 @@ pub struct Mark
 impl Mark
 {
     /// Whether the sink shows `entry`: at or above its level, and, for a
-    /// `relayed` entry, only when it shows those.
+    /// `relayed` or a `previous` entry, only when it shows those.
     #[must_use]
     pub fn shows(&self, entry: &HistoryEntry) -> bool
     {
         level_or_info(entry.level) <= self.least
-            && (entry.origin != Origin::Relayed || self.relayed == Relayed::Show)
+            && match entry.origin
+            {
+                Origin::Live => true,
+                Origin::Relayed => self.relayed == Relayed::Show,
+                Origin::Previous => self.previous == Previous::Show,
+            }
     }
 
     /// Whether the sink still owes entry `seq`: it shows it and has not
@@ -577,10 +560,8 @@ impl History
     /// and has not written past [`Bounds::per_slot`], within
     /// [`Bounds::bytes`]: nothing else paces it to the sink, and the kernel's
     /// records are acknowledged once written.
-    fn push(&mut self, slot: &mut Slot, mut entry: HistoryEntry) -> u64
+    fn push(&mut self, slot: &mut Slot, entry: HistoryEntry) -> u64
     {
-        entry.serial = slot.serial;
-        entry.generation = slot.generation;
         let keep_unwritten = unwindowed(entry.badge);
         while slot.seqs.len() >= self.bounds.per_slot
         {
@@ -602,6 +583,16 @@ impl History
             };
             self.remove(seq);
         }
+        self.place(slot, entry)
+    }
+
+    /// Retain `entry` as `slot`'s newest, under the next `seq`, and return
+    /// that `seq`, with no bound on the slot's entries: drop entries
+    /// ([`Self::victim`]) until it fits in [`Bounds::bytes`].
+    fn place(&mut self, slot: &mut Slot, mut entry: HistoryEntry) -> u64
+    {
+        entry.serial = slot.serial;
+        entry.generation = slot.generation;
         self.make_room(entry.charge());
         let seq = self.next_seq;
         self.next_seq = seq.saturating_add(1);
@@ -927,6 +918,28 @@ struct Retired
     slot: Slot,
 }
 
+/// A sender of the previous boot, as an entry of logd's persistent store
+/// names it (`logd_codec::pstore::Entry`): its badge, display name and the
+/// name's instance number in that boot.
+#[derive(Clone, Copy, Debug)]
+pub struct PreviousSender<'a>
+{
+    pub badge: u64,
+    pub name: &'a [u8],
+    pub instance: u32,
+}
+
+/// A slot of the previous boot, which holds the entries logd installed from
+/// its persistent store for one sender of that boot
+/// (`services/logd/docs/sinks.md` § Persistent store).
+struct PreviousSlot
+{
+    /// The previous boot's badge of the sender, which a live slot or another
+    /// previous slot can share.
+    badge: u64,
+    slot: Slot,
+}
+
 /// A new slot, with the serial after the last of `serials`, which it counts.
 fn new_slot(serials: &mut u64) -> Slot
 {
@@ -971,7 +984,13 @@ pub struct SlotTable
     /// [`EVICTED_BADGES`], each at most once; a badge evicted with no live slot
     /// is among them.
     evicted: VecDeque<u64>,
-    /// Every live and retired slot's entries.
+    /// The previous boot's slots, ascending by serial, one per badge, name
+    /// and instance number among the entries installed from the persistent
+    /// store. They are made only at logd's start, so their count is bounded
+    /// by the store's records; one whose entries the history has all dropped
+    /// is kept, unlisted ([`Self::slot_rows`]).
+    previous: Vec<PreviousSlot>,
+    /// Every live, retired and previous slot's entries.
     history: History,
     /// The serial of the last slot the table created; 0 before the first.
     serials: u64,
@@ -1063,10 +1082,29 @@ impl SlotTable
         &mut self.history
     }
 
+    /// The name `entry` is rendered under now, with its instance number: a
+    /// `previous` entry's previous slot's, found by the entry's serial, since
+    /// its badge is the previous boot's; any other's that of its badge
+    /// ([`Self::name_of`]).
+    #[must_use]
+    pub fn name_of_entry(&self, entry: &HistoryEntry) -> (&[u8], u32)
+    {
+        if entry.origin != Origin::Previous
+        {
+            return self.name_of(entry.badge);
+        }
+        self.previous
+            .binary_search_by_key(&entry.serial, |p| p.slot.serial)
+            .ok()
+            .and_then(|at| self.previous.get(at))
+            .map_or((&[], 0), |p| (p.slot.name.as_slice(), p.slot.instance))
+    }
+
     /// The name an entry of `badge` is rendered under now, with its instance
     /// number: its live slot's, or else that of its newest retired slot;
     /// empty and 0 for a badge with neither. A live and a retired slot of one
-    /// badge render under the live slot's name.
+    /// badge render under the live slot's name. A `previous` entry's badge is
+    /// the previous boot's: [`Self::name_of_entry`] names it.
     #[must_use]
     pub fn name_of(&self, badge: u64) -> (&[u8], u32)
     {
@@ -1175,8 +1213,8 @@ impl SlotTable
         self.retired.back().map(|r| &r.slot)
     }
 
-    /// Every live and retired slot, as `QUERY_SLOTS` reports it, in no
-    /// order.
+    /// Every live and retired slot, and every previous slot that holds an
+    /// entry, as `QUERY_SLOTS` reports it, in no order.
     pub fn slot_rows(&self) -> impl Iterator<Item = SlotFields<'_>>
     {
         let live = self.slots.iter().map(|(&badge, slot)| SlotFields {
@@ -1204,7 +1242,25 @@ impl SlotTable
                 name: &r.slot.name,
             }
         });
-        live.chain(retired)
+        let previous = self
+            .previous
+            .iter()
+            .filter(|p| {
+                p.slot
+                    .seqs
+                    .iter()
+                    .any(|seq| self.history.entries.contains_key(seq))
+            })
+            .map(|p| SlotFields {
+                badge: p.badge,
+                state: SLOT_PREVIOUS,
+                exit_reason: 0,
+                serial: p.slot.serial,
+                generation: p.slot.generation,
+                instance: p.slot.instance,
+                name: &p.slot.name,
+            });
+        live.chain(retired).chain(previous)
     }
 
     /// The history entries of every live and retired slot older than
@@ -1288,12 +1344,86 @@ impl SlotTable
             record_entry(badge, us, level, record, Origin::Relayed),
         );
     }
+
+    /// Retain one text line of the previous boot, installed from logd's
+    /// persistent store, as a `previous` entry of `sender`'s previous slot,
+    /// cut to [`LINE_BUF_SIZE`] bytes; its `us` is that boot's. Returns its
+    /// `seq`.
+    pub fn install_previous_line(
+        &mut self,
+        sender: PreviousSender<'_>,
+        us: u64,
+        level: u64,
+        bytes: &[u8],
+    ) -> u64
+    {
+        let entry = HistoryEntry {
+            badge: sender.badge,
+            serial: 0,
+            generation: 0,
+            us,
+            level,
+            kind: EntryKind::Text,
+            bytes: bytes.get(..LINE_BUF_SIZE).unwrap_or(bytes).into(),
+            origin: Origin::Previous,
+        };
+        self.install_previous(sender, entry)
+    }
+
+    /// Retain one record of the previous boot as
+    /// [`Self::install_previous_line`] retains a line. Returns its `seq`.
+    pub fn install_previous_record(
+        &mut self,
+        sender: PreviousSender<'_>,
+        us: u64,
+        level: u64,
+        record: &Record<'_>,
+    ) -> u64
+    {
+        let entry = record_entry(sender.badge, us, level, record, Origin::Previous);
+        self.install_previous(sender, entry)
+    }
+
+    /// Retain `entry` in `sender`'s previous slot, made when the table holds
+    /// none of its badge, name (in its stored form) and instance number,
+    /// under the history's byte bound and no bound on the slot's entries:
+    /// the store holds the end of the previous boot, which one sender may
+    /// fill. Returns its `seq`.
+    fn install_previous(&mut self, sender: PreviousSender<'_>, entry: HistoryEntry) -> u64
+    {
+        let mut stored = [0u8; MAX_NAME_LEN];
+        let len = stored_name(sender.name, &mut stored);
+        let name = stored.get(..len).unwrap_or_default();
+        let Self {
+            previous,
+            history,
+            serials,
+            ..
+        } = self;
+        let found = previous.iter().rposition(|p| {
+            p.badge == sender.badge && p.slot.instance == sender.instance && p.slot.name == name
+        });
+        let at = found.unwrap_or_else(|| {
+            let mut slot = new_slot(serials);
+            slot.name = name.to_vec();
+            slot.instance = sender.instance;
+            previous.push(PreviousSlot {
+                badge: sender.badge,
+                slot,
+            });
+            previous.len().saturating_sub(1)
+        });
+        previous
+            .get_mut(at)
+            .map_or(0, |p| history.place(&mut p.slot, entry))
+    }
 }
 
 #[cfg(test)]
 mod tests
 {
     use super::*;
+    use ipc::log_query::{ORIGIN_PREVIOUS, ORIGIN_RELAYED};
     use ipc::log_record::RecordWriter;
     use ipc::stream_labels::LEVEL_CRITICAL as CRIT;
     use ipc::stream_labels::LEVEL_DEBUG as DEBUG;
@@ -1310,12 +1440,13 @@ mod tests
             taken: None,
             least: DEBUG,
             relayed: Relayed::Show,
+            previous: Previous::Show,
             pace: Pace::Hold,
         }
     }
 
     /// A mark at `from` of a sink of `pace` that shows `least` and more
-    /// severe, and no `relayed` entry.
+    /// severe, and no `relayed` or `previous` entry.
     fn mark(from: u64, least: u64, pace: Pace) -> Mark
     {
         Mark {
@@ -1323,6 +1454,7 @@ mod tests
             taken: None,
             least,
             relayed: Relayed::Pass,
+            previous: Previous::Pass,
             pace,
         }
     }
@@ -2121,5 +2253,101 @@ mod tests
         assert_eq!(seqs(&mut table.history_down(Some(0))), [0u64; 0]);
         let origins: Vec<u8> = table.history_up(0).map(|r| r.entry.origin).collect();
         assert!(origins.iter().all(|&o| o == ORIGIN_RELAYED));
+    }
+
+    /// A sender of the previous boot.
+    fn sender(badge: u64, name: &[u8], instance: u32) -> PreviousSender<'_>
+    {
+        PreviousSender {
+            badge,
+            name,
+            instance,
+        }
+    }
+
+    // Defect caught: a previous entry rendered under the live slot that
+    // shares its badge (badges are drawn afresh each boot), two senders of
+    // the previous boot under one badge merged into one slot, or a previous
+    // slot listed by the badge order, which a resume by badge cannot pass.
+    #[test]
+    fn previous_entries_take_slots_of_their_own_named_by_serial()
+    {
+        let mut table = SlotTable::default();
+        table.register_name(7, b"vfsd");
+        push(&mut table, 7, INFO, b"live");
+        let a = table.install_previous_line(sender(7, b"fatfs", 2), 900, INFO, b"old a");
+        let b = table.install_previous_line(sender(7, b"netd", 1), 901, INFO, b"old b");
+        let c = table.install_previous_line(sender(7, b"fatfs", 2), 902, CRIT, b"old c");
+        let entry = |seq| table.history().entry_from(seq).map(|(_, e)| e).unwrap();
+        assert_eq!(table.name_of_entry(entry(a)), (&b"fatfs"[..], 2));
+        assert_eq!(table.name_of_entry(entry(b)), (&b"netd"[..], 1));
+        assert_eq!(table.name_of_entry(entry(c)), (&b"fatfs"[..], 2));
+        assert_eq!(table.name_of_entry(entry(0)), (&b"vfsd"[..], 1));
+        assert_eq!(table.name_of(7), (&b"vfsd"[..], 1));
+        assert_eq!(entry(a).us, 900);
+        assert_eq!(entry(a).serial, entry(c).serial);
+        let mut rows: Vec<_> = table
+            .slot_rows()
+            .map(|r| (r.badge, r.state, r.serial, r.name.to_vec(), r.generation))
+            .collect();
+        rows.sort_by_key(|r| r.2);
+        assert_eq!(
+            rows,
+            [
+                (7, SLOT_LIVE, 1, b"vfsd".to_vec(), 1),
+                (7, SLOT_PREVIOUS, 2, b"fatfs".to_vec(), 0),
+                (7, SLOT_PREVIOUS, 3, b"netd".to_vec(), 0),
+            ]
+        );
+        let origins: Vec<u8> = table.history_up(1).map(|r| r.entry.origin).collect();
+        assert_eq!(origins, [ORIGIN_PREVIOUS; 3]);
+    }
+
+    // Defect caught: the previous boot's last lines of one busy sender cut to
+    // a slot's bound, or a name read from the store kept in a form no
+    // registered name takes.
+    #[test]
+    fn previous_entries_are_bound_by_bytes_alone_and_stored_names()
+    {
+        let mut table = SlotTable::default();
+        let many = table.history.bounds.per_slot * 3;
+        for us in 0..many
+        {
+            table.install_previous_line(sender(3, b"svc#2", 1), us as u64, INFO, b"line");
+        }
+        assert_eq!(table.history().len(), many);
+        let mut stored = [0u8; MAX_NAME_LEN];
+        let len = stored_name(b"svc#2", &mut stored);
+        let rows: Vec<_> = table.slot_rows().map(|r| r.name.to_vec()).collect();
+        assert_eq!(rows, [stored[..len].to_vec()]);
+    }
+
+    // Defect caught: a previous slot listed after the history dropped every
+    // entry of it, or a sink that passes previous entries counted as owing
+    // them.
+    #[test]
+    fn a_previous_slot_leaves_the_list_with_its_last_entry()
+    {
+        let mut table = SlotTable::with_bounds(Bounds {
+            bytes: HISTORY_BYTES_MIN,
+            per_slot: PER_SLOT_HISTORY_MIN,
+        });
+        let seq = table.install_previous_line(sender(3, b"gone", 1), 0, INFO, b"old");
+        let previous = table
+            .history()
+            .entry_from(seq)
+            .map(|(_, e)| e.clone())
+            .unwrap();
+        assert!(hold(0).shows(&previous));
+        assert!(!mark(0, DEBUG, Pace::Hold).shows(&previous));
+        assert_eq!(table.slot_rows().count(), 1);
+        // Fill the history with live lines until the previous entry goes.
+        let mut n = 0u64;
+        while table.history().entry_from(0).is_some_and(|(s, _)| s == seq)
+        {
+            n += 1;
+            push(&mut table, 100 + n, INFO, &[b'x'; LINE_BUF_SIZE]);
+        }
+        assert!(table.slot_rows().all(|r| r.state == SLOT_LIVE));
     }
 }

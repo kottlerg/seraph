@@ -233,7 +233,7 @@ pub mod pwrmgr_errors;
 
 /// Wire-protocol version of [`acpid_labels`]; bumped as the block comment above
 /// the label modules describes, which also lists its runtime check, if any.
-pub const ACPID_LABELS_VERSION: u32 = 4;
+pub const ACPID_LABELS_VERSION: u32 = 5;
 pub mod acpid_labels;
 
 pub mod acpid_errors;
@@ -373,7 +373,7 @@ pub mod log_badges;
 
 /// Wire-protocol version of [`log_labels`]; bumped as the block comment above
 /// the label modules describes, which also lists its runtime check, if any.
-pub const LOG_LABELS_VERSION: u32 = 9;
+pub const LOG_LABELS_VERSION: u32 = 10;
 pub mod log_labels;
 
 // ── Bootstrap protocol ──────────────────────────────────────────────────────

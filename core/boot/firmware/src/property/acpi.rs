@@ -10,7 +10,7 @@
 //! controllers, the RHCT's nodes, the SSDTs' VMGENID) combine their steps as
 //! their documents say.
 
-use boot_protocol::{AplicDomain, ImsicLayout};
+use boot_protocol::{AplicDomain, AplicDomains, ImsicLayout};
 use firmware_tables::acpi::madt_structures;
 use firmware_tables::dmar::{DrhdUnit, drhd_units};
 
@@ -108,7 +108,8 @@ pub(crate) fn structure_holds(kind: u8, entry: &[u8])
     let aplic = (kind == 0x1A && n >= 36 && aplic_base != 0).then(|| AplicDomain {
         base: aplic_base,
         size: u64::from(le32(entry, 32).unwrap_or(0)),
-        sources: u64::from(le16(entry, 18).unwrap_or(0)),
+        sources: u32::from(le16(entry, 18).unwrap_or(0)),
+        gsi_base: le32(entry, 20).unwrap_or(0),
     });
     assert_eq!(aplic_structure(kind, entry), aplic);
 
@@ -187,10 +188,12 @@ pub(crate) fn madt_holds(madt: &[u8])
 /// Check the AIA controllers `aia` the MADT `madt` reports.
 fn aia_holds(madt: &[u8], aia: &MadtAia)
 {
-    let aplic = madt_entries(madt)
-        .find_map(|(k, e)| aplic_structure(k, e))
-        .unwrap_or(AplicDomain::zero());
-    assert_eq!(aia.aplic, aplic);
+    let mut aplics = AplicDomains::zero();
+    for aplic in madt_entries(madt).filter_map(|(k, e)| aplic_structure(k, e))
+    {
+        aplics.push(aplic);
+    }
+    assert_eq!(aia.aplics, aplics);
     let layout = madt_entries(madt).find_map(|(k, e)| imsic_structure(k, e));
     let mut files = madt_entries(madt).filter_map(|(k, e)| rintc_imsic_file(k, e));
     let first = madt_entries(madt).find_map(|(k, e)| rintc_imsic_file(k, e));

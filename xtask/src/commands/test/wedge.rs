@@ -175,7 +175,7 @@ enum Outcome
 
 /// The kernel functions the test needs, at their link addresses.
 #[derive(Debug)]
-struct Image
+pub(super) struct Image
 {
     /// `arch::<arch>::cpu::halt_loop`, where the victim is moved.
     halt_loop: Span,
@@ -186,11 +186,11 @@ struct Image
 
 /// What the boot printed before the system went idle.
 #[derive(Debug, PartialEq, Eq)]
-struct Boot
+pub(super) struct Boot
 {
-    slide: u64,
+    pub(super) slide: u64,
     /// `(logical index, hardware id)` of every CPU, the BSP first.
-    cpus: Vec<(u32, u32)>,
+    pub(super) cpus: Vec<(u32, u32)>,
     detector: Detector,
 }
 
@@ -655,15 +655,38 @@ fn bytes_hex(bytes: &[u8]) -> String
     })
 }
 
+/// Move the CPU with hardware id `hw_id` from the idle loop's halt to
+/// `halt_loop` ([`move_idle_cpu`]). Returns the program counter it was moved
+/// from.
+fn wedge(sock: &Path, arch: Arch, hw_id: u32, image: &Image, slide: u64) -> Result<u64>
+{
+    move_idle_cpu(
+        sock,
+        arch,
+        hw_id,
+        image,
+        slide,
+        image.halt_loop.slid(slide).start,
+    )
+}
+
 /// Stop the VM until the CPU with hardware id `hw_id` is halted in the idle
-/// loop, move it to `halt_loop`, and resume the VM. Returns the program
-/// counter it was moved from.
+/// loop, move its program counter to `to` (the wedge's `halt_loop`; the
+/// `pstore-logd` case's unmapped address), and resume the VM. Returns the
+/// program counter it was moved from.
 ///
 /// QEMU numbers a CPU's GDB thread one past its CPU index, which under a
 /// plain `-smp N` is its hardware id (the x86-64 APIC id, the riscv64 hart
 /// id); [`check_report`] confirms the mapping, since the report names the
 /// logical CPU that went silent.
-fn wedge(sock: &Path, arch: Arch, hw_id: u32, image: &Image, slide: u64) -> Result<u64>
+pub(super) fn move_idle_cpu(
+    sock: &Path,
+    arch: Arch,
+    hw_id: u32,
+    image: &Image,
+    slide: u64,
+    to: u64,
+) -> Result<u64>
 {
     let pc_reg = gdb_arch(arch).pc_regnum();
     let halt = halt_instruction(arch);
@@ -674,7 +697,6 @@ fn wedge(sock: &Path, arch: Arch, hw_id: u32, image: &Image, slide: u64) -> Resu
         stub.request(b"?")?;
         if let Some(pc) = idle_halt_pc(&mut stub, pc_reg, hw_id, image, slide, halt)?
         {
-            let to = image.halt_loop.start.wrapping_add(slide);
             stub.expect_ok(format!("P{pc_reg:x}={}", le_hex(to)).as_bytes())?;
             stub.expect_ok(b"D")?;
             return Ok(pc);
@@ -853,7 +875,7 @@ fn expect_own_frame(line: Option<&String>, want: &str) -> Result<()>
 }
 
 /// Read the KASLR slide and the CPU map from the boot's lines.
-fn parse_boot(lines: &[String]) -> Result<Boot>
+pub(super) fn parse_boot(lines: &[String]) -> Result<Boot>
 {
     let slide = lines
         .iter()
@@ -921,7 +943,7 @@ fn parse_detector(lines: &[String]) -> Detector
 }
 
 /// Find `halt_loop` and the idle loop in the kernel's symbol table.
-fn image_spans(data: &[u8]) -> Result<Image>
+pub(super) fn image_spans(data: &[u8]) -> Result<Image>
 {
     let file = object::File::parse(data).context("parsing the kernel ELF")?;
     let mut halt_loop = None;

@@ -406,7 +406,7 @@ pub fn sys_irq_msg_alloc(_tf: &mut TrapFrame) -> Result<u64, SyscallError>
 /// with a free delivery slot: on `x86_64` the GSI is given a device IDT vector
 /// and its I/O APIC redirection entry is programmed, in the compatibility
 /// format or, with interrupt remapping on (`SYS_IRQ_REMAP`), the remappable
-/// one naming the vector's handle; on RISC-V the APLIC source is given a
+/// one naming the vector's handle; on RISC-V the APLIC domain's source for the id is given a
 /// target hart and an identity in that hart's IMSIC file. The cap's object
 /// becomes the route's holder. A line routed in the same mode gains the
 /// object as a holder too; through an object that holds the route already

@@ -170,7 +170,7 @@ pub(crate) enum LaunchKind
     Restart,
 }
 
-/// Mint the eight bootstrap caps real-logd expects, from the reserved
+/// Mint the nine bootstrap caps real-logd expects, from the reserved
 /// log-sink sources svcmgr holds for the system's life, from the
 /// `devmgr.class.*` publications ([`crate::classes`]) and from the `timed`
 /// publication:
@@ -194,7 +194,10 @@ pub(crate) enum LaunchKind
 ///   * `[7]` a signal-only copy of the Notification svcmgr waits on for the
 ///     serial clients (`RestartCtx::sink_open_notification`), which logd
 ///     signals once its console writers are open
-///     (`svcmgr_defs::serial_clients`).
+///     (`svcmgr_defs::serial_clients`);
+///   * `[8]` a `Memory` cap carrying Map and Write over the persistent-store
+///     region, in which logd keeps its ring of records
+///     (`services/logd/docs/sinks.md` § Persistent store).
 ///
 /// A publication is named by its class file's stem, not by the class the
 /// file configures; these two carry the `serial` and `framebuffer` classes
@@ -270,6 +273,15 @@ pub(crate) fn mint_logd_boot_caps(
     {
         0
     };
+    // Map and Write only, the rights the region's capability carries.
+    let pstore = if ctx.pstore_memory_source != 0
+    {
+        syscall::cap_derive(ctx.pstore_memory_source, syscall::RIGHTS_MEM_MAP_RW).unwrap_or(0)
+    }
+    else
+    {
+        0
+    };
     std::vec![
         recv,
         handover_send,
@@ -278,7 +290,8 @@ pub(crate) fn mint_logd_boot_caps(
         framebuffer,
         kernel_log,
         timed,
-        sink_open
+        sink_open,
+        pstore
     ]
 }
 

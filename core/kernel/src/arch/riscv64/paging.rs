@@ -320,6 +320,16 @@ fn napot_template(group: &[u64; NAPOT_64K_PAGES]) -> Option<u64>
     contiguous.then_some(attrs | NAPOT | ((base_pa >> 2) & PPN_MASK) | NAPOT_64K_PPN)
 }
 
+/// Whether the page at `virt` mapping the frame at `phys` sits where a NAPOT
+/// group needs it: PA bits \[15:12\] equal VA bits \[15:12\], since a group maps
+/// slot `i` to its 64 KiB-aligned base plus `i` pages. A page that does not
+/// can be in no group, so the map and protect paths skip
+/// [`try_promote_napot_64k`] on this one compare.
+fn napot_congruent(virt: u64, phys: u64) -> bool
+{
+    (virt ^ phys) & 0xF000 == 0
+}
+
 /// Rewrite the aligned 16-slot group containing `virt` as one 64 KiB NAPOT
 /// translation when its leaves are eligible ([`napot_template`]); otherwise
 /// leave the table untouched. Each slot keeps its own A and D
@@ -981,7 +991,10 @@ fn install_user_leaf(
     let prior = slot.0;
     *slot = pte;
     let outcome = classify_user_map(prior, pte.0);
-    try_promote_napot_64k(l0, virt);
+    if napot_congruent(virt, phys)
+    {
+        try_promote_napot_64k(l0, virt);
+    }
     Some(outcome)
 }
 
@@ -2120,7 +2133,10 @@ pub unsafe fn protect_user_page(
     *leaf = new_pte;
     // A group whose 16 leaves the protect leaves alike again is promoted
     // again, as a map promotes one.
-    try_promote_napot_64k(l0, virt);
+    if napot_congruent(virt, phys)
+    {
+        try_promote_napot_64k(l0, virt);
+    }
 
     // SAFETY: virt is mapped; flush_page is safe for any VA (and kills any
     // cached 64 KiB entry covering it).
@@ -2574,6 +2590,17 @@ mod tests
         }
         demote_napot_64k(&mut t, va_at(30));
         assert!(t.iter().zip(&original).all(|(a, b)| a.0 == b.0));
+    }
+
+    // Defect caught: the map and protect paths skipping promotion of a page
+    // that a group could hold, or walking the group for one it cannot.
+    #[test]
+    fn napot_congruent_only_when_pa_and_va_agree_within_64k()
+    {
+        assert!(napot_congruent(0x4_3000, 0x8013_3000));
+        assert!(napot_congruent(0x4_0000, 0x8000_0000));
+        assert!(!napot_congruent(0x4_3000, 0x8013_4000));
+        assert!(!napot_congruent(0x4_0000, 0x8000_1000));
     }
 
     #[test]

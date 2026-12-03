@@ -6,7 +6,9 @@
 //! Page-granular reservation allocator. Owns one arena per process, carved
 //! out on first use at a per-process randomised base in the arena zone
 //! `process_layout::growth_zones` sizes to the address space (see
-//! `Arena::ensure_init`). Hands out unmapped contiguous VA ranges; the caller
+//! `Arena::ensure_init`). Hands out unmapped contiguous VA ranges, page-aligned
+//! or, for a demand region, at the alignment `process_layout::demand_region_align`
+//! gives ([`reserve_pages_aligned`]); the caller
 //! is responsible for `mem_map` / `mem_unmap` against owned Memory caps. The
 //! arena holds no Memory caps; under its lock it issues only the one
 //! `getrandom` base draw, and it grows its run table from the byte heap with
@@ -21,7 +23,8 @@
 //!
 //! Free runs: a table sorted by address, kept maximal by coalescing on every
 //! release, so it never holds more runs than there are live reservations plus
-//! one (each run lies below a reservation or at the arena's top). A
+//! one (each run lies below a reservation or at the arena's top), whatever
+//! head an aligned reservation skips (that head stays a run below it). A
 //! reservation first makes room for that bound, growing the table into the
 //! byte heap when it is full (allocated outside the lock, then installed
 //! under it), and fails with `OutOfSpace` when it cannot; a release therefore
@@ -200,23 +203,36 @@ impl Arena {
         (old.1 != INLINE_RUNS).then_some(old)
     }
 
-    /// Take `n` pages, lowest-address first fit. The caller has grown the
-    /// table to [`Self::capacity_needed`].
-    fn alloc(&mut self, n: u64) -> Option<ReservedRange> {
+    /// Take `n` pages, lowest-address first fit, at a start whose sum with
+    /// `offset` bytes is a multiple of `align` (`process_layout::aligned_fit`).
+    /// The head of the run the alignment skips stays a free run, and so does
+    /// the rest above the reservation. The caller has grown the table to
+    /// [`Self::capacity_needed`].
+    fn alloc(&mut self, n: u64, align: u64, offset: u64) -> Option<ReservedRange> {
         debug_assert!(self.capacity_needed().is_none());
-        // Lowest-address first fit.
-        let i = self.runs().iter().position(|r| r.page_count >= n)?;
+        let bytes = n.checked_mul(PAGE_SIZE)?;
+        let (i, start) = self.runs().iter().enumerate().find_map(|(i, r)| {
+            let end = r.va_start + r.page_count * PAGE_SIZE;
+            process_layout::aligned_fit(r.va_start, end, bytes, align, offset).map(|s| (i, s))
+        })?;
         let run = self.runs()[i];
-        if run.page_count == n {
-            self.remove_run(i);
-        } else {
-            self.runs()[i] = Run {
-                va_start: run.va_start + n * PAGE_SIZE,
-                page_count: run.page_count - n,
-            };
+        let head = (start - run.va_start) / PAGE_SIZE;
+        let above = start + bytes;
+        let tail = run.page_count - head - n;
+        match (head, tail) {
+            (0, 0) => self.remove_run(i),
+            (0, _) => self.runs()[i] = Run { va_start: above, page_count: tail },
+            (_, 0) => self.runs()[i].page_count = head,
+            (_, _) => {
+                self.runs()[i].page_count = head;
+                // The caller kept `capacity >= live + 2`, and the maximal runs
+                // number at most `live + 1` before this reservation, so the
+                // split's second run has a slot.
+                self.insert_run(i + 1, Run { va_start: above, page_count: tail });
+            }
         }
         self.live += 1;
-        Some(ReservedRange { va_start: run.va_start, page_count: n })
+        Some(ReservedRange { va_start: start, page_count: n })
     }
 
     fn free(&mut self, va: u64, pages: u64) {
@@ -268,6 +284,19 @@ static ARENA: SpinMutex<Arena> = SpinMutex::new(Arena::new());
 /// remains (either the arena is full or fragmented).
 #[stable(feature = "seraph_ext", since = "1.0.0")]
 pub fn reserve_pages(n: u64) -> Result<ReservedRange, ReserveError> {
+    reserve_pages_aligned(n, PAGE_SIZE, 0)
+}
+
+/// Reserve `n` contiguous pages as [`reserve_pages`] does, at a start whose
+/// sum with `offset` bytes is a multiple of `align`: a demand region's base
+/// at `process_layout::demand_region_align`, or a guarded stack's usable
+/// base `offset` bytes above its guard. Errors as [`reserve_pages`]'s, and
+/// [`ReserveError::OutOfSpace`] when no run holds an aligned fit.
+pub(crate) fn reserve_pages_aligned(
+    n: u64,
+    align: u64,
+    offset: u64,
+) -> Result<ReservedRange, ReserveError> {
     if n == 0 {
         return Err(ReserveError::InvalidArgument);
     }
@@ -275,7 +304,7 @@ pub fn reserve_pages(n: u64) -> Result<ReservedRange, ReserveError> {
         let mut arena = ARENA.lock();
         arena.ensure_init();
         let Some(capacity) = arena.capacity_needed() else {
-            return arena.alloc(n).ok_or(ReserveError::OutOfSpace);
+            return arena.alloc(n, align, offset).ok_or(ReserveError::OutOfSpace);
         };
         drop(arena);
         // Grow the table with the lock released: the byte heap takes its own

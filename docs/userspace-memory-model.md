@@ -146,7 +146,10 @@ with no override the full `alloc` / `std` collections surface (`Box`, `Vec`, `St
 - **Bootstrap.** Before `fn main()` runs, `std::os::seraph::_start`
   installs the heap floor at the process's heap base, drawn per process
   from the heap zone's window via one raw non-allocating `SYS_GETRANDOM`
-  call (ASLR, [#39](https://github.com/kottlerg/seraph/issues/39)). In a
+  call (ASLR, [#39](https://github.com/kottlerg/seraph/issues/39)) and
+  rounded down to a demand region's alignment
+  ([Page Reservations](#page-reservations)), so the floor and the committed
+  growth region above it start 64 KiB-aligned. In a
   demand-paged process the floor is a demand region registered with the
   pager (`REGISTER_REGION`), so it costs VA, and frames only for the
   pages first touched. A process with no pager maps the floor eagerly
@@ -196,6 +199,17 @@ the process via the page-reservation allocator inside `std::sys::seraph`.
   window base when the entropy draw fails. Everything placed through the
   arena — spawned-thread stacks and IPC buffers, MMIO, shmem, stdio/pipe
   rings, ELF scratch — inherits the randomised base.
+- **Demand regions.** `std::os::seraph::register_demand_paged` and a
+  spawned thread's demand stack take their range from the arena at the
+  alignment `process_layout::demand_region_align` gives: 64 KiB, so each
+  whole 64 KiB demand chunk of the region (counted from its base) is one
+  aligned window, which the riscv64 kernel maps as one Svnapot translation
+  when memmgr backs it from a congruent run. A guarded stack aligns its
+  usable base, above its guard. The arena takes the lowest aligned fit;
+  the head of the run it skips stays free for a later reservation, so the
+  run table's bound holds. Foreign Memory caps keep page-granular
+  reservations. The main thread's stack growth range is not aligned: it
+  ends at the stack's committed pages below the creator-placed stack top.
 - **Spawned-thread IPC buffers.** A spawned thread's IPC buffer is a
   one-page Memory grant the runtime maps in the reservation arena, never a
   pager page, since the kernel's IPC-buffer copies are not restartable and
@@ -407,6 +421,12 @@ addresses in every mode.
 |---|---|---|---|
 | Sv39 (2³⁸), or unknown | base window `[1 GiB, 3 GiB)`, 60 GiB above the base | base window `[64 GiB, 96 GiB)`, 32 GiB above the base | `0x3F_0000_0000` |
 | `H` = 2⁴⁷ (x86-64 4-level, Sv48) or 2⁵⁶ (x86-64 5-level, Sv57) | base window at `H/8`, `H/64` wide, `H/4` above the base | base window at `H/2`, `H/64` wide, `H/4` above the base | `H/8` |
+
+The heap's base is aligned to a demand region's 64 KiB
+([Byte Heap](#byte-heap)), so its draw keeps four bits fewer than its
+window's slots: 15 of the Sv39 window's 19, and `log2(H) - 22` in a wider
+half. The arena's base keeps every bit; a demand region placed in it is
+64 KiB-aligned, so its own address keeps the arena's bits less four.
 
 Under Sv39 both zones lie below the bootstrap windows; in a wider half they
 lie above the whole fixed tier, so they grow with the address space (32 TiB

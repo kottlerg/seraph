@@ -198,9 +198,9 @@ struct Rate
 }
 
 /// A run of the CPU-bound load: the probe's calls and the witness's rate,
-/// and the probe's window, its logd calls and the host stalls the stall
-/// watcher saw, as spans from the load's start (no stall without the
-/// watcher).
+/// and the probe's window (from the end of its settle, where it was to start,
+/// to its end), its logd calls and the host stalls the stall watcher saw, as
+/// spans from the load's start (no stall without the watcher).
 struct SpinRun
 {
     probe: Probe,
@@ -334,17 +334,22 @@ fn spin_load(what: &str, probe_cpu: u32, cpus: u64, callers: Option<&Load>) -> S
         rate.over.as_micros()
     );
     let since = |at: Instant| at.saturating_duration_since(started);
+    // The window opens where the probe was to start, at the end of its
+    // settle, so a probe the kernel or the host kept from starting has that
+    // time inside its window, where the judgement weighs it.
+    let opened = SETTLE.min(since(from));
     let window = Span {
-        at: since(from),
-        took: rate.over,
+        at: opened,
+        took: since(from).saturating_add(rate.over).saturating_sub(opened),
     };
     if callers.is_some()
     {
         std::os::seraph::log!(
-            "fair_load: {what}: stall watch, stalls={} stalled={} us window={} us",
+            "fair_load: {what}: stall watch, stalls={} stalled={} us window={} us late={} us",
             stalls.len(),
             svctest_fair_judge::stalled_within(&stalls, window).as_micros(),
-            window.took.as_micros()
+            window.took.as_micros(),
+            since(from).saturating_sub(opened).as_micros()
         );
     }
     let logd = calls

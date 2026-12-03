@@ -34,6 +34,8 @@ pub mod fill;
 pub mod index;
 pub mod ledger;
 pub mod lock;
+#[cfg(test)]
+mod lock_model;
 pub mod object_va;
 pub mod pool;
 pub mod pressure;

@@ -6351,7 +6351,7 @@ mod tests
     {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-        use crate::lock::SpinMutex;
+        use crate::lock::SpinRwLock;
         use crate::{Fit, FreeRun};
 
         const THREADS: u64 = 4;
@@ -6386,7 +6386,7 @@ mod tests
             let cache = l.pool.add_cache(&mut l.arena).unwrap();
             setup.push((rec, reg, base, cache));
         }
-        let g = SpinMutex::new(l);
+        let g = SpinRwLock::new(l);
         let caps = AtomicU64::new(100);
         let split = |_: u64, _: u64| Some(caps.fetch_add(1, Ordering::Relaxed));
         let evicted = AtomicU64::new(0);
@@ -6409,7 +6409,7 @@ mod tests
                         {
                             let va = base + i * CHUNK;
                             let (run, f) = {
-                                let mut l = g.lock();
+                                let mut l = g.write();
                                 audit(&l);
                                 let l = &mut *l;
                                 let run =
@@ -6432,7 +6432,7 @@ mod tests
                             // The write and the map, with G released.
                             std::thread::yield_now();
                             let refill = {
-                                let mut l = g.lock();
+                                let mut l = g.write();
                                 audit(&l);
                                 let l = &mut *l;
                                 if xorshift(&mut x) % 4 == 0
@@ -6453,7 +6453,7 @@ mod tests
                                 continue;
                             };
                             let mut runs = refill.split(split);
-                            let mut l = g.lock();
+                            let mut l = g.write();
                             audit(&l);
                             let l = &mut *l;
                             l.pool
@@ -6467,7 +6467,7 @@ mod tests
                 let mut x = 0x2545_F491_4F6C_DD1D;
                 while !done.load(Ordering::Relaxed)
                 {
-                    let mut l = g.lock();
+                    let mut l = g.write();
                     audit(&l);
                     let l = &mut *l;
                     let pick = xorshift(&mut x);
@@ -6492,7 +6492,7 @@ mod tests
             }
             done.store(true, Ordering::Relaxed);
         });
-        let l = g.lock();
+        let l = g.write();
         audit(&l);
         let backed: u64 = setup
             .iter()

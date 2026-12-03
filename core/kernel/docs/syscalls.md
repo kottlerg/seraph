@@ -1884,7 +1884,9 @@ one batch to the next.
 
 Between two batches the call takes the interrupts pending on its CPU and then, when that CPU's
 return work holds a stop, an upcall, or a run-limit fault, or a preemption with a thread queued on
-the CPU that outranks the caller, or when the caller is marked to leave the CPU (stopped by
+the CPU that outranks the caller or with a home pass's displacement request naming the caller
+([scheduler.md](scheduler.md) § Wake Preemption, The home pass's displacement), or when the caller
+is marked to leave the CPU (stopped by
 `SYS_THREAD_STOP`, held by `SYS_ASPACE_HOLD`, or moved by a hard-affinity change;
 [scheduling-internals.md](scheduling-internals.md) § Return Work), returns the pages zeroed so far;
 the return to user mode that follows switches, stops or delivers, and deschedules a caller marked to
@@ -1893,7 +1895,8 @@ The return work is read only between batches, so every call zeroes at least one 
 that is always outranked still advances. A slice expiry does not end the call: a tick that lands in
 a window between batches refills the slice without rescheduling, as in every preemption-disabled
 window (§ `SYS_THREAD_STOP`, Latency contract). The return switches only to a thread that outranks
-the caller, so a thread at the caller's own level runs at the caller's first slice expiry with
+the caller, or to a fair thread a home pass linked in the CPU's front segment, which displaces the
+caller; any other thread at the caller's own level runs at the caller's first slice expiry with
 preemption enabled after that refill, a full slice later at the least, not when the call returns. A
 batch after the first whose checks fail (a split shrank the region, a retype reached the range, the
 handle was revoked or deleted) also ends the call with the count so far, and the next call, starting
@@ -4489,8 +4492,8 @@ intact (see [capability-internals.md](capability-internals.md) § Safe Delegatio
   bounded batches or in preempt-disabled, interrupt-enabled windows, and re-check
   state between batches (see [scheduling-internals.md](scheduling-internals.md)
   § Lock Hierarchy). `SYS_MEMORY_ZERO` and `SYS_MEMORY_WRITE`, whose length the caller chooses,
-  also return between two of their batches when a thread may outrank the caller, with the pages
-  stored so far (§ `SYS_MEMORY_ZERO`, § `SYS_MEMORY_WRITE`).
+  also return between two of their batches when a thread may outrank the caller or a home pass
+  displaces it, with the pages stored so far (§ `SYS_MEMORY_ZERO`, § `SYS_MEMORY_WRITE`).
 
 - **Blocking syscalls are interruptible.** Any syscall that can block (`SYS_IPC_CALL`,
   `SYS_IPC_RECV`, `SYS_IPC_REPLY_RECV`, `SYS_NOTIFICATION_WAIT`, `SYS_EVENT_RECV`,

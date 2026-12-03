@@ -70,7 +70,9 @@ pub(crate) fn dtb_holds(input: &[u8])
 /// The supervisor-level APLIC domains `aplics` a tree reports follow the
 /// devicetree's interrupt-id rule (`abi/boot-protocol/README.md` § riscv64
 /// Interrupt Ids): in ascending order of base, the first's `gsi_base` 0 and
-/// each next one's the sum of the sources before it.
+/// each next one's the sum of the sources before it. A domain at base 0 is
+/// numbered like any other: the rule counts every such node with a `reg`, and
+/// the kernel's admission, not the parser, refuses a zero base.
 fn aplics_hold(aplics: &AplicDomains)
 {
     assert!(aplics.as_slice().len() <= boot_protocol::MAX_APLICS);
@@ -78,7 +80,7 @@ fn aplics_hold(aplics: &AplicDomains)
     let mut base = 0u64;
     for aplic in aplics.as_slice()
     {
-        assert!(aplic.base >= base && aplic.base != 0);
+        assert!(aplic.base >= base);
         assert_eq!(aplic.gsi_base, gsi_base);
         gsi_base = gsi_base.saturating_add(aplic.sources);
         base = aplic.base;

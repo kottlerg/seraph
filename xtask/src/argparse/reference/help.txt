@@ -679,7 +679,8 @@ Options:
       --shard <K/N>           Verify the K-th of N parts of the crate's harnesses: of Kani's list of them, sorted by path, every N-th from the K-th, so the N parts take each harness once
       --plan                  Print the jobs CI's matrix runs, one per crate the run would verify or per shard of a crate split into shards, and exit, verifying nothing
       --skip-passed           With --plan, leave out each job whose pass a run of this repository stored (an artifact named by the job's key, read with gh), printing the run that proved it
-      --pass-record <DIR>     With --shard, when the harnesses judged are exactly the shard's and all passed, write the record of the job's pass to DIR, as the file CI stores it as: kani-pass-<key>.txt
+      --pass-record <DIR>     With --shard, write to DIR the record of each harness that passes, as it passes (kani-part-<key>.txt), and, when every harness of the shard passed or a stored part holds it, the record of the job's pass, as the file CI stores it as: kani-pass-<key>.txt
+      --reuse-parts           With --pass-record, first read the stored parts of the job's key (artifacts kani-part-<key>, read with gh) and verify only the shard's harnesses no part records as passed
       --github-output <FILE>  With --plan, append the workflow's outputs to FILE (`$GITHUB_OUTPUT`): the matrix and whether it holds a job
       --pin                   Print the pinned Kani release and exit, verifying nothing
       --wait-host <SECS>      When the host refuses this command, wait up to SECS for it to admit it, asking again every 10 s, instead of failing at once; at the bound the command fails with the last refusal
@@ -699,7 +700,8 @@ Options:
       --shard <K/N>           Verify the K-th of N parts of the crate's harnesses: of Kani's list of them, sorted by path, every N-th from the K-th, so the N parts take each harness once
       --plan                  Print the jobs CI's matrix runs, one per crate the run would verify or per shard of a crate split into shards, and exit, verifying nothing
       --skip-passed           With --plan, leave out each job whose pass a run of this repository stored (an artifact named by the job's key, read with gh), printing the run that proved it
-      --pass-record <DIR>     With --shard, when the harnesses judged are exactly the shard's and all passed, write the record of the job's pass to DIR, as the file CI stores it as: kani-pass-<key>.txt
+      --pass-record <DIR>     With --shard, write to DIR the record of each harness that passes, as it passes (kani-part-<key>.txt), and, when every harness of the shard passed or a stored part holds it, the record of the job's pass, as the file CI stores it as: kani-pass-<key>.txt
+      --reuse-parts           With --pass-record, first read the stored parts of the job's key (artifacts kani-part-<key>, read with gh) and verify only the shard's harnesses no part records as passed
       --github-output <FILE>  With --plan, append the workflow's outputs to FILE (`$GITHUB_OUTPUT`): the matrix and whether it holds a job
       --pin                   Print the pinned Kani release and exit, verifying nothing
       --wait-host <SECS>      When the host refuses this command, wait up to SECS for it to admit it, asking again every 10 s, instead of failing at once; at the bound the command fails with the last refusal

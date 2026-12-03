@@ -189,11 +189,16 @@ is 1 GiB-aligned, which preserves the 2 MiB VA≡PA congruence these leaves requ
 reserves the natural granule for a future 1 GiB gigapage direct map (not used today).
 
 Userspace mappings use 4 KiB pages by default. Large page support for userspace is
-a future optimisation. On RISC-V, uncacheable (MMIO) user mappings additionally use
+a future optimisation. On RISC-V, user mappings, cacheable and MMIO alike, additionally use
 the Svnapot 64 KiB contiguity hint where a mapping produces an eligible aligned,
 physically-contiguous group of 4 KiB leaves — a TLB-reach optimisation that keeps
 4 KiB granularity at the API (see
 [memory-internals.md](../core/kernel/docs/memory-internals.md) § NAPOT Contiguity (RISC-V)).
+memmgr backs the demand chunks of a 64 KiB-aligned region from 64 KiB-aligned runs where it can,
+which makes them eligible
+([services/memmgr/docs/memory-pool.md](../services/memmgr/docs/memory-pool.md) § Per-CPU caches).
+`SYS_ASPACE_HARVEST` reports accessed state per group there
+([syscalls.md](../core/kernel/docs/syscalls.md) § `SYS_ASPACE_HARVEST`).
 
 ### W^X Enforcement
 

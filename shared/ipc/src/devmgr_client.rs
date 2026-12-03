@@ -13,7 +13,9 @@
 #[cfg(feature = "rustc-dep-of-std")]
 use core::prelude::rust_2024::*;
 
-use crate::{DEVMGR_LABELS_VERSION, IpcMessage, devmgr_errors, devmgr_labels, ipc_call};
+use crate::{
+    DEVMGR_LABELS_VERSION, IpcMessage, devmgr_errors, devmgr_labels, ipc_call, ipc_call_timeout,
+};
 
 /// Why [`report_driver_ready`] failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -271,6 +273,59 @@ pub unsafe fn query_device_location(
     // SAFETY: the caller guarantees `ipc_buf` is the registered IPC buffer.
     let reply = unsafe { ipc_call(class_send, &request, ipc_buf) }.map_err(ClassCallError::Call)?;
     class_call_location(&reply)
+}
+
+/// [`query_device`] with its call bounded by `timeout_ms` milliseconds
+/// (`ipc_call_timeout`), for a caller that must not wait on a devmgr that
+/// does not answer. Logs nothing.
+///
+/// # Safety
+/// `ipc_buf` must point to the calling thread's registered IPC buffer page.
+///
+/// # Errors
+/// As [`query_device`], and [`ClassCallError::Call`] with `WouldBlock` when
+/// the bound passes with no answer.
+#[expect(
+    clippy::large_stack_frames,
+    reason = "the request and reply `IpcMessage`s (568 B each) and the builder's copy; on its \
+              caller's stack, 32 KiB at the smallest (a std process's main thread)"
+)]
+pub unsafe fn query_device_timeout(
+    class_send: u64,
+    ordinal: u64,
+    ipc_buf: *mut u64,
+    timeout_ms: u32,
+) -> Result<u64, ClassCallError>
+{
+    let request = IpcMessage::builder(devmgr_labels::QUERY_DEVICE)
+        .word(0, u64::from(DEVMGR_LABELS_VERSION))
+        .word(1, ordinal)
+        .build();
+    // SAFETY: the caller guarantees `ipc_buf` is the registered IPC buffer.
+    let reply = unsafe { ipc_call_timeout(class_send, &request, ipc_buf, timeout_ms) }
+        .map_err(ClassCallError::Call)?;
+    class_call_cap(&reply)
+}
+
+/// [`first_device`] with each `QUERY_DEVICE` call bounded by `timeout_ms`
+/// milliseconds ([`query_device_timeout`]). Logs nothing.
+///
+/// # Safety
+/// `ipc_buf` must point to the calling thread's registered IPC buffer page.
+///
+/// # Errors
+/// As [`first_device_from`], and [`query_device_timeout`]'s bound.
+pub unsafe fn first_device_timeout(
+    class_send: u64,
+    ipc_buf: *mut u64,
+    timeout_ms: u32,
+) -> Result<u64, ClassCallError>
+{
+    // SAFETY: the caller guarantees `ipc_buf` is the registered IPC buffer.
+    first_live_from(0, |ordinal| unsafe {
+        query_device_timeout(class_send, ordinal, ipc_buf, timeout_ms)
+    })
+    .map(|(_, cap)| cap)
 }
 
 /// The driver at the lowest ordinal of the class whose class SEND is

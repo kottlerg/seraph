@@ -266,10 +266,12 @@ is a complete checkpoint's whose executable runs lie in the image's executable s
 loads the image at the checkpoint's load bias and its bootstrap surfaces at the checkpoint's
 addresses, gives the child the checkpoint's argv and env and the bytes of its writable segments,
 stack and TLS block, private when the checkpoint declares its image private, applies its
-declarations, and sets `ProcessInfo.restore_sp` to its restore stack pointer. Once the child exists
-it makes every region of the checkpoint again on the child's memmgr record and backs each page the
-checkpoint holds bytes of (`REGISTER_REGION`, `ATTACH_OBJECT` of the zero object, `FILL_REGION` on a
-copy of the child's memmgr SEND), charged to the child; a refusal there destroys the child and fails
+declarations, having memmgr mark a child declared undebuggable no-lend first as Label 21 does (a
+failed mark failing the create with `OUT_OF_MEMORY`), and sets `ProcessInfo.restore_sp` to its
+restore stack pointer. Once the child exists it makes every region of the checkpoint again on the
+child's memmgr record and backs each page the checkpoint holds bytes of (`REGISTER_REGION`,
+`ATTACH_OBJECT` of the zero object, `FILL_REGION` on a copy of the child's memmgr SEND), charged to
+the child; a refusal there destroys the child and fails
 the create with memmgr's code. procmgr deletes its copy of the handle on every path. A request that
 sets the flag with `CREATE_ARGV_ENV`, `CREATE_PINNED`, `CREATE_PHYS_ACCESS` or `CREATE_DMA_HOLD` is
 refused `INVALID_ARGUMENT` before any resource is acquired, as is one whose handle memmgr takes for
@@ -1225,7 +1227,14 @@ the page, the caps already derived for the reply then deleted. The refusal order
 | caller's cap badge | The sender's own process badge (its `ProcessInfo.procmgr_endpoint_cap`); a process handle is refused (§ Messages) |
 | caps | none; procmgr deletes any cap the message carried |
 
-The sender declares itself undebuggable: procmgr marks it; deletes the debugger watch an attach left
+The sender declares itself undebuggable. procmgr first has memmgr mark it no-lend
+(`memmgr_labels::MARK_NO_LEND`), after the table lock is released, so memmgr lends none of its
+chunks to a committed draw and none stays lent: memmgr declines the restore of a lent chunk with
+code 11, which only the crash binding the declaration removes would deliver to a crash service
+([memmgr IPC Interface](../../memmgr/docs/ipc-interface.md) § Label 38: `MARK_NO_LEND`). A mark
+that fails fails the declaration, with nothing unbound; a process created while memmgr was unwired,
+which has no memmgr record, takes no mark. Then procmgr marks it; deletes the debugger watch an
+attach left
 (Label 20), so no debugger's death binds it back; unbinds the exception class of its main thread and
 of every thread it registered (Label 22) wherever procmgr bound it (under the process badge or a
 crash badge) or a debugger did (under the debugger tag, Label 20), and the upcall class wherever a
@@ -1248,8 +1257,11 @@ logd does not declare: every log call to it is bounded, so a holder that stops i
 log output for at most that bound. Nor do the serial and framebuffer drivers: no thread of logd's
 but a sink's own writer waits on either for longer than `SINK_STALL_MS`
 ([logd IPC interface](../../logd/docs/ipc-interface.md#output-sinks) § Output sinks). Replies
-`SUCCESS`, or `INVALID_BADGE` when the badge names no live process or the request came on a
-process handle.
+`SUCCESS`; `INVALID_BADGE` when the badge names no live process or the request came on a
+process handle, or when memmgr holds no record of the sender, as for a process being torn down; or
+`OUT_OF_MEMORY` when the call to memmgr failed. Either failure makes no declaration: the sender
+stays debuggable. crashd ignores the reply, which leaves it bound after a failure, never lendable:
+its budget node is in the system reserve, whose chunks memmgr never evicts.
 
 Any process may declare itself, on its own cap alone: the badge names the sender, and the process
 handle its creator holds carries `procmgr_labels::PROCESS_HANDLE_TAG`, on which procmgr refuses the

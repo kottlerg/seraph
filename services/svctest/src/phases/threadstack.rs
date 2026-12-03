@@ -15,9 +15,12 @@
 //!     page; the process must NOT exit cleanly (the guard fault kills it and
 //!     procmgr tears the process down), must not print `SURVIVED`, and should
 //!     carry a fault-class exit reason (`>= EXIT_FAULT_BASE`).
-//!   * `bigframe` — a worker calls a function whose one frame is larger than
-//!     its usable stack and writes only the frame's lowest byte, past the
-//!     guard; same verdict as `guard`, which only stack probes deliver.
+//!   * `bigframe` — a worker whose guard lies directly above a demand region
+//!     the fixture mapped calls a function whose one frame is larger than its
+//!     usable stack and writes only the frame's lowest byte, past the guard,
+//!     in that region; same verdict as `guard`, which only stack probes
+//!     deliver. A fixture that finds its guard elsewhere prints `layout:`,
+//!     which fails the phase, as it does for `splitframe` and `span`.
 //!   * `splitframe` — a worker near its usable base calls a split frame that
 //!     calls a page-sized leaf, whose one write lies about 10 KiB below the
 //!     last; same verdict as `guard`, which only a guard of more than two
@@ -137,6 +140,10 @@ fn check_overflow(mode: &str, paging: Paging)
 {
     let (out, status) = run(mode, paging);
     let mode = format!("{mode}{}", paging.label());
+    if let Some(line) = out.lines().find(|l| l.starts_with("layout:"))
+    {
+        panic!("threadstack: {mode}: no mapped memory directly below the guard: {line}");
+    }
     assert!(
         !out.lines().any(|l| l.trim() == "SURVIVED (BUG)"),
         "threadstack: {mode}: guard did not fault — overflow survived"

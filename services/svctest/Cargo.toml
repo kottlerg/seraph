@@ -51,7 +51,7 @@ namespace-protocol = { path = "../../shared/namespace-protocol" }
 # `Pmu`, `PmuEvent` and `PmuMode`: the pmu_authority phase describes the CPU's
 # counters through the copy svcmgr delivers and names the events it opens.
 pmu = { path = "../../shared/pmu", features = ["client"] }
-# `memory_wait::waited_retries`: the logd_reserve phase reads svcmgr's line
+# `memory_wait::read_waited`: the logd_reserve phase reads svcmgr's line
 # for a restart of logd its memory wait made, which svcmgr writes through
 # `memory_wait::WaitedLine`.
 svcmgr-defs = { path = "../svcmgr/svc-defs" }

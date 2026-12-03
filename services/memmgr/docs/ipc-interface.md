@@ -36,8 +36,8 @@ Two privilege classes:
 
 - **Procmgr-only** labels (`REGISTER_PROCESS`, `PROCESS_DIED`,
   `DONATE_MEMORY_CAPS`, `DELEGATE_ASPACE`, `MAKE_RESIDENT`,
-  `MAKE_PRIVATE`, `CAPTURE_CHUNKS`, `MARK_CHECKPOINT`) are callable only over the cap
-  that init transfers to procmgr at procmgr's bootstrap round. memmgr
+  `MAKE_PRIVATE`, `CAPTURE_CHUNKS`, `MARK_CHECKPOINT`, `MARK_NO_LEND`) are callable only
+  over the cap that init transfers to procmgr at procmgr's bootstrap round. memmgr
   identifies this cap by badge and rejects procmgr-only calls received over
   any other badged cap, replying `UNAUTHORIZED`.
 - **Universal** labels (`REQUEST_MEMORY_CAPS`, `RELEASE_MEMORY_CAPS`,
@@ -612,7 +612,7 @@ universal — returns aggregate counts only, no caps and no state change.
 | data[13] | `swap_slots_free` — the swap slots registered and not taken; `0` while no swap service is registered (§ Labels 22 to 26) |
 | data[14] | `evictions` — the evictions memmgr has begun, background or direct, a count (not bytes) that only moves up, wrapping ([`memory-pool.md`](memory-pool.md#eviction) § Eviction) |
 | data[15] | `allowance_bytes` — the overcommit allowance, what `promised` may exceed `data[3]` by: a chunk's pages for every free swap slot (`data[13]`), less the pages compression already freed from the chunks evicted and not on disk, plus the pages of the evicted chunks of committed regions; `0` while no swap service is registered ([`memory-pool.md`](memory-pool.md#commit) § Commit, Overcommit) |
-| data[16] | `draw_room_bytes` — the free pages a fault on a committed page of a process outside the system reserve may take now: all of `data[3]` while no swap slot is registered, else those above the growth floor, `data[11]`; open at `DEMAND_CHUNK_BYTES` or more, room for any one committed draw ([`memory-pool.md`](memory-pool.md#commit) § Commit, Overcommit); it reads `data[3]` less the run of a cache refill in flight, a part of `data[23]` no selection reaches until the refill ends ([`memory-pool.md`](memory-pool.md#per-cpu-caches) § Per-CPU caches) |
+| data[16] | `draw_room_bytes` — the free pages a fault on a committed page of a process outside the system reserve may take now: all of `data[3]` while no swap slot is registered, else those above the committed draws' floor, `data[6]` plus the lesser of `data[6]` and the swapped pages of uncommitted regions not lent (`data[10]` less `data[18]` and `data[30]`), at most the growth floor `data[11]` ([`memory-pool.md`](memory-pool.md#eviction) § Eviction, Lent chunks); open at `DEMAND_CHUNK_BYTES` or more, room for any one committed draw ([`memory-pool.md`](memory-pool.md#commit) § Commit, Overcommit); it reads `data[3]` less the run of a cache refill in flight, a part of `data[23]` no selection reaches until the refill ends ([`memory-pool.md`](memory-pool.md#per-cpu-caches) § Per-CPU caches) |
 | data[17] | `uncommitted_free_bytes` — the free pages outside `promised`, which every admission but a commitment's reads and the pressure level is computed from: the lesser of `data[3]` plus `data[15]` less `data[8]`, and `data[3]`; `data[3]` less `data[8]` while `data[15]` is `0` ([`memory-pool.md`](memory-pool.md#commit) § Commit, Promised); it reads `data[3]` less the run of a cache refill in flight, a part of `data[23]` no selection reaches until the refill ends ([`memory-pool.md`](memory-pool.md#per-cpu-caches) § Per-CPU caches) |
 | data[18] | `committed_swapped_bytes` — the part of `data[8]` the evicted chunks of committed regions hold for their restores: the subset of `data[10]` in committed regions, which `promised` holds again once a chunk holds no frame of its own ([`memory-pool.md`](memory-pool.md#commit) § Commit, Overcommit); the rest of `data[8]` is the commitments' pages never backed or discarded and their page-table and metadata bounds |
 | data[19] | `cspace_used_slots` — the used slots of memmgr's own `CSpace` (`CAP_INFO_CSPACE_USED`), a count, not bytes: the caps memmgr holds, its free runs' and grants' among them, so a cap it kept by mistake raises it for good ([`memory-pool.md`](memory-pool.md#cspace-headroom) § CSpace headroom; § Capability Transfer) |
@@ -626,6 +626,7 @@ universal — returns aggregate counts only, no caps and no state change.
 | data[27] | `stripe_spins` — the spin iterations those takes made, a count that only moves up, wrapping |
 | data[28] | `restores` — the times memmgr made an evicted chunk resident with its ledger lock held for the whole restore, for a fault or a `SWAP_RESTORE`, a count that only moves up, wrapping ([`memory-pool.md`](memory-pool.md#concurrency) § Concurrency) |
 | data[29] | `restore_held_us` — the microseconds the ledger lock was held across those restores, a sum that only moves up, wrapping |
+| data[30] | `lent_swapped_bytes` — the part of `data[10]` in the chunks of uncommitted regions lent to the committed draws: evicted for a committed draw that found too few free pages while the restore headroom the committed draws leave was short of `data[6]`; `data[11]` counts them and `data[16]`'s floor does not, and a lent chunk's restore is a committed draw ([`memory-pool.md`](memory-pool.md#eviction) § Eviction, Lent chunks) |
 
 The all-RAM-accounted identity is `data[0] == data[1] + data[2]`: every page
 is either fixed kernel reserve or in memmgr's pool. `pool_total` counts owned
@@ -692,7 +693,7 @@ when a free run enters or leaves a cache. `data[24]` to `data[29]` measure
 memmgr's locks: a reader takes two replies around a workload and reads the
 differences, the lock waits against the faults served and the restores'
 hold against the time elapsed.
-`data[3]` to `data[29]` are appended after the identity terms;
+`data[3]` to `data[30]` are appended after the identity terms;
 readers needing only the identity may ignore them.
 
 ### Label 7: `REGISTER_REGION`
@@ -1921,6 +1922,37 @@ label clears it. `OBJECT_READ` reports it (§ Label 35).
 | 4 | `INVALID_ARGUMENT` | A cap is missing, the handle names no live object, or the account is no SEND on memmgr's endpoint or names another record than the object's sealer |
 | 5 | `UNAUTHORIZED` | The caller is not procmgr |
 
+#### Label 38: `MARK_NO_LEND`
+
+Mark a process no-lend. Privilege: procmgr-only.
+
+**Request:**
+
+| Field | Value |
+|---|---|
+| label | 38 |
+| data[0] | The process's memmgr badge (from its `REGISTER_PROCESS` reply) |
+
+procmgr sends it when the process declares itself undebuggable, before it removes the process's
+crash binding ([procmgr IPC Interface](../../procmgr/docs/ipc-interface.md) § Label 21:
+`DECLARE_NO_DEBUG`), and when it restores a process whose checkpoint declared it, before the
+process's entry is inserted ([docs/checkpoint-restore.md](../../../docs/checkpoint-restore.md)
+§ Restore creation). From then on no eviction lends a chunk of the process to a short committed
+draw, and each chunk of it lent already is lent no more, its pages leaving the lent count
+(`QUERY_POOL_STATUS` `data[30]`), so the restore of any of its chunks draws on the restore
+headroom and is never a lent chunk's restore, which memmgr declines with code 11 while the draw room
+is short, a decline only the crash service holds ([`memory-pool.md`](memory-pool.md#eviction)
+§ Eviction, Lent chunks). The mark stays with the record for its life; a repeat changes nothing.
+
+**Reply (success):** label 0, no words, no caps.
+
+**Error codes:**
+
+| Code | Name | Meaning |
+|---|---|---|
+| 4 | `INVALID_ARGUMENT` | The badge names no process |
+| 5 | `UNAUTHORIZED` | The caller is not procmgr |
+
 ### Kernel-origin fault message (`FAULT_LABEL`)
 
 Not a callable label. When a demand-paged process's thread takes a page fault the kernel cannot
@@ -1975,13 +2007,13 @@ and, for a process outside it, the system reserve do not cover the chunk's backe
 covering them cannot be taken, with code 6 or 8 when the runs cannot be recorded, with code 10 or 9
 when a page-table donation its map needs is refused at the max or the growth floor, and with code 9
 when a map fails or, with detail 0, the store runs cannot be mapped or the stored chunk does not
-decode (a committed region's chunk: § Committed fault declines); the chunk then stays evicted
-([`memory-pool.md`](memory-pool.md#eviction) § Eviction). A fault on a writing compressed chunk is
-restored from its store runs as a compressed chunk's, and its write cancelled. A fault on a chunk on
-disk replies `FAULT_REPLY_REDIRECT` naming the registered swap service's endpoint, with data word 0
-the slot word, which the endpoint receives as data word `FAULT_REDIRECT_WORD` (4): the slot in its
-low 28 bits, the slot's byte count less one in the next 16 (1 to 65536 bytes, a full slot's), and in
-the top 20 the low bits of the nonce counter of the seal the slot holds
+decode (a committed region's chunk, or a lent one: § Committed fault declines); the chunk then stays
+evicted ([`memory-pool.md`](memory-pool.md#eviction) § Eviction). A fault on a writing compressed
+chunk is restored from its store runs as a compressed chunk's, and its write cancelled. A fault on a
+chunk on disk replies `FAULT_REPLY_REDIRECT` naming the registered swap service's endpoint, with
+data word 0 the slot word, which the endpoint receives as data word `FAULT_REDIRECT_WORD` (4): the
+slot in its low 28 bits, the slot's byte count less one in the next 16 (1 to 65536 bytes, a full
+slot's), and in the top 20 the low bits of the nonce counter of the seal the slot holds
 (`free_pool::disk::slot_word`). The thread stays fault-blocked until the swap service, having handed
 memmgr the slot's bytes with the word (§ Label 25), resumes it on `SUCCESS` or `RESTORE_STALE`, or
 forwards it with the decline word of `RESTORE_DECLINED`. Two threads faulting on one chunk on disk
@@ -2013,11 +2045,11 @@ not executable, is declined with code 4.
 | 4 | The region's protection refuses the access |
 | 5 | No delegated address space |
 | 6 | The metadata arena cannot grow for the slots recording the run takes: its descriptor, and the chunk's path in the region's chunk table |
-| 7 | No free page can back the faulting page: for a fault in an uncommitted region, the free pool is empty after the deferred runs are rechecked, every free page outside `promised` is in the growth floor and the process's budget node is outside the system reserve, or none is outside `promised`; for any fault, the split of a run larger than the pages to back failed. A fault in a committed region whose draw finds no page is code 11 |
+| 7 | No free page can back the faulting page: for a fault in an uncommitted region, the free pool is empty after the deferred runs are rechecked, every free page outside `promised` is in the growth floor and the process's budget node is outside the system reserve, or none is outside `promised`; for any fault, the split of a run larger than the pages to back failed. A fault in a committed region whose draw finds no page, and a lent chunk's restore that finds too few, are code 11 |
 | 8 | The run cannot be recorded on its chunk in the region's chunk table |
 | 9 | The kernel's zero of the run failed ([`memory-pool.md`](memory-pool.md#frame-contents) § Frame contents), or the kernel's write of its content (an attachment's object page, a restored chunk's pages), or a map of the run into the process failed, after the page-table funding above when the pool was exhausted; memmgr unmaps whatever part of the run the failed map left mapped |
 | 10 | In an uncommitted region, the faulting page, or the faulting page and the least page-table funding its map needs, would take the subtree of the process's budget node, or of an ancestor, over its max; in a committed region, the least page-table funding would, once the region's page-table reservation no longer holds it (§ Committed fault declines); for a fault on a chunk memmgr is evicting, holds raw or evicted, in either kind of region, the page-table funding the map of the chunk's runs needs would, past what a committed region's page-table reservation still holds; a longer run is shortened before the fault is declined ([`memory-pool.md`](memory-pool.md) § Client page-table funding) |
-| 11 | A commit overrun: the faulting page lies in a committed region, or its chunk is an evicted chunk of one, and the free pool has no page for it (above the growth floor, for a process outside the system reserve, while a swap service has registered swap slots) even after memmgr evicted victims in its turn; only registered swap slots, or memmgr's own metadata taking free pages without admission, make it reachable ([`memory-pool.md`](memory-pool.md#commit) § Commit, Overcommit). crashd holds it until the draw room opens (`QUERY_POOL_STATUS` `data[16]`), and re-asks it while the room reads short and `data[22]` 0 |
+| 11 | A commit overrun: the faulting page lies in a committed region, or its chunk is an evicted chunk of one or a lent chunk ([`memory-pool.md`](memory-pool.md#eviction) § Eviction, Lent chunks), and the free pool has no page for it (above the committed draws' floor, for a process outside the system reserve, while a swap service has registered swap slots) even after memmgr evicted victims in its turn; no chunk of a process marked no-lend (§ Label 38) is lent; only registered swap slots, or memmgr's own metadata taking free pages without admission, make it reachable ([`memory-pool.md`](memory-pool.md#commit) § Commit, Overcommit). crashd holds it until the draw room opens (`QUERY_POOL_STATUS` `data[16]`), and re-asks it while the room reads short and `data[22]` 0 |
 | 12 | The faulting page's chunk is on disk: detail 0 when no swap service is registered to restore it, detail 1 when its slot's bytes failed authentication and the chunk is lost, detail 2 when the swap service could not read the chunk's slot (swapd forwards a held fault with it) and the chunk stays on disk, detail 3 when memmgr's own `CSpace` had no slot for the copy of the swap service's endpoint a redirect names ([`memory-pool.md`](memory-pool.md#receive-loop) § Receive loop) and the chunk stays on disk; memmgr itself produces details 0, 1 and 3 |
 
 Each demand run is recorded on its chunk in the region's chunk table, so
@@ -2060,7 +2092,9 @@ declined only:
 
 Only registered swap slots make a committed region's chunks evictable, and never an attachment's.
 A fault on one memmgr is evicting, or holds raw, maps the chunk's own runs back, and a fault on one
-it evicted restores the chunk; either is declined only:
+it evicted restores the chunk; either is declined only, as is the restore of a lent chunk of an
+uncommitted region, a committed draw too ([`memory-pool.md`](memory-pool.md#eviction) § Eviction,
+Lent chunks):
 
 - with code 11, when a restore's draw finds too few free pages for the chunk's backed pages even
   after memmgr evicted victims in its turn, and with code 7 when the runs covering them cannot then

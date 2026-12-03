@@ -33,7 +33,7 @@ The shape mirrors the README's "Bootstrap caps" table:
 | 4 | the `framebuffer` class `SEND`, derived from the `devmgr.class.framebuffer` publication (resolves the framebuffer driver via `QUERY_DEVICE`) |
 | 5 | a `KernelLog` cap carrying `Read`, derived with `RIGHTS_KLOG_READ` from the `KernelLog` source svcmgr holds (reads the kernel's console lines; [`handover-protocol.md`](handover-protocol.md) § Kernel log); absent when svcmgr holds none |
 | 6 | the `timed` `SEND`, derived from the `timed` publication (reads the wall clock once; [`sinks.md`](sinks.md) § Wall time); absent when no recipe provides `timed` |
-| 7 | a signal-only copy of svcmgr's log-sink open Notification (signalled with `logd_codec::sink_open::CONSOLE_WRITERS_OPEN` once logd's console writers are open; [`handover-protocol.md`](handover-protocol.md) § Startup ordering); absent when svcmgr has none |
+| 7 | a signal-only copy of svcmgr's log-sink open Notification (signalled with one `logd_codec::sink_open` bit per step of logd's start: `OWNER_STARTED`, `CONSOLE_WRITERS_OPEN` and `GATE_OPEN`; [`handover-protocol.md`](handover-protocol.md) § Startup ordering); absent when svcmgr has none |
 
 Every (re)launch mints `cap[0]` fresh from svcmgr's persistent master-log
 source, so a restarted logd re-attaches its RECV to the same endpoint
@@ -50,8 +50,10 @@ the serial driver's write endpoint and, when a framebuffer driver is present, `c
 framebuffer driver's, on its main thread, which resolves a driver again only when devmgr signals
 that class's watch; `cap[1]` is deleted after the handover release. logd keeps `cap[5]` for its
 lifetime and reads the kernel log through it. A helper thread calls `timed_labels::GET_WALL_TIME`
-once through `cap[6]`, then deletes it. logd signals `cap[7]` once its console writers are open,
-after the handover or at once on a restart with no handover source, then deletes it.
+once through `cap[6]`, then deletes it. logd signals `cap[7]` at each step of its start:
+`OWNER_STARTED` once its owner thread has started, `CONSOLE_WRITERS_OPEN`
+once its console writers are open (after the handover, or at once on a restart with no handover
+source), and `GATE_OPEN` once its owner's gate is open. It deletes the cap after `GATE_OPEN`.
 
 ## Endpoint
 
@@ -888,8 +890,13 @@ both are decisions, not defects:
   worst every sender's window, `HOLD_WINDOW` (16) entries each, twice that for those at `error`
   or more severe, and all the entries the serial sink was behind when it last stalled. pstore,
   which keeps the history across a reset, is #1498 ([sinks.md](sinks.md) § pstore).
-- **logd's own death.** The entries logd holds unwritten die with it; a restarted logd starts with
-  a history of its own. The processes that end logd, or the machine, wait on the flush barrier first
+- **logd's own death.** The entries logd holds unwritten die with it. When no next instance
+  follows, svcmgr's own lines about the death are not lost: svcmgr logs them while init-logd may
+  still serve the log endpoint, and otherwise prints them on the serial driver itself (svcmgr
+  restart protocol,
+  [§ Log sink start and emergency print](../../svcmgr/docs/restart-protocol.md#log-sink-start-and-emergency-print)),
+  while the entries the dead instance held stay lost. A restarted logd starts with a history of its
+  own. The processes that end logd, or the machine, wait on the flush barrier first
   (§ Flush barrier): pwrmgr before a power-off or reset, acpid before the register write that enacts
   one, crashd before it declines a fault, a fault of logd's own included. A fault of logd's owner
   thread leaves logd unable to answer the flush: crashd's wait ends at its bound, and the report's

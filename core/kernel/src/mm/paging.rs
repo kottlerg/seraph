@@ -238,6 +238,20 @@ impl PageFlags
             ..self
         }
     }
+
+    /// These flags with the memory type every RAM frame of
+    /// `[phys, phys + len)` takes, as [`Self::for_frame`] gives it for each,
+    /// when they share one; `None` when the persistent-store region holds
+    /// some of them and not others
+    /// ([`crate::mm::pstore::range_cache_mode`]).
+    #[must_use]
+    pub fn for_frames(self, phys: u64, len: u64) -> Option<Self>
+    {
+        Some(Self {
+            cache: crate::mm::pstore::range_cache_mode(phys, len)?,
+            ..self
+        })
+    }
 }
 
 /// The most a user leaf may ever allow: the Write and Execute rights of the

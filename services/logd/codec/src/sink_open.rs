@@ -13,3 +13,13 @@
 /// svcmgr launches the serial clients
 /// (`svcmgr_defs::serial_clients::writers_open`).
 pub const CONSOLE_WRITERS_OPEN: u64 = 1 << 0;
+
+/// logd's owner thread has started (`Owner::spawn` returned): it receives
+/// once its gate opens. svcmgr reads the step a log-sink instance reached
+/// from it (`svcmgr_defs::sink_watch`).
+pub const OWNER_STARTED: u64 = 1 << 1;
+
+/// logd's owner thread's gate is open: the owner receives on the log
+/// endpoint, and the instance serves. The last bit logd sends; it deletes the
+/// Notification's cap after it (`svcmgr_defs::sink_watch`).
+pub const GATE_OPEN: u64 = 1 << 2;

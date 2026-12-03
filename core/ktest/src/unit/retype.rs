@@ -1709,8 +1709,8 @@ fn seed_once(ctx: &TestContext, call: Call) -> Result<Measured, &'static str>
 
 /// Creating a `CSpace`, then an address space, whose one donation seeds the
 /// whole latency source takes interrupts throughout: of up to
-/// [`latency::ATTEMPTS`] conclusive calls of each kind, and at most
-/// [`latency::ATTEMPT_LIMIT`] calls, one sees a probe acknowledged inside it.
+/// [`latency::ATTEMPTS`] conclusive calls of each kind, made within
+/// [`latency::ATTEMPT_BUDGET_US`], one sees a probe acknowledged inside it.
 pub fn pool_seeding_takes_interrupts(ctx: &TestContext) -> TestResult
 {
     if !latency::cpus_present()
@@ -1793,8 +1793,8 @@ fn place_once(
 /// An explicit placement through `SYS_CAP_COPY` at `LAT_PLACE_SLOT` of a
 /// fresh `CSpace` takes interrupts throughout its pre-grow, which grows every
 /// leaf below that slot: of up to [`latency::ATTEMPTS`] conclusive placements,
-/// and at most [`latency::ATTEMPT_LIMIT`], one sees a probe acknowledged inside
-/// it, and no probe waits past `latency::LATENCY_BOUND_US`. A kernel that masks interrupts
+/// made within [`latency::ATTEMPT_BUDGET_US`], one sees a probe acknowledged
+/// inside it, and no probe waits past `latency::LATENCY_BOUND_US`. A kernel that masks interrupts
 /// for the whole pre-grow acknowledges a probe only once the placement returns.
 pub fn explicit_placement_takes_interrupts(ctx: &TestContext) -> TestResult
 {

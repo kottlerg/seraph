@@ -531,6 +531,16 @@ once it has registered a name, a line with it accepted; the phase requires logd'
 child to hold the two accepted lines alone. Last, it runs the `logd_death_forward` check again,
 against the new instance's fresh table and the death queue it registered.
 
+Every logd query svctest makes through `caps[6]`, and every stream send of the
+`logd-name-probe-child` and `logd-reclaim-child`, is bounded by `LOGD_CALL_BOUND` (5 s): a query
+not answered within it fails, and a child whose send is not answered within it exits with a code of
+its own, which the phase names. The `logd_reserve` and `logd_restart` phases' waits for the new
+instance take a failed read as a logd not yet serving and read again until their 30 s bound, then
+fail naming whether `LIST_PROCESSES` lists a next instance, and the last failed read, so svctest
+reaches its failure line and its shutdown request whatever logd does. The `logd_call_bound` phase,
+before both, requires an unanswered query to fail within the bound: it queries an endpoint svctest
+holds the receive side of and never receives on.
+
 The `logd_reserve` phase, just before it, skips when the staged fixture set does not declare
 `memhog`. It requires logd's budget node to be a system-reserve node, as logd's recipe's
 `reserve = yes` makes it ([`.svc` Service Definitions](../svcmgr/docs/service-definitions.md) §
@@ -549,17 +559,23 @@ before svcmgr's `stop memhog` line, the first of each after the kill, and memhog
 answer `PROBE` with a new nonce and no pages. svcmgr writes the stop line once procmgr has destroyed
 memhog, which frees the memory, and serves a stop and a restart on one event loop ([Restart
 Protocol](../svcmgr/docs/restart-protocol.md) § Death detection), so a stop asked for while it
-restarts logd waits for the restart, and the order of the two lines is the order of the restart and
-the stop, however long the restart takes. The kill comes first in the window because logd's death
-reaches svcmgr only once crashd, which every svctest set but `crash-endpoint` stages, has reported
-the fault, and the restart has to come before oomd's stop, its grace after the level reads
-`CRITICAL`. Nothing orders the two: crashd's report is bounded at 2 s (`FAULT_BOUND`), oomd's test
-grace is 2 s, and a death that reaches svcmgr after the stop leaves the stop line to the faulted
-instance, whose history the next one does not hold. The phase then fails naming that order: when
-the restart line is stamped after svctest read the level fallen, or when the new instance holds no
-stop line after the restart. crashd logs nothing after it declines logd's fault until procmgr has
-torn the old instance down, so a block it reports after logd's, that of the worker fault check 3
-makes among them, reaches the new instance whole.
+restarts logd on its death waits for the restart, and the order of the two lines is the order of the
+restart and the stop, however long the restart takes. A create of the next instance that procmgr
+refuses moves the restart into the log sink's memory wait: svcmgr serves a stop asked for during the
+wait, and its line, written while no logd receives, is dropped, while a timed retry at `CRITICAL`
+can restart logd before the stop. So before the order checks the phase fails naming the refused
+create and the wait when the new instance holds svcmgr's `restart of logd waited <n> timed retries`
+line stamped after the kill, and names the stop as served during the wait only when no stop line
+follows that line. The kill comes first in the window because logd's death reaches svcmgr only once
+crashd, which every svctest set but `crash-endpoint` stages, has reported the fault, and the restart
+has to come before oomd's stop, its grace after the level reads `CRITICAL`. Nothing orders the two:
+crashd's report is bounded at 2 s (`FAULT_BOUND`), oomd's test grace is 2 s, and a death that
+reaches svcmgr after the stop leaves the stop line to the faulted instance, whose history the next
+one does not hold. The phase then fails naming that order: when the restart line is stamped after
+svctest read the level fallen, or when the new instance holds no stop line after the restart. crashd
+logs nothing after it declines logd's fault until procmgr has torn the old instance down, so a block
+it reports after logd's, that of the worker fault check 3 makes among them, reaches the new instance
+whole.
 
 In the same window the `logd_reserve` phase makes three more checks (`critical_creates.rs`), the
 second and third skipped, each logging the skip line, when the staged set does not declare their

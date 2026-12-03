@@ -7,10 +7,11 @@
 //!
 //! The bundle is a single ESP file that packs the userspace init binary and
 //! every boot module into one contiguous container. The bootloader reads the
-//! file, parses this header layout, verifies every entry as a signed object
+//! file, parses this header layout, verifies the bundle's signed index
+//! ([`INDEX_ENTRY_NAME`]) and every entry it names as a signed object
 //! (docs/signing.md), ELF-loads the body of the entry named
 //! [`INIT_ENTRY_NAME`] into [`crate::BootInfo::init_image`], and exposes the
-//! remaining entries verbatim, trailers included, through
+//! remaining entries but the index verbatim, trailers included, through
 //! [`crate::BootInfo::modules`] using the same name strings.
 //!
 //! Layout (little-endian, packed by [`BundleHeader`] field order):
@@ -83,11 +84,20 @@ pub const PLATFORM_TABLE_PREFIX: &[u8] = b"/config/devmgr/platform/";
 
 /// Name of the bundle entry that holds the boot-time policy
 /// (docs/signing.md § Configuration), a configuration entry
-/// ([`CONFIG_PREFIX`]). Exactly one entry MUST carry this name: the bundle
-/// container is not signed, so a requirement the policy sets would be turned
-/// off by deleting the entry, and the bootloader refuses a bundle without
-/// it, or with two.
+/// ([`CONFIG_PREFIX`]). Exactly one entry MUST carry this name: a
+/// requirement the policy sets would be turned off by a bundle without the
+/// entry, so the bootloader refuses a bundle without it, as it refuses any
+/// name twice.
 pub const POLICY_ENTRY_NAME: &[u8] = b"/config/boot/policy.conf";
+
+/// Name of the bundle entry that holds the bundle's signed index
+/// (docs/signing.md § Which Stage Verifies What), a configuration entry
+/// ([`CONFIG_PREFIX`]): `objsig::index`'s format under its bundle names,
+/// naming every other entry with the SHA-512 of its body. The header is the
+/// one unsigned part of the bundle, so the bootloader acts on no entry the
+/// index does not name with its body, refuses a bundle that lacks an entry it
+/// names, and refuses a bundle without the index or with two.
+pub const INDEX_ENTRY_NAME: &[u8] = b"/config/boot/bundle.index";
 
 /// Whether the bundle entry `name` (NUL-trimmed) is configuration, verified
 /// in the configuration role: an install path under [`CONFIG_PREFIX`] that

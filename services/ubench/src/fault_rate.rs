@@ -14,9 +14,10 @@
 //! [`BENCH_CPU`], times it instead, as `pipeline`'s observer does: per window
 //! it reads its counter, starts every process, waits for each one's word that
 //! its chunks are backed, and reads again, so a sample is the window's elapsed
-//! cycles on that CPU. The CPU may halt in a window, so every window is also
-//! checked against the kernel's elapsed microseconds ([`bench::CycleRate`]),
-//! and a window whose counter did not count its elapsed time is left out.
+//! cycles on that CPU. The CPU may halt in a window, so every window in which
+//! it halted is also checked against the kernel's elapsed microseconds
+//! ([`bench::CycleRate::window_counted`]), and a window whose counter did not
+//! count its elapsed time is left out.
 
 use std::io::{Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -140,7 +141,7 @@ fn observe(counters: &Counters, storm: &mut Storm) -> Result<Measured, String>
     let mut samples = Vec::new();
     let mut clock_stopped = 0u64;
     let mut elapsed = 0u64;
-    let idle = IdleSpan::open();
+    let mut idle = IdleSpan::open();
     let rate = calibrate(counters, timed)?;
     for i in 0..WARMUP_WINDOWS + WINDOWS
     {
@@ -149,13 +150,17 @@ fn observe(counters: &Counters, storm: &mut Storm) -> Result<Measured, String>
             storm.send_all(b'n')?;
             storm.expect_all(b'r')?;
         }
+        // The halts of BENCH_CPU in the window alone: the mark before it ends
+        // the span's part since the last window.
+        let _ = idle.mark();
         let (cycles, micros) = window(counters, storm)?;
+        let halts = idle.mark();
         if i < WARMUP_WINDOWS
         {
             continue;
         }
         elapsed = elapsed.saturating_add(micros);
-        if rate.counted(cycles, micros)
+        if rate.window_counted(cycles, micros, halts)
         {
             samples.push(cycles);
         }

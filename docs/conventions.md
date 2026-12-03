@@ -265,9 +265,9 @@ The reviewer verdict is:
 - `BLOCKING ISSUES` when a defect is on the review surface or a reviewer returned no result;
 - `READY TO MERGE` otherwise.
 
-A PR meets the merge condition when its CI is green, its head contains `master` at a tip whose
-CI the head's proves together with the tip's own (§ CI Gating) or meets the conditions to merge
-without it (§ Syncing with `master`), and the last
+A PR meets the merge condition when its CI is green, its head contains `master` at a tip that
+admits its merge (§ CI Gating) or meets the conditions to merge without it (§ Syncing with
+`master`), and the last
 run at its head is a completed run (one with the reviewer and the auditor, a run of the
 reviewer alone that its audit has completed, or the auditor-only run of § Auditor-only run)
 with no failed agent, `AUDIT PASS`, and the reviewer verdict `READY TO MERGE`.
@@ -352,12 +352,15 @@ A PR's head MUST contain `master` when it merges, unless all of these hold at th
   master`, so a rename names both its paths) names no file that the PR's own change from it
   names;
 - GitHub reports the PR mergeable without conflict;
-- the CI run of `master`'s tip has finished green (§ CI Gating).
+- `master`'s tip admits a merge (§ CI Gating): its CI run has finished green, or the PR joins
+  the batch above the newest green run.
 
 The PR's green CI at its head and its run record for the head are owed as for any merge. When
 `master`'s change names a file the PR changes, comment-only or not, the PR syncs before it
-merges, under the rules below. `cargo xtask pr-check <N> --gate` checks these conditions and
-prints which case held.
+merges, under the rules below. That change holds every merge of the batch that the PR's head
+does not contain, so a PR joins a batch only when no merge of it before the PR's own shares a
+file with it, apart from a merge the head contains, which a sync built the head with.
+`cargo xtask pr-check <N> --gate` checks these conditions and prints which case held.
 
 A sync is a merge of `master` into the PR's branch, and its incoming diff is what that merge
 brings in: the diff from the PR's merge base with `master` before the sync to its merge base
@@ -602,21 +605,45 @@ inventory and per-workflow shape live in
 [build-system.md](build-system.md#continuous-integration); local
 equivalents are the `cargo xtask` commands documented there.
 
-`master`'s own CI runs on each push to it, and every merge commit gets a
-run of its own that no later push cancels, so it checks each merge,
-among them the merge of a PR that was not built with the commits
-`master` gained after its merge base (§ Syncing with `master`); the
-composition check (§ Composition check) is the other backstop. A red
-`master` is a composition defect, and it is fixed before anything else
-merges. While the CI run of `master`'s tip has not finished, no PR
-merges, since a pull request's run proves only the change on its side of
-the newest `master` commit whose run passed or is proving it (below).
-While the tip's run is red, or ended without a verdict, a PR merges only
-at a head that contains `master` and whose own green CI run selected its
-cells (the `select` job whose choice its jobs ran) after the tip's run
-ended, so that it proved the tip's change too and shows the combination
-green. `cargo xtask pr-check <N> --gate` refuses any other. A release is
-cut only from a green `master` (§ Release Production).
+`master`'s own CI runs on each push to it, and every merge commit gets a run of its own that no
+later push cancels, so it checks each merge, among them the merge of a PR that was not built with
+the commits `master` gained after its merge base (§ Syncing with `master`); the composition
+check (§ Composition check) is the other backstop. A red `master` is a composition defect, and it
+is fixed before anything else merges. A release is cut only from a green `master`
+(§ Release Production).
+
+A pull request's run proves only the change on its side of the newest `master` commit whose run
+passed or is proving it, and a run on a push to `master` proves every commit since the newest one
+whose run passed (below). So PRs merge back to back in batches, and the next run of `master` that
+passes proves a batch's merges together:
+
+- The batch is `master`'s first-parent merges since the newest commit whose own run passed. It is
+  empty when the tip's run passed, and any PR that may merge in every other respect merges then.
+- While the tip's run has not finished (or not started), a PR joins the batch as its next merge
+  when the batch holds fewer than four merges and no run of a merge of it has finished red or
+  without a verdict. Its head contains `master`, or the PR is disjoint from `master`'s change
+  since its merge base, which holds every merge of the batch the head lacks (§ Syncing with
+  `master`). A head that contains the tip owes nothing more than a disjoint one: its own run
+  proved its change, and the batch's next passing run proves the combination. A batch of four
+  merges takes no more until a run of one of them passes.
+- A red run of a merge of the batch, or one that ended without a verdict, is a composition
+  defect of the batch: every merge of the batch is a suspect, not only the one whose run failed,
+  and nothing merges until it is fixed. While the tip's run has not finished, no PR merges. Once
+  the tip's run is red, or ended without a verdict, a PR merges only at a head that contains
+  `master` and whose own green CI run selected its cells (the `select` job whose choice its jobs
+  ran) after the tip's run ended, so that it proved the tip's change too and shows the
+  combination green; the fix of the defect is such a PR.
+
+`cargo xtask pr-check <N> --gate` derives the batch from the repository and the CI runs alone,
+with no state of its own, refuses any merge these rules do not admit, and prints which case held
+and the batch's merges.
+
+The batch rule compares files, not behaviour. Two PRs that change different files can still
+break each other, as a change to a contract in one file breaks its caller in another, and the run
+of neither sees the other's change. The batch's next run is the first to build them together: it
+finds such a defect as a red run of the batch, under the rule above. The composition check of
+§ Composition check still runs after each merge, but it reads only the files two merges share,
+so it does not cover two merges that share none.
 
 A CI run boots the cells its change owes, not every cell. The `select` job of `build-test.yml`
 places each file the change touches by the layer record (`cargo xtask cells`,

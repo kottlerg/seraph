@@ -16,8 +16,8 @@
 //! boxes, the validated head and its delta), § Milestones, tool output in the
 //! body (§ Style), the Issues the body closes or references, and, with
 //! `--gate`, the merge gate (check rollup, merge state, `master` included or
-//! its change disjoint from the PR's files, and a passing review record for
-//! the head).
+//! its change disjoint from the PR's files, a tip whose batch admits the
+//! merge, and a passing review record for the head).
 //!
 //! What needs judgment stays with the pre-merge review: whether the body's
 //! claims match the diff, whether an acceptance item is delivered, and which
@@ -2027,19 +2027,48 @@ pub enum BaseCi
     {
         conclusion: String, at: String
     },
-    /// The tip has no run, or its runs could not be read: why.
+    /// The commit has no run on a push yet: GitHub starts one late at times.
+    NoRun,
+    /// Its runs could not be read: why.
     Unknown(String),
 }
 
-/// The CI state of the tip from the runs `gh run list --commit <tip> --json
-/// status,conclusion,updatedAt` returns for it, newest first: the newest
-/// decides, so a re-run that succeeded turns a red tip green.
+impl BaseCi
+{
+    /// The state as the gate's `batch:` line names it.
+    pub fn state(&self) -> String
+    {
+        match self
+        {
+            BaseCi::Green => "success".to_owned(),
+            BaseCi::Pending => "pending".to_owned(),
+            BaseCi::Unproven { conclusion, .. } if conclusion.is_empty() => "no verdict".to_owned(),
+            BaseCi::Red { conclusion, .. } | BaseCi::Unproven { conclusion, .. } =>
+            {
+                conclusion.clone()
+            }
+            BaseCi::NoRun => "no run".to_owned(),
+            BaseCi::Unknown(_) => "unread".to_owned(),
+        }
+    }
+
+    /// Whether the run has finished without succeeding: red, or without a
+    /// verdict.
+    fn failed(&self) -> bool
+    {
+        matches!(self, BaseCi::Red { .. } | BaseCi::Unproven { .. })
+    }
+}
+
+/// The CI state of a commit from the runs `gh run list --commit <commit>
+/// --json status,conclusion,updatedAt` returns for it, newest first: the
+/// newest decides, so a re-run that succeeded turns a red commit green.
 pub fn base_ci(runs: &Value) -> BaseCi
 {
     let Some(run) = runs.as_array().and_then(|runs| runs.first())
     else
     {
-        return BaseCi::Unknown("the tip has no run on a push".to_owned());
+        return BaseCi::NoRun;
     };
     if run["status"].as_str() != Some("completed")
     {
@@ -2058,6 +2087,216 @@ pub fn base_ci(runs: &Value) -> BaseCi
             at,
         },
     }
+}
+
+/// The most merges a batch holds (docs/conventions.md § CI Gating): a pull
+/// request joins a batch only while it holds fewer.
+pub const BATCH_CAP: usize = 4;
+
+/// A first-parent commit of the base branch above the newest one whose own
+/// run succeeded, and that run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchMerge
+{
+    pub commit: String,
+    pub subject: String,
+    /// The database id of its newest `BASE_WORKFLOW` run on a push, when it
+    /// has one.
+    pub run: Option<u64>,
+    pub ci: BaseCi,
+}
+
+/// The batch at the base branch's tip: the first-parent merges since the
+/// newest commit whose own run succeeded (docs/conventions.md § CI Gating),
+/// which that commit's successors' runs prove together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Batch
+{
+    /// The merges from the tip back, newest first: up to the newest commit
+    /// whose run succeeded, or to `BATCH_CAP` of them, or to the first whose
+    /// runs could not be read, whichever comes first.
+    pub merges: Vec<BatchMerge>,
+    /// The newest commit whose run succeeded, when the walk reached it.
+    pub green: Option<String>,
+}
+
+impl Batch
+{
+    /// A batch whose walk could not start: the tip's runs or the history
+    /// could not be read.
+    pub fn unread(tip: &str, why: String) -> Batch
+    {
+        Batch {
+            merges: vec![BatchMerge {
+                commit: tip.to_owned(),
+                subject: String::new(),
+                run: None,
+                ci: BaseCi::Unknown(why),
+            }],
+            green: None,
+        }
+    }
+
+    /// The tip's own run state; `Green` for an empty batch.
+    pub fn tip(&self) -> &BaseCi
+    {
+        self.merges.first().map_or(&BaseCi::Green, |m| &m.ci)
+    }
+
+    /// The line the gate prints for the batch: which case held, then each
+    /// merge with its run's state.
+    pub fn describe(&self, base: &str) -> String
+    {
+        let list = self
+            .merges
+            .iter()
+            .map(|m| {
+                format!(
+                    "{} {} ({})",
+                    short(&m.commit),
+                    pr_of(&m.subject),
+                    m.ci.state()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let n = self.merges.len();
+        let since = self.green.as_deref().map_or_else(
+            || "with no green run among them".to_owned(),
+            |g| format!("since {}, whose run succeeded", short(g)),
+        );
+        if n == 0
+        {
+            return format!("closed: the run of {base}'s tip succeeded");
+        }
+        let case = if self.merges.iter().any(|m| m.ci.failed())
+        {
+            "red"
+        }
+        else if self
+            .merges
+            .iter()
+            .any(|m| matches!(m.ci, BaseCi::Unknown(_)))
+        {
+            "unread"
+        }
+        else if self.green.is_none()
+        {
+            "full"
+        }
+        else
+        {
+            "open"
+        };
+        format!("{case}: {n} of at most {BATCH_CAP} merge(s) {since}: {list}")
+    }
+}
+
+/// The pull request a merge's subject names (`#N` of GitHub's `Merge pull
+/// request #N from ...`), or the subject itself.
+fn pr_of(subject: &str) -> &str
+{
+    subject
+        .strip_prefix("Merge pull request ")
+        .and_then(|rest| rest.split_whitespace().next())
+        .unwrap_or(subject)
+}
+
+/// Walk the base branch's first-parent `commits` (commit and subject, newest
+/// first) back to the newest one whose own run succeeded, reading each run
+/// with `read`; at most `BATCH_CAP` are read, since a batch that holds that
+/// many admits no merge whatever lies below it, and the walk stops at a run
+/// that could not be read.
+pub fn walk_batch(
+    commits: &[(String, String)],
+    mut read: impl FnMut(&str) -> (BaseCi, Option<u64>),
+) -> Batch
+{
+    let mut merges = Vec::new();
+    for (commit, subject) in commits.iter().take(BATCH_CAP)
+    {
+        let (ci, run) = read(commit);
+        if ci == BaseCi::Green
+        {
+            return Batch {
+                merges,
+                green: Some(commit.clone()),
+            };
+        }
+        let unread = matches!(ci, BaseCi::Unknown(_));
+        merges.push(BatchMerge {
+            commit: commit.clone(),
+            subject: subject.clone(),
+            run,
+            ci,
+        });
+        if unread
+        {
+            break;
+        }
+    }
+    Batch {
+        merges,
+        green: None,
+    }
+}
+
+/// The run a refusal names to wait for: its id, or the commit it is the run
+/// of when it has none yet.
+fn run_named(merge: &BatchMerge) -> String
+{
+    merge.run.map_or_else(
+        || format!("the run of {}, which has not started", short(&merge.commit)),
+        |id| format!("run {id}"),
+    )
+}
+
+/// Why a head may not join `batch` while the tip's run has not finished, or
+/// `None` when it may: every run of the batch could be read, none finished
+/// without succeeding, and it holds fewer than `BATCH_CAP` merges above a
+/// commit whose run succeeded.
+fn batch_refusal(batch: &Batch, base: &str) -> Option<String>
+{
+    let tip = batch.merges.first()?;
+    if let Some(red) = batch.merges.iter().find(|m| m.ci.failed())
+    {
+        return Some(format!(
+            "the CI run of {} in {base}'s batch concluded {}: every merge of the batch is a \
+             suspect and nothing merges until it is fixed; wait for {} of the tip, and merge \
+             only a fix whose head contains the tip",
+            short(&red.commit),
+            red.ci.state(),
+            run_named(tip)
+        ));
+    }
+    if let Some(unread) = batch.merges.iter().find_map(|m| {
+        if let BaseCi::Unknown(why) = &m.ci
+        {
+            Some((m, why))
+        }
+        else
+        {
+            None
+        }
+    })
+    {
+        return Some(format!(
+            "the CI state of {} in {base}'s batch could not be read ({}); read it again",
+            short(&unread.0.commit),
+            unread.1
+        ));
+    }
+    if batch.green.is_none()
+    {
+        let oldest = batch.merges.last().unwrap_or(tip);
+        return Some(format!(
+            "{base}'s batch is full: its newest {} merges have no green run; wait for {} of \
+             the oldest",
+            batch.merges.len(),
+            run_named(oldest)
+        ));
+    }
+    None
 }
 
 /// The finding when the clone's base ref is not the base branch's tip on
@@ -2084,12 +2323,13 @@ pub fn check_base_fresh(base: &str, local: &str, remote: &str) -> Vec<Diag>
 
 /// The `gate-base-green` finding of a head that contains the tip (see
 /// [`check_master`]).
-fn check_contained(ci: Option<&BaseCi>, head_selected: Option<&str>, base: &str) -> Vec<Diag>
+fn check_contained(batch: Option<&Batch>, head_selected: Option<&str>, base: &str) -> Vec<Diag>
 {
-    let why = match ci
+    let why = match batch.map(|b| (b, b.tip()))
     {
-        Some(BaseCi::Green) => None,
-        Some(
+        Some((_, BaseCi::Green)) => None,
+        Some((
+            _,
             BaseCi::Red {
                 conclusion,
                 at: ended,
@@ -2098,7 +2338,7 @@ fn check_contained(ci: Option<&BaseCi>, head_selected: Option<&str>, base: &str)
                 conclusion,
                 at: ended,
             },
-        ) => match head_selected
+        )) => match head_selected
         {
             Some(selected) if !ended.is_empty() && selected > ended.as_str() => None,
             _ => Some(format!(
@@ -2108,11 +2348,8 @@ fn check_contained(ci: Option<&BaseCi>, head_selected: Option<&str>, base: &str)
                 head_selected.unwrap_or("no run found")
             )),
         },
-        Some(BaseCi::Pending) => Some(format!(
-            "the CI run of {base}'s tip has not finished, and the head's CI proved only \
-             the change on its side of the tip; wait for it"
-        )),
-        Some(BaseCi::Unknown(why)) => Some(format!(
+        Some((batch, BaseCi::Pending | BaseCi::NoRun)) => batch_refusal(batch, base),
+        Some((_, BaseCi::Unknown(why))) => Some(format!(
             "{base}'s CI state could not be read ({why}); read it again"
         )),
         None => Some(format!("{base}'s CI state was not read")),
@@ -2123,27 +2360,28 @@ fn check_contained(ci: Option<&BaseCi>, head_selected: Option<&str>, base: &str)
 }
 
 /// The `gate-includes-master` and `gate-base-green` findings, from the
-/// tip's CI state `ci` and the start of the `select` job of the head's
+/// base branch's `batch` and the start of the `select` job of the head's
 /// newest CI run `head_selected` (RFC 3339, `None` when it has none or it
 /// could not be read). A pull request's CI run proves the change on its side
 /// of the base its `select` job found (`cargo xtask cells --since-covered`):
 /// the newest `master` commit whose run passed, or was still running with no
-/// red or cancelled run above it. So the combination is shown green by the
-/// head's green CI together with the tip's own green run, which proved every
-/// commit since the newest passed one, or, after the tip's run failed or
-/// ended without a verdict, by a head run that selected its cells after
-/// that, and so proved every commit since the newest passed one too.
+/// red or cancelled run above it. A run on a push to `master` proves every
+/// commit since the newest one whose run passed, so the next green run of
+/// the batch proves its merges together, and the merge that joins it too.
+/// After the tip's run failed or ended without a verdict, only a head run
+/// that selected its cells after that proved the tip's change with its own.
 ///
 /// A head that contains the tip passes when the tip's run succeeded, or
-/// ended otherwise before the head's run selected its cells; while the tip's run is
-/// pending, or its state cannot be read, it waits. One that does not
-/// contain the tip passes only when the base branch's change since the
-/// merge base is disjoint from the PR's files, GitHub reports the PR
-/// `MERGEABLE`, and the tip's run succeeded.
+/// ended otherwise before the head's run selected its cells. One that does
+/// not contain the tip needs the base branch's change since the merge base
+/// disjoint from the PR's files and GitHub's `MERGEABLE`, and passes when
+/// the tip's run succeeded. While the tip's run has not finished, either
+/// joins the batch when no run of it finished without succeeding, every one
+/// could be read, and it holds fewer than `BATCH_CAP` merges.
 pub fn check_master(
     case: &MasterCase,
     mergeable: &str,
-    ci: Option<&BaseCi>,
+    batch: Option<&Batch>,
     head_selected: Option<&str>,
     base: &str,
     head: &str,
@@ -2152,7 +2390,7 @@ pub fn check_master(
     let at = short(head);
     match case
     {
-        MasterCase::Contained => check_contained(ci, head_selected, base),
+        MasterCase::Contained => check_contained(batch, head_selected, base),
         MasterCase::Overlap(shared) =>
         {
             let mut named = shared
@@ -2204,22 +2442,20 @@ pub fn check_master(
                     ),
                 )),
             }
-            let why = match ci
+            let why = match batch.map(|b| (b, b.tip()))
             {
-                Some(BaseCi::Green) => None,
-                Some(BaseCi::Pending) => Some(format!(
-                    "the CI run of {base}'s tip has not finished; wait for it, or sync the branch"
-                )),
-                Some(BaseCi::Red { conclusion, .. }) => Some(format!(
+                Some((_, BaseCi::Green)) => None,
+                Some((batch, BaseCi::Pending | BaseCi::NoRun)) => batch_refusal(batch, base),
+                Some((_, BaseCi::Red { conclusion, .. })) => Some(format!(
                     "the CI run of {base}'s tip concluded {conclusion}: a red {base} is fixed \
                      before anything else merges, and meanwhile only a head that contains it \
                      merges"
                 )),
-                Some(BaseCi::Unproven { conclusion, .. }) => Some(format!(
+                Some((_, BaseCi::Unproven { conclusion, .. })) => Some(format!(
                     "the CI run of {base}'s tip concluded {conclusion:?}; re-run it, or sync \
                      the branch"
                 )),
-                Some(BaseCi::Unknown(why)) => Some(format!(
+                Some((_, BaseCi::Unknown(why))) => Some(format!(
                     "{base}'s CI state could not be read ({why}); sync the branch, or read it \
                      again"
                 )),
@@ -2234,8 +2470,9 @@ pub fn check_master(
     }
 }
 
-/// Read the CI state of the base branch's tip `tip` with `gh run list`.
-fn read_base_ci(root: &Path, branch: &str, tip: &str) -> BaseCi
+/// Read the CI state of the base branch's commit `tip` with `gh run list`,
+/// and the database id of the run that decides it.
+fn read_base_ci(root: &Path, branch: &str, tip: &str) -> (BaseCi, Option<u64>)
 {
     match gh::json(
         root,
@@ -2251,13 +2488,42 @@ fn read_base_ci(root: &Path, branch: &str, tip: &str) -> BaseCi
             "--event",
             "push",
             "--json",
-            "status,conclusion,updatedAt",
+            "status,conclusion,updatedAt,databaseId",
         ],
     )
     {
-        Ok(runs) => base_ci(&runs),
-        Err(err) => BaseCi::Unknown(format!("{err:#}")),
+        Ok(runs) =>
+        {
+            let id = runs
+                .as_array()
+                .and_then(|runs| runs.first())
+                .and_then(|run| run.get("databaseId"))
+                .and_then(Value::as_u64);
+            (base_ci(&runs), id)
+        }
+        Err(err) => (BaseCi::Unknown(format!("{err:#}")), None),
     }
+}
+
+/// Read the batch at the base branch's tip `tip`: its first-parent commits
+/// from `git log`, each one's run from `gh run list` (see [`walk_batch`]).
+fn read_batch(root: &Path, branch: &str, tip: &str) -> Batch
+{
+    let count = format!("--max-count={BATCH_CAP}");
+    let log = match git(
+        root,
+        &["log", "--first-parent", &count, "--format=%H%x1f%s", tip],
+    )
+    {
+        Ok(log) => log,
+        Err(err) => return Batch::unread(tip, format!("{err:#}")),
+    };
+    let commits: Vec<(String, String)> = log
+        .lines()
+        .filter_map(|line| line.split_once('\x1f'))
+        .map(|(commit, subject)| (commit.to_owned(), subject.to_owned()))
+        .collect();
+    walk_batch(&commits, |commit| read_base_ci(root, branch, commit))
 }
 
 /// When the `select` job whose cells the newest `BASE_WORKFLOW` run of the
@@ -2357,11 +2623,15 @@ fn gate(
         {
             println!("    master: {}", case.describe(base));
             let reads = matches!(case, MasterCase::Disjoint { .. } | MasterCase::Contained);
-            let ci = reads.then(|| match &tip
+            let batch = reads.then(|| match &tip
             {
-                Ok(tip) => read_base_ci(&ctx.root, branch, tip),
-                Err(err) => BaseCi::Unknown(format!("{err:#}")),
+                Ok(tip) => read_batch(&ctx.root, branch, tip),
+                Err(err) => Batch::unread(base, format!("{err:#}")),
             });
+            if let Some(batch) = &batch
+            {
+                println!("    batch: {}", batch.describe(base));
+            }
             let started = matches!(case, MasterCase::Contained)
                 .then(|| read_head_selected(&ctx.root, head))
                 .flatten();
@@ -2369,7 +2639,7 @@ fn gate(
             out.extend(check_master(
                 &case,
                 mergeable,
-                ci.as_ref(),
+                batch.as_ref(),
                 started.as_deref(),
                 base,
                 head,
@@ -3850,15 +4120,73 @@ mod tests
         );
     }
 
+    /// The commit whose run succeeded below the batches of these tests.
+    const GREEN: Option<&str> = Some("g000000000");
+
+    /// A batch over `states`, newest first, above `green`, the commit whose
+    /// run succeeded (`None`: none within the cap); each merge's run id is
+    /// 100 plus its place.
+    fn batch_of(states: &[BaseCi], green: Option<&str>) -> Batch
+    {
+        Batch {
+            merges: states
+                .iter()
+                .enumerate()
+                .map(|(i, ci)| BatchMerge {
+                    commit: format!("c{i}00000000"),
+                    subject: format!("Merge pull request #{i} from x/y"),
+                    run: Some(100 + i as u64),
+                    ci: ci.clone(),
+                })
+                .collect(),
+            green: green.map(str::to_owned),
+        }
+    }
+
+    /// The batch of a tip whose run is in `ci`, above a green commit.
+    fn tip_of(ci: &BaseCi) -> Batch
+    {
+        if *ci == BaseCi::Green
+        {
+            batch_of(&[], GREEN)
+        }
+        else
+        {
+            batch_of(std::slice::from_ref(ci), GREEN)
+        }
+    }
+
+    fn failed_runs() -> [BaseCi; 2]
+    {
+        [
+            BaseCi::Red {
+                conclusion: "failure".to_owned(),
+                at: "2026-11-24T12:40:05Z".to_owned(),
+            },
+            BaseCi::Unproven {
+                conclusion: "cancelled".to_owned(),
+                at: "2026-11-24T12:40:05Z".to_owned(),
+            },
+        ]
+    }
+
     #[test]
-    fn only_a_disjoint_mergeable_head_on_a_green_master_passes_without_master()
+    fn only_a_disjoint_mergeable_head_on_a_proven_master_passes_without_master()
     {
         let disjoint = MasterCase::Disjoint {
             behind: 1,
             files: 1,
         };
         let check = |case: &MasterCase, mergeable: &str, ci: Option<&BaseCi>| {
-            check_master(case, mergeable, ci, None, "origin/master", "0123456789")
+            let batch = ci.map(tip_of);
+            check_master(
+                case,
+                mergeable,
+                batch.as_ref(),
+                None,
+                "origin/master",
+                "0123456789",
+            )
         };
         let green = Some(&BaseCi::Green);
         assert_eq!(
@@ -3872,18 +4200,8 @@ mod tests
             assert_eq!(rules(&found), ["gate-includes-master"]);
             assert_eq!(found[0].message.contains("again"), mergeable == "UNKNOWN");
         }
-        for ci in [
-            BaseCi::Pending,
-            BaseCi::Red {
-                conclusion: "failure".to_owned(),
-                at: "2026-11-24T12:00:00Z".to_owned(),
-            },
-            BaseCi::Unproven {
-                conclusion: "cancelled".to_owned(),
-                at: "2026-11-24T12:00:00Z".to_owned(),
-            },
-            BaseCi::Unknown("no run".to_owned()),
-        ]
+        let [red, cancelled] = failed_runs();
+        for ci in [red, cancelled, BaseCi::Unknown("no run".to_owned())]
         {
             assert_eq!(
                 rules(&check(&disjoint, "MERGEABLE", Some(&ci))),
@@ -3910,19 +4228,18 @@ mod tests
     }
 
     // Defect caught: a head that contains master merged on a CI run that
-    // proved only its own side of a tip whose run was still going (the pull
-    // request's base counts a running master commit as covered), or of a
-    // tip whose run then failed; or a head refused although its run selected
-    // its cells after the tip's run failed, and so proved the tip's change
-    // too.
+    // proved only its own side of a tip whose run then failed; or a head
+    // refused although its run selected its cells after the tip's run
+    // failed, and so proved the tip's change too.
     #[test]
-    fn a_head_that_contains_master_merges_on_a_proven_tip()
+    fn a_head_that_contains_a_failed_tip_merges_only_on_a_run_that_proved_it()
     {
         let check = |ci: Option<&BaseCi>, started: Option<&str>| {
+            let batch = ci.map(tip_of);
             rules(&check_master(
                 &MasterCase::Contained,
                 "MERGEABLE",
-                ci,
+                batch.as_ref(),
                 started,
                 "origin/master",
                 "0123456789",
@@ -3932,32 +4249,22 @@ mod tests
         let blocked = ["gate-base-green"];
         let before = Some("2026-11-24T12:10:00Z");
         let after = Some("2026-11-24T12:50:00Z");
-        let ended = "2026-11-24T12:40:05Z".to_owned();
-        let red = BaseCi::Red {
-            conclusion: "failure".to_owned(),
-            at: ended.clone(),
-        };
-        let cancelled = BaseCi::Unproven {
-            conclusion: "cancelled".to_owned(),
-            at: ended,
-        };
         // Green tip: the head's run and the tip's prove the combination.
         assert_eq!(check(Some(&BaseCi::Green), before), pass);
         assert_eq!(check(Some(&BaseCi::Green), None), pass);
-        // Pending tip: wait for it, however recent the head's run.
-        assert_eq!(check(Some(&BaseCi::Pending), after), blocked);
         // Red or cancelled tip: only a head run that selected its cells after
         // it ended.
-        for tip in [&red, &cancelled]
+        for tip in &failed_runs()
         {
             assert_eq!(check(Some(tip), before), blocked, "{tip:?}");
             assert_eq!(check(Some(tip), None), blocked, "{tip:?}");
             assert_eq!(check(Some(tip), after), pass, "{tip:?}");
         }
+        let batch = tip_of(&failed_runs()[0]);
         let found = check_master(
             &MasterCase::Contained,
             "MERGEABLE",
-            Some(&red),
+            Some(&batch),
             before,
             "origin/master",
             "0123456789",
@@ -3971,11 +4278,155 @@ mod tests
         assert_eq!(check(None, after), blocked);
     }
 
-    // Defect caught: a head admitted after a red tip because its run was
-    // re-run after the tip's run ended, although the re-run of the failed
-    // jobs alone kept the cells a `select` job found while the tip's run was
-    // still going, which left the tip's change to that run; or the start of
-    // another job, or of an older selection, taken for the selection's.
+    // Defect caught: a merge refused while the tip's run is pending although
+    // the batch has room and no failed run (the one-merge-per-run wait), or
+    // admitted into a full batch, past a failed run of the batch, or past a
+    // run that could not be read; for a head that contains the tip as for
+    // one disjoint from the batch.
+    #[test]
+    fn a_head_joins_a_pending_batch_below_the_cap_with_no_failed_run()
+    {
+        let disjoint = MasterCase::Disjoint {
+            behind: 3,
+            files: 3,
+        };
+        let after = Some("2026-11-24T12:50:00Z");
+        for case in [&MasterCase::Contained, &disjoint]
+        {
+            let check = |batch: &Batch| {
+                check_master(
+                    case,
+                    "MERGEABLE",
+                    Some(batch),
+                    after,
+                    "origin/master",
+                    "0123456789",
+                )
+            };
+            // Room in the batch: one to three merges, pending or not started.
+            for size in 1..BATCH_CAP
+            {
+                let mut states = vec![BaseCi::Pending; size];
+                states[size - 1] = BaseCi::NoRun;
+                assert_eq!(
+                    check(&batch_of(&states, GREEN)),
+                    [] as [Diag; 0],
+                    "{case:?} {size}"
+                );
+            }
+            // A full batch: no green run among its newest merges.
+            let full = check(&batch_of(&vec![BaseCi::Pending; BATCH_CAP], None));
+            assert_eq!(rules(&full), ["gate-base-green"], "{case:?}");
+            assert!(full[0].message.contains("run 103"), "{}", full[0].message);
+            // A run of the batch that finished without succeeding, below a
+            // pending tip, refuses even a head run that selected after it.
+            for failed in failed_runs()
+            {
+                let found = check(&batch_of(
+                    &[BaseCi::Pending, failed, BaseCi::Pending],
+                    GREEN,
+                ));
+                assert_eq!(rules(&found), ["gate-base-green"], "{case:?}");
+                assert!(found[0].message.contains("c100000"), "{}", found[0].message);
+                assert!(found[0].message.contains("run 100"), "{}", found[0].message);
+            }
+            // A run of the batch that could not be read.
+            let unread = check(&batch_of(
+                &[BaseCi::Pending, BaseCi::Unknown("gh failed".to_owned())],
+                None,
+            ));
+            assert_eq!(rules(&unread), ["gate-base-green"], "{case:?}");
+            assert!(unread[0].message.contains("again"), "{}", unread[0].message);
+        }
+    }
+
+    // Defect caught: a batch taken from below the newest green run (a merge
+    // it proved counted against the cap), a read past the cap or past a run
+    // that could not be read, or a full batch taken for an open one.
+    #[test]
+    fn a_batch_is_the_merges_above_the_newest_green_run_up_to_the_cap()
+    {
+        let commits: Vec<(String, String)> = (0..6)
+            .map(|i| (format!("c{i}"), format!("Merge pull request #{i} from x/y")))
+            .collect();
+        let walk = |states: &[BaseCi]| {
+            let mut reads = 0;
+            let batch = walk_batch(&commits, |commit| {
+                reads += 1;
+                let i: usize = commit[1..].parse().unwrap();
+                (states[i].clone(), Some(i as u64))
+            });
+            (batch, reads)
+        };
+        let [failure, _] = failed_runs();
+        let (closed, reads) = walk(&[BaseCi::Green, BaseCi::Pending, BaseCi::Pending]);
+        assert_eq!(
+            (closed.merges.len(), closed.green.as_deref(), reads),
+            (0, Some("c0"), 1)
+        );
+        assert!(closed.describe("origin/master").starts_with("closed"));
+        let (open, reads) = walk(&[
+            BaseCi::Pending,
+            failure.clone(),
+            BaseCi::NoRun,
+            BaseCi::Green,
+        ]);
+        assert_eq!(
+            (open.merges.len(), open.green.as_deref(), reads),
+            (3, Some("c3"), 4)
+        );
+        assert_eq!(open.merges[1].ci, failure);
+        let line = open.describe("origin/master");
+        assert!(line.starts_with("red: 3 of at most 4"), "{line}");
+        assert!(
+            line.contains("c0 #0 (pending), c1 #1 (failure), c2 #2 (no run)"),
+            "{line}"
+        );
+        let (full, reads) = walk(&vec![BaseCi::Pending; 6]);
+        assert_eq!(
+            (full.merges.len(), full.green.as_deref(), reads),
+            (BATCH_CAP, None, BATCH_CAP)
+        );
+        assert!(full.describe("origin/master").starts_with("full"));
+        let (unread, reads) = walk(&[
+            BaseCi::Pending,
+            BaseCi::Unknown("gh failed".to_owned()),
+            BaseCi::Green,
+        ]);
+        assert_eq!(
+            (unread.merges.len(), unread.green.as_deref(), reads),
+            (2, None, 2)
+        );
+        assert!(unread.describe("origin/master").starts_with("unread"));
+    }
+
+    // Defect caught: a merge of the batch that the head does not contain
+    // left out of the files the head is compared with, or one that it
+    // contains (a sync built the head with it) counted against it.
+    #[test]
+    fn a_batch_merge_the_head_lacks_counts_against_its_files_and_one_it_contains_does_not()
+    {
+        let repo = Repo::new("master-batch");
+        repo.commit("a.rs", "fn a() {}\nlet x = 2;\n");
+        repo.on_master("c.rs", "fn c() {}\n");
+        repo.on_master("b.rs", "fn b() {}\nfn e() {}\n");
+        repo.merge_master(&[]);
+        let head = repo.commit("b.rs", "fn b() {}\nfn e() {}\nfn f() {}\n");
+        repo.on_master("d.rs", "fn d() {}\n");
+        assert_eq!(
+            master_case(&repo.root, "master", &head).unwrap(),
+            MasterCase::Disjoint {
+                behind: 1,
+                files: 1
+            }
+        );
+        repo.on_master("a.rs", "fn a() {}\nlet x = 3;\n");
+        assert_eq!(
+            master_case(&repo.root, "master", &head).unwrap(),
+            MasterCase::Overlap(vec!["a.rs".to_owned()])
+        );
+    }
+
     #[test]
     fn the_head_s_selection_is_its_newest_select_job()
     {
@@ -4038,7 +4489,7 @@ mod tests
             )),
             BaseCi::Unproven { .. }
         ));
-        assert!(matches!(base_ci(&parse("[]")), BaseCi::Unknown(_)));
+        assert_eq!(base_ci(&parse("[]")), BaseCi::NoRun);
     }
 
     #[test]

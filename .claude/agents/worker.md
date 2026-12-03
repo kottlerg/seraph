@@ -348,12 +348,12 @@ Orchestrated:
   change to them is comment-only. A PR whose
   files `master` has not changed since its merge base merges without a sync when the other
   conditions of docs/conventions.md § Syncing with `master` hold too: one merge base, GitHub's
-  `MERGEABLE`, and a green CI run at `master`'s tip. The gate names the condition that fails.
+  `MERGEABLE`, and a `master` tip that admits the merge (a green CI run, or a batch with room,
+  docs/conventions.md § CI Gating). The gate names the condition that fails.
   A gate refused for several merge bases or a conflict needs a sync, so report it to the
-  orchestrator, which says `master quiet`. A gate refused because the CI run at `master`'s tip
+  orchestrator, which says `master quiet`. A gate refused because a CI run of `master`'s batch
   is red or was cancelled is reported to the orchestrator too, which puts the fix of a red
-  `master` first. One refused only because that run has not finished needs only a wait
-  (§ Gate).
+  `master` first. One refused only because the batch is full needs only a wait (§ Gate).
 
 Standalone, there is no grant: the commands' launch rules are the whole protocol, and you sync
 yourself before the validation runs.
@@ -421,11 +421,12 @@ use them.
 ## Gate
 
 You are at the gate when `cargo xtask pr-check <N> --gate` passes: CI green, the head includes
-`master` at a tip whose CI the head's proves with the tip's own (docs/conventions.md § CI Gating) or
-meets the conditions to merge without it (§ Syncing with `master`), and a run record for the head
+`master` at a tip that admits its merge (docs/conventions.md § CI Gating) or meets the conditions
+to merge without it (§ Syncing with `master`), and a run record for the head
 has `AUDIT PASS`, no failed agent, and a verdict of `READY TO MERGE` (docs/conventions.md §
-Pre-merge review). When the gate fails only because the CI run at `master`'s tip has not finished,
-or the orchestrator sends `master pending <run id>`, await that run inside one script
+Pre-merge review). When the gate fails only because `master`'s batch is full (`gate-base-green`
+names the run to wait for), or the orchestrator sends `master pending <run id>`, await that run
+inside one script
 (`gh run watch <run id>`, which ends whatever the run concludes), run the gate again, and hand back
 the gate report with its result line, passing or failing: a red or cancelled run is the
 orchestrator's to act on. A passing gate report carries the merge command

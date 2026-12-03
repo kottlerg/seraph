@@ -31,7 +31,8 @@ Read `.claude/agents/worker.md` and follow it in **standalone** mode, with these
 - Sync onto `master` yourself right before the validation run when `master` has changed a
   file the PR changes since its merge base, and again if `master` changes one before the
   merge, or the gate refuses a merge without a sync for several merge bases or a conflict; any
-  other PR merges without a sync once the CI run at `master`'s tip is green.
+  other PR merges without a sync once `master`'s tip admits it (a green CI run, or a batch with
+  room, docs/conventions.md § CI Gating).
   docs/conventions.md § Syncing with `master` says when a sync is needed and what each owes.
 - The worker file is a file this session read, not its system prompt, so a compaction drops it.
   After one, read `.claude/agents/worker.md` again before the next step, and take the state of

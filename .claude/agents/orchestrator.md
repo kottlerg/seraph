@@ -409,8 +409,9 @@ A worker's gate report is a claim. Verify the gate yourself before a merge:
    and its comment-only delta, tool output), the Issues the PR closes or references (the ticks
    and the tool output of both, the milestone of those it closes), the check rollup and merge
    state, that `master` is an ancestor of the head or that `master`'s change since the merge
-   base touches none of the PR's files on a green `master` (it prints which case held), and the
-   run record for the head.
+   base touches none of the PR's files, that `master`'s tip admits the merge: its run green, or
+   a batch of fewer than four merges with no failed run (docs/conventions.md § CI Gating; it
+   prints which case held and the batch), and the run record for the head.
 3. Read what the command cannot decide: when it prints `gate-defects-recorded`, that each
    defect a run recorded off the surface is on its Issue (docs/conventions.md § Findings); for
    records of the earlier form, when it prints `gate-findings-recorded`, that each finding it
@@ -423,15 +424,16 @@ Then merge with `gh pr merge <N> --merge --delete-branch`, and tell the maintain
 (§ Reporting to the maintainer). Fast-forward your own checkout, record the merge and its
 cost, prune the state (§ Plan, steps 6 and 7), and tell each open PR's worker whose files the
 merge touched what moved and which of its files. That message is information: `master quiet`
-is the only instruction to sync. You hold no CI watch (§ Liveness), so read the CI run of
-`master`'s tip before each merge (`gh run list --workflow build-test.yml --branch master
---event push --limit 1`). When the gate refuses a PR only because that run has not finished
-(`gate-base-green`), hold the merge, send the PR's worker `master pending <run id>`, and end
-your turn: the worker awaits the run, runs the gate again and hands back its gate report again
-(`.claude/agents/worker.md` § Gate). A red `master` is a composition defect, fixed before
-anything else merges (docs/conventions.md § CI Gating): put its fix first, and until it lands
-merge only a PR whose head contains `master` and whose CI selected its cells after `master`'s
-run ended, as the gate requires.
+is the only instruction to sync. PRs whose gates pass merge back to back while `master`'s run
+goes on, up to four in a batch above its newest green run. You hold no CI watch (§ Liveness):
+the gate reads the runs of the batch and prints them. When the gate refuses a PR only because
+the batch is full (`gate-base-green`, which names the run to wait for), hold the merge, send the
+PR's worker `master pending <run id>` with that run, and end your turn: the worker awaits the
+run, runs the gate again and hands back its gate report again (`.claude/agents/worker.md`
+§ Gate). A red run of the batch is a composition defect of the batch, every merge of which is a
+suspect, fixed before anything else merges (docs/conventions.md § CI Gating): put its fix first,
+and until it lands merge only a PR whose head contains `master` and whose CI selected its cells
+after the run of `master`'s tip ended, as the gate requires.
 
 After each merge that shares a file with another merge since the previous release tag, send the
 merged PR's worker `composition check <merge>` (docs/conventions.md § Composition check;

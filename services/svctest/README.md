@@ -512,24 +512,27 @@ interface](../logd/docs/ipc-interface.md) § Queries); the `logd_death_forward` 
 retired slots and history of its two dead children, which register one name, through it, requires
 their instance numbers to be 1 and 2, and requires `QUERY_DENIED` for a query on svctest's own log
 cap.
-The `logd_restart` phase kills logd through `caps[26]`: it finds logd by name
-(`LIST_PROCESSES`), attaches to it, requires the attach to report logd on the core path
-(`ATTACH_FLAG_NO_CORE`), stops its main thread, sets the thread's instruction pointer to
-0, and starts it, so the thread faults and the fault takes the path any fault of logd takes, to
-crashd when the boot stages it, else to procmgr's decliner, and svcmgr restarts logd. It writes no
-log line until it finds, through `caps[6]`, svcmgr's `service died: logd` and
-`service restarted: logd` lines in the new instance's history, which holds only lines written
-after the respawn, and fails when they do not arrive within 30 s. It then logs how long the restart
-took, as svctest's first line to the new instance, whose table holds no name for svctest, and
-requires that line retained once, in a live slot named `svctest`: the line carried
-`SENDER_NAMED`, so the new instance refused it until svctest's log client registered the name
-again ([logd IPC interface](../logd/docs/ipc-interface.md)
-§ `stream_labels::STREAM_REGISTER_NAME`). A `logd-name-probe-child` then sends the new
-instance raw stream messages: it registers an empty name, so its live slot holds none, and requires
-a line without `SENDER_NAMED` accepted, a line and a record with it refused `NAME_UNKNOWN`, and,
-once it has registered a name, a line with it accepted; the phase requires logd's history of the
-child to hold the two accepted lines alone. Last, it runs the `logd_death_forward` check again,
-against the new instance's fresh table and the death queue it registered.
+The `logd_restart` phase kills logd through `caps[26]`: it finds logd by name (`LIST_PROCESSES`),
+attaches to it, requires the attach to report logd on the core path (`ATTACH_FLAG_NO_CORE`), stops
+its main thread, sets the thread's instruction pointer to 0, and starts it, so the thread faults and
+the fault takes the path any fault of logd takes, to crashd when the boot stages it, else to
+procmgr's decliner, and svcmgr restarts logd. It writes no log line until it finds, through
+`caps[6]`, svcmgr's `service died: logd` and `service restarted: logd` lines in the new instance's
+history, which holds only lines written after the respawn, and fails when they do not arrive within
+30 s. It then requires svcmgr's open line of the new instance, `log sink open: logd`, stamped after
+its `service restarted: logd` line: svcmgr logs it once it reads the instance's gate bit, so the bit
+reached svcmgr and ended its watch of the instance's gate (Restart Protocol, [§ Log sink start and
+emergency print](../svcmgr/docs/restart-protocol.md#log-sink-start-and-emergency-print)); the
+`logd_reserve` phase requires it too. It logs how long the restart took, as svctest's first line to
+the new instance, whose table holds no name for svctest, and requires that line retained once, in a
+live slot named `svctest`: the line carried `SENDER_NAMED`, so the new instance refused it until
+svctest's log client registered the name again ([logd IPC interface](../logd/docs/ipc-interface.md)
+§ `stream_labels::STREAM_REGISTER_NAME`). A `logd-name-probe-child` then sends the new instance raw
+stream messages: it registers an empty name, so its live slot holds none, and requires a line
+without `SENDER_NAMED` accepted, a line and a record with it refused `NAME_UNKNOWN`, and, once it
+has registered a name, a line with it accepted; the phase requires logd's history of the child to
+hold the two accepted lines alone. Last, it runs the `logd_death_forward` check again, against the
+new instance's fresh table and the death queue it registered.
 
 Every logd query svctest makes through `caps[6]`, and every stream send of the
 `logd-name-probe-child` and `logd-reclaim-child`, is bounded by `LOGD_CALL_BOUND` (5 s): a query
@@ -560,18 +563,21 @@ answer `PROBE` with a new nonce and no pages. svcmgr writes the stop line once p
 memhog, which frees the memory, and serves a stop and a restart on one event loop ([Restart
 Protocol](../svcmgr/docs/restart-protocol.md) § Death detection), so a stop asked for while it
 restarts logd on its death waits for the restart, and the order of the two lines is the order of the
-restart and the stop, however long the restart takes. A create of the next instance that procmgr
-refuses moves the restart into the log sink's memory wait: svcmgr serves a stop asked for during the
-wait, and its line, written while no logd receives, is dropped, while a timed retry at `CRITICAL`
-can restart logd before the stop. So before the order checks the phase fails naming the refused
-create and the wait when the new instance holds svcmgr's `restart of logd waited <n> timed retries`
-line stamped after the kill, and names the stop as served during the wait only when no stop line
-follows that line. The kill comes first in the window because logd's death reaches svcmgr only once
-crashd, which every svctest set but `crash-endpoint` stages, has reported the fault, and the restart
-has to come before oomd's stop, its grace after the level reads `CRITICAL`. Nothing orders the two:
-crashd's report is bounded at 2 s (`FAULT_BOUND`), oomd's test grace is 2 s, and a death that
-reaches svcmgr after the stop leaves the stop line to the faulted instance, whose history the next
-one does not hold. The phase then fails naming that order: when the restart line is stamped after
+restart and the stop, however long the restart takes. A create of the next instance that fails in
+any way, procmgr's refusal for want of memory or any other failure, moves the restart into the log
+sink's memory wait: svcmgr serves a stop asked for during the wait, and its line, written while no
+logd receives, is dropped, while a timed retry at `CRITICAL` can restart logd before the stop. So
+before the order checks the phase fails naming the wait when the new instance holds svcmgr's
+`restart of logd waited <n> timed retries, first_failure=<failure>` line stamped after the kill: it
+reports the failure the line names, `out-of-memory` for procmgr's refusal for want of memory and
+`other` for any other, and, when no stop line follows that line, the stop as served during the wait
+or before logd's death reached svcmgr. The kill comes first in the window because logd's death
+reaches svcmgr only once crashd, which every svctest set but `crash-endpoint` stages, has reported
+the fault, and the restart has to come before oomd's stop, its grace after the level reads
+`CRITICAL`. Nothing orders the two: crashd's report is bounded at 2 s (`FAULT_BOUND`), oomd's test
+grace is 2 s, and a death that reaches svcmgr after the stop leaves the stop line to the faulted
+instance, whose history the next one does not hold. The phase then fails naming that order: when the
+restart line is stamped after
 svctest read the level fallen, or when the new instance holds no stop line after the restart. crashd
 logs nothing after it declines logd's fault until procmgr has torn the old instance down, so a block
 it reports after logd's, that of the worker fault check 3 makes among them, reaches the new instance
@@ -916,4 +922,3 @@ layout](../../docs/testing.md#sysroot-layout).
 [services/logdisk/README.md](../logdisk/README.md),
 [services/pwrmgr/README.md](../pwrmgr/README.md),
 [`.svc` Service Definitions](../svcmgr/docs/service-definitions.md)
-

@@ -172,6 +172,11 @@ direct console paths remain as fallbacks for the life of the system.
    takes a restarted logd's `REGISTER_DEATH_EQ` in place of the dead instance's, per [svcmgr
    restart protocol](../services/svcmgr/docs/restart-protocol.md) § Supervision hierarchy.
 
+   When no log sink takes svcmgr's lines (a restarted instance whose gate stays closed past its
+   bound, or a log sink that ends permanently down), svcmgr prints them on the serial driver
+   itself, the one userspace fallback beside init-logd's (svcmgr restart protocol,
+   [§ Log sink start and emergency print](../services/svcmgr/docs/restart-protocol.md#log-sink-start-and-emergency-print)).
+
 5. **Framebuffer-driver-mediated path** — once devmgr has spawned the
    framebuffer driver (`services/drivers/framebuffer/`), userspace
    framebuffer writers route bytes to it via `fb_labels::FB_WRITE_BYTES`.

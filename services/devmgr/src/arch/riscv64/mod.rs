@@ -89,8 +89,8 @@ enum RoutesFrom
     /// ids, so the Device Tree blob's are not read.
     MadtNumbered,
     /// The definition blocks state none, and the RSDP, the XSDT or the MADT
-    /// cannot be read, so which rule numbers the ids is not known and the
-    /// Device Tree blob's are not read.
+    /// cannot be read whole, so which rule numbers the ids is not known and
+    /// the Device Tree blob's are not read.
     MadtUnread,
     /// Neither states a route.
     None,
@@ -105,8 +105,9 @@ enum RoutesFrom
 /// delivered, it names no XSDT, the XSDT lists no MADT, or the MADT names none
 /// (`tables::lookup_table_by_sig`). Under the MADT's numbering a Device Tree
 /// line has no id, so its routes give none, and so do they when the RSDP, the
-/// XSDT or the MADT cannot be read, since the rule is then not known. A definition block or blob that cannot be read, or whose routes
-/// cannot be held, is logged and gives none.
+/// XSDT or the MADT cannot be read whole, since the rule is then not known. A
+/// definition block or blob that cannot be read, or whose routes cannot be
+/// held, is logged and gives none.
 fn pci_root_routes(firmware: &Firmware) -> (Vec<firmware::root_routes::RootRoute>, RoutesFrom)
 {
     let mut acpi = firmware::root_routes::AcpiRoutes::new();
@@ -133,8 +134,10 @@ fn pci_root_routes(firmware: &Firmware) -> (Vec<firmware::root_routes::RootRoute
         firmware::acpi::Listed::Absent => Some(false),
         firmware::acpi::Listed::At(madt) =>
         {
+            // A MADT clamped at its region's end may hold an APLIC past the
+            // clamp, so only a whole one tells.
             crate::tables::with_acpi_table(firmware, madt, |bytes| {
-                Some(firmware::acpi::madt_names_aplic(bytes))
+                firmware::acpi::table_whole(bytes).then(|| firmware::acpi::madt_names_aplic(bytes))
             })
         }
         firmware::acpi::Listed::Unreadable => None,

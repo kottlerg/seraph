@@ -205,6 +205,14 @@ fn read_rsdp(firmware: &Firmware) -> RsdpXsdt
 /// region than the XSDT (e.g. EDK2 on RISC-V virt: many tiny regions).
 fn read_xsdt_entries(firmware: &Firmware, xsdt_phys: u64) -> Option<Vec<u64>>
 {
+    read_xsdt(firmware, xsdt_phys).map(|(entries, _)| entries)
+}
+
+/// [`read_xsdt_entries`], and whether the XSDT was read whole
+/// (`firmware::acpi::table_whole`): one clamped at its region's end lists
+/// only the entries before the clamp.
+fn read_xsdt(firmware: &Firmware, xsdt_phys: u64) -> Option<(Vec<u64>, bool)>
+{
     with_acpi_table(firmware, xsdt_phys, |xsdt| {
         let mut entries = Vec::new();
         if entries.try_reserve(xsdt.len() / 8).is_err()
@@ -213,7 +221,7 @@ fn read_xsdt_entries(firmware: &Firmware, xsdt_phys: u64) -> Option<Vec<u64>>
             return None;
         }
         entries.extend(firmware_tables::acpi::iter_xsdt_entries(xsdt));
-        Some(entries)
+        Some((entries, firmware::acpi::table_whole(xsdt)))
     })
 }
 
@@ -244,7 +252,8 @@ fn locate_nth_table_by_sig(firmware: &Firmware, sig: [u8; 4], index: usize) -> O
 /// names no XSDT, the table it names is not an XSDT
 /// (`firmware::acpi::names_xsdt`), or every entry was read and none has
 /// `sig`. `Unreadable` when the RSDP, the XSDT, or the header of an entry
-/// before the table cannot be read.
+/// before the table cannot be read, or the XSDT is read short of the length it
+/// states.
 #[cfg_attr(
     target_arch = "x86_64",
     expect(
@@ -269,7 +278,7 @@ pub fn lookup_table_by_sig(firmware: &Firmware, sig: [u8; 4]) -> firmware::acpi:
         Some(false) => return firmware::acpi::Listed::Absent,
         None => return firmware::acpi::Listed::Unreadable,
     }
-    let Some(entries) = read_xsdt_entries(firmware, xsdt_phys)
+    let Some((entries, true)) = read_xsdt(firmware, xsdt_phys)
     else
     {
         return firmware::acpi::Listed::Unreadable;

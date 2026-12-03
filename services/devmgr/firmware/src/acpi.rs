@@ -656,6 +656,17 @@ pub fn names_xsdt(header: &[u8]) -> Option<bool>
     })
 }
 
+/// Whether `table`, the bytes read of an ACPI table, hold the whole length its
+/// header states. A read clamped at the end of its region ([`table_window`])
+/// gives fewer, which a reader that must not take a cut table for a whole one
+/// checks with this. `false` for bytes with no readable header.
+#[must_use]
+pub fn table_whole(table: &[u8]) -> bool
+{
+    firmware_tables::acpi::sdt_length(table)
+        .is_some_and(|len| usize::try_from(len).is_ok_and(|len| table.len() >= len))
+}
+
 /// Where the XSDT lists the first table of a signature ([`first_listed`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Listed<T>
@@ -1044,6 +1055,20 @@ mod tests
             madt_controller_window(&table, MADT_TYPE_IO_APIC, at, 12),
             None
         );
+    }
+
+    // Defect caught: devmgr taking an XSDT clamped at its region's end for the
+    // whole table, and missing an MADT listed past the clamp.
+    #[test]
+    fn table_whole_only_for_every_byte_the_header_states()
+    {
+        let xsdt = sdt(*b"XSDT", 52);
+        assert!(table_whole(&xsdt));
+        assert!(!table_whole(&xsdt[..44]));
+        assert!(!table_whole(&xsdt[..20]));
+        let mut short = sdt(*b"XSDT", 36);
+        short[4..8].copy_from_slice(&20u32.to_le_bytes());
+        assert!(!table_whole(&short));
     }
 
     // Defect caught: devmgr taking an RSDP that names no table the bootloader

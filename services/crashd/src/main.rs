@@ -614,6 +614,7 @@ fn await_log_written(deadline: Instant, ipc_buf: *mut u64)
         u32::try_from(deadline.saturating_duration_since(start).as_millis()).unwrap_or(u32::MAX);
     ipc::log_flush::wait(
         bound_ms,
+        ipc::log_flush::Flush::Barrier,
         || u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
         // SAFETY: ipc_buf is the registered IPC buffer page.
         |request, timeout| unsafe { ipc::ipc_call_timeout(cap, request, ipc_buf, timeout) }.ok(),

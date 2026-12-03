@@ -1434,6 +1434,9 @@ value_enum! {
         /// The persistent-store region keeps its bytes across a warm reset and its
         /// boot count rises, and the `nopstore` knob switches it off.
         Pstore,
+        /// Lines logd retained before a kernel fault are shown after the warm
+        /// reset that follows it, and none after an orderly end.
+        PstoreLogd,
         /// Each signature verifier refuses a tampered kernel, a tampered bundle
         /// entry, a bundle without its boot-time policy or with one signed by a
         /// key not trusted for configuration, a revoked key, and tampered,

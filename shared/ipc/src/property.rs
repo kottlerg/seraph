@@ -65,7 +65,8 @@ use crate::log_control::{
     list_request,
 };
 use crate::log_flush::{
-    self as flush, FLUSH_INVALID, FLUSH_PENDING, FLUSH_VERSION_MISMATCH, FLUSHED, FlushAnswer, Next,
+    self as flush, FLUSH_INVALID, FLUSH_PENDING, FLUSH_VERSION_MISMATCH, FLUSHED, Flush,
+    FlushAnswer, FlushRequest, Next,
 };
 use crate::log_query::{
     HISTORY_HEADER_WORDS, HistoryEntries, HistoryEntryView, HistoryPage, HistoryRequest,
@@ -796,8 +797,9 @@ pub(crate) fn reply_label_holds(label: u64, count: usize, more: u64)
 }
 
 /// [`decode_slots_request`] refuses another version, then a `data[1]` other
-/// than 0 (from the start) or 1 (resume after the badge `data[2]` and the
-/// state `data[3]`), and a state no slot has; the request [`slots_request`]
+/// than 0 (from the start) or 1 (resume after the badge, or a previous
+/// slot's serial, `data[2]` and the state `data[3]`), and a state no slot
+/// has; the request [`slots_request`]
 /// builds of what it takes reads the same.
 pub(crate) fn slots_request_holds(msg: &IpcMessage)
 {
@@ -806,7 +808,7 @@ pub(crate) fn slots_request_holds(msg: &IpcMessage)
         match (word_of(msg, 1), word_of(msg, 3))
         {
             (0, _) => Ok(None),
-            (1, state @ 0..=2) => Ok(Some(SlotCursor {
+            (1, state @ 0..=3) => Ok(Some(SlotCursor {
                 badge: word_of(msg, 2),
                 state: byte(state, 0),
             })),
@@ -2096,15 +2098,26 @@ pub(crate) fn list_reply_round_trip_holds(reply: &IpcMessage)
 // ── log_flush: LOG_FLUSH ────────────────────────────────────────────────────
 
 /// [`decode_request`] refuses another version, reads a new flush for a
-/// `data[1]` of 0 and the token in `data[2]` for one of 1, and refuses any
-/// other `data[1]`; the request [`request`] builds reads the same.
+/// `data[1]` whose bit 0 is clear and the token in `data[2]` for one whose
+/// bit 0 is set, an orderly end for one whose bit 1 is set, and refuses a
+/// `data[1]` with any other bit set; the request [`request`] builds reads
+/// the same.
 pub(crate) fn flush_request_holds(msg: &IpcMessage)
 {
-    let expected = match (word_of(msg, 0) == VERSION, word_of(msg, 1))
+    let flags = word_of(msg, 1);
+    let kind = if flags & 2 == 0
+    {
+        Flush::Barrier
+    }
+    else
+    {
+        Flush::OrderlyEnd
+    };
+    let token = (flags & 1 == 1).then(|| word_of(msg, 2));
+    let expected = match (word_of(msg, 0) == VERSION, flags)
     {
         (false, _) => Err(FLUSH_VERSION_MISMATCH),
-        (true, 0) => Ok(None),
-        (true, 1) => Ok(Some(word_of(msg, 2))),
+        (true, 0..=3) => Ok(FlushRequest { token, kind }),
         (true, _) => Err(FLUSH_INVALID),
     };
     assert_eq!(
@@ -2112,11 +2125,11 @@ pub(crate) fn flush_request_holds(msg: &IpcMessage)
         expected,
         "a flush request was misread"
     );
-    if let Ok(token) = expected
+    if let Ok(read) = expected
     {
         assert_eq!(
-            flush::decode_request(&flush::request(token)),
-            Ok(token),
+            flush::decode_request(&flush::request(read.token, read.kind)),
+            Ok(read),
             "a flush request does not round-trip"
         );
     }
@@ -3227,9 +3240,10 @@ mod tests
         assert!(reaches(
             &|m, _| decode_list_reply(m).is_ok_and(|r| r.is_some())
         ));
-        assert!(reaches(
-            &|m, _| flush::decode_request(m) == Ok(Some(word_of(m, 2)))
-        ));
+        assert!(reaches(&|m, _| flush::decode_request(m)
+            .is_ok_and(
+                |r| r.token == Some(word_of(m, 2)) && r.kind == flush::Flush::OrderlyEnd
+            )));
         assert!(reaches(&|m, _| matches!(
             FlushAnswer::decode(m),
             Ok(FlushAnswer::Pending { .. })

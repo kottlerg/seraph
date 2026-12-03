@@ -93,14 +93,17 @@ pub fn power_off_now(power_off: &PowerOff)
     );
 }
 
-/// Attempt SBI SRST shutdown. Logs and returns on failure.
-pub fn shutdown(act: &Actuator, _ipc_buf: *mut u64)
+/// Attempt SBI SRST shutdown. Logs and returns on failure. The flush pwrmgr
+/// waited on before it is the whole of an orderly end here: no service runs
+/// between it and the call.
+pub fn shutdown(act: &Actuator, _flush: ipc::log_flush::Flush, _ipc_buf: *mut u64)
 {
     sbi_reset(*act, SRST_TYPE_SHUTDOWN, "shutdown");
 }
 
-/// Attempt SBI SRST cold reboot. Logs and returns on failure.
-pub fn reboot(act: &Actuator, _ipc_buf: *mut u64)
+/// Attempt SBI SRST cold reboot. Logs and returns on failure, as
+/// [`shutdown`] does.
+pub fn reboot(act: &Actuator, _flush: ipc::log_flush::Flush, _ipc_buf: *mut u64)
 {
     sbi_reset(*act, SRST_TYPE_COLD_REBOOT, "reboot");
 }

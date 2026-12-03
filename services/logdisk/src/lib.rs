@@ -13,12 +13,12 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use ipc::log_query::{ENTRY_RECORD, HistoryEntryView, ORIGIN_RELAYED};
+use ipc::log_query::{ENTRY_RECORD, HistoryEntryView};
 use ipc::log_record::Record;
 use ipc::stream_labels::LEVEL_NOTICE;
 use log_follow::{Page, Slot};
 use logd_codec::console::{self, Entry};
-use logd_codec::settings::{Format, HostName, SettingsError, SinkKind, SinkSettings};
+use logd_codec::settings::{Format, HostName, Origin, SettingsError, SinkKind, SinkSettings};
 
 /// The sink's name, which its settings entry and its drop lines carry
 /// (services/logd/docs/sinks.md § Settings, § Drops).
@@ -565,13 +565,14 @@ impl<O: Output> Page for Sink<O>
     }
 
     /// Count the entries missing before `entry`, and render it when the
-    /// sink's level and `relayed` setting show it, after the drop line of
-    /// what is not yet reported.
+    /// sink's level and its `relayed` and `previous` settings show it,
+    /// after the drop line of what is not yet reported. An origin code logd
+    /// does not send reads as a live entry's.
     fn add(&mut self, entry: &HistoryEntryView<'_>, slot: Option<&Slot>, missing: u64)
     {
         self.pending = self.pending.saturating_add(missing);
-        let relayed = entry.origin == ORIGIN_RELAYED;
-        if !self.render.settings.shows(u64::from(entry.level), relayed)
+        let origin = Origin::of_wire(entry.origin).unwrap_or(Origin::Live);
+        if !self.render.settings.shows(u64::from(entry.level), origin)
         {
             return;
         }
@@ -613,7 +614,9 @@ mod tests
 {
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    use ipc::log_query::{ENTRY_TEXT, HistoryRequest, ORIGIN_LIVE, Walk};
+    use ipc::log_query::{
+        ENTRY_TEXT, HistoryRequest, ORIGIN_LIVE, ORIGIN_PREVIOUS, ORIGIN_RELAYED, Walk,
+    };
     use ipc::stream_labels::{LEVEL_INFO, LEVEL_WARN};
     use log_follow::fake::{Logd, kept_at, table};
     use log_follow::{Slots, read_up};
@@ -1057,6 +1060,34 @@ mod tests
         {
             let mut sink = Sink::new(render(&format!("fields=msg,{setting}")), Kept::default());
             sink.add(&relayed, None, 0);
+            sink.write();
+            assert_eq!(text_of(&sink), want, "{setting}");
+        }
+    }
+
+    // Defect caught: a `previous` entry, one of the previous boot's, written
+    // by a sink set not to show those, or left out by default.
+    #[test]
+    fn previous_entries_follow_the_previous_setting()
+    {
+        let previous = HistoryEntryView {
+            seq: 0,
+            us: 1,
+            serial: 1,
+            generation: 0,
+            level: u8::try_from(LEVEL_INFO).unwrap(),
+            kind: ENTRY_TEXT,
+            origin: ORIGIN_PREVIOUS,
+            bytes: b"before",
+        };
+        for (setting, want) in [
+            ("", "before\n"),
+            (",previous=yes", "before\n"),
+            (",previous=no", ""),
+        ]
+        {
+            let mut sink = Sink::new(render(&format!("fields=msg{setting}")), Kept::default());
+            sink.add(&previous, None, 0);
             sink.write();
             assert_eq!(text_of(&sink), want, "{setting}");
         }

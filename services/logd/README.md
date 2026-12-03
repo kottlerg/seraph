@@ -81,11 +81,19 @@ under its sender's name, the first after the restart included
   `backlog` entries and counts the ones before them that it shows as dropped, leaving serial the
   authoritative channel; the emit path never queries devmgr.
 
-* **Sink settings.** Each sink's level, format (the console format with a field list, or
-  rfc5424), pace, backlog, `relayed` and colour come from the `LOGD_SINK_SERIAL` and
-  `LOGD_SINK_FRAMEBUFFER` `env` entries of logd's recipe over built-in defaults, serial at info
-  and the framebuffer at critical; an entry that does not parse keeps the defaults and is logged at
-  warning. A `SINK_SET` on `logd.control` changes them while logd runs
+* **Persistent-store sink.** logd keeps the end of the boot's log as a ring of records in the
+  persistent-store region, RAM a warm reset keeps, which it maps from bootstrap slot 8. The thread
+  that retains each entry writes it to the ring before its reply leaves, so the sink has no writer
+  and holds nobody. At its start logd installs the previous boot's records as `previous` entries,
+  which serial shows between two notices, and an orderly end of the boot (`LOG_FLUSH` with
+  `ORDERLY`) clears the ring. A boot with no region has no such sink (see
+  [`docs/sinks.md`](docs/sinks.md) § Persistent store).
+
+* **Sink settings.** Each sink's level, format (the console format with a field list, or rfc5424),
+  pace, backlog, `relayed` and colour come from the `LOGD_SINK_SERIAL`, `LOGD_SINK_FRAMEBUFFER` and
+  `LOGD_SINK_PSTORE` `env` entries of logd's recipe over built-in defaults, serial at info, the
+  framebuffer at critical and pstore at debug; an entry that does not parse keeps the defaults and
+  is logged at warning. A `SINK_SET` on `logd.control` changes them while logd runs
   ([`docs/ipc-interface.md`](docs/ipc-interface.md) § Sink control). The history keeps every entry
   whatever the sinks show (see [`docs/sinks.md`](docs/sinks.md) § Settings).
   See [docs/console-model.md](../../docs/console-model.md).
@@ -139,7 +147,8 @@ under its sender's name, the first after the restart included
   or that sink is stalled, unserved or off, and `FLUSH_PENDING` with a retry hint otherwise. It is
   served only on a SEND badged `LOG_FLUSH_AUTHORITY`, which svcmgr mints from its master-log source
   and publishes seed-only as `logd.flush`; pwrmgr and acpid wait on it before every power-off and
-  reset, and crashd before it declines a fault (see
+  reset, with `ORDERLY` before one a request or the power button orders, which also clears the
+  persistent store, and crashd before it declines a fault (see
   [`docs/ipc-interface.md`](docs/ipc-interface.md) § Flush barrier).
 
 * **Per-sender slot reclamation.** logd creates an `EventQueue` and
@@ -207,7 +216,7 @@ Disk persistence with rotation and a network syslog sink are external sinks, pro
 logd's history; logd itself holds no file system and no network stack. Their interface, with
 the per-sink settings and the record's RFC 5424 mapping, is designed in
 [`docs/sinks.md`](docs/sinks.md): logd's side of it, the query, follow and control interface, is
-built (#1494), and the external sinks themselves are design intent (#1496, #1499).
+built (#1494), the disk sink is built (#1496), and the network sink is design intent (#1499).
 
 ## Source Layout
 
@@ -236,16 +245,19 @@ logd/
     │                           # handler, control loop, serial and
     │                           # framebuffer sinks and their writers,
     │                           # self_log
-    └── handover.rs             # HANDOVER_PULL / HANDOVER_RELEASE caller
+    ├── handover.rs             # HANDOVER_PULL / HANDOVER_RELEASE caller
+    └── pstore.rs               # persistent-store sink: the region, the
+                                # ring's writes, the previous boot's
+                                # install, the orderly end
 ```
 
 ## Bootstrap caps
 
-svcmgr's bootstrap rounds (four slots fit a round, the last marked `done`) fill seven positional
+svcmgr's bootstrap rounds (four slots fit a round, the last marked `done`) fill nine positional
 slots, carrying only the present caps and a presence word naming the slot each fills (an absent slot
 reads as `0`), minted from the reserved log-sink sources svcmgr holds (master-log endpoint, procmgr
-`SEND|GRANT`, `KernelLog`) and from the `devmgr.class.serial`, `devmgr.class.framebuffer` and
-`timed` publications; see
+`SEND|GRANT`, `KernelLog`, the persistent-store region) and from the `devmgr.class.serial`,
+`devmgr.class.framebuffer` and `timed` publications; see
 [`services/svcmgr/docs/service-definitions.md`](../svcmgr/docs/service-definitions.md) and
 [`docs/ipc-interface.md`](docs/ipc-interface.md)):
 
@@ -258,9 +270,12 @@ reads as `0`), minted from the reserved log-sink sources svcmgr holds (master-lo
 | 4 | The `framebuffer` class SEND, derived from the `devmgr.class.framebuffer` publication (to resolve the framebuffer driver via `QUERY_DEVICE`) |
 | 5 | A `KernelLog` cap carrying `Read`, derived with `RIGHTS_KLOG_READ` from the `KernelLog` source svcmgr holds (to read the kernel's console lines; see [`docs/handover-protocol.md`](docs/handover-protocol.md) § Kernel log). Absent when svcmgr holds none |
 | 6 | The `timed` SEND, derived from the `timed` publication (to read the wall clock once; see [`docs/sinks.md`](docs/sinks.md) § Wall time). Absent when no recipe provides `timed` |
+| 7 | Reserved: always absent |
+| 8 | A `Memory` cap carrying Map and Write over the persistent-store region, derived with `RIGHTS_MEM_MAP_RW` from the source init endows svcmgr (to keep the persistent-store ring; see [`docs/sinks.md`](docs/sinks.md) § Persistent store). Absent when the boot has no region |
 
-logd registers its death-EQ with procmgr before the handover pull and keeps the two class SENDs for
-its lifetime, and deletes the `timed` SEND once it has read the wall clock (see
+logd registers its death-EQ with procmgr before the handover pull, keeps the two class SENDs and its
+mapping of the persistent-store region for its lifetime, and deletes the `timed` SEND once it has
+read the wall clock (see
 [`docs/handover-protocol.md`](docs/handover-protocol.md) § Startup ordering and
 [`docs/ipc-interface.md`](docs/ipc-interface.md) § Bootstrap caps).
 

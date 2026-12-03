@@ -369,6 +369,15 @@ version, boot count), and zeroes the whole region when the bootloader flags it f
 header is not this kernel's. No kernel address or kernel state reaches the region
 ([boot-flow.md](../../boot/docs/boot-flow.md) § Persistent store).
 
+In a normally-composed boot that holder is logd, which svcmgr hands a copy of the capability
+([services/logd/docs/sinks.md](../../../services/logd/docs/sinks.md) § Persistent store). logd keeps
+there a ring of the records it retains, the kernel's records among them, and the next boot's logd
+installs them in its history, so every holder of `logd.query` or `logd.follow` in that boot reads
+the previous boot's lines as it reads its own. The ring holds nothing a holder of those names could
+not read in the boot that wrote it. After an orderly power-off or reset logd has cleared it; after
+any other end the ring's lines stay in the region until the next boot's logd has read them and
+opened the ring afresh, which zeroes it.
+
 From Phase 3 to the Phase 7 drain, the buddy allocator also keeps kernel state in
 free RAM: the first 16 bytes of every free block hold its free-list header, the
 physical address of the next free block and the block's order

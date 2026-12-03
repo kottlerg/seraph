@@ -68,7 +68,7 @@ enum BootloaderLine
 
 /// What the kernel's pstore line says.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
-enum KernelLine
+pub(super) enum KernelLine
 {
     NoRegion,
     Refused,
@@ -136,7 +136,7 @@ fn parse_bootloader_line(line: &str) -> Option<BootloaderLine>
 }
 
 /// Parse a kernel line `pstore: <words>`; `None` for any other line.
-fn parse_kernel_line(line: &str) -> Option<KernelLine>
+pub(super) fn parse_kernel_line(line: &str) -> Option<KernelLine>
 {
     let rest = kernel_text(line)?;
     if rest.starts_with("no region")
@@ -229,17 +229,17 @@ fn judge(label: &str, boot: &Boot, want: &Boot) -> Result<()>
 }
 
 /// A guest's serial stream, each line saved to a log and kept for judging.
-struct Serial
+pub(super) struct Serial
 {
-    guest: Guest,
-    log: fs::File,
+    pub(super) guest: Guest,
+    pub(super) log: fs::File,
 }
 
 impl Serial
 {
     /// Read lines until one holds `marker`, or `timeout` passes; the lines of
     /// this call are returned.
-    fn until(&mut self, marker: &str, timeout: Duration) -> Result<Vec<String>>
+    pub(super) fn until(&mut self, marker: &str, timeout: Duration) -> Result<Vec<String>>
     {
         let start = Instant::now();
         let mut read = Vec::new();
@@ -262,9 +262,15 @@ impl Serial
     }
 }
 
-/// Launch QEMU on the current images, `vars` its variable store, with a QMP socket
-/// and without `-no-reboot`, so a reset restarts the guest.
-fn launch(
+/// Launch QEMU on the current images, `vars` its variable store, with a QMP socket,
+/// the gdbstub as `gdb` says, and without `-no-reboot`, so a reset restarts the
+/// guest.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each is one input of the launch the two pstore cases share; a struct would only \
+              rename them"
+)]
+pub(super) fn launch(
     qemu_binary: &Path,
     ctx: &Context,
     args: &CaseArgs,
@@ -272,6 +278,7 @@ fn launch(
     vars: &Path,
     data_image: Option<&Path>,
     sock: &Path,
+    gdb: GdbMode<'_>,
 ) -> Result<Guest>
 {
     let disk_path = ctx.disk_image();
@@ -287,7 +294,7 @@ fn launch(
         threads_per_core: 1,
         mem_mib: args.mem,
         display: QemuDisplay::Headless,
-        gdb: GdbMode::Off,
+        gdb,
         qmp_socket: Some(sock),
         qmp_wait: false,
         vmgenid_guid: None,
@@ -320,7 +327,7 @@ fn launch(
 }
 
 /// Open the serial log `<dir>/<name>.log`.
-fn open_log(dir: &Path, name: &str) -> Result<fs::File>
+pub(super) fn open_log(dir: &Path, name: &str) -> Result<fs::File>
 {
     let path = dir.join(format!("{name}.log"));
     fs::File::create(&path).with_context(|| format!("creating {}", path.display()))
@@ -349,6 +356,7 @@ fn reset_boots(
         vars.path(),
         data_image,
         &sock,
+        GdbMode::Off,
     )?;
     let mut serial = Serial {
         guest,
@@ -413,6 +421,7 @@ fn knob_boot(
         vars.path(),
         data_image,
         &sock,
+        GdbMode::Off,
     )?;
     let mut serial = Serial {
         guest,

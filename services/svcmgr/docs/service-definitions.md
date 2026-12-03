@@ -111,9 +111,9 @@ An `env` entry `SERAPH_LOG=<level>` sets the most verbose level a std-built serv
 `seraph::log!` sends ([logd IPC interface](../../logd/docs/ipc-interface.md) § Levels). It
 reaches only a service svcmgr launches: svcmgr only binds the services init spawns (procmgr,
 devmgr, vfsd; § Reconciliation), so an `env` key in their recipes reaches nothing. logd, which
-svcmgr launches, reads its sinks' settings from the `LOGD_SINK_SERIAL` and `LOGD_SINK_FRAMEBUFFER`
-entries and the host name from `LOGD_HOSTNAME` ([logd sinks](../../logd/docs/sinks.md)
-§ Settings).
+svcmgr launches, reads its sinks' settings from the `LOGD_SINK_SERIAL`, `LOGD_SINK_FRAMEBUFFER`
+and `LOGD_SINK_PSTORE` entries and the host name from `LOGD_HOSTNAME`
+([logd sinks](../../logd/docs/sinks.md) § Settings).
 
 ## `restart`
 
@@ -338,10 +338,10 @@ receive-side owner of the master log endpoint. Exactly one recipe carries
 A log-sink service's bootstrap round is **not** assembled from `seed` or
 `provides`. svcmgr mints it from the reserved log-sink sources init endows
 at handover (the master-log endpoint source, the procmgr `SEND|GRANT`
-death-auth source and the `KernelLog` source — see
+death-auth source, the `KernelLog` source and the persistent-store `Memory` source — see
 [`process-lifecycle.md`](../../../docs/process-lifecycle.md)) and from
 its `devmgr.class.serial`, `devmgr.class.framebuffer` and `timed` publications. The round has
-seven positional slots, carried with a presence word as
+nine positional slots, carried with a presence word as
 [`seed`](#seed) describes, so an absent slot rides as no cap:
 
 | Index | Cap |
@@ -353,15 +353,19 @@ seven positional slots, carried with a presence word as
 | 4 | the `framebuffer` class SEND, derived from the `devmgr.class.framebuffer` publication (logd resolves the framebuffer driver via `QUERY_DEVICE`) |
 | 5 | a `KernelLog` cap carrying `Read`, derived with `RIGHTS_KLOG_READ` from the endowed `KernelLog` source (logd reads the kernel's console lines through it; see [logd handover protocol](../../logd/docs/handover-protocol.md#kernel-log)) |
 | 6 | the `timed` SEND, derived from the `timed` publication (logd reads the wall clock once through it; see [logd sinks](../../logd/docs/sinks.md#wall-time)) |
+| 7 | reserved, always absent |
+| 8 | a `Memory` cap carrying Map and Write over the persistent-store region, derived with `RIGHTS_MEM_MAP_RW` from the endowed persistent-store source (logd keeps its ring of the log in it; see [logd sinks](../../logd/docs/sinks.md#persistent-store)) |
 
 Because these slots are svcmgr-minted, `seed` and `provides` have no
 position in the round; declaring either alongside `log_sink = yes` is a
 parser error. The same svcmgr-minted round drives the first launch (`cap[1]` present, history pulled
 from init-logd per the [logd handover protocol](../../logd/docs/handover-protocol.md)). A slot whose
 source is absent from the endowment or not published (slots 3 and 4 when no class file configured
-the class, slot 5 when init held no `KernelLog`, slot 6 when no recipe provides `timed`), or whose
+the class, slot 5 when init held no `KernelLog`, slot 6 when no recipe provides `timed`,
+slot 8 when the boot has no persistent-store region), or whose
 derive fails, is absent from the round; logd requires only `cap[0]`.
-svcmgr holds the master-log source and the `KernelLog` source for the system's life, so the round
+svcmgr holds the master-log source, the `KernelLog` source and the persistent-store source for
+the system's life, so the round
 also drives every restart (`cap[1]` absent and the history pull skipped once
 procmgr reports init reaped; present, with the pull, on a
 restart before that), each relaunched logd

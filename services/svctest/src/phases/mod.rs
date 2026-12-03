@@ -176,6 +176,7 @@ pub mod process_faults;
 pub mod process_kill;
 pub mod process_tree;
 pub mod procmgr;
+pub mod pstore_writer;
 pub mod pwrmgr;
 pub mod random;
 pub mod recv_guard;

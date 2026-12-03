@@ -21,13 +21,16 @@
 //! it moved, and a badge with neither authority is refused `QUERY_DENIED`.
 //!
 //! `logd_control` requires `SINK_LIST` and `SINK_SET` refused on
-//! `logd.query`, lists the serial and framebuffer sinks through
-//! `logd.control`, sets the framebuffer sink's level, which logd's own
-//! notice line records, and sets its settings back. It turns the framebuffer
-//! sink `off`, logs a line, and turns it on again, which starts its cursor
-//! past that line whether or not a driver serves the sink. It steers the framebuffer
-//! sink, whose output no boot check reads, so the serial lines the boot is
-//! judged on keep their level.
+//! `logd.query`, lists the serial, framebuffer and persistent-store sinks
+//! through `logd.control`, sets the framebuffer sink's level, which logd's
+//! own notice line records, and sets its settings back. It turns the
+//! framebuffer sink `off`, logs a line, and turns it on again, which starts
+//! its cursor past that line whether or not a driver serves the sink, and
+//! does the same with the persistent-store sink, which every QEMU boot
+//! serves at its defaults, since the boot has the region. It steers sinks
+//! whose output no boot check reads, so the serial lines the boot is judged
+//! on keep their level. A QEMU boot starts on zeroed RAM, so logd's slot
+//! table holds no slot of a previous boot.
 
 use std::time::{Duration, Instant};
 
@@ -35,7 +38,8 @@ use ipc::IpcMessage;
 use ipc::log_control::{SINK_SERVED, SINK_STALLED, SetRequest, decode_list_reply, list_request};
 use ipc::log_query::{
     HistoryEntries, HistoryRequest, QUERY_DENIED, QUERY_FULL, QUERY_INVALID, QUERY_NO_SINK,
-    QUERY_OK, QUERY_STALE, Subscribed, Walk, reply_more, reply_status, subscribe_request,
+    QUERY_OK, QUERY_STALE, SLOT_PREVIOUS, Subscribed, Walk, reply_more, reply_status, slot_entry,
+    slots_request, subscribe_request,
 };
 use ipc::stream_labels::LEVEL_WARN;
 
@@ -451,10 +455,45 @@ fn settings_of(cap: u64, name: &str) -> String
     listed(cap, name).0
 }
 
-/// The line the phase logs while the framebuffer sink is `off`.
-const OFF_LINE: &str = "logd_control: a line while the framebuffer sink is off";
+/// The persistent-store sink's name in `SINK_LIST`, and its default
+/// settings as `SINK_LIST` renders them (`services/logd/docs/sinks.md`
+/// § Persistent store).
+const PSTORE: &str = "pstore";
+const PSTORE_DEFAULTS: &str = "level=debug,relayed=yes";
 
-/// Turn `sink` `off`, log [`OFF_LINE`], and set it back to `on`, its
+/// How many slots of a previous boot logd's table holds, read through
+/// `query` across every `QUERY_SLOTS` page.
+fn previous_slots(query: u64) -> usize
+{
+    let mut previous = 0usize;
+    let mut after = None;
+    loop
+    {
+        let reply = logd_query_call(query, &slots_request(after));
+        assert_eq!(
+            reply_status(reply.label),
+            QUERY_OK,
+            "logd_control: QUERY_SLOTS refused ({:#x})",
+            reply.label
+        );
+        let mut index = 0usize;
+        while let Some(entry) = slot_entry(&reply, index)
+        {
+            if entry.state == SLOT_PREVIOUS
+            {
+                previous = previous.saturating_add(1);
+            }
+            after = Some(entry.cursor());
+            index = index.saturating_add(1);
+        }
+        if !reply_more(reply.label) || index == 0
+        {
+            return previous;
+        }
+    }
+}
+
+/// Turn `sink` `off`, log a line naming it, and set it back to `on`, its
 /// settings before: the cursor `SINK_LIST` reports must be past the line.
 fn check_turned_on(caps: &Caps, sink: &str, on: &str)
 {
@@ -467,10 +506,11 @@ fn check_turned_on(caps: &Caps, sink: &str, on: &str)
         QUERY_OK,
         "logd_control: SINK_SET {sink} level=off refused"
     );
-    std::os::seraph::log!("{OFF_LINE}");
+    let off_line = format!("logd_control: a line while the {sink} sink is off");
+    std::os::seraph::log!("{off_line}");
     let mut off_seq = None;
     super::procmgr::logd_history_each(caps.logd_query, None, |entry| {
-        if entry.bytes == OFF_LINE.as_bytes()
+        if entry.bytes == off_line.as_bytes()
         {
             off_seq = Some(entry.seq);
         }
@@ -525,7 +565,20 @@ fn logd_control_phase(caps: &Caps)
     let sinks = sink_list(caps.logd_control)
         .unwrap_or_else(|s| panic!("logd_control: SINK_LIST refused ({s})"));
     let names: Vec<&str> = sinks.iter().map(|(name, _, _, _)| name.as_str()).collect();
-    assert_eq!(names, ["serial", SINK], "logd_control: sinks listed");
+    assert_eq!(
+        names,
+        ["serial", SINK, PSTORE],
+        "logd_control: sinks listed"
+    );
+    assert!(
+        matches!(sinks.get(2), Some((_, settings, SINK_SERVED, _)) if settings == PSTORE_DEFAULTS),
+        "logd_control: the pstore sink is not served at its defaults: {sinks:?}"
+    );
+    assert_eq!(
+        previous_slots(caps.logd_query),
+        0,
+        "logd_control: a slot of a previous boot on a fresh boot"
+    );
     assert!(
         sinks
             .iter()
@@ -586,5 +639,6 @@ fn logd_control_phase(caps: &Caps)
         "logd_control: {SINK} settings not set back"
     );
     check_turned_on(caps, SINK, &before);
+    check_turned_on(caps, PSTORE, PSTORE_DEFAULTS);
     std::os::seraph::log!("logd_control: sinks listed, steered and set back");
 }

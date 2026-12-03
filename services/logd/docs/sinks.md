@@ -21,8 +21,10 @@ cursor moving once the entry is sent) and the framebuffer's `skip` pace, the dro
 serial, name generation and `live` and `relayed` origins, the reads, subscriptions and sink
 control of § Queries, follow and control, and the `logd.query`, `logd.follow` and `logd.control`
 names ([ipc-interface.md](ipc-interface.md) § Levels, § Output sinks, § Hold window, § Flush
-barrier, § Queries, § Subscriptions, § Sink control), and the disk sink, an external sink of
-§ External sinks, as the service logdisk ([services/logdisk/README.md](../../logdisk/README.md)).
+barrier, § Queries, § Subscriptions, § Sink control), the disk sink, an external sink of
+§ External sinks, as the service logdisk ([services/logdisk/README.md](../../logdisk/README.md)),
+and the persistent-store sink, its ring, the previous boot's entries and the orderly end
+(§ Persistent store).
 
 Everything else this document states is design intent, not yet implemented, unless a sentence names
 it as built. Each section names the Issue that builds it. Until an Issue lands,
@@ -63,8 +65,7 @@ These points of RFC 5424 bind a sink that emits it:
 
 ## The record
 
-*Built (#1494; the instance number of § Display names, #1492), but for the `previous` origin,
-which is #1498's.*
+*Built (#1494; the instance number of § Display names, #1492; the `previous` origin, #1498).*
 
 logd's history entry is the record. Every sink renders from it, and the query interface returns it
 (§ Queries, follow and control).
@@ -78,7 +79,7 @@ logd's history entry is the record. Every sink renders from it, and the query in
 | `level` | the severity, 0 to 7 ([ipc-interface.md](ipc-interface.md) § Levels) |
 | `kind` | `Text` or `Record`, with a record's field table ([ipc-interface.md](ipc-interface.md) § History) |
 | `bytes` | the line's bytes or the record's payload |
-| `origin` | `live` (retained by this logd instance), `relayed` (installed from init-logd's handover), or `previous` (installed from the previous boot's pstore ring, § pstore) |
+| `origin` | `live` (retained by this logd instance), `relayed` (installed from init-logd's handover), or `previous` (installed from the previous boot's persistent-store ring, § Persistent store) |
 
 - **Slot serial.** logd gives every slot it creates a 64-bit serial, counting up from 1 over the
   life of the logd instance and never reused within it. An entry names its sender by it, not by its
@@ -146,8 +147,8 @@ serial and framebuffer device sinks' writers, serial's answers to `STALLED` and 
 `LOG_FLUSH` ([ipc-interface.md](ipc-interface.md) § Output sinks, § Hold window, § Flush
 barrier), and each device sink's settings, the `off` level, the framebuffer's level and its
 emergency walk (#1493), and `SINK_LIST`, `SINK_SET`, the severity filter and subscriptions
-(#1494), and the disk sink, an external sink (#1496). Design intent: the network sink (#1499),
-and pstore (#1498).*
+(#1494), the disk sink, an external sink (#1496), and the persistent-store sink (#1498). Design
+intent: the network sink (#1499).*
 
 A sink is one output of the log. Every sink, inside logd or outside it, follows one contract: it
 reads the history in `seq` order through a cursor, shows the entries at or above its level, renders
@@ -179,8 +180,8 @@ each in its format, and writes it to its output.
 
 ### Pace
 
-- A sink is `hold` or `skip`. Serial is `hold`; the framebuffer, pstore by default, and every
-  external sink are `skip`.
+- A sink is `hold` or `skip`. Serial is `hold`; the framebuffer, pstore and every external sink
+  are `skip`.
 - Each sender slot counts its entries that a served, unstalled `hold` sink has not written. A
   message that would take the count past `HOLD_WINDOW` (16) is refused with `WINDOW_FULL`, and
   nothing of it is consumed. A slot with nothing unwritten always accepts, so a message that
@@ -235,13 +236,13 @@ nobody, and the failure is logged at warn.
 |---|---|---|---|---|---|---|
 | `serial` | info | console | `hold` | none | no | no |
 | `framebuffer` | critical | console | `skip` | 64 | yes | yes |
-| `pstore` | debug | records | `skip` | 0 | no | no |
+| `pstore` | debug | records | `skip` | none | yes | no |
 
 - **serial.** The authoritative console and the channel CI reads. As a `hold` sink it has no
   backlog: its cursor starts before logd's oldest entry and moves only as it writes, so a driver
   that comes up late or restarts is written every entry of its absence the history still holds, and
   the evicted ones are counted as dropped. It skips `relayed` entries, which init-logd wrote to the
-  UART itself, and shows `previous` entries (§ pstore).
+  UART itself, and shows `previous` entries (§ Persistent store).
 - **serial's "written" means sent** (built, #1497). The serial driver answers a plain
   `SERIAL_WRITE_BYTES` once the bytes are in its transmit ring, and a write with the flag
   `SERIAL_WRITE_SENT` (label bit 32) once they, and every byte written before them, have left the
@@ -282,7 +283,9 @@ nobody, and the failure is logged at warn.
   screen of a dead machine carries its context. The backlog is a walk back through the history, not
   a buffer of the sink's own. On a (re)attach, its cursor starts `backlog` entries before the
   newest, `relayed` ones included, when it is further behind than that.
-- **pstore.** A RAM ring that survives a warm reset (§ pstore).
+- **pstore.** A ring of records in RAM that a warm reset keeps, written by the owner thread as it
+  retains each entry, with no writer thread and no driver (§ Persistent store). Its `PSTORE` entry
+  takes `level` and `relayed` alone.
 
 The panic sink stays outside this contract: logd's own panic and allocation-failure output goes to
 the serial driver directly, when one is resolved, outside the history and with no lock taken.
@@ -333,7 +336,8 @@ is `LOGD_SINK_DISK`, and its drop line `disk: <n> lines dropped`.
 ## Settings
 
 *Built (#1493): the `SERIAL` and `FRAMEBUFFER` entries with every key, and `LOGD_HOSTNAME`.
-Built (#1494): `SINK_SET`. Design intent: the `PSTORE` entry (#1498).*
+Built (#1494): `SINK_SET`. Built (#1498): the `PSTORE` entry, with the keys `level` and
+`relayed`.*
 
 Each device sink's settings come from one `env` entry of logd's recipe
 (`rootfs/config/svcmgr/services/logd.svc`), so they are set per distribution, signed as
@@ -532,28 +536,144 @@ waits on no sink's progress for a sender.
 
 ---
 
-## pstore
+## Persistent store
 
-*Design intent (#1498).*
+*Built (#1498).*
 
-- The boot reserves a small RAM region at a fixed place in the memory map, not cleared at boot, and
-  devmgr serves it as a `pstore` class device to logd.
-- logd's pstore sink writes each entry into a ring there, at memory speed, as a record: a header
-  with a magic, a format version and the boot it belongs to, and per entry `seq`, `us`, `level`,
-  `kind`, the slot's badge, its name with its instance number, the bytes, and a checksum. It stores
-  records, not rendered lines, so each sink renders them in its own format on the next boot.
-- On the next boot logd reads a ring whose header and checksums are valid, installs its entries as
-  `previous` entries ahead of its own, and clears the ring. For each distinct name with its instance
-  number and badge among them it creates one previous slot: a slot with a new slot serial, that
-  name, instance number and badge, the state `SLOT_PREVIOUS` and name generation 0, and each
-  `previous` entry carries the serial of its slot, so every sink, external ones through
-  `QUERY_SLOTS` (§ Queries, follow and control), names it as it names any entry, and the rfc5424
-  PROCID, the previous boot's badge, tells that boot's instances of one name apart. Previous slots
-  are kept beside the retired slots, outside their `RETIRED_SLOTS` FIFO and their one-slot-per-badge
-  rule ([ipc-interface.md](ipc-interface.md) § Retired slots), at most one per entry installed, and
-  each is dropped with its last entry.
-- Serial shows `previous` entries, which no console of this boot has shown, between two notice lines
-  of logd's:
+The persistent-store sink keeps the end of the boot's log in RAM that a warm reset leaves as it
+was, so the lines retained before a kernel panic, a hang or a reset no service ordered are shown
+after the next boot. It is a sink of its own, configured by its own entry (§ Settings), and changes
+nothing that serial or the framebuffer write.
+
+### The region
+
+The bootloader reserves the persistent-store region, `PSTORE_REGION_BYTES` (64 KiB) of RAM at
+the same physical base on every boot, and the kernel keeps its first page, a header holding the
+count of boots ([core/boot/docs/boot-flow.md](../../../core/boot/docs/boot-flow.md) § Persistent
+store). logd receives a capability to the whole region, mapped write-through, as its bootstrap
+slot 8 ([README](../README.md) § Bootstrap caps), maps it for its life, and keeps its ring in the
+rest of it, from byte 4096 (`logd_codec::pstore::RING_OFFSET`). A boot with no region gives logd
+no capability, and logd has no pstore sink: nothing is written and nothing is shown, and the
+other sinks are as they are. A region logd cannot map, or whose kernel header it cannot read, is
+said in one line of logd's at warning, with the same outcome.
+
+What the firmware does to the region decides what reaches the next boot. The platform
+requirements ask that a warm reset keep RAM
+([docs/platform-requirements.md](../../../docs/platform-requirements.md)), and QEMU's does. Firmware
+that scrubs RAM at a reset, a memory test, or firmware that places its own data in the region
+leaves it with no ring the reader accepts, or with records that fail their checks; firmware that
+cannot give the same pages again, or has no variable storage for their base, gives a fresh or no
+region. A power cycle loses the
+region's contents. In each case the next boot shows less, or nothing, of the previous one: it never
+reads a byte it has not checked.
+
+### The ring
+
+Every word below is little-endian. The ring's header is 64 bytes:
+
+| Offset | Bytes | Field |
+|---|---|---|
+| 0 | 8 | magic, `SRPSRING` (`RING_MAGIC`) |
+| 8 | 8 | layout version, 1 (`RING_VERSION`), the upper 4 bytes zero |
+| 16 | 8 | boot: the kernel's count of boots when the ring was opened |
+| 24 | 8 | `tail`: the position of the oldest record |
+| 32 | 8 | `head`: the position after the newest record |
+| 40 | 24 | reserved, zero |
+
+The data area follows, the rest of the ring to a multiple of 8 bytes: 61 376 bytes in the 64 KiB
+region. `tail` and `head` are positions that only grow, each a multiple of 8, `head` at most the
+data area's length past `tail`; a record's offset in the data area is its position modulo that
+length, so a record may wrap the area's end. Each record is a 56-byte header, the sender's name and
+the entry's bytes, padded with zeros to a multiple of 8:
+
+| Offset | Bytes | Field |
+|---|---|---|
+| 0 | 4 | tag, `PSRC` (`RECORD_TAG`) |
+| 4 | 2 | length: the header, the name and the bytes, unpadded |
+| 6 | 1 | the name's length, 0 to `MAX_NAME_LEN` (48) |
+| 7 | 1 | level, 0 to 7 |
+| 8 | 4 | CRC-32C of the record's bytes but these four |
+| 12 | 1 | kind: text line or record (`ipc::log_query::ENTRY_TEXT`, `ENTRY_RECORD`) |
+| 13 | 1 | origin: `live` or `relayed` (§ The record) |
+| 14 | 2 | zero |
+| 16 | 8 | the record's own position |
+| 24 | 8 | `seq` in the logd instance that wrote it |
+| 32 | 8 | `us`, the writing boot's clock |
+| 40 | 8 | the sender's badge in the writing boot |
+| 48 | 4 | the name's instance number (§ Display names) |
+| 52 | 4 | zero |
+
+A record holds the entry, not a rendered line, so each sink of the next boot renders it in its own
+format. The longest is 584 bytes (`RECORD_BYTES_MAX`): the header, a 48-byte name and a 480-byte
+record payload. The data area holds some 480 lines of 60 characters from senders with short names.
+
+### Writing
+
+- **What it writes.** Every entry at or above its `level`, `relayed` entries when it shows those
+  (§ Settings), never a `previous` one, in `seq` order. The entry, its sender's name and instance
+  number at that moment, and its badge make the record.
+- **When.** The owner thread writes each entry to the ring as the step that retained it ends,
+  before the step's reply leaves. A sender whose log call returned has its line in the region,
+  whatever the boot does next. The sink has no writer thread and no driver, holds no sender, and
+  neither `LOG_FLUSH` nor the kernel reader waits on it; its cost is one record's copy and CRC per
+  entry, in the step that retains it.
+- **Order of stores.** An append moves `tail` past the oldest records until the new one fits and
+  stores it, writes the record, and only then stores `head` over it, with a fence between the
+  steps; every store is a 64-bit volatile store to the write-through mapping. A reset at any store
+  leaves every record between `tail` and `head` whole: the one being written is past `head`. Opening
+  a ring clears its magic, zeroes the data area, writes an empty header under this boot's count,
+  then the magic, each step fenced, so a reset while it opens leaves no ring or an empty one.
+- **Drops.** An entry the journal evicted before the step that would write it, and one no record
+  holds, are counted in the sink's drop count, which `SINK_LIST` reports; the sink writes no drop
+  line.
+- **A restarted logd.** logd reads the ring at its start against the kernel's count of this boot.
+  A ring this boot opened, written by an earlier logd instance, is appended to when every byte of
+  it between `tail` and `head` reads as a record, from the first entry after the handover's, and
+  opened afresh otherwise; its records are not shown again.
+
+### The orderly end
+
+An end of the boot that a service orders clears the ring, so the next boot shows nothing of a boot
+that ended as it was asked to. The service asks with the flag `ORDERLY` on its last `LOG_FLUSH`
+([ipc-interface.md](ipc-interface.md) § Flush barrier): pwrmgr before the power-off or reset a
+`SHUTDOWN` or `REBOOT` request or the power button orders, and on x86-64 acpid, which pwrmgr asks to
+end the machine, before its write of the sleep or reset register for such an end. logd clears the
+ring once per instance and writes nothing more of the boot to it. pwrmgr's power-off on a core
+service's death is no orderly end: its flush carries no flag, and the ring keeps the lines that led
+to the death.
+
+### The next boot
+
+logd reads a copy of the ring at its start, before its sinks open. The input is RAM a crash, the
+firmware or a stray write may have changed, so the reader checks every header field, and each
+record's tag, its lengths, its position, its CRC, its zero fields and its padding; it skips 8 bytes
+past any record that fails, and counts what it skipped. Its contract is
+`logd_codec::property::pstore_holds`, which the fuzz target `pstore` and the reader's proofs drive
+([docs/testing.md](../../../docs/testing.md) § Bounded verification).
+
+- **A ring of an earlier boot.** logd installs its records in its history as `previous` entries,
+  between two notices of its own, and then opens the ring afresh. A ring with no record, which an
+  orderly end leaves, shows nothing.
+- **No ring, or another layout.** A region the kernel zeroed (`PSTORE_FRESH`) holds no ring and
+  shows nothing. A header with the magic that is not this layout's is said in one notice,
+  `previous boot: ring header invalid`, and the ring is opened afresh.
+- **Bytes that held no record.** Their count is said in a notice before the entries,
+  `previous boot: <n> bytes unreadable`, a record payload that does not decode among them.
+
+For each distinct badge, name and instance number among the records, logd creates one previous
+slot: a slot with a new slot serial, that name and instance number, the previous boot's badge, the
+state `SLOT_PREVIOUS` and name generation 0. Each `previous` entry carries the serial of its slot,
+so every sink, external ones through `QUERY_SLOTS` (§ Queries, follow and control), names it as it
+names any entry, and the rfc5424 PROCID, the previous boot's badge, tells that boot's instances of
+one name apart. Previous slots are kept beside the retired slots, outside their `RETIRED_SLOTS`
+FIFO and their one-slot-per-badge rule ([ipc-interface.md](ipc-interface.md) § Retired slots).
+Their entries take no per-slot bound, since the ring holds the end of the previous boot and one
+sender may fill it, and are bounded by the history's byte bound. A previous slot is listed while it
+holds an entry. A `previous` entry's `us` is the previous boot's clock and is never read as this
+boot's.
+
+Serial shows the `previous` entries at its level, which no console of this boot has shown,
+between the two notices; the framebuffer and the pstore sink pass them:
 
 ```
 [    1.204417] NOTICE [logd] previous boot: 23 lines follow
@@ -561,17 +681,20 @@ waits on no sink's progress for a sender.
 [    1.204630] NOTICE [logd] previous boot: end
 ```
 
-- The pstore sink closes the loss [ipc-interface.md](ipc-interface.md) § Lines lost by decision
-  states for a kernel panic: the entries retained but not yet written to serial,
-  or to any sink, when the kernel panics reach the next boot: its history holds them, for `log` and
-  the external sinks, and its serial console shows them when it has one.
+A ring of a boot before the last says how many boots ago, `previous boot: 23 lines follow,
+boots_ago=3`, and one that names a boot after this one's count says `boots_ago=unknown`.
+
+The sink closes the loss [ipc-interface.md](ipc-interface.md) § Lines lost by decision states for
+a kernel panic: the entries retained but not yet written to serial, or to any sink, when the
+kernel panics reach the next boot. Its history holds them, for `log` and the external sinks, and
+its serial console shows them when it has one.
 
 ---
 
 ## Queries, follow and control
 
 *Built (#1494; [ipc-interface.md](ipc-interface.md) § Queries, § Subscriptions, § Sink control;
-the instance number in `QUERY_SLOTS` rows, #1492), but for the previous slots (#1498).*
+the instance number in `QUERY_SLOTS` rows, #1492; the previous slots, #1498).*
 
 All of these are answered by the owner thread from logd's state, with no call
 out, as the queries are today.
@@ -594,10 +717,12 @@ capability space.
   in bits 32-63 of word 3.
 - `QUERY_SLOTS` rows carry the instance number in bits 32-63 of word 1, the slot serial in a tenth
   word and the name generation in an eleventh, so `SLOTS_PAGE` is 5.
-- `QUERY_SLOTS` lists the previous slots (§ pstore), state `SLOT_PREVIOUS` (3), after every live
-  and retired slot, in ascending slot serial, since several can share a badge. A resume whose
-  `data[3]` is `SLOT_PREVIOUS` takes `data[2]` as the slot serial of the last previous slot read,
-  not its badge, and goes on from the next serial.
+- `QUERY_SLOTS` lists the previous slots (§ Persistent store), state `SLOT_PREVIOUS` (3), after
+  every live and retired slot, in ascending slot serial, since several can share a badge. A resume
+  whose `data[3]` is `SLOT_PREVIOUS` takes `data[2]` as the slot serial of the last previous slot
+  read, not its badge, and goes on from the next serial.
+- A `QUERY_HISTORY` badge filter never matches a `previous` entry: its badge is the previous boot's,
+  which can name another sender in this one.
 - The severity filter serves interactive reads, which count no gap; a reader that counts gaps walks
   unfiltered (§ External sinks).
 
@@ -687,7 +812,7 @@ Each later sink is built against the interface above and changes none of it.
 |---|---|---|
 | Disk (#1496, built) | every entry in `seq` order from its start, `relayed` and `previous` included; the gaps it could not read; each entry's sender name after the sender died; to learn of a logd restart; wall time for its timestamps | the ascending unfiltered walk from `seq` 0, the oldest, the dense `seq`, the slot serial and `QUERY_SLOTS`, the token and the epoch, its own `timed` seed |
 | Network syslog (#1499, #1500) | the RFC 5424 fields of each entry; the facility, severity and host name; APP-NAME and PROCID per instance; TLS | the record and § The rfc5424 format; its own recipe's settings; the TLS stack in its own process (#1500), none in logd |
-| pstore (#1498) | each entry as a record at memory speed; a way to bring the previous boot's entries back | a device sink inside logd; the `previous` origin |
+| pstore (#1498, built) | each entry as a record at memory speed; a way to bring the previous boot's entries back | a device sink inside logd; the `previous` origin |
 | Serial transmit (#1497, built) | nothing from logd's interface; for the serial sink, a write answered once its bytes have left the UART (§ Device sinks), while a plain write is answered once its bytes are in the transmit ring | the serial driver's `SERIAL_WRITE_SENT` flag (label bit 32) on `SERIAL_WRITE_BYTES`, which logd's serial sink ends each line with as a zero-length barrier (#1703, built), so `LOG_FLUSH` waits for the `hold` sinks' cursors alone |
 
 ---

@@ -303,7 +303,7 @@ impl<'a> Iterator for RenderedFields<'a>
             (
                 RenderedValue { raw, quoted: true },
                 // `rest` starts with the closing quote.
-                rest.trim_prefix('"'),
+                rest.strip_prefix('"').unwrap_or(rest),
             )
         }
         else

@@ -545,7 +545,10 @@ pub fn logd_flush_phase(caps: &Caps)
     assert_ne!(caps.logd_control, 0, "logd_flush: no logd.control seed");
 
     let call = |cap: u64, msg: &IpcMessage| flush_call(cap, msg).unwrap_or_else(|e| panic!("{e}"));
-    let denied = call(caps.logd_query, &ipc::log_flush::request(None));
+    let denied = call(
+        caps.logd_query,
+        &ipc::log_flush::request(None, ipc::log_flush::Flush::Barrier),
+    );
     assert_eq!(
         denied.label, FLUSH_DENIED,
         "logd_flush: LOG_FLUSH on logd.query not refused"
@@ -700,7 +703,10 @@ fn await_flushed(flush: u64, answer: FlushAnswer, within: Duration) -> Result<Du
 /// for `token`: logd's answer, or the failure.
 fn flush_answer(flush: u64, token: Option<u64>) -> Result<FlushAnswer, String>
 {
-    let reply = flush_call(flush, &ipc::log_flush::request(token))?;
+    let reply = flush_call(
+        flush,
+        &ipc::log_flush::request(token, ipc::log_flush::Flush::Barrier),
+    )?;
     FlushAnswer::decode(&reply)
         .map_err(|status| format!("logd_flush: LOG_FLUSH refused ({status:#x})"))
 }

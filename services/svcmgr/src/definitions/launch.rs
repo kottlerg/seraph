@@ -153,7 +153,7 @@ pub(crate) enum LaunchKind
     Restart,
 }
 
-/// Mint the seven bootstrap caps real-logd expects, from the reserved
+/// Mint the nine bootstrap caps real-logd expects, from the reserved
 /// log-sink sources svcmgr holds for the system's life, from the
 /// `devmgr.class.*` publications ([`crate::classes`]) and from the `timed`
 /// publication:
@@ -173,7 +173,11 @@ pub(crate) enum LaunchKind
 ///   * `[5]` a `KernelLog` cap carrying `Read`, through which logd reads the
 ///     kernel's console lines (`services/logd/README.md` § Bootstrap caps);
 ///   * `[6]` the `timed` SEND, through which logd reads the wall clock once
-///     (`services/logd/docs/sinks.md` § Wall time).
+///     (`services/logd/docs/sinks.md` § Wall time);
+///   * `[7]` reserved: always `0`;
+///   * `[8]` a `Memory` cap carrying Map and Write over the persistent-store
+///     region, in which logd keeps its ring of records
+///     (`services/logd/docs/sinks.md` § Persistent store).
 ///
 /// A publication is named by its class file's stem, not by the class the
 /// file configures; these two carry the `serial` and `framebuffer` classes
@@ -241,6 +245,16 @@ pub(crate) fn mint_logd_boot_caps(
     {
         0
     };
+    // Map and Write only, the rights the region's capability carries.
+    let pstore = if ctx.pstore_memory_source != 0
+    {
+        syscall::cap_derive(ctx.pstore_memory_source, syscall::RIGHTS_MEM_MAP_RW).unwrap_or(0)
+    }
+    else
+    {
+        0
+    };
+    // Slot 7 is reserved, and filled by none.
     std::vec![
         recv,
         handover_send,
@@ -248,7 +262,9 @@ pub(crate) fn mint_logd_boot_caps(
         serial,
         framebuffer,
         kernel_log,
-        timed
+        timed,
+        0,
+        pstore
     ]
 }
 

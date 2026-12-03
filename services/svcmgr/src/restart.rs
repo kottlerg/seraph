@@ -522,6 +522,10 @@ pub struct RestartCtx
     /// `KernelLog` source carrying `Read`. svcmgr derives real-logd's copy
     /// from it on every (re)launch. `0` when init endowed none.
     pub kernel_log_source: u64,
+    /// The persistent-store region's `Memory` source carrying Map and
+    /// Write. svcmgr derives real-logd's copy from it on every (re)launch.
+    /// `0` when init endowed none.
+    pub pstore_memory_source: u64,
     /// `EntropyControl` source carrying `Contribute`, from which svcmgr
     /// derives the `entropy_authority = yes` service's copy on every launch
     /// ([`mint_entropy_authority`]). `0` when init endowed none.

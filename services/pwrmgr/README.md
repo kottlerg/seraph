@@ -80,13 +80,16 @@ so a power-off the platform does not act on fails about 11 s after it was
 issued, and a reboot about one second after.
 
 Before it acts on `SHUTDOWN`, `REBOOT` or the power button, pwrmgr waits on logd's flush barrier
-(`log_labels::LOG_FLUSH`, through its `logd.flush` seed; [logd IPC interface § Flush
-barrier](../logd/docs/ipc-interface.md#flush-barrier)) until logd answers that the sinks holding the
-log have written the lines it had taken, for at most 5 s (`log::LOG_CALL_TIMEOUT_MS`), so the lines
-logged before the request, a harness's pass marker and crash reports among them, reach the serial
-console before the platform stops. logd answers at once when no sink holds the log or the one that
-does is stalled; without the seed, on a refusal, or with no answer, pwrmgr acts without the wait
-(`ipc::log_flush::wait` holds the steps).
+(`log_labels::LOG_FLUSH` with the `ORDERLY` flag in `data[1]`, through its `logd.flush` seed;
+[logd IPC interface § Flush barrier](../logd/docs/ipc-interface.md#flush-barrier)) until logd
+answers that the sinks holding the log have written the lines it had taken, for at most 5 s
+(`log::LOG_CALL_TIMEOUT_MS`), so the lines logged before the request, a harness's pass marker and
+crash reports among them, reach the serial console before the platform stops. logd answers at once
+when no sink holds the log or the one that does is stalled; without the seed, on a refusal, or with
+no answer, pwrmgr acts without the wait (`ipc::log_flush::wait` holds the steps). These three are an
+orderly end: the flush carries `ORDERLY`, so logd also clears its persistent store and the next boot
+shows none of this boot's lines, and the `SLEEP` or `RESET` pwrmgr then calls on acpid carries
+`acpid_labels::END_ORDERLY` in `data[2]`.
 
 Both labels are gated by `pwrmgr_labels::SHUTDOWN_AUTHORITY` (badge bit
 `1<<63`). Calls without the bit reply `pwrmgr_errors::UNAUTHORIZED`.
@@ -117,15 +120,16 @@ on logd:
   it, then with `SLP_EN`, as acpid's `SLEEP` does, or writes the one byte that enters S5 to
   `SLEEP_CONTROL_REG`, a port write or a store to the page mapped at its start, but without the
   `\_PTS(5)`, the event quiescing and the clearing of `WAK_STS` acpid runs first. Before the
-  power-off it waits on logd's flush barrier, as before `SHUTDOWN` (above), for at most logd's
-  stall bound of 1 s (`SINK_STALL_MS`), the one service the path calls; a failure or no answer
-  only ends that wait. Nothing on the path allocates, frees or logs; an allocation there fails,
-  which ends pwrmgr without a power-off.
+  power-off it waits on logd's flush barrier, a plain flush, not `ORDERLY`, so logd keeps its
+  persistent store for the next boot to show, for at most logd's stall bound of 1 s
+  (`SINK_STALL_MS`), the one service the path calls; a failure or no answer only ends that wait.
+  Nothing on the path allocates, frees or logs; an allocation there fails, which ends pwrmgr without
+  a power-off.
 - Only when the platform keeps running, or no immediate power-off is held, does pwrmgr drain what
   was posted since, log `<member> died` at emergency level, then each entry of the dead member as
-  the end it is, `end=main-thread exit_reason=<reason>` or `end=address-space
-  exit_reason=<reason>`, and power off as `SHUTDOWN` does. An entry states
-  only what the kernel posted: the two ends can carry different reasons, a main thread's
+  the end it is, `end=main-thread exit_reason=<reason>` or `end=address-space exit_reason=<reason>`,
+  and power off as `SHUTDOWN` does, its flush a plain one, not `ORDERLY`. An entry states only what
+  the kernel posted: the two ends can carry different reasons, a main thread's
   `sys_thread_exit` ending no address space, and nothing gives a core member one exit reason
   ([docs/process-lifecycle.md](../../docs/process-lifecycle.md#exit-reason) § Exit reason). A
   power-off that does not take effect, or the absence of an actuator, is logged, and pwrmgr serves

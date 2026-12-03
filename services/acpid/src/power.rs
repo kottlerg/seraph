@@ -14,6 +14,7 @@
 //! platform acpid runs on declares one.
 
 use aml::{Data, Evaluator, Fault};
+use ipc::log_flush::Flush;
 use ipc::{acpid_errors, acpid_labels, devmgr_labels};
 
 use crate::Why;
@@ -22,27 +23,29 @@ use crate::Why;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Request
 {
-    /// `SLEEP` of the state, which is S5.
-    Sleep(u8),
+    /// `SLEEP` of the state, which is S5, and the flush its writes wait
+    /// on: an orderly end's or a plain barrier.
+    Sleep(u8, Flush),
     /// `QUERY_SLEEP` of the state, which is S5.
     QuerySleep(u8),
-    /// `RESET`.
-    Reset,
+    /// `RESET`, and the flush its write waits on.
+    Reset(Flush),
     /// `WAIT_EVENT`.
     WaitEvent,
 }
 
 /// Decode a request of `label` sent with `badge`, whose words are
-/// `version` (`data[0]`) and `arg` (`data[1]`): the opcode first, then
-/// the authority, then the version, then the argument.
+/// `version` (`data[0]`), `arg` (`data[1]`) and `end` (`data[2]`): the
+/// opcode first, then the authority, then the version, then the arguments.
 ///
 /// # Errors
 ///
 /// The `acpid_errors` code to reply: `UNKNOWN_OPCODE`, `UNAUTHORIZED` for
 /// a badge without `POWER_AUTHORITY`, `LABEL_VERSION_MISMATCH`, or
 /// `INVALID_REQUEST` for a sleep state other than S5 (`SLEEP` and
-/// `QUERY_SLEEP`).
-pub fn decode(label: u64, badge: u64, version: u64, arg: u64) -> Result<Request, u64>
+/// `QUERY_SLEEP`) or an end other than `END_ORDERLY` and `END_ABRUPT`
+/// (`SLEEP` and `RESET`).
+pub fn decode(label: u64, badge: u64, version: u64, arg: u64, end: u64) -> Result<Request, u64>
 {
     if label != acpid_labels::SLEEP
         && label != acpid_labels::QUERY_SLEEP
@@ -59,15 +62,11 @@ pub fn decode(label: u64, badge: u64, version: u64, arg: u64) -> Result<Request,
     {
         return Err(acpid_errors::LABEL_VERSION_MISMATCH);
     }
-    if label == acpid_labels::RESET
-    {
-        return Ok(Request::Reset);
-    }
     if label == acpid_labels::WAIT_EVENT
     {
         return Ok(Request::WaitEvent);
     }
-    if arg != acpid_labels::STATE_S5
+    if label != acpid_labels::RESET && arg != acpid_labels::STATE_S5
     {
         return Err(acpid_errors::INVALID_REQUEST);
     }
@@ -75,7 +74,17 @@ pub fn decode(label: u64, badge: u64, version: u64, arg: u64) -> Result<Request,
     {
         return Ok(Request::QuerySleep(5));
     }
-    Ok(Request::Sleep(5))
+    let flush = match end
+    {
+        acpid_labels::END_ORDERLY => Flush::OrderlyEnd,
+        acpid_labels::END_ABRUPT => Flush::Barrier,
+        _ => return Err(acpid_errors::INVALID_REQUEST),
+    };
+    if label == acpid_labels::RESET
+    {
+        return Ok(Request::Reset(flush));
+    }
+    Ok(Request::Sleep(5, flush))
 }
 
 /// A sleep register of a hardware-reduced platform (ACPI 6.5 § 4.8.3.7).
@@ -240,64 +249,112 @@ mod tests
         let auth = acpid_labels::POWER_AUTHORITY;
         let v = u64::from(ipc::ACPID_LABELS_VERSION);
         let s5 = acpid_labels::STATE_S5;
+        let abrupt = acpid_labels::END_ABRUPT;
         assert_eq!(
-            decode(acpid_labels::SLEEP, auth, v, s5),
-            Ok(Request::Sleep(5))
+            decode(acpid_labels::SLEEP, auth, v, s5, abrupt),
+            Ok(Request::Sleep(5, Flush::Barrier))
         );
         assert_eq!(
-            decode(acpid_labels::QUERY_SLEEP, auth, v, s5),
+            decode(acpid_labels::QUERY_SLEEP, auth, v, s5, abrupt),
             Ok(Request::QuerySleep(5))
         );
-        assert_eq!(decode(acpid_labels::RESET, auth, v, 0), Ok(Request::Reset));
         assert_eq!(
-            decode(acpid_labels::WAIT_EVENT, auth, v, 9),
+            decode(acpid_labels::RESET, auth, v, 0, abrupt),
+            Ok(Request::Reset(Flush::Barrier))
+        );
+        assert_eq!(
+            decode(acpid_labels::WAIT_EVENT, auth, v, 9, abrupt),
             Ok(Request::WaitEvent)
         );
         assert_eq!(
-            decode(acpid_labels::WAIT_EVENT, 1, v, 0),
+            decode(acpid_labels::WAIT_EVENT, 1, v, 0, abrupt),
             Err(acpid_errors::UNAUTHORIZED)
         );
         assert_eq!(
-            decode(acpid_labels::WAIT_EVENT, auth, v + 1, 0),
+            decode(acpid_labels::WAIT_EVENT, auth, v + 1, 0, abrupt),
             Err(acpid_errors::LABEL_VERSION_MISMATCH)
         );
         // The deny twin's badge, 1, carries no verb bit.
         assert_eq!(
-            decode(acpid_labels::SLEEP, 1, v + 1, 3),
+            decode(acpid_labels::SLEEP, 1, v + 1, 3, abrupt),
             Err(acpid_errors::UNAUTHORIZED)
         );
         assert_eq!(
-            decode(acpid_labels::RESET, 1, v, 0),
+            decode(acpid_labels::RESET, 1, v, 0, abrupt),
             Err(acpid_errors::UNAUTHORIZED)
         );
-        assert_eq!(decode(0x77, 1, v, 0), Err(acpid_errors::UNKNOWN_OPCODE));
         assert_eq!(
-            decode(acpid_labels::SLEEP, auth, v + 1, 3),
+            decode(0x77, 1, v, 0, abrupt),
+            Err(acpid_errors::UNKNOWN_OPCODE)
+        );
+        assert_eq!(
+            decode(acpid_labels::SLEEP, auth, v + 1, 3, abrupt),
             Err(acpid_errors::LABEL_VERSION_MISMATCH)
         );
         // S3, and a state past S5.
         assert_eq!(
-            decode(acpid_labels::SLEEP, auth, v, 3),
+            decode(acpid_labels::SLEEP, auth, v, 3, abrupt),
             Err(acpid_errors::INVALID_REQUEST)
         );
         assert_eq!(
-            decode(acpid_labels::SLEEP, auth, v, 6),
+            decode(acpid_labels::SLEEP, auth, v, 6, abrupt),
             Err(acpid_errors::INVALID_REQUEST)
         );
         // QUERY_SLEEP is gated and checked as SLEEP is: the deny twin's
         // badge, a stale version, and a state other than S5.
         assert_eq!(
-            decode(acpid_labels::QUERY_SLEEP, 1, v, s5),
+            decode(acpid_labels::QUERY_SLEEP, 1, v, s5, abrupt),
             Err(acpid_errors::UNAUTHORIZED)
         );
         assert_eq!(
-            decode(acpid_labels::QUERY_SLEEP, auth, v + 1, s5),
+            decode(acpid_labels::QUERY_SLEEP, auth, v + 1, s5, abrupt),
             Err(acpid_errors::LABEL_VERSION_MISMATCH)
         );
         assert_eq!(
-            decode(acpid_labels::QUERY_SLEEP, auth, v, 3),
+            decode(acpid_labels::QUERY_SLEEP, auth, v, 3, abrupt),
             Err(acpid_errors::INVALID_REQUEST)
         );
+    }
+
+    // Defect caught: an orderly power-off or reset whose flush is a plain
+    // barrier (logd then keeps the ring, and the next boot shows the
+    // previous boot's lines as if it had crashed), an abrupt one that clears
+    // the ring, or an end word that is neither taken as one of them.
+    #[test]
+    fn decode_reads_the_end_of_sleep_and_reset_and_refuses_another()
+    {
+        let auth = acpid_labels::POWER_AUTHORITY;
+        let v = u64::from(ipc::ACPID_LABELS_VERSION);
+        let s5 = acpid_labels::STATE_S5;
+        let orderly = acpid_labels::END_ORDERLY;
+        assert_eq!(
+            decode(acpid_labels::SLEEP, auth, v, s5, orderly),
+            Ok(Request::Sleep(5, Flush::OrderlyEnd))
+        );
+        assert_eq!(
+            decode(acpid_labels::RESET, auth, v, 0, orderly),
+            Ok(Request::Reset(Flush::OrderlyEnd))
+        );
+        for end in [2, u64::MAX]
+        {
+            assert_eq!(
+                decode(acpid_labels::SLEEP, auth, v, s5, end),
+                Err(acpid_errors::INVALID_REQUEST)
+            );
+            assert_eq!(
+                decode(acpid_labels::RESET, auth, v, 0, end),
+                Err(acpid_errors::INVALID_REQUEST)
+            );
+            // QUERY_SLEEP and WAIT_EVENT carry no end.
+            assert_eq!(
+                decode(acpid_labels::QUERY_SLEEP, auth, v, s5, end),
+                Ok(Request::QuerySleep(5))
+            );
+            assert_eq!(
+                decode(acpid_labels::WAIT_EVENT, auth, v, 0, end),
+                Ok(Request::WaitEvent)
+            );
+        }
     }
 
     #[test]

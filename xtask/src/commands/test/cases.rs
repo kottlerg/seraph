@@ -123,8 +123,8 @@ pub fn case(case: TestCase) -> Case
 {
     use super::dma_confinement;
     use super::{
-        cet, debug_port, enrolment, hotplug, kaslr, pstore, rollback, secureboot, shutdown,
-        signing, storage_roles, terminal, tpm, vmgenid, wedge,
+        cet, debug_port, enrolment, hotplug, kaslr, pstore, pstore_logd, rollback, secureboot,
+        shutdown, signing, storage_roles, terminal, tpm, vmgenid, wedge,
     };
     match case
     {
@@ -154,6 +154,16 @@ pub fn case(case: TestCase) -> Case
             options: &[],
             weight: None,
             run: pstore::run,
+        },
+        // Three boots on one QEMU: a kernel fault and a warm reset, then the
+        // fixture's orderly REBOOT.
+        TestCase::PstoreLogd => Case {
+            arches: &[(Arch::X86_64, 3), (Arch::Riscv64, 3)],
+            bundle: Harness::Init,
+            cell: Cell::Ci(Tester::Usertest),
+            options: &[],
+            weight: None,
+            run: pstore_logd::run,
         },
         // The kernel, bundle, policy-missing, revoked, rootfs, configuration,
         // policy-key and index boots.
@@ -685,6 +695,7 @@ mod tests
             cell_cases(Tester::Usertest, Arch::X86_64),
             [
                 Terminal,
+                PstoreLogd,
                 Signing,
                 DmaConfinement,
                 Rollback,
@@ -700,6 +711,7 @@ mod tests
             cell_cases(Tester::Usertest, Arch::Riscv64),
             [
                 Terminal,
+                PstoreLogd,
                 Signing,
                 DmaConfinement,
                 Rollback,

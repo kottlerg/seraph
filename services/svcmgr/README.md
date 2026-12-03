@@ -120,8 +120,9 @@ svcmgr/
   existed (the observer is a Control-only address-space cap or a process handle), and a terminal
   `LOGD_SOURCES` round carrying the log-sink source caps svcmgr holds
   for the system's lifetime (the master-log source, a badge-0
-  `SEND|GRANT` death-auth source on procmgr's service endpoint, and an optional `KernelLog`
-  source carrying `Read`). Recipes
+  `SEND|GRANT` death-auth source on procmgr's service endpoint, an optional `KernelLog`
+  source carrying `Read`, and an optional `Memory` source carrying Map and Write over the
+  persistent-store region). Recipes
   (binary, argv, env, restart policy, criticality, namespace shape, seed
   names) live on disk, not on the wire — see
   [docs/service-definitions.md](docs/service-definitions.md). The round

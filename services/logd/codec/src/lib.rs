@@ -19,7 +19,9 @@
 //! the level tag both log receivers render ([`level`]) and the console-line
 //! prefix both write ([`prefix`]); the stored form, instance numbering and
 //! label of a display name both apply ([`instance`]); how both write and
-//! keep the kernel's log records ([`kernel`]); and the line and
+//! keep the kernel's log records ([`kernel`]); logd's persistent-store ring,
+//! its writer and its reader of the ring a previous boot left ([`pstore`]);
+//! and the line and
 //! name widths both log receivers use ([`LINE_BUF_SIZE`], [`MAX_NAME_LEN`]).
 //! Also holds [`BoundedStr`], the fixed-capacity formatter logd uses for its
 //! own diagnostics. None of this touches a syscall, IPC, or `std::os::seraph`
@@ -38,6 +40,7 @@ pub mod instance;
 pub mod kernel;
 pub mod level;
 pub mod prefix;
+pub mod pstore;
 pub mod query;
 pub mod reclaim;
 pub mod record;
@@ -46,6 +49,9 @@ pub mod rfc5424;
 pub mod settings;
 pub mod sink;
 pub mod wall;
+
+#[cfg(any(test, kani, fuzzing))]
+pub mod property;
 
 mod bounded_str;
 

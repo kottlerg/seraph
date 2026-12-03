@@ -16,6 +16,7 @@
 use acpid::events::{Layout, Registers, Start};
 use acpid::power::{Derived, Place, ReducedRegister};
 use aml::host::Width;
+use ipc::log_flush::Flush;
 use ipc::{acpid_labels, devmgr_labels};
 use std::time::Duration;
 
@@ -323,13 +324,14 @@ impl Power
     /// when the platform has no status register. Returns, true, only when
     /// the platform keeps running; false without a write when no sleep
     /// register is held. The writes follow acpid's line naming them and
-    /// its wait for logd to write it ([`crate::flush_log`]).
-    pub fn sleep(&self, state: u8, slp_typ: u16) -> bool
+    /// its wait for logd to write it, the `flush` given
+    /// ([`crate::flush_log`]).
+    pub fn sleep(&self, state: u8, slp_typ: u16, flush: Flush) -> bool
     {
         let Some(pm1a) = self.pm1a
         else
         {
-            return self.reduced_sleep(state, slp_typ);
+            return self.reduced_sleep(state, slp_typ, flush);
         };
         // SAFETY: `pm1a.port` starts the two-port control block bound to
         // this thread at acquisition; the read has no side effect.
@@ -339,7 +341,7 @@ impl Power
             "SLEEP({state}): PM1a_CNT {:#x} <- {typed:#x}, then {enter:#x}",
             pm1a.port
         );
-        crate::flush_log();
+        crate::flush_log(flush);
         // SAFETY: as the read; writing `SLP_TYP` with `SLP_EN` clear to
         // `PM1a_CNT` is the first step of the ACPI sleep sequence.
         unsafe { outw(pm1a.port, typed) };
@@ -351,7 +353,7 @@ impl Power
 
     /// [`Self::sleep`] on a hardware-reduced platform; false without a write
     /// when `SLEEP_CONTROL_REG` is not held.
-    fn reduced_sleep(&self, state: u8, slp_typ: u16) -> bool
+    fn reduced_sleep(&self, state: u8, slp_typ: u16, flush: Flush) -> bool
     {
         let Some(control) = self.sleep_control
         else
@@ -366,7 +368,7 @@ impl Power
             self.sleep_status
                 .map_or_else(|| "(none)".into(), |s| s.describe())
         );
-        crate::flush_log();
+        crate::flush_log(flush);
         for (register, value) in acpid::power::reduced_writes(slp_typ)
         {
             match register
@@ -410,9 +412,9 @@ impl Power
     /// Reset the platform: write `RESET_VALUE` to `RESET_REG`, a port or a
     /// byte of memory. Returns, true, only when the platform keeps running;
     /// false without a write when `RESET_REG` is not held. The write follows
-    /// acpid's line naming it and its wait for logd to write it
-    /// ([`crate::flush_log`]).
-    pub fn reset(&self) -> bool
+    /// acpid's line naming it and its wait for logd to write it, the
+    /// `flush` given ([`crate::flush_log`]).
+    pub fn reset(&self, flush: Flush) -> bool
     {
         let Some((register, value)) = self.reset
         else
@@ -420,7 +422,7 @@ impl Power
             return false;
         };
         std::os::seraph::log!("RESET: RESET_REG {} <- {value:#x}", register.describe());
-        crate::flush_log();
+        crate::flush_log(flush);
         register.write(value);
         true
     }

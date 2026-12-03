@@ -314,6 +314,10 @@ pub struct SvcmgrCaps
     /// `KernelLog` source carrying `Read`. svcmgr derives real-logd's copy
     /// from it on every (re)launch, and never publishes it. Zero if absent.
     pub kernel_log_source: u64,
+    /// The persistent-store region's `Memory` source carrying Map and
+    /// Write. svcmgr derives real-logd's copy from it on every (re)launch,
+    /// and never publishes it. Zero if absent.
+    pub pstore_memory_source: u64,
 }
 
 /// Acquire svcmgr's initial cap set and substrate registrations from its
@@ -368,6 +372,7 @@ pub fn bootstrap_caps(
                             master_log_source: 0,
                             procmgr_death_auth_source: 0,
                             kernel_log_source: 0,
+                            pstore_memory_source: 0,
                         });
                     }
                     Err(DecodeError::VersionMismatch) =>
@@ -400,6 +405,7 @@ pub fn bootstrap_caps(
                         c.master_log_source = sources.master_log_source;
                         c.procmgr_death_auth_source = sources.procmgr_death_auth_source;
                         c.kernel_log_source = sources.kernel_log_source;
+                        c.pstore_memory_source = sources.pstore_memory_source;
                     }
                     (_, decoded) =>
                     {

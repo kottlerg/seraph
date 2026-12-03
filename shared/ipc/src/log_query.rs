@@ -60,6 +60,11 @@ pub const SLOT_LIVE: u8 = 0;
 pub const SLOT_EVICTED_DEATH: u8 = 1;
 /// Slot state: a death-queue resync evicted the slot.
 pub const SLOT_EVICTED_RESYNC: u8 = 2;
+/// Slot state: a slot of the previous boot, which logd made for the entries
+/// it installed from its persistent store; its badge is that boot's, so
+/// several such slots can share one, and a [`QUERY_SLOTS`] resume at one
+/// names it by its slot serial.
+pub const SLOT_PREVIOUS: u8 = 3;
 
 /// Longest display name a slot entry carries, in bytes: logd's
 /// `MAX_NAME_LEN`, which `logd-codec` asserts equal.
@@ -83,6 +88,9 @@ pub const ORIGIN_LIVE: u8 = 0;
 /// History entry origin: installed from init-logd's handover, which wrote it
 /// to the console itself.
 pub const ORIGIN_RELAYED: u8 = 1;
+/// History entry origin: installed from the previous boot's persistent store;
+/// its `us` is that boot's clock.
+pub const ORIGIN_PREVIOUS: u8 = 2;
 
 /// Header words of one history entry: `seq`, `us`, the slot serial, and the
 /// level, kind, origin, byte length and name generation.
@@ -153,7 +161,9 @@ pub const fn refusal(status: u64) -> IpcMessage
 }
 
 /// Where a [`QUERY_SLOTS`] walk resumes: after the entry of this badge and
-/// state (entries ascend by badge, then state).
+/// state (entries ascend by badge, then state), or, for [`SLOT_PREVIOUS`],
+/// after the previous slot whose slot serial `badge` holds (the previous
+/// slots follow every other, by ascending serial).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SlotCursor
 {
@@ -194,7 +204,7 @@ pub fn decode_slots_request(msg: &IpcMessage) -> Result<Option<SlotCursor>, u64>
         0 => Ok(None),
         1 => match u8::try_from(msg.word(3))
         {
-            Ok(state @ SLOT_LIVE..=SLOT_EVICTED_RESYNC) => Ok(Some(SlotCursor {
+            Ok(state @ SLOT_LIVE..=SLOT_PREVIOUS) => Ok(Some(SlotCursor {
                 badge: msg.word(2),
                 state,
             })),
@@ -350,7 +360,8 @@ impl HistoryRequest
 pub struct SlotEntry
 {
     pub badge: u64,
-    /// [`SLOT_LIVE`], [`SLOT_EVICTED_DEATH`], or [`SLOT_EVICTED_RESYNC`].
+    /// [`SLOT_LIVE`], [`SLOT_EVICTED_DEATH`], [`SLOT_EVICTED_RESYNC`], or
+    /// [`SLOT_PREVIOUS`].
     pub state: u8,
     /// The exit reason of the death that evicted the slot; 0 for any other
     /// state.
@@ -379,12 +390,20 @@ impl SlotEntry
         self.name.get(..self.name_len).unwrap_or_default()
     }
 
-    /// The resume point after this entry.
+    /// The resume point after this entry: its badge and state, or, for a
+    /// [`SLOT_PREVIOUS`] slot, its serial in place of the badge.
     #[must_use]
     pub const fn cursor(&self) -> SlotCursor
     {
         SlotCursor {
-            badge: self.badge,
+            badge: if self.state == SLOT_PREVIOUS
+            {
+                self.serial
+            }
+            else
+            {
+                self.badge
+            },
             state: self.state,
         }
     }
@@ -395,7 +414,8 @@ impl SlotEntry
 pub struct SlotFields<'a>
 {
     pub badge: u64,
-    /// [`SLOT_LIVE`], [`SLOT_EVICTED_DEATH`], or [`SLOT_EVICTED_RESYNC`].
+    /// [`SLOT_LIVE`], [`SLOT_EVICTED_DEATH`], [`SLOT_EVICTED_RESYNC`], or
+    /// [`SLOT_PREVIOUS`].
     pub state: u8,
     pub exit_reason: u64,
     pub serial: u64,
@@ -638,7 +658,7 @@ pub struct HistoryEntryView<'a>
     pub level: u8,
     /// [`ENTRY_TEXT`] or [`ENTRY_RECORD`], 0 to 15.
     pub kind: u8,
-    /// [`ORIGIN_LIVE`] or [`ORIGIN_RELAYED`], 0 to 15.
+    /// [`ORIGIN_LIVE`], [`ORIGIN_RELAYED`] or [`ORIGIN_PREVIOUS`], 0 to 15.
     pub origin: u8,
     /// A text line's bytes, or a record's payload.
     pub bytes: &'a [u8],
@@ -861,6 +881,14 @@ mod tests
             decode_slots_request(&slots_request(Some(cursor))),
             Ok(Some(cursor))
         );
+        let previous = SlotCursor {
+            badge: 17,
+            state: SLOT_PREVIOUS,
+        };
+        assert_eq!(
+            decode_slots_request(&slots_request(Some(previous))),
+            Ok(Some(previous))
+        );
     }
 
     #[test]
@@ -878,7 +906,7 @@ mod tests
         let msg = IpcMessage::builder(QUERY_SLOTS)
             .word(0, u64::from(LOG_LABELS_VERSION))
             .word(1, 1)
-            .word(3, u64::from(SLOT_EVICTED_RESYNC) + 1)
+            .word(3, u64::from(SLOT_PREVIOUS) + 1)
             .build();
         assert_eq!(decode_slots_request(&msg), Err(QUERY_INVALID));
         // An empty message, no version word, is refused too.

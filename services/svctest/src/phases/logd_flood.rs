@@ -269,7 +269,7 @@ impl Window
     fn token(&self, token: Option<u64>) -> Result<(u64, Option<u32>), String>
     {
         let ipc_buf = std::os::seraph::current_ipc_buf();
-        let msg = ipc::log_flush::request(token);
+        let msg = ipc::log_flush::request(token, ipc::log_flush::Flush::Barrier);
         // SAFETY: ipc_buf is this thread's registered IPC buffer page.
         let reply =
             unsafe { ipc::ipc_call_timeout(self.flush, &msg, ipc_buf, log::LOG_CALL_TIMEOUT_MS) }

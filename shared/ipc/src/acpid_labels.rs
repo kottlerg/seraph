@@ -25,13 +25,14 @@
 /// § 4.8.3.7), after `\_PTS` as above.
 ///
 /// Request: `data[0]` = the version; `data[1]` = the state, of which
-/// only [`STATE_S5`] (soft-off) is served. On the success path the
+/// only [`STATE_S5`] (soft-off) is served; `data[2]` = the end
+/// ([`END_ORDERLY`] or [`END_ABRUPT`]). On the success path the
 /// platform powers off and no reply arrives; a
 /// [`super::acpid_errors::SUCCESS`] reply means the platform still runs
 /// 10 s after the writes, when acpid has enabled its GPEs again, and the
 /// caller decides how long to wait.
-/// Replies [`super::acpid_errors::INVALID_REQUEST`] for another state and
-/// [`super::acpid_errors::NO_DEVICE`] when the platform has neither
+/// Replies [`super::acpid_errors::INVALID_REQUEST`] for another state or
+/// end and [`super::acpid_errors::NO_DEVICE`] when the platform has neither
 /// `PM1a_CNT` nor `SLEEP_CONTROL_REG`, the tables no usable `\_S5_`,
 /// or no AML loaded (always on RISC-V, whose platforms power off through
 /// SBI).
@@ -39,9 +40,11 @@ pub const SLEEP: u64 = 1;
 /// Reset the platform: write the FADT's `RESET_VALUE` to its
 /// `RESET_REG`.
 ///
-/// Request: `data[0]` = the version. On the success path the machine
+/// Request: `data[0]` = the version; `data[2]` = the end
+/// ([`END_ORDERLY`] or [`END_ABRUPT`]). On the success path the machine
 /// resets and no reply arrives; a [`super::acpid_errors::SUCCESS`]
 /// reply means the write returned and the platform still runs. Replies
+/// [`super::acpid_errors::INVALID_REQUEST`] for another end and
 /// [`super::acpid_errors::NO_DEVICE`] when acpid holds no `RESET_REG`:
 /// devmgr serves none, in the memory or the I/O space, or acpid cannot bind
 /// its port or map its page (always on RISC-V).
@@ -101,6 +104,18 @@ pub const SLEEP_REGISTER_CONTROL_MEMORY: u64 = 2;
 
 /// [`SLEEP`]'s and [`QUERY_SLEEP`]'s state argument for S5, soft-off.
 pub const STATE_S5: u64 = 5;
+
+/// [`SLEEP`]'s and [`RESET`]'s end (`data[2]`): the power-off or reset
+/// is not an orderly end of the system (pwrmgr's ordinary shutdown after a
+/// core service died). acpid's wait for logd before its writes is a plain
+/// flush barrier (`super::log_flush::Flush::Barrier`).
+pub const END_ABRUPT: u64 = 0;
+/// [`SLEEP`]'s and [`RESET`]'s end (`data[2]`): an orderly end of the
+/// system, one an operator or a client asked for. acpid's wait for logd
+/// before its writes asks for the orderly end
+/// (`super::log_flush::Flush::OrderlyEnd`), so logd clears its persistent
+/// store and the next boot shows no previous boot.
+pub const END_ORDERLY: u64 = 1;
 
 /// `PM1_CNT` bit 13, `SLP_EN`: the write that sets it enters the state
 /// `SLP_TYP` names.

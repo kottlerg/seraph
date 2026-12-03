@@ -149,8 +149,9 @@ const STALL_WATCH_LEVEL: u8 = 21;
 const STALL_WATCH_SLEEP: Duration = Duration::from_millis(1);
 
 /// The length past which one of the stall watcher's sleeps is a host stall
-/// of its CPU or of CPU 0, whose tick wakes it: half the default level's slice, well past a 1 ms sleep's wake
-/// at the next tick and the RT work above the watcher's level.
+/// of its CPU or of CPU 0, whose tick wakes it: half the default level's
+/// slice, well past a 1 ms sleep's wake at the next tick and the RT work above
+/// the watcher's level.
 const STALL_GAP: Duration = Duration::from_millis(5);
 
 /// A load a child of svctest runs: its role, its CPU-bound threads, and its

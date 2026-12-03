@@ -28,13 +28,13 @@ Read `.claude/agents/worker.md` and follow it in **standalone** mode, with these
 - An Issue the worker file says to draft is filed with `cargo xtask issue-file`: the rolling
   follow-up Issue of a scope that has none without asking, any other with the maintainer's
   approval in the conversation.
-- Sync onto `master` yourself right before the validation run when `master` has changed a
-  file the PR changes since its merge base (apart from Markdown that no build embeds and that
-  merges clean), and again if `master` changes one before the
-  merge, or the gate refuses a merge without a sync for several merge bases or a conflict; any
-  other PR merges without a sync once `master`'s tip admits it (a green CI run, or a batch with
-  room, docs/conventions.md § CI Gating).
-  docs/conventions.md § Syncing with `master` says when a sync is needed and what each owes.
+- Sync onto `master` yourself right before the validation run when `master` has changed a file the
+  PR changes since its merge base (apart from Markdown that may merge without a sync), and again if
+  `master` changes one before the merge, or the gate's `gate-includes-master` refusal asks for a
+  sync (several merge bases, a conflict, shared Markdown changed before the release tag); any other
+  PR merges without a sync once `master`'s tip admits it (a green CI run, or a batch with room,
+  docs/conventions.md § CI Gating). docs/conventions.md § Syncing with `master` says when a sync is
+  needed and what each owes.
 - The worker file is a file this session read, not its system prompt, so a compaction drops it.
   After one, read `.claude/agents/worker.md` again before the next step, and take the state of
   the work from the PR body and the branch, not from the summary.

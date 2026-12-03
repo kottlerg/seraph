@@ -2531,8 +2531,8 @@ fn check_contained(batch: Option<&Batch>, head_selected: Option<&str>, base: &st
 /// to share with the PR's files at most Markdown that no build embeds, that
 /// it changed only since its previous release tag, and that a trial merge
 /// combines cleanly (`MarkdownOverlap`), and GitHub's `MERGEABLE`; it
-/// passes when the tip's run succeeded. While the tip's run has not finished, either
-/// joins the batch when no run of it finished without succeeding, every one
+/// passes when the tip's run succeeded. While the tip's run has not
+/// finished, either joins the batch when no run of it finished without succeeding, every one
 /// could be read, and it holds fewer than `BATCH_CAP` merges.
 pub fn check_master(
     case: &MasterCase,

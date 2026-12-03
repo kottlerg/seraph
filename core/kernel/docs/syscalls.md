@@ -556,9 +556,9 @@ releases the pending caller (a receive refused before then leaves the binding, a
 try-once that finds no caller, which therefore leaves the reply owed; a try-once that finds one
 releases the pending caller as it binds the new one, and a bounded receive releases it before it
 waits, whether or not the wait then times out): its `SYS_IPC_CALL` returns `Interrupted`, a
-fault-blocked caller is killed as for any cancelled fault episode (for the fault of a restartable
-syscall's user copy, that syscall fails with `InvalidAddress`), and a caller blocked in an upcall
-delivery has its upcall dropped and resumes
+fault-blocked caller is killed as for any fault episode its handler's side cancels (for the fault
+of a restartable syscall's user copy, that syscall fails with `InvalidAddress`), and a caller
+blocked in an upcall delivery has its upcall dropped and resumes
 ([fault-handling.md](../../../docs/fault-handling.md#asynchronous-upcalls) § Asynchronous Upcalls).
 The binding is therefore never overwritten ([ipc-design.md](../../../docs/ipc-design.md) § The
 Call/Reply Model).

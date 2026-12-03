@@ -9782,9 +9782,11 @@ unsafe fn mark_dispatched(
 /// through `PerCpuData::scheduler` ([`crate::percpu::current_scheduler`]).
 ///
 /// `requeue`: [`Requeue::Always`] places the current thread back in the
-/// run queue at its priority, at the tail (slice expiry, yield), and
-/// [`Requeue::Preempted`] at the head (wake preemption); a requeue that the
-/// thread's hard affinity routes to another CPU links at that CPU's tail.
+/// run queue at its priority, at the tail (slice expiry, yield),
+/// [`Requeue::Preempted`] at the head (wake preemption), and
+/// [`Requeue::Displaced`] right behind the front segment (a home pass's
+/// displacement); a requeue that the thread's hard affinity routes to another
+/// CPU links at that CPU's tail.
 /// [`Requeue::IfRunnable`] is for a thread the caller has already marked
 /// Blocked/Stopped/Exited, which must not be re-enqueued unless a wake made it
 /// runnable meanwhile.
@@ -13708,7 +13710,7 @@ mod placement_tests
     use super::{
         AFFINITY_ANY, CPU_SCAN_WINDOW, IDLE_PRIORITY, LOAD_BALANCE_IMBALANCE_THRESHOLD,
         RT_PRIORITY_MIN, SyncDecision, WakeHint, WakeLink, WakeTarget, WakeView, WakerMobility,
-        least_loaded_cpu, link_cpu, place_wake, reply_wake_exclusion,
+        least_loaded_cpu, link_cpu, place_reply_wake, place_wake, reply_wake_exclusion,
     };
 
     // The defect caught: a link that keeps the waker's target after a
@@ -14087,6 +14089,70 @@ mod placement_tests
         away.affinity = 3;
         assert_eq!(away.target(None, WakeHint::WakerRuns), WakeTarget::tail(3));
         assert_eq!(away.waker_reads.get(), 0);
+    }
+
+    // The defect caught (#1866): a reply to a fair caller pinned to a CPU other
+    // than the server's linked at the tail of that CPU's fair queue, so the
+    // caller waits a slice of every fair thread queued there; or the home pass
+    // given to a wake that is no reply (a call's), to a caller whose turn ran
+    // out (no hint), to an RT caller, which the RT rules order, to an unpinned
+    // caller or one pinned to the waker's CPU, which the pass on the waker's
+    // CPU serves, or to an affinity past the CPU count.
+    #[test]
+    fn a_reply_passes_a_fair_caller_pinned_elsewhere_home()
+    {
+        let home = WakeTarget {
+            cpu: 3,
+            link: WakeLink::Home,
+        };
+        let mut pinned = Wake::new(4, 3, 2);
+        pinned.affinity = 3;
+        pinned.this_cpu_queues = true;
+        for hint in [WakeHint::Sync, WakeHint::WakerRuns]
+        {
+            assert_eq!(place_reply_wake(&pinned, None, hint), home, "{hint:?}");
+            assert_eq!(place_reply_wake(&pinned, Some(2), hint), home, "{hint:?}");
+            assert_eq!(pinned.target(None, hint), WakeTarget::tail(3), "{hint:?}");
+        }
+        assert_eq!(
+            place_reply_wake(&pinned, None, WakeHint::None),
+            WakeTarget::tail(3)
+        );
+        assert_eq!(pinned.syncs.get(), (0, 0));
+        assert_eq!(pinned.waker_reads.get(), 0);
+        pinned.level = WOKEN;
+        assert_eq!(
+            place_reply_wake(&pinned, None, WakeHint::Sync),
+            WakeTarget::tail(3)
+        );
+        pinned.level = FAIR;
+        pinned.affinity = 4;
+        assert_eq!(
+            place_reply_wake(&pinned, None, WakeHint::Sync),
+            WakeTarget::tail(4)
+        );
+
+        let mut here = Wake::new(4, 3, 2);
+        here.affinity = 2;
+        let pass = WakeTarget {
+            cpu: 2,
+            link: WakeLink::Front,
+        };
+        assert_eq!(place_reply_wake(&here, None, WakeHint::Sync), pass);
+        here.outranks_waker = true;
+        assert_eq!(
+            place_reply_wake(&here, None, WakeHint::Sync),
+            WakeTarget::tail(2)
+        );
+        for hint in [WakeHint::Sync, WakeHint::WakerRuns, WakeHint::None]
+        {
+            let unpinned = Wake::new(4, 3, 2);
+            assert_eq!(
+                place_reply_wake(&unpinned, None, hint),
+                Wake::new(4, 3, 2).target(None, hint),
+                "{hint:?}"
+            );
+        }
     }
 
     // The defect caught: the waker's CPU refused outright to a wake whose
@@ -14528,7 +14594,7 @@ mod outgoing_requeue_tests
 {
     use super::thread::{TCB_MAGIC, ThreadControlBlock, ThreadState};
     use super::{
-        IDLE_PRIORITY, Outgoing, PerCpuScheduler, Preemption, RT_PRIORITY_MIN, Requeue,
+        IDLE_PRIORITY, Outgoing, PerCpuScheduler, Preemption, RT_PRIORITY_MIN, Requeue, WakeLink,
         least_loaded_cpu, requeue_local, tick_switches,
     };
 
@@ -14677,6 +14743,36 @@ mod outgoing_requeue_tests
         }
     }
 
+    // The defect caught (#1866): a thread a home pass displaced requeued at
+    // the head, ahead of the caller passed home to its CPU, so the displacement
+    // buys the caller nothing, or at the tail, behind its peers, so it loses a
+    // turn to every home pass and its share with it.
+    #[test]
+    fn a_displaced_thread_runs_after_the_passed_one_and_ahead_of_its_peers()
+    {
+        let sched = PerCpuScheduler::new();
+        let (_running_box, running) = ready_at(10);
+        let (_peer_box, peer) = ready_at(10);
+        let (_caller_box, caller) = ready_at(16);
+        // SAFETY: single-threaded test; running and peer are live boxes.
+        assert!(unsafe { sched.enqueue(running, 10) });
+        // SAFETY: as above.
+        assert!(unsafe { sched.enqueue(peer, 10) });
+        // Its dispatch.
+        // SAFETY: single-threaded test.
+        assert_eq!(unsafe { sched.dequeue_highest() }, running);
+        // SAFETY: running is a live box.
+        unsafe { (*running).state = ThreadState::Running };
+        // The home pass, then the displacement.
+        // SAFETY: single-threaded test; caller is a live, unlinked box.
+        assert!(unsafe { sched.enqueue_woken(caller, 16, WakeLink::Home) });
+        assert_eq!(schedule_for(&sched, running, Requeue::Displaced), caller);
+        // The caller calls again and blocks: the displaced thread runs.
+        // SAFETY: caller is a live box.
+        unsafe { (*caller).state = ThreadState::Blocked };
+        assert_eq!(schedule_for(&sched, caller, Requeue::IfRunnable), running);
+    }
+
     // The defect caught: this CPU's idle thread, which its own dispatch leaves
     // `Ready` and unlinked, read as a thread another CPU's dispatch took, so it
     // is never linked again and a CPU that runs another thread reads one less
@@ -14686,7 +14782,12 @@ mod outgoing_requeue_tests
     {
         for state in [ThreadState::Ready, ThreadState::Running]
         {
-            for requeue in [Requeue::Always, Requeue::Preempted, Requeue::IfRunnable]
+            for requeue in [
+                Requeue::Always,
+                Requeue::Preempted,
+                Requeue::Displaced,
+                Requeue::IfRunnable,
+            ]
             {
                 assert!(idle_thread(state).requeue(requeue, CPU), "{state:?}");
             }
@@ -14699,7 +14800,12 @@ mod outgoing_requeue_tests
     #[test]
     fn a_thread_another_cpu_took_is_left_to_that_cpu()
     {
-        for requeue in [Requeue::Always, Requeue::Preempted, Requeue::IfRunnable]
+        for requeue in [
+            Requeue::Always,
+            Requeue::Preempted,
+            Requeue::Displaced,
+            Requeue::IfRunnable,
+        ]
         {
             assert!(!thread(ThreadState::Ready, OTHER_CPU).requeue(requeue, CPU));
             assert!(!thread(ThreadState::Ready, CPU).requeue(requeue, CPU));
@@ -14715,7 +14821,12 @@ mod outgoing_requeue_tests
     {
         for make in [|s| thread(s, CPU), idle_thread]
         {
-            for requeue in [Requeue::Always, Requeue::Preempted, Requeue::IfRunnable]
+            for requeue in [
+                Requeue::Always,
+                Requeue::Preempted,
+                Requeue::Displaced,
+                Requeue::IfRunnable,
+            ]
             {
                 for state in [ThreadState::Ready, ThreadState::Running]
                 {

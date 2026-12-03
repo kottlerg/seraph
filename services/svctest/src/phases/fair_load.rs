@@ -15,23 +15,22 @@
 //! core/kernel/docs/scheduler.md § Service Call Latency derives: timed's
 //! request work, two switches and the RT work on the two CPUs, tens of
 //! microseconds. The phase checks it with margins for the host, which the
-//! kernel does not bound: nine timed calls in ten within [`TIMED_BOUND`], every
-//! one within [`SLOWEST_BOUND`], and their median within [`MEDIAN_FACTOR`]
-//! times the quiet median; each run logs the median, p90, p99 and slowest
-//! call. timed's request path blocks only in IPC, the precondition of that
-//! bound. logd's does too, but a reply from logd's owner thread, kept running
-//! on another CPU by its callers, links the pinned probe at the tail of its
-//! own CPU's fair queue (`WakeTarget::link_on`), outside that bound; so
-//! logd's calls, and every call under the other two loads, are logged and not
-//! judged.
+//! kernel does not bound: nine calls in ten within [`TIMED_BOUND`], every one
+//! within [`SLOWEST_BOUND`], and their median within [`MEDIAN_FACTOR`] times
+//! the quiet median; each run logs the median, p90, p99 and slowest call. It
+//! judges timed's calls under the CPU-bound load, and logd's under the mixed
+//! load, whose backlog of logd callers is the bound's queued requests; both
+//! request paths block only in IPC, the precondition of that bound. logd's
+//! calls under the CPU-bound load and every call under the flood are logged
+//! and not judged.
 //!
 //! The spinners pinned beside the probe are the witness that tells a call the
 //! kernel delayed from one the host delayed. They count their progress in
-//! memory the probe reads around each timed call. By the bound, no fair thread
-//! but the pair runs on the probe's CPU during the call, so they advance only
-//! when the kernel ran one of them while the call waited; a host that stops
-//! the CPU stops them too. A call past [`TIMED_BOUND`] over which they
-//! advanced at least one [`MISS_SHARE`]th of the steps their rate over the
+//! memory the probe reads around each call it judges. By the bound, no fair
+//! thread but the pair runs on the probe's CPU during the call, so they advance
+//! only when the kernel ran one of them while the call waited; a host that
+//! stops the CPU stops them too. A judged call past [`TIMED_BOUND`] over which
+//! they advanced at least one [`MISS_SHARE`]th of the steps their rate over the
 //! probe's window gives is a kernel miss and is judged; one over which they
 //! advanced less is a host stall, logged with its figures and left out of the
 //! judged calls, and more than [`HOST_STALLS_MAX`] of them fail the phase as
@@ -111,7 +110,7 @@ const SLOWEST_BOUND: Duration = Duration::from_millis(5);
 const MEDIAN_FACTOR: u32 = 10;
 
 /// A load a child of svctest runs: its role, its CPU-bound threads, and its
-/// logd callers. Its calls are logged and not judged.
+/// logd callers.
 struct Load
 {
     role: &'static str,
@@ -119,27 +118,31 @@ struct Load
     callers: u64,
 }
 
-/// The two loads the phase logs, after the CPU-bound one it judges.
-const LOADS: [Load; 2] = [
-    Load {
-        role: "fair-load-flood",
-        spinners: 0,
-        callers: LOAD_THREADS,
-    },
-    Load {
-        role: "fair-load-mixed",
-        spinners: LOAD_THREADS,
-        callers: LOAD_THREADS,
-    },
-];
+/// The flood, which the phase logs, and the callers of the mixed load, whose
+/// CPU-bound threads are svctest's own, pinned as under the CPU-bound load so
+/// that they are the witness.
+const LOADS: [Load; 2] = [FLOOD, MIXED_CALLERS];
 
-/// One probe's call times, and for each timed call the witness's steps over
-/// it (empty with no witness).
+const FLOOD: Load = Load {
+    role: "fair-load-flood",
+    spinners: 0,
+    callers: LOAD_THREADS,
+};
+
+const MIXED_CALLERS: Load = Load {
+    role: "fair-load-mixed",
+    spinners: 0,
+    callers: LOAD_THREADS,
+};
+
+/// One probe's call times, and for each call the witness's steps over it
+/// (empty with no witness).
 struct Probe
 {
     logd: Vec<Duration>,
     timed: Vec<Duration>,
-    witness: Vec<u64>,
+    logd_witness: Vec<u64>,
+    timed_witness: Vec<u64>,
 }
 
 /// The witness's rate over a probe's window: its steps, and the window.
@@ -164,42 +167,70 @@ fn fair_load_phase(_: &Caps)
             .unwrap_or_else(|_| panic!("fair_load: the quiet probe panicked"))
     });
     report("quiet", &quiet);
-    let quiet_median = quantile(&quiet.timed, 50);
-    let (spun, rate) = spin_load(probe_cpu, cpus);
+    let (spun, rate) = spin_load("fair-load-spin", probe_cpu, cpus, None);
     report("fair-load-spin", &spun);
-    judge(&spun, &rate, quiet_median);
-    for load in &LOADS
-    {
-        let mut child = Command::new("/tests/svctest")
-            .arg(load.role)
-            .spawn()
-            .unwrap_or_else(|e| panic!("fair_load: spawning {} failed: {e}", load.role));
-        let started = Instant::now();
-        let loaded = std::thread::scope(|scope| {
-            scope
-                .spawn(|| {
-                    pin_self(probe_cpu);
-                    std::thread::sleep(SETTLE);
-                    probe(started, LOAD_FOR.saturating_sub(MARGIN), None)
-                })
-                .join()
-                .unwrap_or_else(|_| panic!("fair_load: the probe under {} panicked", load.role))
-        });
-        let exit = child
-            .wait()
-            .unwrap_or_else(|e| panic!("fair_load: waiting for {} failed: {e}", load.role));
-        assert!(exit.success(), "fair_load: {} exited {exit}", load.role);
-        report(load.role, &loaded);
-    }
+    judge(
+        "timed",
+        "fair-load-spin",
+        &spun.timed,
+        &spun.timed_witness,
+        &rate,
+        quantile(&quiet.timed, 50),
+    );
+    let child = spawn_load(&FLOOD);
+    let started = Instant::now();
+    let flooded = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                pin_self(probe_cpu);
+                std::thread::sleep(SETTLE);
+                probe(started, LOAD_FOR.saturating_sub(MARGIN), None)
+            })
+            .join()
+            .unwrap_or_else(|_| panic!("fair_load: the probe under {} panicked", FLOOD.role))
+    });
+    reap_load(child, &FLOOD);
+    report(FLOOD.role, &flooded);
+    let (mixed, rate) = spin_load(MIXED_CALLERS.role, probe_cpu, cpus, Some(&MIXED_CALLERS));
+    report(MIXED_CALLERS.role, &mixed);
+    judge(
+        "logd",
+        MIXED_CALLERS.role,
+        &mixed.logd,
+        &mixed.logd_witness,
+        &rate,
+        quantile(&quiet.logd, 50),
+    );
+}
+
+/// Start a child of svctest that runs `load`.
+fn spawn_load(load: &Load) -> std::process::Child
+{
+    Command::new("/tests/svctest")
+        .arg(load.role)
+        .spawn()
+        .unwrap_or_else(|e| panic!("fair_load: spawning {} failed: {e}", load.role))
+}
+
+/// Wait for the child running `load`, and fail the phase unless it succeeded.
+fn reap_load(mut child: std::process::Child, load: &Load)
+{
+    let exit = child
+        .wait()
+        .unwrap_or_else(|e| panic!("fair_load: waiting for {} failed: {e}", load.role));
+    assert!(exit.success(), "fair_load: {} exited {exit}", load.role);
 }
 
 /// Run the CPU-bound load in svctest's own threads for [`LOAD_FOR`], with
 /// [`SPINNERS_ON_PROBE_CPU`] spinners pinned to `probe_cpu` as the witness
-/// and the rest spread over the other CPUs, and the probe pinned to
-/// `probe_cpu`; return the probe's calls and the witness's rate.
-fn spin_load(probe_cpu: u32, cpus: u64) -> (Probe, Rate)
+/// and the rest spread over the other CPUs, beside the child running
+/// `callers` when given, and the probe pinned to `probe_cpu`; log what the
+/// spinners did under `what`, and return the probe's calls and the witness's
+/// rate.
+fn spin_load(what: &str, probe_cpu: u32, cpus: u64, callers: Option<&Load>) -> (Probe, Rate)
 {
     let witness = AtomicU64::new(0);
+    let child = callers.map(spawn_load);
     let started = Instant::now();
     let (probed, blocks) = std::thread::scope(|scope| {
         let spinners: Vec<_> = (0..LOAD_THREADS)
@@ -226,16 +257,21 @@ fn spin_load(probe_cpu: u32, cpus: u64) -> (Probe, Rate)
         });
         let probed = probing
             .join()
-            .unwrap_or_else(|_| panic!("fair_load: the probe under fair-load-spin panicked"));
+            .unwrap_or_else(|_| panic!("fair_load: the probe under {what} panicked"));
         let blocks = spinners
             .into_iter()
             .map(|h| h.join().unwrap_or(0))
             .fold(0u64, u64::saturating_add);
         (probed, blocks)
     });
+    if let (Some(child), Some(load)) = (child, callers)
+    {
+        reap_load(child, load);
+    }
     std::os::seraph::log!(
-        "fair_load: spin load, spinners={LOAD_THREADS} blocks={blocks} probe_cpu={probe_cpu} \
-         probe_cpu_spinners={SPINNERS_ON_PROBE_CPU} witness_steps={} took={} us",
+        "fair_load: {what}: spin load, spinners={LOAD_THREADS} blocks={blocks} \
+         probe_cpu={probe_cpu} probe_cpu_spinners={SPINNERS_ON_PROBE_CPU} witness_steps={} \
+         took={} us",
         probed.1.steps,
         probed.1.over.as_micros()
     );
@@ -277,16 +313,24 @@ fn expected_steps(rate: &Rate, took: Duration) -> u64
     u64::try_from(steps).unwrap_or(u64::MAX)
 }
 
-/// Fail the phase unless the timed calls under the CPU-bound load, the host
-/// stalls left out, meet the bound's margins: nine in ten at most
-/// [`TIMED_BOUND`], every one at most [`SLOWEST_BOUND`], and their median
-/// at most [`MEDIAN_FACTOR`] times `quiet_median`; and unless at most
-/// [`HOST_STALLS_MAX`] calls were host stalls.
-fn judge(probe: &Probe, rate: &Rate, quiet_median: Duration)
+/// Fail the phase unless the calls to `service` under the load `what`, the
+/// host stalls left out by the witness's steps over each in `witness`, meet
+/// the bound's margins: nine in ten at most [`TIMED_BOUND`], every one at
+/// most [`SLOWEST_BOUND`], and their median at most [`MEDIAN_FACTOR`] times
+/// `quiet_median`; and unless at most [`HOST_STALLS_MAX`] calls were host
+/// stalls.
+fn judge(
+    service: &str,
+    what: &str,
+    calls: &[Duration],
+    witness: &[u64],
+    rate: &Rate,
+    quiet_median: Duration,
+)
 {
-    let mut timed = Vec::with_capacity(probe.timed.len());
+    let mut timed = Vec::with_capacity(calls.len());
     let mut stalls = 0usize;
-    for (&took, &advanced) in probe.timed.iter().zip(&probe.witness)
+    for (&took, &advanced) in calls.iter().zip(witness)
     {
         if took <= TIMED_BOUND
         {
@@ -296,7 +340,8 @@ fn judge(probe: &Probe, rate: &Rate, quiet_median: Duration)
         let expected = expected_steps(rate, took);
         let miss = advanced.saturating_mul(MISS_SHARE) >= expected;
         std::os::seraph::log!(
-            "fair_load: timed call took {} us, advanced={advanced} expected={expected} cause={}",
+            "fair_load: {what}: {service} call took {} us, advanced={advanced} \
+             expected={expected} cause={}",
             took.as_micros(),
             if miss
             {
@@ -318,32 +363,32 @@ fn judge(probe: &Probe, rate: &Rate, quiet_median: Duration)
     }
     assert!(
         stalls <= HOST_STALLS_MAX,
-        "fair_load: {stalls} timed calls under the CPU-bound load were host stalls, past \
+        "fair_load: {stalls} {service} calls under {what} were host stalls, past \
          {HOST_STALLS_MAX}"
     );
     assert!(
         !timed.is_empty(),
-        "fair_load: no timed call under the CPU-bound load"
+        "fair_load: no {service} call under {what}"
     );
     let p90 = quantile(&timed, 90);
     assert!(
         p90 <= TIMED_BOUND,
-        "fair_load: the p90 timed call under the CPU-bound load took {} us, past {} us",
+        "fair_load: the p90 {service} call under {what} took {} us, past {} us",
         p90.as_micros(),
         TIMED_BOUND.as_micros()
     );
     let slowest = quantile(&timed, 100);
     assert!(
         slowest <= SLOWEST_BOUND,
-        "fair_load: a timed call under the CPU-bound load took {} us while the witness \
-         advanced, past {} us",
+        "fair_load: a {service} call under {what} took {} us while the witness advanced, \
+         past {} us",
         slowest.as_micros(),
         SLOWEST_BOUND.as_micros()
     );
     let median = quantile(&timed, 50);
     assert!(
         median <= quiet_median.saturating_mul(MEDIAN_FACTOR),
-        "fair_load: the median timed call under the CPU-bound load took {} us, past {MEDIAN_FACTOR} \
+        "fair_load: the median {service} call under {what} took {} us, past {MEDIAN_FACTOR} \
          times the quiet median of {} us",
         median.as_micros(),
         quiet_median.as_micros()
@@ -367,7 +412,7 @@ fn report(what: &str, probe: &Probe)
 
 /// Up to [`PROBE_ROUNDS`] rounds, each a logd call and a timed call, each
 /// followed by [`GAP`], until `window` has passed since `from`; with a
-/// `witness`, its steps over each timed call.
+/// `witness`, its steps over each call.
 fn probe(from: Instant, window: Duration, witness: Option<&AtomicU64>) -> Probe
 {
     let steps = || witness.map_or(0, |w| w.load(Ordering::Relaxed));
@@ -376,7 +421,8 @@ fn probe(from: Instant, window: Duration, witness: Option<&AtomicU64>) -> Probe
     let mut out = Probe {
         logd: Vec::with_capacity(PROBE_ROUNDS),
         timed: Vec::with_capacity(PROBE_ROUNDS),
-        witness: Vec::with_capacity(PROBE_ROUNDS),
+        logd_witness: Vec::with_capacity(PROBE_ROUNDS),
+        timed_witness: Vec::with_capacity(PROBE_ROUNDS),
     };
     // The first read resolves timed's capability; every later one is one call.
     let _ = SystemTime::now();
@@ -389,11 +435,16 @@ fn probe(from: Instant, window: Duration, witness: Option<&AtomicU64>) -> Probe
         {
             break;
         }
+        let before = steps();
         let at = Instant::now();
         // SAFETY: ipc_buf is this thread's registered IPC buffer page.
         let reply = unsafe { ipc::ipc_call_timeout(cap, &msg, ipc_buf, log::LOG_CALL_TIMEOUT_MS) }
             .unwrap_or_else(|e| panic!("fair_load: logd call {n} not answered ({e})"));
         out.logd.push(at.elapsed());
+        if witness.is_some()
+        {
+            out.logd_witness.push(steps().saturating_sub(before));
+        }
         if reply.label == WINDOW_FULL
         {
             std::thread::sleep(Duration::from_millis(reply.word(0)));
@@ -405,7 +456,7 @@ fn probe(from: Instant, window: Duration, witness: Option<&AtomicU64>) -> Probe
         out.timed.push(at.elapsed());
         if witness.is_some()
         {
-            out.witness.push(steps().saturating_sub(before));
+            out.timed_witness.push(steps().saturating_sub(before));
         }
         std::thread::sleep(GAP);
     }

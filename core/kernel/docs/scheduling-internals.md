@@ -1241,7 +1241,7 @@ its own state as it did before the word existed. A bit says only that a check ma
 | `UPCALL_SYSCALL`, `UPCALL_ANY` | `ipc::upcall::post` for a `Running`, unmasked target; `schedule()`'s dispatch of a thread with an unmasked upcall pending; the unmask (`upcall::set_mask`) | the target's `preferred_cpu`; the dispatching CPU; its own |
 | `RUN_LIMIT` | the timer tick that brings its current thread's run-limit count to the limit (`sched::run_limit::tick`); `schedule()`'s switch to a thread with a run-limit fault pending, after its `context_saved` Acquire (`sched::run_limit::follow_to_cpu`; [scheduler.md](scheduler.md#run-limit) § Run Limit) | its own; the switching CPU |
 | `PMU_GRANT` | `SYS_PMU_BIND` of a `Running` thread, under its `sched_lock` (`perfmon::bind`; [perfmon.md](perfmon.md) § The grant) | the target's `preferred_cpu`, its own included |
-| `PREEMPT` | a run-queue link, or a priority change's move (`relink`), that leaves a queued thread outranking the running one; `mark_level_stale`; the wake IPI's handler; a preemption the boot transient or a preemption-disabled window declined | the linked CPU; the CPU running the thread; the IPI's target; its own |
+| `PREEMPT` | a run-queue link, or a priority change's move (`relink`), that leaves a queued thread outranking the running one; `mark_level_stale`; a home pass's displacement request (`request_displacement`); the wake IPI's handler; a preemption or displacement the boot transient or a preemption-disabled window declined | the linked CPU; the CPU running the thread; the IPI's target; its own |
 
 The return points and the bits they handle:
 
@@ -1454,11 +1454,34 @@ paths, the link with `schedule()` and the direct switch, run the CPU's threads i
   neither runs it before the switch. The reserved thread runs on the turn its caller lent, as a
   front-segment pass does: neither the reservation nor the switch starts a turn.
 
+**The home pass.** A reply's wake of a fair caller whose hard affinity names a CPU b other than the
+waker's CPU k, with a hint other than `WakeHint::None`, targets b with `WakeLink::Home`
+(`select_reply_target`, from `wake_replied` and `wake_replied_passing`, the reply to a fault
+included). `enqueue_and_wake_at` links it through `wake_linking`'s home copy, which runs producer
+steps 1 to 5 as a tail wake does: `link_woken` links it at the end of b's front segment
+(`WakeTarget::link_on` keeps the home link only on b, so a hard affinity read under `sched_lock`
+that names a third CPU links it at the tail there, and `enqueue_woken` links a level read as RT at
+the tail), starts no turn, and, under b's run-queue lock and only when the link was made at a fair
+level, records b's displacement request (`PerCpuScheduler::request_displacement`): the thread b's
+`current` names, unless that is b's idle thread, with `PREEMPT` posted Release after it. The wake
+IPI follows as for any remote link. b's `schedule()` clears the request under the same lock where it
+selects a thread other than `current`, before `set_running`, so a request names b's running thread
+or none. b's return to user mode takes the request (`displace` swapped to null, after the Acquire
+take of the return-work word) when no queued thread outranks the running one, and displaces that
+thread with `schedule(Requeue::Displaced)` only when the request names it and its recorded level is
+fair and not stale ([scheduler.md](scheduler.md) § Wake Preemption). A stop, a hold, an exit or an
+affinity change of the displaced thread is handled by `schedule()`'s outgoing requeue as for any
+requeue: `Requeue::Displaced` links only a thread that requeue would link, on this CPU right behind
+the front segment (`PerCpuScheduler::enqueue_displaced`), and a move its affinity makes at the tail
+of the CPU it names. A request the caller's link found b idle for is not made: the idle loop
+dispatches the caller.
+
 ### Target CPU selection (`select_target_cpu`)
 
 A plain wake resolves `enqueue_and_wake`'s `target_cpu` via `select_target_cpu(tcb)`; a call, a
 reply and a fault delivery resolve a `WakeTarget`, a CPU and the end of its queue to link at
-(`WakeLink::Tail` or `WakeLink::Front`), via `select_wake_target(tcb, exclude, hint)`, and link it
+(`WakeLink::Tail`, `WakeLink::Front`, or `WakeLink::Home` for a reply), via
+`select_wake_target(tcb, exclude, hint)` (`select_reply_target` for a reply), and link it
 with `enqueue_and_wake_at`. `place_wake` decides both. The selection policy is, in priority
 order: (1) hard affinity (`cpu_affinity != AFFINITY_ANY`), at the tail of that CPU unless the
 pass below takes it there, (P) the pass, (2) save-window pinning to
@@ -1496,7 +1519,8 @@ idled, once that backlog has stood for a tick without a break.
 hint other than `WakeHint::None` passes the thread when it does not outrank the waker and the
 waker's CPU k is eligible (`passes`: below `CPU_COUNT` and not the excluded CPU): the target is k
 with `WakeLink::Front`, ahead of the save-window pin and every later rule. A thread whose hard
-affinity names k passes too; one whose affinity names another CPU goes there at the tail.
+affinity names k passes too; one whose affinity names another CPU goes there at the tail, unless the
+wake is a reply that passes it home there (§ Wake Protocol Invariants, "The home pass").
 `enqueue_and_wake_at` links a `Front` target at the end of the front segment of k's fair queue
 (`PerCpuScheduler::enqueue_woken`, `QueueEnd::Front`; [scheduler.md](scheduler.md) § Run Queue
 Structure), behind the threads passed there before it and ahead of every thread linked at the
@@ -2117,6 +2141,12 @@ take no lock:
 - `ranks` (Relaxed, with `current_level`): an RT wake's placement on any CPU (§ Wake Protocol
   Invariants, "The RT rule"), and the RT push's choice of a target (§ ThreadState Transitions,
   "The RT push").
+- `displacement_requested`, `takes_displacement` and `owes_displacement` (Relaxed, with
+  `current_level`): the owning CPU alone, with interrupts masked, at a return to user mode and
+  between two batches of a direct-map store, after the Acquire take of a `PREEMPT` the request's
+  Release post published it with (§ Wake Protocol Invariants, "The home pass"). The request is no
+  queue state: it is written under `scheduler.lock` by a home link and by `schedule()`, and the take
+  is a swap.
 
 Four invariants make their samples sound:
 

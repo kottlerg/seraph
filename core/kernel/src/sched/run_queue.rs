@@ -3446,6 +3446,123 @@ mod tests
         assert_eq!(deq(&sched), tail);
     }
 
+    #[track_caller]
+    fn enq_displaced(s: &PerCpuScheduler, tcb: *mut ThreadControlBlock, prio: u8) -> bool
+    {
+        // SAFETY: single-threaded test; tcb is a live boxed TCB.
+        unsafe { s.enqueue_displaced(tcb, prio) }
+    }
+
+    // Defect caught (#1866): a thread a home pass displaced linked ahead of a
+    // passed thread, or inside the front segment, so a later pass queues
+    // behind it; or behind a tail link, so it loses its turn; or a home pass
+    // at an RT level linked anywhere but its queue's tail.
+    #[test]
+    fn a_displaced_thread_goes_behind_the_front_segment_and_ahead_of_the_rest()
+    {
+        let sched = PerCpuScheduler::new();
+        let fair = syscall::PRIORITY_MIN;
+        let mut tail = make_tcb();
+        let mut home = make_tcb();
+        let mut displaced = make_tcb();
+        let mut later = make_tcb();
+        let (tail, home, displaced, later) = (
+            &raw mut *tail,
+            &raw mut *home,
+            &raw mut *displaced,
+            &raw mut *later,
+        );
+        assert!(enq(&sched, tail, fair));
+        // SAFETY: single-threaded test; home is a live boxed TCB.
+        assert!(unsafe { sched.enqueue_woken(home, fair, WakeLink::Home) });
+        assert!(enq_displaced(&sched, displaced, fair));
+        assert!(enq_front(&sched, later, fair));
+        assert_eq!(deq(&sched), home);
+        assert_eq!(deq(&sched), later);
+        assert_eq!(deq(&sched), displaced);
+        assert_eq!(deq(&sched), tail);
+        assert!(deq(&sched).is_null());
+
+        // With the segment empty, the displaced thread goes to the head and the
+        // segment stays empty.
+        assert!(enq(&sched, tail, fair));
+        assert!(enq_displaced(&sched, displaced, fair));
+        assert!(enq_front(&sched, later, fair));
+        assert_eq!(deq(&sched), later);
+        assert_eq!(deq(&sched), displaced);
+        assert_eq!(deq(&sched), tail);
+
+        // An RT home pass is a tail link.
+        let rt = RT_PRIORITY_MIN;
+        assert!(enq(&sched, tail, rt));
+        // SAFETY: single-threaded test; home is a live, unlinked boxed TCB.
+        assert!(unsafe { sched.enqueue_woken(home, rt, WakeLink::Home) });
+        assert_eq!(deq(&sched), tail);
+        assert_eq!(deq(&sched), home);
+    }
+
+    // Defect caught (#1866): a displacement request applied to a thread other
+    // than the one running when the home pass linked (one a switch put there
+    // since), to an RT thread, to a thread whose level is stale, or to the idle
+    // thread; a request left standing after a switch or taken twice; or a
+    // request posted without PREEMPT, so the CPU decides it only at a tick.
+    #[test]
+    fn a_displacement_request_names_the_running_fair_thread_once()
+    {
+        let sched = PerCpuScheduler::new();
+        let word = return_work_word(&sched);
+        let mut idle = make_tcb();
+        let mut running = make_tcb();
+        let mut other = make_tcb();
+        let (idle, running, other) = (&raw mut *idle, &raw mut *running, &raw mut *other);
+        sched.set_idle(idle);
+        let fair = syscall::PRIORITY_MIN;
+        let request = |s: &PerCpuScheduler| {
+            // SAFETY: single-threaded test, which stands in for the lock.
+            unsafe { s.request_displacement() };
+        };
+
+        sched.set_current(running);
+        sched.set_current_level(fair);
+        request(&sched);
+        assert_eq!(
+            word.swap(0, Ordering::Relaxed),
+            crate::percpu::return_work::PREEMPT
+        );
+        assert!(sched.displacement_requested());
+        assert!(sched.owes_displacement());
+        assert!(!sched.takes_displacement(other));
+        assert!(!sched.displacement_requested());
+        request(&sched);
+        assert!(sched.takes_displacement(running));
+        assert!(!sched.takes_displacement(running));
+
+        // A switch clears it.
+        request(&sched);
+        sched.clear_displacement();
+        assert!(!sched.displacement_requested());
+        assert!(!sched.takes_displacement(running));
+
+        // An RT or stale level refuses it.
+        sched.set_current_level(RT_PRIORITY_MIN);
+        request(&sched);
+        assert!(!sched.owes_displacement());
+        assert!(!sched.takes_displacement(running));
+        sched.set_current_level(fair);
+        sched.mark_level_stale();
+        request(&sched);
+        assert!(!sched.owes_displacement());
+        assert!(!sched.takes_displacement(running));
+
+        // The idle thread is never named.
+        word.store(0, Ordering::Relaxed);
+        sched.set_current(idle);
+        sched.set_current_level(IDLE_PRIORITY);
+        request(&sched);
+        assert!(!sched.displacement_requested());
+        assert_eq!(word.load(Ordering::Relaxed), 0);
+    }
+
     // ── Direct switch ─────────────────────────────────────────────────────────
 
     #[track_caller]

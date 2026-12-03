@@ -264,7 +264,7 @@ mod tests
     #[test]
     fn parses_a_real_line()
     {
-        let line = "[--------] kernel: kaslr: slide=0x1f200000 \
+        let line = "[------------] INFO   [kernel] kaslr: slide=0x1f200000 \
                     image_base=0xffffffff9f200000 dm_base=0xfffffabbc0000000";
         let l = parse_kaslr_line(line).expect("parse");
         assert_eq!(l.slide, 0x1f20_0000);
@@ -285,6 +285,8 @@ mod tests
     #[test]
     fn ignores_non_kaslr_lines()
     {
-        assert!(parse_kaslr_line("kernel: Phase 1: Early Console").is_none());
+        assert!(
+            parse_kaslr_line("[------------] INFO   [kernel] mmio: 261 MiB outside DRAM").is_none()
+        );
     }
 }

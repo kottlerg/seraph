@@ -646,12 +646,10 @@ pub unsafe fn report(cpu: &CpuEnumeration, inputs: Inputs, controls: Controls)
         ForcedReturn::None =>
         {}
         ForcedReturn::Intel => crate::kprintln!(
-            "x86 mitigations: inputs forced (SERAPH_FORCE_RETURN_MITIGATION=intel): \
-             retbleed, rsb_alternate, no IBRS_ALL"
+            notice: "x86 mitigations: inputs forced, SERAPH_FORCE_RETURN_MITIGATION=intel"
         ),
         ForcedReturn::Amd => crate::kprintln!(
-            "x86 mitigations: inputs forced (SERAPH_FORCE_RETURN_MITIGATION=amd): \
-             retbleed, spec_rstack_overflow, no rsb_alternate; SBPB probe {}",
+            notice: "x86 mitigations: inputs forced, SERAPH_FORCE_RETURN_MITIGATION=amd sbpb_probe={}",
             // SAFETY: the caller's contract is `sbpb_probe`'s.
             if unsafe { super::vulnerability::sbpb_probe() }
             {
@@ -666,14 +664,11 @@ pub unsafe fn report(cpu: &CpuEnumeration, inputs: Inputs, controls: Controls)
     crate::kprintln!("x86 mitigations: {}", ControlList(controls));
     for (class, open) in vulnerable(inputs, controls).into_iter().flatten()
     {
-        crate::kprintln!("x86 mitigations: vulnerable: {class} ({})", open.text());
+        crate::kprintln!(warn: "x86 mitigations: {class} left open, {}", open.text());
     }
     if controls.has(SPECULATION_CONTROL_VERW_EXIT) && !cpu.verw_clears()
     {
-        crate::kprintln!(
-            "x86 mitigations: VERW selected, but the CPU enumerates no buffer clearing \
-             (MD_CLEAR, RFDS_CLEAR, VERW_CLEAR): its microcode clears nothing"
-        );
+        crate::kprintln!(warn: "x86 mitigations: VERW selected, no buffer clearing enumerated");
     }
 }
 
@@ -814,8 +809,8 @@ impl DeCfg
         match self
         {
             DeCfg::Set => "set",
-            DeCfg::Refused => "not set: the MSR access raised #GP",
-            DeCfg::DidNotStick => "not set: the write did not hold",
+            DeCfg::Refused => "refused",
+            DeCfg::DidNotStick => "not kept",
         }
     }
 }
@@ -939,11 +934,15 @@ pub unsafe fn apply_this_cpu()
         let first = !DE_CFG_LOGGED.swap(true, Ordering::Relaxed);
         if first || outcome != DeCfg::Set
         {
-            crate::kprintln!(
-                "x86 mitigations: cpu {}: DE_CFG[1] (LFENCE dispatch-serializing) {}",
-                super::cpu::cpuid(1).1 >> 24,
-                outcome.text()
-            );
+            let cpu = super::cpu::cpuid(1).1 >> 24;
+            if outcome == DeCfg::Set
+            {
+                crate::kprintln!("x86 mitigations: DE_CFG[1] {}, cpu={}", outcome.text(), cpu);
+            }
+            else
+            {
+                crate::kprintln!(warn: "x86 mitigations: DE_CFG[1] {}, cpu={}", outcome.text(), cpu);
+            }
         }
     }
 }

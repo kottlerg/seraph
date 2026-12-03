@@ -563,7 +563,7 @@ extern "C" fn sse_handler(frame: *const SseFrame, hart: *const SseHart)
 fn print_frame(f: &SseFrame)
 {
     crate::kprintln_nmi!(
-        "SSE FRAME: cpu={} pc={:#018x} ra={:#018x} sp={:#018x} sstatus={:#018x}",
+        critical: "SSE FRAME: cpu={} pc={:#018x} ra={:#018x} sp={:#018x} sstatus={:#018x}",
         super::cpu::current_cpu(),
         f.sepc,
         f.x[1],
@@ -575,7 +575,7 @@ fn print_frame(f: &SseFrame)
         print_four(name, &f.x, first);
     }
     crate::kprintln_nmi!(
-        "  a5={:#018x} s2={:#018x} s3={:#018x} s4={:#018x}",
+        critical: "  a5={:#018x} s2={:#018x} s3={:#018x} s4={:#018x}",
         f.x[15],
         f.x[18],
         f.x[19],
@@ -604,7 +604,7 @@ fn print_four(names: &str, x: &[u64; 32], first: usize)
     if n3.is_empty()
     {
         crate::kprintln_nmi!(
-            "  {}={:#018x} {}={:#018x} {}={:#018x}",
+            critical: "  {}={:#018x} {}={:#018x} {}={:#018x}",
             n0,
             v0,
             n1,
@@ -616,7 +616,7 @@ fn print_four(names: &str, x: &[u64; 32], first: usize)
     else
     {
         crate::kprintln_nmi!(
-            "  {}={:#018x} {}={:#018x} {}={:#018x} {}={:#018x}",
+            critical: "  {}={:#018x} {}={:#018x} {}={:#018x} {}={:#018x}",
             n0,
             v0,
             n1,

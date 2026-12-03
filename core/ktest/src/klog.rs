@@ -105,7 +105,8 @@ fn read_all(cap: u64)
 }
 
 /// Write `rec` as the kernel writes a line itself:
-/// `[S.UUUUUU] kernel: <text>`, the time being the record's.
+/// `[    S.UUUUUU] LEVEL  [kernel] <text>` (`console_prefix::Prefix`), the time
+/// and the level being the record's.
 fn write_record(rec: &KernelLogRecord<'_>)
 {
     let text = core::str::from_utf8(rec.text).unwrap_or("(text not UTF-8)");
@@ -117,5 +118,12 @@ fn write_record(rec: &KernelLogRecord<'_>)
     {
         ""
     };
-    crate::log_line_at(rec.us, format_args!("kernel: {text}{cut}"));
+    crate::log_prefixed_line(
+        console_prefix::Prefix {
+            us: Some(rec.us),
+            level: u64::from(rec.level),
+            name: console_prefix::KERNEL_NAME,
+        },
+        format_args!("{text}{cut}"),
+    );
 }

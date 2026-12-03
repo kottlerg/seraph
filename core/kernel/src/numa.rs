@@ -420,7 +420,7 @@ pub unsafe fn init(info: &NumaInfo, cpu_count: u32, ram_top: u64, allocator: &mu
     }
     if let Err(fault) = check_shape(info, cpu_count, ram_top)
     {
-        crate::kprintln!("numa: topology dropped: {}", fault.words());
+        crate::kprintln!(warn: "numa: topology dropped, {}", fault.words());
         return;
     }
     let virt = |phys: u64| crate::mm::paging::phys_to_virt(phys);
@@ -447,7 +447,7 @@ pub unsafe fn init(info: &NumaInfo, cpu_count: u32, ram_top: u64, allocator: &mu
     });
     if let Err(fault) = check_arrays(nodes, src_cpu_nodes, src_ranges, src_distances)
     {
-        crate::kprintln!("numa: topology dropped: {}", fault.words());
+        crate::kprintln!(warn: "numa: topology dropped, {}", fault.words());
         return;
     }
     let cpu_nodes = crate::sched::alloc_per_cpu_slab::<u32>(CPU_NODES_SLAB, cpus, allocator);

@@ -60,8 +60,8 @@
 //! `state == Stopped` re-check in place the harness boots clean to
 //! `[ktest] ALL TESTS PASSED`. Reverting the drain's `state == Stopped`
 //! re-check wedges the stopper and the run hangs (the harness timeout reports
-//! it; the drain's `sys_thread_stop spin >100ms` diagnostic names the target)
-//! — raised by the kernel, not by this test.
+//! it; the drain's `sched: spin over 100 ms, site=sys_thread_stop` diagnostic names the
+//! target) — raised by the kernel, not by this test.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 

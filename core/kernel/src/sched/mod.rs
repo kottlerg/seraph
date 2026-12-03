@@ -493,6 +493,8 @@ macro_rules! dump_serial {
 
 /// The sink of [`dump_println!`] and, for `serial_only`, [`dump_serial!`]:
 /// one function, so a dump helper's frame holds one formatting call per line.
+/// Every line of a watchdog dump is at critical, the level of the report it
+/// belongs to.
 #[cfg(not(test))]
 #[inline(never)]
 #[expect(
@@ -503,15 +505,15 @@ fn dump_line(args: core::fmt::Arguments<'_>, serial_only: bool)
 {
     if DUMP_FROM_NMI.load(core::sync::atomic::Ordering::Relaxed)
     {
-        crate::kprintln_nmi!("{}", args);
+        crate::kprintln_nmi!(critical: "{}", args);
     }
     else if serial_only
     {
-        crate::kprintln_serial!("{}", args);
+        crate::kprintln_serial!(critical: "{}", args);
     }
     else
     {
-        crate::kprintln_direct!("{}", args);
+        crate::kprintln_direct!(critical: "{}", args);
     }
 }
 
@@ -1195,7 +1197,7 @@ pub fn check_lock_hold_preemptible(kind: LockKind, site: &core::panic::Location<
     if PREEMPTIBLE_HOLD_REPORTED.fetch_or(bit, core::sync::atomic::Ordering::AcqRel) & bit == 0
     {
         crate::kprintln!(
-            "kernel: {} lock taken preemptible: tid={} syscall={} site={}:{} cpu={}",
+            warn: "sched: lock taken preemptible, kind={} tid={} syscall={} site={}:{} cpu={}",
             kind.name(),
             tid,
             nr,
@@ -1606,11 +1608,11 @@ fn owed_wake_decide(suspects: &[OwedSuspect])
     {
         let rule_name = match rule
         {
-            OWED_RULE_EXPIRED_DEADLINE => "sleep deadline expired, never woken",
-            OWED_RULE_WAKE_IN_FLIGHT => "wake claimed (wake_in_flight) but never linked",
-            _ => "wake_pending persisting while Blocked",
+            OWED_RULE_EXPIRED_DEADLINE => "deadline-expired",
+            OWED_RULE_WAKE_IN_FLIGHT => "wake-in-flight-unlinked",
+            _ => "wake-pending-while-blocked",
         };
-        crate::kprintln_direct!("watchdog: owed wake lost on tid{}: {}", tid, rule_name);
+        crate::kprintln_direct!(critical: "watchdog: owed wake lost, tid={} rule={}", tid, rule_name);
         watchdog_dump("Blocked thread whose owed wake never arrived", Some(turn));
     }
 }
@@ -1661,7 +1663,7 @@ fn ap_silence_check(cpu_count: usize)
             // The silent CPU's own frame first, before this CPU prints.
             let frame = crate::arch::current::interrupts::dump_remote_frame(cpu);
             crate::kprintln_direct!(
-                "watchdog: cpu{} timer heartbeat stalled (last={} now={} own_frame={})",
+                critical: "watchdog: cpu{} timer heartbeat stalled (last={} now={} own_frame={})",
                 cpu,
                 hb,
                 now_tick,
@@ -1709,7 +1711,7 @@ fn bsp_stall_check(own_heartbeat: u64)
         let frame = crate::arch::current::interrupts::dump_remote_frame(0);
         let cpu = crate::arch::current::cpu::current_cpu();
         crate::kprintln_direct!(
-            "watchdog: cpu{} observes BSP heartbeat stalled (bsp={} now={} own_frame={})",
+            critical: "watchdog: cpu{} observes BSP heartbeat stalled (bsp={} now={} own_frame={})",
             cpu,
             hb0,
             own_heartbeat,
@@ -1775,7 +1777,7 @@ fn watchdog_dump(reason: &str, turn: Option<hardlockup::PrintTurn>)
         .site
         .map_or(("none", 0), |loc| (loc.file(), loc.line()));
     dump_println!(
-        "  DERIVATION_LOCK state=0x{:x} holder_cpu={} last_tid={} last_syscall={} \
+        "  derivation_lock={:#x} holder_cpu={} last_tid={} last_syscall={} \
          last_site={}:{}",
         deriv.state,
         holder_cpu,
@@ -1902,7 +1904,7 @@ fn watchdog_dump_cpu(cpu: usize, now: u64)
         CpuSnapshot::SchedulerLocked =>
         {
             dump_println!(
-                "  cpu{} (scheduler lock held) idle_age={} heartbeat={} mask=0x{:x}",
+                "  cpu={} scheduler_lock=held idle_age={} heartbeat={} mask={:#x}",
                 cpu,
                 idle_age,
                 heartbeat,
@@ -1912,7 +1914,7 @@ fn watchdog_dump_cpu(cpu: usize, now: u64)
         CpuSnapshot::NoCurrent =>
         {
             dump_println!(
-                "  cpu{} current=NULL last_tick={} now={}",
+                "  cpu={} current=none last_tick={} now={}",
                 cpu,
                 last_tick,
                 now
@@ -1922,7 +1924,7 @@ fn watchdog_dump_cpu(cpu: usize, now: u64)
         CpuSnapshot::ThreadLocked { tid } =>
         {
             dump_println!(
-                "  cpu{} tid{} (sched_lock held) idle_age={} heartbeat={} mask=0x{:x}",
+                "  cpu={} tid={} sched_lock=held idle_age={} heartbeat={} mask={:#x}",
                 cpu,
                 tid,
                 idle_age,
@@ -1940,8 +1942,8 @@ fn watchdog_dump_cpu(cpu: usize, now: u64)
         } =>
         {
             dump_println!(
-                "  cpu{} tid{} state={:?} ipc={:?} bound={} prio={} pref={} \
-                 idle_age={} heartbeat={} mask=0x{:x}",
+                "  cpu={} tid={} state={:?} ipc={:?} bound={} prio={} pref={} \
+                 idle_age={} heartbeat={} mask={:#x}",
                 cpu,
                 tid,
                 state,
@@ -1963,7 +1965,7 @@ fn watchdog_dump_cpu(cpu: usize, now: u64)
     });
     if spin != SPIN_SITE_NONE
     {
-        dump_println!("    spinning in {}", spin_site_name(spin));
+        dump_println!("    spinning_in={}", spin_site_name(spin));
     }
     // Name the bare spin lock this CPU is waiting for, if any: these waits
     // spin with interrupts masked, inside a preempt-disabled window, or on
@@ -1988,8 +1990,8 @@ fn watchdog_dump_cpu(cpu: usize, now: u64)
         // The lock word's address is a kernel VA: serial only
         // (core/kernel/docs/cross-boundary-disclosure.md § Kernel console
         // diagnostics).
-        dump_println!("    waiting on {} lock", lock_kind.name());
-        dump_serial!("    lock word @0x{:x}", word);
+        dump_println!("    waiting_on={}", lock_kind.name());
+        dump_serial!("    lock_word={:#x}", word);
     }
     // The last syscall entered on this CPU, from the dispatcher's per-CPU
     // stamp; the stalled thread's frame and TCB are not read.
@@ -1998,7 +2000,7 @@ fn watchdog_dump_cpu(cpu: usize, now: u64)
     });
     if syscall_nr != u64::MAX
     {
-        dump_println!("    last syscall on this cpu: nr={}", syscall_nr);
+        dump_println!("    last_syscall={}", syscall_nr);
     }
 }
 
@@ -2065,16 +2067,21 @@ fn watchdog_dump_sleep_list()
     let Some(count) = count
     else
     {
-        dump_println!("  SLEEP_LIST (lock contended; skipped)");
+        dump_println!("  sleep_list=contended");
         return;
     };
-    dump_println!("  SLEEP_LIST count={}", count);
+    dump_println!("  sleep_list_count={}", count);
     for (i, entry) in entries
         .iter()
         .enumerate()
         .take(count.min(WATCHDOG_SLEEP_ENTRIES))
     {
-        dump_println!("    sleep[{}] tid={} dl={}", i, entry.tid, entry.deadline);
+        dump_println!(
+            "    sleep_index={} tid={} dl={}",
+            i,
+            entry.tid,
+            entry.deadline
+        );
     }
 }
 
@@ -2150,7 +2157,6 @@ fn watchdog_dump_batch() -> thread_registry::TryBatch
 fn watchdog_dump_registry(turn: Option<hardlockup::PrintTurn>)
 {
     use core::sync::atomic::Ordering;
-    dump_println!("  NON-RUNNING REGISTERED THREADS:");
     if DUMP_FROM_NMI.load(Ordering::Relaxed)
     {
         loop
@@ -2161,7 +2167,7 @@ fn watchdog_dump_registry(turn: Option<hardlockup::PrintTurn>)
                 {}
                 thread_registry::TryBatch::Contended =>
                 {
-                    dump_println!("    (registry walk contended; skipped or cut short)");
+                    dump_println!("    registry_walk=contended");
                     break;
                 }
                 thread_registry::TryBatch::Done => break,
@@ -2209,7 +2215,7 @@ fn watchdog_dump_resume()
             {
                 return;
             }
-            dump_println!("    (registry walk contended; cut short)");
+            dump_println!("    registry_walk=cut-short");
         }
         thread_registry::TryBatch::Done =>
         {}
@@ -2263,7 +2269,7 @@ unsafe fn watchdog_dump_thread(t: *mut ThreadControlBlock) -> thread_registry::V
     let Some(saved) = (unsafe { t_lock.try_lock_raw() })
     else
     {
-        dump_println!("    tid{} (sched_lock held)", tid);
+        dump_println!("    tid={} sched_lock=held", tid);
         return thread_registry::Visit::Acted;
     };
     #[expect(
@@ -2319,7 +2325,7 @@ fn watchdog_print_thread(
         thread::ThreadState::Blocked =>
         {
             dump_println!(
-                "    tid{} Blocked ipc={:?} bound={} prio={} pref={} wake_pending={} \
+                "    tid={} state=Blocked ipc={:?} bound={} prio={} pref={} wake_pending={} \
                  wake_in_flight={} dl={} parked_at={}",
                 tid,
                 snap.ipc,
@@ -2339,7 +2345,7 @@ fn watchdog_print_thread(
         | thread::ThreadState::Created =>
         {
             dump_println!(
-                "    tid{} {:?} prio={} pref={} affinity=0x{:x} queued_on={} \
+                "    tid={} state={:?} prio={} pref={} affinity={:#x} queued_on={} \
                  context_saved={} wake_in_flight={} wake_pending={}",
                 tid,
                 snap.state,
@@ -2460,34 +2466,38 @@ fn watchdog_print_blocked_on(decoded: &BlockedOnSnapshot)
         {}
         BlockedOnSnapshot::Server { tid, reply_is_self } =>
         {
-            dump_println!("      server tid{} reply_is_self={}", tid, reply_is_self);
+            dump_println!("      server_tid={} reply_is_self={}", tid, reply_is_self);
         }
-        BlockedOnSnapshot::SourceLocked => dump_println!("      source lock held"),
+        BlockedOnSnapshot::SourceLocked => dump_println!("      source_lock=held"),
         BlockedOnSnapshot::Source(SourceSnapshot::EventQueue {
             queued,
             count,
             capacity,
         }) => dump_println!(
-            "      eq: queued={} count={} capacity={}",
+            "      source=event-queue queued={} count={} capacity={}",
             queued,
             count,
             capacity
         ),
         BlockedOnSnapshot::Source(SourceSnapshot::Notification { queued, bits }) =>
         {
-            dump_println!("      notif: queued={} bits=0x{:x}", queued, bits);
+            dump_println!(
+                "      source=notification queued={} bits={:#x}",
+                queued,
+                bits
+            );
         }
         BlockedOnSnapshot::Source(SourceSnapshot::Endpoint {
             send_head,
             recv_head,
         }) => dump_println!(
-            "      ep: send_head={} recv_head={}",
+            "      source=endpoint send_head={} recv_head={}",
             TidOrNone(*send_head),
             TidOrNone(*recv_head)
         ),
         BlockedOnSnapshot::Source(SourceSnapshot::WaitSet { queued }) =>
         {
-            dump_println!("      waitset: queued={}", queued);
+            dump_println!("      source=waitset queued={}", queued);
         }
     }
 }
@@ -3905,7 +3915,7 @@ pub(crate) fn alloc_per_cpu_slab<T>(
     );
     let bytes = slab.bytes(cpu_count).unwrap_or_else(|| {
         crate::kprintln!(
-            "alloc_per_cpu_slab: {} overflows at {cpu_count} CPUs",
+            emergency: "sched: per-CPU slab size overflows, slab={} cpus={cpu_count}",
             slab.label
         );
         crate::fatal("alloc_per_cpu_slab: byte count overflows")
@@ -3928,7 +3938,9 @@ pub(crate) fn alloc_zeroed_slab<T>(
 {
     let pages = slab_pages(bytes);
     let phys = allocator.alloc_contiguous(pages).unwrap_or_else(|| {
-        crate::kprintln!("alloc_zeroed_slab: no {pages} contiguous free pages for {label}");
+        crate::kprintln!(
+            emergency: "sched: no contiguous free pages for a slab, pages={pages} slab={label}"
+        );
         crate::fatal("alloc_zeroed_slab: buddy exhausted")
     });
     let virt = phys_to_virt(phys) as *mut T;
@@ -5441,7 +5453,9 @@ pub unsafe fn stop_threads_bound_to(bound: impl Fn(*mut ThreadControlBlock) -> b
         }
         if warn.due()
         {
-            crate::kprintln!("kernel: stop_threads_bound_to spin >100ms on cpu {this_cpu}");
+            crate::kprintln!(
+                warn: "sched: spin over 100 ms, site=stop_threads_bound_to cpu={this_cpu}"
+            );
         }
         // SAFETY: preempt disabled; no scheduler lock held.
         match unsafe { scan_bound_current(&bound, this_cpu) }
@@ -5507,7 +5521,9 @@ pub unsafe fn wait_until_aspace_inactive(
         }
         if warn.due()
         {
-            crate::kprintln!("kernel: wait_until_aspace_inactive spin >100ms on cpu {this_cpu}");
+            crate::kprintln!(
+                warn: "sched: spin over 100 ms, site=wait_until_aspace_inactive cpu={this_cpu}"
+            );
         }
         core::hint::spin_loop();
     }
@@ -7781,7 +7797,7 @@ unsafe fn wake_linking<const LINK: u8>(tcb: *mut ThreadControlBlock, target_cpu:
     {
         // SAFETY: tcb may or may not be valid; thread_id is at a known offset.
         let tid = unsafe { (*tcb).thread_id };
-        crate::kprintln!("enqueue_and_wake: target_cpu={target_cpu} >= MAX_CPUS, tid={tid}");
+        crate::kprintln!(warn: "sched: wake target past MAX_CPUS, target_cpu={target_cpu} tid={tid}");
     }
 
     // SAFETY: the caller's contract is lock_for_wake's.
@@ -9372,8 +9388,7 @@ unsafe fn flip_passed(
         && !WAKE_PENDING_CLEAR_TRIPPED.swap(true, core::sync::atomic::Ordering::Relaxed)
     {
         crate::kprintln!(
-            "schedule: cpu{} dispatch-flip cleared a live coalesced wake on tid{} (#375 \
-             tripwire)",
+            warn: "sched: live coalesced wake cleared by dispatch flip, cpu={} tid={}",
             cpu,
             tid
         );
@@ -10243,8 +10258,7 @@ unsafe fn schedule_dispatch<const PASS: bool>(requeue: Requeue, passed: *mut Thr
                 && !WAKE_PENDING_CLEAR_TRIPPED.swap(true, core::sync::atomic::Ordering::Relaxed)
             {
                 crate::kprintln!(
-                    "schedule: cpu{} re-mark cleared a live coalesced wake \
-                     on tid{} (#375 tripwire)",
+                    warn: "sched: live coalesced wake cleared by re-mark, cpu={} tid={}",
                     cpu,
                     tid
                 );
@@ -10466,8 +10480,7 @@ unsafe fn schedule_dispatch<const PASS: bool>(requeue: Requeue, passed: *mut Thr
                 && !WAKE_PENDING_CLEAR_TRIPPED.swap(true, core::sync::atomic::Ordering::Relaxed)
             {
                 crate::kprintln!(
-                    "schedule: cpu{} dispatch-flip cleared a live coalesced \
-                     wake on tid{} (#375 tripwire)",
+                    warn: "sched: live coalesced wake cleared by dispatch flip, cpu={} tid={}",
                     cpu,
                     tid
                 );
@@ -10707,8 +10720,8 @@ unsafe fn schedule_dispatch<const PASS: bool>(requeue: Requeue, passed: *mut Thr
                     // preferred_cpu is always valid.
                     let pref = unsafe { (*next).preferred_cpu };
                     crate::kprintln!(
-                        "schedule: cpu{} stuck >100ms spinning context_saved on \
-                         next=tid{} pref={}",
+                        warn: "sched: spin over 100 ms, site=context_saved cpu={} next_tid={} \
+                               pref={}",
                         cpu,
                         tid,
                         pref
@@ -11931,7 +11944,7 @@ pub unsafe fn enter() -> !
     // Transient.
     BOOT_TRANSIENT_ACTIVE.store(false, core::sync::atomic::Ordering::Release);
 
-    crate::kprintln!("sched: enter - handing control to init");
+    crate::kprintln!("sched: control handed to init");
 
     // The BSP's deepest remaining call on the handoff stack is above; it
     // leaves the stack for init's kernel stack below. Record its depth.

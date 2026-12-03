@@ -322,7 +322,7 @@ pub unsafe fn init_bsp()
     if km.aplics.dropped != 0
     {
         crate::kprintln!(
-            "aia: {} APLIC domains not reported limit={}",
+            warn: "aia: {} APLIC domains not reported limit={}",
             km.aplics.dropped,
             MAX_APLICS
         );
@@ -415,7 +415,7 @@ unsafe fn bring_up(admitted: Domain) -> bool
 fn refuse(base: u64, check: DomainCheck)
 {
     crate::kprintln!(
-        "aia: APLIC domain refused base={:#x} check={}",
+        warn: "aia: APLIC domain refused base={:#x} check={}",
         base,
         check.name()
     );

@@ -304,11 +304,11 @@ through it. The default QEMU boot set therefore includes `virtio-rng-pci` on bot
 arches (added for KASLR, [#252](https://github.com/kottlerg/seraph/issues/252))
 ([xtask/README.md § Attached devices](../../../xtask/README.md#attached-devices)),
 which closes the riscv64 boot-entropy hole: the boot log shows
-`entropy: seeded from boot seed (N bytes)` on riscv64. The default riscv64 CPU
+`entropy: seeded from boot seed, <size>` on riscv64. The default riscv64 CPU
 also implements `Zkr` (`--riscv-zkr`,
 [xtask/README.md § run](../../../xtask/README.md#cargo-xtask-run)), so the
 `seed` CSR adds a raw hardware source beside the firmware seed and the log also
-shows `entropy: seeded from hardware RNG (N words)`. Where no such device is
+shows `entropy: seeded from hardware RNG, N words`. Where no such device is
 present, riscv64 seeds from the `seed` CSR where the hart implements `Zkr` and
 the firmware grants it, and otherwise falls back to jitter only — narrowed
 continuously at runtime by the timer-tick jitter hook, which feeds a fresh

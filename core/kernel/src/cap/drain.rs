@@ -284,7 +284,7 @@ unsafe fn step(
             // `x` from its parent, which makes it a top.
             #[cfg(not(test))]
             crate::kprintln!(
-                "cap: stale derivation parent at cspace {} slot {} in teardown drain; unlinking",
+                warn: "cap: teardown drain unlinked a stale derivation parent, cspace={} slot={}",
                 dying.id,
                 x_index.get()
             );
@@ -304,7 +304,7 @@ unsafe fn step(
         // cycle of parent links (corruption) gets here. Cut it at `x`.
         #[cfg(not(test))]
         crate::kprintln!(
-            "cap: derivation parent cycle at cspace {} slot {} in teardown drain; unlinking",
+            warn: "cap: teardown drain cut a derivation parent cycle, cspace={} slot={}",
             dying.id,
             x_index.get()
         );

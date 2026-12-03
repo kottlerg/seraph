@@ -152,7 +152,7 @@ fn draw_init_layout() -> InitLayout
         crate::entropy::fill_bytes(&mut entropy);
         return init_layout_from_entropy(entropy);
     }
-    crate::kprintln!("[mm] entropy unavailable; init layout falls back to defaults");
+    crate::kprintln!(warn: "mm: init layout not randomized, reason=entropy-unseeded");
     InitLayout {
         init_info_va: DEFAULT_INIT_INFO_VA,
         init_stack_top: DEFAULT_INIT_STACK_TOP,

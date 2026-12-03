@@ -6,6 +6,9 @@ publish.workspace = true
 
 [dependencies]
 boot-protocol = { workspace = true }
+# The prefix of every line the kernel writes itself, the log receivers' shape
+# (`console::prefix`).
+console-prefix = { workspace = true }
 # The Keccak-f[1600] permutation of the entropy sponge. No feature: the kernel
 # links no signing code (shared/crypto/README.md § Design notes).
 crypto = { path = "../../shared/crypto" }
@@ -37,6 +40,9 @@ sched-stages = ["dep:bench"]
 [[bin]]
 name = "kernel"
 path = "src/main.rs"
+
+[package.metadata.seraph]
+log-lint = true
 
 [lints]
 workspace = true

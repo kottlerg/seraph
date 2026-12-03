@@ -7,23 +7,19 @@
 //! console line in the default fields: `[sec.usfrac] LEVEL  [label] `, the
 //! seconds right-aligned to [`SECONDS_WIDTH`] columns and the level's tag
 //! ([`crate::level::tag`]) padded to [`TAG_WIDTH`] columns
-//! ([sinks.md](../../docs/sinks.md) § The console format). The fields' own
-//! writers here are the ones the console format ([`crate::console`]) writes
-//! each field with.
+//! ([sinks.md](../../docs/sinks.md) § The console format). The stamp and tag
+//! fields, their widths and their writers are `shared/console-prefix`'s, the
+//! one definition the kernel's own lines share; the name field, with its
+//! instance number, is the receivers' own. The console format
+//! ([`crate::console`]) writes each field with these writers.
+
+pub use console_prefix::{SECONDS_WIDTH, STAMP_MAX};
+pub(crate) use console_prefix::{pad_tag, write_decimal, write_stamp, write_tag};
 
 use crate::MAX_NAME_LEN;
 use crate::instance::{SUFFIX_MAX, write_label};
-use crate::level::{TAG_WIDTH, tag};
+use crate::level::TAG_WIDTH;
 use crate::reclaim::UNNAMED;
-
-/// Columns the seconds of a stamp are right-aligned to, as Linux's `dmesg`
-/// writes them: a stamp below 100000 s is one width, so the fields after it
-/// line up.
-pub const SECONDS_WIDTH: usize = 5;
-
-/// Bytes of the longest `[sec.usfrac]` stamp: the brackets, a `u64`'s 20
-/// digits of seconds, the point and six digits of microseconds.
-pub const STAMP_MAX: usize = 1 + 20 + 1 + 6 + 1;
 
 /// Bytes of the longest `[label]`: the brackets and the label of a name of at
 /// most [`MAX_NAME_LEN`] bytes with its instance number
@@ -51,36 +47,6 @@ pub fn write(us: u64, level: u64, name: &[u8], instance: u32, mut out: impl FnMu
     out(b' ');
 }
 
-/// Write `[sec.usfrac]` for `us` microseconds: the seconds right-aligned
-/// with spaces to [`SECONDS_WIDTH`] columns, wider when they need more, and
-/// six digits of microseconds.
-pub(crate) fn write_stamp(us: u64, out: &mut impl FnMut(u8))
-{
-    out(b'[');
-    write_decimal(us / 1_000_000, SECONDS_WIDTH, b' ', out);
-    out(b'.');
-    write_decimal(us % 1_000_000, 6, b'0', out);
-    out(b']');
-}
-
-/// Write the tag of `level` ([`tag`]).
-pub(crate) fn write_tag(level: u64, out: &mut impl FnMut(u8))
-{
-    for &b in tag(level).as_bytes()
-    {
-        out(b);
-    }
-}
-
-/// Write the spaces that pad the tag of `level` to [`TAG_WIDTH`] columns.
-pub(crate) fn pad_tag(level: u64, out: &mut impl FnMut(u8))
-{
-    for _ in tag(level).len()..TAG_WIDTH
-    {
-        out(b' ');
-    }
-}
-
 /// Write the label of the instance `instance` of `name` in brackets
 /// (`[name]`, `[name#2]`; [`write_label`]), `[?]` for an empty `name`.
 pub(crate) fn write_name(name: &[u8], instance: u32, out: &mut impl FnMut(u8))
@@ -95,31 +61,6 @@ pub(crate) fn write_name(name: &[u8], instance: u32, out: &mut impl FnMut(u8))
         write_label(name, instance, out);
     }
     out(b']');
-}
-
-/// Write `value` in decimal, padded on the left with `pad` to at least
-/// `width` bytes (at most 20, a `u64`'s widest).
-pub(crate) fn write_decimal(value: u64, width: usize, pad: u8, out: &mut impl FnMut(u8))
-{
-    let mut digits = [pad; 20];
-    let mut n = value;
-    let mut start = digits.len();
-    for d in digits.iter_mut().rev()
-    {
-        *d = b'0'.saturating_add((n % 10) as u8);
-        n /= 10;
-        // The loop visits each of the 20 digits at most once.
-        start = start.saturating_sub(1);
-        if n == 0
-        {
-            break;
-        }
-    }
-    let start = start.min(digits.len().saturating_sub(width));
-    for &d in digits.get(start..).unwrap_or_default()
-    {
-        out(d);
-    }
 }
 
 #[cfg(test)]

@@ -899,7 +899,9 @@ pub unsafe fn reload_invalidated_iopb() -> bool
 /// `count = 65536`) is expressible. Ports not covered by this call remain 1
 /// (denied); existing permitted ranges are preserved, so multiple calls
 /// accumulate permissions. A range whose end does not fit a `u32` permits
-/// nothing.
+/// nothing. The whole bytes of the range are cleared by one fill and only the
+/// bits at its two ends one at a time, so a call costs the range's bytes, not
+/// its ports.
 ///
 /// # Panics
 /// Panics in debug mode if `base + count` fits a `u32` and is over 65536.
@@ -920,14 +922,44 @@ pub fn permit_port_range(part: &mut [u8], first_port: u32, base: u32, count: u32
     }
     debug_assert!(end <= 65536, "port range exceeds 0xFFFF");
     let part_end = first_port.saturating_add(part.len().saturating_mul(8) as u32);
-    for port in base.max(first_port)..end.min(part_end)
+    let (lo_port, hi_port) = (base.max(first_port), end.min(part_end));
+    if lo_port >= hi_port
     {
-        // At least first_port, the range's start.
-        let rel = port.wrapping_sub(first_port);
-        if let Some(byte) = part.get_mut((rel / 8) as usize)
+        return;
+    }
+    // The range's bits within the part, counted from its first bit: both
+    // ports are at least first_port.
+    let hi = hi_port.wrapping_sub(first_port) as usize;
+    let mut bit = lo_port.wrapping_sub(first_port) as usize;
+    // The bits before the first whole byte: at most 7.
+    while bit < hi && bit % 8 != 0
+    {
+        clear_bit(part, bit);
+        bit = bit.wrapping_add(1);
+    }
+    let whole_end = hi & !7;
+    if bit < whole_end
+    {
+        if let Some(bytes) = part.get_mut(bit / 8..whole_end / 8)
         {
-            *byte &= !(1 << (rel % 8));
+            bytes.fill(0);
         }
+        bit = whole_end;
+    }
+    // The bits past the last whole byte: at most 7.
+    while bit < hi
+    {
+        clear_bit(part, bit);
+        bit = bit.wrapping_add(1);
+    }
+}
+
+/// Set bit `bit` of `bits` to 0; a bit past the slice's end changes nothing.
+fn clear_bit(bits: &mut [u8], bit: usize)
+{
+    if let Some(byte) = bits.get_mut(bit / 8)
+    {
+        *byte &= !(1 << (bit % 8));
     }
 }
 
@@ -1145,6 +1177,44 @@ mod tests
         permit_port_range(&mut iopb, 0, 0, 4); // ports 0-3
         permit_port_range(&mut iopb, 0, 4, 4); // ports 4-7
         assert_eq!(iopb[0], 0x00, "all 8 ports in byte 0 should be permitted");
+    }
+
+    // Defect caught: a range cleared by whole bytes that misses or overshoots a
+    // bit at either end, where it begins or ends inside a byte, inside one
+    // byte, or across a part's first or last port.
+    #[test]
+    fn permit_port_range_clears_the_same_bits_as_a_port_by_port_clear()
+    {
+        const BYTES: usize = 6;
+        for first_port in [0u32, 16]
+        {
+            let span = first_port..first_port + (BYTES * 8) as u32;
+            for base in 0..span.end + 2
+            {
+                for count in 0..span.end + 2 - base
+                {
+                    let mut part = [0xA5u8; BYTES];
+                    permit_port_range(&mut part, first_port, base, count);
+                    for (rel, port) in span.clone().enumerate()
+                    {
+                        let was = (0xA5u8 >> (rel % 8)) & 1;
+                        let want = if (base..base + count).contains(&port)
+                        {
+                            0
+                        }
+                        else
+                        {
+                            was
+                        };
+                        assert_eq!(
+                            (part[rel / 8] >> (rel % 8)) & 1,
+                            want,
+                            "first_port {first_port}, base {base}, count {count}, port {port}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     // Defect caught: a segment written at an index other than its selector's,

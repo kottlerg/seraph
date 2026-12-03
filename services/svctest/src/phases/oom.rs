@@ -182,14 +182,18 @@ fn env_value<'a>(recipe: &'a str, key: &str) -> Option<&'a str>
 /// runs `crashme oom-hold` [`HOLD_PAGES`]:
 /// oomd stops that job first, as the largest of the program class, then
 /// `stopsrc`'s, then the sessions, then the fixture, and the session's relay
-/// gives its leader's end. With crashd holding faults, a child
-/// (`/tests/fixtures/programs/crashme oom-touch` [`TOUCH_PAGES`]) writes the pages of a
-/// demand region in turn while the pool is full, once sessiond lists no
-/// candidate, so that only memhog's stop is left: crashd holds the write
-/// memmgr declines, and resumes it once the stop frees memory, so crashd logs
-/// one more held and one more resumed fault and the child exits 0. crashd's
-/// stall must outlast the act left from the write to memhog's stop, one
-/// cooldown.
+/// gives its leader's end. With crashd holding faults and `stopsrc` staged,
+/// the phase sets `stopsrc`'s gate (`ipc::stopsrc_labels::GATE`), a candidate
+/// oomd tries after every session and fails to stop, and a child
+/// (`/tests/fixtures/programs/crashme oom-touch` [`TOUCH_PAGES`]) writes the pages
+/// of a demand region in turn while the pool is full, once sessiond lists no
+/// candidate. No stop frees memory while the gate is set, so a write is
+/// declined and crashd holds it; once crashd logs that, the phase withdraws
+/// the gate, oomd's next act stops memhog, and crashd resumes the write, so
+/// crashd logs one more held and one more resumed fault and the child exits
+/// 0. crashd's stall must outlast the time from the gate's withdrawal to
+/// memhog's stop, one cooldown. Without `stopsrc` staged the phase logs its
+/// skip of the held write.
 ///
 /// With `OOMD_STOP=no` (the no-stop case): the level stays `CRITICAL` past
 /// oomd's grace and cooldown with the same instance of the fixture running and
@@ -241,31 +245,41 @@ fn stop_case(caps: &Caps, fixture: u64, config: oomd_policy::Config, before: Lin
 {
     let job = fixtures::staged(Fixture::Stopsrc).then(|| Job::start(phase));
     let session = Held::start(caps, phase);
-    let mut toucher = crashd_stall(phase).map(|stall_ms| {
-        // The write follows the stop of the last program, the session's,
-        // so oomd stops memhog one cooldown after it.
+    let stall_ms = crashd_stall(phase);
+    if stall_ms.is_some() && job.is_none()
+    {
+        // The held write needs the gate (`Toucher`).
+        fixtures::skip(phase, Fixture::Stopsrc);
+    }
+    let mut toucher = stall_ms.zip(job.as_ref()).map(|(stall_ms, job)| {
+        // The gate is withdrawn once the write is held, so oomd stops memhog
+        // at most one cooldown later.
         let span_ms = config.cooldown_ms;
         assert!(
             stall_ms > span_ms,
             "{phase}: crashd's {stall_ms} ms stall does not outlast the {span_ms} ms oomd takes \
-             from oom-touch's write to its stop of memhog"
+             from the gate's withdrawal to its stop of memhog"
         );
-        Toucher::start(phase)
+        let _ = src_call(job.fixture, src::GATE, 1, phase, "stopsrc GATE set");
+        Toucher::start(caps, phase)
     });
     std::os::seraph::thread::touch_stack::<STACK_TOUCH_BYTES>();
     let pages = hog_call(fixture, phase);
-    // crashd holds the toucher's fault for its stall alone, so the write
-    // waits for oomd to have stopped every program, which leaves only the
-    // fixture's stop before memory is freed. The last stop's pages lie free
-    // until memhog's next top-up; the toucher's writes spend them
-    // (`TOUCH_PAGES`).
+    // The write waits for oomd to have stopped every program, so that a stop
+    // of one frees no memory while it is held. With the gate set, oomd's acts
+    // after that stop nothing, memhog's top-up takes back the last stop's
+    // pages, and one of the toucher's writes is declined and held, however
+    // late it comes; only then is the gate withdrawn, which leaves memhog's
+    // stop to free memory.
     session.await_no_candidate(phase);
-    if let Some(toucher) = &mut toucher
+    if let Some((toucher, job)) = toucher.as_mut().zip(job.as_ref())
     {
         toucher
             .stdin
             .write_all(b"go\n")
             .unwrap_or_else(|e| panic!("{phase}: write to oom-touch: {e:?}"));
+        toucher.await_held(caps.logd_query, phase);
+        let _ = src_call(job.fixture, src::GATE, 0, phase, "stopsrc GATE withdrawn");
     }
     let fell_after = await_level(MemoryPressure::Normal, phase, "after the fill");
 
@@ -818,15 +832,19 @@ struct Toucher
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     line: String,
+    /// The start of crashd's line for a fault of the child's main thread,
+    /// which writes, made before the fill: `fault badge=<badge> addr=`.
+    fault: Vec<u8>,
 }
 
 impl Toucher
 {
     /// Start the child and wait for its `ready`, which it prints with its
     /// demand region registered and its buffers made.
-    fn start(phase: &str) -> Self
+    fn start(caps: &Caps, phase: &str) -> Self
     {
-        let mut child = Command::new("/tests/fixtures/programs/crashme")
+        let before = super::crash::badges_named(caps.debug_authority, CRASHME_PATH.as_bytes());
+        let mut child = Command::new(CRASHME_PATH)
             .arg("oom-touch")
             .arg(TOUCH_PAGES.to_string())
             .stdin(Stdio::piped())
@@ -846,11 +864,51 @@ impl Toucher
             .unwrap_or_else(|e| panic!("{phase}: read oom-touch: {e:?}"));
         assert_eq!(line.trim(), "ready", "{phase}: oom-touch printed {line:?}");
         line.clear();
+        let new: Vec<u64> =
+            super::crash::badges_named(caps.debug_authority, CRASHME_PATH.as_bytes())
+                .into_iter()
+                .filter(|badge| !before.contains(badge))
+                .collect();
+        let [badge] = new[..]
+        else
+        {
+            panic!(
+                "{phase}: LIST_PROCESSES lists {new:#x?} as crashme processes new since \
+                 oom-touch's spawn"
+            );
+        };
         Self {
             child,
             stdin,
             stdout,
             line,
+            fault: format!("fault badge={badge} addr=").into_bytes(),
+        }
+    }
+
+    /// Wait, up to [`NORMAL_WAIT`], for crashd's line that it holds a write
+    /// of the child's, read from logd's history through `query`. Allocates
+    /// nothing until it fails.
+    fn await_held(&self, query: u64, phase: &str)
+    {
+        let start = Instant::now();
+        loop
+        {
+            let mut held = false;
+            super::procmgr::logd_history_each(query, None, |entry| {
+                held = contains(entry.bytes, &self.fault) && contains(entry.bytes, HELD_LINE);
+                !held
+            });
+            if held
+            {
+                return;
+            }
+            assert!(
+                start.elapsed() < NORMAL_WAIT,
+                "{phase}: crashd held none of oom-touch's {TOUCH_PAGES} writes {NORMAL_WAIT:?} \
+                 after the go, with oomd stopping nothing past stopsrc's gate"
+            );
+            std::thread::sleep(LEVEL_POLL);
         }
     }
 

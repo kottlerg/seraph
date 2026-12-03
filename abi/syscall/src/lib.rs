@@ -581,6 +581,24 @@ pub const THREAD_UPCALL_IN_CALL: u64 = 1 << 2;
 /// or naming an unknown view, returns [`SyscallError::InvalidArgument`].
 pub const CAP_INFO_THREAD_PLACEMENT: u64 = 20;
 
+/// `Memory` only — the NUMA node every byte of the region lies in
+/// (`SystemInfoType::NodeCount` numbers the nodes), or [`MEMORY_NODE_NONE`]
+/// when no one node holds it all: a region across a node boundary, or one
+/// outside every range the firmware gives a node, as a firmware table or a
+/// boot module can be. Every region lies in node 0 on a machine whose
+/// firmware names no topology. The kernel answers from the region's physical
+/// span, so a split, a merge or a retype's child reports the node of the
+/// memory it names; the RAM caps init receives never span two nodes. Holding
+/// the slot suffices: the node is a placement fact of a few bits, not the
+/// address. Calling on a non-Memory slot returns
+/// [`SyscallError::InvalidArgument`].
+pub const CAP_INFO_MEMORY_NODE: u64 = 21;
+
+/// [`CAP_INFO_MEMORY_NODE`]'s answer for a region no one node holds: above
+/// every node number, and non-negative as the `i64` a syscall returns, so no
+/// wrapper reads it as an error code.
+pub const MEMORY_NODE_NONE: u64 = u32::MAX as u64;
+
 /// [`CAP_INFO_THREAD_PLACEMENT`] view: the CPU the thread was last linked on
 /// a run queue of, or dispatched on, the one a wake of it next prefers.
 pub const THREAD_PLACEMENT_CPU: u64 = 0;
@@ -2361,6 +2379,25 @@ pub enum SystemInfoType
     /// kernel built without the feature answers `InvalidArgument`, as it does
     /// for an unknown word.
     SchedStages = 17,
+    /// Number of NUMA nodes, at least 1. Nodes are numbered densely from 0 in
+    /// the ascending order of the firmware's own numbering (the ACPI SRAT's
+    /// proximity domains, the device tree's `numa-node-id`s), and each holds
+    /// a CPU or RAM. A machine whose firmware names no topology, or names one
+    /// the kernel refuses as malformed, is one node 0 holding every CPU and
+    /// all RAM. A fact of the machine's topology, the same for every caller,
+    /// readable by any process with no capability
+    /// (core/kernel/docs/syscalls.md § `SYS_SYSTEM_INFO`).
+    NodeCount = 18,
+    /// The NUMA node of the CPU named in arg1, below `NodeCount`. A CPU the
+    /// firmware gives no node is on node 0. `InvalidArgument` for an index
+    /// at or past `CpuCount`.
+    CpuNode = 19,
+    /// The relative distance from the NUMA node named in arg1 to the one named
+    /// in arg2, on the scale of the ACPI SLIT: 10 from a node to itself, more
+    /// between two, larger for farther. Without firmware distances, 20
+    /// between two distinct nodes. `InvalidArgument` for a node at or past
+    /// `NodeCount`.
+    NodeDistance = 20,
 }
 
 /// `SystemInfoType::SchedStages` word: from `schedule()`'s entry until it

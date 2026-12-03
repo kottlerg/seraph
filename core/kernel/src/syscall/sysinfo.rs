@@ -16,27 +16,26 @@ use super::UserFrame;
 use syscall::SyscallError;
 
 /// One past the highest `SystemInfoType` discriminant `sys_system_info`
-/// answers. A discriminant at or past it is refused before the match.
-#[cfg(not(feature = "sched-stages"))]
-const SYSTEM_INFO_BOUND: u64 = syscall::SystemInfoType::EndpointRetypeBytes as u64 + 1;
-/// The bound of a kernel built with the `sched-stages` feature, the only one
-/// that answers `SchedStages`.
-#[cfg(feature = "sched-stages")]
-const SYSTEM_INFO_BOUND: u64 = syscall::SystemInfoType::SchedStages as u64 + 1;
+/// answers. A discriminant at or past it is refused before the match;
+/// `SchedStages`, below it, is answered only by a kernel built with the
+/// `sched-stages` feature.
+const SYSTEM_INFO_BOUND: u64 = syscall::SystemInfoType::NodeDistance as u64 + 1;
 
 /// `SYS_SYSTEM_INFO` (43): query kernel/system information.
 ///
 /// arg0 = `SystemInfoType` discriminant (u64).
 /// arg1 = the stack class for `StackHighWater` (`syscall::STACK_CLASS_*`), the
 /// view for `SpeculationControls` (`syscall::SPECULATION_VIEW_*`), the CPU
-/// index for `SmtSibling`, or the word for `SchedStages`
-/// (`syscall::SCHED_STAGE_*`, `SCHED_STAGES_*`); ignored by every other
-/// discriminant.
+/// index for `SmtSibling` and `CpuNode`, the word for `SchedStages`
+/// (`syscall::SCHED_STAGE_*`, `SCHED_STAGES_*`), or the from-node for
+/// `NodeDistance`; arg2 = the to-node for `NodeDistance`; ignored by every
+/// other discriminant.
 ///
 /// Returns the queried value as a scalar `u64`. No buffer is required.
 /// Returns `InvalidArgument` for an unknown discriminant, an unknown
 /// `StackHighWater` class, an unknown `SpeculationControls` view or an
-/// `SmtSibling` CPU index at or past the CPU count, an unknown `SchedStages`
+/// `SmtSibling` or `CpuNode` CPU index at or past the CPU count, a
+/// `NodeDistance` node at or past the node count, an unknown `SchedStages`
 /// word, `SchedStages` from a kernel built without the `sched-stages`
 /// feature, and
 /// `NotSupported` for the handoff class when the kernel could not locate the
@@ -182,8 +181,36 @@ pub fn sys_system_info(tf: UserFrame) -> Result<u64, SyscallError>
         {
             crate::sched::stages::query(tf.arg(1)).ok_or(SyscallError::InvalidArgument)
         }
+        18..=20 =>
+        // NodeCount, CpuNode, NodeDistance — facts of the machine's topology,
+        // the same for every caller
+        // (core/kernel/docs/cross-boundary-disclosure.md).
+        {
+            numa_info(kind, tf.arg(1), tf.arg(2))
+        }
         _ => Err(SyscallError::InvalidArgument),
     }
+}
+
+/// The NUMA arms of [`sys_system_info`]: `NodeCount` (18), `CpuNode` (19)
+/// of the CPU `a1`, and `NodeDistance` (20) from node `a1` to node `a2`;
+/// `InvalidArgument` for a CPU or a node past its count. Each index is read
+/// clamped as data inside `numa`, past its bound check.
+#[cfg(not(test))]
+fn numa_info(kind: u64, a1: u64, a2: u64) -> Result<u64, SyscallError>
+{
+    let node = |arg: u64| u32::try_from(arg).map_err(|_| SyscallError::InvalidArgument);
+    let answer = match kind
+    {
+        18 => Some(crate::numa::node_count()),
+        19 =>
+        {
+            let cpu = usize::try_from(a1).map_err(|_| SyscallError::InvalidArgument)?;
+            crate::numa::cpu_node(cpu)
+        }
+        _ => crate::numa::distance(node(a1)?, node(a2)?).map(u32::from),
+    };
+    answer.map(u64::from).ok_or(SyscallError::InvalidArgument)
 }
 
 /// `SYS_ASPACE_QUERY` (41): translate a user virtual address in an address space.
@@ -281,6 +308,9 @@ mod tests
             SystemInfoType::SmtSibling,
             SystemInfoType::IdleHalts,
             SystemInfoType::EndpointRetypeBytes,
+            SystemInfoType::NodeCount,
+            SystemInfoType::CpuNode,
+            SystemInfoType::NodeDistance,
         ];
         if cfg!(feature = "sched-stages")
         {

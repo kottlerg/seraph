@@ -858,6 +858,7 @@ impl Boot
             smm: firmware.smm,
             cpus: 1,
             threads_per_core: 1,
+            numa_nodes: 1,
             mem_mib: 512,
             display: account.display,
             gdb: GdbMode::Off,

@@ -601,6 +601,13 @@ args! {
         #[arg(long, default_value = "1")]
         pub threads_per_core: u32,
 
+        /// NUMA nodes in the guest's machine (QEMU `-numa`); must divide
+        /// `--cpus` into whole cores and `--mem`. Above 1 each node is a
+        /// socket with an equal, contiguous share of the vCPUs and the memory,
+        /// and the firmware's tables name the nodes, which the kernel reports.
+        #[arg(long, default_value = "1")]
+        pub numa_nodes: u32,
+
         /// Guest memory size in MiB (QEMU -m).
         #[arg(long, default_value = "512")]
         pub mem: u32,

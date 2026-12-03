@@ -82,6 +82,9 @@ pub struct IoPortBindings
     /// goes back to the pool.
     page_cells: [usize; TABLE_PAGES],
     count: usize,
+    /// The first `count` entries are the recorded bindings, ordered by first
+    /// port (`base`), which lets [`Self::withdraw`]'s rebuild permit each
+    /// port once.
     records: [IoPortBinding; MAX_IOPORT_BINDINGS],
 }
 
@@ -177,7 +180,9 @@ impl IoPortBindings
 
     /// Record a binding of `count` ports from `base` through `object` and
     /// permit them, at a new generation. A binding already recorded for
-    /// `object` is not recorded twice, and changes nothing.
+    /// `object` is not recorded twice, and changes nothing. The record goes
+    /// after every record whose first port is at or below `base`, which keeps
+    /// the records ordered by first port.
     ///
     /// # Errors
     /// [`TableFull`] when [`MAX_IOPORT_BINDINGS`] bindings are already recorded.
@@ -187,16 +192,24 @@ impl IoPortBindings
         {
             return Ok(());
         }
-        let Some(record) = self.records.get_mut(self.count)
+        let at = self.records().partition_point(|r| r.base <= base);
+        // The records from `at` and the free entry after them; none is free
+        // when `count` is `MAX_IOPORT_BINDINGS`, the array's length.
+        let Some(tail) = self.records.get_mut(at..=self.count)
         else
         {
             return Err(TableFull);
         };
-        *record = IoPortBinding {
-            object,
-            base,
-            count,
-        };
+        // The free entry moves to `at`, and the records after it up by one.
+        tail.rotate_right(1);
+        if let Some(record) = tail.first_mut()
+        {
+            *record = IoPortBinding {
+                object,
+                base,
+                count,
+            };
+        }
         // An entry was free, so the count stays at most
         // `MAX_IOPORT_BINDINGS`.
         self.count = self.count.saturating_add(1);
@@ -206,8 +219,9 @@ impl IoPortBindings
     }
 
     /// Drop every binding made through `object` and rebuild the bitmap from
-    /// those that remain, at a new generation. Returns whether any binding was
-    /// dropped; when none was, nothing changes.
+    /// those that remain ([`Self::rebuild`]), at a new generation. Returns
+    /// whether any binding was dropped; when none was, nothing changes. The
+    /// kept records keep their order.
     pub fn withdraw(&mut self, object: usize) -> bool
     {
         let before = self.count;
@@ -235,20 +249,42 @@ impl IoPortBindings
         {
             return false;
         }
+        self.rebuild();
+        self.bitmap.generation = next_generation();
+        true
+    }
+
+    /// Make the bitmap the union of the recorded bindings: deny every port,
+    /// then permit, record by record in order of first port, the ports of
+    /// each past the last port permitted so far. Each port is permitted at
+    /// most once, so a rebuild fills the bitmap's bytes at most twice and
+    /// reads each record once, whatever the bindings' widths and overlaps.
+    fn rebuild(&mut self)
+    {
         for &part in &self.bitmap.parts
         {
             // SAFETY: as in `permit`.
             unsafe { (*part).fill(0xFF) };
         }
-        for i in 0..kept
+        // Every port below `covered` that a record read so far grants is
+        // permitted: the record that set it begins at or below the next
+        // record's first port and runs up to `covered`.
+        let mut covered = 0u32;
+        for i in 0..self.count
         {
-            if let Some(&r) = self.records.get(i)
+            let Some(&r) = self.records.get(i)
+            else
             {
-                self.permit(r.base, r.count);
+                break;
+            };
+            let start = r.base.max(covered);
+            let end = r.base.saturating_add(r.count);
+            if end > start
+            {
+                self.permit(start, end.wrapping_sub(start));
+                covered = end;
             }
         }
-        self.bitmap.generation = next_generation();
-        true
     }
 }
 
@@ -503,6 +539,108 @@ mod tests
         assert_ne!(a.bitmap.generation, bound, "a withdrawal changes it");
         assert_ne!(a.bitmap.generation, fresh, "and never back to an old one");
         assert_ne!(a.bitmap.generation, b.bitmap.generation);
+    }
+
+    /// A port-by-port model of the bitmap: whether a recorded binding grants
+    /// each port.
+    fn union_of(bindings: &[(usize, u32, u32)]) -> Vec<bool>
+    {
+        let mut ports = vec![false; 65536];
+        for &(_, base, count) in bindings
+        {
+            ports[base as usize..(base + count) as usize].fill(true);
+        }
+        ports
+    }
+
+    // Defects caught: a rebuild that skips or permits a port where bindings
+    // overlap, nest, abut or share a first port, a bind that leaves the
+    // records out of order (which the rebuild's single pass relies on), and a
+    // withdrawal that reorders the records it keeps.
+    #[test]
+    fn a_rebuild_is_the_union_of_the_kept_bindings()
+    {
+        // The bitmap has no part on an architecture without port I/O
+        // (RISC-V), so there is nothing to check there.
+        if IOPB_PARTS == 0
+        {
+            return;
+        }
+        // A fixed xorshift sequence, so a failure reproduces.
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % below
+        };
+        for trial in 0..24
+        {
+            let mut t = table();
+            let t = &mut *t.table;
+            let wanted = if trial % 3 == 0
+            {
+                MAX_IOPORT_BINDINGS
+            }
+            else
+            {
+                1 + next(12) as usize
+            };
+            let mut bound: Vec<(usize, u32, u32)> = Vec::new();
+            for i in 0..wanted
+            {
+                // Full-width, wide and narrow ranges, some sharing a first
+                // port or abutting another range.
+                let (base, count) = match next(5)
+                {
+                    0 => (0, 65536),
+                    1 => (0x100 * next(4) as u32, 0x100),
+                    2 =>
+                    {
+                        let base = next(65536 - 16) as u32;
+                        (base, 1 + next(16) as u32)
+                    }
+                    _ =>
+                    {
+                        let base = next(65536) as u32;
+                        (base, 1 + next(u64::from(65536 - base)) as u32)
+                    }
+                };
+                let object = 0x10_0000 + i;
+                t.bind(object, base, count).unwrap();
+                bound.push((object, base, count));
+            }
+            assert!(
+                t.records().windows(2).all(|w| w[0].base <= w[1].base),
+                "trial {trial}: the records are ordered by first port"
+            );
+            let want = union_of(&bound);
+            assert!((0..65536).all(|p| permitted(t, p) == want[p as usize]));
+            // Checked after each of the first withdrawals and after the last:
+            // a model of every one of a full table's would take minutes.
+            let mut withdrawn = 0;
+            while !bound.is_empty()
+            {
+                let (object, ..) = bound.remove(next(bound.len() as u64) as usize);
+                assert!(t.withdraw(object));
+                withdrawn += 1;
+                if withdrawn > 12 && !bound.is_empty()
+                {
+                    continue;
+                }
+                assert!(t.records().windows(2).all(|w| w[0].base <= w[1].base));
+                let want = union_of(&bound);
+                for p in 0..65536
+                {
+                    assert_eq!(
+                        permitted(t, p),
+                        want[p as usize],
+                        "trial {trial}: port {p} with {} bindings kept",
+                        bound.len()
+                    );
+                }
+            }
+        }
     }
 
     #[test]

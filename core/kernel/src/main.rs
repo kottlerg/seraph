@@ -116,6 +116,7 @@ mod ipc;
 pub mod irq;
 mod klog;
 mod mm;
+mod numa;
 mod percpu;
 mod perfmon;
 mod platform;
@@ -436,6 +437,20 @@ unsafe fn boot_cpu_ids(boot_info_phys: u64, count: u32) -> &'static [u32]
     unsafe { core::slice::from_raw_parts(mm::paging::phys_to_virt(ids_phys) as *const u32, len) }
 }
 
+/// The NUMA block `BootInfo` carries, read in place through the direct map.
+///
+/// # Safety
+/// Phase 3 has completed (the direct map is active), and `boot_info_phys` is
+/// the `BootInfo` Phase 0 validated, its page not yet scrubbed by Phase 9's
+/// `cap::scrub_reclaim_ranges`.
+#[cfg(not(test))]
+unsafe fn boot_numa(boot_info_phys: u64) -> boot_protocol::NumaInfo
+{
+    let bi = mm::paging::phys_to_virt(boot_info_phys) as *const BootInfo;
+    // SAFETY: caller contract; reads the one field of the page.
+    unsafe { (*bi).numa }
+}
+
 /// Continuation of [`kernel_entry`] after the boot-stack rebase.
 ///
 /// `#[inline(never)]` is load-bearing: see the comment in `kernel_entry`
@@ -609,6 +624,20 @@ unsafe fn kernel_entry_post_rebase(
     // § SMT Awareness), for the same reason.
     #[cfg(not(test))]
     topology::init_storage(boot_cpu_count, allocator);
+
+    // Check, copy and publish the NUMA topology (core/kernel/docs/initialization.md
+    // § Phase 4), before the Phase-7 drain cuts RAM at its range boundaries.
+    #[cfg(not(test))]
+    {
+        // SAFETY: Phase 3 has completed; the BootInfo page is unscrubbed until
+        // Phase 9.
+        let numa_info = unsafe { boot_numa(boot_info_phys) };
+        let (_, ram_top) = mm::init::dram_bounds();
+        // SAFETY: the direct map covers RAM up to `ram_top`; the NUMA pages
+        // are a reclaim range, unscrubbed until Phase 9, which nothing writes;
+        // the single boot thread, once, before the APs start.
+        unsafe { numa::init(&numa_info, boot_cpu_count, ram_top, allocator) };
+    }
 
     // Allocate the frame map table (per-frame user-mapping counts,
     // core/kernel/docs/memory-internals.md § Frame Map Table) before the

@@ -89,8 +89,9 @@ then empty, and a thread back from its park goes on with `next_request` on it. `
 a receive that does not wait (`SYS_IPC_REPLY_RECV` at `WAIT_TRY_ONCE`), not alone, from the slot of
 a loop that is its endpoint's one receiving thread (`Reply::new`). The kernel places that send's
 reply wake as it places a plain reply's: an RT caller the server outranks goes to another CPU, and a
-fair caller is passed onto the server's CPU, where it runs when the server parks, or on an idle CPU
-that pulls it within the idle pull's bound of 2 + 2k + 2d + 2r + w idle ticks
+fair caller is passed onto the server's CPU, where it runs when the server parks (a fair caller
+pinned to another CPU is passed home there, displacing the fair thread that CPU runs), or on an idle
+CPU that pulls it within the idle pull's bound of 2 + 2k + 2d + 2r + w idle ticks
 ([scheduler.md](../../core/kernel/docs/scheduler.md) § Thread Assignment and § Load Balancing). What
 the receive adds is the waiting call it binds: that call is held in the `Reply`, and the next
 `next_request` or `next_request_timeout` returns it with no syscall, so it is served once the loop's

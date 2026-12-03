@@ -91,13 +91,67 @@ pub struct ProcessRecord
     pub region_head: NodeIdx,
     /// The [`Node::Caps`] slot made with the record and freed with it.
     pub caps: NodeIdx,
-    /// The region id the record's next grant takes: a per-process sequence
+    /// The region id the record's next grant takes, a per-process sequence
     /// from 1, so an id names one grant of this process for the record's
-    /// life and reveals nothing the process does not already know.
-    pub next_region_id: u64,
+    /// life and reveals nothing the process does not already know; and the
+    /// record's no-lend mark ([`RegionIds`]).
+    pub region_ids: RegionIds,
     /// The [`BudgetNode`] every frame of the process is charged to, which
     /// counts the record as one of its references.
     pub budget: NodeIdx,
+}
+
+/// A record's region-id sequence and its no-lend mark, in one word so the
+/// record stays within the slot size: the low 63 bits hold the id the
+/// record's next grant takes, and the top bit the mark, set when the process
+/// declared itself undebuggable, after which no eviction lends a chunk of it
+/// ([`crate::Ledger::mark_no_lend`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegionIds(u64);
+
+impl RegionIds
+{
+    /// The no-lend mark's bit.
+    const NO_LEND: u64 = 1 << 63;
+
+    /// A new record's: its first grant takes id 1, and it is not marked.
+    pub const FIRST: Self = Self(1);
+
+    /// A spent sequence, not marked: its next grant is refused.
+    pub const SPENT: Self = Self(Self::NO_LEND - 1);
+
+    /// The id the record's next grant takes.
+    #[must_use]
+    pub const fn next(self) -> u64
+    {
+        self.0 & !Self::NO_LEND
+    }
+
+    /// The sequence past one grant, its mark kept; `None` when it is spent,
+    /// the next id reaching the mark's bit.
+    #[must_use]
+    pub const fn advanced(self) -> Option<Self>
+    {
+        match self.next().checked_add(1)
+        {
+            Some(id) if id < Self::NO_LEND => Some(Self((self.0 & Self::NO_LEND) | id)),
+            _ => None,
+        }
+    }
+
+    /// Whether the record is marked no-lend.
+    #[must_use]
+    pub const fn no_lend(self) -> bool
+    {
+        self.0 & Self::NO_LEND != 0
+    }
+
+    /// The same sequence, marked no-lend.
+    #[must_use]
+    pub const fn marked(self) -> Self
+    {
+        Self(self.0 | Self::NO_LEND)
+    }
 }
 
 /// The caps memmgr holds for one process, in a slot of their own beside its

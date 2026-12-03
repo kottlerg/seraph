@@ -59,8 +59,8 @@
 //!     their fixture and hog, and kills swapd, which no phase after it needs
 //!     for a restore.
 //! 14. [`swap_commit`] after [`swapd`]: its allowance is derived from the
-//!     slots the swap service registered, and its write part needs a swap
-//!     service that writes chunks to disk.
+//!     slots the swap service registered, and its write parts, in its two
+//!     phases, need a swap service that writes chunks to disk.
 //! 15. [`fixtures`] right after [`startup`]: it reads the staged fixture
 //!     set, which every later phase that drives a fixture consults, and fails
 //!     the run before any of them when the image disagrees with it.

@@ -142,6 +142,7 @@ fn boot(ctx: &Context, args: &CaseArgs, layout: DiskLayout) -> Result<()>
         smm: firmware.smm,
         cpus: args.cpus,
         threads_per_core: 1,
+        numa_nodes: 1,
         mem_mib: args.mem,
         display: QemuDisplay::Headless,
         gdb: GdbMode::Unix(&gdb_sock),

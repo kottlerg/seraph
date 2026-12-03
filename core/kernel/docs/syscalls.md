@@ -556,9 +556,9 @@ releases the pending caller (a receive refused before then leaves the binding, a
 try-once that finds no caller, which therefore leaves the reply owed; a try-once that finds one
 releases the pending caller as it binds the new one, and a bounded receive releases it before it
 waits, whether or not the wait then times out): its `SYS_IPC_CALL` returns `Interrupted`, a
-fault-blocked caller is killed as for any cancelled fault episode (for the fault of a restartable
-syscall's user copy, that syscall fails with `InvalidAddress`), and a caller blocked in an upcall
-delivery has its upcall dropped and resumes
+fault-blocked caller is killed as for any fault episode its handler's side cancels (for the fault
+of a restartable syscall's user copy, that syscall fails with `InvalidAddress`), and a caller
+blocked in an upcall delivery has its upcall dropped and resumes
 ([fault-handling.md](../../../docs/fault-handling.md#asynchronous-upcalls) § Asynchronous Upcalls).
 The binding is therefore never overwritten ([ipc-design.md](../../../docs/ipc-design.md) § The
 Call/Reply Model).
@@ -633,20 +633,21 @@ which a longer received message overwrites from word 0 (§ Calling Convention).
 3. The receive, as `SYS_IPC_RECV`, with every timeout mode. The binding was consumed in part 2, so
    the receive releases no pending caller.
 
-The reply's caller is then woken, with what is left of its turn
-([scheduler.md](scheduler.md) § Time Slice Policy): onto this thread's CPU when the receive parked,
-under the guard of a synchronous wake, and otherwise (the receive bound a queued caller, a try-once
-found none, or the receive failed) with this thread running on. A fair caller is then passed,
-whatever this thread's class: linked in the front segment of this CPU's fair queue, it runs when
-this thread blocks, and this thread does not yield. Any other caller goes by the placement rules
+The reply's caller is then woken, with what is left of its turn ([scheduler.md](scheduler.md) § Time
+Slice Policy): onto this thread's CPU when the receive parked, under the guard of a synchronous
+wake, and otherwise (the receive bound a queued caller, a try-once found none, or the receive
+failed) with this thread running on. A fair caller is then passed, whatever this thread's class:
+linked in the front segment of this CPU's fair queue, it runs when this thread blocks, and this
+thread does not yield; a fair caller pinned to another CPU is passed home instead, linked in the
+front segment of that CPU's fair queue, and that CPU displaces the fair thread it runs
+([scheduler.md](scheduler.md) § Wake Preemption). Any other caller goes by the placement rules
 ([scheduling-internals.md](scheduling-internals.md) § Target CPU selection); one placed at the tail
 of this thread's CPU, at this thread's level or above, runs before this thread returns to user mode.
 When this thread outranks an RT caller, the reply wake leaves this thread's CPU out unless the
-caller is pinned to it. A call that finds this thread parked in the receive runs it
-on the caller's CPU when that CPU queues nothing else, even when this thread outranks the caller,
-provided the caller has no hard affinity and is not in a fault delivery, since a reply sent this way
-places the caller's wake by whether the receive parks ([scheduler.md](scheduler.md) § Thread
-Assignment).
+caller is pinned to it. A call that finds this thread parked in the receive runs it on the caller's
+CPU when that CPU queues nothing else, even when this thread outranks the caller, provided the
+caller has no hard affinity and is not in a fault delivery, since a reply sent this way places the
+caller's wake by whether the receive parks ([scheduler.md](scheduler.md) § Thread Assignment).
 
 **Capability requirement:** `endpoint_cap` must have Receive rights; the reply needs the implicit
 reply capability, as for `SYS_IPC_REPLY`.
@@ -1397,6 +1398,16 @@ region. The kernel answers only through a Memory cap the caller holds, and count
 window arguments 2 and 3 name, at most `CAP_INFO_MEMORY_MAPPINGS_MAX_PAGES` (512) pages, so the
 walk stays bounded; a larger region is read window by window.
 
+`CAP_INFO_MEMORY_NODE` (21) returns, for a Memory cap, the NUMA node every byte of its region
+lies in, or `MEMORY_NODE_NONE` (`0xFFFF_FFFF`) when no one node holds it: a region across a node
+boundary, or one outside every range the firmware gives a node, as a firmware table or a boot
+module can be. Every region is in node 0 on a machine with no topology. The kernel answers from the
+region's physical span, so a split, a merge or a retype's child reports the node of the memory it
+names; the RAM caps init receives never span two nodes ([initialization.md](initialization.md) §
+Phase 7). Holding the slot suffices: the node is a placement fact of a few bits, not the address
+([cross-boundary-disclosure.md](cross-boundary-disclosure.md)). A non-Memory cap answers
+`InvalidArgument`.
+
 `CAP_INFO_MEMORY_PHYS_BASE` (8) returns, for a Memory cap, the physical address of its region's
 first byte, and answers only a holder of the Memory `Phys` right
 ([capability-model.md](../../../docs/capability-model.md#memory) § Memory): the queried cap carries
@@ -1883,7 +1894,9 @@ one batch to the next.
 
 Between two batches the call takes the interrupts pending on its CPU and then, when that CPU's
 return work holds a stop, an upcall, or a run-limit fault, or a preemption with a thread queued on
-the CPU that outranks the caller, or when the caller is marked to leave the CPU (stopped by
+the CPU that outranks the caller or with a home pass's displacement request naming the caller
+([scheduler.md](scheduler.md) § Wake Preemption, The home pass's displacement), or when the caller
+is marked to leave the CPU (stopped by
 `SYS_THREAD_STOP`, held by `SYS_ASPACE_HOLD`, or moved by a hard-affinity change;
 [scheduling-internals.md](scheduling-internals.md) § Return Work), returns the pages zeroed so far;
 the return to user mode that follows switches, stops or delivers, and deschedules a caller marked to
@@ -1892,8 +1905,11 @@ The return work is read only between batches, so every call zeroes at least one 
 that is always outranked still advances. A slice expiry does not end the call: a tick that lands in
 a window between batches refills the slice without rescheduling, as in every preemption-disabled
 window (§ `SYS_THREAD_STOP`, Latency contract). The return switches only to a thread that outranks
-the caller, so a thread at the caller's own level runs at the caller's first slice expiry with
-preemption enabled after that refill, a full slice later at the least, not when the call returns. A
+the caller, or, when a home pass displaces the caller, to the head of the CPU's front segment: the
+threads passed there, the one passed home among them, run in the order of their links before the
+caller ([scheduler.md](scheduler.md) § Run Queue Structure). Any other thread at the caller's own
+level runs at the caller's first slice expiry with preemption enabled after that refill, a full
+slice later at the least, not when the call returns. A
 batch after the first whose checks fail (a split shrank the region, a retype reached the range, the
 handle was revoked or deleted) also ends the call with the count so far, and the next call, starting
 at that batch, returns the error.
@@ -3972,16 +3988,17 @@ Query a scalar system value. Returns a single `u64` in `rax`/`a0` — no buffer 
 | # | Name | Description |
 |---|---|---|
 | 0 | `info_type` | Which value to query (see `SystemInfoType` below) |
-| 1 | `class`, `view`, `cpu` or `word` | `StackHighWater`: the stack class (`STACK_CLASS_IDLE` 0, `STACK_CLASS_THREAD` 1, `STACK_CLASS_HANDOFF` 2). `SpeculationControls`: the view (`SPECULATION_VIEW_INPUTS` 0, `SPECULATION_VIEW_SELECTED` 1, `SPECULATION_VIEW_IN_EFFECT` 2). `SmtSibling`: the CPU index. `SchedStages`: the word (`SCHED_STAGE_LOCK` 0 to `SCHED_STAGE_SWITCH` 8, `SCHED_STAGES_SWITCHES` 9, `SCHED_STAGES_RESUMES` 10, `SCHED_STAGES_ARM` 11). Ignored by every other `info_type`, for which the `shared/syscall` wrapper passes 0 |
+| 1 | `class`, `view`, `cpu`, `from` or `word` | `StackHighWater`: the stack class (`STACK_CLASS_IDLE` 0, `STACK_CLASS_THREAD` 1, `STACK_CLASS_HANDOFF` 2). `SpeculationControls`: the view (`SPECULATION_VIEW_INPUTS` 0, `SPECULATION_VIEW_SELECTED` 1, `SPECULATION_VIEW_IN_EFFECT` 2). `SmtSibling`: the CPU index. `CpuNode`: the CPU index. `NodeDistance`: the node to measure from. `SchedStages`: the word (`SCHED_STAGE_LOCK` 0 to `SCHED_STAGE_SWITCH` 8, `SCHED_STAGES_SWITCHES` 9, `SCHED_STAGES_RESUMES` 10, `SCHED_STAGES_ARM` 11). Ignored by every other `info_type`, for which the `shared/syscall` wrapper passes 0 |
+| 2 | `to` | `NodeDistance`: the node to measure to. Ignored by every other `info_type` |
 
 **Return:** `rax`/`a0`: the queried value on success; negative `SyscallError` on failure.
 
 **Capability requirement:** None.
 
 **Errors:** `InvalidArgument` (unknown `info_type`, unknown `class` for `StackHighWater`,
-unknown `view` for `SpeculationControls`, a `SmtSibling` index at or past `CpuCount`, an
-unknown `word` for `SchedStages`, or `SchedStages` from a kernel built without its
-`sched-stages` feature);
+unknown `view` for `SpeculationControls`, a `SmtSibling` index at or past `CpuCount`, an unknown
+`word` for `SchedStages`, a `CpuNode` index at or past `CpuCount`, a `NodeDistance` node at or past
+`NodeCount`, or `SchedStages` from a kernel built without its `sched-stages` feature);
 `NotSupported` (`StackHighWater` handoff class, when the kernel could not locate the handoff
 stack; `SpeculationControls` on riscv64); `InvalidState` (`IdleHalts`, when the calling
 thread has made no `IdleHalts` call, or made its previous one on another CPU).
@@ -4137,6 +4154,27 @@ pub enum SystemInfoType
     /// CPU (scheduler.md § Stage Breakdown): a kernel built without
     /// the feature answers `InvalidArgument`, as it does for an unknown word.
     SchedStages         = 17,
+
+    /// Number of NUMA nodes, at least 1. Nodes are numbered densely from 0 in
+    /// the ascending order of the firmware's own numbering (the ACPI SRAT's
+    /// proximity domains, the device tree's `numa-node-id`s), and each holds
+    /// a CPU or RAM. A machine whose firmware names no topology, or names one
+    /// the kernel refuses as malformed, is one node 0 holding every CPU and
+    /// all RAM. A fact of the machine's topology, the same for every caller,
+    /// readable by any process with no capability.
+    NodeCount           = 18,
+
+    /// The NUMA node of the CPU named in arg1, below `NodeCount`. A CPU the
+    /// firmware gives no node is on node 0. `InvalidArgument` for an index
+    /// at or past `CpuCount`.
+    CpuNode             = 19,
+
+    /// The relative distance from the NUMA node named in arg1 to the one named
+    /// in arg2, on the scale of the ACPI SLIT: 10 from a node to itself, more
+    /// between two, larger for farther. Without firmware distances, 20
+    /// between two distinct nodes. `InvalidArgument` for a node at or past
+    /// `NodeCount`.
+    NodeDistance        = 20,
 }
 ```
 
@@ -4488,8 +4526,8 @@ intact (see [capability-internals.md](capability-internals.md) § Safe Delegatio
   bounded batches or in preempt-disabled, interrupt-enabled windows, and re-check
   state between batches (see [scheduling-internals.md](scheduling-internals.md)
   § Lock Hierarchy). `SYS_MEMORY_ZERO` and `SYS_MEMORY_WRITE`, whose length the caller chooses,
-  also return between two of their batches when a thread may outrank the caller, with the pages
-  stored so far (§ `SYS_MEMORY_ZERO`, § `SYS_MEMORY_WRITE`).
+  also return between two of their batches when a thread may outrank the caller or a home pass
+  displaces it, with the pages stored so far (§ `SYS_MEMORY_ZERO`, § `SYS_MEMORY_WRITE`).
 
 - **Blocking syscalls are interruptible.** Any syscall that can block (`SYS_IPC_CALL`,
   `SYS_IPC_RECV`, `SYS_IPC_REPLY_RECV`, `SYS_NOTIFICATION_WAIT`, `SYS_EVENT_RECV`,
@@ -4541,7 +4579,7 @@ intact (see [capability-internals.md](capability-internals.md) § Safe Delegatio
 | `KLOG_READ_MAX` | 16384 | Most bytes one `SYS_KERNEL_LOG_READ` writes |
 | `KLOG_STALL_MS` | 1000 | Milliseconds an attached kernel log reader may leave a record unread, measured from its append or from the reader's last read of a new record when that came later, before the kernel writes its lines directly |
 | `PMU_CONFIGURE_MAX` | 8 | Most events one `SYS_PMU_CONFIGURE` takes |
-| `BOOT_PROTOCOL_VERSION` | 26 | Expected version in `BootInfo.version` |
+| `BOOT_PROTOCOL_VERSION` | 27 | Expected version in `BootInfo.version` |
 
 The values are those of the [`abi/syscall`](../../../abi/syscall/src/lib.rs) and
 [`abi/boot-protocol`](../../../abi/boot-protocol/src/lib.rs) crates, which are the

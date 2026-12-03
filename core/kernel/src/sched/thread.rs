@@ -1150,9 +1150,11 @@ pub struct ThreadControlBlock
     /// last Receive-right capability goes and at the endpoint's dealloc), which
     /// the park's commit orders after the write; the claimants transition a
     /// dequeued fault sender to `BlockedOnFault` (rather than `BlockedOnReply`)
-    /// or mark the [`fault_outcome`](Self::fault_outcome) `KILL`, or
-    /// `NO_RECEIVER` for the drain (the bare-field exception
-    /// of docs/coding-standards.md § Concurrency).
+    /// or stamp the [`fault_outcome`](Self::fault_outcome): the reply's
+    /// outcome for a reply, `KILL` for handler-thread destruction or a later
+    /// receive of the handler, `REDELIVER` for a stop's unlink or CAS, and
+    /// `NO_RECEIVER` for the drain (the bare-field exception of
+    /// docs/coding-standards.md § Concurrency).
     pub in_fault_delivery: bool,
 
     /// The class index of the delivery [`in_fault_delivery`](Self::in_fault_delivery)

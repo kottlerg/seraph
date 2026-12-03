@@ -65,7 +65,9 @@ pub mod memory_zero_stop;
 pub mod mmio_revoke_unmaps;
 pub mod mmio_spill_withdrawn;
 pub mod multi_caller_ipc_fifo;
+pub mod numa_topology;
 pub mod park_interrupted_stop_start;
+pub mod pinned_reply_passes;
 pub mod pmu;
 pub mod priority_preemption;
 pub mod queued_waiters_fifo;
@@ -243,6 +245,10 @@ pub fn run_all(ctx: &TestContext)
         handoff_pair_progress::run(ctx)
     );
     run_integration_test!(
+        "integration::pinned_reply_passes",
+        pinned_reply_passes::run(ctx)
+    );
+    run_integration_test!(
         "integration::direct_switch_order",
         direct_switch_order::run(ctx)
     );
@@ -252,6 +258,7 @@ pub fn run_all(ctx: &TestContext)
     );
     run_integration_test!("integration::rt_push_waiting", rt_push_waiting::run(ctx));
     run_integration_test!("integration::smt_siblings", smt_siblings::run(ctx));
+    run_integration_test!("integration::numa_topology", numa_topology::run(ctx));
     run_integration_test!(
         "integration::busy_cpu_placement",
         busy_cpu_placement::run(ctx)

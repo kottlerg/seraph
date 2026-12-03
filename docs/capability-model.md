@@ -1087,15 +1087,14 @@ kernel growth path.
 
 ### Cap introspection
 
-`SYS_CAP_INFO` is a read-only inquiry that returns runtime state for
-a held capability: tag and rights for any cap; size, available-bytes,
-retype-rights flag, physical base (to a holder of the `Phys` right only, see
-[Memory](#memory)), and the number of user mappings of its pages (for a
-window of at most 512 pages per query) for Memory caps; lifecycle state and
-exit reason for Thread caps; PT growth budget for AddressSpace caps; backed
-slot capacity, slots used, and growth budget for CSpace caps; whether the
-queried slot is the only reference to its object, for a cap of any type; plus
-two system-wide tagged-TLB diagnostic counters.
+`SYS_CAP_INFO` is a read-only inquiry that returns runtime state for a held capability: tag and
+rights for any cap; size, available-bytes, retype-rights flag, physical base (to a holder of the
+`Phys` right only, see [Memory](#memory)), the NUMA node the region lies in (or none when no one
+node holds it), and the number of user mappings of its pages (for a window of at most 512 pages per
+query) for Memory caps; lifecycle state and exit reason for Thread caps; PT growth budget for
+AddressSpace caps; backed slot capacity, slots used, and growth budget for CSpace caps; whether the
+queried slot is the only reference to its object, for a cap of any type; plus two system-wide
+tagged-TLB diagnostic counters.
 The syscall enables defensive ledger checks (e.g. memmgr can verify a
 returning cap's available-bytes), and lets receivers of a cap from a
 less-trusted source validate its shape before relying on it.

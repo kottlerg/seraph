@@ -274,7 +274,7 @@ before it launches the services that write the console through the serial driver
 | 4 | The `framebuffer` class SEND, derived from the `devmgr.class.framebuffer` publication (to resolve the framebuffer driver via `QUERY_DEVICE`) |
 | 5 | A `KernelLog` cap carrying `Read`, derived with `RIGHTS_KLOG_READ` from the `KernelLog` source svcmgr holds (to read the kernel's console lines; see [`docs/handover-protocol.md`](docs/handover-protocol.md) § Kernel log). Absent when svcmgr holds none |
 | 6 | The `timed` SEND, derived from the `timed` publication (to read the wall clock once; see [`docs/sinks.md`](docs/sinks.md) § Wall time). Absent when no recipe provides `timed` |
-| 7 | A signal-only Notification of svcmgr's, signalled once logd's console writers are open (see [`docs/handover-protocol.md`](docs/handover-protocol.md) § Startup ordering). Absent when svcmgr has none |
+| 7 | A signal-only Notification of svcmgr's, signalled with one bit per step of logd's start: its owner thread started, its console writers open, its owner's gate open (see [`docs/handover-protocol.md`](docs/handover-protocol.md) § Startup ordering). Absent when svcmgr has none |
 | 8 | A `Memory` cap carrying Map and Write over the persistent-store region, derived with `RIGHTS_MEM_MAP_RW` from the source init endows svcmgr (to keep the persistent-store ring; see [`docs/sinks.md`](docs/sinks.md) § Persistent store). Absent when the boot has no region |
 
 logd registers its death-EQ with procmgr before the handover pull, keeps the two class SENDs and its

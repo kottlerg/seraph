@@ -137,10 +137,11 @@ struct BootCaps
     /// wall clock once ([`read_wall_clock`]). Zero leaves the boot wall
     /// offset unknown.
     timed: u64,
-    /// A signal-only Notification svcmgr waits on, which logd signals once its
-    /// sinks are open ([`signal_sink_open`]): svcmgr launches the services
-    /// that write the console through the serial driver only then. Zero
-    /// signals nothing.
+    /// A signal-only Notification svcmgr waits on, which logd signals at each
+    /// step of its start ([`signal_step`]): svcmgr launches the services that
+    /// write the console through the serial driver only once the sinks are
+    /// open, and reads the step a start reached from the others. Zero signals
+    /// nothing.
     sink_open: u64,
     /// A `Memory` cap carrying Map and Write over the persistent-store
     /// region, which logd keeps its ring in ([`pstore::start`]). Zero runs
@@ -309,6 +310,7 @@ fn main() -> !
         fatal("FATAL: owner thread start failed");
         syscall::thread_exit();
     };
+    signal_step(caps.sink_open, logd_codec::sink_open::OWNER_STARTED);
     // The sinks' writers, spawned now for the same reason as the owner; they
     // ask it for entries once the gate opens. Each spawned sink's cursor is
     // its mark from here, on a restart too, where no handover install sets
@@ -343,7 +345,7 @@ fn main() -> !
         // release reached it, and holding longer would only lose the lines):
         // the sinks write the journal from here on.
         let _ = owned(open_output);
-        signal_sink_open(caps.sink_open);
+        signal_step(caps.sink_open, logd_codec::sink_open::CONSOLE_WRITERS_OPEN);
 
         let mut buf = SerialFmt::new();
         let _ = write!(
@@ -361,12 +363,18 @@ fn main() -> !
         // so the sinks write at once.
         pstore::start(caps.pstore, 0);
         let _ = owned(open_output);
-        signal_sink_open(caps.sink_open);
+        signal_step(caps.sink_open, logd_codec::sink_open::CONSOLE_WRITERS_OPEN);
         self_log("started (restart); no handover source, serving fresh");
     }
 
     let klog = start_kernel_reader(caps.kernel_log);
     owner.open(internal_send, klog);
+    signal_step(caps.sink_open, logd_codec::sink_open::GATE_OPEN);
+    // The gate's bit is the last one: the cap has no other use.
+    if caps.sink_open != 0
+    {
+        let _ = syscall::cap_delete(caps.sink_open);
+    }
     start_wall_clock_reader(caps.timed);
     let mut resync = Resync::new(caps.procmgr_death_auth_send, resync_note);
     control_loop(ws_cap, logd, &mut resync, watches, ipc_buf);
@@ -3782,18 +3790,19 @@ fn open_output(st: &mut LogdState)
 }
 
 /// Tell svcmgr, through its Notification `sink_open` (bootstrap slot 7), that
-/// the sinks are open: no init-logd writes the UART any more, so svcmgr may
-/// launch the services that write the console through the serial driver
-/// (`services/svcmgr/docs/service-definitions.md` § Serial clients). Then drop
-/// the cap, which has no other use. `0` signals nothing.
-fn signal_sink_open(sink_open: u64)
+/// this instance's start reached the step `bit` names
+/// (`logd_codec::sink_open`): its owner thread started, its console writers
+/// opened, so that no init-logd writes the UART any more and svcmgr may launch
+/// the services that write the console through the serial driver
+/// (`services/svcmgr/docs/service-definitions.md` § Serial clients), or its
+/// gate opened. `0` signals nothing.
+fn signal_step(sink_open: u64, bit: u64)
 {
     if sink_open == 0
     {
         return;
     }
-    let _ = syscall::notification_send(sink_open, logd_codec::sink_open::CONSOLE_WRITERS_OPEN);
-    let _ = syscall::cap_delete(sink_open);
+    let _ = syscall::notification_send(sink_open, bit);
 }
 
 /// How long each call of a [`write_line`] may wait for its answer.

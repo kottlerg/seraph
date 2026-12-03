@@ -57,6 +57,29 @@ const NONE: u64 = 0;
 /// of `2^i` blocks, so 64 bins sort any count of blocks a `u64` can number.
 const SORT_BINS: usize = 64;
 
+/// Call `f(base, size)` for each piece of the extent `[base, base + len)`
+/// cut at every boundary `cut` names inside it, in address order: `cut(addr)`
+/// gives the first boundary above `addr`, and one at or below `addr` or at or
+/// past the extent's end cuts nothing, so every call advances. The pieces
+/// cover the extent exactly.
+fn for_each_piece(
+    base: u64,
+    len: u64,
+    cut: &impl Fn(u64) -> Option<u64>,
+    mut f: impl FnMut(u64, u64),
+)
+{
+    // An extent of free blocks ends at an address, so it does not wrap.
+    let end = base.saturating_add(len);
+    let mut at = base;
+    while at < end
+    {
+        let next = cut(at).filter(|&b| b > at && b < end).unwrap_or(end);
+        f(at, next.saturating_sub(at));
+        at = next;
+    }
+}
+
 /// Link record written into the first bytes of every free block.
 #[repr(C)]
 pub struct FreeHeader
@@ -513,8 +536,12 @@ impl<W: PhysWindow> BuddyAllocator<W>
     }
 
     /// Drain every free block, handing the free memory to `emit` as
-    /// address-sorted, maximally coalesced extents: `emit(index, base,
-    /// size_bytes)` for each index below `capacity`.
+    /// address-sorted, maximally coalesced extents, each cut at every boundary
+    /// `cut` names inside it: `emit(index, base, size_bytes)` for each index
+    /// below `capacity`. `cut(addr)` gives the first boundary above `addr`,
+    /// or `None`; Phase 7 passes the NUMA range boundaries
+    /// (`crate::numa::next_boundary`), page-aligned, so no extent spans two
+    /// nodes ([`for_each_piece`]).
     ///
     /// Returns the number of extents emitted. Every free page leaves the
     /// allocator whatever the outcome. When the extents outnumber `capacity`,
@@ -529,16 +556,27 @@ impl<W: PhysWindow> BuddyAllocator<W>
     ///
     /// # Errors
     ///
-    /// [`DrainOverflow`] when the coalesced extents outnumber `capacity`.
+    /// [`DrainOverflow`] when the extents outnumber `capacity`.
     pub fn drain_coalesced(
         &mut self,
         capacity: usize,
+        cut: impl Fn(u64) -> Option<u64>,
         mut emit: impl FnMut(usize, u64, u64),
     ) -> Result<usize, DrainOverflow>
     {
         let sorted = self.drain_sorted();
 
         let mut extents = 0usize;
+        let mut flush = |base: u64, len: u64| {
+            for_each_piece(base, len, &cut, |at, size| {
+                if extents < capacity
+                {
+                    emit(extents, at, size);
+                }
+                // At most the free pages' count.
+                extents = extents.saturating_add(1);
+            });
+        };
         let mut current: Option<(u64, u64)> = None;
         let mut cursor = sorted;
         while cursor != NONE
@@ -557,12 +595,7 @@ impl<W: PhysWindow> BuddyAllocator<W>
                 }
                 Some((base, len)) =>
                 {
-                    if extents < capacity
-                    {
-                        emit(extents, base, len);
-                    }
-                    // At most the free blocks' count.
-                    extents = extents.saturating_add(1);
+                    flush(base, len);
                     Some((cursor, size))
                 }
                 None => Some((cursor, size)),
@@ -571,11 +604,7 @@ impl<W: PhysWindow> BuddyAllocator<W>
         }
         if let Some((base, len)) = current
         {
-            if extents < capacity
-            {
-                emit(extents, base, len);
-            }
-            extents = extents.saturating_add(1);
+            flush(base, len);
         }
 
         if extents > capacity
@@ -586,33 +615,43 @@ impl<W: PhysWindow> BuddyAllocator<W>
     }
 
     /// Number of extents [`drain_coalesced`][Self::drain_coalesced] would emit
-    /// now, leaving every free block free: the blocks are sorted by address as
-    /// the drain sorts them, the maximal runs counted, and each block pushed
-    /// back onto the free list of its order, so the same blocks stay free at
-    /// the same orders and the free page count is unchanged.
+    /// now with the same `cut`, leaving every free block free: the blocks are
+    /// sorted by address as the drain sorts them, the maximal runs cut and
+    /// counted, and each block pushed back onto the free list of its order,
+    /// so the same blocks stay free at the same orders and the free page
+    /// count is unchanged.
     ///
     /// Phase 7 sizes the `InitInfo` descriptor array from this count before
     /// it reserves the array and drains the remainder into it.
-    pub fn coalesced_extent_count(&mut self) -> usize
+    pub fn coalesced_extent_count(&mut self, cut: impl Fn(u64) -> Option<u64>) -> usize
     {
         let mut cursor = self.drain_sorted();
         let mut extents = 0usize;
-        let mut run_end = NONE;
+        let mut count = |base: u64, len: u64| {
+            // At most the free pages' count.
+            for_each_piece(base, len, &cut, |_, _| extents = extents.saturating_add(1));
+        };
+        let mut current: Option<(u64, u64)> = None;
         while cursor != NONE
         {
             // SAFETY: `cursor` heads a drained block on the sorted chain; its
             // memory has not been released to anyone.
             let header = unsafe { W::header(cursor).read() };
-            if cursor != run_end
+            let size = (PAGE_SIZE as u64) << header.order;
+            current = match current
             {
-                // At most the free blocks' count.
-                extents = extents.saturating_add(1);
-            }
-            // A block that ends at the end of the address space has no
-            // successor; NONE matches no block.
-            run_end = cursor
-                .checked_add((PAGE_SIZE as u64) << header.order)
-                .unwrap_or(NONE);
+                // As in the drain: the run ends at the block's start.
+                Some((base, len)) if base.checked_add(len) == Some(cursor) =>
+                {
+                    Some((base, len.saturating_add(size)))
+                }
+                Some((base, len)) =>
+                {
+                    count(base, len);
+                    Some((cursor, size))
+                }
+                None => Some((cursor, size)),
+            };
             #[expect(
                 clippy::cast_possible_truncation,
                 reason = "a header's order is at most MAX_ORDER"
@@ -624,6 +663,10 @@ impl<W: PhysWindow> BuddyAllocator<W>
                 self.push_block(header.order as usize, cursor);
             }
             cursor = header.next;
+        }
+        if let Some((base, len)) = current
+        {
+            count(base, len);
         }
         extents
     }
@@ -1136,7 +1179,7 @@ mod tests
 
         let mut out = [(0u64, 0u64); 8];
         let n = alloc
-            .drain_coalesced(out.len(), |i, base, size| out[i] = (base, size))
+            .drain_coalesced(out.len(), |_| None, |i, base, size| out[i] = (base, size))
             .expect("fits");
         let extents = &out[..n];
         assert!(extents.windows(2).all(|w| w[0].0 + w[0].1 < w[1].0));
@@ -1168,14 +1211,14 @@ mod tests
         unsafe { alloc.add_region(BASE + pages(200), BASE + pages(201)) };
         let free_before = alloc.free_page_count();
 
-        let counted = alloc.coalesced_extent_count();
+        let counted = alloc.coalesced_extent_count(|_| None);
         assert_eq!(alloc.free_page_count(), free_before);
         // Counting twice changes nothing.
-        assert_eq!(alloc.coalesced_extent_count(), counted);
+        assert_eq!(alloc.coalesced_extent_count(|_| None), counted);
 
         let mut out = [(0u64, 0u64); 8];
         let n = alloc
-            .drain_coalesced(out.len(), |i, base, size| out[i] = (base, size))
+            .drain_coalesced(out.len(), |_| None, |i, base, size| out[i] = (base, size))
             .expect("fits");
         assert_eq!(n, counted);
         assert_eq!(n, 3);
@@ -1207,7 +1250,7 @@ mod tests
                         BASE + pages(offset + len + 40),
                     );
                 }
-                let before = alloc.coalesced_extent_count();
+                let before = alloc.coalesced_extent_count(|_| None);
                 let Some(block) = alloc.alloc(order)
                 else
                 {
@@ -1220,14 +1263,14 @@ mod tests
                     // taken, so this buddy allocated them.
                     unsafe { alloc.free_range(block + pages(keep as u64), pages(tail)) };
                 }
-                let after = alloc.coalesced_extent_count();
+                let after = alloc.coalesced_extent_count(|_| None);
                 assert!(
                     after <= before + 2,
                     "{before} -> {after}, order {order} keep {keep}"
                 );
                 let mut out = [(0u64, 0u64); 8];
                 let n = alloc
-                    .drain_coalesced(out.len(), |i, base, size| out[i] = (base, size))
+                    .drain_coalesced(out.len(), |_| None, |i, base, size| out[i] = (base, size))
                     .expect("fits");
                 assert_eq!(n, after);
                 assert!(
@@ -1237,6 +1280,67 @@ mod tests
                 );
             }
         }
+    }
+
+    // Defect caught: a drain that hands out a RAM extent across a NUMA range
+    // boundary, so a Memory cap spans two nodes; or a count that disagrees
+    // with the cut drain, so the InitInfo array sized from it is too small.
+    #[test]
+    fn drain_cuts_every_extent_at_each_boundary_inside_it()
+    {
+        // A boundary inside a block (page 1000), one on a block edge (page
+        // 4096), one below the RAM and one above it.
+        let bounds = [
+            BASE,
+            BASE + pages(1000),
+            BASE + pages(4096),
+            BASE + pages(9000),
+        ];
+        let cut = |addr: u64| bounds.iter().copied().find(|&b| b > addr);
+        let mut alloc = Alloc::new();
+        // SAFETY: SparseWindow backs every header slot.
+        unsafe { alloc.add_region(BASE + pages(3), BASE + pages(5000)) };
+        let free_before = alloc.free_page_count() as u64;
+        let counted = alloc.coalesced_extent_count(cut);
+        let mut out = [(0u64, 0u64); 8];
+        let n = alloc
+            .drain_coalesced(out.len(), cut, |i, base, size| out[i] = (base, size))
+            .expect("fits");
+        assert_eq!(n, counted);
+        assert_eq!(
+            &out[..n],
+            [
+                (BASE + pages(3), pages(997)),
+                (BASE + pages(1000), pages(3096)),
+                (BASE + pages(4096), pages(904)),
+            ]
+        );
+        assert_eq!(
+            out[..n].iter().map(|e| e.1).sum::<u64>(),
+            pages(free_before)
+        );
+        assert!(
+            out[..n]
+                .iter()
+                .all(|&(b, s)| bounds.iter().all(|&x| x <= b || x >= b + s))
+        );
+    }
+
+    // Defect caught: a cut that names a boundary at or below the address it
+    // was asked about stalls the drain or emits an empty extent.
+    #[test]
+    fn a_boundary_at_or_below_the_address_cuts_nothing()
+    {
+        let mut alloc = Alloc::new();
+        // SAFETY: SparseWindow backs every header slot.
+        unsafe { alloc.add_region(BASE + pages(1), BASE + pages(300)) };
+        let stale = |addr: u64| Some(addr);
+        assert_eq!(alloc.coalesced_extent_count(stale), 1);
+        let mut out = [(0u64, 0u64); 2];
+        let n = alloc
+            .drain_coalesced(out.len(), stale, |i, base, size| out[i] = (base, size))
+            .expect("fits");
+        assert_eq!(&out[..n], [(BASE + pages(1), pages(299))]);
     }
 
     #[test]
@@ -1251,7 +1355,7 @@ mod tests
         unsafe { alloc.add_region(BASE + pages(4), BASE + pages(5)) };
         let mut out = [(0u64, 0u64); 2];
         assert_eq!(
-            alloc.drain_coalesced(out.len(), |i, base, size| out[i] = (base, size)),
+            alloc.drain_coalesced(out.len(), |_| None, |i, base, size| out[i] = (base, size)),
             Err(DrainOverflow { extents: 3 })
         );
         assert_eq!(out, [(BASE, pages(1)), (BASE + pages(2), pages(1))]);

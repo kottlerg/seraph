@@ -354,7 +354,7 @@ nine positional slots, carried with a presence word as
 | 4 | the `framebuffer` class SEND, derived from the `devmgr.class.framebuffer` publication (logd resolves the framebuffer driver via `QUERY_DEVICE`) |
 | 5 | a `KernelLog` cap carrying `Read`, derived with `RIGHTS_KLOG_READ` from the endowed `KernelLog` source (logd reads the kernel's console lines through it; see [logd handover protocol](../../logd/docs/handover-protocol.md#kernel-log)) |
 | 6 | the `timed` SEND, derived from the `timed` publication (logd reads the wall clock once through it; see [logd sinks](../../logd/docs/sinks.md#wall-time)) |
-| 7 | a signal-only copy of svcmgr's log-sink open Notification, derived with `RIGHTS_NTF_NOTIFY` (logd signals it once its console writers are open, then deletes it; see [Serial clients](#serial-clients)) |
+| 7 | a signal-only copy of svcmgr's log-sink open Notification, derived with `RIGHTS_NTF_NOTIFY` (logd signals one bit per step of its start, `OWNER_STARTED`, `CONSOLE_WRITERS_OPEN` and `GATE_OPEN`, then deletes it after `GATE_OPEN`; see [Serial clients](#serial-clients) and [Restart Protocol § Log sink start and emergency print](restart-protocol.md#log-sink-start-and-emergency-print)) |
 | 8 | a `Memory` cap carrying Map and Write over the persistent-store region, derived with `RIGHTS_MEM_MAP_RW` from the endowed persistent-store source (logd keeps its ring of the log in it; see [logd sinks](../../logd/docs/sinks.md#persistent-store)) |
 
 Because these slots are svcmgr-minted, `seed` and `provides` have no
@@ -779,9 +779,15 @@ holds among the deferred recipes too (`svcmgr_defs::serial_clients::defer_serial
 svcmgr creates a Notification at its start, adds it to its main wait set
 ([ipc-interface.md § Death notification](ipc-interface.md#death-notification)), and gives the log
 sink a signal-only copy in slot 7 of its round ([`log_sink`](#log_sink)) on every launch. The log
-sink signals its bit `CONSOLE_WRITERS_OPEN` (`logd_codec::sink_open`) once its writers are open and
-deletes it. svcmgr tests that bit alone (`svcmgr_defs::serial_clients::writers_open`), so a bit
-signalled for another event releases nothing. svcmgr's wait ends by one of three exits
+sink signals one bit per step of its start (`logd_codec::sink_open`): `OWNER_STARTED` once its
+owner thread has started, `CONSOLE_WRITERS_OPEN` once its writers are open, and `GATE_OPEN` once its
+owner's gate is open, then deletes it. svcmgr releases the serial clients on `CONSOLE_WRITERS_OPEN`
+alone (`svcmgr_defs::serial_clients::writers_open`), so a bit signalled for another step releases
+nothing; it reads the others to record the instance's start and to watch a restarted instance's
+gate ([restart-protocol.md § Log sink start and emergency
+print](restart-protocol.md#log-sink-start-and-emergency-print)). It clears the
+Notification before each log-sink start, and a `CONSOLE_WRITERS_OPEN` bit cleared so still releases
+the serial clients. svcmgr's wait ends by one of three exits
 (`svcmgr_defs::serial_clients::SinkOpenWait`), each logged on its own line before the serial
 clients launch:
 

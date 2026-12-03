@@ -43,7 +43,11 @@
 //!   behind by the phases before, makes the probe wait, and logd refuses a
 //!   sender within its window nothing; the waits are logged, not bounded;
 //! - both children still flooding when the probe's last call returns: they
-//!   flood until the phase closes their stdin, at most [`FLOOD_CAP`].
+//!   flood until the phase closes their stdin, which it does after that call
+//!   on every path, so a child that stopped before it failed or exited on its
+//!   own. A child whose probe dies, which fails the boot, is re-parented
+//!   (svctest is not created contained) and floods on until the boot ends,
+//!   held to its own window, so it holds back no other sender.
 //!
 //! Each probe line is numbered, `log-flood t=0 n=<n> len=<len> <payload>`, and
 //! the end line names them all, so the boot's `cargo xtask run --whole-lines
@@ -97,12 +101,6 @@ const FLOODED_GAP: Duration = Duration::from_millis(30);
 /// The flooder's threads: more threads than logd's one
 /// receive thread, a line beyond it waiting in the endpoint's queue.
 const FLOOD_THREADS: u64 = 4 + 2;
-
-/// How long a child floods at most, when the phase does not close its stdin
-/// before: past the probe's flooded calls, which take [`PROBE_CALLS`] times
-/// [`FLOODED_GAP`], 6 s, with their own time and the probe's waits on its
-/// window five times over.
-const FLOOD_CAP: Duration = Duration::from_secs(30);
 
 /// How long the probe waits, at most, for logd to write a line it took: past
 /// logd's stall bound (`SINK_STALL_MS`), after which a stalled sink holds
@@ -332,8 +330,18 @@ fn logd_flood_phase(caps: &Caps)
     std::thread::sleep(FLOOD_SETTLE);
     let fb = stop_framebuffer(caps.debug_authority);
     let flooded = probe(caps, PROBE_CALLS, FLOODED_GAP);
-    let flooding =
-        matches!(flood_child.try_wait(), Ok(None)) && matches!(resend_child.try_wait(), Ok(None));
+    let early = [
+        ("flooder", flood_child.try_wait()),
+        ("resender", resend_child.try_wait()),
+    ]
+    .into_iter()
+    .filter_map(|(role, state)| match state
+    {
+        Ok(None) => None,
+        Ok(Some(status)) => Some(format!("the {role} exited ({status})")),
+        Err(e) => Some(format!("the {role}'s state not read ({e})")),
+    })
+    .collect::<Vec<_>>();
     drop(flood_stop);
     drop(resend_stop);
     if let Some((process, threads)) = fb
@@ -378,8 +386,9 @@ fn logd_flood_phase(caps: &Caps)
         "logd_flood: the resender failed: {resender}"
     );
     assert!(
-        flooding,
-        "logd_flood: a child stopped flooding before the probe's last call; raise FLOOD_CAP"
+        early.is_empty(),
+        "logd_flood: a child stopped flooding before the probe's last call: {}",
+        early.join(", ")
     );
     assert_eq!(
         quiet.refused.saturating_add(flooded.refused),
@@ -539,11 +548,10 @@ fn watch_stdin()
     });
 }
 
-/// Whether a child flooding since `start_at` floods on: until [`STOP`] is
-/// set, for at most [`FLOOD_CAP`].
-fn flooding(start_at: Instant) -> bool
+/// Whether a child floods on: until [`STOP`] is set.
+fn flooding() -> bool
 {
-    !STOP.load(Ordering::Acquire) && start_at.elapsed() < FLOOD_CAP
+    !STOP.load(Ordering::Acquire)
 }
 
 /// The flooder: [`FLOOD_THREADS`] threads log numbered lines through
@@ -552,13 +560,12 @@ fn flooder_main() -> !
 {
     std::os::seraph::log::register_name(b"logflood");
     watch_stdin();
-    let start_at = Instant::now();
     std::thread::scope(|scope| {
         for t in 0..FLOOD_THREADS
         {
             scope.spawn(move || {
                 let mut n = 0u64;
-                while flooding(start_at)
+                while flooding()
                 {
                     std::os::seraph::log!("flood {t}.{n}");
                     n = n.saturating_add(1);
@@ -580,10 +587,9 @@ fn resender_main() -> !
     let cap = std::os::seraph::log::acquire();
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let bound = log::LOG_CALL_TIMEOUT_MS;
-    let start_at = Instant::now();
     let mut sent = 0u64;
     let mut refused = 0u64;
-    while flooding(start_at)
+    while flooding()
     {
         let line = format!("resend {sent}\n");
         let label = STREAM_BYTES | ((line.len() as u64) << 16) | level_bits(LEVEL_INFO);

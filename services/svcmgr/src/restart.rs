@@ -662,8 +662,10 @@ pub fn handle_death(
     // wait out its bound (`LOG_CALL_TIMEOUT_MS`, shared/log) and be dropped:
     // it would delay the respawn and reach no log. For the log-sink service,
     // svcmgr writes this death's lines once the new instance has started and
-    // been served its bootstrap round, and none when no instance follows,
-    // since then no receiver is left to take them.
+    // been served its bootstrap round. When no instance follows, it writes
+    // them at once with the down lines (`permanent_death_outcome`): logged
+    // while init-logd may still serve the endpoint, else printed on the
+    // serial driver.
     //
     // A line svcmgr wrote while the dead instance received nothing (one
     // that died before its owner thread started receiving, in its handover from

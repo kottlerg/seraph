@@ -47,8 +47,10 @@ const HANDOVER_ATTEMPTS_MS: u64 =
 /// The same bound times svcmgr's report of a restarted log-sink instance with
 /// no handover source whose gate is still closed (`crate::sink_watch`), where
 /// the handover the derivation above counts is not made: past it svcmgr prints
-/// a `log sink not open` line and the death's held lines on the serial driver,
-/// and a gate that opens later has the held lines logged again. A healthy
+/// a `log sink not open` line and the death's held lines on the serial driver.
+/// The held lines' log calls to the instance, which receives nothing before
+/// its gate, end within about `LOG_CALL_TIMEOUT_MS` of its round, so a gate
+/// that opens after the report logs only its open line. A healthy
 /// restarted instance opens its gate well within it (under 150 ms from its
 /// creation in CI's svctest cells, as svcmgr's open line reports).
 pub const SINK_OPEN_BOUND_MS: u64 = 2 * HANDOVER_ATTEMPTS_MS;

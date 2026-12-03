@@ -272,7 +272,11 @@ so a level change bounds a turn as it bounds a slice; a call cuts its caller's o
 way before it lends it. Every reply
 moves what is left back to the caller, as does every path that ends a call unanswered (the next
 receive, a cancel, a timed call's expiry, a dealloc, a fault redelivery), each a compare-and-swap
-on the tag, so only the holder of the caller's tag moves its turn. A turn that runs out while the
+on the tag, so only the holder of the caller's tag moves its turn. A path on the caller's side
+moves it before it claims the reply binding, since after that claim nothing keeps the server live
+([scheduling-internals.md](scheduling-internals.md#cross-cpu-tcb-ownership) § Cross-CPU TCB
+Ownership), and leaves a turn that ran out marked spent under the caller's tag, which a reply that
+still wins the binding reads as run out. A turn that runs out while the
 server works on the request leaves the server on its own slice, and the reply then sends the
 caller to the tail of its queue. A wake that links a fair thread at the tail of its queue starts a
 fresh turn there, a full quantum in its word, as a slice expiry does (`turn::start_turn`); a word
@@ -283,7 +287,7 @@ sleeps or waits for a notification does, makes its next calls on a whole turn. A
 threads that are not both fair moves no turn. What a reply gave back to a server for a call it
 made on its own turn is dropped when the server next binds a call, whose caller's turn replaces
 it; a claimant that ends a call whose turn its server has lent on to a call of its own leaves the
-server's word orphaned, so the nested reply's rest of that turn is dropped rather than credited
+server's word spent, so the nested reply's rest of that turn is dropped rather than credited
 to the server: a thread never gains a turn by lending.
 
 Slice expiry never hands the CPU to a lower RT level, nor from an RT thread to a fair one: the

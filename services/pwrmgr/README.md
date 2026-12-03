@@ -89,7 +89,9 @@ when no sink holds the log or the one that does is stalled; without the seed, on
 no answer, pwrmgr acts without the wait (`ipc::log_flush::wait` holds the steps). These three are an
 orderly end: the flush carries `ORDERLY`, so logd also clears its persistent store and the next boot
 shows none of this boot's lines, and the `SLEEP` or `RESET` pwrmgr then calls on acpid carries
-`acpid_labels::END_ORDERLY` in `data[2]`.
+`acpid_labels::END_ORDERLY` in `data[2]`. When the power-off or reset returns and the platform runs
+on, pwrmgr flushes once more with `RESUME`, so logd reopens its persistent store and a failure that
+follows is kept for the next boot.
 
 Both labels are gated by `pwrmgr_labels::SHUTDOWN_AUTHORITY` (badge bit
 `1<<63`). Calls without the bit reply `pwrmgr_errors::UNAUTHORIZED`.

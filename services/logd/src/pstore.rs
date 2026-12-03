@@ -177,8 +177,11 @@ pub struct Sink
     /// those no record holds.
     pub drops: u64,
     /// Whether an orderly end cleared the ring ([`end`]): the sink writes
-    /// nothing more of the boot, so the next boot shows none of it.
+    /// nothing more of the boot, so the next boot shows none of it, until
+    /// a resume reopens it ([`resume`]).
     pub ended: bool,
+    /// The kernel's count of this boot, under which the ring is opened.
+    boot: u64,
 }
 
 /// Map the region of `cap` (bootstrap slot 8; 0 for none), read what the
@@ -245,6 +248,7 @@ pub fn start(cap: u64, relayed_end: u64)
                 next,
                 drops: 0,
                 ended: false,
+                boot: boot_count,
             });
         }
         st.retained();
@@ -410,7 +414,8 @@ fn record_of<'a>(
 /// An orderly end of the boot (`LOG_FLUSH` with `ORDERLY`,
 /// `services/logd/docs/ipc-interface.md` § Flush barrier): clear the ring,
 /// so the next boot shows no line of this one, and write nothing more of
-/// it. A second request finds the ring cleared.
+/// it until a resume ([`resume`]). A second request finds the ring
+/// cleared.
 pub fn end(st: &mut LogdState)
 {
     if let Some(sink) = st.pstore.as_mut()
@@ -420,4 +425,25 @@ pub fn end(st: &mut LogdState)
         sink.ended = true;
         sink.next = st.table.history().next_seq();
     }
+}
+
+/// The orderly end asked for did not happen (`LOG_FLUSH` with `RESUME`):
+/// the power-off or reset returned and the boot runs on. Reopen the ring
+/// under this boot's count and write to it again every entry the history
+/// still holds, from the oldest, so a failure that follows is kept for the
+/// next boot. A sink no end cleared is left as it is.
+pub fn resume(st: &mut LogdState)
+{
+    if let Some(sink) = st.pstore.as_mut()
+        && sink.ended
+        && let Some(writer) = Writer::open(&mut sink.region, sink.boot)
+    {
+        let history = st.table.history();
+        sink.writer = writer;
+        sink.ended = false;
+        sink.next = history
+            .entry_from(0)
+            .map_or_else(|| history.next_seq(), |(seq, _)| seq);
+    }
+    write(st);
 }

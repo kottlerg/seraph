@@ -416,7 +416,7 @@ it owns, as it serves the stream labels (§ Owner thread), and calls no other
 service to answer it, so none of them waits on another service (§ Death-queue
 resync gives the deadlock a call to procmgr would risk). The wire format is
 defined in `ipc::log_query` and `ipc::log_control`. Every request carries
-`ipc::LOG_LABELS_VERSION` (9) in `data[0]`, which logd checks on every request.
+`ipc::LOG_LABELS_VERSION` (10) in `data[0]`, which logd checks on every request.
 The reply's label carries the status in bits 0-15, the reply's entry count in
 bits 16-31, and in bit 32 whether more entries follow this page:
 
@@ -841,8 +841,8 @@ does not wait inside logd: the caller asks again. The wire format is defined in 
 
 | Request word | Content |
 |---|---|
-| `data[0]` | `LOG_LABELS_VERSION` (9), checked on every request |
-| `data[1]` | flags: bit 0 (`AGAIN`) set to ask again for the token in `data[2]`, clear for a new flush; bit 1 (`ORDERLY`) set for a flush before an orderly end of the system; any other bit set: `FLUSH_INVALID` |
+| `data[0]` | `LOG_LABELS_VERSION` (10), checked on every request |
+| `data[1]` | flags: bit 0 (`AGAIN`) set to ask again for the token in `data[2]`, clear for a new flush; bit 1 (`ORDERLY`) set for a flush before an orderly end of the system; bit 2 (`RESUME`) set for one after an orderly end that did not happen; any other bit, or both `ORDERLY` and `RESUME`, set: `FLUSH_INVALID` |
 | `data[2]` | the token of an earlier answer, with `AGAIN` |
 
 The reply's label is its status:
@@ -853,7 +853,7 @@ The reply's label is its status:
 | `FLUSH_PENDING` | 1 | `data[0]`: the token; `data[1]`: the retry hint, in milliseconds |
 | `FLUSH_DENIED` | 2 | none: the badge carries no `LOG_FLUSH_AUTHORITY` |
 | `FLUSH_VERSION_MISMATCH` | 3 | none: `data[0]` is not logd's `LOG_LABELS_VERSION` |
-| `FLUSH_INVALID` | 4 | none: `data[1]` sets a bit other than `AGAIN` and `ORDERLY` |
+| `FLUSH_INVALID` | 4 | none: `data[1]` sets a bit other than `AGAIN`, `ORDERLY` and `RESUME`, or both of the last two |
 
 - **Token.** A new flush's token marks the end of the log as logd holds it when it answers: the
   `seq` the next retained entry takes (§ History). A client never reads the token. It hands it
@@ -891,6 +891,11 @@ The reply's label is its status:
   the power button orders, and acpid before a write that pwrmgr's request marks orderly
   (`acpid_labels::END_ORDERLY` in `data[2]`); pwrmgr's power-off on a core service's death, and
   every other holder's flush, set none, so the ring keeps the lines that led to them.
+- **Resume.** A request with `RESUME` (`ipc::log_flush::Flush::Resume`) says that the orderly end
+  did not happen: the power-off or reset returned. logd reopens its persistent store and writes the
+  entries its history holds to it again before it answers, so a failure that follows is kept for
+  the next boot; a store no orderly end cleared is left as it is. pwrmgr sets it when a power-off or
+  reset it marked orderly returns.
 
 ### Lines lost by decision
 

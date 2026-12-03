@@ -1927,7 +1927,8 @@ fn answer_sink_set(st: &mut LogdState, msg: &IpcMessage) -> IpcMessage
 /// Answer a `LOG_FLUSH` request (`services/logd/docs/ipc-interface.md`
 /// § Flush barrier) from the `hold` sink's cursor in the state `st`, at
 /// once, so a flush waits on nothing; one that marks an orderly end first
-/// clears the persistent store ([`pstore::end`]). `FLUSH_DENIED` for a badge
+/// clears the persistent store ([`pstore::end`]), and one that marks the
+/// end's failure reopens it ([`pstore::resume`]). `FLUSH_DENIED` for a badge
 /// without `LOG_FLUSH_AUTHORITY`.
 fn answer_flush(st: &mut LogdState, msg: &IpcMessage) -> IpcMessage
 {
@@ -1939,9 +1940,12 @@ fn answer_flush(st: &mut LogdState, msg: &IpcMessage) -> IpcMessage
     {
         Ok(request) =>
         {
-            if request.kind == Flush::OrderlyEnd
+            match request.kind
             {
-                pstore::end(st);
+                Flush::OrderlyEnd => pstore::end(st),
+                Flush::Resume => pstore::resume(st),
+                Flush::Barrier =>
+                {}
             }
             flush_answer(st, request.token).reply()
         }

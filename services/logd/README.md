@@ -148,7 +148,8 @@ under its sender's name, the first after the restart included
   served only on a SEND badged `LOG_FLUSH_AUTHORITY`, which svcmgr mints from its master-log source
   and publishes seed-only as `logd.flush`; pwrmgr and acpid wait on it before every power-off and
   reset, with `ORDERLY` before one a request or the power button orders, which also clears the
-  persistent store, and crashd before it declines a fault (see
+  persistent store, and pwrmgr with `RESUME` when such an end returns, which reopens it, and
+  crashd before it declines a fault (see
   [`docs/ipc-interface.md`](docs/ipc-interface.md) § Flush barrier).
 
 * **Per-sender slot reclamation.** logd creates an `EventQueue` and

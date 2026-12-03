@@ -37,8 +37,10 @@
 //! them, reach the serial console before the machine stops. A `SHUTDOWN`, a
 //! `REBOOT` and the power button are an orderly end, and that wait, and
 //! acpid's before its writes, asks for it: logd then clears its persistent
-//! store, so the next boot shows no previous boot. The power-off of a core
-//! death is not one, and leaves the store for the next boot to show.
+//! store, so the next boot shows no previous boot. When the power-off or
+//! reset returns, pwrmgr asks logd to reopen the store
+//! ([`orderly_end_failed`]). The power-off of a core death is not an
+//! orderly end, and leaves the store for the next boot to show.
 //!
 //! See `services/pwrmgr/README.md` for the design and future-scope
 //! sketch.
@@ -215,6 +217,7 @@ fn serve(
             {
                 drain_log(FLUSH_BOUND_MS, Flush::OrderlyEnd);
                 arch::current::shutdown(act, Flush::OrderlyEnd, ipc_buf);
+                orderly_end_failed();
             }
             // Reached here → no actuator or shutdown failed. Reply so
             // the caller does not hang on its ipc_call.
@@ -227,6 +230,7 @@ fn serve(
             {
                 drain_log(FLUSH_BOUND_MS, Flush::OrderlyEnd);
                 arch::current::reboot(act, Flush::OrderlyEnd, ipc_buf);
+                orderly_end_failed();
             }
             reply.set_status(pwrmgr_errors::INVALID_REQUEST);
         }
@@ -431,6 +435,16 @@ pub(crate) fn drain_log(bound_ms: u32, flush: Flush)
         |request, timeout| unsafe { ipc::ipc_call_timeout(cap, request, ipc_buf, timeout) }.ok(),
         |ms| std::thread::sleep(Duration::from_millis(ms)),
     );
+}
+
+/// The orderly end pwrmgr asked for did not happen: the power-off or reset
+/// returned and the platform runs on. A flush with `RESUME` tells logd to
+/// reopen its persistent store, which the orderly end's flush cleared, so a
+/// failure that follows is kept for the next boot
+/// (`services/logd/docs/sinks.md` § Persistent store, The orderly end).
+pub(crate) fn orderly_end_failed()
+{
+    drain_log(FLUSH_BOUND_MS, Flush::Resume);
 }
 
 /// Wait out [`RESET_GRACE`] after a power-off or reset request (`op`) that

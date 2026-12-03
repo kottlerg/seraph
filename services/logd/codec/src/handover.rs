@@ -120,7 +120,7 @@ pub fn unserved_reply(msg: &IpcMessage) -> IpcMessage
                 return ipc::log_flush::refusal(FLUSH_DENIED);
             }
             // init-logd holds no persistent store, so an orderly end clears
-            // nothing here.
+            // nothing here and a resume reopens nothing.
             match ipc::log_flush::decode_request(msg)
             {
                 Ok(request) => FlushAnswer::Flushed {
@@ -752,7 +752,7 @@ mod tests
         };
         use ipc::log_labels::{LOG_FLUSH, LOG_FLUSH_AUTHORITY, LOG_QUERY_AUTHORITY};
 
-        for kind in [Flush::Barrier, Flush::OrderlyEnd]
+        for kind in [Flush::Barrier, Flush::OrderlyEnd, Flush::Resume]
         {
             let reply = super::unserved_reply(&badged(request(None, kind), LOG_FLUSH_AUTHORITY));
             assert_eq!(
@@ -775,7 +775,7 @@ mod tests
         assert_eq!(FlushAnswer::decode(&reply), Err(FLUSH_VERSION_MISMATCH));
         let unknown = ipc::IpcMessage::builder(LOG_FLUSH)
             .word(0, u64::from(ipc::LOG_LABELS_VERSION))
-            .word(1, 4)
+            .word(1, 8)
             .build();
         let reply = super::unserved_reply(&badged(unknown, LOG_FLUSH_AUTHORITY));
         assert_eq!(FlushAnswer::decode(&reply), Err(FLUSH_INVALID));

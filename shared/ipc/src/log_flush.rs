@@ -8,9 +8,10 @@
 //! (`services/logd/docs/ipc-interface.md` § Flush barrier).
 //!
 //! A request carries [`LOG_LABELS_VERSION`](crate::LOG_LABELS_VERSION) in
-//! `data[0]`, two flags in `data[1]` (bit 0 set to ask again for a token,
+//! `data[0]`, three flags in `data[1]` (bit 0 set to ask again for a token,
 //! clear for a new flush; bit 1 set for a flush before an orderly end,
-//! [`Flush::OrderlyEnd`]), and that token in `data[2]`. A reply's label is its
+//! [`Flush::OrderlyEnd`]; bit 2 set for one after an orderly end that did
+//! not happen, [`Flush::Resume`]), and that token in `data[2]`. A reply's label is its
 //! status alone: [`FLUSHED`] or [`FLUSH_PENDING`] with the token in `data[0]`
 //! and, for [`FLUSH_PENDING`], the retry hint in milliseconds in `data[1]`, or
 //! a refusal with no data. The token is logd's: a client hands it back
@@ -39,7 +40,8 @@ pub const FLUSH_DENIED: u64 = 2;
 /// Reply status: `data[0]` is not the receiver's
 /// [`LOG_LABELS_VERSION`](crate::LOG_LABELS_VERSION).
 pub const FLUSH_VERSION_MISMATCH: u64 = 3;
-/// Reply status: `data[1]` sets a bit other than [`AGAIN`] and [`ORDERLY`].
+/// Reply status: `data[1]` sets a bit other than [`AGAIN`], [`ORDERLY`]
+/// and [`RESUME`], or sets both [`ORDERLY`] and [`RESUME`].
 pub const FLUSH_INVALID: u64 = 4;
 
 /// The bit of `data[1]` set in a request that asks again for the token in
@@ -48,6 +50,9 @@ pub const AGAIN: u64 = 1;
 
 /// The bit of `data[1]` set in a request of [`Flush::OrderlyEnd`].
 pub const ORDERLY: u64 = 2;
+
+/// The bit of `data[1]` set in a request of [`Flush::Resume`].
+pub const RESUME: u64 = 4;
 
 /// What a flush asks of logd beside the barrier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +66,11 @@ pub enum Flush
     /// before the request (`services/logd/docs/sinks.md` § Persistent
     /// store). Never for an end that follows a failure.
     OrderlyEnd,
+    /// The barrier after an orderly end that did not happen: the power-off
+    /// or reset returned and the system runs on. logd reopens its
+    /// persistent store and writes the boot to it again, so a later failure
+    /// is kept for the next boot.
+    Resume,
 }
 
 /// A [`LOG_FLUSH`] request as logd reads it ([`decode_request`]).
@@ -83,14 +93,15 @@ pub fn request(token: Option<u64>, kind: Flush) -> IpcMessage
         Some(t) => (AGAIN, t),
         None => (0, 0),
     };
-    let orderly = match kind
+    let end = match kind
     {
         Flush::Barrier => 0,
         Flush::OrderlyEnd => ORDERLY,
+        Flush::Resume => RESUME,
     };
     IpcMessage::builder(LOG_FLUSH)
         .word(0, u64::from(LOG_LABELS_VERSION))
-        .word(1, again | orderly)
+        .word(1, again | end)
         .word(2, token)
         .build()
 }
@@ -99,7 +110,8 @@ pub fn request(token: Option<u64>, kind: Flush) -> IpcMessage
 ///
 /// # Errors
 /// [`FLUSH_VERSION_MISMATCH`] for another version, [`FLUSH_INVALID`] for a
-/// `data[1]` that sets a bit other than [`AGAIN`] and [`ORDERLY`].
+/// `data[1]` that sets a bit other than [`AGAIN`], [`ORDERLY`] and
+/// [`RESUME`], or both of the last two.
 pub fn decode_request(msg: &IpcMessage) -> Result<FlushRequest, u64>
 {
     if msg.word(0) != u64::from(LOG_LABELS_VERSION)
@@ -107,20 +119,20 @@ pub fn decode_request(msg: &IpcMessage) -> Result<FlushRequest, u64>
         return Err(FLUSH_VERSION_MISMATCH);
     }
     let flags = msg.word(1);
-    if flags & !(AGAIN | ORDERLY) != 0
+    if flags & !(AGAIN | ORDERLY | RESUME) != 0
     {
         return Err(FLUSH_INVALID);
     }
+    let kind = match flags & (ORDERLY | RESUME)
+    {
+        0 => Flush::Barrier,
+        ORDERLY => Flush::OrderlyEnd,
+        RESUME => Flush::Resume,
+        _ => return Err(FLUSH_INVALID),
+    };
     Ok(FlushRequest {
         token: (flags & AGAIN != 0).then(|| msg.word(2)),
-        kind: if flags & ORDERLY == 0
-        {
-            Flush::Barrier
-        }
-        else
-        {
-            Flush::OrderlyEnd
-        },
+        kind,
     })
 }
 
@@ -326,7 +338,7 @@ mod tests
         assert_eq!(start.label, LOG_FLUSH);
         for token in [None, Some(0), Some(u64::MAX)]
         {
-            for kind in [Flush::Barrier, Flush::OrderlyEnd]
+            for kind in [Flush::Barrier, Flush::OrderlyEnd, Flush::Resume]
             {
                 assert_eq!(
                     decode_request(&request(token, kind)),
@@ -360,6 +372,33 @@ mod tests
         );
         assert_eq!(request(Some(5), Flush::Barrier).word(1), AGAIN);
         assert_eq!(request(None, Flush::OrderlyEnd).word(1), ORDERLY);
+        assert_eq!(request(None, Flush::Resume).word(1), RESUME);
+    }
+
+    // Defect caught: a resume read as an orderly end, which would clear the
+    // store the request asks to reopen, or a request asking both read as
+    // either.
+    #[test]
+    fn the_resume_flag_is_its_own_bit_and_excludes_orderly()
+    {
+        let flagged = |flags| {
+            IpcMessage::builder(LOG_FLUSH)
+                .word(0, u64::from(LOG_LABELS_VERSION))
+                .word(1, flags)
+                .word(2, 3)
+                .build()
+        };
+        assert_eq!(
+            decode_request(&flagged(RESUME | AGAIN)),
+            Ok(FlushRequest {
+                token: Some(3),
+                kind: Flush::Resume
+            })
+        );
+        assert_eq!(
+            decode_request(&flagged(ORDERLY | RESUME)),
+            Err(FLUSH_INVALID)
+        );
     }
 
     #[test]
@@ -371,7 +410,7 @@ mod tests
         assert_eq!(decode_request(&msg), Err(FLUSH_VERSION_MISMATCH));
         let msg = IpcMessage::builder(LOG_FLUSH)
             .word(0, u64::from(LOG_LABELS_VERSION))
-            .word(1, 4)
+            .word(1, 8)
             .build();
         assert_eq!(decode_request(&msg), Err(FLUSH_INVALID));
         let msg = IpcMessage::builder(LOG_FLUSH)

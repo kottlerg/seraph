@@ -389,6 +389,7 @@ fn events(act: &Actuator)
                     std::os::seraph::log!("power button: shutting down");
                     crate::drain_log(crate::FLUSH_BOUND_MS, Flush::OrderlyEnd);
                     shutdown(act, Flush::OrderlyEnd, ipc_buf);
+                    crate::orderly_end_failed();
                 }
             }
             Ok(reply) if reply.label == acpid_errors::SUPERSEDED =>
@@ -418,7 +419,9 @@ fn call(act: &Actuator, label: u64, arg: u64, flush: Flush, op: &str, ipc_buf: *
     let end = match flush
     {
         Flush::OrderlyEnd => acpid_labels::END_ORDERLY,
-        Flush::Barrier => acpid_labels::END_ABRUPT,
+        // A resume follows an end and asks for none; any end it would name
+        // is not orderly.
+        Flush::Barrier | Flush::Resume => acpid_labels::END_ABRUPT,
     };
     let msg = IpcMessage::builder(label)
         .word(0, u64::from(ipc::ACPID_LABELS_VERSION))

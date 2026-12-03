@@ -638,9 +638,12 @@ that ended as it was asked to. The service asks with the flag `ORDERLY` on its l
 ([ipc-interface.md](ipc-interface.md) § Flush barrier): pwrmgr before the power-off or reset a
 `SHUTDOWN` or `REBOOT` request or the power button orders, and on x86-64 acpid, which pwrmgr asks to
 end the machine, before its write of the sleep or reset register for such an end. logd clears the
-ring once per instance and writes nothing more of the boot to it. pwrmgr's power-off on a core
-service's death is no orderly end: its flush carries no flag, and the ring keeps the lines that led
-to the death.
+ring once per instance and writes nothing more of the boot to it, until the end is known to have
+failed. When the power-off or reset returns and the platform runs on, pwrmgr flushes once more
+with the flag `RESUME`: logd reopens the ring under this boot's count and writes to it again every
+entry its history still holds, from the oldest, so a failure that follows is kept for the next
+boot. pwrmgr's power-off on a core service's death is no orderly end: its flush carries no flag,
+and the ring keeps the lines that led to the death.
 
 ### The next boot
 

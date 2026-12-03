@@ -2099,25 +2099,24 @@ pub(crate) fn list_reply_round_trip_holds(reply: &IpcMessage)
 
 /// [`decode_request`] refuses another version, reads a new flush for a
 /// `data[1]` whose bit 0 is clear and the token in `data[2]` for one whose
-/// bit 0 is set, an orderly end for one whose bit 1 is set, and refuses a
-/// `data[1]` with any other bit set; the request [`request`] builds reads
-/// the same.
+/// bit 0 is set, an orderly end for one whose bit 1 is set and a resume for
+/// one whose bit 2 is set, and refuses a `data[1]` with any other bit set,
+/// or with both bits 1 and 2; the request [`request`] builds reads the same.
 pub(crate) fn flush_request_holds(msg: &IpcMessage)
 {
     let flags = word_of(msg, 1);
-    let kind = if flags & 2 == 0
+    let kind = match flags & 6
     {
-        Flush::Barrier
-    }
-    else
-    {
-        Flush::OrderlyEnd
+        0 => Some(Flush::Barrier),
+        2 => Some(Flush::OrderlyEnd),
+        4 => Some(Flush::Resume),
+        _ => None,
     };
     let token = (flags & 1 == 1).then(|| word_of(msg, 2));
-    let expected = match (word_of(msg, 0) == VERSION, flags)
+    let expected = match (word_of(msg, 0) == VERSION, kind)
     {
         (false, _) => Err(FLUSH_VERSION_MISMATCH),
-        (true, 0..=3) => Ok(FlushRequest { token, kind }),
+        (true, Some(kind)) if flags <= 7 => Ok(FlushRequest { token, kind }),
         (true, _) => Err(FLUSH_INVALID),
     };
     assert_eq!(
@@ -3243,6 +3242,10 @@ mod tests
         assert!(reaches(&|m, _| flush::decode_request(m)
             .is_ok_and(
                 |r| r.token == Some(word_of(m, 2)) && r.kind == flush::Flush::OrderlyEnd
+            )));
+        assert!(reaches(&|m, _| flush::decode_request(m)
+            .is_ok_and(
+                |r| r.token == Some(word_of(m, 2)) && r.kind == flush::Flush::Resume
             )));
         assert!(reaches(&|m, _| matches!(
             FlushAnswer::decode(m),

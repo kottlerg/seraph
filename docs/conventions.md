@@ -675,9 +675,11 @@ commit, so a pull request started while that run goes on is not charged its chan
 or cancelled run took that change in and failed, so it is charged then. A push to `master` takes the
 newest commit whose run passed, so `master`'s own runs prove every commit between them. A cell that
 a red or cancelled `master` run left unproven therefore stays owed by every later run until a run
-proves it, and one that a run left unproven when it failed after a pull request's run selected its
-cells is proved again before that pull request merges (above). When no such commit is found, or the
-runs cannot be read, every cell is owed.
+proves it. One that a run left unproven when it failed after a pull request's run selected its cells
+is proved again before that pull request merges when the failure came first (above). When the pull
+request merged into the batch while that run went on, it is proved by the next run of `master` that
+passes, and nothing else merges before that run. When no such commit is found, or the runs cannot
+be read, every cell is owed.
 
 `host-tests` runs on every change. The `kani` jobs prove the crates the change can affect, one job
 per crate or per shard of a crate, and `fuzz` runs when the change can affect a crate it fuzzes, its

@@ -187,6 +187,36 @@ pub unsafe fn watch_class(class_send: u64, ipc_buf: *mut u64)
     watch_reply(&reply)
 }
 
+/// [`watch_class`] bounded by `timeout_ms` milliseconds ([`ipc_call_timeout`]).
+/// Logs nothing. devmgr may still register a watch whose reply came after the
+/// bound; its Notification then reaches no one.
+///
+/// # Safety
+/// `ipc_buf` must point to the calling thread's registered IPC buffer page.
+///
+/// # Errors
+/// As [`watch_class`], and [`ClassCallError::Call`] with `WouldBlock` when
+/// the bound passes with no answer.
+#[expect(
+    clippy::large_stack_frames,
+    reason = "the request and reply `IpcMessage`s (568 B each) and the builder's copy; on its \
+              caller's stack, 32 KiB at the smallest (a std process's main thread)"
+)]
+pub unsafe fn watch_class_timeout(
+    class_send: u64,
+    ipc_buf: *mut u64,
+    timeout_ms: u32,
+) -> Result<ClassWatch, ClassCallError>
+{
+    let request = IpcMessage::builder(devmgr_labels::WATCH_CLASS)
+        .word(0, u64::from(DEVMGR_LABELS_VERSION))
+        .build();
+    // SAFETY: the caller guarantees `ipc_buf` is the registered IPC buffer.
+    let reply = unsafe { ipc_call_timeout(class_send, &request, ipc_buf, timeout_ms) }
+        .map_err(ClassCallError::Call)?;
+    watch_reply(&reply)
+}
+
 /// The watch a [`devmgr_labels::WATCH_CLASS`] reply gives: its cap and the
 /// ordinals in its `data[0]` when the reply is `SUCCESS` with a cap; as
 /// [`class_call_cap`] otherwise.
@@ -367,6 +397,37 @@ pub unsafe fn first_device_from(
     // SAFETY: the caller guarantees `ipc_buf` is the registered IPC buffer.
     first_live_from(start, |ordinal| unsafe {
         query_device(class_send, ordinal, ipc_buf)
+    })
+}
+
+/// [`first_device_from`] with each `QUERY_DEVICE` bounded by the
+/// milliseconds `timeout_ms` gives before it ([`query_device_timeout`]): a
+/// caller bounds the whole walk so, giving the time left to its deadline.
+/// `None` ends the walk before the call, the deadline passed. Logs nothing.
+///
+/// # Safety
+/// `ipc_buf` must point to the calling thread's registered IPC buffer page.
+///
+/// # Errors
+/// As [`first_device_from`], and [`ClassCallError::Call`] with `WouldBlock`
+/// when a call's bound passes with no answer or `timeout_ms` gives `None`.
+pub unsafe fn first_device_from_within(
+    class_send: u64,
+    start: u64,
+    ipc_buf: *mut u64,
+    mut timeout_ms: impl FnMut() -> Option<u32>,
+) -> Result<(u64, u64), ClassCallError>
+{
+    first_live_from(start, |ordinal| {
+        let Some(ms) = timeout_ms()
+        else
+        {
+            return Err(ClassCallError::Call(
+                syscall_abi::SyscallError::WouldBlock as i64,
+            ));
+        };
+        // SAFETY: the caller guarantees `ipc_buf` is the registered IPC buffer.
+        unsafe { query_device_timeout(class_send, ordinal, ipc_buf, ms) }
     })
 }
 

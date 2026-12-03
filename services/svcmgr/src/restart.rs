@@ -27,13 +27,16 @@ use crate::definitions::launch::{
 };
 use crate::definitions::{build_blob, cwd_rights};
 use crate::service::{POLICY_ALWAYS, POLICY_ON_FAILURE, RestartRecipe, ServiceEntry};
-use ipc::bootstrap::ServeFailure;
+use ipc::bootstrap::{RoundEnd, ServeFailure};
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
 use std::os::seraph::process::ArgvEnvCap;
 use svcmgr_defs::DeathTag;
-use svcmgr_defs::held_lines::{Down, HeldLines, Line, Service};
+use svcmgr_defs::held_lines::{Down, HeldLines, Line, Service, SinkHeld};
 use svcmgr_defs::memory_wait::{CreateFailure, MemoryWait, MemoryWaits, Refused, Retry, WaitPath};
-use svcmgr_defs::sink_watch::{Kind, SinkStart};
+use svcmgr_defs::sink_watch::{
+    Destroy, Hang, HungLine, KillLines, Killed, Kind, SINK_DESTROY_BOUND_MS, SinkStart, kill_lines,
+    not_destroyed_lines,
+};
 use syscall_abi::SyscallError;
 
 /// Outcome of [`handle_death`], routed by the caller (`dispatch_deaths`
@@ -567,9 +570,20 @@ pub struct RestartCtx
     /// cleared when its death is routed. `None` while no instance runs.
     pub sink_start: core::cell::Cell<Option<SinkStart>>,
     /// The held lines of the log-sink death the running instance restarted,
-    /// which the report of an instance that does not open its gate prints
-    /// (`crate::emergency`). `None` for a first launch.
-    pub sink_held: core::cell::Cell<Option<HeldLines>>,
+    /// until svcmgr logs them, or prints them on the serial driver
+    /// (`crate::emergency`) at the report of an instance that does not open
+    /// its gate, at its kill, or at its death ([`SinkHeld`]). `None` for a
+    /// first launch.
+    pub sink_held: core::cell::Cell<Option<SinkHeld>>,
+    /// The hang of the log-sink instance svcmgr killed last
+    /// ([`kill_hung_sink`]), until the held lines that name it are written
+    /// or printed (`HeldLines::hang`). `None` when no kill waits for them.
+    pub sink_hang: core::cell::Cell<Option<Hang>>,
+    /// How the lines of that kill are written
+    /// (`svcmgr_defs::sink_watch::kill_lines`): set with [`Self::sink_hang`]
+    /// by [`kill_hung_sink`], and read when its destroy is not made or not
+    /// answered and the log sink ends down ([`permanent_death_outcome`]).
+    pub sink_kill_lines: core::cell::Cell<KillLines>,
     /// The open Notification carried the console writers' bit when svcmgr
     /// cleared it before a log-sink instance's start
     /// ([`RestartCtx::clear_sink_open`]): the main loop passes it to the
@@ -681,8 +695,10 @@ pub fn handle_death(
     // wait for the new instance as any first line would.
     let lines = if matches!(recipe, Some(r) if r.log_sink)
     {
-        // The dead instance's start record goes with it.
+        // The dead instance's start record goes with it, and the lines it
+        // owed, which no receiver will take, are printed.
         ctx.sink_start.set(None);
+        print_owed_lines(svc, ctx, registry);
         DeathLines::Held
     }
     else
@@ -696,7 +712,8 @@ pub fn handle_death(
     let mut exit_reason = exit_reason;
     let mut bootstrap_deaths: u32 = waited.map_or(0, |w| w.bootstrap_deaths.saturating_add(1));
     let wait_report = waited.map(|w| w.waited());
-    loop
+    // The held lines of the instance that lived through its bootstrap.
+    let held = loop
     {
         if lines == DeathLines::Written
         {
@@ -704,6 +721,7 @@ pub fn handle_death(
         }
 
         let held = HeldLines {
+            hang: ctx.sink_hang.get(),
             routed_reason,
             bootstrap_deaths,
             last_reason: exit_reason,
@@ -711,9 +729,7 @@ pub fn handle_death(
         };
         if let Err(down) = should_restart(svc, exit_reason, lines)
         {
-            svc.active = false;
-            release_instance(svc, ctx);
-            return permanent_death_outcome(svc, ctx, registry, lines, held, down);
+            return end_down(svc, ctx, registry, lines, held, down);
         }
 
         if lines == DeathLines::Written
@@ -725,11 +741,15 @@ pub fn handle_death(
         }
 
         let respawn = restart_process(svc, ctx, tag.slot, recipe, registry);
+        if let Respawn::NotDestroyed(down) = respawn
+        {
+            return end_down(svc, ctx, registry, lines, held, down);
+        }
         if let Respawn::Failed(failure) = respawn
         {
             svc.active = false;
-            let refused = Refused::Decided { exit_reason };
-            let Some(mut wait) = refused_create(ctx, refused, failure, recipe)
+            let Some(mut wait) =
+                refused_create(ctx, Refused::Decided { exit_reason }, failure, recipe)
             else
             {
                 if failure == CreateFailure::OutOfMemory
@@ -764,7 +784,7 @@ pub fn handle_death(
         let Respawn::DiedInBootstrap(reason) = respawn
         else
         {
-            break;
+            break held;
         };
         if lines == DeathLines::Written
         {
@@ -772,22 +792,16 @@ pub fn handle_death(
         }
         bootstrap_deaths = bootstrap_deaths.saturating_add(1);
         exit_reason = reason;
-    }
+    };
 
     if lines == DeathLines::Held
     {
-        write_held_lines(
-            svc,
-            ctx,
-            HeldLines {
-                routed_reason,
-                bootstrap_deaths,
-                last_reason: exit_reason,
-                waited: wait_report,
-            },
-        );
+        write_held_lines(svc, ctx, held);
     }
-    std::os::seraph::log!("service restarted: {}", svc.name_str());
+    else
+    {
+        std::os::seraph::log!("service restarted: {}", svc.name_str());
+    }
     DeathOutcome::Restarted
 }
 
@@ -832,8 +846,22 @@ pub fn retry_memory_wait(
             svc.name_str()
         );
     }
+    // The held lines of the death the wait restarts, with what the wait
+    // reports of itself.
+    let held = |waited| HeldLines {
+        hang: ctx.sink_hang.get(),
+        routed_reason: wait.exit_reason,
+        bootstrap_deaths: wait.bootstrap_deaths,
+        last_reason: wait.last_exit_reason,
+        waited: Some(waited),
+    };
     match restart_process(svc, ctx, slot, recipe, registry)
     {
+        Respawn::NotDestroyed(down) =>
+        {
+            let held = held(wait.waited());
+            Some(end_down(svc, ctx, registry, lines, held, down))
+        }
         Respawn::Failed(failure) =>
         {
             let refused = Refused::Retried { wait, retry };
@@ -850,12 +878,7 @@ pub fn retry_memory_wait(
                     svcmgr_defs::memory_wait::MEMORY_RETRY_LIMIT
                 );
             }
-            let held = HeldLines {
-                routed_reason: wait.exit_reason,
-                bootstrap_deaths: wait.bootstrap_deaths,
-                last_reason: wait.last_exit_reason,
-                waited: Some(wait.retried(retry).waited()),
-            };
+            let held = held(wait.retried(retry).waited());
             Some(permanent_death_outcome(
                 svc,
                 ctx,
@@ -871,18 +894,12 @@ pub fn retry_memory_wait(
             svc.restart_count = svc.restart_count.saturating_add(1);
             if lines == DeathLines::Held
             {
-                write_held_lines(
-                    svc,
-                    ctx,
-                    HeldLines {
-                        routed_reason: wait.exit_reason,
-                        bootstrap_deaths: wait.bootstrap_deaths,
-                        last_reason: wait.last_exit_reason,
-                        waited: Some(wait.waited()),
-                    },
-                );
+                write_held_lines(svc, ctx, held(wait.waited()));
             }
-            std::os::seraph::log!("service restarted: {}", svc.name_str());
+            else
+            {
+                std::os::seraph::log!("service restarted: {}", svc.name_str());
+            }
             Some(DeathOutcome::Restarted)
         }
         Respawn::DiedInBootstrap(reason) =>
@@ -960,20 +977,64 @@ enum DeathLines
     Held,
 }
 
-/// Write the log sink's held lines once its next instance runs
-/// ([`DeathLines::Held`]): tell the log client that the receiver restarted,
-/// since it last timed out on the dead instance and must wait for this one as
-/// for a first line, then the lines of `held` (`HeldLines::restarted`), the
-/// restart's attempt last. `held` is kept for the report of an instance that
-/// does not open its gate ([`RestartCtx::sink_held`]).
+/// Hold the log sink's lines once its next instance runs
+/// ([`DeathLines::Held`]) until a receiver takes them ([`SinkHeld`]): log them
+/// now when the log endpoint has one while the instance starts
+/// (`Kind::receives_before_gate`), and otherwise keep them owed
+/// ([`RestartCtx::sink_held`]) for svcmgr to log at the instance's gate
+/// (`crate::sink_steps`) or print first.
 fn write_held_lines(svc: &ServiceEntry, ctx: &RestartCtx, held: HeldLines)
 {
-    ctx.sink_held.set(Some(held));
+    ctx.sink_hang.set(None);
+    let mut owed = SinkHeld::new(held, svc.restart_count);
+    if ctx
+        .sink_start
+        .get()
+        .is_none_or(|start| start.kind().receives_before_gate())
+    {
+        log_held(svc.name_str(), &mut owed);
+    }
+    ctx.sink_held.set(Some(owed));
+}
+
+/// Log the log sink's held lines when they are still owed ([`SinkHeld::take`]):
+/// tell the log client that the receiver restarted, since it last timed out
+/// on the dead instance and must wait for this one as for a first line, then
+/// the lines (`HeldLines::restarted`), the restart's attempt and the restart
+/// last.
+pub(crate) fn log_held(service: &str, held: &mut SinkHeld)
+{
+    let Some((lines, attempt)) = held.take()
+    else
+    {
+        return;
+    };
     std::os::seraph::log::receiver_restarted();
-    for line in held.restarted(svc.name_str(), svc.restart_count)
+    for line in lines.restarted(service, attempt)
     {
         log_line(&line);
     }
+    std::os::seraph::log!("service restarted: {service}");
+}
+
+/// Print on the serial driver the held lines the log sink's instance owed
+/// when it died before its gate ([`SinkHeld`]): owed only by an instance
+/// with no handover source, so init was reaped and svcmgr is the UART's
+/// writer (`crate::emergency`).
+fn print_owed_lines(svc: &ServiceEntry, ctx: &RestartCtx, registry: &mut registry::Registry)
+{
+    let Some(mut held) = ctx.sink_held.get()
+    else
+    {
+        return;
+    };
+    let Some((lines, _)) = held.take()
+    else
+    {
+        return;
+    };
+    ctx.sink_held.set(Some(held));
+    crate::emergency::print(registry, ctx.ipc_buf, lines.died(svc.name_str()));
 }
 
 /// Log the death of `svc` and its exit reason.
@@ -1012,7 +1073,10 @@ pub(crate) fn log_line(line: &Line<'_>)
 /// (`svcmgr_defs::log_sink_handover_owed`), since init-logd may still serve
 /// the log endpoint and is then the UART's only userspace writer; otherwise
 /// no log sink will take a line, and it prints them on the serial driver
-/// itself (`crate::emergency`).
+/// itself (`crate::emergency`). After a kill whose destroy procmgr did not
+/// answer or refused (`Down::NotDestroyed`) it asks procmgr nothing: it
+/// writes them as the kill's lines say
+/// (`svcmgr_defs::sink_watch::not_destroyed_lines`).
 fn permanent_death_outcome(
     svc: &ServiceEntry,
     ctx: &RestartCtx,
@@ -1022,19 +1086,38 @@ fn permanent_death_outcome(
     down: Down,
 ) -> DeathOutcome
 {
-    match lines
+    if lines == DeathLines::Held
     {
-        DeathLines::Written => log_line(&down.last_line(service_of(svc))),
-        DeathLines::Held if svcmgr_defs::log_sink_handover_owed(init_reaped(ctx)) =>
+        ctx.sink_hang.set(None);
+    }
+    let held_lines = || held.down(service_of(svc), down);
+    match (lines, down)
+    {
+        (DeathLines::Written, _) => log_line(&down.last_line(service_of(svc))),
+        // A procmgr that did not destroy a hung log-sink instance is not
+        // called again, so the lines go as the kill's say
+        // (`svcmgr_defs::sink_watch::not_destroyed_lines`), with no question
+        // to procmgr.
+        (DeathLines::Held, Down::NotDestroyed { .. }) =>
         {
-            for line in held.down(service_of(svc), down)
+            crate::emergency::write(
+                not_destroyed_lines(ctx.sink_kill_lines.get()),
+                registry,
+                ctx.ipc_buf,
+                held_lines(),
+            );
+        }
+        (DeathLines::Held, Down::Policy | Down::NoPath | Down::BudgetSpent | Down::GivenUp)
+            if svcmgr_defs::log_sink_handover_owed(init_reaped(ctx)) =>
+        {
+            for line in held_lines()
             {
                 log_line(&line);
             }
         }
-        DeathLines::Held =>
+        (DeathLines::Held, Down::Policy | Down::NoPath | Down::BudgetSpent | Down::GivenUp) =>
         {
-            crate::emergency::print(registry, ctx.ipc_buf, held.down(service_of(svc), down));
+            crate::emergency::print(registry, ctx.ipc_buf, held_lines());
         }
     }
     if svc.system_critical
@@ -1113,6 +1196,11 @@ enum Respawn
     /// refused the create for want of memory, [`CreateFailure::Other`] for
     /// every other step.
     Failed(CreateFailure),
+    /// A log-sink instance hung before its bootstrap request and procmgr did
+    /// not destroy it ([`kill_hung_sink`]): the log sink ends down with no
+    /// further call to procmgr. The entry names the instance, whose process
+    /// handle is released.
+    NotDestroyed(Down),
 }
 
 /// Release svcmgr's hold on the dead instance of `svc`: reclaim its kernel
@@ -1151,6 +1239,133 @@ fn release_instance(svc: &mut ServiceEntry, ctx: &RestartCtx)
             *cap = 0;
         }
     }
+}
+
+/// Whether svcmgr may call procmgr, as far as the caller knows: memmgr and
+/// procmgr are alive (`substrate_alive` in `main.rs`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Procmgr
+{
+    Callable,
+    Down,
+}
+
+/// Kill a log-sink instance of service `name`, started as `start`, that hung
+/// before its bootstrap request, while svcmgr's round waited for it: write
+/// the hang first, since the destroy takes the instance's retained lines with
+/// it, then destroy it ([`kill_hung_sink`]). The hang is logged when the
+/// instance has a handover source, since init-logd then serves the log
+/// endpoint outside the window `kill_lines` names, in which the line is
+/// dropped once its bound is spent; it is printed on the serial driver
+/// otherwise (`crate::emergency`), since no log sink takes svcmgr's lines.
+/// procmgr has just answered the instance's create and start.
+pub(crate) fn kill_hung_round(
+    name: &str,
+    start: SinkStart,
+    process_handle: &mut u64,
+    ctx: &RestartCtx,
+    registry: &mut registry::Registry,
+) -> Killed
+{
+    let hang = start.hang(crate::now_ns());
+    let lines = kill_lines(start.kind(), hang.reached);
+    let line = Line::Hung(HungLine {
+        service: name,
+        hang,
+    });
+    crate::emergency::write(lines, registry, ctx.ipc_buf, [line]);
+    kill_hung_sink(process_handle, Procmgr::Callable, ctx, hang, lines)
+}
+
+/// Kill a hung log-sink instance whose process handle is `process_handle`:
+/// `DESTROY_PROCESS` bounded by [`SINK_DESTROY_BOUND_MS`], made only when
+/// procmgr is [`Procmgr::Callable`] and the handle is held. The handle is deleted and zeroed whatever the outcome, so no later
+/// release destroys the instance again, and `hang`, with the destroy's time
+/// when procmgr answered, is kept for the held lines
+/// ([`RestartCtx::sink_hang`]), with `lines`, how the caller wrote the
+/// hang ([`RestartCtx::sink_kill_lines`]). Returns what follows (`Destroy::killed`):
+/// the death to route, or the log sink down. The caller has printed the hang
+/// first, since the destroy takes the instance's retained lines with it.
+pub(crate) fn kill_hung_sink(
+    process_handle: &mut u64,
+    procmgr: Procmgr,
+    ctx: &RestartCtx,
+    hang: Hang,
+    lines: KillLines,
+) -> Killed
+{
+    let started_ns = crate::now_ns();
+    let call = (procmgr == Procmgr::Callable && *process_handle != 0).then(|| {
+        let destroy = IpcMessage::new(procmgr_labels::DESTROY_PROCESS);
+        // SAFETY: ctx.ipc_buf is the registered IPC buffer.
+        unsafe {
+            ipc::ipc_call_timeout(
+                *process_handle,
+                &destroy,
+                ctx.ipc_buf,
+                SINK_DESTROY_BOUND_MS,
+            )
+        }
+        .map(|reply| reply.label)
+    });
+    if *process_handle != 0
+    {
+        let _ = syscall::cap_delete(*process_handle);
+        *process_handle = 0;
+    }
+    let destroy = Destroy::read(call);
+    let destroy_ms = (destroy == Destroy::Answered).then(|| {
+        crate::now_ns()
+            .saturating_sub(started_ns)
+            .div_ceil(1_000_000)
+    });
+    ctx.sink_hang.set(Some(Hang { destroy_ms, ..hang }));
+    ctx.sink_kill_lines.set(lines);
+    destroy.killed()
+}
+
+/// End the log sink down after a kill procmgr did not answer or refused
+/// ([`kill_hung_sink`]): the entry inactive, its instance released with no
+/// call to procmgr (its process handle is already released), and the held
+/// lines of the kill, its hang first, written with `down`'s as the kill's
+/// lines say ([`permanent_death_outcome`]).
+pub(crate) fn hung_sink_down(
+    svc: &mut ServiceEntry,
+    ctx: &RestartCtx,
+    registry: &mut registry::Registry,
+    down: Down,
+) -> DeathOutcome
+{
+    let held = HeldLines {
+        hang: None,
+        routed_reason: syscall_abi::EXIT_KILLED,
+        bootstrap_deaths: 0,
+        last_reason: syscall_abi::EXIT_KILLED,
+        waited: None,
+    };
+    end_down(svc, ctx, registry, DeathLines::Held, held, down)
+}
+
+/// End `svc` down for good for `down`: the entry inactive, its instance
+/// released ([`release_instance`]), and its lines and outcome
+/// ([`permanent_death_outcome`]), the held ones naming the hang of the
+/// instance svcmgr killed since `held` was taken, if it did.
+fn end_down(
+    svc: &mut ServiceEntry,
+    ctx: &RestartCtx,
+    registry: &mut registry::Registry,
+    lines: DeathLines,
+    held: HeldLines,
+    down: Down,
+) -> DeathOutcome
+{
+    svc.active = false;
+    release_instance(svc, ctx);
+    let held = HeldLines {
+        hang: ctx.sink_hang.get(),
+        ..held
+    };
+    permanent_death_outcome(svc, ctx, registry, lines, held, down)
 }
 
 /// Release the dead instance ([`release_instance`]), create a new process
@@ -1224,11 +1439,32 @@ fn restart_process(
         return fail(svc);
     };
 
-    match serve_boot_slots(ctx, child_badge, new_thread_cap, &boot_caps)
+    // The log sink's round ends at its kill deadline (`SinkStart::kill_deadline_ns`).
+    let sink = sink_kind.map(|kind| SinkStart::new(kind, created_ns));
+    let deadline_ns = sink.and_then(|start| start.kill_deadline_ns());
+    match serve_boot_slots(ctx, child_badge, new_thread_cap, &boot_caps, deadline_ns)
     {
         Ok(()) =>
         {}
-        Err(ServeFailure::ChildDied(exit_reason)) =>
+        Err(RoundEnd::Stopped(())) =>
+        {
+            // The log sink hung before its bootstrap request.
+            delete_caps(&boot_caps);
+            let Some(start) = sink
+            else
+            {
+                return fail(svc);
+            };
+            let mut handle = svc.process_handle;
+            let killed = kill_hung_round(svc.name_str(), start, &mut handle, ctx, registry);
+            svc.process_handle = handle;
+            return match killed
+            {
+                Killed::Route { exit_reason } => Respawn::DiedInBootstrap(exit_reason),
+                Killed::Down(down) => Respawn::NotDestroyed(down),
+            };
+        }
+        Err(RoundEnd::Failed(ServeFailure::ChildDied(exit_reason))) =>
         {
             // The caps of the rounds not served are still svcmgr's (delete of
             // an already-transferred slot is a no-op). The entry keeps the
@@ -1236,7 +1472,7 @@ fn restart_process(
             delete_caps(&boot_caps);
             return Respawn::DiedInBootstrap(exit_reason);
         }
-        Err(ServeFailure::Refused(_)) =>
+        Err(RoundEnd::Failed(ServeFailure::Refused(_))) =>
         {
             std::os::seraph::log!(warn: "restart {}: bootstrap serve failed", svc.name_str());
             // A round MOVES its caps on success; on failure they may or

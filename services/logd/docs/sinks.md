@@ -133,9 +133,9 @@ The placement rule for the four severities the earlier scale did not have:
 - notice: a significant normal event, shown once (a service restarted, an oomd kill, a crash report
   written).
 
-The kernel's records carry a severity too: informational for an ordinary print, critical or
-emergency for a fault or panic print (#1491; today every record is informational,
-[core/kernel/docs/kernel-log.md](../../../core/kernel/docs/kernel-log.md)).
+The kernel's records carry a severity too: the level the kernel's print site states, placed by
+the rule above ([core/kernel/docs/kernel-log.md](../../../core/kernel/docs/kernel-log.md)
+§ Print classes). The sinks write it as they write any sender's level.
 
 ---
 

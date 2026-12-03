@@ -80,7 +80,12 @@ printed. The class decides the macro.
   reader's lines.
 - Every line is written to the serial port under one hold of the console lock, its timestamp and
   text together, so two kernel lines never interleave.
-- Every record takes the informational level (6).
+- Every line has the level its print site states: a leading level keyword, `emergency:` to
+  `info:` (`kprintln!(warn: "...")`), and info for a site with none, placed as
+  [services/logd/docs/ipc-interface.md](../../../services/logd/docs/ipc-interface.md) § Levels
+  says. A record carries it in its level byte; a line written directly shows it in its prefix,
+  `[    S.NNNNNN] LEVEL  [kernel] <text>`, the shape the readers give a record. The kernel has no
+  debug level: a line written directly passes no filter.
 
 ---
 

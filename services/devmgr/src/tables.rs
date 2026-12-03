@@ -132,6 +132,18 @@ fn read_table_sig(firmware: &Firmware, tbl_phys: u64) -> Option<[u8; 4]>
     })
 }
 
+/// What the delivered RSDP gives for the XSDT ([`read_rsdp`]).
+enum RsdpXsdt
+{
+    /// The XSDT's physical address.
+    At(u64),
+    /// No RSDP was delivered, or the RSDP names no XSDT: its signature is
+    /// wrong, it is before ACPI 2.0, or its XSDT address is zero.
+    Absent,
+    /// The RSDP straddles the end of its page, or its page cannot be mapped.
+    Unreadable,
+}
+
 /// Map the RSDP page and read the XSDT physical address out of it.
 ///
 /// Shared by ECAM discovery and the `QUERY_ACPI_TABLE` broker so the RSDP →
@@ -139,25 +151,53 @@ fn read_table_sig(firmware: &Firmware, tbl_phys: u64) -> Option<[u8; 4]>
 /// it straddles the end of its page, or the table is pre-ACPI-2.0.
 fn read_xsdt_phys(firmware: &Firmware) -> Option<u64>
 {
+    match read_rsdp(firmware)
+    {
+        RsdpXsdt::At(xsdt_phys) => Some(xsdt_phys),
+        RsdpXsdt::Absent | RsdpXsdt::Unreadable => None,
+    }
+}
+
+/// Map the RSDP page and read what it gives for the XSDT, a page that cannot
+/// be read told apart from an RSDP that names no XSDT.
+fn read_rsdp(firmware: &Firmware) -> RsdpXsdt
+{
     if firmware.rsdp_memory_cap == 0
     {
-        return None;
+        return RsdpXsdt::Absent;
     }
     // `rsdp_page_base` carries the exact RSDP physical address (see
     // init-protocol v5 docs); the backing Memory cap covers that one page,
     // so an RSDP straddling the page end is unreadable.
-    let rsdp_page_offset = usize::try_from(firmware.rsdp_page_base & (PAGE_SIZE - 1)).ok()?;
-    let page_bytes = usize::try_from(PAGE_SIZE).ok()?;
+    let Ok(rsdp_page_offset) = usize::try_from(firmware.rsdp_page_base & (PAGE_SIZE - 1))
+    else
+    {
+        return RsdpXsdt::Unreadable;
+    };
+    let Ok(page_bytes) = usize::try_from(PAGE_SIZE)
+    else
+    {
+        return RsdpXsdt::Unreadable;
+    };
     if rsdp_page_offset
         .checked_add(firmware_tables::acpi::RSDP_LEN)
         .is_none_or(|end| end > page_bytes)
     {
         std::os::seraph::log!(warn: "ACPI unavailable: RSDP straddles its page");
-        return None;
+        return RsdpXsdt::Unreadable;
     }
-    with_mapped(firmware, firmware.rsdp_memory_cap, 0, 1, |page| {
-        firmware_tables::acpi::rsdp_xsdt_phys(page.get(rsdp_page_offset..)?)
-    })
+    let xsdt = with_mapped(firmware, firmware.rsdp_memory_cap, 0, 1, |page| {
+        Some(
+            page.get(rsdp_page_offset..)
+                .and_then(firmware_tables::acpi::rsdp_xsdt_phys),
+        )
+    });
+    match xsdt
+    {
+        Some(Some(xsdt_phys)) => RsdpXsdt::At(xsdt_phys),
+        Some(None) => RsdpXsdt::Absent,
+        None => RsdpXsdt::Unreadable,
+    }
 }
 
 /// Read the XSDT at `xsdt_phys` and copy its entry pointers out, so each
@@ -198,18 +238,38 @@ fn locate_nth_table_by_sig(firmware: &Firmware, sig: [u8; 4], index: usize) -> O
 }
 
 /// Where the XSDT lists the first ACPI table with signature `sig`, a failed
-/// read told apart from an absent table (`firmware::acpi::first_listed`):
-/// `Absent` when no RSDP was delivered or every entry before the end was
-/// read, `Unreadable` when the RSDP, the XSDT, or an entry's header before
-/// the table cannot be read.
+/// read told apart from an absent table (`firmware::acpi::first_listed`), by
+/// the rule the bootloader walks the XSDT by (`Acpi::new` in
+/// `core/boot/src/tables.rs`). `Absent` when no RSDP was delivered, the RSDP
+/// names no XSDT, the table it names is not an XSDT
+/// (`firmware::acpi::names_xsdt`), or every entry was read and none has
+/// `sig`. `Unreadable` when the RSDP, the XSDT, or the header of an entry
+/// before the table cannot be read.
+#[cfg_attr(
+    target_arch = "x86_64",
+    expect(
+        dead_code,
+        reason = "only the riscv64 INTx route source asks whether the MADT can be read, to know \
+                  which rule numbered the APLIC domains; x86-64 has no such choice"
+    )
+)]
 pub fn lookup_table_by_sig(firmware: &Firmware, sig: [u8; 4]) -> firmware::acpi::Listed<u64>
 {
-    if firmware.rsdp_memory_cap == 0
+    let xsdt_phys = match read_rsdp(firmware)
     {
-        return firmware::acpi::Listed::Absent;
+        RsdpXsdt::At(xsdt_phys) => xsdt_phys,
+        RsdpXsdt::Absent => return firmware::acpi::Listed::Absent,
+        RsdpXsdt::Unreadable => return firmware::acpi::Listed::Unreadable,
+    };
+    let header_len = firmware_tables::acpi::SDT_HDR_LEN as u64;
+    match with_acpi_bytes(firmware, xsdt_phys, header_len, firmware::acpi::names_xsdt)
+    {
+        Some(true) =>
+        {}
+        Some(false) => return firmware::acpi::Listed::Absent,
+        None => return firmware::acpi::Listed::Unreadable,
     }
-    let Some(entries) =
-        read_xsdt_phys(firmware).and_then(|xsdt_phys| read_xsdt_entries(firmware, xsdt_phys))
+    let Some(entries) = read_xsdt_entries(firmware, xsdt_phys)
     else
     {
         return firmware::acpi::Listed::Unreadable;

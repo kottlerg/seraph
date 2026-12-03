@@ -643,6 +643,19 @@ pub fn madt_names_aplic(madt_bytes: &[u8]) -> bool
     })
 }
 
+/// Whether `header`, the bytes at the address an RSDP gives for its XSDT,
+/// begin a table the bootloader walks as the XSDT (`Acpi::new` in
+/// `core/boot/src/tables.rs`): signed `XSDT`, with a length that covers its
+/// header. `None` for fewer bytes than a header, which do not tell.
+#[must_use]
+pub fn names_xsdt(header: &[u8]) -> Option<bool>
+{
+    (header.len() >= firmware_tables::acpi::SDT_HDR_LEN).then(|| {
+        firmware_tables::acpi::sdt_signature(header) == *b"XSDT"
+            && firmware_tables::acpi::sdt_length(header).is_some()
+    })
+}
+
 /// Where the XSDT lists the first table of a signature ([`first_listed`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Listed<T>
@@ -1031,6 +1044,21 @@ mod tests
             madt_controller_window(&table, MADT_TYPE_IO_APIC, at, 12),
             None
         );
+    }
+
+    // Defect caught: devmgr taking an RSDP that names no table the bootloader
+    // walks as the XSDT for one it could not read, and giving no PCI line on
+    // a machine whose APLIC domains the Device Tree numbered.
+    #[test]
+    fn names_xsdt_only_for_a_table_the_bootloader_walks()
+    {
+        assert_eq!(names_xsdt(&sdt(*b"XSDT", 36)), Some(true));
+        assert_eq!(names_xsdt(&sdt(*b"XSDT", 52)[..36]), Some(true));
+        assert_eq!(names_xsdt(&sdt(*b"RSDT", 36)), Some(false));
+        let mut short = sdt(*b"XSDT", 36);
+        short[4..8].copy_from_slice(&20u32.to_le_bytes());
+        assert_eq!(names_xsdt(&short), Some(false));
+        assert_eq!(names_xsdt(&sdt(*b"XSDT", 36)[..20]), None);
     }
 
     // Defect caught: devmgr taking an XSDT entry it could not read for the

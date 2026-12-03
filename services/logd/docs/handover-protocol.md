@@ -62,6 +62,11 @@ under the sender's name ([`ipc-interface.md`](ipc-interface.md)
 
 ## Startup ordering
 
+logd makes its bootstrap request to svcmgr before any other call, its `DECLARE_NO_CORE` to procmgr
+included. svcmgr's only thread waits for that request, until the instance's kill deadline
+([svcmgr restart protocol](../../svcmgr/docs/restart-protocol.md#hung-log-sink) § Hung log sink),
+so the wait depends on logd's runtime start alone, never on another service's answer.
+
 logd creates its death-notification `EventQueue` and registers it with procmgr
 (`REGISTER_DEATH_EQ`) before it issues the first `HANDOVER_PULL`. The handover ends with
 init-logd exiting, which lets procmgr reap init; that reap logs, and until logd's owner thread
@@ -83,7 +88,15 @@ its death queue, writing nothing: a halt on a later start step writes its `FATAL
 panic sink its output, only to a resolved serial driver, and its first write after the release
 then does not call devmgr while the log endpoint has no reader. A driver devmgr does not serve by
 then is resolved later on its class watch, and the history holds the lines meanwhile
-([`ipc-interface.md`](ipc-interface.md) § Output sinks). It also retains each line it self-logs
+([`ipc-interface.md`](ipc-interface.md) § Output sinks). The devmgr calls of this resolution,
+each class watch's registration and each driver's query, take at most `DRIVER_RESOLVE_MS`
+(1000 ms) together, so the gate, which svcmgr's kill deadline bounds, waits on no devmgr answer
+longer, and a slow driver pass neither has a healthy logd killed nor makes a console driver
+mandatory. A call left unanswered within it logd makes again once its gate is open, without a
+bound, since devmgr's own log lines no longer wait on logd then: it registers the class watch it
+could not, adds it to its wait set, resolves the driver from ordinal 0, and logs
+`<sink> driver resolved after the gate: start bound 1000 ms passed`. The history holds the lines meanwhile, and the sink
+writes them to the driver resolved. It also retains each line it self-logs
 in the history, under the reserved badge `LOG_BADGE_LOGD` in a slot named `logd`, and its writers
 open, and write those lines in order with the time each was logged, once init-logd acknowledges
 the release (`handover::transfer` returns). The history's bounds apply to them as to any entry.

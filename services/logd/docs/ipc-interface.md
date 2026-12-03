@@ -915,7 +915,7 @@ logd's main thread waits on a `WaitSet` of up to 5 members:
 |---|---|---|
 | `WS_BADGE_DEATH` (1) | RECV on logd's death-notification `EventQueue` | drained on the wake |
 | `WS_BADGE_RESYNC` (2) | logd's resync `Notification` | bit `RESYNC_WALK_DONE` (1): the resync helper thread's walk has ended; bit `RESYNC_REQUESTED` (2): a drain asks for a resync (§ Death-queue resync) |
-| `WS_BADGE_WATCHES` (3, 4) | the serial and the framebuffer class watch `Notification`s, each when devmgr registered it | the class's driver changed; the sink's driver is resolved again (§ Output sinks) |
+| `WS_BADGE_WATCHES` (3, 4) | the serial and the framebuffer class watch `Notification`s, each when devmgr registered it, at start or, for one devmgr did not answer within `DRIVER_RESOLVE_MS`, once the gate is open ([handover protocol](handover-protocol.md#startup-ordering) § Startup ordering) | the class's driver changed; the sink's driver is resolved again (§ Output sinks) |
 | `WS_BADGE_SUBSCRIPTIONS` (5) | RECV on the subscriptions' `EventQueue`, of `SUBSCRIBERS_MAX + SINK_SUBSCRIBERS_MAX` (12) entries and observer nodes, when logd could make it | drained on the wake: each post whose correlator names a subscription's index and current generation ends it (§ Subscriptions) |
 
 logd serves on without the subscriptions' queue, and then refuses every

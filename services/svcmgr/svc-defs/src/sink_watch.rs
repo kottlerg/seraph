@@ -81,8 +81,8 @@ pub enum Kind
     /// reported init reaped, so init-logd still serves the log endpoint.
     HandoverRestart,
     /// A restart whose round carries no handover source: nobody receives on
-    /// the log endpoint until the instance's gate opens. The only kind
-    /// [`SinkStart::poll`] watches.
+    /// the log endpoint until the instance's gate opens. The only kind whose
+    /// start svcmgr reports ([`Due::Report`]); the kill watches every kind.
     Restart,
 }
 

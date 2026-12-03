@@ -154,9 +154,7 @@ pub fn run(ctx: &BuildContext, args: &KaniArgs) -> Result<()>
         {
             let workspace = Workspace::load(&ctx.root)?;
             let files = key_files(&workspace, harnessed, &tracked_files(&ctx.root)?)?;
-            let digest = input_digest(&ctx.root, &files, &|file, text| {
-                share(file, text, &harnessed.package)
-            })?;
+            let digest = input_digest(&ctx.root, &files, &key_view(&workspace, harnessed)?)?;
             Some((dir, PassKey::new(harnessed, shard, &kani_version, &digest)))
         }
         (Some(_), _, _) => bail!("Kani: --pass-record needs one crate and --shard"),
@@ -1278,6 +1276,41 @@ fn manifest_share(text: &str) -> Option<String>
     members.then_some(kept)
 }
 
+/// The view of an input file that `harnessed`'s key takes ([`input_digest`]):
+/// its share ([`share`]) for a file of [`SHARED`] that no source of the
+/// crate's closure reads (`include!`, `include_str!`, `include_bytes!` or
+/// `#[path]`), and the whole file otherwise, so a file a source reads whole,
+/// whose change selects the crate as an input of its build, moves its key
+/// with any change. Fails when no workspace package lies in the crate's
+/// directory.
+fn key_view(
+    workspace: &Workspace,
+    harnessed: &Harnessed,
+) -> Result<impl Fn(&str, &str) -> Option<String> + use<>>
+{
+    let mut shared = Vec::new();
+    for file in SHARED
+    {
+        if workspace
+            .first_input(&harnessed.dir, &[(*file).to_owned()])?
+            .is_none()
+        {
+            shared.push(*file);
+        }
+    }
+    let package = harnessed.package.clone();
+    Ok(move |file: &str, text: &str| {
+        if shared.contains(&file)
+        {
+            share(file, text, &package)
+        }
+        else
+        {
+            None
+        }
+    })
+}
+
 /// The files of `tracked` (paths relative to the root) that are inputs of
 /// `harnessed`'s verification, sorted: the inputs of every verification
 /// ([`every_verification`]) and each file [`Workspace::first_input`] counts
@@ -1564,7 +1597,7 @@ fn unproved(
         if !digests.iter().any(|(p, _)| *p == package)
         {
             let files = key_files(&workspace, harnessed, &tracked)?;
-            let view = |file: &str, text: &str| share(file, text, &harnessed.package);
+            let view = key_view(&workspace, harnessed)?;
             digests.push((package.clone(), input_digest(root, &files, &view)?));
         }
         let Some((_, digest)) = digests.iter().find(|(p, _)| *p == package)
@@ -3387,6 +3420,38 @@ dependencies = [
                 .unwrap()
                 .contains("members = [\"z\"]")
         );
+    }
+
+    // Defect caught: a key that takes only its share of a workspace file a
+    // source of the crate's closure reads whole, so a change to the file
+    // selects the crate as an input of its build while its key, and its
+    // stored pass, stay as they were.
+    #[test]
+    fn a_shared_file_a_source_reads_enters_the_key_whole()
+    {
+        let package = |name: &str, dir: &str, deps: &[&str]| affected::Package {
+            name: name.to_owned(),
+            dir: dir.to_owned(),
+            deps: deps.iter().map(|d| (*d).to_owned()).collect(),
+        };
+        let workspace = Workspace::new(
+            vec![
+                package("gpt", "services/gpt", &[]),
+                package("proto", "shared/proto", &["abi/abi"]),
+                package("abi", "abi/abi", &[]),
+            ],
+            &[("abi/abi/src/lib.rs", "Cargo.lock")],
+        );
+        let [gpt, proto] = crates().try_into().unwrap();
+        let gpt_view = key_view(&workspace, &gpt).unwrap();
+        let proto_view = key_view(&workspace, &proto).unwrap();
+        let lock = LOCK.replace("name = \"a\"", "name = \"gpt\"");
+        assert!(gpt_view("Cargo.lock", &lock).is_some());
+        assert_eq!(proto_view("Cargo.lock", &lock), None);
+        assert_eq!(gpt_view("rust-toolchain.toml", "x"), None);
+        let changed = ["Cargo.lock".to_owned()];
+        let picked = affected_crates(vec![proto], &workspace, &changed, &|_, _| Ok(false)).unwrap();
+        assert!(matches!(picked.as_slice(), [(_, Reason::Input(_))]));
     }
 
     // Defect caught: a lock share that misses a package Cargo itself

@@ -82,9 +82,17 @@ jobs:
           if [ "$SKIP_PASSED" = true ]; then
             options+=(--skip-passed)
           fi
+          # The summary is written whether the plan passes or fails, so the
+          # pipeline's failure must not end the script first.
+          set +e
           cargo xtask kani --plan "${options[@]}" --github-output "$GITHUB_OUTPUT" 2>&1 \
             | tee "$RUNNER_TEMP/plan.log"
+          status=${PIPESTATUS[0]}
+          set -e
           { echo '```'; cat "$RUNNER_TEMP/plan.log"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$status" -ne 0 ]; then
+            exit "$status"
+          fi
           if grep -qx 'owed=false' "$GITHUB_OUTPUT"; then
             echo "::notice title=kani::no proof job owed"
           fi
@@ -147,9 +155,13 @@ jobs:
           if [ "$SKIP_PASSED" = true ]; then
             options+=(--reuse-parts)
           fi
+          # The summary is written whether the job passes or fails, so the
+          # pipeline's failure must not end the script first.
+          set +e
           cargo xtask kani --component "$PACKAGE" --shard "$SHARD" \
             --pass-record "$RUNNER_TEMP/pass" "${options[@]}" 2>&1 | tee "$RUNNER_TEMP/prove.log"
           status=${PIPESTATUS[0]}
+          set -e
           grep -e '^==> Kani: shard harnesses' -e '^==> Kani: stored parts read' \
             "$RUNNER_TEMP/prove.log" >> "$GITHUB_STEP_SUMMARY" || true
           exit "$status"

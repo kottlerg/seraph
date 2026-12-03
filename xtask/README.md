@@ -1819,7 +1819,8 @@ Stored passes) is the first 64 hex digits of the SHA-512 of `PASS_SCHEME`, the p
 the Kani release, the arguments of `cargo kani` for the crate, the memory limit, and the path and
 content of each tracked file whose change `--since` counts as selecting the crate, the inputs of
 every proof among them, the workspace `Cargo.lock` and `Cargo.toml` each by the crate's share of it
-in place of its content.
+in place of its content, save a file that a source of the crate's closure reads (`include!`,
+`include_str!`, `include_bytes!` or `#[path]`), which is an input of its build and enters whole.
 
 A crate's share of `Cargo.lock` is what of the lock its build reads: the lines before the first
 table, which hold the format `version`, since the format decides how Cargo reads the rest; the

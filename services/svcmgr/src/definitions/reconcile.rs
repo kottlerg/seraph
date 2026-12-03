@@ -602,8 +602,12 @@ fn handle_definition(
     {
         log_boot_death(def, exit_reason);
         let recipe = table.recipes.get(idx).and_then(Option::as_ref);
-        if handle_death(entry, exit_reason, ctx, tag, recipe, registry, None)
-            == DeathOutcome::Unrecoverable
+        let outcome = match launched.not_destroyed
+        {
+            Some(down) => crate::restart::hung_sink_down(entry, ctx, registry, down),
+            None => handle_death(entry, exit_reason, ctx, tag, recipe, registry, None),
+        };
+        if outcome == DeathOutcome::Unrecoverable
         {
             *reconciled = Reconciled::Unrecoverable;
         }

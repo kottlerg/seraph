@@ -805,8 +805,8 @@ before the release's retry budget ends, and the pull that follows a release that
 retry budget `RELEASE_RETRY_BUDGET_US` (1 s), 4000 ms in all. The bound is twice that: the
 second half covers the log sink's steps before the handover (its bootstrap round, its journal's
 bounds from memmgr, and its resolution of the serial and framebuffer drivers through devmgr, which
-takes the driver devmgr serves at once and waits for none to appear), which carry no bound of their
-own and take a fraction of a second on a healthy boot.
+takes the driver devmgr serves at once and waits for none to appear, and which `DRIVER_RESOLVE_MS`
+(1000 ms) bounds together), which take a fraction of a second on a healthy boot.
 The bound is a tuning bound: running out costs only the order it keeps, and the serial clients
 then can write beside init-logd. It shares the main loop's timed wait with a restart waiting for
 memory ([restart-protocol.md § Decision tree](restart-protocol.md#decision-tree)), so svcmgr serves

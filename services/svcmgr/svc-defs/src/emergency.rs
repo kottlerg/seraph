@@ -5,8 +5,9 @@
 
 //! The bytes of svcmgr's emergency print, and the serial-driver calls that
 //! write them. When no log sink will take svcmgr's lines (the log sink is down
-//! for good with no init-logd serving, or a restarted one has not opened its
-//! gate within its bound),
+//! for good with no init-logd serving, a restarted one has not opened its
+//! gate within its bound, or an instance is killed as hung with no init-logd
+//! known to serve: `crate::sink_watch::kill_lines`),
 //! svcmgr writes its held lines to the serial driver itself
 //! (`docs/console-model.md` § Ownership across the boot lifecycle). Each line
 //! is the bytes logd's serial sink would write for it in the default fields:
@@ -22,6 +23,38 @@ use crate::held_lines::Line;
 /// driver holds svcmgr's main loop no longer than this per call. A tuning
 /// bound.
 pub const PRINT_CALL_MS: u32 = 1000;
+
+/// The bound, in milliseconds, on one whole print: its devmgr queries, its
+/// writes and its barrier together. Each call is bounded by the smaller of
+/// [`PRINT_CALL_MS`] and what is left of this ([`call_bound_ms`]), and the
+/// print stops once nothing is left, so one print holds svcmgr's main loop no
+/// longer than this, however many bytes it writes and however slowly a driver
+/// answers. The lines of a hung log sink's kill that svcmgr logs instead are
+/// bounded by it too. A tuning bound, which the hung log sink's kill counts
+/// (`crate::sink_watch::SINK_START_CAP_MS`).
+pub const PRINT_BOUND_MS: u32 = 2000;
+
+const _: () = assert!(PRINT_CALL_MS <= PRINT_BOUND_MS);
+
+/// Nanoseconds per millisecond.
+const NS_PER_MS: u64 = 1_000_000;
+
+/// The bound, in milliseconds, on the print's next call when `elapsed_ns`
+/// have passed since the print began: [`PRINT_CALL_MS`], or what is left of
+/// [`PRINT_BOUND_MS`] when that is less. `None` once less than a
+/// millisecond is left: the print makes no further call.
+#[must_use]
+pub fn call_bound_ms(elapsed_ns: u64) -> Option<u32>
+{
+    let left_ms = u64::from(PRINT_BOUND_MS)
+        .saturating_mul(NS_PER_MS)
+        .saturating_sub(elapsed_ns)
+        / NS_PER_MS;
+    let ms = u32::try_from(left_ms)
+        .unwrap_or(u32::MAX)
+        .min(PRINT_CALL_MS);
+    (ms > 0).then_some(ms)
+}
 
 /// The most bytes one `SERIAL_WRITE_BYTES` call carries: the whole data area
 /// of a message (`ipc::serial_labels::SERIAL_WRITE_BYTES`).
@@ -115,6 +148,7 @@ mod tests
     fn a_debug_line_is_not_printed()
     {
         let held = HeldLines {
+            hang: None,
             routed_reason: 0x2000,
             bootstrap_deaths: 0,
             last_reason: 0x2000,
@@ -152,6 +186,41 @@ mod tests
         assert_eq!(calls[3], Call::Barrier);
         // Nothing to write is the barrier alone.
         assert_eq!(super::calls(&[]).collect::<Vec<_>>(), [Call::Barrier]);
+    }
+
+    #[test]
+    fn a_call_takes_the_call_bound_or_what_is_left_of_the_print_s()
+    {
+        assert_eq!(call_bound_ms(0), Some(PRINT_CALL_MS));
+        let late = u64::from(PRINT_BOUND_MS - 300) * NS_PER_MS;
+        assert_eq!(call_bound_ms(late), Some(300));
+        // Less than a millisecond left, or none: no further call.
+        let bound = u64::from(PRINT_BOUND_MS) * NS_PER_MS;
+        assert_eq!(call_bound_ms(bound - NS_PER_MS + 1), None);
+        assert_eq!(call_bound_ms(bound), None);
+        assert_eq!(call_bound_ms(u64::MAX), None);
+    }
+
+    // However many calls the bytes need and however slowly each is answered,
+    // the print ends within its bound.
+    #[test]
+    fn calls_that_each_take_their_whole_bound_end_within_the_print_s()
+    {
+        let bound = u64::from(PRINT_BOUND_MS) * NS_PER_MS;
+        for lag in [0, 1, NS_PER_MS / 2, NS_PER_MS - 1]
+        {
+            let mut elapsed: u64 = 0;
+            let mut made: u32 = 0;
+            while let Some(ms) = call_bound_ms(elapsed)
+            {
+                // The call times out at its bound; svcmgr reads the clock a
+                // little later.
+                elapsed += u64::from(ms) * NS_PER_MS + lag;
+                made += 1;
+                assert!(made <= PRINT_BOUND_MS, "the calls end");
+            }
+            assert!(elapsed <= bound + u64::from(made) * lag, "{elapsed} ns");
+        }
     }
 
     #[test]

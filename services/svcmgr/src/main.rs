@@ -49,9 +49,12 @@ use service::bootstrap_caps;
 use std::os::seraph::{StartupInfo, startup_info};
 use svcmgr_defs::DeathTag;
 use svcmgr_defs::drivers_dir;
+use svcmgr_defs::held_lines::{Line, SinkHeld};
 use svcmgr_defs::memory_wait::{MemoryWaits, Timer, Waiters, Wake};
 use svcmgr_defs::serial_clients::{Release, SINK_OPEN_BOUND_MS, Step, shorter_timeout};
-use svcmgr_defs::sink_watch::{NotOpenLine, OpenLine, Watch};
+use svcmgr_defs::sink_watch::{
+    Due, HungLine, Kill, KillLines, Killed, NotOpenLine, OpenLine, Watch, kill_lines,
+};
 use syscall_abi::SyscallError;
 
 /// Monotonic time since the first call, in nanoseconds, for the windowed
@@ -777,6 +780,8 @@ fn event_loop(
         sink_open_notification,
         sink_start: core::cell::Cell::new(None),
         sink_held: core::cell::Cell::new(None),
+        sink_hang: core::cell::Cell::new(None),
+        sink_kill_lines: core::cell::Cell::new(KillLines::Printed),
         writers_opened: core::cell::Cell::new(false),
     };
 
@@ -838,15 +843,23 @@ fn event_loop(
     }
 }
 
-/// The name of the log-sink service, the entry whose recipe sets `log_sink`.
+/// The table slot of the log-sink service, the entry whose recipe sets
+/// `log_sink`.
+fn log_sink_slot(table: &ServiceTable) -> Option<usize>
+{
+    table
+        .recipes
+        .iter()
+        .position(|recipe| recipe.as_ref().is_some_and(|r| r.log_sink))
+}
+
+/// The name of the log-sink service ([`log_sink_slot`]).
 fn log_sink_name(table: &ServiceTable) -> Option<&str>
 {
     table
         .services
-        .iter()
-        .zip(&table.recipes)
-        .find(|(_, recipe)| recipe.as_ref().is_some_and(|r| r.log_sink))
-        .map(|(svc, _)| svc.name_str())
+        .get(log_sink_slot(table)?)
+        .map(service::ServiceEntry::name_str)
 }
 
 /// Read the log-sink open Notification: record the step bits the running
@@ -868,7 +881,8 @@ fn read_sink_open(state: &mut SvcmgrState, ctx: &restart::RestartCtx)
 }
 
 /// Record the step `bits` the running log-sink instance signalled
-/// (`SinkStart::on_bits`), and log its open line once its gate opens.
+/// (`SinkStart::on_bits`), and once its gate opens log the held lines it
+/// still owes (`restart::log_held`), then its open line.
 fn sink_steps(state: &SvcmgrState, ctx: &restart::RestartCtx, bits: u64)
 {
     let Some(mut start) = ctx.sink_start.get()
@@ -879,6 +893,11 @@ fn sink_steps(state: &SvcmgrState, ctx: &restart::RestartCtx, bits: u64)
     if start.on_bits(bits, now_ns())
         && let Some(service) = log_sink_name(&state.table)
     {
+        if let Some(mut held) = ctx.sink_held.get()
+        {
+            restart::log_held(service, &mut held);
+            ctx.sink_held.set(Some(held));
+        }
         let line = OpenLine {
             service,
             kind: start.kind(),
@@ -889,26 +908,58 @@ fn sink_steps(state: &SvcmgrState, ctx: &restart::RestartCtx, bits: u64)
     ctx.sink_start.set(Some(start));
 }
 
-/// The watch of a restarted log-sink instance is due, and the open
-/// Notification has been read since: when the gate is still closed
-/// (`SinkStart::report`), print that and the step the instance reached, and
-/// the held lines of the death it restarted, on the serial driver
-/// (`emergency::print`), since no log sink takes svcmgr's lines. The report
-/// is made once per instance.
-fn report_sink_not_open(state: &mut SvcmgrState, ctx: &restart::RestartCtx)
+/// A deadline of the log-sink instance's watch passed, and the open
+/// Notification has been read since: make what is due
+/// (`SinkStart::due`), nothing when that read opened the gate. Each is made
+/// once per instance.
+fn sink_watch_due(state: &mut SvcmgrState, ctx: &restart::RestartCtx)
 {
     let Some(mut start) = ctx.sink_start.get()
     else
     {
         return;
     };
-    let reached = start.report(now_ns());
+    let due = start.due(now_ns());
     ctx.sink_start.set(Some(start));
-    let Some(reached) = reached
-    else
+    match due
     {
-        return;
-    };
+        None =>
+        {}
+        Some(Due::Report(reached)) =>
+        {
+            print_sink_lines(state, ctx, |service| {
+                Line::NotOpen(NotOpenLine { service, reached })
+            });
+        }
+        Some(Due::Kill(kill)) => kill_hung_sink(state, ctx, kill),
+    }
+}
+
+/// Print `first(service)` for the log-sink service, then the held lines of
+/// the death the running instance restarted when it still owes them
+/// (`SinkHeld::take`), on the serial driver (`emergency::print`), since no
+/// log sink takes svcmgr's lines.
+fn print_sink_lines(
+    state: &mut SvcmgrState,
+    ctx: &restart::RestartCtx,
+    first: impl for<'a> FnOnce(&'a str) -> Line<'a>,
+)
+{
+    write_sink_lines(state, ctx, KillLines::Printed, first);
+}
+
+/// Write `first(service)` for the log-sink service, then the held lines of
+/// the death the running instance restarted when it still owes them
+/// (`SinkHeld::take`), as `how` says: logged while init-logd still serves
+/// the log endpoint, and otherwise printed on the serial driver
+/// (`emergency::print`), since no log sink takes svcmgr's lines.
+fn write_sink_lines(
+    state: &mut SvcmgrState,
+    ctx: &restart::RestartCtx,
+    how: KillLines,
+    first: impl for<'a> FnOnce(&'a str) -> Line<'a>,
+)
+{
     let SvcmgrState {
         table, registry, ..
     } = state;
@@ -917,14 +968,104 @@ fn report_sink_not_open(state: &mut SvcmgrState, ctx: &restart::RestartCtx)
     {
         return;
     };
-    let not_open = svcmgr_defs::held_lines::Line::NotOpen(NotOpenLine { service, reached });
-    let held = ctx.sink_held.get();
-    let died = held.into_iter().flat_map(|held| held.died(service));
-    emergency::print(
-        registry,
-        ctx.ipc_buf,
-        core::iter::once(not_open).chain(died),
-    );
+    let mut held = ctx.sink_held.get();
+    let owed = held.as_mut().and_then(SinkHeld::take);
+    ctx.sink_held.set(held);
+    let died = owed.into_iter().flat_map(|(lines, _)| lines.died(service));
+    let lines = core::iter::once(first(service)).chain(died);
+    emergency::write(how, registry, ctx.ipc_buf, lines);
+}
+
+/// Kill the running log-sink instance as `kill` says
+/// (`services/svcmgr/docs/restart-protocol.md` § Hung log sink): write the
+/// hang first when the report was not made, since the destroy takes
+/// the instance's retained lines with it, logged while init-logd still serves
+/// the log endpoint and printed when no init-logd is beside the instance, or
+/// written later, with the death's held lines or its down lines, when its
+/// handover may be under way (`kill_lines`); then, when the kernel already
+/// shows the instance dead, route that death, its held lines naming the hang
+/// ([`restart::RestartCtx::sink_hang`]); otherwise destroy it, bounded
+/// (`restart::kill_hung_sink`), the call made only while memmgr and procmgr
+/// are alive ([`substrate_alive`]). An answered destroy routes the death as
+/// `EXIT_KILLED` through the restart protocol; an unanswered or refused one
+/// ends the log sink down with no further call to procmgr
+/// (`restart::hung_sink_down`), and a critical log sink starts the graceful
+/// shutdown.
+fn kill_hung_sink(state: &mut SvcmgrState, ctx: &restart::RestartCtx, kill: Kill)
+{
+    let Kill { hang, print } = kill;
+    let lines = ctx.sink_start.get().map_or(KillLines::Printed, |start| {
+        kill_lines(start.kind(), hang.reached)
+    });
+    // A kill whose lines are held writes nothing: the hang goes with the
+    // held lines of the death it routes, or with its down lines.
+    if print && lines != KillLines::Held
+    {
+        write_sink_lines(state, ctx, lines, |service| {
+            Line::Hung(HungLine { service, hang })
+        });
+    }
+    ctx.sink_start.set(None);
+    let Some(idx) = log_sink_slot(&state.table)
+    else
+    {
+        return;
+    };
+    let Some(entry) = state.table.services.get(idx)
+    else
+    {
+        return;
+    };
+    let Some(tag) = DeathTag::new(idx, entry.instance)
+    else
+    {
+        return;
+    };
+    if !entry.active
+    {
+        return;
+    }
+    if let Some(exit_reason) = observed_death(entry)
+    {
+        // The death the kill routes carries the hang in its held lines, as
+        // a destroy's does (`restart::kill_hung_sink`): a kill whose lines
+        // are held wrote nothing else of it.
+        ctx.sink_hang.set(Some(hang));
+        ctx.sink_kill_lines.set(lines);
+        let exit_reason = process_death_reason(state, ctx, tag, exit_reason);
+        route_death(tag, exit_reason, state, ctx);
+        return;
+    }
+    let procmgr = if substrate_alive(state)
+    {
+        restart::Procmgr::Callable
+    }
+    else
+    {
+        restart::Procmgr::Down
+    };
+    let SvcmgrState {
+        table, registry, ..
+    } = state;
+    let Some(entry) = table.services.get_mut(idx)
+    else
+    {
+        return;
+    };
+    let killed = restart::kill_hung_sink(&mut entry.process_handle, procmgr, ctx, hang, lines);
+    let outcome = match killed
+    {
+        Killed::Route { exit_reason } =>
+        {
+            route_death(tag, exit_reason, state, ctx);
+            return;
+        }
+        Killed::Down(down) => restart::hung_sink_down(entry, ctx, registry, down),
+    };
+    if outcome == restart::DeathOutcome::Unrecoverable
+    {
+        initiate_graceful_shutdown(state, ctx);
+    }
 }
 
 /// The main loop's wait timeout in milliseconds (0: none), the shortest of
@@ -939,9 +1080,11 @@ fn report_sink_not_open(state: &mut SvcmgrState, ctx: &restart::RestartCtx)
 /// - The serial clients' wait for the log sink's signal: its bound and an
 ///   absent log sink are read before every wait, the signal on its badge, or
 ///   the console writers' bit svcmgr cleared before a log-sink start.
-/// - The watch of a restarted log sink's gate (`SinkStart::poll`): when it
-///   is due, the open Notification is read before the report is decided, so
-///   a gate bit sent while svcmgr was busy is not reported as a closed gate.
+/// - The watch of the log-sink instance's start (`SinkStart::poll`): its
+///   report and its kill. When one is due, the open Notification is read
+///   before it is decided, so a gate bit sent while svcmgr was busy is not
+///   reported as a closed gate or killed as a hang, and a step bit read then
+///   re-arms the kill.
 fn wait_timeout(state: &mut SvcmgrState, ctx: &restart::RestartCtx) -> Option<u64>
 {
     let waiting = memory_waiters(state);
@@ -979,7 +1122,7 @@ fn wait_timeout(state: &mut SvcmgrState, ctx: &restart::RestartCtx) -> Option<u6
         Watch::Due =>
         {
             read_sink_open(state, ctx);
-            report_sink_not_open(state, ctx);
+            sink_watch_due(state, ctx);
             return None;
         }
     };

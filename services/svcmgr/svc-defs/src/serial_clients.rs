@@ -30,7 +30,7 @@ use crate::Definition;
 /// ([`RELEASE_RETRY_BUDGET_US`]) and the call of its last attempt, which may
 /// start just before the budget ends, and the pull that follows an unanswered
 /// release (`logd_codec::handover::run_rounds`).
-const HANDOVER_ATTEMPTS_MS: u64 =
+pub(crate) const HANDOVER_ATTEMPTS_MS: u64 =
     3 * HANDOVER_CALL_TIMEOUT_MS as u64 + RELEASE_RETRY_BUDGET_US / 1000;
 
 /// The bound, in milliseconds, on svcmgr's wait for the log sink's signal that
@@ -38,21 +38,21 @@ const HANDOVER_ATTEMPTS_MS: u64 =
 /// the handover attempts' own bound; the second covers the log sink's steps
 /// before them (its bootstrap round, the journal bounds memmgr answers, and
 /// the serial and framebuffer drivers it resolves through devmgr, taking the
-/// driver devmgr serves at once and waiting for none to appear), which carry
-/// no bound of their own and take a
-/// fraction of a second on a healthy boot. A tuning bound: it bounds no
-/// capacity, and running out of the serial clients' wait costs only the order
-/// it keeps.
+/// driver devmgr serves at once and waiting for none to appear, which
+/// `DRIVER_RESOLVE_MS` bounds together), which take a fraction of a second on
+/// a healthy boot. A tuning bound: it bounds no capacity, and running out of
+/// the serial clients' wait costs only the order it keeps.
 ///
 /// The same bound times svcmgr's report of a restarted log-sink instance with
 /// no handover source whose gate is still closed (`crate::sink_watch`), where
 /// the handover the derivation above counts is not made: past it svcmgr prints
 /// a `log sink not open` line and the death's held lines on the serial driver.
-/// The held lines' log calls to the instance, which receives nothing before
-/// its gate, end within about `LOG_CALL_TIMEOUT_MS` of its round, so a gate
-/// that opens after the report logs only its open line. A healthy
-/// restarted instance opens its gate well within it (under 150 ms from its
-/// creation in CI's svctest cells, as svcmgr's open line reports).
+/// svcmgr holds those lines until it reads the instance's gate bit
+/// (`crate::held_lines::SinkHeld`), so a gate that opens before the report
+/// logs them with its open line, and one that opens after it logs its open
+/// line alone. A healthy restarted instance opens its gate well within it
+/// (under 150 ms from its creation in CI's svctest cells, as svcmgr's open line
+/// reports).
 pub const SINK_OPEN_BOUND_MS: u64 = 2 * HANDOVER_ATTEMPTS_MS;
 
 /// Nanoseconds per millisecond.

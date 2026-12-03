@@ -94,17 +94,20 @@ const GROW_DEPTH: u64 = 200;
 /// (`DEFAULT_DEMAND_STACK_PAGES`), which every worker here gets.
 const USABLE_STACK_PAGES: usize = 512;
 
-/// Guard pages below a spawned thread's demand stack
-/// (`process_abi::STACK_GUARD_PAGES`).
-const GUARD_PAGES: usize = 4;
+/// Guard pages below a spawned thread's stack: std's own constant, so the
+/// region below the guard, its check and the frame sizes follow the guard std
+/// places.
+const GUARD_PAGES: usize = process_abi::STACK_GUARD_PAGES as usize;
 
 /// Pages of the demand region registered directly below the guard of the
-/// `bigframe`, `splitframe` and `span` workers: a 64 KiB demand chunk
-/// (`process_layout::DEMAND_REGION_ALIGN`) less the guard. std places a demand
-/// region at a 64 KiB-aligned base and a guarded stack's usable base, above
-/// its guard, at one too, so a region of this length registered in the
-/// arena's free tail ends where the next guarded stack's reservation begins.
-const BELOW_GUARD_PAGES: usize = 16 - GUARD_PAGES;
+/// `bigframe`, `splitframe` and `span` workers: the demand alignment
+/// (`process_layout::DEMAND_REGION_ALIGN`, which `demand_region_align` gives
+/// at every length) less the guard. std places a demand region at an aligned
+/// base and a guarded stack's usable base, above its guard, at one too, so a
+/// region of this length registered in the arena's free tail ends where the
+/// next guarded stack's reservation begins.
+const BELOW_GUARD_PAGES: usize =
+    (process_layout::DEMAND_REGION_ALIGN / 4096) as usize - GUARD_PAGES;
 
 /// `BELOW_GUARD_PAGES` in bytes.
 const BELOW_GUARD_BYTES: u64 = (BELOW_GUARD_PAGES * 4096) as u64;

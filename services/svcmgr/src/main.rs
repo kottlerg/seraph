@@ -49,7 +49,7 @@ use service::bootstrap_caps;
 use std::os::seraph::{StartupInfo, startup_info};
 use svcmgr_defs::DeathTag;
 use svcmgr_defs::drivers_dir;
-use svcmgr_defs::held_lines::Line;
+use svcmgr_defs::held_lines::{Line, SinkHeld};
 use svcmgr_defs::memory_wait::{MemoryWaits, Timer, Waiters, Wake};
 use svcmgr_defs::serial_clients::{Release, SINK_OPEN_BOUND_MS, Step, shorter_timeout};
 use svcmgr_defs::sink_watch::{Due, HungLine, Kill, Killed, NotOpenLine, OpenLine, Watch};
@@ -877,7 +877,8 @@ fn read_sink_open(state: &mut SvcmgrState, ctx: &restart::RestartCtx)
 }
 
 /// Record the step `bits` the running log-sink instance signalled
-/// (`SinkStart::on_bits`), and log its open line once its gate opens.
+/// (`SinkStart::on_bits`), and once its gate opens log the held lines it
+/// still owes (`restart::log_held`), then its open line.
 fn sink_steps(state: &SvcmgrState, ctx: &restart::RestartCtx, bits: u64)
 {
     let Some(mut start) = ctx.sink_start.get()
@@ -888,6 +889,11 @@ fn sink_steps(state: &SvcmgrState, ctx: &restart::RestartCtx, bits: u64)
     if start.on_bits(bits, now_ns())
         && let Some(service) = log_sink_name(&state.table)
     {
+        if let Some(mut held) = ctx.sink_held.get()
+        {
+            restart::log_held(service, &mut held);
+            ctx.sink_held.set(Some(held));
+        }
         let line = OpenLine {
             service,
             kind: start.kind(),
@@ -926,8 +932,9 @@ fn sink_watch_due(state: &mut SvcmgrState, ctx: &restart::RestartCtx)
 }
 
 /// Print `first(service)` for the log-sink service, then the held lines of
-/// the death the running instance restarted, on the serial driver
-/// (`emergency::print`), since no log sink takes svcmgr's lines.
+/// the death the running instance restarted when it still owes them
+/// (`SinkHeld::take`), on the serial driver (`emergency::print`), since no
+/// log sink takes svcmgr's lines.
 fn print_sink_lines(
     state: &mut SvcmgrState,
     ctx: &restart::RestartCtx,
@@ -942,8 +949,10 @@ fn print_sink_lines(
     {
         return;
     };
-    let held = ctx.sink_held.get();
-    let died = held.into_iter().flat_map(|held| held.died(service));
+    let mut held = ctx.sink_held.get();
+    let owed = held.as_mut().and_then(SinkHeld::take);
+    ctx.sink_held.set(held);
+    let died = owed.into_iter().flat_map(|(lines, _)| lines.died(service));
     emergency::print(
         registry,
         ctx.ipc_buf,

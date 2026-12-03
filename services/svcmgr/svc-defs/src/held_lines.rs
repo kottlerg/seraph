@@ -355,6 +355,57 @@ impl HeldLines
     }
 }
 
+/// The held lines of the log-sink death the running instance restarted, with
+/// the restart's attempt, and whether svcmgr still owes them
+/// (`services/svcmgr/docs/restart-protocol.md` § Supervision hierarchy).
+/// svcmgr writes them once, by whichever comes first: it logs them when the
+/// endpoint has a receiver, at once for an instance with a handover source
+/// and at its gate for one with none (`crate::sink_watch::Kind`), or prints
+/// the death's lines on the serial driver at the report of a gate still
+/// closed, at the instance's kill, or at its death. A line logged to an
+/// instance that takes nothing would wait out the log client's first-call
+/// bound on svcmgr's only thread and be dropped.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SinkHeld
+{
+    lines: HeldLines,
+    attempt: u32,
+    owed: bool,
+}
+
+impl SinkHeld
+{
+    /// The held lines `lines` of a restart, its `attempt`, owed.
+    #[must_use]
+    pub const fn new(lines: HeldLines, attempt: u32) -> Self
+    {
+        Self {
+            lines,
+            attempt,
+            owed: true,
+        }
+    }
+
+    /// The lines and the attempt to write now, when they are still owed:
+    /// they are owed no more. `None` once they were taken.
+    pub const fn take(&mut self) -> Option<(HeldLines, u32)>
+    {
+        if !self.owed
+        {
+            return None;
+        }
+        self.owed = false;
+        Some((self.lines, self.attempt))
+    }
+
+    /// Whether the lines are still owed.
+    #[must_use]
+    pub const fn owed(&self) -> bool
+    {
+        self.owed
+    }
+}
+
 #[cfg(test)]
 mod tests
 {

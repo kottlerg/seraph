@@ -99,6 +99,16 @@ impl Kind
             Self::Restart => "restart",
         }
     }
+
+    /// Whether the log endpoint has a receiver while an instance of this
+    /// kind starts: init-logd, which serves it until the handover ends, for
+    /// every kind but [`Kind::Restart`], whose instance is the endpoint's only
+    /// possible receiver and takes nothing before its gate opens.
+    #[must_use]
+    pub const fn receives_before_gate(self) -> bool
+    {
+        !matches!(self, Self::Restart)
+    }
 }
 
 /// The last step of its start a log-sink instance is known to have reached.
@@ -758,6 +768,72 @@ mod tests
         assert!(start.on_bits(CONSOLE_WRITERS_OPEN | GATE_OPEN, SINK_OPEN_BOUND_NS + MS));
         assert_eq!(start.due(SINK_OPEN_BOUND_NS + MS), None);
         assert_eq!(start.poll(SINK_OPEN_BOUND_NS + 2 * MS), Watch::Idle);
+    }
+
+    /// The held lines of a death, for the tests of their write.
+    const HELD: crate::held_lines::HeldLines = crate::held_lines::HeldLines {
+        hang: None,
+        routed_reason: EXIT_KILLED,
+        bootstrap_deaths: 0,
+        last_reason: EXIT_KILLED,
+        waited: None,
+    };
+
+    #[test]
+    fn only_an_instance_with_a_handover_source_takes_lines_before_its_gate()
+    {
+        assert!(Kind::Launch.receives_before_gate());
+        assert!(Kind::HandoverRestart.receives_before_gate());
+        assert!(!Kind::Restart.receives_before_gate());
+    }
+
+    // The defect caught (PR #2020's review): svcmgr logged a restarted
+    // instance's held lines at its round, to an instance that takes nothing
+    // before its gate, so they timed out after the log client's first-call
+    // bound (5000 ms) and were dropped, and a gate that opened after that and
+    // before the report's bound got no report: the lines reached neither logd
+    // nor the serial driver. They are now owed until the gate, whenever it
+    // opens before the report, and taken there once.
+    #[test]
+    fn a_gate_before_the_report_takes_the_owed_lines_once()
+    {
+        let round = MS;
+        let mut at_ms = 0;
+        while at_ms < SINK_OPEN_BOUND_MS
+        {
+            let gate = round + at_ms * MS;
+            let mut start = SinkStart::new(Kind::Restart, 0);
+            start.round_served(round);
+            let mut held = crate::held_lines::SinkHeld::new(HELD, 2);
+            assert!(held.owed());
+            assert!(start.on_bits(OWNER_STARTED | CONSOLE_WRITERS_OPEN | GATE_OPEN, gate));
+            assert_eq!(
+                held.take(),
+                Some((HELD, 2)),
+                "gate {at_ms} ms after the round"
+            );
+            assert_eq!(start.due(round + SINK_OPEN_BOUND_NS), None);
+            assert_eq!(held.take(), None);
+            at_ms += 500;
+        }
+    }
+
+    #[test]
+    fn a_report_takes_the_owed_lines_and_a_later_gate_none()
+    {
+        let mut start = SinkStart::new(Kind::Restart, 0);
+        start.round_served(0);
+        let mut held = crate::held_lines::SinkHeld::new(HELD, 2);
+        assert_eq!(start.poll(SINK_OPEN_BOUND_NS), Watch::Due);
+        assert_eq!(
+            start.due(SINK_OPEN_BOUND_NS),
+            Some(Due::Report(Reached::Round))
+        );
+        // The report prints them.
+        assert_eq!(held.take(), Some((HELD, 2)));
+        assert!(start.on_bits(GATE_OPEN, SINK_OPEN_BOUND_NS + MS));
+        assert!(!held.owed());
+        assert_eq!(held.take(), None);
     }
 
     #[test]

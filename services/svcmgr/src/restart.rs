@@ -31,7 +31,7 @@ use ipc::bootstrap::{RoundEnd, ServeFailure};
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels};
 use std::os::seraph::process::ArgvEnvCap;
 use svcmgr_defs::DeathTag;
-use svcmgr_defs::held_lines::{Down, HeldLines, Line, Service};
+use svcmgr_defs::held_lines::{Down, HeldLines, Line, Service, SinkHeld};
 use svcmgr_defs::memory_wait::{CreateFailure, MemoryWait, MemoryWaits, Refused, Retry, WaitPath};
 use svcmgr_defs::sink_watch::{
     Destroy, Hang, HungLine, Killed, Kind, SINK_DESTROY_BOUND_MS, SinkStart,
@@ -565,9 +565,11 @@ pub struct RestartCtx
     /// cleared when its death is routed. `None` while no instance runs.
     pub sink_start: core::cell::Cell<Option<SinkStart>>,
     /// The held lines of the log-sink death the running instance restarted,
-    /// which the report of an instance that does not open its gate prints
-    /// (`crate::emergency`). `None` for a first launch.
-    pub sink_held: core::cell::Cell<Option<HeldLines>>,
+    /// until svcmgr logs them, or prints them on the serial driver
+    /// (`crate::emergency`) at the report of an instance that does not open
+    /// its gate, at its kill, or at its death ([`SinkHeld`]). `None` for a
+    /// first launch.
+    pub sink_held: core::cell::Cell<Option<SinkHeld>>,
     /// The hang of the log-sink instance svcmgr killed last
     /// ([`kill_hung_sink`]), until the held lines that name it are written
     /// or printed (`HeldLines::hang`). `None` when no kill waits for them.
@@ -682,8 +684,10 @@ pub fn handle_death(
     // wait for the new instance as any first line would.
     let lines = if matches!(recipe, Some(r) if r.log_sink)
     {
-        // The dead instance's start record goes with it.
+        // The dead instance's start record goes with it, and the lines it
+        // owed, which no receiver will take, are printed.
         ctx.sink_start.set(None);
+        print_owed_lines(svc, ctx, registry);
         DeathLines::Held
     }
     else
@@ -783,7 +787,10 @@ pub fn handle_death(
     {
         write_held_lines(svc, ctx, held);
     }
-    std::os::seraph::log!("service restarted: {}", svc.name_str());
+    else
+    {
+        std::os::seraph::log!("service restarted: {}", svc.name_str());
+    }
     DeathOutcome::Restarted
 }
 
@@ -875,7 +882,10 @@ pub fn retry_memory_wait(
             {
                 write_held_lines(svc, ctx, held(wait.waited()));
             }
-            std::os::seraph::log!("service restarted: {}", svc.name_str());
+            else
+            {
+                std::os::seraph::log!("service restarted: {}", svc.name_str());
+            }
             Some(DeathOutcome::Restarted)
         }
         Respawn::DiedInBootstrap(reason) =>
@@ -952,21 +962,64 @@ enum DeathLines
     Held,
 }
 
-/// Write the log sink's held lines once its next instance runs
-/// ([`DeathLines::Held`]): tell the log client that the receiver restarted,
-/// since it last timed out on the dead instance and must wait for this one as
-/// for a first line, then the lines of `held` (`HeldLines::restarted`), the
-/// restart's attempt last. `held` is kept for the report of an instance that
-/// does not open its gate ([`RestartCtx::sink_held`]).
+/// Hold the log sink's lines once its next instance runs
+/// ([`DeathLines::Held`]) until a receiver takes them ([`SinkHeld`]): log them
+/// now when the log endpoint has one while the instance starts
+/// (`Kind::receives_before_gate`), and otherwise keep them owed
+/// ([`RestartCtx::sink_held`]) for svcmgr to log at the instance's gate
+/// (`crate::sink_steps`) or print first.
 fn write_held_lines(svc: &ServiceEntry, ctx: &RestartCtx, held: HeldLines)
 {
-    ctx.sink_held.set(Some(held));
     ctx.sink_hang.set(None);
+    let mut owed = SinkHeld::new(held, svc.restart_count);
+    if ctx
+        .sink_start
+        .get()
+        .is_none_or(|start| start.kind().receives_before_gate())
+    {
+        log_held(svc.name_str(), &mut owed);
+    }
+    ctx.sink_held.set(Some(owed));
+}
+
+/// Log the log sink's held lines when they are still owed ([`SinkHeld::take`]):
+/// tell the log client that the receiver restarted, since it last timed out
+/// on the dead instance and must wait for this one as for a first line, then
+/// the lines (`HeldLines::restarted`), the restart's attempt and the restart
+/// last.
+pub(crate) fn log_held(service: &str, held: &mut SinkHeld)
+{
+    let Some((lines, attempt)) = held.take()
+    else
+    {
+        return;
+    };
     std::os::seraph::log::receiver_restarted();
-    for line in held.restarted(svc.name_str(), svc.restart_count)
+    for line in lines.restarted(service, attempt)
     {
         log_line(&line);
     }
+    std::os::seraph::log!("service restarted: {service}");
+}
+
+/// Print on the serial driver the held lines the log sink's instance owed
+/// when it died before its gate ([`SinkHeld`]): owed only by an instance
+/// with no handover source, so init was reaped and svcmgr is the UART's
+/// writer (`crate::emergency`).
+fn print_owed_lines(svc: &ServiceEntry, ctx: &RestartCtx, registry: &mut registry::Registry)
+{
+    let Some(mut held) = ctx.sink_held.get()
+    else
+    {
+        return;
+    };
+    let Some((lines, _)) = held.take()
+    else
+    {
+        return;
+    };
+    ctx.sink_held.set(Some(held));
+    crate::emergency::print(registry, ctx.ipc_buf, lines.died(svc.name_str()));
 }
 
 /// Log the death of `svc` and its exit reason.

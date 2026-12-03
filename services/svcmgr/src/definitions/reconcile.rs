@@ -35,8 +35,6 @@
 //!
 //! After reconciliation the supervision loop runs unchanged.
 
-use std::os::seraph::log;
-
 use super::parse::parse;
 use super::{Definition, NamespaceShape, RestartPolicy, SERVICES_DIR, launch, shutdown_actuator};
 use svcmgr_defs::DeathTag;
@@ -216,7 +214,7 @@ pub fn reconcile_and_launch(
         endowed_servers::death(pending, endowed_servers::VFSD, ctx.ipc_buf).map_or(Ok(()), Err)
     };
     server_death(pending)?;
-    log!(debug: "scanning {SERVICES_DIR}");
+    crate::log!(debug: "scanning {SERVICES_DIR}");
 
     let dir = match IndexedDir::open(SERVICES_DIR)
     {
@@ -225,7 +223,7 @@ pub fn reconcile_and_launch(
         {
             server_death(pending)?;
             // log-lint: allow(sender-name) the signing case `index` (xtask/src/commands/test/signing.rs)
-            log!(
+            crate::log!(
                 warn: "svcmgr: {SERVICES_DIR}/index not read ({:?}); no recipe is read",
                 e.kind()
             );
@@ -249,18 +247,18 @@ pub fn reconcile_and_launch(
     {
         if !is_recipe_name(name)
         {
-            log!(warn: "{SERVICES_DIR}/{name}: named by the index but not a recipe");
+            crate::log!(warn: "{SERVICES_DIR}/{name}: named by the index but not a recipe");
             continue;
         }
         if entries.try_reserve(1).is_err()
         {
-            log!(warn: "{SERVICES_DIR}/{name}: no memory to list");
+            crate::log!(warn: "{SERVICES_DIR}/{name}: no memory to list");
             continue;
         }
         let Some(name) = try_string(name)
         else
         {
-            log!(warn: "{SERVICES_DIR}/{name}: no memory to list");
+            crate::log!(warn: "{SERVICES_DIR}/{name}: no memory to list");
             continue;
         };
         // Within the slot reserved above, so the push cannot grow.
@@ -275,12 +273,12 @@ pub fn reconcile_and_launch(
     let Some(mut defs) = parse_recipes(&dir, &entries, pending, ctx.ipc_buf)?
     else
     {
-        log!(warn: "{SERVICES_DIR}: no memory to parse {} recipes", entries.len());
+        crate::log!(warn: "{SERVICES_DIR}: no memory to parse {} recipes", entries.len());
         release_unsupervised(pending, "no memory for the recipes");
         return Ok((Reconciled::Running, None));
     };
     svcmgr_defs::launch_order(&mut defs, |def| {
-        log!(
+        crate::log!(
             warn: "seed cycle: {} launched before a provider it seeds from",
             def.name
         );
@@ -300,14 +298,14 @@ pub fn reconcile_and_launch(
     // One entropy-authority holder, the first declaration in launch order;
     // any later one is a configuration error, launched without the cap.
     svcmgr_defs::keep_one_entropy_holder(&mut defs, |def| {
-        log!(
+        crate::log!(
             warn: "second entropy_authority ignored: {}",
             def.name
         );
     });
     // One PMU-authority holder, chosen the same way.
     svcmgr_defs::keep_one_pmu_holder(&mut defs, |def| {
-        log!(
+        crate::log!(
             warn: "second pmu_authority ignored: {}",
             def.name
         );
@@ -402,7 +400,7 @@ fn launch_defs(
             }
             else
             {
-                log!(
+                crate::log!(
                     warn: "second shutdown_actuator ignored: {}",
                     def.name
                 );
@@ -451,7 +449,7 @@ fn parse_recipes(
                     return Err(exit_reason);
                 }
                 // log-lint: allow(sender-name) the signing case `configuration` (xtask/src/commands/test/signing.rs)
-                log!(
+                crate::log!(
                     warn: "svcmgr: {}/{filename}: named by the index, not read ({:?}); dropped",
                     dir.dir(),
                     e.kind()
@@ -462,14 +460,14 @@ fn parse_recipes(
         let Ok(contents) = core::str::from_utf8(verified.bytes())
         else
         {
-            log!(warn: "parse {}/{filename}: not UTF-8", dir.dir());
+            crate::log!(warn: "parse {}/{filename}: not UTF-8", dir.dir());
             continue;
         };
         match parse(service_name, contents)
         {
             // Within the capacity reserved above, so the push cannot grow.
             Ok(d) => defs.push(d),
-            Err(e) => log!(warn: "parse {}/{filename}: {e}", dir.dir()),
+            Err(e) => crate::log!(warn: "parse {}/{filename}: {e}", dir.dir()),
         }
     }
     Ok(Some(defs))
@@ -497,7 +495,7 @@ fn record_shutdown_actuator(
         {
             table.shutdown_actuator = Some(ShutdownActuator { slot, badge });
         }
-        _ => log!(error: "shutdown actuator {service} has no supervised endpoint"),
+        _ => crate::log!(error: "shutdown actuator {service} has no supervised endpoint"),
     }
 }
 
@@ -534,7 +532,7 @@ fn handle_definition(
         .find(|p| !p.consumed && p.matches(&def.name))
     {
         slot.consumed = true;
-        log!(debug: "bind only: {}", def.name);
+        crate::log!(debug: "bind only: {}", def.name);
         // init-created service: init endowed its thread cap and the cap
         // its address space is observed through. Bind happens after the fact
         // (the thread has been running since its bootstrap spawn);
@@ -544,7 +542,7 @@ fn handle_definition(
 
     // Not registered by init → svcmgr launches it.
     // log-lint: allow(sender-name) the shutdown case's LAUNCHING_MARKER (xtask/src/commands/test/shutdown/core_death.rs)
-    log!("svcmgr: launching: {}", def.name);
+    crate::log!("svcmgr: launching: {}", def.name);
 
     // Every launch is supervised, a `restart = never` one included, whose
     // death is observed and logged and never restarted (`handle_death`).
@@ -566,7 +564,7 @@ fn handle_definition(
     let Some((idx, tag)) = table.reserve()
     else
     {
-        log!(
+        crate::log!(
             warn: "no memory for {}'s service-table slot",
             def.name
         );
@@ -579,7 +577,7 @@ fn handle_definition(
     let (Some(mut entry), Some(mut recipe)) = (build_entry(def), recipe_from(def))
     else
     {
-        log!(warn: "no memory for {}'s entry", def.name);
+        crate::log!(warn: "no memory for {}'s entry", def.name);
         return None;
     };
     recipe.shutdown_actuator = role == launch::Role::ShutdownActuator;
@@ -587,7 +585,7 @@ fn handle_definition(
     let Some(launched) = launch::launch(def, ctx, registry, tag, role)
     else
     {
-        log!(error: "launch failed: {}", def.name);
+        crate::log!(error: "launch failed: {}", def.name);
         return None;
     };
 
@@ -623,7 +621,7 @@ fn handle_definition(
 fn log_boot_death(def: &Definition, exit_reason: u64)
 {
     // log-lint: allow(sender-name) the shutdown case's BOOT_DEATH_MARKER (xtask/src/commands/test/shutdown/core_death.rs)
-    log!(
+    crate::log!(
         warn: "svcmgr: {} died during its bootstrap (exit reason {exit_reason:#x})",
         def.name
     );
@@ -675,7 +673,7 @@ fn bind_only(
     let Some((idx, tag)) = table.reserve()
     else
     {
-        log!(
+        crate::log!(
             warn: "no memory for {}'s service-table slot",
             def.name
         );
@@ -685,7 +683,7 @@ fn bind_only(
     let (Some(mut entry), Some(recipe)) = (build_entry(def), recipe_from(def))
     else
     {
-        log!(
+        crate::log!(
             warn: "{} runs unsupervised: no memory for its entry",
             def.name
         );
@@ -702,7 +700,7 @@ fn bind_only(
     {
         // Recorded all the same: a revoked thread cap is a death the resync
         // after reconciliation routes.
-        log!(warn: "bind only {}: death observer bind failed", def.name);
+        crate::log!(warn: "bind only {}: death observer bind failed", def.name);
     }
     entry.thread_cap = pending.thread_cap;
     let bound = match pending.observer
@@ -721,7 +719,7 @@ fn bind_only(
     };
     if !bound
     {
-        log!(
+        crate::log!(
             warn: "no address-space observer for {}",
             def.name
         );
@@ -847,7 +845,7 @@ pub fn release_unsupervised(pending: &mut [PendingRegistration], reason: &str)
 {
     for slot in pending.iter_mut().filter(|p| !p.consumed)
     {
-        log!(
+        crate::log!(
             warn: "{} runs unsupervised: {reason}",
             slot.name_str()
         );
@@ -869,7 +867,7 @@ fn report_orphans(pending: &[PendingRegistration])
         if !slot.consumed
         {
             // log-lint: allow(sender-name) the signing case `index` (xtask/src/commands/test/signing.rs)
-            log!(
+            crate::log!(
                 warn: "svcmgr: registered without definition: {} (refusing to bind)",
                 slot.name_str()
             );

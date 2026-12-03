@@ -68,23 +68,32 @@
 //! them whatever its node: the restart check shows that a logd in the reserve
 //! restarts while memory is critical, and the attach flags are what fail for a
 //! logd outside it. The phase attaches to logd before the fill, faults it once
-//! the level reads `CRITICAL`, and, once the level has fallen, requires
-//! svcmgr's restart line in the new instance's history to be stamped before
-//! svcmgr's line for its stop of the fixture, the first of each after the
-//! kill. svcmgr writes the stop line once procmgr has destroyed the fixture,
-//! which frees the memory, and it serves a stop and restarts a service on one
-//! event loop (`services/svcmgr/docs/restart-protocol.md` § Death detection),
-//! so a stop asked for while it restarts logd on its death waits for the
-//! restart. logd stamps each line while svcmgr's call of it waits, so the
-//! order of the two stamps is the order of the restart and the destroy,
-//! however long the restart takes and whether oomd or svctest asks for the
-//! stop. A create of the next instance that fails in any way, procmgr's
-//! refusal for want of memory or any other failure, moves logd's restart into
+//! the level reads `CRITICAL`, and, once the level has fallen, requires the
+//! new instance's history to hold svcmgr's line for its stop of the fixture,
+//! stamped after the kill. svcmgr writes the stop line once procmgr has
+//! destroyed the fixture, which frees the memory, and it serves a stop and
+//! restarts a service on one event loop, its only thread
+//! (`services/svcmgr/docs/restart-protocol.md` § Death detection): a log call
+//! it made before it created the new instance ended before the create,
+//! answered by the faulted instance or timed out, so only a stop served after
+//! the create can have its line in the new instance's history. The line's
+//! presence is thus the order of the restart and the destroy, however long the
+//! restart takes and whether oomd or svctest asks for the stop. No stamp gives
+//! that order: every line the new instance holds is stamped after its
+//! creation, and svcmgr holds its restart line until it reads the instance's
+//! gate bit, serving a stop asked for meanwhile first. A stop line svcmgr
+//! writes before that gate waits for it within a log call's bound rather than
+//! being dropped, since svcmgr tells its log client that the receiver
+//! restarted when it creates the instance
+//! (`services/svcmgr/docs/restart-protocol.md` § Log sink start and emergency
+//! print). The phase's report dates the restart by the instance's creation,
+//! which svcmgr's open line gives: its stamp less its gate time. A create of
+//! the next instance that fails in any way, procmgr's refusal for want of memory or any other failure, moves logd's restart into
 //! the log sink's memory wait (`svcmgr_defs::memory_wait`), and svcmgr serves
 //! events meanwhile: a stop asked for then is served during the wait, and its
 //! line, written while no logd receives, is dropped, while a timed retry the
-//! wait makes at `CRITICAL` can restart logd before the stop. Before the two
-//! order checks, the phase therefore fails naming the wait when the new
+//! wait makes at `CRITICAL` can restart logd before the stop. Before the
+//! order check, the phase therefore fails naming the wait when the new
 //! instance's history holds svcmgr's line for a restart the wait made
 //! (`svcmgr_defs::memory_wait::WaitedLine`) stamped after the kill: the line
 //! names the failure of the create that entered the wait, which the phase
@@ -101,8 +110,7 @@
 //! then serves the stop while the faulted instance still answers, and that
 //! instance takes the stop line into a history its successor does not hold.
 //! The restart is then not made while memory is critical, and the phase fails
-//! saying so: when svcmgr's restart line is stamped after the level was read
-//! fallen, which follows the stop, or when no stop line follows the restart.
+//! saying so, since the new instance's history holds no stop line.
 //! After the kill, in the same window,
 //! the phase makes the creates of `super::critical_creates` (svctest's own,
 //! refused `OUT_OF_MEMORY`, and a reserve creator's, which succeeds), and
@@ -162,7 +170,8 @@ const RESTART_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// svcmgr's first and last lines about the death, which it writes once the
-/// next instance runs (`services/svcmgr/src/restart.rs` `handle_death`).
+/// next instance takes them (`services/svcmgr/src/restart.rs`
+/// `write_held_lines`).
 const SVCMGR_LINES: [&[u8]; 2] = [b"service died: logd", b"service restarted: logd"];
 
 /// svcmgr's line for its stop of the `memhog` fixture, which it writes once
@@ -292,19 +301,14 @@ pub fn logd_reserve_phase(caps: &Caps)
         );
     }
     let restarted_us = await_line_after(caps.logd_query, SVCMGR_LINES[1], killed_us, phase);
-    await_open_line(caps.logd_query, restarted_us, phase);
-    assert!(
-        restarted_us < fallen_us,
-        "{phase}: svcmgr restarted logd at {restarted_us} us, after the level had fallen by \
-         {fallen_us} us: logd's death reached svcmgr after its stop of memhog, so the restart was \
-         not made while memory was critical"
-    );
+    let created_us = await_open_line(caps.logd_query, restarted_us, phase);
     let stopped_us =
         line_after(caps.logd_query, MEMHOG_STOP_LINE, killed_us).unwrap_or_else(|last| {
             panic!(
-                "{phase}: logd's next instance, restarted at {restarted_us} us, holds no {:?} line \
-             stamped after {killed_us} us within {} s: svcmgr stopped memhog before logd's death \
-             reached it, and the faulted instance took the line{}",
+                "{phase}: logd's next instance, created at {created_us} us, holds no {:?} line \
+                 stamped after {killed_us} us within {} s: svcmgr stopped memhog before it \
+                 restarted logd, so the restart was not made while memory was critical (the \
+                 level read fallen by {fallen_us} us){}",
                 String::from_utf8_lossy(MEMHOG_STOP_LINE),
                 RESTART_TIMEOUT.as_secs(),
                 last_failure(last.as_deref())
@@ -319,13 +323,8 @@ pub fn logd_reserve_phase(caps: &Caps)
         let _ = syscall::cap_delete(cap);
     }
     require_reserve(flags, phase, "the restarted");
-    assert!(
-        restarted_us < stopped_us,
-        "{phase}: logd's next instance took svcmgr's restart line at {restarted_us} us, after \
-         svcmgr's stop of memhog at {stopped_us} us: logd restarted only once memory was freed"
-    );
-    let took = restarted_us.saturating_sub(killed_us) / 1000;
-    let lead = stopped_us.saturating_sub(restarted_us) / 1000;
+    let took = created_us.saturating_sub(killed_us) / 1000;
+    let lead = stopped_us.saturating_sub(created_us) / 1000;
     std::os::seraph::log!(
         "logd_reserve: logd restarted at critical memory, took={took} ms lead={lead} ms"
     );
@@ -783,11 +782,16 @@ fn oldest_after<T>(
 
 /// Wait for svcmgr's open line of logd's next instance
 /// (`svcmgr_defs::sink_watch::OpenLine`) stamped at or after `restarted_us`,
-/// its `service restarted` line: svcmgr logs it once it reads the instance's
-/// gate bit, so the line proves that the bit reached svcmgr, which ends its
-/// watch of the instance (`services/svcmgr/docs/restart-protocol.md` § Log
-/// sink start and emergency print). `phase` names the phase in a failure.
-fn await_open_line(query: u64, restarted_us: u64, phase: &str)
+/// its `service restarted` line, and return when the instance was created:
+/// the line's stamp less its gate time, the time from the instance's creation
+/// to svcmgr's read of its gate bit. svcmgr logs the line once it reads that
+/// bit, so the line proves that the bit reached svcmgr, which ends its watch
+/// of the instance (`services/svcmgr/docs/restart-protocol.md` § Log sink
+/// start and emergency print). The stamp is the line's receipt, after svcmgr's
+/// read, so the time returned is no earlier than the creation but for the gate
+/// time's rounding up to the millisecond; it dates the restart for the
+/// phase's report alone. `phase` names the phase in a failure.
+fn await_open_line(query: u64, restarted_us: u64, phase: &str) -> u64
 {
     let line = [
         svcmgr_defs::sink_watch::OPEN_START.as_bytes(),
@@ -795,7 +799,14 @@ fn await_open_line(query: u64, restarted_us: u64, phase: &str)
         b" ",
     ]
     .concat();
-    await_line_after(query, &line, restarted_us, phase);
+    let open_us = await_line_after(query, &line, restarted_us, phase);
+    let (_, gate_ms) = oldest_after(query, open_us, phase, |bytes| {
+        svcmgr_defs::sink_watch::read_open_gate_ms(bytes, LOGD_NAME)
+    })
+    .unwrap_or_else(|| {
+        panic!("{phase}: svcmgr's open line of logd stamped at {open_us} us gives no gate time")
+    });
+    open_us.saturating_sub(gate_ms.saturating_mul(1000))
 }
 
 /// The stamp of the oldest entry of logd's history, through `query`, that is
@@ -815,7 +826,9 @@ pub(super) fn await_line_after(query: u64, line: &[u8], after_us: u64, phase: &s
 
 /// The stamp of the oldest entry of logd's history, through `query`, that is
 /// stamped at or after `after_us` and holds `line`, read every
-/// [`POLL_INTERVAL`] until one is there. A failed read, one logd does not
+/// [`POLL_INTERVAL`] until one is there. Only an entry the instance retained
+/// itself counts (`ipc::log_query::ORIGIN_LIVE`): a previous boot's entry is
+/// stamped on that boot's clock. A failed read, one logd does not
 /// answer within its bound included, is read again. `Err` when none is there
 /// within [`RESTART_TIMEOUT`], with the last failed read, if any.
 fn line_after(query: u64, line: &[u8], after_us: u64) -> Result<u64, Option<String>>
@@ -827,7 +840,9 @@ fn line_after(query: u64, line: &[u8], after_us: u64) -> Result<u64, Option<Stri
         // Newest first: the last match read is the oldest.
         let mut oldest = None;
         match super::procmgr::try_logd_history_of(query, None, |entry| {
-            if entry.us >= after_us && contains(entry.bytes, line)
+            if entry.us >= after_us
+                && entry.origin == ipc::log_query::ORIGIN_LIVE
+                && contains(entry.bytes, line)
             {
                 oldest = Some(entry.us);
             }

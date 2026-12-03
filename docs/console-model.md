@@ -173,8 +173,9 @@ direct console paths remain as fallbacks for the life of the system.
    restart protocol](../services/svcmgr/docs/restart-protocol.md) § Supervision hierarchy.
 
    When no log sink takes svcmgr's lines (a restarted instance whose gate stays closed past its
-   bound, or a log sink that ends permanently down), svcmgr prints them on the serial driver
-   itself, the one userspace fallback beside init-logd's (svcmgr restart protocol,
+   bound, or a log sink that ends permanently down once init-logd no longer serves), svcmgr
+   prints them on the serial driver itself, the one userspace fallback beside init-logd's (svcmgr
+   restart protocol,
    [§ Log sink start and emergency print](../services/svcmgr/docs/restart-protocol.md#log-sink-start-and-emergency-print)).
 
 5. **Framebuffer-driver-mediated path** — once devmgr has spawned the

@@ -321,15 +321,16 @@ wait is one state machine, `svcmgr_defs::memory_wait` (host-tested over every tr
   `restart of logd waited <n> timed retries, first_failure=<failure>` and `service restarted`,
   `<failure>` naming the failure of the create that entered the wait:
   `out-of-memory` for procmgr's refusal for want of memory, `other` for any other. When the wait
-  ends down, svcmgr prints them on the serial driver itself, with
-  `restart of logd given up: create failed` (§ Log sink start and emergency print). An instance a
+  ends down, svcmgr writes them at once, with `restart of logd given up: create failed` and the
+  waited line counting the last refused retry, on the serial driver itself unless init-logd may
+  still serve (§ Log sink start and emergency print). An instance a
   retry makes that dies during its bootstrap is a new death, charged to the budget; a wait it enters
   carries the timed retries and that failure on, so the log sink's whole wait stays within the
   limit, and its held lines name the death the wait restarted and count the instances that died
   since.
 - **Down.** `permanent_death_outcome`: `critical` decides the rest, an `Unrecoverable` outcome
-  starting the graceful shutdown. For the log sink it first prints the held lines
-  (§ Log sink start and emergency print).
+  starting the graceful shutdown. For the log sink it first writes the held lines, on the serial
+  driver itself unless init-logd may still serve (§ Log sink start and emergency print).
 
 svcmgr waits on its own Notification (`std::os::seraph::memory_pressure_notification`, which the
 std runtime registers for every process) in its main wait set (badge 2), and takes its bits before
@@ -564,8 +565,9 @@ the rest `LOG_CALL_UNANSWERED_TIMEOUT_MS`, per
 once the new instance has started and been served its bootstrap round,
 with one line counting the instances that died during their bootstrap
 before it. When no instance follows (the policy or the budget refuses the restart, or its
-restart's memory wait ends down, § Decision tree), no receiver is left to take them, and svcmgr
-prints them on the serial driver itself (§ Log sink start and emergency print).
+restart's memory wait ends down, § Decision tree), svcmgr writes them at once: it logs them while
+init-logd may still serve the endpoint, and otherwise, with no receiver left, prints them on the
+serial driver itself (§ Log sink start and emergency print).
 While that wait holds, svcmgr writes none of them. Before it writes
 them it tells its log client that the receiver restarted
 (`std::os::seraph::log::receiver_restarted`): a line svcmgr wrote while the dead
@@ -616,8 +618,9 @@ read after the reconciliation's other launches, so its times are upper bounds.
 until its gate opens nothing takes svcmgr's lines, the death's held lines included, whose first
 call waits out `LOG_CALL_TIMEOUT_MS` on an instance that does not receive. svcmgr watches its gate
 (`SinkStart::poll`): its main loop's wait is bounded by the time left, beside the memory wait's
-timer and the serial clients' wait, and when the gate is still closed `SINK_OPEN_BOUND_MS`
-(8000 ms) after the instance's round, svcmgr prints
+timer and the serial clients' wait. When `SINK_OPEN_BOUND_MS` (8000 ms) have passed since the
+instance's round, svcmgr reads the Notification once more, so a bit the instance sent while svcmgr
+was busy counts, and when the gate is still closed it prints
 `log sink not open: <name> reached=<step> bound=8000 ms` at error, `<step>` the last step it read
 (`round`, `owner` or `writers`), then the held lines of the death the instance restarted. It
 reports once per instance and leaves the instance running; a gate that opens later logs the open
@@ -625,14 +628,18 @@ line. An instance of kind `launch` or `handover-restart` is not watched: init-lo
 its handover ends, and the serial clients' wait bounds its open
 ([service-definitions.md § Serial clients](service-definitions.md#serial-clients)).
 
-**A dead log sink.** When the log sink ends permanently down (§ Decision tree), no receiver is
-left. Before `route_death` starts any graceful shutdown, svcmgr prints the death's held lines,
+**A dead log sink.** When the log sink ends permanently down (§ Decision tree), before
+`route_death` starts any graceful shutdown, svcmgr writes the death's held lines,
 the line that says why (`restart policy says no restart`, `restart <name>: no vfs_path`,
 `restart budget spent: <name>`, or `restart of <name> given up: create failed` when its memory
 wait ends down), and the last line: `critical service unrecoverable: <name>; initiating graceful
 shutdown` for a `critical = yes` sink, `service down: <name>` otherwise, each at the level the
-written path logs it. The lines' words come from one source (`svcmgr_defs::held_lines`), from
-which svcmgr also logs them for every other service.
+written path logs it. While procmgr does not report init reaped (`QUERY_INIT_REAP`, or the query
+fails), init-logd may still serve the log endpoint, and it is then the UART's only userspace writer
+([console model](../../../docs/console-model.md#ownership-across-the-boot-lifecycle) § Ownership
+across the boot lifecycle): svcmgr logs the lines, which init-logd takes. Otherwise no receiver is
+left, and svcmgr prints them. The lines' words come from one source (`svcmgr_defs::held_lines`),
+from which svcmgr also logs them for every other service.
 
 **The print** (`emergency.rs`; its bytes and calls are `svcmgr_defs::emergency`'s). svcmgr
 resolves the serial class's first live driver as logd does: a SEND derived from the

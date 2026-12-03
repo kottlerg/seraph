@@ -116,8 +116,9 @@ impl Kind
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum KillLines
 {
-    /// Logged: init-logd serves the log endpoint, but in the window
-    /// [`kill_lines`] names, where no one takes the lines.
+    /// Logged, through init-logd: no one takes the lines once a handover,
+    /// the instance's own or an earlier one's, has released it
+    /// ([`kill_lines`] and [`not_destroyed_lines`] say when).
     Logged,
     /// Printed on the serial driver (`crate::emergency`).
     Printed,

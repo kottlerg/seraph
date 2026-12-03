@@ -1074,7 +1074,12 @@ The IoPort dealloc arm runs `withdraw_everywhere` before the object's bytes go. 
 the thread registry and, under each thread's `sched_lock`, drops the records naming the
 object (compared by address, never dereferenced) and rebuilds the bitmap from the rest; the walk
 holds the registry lock a batch at a time, with an interrupt window between batches; a
-bind through the object holds a pin on it, so none can record it once the teardown runs.
+bind through the object holds a pin on it, so none can record it once the teardown runs. A bind
+keeps the records ordered by first port, so the rebuild denies every port and then permits, record
+by record, the ports of each past the last one permitted: each port is permitted at most once,
+and `gdt::permit_port_range` clears a range's whole bytes by one fill. One thread's rebuild
+therefore writes the bitmap's 8 KiB at most twice and reads each record once, whatever the
+bindings' widths, which is what the walk's constant charge for an acted visit assumes.
 `dealloc_object(Thread)` detaches a dying thread's table under the same lock before
 freeing it. If any bitmap changed, `gdt::invalidate_all_iopbs` stores an out-of-limit
 `iopb_offset` into every CPU's TSS, with a trailing fence, so every ring-3 port access after

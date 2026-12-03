@@ -36,23 +36,18 @@ use crate::arch::current::trap_frame::TrapFrame;
 use syscall::SyscallError;
 
 /// SBI System Reset (SRST) extension ID — ASCII "SRST".
-#[cfg(not(test))]
 const SBI_EXT_SRST: u64 = 0x5352_5354;
 
 /// SBI System Suspend (SUSP) extension ID — ASCII "SUSP".
-#[cfg(not(test))]
 const SBI_EXT_SUSP: u64 = 0x5355_5350;
 
 /// SBI CPPC (processor performance control) extension ID — ASCII "CPPC".
-#[cfg(not(test))]
 const SBI_EXT_CPPC: u64 = 0x4350_5043;
 
 /// SBI Base extension ID (version / extension probe; read-only).
-#[cfg(not(test))]
 const SBI_EXT_BASE: u64 = 0x10;
 
 /// SBI Debug Console (DBCN) extension ID — ASCII "DBCN".
-#[cfg(not(test))]
 const SBI_EXT_DBCN: u64 = 0x4442_434E;
 
 /// Map an SBI extension ID to the `SbiControl` right required to forward it.
@@ -62,7 +57,6 @@ const SBI_EXT_DBCN: u64 = 0x4442_434E;
 /// with `InvalidArgument` regardless of cap. Adding a sanctioned extension is
 /// one entry here, one `RIGHTS_SBI_*` constant in `abi/syscall`, and one
 /// `SbiRights` bit in `cap::slot`.
-#[cfg(not(test))]
 fn sbi_required_right(extension: u64) -> Option<crate::cap::slot::SbiRights>
 {
     use crate::cap::slot::SbiRights;
@@ -123,4 +117,49 @@ pub fn sys_sbi_call(tf: UserFrame) -> Result<u64, SyscallError>
 pub fn sys_sbi_call(_tf: &mut TrapFrame) -> Result<u64, syscall::SyscallError>
 {
     Err(syscall::SyscallError::NotSupported)
+}
+
+#[cfg(test)]
+mod tests
+{
+    use super::*;
+
+    // Defect guarded: a sanctioned extension gated by another extension's
+    // right, so that a cap narrowed to one right (pwrmgr's Reset-only
+    // derivation) forwards an extension it was never given.
+    #[test]
+    fn each_sanctioned_extension_requires_its_own_right()
+    {
+        use crate::cap::slot::SbiRights;
+        assert_eq!(sbi_required_right(SBI_EXT_SRST), Some(SbiRights::RESET));
+        assert_eq!(sbi_required_right(SBI_EXT_CPPC), Some(SbiRights::CPPC));
+        assert_eq!(sbi_required_right(SBI_EXT_BASE), Some(SbiRights::BASE));
+    }
+
+    // Defect guarded: the kernel forwards an extension whose forwarding breaks
+    // a kernel invariant (docs/capability-model.md § `SbiControl`, Kernel
+    // floor): one the kernel drives itself (TIME, IPI, RFENCE, HSM, FWFT,
+    // SSE), PMU, whose counters count every thread on the hart, SUSP, whose
+    // caller would choose the physical address the hart resumes at in S-mode,
+    // DBCN, whose buffer functions name a physical address the firmware reads
+    // or writes, or a legacy extension.
+    #[test]
+    fn extensions_reaching_kernel_state_are_never_forwarded()
+    {
+        const FLOOR: [u64; 9] = [
+            0x5449_4D45, // TIME
+            0x0073_5049, // IPI ("sPI")
+            0x5246_4E43, // RFENCE ("RFNC")
+            0x0048_534D, // HSM
+            0x0050_4D55, // PMU
+            0x4657_4654, // FWFT
+            0x0053_5345, // SSE
+            0x5355_5350, // SUSP
+            0x4442_434E, // DBCN
+        ];
+        for extension in FLOOR.into_iter().chain(0x00..=0x0F)
+        {
+            assert_eq!(sbi_required_right(extension), None, "EID {extension:#x}");
+        }
+    }
 }

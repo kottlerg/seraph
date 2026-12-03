@@ -144,13 +144,14 @@ pub fn read_list(ctx: &BuildContext, arch: Arch, harness: Harness) -> Result<Bun
 /// The bundle list `text` holds. A line is blank, a comment (`#` first),
 /// `init <path>`, naming the object of the `init` slot, or `<path>`, naming
 /// an entry. Every path is an install path short enough to name an entry
-/// ([`fmt::ENTRY_NAME_LEN`]).
+/// ([`fmt::ENTRY_NAME_LEN`]), and none is the bundle's index
+/// ([`INDEX_NAME`]), which no list names.
 ///
 /// # Errors
 ///
-/// When a line is none of these, a path is not an install path or is longer
-/// than an entry name holds, an object is named twice, or the list has no
-/// `init` line or more than one.
+/// When a line is none of these, a path is not an install path, is longer
+/// than an entry name holds or is [`INDEX_NAME`], an object is named twice,
+/// or the list has no `init` line or more than one.
 pub fn parse_list(text: &str) -> Result<BundleList>
 {
     let mut init: Option<String> = None;
@@ -180,6 +181,10 @@ pub fn parse_list(text: &str) -> Result<BundleList>
                 "line {number}: {path} is longer than an entry name holds ({} bytes)",
                 fmt::ENTRY_NAME_LEN
             );
+        }
+        if path == INDEX_NAME
+        {
+            bail!("line {number}: {path} is the bundle's index, which the compose appends");
         }
         if init.as_deref() == Some(path) || entries.iter().any(|entry| entry == path)
         {
@@ -228,6 +233,12 @@ pub fn boot_modules(ctx: &BuildContext, arch: Arch) -> Result<Vec<String>>
 /// The path of the bundle from the ESP's root.
 pub const ESP_PATH: &str = "/EFI/seraph/bootstrap.bundle";
 
+/// The install path of the bundle's signed index, also the name of its entry
+/// ([`fmt::INDEX_ENTRY_NAME`]), which `crate::signing::sign_sysroot` writes
+/// for the harness a pack composes and [`compose`] appends to the bundle as
+/// its last entry.
+pub const INDEX_NAME: &str = "/config/boot/bundle.index";
+
 /// The path of the bundle on the ESP the sysroot stages,
 /// `sysroot/esp/EFI/seraph/bootstrap.bundle` ([`ESP_PATH`]).
 pub fn esp_path(ctx: &BuildContext) -> PathBuf
@@ -242,22 +253,44 @@ pub fn esp_path(ctx: &BuildContext) -> PathBuf
 /// installed bootloader embeds; the sysroot must be signed for `harness`
 /// already ([`crate::signing::sign_for_harness`]). The bundle carries the
 /// boot-time policy, which the bootloader requires, and a policy its
-/// consumers accept ([`check_policy`]).
+/// consumers accept ([`check_policy`]), and, last, the installed index of
+/// the bundle ([`INDEX_NAME`]), which names every other entry with its body
+/// ([`check_index`]).
 ///
 /// # Errors
 ///
-/// Those of [`read_list`] and [`check_policy`]; when an installed file is
-/// missing or unreadable, when an entry does not verify as the bootloader
-/// will, when the installed bootloader holds no trust store, and on an I/O
-/// failure writing the bundle.
+/// Those of [`read_list`], [`check_policy`] and [`check_index`]; when an
+/// installed file is missing or unreadable, when an entry does not verify as
+/// the bootloader will, when the installed bootloader holds no trust store,
+/// and on an I/O failure writing the bundle.
 pub fn compose(ctx: &BuildContext, arch: Arch, harness: Harness, out: &Path) -> Result<()>
 {
     let list = read_list(ctx, arch, harness)?;
     let store = installed_store(ctx)?;
-    let entries = entries(ctx, &list)?;
-    let bodies = bodies(&store, arch, &entries)?;
+    let mut entries = entries(ctx, &list)?;
+    let mut bodies = bodies(&store, arch, &entries)?;
     check_policy(&bodies)
         .with_context(|| format!("bundle: the {} harness's list", harness.name()))?;
+    let index = Entry {
+        name: INDEX_NAME.to_owned(),
+        source: ctx.sysroot.join(INDEX_NAME.trim_start_matches('/')),
+    };
+    let object = fs::read(&index.source).with_context(|| {
+        format!(
+            "bundle: read {} (run `cargo xtask build` first)",
+            index.source.display()
+        )
+    })?;
+    check_index(&store, arch, &object, &bodies).with_context(|| {
+        format!(
+            "bundle: {} is not the index of the {} harness's bundle (sign the sysroot for \
+             this harness: `cargo xtask build` or `cargo xtask mkdisk --harness`)",
+            index.source.display(),
+            harness.name()
+        )
+    })?;
+    entries.push(index);
+    bodies.push((INDEX_NAME.to_owned(), object));
 
     let parent = out.parent().context("bundle: bundle path has no parent")?;
     fs::create_dir_all(parent).with_context(|| format!("bundle: create {}", parent.display()))?;
@@ -381,6 +414,72 @@ fn check_policy(bodies: &[(String, Vec<u8>)]) -> Result<()>
     boot_policy::parse_module(object)
         .map(|_| ())
         .map_err(|e| err!("{policy} is refused ({e:?}), which would put every requirement on"))
+}
+
+/// The body of the bundle's index of the `(name, object)` entries `named`:
+/// each name with the SHA-512 of its object's body
+/// (`crate::signing::body_of`), in byte order, under the bundle's names
+/// rule (`objsig::index::Names::Bundle`).
+///
+/// # Errors
+///
+/// Those of `crate::signing::body_of` and `crate::signing::index_body_as`,
+/// which refuses a name twice or one neither `init` nor an install path.
+pub fn index_body_of(named: &[(String, Vec<u8>)]) -> Result<Vec<u8>>
+{
+    let mut lines = named
+        .iter()
+        .map(|(name, object)| {
+            let body = crate::signing::body_of(object)
+                .with_context(|| format!("reading the entry {name}"))?;
+            Ok((name.clone(), objsig::index::body_digest(body)))
+        })
+        .collect::<Result<Vec<crate::signing::IndexEntry>>>()?;
+    lines.sort();
+    crate::signing::index_body_as(&lines, objsig::Names::Bundle)
+}
+
+/// Check `object` as the bootloader will check the bundle's index of the
+/// entries `bodies`: it verifies under the encoded trust store `store` as
+/// configuration under [`INDEX_NAME`] ([`check_entry`]), and its body
+/// parses as an index of bundle names (`objsig::index::Names::Bundle`) that
+/// names each of `bodies` with the SHA-512 of its object's body and
+/// nothing else.
+///
+/// # Errors
+///
+/// When the index does not verify or parse, lacks an entry or names it with
+/// another body, or names a name no entry carries.
+fn check_index(store: &[u8], arch: Arch, object: &[u8], bodies: &[(String, Vec<u8>)])
+-> Result<()>
+{
+    let store = TrustStore::parse(store)
+        .map_err(|e| err!("the installed trust store does not parse ({e:?})"))?;
+    check_entry(&store, arch, INDEX_NAME, Role::Configuration, object)?;
+    let index = objsig::Index::parse_as(crate::signing::body_of(object)?, objsig::Names::Bundle)
+        .map_err(|e| err!("it does not parse as the bundle's index ({e:?})"))?;
+    for (name, object) in bodies
+    {
+        let digest = objsig::index::body_digest(crate::signing::body_of(object)?);
+        if !index.contains(name.as_bytes())
+        {
+            bail!("it does not name the entry {name}");
+        }
+        if !index.matches_digest(name.as_bytes(), &digest)
+        {
+            bail!("it names the entry {name} with another body");
+        }
+    }
+    if let Some(extra) = index
+        .names()
+        .find(|line| bodies.iter().all(|(name, _)| name.as_bytes() != *line))
+    {
+        bail!(
+            "it names {}, which the bundle does not carry",
+            String::from_utf8_lossy(extra)
+        );
+    }
+    Ok(())
 }
 
 /// Check `object` as the bootloader will check the bundle entry `name`
@@ -756,6 +855,7 @@ mod tests
         let entries = read_entries(&out);
         let names: Vec<&str> = std::iter::once(INIT_SLOT)
             .chain(list.entries.iter().map(String::as_str))
+            .chain(std::iter::once(INDEX_NAME))
             .collect();
         assert_eq!(
             entries
@@ -774,13 +874,98 @@ mod tests
         let other = root.join("elsewhere").join("bootstrap.bundle");
         compose(&ctx, arch, Harness::Ktest, &other).unwrap();
         let entries = read_entries(&other);
-        assert_eq!(entries.len(), 2);
+        assert_eq!(entries.len(), 3);
         assert_eq!(entries[0].0, INIT_SLOT);
         assert_eq!(
             entries[0].1,
             fs::read(ctx.sysroot.join("tests/ktest")).unwrap()
         );
         assert_eq!(entries[1].0, POLICY);
+        assert_eq!(entries[2].0, INDEX_NAME);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // Defect caught: a bundle whose index is not the last entry or not the
+    // installed one, does not name each other entry with the digest of its
+    // body, or names one the bundle lacks; a compose that writes a bundle
+    // whose index the bootloader refuses (another harness's, one older than
+    // an entry's body, one a list entry was added after); a list that names
+    // the index, which the compose appends.
+    #[test]
+    fn the_index_names_every_entry_with_its_body()
+    {
+        assert_eq!(INDEX_NAME.as_bytes(), fmt::INDEX_ENTRY_NAME);
+        let arch = Arch::Riscv64;
+        let (root, ctx, signer) = fixture("index", arch);
+        let out = esp_path(&ctx);
+        sign_sysroot(&ctx, &signer, arch, Harness::Init).unwrap();
+        compose(&ctx, arch, Harness::Init, &out).unwrap();
+        let entries = read_entries(&out);
+        let (carried, others) = entries.split_last().unwrap();
+        assert_eq!(carried.0, INDEX_NAME);
+        assert_eq!(
+            carried.1,
+            fs::read(ctx.sysroot.join(&INDEX_NAME[1..])).unwrap()
+        );
+        let body = crate::signing::body_of(&carried.1).unwrap();
+        let index = objsig::Index::parse_as(body, objsig::Names::Bundle).unwrap();
+        assert_eq!(index.len(), others.len());
+        for (name, object) in others
+        {
+            let digest = objsig::index::body_digest(crate::signing::body_of(object).unwrap());
+            assert!(index.matches_digest(name.as_bytes(), &digest), "{name}");
+        }
+        let refused = |want: &str| {
+            let error = compose(&ctx, arch, Harness::Init, &out).unwrap_err();
+            assert!(format!("{error:#}").contains(want), "{error:#}");
+        };
+
+        // Another validly signed body for an entry, the index left as it was.
+        let vfsd = ctx.sysroot.join("services/vfsd");
+        let good = fs::read(&vfsd).unwrap();
+        fs::write(&vfsd, b"\x7fELF another vfsd").unwrap();
+        signer
+            .sign_file(
+                &vfsd,
+                RoleSet::of(&[Role::Service, Role::BootModule]),
+                "/services/vfsd",
+            )
+            .unwrap();
+        refused("names the entry /services/vfsd with another body");
+        fs::write(&vfsd, &good).unwrap();
+        compose(&ctx, arch, Harness::Init, &out).unwrap();
+
+        // The ktest harness's index in a compose of the init bundle, and
+        // the init one's in a compose of the ktest bundle.
+        let installed = ctx.sysroot.join(&INDEX_NAME[1..]);
+        let init_index = fs::read(&installed).unwrap();
+        sign_sysroot(&ctx, &signer, arch, Harness::Ktest).unwrap();
+        refused("names the entry init with another body");
+        fs::write(&installed, &init_index).unwrap();
+        let error = compose(&ctx, arch, Harness::Ktest, &out).unwrap_err();
+        assert!(format!("{error:#}").contains("init"), "{error:#}");
+
+        // An entry added to the list after the sysroot was signed, and the
+        // index missing.
+        sign_sysroot(&ctx, &signer, arch, Harness::Init).unwrap();
+        let list = list_path(&ctx, arch, Harness::Init).unwrap();
+        let text = fs::read_to_string(&list).unwrap();
+        fs::write(&list, format!("{text}/services/drivers/serial\n")).unwrap();
+        let serial = ctx.sysroot.join("services/drivers/serial");
+        fs::write(&serial, b"\x7fELF serial").unwrap();
+        signer
+            .sign_file(
+                &serial,
+                RoleSet::of(&[Role::Driver, Role::BootModule]),
+                "/services/drivers/serial",
+            )
+            .unwrap();
+        refused("does not name the entry /services/drivers/serial");
+        fs::write(&list, &text).unwrap();
+        fs::remove_file(&installed).unwrap();
+        refused(INDEX_NAME);
+
+        parse_list(&format!("init /services/init\n{INDEX_NAME}\n")).unwrap_err();
         let _ = fs::remove_dir_all(&root);
     }
 

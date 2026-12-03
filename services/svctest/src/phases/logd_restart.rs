@@ -70,10 +70,20 @@
 //! kill. svcmgr writes the stop line once procmgr has destroyed the fixture,
 //! which frees the memory, and it serves a stop and restarts a service on one
 //! event loop (`services/svcmgr/docs/restart-protocol.md` § Death detection),
-//! so a stop asked for while it restarts logd waits for the restart. logd
-//! stamps each line while svcmgr's call of it waits, so the order of the two
-//! stamps is the order of the restart and the destroy, however long the
-//! restart takes and whether oomd or svctest asks for the stop.
+//! so a stop asked for while it restarts logd on its death waits for the
+//! restart. logd stamps each line while svcmgr's call of it waits, so the
+//! order of the two stamps is the order of the restart and the destroy,
+//! however long the restart takes and whether oomd or svctest asks for the
+//! stop. A create of the next instance that procmgr refuses moves logd's
+//! restart into the log sink's memory wait (`svcmgr_defs::memory_wait`), and
+//! svcmgr serves events meanwhile: a stop asked for then is served during the
+//! wait, and its line, written while no logd receives, is dropped, while a
+//! timed retry the wait makes at `CRITICAL` can restart logd before the stop.
+//! Before the two order checks, the phase therefore fails naming the refused
+//! create and the wait when the new instance's history holds svcmgr's line for
+//! a restart the wait made (`svcmgr_defs::memory_wait::WaitedLine`) stamped
+//! after the kill, and names the stop as served during the wait only when no
+//! stop line follows that line.
 //!
 //! The kill comes first in the window: oomd stops the fixture its grace after
 //! the level reads `CRITICAL` (`OOMD_GRACE_MS`, 2 s in its test recipe), and
@@ -157,8 +167,9 @@ const MEMHOG_STOP_LINE: &[u8] = b"stop memhog: stopped for a stop-authority hold
 /// the `memhog` fixture, and svctest stops it. logd's death reaches svcmgr once
 /// crashd has reported and declined the fault, within crashd's `FAULT_BOUND`
 /// (2 s) of the kill, and svcmgr then serves the stop only once it has
-/// restarted logd, so the hold outlasts the report and need not outlast the
-/// restart. oomd, when it stops the fixture, does so its grace after it reads
+/// restarted logd, unless the restart waits in the log sink's memory wait,
+/// which the phase fails naming; so the hold outlasts the report and need not
+/// outlast the restart. oomd, when it stops the fixture, does so its grace after it reads
 /// the level `CRITICAL` (`OOMD_GRACE_MS`, 2 s in its test recipe), which
 /// nothing orders after the report (see the module documentation). A test
 /// wait bound.
@@ -242,6 +253,26 @@ pub fn logd_reserve_phase(caps: &Caps)
         let _ = syscall::cap_delete(cap);
     }
     await_restart(caps.logd_query, authority, killed, phase);
+    let waited = oldest_after(caps.logd_query, killed_us, phase, |bytes| {
+        svcmgr_defs::memory_wait::waited_retries(bytes, LOGD_NAME)
+    });
+    if let Some((waited_us, retries)) = waited
+    {
+        let stop = oldest_after(caps.logd_query, waited_us, phase, |bytes| {
+            contains(bytes, MEMHOG_STOP_LINE).then_some(())
+        })
+        .map_or_else(
+            || String::from("svcmgr served memhog's stop during the wait, while no logd received"),
+            |(stopped_us, ())| {
+                format!("a retry restarted logd before svcmgr's stop of memhog at {stopped_us} us")
+            },
+        );
+        panic!(
+            "{phase}: svcmgr restarted logd through the log sink's memory wait, after {retries} \
+             timed retries (its line stamped at {waited_us} us): procmgr refused the create of \
+             logd's next instance while memory was critical; {stop}"
+        );
+    }
     let restarted_us = await_line_after(caps.logd_query, SVCMGR_LINES[1], killed_us, phase);
     assert!(
         restarted_us < fallen_us,
@@ -681,6 +712,50 @@ fn await_restart(query: u64, authority: u64, killed: u64, phase: &str)
 fn last_failure(last: Option<&str>) -> String
 {
     last.map_or_else(String::new, |e| format!("; the last read failed: {e}"))
+}
+
+/// The stamp of the oldest entry of logd's history, through `query`, that is
+/// stamped at or after `after_us` and that `matches` reads a value from, with
+/// that value; `None` when one answered read holds none. The `logd_reserve`
+/// phase reads svcmgr's line for a restart of logd the log sink's memory wait
+/// made (`svcmgr_defs::memory_wait::WaitedLine`) with it: svcmgr writes that
+/// line before its `service restarted` line, so a history [`await_restart`]
+/// has seen hold that one holds it too. A failed read is read again every
+/// [`POLL_INTERVAL`], for up to [`RESTART_TIMEOUT`]. `phase` names the phase in
+/// a failure.
+fn oldest_after<T>(
+    query: u64,
+    after_us: u64,
+    phase: &str,
+    mut matches: impl FnMut(&[u8]) -> Option<T>,
+) -> Option<(u64, T)>
+{
+    let start = Instant::now();
+    loop
+    {
+        // Newest first: the last match read is the oldest.
+        let mut oldest = None;
+        let read = super::procmgr::try_logd_history_of(query, None, |entry| {
+            if entry.us >= after_us
+                && let Some(value) = matches(entry.bytes)
+            {
+                oldest = Some((entry.us, value));
+            }
+            true
+        });
+        match read
+        {
+            Ok(()) => return oldest,
+            Err(e) if start.elapsed() >= RESTART_TIMEOUT => panic!(
+                "{phase}: logd's history was not read within {} s{}",
+                RESTART_TIMEOUT.as_secs(),
+                last_failure(Some(&e))
+            ),
+            Err(_) =>
+            {}
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
 }
 
 /// The stamp of the oldest entry of logd's history, through `query`, that is

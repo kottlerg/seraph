@@ -1886,7 +1886,9 @@ pub use pal_reserve::{ReserveError, ReservedRange, reserve_pages, unreserve_page
 /// read-write demand-paged region with the process's pager (memmgr).
 ///
 /// The range maps lazily: the first access to each page faults, the pager
-/// backs it read-write, and the access retries transparently. The process
+/// backs it read-write, and the access retries transparently. Its base is
+/// aligned to `process_layout::demand_region_align` (64 KiB), so each whole
+/// demand chunk of it is one aligned 64 KiB window. The process
 /// must be demand-paged — the system default; not created with
 /// `procmgr_labels::CREATE_PINNED` — otherwise the first fault kills the
 /// thread.
@@ -1906,8 +1908,9 @@ pub fn register_demand_paged(pages: u64) -> crate::io::Result<ReservedRange> {
     if memmgr_ep == 0 {
         return Err(crate::io::Error::other("seraph: no pager (memmgr unreachable)"));
     }
-    let range = reserve_pages(pages)
-        .map_err(|_| crate::io::Error::other("seraph: VA reservation failed"))?;
+    let range =
+        pal_reserve::reserve_pages_aligned(pages, process_layout::demand_region_align(pages), 0)
+            .map_err(|_| crate::io::Error::other("seraph: VA reservation failed"))?;
     // Top up this address space's page-table growth budget for the region, as
     // best effort. The pager maps frames into this AS on fault via
     // `map_page_pooled`, which draws intermediate page tables from the AS's
@@ -2184,9 +2187,16 @@ pub(crate) fn reserve_guarded_stack(
         .checked_add(usable_pages)
         .filter(|&t| t != 0 && usable_pages != 0)
         .ok_or_else(|| crate::io::Error::other("seraph: invalid stack geometry"))?;
-    let range = reserve_pages(total)
-        .map_err(|_| crate::io::Error::other("seraph: VA reservation failed"))?;
-    let usable_base = range.va_start() + guard_pages * syscall_abi::PAGE_SIZE;
+    // The usable region is the demand region, so its base, above the guard,
+    // takes the demand alignment.
+    let guard_bytes = guard_pages * syscall_abi::PAGE_SIZE;
+    let range = pal_reserve::reserve_pages_aligned(
+        total,
+        process_layout::demand_region_align(usable_pages),
+        guard_bytes,
+    )
+    .map_err(|_| crate::io::Error::other("seraph: VA reservation failed"))?;
+    let usable_base = range.va_start() + guard_bytes;
     // Fund this address space's page-table growth budget for the usable region
     // only — the guard is never backed — so the stack's first faults stay off
     // the pager's own funding path. Best effort: the funding is not reserved

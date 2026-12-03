@@ -464,7 +464,7 @@ Every entry here is `correct as is`; none is tracked.
 | `ProcessInfo` argv and env fields | `abi/process-abi/src/lib.rs` | `u64` offsets, lengths and counts | ABI width | none | correct as is | None |
 | `ProcessInfo.initial_priority` | `abi/process-abi/src/lib.rs` | `u8` | ABI width (`PRIORITY_MAX` 30) | none | correct as is | None |
 | `ProcessInfo` cap fields | `abi/process-abi/src/lib.rs` | `u64` | ABI width (cap handle) | embedded | correct as is | None |
-| Growth-zone window `slots_log2` | `shared/process-layout/src/lib.rs` | Sv39: 19 (heap), 23 (arena); user half `H` above 2^38: `log2(H) - 18` | encoding artefact (ASLR window) | none | correct as is | None |
+| Growth-zone window `slots_log2` | `shared/process-layout/src/lib.rs` | Sv39: 19 (heap), 23 (arena); user half `H` above 2^38: `log2(H) - 18`; the heap's base and each demand region are 64 KiB-aligned (`DEMAND_REGION_ALIGN`), so they keep four bits fewer: Sv39 heap 15, `H` above 2^38 `log2(H) - 22` | encoding artefact (ASLR window) | none | correct as is | None |
 | `HEAP_INITIAL_PAGES` | `runtime/ruststd/src/sys/alloc/seraph.rs` | 512 (2 MiB) | default (a floor that avoids early grows) | demand-paged process: VA, and frames as its pages are first touched; pinned process: 2 MiB eager | correct as is | None |
 | `GROW_MIN_PAGES` | `runtime/ruststd/src/sys/alloc/seraph.rs` | 16 | tuning | none | correct as is | None |
 | `TRIM_PAD` | `runtime/ruststd/src/sys/alloc/seraph.rs` | 2 chunks (128 KiB) | tuning, bounds no capacity (free chunks a trim keeps above the top free block's node, so the next allocations do not extend the committed growth at once) | up to 128 KiB of committed, untouched growth kept | correct as is | None |

@@ -165,7 +165,11 @@ document's § Load Balancing), wait forever.
 
 For foreign Memory caps (MMIO from devmgr, DMA buffers from drivers, shmem
 backings, zero-copy file pages from fs drivers, ELF-load scratch in
-procmgr), `std::sys::seraph` exposes a page-granular reservation allocator:
+procmgr), `std::sys::seraph` exposes a page-granular reservation allocator
+(a demand region std registers itself, `register_demand_paged` or a spawned
+thread's stack, is placed at the 64 KiB alignment
+`process_layout::demand_region_align` gives instead;
+[docs/userspace-memory-model.md](../../docs/userspace-memory-model.md) § Page Reservations):
 
 ```rust
 let range = std::os::seraph::reserve_pages(n)?;     // unmapped VA range

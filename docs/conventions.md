@@ -656,14 +656,16 @@ runs cannot be read, every cell is owed.
 per crate or per shard of a crate, and `fuzz` runs when the change can affect a crate it fuzzes, its
 engine, or xtask, which drives it. Both measure the change from the same base as the cells, so a
 proof or a fuzz run that a red or cancelled `master` run left unproven stays owed too. An input of
-every proof is what can change a harness's verdict or what is stored as one: the workspace manifest
-and lock file, Cargo's configuration, the toolchain pin, the command that holds the Kani pin, the
-arguments Kani runs with and the judge of its output, and `kani.yml`, whose `prove` job runs that
-command and stores its pass. The other workflows decide whether a job runs, not what a harness
-proves, so they are inputs of every build but of no proof; a change to `build-test.yml`, which calls
-the `kani` jobs, also has them prove the crate with the fewest harnesses, past any pass stored for
-it, so the call is exercised. The `summary` job reports the run: it fails when a job failed or was
-cancelled, or was skipped although the change owed it.
+every proof is what can change a harness's verdict or what is stored as one: Cargo's configuration,
+the toolchain pin, the command that holds the Kani pin, the arguments Kani runs with and the judge
+of its output, and `kani.yml`, whose `prove` job runs that command and stores its pass. The
+workspace manifest and lock file count by each crate's share of them (the lock entries its build
+resolves, the manifest less its member lists), so a change to one proves only the crates whose share
+it changes. The other workflows decide whether a job runs, not what a harness proves, so they are
+inputs of every build but of no proof; a change to `build-test.yml`, which calls the `kani` jobs,
+also has them prove the crate with the fewest harnesses, past any pass stored for it, so the call is
+exercised. The `summary` job reports the run: it fails when a job failed or was cancelled, or was
+skipped although the change owed it.
 
 The `kani-result` check gates a pull request on the bounded proofs of the crates the change can
 affect, not on the whole set, which burn-in checks against the stored passes and the release host

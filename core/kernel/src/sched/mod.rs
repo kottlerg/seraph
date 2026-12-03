@@ -9336,8 +9336,10 @@ unsafe fn flip_passed(
         && unsafe { (*passed).context_saved.load(core::sync::atomic::Ordering::Acquire) } == 0;
     if deferred
     {
-        // The head link and the idle claim under one hold of this CPU's lock,
-        // as the link path's deferred dispatch makes them. Lock order:
+        // The hand-back link (`hand_back`: at the head, or behind the front
+        // segment for a thread a home pass named) and the idle claim under one
+        // hold of this CPU's lock, as the link path's deferred dispatch makes
+        // them. Lock order:
         // `passed.sched_lock` (held) → this CPU's run-queue lock.
         // SAFETY: paired with the unlock_raw below, which restores the
         // disabled state this lock_raw finds.
@@ -10424,8 +10426,9 @@ unsafe fn schedule_dispatch<const PASS: bool>(requeue: Requeue, passed: *mut Thr
         let dispatchable = ready && !deferred;
         if deferred
         {
-            // Re-link `next` here, still `Ready`, at the head of its run queue so
-            // it keeps its turn, and claim idle. Lock order: `next.sched_lock`
+            // Re-link `next` here, still `Ready`, with `hand_back` (at the head of
+            // its run queue, so it keeps its turn, or behind the front segment
+            // when a home pass named it), and claim idle. Lock order: `next.sched_lock`
             // (held) → this CPU's run-queue lock. IRQs stay disabled across the
             // relock/release.
             // SAFETY: interrupts are already disabled; paired with the

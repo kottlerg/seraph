@@ -862,11 +862,12 @@ consistency window as for any other `enqueue_and_wake` racing
 **Enqueue-chokepoint enforcement (issues #244, #289).** Every run-queue
 insertion — `enqueue_and_wake`, `enqueue_ready_thread` (`sys_thread_start` and the address-space
 release),
-`schedule()`'s outgoing requeue, `schedule()`'s deferred-dispatch re-link (under
-`next.sched_lock`, at the head of its run queue), and `relocate_ready_thread`'s destination link
+`schedule()`'s outgoing requeue, `schedule()`'s deferred-dispatch re-link (`sched::hand_back`, under
+`next.sched_lock`, at the head of its run queue, or right behind the front segment for a thread a
+home pass named), and `relocate_ready_thread`'s destination link
 (`migrate_ready_thread` and the load balancer's `pull_unpinned_ready`) — funnels through
 `PerCpuScheduler::enqueue` (the deferred re-link through its head-of-queue form,
-`enqueue_at_head`). That chokepoint refuses a
+`enqueue_at_head`, or `enqueue_displaced`). That chokepoint refuses a
 double-link via the per-TCB `queued_on` tag: the priority level the TCB is
 currently linked at (the level its linker passed, which names its run queue; a
 fair thread the load balancer pulled carries the lowest fair level), or `-1` when
@@ -1001,7 +1002,8 @@ Outgoing CPU (in schedule()):
   3.5. if out is idle or null:
          while next.context_saved.load(Acquire) == 0 { spin_loop() }  // LOCKLESS
        else if next.context_saved.load(Acquire) == 0:                 // under next.sched_lock
-         re-link next Ready at the head of its queue; next = idle     // no wait
+         hand_back(next): re-link it Ready at the head of its queue,   // no wait
+           or behind the front segment if a home pass named it; next = idle
   4. arch::current::context::switch(&out.saved_state, &in.saved_state)
   5. context_saved.store(1, Release)               // after switch completes
 
@@ -1043,7 +1045,8 @@ queue (so it keeps the round-robin turn it was dequeued in), or right behind the
 a home pass's displacement request names it (§ Wake Protocol Invariants), and switches to idle.
 Idle's next pass of its loop (after its deferred-reclaim drain) finds the link in its masked
 `has_runnable` check and calls `schedule()`, which dispatches the highest queued thread, through the
-wait: `next` when nothing of higher priority has arrived meanwhile. No CPU waits on an idle thread's
+wait: `next` when nothing of higher priority has arrived meanwhile, after any caller passed home
+ahead of it when a home pass's request named it. No CPU waits on an idle thread's
 publication (an idle thread runs only on its own CPU), so every wait in step 3.5 is for a CPU whose
 outgoing thread is non-idle, which does not wait, and every wait ends. A `1` read at the flip stays
 `1` until `next` runs again: `next` is dequeued and `current` nowhere, and only the CPU it is

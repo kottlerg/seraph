@@ -1262,10 +1262,10 @@ fn napot_unmap_all(ctx: &TestContext) -> Result<(), i64>
 /// frame (core/kernel/docs/memory-internals.md § NAPOT Contiguity (RISC-V)).
 ///
 /// The group's fresh leaves read accessed, and a harvest clears them without
-/// demoting the group. A span that cuts the group clears only its members in
-/// the span: the members outside it keep the group reading accessed, an
-/// over-report and never an under-report (core/kernel/docs/syscalls.md
-/// § `SYS_ASPACE_HARVEST`). Each page is touched while no translation of it
+/// demoting the group. A span that cuts the group reads the group and clears
+/// none of its members, since a hart may have recorded an access to a page
+/// outside the span on a member inside it: an over-report and never an
+/// under-report (core/kernel/docs/syscalls.md § `SYS_ASPACE_HARVEST`). Each page is touched while no translation of it
 /// is cached, as [`aspace_harvest_reports_touched_pages`] does; the bytes
 /// are checked last, through a mapping of the same frames that never forms a
 /// group.
@@ -1309,24 +1309,38 @@ fn napot_coalesce_case(ctx: &TestContext, run: &NapotRun) -> TestResult
         return Err("mm::napot_group_coalesces: a touch should read as a touch of the group");
     }
 
+    // Two spans that cut the group between them cover it: each reads the
+    // group, and neither clears a member.
+    const HALF: [usize; NAPOT_PAGES / 2] = [0, 1, 2, 3, 4, 5, 6, 7];
     napot_store(NAPOT_VA, 0, 0x30);
-    let cut = if NAPOT_COALESCES
+    let (low, high) = if NAPOT_COALESCES
     {
-        napot_report(&[0, 1, 2, 3])
+        (napot_report(&HALF), napot_report(&HALF))
+    }
+    else
+    {
+        (napot_report(&[0]), napot_report(&[]))
+    };
+    if napot_harvest(ctx.aspace_cap, 0, HALF.len()) != Ok(low)
+        || napot_harvest(ctx.aspace_cap, HALF.len(), HALF.len()) != Ok(high)
+    {
+        return Err("mm::napot_group_coalesces: a span that cuts the group should read the group");
+    }
+    let whole = if NAPOT_COALESCES
+    {
+        napot_group_report(&[0])
     }
     else
     {
         napot_report(&[])
     };
-    if napot_harvest(ctx.aspace_cap, 8, 4) != Ok(cut)
+    if napot_harvest_group(ctx) != Ok(whole)
     {
-        return Err("mm::napot_group_coalesces: a span that cuts the group should read the group");
+        return Err("mm::napot_group_coalesces: a span that cuts the group should clear no member");
     }
-    if napot_harvest_group(ctx) != Ok(napot_group_report(&[0]))
+    if napot_harvest_group(ctx) != Ok(napot_report(&[]))
     {
-        return Err(
-            "mm::napot_group_coalesces: a span that cuts the group should clear only its members",
-        );
+        return Err("mm::napot_group_coalesces: a harvest of the whole group should clear it");
     }
 
     let tag = |i: usize| u8::try_from(i).map_or(0, |i| 0x40 | i);

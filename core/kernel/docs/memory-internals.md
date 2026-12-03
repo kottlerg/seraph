@@ -389,8 +389,8 @@ and which no other leaf use claims: bits 52 (Write) and 53 (Execute) on x86-64
 `POOLED_TABLE` (bit 9 on x86-64, bit 8 on RISC-V), is set only in table entries (§ Page Table
 Node Ownership); on RISC-V, where it shares bit 8 with the grant, every reader of it tells a table
 entry from a leaf first. User leaves are 4 KiB pages only; a RISC-V NAPOT run
-promotes only members whose non-PPN bits, the grant included, are identical, and a demotion
-copies them, so the grant survives both.
+promotes only members whose bits outside the PPN and the A and D bits (`MEMBER_OWN`), the grant
+included, are identical, and a demotion copies them, so the grant survives both.
 
 ---
 
@@ -418,8 +418,10 @@ has A set (`napot_group_accessed`): a hart may set A on whichever alias it read,
 slot does not say whether that page was accessed. A harvest therefore reports every page of a group
 when any was accessed, and the pager learns accessed state per 64 KiB group, the granule memmgr ages
 demand chunks at. The clear changes each reported member's A in place and does not demote the
-group. A range that cuts a group clears only the members inside it, so the members outside keep the
-group reading accessed: an over-report, never an under-report.
+group. A range that cuts a group clears none of its members: a hart may have recorded an access to a
+page outside the range on a member inside it, so the group keeps reading accessed until a harvest
+covers it whole, an over-report and never an under-report. A demotion gives every page of the group
+the A and D any member holds (§ NAPOT Contiguity (RISC-V)), for the same reason.
 
 Each update of a leaf's A or D bit is an atomic read-modify-write of the leaf word (`leaf_word`),
 because the other writers of those bits do not take `pt_lock`: the hardware page walker, and on
@@ -494,6 +496,8 @@ caches), which is what makes demand-paged memory eligible.
 A and D are each member's own (`MEMBER_OWN`): a hart may set them on whichever alias it read, so
 promotion and demotion rewrite each slot with one compare-and-swap loop that keeps the slot's
 current A and D, and a member reads accessed when any member of its group has A (§ Accessed Bits).
+Since a member's own bits do not say which page was accessed or written, a demotion then sets on
+every page the A and D that any member holds, one atomic OR per slot.
 
 Three invariants keep the hint transparent:
 
@@ -519,12 +523,14 @@ holds the alias word the walk read, outside A and D (`napot_set_bits`). Against 
 `pt_lock`:
 
 - *Demotion.* Each slot's swap and the demotion's swap of that slot are ordered: a bit set first is
-  kept by the demotion's swap; a slot demoted first no longer holds the alias word, so the fault
-  path skips it. The retried access then walks the demoted leaf and faults again only when that leaf
-  still lacks the bit, which the per-page path then sets.
+  kept by the demotion's swap, and the demotion's OR of the group's bits, which reads every slot
+  after all the swaps, gives it to every page; a slot demoted first no longer holds the alias word,
+  so the fault path skips it. The retried access then walks the demoted leaf and faults again only
+  when that leaf still lacks the bit, which the per-page path then sets.
 - *Unmap.* The unmap demotes, then clears the slot; a cleared or demoted slot never matches the
   alias word, so the fault path cannot set a bit on it or make it valid again.
-- *Harvest.* The clear of A is an atomic AND on each reported member. A bit the fault path sets
+- *Harvest.* The clear of A is an atomic AND on each reported member of a group the range covers
+  whole. A bit the fault path sets
   after the clear is reported by the next harvest; one set between the harvest's read and its clear
   is lost, as for any leaf ([syscalls.md §
   `SYS_ASPACE_HARVEST`](syscalls.md#sys_aspace_harvest-66)).
@@ -532,10 +538,11 @@ holds the alias word the walk read, outside A and D (`napot_set_bits`). Against 
   promotion it updates the one slot, and promotion's swap keeps that slot's A and D.
 
 Readers decode both shapes: `translate_user_page` reconstructs a NAPOT member's PA bits
-\[15:12\] from the VA; the fault classifier and teardown walks are N-agnostic (a NAPOT
-member carries the same V/U/R/W/X bits, and leaf-vs-table discrimination is by R/W/X). The frame
-map counts each member as one leaf of its own frame, so promotion and demotion change no count, and
-a teardown releases each member's frame (§ Frame Map Table).
+\[15:12\] from the VA; the teardown walks are N-agnostic (a NAPOT member carries the same V/U/R/W/X
+bits, and leaf-vs-table discrimination is by R/W/X), and the fault classifier sets the missing bits
+on every alias of a NAPOT member (`napot_set_bits`, § Accessed Bits). The frame map counts each
+member as one leaf of its own frame, so promotion and demotion change no count, and a teardown
+releases each member's frame (§ Frame Map Table).
 
 
 ### Context Switch TLB Handling

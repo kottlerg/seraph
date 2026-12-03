@@ -353,8 +353,11 @@ fn try_promote_napot_64k(l0: &mut [PageTableEntry; 512], virt: u64)
 
 /// Restore the 16 per-page PTEs of the NAPOT group containing `virt`
 /// (clear N, rewrite each slot's true `ppn[3:0]`), each slot keeping its own
-/// A and D as [`try_promote_napot_64k`] keeps them. No-op when the slot is
-/// not a NAPOT member.
+/// A and D as [`try_promote_napot_64k`] keeps them, then set on every page the
+/// A and D any member holds: a hart may have recorded an access to one page on
+/// another alias, so a member's own bits do not say which page was accessed,
+/// and the group's are given to each (an over-report, never an
+/// under-report). No-op when the slot is not a NAPOT member.
 ///
 /// Runs under `pt_lock`. Demotion needs no flush of its own, and every
 /// writer must demote before a slot of the group diverges; both invariants
@@ -385,6 +388,17 @@ fn demote_napot_64k(l0: &mut [PageTableEntry; 512], virt: u64)
         let _ = leaf_word(slot).try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
             Some((cur & MEMBER_OWN) | page)
         });
+    }
+    // Every slot is a page of its own now, so no hart records an access on
+    // another alias any more (a Svadu update of a word that changed walks
+    // again); under `pt_lock` only A and D change meanwhile, so OR-ing them
+    // in keeps every other bit.
+    let group_bits = group.iter_mut().fold(0, |bits, slot| {
+        bits | (leaf_word(slot).load(Ordering::Relaxed) & MEMBER_OWN)
+    });
+    for slot in group.iter_mut()
+    {
+        leaf_word(slot).fetch_or(group_bits, Ordering::Relaxed);
     }
 }
 
@@ -419,6 +433,15 @@ fn napot_set_bits(l0: &mut [PageTableEntry; 512], virt: u64, member: u64, bits: 
             (cur & !MEMBER_OWN == alias && cur & bits != bits).then_some(cur | bits)
         });
     }
+}
+
+/// Whether the 64 KiB group holding page `va` lies wholly in the span
+/// `[virt_base, virt_end)`.
+fn napot_group_in_span(va: u64, virt_base: u64, virt_end: u64) -> bool
+{
+    const GROUP_BYTES: u64 = (NAPOT_64K_PAGES as u64) * 4096;
+    let start = va & !(GROUP_BYTES - 1);
+    start >= virt_base && start.saturating_add(GROUP_BYTES) <= virt_end
 }
 
 /// The aligned 16-slot NAPOT group of `l0` that holds `virt`'s leaf. A table is
@@ -1511,10 +1534,12 @@ pub unsafe fn read_user_accessed(
 /// is skipped.
 ///
 /// A NAPOT member is cleared in place, without demoting its group: A is a
-/// member's own bit ([`MEMBER_OWN`]). A span that cuts a group clears only
-/// the members in the span, so the members outside it keep the group reading
-/// accessed: an over-report, never an under-report
-/// ([memory-internals.md](../../../docs/memory-internals.md) § Accessed Bits).
+/// member's own bit ([`MEMBER_OWN`]). A span that cuts a group clears none of
+/// its members ([`napot_group_in_span`]): a hart may have recorded an access
+/// to a page outside the span on an alias inside it, so the group keeps
+/// reading accessed until a harvest covers it whole, an over-report and never
+/// an under-report ([memory-internals.md](../../../docs/memory-internals.md)
+/// § Accessed Bits).
 /// Flushes no TLB: a hart that still caches the leaf with A set completes
 /// accesses without setting it again, so the next harvest under-reports that
 /// page (the same section).
@@ -1529,10 +1554,15 @@ pub unsafe fn clear_user_accessed(
     reported: &impl Fn(u64) -> bool,
 )
 {
+    let virt_end = virt_base.saturating_add((page_count as u64).saturating_mul(PAGE_SIZE as u64));
     // SAFETY: as for read_user_accessed (caller's contract).
     unsafe {
         for_each_leaf_slot(root_virt, virt_base, page_count, &mut |l0, va| {
             if !is_present_at(l0, va) || !reported(va)
+            {
+                return;
+            }
+            if is_napot(l0, va) && !napot_group_in_span(va, virt_base, virt_end)
             {
                 return;
             }
@@ -2540,7 +2570,66 @@ mod tests
             assert_eq!(t[i].0 & !MEMBER_OWN, t[16].0 & !MEMBER_OWN);
         }
         demote_napot_64k(&mut t, va_at(16));
-        assert!(t.iter().zip(&original).all(|(a, b)| a.0 == b.0));
+        let group_bits = original[16..32]
+            .iter()
+            .fold(0, |bits, e| bits | (e.0 & MEMBER_OWN));
+        for (i, (a, b)) in t.iter().zip(&original).enumerate()
+        {
+            let spread = if (16..32).contains(&i) { group_bits } else { 0 };
+            assert_eq!(a.0, b.0 | spread);
+        }
+    }
+
+    // Defect caught: a demotion that leaves each page its own slot's A and D,
+    // which a hart may have set for another page of the group, so a page
+    // accessed or written through another alias reads clean once demoted.
+    #[test]
+    fn napot_demotion_gives_every_page_the_groups_accessed_and_dirty()
+    {
+        let mut t = table_with_run(16, 16, 0x1_0000, RAM_FLAGS);
+        try_promote_napot_64k(&mut t, va_at(16));
+        for entry in &mut t[16..32]
+        {
+            entry.0 &= !(ACCESSED | DIRTY);
+        }
+        t[25].0 |= ACCESSED | DIRTY;
+        demote_napot_64k(&mut t, va_at(16));
+        for entry in &t[16..32]
+        {
+            assert_eq!(entry.0 & NAPOT, 0);
+            assert_eq!(entry.0 & MEMBER_OWN, ACCESSED | DIRTY);
+        }
+    }
+
+    // Defect caught: a harvest whose span cuts a group clearing members in
+    // the span, which may hold the only record of an access to a page
+    // outside it.
+    #[test]
+    fn napot_group_in_span_only_when_the_span_covers_the_group()
+    {
+        let base = 0x40_0000;
+        let group = 16 * 4096;
+        assert!(napot_group_in_span(base + 3 * 4096, base, base + group));
+        assert!(napot_group_in_span(
+            base + 3 * 4096,
+            base - 4096,
+            base + 2 * group
+        ));
+        assert!(!napot_group_in_span(
+            base + 3 * 4096,
+            base,
+            base + group - 4096
+        ));
+        assert!(!napot_group_in_span(
+            base + 3 * 4096,
+            base + 4096,
+            base + group
+        ));
+        assert!(!napot_group_in_span(
+            base + 12 * 4096,
+            base + 8 * 4096,
+            base + 12 * 4096 + 4096
+        ));
     }
 
     // Defect caught: a member read as not accessed because the hart set A on

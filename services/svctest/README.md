@@ -193,8 +193,8 @@ services/svctest/
         │                      #   next instance; all-RAM-accounted identity
         ├── swap_commit.rs     # Commitment backed by swap slots: admitted past the free pages by
         │                      #   the overcommit allowance and refused past it; with crashd's
-        │                      #   hold, a child writes a commitment past the draw room, its
-        │                      #   commit overruns held until write-out opens the draw room;
+        │                      #   hold, a child writes a commitment past the draw room and reads
+        │                      #   it back, served by direct reclaim or a hold, neither required;
         │                      #   then one cold at the floor, served by lent chunks
         ├── shmem.rs           # Kernel shared-memory objects
         ├── pipes.rs           # Kernel pipes: piped stdio, death-bridge EOF; `stdiotest` output

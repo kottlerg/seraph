@@ -32,16 +32,22 @@
 //! floor: a committed chunk's, or an uncommitted chunk's evicted for the short
 //! draw and so lent to it, which raises no floor the committed draws read
 //! (services/memmgr/docs/memory-pool.md § Eviction, Lent chunks). The child's
-//! first step leaves committed chunks resident for the first held fault's
-//! write-out to take, whichever other processes run, and each step it writes
-//! leaves them for the next.
+//! first step leaves committed chunks resident for a held fault's write-out to
+//! take, whichever other processes run, and each step it writes leaves them
+//! for the next.
 //! After each step svctest counts crashd's new lines in logd's history before
 //! the child goes on, so none leaves the history uncounted. svctest then
 //! returns its grants, and the child reads every page back. The phase
-//! requires the child's exit 0 (every page read back as written), crashd's
-//! lines since the phase began holding at least one hold for want of commit
-//! draw room and one resume on it, and no hold that timed out, no fault crashd
-//! did not hold, and no crash report: no process was killed.
+//! requires the child's exit 0 (every page read back as written), and in
+//! crashd's lines since the phase began no hold that timed out, no fault
+//! crashd did not hold, and no crash report: no process was killed. It
+//! requires no hold: memmgr's direct reclaim takes the kept victims of any
+//! process for a short draw, lending each uncommitted one, so it may serve
+//! every draw past the draw room at once, and a draw it serves is held by no
+//! one (services/memmgr/docs/memory-pool.md § Eviction, Direct reclaim). It
+//! therefore does not test the hold and its resume. It logs the draw room
+//! read right after the fill (`QUERY_POOL_STATUS` `data[16]`), the holds, the
+//! resumes, and the most lent pages it read (`data[30]`) after a step.
 //!
 //! The `memmgr_commit_lend` phase ([`LEND_PHASE`]) runs right after it, with
 //! crashd holding, and writes the same commitment with no step written before
@@ -54,11 +60,7 @@
 //! svctest's own is lent: svctest declared itself undebuggable, so memmgr's
 //! code-11 decline of a lent chunk's restore would reach no crash service and
 //! kill it, and procmgr marked it no-lend at the declaration. The phase
-//! requires the child's exit 0, and no hold that timed out, no fault crashd
-//! did not hold, and no crash report; a draw memmgr serves by its direct
-//! reclaim is held by no one, so it requires no hold, and it logs the holds,
-//! the resumes and the most lent pages it read (`QUERY_POOL_STATUS`
-//! `data[30]`) after a step.
+//! requires and logs what the write part of `memmgr_swap_commit` does.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::seraph::{reserve_pages, unreserve_pages};
@@ -170,12 +172,16 @@ fn swap_commit_phase(caps: &Caps)
         );
         return;
     };
-    let (pages, lines, _) = write_past_draw_room(caps.logd_query, PHASE, STEP_PAGES);
+    let w = write_past_draw_room(caps.logd_query, PHASE, STEP_PAGES);
     std::os::seraph::log!(
-        "{PHASE}: writes past the draw room read back, within={within} past={past} written={pages} \
-         pages first_step={STEP_PAGES} pages held={} resumed={} stall={stall_ms} ms",
-        lines.held,
-        lines.resumed
+        "{PHASE}: writes past the draw room read back, within={within} past={past} written={} \
+         pages first_step={STEP_PAGES} pages room={} pages held={} resumed={} lent={} pages \
+         stall={stall_ms} ms",
+        w.pages,
+        w.room,
+        w.lines.held,
+        w.lines.resumed,
+        w.lent
     );
 }
 
@@ -189,24 +195,41 @@ fn commit_lend_phase(caps: &Caps)
         std::os::seraph::log!("{LEND_PHASE}: crashd not holding, skipped");
         return;
     };
-    let (pages, lines, lent) = write_past_draw_room(caps.logd_query, LEND_PHASE, 0);
+    let w = write_past_draw_room(caps.logd_query, LEND_PHASE, 0);
     std::os::seraph::log!(
-        "{LEND_PHASE}: writes from a cold commitment at the floor read back, written={pages} \
-         pages held={} resumed={} lent={lent} pages stall={stall_ms} ms",
-        lines.held,
-        lines.resumed
+        "{LEND_PHASE}: writes from a cold commitment at the floor read back, written={} pages \
+         room={} pages held={} resumed={} lent={} pages stall={stall_ms} ms",
+        w.pages,
+        w.room,
+        w.lines.held,
+        w.lines.resumed,
+        w.lent
     );
 }
 
-/// The pages of the chunks memmgr lent to the committed draws
-/// (`QUERY_POOL_STATUS` `data[30]`).
-fn lent_pages() -> u64
+/// The pages of the `QUERY_POOL_STATUS` word `word`, a byte count: `data[16]`
+/// the draw room, `data[30]` the swapped pages of the chunks memmgr lent to
+/// the committed draws.
+fn status_word_pages(word: usize) -> u64
 {
     let reply = super::swap::memmgr_call(
         &IpcMessage::new(memmgr_labels::QUERY_POOL_STATUS),
         "QUERY_POOL_STATUS",
     );
-    reply.word(30) / PAGE_SIZE
+    reply.word(word) / PAGE_SIZE
+}
+
+/// What the write part of a phase gives its log line.
+struct Written
+{
+    /// The pages the child committed and wrote.
+    pages: u64,
+    /// crashd's lines since the write part began.
+    lines: Lines,
+    /// The draw room in pages read right after the fill (`data[16]`).
+    room: u64,
+    /// The most lent pages read after a step (`data[30]`).
+    lent: u64,
 }
 
 // ── Admission ────────────────────────────────────────────────────────────────
@@ -486,11 +509,10 @@ fn write_pages(phase: &str) -> u64
 /// The write part of `phase`: the child writes its first `first` pages,
 /// then, with the pool at the floor, the rest of its commitment past the draw
 /// room, held by crashd where memmgr cannot back a page at once, and reads it
-/// back once svctest's grants are returned. With a first step it requires a
-/// hold and a resume: its resident committed chunks are there for eviction
-/// to take. Returns the pages written, crashd's lines, and the most lent
-/// pages read after a step.
-fn write_past_draw_room(query: u64, phase: &'static str, first: u64) -> (u64, Lines, u64)
+/// back once svctest's grants are returned. It requires no hold, since
+/// direct reclaim may serve every draw at once, and so does not test the hold
+/// and its resume.
+fn write_past_draw_room(query: u64, phase: &'static str, first: u64) -> Written
 {
     let mut lines = Lines::after(newest_seq(query));
     let pages = write_pages(phase);
@@ -505,17 +527,18 @@ fn write_past_draw_room(query: u64, phase: &'static str, first: u64) -> (u64, Li
     std::os::seraph::thread::touch_stack::<STACK_TOUCH_BYTES>();
     // From here until the grants are returned the pool stands at the floor:
     // svctest allocates nothing new.
-    let filled = hog.fill_to_floor();
+    hog.fill_to_floor();
+    let room = status_word_pages(16);
     let mut lent = 0;
     writer.send(b"go\n");
     while !writer.written()
     {
         lines.read(query);
-        lent = lent.max(lent_pages());
+        lent = lent.max(status_word_pages(30));
         writer.send(b"next\n");
     }
     lines.read(query);
-    lent = lent.max(lent_pages());
+    lent = lent.max(status_word_pages(30));
     hog.release_all();
     writer.send(b"check\n");
     let status = writer
@@ -531,29 +554,24 @@ fn write_past_draw_room(query: u64, phase: &'static str, first: u64) -> (u64, Li
     loop
     {
         lines.read(query);
-        if lines.resumed >= lines.held.max(usize::from(first > 0)) || waited.elapsed() > LOG_WAIT
+        if lines.resumed >= lines.held || waited.elapsed() > LOG_WAIT
         {
             break;
         }
         std::thread::sleep(LOG_POLL);
     }
-    assert!(
-        first == 0 || (lines.held > 0 && lines.resumed > 0),
-        "{phase}: crashd logged {} holds and {} resumes for want of commit draw room: no write \
-         past the draw room was declined and held (the fill left {} pages free against a floor \
-         of {})",
-        lines.held,
-        lines.resumed,
-        filled.free / PAGE_SIZE,
-        filled.floor / PAGE_SIZE
-    );
     assert_eq!(
         (lines.timed_out, lines.not_held, lines.crashes),
         (0, 0, 0),
         "{phase}: crashd logged holds that timed out, faults it did not hold, and crash reports \
          while the writer ran"
     );
-    (pages, lines, lent)
+    Written {
+        pages,
+        lines,
+        room,
+        lent,
+    }
 }
 
 // ── The write part, child side ───────────────────────────────────────────────

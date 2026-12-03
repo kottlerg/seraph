@@ -1514,10 +1514,12 @@ per hotplug control, and then makes a disk leave and arrive again and a second d
    behind the IOMMU as a boot disk is, and with no MSI-X vectors), and require, in any order,
    devmgr's `virtio-blk: binds PCI` line, its `virtio-blk: boot tier not granted from the drivers
    directory` line, its `virtio-blk: Wired interrupt, 1 vector(s)` line (the line of the disk's
-   `INTx` pin: on x86_64 the one acpid's PIC-model `_PRT` routes, on riscv64 the `virt`
-   swizzle's), and the driver's `ready, entering service loop` line: the disk is bound from the
-   drivers directory's virtio-blk at the auxiliary tier, as every device unbound after the boot
-   pass is, on the wired line the firmware never programmed into it
+   `INTx` pin: on x86_64 the one acpid's PIC-model `_PRT` routes, on riscv64 the one the
+   firmware's static routes give, as
+   [services/devmgr/docs/pci-enumeration.md](../services/devmgr/docs/pci-enumeration.md)
+   § Per-Device Capability Creation says), and the driver's `ready, entering service loop`
+   line: the disk is bound from the drivers directory's virtio-blk at the auxiliary tier, as every
+   device unbound after the boot pass is, on the wired line the firmware never programmed into it
    ([services/devmgr/docs/hotplug.md](../services/devmgr/docs/hotplug.md#binding) § Binding).
    Kill QEMU.
 8. For the storage boots, stage the fixture's disk-mode recipe (`hotplug-check-disk.svc`) alone and

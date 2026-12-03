@@ -131,7 +131,7 @@ below it by its own tables alone, by none until one passes:
   register states, so it is checked for being routed. On RISC-V the `PRT_ROUTES` table must
   route each function to the line devmgr gives it, which devmgr reads before any push from
   the firmware's static routes: the host bridges' `_PRT` Packages in the definition blocks,
-  else the Device Tree's PCI host `interrupt-map`
+  else, when the MADT names no APLIC, the Device Tree's PCI host `interrupt-map`
   ([services/devmgr/docs/pci-enumeration.md](../../devmgr/docs/pci-enumeration.md)
   § Per-Device Capability Creation).
 

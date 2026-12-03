@@ -85,15 +85,22 @@ enum RoutesFrom
     Acpi,
     /// The Device Tree blob's PCI host `interrupt-map`.
     Dtb,
+    /// The definition blocks state none, and the MADT numbers the interrupt
+    /// ids, so the Device Tree blob's are not read.
+    MadtNumbered,
     /// Neither states a route.
     None,
 }
 
 /// The `INTx` routes of the PCI root buses the firmware states statically
 /// (`firmware::root_routes`): those of the ACPI definition blocks when they
-/// state any, else those of the Device Tree blob, the order
-/// `tables::discover_ecams` takes the two in. A definition block or blob that
-/// cannot be read, or whose routes cannot be held, is logged and gives none.
+/// state any, else those of the Device Tree blob when the bootloader numbered
+/// the APLIC domains by the Device Tree's rule, which it does when the MADT
+/// names no APLIC (`firmware::acpi::madt_names_aplic`;
+/// `abi/boot-protocol/README.md` § riscv64 Interrupt Ids). Under the MADT's
+/// numbering a Device Tree line has no id, so its routes give none. A
+/// definition block or blob that cannot be read, or whose routes cannot be
+/// held, is logged and gives none.
 fn pci_root_routes(firmware: &Firmware) -> (Vec<firmware::root_routes::RootRoute>, RoutesFrom)
 {
     let mut acpi = firmware::root_routes::AcpiRoutes::new();
@@ -114,6 +121,17 @@ fn pci_root_routes(firmware: &Firmware) -> (Vec<firmware::root_routes::RootRoute
         Ok(_) =>
         {}
         Err(_) => std::os::seraph::log!(warn: "PCI INTx routes not held, no memory for their list"),
+    }
+    let madt_numbered = crate::tables::locate_table_by_sig(firmware, *b"APIC")
+        .and_then(|madt| {
+            crate::tables::with_acpi_table(firmware, madt, |bytes| {
+                Some(firmware::acpi::madt_names_aplic(bytes))
+            })
+        })
+        .unwrap_or(false);
+    if madt_numbered
+    {
+        return (Vec::new(), RoutesFrom::MadtNumbered);
     }
     let dtb = crate::tables::with_dtb(firmware, |fdt| {
         let routes = fdt.find_pci_root_routes().ok();
@@ -160,6 +178,12 @@ pub fn read_intx_routes(firmware: &Firmware)
             std::os::seraph::log!(
                 "pci: {} INTx routes read from the interrupt-map",
                 routes.len() as u64
+            );
+        }
+        RoutesFrom::MadtNumbered =>
+        {
+            std::os::seraph::log!(
+                warn: "pci: no INTx route in the _PRT, and the MADT numbers the interrupt ids: interrupt-map not read"
             );
         }
         RoutesFrom::None =>

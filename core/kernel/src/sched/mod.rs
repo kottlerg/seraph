@@ -9749,10 +9749,9 @@ unsafe fn set_running(sched: &PerCpuScheduler, tcb: *mut ThreadControlBlock)
 /// counter-read grant is applied here for the same reason
 /// (`perfmon::switch_in`).
 ///
-/// Clearing `wake_pending` is defensive: the `Running` coalesce that sets it
-/// is reached by the dying-server reply-bound wake in `dealloc_object(Thread)`,
-/// which the caller's commit consumes, and a stale flag must not survive into
-/// a later, unrelated `commit_blocked`
+/// Clearing `wake_pending` is defensive: no current waker reaches the
+/// `Running` coalesce that sets it, and a stale flag must not survive into a
+/// later, unrelated `commit_blocked`
 /// (core/kernel/docs/sched-ipc-redesign.md § 2.1).
 ///
 /// Returns whether a park-wake was pending, for the #375 tripwire, and the

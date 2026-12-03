@@ -51,7 +51,17 @@
 //! spinner's, so the ratio cancels it, where a rate in guest microseconds
 //! would charge it to the scheduler. With fewer than [`CONTROL_MIN_CPUS`] the
 //! case has no CPU for the control and scales the solo steps by the window's
-//! length against the solo measurement's.
+//! length against the solo measurement's. Six 4-CPU boots, three on each
+//! architecture, read 75 to 85 per cent against the control and 68 to 85 per
+//! cent by length.
+//!
+//! The share is judged at [`crate::UNSCALED_CPUS`] CPUs or fewer and only
+//! logged past that. Under TCG at 128 vCPUs on a 16-core host a call costs
+//! about 5 ms, against about 0.1 ms at 16 CPUs, and the emulator charges part
+//! of that cost to the spinner's vCPU alone, which the control does not
+//! cancel: a riscv64 boot at 128 CPUs read 54 per cent by length, and another
+//! 65 per cent against the control, while x86_64 under KVM at 128 CPUs read
+//! 80 per cent. A share defect that shows only past 16 CPUs goes unjudged.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -237,7 +247,7 @@ pub fn run(ctx: &TestContext) -> TestResult
     {
         return Err("pinned_reply_passes: a child syscall failed");
     }
-    judge(solo)
+    judge(solo, cpus)
 }
 
 /// The spinner's solo steps, the control's steps over the same measurement
@@ -260,8 +270,8 @@ fn scale(steps: u64, now: u64, then: u64) -> u128
 }
 
 /// Judge the caller's window against the criterion, from the solo
-/// measurement `solo`.
-fn judge(solo: Solo) -> TestResult
+/// measurement `solo`, on a machine of `cpus` CPUs.
+fn judge(solo: Solo, cpus: u64) -> TestResult
 {
     let calls = CALLS.load(Ordering::Acquire);
     let within = WITHIN.load(Ordering::Acquire);
@@ -290,8 +300,11 @@ fn judge(solo: Solo) -> TestResult
     };
     crate::log_args(format_args!(
         "ktest: pinned_reply_passes calls={calls} within={within} slowest_us={} \
-         window_us={took_us} spinner_share_pct={} basis={basis} by_length_pct={}",
-        SLOWEST_US.load(Ordering::Acquire),
+         window_us={took_us}",
+        SLOWEST_US.load(Ordering::Acquire)
+    ));
+    crate::log_args(format_args!(
+        "ktest: pinned_reply_passes share_pct={} basis={basis} length_share_pct={}",
         share_pct(alone),
         share_pct(by_length)
     ));
@@ -305,7 +318,7 @@ fn judge(solo: Solo) -> TestResult
             "pinned_reply_passes: a pinned caller waited the fair threads on its CPU after replies",
         );
     }
-    if u128::from(steps).saturating_mul(3) < alone.saturating_mul(2)
+    if cpus <= crate::UNSCALED_CPUS && u128::from(steps).saturating_mul(3) < alone.saturating_mul(2)
     {
         return Err("pinned_reply_passes: the spinner beside the caller fell below its fair share");
     }

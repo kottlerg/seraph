@@ -4,8 +4,8 @@
 // services/devmgr/firmware/src/dtb.rs
 
 //! What devmgr makes of a flattened device tree: the PCI host-ECAM nodes,
-//! their physical ranges and their root buses' `INTx` routes. The blob's layout, the structure block's events and
-//! the strings block are [`firmware_tables::fdt`]'s.
+//! their physical ranges and their root buses' `INTx` routes. The blob's layout, the
+//! structure block's events and the strings block are [`firmware_tables::fdt`]'s.
 
 extern crate alloc;
 
@@ -232,77 +232,161 @@ pub(crate) struct NodeInfo<'a>
 const IRQ_S_EXT: u32 = 9;
 
 /// Every node at most [`MAX_DEPTH`] levels deep, in tree order, with what
-/// [`NodeInfo`] holds of it. The walk stops where the structure block
-/// closes more nodes than it has opened.
+/// [`NodeInfo`] holds of it: [`Table::step`] over the structure block's
+/// events, each node it opens added and each property it gives taken by
+/// [`node_prop`]. The walk stops where the structure block closes more
+/// nodes than it has opened.
 pub(crate) fn node_table<'a>(fdt: &Fdt<'a>) -> Result<Vec<NodeInfo<'a>>, TryReserveError>
 {
     let mut nodes: Vec<NodeInfo<'a>> = Vec::new();
-    // For each open node to MAX_DEPTH: its index in `nodes` and the cell
-    // sizes its children's `reg` is in.
-    let mut open: Vec<(usize, (usize, usize))> = Vec::new();
-    let mut depth = 0usize;
+    let mut table = Table::new();
     for event in fdt.events()
     {
-        match event
+        match table.step(&event, nodes.len())
         {
-            FdtEvent::BeginNode { start } =>
-            {
-                depth = depth.saturating_add(1);
-                if depth <= MAX_DEPTH
-                {
-                    nodes.try_reserve(1)?;
-                    open.try_reserve(1)?;
-                    open.push((nodes.len(), DEFAULT_CELLS));
-                    nodes.push(NodeInfo {
-                        start,
-                        ..NodeInfo::default()
-                    });
-                }
-            }
-            FdtEvent::EndNode =>
-            {
-                let Some(d) = depth.checked_sub(1)
-                else
-                {
-                    break;
-                };
-                if depth <= MAX_DEPTH
-                {
-                    open.pop();
-                }
-                depth = d;
-            }
-            FdtEvent::Prop { name, data, .. } if depth <= MAX_DEPTH =>
-            {
-                let parent_cells = open
-                    .len()
-                    .checked_sub(2)
-                    .and_then(|p| open.get(p))
-                    .map_or(DEFAULT_CELLS, |&(_, cells)| cells);
-                let Some(top) = open.last_mut()
-                else
-                {
-                    continue;
-                };
-                let Some(node) = nodes.get_mut(top.0)
-                else
-                {
-                    continue;
-                };
-                node_prop(node, &mut top.1, parent_cells, name, data);
-            }
-            FdtEvent::Prop { .. } =>
+            TableStep::Next =>
             {}
+            TableStep::Stop => break,
+            TableStep::Open { start } =>
+            {
+                nodes.try_reserve(1)?;
+                nodes.push(NodeInfo {
+                    start,
+                    ..NodeInfo::default()
+                });
+            }
+            TableStep::Prop { node, parent_cells } =>
+            {
+                if let (Some(node), FdtEvent::Prop { name, data, .. }) =
+                    (nodes.get_mut(node), event)
+                {
+                    node_prop(node, parent_cells, name, data);
+                }
+            }
         }
     }
     Ok(nodes)
 }
 
-/// Take the property `name` = `data` of `node`, whose children's cell sizes
-/// are `cells` and whose own `reg` is in `parent_cells`.
-fn node_prop<'a>(
+/// The state of [`node_table`]'s walk of the structure block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Table
+{
+    /// The nodes open; the root node is depth 1.
+    pub(crate) depth: usize,
+    /// `open[d]`: the index in the table of the open node at depth `d`,
+    /// for `1 <= d <= MAX_DEPTH`.
+    pub(crate) open: [usize; MAX_DEPTH + 1],
+    /// `cells[d]`: the cell sizes the children of the node at depth `d`
+    /// decode their `reg` in, for `d <= MAX_DEPTH`; `cells[0]` the root's
+    /// `reg`'s, the defaults.
+    pub(crate) cells: [(usize, usize); MAX_DEPTH + 1],
+}
+
+/// What one event of the walk asks of [`node_table`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TableStep
+{
+    /// Go on to the next event.
+    Next,
+    /// The block closes more nodes than it opened: stop.
+    Stop,
+    /// Add the node whose `FDT_BEGIN_NODE` is at `start`.
+    Open
+    {
+        /// The node's `FDT_BEGIN_NODE` offset.
+        start: usize,
+    },
+    /// Take the property into the node at index `node`, whose `reg` is in
+    /// `parent_cells`.
+    Prop
+    {
+        /// The node's index in the table.
+        node: usize,
+        /// Its parent's `#address-cells` and `#size-cells`.
+        parent_cells: (usize, usize),
+    },
+}
+
+impl Table
+{
+    /// The state before the block's first event.
+    pub(crate) const fn new() -> Self
+    {
+        Self {
+            depth: 0,
+            open: [0; MAX_DEPTH + 1],
+            cells: [DEFAULT_CELLS; MAX_DEPTH + 1],
+        }
+    }
+
+    /// Take `event`, the table holding `len` nodes: a node at most
+    /// [`MAX_DEPTH`] deep that opens is added at index `len` with its
+    /// children's cell sizes the defaults; a node closes; a property of
+    /// such a node is taken into it, a `#address-cells` or `#size-cells`
+    /// setting its children's cell sizes too; a property of a deeper node,
+    /// or before the root opens, is not.
+    pub(crate) fn step(&mut self, event: &FdtEvent<'_>, len: usize) -> TableStep
+    {
+        match *event
+        {
+            FdtEvent::BeginNode { start } =>
+            {
+                self.depth = self.depth.saturating_add(1);
+                if let (Some(o), Some(c)) = (
+                    self.open.get_mut(self.depth),
+                    self.cells.get_mut(self.depth),
+                )
+                {
+                    *o = len;
+                    *c = DEFAULT_CELLS;
+                    return TableStep::Open { start };
+                }
+            }
+            FdtEvent::EndNode =>
+            {
+                let Some(d) = self.depth.checked_sub(1)
+                else
+                {
+                    return TableStep::Stop;
+                };
+                self.depth = d;
+            }
+            FdtEvent::Prop { name, data, .. } if self.depth > 0 =>
+            {
+                let (Some(&node), Some(&parent_cells)) = (
+                    self.open.get(self.depth),
+                    self.cells.get(self.depth.saturating_sub(1)),
+                )
+                else
+                {
+                    return TableStep::Next;
+                };
+                if let Some(c) = self.cells.get_mut(self.depth)
+                {
+                    if name == b"#address-cells"
+                    {
+                        c.0 = be_u32(data, 0) as usize;
+                    }
+                    else if name == b"#size-cells"
+                    {
+                        c.1 = be_u32(data, 0) as usize;
+                    }
+                }
+                return TableStep::Prop { node, parent_cells };
+            }
+            FdtEvent::Prop { .. } =>
+            {}
+        }
+        TableStep::Next
+    }
+}
+
+/// Take the property `name` = `data` of `node`, whose own `reg` is in
+/// `parent_cells`, per [`NodeInfo`]: a property whose value is a cell
+/// takes its first cell, none (or 0) when shorter.
+pub(crate) fn node_prop<'a>(
     node: &mut NodeInfo<'a>,
-    cells: &mut (usize, usize),
     parent_cells: (usize, usize),
     name: &[u8],
     data: &'a [u8],
@@ -312,12 +396,7 @@ fn node_prop<'a>(
     match name
     {
         b"phandle" | b"linux,phandle" => node.phandle = cell().unwrap_or(0),
-        b"#address-cells" =>
-        {
-            node.addr_cells = cell();
-            cells.0 = be_u32(data, 0) as usize;
-        }
-        b"#size-cells" => cells.1 = be_u32(data, 0) as usize,
+        b"#address-cells" => node.addr_cells = cell(),
         b"#interrupt-cells" => node.int_cells = cell(),
         b"interrupt-map" => node.map = Some(data),
         b"interrupt-map-mask" => node.mask = Some(data),
@@ -343,62 +422,114 @@ fn node_prop<'a>(
 
 /// The line of the interrupt-map entry that `child` (three address cells
 /// and the pin) matches under `mask`, per
-/// [`PciRootRoutes::find_pci_root_routes`].
+/// [`PciRootRoutes::find_pci_root_routes`]: [`map_entry`] from the map's
+/// first entry to the one that matches or ends the read.
 fn map_line(nodes: &[NodeInfo<'_>], map: &[u8], mask: Option<&[u8]>, child: [u32; 4])
 -> Option<u32>
 {
-    let mut key = child;
-    if let Some(mask) = mask
-    {
-        if mask.len() < 16
-        {
-            return None;
-        }
-        for (i, k) in key.iter_mut().enumerate()
-        {
-            *k &= be_u32(mask, i.checked_mul(4)?);
-        }
-    }
+    let key = map_key(mask, child)?;
     let mut at = 0usize;
     while at < map.len()
     {
-        let fixed = at.checked_add(20)?;
-        if fixed > map.len()
+        match map_entry(nodes, map, at, key)
         {
-            return None;
+            MapStep::Next(next) => at = next,
+            MapStep::Matched(line) => return line,
+            MapStep::Stop => return None,
         }
-        let phandle = be_u32(map, at.checked_add(16)?);
-        let parent = nodes
-            .iter()
-            .find(|n| phandle != 0 && n.phandle == phandle)?;
+    }
+    None
+}
+
+/// `child` under the `interrupt-map-mask` `mask` (every bit when absent):
+/// none for a mask shorter than its four cells.
+pub(crate) fn map_key(mask: Option<&[u8]>, child: [u32; 4]) -> Option<[u32; 4]>
+{
+    let Some(mask) = mask
+    else
+    {
+        return Some(child);
+    };
+    if mask.len() < 16
+    {
+        return None;
+    }
+    Some([
+        child[0] & be_u32(mask, 0),
+        child[1] & be_u32(mask, 4),
+        child[2] & be_u32(mask, 8),
+        child[3] & be_u32(mask, 12),
+    ])
+}
+
+/// What the read of one `interrupt-map` entry gives [`map_line`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MapStep
+{
+    /// The entry does not match: the next entry is at this offset.
+    Next(usize),
+    /// The entry matches: its line, none when it is not a route.
+    Matched(Option<u32>),
+    /// The entry ends the map's read.
+    Stop,
+}
+
+/// Read the `interrupt-map` entry at `at` of `map` against `key`, per
+/// [`PciRootRoutes::find_pci_root_routes`]: its child unit address and
+/// specifier (four cells), its parent's `phandle`, then the parent's
+/// address and specifier, sized by the parent's `#address-cells` (0 when
+/// absent) and `#interrupt-cells`. The read stops at an entry whose parent
+/// no node of `nodes` is, whose parent has no `#interrupt-cells`, or that
+/// runs past the map.
+pub(crate) fn map_entry(nodes: &[NodeInfo<'_>], map: &[u8], at: usize, key: [u32; 4]) -> MapStep
+{
+    let Some(fixed) = at.checked_add(20).filter(|&f| f <= map.len())
+    else
+    {
+        return MapStep::Stop;
+    };
+    let phandle = be_u32(map, fixed.saturating_sub(4));
+    let Some(parent) = nodes.iter().find(|n| phandle != 0 && n.phandle == phandle)
+    else
+    {
+        return MapStep::Stop;
+    };
+    let sized = || {
         let pac = usize::try_from(parent.addr_cells.unwrap_or(0)).ok()?;
         let pic = usize::try_from(parent.int_cells?).ok()?;
         let specifier = fixed.checked_add(pac.checked_mul(4)?)?;
         let next = specifier.checked_add(pic.checked_mul(4)?)?;
-        if next > map.len()
-        {
-            return None;
-        }
-        let matches = key.iter().enumerate().all(|(i, k)| {
-            i.checked_mul(4)
-                .and_then(|o| at.checked_add(o))
-                .is_some_and(|o| be_u32(map, o) == *k)
-        });
-        if matches
-        {
-            return (pic >= 1)
-                .then(|| aplic_line(nodes, parent, be_u32(map, specifier)))
-                .flatten();
-        }
-        at = next;
+        (next <= map.len()).then_some((specifier, pic, next))
+    };
+    let Some((specifier, pic, next)) = sized()
+    else
+    {
+        return MapStep::Stop;
+    };
+    let matches = key
+        .iter()
+        .zip([
+            at,
+            at.saturating_add(4),
+            at.saturating_add(8),
+            at.saturating_add(12),
+        ])
+        .all(|(k, o)| be_u32(map, o) == *k);
+    if !matches
+    {
+        return MapStep::Next(next);
     }
-    None
+    MapStep::Matched(
+        (pic >= 1)
+            .then(|| aplic_line(nodes, parent, be_u32(map, specifier)))
+            .flatten(),
+    )
 }
 
 /// The interrupt id of `source` of the APLIC node `aplic`, per
 /// [`PciRootRoutes::find_pci_root_routes`]: `None` unless it is a
 /// supervisor-level domain and `source` one of its sources.
-fn aplic_line(nodes: &[NodeInfo<'_>], aplic: &NodeInfo<'_>, source: u32) -> Option<u32>
+pub(crate) fn aplic_line(nodes: &[NodeInfo<'_>], aplic: &NodeInfo<'_>, source: u32) -> Option<u32>
 {
     let imsic = nodes
         .iter()
@@ -1348,20 +1479,26 @@ mod tests
     }
 }
 
-/// The proofs of the walk's steps (docs/testing.md § Bounded verification),
-/// on the checks of `crate::property::dtb`: the walk's step over the block
-/// from any state, the step of an ECAM node's read from any state, the reads
-/// of a node's `bus-range` and `linux,pci-domain`, its window and the
-/// fallback segments. What lies outside the proofs is the loops that drive
-/// the steps: `Fdt::events` from one token to the next, the walks of
-/// `find_pci_ecams` and `extract_ecam` over it, and the collection of the
-/// windows; the fuzz target `devmgr-firmware`, the replay of the checked-in
-/// inputs and the unit tests check them. The blob's header, its tokens, a
-/// `reg` and the `compatible` match are proven in `firmware-tables`.
+/// The proofs of the walks' steps (docs/testing.md § Bounded verification), on
+/// the checks of `crate::property::dtb`: the walk's step over the block from
+/// any state, the step of an ECAM node's read from any state, the reads of a
+/// node's `bus-range` and `linux,pci-domain`, its window and the fallback
+/// segments, and for the root buses' routes the node table's step over the
+/// block from any state, the take of a property into a node, the masking of a
+/// child, the read of one `interrupt-map` entry against any nodes of at most 2,
+/// and the numbering of an APLIC source among any of at most 3. What lies
+/// outside the proofs is the loops that drive the steps: `Fdt::events` from one
+/// token to the next, the walks of `find_pci_ecams`, `extract_ecam` and
+/// `node_table` over it, `map_line`'s loop over the entries of a map, the loops
+/// of `find_pci_root_routes` over the windows, devices and pins, and the
+/// collection of the windows and the routes; the fuzz target `devmgr-firmware`,
+/// the replay of the checked-in inputs and the unit tests check them. The
+/// blob's header, its tokens, a `reg` and the `compatible` match are proven in
+/// `firmware-tables`.
 #[cfg(kani)]
 mod proofs
 {
-    use super::{FdtEvent, NodeRead, Scan};
+    use super::{FdtEvent, NodeInfo, NodeRead, Scan, Table};
     use firmware_tables::EcamLocation;
 
     use crate::property::dtb as property;
@@ -1532,6 +1669,230 @@ mod proofs
             },
         };
         property::node_step_holds(&mut node, &event, (kani::any(), kani::any()));
+    }
+
+    /// A node whose every field holds any value, but for its `interrupt-map`
+    /// and its mask, which no step under proof reads from a node.
+    fn any_node<'a>() -> NodeInfo<'a>
+    {
+        NodeInfo {
+            start: kani::any(),
+            phandle: kani::any(),
+            addr_cells: kani::any(),
+            int_cells: kani::any(),
+            map: None,
+            mask: None,
+            aplic: kani::any(),
+            imsic: kani::any(),
+            supervisor_ext: kani::any(),
+            base: kani::any(),
+            msi_parent: kani::any(),
+            sources: kani::any(),
+        }
+    }
+
+    /// Every step of the node table's walk over the block from any state, at
+    /// any depth, takes a node opening at any offset into a table of any
+    /// length, and a node closing, as the walk does. The loops are the
+    /// comparison of the state's 17 open nodes and cell sizes.
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn every_table_step_takes_its_node()
+    {
+        let mut table = Table {
+            depth: kani::any(),
+            open: kani::any(),
+            cells: kani::any(),
+        };
+        if kani::any()
+        {
+            property::table_step_holds(
+                &mut table,
+                &FdtEvent::BeginNode { start: kani::any() },
+                kani::any(),
+            );
+        }
+        else
+        {
+            property::table_step_holds(&mut table, &FdtEvent::EndNode, kani::any());
+        }
+    }
+
+    /// Every step of the node table's walk takes a `#address-cells`, a
+    /// `#size-cells` and any other property, of up to 4 bytes, as the walk
+    /// does: 4 bytes hold a cell. The loops are the names' bytes and the
+    /// comparison of the state's 17 open nodes and cell sizes.
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn every_table_step_takes_its_property()
+    {
+        let mut table = Table {
+            depth: kani::any(),
+            open: kani::any(),
+            cells: kani::any(),
+        };
+        let bytes: [u8; 4] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        let name: &[u8] = match kani::any::<u8>() % 3
+        {
+            0 => b"#address-cells",
+            1 => b"#size-cells",
+            _ => b"reg",
+        };
+        property::table_step_holds(
+            &mut table,
+            &FdtEvent::Prop {
+                name,
+                data: &bytes[..len],
+                at: kani::any(),
+            },
+            kani::any(),
+        );
+    }
+
+    /// Every property of a node whose value is a cell, of up to 4 bytes, is
+    /// taken into any node as the node's field holds it: `phandle`,
+    /// `linux,phandle`, `#address-cells`, `#interrupt-cells`, `msi-parent`,
+    /// `riscv,num-sources`, `interrupt-map`, its mask, and any other. The
+    /// loops are the names' bytes.
+    #[kani::proof]
+    #[kani::unwind(21)]
+    fn every_node_property_takes_its_cell()
+    {
+        let mut node = any_node();
+        let bytes: [u8; 4] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        let name: &[u8] = match kani::any::<u8>() % 9
+        {
+            0 => b"phandle",
+            1 => b"linux,phandle",
+            2 => b"#address-cells",
+            3 => b"#interrupt-cells",
+            4 => b"msi-parent",
+            5 => b"riscv,num-sources",
+            6 => b"interrupt-map",
+            7 => b"interrupt-map-mask",
+            _ => b"status",
+        };
+        property::node_prop_holds(&mut node, (kani::any(), kani::any()), name, &bytes[..len]);
+    }
+
+    /// Every `reg` of up to 16 bytes is taken into any node, in any cell
+    /// sizes of its parent, as the base of its first pair: 16 bytes hold a pair
+    /// of two cells each. The loops are the names' bytes.
+    #[kani::proof]
+    #[kani::unwind(21)]
+    fn every_node_reg_takes_its_base()
+    {
+        let mut node = any_node();
+        let bytes: [u8; 16] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        property::node_prop_holds(&mut node, (kani::any(), kani::any()), b"reg", &bytes[..len]);
+    }
+
+    /// Every `interrupts-extended` of up to 16 bytes is taken into any node as
+    /// whether it is one or more pairs of a phandle and the cause 9: 16 bytes
+    /// hold two pairs. The loops are the names' bytes and the pairs.
+    #[kani::proof]
+    #[kani::unwind(21)]
+    fn every_node_interrupts_extended_takes_its_flag()
+    {
+        let mut node = any_node();
+        let bytes: [u8; 16] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        property::node_prop_holds(
+            &mut node,
+            (kani::any(), kani::any()),
+            b"interrupts-extended",
+            &bytes[..len],
+        );
+    }
+
+    /// Every `compatible` takes into any node whether it holds `riscv,aplic`
+    /// and `riscv,imsics`: whether a list holds an entry is
+    /// `every_compatible_list_matches_its_entries`'s, so a list of each kind
+    /// stands for its kind: neither entry, either, both, and one after
+    /// another entry. Each list is its own path, so the reads of its bytes
+    /// are of fixed bytes. The loops are the list's bytes.
+    #[kani::proof]
+    #[kani::unwind(30)]
+    fn every_node_compatible_takes_its_flags()
+    {
+        match kani::any::<u8>() % 4
+        {
+            0 => compatible_takes(b"riscv,aplic"),
+            1 => compatible_takes(b"riscv,imsics"),
+            2 => compatible_takes(b"x\0riscv,aplic\0riscv,imsics"),
+            _ => compatible_takes(b"riscv,imsic\0"),
+        }
+    }
+
+    /// The `compatible` list `data` is taken into any node, in any cell
+    /// sizes of its parent, as the node's flags hold it.
+    fn compatible_takes(data: &'static [u8])
+    {
+        let mut node = any_node();
+        property::node_prop_holds(&mut node, (kani::any(), kani::any()), b"compatible", data);
+    }
+
+    /// Every child of four cells is masked by an `interrupt-map-mask` that is
+    /// absent, or of up to 20 bytes: 20 bytes hold the four cells and one
+    /// more, which is not read. No loop.
+    #[kani::proof]
+    fn every_map_key_masks_its_child()
+    {
+        let bytes: [u8; 20] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        let mask = if kani::any()
+        {
+            Some(&bytes[..len])
+        }
+        else
+        {
+            None
+        };
+        property::map_key_holds(mask, kani::any());
+    }
+
+    /// Every `interrupt-map` entry at any offset of a map of up to 28 bytes is
+    /// read against any key among at most 2 nodes of any fields: 28 bytes hold
+    /// an entry of its 5 fixed cells and 2 cells of the parent's address and
+    /// specifier, in any split of the parent's cell sizes. 2 nodes hold a
+    /// parent found beside another node, a `phandle` two nodes share, and a
+    /// parent beside the IMSIC its numbering needs; the numbering among more
+    /// domains is `every_aplic_source_is_numbered_by_its_domains`'s. The loops
+    /// are the search of the nodes, the comparison of the key's 4 cells and
+    /// the APLIC's search and sum over the nodes.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn every_map_entry_reads_as_its_cells()
+    {
+        let all = [any_node(), any_node()];
+        let count: usize = kani::any();
+        kani::assume(count <= all.len());
+        let bytes: [u8; 28] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        property::map_entry_holds(&all[..count], &bytes[..len], kani::any(), kani::any());
+    }
+
+    /// Every source of any node is numbered, among at most 3 nodes of any
+    /// fields, as the APLIC domains number it: the domains before it are those
+    /// of the nodes, and 3 hold the node and two others. The loops are the
+    /// search of the nodes and the sum over them.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn every_aplic_source_is_numbered_by_its_domains()
+    {
+        let all = [any_node(), any_node(), any_node()];
+        let count: usize = kani::any();
+        kani::assume(count <= all.len());
+        property::aplic_line_holds(&all[..count], &any_node(), kani::any());
     }
 }
 

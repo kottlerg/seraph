@@ -7,8 +7,11 @@
 //! tree's
 //! `pci-host-ecam-generic` nodes, read from the Devicetree Specification
 //! 0.4 chapter 5 (the blob) and § 2.3 (`reg`, `#address-cells`,
-//! `#size-cells`), with the rules [`PciEcams::find_pci_ecams`] documents. The
-//! blob's header, its tokens, a `reg` and the `compatible` match are checked in
+//! `#size-cells`), with the rules [`PciEcams::find_pci_ecams`] documents, and
+//! the `INTx` routes of their root buses, read from the `interrupt-map` of
+//! § 2.4.3 and the interrupt ids of `abi/boot-protocol/README.md` § riscv64
+//! Interrupt Ids, with the rules [`PciRootRoutes::find_pci_root_routes`]
+//! documents. The blob's header, its tokens, a `reg` and the `compatible` match are checked in
 //! `firmware-tables`; a check here calls the decoder of the format, which is
 //! proven there.
 
@@ -20,14 +23,19 @@ use firmware_tables::EcamLocation;
 use firmware_tables::fdt::{self as format, Fdt, FdtEvent};
 
 use super::bytes_at;
-use crate::dtb::{self, NodeRead, PciEcams, Scan, ScanStep};
+use crate::dtb::{
+    self, MapStep, NodeInfo, NodeRead, PciEcams, PciRootRoutes, Scan, ScanStep, Table, TableStep,
+};
+use crate::root_routes::RootRoute;
 
-/// Check, for a blob [`Fdt::new`] accepts, the ECAM windows.
+/// Check, for a blob [`Fdt::new`] accepts, the ECAM windows and the root
+/// buses' routes.
 pub(crate) fn dtb_holds(input: &[u8])
 {
     if let Some(fdt) = Fdt::new(input)
     {
-        windows_holds(&fdt);
+        let windows = windows_holds(&fdt);
+        routes_holds(&fdt, &windows);
     }
 }
 
@@ -308,8 +316,9 @@ pub(crate) fn scan_step_holds(scan: &mut Scan, event: &FdtEvent<'_>) -> ScanStep
 /// block's end or where it closes more nodes than it opened. Each window
 /// without a domain then takes, in order, the lowest segment that no window
 /// with a domain and no earlier window holds. Each step of the walk is
-/// judged by [`scan_step_holds`] on the way.
-fn windows_holds(fdt: &Fdt<'_>)
+/// judged by [`scan_step_holds`] on the way. Returns the windows, each with
+/// the start of its node.
+fn windows_holds(fdt: &Fdt<'_>) -> Vec<(EcamLocation, usize)>
 {
     let end = fdt.struct_end();
     // Each open node's start, the cells its children read `reg` in, and
@@ -322,6 +331,7 @@ fn windows_holds(fdt: &Fdt<'_>)
         "a walk starts with no node open"
     );
     let mut found = Vec::new();
+    let mut starts = Vec::new();
     let mut off = fdt.struct_off();
     while let Some((event, next)) = format::next_event(fdt, off, end)
     {
@@ -358,6 +368,7 @@ fn windows_holds(fdt: &Fdt<'_>)
                         if let Some(w) = node_window(fdt, node.0, end, parent)
                         {
                             found.push(w);
+                            starts.push(node.0);
                         }
                     }
                     _ =>
@@ -392,17 +403,14 @@ fn windows_holds(fdt: &Fdt<'_>)
             held.push(w.0.2);
         }
     }
-    let got: Vec<_> = fdt
-        .find_pci_ecams()
-        .unwrap_or_default()
-        .iter()
-        .map(fields)
-        .collect();
+    let windows = fdt.find_pci_ecams().unwrap_or_default();
+    let got: Vec<_> = windows.iter().map(fields).collect();
     let want: Vec<_> = found.iter().map(|w| w.0).collect();
     assert_eq!(
         got, want,
         "a device tree's ECAM windows judged against its nodes"
     );
+    windows.into_iter().zip(starts).collect()
 }
 
 /// [`dtb::assign_fallback_segments`], run on `found`, a copy of `before`,
@@ -453,4 +461,408 @@ pub(crate) fn fallback_holds(before: &[(EcamLocation, bool)], found: &mut [(Ecam
             "a window changed by its segment"
         );
     }
+}
+
+// ── Routes ──────────────────────────────────────────────────────────────────
+
+/// Deepest level (the root node is level 1) at which the table reads a node,
+/// by the Devicetree Specification's depth and the decoder's documentation.
+const TABLE_DEPTH: usize = 16;
+
+/// [`Table::step`] takes `event`, the table holding `len` nodes, as the walk of
+/// the structure block does: a node opening gives the node, when it is at most
+/// 16 deep, its index `len` and, for its children, the default cells (2 and
+/// 1); a node closing at depth 0 stops the walk, else it rises; a property of
+/// an open node at most 16 deep is given to that node with the cells of its
+/// parent, a `#address-cells` or `#size-cells` first setting its children's
+/// (a value shorter than 4 bytes reads as 0); a property of a deeper node, or
+/// before the root opens, is not taken. Returns the step's answer.
+pub(crate) fn table_step_holds(table: &mut Table, event: &FdtEvent<'_>, len: usize) -> TableStep
+{
+    let mut want = *table;
+    let depth = want.depth;
+    let mut answer = TableStep::Next;
+    match *event
+    {
+        FdtEvent::BeginNode { start } =>
+        {
+            let d = depth.saturating_add(1);
+            want.depth = d;
+            if d <= TABLE_DEPTH
+                && let (Some(open), Some(cells)) = (want.open.get_mut(d), want.cells.get_mut(d))
+            {
+                *open = len;
+                *cells = (2, 1);
+                answer = TableStep::Open { start };
+            }
+        }
+        FdtEvent::EndNode =>
+        {
+            if depth == 0
+            {
+                answer = TableStep::Stop;
+            }
+            else
+            {
+                want.depth = depth.saturating_sub(1);
+            }
+        }
+        FdtEvent::Prop { name, data, .. } if depth > 0 && depth <= TABLE_DEPTH =>
+        {
+            let value = usize::try_from(be32(data, 0).unwrap_or(0)).unwrap_or(usize::MAX);
+            let node = want.open.get(depth).copied();
+            let parent_cells = want.cells.get(depth.saturating_sub(1)).copied();
+            if let Some(own) = want.cells.get_mut(depth)
+            {
+                match name
+                {
+                    b"#address-cells" => own.0 = value,
+                    b"#size-cells" => own.1 = value,
+                    _ =>
+                    {}
+                }
+            }
+            if let (Some(node), Some(parent_cells)) = (node, parent_cells)
+            {
+                answer = TableStep::Prop { node, parent_cells };
+            }
+        }
+        FdtEvent::Prop { .. } =>
+        {}
+    }
+    assert_eq!(
+        table.step(event, len),
+        answer,
+        "a table's step judged against its event"
+    );
+    // Compared slot by slot: a comparison of the whole arrays is a `memcmp`
+    // over their bytes, a loop a proof would unwind once per byte.
+    assert!(
+        table.depth == want.depth
+            && table.open.iter().zip(&want.open).all(|(a, b)| a == b)
+            && table
+                .cells
+                .iter()
+                .zip(&want.cells)
+                .all(|(a, b)| a.0 == b.0 && a.1 == b.1),
+        "a table's state judged against its event"
+    );
+    answer
+}
+
+/// [`dtb::node_prop`] takes the property `name` = `data` into `node`, whose own
+/// `reg` is in `parent_cells`, as the node's fields hold it: a `phandle`,
+/// `linux,phandle`, `msi-parent` and `riscv,num-sources` its first cell (0 when
+/// shorter), a `#address-cells` and `#interrupt-cells` its first cell (none when
+/// shorter), an `interrupt-map` and its mask their bytes, a `compatible` whether
+/// it holds `riscv,aplic` and `riscv,imsics`, a `reg` the base of its first pair
+/// (none when it does not read), and an `interrupts-extended` whether it is
+/// one or more pairs of a phandle and the cause 9 and nothing else; any
+/// other property changes nothing.
+pub(crate) fn node_prop_holds<'a>(
+    node: &mut NodeInfo<'a>,
+    parent_cells: (usize, usize),
+    name: &[u8],
+    data: &'a [u8],
+)
+{
+    let mut want = *node;
+    let cell = be32(data, 0);
+    match name
+    {
+        b"phandle" | b"linux,phandle" => want.phandle = cell.unwrap_or(0),
+        b"#address-cells" => want.addr_cells = cell,
+        b"#interrupt-cells" => want.int_cells = cell,
+        b"interrupt-map" => want.map = Some(data),
+        b"interrupt-map-mask" => want.mask = Some(data),
+        b"msi-parent" => want.msi_parent = cell.unwrap_or(0),
+        b"riscv,num-sources" => want.sources = cell.unwrap_or(0),
+        b"compatible" =>
+        {
+            want.aplic = holds_entry(data, b"riscv,aplic");
+            want.imsic = holds_entry(data, b"riscv,imsics");
+        }
+        b"reg" => want.base = reg_base(data, parent_cells),
+        b"interrupts-extended" =>
+        {
+            want.supervisor_ext = !data.is_empty()
+                && data.len() % 8 == 0
+                && (0..data.len() / 8).all(|i| {
+                    i.checked_mul(8)
+                        .and_then(|at| at.checked_add(4))
+                        .and_then(|at| be32(data, at))
+                        == Some(9)
+                });
+        }
+        _ =>
+        {}
+    }
+    dtb::node_prop(node, parent_cells, name, data);
+    assert_eq!(*node, want, "a node's property judged against its value");
+}
+
+/// The base of the first pair of a `reg` of `data` in `cells`: none unless the
+/// address and size are each 1 or 2 cells and `data` holds both.
+fn reg_base(data: &[u8], cells: (usize, usize)) -> Option<u64>
+{
+    let base = self::cells(data, 0, cells.0)?;
+    self::cells(data, cells.0.checked_mul(4)?, cells.1)?;
+    Some(base)
+}
+
+/// The nodes of the table the property reads: every node at most 16 levels
+/// deep, in tree order, from the steps [`table_step_holds`] and
+/// [`node_prop_holds`] judge, ending where the structure block closes more
+/// nodes than it opened. Judges [`dtb::node_table`] against them.
+fn read_nodes<'a>(fdt: &Fdt<'a>) -> Vec<NodeInfo<'a>>
+{
+    let end = fdt.struct_end();
+    let mut table = Table::new();
+    assert_eq!(
+        (table.depth, table.open, table.cells),
+        (0, [0; 17], [(2, 1); 17]),
+        "a table starts with no node open"
+    );
+    let mut nodes: Vec<NodeInfo<'a>> = Vec::new();
+    let mut off = fdt.struct_off();
+    while let Some((event, next)) = format::next_event(fdt, off, end)
+    {
+        off = next;
+        match table_step_holds(&mut table, &event, nodes.len())
+        {
+            TableStep::Next =>
+            {}
+            TableStep::Stop => break,
+            TableStep::Open { start } => nodes.push(NodeInfo {
+                start,
+                ..NodeInfo::default()
+            }),
+            TableStep::Prop { node, parent_cells } =>
+            {
+                if let (Some(node), FdtEvent::Prop { name, data, .. }) =
+                    (nodes.get_mut(node), event)
+                {
+                    node_prop_holds(node, parent_cells, name, data);
+                }
+            }
+        }
+    }
+    assert_eq!(
+        dtb::node_table(fdt).unwrap_or_default(),
+        nodes,
+        "a device tree's nodes judged against its events"
+    );
+    nodes
+}
+
+/// [`dtb::map_key`] masks `child` (the four cells of a child unit address
+/// and specifier) with the four cells of the `interrupt-map-mask` `mask`
+/// (every bit when there is none); none for a mask of fewer than 16 bytes.
+/// Returns the key.
+pub(crate) fn map_key_holds(mask: Option<&[u8]>, child: [u32; 4]) -> Option<[u32; 4]>
+{
+    let read = || {
+        let Some(mask) = mask
+        else
+        {
+            return Some(child);
+        };
+        let [a, b, c, d] = child;
+        Some([
+            a & be32(mask, 0)?,
+            b & be32(mask, 4)?,
+            c & be32(mask, 8)?,
+            d & be32(mask, 12)?,
+        ])
+    };
+    let expected = read();
+    assert_eq!(
+        dtb::map_key(mask, child),
+        expected,
+        "a map's key judged against its mask"
+    );
+    expected
+}
+
+/// The interrupt id of `source` of the APLIC node `aplic` among `nodes`: none
+/// unless `aplic` is a supervisor-level domain (an APLIC with a `reg` whose
+/// `msi-parent` is the `phandle` of the first IMSIC node of the supervisor
+/// external interrupt, which has one) and `source` is in
+/// `1..=riscv,num-sources`; else the source plus the sources of the
+/// supervisor-level domains before it, by `reg` base and then tree order.
+fn read_aplic_line(nodes: &[NodeInfo<'_>], aplic: &NodeInfo<'_>, source: u32) -> Option<u32>
+{
+    let imsic = nodes.iter().find(|n| n.imsic && n.supervisor_ext)?;
+    if imsic.phandle == 0
+    {
+        return None;
+    }
+    let supervisor =
+        |n: &NodeInfo<'_>| n.aplic && n.base.is_some() && n.msi_parent == imsic.phandle;
+    if !supervisor(aplic) || source < 1 || source > aplic.sources
+    {
+        return None;
+    }
+    let before = nodes
+        .iter()
+        .filter(|n| supervisor(n) && (n.base, n.start) < (aplic.base, aplic.start))
+        .try_fold(0u64, |sum, n| sum.checked_add(u64::from(n.sources)))?;
+    u32::try_from(before.checked_add(u64::from(source))?).ok()
+}
+
+/// [`dtb::aplic_line`] numbers `source` of `aplic` among `nodes` as
+/// [`read_aplic_line`] does. Returns the id.
+pub(crate) fn aplic_line_holds(
+    nodes: &[NodeInfo<'_>],
+    aplic: &NodeInfo<'_>,
+    source: u32,
+) -> Option<u32>
+{
+    let expected = read_aplic_line(nodes, aplic, source);
+    assert_eq!(
+        dtb::aplic_line(nodes, aplic, source),
+        expected,
+        "an APLIC source's id judged against its domains"
+    );
+    expected
+}
+
+/// [`dtb::map_entry`] reads the `interrupt-map` entry at `at` of `map` against
+/// `key`: the child's four cells, the parent's `phandle`, then the
+/// parent's address cells (its `#address-cells`, 0 when absent) and
+/// specifier (its `#interrupt-cells`). It stops at an entry that runs past
+/// the map before its `phandle`, whose parent no node of `nodes` is (a
+/// `phandle` of 0 is none), whose parent has no `#interrupt-cells`, or
+/// that runs past the map; at one whose child cells are not `key` it goes
+/// on to the next entry; at one that are, it gives the id of the first cell
+/// of the specifier, when the parent has one. Returns the step.
+pub(crate) fn map_entry_holds(
+    nodes: &[NodeInfo<'_>],
+    map: &[u8],
+    at: usize,
+    key: [u32; 4],
+) -> MapStep
+{
+    let read = || {
+        let fixed = at.checked_add(20).filter(|&f| f <= map.len())?;
+        let phandle = be32(map, fixed.checked_sub(4)?)?;
+        let parent = nodes
+            .iter()
+            .find(|n| phandle != 0 && n.phandle == phandle)?;
+        let pac = usize::try_from(parent.addr_cells.unwrap_or(0)).ok()?;
+        let pic = usize::try_from(parent.int_cells?).ok()?;
+        let specifier = fixed.checked_add(pac.checked_mul(4)?)?;
+        let next = specifier.checked_add(pic.checked_mul(4)?)?;
+        if next > map.len()
+        {
+            return None;
+        }
+        let matches = key.iter().enumerate().all(|(i, k)| {
+            i.checked_mul(4)
+                .and_then(|o| at.checked_add(o))
+                .and_then(|o| be32(map, o))
+                == Some(*k)
+        });
+        if !matches
+        {
+            return Some(MapStep::Next(next));
+        }
+        let line = if pic >= 1
+        {
+            aplic_line_holds(nodes, parent, be32(map, specifier)?)
+        }
+        else
+        {
+            None
+        };
+        Some(MapStep::Matched(line))
+    };
+    let expected = read().unwrap_or(MapStep::Stop);
+    assert_eq!(
+        dtb::map_entry(nodes, map, at, key),
+        expected,
+        "a map's entry judged against its cells"
+    );
+    expected
+}
+
+/// The line of the interrupt-map entry of `map` that `child` matches under
+/// `mask`: the first entry [`map_entry_holds`] matches, read from the
+/// map's start, ending at an entry that stops the read; none for a short mask.
+fn route_line(
+    nodes: &[NodeInfo<'_>],
+    map: &[u8],
+    mask: Option<&[u8]>,
+    child: [u32; 4],
+) -> Option<u32>
+{
+    let key = map_key_holds(mask, child)?;
+    let mut at = 0usize;
+    while at < map.len()
+    {
+        match map_entry_holds(nodes, map, at, key)
+        {
+            MapStep::Next(next) => at = next,
+            MapStep::Matched(line) => return line,
+            MapStep::Stop => return None,
+        }
+    }
+    None
+}
+
+/// [`PciRootRoutes::find_pci_root_routes`] gives, for each of `windows` in order
+/// (each with the start of its node), when its node has an `interrupt-map` and
+/// its `#address-cells` is 3 and `#interrupt-cells` 1 (each taken when absent),
+/// for each device number 0..=31 and pin 1..=4, the line [`route_line`] finds
+/// for the child of that bus (the window's first), device and pin: the bus and
+/// device in the first cell (bus in bits 23:16, device in bits 15:11), zero
+/// in the second and third, and the pin in the fourth.
+fn routes_holds(fdt: &Fdt<'_>, windows: &[(EcamLocation, usize)])
+{
+    let nodes = read_nodes(fdt);
+    let mut want = Vec::new();
+    for &(window, start) in windows
+    {
+        let Some(host) = nodes.iter().find(|n| n.start == start)
+        else
+        {
+            continue;
+        };
+        let Some(map) = host.map
+        else
+        {
+            continue;
+        };
+        if host.addr_cells.unwrap_or(3) != 3 || host.int_cells.unwrap_or(1) != 1
+        {
+            continue;
+        }
+        for device in 0..=31u8
+        {
+            for pin in 1..=4u8
+            {
+                let child = [
+                    (u32::from(window.start_bus) << 16) | (u32::from(device) << 11),
+                    0,
+                    0,
+                    u32::from(pin),
+                ];
+                if let Some(line) = route_line(&nodes, map, host.mask, child)
+                {
+                    want.push(RootRoute {
+                        segment: window.segment,
+                        bus: window.start_bus,
+                        device,
+                        pin,
+                        line,
+                    });
+                }
+            }
+        }
+    }
+    assert_eq!(
+        fdt.find_pci_root_routes().unwrap_or_default(),
+        want,
+        "a device tree's routes judged against its interrupt-map"
+    );
 }

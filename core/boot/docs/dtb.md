@@ -104,8 +104,11 @@ bootloader does not follow cell inheritance; `devmgr`'s DTB reader
 (`services/devmgr/firmware/src/dtb.rs`) does, for the `pci-host-ecam-generic`
 nodes it reads: it decodes each node's `reg` in its parent's `#address-cells`
 and `#size-cells` (one or two cells each, the specification defaults when the
-parent sets none) and skips a node under any other size. It reads no other node
-kind and translates no `ranges`.
+parent sets none) and skips a node under any other size. For those nodes'
+`INTx` routes it also reads each `interrupt-map` and the APLIC and IMSIC
+nodes its entries name, numbering the APLIC domains as this walk does
+([abi/boot-protocol/README.md](../../../abi/boot-protocol/README.md) § riscv64
+Interrupt Ids). It translates no `ranges`.
 
 Walker limits: `MAX_DEPTH = 32` for node nesting and `MAX_REG_ENTRIES = 8`
 for `reg` tuples per node. A node's PCI `ranges` entries carry no bound: the

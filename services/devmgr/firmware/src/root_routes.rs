@@ -54,7 +54,7 @@ pub fn line_of(routes: &[RootRoute], segment: u16, bus: u8, device: u8, pin: u8)
 
 /// Where a `_PRT` entry's interrupt comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Source
+pub(crate) enum Source
 {
     /// No source device: the entry's Source Index is the GSI.
     Gsi(u32),
@@ -78,10 +78,12 @@ struct Entry
 /// interrupts its static `_CRS` reports, in template order; `None` for one
 /// whose `_CRS` is a Method or absent.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Link
+pub(crate) struct Link
 {
-    name: [u8; 4],
-    lines: Option<Vec<u32>>,
+    /// The last segment of its name.
+    pub(crate) name: [u8; 4],
+    /// The interrupts of its static `_CRS`, in template order.
+    pub(crate) lines: Option<Vec<u32>>,
 }
 
 /// The `_PRT` packages of a machine's PCI host bridges and its interrupt
@@ -114,18 +116,18 @@ pub struct AcpiRoutes
 
 /// The device being collected while its body is walked.
 #[derive(Debug, Default)]
-struct Dev<'a>
+pub(crate) struct Dev<'a>
 {
     /// Its identity, `_STA` and `_CRS`, as [`crate::aml::devices`] reads them.
-    c: Collect<'a>,
+    pub(crate) c: Collect<'a>,
     /// The `_SEG` integer.
-    seg: Option<u64>,
+    pub(crate) seg: Option<u64>,
     /// The `_BBN` integer.
-    bbn: Option<u64>,
+    pub(crate) bbn: Option<u64>,
     /// The `_PRT` `Package` or `VarPackage`: its bytes from its opcode to its end.
-    prt: Option<&'a [u8]>,
+    pub(crate) prt: Option<&'a [u8]>,
     /// Whether `_SEG`, `_BBN` or `_PRT` is a Method.
-    dynamic_routes: bool,
+    pub(crate) dynamic_routes: bool,
 }
 
 impl Dev<'_>
@@ -200,7 +202,7 @@ impl AcpiRoutes
             let line = match entry.source
             {
                 Source::Gsi(gsi) => Some(gsi),
-                Source::Link(name, index) => self.link_line(name, index),
+                Source::Link(name, index) => link_line(&self.links, name, index),
             };
             if let Some(line) = line
             {
@@ -215,21 +217,6 @@ impl AcpiRoutes
             }
         }
         Ok(routes)
-    }
-
-    /// The interrupt at `index` of the one link device named `name`.
-    fn link_line(&self, name: [u8; 4], index: u32) -> Option<u32>
-    {
-        let mut named = self.links.iter().filter(|l| l.name == name);
-        let link = named.next()?;
-        if named.next().is_some()
-        {
-            return None;
-        }
-        link.lines
-            .as_ref()?
-            .get(usize::try_from(index).ok()?)
-            .copied()
     }
 
     /// Walk the term list `buf` at nesting `depth`; `dev` is the device
@@ -302,11 +289,7 @@ impl AcpiRoutes
             {
                 if let Some(d) = dev.as_deref_mut()
                 {
-                    method(&mut d.c, name);
-                    if name.is_some_and(|n| matches!(&n, b"_SEG" | b"_BBN" | b"_PRT"))
-                    {
-                        d.dynamic_routes = true;
-                    }
+                    method_of(d, name);
                 }
             }
             Term::Skip { .. } =>
@@ -319,56 +302,37 @@ impl AcpiRoutes
     /// `_PRT` entries, or a link device.
     fn finish(&mut self, d: &Dev<'_>, name: Option<[u8; 4]>) -> Result<(), TryReserveError>
     {
-        if d.absent()
+        match take(d, name)
         {
-            return Ok(());
-        }
-        if d.is(&HOST_BRIDGE_IDS)
-        {
-            if d.dynamic_routes
-            {
-                return Ok(());
-            }
-            let (Ok(segment), Ok(bus)) = (
-                u16::try_from(d.seg.unwrap_or(0)),
-                u8::try_from(d.bbn.unwrap_or(0)),
-            )
-            else
-            {
-                return Ok(());
-            };
-            if let Some(prt) = d.prt
-            {
-                return prt_entries(prt, |device, pin, source| {
-                    self.entries.try_reserve(1)?;
-                    self.entries.push(Entry {
-                        segment,
-                        bus,
-                        device,
-                        pin,
-                        source,
-                    });
-                    Ok(())
+            Take::Bridge { segment, bus, prt } => prt_entries(prt, |device, pin, source| {
+                self.entries.try_reserve(1)?;
+                self.entries.push(Entry {
+                    segment,
+                    bus,
+                    device,
+                    pin,
+                    source,
                 });
-            }
-        }
-        else if d.is(&LINK_IDS)
-            && let Some(name) = name
-        {
-            let lines = match d.c.crs
+                Ok(())
+            }),
+            Take::Link { name, crs } =>
             {
-                Some(crs) if !d.c.dynamic => Some(interrupts(crs)?),
-                _ => None,
-            };
-            self.links.try_reserve(1)?;
-            self.links.push(Link { name, lines });
+                let lines = match crs
+                {
+                    Some(crs) => Some(interrupts(crs)?),
+                    None => None,
+                };
+                self.links.try_reserve(1)?;
+                self.links.push(Link { name, lines });
+                Ok(())
+            }
+            Take::Nothing => Ok(()),
         }
-        Ok(())
     }
 }
 
 /// Record `Name(name, <data at value..value+size>)` into `d`.
-fn name_of<'a>(d: &mut Dev<'a>, name: [u8; 4], buf: &'a [u8], value: usize, size: usize)
+pub(crate) fn name_of<'a>(d: &mut Dev<'a>, name: [u8; 4], buf: &'a [u8], value: usize, size: usize)
 {
     let Some(data) = value.checked_add(size).and_then(|end| buf.get(..end))
     else
@@ -387,6 +351,87 @@ fn name_of<'a>(d: &mut Dev<'a>, name: [u8; 4], buf: &'a [u8], value: usize, size
         }
         _ => record(&mut d.c, name, buf, value, size),
     }
+}
+
+/// Record a `Method` named `name` into `d`: one named `_SEG`, `_BBN`
+/// or `_PRT` makes the device's routes dynamic.
+pub(crate) fn method_of(d: &mut Dev<'_>, name: Option<[u8; 4]>)
+{
+    method(&mut d.c, name);
+    if name.is_some_and(|n| matches!(&n, b"_SEG" | b"_BBN" | b"_PRT"))
+    {
+        d.dynamic_routes = true;
+    }
+}
+
+/// What [`AcpiRoutes`] takes of a finished device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Take<'a>
+{
+    /// Nothing: not a present host bridge with static routes, nor a
+    /// present, named link device.
+    Nothing,
+    /// A host bridge's `_PRT` `Package` or `VarPackage`, on root bus
+    /// `bus` of `segment`.
+    Bridge
+    {
+        segment: u16,
+        bus: u8,
+        prt: &'a [u8],
+    },
+    /// A link device named `name`, with its static `_CRS`, if any.
+    Link
+    {
+        name: [u8; 4],
+        crs: Option<&'a [u8]>,
+    },
+}
+
+/// What [`AcpiRoutes`] takes of the finished device `d`, named `name`, per
+/// its rules: a present host bridge whose `_SEG`, `_BBN` and `_PRT` are
+/// static, whose `_SEG` fits 16 bits and `_BBN` 8, and which has a `_PRT`;
+/// else a present link device with a name.
+pub(crate) fn take<'a>(d: &Dev<'a>, name: Option<[u8; 4]>) -> Take<'a>
+{
+    if d.absent()
+    {
+        return Take::Nothing;
+    }
+    if d.is(&HOST_BRIDGE_IDS)
+    {
+        let segment = u16::try_from(d.seg.unwrap_or(0));
+        let bus = u8::try_from(d.bbn.unwrap_or(0));
+        return match (d.dynamic_routes, segment, bus, d.prt)
+        {
+            (false, Ok(segment), Ok(bus), Some(prt)) => Take::Bridge { segment, bus, prt },
+            _ => Take::Nothing,
+        };
+    }
+    match name
+    {
+        Some(name) if d.is(&LINK_IDS) => Take::Link {
+            name,
+            crs: d.c.crs.filter(|_| !d.c.dynamic),
+        },
+        _ => Take::Nothing,
+    }
+}
+
+/// The interrupt at `index` of the one link device of `links` named
+/// `name`: none when no link device or several have the name, or its
+/// `_CRS` is not static or reports fewer interrupts.
+pub(crate) fn link_line(links: &[Link], name: [u8; 4], index: u32) -> Option<u32>
+{
+    let mut named = links.iter().filter(|l| l.name == name);
+    let link = named.next()?;
+    if named.next().is_some()
+    {
+        return None;
+    }
+    link.lines
+        .as_ref()?
+        .get(usize::try_from(index).ok()?)
+        .copied()
 }
 
 /// The interrupt lines the resource template `crs` reports, in order.
@@ -420,7 +465,7 @@ fn prt_entries(
     mut take: impl FnMut(u8, u8, Source) -> Result<(), TryReserveError>,
 ) -> Result<(), TryReserveError>
 {
-    let Some((body, end)) = package(prt, 1)
+    let Some((mut at, count, end)) = prt_elements(prt)
     else
     {
         return Ok(());
@@ -430,25 +475,9 @@ fn prt_entries(
     {
         return Ok(());
     };
-    // A `Package`'s `NumElements` is a byte; a `VarPackage`'s `VarNumElements` an
-    // integer.
-    let counted = if prt.first() == Some(&OP_VAR_PACKAGE)
-    {
-        integer(elements, body)
-    }
-    else
-    {
-        elements.get(body).map(|&n| (u64::from(n), 1))
-    };
-    let Some((count, size)) = counted
-    else
-    {
-        return Ok(());
-    };
-    let mut at = body.saturating_add(size);
     for _ in 0..count
     {
-        let Some(size) = data_object_len(elements, at)
+        let Some(size) = data_object_len(elements, at).filter(|&n| n > 0)
         else
         {
             break;
@@ -462,9 +491,28 @@ fn prt_entries(
     Ok(())
 }
 
+/// The elements of the `Package` or `VarPackage` `prt` (its bytes from its
+/// opcode): the offset of the first, their count and the package's end,
+/// which lies inside `prt`. A `Package`'s `NumElements` is a byte, a
+/// `VarPackage`'s `VarNumElements` an integer data object.
+pub(crate) fn prt_elements(prt: &[u8]) -> Option<(usize, u64, usize)>
+{
+    let (body, end) = package(prt, 1)?;
+    let elements = prt.get(..end)?;
+    let (count, size) = if *prt.first()? == OP_VAR_PACKAGE
+    {
+        integer(elements, body)?
+    }
+    else
+    {
+        (u64::from(*elements.get(body)?), 1)
+    };
+    Some((body.checked_add(size)?, count, end))
+}
+
 /// The device number, pin (1..=4) and source of the `_PRT` entry at `at`
 /// of `buf`, per [`prt_entries`].
-fn prt_entry(buf: &[u8], at: usize) -> Option<(u8, u8, Source)>
+pub(crate) fn prt_entry(buf: &[u8], at: usize) -> Option<(u8, u8, Source)>
 {
     if *buf.get(at)? != OP_PACKAGE
     {
@@ -717,5 +765,204 @@ pub(crate) mod tests
         assert_eq!(line_of(&routes, 1, 0x40, 2, 1), Some(11));
         assert_eq!(line_of(&routes, 0, 0x40, 2, 1), None);
         assert_eq!(line_of(&routes, 1, 0x40, 3, 1), None);
+    }
+}
+
+/// The proofs of the steps of [`AcpiRoutes`]' decode (docs/testing.md
+/// § Bounded verification), on the checks of `crate::property::routes`: the
+/// head of a `_PRT` package and one of its entries, the record of a `Name`
+/// called `_SEG`, `_BBN` or `_PRT`, and the take of a `Method`, into the device
+/// whose body holds them, the take of a finished device, and the resolution
+/// of a link device's line. What lies outside the proofs is the loops that
+/// drive the steps and the reads that feed them: `AcpiRoutes::term_list` from
+/// one term to the next with `term`'s dispatch of each term to its step and
+/// its recursion under `MAX_DEPTH`, the element loop of `prt_entries`, the
+/// loop of `routes` over the entries, and the collection of a link's lines by
+/// `interrupts` over `crs_resources`; the fuzz target `devmgr-firmware`, the
+/// replay of the checked-in inputs and the unit tests check them. The steps
+/// shared with `crate::aml` are proven there.
+#[cfg(kani)]
+mod proofs
+{
+    use ::aml::encoding::{OP_PACKAGE, OP_VAR_PACKAGE};
+
+    use super::{Dev, Link, Vec};
+    use crate::aml::{Collect, Id, MAX_CIDS};
+    use crate::property::aml::Prior;
+    use crate::property::routes as property;
+
+    /// The device a step takes its value into: one that holds nothing or
+    /// one whose every field holds a value.
+    fn any_prior() -> Prior
+    {
+        if kani::any()
+        {
+            Prior::Full
+        }
+        else
+        {
+            Prior::Empty
+        }
+    }
+
+    /// Every `_PRT` head of up to 14 bytes reads as its first element, count
+    /// and end, for a `Package` and a `VarPackage`: 14 bytes hold the opcode,
+    /// a `PkgLength` of every form and a `VarNumElements` of every integer
+    /// form. The loops are the `PkgLength` bytes and an integer's 8 bytes.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn every_prt_head_reads_as_its_elements()
+    {
+        let mut bytes: [u8; 14] = kani::any();
+        bytes[0] = if kani::any()
+        {
+            OP_PACKAGE
+        }
+        else
+        {
+            OP_VAR_PACKAGE
+        };
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        let _ = property::prt_elements_holds(&bytes[..len]);
+    }
+
+    /// Every `_PRT` entry at the start of 16 bytes reads as its device, pin
+    /// and source: 16 bytes hold a `Package` of 4 elements, an Address and Pin
+    /// of every integer form up to a word, a Source of zero or of a name of one
+    /// segment or two, and a Source Index of every form up to a word. The loops
+    /// are the `PkgLength` bytes and the name's segments.
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn every_prt_entry_reads_as_its_fields()
+    {
+        let bytes: [u8; 16] = kani::any();
+        let _ = property::prt_entry_holds(&bytes, 0);
+    }
+
+    /// Every `Name` called `name` records its value of any kind at place 1 of
+    /// 10 bytes, a value longer than the place leaves being one cut short,
+    /// into a device that holds nothing or one that holds every field.
+    fn route_name_records(name: [u8; 4])
+    {
+        let bytes: [u8; 10] = kani::any();
+        if let Some(size) = ::aml::encoding::data_object_len(&bytes, 1)
+        {
+            property::name_holds(&bytes, name, 1, size, any_prior());
+        }
+    }
+
+    /// Every `_SEG`, `_BBN` and `_PRT` records its value of any kind at place 1
+    /// of 10 bytes: 9 bytes hold every integer form and a string, and the
+    /// head of a package. Each name is its own path, so the walk reads a
+    /// fixed name. The loops are a string's bytes and an integer's.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn every_route_name_records_as_its_value()
+    {
+        match kani::any::<u8>() % 3
+        {
+            0 => route_name_records(*b"_SEG"),
+            1 => route_name_records(*b"_BBN"),
+            _ => route_name_records(*b"_PRT"),
+        }
+    }
+
+    /// Every `Method` of any name is taken into a device that holds nothing
+    /// or every field by its name alone. The loops are the `_CID` slots and
+    /// the identifiers' bytes.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn every_route_method_is_taken_by_its_name()
+    {
+        property::method_holds(kani::any(), any_prior());
+    }
+
+    /// Any identifier of a device: none, a host bridge's either, a link
+    /// device's, or another.
+    fn any_id() -> Option<Id>
+    {
+        match kani::any::<u8>() % 5
+        {
+            0 => None,
+            1 => Id::new(b"PNP0A03"),
+            2 => Id::new(b"PNP0A08"),
+            3 => Id::new(b"PNP0C0F"),
+            _ => Id::new(b"PNP0501"),
+        }
+    }
+
+    /// Every finished device, of any identifiers, `_STA`, `_SEG`, `_BBN`,
+    /// `_CRS`, `_PRT` and methods, with a name or without, is taken by its
+    /// rules alone. The loops are the `_CID` slots and the identifiers' 16
+    /// bytes.
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn every_finished_device_is_taken_by_its_rules()
+    {
+        let mut cids = [None; MAX_CIDS];
+        for cid in &mut cids
+        {
+            *cid = any_id();
+        }
+        let list = [0u8; 2];
+        let d = Dev {
+            c: Collect {
+                hid: any_id(),
+                cids,
+                uid: kani::any(),
+                crs: if kani::any() { Some(&list[..]) } else { None },
+                sta: kani::any(),
+                dynamic: kani::any(),
+            },
+            seg: kani::any(),
+            bbn: kani::any(),
+            prt: if kani::any() { Some(&list[..]) } else { None },
+            dynamic_routes: kani::any(),
+        };
+        let name = if kani::any() { Some(kani::any()) } else { None };
+        property::take_holds(&d, name);
+    }
+
+    /// Any name of a link device: the two are the lookup's and the others'.
+    fn any_name() -> [u8; 4]
+    {
+        if kani::any() { *b"LNKA" } else { *b"LNKB" }
+    }
+
+    /// Every lookup of an interrupt at any index of the link device of a
+    /// name resolves among at most 3 link devices of two names, each with
+    /// no static `_CRS` or one that reports up to 2 interrupts of any value.
+    /// The loops are the links and the interrupts.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn every_link_resolves_its_line()
+    {
+        let mut links = Vec::new();
+        let count: usize = kani::any();
+        kani::assume(count <= 3);
+        for _ in 0..count
+        {
+            let lines = if kani::any()
+            {
+                let mut lines = Vec::new();
+                let n: usize = kani::any();
+                kani::assume(n <= 2);
+                for _ in 0..n
+                {
+                    lines.push(kani::any());
+                }
+                Some(lines)
+            }
+            else
+            {
+                None
+            };
+            links.push(Link {
+                name: any_name(),
+                lines,
+            });
+        }
+        property::link_line_holds(&links, any_name(), kani::any());
     }
 }

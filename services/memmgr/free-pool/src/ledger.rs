@@ -49,7 +49,7 @@
 //! ([`commit::allowance`]; `services/memmgr/docs/memory-pool.md` § Commit).
 //!
 //! Every budget node counts, over its subtree, the pages of the resident chunks
-//! eviction may take ([`budget::Reclaim`]), updated at every write of a chunk's
+//! eviction may take ([`budget::BudgetCells`]), updated at every write of a chunk's
 //! entry that moves the chunk into or out of the resident state and at every
 //! teardown of a resident chunk. The eviction clock reads them: it never
 //! evicts a chunk that would take a node below its floor, and sweeps each
@@ -57,13 +57,15 @@
 //! `services/memmgr/docs/memory-pool.md` § Distribution policy, Floors and
 //! weights).
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use crate::arena::{
     Arena, Attachment, Commitment, DeferredRun, DiskNode, DiskState, FrameDesc, HolderLink,
     LimitReg, MemObject, NO_REGION_ID, NODE_NULL, Node, NodeHandle, NodeIdx,
     OBJECT_MAX_ATTACHMENTS, ProcessCaps, ProcessRecord, RegionIds, RegionNode, Share, Slot,
     SlotStore, ZERO_FRAME_SPAN, ZeroFrame,
 };
-use crate::budget::{self, BudgetNode, ChargeError, NodeError, NodeSpec};
+use crate::budget::{self, BudgetCells, BudgetNode, ChargeError, NodeError, NodeSpec};
 use crate::chunk::{self, ChunkEntry, ChunkError, ChunkState, RECLAIM_IDLE_SWEEPS, SealTag};
 use crate::commit::{self, CommitNeed};
 use crate::deferred::{DeferredList, RecheckBudget};
@@ -363,6 +365,85 @@ enum Take
     Every,
 }
 
+/// The turn state of one exclusive hold of the ledger lock, a section of a
+/// memmgr turn: the chain its limit check reads and whether its deferred
+/// recheck has run. The policy that reads it (when a section checks its
+/// limits, how much a recheck does) is memmgr's; the ledger keeps it so that
+/// it is written through `&mut` only, by the exclusive holder. A holder of
+/// the lock shared has no section state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SectionState
+{
+    /// The budget node whose chain the section's limit check reads
+    /// ([`NODE_NULL`] while the section has marked none).
+    limit_node: NodeIdx,
+    /// The most pages a charge to [`Self::limit_node`] was refused in the
+    /// section.
+    limit_refused: u64,
+    /// Whether the section has run its deferred recheck.
+    rechecked: bool,
+}
+
+impl SectionState
+{
+    /// A section that has marked no node and run no recheck.
+    pub const NEW: Self = Self {
+        limit_node: NODE_NULL,
+        limit_refused: 0,
+        rechecked: false,
+    };
+
+    /// Start a section, when the lock is taken exclusive: its first deferred
+    /// recheck runs ([`Self::take_recheck`]).
+    pub fn begin(&mut self)
+    {
+        self.rechecked = false;
+    }
+
+    /// Mark the chain of the budget node `node` for the section's limit
+    /// check ([`Ledger::for_each_limit`]), with `refused` pages refused at
+    /// it (`0` for a charge that was made): the most refused at the node the
+    /// section marked already, or `refused` alone when the mark names
+    /// another node, which it replaces.
+    pub fn note_limit(&mut self, node: NodeIdx, refused: u64)
+    {
+        if self.limit_node == node
+        {
+            self.limit_refused = self.limit_refused.max(refused);
+        }
+        else
+        {
+            self.limit_node = node;
+            self.limit_refused = refused;
+        }
+    }
+
+    /// Take the section's limit mark ([`Self::note_limit`]), leaving none:
+    /// the node and the pages refused at it; `None` when the section marked
+    /// none.
+    pub fn take_limit_mark(&mut self) -> Option<(NodeIdx, u64)>
+    {
+        let node = core::mem::replace(&mut self.limit_node, NODE_NULL);
+        (node != NODE_NULL).then_some((node, self.limit_refused))
+    }
+
+    /// Whether the section's deferred recheck is still to run, marking it
+    /// run: `true` once a section ([`Self::begin`]), so the rechecks of one
+    /// hold are bounded whatever number of its selections fail.
+    pub fn take_recheck(&mut self) -> bool
+    {
+        !core::mem::replace(&mut self.rechecked, true)
+    }
+}
+
+/// The slots a process takes ([`Ledger::insert_process`]): its record, its
+/// caps and its budget node ([`budget::NODE_SLOTS`]).
+pub const PROCESS_SLOTS: u64 = budget::NODE_SLOTS + 2;
+
+/// The slots a sub-node takes ([`Ledger::create_sub_node`]): the node
+/// ([`budget::NODE_SLOTS`]) and its handle state.
+pub const SUB_NODE_SLOTS: u64 = budget::NODE_SLOTS + 1;
+
 /// The bookkeeping state.
 pub struct Ledger<S, W>
 {
@@ -372,11 +453,15 @@ pub struct Ledger<S, W>
     /// caller's quiescence check accepts them.
     pub deferred: DeferredList,
     pub index: ProcessIndex<W>,
+    /// The turn state of the exclusive holder of the ledger lock
+    /// ([`SectionState`]).
+    pub section: SectionState,
     /// Pages the committed regions can still take from the pool: their data
     /// pages that hold no frame, the page-table reservations their faults have
     /// not drawn, and what the arena's growth has not drawn of their metadata
-    /// bounds ([`crate::commit`]).
-    promised: u64,
+    /// bounds ([`crate::commit`]). Atomic, so a holder of the ledger lock
+    /// shared reads it; written through `&mut self` only.
+    promised: AtomicU64,
     /// Pool pages the compressed store holds: the store runs of every compressed
     /// chunk.
     store_pages: u64,
@@ -445,7 +530,8 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             pool: FreePool::new(),
             deferred: DeferredList::new(),
             index: ProcessIndex::new(words),
-            promised: 0,
+            section: SectionState::NEW,
+            promised: AtomicU64::new(0),
             store_pages: 0,
             swapped_pages: 0,
             raw_chunks: 0,
@@ -479,7 +565,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// frames. Each is charged to a budget node. A run on the deferred list or
     /// in the store is not counted.
     #[must_use]
-    pub const fn held_pages(&self) -> u64
+    pub fn held_pages(&self) -> u64
     {
         self.arena.frame_pages()
     }
@@ -575,9 +661,9 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// Pages the committed regions can still take from the pool
     /// ([`crate::commit`]).
     #[must_use]
-    pub const fn promised(&self) -> u64
+    pub fn promised(&self) -> u64
     {
-        self.promised
+        self.promised.load(Ordering::Relaxed)
     }
 
     /// The overcommit allowance: the pages `promised` may exceed the free pool
@@ -633,7 +719,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         self.pool
             .selectable_pages()
             .saturating_add(self.allowance())
-            .saturating_sub(self.promised)
+            .saturating_sub(self.promised())
     }
 
     /// Free pages no committed region is promised: the free pages a charge
@@ -716,7 +802,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     pub fn frames_short(&self, floor: u64, band: u64) -> bool
     {
         let free = self.pool.selectable_pages();
-        (free < self.promised || self.short.latched()) && free <= floor.saturating_add(band)
+        (free < self.promised() || self.short.latched()) && free <= floor.saturating_add(band)
     }
 
     /// Whether a committed draw found too few free pages since the draw room
@@ -975,6 +1061,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             | Node::ZeroFrame(_)
             | Node::Reclaim(_)
             | Node::Cache(_)
+            | Node::Cells(_)
             | Node::Holder(_) => None,
         }
     }
@@ -1003,6 +1090,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             | Node::ZeroFrame(_)
             | Node::Reclaim(_)
             | Node::Cache(_)
+            | Node::Cells(_)
             | Node::Holder(_) => None,
         }
     }
@@ -1032,6 +1120,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             | Node::ZeroFrame(_)
             | Node::Reclaim(_)
             | Node::Cache(_)
+            | Node::Cells(_)
             | Node::Holder(_) => None,
         }
     }
@@ -1085,6 +1174,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             | Node::ZeroFrame(_)
             | Node::Reclaim(_)
             | Node::Cache(_)
+            | Node::Cells(_)
             | Node::Holder(_) => None,
         }
     }
@@ -1108,13 +1198,13 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     ///
     /// # Errors
     /// [`NodeError::Parent`] for a parent the node cannot take;
-    /// [`NodeError::NoSlot`] when the arena has fewer than the four free
-    /// slots outside its reserve the record, its caps, its node and the node's
-    /// reclaim state take, or the index has no bucket storage. Nothing is left
+    /// [`NodeError::NoSlot`] when the arena has fewer than the
+    /// [`PROCESS_SLOTS`] free slots outside its reserve the record, its caps
+    /// and its node take, or the index has no bucket storage. Nothing is left
     /// allocated then.
     pub fn insert_process(&mut self, badge: u64, spec: NodeSpec) -> Result<NodeIdx, NodeError>
     {
-        if self.arena.available() < 4
+        if self.arena.available() < PROCESS_SLOTS
         {
             return Err(NodeError::NoSlot);
         }
@@ -1163,6 +1253,15 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     pub fn budget(&self, rec: NodeIdx) -> Option<BudgetNode>
     {
         budget::node(&self.arena, self.record(rec)?.budget)
+    }
+
+    /// The counters of the budget node of the record `rec`
+    /// ([`budget::BudgetCells`]).
+    #[must_use]
+    pub fn counts(&self, rec: NodeIdx) -> Option<BudgetCells>
+    {
+        let node = self.record(rec)?.budget;
+        budget::node(&self.arena, node).map(|_| budget::counts(&self.arena, node))
     }
 
     /// Whether `pages` more may be charged to the budget node of `rec`, beside
@@ -1297,6 +1396,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             | Node::ZeroFrame(_)
             | Node::Reclaim(_)
             | Node::Cache(_)
+            | Node::Cells(_)
             | Node::Holder(_) => None,
         }
     }
@@ -1327,6 +1427,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             | Node::ZeroFrame(_)
             | Node::Reclaim(_)
             | Node::Cache(_)
+            | Node::Cells(_)
             | Node::Holder(_) => None,
         }
     }
@@ -1394,9 +1495,9 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// [`NodeError::Parent`] when `parent` is not a budget node or `owner`
     /// holds no record, or a reserve sub-node is asked for with no max or
     /// under a parent outside the reserve; [`NodeError::NoSlot`] when the arena has fewer than
-    /// the three free slots outside its reserve the node, its reclaim state and
-    /// its handle state take, or the index has no bucket storage. Nothing
-    /// changes then.
+    /// the [`SUB_NODE_SLOTS`] free slots outside its reserve the node and its
+    /// handle state take, or the index has no bucket storage. Nothing changes
+    /// then.
     pub fn create_sub_node(
         &mut self,
         owner: NodeIdx,
@@ -1411,7 +1512,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         {
             return Err(NodeError::Parent);
         }
-        if self.arena.available() < 3
+        if self.arena.available() < SUB_NODE_SLOTS
         {
             return Err(NodeError::NoSlot);
         }
@@ -1937,7 +2038,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         Some((
             r.floor,
             r.weight,
-            budget::evictable_resident(&r, self.evict_scope()),
+            budget::evictable_resident(&budget::counts(&self.arena, node), self.evict_scope()),
         ))
     }
 
@@ -1950,7 +2051,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         let mut cur = node;
         while let Some(b) = budget::node(&self.arena, cur)
         {
-            if budget::at_limit(&b, refused)
+            if budget::at_limit(&self.arena, &b, refused)
                 && let Some(s) = self.node_handle(cur).and_then(|h| self.handle(h))
                 && let Some(l) = self.limit_reg(s.limit)
             {
@@ -2015,6 +2116,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             | Node::ZeroFrame(_)
             | Node::Reclaim(_)
             | Node::Cache(_)
+            | Node::Cells(_)
             | Node::Holder(_) => None,
         }
     }
@@ -2434,7 +2536,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
 
     /// Pages of memmgr's object zone no object holds.
     #[must_use]
-    pub const fn object_va_free(&self) -> u64
+    pub fn object_va_free(&self) -> u64
     {
         self.object_va.free_pages()
     }
@@ -2560,8 +2662,8 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         };
         let (idx, budget) = self.link_region(rec, region, Some(commitment))?;
         budget::charge(&mut self.arena, budget, need.charged());
-        self.promised = self
-            .promised
+        *self.promised.get_mut() = self
+            .promised()
             .saturating_add(commit::attach_promise(need, source.share));
         self.arena.set_node(source.object, origin);
         Ok(idx)
@@ -2709,7 +2811,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
                     return Err(ChargeError::Reserve);
                 }
                 budget::admit(&self.arena, node, 0, 0, free.saturating_sub(1), reserve)?;
-                self.promised = self.promised.saturating_add(1);
+                *self.promised.get_mut() = self.promised().saturating_add(1);
                 Ok(())
             }
         }
@@ -2724,7 +2826,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             .attachment(reg)
             .is_some_and(|a| a.share == Share::Shared)
         {
-            self.promised = self.promised.saturating_sub(1);
+            *self.promised.get_mut() = self.promised().saturating_sub(1);
         }
     }
 
@@ -2925,7 +3027,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         if commitment.is_some()
         {
             budget::charge(&mut self.arena, budget, need.charged());
-            self.promised = self.promised.saturating_add(need.promised());
+            *self.promised.get_mut() = self.promised().saturating_add(need.promised());
         }
         Ok(idx)
     }
@@ -3109,7 +3211,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             },
         );
         budget::charge(&mut self.arena, r.budget, need.charged());
-        self.promised = self.promised.saturating_add(need.promised());
+        *self.promised.get_mut() = self.promised().saturating_add(need.promised());
         Ok(())
     }
 
@@ -3217,8 +3319,8 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             },
         );
         budget::uncharge(&mut self.arena, charged, unbacked);
-        self.promised = self
-            .promised
+        *self.promised.get_mut() = self
+            .promised()
             .saturating_sub(unpromised.saturating_add(meta));
         Ok(())
     }
@@ -3257,7 +3359,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             },
         );
         budget::uncharge(&mut self.arena, charged, added);
-        self.promised = self.promised.saturating_sub(added);
+        *self.promised.get_mut() = self.promised().saturating_sub(added);
         Ok(())
     }
 
@@ -3388,8 +3490,8 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
                 .min(commit::meta_bound(region.len))
                 .max(c.meta_left);
             self.set_commitment(reg, Commitment { meta_left, ..c });
-            self.promised = self
-                .promised
+            *self.promised.get_mut() = self
+                .promised()
                 .saturating_add(released.run_pages)
                 .saturating_add(meta_left.saturating_sub(c.meta_left));
         }
@@ -3433,7 +3535,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         };
         self.set_commitment(reg, Commitment { pt_left, ..c });
         budget::uncharge(&mut self.arena, r.budget, pages);
-        self.promised = self.promised.saturating_sub(pages);
+        *self.promised.get_mut() = self.promised().saturating_sub(pages);
         true
     }
 
@@ -3458,7 +3560,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
                 ..c
             },
         );
-        self.promised = self.promised.saturating_sub(drawn);
+        *self.promised.get_mut() = self.promised().saturating_sub(drawn);
     }
 
     /// Grow the arena with `grow` until `n` slots outside its reserve are
@@ -3721,7 +3823,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         self.count_entry(rec, &node, entry, backed);
         if self.commit_at(node.commit).is_some()
         {
-            self.promised = self.promised.saturating_sub(u64::from(frame.page_count));
+            *self.promised.get_mut() = self.promised().saturating_sub(u64::from(frame.page_count));
         }
         else
         {
@@ -3810,7 +3912,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         self.count_entry(rec, &node, entry, unbacked);
         if self.commit_at(node.commit).is_some()
         {
-            self.promised = self.promised.saturating_add(u64::from(frame.page_count));
+            *self.promised.get_mut() = self.promised().saturating_add(u64::from(frame.page_count));
         }
         else
         {
@@ -3839,7 +3941,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     }
 
     /// The budget node whose evictable resident pages the resident chunks of
-    /// the region `node` of `rec` count in ([`budget::Reclaim`]), and whether
+    /// the region `node` of `rec` count in ([`budget::BudgetCells`]), and whether
     /// they count as committed ([`Commit`]): the record's node, for a region not registered
     /// no-evict and no memory-object attachment, of a record whose node is
     /// outside the system reserve. `None` for a region whose chunks count in
@@ -3909,7 +4011,10 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     pub fn evicting_frees(&self) -> bool
     {
         !self.overcommits()
-            || self.promised.saturating_add(u64::from(DEMAND_CHUNK_PAGES)) <= self.allowance()
+            || self
+                .promised()
+                .saturating_add(u64::from(DEMAND_CHUNK_PAGES))
+                <= self.allowance()
     }
 
     /// Whether evicting a chunk of region `reg` raises the free pages above
@@ -4263,7 +4368,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         let pages = u64::from(entry.backed().count_ones());
         if self.commit_at(node.commit).is_some()
         {
-            self.promised = self.promised.saturating_add(pages);
+            *self.promised.get_mut() = self.promised().saturating_add(pages);
             self.committed_swapped = self.committed_swapped.saturating_add(pages);
         }
         if entry.is_lent()
@@ -4487,7 +4592,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         self.put_chunk(rec, reg, node, height, index, resident);
         if self.commit_at(node.commit).is_some()
         {
-            self.promised = self.promised.saturating_sub(pages);
+            *self.promised.get_mut() = self.promised().saturating_sub(pages);
             self.committed_swapped = self.committed_swapped.saturating_sub(pages);
         }
         if entry.is_lent()
@@ -4753,7 +4858,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             });
             if self.commit_at(node.commit).is_some()
             {
-                self.promised = self.promised.saturating_add(pages);
+                *self.promised.get_mut() = self.promised().saturating_add(pages);
                 self.committed_swapped = self.committed_swapped.saturating_add(pages);
             }
             if entry.is_lent()
@@ -5427,7 +5532,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
                 })
                 | None => pages.saturating_sub(released.run_pages),
             };
-            self.promised = self.promised.saturating_sub(
+            *self.promised.get_mut() = self.promised().saturating_sub(
                 unpromised
                     .saturating_add(c.pt_left)
                     .saturating_add(c.meta_left),
@@ -5611,7 +5716,7 @@ fn retire<S: SlotStore>(
 }
 
 /// The pages of the chunk `entry` that count in its budget node's evictable
-/// resident pages ([`budget::Reclaim`]), when its region's chunks count in
+/// resident pages ([`budget::BudgetCells`]), when its region's chunks count in
 /// one: its backed pages while it is resident and not pinned, else none.
 fn resident_pages(entry: ChunkEntry) -> u64
 {
@@ -5865,11 +5970,11 @@ mod tests
     }
 
     #[test]
-    fn insert_process_takes_four_slots_or_none()
+    fn insert_process_takes_its_slots_or_none()
     {
         let mut l = ledger();
         let mut filler = NODE_NULL;
-        while l.arena.available() > 3
+        while l.arena.available() > PROCESS_SLOTS - 1
         {
             filler = l.arena.alloc(Node::Free, NODE_NULL).unwrap();
         }
@@ -5878,7 +5983,7 @@ mod tests
         assert_eq!(l.arena.free_count(), free);
         l.arena.free(filler);
         let rec = l.insert_process(1, NodeSpec::TOP).unwrap();
-        assert_eq!(l.arena.free_count(), free - 3);
+        assert_eq!(l.arena.free_count(), free + 1 - PROCESS_SLOTS);
         assert_eq!(l.aspace_cap(rec), 0);
         assert_eq!(l.caps(rec).map(|c| c.pressure), Some(0));
     }
@@ -5986,9 +6091,9 @@ mod tests
         assert_eq!((l.pool.free_pages(), l.pool.run_count()), (2, 1));
         assert_eq!((l.deferred.pages(), l.deferred.run_count()), (7, 2));
         // Every frame slot became a run slot, pooled or parked; the record's
-        // slot was freed, and its budget node and the node's reclaim state
-        // outlive it while the parked runs stay charged to it.
-        assert_eq!(l.arena.free_count(), free - 5);
+        // slot was freed, and its budget node's slots outlive it while the
+        // parked runs stay charged to it.
+        assert_eq!(l.arena.free_count(), free - 3 - budget::NODE_SLOTS);
         assert_eq!(
             l.recheck_deferred(RecheckBudget::UNBOUNDED, |_| 1, pool_all),
             7
@@ -6193,11 +6298,8 @@ mod tests
     fn charged_and_resident(l: &Ledger<VecStore, VecWords>, rec: NodeIdx) -> (u64, u64)
     {
         let node = l.record(rec).unwrap().budget;
-        let own = l.budget(rec).unwrap().own;
-        (
-            own,
-            budget::reclaim(&l.arena, node).map_or(0, |r| r.resident),
-        )
+        let own = l.counts(rec).unwrap().own;
+        (own, budget::counts(&l.arena, node).resident)
     }
 
     #[test]
@@ -6420,7 +6522,7 @@ mod tests
         let evicted = AtomicU64::new(0);
         let done = AtomicBool::new(false);
         let audit = |l: &Ledger<VecStore, VecWords>| {
-            let charged: u64 = setup.iter().map(|s| l.budget(s.0).unwrap().own).sum();
+            let charged: u64 = setup.iter().map(|s| l.counts(s.0).unwrap().own).sum();
             assert_eq!(l.pool.free_pages() + charged, total);
             assert!(l.pool.listed_pages() <= l.pool.cached_pages());
             assert!(l.pool.selectable_pages() <= l.pool.free_pages());
@@ -6530,7 +6632,7 @@ mod tests
                     .count() as u64
             })
             .sum();
-        let charged: u64 = setup.iter().map(|s| l.budget(s.0).unwrap().own).sum();
+        let charged: u64 = setup.iter().map(|s| l.counts(s.0).unwrap().own).sum();
         assert_eq!(charged, backed * 16);
         assert!(setup.iter().all(|&(_, reg, base, _)| {
             (0..FAULTS).all(|i| !l.chunk_at(reg, base + i * CHUNK).pinned())
@@ -6699,6 +6801,12 @@ mod tests
         {
             // SAFETY: the caller's contract, passed on.
             unsafe { self.slots.replace(idx, slot) }
+        }
+
+        unsafe fn slot_ptr(&self, idx: NodeIdx) -> *mut Slot
+        {
+            // SAFETY: the caller's contract, passed on.
+            unsafe { self.slots.slot_ptr(idx) }
         }
     }
 
@@ -6951,7 +7059,7 @@ mod tests
     fn usage(l: &Ledger<VecStore, VecWords>, rec: NodeIdx) -> (u64, u64)
     {
         check_resident(l);
-        let b = l.budget(rec).unwrap();
+        let b = l.counts(rec).unwrap();
         assert_eq!(b.own, held_by(l, l.record(rec).unwrap().budget));
         (b.own, b.subtree)
     }
@@ -7032,15 +7140,18 @@ mod tests
         // counts the child's charge.
         l.remove_process(1, pool_all, |_| {}).unwrap();
         let p = budget::node(&l.arena, parent_node).unwrap();
-        assert_eq!((p.refs, p.own, p.subtree), (1, 0, 8));
+        let pc = budget::counts(&l.arena, parent_node);
+        assert_eq!((p.refs, pc.own, pc.subtree), (1, 0, 8));
         // The child dies with one frame still reachable: its node stays,
         // charged with the deferred run, and so does its parent's.
         l.remove_process(2, |r| r.cap_slot != 2, |_| {}).unwrap();
         let c = budget::node(&l.arena, child_node).unwrap();
-        assert_eq!((c.refs, c.own), (0, 5));
-        assert_eq!(c.own, held_by(&l, child_node));
+        let cc = budget::counts(&l.arena, child_node);
+        assert_eq!((c.refs, cc.own), (0, 5));
+        assert_eq!(cc.own, held_by(&l, child_node));
         assert_eq!(
-            budget::node(&l.arena, parent_node).map(|p| p.subtree),
+            budget::node(&l.arena, parent_node)
+                .map(|_| budget::counts(&l.arena, parent_node).subtree),
             Some(5)
         );
         // The deferred run rejoins the pool: both nodes are freed.
@@ -7162,7 +7273,7 @@ mod tests
     fn roomy_ledger(pages: u64) -> Ledger<VecStore, VecWords>
     {
         let mut l = ledger_with_pool(pages);
-        for _ in 0..8
+        for _ in 0..9
         {
             // SAFETY: VecStore grows on write.
             unsafe { l.arena.add_page() };
@@ -7171,7 +7282,7 @@ mod tests
     }
 
     /// Check every budget node's evictable resident counts
-    /// ([`budget::Reclaim`]) against the resident chunks of the records of its
+    /// ([`budget::BudgetCells`]) against the resident chunks of the records of its
     /// subtree.
     fn check_resident(l: &Ledger<VecStore, VecWords>)
     {
@@ -7213,7 +7324,7 @@ mod tests
                     reg = l.arena.get(reg).next;
                 }
             }
-            let r = budget::reclaim(&l.arena, node).unwrap();
+            let r = budget::counts(&l.arena, node);
             assert_eq!((r.resident, r.resident_committed), want, "node {node}");
         }
     }
@@ -7285,6 +7396,7 @@ mod tests
                 | Node::ZeroFrame(_)
                 | Node::Reclaim(_)
                 | Node::Cache(_)
+                | Node::Cells(_)
                 | Node::Holder(_)
                 | Node::ChunkDir(_)
                 | Node::Chunk(_) => (),
@@ -8938,7 +9050,9 @@ mod tests
         // A no-evict region's chunks count in no node.
         back_whole(&mut l, rec, kept, 16);
         let counts = |l: &Ledger<VecStore, VecWords>, n| {
-            budget::reclaim(&l.arena, n).map(|r| (r.resident, r.resident_committed))
+            budget::node(&l.arena, n)
+                .map(|_| budget::counts(&l.arena, n))
+                .map(|c| (c.resident, c.resident_committed))
         };
         assert_eq!(counts(&l, node), Some((48, 32)));
         assert_eq!(counts(&l, top_node), Some((48, 32)));
@@ -10061,7 +10175,7 @@ mod tests
         budget::charge(&mut l.arena, node, 3);
         assert_eq!(l.drop_handle(h), Some(0));
         assert_eq!(l.find_handle(KEY_B), None);
-        assert_eq!(budget::node(&l.arena, node).unwrap().own, 3);
+        assert_eq!(budget::counts(&l.arena, node).own, 3);
         assert_eq!(budget::reclaim(&l.arena, node).unwrap().handle, NODE_NULL);
         budget::uncharge(&mut l.arena, node, 3);
         assert!(budget::node(&l.arena, node).is_none());
@@ -10209,7 +10323,7 @@ mod tests
         assert_eq!(l.set_node_max(sub, 6), Some(6));
         // A max below the usage is kept: it reclaims nothing.
         assert_eq!(l.set_node_max(sub, 1), Some(1));
-        assert_eq!(budget::node(&l.arena, sub).unwrap().own, 2);
+        assert_eq!(budget::counts(&l.arena, sub).own, 2);
         assert_eq!(l.set_node_max(sub, NO_MAX), Some(NO_MAX));
         // The top node has no parent to bound it.
         assert_eq!(l.set_node_max(parent, 1 << 40), Some(1 << 40));
@@ -10279,10 +10393,10 @@ mod tests
         assert_eq!(l.granted_frame(server, first).unwrap().1.charge, sub);
         // The charge is the node's and its chain's, never the holder's, and
         // leaves a sibling untouched.
-        assert_eq!(budget::node(&l.arena, sub).unwrap().own, 3);
-        assert_eq!(l.budget(client).unwrap().subtree, 3);
-        assert_eq!(l.budget(server).unwrap().subtree, 0);
-        assert_eq!(budget::node(&l.arena, other).unwrap().subtree, 0);
+        assert_eq!(budget::counts(&l.arena, sub).own, 3);
+        assert_eq!(l.counts(client).unwrap().subtree, 3);
+        assert_eq!(l.counts(server).unwrap().subtree, 0);
+        assert_eq!(budget::counts(&l.arena, other).subtree, 0);
         // The node's max admits what it has left and refuses more as a limit.
         assert_eq!(l.admit_node(sub, 5, 0, 0), Ok(()));
         assert_eq!(l.admit_node(sub, 6, 0, 0), Err(ChargeError::Limit));
@@ -10295,14 +10409,14 @@ mod tests
         // One link per holder, counting its frames.
         let second = l.push_grant(server, 6, 2, 0x8000, UNMAPPED, sub).unwrap();
         assert_eq!(holders(&l, h), [(2, 2)]);
-        assert_eq!(budget::node(&l.arena, sub).unwrap().own, 5);
+        assert_eq!(budget::counts(&l.arena, sub).own, 5);
 
         assert!(l.release_frame_by_region(server, first, pool_all));
-        assert_eq!(budget::node(&l.arena, sub).unwrap().own, 2);
+        assert_eq!(budget::counts(&l.arena, sub).own, 2);
         assert_eq!(holders(&l, h), [(2, 1)]);
         assert_eq!(l.pop_frame(server).map(|f| f.region_id), Some(second));
-        assert_eq!(budget::node(&l.arena, sub).unwrap().own, 0);
-        assert_eq!(l.budget(client).unwrap().subtree, 0);
+        assert_eq!(budget::counts(&l.arena, sub).own, 0);
+        assert_eq!(l.counts(client).unwrap().subtree, 0);
         assert_eq!(holders(&l, h), Vec::<(u64, u64)>::new());
     }
 
@@ -10318,7 +10432,7 @@ mod tests
         assert_eq!(l.push_grant(rec, 1, 1, 0x1000, UNMAPPED, node), None);
         assert_eq!(l.record(rec), Some(r));
         assert_eq!(l.arena.free_count(), free);
-        assert_eq!(l.budget(rec).unwrap().own, 0);
+        assert_eq!(l.counts(rec).unwrap().own, 0);
     }
 
     #[test]
@@ -10354,14 +10468,14 @@ mod tests
         // The state's slot and its three holder links.
         assert_eq!(l.arena.free_count(), free + 4);
         assert_eq!(l.find_handle(KEY_A), None);
-        assert_eq!(budget::node(&l.arena, sub).unwrap().own, 5);
-        assert_eq!(l.budget(client).unwrap().subtree, 5);
+        assert_eq!(budget::counts(&l.arena, sub).own, 5);
+        assert_eq!(l.counts(client).unwrap().subtree, 5);
         for (rec, id) in [(a, a1), (a, a2), (b, b1), (unregistered, u1)]
         {
             assert!(l.release_frame_by_region(rec, id, pool_all));
         }
         assert!(budget::node(&l.arena, sub).is_none());
-        assert_eq!(l.budget(client).unwrap().subtree, 0);
+        assert_eq!(l.counts(client).unwrap().subtree, 0);
     }
 
     #[test]
@@ -10388,9 +10502,9 @@ mod tests
 
         l.remove_process(1, pool_all, |_| {}).unwrap();
         assert!(!l.key_in_use(KEY_A) && !l.key_in_use(KEY_B));
-        assert_eq!(budget::node(&l.arena, sub).unwrap().own, 2);
-        assert_eq!(budget::node(&l.arena, parent).unwrap().own, 3);
-        assert_eq!(budget::node(&l.arena, parent).unwrap().subtree, 5);
+        assert_eq!(budget::counts(&l.arena, sub).own, 2);
+        assert_eq!(budget::counts(&l.arena, parent).own, 3);
+        assert_eq!(budget::counts(&l.arena, parent).subtree, 5);
 
         let mut released = Vec::new();
         l.remove_process(2, pool_all, |cap| released.push(cap))
@@ -11828,5 +11942,27 @@ mod tests
         l.remove_region(rec, reg, pool_all).unwrap();
         assert!(l.remove_zero_frame(middle).is_some());
         assert_eq!(l.zero_frame_for(1), None);
+    }
+
+    #[test]
+    fn a_section_keeps_one_limit_mark_and_one_recheck()
+    {
+        let mut s = SectionState::NEW;
+        assert_eq!(s.take_limit_mark(), None);
+        // Marks of one node keep the most refused at it; a mark of another
+        // node replaces them.
+        s.note_limit(3, 5);
+        s.note_limit(3, 0);
+        assert_eq!(s.take_limit_mark(), Some((3, 5)));
+        assert_eq!(s.take_limit_mark(), None);
+        s.note_limit(3, 5);
+        s.note_limit(4, 1);
+        assert_eq!(s.take_limit_mark(), Some((4, 1)));
+        // One recheck a hold; the next hold has its own.
+        s.begin();
+        assert!(s.take_recheck());
+        assert!(!s.take_recheck());
+        s.begin();
+        assert!(s.take_recheck());
     }
 }

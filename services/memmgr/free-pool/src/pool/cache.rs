@@ -27,6 +27,8 @@
 //! ([`FreePool::selectable_pages`]): no selection reaches it, so no admission
 //! or draw counts it.
 
+use core::sync::atomic::Ordering;
+
 use super::FreePool;
 use crate::arena::{Arena, CacheNode, NODE_NULL, Node, NodeIdx, SlotStore};
 use crate::{CHUNK_BYTES, DEMAND_CHUNK_PAGES, FreeRun, PAGE_SIZE};
@@ -235,6 +237,7 @@ fn cache_of<S: SlotStore>(arena: &Arena<S>, idx: NodeIdx) -> Option<CacheNode>
         | Node::Object(_)
         | Node::ZeroFrame(_)
         | Node::Reclaim(_)
+        | Node::Cells(_)
         | Node::Holder(_) => None,
     }
 }
@@ -267,6 +270,7 @@ fn run_of<S: SlotStore>(arena: &Arena<S>, idx: NodeIdx) -> Option<FreeRun>
         | Node::ZeroFrame(_)
         | Node::Reclaim(_)
         | Node::Cache(_)
+        | Node::Cells(_)
         | Node::Holder(_) => None,
     }
 }
@@ -276,16 +280,16 @@ impl FreePool
     /// Pages of the cached runs: on a cache, or taken off the pool by a
     /// refill not yet ended. [`FreePool::free_pages`] counts them.
     #[must_use]
-    pub const fn cached_pages(&self) -> u64
+    pub fn cached_pages(&self) -> u64
     {
-        self.cached
+        self.cached.load(Ordering::Relaxed)
     }
 
     /// Pages of the runs on a cache, which a drain returns to the pool.
     #[must_use]
-    pub const fn listed_pages(&self) -> u64
+    pub fn listed_pages(&self) -> u64
     {
-        self.listed
+        self.listed.load(Ordering::Relaxed)
     }
 
     /// Give a receive thread a cache: a new, empty cache node on the pool's
@@ -339,8 +343,14 @@ impl FreePool
                 count: c.count.saturating_sub(1),
             }),
         );
-        self.listed = self.listed.saturating_sub(run.page_count);
-        self.cached = self.cached.saturating_sub(run.page_count);
+        *self.listed.get_mut() = self
+            .listed
+            .load(Ordering::Relaxed)
+            .saturating_sub(run.page_count);
+        *self.cached.get_mut() = self
+            .cached
+            .load(Ordering::Relaxed)
+            .saturating_sub(run.page_count);
         Some(run)
     }
 
@@ -400,8 +410,8 @@ impl FreePool
                 count: c.count.saturating_add(1),
             }),
         );
-        self.listed = self.listed.saturating_add(CHUNK);
-        self.cached = self.cached.saturating_add(CHUNK);
+        *self.listed.get_mut() = self.listed.load(Ordering::Relaxed).saturating_add(CHUNK);
+        *self.cached.get_mut() = self.cached.load(Ordering::Relaxed).saturating_add(CHUNK);
         Ok(())
     }
 
@@ -449,7 +459,10 @@ impl FreePool
             let want = chunks.saturating_mul(DEMAND_CHUNK_PAGES);
             if let Some((run, head)) = self.take_for_refill(arena, want, room, &mut split)
             {
-                self.cached = self.cached.saturating_add(run.page_count);
+                *self.cached.get_mut() = self
+                    .cached
+                    .load(Ordering::Relaxed)
+                    .saturating_add(run.page_count);
                 return Some(Refill {
                     run,
                     head,
@@ -522,7 +535,10 @@ impl FreePool
         merge: impl Fn(u64, u64) -> bool,
     )
     {
-        self.cached = self.cached.saturating_sub(runs.pages());
+        *self.cached.get_mut() = self
+            .cached
+            .load(Ordering::Relaxed)
+            .saturating_sub(runs.pages());
         let drained = runs.drains != self.drains;
         let mut kept = RefillRuns {
             chunks: [NO_RUN; CACHE_CHUNKS_MAX as usize],
@@ -598,8 +614,8 @@ impl FreePool
             );
             cache = arena.get(cache).next;
         }
-        self.listed = self.listed.saturating_sub(drained);
-        self.cached = self.cached.saturating_sub(drained);
+        *self.listed.get_mut() = self.listed.load(Ordering::Relaxed).saturating_sub(drained);
+        *self.cached.get_mut() = self.cached.load(Ordering::Relaxed).saturating_sub(drained);
         drained
     }
 }

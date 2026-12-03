@@ -20,6 +20,8 @@
 //! `services/memmgr/docs/memory-pool.md` § Free-Pool Data Structure and
 //! § Allocation.
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use syscall_abi::{MSG_CAP_SLOTS_MAX, PAGE_SIZE};
 
 use crate::FreeRun;
@@ -172,7 +174,9 @@ const fn row_start(row: usize) -> usize
 
 /// The free pool: the physical-order list's head, the size classes' list
 /// heads and bitmaps, the running totals, and the receive threads' caches of
-/// free demand-chunk runs (`cache`).
+/// free demand-chunk runs (`cache`). The totals are atomics, so a holder of
+/// the ledger lock shared reads them; each is written through `&mut self`
+/// only.
 pub struct FreePool
 {
     head: NodeIdx,
@@ -183,15 +187,16 @@ pub struct FreePool
     /// Bit `r`: row `r` holds a run.
     row_bits: u64,
     /// Pages of the runs on the pool's lists.
-    free_pages: u64,
-    runs: u64,
+    free_pages: AtomicU64,
+    /// Runs on the pool's lists.
+    runs: AtomicU64,
     /// The first cache node ([`Node::Cache`]), chained through the cache
     /// nodes' slot links; [`NODE_NULL`] while no receive thread has one.
     caches: NodeIdx,
     /// Pages of the cached runs, on a cache or in a refill in flight.
-    cached: u64,
+    cached: AtomicU64,
     /// Pages of the runs on a cache.
-    listed: u64,
+    listed: AtomicU64,
     /// Drains so far ([`FreePool::drain_caches`]): a refill that began
     /// before the last drain files no run on a cache.
     drains: u64,
@@ -235,6 +240,7 @@ pub(crate) fn pooled_of<S: SlotStore>(arena: &Arena<S>, idx: NodeIdx) -> Option<
         | Node::ZeroFrame(_)
         | Node::Reclaim(_)
         | Node::Cache(_)
+        | Node::Cells(_)
         | Node::Holder(_) => None,
     }
 }
@@ -260,11 +266,11 @@ impl FreePool
             class_heads: [NODE_NULL; CLASSES],
             class_bits: [0; ROWS],
             row_bits: 0,
-            free_pages: 0,
-            runs: 0,
+            free_pages: AtomicU64::new(0),
+            runs: AtomicU64::new(0),
             caches: NODE_NULL,
-            cached: 0,
-            listed: 0,
+            cached: AtomicU64::new(0),
+            listed: AtomicU64::new(0),
             drains: 0,
         }
     }
@@ -274,17 +280,19 @@ impl FreePool
     /// allocation, rises on reclamation; the observable `QUERY_POOL_STATUS`
     /// reports as `free`.
     #[must_use]
-    pub const fn free_pages(&self) -> u64
+    pub fn free_pages(&self) -> u64
     {
-        self.free_pages.saturating_add(self.cached)
+        self.free_pages
+            .load(Ordering::Relaxed)
+            .saturating_add(self.cached.load(Ordering::Relaxed))
     }
 
     /// Pages of the runs on the pool's lists, which a selection takes from:
     /// the free pages less the cached ones.
     #[must_use]
-    pub const fn pooled_pages(&self) -> u64
+    pub fn pooled_pages(&self) -> u64
     {
-        self.free_pages
+        self.free_pages.load(Ordering::Relaxed)
     }
 
     /// Pages a selection reaches: the runs on the pool's lists, and those on
@@ -293,16 +301,18 @@ impl FreePool
     /// them, so every admission and draw reads these rather than the free
     /// pages.
     #[must_use]
-    pub const fn selectable_pages(&self) -> u64
+    pub fn selectable_pages(&self) -> u64
     {
-        self.free_pages.saturating_add(self.listed)
+        self.free_pages
+            .load(Ordering::Relaxed)
+            .saturating_add(self.listed.load(Ordering::Relaxed))
     }
 
     /// Runs on the list.
     #[must_use]
-    pub const fn run_count(&self) -> u64
+    pub fn run_count(&self) -> u64
     {
-        self.runs
+        self.runs.load(Ordering::Relaxed)
     }
 
     /// Pages of the largest run, `0` when empty.
@@ -427,9 +437,12 @@ impl FreePool
         }
         update(arena, cur, |p| p.prev = idx);
         self.link_class(arena, idx, class_of(run.page_count));
-        self.free_pages = self.free_pages.saturating_add(run.page_count);
+        *self.free_pages.get_mut() = self
+            .free_pages
+            .load(Ordering::Relaxed)
+            .saturating_add(run.page_count);
         // Each linked run holds its own slot, so the count stays below the slot count.
-        self.runs = self.runs.saturating_add(1);
+        *self.runs.get_mut() = self.runs.load(Ordering::Relaxed).saturating_add(1);
     }
 
     /// Put the pooled run at `idx` at the head of class `class`'s list and
@@ -509,8 +522,11 @@ impl FreePool
         update(arena, next, |q| q.prev = p.prev);
         self.unlink_class(arena, idx, p, class_of(p.run.page_count));
         // `p` was a linked run, so both counters include it.
-        self.free_pages = self.free_pages.saturating_sub(p.run.page_count);
-        self.runs = self.runs.saturating_sub(1);
+        *self.free_pages.get_mut() = self
+            .free_pages
+            .load(Ordering::Relaxed)
+            .saturating_sub(p.run.page_count);
+        *self.runs.get_mut() = self.runs.load(Ordering::Relaxed).saturating_sub(1);
     }
 
     /// Store `run` in the pooled slot `idx`, at an unchanged physical
@@ -663,7 +679,10 @@ impl FreePool
                 phys_base: run.phys_base.saturating_add(offset),
             },
         );
-        self.free_pages = self.free_pages.saturating_sub(want_pages);
+        *self.free_pages.get_mut() = self
+            .free_pages
+            .load(Ordering::Relaxed)
+            .saturating_sub(want_pages);
         Some((run.cap_slot, run.phys_base))
     }
 
@@ -704,7 +723,10 @@ impl FreePool
                 // back with `cur`'s.
                 self.unlink(arena, next, tail);
                 arena.free(next);
-                self.free_pages = self.free_pages.saturating_add(tail.run.page_count);
+                *self.free_pages.get_mut() = self
+                    .free_pages
+                    .load(Ordering::Relaxed)
+                    .saturating_add(tail.run.page_count);
                 run.page_count = run.page_count.saturating_add(tail.run.page_count);
             }
             if run != p.run
@@ -762,7 +784,7 @@ impl FreePool
             Fit::BestEffort =>
             {}
         }
-        if self.free_pages < u64::from(want)
+        if self.free_pages.load(Ordering::Relaxed) < u64::from(want)
         {
             return Err(SelectError::BestEffort);
         }
@@ -869,7 +891,10 @@ impl FreePool
                         phys_base: run.phys_base,
                     },
                 );
-                self.free_pages = self.free_pages.saturating_add(run.page_count);
+                *self.free_pages.get_mut() = self
+                    .free_pages
+                    .load(Ordering::Relaxed)
+                    .saturating_add(run.page_count);
                 return true;
             }
             if p.run.phys_base > end
@@ -1061,6 +1086,12 @@ mod tests
             self.touched.set(self.touched.get() + 1);
             // SAFETY: as in `read`.
             unsafe { self.inner.replace(idx, slot) }
+        }
+
+        unsafe fn slot_ptr(&self, idx: NodeIdx) -> *mut Slot
+        {
+            // SAFETY: as in `read`.
+            unsafe { self.inner.slot_ptr(idx) }
         }
     }
 

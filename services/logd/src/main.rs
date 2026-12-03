@@ -137,6 +137,11 @@ struct BootCaps
     /// wall clock once ([`read_wall_clock`]). Zero leaves the boot wall
     /// offset unknown.
     timed: u64,
+    /// A signal-only Notification svcmgr waits on, which logd signals once its
+    /// sinks are open ([`signal_sink_open`]): svcmgr launches the services
+    /// that write the console through the serial driver only then. Zero
+    /// signals nothing.
+    sink_open: u64,
     /// A `Memory` cap carrying Map and Write over the persistent-store
     /// region, which logd keeps its ring in ([`pstore::start`]). Zero runs
     /// no persistent-store sink.
@@ -161,14 +166,9 @@ fn bootstrap_caps(creator_endpoint: u64, ipc_buf: *mut u64) -> Option<BootCaps>
         fb_class,
         kernel_log,
         timed,
-        // Slot 7 is reserved: svcmgr fills none here.
-        reserved,
+        sink_open,
         pstore,
     ] = unsafe { ipc::bootstrap::request_slots::<9>(creator_endpoint, ipc_buf) }.ok()?;
-    if reserved != 0
-    {
-        let _ = syscall::cap_delete(reserved);
-    }
     if log_ep_recv == 0
     {
         return None;
@@ -181,6 +181,7 @@ fn bootstrap_caps(creator_endpoint: u64, ipc_buf: *mut u64) -> Option<BootCaps>
         fb_class,
         kernel_log,
         timed,
+        sink_open,
         pstore,
     })
 }
@@ -342,6 +343,7 @@ fn main() -> !
         // release reached it, and holding longer would only lose the lines):
         // the sinks write the journal from here on.
         let _ = owned(open_output);
+        signal_sink_open(caps.sink_open);
 
         let mut buf = SerialFmt::new();
         let _ = write!(
@@ -359,6 +361,7 @@ fn main() -> !
         // so the sinks write at once.
         pstore::start(caps.pstore, 0);
         let _ = owned(open_output);
+        signal_sink_open(caps.sink_open);
         self_log("started (restart); no handover source, serving fresh");
     }
 
@@ -3776,6 +3779,21 @@ fn spawn_writers()
 fn open_output(st: &mut LogdState)
 {
     st.open = true;
+}
+
+/// Tell svcmgr, through its Notification `sink_open` (bootstrap slot 7), that
+/// the sinks are open: no init-logd writes the UART any more, so svcmgr may
+/// launch the services that write the console through the serial driver
+/// (`services/svcmgr/docs/service-definitions.md` § Serial clients). Then drop
+/// the cap, which has no other use. `0` signals nothing.
+fn signal_sink_open(sink_open: u64)
+{
+    if sink_open == 0
+    {
+        return;
+    }
+    let _ = syscall::notification_send(sink_open, logd_codec::sink_open::CONSOLE_WRITERS_OPEN);
+    let _ = syscall::cap_delete(sink_open);
 }
 
 /// How long each call of a [`write_line`] may wait for its answer.

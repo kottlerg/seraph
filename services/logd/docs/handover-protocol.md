@@ -95,6 +95,13 @@ minted once init is reaped) opens its writers at once.
 When no release reaches init-logd (§ Failure modes), logd opens its writers when the attempts
 end, and its serial writes can then interleave with init-logd's.
 
+Once its writers are open, on each of these paths, logd signals the Notification svcmgr gives it in
+`cap[7]` and deletes it. svcmgr launches the services that write the console through the serial
+driver, the terminal among them, only on that signal, so none of them writes the UART while
+init-logd still does
+([svcmgr service definitions](../../svcmgr/docs/service-definitions.md#serial-clients) § Serial
+clients). A signal never blocks, so logd waits on svcmgr at no step.
+
 ## Call shape
 
 * Request: `IpcMessage::new(HANDOVER_PULL)`. Empty payload, no caps.

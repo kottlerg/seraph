@@ -13,13 +13,12 @@ use crate::arch::current::{REGS_SIZE, SYSCALL_ARG0_OFFSET, SYSCALL_NR_OFFSET};
 /// (core/kernel/docs/syscalls.md § `SYS_THREAD_READ_REGS`). A thread that
 /// runs, or is blocked on a fault, reads otherwise.
 ///
-/// A stop of a thread blocked on a fault, before its handler replies, kills it
-/// when it is next started (docs/fault-handling.md § Delivery, Resume, and
-/// Kill), and a thread of a demand-paged process can be blocked on a fault at
-/// any of its own instructions. A phase that stops a thread and starts it
-/// again stops it once this reads it parked, in a syscall whose stop cancels
-/// that syscall alone, and keeps anything that could wake it from doing so
-/// between the look and the stop.
+/// A thread of a demand-paged process can be blocked on a fault at any of its
+/// own instructions, and a stop then cancels that fault's delivery, which the
+/// next start makes again (docs/fault-handling.md § Delivery, Resume, and
+/// Kill), not the syscall. A phase whose stop must cancel a syscall stops the
+/// thread once this reads it parked in that syscall, and keeps anything that
+/// could wake it from doing so between the look and the stop.
 ///
 /// Panics when the read fails other than with `InvalidState`, which a thread
 /// that runs, or is between its states, returns.

@@ -460,6 +460,13 @@ sources and a restart of the input driver in one boot (command reference:
    the same echo and child output, which a terminal still holding the dead
    driver never shows.
 
+Once the rounds pass, the host checks the boot's serial log: init-logd's
+window, up to its `handover complete` line, holds whole console lines only,
+and svcmgr launched the terminal on logd's signal that its console writers are
+open, not on the wait's bound
+([svcmgr service definitions](../services/svcmgr/docs/service-definitions.md#serial-clients)
+§ Serial clients).
+
 Unlike the other harnesses the verdict is computed by the host (the terminal
 cannot know the expected sequence), and the host kills QEMU on success. The
 driver carries no test hooks — injection happens at the hardware boundary, so

@@ -72,7 +72,19 @@ direct console paths remain as fallbacks for the life of the system.
    has acknowledged the release, since the two writers share no lock and their lines would
    interleave on the UART byte by byte; init-logd writes its last line before that
    acknowledgement ([logd handover protocol](../services/logd/docs/handover-protocol.md)
-   § Startup ordering).
+   § Startup ordering). For the same reason svcmgr launches the serial driver's other clients,
+   the recipes that seed `devmgr.class.serial` (the terminal among them), only once real-logd
+   signals that its writers are open, after the acknowledgement or once its handover attempts have
+   ended without one; it waits for that signal within a bound, past which it launches them with a
+   warn line
+   ([svcmgr service definitions](../services/svcmgr/docs/service-definitions.md#serial-clients)
+   § Serial clients).
+
+   A boot with no real-logd (no `log_sink` recipe, or none whose launch succeeds) has no
+   handover: init-logd writes the UART for the life of the boot, svcmgr launches the serial
+   driver's clients at once, and their bytes can land inside init-logd's lines. A boot whose
+   release never reaches init-logd shows the same once real-logd's attempts end, its own serial
+   writes included.
 
    init-logd is also the kernel log's first reader. It binds a notification the kernel signals
    when it appends a line, waits on it and the master log endpoint together, writes each record
@@ -103,7 +115,8 @@ direct console paths remain as fallbacks for the life of the system.
    from the root filesystem, in the drivers-directory pass that svcmgr's `SET_DRIVERS_DIR` posts
    after the root mount;
    once init-logd has released the master log endpoint to real-logd, every userspace UART writer
-   routes bytes to it via `serial_labels::SERIAL_WRITE_BYTES`. real-logd
+   routes bytes to it via `serial_labels::SERIAL_WRITE_BYTES`, and its clients other than
+   real-logd start only then (item 3). real-logd
    (`services/logd/src/main.rs`) is the primary client: svcmgr launches and supervises it, it
    resolves the driver's write endpoint through `devmgr_labels::QUERY_DEVICE` sent on its serial
    class SEND, registering a `WATCH_CLASS` watch on the class and resolving again only when devmgr
@@ -194,7 +207,8 @@ direct console paths remain as fallbacks for the life of the system.
      before them that the sink shows as dropped, so serial stays the authoritative channel. The
      driver clears the screen when it starts (`FramebufferWriter::new`), so the kernel's console
      stays on it until then.
-   - **[`programs/terminal`](../programs/terminal/README.md)** (#111) resolves the
+   - **[`programs/terminal`](../programs/terminal/README.md)** (#111), which svcmgr launches
+     once real-logd's writers are open since it also writes serial (item 3), resolves the
      framebuffer write cap via `QUERY_DEVICE` on its framebuffer class SEND, again on the class
      watch when devmgr restarts the driver, and renders the
      stdout of its session's leader — the shell (#112) and anything the shell runs — to the

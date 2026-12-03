@@ -88,6 +88,8 @@ services/logd/codec/
     ├── settings.rs             # A device sink's settings and their parser
     ├── sink.rs                 # Sink rules: stall bound, retry hint,
     │                           # attach cursor, drop-line text
+    ├── sink_open.rs            # The bits logd signals svcmgr's log-sink
+    │                           # open Notification with
     ├── wall.rs                 # RFC 3339 wall time and the wall clock
     │                           # notice's text
     └── bounded_str.rs          # BoundedStr: UTF-8-safe bounded formatter

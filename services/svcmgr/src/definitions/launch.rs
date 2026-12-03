@@ -174,7 +174,10 @@ pub(crate) enum LaunchKind
 ///     kernel's console lines (`services/logd/README.md` § Bootstrap caps);
 ///   * `[6]` the `timed` SEND, through which logd reads the wall clock once
 ///     (`services/logd/docs/sinks.md` § Wall time);
-///   * `[7]` reserved: always `0`;
+///   * `[7]` a signal-only copy of the Notification svcmgr waits on for the
+///     serial clients (`RestartCtx::sink_open_notification`), which logd
+///     signals once its console writers are open
+///     (`svcmgr_defs::serial_clients`);
 ///   * `[8]` a `Memory` cap carrying Map and Write over the persistent-store
 ///     region, in which logd keeps its ring of records
 ///     (`services/logd/docs/sinks.md` § Persistent store).
@@ -245,6 +248,14 @@ pub(crate) fn mint_logd_boot_caps(
     {
         0
     };
+    let sink_open = if ctx.sink_open_notification != 0
+    {
+        syscall::cap_derive(ctx.sink_open_notification, syscall::RIGHTS_NTF_NOTIFY).unwrap_or(0)
+    }
+    else
+    {
+        0
+    };
     // Map and Write only, the rights the region's capability carries.
     let pstore = if ctx.pstore_memory_source != 0
     {
@@ -254,7 +265,6 @@ pub(crate) fn mint_logd_boot_caps(
     {
         0
     };
-    // Slot 7 is reserved, and filled by none.
     std::vec![
         recv,
         handover_send,
@@ -263,7 +273,7 @@ pub(crate) fn mint_logd_boot_caps(
         framebuffer,
         kernel_log,
         timed,
-        0,
+        sink_open,
         pstore
     ]
 }

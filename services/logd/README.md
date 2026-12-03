@@ -260,7 +260,8 @@ svcmgr's bootstrap rounds (four slots fit a round, the last marked `done`) fill 
 slots, carrying only the present caps and a presence word naming the slot each fills (an absent slot
 reads as `0`), minted from the reserved log-sink sources svcmgr holds (master-log endpoint, procmgr
 `SEND|GRANT`, `KernelLog`, the persistent-store region) and from the `devmgr.class.serial`,
-`devmgr.class.framebuffer` and `timed` publications; see
+`devmgr.class.framebuffer` and `timed` publications, and from the Notification svcmgr waits on
+before it launches the services that write the console through the serial driver; see
 [`services/svcmgr/docs/service-definitions.md`](../svcmgr/docs/service-definitions.md) and
 [`docs/ipc-interface.md`](docs/ipc-interface.md)):
 
@@ -273,12 +274,12 @@ reads as `0`), minted from the reserved log-sink sources svcmgr holds (master-lo
 | 4 | The `framebuffer` class SEND, derived from the `devmgr.class.framebuffer` publication (to resolve the framebuffer driver via `QUERY_DEVICE`) |
 | 5 | A `KernelLog` cap carrying `Read`, derived with `RIGHTS_KLOG_READ` from the `KernelLog` source svcmgr holds (to read the kernel's console lines; see [`docs/handover-protocol.md`](docs/handover-protocol.md) § Kernel log). Absent when svcmgr holds none |
 | 6 | The `timed` SEND, derived from the `timed` publication (to read the wall clock once; see [`docs/sinks.md`](docs/sinks.md) § Wall time). Absent when no recipe provides `timed` |
-| 7 | Reserved: always absent |
+| 7 | A signal-only Notification of svcmgr's, signalled once logd's console writers are open (see [`docs/handover-protocol.md`](docs/handover-protocol.md) § Startup ordering). Absent when svcmgr has none |
 | 8 | A `Memory` cap carrying Map and Write over the persistent-store region, derived with `RIGHTS_MEM_MAP_RW` from the source init endows svcmgr (to keep the persistent-store ring; see [`docs/sinks.md`](docs/sinks.md) § Persistent store). Absent when the boot has no region |
 
 logd registers its death-EQ with procmgr before the handover pull, keeps the two class SENDs and its
-mapping of the persistent-store region for its lifetime, and deletes the `timed` SEND once it has
-read the wall clock (see
+mapping of the persistent-store region for its lifetime, deletes the `timed` SEND once it has read
+the wall clock, and deletes the Notification once it has signalled it (see
 [`docs/handover-protocol.md`](docs/handover-protocol.md) § Startup ordering and
 [`docs/ipc-interface.md`](docs/ipc-interface.md) § Bootstrap caps).
 

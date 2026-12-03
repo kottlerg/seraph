@@ -46,6 +46,7 @@ pub mod fault_kills_thread;
 pub mod fault_pager_roundtrip;
 pub mod fault_redirect;
 pub mod fault_resume_modifies_pc;
+pub mod fault_stop_redelivery;
 pub mod fault_syscall_buffer;
 pub mod fpu_survives_ipc_call;
 pub mod freed_object_bytes_zeroed;
@@ -327,6 +328,10 @@ pub fn run_all(ctx: &TestContext)
     run_integration_test!(
         "integration::fault_handler_rebind",
         fault_handler_rebind::run(ctx)
+    );
+    run_integration_test!(
+        "integration::fault_stop_redelivery",
+        fault_stop_redelivery::run(ctx)
     );
     run_integration_test!(
         "integration::fault_class_bindings",

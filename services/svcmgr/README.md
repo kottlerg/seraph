@@ -86,9 +86,11 @@ svcmgr/
 │                                  # parser, the death correlator and
 │                                  # cap decoding (`death_tag`, `death_caps`),
 │                                  # the stop eligibility rule
-│                                  # (`stop::stop_refusal`), and the order
+│                                  # (`stop::stop_refusal`), the order
 │                                  # of the SET_DRIVERS_DIR step and its
-│                                  # liveness reads (`drivers_dir::run`)
+│                                  # liveness reads (`drivers_dir::run`),
+│                                  # and the serial clients' deferral and
+│                                  # wait (`serial_clients`)
 ├── endowment/                     # `svcmgr-endowment`, its own component
 │                                  # shared with init: host-tested codec of
 │                                  # init's handover endowment (see

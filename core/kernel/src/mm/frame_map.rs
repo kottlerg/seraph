@@ -271,7 +271,7 @@ fn frames_of(phys: u64, len: u64) -> core::iter::StepBy<core::ops::Range<u64>>
 fn report_underflow(phys: u64)
 {
     crate::kprintln_serial!(
-        "FRAME MAP UNDERFLOW: frame 0x{:x} unmapped with no recorded mapping",
+        warn: "mm: frame unmapped with no recorded mapping, phys={:#x}",
         phys
     );
 }

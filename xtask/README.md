@@ -555,10 +555,12 @@ an earlier one left under `target/xtask/run/`, so the preserved files are its ow
    matches no line of the log or the `--crash-reports` or `--whole-lines` check fails → `FAIL`, its
    reason naming the pattern or the defect
 5. init-logd's last line, `handover complete; init-logd thread exiting`, with no userspace line
-   (`[<seconds>] LEVEL  [<name>] ...`) after it → `FAIL`, its reason naming the lost console:
-   real-logd, which owns the console from the handover on, wrote nothing to it. A run with nothing
-   at all after that line, as one the watchdog cut off there, is not judged by it, nor is a run
-   killed by SIGSEGV or SIGABRT (rule 8), nor a boot with no handover (ktest)
+   (`[<seconds>] LEVEL  [<name>] ...`, a name other than `kernel`) after it → `FAIL`, its reason
+   naming the lost console: real-logd, which owns the console from the handover on, wrote nothing
+   to it. A `[kernel]` line does not count, since the kernel writes its own lines in the same
+   shape as the ones logd relays. A run with nothing at all after that line, as one the watchdog
+   cut off there, is not judged by it, nor is a run killed by SIGSEGV or SIGABRT (rule 8), nor a
+   boot with no handover (ktest)
 6. Watchdog timeout → `HANG`
 7. Exit code 0 with no marker → `RESET` when the reason of QEMU's QMP `SHUTDOWN` event is
    `guest-reset`: the guest reset the machine (a triple fault, or a reset it asked for), which

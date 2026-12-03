@@ -986,7 +986,7 @@ fn reserve_init_backing(counts: &DescriptorCounts)
         if counts.modules > init_protocol::INIT_MAX_NAMED_MODULES
         {
             crate::kprintln!(
-                "Phase 7: {} boot modules; the InitInfo name table holds {}",
+                emergency: "cap: boot modules exceed the InitInfo name table, modules={} limit={}",
                 counts.modules,
                 init_protocol::INIT_MAX_NAMED_MODULES
             );
@@ -1001,7 +1001,8 @@ fn reserve_init_backing(counts: &DescriptorCounts)
         if bound > INIT_INFO_DESCRIPTOR_CAPACITY
         {
             crate::kprintln!(
-                "Phase 7: {} boot descriptors; {} InitInfo pages, the protocol's ceiling, hold {}",
+                emergency: "cap: boot descriptors exceed the InitInfo ceiling, descriptors={} pages={} \
+                            limit={}",
                 bound,
                 init_protocol::INIT_INFO_MAX_PAGES,
                 INIT_INFO_DESCRIPTOR_CAPACITY
@@ -1206,8 +1207,8 @@ pub(crate) unsafe fn drain_and_install_seed(counts: &DescriptorCounts) -> usize
     let reserve_pages = kernel_reserve_pages();
 
     crate::kprintln!(
-        "Phase 7: kernel reserve {} pages = pool {} + idle {}×{} + guard tables {} + \
-         initinfo {} + initstack {} + seed {} KiB; draining all remaining RAM to userspace",
+        "cap: kernel reserve set, pages={} pool={} idle_cpus={} idle_pages={} guard_tables={} \
+         initinfo={} initstack={} seed={}",
         reserve_pages,
         POOL_SEED_PAGES,
         cpu_count,
@@ -1215,7 +1216,7 @@ pub(crate) unsafe fn drain_and_install_seed(counts: &DescriptorCounts) -> usize
         crate::mm::stack_guard::seeded_frames(),
         INIT_INFO_BLOCK_PAGES.load(core::sync::atomic::Ordering::Relaxed),
         INIT_STACK_PAGES,
-        seed_reserve_bytes() / 1024,
+        crate::klog::ByteSize(seed_reserve_bytes()),
     );
     // SAFETY: single-threaded Phase 7; the array was pointed at the block
     // `reserve_init_backing` just reserved, and nothing else borrows it.
@@ -1226,7 +1227,7 @@ pub(crate) unsafe fn drain_and_install_seed(counts: &DescriptorCounts) -> usize
     // extent i (see there). Later descriptors fail in `push_descriptor`.
     let extent_count = drained.unwrap_or_else(|overflow| {
         crate::kprintln!(
-            "Phase 7: drain yielded {} RAM extents; the InitInfo block holds {} descriptors",
+            emergency: "cap: drained RAM extents exceed the InitInfo block, extents={} limit={}",
             overflow.extents,
             descriptor_capacity()
         );
@@ -1306,12 +1307,11 @@ pub(crate) unsafe fn drain_and_install_seed(counts: &DescriptorCounts) -> usize
     let coalesced = promote_largest_extent(extents, |d| d.aux1);
 
     crate::kprintln!(
-        "Phase 7: drained {} pages as {} contiguous regions (zeroed in {} us); \
-         seed reserve {} KiB",
+        "cap: RAM drained to userspace, pages={} regions={} zeroed_in={} us seed_reserve={}",
         drained_pages,
         coalesced,
         zero_us,
-        seed_reserve_bytes() / 1024,
+        crate::klog::ByteSize(seed_reserve_bytes()),
     );
 
     let pool_remaining = crate::mm::kernel_pt_pool::remaining_pages();
@@ -1864,7 +1864,7 @@ fn push_descriptor(count: &mut usize, desc: CapDescriptor)
     if *count >= descriptor_capacity()
     {
         crate::kprintln!(
-            "cap: the boot capabilities exceed the {} descriptors the InitInfo block holds",
+            emergency: "cap: boot capabilities exceed the InitInfo block, limit={}",
             descriptor_capacity()
         );
         crate::fatal("cap: boot capabilities exceed the InitInfo descriptor capacity");
@@ -2204,7 +2204,7 @@ fn populate_cspace(
         desc_count = ram_extents;
 
         crate::kprintln!(
-            "Phase 7: {} Memory caps minted from {} drained RAM blocks",
+            "cap: {} Memory caps minted from {} drained RAM blocks",
             memory_count,
             ram_extents,
         );
@@ -3056,7 +3056,8 @@ fn mint_reclaim_pass(
     {
         let total_after = crate::mm::with_frame_allocator(|alloc| alloc.total_page_count());
         crate::kprintln!(
-            "{}: minted {} Memory caps over {} scratch pages (total accounted {} → {})",
+            "{}: Memory caps minted, caps={} scratch_pages={} accounted_before={} \
+             accounted_after={}",
             pass.label(),
             count,
             pages_total,
@@ -3410,7 +3411,7 @@ pub(crate) fn extend_slot_run_or_fatal(base: &mut u32, count: u32, slot: u32, ms
         #[cfg(not(test))]
         {
             crate::kprintln_direct!(
-                "{}: slot {} where the run expected {}",
+                emergency: "{}, slot={} expected={}",
                 msg,
                 slot,
                 base.saturating_add(count)

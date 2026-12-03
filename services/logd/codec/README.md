@@ -72,9 +72,11 @@ services/logd/codec/
     ├── kernel.rs               # Kernel log lines: the record cursor, the
     │                           # [kernel] line parts, the reserved name
     ├── level.rs                # The level tag a rendered line carries
-    │                           # and its colour
-    ├── prefix.rs               # The default console prefix and its
-    │                           # fields' writers
+    │                           # (the tag set is console-prefix's) and
+    │                           # its colour
+    ├── prefix.rs               # The default console prefix: console-prefix's
+    │                           # stamp and tag writers, and the name
+    │                           # field's writer
     ├── pstore.rs               # The persistent store: the ring format,
     │                           # its writer and its reader
     ├── query.rs                # Query pages: which slots and history

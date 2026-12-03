@@ -13,6 +13,7 @@ test = false
 [dependencies]
 bench          = { path = "../../shared/bench" }
 boot-protocol  = { path = "../../abi/boot-protocol" }
+console-prefix = { path = "../../shared/console-prefix" }
 crypto         = { path = "../../shared/crypto" }
 font           = { workspace = true }
 init-protocol  = { path = "../../abi/init-protocol" }

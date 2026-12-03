@@ -12,8 +12,8 @@
 //! The window runs from the first line whose text is `<TAG> begin` to the
 //! first line after it whose text starts `<TAG> end `. Every line inside it
 //! must be one console line: a `[sec.usec] ` stamp at its start, then a
-//! level tag padded to six columns and a `[name] ` tag, or the kernel's own
-//! `kernel: `, and no second stamp after it. A numbered line, text `<TAG> t=<t> n=<n> len=<len> <payload>`, must
+//! level tag padded to six columns and a `[name] ` tag, the shape the kernel's
+//! own lines take too, and no second stamp after it. A numbered line, text `<TAG> t=<t> n=<n> len=<len> <payload>`, must
 //! carry `len` lowercase letters as its payload, and each `t`'s numbers must
 //! run 0, 1, 2, ... with none missing. The end line, `<TAG> end senders=<s>
 //! lines=<l>`, must name as many senders and lines as the window holds.
@@ -98,15 +98,10 @@ pub(crate) fn check_log(log: &str, tag: &str) -> Result<Summary>
     bail!("no line after {begin:?} starts {:?}", end.trim_end());
 }
 
-/// The level tags init-logd and logd write after a line's stamp, padded with
-/// spaces to [`LEVEL_TAG_WIDTH`] columns and a space. Kept in sync with
-/// `services/logd/codec/src/level.rs`.
-const LEVEL_TAGS: [&str; 8] = [
-    "EMERG", "ALERT", "CRIT", "ERROR", "WARN", "NOTICE", "INFO", "DEBUG",
-];
-
-/// Columns a level tag is padded to.
-const LEVEL_TAG_WIDTH: usize = 6;
+// The level tags the log receivers and the kernel write after a line's stamp,
+// padded with spaces to `LEVEL_TAG_WIDTH` columns and a space, as the crate
+// they write them with defines them.
+use console_prefix::{TAG_WIDTH as LEVEL_TAG_WIDTH, TAGS as LEVEL_TAGS};
 
 /// `text` after a leading level tag, padded to [`LEVEL_TAG_WIDTH`] columns,
 /// and its space, as the log receivers write it after a line's stamp
@@ -134,21 +129,17 @@ pub(crate) fn split_level_tag(text: &str) -> Option<(&'static str, &str)>
 }
 
 /// The text of a console line, after its stamp and its level and `[name] `
-/// tags or `kernel: `; `None` for a line of any other shape.
+/// tags; `None` for a line of any other shape.
 fn console_text(line: &str) -> Option<&str>
 {
     console_line(line).map(|(_, text)| text)
 }
 
-/// The sender's name and the text of a console line, the name `None` for the
-/// kernel's own `kernel: ` line; `None` for a line of any other shape.
-fn console_line(line: &str) -> Option<(Option<&str>, &str)>
+/// The sender's name and the text of a console line; `None` for a line of
+/// any other shape.
+fn console_line(line: &str) -> Option<(&str, &str)>
 {
     let rest = strip_stamp(line)?;
-    if let Some(text) = rest.strip_prefix("kernel: ")
-    {
-        return Some((None, text));
-    }
     let name_and_text = strip_level_tag(rest)?.strip_prefix('[')?;
     let close = name_and_text.find(']')?;
     let name = name_and_text.get(..close)?;
@@ -159,7 +150,7 @@ fn console_line(line: &str) -> Option<(Option<&str>, &str)>
     let text = name_and_text
         .get(close.saturating_add(1)..)?
         .strip_prefix(' ')?;
-    Some((Some(name), text))
+    Some((name, text))
 }
 
 /// The name init-logd writes its own lines under. Kept in sync with
@@ -182,7 +173,7 @@ pub(crate) fn check_init_logd_window(log: &str) -> Result<usize>
 {
     let is_own = |line: &str, text: Option<&str>| {
         console_line(line)
-            .is_some_and(|(name, t)| name == Some(INIT_LOGD) && text.is_none_or(|want| t == want))
+            .is_some_and(|(name, t)| name == INIT_LOGD && text.is_none_or(|want| t == want))
     };
     let mut lines = (1usize..)
         .zip(log.lines().map(|l| l.trim_end_matches('\r')))
@@ -249,7 +240,7 @@ pub(crate) fn check_serial_clients_release(log: &str) -> Result<()>
         {
             continue;
         };
-        if name == Some(INIT_LOGD) && text == INIT_LOGD_LAST
+        if name == INIT_LOGD && text == INIT_LOGD_LAST
         {
             handed_over = true;
             continue;
@@ -259,7 +250,7 @@ pub(crate) fn check_serial_clients_release(log: &str) -> Result<()>
         {
             continue;
         };
-        if name != Some("svcmgr")
+        if name != "svcmgr"
         {
             continue;
         }
@@ -399,6 +390,9 @@ mod tests
         assert_eq!(strip_stamp("[     .000100] x"), None);
         assert_eq!(strip_stamp("[ 1 .000100] x"), None);
         assert_eq!(console_text("[    1.000100] INFO   [a] b"), Some("b"));
+        // Defect caught: a line in the shape `[1.000100] kernel: b` read as a
+        // console line, so a stray writer of it passes the window.
+        assert_eq!(console_text("[1.000100] kernel: b"), None);
     }
 
     #[test]
@@ -408,7 +402,7 @@ mod tests
             numbered(0, 0),
             "[1.000200] INFO   [kernel] fault unhandled: tid=7 handler declined".to_string(),
             numbered(1, 0),
-            "[1.000300] kernel: USERSPACE FAULT: tid=7".to_string(),
+            "[    1.000300] WARN   [kernel] USERSPACE FAULT: tid=7".to_string(),
             numbered(0, 1),
             "[1.000400] WARN   [crashd] CRASH id=1 kind=vm".to_string(),
         ];
@@ -425,7 +419,7 @@ mod tests
     fn kernel_text_inside_a_line_fails()
     {
         let body = vec![
-            "[1.000100] INFO   [svctest] whole-lines t=0 n=0 len=3 a[1.000150] kernel: x"
+            "[1.000100] INFO   [svctest] whole-lines t=0 n=0 len=3 a[    1.000150] WARN   [kernel] x"
                 .to_string(),
         ];
         let err = check_log(&window(&body, 1, 1), TAG).unwrap_err();
@@ -437,7 +431,7 @@ mod tests
     {
         let body = vec![
             "[1.000100] INFO   [svctest] whole-lines t=0 n=0 len=3 a".to_string(),
-            "[1.000150] kernel: fault unhandled".to_string(),
+            "[    1.000150] WARN   [kernel] fault unhandled".to_string(),
             "bc".to_string(),
         ];
         let err = check_log(&window(&body, 1, 1), TAG).unwrap_err();
@@ -506,7 +500,7 @@ mod tests
         let body = [
             "[1.000000] INFO   [svcmgr] reconcile done",
             "[1.000100] INFO   [kernel] fault unhandled: tid=7",
-            "[1.000200] kernel: USERSPACE FAULT: tid=7",
+            "[    1.000200] WARN   [kernel] USERSPACE FAULT: tid=7",
         ];
         assert_eq!(check_init_logd_window(&init_logd_window(&body)).unwrap(), 5);
         let err = check_init_logd_window("[0.1] INFO   [init] x").unwrap_err();

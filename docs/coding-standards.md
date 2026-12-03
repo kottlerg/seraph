@@ -559,18 +559,18 @@ Each example shows a line before and after these rules, the after line as the co
 init-logd and logd render a line as `[sec.usfrac] LEVEL  [name] <line>`, the seconds
 right-aligned to five columns and the tag padded to six columns, as ipc-interface.md § Levels
 states, and render each record they read from the kernel's log ring the same way, as a
-`[kernel]` line. A line the kernel's print macros write to the console themselves, as they do
-before a reader attaches (the first example), reads `[S.NNNNNN] kernel: <text>`, its stamp
-`[--------]` before the kernel's timer is calibrated
-([core/kernel/src/console.rs](../core/kernel/src/console.rs) `write_line`). A line
-`kprintln_nmi!` writes reads `kernel-nmi: <text>`, and a panic's report starts with a line that
-begins `PANIC at` or `PANIC:` and continues on indented lines. A line longer than the column
-limit continues on an indented line.
+`[kernel]` line. A line the kernel writes to the console itself, as its print macros do before a
+reader attaches (the first example), as an NMI handler does, and in a panic's report, takes the
+same shape at its own level, its stamp `[------------]` before the kernel's timer is calibrated
+([shared/console-prefix](../shared/console-prefix/README.md);
+[core/kernel/src/console.rs](../core/kernel/src/console.rs) `prefix`). A panic's report starts
+with a line whose text begins `PANIC at` or `PANIC:` and continues on lines whose text is
+indented. A line longer than the column limit continues on an indented line.
 
 ```
 kernel: MMIO: 261 MiB address-space windows outside DRAM (PCIe MMCFG / LAPIC / APLIC / CLINT /
     etc. — not RAM)
-[--------] kernel: mmio: 261 MiB outside DRAM
+[------------] INFO   [kernel] mmio: 261 MiB outside DRAM
 
 [6.308457] WARN   [svcmgr] svcmgr: crasher-boot died during its bootstrap (exit reason 0x2000)
 [    6.308457] WARN   [svcmgr] crasher-boot died in bootstrap, exit reason 0x2000

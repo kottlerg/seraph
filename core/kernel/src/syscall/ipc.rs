@@ -1116,7 +1116,7 @@ fn log_recv_preallocate_failure(
     // SAFETY: tcb is the live caller's TCB, validated by the syscall entry.
     let tid = unsafe { (*tcb).thread_id };
     crate::kprintln!(
-        "ipc: recv cap-slot pre-allocate failed: tid={tid} cause={cause} occurrence={n}"
+        warn: "ipc: recv cap-slot pre-allocation failed, tid={tid} cause={cause} occurrence={n}"
     );
 }
 

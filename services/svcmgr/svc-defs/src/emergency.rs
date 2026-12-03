@@ -19,6 +19,7 @@
 use ipc::stream_labels::LEVEL_INFO;
 
 use crate::held_lines::Line;
+use crate::sink_watch::KillLines;
 
 /// The bound, in milliseconds, on each call of the print: the devmgr query
 /// for the serial driver, each write, and the barrier. A wedged devmgr or
@@ -115,12 +116,55 @@ pub fn calls(bytes: &[u8]) -> impl Iterator<Item = Call<'_>>
         .chain(core::iter::once(Call::Barrier))
 }
 
+/// How far one print of svcmgr's went (`crate::emergency::print` in
+/// svcmgr).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Reach
+{
+    /// The serial class or its driver was not resolved within the bound: no
+    /// write call was made, so no byte of the print reached the UART.
+    NoDriver,
+    /// The driver was resolved and the print's write calls were made, until
+    /// the first that failed or the bound was spent.
+    Driver,
+}
+
+/// Whether svcmgr logs lines it writes as `how` says after their print went
+/// as `reach`: only for [`KillLines::PrintedElseLogged`] when the print
+/// reached no driver, so a line is never both printed and logged, and a
+/// print that made a write call, whole or cut short, is not followed by a
+/// log.
+#[must_use]
+pub const fn log_unprinted(how: KillLines, reach: Reach) -> bool
+{
+    matches!(
+        (how, reach),
+        (KillLines::PrintedElseLogged, Reach::NoDriver)
+    )
+}
+
 #[cfg(test)]
 mod tests
 {
     use super::*;
     use crate::held_lines::{Down, HeldLines, Service};
     use crate::sink_watch::{NotOpenLine, Reached};
+
+    // A print that reached no driver is followed by a log only when the lines
+    // allow it; one that reached a driver, whole or cut short, never is.
+    #[test]
+    fn only_an_unprinted_fallback_print_is_logged()
+    {
+        assert!(log_unprinted(KillLines::PrintedElseLogged, Reach::NoDriver));
+        assert!(!log_unprinted(KillLines::PrintedElseLogged, Reach::Driver));
+        for how in [KillLines::Printed, KillLines::Logged, KillLines::Held]
+        {
+            for reach in [Reach::NoDriver, Reach::Driver]
+            {
+                assert!(!log_unprinted(how, reach), "{how:?} {reach:?}");
+            }
+        }
+    }
 
     #[test]
     fn a_line_is_logd_s_console_line()

@@ -670,7 +670,8 @@ so the bytes are on the wire before a power-off. Each call, the query included, 
 `PRINT_CALL_MS` (1000 ms), and the whole print by `PRINT_BOUND_MS` (2000 ms): a call is given
 what is left of the print's bound when that is less (`svcmgr_defs::emergency::call_bound_ms`). The
 print stops at the first call that fails or once its bound is spent, logs nothing, and deletes both
-SENDs, so svcmgr holds no driver cap between prints. A boot with no serial driver prints nothing.
+SENDs, so svcmgr holds no driver cap between prints. A boot with no serial driver prints nothing;
+the down lines of a kill at `owner` are then logged instead (§ Hung log sink).
 
 ## Hung log sink
 
@@ -735,7 +736,11 @@ while svcmgr was busy counts and moves the deadline. When none did:
    takes logged lines when it still serves, and they are lost when an earlier instance's handover
    released it, in the window of step 3. After a kill at `owner` the instance's own handover may
    have released init-logd, so a log call could go to an endpoint no one drains, and these are the
-   last lines before a critical sink's shutdown: the print lands inside init-logd's last lines only
+   last lines before a critical sink's shutdown. When the print reaches no serial driver (the
+   class or the driver is not resolved within its bound, so no write call is made), svcmgr logs
+   the lines instead, within what the print left of `PRINT_BOUND_MS`, for init-logd to write when
+   it still serves; a print that made a write call, whole or cut short, is not followed by a log
+   (`svcmgr_defs::emergency::log_unprinted`). The print lands inside init-logd's last lines only
    when the hang lies inside the handover
    ([console model](../../../docs/console-model.md#ownership-across-the-boot-lifecycle) § Ownership
    across the boot lifecycle).

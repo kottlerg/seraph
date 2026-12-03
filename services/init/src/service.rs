@@ -2150,8 +2150,10 @@ fn finish_init_reap_handoff(
     // consumed/forwarded usable-RAM prefix (below `mem_reap_floor` —
     // `MemoryAlloc` arenas and the memory caps `finalize_memmgr` already forwarded;
     // memmgr keeps them alive), the firmware read-only caps (RSDP/ACPI/DTB;
-    // owns_memory=false), and the persistent-store cap (owns_memory=false),
-    // which init's reap deletes with its CSpace. The usable-RAM *tail* at or above the floor — free
+    // owns_memory=false), and the persistent-store cap's slot (owns_memory=false):
+    // the terminal `LOGD_SOURCES` round moved the cap to svcmgr, and only a
+    // failed endowment leaves it here, for init's reap to delete with its
+    // CSpace. The usable-RAM *tail* at or above the floor — free
     // memory caps that did not fit the single bootstrap round — IS donated here, so
     // every page of RAM reaches memmgr's pool. Boot-module Memory caps are also
     // included: init is their sole owner once every loader has copied the ELF

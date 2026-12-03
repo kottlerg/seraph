@@ -462,8 +462,10 @@ core of crashme's `worker` mode took 8 s to 12 s on debug builds of both archite
   in [`runtime/ruststd/src/sys/fs/seraph.rs`](../../../runtime/ruststd/src/sys/fs/seraph.rs)). An
   abandoned dump costs at most one page so.
 
-Persistence of the reports through logd's disk and network sinks, and holding a crashed process
-stopped for a debugger, are design intent; not yet implemented
+The reports persist through logd's disk sink, logdisk
+([services/logdisk/README.md](../../../services/logdisk/README.md)). Their persistence through a
+network sink (#1499), and holding a crashed process stopped for a debugger, are design intent; not
+yet implemented
 ([docs/fault-handling.md](../../../docs/fault-handling.md) § Crash Reports).
 
 ---

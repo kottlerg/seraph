@@ -170,6 +170,7 @@ pub fn run(ctx: &Context, args: &CaptureAcpiArgs) -> Result<()>
         smm: false,
         cpus: CPUS,
         threads_per_core: 1,
+        numa_nodes: 1,
         mem_mib: MEM_MIB,
         display: QemuDisplay::Headless,
         gdb: GdbMode::Off,

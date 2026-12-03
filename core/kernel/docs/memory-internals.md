@@ -96,13 +96,17 @@ order's free-list length. Coalescing eliminates long-term fragmentation.
 a bottom-up merge sort over the intrusive links (no buffer), and hands the free memory to its
 caller as maximal contiguous `(base, size)` extents. The extent count therefore follows the
 fragmentation of free RAM, not its amount; a caller capacity too small for it is reported with
-the full count.
+the full count. The drain takes a cut function and cuts each coalesced extent at every boundary it
+names inside the extent (`for_each_piece`), in address order; Phase 7 passes the NUMA range
+boundaries (`numa::next_boundary`), so no drained extent spans two nodes, and a call with no
+boundaries emits the maximal runs.
 
 **Count:** `coalesced_extent_count` returns the number of extents `drain_coalesced` would emit
 without draining: it sorts the free blocks into the same chain, counts the maximal runs, and
 pushes every block back onto the free list of its order, so the same blocks stay free at the same
-orders and the free page count is unchanged. Phase 7 sizes the `InitInfo` region from this count
-before it reserves the region and drains the rest into it
+orders and the free page count is unchanged. It takes the same cut function and cuts each run the
+same way, so the count equals the drain's under any cut. Phase 7 sizes the `InitInfo` region from
+this count before it reserves the region and drains the rest into it
 ([initialization.md](initialization.md) § Phase 7: Capability System).
 
 ### Thread Safety

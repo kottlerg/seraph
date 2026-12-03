@@ -24,8 +24,8 @@ the supervisor-level AIA interrupt controllers (§ AIA Controllers), PCI
 host bridges, the `/cpus` hart IDs (the
 CPU-topology fallback when no ACPI is present), the `/cpus` hart
 capabilities (`timebase-frequency` and the `HART_CAP_*` bits) and the
-boot hart's `mmu-type` claim for paging-mode negotiation. It also
-extracts the `/chosen/rng-seed` boot-entropy fallback and scrubs the
+boot hart's `mmu-type` claim for paging-mode negotiation, and the NUMA topology (§ NUMA
+Topology). It also extracts the `/chosen/rng-seed` boot-entropy fallback and scrubs the
 property in place while the blob is still writable (before
 `ExitBootServices`), since the same blob is later handed to userspace;
 which firmware exposes which entropy source is documented in
@@ -172,6 +172,21 @@ supervisor, so the bootloader reports only the supervisor-level pair, in
   The APLIC does not depend on that check.
 - The aperture seeds are the APLIC's first `reg` window and every `reg`
   window of the IMSIC, whatever the check found.
+
+---
+
+## NUMA Topology
+
+When the firmware gives no ACPI RSDP, the bootloader reads the NUMA topology from the tree: the
+first cell of the `numa-node-id` property of each enabled `/cpus` CPU node (the hart's domain) and
+of each memory node (a `device_type` of `memory`, whose `reg` entries are two address cells and two
+size cells, each a RAM range of that domain). A CPU with no `numa-node-id` has no domain and is on
+node 0; a memory node with none contributes ranges of no domain. The distance from one domain to
+another is the third cell of the first `(from, to, distance)` triplet of the `distance-matrix` of
+the `numa-distance-map-v1` node `/distance-map`, or of the first `(to, from, distance)` one, since
+the binding makes a distance given one way hold both. A tree with no `numa-node-id` gives no
+topology. How the nodes, ranges and distances become `BootInfo.numa` is owned by
+[boot-flow.md](boot-flow.md) § Step 5.
 
 ---
 

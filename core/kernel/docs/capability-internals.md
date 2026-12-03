@@ -211,6 +211,7 @@ input is the index or span, whose value the branch does not fix.
 | `sys_thread_set_priority` | priority level | the run queue the relocate links the thread on | the level is masked below `PRIORITY_MAX + 1` through `mask_index`; a failed bound selects level 0 |
 | `syscall::dispatch` | syscall number | a jump-table entry past the table of the hot or the cold syscalls' `match` | a number at or past `SYSCALL_NR_BOUND` (abi/syscall) is refused, and both `match`es read the number through `mask_index_u64` |
 | `sys_system_info` and `sys_cap_info` dispatch | info kind, or field selector | a jump-table entry past the dispatch's table | a value at or past `SYSTEM_INFO_BOUND` or `CAP_INFO_FIELD_BOUND` is refused, and the dispatch reads it through `mask_index_u64` |
+| `sys_system_info` `CpuNode` and `NodeDistance` | CPU index, or the two node indices | the per-CPU node slab's loads past the slab, and the distance matrix's past the matrix | `numa::cpu_node` reads its entry through `mask_index` below the slab's CPU count, and `numa::distance_in` its cell through `mask_index` below the matrix's length; a failed bound reads CPU 0's entry or the first cell |
 | `sys_system_info` `SchedStages`, in a kernel built with its `sched-stages` feature | stage word | the stage sums' loads past the recorder's array (`sched::stages`) | the word is refused at or past `SCHED_STAGE_COUNT` unless it names a count or the arm, and the stage index is read through `mask_index` below `SCHED_STAGE_COUNT`; a failed bound reads stage 0 |
 
 The sentinels are four statics in `cap/cspace.rs`. `SENTINEL_LEAF` is an all-`Null` `CSpacePage`
@@ -1661,7 +1662,7 @@ specific slot numbers.
 | 8 | 7 | One KernelLog capability carrying Read |
 | 9 | 7 | One PmuControl capability carrying Configure |
 | 10 | 7 | Memory capabilities for boot module images (raw ELF for procmgr, devmgr, etc.) |
-| 11 | 7 | Reclaimable Memory capabilities for bootloader scratch pages (`BootInfo`, descriptor arrays, MMIO aperture array, reclaim-array page, CPU-id pages, transient page-table frames) and the bundle's non-module pages (header + entry table + pad, init ELF source body, inter-module and trailing slack — module bodies are excluded, covered by the boot-module Memory caps above) — one cap per `BootInfo.reclaim_ranges` entry not flagged `RECLAIM_FLAG_LATE` |
+| 11 | 7 | Reclaimable Memory capabilities for bootloader scratch pages (`BootInfo`, descriptor arrays, MMIO aperture array, reclaim-array page, CPU-id pages, NUMA pages, transient page-table frames) and the bundle's non-module pages (header + entry table + pad, init ELF source body, inter-module and trailing slack — module bodies are excluded, covered by the boot-module Memory caps above) — one cap per `BootInfo.reclaim_ranges` entry not flagged `RECLAIM_FLAG_LATE` |
 | 12 | 8 | Late-reclaim Memory capabilities (one per `BootInfo.reclaim_ranges` entry flagged `RECLAIM_FLAG_LATE`: the AP trampoline page) |
 | 13 | 9 | Init's own address space capability |
 | 14 | 9 | Reclaimable Memory capabilities for init's ELF segments |

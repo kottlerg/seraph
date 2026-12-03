@@ -18,7 +18,9 @@
 //! thread's first call and a moved thread's call; the benchmark harnesses read
 //! it around their timed samples (shared/bench/README.md § Idle halts).
 //! `SchedStages` is read here for the answer each build of the kernel gives;
-//! `bench::thread`'s `context_switch_pair` reports its stage means.
+//! `bench::thread`'s `context_switch_pair` reports its stage means. `NodeCount`,
+//! `CpuNode` and `NodeDistance` are read, with their refusals, by
+//! `integration::numa_topology`.
 
 use syscall::{
     MAP_WRITABLE, cap_copy, cap_create_cspace, cap_create_endpoint, cap_create_notification,

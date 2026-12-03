@@ -657,7 +657,9 @@ debug as logd's serial sink writes a line of svcmgr's in its default fields,
 `[<sec>.<usfrac>] <LEVEL> [svcmgr] <message>\r\n`, stamped with the time since boot, in
 `SERIAL_WRITE_BYTES` calls of at most 512 bytes, then a zero-length `SERIAL_WRITE_SENT` barrier,
 so the bytes are on the wire before a power-off. Each call, the query included, is bounded by
-`PRINT_CALL_MS` (1000 ms); the print stops at the first that fails, logs nothing, and deletes both
+`PRINT_CALL_MS` (1000 ms), and the whole print by `PRINT_BOUND_MS` (2000 ms): a call is given
+what is left of the print's bound when that is less (`svcmgr_defs::emergency::call_bound_ms`). The
+print stops at the first call that fails or once its bound is spent, logs nothing, and deletes both
 SENDs, so svcmgr holds no driver cap between prints. A boot with no serial driver prints nothing.
 
 ## Hung log sink
@@ -704,14 +706,18 @@ while svcmgr was busy counts and moves the deadline. When none did:
    prints the lines without the `QUERY_INIT_REAP` query. A `critical = yes` sink then starts the
    graceful shutdown.
 
-**Counting.** A kill is a death, and the protocol gains no rule for it. Each kill takes at most the
-cap, the print's two bounded calls (`PRINT_CALL_MS`), the destroy's bound, and the next create
-(2000 ms, the measured worst rounded up): 19 s. `RESTART_BURST` (3) such kills fit in one
-`RESTART_WINDOW` (60 s), which a host test asserts
-(`sink_watch::restart_burst_kills_fit_in_one_restart_window`), so the fourth death of a hang that
-persists finds the budget spent, and the log sink ends down within four kills, 76 s from the first
-hung instance's `START_PROCESS`, plus at most `LOG_SINK_RETRY_LIMIT` timed retries for each
-restart that waits for memory.
+**Counting.** A kill is a death, and the protocol gains no rule for it. From one hung instance's
+`START_PROCESS` to the next's a kill takes at most the cap, one whole print (`PRINT_BOUND_MS`: the
+report's, which can run past the cap, or the kill's, which is made only when the report was not),
+the destroy's bound, and the next create (2000 ms, the measured worst rounded up): 19 s.
+`RESTART_BURST` (3) such kills fit in one `RESTART_WINDOW` (60 s), which a host test asserts
+(`sink_watch::restart_burst_kills_fit_in_one_restart_window`), so a window a kill opens is spent at
+the fourth death. The window opens at the first restart after the last one passed, so a window the
+restarts before the hang opened can take one kill and pass before the next: a hang that persists
+ends the log sink down within `2 x RESTART_BURST - 1` (5) kills, 95 s from the first hung
+instance's `START_PROCESS`, whatever the budget held when it began, as a host test asserts
+(`sink_watch::a_hang_that_persists_ends_down_within_twice_the_burst_less_one_kills`), plus at most
+`LOG_SINK_RETRY_LIMIT` timed retries for each restart that waits for memory.
 
 **Not covered.** An owner that wedges after its gate opened sends svcmgr no signal; its senders
 fall to their `LOG_CALL_UNANSWERED_TIMEOUT_MS` bound (docs/limits.md).

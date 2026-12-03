@@ -50,10 +50,11 @@ pub const SINK_STEP_BOUND_MS: u64 = 12_000;
 
 /// The longest, in milliseconds, from a log-sink instance's creation to its
 /// gate before svcmgr kills it as hung, however its start advances. Set by
-/// the restart budget: `RESTART_BURST` kills, each this cap, the emergency
-/// print's bound, [`SINK_DESTROY_BOUND_MS`] and the worst create, fit in one
+/// the restart budget: `RESTART_BURST` kills, each this cap, one whole
+/// emergency print (`crate::emergency::PRINT_BOUND_MS`),
+/// [`SINK_DESTROY_BOUND_MS`] and the worst create, fit in one
 /// `RESTART_WINDOW_NS`, so a hang that persists ends the log sink down
-/// (docs/limits.md).
+/// within `2 x RESTART_BURST - 1` kills (docs/limits.md).
 pub const SINK_START_CAP_MS: u64 = 13_000;
 
 /// The bound, in milliseconds, on svcmgr's `DESTROY_PROCESS` of a hung
@@ -1148,23 +1149,88 @@ mod tests
     /// (docs/limits.md, the `SINK_START_CAP_MS` row).
     const WORST_CREATE_MS: u64 = 2_000;
 
+    /// The longest, in milliseconds, from one hung instance's creation to
+    /// the next's: the cap, one whole print (the report's, which can run past
+    /// the cap, or the kill's, made only when the report was not), the
+    /// destroy's bound and the worst create.
+    fn kill_ms() -> u64
+    {
+        SINK_START_CAP_MS
+            + u64::from(crate::emergency::PRINT_BOUND_MS)
+            + u64::from(SINK_DESTROY_BOUND_MS)
+            + WORST_CREATE_MS
+    }
+
     // A hang that persists is ended down by the restart budget only when
     // `RESTART_BURST` kills fit in one window: otherwise the window reopens
     // between kills and the hung instance is restarted for good.
     #[test]
     fn restart_burst_kills_fit_in_one_restart_window()
     {
-        use crate::emergency::PRINT_CALL_MS;
         use restart_budget::{RESTART_BURST, RESTART_WINDOW_NS};
 
-        // The kill's print resolves the driver and makes one call that fails
-        // at worst, each bounded.
-        let print_ms = 2 * u64::from(PRINT_CALL_MS);
-        let per_kill_ms =
-            SINK_START_CAP_MS + print_ms + u64::from(SINK_DESTROY_BOUND_MS) + WORST_CREATE_MS;
+        let kill_ms = kill_ms();
+        assert_eq!(kill_ms, 19_000);
         assert!(
-            u64::from(RESTART_BURST) * per_kill_ms < RESTART_WINDOW_NS / NS_PER_MS,
-            "{RESTART_BURST} x {per_kill_ms} ms"
+            u64::from(RESTART_BURST) * kill_ms < RESTART_WINDOW_NS / NS_PER_MS,
+            "{RESTART_BURST} x {kill_ms} ms"
         );
+    }
+
+    // The budget's window opens at the first restart after the last window
+    // passed, so a window the restarts before the hang opened can take a kill
+    // and pass before the next: a hang that persists then ends down at the
+    // fifth kill, `2 x RESTART_BURST - 1`, and never later, whatever the
+    // budget held when it began and however quickly its kills come.
+    #[test]
+    fn a_hang_that_persists_ends_down_within_twice_the_burst_less_one_kills()
+    {
+        use restart_budget::{RESTART_BURST, RESTART_WINDOW_NS, RestartBudget};
+
+        const S: u64 = 1_000_000_000;
+        let most = 2 * RESTART_BURST - 1;
+        let base = 10 * RESTART_WINDOW_NS;
+        let mut worst = 0;
+        // `first_launch`: the hung instance is a first launch, which charges
+        // nothing and follows no restart. Otherwise its restart is charged at
+        // `base`, after `earlier` restarts charged when the open window
+        // opened.
+        for first_launch in [true, false]
+        {
+            let earliest = if first_launch { 1 } else { RESTART_BURST };
+            for earlier in 0..earliest
+            {
+                for opened_s in 0..=RESTART_WINDOW_NS / S
+                {
+                    for gap in [kill_ms() * NS_PER_MS, kill_ms() * NS_PER_MS / 2, S]
+                    {
+                        let mut budget = RestartBudget::new();
+                        for _ in 0..earlier
+                        {
+                            assert!(budget.try_charge(base - opened_s * S));
+                        }
+                        if !first_launch && !budget.try_charge(base)
+                        {
+                            continue;
+                        }
+                        let mut kills = 0;
+                        let mut now = base;
+                        loop
+                        {
+                            now += gap;
+                            kills += 1;
+                            if !budget.try_charge(now)
+                            {
+                                break;
+                            }
+                            assert!(kills <= most, "restarted past {most} kills");
+                        }
+                        assert!(kills <= most, "{kills} kills");
+                        worst = worst.max(kills);
+                    }
+                }
+            }
+        }
+        assert_eq!(worst, most);
     }
 }

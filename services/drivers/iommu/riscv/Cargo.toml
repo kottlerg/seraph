@@ -33,8 +33,5 @@ driver-binding = { path = "../../../../shared/driver-binding" }
 iommu-store = { path = "../store" }
 mmio = { path = "../../../../shared/mmio" }
 
-[package.metadata.seraph]
-log-lint = true
-
 [lints]
 workspace = true

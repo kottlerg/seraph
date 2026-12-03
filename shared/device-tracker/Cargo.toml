@@ -20,8 +20,5 @@ ipc = { path = "../ipc" }
 syscall = { path = "../syscall" }
 syscall-abi = { path = "../../abi/syscall" }
 
-[package.metadata.seraph]
-log-lint = true
-
 [lints]
 workspace = true

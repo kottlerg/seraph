@@ -21,8 +21,5 @@ syscall-abi = { path = "../../../abi/syscall" }
 # The DMA capability's `DMA_MAP` and `DMA_UNMAP` calls.
 virtio-core = { path = "../virtio/core" }
 
-[package.metadata.seraph]
-log-lint = true
-
 [lints]
 workspace = true

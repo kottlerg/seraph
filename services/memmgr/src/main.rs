@@ -29,7 +29,7 @@ use free_pool::{
     fault_window, leaf_windows, pending_from, region_grants, reserve_pages,
 };
 
-use free_pool::lock::{HoldTimes, Once, SpinGuard, SpinMutex, StripeGuard, Stripes};
+use free_pool::lock::{HoldTimes, Once, SpinRwLock, SpinWriteGuard, StripeGuard, Stripes};
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels};
 use process_abi::{PROCESS_ABI_VERSION, ProcessInfo, StartupInfo, process_info_ref};
 use syscall_abi::{
@@ -411,7 +411,7 @@ const LAYOUT_DEFAULT: ArenaLayout = ArenaLayout {
 // it lives across a release of G ([`release_for`])
 // (services/memmgr/docs/memory-pool.md § Concurrency). The compression worker
 // (`evict.rs`) touches none of it.
-static LEDGER: SpinMutex<MemLedger> = SpinMutex::new(Ledger::new(
+static LEDGER: SpinRwLock<MemLedger> = SpinRwLock::new(Ledger::new(
     MappedSlots {
         layout: LAYOUT_DEFAULT,
     },
@@ -471,7 +471,7 @@ fn hold_ticks() -> u64
 /// the hold, which its release counts ([`HOLDS`]).
 struct Held
 {
-    guard: SpinGuard<'static, MemLedger>,
+    guard: SpinWriteGuard<'static, MemLedger>,
     kind: HoldKind,
     /// [`hold_ticks`] at the take, when the hold is one [`HOLDS`] times.
     taken: Option<u64>,
@@ -533,7 +533,7 @@ impl Drop for Held
 /// recheck ([`recheck_deferred`]).
 fn lock_ledger() -> Held
 {
-    let guard = LEDGER.lock();
+    let guard = LEDGER.write();
     let held = Held {
         guard,
         kind: HoldKind::Other,

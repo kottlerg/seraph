@@ -15,7 +15,7 @@
 //! `cap_delete(server)` → `dealloc_object(Thread)` is the sole path that
 //! releases the orphaned client, by the deferred reply-wake defined in
 //! [thread-lifecycle-and-sleep.md](../../../kernel/docs/thread-lifecycle-and-sleep.md)
-//! § `dealloc_object(Thread)` Drain Protocol (steps 5 and 10) and
+//! § `dealloc_object(Thread)` Drain Protocol (step 10) and
 //! § `BlockedOnReply` Edge — Symmetry Rules (actor 6; implemented in
 //! `core/kernel/src/cap/object.rs`, the Thread arm's `server_reply_wake`). The
 //! server's own `thread_exit` does **not** wake the client — only the dealloc

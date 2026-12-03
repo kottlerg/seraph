@@ -234,6 +234,25 @@ pub enum Watch
     Due,
 }
 
+impl Watch
+{
+    /// The time, in milliseconds, svcmgr gives one of its log calls under this
+    /// watch (`std::os::seraph::with_call_deadline`): what is left to the
+    /// watch's next deadline, 0 once it is due, so no line svcmgr writes to an
+    /// instance whose gate stays closed holds its main loop past the report or
+    /// the kill; `None` when the watch is idle, which bounds nothing.
+    #[must_use]
+    pub const fn call_bound_ms(self) -> Option<u64>
+    {
+        match self
+        {
+            Self::Idle => None,
+            Self::Wait { ms } => Some(ms),
+            Self::Due => Some(0),
+        }
+    }
+}
+
 /// What a deadline that passed owes ([`SinkStart::due`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Due
@@ -281,10 +300,21 @@ pub struct StepTimes
 /// matches.
 pub const OPEN_START: &str = "log sink open: ";
 
+/// The text of an [`OpenLine`] between the service's name and its kind.
+const OPEN_KIND: &str = " kind=";
+
+/// The text of an [`OpenLine`] before its gate time, its last field.
+const OPEN_GATE: &str = " gate=";
+
+/// The unit after a step's time in an [`OpenLine`].
+const OPEN_MS: &str = " ms";
+
 /// svcmgr's line when a log-sink instance's gate opens:
 /// `log sink open: <service> kind=<kind> round=<t> owner=<t> writers=<t>
 /// gate=<t>`, each `<t>` the time from the instance's creation to the step
-/// (`12 ms`), `-` for a step whose bit svcmgr did not read.
+/// (`12 ms`), `-` for a step whose bit svcmgr did not read. svctest's
+/// `logd_reserve` phase reads the gate time back with [`read_open_gate_ms`],
+/// so a reworded line cannot leave that phase matching nothing.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct OpenLine<'a>
 {
@@ -302,7 +332,7 @@ impl fmt::Display for Ms
     {
         match self.0
         {
-            Some(ms) => write!(f, "{ms} ms"),
+            Some(ms) => write!(f, "{ms}{OPEN_MS}"),
             None => f.write_str("-"),
         }
     }
@@ -320,7 +350,7 @@ impl fmt::Display for OpenLine<'_>
         } = self.times;
         write!(
             f,
-            "{OPEN_START}{} kind={} round={} owner={} writers={} gate={}",
+            "{OPEN_START}{}{OPEN_KIND}{} round={} owner={} writers={}{OPEN_GATE}{}",
             self.service,
             self.kind.name(),
             Ms(round_ms),
@@ -329,6 +359,48 @@ impl fmt::Display for OpenLine<'_>
             Ms(gate_ms)
         )
     }
+}
+
+/// The gate time, in milliseconds, of the first [`OpenLine`] for `service`
+/// that `text` holds, wherever in `text` it starts; `None` when it holds
+/// none, or that line's gate reads `-`.
+#[must_use]
+pub fn read_open_gate_ms(text: &[u8], service: &[u8]) -> Option<u64>
+{
+    let start = OPEN_START.as_bytes();
+    let mut rest = text;
+    while let Some(at) = find(rest, start)
+    {
+        rest = rest
+            .get(at.saturating_add(start.len())..)
+            .unwrap_or_default();
+        let Some(fields) = rest
+            .strip_prefix(service)
+            .and_then(|tail| tail.strip_prefix(OPEN_KIND.as_bytes()))
+        else
+        {
+            continue;
+        };
+        let gate = OPEN_GATE.as_bytes();
+        let time = fields.get(find(fields, gate)?.saturating_add(gate.len())..)?;
+        let digits = time.iter().take_while(|b| b.is_ascii_digit()).count();
+        let (ms, unit) = time.split_at_checked(digits)?;
+        if ms.is_empty() || !unit.starts_with(OPEN_MS.as_bytes())
+        {
+            return None;
+        }
+        return ms.iter().try_fold(0u64, |n, &d| {
+            n.checked_mul(10)?
+                .checked_add(u64::from(d.checked_sub(b'0')?))
+        });
+    }
+    None
+}
+
+/// The offset of the first `needle` in `haystack`.
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize>
+{
+    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 /// svcmgr's line when a watched log-sink instance has not opened its gate
@@ -961,6 +1033,50 @@ mod tests
     }
 
     #[test]
+    fn an_open_line_reads_back_its_gate_time_within_a_history_entry()
+    {
+        let line = OpenLine {
+            service: "logd",
+            kind: Kind::Restart,
+            times: StepTimes {
+                round_ms: Some(3),
+                owner_ms: Some(41),
+                writers_ms: Some(45),
+                gate_ms: Some(2699),
+            },
+        };
+        // A history entry may hold the line after other text, another
+        // service's open line among it.
+        let entry = format!("{OPEN_START}logdx kind=restart gate=1 ms; {line}");
+        assert_eq!(read_open_gate_ms(entry.as_bytes(), b"logd"), Some(2699));
+    }
+
+    #[test]
+    fn an_open_line_with_no_gate_read_or_of_another_service_gives_no_time()
+    {
+        let line = |service, gate_ms| {
+            OpenLine {
+                service,
+                kind: Kind::Restart,
+                times: StepTimes {
+                    gate_ms,
+                    ..StepTimes::default()
+                },
+            }
+            .to_string()
+        };
+        assert_eq!(
+            read_open_gate_ms(line("logd", None).as_bytes(), b"logd"),
+            None
+        );
+        assert_eq!(
+            read_open_gate_ms(line("logd2", Some(5)).as_bytes(), b"logd"),
+            None
+        );
+        assert_eq!(read_open_gate_ms(b"log sink not open: logd", b"logd"), None);
+    }
+
+    #[test]
     fn the_not_open_line_names_the_step_and_the_bound()
     {
         let line = NotOpenLine {
@@ -1289,6 +1405,18 @@ mod tests
     // A hang that persists is ended down by the restart budget only when
     // `RESTART_BURST` kills fit in one window: otherwise the window reopens
     // between kills and the hung instance is restarted for good.
+    // svcmgr makes each log call under the watch's next deadline, so none
+    // outlasts the report or the kill: the count below holds whatever svcmgr
+    // logs before the gate.
+    #[test]
+    fn a_log_call_under_the_watch_gets_the_time_left_to_its_deadline()
+    {
+        assert_eq!(Watch::Idle.call_bound_ms(), None);
+        assert_eq!(Watch::Wait { ms: 1 }.call_bound_ms(), Some(1));
+        assert_eq!(Watch::Wait { ms: 7_999 }.call_bound_ms(), Some(7_999));
+        assert_eq!(Watch::Due.call_bound_ms(), Some(0));
+    }
+
     #[test]
     fn restart_burst_kills_fit_in_one_restart_window()
     {

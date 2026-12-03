@@ -550,8 +550,9 @@ own kernel objects, as
 memmgr serves on one receive thread per CPU (§ Receive threads), and every thread reaches the
 same bookkeeping: the ledger (the arena, the free pool, the deferred list, the process index and
 every record), and the state beside it, the eviction and disk-tier state, the pressure level and
-the draw room. All of it sits behind one ledger lock, G, a ticket spin lock that spins without
-yielding (`free_pool::lock::SpinMutex`). A thread takes G for its turn's work and releases it only
+the draw room. All of it sits behind one ledger lock, G, a reader-writer spin lock that spins
+without yielding (`free_pool::lock::SpinRwLock`), and memmgr takes it exclusively alone (below). A
+thread takes G for its turn's work and releases it only
 around a send (a reply sent alone, and the receive that ends the turn, § Receive loop), a demand
 fault's write and map of its run and the unmap that takes a run back (§ Demand faults), and a cache
 refill's split (§ Per-CPU caches); each retake of G starts a new section (§ Receive loop, Sections
@@ -560,6 +561,18 @@ held across a receive, a reply, a wait, a sleep or a yield. A Notification send,
 blocks, is made under G: a limit event, a pressure broadcast, the compression worker's wake.
 Spinning is sound because no two receive threads share a CPU and no thread runs above
 `MEMMGR_PRIORITY`, so G's holder is never preempted by a thread that waits for it.
+
+G's exclusive side is a ticket lock, so exclusive takers are served in the order they arrived, and
+a flag the taker it serves sets before it waits for the shared holds in flight to end. A shared
+taker adds one to its own reader slot, a word alone on its cache line, and then reads the flag;
+finding it set, it takes its mark back and waits for the flag to clear. Both sides write and then
+read in sequentially consistent order, so either the shared taker sees the flag or the exclusive
+taker sees the mark, and no shared hold overlaps an exclusive one; a test runs every interleaving
+of the two protocols to check it. An exclusive take reads each installed slot, and a shared take
+writes only its own. The slots are installed once, under an exclusive hold, so every exclusive
+taker served after the install reads them, and a shared take before it panics; memmgr installs none
+and takes no shared hold, so each of its takes costs the ticket and the flag's two stores.
+A thread that holds G in either mode takes it again in neither.
 
 Per-process exclusion is a stripe: one of `STRIPES` (256) ticket locks
 (`free_pool::lock::Stripes`), picked by a mix of the key of the process a request acts for
@@ -1323,7 +1336,8 @@ background ([Eviction](#eviction), Selection), so write-out to swap brings the d
 the level stays `CRITICAL`. That eviction also serves a held commit overrun, which runs no direct
 reclaim of its own while crashd holds it: while a draw is short every eviction is made for it, so it
 takes any evictable chunk, an uncommitted one lent, but no uncommitted chunk of a process marked
-no-lend, which is not lent, short of a full restore headroom the committed draws leave
+no-lend, which is not lent, nor any uncommitted chunk while no swap slot is registered, short of a
+full restore headroom the committed draws leave
 ([Eviction](#eviction), Lent chunks), one short of cold, one accessed since the last sweep once the
 clock finds no other, never the chunk the held fault backs ([Eviction](#eviction), Selection). When
 a draw finds no page, memmgr

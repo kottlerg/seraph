@@ -40,5 +40,3 @@ restart-budget = { path = "../../../shared/restart-budget" }
 [lints]
 workspace = true
 
-[package.metadata.seraph]
-log-lint = true

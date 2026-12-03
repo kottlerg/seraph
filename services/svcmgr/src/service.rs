@@ -377,12 +377,12 @@ pub fn bootstrap_caps(
                     }
                     Err(DecodeError::VersionMismatch) =>
                     {
-                        std::os::seraph::log!(error: "bootstrap: endowment version mismatch");
+                        crate::log!(error: "bootstrap: endowment version mismatch");
                         return None;
                     }
                     Err(DecodeError::Malformed) =>
                     {
-                        std::os::seraph::log!(error: "bootstrap: malformed endowment CAPS round");
+                        crate::log!(error: "bootstrap: malformed endowment CAPS round");
                         return None;
                     }
                 }
@@ -411,7 +411,7 @@ pub fn bootstrap_caps(
                     {
                         if decoded.is_err()
                         {
-                            std::os::seraph::log!(
+                            crate::log!(
                                 warn: "bootstrap: malformed endowment LOGD_SOURCES round"
                             );
                         }
@@ -426,7 +426,7 @@ pub fn bootstrap_caps(
             {
                 // A round of a kind svcmgr does not know: its caps have no
                 // role here, so release them rather than hold them.
-                std::os::seraph::log!(warn: "bootstrap: unknown endowment kind {other}");
+                crate::log!(warn: "bootstrap: unknown endowment kind {other}");
                 for &cap in round_caps
                 {
                     let _ = syscall::cap_delete(cap);
@@ -461,7 +461,7 @@ fn ingest_substrate(round: &ipc::bootstrap::BootstrapRound, pending: &mut Vec<Pe
     let caps = round.caps.get(..round.cap_count).unwrap_or_default();
     let words = round.data.get(..round.data_words).unwrap_or_default();
     let reject = |why: &str| {
-        std::os::seraph::log!(warn: "bootstrap: substrate round dropped: {why}");
+        crate::log!(warn: "bootstrap: substrate round dropped: {why}");
         for &cap in caps
         {
             let _ = syscall::cap_delete(cap);
@@ -485,7 +485,7 @@ fn ingest_substrate(round: &ipc::bootstrap::BootstrapRound, pending: &mut Vec<Pe
         reject("no memory for a pending registration");
         return;
     };
-    std::os::seraph::log!(debug: "endowed: {name}");
+    crate::log!(debug: "endowed: {name}");
     pending.push(PendingRegistration {
         name,
         thread_cap: substrate.thread,

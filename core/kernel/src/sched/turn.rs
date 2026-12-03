@@ -56,7 +56,8 @@ const LENT: u64 = 1 << 31;
 /// spent under its caller's tag sends the caller to the tail
 /// ([`Returned::RanOut`]); every other reader takes it for no turn. The bit
 /// lies outside [`TURN_TICKS`], so a spent word's [`tag`] is no
-/// [`lender_tag`] and no tag compare-and-swap moves it.
+/// [`lender_tag`] and no tag compare-and-swap moves it but a reply's, which
+/// masks the bit out ([`after_take`]).
 const SPENT: u64 = 1 << 30;
 
 /// The tag a turn taken from the caller of thread id `tid` carries in its
@@ -418,24 +419,15 @@ enum Taker
 /// no tick [spent](SPENT).
 fn after_take(w: u64, held: u64, taker: Taker) -> Option<u64>
 {
-    if tag(w) == held
+    match taker
     {
-        if taker == Taker::Claimant && ticks(w) == 0
+        // The spent bit is masked out of the tag: a reply's one compare
+        // matches the turn and a spent mark alike.
+        Taker::Reply => (w & !(TURN_TICKS | SPENT) == held).then_some(0),
+        Taker::Claimant =>
         {
-            Some(spent_tag(held))
+            (tag(w) == held).then_some(if ticks(w) == 0 { spent_tag(held) } else { 0 })
         }
-        else
-        {
-            Some(0)
-        }
-    }
-    else if taker == Taker::Reply && w == spent_tag(held)
-    {
-        Some(0)
-    }
-    else
-    {
-        None
     }
 }
 

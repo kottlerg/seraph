@@ -13,7 +13,11 @@
 # `restart = on_failure`, `critical = no`.
 #
 # The seeds are the input, framebuffer, and serial class SENDs, each queried
-# with QUERY_DEVICE, and the sessiond.operator SEND, in that order.
+# with QUERY_DEVICE, and the sessiond.operator SEND, in that order. Seeding
+# the serial class makes it a serial client, which svcmgr launches once logd
+# has opened its console writers, so its bytes never reach the UART while
+# init-logd still writes it directly
+# (services/svcmgr/docs/service-definitions.md § Serial clients).
 binary    = /programs/terminal
 priority  = 10
 sched_max = 10

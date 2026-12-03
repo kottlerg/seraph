@@ -11,8 +11,9 @@
 //! of fresh memory by a demand fault and by a grant, the fault path on several
 //! CPUs at once, a copy-on-write break of a memory object's page, the stdio pipe's byte ring, a producer and a consumer
 //! thread handing items through it, console text on the framebuffer,
-//! `std::fs::File` reads and writes, the counter reads' own cost, and the
-//! demand faults per second of one process per CPU faulting at once
+//! `std::fs::File` reads and writes, the counter reads' own cost, the
+//! demand faults per second of one process per CPU faulting at once, and a
+//! dependent read in a demand region as its pages outgrow the TLBs
 //! (services/ubench/README.md § Benchmarks).
 //!
 //! Each benchmark logs its result lines (shared/bench/README.md § Result
@@ -30,6 +31,7 @@ mod harness;
 mod ipc_rt;
 mod pipeline;
 mod shmem_ring;
+mod tlb_reach;
 
 use bench::Counters;
 
@@ -84,7 +86,7 @@ fn setup() -> Result<(Counters, u32), String>
 /// FAIL line.
 fn run_all(counters: &Counters, cpus: u32, fb_class: u64) -> usize
 {
-    let benches: [(&str, &dyn Fn() -> Outcome); 10] = [
+    let benches: [(&str, &dyn Fn() -> Outcome); 11] = [
         ("ipc_rt", &|| ipc_rt::run(counters, cpus)),
         ("fault_fill", &|| fault::fill(counters, cpus)),
         ("fault_scaling", &|| fault::scaling(cpus)),
@@ -95,6 +97,7 @@ fn run_all(counters: &Counters, cpus: u32, fb_class: u64) -> usize
         ("fsbench", &fsbench::run),
         ("empty_window", &|| empty_window::run(counters, cpus)),
         ("fault_rate", &|| fault_rate::run(counters, cpus)),
+        ("tlb_reach", &|| tlb_reach::run(counters, cpus)),
     ];
     let mut failed = 0usize;
     for (name, bench) in benches

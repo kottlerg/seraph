@@ -551,6 +551,13 @@ pub struct RestartCtx
     /// it has the Notification, and memmgr's level as it last read it, which
     /// arms the main loop's retry timer.
     pub memory_waits: core::cell::Cell<MemoryWaits>,
+    /// The Notification the log sink signals once its console writers are
+    /// open, in svcmgr's main wait set, which ends the wait of the serial
+    /// clients (`svcmgr_defs::serial_clients`). svcmgr derives a signal-only
+    /// copy of it into every log-sink bootstrap round
+    /// (`definitions::launch::mint_logd_boot_caps`). `0` when it could not be
+    /// made or added to the wait set; no serial client then waits.
+    pub sink_open_notification: u64,
 }
 
 /// Handle a service death detected via event queue notification.

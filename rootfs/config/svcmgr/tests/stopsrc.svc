@@ -9,7 +9,8 @@
 # stopsrc serves `ipc::stopsrc_labels` on the endpoint of the name it
 # provides: on request it starts one job, a child of its own binary holding
 # memory, which it lists to oomd as a candidate of the program class and
-# destroys on a stop (services/fixtures/service-modes/README.md#stopsrc).
+# destroys on a stop, and a gate it lists after every job and session and refuses to stop while
+# svctest holds it (services/fixtures/service-modes/README.md#stopsrc).
 # `stop_source = program` makes svcmgr list it to a stop-authority holder with a stop-badged SEND on
 # that endpoint; the name is provided `:deny`, so no holder of it can stop
 # the job. `restart = always`: the fixture's EXIT label starts a new instance.

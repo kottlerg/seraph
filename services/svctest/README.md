@@ -664,13 +664,19 @@ session whose leader runs `/tests/fixtures/programs/crashme oom-hold 512`, a job
 the set declares `stopsrc`, the phase first sends the fixture `EXIT`, waits for its restarted
 instance's new nonce, so the source oomd finds started after oomd, and has it start a job of 64
 pages; oomd must then log one `stopped stopsrc-job: ` line before its stop of memhog, and the
-fixture must report the job stopped. When crashd is staged with a stall, a child
-(`/tests/fixtures/programs/crashme oom-touch 1024`) writes the pages of a demand region in turn
-during the fill, and crashd logs the write memmgr declines held, then resumed; the child's `go`
-waits until sessiond lists no candidate, so crashd's hold covers only memhog's stop. The pages
-oomd's last stop freed lie above the reserve until memhog's next top-up takes them back, and the
-child's writes spend them, so one write is always declined. The phase first checks that crashd's
-stall outlasts what oomd takes from the write to memhog's stop: a cooldown. With `OOMD_STOP=no`, it
+fixture must report the job stopped. When crashd is staged with a stall and `stopsrc` is declared,
+a child (`/tests/fixtures/programs/crashme oom-touch 1024`) writes the pages of a demand region in
+turn during the fill, and crashd logs the write memmgr declines held, then resumed. After starting
+stopsrc's job and before the fill, the phase sets stopsrc's gate, which oomd stops after every job
+and session and before every service and fails to stop while it is set, so oomd stops nothing past
+it and logs a failed stop of `stopsrc-gate` at each act. Once sessiond lists no candidate, the
+phase sends the child its `go`, then waits, allocating nothing, for crashd's `held` line for the
+child's badge, and withdraws the gate: oomd's next act stops memhog, and crashd resumes the write.
+The pages oomd's last stop freed lie above the reserve until memhog's next top-up takes them back,
+and the child's writes spend them, so one write is always declined, however late it comes. The
+phase first checks that crashd's stall outlasts what oomd takes from the gate's withdrawal to
+memhog's stop: a cooldown. With crashd staged but `stopsrc` not, the phase skips the held write and
+logs `phase=oom_policy skipped: <stopsrc's recipe> not staged`. With `OOMD_STOP=no`, it
 checks that memhog stays running and the level stays `CRITICAL` past the grace, the cooldown and
 2000 ms, that oomd logged at least one `would stop ` line, which names the operator session while
 one is open, and no stop, and then stops memhog itself through `caps[27]`, by the key svcmgr listed

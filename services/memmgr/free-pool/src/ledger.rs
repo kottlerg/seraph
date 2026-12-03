@@ -3896,24 +3896,35 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// reserve ([`Self::draw_headroom_full`]), so only past that does it free
     /// a page above the floor. A chunk of a record marked no-lend
     /// ([`Self::mark_no_lend`]) is never lent, so its uncommitted eviction
-    /// opens the room only past that, short draw or not.
+    /// opens the room only past that, short draw or not, and so does any
+    /// uncommitted eviction while no swap slot is registered, when nothing is
+    /// lent ([`Self::lends`]).
     #[must_use]
     pub fn evicting_opens(&self, rec: NodeIdx, reg: NodeIdx, pool_total: u64) -> bool
     {
-        (self.short.latched() && !self.no_lend(rec))
+        (self.short.latched() && self.overcommits() && !self.no_lend(rec))
             || self.is_committed(reg)
             || self.draw_headroom_full(pool_total)
     }
 
     /// Whether an eviction of a chunk of region `reg` of `rec` in a pool of
     /// `pool_total` pages, made for a committed draw that found too few,
-    /// lends it ([`Ledger::begin_evict`]): the region is uncommitted, the
+    /// lends it ([`Ledger::begin_evict`]): a swap service has registered
+    /// swap slots ([`Self::overcommits`]), the region is uncommitted, the
     /// record is not marked no-lend ([`Self::mark_no_lend`]), and the
-    /// headroom the committed draws leave is short of the reserve.
+    /// headroom the committed draws leave is short of the reserve. With no
+    /// slot registered a committed draw reads no floor ([`Self::draw_room`]),
+    /// so a loan would open it nothing, and a lent chunk's restore, a
+    /// committed draw, would take any free page, the reserve's and those
+    /// `promised` holds for the committed regions included; a registration is
+    /// never withdrawn, so no chunk is lent while none is registered.
     #[must_use]
     pub fn lends(&self, rec: NodeIdx, reg: NodeIdx, pool_total: u64) -> bool
     {
-        !self.is_committed(reg) && !self.no_lend(rec) && !self.draw_headroom_full(pool_total)
+        self.overcommits()
+            && !self.is_committed(reg)
+            && !self.no_lend(rec)
+            && !self.draw_headroom_full(pool_total)
     }
 
     /// Whether the record `rec` is marked no-lend ([`Self::mark_no_lend`]);
@@ -7872,6 +7883,31 @@ mod tests
         l.finish_evict(rec, reg, va, job, &store, pool_all).unwrap();
         assert_eq!(l.chunk_at(reg, va).is_lent(), evicting.is_lent());
         evicting.is_lent()
+    }
+
+    // Defect guarded: with no swap slot registered, an eviction for a short
+    // committed draw lent its uncommitted chunk, whose restore, a committed
+    // draw, then took any free page, the reserve's and `promised`'s included.
+    #[test]
+    fn no_chunk_is_lent_while_no_swap_slot_is_registered()
+    {
+        let total = 4096;
+        let mut l = roomy_ledger(total);
+        let rec = l.insert_process(1, NodeSpec::TOP).unwrap();
+        let open = l
+            .add_region(rec, region(BASE, 2 * CHUNK), Commit::Uncommitted)
+            .unwrap();
+        back_whole(&mut l, rec, open, 0);
+        back_whole(&mut l, rec, open, 1);
+        l.note_short_draw(None);
+        assert!(!l.overcommits());
+        assert!(!l.lends(rec, open, total) && !l.evicting_opens(rec, open, total));
+        assert!(!evict_for_draw(&mut l, rec, open, 0, 1, 0, total));
+        assert_eq!(l.lent_pages(), 0);
+        // Once a swap service registers slots, the same eviction lends.
+        register_slots(&mut l, total);
+        assert!(l.lends(rec, open, total) && l.evicting_opens(rec, open, total));
+        assert!(evict_for_draw(&mut l, rec, open, 1, 2, 0, total));
     }
 
     // Defect guarded: with a committed draw short, nothing swapped and only

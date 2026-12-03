@@ -947,7 +947,8 @@ pub const FILL_CHUNKS: u64 = 4;
 pub const MARK_CHECKPOINT: u64 = 37;
 
 /// procmgr only: mark a process no-lend, when it declares itself
-/// undebuggable (`procmgr_labels::DECLARE_NO_DEBUG`). From then on no
+/// undebuggable (`procmgr_labels::DECLARE_NO_DEBUG`) or is restored from a
+/// checkpoint that declared it (`procmgr_labels::CREATE_RESTORE`). From then on no
 /// eviction lends a chunk of the process to a short committed draw, and each
 /// chunk of it lent already is lent no more, so a restore of its chunks
 /// draws on the restore headroom and is never declined with code 11, which

@@ -934,7 +934,9 @@ format, the contract the host-side symbolizer reads, in
   outcome it has with no handler bound, and the kernel's `fault unhandled` and `USERSPACE FAULT`
   lines are its only report. So memmgr lends none of a declared process's chunks to a committed
   draw, whose restore it would decline with code 11 for the crash service to hold: procmgr marks
-  the process at the declaration, before it unbinds it, and a mark that fails fails the declaration
+  the process at the declaration, before it unbinds it, and a mark that fails fails the declaration;
+  procmgr marks a restore of a checkpoint that declared it before its entry exists, a failed mark
+  failing the create
   ([memmgr Memory Pool](../services/memmgr/docs/memory-pool.md#eviction) § Eviction, Lent
   chunks). Any process may declare itself so; the declaration affects the declarer alone and is
   one-way. The serial and framebuffer drivers do not declare: logd writes

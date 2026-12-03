@@ -1289,10 +1289,11 @@ than an attachment's ([Memory objects](#memory-objects)), are evictable, and A c
 (every slot taken, writes of partly backed chunks) with the pool still short of `promised`
 ([Eviction](#eviction), Committed pages): evicting one returns its runs to the pool and adds its
 pages to `promised` again, since its restore draws from `promised` as its first touch did. A
-committed draw, a fault in a committed region or a restore of a committed or lent chunk, takes any
-free page while no swap slot is registered; while one is, it takes only the pages above the
-committed draws' floor for a node outside the reserve: the reserve and the restore headroom of the
-swapped uncommitted chunks not lent, at most the growth floor ([Eviction](#eviction), Lent chunks).
+committed draw, a fault in a committed region or a restore of a committed chunk, takes any free
+page while no swap slot is registered, when no chunk is lent either ([Eviction](#eviction), Lent
+chunks); while one is, it takes only the pages above the committed draws' floor for a node outside
+the reserve, a lent chunk's restore too: the reserve and the restore headroom of the swapped
+uncommitted chunks not lent, at most the growth floor (Lent chunks).
 It takes any for a reserve node. That holds whether or not the free pool covers `promised`, since
 the allowance lets admission leave fewer free frames than `promised` and the floor, and the frames
 that cover `promised` can then be the reserve's and the restore headroom's. That is the draw room,
@@ -1680,9 +1681,9 @@ swap free. A short draw's commitment was admitted against the allowance, which c
 committed chunk's eviction takes, and a job slot is free, so taking a chunk accessed since the last
 sweep there breaks no promise and costs that chunk one restore fault, a lent chunk's a committed
 draw. The victims a slice finds and
-posts no job for are kept, a bounded number, for direct reclaim; when the list is full, one whose
-eviction frees a page above the growth floor while memmgr evicts for frames takes the place of one
-whose eviction does not; at `CRITICAL` a slice finds the chunks with no accessed page in one sweep.
+posts no job for are kept, a bounded number, for direct reclaim, each in a free entry of the list,
+and a victim found while the list is full is not kept; at `CRITICAL` a slice finds the chunks with
+no accessed page in one sweep.
 A slice ends at the end of a pass, or at a stop as above, so no pass ages a chunk twice. The granule
 is the chunk: one unmap and one restore fault per chunk, over every run on its run list.
 
@@ -1779,12 +1780,15 @@ threshold stays above `CRITICAL`'s. `QUERY_POOL_STATUS` reports `R + H` as `grow
 ([ipc-interface.md](ipc-interface.md) § Label 6). The computation is the host-tested `free-pool`
 function `budget::growth_floor`.
 
-**Lent chunks.** While a committed draw is short, eviction is made for it (Selection, Direct
-reclaim, above), and an eviction of an uncommitted chunk made then lends the chunk to the committed
-draws while their restore headroom `H_d = min(U_s - lent, R)` is short of R, with `U_s` the
-swapped pages of uncommitted regions (`swapped - committed_swapped`) and `lent` those of the lent
-chunks. A lent chunk counts in H as any uncommitted chunk does, so growth's floor stays `R + H` and
-a lent eviction gives growth no more than another gives it. The committed draws read the floor `R +
+**Lent chunks.** While a swap service has registered swap slots and a committed draw is short,
+eviction is made for it (Selection, Direct reclaim, above), and an eviction of an uncommitted chunk
+made then lends the chunk to the committed draws while their restore headroom
+`H_d = min(U_s - lent, R)` is short of R, with `U_s` the swapped pages of uncommitted regions
+(`swapped - committed_swapped`) and `lent` those of the lent chunks. With no slot registered a
+committed draw reads no floor, so a loan would open it nothing, and none is made; a registration is
+never withdrawn, so a lent chunk's restore always reads the draw room above a floor. A lent chunk
+counts in H as any uncommitted chunk does, so growth's floor stays `R + H` and a lent eviction
+gives growth no more than another gives it. The committed draws read the floor `R +
 H_d`, at most the growth floor, which leaves the lent pages out, so a lent eviction opens the draw
 room by the pages it frees, its backed pages less its store pages. Lending goes on past `H = R`
 while `H_d < R`; once `H_d` reaches R an uncommitted chunk's eviction frees pages above both floors,
@@ -1792,7 +1796,8 @@ and none is lent. No chunk of a process that declared itself undebuggable is len
 decline of a lent chunk's restore is held by the crash service, which no fault of such a process
 reaches ([docs/fault-handling.md](../../../docs/fault-handling.md) § Crash Reports, Uncovered
 processes), so procmgr marks its record no-lend at the declaration, before it removes the crash
-binding (`MARK_NO_LEND`, [ipc-interface.md](ipc-interface.md) § Label 38). The mark unlends each
+binding, and at the restore of a checkpoint that declared it, before its entry is inserted
+(`MARK_NO_LEND`, [ipc-interface.md](ipc-interface.md) § Label 38). The mark unlends each
 chunk of the record lent already, so its pages count in `H_d` again and its restore draws on H;
 an uncommitted eviction of a marked record's chunk opens the draw room only once `H_d` reaches R,
 short draw or not. A lent chunk's restore is a committed draw: it reads the draw room above `R +

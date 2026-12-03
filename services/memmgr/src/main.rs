@@ -2799,7 +2799,8 @@ const MAKE_PRIVATE_VISITS: u32 = 1024;
 /// `MARK_NO_LEND`, procmgr only: mark the process named by its memmgr badge
 /// in `data[0]` no-lend, unlending each chunk of it lent already
 /// ([`free_pool::Ledger::mark_no_lend`]). procmgr sends it when the process
-/// declares itself undebuggable, before it removes the crash binding
+/// declares itself undebuggable, before it removes the crash binding, and
+/// when it restores one whose checkpoint declared it
 /// (`services/memmgr/docs/ipc-interface.md` § Label 38: `MARK_NO_LEND`).
 fn handle_mark_no_lend(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer, procmgr_badge: u64)
 {

@@ -199,8 +199,9 @@ The full memmgr IPC specification is in
   of chunks of the caller's own regions with copies of an object's pages, as write faults would
 - `MARK_CHECKPOINT(object_handle, account)` — mark an object sealed on the account as a
   checkpoint (procmgr-only)
-- `MARK_NO_LEND(badge)` — mark a process no-lend when it declares itself undebuggable, so no
-  chunk of it is lent to a committed draw (procmgr-only)
+- `MARK_NO_LEND(badge)` — mark a process no-lend when it declares itself undebuggable, or is
+  restored from a checkpoint that declared it, so no chunk of it is lent to a committed draw
+  (procmgr-only)
 - `MAKE_PRIVATE(badge, va, len) → reached` — give each page of a range of a process's attachments
   that maps its origin a copy of its own, for a debugger (procmgr-only)
 - `CAPTURE_CHUNKS(badge, cursor, end, flags, offset, pages…) → cursor, written, need, descriptors`

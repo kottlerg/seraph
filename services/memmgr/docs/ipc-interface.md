@@ -1935,7 +1935,9 @@ Mark a process no-lend. Privilege: procmgr-only.
 
 procmgr sends it when the process declares itself undebuggable, before it removes the process's
 crash binding ([procmgr IPC Interface](../../procmgr/docs/ipc-interface.md) § Label 21:
-`DECLARE_NO_DEBUG`). From then on no eviction lends a chunk of the process to a short committed
+`DECLARE_NO_DEBUG`), and when it restores a process whose checkpoint declared it, before the
+process's entry is inserted ([docs/checkpoint-restore.md](../../../docs/checkpoint-restore.md)
+§ Restore creation). From then on no eviction lends a chunk of the process to a short committed
 draw, and each chunk of it lent already is lent no more, its pages leaving the lent count
 (`QUERY_POOL_STATUS` `data[30]`), so the restore of any of its chunks draws on the restore
 headroom and is never a lent chunk's restore, which memmgr declines with code 11 while the draw room

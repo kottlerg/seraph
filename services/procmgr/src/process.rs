@@ -3388,6 +3388,20 @@ pub fn create_process_from_bytes(
         )
     }?;
 
+    // A restored child its checkpoint declared undebuggable is marked no-lend
+    // before its entry's insert, as `DECLARE_NO_DEBUG` marks a declarer
+    // (`mark_no_lend`): no crash service holds memmgr's code-11 decline of a
+    // lent chunk's restore for it (docs/checkpoint-restore.md § Restore
+    // creation). The guards release every resource on a failed mark.
+    if restore.is_some_and(|source| {
+        source.layout().checkpoint.declarations & ipc::procmgr_snapshot::CHECKPOINT_NO_DEBUG != 0
+    }) && mark_no_lend(universals.self_memmgr_ep, universals.memmgr_badge, ipc_buf)
+        != procmgr_errors::SUCCESS
+    {
+        std::os::seraph::log!(warn: "restore refused: no-lend mark of a declared process failed");
+        return Err(procmgr_errors::OUT_OF_MEMORY);
+    }
+
     // The guards stay armed across `finalize_creation`, so its failure
     // releases every resource; on success the table entry owns them.
     let result = finalize_creation(
@@ -4284,7 +4298,8 @@ pub fn make_resident(
 /// (`memmgr_labels::MARK_NO_LEND`), so no eviction lends a chunk of it to a
 /// short committed draw and none of it stays lent: memmgr declines the
 /// restore of a lent chunk with code 11, which no crash service holds for a
-/// process that declared itself undebuggable. Returns `SUCCESS`,
+/// process that declared itself undebuggable, at its declaration and at the
+/// restore of a checkpoint that declared it. Returns `SUCCESS`,
 /// `INVALID_BADGE` when memmgr holds no record of the badge, and
 /// `OUT_OF_MEMORY` when the call failed or memmgr refused it otherwise.
 pub fn mark_no_lend(memmgr_ep: u64, memmgr_badge: u64, ipc_buf: *mut u64) -> u64

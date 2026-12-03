@@ -233,7 +233,11 @@ The restored process is then created as any other, with three differences:
 - **Entry.** procmgr starts the main thread at the image's entry with the checkpoint's restore stack
   pointer, the TLS base of the checkpoint's TLS block, and the new `ProcessInfo` page, whose restore
   word is set. The new entry holds the checkpoint's declarations from its insert into the table,
-  so no debugger reaches a process its checkpoint declared undebuggable. A restore whose pager
+  so no debugger reaches a process its checkpoint declared undebuggable. Before that insert procmgr
+  has memmgr mark such a process no-lend, as at its declaration, so none of its chunks is lent to a
+  committed draw (`MARK_NO_LEND`,
+  [memmgr IPC Interface](../services/memmgr/docs/ipc-interface.md) § Label 38), and a mark that
+  fails fails the create with `OUT_OF_MEMORY`. A restore whose pager
   binding does not take is refused with `OUT_OF_MEMORY`, since only the faults memmgr serves back
   the regions made again from the snapshot.
 

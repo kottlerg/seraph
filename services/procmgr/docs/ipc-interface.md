@@ -266,10 +266,12 @@ is a complete checkpoint's whose executable runs lie in the image's executable s
 loads the image at the checkpoint's load bias and its bootstrap surfaces at the checkpoint's
 addresses, gives the child the checkpoint's argv and env and the bytes of its writable segments,
 stack and TLS block, private when the checkpoint declares its image private, applies its
-declarations, and sets `ProcessInfo.restore_sp` to its restore stack pointer. Once the child exists
-it makes every region of the checkpoint again on the child's memmgr record and backs each page the
-checkpoint holds bytes of (`REGISTER_REGION`, `ATTACH_OBJECT` of the zero object, `FILL_REGION` on a
-copy of the child's memmgr SEND), charged to the child; a refusal there destroys the child and fails
+declarations, having memmgr mark a child declared undebuggable no-lend first as Label 21 does (a
+failed mark failing the create with `OUT_OF_MEMORY`), and sets `ProcessInfo.restore_sp` to its
+restore stack pointer. Once the child exists it makes every region of the checkpoint again on the
+child's memmgr record and backs each page the checkpoint holds bytes of (`REGISTER_REGION`,
+`ATTACH_OBJECT` of the zero object, `FILL_REGION` on a copy of the child's memmgr SEND), charged to
+the child; a refusal there destroys the child and fails
 the create with memmgr's code. procmgr deletes its copy of the handle on every path. A request that
 sets the flag with `CREATE_ARGV_ENV`, `CREATE_PINNED`, `CREATE_PHYS_ACCESS` or `CREATE_DMA_HOLD` is
 refused `INVALID_ARGUMENT` before any resource is acquired, as is one whose handle memmgr takes for

@@ -884,13 +884,14 @@ The reply's label is its status:
   covered, nor is one refused `WINDOW_FULL` and not yet sent again, nor one sent after. Such a
   line races the power-off however the barrier is built.
 - **Orderly end.** A request with `ORDERLY` (`ipc::log_flush::Flush::OrderlyEnd`) also clears logd's
-  persistent store before it is answered, so the next boot shows no line of a boot that ended as
-  it was asked to ([sinks.md](sinks.md) § Persistent store, The orderly end); logd clears it once
-  per instance and writes nothing more of the boot to it, so a request asked again finds it
-  cleared. pwrmgr sets the flag before the power-off or reset a `SHUTDOWN` or `REBOOT` request or
-  the power button orders, and acpid before a write that pwrmgr's request marks orderly
-  (`acpid_labels::END_ORDERLY` in `data[2]`); pwrmgr's power-off on a core service's death, and
-  every other holder's flush, set none, so the ring keeps the lines that led to them.
+  persistent store before it is answered, so the next boot shows no line of a boot that ended as it
+  was asked to ([sinks.md](sinks.md) § Persistent store, The orderly end); logd clears it on the
+  first such request after its start or after a `RESUME`, and writes nothing more of the boot to it
+  until a `RESUME` reopens it, so a request asked again finds it cleared and an orderly end after a
+  resume clears it again. pwrmgr sets the flag before the power-off or reset a `SHUTDOWN` or
+  `REBOOT` request or the power button orders, and acpid before a write that pwrmgr's request marks
+  orderly (`acpid_labels::END_ORDERLY` in `data[2]`); pwrmgr's power-off on a core service's death,
+  and every other holder's flush, set none, so the ring keeps the lines that led to them.
 - **Resume.** A request with `RESUME` (`ipc::log_flush::Flush::Resume`) says that the orderly end
   did not happen: the power-off or reset returned. logd reopens its persistent store and writes the
   entries its history holds to it again before it answers, so a failure that follows is kept for

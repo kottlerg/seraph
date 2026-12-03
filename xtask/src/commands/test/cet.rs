@@ -650,10 +650,7 @@ mod tests
                     qemu-system-x86_64: Host doesn't support requested features\n";
         assert!(refusal(qemu).unwrap().contains("cet-ss"));
         assert_eq!(refusal("qemu-system-x86_64: some other warning"), None);
-        let off = lines(
-            "kernel: tagged-tlb ok\nkernel: syscall ok\n[0.1] ktest: starting\n[ktest] ALL TESTS \
-             PASSED",
-        );
+        let off = lines("[0.1] ktest: starting\n[ktest] ALL TESTS PASSED");
         let err = check_ktest(&off).unwrap_err().to_string();
         assert!(err.contains("CET_SS"), "{err}");
     }
@@ -665,7 +662,8 @@ mod tests
     fn a_retpoline_selection_is_named_as_the_cause()
     {
         let off = lines(
-            "kernel: shadow stacks: off, CET_SS reported but the retpoline sequence is selected
+            "[    1.000000] INFO   [kernel] shadow stacks: off, CET_SS reported but the \
+                retpoline sequence is selected
              [0.1] ktest: starting
 [ktest] ALL TESTS PASSED",
         );
@@ -683,12 +681,17 @@ mod tests
     #[test]
     fn ktest_passes_only_on_shadow_stacks_and_its_pass_marker()
     {
-        let on = lines("kernel: shadow stacks: on\n[1.0] [ktest] ALL TESTS PASSED");
+        let on = lines(
+            "[    1.000000] INFO   [kernel] shadow stacks: on\n[1.0] [ktest] ALL TESTS PASSED",
+        );
         check_ktest(&on).unwrap();
-        let failed = lines("kernel: shadow stacks: on\n[1.0] [ktest] SOME TESTS FAILED");
+        let failed = lines(
+            "[    1.000000] INFO   [kernel] shadow stacks: on\n[1.0] [ktest] SOME TESTS FAILED",
+        );
         check_ktest(&failed).unwrap_err();
         let fault = lines(
-            "kernel: shadow stacks: on\nkernel: KERNEL EXCEPTION: cpu=2 cause=#CP control \
+            "[    1.000000] INFO   [kernel] shadow stacks: on\n[    1.000000] EMERG  [kernel] \
+                KERNEL EXCEPTION: cpu=2 cause=#CP control \
              protection (vec=21 err=0x4)",
         );
         check_ktest(&fault).unwrap_err();
@@ -704,15 +707,21 @@ mod tests
     #[test]
     fn only_a_near_return_cp_inside_dispatch_passes()
     {
-        let cp = "kernel: KERNEL EXCEPTION: cpu=1 cause=#CP control protection (vec=21 err=0x1)";
-        let inside = "kernel:   rip=0xffffffffc7631460  cr2=0x0000000000000000".to_owned();
-        let outside = "kernel:   rip=0xffffffffc7631462  cr2=0x0000000000000000".to_owned();
+        let cp = "[    1.000000] EMERG  [kernel] KERNEL EXCEPTION: cpu=1 cause=#CP control \
+            protection (vec=21 err=0x1)";
+        let inside =
+            "[    1.000000] EMERG  [kernel]   rip=0xffffffffc7631460  cr2=0x0000000000000000"
+                .to_owned();
+        let outside =
+            "[    1.000000] EMERG  [kernel]   rip=0xffffffffc7631462  cr2=0x0000000000000000"
+                .to_owned();
         check_fault(Some(cp), Some(&inside), DISPATCH).unwrap();
         check_fault(Some(cp), Some(&outside), DISPATCH).unwrap_err();
-        let gp = "kernel: KERNEL EXCEPTION: cpu=1 cause=#GP general protection (vec=13 err=0x0)";
+        let gp = "[    1.000000] EMERG  [kernel] KERNEL EXCEPTION: cpu=1 cause=#GP general \
+            protection (vec=13 err=0x0)";
         check_fault(Some(gp), Some(&inside), DISPATCH).unwrap_err();
-        let rstorssp =
-            "kernel: KERNEL EXCEPTION: cpu=1 cause=#CP control protection (vec=21 err=0x4)";
+        let rstorssp = "[    1.000000] EMERG  [kernel] KERNEL EXCEPTION: cpu=1 cause=#CP control \
+            protection (vec=21 err=0x4)";
         check_fault(Some(rstorssp), Some(&inside), DISPATCH).unwrap_err();
         check_fault(Some(cp), None, DISPATCH).unwrap_err();
     }
@@ -721,25 +730,33 @@ mod tests
     fn the_started_boot_gives_the_slide_once_shadow_stacks_are_on()
     {
         let started = lines(
-            "kernel: kaslr: slide=0x47600000 image_base=0xffffffffc7600000\nkernel: shadow \
+            "[    1.000000] INFO   [kernel] kaslr: slide=0x47600000 \
+                image_base=0xffffffffc7600000\n[    1.000000] INFO   [kernel] shadow \
              stacks: on\n[0.17] ktest: starting",
         );
         assert_eq!(check_started(&started).unwrap(), 0x4760_0000);
-        let off = lines("kernel: kaslr: slide=0x47600000 image\n[0.17] ktest: starting");
+        let off = lines(
+            "[    1.000000] INFO   [kernel] kaslr: slide=0x47600000 image\n[0.17] ktest: starting",
+        );
         check_started(&off).unwrap_err();
         let faulted = lines(
-            "kernel: kaslr: slide=0x0 i\nkernel: shadow stacks: on\nkernel: KERNEL EXCEPTION: x",
+            "[    1.000000] INFO   [kernel] kaslr: slide=0x0 i\n[    1.000000] INFO   [kernel] \
+                shadow stacks: on\n[    1.000000] EMERG  [kernel] KERNEL EXCEPTION: x",
         );
         check_started(&faulted).unwrap_err();
     }
 
-    const LOST: &str = "kernel:   cet: s_cet=0x0  int_ssp_table=0x0000000000000000  \
+    const LOST: &str = "[    1.000000] EMERG  [kernel]   cet: \
+        s_cet=0x0  int_ssp_table=0x0000000000000000  \
                         pl0_ssp=0x0000000000000000";
-    const HEALTHY: &str = "kernel:   cet: s_cet=0x1  int_ssp_table=0xffffffffc7a41000  \
+    const HEALTHY: &str = "[    1.000000] EMERG  [kernel]   cet: \
+        s_cet=0x1  int_ssp_table=0xffffffffc7a41000  \
                            pl0_ssp=0x0000000000000000";
-    const KERNEL_LEFT_OFF: &str = "kernel:   cet: s_cet=0x0  int_ssp_table=0xffffffffc7a41000  \
+    const KERNEL_LEFT_OFF: &str = "[    1.000000] EMERG  [kernel]   cet: \
+        s_cet=0x0  int_ssp_table=0xffffffffc7a41000  \
                                    pl0_ssp=0x0000000000000000";
-    const UD: &str = "kernel: KERNEL EXCEPTION: cpu=3 cause=#UD invalid opcode (vec=6 err=0x0)";
+    const UD: &str = "[    1.000000] EMERG  [kernel] KERNEL EXCEPTION: cpu=3 cause=#UD invalid \
+        opcode (vec=6 err=0x0)";
 
     // The defect caught: a kernel fault taken for the host's loss of the
     // guest's CET state, so a kernel bug counts as inconclusive. Only the
@@ -748,11 +765,16 @@ mod tests
     #[test]
     fn only_cleared_s_cet_and_table_is_the_hosts_loss()
     {
-        let report = |cet: &str| lines(&format!("{UD}\nkernel:   rip=0x1  cr2=0x0\n{cet}"));
+        let report = |cet: &str| {
+            lines(&format!(
+                "{UD}\n[    1.000000] EMERG  [kernel]   rip=0x1  cr2=0x0\n{cet}"
+            ))
+        };
         assert!(lost_cet_state(&report(LOST)));
         assert!(!lost_cet_state(&report(HEALTHY)));
         assert!(!lost_cet_state(&report(KERNEL_LEFT_OFF)));
-        let table_only = "kernel:   cet: s_cet=0x1  int_ssp_table=0x0000000000000000  pl0_ssp=0x0";
+        let table_only = "[    1.000000] EMERG  [kernel]   cet: \
+            s_cet=0x1  int_ssp_table=0x0000000000000000  pl0_ssp=0x0";
         assert!(!lost_cet_state(&report(table_only)));
         // No CET line: CR4.CET was clear, or the report did not arrive.
         assert!(!lost_cet_state(&lines(UD)));
@@ -763,7 +785,8 @@ mod tests
         assert!(lost_cet_state(&lines(&format!(
             "{UD}\n{LOST}\n{UD}\n{LOST}"
         ))));
-        let unreadable = "kernel:   cet: s_cet=zz  int_ssp_table=0x0  pl0_ssp=0x0";
+        let unreadable =
+            "[    1.000000] EMERG  [kernel]   cet: s_cet=zz  int_ssp_table=0x0  pl0_ssp=0x0";
         assert!(!lost_cet_state(&report(unreadable)));
     }
 

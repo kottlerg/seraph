@@ -351,7 +351,7 @@ impl Report for OverflowReport<'_>
     fn line(&mut self)
     {
         crate::kprintln_nmi!(
-            "watchdog: cpu{} hardlocked (last={} now={})",
+            critical: "watchdog: cpu{} hardlocked (last={} now={})",
             self.cpu,
             self.heartbeat,
             self.now
@@ -439,15 +439,15 @@ impl NotArmed
     }
 }
 
-/// A firmware error code in hexadecimal, its sign kept: `-0x2`.
+/// A firmware error code in the form its definition gives it, a signed
+/// decimal (an SBI error, `-2`; docs/coding-standards.md § Log Messages).
 struct ErrorCode(i64);
 
 impl core::fmt::Display for ErrorCode
 {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
     {
-        let sign = if self.0 < 0 { "-" } else { "" };
-        write!(f, "{sign}{:#x}", self.0.unsigned_abs())
+        write!(f, "{}", self.0)
     }
 }
 
@@ -519,19 +519,19 @@ pub(crate) fn log_arming(boot: bool, cpu: u32, outcome: Result<u64, NotArmed>)
         {}
         Err(e) if boot && e.error == 0 =>
         {
-            crate::kprintln!("hardlockup: not armed reason={}", e.reason);
+            crate::kprintln!(warn: "hardlockup: not armed reason={}", e.reason);
         }
         Err(e) if boot => crate::kprintln!(
-            "hardlockup: not armed reason={} error={}",
+            warn: "hardlockup: not armed reason={} error={}",
             e.reason,
             ErrorCode(e.error)
         ),
         Err(e) if e.error == 0 =>
         {
-            crate::kprintln!("hardlockup: cpu{} not armed reason={}", cpu, e.reason);
+            crate::kprintln!(warn: "hardlockup: cpu{} not armed reason={}", cpu, e.reason);
         }
         Err(e) => crate::kprintln!(
-            "hardlockup: cpu{} not armed reason={} error={}",
+            warn: "hardlockup: cpu{} not armed reason={} error={}",
             cpu,
             e.reason,
             ErrorCode(e.error)
@@ -701,15 +701,16 @@ mod tests
         assert_eq!(rate(0, 10, 10), Some(0));
     }
 
-    // Defect caught: an SBI error printed in two's complement or decimal,
-    // against docs/coding-standards.md § Log Messages.
+    // Defect caught: an SBI error printed in two's complement or hexadecimal,
+    // not in the signed decimal its definition gives it, against
+    // docs/coding-standards.md § Log Messages.
     #[test]
-    fn an_error_code_prints_in_signed_hexadecimal()
+    fn an_error_code_prints_in_signed_decimal()
     {
         extern crate std;
         use std::format;
-        assert_eq!(format!("{}", ErrorCode(-2)), "-0x2");
-        assert_eq!(format!("{}", ErrorCode(0x10)), "0x10");
-        assert_eq!(format!("{}", ErrorCode(i64::MIN)), "-0x8000000000000000");
+        assert_eq!(format!("{}", ErrorCode(-2)), "-2");
+        assert_eq!(format!("{}", ErrorCode(0x10)), "16");
+        assert_eq!(format!("{}", ErrorCode(i64::MIN)), "-9223372036854775808");
     }
 }

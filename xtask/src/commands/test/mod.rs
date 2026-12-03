@@ -16,6 +16,7 @@ mod hotplug;
 mod kaslr;
 mod lanes;
 mod pstore;
+mod pstore_logd;
 mod rollback;
 mod secureboot;
 mod shutdown;

@@ -689,7 +689,7 @@ pub(crate) unsafe fn truncate_dead_link(owner: SlotId, dead: SlotId, context: &s
 {
     #[cfg(not(test))]
     crate::kprintln!(
-        "cap: dead derivation link (cspace {} slot {}) in {}; truncating",
+        warn: "cap: dead derivation link truncated, cspace={} slot={} context={}",
         dead.cspace_id,
         dead.index.get(),
         context

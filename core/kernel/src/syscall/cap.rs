@@ -2127,14 +2127,14 @@ fn log_self_cap_delete_refused(tcb: *mut crate::sched::thread::ThreadControlBloc
     if tf.is_null()
     {
         crate::kprintln!(
-            "cap: refused self thread-cap delete: tid={tid} slot={slot} (no trap frame)"
+            warn: "cap: self thread-cap delete refused, tid={tid} slot={slot} trap_frame=none"
         );
         return;
     }
     // SAFETY: tf non-null; it is the caller's saved userspace frame.
     let rip = unsafe { (*tf).instruction_pointer() };
     crate::kprintln!(
-        "cap: refused self thread-cap delete: tid={tid} slot={slot} user_rip=0x{rip:x}"
+        warn: "cap: self thread-cap delete refused, tid={tid} slot={slot} user_rip={rip:#x}"
     );
 }
 

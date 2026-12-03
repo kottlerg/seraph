@@ -1494,6 +1494,12 @@ pub struct SvcmgrEndowment
     /// into init, or `0` when none is described or the derive failed. svcmgr
     /// derives real-logd's copy from it on every launch.
     pub kernel_log_source: u64,
+    /// The persistent-store region's `Memory` capability, Map and Write
+    /// (`InitInfo::pstore_memory_cap`), or `0` when the boot has none. The
+    /// terminal round moves it to svcmgr, which derives real-logd's copy from
+    /// it on every launch; it is not reclaimable RAM, so init pools and
+    /// donates none of it.
+    pub pstore_memory_source: u64,
 }
 
 impl SvcmgrEndowment
@@ -1505,6 +1511,7 @@ impl SvcmgrEndowment
             master_log_source: self.master_log_source,
             procmgr_death_auth_source: self.procmgr_death_auth_source,
             kernel_log_source: self.kernel_log_source,
+            pstore_memory_source: self.pstore_memory_source,
         }
     }
 }
@@ -1547,9 +1554,10 @@ fn derive_or_absent(source: u64, rights: u64) -> u64
 /// thread cap plus its name (memmgr/procmgr/devmgr/vfsd); svcmgr parks the
 /// pairs for death-supervision binding at reconciliation.
 ///
-/// The terminal `LOGD_SOURCES` round delivers the two reserved caps svcmgr
+/// The terminal `LOGD_SOURCES` round delivers the reserved caps svcmgr
 /// keeps to launch + supervise + restart real-logd: the master-log endpoint
-/// source and a badge-0 procmgr `SEND|GRANT` source (see [`SvcmgrEndowment`]).
+/// source, a badge-0 procmgr `SEND|GRANT` source, the `KernelLog` source and
+/// the persistent-store region (see [`SvcmgrEndowment`]).
 ///
 /// Best-effort. The endpoint copies are derived before svcmgr starts; a
 /// failed derive or `START_PROCESS` destroys the unstarted svcmgr. A round
@@ -1697,9 +1705,9 @@ fn endow_svcmgr(
     }
 
     // Terminal round (LOGD_SOURCES): the reserved master-log endpoint source,
-    // the badge-0 procmgr `SEND|GRANT` source and the `KernelLog` `Read`
-    // source, from which svcmgr mints real-logd's bootstrap caps on every
-    // (re)launch. An absent source (its derive failed) has its presence bit
+    // the badge-0 procmgr `SEND|GRANT` source, the `KernelLog` `Read`
+    // source and the persistent-store region's `Memory` cap, from which
+    // svcmgr mints real-logd's bootstrap caps on every (re)launch. An absent source (its derive failed) has its presence bit
     // clear; logd then runs without that cap, or, without the master-log
     // source, exits at startup.
     let logd_round = svcmgr_endowment::encode_logd_sources(&endow.logd_sources());
@@ -1796,6 +1804,7 @@ fn end_endowment(bootstrap_ep: u64, child: &BootChild, ipc_buf: *mut u64)
         master_log_source: 0,
         procmgr_death_auth_source: 0,
         kernel_log_source: 0,
+        pstore_memory_source: 0,
     });
     let _ = serve(
         bootstrap_ep,
@@ -1911,6 +1920,7 @@ pub fn phase3_svcmgr_handover(
         entropy_root: crate::find_cap_by_type(info, CapType::EntropyControl).unwrap_or(0),
         pmu_root: crate::find_cap_by_type(info, CapType::PmuControl).unwrap_or(0),
         kernel_log_source,
+        pstore_memory_source: info.pstore_memory_cap,
     };
     let svcmgr_endowed = endow_svcmgr(
         bootstrap_ep,
@@ -2140,8 +2150,10 @@ fn finish_init_reap_handoff(
     // consumed/forwarded usable-RAM prefix (below `mem_reap_floor` —
     // `MemoryAlloc` arenas and the memory caps `finalize_memmgr` already forwarded;
     // memmgr keeps them alive), the firmware read-only caps (RSDP/ACPI/DTB;
-    // owns_memory=false), and the persistent-store cap (owns_memory=false),
-    // which init's reap deletes with its CSpace. The usable-RAM *tail* at or above the floor — free
+    // owns_memory=false), and the persistent-store cap's slot (owns_memory=false):
+    // the terminal `LOGD_SOURCES` round moved the cap to svcmgr, and only a
+    // failed endowment leaves it here, for init's reap to delete with its
+    // CSpace. The usable-RAM *tail* at or above the floor — free
     // memory caps that did not fit the single bootstrap round — IS donated here, so
     // every page of RAM reaches memmgr's pool. Boot-module Memory caps are also
     // included: init is their sole owner once every loader has copied the ELF

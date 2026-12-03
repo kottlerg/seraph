@@ -756,7 +756,7 @@ impl CSpace
                 if occurrence.is_power_of_two()
                 {
                     crate::kprintln!(
-                        "cspace {}: slot-page pool exhausted (allocated={} occurrence={})",
+                        warn: "cspace: slot-page pool exhausted, id={} allocated={} occurrence={}",
                         self.id,
                         self.allocated_slots,
                         occurrence
@@ -1327,10 +1327,7 @@ impl CSpace
         if slot.is_on_free_list()
         {
             #[cfg(not(test))]
-            crate::kprintln!(
-                "free_slot: double-free index={} ignored (already on free list)",
-                index
-            );
+            crate::kprintln!(warn: "cspace: slot freed twice, index={}", index);
             return;
         }
         if slot.tag != CapTag::Null

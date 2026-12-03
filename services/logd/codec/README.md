@@ -41,7 +41,9 @@ settings and the parser of the recipe syntax that sets them (`settings::SinkSett
 field list (`console::write`) and the rfc5424 format (`rfc5424::write`), and the RFC 3339 writer
 of an entry's wall time and the text of logd's notice of the wall clock (`wall::write_rfc3339`,
 `wall::WALL_MAX_US`, `wall::wall_clock_text`; see [`docs/sinks.md`](../docs/sinks.md) § Settings,
-§ The console format, § The rfc5424 format, § Wall time). It
+§ The console format, § The rfc5424 format, § Wall time), and the ring format of the persistent
+store, its writer and its reader of the ring a previous boot left (`pstore`; see
+[`docs/sinks.md`](../docs/sinks.md) § Persistent store). It
 issues no syscall and no IPC, so both ends keep the IPC calls and the logic stays host-reachable,
 per [coding-standards.md § D](../../../docs/coding-standards.md#d-testing-invariants).
 
@@ -70,9 +72,13 @@ services/logd/codec/
     ├── kernel.rs               # Kernel log lines: the record cursor, the
     │                           # [kernel] line parts, the reserved name
     ├── level.rs                # The level tag a rendered line carries
-    │                           # and its colour
-    ├── prefix.rs               # The default console prefix and its
-    │                           # fields' writers
+    │                           # (the tag set is console-prefix's) and
+    │                           # its colour
+    ├── prefix.rs               # The default console prefix: console-prefix's
+    │                           # stamp and tag writers, and the name
+    │                           # field's writer
+    ├── pstore.rs               # The persistent store: the ring format,
+    │                           # its writer and its reader
     ├── query.rs                # Query pages: which slots and history
     │                           # entries a reply carries
     ├── reclaim.rs              # ReclaimLine: the slot-eviction log line

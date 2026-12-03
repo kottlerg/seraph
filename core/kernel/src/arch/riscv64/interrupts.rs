@@ -47,6 +47,7 @@
 
 use super::encoding::sbi_hart_mask;
 use super::trap_frame::TrapFrame;
+use crate::klog::Level;
 use crate::mm::paging::UserAccess;
 
 /// Hardware hart id of the executing hart.
@@ -407,12 +408,12 @@ static OVERFLOW_CLAIMED: core::sync::atomic::AtomicU32 = core::sync::atomic::Ato
 #[cfg(not(test))]
 extern "C" fn kernel_stack_overflow(sepc: u64, stval: u64, sp: u64, floor: u64) -> !
 {
-    crate::kprintln_direct!("KERNEL STACK OVERFLOW: cpu={}", super::cpu::current_cpu());
+    crate::kprintln_direct!(emergency: "kernel stack overflow, cpu={}", super::cpu::current_cpu());
     // Kernel addresses; `fatal` halts: serial only
     // (core/kernel/docs/cross-boundary-disclosure.md § Kernel console
     // diagnostics).
     crate::kprintln_serial!(
-        "  sepc={:#x}  stval={:#x}  sp={:#x}  floor={:#x}",
+        emergency: "  sepc={:#x}  stval={:#x}  sp={:#x}  floor={:#x}",
         sepc,
         stval,
         sp,
@@ -439,11 +440,11 @@ extern "C" fn syscall_return_sepc_corrupt(frame: *const TrapFrame) -> !
     // (core/kernel/docs/cross-boundary-disclosure.md § Kernel console
     // diagnostics).
     crate::kprintln_direct!(
-        "BUG: ecall return sepc in kernel range on cpu {}",
+        emergency: "ecall return: sepc in the kernel range, cpu={}",
         super::cpu::current_cpu()
     );
     crate::kprintln_serial!(
-        "  sepc={:#x} ra={:#x} sp={:#x} a7={:#x}",
+        emergency: "  sepc={:#x} ra={:#x} sp={:#x} a7={:#x}",
         live.sepc,
         live.ra,
         live.sp,
@@ -629,8 +630,8 @@ fn handle_trap(frame: *mut TrapFrame)
                 // `fatal` halts only this hart: serial only
                 // (core/kernel/docs/cross-boundary-disclosure.md § Kernel
                 // console diagnostics).
-                crate::kprintln_direct!("unknown interrupt: scause={:#x}", scause);
-                crate::kprintln_serial!("  sepc={:#x}", sepc);
+                crate::kprintln_direct!(emergency: "unknown interrupt: scause={:#x}", scause);
+                crate::kprintln_serial!(emergency: "  sepc={:#x}", sepc);
                 crate::fatal("unhandled interrupt");
             }
         }
@@ -781,7 +782,7 @@ unsafe fn terminate_faulted_thread(
     // The hart printing, re-read: a declined delivery blocked above and
     // may have resumed this thread on another hart than the trap's.
     crate::kprintln_fault!(
-        "USERSPACE FAULT: tid={} cpu={} cause={} (scause={:#x})",
+        warn: "USERSPACE FAULT: tid={} cpu={} cause={} (scause={:#x})",
         tid,
         super::cpu::current_cpu(),
         riscv_exception_name(cause_code),
@@ -791,8 +792,8 @@ unsafe fn terminate_faulted_thread(
     // dump, none of which can block; a declined fault delivery that
     // blocked has already returned.
     let live = unsafe { &*frame };
-    crate::kprintln_fault!("  sepc={:#018x}  stval={:#018x}", live.sepc, live.stval);
-    dump_riscv_regs(live, crate::klog::print_fault);
+    crate::kprintln_fault!(warn: "  sepc={:#018x}  stval={:#018x}", live.sepc, live.stval);
+    dump_riscv_regs(live, Level::Warn, crate::klog::print_fault);
 
     if !tcb.is_null()
     {
@@ -958,7 +959,7 @@ unsafe fn kernel_exception(
     }
 
     crate::kprintln_direct!(
-        "KERNEL EXCEPTION: cpu={} cause={} (scause={:#x})",
+        emergency: "KERNEL EXCEPTION: cpu={} cause={} (scause={:#x})",
         cpu,
         riscv_exception_name(cause_code),
         scause
@@ -967,10 +968,10 @@ unsafe fn kernel_exception(
     // or the kernel root's address, and `fatal` halts only this hart:
     // serial only (core/kernel/docs/cross-boundary-disclosure.md
     // § Kernel console diagnostics).
-    crate::kprintln_serial!("  sepc={:#x}  stval={:#x}", live.sepc, live.stval);
-    crate::kprintln_direct!("  sstatus={:#x}", sstatus_val);
-    crate::kprintln_serial!("  satp={:#x}", satp_val);
-    dump_riscv_regs(live, crate::console::print_serial);
+    crate::kprintln_serial!(emergency: "  sepc={:#x}  stval={:#x}", live.sepc, live.stval);
+    crate::kprintln_direct!(emergency: "  sstatus={:#x}", sstatus_val);
+    crate::kprintln_serial!(emergency: "  satp={:#x}", satp_val);
+    dump_riscv_regs(live, Level::Emergency, crate::console::print_serial);
     crate::fatal("unhandled kernel exception");
 }
 
@@ -1765,7 +1766,7 @@ pub unsafe fn wait_for_ack(mut cond: impl FnMut() -> bool, ctx: &IpiWaitCtx<'_>)
         if elapsed_ms >= 5_000
         {
             crate::kprintln_direct!(
-                "IPI WATCHDOG: target_cpu={} op={} elapsed_ms={} — never acked",
+                emergency: "ipi: never acked, target_cpu={} op={} waited={} ms",
                 ctx.target_cpu,
                 ctx.op_name,
                 elapsed_ms
@@ -1775,7 +1776,7 @@ pub unsafe fn wait_for_ack(mut cond: impl FnMut() -> bool, ctx: &IpiWaitCtx<'_>)
         if !warned && elapsed_ms >= 750
         {
             crate::kprintln!(
-                "IPI WATCHDOG: target_cpu={} op={} elapsed_ms={} — still unacked",
+                warn: "ipi: not acked yet, target_cpu={} op={} waited={} ms",
                 ctx.target_cpu,
                 ctx.op_name,
                 elapsed_ms
@@ -1837,15 +1838,19 @@ fn riscv_exception_name(cause: u64) -> &'static str
 }
 
 /// Dump all general-purpose registers from a RISC-V trap frame through
-/// `print`: `console::print_serial` for a kernel trap, whose registers can hold
+/// `print`, at the `level` of the report they belong to: `console::print_serial` for a kernel trap, whose registers can hold
 /// kernel VAs, and `klog::print_fault` for a user-mode trap, whose registers
 /// are the thread's own (core/kernel/docs/cross-boundary-disclosure.md
 /// § Kernel console diagnostics).
-fn dump_riscv_regs(f: &super::trap_frame::TrapFrame, print: fn(core::fmt::Arguments))
+fn dump_riscv_regs(
+    f: &super::trap_frame::TrapFrame,
+    level: Level,
+    print: fn(Level, core::fmt::Arguments),
+)
 {
     macro_rules! out {
         ($($arg:tt)*) => {
-            print(format_args!($($arg)*))
+            print(level, format_args!($($arg)*))
         };
     }
     out!(

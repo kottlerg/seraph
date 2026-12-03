@@ -67,6 +67,52 @@ pub struct PressureSignal
     pub draw_room: bool,
 }
 
+impl PressureSignal
+{
+    /// Whether the turn signals anything: a change of the level, an opening
+    /// of the draw room, or both.
+    #[must_use]
+    pub const fn any(self) -> bool
+    {
+        self.level || self.draw_room
+    }
+}
+
+/// What one turn of a memmgr receive thread reads and, at its end, records as
+/// what it signalled: the pressure level, and whether the draw room is open,
+/// room for any one committed draw (`Ledger::draw_open`;
+/// `services/memmgr/docs/memory-pool.md` § Memory pressure).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PressureState
+{
+    pub level: PressureLevel,
+    pub draw_open: bool,
+}
+
+impl PressureState
+{
+    /// memmgr's state before its first turn: `Normal`, the draw room open.
+    pub const START: Self = Self {
+        level: PressureLevel::Normal,
+        draw_open: true,
+    };
+
+    /// What a turn that reads `now` after `self`, the state the last turn
+    /// recorded, signals: a change of the level, and an opening of the draw
+    /// room. A closing of the draw room is not signalled: a fault declined as
+    /// a commit overrun waits for the opening, and the crash service reads the
+    /// room again for each such fault (`services/crashd/docs/operation.md`
+    /// § Hold).
+    #[must_use]
+    pub fn signal(self, now: Self) -> PressureSignal
+    {
+        PressureSignal {
+            level: now.level != self.level,
+            draw_room: now.draw_open && !self.draw_open,
+        }
+    }
+}
+
 impl PressureBits
 {
     /// The registration `REGISTER_PRESSURE`'s `data[0]` and `data[1]` ask
@@ -321,5 +367,31 @@ mod tests
         };
         assert_eq!(level_only.for_signal(signal(false, true)), 0);
         assert_eq!(level_only.for_signal(signal(true, true)), 0b100);
+    }
+
+    // The defect caught: memmgr signalling the draw room's closing, or each
+    // turn it reads open rather than its opening, so the crash service resumes
+    // a held commit overrun into another decline or is woken on every turn; or
+    // a change of the level lost beside an opening.
+    #[test]
+    fn a_turn_signals_a_change_of_level_and_an_opening_of_the_draw_room_only()
+    {
+        let state = |level, draw_open| PressureState { level, draw_open };
+        let signal = |level, draw_room| PressureSignal { level, draw_room };
+        let start = PressureState::START;
+        assert_eq!(start.signal(start), signal(false, false));
+        assert!(!start.signal(start).any());
+        // The room closing at CRITICAL: the level's change alone.
+        let closed = state(Critical, false);
+        assert_eq!(start.signal(closed), signal(true, false));
+        assert_eq!(closed.signal(closed), signal(false, false));
+        // Its opening, once; a turn that reads it open again sends nothing.
+        let opened = state(Critical, true);
+        assert_eq!(closed.signal(opened), signal(false, true));
+        assert_eq!(opened.signal(opened), signal(false, false));
+        assert_eq!(opened.signal(closed), signal(false, false));
+        // An opening and a change of level in one turn send both.
+        assert_eq!(closed.signal(state(Low, true)), signal(true, true));
+        assert!(closed.signal(state(Low, false)).any());
     }
 }

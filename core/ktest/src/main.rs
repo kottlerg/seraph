@@ -945,10 +945,9 @@ impl core::fmt::Write for Line
 
 /// Write a `[S.NNNNNN] ` timestamp prefix to all output channels.
 ///
-/// Format matches the kernel console: `[S.NNNNNN] ` where S is whole seconds
-/// (variable width) and NNNNNN is zero-padded microseconds (6 digits). `us`
-/// is microseconds since kernel timer init: `SYS_SYSTEM_INFO(ElapsedUs)` for
-/// ktest's own line, the record's time for a kernel log record.
+/// S is whole seconds (variable width) and NNNNNN is zero-padded microseconds
+/// (6 digits). `us` is microseconds since kernel timer init:
+/// `SYS_SYSTEM_INFO(ElapsedUs)` for ktest's own line.
 fn write_timestamp(us: u64)
 {
     let mut line = Line::new();
@@ -963,8 +962,8 @@ fn write_timestamp(us: u64)
 
 /// Write a string to all available output channels (serial + framebuffer).
 ///
-/// Each line is prefixed with a `[S.NNNNNN] ` timestamp matching the kernel
-/// console format. Each channel is best-effort: no-op if its initialisation
+/// Each line is prefixed with a `[S.NNNNNN] ` timestamp ([`write_timestamp`]).
+/// Each channel is best-effort: no-op if its initialisation
 /// failed. The kernel log's records are written first ([`klog::drain`]).
 #[inline]
 pub fn log(msg: &str)
@@ -1015,12 +1014,23 @@ pub fn log_with<R>(write: impl FnOnce(&mut dyn core::fmt::Write) -> R) -> R
 }
 
 /// Write the line `args` formats with the timestamp `us`, streamed to the
-/// output channels, and without draining the kernel log: the writer of
-/// [`klog::drain`] itself.
-pub fn log_line_at(us: u64, args: core::fmt::Arguments<'_>)
+/// output channels, and without draining the kernel log: for a line of
+/// ktest's own that [`klog::drain`] writes.
+fn log_line_at(us: u64, args: core::fmt::Arguments<'_>)
 {
     write_timestamp(us);
     let _ = core::fmt::Write::write_fmt(&mut Channels, args);
+    serial::write_byte(b'\n');
+    framebuffer::newline();
+}
+
+/// Write the line `args` formats after `prefix` in place of ktest's own
+/// timestamp, streamed to the output channels, without draining the kernel
+/// log: a kernel log record, which [`klog::drain`] writes in the shape the
+/// kernel writes its own lines in.
+pub fn log_prefixed_line(prefix: console_prefix::Prefix<'_>, args: core::fmt::Arguments<'_>)
+{
+    let _ = core::fmt::Write::write_fmt(&mut Channels, format_args!("{prefix}{args}"));
     serial::write_byte(b'\n');
     framebuffer::newline();
 }

@@ -77,8 +77,9 @@ turn on the one thread that owns the namespace. A request is checked in order: t
 (`UNKNOWN_OPCODE`), the badge's `POWER_AUTHORITY` (`UNAUTHORIZED`), `ACPID_LABELS_VERSION` in
 `data[0]` (`LABEL_VERSION_MISMATCH`), then the argument.
 
-- `SLEEP`, with the state in `data[1]`, of which only S5 (soft-off) is served
-  (`INVALID_REQUEST` for another): acpid evaluates `\_S5_` for `SLP_TYPa` (its first element,
+- `SLEEP`, with the state in `data[1]`, of which only S5 (soft-off) is served, and the end in
+  `data[2]` (`acpid_labels::END_ORDERLY` or `END_ABRUPT`; `INVALID_REQUEST` for another state or
+  another end): acpid evaluates `\_S5_` for `SLP_TYPa` (its first element,
   at most 7), runs `\_PTS(5)` when the tables define it (a fault is logged and the sleep goes
   on), then, with the events armed (§ Events), takes and hands on, as the event thread does,
   each event that has fired and that the event thread has not taken yet, disables every GPE and
@@ -115,7 +116,8 @@ turn on the one thread that owns the namespace. A request is checked in order: t
   and the clearing of `WAK_STS`. pwrmgr calls it once at its start, for its power-off on the death
   of a core service ([pwrmgr](../pwrmgr/README.md#responsibilities)). The derivation is an object
   of its own, so acpid's death, which deletes acpid's capability, leaves the caller's standing.
-- `RESET`: acpid writes the FADT's `RESET_VALUE` to its `RESET_REG`, a port, or a byte of memory
+- `RESET`, with the end in `data[2]` (`END_ORDERLY` or `END_ABRUPT`; `INVALID_REQUEST` for another):
+  acpid writes the FADT's `RESET_VALUE` to its `RESET_REG`, a port, or a byte of memory
   with a volatile byte store, and logs `RESET: RESET_REG ...` before the write (§ The last line).
 - `WAIT_EVENT`: the receiver holds the call, with no bound, until an event is pending, and
   replies `SUCCESS` with the pending events in `data[0]` (`EVENT_POWER_BUTTON`) (§ Events). One
@@ -146,9 +148,10 @@ answer fails rather than holding the shutdown.
 A log call returns once logd holds its line, before the serial console has it, and the write that
 follows a `SLEEP(5): ...` or `RESET: ...` line ends the machine with the lines logd has not
 written yet. pwrmgr's wait on logd's flush barrier, made before its request, cannot cover a line
-acpid logs after it. So between that line and the write, acpid waits on the barrier itself,
-through its `logd.flush` seed (`seed = devmgr.acpi logd.flush`, `caps[2]`; [logd IPC
-interface](../logd/docs/ipc-interface.md#flush-barrier)), for at most 5 s
+acpid logs after it. So between that line and the write, acpid waits on the barrier itself, a
+`LOG_FLUSH` with the `ORDERLY` flag for `END_ORDERLY` (logd then also clears its persistent store)
+and a plain flush for `END_ABRUPT`, through its `logd.flush` seed (`seed = devmgr.acpi logd.flush`,
+`caps[2]`; [logd IPC interface](../logd/docs/ipc-interface.md#flush-barrier)), for at most 5 s
 (`log::LOG_CALL_TIMEOUT_MS`), and writes when the wait ends, however it ends. Without the seed it
 writes at once. The seed carries the barrier's authority and nothing else.
 

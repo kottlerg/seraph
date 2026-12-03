@@ -534,7 +534,7 @@ pub unsafe fn disable_unswitched_user_state()
         Err(StateEnableError::Kept(value)) =>
         {
             crate::kprintln!(
-                "sstateen0 read back {:#x}, not the {:#x} written",
+                emergency: "sstateen0: write not kept, read={:#x} wrote={:#x}",
                 value,
                 SSTATEEN0_USER_ENABLES
             );
@@ -558,7 +558,7 @@ pub unsafe fn disable_unswitched_user_state()
         Err(StateEnableError::Kept(value)) =>
         {
             crate::kprintln!(
-                "senvcfg read back {:#x}, not the {:#x} written",
+                emergency: "senvcfg: write not kept, read={:#x} wrote={:#x}",
                 value,
                 SENVCFG_USER_ENABLES
             );

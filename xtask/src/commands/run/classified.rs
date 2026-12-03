@@ -1374,17 +1374,21 @@ fn console_lost_after_handover(log: &str) -> Option<String>
     ))
 }
 
-/// Whether `line` is a log line as init-logd and logd write it,
-/// `[<seconds>] <LEVEL> [<name>] <text>`, the kernel's lines they read from
-/// the kernel log (`[<seconds>] <LEVEL> [kernel] <text>`) among them, rather
-/// than a line the kernel wrote itself (`[<seconds>] kernel: <text>`).
+/// Whether `line` is a userspace sender's log line as init-logd and logd
+/// write it, `[<seconds>] <LEVEL> [<name>] <text>`, with a name other than the
+/// kernel's. A kernel line never counts: the kernel writes its own lines in
+/// the receivers' shape (`console_prefix::Prefix`), so a kernel record logd
+/// relayed cannot be told from a line the kernel wrote itself after the
+/// console was lost.
 fn is_userspace_line(line: &str) -> bool
 {
     line.trim_start()
         .strip_prefix('[')
         .and_then(|rest| rest.split_once("] "))
         .and_then(|(_, rest)| crate::whole_lines::strip_level_tag(rest))
-        .is_some_and(|rest| rest.starts_with('['))
+        .and_then(|rest| rest.strip_prefix('['))
+        .and_then(|rest| rest.split_once(']'))
+        .is_some_and(|(name, _)| name != console_prefix::KERNEL_NAME)
 }
 
 fn line_containing(text: &str, byte_offset: usize) -> String
@@ -1804,38 +1808,43 @@ mod tests
     fn kernel_exception_classifies_fail()
     {
         let log = "[20.09] ktest: stress::concurrent_ipc starting\n\
-                   [22.86] kernel: KERNEL EXCEPTION: cpu=0 cause=#PF page fault (vec=14 err=0x10)\n\
-                   [22.86] kernel:   rip=0x0000000000000000  cr2=0x0000000000000000\n\
-                   [22.86] kernel: FATAL: unhandled kernel exception\n";
+                   [   22.860000] EMERG  [kernel] KERNEL EXCEPTION: cpu=0 cause=#PF page fault (vec=14 err=0x10)\n\
+                   [   22.860000] EMERG  [kernel]   rip=0x0000000000000000  cr2=0x0000000000000000\n\
+                   [   22.860000] EMERG  [kernel] FATAL: unhandled kernel exception\n";
         assert!(matches!(classify_log(log), Status::Fail));
     }
 
     #[test]
     fn located_rust_panic_classifies_fail()
     {
-        let log = "\nPANIC at core/kernel/src/sched/mod.rs:42: assertion failed\n";
+        let log = "\n[   42.000001] EMERG  [kernel] PANIC at core/kernel/src/sched/mod.rs:42: assertion failed\n";
         assert!(matches!(classify_log(log), Status::Fail));
     }
 
     #[test]
     fn bare_rust_panic_classifies_fail()
     {
-        let log = "\nPANIC: explicit halt\n";
+        let log = "\n[   42.000001] EMERG  [kernel] PANIC: explicit halt\n";
         assert!(matches!(classify_log(log), Status::Fail));
     }
 
     #[test]
     fn boot_phase_fatal_classifies_fail()
     {
-        let log = "[0.10] kernel: FATAL: init image missing or has no entry point\n";
+        let log =
+            "[    0.100000] EMERG  [kernel] FATAL: init image missing or has no entry point\n";
         assert!(matches!(classify_log(log), Status::Fail));
     }
 
     #[test]
     fn entropy_selftest_fail_classifies_fail()
     {
-        let log = "[0.42] kernel: entropy: SELFTEST FAIL: cpus 0 and 1 match\n";
-        assert!(matches!(classify_log(log), Status::Fail));
+        // The kernel writes the line at critical, one shape whether it wrote
+        // the line itself before logd takes its records or logd renders the
+        // record after.
+        let line =
+            "[    0.420000] CRIT   [kernel] entropy: SELFTEST FAIL, CPU samples equal, cpus=0,1\n";
+        assert!(matches!(classify_log(line), Status::Fail));
     }
 
     #[test]
@@ -1844,8 +1853,8 @@ mod tests
         // crasher's deliberate userspace fault (co-staged with svctest) must
         // NOT trip the fail regex; a run that also prints the terminal marker
         // is a PASS.
-        let log = "[2.16] kernel: USERSPACE FAULT: tid=27 cpu=1 cause=store/AMO page fault (scause=0xf)\n\
-                   [2.17] kernel:   rip=0x0000000000012bf8  fs_base=0x0000000000000000\n\
+        let log = "[    2.160000] WARN   [kernel] USERSPACE FAULT: tid=27 cpu=1 cause=store/AMO page fault (scause=0xf)\n\
+                   [    2.170000] WARN   [kernel]   rip=0x0000000000012bf8  fs_base=0x0000000000000000\n\
                    [4.27] INFO   [svctest] ALL TESTS PASSED\n";
         assert!(matches!(classify_log(log), Status::Pass));
     }
@@ -1858,8 +1867,8 @@ mod tests
     {
         let log = "[46.520887] INFO   [svcmgr] svcmgr: launching: svctest\n\
                    [46.540540] INFO   [init-logd] handover complete; init-logd thread exiting\n\
-                   [47.331494] kernel: USERSPACE FAULT: tid=2589005658 cpu=0 cause=store/AMO page fault (scause=0xf)\n\
-                   [47.332085] kernel:   sepc=0x0000003133369ef0  stval=0x0000000000000000\n";
+                   [   47.331494] WARN   [kernel] USERSPACE FAULT: tid=2589005658 cpu=0 cause=store/AMO page fault (scause=0xf)\n\
+                   [   47.332085] WARN   [kernel]   sepc=0x0000003133369ef0  stval=0x0000000000000000\n";
         let markers = default_markers();
         for hung in [false, true]
         {
@@ -1891,7 +1900,7 @@ mod tests
     fn a_userspace_line_after_the_handover_keeps_the_console()
     {
         let log = "[46.540540] INFO   [init-logd] handover complete; init-logd thread exiting\n\
-                   [47.331494] kernel: USERSPACE FAULT: tid=2589005658 cpu=0\n\
+                   [   47.331494] WARN   [kernel] USERSPACE FAULT: tid=2589005658 cpu=0\n\
                    [47.500000] INFO   [logd] resolved the serial driver\n";
         assert!(matches!(classify_log(log), Status::Ok));
     }
@@ -1908,12 +1917,27 @@ mod tests
         assert!(matches!(classify_log(log), Status::Ok));
     }
 
+    // Defect caught: a kernel line after the handover read as userspace
+    // output. The kernel writes its own lines in the receivers' shape, so one
+    // it wrote after the console was lost, a serial-only fault report here,
+    // would mask the loss; a kernel record logd relayed reads the same and
+    // counts no more.
     #[test]
-    fn a_kernel_line_logd_wrote_after_the_handover_keeps_the_console()
+    fn a_kernel_line_after_the_handover_does_not_keep_the_console()
     {
         let log = "[46.540540] INFO   [init-logd] handover complete; init-logd thread exiting\n\
-                   [47.331494] INFO   [kernel] USERSPACE FAULT: tid=2589005658 cpu=0\n";
-        assert!(matches!(classify_log(log), Status::Ok));
+                   [   47.331494] WARN   [kernel] USERSPACE FAULT: tid=2589005658 cpu=0\n\
+                   [   47.332085] WARN   [kernel]   sepc=0x0000003133369ef0  stval=0x0\n";
+        let (status, reason) = classify(0, false, log, &default_markers());
+        assert!(matches!(status, Status::Fail), "{status:?}");
+        assert!(
+            reason
+                .unwrap()
+                .contains("console output after the logd handover was lost")
+        );
+        assert!(!is_userspace_line("[   47.331494] INFO   [kernel] x"));
+        assert!(is_userspace_line("[   47.331494] INFO   [kernelx] x"));
+        assert!(is_userspace_line("[   47.331494] INFO   [svctest] x"));
     }
 
     #[test]
@@ -1924,7 +1948,13 @@ mod tests
         assert!(matches!(classify(0, true, log, &markers).0, Status::Hang));
         // A boot with no handover (ktest) is not judged by it.
         assert!(matches!(
-            classify(0, true, "[1.0] kernel: ktest starting\n", &markers).0,
+            classify(
+                0,
+                true,
+                "[    1.000000] INFO   [kernel] ktest starting\n",
+                &markers
+            )
+            .0,
             Status::Hang
         ));
     }
@@ -2014,7 +2044,7 @@ mod tests
     {
         let markers = markers(&[ImageHarness::Svctest]);
         let died = "[9.0] INFO   [svctest] phase=vfsd starting\n\
-                    [9.1] kernel: USERSPACE FAULT: tid=27 cpu=1\n\
+                    [    9.100000] WARN   [kernel] USERSPACE FAULT: tid=27 cpu=1\n\
                     [9.2] INFO   [svcmgr] service died: svctest\n\
                     [9.2] INFO   [svcmgr]   exit_reason=0x0000000000001001\n";
         for hung in [false, true]
@@ -2131,7 +2161,7 @@ mod tests
              not read",
             "WARN   [svcmgr] /config/svcmgr/services-old/logd.svc: not read",
             "WARN   [svcmgr] seed cycle: pwrmgr launched before a provider it seeds from",
-            "kernel: /config/svcmgr/services/logd.svc",
+            "INFO   [kernel] /config/svcmgr/services/logd.svc",
             "WARN   [svcmgr-shadow] /config/svcmgr/services/logd.svc: not read",
         ];
         for other in others
@@ -2408,7 +2438,7 @@ mod tests
     fn signal_with_fail_marker_classifies_fail()
     {
         let markers = default_markers();
-        let log = "[1.0] kernel: KERNEL EXCEPTION: cpu=0 cause=#PF page fault (vec=14 err=0x10)\n";
+        let log = "[    1.000000] EMERG  [kernel] KERNEL EXCEPTION: cpu=0 cause=#PF page fault (vec=14 err=0x10)\n";
         assert!(matches!(
             classify(RC_SIGSEGV, false, log, &markers).0,
             Status::Fail
@@ -2550,7 +2580,7 @@ mod tests
             classify(0, false, skipped, &markers).0,
             Status::Fail
         ));
-        let panicked = "\nPANIC: explicit halt\n";
+        let panicked = "\n[   42.000001] EMERG  [kernel] PANIC: explicit halt\n";
         assert!(matches!(
             classify(0, false, panicked, &markers).0,
             Status::Fail

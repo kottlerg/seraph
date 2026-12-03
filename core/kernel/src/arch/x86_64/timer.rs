@@ -454,15 +454,11 @@ fn log_tsc_rate(rate: TscRate, leaf15: Option<Leaf15>)
         }
         Source::Pit =>
         {
-            crate::kprintln!("timer: TSC {hz} Hz from the 8254 ({})", Leaf15Note(leaf15));
+            crate::kprintln!("timer: TSC {hz} Hz from the 8254");
         }
-        Source::BaseFrequency { base_mhz, pit } =>
+        Source::BaseFrequency { base_mhz, .. } =>
         {
-            crate::kprintln!(
-                "timer: TSC {hz} Hz from CPUID leaf 0x16 base {base_mhz} MHz, approximate ({}; {})",
-                Leaf15Note(leaf15),
-                PitNote(pit)
-            );
+            crate::kprintln!(warn: "timer: TSC {hz} Hz from CPUID leaf 0x16 base {base_mhz} MHz, approximate");
         }
     }
 }
@@ -501,7 +497,7 @@ pub unsafe fn init(period_us: u64)
         Err(NoSource { pit }) =>
         {
             crate::kprintln!(
-                "timer: no TSC rate: {}; {}; CPUID leaf 0x16 base {:?} MHz",
+                emergency: "timer: no TSC rate; {}; {}; CPUID leaf 0x16 base {:?} MHz",
                 Leaf15Note(leaf15),
                 PitNote(pit),
                 base_mhz
@@ -539,7 +535,7 @@ pub unsafe fn init(period_us: u64)
         unsafe {
             cpu::write_msr(IA32_TSC_DEADLINE, read_tsc().wrapping_add(period_tsc));
         }
-        crate::kprintln!("timer: mode = TSC-deadline");
+        crate::kprintln!("timer: TSC-deadline mode");
     }
     else
     {
@@ -565,9 +561,7 @@ pub unsafe fn init(period_us: u64)
             apic_write(APIC_LVT_TIMER, LVT_TIMER_PERIODIC | TIMER_VECTOR as u32);
             apic_write(APIC_TIMER_INITIAL, initial_count as u32);
         }
-        crate::kprintln!(
-            "timer: mode = periodic APIC (TSC-deadline unavailable), APIC timer {tps} Hz"
-        );
+        crate::kprintln!(warn: "timer: periodic APIC mode, {tps} Hz");
     }
 
     // Enable interrupts — the timer will now fire.

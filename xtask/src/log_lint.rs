@@ -755,22 +755,28 @@ impl MessageArg
 /// Where the message stands when `name`, qualified by the path segment `qualifier`, is a log
 /// function: init's `logging::log` (bare where [`BareLog::Logging`]), its `log_fmt`, whose message
 /// is a `format_args!`, and `log_parts` (the first part), each after its level constant
-/// ([`Cursor::level_constant`]), logd's `self_log` and `retain_own` (after its level), the
+/// ([`Cursor::level_constant`]), ktest's `crate::log` (bare where [`BareLog::Logging`]),
+/// `log_u64` and `log_version` (the prefix) and `log_args`, whose message is a `format_args!`
+/// (no other crate defines a function by these names at its root), logd's `self_log` and
+/// `retain_own` (after its level), the
 /// `fatal` of the kernel and of logd, and std's `__emit` and `__emit_at` (after its level), whose
 /// message is a `format_args!`; `None` for any other function.
 fn log_function(qualifier: Option<&str>, name: &str, bare_log: BareLog) -> Option<MessageArg>
 {
     match name
     {
-        "log" if qualifier == Some("logging") => Some(MessageArg::at(0, Wrap::Bare)),
+        "log" if matches!(qualifier, Some("logging" | "crate")) =>
+        {
+            Some(MessageArg::at(0, Wrap::Bare))
+        }
         "log" if qualifier.is_none() && bare_log == BareLog::Logging =>
         {
             Some(MessageArg::at(0, Wrap::Bare))
         }
-        "self_log" | "fatal" => Some(MessageArg::at(0, Wrap::Bare)),
+        "self_log" | "fatal" | "log_u64" | "log_version" => Some(MessageArg::at(0, Wrap::Bare)),
         "retain_own" => Some(MessageArg::at(1, Wrap::Bare)),
         "log_parts" => Some(MessageArg::at(0, Wrap::Slice)),
-        "__emit" | "log_fmt" => Some(MessageArg::at(0, Wrap::FormatArgs)),
+        "__emit" | "log_fmt" | "log_args" => Some(MessageArg::at(0, Wrap::FormatArgs)),
         "__emit_at" => Some(MessageArg::at(1, Wrap::FormatArgs)),
         _ => None,
     }
@@ -1370,6 +1376,23 @@ mod tests
         let (calls, _) = scan(src);
         let texts: Vec<&str> = calls.iter().map(|c| c.text.as_str()).collect();
         assert_eq!(texts, ["a={bias:#x}", "b ", "c ", "d {err}", "e"]);
+    }
+
+    #[test]
+    fn the_scan_takes_ktests_log_functions()
+    {
+        let src = concat!(
+            "crate::log(\"a\");\n",
+            "crate::log_u64(\"b=\", n);\n",
+            "crate::log_version(\"c \", v);\n",
+            "crate::log_args(format_args!(\"d {n}\"));\n",
+            "log_args(core::format_args!(\"e\"));\n",
+            "crate::log(reason);\n",
+            "crate::log_with(|out| out.write_str(\"f\"));\n",
+        );
+        let (calls, _) = scan(src);
+        let texts: Vec<&str> = calls.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, ["a", "b=", "c ", "d {n}", "e"]);
     }
 
     #[test]

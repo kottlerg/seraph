@@ -132,12 +132,14 @@ builds it.
 
 The log message lint reads the first string literal of each log call (`log!`, the kernel's
 `kprintln*!`, `dump_println!`, `dump_serial!` and `fatal`; init's `logging::log`, called bare
-in a file that imports or defines it, `log_hex`, whose prefix it reads, and `log_parts`, whose
-first part it reads when that is a literal; logd's `self_log`, `fatal` and `retain_own`, whose
-level argument it skips; and std's `__emit` and `__emit_at`, whose `format_args!` it reads),
-after the message's level keyword, and checks the properties of
-[docs/coding-standards.md](../docs/coding-standards.md#log-messages) § Log Messages that the
-literal shows by itself, each by its name:
+in a file that imports or defines it, `log_fmt`, whose `format_args!` it reads, and `log_parts`,
+whose first part it reads when that is a literal, each after its `LEVEL_*` constant, which gives
+the call its level; ktest's `crate::log`, called bare in the file that defines it, `log_u64` and
+`log_version`, whose prefix it reads, and `log_args`, whose `format_args!` it reads; logd's
+`self_log`, `fatal` and `retain_own`, whose level argument it skips; and std's `__emit` and
+`__emit_at`, whose `format_args!` it reads), after the message's level keyword, and checks the
+properties of [docs/coding-standards.md](../docs/coding-standards.md#log-messages) § Log Messages
+that the literal shows by itself, each by its name:
 
 | Property | A message breaks it when it |
 |---|---|

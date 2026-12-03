@@ -78,6 +78,7 @@ use super::gdt::KERNEL_CS;
 use super::trap_frame::TrapFrame;
 #[cfg(not(test))]
 use crate::fatal;
+use crate::klog::Level;
 #[cfg(not(test))]
 use crate::mm::paging::UserAccess;
 
@@ -553,7 +554,7 @@ pub(super) unsafe extern "C" fn common_exception_handler(
             error_code
         };
         crate::kprintln_fault!(
-            "USERSPACE FAULT: tid={} cpu={} cause={} (vec={} err={:#x})",
+            warn: "USERSPACE FAULT: tid={} cpu={} cause={} (vec={} err={:#x})",
             tid,
             cpu,
             x86_exception_name(vector),
@@ -576,12 +577,12 @@ pub(super) unsafe extern "C" fn common_exception_handler(
             (u64::from(high) << 32) | u64::from(low)
         };
         crate::kprintln_fault!(
-            "  rip={:#018x}  cr2={:#018x}  fs_base={:#018x}",
+            warn: "  rip={:#018x}  cr2={:#018x}  fs_base={:#018x}",
             f.rip,
             cr2,
             fs_base
         );
-        dump_x86_regs(f, crate::klog::print_fault);
+        dump_x86_regs(f, Level::Warn, crate::klog::print_fault);
 
         if !tcb.is_null()
         {
@@ -643,7 +644,7 @@ pub(super) unsafe extern "C" fn common_exception_handler(
     }
     let cpu = super::cpu::current_cpu();
     crate::kprintln_direct!(
-        "KERNEL EXCEPTION: cpu={} cause={} (vec={} err={:#x})",
+        emergency: "KERNEL EXCEPTION: cpu={} cause={} (vec={} err={:#x})",
         cpu,
         x86_exception_name(vector),
         vector,
@@ -653,9 +654,9 @@ pub(super) unsafe extern "C" fn common_exception_handler(
     // halts only this CPU: serial only
     // (core/kernel/docs/cross-boundary-disclosure.md § Kernel console
     // diagnostics).
-    crate::kprintln_serial!("  rip={:#018x}  cr2={:#018x}", f.rip, cr2);
-    crate::kprintln_direct!("  cs={:#x}  rflags={:#018x}", f.cs, f.rflags,);
-    dump_x86_regs(f, crate::console::print_serial);
+    crate::kprintln_serial!(emergency: "  rip={:#018x}  cr2={:#018x}", f.rip, cr2);
+    crate::kprintln_direct!(emergency: "  cs={:#x}  rflags={:#018x}", f.cs, f.rflags,);
+    dump_x86_regs(f, Level::Emergency, crate::console::print_serial);
     super::shadow_stack::report_registers();
     fatal(
         if (f.cs & 3) != 0
@@ -814,28 +815,40 @@ fn x86_exception_name(vector: u64) -> &'static str
 }
 
 /// Dump all general-purpose registers from an x86-64 trap frame through
-/// `print`: `console::print_serial` for a kernel trap, whose registers can hold
+/// `print`, at the `level` of the report they belong to: `console::print_serial` for a kernel trap, whose registers can hold
 /// kernel VAs, and `klog::print_fault` for a user-mode trap, whose registers
 /// are the thread's own (core/kernel/docs/cross-boundary-disclosure.md
 /// § Kernel console diagnostics).
-fn dump_x86_regs(f: &TrapFrame, print: fn(core::fmt::Arguments))
+fn dump_x86_regs(f: &TrapFrame, level: Level, print: fn(Level, core::fmt::Arguments))
 {
-    print(format_args!(
-        "  rax={:#018x}  rbx={:#018x}  rcx={:#018x}  rdx={:#018x}",
-        f.rax, f.rbx, f.rcx, f.rdx
-    ));
-    print(format_args!(
-        "  rsi={:#018x}  rdi={:#018x}  rbp={:#018x}  rsp={:#018x}",
-        f.rsi, f.rdi, f.rbp, f.rsp
-    ));
-    print(format_args!(
-        "   r8={:#018x}   r9={:#018x}  r10={:#018x}  r11={:#018x}",
-        f.r8, f.r9, f.r10, f.r11
-    ));
-    print(format_args!(
-        "  r12={:#018x}  r13={:#018x}  r14={:#018x}  r15={:#018x}",
-        f.r12, f.r13, f.r14, f.r15
-    ));
+    print(
+        level,
+        format_args!(
+            "  rax={:#018x}  rbx={:#018x}  rcx={:#018x}  rdx={:#018x}",
+            f.rax, f.rbx, f.rcx, f.rdx
+        ),
+    );
+    print(
+        level,
+        format_args!(
+            "  rsi={:#018x}  rdi={:#018x}  rbp={:#018x}  rsp={:#018x}",
+            f.rsi, f.rdi, f.rbp, f.rsp
+        ),
+    );
+    print(
+        level,
+        format_args!(
+            "   r8={:#018x}   r9={:#018x}  r10={:#018x}  r11={:#018x}",
+            f.r8, f.r9, f.r10, f.r11
+        ),
+    );
+    print(
+        level,
+        format_args!(
+            "  r12={:#018x}  r13={:#018x}  r14={:#018x}  r15={:#018x}",
+            f.r12, f.r13, f.r14, f.r15
+        ),
+    );
 }
 
 // ── ISR stub macro ────────────────────────────────────────────────────────────
@@ -1804,7 +1817,7 @@ extern "C" fn nmi_handler(tf: *const TrapFrame, vector: u64, error_code: u64)
 fn print_nmi_frame(cpu: usize, f: &TrapFrame)
 {
     crate::kprintln_nmi!(
-        "NMI BACKTRACE: cpu={} rip={:#018x} rsp={:#018x} rbp={:#018x} cs={:#x} rflags={:#018x}",
+        critical: "NMI BACKTRACE: cpu={} rip={:#018x} rsp={:#018x} rbp={:#018x} cs={:#x} rflags={:#018x}",
         cpu,
         f.rip,
         f.rsp,
@@ -1813,28 +1826,28 @@ fn print_nmi_frame(cpu: usize, f: &TrapFrame)
         f.rflags
     );
     crate::kprintln_nmi!(
-        "  rax={:#018x} rbx={:#018x} rcx={:#018x} rdx={:#018x}",
+        critical: "  rax={:#018x} rbx={:#018x} rcx={:#018x} rdx={:#018x}",
         f.rax,
         f.rbx,
         f.rcx,
         f.rdx
     );
     crate::kprintln_nmi!(
-        "  rsi={:#018x} rdi={:#018x} rbp={:#018x} rsp={:#018x}",
+        critical: "  rsi={:#018x} rdi={:#018x} rbp={:#018x} rsp={:#018x}",
         f.rsi,
         f.rdi,
         f.rbp,
         f.rsp
     );
     crate::kprintln_nmi!(
-        "   r8={:#018x}  r9={:#018x} r10={:#018x} r11={:#018x}",
+        critical: "   r8={:#018x}  r9={:#018x} r10={:#018x} r11={:#018x}",
         f.r8,
         f.r9,
         f.r10,
         f.r11
     );
     crate::kprintln_nmi!(
-        "  r12={:#018x} r13={:#018x} r14={:#018x} r15={:#018x}",
+        critical: "  r12={:#018x} r13={:#018x} r14={:#018x} r15={:#018x}",
         f.r12,
         f.r13,
         f.r14,

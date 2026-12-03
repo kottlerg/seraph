@@ -78,11 +78,11 @@ pub fn unpack_name(words: &[u64], len: usize) -> Option<[u8; NAME_MAX]>
 // the `pmu_authority` service a copy of, and `SVCMGR_LABELS_VERSION` in
 // `data[1]`; each `SUBSTRATE` round carries one `(name, thread_cap, observer)`
 // triple svcmgr parks in its pending-registration table; a final
-// `LOGD_SOURCES` round carries the master-log and procmgr death-auth
-// sources svcmgr launches logd with. On `HANDOVER_COMPLETE` svcmgr
-// reconciles every parked name against `/config/svcmgr/services/`:
-// a parked name with a definition is bound and supervised using the
-// on-disk recipe; a defined name not parked is launched by svcmgr
+// `LOGD_SOURCES` round carries the master-log, procmgr death-auth,
+// `KernelLog` and persistent-store `Memory` sources svcmgr launches logd
+// with. On `HANDOVER_COMPLETE` svcmgr reconciles every parked name
+// against `/config/svcmgr/services/`: a parked name with a definition is
+// bound and supervised using the on-disk recipe; a defined name not parked is launched by svcmgr
 // itself; a parked name with no definition is a hard error (svcmgr
 // has no recipe to restart it). The round kinds and the encoding of
 // the endowment are the `svcmgr-endowment` crate

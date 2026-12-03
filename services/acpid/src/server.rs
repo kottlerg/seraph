@@ -34,6 +34,7 @@ use acpid::hotplug::{self, Event, Held, HotplugJob, HotplugSlots, Outcome};
 use acpid::power::{self, Derived, Request};
 use aml::namespace::NodeId;
 use aml::{Evaluator, Namespace};
+use ipc::log_flush::Flush;
 use ipc::serve::{Reply, next_request};
 use ipc::{IpcMessage, acpid_errors, acpid_labels, devmgr_errors, devmgr_labels};
 
@@ -220,12 +221,12 @@ pub fn serve(
             {
                 let code = match request
                 {
-                    Request::Sleep(state) =>
+                    Request::Sleep(state, flush) =>
                     {
                         let events = armed.as_ref().map(|armed| (armed, &*mailbox, &work));
-                        sleep(state, ns.as_deref_mut(), platform, power, events)
+                        sleep(state, flush, ns.as_deref_mut(), platform, power, events)
                     }
-                    Request::Reset => reset(power),
+                    Request::Reset(flush) => reset(power, flush),
                     Request::QuerySleep(_) | Request::WaitEvent => acpid_errors::INVALID_REQUEST,
                 };
                 let _ = status.send(code);
@@ -720,7 +721,7 @@ fn receive(service: u64, mailbox: &Mailbox, work: &Sender<Work>) -> !
         {
             let _ = syscall::cap_delete(cap);
         }
-        match power::decode(msg.label, msg.badge, msg.word(0), msg.word(1))
+        match power::decode(msg.label, msg.badge, msg.word(0), msg.word(1), msg.word(2))
         {
             Ok(Request::WaitEvent) => wait_event(mailbox, work, service, ipc_buf, &mut slot),
             Ok(Request::QuerySleep(state)) =>
@@ -869,7 +870,7 @@ pub fn refuse(service: u64) -> !
         {
             let _ = syscall::cap_delete(cap);
         }
-        let status = power::decode(msg.label, msg.badge, msg.word(0), msg.word(1))
+        let status = power::decode(msg.label, msg.badge, msg.word(0), msg.word(1), msg.word(2))
             .map_or_else(|code| code, |_| acpid_errors::NO_DEVICE);
         reply(status, &mut slot);
     }
@@ -881,7 +882,8 @@ type SleepEvents<'a> = (&'a Armed, &'a Mailbox, &'a Sender<Work>);
 
 /// Enter sleep state `state`: its `SLP_TYPa`, then `\_PTS`, then, with the
 /// events `armed`, [`events::quiesce`], which hands on each event it takes,
-/// then the sleep register writes (`Power::sleep`). When
+/// then the sleep register writes (`Power::sleep`), after the wait for logd
+/// that `flush` names. When
 /// the writes return, acpid waits [`SLEEP_GRACE`], the events staying
 /// quiesced; when the platform still runs then, the GPEs are enabled again
 /// ([`events::resume`]) and what latched is handed on, each event once. A
@@ -889,6 +891,7 @@ type SleepEvents<'a> = (&'a Armed, &'a Mailbox, &'a Sender<Work>);
 /// the same grace. The reply status when the platform keeps running.
 fn sleep(
     state: u8,
+    flush: Flush,
     ns: Option<&mut Namespace>,
     platform: &mut Platform<'_>,
     power: &Power,
@@ -910,7 +913,7 @@ fn sleep(
         deliver(&taken, mailbox, work);
         quiesced
     });
-    let entered = power.sleep(state, slp_typ);
+    let entered = power.sleep(state, slp_typ, flush);
     if entered
     {
         std::thread::sleep(SLEEP_GRACE);
@@ -1029,11 +1032,11 @@ fn query_sleep(
     Ok(SleepControl { derived, slp_typ })
 }
 
-/// Reset through `RESET_REG`. The reply status when the platform keeps
-/// running.
-fn reset(power: &Power) -> u64
+/// Reset through `RESET_REG`, after the wait for logd that `flush` names.
+/// The reply status when the platform keeps running.
+fn reset(power: &Power, flush: Flush) -> u64
 {
-    if power.reset()
+    if power.reset(flush)
     {
         acpid_errors::SUCCESS
     }

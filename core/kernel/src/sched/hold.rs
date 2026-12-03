@@ -682,7 +682,7 @@ unsafe fn settle_spin(
         if warn.due()
         {
             let cpu = crate::arch::current::cpu::current_cpu();
-            crate::kprintln!("kernel: {what} spin >100ms on cpu {cpu}");
+            crate::kprintln!(warn: "sched: spin over 100 ms, site={what} cpu={cpu}");
         }
         core::hint::spin_loop();
     };

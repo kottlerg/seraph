@@ -184,8 +184,9 @@ impl Patterns
     {
         let name = r"([A-Za-z0-9_]+(?:::[A-Za-z0-9_]+)+)";
         Ok(Self {
-            // The stamp the kernel console and ktest both print.
-            stamp: Regex::new(r"\[(\d+\.\d{6})\] ")?,
+            // The stamp ktest prints, and the kernel with its seconds
+            // right-aligned (`console_prefix::write_stamp`).
+            stamp: Regex::new(r"\[ *(\d+\.\d{6})\] ")?,
             width: Regex::new(r"scheduler initialised, (\d+) CPU")?,
             banner: Regex::new(r"Seraph kernel v\S+ \(([A-Za-z0-9_]+)\)")?,
             tier: Regex::new(r"^--- (Tier \S+): .* ---$")?,
@@ -1124,8 +1125,11 @@ mod tests
     fn log(cpus: u32, stress: &[(&str, f64)]) -> String
     {
         let mut out = String::new();
-        out.push_str("[--------] kernel: Seraph kernel v0.1.1 (x86_64)\n");
-        let _ = writeln!(out, "[0.081435] kernel: scheduler initialised, {cpus} CPUs");
+        out.push_str("[------------] INFO   [kernel] Seraph kernel v0.1.1 (x86_64)\n");
+        let _ = writeln!(
+            out,
+            "[    0.081435] INFO   [kernel] scheduler initialised, {cpus} CPUs"
+        );
         out.push_str("[2.000000] ktest: starting\n");
         out.push_str("[2.100000] ktest: --- Tier 1: syscall isolation ---\n");
         out.push_str("[2.200000] ktest: RUN cap::create_endpoint\n");
@@ -1203,7 +1207,7 @@ mod tests
                     [1.500000] ktest: reason text\n\
                     [2.000000] ktest: stress::mutual_stop starting\n\
                     [9.000000] ktest: stress::mutual_stop: round 3\n\
-                    [12.000000] kernel: === WATCHDOG owed wake\n";
+                    [   12.000000] CRIT   [kernel] === WATCHDOG owed wake\n";
         let t = parse_log(text).unwrap();
         assert_eq!(cell(&t, "ipc::call_reply").outcome, CellOutcome::Fail);
         // The hung cell and its tier run to the log's last stamp, the
@@ -1220,7 +1224,7 @@ mod tests
     {
         let text = "[1.000000] ktest: starting\n\
                     [1.000000] ktest: RUN cap::a\n\
-                    [1.100000] kernel: noise[1.250000] ktest: PASS cap::a\r\n";
+                    [    1.100000] INFO   [kernel] noise[1.250000] ktest: PASS cap::a\r\n";
         let t = parse_log(text).unwrap();
         assert!(close(cell(&t, "cap::a").secs, 0.25));
     }
@@ -1228,8 +1232,8 @@ mod tests
     #[test]
     fn kernel_output_after_a_ktest_message_on_one_line_does_not_hide_it()
     {
-        let text = "[1.000000] ktest: RUN cap::a[1.010000] kernel: noise\n\
-                    [1.250000] ktest: PASS cap::a[1.300000] kernel: more noise\n";
+        let text = "[1.000000] ktest: RUN cap::a[    1.010000] INFO   [kernel] noise\n\
+                    [1.250000] ktest: PASS cap::a[    1.300000] INFO   [kernel] more noise\n";
         let t = parse_log(text).unwrap();
         let c = cell(&t, "cap::a");
         assert_eq!(c.outcome, CellOutcome::Pass);
@@ -1243,12 +1247,12 @@ mod tests
         // the next cell's start, and then the summary, show ktest went on.
         let text = "[1.000000] ktest: --- Tier 1: syscall isolation ---\n\
                     [1.000000] ktest: RUN cap::a\n\
-                    [1.200000] ktest: PASS cap[1.210000] kernel: noise\n\
+                    [1.200000] ktest: PASS cap[    1.210000] INFO   [kernel] noise\n\
                     ::a\n\
                     [1.300000] ktest: RUN cap::b\n\
-                    [1.400000] ktest: PASS c[1.410000] kernel: noise\n\
+                    [1.400000] ktest: PASS c[    1.410000] INFO   [kernel] noise\n\
                     [1.500000] ktest: passed=2\n\
-                    [9.000000] kernel: later output\n";
+                    [    9.000000] INFO   [kernel] later output\n";
         let t = parse_log(text).unwrap();
         let a = cell(&t, "cap::a");
         assert_eq!(a.outcome, CellOutcome::EndLost);
@@ -1265,7 +1269,7 @@ mod tests
         // ktest wrote `[1.200000] `, the kernel then wrote its own line, and
         // ktest's message and newline followed on a line of their own.
         let text = "[1.000000] ktest: RUN cap::a\n\
-                    [1.200000] [1.210000] kernel: noise\n\
+                    [1.200000] [    1.210000] INFO   [kernel] noise\n\
                     ktest: PASS cap::a\n";
         let t = parse_log(text).unwrap();
         let c = cell(&t, "cap::a");

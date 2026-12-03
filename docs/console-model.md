@@ -148,6 +148,14 @@ direct console paths remain as fallbacks for the life of the system.
    reader's next read once its line is written or its sink stalled, so a record a failure report
    flushes is one no sink took.
 
+   real-logd also writes each line it retains, as a record, to a ring in the persistent-store
+   region, RAM that a warm reset keeps, before it answers the sender. After a kernel panic, a hang
+   or any reset no service ordered, the next boot's logd installs the ring's lines in its history,
+   and its serial sink writes them, at serial's level, between two notices of logd's (`previous
+   boot: <n> lines follow`, `previous boot: end`) ahead of the boot's own lines. An orderly
+   power-off or reset clears the ring, so after one no such section shows
+   ([services/logd/docs/sinks.md](../services/logd/docs/sinks.md) § Persistent store).
+
    Outside the serial driver, UART hardware authority is held only
    by init, whose init-logd thread uses it (on riscv64 until init-logd exits after the handover and
    deletes init's UART Mmio capability), and by devmgr, whose I/O-port and MMIO caps it carves the
@@ -173,7 +181,8 @@ direct console paths remain as fallbacks for the life of the system.
    restart protocol](../services/svcmgr/docs/restart-protocol.md) § Supervision hierarchy.
 
    When no log sink takes svcmgr's lines (a restarted instance whose gate stays closed past its
-   bound, or a log sink that ends permanently down once init-logd no longer serves), svcmgr
+   bound, a log-sink instance killed as hung with no init-logd known to serve the log endpoint, or a
+   log sink that ends permanently down once init-logd no longer serves), svcmgr
    prints them on the serial driver itself, the one userspace fallback beside init-logd's (svcmgr
    restart protocol,
    [§ Log sink start and emergency print](../services/svcmgr/docs/restart-protocol.md#log-sink-start-and-emergency-print)).

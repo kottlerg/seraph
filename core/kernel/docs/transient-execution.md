@@ -613,7 +613,7 @@ algorithms and names no instruction-timing mode or guarantee (AMD-TPSC).
 
 ## Report
 
-`report` writes seven lines to the serial log after `baseline ok`. The first two give the CPU
+`report` writes seven lines to the serial log. The first two give the CPU
 and the inputs: the first ends with whether SMT is on and whether the `SBPB` probe was accepted
 (§ Inputs), each 0 or 1. Each of the next four gives one exposure's classes in table order, or
 `none`. The last gives the behaviours the CPU has, or `none`. `mitigation::report` then writes
@@ -625,23 +625,23 @@ applies. The reason in a vulnerable line is `no control answers it` (§ Return p
 `no IBPB`, `IBPB does not flush branch types`, or `SMT on without STIBP` (§ IBPB on entry).
 `mitigation::apply_this_cpu` writes the `DE_CFG[1]` line on the boot CPU, and on an AP only for
 an outcome other than `set` (§ `LFENCE` serialization); `<n>` is the CPU's initial APIC ID and
-the outcome is `set`, `not set: the MSR access raised #GP` or `not set: the write did not hold`.
+the outcome is `set`, `refused` or `not kept`.
 The first two lines are one line each in the log; they are broken here for width, and each `<v>`
 is a hexadecimal value:
 
 ```text
-x86 cpu: GenuineIntel family 0x6 model 0x97 stepping 0x2 hybrid 0 doitm 0 smt 1 \
-         sbpb_accepted 0
-x86 cpu: arch_capabilities <v> cpuid 7.0 ebx <v> edx <v> 7.2 edx <v> 8000_0008 ebx <v> \
-         8000_0021 eax <v> ecx <v>
+x86 cpu: vendor=GenuineIntel family=0x6 model=0x97 stepping=0x2 hybrid=0 doitm=0 smt=1 \
+         sbpb_accepted=0
+x86 cpu: arch_capabilities=<v> cpuid_7_0_ebx=<v> cpuid_7_0_edx=<v> cpuid_7_2_edx=<v> \
+         cpuid_8000_0008_ebx=<v> cpuid_8000_0021_eax=<v> cpuid_8000_0021_ecx=<v>
 x86 vulnerabilities, affected, kernel action: <classes>
 x86 vulnerabilities, affected, mitigated by firmware: <classes>
 x86 vulnerabilities, affected, not at user-to-kernel: <classes>
 x86 vulnerabilities, not affected: <classes>
 x86 predictor behaviours: <behaviours>
 x86 mitigations: <controls>
-x86 mitigations: vulnerable: <class> (<reason>)
-x86 mitigations: cpu <n>: DE_CFG[1] (LFENCE dispatch-serializing) <outcome>
+x86 mitigations: <class> left open, <reason>
+x86 mitigations: DE_CFG[1] <outcome>, cpu=<n>
 ```
 
 ---

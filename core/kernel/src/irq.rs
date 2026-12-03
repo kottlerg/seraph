@@ -906,7 +906,7 @@ pub fn init_table(line_count: u32, allocator: &mut crate::mm::BuddyAllocator)
     GATES.store(gates, Ordering::Release);
     TABLE_BASE.store(routes_base, Ordering::Release);
     TABLE_LINES.store(line_count, Ordering::Release);
-    crate::kprintln!("irq: routing table for {} lines", line_count);
+    crate::kprintln!("irq: routing table built, lines={}", line_count);
 }
 
 // ── Route changes ─────────────────────────────────────────────────────────────

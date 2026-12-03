@@ -466,7 +466,7 @@ Run Seraph's tests: without a case, check formatting and lint the test code (and
 Usage: xtask test [OPTIONS] [CASE]
 
 Arguments:
-  [CASE]  The host-driven QEMU case to run against the populated sysroot (see xtask/README.md for each). Without a case or `--cell`, `test` checks formatting, lints the test code (and over the whole workspace the host crates) and runs the unit tests [possible values: terminal, kaslr, pstore, signing, dma-confinement, rollback, enrolment, secureboot, wedge, vmgenid, hotplug, storage-roles, cet, tpm, shutdown, debug-port]
+  [CASE]  The host-driven QEMU case to run against the populated sysroot (see xtask/README.md for each). Without a case or `--cell`, `test` checks formatting, lints the test code (and over the whole workspace the host crates) and runs the unit tests [possible values: terminal, kaslr, pstore, pstore-logd, signing, dma-confinement, rollback, enrolment, secureboot, wedge, vmgenid, hotplug, storage-roles, cet, tpm, shutdown, debug-port]
 
 Options:
       --cell <TESTER>            Run every case the CI validate cell of TESTER runs on `--arch`, in the registry's order, each whatever another's outcome, and fail when one failed [possible values: svctest, usertest, ktest]
@@ -500,6 +500,7 @@ Arguments:
           - terminal:        Keyboard and serial input through the terminal, and keyboard input again after a restart of the input driver
           - kaslr:           The kernel's randomized layout differs between boots, and the `nokaslr` knob gives the deterministic one
           - pstore:          The persistent-store region keeps its bytes across a warm reset and its boot count rises, and the `nopstore` knob switches it off
+          - pstore-logd:     Lines logd retained before a kernel fault are shown after the warm reset that follows it, and none after an orderly end
           - signing:         Each signature verifier refuses a tampered kernel, a tampered bundle entry, a bundle entry its signed index does not name or holds with another body, a bundle without its boot-time policy or with one signed by a key not trusted for configuration, a revoked key, and tampered, wrong-role and foreign-signed rootfs images
           - dma-confinement: With the boot policy requiring DMA confinement, devmgr gives no driver to a device no IOMMU unit confines, and the boot set runs behind the IOMMU
           - rollback:        The bootloader writes the machine's security floor in firmware storage, raises it, and refuses itself below it
@@ -673,7 +674,7 @@ Usage: xtask kani [OPTIONS]
 
 Options:
       --component <CRATE>     Verify the harnesses of this crate only, by its package name (one that holds a harness)
-      --since <COMMIT>        Verify only the crates the change from the merge base of COMMIT and HEAD to the working tree can affect: each crate whose package, a package in its dependency closure, or a file one of them reads, the change touches; every crate when it touches an input of every proof (an input of every build, this command's source, or `.github/workflows/kani.yml`); and, when it touches `.github/workflows/build-test.yml`, the crate with the fewest harnesses, whose jobs run whatever passes are stored
+      --since <COMMIT>        Verify only the crates the change from the merge base of COMMIT and HEAD to the working tree can affect: each crate whose package, a package in its dependency closure, or a file one of them reads, the change touches; every crate when it touches an input of every proof taken whole (`rust-toolchain.toml`, `.cargo/config.toml`, this command's source, or `.github/workflows/kani.yml`); each crate whose share of the workspace `Cargo.lock` or `Cargo.toml` the change moves, or a source of whose closure reads the file; and, when it touches `.github/workflows/build-test.yml`, the crate with the fewest harnesses, whose jobs run whatever passes are stored
       --list                  Print the package of each crate the run would verify and exit, verifying nothing
       --harness <NAME>        Verify this harness only, by its path in the crate (`cpu_mask::proofs::<name>`), as Kani's `--harness` filter takes it
       --shard <K/N>           Verify the K-th of N parts of the crate's harnesses: of Kani's list of them, sorted by path, every N-th from the K-th, so the N parts take each harness once
@@ -694,7 +695,7 @@ Usage: xtask kani [OPTIONS]
 
 Options:
       --component <CRATE>     Verify the harnesses of this crate only, by its package name (one that holds a harness)
-      --since <COMMIT>        Verify only the crates the change from the merge base of COMMIT and HEAD to the working tree can affect: each crate whose package, a package in its dependency closure, or a file one of them reads, the change touches; every crate when it touches an input of every proof (an input of every build, this command's source, or `.github/workflows/kani.yml`); and, when it touches `.github/workflows/build-test.yml`, the crate with the fewest harnesses, whose jobs run whatever passes are stored
+      --since <COMMIT>        Verify only the crates the change from the merge base of COMMIT and HEAD to the working tree can affect: each crate whose package, a package in its dependency closure, or a file one of them reads, the change touches; every crate when it touches an input of every proof taken whole (`rust-toolchain.toml`, `.cargo/config.toml`, this command's source, or `.github/workflows/kani.yml`); each crate whose share of the workspace `Cargo.lock` or `Cargo.toml` the change moves, or a source of whose closure reads the file; and, when it touches `.github/workflows/build-test.yml`, the crate with the fewest harnesses, whose jobs run whatever passes are stored
       --list                  Print the package of each crate the run would verify and exit, verifying nothing
       --harness <NAME>        Verify this harness only, by its path in the crate (`cpu_mask::proofs::<name>`), as Kani's `--harness` filter takes it
       --shard <K/N>           Verify the K-th of N parts of the crate's harnesses: of Kani's list of them, sorted by path, every N-th from the K-th, so the N parts take each harness once

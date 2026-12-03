@@ -77,6 +77,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "console-prefix"
+version = "0.1.5"
+
+[[package]]
 name = "crash-report"
 version = "0.1.5"
 dependencies = [
@@ -305,6 +309,7 @@ dependencies = [
  "hwrng-protocol",
  "init-protocol",
  "ipc",
+ "logd-codec",
  "namespace-protocol",
  "objsig",
  "storage-statement",
@@ -475,6 +480,7 @@ version = "0.1.5"
 dependencies = [
  "bench",
  "boot-protocol",
+ "console-prefix",
  "crypto",
  "elf",
  "font",
@@ -492,6 +498,7 @@ version = "0.1.5"
 dependencies = [
  "bench",
  "boot-protocol",
+ "console-prefix",
  "crypto",
  "font",
  "init-protocol",
@@ -564,6 +571,7 @@ dependencies = [
 name = "logd-codec"
 version = "0.1.5"
 dependencies = [
+ "console-prefix",
  "ipc",
  "log",
  "syscall-abi",
@@ -943,6 +951,7 @@ dependencies = [
  "namespace-protocol",
  "objsig",
  "process-abi",
+ "restart-budget",
  "svc-grammar",
  "syscall-abi",
 ]
@@ -1220,6 +1229,7 @@ dependencies = [
  "bench",
  "boot-policy",
  "boot-protocol",
+ "console-prefix",
  "crash-report",
  "crypto",
  "fatfs-parse",

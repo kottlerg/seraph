@@ -175,7 +175,7 @@ enum Outcome
 
 /// The kernel functions the test needs, at their link addresses.
 #[derive(Debug)]
-struct Image
+pub(super) struct Image
 {
     /// `arch::<arch>::cpu::halt_loop`, where the victim is moved.
     halt_loop: Span,
@@ -186,11 +186,11 @@ struct Image
 
 /// What the boot printed before the system went idle.
 #[derive(Debug, PartialEq, Eq)]
-struct Boot
+pub(super) struct Boot
 {
-    slide: u64,
+    pub(super) slide: u64,
     /// `(logical index, hardware id)` of every CPU, the BSP first.
-    cpus: Vec<(u32, u32)>,
+    pub(super) cpus: Vec<(u32, u32)>,
     detector: Detector,
 }
 
@@ -655,15 +655,38 @@ fn bytes_hex(bytes: &[u8]) -> String
     })
 }
 
+/// Move the CPU with hardware id `hw_id` from the idle loop's halt to
+/// `halt_loop` ([`move_idle_cpu`]). Returns the program counter it was moved
+/// from.
+fn wedge(sock: &Path, arch: Arch, hw_id: u32, image: &Image, slide: u64) -> Result<u64>
+{
+    move_idle_cpu(
+        sock,
+        arch,
+        hw_id,
+        image,
+        slide,
+        image.halt_loop.slid(slide).start,
+    )
+}
+
 /// Stop the VM until the CPU with hardware id `hw_id` is halted in the idle
-/// loop, move it to `halt_loop`, and resume the VM. Returns the program
-/// counter it was moved from.
+/// loop, move its program counter to `to` (the wedge's `halt_loop`; the
+/// `pstore-logd` case's unmapped address), and resume the VM. Returns the
+/// program counter it was moved from.
 ///
 /// QEMU numbers a CPU's GDB thread one past its CPU index, which under a
 /// plain `-smp N` is its hardware id (the x86-64 APIC id, the riscv64 hart
 /// id); [`check_report`] confirms the mapping, since the report names the
 /// logical CPU that went silent.
-fn wedge(sock: &Path, arch: Arch, hw_id: u32, image: &Image, slide: u64) -> Result<u64>
+pub(super) fn move_idle_cpu(
+    sock: &Path,
+    arch: Arch,
+    hw_id: u32,
+    image: &Image,
+    slide: u64,
+    to: u64,
+) -> Result<u64>
 {
     let pc_reg = gdb_arch(arch).pc_regnum();
     let halt = halt_instruction(arch);
@@ -674,7 +697,6 @@ fn wedge(sock: &Path, arch: Arch, hw_id: u32, image: &Image, slide: u64) -> Resu
         stub.request(b"?")?;
         if let Some(pc) = idle_halt_pc(&mut stub, pc_reg, hw_id, image, slide, halt)?
         {
-            let to = image.halt_loop.start.wrapping_add(slide);
             stub.expect_ok(format!("P{pc_reg:x}={}", le_hex(to)).as_bytes())?;
             stub.expect_ok(b"D")?;
             return Ok(pc);
@@ -853,7 +875,7 @@ fn expect_own_frame(line: Option<&String>, want: &str) -> Result<()>
 }
 
 /// Read the KASLR slide and the CPU map from the boot's lines.
-fn parse_boot(lines: &[String]) -> Result<Boot>
+pub(super) fn parse_boot(lines: &[String]) -> Result<Boot>
 {
     let slide = lines
         .iter()
@@ -921,7 +943,7 @@ fn parse_detector(lines: &[String]) -> Detector
 }
 
 /// Find `halt_loop` and the idle loop in the kernel's symbol table.
-fn image_spans(data: &[u8]) -> Result<Image>
+pub(super) fn image_spans(data: &[u8]) -> Result<Image>
 {
     let file = object::File::parse(data).context("parsing the kernel ELF")?;
     let mut halt_loop = None;
@@ -979,11 +1001,11 @@ mod tests
     }
 
     const BOOT_LOG: &str = "\
-[--------] kernel: kaslr: slide=0x1f200000 image_base=0xffffffff9f200000 dm_base=0xff00000000000000
-[0.010000] kernel: smp: starting 3 AP(s); BSP is CPU 0 (hardware id 0x2)
-[0.020000] kernel: smp: AP 1 (hardware id 0x0) online
-[0.030000] kernel: smp: AP 2 (hardware id 0x1) online
-[0.040000] kernel: smp: AP 3 (hardware id 0x3) online
+[------------] INFO   [kernel] kaslr: slide=0x1f200000 image_base=0xffffffff9f200000 dm_base=0xff00000000000000
+[    0.010000] INFO   [kernel] smp: starting 3 AP(s); BSP is CPU 0 (hardware id 0x2)
+[    0.020000] INFO   [kernel] smp: AP 1 (hardware id 0x0) online
+[    0.030000] INFO   [kernel] smp: AP 2 (hardware id 0x1) online
+[    0.040000] INFO   [kernel] smp: AP 3 (hardware id 0x3) online
 terminal: READY for injection";
 
     #[test]
@@ -1003,7 +1025,8 @@ terminal: READY for injection";
         .unwrap_err();
         parse_boot(&lines("kaslr: slide=0x0 image_base=0x0")).unwrap_err();
         parse_boot(&lines(
-            "kaslr: slide=0x0 image_base=0x0\nkernel: scheduler initialised, 2 CPUs",
+            "kaslr: slide=0x0 image_base=0x0\n[    1.000000] INFO   [kernel] scheduler \
+                initialised, 2 CPUs",
         ))
         .unwrap_err();
     }
@@ -1012,8 +1035,8 @@ terminal: READY for injection";
     fn a_one_cpu_boot_is_its_bsp_alone()
     {
         let boot = parse_boot(&lines(
-            "[--------] kernel: kaslr: slide=0x200000 image_base=0x0\n\
-             [0.190000] kernel: scheduler initialised, 1 CPU",
+            "[------------] INFO   [kernel] kaslr: slide=0x200000 image_base=0x0\n\
+             [    0.190000] INFO   [kernel] scheduler initialised, 1 CPU",
         ))
         .unwrap();
         assert_eq!(boot.slide, 0x20_0000);
@@ -1283,10 +1306,11 @@ terminal: READY for injection";
     fn an_x86_ap_report_needs_the_wedged_cpus_frame_first()
     {
         let report = lines(
-            "kernel-nmi: NMI BACKTRACE: cpu=3 rip=0xffffffff80100004 rsp=0x0 rbp=0x0 cs=0x8 rflags=0x2
-kernel: watchdog: cpu3 timer heartbeat stalled (last=1 now=9000 own_frame=true)
-kernel: === WATCHDOG: AP timer heartbeat stalled ===
-kernel: === END WATCHDOG ===",
+            "[    1.000000] CRIT   [kernel] NMI BACKTRACE: cpu=3 rip=0xffffffff80100004 rsp=0x0 \
+                rbp=0x0 cs=0x8 rflags=0x2
+[    1.000000] CRIT   [kernel] watchdog: cpu3 timer heartbeat stalled (last=1 now=9000 own_frame=true)
+[    1.000000] CRIT   [kernel] === WATCHDOG: AP timer heartbeat stalled ===
+[    1.000000] CRIT   [kernel] === END WATCHDOG ===",
         );
         check_report(Arch::X86_64, Victim::Ap, 3, &report, HALT_LOOP).unwrap();
         // Another CPU named, or the frame outside halt_loop.
@@ -1309,30 +1333,34 @@ kernel: === END WATCHDOG ===",
     fn the_boot_lines_say_whether_the_detector_armed()
     {
         let armed = lines(
-            "kernel: pmu: counters=15 width=64 events=0xc3\nkernel: hardlockup: armed period=6400 cycles",
+            "[    1.000000] INFO   [kernel] pmu: counters=15 width=64 \
+                events=0xc3\n[    1.000000] INFO   [kernel] hardlockup: armed period=6400 cycles",
         );
         assert_eq!(parse_detector(&armed), Detector::Armed);
-        let no_sse = lines("kernel: hardlockup: not armed reason=no-sse");
+        let no_sse = lines("[    1.000000] WARN   [kernel] hardlockup: not armed reason=no-sse");
         assert_eq!(
             parse_detector(&no_sse),
             Detector::NotArmed("no-sse".to_owned())
         );
-        let refused = lines("kernel: hardlockup: not armed reason=sse-register error=-0x2");
+        let refused = lines(
+            "[    1.000000] WARN   [kernel] hardlockup: not armed reason=sse-register error=-0x2",
+        );
         assert_eq!(
             parse_detector(&refused),
             Detector::NotArmed("sse-register".to_owned())
         );
         assert!(!PLATFORM_REASONS.contains(&"sse-register"));
         let ap = lines(
-            "kernel: hardlockup: armed period=6400 cycles\nkernel: hardlockup: cpu3 not armed reason=sse-enable error=-0x6",
+            "[    1.000000] INFO   [kernel] hardlockup: armed period=6400 cycles\n[    1.000000] \
+                WARN   [kernel] hardlockup: cpu3 not armed reason=sse-enable error=-0x6",
         );
         assert!(matches!(parse_detector(&ap), Detector::ApNotArmed(_)));
         assert_eq!(
-            parse_detector(&lines("kernel: pmu: no counters")),
+            parse_detector(&lines("[    1.000000] INFO   [kernel] pmu: no counters")),
             Detector::Unnamed
         );
         let boot = parse_boot(&lines(&format!(
-            "{BOOT_LOG}\nkernel: hardlockup: armed period=1 cycles"
+            "{BOOT_LOG}\n[    1.000000] INFO   [kernel] hardlockup: armed period=1 cycles"
         )))
         .unwrap();
         assert_eq!(boot.detector, Detector::Armed);
@@ -1359,12 +1387,12 @@ kernel: === END WATCHDOG ===",
     }
 
     const SPIN_REPORT: &str = "\
-kernel-nmi: SSE FRAME: cpu=1 pc=0xffffffff80100004 ra=0x0 sp=0x0 sstatus=0x100
-kernel-nmi: watchdog: cpu1 hardlocked (last=900 now=9100)
-kernel-nmi: === WATCHDOG: hardlockup: heartbeat stalled with interrupts masked ===
-kernel-nmi: === END WATCHDOG ===
-kernel-nmi: SSE FRAME: cpu=0 pc=0xffffffff80100004 ra=0x0 sp=0x0 sstatus=0x100
-kernel-nmi: watchdog: cpu0 hardlocked (last=900 now=9101)";
+[    1.000000] CRIT   [kernel] SSE FRAME: cpu=1 pc=0xffffffff80100004 ra=0x0 sp=0x0 sstatus=0x100
+[    1.000000] CRIT   [kernel] watchdog: cpu1 hardlocked (last=900 now=9100)
+[    1.000000] CRIT   [kernel] === WATCHDOG: hardlockup: heartbeat stalled with interrupts masked ===
+[    1.000000] CRIT   [kernel] === END WATCHDOG ===
+[    1.000000] CRIT   [kernel] SSE FRAME: cpu=0 pc=0xffffffff80100004 ra=0x0 sp=0x0 sstatus=0x100
+[    1.000000] CRIT   [kernel] watchdog: cpu0 hardlocked (last=900 now=9101)";
 
     // Defect caught: an x86-64 all-CPU wedge failed on its NMI frame lines, or
     // passed on a frame that is not the wedged CPU's.
@@ -1372,12 +1400,13 @@ kernel-nmi: watchdog: cpu0 hardlocked (last=900 now=9101)";
     fn an_x86_all_cpu_report_takes_each_cpus_nmi_frame()
     {
         let report = lines(
-            "kernel-nmi: NMI BACKTRACE: cpu=0 rip=0xffffffff80100004 rsp=0x0 rbp=0x0 cs=0x8 rflags=0x2
-kernel-nmi: watchdog: cpu0 hardlocked (last=900 now=9100)
-kernel-nmi: === WATCHDOG: hardlockup: heartbeat stalled with interrupts masked ===
-kernel-nmi: === END WATCHDOG ===
-kernel-nmi: NMI BACKTRACE: cpu=1 rip=0xffffffff80100004 rsp=0x0 rbp=0x0 cs=0x8 rflags=0x2
-kernel-nmi: watchdog: cpu1 hardlocked (last=900 now=9101)",
+            "[    1.000000] CRIT   [kernel] NMI BACKTRACE: cpu=0 rip=0xffffffff80100004 rsp=0x0 \
+                rbp=0x0 cs=0x8 rflags=0x2
+[    1.000000] CRIT   [kernel] watchdog: cpu0 hardlocked (last=900 now=9100)
+[    1.000000] CRIT   [kernel] === WATCHDOG: hardlockup: heartbeat stalled with interrupts masked ===
+[    1.000000] CRIT   [kernel] === END WATCHDOG ===
+[    1.000000] CRIT   [kernel] NMI BACKTRACE: cpu=1 rip=0xffffffff80100004 rsp=0x0 rbp=0x0 cs=0x8 rflags=0x2
+[    1.000000] CRIT   [kernel] watchdog: cpu1 hardlocked (last=900 now=9101)",
         );
         check_every_report(Arch::X86_64, &[0, 1], &report, HALT_LOOP).unwrap();
         assert!(check_every_report(Arch::Riscv64, &[0, 1], &report, HALT_LOOP).is_err());
@@ -1414,9 +1443,10 @@ kernel-nmi: watchdog: cpu1 hardlocked (last=900 now=9101)",
     fn a_riscv_bsp_report_is_the_observers_alone()
     {
         let report = lines(
-            "kernel: watchdog: cpu2 observes BSP heartbeat stalled (bsp=5 now=9000 own_frame=false)
-kernel: === WATCHDOG: BSP timer heartbeat stalled — sleep wakeups and BSP detectors dead ===
-kernel: === END WATCHDOG ===",
+            "[    1.000000] CRIT   [kernel] watchdog: cpu2 observes BSP heartbeat stalled (bsp=5 \
+                now=9000 own_frame=false)
+[    1.000000] CRIT   [kernel] === WATCHDOG: BSP timer heartbeat stalled — sleep wakeups and BSP detectors dead ===
+[    1.000000] CRIT   [kernel] === END WATCHDOG ===",
         );
         check_report(Arch::Riscv64, Victim::Bsp, 0, &report, HALT_LOOP).unwrap();
         // The AP detector's report does not pass for the BSP's.

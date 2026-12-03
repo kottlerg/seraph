@@ -17,7 +17,7 @@ once during its own startup; see that document for the wire format.
 ## Bootstrap caps
 
 svcmgr launches and supervises real-logd, minting its bootstrap round —
-rounds for its eight positional slots, the last `done = true`, of which only the present
+rounds for its nine positional slots, the last `done = true`, of which only the present
 caps ride, named by a presence word (an absent slot reads as `0`) — from the reserved
 log-sink sources init endows it, the `devmgr.class.*` publications, the `timed` publication and a
 Notification of its own (see
@@ -34,6 +34,7 @@ The shape mirrors the README's "Bootstrap caps" table:
 | 5 | a `KernelLog` cap carrying `Read`, derived with `RIGHTS_KLOG_READ` from the `KernelLog` source svcmgr holds (reads the kernel's console lines; [`handover-protocol.md`](handover-protocol.md) § Kernel log); absent when svcmgr holds none |
 | 6 | the `timed` `SEND`, derived from the `timed` publication (reads the wall clock once; [`sinks.md`](sinks.md) § Wall time); absent when no recipe provides `timed` |
 | 7 | a signal-only copy of svcmgr's log-sink open Notification (signalled with one `logd_codec::sink_open` bit per step of logd's start: `OWNER_STARTED`, `CONSOLE_WRITERS_OPEN` and `GATE_OPEN`; [`handover-protocol.md`](handover-protocol.md) § Startup ordering); absent when svcmgr has none |
+| 8 | a `Memory` cap carrying Map and Write over the persistent-store region, derived with `RIGHTS_MEM_MAP_RW` from the persistent-store source init endows svcmgr (logd keeps its ring there; [`sinks.md`](sinks.md) § Persistent store); absent when the boot has no region |
 
 Every (re)launch mints `cap[0]` fresh from svcmgr's persistent master-log
 source, so a restarted logd re-attaches its RECV to the same endpoint
@@ -54,6 +55,8 @@ once through `cap[6]`, then deletes it. logd signals `cap[7]` at each step of it
 `OWNER_STARTED` once its owner thread has started, `CONSOLE_WRITERS_OPEN`
 once its console writers are open (after the handover, or at once on a restart with no handover
 source), and `GATE_OPEN` once its owner's gate is open. It deletes the cap after `GATE_OPEN`.
+logd maps the region of `cap[8]` at its start and keeps the mapping and the cap for its
+lifetime.
 
 ## Endpoint
 
@@ -418,7 +421,7 @@ it owns, as it serves the stream labels (§ Owner thread), and calls no other
 service to answer it, so none of them waits on another service (§ Death-queue
 resync gives the deadlock a call to procmgr would risk). The wire format is
 defined in `ipc::log_query` and `ipc::log_control`. Every request carries
-`ipc::LOG_LABELS_VERSION` (9) in `data[0]`, which logd checks on every request.
+`ipc::LOG_LABELS_VERSION` (10) in `data[0]`, which logd checks on every request.
 The reply's label carries the status in bits 0-15, the reply's entry count in
 bits 16-31, and in bit 32 whether more entries follow this page:
 
@@ -472,13 +475,17 @@ release). A caller that runs before logd has taken the endpoint asks again.
 ### `log_labels::QUERY_SLOTS` (16)
 
 The badge table and the retired slots, in ascending order of badge and then
-state, so a live slot comes before a retired one with the same badge.
+state, so a live slot comes before a retired one with the same badge, and then
+the previous slots, which hold the entries installed from the previous boot's
+persistent store ([sinks.md](sinks.md) § Persistent store), in ascending order
+of slot serial: their badges are the previous boot's, and several can share
+one. A previous slot is listed while it holds an entry.
 
 | Request word | Content |
 |---|---|
 | `data[0]` | `LOG_LABELS_VERSION` |
 | `data[1]` | 0 to start the walk, 1 to resume after the entry in `data[2]` and `data[3]`; any other value: `QUERY_INVALID` |
-| `data[2]` | the badge of the last entry read |
+| `data[2]` | the badge of the last entry read; for a previous slot (`data[3]` = `SLOT_PREVIOUS`), its slot serial |
 | `data[3]` | the state of the last entry read |
 
 The reply carries up to `SLOTS_PAGE` (5) entries of `SLOT_ENTRY_WORDS` (11) data
@@ -487,7 +494,7 @@ words each, from `data[0]`:
 | Word | Content |
 |---|---|
 | 0 | badge |
-| 1 | state in bits 0-7 (`SLOT_LIVE` 0, `SLOT_EVICTED_DEATH` 1, `SLOT_EVICTED_RESYNC` 2), the name's length in bits 8-15, bits 16-31 0, and in bits 32-63 the instance number of the name: 1 for the first instance, `n` for the n-th, which the console shows as `name#n` ([sinks.md](sinks.md) § Display names), 0 for a slot that registered none |
+| 1 | state in bits 0-7 (`SLOT_LIVE` 0, `SLOT_EVICTED_DEATH` 1, `SLOT_EVICTED_RESYNC` 2, `SLOT_PREVIOUS` 3), the name's length in bits 8-15, bits 16-31 0, and in bits 32-63 the instance number of the name: 1 for the first instance, `n` for the n-th, which the console shows as `name#n` ([sinks.md](sinks.md) § Display names), 0 for a slot that registered none |
 | 2 | exit reason of the death that evicted the slot; 0 for any other state |
 | 3-8 | the display name, `MAX_NAME_LEN` (48) bytes little-endian, zero-padded; empty for a slot that registered none |
 | 9 | the slot serial: logd numbers each slot it creates from 1, never reusing a number within an instance, and a history entry names its slot by it |
@@ -508,7 +515,9 @@ a level and the more severe.
 | `data[4]` | with bit 3, the least severe level returned, an `ipc::stream_labels::LEVEL_*` code; past 7: `QUERY_INVALID` |
 | `data[5]` | with bit 2, the instance epoch the reader follows (§ Subscriptions): another instance's is refused `QUERY_STALE`, and 0 asks no check |
 
-With neither bit 1 nor bit 2 the walk starts at the newest entry. A filtered walk
+With neither bit 1 nor bit 2 the walk starts at the newest entry. The badge of bit 0 never
+matches a `previous` entry: that entry's badge is the previous boot's, which can name another
+sender in this one. A filtered walk
 serves an interactive reader, which counts no gap; a reader that counts the
 entries it missed walks unfiltered.
 
@@ -520,7 +529,7 @@ The reply carries as many whole entries as fit its 64 data words, from
 | 0 | `seq` (§ History) |
 | 1 | `us` |
 | 2 | the slot serial of the sender's slot (§ `log_labels::QUERY_SLOTS` (16)), whose row carries its badge |
-| 3 | level in bits 0-7 (`ipc::stream_labels::LEVEL_*`), kind in bits 8-11 (`ENTRY_TEXT` 0, `ENTRY_RECORD` 1), origin in bits 12-15 (`ORIGIN_LIVE` 0, retained by this logd instance; `ORIGIN_RELAYED` 1, installed from init-logd's handover), the byte length in bits 16-31, the slot's name generation when the entry was retained in bits 32-63 |
+| 3 | level in bits 0-7 (`ipc::stream_labels::LEVEL_*`), kind in bits 8-11 (`ENTRY_TEXT` 0, `ENTRY_RECORD` 1), origin in bits 12-15 (`ORIGIN_LIVE` 0, retained by this logd instance; `ORIGIN_RELAYED` 1, installed from init-logd's handover; `ORIGIN_PREVIOUS` 2, installed from the previous boot's persistent store, its `us` that boot's clock), the byte length in bits 16-31, the slot's name generation when the entry was retained in bits 32-63 |
 | 4 on | the entry's bytes (§ History), zero-padded to a word |
 
 Every entry fits one reply: the longest, a `RECORD_MAX_BYTES` (480) record,
@@ -837,9 +846,9 @@ does not wait inside logd: the caller asks again. The wire format is defined in 
 
 | Request word | Content |
 |---|---|
-| `data[0]` | `LOG_LABELS_VERSION` (9), checked on every request |
-| `data[1]` | 0 for a new flush, 1 to ask again for the token in `data[2]`; any other value: `FLUSH_INVALID` |
-| `data[2]` | the token of an earlier answer, with `data[1]` = 1 |
+| `data[0]` | `LOG_LABELS_VERSION` (10), checked on every request |
+| `data[1]` | flags: bit 0 (`AGAIN`) set to ask again for the token in `data[2]`, clear for a new flush; bit 1 (`ORDERLY`) set for a flush before an orderly end of the system; bit 2 (`RESUME`) set for one after an orderly end that did not happen; any other bit, or both `ORDERLY` and `RESUME`, set: `FLUSH_INVALID` |
+| `data[2]` | the token of an earlier answer, with `AGAIN` |
 
 The reply's label is its status:
 
@@ -849,7 +858,7 @@ The reply's label is its status:
 | `FLUSH_PENDING` | 1 | `data[0]`: the token; `data[1]`: the retry hint, in milliseconds |
 | `FLUSH_DENIED` | 2 | none: the badge carries no `LOG_FLUSH_AUTHORITY` |
 | `FLUSH_VERSION_MISMATCH` | 3 | none: `data[0]` is not logd's `LOG_LABELS_VERSION` |
-| `FLUSH_INVALID` | 4 | none: `data[1]` is neither 0 nor 1 |
+| `FLUSH_INVALID` | 4 | none: `data[1]` sets a bit other than `AGAIN`, `ORDERLY` and `RESUME`, or both of the last two |
 
 - **Token.** A new flush's token marks the end of the log as logd holds it when it answers: the
   `seq` the next retained entry takes (§ History). A client never reads the token. It hands it
@@ -879,6 +888,20 @@ The reply's label is its status:
   the kernel's. A line whose message is still being served when the flush is answered is not
   covered, nor is one refused `WINDOW_FULL` and not yet sent again, nor one sent after. Such a
   line races the power-off however the barrier is built.
+- **Orderly end.** A request with `ORDERLY` (`ipc::log_flush::Flush::OrderlyEnd`) also clears logd's
+  persistent store before it is answered, so the next boot shows no line of a boot that ended as it
+  was asked to ([sinks.md](sinks.md) § Persistent store, The orderly end); logd clears it on the
+  first such request after its start or after a `RESUME`, and writes nothing more of the boot to it
+  until a `RESUME` reopens it, so a request asked again finds it cleared and an orderly end after a
+  resume clears it again. pwrmgr sets the flag before the power-off or reset a `SHUTDOWN` or
+  `REBOOT` request or the power button orders, and acpid before a write that pwrmgr's request marks
+  orderly (`acpid_labels::END_ORDERLY` in `data[2]`); pwrmgr's power-off on a core service's death,
+  and every other holder's flush, set none, so the ring keeps the lines that led to them.
+- **Resume.** A request with `RESUME` (`ipc::log_flush::Flush::Resume`) says that the orderly end
+  did not happen: the power-off or reset returned. logd reopens its persistent store and writes the
+  entries its history holds to it again before it answers, so a failure that follows is kept for
+  the next boot; a store no orderly end cleared is left as it is. pwrmgr sets it when a power-off or
+  reset it marked orderly returns.
 
 ### Lines lost by decision
 
@@ -888,8 +911,9 @@ both are decisions, not defects:
 - **Kernel panic.** A kernel panic stops every CPU with logd's unwritten entries in its memory. The
   kernel's own panic output goes to the console directly, but the senders' last lines are lost: at
   worst every sender's window, `HOLD_WINDOW` (16) entries each, twice that for those at `error`
-  or more severe, and all the entries the serial sink was behind when it last stalled. pstore,
-  which keeps the history across a reset, is #1498 ([sinks.md](sinks.md) § pstore).
+  or more severe, and all the entries the serial sink was behind when it last stalled. The
+  persistent-store sink keeps them across the warm reset that follows, when the platform keeps
+  RAM: the next boot shows them ([sinks.md](sinks.md) § Persistent store).
 - **logd's own death.** The entries logd holds unwritten die with it. When no next instance
   follows, svcmgr's own lines about the death are not lost: svcmgr logs them while init-logd may
   still serve the log endpoint, and otherwise prints them on the serial driver itself (svcmgr
@@ -915,7 +939,7 @@ logd's main thread waits on a `WaitSet` of up to 5 members:
 |---|---|---|
 | `WS_BADGE_DEATH` (1) | RECV on logd's death-notification `EventQueue` | drained on the wake |
 | `WS_BADGE_RESYNC` (2) | logd's resync `Notification` | bit `RESYNC_WALK_DONE` (1): the resync helper thread's walk has ended; bit `RESYNC_REQUESTED` (2): a drain asks for a resync (§ Death-queue resync) |
-| `WS_BADGE_WATCHES` (3, 4) | the serial and the framebuffer class watch `Notification`s, each when devmgr registered it | the class's driver changed; the sink's driver is resolved again (§ Output sinks) |
+| `WS_BADGE_WATCHES` (3, 4) | the serial and the framebuffer class watch `Notification`s, each when devmgr registered it, at start or, for one devmgr did not answer within `DRIVER_RESOLVE_MS`, once the gate is open ([handover protocol](handover-protocol.md#startup-ordering) § Startup ordering) | the class's driver changed; the sink's driver is resolved again (§ Output sinks) |
 | `WS_BADGE_SUBSCRIPTIONS` (5) | RECV on the subscriptions' `EventQueue`, of `SUBSCRIBERS_MAX + SINK_SUBSCRIBERS_MAX` (12) entries and observer nodes, when logd could make it | drained on the wake: each post whose correlator names a subscription's index and current generation ends it (§ Subscriptions) |
 
 logd serves on without the subscriptions' queue, and then refuses every

@@ -82,7 +82,7 @@ pub fn run(cpu_count: usize)
     let base = SAMPLES_PTR.load(Ordering::Acquire);
     if base.is_null()
     {
-        crate::kprintln!("entropy: SELFTEST FAIL: samples not allocated");
+        crate::kprintln!(critical: "entropy: SELFTEST FAIL, samples not allocated");
         return;
     }
     // SAFETY: slab sized to CPU_COUNT >= cpu_count; all writes published before
@@ -103,7 +103,7 @@ pub fn run(cpu_count: usize)
         online = online.saturating_add(1);
         if s.bytes.iter().all(|&b| b == 0)
         {
-            crate::kprintln!("entropy: SELFTEST FAIL: cpu {} produced no output", cpu);
+            crate::kprintln!(critical: "entropy: SELFTEST FAIL, CPU sample empty, cpu={}", cpu);
             return;
         }
         for b in s.bytes
@@ -114,7 +114,7 @@ pub fn run(cpu_count: usize)
 
     if online == 0
     {
-        crate::kprintln!("entropy: SELFTEST FAIL: no CPU captured a sample");
+        crate::kprintln!(critical: "entropy: SELFTEST FAIL, no CPU captured a sample");
         return;
     }
 
@@ -131,7 +131,7 @@ pub fn run(cpu_count: usize)
         {
             if b.captured && a.bytes == b.bytes
             {
-                crate::kprintln!("entropy: SELFTEST FAIL: cpus {} and {} match", i, j);
+                crate::kprintln!(critical: "entropy: SELFTEST FAIL, CPU samples equal, cpus={},{}", i, j);
                 return;
             }
         }
@@ -142,12 +142,12 @@ pub fn run(cpu_count: usize)
     if set_bits < total_bits / 4 || set_bits > total_bits.saturating_mul(3) / 4
     {
         crate::kprintln!(
-            "entropy: SELFTEST FAIL: bit balance {}/{}",
+            critical: "entropy: SELFTEST FAIL, bit balance out of range, set={} total={}",
             set_bits,
             total_bits
         );
         return;
     }
 
-    crate::kprintln!("entropy: SELFTEST PASS ({} CPU(s))", online);
+    crate::kprintln!("entropy: SELFTEST PASS, cpus={}", online);
 }

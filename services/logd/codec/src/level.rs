@@ -15,27 +15,11 @@ use ipc::stream_labels::{
     LEVEL_WARN, level_or_info,
 };
 
-/// Columns a tag is padded to: the longest tag, `NOTICE`.
-pub const TAG_WIDTH: usize = 6;
-
-/// The tag of `level`: `EMERG`, `ALERT`, `CRIT`, `ERROR`, `WARN`,
-/// `NOTICE`, `INFO`, or `DEBUG`; any other code is tagged `INFO`, as a
-/// receiver reads it ([`level_or_info`]). At most [`TAG_WIDTH`] bytes.
-#[must_use]
-pub fn tag(level: u64) -> &'static str
-{
-    match level_or_info(level)
-    {
-        LEVEL_EMERGENCY => "EMERG",
-        LEVEL_ALERT => "ALERT",
-        LEVEL_CRITICAL => "CRIT",
-        LEVEL_ERROR => "ERROR",
-        LEVEL_WARN => "WARN",
-        LEVEL_NOTICE => "NOTICE",
-        LEVEL_DEBUG => "DEBUG",
-        _ => "INFO",
-    }
-}
+/// The tag of a level (`EMERG`, `ALERT`, `CRIT`, `ERROR`, `WARN`,
+/// `NOTICE`, `INFO`, `DEBUG`; any other code `INFO`, as a receiver reads it
+/// with [`level_or_info`]) and the columns it is padded to, defined once for
+/// every writer of the console shape (`shared/console-prefix`).
+pub use console_prefix::{TAG_WIDTH, tag};
 
 /// The colours a level tag is drawn in, each an index of the terminal's
 /// 16-colour palette (`shared/ansi`).

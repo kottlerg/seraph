@@ -233,7 +233,7 @@ pub mod pwrmgr_errors;
 
 /// Wire-protocol version of [`acpid_labels`]; bumped as the block comment above
 /// the label modules describes, which also lists its runtime check, if any.
-pub const ACPID_LABELS_VERSION: u32 = 4;
+pub const ACPID_LABELS_VERSION: u32 = 5;
 pub mod acpid_labels;
 
 pub mod acpid_errors;
@@ -274,8 +274,9 @@ mod devmgr_client;
 
 pub use devmgr_client::{
     ClassCallError, ClassWatch, ReadyError, Refresh, await_device, class_name_of, decline_restart,
-    first_device, first_device_from, first_device_timeout, mint_class_send, query_device,
-    query_device_location, query_device_timeout, refresh_device, report_driver_ready, watch_class,
+    first_device, first_device_from, first_device_from_within, first_device_timeout,
+    mint_class_send, query_device, query_device_location, query_device_timeout, refresh_device,
+    report_driver_ready, watch_class, watch_class_timeout,
 };
 
 pub mod device_info_kind;
@@ -372,7 +373,7 @@ pub mod log_badges;
 
 /// Wire-protocol version of [`log_labels`]; bumped as the block comment above
 /// the label modules describes, which also lists its runtime check, if any.
-pub const LOG_LABELS_VERSION: u32 = 9;
+pub const LOG_LABELS_VERSION: u32 = 10;
 pub mod log_labels;
 
 // ── Bootstrap protocol ──────────────────────────────────────────────────────

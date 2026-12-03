@@ -306,7 +306,7 @@ unsafe fn terminate(tcb: *mut ThreadControlBlock, ip: u64) -> !
     // SAFETY: tcb valid; thread_id is fixed at creation.
     let tid = unsafe { (*tcb).thread_id };
     crate::kprintln_fault!(
-        "USERSPACE FAULT: tid={} cpu={} cause=run-limit ip={:#x}",
+        warn: "USERSPACE FAULT: tid={} cpu={} cause=run-limit ip={:#x}",
         tid,
         crate::arch::current::cpu::current_cpu(),
         ip

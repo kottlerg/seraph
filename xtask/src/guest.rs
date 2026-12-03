@@ -429,6 +429,21 @@ mod tests
     }
 
     #[test]
+    fn a_marker_matches_whatever_the_level_before_it()
+    {
+        // The vmgenid case's change marker, as logd renders the kernel's
+        // notice record: the marker is found inside the line, not at its start.
+        let mut guest =
+            echoing("[    3.100000] NOTICE [kernel] entropy: VM generation change detected\n");
+        guest
+            .wait_for_markers(
+                &["entropy: VM generation change detected"],
+                Duration::from_secs(10),
+            )
+            .unwrap();
+    }
+
+    #[test]
     fn teardown_kills_reaps_and_joins_a_live_guest()
     {
         let mut guest = Guest::from_child(stand_in(Stdio::piped())).unwrap();

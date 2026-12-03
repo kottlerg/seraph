@@ -1285,6 +1285,7 @@ pub fn napot_group_coalesces(ctx: &TestContext) -> TestResult
 fn napot_coalesce_case(ctx: &TestContext, run: &NapotRun) -> TestResult
 {
     const MAP_FAILED: &str = "mm::napot_group_coalesces: mem_map failed";
+    const HALF: [usize; NAPOT_PAGES / 2] = [0, 1, 2, 3, 4, 5, 6, 7];
     let all: [usize; NAPOT_PAGES] = core::array::from_fn(|i| i);
     // SAFETY: `NAPOT_VA` is a scratch VA (crate docs § Scratch VAs).
     unsafe { run.map(ctx.aspace_cap, NAPOT_VA, 0, NAPOT_PAGES) }.map_err(|_| MAP_FAILED)?;
@@ -1311,7 +1312,6 @@ fn napot_coalesce_case(ctx: &TestContext, run: &NapotRun) -> TestResult
 
     // Two spans that cut the group between them cover it: each reads the
     // group, and neither clears a member.
-    const HALF: [usize; NAPOT_PAGES / 2] = [0, 1, 2, 3, 4, 5, 6, 7];
     napot_store(NAPOT_VA, 0, 0x30);
     let (low, high) = if NAPOT_COALESCES
     {

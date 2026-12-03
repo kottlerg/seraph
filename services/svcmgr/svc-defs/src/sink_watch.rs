@@ -106,9 +106,10 @@ pub enum Watch
     {
         ms: u64
     },
-    /// The bound passed with the gate closed: report the instance once, with
-    /// the step it reached, and call [`SinkStart::reported`].
-    Report(Reached),
+    /// The bound passed with the gate closed as far as svcmgr has read: read
+    /// the open Notification, pass its bits to [`SinkStart::on_bits`], then
+    /// call [`SinkStart::report`].
+    Due,
 }
 
 /// The milliseconds from an instance's creation to each step svcmgr has read,
@@ -319,7 +320,7 @@ impl SinkStart
     /// Where the watch of the instance's gate stands at `now_ns`. Only a
     /// [`Kind::Restart`] instance whose round was served is watched; its
     /// deadline is [`SINK_OPEN_BOUND_MS`] after the round. The report comes
-    /// once: after [`SinkStart::reported`] the watch is idle.
+    /// once: after [`SinkStart::report`] has made it the watch is idle.
     #[must_use]
     pub const fn poll(&self, now_ns: u64) -> Watch
     {
@@ -335,7 +336,7 @@ impl SinkStart
         let deadline_ns = round_ns.saturating_add(SINK_OPEN_BOUND_NS);
         if now_ns >= deadline_ns
         {
-            return Watch::Report(self.reached());
+            return Watch::Due;
         }
         let left = deadline_ns.saturating_sub(now_ns).div_ceil(NS_PER_MS);
         Watch::Wait {
@@ -343,10 +344,20 @@ impl SinkStart
         }
     }
 
-    /// The watch's report was made: the watch is idle from now on.
-    pub const fn reported(&mut self)
+    /// After a [`Watch::Due`], once svcmgr has read the open Notification
+    /// and passed its bits to [`SinkStart::on_bits`]: the step to report
+    /// when the gate is still closed at `now_ns`, the report then made and the
+    /// watch idle from now on; `None` when that read opened the gate or the
+    /// watch is not due. A gate bit the instance sent before the deadline,
+    /// while svcmgr was busy, so cancels the report.
+    pub const fn report(&mut self, now_ns: u64) -> Option<Reached>
     {
+        if !matches!(self.poll(now_ns), Watch::Due)
+        {
+            return None;
+        }
         self.reported = true;
+        Some(self.reached())
     }
 }
 
@@ -452,12 +463,36 @@ mod tests
         let mut start = SinkStart::new(Kind::Restart, 0);
         start.round_served(0);
         let _ = start.on_bits(OWNER_STARTED, MS);
-        assert_eq!(
-            start.poll(SINK_OPEN_BOUND_NS),
-            Watch::Report(Reached::Owner)
-        );
-        start.reported();
+        assert_eq!(start.poll(SINK_OPEN_BOUND_NS), Watch::Due);
+        assert_eq!(start.report(SINK_OPEN_BOUND_NS), Some(Reached::Owner));
         assert_eq!(start.poll(SINK_OPEN_BOUND_NS + MS), Watch::Idle);
+        assert_eq!(start.report(SINK_OPEN_BOUND_NS + MS), None);
+    }
+
+    // The defect caught (PR #1943's review): the watch reported the step from
+    // the bits svcmgr had read before its wait, so a gate opened within the
+    // bound while svcmgr was busy was reported not open. The report follows
+    // the read made at the deadline.
+    #[test]
+    fn a_gate_read_at_the_deadline_cancels_the_report()
+    {
+        let mut start = SinkStart::new(Kind::Restart, 0);
+        start.round_served(0);
+        let _ = start.on_bits(OWNER_STARTED, MS);
+        assert_eq!(start.poll(SINK_OPEN_BOUND_NS + MS), Watch::Due);
+        assert!(start.on_bits(CONSOLE_WRITERS_OPEN | GATE_OPEN, SINK_OPEN_BOUND_NS + MS));
+        assert_eq!(start.report(SINK_OPEN_BOUND_NS + MS), None);
+        assert_eq!(start.poll(SINK_OPEN_BOUND_NS + 2 * MS), Watch::Idle);
+    }
+
+    #[test]
+    fn no_report_before_the_deadline()
+    {
+        let mut start = SinkStart::new(Kind::Restart, 0);
+        assert_eq!(start.report(SINK_OPEN_BOUND_NS), None);
+        start.round_served(0);
+        assert_eq!(start.report(SINK_OPEN_BOUND_NS - 1), None);
+        assert_eq!(start.report(SINK_OPEN_BOUND_NS), Some(Reached::Round));
     }
 
     #[test]

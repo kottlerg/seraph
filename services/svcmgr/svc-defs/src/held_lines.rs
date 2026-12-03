@@ -8,8 +8,9 @@
 //! words on every path. For the log sink, whose lines svcmgr holds until a
 //! next instance runs (`services/svcmgr/docs/restart-protocol.md`
 //! § Supervision hierarchy), [`HeldLines`] gives the lines to log once one
-//! runs, and the lines svcmgr prints to the serial driver itself when none
-//! will (`crate::emergency`).
+//! runs, and the lines svcmgr writes when none will: logged while init-logd
+//! may still serve, else printed to the serial driver itself
+//! (`crate::emergency`).
 
 use core::fmt;
 

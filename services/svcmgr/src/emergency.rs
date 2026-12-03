@@ -5,8 +5,9 @@
 
 //! svcmgr's emergency print: its lines written to the serial driver itself,
 //! when no log sink will take them. svcmgr makes it when the log sink is down
-//! for good, and when a restarted one has not opened its gate within its
-//! bound (`services/svcmgr/docs/restart-protocol.md` § Log sink start and
+//! for good with no init-logd serving, and when a restarted one has not
+//! opened its gate within its bound
+//! (`services/svcmgr/docs/restart-protocol.md` § Log sink start and
 //! emergency print). The bytes and the calls are `svcmgr_defs::emergency`'s.
 //! Every call is bounded, the print logs nothing, and it stops at the first
 //! call that fails: a driver that does not answer costs svcmgr's main loop at

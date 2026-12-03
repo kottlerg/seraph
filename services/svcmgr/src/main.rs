@@ -51,7 +51,7 @@ use svcmgr_defs::DeathTag;
 use svcmgr_defs::drivers_dir;
 use svcmgr_defs::memory_wait::{MemoryWaits, Timer, Waiters, Wake};
 use svcmgr_defs::serial_clients::{Release, SINK_OPEN_BOUND_MS, Step, shorter_timeout};
-use svcmgr_defs::sink_watch::{NotOpenLine, OpenLine, Reached, Watch};
+use svcmgr_defs::sink_watch::{NotOpenLine, OpenLine, Watch};
 use syscall_abi::SyscallError;
 
 /// Monotonic time since the first call, in nanoseconds, for the windowed
@@ -831,17 +831,7 @@ fn event_loop(
                     retry_memory_waits(state, &restart_ctx, wake);
                 }
             }
-            WS_BADGE_SINK_OPEN =>
-            {
-                let bits =
-                    syscall::notification_try_wait(restart_ctx.sink_open_notification).unwrap_or(0);
-                sink_steps(state, &restart_ctx, bits);
-                if svcmgr_defs::serial_clients::writers_open(bits)
-                    && let Some(Step::Release(release)) = poll_serial_clients(state, true)
-                {
-                    release_serial_clients(state, &restart_ctx, release);
-                }
-            }
+            WS_BADGE_SINK_OPEN => read_sink_open(state, &restart_ctx),
             other => std::os::seraph::log!(warn: "unexpected wait-set badge {other}"),
         }
     }
@@ -856,6 +846,24 @@ fn log_sink_name(table: &ServiceTable) -> Option<&str>
         .zip(&table.recipes)
         .find(|(_, recipe)| recipe.as_ref().is_some_and(|r| r.log_sink))
         .map(|(svc, _)| svc.name_str())
+}
+
+/// Read the log-sink open Notification: record the step bits the running
+/// instance signalled ([`sink_steps`]), and release the serial clients on the
+/// console writers' bit.
+fn read_sink_open(state: &mut SvcmgrState, ctx: &restart::RestartCtx)
+{
+    if ctx.sink_open_notification == 0
+    {
+        return;
+    }
+    let bits = syscall::notification_try_wait(ctx.sink_open_notification).unwrap_or(0);
+    sink_steps(state, ctx, bits);
+    if svcmgr_defs::serial_clients::writers_open(bits)
+        && let Some(Step::Release(release)) = poll_serial_clients(state, true)
+    {
+        release_serial_clients(state, ctx, release);
+    }
 }
 
 /// Record the step `bits` the running log-sink instance signalled
@@ -880,17 +888,26 @@ fn sink_steps(state: &SvcmgrState, ctx: &restart::RestartCtx, bits: u64)
     ctx.sink_start.set(Some(start));
 }
 
-/// A restarted log-sink instance has not opened its gate within its bound,
-/// having reached `reached`: print that, and the held lines of the death it
-/// restarted, on the serial driver (`emergency::print`), since no log sink
-/// takes svcmgr's lines. The report is made once per instance.
-fn report_sink_not_open(state: &mut SvcmgrState, ctx: &restart::RestartCtx, reached: Reached)
+/// The watch of a restarted log-sink instance is due, and the open
+/// Notification has been read since: when the gate is still closed
+/// (`SinkStart::report`), print that and the step the instance reached, and
+/// the held lines of the death it restarted, on the serial driver
+/// (`emergency::print`), since no log sink takes svcmgr's lines. The report
+/// is made once per instance.
+fn report_sink_not_open(state: &mut SvcmgrState, ctx: &restart::RestartCtx)
 {
-    if let Some(mut start) = ctx.sink_start.get()
+    let Some(mut start) = ctx.sink_start.get()
+    else
     {
-        start.reported();
-        ctx.sink_start.set(Some(start));
-    }
+        return;
+    };
+    let reached = start.report(now_ns());
+    ctx.sink_start.set(Some(start));
+    let Some(reached) = reached
+    else
+    {
+        return;
+    };
     let SvcmgrState {
         table, registry, ..
     } = state;
@@ -921,7 +938,9 @@ fn report_sink_not_open(state: &mut SvcmgrState, ctx: &restart::RestartCtx, reac
 /// - The serial clients' wait for the log sink's signal: its bound and an
 ///   absent log sink are read before every wait, the signal on its badge, or
 ///   the console writers' bit svcmgr cleared before a log-sink start.
-/// - The watch of a restarted log sink's gate (`SinkStart::poll`).
+/// - The watch of a restarted log sink's gate (`SinkStart::poll`): when it
+///   is due, the open Notification is read before the report is decided, so
+///   a gate bit sent while svcmgr was busy is not reported as a closed gate.
 fn wait_timeout(state: &mut SvcmgrState, ctx: &restart::RestartCtx) -> Option<u64>
 {
     let waiting = memory_waiters(state);
@@ -956,9 +975,10 @@ fn wait_timeout(state: &mut SvcmgrState, ctx: &restart::RestartCtx) -> Option<u6
     {
         Watch::Idle => 0,
         Watch::Wait { ms } => ms,
-        Watch::Report(reached) =>
+        Watch::Due =>
         {
-            report_sink_not_open(state, ctx, reached);
+            read_sink_open(state, ctx);
+            report_sink_not_open(state, ctx);
             return None;
         }
     };

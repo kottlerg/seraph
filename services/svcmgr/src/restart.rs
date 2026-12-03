@@ -844,7 +844,7 @@ pub fn retry_memory_wait(
                 routed_reason: wait.exit_reason,
                 bootstrap_deaths: wait.bootstrap_deaths,
                 last_reason: wait.last_exit_reason,
-                waited: Some(wait.waited()),
+                waited: Some(wait.retried(retry).waited()),
             };
             Some(permanent_death_outcome(
                 svc,
@@ -995,10 +995,13 @@ pub(crate) fn log_line(line: &Line<'_>)
 /// (caller initiates graceful shutdown); `false` → `Degraded` (continue).
 /// `down` says why, and whether the service ended as its policy wants or was
 /// lost, which sets the level of a non-critical service's line. With
-/// [`DeathLines::Held`] (the log-sink service) no log sink will take a line:
-/// svcmgr prints the held lines of the death (`held`), why, and the last
-/// line on the serial driver itself (`crate::emergency`), before the caller
-/// starts any shutdown.
+/// [`DeathLines::Held`] (the log-sink service) svcmgr writes the held lines
+/// of the death (`held`), why, and the last line before the caller starts
+/// any shutdown: it logs them while procmgr does not report init reaped
+/// (`svcmgr_defs::log_sink_handover_owed`), since init-logd may still serve
+/// the log endpoint and is then the UART's only userspace writer; otherwise
+/// no log sink will take a line, and it prints them on the serial driver
+/// itself (`crate::emergency`).
 fn permanent_death_outcome(
     svc: &ServiceEntry,
     ctx: &RestartCtx,
@@ -1011,6 +1014,13 @@ fn permanent_death_outcome(
     match lines
     {
         DeathLines::Written => log_line(&down.last_line(service_of(svc))),
+        DeathLines::Held if svcmgr_defs::log_sink_handover_owed(init_reaped(ctx)) =>
+        {
+            for line in held.down(service_of(svc), down)
+            {
+                log_line(&line);
+            }
+        }
         DeathLines::Held =>
         {
             crate::emergency::print(registry, ctx.ipc_buf, held.down(service_of(svc), down));

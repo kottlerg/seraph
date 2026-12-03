@@ -5,7 +5,8 @@
 
 //! The bytes of svcmgr's emergency print, and the serial-driver calls that
 //! write them. When no log sink will take svcmgr's lines (the log sink is down
-//! for good, or a restarted one has not opened its gate within its bound),
+//! for good with no init-logd serving, or a restarted one has not opened its
+//! gate within its bound),
 //! svcmgr writes its held lines to the serial driver itself
 //! (`docs/console-model.md` § Ownership across the boot lifecycle). Each line
 //! is the bytes logd's serial sink would write for it in the default fields:

@@ -391,6 +391,20 @@ impl MemoryWait
         }
     }
 
+    /// This wait after `retry` of it was refused: a retry that counts
+    /// ([`Retry::counts`]) adds one to its timed retries. The wait
+    /// [`MemoryWaits::on_refusal`] ends down is reported so, its last retry
+    /// counted.
+    #[must_use]
+    pub const fn retried(mut self, retry: Retry) -> Self
+    {
+        if retry.counts(&self)
+        {
+            self.timed_retries = self.timed_retries.saturating_add(1);
+        }
+        self
+    }
+
     /// What a restart this wait made reports of it ([`WaitedLine`]).
     #[must_use]
     pub const fn waited(&self) -> Waited
@@ -564,12 +578,9 @@ impl MemoryWaits
                 last_exit_reason: exit_reason,
                 first_failure: failure,
             }),
-            Refused::Retried { mut wait, retry } =>
+            Refused::Retried { wait, retry } =>
             {
-                if retry.counts(&wait)
-                {
-                    wait.timed_retries = wait.timed_retries.saturating_add(1);
-                }
+                let wait = wait.retried(retry);
                 (wait.timed_retries < limit).then_some(wait)
             }
         }
@@ -1009,6 +1020,29 @@ mod tests
                 None
             );
         }
+    }
+
+    // The defect caught (PR #1943's review): the log sink's give-up print
+    // reported the wait as it stood before its last refused retry, one timed
+    // retry short of the limit. The wait after that refusal counts it.
+    #[test]
+    fn the_wait_given_up_counts_its_last_retry()
+    {
+        let waits = at(Some(PRESSURE_NORMAL));
+        let mut wait = log_sink_waiting();
+        for _ in 1..LOG_SINK_RETRY_LIMIT
+        {
+            wait = waits
+                .on_refusal(Refused::Retried { wait, retry: TIMER }, Other, LogSink)
+                .expect("below the limit");
+        }
+        assert_eq!(
+            waits.on_refusal(Refused::Retried { wait, retry: TIMER }, Other, LogSink),
+            None
+        );
+        let given_up = wait.retried(TIMER).waited();
+        assert_eq!(given_up.timed_retries, LOG_SINK_RETRY_LIMIT);
+        assert_eq!(wait.retried(SIGNAL).timed_retries, LOG_SINK_RETRY_LIMIT - 1);
     }
 
     // The timer runs while the log sink waits, whatever the level reads, and

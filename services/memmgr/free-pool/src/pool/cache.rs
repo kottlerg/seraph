@@ -29,7 +29,7 @@
 
 use super::FreePool;
 use crate::arena::{Arena, CacheNode, NODE_NULL, Node, NodeIdx, SlotStore};
-use crate::{CHUNK_BYTES, DEMAND_CHUNK_PAGES, FreeRun};
+use crate::{CHUNK_BYTES, DEMAND_CHUNK_PAGES, FreeRun, PAGE_SIZE};
 
 /// The most runs one cache holds.
 pub const CACHE_CHUNKS_MAX: u32 = 32;
@@ -61,6 +61,13 @@ pub fn cache_bound(pool_total: u64, threads: u64) -> u32
     u32::try_from(chunks).unwrap_or(CACHE_CHUNKS_MAX)
 }
 
+/// The pages from `phys_base` up to the next physical address that is a
+/// multiple of [`CHUNK_BYTES`]: `0` for an aligned base.
+const fn head_to_chunk_alignment(phys_base: u64) -> u64
+{
+    (CHUNK_BYTES.wrapping_sub(phys_base % CHUNK_BYTES) % CHUNK_BYTES) / PAGE_SIZE
+}
+
 /// A run [`FreePool::begin_refill`] took off the pool for a cache, counted
 /// as cached until [`FreePool::end_refill`] files its chunk runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,18 +75,22 @@ pub fn cache_bound(pool_total: u64, threads: u64) -> u32
 pub struct Refill
 {
     run: FreeRun,
+    /// Pages at the run's start below its first [`CHUNK_BYTES`]-aligned
+    /// physical address, which the split gives back rather than cache.
+    head: u64,
     /// [`FreePool::drains`] when the refill began.
     drains: u64,
 }
 
-/// The chunk runs a refill's split made, and the rest of its run a refused
-/// split left whole.
+/// The chunk runs a refill's split made, the head below their aligned
+/// start, and the rest of its run a refused split left whole.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[must_use]
 pub struct RefillRuns
 {
     chunks: [FreeRun; CACHE_CHUNKS_MAX as usize],
     count: usize,
+    head: Option<FreeRun>,
     rest: Option<FreeRun>,
     drains: u64,
 }
@@ -102,17 +113,40 @@ impl Refill
     /// Split the run into chunk runs of [`DEMAND_CHUNK_PAGES`] pages by
     /// `split(cap_slot, offset)` (the kernel's `memory_split`, as in
     /// [`FreePool::take_exactly`]), with G released: the run is the refill's
-    /// alone. A refused split ends the splitting, and what is left of the run
-    /// past the chunks made so far stays whole.
+    /// alone. The head below the run's first [`CHUNK_BYTES`]-aligned
+    /// physical address is split off first, so each chunk run starts at an
+    /// aligned address, congruent with the aligned demand chunk it backs. A
+    /// refused split ends the splitting, and what is left of the run past the
+    /// runs made so far stays whole.
     pub fn split(self, mut split: impl FnMut(u64, u64) -> Option<u64>) -> RefillRuns
     {
         let mut out = RefillRuns {
             chunks: [NO_RUN; CACHE_CHUNKS_MAX as usize],
             count: 0,
+            head: None,
             rest: None,
             drains: self.drains,
         };
         let mut left = self.run;
+        if self.head > 0
+        {
+            let head_bytes = self.head.saturating_mul(PAGE_SIZE);
+            let Some(tail) = split(left.cap_slot, head_bytes)
+            else
+            {
+                out.rest = Some(left);
+                return out;
+            };
+            out.head = Some(FreeRun {
+                page_count: self.head,
+                ..left
+            });
+            left = FreeRun {
+                cap_slot: tail,
+                page_count: left.page_count.saturating_sub(self.head),
+                phys_base: left.phys_base.saturating_add(head_bytes),
+            };
+        }
         while left.page_count > CHUNK && out.count < out.chunks.len()
         {
             let Some(tail) = split(left.cap_slot, CHUNK_BYTES)
@@ -153,10 +187,10 @@ impl RefillRuns
         }
     }
 
-    /// Take the next run, chunk runs first.
+    /// Take the next run: the rest, then the head, then the chunk runs.
     pub fn pop(&mut self) -> Option<FreeRun>
     {
-        if let Some(rest) = self.rest.take()
+        if let Some(rest) = self.rest.take().or_else(|| self.head.take())
         {
             return Some(rest);
         }
@@ -171,6 +205,7 @@ impl RefillRuns
         let chunks = self.chunks.get(..self.count).unwrap_or(&[]);
         chunks
             .iter()
+            .chain(self.head.iter())
             .chain(self.rest.iter())
             .fold(0, |sum, r| sum.saturating_add(r.page_count))
     }
@@ -375,7 +410,11 @@ impl FreePool
     /// of the cache's room in chunks, at most `room` pages, off the pool,
     /// halving it while no run covers it, down to one chunk, split off its
     /// covering run by `split` (the kernel's `memory_split`), and count it
-    /// as cached. Until [`FreePool::end_refill`] the run counts in the free
+    /// as cached. A run that covers the chunks from its first
+    /// [`CHUNK_BYTES`]-aligned physical address is preferred when `room`
+    /// holds the head below that address too: the refill then also takes the
+    /// head, which [`Refill::split`] gives back, so the chunk runs it caches
+    /// are aligned. Until [`FreePool::end_refill`] the run counts in the free
     /// pages but not in the selectable ones ([`FreePool::selectable_pages`]),
     /// since no selection reaches it. `None`, changing nothing, when the
     /// cache needs no refill, `cache` holds no cache, `room` is under one
@@ -408,17 +447,12 @@ impl FreePool
         loop
         {
             let want = chunks.saturating_mul(DEMAND_CHUNK_PAGES);
-            if let Some(idx) = self.covering(arena, u64::from(want))
-                && let Some((cap_slot, phys_base)) = self.take_exactly(arena, idx, want, &mut split)
+            if let Some((run, head)) = self.take_for_refill(arena, want, room, &mut split)
             {
-                let run = FreeRun {
-                    cap_slot,
-                    page_count: u64::from(want),
-                    phys_base,
-                };
                 self.cached = self.cached.saturating_add(run.page_count);
                 return Some(Refill {
                     run,
+                    head,
                     drains: self.drains,
                 });
             }
@@ -428,6 +462,46 @@ impl FreePool
             }
             chunks /= 2;
         }
+    }
+
+    /// Take `want` pages for a refill off the pool, with the head below their
+    /// first [`CHUNK_BYTES`]-aligned physical address when a run covers both
+    /// and the two fit `room`: the run [`FreePool::covering`] finds for `want`
+    /// when it does, else the one it finds for `want + CHUNK - 1` pages, which
+    /// always covers both; else `want` pages from the first. Returns the run
+    /// and its head's pages.
+    fn take_for_refill<S: SlotStore>(
+        &mut self,
+        arena: &mut Arena<S>,
+        want: u32,
+        room: u64,
+        split: &mut impl FnMut(u64, u64) -> Option<u64>,
+    ) -> Option<(FreeRun, u64)>
+    {
+        let want_pages = u64::from(want);
+        let aligned_in = |idx| {
+            let run = super::pooled_of(arena, idx)?.run;
+            let head = head_to_chunk_alignment(run.phys_base);
+            let pages = want_pages.saturating_add(head);
+            (run.page_count >= pages && pages <= room).then_some((idx, head))
+        };
+        let first = self.covering(arena, want_pages)?;
+        let (idx, head) = aligned_in(first)
+            .or_else(|| {
+                let wider = self.covering(arena, want_pages.saturating_add(CHUNK - 1))?;
+                aligned_in(wider)
+            })
+            .unwrap_or((first, 0));
+        // `head` is below `CHUNK`, so the sum fits a `u32` when `want` does
+        // with room for a chunk.
+        let take = u32::try_from(u64::from(want).saturating_add(head)).ok()?;
+        let (cap_slot, phys_base) = self.take_exactly(arena, idx, take, split)?;
+        let run = FreeRun {
+            cap_slot,
+            page_count: u64::from(take),
+            phys_base,
+        };
+        Some((run, head))
     }
 
     /// End a refill of the cache `cache` with the runs its split made: its
@@ -453,6 +527,7 @@ impl FreePool
         let mut kept = RefillRuns {
             chunks: [NO_RUN; CACHE_CHUNKS_MAX as usize],
             count: 0,
+            head: None,
             rest: None,
             drains: runs.drains,
         };
@@ -474,9 +549,13 @@ impl FreePool
                 {
                     kept.push(run);
                 }
-                else
+                else if kept.rest.is_none()
                 {
                     kept.rest = Some(run);
+                }
+                else
+                {
+                    kept.head = Some(run);
                 }
             }
         }
@@ -662,6 +741,95 @@ mod tests
     fn merge_all(_: u64, _: u64) -> bool
     {
         true
+    }
+
+    // Defect caught: chunk runs cached at the physical offset of whatever run
+    // the refill took, so no chunk they back is congruent with its aligned
+    // 64 KiB virtual window and none can be one Svnapot translation.
+    #[test]
+    fn a_refill_from_a_misaligned_run_caches_aligned_chunk_runs()
+    {
+        let mut a = arena();
+        let mut pool = FreePool::new();
+        let cache = pool.add_cache(&mut a).unwrap();
+        pool.push(&mut a, run(1, 100 * CHUNK, 0x3000)).unwrap();
+        let mut caps = 10;
+        let refill = pool
+            .begin_refill(&mut a, cache, 8, u64::MAX, splitter(&mut caps))
+            .unwrap();
+        // The 13 pages below 0x1_0000, then 8 chunks.
+        assert_eq!(refill.run().page_count, 8 * CHUNK + 13);
+        assert_eq!(pool.free_pages(), 100 * CHUNK);
+        let mut runs = refill.split(splitter(&mut caps));
+        assert_eq!(runs.pages(), 8 * CHUNK + 13);
+        pool.end_refill(&mut a, cache, 8, &mut runs, merge_all);
+        assert_eq!(runs.pop(), None);
+        assert_eq!(pool.cache_len(&a, cache), 8);
+        assert_eq!(pool.free_pages(), 100 * CHUNK);
+        assert!(pooled(&pool, &a).contains(&run(1, 13, 0x3000)));
+        for expected in (0..8).map(|i| 0x1_0000 + i * CHUNK_BYTES)
+        {
+            let chunk = pool.cache_pop(&mut a, cache).unwrap();
+            assert_eq!((chunk.page_count, chunk.phys_base), (CHUNK, expected));
+        }
+    }
+
+    #[test]
+    fn a_refill_no_run_covers_from_an_aligned_address_takes_a_misaligned_run()
+    {
+        let mut a = arena();
+        let mut pool = FreePool::new();
+        let cache = pool.add_cache(&mut a).unwrap();
+        pool.push(&mut a, run(1, 2 * CHUNK, 0x3000)).unwrap();
+        let mut caps = 10;
+        let refill = pool
+            .begin_refill(&mut a, cache, 8, u64::MAX, splitter(&mut caps))
+            .unwrap();
+        assert_eq!(refill.run().page_count, 2 * CHUNK);
+        let mut runs = refill.split(splitter(&mut caps));
+        pool.end_refill(&mut a, cache, 8, &mut runs, merge_all);
+        assert_eq!(pool.cache_len(&a, cache), 2);
+        assert_eq!(pool.cache_pop(&mut a, cache).unwrap().phys_base, 0x3000);
+    }
+
+    #[test]
+    fn a_refill_takes_no_head_past_its_room()
+    {
+        let mut a = arena();
+        let mut pool = FreePool::new();
+        let cache = pool.add_cache(&mut a).unwrap();
+        pool.push(&mut a, run(1, 100 * CHUNK, 0x3000)).unwrap();
+        let mut caps = 10;
+        let refill = pool
+            .begin_refill(&mut a, cache, 8, 2 * CHUNK + 12, splitter(&mut caps))
+            .unwrap();
+        // Two chunks fit the room, but not with the 13-page head.
+        assert_eq!(refill.run().page_count, 2 * CHUNK);
+        assert_eq!(refill.run().phys_base, 0x3000);
+        let mut runs = refill.split(splitter(&mut caps));
+        pool.end_refill(&mut a, cache, 8, &mut runs, merge_all);
+        assert_eq!(pool.cache_len(&a, cache), 2);
+    }
+
+    #[test]
+    fn a_refused_head_split_returns_the_whole_run_to_the_pool()
+    {
+        let mut a = arena();
+        let mut pool = FreePool::new();
+        let cache = pool.add_cache(&mut a).unwrap();
+        pool.push(&mut a, run(1, 4 * CHUNK + 13, 0x3000)).unwrap();
+        let refill = pool
+            .begin_refill(&mut a, cache, 4, u64::MAX, no_split)
+            .unwrap();
+        let mut runs = refill.split(|_, _| None);
+        assert_eq!(runs.pages(), 4 * CHUNK + 13);
+        pool.end_refill(&mut a, cache, 4, &mut runs, merge_all);
+        assert_eq!(pool.cache_len(&a, cache), 0);
+        assert_eq!(pooled(&pool, &a), [run(1, 4 * CHUNK + 13, 0x3000)]);
+        assert_eq!(
+            (pool.free_pages(), pool.cached_pages()),
+            (4 * CHUNK + 13, 0)
+        );
     }
 
     #[test]

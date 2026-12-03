@@ -628,9 +628,17 @@ without one, and its faults take every run from the pool.
   what leaves the level at `NORMAL` (`free_pool::normal_room`): of the free pages outside
   `promised`, the low threshold or one page above the growth floor, whichever is more, stays
   selectable, so a refill takes no page a committed region is promised and none of the growth floor.
-  What a refused split leaves whole goes back to the pool, and so does every run of a refill a drain
-  overtook or that no arena slot took, and the pool is then coalesced. The splits' slots are part of
-  the `CSpace` mark (§ CSpace headroom).
+  A run that covers the chunks from its first 64 KiB-aligned physical address is preferred, when
+  that room holds the pages below that address too: the refill then takes those pages with it,
+  splits them off first and returns them to the pool, so every chunk run it caches starts at a 64
+  KiB-aligned address. A demand chunk of a 64 KiB-aligned region backed from the cache is then
+  congruent with its run, and on RISC-V the kernel maps it as one Svnapot group
+  ([core/kernel/docs/memory-internals.md](../../../core/kernel/docs/memory-internals.md) § NAPOT
+  Contiguity (RISC-V)). A chunk backed from the pool, when the cache is empty, takes its run as
+  `REQUIRE_CONTIGUOUS` selects it, with no alignment preference, so the pool path keeps its constant
+  steps. What a refused split leaves whole goes back to the pool, and so does every run of a refill
+  a drain overtook or that no arena slot took, and the pool is then coalesced. The splits' slots are
+  part of the `CSpace` mark (§ CSpace headroom).
 - **Drain.** When the level leaves `NORMAL` (§ Memory pressure), and before any selection from the
   pool fails (§ Reclamation), every cache is returned to the pool and the pool coalesced, so a
   grant, a fault or memmgr's own growth never goes without a run because a cache holds it, and

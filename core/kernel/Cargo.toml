@@ -41,8 +41,5 @@ sched-stages = ["dep:bench"]
 name = "kernel"
 path = "src/main.rs"
 
-[package.metadata.seraph]
-log-lint = true
-
 [lints]
 workspace = true

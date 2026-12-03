@@ -13,7 +13,6 @@
 //! seeds that name.
 
 use std::ops::ControlFlow;
-use std::os::seraph::log;
 
 use registry::Visibility;
 use svcmgr_defs::class::{CLASS_FILE_SUFFIX, CLASSES_DIR, class_publication, parse_class};
@@ -47,7 +46,7 @@ pub fn configure(
 {
     if devmgr_registry == 0
     {
-        log!(warn: "{CLASSES_DIR}: no device class configured, no devmgr-registry source");
+        crate::log!(warn: "{CLASSES_DIR}: no device class configured, no devmgr-registry source");
         return;
     }
     if server_dead(pending, endowed_servers::VFSD, ipc_buf).is_break()
@@ -60,7 +59,7 @@ pub fn configure(
         Ok(dir) => dir,
         Err(e) =>
         {
-            log!(
+            crate::log!(
                 warn: "{CLASSES_DIR}/index not read ({:?}); no device class configured",
                 e.kind()
             );
@@ -75,7 +74,7 @@ pub fn configure(
     )
     else
     {
-        log!(warn: "{CLASSES_DIR}: no device class configured, CLASS_AUTHORITY derive failed");
+        crate::log!(warn: "{CLASSES_DIR}: no device class configured, CLASS_AUTHORITY derive failed");
         return;
     };
     for filename in dir.names()
@@ -83,7 +82,7 @@ pub fn configure(
         let Some(class) = filename.strip_suffix(CLASS_FILE_SUFFIX)
         else
         {
-            log!(warn: "{CLASSES_DIR}/{filename}: named by the index but not a class file");
+            crate::log!(warn: "{CLASSES_DIR}/{filename}: named by the index but not a class file");
             continue;
         };
         if configure_one(registry, minter, &dir, class, pending, ipc_buf).is_break()
@@ -102,7 +101,7 @@ fn server_dead(pending: &[PendingRegistration], server: &str, ipc_buf: *mut u64)
 {
     if endowed_servers::death(pending, server, ipc_buf).is_some()
     {
-        log!(warn: "{CLASSES_DIR}: device class pass ended, {server} dead");
+        crate::log!(warn: "{CLASSES_DIR}: device class pass ended, {server} dead");
         return ControlFlow::Break(());
     }
     ControlFlow::Continue(())
@@ -130,7 +129,7 @@ fn configure_one(
         .try_reserve_exact(class.len().saturating_add(CLASS_FILE_SUFFIX.len()))
         .is_err()
     {
-        log!(warn: "{CLASSES_DIR}/{class}{CLASS_FILE_SUFFIX}: no memory for its file name");
+        crate::log!(warn: "{CLASSES_DIR}/{class}{CLASS_FILE_SUFFIX}: no memory for its file name");
         return ControlFlow::Continue(());
     }
     filename.push_str(class);
@@ -140,7 +139,7 @@ fn configure_one(
         Ok(verified) => verified,
         Err(e) =>
         {
-            log!(
+            crate::log!(
                 warn: "{CLASSES_DIR}/{filename}: named by the index, not read ({:?}); class not configured",
                 e.kind()
             );
@@ -150,7 +149,7 @@ fn configure_one(
     let Ok(contents) = core::str::from_utf8(verified.bytes())
     else
     {
-        log!(warn: "parse {CLASSES_DIR}/{filename}: not UTF-8");
+        crate::log!(warn: "parse {CLASSES_DIR}/{filename}: not UTF-8");
         return ControlFlow::Continue(());
     };
     let def = match parse_class(class, contents)
@@ -158,7 +157,7 @@ fn configure_one(
         Ok(d) => d,
         Err(e) =>
         {
-            log!(warn: "parse {CLASSES_DIR}/{filename}: {e}");
+            crate::log!(warn: "parse {CLASSES_DIR}/{filename}: {e}");
             return ControlFlow::Continue(());
         }
     };
@@ -169,20 +168,20 @@ fn configure_one(
             Ok(send) => send,
             Err(e) =>
             {
-                log!(warn: "{CLASSES_DIR}/{filename}: MINT_CLASS_SEND failed, {e}");
+                crate::log!(warn: "{CLASSES_DIR}/{filename}: MINT_CLASS_SEND failed, {e}");
                 return server_dead(pending, endowed_servers::DEVMGR, ipc_buf);
             }
         };
     let Some(name) = class_publication(def.stem.as_bytes())
     else
     {
-        log!(warn: "{CLASSES_DIR}/{filename}: class not published, no memory for its name");
+        crate::log!(warn: "{CLASSES_DIR}/{filename}: class not published, no memory for its name");
         let _ = syscall::cap_delete(send);
         return ControlFlow::Continue(());
     };
     if registry.publish(&name, send, Visibility::SeedOnly).is_err()
     {
-        log!(warn: "{CLASSES_DIR}/{filename}: class publish failed");
+        crate::log!(warn: "{CLASSES_DIR}/{filename}: class publish failed");
         let _ = syscall::cap_delete(send);
     }
     ControlFlow::Continue(())

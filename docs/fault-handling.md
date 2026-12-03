@@ -976,8 +976,10 @@ format, the contract the host-side symbolizer reads, in
   leaves the class unbound, not bound to the crash endpoint again; procmgr binds it back on the
   debugger's `DETACH_PROCESS`, and when the debugger dies attached.
 
-Writing reports to disk is not the crash service's: the report persists through logd's disk and
-network sinks, so the report does not wait on the filesystem (design intent; not yet implemented).
+Writing reports to disk is not the crash service's: the report persists through logd's disk sink,
+logdisk ([services/logdisk/README.md](../services/logdisk/README.md)), so the report does not wait
+on the filesystem; its persistence through a network sink is design intent (#1499; not yet
+implemented).
 A core of the dead process is the crash service's: after the log report and before the decline,
 when the `CORE_DUMP` entry of its recipe's environment names the process (`no`, the default,
 names none), it stops the process's other threads, reads their registers and extended state and

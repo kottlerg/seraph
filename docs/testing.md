@@ -1514,10 +1514,12 @@ per hotplug control, and then makes a disk leave and arrive again and a second d
    behind the IOMMU as a boot disk is, and with no MSI-X vectors), and require, in any order,
    devmgr's `virtio-blk: binds PCI` line, its `virtio-blk: boot tier not granted from the drivers
    directory` line, its `virtio-blk: Wired interrupt, 1 vector(s)` line (the line of the disk's
-   `INTx` pin: on x86_64 the one acpid's PIC-model `_PRT` routes, on riscv64 the `virt`
-   swizzle's), and the driver's `ready, entering service loop` line: the disk is bound from the
-   drivers directory's virtio-blk at the auxiliary tier, as every device unbound after the boot
-   pass is, on the wired line the firmware never programmed into it
+   `INTx` pin: on x86_64 the one acpid's PIC-model `_PRT` routes, on riscv64 the one the
+   firmware's static routes give, as
+   [services/devmgr/docs/pci-enumeration.md](../services/devmgr/docs/pci-enumeration.md)
+   § Per-Device Capability Creation says), and the driver's `ready, entering service loop`
+   line: the disk is bound from the drivers directory's virtio-blk at the auxiliary tier, as every
+   device unbound after the boot pass is, on the wired line the firmware never programmed into it
    ([services/devmgr/docs/hotplug.md](../services/devmgr/docs/hotplug.md#binding) § Binding).
    Kill QEMU.
 8. For the storage boots, stage the fixture's disk-mode recipe (`hotplug-check-disk.svc`) alone and
@@ -1736,7 +1738,7 @@ registry runs it on (its `md-test-cells` rule).
 | large-memory | Release host runs | x86_64, riscv64; debug | svctest staged as the canonical svctest cell stages it, at 4 CPUs and 8192 MiB | none | svctest's phases past the RAM sizes at which a RAM-proportional cost overtakes a fixed margin, and RAM-sized byte counts past 2^32 (Large-memory cell below) |
 | 4kn | Local and release host runs | x86_64, riscv64; debug | svctest from a 4Kn disk (`mkdisk --block-size 4096`) | none | 4096-byte logical blocks (Disk variations below) |
 | second-disk | Local and release host runs | x86_64, riscv64; debug | svctest with `/data` and swap on a second disk (`mkdisk --split-data`, `--second-disk`) | none | the data and swap partitions on their own disk, named by the storage statement |
-| shared-line | Local and release host runs | x86_64, riscv64; debug | as second-disk, both disks on one `INTx` line (`--second-disk-shared-line`) | none | two virtio-blk devices served on one interrupt line |
+| shared-line | Local and release host runs | x86_64, riscv64; debug | as second-disk, both disks on one `INTx` line (`--second-disk-shared-line`), requiring virtio-blk's first wired delivery; on riscv64 a second boot at two NUMA nodes (`--cpus 4 --numa-nodes 2 --mem 1024`) | none | two virtio-blk devices served on one interrupt line, and its delivery; on riscv64 a wired line of an APLIC domain past the first (Disk variations below) |
 | oversize-block | Local and release host runs | x86_64, riscv64; debug | svctest with a second disk at 8192-byte blocks (`--second-disk-block-size 8192`) | none | the refusal of a disk above virtio-blk's largest block size |
 | no-iommu | Local and release host runs | x86_64, riscv64; debug | svctest with the IOMMU detached (`--iommu absent`) | none | devmgr's unconfined path (Release host runs below) |
 | framebuffer | Local and release host runs | x86_64, riscv64; debug | svctest with QEMU std VGA and no window (`--display framebuffer`) | none | the framebuffer driver in the debug profile (Framebuffer cell below) |
@@ -2340,8 +2342,11 @@ lives only there; the same two disks on one `INTx` line (`--second-disk-shared-l
 the first disk onto the second's line and launches both with no MSI-X), so the svctest phases that
 read `/data` pass only when devmgr serves both virtio-blk devices on one line (a lost interrupt
 costs a disk request up to its interrupt-service thread's timed read, `ISR_POLL_MS`, not the boot,
-so the boot's time, not its outcome, shows whether both drivers acknowledge every delivery); and a
-second disk at 8192-byte blocks (`--second-disk-block-size 8192`), above virtio-blk's
+so the boot's time, not its outcome, shows whether both drivers acknowledge every delivery, and the
+boot requires virtio-blk's `interrupt: first delivery on the wired line`, without which the timed
+read alone would complete every request; on riscv64 the shared-line boot runs a second time at two
+NUMA nodes, where QEMU's `virt` wires the PCI `INTx` lines to the second socket's APLIC domain); and
+a second disk at 8192-byte blocks (`--second-disk-block-size 8192`), above virtio-blk's
 `MAX_BLOCK_SIZE` (4096), which the boot goes on without. The storage and device documents own what
 each boot exercises ([storage.md](storage.md) § GPT Role-GUID Discovery,
 [device-management.md](device-management.md) § Relationship to Other Services and § Interrupt
@@ -2351,8 +2356,9 @@ the larger of three times the slowest of these boots on the reference host (the 
 boot, 296 s) and that boot plus 100 s, rounded up to a minute, the rule the boundary budgets above
 follow; a change to these boots' times re-derives it. Each boot is a storage cell (Device surfaces
 above): in the commands below, 4kn is the first `run --runs` boot, second-disk the second,
-shared-line the third, and oversize-block the fourth, each after the `mkdisk` before it; a PR that
-owes some of the cells runs those boots, and the release host runs run all four.
+shared-line the third (and on riscv64 the fourth), and oversize-block the last, each after the
+`mkdisk` before it; a PR that owes some of the cells runs those boots, and the release host runs run
+all four.
 
 ```sh
 # Disk variations, per architecture (clean between architectures):
@@ -2364,7 +2370,12 @@ cargo xtask mkdisk --arch <arch> --repack-only --split-data
 cargo xtask run --arch <arch> --runs 1 --timeout 900 \
     --second-disk disk-data.img --test-devices
 cargo xtask run --arch <arch> --runs 1 --timeout 900 \
-    --second-disk disk-data.img --second-disk-shared-line --test-devices
+    --second-disk disk-data.img --second-disk-shared-line --test-devices \
+    --require '\[virtio-blk\] interrupt: first delivery on the wired line'
+# riscv64 only: the shared-line boot at two NUMA nodes
+cargo xtask run --arch riscv64 --runs 1 --timeout 900 --cpus 4 --numa-nodes 2 --mem 1024 \
+    --second-disk disk-data.img --second-disk-shared-line --test-devices \
+    --require '\[virtio-blk\] interrupt: first delivery on the wired line'
 cargo xtask mkdisk --arch <arch> --repack-only
 cp disk.img target/xtask/second-disk.img
 cargo xtask run --arch <arch> --runs 1 --timeout 900 \

@@ -243,11 +243,12 @@ pub(crate) fn madt_header_holds(input: &[u8]) -> Option<usize>
     end
 }
 
-/// What one MADT structure gives: its length, and the override, the I/O APIC
-/// and the controller window it holds.
+/// What one MADT structure gives: its length, the override, the I/O APIC and
+/// the controller window it holds, and whether it is an APLIC domain.
 pub(crate) struct MadtStructure
 {
     pub(crate) len: usize,
+    pub(crate) aplic: bool,
     pub(crate) source_override: Option<SourceOverride>,
     pub(crate) io_apic: Option<IoApic>,
     pub(crate) window: Option<(u64, u64)>,
@@ -299,6 +300,12 @@ pub(crate) fn madt_structure_decodes(input: &[u8], off: usize, end: usize)
         _ => None,
     }
     .filter(|&(base, length)| base != 0 && length != 0);
+    let aplic = kind == 0x1A && len >= 36 && field64(24)? != 0;
+    assert_eq!(
+        acpi::madt_aplic(input, kind, off, len),
+        aplic,
+        "an APLIC judged against its fields"
+    );
     assert_eq!(
         acpi::madt_source_override(input, kind, off, len),
         source_override,
@@ -316,6 +323,7 @@ pub(crate) fn madt_structure_decodes(input: &[u8], off: usize, end: usize)
     );
     Some(MadtStructure {
         len,
+        aplic,
         source_override,
         io_apic,
         window,
@@ -333,7 +341,8 @@ fn madt_holds(input: &[u8])
             acpi::madt_source_overrides(input).is_none()
                 && acpi::madt_io_apics(input).is_none()
                 && acpi::madt_interrupt_controllers(input).is_none()
-                && !acpi::madt_well_formed(input),
+                && !acpi::madt_well_formed(input)
+                && !acpi::madt_names_aplic(input),
             "a table that is not a MADT decoded as one"
         );
         return;
@@ -362,8 +371,10 @@ fn madt_holds(input: &[u8])
         );
     }
     let mut off = 44usize;
+    let mut names_aplic = false;
     while let Some(s) = madt_structure_decodes(input, off, end)
     {
+        names_aplic |= s.aplic;
         if s.source_override.is_some()
         {
             assert_eq!(
@@ -385,6 +396,11 @@ fn madt_holds(input: &[u8])
     assert!(
         overrides.next().is_none() && io_apics.next().is_none() && windows.next().is_none(),
         "a MADT structure past the walk's end"
+    );
+    assert_eq!(
+        acpi::madt_names_aplic(input),
+        names_aplic,
+        "a MADT judged to name an APLIC against its walk"
     );
     assert_eq!(
         acpi::madt_well_formed(input),

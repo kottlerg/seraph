@@ -33,9 +33,10 @@ logd-codec = { path = "../../logd/codec" }
 # The model of the kernel's death queue and the drain svcmgr's main loop makes,
 # for the death-resync tests.
 death-set = { path = "../../../shared/death-set", features = ["model"] }
+# `RESTART_BURST` and `RESTART_WINDOW_NS`, against which the hung log sink's
+# kill cap is checked (`sink_watch`).
+restart-budget = { path = "../../../shared/restart-budget" }
 
 [lints]
 workspace = true
 
-[package.metadata.seraph]
-log-lint = true

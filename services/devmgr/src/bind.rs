@@ -2717,7 +2717,7 @@ fn acquire_single_irq_cap(gsi: u32, irq_range: &mut IrqRangeAllocator) -> Option
 /// when one is set, else the arch `INTx` routing fallback
 /// ([`arch::current::intx_fallback_gsi`]), which on x86-64 reads the routes
 /// acpid pushed, held in `bridges`, of the nearest bridge above the device in
-/// `records` that has them. `None` for a function no line can be found for.
+/// `records` that has them, and on riscv64 the firmware's static routes. `None` for a function no line can be found for.
 pub fn device_gsi(
     pci_dev: &pci::PciDevice,
     records: &[pci::PciDevice],

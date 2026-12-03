@@ -13,11 +13,12 @@
 //! shape; and why logd cannot use `seraph::log!`, and so routes its own
 //! diagnostics and panic output to the serial driver, in the README's
 //! § Role and `docs/console-model.md`. `main` follows that order: the
-//! core-path declaration (`procmgr_labels::DECLARE_NO_CORE`), bootstrap
-//! caps, the panic sink, the SEND logd's threads call its owner thread on
-//! ([`internal`]) and the dropped `log_send_cap`, the output drivers'
-//! class watches and resolution (the serial sink a halt writes to), the
-//! output sinks' writer threads ([`Sink`]), the death EQ and its
+//! bootstrap caps, the core-path declaration
+//! (`procmgr_labels::DECLARE_NO_CORE`), the panic sink, the SEND logd's
+//! threads call its owner thread on ([`internal`]) and the dropped
+//! `log_send_cap`, the output drivers' class watches and resolution (the
+//! serial sink a halt writes to), the output sinks' writer threads
+//! ([`Sink`]), the death EQ and its
 //! registration, the wait set, the owner thread (spawned behind its gate,
 //! `services/logd/docs/ipc-interface.md` § Owner thread), the handover
 //! pull, the opening of the sinks once init-logd stops writing the UART
@@ -197,27 +198,17 @@ fn main() -> !
     )]
     let ipc_buf = startup.ipc_buffer.cast::<u64>();
 
-    // A core dump stops every thread of its process but the faulting one, and
-    // every process's log output, the crash service's line of the dump's
-    // outcome included, waits on logd's owner thread: declare this process
-    // on the core path before it spawns a thread, so the crash service reports
-    // a fault of logd and writes no core of it
-    // (`procmgr_labels::DECLARE_NO_CORE`). A refusal leaves a dump of logd to
-    // the policy, and the log calls the dump holds to their bound.
-    // SAFETY: ipc_buf is the registered IPC buffer page.
-    let _ = unsafe {
-        ipc::ipc_call(
-            startup.procmgr_endpoint,
-            &ipc::IpcMessage::new(ipc::procmgr_labels::DECLARE_NO_CORE),
-            ipc_buf,
-        )
-    };
-
+    // The bootstrap request comes before any call to another service, so
+    // svcmgr's round, which holds svcmgr's only thread until it ends at the
+    // kill deadline, waits on logd's runtime start alone
+    // (`services/svcmgr/docs/restart-protocol.md` § Hung log sink).
     let Some(caps) = bootstrap_caps(startup.creator_endpoint, ipc_buf)
     else
     {
         syscall::thread_exit();
     };
+
+    declare_no_core(startup.procmgr_endpoint, ipc_buf);
 
     // The journal's bounds, before the first line logd retains. The main
     // thread owns the state until the owner thread takes it at the gate.
@@ -251,8 +242,11 @@ fn main() -> !
     // logging (`services/devmgr/docs/responsibilities.md`, the on-disk
     // settle). Until a driver is resolved the journal keeps the lines for its
     // sink's cursor, within the history's bounds; the main thread resolves it
-    // again when devmgr signals its class's watch.
-    let watches = resolve_output_drivers(caps.serial_class, caps.fb_class, ipc_buf);
+    // again when devmgr signals its class's watch. The calls take at most
+    // [`DRIVER_RESOLVE_MS`] together, so the gate waits on no devmgr answer
+    // longer: what they leave unregistered or unresolved is finished after the
+    // gate ([`OutputDriver::finish`]).
+    let starts = resolve_output_drivers(caps.serial_class, caps.fb_class, ipc_buf);
     // Without the copy no thread of logd's reaches the owner: no line would be
     // written and no death or subscription drained, so logd halts for svcmgr
     // to restart it.
@@ -294,7 +288,7 @@ fn main() -> !
         subscriptions_eq: create_subscriptions_eq(),
         subscription_tokens: create_subscription_tokens(),
     }));
-    let ws_cap = create_wait_set(logd, watches).unwrap_or_else(|| {
+    let ws_cap = create_wait_set(logd, starts.map(|start| start.watch)).unwrap_or_else(|| {
         fatal("FATAL: wait_set create failed; halting");
         syscall::thread_exit()
     });
@@ -371,9 +365,47 @@ fn main() -> !
     {
         let _ = syscall::cap_delete(caps.sink_open);
     }
+    let watches = finish_output_drivers(starts, ws_cap, ipc_buf);
     start_wall_clock_reader(caps.timed);
     let mut resync = Resync::new(caps.procmgr_death_auth_send, resync_note);
     control_loop(ws_cap, logd, &mut resync, watches, ipc_buf);
+}
+
+/// Declare logd on the core path (`procmgr_labels::DECLARE_NO_CORE`) through
+/// `procmgr_ep`, before logd spawns a thread. A core dump stops every thread
+/// of its process but the faulting one, and every process's log output, the
+/// crash service's line of the dump's outcome included, waits on logd's owner
+/// thread: so the crash service reports a fault of logd and writes no core of
+/// it. A refusal leaves a dump of logd to the policy, and the log calls the
+/// dump holds to their bound.
+fn declare_no_core(procmgr_ep: u64, ipc_buf: *mut u64)
+{
+    // SAFETY: ipc_buf is the registered IPC buffer page.
+    let _ = unsafe {
+        ipc::ipc_call(
+            procmgr_ep,
+            &ipc::IpcMessage::new(ipc::procmgr_labels::DECLARE_NO_CORE),
+            ipc_buf,
+        )
+    };
+}
+
+/// After the gate, make the driver calls [`resolve_output_drivers`] left past
+/// its bound ([`OutputDriver::finish`]), now that the owner serves and
+/// devmgr's log lines no longer wait on logd. Returns the class watches'
+/// Notifications, in [`WS_BADGE_WATCHES`]' order, 0 for one not registered.
+fn finish_output_drivers(starts: [DriverStart; 2], ws_cap: u64, ipc_buf: *mut u64) -> [u64; 2]
+{
+    let mut watches = [0; 2];
+    for (((output, start), watch), &badge) in [&SERIAL.driver, &FB.driver]
+        .into_iter()
+        .zip(starts)
+        .zip(&mut watches)
+        .zip(&WS_BADGE_WATCHES)
+    {
+        *watch = output.finish(start, ws_cap, badge, ipc_buf);
+    }
+    watches
 }
 
 /// The caps logd's owner thread and its main thread share; the state is the
@@ -2555,29 +2587,119 @@ impl OutputDriver
     }
 
     /// Record `class`, register the class watch, then resolve the driver,
-    /// so a change after the resolution signals the watch. Returns the
-    /// watch's Notification for the main thread's wait set; 0 when none is
-    /// registered (devmgr refused it, logged).
-    fn start(&self, class: u64, what: &str, ipc_buf: *mut u64) -> u64
+    /// so a change after the resolution signals the watch, each call bounded
+    /// by the time left to `deadline`. Returns the watch's Notification for
+    /// the main thread's wait set, 0 when none is registered (devmgr refused
+    /// it, logged), and whether a call ran past the deadline, which
+    /// [`Self::finish`] makes again after the gate.
+    fn start(
+        &self,
+        class: u64,
+        what: &'static str,
+        ipc_buf: *mut u64,
+        deadline: Instant,
+    ) -> DriverStart
     {
         self.class.store(class, Ordering::Release);
+        let mut start = DriverStart {
+            what,
+            watch: 0,
+            late: false,
+        };
         if class == 0
         {
-            return 0;
+            return start;
         }
-        // SAFETY: ipc_buf is the calling thread's registered IPC buffer page.
-        let watch = match unsafe { ipc::watch_class(class, ipc_buf) }
+        let left =
+            || match ipc::call_timeout(Some(deadline.saturating_duration_since(Instant::now())))
+            {
+                ipc::CallTimeout::Ms(ms) => Some(ms),
+                ipc::CallTimeout::Unbounded | ipc::CallTimeout::Expired => None,
+            };
+        let watch = match left()
         {
-            Ok(watch) => watch.note,
+            Some(ms) =>
+            {
+                // SAFETY: ipc_buf is the calling thread's registered IPC buffer page.
+                unsafe { ipc::watch_class_timeout(class, ipc_buf, ms) }
+            }
+            None => Err(ipc::ClassCallError::Call(
+                syscall_abi::SyscallError::WouldBlock as i64,
+            )),
+        };
+        match watch
+        {
+            Ok(watch) => start.watch = watch.note,
+            Err(ipc::ClassCallError::Call(e))
+                if e == syscall_abi::SyscallError::WouldBlock as i64 =>
+            {
+                start.late = true;
+            }
             Err(e) =>
             {
                 let mut buf = SerialFmt::new();
                 let _ = write!(buf, "{what} class watch refused ({e:?}); resolved once");
                 self_log(buf.as_str());
-                0
             }
-        };
+        }
+        // SAFETY: ipc_buf is the calling thread's registered IPC buffer page.
+        let found = unsafe { ipc::first_device_from_within(class, 0, ipc_buf, left) };
+        if matches!(found, Err(ipc::ClassCallError::Call(e)) if e == syscall_abi::SyscallError::WouldBlock as i64)
+        {
+            start.late = true;
+        }
+        self.install(found.unwrap_or((0, 0)));
+        start
+    }
+
+    /// After the gate, make again the calls [`Self::start`] left past its
+    /// bound, without one: register the class watch, adding its Notification
+    /// to `ws_cap` under `badge`, when the start registered none for want of
+    /// time, then resolve the driver from ordinal 0. Returns the watch's
+    /// Notification, the start's when it made none.
+    fn finish(&self, start: DriverStart, ws_cap: u64, badge: u64, ipc_buf: *mut u64) -> u64
+    {
+        if !start.late
+        {
+            return start.watch;
+        }
+        let class = self.class();
+        let mut watch = start.watch;
+        if watch == 0
+        {
+            // SAFETY: ipc_buf is the calling thread's registered IPC buffer page.
+            match unsafe { ipc::watch_class(class, ipc_buf) }
+            {
+                Ok(registered) =>
+                {
+                    watch = registered.note;
+                    if let Err(e) = syscall::wait_set_add(ws_cap, watch, badge)
+                    {
+                        let mut buf = SerialFmt::new();
+                        let _ = write!(buf, "wait_set_add(watch {badge}) err={e}");
+                        self_log(buf.as_str());
+                    }
+                }
+                Err(e) =>
+                {
+                    let mut buf = SerialFmt::new();
+                    let _ = write!(
+                        buf,
+                        "{} class watch refused ({e:?}); resolved once",
+                        start.what
+                    );
+                    self_log(buf.as_str());
+                }
+            }
+        }
         self.resolve(0, ipc_buf);
+        let mut buf = SerialFmt::new();
+        let _ = write!(
+            buf,
+            "{} driver resolved after the gate: start bound {DRIVER_RESOLVE_MS} ms passed",
+            start.what
+        );
+        self_log(buf.as_str());
         watch
     }
 
@@ -2623,8 +2745,13 @@ impl OutputDriver
     {
         let class = self.class.load(Ordering::Acquire);
         // SAFETY: ipc_buf is the calling thread's registered IPC buffer page.
-        let (ordinal, cap) =
-            unsafe { ipc::first_device_from(class, start, ipc_buf) }.unwrap_or((0, 0));
+        self.install(unsafe { ipc::first_device_from(class, start, ipc_buf) }.unwrap_or((0, 0)));
+    }
+
+    /// Hold the driver at `ordinal` whose SEND is `cap`, none when `cap` is
+    /// 0, delete the SEND it replaces, and wake the writer waiting for one.
+    fn install(&self, (ordinal, cap): (u64, u64))
+    {
         self.ordinal.store(ordinal, Ordering::Relaxed);
         let old = self.cap.swap(cap, Ordering::AcqRel);
         if old != 0
@@ -3726,14 +3853,37 @@ fn emit_ipc_buf() -> *mut u64
     std::os::seraph::current_ipc_buf()
 }
 
-/// Register the serial and framebuffer class watches and resolve both
-/// drivers ([`OutputDriver::start`]) on the main thread. Returns the watches'
-/// Notifications, 0 for one not registered.
-fn resolve_output_drivers(serial_class: u64, fb_class: u64, ipc_buf: *mut u64) -> [u64; 2]
+/// The bound, in milliseconds, on logd's driver resolution before its gate
+/// opens: every devmgr call of [`resolve_output_drivers`] together. What
+/// is left past it is made after the gate ([`OutputDriver::finish`]), so a
+/// slow driver pass delays no start of logd's and makes no console driver
+/// mandatory. A tuning bound (docs/limits.md).
+const DRIVER_RESOLVE_MS: u64 = 1_000;
+
+/// What [`OutputDriver::start`] did: the sink's name, the class watch's
+/// Notification (0 for none), and whether a call ran past the start's bound.
+#[derive(Clone, Copy)]
+struct DriverStart
 {
+    what: &'static str,
+    watch: u64,
+    late: bool,
+}
+
+/// Register the serial and framebuffer class watches and resolve both
+/// drivers ([`OutputDriver::start`]) on the main thread, within
+/// [`DRIVER_RESOLVE_MS`] together.
+fn resolve_output_drivers(serial_class: u64, fb_class: u64, ipc_buf: *mut u64) -> [DriverStart; 2]
+{
+    let now = Instant::now();
+    let deadline = now
+        .checked_add(Duration::from_millis(DRIVER_RESOLVE_MS))
+        .unwrap_or(now);
     [
-        SERIAL.driver.start(serial_class, "serial", ipc_buf),
-        FB.driver.start(fb_class, "framebuffer", ipc_buf),
+        SERIAL
+            .driver
+            .start(serial_class, "serial", ipc_buf, deadline),
+        FB.driver.start(fb_class, "framebuffer", ipc_buf, deadline),
     ]
 }
 

@@ -561,10 +561,17 @@ its name), and registers its death queue with procmgr, whose
 writes none of a logd death's lines before the respawn: with no logd
 receiving, each would wait out its bound (the first `LOG_CALL_TIMEOUT_MS`,
 the rest `LOG_CALL_UNANSWERED_TIMEOUT_MS`, per
-[shared/log](../../../shared/log/README.md)) and be dropped. It writes them
-once the new instance has started and been served its bootstrap round,
-with one line counting the instances that died during their bootstrap
-before it. When no instance follows (the policy or the budget refuses the restart, or its
+[shared/log](../../../shared/log/README.md)) and be dropped. It holds them
+until a receiver takes them (`SinkHeld`), with one line counting the instances that died during
+their bootstrap before the new one and the restart's own lines last, and writes them once: when
+the new instance has been served its bootstrap round and init-logd still serves the endpoint
+(kinds `launch` and `handover-restart`, § Log sink start and emergency print), it logs them at
+once; for an instance with no handover source, kind `restart`, which takes nothing before its
+gate, it logs them when it reads the gate bit, unless it printed them on the serial driver first,
+at the report of a gate still closed or at the instance's kill (§ Hung log sink), or at the
+instance's death before its gate, so logging them does not hold svcmgr's only thread for
+`LOG_CALL_TIMEOUT_MS` on an instance that cannot answer, and they are never written twice. When no
+instance follows (the policy or the budget refuses the restart, or its
 restart's memory wait ends down, § Decision tree), svcmgr writes them at once: it logs them while
 init-logd may still serve the endpoint, and otherwise, with no receiver left, prints them on the
 serial driver itself (§ Log sink start and emergency print).
@@ -614,19 +621,31 @@ from `START_PROCESS` to the step (`41 ms`), `-` for a step whose bit it did not 
 when svcmgr read the bit, so the bits sent between two reads share one; a first launch's bits are
 read after the reconciliation's other launches, so its times are upper bounds.
 
-**A hung log sink.** An instance of kind `restart` is the log endpoint's only possible receiver:
-until its gate opens nothing takes svcmgr's lines, the death's held lines included, whose first
-call waits out `LOG_CALL_TIMEOUT_MS` on an instance that does not receive. svcmgr watches its gate
-(`SinkStart::poll`): its main loop's wait is bounded by the time left, beside the memory wait's
-timer and the serial clients' wait. When `SINK_OPEN_BOUND_MS` (8000 ms) have passed since the
-instance's round, svcmgr reads the Notification once more, so a bit the instance sent while svcmgr
-was busy counts, and when the gate is still closed it prints
-`log sink not open: <name> reached=<step> bound=8000 ms` at error, `<step>` the last step it read
-(`round`, `owner` or `writers`), then the held lines of the death the instance restarted. It
-reports once per instance and leaves the instance running; a gate that opens later logs the open
-line. An instance of kind `launch` or `handover-restart` is not watched: init-logd receives until
-its handover ends, and the serial clients' wait bounds its open
-([service-definitions.md § Serial clients](service-definitions.md#serial-clients)).
+**A slow log sink.** An instance of kind `restart` is the log endpoint's only possible receiver:
+until its gate opens nothing takes svcmgr's lines, so svcmgr holds the death's lines until it reads
+the gate bit (§ Supervision hierarchy). It serves its other events meanwhile, a stop among them.
+Once it has restarted the log sink, whatever the instance's kind, svcmgr tells its log client that
+the receiver restarted (`std::os::seraph::log::receiver_restarted`), so a line it writes before the
+gate waits for it under the first call's bound, `LOG_CALL_TIMEOUT_MS` (docs/limits.md), rather than
+being dropped at the shorter bound a call the dead instance left unanswered set: such a line is
+taken before the held lines, and only a line written after the instance's start reaches it. While it
+watches the start of an instance of kind `restart`, svcmgr makes each of its log calls under the
+watch's next deadline (`std::os::seraph::with_call_deadline`, `Watch::call_bound_ms`, svcmgr's
+`sink_bound`), so no line it writes to an instance whose gate stays closed holds its main loop past
+the report or the kill: a line the deadline cuts is dropped, and once the watch is due a line is not
+sent until the main loop has read the open Notification. Its other calls, the namespace walk and the
+create of a restart among them, keep their own bounds. svcmgr watches its gate (`SinkStart::poll`):
+its main loop's wait is bounded by the time left, beside the memory wait's timer and the serial
+clients' wait. When `SINK_OPEN_BOUND_MS` (8000 ms) have passed since the instance's round, svcmgr
+reads the Notification once more, so a bit the instance sent while svcmgr was busy counts, and when
+the gate is still closed it prints `log sink not open: <name> reached=<step> bound=8000 ms` at
+error, `<step>` the last step it read (`round`, `owner` or `writers`), then the held lines of the
+death the instance restarted, which are then written. It reports once per instance and leaves the
+instance running until its kill deadline (§ Hung log sink); a gate that opens before the report logs
+the held lines and the open line, and one that opens after it the open line alone. An instance of
+kind `launch` or `handover-restart` is not reported: init-logd receives until its handover ends, and
+the serial clients' wait bounds its open ([service-definitions.md § Serial
+clients](service-definitions.md#serial-clients)).
 
 **A dead log sink.** When the log sink ends permanently down (§ Decision tree), before
 `route_death` starts any graceful shutdown, svcmgr writes the death's held lines,
@@ -648,8 +667,92 @@ debug as logd's serial sink writes a line of svcmgr's in its default fields,
 `[<sec>.<usfrac>] <LEVEL> [svcmgr] <message>\r\n`, stamped with the time since boot, in
 `SERIAL_WRITE_BYTES` calls of at most 512 bytes, then a zero-length `SERIAL_WRITE_SENT` barrier,
 so the bytes are on the wire before a power-off. Each call, the query included, is bounded by
-`PRINT_CALL_MS` (1000 ms); the print stops at the first that fails, logs nothing, and deletes both
+`PRINT_CALL_MS` (1000 ms), and the whole print by `PRINT_BOUND_MS` (2000 ms): a call is given
+what is left of the print's bound when that is less (`svcmgr_defs::emergency::call_bound_ms`). The
+print stops at the first call that fails or once its bound is spent, logs nothing, and deletes both
 SENDs, so svcmgr holds no driver cap between prints. A boot with no serial driver prints nothing.
+
+## Hung log sink
+
+svcmgr kills a log-sink instance whose start stops advancing, of every kind, before init's reap and
+after it, so that the restart protocol brings up one that serves. The steps are those of the record
+above: the instance's `START_PROCESS`, its served bootstrap round, and svcmgr's first read of each
+bit. Its kill deadline (`SinkStart::kill_deadline_ns`) is the earlier of the last step plus
+`SINK_STEP_BOUND_MS` (12000 ms) and `START_PROCESS` plus `SINK_START_CAP_MS` (13000 ms), so a
+start that keeps advancing is killed only at the cap. The step bound is twice the worst step
+measured on a healthy start, and the cap is set by the restart budget (below); both are
+docs/limits.md rows. The main loop's wait is bounded by the time left to the deadline, as to the
+report.
+
+**The bootstrap round.** While svcmgr serves an instance's bootstrap round, its only thread waits
+for the instance's request. The round of a log-sink instance ends at the kill deadline
+(`ipc::bootstrap::serve_round_until`), for the first launch (`serve_boot_slots`) and for a
+restart (`restart_process`); no other service's round has a deadline. logd makes its bootstrap
+request before any call to another service
+([logd handover protocol](../../logd/docs/handover-protocol.md#startup-ordering) § Startup
+ordering), so the round waits on its runtime start alone. An instance that hangs before the request
+is killed at the deadline as below, its hang written with the step `created`.
+
+**The kill.** At the deadline svcmgr reads the Notification once more, so a step the instance made
+while svcmgr was busy counts and moves the deadline. When none did:
+
+1. svcmgr writes `log sink hung: <name> reached=<step> after=<ms> ms` at error, `<step>` the last
+   step it read and `<ms>` the time since `START_PROCESS`, unless its report already named the
+   step, then the held lines the instance still owes (§ Supervision hierarchy). It writes first,
+   since the destroy takes the instance's retained lines with it. How it writes them follows the
+   UART's writer (`svcmgr_defs::sink_watch::kill_lines`):
+   - An instance of kind `launch` or `handover-restart` killed at `created` or `round` has not
+     begun its handover, so init-logd serves the log endpoint and is the UART's only userspace
+     writer, unless an earlier instance's handover released it while procmgr does not yet report
+     init reaped (step 3): svcmgr logs the lines, their calls bounded together by
+     `PRINT_BOUND_MS`, as the print is. init-logd takes them at once; in that window no one does,
+     and they are dropped once the bound is spent.
+   - Such an instance killed at `owner` may be inside its handover, with init-logd released or
+     not: a log call could go to an endpoint no one drains, and a print could land beside
+     init-logd's lines. svcmgr writes nothing at the kill; the hang goes with the held lines of
+     the death svcmgr routes (steps 2 and 3), or with the down lines (step 4).
+   - Otherwise svcmgr prints them on the serial driver (§ Log sink start and emergency print): an
+     instance of kind `restart` has no init-logd beside it, and one at `writers` follows
+     init-logd's acknowledged release.
+2. When the instance's death is already posted, svcmgr routes it as any death, its held lines
+   starting with the hang as in step 3, with no destroy time. Otherwise, while
+   memmgr and procmgr are alive as far as svcmgr knows, it sends `DESTROY_PROCESS` on the
+   instance's process handle, bounded by `SINK_DESTROY_BOUND_MS` (2000 ms)
+   (`svcmgr_defs::sink_watch::Destroy`).
+3. **Answered:** svcmgr routes the death as `EXIT_KILLED` through the decision tree (§ Decision
+   tree), charged to the restart budget as any death. The death's held lines start with the hang,
+   `log sink hung: <name> reached=<step> after=<ms> ms destroy=<ms> ms`, the last field the
+   destroy's time. After a kill at `owner` they are the hang's only write. When the next instance
+   has a handover source they are logged at once, and lost in the one case where init-logd has
+   exited on its release while procmgr does not yet report init reaped
+   (`svcmgr_defs::log_sink_handover_owed`).
+4. **Unanswered, refused, or not made:** the log sink ends down at once, with the reason
+   `restart of <name> given up: destroy unanswered` (or `destroy refused`) at warn after the
+   hang line, and the down lines of § Log sink start and emergency print. svcmgr makes no further
+   call to procmgr on that path, since the next instance's create is a call to the same procmgr: it
+   writes the lines as it wrote the hang, logged or printed, and logs them after a kill at `owner`
+   (`sink_watch::not_destroyed_lines`), without the `QUERY_INIT_REAP` query: init-logd takes logged
+   lines when it still serves, and they are lost when a handover released it, this instance's
+   after a kill at `owner`, or an earlier instance's in the window of step 3.
+   A `critical = yes` sink then starts the graceful shutdown.
+
+**Counting.** A kill is a death, and the protocol gains no rule for it. From one hung instance's
+`START_PROCESS` to the next's a kill takes at most the cap, one whole write of its lines
+(`PRINT_BOUND_MS`: the report's print, which can run past the cap, or the kill's write, logged or
+printed, which is made only when the report was not), the destroy's bound, and the next create (2000
+ms, the measured worst rounded up): 19 s. A log call svcmgr makes before the gate adds nothing to
+it, since the watch's next deadline bounds it (§ Log sink start and emergency print).
+`RESTART_BURST` (3) such kills fit in one `RESTART_WINDOW` (60 s), which a host test asserts
+(`sink_watch::restart_burst_kills_fit_in_one_restart_window`), so a window a kill opens is spent at
+the fourth death. The window opens at the first restart after the last one passed, so a window the
+restarts before the hang opened can take one kill and pass before the next: a hang that persists
+ends the log sink down within `2 x RESTART_BURST - 1` (5) kills, 95 s from the first hung instance's
+`START_PROCESS`, whatever the budget held when it began, as a host test asserts
+(`sink_watch::a_hang_that_persists_ends_down_within_twice_the_burst_less_one_kills`), plus at most
+`LOG_SINK_RETRY_LIMIT` timed retries for each restart that waits for memory.
+
+**Not covered.** An owner that wedges after its gate opened sends svcmgr no signal; its senders
+fall to their `LOG_CALL_UNANSWERED_TIMEOUT_MS` bound (docs/limits.md).
 
 ---
 

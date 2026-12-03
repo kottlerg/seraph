@@ -203,6 +203,7 @@ name = "devmgr-firmware"
 version = "0.1.5"
 dependencies = [
  "aml",
+ "boot-firmware",
  "boot-policy",
  "driver-binding",
  "firmware-tables",
@@ -951,6 +952,7 @@ dependencies = [
  "namespace-protocol",
  "objsig",
  "process-abi",
+ "restart-budget",
  "svc-grammar",
  "syscall-abi",
 ]

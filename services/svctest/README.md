@@ -563,17 +563,23 @@ flags, not the timing, are what fail for a logd outside the reserve. It attaches
 fill, has memhog fill the pool, faults logd's main thread as soon as the level reads `CRITICAL`, and
 waits for the level to fall: oomd's stop of memhog ends the window when oomd is staged in its stop
 mode, and svctest's own stop through `caps[27]`, 5 s after the fill, otherwise. It then requires,
-through `caps[6]`, svcmgr's `service restarted: logd` line in the new instance's history stamped
-before svcmgr's `stop memhog` line, the first of each after the kill, and memhog's next instance to
-answer `PROBE` with a new nonce and no pages. svcmgr writes the stop line once procmgr has destroyed
-memhog, which frees the memory, and serves a stop and a restart on one event loop ([Restart
-Protocol](../svcmgr/docs/restart-protocol.md) § Death detection), so a stop asked for while it
-restarts logd on its death waits for the restart, and the order of the two lines is the order of the
-restart and the stop, however long the restart takes. A create of the next instance that fails in
-any way, procmgr's refusal for want of memory or any other failure, moves the restart into the log
-sink's memory wait: svcmgr serves a stop asked for during the wait, and its line, written while no
-logd receives, is dropped, while a timed retry at `CRITICAL` can restart logd before the stop. So
-before the order checks the phase fails naming the wait when the new instance holds svcmgr's
+through `caps[6]`, svcmgr's `stop memhog` line in the new instance's history stamped after the
+kill, and memhog's next instance to answer `PROBE` with a new nonce and no pages. svcmgr writes the
+stop line once procmgr has destroyed memhog, which frees the memory, and serves a stop and a restart
+on one event loop, its only thread ([Restart Protocol](../svcmgr/docs/restart-protocol.md) § Death
+detection): a log call it made before it created the new instance ended before the create, so only a
+stop served after the create has its line in the new instance's history, however long the restart
+takes. No stamp gives that order: every line the new instance holds is stamped after its creation,
+and svcmgr holds its `service restarted: logd` line until it reads the instance's gate bit, serving
+a stop asked for meanwhile first. A stop line written before the gate waits for it within a log
+call's bound, since svcmgr tells its log client that the receiver restarted when it creates the
+instance (the same document, § Log sink start and emergency print). The phase's report dates the
+restart by the instance's creation: the stamp of svcmgr's `log sink open: logd` line less its gate
+time. A create of the next instance that fails in any way, procmgr's refusal for want of memory or
+any other failure, moves the restart into the log sink's memory wait: svcmgr serves a stop asked for
+during the wait, and its line, written while no logd receives, is dropped, while a timed retry at
+`CRITICAL` can restart logd before the stop. So before the order check the phase fails naming the
+wait when the new instance holds svcmgr's
 `restart of logd waited <n> timed retries, first_failure=<failure>` line stamped after the kill: it
 reports the failure the line names, `out-of-memory` for procmgr's refusal for want of memory and
 `other` for any other, and, when no stop line follows that line, the stop as served during the wait
@@ -582,12 +588,10 @@ reaches svcmgr only once crashd, which every svctest set but `crash-endpoint` st
 the fault, and the restart has to come before oomd's stop, its grace after the level reads
 `CRITICAL`. Nothing orders the two: crashd's report is bounded at 2 s (`FAULT_BOUND`), oomd's test
 grace is 2 s, and a death that reaches svcmgr after the stop leaves the stop line to the faulted
-instance, whose history the next one does not hold. The phase then fails naming that order: when the
-restart line is stamped after
-svctest read the level fallen, or when the new instance holds no stop line after the restart. crashd
-logs nothing after it declines logd's fault until procmgr has torn the old instance down, so a block
-it reports after logd's, that of the worker fault check 3 makes among them, reaches the new instance
-whole.
+instance, whose history the next one does not hold. The phase then fails naming that order, since
+the new instance holds no stop line after the kill. crashd logs nothing after it declines logd's
+fault until procmgr has torn the old instance down, so a block it reports after logd's, that of the
+worker fault check 3 makes among them, reaches the new instance whole.
 
 In the same window the `logd_reserve` phase makes three more checks (`critical_creates.rs`), the
 second and third skipped, each logging the skip line, when the staged set does not declare their

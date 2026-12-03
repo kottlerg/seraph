@@ -951,8 +951,14 @@ format, the contract the host-side symbolizer reads, in
   stages them, svctest and the GDB stub, debug-authority holders, declare too. init, memmgr, and
   procmgr are not created by procmgr and are never bound. A fault of any of these takes the
   outcome it has with no handler bound, and the kernel's `fault unhandled` and `USERSPACE FAULT`
-  lines are its only report. Any process may declare itself so; the declaration affects the
-  declarer alone and is one-way. The serial and framebuffer drivers do not declare: logd writes
+  lines are its only report. So memmgr lends none of a declared process's chunks to a committed
+  draw, whose restore it would decline with code 11 for the crash service to hold: procmgr marks
+  the process at the declaration, before it unbinds it, and a mark that fails fails the declaration;
+  procmgr marks a restore of a checkpoint that declared it before its entry exists, a failed mark
+  failing the create
+  ([memmgr Memory Pool](../services/memmgr/docs/memory-pool.md#eviction) § Eviction, Lent
+  chunks). Any process may declare itself so; the declaration affects the declarer alone and is
+  one-way. The serial and framebuffer drivers do not declare: logd writes
   every line to each through that sink's own writer thread, and no other thread of logd's, so none
   that serves the crash service's log calls, waits on either driver for longer than
   `SINK_STALL_MS` ([Console Model](console-model.md)). A fault of either reaches the crash

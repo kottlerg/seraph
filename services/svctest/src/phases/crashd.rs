@@ -431,14 +431,20 @@ const RESUME_HELD_MIN_MS: u128 = 500;
 const OOM_WAIT: Duration = Duration::from_secs(30);
 /// Bytes of stack the phase touches before a window, below its frame.
 const STACK_TOUCH_BYTES: usize = 16 * 1024;
-/// The pages `oom-touch` writes: 1024, 64 chunks. No process the phase ends
+/// The pages `oom-touch` writes: 4096, 256 chunks. No process the phase ends
 /// frees memory between the filler's `full` and the writes, but memmgr goes on
 /// evicting at `CRITICAL`, and once the restore headroom has reached the
 /// reserve each eviction it completes frees pages above the growth floor until
 /// the filler's next top-up takes them back (services/memmgr/docs/memory-pool.md
-/// § Eviction). Each write's fault backs a chunk, so the writes spend those
-/// pages and memmgr declines the first write past them.
-const TOUCH_PAGES: &str = "1024";
+/// § Eviction). A stop oomd makes during the writes opens more: the stopped
+/// process's frames, and, while the restore headroom is short of the reserve,
+/// a fall of the growth floor by its swapped pages, so up to its whole
+/// footprint, memhog's being its fill's 2 MiB ballast, which an eviction for a
+/// short committed draw can have left swapped, and its runtime's pages. Each
+/// write's fault backs a chunk, so the writes spend those pages faster than
+/// the filler's tick takes them back, and outnumber them several times over,
+/// so memmgr declines a write past them after the last stop too.
+const TOUCH_PAGES: &str = "4096";
 
 /// One `oom-touch` fixture, between its `ready` and its write.
 struct Toucher

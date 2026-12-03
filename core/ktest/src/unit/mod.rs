@@ -493,6 +493,16 @@ pub fn run_all(ctx: &TestContext)
         "mm::aspace_harvest_kernel_copy_sets_accessed",
         mm::aspace_harvest_kernel_copy_sets_accessed(ctx)
     );
+    run_test!("mm::napot_group_coalesces", mm::napot_group_coalesces(ctx));
+    run_test!(
+        "mm::napot_group_demotes_and_reforms",
+        mm::napot_group_demotes_and_reforms(ctx)
+    );
+    run_test!("mm::napot_group_map_paths", mm::napot_group_map_paths(ctx));
+    run_test!(
+        "mm::napot_group_teardown_releases_frames",
+        mm::napot_group_teardown_releases_frames(ctx)
+    );
 
     // ── Kernel zero of a Memory cap's pages (SYS_MEMORY_ZERO) ─────────────────
     run_test!(

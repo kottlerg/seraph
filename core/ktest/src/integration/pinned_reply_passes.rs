@@ -4,8 +4,8 @@
 // core/ktest/src/integration/pinned_reply_passes.rs
 
 //! Integration: a fair caller pinned to one CPU, whose fair server runs on
-//! another, passes the fair threads queued on its own CPU at the reply, and
-//! the fair thread beside it keeps its share of that CPU
+//! another, passes the fair threads queued on its own CPU at the reply, on
+//! its own turn, which the pass does not refill
 //! (core/kernel/docs/scheduler.md § Service Call Latency).
 //!
 //! ## The hazard
@@ -34,22 +34,42 @@
 //! The caller makes at least [`MIN_CALLS`] calls, and nine in ten of them
 //! return within [`CALL_BOUND_US`] (stretched past 16 CPUs by the width's
 //! oversubscription factor, [`crate::scaled_bound`]), a quarter of the
-//! spinner's slice: a call that waits the spinner's slice fails it. A caller's
-//! turn that runs out during a call sends it to the tail, where that call waits
-//! the slice, so not every call is held to the bound. Over the window the
-//! spinner makes at least its fair share of its solo steps: two thirds, its
-//! level's share of the two levels on its CPU, so the caller's calls displace
-//! it no longer than one turn of the caller's each.
+//! spinner's slice: a call that waits the spinner's slice fails it. That
+//! criterion tells the defect apart: a kernel that leaves the caller at the
+//! tail makes every call wait.
 //!
-//! The share is judged at [`crate::UNSCALED_CPUS`] CPUs or fewer and only
-//! logged past that. Under an emulator the guest clock is host time, and the
-//! solo rate is measured in guest microseconds, so emulator time charged to
-//! the spinner's vCPU counts against its share. Under TCG at 128 vCPUs on a
-//! 16-core host a call costs about 5 ms, against about 0.1 ms at 16 CPUs: a
-//! riscv64 boot at 128 CPUs read 54 per cent, and 65 per cent against a
-//! control spinner on a CPU no call touches, which cancels only the time every
-//! vCPU loses, while x86_64 under KVM at 128 CPUs read 80 per cent. A share
-//! defect that shows only past 16 CPUs goes unjudged.
+//! At least one call misses that bound: the caller's turn ran out at least
+//! once in the window and sent it behind the spinner, so the passes run the
+//! caller on its own turn and do not refill it. A pass that started a fresh
+//! turn would never send the caller to the tail, and the caller would take
+//! the spinner's CPU for as long as it called. The caller's turn is
+//! [`CALLER_LEVEL`] ticks, charged with the caller's ticks on its CPU and,
+//! through the turn its call lends, with the server's on CPU 0. The calls run
+//! one after another, so a tick finds the caller or the server running except
+//! in transit between them, and a fraction `f` of the window is charged to
+//! the turn. Each run-out sends the caller to the tail, where it waits out the
+//! rest of the spinner's [`SPINNER_LEVEL`]-tick slice. While the turn lasts,
+//! the spinner runs only while the caller is off the CPU, at most
+//! `CALLER_LEVEL / f` ticks. With `f` above two thirds, the spinner has
+//! more than five ticks of its slice left when the caller's turn ends, and
+//! the 300 ms window holds about `300 / (CALLER_LEVEL / f + SPINNER_LEVEL)`
+//! run-outs, eight or more. Transit time is not charged, and under an
+//! emulator it is set by the host, so `f` is not the test's to fix. The
+//! test therefore asks for one miss and not eight: a single wait beyond the
+//! bound already shows the turn ran out. The criterion is judged at
+//! [`crate::UNSCALED_CPUS`] CPUs or fewer, where the bound is unscaled. The
+//! scaled bound reaches the spinner's slice at 64 CPUs and passes it from 80,
+//! where a wait behind the spinner falls within it, and a wide boot under an
+//! emulator oversubscribes its host's cores, so transit time sets `f`.
+//!
+//! The spinner's share of its solo rate over the window is logged and not
+//! judged. Under an emulator the guest clock is host time, so the spinner's
+//! steps per guest microsecond drift with the host. A TCG boot at 4 CPUs saw
+//! the spinner step at 72 to 130 per cent of its earlier solo rate. The kernel
+//! gave it 72 to 84 per cent of its CPU, read by the cycle counter. The share
+//! also does not tell the turn defect apart there: under TCG at 4 CPUs, a
+//! kernel whose home pass starts a fresh turn left the spinner 58 to 75 per
+//! cent. The test does not verify the spinner's share to the percent.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -248,9 +268,9 @@ fn judge(solo: Solo, cpus: u64) -> TestResult
             "pinned_reply_passes: a pinned caller waited the fair threads on its CPU after replies",
         );
     }
-    if cpus <= crate::UNSCALED_CPUS && u128::from(steps).saturating_mul(3) < alone.saturating_mul(2)
+    if cpus <= crate::UNSCALED_CPUS && within == calls
     {
-        return Err("pinned_reply_passes: the spinner beside the caller fell below its fair share");
+        return Err("pinned_reply_passes: the caller's turn never ran out: passes refilled it");
     }
     Ok(())
 }

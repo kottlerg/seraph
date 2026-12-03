@@ -83,27 +83,40 @@ pub const MEMORY_RETRY_LIMIT: u32 = 60;
 /// A tuning value.
 pub const LOG_SINK_RETRY_LIMIT: u32 = 10;
 
+/// What a restart the log sink's wait made reports of the wait: its timed
+/// retries, and the failure of the create that put the restart in it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Waited
+{
+    /// The wait's timed retries.
+    pub timed_retries: u32,
+    /// The failure of the create that put the restart in the wait.
+    pub first_failure: CreateFailure,
+}
+
 /// svcmgr's line, among the log sink's held lines, for a restart the log
-/// sink's wait made: `restart of <service> waited <n> timed retries`, `<n>`
-/// the wait's timed retries (`services/svcmgr/docs/restart-protocol.md`
-/// § Decision tree). svcmgr writes the line through this type and svctest's
-/// `logd_reserve` phase reads it back with [`waited_retries`], so a reworded
-/// line cannot leave that phase matching nothing.
+/// sink's wait made: `restart of <service> waited <n> timed retries,
+/// first_failure=<failure>`, `<n>` the wait's timed retries and `<failure>`
+/// [`CreateFailure::word`] of the create that put the restart in the wait
+/// (`services/svcmgr/docs/restart-protocol.md` § Decision tree). svcmgr
+/// writes the line through this type and svctest's `logd_reserve` phase reads
+/// it back with [`read_waited`], so a reworded line cannot leave that phase
+/// matching nothing.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct WaitedLine<'a>
 {
     /// The service's name.
     pub service: &'a str,
-    /// The wait's timed retries.
-    pub timed_retries: u32,
+    /// What the line reports of the wait.
+    pub waited: Waited,
 }
 
 /// The text of a [`WaitedLine`] before the service's name.
 const WAITED_START: &str = "restart of ";
 /// The text of a [`WaitedLine`] between the service's name and the count.
 const WAITED_MID: &str = " waited ";
-/// The text of a [`WaitedLine`] after the count.
-const WAITED_END: &str = " timed retries";
+/// The text of a [`WaitedLine`] between the count and the failure.
+const WAITED_END: &str = " timed retries, first_failure=";
 
 impl core::fmt::Display for WaitedLine<'_>
 {
@@ -111,16 +124,18 @@ impl core::fmt::Display for WaitedLine<'_>
     {
         write!(
             f,
-            "{WAITED_START}{}{WAITED_MID}{}{WAITED_END}",
-            self.service, self.timed_retries
+            "{WAITED_START}{}{WAITED_MID}{}{WAITED_END}{}",
+            self.service,
+            self.waited.timed_retries,
+            self.waited.first_failure.word()
         )
     }
 }
 
-/// The timed retries named by the first [`WaitedLine`] for `service` that
-/// `text` holds, wherever in `text` it starts; `None` when it holds none.
+/// What the first [`WaitedLine`] for `service` that `text` holds reports,
+/// wherever in `text` it starts; `None` when it holds none.
 #[must_use]
-pub fn waited_retries(text: &[u8], service: &[u8]) -> Option<u32>
+pub fn read_waited(text: &[u8], service: &[u8]) -> Option<Waited>
 {
     let start = WAITED_START.as_bytes();
     let mut rest = text;
@@ -132,26 +147,32 @@ pub fn waited_retries(text: &[u8], service: &[u8]) -> Option<u32>
         let count = rest
             .strip_prefix(service)
             .and_then(|tail| tail.strip_prefix(WAITED_MID.as_bytes()));
-        if let Some(retries) = count.and_then(count_then_end)
+        if let Some(waited) = count.and_then(count_then_end)
         {
-            return Some(retries);
+            return Some(waited);
         }
     }
     None
 }
 
-/// The decimal count at the start of `text` when [`WAITED_END`] follows it.
-fn count_then_end(text: &[u8]) -> Option<u32>
+/// The decimal count at the start of `text` and the failure after it, when
+/// [`WAITED_END`] joins them.
+fn count_then_end(text: &[u8]) -> Option<Waited>
 {
     let digits = text.iter().take_while(|b| b.is_ascii_digit()).count();
     let (count, tail) = text.split_at_checked(digits)?;
-    if count.is_empty() || !tail.starts_with(WAITED_END.as_bytes())
+    let first_failure = CreateFailure::read(tail.strip_prefix(WAITED_END.as_bytes())?)?;
+    if count.is_empty()
     {
         return None;
     }
-    count.iter().try_fold(0u32, |n, &d| {
+    let timed_retries = count.iter().try_fold(0u32, |n, &d| {
         n.checked_mul(10)?
             .checked_add(u32::from(d.checked_sub(b'0')?))
+    })?;
+    Some(Waited {
+        timed_retries,
+        first_failure,
     })
 }
 
@@ -164,6 +185,32 @@ pub enum CreateFailure
     /// Any other failure: a walk, a badge mint, a transport error, another
     /// procmgr refusal, a short reply, a step after the create.
     Other,
+}
+
+impl CreateFailure
+{
+    /// The failure's word in a [`WaitedLine`].
+    #[must_use]
+    pub const fn word(self) -> &'static str
+    {
+        match self
+        {
+            Self::OutOfMemory => "out-of-memory",
+            Self::Other => "other",
+        }
+    }
+
+    /// The failure whose [`word`](Self::word) `text` starts with, when a
+    /// space, a line's end or the text's end follows it.
+    fn read(text: &[u8]) -> Option<Self>
+    {
+        [Self::OutOfMemory, Self::Other]
+            .into_iter()
+            .find(|failure| {
+                text.strip_prefix(failure.word().as_bytes())
+                    .is_some_and(|rest| matches!(rest.first(), None | Some(b' ' | b'\r' | b'\n')))
+            })
+    }
 }
 
 /// What woke svcmgr for its waiting restarts.
@@ -314,6 +361,59 @@ pub struct MemoryWait
     /// The exit reason of the last of those instances, or `exit_reason` when
     /// none died.
     pub last_exit_reason: u64,
+    /// The failure of the create that put the restart in the wait.
+    pub first_failure: CreateFailure,
+}
+
+impl MemoryWait
+{
+    /// Make this wait, of the log sink, the continuation of the death its
+    /// held lines report: `routed_reason` the routed death's reason,
+    /// `bootstrap_deaths` the instances that died during their bootstrap since,
+    /// `last_exit_reason` the last one's, and `earlier` the report of the wait
+    /// whose retry made the last of them, whose timed retries and first failure
+    /// this wait carries on.
+    pub const fn carry(
+        &mut self,
+        routed_reason: u64,
+        bootstrap_deaths: u32,
+        last_exit_reason: u64,
+        earlier: Option<Waited>,
+    )
+    {
+        self.exit_reason = routed_reason;
+        self.bootstrap_deaths = bootstrap_deaths;
+        self.last_exit_reason = last_exit_reason;
+        if let Some(earlier) = earlier
+        {
+            self.timed_retries = earlier.timed_retries;
+            self.first_failure = earlier.first_failure;
+        }
+    }
+
+    /// This wait after `retry` of it was refused: a retry that counts
+    /// ([`Retry::counts`]) adds one to its timed retries. The wait
+    /// [`MemoryWaits::on_refusal`] ends down is reported so, its last retry
+    /// counted.
+    #[must_use]
+    pub const fn retried(mut self, retry: Retry) -> Self
+    {
+        if retry.counts(&self)
+        {
+            self.timed_retries = self.timed_retries.saturating_add(1);
+        }
+        self
+    }
+
+    /// What a restart this wait made reports of it ([`WaitedLine`]).
+    #[must_use]
+    pub const fn waited(&self) -> Waited
+    {
+        Waited {
+            timed_retries: self.timed_retries,
+            first_failure: self.first_failure,
+        }
+    }
 }
 
 /// svcmgr's side of the memory wait: whether it has the pressure
@@ -476,13 +576,11 @@ impl MemoryWaits
                 log_sink,
                 bootstrap_deaths: 0,
                 last_exit_reason: exit_reason,
+                first_failure: failure,
             }),
-            Refused::Retried { mut wait, retry } =>
+            Refused::Retried { wait, retry } =>
             {
-                if retry.counts(&wait)
-                {
-                    wait.timed_retries = wait.timed_retries.saturating_add(1);
-                }
+                let wait = wait.retried(retry);
                 (wait.timed_retries < limit).then_some(wait)
             }
         }
@@ -504,7 +602,7 @@ mod tests
     use super::WaitPath::{LogSink, Ordinary, Reserve};
     use super::{
         LOG_SINK_RETRY_LIMIT, MEMORY_RETRY_LIMIT, MEMORY_RETRY_MS, MemoryWait, MemoryWaits,
-        Refused, Retry, Timer, WaitedLine, Waiters, Wake, waited_retries,
+        Refused, Retry, Timer, Waited, WaitedLine, Waiters, Wake, read_waited,
     };
     use crate::DeathTag;
     use crate::death_tag::routes;
@@ -552,6 +650,7 @@ mod tests
             log_sink: false,
             bootstrap_deaths: 0,
             last_exit_reason: KILLED,
+            first_failure: OutOfMemory,
         }
     }
 
@@ -866,14 +965,20 @@ mod tests
             {
                 assert_eq!(
                     at(level).on_refusal(refused, failure, LogSink),
-                    Some(log_sink_waiting())
+                    Some(MemoryWait {
+                        first_failure: failure,
+                        ..log_sink_waiting()
+                    })
                 );
             }
         }
         let unregistered = MemoryWaits::new(false);
         assert_eq!(
             unregistered.on_refusal(refused, Other, LogSink),
-            Some(log_sink_waiting())
+            Some(MemoryWait {
+                first_failure: Other,
+                ..log_sink_waiting()
+            })
         );
     }
 
@@ -917,6 +1022,29 @@ mod tests
         }
     }
 
+    // The defect caught (PR #1943's review): the log sink's give-up print
+    // reported the wait as it stood before its last refused retry, one timed
+    // retry short of the limit. The wait after that refusal counts it.
+    #[test]
+    fn the_wait_given_up_counts_its_last_retry()
+    {
+        let waits = at(Some(PRESSURE_NORMAL));
+        let mut wait = log_sink_waiting();
+        for _ in 1..LOG_SINK_RETRY_LIMIT
+        {
+            wait = waits
+                .on_refusal(Refused::Retried { wait, retry: TIMER }, Other, LogSink)
+                .expect("below the limit");
+        }
+        assert_eq!(
+            waits.on_refusal(Refused::Retried { wait, retry: TIMER }, Other, LogSink),
+            None
+        );
+        let given_up = wait.retried(TIMER).waited();
+        assert_eq!(given_up.timed_retries, LOG_SINK_RETRY_LIMIT);
+        assert_eq!(wait.retried(SIGNAL).timed_retries, LOG_SINK_RETRY_LIMIT - 1);
+    }
+
     // The timer runs while the log sink waits, whatever the level reads, and
     // its retry with the level unread reaches the log sink alone.
     #[test]
@@ -947,41 +1075,101 @@ mod tests
         }
     }
     #[test]
-    fn a_waited_line_reads_back_its_count()
+    fn a_waited_line_reads_back_its_count_and_failure()
     {
-        for retries in [0, 7, LOG_SINK_RETRY_LIMIT, u32::MAX]
+        for (first_failure, word) in [(OutOfMemory, "out-of-memory"), (Other, "other")]
         {
-            let line = WaitedLine {
-                service: "logd",
-                timed_retries: retries,
+            for timed_retries in [0, 7, LOG_SINK_RETRY_LIMIT, u32::MAX]
+            {
+                let waited = Waited {
+                    timed_retries,
+                    first_failure,
+                };
+                let line = WaitedLine {
+                    service: "logd",
+                    waited,
+                }
+                .to_string();
+                assert_eq!(
+                    line,
+                    format!(
+                        "restart of logd waited {timed_retries} timed retries, first_failure={word}"
+                    )
+                );
+                assert_eq!(read_waited(line.as_bytes(), b"logd"), Some(waited));
+                let prefixed = format!("[svcmgr] warn: {line}\r\n[svcmgr] next");
+                assert_eq!(read_waited(prefixed.as_bytes(), b"logd"), Some(waited));
             }
-            .to_string();
-            assert_eq!(
-                line,
-                format!("restart of logd waited {retries} timed retries")
-            );
-            assert_eq!(waited_retries(line.as_bytes(), b"logd"), Some(retries));
-            let prefixed = format!("[svcmgr] warn: {line}\n");
-            assert_eq!(waited_retries(prefixed.as_bytes(), b"logd"), Some(retries));
         }
+    }
+
+    // The log sink's wait keeps the failure of the create that entered it,
+    // whatever its retries' failures, so its line names why it waited.
+    #[test]
+    fn the_log_sink_wait_keeps_its_first_failure()
+    {
+        let waits = at(None);
+        let wait = waits
+            .on_refusal(
+                Refused::Decided {
+                    exit_reason: KILLED,
+                },
+                Other,
+                LogSink,
+            )
+            .expect("the log sink waits on any failure");
+        assert_eq!(wait.first_failure, Other);
+        let again = waits
+            .on_refusal(
+                Refused::Retried { wait, retry: TIMER },
+                OutOfMemory,
+                LogSink,
+            )
+            .expect("one timed retry is within the limit");
+        assert_eq!(
+            again.waited(),
+            Waited {
+                timed_retries: 1,
+                first_failure: Other,
+            }
+        );
+        // A wait entered after an instance the retry made died during its
+        // bootstrap carries the earlier wait's report on.
+        let mut next = waits
+            .on_refusal(Refused::Decided { exit_reason: 0x5 }, OutOfMemory, LogSink)
+            .expect("the log sink waits on any failure");
+        next.carry(KILLED, 1, 0x5, Some(again.waited()));
+        assert_eq!(
+            next,
+            MemoryWait {
+                timed_retries: 1,
+                bootstrap_deaths: 1,
+                last_exit_reason: 0x5,
+                first_failure: Other,
+                ..log_sink_waiting()
+            }
+        );
     }
 
     #[test]
     fn no_other_line_reads_as_a_waited_line()
     {
-        let lines: [&[u8]; 7] = [
+        let lines: [&[u8]; 10] = [
             b"restart of logd given up: no memory after 10 timed retries",
             b"restart of logd waits for memory",
-            b"restart of logdx waited 3 timed retries",
-            b"restart of memhog waited 3 timed retries",
-            b"restart of logd waited  timed retries",
-            b"restart of logd waited 3 retries",
-            b"restart of logd waited 4294967296 timed retries",
+            b"restart of logdx waited 3 timed retries, first_failure=other",
+            b"restart of memhog waited 3 timed retries, first_failure=other",
+            b"restart of logd waited  timed retries, first_failure=other",
+            b"restart of logd waited 3 retries, first_failure=other",
+            b"restart of logd waited 4294967296 timed retries, first_failure=other",
+            b"restart of logd waited 3 timed retries",
+            b"restart of logd waited 3 timed retries, first_failure=",
+            b"restart of logd waited 3 timed retries, first_failure=otherwise",
         ];
         for line in lines
         {
             assert_eq!(
-                waited_retries(line, b"logd"),
+                read_waited(line, b"logd"),
                 None,
                 "{}",
                 String::from_utf8_lossy(line)
@@ -992,7 +1180,14 @@ mod tests
     #[test]
     fn a_waited_line_after_a_near_miss_is_found()
     {
-        let text = b"restart of logd waits; restart of logd waited 2 timed retries";
-        assert_eq!(waited_retries(text, b"logd"), Some(2));
+        let text =
+            b"restart of logd waits; restart of logd waited 2 timed retries, first_failure=other";
+        assert_eq!(
+            read_waited(text, b"logd"),
+            Some(Waited {
+                timed_retries: 2,
+                first_failure: Other,
+            })
+        );
     }
 }

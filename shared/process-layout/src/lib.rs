@@ -298,6 +298,20 @@ impl GrowthZone
         }
     }
 
+    /// [`Self::base`] rounded down to a multiple of `align`, for a zone whose
+    /// first region must start aligned (the byte heap's demand floor,
+    /// [`demand_region_align`]). Every window base [`growth_zones`] builds is a
+    /// multiple of [`DEMAND_REGION_ALIGN`], so for that alignment the result
+    /// stays in the window; the draw keeps `slots_log2` less `log2(align / 4 KiB)`
+    /// bits. A zero `align` leaves the base as drawn.
+    #[must_use]
+    pub fn aligned_base(self, r: Option<u64>, align: u64) -> u64
+    {
+        let base = self.base(r);
+        base.checked_rem(align)
+            .map_or(base, |below| base.saturating_sub(below))
+    }
+
     /// Exclusive upper bound of the zone over every possible draw.
     #[must_use]
     pub const fn end_bound(self) -> u64
@@ -412,6 +426,15 @@ const _: () = {
     // Sv39 growth zones: heap below arena, arena below the bootstrap windows.
     assert!(SV39_ZONES.heap.end_bound() <= SV39_ZONES.arena.window.base);
     assert!(SV39_ZONES.arena.end_bound() <= MAIN_TLS_WINDOW.base);
+    // An aligned heap base stays in its window (`GrowthZone::aligned_base`);
+    // every window base is a power of two of at least 2^30.
+    assert!(
+        SV39_ZONES
+            .heap
+            .window
+            .base
+            .is_multiple_of(DEMAND_REGION_ALIGN)
+    );
     // Stride chain in address order; `tls < ipc < info < stack_top` for all
     // draws follows from it.
     assert!(window_zone_end(MAIN_TLS_WINDOW) <= IPC_BUFFER_WINDOW.base);
@@ -571,6 +594,40 @@ pub fn main_stack_growth(
     }
     let base = stack_top.checked_sub(usable_pages.checked_mul(PAGE_SIZE)?)?;
     Some((base, usable_pages.checked_sub(committed_pages)?))
+}
+
+/// Alignment of a demand region's base: 64 KiB, one demand chunk
+/// (`memmgr_labels::DEMAND_CHUNK_BYTES`, counted from the region's base) and
+/// the size of one riscv64 Svnapot group, so each whole chunk of the region
+/// is an aligned 64 KiB window, the unit one NAPOT translation maps
+/// (`docs/userspace-memory-model.md` § Page Reservations).
+pub const DEMAND_REGION_ALIGN: u64 = 0x1_0000;
+
+/// The alignment of the base of a demand region of `pages` pages:
+/// [`DEMAND_REGION_ALIGN`] at every length. The length is the rule's input so
+/// that a length-dependent alignment changes this function alone.
+#[must_use]
+pub const fn demand_region_align(pages: u64) -> u64
+{
+    let _ = pages;
+    DEMAND_REGION_ALIGN
+}
+
+/// The lowest address `start` in the free range `[run_start, run_end)` at
+/// which `bytes` bytes fit with `start + offset` a multiple of `align`, or
+/// `None` when none fits, `align` is zero, or the arithmetic overflows. An
+/// `offset` places an aligned region above a prefix of the same
+/// reservation, such as a stack's guard pages.
+#[must_use]
+pub fn aligned_fit(run_start: u64, run_end: u64, bytes: u64, align: u64, offset: u64)
+-> Option<u64>
+{
+    let aligned = run_start
+        .checked_add(offset)?
+        .checked_next_multiple_of(align)?;
+    // `aligned` is at least `run_start + offset`, so the subtraction is exact.
+    let start = aligned.saturating_sub(offset);
+    (start.checked_add(bytes)? <= run_end).then_some(start)
 }
 
 /// Pick an `ET_DYN` image load bias from [`IMAGE_WINDOW`].
@@ -873,6 +930,96 @@ mod tests
                 // The whole guard below the range stays inside the reservation.
                 let guard = u64::from(STACK_GUARD_PAGES) * PAGE_SIZE;
                 assert!(base - guard >= top - stack_reserve);
+            }
+        }
+    }
+
+    // Defect guarded: a fit that places a region below its run, past its end,
+    // or off the alignment its offset asks for, or one that misses a run the
+    // region fits.
+    #[test]
+    fn aligned_fit_takes_the_lowest_aligned_start_inside_the_run()
+    {
+        let align = DEMAND_REGION_ALIGN;
+        // An aligned run start is taken as it is.
+        assert_eq!(
+            aligned_fit(0x10_0000, 0x20_0000, align, align, 0),
+            Some(0x10_0000)
+        );
+        // An unaligned start skips a head to the next aligned address.
+        assert_eq!(
+            aligned_fit(0x10_3000, 0x20_0000, align, align, 0),
+            Some(0x11_0000)
+        );
+        // The offset aligns the address `offset` bytes above the start.
+        assert_eq!(
+            aligned_fit(0x10_0000, 0x20_0000, 5 * PAGE_SIZE, align, 4 * PAGE_SIZE),
+            Some(0x10_C000)
+        );
+        // A region that ends exactly at the run's end fits.
+        assert_eq!(
+            aligned_fit(0x10_3000, 0x13_0000, 2 * align, align, 0),
+            Some(0x11_0000)
+        );
+        // One page past it does not.
+        assert_eq!(
+            aligned_fit(0x10_3000, 0x13_0000, 2 * align + PAGE_SIZE, align, 0),
+            None
+        );
+    }
+
+    // Defect guarded: a zero alignment or an address near the top of the
+    // space wrapping into a start below the run.
+    #[test]
+    fn aligned_fit_refuses_a_zero_alignment_and_overflow()
+    {
+        assert_eq!(aligned_fit(0x10_0000, 0x20_0000, PAGE_SIZE, 0, 0), None);
+        assert_eq!(
+            aligned_fit(
+                u64::MAX - PAGE_SIZE,
+                u64::MAX,
+                PAGE_SIZE,
+                DEMAND_REGION_ALIGN,
+                0
+            ),
+            None
+        );
+        assert_eq!(
+            aligned_fit(
+                0x10_0000,
+                0x20_0000,
+                PAGE_SIZE,
+                DEMAND_REGION_ALIGN,
+                u64::MAX
+            ),
+            None
+        );
+    }
+
+    // Defect guarded: an aligned heap base that leaves its window, or is not
+    // aligned, for a draw under any zone map.
+    #[test]
+    fn aligned_heap_bases_stay_in_their_window_and_aligned()
+    {
+        let align = demand_region_align(512);
+        for top in [
+            1u64 << 38,
+            (1u64 << 47) - PAGE_SIZE,
+            (1u64 << 56) - PAGE_SIZE,
+        ]
+        {
+            let zone = growth_zones(top).heap;
+            for r in [
+                None,
+                Some(0),
+                Some(0xFFF),
+                Some(u64::MAX),
+                Some(0x1234_5678_9ABC_DEF0),
+            ]
+            {
+                let base = zone.aligned_base(r, align);
+                assert_eq!(base % align, 0, "{base:#x} unaligned");
+                assert!(zone.window.contains(base), "{base:#x} outside the window");
             }
         }
     }

@@ -17,10 +17,11 @@
 //! (`docs/fault-handling.md` § Asynchronous Upcalls). A thread blocked in a
 //! syscall returns from it, `Interrupted`, and is delivered the upcall there,
 //! fault-blocked with the syscall's result already in its registers. svctest
-//! stops it, which drops the upcall and leaves the thread to resume at its
-//! registers when next started, and points it at a syscall instruction with
-//! the syscall number and first argument of its end, `SYS_ASPACE_EXIT` with
-//! its code. A thread stopped while
+//! stops it, which cancels the delivery, points it at a syscall instruction
+//! with the syscall number and first argument of its end, `SYS_ASPACE_EXIT`
+//! with its code, and clears its upcall binding: the start, which would
+//! deliver the upcall again, finds no handler bound and drops it, leaving the
+//! thread to resume at its registers. A thread stopped while
 //! blocked, without the upcall, would have its syscall's `Interrupted` written
 //! over those registers when started. The instruction is a `syscall` or
 //! `ecall` in an executable page of the process, other than the one the
@@ -151,8 +152,9 @@ fn hold(thread: u64, endpoint: u64, send: u64, code: u32, what: &str)
         msg.label,
         msg.word(0)
     );
-    // The stop cancels the delivery and drops the upcall: the thread resumes
-    // at the registers written below when next started.
+    // The stop cancels the delivery, which the start would make again; the
+    // binding cleared below makes the start drop the upcall instead, so the
+    // thread resumes at the registers written below.
     syscall::thread_stop(thread).unwrap_or_else(|e| panic!("{what}: stopping a thread ({e})"));
     let mut regs = [0u8; REGS_SIZE];
     syscall::thread_read_regs(thread, &mut regs)
@@ -178,6 +180,8 @@ fn hold(thread: u64, endpoint: u64, send: u64, code: u32, what: &str)
     // there.
     unsafe { syscall::thread_write_regs(thread, &regs) }
         .unwrap_or_else(|e| panic!("{what}: writing a stopped thread's registers ({e})"));
+    syscall::thread_set_fault_handler(thread, 0, FAULT_CLASS_UPCALL)
+        .unwrap_or_else(|e| panic!("{what}: clearing a thread's upcall class ({e})"));
 }
 
 /// The address of a syscall instruction in an executable page of `thread`'s

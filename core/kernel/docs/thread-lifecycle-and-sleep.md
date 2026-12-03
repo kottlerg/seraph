@@ -605,8 +605,9 @@ domains:
    entered the receive that queued it; the store debug-asserts the slot is null). If the
    caller's park commit is refused (a concurrent stop or exit, or a coalesced wake),
    `rollback_uncommitted_call` rolls the binding back under the same `ep.lock` —
-   `compare_exchange(caller, null)` on `reply_tcb`; on a win it stamps a cancelled deposit
-   (INTERRUPTED, or KILL for a faulter) and clears `wake_in_flight`.
+   `compare_exchange(caller, null)` on `reply_tcb`; on a win it stamps a stopped deposit
+   (INTERRUPTED, or REDELIVER for a faulter: `stamp_stopped_deposit`) and clears
+   `wake_in_flight`.
 2. **Server in `endpoint_recv` or `endpoint_try_recv`** — dequeues a `BlockedOnSend` caller under
    `ep.lock` and rebinds it in `commit_reply_rebind_under_local_lock` (the caller's per-TCB
    `sched_lock`), mirroring `endpoint_call`'s `commit_blocked_under_local_lock`: inside that hold
@@ -617,7 +618,8 @@ domains:
    unreplied caller, whose episode the swap claimed and which the receive releases as actor 8 does
    once `ep.lock` drops. If the caller died or stopped concurrently the commit refuses and
    publishes nothing: the send-queue dequeue already claimed the episode, so the receive stamps a
-   cancelled deposit (INTERRUPTED, or KILL for a faulter), clears `wake_in_flight`, and skips to
+   stopped deposit (INTERRUPTED, or REDELIVER for a faulter: `stamp_stopped_deposit`), clears
+   `wake_in_flight`, and skips to
    the next queued sender, leaving the server's binding as it was. See invariant 4 (#289).
 3. **Server in `endpoint_reply`** — loads `reply_tcb` (Acquire), then claims it by
    `compare_exchange(caller, null, AcqRel, Acquire)` with no lock held; on a lost race it returns
@@ -815,9 +817,11 @@ The handler then drains the target.
       pass, and the commit's `park_seq` mismatch forces the retry; the reply and fault arms gate on
       a `blocked_on_object` re-read under `sched_lock` instead, so they may cancel a later park on
       the same server in this pass, which the mismatch then retries over), and on the claim win
-      stamps the park episode `INTERRUPTED` (fault episodes: `fault_outcome = Kill`; see
+      stamps the park episode `INTERRUPTED` (fault and upcall deliveries:
+      `fault_outcome = Redeliver`; see
       [ipc-internals.md](ipc-internals.md#park-dispositions-and-episodes) § Park Dispositions and
-      Episodes) so the restarted thread's resume reports the cancellation.
+      Episodes) so the restarted thread's resume reports the cancellation, or makes the delivery
+      again.
    3. The all-locks commit: acquire the target's `sched_lock`, then every CPU's scheduler.lock in
       ascending order; if `park_seq` still equals the snapshot, write `state = Stopped`, drain the
       run queues, and snapshot `running_on` (the CPU whose `sched.current == target_tcb`, if any);
@@ -1011,8 +1015,8 @@ its caller awaiting the reply, unless a stop, an exit or the timeout ended the c
 **Delivery side.** The take at a delivery point (`ipc::upcall::take`) requires the thread
 `Running`, read with `upcall_pending` under its `sched_lock`. A thread whose stop has committed but
 which has not yet left its CPU passes delivery points (a syscall return, the stop's own prod) that
-must not take the upcall: a delivery there would be cancelled by the stop and drop it. So the
-upcall stays pending until the thread is started.
+must not take the upcall: a delivery there would park only for the stop to cancel it and the start
+to make it again. So the upcall stays pending until the thread is started.
 
 **Park side.** `commit_blocked_under_local_lock` refuses a park with `ParkCommit::RefusedStop` when
 `upcall_may_cancel` admits the park it commits: an upcall pending, no mask set, no fault or upcall

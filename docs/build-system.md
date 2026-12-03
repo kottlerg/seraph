@@ -559,7 +559,8 @@ file, so the ESP of every image equals the installed files. The
 bundle's entries are the installed files that the recorded harness's bundle list names
 (`config/bundle/<harness>.<arch>.list` where the architectures differ, `<harness>.list` where
 they do not, from [`rootfs/config/bundle/`](../rootfs/config/bundle/)), each by its install path;
-the list's `init` line names the object of the `init` slot. The data files the build
+the list's `init` line names the object of the `init` slot; the compose appends the bundle's signed
+index, which no list names, as its last entry. The data files the build
 installs under `/config/` from the repository (`xtask/src/sysroot.rs`, `data_files`) are the
 log-level configuration, which a list names, and the platform description tables, which no list
 names.

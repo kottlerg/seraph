@@ -234,6 +234,26 @@ pub enum Watch
     Due,
 }
 
+impl Watch
+{
+    /// The time, in milliseconds, svcmgr gives the IPC calls it makes while
+    /// it serves one event under this watch (`std::os::seraph::with_call_deadline`):
+    /// what is left to the watch's next deadline, 0 once it is due, so no call,
+    /// a log call to an instance whose gate stays closed among them, holds
+    /// svcmgr's main loop past the report or the kill; `None` when the watch is
+    /// idle, which bounds nothing.
+    #[must_use]
+    pub const fn call_bound_ms(self) -> Option<u64>
+    {
+        match self
+        {
+            Self::Idle => None,
+            Self::Wait { ms } => Some(ms),
+            Self::Due => Some(0),
+        }
+    }
+}
+
 /// What a deadline that passed owes ([`SinkStart::due`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Due
@@ -1386,6 +1406,18 @@ mod tests
     // A hang that persists is ended down by the restart budget only when
     // `RESTART_BURST` kills fit in one window: otherwise the window reopens
     // between kills and the hung instance is restarted for good.
+    // svcmgr serves an event under the watch's next deadline, so no call it
+    // makes then outlasts the report or the kill: the count above holds
+    // whatever svcmgr logs before the gate.
+    #[test]
+    fn an_event_served_under_the_watch_gets_the_time_left_to_its_deadline()
+    {
+        assert_eq!(Watch::Idle.call_bound_ms(), None);
+        assert_eq!(Watch::Wait { ms: 1 }.call_bound_ms(), Some(1));
+        assert_eq!(Watch::Wait { ms: 7_999 }.call_bound_ms(), Some(7_999));
+        assert_eq!(Watch::Due.call_bound_ms(), Some(0));
+    }
+
     #[test]
     fn restart_burst_kills_fit_in_one_restart_window()
     {

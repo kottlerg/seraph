@@ -818,7 +818,14 @@ fn event_loop(
             }
         };
 
-        match badge
+        if badge == WS_BADGE_SINK_OPEN
+        {
+            // Unbounded: a gate it reads open has its held lines logged to
+            // the instance that opened it.
+            read_sink_open(state, &restart_ctx);
+            continue;
+        }
+        let mut serve = || match badge
         {
             WS_BADGE_SERVICE =>
             {
@@ -837,10 +844,27 @@ fn event_loop(
                     retry_memory_waits(state, &restart_ctx, wake);
                 }
             }
-            WS_BADGE_SINK_OPEN => read_sink_open(state, &restart_ctx),
             other => std::os::seraph::log!(warn: "unexpected wait-set badge {other}"),
+        };
+        match watch_deadline(&restart_ctx)
+        {
+            Some(deadline) => std::os::seraph::with_call_deadline(deadline, serve),
+            None => serve(),
         }
     }
+}
+
+/// The deadline under which svcmgr serves an event while it watches a
+/// log-sink instance's start (`Watch::call_bound_ms`): the watch's next
+/// deadline, now once it is due, so no IPC call std makes for svcmgr then, a
+/// log call to an instance whose gate stays closed among them, holds the
+/// main loop past the report or the kill
+/// (`services/svcmgr/docs/restart-protocol.md` § Hung log sink); `None`
+/// with no watch running.
+fn watch_deadline(ctx: &restart::RestartCtx) -> Option<std::time::Instant>
+{
+    let ms = ctx.sink_start.get()?.poll(now_ns()).call_bound_ms()?;
+    std::time::Instant::now().checked_add(std::time::Duration::from_millis(ms))
 }
 
 /// The table slot of the log-sink service, the entry whose recipe sets

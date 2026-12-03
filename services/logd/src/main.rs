@@ -13,11 +13,12 @@
 //! shape; and why logd cannot use `seraph::log!`, and so routes its own
 //! diagnostics and panic output to the serial driver, in the README's
 //! § Role and `docs/console-model.md`. `main` follows that order: the
-//! core-path declaration (`procmgr_labels::DECLARE_NO_CORE`), bootstrap
-//! caps, the panic sink, the SEND logd's threads call its owner thread on
-//! ([`internal`]) and the dropped `log_send_cap`, the output drivers'
-//! class watches and resolution (the serial sink a halt writes to), the
-//! output sinks' writer threads ([`Sink`]), the death EQ and its
+//! bootstrap caps, the core-path declaration
+//! (`procmgr_labels::DECLARE_NO_CORE`), the panic sink, the SEND logd's
+//! threads call its owner thread on ([`internal`]) and the dropped
+//! `log_send_cap`, the output drivers' class watches and resolution (the
+//! serial sink a halt writes to), the output sinks' writer threads
+//! ([`Sink`]), the death EQ and its
 //! registration, the wait set, the owner thread (spawned behind its gate,
 //! `services/logd/docs/ipc-interface.md` § Owner thread), the handover
 //! pull, the opening of the sinks once init-logd stops writing the UART

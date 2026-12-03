@@ -1039,14 +1039,15 @@ hand their outgoing thread to the other and dispatch the one handed over would e
 publication only the other's `switch()` makes, forever, with interrupts masked (#529). Instead, a
 CPU with a non-idle outgoing thread reads `next.context_saved` under `next.sched_lock` at the
 dispatch flip; on `0` it leaves `next` `Ready`, re-links it at the head of its run queue on its own
-queue (so it keeps the round-robin turn it was dequeued in), and switches to idle. Idle's next
-pass of its loop (after its deferred-reclaim drain) finds the link in its masked `has_runnable`
-check and calls `schedule()`, which dispatches the highest queued thread, through the wait: `next`
-when nothing of higher priority has arrived meanwhile. No CPU waits on an idle thread's publication
-(an idle thread runs only on its own CPU), so every wait in step 3.5 is for a CPU whose outgoing
-thread is non-idle, which does not wait, and every wait ends. A `1` read at the flip stays `1` until
-`next` runs again: `next` is dequeued and `current` nowhere, and only the CPU it is `current` on
-clears it.
+queue (so it keeps the round-robin turn it was dequeued in), or right behind the front segment when
+a home pass's displacement request names it (§ Wake Protocol Invariants), and switches to idle.
+Idle's next pass of its loop (after its deferred-reclaim drain) finds the link in its masked
+`has_runnable` check and calls `schedule()`, which dispatches the highest queued thread, through the
+wait: `next` when nothing of higher priority has arrived meanwhile. No CPU waits on an idle thread's
+publication (an idle thread runs only on its own CPU), so every wait in step 3.5 is for a CPU whose
+outgoing thread is non-idle, which does not wait, and every wait ends. A `1` read at the flip stays
+`1` until `next` runs again: `next` is dequeued and `current` nowhere, and only the CPU it is
+`current` on clears it.
 
 The Release in step 5 pairs with the Acquire in step 6 (cross-CPU dequeue), the Acquire in step 3.5
 (outgoing-CPU dispatch barrier), the Acquire in step 9 (TCB free), and the Acquire in step 11
@@ -1464,17 +1465,21 @@ that names a third CPU links it at the tail there, and `enqueue_woken` links a l
 the tail), starts no turn, and, under b's run-queue lock and only when the link was made at a fair
 level, records b's displacement request (`PerCpuScheduler::request_displacement`): the thread b's
 `current` names, unless that is b's idle thread, with `PREEMPT` posted Release after it. The wake
-IPI follows as for any remote link. b's `schedule()` clears the request under the same lock where it
-selects a thread other than `current`, before `set_running`, so a request names b's running thread
-or none. b's return to user mode takes the request (`displace` swapped to null, after the Acquire
-take of the return-work word) when no queued thread outranks the running one, and displaces that
-thread with `schedule(Requeue::Displaced)` only when the request names it and its recorded level is
-fair and not stale ([scheduler.md](scheduler.md) § Wake Preemption). A stop, a hold, an exit or an
-affinity change of the displaced thread is handled by `schedule()`'s outgoing requeue as for any
-requeue: `Requeue::Displaced` links only a thread that requeue would link, on this CPU right behind
-the front segment (`PerCpuScheduler::enqueue_displaced`), and a move its affinity makes at the tail
-of the CPU it names. A request the caller's link found b idle for is not made: the idle loop
-dispatches the caller.
+IPI follows as for any remote link. `set_running` clears the request under b's lock, before it
+names a new `current`, so a request names b's running thread or none. A deferred dispatch (step 3.5
+of § Cross-CPU TCB Ownership) hands back a thread b's `schedule()` made current with
+`sched::hand_back`, under b's lock: it takes the request, and a thread the request names, at a fair
+level, goes right behind the front segment (`PerCpuScheduler::enqueue_displaced`) instead of at the
+head, so a caller passed home in the window between the claim and the flip runs first
+(host-tested). b's return to user mode takes the request (`displace` swapped to null, after the
+Acquire take of the return-work word) when no queued thread outranks the running one, and displaces
+that thread with `schedule(Requeue::Displaced)` only when the request names it and its recorded
+level is fair and not stale ([scheduler.md](scheduler.md) § Wake Preemption). A stop, a hold, an
+exit or an affinity change of the displaced thread is handled by `schedule()`'s outgoing requeue as
+for any requeue: `Requeue::Displaced` links only a thread that requeue would link, on this CPU right
+behind the front segment (`PerCpuScheduler::enqueue_displaced`), and a move its affinity makes at
+the tail of the CPU it names. A request the caller's link found b idle for is not made: the idle
+loop dispatches the caller.
 
 ### Target CPU selection (`select_target_cpu`)
 

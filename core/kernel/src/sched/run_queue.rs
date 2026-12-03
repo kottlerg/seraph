@@ -895,7 +895,9 @@ pub struct PerCpuScheduler
     /// ([`request_displacement`](Self::request_displacement)), and cleared
     /// under `lock` by this CPU's `schedule()` where it selects another
     /// thread ([`clear_displacement`](Self::clear_displacement)), so a request
-    /// names the running thread or none; taken by this CPU, without `lock`,
+    /// names the running thread or none (a deferred dispatch's hand-back takes
+    /// it, [`take_displacement_of`](Self::take_displacement_of)); taken by this
+    /// CPU, without `lock`,
     /// at a return to user mode ([`takes_displacement`](Self::takes_displacement)),
     /// after the Acquire take of its return-work word, which the link's
     /// `percpu::return_work::PREEMPT` post publishes it with. Never
@@ -1431,8 +1433,18 @@ impl PerCpuScheduler
         self.post_preempt();
     }
 
-    /// Clear the displacement request: `schedule()` selects another thread to
-    /// run, under `lock`, and a request named the thread it leaves.
+    /// Take the displacement request and report whether it named `tcb`: for a
+    /// thread this CPU's `schedule()` claimed as current and hands back
+    /// undispatched (a deferred dispatch), which a home pass that linked here
+    /// since the claim named. Called under `lock`.
+    pub fn take_displacement_of(&self, tcb: *mut ThreadControlBlock) -> bool
+    {
+        let named = self.displace.swap(core::ptr::null_mut(), Ordering::Relaxed);
+        core::ptr::eq(named, tcb)
+    }
+
+    /// Clear the displacement request: `current` changes, under `lock`, and a
+    /// request named the thread it held (`sched::set_running`).
     #[inline]
     pub fn clear_displacement(&self)
     {

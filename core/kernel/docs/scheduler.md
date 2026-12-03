@@ -1427,7 +1427,10 @@ rest of its slice. When a queued thread outranks the running one and the request
 preemption requeues it the same way, so the caller does not wait behind it once the RT work is done.
 The request is never applied to an RT thread, to a thread whose level a priority change left stale,
 or to a thread other than the one it names: `schedule()` clears it under the same lock where it
-selects another thread to run, so a request names the running thread or none. A decision that the
+makes another thread current, so a request names the running thread or none. A thread that
+`schedule()` made current and hands back before it runs (a deferred dispatch, whose registers
+another CPU has not yet saved) takes a request that names it and is linked behind the front segment
+as a displaced thread is, so the caller passed home meanwhile runs first. A decision that the
 boot transient or a preemption-disabled window declines keeps the request and posts `PREEMPT` again.
 A direct-map store ends its call between batches for a request as it does for an outranking thread
 (`syscall::mem::store_pages`).

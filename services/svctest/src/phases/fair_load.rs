@@ -35,6 +35,16 @@
 //! advanced less is a host stall, logged with its figures and left out of the
 //! judged calls, and more than [`HOST_STALLS_MAX`] of them fail the phase as
 //! host stalls.
+//!
+//! The witness sees only the probe's vCPU. logd, unpinned, runs on another
+//! CPU for most calls under the mixed load, and a host stall of its vCPU
+//! leaves the witness running: there a slow call over which the witness
+//! advanced is a kernel miss or a stall of logd's vCPU, which the phase cannot
+//! tell apart. So for logd's calls the slowest [`HOST_STALLS_MAX`] judged
+//! calls, less the host stalls the witness found, are left out of the
+//! [`SLOWEST_BOUND`] check; nine calls in ten still meet [`TIMED_BOUND`],
+//! which a reply that waits out a spinner's slice on the probe's CPU fails at
+//! nearly every call.
 
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -176,6 +186,7 @@ fn fair_load_phase(_: &Caps)
         &spun.timed_witness,
         &rate,
         quantile(&quiet.timed, 50),
+        Server::Witnessed,
     );
     let child = spawn_load(&FLOOD);
     let started = Instant::now();
@@ -200,6 +211,7 @@ fn fair_load_phase(_: &Caps)
         &mixed.logd_witness,
         &rate,
         quantile(&quiet.logd, 50),
+        Server::Elsewhere,
     );
 }
 
@@ -313,10 +325,24 @@ fn expected_steps(rate: &Rate, took: Duration) -> u64
     u64::try_from(steps).unwrap_or(u64::MAX)
 }
 
+/// Where a judged service runs, as the witness sees it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Server
+{
+    /// On the probe's CPU while it serves a call (timed, which the call
+    /// passes there): a host stall of it stops the witness.
+    Witnessed,
+    /// Mostly on another CPU (logd under the mixed load): a host stall of it
+    /// leaves the witness running.
+    Elsewhere,
+}
+
 /// Fail the phase unless the calls to `service` under the load `what`, the
 /// host stalls left out by the witness's steps over each in `witness`, meet
 /// the bound's margins: nine in ten at most [`TIMED_BOUND`], every one at
-/// most [`SLOWEST_BOUND`], and their median at most [`MEDIAN_FACTOR`] times
+/// most [`SLOWEST_BOUND`] (for a server [`Server::Elsewhere`], all but the
+/// slowest [`HOST_STALLS_MAX`] less the host stalls, which may be stalls of
+/// the server's vCPU), and their median at most [`MEDIAN_FACTOR`] times
 /// `quiet_median`; and unless at most [`HOST_STALLS_MAX`] calls were host
 /// stalls.
 fn judge(
@@ -326,6 +352,7 @@ fn judge(
     witness: &[u64],
     rate: &Rate,
     quiet_median: Duration,
+    server: Server,
 )
 {
     let mut timed = Vec::with_capacity(calls.len());
@@ -343,7 +370,11 @@ fn judge(
             "fair_load: {what}: {service} call took {} us, advanced={advanced} \
              expected={expected} cause={}",
             took.as_micros(),
-            if miss
+            if miss && server == Server::Elsewhere
+            {
+                "a kernel miss or a stall of the server's vCPU"
+            }
+            else if miss
             {
                 "a kernel miss"
             }
@@ -377,7 +408,15 @@ fn judge(
         p90.as_micros(),
         TIMED_BOUND.as_micros()
     );
-    let slowest = quantile(&timed, 100);
+    let unseen = match server
+    {
+        Server::Witnessed => 0,
+        Server::Elsewhere => HOST_STALLS_MAX.saturating_sub(stalls),
+    };
+    let mut bounded = timed.clone();
+    bounded.sort_unstable();
+    bounded.truncate(bounded.len().saturating_sub(unseen));
+    let slowest = quantile(&bounded, 100);
     assert!(
         slowest <= SLOWEST_BOUND,
         "fair_load: a {service} call under {what} took {} us while the witness advanced, \

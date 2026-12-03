@@ -13,8 +13,8 @@
 //! properties) lay them out, and the tree's answers are the walks' reports
 //! combined as `crate::dtb::Tree` documents.
 
-use boot_protocol::NumaRange;
 use boot_protocol::riscv_paging::PagingMode;
+use boot_protocol::{AplicDomains, NumaRange};
 use firmware_tables::fdt::{Fdt, FdtEvent};
 
 use super::acpi::isa_names;
@@ -64,7 +64,25 @@ pub(crate) fn dtb_holds(input: &[u8])
         assert_eq!(input.get(at..at.saturating_add(data.len())), Some(data));
     }
     assert_eq!(tree.uart(), uart);
-    let _ = tree.aia();
+    aplics_hold(&tree.aia().aplics);
+}
+
+/// The supervisor-level APLIC domains `aplics` a tree reports follow the
+/// devicetree's interrupt-id rule (`abi/boot-protocol/README.md` § riscv64
+/// Interrupt Ids): in ascending order of base, the first's `gsi_base` 0 and
+/// each next one's the sum of the sources before it.
+fn aplics_hold(aplics: &AplicDomains)
+{
+    assert!(aplics.as_slice().len() <= boot_protocol::MAX_APLICS);
+    let mut gsi_base = 0u32;
+    let mut base = 0u64;
+    for aplic in aplics.as_slice()
+    {
+        assert!(aplic.base >= base && aplic.base != 0);
+        assert_eq!(aplic.gsi_base, gsi_base);
+        gsi_base = gsi_base.saturating_add(aplic.sources);
+        base = aplic.base;
+    }
 }
 
 /// Check the compatible walks over `fdt` against `tree`'s, and return the

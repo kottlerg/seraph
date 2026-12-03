@@ -641,8 +641,9 @@ pub unsafe fn init_bsp_local();
 
 /// Acknowledge / mask / unmask an external interrupt line. On x86-64, `mask` and
 /// `unmask` take a GSI at the I/O APIC, and `acknowledge` writes the local-APIC
-/// EOI and ignores `irq`. On RISC-V, `irq` is an APLIC source: `mask` and
-/// `unmask` clear and set its enable in the APLIC domain, `unmask` also pending
+/// EOI and ignores `irq`. On RISC-V, `irq` is an interrupt id, the source
+/// `irq - gsi_base` of the APLIC domain that implements it: `mask` and
+/// `unmask` clear and set its enable in that domain, `unmask` also pending
 /// again a level-sensitive source still asserted (the APLIC in MSI delivery mode
 /// does not), and `acknowledge` does nothing, the trap's IMSIC claim having
 /// cleared the identity. `unmask` is reached, under the routing
@@ -667,9 +668,9 @@ pub fn unmask(irq: u32);
 /// trigger and polarity word) and leave it masked at the controller; the
 /// driver unmasks via `SYS_IRQ_ACK`. x86-64 assigns the GSI a device IDT vector
 /// of the chosen CPU and installs its IOAPIC redirection entry with `mode`'s
-/// trigger and polarity bits; RISC-V assigns the source a target hart and the
-/// lowest free identity in that hart's IMSIC file, and programs its APLIC source
-/// mode from `mode` and its target register from the two. Returns the CPU and
+/// trigger and polarity bits; RISC-V assigns the id's APLIC source a target hart
+/// and the lowest free identity in that hart's IMSIC file, and programs the
+/// source's mode from `mode` and its target register from the two. Returns the CPU and
 /// slot (`irq::Target`), which `irq` keeps for `unroute_device_irq`. Fails with
 /// `irq::RouteError::NoSuchLine` for a line no discovered controller implements,
 /// `Exhausted` when no eligible CPU has a free slot (x86-64: a free device
@@ -707,7 +708,8 @@ pub fn message_address(target: irq::Target) -> Option<u64>;
 pub fn message_data(target: irq::Target) -> u32;
 /// Number of interrupt lines the discovered controllers implement, which sizes
 /// the `irq` routing table (`irq::init_table`) at Phase 5: one past the highest I/O APIC GSI on
-/// x86-64 (capped at `ROOT_IRQ_COUNT`), the APLIC's `riscv,num-sources` plus one on RISC-V.
+/// x86-64 (capped at `ROOT_IRQ_COUNT`), one past the highest id an admitted APLIC domain
+/// implements on RISC-V.
 pub fn irq_line_count() -> u32;
 
 /// Switch the formats the kernel hands out (`irq::Remap`: off, on with 8-bit
@@ -1325,18 +1327,21 @@ pub const ARCH_NAME: &str;
 /// (`EM_X86_64` / `EM_RISCV`); `mm::init_reloc` checks relocations against it.
 pub const EXPECTED_ELF_MACHINE: u16;
 
-/// External-interrupt id range (GSIs 0..=32767 on x86-64; APLIC sources 1..=1023
-/// on RISC-V, the specification's). `SYS_IRQ_REGISTER` refuses an id outside it
+/// External-interrupt id range (GSIs 0..=32767 on x86-64; ids 1..=32767 on
+/// RISC-V, each the source `id - gsi_base` of an APLIC domain,
+/// [abi/boot-protocol/README.md](../../../abi/boot-protocol/README.md) § riscv64
+/// Interrupt Ids). `SYS_IRQ_REGISTER` refuses an id outside it
 /// with `InvalidArgument`, and within it an id no discovered controller
 /// implements (`irq_line_count`).
 pub const MIN_IRQ_ID: u32;
 pub const MAX_IRQ_ID: u32;
 
 /// Width of the root `Interrupt` range capability minted at Phase 7, the
-/// interrupt id space (32768 on x86-64: `MAX_IOAPICS` I/O APICs of 256 pins;
-/// 1024 on RISC-V, the APLIC id space). The discovered controllers implement
-/// fewer; a split names the other ids, `SYS_IRQ_REGISTER` refuses them, and the
-/// Interrupt teardown leaves their routing untouched.
+/// interrupt id space (32768 on both: on x86-64 `MAX_IOAPICS` I/O APICs of 256
+/// pins, on RISC-V `MAX_APLICS` APLIC domains of up to 1023 sources). The
+/// discovered controllers implement fewer; a split names the other ids,
+/// `SYS_IRQ_REGISTER` refuses them, and the Interrupt teardown leaves their
+/// routing untouched.
 pub const ROOT_IRQ_COUNT: u32;
 
 /// Whether the architecture has an I/O port space — `IoPort` capabilities and

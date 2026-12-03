@@ -190,7 +190,12 @@ pub use layout::{collect_mmio_direct_map_regions, direct_map_ceiling, max_ram_ad
 ///     which the bootloader decodes from the ACPI SRAT and SLIT, or from the
 ///     device tree's `numa-node-id` and `distance-map`; all zero when the
 ///     firmware names no topology.
-pub const BOOT_PROTOCOL_VERSION: u32 = 27;
+/// v28: The riscv64 [`KernelMmio`]'s `aplic` (one [`AplicDomain`]) became
+///     `aplics` ([`AplicDomains`]): every supervisor-level APLIC domain the
+///     firmware names, up to [`MAX_APLICS`], with the count of those past the
+///     bound. [`AplicDomain`] gained `gsi_base`, the interrupt id its source 0
+///     stands at, and its `sources` narrowed to a `u32`; its size is unchanged.
+pub const BOOT_PROTOCOL_VERSION: u32 = 28;
 
 // ── Memory map ───────────────────────────────────────────────────────────────
 
@@ -685,11 +690,11 @@ pub struct KernelMmio
     /// [`HART_CAP_SSAIA`], bit 5 = [`HART_CAP_ZAWRS`]). Each firmware source
     /// ORs in the bits it can confirm; zero means undiscovered or absent.
     pub hart_caps: u64,
-    /// The supervisor-level APLIC domain, from the first ACPI MADT APLIC
-    /// structure or the DTB `riscv,aplic` node whose `msi-parent` is the
-    /// supervisor-level IMSIC. All zero when neither source reported one.
-    /// The kernel has no default: without a domain it halts at Phase 5.
-    pub aplic: AplicDomain,
+    /// The supervisor-level APLIC domains: each ACPI MADT APLIC structure, or
+    /// each DTB `riscv,aplic` node whose `msi-parent` is the supervisor-level
+    /// IMSIC. Empty when neither source reported one. The kernel has no
+    /// default: without a usable domain it halts at Phase 5.
+    pub aplics: AplicDomains,
     /// The supervisor-level IMSIC interrupt files, from the ACPI MADT IMSIC
     /// and RINTC structures or the DTB `riscv,imsics` node wired to the
     /// harts' supervisor external interrupt. All zero when neither source
@@ -736,8 +741,11 @@ pub const HART_CAP_ZAWRS: u64 = 1 << 5;
 // parsers that produce them are compiled, and host-tested, on every arch.
 
 /// One APLIC interrupt domain (RISC-V Advanced Interrupt Architecture): its
-/// register window and the number of wired sources it implements (sources
-/// `1..=sources`). All fields zero when no domain was reported.
+/// register window, the number of wired sources it implements (sources
+/// `1..=sources`), and where its sources lie in the riscv64 interrupt id
+/// space: source `s` is interrupt id `gsi_base + s`
+/// (`abi/boot-protocol/README.md` § riscv64 Interrupt Ids). All fields zero
+/// when no domain was reported.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AplicDomain
@@ -747,7 +755,12 @@ pub struct AplicDomain
     /// Size of the register window in bytes.
     pub size: u64,
     /// Number of interrupt sources the domain implements.
-    pub sources: u64,
+    pub sources: u32,
+    /// The interrupt id below the domain's source 1: the ACPI MADT APLIC
+    /// structure's Global System Interrupt Base, or on a devicetree machine
+    /// the sum of the sources of the domains below it
+    /// (`abi/boot-protocol/README.md` § riscv64 Interrupt Ids).
+    pub gsi_base: u32,
 }
 
 impl AplicDomain
@@ -760,7 +773,76 @@ impl AplicDomain
             base: 0,
             size: 0,
             sources: 0,
+            gsi_base: 0,
         }
+    }
+}
+
+/// Maximum number of APLIC domains the bootloader hands over.
+///
+/// A machine has one supervisor-level APLIC domain per socket or I/O die; 32
+/// covers the largest multi-socket designs inline, at 24 B each, in the
+/// `BootInfo` page. A domain past the bound is counted in
+/// [`AplicDomains::dropped`], which the bootloader and the kernel log.
+pub const MAX_APLICS: usize = 32;
+
+/// The supervisor-level APLIC domains the firmware names, in the order the
+/// bootloader found them, at most [`MAX_APLICS`] of them.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AplicDomains
+{
+    /// Number of valid entries in [`Self::domains`].
+    pub count: u32,
+    /// Number of domains the firmware named past [`MAX_APLICS`], which are
+    /// not handed over.
+    pub dropped: u32,
+    /// The domains; `[count..]` is zeroed.
+    pub domains: [AplicDomain; MAX_APLICS],
+}
+
+impl AplicDomains
+{
+    /// No domain.
+    #[must_use]
+    pub const fn zero() -> Self
+    {
+        Self {
+            count: 0,
+            dropped: 0,
+            domains: [AplicDomain::zero(); MAX_APLICS],
+        }
+    }
+
+    /// Append `domain`, or count it in [`Self::dropped`] once
+    /// [`MAX_APLICS`] are held.
+    pub fn push(&mut self, domain: AplicDomain)
+    {
+        if let Some(slot) = self.domains.get_mut(self.count as usize)
+        {
+            *slot = domain;
+            self.count = self.count.saturating_add(1);
+        }
+        else
+        {
+            self.dropped = self.dropped.saturating_add(1);
+        }
+    }
+
+    /// The valid entries: the first [`Self::count`], at most
+    /// [`MAX_APLICS`].
+    #[must_use]
+    pub fn as_slice(&self) -> &[AplicDomain]
+    {
+        let count = (self.count as usize).min(MAX_APLICS);
+        self.domains.get(..count).unwrap_or_default()
+    }
+
+    /// Whether no domain is held.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool
+    {
+        self.count == 0
     }
 }
 
@@ -881,7 +963,7 @@ impl KernelMmio
             uart_size: 0,
             timebase_freq: 0,
             hart_caps: 0,
-            aplic: AplicDomain::zero(),
+            aplics: AplicDomains::zero(),
             imsic: ImsicLayout::zero(),
         }
     }
@@ -1658,6 +1740,34 @@ mod tests
         assert_eq!(fb.pixel_format, PixelFormat::Rgbx8);
     }
 
+    // Defect caught: a domain past MAX_APLICS written past the array or lost
+    // without a count, or entries past `count` read as domains.
+    #[test]
+    fn aplic_domains_hold_max_aplics_and_count_the_rest()
+    {
+        let mut domains = AplicDomains::zero();
+        assert!(domains.is_empty() && domains.as_slice().is_empty());
+        let domain = |i: u32| AplicDomain {
+            base: 0x1000 * u64::from(i + 1),
+            size: 0x4000,
+            sources: 1,
+            gsi_base: i,
+        };
+        for i in 0..=u32::try_from(MAX_APLICS).unwrap()
+        {
+            domains.push(domain(i));
+        }
+        assert_eq!(domains.as_slice().len(), MAX_APLICS);
+        assert_eq!(
+            domains.as_slice().last(),
+            Some(&domain(u32::try_from(MAX_APLICS).unwrap() - 1))
+        );
+        assert_eq!(domains.dropped, 1);
+        // A count past the array, as a corrupt handover could carry, is clamped.
+        domains.count = u32::MAX;
+        assert_eq!(domains.as_slice().len(), MAX_APLICS);
+    }
+
     // ABI contract: the bootloader writes these structures into the BootInfo page and
     // the kernel reads them back by offset, so their sizes are part of
     // BOOT_PROTOCOL_VERSION. A size change is a boot-protocol break, not a refactor.
@@ -1669,6 +1779,7 @@ mod tests
         assert_eq!(core::mem::size_of::<MmioAperture>(), 16);
         assert_eq!(FramebufferInfo::SIZE, 24);
         assert_eq!(core::mem::size_of::<AplicDomain>(), 24);
+        assert_eq!(core::mem::size_of::<AplicDomains>(), 776);
         assert_eq!(core::mem::size_of::<ImsicLayout>(), 16);
         assert_eq!(core::mem::size_of::<BootModule>(), 272);
         assert_eq!(core::mem::size_of::<BootDevice>(), 48);

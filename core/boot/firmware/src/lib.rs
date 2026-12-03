@@ -154,7 +154,7 @@ mod tests
             "a MADT's IMSIC"
         );
         assert!(
-            any(&|s| acpi::madt_aia(s).aplic.base != 0),
+            any(&|s| !acpi::madt_aia(s).aplics.is_empty()),
             "a MADT's APLIC"
         );
         assert!(any(&|s| acpi::rhct_hart_caps(s).1 != 0), "an RHCT's caps");

@@ -7,7 +7,7 @@ six parts of `BootInfo`:
    kernel for SMP bring-up.
 2. `kernel_mmio` — the arch-specific MMIO register bases the kernel
    itself consumes (LAPIC / IOAPIC on x86-64 via ACPI MADT; UART
-   and the supervisor-level APLIC domain and IMSIC layout on RISC-V via
+   and the supervisor-level APLIC domains and IMSIC layout on RISC-V via
    ACPI MADT + SPCR, with any fields left zero by ACPI filled from the DTB;
    see [acpi.md](acpi.md) and [dtb.md](dtb.md)), plus the riscv64 hart
    facts carried in the same struct (`timebase_freq`, `hart_caps`). Not a

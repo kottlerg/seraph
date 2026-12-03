@@ -627,6 +627,18 @@ universal — returns aggregate counts only, no caps and no state change.
 | data[28] | `restores` — the times memmgr made an evicted chunk resident with its ledger lock held for the whole restore, for a fault or a `SWAP_RESTORE`, a count that only moves up, wrapping ([`memory-pool.md`](memory-pool.md#concurrency) § Concurrency) |
 | data[29] | `restore_held_us` — the microseconds the ledger lock was held across those restores, a sum that only moves up, wrapping |
 | data[30] | `lent_swapped_bytes` — the part of `data[10]` in the chunks of uncommitted regions lent to the committed draws: evicted for a committed draw that found too few free pages while the restore headroom the committed draws leave was short of `data[6]`; `data[11]` counts them and `data[16]`'s floor does not, and a lent chunk's restore is a committed draw ([`memory-pool.md`](memory-pool.md#eviction) § Eviction, Lent chunks) |
+| data[31] | `fault_take_holds` — the holds of memmgr's ledger lock by a demand fault until its map: the selection and record of its run, the funding of its map, an undo, and the one hold of a fault that maps nothing, with its turn's tail; a count that only moves up, wrapping ([`memory-pool.md`](memory-pool.md#concurrency) § Concurrency) |
+| data[32] | `fault_take_timed` — the holds of `data[31]` that memmgr timed: one hold in 16 on average, picked at random as it is taken; a count that only moves up, wrapping |
+| data[33] | `fault_take_timed_ticks` — the ticks the holds of `data[32]` lasted, a sum that only moves up, wrapping: ticks of the cycle counter of the CPU that held the lock (`rdtsc` on x86-64, `cycle` on RISC-V), each hold taken and released on one CPU, which a reader converts at a rate it measures; `data[33]` / `data[32]` is the mean hold, and that mean times `data[31]` the time the kind held the lock |
+| data[34] | `fault_end_holds` — the holds by a demand fault after its map: the unpin of its chunk and its turn's tail; a count that only moves up, wrapping |
+| data[35] | `fault_end_timed` — the holds of `data[34]` that memmgr timed, as `data[32]` |
+| data[36] | `fault_end_timed_ticks` — the ticks those timed holds lasted, as `data[33]` |
+| data[37] | `refill_holds` — the holds by a cache refill, from its reply's send to its end ([`memory-pool.md`](memory-pool.md#per-cpu-caches) § Per-CPU caches); a count that only moves up, wrapping |
+| data[38] | `refill_timed` — the holds of `data[37]` that memmgr timed, as `data[32]` |
+| data[39] | `refill_timed_ticks` — the ticks those timed holds lasted, as `data[33]` |
+| data[40] | `other_holds` — every other hold of the ledger lock; a count that only moves up, wrapping |
+| data[41] | `other_timed` — the holds of `data[40]` that memmgr timed, as `data[32]` |
+| data[42] | `other_timed_ticks` — the ticks those timed holds lasted, as `data[33]` |
 
 The all-RAM-accounted identity is `data[0] == data[1] + data[2]`: every page
 is either fixed kernel reserve or in memmgr's pool. `pool_total` counts owned
@@ -689,11 +701,14 @@ them above an earlier read once eviction has settled (`data[9]` and `data[10]`
 zero) has found pages memmgr lost. Each of the five accounts is kept as a
 running sum, so the reply costs no walk.
 `cached_bytes` (`data[23]`) is part of `data[3]`, so no identity above moves
-when a free run enters or leaves a cache. `data[24]` to `data[29]` measure
-memmgr's locks: a reader takes two replies around a workload and reads the
-differences, the lock waits against the faults served and the restores'
-hold against the time elapsed.
-`data[3]` to `data[30]` are appended after the identity terms;
+when a free run enters or leaves a cache. `data[24]` to `data[29]`, and
+`data[31]` to `data[42]`, measure memmgr's locks: a reader takes two
+replies around a workload and reads the differences, the lock waits against
+the faults served, and the restores' hold and the holds of each kind against
+the time elapsed. memmgr times a sample of the holds, not each, so that the
+timing costs the holds a sixteenth of what timing every one would; the
+sample's mean hold stands for the kind's.
+`data[3]` to `data[42]` are appended after the identity terms;
 readers needing only the identity may ignore them.
 
 ### Label 7: `REGISTER_REGION`

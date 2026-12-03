@@ -24,8 +24,8 @@
 //! # Sources
 //! A source is named by its id, the `start` of the Interrupt capability that
 //! names it. Ids below the Interrupt id space's width
-//! (`arch::current::ROOT_IRQ_COUNT`) are wired lines: GSIs on x86-64, APLIC
-//! sources on riscv64. Ids from [`MESSAGE_ID_BASE`] up are message-signaled
+//! (`arch::current::ROOT_IRQ_COUNT`) are wired lines: GSIs on x86-64, interrupt
+//! ids of the APLIC domains on riscv64. Ids from [`MESSAGE_ID_BASE`] up are message-signaled
 //! targets, which `SYS_IRQ_MSG_ALLOC` mints ([`alloc_message`]); no range of
 //! the root Interrupt capability names one, so no split reaches one.
 //!
@@ -45,13 +45,13 @@
 //! # Sizing
 //! The routing table has one entry ([`IrqRoute`]) per line the discovered
 //! interrupt controllers implement (`arch::current::interrupts::irq_line_count`:
-//! on x86-64 the GSIs the I/O APICs cover, on riscv64 the APLIC's sources),
-//! allocated once at Phase 5 by [`init_table`] with one [`DeliveryGate`] per boot
-//! CPU. A line at or above the line count is refused by [`register`]. The slots
-//! themselves are the controllers' per-CPU rows (x86-64 `ioapic`, riscv64
-//! `aia`), allocated at Phase 4; wired lines and message targets take slots of
-//! the same rows, and a route or a mint fails only when no eligible CPU has a
-//! free slot.
+//! on x86-64 the GSIs the I/O APICs cover, on riscv64 the ids the admitted APLIC
+//! domains implement), allocated once at Phase 5 by [`init_table`] with one
+//! [`DeliveryGate`] per boot CPU. A line at or above the line count is refused
+//! by [`register`]. The slots themselves are the controllers' per-CPU rows
+//! (x86-64 `ioapic`, riscv64 `aia`), allocated at Phase 4; wired lines and
+//! message targets take slots of the same rows, and a route or a mint fails only
+//! when no eligible CPU has a free slot.
 //!
 //! # Sharing
 //! A wired line is a source with up to [`MAX_IRQ_BINDINGS`] bindings. A binding

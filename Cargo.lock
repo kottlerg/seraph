@@ -989,10 +989,15 @@ dependencies = [
  "shmem",
  "storage-statement",
  "svcmgr-defs",
+ "svctest-fair-judge",
  "svctest-fixtures",
  "syscall",
  "syscall-abi",
 ]
+
+[[package]]
+name = "svctest-fair-judge"
+version = "0.1.5"
 
 [[package]]
 name = "svctest-fixtures"

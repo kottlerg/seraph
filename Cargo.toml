@@ -17,6 +17,7 @@ members = [
     "services/svcmgr/endowment",
     "services/svctest",
     "services/svctest/fixtures",
+    "services/svctest/fair-judge",
     "programs/usertest",
     "services/fixtures/service-modes",
     "services/crashd",

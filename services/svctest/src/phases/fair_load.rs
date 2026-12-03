@@ -20,7 +20,8 @@
 //! the quiet median; each run logs the median, p90, p99 and slowest call. It
 //! judges timed's calls under the CPU-bound load by those margins, and logd's
 //! under the mixed load by their median alone, within [`MEDIAN_FACTOR`] times
-//! the quiet median and never under [`TIMED_BOUND`]. Seven callers in a loop
+//! the quiet median and never under [`TIMED_BOUND`], taken over at least
+//! [`MIN_MEDIAN_CALLS`] calls outside host stalls. Seven callers in a loop
 //! give logd a backlog that the bound allows for (the queued requests' work,
 //! and a slice of logd), several milliseconds for some calls on both
 //! architectures and as much under the flood, which runs no spinner. The
@@ -42,13 +43,27 @@
 //! advanced less is a host stall, logged with its figures and left out of the
 //! judged calls, and more than [`HOST_STALLS_MAX`] of them fail the phase as
 //! host stalls.
+//!
+//! Under the mixed load the spinners are no such witness: logd and its
+//! callers are not pinned, so the kernel may run them on the probe's CPU while
+//! the spinners wait. A watcher at [`STALL_WATCH_LEVEL`], above every fair
+//! level, pinned to the probe's CPU, sleeps a millisecond at a time instead;
+//! the kernel runs it at each wake whatever fair work the CPU holds, so a
+//! sleep that took past [`STALL_GAP`] is the host holding the CPU. A logd call
+//! past [`TIMED_BOUND`] that such a stall overlaps is left out of the median.
+//! With fewer than [`MIN_MEDIAN_CALLS`] calls left, the phase fails without a
+//! median, as host stalls when the probe's calls over the time its CPU ran
+//! come at a rate that gives that many over its whole window, and as the
+//! kernel running the probe too little otherwise (`svctest_fair_judge`).
 
+use std::os::seraph::thread::BuilderExt;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use ipc::IpcMessage;
 use ipc::stream_labels::{LEVEL_INFO, STREAM_BYTES, WINDOW_FULL, level_bits};
+use svctest_fair_judge::{MedianRules, MedianVerdict, Shortfall, Span, quantile};
 
 use crate::bootstrap::Caps;
 use crate::runner::Phase;
@@ -116,6 +131,24 @@ const SLOWEST_BOUND: Duration = Duration::from_millis(5);
 /// multiple of the quiet median.
 const MEDIAN_FACTOR: u32 = 10;
 
+/// The calls outside host stalls a median under a load is taken over at
+/// least: the median of ten is past its bound only when five calls are. The
+/// probe makes about thirty logd calls under the mixed load on a riscv64 debug
+/// boot at 4 CPUs under TCG.
+const MIN_MEDIAN_CALLS: usize = 10;
+
+/// The stall watcher's level: the lowest strict-priority level, above every
+/// fair thread, and the top of svctest's band (svctest.svc's `sched_max`).
+const STALL_WATCH_LEVEL: u8 = 21;
+
+/// The stall watcher's sleep.
+const STALL_WATCH_SLEEP: Duration = Duration::from_millis(1);
+
+/// The length past which one of the stall watcher's sleeps is a host stall
+/// of its CPU: half the default level's slice, well past a 1 ms sleep's wake
+/// at the next tick and the RT work above the watcher's level.
+const STALL_GAP: Duration = Duration::from_millis(5);
+
 /// A load a child of svctest runs: its role, its CPU-bound threads, and its
 /// logd callers.
 struct Load
@@ -142,11 +175,12 @@ const MIXED_CALLERS: Load = Load {
     callers: LOAD_THREADS,
 };
 
-/// One probe's call times, and for each timed call the witness's steps over
-/// it (empty with no witness).
+/// One probe's call times, when each logd call started, and for each timed
+/// call the witness's steps over it (empty with no witness).
 struct Probe
 {
     logd: Vec<Duration>,
+    logd_at: Vec<Instant>,
     timed: Vec<Duration>,
     witness: Vec<u64>,
 }
@@ -156,6 +190,19 @@ struct Rate
 {
     steps: u64,
     over: Duration,
+}
+
+/// A run of the CPU-bound load: the probe's calls and the witness's rate,
+/// and the probe's window, its logd calls and the stalls of its CPU the stall
+/// watcher saw, as spans from the load's start (no stall without the
+/// watcher).
+struct SpinRun
+{
+    probe: Probe,
+    rate: Rate,
+    window: Span,
+    logd: Vec<Span>,
+    stalls: Vec<Span>,
 }
 
 fn fair_load_phase(_: &Caps)
@@ -173,9 +220,9 @@ fn fair_load_phase(_: &Caps)
             .unwrap_or_else(|_| panic!("fair_load: the quiet probe panicked"))
     });
     report("quiet", &quiet);
-    let (spun, rate) = spin_load("fair-load-spin", probe_cpu, cpus, None);
-    report("fair-load-spin", &spun);
-    judge(&spun, &rate, quantile(&quiet.timed, 50));
+    let spun = spin_load("fair-load-spin", probe_cpu, cpus, None);
+    report("fair-load-spin", &spun.probe);
+    judge(&spun.probe, &spun.rate, quantile(&quiet.timed, 50));
     let child = spawn_load(&FLOOD);
     let started = Instant::now();
     let flooded = std::thread::scope(|scope| {
@@ -190,12 +237,12 @@ fn fair_load_phase(_: &Caps)
     });
     reap_load(child, &FLOOD);
     report(FLOOD.role, &flooded);
-    let (mixed, _) = spin_load(MIXED_CALLERS.role, probe_cpu, cpus, Some(&MIXED_CALLERS));
-    report(MIXED_CALLERS.role, &mixed);
+    let mixed = spin_load(MIXED_CALLERS.role, probe_cpu, cpus, Some(&MIXED_CALLERS));
+    report(MIXED_CALLERS.role, &mixed.probe);
     judge_median(
         "logd",
         MIXED_CALLERS.role,
-        &mixed.logd,
+        &mixed,
         quantile(&quiet.logd, 50),
     );
 }
@@ -221,15 +268,20 @@ fn reap_load(mut child: std::process::Child, load: &Load)
 /// Run the CPU-bound load in svctest's own threads for [`LOAD_FOR`], with
 /// [`SPINNERS_ON_PROBE_CPU`] spinners pinned to `probe_cpu` as the witness
 /// and the rest spread over the other CPUs, beside the child running
-/// `callers` when given, and the probe pinned to `probe_cpu`; log what the
-/// spinners did under `what`, and return the probe's calls and the witness's
-/// rate.
-fn spin_load(what: &str, probe_cpu: u32, cpus: u64, callers: Option<&Load>) -> (Probe, Rate)
+/// `callers` when given, with the stall watcher, and the probe pinned to
+/// `probe_cpu`; log what the spinners and the watcher did under `what`, and
+/// return the run.
+fn spin_load(what: &str, probe_cpu: u32, cpus: u64, callers: Option<&Load>) -> SpinRun
 {
     let witness = AtomicU64::new(0);
     let child = callers.map(spawn_load);
     let started = Instant::now();
-    let (probed, blocks) = std::thread::scope(|scope| {
+    let watcher = callers.map(|_| {
+        std::thread::Builder::new()
+            .spawn_at_priority(STALL_WATCH_LEVEL, move || watch_stalls(probe_cpu, started))
+            .unwrap_or_else(|e| panic!("fair_load: spawning the stall watcher failed: {e}"))
+    });
+    let ((calls, rate, from), blocks) = std::thread::scope(|scope| {
         let spinners: Vec<_> = (0..LOAD_THREADS)
             .map(|n| {
                 let cpu = spinner_cpu(n, probe_cpu, cpus);
@@ -250,7 +302,7 @@ fn spin_load(what: &str, probe_cpu: u32, cpus: u64, callers: Option<&Load>) -> (
                 steps: witness.load(Ordering::Relaxed).saturating_sub(first),
                 over: from.elapsed(),
             };
-            (calls, rate)
+            (calls, rate, from)
         });
         let probed = probing
             .join()
@@ -261,6 +313,10 @@ fn spin_load(what: &str, probe_cpu: u32, cpus: u64, callers: Option<&Load>) -> (
             .fold(0u64, u64::saturating_add);
         (probed, blocks)
     });
+    let stalls = watcher.map_or_else(Vec::new, |h| {
+        h.join()
+            .unwrap_or_else(|_| panic!("fair_load: the stall watcher under {what} panicked"))
+    });
     if let (Some(child), Some(load)) = (child, callers)
     {
         reap_load(child, load);
@@ -269,10 +325,62 @@ fn spin_load(what: &str, probe_cpu: u32, cpus: u64, callers: Option<&Load>) -> (
         "fair_load: {what}: spin load, spinners={LOAD_THREADS} blocks={blocks} \
          probe_cpu={probe_cpu} probe_cpu_spinners={SPINNERS_ON_PROBE_CPU} witness_steps={} \
          took={} us",
-        probed.1.steps,
-        probed.1.over.as_micros()
+        rate.steps,
+        rate.over.as_micros()
     );
-    probed
+    let since = |at: Instant| at.saturating_duration_since(started);
+    let window = Span {
+        at: since(from),
+        took: rate.over,
+    };
+    if callers.is_some()
+    {
+        std::os::seraph::log!(
+            "fair_load: {what}: stall watch, stalls={} stalled={} us window={} us",
+            stalls.len(),
+            svctest_fair_judge::stalled_within(&stalls, window).as_micros(),
+            window.took.as_micros()
+        );
+    }
+    let logd = calls
+        .logd_at
+        .iter()
+        .zip(&calls.logd)
+        .map(|(&at, &took)| Span {
+            at: since(at),
+            took,
+        })
+        .collect();
+    SpinRun {
+        probe: calls,
+        rate,
+        window,
+        logd,
+        stalls,
+    }
+}
+
+/// The stall watcher: pinned to `cpu`, sleep [`STALL_WATCH_SLEEP`] at a
+/// time until [`LOAD_FOR`] has passed since `started`, and return each sleep
+/// that took past [`STALL_GAP`], as a span from `started`.
+fn watch_stalls(cpu: u32, started: Instant) -> Vec<Span>
+{
+    pin_self(cpu);
+    let mut stalls = Vec::new();
+    while started.elapsed() < LOAD_FOR
+    {
+        let at = Instant::now();
+        std::thread::sleep(STALL_WATCH_SLEEP);
+        let took = at.elapsed();
+        if took > STALL_GAP
+        {
+            stalls.push(Span {
+                at: at.saturating_duration_since(started),
+                took,
+            });
+        }
+    }
+    stalls
 }
 
 /// The CPU spinner `n` is pinned to: the first [`SPINNERS_ON_PROBE_CPU`] to
@@ -383,23 +491,48 @@ fn judge(probe: &Probe, rate: &Rate, quiet_median: Duration)
     );
 }
 
-/// Fail the phase unless the median of the calls to `service` under the load
-/// `what` is at most [`MEDIAN_FACTOR`] times `quiet_median`, or
-/// [`TIMED_BOUND`] when that is more.
-fn judge_median(service: &str, what: &str, calls: &[Duration], quiet_median: Duration)
+/// Fail the phase unless the median of the calls to `service` in `run` under
+/// the load `what`, those past [`TIMED_BOUND`] that a host stall overlaps
+/// left out, is taken over at least [`MIN_MEDIAN_CALLS`] calls and is at most
+/// [`MEDIAN_FACTOR`] times `quiet_median`, or [`TIMED_BOUND`] when that is
+/// more.
+fn judge_median(service: &str, what: &str, run: &SpinRun, quiet_median: Duration)
 {
-    assert!(
-        !calls.is_empty(),
-        "fair_load: no {service} call under {what}"
-    );
     let bound = quiet_median.saturating_mul(MEDIAN_FACTOR).max(TIMED_BOUND);
-    let median = quantile(calls, 50);
-    assert!(
-        median <= bound,
-        "fair_load: the median {service} call under {what} took {} us, past {} us",
-        median.as_micros(),
-        bound.as_micros()
-    );
+    let rules = MedianRules {
+        bound,
+        min_calls: MIN_MEDIAN_CALLS,
+        slow: TIMED_BOUND,
+    };
+    match svctest_fair_judge::judge_median(&run.logd, &run.stalls, run.window, &rules)
+    {
+        MedianVerdict::Judged { median, within, .. } => assert!(
+            within,
+            "fair_load: the median {service} call under {what} took {} us, past {} us",
+            median.as_micros(),
+            bound.as_micros()
+        ),
+        MedianVerdict::TooFew {
+            judged,
+            stalled,
+            cause: Shortfall::HostStalls,
+        } => panic!(
+            "fair_load: too few {service} calls under {what} outside host stalls, \
+             judged={judged} min={MIN_MEDIAN_CALLS} stalled={} us window={} us",
+            stalled.as_micros(),
+            run.window.took.as_micros()
+        ),
+        MedianVerdict::TooFew {
+            judged,
+            stalled,
+            cause: Shortfall::Kernel,
+        } => panic!(
+            "fair_load: too few {service} calls under {what} for a median, judged={judged} \
+             min={MIN_MEDIAN_CALLS} ran={} us window={} us",
+            run.window.took.saturating_sub(stalled).as_micros(),
+            run.window.took.as_micros()
+        ),
+    }
 }
 
 fn report(what: &str, probe: &Probe)
@@ -427,6 +560,7 @@ fn probe(from: Instant, window: Duration, witness: Option<&AtomicU64>) -> Probe
     let ipc_buf = std::os::seraph::current_ipc_buf();
     let mut out = Probe {
         logd: Vec::with_capacity(PROBE_ROUNDS),
+        logd_at: Vec::with_capacity(PROBE_ROUNDS),
         timed: Vec::with_capacity(PROBE_ROUNDS),
         witness: Vec::with_capacity(PROBE_ROUNDS),
     };
@@ -446,6 +580,7 @@ fn probe(from: Instant, window: Duration, witness: Option<&AtomicU64>) -> Probe
         let reply = unsafe { ipc::ipc_call_timeout(cap, &msg, ipc_buf, log::LOG_CALL_TIMEOUT_MS) }
             .unwrap_or_else(|e| panic!("fair_load: logd call {n} not answered ({e})"));
         out.logd.push(at.elapsed());
+        out.logd_at.push(at);
         if reply.label == WINDOW_FULL
         {
             std::thread::sleep(Duration::from_millis(reply.word(0)));
@@ -462,18 +597,6 @@ fn probe(from: Instant, window: Duration, witness: Option<&AtomicU64>) -> Probe
         std::thread::sleep(GAP);
     }
     out
-}
-
-/// The `percent` quantile of `took`, by the nearest rank; zero when empty.
-fn quantile(took: &[Duration], percent: usize) -> Duration
-{
-    let mut sorted = took.to_vec();
-    sorted.sort_unstable();
-    let rank = sorted.len().saturating_mul(percent).div_ceil(100);
-    sorted
-        .get(rank.saturating_sub(1))
-        .copied()
-        .unwrap_or_default()
 }
 
 /// Child mode: run the load `role` names, if it names one.

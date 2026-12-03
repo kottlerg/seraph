@@ -174,7 +174,14 @@ wide `IoPort` cap and a split of a derived copy of it on x86-64, and a bind whos
 is deleted first, which returns the binding table with the `CSpace`'s pages and leaves the thread
 refusing a bind; `NotSupported` on RISC-V), and its `sbi_call.rs` its
 `SYS_SBI_CALL` test: the call reaches the SBI firmware on RISC-V and returns `NotSupported` on
-x86-64. `src/arch/riscv64/fp_refusal.rs` checks that an F/D instruction the hart refuses while the
+x86-64. On x86-64, `src/arch/x86_64/ioport_withdraw_cost.rs` binds 8 threads, the rebuilds one
+batch of the registry walk makes, through as many copies of ktest's wide `IoPort` cap as a
+thread's table records and checks that deleting one copy costs at most 8 times deleting a copy
+bound to 8 threads that keep no other binding: the withdrawal's rebuild of a bitmap does not grow
+with the kept bindings' ports
+([§ IoPort Bindings](../kernel/docs/capability-internals.md#ioport-bindings) in
+core/kernel/docs/capability-internals.md).
+`src/arch/riscv64/fp_refusal.rs` checks that an F/D instruction the hart refuses while the
 thread's F/D and V units are on (`fadd.d` with a reserved rounding mode) kills the thread with the
 illegal-instruction cause, rather than being taken as the first-use trap and re-executed
 for ever.

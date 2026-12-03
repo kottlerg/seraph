@@ -982,9 +982,9 @@ fn write_sink_lines(
 /// the instance's retained lines with it, logged while init-logd still serves
 /// the log endpoint and printed when no init-logd is beside the instance, or
 /// written later, with the death's held lines or its down lines, when its
-/// handover may be under way (`kill_lines`); then, when the
-/// kernel already shows
-/// the instance dead, route that death; otherwise destroy it, bounded
+/// handover may be under way (`kill_lines`); then, when the kernel already
+/// shows the instance dead, route that death, its held lines naming the hang
+/// ([`restart::RestartCtx::sink_hang`]); otherwise destroy it, bounded
 /// (`restart::kill_hung_sink`), the call made only while memmgr and procmgr
 /// are alive ([`substrate_alive`]). An answered destroy routes the death as
 /// `EXIT_KILLED` through the restart protocol; an unanswered or refused one
@@ -1027,6 +1027,11 @@ fn kill_hung_sink(state: &mut SvcmgrState, ctx: &restart::RestartCtx, kill: Kill
     }
     if let Some(exit_reason) = observed_death(entry)
     {
+        // The death the kill routes carries the hang in its held lines, as
+        // a destroy's does (`restart::kill_hung_sink`): a kill whose lines
+        // are held wrote nothing else of it.
+        ctx.sink_hang.set(Some(hang));
+        ctx.sink_kill_lines.set(lines);
         let exit_reason = process_death_reason(state, ctx, tag, exit_reason);
         route_death(tag, exit_reason, state, ctx);
         return;

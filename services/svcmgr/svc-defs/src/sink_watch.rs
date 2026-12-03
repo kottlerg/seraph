@@ -141,9 +141,12 @@ pub enum KillLines
 ///   opened, after init-logd acknowledged its release.
 ///
 /// Before its owner bit an instance has not begun its handover, so init-logd
-/// still serves the log endpoint and is the UART's only userspace writer
+/// serves the log endpoint and is the UART's only userspace writer
 /// (`docs/console-model.md` § Ownership across the boot lifecycle): it takes
-/// the lines at once and writes them whole. Between its owner bit and its
+/// the lines at once and writes them whole. The one exception is an earlier
+/// instance's handover that released init-logd while procmgr does not yet
+/// report init reaped (`crate::log_sink_handover_owed`): then no one takes
+/// them, and they are dropped once their bound is spent. Between its owner bit and its
 /// writers a log call could go to an endpoint no one drains, and a print
 /// could land beside init-logd's lines, so the kill writes neither.
 #[must_use]
@@ -165,8 +168,8 @@ pub const fn kill_lines(kind: Kind, reached: Reached) -> KillLines
 /// its destroy is not made or not answered, so that the log sink ends down
 /// with no death to route and no question to procmgr: as the kill's, and for
 /// [`KillLines::Held`], with no later delivery left, logged: init-logd
-/// takes them when it still serves, and they are dropped when its handover
-/// released it.
+/// takes them when it still serves, and they are dropped when a handover,
+/// this instance's or an earlier one's, released it.
 #[must_use]
 pub const fn not_destroyed_lines(kill: KillLines) -> KillLines
 {

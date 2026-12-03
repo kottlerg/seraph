@@ -692,17 +692,20 @@ while svcmgr was busy counts and moves the deadline. When none did:
    since the destroy takes the instance's retained lines with it. How it writes them follows the
    UART's writer (`svcmgr_defs::sink_watch::kill_lines`):
    - An instance of kind `launch` or `handover-restart` killed at `created` or `round` has not
-     begun its handover, so init-logd still serves the log endpoint and is the UART's only
-     userspace writer: svcmgr logs the lines, which init-logd takes at once, their calls bounded
-     together by `PRINT_BOUND_MS`, as the print is.
+     begun its handover, so init-logd serves the log endpoint and is the UART's only userspace
+     writer, unless an earlier instance's handover released it while procmgr does not yet report
+     init reaped (step 3): svcmgr logs the lines, their calls bounded together by
+     `PRINT_BOUND_MS`, as the print is. init-logd takes them at once; in that window no one does,
+     and they are dropped once the bound is spent.
    - Such an instance killed at `owner` may be inside its handover, with init-logd released or
      not: a log call could go to an endpoint no one drains, and a print could land beside
      init-logd's lines. svcmgr writes nothing at the kill; the hang goes with the held lines of
-     the death the destroy routes (step 3), or with the down lines (step 4).
+     the death svcmgr routes (steps 2 and 3), or with the down lines (step 4).
    - Otherwise svcmgr prints them on the serial driver (§ Log sink start and emergency print): an
      instance of kind `restart` has no init-logd beside it, and one at `writers` follows
      init-logd's acknowledged release.
-2. When the instance's death is already posted, svcmgr routes it as any death. Otherwise, while
+2. When the instance's death is already posted, svcmgr routes it as any death, its held lines
+   starting with the hang as in step 3, with no destroy time. Otherwise, while
    memmgr and procmgr are alive as far as svcmgr knows, it sends `DESTROY_PROCESS` on the
    instance's process handle, bounded by `SINK_DESTROY_BOUND_MS` (2000 ms)
    (`svcmgr_defs::sink_watch::Destroy`).
@@ -718,8 +721,9 @@ while svcmgr was busy counts and moves the deadline. When none did:
    hang line, and the down lines of § Log sink start and emergency print. svcmgr makes no further
    call to procmgr on that path, since the next instance's create is a call to the same procmgr: it
    writes the lines as it wrote the hang, logged or printed, and logs them after a kill at `owner`
-   (`sink_watch::not_destroyed_lines`), without the `QUERY_INIT_REAP` query: init-logd takes them
-   when it still serves, and they are lost when the handover released it.
+   (`sink_watch::not_destroyed_lines`), without the `QUERY_INIT_REAP` query: init-logd takes logged
+   lines when it still serves, and they are lost when a handover released it, this instance's
+   after a kill at `owner`, or an earlier instance's in the window of step 3.
    A `critical = yes` sink then starts the graceful shutdown.
 
 **Counting.** A kill is a death, and the protocol gains no rule for it. From one hung instance's

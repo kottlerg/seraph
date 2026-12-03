@@ -29,8 +29,5 @@ syscall-abi = { path = "../../abi/syscall" }
 # host tests of the services' crates; no service build enables it.
 model = []
 
-[package.metadata.seraph]
-log-lint = true
-
 [lints]
 workspace = true

@@ -126,14 +126,16 @@ Before it compiles, the build checks that the workspace's Rust source is formatt
 rustfmt's diff, each hunk headed by the file and line, and the command that fixes it
 (`cargo fmt --all`). It rewrites no source: running the formatter is the contributor's, as
 [docs/coding-standards.md](../docs/coding-standards.md) § Formatters requires. It then checks the
-log messages of every crate whose manifest sets `log-lint = true` in its
-`[package.metadata.seraph]` table (`src/log_lint.rs`), and runs Clippy over the host crates, and
-over each component before it builds it.
+log messages of every Rust source file of the tree outside build output and hidden directories
+(`src/log_lint.rs`), and runs Clippy over the host crates, and over each component before it
+builds it.
 
 The log message lint reads the first string literal of each log call (`log!`, the kernel's
-`kprintln*!`, `dump_println!`, `dump_serial!` and `fatal`, init's `logging::log`, called bare
-in a file that imports or defines it, and logd's `self_log`, `fatal` and `retain_own`, whose
-level argument it skips), after the message's level keyword, and checks the properties of
+`kprintln*!`, `dump_println!`, `dump_serial!` and `fatal`; init's `logging::log`, called bare
+in a file that imports or defines it, `log_hex`, whose prefix it reads, and `log_parts`, whose
+first part it reads when that is a literal; logd's `self_log`, `fatal` and `retain_own`, whose
+level argument it skips; and std's `__emit` and `__emit_at`, whose `format_args!` it reads),
+after the message's level keyword, and checks the properties of
 [docs/coding-standards.md](../docs/coding-standards.md#log-messages) § Log Messages that the
 literal shows by itself, each by its name:
 
@@ -142,9 +144,9 @@ literal shows by itself, each by its name:
 | `trailing-punctuation` | ends with `.` or `!` |
 | `explanation` | has a word that starts with `etc.`, `e.g.` or `i.e.` |
 | `level-word` | starts with a level word and a colon (`error:`, `warning:`), or with `FAILED` at a level from emergency to warn |
-| `sender-name` | starts with its crate's package or binary name and a colon |
+| `sender-name` | starts with its crate's package or binary name and a colon, the crate being the one whose manifest is nearest above the file; a file under no package's manifest, as the std overlay's `runtime/ruststd/src` is, has no name |
 | `hex-prefix` | has a hexadecimal placeholder (`{:x}`, `{:X}`) with no `#` flag and no `0x` before it, outside a group of them joined by `:` (a PCI location or a vendor and device id) |
-| `capitalised` | starts with a capitalised word: an upper-case letter followed only by lower-case ones, not an acronym, a type name or an identifier |
+| `capitalised` | starts with a capitalised word: an upper-case letter followed only by lower-case ones, not an acronym, a type name or an identifier (a word that runs on into `_`, a digit, `<`, `::` or `(`) |
 
 The rest of the section (one event, no explanation, a value's unit, the same words for one event,
 the level) needs a reader, and review judges it. The lint prints each finding as
@@ -159,7 +161,7 @@ std::os::seraph::log!(...);
 ```
 
 An allow that suppresses nothing, names no property the lint knows, or gives no reason is a finding
-too. A crate that has not opted in is not read.
+too.
 
 Cargo judges each unit of the build current by the checksums of the files rustc read for it, not
 by their modification times (`.cargo/config.toml`), so a checkout, a cache restore or a `touch`

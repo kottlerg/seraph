@@ -516,8 +516,8 @@ The levels, and which one a line takes, are in
 [services/logd/docs/ipc-interface.md § Levels](../services/logd/docs/ipc-interface.md#levels),
 including the lines an xtask check or a CI pattern matches, which change only with their check.
 These rules govern every new or changed message; existing messages are brought to them
-separately. In a crate whose manifest opts in, `cargo xtask build` checks the rules that a
-message's literal shows by itself
+separately. In every crate, `cargo xtask build` checks the rules that a message's literal
+shows by itself
 ([xtask/README.md](../xtask/README.md#cargo-xtask-build) § `cargo xtask build`).
 
 - A message MUST report one event: what happened, to what, and the values needed to act on it,

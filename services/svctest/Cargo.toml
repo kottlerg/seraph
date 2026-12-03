@@ -95,8 +95,5 @@ syscall = { path = "../../shared/syscall" }
 syscall-abi = { path = "../../abi/syscall" }
 shmem = { path = "../../shared/shmem" }
 
-[package.metadata.seraph]
-log-lint = true
-
 [lints]
 workspace = true

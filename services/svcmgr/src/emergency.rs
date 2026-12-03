@@ -6,8 +6,11 @@
 //! svcmgr's emergency print: its lines written to the serial driver itself,
 //! when no log sink will take them. svcmgr makes it when the log sink is down
 //! for good with no init-logd serving, when a restarted one has not opened
-//! its gate within its bound, and when it kills an instance as hung with no
-//! init-logd known to serve (`svcmgr_defs::sink_watch::kill_lines`)
+//! its gate within its bound, when it kills an instance as hung with no
+//! init-logd known to serve (`svcmgr_defs::sink_watch::kill_lines`), and when
+//! the log sink ends down after a kill inside an instance's handover whose
+//! destroy procmgr does not make
+//! (`svcmgr_defs::sink_watch::not_destroyed_lines`)
 //! (`services/svcmgr/docs/restart-protocol.md` § Log sink start and
 //! emergency print, § Hung log sink). The bytes and the calls are `svcmgr_defs::emergency`'s.
 //! Every call is bounded, and the whole print too (`PRINT_BOUND_MS`); the
@@ -26,7 +29,7 @@ use crate::registry_lookup_derived;
 
 /// Write `lines` as `how` says: logged ([`log_bounded`]) while init-logd
 /// still serves the log endpoint, printed ([`print`]) when no init-logd is
-/// beside the log sink, and not at all for `KillLines::Held`, whose lines
+/// known to serve it, and not at all for `KillLines::Held`, whose lines
 /// go with a later write. Either way they take no longer than
 /// `PRINT_BOUND_MS`, which the hung log sink's kill
 /// counts (`svcmgr_defs::sink_watch::SINK_START_CAP_MS`).

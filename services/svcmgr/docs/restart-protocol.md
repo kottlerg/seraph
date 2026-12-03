@@ -730,10 +730,15 @@ while svcmgr was busy counts and moves the deadline. When none did:
    `restart of <name> given up: destroy unanswered` (or `destroy refused`) at warn after the
    hang line, and the down lines of § Log sink start and emergency print. svcmgr makes no further
    call to procmgr on that path, since the next instance's create is a call to the same procmgr: it
-   writes the lines as it wrote the hang, logged or printed, and logs them after a kill at `owner`
-   (`sink_watch::not_destroyed_lines`), without the `QUERY_INIT_REAP` query: init-logd takes logged
-   lines when it still serves, and they are lost when a handover released it, this instance's
-   after a kill at `owner`, or an earlier instance's in the window of step 3.
+   writes the lines as it wrote the hang, logged or printed, and prints them after a kill at
+   `owner` (`sink_watch::not_destroyed_lines`), without the `QUERY_INIT_REAP` query. init-logd
+   takes logged lines when it still serves, and they are lost when an earlier instance's handover
+   released it, in the window of step 3. After a kill at `owner` the instance's own handover may
+   have released init-logd, so a log call could go to an endpoint no one drains, and these are the
+   last lines before a critical sink's shutdown: the print lands inside init-logd's last lines only
+   when the hang lies inside the handover
+   ([console model](../../../docs/console-model.md#ownership-across-the-boot-lifecycle) § Ownership
+   across the boot lifecycle).
    A `critical = yes` sink then starts the graceful shutdown.
 
 **Counting.** A kill is a death, and the protocol gains no rule for it. From one hung instance's

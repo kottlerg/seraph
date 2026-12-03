@@ -6782,7 +6782,8 @@ mod tests
         reads: core::cell::Cell<u64>,
     }
 
-    impl SlotStore for CountingStore
+    // SAFETY: every method forwards to `VecStore`, which meets the contract.
+    unsafe impl SlotStore for CountingStore
     {
         unsafe fn read(&self, idx: NodeIdx) -> Slot
         {

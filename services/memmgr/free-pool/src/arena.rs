@@ -576,7 +576,15 @@ fn frame_pages_of(node: &Node) -> u64
 }
 
 /// Backing storage for arena slots.
-pub trait SlotStore
+///
+/// # Safety
+/// For every index below the slot count the owning [`Arena`] has carved,
+/// [`SlotStore::slot_ptr`] MUST return null or a pointer to the storage that
+/// [`SlotStore::read`] and [`SlotStore::write`] reach for that index,
+/// aligned for [`Slot`] and valid for reads and writes, through `&self`,
+/// for as long as the store lives. [`Arena`]'s safe counter accessors
+/// ([`Arena::count`], [`Arena::set_count`]) read and write through it.
+pub unsafe trait SlotStore
 {
     /// Read the slot at `idx`.
     ///
@@ -600,8 +608,8 @@ pub trait SlotStore
 
     /// A pointer to the slot at `idx`, through which [`Arena`] reaches the
     /// counters of a [`Node::Cells`] slot as atomics, never reading or
-    /// writing the slot whole. Writes through it are allowed while no
-    /// reference covers the slot.
+    /// writing the slot whole; null when the store holds no storage for
+    /// `idx`. What it points to is the trait's contract.
     ///
     /// # Safety
     /// As [`SlotStore::read`].
@@ -694,10 +702,10 @@ impl<S: SlotStore> Arena<S>
     /// SLOTS_PER_PAGE)`) onto the free list.
     ///
     /// # Safety
-    /// The store MUST accept [`SlotStore::read`] and [`SlotStore::write`] for
-    /// every index in that range for the arena's life: in memmgr, page
-    /// `pages()` of the arena window is mapped writable and nothing else uses
-    /// it.
+    /// The store MUST accept [`SlotStore::read`], [`SlotStore::write`] and
+    /// [`SlotStore::slot_ptr`] for every index in that range for the arena's
+    /// life: in memmgr, page `pages()` of the arena window is mapped writable
+    /// and nothing else uses it.
     pub unsafe fn add_page(&mut self)
     {
         let first = self.carved;
@@ -846,10 +854,12 @@ impl<S: SlotStore> Arena<S>
         {
             return None;
         }
-        // SAFETY: `slot` points to a carved slot, written whole since
-        // `add_page`; its first byte is the tag of its node (`Slot` is
-        // `repr(C)` with the node first, `Node` is `repr(u8)`), which only a
-        // write of the slot whole changes, and that takes `&mut self`.
+        // SAFETY: by the `SlotStore` contract, a non-null `slot` points to
+        // the storage of carved slot `idx`, aligned and valid for reads,
+        // written whole since `add_page`; its first byte is the tag of its
+        // node (`Slot` is `repr(C)` with the node first, `Node` is
+        // `repr(u8)`), which only a write of the slot whole changes, and that
+        // takes `&mut self`.
         if unsafe { slot.cast::<u8>().read() } != CELLS_TAG
         {
             return None;
@@ -859,11 +869,14 @@ impl<S: SlotStore> Arena<S>
         // the slot's `SLOT_SIZE` bytes.
         let word =
             unsafe { slot.byte_add(CELLS_OFFSET.saturating_add(count.offset())) }.cast::<u64>();
-        // SAFETY: `word` is 8-aligned (a slot is, and the payload and each
+        // SAFETY: `word` is 8-aligned (the `SlotStore` contract aligns the
+        // slot for `Slot`, whose alignment is 8, and the payload and each
         // counter lie at multiples of 8 in it), initialised (every byte of a
-        // `BudgetCells` is a counter's, written with the slot), and lives as
-        // long as the arena; the caller's contract keeps every store through
-        // it from overlapping a non-atomic access of the slot.
+        // `BudgetCells` is a counter's, written with the slot), and valid for
+        // reads and writes through `&self` as long as the store, so the
+        // arena, lives (the `SlotStore` contract); the caller's contract keeps
+        // every store through it from overlapping a non-atomic access of the
+        // slot.
         Some(unsafe { AtomicU64::from_ptr(word) })
     }
 
@@ -987,7 +1000,10 @@ pub(crate) mod test_store
         }
     }
 
-    impl SlotStore for VecStore
+    // SAFETY: `slot_ptr` returns the cell of slot `idx`, which `read` and
+    // `write` reach, aligned for `Slot` and writable through `UnsafeCell`;
+    // a carved index lies below the vector's length, which never shrinks.
+    unsafe impl SlotStore for VecStore
     {
         unsafe fn read(&self, idx: NodeIdx) -> Slot
         {

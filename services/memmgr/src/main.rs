@@ -314,7 +314,12 @@ struct MappedSlots
     layout: ArenaLayout,
 }
 
-impl SlotStore for MappedSlots
+// SAFETY: `slot_ptr` returns the slot's address in the arena window,
+// which `read` and `write` reach, or null outside the layout; slots are
+// 8-aligned and never straddle a page, and `arena_grow` maps each page
+// writable before the arena carves it, and the arena never gives a carved
+// page back.
+unsafe impl SlotStore for MappedSlots
 {
     unsafe fn read(&self, idx: NodeIdx) -> Slot
     {

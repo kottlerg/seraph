@@ -340,12 +340,10 @@ fn main() -> !
         // and the previous boot's after both, so serial, which passes the
         // handover's, writes them.
         let relayed_end = install_table(table);
-        pstore::start(caps.pstore, relayed_end);
         // Init-logd has acknowledged the release and writes no more (or no
         // release reached it, and holding longer would only lose the lines):
         // the sinks write the journal from here on.
-        let _ = owned(open_output);
-        signal_step(caps.sink_open, logd_codec::sink_open::CONSOLE_WRITERS_OPEN);
+        open_sinks(caps.pstore, relayed_end, caps.sink_open);
 
         let mut buf = SerialFmt::new();
         let _ = write!(
@@ -361,9 +359,7 @@ fn main() -> !
         // restart before that). Serve a fresh table; in-flight history from
         // the prior instance is not recoverable. No init-logd writes the UART,
         // so the sinks write at once.
-        pstore::start(caps.pstore, 0);
-        let _ = owned(open_output);
-        signal_step(caps.sink_open, logd_codec::sink_open::CONSOLE_WRITERS_OPEN);
+        open_sinks(caps.pstore, 0, caps.sink_open);
         self_log("started (restart); no handover source, serving fresh");
     }
 
@@ -3787,6 +3783,18 @@ fn spawn_writers()
 fn open_output(st: &mut LogdState)
 {
     st.open = true;
+}
+
+/// Start the persistent-store sink on the region of `region` (bootstrap slot
+/// 8), past the journal's first `relayed_end` entries ([`pstore::start`]),
+/// open the sinks ([`open_output`]), and tell svcmgr through `sink_open` that
+/// the console writers are open. Run by the main thread while it owns the
+/// state, once no init-logd writes the UART.
+fn open_sinks(region: u64, relayed_end: u64, sink_open: u64)
+{
+    pstore::start(region, relayed_end);
+    let _ = owned(open_output);
+    signal_step(sink_open, logd_codec::sink_open::CONSOLE_WRITERS_OPEN);
 }
 
 /// Tell svcmgr, through its Notification `sink_open` (bootstrap slot 7), that

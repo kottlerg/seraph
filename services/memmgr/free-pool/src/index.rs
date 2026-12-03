@@ -429,7 +429,7 @@ mod tests
             frame_head: NODE_NULL,
             region_head: NODE_NULL,
             caps: NODE_NULL,
-            next_region_id: 1,
+            region_ids: crate::arena::RegionIds::FIRST,
             budget: NODE_NULL,
         })
     }

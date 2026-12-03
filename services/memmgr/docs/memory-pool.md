@@ -1289,28 +1289,35 @@ than an attachment's ([Memory objects](#memory-objects)), are evictable, and A c
 (every slot taken, writes of partly backed chunks) with the pool still short of `promised`
 ([Eviction](#eviction), Committed pages): evicting one returns its runs to the pool and adds its
 pages to `promised` again, since its restore draws from `promised` as its first touch did. A
-committed draw, a fault in a committed region or a restore of a committed chunk, takes any free page
-while no swap slot is registered; while one is, it takes only the pages above the growth floor for a
-node outside the reserve, and any for a reserve node, whether or not the free pool covers
-`promised`, since the allowance lets admission leave fewer free frames than `promised` and the
-floor, and the frames that cover `promised` can then be the reserve's and the restore headroom's.
-That is the draw room, which `QUERY_POOL_STATUS` reports in `data[16]` for a node outside the
-reserve. So an overcommitted pool leaves the reserve to the reserve nodes and the restore headroom
-to the restores of uncommitted chunks. While the free pool does not cover `promised`, or a
+committed draw, a fault in a committed region or a restore of a committed chunk, takes any free
+page while no swap slot is registered, when no chunk is lent either ([Eviction](#eviction), Lent
+chunks); while one is, it takes only the pages above the committed draws' floor for a node outside
+the reserve, a lent chunk's restore too: the reserve and the restore headroom of the swapped
+uncommitted chunks not lent, at most the growth floor (Lent chunks).
+It takes any for a reserve node. That holds whether or not the free pool covers `promised`, since
+the allowance lets admission leave fewer free frames than `promised` and the floor, and the frames
+that cover `promised` can then be the reserve's and the restore headroom's. That is the draw room,
+which `QUERY_POOL_STATUS` reports in `data[16]` for a node outside the reserve. So an overcommitted
+pool leaves the reserve to the reserve nodes and the restore headroom to the restores of the
+uncommitted chunks not lent. While the free pool does not cover `promised`, or a
 committed draw has found too few free pages since the draw room last opened, and the free frames
 stand at or below the growth floor and the hysteresis band, memmgr evicts for frames in the
 background ([Eviction](#eviction), Selection), so write-out to swap brings the draw room back while
 the level stays `CRITICAL`. That eviction also serves a held commit overrun, which runs no direct
-reclaim of its own while crashd holds it: while a draw is short it takes a committed chunk short of
-cold, one accessed since the last sweep once the clock finds no other, never the chunk the held
-fault backs ([Eviction](#eviction), Selection). When a draw finds no page, memmgr also evicts
-victims in its turn as a restore's direct reclaim does ([Eviction](#eviction), Direct reclaim), each
-evictable chunk
-whose eviction frees a page above the growth floor (a committed chunk, or an uncommitted one once H
-reaches R) for a node outside the reserve, any for a reserve node, never the one the fault backs, up
-to the same bound; a fault's span is then clamped to the pages found, at least its faulting page. A
-draw still short is declined with code 11, a commit overrun ([ipc-interface.md](ipc-interface.md) §
-Kernel-origin fault message); with no swap slot registered that is a pool with no free page at all.
+reclaim of its own while crashd holds it: while a draw is short every eviction is made for it, so it
+takes any evictable chunk, an uncommitted one lent, but no uncommitted chunk of a process marked
+no-lend, which is not lent, short of a full restore headroom ([Eviction](#eviction), Lent chunks),
+one short of cold, one accessed since the last sweep once the clock finds no other, never the
+chunk the held fault backs ([Eviction](#eviction), Selection). When a draw finds no page, memmgr
+also evicts victims in its turn as a restore's direct reclaim does ([Eviction](#eviction), Direct
+reclaim), each evictable chunk, an uncommitted one lent for a node outside the reserve unless its
+process is marked no-lend, never the one the fault backs, up to the same bound; a fault's span is
+then clamped to the pages found, at least its faulting page. A draw still short is declined with
+code 11, a commit overrun
+([ipc-interface.md](ipc-interface.md) § Kernel-origin fault message); with no swap slot registered
+that is a pool with no free page at all. A draw short with no chunk evictable at all (every resident
+chunk ineligible, kept by its node's floors, or protected) stays the out-of-memory path's: crashd
+holds it until its bound, and oomd's stop of a job frees memory.
 The draw room is open at a demand chunk's pages or more, room for any one committed draw, and memmgr
 signals its opening to every `REGISTER_PRESSURE` registrant that gave bits for it ([Memory
 pressure](#memory-pressure), Signal); crashd holds a commit overrun until then ([crashd Operation §
@@ -1321,7 +1328,7 @@ draw has found too few pages since the room last opened. A held commit overrun t
 short and that word 0 is re-asked: crashd resumes it, and memmgr backs it or declines it again,
 which starts the eviction again. A decline of code 7 does not start it. The admission and draw
 rules and A are the host-tested `free-pool` ledger's (`promise_free`, `uncommitted_free`,
-`draw_room`, `frames_short` and `allowance`).
+`draw_room`, `draw_floor`, `frames_short` and `allowance`).
 
 **Shrink and release.** `SHRINK_REGION` (§ Label 13) lowers a committed region's top to a chunk
 multiple: memmgr unmaps the pages past it, cuts the chunks past it from the chunk table, which drops
@@ -1582,8 +1589,9 @@ pages take swap the allowance no longer offers, and a committed chunk's join `pr
 eviction then raises the free pages outside `promised` only while a chunk's pages more in `promised`
 keep it within the allowance, where the free pool, not `promised`, bounds those pages. A restore of
 an uncommitted chunk and a reserve node's committed draw take any victim, since they need free
-frames alone; eviction for frames and any other committed draw take a victim whose eviction frees a
-page above the growth floor (Selection, below).
+frames alone; eviction for frames takes a victim whose eviction frees a page above the growth floor,
+and while a committed draw is short, any, since its evictions lend uncommitted chunks (Selection,
+Lent chunks, below).
 
 **Selection.** While the pool's pressure level reads `LOW` ([Memory pressure](#memory-pressure)),
 memmgr reclaims in the background until it reads `NORMAL`, and stops there. It also evicts for
@@ -1591,8 +1599,9 @@ frames: while the free pool does not cover `promised`, or a committed draw has f
 pages since the draw room last opened ([Commit](#commit), Overcommit), and the free frames stand at
 or below the growth floor and the hysteresis band (or a demand chunk's pages, when the band is
 less), it evicts in the background at either level, each evictable idle chunk whose eviction frees
-a page above the growth floor a victim (a committed chunk, or an uncommitted one once the restore
-headroom has reached the reserve), since the frames go to the committed draws, which `promised`
+a page above the committed draws' floor a victim (a committed chunk, an uncommitted one once the
+restore headroom has reached the reserve, and while a committed draw is short any, an uncommitted
+one lent: Lent chunks, below), since the frames go to the committed draws, which `promised`
 keeps them for or which wait for them, and to the restores. While the free pool covers `promised`
 only the growth floor keeps a draw short, and a frame an eviction frees above the floor can go to
 the next admission as well, so memmgr waits for a draw that found too few and stops when the draw
@@ -1666,14 +1675,15 @@ committed chunk restored while the draw is short, a bounded number of them, the 
 ([docs/limits.md](../../../docs/limits.md) § memmgr): a chunk taken again once its entry gave way is
 restored once more and protected again, so the overflow costs a restore and no more. The draw room's
 opening ends all of this. So a held commit overrun waits for no chunk to turn cold: while a
-committed chunk is evictable it waits at most two passes of the clock and one compression, where the
+chunk is evictable it waits at most two passes of the clock and one compression, where the
 writer, keeping its committed chunks accessed, would otherwise hold it until oomd stops the job with
 swap free. A short draw's commitment was admitted against the allowance, which counts the swap a
 committed chunk's eviction takes, and a job slot is free, so taking a chunk accessed since the last
-sweep there breaks no promise and costs that chunk one restore fault. The victims a slice finds and
-posts no job for are kept, a bounded number, for direct reclaim; when the list is full, one whose
-eviction frees a page above the growth floor while memmgr evicts for frames takes the place of one
-whose eviction does not; at `CRITICAL` a slice finds the chunks with no accessed page in one sweep.
+sweep there breaks no promise and costs that chunk one restore fault, a lent chunk's a committed
+draw. The victims a slice finds and
+posts no job for are kept, a bounded number, for direct reclaim, each in a free entry of the list,
+and a victim found while the list is full is not kept; at `CRITICAL` a slice finds the chunks with
+no accessed page in one sweep.
 A slice ends at the end of a pass, or at a stop as above, so no pass ages a chunk twice. The granule
 is the chunk: one unmap and one restore fault per chunk, over every run on its run list.
 
@@ -1700,29 +1710,29 @@ any ancestor for its pages, since the node stays charged for its evicted pages; 
 donation its map needs is admitted as any other ([Client page-table
 funding](#client-page-table-funding)), and declined with code 10 at the max or 9 at the growth
 floor, unless the chunk is a committed region's, whose reservation carries it ([Commit](#commit),
-Faults). A restore of an uncommitted chunk passes `F - R >= want` after the deferred recheck
-([Distribution policy](#distribution-policy), System reserve), with want the chunk's backed pages
-and R the system reserve for a node outside it and 0 for a reserve node. F is the free frames while
-a swap service has registered slots, and otherwise U, the free pages outside `promised`
+Faults). A restore of an uncommitted chunk not lent passes `F - R >= want` after the deferred
+recheck ([Distribution policy](#distribution-policy), System reserve), with want the chunk's backed
+pages and R the system reserve for a node outside it and 0 for a reserve node. F is the free frames
+while a swap service has registered slots, and otherwise U, the free pages outside `promised`
 ([Commit](#commit), Promised), the RAM test of an uncommitted demand run, so every promised page
 keeps its frame. With slots, a restore takes frames and no promise, since the allowance offers again
 the swap its pages took, and U can stand below the growth floor (Restore headroom, below). The test
 reads R, not the growth floor, so the restore draws on the restore headroom. When the free pages do
 not admit it, memmgr reclaims directly (Direct reclaim, below), and declines the restore with code 7
 only when that does not make room, the chunk staying compressed and its store kept. A restore of a
-committed chunk, which only registered swap slots let memmgr evict, is a committed draw instead
-([Commit](#commit), Overcommit): it draws from `promised`, and is declined with code 11 when it
-finds no frame. The chunk is the granule, so a restore is never clamped to part of a chunk. memmgr
-takes runs covering exactly the chunk's backed pages (no run spans an unbacked page of a chunk
-backed in parts), selected as a demand fault selects ([Demand faults](#demand-faults), run selection
-only), maps the chunk's store runs at a stream window, decodes the chunk's pages into the receive
-thread's chunk buffer, decompressing each stored page and zero-filling each all-zero page, and has
-the kernel write every byte of every page of each run from it ([Frame contents](#frame-contents))
-before it maps the run into the process. That full write replaces the hand-out clear of [Frame
-contents](#frame-contents), so no byte of a run's earlier owner reaches the process. It then returns
-the store runs to the free pool and resumes the thread. A stream that does not decode, which only a
-corruption of memmgr's memory makes, declines the fault with code 9 and detail 0, the chunk staying
-compressed.
+committed chunk, which only registered swap slots let memmgr evict, or of a lent chunk is a
+committed draw instead ([Commit](#commit), Overcommit; Lent chunks, below): a committed chunk's
+draws from `promised`, and either is declined with code 11 when it finds no frame. The chunk is the
+granule, so a restore is never clamped to part of a chunk. memmgr takes runs covering exactly the
+chunk's backed pages (no run spans an unbacked page of a chunk backed in parts), selected as a
+demand fault selects ([Demand faults](#demand-faults), run selection only), maps the chunk's store
+runs at a stream window, decodes the chunk's pages into the receive thread's chunk buffer,
+decompressing each stored page and zero-filling each all-zero page, and has the kernel write every
+byte of every page of each run from it ([Frame contents](#frame-contents)) before it maps the run
+into the process. That full write replaces the hand-out clear of [Frame contents](#frame-contents),
+so no byte of a run's earlier owner reaches the process. It then returns the store runs to the free
+pool and resumes the thread. A stream that does not decode, which only a corruption of memmgr's
+memory makes, declines the fault with code 9 and detail 0, the chunk staying compressed.
 
 **Direct reclaim.** A restore the free pages do not admit evicts victims itself, in its turn, before
 it is declined: the kept victim of the greatest age first, checked again as resident, eligible,
@@ -1731,13 +1741,13 @@ bits read once more (`SYS_ASPACE_HARVEST`), since its age is the one the last sw
 recorded: a set bit resets its age and passes it over. So direct reclaim never takes a chunk
 accessed or restored since the last sweep, and two processes cannot trade one chunk turn after turn;
 only background eviction takes one, for a short committed draw once a whole pass has found no other,
-and never a committed chunk restored while that draw is short (Selection, above). Any eligible
-process's chunk may be taken, the faulting process's own included. For each, memmgr unmaps the
-chunk, maps its runs at the input window of a synchronous slot of its own, compresses it into that
-slot's output buffer with a hash table of its own, so it shares nothing with the worker, unmaps the
-window, takes the store pages, writes the stream and swaps the chunk, whose runs return to the free
-pool in the same turn; a stream that gains nothing keeps the chunk raw, or maps it back, as above
-(States). It stops when the restore is admitted, or after a bounded number of victims
+and never a committed or lent chunk restored while that draw is short (Selection, above). Any
+eligible process's chunk may be taken, the faulting process's own included. For each, memmgr unmaps
+the chunk, maps its runs at the input window of a synchronous slot of its own, compresses it into
+that slot's output buffer with a hash table of its own, so it shares nothing with the worker, unmaps
+the window, takes the store pages, writes the stream and swaps the chunk, whose runs return to the
+free pool in the same turn; a stream that gains nothing keeps the chunk raw, or maps it back, as
+above (States). It stops when the restore is admitted, or after a bounded number of victims
 ([docs/limits.md](../../../docs/limits.md) § memmgr), and the restore is then declined with code 7.
 The store pages a victim takes can dip below the reserve for the rest of the turn, where no other
 admission runs, and each victim kept leaves more free pages than it took. Only a restore and a
@@ -1752,22 +1762,58 @@ background eviction compresses in the worker, so its latency lands on no fault o
 the reserve leaves a restore headroom H free above the reserve R: their swapped pages, and at most
 R, so it is admitted when `U - R - H >= want` with `H = min(swapped - committed_swapped, R)`, and
 the level is `CRITICAL` at or below `R + H` ([Memory pressure](#memory-pressure)). A restore of an
-uncommitted chunk is admitted against R alone (States, above), so it draws on H; while slots are
-registered it reads the free frames, since the allowance can bound U, and then the evictions that
-raised H freed frames and left U where it was. A committed chunk's restore is a committed draw, from
-`promised` ([Commit](#commit), Overcommit), so its pages raise no H. Without H, the frames
-background eviction frees at `LOW` go to a process draining the pool, whose grants are never
-victims, and by `CRITICAL` the evicted chunks of idle processes, a filesystem driver's thread stacks
-woken by the pressure signal among them, find neither a free page nor a victim, and their faults are
-declined. With H, the restores of up to R swapped pages find their frames whatever a drainer took,
-and direct reclaim covers the rest. The cost falls on growth: each uncommitted chunk's eviction
-raises H by its pages and frees them less its store pages, so eviction gives growth, and a committed
-draw, no page until H reaches R; a committed chunk's eviction moves no H. A raw chunk moves neither
-H nor the free pages until its write ends: mapping its own frames back needs none. With nothing
-swapped H is 0, and every admission and level is as it is without eviction. H is at most R, a
-sixty-fourth of the pool, so `LOW`'s threshold stays above `CRITICAL`'s. `QUERY_POOL_STATUS` reports
-`R + H` as `growth_floor_bytes` ([ipc-interface.md](ipc-interface.md) § Label 6). The computation is
-the host-tested `free-pool` function `budget::growth_floor`.
+uncommitted chunk not lent is admitted against R alone (States, above), so it draws on H; while
+slots are registered it reads the free frames, since the allowance can bound U, and then the
+evictions that raised H freed frames and left U where it was. A committed chunk's restore is a
+committed draw, from `promised` ([Commit](#commit), Overcommit), so its pages raise no H. Without H,
+the frames background eviction frees at `LOW` go to a process draining the pool, whose grants are
+never victims, and by `CRITICAL` the evicted chunks of idle processes, a filesystem driver's thread
+stacks woken by the pressure signal among them, find neither a free page nor a victim, and their
+faults are declined. With H, the restores of up to R swapped pages find their frames whatever a
+drainer took, and direct reclaim covers the rest. The cost falls on growth: each uncommitted chunk's
+eviction raises H by its pages and frees them less its store pages, so eviction gives growth no page
+until H reaches R, and a committed draw none but through the chunks lent to it (Lent chunks, below);
+a committed chunk's eviction moves no H. A raw chunk moves neither H nor the free pages until its
+write ends: mapping its own frames back needs none. With nothing swapped H is 0, and every admission
+and level is as it is without eviction. H is at most R, a sixty-fourth of the pool, so `LOW`'s
+threshold stays above `CRITICAL`'s. `QUERY_POOL_STATUS` reports `R + H` as `growth_floor_bytes`
+([ipc-interface.md](ipc-interface.md) § Label 6). The computation is the host-tested `free-pool`
+function `budget::growth_floor`.
+
+**Lent chunks.** While a swap service has registered swap slots and a committed draw is short,
+eviction is made for it (Selection, Direct reclaim, above), and an eviction of an uncommitted chunk
+made then lends the chunk to the committed draws while their restore headroom
+`H_d = min(U_s - lent, R)` is short of R, with `U_s` the swapped pages of uncommitted regions
+(`swapped - committed_swapped`) and `lent` those of the lent chunks. With no slot registered a
+committed draw reads no floor, so a loan would open it nothing, and none is made; a registration is
+never withdrawn, so a lent chunk's restore always reads the draw room above a floor. A lent chunk
+counts in H as any uncommitted chunk does, so growth's floor stays `R + H` and a lent eviction
+gives growth no more than another gives it. The committed draws read the floor `R +
+H_d`, at most the growth floor, which leaves the lent pages out, so a lent eviction opens the draw
+room by the pages it frees, its backed pages less its store pages. Lending goes on past `H = R`
+while `H_d < R`; once `H_d` reaches R an uncommitted chunk's eviction frees pages above both floors,
+and none is lent. No chunk of a process that declared itself undebuggable is lent: memmgr's code-11
+decline of a lent chunk's restore is held by the crash service, which no fault of such a process
+reaches ([docs/fault-handling.md](../../../docs/fault-handling.md) § Crash Reports, Uncovered
+processes), so procmgr marks its record no-lend at the declaration, before it removes the crash
+binding, and at the restore of a checkpoint that declared it, before its entry is inserted
+(`MARK_NO_LEND`, [ipc-interface.md](ipc-interface.md) § Label 38). The mark unlends each
+chunk of the record lent already, so its pages count in `H_d` again and its restore draws on H;
+an uncommitted eviction of a marked record's chunk opens the draw room only once `H_d` reaches R,
+short draw or not. A lent chunk's restore is a committed draw: it reads the draw room above `R +
+H_d`, is declined with code 11 when it finds too few pages, and its chunk is protected from
+background eviction after the restore while a draw is short (Selection, above). Lending moves
+nothing else: `promised`, `committed_swapped`, the allowance and the free pages outside `promised`
+are as they are for a chunk not lent. A chunk stays lent while it is evicted (compressed, raw,
+writing, on disk or lost), its pages counted in `lent` while it holds no frame of its own, and stops
+being lent when it is resident again or freed with its region. The cost falls on the lent chunk's
+owner, whose restore waits on the draw room with the committed draws rather than drawing on H, its
+fault held by the crash service on code 11 until the room opens; a
+process draining the pool with grants still cannot take the frames a lent eviction freed, since
+growth's floor counts the lent pages. `QUERY_POOL_STATUS` reports `lent` in `data[30]` and the draw
+room above `R + H_d` in `data[16]` ([ipc-interface.md](ipc-interface.md) § Label 6). The rule is the
+host-tested `free-pool` ledger's (`Ledger::begin_evict`, `lends`, `mark_no_lend`, `draw_floor` and
+`restore_draws`).
 
 **Compression worker.** Compression runs in one raw `no_std` thread of memmgr, at the top of the
 fair class (`ipc::sched_policy::MEMMGR_WORKER_PRIORITY`), below the receive threads' priority. It
@@ -1795,9 +1841,10 @@ resident and swapped. A raw chunk's runs stay in its record's terms until its wr
 `QUERY_POOL_STATUS` reports the store's size and the swapped pages' size, and `QUERY_MEMORY_USAGE` a
 process's resident and swapped pages apart ([`ipc-interface.md`](ipc-interface.md)). The swapped
 pages count every evicted chunk that holds no frame of its own: compressed, writing, on disk and
-lost, a raw chunk once its write ends ([Disk tier](#disk-tier)).
+lost, a raw chunk once its write ends ([Disk tier](#disk-tier)), and `QUERY_POOL_STATUS` reports
+the lent chunks' part of them apart (Lent chunks, above).
 
-*Debugger reads.** `SYS_THREAD_READ_MEM` fails on a page that is not present and does not ask the
+**Debugger reads.** `SYS_THREAD_READ_MEM` fails on a page that is not present and does not ask the
 pager
 ([`core/kernel/docs/syscalls.md`](../../../core/kernel/docs/syscalls.md#sys_thread_read_mem-60) §
 `SYS_THREAD_READ_MEM`). A debugger or crash service that gets that failure on a page of an evicted

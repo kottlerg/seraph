@@ -491,6 +491,17 @@ impl ChunkEntry
         }
     }
 
+    /// The chunk lent no more, in whatever state it is: its owner was marked
+    /// no-lend after it was lent ([`crate::Ledger::mark_no_lend`]).
+    #[must_use]
+    pub const fn unlend(self) -> Self
+    {
+        Self {
+            lent: false,
+            ..self
+        }
+    }
+
     /// A fault on an evicting chunk: its runs are mapped again and it is
     /// resident, with the faulting access resetting its age; a lent chunk is
     /// lent no more.

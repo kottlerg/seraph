@@ -730,7 +730,9 @@ pub const REGISTER_THREAD: u64 = 22;
 pub const REGISTERED_THREADS_MAX: usize = 16384;
 
 /// The caller declares itself undebuggable, on its own procmgr cap (its
-/// process badge names it): procmgr unbinds the exception class of its
+/// process badge names it): procmgr first has memmgr mark it no-lend
+/// (`crate::memmgr_labels::MARK_NO_LEND`), so none of its chunks is lent to
+/// a committed draw, then unbinds the exception class of its
 /// main thread and of every thread it registered ([`REGISTER_THREAD`])
 /// wherever procmgr or a debugger ([`DEBUGGER_BADGE_TAG`]) bound it, and
 /// the upcall class wherever a debugger bound it, releases the registered
@@ -740,9 +742,11 @@ pub const REGISTERED_THREADS_MAX: usize = 16384;
 /// it spawns a thread, by each process a stop of which would deadlock a
 /// debug-authority holder: the debug port's driver and every
 /// debug-authority holder. No
-/// data, no caps. Replies `SUCCESS`, or
-/// `INVALID_BADGE` when the badge names no live process or carries
-/// [`PROCESS_HANDLE_TAG`]. Specified in
+/// data, no caps. Replies `SUCCESS`; `INVALID_BADGE` when the badge names
+/// no live process, or one memmgr holds no record of, or carries
+/// [`PROCESS_HANDLE_TAG`]; or `OUT_OF_MEMORY` when the call to memmgr
+/// failed. Either failure declares nothing: the caller stays debuggable.
+/// Specified in
 /// `services/procmgr/docs/ipc-interface.md` § `DECLARE_NO_DEBUG`.
 pub const DECLARE_NO_DEBUG: u64 = 21;
 

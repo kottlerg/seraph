@@ -1304,13 +1304,15 @@ stand at or below the growth floor and the hysteresis band, memmgr evicts for fr
 background ([Eviction](#eviction), Selection), so write-out to swap brings the draw room back while
 the level stays `CRITICAL`. That eviction also serves a held commit overrun, which runs no direct
 reclaim of its own while crashd holds it: while a draw is short every eviction is made for it, so it
-takes any evictable chunk, an uncommitted one lent ([Eviction](#eviction), Lent chunks), one short
-of cold, one accessed since the last sweep once the clock finds no other, never the chunk the held
-fault backs ([Eviction](#eviction), Selection). When a draw finds no page, memmgr also evicts
-victims in its turn as a restore's direct reclaim does ([Eviction](#eviction), Direct reclaim), each
-evictable chunk, an uncommitted one lent for a node outside the reserve, never the one the fault
-backs, up to the same bound; a fault's span is then clamped to the pages found, at least its
-faulting page. A draw still short is declined with code 11, a commit overrun
+takes any evictable chunk, an uncommitted one lent, but no uncommitted chunk of a process marked
+no-lend, which is not lent, short of a full restore headroom ([Eviction](#eviction), Lent chunks),
+one short of cold, one accessed since the last sweep once the clock finds no other, never the
+chunk the held fault backs ([Eviction](#eviction), Selection). When a draw finds no page, memmgr
+also evicts victims in its turn as a restore's direct reclaim does ([Eviction](#eviction), Direct
+reclaim), each evictable chunk, an uncommitted one lent for a node outside the reserve unless its
+process is marked no-lend, never the one the fault backs, up to the same bound; a fault's span is
+then clamped to the pages found, at least its faulting page. A draw still short is declined with
+code 11, a commit overrun
 ([ipc-interface.md](ipc-interface.md) § Kernel-origin fault message); with no swap slot registered
 that is a pool with no free page at all. A draw short with no chunk evictable at all (every resident
 chunk ineligible, kept by its node's floors, or protected) stays the out-of-memory path's: crashd
@@ -1786,18 +1788,27 @@ a lent eviction gives growth no more than another gives it. The committed draws 
 H_d`, at most the growth floor, which leaves the lent pages out, so a lent eviction opens the draw
 room by the pages it frees, its backed pages less its store pages. Lending goes on past `H = R`
 while `H_d < R`; once `H_d` reaches R an uncommitted chunk's eviction frees pages above both floors,
-and none is lent. A lent chunk's restore is a committed draw: it reads the draw room above `R +
+and none is lent. No chunk of a process that declared itself undebuggable is lent: memmgr's code-11
+decline of a lent chunk's restore is held by the crash service, which no fault of such a process
+reaches ([docs/fault-handling.md](../../../docs/fault-handling.md) § Crash Reports, Uncovered
+processes), so procmgr marks its record no-lend at the declaration, before it removes the crash
+binding (`MARK_NO_LEND`, [ipc-interface.md](ipc-interface.md) § Label 38). The mark unlends each
+chunk of the record lent already, so its pages count in `H_d` again and its restore draws on H;
+an uncommitted eviction of a marked record's chunk opens the draw room only once `H_d` reaches R,
+short draw or not. A lent chunk's restore is a committed draw: it reads the draw room above `R +
 H_d`, is declined with code 11 when it finds too few pages, and its chunk is protected from
 background eviction after the restore while a draw is short (Selection, above). Lending moves
 nothing else: `promised`, `committed_swapped`, the allowance and the free pages outside `promised`
 are as they are for a chunk not lent. A chunk stays lent while it is evicted (compressed, raw,
 writing, on disk or lost), its pages counted in `lent` while it holds no frame of its own, and stops
 being lent when it is resident again or freed with its region. The cost falls on the lent chunk's
-owner, whose restore waits on the draw room with the committed draws rather than drawing on H; a
+owner, whose restore waits on the draw room with the committed draws rather than drawing on H, its
+fault held by the crash service on code 11 until the room opens; a
 process draining the pool with grants still cannot take the frames a lent eviction freed, since
 growth's floor counts the lent pages. `QUERY_POOL_STATUS` reports `lent` in `data[30]` and the draw
 room above `R + H_d` in `data[16]` ([ipc-interface.md](ipc-interface.md) § Label 6). The rule is the
-host-tested `free-pool` ledger's (`Ledger::begin_evict`, `lends`, `draw_floor` and `restore_draws`).
+host-tested `free-pool` ledger's (`Ledger::begin_evict`, `lends`, `mark_no_lend`, `draw_floor` and
+`restore_draws`).
 
 **Compression worker.** Compression runs in one raw `no_std` thread of memmgr, at the top of the
 fair class (`ipc::sched_policy::MEMMGR_WORKER_PRIORITY`), below the receive threads' priority. It

@@ -498,7 +498,7 @@ pub(crate) fn turn(held: &mut Held, answer: &mut Answer)
     // the job slots go highest rank first; otherwise the slots take the
     // victims in the order found.
     let total = pool_total_pages();
-    let opens = |l: &MemLedger, reg: NodeIdx| frames && l.evicting_opens(reg, total);
+    let opens = |l: &MemLedger, v: &Victim| frames && l.evicting_opens(v.rec, v.reg, total);
     let level = current_pressure();
     let short_band = short_band(total);
     let weigh = |l: &MemLedger, v: &Victim| l.weigh(v, total, level, short_band);
@@ -513,7 +513,7 @@ pub(crate) fn turn(held: &mut Held, answer: &mut Answer)
     let rank = |l: &MemLedger, v: &Victim| match select
     {
         Selection::ShortDraw => weigh(l, v).rank(),
-        Selection::Sweep => u8::from(opens(l, v.reg)),
+        Selection::Sweep => u8::from(opens(l, v)),
     };
     // Outside a short draw, the first of the cold victims background
     // eviction takes, as many as there are free slots, lead the list for the

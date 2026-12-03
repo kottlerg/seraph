@@ -50,7 +50,10 @@
 //! committed chunk evictable only uncommitted chunks can serve the draw. An
 //! eviction made for the short draw lends such a chunk, which raises no floor
 //! the committed draws read, and opens the draw room by the frames it frees
-//! (services/memmgr/docs/memory-pool.md § Eviction, Lent chunks). The phase
+//! (services/memmgr/docs/memory-pool.md § Eviction, Lent chunks). No chunk of
+//! svctest's own is lent: svctest declared itself undebuggable, so memmgr's
+//! code-11 decline of a lent chunk's restore would reach no crash service and
+//! kill it, and procmgr marked it no-lend at the declaration. The phase
 //! requires the child's exit 0, and no hold that timed out, no fault crashd
 //! did not hold, and no crash report; a draw memmgr serves by its direct
 //! reclaim is held by no one, so it requires no hold, and it logs the holds,

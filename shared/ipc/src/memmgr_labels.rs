@@ -946,6 +946,23 @@ pub const FILL_CHUNKS: u64 = 4;
 /// `services/memmgr/docs/ipc-interface.md` § Label 37: `MARK_CHECKPOINT`.
 pub const MARK_CHECKPOINT: u64 = 37;
 
+/// procmgr only: mark a process no-lend, when it declares itself
+/// undebuggable (`procmgr_labels::DECLARE_NO_DEBUG`). From then on no
+/// eviction lends a chunk of the process to a short committed draw, and each
+/// chunk of it lent already is lent no more, so a restore of its chunks
+/// draws on the restore headroom and is never declined with code 11, which
+/// no crash service would hold for it.
+///
+/// Wire format:
+/// * `data[0]` — the process's memmgr badge (from its `REGISTER_PROCESS`
+///   reply).
+///
+/// The mark stays with the record for its life; a repeat changes nothing.
+/// Reply: `SUCCESS`; `UNAUTHORIZED` (caller is not procmgr); or
+/// `INVALID_ARGUMENT` (unknown badge). Specified in
+/// `services/memmgr/docs/ipc-interface.md` § Label 38: `MARK_NO_LEND`.
+pub const MARK_NO_LEND: u64 = 38;
+
 /// Whether `opcode` is an object label, served only over an object handle
 /// ([`OBJECT_HANDLE_TAG`]): [`OBJECT_RELEASE`] alone. The labels that
 /// answer about an object (`OBJECT_READ`, `FILL_REGION`) take its handle

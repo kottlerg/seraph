@@ -60,8 +60,8 @@
 use crate::arena::{
     Arena, Attachment, Commitment, DeferredRun, DiskNode, DiskState, FrameDesc, HolderLink,
     LimitReg, MemObject, NO_REGION_ID, NODE_NULL, Node, NodeHandle, NodeIdx,
-    OBJECT_MAX_ATTACHMENTS, ProcessCaps, ProcessRecord, RegionNode, Share, Slot, SlotStore,
-    ZERO_FRAME_SPAN, ZeroFrame,
+    OBJECT_MAX_ATTACHMENTS, ProcessCaps, ProcessRecord, RegionIds, RegionNode, Share, Slot,
+    SlotStore, ZERO_FRAME_SPAN, ZeroFrame,
 };
 use crate::budget::{self, BudgetNode, ChargeError, NodeError, NodeSpec};
 use crate::chunk::{self, ChunkEntry, ChunkError, ChunkState, RECLAIM_IDLE_SWEEPS, SealTag};
@@ -763,9 +763,9 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         let above_floor = self.above_floor(v.rec, v.reg, v.page_base);
         Weighed {
             age: self.chunk_at(v.reg, v.page_base).age(),
-            background: self.evicts_in_background(v.reg, pool_total, level, band),
+            background: self.evicts_in_background(v.rec, v.reg, pool_total, level, band),
             opens: self.frames_short(self.growth_floor(pool_total), band)
-                && self.evicting_opens(v.reg, pool_total)
+                && self.evicting_opens(v.rec, v.reg, pool_total)
                 && above_floor,
             protected: self.short.protects(v.reg, v.page_base),
             above_floor,
@@ -1110,7 +1110,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             frame_head: NODE_NULL,
             region_head: NODE_NULL,
             caps,
-            next_region_id: 1,
+            region_ids: RegionIds::FIRST,
             budget: node,
         });
         let Some(rec) = self.arena.alloc(record, NODE_NULL)
@@ -2795,8 +2795,8 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     ) -> Option<u64>
     {
         let mut r = self.record(rec)?;
-        let region_id = r.next_region_id;
-        let next_region_id = region_id.checked_add(1)?;
+        let region_id = r.region_ids.next();
+        let region_ids = r.region_ids.advanced()?;
         let frame = FrameDesc {
             cap_slot,
             page_count,
@@ -2812,7 +2812,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             return None;
         }
         r.frame_head = idx;
-        r.next_region_id = next_region_id;
+        r.region_ids = region_ids;
         self.set_record(rec, r);
         let charged = Self::charged_node(&r, &frame);
         budget::charge(&mut self.arena, charged, u64::from(page_count));
@@ -3894,21 +3894,98 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// their floor as it was. Any other uncommitted eviction raises that
     /// headroom by its pages, at least what it frees, until it reaches the
     /// reserve ([`Self::draw_headroom_full`]), so only past that does it free
-    /// a page above the floor.
+    /// a page above the floor. A chunk of a record marked no-lend
+    /// ([`Self::mark_no_lend`]) is never lent, so its uncommitted eviction
+    /// opens the room only past that, short draw or not.
     #[must_use]
-    pub fn evicting_opens(&self, reg: NodeIdx, pool_total: u64) -> bool
+    pub fn evicting_opens(&self, rec: NodeIdx, reg: NodeIdx, pool_total: u64) -> bool
     {
-        self.short.latched() || self.is_committed(reg) || self.draw_headroom_full(pool_total)
+        (self.short.latched() && !self.no_lend(rec))
+            || self.is_committed(reg)
+            || self.draw_headroom_full(pool_total)
     }
 
-    /// Whether an eviction of a chunk of region `reg` in a pool of
+    /// Whether an eviction of a chunk of region `reg` of `rec` in a pool of
     /// `pool_total` pages, made for a committed draw that found too few,
-    /// lends it ([`Ledger::begin_evict`]): the region is uncommitted and the
+    /// lends it ([`Ledger::begin_evict`]): the region is uncommitted, the
+    /// record is not marked no-lend ([`Self::mark_no_lend`]), and the
     /// headroom the committed draws leave is short of the reserve.
     #[must_use]
-    pub fn lends(&self, reg: NodeIdx, pool_total: u64) -> bool
+    pub fn lends(&self, rec: NodeIdx, reg: NodeIdx, pool_total: u64) -> bool
     {
-        !self.is_committed(reg) && !self.draw_headroom_full(pool_total)
+        !self.is_committed(reg) && !self.no_lend(rec) && !self.draw_headroom_full(pool_total)
+    }
+
+    /// Whether the record `rec` is marked no-lend ([`Self::mark_no_lend`]);
+    /// `false` when `rec` holds no record.
+    #[must_use]
+    pub fn no_lend(&self, rec: NodeIdx) -> bool
+    {
+        self.record(rec).is_some_and(|r| r.region_ids.no_lend())
+    }
+
+    /// Mark the record `rec` no-lend, for a process that declared itself
+    /// undebuggable, whose fault memmgr declines no crash service holds: from
+    /// then on no eviction lends a chunk of it ([`Self::lends`]), and each
+    /// chunk of it lent already is lent no more, the pages of those holding no
+    /// frame of their own leaving [`Self::lent_pages`], so they count again
+    /// in the headroom the committed draws leave and their restores draw on
+    /// the restore headroom (`services/memmgr/docs/memory-pool.md` § Eviction,
+    /// Lent chunks). The walk visits the chunks of its regions that have an
+    /// entry, once: a record marked already has none lent. Returns `false`,
+    /// changing nothing, when `rec` holds no record.
+    pub fn mark_no_lend(&mut self, rec: NodeIdx) -> bool
+    {
+        let Some(mut r) = self.record(rec)
+        else
+        {
+            return false;
+        };
+        if r.region_ids.no_lend()
+        {
+            // No chunk of it has been lent since it was marked.
+            return true;
+        }
+        r.region_ids = r.region_ids.marked();
+        self.set_record(rec, r);
+        let mut reg = r.region_head;
+        while let Some(node) = self.region_node(reg)
+        {
+            let end = node.region.va_base.saturating_add(node.region.len);
+            let mut va = node.region.va_base;
+            while va < end
+                && let Some(base) = self.next_chunk_with_entry(reg, va)
+            {
+                self.unlend_chunk(rec, reg, base);
+                va = base.saturating_add(CHUNK_BYTES);
+            }
+            reg = self.arena.get(reg).next;
+        }
+        true
+    }
+
+    /// Make the chunk of region `reg` of `rec` at `base` lent no more
+    /// ([`Self::mark_no_lend`]): its pages leave [`Self::lent_pages`] when
+    /// they are counted there, the chunk evicted with no frame of its own
+    /// (compressed, writing from its store, on disk or lost). An evicting or
+    /// raw chunk has nothing counted yet.
+    fn unlend_chunk(&mut self, rec: NodeIdx, reg: NodeIdx, base: u64)
+    {
+        let Ok((node, height, index, entry)) = self.swap_chunk(rec, reg, base)
+        else
+        {
+            return;
+        };
+        if !entry.is_lent()
+        {
+            return;
+        }
+        if entry.is_evicted() && entry.runs() == NODE_NULL
+        {
+            let pages = u64::from(entry.backed().count_ones());
+            self.lent_pages = self.lent_pages.saturating_sub(pages);
+        }
+        self.put_chunk(rec, reg, node, height, index, entry.unlend());
     }
 
     /// Whether the restore of `entry`, an evicted chunk of region `reg`, is a
@@ -3925,7 +4002,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     }
 
     /// Whether background eviction in a pool of `pool_total` pages at pressure
-    /// `level` takes a victim of region `reg`: at `LOW` one whose eviction
+    /// `level` takes a victim of region `reg` of `rec`: at `LOW` one whose eviction
     /// raises the free pages outside `promised` ([`Self::evicting_frees`]),
     /// and while it evicts for frames ([`Self::frames_short`] with the growth
     /// floor and `band`) one whose eviction opens the draw room
@@ -3937,6 +4014,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     #[must_use]
     pub fn evicts_in_background(
         &self,
+        rec: NodeIdx,
         reg: NodeIdx,
         pool_total: u64,
         level: PressureLevel,
@@ -3945,7 +4023,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     {
         (level == PressureLevel::Low && self.evicting_frees())
             || (self.frames_short(self.growth_floor(pool_total), band)
-                && self.evicting_opens(reg, pool_total))
+                && self.evicting_opens(rec, reg, pool_total))
     }
 
     /// The region node `reg` of `rec` and the chunk holding `page_base` in it:
@@ -4040,7 +4118,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             return Err(SwapError::Ineligible);
         }
         let mut evicting = entry.begin_evict(job).map_err(SwapError::Chunk)?;
-        if lend.is_some_and(|pool_total| self.lends(reg, pool_total))
+        if lend.is_some_and(|pool_total| self.lends(rec, reg, pool_total))
         {
             evicting = evicting.lend().map_err(SwapError::Chunk)?;
         }
@@ -5953,16 +6031,38 @@ mod tests
     }
 
     #[test]
+    fn the_no_lend_mark_leaves_the_region_id_sequence_as_it_is()
+    {
+        let mut l = ledger();
+        let rec = l.insert_process(1, NodeSpec::TOP).unwrap();
+        let first = l
+            .push_grant(rec, 1, 1, 0x1000, UNMAPPED, NODE_NULL)
+            .unwrap();
+        assert!(l.mark_no_lend(rec));
+        let second = l
+            .push_grant(rec, 1, 1, 0x1000, UNMAPPED, NODE_NULL)
+            .unwrap();
+        assert_eq!(second, first + 1);
+        assert!(l.no_lend(rec));
+        // The mark's bit is no id: a marked sequence advances as an unmarked
+        // one and is spent where it is.
+        let marked = RegionIds::FIRST.marked().advanced().unwrap();
+        assert!(marked.no_lend() && marked.next() == 2);
+        assert_eq!(RegionIds::SPENT.marked().next(), RegionIds::SPENT.next());
+        assert_eq!(RegionIds::SPENT.marked().advanced(), None);
+    }
+
+    #[test]
     fn push_grant_refuses_a_spent_id_sequence_and_a_full_arena_unchanged()
     {
         let mut l = ledger();
         let rec = l.insert_process(1, NodeSpec::TOP).unwrap();
         let mut r = l.record(rec).unwrap();
-        r.next_region_id = u64::MAX;
+        r.region_ids = RegionIds::SPENT;
         l.set_record(rec, r);
         assert_eq!(l.push_grant(rec, 1, 1, 0x1000, UNMAPPED, NODE_NULL), None);
         assert_eq!(l.record(rec), Some(r));
-        r.next_region_id = 1;
+        r.region_ids = RegionIds::FIRST;
         l.set_record(rec, r);
         fill_arena(&mut l);
         assert_eq!(l.push_grant(rec, 1, 1, 0x1000, UNMAPPED, NODE_NULL), None);
@@ -7811,7 +7911,7 @@ mod tests
             assert_ne!(take(w, warm_budget(room, 16, 0)), Take::No);
         }
         // A committed chunk is never lent: its eviction moves no floor.
-        assert!(l.lends(open, total) && !l.lends(com, total));
+        assert!(l.lends(rec, open, total) && !l.lends(rec, com, total));
         // Evicted for the draw, the chunk is lent: the free pages rise by its
         // frames, the committed draws' floor stays, and the room opens. Evicted
         // otherwise (`m`), the floor rises with the free pages.
@@ -7844,6 +7944,143 @@ mod tests
         assert_eq!(pool_pages(&l), pool_pages(&m));
     }
 
+    // Defect guarded: a chunk of a process that declared itself undebuggable
+    // was lent to a short committed draw, and memmgr's code-11 decline of its
+    // restore, which no crash service holds for such a process, killed it.
+    #[test]
+    fn a_short_draw_lends_no_chunk_of_a_record_marked_no_lend()
+    {
+        let total = 4096;
+        let (mut l, [rec, open, com], _) = short_draw_ledger(total);
+        let (mut m, [m_rec, m_open, _], _) = short_draw_ledger(total);
+        let band = crate::band(total).max(16);
+        assert!(!l.no_lend(rec));
+        assert!(l.mark_no_lend(rec));
+        assert!(l.no_lend(rec) && !l.no_lend(NODE_NULL));
+        assert!(!l.mark_no_lend(NODE_NULL));
+        let room = l.draw_room(l.draw_floor(total));
+        // The clock finds the uncommitted chunks alone, as in the test above,
+        // and none opens the draw room: not lent, its eviction would raise
+        // the committed draws' floor by its pages. A committed chunk still
+        // opens it.
+        let com_va = BASE + 8 * CHUNK..BASE + 264 * CHUNK;
+        let mut harvest = |_: u64, va: u64, _: u64, bitmap: &mut [u8]| {
+            if com_va.contains(&va)
+            {
+                bitmap.fill(0xff);
+            }
+            true
+        };
+        let mut victims = [Victim::default(); 8];
+        let mut hand = ClockHand::default();
+        let found = l.sweep(&mut hand, 100_000, &mut harvest, &mut victims, 1);
+        assert_eq!(found, 3);
+        for v in &victims[..found]
+        {
+            let w = l.weigh(v, total, PressureLevel::Critical, band);
+            assert!(v.reg == open && !w.opens && !w.background);
+        }
+        assert!(l.evicting_opens(rec, com, total) && !l.evicting_opens(rec, open, total));
+        assert!(!l.lends(rec, open, total) && m.lends(m_rec, m_open, total));
+        // Evicted for the draw, the chunk is not lent: the committed draws'
+        // floor rises with the free pages, as for an eviction not made for a
+        // draw (`m`), and its restore draws on the restore headroom.
+        assert!(!evict_for_draw(&mut l, rec, open, 0, 1, 0, total));
+        swap_out(&mut m, m_rec, m_open, 0, 1, 0);
+        assert_eq!((l.lent_pages(), m.lent_pages()), (0, 0));
+        assert_eq!(l.draw_floor(total), m.draw_floor(total));
+        assert_eq!(l.draw_room(l.draw_floor(total)), room);
+        assert!(!l.restore_draws(open, l.chunk_at(open, BASE)));
+        assert_eq!(pool_pages(&l), pool_pages(&m));
+    }
+
+    #[test]
+    fn marking_a_record_no_lend_unlends_its_lent_chunks_in_every_evicted_state()
+    {
+        let size = 4096;
+        let mut l = roomy_ledger(size);
+        let rec = l.insert_process(1, NodeSpec::TOP).unwrap();
+        let reg = l
+            .add_region(rec, region(BASE, 6 * CHUNK), Commit::Uncommitted)
+            .unwrap();
+        let other = l.insert_process(2, NodeSpec::TOP).unwrap();
+        let other_reg = l
+            .add_region(other, region(BASE, CHUNK), Commit::Uncommitted)
+            .unwrap();
+        for c in 0..6
+        {
+            back_whole(&mut l, rec, reg, c);
+        }
+        back_whole(&mut l, other, other_reg, 0);
+        let total = pool_pages(&l);
+        register_slots(&mut l, 8);
+        let va = |c: u64| BASE + c * CHUNK;
+        // Compressed (0), writing from its store (1), on disk (2), raw (3),
+        // evicting (4) and lost (5), each lent; and another record's, lent.
+        for (c, job) in [(0, 1), (1, 2), (2, 3), (5, 4)]
+        {
+            assert!(evict_for_draw(&mut l, rec, reg, c, job, 3, size));
+        }
+        let disk = l.begin_write(rec, reg, va(2), 1, 100, None).unwrap();
+        l.finish_write(disk, pool_all).unwrap();
+        let lost = l.begin_write(rec, reg, va(5), 4, 100, None).unwrap();
+        l.finish_write(lost, pool_all).unwrap();
+        l.lose_chunk(lost).unwrap();
+        let writing = l.begin_write(rec, reg, va(1), 2, 100, None).unwrap();
+        assert!(
+            l.begin_evict(rec, reg, va(3), 3, Some(size))
+                .unwrap()
+                .is_lent()
+        );
+        l.finish_raw(rec, reg, va(3), 3).unwrap();
+        assert!(
+            l.begin_evict(rec, reg, va(4), 5, Some(size))
+                .unwrap()
+                .is_lent()
+        );
+        assert!(evict_for_draw(&mut l, other, other_reg, 0, 6, 3, size));
+        let states: Vec<ChunkState> = (0..6).map(|c| l.chunk_at(reg, va(c)).state()).collect();
+        assert_eq!(
+            states,
+            [
+                ChunkState::Compressed,
+                ChunkState::Writing,
+                ChunkState::OnDisk,
+                ChunkState::Raw,
+                ChunkState::Evicting,
+                ChunkState::Lost,
+            ]
+        );
+        assert_eq!(l.lent_pages(), 5 * 16);
+        assert_eq!(pool_pages(&l), total);
+        // The mark unlends each: the four that hold no frame of their own
+        // take their pages off `lent_pages`, the raw and the evicting one
+        // had none counted. The other record's stays lent.
+        let floor = l.draw_floor(size);
+        assert!(l.mark_no_lend(rec));
+        assert!((0..6).all(|c| !l.chunk_at(reg, va(c)).is_lent()));
+        assert!(l.chunk_at(other_reg, BASE).is_lent());
+        assert_eq!(l.lent_pages(), 16);
+        assert!(l.draw_floor(size) > floor);
+        assert!(!l.restore_draws(reg, l.chunk_at(reg, va(0))));
+        assert_eq!(pool_pages(&l), total);
+        // Their later transitions count nothing as lent.
+        l.finish_write(writing, pool_all).unwrap();
+        let raw = l
+            .begin_write(rec, reg, va(3), 3, RAW_LEN, Some(TAG))
+            .unwrap();
+        l.finish_write(raw, pool_all).unwrap();
+        l.finish_evict(rec, reg, va(4), 5, &[], pool_all).unwrap();
+        assert_eq!(l.lent_pages(), 16);
+        assert_eq!(pool_pages(&l), total);
+        // Teardown takes back no lent page of the marked record.
+        l.remove_process(1, pool_all, |_| {}).unwrap();
+        assert_eq!(l.lent_pages(), 16);
+        l.remove_process(2, pool_all, |_| {}).unwrap();
+        assert_eq!((l.lent_pages(), l.swapped_pages()), (0, 0));
+        assert_eq!(l.pool.free_pages(), total);
+    }
+
     #[test]
     fn lending_goes_on_past_a_full_restore_headroom_until_the_draws_headroom_fills()
     {
@@ -7870,7 +8107,7 @@ mod tests
         assert_eq!(l.lent_pages(), lent * 16);
         assert!(l.uncommitted_swapped() > r);
         assert_eq!((l.growth_floor(total), l.draw_floor(total)), (2 * r, r));
-        assert!(l.lends(open, total));
+        assert!(l.lends(rec, open, total));
         // Chunks evicted not for a draw fill the committed draws' headroom; one
         // chunk short of the reserve, lending goes on.
         let unlent = r / 16 - 1;
@@ -7880,7 +8117,7 @@ mod tests
         }
         let h_d = unlent * 16;
         assert_eq!(l.draw_floor(total), r + h_d);
-        assert!(!l.draw_headroom_full(total) && l.lends(open, total));
+        assert!(!l.draw_headroom_full(total) && l.lends(rec, open, total));
         assert_eq!(pool_pages(&l), pool);
         // Growth drained to its floor: the free frames are growth's floor,
         // and a lent chunk's restore, a committed draw, finds the reserve less
@@ -7910,7 +8147,7 @@ mod tests
         // The last chunk short of the reserve fills the draws' headroom: an
         // eviction for a draw then lends nothing.
         swap_out(&mut l, rec, open, lent + unlent, 1, 0);
-        assert!(l.draw_headroom_full(total) && !l.lends(open, total));
+        assert!(l.draw_headroom_full(total) && !l.lends(rec, open, total));
         assert!(!evict_for_draw(
             &mut l,
             rec,
@@ -9063,8 +9300,8 @@ mod tests
         // A committed chunk's eviction opens the draw room; an uncommitted
         // one's raises the restore headroom as far as it frees, short of the
         // reserve.
-        assert!(l.evicting_opens(reg, total));
-        assert!(!l.evicting_opens(plain, total));
+        assert!(l.evicting_opens(rec, reg, total));
+        assert!(!l.evicting_opens(rec, plain, total));
         let free = l.pool.free_pages();
         let floor = l.growth_floor(total);
         swap_out(&mut l, rec, reg, 0, 1, 2);
@@ -10705,11 +10942,11 @@ mod tests
         let total = pool_pages(&l);
         let (crit, low) = (PressureLevel::Critical, PressureLevel::Low);
         assert!(l.frames_short(l.growth_floor(total), total));
-        assert!(l.evicts_in_background(reg, total, crit, total));
-        assert!(!l.evicts_in_background(plain, total, crit, total));
-        assert!(l.evicts_in_background(plain, total, low, total));
+        assert!(l.evicts_in_background(rec, reg, total, crit, total));
+        assert!(!l.evicts_in_background(rec, plain, total, crit, total));
+        assert!(l.evicts_in_background(rec, plain, total, low, total));
         assert!(!l.frames_short(l.growth_floor(total), 0));
-        assert!(!l.evicts_in_background(reg, total, crit, 0));
+        assert!(!l.evicts_in_background(rec, reg, total, crit, 0));
         l.remove_region(rec, plain, pool_all).unwrap();
         l.remove_region(rec, reg, pool_all).unwrap();
         assert!(!l.frames_short(990, 10));

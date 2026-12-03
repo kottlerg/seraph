@@ -4280,6 +4280,30 @@ pub fn make_resident(
     }
 }
 
+/// Have memmgr mark the process its badge `memmgr_badge` names no-lend
+/// (`memmgr_labels::MARK_NO_LEND`), so no eviction lends a chunk of it to a
+/// short committed draw and none of it stays lent: memmgr declines the
+/// restore of a lent chunk with code 11, which no crash service holds for a
+/// process that declared itself undebuggable. Returns `SUCCESS`,
+/// `INVALID_BADGE` when memmgr holds no record of the badge, and
+/// `OUT_OF_MEMORY` when the call failed or memmgr refused it otherwise.
+pub fn mark_no_lend(memmgr_ep: u64, memmgr_badge: u64, ipc_buf: *mut u64) -> u64
+{
+    let msg = IpcMessage::builder(memmgr_labels::MARK_NO_LEND)
+        .word(0, memmgr_badge)
+        .build();
+    // SAFETY: ipc_buf is the registered IPC buffer page.
+    match unsafe { ipc::ipc_call(memmgr_ep, &msg, ipc_buf) }
+    {
+        Ok(reply) if reply.label == memmgr_errors::SUCCESS => procmgr_errors::SUCCESS,
+        Ok(reply) if reply.label == memmgr_errors::INVALID_ARGUMENT =>
+        {
+            procmgr_errors::INVALID_BADGE
+        }
+        _ => procmgr_errors::OUT_OF_MEMORY,
+    }
+}
+
 /// Have memmgr give each page of the range `[va, va + len)` of the process its
 /// badge `memmgr_badge` names that maps a memory object's frame a copy of its
 /// own (`memmgr_labels::MAKE_PRIVATE`), and return the reply code with, on

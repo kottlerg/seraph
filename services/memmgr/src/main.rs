@@ -2796,6 +2796,26 @@ const MAKE_PRIVATE_VISITS: u32 = 1024;
 /// passed over. The walk stops after [`MAKE_PRIVATE_PAGES`] copies or
 /// [`MAKE_PRIVATE_VISITS`] visits; the reply's word 0 is where it stopped, the
 /// range's end when it is all done, and the sender asks again from there.
+/// `MARK_NO_LEND`, procmgr only: mark the process named by its memmgr badge
+/// in `data[0]` no-lend, unlending each chunk of it lent already
+/// ([`free_pool::Ledger::mark_no_lend`]). procmgr sends it when the process
+/// declares itself undebuggable, before it removes the crash binding
+/// (`services/memmgr/docs/ipc-interface.md` § Label 38: `MARK_NO_LEND`).
+fn handle_mark_no_lend(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer, procmgr_badge: u64)
+{
+    if req.badge != procmgr_badge
+    {
+        answer.set_status(memmgr_errors::UNAUTHORIZED);
+        return;
+    }
+    let status = match l.find(req.word(0))
+    {
+        Some(rec) if l.mark_no_lend(rec) => memmgr_errors::SUCCESS,
+        _ => memmgr_errors::INVALID_ARGUMENT,
+    };
+    answer.set_status(status);
+}
+
 fn handle_make_private(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer, procmgr_badge: u64)
 {
     if req.badge != procmgr_badge
@@ -6247,7 +6267,8 @@ fn route(
         memmgr_labels::MAKE_RESIDENT
         | memmgr_labels::MAKE_PRIVATE
         | memmgr_labels::CAPTURE_CHUNKS
-        | memmgr_labels::MARK_CHECKPOINT =>
+        | memmgr_labels::MARK_CHECKPOINT
+        | memmgr_labels::MARK_NO_LEND =>
         {
             route_procmgr(l, opcode, req, kept, answer, boot);
         }
@@ -6280,8 +6301,8 @@ fn route(
 }
 
 /// Hand a request of a label only procmgr's badge may send (`MAKE_RESIDENT`,
-/// `MAKE_PRIVATE`, `CAPTURE_CHUNKS`, `MARK_CHECKPOINT`) to its handler,
-/// which checks the badge.
+/// `MAKE_PRIVATE`, `CAPTURE_CHUNKS`, `MARK_CHECKPOINT`, `MARK_NO_LEND`)
+/// to its handler, which checks the badge.
 fn route_procmgr(
     l: &mut MemLedger,
     opcode: u64,
@@ -6296,6 +6317,7 @@ fn route_procmgr(
     {
         memmgr_labels::MAKE_RESIDENT => handle_make_resident(l, req, answer, procmgr_badge),
         memmgr_labels::MAKE_PRIVATE => handle_make_private(l, req, answer, procmgr_badge),
+        memmgr_labels::MARK_NO_LEND => handle_mark_no_lend(l, req, answer, procmgr_badge),
         memmgr_labels::MARK_CHECKPOINT =>
         {
             object::handle_mark_checkpoint(l, req, kept, answer, procmgr_badge, boot.service_ep);
@@ -6710,7 +6732,8 @@ fn serve(
 /// The key of the stripe a request takes ([`STRIPES`]): the process it acts
 /// for. That is the child a procmgr label names by its memmgr badge in
 /// `data[0]` (`PROCESS_DIED`, `DELEGATE_ASPACE`, `MAKE_RESIDENT`,
-/// `MAKE_PRIVATE`, `CAPTURE_CHUNKS`), and the caller's badge otherwise, a
+/// `MAKE_PRIVATE`, `CAPTURE_CHUNKS`, `MARK_NO_LEND`), and the caller's
+/// badge otherwise, a
 /// fault delivery's, which names the faulting process, included.
 fn stripe_key(req: &IpcMessage, procmgr_badge: u64) -> u64
 {
@@ -6722,6 +6745,7 @@ fn stripe_key(req: &IpcMessage, procmgr_badge: u64) -> u64
                 | memmgr_labels::MAKE_RESIDENT
                 | memmgr_labels::MAKE_PRIVATE
                 | memmgr_labels::CAPTURE_CHUNKS
+                | memmgr_labels::MARK_NO_LEND
         );
     free_pool::lock::acted_for(req.badge, procmgr_badge, names_child.then(|| req.word(0)))
 }

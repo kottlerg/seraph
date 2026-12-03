@@ -1225,7 +1225,14 @@ the page, the caps already derived for the reply then deleted. The refusal order
 | caller's cap badge | The sender's own process badge (its `ProcessInfo.procmgr_endpoint_cap`); a process handle is refused (§ Messages) |
 | caps | none; procmgr deletes any cap the message carried |
 
-The sender declares itself undebuggable: procmgr marks it; deletes the debugger watch an attach left
+The sender declares itself undebuggable. procmgr first has memmgr mark it no-lend
+(`memmgr_labels::MARK_NO_LEND`), after the table lock is released, so memmgr lends none of its
+chunks to a committed draw and none stays lent: memmgr declines the restore of a lent chunk with
+code 11, which only the crash binding the declaration removes would deliver to a crash service
+([memmgr IPC Interface](../../memmgr/docs/ipc-interface.md) § Label 38: `MARK_NO_LEND`). A mark
+that fails fails the declaration, with nothing unbound; a process created while memmgr was unwired,
+which has no memmgr record, takes no mark. Then procmgr marks it; deletes the debugger watch an
+attach left
 (Label 20), so no debugger's death binds it back; unbinds the exception class of its main thread and
 of every thread it registered (Label 22) wherever procmgr bound it (under the process badge or a
 crash badge) or a debugger did (under the debugger tag, Label 20), and the upcall class wherever a
@@ -1248,8 +1255,11 @@ logd does not declare: every log call to it is bounded, so a holder that stops i
 log output for at most that bound. Nor do the serial and framebuffer drivers: no thread of logd's
 but a sink's own writer waits on either for longer than `SINK_STALL_MS`
 ([logd IPC interface](../../logd/docs/ipc-interface.md#output-sinks) § Output sinks). Replies
-`SUCCESS`, or `INVALID_BADGE` when the badge names no live process or the request came on a
-process handle.
+`SUCCESS`; `INVALID_BADGE` when the badge names no live process or the request came on a
+process handle, or when memmgr holds no record of the sender, as for a process being torn down; or
+`OUT_OF_MEMORY` when the call to memmgr failed. Either failure makes no declaration: the sender
+stays debuggable. crashd ignores the reply, which leaves it bound after a failure, never lendable:
+its budget node is in the system reserve, whose chunks memmgr never evicts.
 
 Any process may declare itself, on its own cap alone: the badge names the sender, and the process
 handle its creator holds carries `procmgr_labels::PROCESS_HANDLE_TAG`, on which procmgr refuses the

@@ -19,8 +19,9 @@
 //!    them. The host then stops the VM over the gdbstub, moves the boot CPU
 //!    from the idle loop's halt to address 0, which no kernel mapping holds
 //!    (the wedge case's move, [`super::wedge::move_idle_cpu`]), and waits
-//!    for the kernel's report of the instruction fault, the fatal path that
-//!    halts the CPU, before a QMP `system_reset`.
+//!    for the end of the kernel's report of the instruction fault, after
+//!    which the fatal path halts the CPU, before a QMP `system_reset`: a
+//!    reset is sent to a guest that writes nothing more.
 //! 2. **Boot 2.** The kernel keeps the region at boot count 1, and serial
 //!    must show logd's `previous boot: <n> lines follow` notice, every mark
 //!    with the nonce, and `previous boot: end`, before the fixture, finding
@@ -67,9 +68,10 @@ const WRITTEN_MARKER: &str = "marks written count=";
 /// The fixture's line before it sends `REBOOT`.
 const REBOOT_MARKER: &str = "reboot requested previous_slots=";
 
-/// The kernel's first line of an unhandled kernel exception
-/// (`core/kernel/src/arch/*/` `KERNEL EXCEPTION`).
-const FAULT_MARKER: &str = "KERNEL EXCEPTION: cpu=";
+/// The last line of the kernel's report of an unhandled kernel exception
+/// (`core/kernel/src/arch/*/` `KERNEL EXCEPTION`, then `fatal`), after
+/// which the CPU halts.
+const FAULT_MARKER: &str = "FATAL: unhandled kernel exception";
 
 /// logd's notices around the previous boot's entries. Kept in sync with
 /// `logd_codec::pstore` (`follow_text`, `END_TEXT`).

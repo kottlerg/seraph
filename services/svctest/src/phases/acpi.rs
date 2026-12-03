@@ -15,9 +15,8 @@
 //! having checked them against each boot function's line (on x86-64 the
 //! `_PRT` read in the PIC model against the Interrupt Line register the
 //! firmware programmed, on RISC-V against the firmware's static routes); and
-//! that it
-//! holds the bridge's `_CRS` windows, having checked each boot function's
-//! bus, memory BARs and I/O BARs against them. Each check must have covered
+//! that it holds the bridge's `_CRS` windows, having checked each boot
+//! function's bus, memory BARs and I/O BARs against them. Each check must have covered
 //! at least one boot function.
 //!
 //! The deny phase sends each label gated by `ACPI_AUTHORITY` on

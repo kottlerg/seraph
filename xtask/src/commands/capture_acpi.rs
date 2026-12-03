@@ -37,11 +37,9 @@ use crate::qmp;
 use crate::socket_dir::SocketDir;
 use crate::util::{require_tool, step};
 
-/// vCPUs and RAM of the capture, those of the tree's default boot: the
-/// tables describe both (the processor objects, the PCI host bridge's
-/// 32-bit window above RAM).
+/// vCPUs of the capture, those of the tree's default boot: the tables
+/// describe them (the processor objects).
 const CPUS: u32 = 4;
-const MEM_MIB: u32 = 512;
 
 /// Serial lines the firmware prints when it tries its boot options, after it
 /// has installed the ACPI tables: OVMF's release build (`BdsDxe: loading
@@ -76,6 +74,7 @@ const fn config_name(config: AcpiConfig) -> &'static str
         AcpiConfig::X86Rootport => "x86-rootport",
         AcpiConfig::X86RootportNative => "x86-rootport-native",
         AcpiConfig::Riscv64Rootport => "riscv64-rootport",
+        AcpiConfig::Riscv64Numa2 => "riscv64-numa2",
     }
 }
 
@@ -87,7 +86,7 @@ const fn config_arch(config: AcpiConfig) -> Arch
         {
             Arch::X86_64
         }
-        AcpiConfig::Riscv64Rootport => Arch::Riscv64,
+        AcpiConfig::Riscv64Rootport | AcpiConfig::Riscv64Numa2 => Arch::Riscv64,
     }
 }
 
@@ -96,7 +95,7 @@ const fn config_args(config: AcpiConfig) -> &'static [&'static str]
 {
     match config
     {
-        AcpiConfig::X86Default => &[],
+        AcpiConfig::X86Default | AcpiConfig::Riscv64Numa2 => &[],
         AcpiConfig::X86Rootport => &["-device", "pcie-root-port,id=rp0,chassis=1,addr=0x1c"],
         AcpiConfig::X86RootportNative => &[
             "-device",
@@ -105,6 +104,24 @@ const fn config_args(config: AcpiConfig) -> &'static [&'static str]
             "ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off",
         ],
         AcpiConfig::Riscv64Rootport => &["-device", "pcie-root-port,id=rp0,chassis=1"],
+    }
+}
+
+/// The NUMA nodes and RAM of the configuration's launch: the tree's default
+/// boot (one node, 512 MiB), or for `riscv64-numa2` the tree's two-node boot
+/// (`cargo xtask run --numa-nodes 2 --mem 1024`), whose `virt` machine has
+/// one APLIC domain per node. The tables describe both (the processor
+/// objects' proximity, the PCI host bridge's 32-bit window above RAM, the
+/// interrupt lines of the APLIC domain the PCI host's lines reach).
+const fn config_nodes_mem(config: AcpiConfig) -> (u32, u32)
+{
+    match config
+    {
+        AcpiConfig::Riscv64Numa2 => (2, 1024),
+        AcpiConfig::X86Default
+        | AcpiConfig::X86Rootport
+        | AcpiConfig::X86RootportNative
+        | AcpiConfig::Riscv64Rootport => (1, 512),
     }
 }
 
@@ -133,6 +150,7 @@ pub fn run(ctx: &Context, args: &CaptureAcpiArgs) -> Result<()>
 {
     let name = config_name(args.config);
     let arch = config_arch(args.config);
+    let (numa_nodes, mem_mib) = config_nodes_mem(args.config);
     let out = args.out.clone().unwrap_or_else(|| {
         ctx.root
             .join("shared")
@@ -170,8 +188,8 @@ pub fn run(ctx: &Context, args: &CaptureAcpiArgs) -> Result<()>
         smm: false,
         cpus: CPUS,
         threads_per_core: 1,
-        numa_nodes: 1,
-        mem_mib: MEM_MIB,
+        numa_nodes,
+        mem_mib,
         display: QemuDisplay::Headless,
         gdb: GdbMode::Off,
         qmp_socket: Some(&sock),
@@ -202,7 +220,7 @@ pub fn run(ctx: &Context, args: &CaptureAcpiArgs) -> Result<()>
         &qemu_binary,
         &qemu_args,
         Duration::from_secs(args.timeout),
-        base,
+        (base, mem_mib),
         &sock,
         &dump,
     )?;
@@ -238,13 +256,13 @@ pub fn run(ctx: &Context, args: &CaptureAcpiArgs) -> Result<()>
 }
 
 /// Boot QEMU with `qemu_args` until the firmware reaches its boot options,
-/// at most `timeout`, then save the guest's RAM, which starts at
-/// guest-physical `base`, to `dump` over the QMP socket `sock`, and quit.
+/// at most `timeout`, then save the guest's RAM, `ram.1` MiB from
+/// guest-physical `ram.0`, to `dump` over the QMP socket `sock`, and quit.
 fn save_ram(
     qemu_binary: &Path,
     qemu_args: &[String],
     timeout: Duration,
-    base: u64,
+    ram: (u64, u32),
     sock: &Path,
     dump: &Path,
 ) -> Result<()>
@@ -262,7 +280,8 @@ fn save_ram(
         .wait_for_any(BOOT_OPTION_MARKERS, timeout)
         .context("waiting for the firmware's boot options")?;
     step("capture-acpi: saving guest RAM");
-    let size = u64::from(MEM_MIB)
+    let (base, mem_mib) = ram;
+    let size = u64::from(mem_mib)
         .checked_mul(1 << 20)
         .context("guest RAM size overflows")?;
     qmp::save_memory(sock, base, size, dump).context("saving guest RAM")?;

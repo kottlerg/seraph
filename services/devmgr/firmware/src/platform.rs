@@ -70,7 +70,8 @@ pub enum PlatformResource
     /// A wired interrupt line.
     Wired
     {
-        /// The GSI / APLIC source.
+        /// The GSI: on riscv64 the interrupt id, its APLIC domain's first id
+        /// plus its source.
         line: u32,
         /// `IRQ_MODE_*` bits.
         mode: u64,

@@ -603,6 +603,7 @@ fn start_interrupts(interrupt: DeviceInterrupt, window_va: u64, layout: &Registe
                 || {
                     let _ = syscall::notification_send(wake, 1);
                 },
+                isr_first_delivery,
                 isr_diag,
             )
         })
@@ -626,6 +627,13 @@ fn create_notification() -> Option<u64>
     std::os::seraph::object_slab_retype(std::os::seraph::NOTIFICATION_RETYPE_BYTES, |slab| {
         syscall::cap_create_notification(slab).ok()
     })
+}
+
+/// First-delivery hook of the interrupt-service loop: one line at its wired
+/// line's first delivery.
+fn isr_first_delivery()
+{
+    std::os::seraph::log!("interrupt: first delivery on the wired line");
 }
 
 /// Diagnostic hook of the interrupt-service loop's `RecvGuard`: one line at

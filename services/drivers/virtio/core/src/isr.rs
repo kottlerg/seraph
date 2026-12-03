@@ -20,6 +20,11 @@
 //! An MSI-X vector is the device's alone and owes no acknowledgement; the
 //! loop then only relays each delivery to the waiting path, so a driver
 //! waits the same way on either kind.
+//!
+//! The loop reports the first delivery of a wired line once, through the
+//! driver's hook: the timed ISR read keeps the driver working on a line
+//! that never delivers, so the report is what shows that the line's
+//! interrupts reach the driver.
 
 use ipc::recv_guard::{RecvFailureStage, RecvGuard};
 
@@ -49,10 +54,13 @@ pub struct IsrStep
     /// Signal the waiting path: a delivery arrived, or the device had an
     /// interrupt pending that no delivery reported.
     pub signal: bool,
+    /// Report the line's first delivery: this one is, and none was reported.
+    pub report: bool,
 }
 
 /// The step after a wait that returned a delivery (`delivered`) or timed
-/// out, given the ISR value the loop then read.
+/// out, given the ISR value the loop then read and whether the line's first
+/// delivery was `reported` already.
 ///
 /// A delivery is acknowledged and signalled whatever the ISR holds, since it
 /// may be another device's on the line and the binding owes either way. A
@@ -62,23 +70,25 @@ pub struct IsrStep
 #[must_use]
 #[expect(
     clippy::fn_params_excessive_bools,
-    reason = "`delivered` is the outcome of the wait, which the step records"
+    reason = "`delivered` is the outcome of the wait and `reported` the loop's one state, which               the step reads"
 )]
-pub const fn isr_step(delivered: bool, isr: u8) -> IsrStep
+pub const fn isr_step(delivered: bool, isr: u8, reported: bool) -> IsrStep
 {
     IsrStep {
         ack: delivered,
         signal: delivered || isr != 0,
+        report: delivered && !reported,
     }
 }
 
 /// Serve the device's interrupt `interrupt`, bound to `irq_notification`,
 /// forever, calling `signal` for each interrupt the waiting path has to look
-/// at.
+/// at, and `first_delivery` once, at a wired line's first delivery.
 ///
 /// For the wired line: wait on `irq_notification` for at most
 /// [`ISR_POLL_MS`], read the ISR (which clears this device's assertion), then
-/// act on [`isr_step`]: acknowledge the line's cap and call `signal`. For
+/// act on [`isr_step`]: acknowledge the line's cap, call `first_delivery` and
+/// call `signal`. For
 /// an MSI-X vector, which signals only this device, is never masked, and
 /// owes no acknowledgement, and under which the device sets no ISR bit
 /// (`VirtIO` 1.2 § 4.1.4.5): wait with no bound and call `signal` per
@@ -93,10 +103,12 @@ pub fn serve_interrupts(
     interrupt: DeviceInterrupt,
     irq_notification: u64,
     mut signal: impl FnMut(),
+    first_delivery: fn(),
     diag: fn(RecvFailureStage, i64),
 ) -> !
 {
     let mut guard = RecvGuard::new(diag);
+    let mut reported = false;
     loop
     {
         let waited = match interrupt
@@ -123,15 +135,21 @@ pub fn serve_interrupts(
         };
         let step = match interrupt
         {
-            DeviceInterrupt::Wired { .. } => isr_step(delivered, transport.read_isr()),
+            DeviceInterrupt::Wired { .. } => isr_step(delivered, transport.read_isr(), reported),
             DeviceInterrupt::MsiX { .. } => IsrStep {
                 ack: false,
                 signal: delivered,
+                report: false,
             },
         };
         if step.ack
         {
             let _ = syscall::irq_ack(interrupt.cap());
+        }
+        if step.report
+        {
+            reported = true;
+            first_delivery();
         }
         if step.signal
         {
@@ -151,12 +169,22 @@ mod tests
     fn a_delivery_is_acknowledged_and_signalled_even_with_the_isr_clear()
     {
         assert_eq!(
-            isr_step(true, 0),
+            isr_step(true, 0, true),
             IsrStep {
                 ack: true,
-                signal: true
+                signal: true,
+                report: false
             }
         );
+    }
+
+    #[test]
+    fn the_first_delivery_is_reported_once()
+    {
+        assert!(isr_step(true, 1, false).report);
+        assert!(!isr_step(true, 1, true).report);
+        // A timeout is no delivery, whatever the ISR holds.
+        assert!(!isr_step(false, 1, false).report);
     }
 
     #[test]
@@ -164,10 +192,11 @@ mod tests
     {
         // The lost-edge case: the device asserted while the line was masked.
         assert_eq!(
-            isr_step(false, 1),
+            isr_step(false, 1, false),
             IsrStep {
                 ack: false,
-                signal: true
+                signal: true,
+                report: false
             }
         );
     }
@@ -176,10 +205,11 @@ mod tests
     fn a_quiet_timeout_does_nothing()
     {
         assert_eq!(
-            isr_step(false, 0),
+            isr_step(false, 0, false),
             IsrStep {
                 ack: false,
-                signal: false
+                signal: false,
+                report: false
             }
         );
     }

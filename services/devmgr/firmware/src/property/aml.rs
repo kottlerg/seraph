@@ -57,7 +57,7 @@ fn descriptor_steps_hold(crs: &[u8])
 /// bits 7:6 count the bytes that follow it; with none, bits 5:0 are the
 /// length, else bits 3:0 are its low nibble and each following byte the next
 /// 8 bits.
-fn package(bytes: &[u8], lead: usize) -> Option<(usize, usize)>
+pub(super) fn package(bytes: &[u8], lead: usize) -> Option<(usize, usize)>
 {
     let b0 = byte(bytes, lead)?;
     let follow = usize::from(b0 >> 6);
@@ -83,7 +83,7 @@ const fn lead_name_char(b: u8) -> bool
 /// a dual name (0x2E and two segments), a multi name (0x2F, a count, and
 /// that many segments) or one segment; a segment is a lead name character and
 /// three of `A`-`Z`, `_`, `0`-`9`.
-fn name_string(bytes: &[u8], pos: usize) -> Option<(usize, Option<[u8; 4]>)>
+pub(super) fn name_string(bytes: &[u8], pos: usize) -> Option<(usize, Option<[u8; 4]>)>
 {
     let mut p = pos;
     if byte(bytes, p)? == b'\\'
@@ -133,7 +133,7 @@ fn name_string(bytes: &[u8], pos: usize) -> Option<(usize, Option<[u8; 4]>)>
 /// The integer data object at `pos`: `ZeroOp`, `OneOp`, `OnesOp`, or a
 /// byte, word, dword or qword after its prefix (0x0A, 0x0B, 0x0C, 0x0E). Its
 /// value and size.
-fn integer(bytes: &[u8], pos: usize) -> Option<(u64, usize)>
+pub(super) fn integer(bytes: &[u8], pos: usize) -> Option<(u64, usize)>
 {
     let at = pos.checked_add(1)?;
     match byte(bytes, pos)?
@@ -172,7 +172,7 @@ fn string(bytes: &[u8], pos: usize) -> Option<(&[u8], usize)>
 /// The size of the data object at `pos`: an integer, a string, a `Buffer`
 /// (0x11), `Package` (0x12) or `VarPackage` (0x13) sized by its
 /// `PkgLength`, or `RevisionOp` (0x5B 0x30).
-fn data_object_len(bytes: &[u8], pos: usize) -> Option<usize>
+pub(super) fn data_object_len(bytes: &[u8], pos: usize) -> Option<usize>
 {
     if let Some((_, size)) = integer(bytes, pos)
     {
@@ -189,7 +189,7 @@ fn data_object_len(bytes: &[u8], pos: usize) -> Option<usize>
 
 /// An identifier as the property reads it: 1 to 16 bytes of `!` to `~`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Ident
+pub(super) struct Ident
 {
     bytes: [u8; 16],
     len: usize,
@@ -198,7 +198,7 @@ struct Ident
 impl Ident
 {
     /// `text` as an identifier, if it is one.
-    fn new(text: &[u8]) -> Option<Self>
+    pub(super) fn new(text: &[u8]) -> Option<Self>
     {
         if text.is_empty() || text.len() > 16 || !text.iter().all(|b| (0x21..=0x7E).contains(b))
         {
@@ -213,7 +213,7 @@ impl Ident
     }
 
     /// Whether the decoder's `id` is this identifier.
-    fn is(&self, id: &Id) -> bool
+    pub(super) fn is(&self, id: &Id) -> bool
     {
         self.bytes.get(..self.len) == Some(id.as_bytes())
     }
@@ -345,14 +345,14 @@ pub(crate) fn term_holds(bytes: &[u8], pos: usize) -> Option<Term>
 /// A device as the property collects it; `crs` is the range of its `_CRS`
 /// byte list in the bytes the walk reads.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Device
+pub(super) struct Device
 {
-    hid: Option<Ident>,
-    cids: [Option<Ident>; MAX_CIDS],
-    uid: Option<u64>,
-    crs: Option<(usize, usize)>,
-    sta: Option<u64>,
-    dynamic: bool,
+    pub(super) hid: Option<Ident>,
+    pub(super) cids: [Option<Ident>; MAX_CIDS],
+    pub(super) uid: Option<u64>,
+    pub(super) crs: Option<(usize, usize)>,
+    pub(super) sta: Option<u64>,
+    pub(super) dynamic: bool,
 }
 
 /// Record `Name(name, value)`, its value the data object at `value` of the
@@ -361,7 +361,7 @@ struct Device
 /// the first with the IDs among its elements; a `_UID` that is an integer
 /// replaces the last; a `_CRS` is the byte list of a `Buffer` (0x11), cut to
 /// its size integer, or none; a `_STA` is its integer, or none.
-fn record(bytes: &[u8], d: &mut Device, name: [u8; 4], value: usize)
+pub(super) fn record(bytes: &[u8], d: &mut Device, name: [u8; 4], value: usize)
 {
     match &name
     {
@@ -453,7 +453,7 @@ fn reported(d: &Device) -> bool
 
 /// The decoder's form of the property's device `d`, its `_CRS` a range of
 /// `table`.
-fn collect_of<'a>(table: &'a [u8], d: &Device) -> Collect<'a>
+pub(super) fn collect_of<'a>(table: &'a [u8], d: &Device) -> Collect<'a>
 {
     let id = |i: Option<Ident>| i.and_then(|i| Id::new(i.bytes.get(..i.len)?));
     Collect {
@@ -468,7 +468,7 @@ fn collect_of<'a>(table: &'a [u8], d: &Device) -> Collect<'a>
 
 /// Whether the decoder's collected device `c` is the property's `d`, its
 /// `_CRS` the same range of `bytes`.
-fn same(bytes: &[u8], c: &Collect<'_>, d: &Device) -> bool
+pub(super) fn same(bytes: &[u8], c: &Collect<'_>, d: &Device) -> bool
 {
     let ids = |got: Option<Id>, want: Option<Ident>| match (got, want)
     {
@@ -485,7 +485,7 @@ fn same(bytes: &[u8], c: &Collect<'_>, d: &Device) -> bool
 }
 
 /// The range of `part`, a slice of `bytes`, in `bytes`.
-fn range_of(bytes: &[u8], part: &[u8]) -> (usize, usize)
+pub(super) fn range_of(bytes: &[u8], part: &[u8]) -> (usize, usize)
 {
     let start = part.as_ptr().addr().wrapping_sub(bytes.as_ptr().addr());
     (start, start.wrapping_add(part.len()))
@@ -503,7 +503,7 @@ pub(crate) enum Prior
 
 /// The decoder's and the property's forms of the device `into`, its `_CRS`
 /// an empty range at the start of `bytes`.
-fn device_of(bytes: &[u8], into: Prior) -> (Collect<'_>, Device)
+pub(super) fn device_of(bytes: &[u8], into: Prior) -> (Collect<'_>, Device)
 {
     if into == Prior::Empty
     {
@@ -821,10 +821,10 @@ pub(crate) fn walk_holds(input: &[u8]) -> Vec<&[u8]>
 
 /// The resources reported, in order, at most [`MAX_CRS_RESOURCES`].
 #[derive(Debug, Default, PartialEq, Eq)]
-struct Reported
+pub(super) struct Reported
 {
-    resources: [Option<CrsResource>; MAX_CRS_RESOURCES],
-    count: usize,
+    pub(super) resources: [Option<CrsResource>; MAX_CRS_RESOURCES],
+    pub(super) count: usize,
 }
 
 impl Reported
@@ -972,7 +972,7 @@ fn descriptor(key: u8, body: &[u8], out: &mut Reported) -> bool
 /// a large one (tag bit 7 set: kind in bits 6:0, a `u16` body length after
 /// it), through [`descriptor`]. The template ends at its End Tag (small kind
 /// 0xF), at a descriptor that runs past it, at its last byte, or at the bound.
-fn template(crs: &[u8]) -> Reported
+pub(super) fn template(crs: &[u8]) -> Reported
 {
     let mut out = Reported::default();
     let mut pos = 0usize;

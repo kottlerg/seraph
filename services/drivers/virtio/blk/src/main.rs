@@ -647,10 +647,18 @@ fn start_isr_thread(
                 || {
                     let _ = syscall::notification_send(completion, 1);
                 },
+                isr_first_delivery,
                 isr_diag,
             )
         })
         .is_ok()
+}
+
+/// First-delivery hook of the interrupt-service loop: one line at its wired
+/// line's first delivery.
+fn isr_first_delivery()
+{
+    std::os::seraph::log!("interrupt: first delivery on the wired line");
 }
 
 /// Diagnostic hook of the interrupt-service loop's `RecvGuard`: one line at

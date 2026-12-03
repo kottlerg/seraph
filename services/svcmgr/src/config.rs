@@ -25,7 +25,7 @@
 use std::fs;
 use std::io;
 use std::os::seraph::fs::DirEntryExt;
-use std::os::seraph::{VerifiedData, VerifiedRole, log, namespace_lookup_file, read_verified};
+use std::os::seraph::{VerifiedData, VerifiedRole, namespace_lookup_file, read_verified};
 
 use objsig::{INDEX_NAME, Index};
 
@@ -93,7 +93,7 @@ impl IndexedDir
             .is_ok_and(|index| index.matches_digest(name.as_bytes(), data.body_digest()));
         if !matches
         {
-            log!(
+            crate::log!(
                 warn: "{}/{name}: its body is not the one the directory's index was signed with; refused",
                 self.dir
             );
@@ -111,7 +111,7 @@ impl IndexedDir
             Ok(entries) => entries,
             Err(e) =>
             {
-                log!(warn: "cannot list {}: {:?}", self.dir, e.kind());
+                crate::log!(warn: "cannot list {}: {:?}", self.dir, e.kind());
                 return;
             }
         };
@@ -127,7 +127,7 @@ impl IndexedDir
             {
                 continue;
             }
-            log!(
+            crate::log!(
                 warn: "{}/{}: not named by the directory's index; not read",
                 self.dir,
                 String::from_utf8_lossy(name)

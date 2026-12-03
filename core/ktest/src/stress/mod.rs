@@ -38,6 +38,7 @@ mod mutual_stop;
 mod priority_dealloc_race;
 mod recv_thread_delete_call;
 mod reply_caller_delete;
+mod reply_pair_delete;
 mod retype_concurrent;
 mod sleep_list_wide;
 mod split_delete_race;
@@ -224,6 +225,7 @@ pub fn run_all(ctx: &TestContext)
     );
     run_integration_test!("stress::stop_source_delete", stop_source_delete::run(ctx));
     run_integration_test!("stress::reply_caller_delete", reply_caller_delete::run(ctx));
+    run_integration_test!("stress::reply_pair_delete", reply_pair_delete::run(ctx));
     run_integration_test!(
         "stress::recv_thread_delete_call",
         recv_thread_delete_call::run(ctx)

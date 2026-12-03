@@ -194,9 +194,10 @@ and then acknowledges the line
 client has a request in flight, and reads the UART again before it sleeps. On x86-64 the mode is
 0, edge-triggered and active-high (COM1 is ISA IRQ 4, which no MADT override reroutes): a cause
 the UART raises while the line is masked brings no new edge, and the read after the
-acknowledgement finds it. On riscv64 the SPCR names an APLIC source, which devmgr gives
-level-triggered and active-high: the kernel programs the source Level1 and pends it again at the
-acknowledgement while the UART still asserts it.
+acknowledgement finds it. On riscv64 the SPCR names an interrupt id, its APLIC domain's first id
+plus its source ([abi/boot-protocol/README.md](../../../abi/boot-protocol/README.md) § riscv64
+Interrupt Ids), which devmgr gives level-triggered and active-high: the kernel programs the source
+Level1 and pends it again at the acknowledgement while the UART still asserts it.
 
 A client of `SERIAL_REGISTER_RX_NOTIFY` waits on its notification with a bounded timeout (the
 terminal uses 20 ms), which is also how it polls a driver without the line.

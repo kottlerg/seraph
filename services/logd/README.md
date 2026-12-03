@@ -213,11 +213,12 @@ under its sender's name, the first after the restart included
 
 ## Out of scope
 
-Disk persistence with rotation and a network syslog sink are external sinks, processes that follow
-logd's history; logd itself holds no file system and no network stack. Their interface, with
-the per-sink settings and the record's RFC 5424 mapping, is designed in
-[`docs/sinks.md`](docs/sinks.md): logd's side of it, the query, follow and control interface, is
-built (#1494), the disk sink is built (#1496), and the network sink is design intent (#1499).
+Disk persistence with rotation (the service logdisk, [`services/logdisk/`](../logdisk/README.md))
+and a network syslog sink are external sinks, processes that follow logd's history; logd itself
+holds no file system and no network stack. Their interface, with the per-sink settings and the
+record's RFC 5424 mapping, is designed in [`docs/sinks.md`](docs/sinks.md): logd's side of it, the
+query, follow and control interface, is built (#1494), the disk sink is built (#1496), and the
+network sink is design intent (#1499).
 
 ## Source Layout
 

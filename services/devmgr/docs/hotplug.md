@@ -253,7 +253,8 @@ programmed, so the hot-added one shares lines as a boot function at its place wo
 wired line when devmgr holds no PIC-model table for the bridge or the table does not route the
 pin; it is then given message-signaled vectors where its driver's declaration takes them, and a
 driver that requires an interrupt it cannot be given that way is refused, logged. On riscv64 the
-line is the `virt` swizzle onto the APLIC sources 32 to 35.
+line is the one the firmware's static routes give the pin and device number its interrupt reaches
+the root bus with ([pci-enumeration.md](pci-enumeration.md) § Per-Device Capability Creation).
 
 ### Removal
 

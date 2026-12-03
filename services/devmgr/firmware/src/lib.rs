@@ -74,6 +74,7 @@ pub mod records;
 pub mod resource;
 pub mod restart;
 pub mod rimt;
+pub mod root_routes;
 pub mod roster;
 pub mod scan;
 pub mod served;

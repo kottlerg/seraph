@@ -18,8 +18,5 @@ doctest = false
 ipc = { path = "../ipc" }
 syscall = { path = "../syscall" }
 
-[package.metadata.seraph]
-log-lint = true
-
 [lints]
 workspace = true

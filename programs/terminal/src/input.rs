@@ -45,7 +45,7 @@ fn after_failure(device: &Device, held: Driver, what: &str, logged: &mut Option<
     {
         *logged = Some(held.generation);
         std::os::seraph::log!(
-            warn: "terminal: {what} failed on the driver at ordinal {}; waiting for another",
+            warn: "{what} failed on driver ordinal {}",
             held.ordinal
         );
     }
@@ -60,7 +60,7 @@ pub fn keyboard_loop(device: &Device, first: Driver, tx: &Sender<Msg>)
     let ipc_buf = std::os::seraph::current_ipc_buf();
     if ipc_buf.is_null()
     {
-        std::os::seraph::log!(error: "terminal: keyboard thread has no IPC buffer");
+        std::os::seraph::log!(error: "keyboard thread has no IPC buffer");
         return;
     }
     let mut driver = first;
@@ -115,7 +115,7 @@ pub fn serial_loop(device: &Device, first: Driver, tx: &Sender<Msg>)
     let ipc_buf = std::os::seraph::current_ipc_buf();
     if ipc_buf.is_null()
     {
-        std::os::seraph::log!(error: "terminal: serial RX thread has no IPC buffer");
+        std::os::seraph::log!(error: "serial RX thread has no IPC buffer");
         return;
     }
 
@@ -127,7 +127,7 @@ pub fn serial_loop(device: &Device, first: Driver, tx: &Sender<Msg>)
         })
     else
     {
-        std::os::seraph::log!(error: "terminal: serial RX notification create failed");
+        std::os::seraph::log!(error: "serial RX notification create failed");
         return;
     };
     let mut driver = first;

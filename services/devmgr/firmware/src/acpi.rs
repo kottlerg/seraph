@@ -617,6 +617,92 @@ pub fn madt_interrupt_controllers(
     Some(madt_header_window(madt_bytes).into_iter().chain(windows))
 }
 
+/// Whether the MADT structure of type `kind` and length `len` at `at` is an
+/// APLIC structure (ACPI 6.5 § 5.2.12.21) the bootloader hands the kernel as
+/// a domain: at least its 36 bytes, with a non-zero base.
+pub(crate) fn madt_aplic(madt_bytes: &[u8], kind: u8, at: usize, len: usize) -> bool
+{
+    kind == MADT_TYPE_APLIC
+        && len >= MADT_RISCV_WINDOW_LEN
+        && read_u64(madt_bytes, at.saturating_add(24)) != 0
+}
+
+/// Whether the MADT names an APLIC the bootloader hands the kernel
+/// ([`madt_aplic`]). The riscv64 interrupt ids are then the MADT's, each
+/// domain's first id its structure's Global System Interrupt Base, and a line
+/// the Device Tree names has no id by the Device Tree's rule
+/// (`abi/boot-protocol/README.md` § riscv64 Interrupt Ids).
+///
+/// `false` for a table that is not a MADT; the walk ends at a malformed
+/// structure, as `madt_structures` does.
+#[must_use]
+pub fn madt_names_aplic(madt_bytes: &[u8]) -> bool
+{
+    madt_structures(madt_bytes).is_some_and(|mut structures| {
+        structures.any(|(kind, at, len)| madt_aplic(madt_bytes, kind, at, len))
+    })
+}
+
+/// Whether `header`, the bytes at the address an RSDP gives for its XSDT,
+/// begin a table the bootloader walks as the XSDT (`Acpi::new` in
+/// `core/boot/src/tables.rs`): signed `XSDT`, with a length that covers its
+/// header. `None` for fewer bytes than a header, which do not tell.
+#[must_use]
+pub fn names_xsdt(header: &[u8]) -> Option<bool>
+{
+    (header.len() >= firmware_tables::acpi::SDT_HDR_LEN).then(|| {
+        firmware_tables::acpi::sdt_signature(header) == *b"XSDT"
+            && firmware_tables::acpi::sdt_length(header).is_some()
+    })
+}
+
+/// Whether `table`, the bytes read of an ACPI table, hold the whole length its
+/// header states. A read clamped at the end of its region ([`table_window`])
+/// gives fewer, which a reader that must not take a cut table for a whole one
+/// checks with this. `false` for bytes with no readable header.
+#[must_use]
+pub fn table_whole(table: &[u8]) -> bool
+{
+    firmware_tables::acpi::sdt_length(table)
+        .is_some_and(|len| usize::try_from(len).is_ok_and(|len| table.len() >= len))
+}
+
+/// Where the XSDT lists the first table of a signature ([`first_listed`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Listed<T>
+{
+    /// The table, at the entry the XSDT lists it in.
+    At(T),
+    /// The XSDT lists no such table.
+    Absent,
+    /// An entry whose header cannot be read comes before any such table, so
+    /// it may be the table.
+    Unreadable,
+}
+
+/// The first XSDT entry whose signature is `sig`, from `entries` in XSDT
+/// order, each its table and its signature (`None` for a header that cannot
+/// be read). A reader that must not take a failed read for an absent table
+/// gets [`Listed::Unreadable`] there; `entries` is read no further than the
+/// first match.
+pub fn first_listed<T>(
+    entries: impl IntoIterator<Item = (T, Option<[u8; 4]>)>,
+    sig: [u8; 4],
+) -> Listed<T>
+{
+    for (table, signature) in entries
+    {
+        match signature
+        {
+            Some(s) if s == sig => return Listed::At(table),
+            Some(_) =>
+            {}
+            None => return Listed::Unreadable,
+        }
+    }
+    Listed::Absent
+}
+
 /// The I/O APIC of `io_apics` that delivers `gsi`: the one with the highest
 /// GSI base at or below it, since each I/O APIC delivers a contiguous run of
 /// GSIs from its base, and the runs do not overlap. `None` when every base
@@ -969,6 +1055,89 @@ mod tests
             madt_controller_window(&table, MADT_TYPE_IO_APIC, at, 12),
             None
         );
+    }
+
+    // Defect caught: devmgr taking an XSDT clamped at its region's end for the
+    // whole table, and missing an MADT listed past the clamp.
+    #[test]
+    fn table_whole_only_for_every_byte_the_header_states()
+    {
+        let xsdt = sdt(*b"XSDT", 52);
+        assert!(table_whole(&xsdt));
+        assert!(!table_whole(&xsdt[..44]));
+        assert!(!table_whole(&xsdt[..20]));
+        let mut short = sdt(*b"XSDT", 36);
+        short[4..8].copy_from_slice(&20u32.to_le_bytes());
+        assert!(!table_whole(&short));
+    }
+
+    // Defect caught: devmgr taking an RSDP that names no table the bootloader
+    // walks as the XSDT for one it could not read, and giving no PCI line on
+    // a machine whose APLIC domains the Device Tree numbered.
+    #[test]
+    fn names_xsdt_only_for_a_table_the_bootloader_walks()
+    {
+        assert_eq!(names_xsdt(&sdt(*b"XSDT", 36)), Some(true));
+        assert_eq!(names_xsdt(&sdt(*b"XSDT", 52)[..36]), Some(true));
+        assert_eq!(names_xsdt(&sdt(*b"RSDT", 36)), Some(false));
+        let mut short = sdt(*b"XSDT", 36);
+        short[4..8].copy_from_slice(&20u32.to_le_bytes());
+        assert_eq!(names_xsdt(&short), Some(false));
+        assert_eq!(names_xsdt(&sdt(*b"XSDT", 36)[..20]), None);
+    }
+
+    // Defect caught: devmgr taking an XSDT entry it could not read for the
+    // absence of the MADT, and numbering a Device Tree's PCI lines by the
+    // Device Tree's rule on a machine whose MADT numbered the APLIC domains.
+    #[test]
+    fn first_listed_takes_no_unread_entry_for_an_absent_table()
+    {
+        let apic = Some(*b"APIC");
+        let facp = Some(*b"FACP");
+        assert_eq!(
+            first_listed([(1, facp), (2, apic), (3, None)], *b"APIC"),
+            Listed::At(2)
+        );
+        assert_eq!(
+            first_listed([(1, facp), (2, facp)], *b"APIC"),
+            Listed::Absent
+        );
+        assert_eq!(first_listed::<u32>([], *b"APIC"), Listed::Absent);
+        assert_eq!(
+            first_listed([(1, None), (2, apic)], *b"APIC"),
+            Listed::Unreadable
+        );
+        assert_eq!(
+            first_listed([(1, facp), (2, None)], *b"APIC"),
+            Listed::Unreadable
+        );
+    }
+
+    // Defect caught: devmgr numbering a Device Tree's PCI lines by the Device
+    // Tree's rule on a machine whose MADT numbered the APLIC domains.
+    #[test]
+    fn madt_names_aplic_only_for_a_domain_the_bootloader_takes()
+    {
+        let aplic = |base: u64, len: u8| {
+            let mut s = [0u8; MADT_RISCV_WINDOW_LEN];
+            s[0] = MADT_TYPE_APLIC;
+            s[1] = len;
+            s[24..32].copy_from_slice(&base.to_le_bytes());
+            s
+        };
+        let io_apic = [MADT_TYPE_IO_APIC, 12, 0, 0, 0, 0, 0xC0, 0xFE, 0, 0, 0, 0];
+        assert!(madt_names_aplic(&madt(&[&io_apic, &aplic(0xD00_0000, 36)])));
+        assert!(!madt_names_aplic(&madt(&[&io_apic, &aplic(0, 36)])));
+        assert!(!madt_names_aplic(&madt(&[&io_apic])));
+        // A structure shorter than its 36 bytes is no domain, and a malformed
+        // one (a length under 2) ends the walk before a later APLIC.
+        assert!(!madt_names_aplic(&madt(&[&aplic(0xD00_0000, 20)[..20]])));
+        let malformed = [MADT_TYPE_IO_APIC, 0];
+        assert!(!madt_names_aplic(&madt(&[
+            &malformed,
+            &aplic(0xD00_0000, 36)
+        ])));
+        assert!(!madt_names_aplic(&sdt(*b"FACP", 64)));
     }
 
     #[test]

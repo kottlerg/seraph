@@ -94,3 +94,5 @@ ubench.shmem_ring bytes=64 wrap=no cpus=4 band=80.52
 ubench.shmem_ring bytes=64 wrap=yes cpus=4 band=80.08
 ubench.shmem_ring bytes=65536 wrap=no cpus=4 band=96.29
 ubench.shmem_ring bytes=65536 wrap=yes cpus=4 band=123.85
+ubench.tlb_reach mib=256 cpus=4 band=782.14
+ubench.tlb_reach mib=4 cpus=4 band=156.04

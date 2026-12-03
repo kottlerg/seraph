@@ -43,7 +43,8 @@ services/ubench/
 └── src/
     ├── main.rs            # Seeds, the pin, the benchmark sequence, the marker, power-off
     ├── harness.rs         # The pin, the CPU count, the counter calibration, the result and
-    │                      #   SKIP lines, the start of a thread count's workers
+    │                      #   SKIP lines, the start of a thread count's workers, the
+    │                      #   process's memory charge
     ├── ipc_rt.rs          # ipc_rt: call and reply with a server thread on the same CPU
     ├── fault.rs           # fault_fill and fault_scaling: demand faults and grants
     ├── cow_fault.rs       # cow_fault: copy-on-write breaks of a memory object's pages
@@ -52,7 +53,8 @@ services/ubench/
     ├── console.rs         # console_write: FB_WRITE_BYTES to the framebuffer driver
     ├── fsbench.rs         # fsbench: /tests/fixtures/programs/fsbench at its full counts
     ├── empty_window.rs    # empty_window: two counter reads with nothing between them
-    └── fault_rate.rs      # fault_rate: one faulting process per CPU, timed from CPU 0
+    ├── fault_rate.rs      # fault_rate: one faulting process per CPU, timed from CPU 0
+    └── tlb_reach.rs       # tlb_reach: dependent reads in a demand region, 4 MiB and 256 MiB
 ```
 
 ---
@@ -78,6 +80,7 @@ iterations before its timed ones.
 | `fsbench` | — | [`/tests/fixtures/programs/fsbench`](../fixtures/fsbench/README.md) spawned with no iteration count, its full benchmark, which logs its own `fsbench.read`, `fsbench.write` and `fsbench.open` lines | as fsbench's |
 | `empty_window` | — | Two counter reads with nothing between them: the offset every other line includes ([docs/testing.md § Benchmarks](../../docs/testing.md#benchmarks-bench-cell)) | 1024, after 64 |
 | `fault_rate` | `procs=1\|2\|4\|8 pages=16` | A window in which k processes, process i pinned to CPU i, each take the first store into 16 chunks of a region of its own, `DEMAND_CHUNK_PAGES` pages each, so that memmgr backs `window_ops=` 16·k chunks. Each process is [`program-modes faultstorm`](../fixtures/program-modes/README.md#faultstorm) in `touch`; between two windows each replaces its region with a fresh one, untimed. ubench's thread times the window from CPU 0 (below). A count above the CPUs online logs a SKIP line | 16 per count, after a calibration and 2 |
+| `tlb_reach` | `mib=4\|256` | 4096 dependent 8-byte reads (`accesses=`) in one demand region of 256 MiB, each read's word holding the address of the next: a chase round one random cycle (Sattolo's shuffle, fixed seed) through 65536 words, one per cache line. `mib=256` puts each word in a page of its own; `mib=4` packs 64 into each of the region's first 1024 pages. Both read the same 4 MiB of lines in the same order | 64 per case, after 16 (one lap of the cycle) |
 
 The `fault` line of `fault_fill` carries two extras, read outside the timed window from ubench's
 own charge, `QUERY_MEMORY_USAGE` before and after each store: `faults=`, the timed stores memmgr
@@ -143,8 +146,35 @@ line all of whose windows were left out is the benchmark's FAIL line. Each line'
 `window_ops=`, the chunks a window backs; `clock_stopped=`; `window_us=`, the mean elapsed
 microseconds of a timed window, over every one; and `faults_per_s=`, `window_ops=` per `window_us=`
 in chunks per second, the rate whose ratio between 8 CPUs and 1 judges memmgr's fault path's
-scaling. The line at one CPU gates like every other; the lines at more report. It runs last, so that
-its processes' deaths and the pages memmgr reclaims from them fall in no other benchmark's windows.
+scaling. The line at one CPU gates like every other; the lines at more report. It runs after every
+benchmark but `tlb_reach`, so that its processes' deaths and the pages memmgr reclaims from them
+fall in no other benchmark's windows: memmgr serves that reclaim before the faults that back
+`tlb_reach`'s region, which precede its first window.
+
+`tlb_reach` measures what a read costs as the pages it reaches outgrow the TLBs, on the demand
+path a process's own memory takes (`register_demand_paged`), the path that large pages for
+userspace change (#44). Its two cases read the same words, one per cache line, in the same order,
+and differ only in how many pages those words spread over: 65536 at `mib=256`, past every level of
+a TLB of 4 KiB pages, and 1024 at `mib=4`, within a second-level TLB. The data the reads touch and
+the instructions are the same in both, so `mib=256` less `mib=4` in one host-mode run is the
+translation's cost alone: the walks and the page-table lines they read. With no hardware event
+counter on a line ([shared/bench/README.md § Event
+counters](../../shared/bench/README.md#event-counters)) that difference is how the cost is read.
+Under icount both cases count the same instructions, and their lines guard the loop and the absence
+of a fault in it. Each read takes its address from the one before it, so no two walks overlap and
+no prefetcher predicts the next line. The windows run whole laps of the cycle, so the chase ends at
+its first word, which the case checks after its last window.
+
+Before its windows the benchmark backs every page of the region by a store, so no timed read
+faults, and it holds the region resident: memmgr sweeps, harvests and evicts only while its
+pressure level reads `LOW` or `CRITICAL` ([memmgr Memory Pool §
+Eviction](../memmgr/docs/memory-pool.md#eviction)). A level other than `NORMAL` once the region is
+backed logs a SKIP line naming the level, and a case whose resident or swapped pages
+(`QUERY_MEMORY_USAGE`) moved across its windows, or after which the level no longer reads
+`NORMAL`, fails. A boot at `cargo xtask run`'s default 512 MiB, the bench cell's, holds the region
+at `NORMAL`; a smaller one may log the SKIP line, after which the bench cell fails on the
+baselines no run measured. It runs last, so that its region's release falls in no other
+benchmark's windows.
 
 ---
 
@@ -177,7 +207,8 @@ logs one of:
   (`pipeline` and `fault_rate` have no floor: each reports the windows that counted, however few,
   and fails when none did, § Benchmarks);
 - `bench <name> SKIP (<why>)` for a case the boot cannot run (a thread or process count above the
-  CPUs online, or no framebuffer), beside the lines of the cases it ran;
+  CPUs online, no framebuffer, or a pressure level other than `NORMAL` once `tlb_reach`'s region
+  is backed), beside the lines of the cases it ran;
 - `bench <name> FAIL (<why>)` when the benchmark failed: a failed call, a reply of the wrong size,
   data that did not round-trip, an unsuccessful exit of fsbench or of a `fault_rate` process, or a
   result line longer than `LOG_LINE_BYTES` (256), the longest line logd carries whole

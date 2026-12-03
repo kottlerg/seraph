@@ -33,6 +33,7 @@ pub mod death_tag;
 pub mod drivers_dir;
 pub mod memory_wait;
 pub mod parse;
+pub mod serial_clients;
 pub mod stop;
 
 pub use death_tag::DeathTag;

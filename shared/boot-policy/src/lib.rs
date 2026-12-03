@@ -18,9 +18,8 @@
 //! with no `=`, an unknown key, a value its key does not take, and a key set
 //! twice each refuse it ([`Error`]). A consumer that is handed no policy, or
 //! one that does not parse, applies [`Policy::FAIL_CLOSED`], every
-//! requirement on: the bundle container is not signed, so a requirement that
-//! held only while its file was present would be turned off by deleting the
-//! entry.
+//! requirement on: a requirement that held only while its file was present
+//! would be turned off by a bundle without the entry.
 //!
 //! The policy is a signed object (docs/signing.md): the settings are its
 //! body, which [`parse_module`] takes through the parse-only `objsig::split`,

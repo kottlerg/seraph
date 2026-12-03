@@ -9,8 +9,9 @@
 //! Every object is signed once, in the sysroot, under its install path and the
 //! roles it may be loaded in ([`sign_sysroot`]): the kernel, every ELF image
 //! under `services/`, `programs/` and `tests/`, the data files, the
-//! configuration files with the index of each of their directories, and every
-//! other file a bundle list names. [`crate::disk::create_disk_image`] signs the sysroot as
+//! configuration files with the index of each of their directories, every
+//! other file a bundle list names, and, last, the index of the bundle a pack
+//! composes. [`crate::disk::create_disk_image`] signs the sysroot as
 //! it packs ([`sign_for_harness`]), before [`crate::esp`] composes the ESP,
 //! which copies installed files and signs nothing. A signed object is its body and a trailer of one record
 //! ([`Signer::sign`]), which [`objsig::verify`] accepts under the build's
@@ -32,7 +33,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use objsig::attrs::Attributes;
-use objsig::{Expectation, KeyId, ParseError, RecordSpec, Role, RoleSet, TrustStore};
+use objsig::{Expectation, KeyId, Names, ParseError, RecordSpec, Role, RoleSet, TrustStore};
 
 use crate::arch::Arch;
 use crate::bundle::Harness;
@@ -794,7 +795,60 @@ pub fn sign_sysroot(
         };
         count(signer.sign_file(&path, RoleSet::of(&[role]), name)?);
     }
+    count(write_bundle_index(ctx, signer, arch, harness)?);
     Ok((total, changed))
+}
+
+/// Write the bundle's index for a pack of `arch` that composes the bundle
+/// of `harness` (docs/signing.md § Which Stage Verifies What): a line for
+/// `init` and for each install path `harness`'s list names
+/// (`crate::bundle::read_list`), each with the SHA-512 of the body of the
+/// installed object, signed in the configuration role under its install path
+/// `crate::bundle::INDEX_NAME`; returns whether its bytes changed. Run after
+/// every other object is signed, so each line holds the body the bundle
+/// carries. A file the list names that the sysroot does not install has no
+/// line, and the compose of the bundle refuses it.
+///
+/// # Errors
+///
+/// On an I/O failure and the errors of `crate::bundle::read_list`,
+/// `crate::bundle::index_body_of` and [`Signer::sign`].
+fn write_bundle_index(
+    ctx: &BuildContext,
+    signer: &Signer,
+    arch: Arch,
+    harness: Harness,
+) -> Result<bool>
+{
+    let list = crate::bundle::read_list(ctx, arch, harness)?;
+    let named = std::iter::once((INIT_SLOT, &list.init))
+        .chain(list.entries.iter().map(|path| (path.as_str(), path)));
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    for (name, install) in named
+    {
+        let path = ctx.sysroot.join(install.trim_start_matches('/'));
+        match fs::read(&path)
+        {
+            Ok(object) => entries.push((name.to_owned(), object)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound =>
+            {}
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+    let install = crate::bundle::INDEX_NAME;
+    let path = ctx.sysroot.join(install.trim_start_matches('/'));
+    if let Some(parent) = path.parent()
+    {
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let object = signer
+        .sign(
+            &crate::bundle::index_body_of(&entries)?,
+            RoleSet::of(&[Role::Configuration]),
+            install,
+        )
+        .with_context(|| format!("signing {}", path.display()))?;
+    write_if_changed(&path, &object)
 }
 
 /// Sign every file of each directory of [`CONFIG_TREES`] in `ctx`'s sysroot
@@ -1026,13 +1080,24 @@ pub fn index_entries(dir: &Path, names: &[String]) -> Result<Vec<IndexEntry>>
         .collect()
 }
 
-/// The body of the index of `entries`, which are sorted by name
-/// ([`config_files`]).
+/// The body of the index of a directory of `entries`, which are sorted by
+/// name ([`config_files`]).
 ///
 /// # Errors
 ///
 /// When `objsig::index::encode` refuses them.
 pub fn index_body(entries: &[IndexEntry]) -> Result<Vec<u8>>
+{
+    index_body_as(entries, Names::Directory)
+}
+
+/// The body of the index of `entries`, which are sorted by name, under the
+/// names rule `names` (`objsig::index::Names`).
+///
+/// # Errors
+///
+/// When `objsig::index::encode_as` refuses them.
+pub fn index_body_as(entries: &[IndexEntry], names: Names) -> Result<Vec<u8>>
 {
     let entries: Vec<objsig::index::Entry<'_>> = entries
         .iter()
@@ -1041,10 +1106,10 @@ pub fn index_body(entries: &[IndexEntry]) -> Result<Vec<u8>>
             digest: *digest,
         })
         .collect();
-    let refused = |e| err!("encoding a directory index ({e:?})");
+    let refused = |e| err!("encoding an index ({e:?})");
     let mut body =
         vec![0u8; objsig::index::encoded_len(&entries).context("an index longer than usize")?];
-    objsig::index::encode(&entries, &mut body).map_err(refused)?;
+    objsig::index::encode_as(&entries, &mut body, names).map_err(refused)?;
     Ok(body)
 }
 
@@ -1077,17 +1142,29 @@ fn write_index(signer: &Signer, path: &Path, install: &str, entries: &[IndexEntr
         entries.len(),
         object.len()
     );
+    write_if_changed(path, &object)
+}
+
+/// Write `object` at `path` unless the file already holds it; returns
+/// whether its bytes changed.
+///
+/// # Errors
+///
+/// On an I/O failure.
+fn write_if_changed(path: &Path, object: &[u8]) -> Result<bool>
+{
     if fs::read(path).is_ok_and(|held| held == object)
     {
         return Ok(false);
     }
-    fs::write(path, &object).with_context(|| format!("writing {}", path.display()))?;
+    fs::write(path, object).with_context(|| format!("writing {}", path.display()))?;
     Ok(true)
 }
 
 /// The sysroot paths of the index of each directory of [`CONFIG_TREES`] and
-/// [`DRIVER_TREES`], which every pack writes: the rootfs mirror's prune
-/// keeps them.
+/// [`DRIVER_TREES`], and of the bundle's index
+/// ([`crate::bundle::INDEX_NAME`]), which every pack writes: the rootfs
+/// mirror's prune keeps them.
 pub fn signed_indexes(sysroot: &Path) -> Vec<PathBuf>
 {
     CONFIG_TREES
@@ -1095,6 +1172,9 @@ pub fn signed_indexes(sysroot: &Path) -> Vec<PathBuf>
         .map(|(tree, _)| *tree)
         .chain(DRIVER_TREES.iter().copied())
         .map(|tree| sysroot.join(tree).join(INDEX_FILE))
+        .chain(std::iter::once(
+            sysroot.join(crate::bundle::INDEX_NAME.trim_start_matches('/')),
+        ))
         .collect()
 }
 
@@ -1695,6 +1775,34 @@ mod tests
         ),
     ];
 
+    /// Assert that the sysroot of `ctx` holds the bundle's index of
+    /// `harness`'s list for `arch`, signed in the configuration role under
+    /// its install path: `init` and each install path the list names that the
+    /// sysroot installs, each with the digest of its object's body.
+    fn bundle_index_holds(ctx: &BuildContext, signer: &Signer, arch: Arch, harness: Harness)
+    {
+        let object = fs::read(ctx.sysroot.join(&crate::bundle::INDEX_NAME[1..])).unwrap();
+        assert!(verifies(
+            signer,
+            &object,
+            Role::Configuration,
+            crate::bundle::INDEX_NAME
+        ));
+        let list = crate::bundle::read_list(ctx, arch, harness).unwrap();
+        let body = body_of(&object).unwrap().to_vec();
+        let parsed = objsig::Index::parse_as(&body, Names::Bundle).unwrap();
+        let named = std::iter::once((INIT_SLOT, &list.init))
+            .chain(list.entries.iter().map(|path| (path.as_str(), path)))
+            .filter_map(|(name, install)| {
+                let object = fs::read(ctx.sysroot.join(&install[1..])).ok()?;
+                let digest = objsig::index::body_digest(body_of(&object).unwrap());
+                assert!(parsed.matches_digest(name.as_bytes(), &digest), "{name}");
+                Some(name)
+            })
+            .count();
+        assert_eq!(parsed.len(), named);
+    }
+
     // Defect caught: an object left unsigned, signed under a name or a role
     // set its loader does not expect (a bundle entry without the boot-module
     // role, an object no list names with it, init under its path, ktest as
@@ -1733,9 +1841,10 @@ mod tests
         testing::install_lists(&ctx);
         let signer = signer(&root.join("keys"), arch);
 
-        // The images, ktest, the data files, and the drivers directory's
-        // index; the default image holds no test drivers directory.
-        let objects = images.len() + 1 + data.len() + 1;
+        // The images, ktest, the data files, the drivers directory's index,
+        // and the bundle's index; the default image holds no test drivers
+        // directory.
+        let objects = images.len() + 1 + data.len() + 2;
         assert_eq!(
             sign_sysroot(&ctx, &signer, arch, Harness::Init).unwrap(),
             (objects, objects)
@@ -1779,18 +1888,22 @@ mod tests
                 b"\x7fELF outside"
             );
         }
+        // The bundle's index names `init` and each entry of the init list
+        // the sysroot installs with its body, in the configuration role.
+        bundle_index_holds(&ctx, &signer, arch, Harness::Init);
         // A second pack of an unchanged sysroot changes no file.
         assert_eq!(
             sign_sysroot(&ctx, &signer, arch, Harness::Init).unwrap(),
             (objects, 0)
         );
-        // Under the ktest harness, ktest is signed init and nothing else
-        // changes; the ktest image holds no drivers directory, so its index
-        // is not written.
+        // Under the ktest harness, ktest is signed init and the bundle's
+        // index is the ktest bundle's, and nothing else changes; the ktest
+        // image holds no drivers directory, so its index is not written.
         assert_eq!(
             sign_sysroot(&ctx, &signer, arch, Harness::Ktest).unwrap(),
-            (objects - 1, 1)
+            (objects - 1, 2)
         );
+        bundle_index_holds(&ctx, &signer, arch, Harness::Ktest);
         let ktest = fs::read(ctx.sysroot.join("tests/ktest")).unwrap();
         assert!(verifies(&signer, &ktest, Role::Init, "init"));
         assert_eq!(objsig::split(&ktest).unwrap().body(), b"\x7fELF ktest");
@@ -1825,9 +1938,10 @@ mod tests
         testing::install_lists(&ctx);
         let signer = signer(&root.join("keys"), arch);
 
+        // The statement, and the bundle's index.
         assert_eq!(
             sign_sysroot(&ctx, &signer, arch, Harness::Init).unwrap(),
-            (1, 1)
+            (2, 2)
         );
         let object = fs::read(ctx.sysroot.join(&install[1..])).unwrap();
         let split = objsig::split(&object).unwrap();
@@ -1836,11 +1950,12 @@ mod tests
         assert_eq!(attrs.roles, RoleSet::of(&[Role::Configuration]));
         assert!(verifies(&signer, &object, Role::Configuration, install));
         assert!(!verifies(&signer, &object, Role::Data, install));
-        // With no statement, nothing is signed in its place.
+        // With no statement, nothing is signed in its place: the bundle's
+        // index alone, unchanged.
         fs::remove_file(ctx.sysroot.join(&install[1..])).unwrap();
         assert_eq!(
             sign_sysroot(&ctx, &signer, arch, Harness::Init).unwrap(),
-            (0, 0)
+            (1, 0)
         );
         let _ = fs::remove_dir_all(&root);
     }

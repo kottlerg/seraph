@@ -1438,9 +1438,10 @@ value_enum! {
         /// reset that follows it, and none after an orderly end.
         PstoreLogd,
         /// Each signature verifier refuses a tampered kernel, a tampered bundle
-        /// entry, a bundle without its boot-time policy or with one signed by a
-        /// key not trusted for configuration, a revoked key, and tampered,
-        /// wrong-role and foreign-signed rootfs images.
+        /// entry, a bundle entry its signed index does not name or holds with
+        /// another body, a bundle without its boot-time policy or with one
+        /// signed by a key not trusted for configuration, a revoked key, and
+        /// tampered, wrong-role and foreign-signed rootfs images.
         Signing,
         /// With the boot policy requiring DMA confinement, devmgr gives no
         /// driver to a device no IOMMU unit confines, and the boot set runs

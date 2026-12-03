@@ -617,18 +617,20 @@ path: `/config/bundle/init.x86_64.list` or `init.riscv64.list` for `init`, and
 `/config/bundle/ktest.list` for `ktest`, installed from
 [`rootfs/config/bundle/`](../rootfs/config/bundle/). A list holds one `init <path>` line, naming the
 object of the bundle's `init` slot, and one install path per line for every other entry; `#` starts
-a comment. A harness has either one list for every architecture or one per architecture, never
-both. The bootloader and init address entries by name, so order is not significant. `init`'s
-bundle holds 10 entries: `init`, the 6 boot modules, the IOMMU driver of the architecture's
+a comment. A harness has either one list for every architecture or one per architecture, never both.
+The bootloader and init address entries by name, so order is not significant. The compose appends
+one entry no list names, the bundle's signed index `/config/boot/bundle.index`, as its last entry
+([docs/signing.md](../docs/signing.md) § Which Stage Verifies What); the counts below leave it out.
+`init`'s bundle holds 10 entries: `init`, the 6 boot modules, the IOMMU driver of the architecture's
 family (`iommu-vtd` on x86-64, `iommu-riscv` on riscv64), the log-level configuration
-`/config/init/log-levels.conf`, installed from the repository's `services/init/log-levels.conf`,
-or from the file `--log-levels` names, and the boot-time policy `/config/boot/policy.conf`, which
-every bundle carries ([docs/signing.md](../docs/signing.md) § Configuration). The log-level
-configuration names the log level of each service init spawns
+`/config/init/log-levels.conf`, installed from the repository's `services/init/log-levels.conf`, or
+from the file `--log-levels` names, and the boot-time policy `/config/boot/policy.conf`, which every
+bundle carries ([docs/signing.md](../docs/signing.md) § Configuration). The log-level configuration
+names the log level of each service init spawns
 ([services/init/docs/bootstrap.md](../services/init/docs/bootstrap.md) § Log levels); an edit to it
 takes effect at the next `mkdisk` or `build`, with no rebuild of a component, as does an edit to a
-list. `ktest`'s bundle holds 2 entries: `ktest` as its `init` entry and the boot-time
-policy, which ktest does not read; ktest is monolithic and does not spawn userspace.
+list. `ktest`'s bundle holds 2 entries: `ktest` as its `init` entry and the boot-time policy, which
+ktest does not read; ktest is monolithic and does not spawn userspace.
 
 `disk.img` carries four GPT partitions: the EFI System Partition
 (from `sysroot/esp/`), the arch-specific Seraph root (from `sysroot/`,
@@ -691,15 +693,15 @@ It then makes the check every pack makes of the ESP it composes (`src/esp.rs`), 
 time ([docs/boot-media.md](../docs/boot-media.md) § The ESP): the bootloader at both of its paths
 equals `/boot/boot.efi`, the kernel `/boot/kernel`, and each entry of the bundle the installed file
 its bundle list names, the lists read from the root partition's `/config/bundle/` and the harness
-chosen by the bundle's entries; the bundle holds every entry its list names and no other; and the
-ESP holds no other file than an empty presence-only knob in `\EFI\seraph\` or a trust request at
-`\EFI\seraph\trust-request`. The architecture is the root partition's type. For the kernel layer's
-image, whose root partition holds nothing, the installed files and the lists are the sysroot's, and
-the ktest bundle's list must name only files of the kernel layer. It fails naming every object that
-differs, is missing, or copies a file that is not installed. A pack that writes substitutes in place
-of installed files, as the `signing` case's refusal images do, skips the ESP check, since its ESP is
-by design no copy of the installed files. The check adds about half a second to a pack at 512-byte
-blocks, and under a second at 4096.
+chosen by the bundle's entries; the bundle holds every entry its list names, and its index, and no
+other; and the ESP holds no other file than an empty presence-only knob in `\EFI\seraph\` or a trust
+request at `\EFI\seraph\trust-request`. The architecture is the root partition's type. For the
+kernel layer's image, whose root partition holds nothing, the installed files and the lists are the
+sysroot's, and the ktest bundle's list must name only files of the kernel layer. It fails naming
+every object that differs, is missing, or copies a file that is not installed. A pack that writes
+substitutes in place of installed files, as the `signing` case's refusal images do, skips the ESP
+check, since its ESP is by design no copy of the installed files. The check adds about half a second
+to a pack at 512-byte blocks, and under a second at 4096.
 
 ```
 cargo xtask mkdisk [--arch x86_64|riscv64] [--repack-only] [--harness init|ktest] \
@@ -890,7 +892,7 @@ options it takes:
 | `pstore-logd` | x86_64 (3), riscv64 (3) | init | usertest | none |
 | `shutdown` | x86_64 (9), riscv64 (8) | init | usertest | `--cause` |
 | `debug-port` | x86_64 (2), riscv64 (2) | init | host run | `--port`, `--gdb` |
-| `signing` | x86_64 (8), riscv64 (8) | init | usertest | `--release` |
+| `signing` | x86_64 (10), riscv64 (10) | init | usertest | `--release` |
 | `dma-confinement` | x86_64 (2), riscv64 (2) | init | usertest | none |
 | `rollback` | x86_64 (3), riscv64 (3) | init | usertest | `--release` |
 | `enrolment` | x86_64 (6), riscv64 (6) | init | usertest | none |
@@ -1345,7 +1347,7 @@ Check that every signature verifier refuses an object that does not verify, with
 owes, on either arch ([docs/signing.md](../docs/signing.md) § Which Stage Verifies What). The
 case packs the disk images once with the default-init bundle, so the sysroot is signed and the
 ESP holds that bundle, composed from the installed files; writes each boot's objects into
-`target/xtask/test/signing/<arch>/` from the signed ones; and boots the current sysroot eight
+`target/xtask/test/signing/<arch>/` from the signed ones; and boots the current sysroot ten
 times, each from images packed with the default-init bundle and those objects in place of the
 ESP's or the sysroot's files (`disk::create_disk_image_substituting`):
 
@@ -1353,7 +1355,9 @@ ESP's or the sysroot's files (`disk::create_disk_image_substituting`):
 |---|---|---|
 | `kernel` | the kernel with a body byte flipped | `SERAPH BOOT FATAL: signature verification refused: kernel: Failed(BodyHash)` |
 | `bundle` | the bundle with a body byte of its `/services/drivers/virtio-blk` entry flipped | `SERAPH BOOT FATAL: signature verification refused: /services/drivers/virtio-blk: Failed(BodyHash)` |
-| `policy-missing` | the bundle without its `/config/boot/policy.conf` entry | `` SERAPH BOOT FATAL: bootstrap.bundle is malformed or missing: bundle missing `/config/boot/policy.conf` entry `` |
+| `bundle-added` | the bundle with `/services/drivers/serial` added, validly signed under its install path in the driver and boot-module roles as a boot-bundle driver is, its index as it was, which does not name it | `SERAPH BOOT FATAL: bootstrap.bundle does not match its signed index: /services/drivers/serial: the index does not name it` |
+| `bundle-mixed` | the bundle's `/services/drivers/virtio-blk` entry validly signed (same roles and name) over its body with one byte appended, its index as it was | `SERAPH BOOT FATAL: bootstrap.bundle does not match its signed index: /services/drivers/virtio-blk: its body is not the one the index names` |
+| `policy-missing` | the bundle without its `/config/boot/policy.conf` entry, its index signed again without that line | `` SERAPH BOOT FATAL: bootstrap.bundle is malformed or missing: bundle missing `/config/boot/policy.conf` entry `` |
 | `revoked` | both ESP copies of the bootloader, built under the build's trust store with the signing key's id revoked | `SERAPH BOOT FATAL: signature verification refused: kernel: Failed(Revoked)` |
 | `rootfs` | `/services/timed` with a body byte flipped, `/services/pwrmgr` signed with the data role alone, `/services/crashd` signed by a key no anchor holds; the kernel and `/programs/terminal` each with a record of that key before their own; `/services/drivers/virtio-console` with a byte of its declaration note flipped and the drivers directory's `/services/drivers/virtio-blk` unsigned; `/services/drivers/index`, validly signed, not naming one driver whose device the launch does not attach (`tpm` on x86_64, `framebuffer` on riscv64) and naming a `removed` driver the directory lacks; the directory's copy of the IOMMU driver (`iommu-vtd` on x86_64, `iommu-riscv` on riscv64; bound from its boot module) validly signed over another body; on riscv64 also `/config/devmgr/platform/qemu-virt.platform` with a body byte flipped | procmgr's `signature verification refused: <path>: <refusal>` (`Failed(BodyHash)`, `Failed(Role)`, `Untrusted`) and svcmgr's `create: "<path>" refused: its signature did not verify` for each of the three, and `terminal: READY for injection`, and procmgr's `signature verification refused: /services/drivers/virtio-console: Failed(BodyHash)` and `signature verification refused: /services/drivers/virtio-blk: Parse(Magic)`, and devmgr's `/services/drivers/<tpm|framebuffer>: not named by the directory's index; not read`, `/services/drivers/removed: named by the index, not read (NotFound); not bound` and `/services/drivers/<iommu>: its body is not the one the directory's index was signed with; refused`; on riscv64 also procmgr's `signature verification refused: /config/devmgr/platform/qemu-virt.platform: Failed(BodyHash)` and devmgr's `platform table /config/devmgr/platform/qemu-virt.platform: procmgr's verified read refused it (InvalidData); passed over` and `no platform description table for this machine; no platform-table records` |
 | `configuration` | a bootloader built under the build's trust store with two more anchors, one trusted for every role but configuration and one for configuration alone; in `/config/svcmgr/services/`, `timed.svc` with a body byte flipped, `pwrmgr.svc` unsigned, `crashd.svc` signed by the first anchor's key, `oomd.svc` signed by the second's, which signs `/services/oomd` as a service too, `entropyd.svc` validly signed over a body other than the one the index holds, and an index, validly signed, that names a `removed.svc` the directory lacks and omits the `swapd.svc` it holds; `/config/devmgr/classes/rtc.class` with a body byte flipped | procmgr's `signature verification refused: <path>: <refusal>` for `timed.svc` (`Failed(BodyHash)`), `pwrmgr.svc` (`Parse(Magic)`), `crashd.svc` (`Failed(KeyUsage)`) and `rtc.class` (`Failed(BodyHash)`), each followed by svcmgr's `<path>: named by the index, not read (InvalidData); dropped` (for `rtc.class`, `...; class not configured`); procmgr's refusal of `/services/oomd` (`Failed(KeyUsage)`) and svcmgr's `create: "/services/oomd" refused: its signature did not verify`; svcmgr's `/config/svcmgr/services/entropyd.svc: its body is not the one the directory's index was signed with; refused`, followed by its `named by the index, not read (InvalidData); dropped`; `/config/svcmgr/services/removed.svc: named by the index, not read (NotFound); dropped`; `/config/svcmgr/services/swapd.svc: not named by the directory's index; not read`; and `terminal: READY for injection` |

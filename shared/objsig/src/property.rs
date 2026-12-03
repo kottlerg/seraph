@@ -11,7 +11,8 @@
 //! (docs/testing.md § Fuzzing, § Bounded verification). Each check judges a
 //! parser against a reading of the format at its fixed offsets, written apart
 //! from the parser's with the values docs/signing.md gives (§ Signed Object
-//! Format, § Signed Attributes, § Certificate Format, § Trust Store): the
+//! Format, § Signed Attributes, § Certificate Format, § Trust Store,
+//! § Configuration, Directory index): the
 //! first rule the input breaks, in the order the parser documents, and every
 //! field of what it accepts, each slice at its place in the input.
 
@@ -20,14 +21,15 @@ use core::ptr;
 use crate::attrs::Attributes;
 use crate::cert::{self, Certificate};
 use crate::enrol::{self, EnrolError, EnrolledStore, Lists, TrustRequest};
+use crate::index::{Digest, Index, IndexError, Names};
 use crate::store::{self, ANCHOR_LEN, TrustStore};
 use crate::trailer::{self, Record, RecordParts};
 use crate::{KeyId, ParseError, StoreError, key_id};
 
 /// Check the contract of every parser of the crate on `input`: read as a
 /// signed object, as signed attributes, as a certificate (its first 5,409
-/// bytes, when it holds them), as a trust store, as an enrolled store and as
-/// a trust request.
+/// bytes, when it holds them), as a trust store, as an enrolled store, as
+/// a trust request, and as an index of a directory and of the bundle.
 ///
 /// # Panics
 ///
@@ -43,6 +45,8 @@ pub fn objsig_holds(input: &[u8])
     trust_store_holds(input);
     enrolled_store_holds(input);
     trust_request_holds(input);
+    index_holds(input, Names::Directory);
+    index_holds(input, Names::Bundle);
 }
 
 // ── Readings ────────────────────────────────────────────────────────────────
@@ -1084,6 +1088,154 @@ pub(crate) fn trust_request_holds(bytes: &[u8])
                 walked.err(),
                 "a trust request judged against its walk"
             );
+        }
+    }
+}
+
+// ── Index ───────────────────────────────────────────────────────────────────
+
+/// The line `line` holds, read at its offsets from its end: a name, one
+/// space, and 128 lowercase hex digits, the digest; `None` when it is not
+/// that shape.
+fn index_line_reading(line: &[u8]) -> Option<(&[u8], Digest)>
+{
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let at = line.len().checked_sub(129)?;
+    let (name, rest) = line.split_at(at);
+    let (space, hex) = rest.split_first()?;
+    if *space != b' '
+    {
+        return None;
+    }
+    let mut digest = [0u8; 64];
+    for (out, pair) in digest.iter_mut().zip(hex.chunks(2))
+    {
+        let mut value = 0u8;
+        for digit in pair
+        {
+            let nibble = HEX.iter().position(|hex| hex == digit)?;
+            value = (value << 4) | u8::try_from(nibble).ok()?;
+        }
+        *out = value;
+    }
+    Some((name, digest))
+}
+
+/// The refusal of the name `name` of a line of an index of `names`: a
+/// directory's names one path component, never `index`; the bundle's `init`
+/// or an install path.
+fn index_name_reading(name: &[u8], names: Names) -> Option<IndexError>
+{
+    match names
+    {
+        Names::Directory if !crate::name_is_component(name) => Some(IndexError::Name),
+        Names::Directory if name == b"index" => Some(IndexError::SelfNamed),
+        Names::Bundle if name != b"init" && !crate::name_is_install_path(name) =>
+        {
+            Some(IndexError::Name)
+        }
+        Names::Directory | Names::Bundle => None,
+    }
+}
+
+/// The lines of `bytes` in order, each without its `\n`, through `each`,
+/// which stops the walk with its error; an index that does not end in `\n`
+/// is refused `Unterminated` first. Returns the number of lines.
+fn index_lines<'a>(
+    bytes: &'a [u8],
+    mut each: impl FnMut(&'a [u8]) -> Result<(), IndexError>,
+) -> Result<usize, IndexError>
+{
+    if bytes.last().is_some_and(|last| *last != b'\n')
+    {
+        return Err(IndexError::Unterminated);
+    }
+    let mut rest = bytes;
+    let mut count = 0usize;
+    while let Some(at) = rest.iter().position(|byte| *byte == b'\n')
+    {
+        let (line, tail) = rest.split_at(at);
+        each(line)?;
+        count = count.saturating_add(1);
+        rest = tail.get(1..).unwrap_or_default();
+    }
+    Ok(count)
+}
+
+/// The walk of an index of `names` by its reading: `Unterminated`, then each
+/// line's shape, its name and its order after the one before it. Returns the
+/// number of lines.
+fn index_walk(bytes: &[u8], names: Names) -> Result<usize, IndexError>
+{
+    let mut previous: Option<&[u8]> = None;
+    index_lines(bytes, |line| {
+        let (name, _) = index_line_reading(line).ok_or(IndexError::Digest)?;
+        if let Some(error) = index_name_reading(name, names)
+        {
+            return Err(error);
+        }
+        if previous.is_some_and(|before| before >= name)
+        {
+            return Err(IndexError::Order);
+        }
+        previous = Some(name);
+        Ok(())
+    })
+}
+
+/// [`Index::parse_as`] under `names` takes exactly the indexes whose walk
+/// passes and refuses the others with the walk's first refusal; an index it
+/// takes yields each line's name, at its place in `bytes`, and digest in
+/// order, counts its lines, and finds each line by its name and digest.
+pub(crate) fn index_holds(bytes: &[u8], names: Names)
+{
+    match (Index::parse_as(bytes, names), index_walk(bytes, names))
+    {
+        (Ok(index), Ok(count)) =>
+        {
+            let mut entries = index.entries();
+            let walked = index_lines(bytes, |line| {
+                let reading = index_line_reading(line);
+                let entry = entries.next();
+                assert!(
+                    entry.zip(reading).is_some_and(|(entry, (name, digest))| {
+                        ptr::eq(entry.name, name) && entry.digest == digest
+                    }),
+                    "an index line yielded as another entry"
+                );
+                if let Some(entry) = entry
+                {
+                    assert!(
+                        index.find(entry.name) == Some(entry)
+                            && index.matches_digest(entry.name, &entry.digest),
+                        "an index entry not found by its name and digest"
+                    );
+                }
+                Ok(())
+            });
+            assert!(
+                entries.next().is_none(),
+                "an index entry yielded past its lines"
+            );
+            assert_eq!(
+                walked,
+                Ok(count),
+                "an index walked as another number of lines"
+            );
+            assert_eq!(
+                index.len(),
+                count,
+                "an index counted as another number of lines"
+            );
+            assert_eq!(
+                index.is_empty(),
+                count == 0,
+                "an index judged empty otherwise"
+            );
+        }
+        (read, walked) =>
+        {
+            assert_eq!(read.err(), walked.err(), "an index judged against its walk");
         }
     }
 }

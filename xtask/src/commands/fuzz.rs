@@ -183,13 +183,23 @@ fn cap(args: &FuzzArgs) -> Option<Duration>
         .map(Duration::from_secs)
 }
 
+/// Why [`run_until`] stopped a run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stop
+{
+    /// The run reached its cap.
+    Cap,
+    /// The user pressed Ctrl+C.
+    Interrupted,
+}
+
 /// Run `command` to its end, or, with a `cap`, until the cap: its exit
 /// status, or `None` when the cap stopped it. The command runs in a process
-/// group of its own, which the cap kills whole, so the search the target
-/// binary supervises in a child of itself stops with it. Outside the
-/// terminal's foreground group, the run does not receive Ctrl+C, so the wait
-/// polls `interrupted` (`crate::term::signal::interrupted`) and, once it
-/// reports Ctrl+C, kills the group the same way and fails.
+/// group of its own, which the cap kills whole ([`run_until`]), so the
+/// search the target binary supervises in a child of itself stops with it.
+/// Outside the terminal's foreground group, the run does not receive Ctrl+C,
+/// so the wait polls `interrupted` (`crate::term::signal::interrupted`)
+/// and, once it reports Ctrl+C, kills the group the same way and fails.
 fn run_capped(
     command: &mut Command,
     cap: Option<Duration>,
@@ -201,28 +211,68 @@ fn run_capped(
     {
         return Ok(Some(command.status()?));
     };
-    let mut child = command.process_group(0).spawn()?;
     let started = Instant::now();
+    let stop = || {
+        if started.elapsed() >= cap
+        {
+            Some(Stop::Cap)
+        }
+        else if interrupted()
+        {
+            Some(Stop::Interrupted)
+        }
+        else
+        {
+            None
+        }
+    };
+    match run_until(command, &stop)?
+    {
+        Ok(status) => Ok(Some(status)),
+        Err(Stop::Cap) => Ok(None),
+        Err(Stop::Interrupted) => bail!("interrupted"),
+    }
+}
+
+/// Run `command` in a process group of its own until it ends, its exit
+/// status, or until `stop`, polled every [`CAP_POLL`], gives a reason:
+/// then every process of the group is sent `SIGKILL` before the command's
+/// own process is reaped, and the reason is returned. A kill that finds no
+/// process of the group (`ESRCH`; a host may skip the command's process
+/// once it has ended unreaped) leaves nothing running; any other failed kill
+/// of the group is an error, since the group may still run.
+fn run_until(
+    command: &mut Command,
+    stop: &dyn Fn() -> Option<Stop>,
+) -> Result<std::result::Result<ExitStatus, Stop>>
+{
+    let mut child = command.process_group(0).spawn()?;
     loop
     {
         if let Some(status) = child.try_wait()?
         {
-            return Ok(Some(status));
+            return Ok(Ok(status));
         }
-        let over = started.elapsed() >= cap;
-        if over || interrupted()
+        if let Some(why) = stop()
         {
-            // The group's id is the child's pid.
-            let _ = Command::new("kill")
-                .args(["-KILL", "--", &format!("-{}", child.id())])
-                .status();
-            let _ = child.kill();
-            child.wait()?;
-            if !over
+            // The group's id is the child's pid, negated for `kill` to name
+            // the group.
+            let group = i32::try_from(child.id())
+                .ok()
+                .and_then(i32::checked_neg)
+                .context("a pid past i32")?;
+            // SAFETY: `kill` takes two integers and touches no memory of
+            // this process.
+            let sent = unsafe { crate::sys::unix::kill(group, crate::sys::unix::SIGKILL) };
+            let error = std::io::Error::last_os_error();
+            if sent != 0 && error.raw_os_error() != Some(crate::sys::unix::ESRCH)
             {
-                bail!("interrupted");
+                let _ = child.kill();
+                child.wait()?;
+                bail!("killing the process group {}: {error}", child.id());
             }
-            return Ok(None);
+            child.wait()?;
+            return Ok(Err(why));
         }
         std::thread::sleep(CAP_POLL);
     }
@@ -618,43 +668,91 @@ mod tests
         assert_eq!(cap(&replay), None);
     }
 
-    // Defect caught: a run past its cap left running, or a child it spawned
-    // (the search a target supervises) left running after the cap; or a run
-    // that ends within its cap reported as over it.
-    #[test]
-    fn a_run_past_its_cap_is_stopped_with_its_children()
+    /// Whether the process `pid` was sent `SIGKILL`: it is gone, it is a
+    /// zombie or dead, or `SIGKILL` is pending for it. A kill of its process
+    /// group queues the signal on the process's shared pending set
+    /// (`ShdPnd`), where it stays until the process is reaped, so the check
+    /// holds from the kill on, however long the host takes to run the exit.
+    fn sent_sigkill(pid: &str) -> bool
     {
-        let dir = std::env::temp_dir().join(format!("xtask-fuzz-cap-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let pid_file = dir.join("pid");
+        let Ok(status) = fs::read_to_string(Path::new("/proc").join(pid).join("status"))
+        else
+        {
+            return true;
+        };
+        let field = |key: &str| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix(key))
+                .map(str::trim)
+        };
+        let kill_bit = 1u64 << (crate::sys::unix::SIGKILL - 1);
+        field("State:").is_some_and(|state| state.starts_with(['Z', 'X']))
+            || ["ShdPnd:", "SigPnd:"].iter().any(|key| {
+                field(key)
+                    .and_then(|mask| u64::from_str_radix(mask, 16).ok())
+                    .is_some_and(|mask| mask & kill_bit != 0)
+            })
+    }
+
+    /// A shell that starts a child, `sleep 600`, writes the child's pid to
+    /// `pid_file`, waits on it, and, should the child end and the shell
+    /// still run, writes `ended` beside `pid_file`: a run that the kill of
+    /// its group stopped leaves no `ended`.
+    fn parent_of_a_sleeper(pid_file: &Path) -> Command
+    {
         let mut command = Command::new("sh");
         command.args([
             "-c",
-            &format!("sleep 600 & echo $! > {}; wait", pid_file.display()),
+            &format!(
+                "sleep 600 & echo $! > {}; wait $!; echo $? > {}",
+                pid_file.display(),
+                pid_file.with_file_name("ended").display()
+            ),
         ]);
-        let ended = run_capped(&mut command, Some(Duration::from_millis(500)), &|| false).unwrap();
-        assert!(ended.is_none());
-        let pid = fs::read_to_string(&pid_file).unwrap();
-        let stat = Path::new("/proc").join(pid.trim()).join("stat");
-        // The killed grandchild is gone, or a zombie until init reaps it, once
-        // the signal is delivered.
-        let alive = || {
-            fs::read_to_string(&stat).is_ok_and(|s| {
-                !s.rsplit(')')
-                    .next()
-                    .unwrap_or("")
-                    .trim_start()
-                    .starts_with('Z')
-            })
+        command
+    }
+
+    // Defect caught: a stopped run left running, or a child it spawned (the
+    // search a target supervises) left running after the stop, or the kill
+    // of the group still in flight when the run returns.
+    #[test]
+    fn a_stopped_run_is_killed_with_its_children()
+    {
+        let dir = std::env::temp_dir().join(format!("xtask-fuzz-stop-{}", std::process::id()));
+        // A failed earlier run of the same pid left its files.
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("pid");
+        // Stopped once the grandchild has written its pid.
+        let stop = || {
+            fs::read_to_string(&pid_file)
+                .is_ok_and(|s| s.ends_with('\n'))
+                .then_some(Stop::Cap)
         };
-        let mut waited = 0;
-        while alive() && waited < 50
-        {
-            std::thread::sleep(Duration::from_millis(100));
-            waited += 1;
-        }
-        assert!(!alive(), "the child of the capped run still runs");
+        let ended = run_until(&mut parent_of_a_sleeper(&pid_file), &stop).unwrap();
+        assert_eq!(ended, Err(Stop::Cap));
+        let pid = fs::read_to_string(&pid_file).unwrap();
+        assert!(
+            sent_sigkill(pid.trim()),
+            "the child of the stopped run was not killed"
+        );
+        assert!(
+            !dir.join("ended").exists(),
+            "the stopped run ended on its own"
+        );
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // Defect caught: a run past its cap left running, or a run that ends
+    // within its cap reported as over it.
+    #[test]
+    fn a_run_past_its_cap_is_stopped_and_one_within_it_is_not()
+    {
+        let mut sleeper = Command::new("sleep");
+        sleeper.arg("600");
+        let ended = run_capped(&mut sleeper, Some(Duration::ZERO), &|| false).unwrap();
+        assert!(ended.is_none());
         let ended = run_capped(
             &mut Command::new("true"),
             Some(Duration::from_secs(60)),
@@ -671,41 +769,28 @@ mod tests
     fn an_interrupted_capped_run_is_stopped_with_its_children_and_fails()
     {
         let dir = std::env::temp_dir().join(format!("xtask-fuzz-int-{}", std::process::id()));
+        // A failed earlier run of the same pid left its files.
+        let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let pid_file = dir.join("pid");
-        let mut command = Command::new("sh");
-        command.args([
-            "-c",
-            &format!("sleep 600 & echo $! > {}; wait", pid_file.display()),
-        ]);
         // Interrupted once the grandchild has written its pid.
         let interrupted = || fs::read_to_string(&pid_file).is_ok_and(|s| s.ends_with('\n'));
-        let started = Instant::now();
-        let error = run_capped(&mut command, Some(Duration::from_secs(60)), &interrupted)
-            .expect_err("an interrupted run fails");
+        let error = run_capped(
+            &mut parent_of_a_sleeper(&pid_file),
+            Some(Duration::from_secs(60)),
+            &interrupted,
+        )
+        .expect_err("an interrupted run fails");
         assert!(error.to_string().contains("interrupted"), "{error}");
-        assert!(
-            started.elapsed() < Duration::from_secs(30),
-            "the run held to its cap"
-        );
         let pid = fs::read_to_string(&pid_file).unwrap();
-        let stat = Path::new("/proc").join(pid.trim()).join("stat");
-        let alive = || {
-            fs::read_to_string(&stat).is_ok_and(|s| {
-                !s.rsplit(')')
-                    .next()
-                    .unwrap_or("")
-                    .trim_start()
-                    .starts_with('Z')
-            })
-        };
-        let mut waited = 0;
-        while alive() && waited < 50
-        {
-            std::thread::sleep(Duration::from_millis(100));
-            waited += 1;
-        }
-        assert!(!alive(), "the child of the interrupted run still runs");
+        assert!(
+            sent_sigkill(pid.trim()),
+            "the child of the interrupted run was not killed"
+        );
+        assert!(
+            !dir.join("ended").exists(),
+            "the interrupted run ended on its own"
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 }

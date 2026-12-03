@@ -242,10 +242,12 @@ logd/
 │                               # the history's byte bound, and the retired slots
 │                               # (host-tested)
 └── src/
-    ├── main.rs                 # entry, bootstrap, receive-pool
-    │                           # handler, control loop, serial and
+    ├── main.rs                 # entry, bootstrap, owner thread and
+    │                           # its handler, control loop, serial and
     │                           # framebuffer sinks and their writers,
     │                           # self_log
+    ├── internal.rs             # calls of logd's other threads to the
+    │                           # owner thread
     ├── handover.rs             # HANDOVER_PULL / HANDOVER_RELEASE caller
     └── pstore.rs               # persistent-store sink: the region, the
                                 # ring's writes, the previous boot's

@@ -101,6 +101,24 @@ impl<'s> Verifier<'s>
         name: &[u8],
     ) -> Result<&'a [u8], BootError>
     {
+        self.object_and_digest(object, role, name)
+            .map(|(body, _)| body)
+    }
+
+    /// Verify `object` as [`Self::object`] does, and return its body with
+    /// the SHA-512 of that body, which the verifier checked the body against
+    /// (the signed attributes' `body_hash`), so a caller compares the body
+    /// with an index line (`objsig::index`) without hashing it again.
+    ///
+    /// # Errors
+    /// Those of [`Self::object`].
+    pub fn object_and_digest<'a>(
+        &mut self,
+        object: &'a [u8],
+        role: Role,
+        name: &[u8],
+    ) -> Result<(&'a [u8], objsig::index::Digest), BootError>
+    {
         let expect = Expectation {
             roles: RoleSet::of(&[role]),
             name,
@@ -108,7 +126,7 @@ impl<'s> Verifier<'s>
         };
         match verify_cached(object, &self.store, &expect, &mut self.certificates)
         {
-            Ok(verified) => Ok(verified.body),
+            Ok(verified) => Ok((verified.body, verified.attrs.body_hash)),
             Err(refusal) => Err(BootError::SignatureRefused {
                 object: ObjectName::new(name),
                 refusal,
@@ -250,7 +268,8 @@ mod tests
     }
 
     // Defect caught: a bootloader that loads anything but the verified body
-    // of an object the store accepts.
+    // of an object the store accepts, or compares an index line with the
+    // digest of other bytes than that body.
     #[test]
     fn an_accepted_object_yields_its_body()
     {
@@ -271,6 +290,17 @@ mod tests
         assert_eq!(
             verifier.object(&devmgr, Role::BootModule, DEVMGR).unwrap(),
             b"devmgr image"
+        );
+        // The digest an index line holds for it: its body's, not the
+        // object's with its trailer.
+        assert_eq!(
+            verifier
+                .object_and_digest(&devmgr, Role::BootModule, DEVMGR)
+                .unwrap(),
+            (
+                b"devmgr image".as_slice(),
+                objsig::index::body_digest(b"devmgr image")
+            )
         );
     }
 

@@ -81,11 +81,12 @@ const STACK_BUF_LEN: usize = CHUNK_SIZE;
 /// The bound, in milliseconds, on a log call (`ipc::ipc_call_timeout`) while
 /// the log receiver answers: a call it does not answer in time fails with
 /// `WouldBlock`. Its line is dropped, unless the receiver had already
-/// received it, in which case it may still be written, even after a later
-/// line of the same thread (`services/logd/docs/ipc-interface.md` § Receive
-/// pool). A receiver that is wedged, or stopped while holding the endpoint,
-/// thus stalls a sender for this long once rather than for good
-/// (docs/limits.md § Shared IPC and protocol crates).
+/// received it, in which case the receiver still serves it whole, before
+/// the thread's next line (`services/logd/docs/ipc-interface.md` § Owner
+/// thread). A receiver
+/// that is wedged, or stopped while holding the endpoint, thus stalls a
+/// sender for this long once rather than for good (docs/limits.md § Shared
+/// IPC and protocol crates).
 /// Long enough that a receiver merely slowed by load still takes every line.
 pub const LOG_CALL_TIMEOUT_MS: u32 = 5000;
 

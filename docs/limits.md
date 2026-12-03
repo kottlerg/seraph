@@ -1067,9 +1067,6 @@ production value is raised.
 | `POOL_SIZE` (frame pool) | `core/ktest/src/frame_pool.rs` | 64 | ABI width (`u64` availability bitmap) | 256 B plus 64 pages | correct as is | Pin `POOL_SIZE <= 64` with a const assert |
 | `UNSCALED_CPUS`, `scaled_polls` | `core/ktest/src/main.rs` | 16, `u32` saturating | test fixture | none | correct as is | None |
 | `BUF_BYTES`, `MAX_READS` (kernel log drain) | `core/ktest/src/klog.rs` | 4 KiB buffer, 64 reads a drain | test fixture (a drain ends while the kernel keeps appending) | 4 KiB BSS | correct as is | None |
-| `KILL_LINES`, `GROUP_BYTES` (`Group`) | `core/ktest/src/klog.rs` | 7 (x86-64) or 11 (riscv64) lines of up to `KLOG_LINE_MAX` (512 B) | mirror of the kernel's kill record (`klog_expect::X86_64_LINES`, `RISCV64_LINES`) | two groups in BSS: about 7 KiB on x86-64, 11 KiB on riscv64 | correct as is | None |
-| `BUSY_WAIT_MS` | `core/ktest/src/klog.rs` | 1000 x 1 ms, scaled | test fixture (the expected-fault filter's wait for another thread's drain) | none | correct as is | None |
-| `TID_DIGITS` | `shared/klog-expect/src/lib.rs` | 20 | ABI width (a `u64` thread id in decimal) | 20 B per matcher | correct as is | None |
 | `REPORT_SLICES`, `REPORT_SLICE_MS` | `core/ktest/src/tally.rs` | 1000 x 5 ms | test fixture | none | correct as is | None |
 | `await_all` mask | `core/ktest/src/tally.rs` | 64 children | ABI width (notification word) | none | correct as is | None |
 | `MAX_POLLS` (16 copies) | `core/ktest/src/` | 2000 x 1 ms, scaled | test fixture | none | correct as is | Hoist to one constant |

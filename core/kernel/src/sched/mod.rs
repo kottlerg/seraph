@@ -5743,9 +5743,9 @@ pub unsafe fn commit_blocked_under_local_lock(
 /// then retired the sender's stale `BlockedOnSend` binding under its
 /// `sched_lock` (no endpoint teardown reaches a dequeued sender to null it),
 /// and the caller, whose send-queue dequeue claimed the episode, MUST stamp
-/// the cancelled deposit (`stamp_cancelled_deposit`: INTERRUPTED, or KILL for
-/// a fault sender) and clear the caller's `wake_in_flight`; then skip this
-/// dead sender.
+/// the stopped deposit (`stamp_stopped_deposit`: INTERRUPTED, or REDELIVER
+/// for a fault sender) and clear the caller's `wake_in_flight`; then skip
+/// this sender.
 ///
 /// The rebind sets `park_seq`'s low bit rather than starting a new even value,
 /// so the reply park stays in the send park's call episode

@@ -1943,6 +1943,14 @@ pub enum MasterCase
     /// The base branch changed only these Markdown files of the PR's own
     /// change, and a trial merge of the two conflicts.
     MarkdownConflict(Vec<String>),
+    /// The base branch changed only Markdown files no build embeds of the
+    /// PR's own change (`shared`), but changed one of them before its
+    /// previous release tag `tag`, so the composition check, which reads
+    /// the merges since that tag, would not read the two edits together.
+    MarkdownBeforeRelease
+    {
+        tag: String, shared: Vec<String>
+    },
     /// The head and the tip have this many merge bases (a criss-cross
     /// history), so no one diff is the PR's own change.
     MergeBases(usize),
@@ -1972,14 +1980,22 @@ impl MasterCase
                 named_files(shared)
             ),
             MasterCase::Overlap(shared) => format!(
-                "overlap: {base} changed {} of the PR's files other than Markdown since the \
-                 merge base",
-                shared.len()
+                "overlap: {base} changed {} of the PR's files other than Markdown no build \
+                 embeds since the merge base ({})",
+                shared.len(),
+                named_files(shared)
             ),
             MasterCase::MarkdownConflict(shared) => format!(
                 "markdown conflict: {base} changed {} Markdown file(s) of the PR's since the \
-                 merge base, and a trial merge conflicts",
-                shared.len()
+                 merge base ({}), and a trial merge conflicts",
+                shared.len(),
+                named_files(shared)
+            ),
+            MasterCase::MarkdownBeforeRelease { tag, shared } => format!(
+                "markdown before {tag}: {base} changed {} Markdown file(s) of the PR's ({}) \
+                 before its release tag {tag}, which the composition check does not read",
+                shared.len(),
+                named_files(shared)
             ),
             MasterCase::MergeBases(n) => format!("{n} merge bases with {base}"),
         }
@@ -2024,6 +2040,41 @@ fn trial_merge_clean(root: &Path, base: &str, head: &str) -> Result<bool>
     }
 }
 
+/// The base branch's previous release tag (the newest `v<version>` tag
+/// `base` contains) when a commit between `merge_base` and it changed one of
+/// `files`: the change the composition check after a merge does not read.
+/// `None` when no such commit exists, or no release tag does, since the
+/// composition check then reads every merge.
+fn edited_before_release(
+    root: &Path,
+    base: &str,
+    merge_base: &str,
+    files: &[String],
+) -> Result<Option<String>>
+{
+    let tags = git(
+        root,
+        &[
+            "tag",
+            "--merged",
+            base,
+            "--list",
+            "v[0-9]*",
+            "--sort=-v:refname",
+        ],
+    )?;
+    let Some(tag) = tags.lines().find(|l| !l.is_empty())
+    else
+    {
+        return Ok(None);
+    };
+    let range = format!("{merge_base}..{tag}");
+    let mut args = vec!["rev-list", "--count", range.as_str(), "--"];
+    args.extend(files.iter().map(String::as_str));
+    let count = git(root, &args)?;
+    Ok((count.trim() != "0").then(|| tag.to_owned()))
+}
+
 /// The paths listed in both `ours` and `theirs`, each a `git diff
 /// --name-only` output, sorted.
 pub fn shared_files(ours: &str, theirs: &str) -> Vec<String>
@@ -2045,7 +2096,9 @@ pub fn shared_files(ours: &str, theirs: &str) -> Vec<String>
 /// names its old and its new path: the files a merge of the two would
 /// combine. A shared file holds the merge back unless it is Markdown that no
 /// build embeds at either side (docs/conventions.md § Syncing with
-/// `master`); when every shared file is such Markdown, a trial merge decides.
+/// `master`) and the base branch changed it only since its previous release
+/// tag, which the composition check after the merge reads from; when every
+/// shared file is such Markdown, a trial merge decides.
 fn master_case(root: &Path, base: &str, head: &str) -> Result<MasterCase>
 {
     if git_ok(root, &["merge-base", "--is-ancestor", base, head])
@@ -2079,6 +2132,10 @@ fn master_case(root: &Path, base: &str, head: &str) -> Result<MasterCase>
         if !blocking.is_empty()
         {
             return Ok(MasterCase::Overlap(blocking));
+        }
+        if let Some(tag) = edited_before_release(root, base, merge_base, &shared)?
+        {
+            return Ok(MasterCase::MarkdownBeforeRelease { tag, shared });
         }
         if !trial_merge_clean(root, base, head)?
         {
@@ -2471,8 +2528,10 @@ fn check_contained(batch: Option<&Batch>, head_selected: Option<&str>, base: &st
 /// A head that contains the tip passes when the tip's run succeeded, or
 /// ended otherwise before the head's run selected its cells. One that does
 /// not contain the tip needs the base branch's change since the merge base
-/// disjoint from the PR's files and GitHub's `MERGEABLE`, and passes when
-/// the tip's run succeeded. While the tip's run has not finished, either
+/// to share with the PR's files at most Markdown that no build embeds, that
+/// it changed only since its previous release tag, and that a trial merge
+/// combines cleanly (`MarkdownOverlap`), and GitHub's `MERGEABLE`; it
+/// passes when the tip's run succeeded. While the tip's run has not finished, either
 /// joins the batch when no run of it finished without succeeding, every one
 /// could be read, and it holds fewer than `BATCH_CAP` merges.
 pub fn check_master(
@@ -2503,6 +2562,16 @@ pub fn check_master(
             format!(
                 "{base} is not an ancestor of the PR head, changed Markdown files the PR changes \
                  since the merge base ({}), and a trial merge of the two conflicts; sync the branch",
+                named_files(shared)
+            ),
+        )],
+        MasterCase::MarkdownBeforeRelease { tag, shared } => vec![Diag::error(
+            "gate-includes-master",
+            at,
+            format!(
+                "{base} is not an ancestor of the PR head and changed Markdown files the PR \
+                 changes ({}) before its release tag {tag}, so the composition check would not \
+                 read the two edits together; sync the branch",
                 named_files(shared)
             ),
         )],
@@ -4289,7 +4358,8 @@ mod tests
 
     // Defect caught: a PR held for a sync when master shares only Markdown
     // with it and the two merge clean, or let through when that Markdown
-    // conflicts.
+    // conflicts or master changed it before a release tag the composition
+    // check reads from.
     #[test]
     fn a_markdown_only_overlap_merges_without_a_sync_when_the_trial_merge_is_clean()
     {
@@ -4309,6 +4379,26 @@ mod tests
         let pending = batch_of(&[BaseCi::Pending], GREEN);
         let joins = check_master(&case, "MERGEABLE", Some(&pending), None, "master", &head);
         assert_eq!(joins, [] as [Diag; 0]);
+
+        let (repo, head) = markdown_overlap("master-md-released", 5);
+        repo.git(&["tag", "v0.0.1", "master"]);
+        let case = master_case(&repo.root, "master", &head).unwrap();
+        assert_eq!(
+            case,
+            MasterCase::MarkdownBeforeRelease {
+                tag: "v0.0.1".to_owned(),
+                shared: vec!["doc.md".to_owned()]
+            }
+        );
+        let found = check_master(&case, "MERGEABLE", Some(&green), None, "master", &head);
+        assert_eq!(rules(&found), ["gate-includes-master"]);
+        let merge_base = repo.git(&["merge-base", "master", &head]);
+        repo.git(&["tag", "-d", "v0.0.1"]);
+        repo.git(&["tag", "v0.0.1", merge_base.trim()]);
+        assert!(matches!(
+            master_case(&repo.root, "master", &head).unwrap(),
+            MasterCase::MarkdownOverlap { .. }
+        ));
 
         let (repo, head) = markdown_overlap("master-md-conflict", 1);
         let case = master_case(&repo.root, "master", &head).unwrap();

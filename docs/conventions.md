@@ -352,8 +352,8 @@ A PR's head MUST contain `master` when it merges, unless all of these hold at th
   master`, so a rename names both its paths) names no file that the PR's own change from it
   names, apart from Markdown files that no build embeds;
 - GitHub reports the PR mergeable without conflict, and, when the two changes share such a
-  Markdown file, a trial merge of the PR's head into `master`'s tip (`git merge-tree
-  --write-tree`) is clean;
+  Markdown file, `master` changed it only since its previous release tag and a trial merge of
+  the PR's head into `master`'s tip (`git merge-tree --write-tree`) is clean;
 - `master`'s tip admits a merge (§ CI Gating): its CI run has finished green, or the PR joins
   the batch above the newest green run.
 
@@ -363,7 +363,9 @@ comment-only or not, or when a shared Markdown file does not merge clean, the PR
 merges, under the rules below. A Markdown file that both changed and that merges clean owes no
 sync: the merge combines the two edits without anyone reading them together, so two edits that
 contradict each other in one document are caught by the composition check after the merge
-(§ Composition check), which reads the files two merges share. `master`'s change holds every
+(§ Composition check), which reads the files two merges since the previous release tag share.
+A shared Markdown file that `master` changed before that tag is outside its reach, so it owes
+a sync. `master`'s change holds every
 merge of the batch that the PR's head does not contain, so a PR joins a batch only when no merge
 of it before the PR's own shares a file with it under these rules, apart from a merge the head
 contains, which a sync built the head with; two PRs that share only Markdown may both join a

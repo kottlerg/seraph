@@ -57,9 +57,10 @@
 //! emulator it is set by the host, so `f` is not the test's to fix. The
 //! test therefore asks for one miss and not eight: a single wait beyond the
 //! bound already shows the turn ran out. The criterion is judged at
-//! [`crate::UNSCALED_CPUS`] CPUs or fewer. Past that width the bound is
-//! stretched past the spinner's slice, and a wait behind the spinner then
-//! falls within it.
+//! [`crate::UNSCALED_CPUS`] CPUs or fewer, where the bound is unscaled. The
+//! scaled bound reaches the spinner's slice at 64 CPUs and passes it from 80,
+//! where a wait behind the spinner falls within it, and a wide boot under an
+//! emulator oversubscribes its host's cores, so transit time sets `f`.
 //!
 //! The spinner's share of its solo rate over the window is logged and not
 //! judged. Under an emulator the guest clock is host time, so the spinner's

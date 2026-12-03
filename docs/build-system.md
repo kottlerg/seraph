@@ -688,6 +688,22 @@ for direct override on non-FHS or unsupported hosts. The bootloader
 `.efi` reaches OVMF via the GPT image's ESP partition, attached to the
 guest as a virtio-blk-pci device.
 
+**Warm reset under OVMF before edk2-stable202602:** OVMF reads its IGVM parameter page (physical
+`0x812000`, `PcdOvmfIgvmParamBase`) on every boot, cold or warm, and takes the
+virtual-processor count it finds there. Builds before edk2-stable202602, Ubuntu's `ovmf`
+2025.11 among them (Launchpad bug 2175541), leave that page usable in the memory map they hand
+the operating system, so a kernel may store into it; after a warm reset (QMP `system_reset`, or
+the guest's own reboot) the firmware reads what the kernel left there and can spend minutes or
+longer in DXE before it prints anything. A case that warm-resets the guest then hangs, or not,
+by what the kernel last stored in that page. Upstream commit `e4f99a8554`
+("OvmfPkg/PlatformInitLib: reserve igvm parameter area"), first in edk2-stable202602, reports
+the page as `EfiRuntimeServicesData`, which the bootloader maps to `Reserved`
+([core/boot/docs/memory-map.md](../core/boot/docs/memory-map.md)); that mapping is what keeps
+Seraph off the page, and a change to it brings the hang back. A developer whose distribution
+ships an affected build sets `SERAPH_OVMF_CODE` and `SERAPH_OVMF_VARS`, and for the
+`secureboot` case `SERAPH_OVMF_SECURE_CODE` and `SERAPH_OVMF_SECURE_VARS`, to a build with
+the fix, such as the images of Arch's `edk2-ovmf` 202608-1, which CI pins.
+
 **RISC-V:** Requires `edk2-riscv64` firmware. `cargo xtask run` searches
 per-platform default paths and pads `RISCV_VIRT_CODE.fd` / `RISCV_VIRT_VARS.fd`
 to 32 MiB in cached copies under `target/xtask/firmware/riscv/`, regenerated only when
@@ -714,12 +730,16 @@ one, naming it. The builds tested, with the store's keys enrolled by `virt-fw-va
 | RISC-V `RISCV_VIRT_CODE.fd` of Arch's `edk2-riscv64` 202608-1 | enforces |
 | RISC-V `RISCV_VIRT_CODE.fd` of Ubuntu's `qemu-efi-riscv64` 2025.11-3ubuntu7.3 (CI's default pair), 7.4 and 2026.05-2ubuntu3, and of Fedora's `edk2-riscv64` | built without it |
 
-CI's riscv64 cells take Arch's `edk2-riscv64` 202608-1 for the case alone (§ Continuous
-Integration), its package pinned by version and SHA-256 and fetched from Arch's package mirror,
-which holds it while it is the current version, or else from `archive.archlinux.org`, which
-keeps every version. A refresh of it is a new version's file name, URLs and hash in
-`.github/actions/qemu-packages/action.yml` and a passing `secureboot` case on it. Any
-EDK2 `RiscVVirtQemu` build with `SECURE_BOOT_ENABLE` serves as well.
+CI takes its firmware from Arch's packages of one edk2 release, 202608-1 (§ Continuous
+Integration): `edk2-ovmf` for every x86_64 launch, its default pair (`OVMF_CODE.4m.fd`,
+`OVMF_VARS.4m.fd`) and its Secure Boot pair (`OVMF_CODE.secboot.4m.fd`, `OVMF_VARS.4m.fd`),
+and `edk2-riscv64` for the riscv64 cells' `secureboot` case alone. Each package is pinned by
+version and SHA-256 and fetched from Arch's package mirror, which holds it while it is the
+current version, or else from `archive.archlinux.org`, which keeps every version. A refresh is
+a new version's file name, URLs and hash in `.github/actions/qemu-packages/action.yml`, with a
+passing `secureboot` case on it and, for `edk2-ovmf`, passing x86_64 cells that warm-reset
+the guest. Any EDK2 `RiscVVirtQemu` build with `SECURE_BOOT_ENABLE` serves as well for
+riscv64, and any OVMF build from edk2-stable202602 on for x86_64.
 
 **TPM (opt-in):** `cargo xtask test tpm` (x86-64) attaches a TPM 2.0 to the guest, QEMU's
 `tpm-tis` or `tpm-crb` device backed by `swtpm`, a software TPM 2.0 emulator, which it
@@ -869,9 +889,10 @@ GitHub rolls out a new version, the label resolves to more than one
 `ImageVersion` within one run, so two cells of one run can run on different
 image versions. The composite action
 `.github/actions/qemu-packages/action.yml` holds the install list (QEMU,
-its firmware, dosfstools, whose `fsck.fat` every pack runs, and the
-`secureboot` case's sbsigntool, openssl and python3-virt-firmware), the
-apt flags (no recommends), and the riscv64 Secure Boot firmware pin once;
+Ubuntu's riscv64 firmware, dosfstools, whose `fsck.fat` every pack runs,
+and the `secureboot` case's sbsigntool, openssl and python3-virt-firmware;
+no `ovmf`, so no x86_64 launch can fall back on Ubuntu's 2025.11 build),
+the apt flags (no recommends), and the pins of the firmware packages once;
 its `mode` input selects `cache` or `install`. The action keeps two
 `actions/cache` entries:
 
@@ -881,10 +902,11 @@ its `mode` input selects `cache` or `install`. The action keeps two
   is resolved against the installed packages of the image version it was
   downloaded on, and a set from another version can fail to install, so
   each version has its own entry.
-- The riscv64 Secure Boot firmware, Arch's `edk2-riscv64` package, keyed
-  `qemu-firmware-<pin>` (the first 16 hex digits of its pinned SHA-256), in
-  the `qemu-firmware` directory. The package is the same file on every image
-  version, so every cell reads the one entry.
+- The firmware packages, Arch's `edk2-ovmf` and `edk2-riscv64`
+  (§ QEMU and Firmware), keyed `qemu-firmware-<ovmf pin>-<riscv64 pin>`
+  (the first 16 hex digits of each pinned SHA-256), in the `qemu-firmware`
+  directory. The packages are the same files on every image version, so
+  every cell reads the one entry.
 
 Every booting cell comes after its workflow's `qemu-debs` job (a `build-test.yml` cell through the
 `build` job it `needs:`, which `needs:` `qemu-debs`), which runs the
@@ -894,10 +916,11 @@ it runs on. The `.deb` download fetches the list's resolved set from the
 image's apt mirror; a fetch that fails or exceeds 120 s rewrites the apt
 sources, the image's `/etc/apt/apt-mirrors.txt` mirror list included, from
 `azure.archive.ubuntu.com` to `archive.ubuntu.com` and retries once,
-bounded at 1200 s. The firmware download tries the sources the action pins
-in turn, Arch's package mirror and then `archive.archlinux.org`, each with
-a 30 s connect bound, keeps the first package whose SHA-256 is the pinned
-one, and fails the job when no source serves it.
+bounded at 1200 s. The firmware download, for each package, tries the
+sources the action pins in turn, Arch's package mirror and then
+`archive.archlinux.org`, each with a 30 s connect bound, keeps the first
+package whose SHA-256 is the pinned one, and fails the job when no source
+serves it.
 When the `qemu-debs` job fails, the booting cells are skipped and the run
 fails.
 
@@ -908,13 +931,16 @@ whose version has an entry fetches nothing. When the entry is absent, or
 its set does not install, the cell runs the same bounded `.deb` download
 itself, installs offline from it, and saves the entry under its own key
 when the restore missed, so the next run on that version restores it. The
-`.deb` fallback leaves the firmware package alone: the cell checks the
-restored package's SHA-256 against the pin and keeps it, and fetches it
-from Arch's sources only when the firmware entry is absent or the hash
-differs, so a cell needs only the Ubuntu mirror while the firmware entry
-exists. It then checks the hash again, extracts the package's two
-images outside the checkout, and sets `SERAPH_RISCV_SECURE_CODE` and
-`SERAPH_RISCV_SECURE_VARS` to them for the job's later steps. An entry is
+`.deb` fallback leaves the firmware packages alone: the cell checks each
+restored package's SHA-256 against its pin and keeps it, and fetches it
+from Arch's sources only when it is absent or the hash differs, so a cell
+needs only the Ubuntu mirror while the firmware entry exists. It then
+checks each hash again, extracts the images outside the checkout, and sets
+`SERAPH_OVMF_CODE`, `SERAPH_OVMF_VARS`, `SERAPH_OVMF_SECURE_CODE`,
+`SERAPH_OVMF_SECURE_VARS`, `SERAPH_RISCV_SECURE_CODE` and
+`SERAPH_RISCV_SECURE_VARS` to them for the job's later steps, so every
+x86_64 launch and the riscv64 `secureboot` case boot on the pinned
+builds. An entry is
 saved only after its content is in place, a cell's `.deb` set only after
 it installed. The cells of one version that miss its entry together each
 download the set once, and each tries to save the one key: the first save
@@ -924,11 +950,11 @@ An entry saved by a run on `master` (a push run) is readable from every
 branch and tag, so both workflows and later runs share one entry per key.
 An entry saved by a pull-request run is readable only by runs of that pull
 request, so the `master` push runs seed the entries every pull request and
-tag run restores: the firmware entry once per pin, and a `.deb` entry for
+tag run restores: the firmware entry once per pair of pins, and a `.deb` entry for
 each image version a `master` run's job or cells land on. The pin, the
 install list and the keys move together: the `.deb` key derives from the
-image version and the action, and the firmware key from the pin, so a
-change to the list, the flags, the pin or the image version yields a new
+image version and the action, and the firmware key from the pins, so a
+change to the list, the flags, a pin or the image version yields a new
 entry.
 
 The `host-tests` job installs its own packages, the riscv64 user-mode emulator, cross compiler

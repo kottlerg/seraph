@@ -598,8 +598,8 @@ pub fn main_stack_growth(
 
 /// Alignment of a demand region's base: 64 KiB, one demand chunk
 /// (`memmgr_labels::DEMAND_CHUNK_BYTES`, counted from the region's base) and
-/// one riscv64 Svnapot group, so each whole chunk of the region is a 64 KiB
-/// window the kernel can map as one NAPOT translation
+/// the size of one riscv64 Svnapot group, so each whole chunk of the region
+/// is an aligned 64 KiB window, the unit one NAPOT translation maps
 /// (`docs/userspace-memory-model.md` § Page Reservations).
 pub const DEMAND_REGION_ALIGN: u64 = 0x1_0000;
 

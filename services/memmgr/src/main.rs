@@ -449,10 +449,12 @@ enum HoldKind
 /// The kinds of [`HoldKind`].
 const HOLD_KINDS: usize = 4;
 
-/// The holds of G by kind, and their cycle-counter ticks ([`hold_ticks`]),
-/// reported in `QUERY_POOL_STATUS` (services/memmgr/docs/ipc-interface.md
-/// § Label 6), so a measurement shows which sections of the fault path hold
-/// G and for how long (services/memmgr/docs/memory-pool.md § Concurrency).
+/// The holds of G by kind, and of a sample of them their cycle-counter ticks
+/// ([`hold_ticks`]), reported in `QUERY_POOL_STATUS`
+/// (services/memmgr/docs/ipc-interface.md § Label 6), so a measurement shows
+/// which sections of the fault path hold G and for how long
+/// (services/memmgr/docs/memory-pool.md § Concurrency). Every hold that
+/// counts excludes every other, as [`HoldTimes`] requires.
 static HOLDS: HoldTimes<HOLD_KINDS> = HoldTimes::new();
 
 /// The cycle counter of this CPU, which times a hold of G ([`HOLDS`]). A
@@ -471,8 +473,15 @@ struct Held
 {
     guard: SpinGuard<'static, MemLedger>,
     kind: HoldKind,
-    /// [`hold_ticks`] at the take.
-    taken: u64,
+    /// [`hold_ticks`] at the take, when the hold is one [`HOLDS`] times.
+    taken: Option<u64>,
+}
+
+/// The start of a hold of G just taken: [`hold_ticks`] when [`HOLDS`]
+/// picks the hold to time, else none.
+fn hold_start() -> Option<u64>
+{
+    HOLDS.sample().then(hold_ticks)
 }
 
 impl Held
@@ -480,7 +489,10 @@ impl Held
     /// Count the hold of G that ends now ([`HOLDS`]).
     fn count_hold(&self)
     {
-        HOLDS.count(self.kind as usize, self.taken, hold_ticks());
+        HOLDS.count(
+            self.kind as usize,
+            self.taken.map(|taken| (taken, hold_ticks())),
+        );
     }
 
     /// Count the hold this guard is in, and every later one, as `kind`.
@@ -525,7 +537,7 @@ fn lock_ledger() -> Held
     let held = Held {
         guard,
         kind: HoldKind::Other,
-        taken: hold_ticks(),
+        taken: hold_start(),
     };
     begin_section();
     held
@@ -540,7 +552,7 @@ fn release_for<R>(held: &mut Held, f: impl FnOnce() -> R) -> R
     signal_limits(held);
     held.count_hold();
     let r = held.guard.unlocked(f);
-    held.taken = hold_ticks();
+    held.taken = hold_start();
     begin_section();
     r
 }
@@ -2296,7 +2308,8 @@ fn pool_run_of(slot: u64) -> Option<FreeRun>
 /// committed draw found too few free pages since the draw room last opened,
 /// so memmgr evicts for frames until it opens, then the receive threads'
 /// cached pages, the lock and restore counts, and the swapped pages of the
-/// chunks lent to the committed draws, one snapshot so the
+/// chunks lent to the committed draws, and the holds of G by kind, one
+/// snapshot so the
 /// pool's accounts sum (services/memmgr/docs/ipc-interface.md § Label 6).
 /// Read-only; the caller asserts `system_ram == kernel_reserved + pool_total`.
 /// `pool_total` is the monotonic owned-RAM counter scaled to bytes; `free` is
@@ -2312,6 +2325,13 @@ fn handle_query_pool_status(l: &mut MemLedger, answer: &mut Answer, boot: &InitB
     let deferred_bytes = l.deferred.pages().saturating_mul(PAGE_SIZE);
     let largest_bytes = l.pool.largest_pages(&l.arena).saturating_mul(PAGE_SIZE);
     let reserve_bytes = reserve_pages(pool_total_pages()).saturating_mul(PAGE_SIZE);
+    let [take, end, refill, other] = [
+        HoldKind::FaultTake,
+        HoldKind::FaultEnd,
+        HoldKind::Refill,
+        HoldKind::Other,
+    ]
+    .map(|kind| HOLDS.read(kind as usize));
     // One `words` call: a chain of `word` calls copies the builder once per
     // word, past the stack-frame bound.
     let words = [
@@ -2346,14 +2366,18 @@ fn handle_query_pool_status(l: &mut MemLedger, answer: &mut Answer, boot: &InitB
         RESTORES.load(Ordering::Relaxed),
         RESTORE_HELD_US.load(Ordering::Relaxed),
         l.lent_pages().saturating_mul(PAGE_SIZE),
-        HOLDS.read(HoldKind::FaultTake as usize).0,
-        HOLDS.read(HoldKind::FaultTake as usize).1,
-        HOLDS.read(HoldKind::FaultEnd as usize).0,
-        HOLDS.read(HoldKind::FaultEnd as usize).1,
-        HOLDS.read(HoldKind::Refill as usize).0,
-        HOLDS.read(HoldKind::Refill as usize).1,
-        HOLDS.read(HoldKind::Other as usize).0,
-        HOLDS.read(HoldKind::Other as usize).1,
+        take.0,
+        take.1,
+        take.2,
+        end.0,
+        end.1,
+        end.2,
+        refill.0,
+        refill.1,
+        refill.2,
+        other.0,
+        other.1,
+        other.2,
     ];
     let reply = IpcMessage::builder(memmgr_errors::SUCCESS)
         .words(0, &words)

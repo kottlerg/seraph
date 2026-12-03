@@ -53,8 +53,9 @@ reading, column by column, each wrapping at 64 bits; `Reading::since_width` subt
 The kernel reads the same counter: a kernel built with its `sched-stages` feature calls
 `Counters::open()` and `read()` from `schedule()`, in kernel mode with interrupts disabled
 ([core/kernel/docs/scheduler.md](../../core/kernel/docs/scheduler.md#stage-breakdown) § Stage
-Breakdown), and memmgr reads it on each receive thread's own CPU to time each hold of its ledger
-lock ([services/memmgr/docs/memory-pool.md](../../services/memmgr/docs/memory-pool.md#concurrency)
+Breakdown), and memmgr reads it on each receive thread's own CPU to time a sample of the holds of
+its ledger lock
+([services/memmgr/docs/memory-pool.md](../../services/memmgr/docs/memory-pool.md#concurrency)
 § Concurrency).
 Both therefore stay free of syscalls, allocation and any other side effect: `open` builds the
 handle alone, and `read` executes the counter read and nothing else.

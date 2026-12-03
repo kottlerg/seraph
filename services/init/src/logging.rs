@@ -303,6 +303,7 @@ pub unsafe fn spawn_log_thread(
         };
         if placed.is_none()
         {
+            // log-lint: allow(sender-name) init's UART path before init-logd adds no sender name
             log("init: FATAL: cannot place log thread stack");
             syscall::thread_exit();
         }
@@ -321,6 +322,7 @@ pub unsafe fn spawn_log_thread(
     };
     if placed.is_none()
     {
+        // log-lint: allow(sender-name) init's UART path before init-logd adds no sender name
         log("init: FATAL: cannot place log thread IPC buffer");
         syscall::thread_exit();
     }
@@ -340,6 +342,7 @@ pub unsafe fn spawn_log_thread(
     )
     else
     {
+        // log-lint: allow(sender-name) init's UART path before init-logd adds no sender name
         log("init: FATAL: cannot create log thread");
         syscall::thread_exit();
     };
@@ -350,6 +353,7 @@ pub unsafe fn spawn_log_thread(
     // stops for both threads rather than faulting the log thread.
     if ioport_cap != 0 && syscall::ioport_bind(thread_cap, ioport_cap).is_err()
     {
+        // log-lint: allow(sender-name) init's UART path before init-logd adds no sender name
         log("init: log thread: ioport_bind failed; serial output stops");
         arch::current::serial_unbound();
     }
@@ -372,11 +376,13 @@ pub unsafe fn spawn_log_thread(
     };
     if configured.is_err()
     {
+        // log-lint: allow(sender-name) init's UART path before init-logd adds no sender name
         log("init: FATAL: cannot configure log thread");
         syscall::thread_exit();
     }
     if crate::start_thread(thread_cap).is_err()
     {
+        // log-lint: allow(sender-name) init's UART path before init-logd adds no sender name
         log("init: FATAL: cannot start log thread");
         syscall::thread_exit();
     }

@@ -5,12 +5,11 @@
 
 //! The log message lint of the lint pass of `cargo xtask build`: the properties
 //! of docs/coding-standards.md § Log Messages that a log call's format literal shows by itself,
-//! checked in every crate whose manifest opts in.
+//! checked in every Rust source file of the tree.
 //!
-//! A crate opts in with `log-lint = true` in its manifest's
-//! `[package.metadata.seraph]` table. The lint reads the first string literal of each log
-//! call ([`LOG_MACROS`] and the functions [`log_function`] names), after a
-//! leading level (`warn:`), and reports each [`Property`] it breaks. What a message
+//! The lint reads the first string literal of each log call ([`LOG_MACROS`] and the functions
+//! [`log_function`] names), after a leading level (`warn:`), and reports each [`Property`] it
+//! breaks. What a message
 //! says (one event, no explanation, a value's unit, the same words for one event, its level)
 //! needs a reader, and review judges it.
 //!
@@ -69,10 +68,6 @@ const LEVEL_WORDS: [&str; 9] = [
 
 /// The abbreviations that introduce an explanation or a list of examples.
 const EXPLANATION_MARKS: [&str; 3] = ["etc.", "e.g.", "i.e."];
-
-/// The manifest table and key by which a crate opts in.
-const OPT_IN_TABLE: &str = "[package.metadata.seraph]";
-const OPT_IN_KEY: &str = "log-lint";
 
 /// The prefix of an allow comment's text, after `//`.
 const ALLOW_PREFIX: &str = "log-lint:";
@@ -322,7 +317,8 @@ fn has_bare_hex(text: &str) -> bool
 /// Whether the first word of `text` is capitalised: an upper-case letter followed only by
 /// lower-case ones. An all-capitals word (an acronym, a marker), a word with an upper-case letter
 /// past its first (a type name), and a word that runs on into `_`, a digit, `<` or `::` (an
-/// identifier) are not; a single upper-case letter is only when a space follows it (an article).
+/// identifier, an AML operator such as `Notify(`) are not; a single upper-case letter is only when
+/// a space follows it (an article).
 fn leads_capitalised(text: &str) -> bool
 {
     let text = text.trim_start();
@@ -349,7 +345,7 @@ fn leads_capitalised(text: &str) -> bool
         .take(2)
         .collect::<String>();
     let identifier =
-        next.is_some_and(|c| c == '_' || c == '<' || c.is_ascii_digit()) || after == "::";
+        next.is_some_and(|c| matches!(c, '_' | '<' | '(') || c.is_ascii_digit()) || after == "::";
     !identifier
 }
 
@@ -388,6 +384,17 @@ impl Cursor
             self.line = self.line.saturating_add(1);
         }
         Some(c)
+    }
+
+    /// Consumes `c` when it is at the cursor; whether it was.
+    fn eat(&mut self, c: char) -> bool
+    {
+        let here = self.peek(0) == Some(c);
+        if here
+        {
+            self.bump();
+        }
+        here
     }
 
     fn starts_with(&self, s: &str) -> bool
@@ -581,6 +588,55 @@ impl Cursor
         ident
     }
 
+    /// Consumes what opens `wrap` around a message: `&[` for a slice, a path to `format_args`
+    /// and its `!(` for a `format_args!`. Whether it was there; the cursor is left past what it
+    /// read.
+    fn open_wrap(&mut self, wrap: Wrap) -> bool
+    {
+        match wrap
+        {
+            Wrap::Bare => true,
+            Wrap::Slice =>
+            {
+                if self.peek(0) != Some('&')
+                {
+                    return false;
+                }
+                self.bump();
+                self.skip_trivia();
+                self.eat('[')
+            }
+            Wrap::FormatArgs =>
+            {
+                let mut last = String::new();
+                loop
+                {
+                    if self.starts_with("::")
+                    {
+                        self.skip(2);
+                    }
+                    let ident = self.identifier();
+                    if ident.is_empty()
+                    {
+                        break;
+                    }
+                    last = ident;
+                    if !self.starts_with("::")
+                    {
+                        break;
+                    }
+                }
+                if last != "format_args" || self.peek(0) != Some('!')
+                {
+                    return false;
+                }
+                self.bump();
+                self.skip_trivia();
+                self.eat('(')
+            }
+        }
+    }
+
     /// The level keyword a log call's arguments start with, consumed with its colon; `None`, the
     /// cursor unmoved, when they start with none.
     fn level(&mut self) -> Option<String>
@@ -633,18 +689,51 @@ impl BareLog
     }
 }
 
-/// The number of arguments before the message when `name`, qualified by the path segment
-/// `qualifier`, is a log function: init's `logging::log` (bare where [`BareLog::Logging`]), logd's
-/// `self_log` and `retain_own` (after its level), and the `fatal` of the kernel and of logd;
-/// `None` for any other function.
-fn log_function(qualifier: Option<&str>, name: &str, bare_log: BareLog) -> Option<usize>
+/// What stands around a log function's message: the literal itself, the first element of a slice
+/// (`&[b"…", …]`), or the literal of a `format_args!`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wrap
+{
+    Bare,
+    Slice,
+    FormatArgs,
+}
+
+/// Where a log function's message stands: the number of arguments before it, and what wraps it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MessageArg
+{
+    before: usize,
+    wrap: Wrap,
+}
+
+impl MessageArg
+{
+    const fn at(before: usize, wrap: Wrap) -> Self
+    {
+        Self { before, wrap }
+    }
+}
+
+/// Where the message stands when `name`, qualified by the path segment `qualifier`, is a log
+/// function: init's `logging::log` (bare where [`BareLog::Logging`]), its `log_hex` (the prefix)
+/// and `log_parts` (the first part), logd's `self_log` and `retain_own` (after its level), the
+/// `fatal` of the kernel and of logd, and std's `__emit` and `__emit_at` (after its level), whose
+/// message is a `format_args!`; `None` for any other function.
+fn log_function(qualifier: Option<&str>, name: &str, bare_log: BareLog) -> Option<MessageArg>
 {
     match name
     {
-        "log" if qualifier == Some("logging") => Some(0),
-        "log" if qualifier.is_none() && bare_log == BareLog::Logging => Some(0),
-        "self_log" | "fatal" => Some(0),
-        "retain_own" => Some(1),
+        "log" if qualifier == Some("logging") => Some(MessageArg::at(0, Wrap::Bare)),
+        "log" if qualifier.is_none() && bare_log == BareLog::Logging =>
+        {
+            Some(MessageArg::at(0, Wrap::Bare))
+        }
+        "self_log" | "fatal" | "log_hex" => Some(MessageArg::at(0, Wrap::Bare)),
+        "retain_own" => Some(MessageArg::at(1, Wrap::Bare)),
+        "log_parts" => Some(MessageArg::at(0, Wrap::Slice)),
+        "__emit" => Some(MessageArg::at(0, Wrap::FormatArgs)),
+        "__emit_at" => Some(MessageArg::at(1, Wrap::FormatArgs)),
         _ => None,
     }
 }
@@ -802,10 +891,10 @@ fn scan(src: &str) -> (Vec<Call>, Vec<Report>)
                 qualifier = Some(ident);
                 continue;
             }
-            if let Some(before) =
+            if let Some(message) =
                 open_call(&mut cursor, qualifier.take().as_deref(), &ident, bare_log)
                 && let Some(call) =
-                    call_arguments(&mut cursor, line, before, &mut block, &mut reports)
+                    call_arguments(&mut cursor, line, message, &mut block, &mut reports)
             {
                 calls.push(call);
             }
@@ -821,15 +910,15 @@ fn scan(src: &str) -> (Vec<Call>, Vec<Report>)
     (calls, reports)
 }
 
-/// When the identifier just read, `ident` qualified by `qualifier`, opens a log call, the number
-/// of arguments before its message, the `!` and the opening delimiter of a macro, or the `(` of a
-/// function, consumed; `None` when it opens none.
+/// When the identifier just read, `ident` qualified by `qualifier`, opens a log call, where its
+/// message stands, the `!` and the opening delimiter of a macro, or the `(` of a function,
+/// consumed; `None` when it opens none.
 fn open_call(
     cursor: &mut Cursor,
     qualifier: Option<&str>,
     ident: &str,
     bare_log: BareLog,
-) -> Option<usize>
+) -> Option<MessageArg>
 {
     if LOG_MACROS.contains(&ident) && cursor.peek(0) == Some('!')
     {
@@ -838,38 +927,41 @@ fn open_call(
         if matches!(cursor.peek(0), Some('(' | '[' | '{'))
         {
             cursor.bump();
-            return Some(0);
+            return Some(MessageArg::at(0, Wrap::Bare));
         }
         return None;
     }
-    let before = log_function(qualifier, ident, bare_log)?;
+    let message = log_function(qualifier, ident, bare_log)?;
     if cursor.peek(0) == Some('(')
     {
         cursor.bump();
-        return Some(before);
+        return Some(message);
     }
     None
 }
 
-/// Reads a log call's leading level and first string literal, the cursor past its opening
-/// delimiter; `None` when its message is not a literal.
+/// Reads a log call's leading level and the string literal of its message, the cursor past its
+/// opening delimiter; `None` when its message is not a literal.
 fn call_arguments(
     cursor: &mut Cursor,
     line: usize,
-    before: usize,
+    message: MessageArg,
     block: &mut AllowBlock,
     reports: &mut Vec<Report>,
 ) -> Option<Call>
 {
     let allows = block.take_for(line);
-    for _ in 0..before
+    for _ in 0..message.before
     {
         cursor.skip_argument();
     }
     cursor.skip_trivia();
     let level = cursor.level();
     cursor.skip_trivia();
-    let Some((prefix, hashes)) = cursor.literal_start()
+    let opened = cursor.open_wrap(message.wrap);
+    cursor.skip_trivia();
+    let literal = cursor.literal_start().filter(|_| opened);
+    let Some((prefix, hashes)) = literal
     else
     {
         // A call whose message is not a literal has nothing to judge; its allows suppress
@@ -933,31 +1025,6 @@ fn lint_source(src: &str, names: &[String]) -> Vec<Report>
 
 // ── Crates ──────────────────────────────────────────────────────────────────
 
-/// Whether a manifest sets [`OPT_IN_KEY`] to `true` in its [`OPT_IN_TABLE`].
-fn opts_in(manifest: &str) -> bool
-{
-    let mut in_table = false;
-    for line in manifest.lines().map(str::trim)
-    {
-        if line.starts_with('[')
-        {
-            in_table = line == OPT_IN_TABLE;
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=')
-        else
-        {
-            continue;
-        };
-        let value = value.split('#').next().map_or("", str::trim);
-        if in_table && key.trim() == OPT_IN_KEY && value == "true"
-        {
-            return true;
-        }
-    }
-    false
-}
-
 /// The names a manifest gives its package and its binaries: the names its lines are logged
 /// under.
 fn crate_names(manifest: &str) -> Vec<String>
@@ -991,24 +1058,42 @@ fn skipped_dir(name: &str) -> bool
     name == "target" || name.starts_with('.')
 }
 
-/// The directories under `root` whose `Cargo.toml` opts in, sorted.
-fn opted_in_crates(root: &Path) -> Result<Vec<PathBuf>>
+/// The Rust source files under `root`, sorted, each with the names of the crate it belongs to:
+/// those of the manifest in its directory or the nearest one above it. A file under no package's
+/// manifest, such as the std overlay's sources under `runtime/ruststd/src`, is logged under its
+/// program's name, and has none.
+fn sources(root: &Path) -> Result<Vec<(PathBuf, Vec<String>)>>
 {
     let mut found = Vec::new();
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(dir) = pending.pop()
+    let mut pending = vec![(root.to_path_buf(), Vec::new())];
+    while let Some((dir, inherited)) = pending.pop()
     {
         let manifest = dir.join("Cargo.toml");
-        if manifest.is_file()
+        let names = if manifest.is_file()
         {
-            let text = fs::read_to_string(&manifest)
-                .with_context(|| format!("reading {}", manifest.display()))?;
-            if opts_in(&text)
+            crate_names(
+                &fs::read_to_string(&manifest)
+                    .with_context(|| format!("reading {}", manifest.display()))?,
+            )
+        }
+        else
+        {
+            inherited
+        };
+        for entry in fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))?
+        {
+            let path = entry
+                .with_context(|| format!("reading {}", dir.display()))?
+                .path();
+            if path.extension().is_some_and(|e| e == "rs") && path.is_file()
             {
-                found.push(dir.clone());
+                found.push((path, names.clone()));
             }
         }
-        pending.extend(subdirs(&dir)?);
+        for sub in subdirs(&dir)?
+        {
+            pending.push((sub, names.clone()));
+        }
     }
     found.sort();
     Ok(found)
@@ -1030,38 +1115,7 @@ fn subdirs(dir: &Path) -> Result<Vec<PathBuf>>
     Ok(dirs)
 }
 
-/// The Rust source files of the crate at `dir`, sorted: those under it but under no nested
-/// crate's directory.
-fn crate_sources(dir: &Path) -> Result<Vec<PathBuf>>
-{
-    let mut files = Vec::new();
-    let mut pending = vec![dir.to_path_buf()];
-    while let Some(current) = pending.pop()
-    {
-        for entry in
-            fs::read_dir(&current).with_context(|| format!("reading {}", current.display()))?
-        {
-            let path = entry
-                .with_context(|| format!("reading {}", current.display()))?
-                .path();
-            if path.extension().is_some_and(|e| e == "rs") && path.is_file()
-            {
-                files.push(path);
-            }
-        }
-        for sub in subdirs(&current)?
-        {
-            if !sub.join("Cargo.toml").is_file()
-            {
-                pending.push(sub);
-            }
-        }
-    }
-    files.sort();
-    Ok(files)
-}
-
-/// Checks the log messages of every crate under `root` that opts in, printing each report as
+/// Checks the log messages of every Rust source file under `root`, printing each report as
 /// `<path>:<line>: <finding>`.
 ///
 /// # Errors
@@ -1071,26 +1125,18 @@ fn crate_sources(dir: &Path) -> Result<Vec<PathBuf>>
 pub fn check(root: &Path) -> Result<()>
 {
     let mut failures = Vec::new();
-    for dir in opted_in_crates(root)?
+    for (file, names) in sources(root)?
     {
-        let manifest = dir.join("Cargo.toml");
-        let names = crate_names(
-            &fs::read_to_string(&manifest)
-                .with_context(|| format!("reading {}", manifest.display()))?,
-        );
-        for file in crate_sources(&dir)?
+        let src =
+            fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
+        let shown = file
+            .strip_prefix(root)
+            .unwrap_or(&file)
+            .display()
+            .to_string();
+        for report in lint_source(&src, &names)
         {
-            let src =
-                fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
-            let shown = file
-                .strip_prefix(root)
-                .unwrap_or(&file)
-                .display()
-                .to_string();
-            for report in lint_source(&src, &names)
-            {
-                failures.push(format!("{shown}:{}: {}", report.line, report.finding));
-            }
+            failures.push(format!("{shown}:{}: {}", report.line, report.finding));
         }
     }
     if failures.is_empty()
@@ -1216,6 +1262,7 @@ mod tests
             "Phase4 done",
             "{name} ready",
             "I/O error",
+            "Notify(\\_SB.PCI0, 0x3) evaluated",
         ]
         {
             assert_eq!(broken(fine, None), NONE, "{fine}");
@@ -1266,6 +1313,24 @@ mod tests
         let (calls, _) = scan(src);
         let texts: Vec<&str> = calls.iter().map(|c| c.text.as_str()).collect();
         assert_eq!(texts, ["a", "b", "e", "f", "g"]);
+    }
+
+    #[test]
+    fn the_scan_reads_inits_hex_and_parts_messages_and_stds_format_arguments()
+    {
+        let src = concat!(
+            "bootstrap::log_hex(\"a=\", bias);\n",
+            "log_parts(&[b\"b \", name]);\n",
+            "logging::log_parts(&[\n    b\"c \",\n]);\n",
+            "log_parts(&[name, b\": not read\"]);\n",
+            "log_parts(parts);\n",
+            "__emit_at(LEVEL_WARN, core::format_args!(\"d {err}\"));\n",
+            "__emit(::core::format_args!(\"e\"));\n",
+            "__emit_at(level, args);\n",
+        );
+        let (calls, _) = scan(src);
+        let texts: Vec<&str> = calls.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, ["a=", "b ", "c ", "d {err}", "e"]);
     }
 
     #[test]
@@ -1355,17 +1420,6 @@ mod tests
     }
 
     #[test]
-    fn a_crate_opts_in_only_by_the_key_set_true_in_the_seraph_metadata_table()
-    {
-        assert!(opts_in(
-            "[package]\nname = \"a\"\n\n[package.metadata.seraph]\nlog-lint = true # held\n"
-        ));
-        assert!(!opts_in("[package.metadata.seraph]\nlog-lint = false\n"));
-        assert!(!opts_in("[package.metadata.other]\nlog-lint = true\n"));
-        assert!(!opts_in("[package]\nname = \"a\"\n"));
-    }
-
-    #[test]
     fn a_crates_names_are_its_package_and_binary_names_once_each()
     {
         let manifest = "[package]\nname = \"fatfs\"\n\n[[bin]]\nname = \"fatfs\"\n\n[[bin]]\nname = \"fsck\"\n\n[dependencies]\nname = \"x\"\n";
@@ -1388,17 +1442,32 @@ mod tests
         fs::write(path, text).unwrap();
     }
 
+    /// The sources `check` reads under `root`, relative to it, each with its crate's names.
+    fn read_sources(root: &Path) -> Vec<(String, Vec<String>)>
+    {
+        sources(root)
+            .unwrap()
+            .into_iter()
+            .map(|(path, names)| {
+                let shown = path.strip_prefix(root).unwrap().display().to_string();
+                (shown, names)
+            })
+            .collect()
+    }
+
     #[test]
-    fn the_check_reads_only_opted_in_crates_and_not_their_nested_crates_or_build_output()
+    fn the_check_reads_every_source_under_its_nearest_crates_names_but_no_build_output()
     {
         let root = scratch("tree");
-        put(
-            &root.join("a/Cargo.toml"),
-            "[package]\nname = \"a\"\n[package.metadata.seraph]\nlog-lint = true\n",
-        );
+        put(&root.join("Cargo.toml"), "[workspace]\nmembers = [\"a\"]\n");
+        put(&root.join("a/Cargo.toml"), "[package]\nname = \"a\"\n");
         put(&root.join("a/src/main.rs"), "fn f() { log!(\"ready\"); }\n");
         put(
             &root.join("a/target/x.rs"),
+            "fn f() { log!(\"Ready.\"); }\n",
+        );
+        put(
+            &root.join("a/.hidden/x.rs"),
             "fn f() { log!(\"Ready.\"); }\n",
         );
         put(
@@ -1407,17 +1476,24 @@ mod tests
         );
         put(
             &root.join("a/inner/src/lib.rs"),
-            "fn f() { log!(\"Ready.\"); }\n",
+            "fn f() { log!(\"a: ready\"); }\n",
         );
-        put(&root.join("b/Cargo.toml"), "[package]\nname = \"b\"\n");
         put(
-            &root.join("b/src/main.rs"),
-            "fn f() { log!(\"Ready.\"); }\n",
+            &root.join("std/src/sys/fs.rs"),
+            "fn f() { log!(\"a: ready\"); }\n",
+        );
+        assert_eq!(
+            read_sources(&root),
+            [
+                ("a/inner/src/lib.rs".to_string(), names(&["inner"])),
+                ("a/src/main.rs".to_string(), names(&["a"])),
+                ("std/src/sys/fs.rs".to_string(), names(&[])),
+            ]
         );
         check(&root).unwrap();
         put(
-            &root.join("a/src/more.rs"),
-            "fn g() { log!(\"a: ready\"); }\n",
+            &root.join("std/src/sys/fs.rs"),
+            "fn f() { log!(\"Ready\"); }\n",
         );
         assert!(check(&root).is_err());
         let _ = fs::remove_dir_all(&root);

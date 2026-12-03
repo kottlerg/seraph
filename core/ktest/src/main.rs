@@ -400,6 +400,7 @@ impl<const PAGES: usize> GuardedStack<PAGES>
             };
             if unmapped.is_err()
             {
+                // log-lint: allow(sender-name) ktest's log writes no sender name
                 log("ktest: FATAL: cannot unmap a child stack's guard");
                 halt();
             }
@@ -697,6 +698,7 @@ extern "C" fn run(info_ptr: u64) -> !
     // SAFETY: called once, single-threaded, InitInfo is valid.
     unsafe { framebuffer::init(info, info.aspace_cap) };
 
+    // log-lint: allow(sender-name) ktest's log adds no name; xtask cet.rs, timing.rs match it
     log("ktest: starting");
 
     let aspace_cap = info.aspace_cap;
@@ -710,6 +712,7 @@ extern "C" fn run(info_ptr: u64) -> !
     // object lives in it besides the buffer, which ktest reaches only through
     // the raw `ipc_buf` pointer, holding no reference across an IPC syscall.
     unsafe { syscall::ipc_buffer_set(ipc_buf_ptr as u64) }.unwrap_or_else(|_| {
+        // log-lint: allow(sender-name) ktest's log writes no sender name
         log("ktest: FATAL: ipc_buffer_set failed");
         halt()
     });
@@ -778,6 +781,7 @@ extern "C" fn run(info_ptr: u64) -> !
             wait_seconds(config.timeout_secs);
         }
 
+        // log-lint: allow(sender-name) ktest's log writes no sender name
         log("ktest: shutdown");
         // Brief unconditional wait so the terminal-marker lines (the
         // `[ktest] ALL TESTS PASSED` / `SOME TESTS FAILED` line and
@@ -794,6 +798,7 @@ extern "C" fn run(info_ptr: u64) -> !
         arch::shutdown(info);
 
         // The shutdown could not be issued; fall through to thread_exit.
+        // log-lint: allow(sender-name) ktest's log writes no sender name
         log("ktest: shutdown failed, exiting harness thread");
     }
 
@@ -807,6 +812,7 @@ fn run_tiers(ctx: &TestContext, config: &cmdline::KtestConfig)
     // ── Tier 1: per-syscall isolation ─────────────────────────────────────────
     if config.run_unit
     {
+        // log-lint: allow(sender-name) ktest's log adds no name; xtask timing.rs matches it
         log("ktest: --- Tier 1: syscall isolation ---");
         unit::run_all(ctx);
     }
@@ -814,6 +820,7 @@ fn run_tiers(ctx: &TestContext, config: &cmdline::KtestConfig)
     // ── Tier 2: cross-subsystem integration ───────────────────────────────────
     if config.run_integration
     {
+        // log-lint: allow(sender-name) ktest's log adds no name; xtask timing.rs matches it
         log("ktest: --- Tier 2: integration ---");
         integration::run_all(ctx);
     }
@@ -821,6 +828,7 @@ fn run_tiers(ctx: &TestContext, config: &cmdline::KtestConfig)
     // ── Tier S: stress tests ─────────────────────────────────────────────────
     if config.run_stress
     {
+        // log-lint: allow(sender-name) ktest's log adds no name; xtask timing.rs matches it
         log("ktest: --- Tier S: stress ---");
         stress::run_all(ctx);
     }
@@ -828,6 +836,7 @@ fn run_tiers(ctx: &TestContext, config: &cmdline::KtestConfig)
     // ── Tier 3: benchmarks ────────────────────────────────────────────────────
     if config.run_bench
     {
+        // log-lint: allow(sender-name) ktest's log adds no name; xtask timing.rs matches it
         log("ktest: --- Tier 3: benchmarks ---");
         bench::run_all(ctx, config.bench_iters);
     }
@@ -835,6 +844,7 @@ fn run_tiers(ctx: &TestContext, config: &cmdline::KtestConfig)
     // ── Tier I: exact counts under icount ─────────────────────────────────────
     if config.run_icount
     {
+        // log-lint: allow(sender-name) ktest's log adds no name; xtask timing.rs matches it
         log("ktest: --- Tier I: exact counts under icount ---");
         arch::run_icount(ctx);
     }
@@ -854,6 +864,7 @@ fn report(config: &cmdline::KtestConfig) -> bool
     let unmatched = config.selection.is_some() && passed == 0 && failed == 0;
     if unmatched
     {
+        // log-lint: allow(sender-name) ktest's log adds no name; core/ktest/README.md names it
         log("ktest: selection matched no test");
     }
     let all_passed = failed == 0 && !unmatched;

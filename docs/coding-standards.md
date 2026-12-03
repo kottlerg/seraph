@@ -516,8 +516,8 @@ The levels, and which one a line takes, are in
 [services/logd/docs/ipc-interface.md § Levels](../services/logd/docs/ipc-interface.md#levels),
 including the lines an xtask check or a CI pattern matches, which change only with their check.
 These rules govern every new or changed message; existing messages are brought to them
-separately. In a crate whose manifest opts in, `cargo xtask build` checks the rules that a
-message's literal shows by itself
+separately. In every crate, `cargo xtask build` checks the rules that a message's literal
+shows by itself, in the log calls it reads
 ([xtask/README.md](../xtask/README.md#cargo-xtask-build) § `cargo xtask build`).
 
 - A message MUST report one event: what happened, to what, and the values needed to act on it,
@@ -850,8 +850,8 @@ capacity: usize,
 mandated lint groups and treats all warnings as errors. The command's options are listed
 in [xtask/README.md](../xtask/README.md) § `cargo xtask build`. `cargo xtask test` runs Clippy
 over test code the same way (§ Clippy) before it runs the unit tests. Both check the formatting
-of the Rust source first (§ Formatters), and `cargo xtask build` then the log messages of the
-crates that opt in (§ Log Messages).
+of the Rust source first (§ Formatters), and `cargo xtask build` then the log messages of every
+crate (§ Log Messages).
 
 ---
 

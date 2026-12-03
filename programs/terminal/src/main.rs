@@ -71,7 +71,7 @@ fn main() -> !
         bootstrap_seeds(info.creator_endpoint, ipc_buf)
     else
     {
-        std::os::seraph::log!(error: "terminal: a seed is missing; exiting");
+        std::os::seraph::log!(error: "bootstrap seed missing");
         std::process::exit(1);
     };
     // SAFETY: ipc_buf is the registered IPC buffer.
@@ -79,7 +79,7 @@ fn main() -> !
     let Some(input_driver) = input.await_first("input")
     else
     {
-        std::os::seraph::log!(error: "terminal: no input device; exiting");
+        std::os::seraph::log!(error: "no input device");
         std::process::exit(1);
     };
     // The framebuffer is the primary output but optional: a headless boot has
@@ -89,14 +89,14 @@ fn main() -> !
     let framebuffer = unsafe { device_tracker::Device::start(fb_class, "framebuffer", ipc_buf) };
     if framebuffer.current().is_none()
     {
-        std::os::seraph::log!(warn: "terminal: framebuffer unavailable; serial-only output");
+        std::os::seraph::log!(warn: "no framebuffer device");
     }
     // SAFETY: ipc_buf is the registered IPC buffer.
     let serial = unsafe { device_tracker::Device::start(serial_class, "serial", ipc_buf) };
     let Some(serial_driver) = serial.await_first("serial")
     else
     {
-        std::os::seraph::log!(error: "terminal: no serial device; exiting");
+        std::os::seraph::log!(error: "no serial device");
         std::process::exit(1);
     };
 
@@ -163,7 +163,7 @@ fn run(client: &mut session::Client, rx: &Receiver<Msg>, tx: &Sender<Msg>, sink:
                 Ok(Msg::SessionEnded) => break,
                 Err(_) =>
                 {
-                    std::os::seraph::log!(error: "terminal: input channel closed; exiting");
+                    std::os::seraph::log!(error: "input channel closed");
                     std::process::exit(1);
                 }
             }
@@ -174,11 +174,11 @@ fn run(client: &mut session::Client, rx: &Receiver<Msg>, tx: &Sender<Msg>, sink:
         {
             Ok(Ok(status)) =>
             {
-                std::os::seraph::log!("terminal: session ended ({status}); opening another");
+                std::os::seraph::log!("session ended, {status}");
             }
             Ok(Err(_)) | Err(_) =>
             {
-                std::os::seraph::log!(warn: "terminal: session end unread; opening another");
+                std::os::seraph::log!(warn: "session end status unread");
             }
         }
     }
@@ -219,7 +219,7 @@ fn discipline(bytes: &[u8], line: &mut Vec<u8>, sink: &mut Sink, mut stdin: Opti
                 if let Some(si) = stdin.as_deref_mut()
                     && (si.write_all(line).is_err() || si.flush().is_err())
                 {
-                    std::os::seraph::log!(warn: "terminal: write to the leader's stdin failed");
+                    std::os::seraph::log!(warn: "write to the leader's stdin failed");
                 }
                 line.clear();
             }

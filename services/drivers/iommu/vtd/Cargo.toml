@@ -32,8 +32,5 @@ syscall-abi = { path = "../../../../abi/syscall" }
 driver-binding = { path = "../../../../shared/driver-binding" }
 iommu-store = { path = "../store" }
 
-[package.metadata.seraph]
-log-lint = true
-
 [lints]
 workspace = true

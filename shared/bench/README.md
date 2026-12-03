@@ -283,7 +283,7 @@ and the check rests on the invariant TSC § Counters requires.
 | [`core/ktest`](../../core/ktest/README.md) | `ktest` | Tier 3, one line per kernel benchmark (§ Tier 3) |
 | [`services/fixtures/fsbench`](../../services/fixtures/fsbench/README.md) | `fsbench` | `fsbench.read`, per read size and path; `fsbench.write`, per write size; `fsbench.open`, at `depth=3`; at more than one CPU, the window rows `fsbench.read size=16 path=inline affinity=any` and `fsbench.open depth=3 affinity=any` |
 | [`core/kernel`](../../core/kernel/README.md), with its `sched-stages` feature | none: it prints no result line | `SYS_SYSTEM_INFO(SchedStages)`, the cycles of each stage of `schedule()`, which ktest's `context_switch_pair` line reports as extras |
-| [`services/ubench`](../../services/ubench/README.md) | `ubench` | `ubench.ipc_rt`, `ubench.fault_fill`, `ubench.fault_scaling`, `ubench.cow_fault`, `ubench.shmem_ring`, `ubench.pipeline`, `ubench.console_write`, `ubench.fault_rate`, per variant, and `ubench.empty_window` |
+| [`services/ubench`](../../services/ubench/README.md) | `ubench` | `ubench.ipc_rt`, `ubench.fault_fill`, `ubench.fault_scaling`, `ubench.cow_fault`, `ubench.shmem_ring`, `ubench.pipeline`, `ubench.console_write`, `ubench.fault_rate`, `ubench.tlb_reach`, per variant, and `ubench.empty_window` |
 
 ---
 

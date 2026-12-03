@@ -80,7 +80,7 @@ iterations before its timed ones.
 | `fsbench` | — | [`/tests/fixtures/programs/fsbench`](../fixtures/fsbench/README.md) spawned with no iteration count, its full benchmark, which logs its own `fsbench.read`, `fsbench.write` and `fsbench.open` lines | as fsbench's |
 | `empty_window` | — | Two counter reads with nothing between them: the offset every other line includes ([docs/testing.md § Benchmarks](../../docs/testing.md#benchmarks-bench-cell)) | 1024, after 64 |
 | `fault_rate` | `procs=1\|2\|4\|8 pages=16` | A window in which k processes, process i pinned to CPU i, each take the first store into 16 chunks of a region of its own, `DEMAND_CHUNK_PAGES` pages each, so that memmgr backs `window_ops=` 16·k chunks. Each process is [`program-modes faultstorm`](../fixtures/program-modes/README.md#faultstorm) in `touch`; between two windows each replaces its region with a fresh one, untimed. ubench's thread times the window from CPU 0 (below). A count above the CPUs online logs a SKIP line | 16 per count, after a calibration and 2 |
-| `tlb_reach` | `mib=4\|256` | 4096 dependent 8-byte reads (`accesses=`) in one demand region of 256 MiB, each read's word holding the address of the next: a chase round one random cycle (Sattolo's shuffle, fixed seed) through 65536 words, one per cache line. `mib=256` puts each word in a page of its own; `mib=4` packs 64 into each of the region's first 1024 pages. Both read the same 4 MiB of lines in the same order | 64 per case, after 16 (one lap of the cycle) |
+| `tlb_reach` | `mib=4\|256` | 4096 dependent 8-byte reads (`accesses=`) in one demand region of 256 MiB, each read's word holding the address of the next: a chase round one random cycle (Sattolo's shuffle, fixed seed) through 32768 words, each alone in its aligned pair of cache lines and at the same offset in its page in either case. `mib=256` puts each word in a page of its own, every other page of the region; `mib=4` packs 32 into each of the region's first 1024 pages | 64 per case, after 8 (one lap of the cycle) |
 
 The `fault` line of `fault_fill` carries two extras, read outside the timed window from ubench's
 own charge, `QUERY_MEMORY_USAGE` before and after each store: `faults=`, the timed stores memmgr
@@ -153,11 +153,14 @@ fall in no other benchmark's windows: memmgr serves that reclaim before the faul
 
 `tlb_reach` measures what a read costs as the pages it reaches outgrow the TLBs, on the demand
 path a process's own memory takes (`register_demand_paged`), the path that large pages for
-userspace change (#44). Its two cases read the same words, one per cache line, in the same order,
-and differ only in how many pages those words spread over: 65536 at `mib=256`, past every level of
-a TLB of 4 KiB pages, and 1024 at `mib=4`, within a second-level TLB. The data the reads touch and
-the instructions are the same in both, so `mib=256` less `mib=4` in one host-mode run is the
-translation's cost alone: the walks and the page-table lines they read. With no hardware event
+userspace change (#44). Its two cases read 32768 words in the same order, each at the same offset
+in its page in both and alone in its aligned pair of cache lines, so that no adjacent-line prefetch
+fills a line another read takes; they differ in how many pages the words spread over: 32768 at
+`mib=256`, past every level of a TLB of 4 KiB pages, and 1024 at `mib=4`, within a second-level
+TLB. The instructions, the number of lines and their offsets are the same in both, so `mib=256`
+less `mib=4` in one host-mode run is the translation's cost, the walks and the page-table lines they
+read, together with whatever the physical frames memmgr backed each case with do to the caches'
+sets, which neither case chooses. With no hardware event
 counter on a line ([shared/bench/README.md § Event
 counters](../../shared/bench/README.md#event-counters)) that difference is how the cost is read.
 Under icount both cases count the same instructions, and their lines guard the loop and the absence

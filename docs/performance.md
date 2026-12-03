@@ -67,7 +67,7 @@ counter reads' own cost, which the suite's `empty_window` row measures
 | `ubench.cow_fault threads=k` | `threads=1` + what k concurrent copy-on-write breaks cost each other in memmgr and the kernel |
 | `ubench.pipeline work=w` | 64 items' transfer through the pipe's ring and its doorbells, and `w` iterations of work per item on each side; throughput is `window_ops=` over the sample |
 | `ktest.tlb_reach pages=N` | 256 dependent loads; under host mode the growth over `pages=16` is the translations the TLBs no longer hold |
-| `ubench.tlb_reach mib=M` | 4096 dependent loads in a demand region, the same cache lines in the same order at either `mib=` |
+| `ubench.tlb_reach mib=M` | 4096 dependent loads in a demand region, in the same order and at the same in-page offsets at either `mib=`, each alone in its pair of cache lines |
 
 Each difference below isolates one mechanism, both rows running the same path otherwise:
 
@@ -80,7 +80,7 @@ Each difference below isolates one mechanism, both rows running the same path ot
 | `ipc_round_trip words=0 placement=apart` − `placement=same` | A recipient on another CPU: the cross-CPU wake and its return |
 | `notification_cross_cpu` − `notification_roundtrip` | A wake of a thread parked on an idle CPU |
 | `ubench.fault_fill path=fault` − `path=grant` | A demand fault against an explicit grant of the same chunk |
-| `ubench.tlb_reach mib=256` − `mib=4` | The translation of a read in a demand region whose pages outgrow the TLBs: the walks and the page-table lines they read |
+| `ubench.tlb_reach mib=256` − `mib=4` | The translation of a read in a demand region whose pages outgrow the TLBs: the walks and the page-table lines they read, with the cache placement of the frames each case's pages lie in |
 | Any row − its suite's `empty_window` | The region alone; exact under icount only for a window on one CPU that does not idle and that no interrupt or other thread enters |
 
 The `sched-stages` extras of `context_switch_pair` split a switch into its stages, under the

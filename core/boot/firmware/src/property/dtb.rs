@@ -7,10 +7,13 @@
 //! records into the open node as the Devicetree Specification 0.4's
 //! structure block nests them and the bindings the walk reads (`reg` of two
 //! cells each, `ranges` of a PCI host, the CPU node's `compatible`, `reg`,
-//! `status`, `riscv,isa-extensions`, `riscv,isa` and `mmu-type`, the AIA
-//! IMSIC's and APLIC's properties) lay them out, and the tree's answers are
-//! the walks' reports combined as `crate::dtb::Tree` documents.
+//! `status`, `riscv,isa-extensions`, `riscv,isa`, `mmu-type` and
+//! `numa-node-id`, a memory node's `device_type`, `reg` and `numa-node-id`,
+//! the `distance-map`'s `distance-matrix`, the AIA IMSIC's and APLIC's
+//! properties) lay them out, and the tree's answers are the walks' reports
+//! combined as `crate::dtb::Tree` documents.
 
+use boot_protocol::NumaRange;
 use boot_protocol::riscv_paging::PagingMode;
 use firmware_tables::fdt::{Fdt, FdtEvent};
 
@@ -18,10 +21,11 @@ use super::acpi::isa_names;
 use super::{be32, be64, list_holds};
 use crate::dtb::{
     CompatibleWalk, Cpu, CpuIntcWalk, CpuState, CpuWalk, FdtNode, IntcState, Limits, MAX_DEPTH,
-    MAX_REG_ENTRIES, Step, Tree, hart_imsic_file, imsic_file_in_regs, imsic_layout,
-    is_supervisor_imsic, mmu_type, pci_ranges, timebase_value,
+    MAX_REG_ENTRIES, MemoryState, MemoryWalk, Step, Tree, distance_map_entry, hart_imsic_file,
+    imsic_file_in_regs, imsic_layout, is_supervisor_imsic, mmu_type, pci_ranges, timebase_value,
 };
 use crate::isa::HART_CAP_NAMES;
+use crate::numa::NO_DOMAIN;
 
 /// The CPU nodes whose placement the check compares.
 const MAX_HARTS: usize = 16;
@@ -54,6 +58,7 @@ pub(crate) fn dtb_holds(input: &[u8])
     };
     let uart = compatible_walks_hold(&fdt, &tree);
     cpu_walks_hold(&fdt, &tree);
+    numa_walks_hold(&fdt, &tree);
     if let Some((at, data)) = tree.find_prop(b"rng-seed")
     {
         assert_eq!(input.get(at..at.saturating_add(data.len())), Some(data));
@@ -476,6 +481,306 @@ pub(crate) fn intc_step_holds<const D: usize>(
         },
     );
     step
+}
+
+// ── NUMA ────────────────────────────────────────────────────────────────────
+
+/// Slots the checks of the memory ranges give the tree's at most.
+const MAX_RANGES: usize = 8;
+
+/// The CPU IDs the check of the CPU domains lists at most: the tree's first
+/// harts and one that none names.
+const MAX_IDS: usize = 5;
+
+/// What the checks fill a range slot with that a decoder must not touch.
+const UNTOUCHED: NumaRange = NumaRange {
+    base: 0xdead_0000,
+    size: 0xbeef,
+    node: 0x7777,
+    reserved: 9,
+};
+
+/// The memory-node state `s` becomes once the property `name` of value `data`
+/// is recorded, with whether a `reg` overflowed it: `device_type` of `memory`
+/// with or without its NUL, `reg` as entries of two cells each, a
+/// `numa-node-id` of a cell or more as its first.
+fn memory_reading(mut s: MemoryState, name: &[u8], data: &[u8]) -> (MemoryState, bool)
+{
+    let mut truncated = false;
+    match name
+    {
+        b"device_type" =>
+        {
+            s.is_memory = s.is_memory || data.strip_suffix(&[0]).unwrap_or(data) == b"memory";
+        }
+        b"reg" =>
+        {
+            for i in 0..data.len() / 16
+            {
+                if s.reg_count == MAX_REG_ENTRIES
+                {
+                    truncated = true;
+                    break;
+                }
+                if let Some(slot) = s.reg_entries.get_mut(s.reg_count)
+                {
+                    *slot = (
+                        be64(data, 16usize.saturating_mul(i)).unwrap_or(0),
+                        be64(data, 16usize.saturating_mul(i).saturating_add(8)).unwrap_or(0),
+                    );
+                }
+                s.reg_count = s.reg_count.saturating_add(1);
+            }
+        }
+        b"numa-node-id" if data.len() >= 4 => s.numa_node = be32(data, 0),
+        _ =>
+        {}
+    }
+    (s, truncated)
+}
+
+/// Check one step of the memory-node walk from its state.
+///
+/// # Panics
+///
+/// When the step breaks its contract.
+pub(crate) fn memory_step_holds<const D: usize>(
+    walk: &mut MemoryWalk<D>,
+    event: FdtEvent<'_>,
+) -> Step<MemoryState>
+{
+    let (depth, before, limits) = (walk.depth, walk.states, walk.limits);
+    let step = walk.step(event);
+    nesting_holds(
+        &event,
+        depth,
+        &before,
+        &walk.states,
+        walk.depth,
+        &step,
+        MemoryState::EMPTY,
+        |s| s.is_memory.then_some(*s),
+        |s| match event
+        {
+            FdtEvent::Prop { name, data, .. } => memory_reading(*s, name, data).0,
+            FdtEvent::BeginNode { .. } | FdtEvent::EndNode => *s,
+        },
+    );
+    let opened_past = matches!(event, FdtEvent::BeginNode { .. }) && depth >= D;
+    assert_eq!(walk.limits.too_deep, limits.too_deep || opened_past);
+    let overflowed = match event
+    {
+        FdtEvent::Prop { name, data, .. } => depth
+            .checked_sub(1)
+            .and_then(|d| before.get(d))
+            .is_some_and(|s| memory_reading(*s, name, data).1),
+        FdtEvent::BeginNode { .. } | FdtEvent::EndNode => false,
+    };
+    assert_eq!(walk.limits.truncated, limits.truncated || overflowed);
+    step
+}
+
+/// The distance from `from` to `to` that the `distance-matrix` value `matrix`
+/// gives, read as triplets of three cells: the third cell of the first
+/// triplet that names `from` then `to`, else of the first that names `to` then
+/// `from`; a trailing partial triplet names none.
+fn distance_reading(matrix: &[u8], from: u32, to: u32) -> Option<u32>
+{
+    let find = |a: u32, b: u32| {
+        (0..matrix.len() / 12)
+            .map(|i| i.saturating_mul(12))
+            .find_map(|at| {
+                (be32(matrix, at) == Some(a) && be32(matrix, at.saturating_add(4)) == Some(b))
+                    .then(|| be32(matrix, at.saturating_add(8)))
+                    .flatten()
+            })
+    };
+    find(from, to).or_else(|| find(to, from))
+}
+
+/// Check the reading of the `distance-matrix` value `matrix` for the pair
+/// `from`, `to`.
+///
+/// # Panics
+///
+/// When the reading breaks its contract.
+pub(crate) fn distance_map_holds(matrix: &[u8], from: u32, to: u32)
+{
+    assert_eq!(
+        distance_map_entry(matrix, from, to),
+        distance_reading(matrix, from, to)
+    );
+}
+
+/// Check the NUMA readings of `tree`, whose events are `fdt`'s: its memory
+/// nodes and ranges, its CPUs' domains and its distances.
+fn numa_walks_hold(fdt: &Fdt<'_>, tree: &Tree<'_>)
+{
+    let mut walk = MemoryWalk::<MAX_DEPTH>::default();
+    let mut want = [UNTOUCHED; MAX_RANGES];
+    let (mut total, mut nodes) = (0usize, 0usize);
+    for event in fdt.events()
+    {
+        match memory_step_holds(&mut walk, event)
+        {
+            Step::Yield(node) =>
+            {
+                nodes = nodes.saturating_add(1);
+                assert_eq!(node.regs().len(), node.reg_count);
+                let domain = node.numa_node.unwrap_or(NO_DOMAIN);
+                for &(base, size) in node.regs()
+                {
+                    if size == 0 || base.checked_add(size).is_none()
+                    {
+                        continue;
+                    }
+                    if let Some(slot) = want.get_mut(total)
+                    {
+                        *slot = NumaRange {
+                            base,
+                            size,
+                            node: domain,
+                            reserved: 0,
+                        };
+                    }
+                    total = total.saturating_add(1);
+                }
+            }
+            Step::Stop => break,
+            Step::Continue =>
+            {}
+        }
+    }
+    let mut seen = 0usize;
+    tree.for_each_memory(|_| {
+        seen = seen.saturating_add(1);
+        true
+    });
+    assert_eq!(seen, nodes);
+    for slots in [0, 1, 2, MAX_RANGES]
+    {
+        let mut out = [UNTOUCHED; MAX_RANGES];
+        let got = tree.memory_ranges(out.get_mut(..slots).unwrap_or_default());
+        if slots != 0 && total > slots
+        {
+            assert_eq!(got, None);
+            continue;
+        }
+        assert_eq!(got, Some(total));
+        for (i, slot) in out.iter().enumerate().take(slots)
+        {
+            let expected = if i < total
+            {
+                want.get(i)
+            }
+            else
+            {
+                Some(&UNTOUCHED)
+            };
+            assert_eq!(Some(slot), expected);
+        }
+    }
+    cpu_domains_hold(fdt, tree);
+    distances_hold(fdt, tree);
+}
+
+/// Check the tree's CPU domains: the IDs are its first harts' and one that no
+/// CPU node has, and each slot holds the `numa-node-id` of the last enabled CPU
+/// node of that hart that has one, else [`NO_DOMAIN`].
+fn cpu_domains_hold(fdt: &Fdt<'_>, tree: &Tree<'_>)
+{
+    let mut ids = [0xdead_beef; MAX_IDS];
+    let mut count = 0usize;
+    let mut walk = CpuWalk::<MAX_DEPTH>::default();
+    for event in fdt.events()
+    {
+        match cpu_step_holds(&mut walk, event)
+        {
+            Step::Yield(cpu) =>
+            {
+                if count < MAX_IDS - 1
+                    && !ids.get(..count).unwrap_or_default().contains(&cpu.hart_id)
+                    && let Some(slot) = ids.get_mut(count)
+                {
+                    *slot = cpu.hart_id;
+                    count = count.saturating_add(1);
+                }
+            }
+            Step::Stop => break,
+            Step::Continue =>
+            {}
+        }
+    }
+    // The unlisted ID after the harts.
+    count = count.saturating_add(1);
+    let ids = ids.get(..count).unwrap_or_default();
+    let mut want = [NO_DOMAIN; MAX_IDS];
+    let mut walk = CpuWalk::<MAX_DEPTH>::default();
+    for event in fdt.events()
+    {
+        match cpu_step_holds(&mut walk, event)
+        {
+            Step::Yield(Cpu {
+                hart_id,
+                numa_node: Some(node),
+                ..
+            }) =>
+            {
+                // The first slot that lists the hart takes it.
+                if let Some(slot) = ids
+                    .iter()
+                    .position(|&id| id == hart_id)
+                    .and_then(|at| want.get_mut(at))
+                {
+                    *slot = node;
+                }
+            }
+            Step::Stop => break,
+            Step::Yield(_) | Step::Continue =>
+            {}
+        }
+    }
+    for slots in [count, count / 2, 0]
+    {
+        let mut out = [0xabab_abab; MAX_IDS];
+        tree.cpu_domains(ids, out.get_mut(..slots).unwrap_or_default());
+        for (got, want) in out.iter().zip(want.iter()).take(slots)
+        {
+            assert_eq!(got, want);
+        }
+    }
+}
+
+/// Check the tree's distances: the first `distance-matrix` property of the tree
+/// read as `distance_reading` does, when its value fits a byte.
+fn distances_hold(fdt: &Fdt<'_>, tree: &Tree<'_>)
+{
+    let matrix = fdt.events().find_map(|e| match e
+    {
+        FdtEvent::Prop { name, data, .. } if name == b"distance-matrix" => Some(data),
+        FdtEvent::BeginNode { .. } | FdtEvent::EndNode | FdtEvent::Prop { .. } => None,
+    });
+    let first = matrix.map_or_default(|m| (be32(m, 0).unwrap_or(0), be32(m, 4).unwrap_or(0)));
+    for (from, to) in [
+        (0, 0),
+        (0, 1),
+        (1, 0),
+        (1, 1),
+        (2, 0),
+        (u32::MAX, 0),
+        first,
+        (first.1, first.0),
+    ]
+    {
+        let want = matrix
+            .and_then(|m| distance_reading(m, from, to))
+            .and_then(|d| u8::try_from(d).ok());
+        assert_eq!(tree.numa_distance(from, to), want);
+        if let Some(m) = matrix
+        {
+            distance_map_holds(m, from, to);
+        }
+    }
 }
 
 /// Check the `mmu-type` reading of `data`.

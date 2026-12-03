@@ -348,10 +348,18 @@ impl<const N: usize> Domains<N>
         {
             return false;
         }
-        // `len` is below `N`, so the slots from `at` through `len` exist.
-        if let Some(tail) = self.ids.get_mut(at..=self.len)
+        // Shift the slots from `at` up by one, from the top down; `len` is
+        // below `N`, so slot `len` exists.
+        let mut to = self.len;
+        while to > at
         {
-            tail.rotate_right(1);
+            let from = to.saturating_sub(1);
+            let moved = self.ids.get(from).copied();
+            if let (Some(id), Some(slot)) = (moved, self.ids.get_mut(to))
+            {
+                *slot = id;
+            }
+            to = from;
         }
         if let Some(slot) = self.ids.get_mut(at)
         {
@@ -977,5 +985,114 @@ mod tests
             build(&mut cpus, &mut [], |_, _| None, &mut [0u8; 1]),
             Err(Refusal::TooManyNodes)
         );
+    }
+}
+
+#[cfg(kani)]
+mod proofs
+{
+    use boot_protocol::NumaRange;
+
+    use super::Domains;
+    use crate::property::numa as property;
+
+    /// Any range.
+    fn range() -> NumaRange
+    {
+        NumaRange {
+            base: kani::any(),
+            size: kani::any(),
+            node: kani::any(),
+            reserved: kani::any(),
+        }
+    }
+
+    /// Every SRAT structure of any type and of up to 41 bytes, one past the
+    /// longest the decoder reads (a Memory Affinity's 40), reads as its
+    /// layout: only an enabled structure of at least its type's length is an
+    /// affinity. No loop.
+    #[kani::proof]
+    fn every_srat_affinity_reads_as_its_layout()
+    {
+        let bytes: [u8; 41] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        property::affinity_holds(kani::any(), &bytes[..len]);
+    }
+
+    /// Every MADT structure of any type and of up to 21 bytes, one past a
+    /// RINTC's fields through its ACPI processor UID (20), gives its UID and
+    /// hart as the RINTC layout says. No loop.
+    #[kani::proof]
+    fn every_rintc_gives_its_uid_and_hart()
+    {
+        let bytes: [u8; 21] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        property::rintc_uid_holds(kani::any(), &bytes[..len]);
+    }
+
+    /// Every table of up to 48 bytes, a SLIT's header (36), locality count
+    /// (8) and a matrix of two localities (4), gives each distance as ACPI
+    /// 6.5 § 5.2.17 lays it out, for any pair of domains, a count of any size
+    /// among them. No loop.
+    #[kani::proof]
+    fn every_slit_gives_its_distances()
+    {
+        let bytes: [u8; 48] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        property::slit_distance_holds(&bytes[..len], kani::any(), kani::any());
+    }
+
+    /// Every three adds of any domains to a set of 2 slots, the first to the
+    /// empty set, are judged as the set documents: each is added in its
+    /// place, a repeat, or refused once the set is full, the held domains
+    /// ascending and each at its index. The second add shifts the held domain
+    /// up when it is below it, and the third finds the set full whenever the
+    /// first two were distinct. The loops are the search of the held domains,
+    /// the shift of up to 2 slots, and the check's copy, walks and compares of
+    /// the 2 slots.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn every_domain_add_keeps_the_set_ascending()
+    {
+        let mut domains = Domains::<2>::new();
+        for _ in 0..3
+        {
+            property::domains_add_holds(&mut domains, kani::any());
+        }
+    }
+
+    /// Every range placed after up to 2 kept ranges, in an array of 3 slots,
+    /// is refused, joined or written as the build documents, whatever the
+    /// range and node, the last kept range not wrapping. The loops are the
+    /// check's copy and compare of the 3 slots.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn every_range_places_as_documented()
+    {
+        let mut ranges = [range(), range(), range()];
+        let kept: usize = kani::any();
+        kani::assume(kept <= 2);
+        if kept > 0
+        {
+            kani::assume(
+                ranges[kept - 1]
+                    .base
+                    .checked_add(ranges[kept - 1].size)
+                    .is_some(),
+            );
+        }
+        let _ = property::place_range_holds(&mut ranges, kept, range(), kani::any());
+    }
+
+    /// Every distance between any two nodes is judged well-formed as the
+    /// boot protocol says: the local distance to itself, above it to another.
+    /// No loop.
+    #[kani::proof]
+    fn every_distance_is_judged_as_documented()
+    {
+        property::well_formed_holds(kani::any(), kani::any(), kani::any());
     }
 }

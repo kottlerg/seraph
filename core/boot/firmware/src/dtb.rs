@@ -2200,7 +2200,7 @@ mod proofs
 
     use super::{
         AiaProps, CompatibleWalk, CpuIntcWalk, CpuState, CpuWalk, FdtNode, IntcState, Limits,
-        MAX_REG_ENTRIES,
+        MAX_REG_ENTRIES, MemoryState, MemoryWalk,
     };
     use crate::property::dtb as property;
 
@@ -2317,6 +2317,30 @@ mod proofs
         }
     }
 
+    /// Any memory-node state.
+    fn memory_state() -> MemoryState
+    {
+        let reg_count: usize = kani::any();
+        kani::assume(reg_count <= MAX_REG_ENTRIES);
+        // Each entry by name, as `node` does.
+        let reg_entries: [(u64, u64); MAX_REG_ENTRIES] = [
+            (kani::any(), kani::any()),
+            (kani::any(), kani::any()),
+            (kani::any(), kani::any()),
+            (kani::any(), kani::any()),
+            (kani::any(), kani::any()),
+            (kani::any(), kani::any()),
+            (kani::any(), kani::any()),
+            (kani::any(), kani::any()),
+        ];
+        MemoryState {
+            is_memory: kani::any(),
+            reg_entries,
+            reg_count,
+            numa_node: kani::any(),
+        }
+    }
+
     /// Any interrupt-controller walk state.
     fn intc_state() -> IntcState
     {
@@ -2429,9 +2453,9 @@ mod proofs
     /// `riscv` at a list's second place (`a\0riscv\0`); a `reg` of 5, a cell
     /// and one past it; a `status` of 9, `disabled` and one past it; a
     /// `riscv,isa-extensions` and a `riscv,isa` of 5, which the step keeps
-    /// whole in the open node; and an `mmu-type` of 12, `riscv,sv57x` with
-    /// its NUL. Whether a list names an entry is the shared
-    /// `compatible_contains`'s, proved in `firmware_tables`. The two ISA
+    /// whole in the open node; an `mmu-type` of 12, `riscv,sv57x` with its
+    /// NUL; and a `numa-node-id` of 5, a cell and one past it. Whether a list
+    /// names an entry is the shared `compatible_contains`'s, proved in `firmware_tables`. The two ISA
     /// properties are read only by `Cpu::caps`, over the names of
     /// `HART_CAP_NAMES`: each name's reading of an ISA string is
     /// `every_isa_string_names_its_whole_segments`'s, the bits the names
@@ -2467,6 +2491,7 @@ mod proofs
         every_cpu_walk_step_records_its_isa_extensions: "riscv,isa-extensions", 5, 7;
         every_cpu_walk_step_records_its_isa: "riscv,isa", 5, 7;
         every_cpu_walk_step_records_its_mmu_type: "mmu-type", 12, 14;
+        every_cpu_walk_step_records_its_numa_node_id: "numa-node-id", 5, 7;
     }
 
     /// Every step of the interrupt-controller walk from any state opens and
@@ -2629,5 +2654,72 @@ mod proofs
         let len: usize = kani::any();
         kani::assume(len <= ranges.len());
         property::pci_ranges_hold(&ranges[..len]);
+    }
+
+    /// Any memory walk of two levels, as the step harnesses' small state.
+    fn memory_walk() -> MemoryWalk<D>
+    {
+        MemoryWalk {
+            states: [memory_state(), memory_state()],
+            depth: depth(),
+            limits: limits(),
+        }
+    }
+
+    /// Every step of the memory-node walk from any state opens and closes a
+    /// node as the structure block nests it, yielding a node whose
+    /// `device_type` is `memory`. The loops are the states' compare and, within
+    /// it, the compare of a state's `MAX_REG_ENTRIES` `reg` entries.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn every_memory_walk_step_nests_its_nodes()
+    {
+        let _ = property::memory_step_holds(&mut memory_walk(), node_event());
+    }
+
+    /// The memory-node walk's property harnesses, one per property it reads,
+    /// each a step from any state taking that property's value of up to the
+    /// bytes given: a `device_type` of 8, `memory` with its NUL and one past it;
+    /// a `reg` of 33, two entries and a partial one, into a node with 7 or 8
+    /// slots filled, which truncates them; and a `numa-node-id` of 5, a cell and
+    /// one past it. The loops are the entries, the states' compare, the value's
+    /// compare with `memory` and the names' bytes, so each unwinds at least one
+    /// past the longest of the property's value, its name and the names of the
+    /// step's other arms: 12 for `reg`'s entries, whose compare of a state's 8
+    /// entries is the deepest, and 14, one past `numa-node-id`, for the others.
+    macro_rules! memory_property_proofs {
+        ($($proof:ident: $name:literal, $len:literal, $unwind:literal;)*) => {$(
+            #[doc = concat!("Every step of the memory-node walk takes a `", $name,
+                "` of up to ", stringify!($len), " bytes as its binding says.")]
+            #[kani::proof]
+            #[kani::unwind($unwind)]
+            fn $proof()
+            {
+                let data: [u8; $len] = kani::any();
+                let _ = property::memory_step_holds(
+                    &mut memory_walk(),
+                    prop($name.as_bytes(), &data),
+                );
+            }
+        )*};
+    }
+
+    memory_property_proofs! {
+        every_memory_walk_step_records_its_device_type: "device_type", 8, 14;
+        every_memory_walk_step_records_its_reg: "reg", 33, 12;
+        every_memory_walk_step_records_its_numa_node_id: "numa-node-id", 5, 14;
+    }
+
+    /// Every `distance-matrix` of up to 25 bytes, two triplets and one byte
+    /// past them, gives the distance between any two nodes as the binding's
+    /// triplets say, either way round. The loops are the triplets.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn every_distance_matrix_gives_its_distances()
+    {
+        let bytes: [u8; 25] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        property::distance_map_holds(&bytes[..len], kani::any(), kani::any());
     }
 }

@@ -78,8 +78,9 @@ workspace member. The contract is specified in
 
 **`boot-firmware`** ([`core/boot/firmware/`](firmware/README.md)) — a `no_std`, alloc-free,
 host-tested crate holding the bootloader's firmware-table decoders as functions over byte slices:
-the MADT, RHCT, SPCR, TPM2 and SSDT readings, the aperture seeds, the device tree walks, and the
-memory-map check that bounds every table before a slice of it is made. It reads the formats through
+the MADT, SRAT, SLIT, RHCT, SPCR, TPM2 and SSDT readings, the NUMA topology build, the aperture
+seeds, the device tree walks, and the memory-map check that bounds every table before a slice of it
+is made. It reads the formats through
 [`shared/firmware-tables`](../../shared/firmware-tables/README.md), which devmgr reads too. The
 `boot` crate keeps the one step from a firmware address to a slice
 (`core/boot/src/tables.rs`; [core/boot/docs/firmware-parsing.md](docs/firmware-parsing.md)
@@ -177,7 +178,8 @@ The CPU state established at the kernel entry point is specified in
   § ExitBootServices).
 - **Narrow firmware extraction only.** The bootloader records the ACPI RSDP
   and Device Tree blob addresses in `BootInfo` so userspace can re-parse
-  them, and extracts only the CPU topology (`cpu_count` / `bsp_id` / `cpu_ids`), the
+  them, and extracts only the CPU topology (`cpu_count` / `bsp_id` / `cpu_ids`), the NUMA
+  topology (`BootInfo.numa`), the
   arch-specific MMIO bases and riscv64 hart facts the kernel itself needs
   (`BootInfo.kernel_mmio`), a short list of coarse MMIO apertures
   (`BootInfo.mmio_apertures`) derived from the UEFI memory map's MMIO ranges unioned with

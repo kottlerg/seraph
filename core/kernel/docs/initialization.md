@@ -210,7 +210,7 @@ again from the recorded BootInfo address.
    as reclaimable Memory caps into init's CSpace during Phase 7 by
    `cap::mint_reclaim_memory_caps`, alongside the other bootloader
    scratch pages (`BootInfo` page, descriptor arrays, MMIO aperture
-   array, reclaim-array page, CPU-id pages) and the bundle's non-module pages
+   array, reclaim-array page, CPU-id pages, NUMA pages) and the bundle's non-module pages
    (header + entry table + 4 KiB pad, init ELF source body, and any
    inter-module or trailing slack — module bodies are excluded because
    `mint_module_memory_caps` already covers them).
@@ -301,13 +301,25 @@ address, the reason, and the span's end.
    (`entropy::init_storage`); then the per-CPU syscall scratch buffers, 4 KiB each
    (`syscall::scratch::init_storage`); then the SMT topology's per-CPU core-key slots (8 B each)
    and sibling-ring entries (4 B each) (`topology::init_storage`)
-5. Allocate the frame map table: a chunk table with one slot per GiB of the DRAM span,
+5. Check, copy and publish the NUMA topology (`numa::init`), after the per-CPU storage and before
+   the frame map table and the Phase-7 drain, which cuts RAM at the topology's range boundaries.
+   The block `BootInfo.numa` names is checked as untrusted input: its counts within
+   `MAX_NUMA_NODES` and `MAX_NUMA_RANGES`, its arrays in RAM and aligned, every CPU's node and
+   every range's node below the node count, the ranges non-empty, page-aligned, ascending and
+   non-overlapping with no unjoined adjacent ranges of one node, every node holding a CPU or a
+   range, and the distances well-formed (10 on the diagonal, above 10 elsewhere). A block that
+   passes is copied into kernel storage (the per-CPU `NUMA_CPU_NODES` slab and zeroed slabs for the
+   range table and the distance matrix) and logged as "numa: nodes=N ranges=R
+   distances=firmware|default". An all-zero block logs "numa: nodes=1 ranges=0 distances=default";
+   a block that fails a check is dropped with "numa: topology dropped: <reason>", and the machine
+   is one node. The boot never refuses on a NUMA block
+6. Allocate the frame map table: a chunk table with one slot per GiB of the DRAM span,
    and one 1 MiB chunk of per-frame user-mapping counts for each GiB that holds RAM
    (`mm::frame_map::init`; see [memory-internals.md](memory-internals.md) § Frame Map Table)
-6. Allocate the `CSpace` registry arena: a chunk table sized from DRAM, and one 1 MiB chunk
+7. Allocate the `CSpace` registry arena: a chunk table sized from DRAM, and one 1 MiB chunk
    of 65,536 registry entries per 65,536 pages of DRAM (`cap::init_cspace_registry`; see
    [capability-internals.md](capability-internals.md) § CSpace Registry)
-7. Copy `BootInfo.cpu_ids` into the APIC-ID slab (`percpu::init_apic_ids`), so Phase 5
+8. Copy `BootInfo.cpu_ids` into the APIC-ID slab (`percpu::init_apic_ids`), so Phase 5
    can name the BSP by its hardware id (the riscv64 IMSIC file the APLIC targets)
 ```
 
@@ -315,13 +327,13 @@ Retype-based kernel object memory, which replaces a kernel heap, is specified in
 [memory-internals.md](memory-internals.md) § Kernel Object Memory; the entropy
 subsystem's per-CPU state is described in [entropy.md](entropy.md).
 
-**Failure mode:** a failed per-CPU storage, guard-table reserve, frame map table, or `CSpace`
-registry allocation, an idle or SSE stack's guard page the direct map cannot unmap, or a CPU's
-shadow-stack page it cannot give the shadow-stack encoding, halts the kernel.
+**Failure mode:** a failed per-CPU storage, NUMA storage, guard-table reserve, frame map table, or
+`CSpace` registry allocation, an idle or SSE stack's guard page the direct map cannot unmap, or a
+CPU's shadow-stack page it cannot give the shadow-stack encoding, halts the kernel.
 
-**Completion criterion:** the guard-table reserve, per-CPU storage (each idle and SSE stack's
-guard page unmapped), the frame map table, and the `CSpace` registry are allocated; there is no
-kernel allocator to activate.
+**Completion criterion:** the guard-table reserve, per-CPU storage (each idle and SSE stack's guard
+page unmapped), the NUMA topology (published, or dropped to one node), the frame map table, and the
+`CSpace` registry are allocated; there is no kernel allocator to activate.
 
 ---
 
@@ -554,12 +566,15 @@ Phase 7.
    descriptors exceed the InitInfo region ceiling". Then drain the remaining buddy RAM as
    address-sorted, maximal contiguous extents (`BuddyAllocator::drain_coalesced`), seal the buddy,
    and install SEED_MEMORY over the front seed_reserve_bytes() of the largest drained extent
-   (`cap::drain_and_install_seed`). The drain writes each extent into a slot of the region's
-   descriptor array, the 32-byte slots past the header and the name table, extent i in slot i; more
-   extents than slots halt the boot with "FATAL: drained RAM extents exceed the InitInfo
-   descriptor capacity", the one check the in-place mint of step 3a relies on. Every capability
-   Phases 7 and 8 mint then has its descriptor written into that array, in place, so no copy of it
-   exists, and a boot whose capabilities outnumber the slots halts by name in Phase 7 or 8 ("cap:
+   (`cap::drain_and_install_seed`). The drain cuts each coalesced extent at every NUMA range
+   boundary (each range's base and end, `numa::next_boundary`), and the count that sizes the
+   region cuts the same way, so no RAM Memory cap init receives spans two nodes. The drain writes
+   each extent into a slot of the region's descriptor array, the 32-byte slots past the header and
+   the name table, extent i in slot i; more extents than slots halt the boot with "FATAL: drained
+   RAM extents exceed the InitInfo descriptor capacity", the one check the in-place mint of step 3a
+   relies on. Every capability Phases 7 and 8 mint then has its descriptor written into that array,
+   in place, so no copy of it exists, and a boot whose capabilities outnumber the slots halts by
+   name in Phase 7 or 8 ("cap:
    boot capabilities exceed the InitInfo descriptor capacity"). Phase 9's capabilities reach init
    through InitInfo header fields instead. seed_reserve_bytes() is the boot footprint, sized with
    the region (about 250 KiB on the 512 MiB QEMU boots): the root CSpace slab, init's address-space
@@ -664,7 +679,7 @@ consecutive slots also halts, naming the run and the first slot out of place (fo
 **Completion criterion:** Root CSpace exists and contains capabilities for all
 boot-provided hardware resources, including the reclaimable Memory caps
 covering bootloader scratch pages (`BootInfo` page, descriptor arrays,
-MMIO aperture array, aperture-seed buffers, reclaim-array page, CPU-id pages, transient
+MMIO aperture array, aperture-seed buffers, reclaim-array page, CPU-id pages, NUMA pages, transient
 page-table frames)
 and the bundle's non-module pages (header + entry table + 4 KiB pad,
 init ELF source body, inter-module and trailing slack — module bodies

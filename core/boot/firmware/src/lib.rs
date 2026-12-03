@@ -18,10 +18,12 @@
 //! - [`acpi`]: the MADT's CPUs and AIA controllers, the RHCT, the VMGENID
 //!   SSDT, the TPM2 table, the DMAR's register windows, the SPCR's UART.
 //! - [`dtb`]: the device tree's CPUs, ISA extensions, paging modes, AIA
-//!   controllers, UART and `rng-seed`.
+//!   controllers, UART, `rng-seed`, and NUMA nodes and distances.
 //! - [`seeds`]: the MMIO aperture seeds the tables name.
 //! - [`cpus`]: the placement of CPU IDs into the boot protocol's array.
 //! - [`isa`]: the reading of a RISC-V ISA string.
+//! - [`numa`]: the SRAT's and SLIT's NUMA topology, and the build of the
+//!   boot protocol's NUMA arrays from it or from the device tree's.
 //!
 //! `no_std` and allocation-free, so the bootloader's UEFI image links it; it
 //! builds and tests on the host. The `property` module, its fuzz target
@@ -47,7 +49,7 @@ mod tests
 
     use boot_protocol::ImsicLayout;
 
-    use crate::{acpi, cpus, dtb, property, region, seeds};
+    use crate::{acpi, cpus, dtb, numa, property, region, seeds};
 
     /// The checked-in fuzz inputs of the kinds given (`seeds`,
     /// `regressions`).
@@ -88,6 +90,43 @@ mod tests
         let len = u64::from_le_bytes(s.get(8..16)?.try_into().ok()?);
         let stride = usize::from(*s.get(16)?);
         Some(region::firmware_range(s.get(17..)?, stride, base, len))
+    }
+
+    // Defect caught: seeds that no longer reach a NUMA reading (the SRAT's
+    // ranges and CPU affinities of both kinds, the SLIT's and the device
+    // tree's remote distances, the tree's memory nodes), so the fuzz target
+    // starts from refusals alone for it.
+    #[test]
+    fn the_seeds_reach_the_numa_readings()
+    {
+        let seeds = fuzz_inputs(&["seeds"]);
+        let any = |accepts: &dyn Fn(&[u8]) -> bool| seeds.iter().any(|s| accepts(s));
+        assert!(
+            any(&|s| numa::srat_range_count(s) > 1),
+            "an SRAT's memory ranges"
+        );
+        assert!(
+            any(&|s| numa::srat_affinities(s).any(|a| matches!(a, numa::Affinity::Apic { .. }))),
+            "an SRAT's APIC affinity"
+        );
+        assert!(
+            any(&|s| numa::srat_affinities(s).any(|a| matches!(a, numa::Affinity::Rintc { .. }))),
+            "an SRAT's RINTC affinity"
+        );
+        assert!(
+            any(&|s| numa::slit_distance(s, 0, 1).is_some_and(|d| d > 10)),
+            "a SLIT's remote distance"
+        );
+        assert!(
+            any(&|s| dtb::Tree::new(s)
+                .is_some_and(|t| t.numa_distance(0, 1).is_some_and(|d| d > 10))),
+            "a tree's remote distance"
+        );
+        assert!(
+            any(&|s| dtb::Tree::new(s)
+                .is_some_and(|t| t.memory_ranges(&mut []).is_some_and(|n| n > 1))),
+            "a tree's memory nodes"
+        );
     }
 
     // Defect caught: seeds that no longer reach a decoder's acceptance, so

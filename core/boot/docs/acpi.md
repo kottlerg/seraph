@@ -8,7 +8,7 @@ invariants internal to the ACPI walker itself.
 The decoders are slice-taking functions: the format layer (RSDP, SDT header, XSDT, the MADT and DMAR
 structure steps, MCFG, SPCR) in
 [`shared/firmware-tables`](../../../shared/firmware-tables/README.md), and the bootloader's readings
-(CPU IDs, AIA, RHCT, TPM2, VMGENID, the aperture seeds) in
+(CPU IDs, AIA, RHCT, TPM2, VMGENID, the NUMA topology, the aperture seeds) in
 [`core/boot/firmware/src/acpi.rs`](../firmware/src/acpi.rs) and
 [`core/boot/firmware/src/seeds.rs`](../firmware/src/seeds.rs). The walk from the RSDP to each
 table's bytes is [`core/boot/src/tables.rs`](../src/tables.rs)'s `Acpi`, which views every table
@@ -67,6 +67,8 @@ The XSDT pointer at RSDP offset 24 is the authoritative table root; the
 | TPM2 | `"TPM2"` | An aperture seed for the TPM's register window, the arch's (`arch::current::tpm_register_window`: on x86-64 the PC Client TPM range, `0xFED4_0000` for `0x5000` bytes, its five localities; none on riscv64), when the table's start method is 6 (the FIFO interface) or 7 (the CRB interface started through its start register) with the CRB control area inside that window. The table names no range of its own, no other table names the TPM's pages, and devmgr hands them to the TPM driver as an `Mmio` cap ([services/drivers/docs/tpm.md](../../../services/drivers/docs/tpm.md) § Discovery). Any other start method, a table too short to hold one, or a control area outside the window seeds nothing. The bootloader reads nothing else from the TPM2 table. |
 | SPCR | `"SPCR"` | RISC-V only: `BootInfo.kernel_mmio.uart_base` (from the Generic Address Structure of the first SPCR, of at least the 80 bytes through its GSI field, whose address-space identifier is MMIO). `uart_size` is set to the ns16550a conventional 0x100 (SPCR does not carry a region size; the later DTB pass fills `uart_base` / `uart_size` only when ACPI left `uart_base` zero). The pre-Step-1 serial-init path uses the same walk to pick up a UART base for early diagnostics (see [console.md](console.md)). |
 | RHCT | `"RHCT"` | RISC-V only, Step 9 (`populate_kernel_mmio`): `BootInfo.kernel_mmio.timebase_freq` from the time-base-frequency field, and the `HART_CAP_*` bits (Sstc, Svpbmt, Svinval, Svnapot, Ssaia, Zawrs) named by every ISA-string node (a per-bit AND; zero when no ISA-string node exists). |
+| SRAT | `"SRAT"` | `BootInfo.numa`: each enabled Processor Local APIC (type 0), Processor Local x2APIC (type 2) and RINTC (type 7) affinity gives its CPU's proximity domain (a RINTC names its hart through the ACPI processor UID the MADT's RINTC entry carries), and each enabled Memory Affinity (type 1) gives a RAM range with its domain. Domains become dense node ids in ascending order ([boot-flow.md](boot-flow.md) § Step 5). |
+| SLIT | `"SLIT"` | `BootInfo.numa` distances: the byte at `from * localities + to` for each pair of nodes' domains. Taken only when every pair is well-formed (10 on the diagonal, above 10 elsewhere); otherwise the kernel takes its default distances. Read only beside an SRAT. |
 | SSDT | `"SSDT"` | Every architecture where an RSDP is present, Step 9: `BootInfo.vmgenid_paddr`, the non-zero, 4 KiB-aligned `VGIA` named-DWORD value plus the 40-byte GUID offset; an SSDT whose OEM table ID starts with `VMGENID` is preferred, otherwise the first SSDT carrying the pattern. No AML is evaluated. |
 
 After the table walk, the seeder (`core/boot/src/tables.rs::aperture_seeds`) appends the arch's

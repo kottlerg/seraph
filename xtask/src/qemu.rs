@@ -3463,4 +3463,95 @@ mod tests
         let argv = build_qemu_argv_for(&riscv_spec(1, 512), Execution::Icount).unwrap();
         assert!(!cpu_arg(&argv).contains("x2apic"));
     }
+
+    #[test]
+    fn smp_arg_names_sockets_and_threads_above_one()
+    {
+        assert_eq!(smp_arg(4, 1, 1).unwrap(), "4");
+        assert_eq!(smp_arg(4, 1, 2).unwrap(), "4,sockets=2");
+        assert_eq!(smp_arg(8, 2, 2).unwrap(), "8,sockets=2,threads=2");
+        assert_eq!(smp_arg(8, 2, 1).unwrap(), "8,threads=2");
+    }
+
+    #[test]
+    fn smp_arg_refuses_a_count_or_a_split_out_of_range()
+    {
+        smp_arg(0, 1, 1).unwrap_err();
+        smp_arg(u32::try_from(boot_protocol::MAX_CPUS).unwrap() + 1, 1, 1).unwrap_err();
+        smp_arg(6, 4, 1).unwrap_err();
+        smp_arg(4, 0, 1).unwrap_err();
+    }
+
+    fn numa_spec(
+        cpus: u32,
+        threads_per_core: u32,
+        numa_nodes: u32,
+        mem_mib: u32,
+    ) -> QemuLaunchSpec<'static>
+    {
+        QemuLaunchSpec {
+            threads_per_core,
+            numa_nodes,
+            ..riscv_spec(cpus, mem_mib)
+        }
+    }
+
+    #[test]
+    fn numa_args_present_no_node_for_one()
+    {
+        assert_eq!(
+            numa_args(&numa_spec(4, 1, 1, 512)).unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn numa_args_split_cpus_and_memory_evenly_with_every_distance()
+    {
+        let args = numa_args(&numa_spec(4, 1, 2, 1024)).unwrap();
+        let expected = [
+            "-object",
+            "memory-backend-ram,id=numa-mem0,size=512M",
+            "-numa",
+            "node,nodeid=0,cpus=0-1,memdev=numa-mem0",
+            "-object",
+            "memory-backend-ram,id=numa-mem1,size=512M",
+            "-numa",
+            "node,nodeid=1,cpus=2-3,memdev=numa-mem1",
+            "-numa",
+            "dist,src=0,dst=1,val=21",
+        ];
+        assert_eq!(args, expected);
+
+        // Three nodes: one distance per unordered pair.
+        let args = numa_args(&numa_spec(6, 1, 3, 768)).unwrap();
+        let dists: Vec<&String> = args.iter().filter(|a| a.starts_with("dist,")).collect();
+        assert_eq!(
+            dists,
+            [
+                "dist,src=0,dst=1,val=21",
+                "dist,src=0,dst=2,val=21",
+                "dist,src=1,dst=2,val=21"
+            ]
+        );
+        assert!(args.contains(&"node,nodeid=2,cpus=4-5,memdev=numa-mem2".to_owned()));
+    }
+
+    #[test]
+    fn numa_args_keep_a_core_within_one_node()
+    {
+        numa_args(&numa_spec(4, 2, 2, 1024)).unwrap();
+        // Three CPUs per node do not make whole cores of two threads.
+        numa_args(&numa_spec(6, 2, 2, 1024)).unwrap_err();
+    }
+
+    #[test]
+    fn numa_args_refuse_a_count_or_a_split_out_of_range()
+    {
+        numa_args(&numa_spec(4, 1, 0, 1024)).unwrap_err();
+        numa_args(&numa_spec(4, 1, 3, 1024)).unwrap_err();
+        numa_args(&numa_spec(4, 1, 2, 1025)).unwrap_err();
+        let past = u32::try_from(boot_protocol::MAX_NUMA_NODES).unwrap() + 1;
+        numa_args(&numa_spec(4, 1, past, 1024)).unwrap_err();
+    }
 }

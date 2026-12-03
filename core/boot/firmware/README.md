@@ -24,13 +24,21 @@ It provides:
 - **The device tree** (`dtb`): `Tree`, over a blob `firmware_tables::fdt::Fdt` accepts, with its
   walks (`CompatibleWalk`, `CpuWalk`, `CpuIntcWalk`) and what they met past their bounds
   (`Limits`): the CPUs, their hart IDs, ISA capabilities and paging modes, the timebase, the AIA
-  controllers, the UART, the `rng-seed` property and the aperture seeds.
+  controllers, the UART, the `rng-seed` property, the aperture seeds, and the NUMA topology: the
+  harts' `numa-node-id` (`Tree::cpu_domains`), the memory nodes' ranges with theirs
+  (`MemoryWalk`, `Tree::memory_ranges`) and the `distance-map`'s distances
+  (`Tree::numa_distance`).
 - **The aperture seeds** (`seeds`): `Seeds`, which collects the MMIO windows a table names and
   the heuristic PCI windows into the caller's buffers and counts those past a full one, and the
   ACPI tables' seeds (`acpi_table_seeds`).
 - **The CPU placement** (`cpus`): the boot protocol's `cpu_ids` array, BSP first
   (`place_cpu_ids`, `record_cpu_id`, `cpu_id_capacity`).
 - **The ISA string** (`isa`): the RISC-V extensions a hart's ISA string names.
+- **The NUMA topology** (`numa`): the SRAT's CPU and memory affinities (`srat_affinities`,
+  `srat_cpu_domains`, `srat_ranges`), the SLIT's distances (`slit_distance`), and the build of
+  the boot protocol's NUMA arrays from either source, a device tree's or the SRAT's (`build`):
+  the domains numbered densely (`Domains`), the ranges ordered and joined (`place_range`), the
+  distance matrix filled (`fill_distances`), and the reason for a refusal (`Refusal`).
 
 The firmware tables are hostile input to the bootloader
 ([docs/threat-model.md](../../../docs/threat-model.md)), so the crate carries the parser rule's
@@ -38,8 +46,9 @@ property and its three drivers ([docs/testing.md](../../../docs/testing.md#fuzzi
 § Bounded verification). The property, `property::boot_firmware_holds`, holds every decoder to
 the layout its specification gives, on any input. Its drivers are the fuzz target
 `boot-firmware` (`xtask/fuzz/targets`), which starts from the seeds under
-`fuzz/boot-firmware/seeds/` (QEMU's q35 and `virt` tables and device tree, and hand-built memory
-maps, TPM2 tables, a VMGENID SSDT and CPU lists); the replay of those seeds and any
+`fuzz/boot-firmware/seeds/` (QEMU's q35 and `virt` tables and device tree, the same machines'
+SRAT, SLIT and device tree with two NUMA nodes, and hand-built memory maps, TPM2 tables, a VMGENID
+SSDT and CPU lists); the replay of those seeds and any
 `fuzz/boot-firmware/regressions/` in the crate's tests; and the Kani proofs in each module's
 `proofs`, whose comments state their bounds and the walks the fuzz target checks instead.
 
@@ -64,8 +73,10 @@ core/boot/firmware/
     ├── seeds.rs                # The MMIO aperture seeds
     ├── cpus.rs                 # The CPU-ID placement
     ├── isa.rs                  # The RISC-V ISA string
+    ├── numa.rs                 # The SRAT's and SLIT's readings and the NUMA build
     └── property/               # The decoders' contract as one property (host tests,
                                 #   proofs and fuzzing only), one file per module
+                                #   (numa.rs for the NUMA readings and build)
 ```
 
 ---

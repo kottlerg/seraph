@@ -26,6 +26,7 @@ core/kernel/
 │   ├── cpu_mask.rs             # Sets of logical CPU indices, as wide as the boot's CPU count
 │   ├── framebuffer.rs          # Framebuffer text renderer
 │   ├── irq.rs                  # IRQ routing: wired-line table (sized at boot), delivery gates
+│   ├── numa.rs                 # NUMA topology: checked BootInfo.numa copy, node readers
 │   ├── percpu.rs               # Per-CPU private state
 │   ├── perfmon.rs              # User performance counters: per-CPU description, configure, bind
 │   ├── platform.rs             # kernel_mmio cache (Phase 4), Phase 6 MMIO-aperture validation

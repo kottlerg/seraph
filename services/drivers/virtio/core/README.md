@@ -20,8 +20,12 @@ Authorisation), routes a driver's queues to its interrupt (`PciTransport::route_
 vector 0 under MSI-X, and configuration changes to `NO_VECTOR`, `PciTransport::route_config`), and
 provides the interrupt-service loop (`isr::serve_interrupts`) each VirtIO driver runs on a thread of
 its own: on a wired line it acknowledges every delivery, a request in flight or not
-([driver-model.md](../../docs/driver-model.md) rule 5), and on an MSI-X vector, which owes no
-acknowledgement, it relays each delivery. The design is specified in
+([driver-model.md](../../docs/driver-model.md) rule 5) and has its driver log the line's first
+delivery once, at info (`interrupt: first delivery on the wired line`), which the shared-line
+storage cell requires ([docs/testing.md](../../../../docs/testing.md) § Coverage tiers, Disk
+variations), since the loop's timed ISR read completes requests on a line that never delivers;
+on an MSI-X vector, which owes no acknowledgement, it relays each delivery. The design is
+specified in
 [docs/virtio-architecture.md](../../docs/virtio-architecture.md).
 
 ---

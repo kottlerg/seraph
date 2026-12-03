@@ -1096,7 +1096,7 @@ Capture the ACPI tables of one QEMU configuration into the `shared/aml` fixtures
 Usage: xtask capture-acpi [OPTIONS] --config <CONFIG>
 
 Options:
-      --config <CONFIG>    The configuration to capture [possible values: x86-default, x86-rootport, x86-rootport-native, riscv64-rootport]
+      --config <CONFIG>    The configuration to capture [possible values: x86-default, x86-rootport, x86-rootport-native, riscv64-rootport, riscv64-numa2]
       --out <DIR>          The directory the tables are written to (default: `shared/aml/fixtures/<config>`). Its `.aml` files are replaced
       --timeout <TIMEOUT>  Seconds to wait for the firmware to reach its boot options [default: 600]
       --wait-host <SECS>   When the host refuses this command, wait up to SECS for it to admit it, asking again every 10 s, instead of failing at once; at the bound the command fails with the last refusal
@@ -1119,6 +1119,7 @@ Options:
           - x86-rootport:        q35 with an empty PCI Express root port (`pcie-root-port,id=rp0,chassis=1,addr=0x1c`)
           - x86-rootport-native: `x86-rootport` with ACPI PCI hotplug off (`-global ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off`), so the firmware grants native hotplug
           - riscv64-rootport:    riscv64 `virt` with an empty PCI Express root port (`pcie-root-port,id=rp0,chassis=1`)
+          - riscv64-numa2:       riscv64 `virt` with two NUMA nodes and 1 GiB of RAM, as `cargo xtask run --numa-nodes 2 --mem 1024` boots it: one APLIC domain per node
 
       --out <DIR>
           The directory the tables are written to (default: `shared/aml/fixtures/<config>`). Its `.aml` files are replaced

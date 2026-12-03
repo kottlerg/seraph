@@ -3,8 +3,8 @@
 
 // services/devmgr/firmware/src/dtb.rs
 
-//! What devmgr makes of a flattened device tree: the PCI host-ECAM nodes and
-//! their physical ranges. The blob's layout, the structure block's events and
+//! What devmgr makes of a flattened device tree: the PCI host-ECAM nodes,
+//! their physical ranges and their root buses' `INTx` routes. The blob's layout, the structure block's events and
 //! the strings block are [`firmware_tables::fdt`]'s.
 
 extern crate alloc;
@@ -15,6 +15,8 @@ use alloc::vec::Vec;
 use firmware_tables::EcamLocation;
 use firmware_tables::bytes::be_u32;
 use firmware_tables::fdt::{Fdt, FdtEvent, compatible_contains, reg_pair};
+
+use crate::root_routes::RootRoute;
 
 /// Deepest level (the root node is level 1) at which an ECAM node is found;
 /// the cell-size tracking follows nodes only to here, so a deeper ECAM node
@@ -59,35 +61,379 @@ impl PciEcams for Fdt<'_>
 {
     fn find_pci_ecams(&self) -> Result<Vec<EcamLocation>, TryReserveError>
     {
-        // Each window with whether its segment came from `linux,pci-domain`.
-        let mut found: Vec<(EcamLocation, bool)> = Vec::new();
-        let mut scan = Scan::new();
-        for event in self.events()
+        let nodes = ecam_nodes(self)?;
+        let mut windows = Vec::new();
+        windows.try_reserve(nodes.len())?;
+        windows.extend(nodes.iter().map(|&(loc, _)| loc));
+        Ok(windows)
+    }
+}
+
+/// Each window [`PciEcams::find_pci_ecams`] reports, with its node's
+/// `FDT_BEGIN_NODE` offset.
+fn ecam_nodes(fdt: &Fdt<'_>) -> Result<Vec<(EcamLocation, usize)>, TryReserveError>
+{
+    // Each window with whether its segment came from `linux,pci-domain`.
+    let mut found: Vec<(EcamLocation, bool)> = Vec::new();
+    let mut starts: Vec<usize> = Vec::new();
+    let mut scan = Scan::new();
+    for event in fdt.events()
+    {
+        match scan.step(&event)
         {
-            match scan.step(&event)
+            ScanStep::Next =>
+            {}
+            ScanStep::Stop => break,
+            ScanStep::Ecam {
+                start,
+                cells: (addr_cells, size_cells),
+            } =>
             {
-                ScanStep::Next =>
-                {}
-                ScanStep::Stop => break,
-                ScanStep::Ecam {
-                    start,
-                    cells: (addr_cells, size_cells),
-                } =>
+                if let Some((loc, domain)) = extract_ecam(fdt, start, addr_cells, size_cells)
                 {
-                    if let Some((loc, domain)) = extract_ecam(self, start, addr_cells, size_cells)
+                    found.try_reserve(1)?;
+                    starts.try_reserve(1)?;
+                    found.push((loc, domain.is_some()));
+                    starts.push(start);
+                }
+            }
+        }
+    }
+    assign_fallback_segments(&mut found);
+    let mut nodes = Vec::new();
+    nodes.try_reserve(found.len())?;
+    nodes.extend(
+        found
+            .iter()
+            .zip(&starts)
+            .map(|(&(loc, _), &start)| (loc, start)),
+    );
+    Ok(nodes)
+}
+
+/// The `INTx` routes of a device tree's PCI root buses.
+pub trait PciRootRoutes
+{
+    /// The `INTx` routes of the first bus of each window
+    /// [`PciEcams::find_pci_ecams`] reports, in window order, from its node's
+    /// `interrupt-map` (Devicetree Specification § 2.4.3): for each device
+    /// number 0..=31 and pin 1..=4, the first entry whose child unit address
+    /// and specifier equal, under the node's `interrupt-map-mask` (every bit
+    /// when absent), the bus and device in the first address cell, zero in
+    /// the other two, and the pin. The node's `#address-cells` and
+    /// `#interrupt-cells` must be the PCI binding's 3 and 1 (taken when
+    /// absent); each entry's parent, found by its `phandle`, sizes the rest of
+    /// the entry by its `#address-cells` (0 when absent) and
+    /// `#interrupt-cells`. A route's line is an APLIC source's interrupt id
+    /// (`abi/boot-protocol/README.md` § riscv64 Interrupt Ids): the parent is
+    /// a supervisor-level `riscv,aplic` node, one with a `reg` whose
+    /// `msi-parent` is the first `riscv,imsics` node whose
+    /// `interrupts-extended` names at least one hart and only the supervisor
+    /// external interrupt (9); the line is the first cell of the parent
+    /// specifier, a source in `1..=riscv,num-sources`, plus the parent's
+    /// `gsi_base`, the sum of the `riscv,num-sources` of the
+    /// supervisor-level domains before it, ordered by their `reg` base, tree
+    /// order between equal bases. A pin whose entry names another parent, or
+    /// a source outside its domain, has no route. A map's read ends at an
+    /// entry whose parent no node is, that has no `#interrupt-cells`, or that
+    /// runs past the map; a short mask, and a node more than 16 levels deep,
+    /// are not read.
+    ///
+    /// # Errors
+    /// Returns the allocation error when a list cannot grow.
+    fn find_pci_root_routes(&self) -> Result<Vec<RootRoute>, TryReserveError>;
+}
+
+impl PciRootRoutes for Fdt<'_>
+{
+    fn find_pci_root_routes(&self) -> Result<Vec<RootRoute>, TryReserveError>
+    {
+        let ecams = ecam_nodes(self)?;
+        let nodes = node_table(self)?;
+        let mut routes = Vec::new();
+        for (loc, start) in ecams
+        {
+            let Some(host) = nodes.iter().find(|n| n.start == start)
+            else
+            {
+                continue;
+            };
+            let Some(map) = host.map
+            else
+            {
+                continue;
+            };
+            if host.addr_cells.unwrap_or(3) != 3 || host.int_cells.unwrap_or(1) != 1
+            {
+                continue;
+            }
+            for device in 0..=31u8
+            {
+                for pin in 1..=4u8
+                {
+                    let child = [
+                        (u32::from(loc.start_bus) << 16) | (u32::from(device) << 11),
+                        0,
+                        0,
+                        u32::from(pin),
+                    ];
+                    if let Some(line) = map_line(&nodes, map, host.mask, child)
                     {
-                        found.try_reserve(1)?;
-                        found.push((loc, domain.is_some()));
+                        routes.try_reserve(1)?;
+                        routes.push(RootRoute {
+                            segment: loc.segment,
+                            bus: loc.start_bus,
+                            device,
+                            pin,
+                            line,
+                        });
                     }
                 }
             }
         }
-        assign_fallback_segments(&mut found);
-        let mut windows = Vec::new();
-        windows.try_reserve(found.len())?;
-        windows.extend(found.iter().map(|&(loc, _)| loc));
-        Ok(windows)
+        Ok(routes)
     }
+}
+
+/// What [`PciRootRoutes::find_pci_root_routes`] reads of one node.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NodeInfo<'a>
+{
+    /// The node's `FDT_BEGIN_NODE` offset.
+    pub(crate) start: usize,
+    /// The node's `phandle` (or `linux,phandle`); 0 when it has none.
+    pub(crate) phandle: u32,
+    /// Its own `#address-cells`.
+    pub(crate) addr_cells: Option<u32>,
+    /// Its own `#interrupt-cells`.
+    pub(crate) int_cells: Option<u32>,
+    /// Its `interrupt-map`.
+    pub(crate) map: Option<&'a [u8]>,
+    /// Its `interrupt-map-mask`.
+    pub(crate) mask: Option<&'a [u8]>,
+    /// Whether its `compatible` holds `riscv,aplic`.
+    pub(crate) aplic: bool,
+    /// Whether its `compatible` holds `riscv,imsics`.
+    pub(crate) imsic: bool,
+    /// Whether its `interrupts-extended` names at least one hart and only the
+    /// supervisor external interrupt.
+    pub(crate) supervisor_ext: bool,
+    /// The base of its first `reg` window, in its parent's cell sizes.
+    pub(crate) base: Option<u64>,
+    /// Its `msi-parent`; 0 when it has none.
+    pub(crate) msi_parent: u32,
+    /// Its `riscv,num-sources`.
+    pub(crate) sources: u32,
+}
+
+/// The supervisor external interrupt's cause (RISC-V Privileged
+/// Specification § 3.1.9), which a supervisor-level IMSIC's
+/// `interrupts-extended` names for each hart.
+const IRQ_S_EXT: u32 = 9;
+
+/// Every node at most [`MAX_DEPTH`] levels deep, in tree order, with what
+/// [`NodeInfo`] holds of it. The walk stops where the structure block
+/// closes more nodes than it has opened.
+pub(crate) fn node_table<'a>(fdt: &Fdt<'a>) -> Result<Vec<NodeInfo<'a>>, TryReserveError>
+{
+    let mut nodes: Vec<NodeInfo<'a>> = Vec::new();
+    // For each open node to MAX_DEPTH: its index in `nodes` and the cell
+    // sizes its children's `reg` is in.
+    let mut open: Vec<(usize, (usize, usize))> = Vec::new();
+    let mut depth = 0usize;
+    for event in fdt.events()
+    {
+        match event
+        {
+            FdtEvent::BeginNode { start } =>
+            {
+                depth = depth.saturating_add(1);
+                if depth <= MAX_DEPTH
+                {
+                    nodes.try_reserve(1)?;
+                    open.try_reserve(1)?;
+                    open.push((nodes.len(), DEFAULT_CELLS));
+                    nodes.push(NodeInfo {
+                        start,
+                        ..NodeInfo::default()
+                    });
+                }
+            }
+            FdtEvent::EndNode =>
+            {
+                let Some(d) = depth.checked_sub(1)
+                else
+                {
+                    break;
+                };
+                if depth <= MAX_DEPTH
+                {
+                    open.pop();
+                }
+                depth = d;
+            }
+            FdtEvent::Prop { name, data, .. } if depth <= MAX_DEPTH =>
+            {
+                let parent_cells = open
+                    .len()
+                    .checked_sub(2)
+                    .and_then(|p| open.get(p))
+                    .map_or(DEFAULT_CELLS, |&(_, cells)| cells);
+                let Some(top) = open.last_mut()
+                else
+                {
+                    continue;
+                };
+                let Some(node) = nodes.get_mut(top.0)
+                else
+                {
+                    continue;
+                };
+                node_prop(node, &mut top.1, parent_cells, name, data);
+            }
+            FdtEvent::Prop { .. } =>
+            {}
+        }
+    }
+    Ok(nodes)
+}
+
+/// Take the property `name` = `data` of `node`, whose children's cell sizes
+/// are `cells` and whose own `reg` is in `parent_cells`.
+fn node_prop<'a>(
+    node: &mut NodeInfo<'a>,
+    cells: &mut (usize, usize),
+    parent_cells: (usize, usize),
+    name: &[u8],
+    data: &'a [u8],
+)
+{
+    let cell = || (data.len() >= 4).then(|| be_u32(data, 0));
+    match name
+    {
+        b"phandle" | b"linux,phandle" => node.phandle = cell().unwrap_or(0),
+        b"#address-cells" =>
+        {
+            node.addr_cells = cell();
+            cells.0 = be_u32(data, 0) as usize;
+        }
+        b"#size-cells" => cells.1 = be_u32(data, 0) as usize,
+        b"#interrupt-cells" => node.int_cells = cell(),
+        b"interrupt-map" => node.map = Some(data),
+        b"interrupt-map-mask" => node.mask = Some(data),
+        b"msi-parent" => node.msi_parent = cell().unwrap_or(0),
+        b"riscv,num-sources" => node.sources = cell().unwrap_or(0),
+        b"compatible" =>
+        {
+            node.aplic = compatible_contains(data, b"riscv,aplic");
+            node.imsic = compatible_contains(data, b"riscv,imsics");
+        }
+        b"reg" => node.base = reg_pair(data, parent_cells.0, parent_cells.1).map(|(base, _)| base),
+        b"interrupts-extended" =>
+        {
+            let (entries, rest) = data.as_chunks::<8>();
+            node.supervisor_ext = rest.is_empty()
+                && !entries.is_empty()
+                && entries.iter().all(|e| be_u32(e, 4) == IRQ_S_EXT);
+        }
+        _ =>
+        {}
+    }
+}
+
+/// The line of the interrupt-map entry that `child` (three address cells
+/// and the pin) matches under `mask`, per
+/// [`PciRootRoutes::find_pci_root_routes`].
+fn map_line(nodes: &[NodeInfo<'_>], map: &[u8], mask: Option<&[u8]>, child: [u32; 4])
+-> Option<u32>
+{
+    let mut key = child;
+    if let Some(mask) = mask
+    {
+        if mask.len() < 16
+        {
+            return None;
+        }
+        for (i, k) in key.iter_mut().enumerate()
+        {
+            *k &= be_u32(mask, i.checked_mul(4)?);
+        }
+    }
+    let mut at = 0usize;
+    while at < map.len()
+    {
+        let fixed = at.checked_add(20)?;
+        if fixed > map.len()
+        {
+            return None;
+        }
+        let phandle = be_u32(map, at.checked_add(16)?);
+        let parent = nodes
+            .iter()
+            .find(|n| phandle != 0 && n.phandle == phandle)?;
+        let pac = usize::try_from(parent.addr_cells.unwrap_or(0)).ok()?;
+        let pic = usize::try_from(parent.int_cells?).ok()?;
+        let specifier = fixed.checked_add(pac.checked_mul(4)?)?;
+        let next = specifier.checked_add(pic.checked_mul(4)?)?;
+        if next > map.len()
+        {
+            return None;
+        }
+        let matches = key.iter().enumerate().all(|(i, k)| {
+            i.checked_mul(4)
+                .and_then(|o| at.checked_add(o))
+                .is_some_and(|o| be_u32(map, o) == *k)
+        });
+        if matches
+        {
+            return (pic >= 1)
+                .then(|| aplic_line(nodes, parent, be_u32(map, specifier)))
+                .flatten();
+        }
+        at = next;
+    }
+    None
+}
+
+/// The interrupt id of `source` of the APLIC node `aplic`, per
+/// [`PciRootRoutes::find_pci_root_routes`]: `None` unless it is a
+/// supervisor-level domain and `source` one of its sources.
+fn aplic_line(nodes: &[NodeInfo<'_>], aplic: &NodeInfo<'_>, source: u32) -> Option<u32>
+{
+    let imsic = nodes
+        .iter()
+        .find(|n| n.imsic && n.supervisor_ext)
+        .filter(|n| n.phandle != 0)?;
+    let supervisor =
+        |n: &NodeInfo<'_>| n.aplic && n.base.is_some() && n.msi_parent == imsic.phandle;
+    if !supervisor(aplic) || !(1..=aplic.sources).contains(&source)
+    {
+        return None;
+    }
+    let key = |n: &NodeInfo<'_>| (n.base, n.start);
+    let mut gsi_base = 0u32;
+    for domain in nodes
+        .iter()
+        .filter(|n| supervisor(n) && key(n) < key(aplic))
+    {
+        gsi_base = gsi_base.checked_add(domain.sources)?;
+    }
+    gsi_base.checked_add(source)
+}
+
+/// The `gsi_base` of each supervisor-level APLIC domain, as `(base,
+/// gsi_base)` in base order, per [`PciRootRoutes::find_pci_root_routes`];
+/// what the host tests compare with the bootloader's numbering.
+#[cfg(test)]
+pub(crate) fn aplic_bases(nodes: &[NodeInfo<'_>]) -> Vec<(u64, u32)>
+{
+    let mut out: Vec<(u64, u32)> = nodes
+        .iter()
+        .filter(|n| n.aplic && n.base.is_some())
+        .filter_map(|n| Some((n.base?, aplic_line(nodes, n, 1)?.checked_sub(1)?)))
+        .collect();
+    out.sort_unstable();
+    out
 }
 
 /// The state of [`PciEcams::find_pci_ecams`]'s walk of the structure block.
@@ -1186,5 +1532,62 @@ mod proofs
             },
         };
         property::node_step_holds(&mut node, &event, (kani::any(), kani::any()));
+    }
+}
+
+#[cfg(test)]
+mod root_route_tests
+{
+    use std::vec::Vec;
+
+    use super::*;
+    use crate::root_routes::tests::virt_swizzle;
+
+    /// The DTBs QEMU's `virt` builds with `aia=aplic-imsic` that the
+    /// bootloader's tests read: one socket of 4 harts, and two sockets.
+    const SMP4: &[u8] =
+        include_bytes!("../../../../core/boot/firmware/testdata/qemu-virt-aia-smp4.dtb");
+    const NUMA2: &[u8] =
+        include_bytes!("../../../../core/boot/firmware/testdata/qemu-virt-aia-numa2.dtb");
+
+    fn routes(blob: &[u8]) -> Vec<RootRoute>
+    {
+        let mut r = Fdt::new(blob).unwrap().find_pci_root_routes().unwrap();
+        r.sort_by_key(|r| (r.segment, r.bus, r.device, r.pin));
+        r
+    }
+
+    // Defect caught: a devicetree machine's `INTx` lines taken from a fixed
+    // swizzle, not its PCI host's `interrupt-map`, or its APLIC sources
+    // numbered otherwise than the ids its ACPI tables give the same lines:
+    // on two sockets QEMU routes them to socket 1's domain, first in tree
+    // order, whose ids start at 96.
+    #[test]
+    fn the_qemu_virt_interrupt_map_gives_the_acpi_lines()
+    {
+        assert_eq!(routes(SMP4), virt_swizzle(32));
+        assert_eq!(routes(NUMA2), virt_swizzle(128));
+    }
+
+    // Defect caught: devmgr numbering a devicetree's APLIC domains other
+    // than the bootloader does, so a line devmgr gives reaches another
+    // domain's source in the kernel.
+    #[test]
+    fn the_domains_are_numbered_as_the_bootloader_numbers_them()
+    {
+        for blob in [SMP4, NUMA2]
+        {
+            let nodes = node_table(&Fdt::new(blob).unwrap()).unwrap();
+            let tree = boot_firmware::dtb::Tree::new(blob).unwrap();
+            let boot: Vec<(u64, u32)> = tree
+                .aia()
+                .aplics
+                .as_slice()
+                .iter()
+                .map(|d| (d.base, d.gsi_base))
+                .collect();
+            assert_ne!(boot, []);
+            assert_eq!(aplic_bases(&nodes), boot);
+        }
     }
 }

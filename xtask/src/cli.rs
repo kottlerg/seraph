@@ -1082,6 +1082,10 @@ value_enum! {
         /// riscv64 `virt` with an empty PCI Express root port
         /// (`pcie-root-port,id=rp0,chassis=1`).
         Riscv64Rootport,
+        /// riscv64 `virt` with two NUMA nodes and 1 GiB of RAM, as
+        /// `cargo xtask run --numa-nodes 2 --mem 1024` boots it: one APLIC
+        /// domain per node.
+        Riscv64Numa2,
     }
 }
 

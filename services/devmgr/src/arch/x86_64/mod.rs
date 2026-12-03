@@ -80,6 +80,11 @@ pub fn intx_fallback_gsi(
     bridges.line(firmware::acpid::PrtMode::PicMode, records, function)
 }
 
+/// Read no static `INTx` routes: an x86-64 function's line is the Interrupt
+/// Line register the firmware writes, or for a function it did not see the
+/// `_PRT` acpid pushes ([`intx_fallback_gsi`]).
+pub const fn read_intx_routes(_firmware: &Firmware) {}
+
 /// Carve an `IoPort` cap over ports `base..base + count` out of devmgr's
 /// full-rights `IoPort` cap, for a platform record's `IoPort` resource.
 /// Returns `None` when devmgr holds no `IoPort` cap or a derive or split

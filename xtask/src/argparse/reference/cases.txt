@@ -12014,12 +12014,12 @@ error: unrecognized subcommand '-h'
 ["capture-acpi","--config"]
 InvalidValue
 error: a value is required for '--config <CONFIG>' but none was supplied
-  [possible values: x86-default, x86-rootport, x86-rootport-native, riscv64-rootport]
+  [possible values: x86-default, x86-rootport, x86-rootport-native, riscv64-rootport, riscv64-numa2]
 
 ["capture-acpi","--config","7"]
 InvalidValue
 error: invalid value '7' for '--config <CONFIG>'
-  [possible values: x86-default, x86-rootport, x86-rootport-native, riscv64-rootport]
+  [possible values: x86-default, x86-rootport, x86-rootport-native, riscv64-rootport, riscv64-numa2]
 
 ["capture-acpi","--config","-1"]
 UnknownArgument
@@ -12028,17 +12028,17 @@ error: unexpected argument '-1' found
 ["capture-acpi","--config",""]
 InvalidValue
 error: a value is required for '--config <CONFIG>' but none was supplied
-  [possible values: x86-default, x86-rootport, x86-rootport-native, riscv64-rootport]
+  [possible values: x86-default, x86-rootport, x86-rootport-native, riscv64-rootport, riscv64-numa2]
 
 ["capture-acpi","--config","--"]
 InvalidValue
 error: a value is required for '--config <CONFIG>' but none was supplied
-  [possible values: x86-default, x86-rootport, x86-rootport-native, riscv64-rootport]
+  [possible values: x86-default, x86-rootport, x86-rootport-native, riscv64-rootport, riscv64-numa2]
 
 ["capture-acpi","--config=--"]
 InvalidValue
 error: invalid value '--' for '--config <CONFIG>'
-  [possible values: x86-default, x86-rootport, x86-rootport-native, riscv64-rootport]
+  [possible values: x86-default, x86-rootport, x86-rootport-native, riscv64-rootport, riscv64-numa2]
 
 ["capture-acpi","--config","--x"]
 UnknownArgument
@@ -12047,7 +12047,7 @@ error: unexpected argument '--x' found
 ["capture-acpi","--config=--x"]
 InvalidValue
 error: invalid value '--x' for '--config <CONFIG>'
-  [possible values: x86-default, x86-rootport, x86-rootport-native, riscv64-rootport]
+  [possible values: x86-default, x86-rootport, x86-rootport-native, riscv64-rootport, riscv64-numa2]
 
 ["capture-acpi","--config","x86-rootport"]
 ok capture-acpi config=["x86-rootport"]
@@ -12061,12 +12061,12 @@ ok capture-acpi config=["riscv64-rootport"]
 ["capture-acpi","--config","7","--config","7"]
 InvalidValue
 error: invalid value '7' for '--config <CONFIG>'
-  [possible values: x86-default, x86-rootport, x86-rootport-native, riscv64-rootport]
+  [possible values: x86-default, x86-rootport, x86-rootport-native, riscv64-rootport, riscv64-numa2]
 
 ["capture-acpi","--config","x86-default","--config"]
 InvalidValue
 error: a value is required for '--config <CONFIG>' but none was supplied
-  [possible values: x86-default, x86-rootport, x86-rootport-native, riscv64-rootport]
+  [possible values: x86-default, x86-rootport, x86-rootport-native, riscv64-rootport, riscv64-numa2]
 
 ["capture-acpi","--config","x86-default","--config","7"]
 ArgumentConflict
@@ -12083,7 +12083,7 @@ error: the argument '--config <CONFIG>' cannot be used multiple times
 ["capture-acpi","--config","x86-default","--config","--"]
 InvalidValue
 error: a value is required for '--config <CONFIG>' but none was supplied
-  [possible values: x86-default, x86-rootport, x86-rootport-native, riscv64-rootport]
+  [possible values: x86-default, x86-rootport, x86-rootport-native, riscv64-rootport, riscv64-numa2]
 
 ["capture-acpi","--config","x86-default","--config=--"]
 ArgumentConflict

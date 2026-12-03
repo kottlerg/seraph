@@ -5,11 +5,14 @@
 
 //! RISC-V arch-dispatch surface for devmgr.
 
+use std::sync::OnceLock;
+
 use ipc::IpcMessage;
 use ipc::serve::Reply;
 
 use crate::IrqRangeAllocator;
 use crate::caps::{DevmgrCaps, Firmware};
+use firmware::dtb::PciRootRoutes;
 use firmware_tables::EcamLocation;
 
 /// Arch-specific authority caps devmgr holds after bootstrap.
@@ -74,29 +77,122 @@ pub const ELF_MACHINE: u16 = elf::EM_RISCV;
 /// `iommu-riscv`.
 pub const IOMMU_FAMILY: crate::iommu::Family = crate::iommu::Family::Riscv;
 
-/// GSI for PCI function `function`, whose config-space IRQ line is unset,
-/// from the `INTx` pin and device number its interrupt reaches the root bus
-/// with (`PciDevice::host_intx`: its own on the root bus, swizzled at each
-/// bridge behind it): the QEMU `virt` PCI host's swizzle onto APLIC sources
-/// 32..=35 (firmware leaves the IRQ line 0 there). acpid's `_PRT` routes in
-/// `bridges`, and `records`, are not read: devmgr checks them against this swizzle
+/// Where the PCI root buses' `INTx` routes came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RoutesFrom
+{
+    /// The ACPI definition blocks' host bridge `_PRT` packages.
+    Acpi,
+    /// The Device Tree blob's PCI host `interrupt-map`.
+    Dtb,
+    /// Neither states a route.
+    None,
+}
+
+/// The `INTx` routes of the PCI root buses the firmware states statically
+/// (`firmware::root_routes`): those of the ACPI definition blocks when they
+/// state any, else those of the Device Tree blob, the order
+/// `tables::discover_ecams` takes the two in. A definition block or blob that
+/// cannot be read, or whose routes cannot be held, is logged and gives none.
+fn pci_root_routes(firmware: &Firmware) -> (Vec<firmware::root_routes::RootRoute>, RoutesFrom)
+{
+    let mut acpi = firmware::root_routes::AcpiRoutes::new();
+    for block in crate::tables::platform_tables(firmware).definition_blocks
+    {
+        // A block that cannot be read is logged by the platform enumeration,
+        // which reads every block.
+        let walked =
+            crate::tables::with_acpi_table(firmware, block, |bytes| Some(acpi.walk(bytes)));
+        if matches!(walked, Some(Err(_)))
+        {
+            std::os::seraph::log!(warn: "PCI INTx routes not held, no memory for their list");
+        }
+    }
+    match acpi.routes()
+    {
+        Ok(routes) if !routes.is_empty() => return (routes, RoutesFrom::Acpi),
+        Ok(_) =>
+        {}
+        Err(_) => std::os::seraph::log!(warn: "PCI INTx routes not held, no memory for their list"),
+    }
+    let dtb = crate::tables::with_dtb(firmware, |fdt| {
+        let routes = fdt.find_pci_root_routes().ok();
+        if routes.is_none()
+        {
+            std::os::seraph::log!(warn: "PCI INTx routes not held, no memory for their list");
+        }
+        routes
+    });
+    match dtb
+    {
+        Some(routes) if !routes.is_empty() => (routes, RoutesFrom::Dtb),
+        _ => (Vec::new(), RoutesFrom::None),
+    }
+}
+
+/// The `INTx` routes of the PCI root buses the firmware states, read once
+/// by [`read_intx_routes`].
+static ROOT_ROUTES: OnceLock<Vec<firmware::root_routes::RootRoute>> = OnceLock::new();
+
+/// Read the `INTx` routes of the PCI root buses the firmware states
+/// statically ([`pci_root_routes`]), which [`intx_fallback_gsi`]
+/// gives a function's line from, and log how many were read and from where,
+/// or that the firmware states none. Called once, before any device is bound;
+/// a later call reads nothing.
+pub fn read_intx_routes(firmware: &Firmware)
+{
+    if ROOT_ROUTES.get().is_some()
+    {
+        return;
+    }
+    let (routes, from) = pci_root_routes(firmware);
+    match from
+    {
+        RoutesFrom::Acpi =>
+        {
+            std::os::seraph::log!(
+                "pci: {} INTx routes read from the _PRT",
+                routes.len() as u64
+            );
+        }
+        RoutesFrom::Dtb =>
+        {
+            std::os::seraph::log!(
+                "pci: {} INTx routes read from the interrupt-map",
+                routes.len() as u64
+            );
+        }
+        RoutesFrom::None =>
+        {
+            std::os::seraph::log!(warn: "pci: no INTx route stated by the firmware");
+        }
+    }
+    let _ = ROOT_ROUTES.set(routes);
+}
+
+/// The interrupt id of PCI function `function`, whose config-space IRQ line
+/// is unset (firmware leaves it 0 on riscv64): the line the firmware's routes
+/// ([`read_intx_routes`]) give the pin and device number its interrupt
+/// reaches its root bus with, through the swizzle of every bridge between
+/// (`firmware::pci_records::intx_route` over `records`). acpid's `_PRT`
+/// routes in `bridges` are not read: devmgr checks them against this line
 /// ([`prt_rule`]). Returns `None` for a function with no pin or a pin
-/// outside `INTA`..=`INTD` (1..=4).
+/// outside `INTA`..=`INTD` (1..=4), one whose route the firmware does not
+/// state, and every function before the routes are read.
 pub fn intx_fallback_gsi(
     function: &firmware::scan::PciDevice,
-    _records: &[firmware::scan::PciDevice],
+    records: &[firmware::scan::PciDevice],
     _bridges: &firmware::acpid::Bridges,
 ) -> Option<u32>
 {
-    let (pin, dev) = function.host_intx?;
-    if (1..=4).contains(&pin)
-    {
-        let swizzled = u32::from(pin)
-            .saturating_sub(1)
-            .saturating_add(u32::from(dev));
-        return Some(32u32.saturating_add(swizzled % 4));
-    }
-    None
+    let route = firmware::pci_records::intx_route(records, function, |_| false)?;
+    firmware::root_routes::line_of(
+        ROOT_ROUTES.get()?,
+        function.segment,
+        route.bus,
+        route.dev,
+        route.pin,
+    )
 }
 
 /// The overrides the PCI `INTx` lines' modes come from: none on riscv64,
@@ -107,8 +203,9 @@ pub fn pci_line_overrides(_firmware: &Firmware) -> Vec<firmware::acpi::SourceOve
 }
 
 /// The `SYS_IRQ_REGISTER` mode of a PCI `INTx` line: level-triggered,
-/// active-high, the sense the QEMU `virt` device tree gives the swizzled `INTx`
-/// sources. The kernel programs the APLIC source mode from it.
+/// active-high, the sense the QEMU `virt` machine's `_PRT` link devices and
+/// `interrupt-map` give its `INTx` sources. The kernel programs the APLIC
+/// source mode from it.
 pub fn pci_line_mode(_overrides: &[firmware::acpi::SourceOverride], _gsi: u32) -> u64
 {
     syscall::IRQ_MODE_LEVEL
@@ -139,9 +236,9 @@ pub fn acpi_io_block(
 
 /// How devmgr checks acpid's `_PRT` table of `mode`
 /// (`firmware::acpid::PrtRule`): riscv64 has one interrupt model, whose
-/// routes are checked against the line devmgr gives each function, the
-/// `virt` host's swizzle ([`intx_fallback_gsi`]). A PIC-mode table is not
-/// served.
+/// routes are checked against the line devmgr gives each function from the
+/// firmware's static routes ([`intx_fallback_gsi`]). A PIC-mode table is
+/// not served.
 pub fn prt_rule(mode: firmware::acpid::PrtMode) -> Option<firmware::acpid::PrtRule>
 {
     match mode
@@ -155,7 +252,7 @@ pub fn prt_rule(mode: firmware::acpid::PrtMode) -> Option<firmware::acpid::PrtRu
 }
 
 /// The line and `SYS_IRQ_REGISTER` mode of a platform record's interrupt
-/// `line`: the APLIC source and the mode its description gives; no
+/// `line`: the interrupt id and the mode its description gives; no
 /// ISA routing exists on riscv64.
 #[expect(
     clippy::fn_params_excessive_bools,

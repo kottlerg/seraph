@@ -13,6 +13,7 @@ aml/
 ├── Cargo.toml
 ├── README.md
 ├── fixtures/                   # QEMU's tables, one directory per configuration (§ Fixtures)
+│   ├── riscv64-numa2/
 │   ├── riscv64-rootport/
 │   ├── x86-default/
 │   ├── x86-rootport/
@@ -232,9 +233,10 @@ version, the firmware image and the QEMU arguments, with host paths replaced by 
 | `x86-rootport` | q35 with an empty PCI Express root port |
 | `x86-rootport-native` | `x86-rootport` with ACPI PCI hotplug off (`-global ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off`) |
 | `riscv64-rootport` | riscv64 `virt` with an empty PCI Express root port |
+| `riscv64-numa2` | riscv64 `virt` with two NUMA nodes, so two APLIC domains |
 
 Each is the tree's launch of its architecture with the test devices attached, 4 vCPUs and
-512 MiB. `cargo xtask capture-acpi --config <configuration>`
+512 MiB, but `riscv64-numa2`, at 1024 MiB. `cargo xtask capture-acpi --config <configuration>`
 ([xtask/README.md](../../xtask/README.md) § `cargo xtask capture-acpi`) writes a configuration's
 tables again, for a new QEMU version. The host tests load every table of every configuration and
 parse every method with no fault, and run every prefix of each table through the loader. They

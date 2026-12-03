@@ -1,0 +1,721 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 George Kottler <mail@kottlerg.com>
+
+// services/devmgr/firmware/src/root_routes.rs
+
+//! The `INTx` routes of the PCI root buses as the firmware states them
+//! statically: the lines devmgr gives a function whose Interrupt Line register
+//! is unset, from the pin and device number its interrupt reaches its root bus
+//! with (`crate::pci_records::host_intx`). An ACPI machine states them in each
+//! host bridge's `_PRT` package ([`AcpiRoutes`]), a devicetree machine in
+//! each PCI host node's `interrupt-map`
+//! (`crate::dtb::PciRootRoutes::find_pci_root_routes`).
+
+extern crate alloc;
+
+use alloc::collections::TryReserveError;
+use alloc::vec::Vec;
+
+use ::aml::encoding::{OP_PACKAGE, OP_VAR_PACKAGE, data_object_len, integer, name_string, package};
+use firmware_tables::acpi::{SDT_HDR_LEN, sdt_length};
+
+use crate::aml::{
+    Collect, CrsResource, MAX_DEPTH, Term, crs_resources, method, named_package, record, term_step,
+};
+
+/// One `INTx` route of a PCI root bus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RootRoute
+{
+    /// The segment group of the root bus.
+    pub segment: u16,
+    /// The root bus.
+    pub bus: u8,
+    /// The device number on the root bus.
+    pub device: u8,
+    /// The pin, `INTA`..=`INTD` as 1..=4 (the Interrupt Pin register's
+    /// encoding).
+    pub pin: u8,
+    /// The line: an ACPI GSI, or a devicetree APLIC source's interrupt id
+    /// (`abi/boot-protocol/README.md` § riscv64 Interrupt Ids).
+    pub line: u32,
+}
+
+/// The line of `pin` of `device` on root bus `bus` of `segment`: that of
+/// the first of `routes` that names it.
+#[must_use]
+pub fn line_of(routes: &[RootRoute], segment: u16, bus: u8, device: u8, pin: u8) -> Option<u32>
+{
+    routes
+        .iter()
+        .find(|r| r.segment == segment && r.bus == bus && r.device == device && r.pin == pin)
+        .map(|r| r.line)
+}
+
+/// Where a `_PRT` entry's interrupt comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source
+{
+    /// No source device: the entry's Source Index is the GSI.
+    Gsi(u32),
+    /// The interrupt link device whose name ends in this segment, and the
+    /// position of the interrupt among those its resource template reports.
+    Link([u8; 4], u32),
+}
+
+/// One `_PRT` entry of a host bridge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Entry
+{
+    segment: u16,
+    bus: u8,
+    device: u8,
+    pin: u8,
+    source: Source,
+}
+
+/// An interrupt link device: the last segment of its name and the
+/// interrupts its static `_CRS` reports, in template order; `None` for one
+/// whose `_CRS` is a Method or absent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Link
+{
+    name: [u8; 4],
+    lines: Option<Vec<u32>>,
+}
+
+/// The `_PRT` packages of a machine's PCI host bridges and its interrupt
+/// link devices, collected one definition block at a time ([`Self::walk`])
+/// and resolved once every block is read ([`Self::routes`]), since a
+/// `_PRT` may name a link device another block defines.
+///
+/// A host bridge is a `Device` whose static `_HID` or `_CID` is `PNP0A03`
+/// or `PNP0A08` and whose `_STA`, when a `Name`, has its present bit set. Its
+/// segment is its `_SEG` and its root bus its `_BBN`, each 0 when absent; a
+/// bridge whose `_SEG`, `_BBN` or `_PRT` is a Method states no static
+/// route. Its `_PRT` is a `Name` whose value is a `Package` or `VarPackage` of
+/// entries, each a
+/// Package `{Address, Pin, Source, Source Index}` (ACPI 6.5 § 6.2.13): the
+/// device number is the high word of Address, the pin 0..=3 for
+/// `INTA`..=`INTD`. A Source of zero makes Source Index the GSI. A Source
+/// that names a device takes the interrupt at position Source Index among
+/// those the static `_CRS` of the interrupt link device (`_HID` or `_CID`
+/// `PNP0C0F`) of that name reports ([`crs_resources`]); the name is matched
+/// on its last segment, and one that no link device or several have, or a
+/// link device whose `_CRS` is a Method, gives the entry no line. The walk
+/// is [`crate::aml::devices`]'s: static, bounded, and stopped at a construct
+/// it cannot size.
+#[derive(Debug, Default)]
+pub struct AcpiRoutes
+{
+    entries: Vec<Entry>,
+    links: Vec<Link>,
+}
+
+/// The device being collected while its body is walked.
+#[derive(Debug, Default)]
+struct Dev<'a>
+{
+    /// Its identity, `_STA` and `_CRS`, as [`crate::aml::devices`] reads them.
+    c: Collect<'a>,
+    /// The `_SEG` integer.
+    seg: Option<u64>,
+    /// The `_BBN` integer.
+    bbn: Option<u64>,
+    /// The `_PRT` `Package` or `VarPackage`: its bytes from its opcode to its end.
+    prt: Option<&'a [u8]>,
+    /// Whether `_SEG`, `_BBN` or `_PRT` is a Method.
+    dynamic_routes: bool,
+}
+
+impl Dev<'_>
+{
+    /// Whether the static `_HID` or a static `_CID` is `id`.
+    fn is(&self, ids: &[&[u8]]) -> bool
+    {
+        self.c
+            .hid
+            .iter()
+            .chain(self.c.cids.iter().flatten())
+            .any(|id| ids.contains(&id.as_bytes()))
+    }
+
+    /// Whether a `_STA` `Name` has the present bit clear.
+    fn absent(&self) -> bool
+    {
+        self.c.sta.is_some_and(|sta| sta & 1 == 0)
+    }
+}
+
+/// The PCI host bridge identifiers (PCI Firmware Specification § 4.1.5).
+const HOST_BRIDGE_IDS: [&[u8]; 2] = [b"PNP0A03", b"PNP0A08"];
+/// The interrupt link device identifier (ACPI 6.5 § 6.2.13).
+const LINK_IDS: [&[u8]; 1] = [b"PNP0C0F"];
+
+impl AcpiRoutes
+{
+    /// Nothing collected.
+    #[must_use]
+    pub const fn new() -> Self
+    {
+        Self {
+            entries: Vec::new(),
+            links: Vec::new(),
+        }
+    }
+
+    /// Collect the host bridges' `_PRT` entries and the link devices of
+    /// `table` (an SDT: 36-byte header, then the AML term list up to the
+    /// header's length, bounded by the slice). A table shorter than its
+    /// header, or whose length field is below 36, holds none.
+    ///
+    /// # Errors
+    /// Returns the allocation error when the collection cannot grow; what was
+    /// collected before it is kept.
+    pub fn walk(&mut self, table: &[u8]) -> Result<(), TryReserveError>
+    {
+        let Some(length) = sdt_length(table)
+        else
+        {
+            return Ok(());
+        };
+        let end = usize::try_from(length).map_or(table.len(), |l| l.min(table.len()));
+        match table.get(SDT_HDR_LEN..end)
+        {
+            Some(body) => self.term_list(body, 0, None),
+            None => Ok(()),
+        }
+    }
+
+    /// The routes the collected entries resolve to, in entry order; an entry
+    /// with no line is left out.
+    ///
+    /// # Errors
+    /// Returns the allocation error when the list cannot grow.
+    pub fn routes(&self) -> Result<Vec<RootRoute>, TryReserveError>
+    {
+        let mut routes = Vec::new();
+        for entry in &self.entries
+        {
+            let line = match entry.source
+            {
+                Source::Gsi(gsi) => Some(gsi),
+                Source::Link(name, index) => self.link_line(name, index),
+            };
+            if let Some(line) = line
+            {
+                routes.try_reserve(1)?;
+                routes.push(RootRoute {
+                    segment: entry.segment,
+                    bus: entry.bus,
+                    device: entry.device,
+                    pin: entry.pin,
+                    line,
+                });
+            }
+        }
+        Ok(routes)
+    }
+
+    /// The interrupt at `index` of the one link device named `name`.
+    fn link_line(&self, name: [u8; 4], index: u32) -> Option<u32>
+    {
+        let mut named = self.links.iter().filter(|l| l.name == name);
+        let link = named.next()?;
+        if named.next().is_some()
+        {
+            return None;
+        }
+        link.lines
+            .as_ref()?
+            .get(usize::try_from(index).ok()?)
+            .copied()
+    }
+
+    /// Walk the term list `buf` at nesting `depth`; `dev` is the device
+    /// whose own objects the list holds, if any.
+    fn term_list<'a>(
+        &mut self,
+        buf: &'a [u8],
+        depth: usize,
+        mut dev: Option<&mut Dev<'a>>,
+    ) -> Result<(), TryReserveError>
+    {
+        if depth > MAX_DEPTH
+        {
+            return Ok(());
+        }
+        let mut pos = 0;
+        while pos < buf.len()
+        {
+            match self.term(buf, pos, depth, &mut dev)?
+            {
+                Some(next) if next > pos => pos = next,
+                _ => break,
+            }
+        }
+        Ok(())
+    }
+
+    /// Handle the term at `pos`; the offset after it, or `None` to stop
+    /// the list.
+    fn term<'a>(
+        &mut self,
+        buf: &'a [u8],
+        pos: usize,
+        depth: usize,
+        dev: &mut Option<&mut Dev<'a>>,
+    ) -> Result<Option<usize>, TryReserveError>
+    {
+        let Some(term) = term_step(buf, pos)
+        else
+        {
+            return Ok(None);
+        };
+        match term
+        {
+            Term::Scope { body, end } =>
+            {
+                if let Some(list) = buf.get(body..end)
+                {
+                    self.term_list(list, depth.saturating_add(1), None)?;
+                }
+            }
+            Term::Device { body, end } =>
+            {
+                let name = named_package(buf, pos.saturating_add(2)).and_then(|(_, _, n)| n);
+                if let Some(list) = buf.get(body..end)
+                {
+                    let mut d = Dev::default();
+                    self.term_list(list, depth.saturating_add(1), Some(&mut d))?;
+                    self.finish(&d, name)?;
+                }
+            }
+            Term::Name { name, value, size } =>
+            {
+                if let (Some(d), Some(name)) = (dev.as_deref_mut(), name)
+                {
+                    name_of(d, name, buf, value, size);
+                }
+            }
+            Term::Method { name, .. } =>
+            {
+                if let Some(d) = dev.as_deref_mut()
+                {
+                    method(&mut d.c, name);
+                    if name.is_some_and(|n| matches!(&n, b"_SEG" | b"_BBN" | b"_PRT"))
+                    {
+                        d.dynamic_routes = true;
+                    }
+                }
+            }
+            Term::Skip { .. } =>
+            {}
+        }
+        Ok(term.end())
+    }
+
+    /// Take the finished device `d`, named `name`: a host bridge's
+    /// `_PRT` entries, or a link device.
+    fn finish(&mut self, d: &Dev<'_>, name: Option<[u8; 4]>) -> Result<(), TryReserveError>
+    {
+        if d.absent()
+        {
+            return Ok(());
+        }
+        if d.is(&HOST_BRIDGE_IDS)
+        {
+            if d.dynamic_routes
+            {
+                return Ok(());
+            }
+            let (Ok(segment), Ok(bus)) = (
+                u16::try_from(d.seg.unwrap_or(0)),
+                u8::try_from(d.bbn.unwrap_or(0)),
+            )
+            else
+            {
+                return Ok(());
+            };
+            if let Some(prt) = d.prt
+            {
+                return prt_entries(prt, |device, pin, source| {
+                    self.entries.try_reserve(1)?;
+                    self.entries.push(Entry {
+                        segment,
+                        bus,
+                        device,
+                        pin,
+                        source,
+                    });
+                    Ok(())
+                });
+            }
+        }
+        else if d.is(&LINK_IDS)
+            && let Some(name) = name
+        {
+            let lines = match d.c.crs
+            {
+                Some(crs) if !d.c.dynamic => Some(interrupts(crs)?),
+                _ => None,
+            };
+            self.links.try_reserve(1)?;
+            self.links.push(Link { name, lines });
+        }
+        Ok(())
+    }
+}
+
+/// Record `Name(name, <data at value..value+size>)` into `d`.
+fn name_of<'a>(d: &mut Dev<'a>, name: [u8; 4], buf: &'a [u8], value: usize, size: usize)
+{
+    let Some(data) = value.checked_add(size).and_then(|end| buf.get(..end))
+    else
+    {
+        return;
+    };
+    match &name
+    {
+        b"_SEG" => d.seg = integer(data, value).map(|(v, _)| v),
+        b"_BBN" => d.bbn = integer(data, value).map(|(v, _)| v),
+        b"_PRT" =>
+        {
+            d.prt = data
+                .get(value..)
+                .filter(|p| matches!(p.first(), Some(&(OP_PACKAGE | OP_VAR_PACKAGE))));
+        }
+        _ => record(&mut d.c, name, buf, value, size),
+    }
+}
+
+/// The interrupt lines the resource template `crs` reports, in order.
+fn interrupts(crs: &[u8]) -> Result<Vec<u32>, TryReserveError>
+{
+    let mut lines = Vec::new();
+    let mut error = None;
+    crs_resources(crs, |resource| {
+        if let CrsResource::Interrupt { line, .. } = resource
+            && error.is_none()
+        {
+            match lines.try_reserve(1)
+            {
+                Ok(()) => lines.push(line),
+                Err(e) => error = Some(e),
+            }
+        }
+    });
+    error.map_or(Ok(lines), Err)
+}
+
+/// Call `take` with the device number, the pin (1..=4) and the source of
+/// each entry of the `_PRT` `Package` or `VarPackage` `prt` (its bytes from its
+/// opcode); an
+/// element that is not a Package of an integer Address, an integer Pin of
+/// 0..=3, a Source that is zero or a name, and an integer Source Index, or
+/// whose device number is above 31, is skipped. The elements end at the
+/// first one that cannot be sized.
+fn prt_entries(
+    prt: &[u8],
+    mut take: impl FnMut(u8, u8, Source) -> Result<(), TryReserveError>,
+) -> Result<(), TryReserveError>
+{
+    let Some((body, end)) = package(prt, 1)
+    else
+    {
+        return Ok(());
+    };
+    let Some(elements) = prt.get(..end)
+    else
+    {
+        return Ok(());
+    };
+    // A `Package`'s `NumElements` is a byte; a `VarPackage`'s `VarNumElements` an
+    // integer.
+    let counted = if prt.first() == Some(&OP_VAR_PACKAGE)
+    {
+        integer(elements, body)
+    }
+    else
+    {
+        elements.get(body).map(|&n| (u64::from(n), 1))
+    };
+    let Some((count, size)) = counted
+    else
+    {
+        return Ok(());
+    };
+    let mut at = body.saturating_add(size);
+    for _ in 0..count
+    {
+        let Some(size) = data_object_len(elements, at)
+        else
+        {
+            break;
+        };
+        if let Some((device, pin, source)) = prt_entry(elements, at)
+        {
+            take(device, pin, source)?;
+        }
+        at = at.saturating_add(size);
+    }
+    Ok(())
+}
+
+/// The device number, pin (1..=4) and source of the `_PRT` entry at `at`
+/// of `buf`, per [`prt_entries`].
+fn prt_entry(buf: &[u8], at: usize) -> Option<(u8, u8, Source)>
+{
+    if *buf.get(at)? != OP_PACKAGE
+    {
+        return None;
+    }
+    let (body, end) = package(buf, at.checked_add(1)?)?;
+    let fields = buf.get(..end)?;
+    if *fields.get(body)? < 4
+    {
+        return None;
+    }
+    let mut p = body.checked_add(1)?;
+    let (address, n) = integer(fields, p)?;
+    p = p.checked_add(n)?;
+    let (pin, n) = integer(fields, p)?;
+    p = p.checked_add(n)?;
+    let source = if let Some((zero, n)) = integer(fields, p)
+    {
+        p = p.checked_add(n)?;
+        (zero == 0).then_some(None)?
+    }
+    else
+    {
+        let (n, last) = name_string(fields, p)?;
+        p = p.checked_add(n)?;
+        Some(last?)
+    };
+    let (index, _) = integer(fields, p)?;
+    let index = u32::try_from(index).ok()?;
+    let device = u8::try_from(address >> 16).ok().filter(|d| *d <= 31)?;
+    let pin = u8::try_from(pin).ok().filter(|p| *p <= 3)?.checked_add(1)?;
+    let source = source.map_or(Source::Gsi(index), |name| Source::Link(name, index));
+    Some((device, pin, source))
+}
+
+#[cfg(test)]
+pub(crate) mod tests
+{
+    use std::path::Path;
+    use std::vec;
+    use std::vec::Vec;
+
+    use ::aml::encoding::{OP_BYTE, OP_DWORD, OP_ZERO};
+
+    use super::*;
+    use crate::aml::tests::{buffer, device, method, named, package_val, string, table};
+
+    /// The DSDT `capture-acpi` captured of the configuration `name`.
+    fn fixture(name: &str) -> Vec<u8>
+    {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../shared/aml/fixtures")
+            .join(name)
+            .join("DSDT.aml");
+        std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    }
+
+    /// The routes the tables give, sorted by device and pin.
+    fn routes_of(tables: &[&[u8]]) -> Vec<RootRoute>
+    {
+        let mut acpi = AcpiRoutes::new();
+        for t in tables
+        {
+            acpi.walk(t).unwrap();
+        }
+        let mut routes = acpi.routes().unwrap();
+        routes.sort_by_key(|r| (r.segment, r.bus, r.device, r.pin));
+        routes
+    }
+
+    /// QEMU `virt`'s PCI host on segment 0, bus 0: pin `p` of device `d` on
+    /// line `first + (d + p - 1) % 4`.
+    pub(crate) fn virt_swizzle(first: u32) -> Vec<RootRoute>
+    {
+        let mut out = Vec::new();
+        for device in 0..=31u8
+        {
+            for pin in 1..=4u8
+            {
+                out.push(RootRoute {
+                    segment: 0,
+                    bus: 0,
+                    device,
+                    pin,
+                    line: first + (u32::from(device) + u32::from(pin) - 1) % 4,
+                });
+            }
+        }
+        out
+    }
+
+    fn dword(v: u32) -> Vec<u8>
+    {
+        let mut out = vec![OP_DWORD];
+        out.extend(v.to_le_bytes());
+        out
+    }
+
+    /// A `_PRT` entry for pin `pin` (0..=3) of device `dev`.
+    fn entry(dev: u32, pin: u8, source: &[u8], index: u32) -> Vec<u8>
+    {
+        package_val(&[
+            dword((dev << 16) | 0xFFFF),
+            vec![OP_BYTE, pin],
+            source.to_vec(),
+            dword(index),
+        ])
+    }
+
+    /// An Extended Interrupt descriptor of `lines`, and the End Tag.
+    fn ext_irq(lines: &[u32]) -> Vec<u8>
+    {
+        let len = u16::try_from(2 + 4 * lines.len()).unwrap();
+        let mut out = vec![0x89];
+        out.extend(len.to_le_bytes());
+        out.extend([0x01, u8::try_from(lines.len()).unwrap()]);
+        for l in lines
+        {
+            out.extend(l.to_le_bytes());
+        }
+        out.extend([0x79, 0x00]);
+        out
+    }
+
+    /// A host bridge of segment 1, root bus 0x40, with `body` after its ids.
+    fn bridge(body: &[u8]) -> Vec<u8>
+    {
+        let mut b = named("_HID", &string("PNP0A08"));
+        b.extend(named("_CID", &string("PNP0A03")));
+        b.extend(named("_SEG", &[OP_BYTE, 1]));
+        b.extend(named("_BBN", &[OP_BYTE, 0x40]));
+        b.extend_from_slice(body);
+        device("PCI0", &b)
+    }
+
+    /// An interrupt link device `name` whose `_CRS` reports `lines`.
+    fn link(name: &str, lines: &[u32]) -> Vec<u8>
+    {
+        let mut b = named("_HID", &string("PNP0C0F"));
+        b.extend(named("_CRS", &buffer(&ext_irq(lines))));
+        device(name, &b)
+    }
+
+    fn route(device: u8, pin: u8, line: u32) -> RootRoute
+    {
+        RootRoute {
+            segment: 1,
+            bus: 0x40,
+            device,
+            pin,
+            line,
+        }
+    }
+
+    // Defect caught: a function whose Interrupt Line is unset given the line
+    // of a fixed swizzle rather than the one the firmware's `_PRT` names, so
+    // on a two-node `virt`, whose PCI lines are socket 1's APLIC sources
+    // (GSI 128..=131), its interrupt reaches no line it is raised on.
+    #[test]
+    fn the_qemu_virt_prt_routes_through_its_link_devices()
+    {
+        assert_eq!(routes_of(&[&fixture("riscv64-rootport")]), virt_swizzle(32));
+        assert_eq!(routes_of(&[&fixture("riscv64-numa2")]), virt_swizzle(128));
+    }
+
+    // Defect caught: a `_PRT` Method (q35's, which picks its table by the
+    // interrupt model) read as a static route.
+    #[test]
+    fn a_method_prt_states_no_route()
+    {
+        assert_eq!(routes_of(&[&fixture("x86-default")]), []);
+        let t = table(&bridge(&method("_PRT")));
+        assert_eq!(routes_of(&[&t]), []);
+    }
+
+    // Defect caught: a zero Source not read as a GSI, `_SEG` or `_BBN`
+    // ignored, a link another block defines or one named by a path not
+    // resolved, or Source Index ignored.
+    #[test]
+    fn each_source_form_resolves()
+    {
+        let path = [0x5C, 0x2E, b'_', b'S', b'B', b'_', b'L', b'N', b'K', b'A'];
+        let prt = package_val(&[
+            entry(2, 1, &[OP_ZERO], 77),
+            entry(3, 0, b"LNKA", 0),
+            entry(4, 3, &path, 0),
+            entry(5, 2, b"LNKB", 1),
+        ]);
+        let mut body = link("LNKB", &[50, 51]);
+        body.extend(bridge(&named("_PRT", &prt)));
+        let first = table(&body);
+        let second = table(&link("LNKA", &[40]));
+        assert_eq!(
+            routes_of(&[&first, &second]),
+            [
+                route(2, 2, 77),
+                route(3, 1, 40),
+                route(4, 4, 40),
+                route(5, 3, 51)
+            ]
+        );
+    }
+
+    // Defect caught: an entry given a line from a link that does not
+    // resolve to one interrupt: absent, named twice, a `_CRS` Method, or an
+    // index past its interrupts; or an entry outside the device and pin
+    // ranges taken.
+    #[test]
+    fn an_unresolved_entry_has_no_route()
+    {
+        let prt = package_val(&[
+            entry(1, 0, b"LNKZ", 0),
+            entry(2, 0, b"LNKD", 0),
+            entry(3, 0, b"LNKM", 0),
+            entry(4, 0, b"LNKA", 1),
+            entry(32, 0, &[OP_ZERO], 9),
+            entry(6, 4, &[OP_ZERO], 9),
+            entry(7, 0, &[OP_ZERO], 9),
+        ]);
+        let mut dynamic = named("_HID", &string("PNP0C0F"));
+        dynamic.extend(method("_CRS"));
+        let mut body = link("LNKA", &[40]);
+        body.extend(link("LNKD", &[41]));
+        body.extend(device("SUB0", &link("LNKD", &[42])));
+        body.extend(device("LNKM", &dynamic));
+        body.extend(bridge(&named("_PRT", &prt)));
+        assert_eq!(routes_of(&[&table(&body)]), [route(7, 1, 9)]);
+    }
+
+    // Defect caught: the routes of a bridge the firmware marks absent, or
+    // of a device that is no host bridge, taken.
+    #[test]
+    fn only_a_present_host_bridge_routes()
+    {
+        let prt = package_val(&[entry(1, 0, &[OP_ZERO], 9)]);
+        let mut absent = named("_STA", &[OP_ZERO]);
+        absent.extend(named("_PRT", &prt));
+        let mut other = named("_HID", &string("PNP0A05"));
+        other.extend(named("_PRT", &prt));
+        let mut body = bridge(&absent);
+        body.extend(device("BUS1", &other));
+        assert_eq!(routes_of(&[&table(&body)]), []);
+    }
+
+    #[test]
+    fn line_of_finds_the_first_route()
+    {
+        let routes = [route(1, 1, 9), route(1, 1, 10), route(2, 1, 11)];
+        assert_eq!(line_of(&routes, 1, 0x40, 1, 1), Some(9));
+        assert_eq!(line_of(&routes, 1, 0x40, 2, 1), Some(11));
+        assert_eq!(line_of(&routes, 0, 0x40, 2, 1), None);
+        assert_eq!(line_of(&routes, 1, 0x40, 3, 1), None);
+    }
+}

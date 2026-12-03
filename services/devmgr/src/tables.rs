@@ -4,9 +4,9 @@
 // services/devmgr/src/tables.rs
 
 //! Firmware-table access over the read-only Memory caps init delivers: PCI
-//! ECAM discovery (ACPI MCFG, the Device Tree blob, the arch default) and
-//! ACPI table lookup for the `QUERY_ACPI_TABLE` and `QUERY_ACPI_RESOURCES`
-//! brokers.
+//! ECAM discovery (ACPI MCFG, the Device Tree blob, the arch default), the
+//! Device Tree blob's mapping, and ACPI table lookup for the
+//! `QUERY_ACPI_TABLE` and `QUERY_ACPI_RESOURCES` brokers.
 //!
 //! Each read maps only the pages that hold the table it reads, at the
 //! table's own offset in its region ([`firmware::acpi::table_window`]), so a
@@ -333,13 +333,10 @@ pub fn discover_ecams(firmware: &Firmware) -> Vec<EcamLocation>
             return found;
         }
     }
-    if firmware.dtb_memory_cap != 0
+    let found = discover_ecams_dtb(firmware);
+    if !found.is_empty()
     {
-        let found = discover_ecams_dtb(firmware);
-        if !found.is_empty()
-        {
-            return found;
-        }
+        return found;
     }
     arch::current::platform_default_ecam().into_iter().collect()
 }
@@ -382,19 +379,30 @@ fn discover_ecams_acpi(firmware: &Firmware) -> Vec<EcamLocation>
     found
 }
 
-/// The ECAM windows of every DTB `pci-host-ecam-generic` node. The blob is
-/// mapped whole: the DTB Memory cap's page-rounded `dtb_size` from its page
-/// `dtb_page_base`.
+/// Map the Device Tree blob whole, the DTB Memory cap's page-rounded
+/// `dtb_size` from its page `dtb_page_base`, and run `read` on it. `None`
+/// when no blob was delivered, it cannot be mapped or its header is refused,
+/// and otherwise what `read` returns.
+pub fn with_dtb<R>(
+    firmware: &Firmware,
+    read: impl FnOnce(&firmware_tables::fdt::Fdt<'_>) -> Option<R>,
+) -> Option<R>
+{
+    if firmware.dtb_memory_cap == 0
+    {
+        return None;
+    }
+    let pages = firmware.dtb_size.div_ceil(PAGE_SIZE).max(1);
+    let in_page_off = usize::try_from(firmware.dtb_page_base & (PAGE_SIZE - 1)).ok()?;
+    with_mapped(firmware, firmware.dtb_memory_cap, 0, pages, |blob| {
+        read(&firmware_tables::fdt::Fdt::new(blob.get(in_page_off..)?)?)
+    })
+}
+
+/// The ECAM windows of every DTB `pci-host-ecam-generic` node.
 fn discover_ecams_dtb(firmware: &Firmware) -> Vec<EcamLocation>
 {
-    let pages = firmware.dtb_size.div_ceil(PAGE_SIZE).max(1);
-    let Ok(in_page_off) = usize::try_from(firmware.dtb_page_base & (PAGE_SIZE - 1))
-    else
-    {
-        return Vec::new();
-    };
-    let found = with_mapped(firmware, firmware.dtb_memory_cap, 0, pages, |blob| {
-        let fdt = firmware_tables::fdt::Fdt::new(blob.get(in_page_off..)?)?;
+    let found = with_dtb(firmware, |fdt| {
         let found = fdt.find_pci_ecams().ok();
         if found.is_none()
         {

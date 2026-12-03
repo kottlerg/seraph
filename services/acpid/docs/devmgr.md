@@ -129,7 +129,11 @@ below it by its own tables alone, by none until one passes:
   which the firmware programmed in the PIC model, and the `PRT_ROUTES` table is kept only once
   the `PRT_PIC_MODE` table is held: the same `_PRT` read in the APIC model, whose GSIs no
   register states, so it is checked for being routed. On RISC-V the `PRT_ROUTES` table must
-  route each function to the line devmgr gives it, the `virt` host's swizzle.
+  route each function to the line devmgr gives it, which devmgr reads before any push from
+  the firmware's static routes: the host bridges' `_PRT` Packages in the definition blocks,
+  else the Device Tree's PCI host `interrupt-map`
+  ([services/devmgr/docs/pci-enumeration.md](../../devmgr/docs/pci-enumeration.md)
+  § Per-Device Capability Creation).
 
 A push that disagrees is refused with `REFUSED` and logged with the check it failed. The
 refusal is fail-closed: devmgr holds nothing from it, and the bridge has no windows or routes

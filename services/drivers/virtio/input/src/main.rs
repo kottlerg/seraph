@@ -606,6 +606,7 @@ fn start_interrupts(interrupt: DeviceInterrupt, window_va: u64, layout: &Registe
                 || {
                     let _ = syscall::notification_send(wake, 1);
                 },
+                isr_first_delivery,
                 isr_diag,
             )
         })
@@ -621,6 +622,13 @@ fn start_interrupts(interrupt: DeviceInterrupt, window_va: u64, layout: &Registe
     {
         let _ = syscall::irq_ack(cap);
     }
+}
+
+/// First-delivery hook of the interrupt-service loop: one line at its wired
+/// line's first delivery.
+fn isr_first_delivery()
+{
+    std::os::seraph::log!("interrupt: first delivery on the wired line");
 }
 
 /// Diagnostic hook of the interrupt-service loop's `RecvGuard`: one line at

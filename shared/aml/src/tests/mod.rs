@@ -305,7 +305,7 @@ fn load_fixture(dir: &Path) -> Namespace
 fn every_fixture_loads_and_parses_without_fault()
 {
     let dirs = fixture_dirs();
-    assert_eq!(dirs.len(), 4, "{dirs:?}");
+    assert_eq!(dirs.len(), 5, "{dirs:?}");
     for dir in dirs
     {
         let ns = load_fixture(&dir);

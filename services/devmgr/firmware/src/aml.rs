@@ -295,7 +295,7 @@ fn ext_term_step(buf: &[u8], pos: usize) -> Option<Term>
 /// For a package whose `PkgLength` is at `lead` and whose `NameString`
 /// follows it: the offset of the first byte after the name, the package's
 /// end, and the name's last segment.
-fn named_package(buf: &[u8], lead: usize) -> Option<(usize, usize, Option<[u8; 4]>)>
+pub(crate) fn named_package(buf: &[u8], lead: usize) -> Option<(usize, usize, Option<[u8; 4]>)>
 {
     let (name_at, end) = package(buf, lead)?;
     let (nl, last) = name_string(buf.get(..end)?, name_at)?;
@@ -751,7 +751,7 @@ fn report<F: FnMut(CrsResource)>(em: &mut Emit<F>, r: &Resource<'_>) -> bool
 }
 
 #[cfg(test)]
-mod tests
+pub(crate) mod tests
 {
     use ::aml::encoding::{OP_BYTE, OP_DWORD, OP_ONE, OP_STRING, OP_WORD, OP_ZERO};
 
@@ -777,7 +777,7 @@ mod tests
     }
 
     /// `PkgLength` in its shortest form.
-    fn pkg(payload: usize) -> Vec<u8>
+    pub(crate) fn pkg(payload: usize) -> Vec<u8>
     {
         let n = if payload < 63
         {
@@ -794,7 +794,7 @@ mod tests
         pkg_n(payload, n)
     }
 
-    fn seg(s: &str) -> Vec<u8>
+    pub(crate) fn seg(s: &str) -> Vec<u8>
     {
         assert_eq!(s.len(), 4);
         s.as_bytes().to_vec()
@@ -810,22 +810,22 @@ mod tests
         out
     }
 
-    fn scope(name: &str, body: &[u8]) -> Vec<u8>
+    pub(crate) fn scope(name: &str, body: &[u8]) -> Vec<u8>
     {
         package_obj(&[OP_SCOPE], name, body, None)
     }
 
-    fn device(name: &str, body: &[u8]) -> Vec<u8>
+    pub(crate) fn device(name: &str, body: &[u8]) -> Vec<u8>
     {
         package_obj(&[0x5B, EXT_DEVICE], name, body, None)
     }
 
-    fn method(name: &str) -> Vec<u8>
+    pub(crate) fn method(name: &str) -> Vec<u8>
     {
         package_obj(&[OP_METHOD], name, &[0], None)
     }
 
-    fn named(name: &str, value: &[u8]) -> Vec<u8>
+    pub(crate) fn named(name: &str, value: &[u8]) -> Vec<u8>
     {
         let mut out = vec![OP_NAME];
         out.extend(seg(name));
@@ -833,7 +833,7 @@ mod tests
         out
     }
 
-    fn eisa(id: &str) -> Vec<u8>
+    pub(crate) fn eisa(id: &str) -> Vec<u8>
     {
         let b = id.as_bytes();
         let s = (u32::from(b[0] - 0x40) << 26)
@@ -845,7 +845,7 @@ mod tests
         out
     }
 
-    fn string(s: &str) -> Vec<u8>
+    pub(crate) fn string(s: &str) -> Vec<u8>
     {
         let mut out = vec![OP_STRING];
         out.extend(s.as_bytes());
@@ -853,7 +853,7 @@ mod tests
         out
     }
 
-    fn buffer(list: &[u8]) -> Vec<u8>
+    pub(crate) fn buffer(list: &[u8]) -> Vec<u8>
     {
         let mut out = vec![OP_BUFFER];
         out.extend(pkg(2 + list.len()));
@@ -862,7 +862,7 @@ mod tests
         out
     }
 
-    fn package_val(items: &[Vec<u8>]) -> Vec<u8>
+    pub(crate) fn package_val(items: &[Vec<u8>]) -> Vec<u8>
     {
         let body: Vec<u8> = items.iter().flatten().copied().collect();
         let mut out = vec![OP_PACKAGE];
@@ -872,7 +872,7 @@ mod tests
         out
     }
 
-    fn table(aml: &[u8]) -> Vec<u8>
+    pub(crate) fn table(aml: &[u8]) -> Vec<u8>
     {
         let mut t = b"DSDT".to_vec();
         t.extend(

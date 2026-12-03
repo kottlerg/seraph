@@ -654,6 +654,13 @@ impl Console
 
 // ── Interrupt service ───────────────────────────────────────────────────────
 
+/// First-delivery hook of the interrupt-service loop: one line at its wired
+/// line's first delivery.
+fn isr_first_delivery()
+{
+    std::os::seraph::log!("interrupt: first delivery on the wired line");
+}
+
 /// Diagnostic hook of the interrupt-service loop's `RecvGuard`.
 fn isr_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
 {
@@ -720,6 +727,7 @@ fn start_interrupts(
                 interrupt,
                 irq_notification,
                 signal,
+                isr_first_delivery,
                 isr_diag,
             )
         })

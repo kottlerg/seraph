@@ -16,10 +16,10 @@ use firmware_tables::EcamLocation;
 pub struct ArchCaps
 {
     // Steady-state holder of the platform power-state SBI authority: a
-    // Reset + Suspend `SbiControl` cap from init, which is reaped. devmgr
-    // serves pwrmgr a Reset-only derivation on `QUERY_SHUTDOWN_DEVICE`;
-    // Suspend is held against a future path. devmgr itself never forwards
-    // an SBI call — it only holds and brokers the cap.
+    // Reset-only `SbiControl` cap from init, which is reaped. devmgr
+    // serves pwrmgr a Reset-only derivation of it on
+    // `QUERY_SHUTDOWN_DEVICE`. devmgr itself never forwards an SBI call —
+    // it only holds and brokers the cap.
     sbi_control_cap: u64,
 }
 
@@ -32,7 +32,7 @@ impl ArchCaps
     }
 
     /// Store the `SVCMGR_BUNDLE` round's shutdown-authority cap: on RISC-V,
-    /// the Reset + Suspend `SbiControl` derivation.
+    /// the Reset-only `SbiControl` derivation.
     pub fn absorb_shutdown_authority(&mut self, cap: u64)
     {
         self.sbi_control_cap = cap;

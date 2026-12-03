@@ -8,7 +8,8 @@
 //! RISC-V only. The kernel forwards an SBI call only for the sanctioned
 //! extensions listed in [`sbi_required_right`], each gated by its `SbiControl`
 //! right; every other extension ID, including the kernel-reserved
-//! TIME/IPI/RFENCE/HSM/PMU, is rejected with `InvalidArgument` regardless of cap.
+//! TIME/IPI/RFENCE/HSM/PMU and SUSP and DBCN, is rejected with `InvalidArgument`
+//! regardless of cap.
 //! See docs/capability-model.md § `SbiControl` (RISC-V only), Kernel floor.
 //!
 //! On x86-64, this syscall returns `SyscallError::NotSupported`.
@@ -38,24 +39,22 @@ use syscall::SyscallError;
 /// SBI System Reset (SRST) extension ID — ASCII "SRST".
 const SBI_EXT_SRST: u64 = 0x5352_5354;
 
-/// SBI System Suspend (SUSP) extension ID — ASCII "SUSP".
-const SBI_EXT_SUSP: u64 = 0x5355_5350;
-
 /// SBI CPPC (processor performance control) extension ID — ASCII "CPPC".
 const SBI_EXT_CPPC: u64 = 0x4350_5043;
 
 /// SBI Base extension ID (version / extension probe; read-only).
 const SBI_EXT_BASE: u64 = 0x10;
 
-/// SBI Debug Console (DBCN) extension ID — ASCII "DBCN".
-const SBI_EXT_DBCN: u64 = 0x4442_434E;
-
 /// Map an SBI extension ID to the `SbiControl` right required to forward it.
 ///
 /// `None` means the extension is unsanctioned: every EID outside this table,
 /// including the kernel-reserved TIME/IPI/RFENCE/HSM/PMU, is rejected by the caller
-/// with `InvalidArgument` regardless of cap. Adding a sanctioned extension is
-/// one entry here, one `RIGHTS_SBI_*` constant in `abi/syscall`, and one
+/// with `InvalidArgument` regardless of cap. SUSP and DBCN stay outside it, since
+/// their arguments name physical addresses: a System Suspend the address the hart
+/// resumes at in S-mode with translation off, and the Debug Console's buffer
+/// functions an address the firmware reads or writes with S-mode access. A
+/// sanctioned extension's arguments name no address. Adding a sanctioned extension
+/// is one entry here, one `RIGHTS_SBI_*` constant in `abi/syscall`, and one
 /// `SbiRights` bit in `cap::slot`.
 fn sbi_required_right(extension: u64) -> Option<crate::cap::slot::SbiRights>
 {
@@ -63,10 +62,8 @@ fn sbi_required_right(extension: u64) -> Option<crate::cap::slot::SbiRights>
     match extension
     {
         SBI_EXT_SRST => Some(SbiRights::RESET),
-        SBI_EXT_SUSP => Some(SbiRights::SUSPEND),
         SBI_EXT_CPPC => Some(SbiRights::CPPC),
         SBI_EXT_BASE => Some(SbiRights::BASE),
-        SBI_EXT_DBCN => Some(SbiRights::DBCN),
         _ => None,
     }
 }

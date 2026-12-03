@@ -34,7 +34,7 @@ use svcmgr_defs::DeathTag;
 use svcmgr_defs::held_lines::{Down, HeldLines, Line, Service, SinkHeld};
 use svcmgr_defs::memory_wait::{CreateFailure, MemoryWait, MemoryWaits, Refused, Retry, WaitPath};
 use svcmgr_defs::sink_watch::{
-    Destroy, Hang, HungLine, Killed, Kind, SINK_DESTROY_BOUND_MS, SinkStart,
+    Destroy, Hang, HungLine, KillLines, Killed, Kind, SINK_DESTROY_BOUND_MS, SinkStart, kill_lines,
 };
 use syscall_abi::SyscallError;
 
@@ -574,6 +574,11 @@ pub struct RestartCtx
     /// ([`kill_hung_sink`]), until the held lines that name it are written
     /// or printed (`HeldLines::hang`). `None` when no kill waits for them.
     pub sink_hang: core::cell::Cell<Option<Hang>>,
+    /// How the lines of that kill are written
+    /// (`svcmgr_defs::sink_watch::kill_lines`): set with [`Self::sink_hang`]
+    /// by [`kill_hung_sink`], and read when its destroy is not made or not
+    /// answered and the log sink ends down ([`permanent_death_outcome`]).
+    pub sink_kill_lines: core::cell::Cell<KillLines>,
     /// The open Notification carried the console writers' bit when svcmgr
     /// cleared it before a log-sink instance's start
     /// ([`RestartCtx::clear_sink_open`]): the main loop passes it to the
@@ -1063,7 +1068,9 @@ pub(crate) fn log_line(line: &Line<'_>)
 /// (`svcmgr_defs::log_sink_handover_owed`), since init-logd may still serve
 /// the log endpoint and is then the UART's only userspace writer; otherwise
 /// no log sink will take a line, and it prints them on the serial driver
-/// itself (`crate::emergency`).
+/// itself (`crate::emergency`). After a kill whose destroy procmgr did not
+/// answer or refused (`Down::NotDestroyed`) it asks procmgr nothing: it
+/// writes them as it wrote the kill's ([`RestartCtx::sink_kill_lines`]).
 fn permanent_death_outcome(
     svc: &ServiceEntry,
     ctx: &RestartCtx,
@@ -1077,24 +1084,33 @@ fn permanent_death_outcome(
     {
         ctx.sink_hang.set(None);
     }
-    // A procmgr that did not destroy a hung log-sink instance is not called
-    // again (`Down::NotDestroyed`), so the lines are printed without asking
-    // it whether init was reaped.
-    let not_destroyed = matches!(down, Down::NotDestroyed { .. });
-    match lines
+    let held_lines = || held.down(service_of(svc), down);
+    match (lines, down)
     {
-        DeathLines::Written => log_line(&down.last_line(service_of(svc))),
-        DeathLines::Held
-            if !not_destroyed && svcmgr_defs::log_sink_handover_owed(init_reaped(ctx)) =>
+        (DeathLines::Written, _) => log_line(&down.last_line(service_of(svc))),
+        // A procmgr that did not destroy a hung log-sink instance is not
+        // called again, so the lines go as the kill's went
+        // (`RestartCtx::sink_kill_lines`), with no question to procmgr.
+        (DeathLines::Held, Down::NotDestroyed { .. }) =>
         {
-            for line in held.down(service_of(svc), down)
+            crate::emergency::write(
+                ctx.sink_kill_lines.get(),
+                registry,
+                ctx.ipc_buf,
+                held_lines(),
+            );
+        }
+        (DeathLines::Held, Down::Policy | Down::NoPath | Down::BudgetSpent | Down::GivenUp)
+            if svcmgr_defs::log_sink_handover_owed(init_reaped(ctx)) =>
+        {
+            for line in held_lines()
             {
                 log_line(&line);
             }
         }
-        DeathLines::Held =>
+        (DeathLines::Held, Down::Policy | Down::NoPath | Down::BudgetSpent | Down::GivenUp) =>
         {
-            crate::emergency::print(registry, ctx.ipc_buf, held.down(service_of(svc), down));
+            crate::emergency::print(registry, ctx.ipc_buf, held_lines());
         }
     }
     if svc.system_critical
@@ -1228,11 +1244,13 @@ pub(crate) enum Procmgr
 }
 
 /// Kill a log-sink instance of service `name`, started as `start`, that hung
-/// before its bootstrap request, while svcmgr's round waited for it: print
-/// the hang on the serial driver first (`crate::emergency`), since no log
-/// sink takes svcmgr's lines and the destroy takes the instance's retained
-/// lines with it, then destroy it ([`kill_hung_sink`]). procmgr has just
-/// answered the instance's create and start.
+/// before its bootstrap request, while svcmgr's round waited for it: write
+/// the hang first, since the destroy takes the instance's retained lines with
+/// it, then destroy it ([`kill_hung_sink`]). The hang is logged when the
+/// instance has a handover source, since init-logd then still serves the log
+/// endpoint (`kill_lines`), and printed on the serial driver otherwise
+/// (`crate::emergency`), since no log sink takes svcmgr's lines. procmgr has
+/// just answered the instance's create and start.
 pub(crate) fn kill_hung_round(
     name: &str,
     start: SinkStart,
@@ -1242,15 +1260,13 @@ pub(crate) fn kill_hung_round(
 ) -> Killed
 {
     let hang = start.hang(crate::now_ns());
-    crate::emergency::print(
-        registry,
-        ctx.ipc_buf,
-        [Line::Hung(HungLine {
-            service: name,
-            hang,
-        })],
-    );
-    kill_hung_sink(process_handle, Procmgr::Callable, ctx, hang)
+    let lines = kill_lines(start.kind(), hang.reached);
+    let line = Line::Hung(HungLine {
+        service: name,
+        hang,
+    });
+    crate::emergency::write(lines, registry, ctx.ipc_buf, [line]);
+    kill_hung_sink(process_handle, Procmgr::Callable, ctx, hang, lines)
 }
 
 /// Kill a hung log-sink instance whose process handle is `process_handle`:
@@ -1258,7 +1274,8 @@ pub(crate) fn kill_hung_round(
 /// procmgr is [`Procmgr::Callable`] and the handle is held. The handle is deleted and zeroed whatever the outcome, so no later
 /// release destroys the instance again, and `hang`, with the destroy's time
 /// when procmgr answered, is kept for the held lines
-/// ([`RestartCtx::sink_hang`]). Returns what follows (`Destroy::killed`):
+/// ([`RestartCtx::sink_hang`]), with `lines`, how the caller wrote the
+/// hang ([`RestartCtx::sink_kill_lines`]). Returns what follows (`Destroy::killed`):
 /// the death to route, or the log sink down. The caller has printed the hang
 /// first, since the destroy takes the instance's retained lines with it.
 pub(crate) fn kill_hung_sink(
@@ -1266,6 +1283,7 @@ pub(crate) fn kill_hung_sink(
     procmgr: Procmgr,
     ctx: &RestartCtx,
     hang: Hang,
+    lines: KillLines,
 ) -> Killed
 {
     let started_ns = crate::now_ns();
@@ -1294,14 +1312,15 @@ pub(crate) fn kill_hung_sink(
             .div_ceil(1_000_000)
     });
     ctx.sink_hang.set(Some(Hang { destroy_ms, ..hang }));
+    ctx.sink_kill_lines.set(lines);
     destroy.killed()
 }
 
 /// End the log sink down after a kill procmgr did not answer or refused
 /// ([`kill_hung_sink`]): the entry inactive, its instance released with no
 /// call to procmgr (its process handle is already released), and the held
-/// lines of the kill, its hang first, printed with `down`'s
-/// ([`permanent_death_outcome`]).
+/// lines of the kill, its hang first, written with `down`'s: logged when the
+/// kill's lines were, printed otherwise ([`permanent_death_outcome`]).
 pub(crate) fn hung_sink_down(
     svc: &mut ServiceEntry,
     ctx: &RestartCtx,

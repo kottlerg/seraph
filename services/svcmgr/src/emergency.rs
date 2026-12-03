@@ -5,10 +5,11 @@
 
 //! svcmgr's emergency print: its lines written to the serial driver itself,
 //! when no log sink will take them. svcmgr makes it when the log sink is down
-//! for good with no init-logd serving, and when a restarted one has not
-//! opened its gate within its bound
+//! for good with no init-logd serving, when a restarted one has not opened
+//! its gate within its bound, and when it kills an instance as hung with no
+//! init-logd known to serve (`svcmgr_defs::sink_watch::kill_lines`)
 //! (`services/svcmgr/docs/restart-protocol.md` § Log sink start and
-//! emergency print). The bytes and the calls are `svcmgr_defs::emergency`'s.
+//! emergency print, § Hung log sink). The bytes and the calls are `svcmgr_defs::emergency`'s.
 //! Every call is bounded, and the whole print too (`PRINT_BOUND_MS`); the
 //! print logs nothing, and it stops at the first call that fails or once its
 //! bound is spent, so it holds svcmgr's main loop no longer than that bound.
@@ -17,10 +18,49 @@ use ipc::IpcMessage;
 use ipc::serial_labels::{SERIAL_WRITE_BYTES, SERIAL_WRITE_SENT};
 use registry::Resolver;
 use svcmgr_defs::class::class_publication;
-use svcmgr_defs::emergency::{Call, call_bound_ms, calls, render_all};
+use svcmgr_defs::emergency::{Call, PRINT_BOUND_MS, call_bound_ms, calls, render_all};
 use svcmgr_defs::held_lines::Line;
+use svcmgr_defs::sink_watch::KillLines;
 
 use crate::registry_lookup_derived;
+
+/// Write `lines` as `how` says: logged ([`log_bounded`]) while init-logd
+/// still serves the log endpoint, printed ([`print`]) otherwise. Either way
+/// they take no longer than `PRINT_BOUND_MS`, which the hung log sink's kill
+/// counts (`svcmgr_defs::sink_watch::SINK_START_CAP_MS`).
+pub(crate) fn write<'a>(
+    how: KillLines,
+    registry: &mut registry::Registry,
+    ipc_buf: *mut u64,
+    lines: impl IntoIterator<Item = Line<'a>>,
+)
+{
+    match how
+    {
+        KillLines::Logged => log_bounded(lines),
+        KillLines::Printed => print(registry, ipc_buf, lines),
+    }
+}
+
+/// Log `lines`, their log calls bounded together by `PRINT_BOUND_MS` as
+/// the print's are (`std::os::seraph::with_call_deadline`), so a receiver
+/// that does not answer holds svcmgr's main loop no longer than the print
+/// would; a line the bound cuts is dropped.
+fn log_bounded<'a>(lines: impl IntoIterator<Item = Line<'a>>)
+{
+    let log = || {
+        for line in lines
+        {
+            crate::restart::log_line(&line);
+        }
+    };
+    let bound = std::time::Duration::from_millis(u64::from(PRINT_BOUND_MS));
+    match std::time::Instant::now().checked_add(bound)
+    {
+        Some(deadline) => std::os::seraph::with_call_deadline(deadline, log),
+        None => log(),
+    }
+}
 
 /// Print `lines`, each above debug, on the serial driver, stamped with the
 /// time since boot, each call bounded by what `call_bound_ms` leaves it.

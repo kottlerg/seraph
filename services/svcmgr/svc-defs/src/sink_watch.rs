@@ -51,7 +51,7 @@ pub const SINK_STEP_BOUND_MS: u64 = 12_000;
 /// The longest, in milliseconds, from a log-sink instance's creation to its
 /// gate before svcmgr kills it as hung, however its start advances. Set by
 /// the restart budget: `RESTART_BURST` kills, each this cap, one whole
-/// emergency print (`crate::emergency::PRINT_BOUND_MS`),
+/// write of the kill's lines (`crate::emergency::PRINT_BOUND_MS`),
 /// [`SINK_DESTROY_BOUND_MS`] and the worst create, fit in one
 /// `RESTART_WINDOW_NS`, so a hang that persists ends the log sink down
 /// within `2 x RESTART_BURST - 1` kills (docs/limits.md).
@@ -109,6 +109,40 @@ impl Kind
     pub const fn receives_before_gate(self) -> bool
     {
         !matches!(self, Self::Restart)
+    }
+}
+
+/// How svcmgr writes the lines of a hung log-sink instance's kill.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum KillLines
+{
+    /// Logged: init-logd still serves the log endpoint.
+    Logged,
+    /// Printed on the serial driver (`crate::emergency`).
+    Printed,
+}
+
+/// How svcmgr writes the lines of a hung instance's kill (its hang line, and
+/// its down lines when its destroy is not made or not answered): logged only
+/// for an instance with a handover source ([`Kind::receives_before_gate`])
+/// killed before its owner bit, and printed on the serial driver
+/// (`crate::emergency`) otherwise. Its handover has not begun, so init-logd still
+/// serves the log endpoint and is the UART's only userspace writer
+/// (`docs/console-model.md` § Ownership across the boot lifecycle): it takes
+/// the lines at once and writes them whole. From the owner bit on, the
+/// handover may have released init-logd, and a log call could wait out its
+/// bound on an endpoint no one drains and be dropped, so svcmgr prints, as
+/// for an instance with no handover source.
+#[must_use]
+pub const fn kill_lines(kind: Kind, reached: Reached) -> KillLines
+{
+    if kind.receives_before_gate() && matches!(reached, Reached::Created | Reached::Round)
+    {
+        KillLines::Logged
+    }
+    else
+    {
+        KillLines::Printed
     }
 }
 
@@ -1078,6 +1112,27 @@ mod tests
         let _ = start.on_bits(OWNER_STARTED, MS + STEP);
         assert_eq!(start.due(MS + STEP), None);
         assert_eq!(start.kill_deadline_ns(), Some(CAP));
+    }
+
+    #[test]
+    fn a_hang_is_logged_only_while_init_logd_serves()
+    {
+        for kind in [Kind::Launch, Kind::HandoverRestart]
+        {
+            assert_eq!(kill_lines(kind, Reached::Created), KillLines::Logged);
+            assert_eq!(kill_lines(kind, Reached::Round), KillLines::Logged);
+            assert_eq!(kill_lines(kind, Reached::Owner), KillLines::Printed);
+            assert_eq!(kill_lines(kind, Reached::Writers), KillLines::Printed);
+        }
+        for reached in [
+            Reached::Created,
+            Reached::Round,
+            Reached::Owner,
+            Reached::Writers,
+        ]
+        {
+            assert_eq!(kill_lines(Kind::Restart, reached), KillLines::Printed);
+        }
     }
 
     #[test]

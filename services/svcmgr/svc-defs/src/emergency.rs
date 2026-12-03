@@ -5,8 +5,9 @@
 
 //! The bytes of svcmgr's emergency print, and the serial-driver calls that
 //! write them. When no log sink will take svcmgr's lines (the log sink is down
-//! for good with no init-logd serving, or a restarted one has not opened its
-//! gate within its bound),
+//! for good with no init-logd serving, a restarted one has not opened its
+//! gate within its bound, or an instance is killed as hung with no init-logd
+//! known to serve: `crate::sink_watch::kill_lines`),
 //! svcmgr writes its held lines to the serial driver itself
 //! (`docs/console-model.md` § Ownership across the boot lifecycle). Each line
 //! is the bytes logd's serial sink would write for it in the default fields:
@@ -28,7 +29,8 @@ pub const PRINT_CALL_MS: u32 = 1000;
 /// [`PRINT_CALL_MS`] and what is left of this ([`call_bound_ms`]), and the
 /// print stops once nothing is left, so one print holds svcmgr's main loop no
 /// longer than this, however many bytes it writes and however slowly a driver
-/// answers. A tuning bound, which the hung log sink's kill counts
+/// answers. The lines of a hung log sink's kill that svcmgr logs instead are
+/// bounded by it too. A tuning bound, which the hung log sink's kill counts
 /// (`crate::sink_watch::SINK_START_CAP_MS`).
 pub const PRINT_BOUND_MS: u32 = 2000;
 

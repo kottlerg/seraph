@@ -52,7 +52,9 @@ use svcmgr_defs::drivers_dir;
 use svcmgr_defs::held_lines::{Line, SinkHeld};
 use svcmgr_defs::memory_wait::{MemoryWaits, Timer, Waiters, Wake};
 use svcmgr_defs::serial_clients::{Release, SINK_OPEN_BOUND_MS, Step, shorter_timeout};
-use svcmgr_defs::sink_watch::{Due, HungLine, Kill, Killed, NotOpenLine, OpenLine, Watch};
+use svcmgr_defs::sink_watch::{
+    Due, HungLine, Kill, KillLines, Killed, NotOpenLine, OpenLine, Watch, kill_lines,
+};
 use syscall_abi::SyscallError;
 
 /// Monotonic time since the first call, in nanoseconds, for the windowed
@@ -778,6 +780,7 @@ fn event_loop(
         sink_start: core::cell::Cell::new(None),
         sink_held: core::cell::Cell::new(None),
         sink_hang: core::cell::Cell::new(None),
+        sink_kill_lines: core::cell::Cell::new(KillLines::Printed),
         writers_opened: core::cell::Cell::new(false),
     };
 
@@ -941,6 +944,21 @@ fn print_sink_lines(
     first: impl for<'a> FnOnce(&'a str) -> Line<'a>,
 )
 {
+    write_sink_lines(state, ctx, KillLines::Printed, first);
+}
+
+/// Write `first(service)` for the log-sink service, then the held lines of
+/// the death the running instance restarted when it still owes them
+/// (`SinkHeld::take`), as `how` says: logged while init-logd still serves
+/// the log endpoint, and otherwise printed on the serial driver
+/// (`emergency::print`), since no log sink takes svcmgr's lines.
+fn write_sink_lines(
+    state: &mut SvcmgrState,
+    ctx: &restart::RestartCtx,
+    how: KillLines,
+    first: impl for<'a> FnOnce(&'a str) -> Line<'a>,
+)
+{
     let SvcmgrState {
         table, registry, ..
     } = state;
@@ -953,17 +971,16 @@ fn print_sink_lines(
     let owed = held.as_mut().and_then(SinkHeld::take);
     ctx.sink_held.set(held);
     let died = owed.into_iter().flat_map(|(lines, _)| lines.died(service));
-    emergency::print(
-        registry,
-        ctx.ipc_buf,
-        core::iter::once(first(service)).chain(died),
-    );
+    let lines = core::iter::once(first(service)).chain(died);
+    emergency::write(how, registry, ctx.ipc_buf, lines);
 }
 
 /// Kill the running log-sink instance as `kill` says
-/// (`services/svcmgr/docs/restart-protocol.md` § Hung log sink): print the
+/// (`services/svcmgr/docs/restart-protocol.md` § Hung log sink): write the
 /// hang first when the report was not made, since the destroy takes
-/// the instance's retained lines with it; then, when the kernel already shows
+/// the instance's retained lines with it, logged while init-logd still serves
+/// the log endpoint (`kill_lines`) and printed otherwise; then, when the
+/// kernel already shows
 /// the instance dead, route that death; otherwise destroy it, bounded
 /// (`restart::kill_hung_sink`), the call made only while memmgr and procmgr
 /// are alive ([`substrate_alive`]). An answered destroy routes the death as
@@ -974,9 +991,14 @@ fn print_sink_lines(
 fn kill_hung_sink(state: &mut SvcmgrState, ctx: &restart::RestartCtx, kill: Kill)
 {
     let Kill { hang, print } = kill;
+    let lines = ctx.sink_start.get().map_or(KillLines::Printed, |start| {
+        kill_lines(start.kind(), hang.reached)
+    });
     if print
     {
-        print_sink_lines(state, ctx, |service| Line::Hung(HungLine { service, hang }));
+        write_sink_lines(state, ctx, lines, |service| {
+            Line::Hung(HungLine { service, hang })
+        });
     }
     ctx.sink_start.set(None);
     let Some(idx) = log_sink_slot(&state.table)
@@ -1020,7 +1042,8 @@ fn kill_hung_sink(state: &mut SvcmgrState, ctx: &restart::RestartCtx, kill: Kill
     {
         return;
     };
-    let outcome = match restart::kill_hung_sink(&mut entry.process_handle, procmgr, ctx, hang)
+    let killed = restart::kill_hung_sink(&mut entry.process_handle, procmgr, ctx, hang, lines);
+    let outcome = match killed
     {
         Killed::Route { exit_reason } =>
         {

@@ -13,8 +13,8 @@ use crate::arena::{NODE_NULL, NodeIdx};
 use crate::chunk::{COLD_SWEEPS, RECLAIM_IDLE_SWEEPS};
 
 /// The chunks a short draw protects from background eviction: the chunk a
-/// held committed fault backs, and each committed chunk restored while the
-/// draw is short, the oldest overwritten past this many. A tuning value
+/// held committed fault backs, and each committed or lent chunk restored
+/// while the draw is short, the oldest overwritten past this many. A tuning value
 /// (docs/limits.md § memmgr): an overwritten entry lets background eviction
 /// take that chunk again within the same short draw, one more eviction and
 /// restore of it, and no more, since a chunk taken that way is protected again

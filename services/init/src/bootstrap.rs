@@ -813,7 +813,8 @@ pub struct MemmgrBootstrap
     /// Badge init used when minting the procmgr-side badged SEND on
     /// memmgr's endpoint. Memmgr stores this and uses it to gate the
     /// procmgr-only labels (`REGISTER_PROCESS`, `PROCESS_DIED`,
-    /// `DONATE_MEMORY_CAPS`, `DELEGATE_ASPACE`).
+    /// `DONATE_MEMORY_CAPS`, `DELEGATE_ASPACE`, `MAKE_RESIDENT`,
+    /// `MAKE_PRIVATE`, `CAPTURE_CHUNKS`, `MARK_CHECKPOINT`, `MARK_NO_LEND`).
     pub procmgr_badge: u64,
     /// Slot in init's `CSpace` of the badged SEND cap on memmgr's
     /// endpoint that init will install in procmgr's `ProcessInfo`.

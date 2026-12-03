@@ -383,8 +383,8 @@ fn reclaiming(l: &MemLedger) -> bool
 /// (`ipc::memmgr_labels::QUERY_POOL_STATUS` `data[16]`). The frames then go
 /// to the committed draws, which `promised` keeps them for or which wait for
 /// them, and to the restores, so eviction runs at `CRITICAL` too, and any
-/// evictable idle chunk whose eviction frees a page above the growth floor is
-/// a victim ([`free_pool::Ledger::evicting_opens`]).
+/// evictable idle chunk whose eviction frees a page above the committed
+/// draws' floor is a victim ([`free_pool::Ledger::evicting_opens`]).
 fn frames_short(l: &MemLedger) -> bool
 {
     let total = pool_total_pages();
@@ -442,8 +442,8 @@ fn slice_due() -> Option<u64>
 /// the main thread's bounded wait brings (services/memmgr/docs/memory-pool.md
 /// § Receive loop). While memmgr reclaims, the slice finds the cold chunks and
 /// posts a job for each whose eviction raises the free pages outside
-/// `promised`, or, while it evicts for frames, those above the growth floor,
-/// as many as there are free slots, and ends at the next such chunk, where
+/// `promised`, or, while it evicts for frames, above the committed draws'
+/// floor, as many as there are free slots, and ends at the next such chunk, where
 /// the next slice resumes, so the clock passes over none of them
 /// ([`free_pool::Ledger::sweep_finding`]);
 /// otherwise it finds the chunks idle for [`RECLAIM_IDLE_SWEEPS`]. While a

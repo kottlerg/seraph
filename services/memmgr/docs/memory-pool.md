@@ -565,7 +565,8 @@ Per-process exclusion is a stripe: one of `STRIPES` (256) ticket locks
 (`free_pool::lock::Stripes`), picked by a mix of the key of the process a request acts for
 (`free_pool::lock::acted_for`). That is the child a procmgr label names by its memmgr badge in
 `data[0]` (`PROCESS_DIED`, `DELEGATE_ASPACE`, `MAKE_RESIDENT`, `MAKE_PRIVATE`,
-`CAPTURE_CHUNKS`), and the caller's badge otherwise; a fault's badge names the faulting process.
+`CAPTURE_CHUNKS`, `MARK_NO_LEND`), and the caller's badge otherwise; a fault's badge names the
+faulting process.
 A thread takes its request's stripe before G and holds it until the request's reply is settled:
 delivered, or its undo run (§ Receive loop, A reply not delivered). The order is stripe, then G; a
 thread holds at most one stripe and takes none while it holds G. So no other request acting for
@@ -1314,9 +1315,10 @@ background ([Eviction](#eviction), Selection), so write-out to swap brings the d
 the level stays `CRITICAL`. That eviction also serves a held commit overrun, which runs no direct
 reclaim of its own while crashd holds it: while a draw is short every eviction is made for it, so it
 takes any evictable chunk, an uncommitted one lent, but no uncommitted chunk of a process marked
-no-lend, which is not lent, short of a full restore headroom ([Eviction](#eviction), Lent chunks),
-one short of cold, one accessed since the last sweep once the clock finds no other, never the
-chunk the held fault backs ([Eviction](#eviction), Selection). When a draw finds no page, memmgr
+no-lend, which is not lent, short of a full restore headroom the committed draws leave
+([Eviction](#eviction), Lent chunks), one short of cold, one accessed since the last sweep once the
+clock finds no other, never the chunk the held fault backs ([Eviction](#eviction), Selection). When
+a draw finds no page, memmgr
 also evicts victims in its turn as a restore's direct reclaim does ([Eviction](#eviction), Direct
 reclaim), each evictable chunk, an uncommitted one lent for a node outside the reserve unless its
 process is marked no-lend, never the one the fault backs, up to the same bound; a fault's span is
@@ -1597,20 +1599,23 @@ pages take swap the allowance no longer offers, and a committed chunk's join `pr
 eviction then raises the free pages outside `promised` only while a chunk's pages more in `promised`
 keep it within the allowance, where the free pool, not `promised`, bounds those pages. A restore of
 an uncommitted chunk and a reserve node's committed draw take any victim, since they need free
-frames alone; eviction for frames takes a victim whose eviction frees a page above the growth floor,
-and while a committed draw is short, any, since its evictions lend uncommitted chunks (Selection,
-Lent chunks, below).
+frames alone; eviction for frames takes a victim whose eviction frees a page above the committed
+draws' floor, and while a committed draw is short any but an uncommitted chunk memmgr does not lend
+(one of a record marked no-lend, or any while no swap slot is registered) before the restore
+headroom the committed draws leave reaches the reserve, since its evictions lend the other
+uncommitted chunks (Selection, Lent chunks, below).
 
 **Selection.** While the pool's pressure level reads `LOW` ([Memory pressure](#memory-pressure)),
 memmgr reclaims in the background until it reads `NORMAL`, and stops there. It also evicts for
 frames: while the free pool does not cover `promised`, or a committed draw has found too few free
 pages since the draw room last opened ([Commit](#commit), Overcommit), and the free frames stand at
 or below the growth floor and the hysteresis band (or a demand chunk's pages, when the band is
-less), it evicts in the background at either level, each evictable idle chunk whose eviction frees
-a page above the committed draws' floor a victim (a committed chunk, an uncommitted one once the
-restore headroom has reached the reserve, and while a committed draw is short any, an uncommitted
-one lent: Lent chunks, below), since the frames go to the committed draws, which `promised`
-keeps them for or which wait for them, and to the restores. While the free pool covers `promised`
+less), it evicts in the background at either level, each evictable idle chunk whose eviction frees a
+page above the committed draws' floor a victim (a committed chunk, an uncommitted one once the
+restore headroom the committed draws leave has reached the reserve, and while a committed draw is
+short any but an uncommitted one memmgr does not lend, an uncommitted one then lent: Lent chunks,
+below), since the frames go to the committed draws, which `promised` keeps them for or which wait
+for them, and to the restores. While the free pool covers `promised`
 only the growth floor keeps a draw short, and a frame an eviction frees above the floor can go to
 the next admission as well, so memmgr waits for a draw that found too few and stops when the draw
 room opens. Otherwise it
@@ -1641,8 +1646,9 @@ ages each resident chunk of the span with its two-bit age ([Chunk table](#chunk-
 with no accessed page in two sweeps is cold, and the slice posts one job for each cold chunk above
 the floors of its node's chain ([Distribution policy](#distribution-policy), Floors and weights)
 whose eviction raises the free pages outside `promised` at `LOW` (Committed pages, above), and for
-each whose eviction frees a page above the growth floor while memmgr evicts for frames (Selection,
-above), as many as the compression worker has free job slots. Outside a short draw (below) the slice
+each whose eviction frees a page above the committed draws' floor while memmgr evicts for frames
+(Selection, above), as many as the compression worker has free job slots. Outside a short draw
+(below) the slice
 ends at the next such chunk, with the hand stopped there, and the next slice resumes at it, so the
 clock passes over no chunk that background eviction would take, and a sweep of a node takes each
 cold chunk it finds, so a node's weight sets how long its chunks stay idle before the clock takes
@@ -1658,18 +1664,21 @@ thread's bounded wait bringing one, and the next slice resumes once a slot is fr
 interval later. So under pressure a pass lasts as long as its evictions. A chunk evicted, faulted in
 or unmapped before the slice resumes, or a process gone, moves the hand on as at any slice. A victim
 background eviction takes also takes the place of one it does not once the slice's list is full, and
-while memmgr evicts for frames, a victim whose eviction frees a page above the growth floor takes
-the place of one the slice found before it whose eviction does not, so the chunks a committed draw
-needs are not crowded out by those it does not. While a committed draw is short (a draw found too
-few free pages since the draw room last opened, so memmgr evicts for frames), a slice also finds the
-chunks with no accessed page in one sweep, the older of those whose eviction frees a page above the
-growth floor taking the place of the younger, and posts, beside the cold chunks, a younger one whose
-eviction frees a page above the growth floor for each demand chunk's pages the draw room lacks, less
-those already in flight: one, while the room is short, since a held draw needs at most a chunk's
-pages, and another once that one's store pages leave the room short still. Such a slice gives its
-job slots to the victims it found highest first by whether their eviction frees a page above the
-growth floor, then by age up to cold, those alike in the order the sweep found them, so the draw's
-need overrides the sweep's order across budget nodes within the slice, and it does not stop at a
+while memmgr evicts for frames, a victim whose eviction frees a page above the committed draws'
+floor takes the place of one the slice found before it whose eviction does not, so the chunks a
+committed draw needs are not crowded out by those it does not. While a committed draw is short (a
+draw found too few free pages since the draw room last opened, so memmgr evicts for frames), a slice
+also finds the chunks with no accessed page in one sweep, the older of those whose eviction frees a
+page above the committed draws' floor (every chunk but an uncommitted one memmgr does not lend,
+short of a full restore headroom the committed draws leave: Lent chunks, below) taking the place of
+the younger, and posts, beside the cold chunks, a younger one whose eviction frees a page above the
+committed draws' floor for each demand chunk's pages the draw room lacks, less those already in
+flight: one, while the room
+is short, since a held draw needs at most a chunk's pages, and another once that one's store pages
+leave the room short still. Such a slice gives its job slots to the victims it found highest first
+by whether their eviction frees a page above the committed draws' floor, then by age up to cold,
+those alike in the order the sweep found them, so the draw's need overrides the sweep's order across
+budget nodes within the slice, and it does not stop at a
 cold chunk it has no job slot for, so a hand stopped before the draw turned short sweeps on. That
 bends the weighting of Floors and weights only as far as the draw needs: the nodes' reclaim rates
 still decide which nodes a pass sweeps, and so which chunks a slice can find at all, and a short
@@ -1679,7 +1688,8 @@ found short, and since a slice last found such a chunk with no accessed page in 
 eviction would take (one above the floors of its node's chain, and not kept from it as below),
 without finding one, a slice finds every resident chunk, those accessed since the last sweep too,
 and posts one of them the same way. Neither takes the chunk the held draw's fault backs, nor a
-committed chunk restored while the draw is short, a bounded number of them, the oldest giving way
+committed or lent chunk restored while the draw is short, a bounded number of them, the oldest
+giving way
 ([docs/limits.md](../../../docs/limits.md) § memmgr): a chunk taken again once its entry gave way is
 restored once more and protected again, so the overflow costs a restore and no more. The draw room's
 opening ends all of this. So a held commit overrun waits for no chunk to turn cold: while a

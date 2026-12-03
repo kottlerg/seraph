@@ -60,7 +60,7 @@ oomd-policy = { path = "../oomd/policy" }
 process-abi = { workspace = true }
 process-layout = { path = "../../shared/process-layout" }
 # `judge_median` and `quantile`: the fair_load phase's median judgement,
-# with the host stalls of the probe's CPU left out.
+# the slow calls a host stall overlapped left out.
 svctest-fair-judge = { path = "fair-judge" }
 # `FIRST_POOL_OBSERVERS`: the death_queue_growth phase sizes its children
 # from procmgr's first death-queue pool.

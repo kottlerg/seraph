@@ -498,6 +498,7 @@ pub fn run_all(ctx: &TestContext)
         "mm::napot_group_demotes_and_reforms",
         mm::napot_group_demotes_and_reforms(ctx)
     );
+    run_test!("mm::napot_group_map_paths", mm::napot_group_map_paths(ctx));
     run_test!(
         "mm::napot_group_teardown_releases_frames",
         mm::napot_group_teardown_releases_frames(ctx)

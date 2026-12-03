@@ -309,6 +309,7 @@ dependencies = [
  "hwrng-protocol",
  "init-protocol",
  "ipc",
+ "logd-codec",
  "namespace-protocol",
  "objsig",
  "storage-statement",
@@ -608,6 +609,7 @@ dependencies = [
 name = "memmgr"
 version = "0.1.5"
 dependencies = [
+ "bench",
  "boot-protocol",
  "ipc",
  "memmgr-free-pool",

@@ -61,6 +61,39 @@ fn cache_mode_in(span: Option<(u64, u64)>, phys: u64) -> CacheMode
     }
 }
 
+/// The memory type every frame of `[phys, phys + len)` takes when they share
+/// one ([`cache_mode`]), `None` when the range holds frames both inside and
+/// outside the persistent-store region or does not fit the address space.
+#[must_use]
+pub fn range_cache_mode(phys: u64, len: u64) -> Option<CacheMode>
+{
+    range_cache_mode_in(span(), phys, len)
+}
+
+/// [`range_cache_mode`] for the region `span`.
+fn range_cache_mode_in(span: Option<(u64, u64)>, phys: u64, len: u64) -> Option<CacheMode>
+{
+    let end = phys.checked_add(len)?;
+    let Some((base, size)) = span
+    else
+    {
+        return Some(CacheMode::WriteBack);
+    };
+    let region_end = base.saturating_add(size);
+    if phys >= base && end <= region_end
+    {
+        Some(CacheMode::WriteThrough)
+    }
+    else if end <= base || phys >= region_end
+    {
+        Some(CacheMode::WriteBack)
+    }
+    else
+    {
+        None
+    }
+}
+
 /// The words a refusal line gives for `defect`.
 fn defect_words(defect: PstoreDefect) -> &'static str
 {
@@ -412,5 +445,26 @@ mod tests
         assert_eq!(cache_mode_in(span, 0x8011_0000), CacheMode::WriteBack);
         assert_eq!(cache_mode_in(span, 0x800F_F000), CacheMode::WriteBack);
         assert_eq!(cache_mode_in(None, 0x8010_0000), CacheMode::WriteBack);
+    }
+
+    // Defect caught: a 64 KiB group mapped with one memory type although the
+    // region's edge cuts it, so some of its frames took the wrong type.
+    #[test]
+    fn a_range_has_one_memory_type_only_when_the_region_holds_all_or_none_of_it()
+    {
+        let span = Some((0x8010_0000, 0x2_0000));
+        let mode = |phys, len| range_cache_mode_in(span, phys, len);
+        assert_eq!(mode(0x8010_0000, 0x1_0000), Some(CacheMode::WriteThrough));
+        assert_eq!(mode(0x8011_0000, 0x1_0000), Some(CacheMode::WriteThrough));
+        assert_eq!(mode(0x800F_0000, 0x1_0000), Some(CacheMode::WriteBack));
+        assert_eq!(mode(0x8012_0000, 0x1_0000), Some(CacheMode::WriteBack));
+        assert_eq!(mode(0x800F_8000, 0x1_0000), None);
+        assert_eq!(mode(0x8011_8000, 0x1_0000), None);
+        assert_eq!(mode(0x800F_0000, 0x4_0000), None);
+        assert_eq!(mode(u64::MAX - 0xFFF, 0x1_0000), None);
+        assert_eq!(
+            range_cache_mode_in(None, 0x8010_0000, 0x1_0000),
+            Some(CacheMode::WriteBack)
+        );
     }
 }

@@ -671,9 +671,9 @@ unsafe fn kernel_entry_post_rebase(
         arch::current::interrupts::init(allocator);
     }
     // Size the IRQ routing table from the interrupt controllers the init above
-    // discovered (x86-64: the I/O APICs' GSIs; riscv64: the APLIC's sources),
-    // and allocate one delivery gate per boot CPU, before any line is routed or
-    // message target minted (Phase 9 on).
+    // discovered (x86-64: the I/O APICs' GSIs; riscv64: the ids the admitted
+    // APLIC domains implement), and allocate one delivery gate per boot CPU,
+    // before any line is routed or message target minted (Phase 9 on).
     #[cfg(not(test))]
     irq::init_table(arch::current::interrupts::irq_line_count(), allocator);
     // Install per-CPU GS-base (x86-64) / tp (RISC-V) for the BSP.
@@ -2216,7 +2216,14 @@ pub extern "C" fn kernel_entry_ap(cpu_id: u32, ist1_top: u64, ist2_top: u64) -> 
 /// permanently. Never returns.
 pub(crate) fn fatal(msg: &str) -> !
 {
-    kprintln_direct!(emergency: "FATAL: {}", msg);
+    fatal_args(format_args!("{msg}"))
+}
+
+/// Emit a fatal error message formatted from `args` and halt, as [`fatal`]
+/// does, for a message that carries values.
+pub(crate) fn fatal_args(args: core::fmt::Arguments<'_>) -> !
+{
+    kprintln_direct!(emergency: "FATAL: {}", args);
     arch::current::cpu::halt_loop();
 }
 

@@ -373,6 +373,56 @@ fn try_promote_napot_64k(l0: &mut [PageTableEntry; 512], virt: u64)
     }
 }
 
+/// Write the 16 empty slots of the group of `l0` holding `virt` as one NAPOT
+/// group whose page `i` maps the frame `i` pages above that of `first_leaf`,
+/// a valid user leaf word at a 64 KiB-aligned frame: `true` once written,
+/// `false`, writing nothing, when a slot of the group holds a valid leaf.
+///
+/// The first pass stores the 16 per-page leaves; only after a store-store
+/// fence does the second turn each into a NAPOT member, by one atomic XOR of
+/// its N bit and `ppn[3:0]` that keeps the slot's A and D. A member a hart
+/// reads therefore never covers a page whose own leaf is not yet stored, and
+/// each member translates its VA as the per-page leaf did, as for
+/// [`try_promote_napot_64k`]'s rewrite.
+///
+/// Runs under `pt_lock`; the slots were empty, so no TLB holds a translation
+/// the write could make stale.
+fn install_napot_group(l0: &mut [PageTableEntry; 512], virt: u64, first_leaf: u64) -> bool
+{
+    debug_assert!(
+        PageTableEntry(first_leaf)
+            .phys_addr()
+            .is_multiple_of(NAPOT_64K_BYTES)
+    );
+    let Some(group) = napot_group(l0, virt)
+    else
+    {
+        return false;
+    };
+    if group
+        .iter_mut()
+        .any(|slot| leaf_word(slot).load(Ordering::Relaxed) & VALID != 0)
+    {
+        return false;
+    }
+    // Page `i` of the group: `ppn[3:0]` of the aligned first frame is zero,
+    // so adding `i` there sets it to `i`.
+    for (i, slot) in (0u64..).zip(group.iter_mut())
+    {
+        leaf_word(slot).store(first_leaf | i.wrapping_shl(10), Ordering::Relaxed);
+    }
+    core::sync::atomic::fence(Ordering::Release);
+    for (i, slot) in (0u64..).zip(group.iter_mut())
+    {
+        // `ppn[3:0]` from `i` to the size encoding, and N set.
+        leaf_word(slot).fetch_xor(
+            NAPOT | (i.wrapping_shl(10) ^ NAPOT_64K_PPN),
+            Ordering::Relaxed,
+        );
+    }
+    true
+}
+
 /// Restore the 16 per-page PTEs of the NAPOT group containing `virt`
 /// (clear N, rewrite each slot's true `ppn[3:0]`), each slot keeping its own
 /// A and D as [`try_promote_napot_64k`] keeps them, then set on every page the
@@ -1048,6 +1098,50 @@ pub unsafe fn map_user_page_pooled(
     .map_err(drop)?;
 
     install_user_leaf(l0, virt, phys, flags, grant).ok_or(())
+}
+
+/// Pages one [`map_user_group_pooled`] call maps: one 64 KiB Svnapot group.
+pub const USER_MAP_GROUP_PAGES: usize = NAPOT_64K_PAGES;
+
+/// Map the [`USER_MAP_GROUP_PAGES`] pages from the 64 KiB-aligned `virt` to
+/// the contiguous frames from the 64 KiB-aligned `phys`, all with `flags`,
+/// as one NAPOT group, in one descent that draws intermediate page-table
+/// frames from `aso`'s pool: `true` once mapped, `false`, with no leaf
+/// written, when a page of the window is already mapped or no page-table
+/// frame is left ([`install_napot_group`]). The leaves record `grant`.
+///
+/// # Safety
+/// As [`map_user_page_pooled`], with `pt_lock` held; `virt` and `phys`
+/// are 64 KiB-aligned.
+#[cfg(not(test))]
+pub unsafe fn map_user_group_pooled(
+    root_virt: u64,
+    virt: u64,
+    phys: u64,
+    flags: crate::mm::paging::PageFlags,
+    grant: LeafGrant,
+    aso: &crate::cap::object::AddressSpaceObject,
+) -> bool
+{
+    use crate::mm::paging::phys_to_virt;
+
+    debug_assert!((virt | phys).is_multiple_of(NAPOT_64K_BYTES));
+    let top = root_level();
+    // Same kernel-half guard as map_user_page.
+    debug_assert!(vpn_index(top, virt) < 256);
+    // SAFETY: as in map_user_page_pooled.
+    let Ok(l0) = (unsafe {
+        descend_alloc(root_virt, virt, top, 0, |e| {
+            rv_walk_or_alloc_pooled(e, aso).map(phys_to_virt)
+        })
+    })
+    else
+    {
+        return false;
+    };
+    let mut leaf = PageTableEntry::new_page(phys, flags);
+    leaf.0 |= USER | super::encoding::grant_bits(grant);
+    install_napot_group(l0, virt, leaf.0)
 }
 
 /// Pooled equivalent of [`rv_walk_or_alloc`]: pulls a freshly-zeroed PT
@@ -2519,6 +2613,26 @@ mod tests
     fn va_at(idx: usize) -> u64
     {
         (idx as u64) << 12
+    }
+
+    // Defect caught: a group written in one step that differs from the group
+    // the per-page installs and a promotion produce (another frame, lost
+    // rights or A and D, no N bit), or one written over a mapped page.
+    #[test]
+    fn napot_group_install_matches_per_page_promotion()
+    {
+        let mut promoted = table_with_run(16, 16, 0x1_0000, RAM_FLAGS);
+        try_promote_napot_64k(&mut promoted, va_at(16));
+        let mut t = [PageTableEntry(0); 512];
+        let first = PageTableEntry::new_page(0x1_0000, RAM_FLAGS).0;
+        assert!(install_napot_group(&mut t, va_at(20), first));
+        assert!(t.iter().zip(&promoted).all(|(a, b)| a.0 == b.0));
+
+        let mut busy = [PageTableEntry(0); 512];
+        busy[25] = PageTableEntry::new_page(0x9000, RAM_FLAGS);
+        let before = busy;
+        assert!(!install_napot_group(&mut busy, va_at(16), first));
+        assert!(busy.iter().zip(&before).all(|(a, b)| a.0 == b.0));
     }
 
     #[test]

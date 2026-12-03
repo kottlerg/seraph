@@ -59,10 +59,10 @@ yields no resources (the walkers return `None` or zero) and
 the bootloader proceeds without DTB-derived resources; the
 `BootInfo.device_tree` passthrough is unaffected. The bootloader never
 halts on a rejected blob. The kernel falls back to its compiled-in
-defaults for any zero MMIO base but the riscv64 `aplic` and `imsic`,
+defaults for any zero MMIO base but the riscv64 `aplics` and `imsic`,
 which it requires. On a RISC-V platform whose only interrupt controllers
 and hart facts come from the DTB (no ACPI MADT AIA entries or RHCT), a
-rejected blob therefore leaves `imsic` and `aplic` zero, which halts the
+rejected blob therefore leaves `imsic` zero and `aplics` empty, which halts the
 kernel at Phase 4, and `timebase_freq` zero and `hart_caps` empty, which
 would halt it at Phase 5 (see [boot-flow.md](boot-flow.md) §"Step 9"). The kernel sizes the
 passed-through blob from its own header to keep its pages out of the frame
@@ -147,7 +147,7 @@ A RISC-V AIA platform's tree carries an IMSIC (`riscv,imsics`) and an
 APLIC (`riscv,aplic`) for each privilege level the firmware sets up. The
 machine-level ones belong to the SBI firmware, which keeps them from the
 supervisor, so the bootloader reports only the supervisor-level pair, in
-`kernel_mmio.aplic` and `kernel_mmio.imsic` and as aperture seeds
+`kernel_mmio.aplics` and `kernel_mmio.imsic` and as aperture seeds
 (`boot_firmware::dtb::Tree::aia`):
 
 - The supervisor-level IMSIC is the first `riscv,imsics` node whose
@@ -158,9 +158,13 @@ supervisor, so the bootloader reports only the supervisor-level pair, in
   `riscv,group-index-shift`, each absent one taking the binding's default:
   guest and group bits 0, group shift 24, and hart bits the fewest that
   index every `interrupts-extended` entry.
-- The supervisor-level APLIC is the first `riscv,aplic` node whose
-  `msi-parent` is that IMSIC's `phandle`; it gives the base and size of its
-  first `reg` entry and its `riscv,num-sources`.
+- The supervisor-level APLIC domains are every `riscv,aplic` node with a
+  `reg` whose `msi-parent` is that IMSIC's `phandle`, in ascending base
+  order. Each gives the base and size of its first `reg` entry and its
+  `riscv,num-sources`, and its `gsi_base` is the sum of the sources of
+  those before it (the rule is in
+  [abi/boot-protocol/README.md](../../../abi/boot-protocol/README.md)
+  § riscv64 Interrupt Ids).
 - The IMSIC is reported only when every enabled hart's file lies where the
   layout puts it for the hart's ID. A hart's file is the one its
   `interrupts-extended` position names: the entry whose phandle is that
@@ -170,7 +174,7 @@ supervisor, so the bootloader reports only the supervisor-level pair, in
   `riscv,cpu-intc` is absent or has no `phandle` is), or a file elsewhere,
   leaves `kernel_mmio.imsic` zero, with one diagnostic naming the hart.
   The APLIC does not depend on that check.
-- The aperture seeds are the APLIC's first `reg` window and every `reg`
+- The aperture seeds are each APLIC domain's first `reg` window and every `reg`
   window of the IMSIC, whatever the check found.
 
 ---

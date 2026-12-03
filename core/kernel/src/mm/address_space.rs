@@ -1058,9 +1058,11 @@ impl AddressSpace
     /// Used by:
     /// - [`map_segment`](Self::map_segment) and the Phase 9 init bootstrap
     ///   (image, `InitInfo`, stack) — PT pages come from `kernel_pt_pool`.
-    /// - The map syscalls go through [`map_page_pooled`](Self::map_page_pooled):
-    ///   every address space records its create-time donation before it is
-    ///   published (`AddressSpaceObject::require_create_donation`).
+    /// - The map syscalls go through [`map_page_pooled`](Self::map_page_pooled),
+    ///   and `SYS_MEM_MAP` through [`map_group_pooled`](Self::map_group_pooled)
+    ///   for a whole group: every address space records its create-time
+    ///   donation before it is published
+    ///   (`AddressSpaceObject::require_create_donation`).
     ///
     /// # Errors
     /// `Err(())` when `virt` lies outside the user range
@@ -1207,6 +1209,100 @@ impl AddressSpace
         }
 
         Ok(())
+    }
+
+    /// Map the [`USER_MAP_GROUP_PAGES`](crate::arch::current::paging::USER_MAP_GROUP_PAGES)
+    /// pages from `virt` to the contiguous frames from `phys` as one
+    /// contiguity group, a RISC-V Svnapot 64 KiB group
+    /// (core/kernel/docs/memory-internals.md § NAPOT Contiguity (RISC-V)), in
+    /// one hold of `pt_lock`: `true` when every page is mapped. `false`, with
+    /// nothing changed, when the architecture has no group (x86-64), `virt`
+    /// or `phys` is not aligned to a group, a page of the window lies outside
+    /// the user range or is already mapped, a frame's mapping count is
+    /// saturated, or no page-table frame is left; the caller then maps the
+    /// pages one by one with [`map_page_pooled`](Self::map_page_pooled), which
+    /// leaves what it would have left with no group path. `flags` holds for
+    /// every frame, and each leaf records `grant`.
+    ///
+    /// The pages were unmapped, so, as for a fresh map by [`map_page`](Self::map_page),
+    /// only the local TLB is invalidated, for each page.
+    ///
+    /// # Safety
+    /// As [`map_page_pooled`](Self::map_page_pooled), for every frame of the
+    /// window.
+    #[cfg(not(test))]
+    pub unsafe fn map_group_pooled(
+        &self,
+        virt: u64,
+        phys: u64,
+        flags: crate::mm::paging::PageFlags,
+        grant: crate::mm::paging::LeafGrant,
+        aso: &crate::cap::object::AddressSpaceObject,
+    ) -> bool
+    {
+        use crate::arch::current::paging::{
+            USER_MAP_GROUP_PAGES, flush_page, map_user_group_pooled,
+        };
+        use crate::mm::PAGE_SIZE;
+
+        const GROUP_BYTES: u64 = (USER_MAP_GROUP_PAGES as u64).wrapping_mul(PAGE_SIZE as u64);
+        const LAST_PAGE: u64 = GROUP_BYTES.wrapping_sub(PAGE_SIZE as u64);
+        if USER_MAP_GROUP_PAGES <= 1 || !(virt | phys).is_multiple_of(GROUP_BYTES)
+        {
+            return false;
+        }
+        let pages = || (0..GROUP_BYTES).step_by(PAGE_SIZE);
+        if !crate::mm::in_user_range(virt)
+            || !virt
+                .checked_add(LAST_PAGE)
+                .is_some_and(crate::mm::in_user_range)
+        {
+            return false;
+        }
+        // Count every leaf before any is installed, as `map_page` does; a
+        // saturated count undoes the ones raised.
+        // The frames lie in one Memory object, so no sum below wraps.
+        let mut raised = 0;
+        for offset in pages()
+        {
+            if crate::mm::frame_map::raise(phys.wrapping_add(offset)).is_err()
+            {
+                break;
+            }
+            raised = offset.wrapping_add(PAGE_SIZE as u64);
+        }
+        let lower = |end: u64| {
+            for offset in (0..end).step_by(PAGE_SIZE)
+            {
+                crate::mm::frame_map::lower(phys.wrapping_add(offset));
+            }
+        };
+        if raised != GROUP_BYTES
+        {
+            lower(raised);
+            return false;
+        }
+        crate::percpu::preempt_disable();
+        self.pt_lock();
+        // SAFETY: caller's contract; pt_lock is held; virt and phys are
+        // group-aligned (checked above); aso pairs with this AS.
+        let mapped =
+            unsafe { map_user_group_pooled(self.root_virt, virt, phys, flags, grant, aso) };
+        if mapped
+        {
+            for offset in pages()
+            {
+                // SAFETY: virt + offset is a user virtual address of the window.
+                unsafe { flush_page(virt.wrapping_add(offset)) };
+            }
+        }
+        self.pt_unlock();
+        crate::percpu::preempt_enable();
+        if !mapped
+        {
+            lower(GROUP_BYTES);
+        }
+        mapped
     }
 
     /// Map each page of an ELF LOAD `segment` into this address space.

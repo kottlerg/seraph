@@ -13,12 +13,12 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use ipc::log_query::{ENTRY_RECORD, HistoryEntryView, ORIGIN_RELAYED};
+use ipc::log_query::{ENTRY_RECORD, HistoryEntryView, ORIGIN_PREVIOUS};
 use ipc::log_record::Record;
 use ipc::stream_labels::LEVEL_NOTICE;
 use log_follow::{Page, Slot};
 use logd_codec::console::{self, Entry};
-use logd_codec::settings::{Format, HostName, SettingsError, SinkKind, SinkSettings};
+use logd_codec::settings::{Format, HostName, Origin, SettingsError, SinkKind, SinkSettings};
 
 /// The sink's name, which its settings entry and its drop lines carry
 /// (services/logd/docs/sinks.md § Settings, § Drops).
@@ -407,12 +407,20 @@ impl Render
 {
     /// Render `entry` of the slot `slot` (`None`: unresolved, named `?`
     /// with no badge) as one line in the sink's format, and its end, into
-    /// `out`.
+    /// `out`. A `previous` entry's `us` is the previous boot's clock, so
+    /// it takes no wall time (services/logd/docs/sinks.md § Persistent store).
     pub fn entry(&self, entry: &HistoryEntryView<'_>, slot: Option<&Slot>, out: &mut Vec<u8>)
     {
         let line = Entry {
             us: entry.us,
-            wall: self.wall(entry.us),
+            wall: if entry.origin == ORIGIN_PREVIOUS
+            {
+                None
+            }
+            else
+            {
+                self.wall(entry.us)
+            },
             level: u64::from(entry.level),
             badge: slot.map(|s| s.badge),
             name: slot.map_or(&[][..], |s| s.name.as_slice()),
@@ -565,17 +573,24 @@ impl<O: Output> Page for Sink<O>
     }
 
     /// Count the entries missing before `entry`, and render it when the
-    /// sink's level and `relayed` setting show it, after the drop line of
-    /// what is not yet reported.
+    /// sink's level and its `relayed` and `previous` settings show it,
+    /// after the drop line of what is not yet reported. An origin code logd
+    /// does not send reads as a live entry's. A `previous` entry's `us` is
+    /// the previous boot's clock, which no line of this boot's takes: the drop
+    /// line waits for the next entry of this boot, or the sink's own next
+    /// line.
     fn add(&mut self, entry: &HistoryEntryView<'_>, slot: Option<&Slot>, missing: u64)
     {
         self.pending = self.pending.saturating_add(missing);
-        let relayed = entry.origin == ORIGIN_RELAYED;
-        if !self.render.settings.shows(u64::from(entry.level), relayed)
+        let origin = Origin::of_wire(entry.origin).unwrap_or(Origin::Live);
+        if !self.render.settings.shows(u64::from(entry.level), origin)
         {
             return;
         }
-        self.drop_line(entry.us);
+        if origin != Origin::Previous
+        {
+            self.drop_line(entry.us);
+        }
         self.render.entry(entry, slot, &mut self.page);
         self.page_lines = self.page_lines.saturating_add(1);
     }
@@ -613,7 +628,9 @@ mod tests
 {
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    use ipc::log_query::{ENTRY_TEXT, HistoryRequest, ORIGIN_LIVE, Walk};
+    use ipc::log_query::{
+        ENTRY_TEXT, HistoryRequest, ORIGIN_LIVE, ORIGIN_PREVIOUS, ORIGIN_RELAYED, Walk,
+    };
     use ipc::stream_labels::{LEVEL_INFO, LEVEL_WARN};
     use log_follow::fake::{Logd, kept_at, table};
     use log_follow::{Slots, read_up};
@@ -1060,6 +1077,89 @@ mod tests
             sink.write();
             assert_eq!(text_of(&sink), want, "{setting}");
         }
+    }
+
+    // Defect caught: a `previous` entry, one of the previous boot's, written
+    // by a sink set not to show those, or left out by default.
+    #[test]
+    fn previous_entries_follow_the_previous_setting()
+    {
+        let previous = HistoryEntryView {
+            seq: 0,
+            us: 1,
+            serial: 1,
+            generation: 0,
+            level: u8::try_from(LEVEL_INFO).unwrap(),
+            kind: ENTRY_TEXT,
+            origin: ORIGIN_PREVIOUS,
+            bytes: b"before",
+        };
+        for (setting, want) in [
+            ("", "before\n"),
+            (",previous=yes", "before\n"),
+            (",previous=no", ""),
+        ]
+        {
+            let mut sink = Sink::new(render(&format!("fields=msg{setting}")), Kept::default());
+            sink.add(&previous, None, 0);
+            sink.write();
+            assert_eq!(text_of(&sink), want, "{setting}");
+        }
+    }
+
+    // Defect caught: a `previous` entry stamped with this boot's wall offset
+    // plus the previous boot's uptime, or a drop line stamped with the
+    // previous boot's clock.
+    #[test]
+    fn previous_entries_take_no_wall_time()
+    {
+        let entry = |origin, us| HistoryEntryView {
+            seq: 0,
+            us,
+            serial: 1,
+            generation: 0,
+            level: u8::try_from(LEVEL_INFO).unwrap(),
+            kind: ENTRY_TEXT,
+            origin,
+            bytes: b"line",
+        };
+        let lines = |wall_offset, origin| {
+            let mut out = Vec::new();
+            let render = Render {
+                wall_offset,
+                ..render("level=debug")
+            };
+            render.entry(&entry(origin, 5_000_000), None, &mut out);
+            String::from_utf8(out).unwrap()
+        };
+        let known = Some(1_700_000_000_000_000);
+        assert_eq!(
+            lines(known, ORIGIN_PREVIOUS),
+            lines(None, ORIGIN_PREVIOUS),
+            "a previous entry took a wall time"
+        );
+        assert_ne!(
+            lines(known, ORIGIN_LIVE),
+            lines(None, ORIGIN_LIVE),
+            "a live entry took no wall time"
+        );
+
+        let mut sink = Sink::new(render("level=debug,time=uptime"), Kept::default());
+        sink.add(&entry(ORIGIN_PREVIOUS, 9_000_000), None, 2);
+        sink.write();
+        assert!(
+            !text_of(&sink).contains("dropped"),
+            "a drop line took a previous entry's time: {}",
+            text_of(&sink)
+        );
+        sink.add(&entry(ORIGIN_LIVE, 1_000), None, 0);
+        sink.write();
+        let text = text_of(&sink);
+        let drop = text
+            .lines()
+            .find(|l| l.contains("dropped"))
+            .expect("the drop line");
+        assert!(drop.contains("0.001000"), "{drop}");
     }
 
     // Defect caught: a line whose time, host, sender or procid differs from

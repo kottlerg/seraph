@@ -17,7 +17,7 @@
 //! structures), the RHCT's (ACPI 6.6 § 5.2.37), the TCG ACPI Specification's
 //! (TPM2) and QEMU's (VMGENID).
 
-use boot_protocol::{AplicDomain, ImsicLayout};
+use boot_protocol::{AplicDomain, AplicDomains, ImsicLayout};
 use firmware_tables::acpi::{SDT_HDR_LEN, madt_structures, sdt_oem_table_id};
 use firmware_tables::bytes::{read_u8, read_u16, read_u32, read_u64};
 
@@ -193,7 +193,8 @@ pub fn aplic_structure(kind: u8, entry: &[u8]) -> Option<AplicDomain>
     Some(AplicDomain {
         base: read_u64(entry, 24),
         size: u64::from(read_u32(entry, 32)),
-        sources: u64::from(read_u16(entry, 18)),
+        sources: u32::from(read_u16(entry, 18)),
+        gsi_base: read_u32(entry, 20),
     })
 }
 
@@ -202,8 +203,10 @@ pub fn aplic_structure(kind: u8, entry: &[u8]) -> Option<AplicDomain>
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MadtAia
 {
-    /// The first APLIC structure with a non-zero base; zero when none.
-    pub aplic: AplicDomain,
+    /// Each APLIC structure with a non-zero base, in table order, its
+    /// `gsi_base` the structure's Global System Interrupt Base; those past
+    /// `MAX_APLICS` are counted in `dropped`.
+    pub aplics: AplicDomains,
     /// The IMSIC layout; zero when the MADT has no IMSIC structure, no
     /// enabled RINTC, or [`Self::off_layout_hart`] is set.
     pub imsic: ImsicLayout,
@@ -213,7 +216,7 @@ pub struct MadtAia
     pub off_layout_hart: Option<u64>,
 }
 
-/// The supervisor's APLIC domain and IMSIC layout the MADT `madt` reports.
+/// The supervisor's APLIC domains and IMSIC layout the MADT `madt` reports.
 ///
 /// The first IMSIC structure ([`imsic_structure`]) gives the index widths and
 /// the identity count; the RINTC structures ([`rintc_imsic_file`]) give each
@@ -225,7 +228,7 @@ pub struct MadtAia
 pub fn madt_aia(madt: &[u8]) -> MadtAia
 {
     let mut found = MadtAia {
-        aplic: AplicDomain::zero(),
+        aplics: AplicDomains::zero(),
         imsic: ImsicLayout::zero(),
         off_layout_hart: None,
     };
@@ -236,10 +239,9 @@ pub fn madt_aia(madt: &[u8]) -> MadtAia
         {
             layout = imsic_structure(kind, entry);
         }
-        if found.aplic.base == 0
-            && let Some(aplic) = aplic_structure(kind, entry)
+        if let Some(aplic) = aplic_structure(kind, entry)
         {
-            found.aplic = aplic;
+            found.aplics.push(aplic);
         }
     }
     let Some(mut layout) = layout
@@ -758,12 +760,13 @@ mod tests
     {
         let aia = madt_aia(QEMU_VIRT_AIA_MADT);
         assert_eq!(
-            aia.aplic,
-            AplicDomain {
+            aia.aplics.as_slice(),
+            [AplicDomain {
                 base: 0xd00_0000,
                 size: 0x8000,
                 sources: 96,
-            }
+                gsi_base: 0,
+            }]
         );
         assert_eq!(
             aia.imsic,
@@ -795,7 +798,10 @@ mod tests
         assert_eq!(aia.imsic, ImsicLayout::zero());
         assert_eq!(aia.off_layout_hart, Some(1));
         // The APLIC does not depend on the IMSIC layout.
-        assert_eq!(aia.aplic.base, 0xd00_0000);
+        assert_eq!(
+            aia.aplics.as_slice().first().map(|a| a.base),
+            Some(0xd00_0000)
+        );
     }
 
     // Defect caught: a layout reported with no IMSIC structure, or one
@@ -818,6 +824,70 @@ mod tests
         let aia = madt_aia(&madt);
         assert_eq!(aia.imsic, ImsicLayout::zero());
         assert_eq!(aia.off_layout_hart, None);
+    }
+
+    /// `table` with an APLIC structure appended for each `(base, sources,
+    /// gsi_base)`, its window 32 KiB, and its length field fixed.
+    fn with_aplics(mut table: Vec<u8>, aplics: &[(u64, u16, u32)]) -> Vec<u8>
+    {
+        for &(base, sources, gsi_base) in aplics
+        {
+            let mut e = vec![madt_type::APLIC, 36, 1, 0];
+            e.resize(18, 0);
+            e.extend_from_slice(&sources.to_le_bytes());
+            e.extend_from_slice(&gsi_base.to_le_bytes());
+            e.extend_from_slice(&base.to_le_bytes());
+            e.extend_from_slice(&0x8000u32.to_le_bytes());
+            table.extend_from_slice(&e);
+        }
+        let len = u32::try_from(table.len()).unwrap();
+        table[SDT_OFF_LENGTH..SDT_OFF_LENGTH + 4].copy_from_slice(&len.to_le_bytes());
+        table
+    }
+
+    // Defect caught: only the first APLIC structure reported, as on a
+    // multi-socket machine whose other sockets' wired lines then reach no
+    // domain the kernel knows, or a domain's GSI base not read, so its ids
+    // collide with the first domain's.
+    #[test]
+    fn madt_aia_reports_every_aplic_with_its_gsi_base()
+    {
+        // QEMU `virt` at two sockets: a domain per socket, the second's GSIs
+        // from 96; a structure with no base between them is skipped.
+        let table = with_aplics(
+            madt(&[]),
+            &[(0xd00_0000, 96, 0), (0, 96, 500), (0xd00_8000, 96, 96)],
+        );
+        let domain = |base, gsi_base| AplicDomain {
+            base,
+            size: 0x8000,
+            sources: 96,
+            gsi_base,
+        };
+        let aia = madt_aia(&table);
+        assert_eq!(
+            aia.aplics.as_slice(),
+            [domain(0xd00_0000, 0), domain(0xd00_8000, 96)]
+        );
+        assert_eq!(aia.aplics.dropped, 0);
+    }
+
+    // Defect caught: a structure past MAX_APLICS written past the array, or
+    // dropped with no count for the bootloader and the kernel to log.
+    #[test]
+    fn madt_aia_counts_the_aplics_past_the_bound()
+    {
+        let max = u32::try_from(boot_protocol::MAX_APLICS).unwrap();
+        let aplics: Vec<(u64, u16, u32)> = (0..=max)
+            .map(|i| (0x1000_0000 + u64::from(i) * 0x8000, 16, i * 16))
+            .collect();
+        let aia = madt_aia(&with_aplics(madt(&[]), &aplics));
+        assert_eq!(aia.aplics.as_slice().len(), boot_protocol::MAX_APLICS);
+        assert_eq!(aia.aplics.dropped, 1);
+        assert_eq!(
+            aia.aplics.as_slice().last().map(|a| a.gsi_base),
+            Some(16 * (max - 1))
+        );
     }
 
     // Defect caught: Ssaia missing from the extensions the RHCT ISA string is

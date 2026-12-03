@@ -1526,7 +1526,8 @@ the rule of § Thread Assignment and the turn of § Time Slice Policy:
   there per call: one to T, and one back to the displaced thread when T blocks again, that thread
   having kept its turn and the rest of its slice. T runs on its own turn, which the call lent and
   the reply gave back, so between two tail links of T a fair thread on T's CPU loses at most one
-  turn of T to these switches and keeps its share (`integration::pinned_reply_passes` in ktest).
+  turn of T to these switches and keeps its share (`integration::pinned_reply_passes` in
+  ktest checks that T's turn runs out and sends T to the tail).
 - **A server pinned off its caller's CPU.** The call links such a server at the tail of its CPU's
   fair queue (§ Thread Assignment says why), so the call waits for the fair threads queued there:
   such a service is outside the bound, as one outside the precondition is.

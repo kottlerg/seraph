@@ -414,7 +414,10 @@ on").
    directly when it would be dispatched next;
    with WakeHint::WakerRuns otherwise, the server running on: a fair caller
    is passed, whatever the server's class, linked in the front segment of
-   this CPU's fair queue to run when the server blocks, and this CPU is left
+   this CPU's fair queue to run when the server blocks (a fair caller pinned
+   to another CPU is passed home there under either hint, its CPU displacing
+   the fair thread it runs: scheduling-internals.md § Wake Protocol
+   Invariants, "The home pass"), and this CPU is left
    out when the server outranks an RT caller (reply_wake_exclusion;
    scheduling-internals.md § Target CPU selection). A caller whose turn ran
    out during the request is woken with WakeHint::None. The caller's and the
@@ -542,7 +545,8 @@ the only cancellation channel.
 ### Waking the Recipient
 
 Every call rendezvous and every reply wakes the recipient through
-`enqueue_and_wake_at` on the CPU `select_wake_target` chooses, after the
+`enqueue_and_wake_at` on the CPU `select_wake_target` chooses
+(`select_reply_target` for a reply), after the
 endpoint lock is released (call) or the `reply_tcb` claim is won (reply, which
 takes no endpoint lock); the run queue decides when it runs. A call rendezvous
 whose caller's park committed, and a `SYS_IPC_REPLY_RECV` whose receive parked,

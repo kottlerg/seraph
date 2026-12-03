@@ -21,7 +21,8 @@ use bench::{Counters, HALTED, MOVED, Value, WINDOW_OPS_KEY, WindowEnd, WindowSha
 use syscall_abi::{MAP_WRITABLE, PAGE_SIZE};
 
 use crate::harness::{
-    BENCH_CPU, Gate, IdleSpan, Outcome, Signal, cpu_count, pin_to, report, run_workers, skip,
+    BENCH_CPU, Gate, IdleSpan, Outcome, Signal, cpu_count, memory_usage, pin_to, report,
+    run_workers, skip,
 };
 
 /// Pages in one chunk: `DEMAND_CHUNK_PAGES`.
@@ -144,20 +145,7 @@ fn fill_by_fault(counters: &Counters, cpus: u32) -> Outcome
 /// `data[0]`).
 fn charged_pages() -> Result<u64, String>
 {
-    let memmgr = startup_info().memmgr_endpoint;
-    let msg = ipc::IpcMessage::new(ipc::memmgr_labels::QUERY_MEMORY_USAGE);
-    let ipc_buf = std::os::seraph::current_ipc_buf();
-    // SAFETY: ipc_buf is this thread's registered IPC buffer page.
-    let reply = unsafe { ipc::ipc_call(memmgr, &msg, ipc_buf) }
-        .map_err(|e| format!("QUERY_MEMORY_USAGE call failed: error {e}"))?;
-    if reply.label != ipc::memmgr_errors::SUCCESS
-    {
-        return Err(format!(
-            "QUERY_MEMORY_USAGE answered label={:#x}",
-            reply.label
-        ));
-    }
-    Ok(reply.word(0))
+    memory_usage().map(|usage| usage.own)
 }
 
 /// The grant path: `REQUEST_MEMORY_CAPS` for one chunk's pages with

@@ -499,6 +499,20 @@ backs a demand chunk of a 64 KiB-aligned region from a 64 KiB-aligned run where 
 ([services/memmgr/docs/memory-pool.md](../../../services/memmgr/docs/memory-pool.md) § Per-CPU
 caches), which is what makes demand-paged memory eligible.
 
+A `SYS_MEM_MAP` call writes a group it covers whole without that rewrite: each window of its range
+whose VA and frame are both 64 KiB-aligned and whose 16 frames take one memory type
+(`PageFlags::for_frames`) goes to `AddressSpace::map_group_pooled`, which raises the 16 frames'
+mapping counts and, in one `pt_lock` hold and one descent (`map_user_group_pooled`), checks that
+all 16 slots are invalid before it writes any (`install_napot_group`). It stores the 16 per-page
+leaves, then, after a store-store fence, turns each slot into its member of the group by one atomic
+XOR of the N bit and `ppn[3:0]` that keeps the slot's A and D, so that no slot is a member while
+another slot of its group is still invalid, and a hart sees each slot as its per-page leaf or as its
+member, which translate its VA alike. A window with a slot in use, a saturated mapping count, or no
+page-table frame left is written by neither and mapped page by page, so the call leaves what
+mapping page by page leaves. A group completed across calls, or around a page already mapped, still
+forms by the rewrite when its last leaf is installed. The window costs one lock hold and one descent
+in place of 16 installs, each of which ran the promotion check.
+
 A and D are each member's own (`MEMBER_OWN`): a hart may set them on whichever alias it read, so
 promotion and demotion rewrite each slot with one compare-and-swap loop that keeps the slot's
 current A and D, and a member reads accessed when any member of its group has A (§ Accessed Bits).

@@ -984,6 +984,7 @@ dependencies = [
  "restart-budget",
  "shmem",
  "storage-statement",
+ "svcmgr-defs",
  "svctest-fixtures",
  "syscall",
  "syscall-abi",

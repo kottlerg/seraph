@@ -744,7 +744,8 @@ pub fn heap_bootstrap(memmgr_ep: u64, self_aspace: u64) -> bool {
 }
 
 /// Draw the heap base in the heap zone sized to this process's address space
-/// ([`crate::os::seraph::growth_zones`]), record the heap's zone and
+/// ([`crate::os::seraph::growth_zones`]), aligned as a demand region's base
+/// (`process_layout::demand_region_align`), record the heap's zone and
 /// caps, and install the `HEAP_INITIAL_PAGES` floor: demand-backed
 /// ([`register_demand_floor`]) when the process has a pager, with the
 /// committed growth region above it ([`Heap::grow_committed`]), else mapped
@@ -767,7 +768,10 @@ fn heap_install(memmgr_ep: u64, self_aspace: u64) -> bool {
         Ok(n) if n == entropy.len() as u64 => Some(u64::from_le_bytes(entropy)),
         _ => None,
     };
-    let heap_base = zone.base(drawn);
+    // The floor is a demand region, so its base takes the demand alignment,
+    // and the committed growth region above it starts aligned too.
+    let heap_base =
+        zone.aligned_base(drawn, process_layout::demand_region_align(HEAP_INITIAL_PAGES));
     let demand_floor = register_demand_floor(memmgr_ep, self_aspace, heap_base);
 
     // The heap is unbootstrapped, so no allocation holds a pointer into it.

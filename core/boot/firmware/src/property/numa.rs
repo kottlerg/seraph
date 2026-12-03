@@ -17,9 +17,9 @@ use firmware_tables::acpi::{madt_structure, madt_structures};
 use super::{byte, le32, le64};
 use crate::numa::{
     Affinity, Built, Domains, NO_DOMAIN, Refusal, SRAT_ENTRIES_OFF, build, distance_holds,
-    fill_distances, madt_rintc_hart, place_range, record_cpu_domain, rintc_uid, slit_distance,
-    srat_affinities, srat_affinity, srat_cpu_domains, srat_end, srat_entries, srat_range_count,
-    srat_ranges,
+    fill_distances, madt_rintc_hart, page_ranges, place_range, record_cpu_domain, rintc_uid,
+    slit_distance, srat_affinities, srat_affinity, srat_cpu_domains, srat_end, srat_entries,
+    srat_range_count, srat_ranges,
 };
 
 /// Slots of the output arrays the checks give the decoders at most: CPU IDs,
@@ -647,7 +647,7 @@ pub(crate) fn place_range_holds(
 }
 
 /// Check the placement of the ranges the bytes of `input` give, in ascending
-/// order of base, on nodes 0 to 2.
+/// order of base, on nodes 0 to 2, and the cut of those kept to whole pages.
 fn ranges_place_holds(input: &[u8])
 {
     let (ranges, count) = derived_ranges(input.get(1..).unwrap_or_default());
@@ -664,6 +664,61 @@ fn ranges_place_holds(input: &[u8])
             break;
         };
         kept = now;
+    }
+    page_ranges_holds(&mut slots, kept);
+}
+
+/// The whole pages of `r`, read with the address space's end as its bound:
+/// the base rounded up to a 4 KiB page and the end down, `None` when no
+/// whole page lies between them.
+fn whole_pages(r: &NumaRange) -> Option<NumaRange>
+{
+    let page = 4096u128;
+    let base = u128::from(r.base).div_ceil(page).checked_mul(page)?;
+    let end = u128::from(r.base)
+        .saturating_add(u128::from(r.size))
+        .min(u128::from(u64::MAX))
+        .checked_div(page)?
+        .checked_mul(page)?;
+    (base < end).then(|| NumaRange {
+        base: u64::try_from(base).unwrap_or(u64::MAX),
+        size: u64::try_from(end.saturating_sub(base)).unwrap_or(u64::MAX),
+        node: r.node,
+        reserved: 0,
+    })
+}
+
+/// Check the cut of the `kept` ranges at the front of `ranges`, of at most
+/// [`MAX_SLOTS`] slots, to whole pages: the ranges kept are the whole pages
+/// of each range that holds one, in order, at the front, and the slots past
+/// them are as they were or a range the cut moved.
+///
+/// # Panics
+///
+/// When the cut breaks its contract.
+pub(crate) fn page_ranges_holds(ranges: &mut [NumaRange], kept: usize)
+{
+    assert!(ranges.len() <= MAX_SLOTS, "the check's own bound");
+    assert!(kept <= ranges.len(), "the check's own bound");
+    let mut want = [UNTOUCHED; MAX_SLOTS];
+    let mut count = 0usize;
+    for r in ranges.iter().take(kept)
+    {
+        if let Some(cut) = whole_pages(r)
+            && let Some(slot) = want.get_mut(count)
+        {
+            *slot = cut;
+            count = count.saturating_add(1);
+        }
+    }
+    let got = page_ranges(ranges, kept);
+    assert_eq!(got, count);
+    for (now, want) in ranges.iter().zip(want.iter()).take(count)
+    {
+        assert_eq!(now, want);
+        assert_eq!(now.base % 4096, 0);
+        assert_eq!(now.size % 4096, 0);
+        assert_ne!(now.size, 0);
     }
 }
 
@@ -688,8 +743,9 @@ pub(crate) fn well_formed_holds(a: u32, b: u32, distance: u8)
 }
 
 /// The ranges the bytes of `bytes` give, three to a range, up to
-/// [`MAX_RANGES`]: a base of a page index of up to 31 (or one near the top
-/// of the address space), a size of 1 to 8 pages and a domain of 0 to 5, with
+/// [`MAX_RANGES`]: a base of a page index of up to 31 and 0 to 3 KiB into
+/// its page (or one near the top of the address space), a size of 1 to 8
+/// pages and 0 to 3.5 KiB more, and a domain of 0 to 5, with
 /// [`NO_DOMAIN`] for a high byte. Returns them and how many.
 fn derived_ranges(bytes: &[u8]) -> ([NumaRange; MAX_RANGES], usize)
 {
@@ -698,17 +754,18 @@ fn derived_ranges(bytes: &[u8]) -> ([NumaRange; MAX_RANGES], usize)
     for (slot, chunk) in ranges.iter_mut().zip(bytes.as_chunks::<3>().0)
     {
         let [b0, b1, b2] = *chunk;
+        // The high bits of b1 put the base and the end off a page boundary.
         let base = if b0 >= 0xf0
         {
             u64::MAX - 0x1fff
         }
         else
         {
-            u64::from(b0 & 0x1f) << 12
+            (u64::from(b0 & 0x1f) << 12) | (u64::from(b1 >> 6) << 10)
         };
         *slot = NumaRange {
             base,
-            size: (u64::from(b1 & 7) + 1) << 12,
+            size: ((u64::from(b1 & 7) + 1) << 12) | (u64::from((b1 >> 3) & 7) << 9),
             node: if b2 >= 0xf0
             {
                 NO_DOMAIN
@@ -987,11 +1044,68 @@ fn build_holds(input: &[u8])
     }
 }
 
+/// The ranges the build keeps for the `input` ranges, refused by none: those
+/// of a node, by node id, ascending by base, each run of adjacent ones of one
+/// node joined, then each cut to its whole pages ([`whole_pages`]). Returns
+/// them and how many.
+fn kept_reading(
+    input: &[NumaRange],
+    node_of: &impl Fn(u32) -> Option<u32>,
+) -> ([NumaRange; MAX_RANGES], usize)
+{
+    let mut on_nodes = [UNTOUCHED; MAX_RANGES];
+    let mut len = 0usize;
+    for r in input.iter().filter(|r| r.node != NO_DOMAIN)
+    {
+        if let Some(slot) = on_nodes.get_mut(len)
+        {
+            *slot = NumaRange {
+                node: node_of(r.node).unwrap_or(u32::MAX),
+                ..*r
+            };
+            len = len.saturating_add(1);
+        }
+    }
+    let on_nodes = on_nodes.get_mut(..len).unwrap_or_default();
+    sort_by_base(on_nodes);
+    let mut joined = [UNTOUCHED; MAX_RANGES];
+    let mut runs = 0usize;
+    for r in on_nodes.iter()
+    {
+        let last = runs.checked_sub(1).and_then(|at| joined.get_mut(at));
+        match last
+        {
+            Some(last) if last.node == r.node && last.base.saturating_add(last.size) == r.base =>
+            {
+                last.size = last.size.saturating_add(r.size);
+            }
+            _ =>
+            {
+                if let Some(slot) = joined.get_mut(runs)
+                {
+                    *slot = *r;
+                    runs = runs.saturating_add(1);
+                }
+            }
+        }
+    }
+    let mut kept = [UNTOUCHED; MAX_RANGES];
+    let mut count = 0usize;
+    for cut in joined.iter().take(runs).filter_map(whole_pages)
+    {
+        if let Some(slot) = kept.get_mut(count)
+        {
+            *slot = cut;
+            count = count.saturating_add(1);
+        }
+    }
+    (kept, count)
+}
+
 /// Check the `kept` ranges the build wrote for the `input` ranges against
-/// them: ascending by base, not overlapping, with no two adjacent ranges of
-/// one node left unjoined, every node below `count`, every range of a node
-/// inside one kept range of that node, and the kept ranges' bytes the same
-/// total.
+/// them: whole pages, ascending by base, not overlapping, with no two
+/// adjacent ranges of one node, every node below `count`, and the ranges
+/// [`kept_reading`] gives.
 fn kept_ranges_hold(
     input: &[NumaRange],
     kept: &[NumaRange],
@@ -1003,6 +1117,8 @@ fn kept_ranges_hold(
     {
         assert!((r.node as usize) < count);
         assert_ne!(r.size, 0);
+        assert_eq!(r.base % 4096, 0);
+        assert_eq!(r.size % 4096, 0);
         assert_eq!(r.reserved, 0);
         assert!(r.base.checked_add(r.size).is_some());
     }
@@ -1015,18 +1131,8 @@ fn kept_ranges_hold(
             assert!(!(end == b.base && a.node == b.node));
         }
     }
-    let mut total = 0u128;
-    for r in input.iter().filter(|r| r.node != NO_DOMAIN)
-    {
-        total = total.saturating_add(u128::from(r.size));
-        let node = node_of(r.node);
-        assert!(kept.iter().any(|k| {
-            Some(k.node) == node
-                && k.base <= r.base
-                && r.base.saturating_add(r.size) <= k.base.saturating_add(k.size)
-        }));
-    }
-    assert_eq!(kept.iter().map(|k| u128::from(k.size)).sum::<u128>(), total);
+    let (want, want_count) = kept_reading(input, node_of);
+    assert_eq!(Some(kept), want.get(..want_count));
 }
 
 /// Check the build over `MAX_NUMA_NODES` and one more distinct domains of

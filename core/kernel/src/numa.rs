@@ -296,7 +296,9 @@ pub fn distance_in(node_count: u32, matrix: Option<&[u8]>, from: u32, to: u32) -
             let at = (from as usize)
                 .checked_mul(node_count as usize)?
                 .checked_add(to as usize)?;
-            m.get(at).copied()
+            // Read clamped as data: past a mispredicted refusal of `from` or
+            // `to` above, the load reads the first cell, never past the matrix.
+            m.get(crate::arch::nospec::mask_index(at, m.len())).copied()
         }
         None if from == to => Some(NUMA_LOCAL_DISTANCE),
         None => Some(NUMA_REMOTE_DISTANCE),

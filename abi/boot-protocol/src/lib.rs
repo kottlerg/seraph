@@ -1414,9 +1414,9 @@ pub const NUMA_REMOTE_DISTANCE: u8 = 20;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NumaRange
 {
-    /// Physical base address.
+    /// Physical base address, page-aligned (4 KiB).
     pub base: u64,
-    /// Size in bytes; never zero.
+    /// Size in bytes, a whole number of 4 KiB pages; never zero.
     pub size: u64,
     /// The node, below [`NumaInfo::node_count`].
     pub node: u32,
@@ -1450,9 +1450,9 @@ pub struct NumaInfo
     /// Physical address of `cpu_count` `u32`s, the node of each logical CPU,
     /// indexed as `BootInfo.cpu_ids` is; zero when `node_count` is.
     pub cpu_nodes: u64,
-    /// Physical address of `range_count` [`NumaRange`]s in ascending order of
-    /// base, none overlapping another and none adjacent to another of its
-    /// node; zero when `range_count` is.
+    /// Physical address of `range_count` page-aligned [`NumaRange`]s in
+    /// ascending order of base, none overlapping another and none adjacent to
+    /// another of its node; zero when `range_count` is.
     pub ranges: u64,
     /// Physical address of `node_count` squared bytes, the distance from
     /// node `i` to node `j` at `i * node_count + j`: [`NUMA_LOCAL_DISTANCE`]

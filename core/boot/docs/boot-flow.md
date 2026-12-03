@@ -207,17 +207,18 @@ the kernel's own consumption:
   Derived here in step 5: a first walk counts the enabled CPU entries, which sizes the
   `cpu_ids` pages (one more for a BSP the table omits, at most `MAX_CPUS`), and a second
   fills them; their address and the count are written into `BootInfo` in step 9.
-- **NUMA topology** — read after the CPU topology, from the ACPI SRAT when an RSDP exists (with
-  the MADT, to map a RINTC affinity's ACPI processor UID to its hart, and the SLIT when present),
-  else from the device tree's `numa-node-id` properties on cpu and memory nodes and its
-  `/distance-map`. Node ids are dense, in ascending order of the firmware's domain. A CPU the
-  firmware names no domain for is on node 0, and RAM outside every range is on no node. The
-  per-CPU node array, the RAM ranges and the distance matrix are built in pages of their own,
-  which `BootInfo.numa` names. The distances are the firmware's when every pair is well-formed
-  (10 on the diagonal, above 10 elsewhere), else none. A firmware that gives no SRAT or no
+- **NUMA topology** — read after the CPU topology, from the ACPI SRAT when an RSDP exists (with the
+  MADT, to map a RINTC affinity's ACPI processor UID to its hart, and the SLIT when present), else
+  from the device tree's `numa-node-id` properties on cpu and memory nodes and its `/distance-map`.
+  Node ids are dense, in ascending order of the firmware's domain. A CPU the firmware names no
+  domain for is on node 0, and RAM outside every range is on no node. Each range is cut inward to
+  whole pages, so a page that a range covers only in part, or that two ranges share, is on no node.
+  The per-CPU node array, the RAM ranges and the distance matrix are built in pages of their own,
+  which `BootInfo.numa` names. The distances are the firmware's when every pair is well-formed (10
+  on the diagonal, above 10 elsewhere), else none. A firmware that gives no SRAT or no
   `numa-node-id` gives no topology; one whose ranges outnumber `MAX_NUMA_RANGES`, whose nodes
-  outnumber `MAX_NUMA_NODES` or whose ranges overlap gives the kernel none either, with the
-  console line `boot: numa: topology dropped: ...`, and the boot continues. A topology logs
+  outnumber `MAX_NUMA_NODES` or whose ranges overlap gives the kernel none either, with the console
+  line `boot: numa: topology dropped: ...`, and the boot continues. A topology logs
   `boot: numa: nodes=N ranges=R distances=firmware|default`.
 - **`kernel_mmio`** — arch-specific MMIO bases: LAPIC / IOAPIC on x86-64
   (from MADT), UART (SPCR) and the supervisor-level APLIC

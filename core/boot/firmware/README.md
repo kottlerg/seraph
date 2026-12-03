@@ -37,8 +37,9 @@ It provides:
 - **The NUMA topology** (`numa`): the SRAT's CPU and memory affinities (`srat_affinities`,
   `srat_cpu_domains`, `srat_ranges`), the SLIT's distances (`slit_distance`), and the build of
   the boot protocol's NUMA arrays from either source, a device tree's or the SRAT's (`build`):
-  the domains numbered densely (`Domains`), the ranges ordered and joined (`place_range`), the
-  distance matrix filled (`fill_distances`), and the reason for a refusal (`Refusal`).
+  the domains numbered densely (`Domains`), the ranges ordered and joined (`place_range`) and
+  cut to whole pages (`page_ranges`), the distance matrix filled (`fill_distances`), and the
+  reason for a refusal (`Refusal`).
 
 The firmware tables are hostile input to the bootloader
 ([docs/threat-model.md](../../../docs/threat-model.md)), so the crate carries the parser rule's

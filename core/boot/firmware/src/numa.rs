@@ -14,7 +14,8 @@
 //! CPU it gives none, and each RAM range with its domain in
 //! [`NumaRange::node`]. The build numbers the distinct domains densely in
 //! ascending order ([`Domains`]), sorts the ranges, refuses overlapping ones
-//! and joins adjacent ones of one node ([`place_range`]), puts a CPU of no
+//! and joins adjacent ones of one node ([`place_range`]), cuts each to whole
+//! pages ([`page_ranges`]), puts a CPU of no
 //! domain on node 0, and fills the distance matrix when the source gives a
 //! well-formed distance for every pair of nodes ([`distance_holds`]).
 
@@ -469,6 +470,51 @@ pub fn place_range(
     Ok(kept.saturating_add(1))
 }
 
+/// The page the boot protocol's ranges are whole multiples of.
+const PAGE_BYTES: u64 = 0x1000;
+
+/// The mask that rounds an address down to its page.
+const PAGE_MASK: u64 = !0xfff;
+
+/// Cut each of the `kept` ranges at the front of `ranges` inward to whole
+/// pages, drop each that holds no whole page, and keep the rest at the front
+/// in order. Returns how many are kept. A page that two ranges share, or that
+/// a range covers only in part, is on no node.
+pub fn page_ranges(ranges: &mut [NumaRange], kept: usize) -> usize
+{
+    let mut out = 0usize;
+    for at in 0..kept
+    {
+        let Some(&r) = ranges.get(at)
+        else
+        {
+            break;
+        };
+        let Some(base) = r.base.checked_next_multiple_of(PAGE_BYTES)
+        else
+        {
+            continue;
+        };
+        let end = r.base.saturating_add(r.size) & PAGE_MASK;
+        if base >= end
+        {
+            continue;
+        }
+        // `out` is at most `at`, whose range is read above.
+        if let Some(slot) = ranges.get_mut(out)
+        {
+            *slot = NumaRange {
+                base,
+                size: end.saturating_sub(base),
+                node: r.node,
+                reserved: 0,
+            };
+        }
+        out = out.saturating_add(1);
+    }
+    out
+}
+
 /// Whether `distance` is a well-formed distance between nodes `a` and `b`:
 /// [`NUMA_LOCAL_DISTANCE`] from a node to itself, above it between two.
 #[must_use]
@@ -514,8 +560,8 @@ pub fn fill_distances<const N: usize>(
 /// Build the NUMA arrays in place from a source's readings: `cpu_domains`,
 /// each CPU's domain or [`NO_DOMAIN`], becomes each CPU's node (node 0 for
 /// [`NO_DOMAIN`]); `ranges`, each with its domain in `node`, becomes the
-/// ranges by node id, ascending by base, adjacent ones of one node joined, at
-/// its front; and `matrix` takes the distances `distance` gives between
+/// ranges by node id, ascending by base, adjacent ones of one node joined,
+/// each cut inward to whole pages ([`page_ranges`]), at its front; and `matrix` takes the distances `distance` gives between
 /// domains ([`fill_distances`]). A range of domain [`NO_DOMAIN`] is on no
 /// node and left out.
 ///
@@ -561,6 +607,7 @@ pub fn build(
             kept = place_range(ranges, kept, next, node)?;
         }
     }
+    let kept = page_ranges(ranges, kept);
     for domain in cpu_domains.iter_mut()
     {
         *domain = domains
@@ -965,6 +1012,42 @@ mod tests
         assert!(!built.distances);
     }
 
+    // Defect caught: a range off a page boundary handed to the kernel,
+    // which refuses the whole topology for it.
+    #[test]
+    fn build_cuts_ranges_to_whole_pages()
+    {
+        let mut cpus = [0u32, 1];
+        let mut ranges = [
+            range(0x1800, 0x2000, 0),
+            range(0x3800, 0x4c00, 1),
+            range(0x9000, 0x0800, 0),
+            range(0xa400, 0x2000, 0),
+        ];
+        let built = build(&mut cpus, &mut ranges, |_, _| None, &mut []).unwrap();
+        assert_eq!(built.range_count, 3);
+        // The page 0x3000 that nodes 0 and 1 share is on neither; the range
+        // of half a page holds no page.
+        assert_eq!(ranges[0], range(0x2000, 0x1000, 0));
+        assert_eq!(ranges[1], range(0x4000, 0x4000, 1));
+        assert_eq!(ranges[2], range(0xb000, 0x1000, 0));
+    }
+
+    #[test]
+    fn page_ranges_keeps_the_whole_pages_in_order()
+    {
+        let mut r = [
+            range(0x1000, 0x1000, 0),
+            range(0x2001, 0x0fff, 0),
+            range(0x3fff, 0x1002, 1),
+            range(u64::MAX - 0xfff, 0xfff, 1),
+        ];
+        assert_eq!(page_ranges(&mut r, 4), 2);
+        assert_eq!(r[0], range(0x1000, 0x1000, 0));
+        assert_eq!(r[1], range(0x4000, 0x1000, 1));
+        assert_eq!(page_ranges(&mut r, 0), 0);
+    }
+
     #[test]
     fn build_refuses_overlap_no_domain_and_too_many_nodes()
     {
@@ -1062,6 +1145,20 @@ mod proofs
         {
             property::domains_add_holds(&mut domains, kani::any());
         }
+    }
+
+    /// Every cut of up to 3 ranges to whole pages, whatever the ranges, keeps
+    /// each range's whole pages in order and drops one that holds none. The
+    /// loops are the cut's walk of the 3 slots and the check's copy, walk and
+    /// compare of them.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn every_range_cuts_to_whole_pages()
+    {
+        let mut ranges = [range(), range(), range()];
+        let kept: usize = kani::any();
+        kani::assume(kept <= 3);
+        property::page_ranges_holds(&mut ranges, kept);
     }
 
     /// Every range placed after up to 2 kept ranges, in an array of 3 slots,

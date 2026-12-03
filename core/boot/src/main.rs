@@ -40,7 +40,7 @@ mod tables;
 mod uefi;
 
 use crate::elf::{ElfKind, KernelInfo, load_init, load_kernel};
-use crate::error::BootError;
+use crate::error::{BootError, ObjectName};
 use crate::firmware::{FirmwareInfo, discover_firmware};
 use crate::paging::{PageTableBuilder, build_initial_tables};
 use crate::signing::{Verifier, parse_store};
@@ -54,14 +54,17 @@ use crate::uefi::{
 use boot_firmware::acpi::vmgenid_guid;
 use boot_firmware::cpus::{cpu_id_capacity, place_cpu_ids};
 use boot_firmware::dtb::Tree;
+use boot_firmware::numa::{Built, Refusal};
 use boot_firmware::seeds::Seeds;
 use boot_protocol::{
     BOOT_MODULE_NAME_LEN, BOOT_PROTOCOL_VERSION, BootDevice, BootInfo, BootModule, FramebufferInfo,
-    InitImage, KernelMmio, MAX_CPUS, MAX_RECLAIM_RANGES, MemoryMapEntry, MemoryMapSlice,
-    MmioAperture, MmioApertureSlice, ModuleSlice, PstoreRegion, RECLAIM_FLAG_LATE, ReclaimRange,
-    ReclaimSlice, TRUST_STORE_MODULE, bundle,
+    InitImage, KernelMmio, MAX_CPUS, MAX_NUMA_NODES, MAX_NUMA_RANGES, MAX_RECLAIM_RANGES,
+    MemoryMapEntry, MemoryMapSlice, MmioAperture, MmioApertureSlice, ModuleSlice, NumaInfo,
+    NumaRange, PstoreRegion, RECLAIM_FLAG_LATE, ReclaimRange, ReclaimSlice, TRUST_STORE_MODULE,
+    bundle,
 };
 use objsig::Role;
+use objsig::index::{Index, Names};
 
 /// Maximum boot modules carried in [`BootInfo::modules`]: the ABI bound. Step 6
 /// sizes the module array to the boot's own count ([`module_array_pages`]).
@@ -200,12 +203,12 @@ const MEM_MAP_ATTEMPTS: usize = 3;
 const MAX_IDENTITY_REGIONS: usize = 64;
 
 /// Most entries step 9 records in `BootInfo.reclaim_ranges`: the `BootInfo`,
-/// module, memory-map entry, aperture, named-seed, heuristic-seed, CPU-id and
-/// reclaim-array pages, the raw map buffer, the entry map's buffer, the
-/// page-table pool, the x86-64 LA57 toggle page and the AP trampoline page
-/// (thirteen), and one bundle gap before, between and after the at most
+/// module, memory-map entry, aperture, named-seed, heuristic-seed, CPU-id,
+/// NUMA and reclaim-array pages, the raw map buffer, the entry map's buffer,
+/// the page-table pool, the x86-64 LA57 toggle page and the AP trampoline page
+/// (fourteen), and one bundle gap before, between and after the at most
 /// [`MAX_BUNDLE_MODULES`] module bodies.
-const MAX_RECLAIM_ENTRIES: usize = 13 + MAX_BUNDLE_MODULES + 1;
+const MAX_RECLAIM_ENTRIES: usize = 14 + MAX_BUNDLE_MODULES + 1;
 
 // The reclaim array's page holds every entry step 9 can record, so the
 // overflow halt in step 9 is unreachable.
@@ -455,6 +458,13 @@ struct CpuTopology
     ids_phys: u64,
     /// Pages of the allocation at `ids_phys`, recorded as a reclaim range.
     ids_pages: usize,
+    /// The NUMA topology ([`step5_discover_numa`], `BootInfo.numa`).
+    numa: NumaInfo,
+    /// Physical base of the pages that hold the NUMA arrays, recorded as a
+    /// reclaim range; 0 with none.
+    numa_phys: u64,
+    /// Pages at `numa_phys`.
+    numa_pages: usize,
 }
 
 /// Conditioned early-boot entropy drawn from UEFI `EFI_RNG_PROTOCOL` or, as a
@@ -700,7 +710,9 @@ unsafe fn boot_sequence(
     let tables = snapshot.map();
     // SAFETY: ctx.st is valid; firmware tables are identity-mapped by UEFI
     // and nothing writes them.
-    let cpus = unsafe { step5_discover_cpu_topology(&ctx, &firm, tables)? };
+    let mut cpus = unsafe { step5_discover_cpu_topology(&ctx, &firm, tables)? };
+    // SAFETY: as above; `cpus` is step 5's.
+    unsafe { step5_discover_numa(&ctx, &firm, tables, &mut cpus)? };
     // Negotiate the paging mode before step 6 fixes the table hierarchy depth
     // and step 10 installs it: Sv39/Sv48/Sv57 on riscv64, 4- or 5-level on
     // x86-64, where a depth other than the firmware's also reserves the LA57
@@ -1045,14 +1057,15 @@ fn bundle_body(bytes: &[u8], start: u64, len: u64) -> Option<&[u8]>
     bytes.get(start..start.checked_add(len)?)
 }
 
-/// Walk the bundle header twice. The first walk verifies every entry through
-/// `verifier` under its entry name in the role [`verify_bundle`] chooses
-/// (`init` as init, configuration as configuration, every other entry, which
-/// an install path names, as a boot module); the second, once
-/// every entry has passed, ELF-loads the body of the entry named
-/// [`bundle::INIT_ENTRY_NAME`] into a fresh set of segment pages and exposes
-/// every other entry, its trailer included, as a [`BootModule`] referencing the
-/// bundle allocation in place. Last, `store_bytes` is copied into a page
+/// Walk the bundle header twice. The first walk, [`verify_bundle`], checks
+/// the bundle against its signed index and verifies every entry through
+/// `verifier` under its entry name, in the role it chooses (`init` as init,
+/// configuration as configuration, every other entry, which an install path
+/// names, as a boot module); the second, once every entry has passed,
+/// ELF-loads the body of the entry named [`bundle::INIT_ENTRY_NAME`] into a
+/// fresh set of segment pages and exposes every entry but `init` and the
+/// index ([`bundle::INDEX_ENTRY_NAME`]), its trailer included, as a
+/// [`BootModule`] referencing the bundle allocation in place. Last, `store_bytes` is copied into a page
 /// allocation of its own, the trust-store module.
 ///
 /// # Safety
@@ -1095,7 +1108,8 @@ unsafe fn step4_parse_bundle(
         init_body.len() as u64
     );
 
-    // Second walk: expose every entry but init, whole, as a module.
+    // Second walk: expose every entry but init and the index, whole, as a
+    // module.
     let mut modules = [ModuleBody {
         entry: 0,
         physical_base: 0,
@@ -1105,7 +1119,8 @@ unsafe fn step4_parse_bundle(
     for i in 0..header.entry_count
     {
         let (entry, _) = bundle_entry(bytes, i)?;
-        if bundle::name_str(&entry.name) == bundle::INIT_ENTRY_NAME
+        let name = bundle::name_str(&entry.name);
+        if name == bundle::INIT_ENTRY_NAME || name == bundle::INDEX_ENTRY_NAME
         {
             continue;
         }
@@ -1162,31 +1177,104 @@ fn parse_bundle_header(bytes: &[u8]) -> Result<bundle::BundleHeader, BootError>
     })
 }
 
-/// The first walk of [`step4_parse_bundle`]: verify each of the bundle's
-/// `entry_count` entries through `verifier` under its entry name, `init` as init,
-/// an entry under `/config/` as configuration (`bundle::is_configuration`),
-/// save a platform description table, and every other entry, the tables
-/// included, as a boot module, before any is parsed or exposed
-/// (docs/signing.md § Verifier Discipline), and require the boot-time policy
-/// entry `bundle::POLICY_ENTRY_NAME` (docs/signing.md § Configuration). Every
-/// entry but init is named by an install path, so none takes
+/// The first walk of [`step4_parse_bundle`]: check the bundle against its
+/// signed index and verify every entry, before any is parsed or exposed
+/// (docs/signing.md § Which Stage Verifies What, § Verifier Discipline):
+///
+/// 1. the header alone ([`bundle_index_entry`]): bodies in order on pages of
+///    their own, every name `init` or an install path, none twice, and the
+///    index entry `bundle::INDEX_ENTRY_NAME` among them;
+/// 2. the index, verified in the configuration role under its name, then its
+///    verified body parsed (`objsig::index`, [`Names::Bundle`]); no byte of
+///    it is parsed before its signature verifies;
+/// 3. the set ([`bundle_set_matches`]): every other entry named by the
+///    index, and every name of the index an entry; no entry is verified
+///    before the set matches;
+/// 4. each other entry, verified under its name in the role
+///    [`bundle_entry_role`] gives, its body the one its index line holds, and
+///    the boot-time policy `bundle::POLICY_ENTRY_NAME` among them
+///    (docs/signing.md § Configuration).
+///
+/// Every entry but init is named by an install path, so none takes
 /// [`TRUST_STORE_MODULE`], the name the bootloader gives the module it adds.
 /// Returns init's verified body.
 ///
 /// # Errors
-/// [`BootError::SignatureRefused`] for the first entry the verifier refuses;
-/// [`BootError::InvalidBundle`] for an entry other than init not named by an
-/// install path, a second `init` entry or none, a second policy entry or none,
-/// an entry past the end of `bytes`, or an entry whose body does not start at
-/// or past the page boundary after the body before it ([`body_layout_end`]).
+/// [`BootError::SignatureRefused`] for the index or the first entry the
+/// verifier refuses; [`BootError::BundleIndex`] for an entry the index does
+/// not name, a name of the index no entry carries, or a body other than its
+/// line's; [`BootError::InvalidBundle`] for those of [`bundle_index_entry`],
+/// an index that does not parse, and no `init` entry or no policy entry.
 fn verify_bundle<'a>(
     bytes: &'a [u8],
     entry_count: u32,
     verifier: &mut Verifier<'_>,
 ) -> Result<&'a [u8], BootError>
 {
+    let index_object = bundle_index_entry(bytes, entry_count)?;
+    let index_body =
+        verifier.object(index_object, Role::Configuration, bundle::INDEX_ENTRY_NAME)?;
+    let index = Index::parse_as(index_body, Names::Bundle)
+        .map_err(|_| BootError::InvalidBundle("bundle index does not parse"))?;
+    bundle_set_matches(bytes, entry_count, index)?;
+
     let mut init_body: Option<&[u8]> = None;
     let mut policy = false;
+    for i in 0..entry_count
+    {
+        let (entry, object) = bundle_entry(bytes, i)?;
+        let name = bundle::name_str(&entry.name);
+        if name == bundle::INDEX_ENTRY_NAME
+        {
+            continue;
+        }
+        let (body, digest) = verifier.object_and_digest(object, bundle_entry_role(name), name)?;
+        if !index.matches_digest(name, &digest)
+        {
+            return Err(BootError::BundleIndex {
+                object: ObjectName::new(name),
+                reason: "its body is not the one the index names",
+            });
+        }
+        if name == bundle::INIT_ENTRY_NAME
+        {
+            init_body = Some(body);
+        }
+        policy |= name == bundle::POLICY_ENTRY_NAME;
+    }
+    let init_body = init_body.ok_or(BootError::InvalidBundle("bundle missing `init` entry"))?;
+    if !policy
+    {
+        return Err(BootError::InvalidBundle(
+            "bundle missing `/config/boot/policy.conf` entry",
+        ));
+    }
+    Ok(init_body)
+}
+
+/// Most entries a bundle holds: `init`, the index, and
+/// [`MAX_BUNDLE_MODULES`] modules.
+const MAX_BUNDLE_ENTRIES: usize = MAX_BUNDLE_MODULES + 2;
+
+/// The header walk of [`verify_bundle`], which reads no body: each entry's
+/// body at or past the page boundary after the one before it
+/// ([`body_layout_end`]), each name `init` or an install path and none
+/// twice, at most [`MAX_BUNDLE_ENTRIES`] entries. Returns the object of the
+/// index entry, `bundle::INDEX_ENTRY_NAME`.
+///
+/// # Errors
+/// [`BootError::InvalidBundle`] for more entries than the bound, an entry
+/// past the end of `bytes` or out of offset order, a name neither `init` nor
+/// an install path, a name twice, and no index entry.
+fn bundle_index_entry(bytes: &[u8], entry_count: u32) -> Result<&[u8], BootError>
+{
+    if usize::try_from(entry_count).map_or(true, |count| count > MAX_BUNDLE_ENTRIES)
+    {
+        return Err(BootError::InvalidBundle(
+            "bundle exceeds MAX_BOOT_MODULES + 1 entries",
+        ));
+    }
+    let mut index = None;
     let mut layout_end = 0u64;
     for i in 0..entry_count
     {
@@ -1199,53 +1287,95 @@ fn verify_bundle<'a>(
         }
         layout_end = body_layout_end(entry.offset, entry.size);
         let name = bundle::name_str(&entry.name);
-        if name == bundle::INIT_ENTRY_NAME
-        {
-            if init_body.is_some()
-            {
-                return Err(BootError::InvalidBundle(
-                    "bundle has multiple `init` entries",
-                ));
-            }
-            init_body = Some(verifier.object(object, Role::Init, name)?);
-        }
-        else if objsig::name_is_install_path(name)
-        {
-            let role = if bundle::is_configuration(name)
-            {
-                Role::Configuration
-            }
-            else
-            {
-                Role::BootModule
-            };
-            verifier.object(object, role, name)?;
-            if name == bundle::POLICY_ENTRY_NAME
-            {
-                if policy
-                {
-                    return Err(BootError::InvalidBundle(
-                        "bundle has multiple `/config/boot/policy.conf` entries",
-                    ));
-                }
-                policy = true;
-            }
-        }
-        else
+        if name != bundle::INIT_ENTRY_NAME && !objsig::name_is_install_path(name)
         {
             return Err(BootError::InvalidBundle(
                 "bundle has an entry other than `init` not named by an install path",
             ));
         }
+        for earlier in 0..i
+        {
+            if bundle::name_str(&bundle_entry(bytes, earlier)?.0.name) == name
+            {
+                return Err(BootError::InvalidBundle(
+                    "bundle has two entries of one name",
+                ));
+            }
+        }
+        if name == bundle::INDEX_ENTRY_NAME
+        {
+            index = Some(object);
+        }
     }
-    let init_body = init_body.ok_or(BootError::InvalidBundle("bundle missing `init` entry"))?;
-    if !policy
+    index.ok_or(BootError::InvalidBundle(
+        "bundle missing `/config/boot/bundle.index` entry",
+    ))
+}
+
+/// The set check of [`verify_bundle`], on names alone: every entry of the
+/// bundle but the index is named by `index`, and every name of `index` is an
+/// entry's.
+///
+/// # Errors
+/// [`BootError::BundleIndex`] naming the first entry the index does not
+/// name, or the first name of the index no entry carries; those of
+/// [`bundle_entry`].
+fn bundle_set_matches(bytes: &[u8], entry_count: u32, index: Index<'_>) -> Result<(), BootError>
+{
+    for i in 0..entry_count
     {
-        return Err(BootError::InvalidBundle(
-            "bundle missing `/config/boot/policy.conf` entry",
-        ));
+        let (entry, _) = bundle_entry(bytes, i)?;
+        let name = bundle::name_str(&entry.name);
+        if name != bundle::INDEX_ENTRY_NAME && !index.contains(name)
+        {
+            return Err(BootError::BundleIndex {
+                object: ObjectName::new(name),
+                reason: "the index does not name it",
+            });
+        }
     }
-    Ok(init_body)
+    if index.contains(bundle::INDEX_ENTRY_NAME)
+    {
+        return Err(BootError::BundleIndex {
+            object: ObjectName::new(bundle::INDEX_ENTRY_NAME),
+            reason: "the index names itself",
+        });
+    }
+    for line in index.names()
+    {
+        let mut held = false;
+        for i in 0..entry_count
+        {
+            held |= bundle::name_str(&bundle_entry(bytes, i)?.0.name) == line;
+        }
+        if !held
+        {
+            return Err(BootError::BundleIndex {
+                object: ObjectName::new(line),
+                reason: "the index names it and the bundle lacks it",
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The role the bootloader verifies the bundle entry `name` in: init for
+/// `init`, configuration for a name under `/config/` but a platform table
+/// (`bundle::is_configuration`), boot module for every other.
+fn bundle_entry_role(name: &[u8]) -> Role
+{
+    if name == bundle::INIT_ENTRY_NAME
+    {
+        Role::Init
+    }
+    else if bundle::is_configuration(name)
+    {
+        Role::Configuration
+    }
+    else
+    {
+        Role::BootModule
+    }
 }
 
 /// The end of the pages a bundle entry body of `size` bytes at `offset`
@@ -1621,6 +1751,9 @@ unsafe fn step5_discover_cpu_topology(
             count,
             ids_phys,
             ids_pages,
+            numa: NumaInfo::NONE,
+            numa_phys: 0,
+            numa_pages: 0,
         });
     }
     // SAFETY: caller contract.
@@ -1662,6 +1795,9 @@ unsafe fn step5_discover_cpu_topology(
         count,
         ids_phys,
         ids_pages,
+        numa: NumaInfo::NONE,
+        numa_phys: 0,
+        numa_pages: 0,
     })
 }
 
@@ -1696,6 +1832,278 @@ unsafe fn allocate_cpu_ids(
     // valid, and nothing else references them.
     let ids = unsafe { core::slice::from_raw_parts_mut(phys as *mut u32, capacity.max(1)) };
     Ok((ids, phys, pages))
+}
+
+// ── Step 5: NUMA topology ────────────────────────────────────────────────────
+
+/// Where the arrays of [`NumaInfo`] lie in the one allocation that holds
+/// them: the CPU nodes at its start, then the ranges, then the distance
+/// matrix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NumaLayout
+{
+    /// Byte offset of the [`NumaRange`] array, 8-aligned.
+    ranges_off: usize,
+    /// Byte offset of the distance matrix.
+    matrix_off: usize,
+    /// Bytes of the distance matrix: the most nodes the CPUs and ranges can
+    /// name, squared.
+    matrix_len: usize,
+    /// Pages of the allocation.
+    pages: usize,
+}
+
+/// The layout of the NUMA arrays for `cpus` CPUs and `ranges` ranges, at
+/// most [`MAX_CPUS`] and [`MAX_NUMA_RANGES`]: every node holds a CPU or a
+/// range, so the nodes number at most their sum, and at most
+/// [`MAX_NUMA_NODES`].
+fn numa_layout(cpus: usize, ranges: usize) -> NumaLayout
+{
+    // Each count is bounded, so no product below nears usize::MAX.
+    let ranges_off = cpus
+        .saturating_mul(size_of::<u32>())
+        .next_multiple_of(align_of::<NumaRange>());
+    let matrix_off = ranges_off.saturating_add(ranges.saturating_mul(size_of::<NumaRange>()));
+    let nodes = cpus.saturating_add(ranges).min(MAX_NUMA_NODES);
+    let matrix_len = nodes.saturating_mul(nodes);
+    NumaLayout {
+        ranges_off,
+        matrix_off,
+        matrix_len,
+        pages: matrix_off.saturating_add(matrix_len).div_ceil(4096).max(1),
+    }
+}
+
+/// The firmware's statement of the NUMA topology, read through the boot's
+/// table map.
+enum NumaSource<'t>
+{
+    /// The ACPI SRAT, with the MADT that maps a RINTC affinity's UID to its
+    /// hart and the SLIT that gives the distances, each when present.
+    Acpi
+    {
+        srat: &'t [u8],
+        madt: &'t [u8],
+        slit: Option<&'t [u8]>,
+    },
+    /// The device tree's `numa-node-id`s and `distance-map`.
+    Tree(Tree<'t>),
+}
+
+impl NumaSource<'_>
+{
+    /// The RAM ranges the source names.
+    fn range_count(&self) -> usize
+    {
+        match self
+        {
+            Self::Acpi { srat, .. } => boot_firmware::numa::srat_range_count(srat),
+            Self::Tree(tree) => tree.memory_ranges(&mut []).unwrap_or(0),
+        }
+    }
+
+    /// Fill `cpu_domains`, parallel to `cpu_ids`, and `ranges`, sized by
+    /// [`Self::range_count`], with the source's domains, then build them
+    /// with its distances into `matrix` ([`boot_firmware::numa::build`]).
+    fn build(
+        &self,
+        cpu_ids: &[u32],
+        cpu_domains: &mut [u32],
+        ranges: &mut [NumaRange],
+        matrix: &mut [u8],
+    ) -> Result<Built, Refusal>
+    {
+        match self
+        {
+            Self::Acpi { srat, madt, slit } =>
+            {
+                boot_firmware::numa::srat_cpu_domains(srat, madt, cpu_ids, cpu_domains);
+                let _ = boot_firmware::numa::srat_ranges(srat, ranges);
+                boot_firmware::numa::build(
+                    cpu_domains,
+                    ranges,
+                    |a, b| slit.and_then(|s| boot_firmware::numa::slit_distance(s, a, b)),
+                    matrix,
+                )
+            }
+            Self::Tree(tree) =>
+            {
+                tree.cpu_domains(cpu_ids, cpu_domains);
+                let _ = tree.memory_ranges(ranges);
+                let built = boot_firmware::numa::build(
+                    cpu_domains,
+                    ranges,
+                    |a, b| tree.numa_distance(a, b),
+                    matrix,
+                );
+                tables::report_limits(tree);
+                built
+            }
+        }
+    }
+}
+
+/// Read the NUMA topology into `cpus` (`BootInfo.numa`): the source that
+/// gave the CPUs, the ACPI SRAT and SLIT when the RSDP was found, else the
+/// device tree, builds the arrays in pages of their own
+/// ([`boot_firmware::numa::build`]). A firmware that names no topology, or
+/// one the build refuses, leaves [`NumaInfo::NONE`] and no pages.
+///
+/// # Errors
+/// [`BootError::OutOfMemory`] when the pages cannot be allocated.
+///
+/// # Safety
+/// As [`step5_discover_cpu_topology`], which filled `cpus`.
+unsafe fn step5_discover_numa(
+    ctx: &UefiContext,
+    firm: &FirmwareInfo,
+    tables: TableMap<'_>,
+    cpus: &mut CpuTopology,
+) -> Result<(), BootError>
+{
+    let source = if firm.acpi_rsdp != 0
+    {
+        // SAFETY: caller contract.
+        let acpi = unsafe { Acpi::new(tables, firm.acpi_rsdp) };
+        let table = |signature| acpi.as_ref().and_then(|a| a.table(signature));
+        table(*b"SRAT").map(|srat| NumaSource::Acpi {
+            srat,
+            madt: table(*b"APIC").unwrap_or_default(),
+            slit: table(*b"SLIT"),
+        })
+    }
+    else
+    {
+        // SAFETY: caller contract.
+        unsafe { tables::device_tree(tables, firm.device_tree) }
+            .and_then(Tree::new)
+            .map(NumaSource::Tree)
+    };
+    let Some(source) = source
+    else
+    {
+        return Ok(());
+    };
+    let range_count = source.range_count();
+    if range_count > MAX_NUMA_RANGES
+    {
+        bprintln!("[--------] boot: numa: topology dropped: ranges past {MAX_NUMA_RANGES}");
+        return Ok(());
+    }
+    let cpu_count = cpus.count.max(1) as usize;
+    let layout = numa_layout(cpu_count, range_count);
+    // SAFETY: bs is valid (caller contract).
+    let phys = unsafe { allocate_pages(ctx.bs, layout.pages)? };
+    // SAFETY: allocate_pages returned `layout.pages` identity-mapped pages this
+    // allocation owns and nothing else references.
+    unsafe { core::ptr::write_bytes(phys as *mut u8, 0, layout.pages.saturating_mul(4096)) };
+    // SAFETY: `cpus.ids_phys` holds `cpu_count` ids (step 5's allocation, at
+    // least one slot), which nothing writes while they are read here.
+    let cpu_ids = unsafe { core::slice::from_raw_parts(cpus.ids_phys as *const u32, cpu_count) };
+    // SAFETY: the pages were allocated and zeroed above for this layout.
+    let (cpu_domains, ranges, matrix) =
+        unsafe { numa_arrays(phys, &layout, cpu_count, range_count) };
+    match source.build(cpu_ids, cpu_domains, ranges, matrix)
+    {
+        Ok(built) =>
+        {
+            // Bounded by MAX_NUMA_RANGES.
+            let range_count = u32::try_from(built.range_count).unwrap_or(0);
+            let at = |off: usize| phys.saturating_add(off as u64);
+            cpus.numa = NumaInfo {
+                node_count: built.node_count,
+                range_count,
+                cpu_nodes: phys,
+                ranges: if range_count > 0
+                {
+                    at(layout.ranges_off)
+                }
+                else
+                {
+                    0
+                },
+                distances: if built.distances
+                {
+                    at(layout.matrix_off)
+                }
+                else
+                {
+                    0
+                },
+            };
+            cpus.numa_phys = phys;
+            cpus.numa_pages = layout.pages;
+            bprintln!(
+                "[--------] boot: numa: nodes={} ranges={range_count} distances={}",
+                built.node_count,
+                if built.distances
+                {
+                    "firmware"
+                }
+                else
+                {
+                    "default"
+                }
+            );
+        }
+        Err(refusal) =>
+        {
+            report_numa_refusal(refusal);
+            // SAFETY: bs is valid; the pages are this function's, unused
+            // past the build.
+            unsafe { free_pages(ctx.bs, phys, layout.pages)? };
+        }
+    }
+    Ok(())
+}
+
+/// The three NUMA arrays in the pages at `phys`, laid out as `layout` for
+/// `cpu_count` CPUs and `range_count` ranges ([`numa_layout`]).
+///
+/// # Safety
+/// `phys` is an identity-mapped allocation of `layout.pages` zeroed pages,
+/// page-aligned, that nothing else references while the arrays live.
+unsafe fn numa_arrays<'a>(
+    phys: u64,
+    layout: &NumaLayout,
+    cpu_count: usize,
+    range_count: usize,
+) -> (&'a mut [u32], &'a mut [NumaRange], &'a mut [u8])
+{
+    let at = |off: usize| phys.saturating_add(off as u64);
+    // SAFETY: caller contract: the first `cpu_count` u32s of the pages, which
+    // the layout puts before `ranges_off`; zero bytes are a valid u32.
+    let cpu_nodes = unsafe { core::slice::from_raw_parts_mut(phys as *mut u32, cpu_count) };
+    // SAFETY: caller contract: `range_count` ranges from the 8-aligned
+    // `ranges_off`, before `matrix_off`; zero bytes are a valid NumaRange.
+    let ranges = unsafe {
+        core::slice::from_raw_parts_mut(at(layout.ranges_off) as *mut NumaRange, range_count)
+    };
+    // SAFETY: caller contract: `matrix_len` bytes from `matrix_off`, which
+    // end within the layout's pages.
+    let matrix = unsafe {
+        core::slice::from_raw_parts_mut(at(layout.matrix_off) as *mut u8, layout.matrix_len)
+    };
+    (cpu_nodes, ranges, matrix)
+}
+
+/// Report why the NUMA build handed the kernel no topology; a firmware that
+/// names no domain needs no line.
+fn report_numa_refusal(refusal: Refusal)
+{
+    match refusal
+    {
+        Refusal::NoDomain =>
+        {}
+        Refusal::TooManyNodes =>
+        {
+            bprintln!("[--------] boot: numa: topology dropped: nodes past {MAX_NUMA_NODES}");
+        }
+        Refusal::OverlappingRanges =>
+        {
+            bprintln!("[--------] boot: numa: topology dropped: ranges overlap");
+        }
+    }
 }
 
 // ── Step 5b: AP trampoline allocation ────────────────────────────────────────
@@ -2954,10 +3362,11 @@ unsafe fn step9_populate_boot_info(
     // `physical_base` because `xtask/src/bundle.rs::write_bundle` lays
     // bodies out at a monotonically-increasing aligned cursor and
     // `step4_parse_bundle` preserves header-entry order while filtering
-    // `init` out. The gaps walked here cover the bundle header + entry
-    // table + leading pad, the init ELF source body (no longer needed —
-    // `load_init` copied segments out into separate allocations during
-    // step 4), and any inter-module or trailing slack pages.
+    // `init` and the bundle's index out. The gaps walked here cover the
+    // bundle header + entry table + leading pad, the init ELF source body (no
+    // longer needed — `load_init` copied segments out into separate
+    // allocations during step 4), the index's body (read only by step 4's
+    // verification), and any inter-module or trailing slack pages.
     //
     // Module bodies are minted separately and are skipped here; the
     // trust-store module lies in an allocation of its own, outside the bundle,
@@ -3014,6 +3423,15 @@ unsafe fn step9_populate_boot_info(
     )]
     {
         push_reclaim(cpus.ids_phys, cpus.ids_pages as u32, 0)?;
+    }
+    // NUMA pages: the kernel copies them at Phase 4, before init runs.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the arrays are bounded by MAX_CPUS, MAX_NUMA_RANGES and MAX_NUMA_NODES: a few \
+                  dozen pages at most, far below u32::MAX"
+    )]
+    {
+        push_reclaim(cpus.numa_phys, cpus.numa_pages as u32, 0)?;
     }
     // AP trampoline page: flagged `RECLAIM_FLAG_LATE`; the kernel mints it after
     // SMP bringup (core/kernel/docs/initialization.md § Phase 8: Scheduler and
@@ -3117,6 +3535,7 @@ unsafe fn step9_populate_boot_info(
                 kaslr_flags,
                 boot_device: *boot_device,
                 pstore,
+                numa: cpus.numa,
             },
         );
     }
@@ -3226,7 +3645,7 @@ mod tests
         MAX_MODULES, MEM_MAP_ATTEMPTS, MapRedo, ModuleBody, ModulesLoad, ReclaimRange,
         allocation_regions, aperture_array_capacity, attempt_stands, bundle_body,
         choose_kaslr_layout, entry_array_pages, framebuffer_aperture, handoff_stack_span,
-        knob_redoes, map_buffer_fits, memory_map, module_array_pages, module_regions,
+        knob_redoes, map_buffer_fits, memory_map, module_array_pages, module_regions, numa_layout,
         push_reclaim_range, scrub, step6_and_7_spans, uefi, verify_bundle,
     };
     use crate::signing::Verifier;
@@ -3270,13 +3689,73 @@ mod tests
         verified_under(&store_of(&ROOT_SEED), entries)
     }
 
-    /// `verify_bundle` of `entries` under the encoded store `store`.
+    /// `verify_bundle` of `entries` and the root's index of them
+    /// ([`indexed`]) under the encoded store `store`.
     fn verified_under(store: &[u8], entries: &[(&str, Vec<u8>)]) -> Result<Vec<u8>, BootError>
+    {
+        verified_as_is(store, &indexed(entries))
+    }
+
+    /// `verify_bundle` of the bundle of `entries` alone, under the encoded
+    /// store `store`.
+    fn verified_as_is(store: &[u8], entries: &[(&str, Vec<u8>)]) -> Result<Vec<u8>, BootError>
     {
         let mut verifier = Verifier::new(TrustStore::parse(store).unwrap());
         let bytes = bundle_of(entries);
         let header = bundle::parse_header(&bytes).unwrap();
         verify_bundle(&bytes, header.entry_count, &mut verifier).map(<[u8]>::to_vec)
+    }
+
+    /// The name of the bundle's index entry.
+    fn index_name() -> &'static str
+    {
+        core::str::from_utf8(bundle::INDEX_ENTRY_NAME).unwrap()
+    }
+
+    /// The text of an index naming each of `entries` with the digest of its
+    /// object's body (of the whole object when it is not signed), in byte
+    /// order, a name given twice once, as `sign_sysroot` writes one; the
+    /// names are not checked, so a test can index one the parser refuses.
+    fn index_of(entries: &[(&str, Vec<u8>)]) -> Vec<u8>
+    {
+        let lines: std::collections::BTreeMap<&[u8], objsig::index::Digest> = entries
+            .iter()
+            .map(|(name, object)| {
+                let body = objsig::split(object).map_or(object.as_slice(), |signed| signed.body());
+                (name.as_bytes(), objsig::index::body_digest(body))
+            })
+            .collect();
+        let mut out = Vec::new();
+        for (name, digest) in lines
+        {
+            out.extend_from_slice(name);
+            out.push(b' ');
+            for byte in digest
+            {
+                out.extend_from_slice(std::format!("{byte:02x}").as_bytes());
+            }
+            out.push(b'\n');
+        }
+        out
+    }
+
+    /// `index` signed by the root in the configuration role, as the bundle's
+    /// index entry.
+    fn index_entry(index: &[u8]) -> (&'static str, Vec<u8>)
+    {
+        let name = index_name();
+        (
+            name,
+            signed(&ROOT_SEED, index, &[Role::Configuration], name.as_bytes()),
+        )
+    }
+
+    /// `entries` and, last, the root's index of them ([`index_of`]).
+    fn indexed<'a>(entries: &[(&'a str, Vec<u8>)]) -> Vec<(&'a str, Vec<u8>)>
+    {
+        let mut out = entries.to_vec();
+        out.push(index_entry(&index_of(entries)));
+        out
     }
 
     /// The name of the boot-time policy entry.
@@ -3299,11 +3778,18 @@ mod tests
         (name, object)
     }
 
-    /// The bootloader's refusal of `entries`: the object it names and the
-    /// verifier's reason.
+    /// The bootloader's refusal of `entries` and the root's index of them:
+    /// the object it names and the verifier's reason.
     fn refusal_under(store: &[u8], entries: &[(&str, Vec<u8>)]) -> (std::string::String, Refusal)
     {
-        match verified_under(store, entries)
+        refusal_as_is(store, &indexed(entries))
+    }
+
+    /// The bootloader's refusal of the bundle of `entries` alone: the object
+    /// it names and the verifier's reason.
+    fn refusal_as_is(store: &[u8], entries: &[(&str, Vec<u8>)]) -> (std::string::String, Refusal)
+    {
+        match verified_as_is(store, entries)
         {
             Err(BootError::SignatureRefused { object, refusal }) => (
                 std::string::String::from_utf8(object.as_bytes().to_vec()).unwrap(),
@@ -3476,7 +3962,7 @@ mod tests
             ("/services/b", module("/services/b")),
             policy(&[Role::Configuration]),
         ];
-        let bytes = bundle_of(&entries);
+        let bytes = bundle_of(&indexed(&entries));
         let store = store_of(&ROOT_SEED);
         let verify = |bytes: &[u8]| {
             let mut verifier = Verifier::new(TrustStore::parse(&store).unwrap());
@@ -3531,7 +4017,7 @@ mod tests
                 policy(&[Role::Configuration]),
             ]),
             Err(BootError::InvalidBundle(
-                "bundle has multiple `/config/boot/policy.conf` entries"
+                "bundle has two entries of one name"
             ))
         ));
         let store = store_of(&ROOT_SEED);
@@ -3563,14 +4049,189 @@ mod tests
             .into_iter()
             .filter(|&role| role != Role::Configuration)
             .collect();
+        // The index, the first configuration entry the bootloader verifies.
         let scoped = store_scoped(&ROOT_SEED, RoleSet::of(&without_configuration));
         assert_eq!(
             refusal_under(&scoped, &[("init", init), policy(&[Role::Configuration])]),
             (
-                policy_name().into(),
+                index_name().into(),
                 Refusal::Failed(RecordFailure::KeyUsage)
             )
         );
+    }
+
+    // Defect caught: an entry added to the unsigned container, though signed
+    // for its name and role, exposed as a boot module and so run by devmgr
+    // as a boot-bundle driver; an entry's body swapped for another validly
+    // signed one, or an entry the index names dropped; the index parsed
+    // before its signature verifies, or an entry verified before the set
+    // matches the index (docs/signing.md § Which Stage Verifies What).
+    #[test]
+    fn the_bundle_is_the_set_its_signed_index_names()
+    {
+        const DEVMGR: &str = "/services/devmgr";
+        const SERIAL: &str = "/services/drivers/serial";
+        let init = (
+            "init",
+            signed(&ROOT_SEED, b"init image", &[Role::Init], b"init"),
+        );
+        let module = |name: &'static str, body: &[u8]| {
+            (
+                name,
+                signed(
+                    &ROOT_SEED,
+                    body,
+                    &[Role::Service, Role::BootModule],
+                    name.as_bytes(),
+                ),
+            )
+        };
+        let devmgr = module(DEVMGR, b"devmgr image");
+        let base = [init, devmgr.clone(), policy(&[Role::Configuration])];
+        let store = store_of(&ROOT_SEED);
+        let as_is = |entries: &[(&str, Vec<u8>)]| verified_as_is(&store, entries);
+        let index = index_entry(&index_of(&base));
+        let with = |extra: &[(&'static str, Vec<u8>)]| {
+            let mut entries = base.to_vec();
+            entries.extend_from_slice(extra);
+            entries
+        };
+        let index_refusal = |result: Result<Vec<u8>, BootError>| match result
+        {
+            Err(BootError::BundleIndex { object, reason }) => (
+                std::string::String::from_utf8(object.as_bytes().to_vec()).unwrap(),
+                reason,
+            ),
+            other => panic!("expected an index refusal, got {other:?}"),
+        };
+        assert_eq!(
+            as_is(&with(std::slice::from_ref(&index))).unwrap(),
+            b"init image"
+        );
+
+        // A boot-bundle driver signed for its name and the boot-module role,
+        // added to the container; refused before it is verified, so an
+        // unsigned one is refused the same way.
+        let serial = module(SERIAL, b"serial driver image");
+        let unindexed = "the index does not name it";
+        assert_eq!(
+            index_refusal(as_is(&with(&[serial.clone(), index.clone()]))),
+            (SERIAL.into(), unindexed)
+        );
+        assert_eq!(
+            index_refusal(as_is(&with(&[
+                (SERIAL, b"not an object".to_vec()),
+                index.clone()
+            ]))),
+            (SERIAL.into(), unindexed)
+        );
+        // Another validly signed body for an entry the index names.
+        let mut mixed = with(std::slice::from_ref(&index));
+        mixed[1] = module(DEVMGR, b"another devmgr image");
+        assert_eq!(
+            index_refusal(as_is(&mixed)),
+            (DEVMGR.into(), "its body is not the one the index names")
+        );
+        // An entry the index names dropped from the bundle.
+        let lacks = "the index names it and the bundle lacks it";
+        let mut dropped = base.to_vec();
+        dropped.remove(1);
+        dropped.push(index.clone());
+        assert_eq!(index_refusal(as_is(&dropped)), (DEVMGR.into(), lacks));
+        assert_eq!(
+            index_refusal(as_is(&with(&[index_entry(&index_of(&with(&[serial])))]))),
+            (SERIAL.into(), lacks)
+        );
+        // An index naming itself.
+        let mut self_named = base.to_vec();
+        self_named.push((index_name(), Vec::new()));
+        assert_eq!(
+            index_refusal(as_is(&with(&[index_entry(&index_of(&self_named))]))),
+            (index_name().into(), "the index names itself")
+        );
+    }
+
+    // Defect caught: a bundle booted without its index or with two, or an
+    // index parsed before the verifier accepts it in the configuration role
+    // under its name.
+    #[test]
+    fn the_index_is_one_entry_verified_as_configuration_before_it_is_parsed()
+    {
+        let base = [
+            (
+                "init",
+                signed(&ROOT_SEED, b"init image", &[Role::Init], b"init"),
+            ),
+            policy(&[Role::Configuration]),
+        ];
+        let store = store_of(&ROOT_SEED);
+        let as_is = |entries: &[(&str, Vec<u8>)]| verified_as_is(&store, entries);
+        let index = index_entry(&index_of(&base));
+        let with = |extra: &[(&'static str, Vec<u8>)]| {
+            let mut entries = base.to_vec();
+            entries.extend_from_slice(extra);
+            entries
+        };
+        assert_eq!(
+            as_is(&with(std::slice::from_ref(&index))).unwrap(),
+            b"init image"
+        );
+        // No index, or two.
+        assert!(matches!(
+            as_is(&base),
+            Err(BootError::InvalidBundle(
+                "bundle missing `/config/boot/bundle.index` entry"
+            ))
+        ));
+        assert!(matches!(
+            as_is(&with(&[index.clone(), index])),
+            Err(BootError::InvalidBundle(
+                "bundle has two entries of one name"
+            ))
+        ));
+        // An index that is not signed, or not for configuration: refused by
+        // the verifier before a byte of it is parsed, so one that would not
+        // parse is refused the same way.
+        let text = index_of(&base);
+        for body in [text.as_slice(), b"not an index"]
+        {
+            assert!(matches!(
+                refusal_as_is(&store, &with(&[(index_name(), body.to_vec())])),
+                (name, Refusal::Parse(_)) if name == index_name()
+            ));
+        }
+        let as_module = signed(
+            &ROOT_SEED,
+            &text,
+            &[Role::BootModule],
+            bundle::INDEX_ENTRY_NAME,
+        );
+        assert_eq!(
+            refusal_as_is(&store, &with(&[(index_name(), as_module)])),
+            (index_name().into(), Refusal::Failed(RecordFailure::Role))
+        );
+        // A signed index that does not parse.
+        assert!(matches!(
+            as_is(&with(&[index_entry(b"not an index")])),
+            Err(BootError::InvalidBundle("bundle index does not parse"))
+        ));
+    }
+
+    // Defect caught: a bundle of more entries than the bootloader exposes
+    // walked whole, the name check of each entry against every one before it
+    // left unbounded.
+    #[test]
+    fn a_bundle_of_more_entries_than_the_modules_is_refused()
+    {
+        let entries: Vec<(&str, Vec<u8>)> = (0..=super::MAX_BUNDLE_ENTRIES)
+            .map(|_| ("init", Vec::new()))
+            .collect();
+        assert!(matches!(
+            verified_as_is(&store_of(&ROOT_SEED), &entries),
+            Err(BootError::InvalidBundle(
+                "bundle exceeds MAX_BOOT_MODULES + 1 entries"
+            ))
+        ));
     }
 
     // Defect caught: a platform description table verified in the
@@ -3942,6 +4603,26 @@ mod tests
         assert_eq!(seeded.phys_base, 0x8000_0000);
         assert_eq!(seeded.size, 0x4000);
         assert!(framebuffer_aperture(&fb(u64::MAX - 0x10, 4096, 3)).is_none());
+    }
+
+    #[test]
+    fn numa_layout_places_the_arrays_and_sizes_the_allocation()
+    {
+        let l = numa_layout(1, 0);
+        assert_eq!(
+            (l.ranges_off, l.matrix_off, l.matrix_len, l.pages),
+            (8, 8, 1, 1)
+        );
+        let l = numa_layout(3, 2);
+        assert_eq!(
+            (l.ranges_off, l.matrix_off, l.matrix_len, l.pages),
+            (16, 64, 25, 1)
+        );
+        let l = numa_layout(8192, 1024);
+        assert_eq!(
+            (l.ranges_off, l.matrix_off, l.matrix_len, l.pages),
+            (32768, 57344, 65536, 30)
+        );
     }
 
     #[test]

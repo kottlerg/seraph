@@ -344,6 +344,10 @@ pub fn run_all(ctx: &TestContext)
         cap_batches::cspace_drain_takes_interrupts(ctx)
     );
     run_test!(
+        "latency::judgement_separates_masking_from_a_held_probe",
+        crate::latency::judgement_separates_masking_from_a_held_probe(ctx)
+    );
+    run_test!(
         "teardown_windows::cascade_takes_interrupts",
         teardown_windows::cascade_takes_interrupts(ctx)
     );
@@ -488,6 +492,15 @@ pub fn run_all(ctx: &TestContext)
     run_test!(
         "mm::aspace_harvest_kernel_copy_sets_accessed",
         mm::aspace_harvest_kernel_copy_sets_accessed(ctx)
+    );
+    run_test!("mm::napot_group_coalesces", mm::napot_group_coalesces(ctx));
+    run_test!(
+        "mm::napot_group_demotes_and_reforms",
+        mm::napot_group_demotes_and_reforms(ctx)
+    );
+    run_test!(
+        "mm::napot_group_teardown_releases_frames",
+        mm::napot_group_teardown_releases_frames(ctx)
     );
 
     // ── Kernel zero of a Memory cap's pages (SYS_MEMORY_ZERO) ─────────────────

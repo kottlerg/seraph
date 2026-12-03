@@ -257,6 +257,16 @@ fn spin_execution(arch: Arch) -> Execution
     }
 }
 
+/// How long a boot run as `execution` says may take to reach the idle system.
+fn boot_timeout(execution: Execution) -> Duration
+{
+    match execution
+    {
+        Execution::Icount => ICOUNT_BOOT_TIMEOUT,
+        Execution::Standard => BOOT_TIMEOUT,
+    }
+}
+
 /// One boot of `cpus` CPUs: wait for the idle system, wedge `victim`, check
 /// the report.
 fn boot_once(
@@ -289,6 +299,7 @@ fn boot_once(
         smm: firmware.smm,
         cpus,
         threads_per_core: 1,
+        numa_nodes: 1,
         mem_mib: args.mem,
         display: QemuDisplay::Headless,
         gdb: GdbMode::Unix(&sock_path),
@@ -323,13 +334,8 @@ fn boot_once(
         .with_context(|| format!("spawning {}", args.arch.qemu_binary()))?;
     let mut guest = Guest::from_child(child)?;
 
-    let boot_timeout = match execution
-    {
-        Execution::Icount => ICOUNT_BOOT_TIMEOUT,
-        Execution::Standard => BOOT_TIMEOUT,
-    };
     let result = (|| {
-        let lines = guest.collect_until(READY_MARKER, boot_timeout)?;
+        let lines = guest.collect_until(READY_MARKER, boot_timeout(execution))?;
         let boot = parse_boot(&lines)?;
         if victim == Victim::Every
         {

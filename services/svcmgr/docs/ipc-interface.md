@@ -457,9 +457,15 @@ reconciliation time, every supervised service has its main thread
 bound to one of them, and its address space bound to one, each with the
 `DeathTag` correlator `(instance << 32) | slot`. The
 WaitSet holds the service endpoint (badge 0), every death queue
-(badge 1), and the memory-pressure Notification that wakes a restart
+(badge 1), the memory-pressure Notification that wakes a restart
 waiting for memory (badge 2; [restart-protocol.md § Decision
-tree](restart-protocol.md#decision-tree)).
+tree](restart-protocol.md#decision-tree)), and the Notification the log sink signals at each step
+of its start: its owner thread started, its console writers open, its owner's gate open (badge 3).
+The writers bit releases the serial clients
+([service-definitions.md § Serial clients](service-definitions.md#serial-clients)); the others feed
+the start record and the watch of a restarted instance's gate
+([restart-protocol.md § Log sink start and emergency
+print](restart-protocol.md#log-sink-start-and-emergency-print)).
 
 When the main thread exits (clean or fault), or any thread makes the address space's first terminal
 end (a fault or an exit), the kernel posts the death entry `(exit_reason, correlator)` to the queue

@@ -6,7 +6,7 @@
 //! The fuzz target of the signed-object and trust-store parsers
 //! (`shared/objsig`): its property `objsig_holds` over inputs read as a
 //! signed object, signed attributes, a certificate, a trust store, an
-//! enrolled store and a trust request.
+//! enrolled store, a trust request, and a directory or bundle index.
 
 #[cfg(fuzzing)]
 fn main()

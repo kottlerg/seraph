@@ -173,10 +173,12 @@ const LEAF_BITS: u64 = READ | WRITE | EXECUTE;
 const POOLED_TABLE: u64 = 1 << 8;
 /// Svpbmt PBMT field, bits \[62:61\]: 00=PMA (defer to platform memory
 /// attributes), 01=NC (non-cacheable idempotent main memory), 10=IO.
+#[cfg(test)]
 const PBMT_MASK: u64 = super::encoding::PTE_PBMT_MASK;
 /// U bit (bit 4): the page is reachable from U-mode.
 const USER: u64 = super::encoding::PTE_USER;
 /// PBMT=IO, the device-MMIO memory type (`encoding::PTE_PBMT_IO`).
+#[cfg(test)]
 const PBMT_IO: u64 = super::encoding::PTE_PBMT_IO;
 
 // ── PageTableEntry ────────────────────────────────────────────────────────────
@@ -261,11 +263,11 @@ impl PageTableEntry
 }
 
 // ── NAPOT contiguity (Svnapot) ────────────────────────────────────────────────
-// 64 KiB Svnapot groups: 16 index-aligned 4 KiB leaves carrying N=1 and
-// ppn[3:0]=0b1000. Eligibility, the no-flush and demote-before-divergence
-// invariants, and the reader rules are in core/kernel/docs/memory-internals.md
-// § NAPOT Contiguity (RISC-V). A 16-slot group is index-aligned, so it never
-// crosses an L0 table.
+// 64 KiB Svnapot groups: 16 index-aligned 4 KiB user leaves carrying N=1 and
+// ppn[3:0]=0b1000, of any memory type. Eligibility, the no-flush and
+// demote-before-divergence invariants, the A and D rules and the reader rules
+// are in core/kernel/docs/memory-internals.md § NAPOT Contiguity (RISC-V). A
+// 16-slot group is index-aligned, so it never crosses an L0 table.
 
 /// Svnapot N bit: this leaf is one member of a NAPOT group.
 const NAPOT: u64 = 1 << 63;
@@ -273,6 +275,11 @@ const NAPOT: u64 = 1 << 63;
 const NAPOT_64K_PAGES: usize = 16;
 /// The 64 KiB size encoding, `ppn[3:0] = 0b1000`, in PTE bit position.
 const NAPOT_64K_PPN: u64 = 0b1000 << 10;
+/// The bits each member of a group keeps as its own: A and D, which a hart
+/// may set on whichever alias it reads (Svadu) and the fault path sets on
+/// every alias ([`user_fault_is_spurious`]). Every other bit of a member is
+/// the group's.
+const MEMBER_OWN: u64 = ACCESSED | DIRTY;
 
 /// Physical address this leaf maps for `virt`, NAPOT-aware: a NAPOT member
 /// repurposes `ppn[3:0]` as the size encoding, so PA bits \[15:12\] come
@@ -289,56 +296,95 @@ fn leaf_phys(pte: PageTableEntry, virt: u64) -> u64
     }
 }
 
+/// The bits, outside [`MEMBER_OWN`], that every member of a NAPOT group
+/// holds when the 16 leaf words `group` may be promoted: each a valid leaf
+/// not already a member, with identical bits outside the PPN and
+/// [`MEMBER_OWN`], and PPNs contiguous from a 64 KiB-aligned base. `None`
+/// otherwise. The memory type takes no part beyond being identical.
+fn napot_template(group: &[u64; NAPOT_64K_PAGES]) -> Option<u64>
+{
+    let [base, ..] = *group;
+    if base & VALID == 0 || base & LEAF_BITS == 0 || base & NAPOT != 0
+    {
+        return None;
+    }
+    let base_pa = PageTableEntry(base).phys_addr();
+    if base_pa & 0xFFFF != 0
+    {
+        return None;
+    }
+    let attrs = base & !PPN_MASK & !MEMBER_OWN;
+    let contiguous = group.iter().zip((base_pa..).step_by(4096)).all(|(&e, pa)| {
+        e & !PPN_MASK & !MEMBER_OWN == attrs && PageTableEntry(e).phys_addr() == pa
+    });
+    contiguous.then_some(attrs | NAPOT | ((base_pa >> 2) & PPN_MASK) | NAPOT_64K_PPN)
+}
+
+/// Whether the page at `virt` mapping the frame at `phys` sits where a NAPOT
+/// group needs it: PA bits \[15:12\] equal VA bits \[15:12\], since a group maps
+/// slot `i` to its 64 KiB-aligned base plus `i` pages. A page that does not
+/// can be in no group, so the map and protect paths skip
+/// [`try_promote_napot_64k`] on this one compare.
+fn napot_congruent(virt: u64, phys: u64) -> bool
+{
+    (virt ^ phys) & 0xF000 == 0
+}
+
 /// Rewrite the aligned 16-slot group containing `virt` as one 64 KiB NAPOT
-/// translation iff every slot is a valid PBMT=IO leaf with identical
-/// non-PPN bits and PPNs contiguous from a 64 KiB-aligned base. Otherwise
-/// leaves the table untouched.
+/// translation when its leaves are eligible ([`napot_template`]); otherwise
+/// leave the table untouched. Each slot keeps its own A and D
+/// ([`MEMBER_OWN`]): the rewrite is one compare-and-swap loop per slot, so a
+/// bit the fault path or a Svadu hart sets meanwhile is kept.
 ///
-/// Needs no TLB flush, per [memory-internals.md](../../../docs/memory-internals.md)
-/// § NAPOT Contiguity (RISC-V).
+/// Runs under `pt_lock` and needs no TLB flush, per
+/// [memory-internals.md](../../../docs/memory-internals.md) § NAPOT Contiguity (RISC-V).
 fn try_promote_napot_64k(l0: &mut [PageTableEntry; 512], virt: u64)
 {
+    // Every map and protect of a user page comes here, and most groups are
+    // not eligible: reject on the group's first and last slots before
+    // reading all 16 (a group filled in VA order completes at its last slot).
+    let first = vpn_index(0, virt) & !(NAPOT_64K_PAGES - 1);
+    let end_eligible = |i: usize, l0: &mut [PageTableEntry; 512]| {
+        l0.get_mut(i)
+            .is_some_and(|slot| leaf_word(slot).load(Ordering::Relaxed) & (VALID | NAPOT) == VALID)
+    };
+    if !end_eligible(first, l0) || !end_eligible(first | (NAPOT_64K_PAGES - 1), l0)
+    {
+        return;
+    }
     let Some(group) = napot_group(l0, virt)
     else
     {
         return;
     };
-    let [base, ..] = *group;
-    // Eligible only for valid, uncacheable (PBMT=IO) leaves not already
-    // promoted, on a 64 KiB-aligned physical base.
-    if base.0 & VALID == 0
-        || base.0 & LEAF_BITS == 0
-        || base.0 & PBMT_MASK != PBMT_IO
-        || base.0 & NAPOT != 0
+    let words: [u64; NAPOT_64K_PAGES] = group
+        .each_mut()
+        .map(|slot| leaf_word(slot).load(Ordering::Relaxed));
+    let Some(template) = napot_template(&words)
+    else
     {
         return;
-    }
-    let base_pa = base.phys_addr();
-    if base_pa & 0xFFFF != 0
+    };
+    for slot in group.iter_mut()
     {
-        return;
+        let _ = leaf_word(slot).try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            Some((cur & MEMBER_OWN) | template)
+        });
     }
-    let attrs = base.0 & !PPN_MASK;
-    let contiguous = group
-        .iter()
-        .zip((base_pa..).step_by(4096))
-        .all(|(e, pa)| e.0 & !PPN_MASK == attrs && e.phys_addr() == pa);
-    if !contiguous
-    {
-        return;
-    }
-    group.fill(PageTableEntry(
-        attrs | NAPOT | ((base_pa >> 2) & PPN_MASK) | NAPOT_64K_PPN,
-    ));
 }
 
 /// Restore the 16 per-page PTEs of the NAPOT group containing `virt`
-/// (clear N, rewrite each slot's true `ppn[3:0]`). No-op when the slot is
-/// not a NAPOT member.
+/// (clear N, rewrite each slot's true `ppn[3:0]`), each slot keeping its own
+/// A and D as [`try_promote_napot_64k`] keeps them, then set on every page the
+/// A and D any member holds: a hart may have recorded an access to one page on
+/// another alias, so a member's own bits do not say which page was accessed,
+/// and the group's are given to each (an over-report, never an
+/// under-report). No-op when the slot is not a NAPOT member.
 ///
-/// Demotion needs no flush of its own, and every writer must demote before a
-/// slot of the group diverges; both invariants are in
-/// [memory-internals.md](../../../docs/memory-internals.md) § NAPOT Contiguity (RISC-V).
+/// Runs under `pt_lock`. Demotion needs no flush of its own, and every
+/// writer must demote before a slot of the group diverges; both invariants
+/// are in [memory-internals.md](../../../docs/memory-internals.md) § NAPOT
+/// Contiguity (RISC-V).
 fn demote_napot_64k(l0: &mut [PageTableEntry; 512], virt: u64)
 {
     let Some(group) = napot_group(l0, virt)
@@ -346,17 +392,88 @@ fn demote_napot_64k(l0: &mut [PageTableEntry; 512], virt: u64)
     {
         return;
     };
-    let [member, ..] = *group;
-    if member.0 & NAPOT == 0
+    let Some(first) = group.first_mut()
+    else
+    {
+        return;
+    };
+    let member = leaf_word(first).load(Ordering::Relaxed);
+    if member & NAPOT == 0
     {
         return;
     }
-    let attrs = member.0 & !PPN_MASK & !NAPOT;
-    let base_pa = member.phys_addr() & !0xF000;
-    for (e, pa) in group.iter_mut().zip((base_pa..).step_by(4096))
+    let attrs = member & !PPN_MASK & !NAPOT & !MEMBER_OWN;
+    let base_pa = PageTableEntry(member).phys_addr() & !0xF000;
+    for (slot, pa) in group.iter_mut().zip((base_pa..).step_by(4096))
     {
-        *e = PageTableEntry(attrs | ((pa >> 2) & PPN_MASK));
+        let page = attrs | ((pa >> 2) & PPN_MASK);
+        let _ = leaf_word(slot).try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            Some((cur & MEMBER_OWN) | page)
+        });
     }
+    // Every slot is a page of its own now, so no hart records an access on
+    // another alias any more (a Svadu update of a word that changed walks
+    // again); under `pt_lock` only A and D change meanwhile, so OR-ing them
+    // in keeps every other bit.
+    let group_bits = group.iter_mut().fold(0, |bits, slot| {
+        bits | (leaf_word(slot).load(Ordering::Relaxed) & MEMBER_OWN)
+    });
+    for slot in group.iter_mut()
+    {
+        leaf_word(slot).fetch_or(group_bits, Ordering::Relaxed);
+    }
+}
+
+/// Whether any member of the NAPOT group holding `virt`'s leaf has its A
+/// bit set: the accessed state of each page of the group, since a hart may
+/// set A on any alias of the page it accessed.
+fn napot_group_accessed(l0: &mut [PageTableEntry; 512], virt: u64) -> bool
+{
+    napot_group(l0, virt).is_some_and(|group| {
+        group
+            .iter_mut()
+            .any(|slot| leaf_word(slot).load(Ordering::Relaxed) & ACCESSED != 0)
+    })
+}
+
+/// Set `bits` (A, or A and D) on every alias of the NAPOT group holding
+/// `virt`, whose member word is `member`: each slot by one compare-and-swap
+/// loop that skips a slot no longer an alias of the group (its word differs
+/// from `member` outside [`MEMBER_OWN`], since a writer under `pt_lock`
+/// demoted or replaced it meanwhile) and a slot that already holds `bits`.
+fn napot_set_bits(l0: &mut [PageTableEntry; 512], virt: u64, member: u64, bits: u64)
+{
+    let Some(group) = napot_group(l0, virt)
+    else
+    {
+        return;
+    };
+    let alias = member & !MEMBER_OWN;
+    for slot in group.iter_mut()
+    {
+        let _ = leaf_word(slot).try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            (cur & !MEMBER_OWN == alias && cur & bits != bits).then_some(cur | bits)
+        });
+    }
+}
+
+/// Bytes a NAPOT group maps.
+const NAPOT_64K_BYTES: u64 = (NAPOT_64K_PAGES as u64) * 4096;
+
+/// Whether a harvest of `[virt_base, virt_end)` may clear the members of the
+/// 64 KiB group holding page `va`: the group lies wholly in the span, and
+/// `reported` names every page of it. A hart may record an access to one page
+/// of a group on another alias, so a group is cleared whole or not at all.
+fn napot_group_clearable(
+    va: u64,
+    virt_base: u64,
+    virt_end: u64,
+    reported: &impl Fn(u64) -> bool,
+) -> bool
+{
+    let start = va & !(NAPOT_64K_BYTES - 1);
+    let end = start.saturating_add(NAPOT_64K_BYTES);
+    start >= virt_base && end <= virt_end && (start..end).step_by(4096).all(reported)
 }
 
 /// The aligned 16-slot NAPOT group of `l0` that holds `virt`'s leaf. A table is
@@ -851,9 +968,10 @@ pub unsafe fn map_user_page(
 /// Shared leaf-install tail of [`map_user_page`] / [`map_user_page_pooled`]:
 /// demote any NAPOT group the slot belongs to (so the prior PTE read for
 /// classification is always a plain per-page leaf), install the new leaf
-/// with the U bit and the RSW bits of `grant`, classify the rewrite, and opportunistically promote the
-/// containing group when the new mapping is uncacheable (IO). `None`, installing
-/// nothing, when [`entry_mut`] finds no slot.
+/// with the U bit and the RSW bits of `grant`, classify the rewrite, and
+/// promote the containing group when its 16 leaves are eligible
+/// ([`try_promote_napot_64k`]), whatever their memory type. `None`,
+/// installing nothing, when [`entry_mut`] finds no slot.
 #[cfg(not(test))]
 fn install_user_leaf(
     l0: &mut [PageTableEntry; 512],
@@ -873,7 +991,7 @@ fn install_user_leaf(
     let prior = slot.0;
     *slot = pte;
     let outcome = classify_user_map(prior, pte.0);
-    if flags.cache == crate::mm::paging::CacheMode::Uncacheable
+    if napot_congruent(virt, phys)
     {
         try_promote_napot_64k(l0, virt);
     }
@@ -1391,7 +1509,6 @@ unsafe fn walk_leaves(
 /// Svadu), the lock-free fault path ([`user_fault_is_spurious`]), and a
 /// harvest under `pt_lock`, so each of them updates the word atomically and
 /// none loses another's bit.
-#[cfg(not(test))]
 fn leaf_word(slot: &mut PageTableEntry) -> &AtomicU64
 {
     // SAFETY: `PageTableEntry` is `repr(transparent)` over `u64`, so `slot` is
@@ -1403,6 +1520,9 @@ fn leaf_word(slot: &mut PageTableEntry) -> &AtomicU64
 /// Pass the VA of each present 4 KiB leaf of
 /// `[virt_base, virt_base + page_count * 4 KiB)`, in the page table rooted at
 /// `root_virt`, whose accessed bit (A) is set to `on_accessed`, in VA order.
+/// A member of a NAPOT group reads accessed when any member of its group has
+/// A set ([`napot_group_accessed`]): a hart may set A on whichever alias it
+/// read, so a page's own slot does not say whether that page was accessed.
 /// Changes no leaf.
 ///
 /// # Safety
@@ -1421,9 +1541,20 @@ pub unsafe fn read_user_accessed(
     // held (caller's contract).
     unsafe {
         for_each_leaf_slot(root_virt, virt_base, page_count, &mut |l0, va| {
-            if let Some(slot) = entry_mut(l0, 0, va)
-                && slot.is_present()
-                && leaf_word(slot).load(Ordering::Relaxed) & ACCESSED != 0
+            let Some(slot) = entry_mut(l0, 0, va)
+            else
+            {
+                return;
+            };
+            let word = leaf_word(slot).load(Ordering::Relaxed);
+            // One test decides a present leaf that is not a NAPOT member.
+            let accessed = match word & (VALID | ACCESSED | NAPOT)
+            {
+                w if w == VALID | ACCESSED => true,
+                w if w & (VALID | NAPOT) == VALID | NAPOT => napot_group_accessed(l0, va),
+                _ => false,
+            };
+            if accessed
             {
                 on_accessed(va);
             }
@@ -1436,14 +1567,17 @@ pub unsafe fn read_user_accessed(
 /// (the pages a [`read_user_accessed`] found accessed). A page unmapped since
 /// is skipped.
 ///
-/// A NAPOT member is demoted first (demote-before-divergence,
-/// [memory-internals.md](../../../docs/memory-internals.md) § NAPOT Contiguity
-/// (RISC-V)), so each page's A is its own; a live group therefore never lacks
-/// A, since a group is promoted only from 16 identical leaves including a newly
-/// installed one, which carries A. Flushes no TLB: a hart that still caches the
-/// leaf with A set completes accesses without setting it again, so the next
-/// harvest under-reports that page
+/// A NAPOT member is cleared in place, without demoting its group: A is a
+/// member's own bit ([`MEMBER_OWN`]). A group is cleared only when the span
+/// covers it whole and `reported` names every page of it
+/// ([`napot_group_clearable`]): a hart may have recorded an access to a page
+/// outside the span, or to one the read did not report (a group promoted
+/// since), on an alias that would be cleared, so the group keeps reading
+/// accessed instead, an over-report and never an under-report
 /// ([memory-internals.md](../../../docs/memory-internals.md) § Accessed Bits).
+/// Flushes no TLB: a hart that still caches the leaf with A set completes
+/// accesses without setting it again, so the next harvest under-reports that
+/// page (the same section).
 ///
 /// # Safety
 /// As [`read_user_accessed`].
@@ -1455,30 +1589,42 @@ pub unsafe fn clear_user_accessed(
     reported: &impl Fn(u64) -> bool,
 )
 {
+    use crate::mm::PAGE_SIZE;
+
+    let virt_end = virt_base.saturating_add((page_count as u64).saturating_mul(PAGE_SIZE as u64));
+    // The last group judged, by its first VA, and whether it may be cleared.
+    let mut judged: Option<(u64, bool)> = None;
     // SAFETY: as for read_user_accessed (caller's contract).
     unsafe {
         for_each_leaf_slot(root_virt, virt_base, page_count, &mut |l0, va| {
-            if !is_present_at(l0, va) || !reported(va)
+            let Some(slot) = entry_mut(l0, 0, va)
+            else
+            {
+                return;
+            };
+            let word = leaf_word(slot).load(Ordering::Relaxed);
+            if word & VALID == 0 || !reported(va)
             {
                 return;
             }
-            if is_napot(l0, va)
+            if word & NAPOT != 0
             {
-                demote_napot_64k(l0, va);
+                // A NAPOT member: its group is cleared whole or not at all.
+                let start = va & !(NAPOT_64K_BYTES - 1);
+                let clearable = match judged
+                {
+                    Some((group, clearable)) if group == start => clearable,
+                    _ => napot_group_clearable(va, virt_base, virt_end, reported),
+                };
+                judged = Some((start, clearable));
+                if !clearable
+                {
+                    return;
+                }
             }
-            if let Some(slot) = entry_mut(l0, 0, va)
-            {
-                leaf_word(slot).fetch_and(!ACCESSED, Ordering::Relaxed);
-            }
+            leaf_word(slot).fetch_and(!ACCESSED, Ordering::Relaxed);
         });
     }
-}
-
-/// Whether `va`'s slot in the leaf table `l0` holds a present leaf.
-#[cfg(not(test))]
-fn is_present_at(l0: &[PageTableEntry; 512], va: u64) -> bool
-{
-    entry(l0, 0, va).is_some_and(PageTableEntry::is_present)
 }
 
 /// Pass each page VA of `[virt_base, virt_base + page_count * 4 KiB)` that a
@@ -1985,6 +2131,12 @@ pub unsafe fn protect_user_page(
         PageTableEntry::new_page(phys, flags).0 | USER,
     )?);
     *leaf = new_pte;
+    // A group whose 16 leaves the protect leaves alike again is promoted
+    // again, as a map promotes one.
+    if napot_congruent(virt, phys)
+    {
+        try_promote_napot_64k(l0, virt);
+    }
 
     // SAFETY: virt is mapped; flush_page is safe for any VA (and kills any
     // cached 64 KiB entry covering it).
@@ -2115,12 +2267,19 @@ pub fn user_leaf_grant(pte: u64) -> LeafGrant
 /// with them set, or `None` when the leaf already carries them.
 fn svade_update(pte: u64, access: UserAccess) -> Option<u64>
 {
-    let needed = match access
+    let needed = access_bits(access);
+    (pte & needed != needed).then_some(pte | needed)
+}
+
+/// The bits a leaf needs for `access` to complete without a fault under
+/// Svade: A, and D for a store.
+fn access_bits(access: UserAccess) -> u64
+{
+    match access
     {
         UserAccess::Store => ACCESSED | DIRTY,
         UserAccess::Load | UserAccess::Fetch => ACCESSED,
-    };
-    (pte & needed != needed).then_some(pte | needed)
+    }
 }
 
 /// Classify a userspace page fault at `va` as one the hart resolves on retry,
@@ -2143,9 +2302,11 @@ fn svade_update(pte: u64, access: UserAccess) -> Option<u64>
 /// The swap runs without `pt_lock`. SIE is clear and the space is active on
 /// this hart, so a teardown that frees the leaf's table waits for this hart's
 /// acknowledgement of its shootdown before the frame can be reused; a freed
-/// frame holds no valid leaf, so a swap on one fails. A NAPOT member that lacks
-/// A is reported genuine instead: setting one member's bit would diverge the
-/// group, and no live group lacks A ([`clear_user_accessed`]).
+/// frame holds no valid leaf, so a swap on one fails. For a NAPOT member the
+/// bits are set on every alias of its group ([`napot_set_bits`]), as the
+/// Svnapot extension recommends: a hart may read any alias for the page, and
+/// one that read an alias still lacking the bits would fault again on each
+/// retry.
 ///
 /// Assumes 4 KiB user leaves, as the user mapping path installs no other: the
 /// walk to level 0 ([`descend_existing`]) yields `None` at a mega/gigapage
@@ -2181,10 +2342,17 @@ pub unsafe fn user_fault_is_spurious(va: u64, access: UserAccess) -> bool
     {
         return false;
     }
+    if pte & NAPOT != 0
+    {
+        // The hart may have read any alias of the group for this page, so the
+        // faulting slot's own A and D do not show whether the alias it read
+        // lacked them: set the bits on every alias that lacks them.
+        napot_set_bits(l0, va, pte, access_bits(access));
+        return true;
+    }
     match svade_update(pte, access)
     {
         None => true,
-        Some(_) if pte & NAPOT != 0 => false,
         Some(updated) =>
         {
             // A failure means the leaf changed; the retry re-evaluates it.
@@ -2397,21 +2565,190 @@ mod tests
         }
     }
 
+    const RAM_FLAGS: PageFlags = PageFlags {
+        cache: crate::mm::paging::CacheMode::WriteBack,
+        ..MMIO_FLAGS
+    };
+
+    // Defect caught: a cacheable (PMA) run, the demand-paged memory Svnapot
+    // coalescing is for, left as 16 translations.
     #[test]
-    fn napot_promotion_refused_for_cacheable_run()
+    fn napot_promotion_covers_cacheable_run()
     {
-        let mut t = table_with_run(
-            16,
-            16,
-            0x1_0000,
-            PageFlags {
-                cache: crate::mm::paging::CacheMode::WriteBack,
-                ..MMIO_FLAGS
-            },
-        );
-        let before = t[16].0;
+        let original = table_with_run(16, 16, 0x1_0000, RAM_FLAGS);
+        let mut t = original;
         try_promote_napot_64k(&mut t, va_at(16));
-        assert_eq!(t[16].0, before);
+        assert_ne!(t[16].0 & NAPOT, 0);
+        assert_eq!(t[16].0 & PBMT_MASK, 0);
+        for (i, entry) in t.iter().enumerate().skip(16).take(16)
+        {
+            assert_eq!(entry.0, t[16].0);
+            assert_eq!(
+                leaf_phys(*entry, va_at(i)),
+                0x1_0000 + (i as u64 - 16) * 4096
+            );
+        }
+        demote_napot_64k(&mut t, va_at(30));
+        assert!(t.iter().zip(&original).all(|(a, b)| a.0 == b.0));
+    }
+
+    // Defect caught: the map and protect paths skipping promotion of a page
+    // that a group could hold, or walking the group for one it cannot.
+    #[test]
+    fn napot_congruent_only_when_pa_and_va_agree_within_64k()
+    {
+        assert!(napot_congruent(0x4_3000, 0x8013_3000));
+        assert!(napot_congruent(0x4_0000, 0x8000_0000));
+        assert!(!napot_congruent(0x4_3000, 0x8013_4000));
+        assert!(!napot_congruent(0x4_0000, 0x8000_1000));
+    }
+
+    #[test]
+    fn napot_promotion_refused_for_mixed_memory_types()
+    {
+        let mut t = table_with_run(16, 16, 0x1_0000, RAM_FLAGS);
+        t[25] = PageTableEntry::new_page(0x1_0000 + 9 * 4096, MMIO_FLAGS);
+        try_promote_napot_64k(&mut t, va_at(16));
+        assert_eq!(t[16].0 & NAPOT, 0);
+    }
+
+    // Defect caught: a group refused because a harvest cleared one leaf's A,
+    // or promoted with one A and D for all, which drops a member's bits or
+    // invents them; demotion must give each page back its own.
+    #[test]
+    fn napot_promotion_ignores_and_keeps_each_members_accessed_and_dirty()
+    {
+        let mut original = table_with_run(16, 16, 0x1_0000, RAM_FLAGS);
+        original[19].0 &= !ACCESSED;
+        original[23].0 &= !(ACCESSED | DIRTY);
+        let mut t = original;
+        try_promote_napot_64k(&mut t, va_at(16));
+        assert_ne!(t[16].0 & NAPOT, 0);
+        for i in 16..32
+        {
+            assert_eq!(t[i].0 & MEMBER_OWN, original[i].0 & MEMBER_OWN);
+            assert_eq!(t[i].0 & !MEMBER_OWN, t[16].0 & !MEMBER_OWN);
+        }
+        demote_napot_64k(&mut t, va_at(16));
+        let group_bits = original[16..32]
+            .iter()
+            .fold(0, |bits, e| bits | (e.0 & MEMBER_OWN));
+        for (i, (a, b)) in t.iter().zip(&original).enumerate()
+        {
+            let spread = if (16..32).contains(&i) { group_bits } else { 0 };
+            assert_eq!(a.0, b.0 | spread);
+        }
+    }
+
+    // Defect caught: a demotion that leaves each page its own slot's A and D,
+    // which a hart may have set for another page of the group, so a page
+    // accessed or written through another alias reads clean once demoted.
+    #[test]
+    fn napot_demotion_gives_every_page_the_groups_accessed_and_dirty()
+    {
+        let mut t = table_with_run(16, 16, 0x1_0000, RAM_FLAGS);
+        try_promote_napot_64k(&mut t, va_at(16));
+        for entry in &mut t[16..32]
+        {
+            entry.0 &= !(ACCESSED | DIRTY);
+        }
+        t[25].0 |= ACCESSED | DIRTY;
+        demote_napot_64k(&mut t, va_at(16));
+        for entry in &t[16..32]
+        {
+            assert_eq!(entry.0 & NAPOT, 0);
+            assert_eq!(entry.0 & MEMBER_OWN, ACCESSED | DIRTY);
+        }
+    }
+
+    // Defect caught: a harvest clearing members of a group its span cuts, or
+    // of a group the read did not report whole, which may hold the only
+    // record of an access to a page outside the span or not reported.
+    #[test]
+    fn napot_group_clearable_only_when_covered_and_reported_whole()
+    {
+        let base = 0x40_0000;
+        let group = 16 * 4096;
+        let all = |_: u64| true;
+        let page = base + 3 * 4096;
+        assert!(napot_group_clearable(page, base, base + group, &all));
+        assert!(napot_group_clearable(
+            page,
+            base - 4096,
+            base + 2 * group,
+            &all
+        ));
+        assert!(!napot_group_clearable(
+            page,
+            base,
+            base + group - 4096,
+            &all
+        ));
+        assert!(!napot_group_clearable(
+            page,
+            base + 4096,
+            base + group,
+            &all
+        ));
+        let but_one = |va: u64| va != base + 9 * 4096;
+        assert!(!napot_group_clearable(page, base, base + group, &but_one));
+    }
+
+    // Defect caught: a member read as not accessed because the hart set A on
+    // another alias of the group.
+    #[test]
+    fn napot_group_reads_accessed_when_any_member_has_accessed()
+    {
+        let mut t = table_with_run(16, 16, 0x1_0000, RAM_FLAGS);
+        try_promote_napot_64k(&mut t, va_at(16));
+        for entry in &mut t[16..32]
+        {
+            entry.0 &= !ACCESSED;
+        }
+        assert!(!napot_group_accessed(&mut t, va_at(18)));
+        t[29].0 |= ACCESSED;
+        assert!(napot_group_accessed(&mut t, va_at(18)));
+    }
+
+    // Defect caught: the fault path set A on the faulting slot alone, so a
+    // hart that reads another alias lacking A faults on every retry.
+    #[test]
+    fn napot_set_bits_sets_every_alias()
+    {
+        let mut t = table_with_run(16, 16, 0x1_0000, RAM_FLAGS);
+        try_promote_napot_64k(&mut t, va_at(16));
+        for entry in &mut t[16..32]
+        {
+            entry.0 &= !(ACCESSED | DIRTY);
+        }
+        let member = t[20].0;
+        napot_set_bits(&mut t, va_at(20), member, ACCESSED | DIRTY);
+        for entry in &t[16..32]
+        {
+            assert_eq!(entry.0, member | ACCESSED | DIRTY);
+        }
+    }
+
+    // Defect caught: the lock-free fault path writing the group's bits into a
+    // slot a writer under `pt_lock` demoted or replaced meanwhile.
+    #[test]
+    fn napot_set_bits_skips_a_slot_no_longer_an_alias()
+    {
+        let mut t = table_with_run(16, 16, 0x1_0000, RAM_FLAGS);
+        try_promote_napot_64k(&mut t, va_at(16));
+        for entry in &mut t[16..32]
+        {
+            entry.0 &= !ACCESSED;
+        }
+        let member = t[16].0;
+        let replaced = PageTableEntry::new_page(0x9_0000, RAM_FLAGS).0 & !ACCESSED;
+        t[21] = PageTableEntry(replaced);
+        napot_set_bits(&mut t, va_at(16), member, ACCESSED);
+        assert_eq!(t[21].0, replaced);
+        for i in (16..32).filter(|&i| i != 21)
+        {
+            assert_eq!(t[i].0, member | ACCESSED);
+        }
     }
 
     #[test]

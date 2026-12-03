@@ -67,6 +67,7 @@ counter reads' own cost, which the suite's `empty_window` row measures
 | `ubench.cow_fault threads=k` | `threads=1` + what k concurrent copy-on-write breaks cost each other in memmgr and the kernel |
 | `ubench.pipeline work=w` | 64 items' transfer through the pipe's ring and its doorbells, and `w` iterations of work per item on each side; throughput is `window_ops=` over the sample |
 | `ktest.tlb_reach pages=N` | 256 dependent loads; under host mode the growth over `pages=16` is the translations the TLBs no longer hold |
+| `ubench.tlb_reach mib=M` | 4096 dependent loads in a demand region, in the same order and at the same in-page offsets at either `mib=`, each alone in its pair of cache lines |
 
 Each difference below isolates one mechanism, both rows running the same path otherwise:
 
@@ -79,6 +80,7 @@ Each difference below isolates one mechanism, both rows running the same path ot
 | `ipc_round_trip words=0 placement=apart` − `placement=same` | A recipient on another CPU: the cross-CPU wake and its return |
 | `notification_cross_cpu` − `notification_roundtrip` | A wake of a thread parked on an idle CPU |
 | `ubench.fault_fill path=fault` − `path=grant` | A demand fault against an explicit grant of the same chunk |
+| `ubench.tlb_reach mib=256` − `mib=4` | The translation of a read in a demand region whose pages outgrow the TLBs: the walks and the page-table lines they read, with the cache placement of the frames each case's pages lie in |
 | Any row − its suite's `empty_window` | The region alone; exact under icount only for a window on one CPU that does not idle and that no interrupt or other thread enters |
 
 The `sched-stages` extras of `context_switch_pair` split a switch into its stages, under the
@@ -106,7 +108,7 @@ icount report.
 | `ipc_round_trip words=0 placement=unpinned` ≤ `placement=apart` | #762: the kernel's placement of an unpinned recipient costs no more than a recipient pinned to another CPU |
 | `ipc_round_trip words=0 server=reply_recv` < `words=0` | `SYS_IPC_REPLY_RECV` saves a kernel entry |
 | `ipc_round_trip words=0 aspace=same` < `aspace=cross` | The address-space switch costs something, and only the switch differs |
-| `ipc_round_trip words=0 iopb=none` ≤ `placement=same`, and `context_switch_pair iopb=none` ≤ `iopb=bound` (x86_64; the `ipc_round_trip` half does not hold in the host-mode baselines, #1609) | #1512: a thread with no port binding pays no bitmap |
+| `ipc_round_trip words=0 iopb=none` ≤ `placement=same`, and `context_switch_pair iopb=none` ≤ `iopb=bound` (x86_64) | #1512: a thread with no port binding pays no bitmap |
 | `ipc_round_trip words=0` ≤ `fpu=both` | #1508: extended state is paid by the threads that use it |
 | `ktest.ipc_round_trip words=k` ≤ `ubench.ipc_rt words=k` | The userspace call path adds to the kernel's, never replaces it |
 
@@ -134,7 +136,7 @@ The Issues that state a performance claim, and the lines each states it on:
 | #227 | The fault-IPC round trip | `ktest.fault_round_trip`, each `leg=`; `ubench.fault_fill path=fault` | icount and host |
 | #236 | An adaptive demand fault window | `ubench.fault_fill path=fault`'s `faults=` and `backed_pages=` against the pages touched | icount |
 | #266 | The SMP pager | `ubench.fault_rate procs=1|2|4|8`, one process per CPU, its `faults_per_s=` at 1 and 8 vCPUs; `ubench.fault_scaling threads=1|2|4|8`, each thread pinned and set up on its own CPU; `ubench.cow_fault threads=1|2|4|8`, the copy memmgr makes of a memory object's page on a copy-on-write break | host, past 4 vCPUs under the grant |
-| #44 | Transparent large pages | `ktest.tlb_reach pages=`, cycles per access | host |
+| #44 | Transparent large pages | `ubench.tlb_reach mib=256` against `mib=4`, cycles per access | host |
 | #321, #1483 | Throughput of the ring and render paths | `ubench.shmem_ring`, `ubench.console_write` | icount and host |
 | #87 | The file write path's inline-versus-frame crossover | `fsbench.write`, `fsbench.read` per `path=` | host for `fsbench.write`, which icount reports only |
 | #32, #824, #1514 | Wakes across CPUs | `ktest.notification_cross_cpu`, `ktest.ipc_round_trip words=0 placement=apart` | host, at 4 CPUs with the target CPU idle |

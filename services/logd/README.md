@@ -232,20 +232,23 @@ logd/
 │                               # the history's byte bound, and the retired slots
 │                               # (host-tested)
 └── src/
-    ├── main.rs                 # entry, bootstrap, receive-pool
-    │                           # handler, control loop, serial and
+    ├── main.rs                 # entry, bootstrap, owner thread and
+    │                           # its handler, control loop, serial and
     │                           # framebuffer sinks and their writers,
     │                           # self_log
+    ├── internal.rs             # calls of logd's other threads to the
+    │                           # owner thread
     └── handover.rs             # HANDOVER_PULL / HANDOVER_RELEASE caller
 ```
 
 ## Bootstrap caps
 
-svcmgr's bootstrap rounds (four slots fit a round, the last marked `done`) fill seven positional
+svcmgr's bootstrap rounds (four slots fit a round, the last marked `done`) fill eight positional
 slots, carrying only the present caps and a presence word naming the slot each fills (an absent slot
 reads as `0`), minted from the reserved log-sink sources svcmgr holds (master-log endpoint, procmgr
 `SEND|GRANT`, `KernelLog`) and from the `devmgr.class.serial`, `devmgr.class.framebuffer` and
-`timed` publications; see
+`timed` publications, and from the Notification svcmgr waits on before it launches the services
+that write the console through the serial driver; see
 [`services/svcmgr/docs/service-definitions.md`](../svcmgr/docs/service-definitions.md) and
 [`docs/ipc-interface.md`](docs/ipc-interface.md)):
 
@@ -258,9 +261,11 @@ reads as `0`), minted from the reserved log-sink sources svcmgr holds (master-lo
 | 4 | The `framebuffer` class SEND, derived from the `devmgr.class.framebuffer` publication (to resolve the framebuffer driver via `QUERY_DEVICE`) |
 | 5 | A `KernelLog` cap carrying `Read`, derived with `RIGHTS_KLOG_READ` from the `KernelLog` source svcmgr holds (to read the kernel's console lines; see [`docs/handover-protocol.md`](docs/handover-protocol.md) § Kernel log). Absent when svcmgr holds none |
 | 6 | The `timed` SEND, derived from the `timed` publication (to read the wall clock once; see [`docs/sinks.md`](docs/sinks.md) § Wall time). Absent when no recipe provides `timed` |
+| 7 | A signal-only Notification of svcmgr's, signalled with one bit per step of logd's start: its owner thread started, its console writers open, its owner's gate open (see [`docs/handover-protocol.md`](docs/handover-protocol.md) § Startup ordering). Absent when svcmgr has none |
 
 logd registers its death-EQ with procmgr before the handover pull and keeps the two class SENDs for
-its lifetime, and deletes the `timed` SEND once it has read the wall clock (see
+its lifetime, deletes the `timed` SEND once it has read the wall clock, and deletes the Notification
+once it has signalled it (see
 [`docs/handover-protocol.md`](docs/handover-protocol.md) § Startup ordering and
 [`docs/ipc-interface.md`](docs/ipc-interface.md) § Bootstrap caps).
 

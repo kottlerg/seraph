@@ -1087,15 +1087,14 @@ kernel growth path.
 
 ### Cap introspection
 
-`SYS_CAP_INFO` is a read-only inquiry that returns runtime state for
-a held capability: tag and rights for any cap; size, available-bytes,
-retype-rights flag, physical base (to a holder of the `Phys` right only, see
-[Memory](#memory)), and the number of user mappings of its pages (for a
-window of at most 512 pages per query) for Memory caps; lifecycle state and
-exit reason for Thread caps; PT growth budget for AddressSpace caps; backed
-slot capacity, slots used, and growth budget for CSpace caps; whether the
-queried slot is the only reference to its object, for a cap of any type; plus
-two system-wide tagged-TLB diagnostic counters.
+`SYS_CAP_INFO` is a read-only inquiry that returns runtime state for a held capability: tag and
+rights for any cap; size, available-bytes, retype-rights flag, physical base (to a holder of the
+`Phys` right only, see [Memory](#memory)), the NUMA node the region lies in (or none when no one
+node holds it), and the number of user mappings of its pages (for a window of at most 512 pages per
+query) for Memory caps; lifecycle state and exit reason for Thread caps; PT growth budget for
+AddressSpace caps; backed slot capacity, slots used, and growth budget for CSpace caps; whether the
+queried slot is the only reference to its object, for a cap of any type; plus two system-wide
+tagged-TLB diagnostic counters.
 The syscall enables defensive ledger checks (e.g. memmgr can verify a
 returning cap's available-bytes), and lets receivers of a cap from a
 less-trusted source validate its shape before relying on it.
@@ -1166,12 +1165,11 @@ death-observer set (mirroring the per-thread death observers). A fault of a thre
 terminal when:
 
 - no fault handler is bound;
-- the handler replies `KILL`;
+- the handler replies `KILL`; or
 - the fault episode is cancelled: by destruction of the handler thread (deletion of its last
   Thread capability), by the loss of the handler endpoint's last Receive-right capability, or its
   destruction, while the fault is still queued on it, or by a later receive on the handler thread
-  that passes its capability and headroom checks while the fault reply is pending; or
-- the faulting thread is stopped before any reply claims the fault, which cancels the episode.
+  that passes its capability and headroom checks while the fault reply is pending.
 
 On the first terminal end of the address space, a terminal fault or a `SYS_ASPACE_EXIT` by any
 thread in it, the kernel posts the end's reason (`EXIT_FAULT_BASE + vector` on x86-64,
@@ -1180,9 +1178,10 @@ encoded exit code for an exit) to each bound observer. The address space dies on
 terminal fault or exit of another of its threads posts nothing to them. Every terminal fault and
 every `SYS_ASPACE_EXIT` exits its calling thread, and the kernel stops no other thread.
 `SYS_THREAD_EXIT` ends only the caller and posts only its thread's observers. A stopped faulting
-thread is the exception in timing only: whether the stop cancelled the episode or a `KILL` reply had
-already claimed it, the terminal fault takes effect, and is posted, only if the thread is started
-again (see [Fault Handling](fault-handling.md#delivery-resume-and-kill)). The fault of a restartable
+thread is the exception in timing only: when a `KILL` reply had already claimed the fault, the
+terminal fault takes effect, and is posted, only if the thread is started again; a stop before any
+reply cancels the delivery instead, and the start delivers the fault again (see
+[Fault Handling](fault-handling.md#delivery-resume-and-kill)). The fault of a restartable
 syscall's copy of a user buffer is never terminal: in each of the cases above it fails that syscall
 with `InvalidAddress`, the thread runs on, and nothing is posted (see
 [Fault Handling § Kernel Copies](fault-handling.md#kernel-copies)).

@@ -120,9 +120,9 @@ pub fn accept(_info: &boot_protocol::BootInfo, _info_phys: u64) {}
 
 /// Every physical range `(base, size)` the `BootInfo` `info` at `info_phys`
 /// names, other than the persistent-store region: the kernel image, the
-/// `BootInfo` itself, its memory map and CPU id arrays, the AP trampoline
-/// page, the init segments, the boot modules, the reclaimable ranges, the
-/// framebuffer, and the device tree blob's header.
+/// `BootInfo` itself, its memory map, CPU id and NUMA arrays, the AP
+/// trampoline page, the init segments, the boot modules, the reclaimable
+/// ranges, the framebuffer, and the device tree blob's header.
 ///
 /// # Safety
 /// Every pointer `info` holds must be readable at its value (the identity
@@ -137,7 +137,7 @@ unsafe fn boot_ranges(
     info_phys: u64,
 ) -> impl Iterator<Item = (u64, u64)> + '_
 {
-    use boot_protocol::{BootInfo, BootModule, MemoryMapEntry, ReclaimRange};
+    use boot_protocol::{BootInfo, BootModule, MemoryMapEntry, NumaRange, ReclaimRange};
 
     const PAGE: u64 = 4096;
     let modules: &[BootModule] = if info.modules.entries.is_null()
@@ -166,6 +166,10 @@ unsafe fn boot_ranges(
     };
     let bytes = |count: u64, each: usize| count.saturating_mul(each as u64);
     let fb = &info.framebuffer;
+    // A NUMA array the block does not name (address 0) spans nothing.
+    let numa = &info.numa;
+    let named = |base: u64, size: u64| (base, if base == 0 { 0 } else { size });
+    let nodes = u64::from(numa.node_count);
     let fixed = [
         (info.kernel_physical_base, info.kernel_size),
         (info_phys, size_of::<BootInfo>() as u64),
@@ -177,6 +181,15 @@ unsafe fn boot_ranges(
             info.cpu_ids as u64,
             bytes(u64::from(info.cpu_count), size_of::<u32>()),
         ),
+        named(
+            numa.cpu_nodes,
+            bytes(u64::from(info.cpu_count), size_of::<u32>()),
+        ),
+        named(
+            numa.ranges,
+            bytes(u64::from(numa.range_count), size_of::<NumaRange>()),
+        ),
+        named(numa.distances, nodes.saturating_mul(nodes)),
         (
             info.ap_trampoline_page,
             if info.ap_trampoline_page == 0

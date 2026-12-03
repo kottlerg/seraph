@@ -422,10 +422,9 @@ unsafe fn commit_stopped(
 ///
 /// Cancels any park — an IPC wait or a `SYS_THREAD_SLEEP` — including one the
 /// target commits while the stop is in progress: on restart the stopped
-/// thread's blocked syscall returns `Interrupted`, a fault-blocked thread is
-/// killed (for the fault of a restartable syscall's user copy, that syscall
-/// fails with `InvalidAddress`), and a thread blocked in an upcall delivery
-/// has the upcall dropped and resumes (see `core/kernel/docs/syscalls.md`
+/// thread's blocked syscall returns `Interrupted`, and a thread blocked in a
+/// fault or upcall delivery delivers that fault or upcall again, under the
+/// binding current then (see `core/kernel/docs/syscalls.md`
 /// § `SYS_THREAD_STOP`), unless a genuine waker, the elapsed deadline of a
 /// sleep or a timed wait, or a handler's reply claimed it first.
 /// A target parked on an endpoint, notification, event queue, or wait set
@@ -900,7 +899,8 @@ unsafe fn clear_park_binding(tcb: *mut crate::sched::thread::ThreadControlBlock)
 /// retry; the reply and fault arms gate on a `blocked_on_object` re-read
 /// instead and may cancel a later park on the same server), and, on each arm's
 /// exclusive wake-claim win, stamps the park episode
-/// [`PARK_DISPOSITION_INTERRUPTED`] (fault episodes get `FAULT_OUTCOME_KILL`)
+/// [`PARK_DISPOSITION_INTERRUPTED`] (fault episodes get
+/// `FAULT_OUTCOME_REDELIVER`)
 /// so the restarted thread's resume consumes the cancellation instead of a
 /// stale wake deposit, and clears the thread's park binding inside the claim's
 /// `sched_lock` hold, whatever state a concurrent stop or teardown commits over
@@ -1330,17 +1330,20 @@ unsafe fn cancel_park(tcb: *mut crate::sched::thread::ThreadControlBlock, mode: 
                 // dequeues under the same lock, so winning it makes this
                 // the episode's sole depositor). A fault sender (queued
                 // for delivery) whose fault this cancel claimed takes the
-                // kill outcome, not a resume, when next scheduled (its
-                // copy fault fails the syscall, its upcall is dropped,
-                // docs/fault-handling.md § Reply): its resume runs the
-                // fault helper, which has no syscall to return
-                // `Interrupted` to; `in_fault_delivery` is read only behind
+                // redeliver outcome: its resume runs the fault helper,
+                // which has no syscall to return `Interrupted` to, and
+                // delivers the fault (or upcall) again under the binding
+                // current then (docs/fault-handling.md § Delivery, Resume,
+                // and Kill). The cancel is a stop's or a teardown's (no
+                // fault park is timed, and an upcall cancels none); a
+                // torn-down thread never reads the outcome.
+                // `in_fault_delivery` is read only behind
                 // the won unlink, the claim that orders it after the
                 // faulter's own write. A stopped sys_ipc_call caller
                 // resumes via the disposition. A lost unlink hands the
                 // episode to a racing receive's rebind chain (a
                 // handler reply, or its teardown, which owns the
-                // disposition; a KILL stored here would overwrite a
+                // disposition; a REDELIVER stored here would overwrite a
                 // handler's RESUME), the endpoint's dealloc drain, or a
                 // concurrent cancel that already claimed it, or the
                 // thread's own dealloc_object(Thread) unlinked it as it
@@ -1356,7 +1359,7 @@ unsafe fn cancel_park(tcb: *mut crate::sched::thread::ThreadControlBlock, mode: 
                         // depositor.
                         unsafe {
                             (*tcb).fault_outcome.store(
-                                crate::ipc::fault::FAULT_OUTCOME_KILL,
+                                crate::ipc::fault::FAULT_OUTCOME_REDELIVER,
                                 core::sync::atomic::Ordering::Release,
                             );
                         }
@@ -1552,10 +1555,10 @@ unsafe fn cancel_park(tcb: *mut crate::sched::thread::ThreadControlBlock, mode: 
             // Mirror BlockedOnReply: `blocked_on` is the handler (server) TCB,
             // whose `reply_tcb` points at this faulter. CAS-clear it so a later
             // handler reply cannot double-wake. On a successful cancel, mark the
-            // disposition Kill (on resume the fault helper terminates the
-            // thread, fails with InvalidAddress a restartable syscall whose
-            // user copy faulted, or, for an upcall delivery, drops the upcall
-            // and resumes the thread) and release the wake-in-flight claim. If
+            // disposition Redeliver (on resume the fault helper delivers the
+            // fault, or the upcall, again under the binding current then; a
+            // torn-down thread never resumes) and release the wake-in-flight
+            // claim. If
             // the CAS loses, a genuine reply already won and committed its own
             // disposition — leave it untouched.
             if !blocked_on.is_null()
@@ -1605,7 +1608,7 @@ unsafe fn cancel_park(tcb: *mut crate::sched::thread::ThreadControlBlock, mode: 
                         // the won CAS makes this the episode's sole depositor.
                         unsafe {
                             (*tcb).fault_outcome.store(
-                                crate::ipc::fault::FAULT_OUTCOME_KILL,
+                                crate::ipc::fault::FAULT_OUTCOME_REDELIVER,
                                 core::sync::atomic::Ordering::Release,
                             );
                         }

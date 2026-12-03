@@ -8,24 +8,27 @@
 //! `boot-firmware` (`xtask/fuzz/targets`) drives and the replay test of the
 //! checked-in inputs under `fuzz/boot-firmware/` runs on every
 //! `cargo xtask test`; the `proofs` modules of `region.rs`, `acpi.rs`,
-//! `seeds.rs`, `dtb.rs`, `cpus.rs` and `isa.rs` prove its checks of each
-//! step of the decode on every input up to their bounds (docs/testing.md
+//! `seeds.rs`, `dtb.rs`, `cpus.rs`, `numa.rs` and `isa.rs` prove its checks of
+//! each step of the decode on every input up to their bounds (docs/testing.md
 //! § Fuzzing, § Bounded verification).
 //!
 //! The input is read as everything the crate decodes: a memory map with the
 //! range a table claims ([`region`]), every MADT structure, RHCT node, SSDT,
 //! TPM2, SPCR and DMAR the bootloader reads ([`acpi`]), the seeds of any
-//! ACPI table ([`seeds`]), a flattened device tree ([`dtb`]), and a list of
-//! CPU IDs ([`cpus`]). Each check judges a decoder against a reading of the
-//! layout written apart from the decoder's, from the specifications its
-//! module names (UEFI 2.10 § 7.2, ACPI 6.5 § 5.2.12, the RHCT of ACPI 6.6
-//! § 5.2.37, the TCG ACPI Specification, Intel VT-d 4.1 chapter 8, the
-//! Devicetree Specification 0.4 and the RISC-V AIA bindings), with the skip
-//! and end rules each decoder documents.
+//! ACPI table ([`seeds`]), a flattened device tree ([`dtb`]), a list of CPU IDs
+//! ([`cpus`]), and the NUMA topology an SRAT or a SLIT gives ([`numa`]), or a
+//! device tree's memory and distance nodes ([`dtb`]). Each check judges a
+//! decoder against a reading of the layout written apart from the decoder's,
+//! from the specifications its module names (UEFI 2.10 § 7.2, ACPI 6.5
+//! § 5.2.12, the RHCT of ACPI 6.6 § 5.2.37, the SRAT and SLIT of ACPI 6.5
+//! § 5.2.16 and § 5.2.17, the TCG ACPI Specification, Intel VT-d 4.1 chapter
+//! 8, the Devicetree Specification 0.4 and the RISC-V AIA bindings), with the
+//! skip and end rules each decoder documents.
 
 pub(crate) mod acpi;
 pub(crate) mod cpus;
 pub(crate) mod dtb;
+pub(crate) mod numa;
 pub(crate) mod region;
 pub(crate) mod seeds;
 
@@ -42,6 +45,7 @@ pub fn boot_firmware_holds(input: &[u8])
     seeds::seeds_holds(input);
     dtb::dtb_holds(input);
     cpus::cpus_holds(input);
+    numa::numa_holds(input);
 }
 
 // ── Readings ────────────────────────────────────────────────────────────────

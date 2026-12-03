@@ -11,9 +11,12 @@
 //! whose failure messages name that phase.
 //!
 //! Each part first holds the level at `LOW` until memmgr holds chunks of the
-//! fixture's main region swapped, and makes every other range of every
+//! fixture's main region swapped. Part A then makes every other range of every
 //! process resident, so every chunk swapped, and later on disk, is the
-//! fixture's.
+//! fixture's. Parts B and C do so once swapd's write-out at `CRITICAL` has
+//! ended, since the write-out may take other processes' chunks first: they
+//! hold the level there until memmgr's bytes on disk exceed every byte
+//! swapped outside the main region by the chunks they await.
 //!
 //! Part A stops swapd's three threads and leaves a write and a restore in
 //! flight: a chunk taken for writing and left, and a chunk on disk whose slot
@@ -36,7 +39,7 @@
 //! Part B lets swapd work. It requires:
 //!
 //! * at `CRITICAL`, with the hog holding the level there, swapd writing at least
-//!   three chunks to disk;
+//!   three chunks of the main region to disk;
 //! * every page of the stacks of swapd, devmgr, virtio-blk, and the IOMMU
 //!   driver, when one runs, that read before the hog still reading while it
 //!   holds the level at `CRITICAL`: the storage path is never evicted;
@@ -71,8 +74,9 @@ use syscall_abi::PAGE_SIZE;
 use super::process_kill::{IOMMU_NAME, kill};
 use super::swap::{
     CHUNK_LEN, CHUNK_PAGES, Fill, HOG_TICK, Hog, Ready, StackPages, attach, await_swapped,
-    chunk_reads_pattern, detach, main_pages, make_resident, page_present, phase_baseline, pool,
-    read_stack, require_snapshot, require_stack, settle_resident, start_fixture,
+    chunk_reads_pattern, detach, main_pages, main_to_disk, make_resident, page_present,
+    phase_baseline, pool, read_stack, require_snapshot, require_stack, settle_resident,
+    start_fixture,
 };
 use super::swap_client::{
     Buffer, Slots, await_normal, disk_and_free, done, isolate, restore, stored, take,
@@ -305,10 +309,11 @@ fn part_a(
     free0
 }
 
-/// Hold the level until swapd has written chunks of the fixture's main region
-/// to disk and every other chunk on disk is restored, requiring each of
-/// `stacks` to read while the level is at `CRITICAL`. Returns the bytes on
-/// disk.
+/// Hold the level at `CRITICAL` until swapd has written chunks of the
+/// fixture's main region to disk, then restore every other chunk on disk,
+/// requiring each of `stacks` to read while the level is at `CRITICAL`.
+/// Returns the bytes on disk. The wait counts only the bytes on disk that
+/// must be the main region's ([`main_to_disk`]).
 fn to_disk(
     authority: u64,
     hog: &mut Hog,
@@ -321,17 +326,8 @@ fn to_disk(
     hog.fill_to_low();
     await_swapped(hog, fixture, 4 * CHUNK_PAGES);
     let _ = hog.fill_to_floor();
-    let start = Instant::now();
-    while pool().on_disk < WRITTEN_CHUNKS * CHUNK_LEN
-    {
-        assert!(
-            start.elapsed() < WRITE_BOUND,
-            "{PHASE}: {} bytes on disk {WRITE_BOUND:?} into CRITICAL, {} awaited",
-            pool().on_disk,
-            WRITTEN_CHUNKS * CHUNK_LEN
-        );
-        std::thread::sleep(HOG_TICK);
-    }
+    let (main_on_disk, at_critical) =
+        main_to_disk(hog, fixture, WRITTEN_CHUNKS * CHUNK_LEN, WRITE_BOUND, PHASE);
     for (name, stack) in stacks
     {
         require_stack(authority, stack, name);
@@ -345,8 +341,8 @@ fn to_disk(
     await_writes_ended();
     let disk1 = pool().on_disk;
     assert!(
-        disk1 >= CHUNK_LEN,
-        "{PHASE}: {disk1} bytes of the fixture's main region on disk once isolated"
+        disk1 >= main_on_disk,
+        "{PHASE}: {disk1} bytes of the fixture's main region on disk once isolated, where at          CRITICAL {at_critical}: at least {main_on_disk} bytes"
     );
     disk1
 }

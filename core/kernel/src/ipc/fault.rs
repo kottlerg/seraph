@@ -48,13 +48,14 @@ pub const FAULT_OUTCOME_PENDING: u8 = 0;
 /// [`ThreadControlBlock::fault_outcome`] value: resume (re-execute / continue).
 pub const FAULT_OUTCOME_RESUME: u8 = 1;
 /// [`ThreadControlBlock::fault_outcome`] value: unhandled with no reply
-/// (handler thread destroyed, binding severed, or thread cancelled): the
-/// faulting thread is killed, or its restartable syscall fails.
+/// (handler thread destroyed, binding severed, or the delivery released by a
+/// later receive of the handler): the faulting thread is killed, or its
+/// restartable syscall fails.
 pub const FAULT_OUTCOME_KILL: u8 = 2;
 /// [`ThreadControlBlock::fault_outcome`] value: the binding changed while the
-/// delivery was in flight; [`fault_dispatch`] delivers the fault again under
-/// the binding current then (docs/fault-handling.md § Delivery, Resume, and
-/// Kill).
+/// delivery was in flight, or a stop of the faulting thread cancelled it;
+/// [`fault_dispatch`] delivers the fault again under the binding current then
+/// (docs/fault-handling.md § Delivery, Resume, and Kill).
 pub const FAULT_OUTCOME_REDELIVER: u8 = 3;
 /// [`ThreadControlBlock::fault_outcome`] value: unhandled because the handler
 /// replied [`syscall::FAULT_REPLY_KILL`]. Taken as [`FAULT_OUTCOME_KILL`] is;
@@ -200,8 +201,7 @@ pub enum KillCause
     /// read it.
     BindingCleared,
     /// The delivery was cancelled before any reply claimed it (handler thread
-    /// destroyed, a later receive on the handler thread, or a stop of the
-    /// faulting thread).
+    /// destroyed, or a later receive on the handler thread).
     Cancelled,
     /// The handler replied [`syscall::FAULT_REPLY_KILL`], with the reason its
     /// reply's data word 0 carried, if it sent one; or a VM-class handler
@@ -573,7 +573,8 @@ pub unsafe fn release_endpoints(eps: [*mut EndpointObject; FAULT_CLASSES])
 /// handler replies or the delivery is cancelled. Returns the disposition.
 ///
 /// Each delivery reads the binding once ([`deliver_once`]). A delivery that a
-/// binding change cancelled ([`FAULT_OUTCOME_REDELIVER`]) is made again under
+/// binding change, a stop, or a refused park commit cancelled
+/// ([`FAULT_OUTCOME_REDELIVER`]) is made again under
 /// the binding current then, in this loop rather than by a return to user
 /// mode, so a trap-type exception whose saved instruction pointer is already
 /// past the trapping instruction is not lost, as is one whose endpoint had no
@@ -590,10 +591,11 @@ pub unsafe fn release_endpoints(eps: [*mut EndpointObject; FAULT_CLASSES])
 /// endpoint the reply named ([`take_redirect`]), in flight under the class of
 /// the delivery redirected, so a change of that class's binding cancels it
 /// and the next pass goes back to that binding. Every pass parks, unless its
-/// endpoint has no receiver, which ends the loop, and only a
-/// binding change, the one forward, or a handler's redirecting reply re-runs
-/// one, so the loop is iterative and bounded by the binder's changes and the
-/// handlers' replies.
+/// endpoint has no receiver, which ends the loop, and only a binding change,
+/// a stop (made again once the stopper starts the thread), a refused park
+/// commit, the one forward, or a handler's redirecting reply re-runs one, so
+/// the loop is iterative and bounded by the binder's changes, the stopper's
+/// stops and starts, the wakes that refuse a park, and the handlers' replies.
 ///
 /// # Preconditions
 /// - `tcb.trap_frame` already points at the canonical register frame the handler

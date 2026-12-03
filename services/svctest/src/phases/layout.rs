@@ -6,8 +6,9 @@
 //! Per-process address-space bounds: the heap and reservation arena placed in
 //! the zones sized to the user half, one allocation far past the free heap
 //! tail, freed reservation VA reused past any fixed run-table size, a
-//! main-thread TLS block wider than a page, spawned threads' IPC buffers in the
-//! arena, and the loader's parse of the stack note std emits.
+//! main-thread TLS block wider than a page, demand regions placed at the
+//! demand alignment, spawned threads' IPC buffers in the arena, and the
+//! loader's parse of the stack note std emits.
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -41,6 +42,10 @@ pub fn phases() -> &'static [Phase]
         Phase {
             name: "reservation_holes_reused",
             run: reservation_holes_reused_phase,
+        },
+        Phase {
+            name: "demand_regions_aligned",
+            run: demand_regions_aligned_phase,
         },
         Phase {
             name: "wide_main_tls",
@@ -229,6 +234,46 @@ pub fn reservation_holes_reused_phase(_: &Caps)
         leaked, 0,
         "{leaked} of {HOLES} freed reservation holes were never reused"
     );
+}
+
+/// `register_demand_paged` places every region at
+/// `process_layout::demand_region_align` of its length, whatever the arena's
+/// lowest free VA: a one-page reservation first leaves that VA off the
+/// alignment, so the arena must skip a head to place each region. Each region
+/// is backed at its first and last page, and its VA is reserved again once it
+/// is unregistered.
+pub fn demand_regions_aligned_phase(_: &Caps)
+{
+    const LENGTHS: [u64; 4] = [1, 3, 16, 17];
+
+    let skew = reserve_pages(1).expect("demand_regions_aligned: reserve_pages(1)");
+    let mut regions: Vec<ReservedRange> = Vec::with_capacity(LENGTHS.len());
+    for pages in LENGTHS
+    {
+        let region = std::os::seraph::register_demand_paged(pages)
+            .unwrap_or_else(|e| panic!("demand_regions_aligned: register {pages} pages: {e}"));
+        let base = region.va_start();
+        let align = process_layout::demand_region_align(pages);
+        assert!(
+            base.is_multiple_of(align),
+            "a {pages}-page demand region at {base:#x} is not aligned to {align:#x}"
+        );
+        let last = base.saturating_add(pages.saturating_sub(1).saturating_mul(PAGE as u64));
+        for va in [base, last]
+        {
+            // SAFETY: the page lies in the region registered read-write above,
+            // which no Rust object occupies.
+            unsafe { (va as *mut u8).write_volatile(0x3C) };
+        }
+        regions.push(region);
+    }
+    for region in regions
+    {
+        // SAFETY: no Rust reference and no IPC buffer lies in the region.
+        unsafe { std::os::seraph::unregister_demand_paged(region) }
+            .expect("demand_regions_aligned: unregister");
+    }
+    unreserve_pages(skew);
 }
 
 /// svctest's main TLS block is wider than a page: the loader maps all of it,

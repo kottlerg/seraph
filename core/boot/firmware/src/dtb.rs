@@ -6,7 +6,8 @@
 //! The bootloader's reading of a flattened device tree: the enabled RISC-V
 //! harts, their ISA extensions and paging modes, the `time` CSR frequency,
 //! the supervisor-level AIA interrupt controllers, the UART, the MMIO
-//! aperture seeds, and where `/chosen/rng-seed` lies.
+//! aperture seeds, where `/chosen/rng-seed` lies, and the NUMA nodes of the
+//! harts and memory nodes with the distances between them.
 //!
 //! The token stream is `firmware_tables::fdt`'s, over the blob slice the
 //! bootloader bounded by the header's `totalsize` and the memory map. Each
@@ -52,6 +53,10 @@ const IRQ_S_EXT: u32 = 9;
 /// Size of one `interrupts-extended` entry of an IMSIC node: a hart's
 /// `riscv,cpu-intc` phandle and its one interrupt cell.
 const INTERRUPTS_EXTENDED_ENTRY_BYTES: usize = 8;
+
+/// Size of one `(from, to, distance)` triplet of a `distance-matrix`, three
+/// cells.
+const DISTANCE_TRIPLET_BYTES: usize = 12;
 
 /// Default `riscv,group-index-shift` of the IMSIC binding.
 const IMSIC_DEFAULT_GROUP_SHIFT: u32 = 24;
@@ -363,6 +368,8 @@ pub struct Cpu<'a>
     pub isa: &'a [u8],
     /// The S-mode paging mode its `mmu-type` claims ([`mmu_type`]).
     pub mmu: Option<PagingMode>,
+    /// The first cell of its `numa-node-id`, when it has one.
+    pub numa_node: Option<u32>,
 }
 
 impl Cpu<'_>
@@ -395,6 +402,8 @@ pub struct CpuState<'a>
     pub isa: &'a [u8],
     /// The `mmu-type` claim.
     pub mmu: Option<PagingMode>,
+    /// The first cell of `numa-node-id`, when it has one.
+    pub numa_node: Option<u32>,
 }
 
 impl CpuState<'_>
@@ -407,6 +416,7 @@ impl CpuState<'_>
         isa_extensions: &[],
         isa: &[],
         mmu: None,
+        numa_node: None,
     };
 }
 
@@ -460,6 +470,7 @@ impl<'a, const D: usize> CpuWalk<'a, D>
                         isa_extensions: s.isa_extensions,
                         isa: s.isa,
                         mmu: s.mmu,
+                        numa_node: s.numa_node,
                     }),
                     _ => Step::Continue,
                 },
@@ -492,6 +503,7 @@ pub fn record_cpu_prop<'a>(s: &mut CpuState<'a>, name: &[u8], data: &'a [u8])
         b"riscv,isa-extensions" => s.isa_extensions = data,
         b"riscv,isa" => s.isa = data,
         b"mmu-type" => s.mmu = mmu_type(data),
+        b"numa-node-id" if data.len() >= 4 => s.numa_node = Some(be_u32(data, 0)),
         _ =>
         {}
     }
@@ -778,6 +790,150 @@ pub fn hart_imsic_file(imsic: &FdtNode<'_>, phandle: u32, stride: u64) -> Option
     imsic_file_in_regs(imsic, u64::try_from(index).ok()?, stride)
 }
 
+// ── Memory nodes ─────────────────────────────────────────────────────────────
+
+/// One memory node: its `device_type` is `memory`. Its `reg` entries are
+/// two cells each, as the tree's root gives them under `#address-cells` and
+/// `#size-cells` of 2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryState
+{
+    /// `device_type` is `memory`.
+    pub is_memory: bool,
+    /// `reg` entries `(address, size)`.
+    pub reg_entries: [(u64, u64); MAX_REG_ENTRIES],
+    /// How many of [`Self::reg_entries`] the node's `reg` filled.
+    pub reg_count: usize,
+    /// The first cell of `numa-node-id`, when it has one.
+    pub numa_node: Option<u32>,
+}
+
+impl MemoryState
+{
+    /// A node with no property read.
+    pub const EMPTY: Self = Self {
+        is_memory: false,
+        reg_entries: [(0, 0); MAX_REG_ENTRIES],
+        reg_count: 0,
+        numa_node: None,
+    };
+
+    /// The `reg` entries the node's `reg` filled.
+    #[must_use]
+    pub fn regs(&self) -> &[(u64, u64)]
+    {
+        self.reg_entries.get(..self.reg_count).unwrap_or_default()
+    }
+}
+
+/// The walk that reports every memory node ([`MemoryState`]).
+pub struct MemoryWalk<const D: usize>
+{
+    /// The open nodes' states.
+    pub states: [MemoryState; D],
+    /// Nodes open.
+    pub depth: usize,
+    /// What the walk met past its bounds.
+    pub limits: Limits,
+}
+
+impl<const D: usize> Default for MemoryWalk<D>
+{
+    fn default() -> Self
+    {
+        Self {
+            states: [MemoryState::EMPTY; D],
+            depth: 0,
+            limits: Limits::default(),
+        }
+    }
+}
+
+impl<const D: usize> MemoryWalk<D>
+{
+    /// Take one event, yielding a closing node that is a memory node.
+    pub fn step(&mut self, event: FdtEvent<'_>) -> Step<MemoryState>
+    {
+        match event
+        {
+            FdtEvent::BeginNode { .. } =>
+            {
+                open(
+                    &mut self.states,
+                    &mut self.depth,
+                    &mut self.limits,
+                    MemoryState::EMPTY,
+                );
+                Step::Continue
+            }
+            FdtEvent::EndNode => match close(&self.states, &mut self.depth)
+            {
+                Closed::Unopened => Step::Stop,
+                Closed::Node(s) if s.is_memory => Step::Yield(s),
+                Closed::Node(_) | Closed::Deep => Step::Continue,
+            },
+            FdtEvent::Prop { name, data, .. } =>
+            {
+                if let Some(s) = self
+                    .depth
+                    .checked_sub(1)
+                    .and_then(|d| self.states.get_mut(d))
+                {
+                    record_memory_prop(s, name, data, &mut self.limits);
+                }
+                Step::Continue
+            }
+        }
+    }
+}
+
+/// Record the property `name` of value `data` into the memory-node state
+/// `s`: `device_type` (`memory`, with or without its NUL), `reg`, noting a
+/// surplus past [`MAX_REG_ENTRIES`] in `limits`, and `numa-node-id`.
+pub fn record_memory_prop(s: &mut MemoryState, name: &[u8], data: &[u8], limits: &mut Limits)
+{
+    match name
+    {
+        b"device_type" => s.is_memory |= data == b"memory\0" || data == b"memory",
+        b"reg" =>
+        {
+            for entry in data.as_chunks::<REG_ENTRY_BYTES>().0
+            {
+                let Some(slot) = s.reg_entries.get_mut(s.reg_count)
+                else
+                {
+                    limits.truncated = true;
+                    break;
+                };
+                *slot = (be_u64(entry, 0), be_u64(entry, 8));
+                // `reg_count` indexed a slot, so it is below `MAX_REG_ENTRIES`.
+                s.reg_count = s.reg_count.saturating_add(1);
+            }
+        }
+        b"numa-node-id" if data.len() >= 4 => s.numa_node = Some(be_u32(data, 0)),
+        _ =>
+        {}
+    }
+}
+
+/// The distance the `distance-matrix` value `matrix` of a
+/// `numa-distance-map-v1` node gives from node `from` to node `to`: the
+/// third cell of its first `(from, to, distance)` triplet of three cells, or
+/// of its first `(to, from, distance)` one, since the binding makes a
+/// distance given one way hold both. A trailing partial triplet is ignored.
+#[must_use]
+pub fn distance_map_entry(matrix: &[u8], from: u32, to: u32) -> Option<u32>
+{
+    let triplets = matrix.as_chunks::<DISTANCE_TRIPLET_BYTES>().0;
+    let find = |a: u32, b: u32| {
+        triplets
+            .iter()
+            .find(|t| be_u32(*t, 0) == a && be_u32(*t, 4) == b)
+            .map(|t| be_u32(t, 8))
+    };
+    find(from, to).or_else(|| find(to, from))
+}
+
 // ── The tree ─────────────────────────────────────────────────────────────────
 
 /// A validated device tree and what its walks met past their bounds.
@@ -885,6 +1041,93 @@ impl<'a> Tree<'a>
             }
         }
         self.note(walk.limits);
+    }
+
+    /// Call `f` on each memory node ([`MemoryWalk`]), in tree order, until
+    /// it returns `false`.
+    pub fn for_each_memory(&self, mut f: impl FnMut(MemoryState) -> bool)
+    {
+        let mut walk = MemoryWalk::<MAX_DEPTH>::default();
+        for event in self.fdt.events()
+        {
+            match walk.step(event)
+            {
+                Step::Continue =>
+                {}
+                Step::Yield(node) =>
+                {
+                    if !f(node)
+                    {
+                        break;
+                    }
+                }
+                Step::Stop => break,
+            }
+        }
+        self.note(walk.limits);
+    }
+
+    /// Fill `out`, parallel to `cpu_ids`, with each hart's `numa-node-id`:
+    /// [`crate::numa::NO_DOMAIN`] for a hart whose enabled CPU node carries
+    /// none, or that no enabled CPU node names.
+    pub fn cpu_domains(&self, cpu_ids: &[u32], out: &mut [u32])
+    {
+        out.fill(crate::numa::NO_DOMAIN);
+        self.for_each_cpu(|cpu| {
+            if let Some(node) = cpu.numa_node
+            {
+                crate::numa::record_cpu_domain(cpu_ids, out, cpu.hart_id, node);
+            }
+            true
+        });
+    }
+
+    /// Write each `reg` range of a non-zero size that does not wrap, of
+    /// every memory node, into `out` in tree order, each with the node's
+    /// `numa-node-id` in `node`, [`crate::numa::NO_DOMAIN`] when it has none.
+    /// Returns how many there are, or `None` when they outnumber `out`; an
+    /// empty `out` counts them.
+    pub fn memory_ranges(&self, out: &mut [boot_protocol::NumaRange]) -> Option<usize>
+    {
+        let mut count = 0usize;
+        let mut fits = true;
+        self.for_each_memory(|node| {
+            let domain = node.numa_node.unwrap_or(crate::numa::NO_DOMAIN);
+            for &(base, size) in node.regs()
+            {
+                if size == 0 || base.checked_add(size).is_none()
+                {
+                    continue;
+                }
+                match out.get_mut(count)
+                {
+                    Some(slot) =>
+                    {
+                        *slot = boot_protocol::NumaRange {
+                            base,
+                            size,
+                            node: domain,
+                            reserved: 0,
+                        };
+                    }
+                    None => fits = false,
+                }
+                // One per `reg` entry of a bounded blob.
+                count = count.saturating_add(1);
+            }
+            true
+        });
+        (fits || out.is_empty()).then_some(count)
+    }
+
+    /// The distance from `numa-node-id` `from` to `to` that the tree's
+    /// `distance-matrix` gives ([`distance_map_entry`]), when it gives one
+    /// that fits a byte.
+    #[must_use]
+    pub fn numa_distance(&self, from: u32, to: u32) -> Option<u8>
+    {
+        let (_, matrix) = self.find_prop(b"distance-matrix")?;
+        u8::try_from(distance_map_entry(matrix, from, to)?).ok()
     }
 
     /// The first property named `name` in the tree, as its value's offset
@@ -1957,7 +2200,7 @@ mod proofs
 
     use super::{
         AiaProps, CompatibleWalk, CpuIntcWalk, CpuState, CpuWalk, FdtNode, IntcState, Limits,
-        MAX_REG_ENTRIES,
+        MAX_REG_ENTRIES, MemoryState, MemoryWalk,
     };
     use crate::property::dtb as property;
 
@@ -2070,6 +2313,31 @@ mod proofs
             isa_extensions: &[],
             isa: &[],
             mmu: mmu(),
+            numa_node: kani::any(),
+        }
+    }
+
+    /// Any memory-node state.
+    fn memory_state() -> MemoryState
+    {
+        let reg_count: usize = kani::any();
+        kani::assume(reg_count <= MAX_REG_ENTRIES);
+        // Each entry by name, as `node` does.
+        let reg_entries: [(u64, u64); MAX_REG_ENTRIES] = [
+            (kani::any(), kani::any()),
+            (kani::any(), kani::any()),
+            (kani::any(), kani::any()),
+            (kani::any(), kani::any()),
+            (kani::any(), kani::any()),
+            (kani::any(), kani::any()),
+            (kani::any(), kani::any()),
+            (kani::any(), kani::any()),
+        ];
+        MemoryState {
+            is_memory: kani::any(),
+            reg_entries,
+            reg_count,
+            numa_node: kani::any(),
         }
     }
 
@@ -2185,9 +2453,9 @@ mod proofs
     /// `riscv` at a list's second place (`a\0riscv\0`); a `reg` of 5, a cell
     /// and one past it; a `status` of 9, `disabled` and one past it; a
     /// `riscv,isa-extensions` and a `riscv,isa` of 5, which the step keeps
-    /// whole in the open node; and an `mmu-type` of 12, `riscv,sv57x` with
-    /// its NUL. Whether a list names an entry is the shared
-    /// `compatible_contains`'s, proved in `firmware_tables`. The two ISA
+    /// whole in the open node; an `mmu-type` of 12, `riscv,sv57x` with its
+    /// NUL; and a `numa-node-id` of 5, a cell and one past it. Whether a list
+    /// names an entry is the shared `compatible_contains`'s, proved in `firmware_tables`. The two ISA
     /// properties are read only by `Cpu::caps`, over the names of
     /// `HART_CAP_NAMES`: each name's reading of an ISA string is
     /// `every_isa_string_names_its_whole_segments`'s, the bits the names
@@ -2223,6 +2491,7 @@ mod proofs
         every_cpu_walk_step_records_its_isa_extensions: "riscv,isa-extensions", 5, 7;
         every_cpu_walk_step_records_its_isa: "riscv,isa", 5, 7;
         every_cpu_walk_step_records_its_mmu_type: "mmu-type", 12, 14;
+        every_cpu_walk_step_records_its_numa_node_id: "numa-node-id", 5, 7;
     }
 
     /// Every step of the interrupt-controller walk from any state opens and
@@ -2385,5 +2654,72 @@ mod proofs
         let len: usize = kani::any();
         kani::assume(len <= ranges.len());
         property::pci_ranges_hold(&ranges[..len]);
+    }
+
+    /// Any memory walk of two levels, as the step harnesses' small state.
+    fn memory_walk() -> MemoryWalk<D>
+    {
+        MemoryWalk {
+            states: [memory_state(), memory_state()],
+            depth: depth(),
+            limits: limits(),
+        }
+    }
+
+    /// Every step of the memory-node walk from any state opens and closes a
+    /// node as the structure block nests it, yielding a node whose
+    /// `device_type` is `memory`. The loops are the states' compare and, within
+    /// it, the compare of a state's `MAX_REG_ENTRIES` `reg` entries.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn every_memory_walk_step_nests_its_nodes()
+    {
+        let _ = property::memory_step_holds(&mut memory_walk(), node_event());
+    }
+
+    /// The memory-node walk's property harnesses, one per property it reads,
+    /// each a step from any state taking that property's value of up to the
+    /// bytes given: a `device_type` of 8, `memory` with its NUL and one past it;
+    /// a `reg` of 33, two entries and a partial one, into a node with 7 or 8
+    /// slots filled, which truncates them; and a `numa-node-id` of 5, a cell and
+    /// one past it. The loops are the entries, the states' compare, the value's
+    /// compare with `memory` and the names' bytes, so each unwinds at least one
+    /// past the longest of the property's value, its name and the names of the
+    /// step's other arms: 12 for `reg`'s entries, whose compare of a state's 8
+    /// entries is the deepest, and 14, one past `numa-node-id`, for the others.
+    macro_rules! memory_property_proofs {
+        ($($proof:ident: $name:literal, $len:literal, $unwind:literal;)*) => {$(
+            #[doc = concat!("Every step of the memory-node walk takes a `", $name,
+                "` of up to ", stringify!($len), " bytes as its binding says.")]
+            #[kani::proof]
+            #[kani::unwind($unwind)]
+            fn $proof()
+            {
+                let data: [u8; $len] = kani::any();
+                let _ = property::memory_step_holds(
+                    &mut memory_walk(),
+                    prop($name.as_bytes(), &data),
+                );
+            }
+        )*};
+    }
+
+    memory_property_proofs! {
+        every_memory_walk_step_records_its_device_type: "device_type", 8, 14;
+        every_memory_walk_step_records_its_reg: "reg", 33, 12;
+        every_memory_walk_step_records_its_numa_node_id: "numa-node-id", 5, 14;
+    }
+
+    /// Every `distance-matrix` of up to 25 bytes, two triplets and one byte
+    /// past them, gives the distance between any two nodes as the binding's
+    /// triplets say, either way round. The loops are the triplets.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn every_distance_matrix_gives_its_distances()
+    {
+        let bytes: [u8; 25] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        property::distance_map_holds(&bytes[..len], kani::any(), kani::any());
     }
 }

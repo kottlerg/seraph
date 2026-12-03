@@ -1359,10 +1359,11 @@ const STORE_BATCH_PAGES: usize = crate::cap::retype::CLEAR_BATCH_PAGES;
 /// caller is exited (`STOPPED`), it has an upcall to take (`UPCALL_SYSCALL`,
 /// `UPCALL_ANY`), or a run-limit fault (`RUN_LIMIT`). The return to user mode
 /// that follows handles each. `PREEMPT` (posted by a local or a remote link,
-/// a stale level, or the wake IPI) stops the call only when a thread queued on
-/// this CPU outranks the caller ([`store_stops`]): on riscv64 every TLB
-/// shootdown IPI posts it too, and a set bit without such a thread would end
-/// the call for a return that switches nothing. `RECLAIM` and `SOLE_REF` are
+/// a stale level, a home pass, or the wake IPI) stops the call only when a
+/// thread queued on this CPU outranks the caller or a home pass's
+/// displacement request names it ([`store_stops`]): on riscv64 every TLB
+/// shootdown IPI posts it too, and a set bit with neither would end the call
+/// for a return that switches nothing. `RECLAIM` and `SOLE_REF` are
 /// housekeeping that the return makes whenever the call ends, and do not stop
 /// it; nor does `PMU_GRANT`, since the caller reads no counter while in the
 /// kernel and the return applies its grant before it runs in user mode again.
@@ -1408,8 +1409,9 @@ enum StoreEnd
 /// [`STORE_STOP_WORK`], or on `PREEMPT` when `outranked`, consulted only
 /// then, says a thread queued on this CPU outranks the caller
 /// (`PerCpuScheduler::outranked`, the test the return's preemption decision
-/// makes first, true for any queued thread while the level is stale), and
-/// otherwise goes on.
+/// makes first, true for any queued thread while the level is stale) or a
+/// home pass asks this CPU to displace it
+/// (`PerCpuScheduler::owes_displacement`), and otherwise goes on.
 fn store_stops(
     pending: u32,
     outranked: impl FnOnce() -> bool,
@@ -1607,8 +1609,11 @@ fn store_pages<E: From<SyscallError>>(
             || {
                 // SAFETY: as for the word; the window has closed, so
                 // interrupts are masked, as `PerCpuScheduler::outranked`
-                // reads them.
-                unsafe { crate::percpu::current_scheduler() }.outranked()
+                // and `PerCpuScheduler::owes_displacement` read them.
+                let sched = unsafe { crate::percpu::current_scheduler() };
+                // A home pass's displacement ends the call as a preemption
+                // does.
+                sched.outranked() || sched.owes_displacement()
             },
             || {
                 // SAFETY: syscall context on this CPU, between batches, with
@@ -2129,9 +2134,10 @@ mod tests
         );
     }
 
-    /// `PREEMPT` stops a store only when a queued thread outranks the caller:
-    /// a set bit with none (a shootdown IPI on riscv64, a link below the
-    /// caller's level) lets the call go on.
+    /// `PREEMPT` stops a store only when a queued thread outranks the caller
+    /// or a home pass displaces it (the `outranked` test): a set bit with
+    /// neither (a shootdown IPI on riscv64, a link below the caller's level)
+    /// lets the call go on.
     #[test]
     fn a_store_stops_on_preempt_only_when_outranked()
     {

@@ -164,6 +164,8 @@ Options:
           Number of vCPUs to expose to the guest (QEMU -smp) [default: 4]
       --threads-per-core <THREADS_PER_CORE>
           Logical CPUs per core in the guest's topology (QEMU `-smp <cpus>,threads=<n>`); must divide `--cpus`. 2 presents SMT sibling pairs, which the kernel's placement spreads threads across (core/kernel/docs/scheduler.md "SMT Awareness"); riscv64 takes each hart as a core of its own whatever this says [default: 1]
+      --numa-nodes <NUMA_NODES>
+          NUMA nodes in the guest's machine (QEMU `-numa`); must divide `--cpus` into whole cores and `--mem`. Above 1 each node is a socket with an equal, contiguous share of the vCPUs and the memory, and the firmware's tables name the nodes, which the kernel reports [default: 1]
       --mem <MEM>
           Guest memory size in MiB (QEMU -m) [default: 512]
       --riscv-mmu <RISCV_MMU>
@@ -260,6 +262,11 @@ Options:
 
       --threads-per-core <THREADS_PER_CORE>
           Logical CPUs per core in the guest's topology (QEMU `-smp <cpus>,threads=<n>`); must divide `--cpus`. 2 presents SMT sibling pairs, which the kernel's placement spreads threads across (core/kernel/docs/scheduler.md "SMT Awareness"); riscv64 takes each hart as a core of its own whatever this says
+          
+          [default: 1]
+
+      --numa-nodes <NUMA_NODES>
+          NUMA nodes in the guest's machine (QEMU `-numa`); must divide `--cpus` into whole cores and `--mem`. Above 1 each node is a socket with an equal, contiguous share of the vCPUs and the memory, and the firmware's tables name the nodes, which the kernel reports
           
           [default: 1]
 
@@ -493,7 +500,7 @@ Arguments:
           - terminal:        Keyboard and serial input through the terminal, and keyboard input again after a restart of the input driver
           - kaslr:           The kernel's randomized layout differs between boots, and the `nokaslr` knob gives the deterministic one
           - pstore:          The persistent-store region keeps its bytes across a warm reset and its boot count rises, and the `nopstore` knob switches it off
-          - signing:         Each signature verifier refuses a tampered kernel, a tampered bundle entry, a bundle without its boot-time policy or with one signed by a key not trusted for configuration, a revoked key, and tampered, wrong-role and foreign-signed rootfs images
+          - signing:         Each signature verifier refuses a tampered kernel, a tampered bundle entry, a bundle entry its signed index does not name or holds with another body, a bundle without its boot-time policy or with one signed by a key not trusted for configuration, a revoked key, and tampered, wrong-role and foreign-signed rootfs images
           - dma-confinement: With the boot policy requiring DMA confinement, devmgr gives no driver to a device no IOMMU unit confines, and the boot set runs behind the IOMMU
           - rollback:        The bootloader writes the machine's security floor in firmware storage, raises it, and refuses itself below it
           - enrolment:       The bootloader enrols roots and revokes the build's through trust requests on the ESP, signed for enrolment or confirmed at the console, and the revocation holds on the next boot
@@ -672,7 +679,8 @@ Options:
       --shard <K/N>           Verify the K-th of N parts of the crate's harnesses: of Kani's list of them, sorted by path, every N-th from the K-th, so the N parts take each harness once
       --plan                  Print the jobs CI's matrix runs, one per crate the run would verify or per shard of a crate split into shards, and exit, verifying nothing
       --skip-passed           With --plan, leave out each job whose pass a run of this repository stored (an artifact named by the job's key, read with gh), printing the run that proved it
-      --pass-record <DIR>     With --shard, when the harnesses judged are exactly the shard's and all passed, write the record of the job's pass to DIR, as the file CI stores it as: kani-pass-<key>.txt
+      --pass-record <DIR>     With --shard, write to DIR the record of each harness that passes, as it passes (kani-part-<key>.txt), and, when every harness of the shard passed or a stored part holds it, the record of the job's pass, as the file CI stores it as: kani-pass-<key>.txt
+      --reuse-parts           With --pass-record, first read the stored parts of the job's key (artifacts kani-part-<key>, read with gh) and verify only the shard's harnesses no part records as passed
       --github-output <FILE>  With --plan, append the workflow's outputs to FILE (`$GITHUB_OUTPUT`): the matrix and whether it holds a job
       --pin                   Print the pinned Kani release and exit, verifying nothing
       --wait-host <SECS>      When the host refuses this command, wait up to SECS for it to admit it, asking again every 10 s, instead of failing at once; at the bound the command fails with the last refusal
@@ -692,7 +700,8 @@ Options:
       --shard <K/N>           Verify the K-th of N parts of the crate's harnesses: of Kani's list of them, sorted by path, every N-th from the K-th, so the N parts take each harness once
       --plan                  Print the jobs CI's matrix runs, one per crate the run would verify or per shard of a crate split into shards, and exit, verifying nothing
       --skip-passed           With --plan, leave out each job whose pass a run of this repository stored (an artifact named by the job's key, read with gh), printing the run that proved it
-      --pass-record <DIR>     With --shard, when the harnesses judged are exactly the shard's and all passed, write the record of the job's pass to DIR, as the file CI stores it as: kani-pass-<key>.txt
+      --pass-record <DIR>     With --shard, write to DIR the record of each harness that passes, as it passes (kani-part-<key>.txt), and, when every harness of the shard passed or a stored part holds it, the record of the job's pass, as the file CI stores it as: kani-pass-<key>.txt
+      --reuse-parts           With --pass-record, first read the stored parts of the job's key (artifacts kani-part-<key>, read with gh) and verify only the shard's harnesses no part records as passed
       --github-output <FILE>  With --plan, append the workflow's outputs to FILE (`$GITHUB_OUTPUT`): the matrix and whether it holds a job
       --pin                   Print the pinned Kani release and exit, verifying nothing
       --wait-host <SECS>      When the host refuses this command, wait up to SECS for it to admit it, asking again every 10 s, instead of failing at once; at the bound the command fails with the last refusal

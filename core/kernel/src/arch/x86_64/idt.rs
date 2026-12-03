@@ -598,7 +598,7 @@ pub(super) unsafe extern "C" fn common_exception_handler(
             let reason = syscall::EXIT_FAULT_BASE.saturating_add(vector);
 
             // Terminal fault (no handler bound, or a Kill outcome: the handler
-            // replied KILL or the episode was cancelled; see docs/fault-handling.md
+            // replied KILL or its side cancelled the episode; see docs/fault-handling.md
             // § Delivery, Resume, and Kill): record it on the faulting thread's
             // address space before the `Exited` commit, so a holder that reads
             // the thread `Exited` also reads the space ended

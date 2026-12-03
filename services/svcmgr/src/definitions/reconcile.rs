@@ -27,6 +27,12 @@
 //!    to bind. svcmgr cannot restart what it has no recipe for; this
 //!    is a configuration error.
 //!
+//! The serial clients, the recipes that write the console through the serial
+//! driver, launch after every other recipe, once svcmgr's wait for the log
+//! sink's signal that its console writers are open ends
+//! (`svcmgr_defs::serial_clients`): [`reconcile_and_launch`] returns them as
+//! [`Deferred`], and the main loop launches them ([`launch_deferred`]).
+//!
 //! After reconciliation the supervision loop runs unchanged.
 
 use std::os::seraph::log;
@@ -34,6 +40,7 @@ use std::os::seraph::log;
 use super::parse::parse;
 use super::{Definition, NamespaceShape, RestartPolicy, SERVICES_DIR, launch, shutdown_actuator};
 use svcmgr_defs::DeathTag;
+use svcmgr_defs::serial_clients::SinkOpenWait;
 use svcmgr_endowment::SubstrateObserver;
 
 use crate::config::IndexedDir;
@@ -192,7 +199,9 @@ fn is_recipe_name(name: &str) -> bool
 ///
 /// A supervised service that dies during its bootstrap rounds has its death
 /// routed before the next recipe is launched; [`Reconciled`] reports whether
-/// such a death was unrecoverable.
+/// such a death was unrecoverable. The serial clients are not launched here
+/// when svcmgr has the Notification the log sink signals: they are returned
+/// as [`Deferred`], `None` when there are none.
 ///
 /// # Errors
 /// vfsd's exit reason when it is dead before or during the scan.
@@ -201,7 +210,7 @@ pub fn reconcile_and_launch(
     table: &mut ServiceTable,
     ctx: &RestartCtx,
     registry: &mut registry::Registry,
-) -> Result<Reconciled, u64>
+) -> Result<(Reconciled, Option<Deferred>), u64>
 {
     let server_death = |pending: &[PendingRegistration]| -> Result<(), u64> {
         endowed_servers::death(pending, endowed_servers::VFSD, ctx.ipc_buf).map_or(Ok(()), Err)
@@ -223,7 +232,7 @@ pub fn reconcile_and_launch(
             // Still report pending-without-def errors so an index that is
             // missing or refused does not silently swallow them.
             report_orphans(pending);
-            return Ok(Reconciled::Running);
+            return Ok((Reconciled::Running, None));
         }
     };
     dir.report_unnamed();
@@ -268,7 +277,7 @@ pub fn reconcile_and_launch(
     {
         log!(warn: "{SERVICES_DIR}: no memory to parse {} recipes", entries.len());
         release_unsupervised(pending, "no memory for the recipes");
-        return Ok(Reconciled::Running);
+        return Ok((Reconciled::Running, None));
     };
     svcmgr_defs::launch_order(&mut defs, |def| {
         log!(
@@ -276,6 +285,17 @@ pub fn reconcile_and_launch(
             def.name
         );
     });
+    // The serial clients launch after every other recipe, once the log sink
+    // has opened its console writers (`svcmgr_defs::serial_clients`); with no
+    // Notification for the log sink to signal, none waits.
+    let deferred_from = if ctx.sink_open_notification == 0
+    {
+        defs.len()
+    }
+    else
+    {
+        svcmgr_defs::serial_clients::defer_serial_clients(&mut defs)
+    };
 
     // One entropy-authority holder, the first declaration in launch order;
     // any later one is a configuration error, launched without the cap.
@@ -296,6 +316,72 @@ pub fn reconcile_and_launch(
     // One actuator, the first declaration in launch order; any later one is
     // a configuration error, launched as an ordinary service.
     let actuator = shutdown_actuator(&defs);
+    let reconciled = launch_defs(
+        defs.get(..deferred_from).unwrap_or_default(),
+        actuator,
+        pending,
+        table,
+        ctx,
+        registry,
+    );
+    report_orphans(pending);
+    let deferred = (deferred_from < defs.len()).then(|| Deferred {
+        defs,
+        from: deferred_from,
+        actuator,
+        wait: SinkOpenWait::new(crate::now_ns()),
+    });
+    Ok((reconciled, deferred))
+}
+
+/// The serial clients a reconciliation leaves to launch once the log sink has
+/// opened its console writers (`svcmgr_defs::serial_clients`): the parsed
+/// recipes in launch order, those from `from` on not yet launched.
+pub struct Deferred
+{
+    defs: Vec<Definition>,
+    from: usize,
+    /// The index in `defs` of the recognised shutdown actuator.
+    actuator: Option<usize>,
+    /// svcmgr's wait for the log sink's signal, which its main loop polls.
+    pub wait: SinkOpenWait,
+}
+
+/// Launch the serial clients `deferred` holds, once svcmgr's wait for the log
+/// sink's signal has ended, as the reconciliation launches the recipes before
+/// them ([`launch_defs`]).
+pub fn launch_deferred(
+    deferred: &Deferred,
+    pending: &mut [PendingRegistration],
+    table: &mut ServiceTable,
+    ctx: &RestartCtx,
+    registry: &mut registry::Registry,
+) -> Reconciled
+{
+    launch_defs(
+        deferred.defs.get(deferred.from..).unwrap_or_default(),
+        deferred.actuator.and_then(|a| a.checked_sub(deferred.from)),
+        pending,
+        table,
+        ctx,
+        registry,
+    )
+}
+
+/// Route each of `defs`, in order, to the bind-only or launch path
+/// ([`handle_definition`]), `actuator` being the index among them of the
+/// recognised shutdown actuator, which is recorded once its entry lands; a
+/// later declaration of one is logged and ignored. Reports whether a death
+/// routed meanwhile was unrecoverable.
+fn launch_defs(
+    defs: &[Definition],
+    actuator: Option<usize>,
+    pending: &mut [PendingRegistration],
+    table: &mut ServiceTable,
+    ctx: &RestartCtx,
+    registry: &mut registry::Registry,
+) -> Reconciled
+{
     let mut reconciled = Reconciled::Running;
     for (i, def) in defs.iter().enumerate()
     {
@@ -324,8 +410,7 @@ pub fn reconcile_and_launch(
         }
     }
 
-    report_orphans(pending);
-    Ok(reconciled)
+    reconciled
 }
 
 /// Read and parse the recipe file of each of `entries`, `.svc` file names

@@ -23,6 +23,12 @@ process-abi = { path = "../../../abi/process-abi" }
 svc-grammar = { path = "../../../shared/svc-grammar" }
 syscall-abi = { path = "../../../abi/syscall" }
 
+# `logd_codec::handover`'s call bound and release retry budget, from which the
+# bound on the wait for the log sink's open signal is derived
+# (`serial_clients::SINK_OPEN_BOUND_MS`), and `logd_codec::sink_open`'s bit
+# that signal carries (`serial_clients::writers_open`).
+logd-codec = { path = "../../logd/codec" }
+
 [dev-dependencies]
 # The model of the kernel's death queue and the drain svcmgr's main loop makes,
 # for the death-resync tests.

@@ -110,7 +110,8 @@ boot-protocol/
 ├── README.md
 ├── fuzz/boot-protocol/  # the fuzz target's checked-in inputs (docs/testing.md § Fuzzing)
 └── src/
-    ├── lib.rs           # BootInfo and its types, BOOT_PROTOCOL_VERSION, MAX_CPUS, the
+    ├── lib.rs           # BootInfo and its types, BOOT_PROTOCOL_VERSION, MAX_CPUS, NumaInfo and
+    │                    #   MAX_NUMA_*, the
     │                    #   KernelMmio and HART_CAP_* facts, KASLR_* flags, BootDevice; the
     │                    #   framebuffer record's proof harnesses (docs/testing.md § Bounded
     │                    #   verification)

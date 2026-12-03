@@ -275,11 +275,13 @@ pub enum IpcThreadState
     /// Distinct from [`Self::BlockedOnReply`] because resume semantics differ:
     /// a fault-blocked thread resumes by re-executing its faulting instruction
     /// (or continuing from a handler-modified PC), not by returning a syscall
-    /// value. Cancellation returns no `Interrupted`: it kills the thread, or,
-    /// for the fault of a restartable syscall's user copy, fails that syscall
-    /// with `InvalidAddress`, or, for an upcall delivery, drops the upcall and
-    /// resumes the thread. The disposition is carried in
-    /// `ThreadControlBlock::fault_outcome`. See `docs/fault-handling.md`.
+    /// value. Cancellation returns no `Interrupted`. A stop's cancellation
+    /// delivers the fault again when the thread next runs. A cancellation from
+    /// the handler's side kills the thread, or, for the fault of a restartable
+    /// syscall's user copy, fails that syscall with `InvalidAddress`, or, for an
+    /// upcall delivery, drops the upcall and resumes the thread. The
+    /// disposition is carried in `ThreadControlBlock::fault_outcome`. See
+    /// `docs/fault-handling.md`.
     BlockedOnFault,
     /// Blocked waiting for a notification bitmask to become non-zero.
     BlockedOnNotification,
@@ -570,11 +572,11 @@ impl ParkKind
     }
 }
 
-/// Stamp a cancelled (torn-down) park episode: a fault episode gets an
+/// Stamp a park episode a cancellation from the handler's side ended (a later
+/// receive of the server released the caller): a fault episode gets an
 /// explicit `FAULT_OUTCOME_KILL` plus the episode stamp (its disposition
-/// lives in `fault_outcome`); a call episode gets
-/// [`PARK_DISPOSITION_INTERRUPTED`] so the stopped caller's restart resumes
-/// via the error path.
+/// lives in `fault_outcome`), so the fault is unhandled; a call episode gets
+/// [`PARK_DISPOSITION_INTERRUPTED`] so the caller resumes via the error path.
 ///
 /// # Safety
 /// Same exclusive-claim contract as [`stamp_park_deposit`].
@@ -587,6 +589,31 @@ pub unsafe fn stamp_cancelled_deposit(tcb: *mut ThreadControlBlock, kind: ParkKi
             tcb,
             kind,
             crate::ipc::fault::FAULT_OUTCOME_KILL,
+            PARK_DISPOSITION_INTERRUPTED,
+        );
+    }
+}
+
+/// Stamp a park episode its own thread's side ended before any reply: a stop's
+/// cancel, a park commit refused (a stop, or a stray coalesced wake), or a
+/// receive's rebind refused because the caller is stopped or dying. A fault
+/// episode gets `FAULT_OUTCOME_REDELIVER` plus the episode stamp, so the
+/// fault, or the upcall, is delivered again under the binding current when the
+/// thread next runs (docs/fault-handling.md § Delivery, Resume, and Kill); a
+/// call episode gets [`PARK_DISPOSITION_INTERRUPTED`] so the caller resumes
+/// via the error path. A thread that dies instead never reads either.
+///
+/// # Safety
+/// Same exclusive-claim contract as [`stamp_park_deposit`].
+#[inline]
+pub unsafe fn stamp_stopped_deposit(tcb: *mut ThreadControlBlock, kind: ParkKind)
+{
+    // SAFETY: the caller's exclusive-claim contract is this callee's.
+    unsafe {
+        stamp_ended_deposit(
+            tcb,
+            kind,
+            crate::ipc::fault::FAULT_OUTCOME_REDELIVER,
             PARK_DISPOSITION_INTERRUPTED,
         );
     }
@@ -1090,8 +1117,10 @@ pub struct ThreadControlBlock
     /// with the binding read that opens a delivery (under `sched_lock`), and by
     /// the single wake-claim winner: `RESUME`, `DECLINED`, `FORWARDED`,
     /// `REDIRECTED`, or `REDIRECT_REFUSED` by a genuine reply,
-    /// `KILL` by handler-thread destruction or cancellation, `REDELIVER` by a
-    /// binding change, `NO_RECEIVER` by the endpoint's drain
+    /// `KILL` by handler-thread destruction or a later receive of the
+    /// handler, `REDELIVER` by a binding change or by a stop (or a park commit
+    /// or rebind refused for the stopped thread), `NO_RECEIVER` by the
+    /// endpoint's drain
     /// (`ipc::endpoint::release_waiters`, through [`stamp_no_receiver_deposit`])
     /// when no Receive-right capability on it is left, so
     /// resume-vs-cancellation is unambiguous. See `docs/fault-handling.md`.
@@ -1121,9 +1150,11 @@ pub struct ThreadControlBlock
     /// last Receive-right capability goes and at the endpoint's dealloc), which
     /// the park's commit orders after the write; the claimants transition a
     /// dequeued fault sender to `BlockedOnFault` (rather than `BlockedOnReply`)
-    /// or mark the [`fault_outcome`](Self::fault_outcome) `KILL`, or
-    /// `NO_RECEIVER` for the drain (the bare-field exception
-    /// of docs/coding-standards.md § Concurrency).
+    /// or stamp the [`fault_outcome`](Self::fault_outcome): the reply's
+    /// outcome for a reply, `KILL` for handler-thread destruction or a later
+    /// receive of the handler, `REDELIVER` for a stop's unlink or CAS, and
+    /// `NO_RECEIVER` for the drain (the bare-field exception of
+    /// docs/coding-standards.md § Concurrency).
     pub in_fault_delivery: bool,
 
     /// The class index of the delivery [`in_fault_delivery`](Self::in_fault_delivery)

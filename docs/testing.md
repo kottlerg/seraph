@@ -459,6 +459,13 @@ sources and a restart of the input driver in one boot (command reference:
    the same echo and child output, which a terminal still holding the dead
    driver never shows.
 
+Once the rounds pass, the host checks the boot's serial log: init-logd's
+window, up to its `handover complete` line, holds whole console lines only,
+and svcmgr launched the terminal on logd's signal that its console writers are
+open, not on the wait's bound
+([svcmgr service definitions](../services/svcmgr/docs/service-definitions.md#serial-clients)
+§ Serial clients).
+
 Unlike the other harnesses the verdict is computed by the host (the terminal
 cannot know the expected sequence), and the host kills QEMU on success. The
 driver carries no test hooks — injection happens at the hardware boundary, so
@@ -1101,7 +1108,7 @@ device cell of the local and release host runs (Coverage tiers below).
 
 Every verifier of [signing.md](signing.md) § Which Stage Verifies What refuses an object that
 does not verify, and a refusal path no boot takes is not shown to work. `cargo xtask test signing
-[--arch] [--release]` (both arches) boots the current sysroot eight times from disk images that
+[--arch] [--release]` (both arches) boots the current sysroot ten times from disk images that
 carry objects no build makes, written in place of the sysroot's files at pack time, so the
 sysroot itself is never changed:
 
@@ -1109,11 +1116,19 @@ sysroot itself is never changed:
    `Failed(BodyHash)`.
 2. `bundle`: the bundle's `/services/drivers/virtio-blk` entry with a body byte flipped. The
    bootloader refuses it, `Failed(BodyHash)`.
-3. `policy-missing`: the bundle without its boot-time policy entry, `/config/boot/policy.conf`.
-   The bootloader refuses the bundle, naming the entry it lacks.
-4. `revoked`: a bootloader built under the build's trust store with the signing key revoked. It
+3. `bundle-added`: the bundle with `/services/drivers/serial` added, validly signed under its
+   install path in the driver and boot-module roles as a boot-bundle driver is, the bundle's index
+   as it was, which does not name it. The bootloader refuses the bundle before it verifies that
+   entry.
+4. `bundle-mixed`: the bundle's `/services/drivers/virtio-blk` entry validly signed, in the same
+   roles and under the same name, over its body with one byte appended, the bundle's index as it
+   was. The bootloader refuses the entry, whose body is not the one the index names.
+5. `policy-missing`: the bundle without its boot-time policy entry, `/config/boot/policy.conf`.
+   The bundle's index is signed again without that line. The bootloader refuses the bundle, naming
+   the entry it lacks.
+6. `revoked`: a bootloader built under the build's trust store with the signing key revoked. It
    refuses the kernel, `Failed(Revoked)`.
-5. `rootfs`: `/services/timed` with a body byte flipped, `/services/pwrmgr` signed with the data
+7. `rootfs`: `/services/timed` with a body byte flipped, `/services/pwrmgr` signed with the data
    role alone, and `/services/crashd` signed by a key no anchor holds. procmgr refuses each
    (`Failed(BodyHash)`, `Failed(Role)`, `Untrusted`) and svcmgr reports each refused launch.
    The kernel and `/programs/terminal` each carry a record of that key before their own, which
@@ -1131,7 +1146,7 @@ sysroot itself is never changed:
    `/config/devmgr/platform/qemu-virt.platform` also has a body byte flipped: procmgr refuses
    devmgr's verified read of it, `Failed(BodyHash)`, and devmgr passes it over and adds no
    platform-table record.
-6. `configuration`: a bootloader built under the build's trust store with two more anchors, one
+8. `configuration`: a bootloader built under the build's trust store with two more anchors, one
    trusted for every role but configuration and one for configuration alone, and, in
    `/config/svcmgr/services/`, `timed.svc` with a body byte flipped, `pwrmgr.svc` unsigned,
    `crashd.svc` signed by the first anchor's key, and `oomd.svc` by the second's, which signs
@@ -1144,10 +1159,10 @@ sysroot itself is never changed:
    line; procmgr refuses the service `oomd.svc`'s anchor signs (`Failed(KeyUsage)`); svcmgr reports
    the file the index names but the directory lacks, and the file it does not name; the boot reaches
    the terminal's READY line.
-7. `policy-key`: the `configuration` boot's bootloader, and the bundle's policy entry signed in
+9. `policy-key`: the `configuration` boot's bootloader, and the bundle's policy entry signed in
    the configuration role by the key its store trusts for every role but configuration. The
    bootloader refuses the entry, `Failed(KeyUsage)`.
-8. `index`: the indexes of `/config/svcmgr/services/`, `/config/devmgr/classes/` and
+10. `index`: the indexes of `/config/svcmgr/services/`, `/config/devmgr/classes/` and
    `/services/drivers/` each with a body byte flipped. procmgr refuses each (`Failed(BodyHash)`),
    svcmgr reports that it read no recipe and configured no class, devmgr that it read no driver of
    the directory, and svcmgr reports every service init registered as one without a definition.
@@ -1573,8 +1588,10 @@ The `memhog` fixture (`memhog.svc`, `restart = on_failure`, `oom_stop = yes`) is
 `logd_reserve` phase has it fill memory while logd is killed and restarted. The `ci`, `burn-in` and
 `none` sets stage crashd, so the held-write path of that phase (a child's page fault crashd holds
 until oomd's stop frees memory), and the write part of the `memmgr_swap_commit` phase (a child's
-commitment past the draw room, its commit overruns held by crashd until write-out to swap opens
-memmgr's draw room), run in each of them. The `stopsrc` fixture (`stopsrc.svc`, `restart
+commitment past the draw room, served by memmgr's direct reclaim or held by crashd until write-out
+to swap opens memmgr's draw room, neither required), and the `memmgr_commit_lend` phase (the same
+commitment written with none of it resident at the floor, served by uncommitted chunks lent to the
+committed draws), run in each of them. The `stopsrc` fixture (`stopsrc.svc`, `restart
 = always`, `stop_source = program`) is in both sets: svctest's `svcmgr_stop_service` phase reads
 that svcmgr lists it, beside sessiond, as a stop source of the program class and that a job it
 started ends with it, and its `oom_policy` phase has it start a job that oomd stops before memhog.
@@ -1603,7 +1620,7 @@ CI matrix cells follow these rules per boot. The `usertest` cell boots `usertest
 present), `cargo xtask test --cell usertest --lanes 3` runs the cell's cases in three lanes side by
 side, each lane on its own copy of the checkout and its cases one after another in the registry's
 order ([xtask/README.md § Cells](../xtask/README.md#cells)): the `terminal` case's boot, the
-`signing` case's eight boots, the `dma-confinement` case's two boots, the `rollback` case's three
+`signing` case's ten boots, the `dma-confinement` case's two boots, the `rollback` case's three
 boots, the `enrolment` case's six boots, the `secureboot` case's four boots, the `wedge` case's
 boots (two on x86_64, four on riscv64), on x86_64 the `vmgenid` case's save/restore boot pair, the
 `storage-roles` case's five boots, and the `shutdown` case's boots, nine on x86_64 (the reboot, the
@@ -2714,23 +2731,27 @@ takes the crates the change can affect, `--since` the base the `select` job foun
 before the run's whose `master` run passed, or has not finished with no newer red or cancelled one
 ([conventions.md](conventions.md#ci-gating) § CI Gating): a crate that holds a harness and whose own
 package, a workspace package in its dependency closure (Markdown aside), or a file those read, the
-change touches, and every such crate when the change touches an input of every proof (the workspace
-manifest and lock file, Cargo's configuration, the toolchain pin, the command's own source, which
-holds the Kani pin, the arguments and the judge, and `kani.yml`, whose `prove` job runs the command
-and stores its pass, Stored passes below). A change to `build-test.yml`, which calls the jobs, also
-selects the crate with the fewest harnesses, whose jobs run past any stored pass, so the call is
-exercised. On a push to `master` the plan runs the same selection from the newest commit whose
-`master` run passed, so a harness a red or cancelled `master` run left unproven stays owed until a
-run proves it. A dispatch of `build-test.yml` selects from its `kani-since` input, and `burnin.yml`
-and a dispatch without that input select every crate. The plan gives one `prove` job to each crate
-it selects, or to each shard of a crate split below, and none to a crate it does not select: a run
-that selects none runs no `prove` job and says so in a notice. The `kani-result` job runs in every
-run and judges them: it fails when the plan failed, or a `prove` job failed, ran past its timeout or
-was cancelled, so it can be a required check, which a matrix job that runs only when owed cannot be.
-A pull request is gated on the proofs of the crates its change can affect. Burn-in runs every job of
-the whole set that no stored pass covers, and the release host runs prove the whole set past every
-stored pass (§ Coverage tiers; [conventions.md](conventions.md#release-production) § Release
-Production), so a change the selection or a key missed is found before a tag.
+change touches, and every such crate when the change touches an input of every proof (Cargo's
+configuration, the toolchain pin, the command's own source, which holds the Kani pin, the arguments
+and the judge, and `kani.yml`, whose `prove` job runs the command and stores its pass, Stored passes
+below). The workspace manifest and lock file count by each crate's share of them: a change to one
+selects the crates whose share it changes (a lock entry their builds resolve, or a line of the
+manifest other than its member lists), and the crates a source of whose closure reads the file
+(`include!`, `include_str!`, `include_bytes!` or `#[path]`), which take it whole, and no other. A
+change to `build-test.yml`, which calls the jobs, also selects the crate with the fewest harnesses,
+whose jobs run past any stored pass, so the call is exercised. On a push to `master` the plan runs
+the same selection from the newest commit whose `master` run passed, so a harness a red or cancelled
+`master` run left unproven stays owed until a run proves it. A dispatch of `build-test.yml` selects
+from its `kani-since` input, and `burnin.yml` and a dispatch without that input select every crate.
+The plan gives one `prove` job to each crate it selects, or to each shard of a crate split below,
+and none to a crate it does not select: a run that selects none runs no `prove` job and says so in a
+notice. The `kani-result` job runs in every run and judges them: it fails when the plan failed, or a
+`prove` job failed, ran past its timeout or was cancelled, so it can be a required check, which a
+matrix job that runs only when owed cannot be. A pull request is gated on the proofs of the crates
+its change can affect. Burn-in runs every job of the whole set that no stored pass covers, and the
+release host runs prove the whole set past every stored pass (§ Coverage tiers;
+[conventions.md](conventions.md#release-production) § Release Production), so a change the selection
+or a key missed is found before a tag.
 
 **Shards.** A crate whose harnesses' verification times sum to more than about 10 minutes on CI's
 runner is proved in several jobs, its shards: the fewest that keep each shard's sum under about 600
@@ -2752,30 +2773,45 @@ which the run holds to the pin), the arguments `cargo kani` runs with (the time 
 the memory limit, and the path and content of each input of the crate's verification: each tracked
 file whose change selects the crate (Where the proofs run above, by the same test the selection
 applies, which a host test checks file by file over the tree), so the workspace manifest, lock file,
-Cargo configuration and toolchain pin, the command's own source and `kani.yml` among them. A `prove`
-job in which every harness of its shard ran and passed, and no other, writes the key's record
-(`cargo xtask kani --pass-record`) and uploads it as the workflow artifact `kani-pass-<key>`, whose
-content gives the key's fields, the run, its head and each harness's time to whoever audits the
-pass; a job that failed, ran past a limit or its timeout, or was cancelled stores nothing, and one
-that judged other harnesses than its shard's fails. The plan (`--skip-passed`) asks GitHub for the
-artifacts of exactly that name, one request a job, and takes a pass only from one that has not
-expired and that a run of this repository made, its head repository the repository itself: a fork's
-run, which can upload an artifact of any name, never counts. A job a pass covers runs no `prove`
-job, and the plan's log names its pass and the run that proved it. A pass is found by its name from
-any run, so every CI run respects the stored passes: a pull request's, a push to `master`, burn-in
-on a tag, and a dispatch. The `kani-prove-all` input of a dispatch of `build-test.yml` or
-`burnin.yml` proves every job the plan selects, stored passes or not. The jobs of the crate a change
-to `build-test.yml` selects for having the fewest harnesses (above) run whatever passes are stored,
-since that workflow is no input of the key.
+Cargo configuration and toolchain pin, the command's own source and `kani.yml` among them, the
+manifest and the lock file by the crate's share of them in place of their content, save one a source
+of the crate's closure reads, which enters whole
+([xtask/README.md](../xtask/README.md#cargo-xtask-kani) § `cargo xtask kani` says what a share
+holds; a host test checks that the lock share holds every package Cargo resolves for the crate). A
+`prove` job in which every harness of its shard passed, in the job or in a stored part below, and no
+other ran, writes the key's record (`cargo xtask kani --pass-record`) and uploads it as the workflow
+artifact `kani-pass-<key>`, whose content gives the key's fields, the run, its head and each
+harness's time to whoever audits the pass; a job that failed, ran past a limit or its timeout, or
+was cancelled stores no pass, and one that judged other harnesses than its shard's fails. The plan
+(`--skip-passed`) asks GitHub for the artifacts of exactly that name, one request a job, and takes a
+pass only from one that has not expired and that a run of this repository made, its head repository
+the repository itself: a fork's run, which can upload an artifact of any name, never counts. A job a
+pass covers runs no `prove` job, and the plan's log names its pass and the run that proved it. A
+pass is found by its name from any run, so every CI run respects the stored passes: a pull
+request's, a push to `master`, burn-in on a tag, and a dispatch. The `kani-prove-all` input of a
+dispatch of `build-test.yml` or `burnin.yml` proves every job the plan selects, stored passes or
+not. The jobs of the crate a change to `build-test.yml` selects for having the fewest harnesses
+(above) run whatever passes are stored, since that workflow is no input of the key.
 
 A pass is kept 90 days, the longest GitHub keeps an artifact of a public repository, and a run that
 uses it does not store it again: each job in use is proved again once a quarter, when its pass
 expires. Expiry is the only way a pass is lost, and it costs a run, never a verdict.
 
+**Stored parts.** A `prove` job that failed or was cancelled, as a pull request's newer push cancels
+its older run, stores the harnesses that passed before it ended, as the artifact `kani-part-<key>`
+of its key: a harness is written once its outcome is final, so a proof stopped mid-way or one a
+timeout overturns is never stored. A later job with the same key (`--reuse-parts`, when the plan
+runs with `--skip-passed`) reads the newest five such parts, under the same trust rule as a pass,
+and proves only the harnesses of its shard that none holds; its pass, stored once every harness is
+covered, names each reused harness with the run that proved it, and its summary gives the counts of
+harnesses reused and proved. A part a job writes carries the harnesses it reused, so the newest part
+holds every harness of the key known to pass.
+
 **Trust boundary of a pass.** A stored pass is a claim by a workflow run of this repository, on any
 of its branches: anyone who can push a branch to the repository can store one, the trust that
 pushing a workflow already takes, and a fork's run cannot. What the key leaves out is outside the
-claim: the runner image, which `kani.yml` names by its label and not by its version. A file a
+claim: the runner image, which `kani.yml` names by its label and not by its version. A stored part
+is a claim of the same kind and trust, for the harnesses it names. A file a
 crate's build reads by a path the key cannot follow, through a build script or an `include!` of a
 computed path, would be outside it too: a host test fails when a package in the dependency closure
 of a crate that holds a harness has a build script or such an include, save one it lists with why

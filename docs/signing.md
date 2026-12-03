@@ -49,9 +49,10 @@ files of § Configuration with the index of each of their directories, the index
 directory (§ Configuration, Directory index), composes the ESP by copying
 the installed files, builds the trust store at the path § Signing names, and embeds it in the
 bootloader. The bootloader verifies the kernel and every bundle entry against that store, each entry
-under `/config/` but a platform table in the configuration role, refuses a bundle without the
-boot-time policy (§ Configuration), and hands the store to procmgr (§ Trust Store), which parses it
-and keeps it. procmgr verifies every image it creates against that store before it parses it (§
+under `/config/` but a platform table in the configuration role, refuses a bundle whose entries are
+not the ones its signed index names with their bodies (§ Which Stage Verifies What) or that lacks
+the boot-time policy (§ Configuration), and hands the store to procmgr (§ Trust Store), which parses
+it and keeps it. procmgr verifies every image it creates against that store before it parses it (§
 Verifier Discipline), under its creator's signature policy and the name the creator gives (§
 Signature Policy in procmgr), and verifies a data file in the data role, a configuration file in the
 configuration role, or a driver image in the driver role for a reader whose policy loads drivers, at
@@ -63,9 +64,11 @@ uses for its service recipes and device class files, read through each directory
 (§ Configuration). The override that
 § Signature Policy in procmgr describes is design intent, not yet implemented: no creator can hold
 it, so procmgr creates no process from an image that does not verify. `cargo xtask test signing`
-boots each refusal on both architectures: a tampered kernel, a tampered bundle entry, a revoked
-signing key, a bundle without its boot-time policy, and a policy signed by a key not trusted for the
-configuration role in the bootloader; a tampered service, one signed without a role its creator's
+boots each refusal on both architectures: a tampered kernel, a tampered bundle entry, a validly
+signed driver added to the bundle under a name its index does not hold, a bundle entry validly
+signed over a body other than its index line's, a revoked signing key, a bundle without its
+boot-time policy, and a policy signed by a key not trusted for the configuration role in the
+bootloader; a tampered service, one signed without a role its creator's
 policy admits and one signed by an untrusted key in procmgr, beside a kernel and a program whose
 untrusted record both verifiers skip; a drivers-directory driver whose declaration note is tampered
 with and one unsigned, each refused at devmgr's verified read of its declaration, and a drivers
@@ -131,6 +134,7 @@ trusted to execute as built.
 | **TOCTOU.** Change the bytes between verification and use. | The verifier reads the object once into memory no other process can write, verifies that copy, and the loader parses and loads only from it. | None. |
 | **Trust-store substitution.** Replace the roots the system trusts. | The built-in trust store is built into the bootloader; replacing it means replacing the bootloader. The enrolled store lies in a variable boot services alone reach, and changes only by a trust request that a key the store trusts signed in the enrolment role, or that someone at the console confirms after seeing each change (§ Trust Store). | Without Secure Boot, an attacker who can write the ESP replaces the bootloader and its roots: the chain is as strong as the ESP's integrity (§ Secure Boot). Someone at the console who confirms a request an attacker placed on the ESP enrols its roots. An attacker at the firmware's shell can delete the enrolled store, and its revocations with it. |
 | **Configuration tampering.** Change a policy-bearing configuration file (`/config/svcmgr/services/*.svc`) so a verified binary runs under altered policy. | Each policy-bearing file is signed in the configuration role, which no binary is accepted in, and its consumer has procmgr verify it before it parses it (§ Configuration). | None within the chain. |
+| **Bundle entry removal, addition or mixing.** Drop an entry from the unsigned bundle container, add a signed boot module to it (a driver devmgr would run from the bundle), or put back an entry of another signed bundle. | The bundle's signed index names `init` and every other entry with the SHA-512 of its body; the bootloader verifies the index before it parses a byte of it, refuses a bundle whose entries are not exactly the ones the index names before it verifies any other entry, and refuses an entry whose body is not the one its line holds (§ Which Stage Verifies What). | A whole other bundle with its own index, all signed at a security version the machine's floor admits, verifies, as an older configuration directory does (Configuration removal, addition or mixing, below). |
 | **Driver removal, addition or mixing.** Delete a driver from `/services/drivers/`, add a signed one beside the drivers it holds, or put back an older signed copy of one. | The directory's signed index names each driver it held at signing time with the SHA-512 of its body; devmgr reads only the drivers the index names, takes a driver's declaration only from a copy procmgr verified in the driver role under the entry's install path whose body is the one the index holds, creates the driver from that copy, and reports a named driver that is missing and a driver the index does not name (§ Configuration, Directory index; § Verifier Discipline). | A whole older directory with its older index, all signed at a security version the machine's floor admits, verifies, as an older configuration directory does (Configuration removal, addition or mixing, below). |
 | **Configuration removal, addition or mixing.** Delete a recipe from a configuration directory, add one beside the files it holds, or put back an older signed copy of one. | The directory's signed index names each file it held at signing time with the SHA-512 of its body; the consumer reads only the files the index names, refuses a body whose hash is not its line's, and reports a named file that is missing and a file the index does not name (§ Configuration). | A whole older directory with its older index, all signed at a security version the machine's floor admits, verifies: the floor rises only with a revoking release (§ Rollback Floor), so the configuration of any release since the last raise is accepted. An index whose freshness a TPM counter attests is [#1416](https://github.com/kottlerg/seraph/issues/1416). |
 
@@ -142,6 +146,7 @@ trusted to execute as built.
 |---|---|---|---|
 | Bootloader (PE) | Firmware, when Secure Boot is enabled | The firmware's db (§ Secure Boot) | Not applicable |
 | Kernel (`\EFI\seraph\kernel`) | Bootloader | The store the boot runs on: the one built into it merged with the enrolled one (§ Trust Store) | kernel, `kernel` |
+| The bundle's index, `/config/boot/bundle.index`, before any other entry | Bootloader | The same store | configuration, `/config/boot/bundle.index` |
 | The bundle entry `init` | Bootloader | The same store | init, `init` |
 | A bundle entry whose name lies under `/config/`, the boot-time configuration, a platform table excepted (§ Configuration) | Bootloader | The same store | configuration, its entry name: the file's install path |
 | Every other bundle entry | Bootloader | The same store | boot module, its entry name: the object's install path |
@@ -153,17 +158,33 @@ trusted to execute as built.
 | The index of a drivers directory (§ Configuration, Directory index) | procmgr, at devmgr's request (`procmgr_labels::READ_VERIFIED`) | The same store | configuration, `<directory>/index` |
 | A driver image the drivers directory's index names, whose declaration devmgr reads before it binds the driver ([driver-binding.md](driver-binding.md) § Driver Declarations) | procmgr, at devmgr's request (`procmgr_labels::READ_VERIFIED`), and again when devmgr creates the driver from that copy; devmgr compares the body's SHA-512, which the reply carries, with the index's | The same store | driver, its install path |
 
-The bundle container itself is not signed: the bootloader parses its header with the bounds-checking
-parser of [`abi/boot-protocol::bundle`](../abi/boot-protocol/src/bundle.rs) and verifies each entry
-under its entry name before it uses the entry. An entry other than `init` is named by its object's
-install path, which the entry-name field holds whole, up to `objsig::NAME_MAX` (256 bytes) like any
-signed name ([limits.md](limits.md) § Bootloader and boot ABIs), and the bootloader refuses any
-other entry name. An attacker who edits the header can drop an entry, which fails the boot when the
-entry is needed, or rename one, which its signed name refuses. It cannot reorder or duplicate
-entries to give two owners the same memory: the bootloader refuses a header whose entry bodies are
-not in ascending offset order, each starting at or past the page boundary after the one before it.
-Dropping the boot-time policy fails every boot: the bootloader refuses a bundle without it
-(§ Configuration).
+The bundle container itself is not signed; its set of entries is, by the bundle's index. The index
+is the entry `/config/boot/bundle.index` (`boot_protocol::bundle::INDEX_ENTRY_NAME`), in the format
+of a directory index (§ Configuration, Directory index) whose names are `init` and install paths
+(`objsig::index::Names::Bundle`): it names every other entry of the bundle with the SHA-512 of its
+body, and not itself. The bootloader parses the header with the bounds-checking parser of
+[`abi/boot-protocol::bundle`](../abi/boot-protocol/src/bundle.rs) and, before it uses any entry,
+checks the bundle in this order, each step only once the one before it has passed:
+
+1. The header alone: every entry name is `init` or an install path, which the entry-name field
+   holds whole, up to `objsig::NAME_MAX` (256 bytes) like any signed name
+   ([limits.md](limits.md) § Bootloader and boot ABIs); no name is held twice; the entry bodies are
+   in ascending offset order, each starting at or past the page boundary after the one before it,
+   so no two owners are given the same memory; and one entry is the index.
+2. The index, verified as the row above says; no byte of it is parsed before its signature
+   verifies.
+3. The set, on names alone: every entry but the index is named by the index, and every name of the
+   index is an entry's. No other entry is verified before the set matches.
+4. Each other entry, verified under its entry name as the rows above say, its body's SHA-512 the one
+   its index line holds.
+
+Any refusal fails the boot, naming the entry. An attacker who edits the header or the bodies can
+therefore neither add an entry, though it is signed for its name and the boot-module role, nor drop,
+rename or duplicate one, nor put an entry of another signed bundle in place of one; a whole other
+signed bundle with its own index verifies (§ Threat Model). The index is not handed to the kernel as
+a module ([boot-flow.md](../core/boot/docs/boot-flow.md) § Step 4: Parse Bundle). Dropping the
+boot-time policy fails every boot: the index names it, and the bootloader refuses a bundle without
+it (§ Configuration).
 
 ---
 
@@ -329,10 +350,10 @@ ML-DSA-65 half about 0.13 ms on x86_64 under KVM, which runs the code at the spe
 CPU, and about 6.6 to 7.2 ms and 0.7 to 0.8 ms on riscv64 under QEMU's TCG emulation: the
 ML-DSA-65 half is the cheaper on both. The SHA-512 of the body, which every verification adds,
 runs at about 600 MB/s on x86_64 and 120 to 170 MB/s on riscv64. A boot of the default image
-verifies ten objects (the kernel and the bundle's entries) and the signer's certificate once
-(§ Verification), in about 16 to 18 ms on x86_64 and 100 to 120 ms on riscv64, the hashes
-included. A verification with an empty certificate cache, the deepest, uses under 11 KiB of
-stack, against the 128 KiB of firmware stack the bootloader runs on
+verifies twelve objects (the kernel, and the bundle's index and its ten other entries) and the
+signer's certificate once (§ Verification); ten objects took about 16 to 18 ms on x86_64 and 100 to
+120 ms on riscv64, the hashes included. A verification with an empty certificate cache, the
+deepest, uses under 11 KiB of stack, against the 128 KiB of firmware stack the bootloader runs on
 ([core/boot/docs/uefi-environment.md](../core/boot/docs/uefi-environment.md) § Stack). The
 figures were measured in the debug and the release build, which differ by little here, at
 4 vCPUs beside no other QEMU; the riscv64 figures are the emulator's, and no rule bounds the cost.
@@ -742,8 +763,9 @@ and acts on it with authority. Each is signed, and verified by its consumer befo
 | `/services/drivers/index` and, in a test image, `/tests/drivers/index`, the drivers directories' indexes | devmgr | configuration, as a directory index (below); each driver image it names is signed in the driver role |
 | `/config/vfsd/storage.conf`, the storage statement | vfsd, through procmgr's verified read | configuration, under its install path; no index, since its removal withdraws the roles it gives and grants none ([storage.md](storage.md) § GPT Role-GUID Discovery) |
 
-No guest reads the other files under `config/`, so none is signed: the bundle lists, which xtask
-reads when it packs, and the recipe and class sources of `/config/svcmgr/debug/`,
+No guest reads the other files under `config/`, so none is signed but the bundle's index,
+`/config/boot/bundle.index`, which the bootloader reads (§ Which Stage Verifies What): the bundle
+lists, which xtask reads when it packs, and the recipe and class sources of `/config/svcmgr/debug/`,
 `/config/svcmgr/tests/` and `/config/devmgr/tests/`, which a pack that stages them copies into
 the two indexed directories, where it signs them.
 
@@ -761,14 +783,15 @@ trusted for configuration alone supplies none. All boot-time policy is one file,
 [`shared/boot-policy`](../shared/boot-policy/README.md) defines; its one key is `dma-confinement`
 ([device-management.md](device-management.md) § DMA Safety Model). init forwards it to devmgr with
 the other boot modules outside its bootstrap set, and devmgr reads it before the first driver
-starts. The bundle container is not signed, so a requirement that held only while its file was
-present would be turned off by deleting the entry. Every bundle therefore carries the policy, each
-key at its default written out; the bootloader refuses a bundle with no policy entry or with two
-(`BootError::InvalidBundle`); xtask refuses to pack a bundle without it, or with a policy
-`boot-policy` refuses; and a consumer handed no policy, or one that does not parse, applies every
-requirement. An older validly signed policy still verifies, as an older signed configuration file
-does (§ Threat Model, Configuration removal, addition or mixing); a policy whose freshness a TPM
-counter attests is [#1416](https://github.com/kottlerg/seraph/issues/1416).
+starts. A requirement that held only while its file was present would be turned off by a bundle
+without the entry. Every bundle therefore carries the policy, each key at its default written out;
+the bootloader refuses a bundle without it (`BootError::InvalidBundle`), so a bundle whose signed
+index omits it fails too, and a bundle that lacks an entry its index names (§ Which Stage Verifies
+What); xtask refuses to pack a bundle without it, or with a policy `boot-policy` refuses; and a
+consumer handed no policy, or one that does not parse, applies every requirement. An older validly
+signed policy still verifies, as an older signed configuration file does (§ Threat Model,
+Configuration removal, addition or mixing); a policy whose freshness a TPM counter attests is
+[#1416](https://github.com/kottlerg/seraph/issues/1416).
 
 **Directory index.** A per-file signature does not show that a file was removed: a consumer that
 lists a directory starts a system without the recipe an attacker deleted, and one that binds the
@@ -928,7 +951,12 @@ index of each drivers directory (`DRIVER_TREES` in `xtask/src/signing/mod.rs`:
 `/services/drivers/` and `/tests/drivers/`) whose index the image it composes holds, naming each
 driver image of the directory that image holds (a test driver only in a test image) with the
 SHA-512 of its signed body, and signs it with the configuration role under `<directory>/index`; a
-subdirectory, or a file that is not an ELF image, fails the pack. Every path that
+subdirectory, or a file that is not an ELF image, fails the pack. The pack writes, after every
+other object is signed, the bundle's index, `/config/boot/bundle.index` (§ Which Stage Verifies
+What), naming `init` and each install path the bundle list of the harness whose bundle it composes
+names, each with the SHA-512 of the signed body of the installed object, and signs it with the
+configuration role under its install path; the compose appends it to the bundle as its last entry,
+and no bundle list may name it. Every path that
 stages a file into a configuration directory (`mkdisk --repack-only`, the debug stub, the harness
 test cases) stages it before the pack, so the pack signs it and names it in the index. The ESP is
 composed by copying installed files and signs nothing, so each object on it, each bundle entry

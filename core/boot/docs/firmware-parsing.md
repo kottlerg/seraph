@@ -1,7 +1,7 @@
 # Firmware Parsing
 
 The bootloader performs narrow, targeted firmware parsing to populate
-five parts of `BootInfo`:
+six parts of `BootInfo`:
 
 1. `cpu_count` / `bsp_id` / `cpu_ids` — the CPU topology handed to the
    kernel for SMP bring-up.
@@ -29,6 +29,12 @@ five parts of `BootInfo`:
 5. `vmgenid_paddr` — the VM Generation ID GUID address from the QEMU
    VMGENID SSDT scan, run wherever an RSDP is present (only x86-64 QEMU
    wires the device today); zero when absent.
+6. `numa` — the NUMA topology handed to the kernel: each CPU's node, each RAM range's node and
+   the distances between the nodes. It comes from the ACPI SRAT (with the MADT, which maps a
+   RINTC affinity's ACPI processor UID to its hart, and the SLIT when present) when an RSDP
+   exists, else from the device tree's `numa-node-id` properties and `/distance-map` (see
+   [acpi.md](acpi.md), [dtb.md](dtb.md) and [boot-flow.md](boot-flow.md) step 5). A firmware
+   that names no topology gives all zero.
 
 The bootloader does **not** emit per-device capabilities, interrupt
 descriptors, PCI ECAM descriptors, or firmware-table read-only caps.
@@ -142,7 +148,7 @@ bootloader and devmgr read (RSDP, SDT header, XSDT, MADT and DMAR structure step
 the flattened device tree's header and token walk) in
 [shared/firmware-tables](../../../shared/firmware-tables/README.md), and the bootloader's own
 readings of them (CPU IDs, AIA, hart capabilities, the TPM and VMGENID scans, the aperture
-seeds, the memory-map check) in [core/boot/firmware](../firmware/README.md).
+seeds, the NUMA topology, the memory-map check) in [core/boot/firmware](../firmware/README.md).
 
 This document covers only the cross-parser coordination: dispatch
 (above), table bounds (above), aperture construction (below), and parsing-depth policy.

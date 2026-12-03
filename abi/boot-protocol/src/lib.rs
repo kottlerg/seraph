@@ -185,7 +185,12 @@ pub use layout::{collect_mmio_direct_map_regions, direct_map_ceiling, max_ram_ad
 ///     the base an earlier boot recorded, its size [`PSTORE_REGION_BYTES`], and
 ///     [`PSTORE_FRESH`] when no earlier boot's bytes can be in it; all zero when
 ///     the bootloader reserved none.
-pub const BOOT_PROTOCOL_VERSION: u32 = 26;
+/// v27: Added `numa` ([`NumaInfo`]), appended to `BootInfo`: the NUMA node
+///     of each CPU and of each RAM range, and the distances between the nodes,
+///     which the bootloader decodes from the ACPI SRAT and SLIT, or from the
+///     device tree's `numa-node-id` and `distance-map`; all zero when the
+///     firmware names no topology.
+pub const BOOT_PROTOCOL_VERSION: u32 = 27;
 
 // ── Memory map ───────────────────────────────────────────────────────────────
 
@@ -306,8 +311,9 @@ pub struct BootModule
     /// Name copied verbatim from the bundle entry header, NUL-padded to
     /// [`BOOT_MODULE_NAME_LEN`] bytes, or [`TRUST_STORE_MODULE`]. The
     /// bundle's entry named `"init"` is consumed by the bootloader as the
-    /// userspace init image and does not appear here; every other entry is
-    /// exposed as a `BootModule`.
+    /// userspace init image, and the bundle's signed index
+    /// ([`bundle::INDEX_ENTRY_NAME`]) by its verification; neither appears
+    /// here, and every other entry is exposed as a `BootModule`.
     pub name: [u8; BOOT_MODULE_NAME_LEN],
     /// Physical base address of the module data.
     pub physical_base: u64,
@@ -399,6 +405,19 @@ pub const INIT_MAX_SEGMENTS: usize = 8;
 /// Producers MUST cap `cpu_count` at this value and diagnose truncation;
 /// consumers may assume `cpu_count <= MAX_CPUS`.
 pub const MAX_CPUS: usize = 8192;
+
+/// Maximum number of NUMA nodes a `BootInfo` names ([`NumaInfo`]): a sanity
+/// ceiling, above any shipping machine (an eight-socket part split four ways
+/// per socket has 32 nodes, and memory-only nodes add a few more) with
+/// headroom. It bounds the node distance matrix, `node_count` squared bytes.
+/// A producer whose firmware names more nodes hands the kernel none.
+pub const MAX_NUMA_NODES: usize = 256;
+
+/// Maximum number of RAM ranges a [`NumaInfo`] lists: a sanity ceiling, four
+/// for each of [`MAX_NUMA_NODES`] (firmware lists a node's RAM as one range,
+/// or a few split by holes). A producer whose firmware lists more hands the
+/// kernel no topology.
+pub const MAX_NUMA_RANGES: usize = 1024;
 
 /// [`InitImage::flags`] bit 0: init is a position-independent executable
 /// (`ET_DYN`). The kernel chooses a load bias, applies the image's
@@ -1322,9 +1341,9 @@ pub struct BootInfo
     /// segment array so the kernel can map init without an ELF parser.
     pub init_image: InitImage,
 
-    /// Additional boot modules: the bundle's entries other than `init`
-    /// (ELF images for early services, and data entries), then the
-    /// [`TRUST_STORE_MODULE`]; see the [`bundle`] module for the wire
+    /// Additional boot modules: the bundle's entries other than `init` and
+    /// the signed index (ELF images for early services, and data entries),
+    /// then the [`TRUST_STORE_MODULE`]; see the [`bundle`] module for the wire
     /// format and the `init` entry name special-cased by the bootloader.
     pub modules: ModuleSlice,
 
@@ -1496,11 +1515,94 @@ pub struct BootInfo
     /// ([`PstoreRegion::check`]); a region that fails is left unused, as
     /// `Loaded` memory, and the boot goes on without one.
     pub pstore: PstoreRegion,
+
+    // ── NUMA topology (added in protocol version 27) ──────────────────────────
+    /// The machine's NUMA topology ([`NumaInfo`]): each CPU's node, each RAM
+    /// range's node, and the distances between the nodes, in pages of their
+    /// own (a bootloader reclaim range); all zero when the firmware names no
+    /// topology. The kernel checks its shape at Phase 4 and takes a block that
+    /// fails the check as no topology.
+    pub numa: NumaInfo,
 }
 
 // Hard size budget: the bootloader writes `BootInfo` into one page, and the
 // kernel validates and reads it there.
 const _: () = assert!(core::mem::size_of::<BootInfo>() <= 4096);
+
+// ── NUMA topology (protocol version 27) ────────────────────────────────────────
+
+/// The relative distance of a NUMA node to itself, on the scale of the ACPI
+/// SLIT (ACPI 6.5 § 5.2.17), which the device tree's `distance-map` shares.
+pub const NUMA_LOCAL_DISTANCE: u8 = 10;
+
+/// The relative distance between two distinct NUMA nodes when the firmware
+/// gives no distances: twice the local one, the SLIT's scale for one hop.
+pub const NUMA_REMOTE_DISTANCE: u8 = 20;
+
+/// One RAM range of a NUMA node ([`NumaInfo::ranges`]).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NumaRange
+{
+    /// Physical base address, page-aligned (4 KiB).
+    pub base: u64,
+    /// Size in bytes, a whole number of 4 KiB pages; never zero.
+    pub size: u64,
+    /// The node, below [`NumaInfo::node_count`].
+    pub node: u32,
+    /// Zero.
+    pub reserved: u32,
+}
+
+/// The machine's NUMA topology as the firmware names it: each CPU's node,
+/// each RAM range's node, and the relative distances between the nodes.
+///
+/// Node ids are dense, `0..node_count`, in ascending order of the firmware's
+/// own numbering (the SRAT's proximity domains, the device tree's
+/// `numa-node-id`s), and each node holds a CPU or a range. A CPU the
+/// firmware gives no node is on node 0. RAM outside every range is on no
+/// node. The three arrays lie in pages of their own outside the `BootInfo`
+/// page, one bootloader reclaim range, in RAM the memory map describes.
+///
+/// All zero when the firmware names no topology: the kernel then takes the
+/// machine as one node 0 holding every CPU and all RAM. The kernel checks the
+/// block's shape (core/kernel/docs/initialization.md § Phase 4) and takes a
+/// block that fails it the same way.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NumaInfo
+{
+    /// Nodes, at most [`MAX_NUMA_NODES`]; 0 when the firmware names no
+    /// topology.
+    pub node_count: u32,
+    /// Entries of [`Self::ranges`], at most [`MAX_NUMA_RANGES`].
+    pub range_count: u32,
+    /// Physical address of `cpu_count` `u32`s, the node of each logical CPU,
+    /// indexed as `BootInfo.cpu_ids` is; zero when `node_count` is.
+    pub cpu_nodes: u64,
+    /// Physical address of `range_count` page-aligned [`NumaRange`]s in
+    /// ascending order of base, none overlapping another and none adjacent to
+    /// another of its node; zero when `range_count` is.
+    pub ranges: u64,
+    /// Physical address of `node_count` squared bytes, the distance from
+    /// node `i` to node `j` at `i * node_count + j`: [`NUMA_LOCAL_DISTANCE`]
+    /// on the diagonal, above it elsewhere. Zero when the firmware gives no
+    /// distances, when the kernel takes [`NUMA_REMOTE_DISTANCE`] between two
+    /// distinct nodes.
+    pub distances: u64,
+}
+
+impl NumaInfo
+{
+    /// The block of a firmware that names no topology.
+    pub const NONE: Self = Self {
+        node_count: 0,
+        range_count: 0,
+        cpu_nodes: 0,
+        ranges: 0,
+        distances: 0,
+    };
+}
 
 // ── KASLR flags (protocol version 14) ────────────────────────────────────────
 
@@ -1570,6 +1672,8 @@ mod tests
         assert_eq!(core::mem::size_of::<ImsicLayout>(), 16);
         assert_eq!(core::mem::size_of::<BootModule>(), 272);
         assert_eq!(core::mem::size_of::<BootDevice>(), 48);
+        assert_eq!(core::mem::size_of::<NumaInfo>(), 32);
+        assert_eq!(core::mem::size_of::<NumaRange>(), 24);
         assert_eq!(core::mem::size_of::<PstoreRegion>(), 24);
     }
 

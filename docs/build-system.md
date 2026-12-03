@@ -559,7 +559,8 @@ file, so the ESP of every image equals the installed files. The
 bundle's entries are the installed files that the recorded harness's bundle list names
 (`config/bundle/<harness>.<arch>.list` where the architectures differ, `<harness>.list` where
 they do not, from [`rootfs/config/bundle/`](../rootfs/config/bundle/)), each by its install path;
-the list's `init` line names the object of the `init` slot. The data files the build
+the list's `init` line names the object of the `init` slot; the compose appends the bundle's signed
+index, which no list names, as its last entry. The data files the build
 installs under `/config/` from the repository (`xtask/src/sysroot.rs`, `data_files`) are the
 log-level configuration, which a list names, and the platform description tables, which no list
 names.
@@ -687,6 +688,22 @@ for direct override on non-FHS or unsupported hosts. The bootloader
 `.efi` reaches OVMF via the GPT image's ESP partition, attached to the
 guest as a virtio-blk-pci device.
 
+**Warm reset under OVMF before edk2-stable202602:** OVMF reads its IGVM parameter page (physical
+`0x812000`, `PcdOvmfIgvmParamBase`) on every boot, cold or warm, and takes the
+virtual-processor count it finds there. Builds before edk2-stable202602, Ubuntu's `ovmf`
+2025.11 among them (Launchpad bug 2175541), leave that page usable in the memory map they hand
+the operating system, so a kernel may store into it; after a warm reset (QMP `system_reset`, or
+the guest's own reboot) the firmware reads what the kernel left there and can spend minutes or
+longer in DXE before it prints anything. A case that warm-resets the guest then hangs, or not,
+by what the kernel last stored in that page. Upstream commit `e4f99a8554`
+("OvmfPkg/PlatformInitLib: reserve igvm parameter area"), first in edk2-stable202602, reports
+the page as `EfiRuntimeServicesData`, which the bootloader maps to `Reserved`
+([core/boot/docs/memory-map.md](../core/boot/docs/memory-map.md)); that mapping is what keeps
+Seraph off the page, and a change to it brings the hang back. A developer whose distribution
+ships an affected build sets `SERAPH_OVMF_CODE` and `SERAPH_OVMF_VARS`, and for the
+`secureboot` case `SERAPH_OVMF_SECURE_CODE` and `SERAPH_OVMF_SECURE_VARS`, to a build with
+the fix, such as the images of Arch's `edk2-ovmf` 202608-1, which CI pins.
+
 **RISC-V:** Requires `edk2-riscv64` firmware. `cargo xtask run` searches
 per-platform default paths and pads `RISCV_VIRT_CODE.fd` / `RISCV_VIRT_VARS.fd`
 to 32 MiB in cached copies under `target/xtask/firmware/riscv/`, regenerated only when
@@ -713,12 +730,16 @@ one, naming it. The builds tested, with the store's keys enrolled by `virt-fw-va
 | RISC-V `RISCV_VIRT_CODE.fd` of Arch's `edk2-riscv64` 202608-1 | enforces |
 | RISC-V `RISCV_VIRT_CODE.fd` of Ubuntu's `qemu-efi-riscv64` 2025.11-3ubuntu7.3 (CI's default pair), 7.4 and 2026.05-2ubuntu3, and of Fedora's `edk2-riscv64` | built without it |
 
-CI's riscv64 cells take Arch's `edk2-riscv64` 202608-1 for the case alone (§ Continuous
-Integration), its package pinned by version and SHA-256 and fetched from Arch's package mirror,
-which holds it while it is the current version, or else from `archive.archlinux.org`, which
-keeps every version. A refresh of it is a new version's file name, URLs and hash in
-`.github/actions/qemu-packages/action.yml` and a passing `secureboot` case on it. Any
-EDK2 `RiscVVirtQemu` build with `SECURE_BOOT_ENABLE` serves as well.
+CI takes its firmware from Arch's packages of one edk2 release, 202608-1 (§ Continuous
+Integration): `edk2-ovmf` for every x86_64 launch, its default pair (`OVMF_CODE.4m.fd`,
+`OVMF_VARS.4m.fd`) and its Secure Boot pair (`OVMF_CODE.secboot.4m.fd`, `OVMF_VARS.4m.fd`),
+and `edk2-riscv64` for the riscv64 cells' `secureboot` case alone. Each package is pinned by
+version and SHA-256 and fetched from Arch's package mirror, which holds it while it is the
+current version, or else from `archive.archlinux.org`, which keeps every version. A refresh is
+a new version's file name, URLs and hash in `.github/actions/qemu-packages/action.yml`, with a
+passing `secureboot` case on it and, for `edk2-ovmf`, passing x86_64 cells that warm-reset
+the guest. Any EDK2 `RiscVVirtQemu` build with `SECURE_BOOT_ENABLE` serves as well for
+riscv64, and any OVMF build from edk2-stable202602 on for x86_64.
 
 **TPM (opt-in):** `cargo xtask test tpm` (x86-64) attaches a TPM 2.0 to the guest, QEMU's
 `tpm-tis` or `tpm-crb` device backed by `swtpm`, a software TPM 2.0 emulator, which it
@@ -855,7 +876,7 @@ request, a tag, or a manual dispatch, so a test runs where a change requires it.
 | `build-test.yml` | push to `master`, PR to `master`, manual dispatch | Light validation, of the cells the change owes: a `select` job, from a checkout of the whole history and with `actions: read` to list the `master` runs, runs `cargo xtask cells --since-green HEAD^1` on a push and `--since-covered HEAD^1` on a pull request, so a pull request is not charged a `master` commit whose own run is still proving it (on a manual dispatch `--since` its `cells-since` input, whose absence owes every cell; [xtask/README.md § `cargo xtask cells`](../xtask/README.md#cargo-xtask-cells)), writes the step's log to the run's summary, and gives the `build`, `validate` and `bench` jobs the matrices the change owes and the `kani` jobs its base ([conventions.md § CI Gating](conventions.md#ci-gating)); one `host-tests` job runs `cargo xtask lint-docs`, on a pull request `cargo xtask commit-check` over its commits, and then, after installing the riscv64 test emulation packages and dosfstools from the package cache (below), `cargo xtask test`, which checks the formatting of the Rust source, lints the test code and the host crates as `cargo xtask build` does before it runs the tests on the host and under riscv64 emulation; the `kani` jobs (`kani.yml`, below) prove the crates the change can affect, `--since` the base `select` gives them (every crate when it found none), or a manual dispatch's `kani-since` input, whose absence selects every crate, each job skipped when a run of this repository stored its pass unless the dispatch's `kani-prove-all` input asks ([testing.md § Bounded verification](testing.md#bounded-verification)); a `qemu-debs` job (`qemu-debs.yml`) provides the QEMU and firmware packages (below); the matrix `build` job, skipped when `select` owes no cell, builds each tree the owed cells boot once (`cargo xtask build`), one job per `arch × profile` a `validate` cell is owed in and the release trees when the `bench` cell is owed, whose job then builds the bench-only ktest image (`build --release --ktest-bench-only --skip-lints`), and the x86_64 debug job, when the x86_64 debug ktest cell is owed, the focused ktest that cell boots on the monitored idle wait (`build --ktest-only <selection> --skip-lints`), and ships each tree to its cells as artifacts (below); the matrix `validate` job, of the cells `select` owes and skipped when it owes none, boots the tree of its `arch × profile`'s build job and builds nothing (a job that `needs:` a matrix job starts once every entry has ended, and the cells run whatever the other entries' outcomes, so a cell whose build failed fails at its fetch under its own name), running the build job's `xtask` binary in place of `cargo xtask`: per-tester it either stages a recipe (svctest through `mkdisk --repack-only --svctest ci`, which co-stages its `ci` fixture set, `crasher`, `crasher-worker`, `crasher-boot`, `crasher-once`, `memhog`, `reserve-creator` and `stopsrc`, and records it for svctest to check, drops every recipe that names a file of the programs layer (the autostarted `terminal` and the default sessiond among them), stages sessiond's, oomd's, crashd's and logdisk's test recipes over the default ones, and packs an image without the programs layer; usertest by copying its recipe, dropping the autostarted `terminal` and running `mkdisk --repack-only`), or re-composes the bundle via `mkdisk --harness ktest`, each pack checking the images it writes (each FAT volume with `fsck.fat -n`, then that the root and data partitions hold only what the image's kind holds, then that every object on the ESP equals its installed file on the root partition; [xtask/README.md § The image check](../xtask/README.md#the-image-check)), and runs one `run --runs 1` boot with `--save-logs`, which passes only on the pass marker of the harness the image boots and fails when the harness dies before it or the boot crashes QEMU ([xtask/README.md § `cargo xtask run`](../xtask/README.md#cargo-xtask-run)), under a per-cell `--timeout`, svctest's with `--crash-reports reports` and, in the release cells alone, a framebuffer (`--display framebuffer`) and a `--fail-also` on `framebuffer case skipped`, so its drivers and `logd_sinks` phases run their framebuffer cases while the debug cells boot with no display ([testing.md § Coverage tiers](testing.md#coverage-tiers), Framebuffer cell), its `crash-endpoint` boot (`mkdisk --repack-only --svctest crash-endpoint`, no crashd) and usertest's with `--crash-reports none`: the rule [testing.md § Coverage tiers](testing.md#coverage-tiers) gives the boundary budgets, applied to the cell's worst CI pass with ktest's 100 s bound at 4 CPUs as the added bound for every cell, which also holds usertest's hung tester's bound and the drain after its kill (9 s, [programs/usertest/README.md § Testers](../programs/usertest/README.md#testers)), and re-derived when that worst changes, which a pass taking more than half its budget flags with a warning annotation on the run; the non-passing runs' logs upload as one artifact per cell at the repository's default retention, and every run's saved log, a PASS included, as a second artifact kept 14 days, each with the symbolized crash reports `run` writes beside its logs; each cell then runs `mkdisk --arch A` (the plain repack: it re-mirrors the rootfs with the repository's log levels and no knobs, and keeps the recorded harness) and `cargo xtask test --cell <tester> --arch A --lanes 3`, which runs every case the registry assigns to that tester, in three lanes side by side ([xtask/README.md § Cells](../xtask/README.md#cells)): usertest runs `terminal`, `signing`, `dma-confinement`, `rollback`, `enrolment`, `secureboot`, `wedge`, `vmgenid` (x86_64 only), `storage-roles` and `shutdown`, ktest runs `kaslr`, and svctest runs none; the ktest cell stages the `mapredo` knob (`mkdisk --harness ktest --knob mapredo`) and its own boot carries the redo check and fails on a `SKIP` line (`--fail-also ' SKIP '`; [testing.md § Gating](testing.md#gating)), and the usertest cell packs `services/init/log-levels-vfsd-debug.conf` (`mkdisk --repack-only --log-levels`) and its own boot carries the log-level check; a `fuzz` job, run when `select` owes it (the change reaches the build of the fuzz targets, of the engine or of a crate they fuzz, xtask, or the workflows), runs `cargo xtask fuzz --self-test`, then `cargo xtask fuzz --all` for the default execution count from seed 0 over a cleared working directory, each target under the 20-minute cap of that count, within a `timeout-minutes` of 45, and uploads the failing inputs as an artifact when it fails ([testing.md § Fuzzing](testing.md#fuzzing)); the matrix `bench` job, one cell per architecture, run when `select` owes it, takes the release bench-only ktest image its architecture's release build job built and packs it (`mkdisk --harness ktest`), and when `select` owes the ktest boots boots it under icount three times at one CPU and once at four (`run --icount --save-logs`, each under a 300 s `--timeout`), then stages the init image with ubench's recipe on the services layer (`mkdisk --harness init --ubench`) and boots it the same four times with a framebuffer (`--display framebuffer`, each under a 900 s `--timeout`), runs `cargo xtask bench-check --mode icount` over the eight logs (over the four ubench logs with `--skip-suite ktest` when the ktest boots were not owed), which fails the cell on a gating one-CPU count past its band, a measurement with no baseline, or a benchmark's `FAIL` line ([xtask/README.md § `cargo xtask bench-check`](../xtask/README.md#cargo-xtask-bench-check)), and uploads the logs and the cell's environment as the artifact `bench-<arch>`, which `cargo xtask bench-baseline --from-run` reads; a `summary` job, after every other job whatever their outcomes, fails when one failed or was cancelled, or was skipped although `select` owed it, and is the check branch protection requires ([conventions.md § Branch protection](conventions.md#branch-protection)). |
 | `burnin.yml` | tag push (`v*.*.*`), manual dispatch | Heavy validation: the `kani` jobs (`kani.yml`, below) prove every crate that holds a harness, each job skipped when a run of this repository stored its pass unless a dispatch's `kani-prove-all` input asks; a `qemu-debs` job (`qemu-debs.yml`) provides the QEMU and firmware packages (below); the `arch × profile × tester` matrix builds each cell, stages that one harness (svctest through `mkdisk --repack-only --svctest burn-in`; usertest drops the autostarted `terminal` and `mkdisk --repack-only`; ktest via `mkdisk --harness ktest`), then burns it in with `run --parallel 2 --runs 20` under a per-cell `--timeout`, derived from the cell's worst 2-way burn-in pass by the rule the `validate` job's budgets follow, and re-derived when that worst changes; the ktest boots fail on a `SKIP` line (`--fail-also ' SKIP '`). |
 | `fuzz.yml` | manual dispatch (one of them in the release host runs, [testing.md § Coverage tiers](testing.md#coverage-tiers)) | The fuzz campaign ([testing.md § Fuzzing](testing.md#fuzzing)): a `targets` job fails a dispatch whose time is not 1 to 2700 seconds, which the campaign job's timeout holds with its build and minimization, and lists the targets (`cargo xtask fuzz --list`), and the matrix `campaign` job runs one job per target side by side, each under a `timeout-minutes` of 60: it restores the newest working corpus of its target the Actions cache still holds (none when no campaign ran within the cache's lifetime, and the run then starts from the checked-in inputs alone), runs `cargo xtask fuzz <target>` for a fixed time (30 minutes, or the dispatch's input of at most 2700 seconds) from a seed of the run's number, minimizes the corpus and saves it under a new cache key, and uploads the failing inputs as an artifact when it fails. It gates no merge. |
-| `kani.yml` | `workflow_call` from `build-test.yml` (input `since`, the base of the selection) and `burnin.yml` (none), each with `skip-passed` true unless a dispatch's `kani-prove-all` input asks for every job, and with `actions: read` | The bounded proofs ([testing.md § Bounded verification](testing.md#bounded-verification)): a `plan` job, from a checkout of the whole history, runs `cargo xtask kani --plan`, `--since` the input when one is given and `--skip-passed` when `skip-passed` is true, which writes the jobs the run owes as a matrix, one entry for each crate it selects or for each shard of a crate `SHARDS` splits, and none for a crate it does not select or a job whose pass a run of this repository stored (`kani-pass-<key>`, [testing.md § Bounded verification](testing.md#bounded-verification)), writes its log to the run's summary, and, when it owes none, ends with a notice on the run that no job was owed ([xtask/README.md § `cargo xtask kani`](../xtask/README.md#cargo-xtask-kani)); the matrix `prove` job, run only when the plan owes a job, one job named `prove (<package> <K/N>)` for each entry, installs the Kani release `cargo xtask kani --pin` prints, outside the checkout (`cargo install --locked kani-verifier`, then `cargo kani setup`), runs `cargo xtask kani --component <package> --shard <K/N> --pass-record`, and, when the harnesses it judged are exactly its shard's and all passed, uploads the pass record as the artifact `kani-pass-<key>`, kept 90 days and replacing the artifact of that name an earlier attempt of the run stored, each under a `timeout-minutes` of 40, every entry running whatever the others' outcomes; the `kani-result` job runs in every run and fails when the plan failed, or a `prove` job failed, ran past its timeout or was cancelled, or the `prove` jobs were skipped although the plan owed them, so it is fit to be a required check where a matrix job, which runs only when owed, cannot be. The jobs run in the caller's run, under its concurrency group, so a pull request's newer push cancels them with the rest of its older run. The file is an input of every pass's key, so a change to it proves every crate. |
+| `kani.yml` | `workflow_call` from `build-test.yml` (input `since`, the base of the selection) and `burnin.yml` (none), each with `skip-passed` true unless a dispatch's `kani-prove-all` input asks for every job, and with `actions: read` | The bounded proofs ([testing.md § Bounded verification](testing.md#bounded-verification)): a `plan` job, from a checkout of the whole history, runs `cargo xtask kani --plan`, `--since` the input when one is given and `--skip-passed` when `skip-passed` is true, which writes the jobs the run owes as a matrix, one entry for each crate it selects or for each shard of a crate `SHARDS` splits, and none for a crate it does not select or a job whose pass a run of this repository stored (`kani-pass-<key>`, [testing.md § Bounded verification](testing.md#bounded-verification)), writes its log to the run's summary, and, when it owes none, ends with a notice on the run that no job was owed ([xtask/README.md § `cargo xtask kani`](../xtask/README.md#cargo-xtask-kani)); the matrix `prove` job, run only when the plan owes a job, one job named `prove (<package> <K/N>)` for each entry, installs the Kani release `cargo xtask kani --pin` prints, outside the checkout (`cargo install --locked kani-verifier`, then `cargo kani setup`), runs `cargo xtask kani --component <package> --shard <K/N> --pass-record`, with `--reuse-parts` when `skip-passed` is true, so it proves only the harnesses no stored part of its key holds (`kani-part-<key>`, [testing.md § Bounded verification](testing.md#bounded-verification)), with `actions: read` and the run's token to read them, writes the counts of harnesses reused and proved to the run's summary, and, when every harness of its shard passed there or in a part, uploads the pass record as the artifact `kani-pass-<key>`, or, when the job failed or was cancelled, the record of the harnesses that passed as the artifact `kani-part-<key>`, each kept 90 days and replacing the artifact of that name an earlier attempt of the run stored, each job under a `timeout-minutes` of 40, every entry running whatever the others' outcomes; the `kani-result` job runs in every run and fails when the plan failed, or a `prove` job failed, ran past its timeout or was cancelled, or the `prove` jobs were skipped although the plan owed them, so it is fit to be a required check where a matrix job, which runs only when owed, cannot be. The jobs run in the caller's run, under its concurrency group, so a pull request's newer push cancels them with the rest of its older run. The file is an input of every pass's key, so a change to it proves every crate. |
 | `qemu-debs.yml` | `workflow_call` from `build-test.yml` and `burnin.yml` | One `qemu-debs` job seeds the cache entries of the QEMU and firmware packages the caller's booting cells install from (below). |
 | `release.yml` | tag push (`v*.*.*`), manual dispatch against a `v*.*.*` tag ref (jobs refuse branch refs) | A `preflight` job verifies the workspace version matches the tag and `docs/releases/<tag>.md` exists and follows the template (per [docs/releases/README.md](releases/README.md#source-of-truth)); then builds release-profile disk images per architecture, installing zstd and the dosfstools whose `fsck.fat` the build's pack runs, compresses each and the archive of its build's symbols store (§ Symbols Store) with zstd, generates `SHA256SUMS`, creates a draft GitHub Release whose body is `docs/releases/<tag>.md`. |
 
@@ -868,9 +889,10 @@ GitHub rolls out a new version, the label resolves to more than one
 `ImageVersion` within one run, so two cells of one run can run on different
 image versions. The composite action
 `.github/actions/qemu-packages/action.yml` holds the install list (QEMU,
-its firmware, dosfstools, whose `fsck.fat` every pack runs, and the
-`secureboot` case's sbsigntool, openssl and python3-virt-firmware), the
-apt flags (no recommends), and the riscv64 Secure Boot firmware pin once;
+Ubuntu's riscv64 firmware, dosfstools, whose `fsck.fat` every pack runs,
+and the `secureboot` case's sbsigntool, openssl and python3-virt-firmware;
+no `ovmf`, so no x86_64 launch can fall back on Ubuntu's 2025.11 build),
+the apt flags (no recommends), and the pins of the firmware packages once;
 its `mode` input selects `cache` or `install`. The action keeps two
 `actions/cache` entries:
 
@@ -880,10 +902,11 @@ its `mode` input selects `cache` or `install`. The action keeps two
   is resolved against the installed packages of the image version it was
   downloaded on, and a set from another version can fail to install, so
   each version has its own entry.
-- The riscv64 Secure Boot firmware, Arch's `edk2-riscv64` package, keyed
-  `qemu-firmware-<pin>` (the first 16 hex digits of its pinned SHA-256), in
-  the `qemu-firmware` directory. The package is the same file on every image
-  version, so every cell reads the one entry.
+- The firmware packages, Arch's `edk2-ovmf` and `edk2-riscv64`
+  (§ QEMU and Firmware), keyed `qemu-firmware-<ovmf pin>-<riscv64 pin>`
+  (the first 16 hex digits of each pinned SHA-256), in the `qemu-firmware`
+  directory. The packages are the same files on every image version, so
+  every cell reads the one entry.
 
 Every booting cell comes after its workflow's `qemu-debs` job (a `build-test.yml` cell through the
 `build` job it `needs:`, which `needs:` `qemu-debs`), which runs the
@@ -893,10 +916,11 @@ it runs on. The `.deb` download fetches the list's resolved set from the
 image's apt mirror; a fetch that fails or exceeds 120 s rewrites the apt
 sources, the image's `/etc/apt/apt-mirrors.txt` mirror list included, from
 `azure.archive.ubuntu.com` to `archive.ubuntu.com` and retries once,
-bounded at 1200 s. The firmware download tries the sources the action pins
-in turn, Arch's package mirror and then `archive.archlinux.org`, each with
-a 30 s connect bound, keeps the first package whose SHA-256 is the pinned
-one, and fails the job when no source serves it.
+bounded at 1200 s. The firmware download, for each package, tries the
+sources the action pins in turn, Arch's package mirror and then
+`archive.archlinux.org`, each with a 30 s connect bound, keeps the first
+package whose SHA-256 is the pinned one, and fails the job when no source
+serves it.
 When the `qemu-debs` job fails, the booting cells are skipped and the run
 fails.
 
@@ -907,13 +931,16 @@ whose version has an entry fetches nothing. When the entry is absent, or
 its set does not install, the cell runs the same bounded `.deb` download
 itself, installs offline from it, and saves the entry under its own key
 when the restore missed, so the next run on that version restores it. The
-`.deb` fallback leaves the firmware package alone: the cell checks the
-restored package's SHA-256 against the pin and keeps it, and fetches it
-from Arch's sources only when the firmware entry is absent or the hash
-differs, so a cell needs only the Ubuntu mirror while the firmware entry
-exists. It then checks the hash again, extracts the package's two
-images outside the checkout, and sets `SERAPH_RISCV_SECURE_CODE` and
-`SERAPH_RISCV_SECURE_VARS` to them for the job's later steps. An entry is
+`.deb` fallback leaves the firmware packages alone: the cell checks each
+restored package's SHA-256 against its pin and keeps it, and fetches it
+from Arch's sources only when it is absent or the hash differs, so a cell
+needs only the Ubuntu mirror while the firmware entry exists. It then
+checks each hash again, extracts the images outside the checkout, and sets
+`SERAPH_OVMF_CODE`, `SERAPH_OVMF_VARS`, `SERAPH_OVMF_SECURE_CODE`,
+`SERAPH_OVMF_SECURE_VARS`, `SERAPH_RISCV_SECURE_CODE` and
+`SERAPH_RISCV_SECURE_VARS` to them for the job's later steps, so every
+x86_64 launch and the riscv64 `secureboot` case boot on the pinned
+builds. An entry is
 saved only after its content is in place, a cell's `.deb` set only after
 it installed. The cells of one version that miss its entry together each
 download the set once, and each tries to save the one key: the first save
@@ -923,11 +950,11 @@ An entry saved by a run on `master` (a push run) is readable from every
 branch and tag, so both workflows and later runs share one entry per key.
 An entry saved by a pull-request run is readable only by runs of that pull
 request, so the `master` push runs seed the entries every pull request and
-tag run restores: the firmware entry once per pin, and a `.deb` entry for
+tag run restores: the firmware entry once per pair of pins, and a `.deb` entry for
 each image version a `master` run's job or cells land on. The pin, the
 install list and the keys move together: the `.deb` key derives from the
-image version and the action, and the firmware key from the pin, so a
-change to the list, the flags, the pin or the image version yields a new
+image version and the action, and the firmware key from the pins, so a
+change to the list, the flags, a pin or the image version yields a new
 entry.
 
 The `host-tests` job installs its own packages, the riscv64 user-mode emulator, cross compiler

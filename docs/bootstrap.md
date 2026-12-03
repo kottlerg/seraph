@@ -14,11 +14,11 @@ UEFI firmware loads the bootloader from the EFI System Partition; the bootloader
 `\EFI\seraph\bootstrap.bundle` (a Seraph-defined container that packs init and every boot module
 into one file — see [`abi/boot-protocol::bundle`](../abi/boot-protocol/src/bundle.rs)), loads the
 kernel from `\EFI\seraph\kernel`, ELF-parses the bundle entry named `init` into
-`BootInfo.init_image`, exposes every other bundle entry as a named `BootModule`, builds initial page
-tables, queries the final UEFI memory map (redoing the page-table step with more slack, a bounded
-number of times, when the final map's buffer outgrows the array sized for it), calls
-`ExitBootServices`, populates `BootInfo`, and jumps to the kernel entry point. The sequence is
-specified in ten bootloader steps in
+`BootInfo.init_image`, exposes every bundle entry but `init` and the bundle's signed index as a
+named `BootModule`, builds initial page tables, queries the final UEFI memory map (redoing the
+page-table step with more slack, a bounded number of times, when the final map's buffer outgrows the
+array sized for it), calls `ExitBootServices`, populates `BootInfo`, and jumps to the kernel entry
+point. The sequence is specified in ten bootloader steps in
 [`core/boot/docs/boot-flow.md`](../core/boot/docs/boot-flow.md). The bootloader verifies the
 signature of the kernel, `init` and every other bundle entry against the trust store built into it
 merged with the one it keeps in firmware storage, before it parses any of them, and hands that store

@@ -14,7 +14,8 @@
 //! `FAULT_KIND_UPCALL` through the thread's [`CLASS_UPCALL`] binding
 //! ([`fault::fault_dispatch`]): the thread is suspended fault-blocked, the
 //! handler reads and edits its registers, and any disposition resumes it,
-//! a decline or a cancellation dropping the upcall.
+//! a decline or a cancellation from the handler's side dropping the upcall;
+//! a stop's cancellation delivers it again when the thread next runs.
 //!
 //! A thread blocked when the post arrives has its block cancelled as a stop
 //! cancels it, and is woken: its syscall returns `Interrupted`, and the upcall
@@ -349,9 +350,11 @@ unsafe fn take(tcb: *mut ThreadControlBlock, point: u64) -> Option<u64>
 /// delivered after it resolves).
 ///
 /// Each delivery is a fault delivery through the upcall class's binding; the
-/// thread resumes whatever its disposition: a decline, a cancellation (a stop
-/// of the thread, the handler's destruction), or a binding found cleared
-/// drops the upcall, the outcome it has with no handler bound.
+/// thread resumes whatever its disposition: a decline, a cancellation from
+/// the handler's side (the handler's destruction, its next receive), or a
+/// binding found cleared drops the upcall, the outcome it has with no handler
+/// bound; a stop of the thread or a binding change makes the delivery again
+/// (`fault_dispatch`), so the upcall is not lost.
 ///
 /// # Safety
 /// `tcb` must be the calling CPU's running thread and `frame` its live user

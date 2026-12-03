@@ -4,7 +4,7 @@
 // services/memmgr/free-pool/src/lock.rs
 
 //! The spin locks memmgr's receive threads share
-//! (services/memmgr/docs/memory-pool.md § Concurrency): [`SpinMutex`], the
+//! (services/memmgr/docs/memory-pool.md § Concurrency): [`SpinRwLock`], the
 //! ledger lock G that owns every piece of memmgr's state the threads share,
 //! and [`Stripes`], the per-process stripe locks that order the requests
 //! acting on one process; [`Claim`] and [`Once`], the checked cells of the
@@ -12,14 +12,16 @@
 //! [`LockWaits`] and [`HoldTimes`], the counts of what the takes of a lock
 //! waited and how long its holds lasted.
 //!
-//! The two locks are ticket locks: a taker draws a ticket and spins, without yielding,
-//! until the lock serves it, so takers are served in the order they arrived.
+//! Both are built on ticket locks: a taker draws a ticket and spins, without
+//! yielding, until the lock serves it, so takers are served in the order they
+//! arrived; [`SpinRwLock`]'s shared takers draw none.
 //! Spinning is sound only where no two takers share a CPU and nothing that
 //! outranks a holder runs on its CPU, as memmgr's receive threads are placed;
 //! the locks themselves assume nothing about placement.
 
 use core::cell::UnsafeCell;
 use core::hint::spin_loop;
+use core::marker::PhantomData;
 use core::mem::MaybeUninit;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -280,117 +282,337 @@ impl Default for TicketLock
     }
 }
 
-/// A value only the holder of its [`TicketLock`] reaches.
-pub struct SpinMutex<T>
+/// One reader's mark on a [`SpinRwLock`]: the shared holds in flight that
+/// took it, alone on its cache line so a reader's take writes no line
+/// another reader writes.
+#[repr(align(64))]
+pub struct ReaderSlot(AtomicU32);
+
+impl ReaderSlot
 {
-    lock: TicketLock,
+    /// A slot no reader holds.
+    #[must_use]
+    pub const fn new() -> Self
+    {
+        Self(AtomicU32::new(0))
+    }
+}
+
+impl Default for ReaderSlot
+{
+    fn default() -> Self
+    {
+        Self::new()
+    }
+}
+
+/// A value reached either by one exclusive holder or by any number of shared
+/// holders at once (`services/memmgr/docs/memory-pool.md` § Concurrency).
+///
+/// The exclusive side is a [`TicketLock`], so exclusive takers are served in
+/// the order they arrived, and a flag that a taker served by it sets before
+/// it waits for the shared holds in flight to end. A shared taker marks its
+/// own [`ReaderSlot`] and then reads the flag; finding it set, it takes its
+/// mark back and waits for the flag to clear. The mark and the flag are
+/// written and then each read by the other side in sequentially consistent
+/// order, so either the shared taker sees the flag or the exclusive taker
+/// sees the mark: no shared hold overlaps an exclusive one. Waiting
+/// exclusive takers therefore hold off new shared takes.
+///
+/// The slots are installed once, under an exclusive hold
+/// ([`Self::install_readers`]), so every exclusive taker served after reads
+/// them; until then no shared take is made and the lock takes exclusive
+/// holds alone.
+pub struct SpinRwLock<T>
+{
+    writer: TicketLock,
+    /// Set from the moment an exclusive taker is served until its release.
+    pending: AtomicBool,
+    readers: Once<&'static [ReaderSlot]>,
+    /// The waits of exclusive takes: for the ticket, then for the shared
+    /// holds in flight.
     waits: LockWaits,
+    /// The shared takes that found an exclusive hold pending or held.
+    shared_waits: LockWaits,
     value: UnsafeCell<T>,
 }
 
-// SAFETY: the value is reached only through a `SpinGuard`, which exists only
-// while its thread holds the lock, so no two threads reach it at once; moving
-// the value's access between threads needs it to be `Send`.
-unsafe impl<T: Send> Sync for SpinMutex<T> {}
+// SAFETY: an exclusive guard exists only while its thread holds the ticket
+// and no shared guard exists, and it is `Sync` only when `T` is, so a
+// mutable reference to the value aliases no other reference and a shared one
+// reaches other threads only when `T: Sync`; shared guards, which give
+// shared references to threads at once, are taken only when `T: Sync`
+// (`SpinRwLock::read`);
+// moving the value's access between threads needs `T: Send`.
+unsafe impl<T: Send> Sync for SpinRwLock<T> {}
 
-impl<T> SpinMutex<T>
+impl<T> SpinRwLock<T>
 {
-    /// A mutex holding `value`, unheld.
+    /// A lock holding `value`, unheld, with no reader slot installed.
     pub const fn new(value: T) -> Self
     {
         Self {
-            lock: TicketLock::new(),
+            writer: TicketLock::new(),
+            pending: AtomicBool::new(false),
+            readers: Once::new(),
             waits: LockWaits::new(),
+            shared_waits: LockWaits::new(),
             value: UnsafeCell::new(value),
         }
     }
 
-    /// Take the lock and reach the value through the guard, which releases
-    /// the lock when it drops. A take that waits is counted ([`Self::waits`]).
-    pub fn lock(&self) -> SpinGuard<'_, T>
+    /// Install the slots shared takers mark ([`Self::read`]), one for each
+    /// thread that takes the lock shared. The install is made under an
+    /// exclusive hold, so it waits for any exclusive hold in flight, and
+    /// every exclusive taker served after it, ordered after it by the
+    /// ticket, scans the slots; no shared take precedes it, since a shared
+    /// take with no slots installed panics.
+    ///
+    /// # Errors
+    /// `slots` back when slots were installed already.
+    pub fn install_readers(&self, slots: &'static [ReaderSlot])
+    -> Result<(), &'static [ReaderSlot]>
     {
-        self.lock.lock_counted(&self.waits);
-        SpinGuard { mutex: self }
+        self.take_exclusive();
+        let installed = self.readers.set(slots);
+        // SAFETY: taken just above.
+        unsafe { self.release_exclusive() };
+        installed
     }
 
-    /// The takes of the lock that waited, and their spin iterations, so far:
-    /// those of [`Self::lock`] and of every retake after
-    /// [`SpinGuard::unlocked`].
+    /// Take the lock exclusively and reach the value through the guard,
+    /// which releases the lock when it drops. A take that waits is counted
+    /// ([`Self::waits`]).
+    pub fn write(&self) -> SpinWriteGuard<'_, T>
+    {
+        self.take_exclusive();
+        SpinWriteGuard {
+            lock: self,
+            _exclusive: PhantomData,
+        }
+    }
+
+    /// The exclusive takes that waited, and their spin iterations, so far:
+    /// those of [`Self::write`] and of every retake after
+    /// [`SpinWriteGuard::unlocked`].
     #[must_use]
     pub fn waits(&self) -> (u64, u64)
     {
         self.waits.read()
     }
 
-    /// Whether some thread holds the lock.
+    /// The shared takes that waited, and their spin iterations, so far.
+    #[must_use]
+    pub fn shared_waits(&self) -> (u64, u64)
+    {
+        self.shared_waits.read()
+    }
+
+    /// Whether some thread holds the lock exclusively or waits to take it
+    /// so.
     #[must_use]
     pub fn is_locked(&self) -> bool
     {
-        self.lock.is_locked()
+        self.writer.is_locked()
+    }
+
+    /// Take the ticket, then announce the exclusive take and wait for every
+    /// shared hold in flight to end.
+    fn take_exclusive(&self)
+    {
+        let ticket = self.writer.next.fetch_add(1, Ordering::Relaxed);
+        let mut spins: u64 = 0;
+        while self.writer.serving.load(Ordering::Acquire) != ticket
+        {
+            spin_loop();
+            spins = spins.saturating_add(1);
+        }
+        // SeqCst, paired with the shared taker's mark and its read of the
+        // flag: one of the two sides sees the other's write.
+        self.pending.store(true, Ordering::SeqCst);
+        for mark in self.readers.get().copied().unwrap_or_default()
+        {
+            // Acquire through SeqCst: a shared holder's reads of the value
+            // happen before its release of the mark, so before this take.
+            while mark.0.load(Ordering::SeqCst) != 0
+            {
+                spin_loop();
+                spins = spins.saturating_add(1);
+            }
+        }
+        if spins != 0
+        {
+            self.waits.count(spins);
+        }
+    }
+
+    /// End an exclusive hold: let shared takers in, then serve the next
+    /// exclusive taker.
+    ///
+    /// # Safety
+    /// The caller MUST hold the lock exclusively.
+    unsafe fn release_exclusive(&self)
+    {
+        // Release: a shared taker that reads the flag clear sees every write
+        // of this hold.
+        self.pending.store(false, Ordering::Release);
+        // SAFETY: the caller holds the ticket.
+        unsafe { self.writer.unlock() };
     }
 }
 
-/// Proof that this thread holds a [`SpinMutex`], and the way to its value.
-pub struct SpinGuard<'a, T>
+impl<T: Sync> SpinRwLock<T>
 {
-    mutex: &'a SpinMutex<T>,
+    /// Take the lock shared, marking reader slot `slot` (taken modulo the
+    /// slots installed), and reach the value through the guard, which
+    /// releases the hold when it drops. A take that found an exclusive hold
+    /// pending or held is counted ([`Self::shared_waits`]). Threads that
+    /// share a slot only contend on its line.
+    ///
+    /// A thread that holds the lock in either mode MUST NOT take it again:
+    /// an exclusive take waits for the thread's own shared hold, and a
+    /// shared take for its own exclusive one.
+    ///
+    /// # Panics
+    /// When no reader slots are installed ([`Self::install_readers`]), or
+    /// the slots installed are none.
+    pub fn read(&self, slot: usize) -> SpinReadGuard<'_, T>
+    {
+        let slots = self.readers.get().copied().unwrap_or_default();
+        assert!(
+            !slots.is_empty(),
+            "a shared take with no reader slot installed"
+        );
+        #[expect(
+            clippy::indexing_slicing,
+            clippy::arithmetic_side_effects,
+            reason = "the slots are not empty (asserted above), so the remainder is defined and \
+                      below their length"
+        )]
+        let mark = &slots[slot % slots.len()];
+        let mut spins: u64 = 0;
+        loop
+        {
+            mark.0.fetch_add(1, Ordering::SeqCst);
+            if !self.pending.load(Ordering::SeqCst)
+            {
+                break;
+            }
+            // An exclusive taker is served or holds the lock: take the mark
+            // back so its wait for the shared holds ends, and wait for its
+            // release.
+            mark.0.fetch_sub(1, Ordering::Release);
+            while self.pending.load(Ordering::Relaxed)
+            {
+                spin_loop();
+                spins = spins.saturating_add(1);
+            }
+        }
+        if spins != 0
+        {
+            self.shared_waits.count(spins);
+        }
+        SpinReadGuard { lock: self, mark }
+    }
 }
 
-impl<T> SpinGuard<'_, T>
+/// Proof that this thread holds a [`SpinRwLock`] exclusively, and the way to
+/// its value.
+pub struct SpinWriteGuard<'a, T>
 {
-    /// Release the lock for the span of `f`, then take it again, also when
-    /// `f` unwinds, so the guard holds the lock whenever it drops. The guard
-    /// is borrowed mutably for the call, so no reference to the value lives
-    /// across it, and `f` reaches the value only by taking the lock itself.
+    lock: &'a SpinRwLock<T>,
+    /// Makes the guard `Sync` only when `T` is, as a `&mut T` is: a shared
+    /// reference to the guard hands out `&T`.
+    _exclusive: PhantomData<&'a mut T>,
+}
+
+impl<T> SpinWriteGuard<'_, T>
+{
+    /// Release the lock for the span of `f`, then take it exclusively again,
+    /// also when `f` unwinds, so the guard holds the lock whenever it drops.
+    /// The guard is borrowed mutably for the call, so no reference to the
+    /// value lives across it, and `f` reaches the value only by taking the
+    /// lock itself.
     pub fn unlocked<R>(&mut self, f: impl FnOnce() -> R) -> R
     {
-        /// Takes the lock again when it drops, counting the wait.
-        struct Relock<'a>(&'a TicketLock, &'a LockWaits);
+        /// Takes the lock exclusively again when it drops.
+        struct Relock<'a, T>(&'a SpinRwLock<T>);
 
-        impl Drop for Relock<'_>
+        impl<T> Drop for Relock<'_, T>
         {
             fn drop(&mut self)
             {
-                self.0.lock_counted(self.1);
+                self.0.take_exclusive();
             }
         }
 
-        // SAFETY: the guard exists, so this thread holds the lock.
-        unsafe { self.mutex.lock.unlock() };
-        let _relock = Relock(&self.mutex.lock, &self.mutex.waits);
+        // SAFETY: the guard exists, so this thread holds the lock exclusively.
+        unsafe { self.lock.release_exclusive() };
+        let _relock = Relock(self.lock);
         f()
     }
 }
 
-impl<T> Deref for SpinGuard<'_, T>
+impl<T> Deref for SpinWriteGuard<'_, T>
 {
     type Target = T;
 
     fn deref(&self) -> &T
     {
-        // SAFETY: the guard's thread holds the lock (`SpinMutex::lock`,
-        // `Self::unlocked`), so no other thread reaches the value, and the
-        // reference borrows the guard, which outlives it.
-        unsafe { &*self.mutex.value.get() }
+        // SAFETY: the guard's thread holds the lock exclusively
+        // (`SpinRwLock::write`, `Self::unlocked`), so no other thread reaches
+        // the value, and the reference borrows the guard, which outlives it.
+        unsafe { &*self.lock.value.get() }
     }
 }
 
-impl<T> DerefMut for SpinGuard<'_, T>
+impl<T> DerefMut for SpinWriteGuard<'_, T>
 {
     fn deref_mut(&mut self) -> &mut T
     {
         // SAFETY: as in `deref`; the mutable borrow of the guard makes the
         // reference the only one this thread holds.
-        unsafe { &mut *self.mutex.value.get() }
+        unsafe { &mut *self.lock.value.get() }
     }
 }
 
-impl<T> Drop for SpinGuard<'_, T>
+impl<T> Drop for SpinWriteGuard<'_, T>
 {
     fn drop(&mut self)
     {
-        // SAFETY: the guard exists, so this thread holds the lock.
-        unsafe { self.mutex.lock.unlock() };
+        // SAFETY: the guard exists, so this thread holds the lock exclusively.
+        unsafe { self.lock.release_exclusive() };
+    }
+}
+
+/// Proof that this thread holds a [`SpinRwLock`] shared, and the way to its
+/// value, which it only reads.
+pub struct SpinReadGuard<'a, T>
+{
+    lock: &'a SpinRwLock<T>,
+    mark: &'a ReaderSlot,
+}
+
+impl<T> Deref for SpinReadGuard<'_, T>
+{
+    type Target = T;
+
+    fn deref(&self) -> &T
+    {
+        // SAFETY: while the guard's mark stands no exclusive hold exists
+        // (`SpinRwLock::read`), so no mutable reference to the value does,
+        // and the reference borrows the guard, which outlives it.
+        unsafe { &*self.lock.value.get() }
+    }
+}
+
+impl<T> Drop for SpinReadGuard<'_, T>
+{
+    fn drop(&mut self)
+    {
+        // Release: this hold's reads happen before the exclusive take that
+        // reads the mark clear.
+        self.mark.0.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -552,7 +774,10 @@ impl<T> Claim<T>
             !self.claimed.swap(true, Ordering::Acquire),
             "a value claimed twice at once"
         );
-        Claimed { claim: self }
+        Claimed {
+            claim: self,
+            _exclusive: PhantomData,
+        }
     }
 }
 
@@ -560,6 +785,9 @@ impl<T> Claim<T>
 pub struct Claimed<'a, T>
 {
     claim: &'a Claim<T>,
+    /// Makes the guard `Sync` only when `T` is, as a `&mut T` is: a shared
+    /// reference to the guard hands out `&T`.
+    _exclusive: PhantomData<&'a mut T>,
 }
 
 impl<T> Deref for Claimed<'_, T>
@@ -798,19 +1026,19 @@ mod tests
     #[test]
     fn a_take_counts_a_wait_only_when_it_found_the_lock_held()
     {
-        let m = Arc::new(SpinMutex::new(0u64));
+        let m = Arc::new(SpinRwLock::new(0u64));
         for _ in 0..4
         {
-            *m.lock() += 1;
+            *m.write() += 1;
         }
         assert_eq!(m.waits(), (0, 0));
         let waiting = Arc::new(AtomicBool::new(false));
-        let held = m.lock();
+        let held = m.write();
         let taker = {
             let (m, waiting) = (Arc::clone(&m), Arc::clone(&waiting));
             thread::spawn(move || {
                 waiting.store(true, Ordering::Release);
-                *m.lock() += 1;
+                *m.write() += 1;
             })
         };
         while !waiting.load(Ordering::Acquire)
@@ -824,7 +1052,7 @@ mod tests
         let (contended, spins) = m.waits();
         assert_eq!(contended, 1);
         assert!(spins > 0);
-        assert_eq!(*m.lock(), 5);
+        assert_eq!(*m.write(), 5);
         assert_eq!(m.waits().0, 1);
     }
 
@@ -858,14 +1086,14 @@ mod tests
     {
         const THREADS: u64 = 8;
         const ROUNDS: u64 = 20_000;
-        let m = Arc::new(SpinMutex::new((0u64, false)));
+        let m = Arc::new(SpinRwLock::new((0u64, false)));
         let handles: Vec<_> = (0..THREADS)
             .map(|_| {
                 let m = Arc::clone(&m);
                 thread::spawn(move || {
                     for _ in 0..ROUNDS
                     {
-                        let mut g = m.lock();
+                        let mut g = m.write();
                         // A second holder would see the flag set.
                         assert!(!g.1);
                         g.1 = true;
@@ -879,19 +1107,19 @@ mod tests
         {
             h.join().unwrap();
         }
-        assert_eq!(m.lock().0, THREADS * ROUNDS);
+        assert_eq!(m.write().0, THREADS * ROUNDS);
         assert!(!m.is_locked());
     }
 
     #[test]
     fn unlocked_lets_another_thread_in_and_takes_the_lock_back()
     {
-        let m = Arc::new(SpinMutex::new(0u64));
-        let mut g = m.lock();
+        let m = Arc::new(SpinRwLock::new(0u64));
+        let mut g = m.write();
         *g = 1;
         let other = Arc::clone(&m);
         g.unlocked(|| {
-            thread::spawn(move || *other.lock() += 10).join().unwrap();
+            thread::spawn(move || *other.write() += 10).join().unwrap();
         });
         assert_eq!(*g, 11);
         assert!(m.is_locked());
@@ -905,16 +1133,16 @@ mod tests
     #[test]
     fn unlocked_takes_the_lock_back_when_its_span_unwinds()
     {
-        let m = SpinMutex::new(0u32);
+        let m = SpinRwLock::new(0u32);
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut g = m.lock();
+            let mut g = m.write();
             g.unlocked(|| panic!("the span unwinds"));
         }));
         assert!(r.is_err());
         assert!(!m.is_locked());
-        assert!(m.lock.try_lock());
+        assert!(m.writer.try_lock());
         // SAFETY: try_lock just took the lock.
-        unsafe { m.lock.unlock() };
+        unsafe { m.writer.unlock() };
     }
 
     #[test]
@@ -935,7 +1163,7 @@ mod tests
     fn takers_are_served_in_ticket_order()
     {
         let l = Arc::new(TicketLock::new());
-        let order = Arc::new(SpinMutex::new(Vec::new()));
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
         l.lock();
         let mut handles = Vec::new();
         for i in 0..4u32
@@ -951,7 +1179,7 @@ mod tests
                 {
                     spin_loop();
                 }
-                o2.lock().push(i);
+                o2.lock().unwrap().push(i);
                 // SAFETY: served above.
                 unsafe { l2.unlock() };
             }));
@@ -967,7 +1195,7 @@ mod tests
         {
             h.join().unwrap();
         }
-        assert_eq!(*order.lock(), vec![0, 1, 2, 3]);
+        assert_eq!(*order.lock().unwrap(), vec![0, 1, 2, 3]);
     }
 
     #[test]
@@ -1033,5 +1261,250 @@ mod tests
         }
         // 16 keys a stripe on average; none is empty or takes four times that.
         assert!(hits.iter().all(|&h| h > 0 && h < 64));
+    }
+
+    /// Reader slots for a test lock, leaked as the lock's `'static` slots are.
+    fn slots(n: usize) -> &'static [ReaderSlot]
+    {
+        Box::leak(
+            (0..n)
+                .map(|_| ReaderSlot::new())
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        )
+    }
+
+    /// Wait until `flag` is set by another thread.
+    fn await_flag(flag: &AtomicBool)
+    {
+        while !flag.load(Ordering::Acquire)
+        {
+            spin_loop();
+        }
+    }
+
+    #[test]
+    fn shared_holds_overlap()
+    {
+        let l = Arc::new(SpinRwLock::new(7u64));
+        assert!(l.install_readers(slots(2)).is_ok());
+        let first = l.read(0);
+        let other = Arc::clone(&l);
+        // A second shared take while the first is held: it must not wait.
+        let seen = thread::spawn(move || *other.read(1)).join().unwrap();
+        assert_eq!((seen, *first), (7, 7));
+        drop(first);
+        assert_eq!(l.shared_waits(), (0, 0));
+    }
+
+    // Defect caught: an exclusive take that does not wait for the shared
+    // holds in flight, so a writer mutates what a reader is reading.
+    #[test]
+    fn an_exclusive_take_waits_for_a_shared_hold_in_flight()
+    {
+        let l = Arc::new(SpinRwLock::new(0u64));
+        assert!(l.install_readers(slots(2)).is_ok());
+        let shared = l.read(0);
+        let (entered, started) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let writer = {
+            let (l, entered, started) =
+                (Arc::clone(&l), Arc::clone(&entered), Arc::clone(&started));
+            thread::spawn(move || {
+                started.store(true, Ordering::Release);
+                *l.write() += 1;
+                entered.store(true, Ordering::Release);
+            })
+        };
+        await_flag(&started);
+        // Long enough for the writer to be served the ticket and scan.
+        thread::sleep(std::time::Duration::from_millis(20));
+        assert!(!entered.load(Ordering::Acquire));
+        assert_eq!(*shared, 0);
+        drop(shared);
+        writer.join().unwrap();
+        assert_eq!(*l.write(), 1);
+        assert_eq!(l.waits().0, 1);
+    }
+
+    // Defect caught: a shared take that enters beside an exclusive hold.
+    #[test]
+    fn a_shared_take_waits_for_an_exclusive_hold_and_is_counted()
+    {
+        let l = Arc::new(SpinRwLock::new(0u64));
+        assert!(l.install_readers(slots(1)).is_ok());
+        let mut held = l.write();
+        let (seen, started) = (
+            Arc::new(AtomicU64::new(u64::MAX)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let reader = {
+            let (l, seen, started) = (Arc::clone(&l), Arc::clone(&seen), Arc::clone(&started));
+            thread::spawn(move || {
+                started.store(true, Ordering::Release);
+                seen.store(*l.read(0), Ordering::Release);
+            })
+        };
+        await_flag(&started);
+        thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(seen.load(Ordering::Acquire), u64::MAX);
+        *held = 5;
+        drop(held);
+        reader.join().unwrap();
+        assert_eq!(seen.load(Ordering::Acquire), 5);
+        assert_eq!(l.shared_waits().0, 1);
+    }
+
+    // Defect caught: a mark that a second reader on the same slot clears for
+    // the first, which lets a writer in beside the first.
+    #[test]
+    fn readers_sharing_a_slot_each_hold_off_a_writer()
+    {
+        let l = Arc::new(SpinRwLock::new(0u64));
+        assert!(l.install_readers(slots(2)).is_ok());
+        let first = l.read(1);
+        // Slot 3 modulo 2 is slot 1, the first reader's.
+        let second = l.read(3);
+        drop(first);
+        let entered = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let (l, entered) = (Arc::clone(&l), Arc::clone(&entered));
+            thread::spawn(move || {
+                drop(l.write());
+                entered.store(true, Ordering::Release);
+            })
+        };
+        thread::sleep(std::time::Duration::from_millis(20));
+        assert!(!entered.load(Ordering::Acquire));
+        drop(second);
+        writer.join().unwrap();
+        assert!(entered.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn readers_and_writers_of_many_threads_never_overlap()
+    {
+        const THREADS: usize = 8;
+        const ROUNDS: u64 = 20_000;
+        /// Shared holders in, whether a writer is in, and the writes.
+        struct Probe
+        {
+            readers: AtomicU64,
+            writer: AtomicBool,
+            writes: AtomicU64,
+        }
+        let l = Arc::new(SpinRwLock::new(Probe {
+            readers: AtomicU64::new(0),
+            writer: AtomicBool::new(false),
+            writes: AtomicU64::new(0),
+        }));
+        assert!(l.install_readers(slots(THREADS)).is_ok());
+        let handles: Vec<_> = (0..THREADS)
+            .map(|t| {
+                let l = Arc::clone(&l);
+                thread::spawn(move || {
+                    for i in 0..ROUNDS
+                    {
+                        if (i + t as u64) % 4 == 0
+                        {
+                            let g = l.write();
+                            assert!(!g.writer.swap(true, Ordering::Relaxed));
+                            assert_eq!(g.readers.load(Ordering::Relaxed), 0);
+                            g.writes.fetch_add(1, Ordering::Relaxed);
+                            g.writer.store(false, Ordering::Relaxed);
+                        }
+                        else
+                        {
+                            let g = l.read(t);
+                            g.readers.fetch_add(1, Ordering::Relaxed);
+                            assert!(!g.writer.load(Ordering::Relaxed));
+                            g.readers.fetch_sub(1, Ordering::Relaxed);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in handles
+        {
+            h.join().unwrap();
+        }
+        assert_eq!(
+            l.write().writes.load(Ordering::Relaxed),
+            THREADS as u64 * ROUNDS / 4
+        );
+        assert!(!l.is_locked());
+    }
+
+    #[test]
+    #[should_panic(expected = "a shared take with no reader slot installed")]
+    fn a_shared_take_with_no_slots_panics()
+    {
+        let l = SpinRwLock::new(0u32);
+        let _ = l.read(0);
+    }
+
+    #[test]
+    fn reader_slots_are_installed_once()
+    {
+        let l = SpinRwLock::new(0u32);
+        assert!(l.install_readers(slots(1)).is_ok());
+        assert!(l.install_readers(slots(1)).is_err());
+    }
+
+    /// Compiles only for a type that is not `Sync`: for a `Sync` type both
+    /// impls apply and the call's parameter is ambiguous.
+    trait AmbiguousIfSync<A>
+    {
+        fn not_sync() {}
+    }
+
+    impl<T: ?Sized> AmbiguousIfSync<()> for T {}
+
+    impl<T: ?Sized + Sync> AmbiguousIfSync<u8> for T {}
+
+    fn is_sync<T: Sync>() {}
+
+    // Defect caught: a guard that is `Sync` for a value that is not, so that
+    // threads sharing a reference to the guard reach a `Cell` at once.
+    #[test]
+    fn a_guard_is_shared_between_threads_only_when_its_value_may_be()
+    {
+        <SpinWriteGuard<'static, std::cell::Cell<u32>> as AmbiguousIfSync<_>>::not_sync();
+        <Claimed<'static, std::cell::Cell<u32>> as AmbiguousIfSync<_>>::not_sync();
+        is_sync::<SpinWriteGuard<'static, u32>>();
+        is_sync::<Claimed<'static, u32>>();
+    }
+
+    // Defect caught: an install that lands while an exclusive hold is in
+    // flight, whose taker scanned no slot, so a shared take after the install
+    // enters beside it.
+    #[test]
+    fn installing_reader_slots_waits_for_an_exclusive_hold_in_flight()
+    {
+        let l = Arc::new(SpinRwLock::new(0u32));
+        let held = l.write();
+        let (installed, started) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let setter = {
+            let (l, installed, started) =
+                (Arc::clone(&l), Arc::clone(&installed), Arc::clone(&started));
+            thread::spawn(move || {
+                started.store(true, Ordering::Release);
+                assert!(l.install_readers(slots(1)).is_ok());
+                installed.store(true, Ordering::Release);
+            })
+        };
+        await_flag(&started);
+        thread::sleep(std::time::Duration::from_millis(20));
+        assert!(!installed.load(Ordering::Acquire));
+        assert!(l.readers.get().is_none());
+        drop(held);
+        setter.join().unwrap();
+        assert!(l.readers.get().is_some());
+        assert_eq!(*l.read(0), 0);
     }
 }

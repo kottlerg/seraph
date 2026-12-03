@@ -573,7 +573,8 @@ pub unsafe fn release_endpoints(eps: [*mut EndpointObject; FAULT_CLASSES])
 /// handler replies or the delivery is cancelled. Returns the disposition.
 ///
 /// Each delivery reads the binding once ([`deliver_once`]). A delivery that a
-/// binding change cancelled ([`FAULT_OUTCOME_REDELIVER`]) is made again under
+/// binding change, a stop, or a refused park commit cancelled
+/// ([`FAULT_OUTCOME_REDELIVER`]) is made again under
 /// the binding current then, in this loop rather than by a return to user
 /// mode, so a trap-type exception whose saved instruction pointer is already
 /// past the trapping instruction is not lost, as is one whose endpoint had no
@@ -590,10 +591,11 @@ pub unsafe fn release_endpoints(eps: [*mut EndpointObject; FAULT_CLASSES])
 /// endpoint the reply named ([`take_redirect`]), in flight under the class of
 /// the delivery redirected, so a change of that class's binding cancels it
 /// and the next pass goes back to that binding. Every pass parks, unless its
-/// endpoint has no receiver, which ends the loop, and only a
-/// binding change, the one forward, or a handler's redirecting reply re-runs
-/// one, so the loop is iterative and bounded by the binder's changes and the
-/// handlers' replies.
+/// endpoint has no receiver, which ends the loop, and only a binding change,
+/// a stop (made again once the stopper starts the thread), a refused park
+/// commit, the one forward, or a handler's redirecting reply re-runs one, so
+/// the loop is iterative and bounded by the binder's changes, the stopper's
+/// stops and starts, the wakes that refuse a park, and the handlers' replies.
 ///
 /// # Preconditions
 /// - `tcb.trap_frame` already points at the canonical register frame the handler

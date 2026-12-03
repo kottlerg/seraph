@@ -605,8 +605,9 @@ domains:
    entered the receive that queued it; the store debug-asserts the slot is null). If the
    caller's park commit is refused (a concurrent stop or exit, or a coalesced wake),
    `rollback_uncommitted_call` rolls the binding back under the same `ep.lock` —
-   `compare_exchange(caller, null)` on `reply_tcb`; on a win it stamps a cancelled deposit
-   (INTERRUPTED, or KILL for a faulter) and clears `wake_in_flight`.
+   `compare_exchange(caller, null)` on `reply_tcb`; on a win it stamps a stopped deposit
+   (INTERRUPTED, or REDELIVER for a faulter: `stamp_stopped_deposit`) and clears
+   `wake_in_flight`.
 2. **Server in `endpoint_recv` or `endpoint_try_recv`** — dequeues a `BlockedOnSend` caller under
    `ep.lock` and rebinds it in `commit_reply_rebind_under_local_lock` (the caller's per-TCB
    `sched_lock`), mirroring `endpoint_call`'s `commit_blocked_under_local_lock`: inside that hold
@@ -617,7 +618,8 @@ domains:
    unreplied caller, whose episode the swap claimed and which the receive releases as actor 8 does
    once `ep.lock` drops. If the caller died or stopped concurrently the commit refuses and
    publishes nothing: the send-queue dequeue already claimed the episode, so the receive stamps a
-   cancelled deposit (INTERRUPTED, or KILL for a faulter), clears `wake_in_flight`, and skips to
+   stopped deposit (INTERRUPTED, or REDELIVER for a faulter: `stamp_stopped_deposit`), clears
+   `wake_in_flight`, and skips to
    the next queued sender, leaving the server's binding as it was. See invariant 4 (#289).
 3. **Server in `endpoint_reply`** — loads `reply_tcb` (Acquire), then claims it by
    `compare_exchange(caller, null, AcqRel, Acquire)` with no lock held; on a lost race it returns

@@ -201,9 +201,9 @@ skipping levels, risks deadlock.
    [thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md#sys_thread_stop-cross-cpu-stop-protocol)
    § `sys_thread_stop` Cross-CPU Stop Protocol, invariant 4. The other `reply_tcb` claims — a stop's
    or teardown's cancel, dying-client dealloc, and commit-failure rollback `compare_exchange` — wake
-   no one. The stop's or teardown's cancel and the rollback claim stamp a cancelled disposition
-   (INTERRUPTED, or KILL for a faulter) and clear `wake_in_flight`; the dying-client claim only
-   clears `wake_in_flight` (deposits per the
+   no one. The stop's or teardown's cancel and the rollback claim stamp a stopped disposition
+   (INTERRUPTED, or REDELIVER for a faulter: `stamp_stopped_deposit`) and clear `wake_in_flight`;
+   the dying-client claim only clears `wake_in_flight` (deposits per the
    [ipc-internals.md](ipc-internals.md#park-dispositions-and-episodes) episode table; the
    `BlockedOnReply` symmetry rules'
    [actors 1-10](thread-lifecycle-and-sleep.md#blockedonreply-edge--symmetry-rules) enumerate every

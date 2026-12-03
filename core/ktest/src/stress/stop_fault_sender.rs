@@ -37,6 +37,14 @@
 //! cluster around the dequeue; long on even ones, so they also land after the
 //! reply), stop the faulter, restart it, and wait for it to complete the fault.
 //! Every wait is bounded; one that expires is tallied and the round proceeds.
+//! A stop lands between the handler's receive and its reply only when the
+//! host runs CPUs 0 and 2 at once in that short window, which a host that
+//! does not run the guest's CPUs at once does in few rounds or none; so while
+//! no reply has failed, held rounds run past [`CYCLES`], up to
+//! [`super::MAX_EXTRA_ROUNDS`]: the handler holds the reply to the fault it
+//! receives in one until the controller's stop has returned (bounded by
+//! [`HOLD_WAIT_US`]), so that stop claims the received fault. The log counts
+//! the held rounds run.
 //! The controller drains the kernel log at the top of each round and in its
 //! wait for the handler's quit answer, so the reader stays attached: between
 //! two drains a round runs at most three in-round waits of [`ROUND_WAIT_US`],
@@ -115,6 +123,14 @@ const ROUND_WAIT_US: u64 = 100_000;
 /// [`crate::UNSCALED_CPUS`] CPUs.
 const QUIT_WAIT_US: u64 = 1_000_000;
 
+/// Bound on the handler's hold of a held round's reply, in microseconds: the
+/// controller's stop returns once the faulter, parked awaiting the reply, is
+/// stopped, so only a failed round leaves the hold to end here.
+///
+/// Applied through [`crate::scaled_bound`], which stretches it past
+/// [`crate::UNSCALED_CPUS`] CPUs.
+const HOLD_WAIT_US: u64 = 1_000_000;
+
 /// Spins between a waiting controller's polls of the children's exits and
 /// the clock (syscalls); between polls it only reads the counters.
 const POLL_SPINS: u32 = 1024;
@@ -151,6 +167,14 @@ static REPLY_FAILED: AtomicU32 = AtomicU32::new(0);
 /// Faults the handler received with the page still mapped by its service of
 /// a delivery a stop claimed: the deliveries made again at the restart.
 static REDELIVERED: AtomicU32 = AtomicU32::new(0);
+/// The held round in progress, counting from 1 (0 in the fixed rounds): the
+/// handler holds the reply to a fault it receives in it until the
+/// controller's stop has returned ([`STOP_RETURNED`]).
+static HOLD_GEN: AtomicU32 = AtomicU32::new(0);
+/// The held round whose fault the handler received and holds.
+static HELD_RECEIVED: AtomicU32 = AtomicU32::new(0);
+/// The held round whose stop returned: the handler replies.
+static STOP_RETURNED: AtomicU32 = AtomicU32::new(0);
 /// Set by the syncer once its quit call returned, answered or not.
 static QUIT_DONE: AtomicU32 = AtomicU32::new(0);
 /// Set by the handler once it took the quit call, before its reply, so a
@@ -229,6 +253,8 @@ struct Tally
     reply_during_stop: u32,
     /// Waits that expired.
     starved: u32,
+    /// Held rounds run past [`CYCLES`].
+    held_rounds: u32,
 }
 
 /// How a bounded wait on the faulter ended.
@@ -258,6 +284,9 @@ pub fn run(ctx: &TestContext) -> TestResult
         &RESUMED,
         &REPLY_FAILED,
         &REDELIVERED,
+        &HOLD_GEN,
+        &HELD_RECEIVED,
+        &STOP_RETURNED,
         &QUIT_DONE,
         &QUIT_ANSWERED,
     ]
@@ -302,6 +331,10 @@ fn report(tally: &Tally) -> TestResult
             tally.reply_during_stop,
         ),
         ("ktest: stress::stop_fault_sender starved=", tally.starved),
+        (
+            "ktest: stress::stop_fault_sender held_rounds=",
+            tally.held_rounds,
+        ),
         ("ktest: stress::stop_fault_sender completed=", progress),
         ("ktest: stress::stop_fault_sender resumed=", resumed),
         (
@@ -522,7 +555,41 @@ fn rounds(parts: &Parts, tally: &mut Tally) -> TestResult
         crate::klog::drain();
         round(th, handler, cycle, tally)?;
     }
+    // A stop lands between the handler's receive and its reply only when the
+    // host runs the controller's and the handler's CPUs at once at that
+    // moment; held rounds make the window wide where the fixed rounds did
+    // not hit it.
+    while REPLY_FAILED.load(Ordering::Acquire) == 0 && tally.held_rounds < super::MAX_EXTRA_ROUNDS
+    {
+        crate::klog::drain();
+        tally.held_rounds = tally.held_rounds.saturating_add(1);
+        held_round(th, handler, tally.held_rounds, tally)?;
+    }
+    HOLD_GEN.store(0, Ordering::Release);
     Ok(())
+}
+
+/// Held round `round`: publish it, wait until the handler has received a
+/// fault and holds its reply, then stop the faulter, let the handler reply
+/// (which fails: the stop claimed the fault), restart the faulter, and wait
+/// for it to complete the fault delivered again.
+fn held_round(th: u64, handler: u64, round: u32, tally: &mut Tally) -> TestResult
+{
+    HOLD_GEN.store(round, Ordering::Release);
+    let held = await_faulter(th, handler, tally, || {
+        HELD_RECEIVED.load(Ordering::Acquire) == round
+    })?;
+    match held
+    {
+        Wait::Done => stop_and_restart(th, handler, round, tally),
+        Wait::Exited => faulter_exited(th),
+        // Release a hold that began after the wait gave up.
+        Wait::Expired =>
+        {
+            STOP_RETURNED.store(round, Ordering::Release);
+            Ok(())
+        }
+    }
 }
 
 /// One round against the live faulter `th`, served by `handler`.
@@ -532,7 +599,7 @@ fn round(th: u64, handler: u64, cycle: u32, tally: &mut Tally) -> TestResult
     {
         return faulter_exited(th);
     }
-    stop_and_restart(th, handler, tally)
+    stop_and_restart(th, handler, 0, tally)
 }
 
 /// Wait for a fault attempt in flight, then for the handler's next receive
@@ -586,11 +653,18 @@ fn phase_spins(cycle: u32) -> u32
 
 /// Stop the faulter, note whether a fault attempt was in flight and whether
 /// a reply returned `Ok` during the stop, restart it, and wait for it to
-/// complete the fault. A faulter that exited fails the round.
-fn stop_and_restart(th: u64, handler: u64, tally: &mut Tally) -> TestResult
+/// complete the fault. A faulter that exited fails the round. `held` is the
+/// held round (0 in the fixed rounds), whose hold ends once the stop
+/// returned.
+fn stop_and_restart(th: u64, handler: u64, held: u32, tally: &mut Tally) -> TestResult
 {
     let resumed = RESUMED.load(Ordering::Acquire);
-    if let Err(e) = thread_stop(th)
+    let stopped = thread_stop(th);
+    if held != 0
+    {
+        STOP_RETURNED.store(held, Ordering::Release);
+    }
+    if let Err(e) = stopped
     {
         if e == SyscallError::InvalidState as i64 && spawn::is_exited(th)?
         {
@@ -920,6 +994,7 @@ extern "C" fn handler_entry(arg: u64) -> !
         };
         if msg.label == FAULT_LABEL && msg.badge == FAULT_BADGE
         {
+            hold_reply();
             service_fault(&args, buf, &mut mapped);
             continue;
         }
@@ -946,6 +1021,37 @@ extern "C" fn handler_entry(arg: u64) -> !
         }
     }
     thread_exit()
+}
+
+/// In a held round whose stop has not yet returned, publish the received
+/// fault and wait, bounded by [`HOLD_WAIT_US`], for the stop. A fault
+/// received again after that stop finds the round's stop returned and is
+/// served at once.
+fn hold_reply()
+{
+    let round = HOLD_GEN.load(Ordering::Acquire);
+    if round == 0 || STOP_RETURNED.load(Ordering::Acquire) == round
+    {
+        return;
+    }
+    HELD_RECEIVED.store(round, Ordering::Release);
+    let bound = crate::scaled_bound(HOLD_WAIT_US);
+    let Ok(start) = elapsed_us()
+    else
+    {
+        return;
+    };
+    let mut spins = 0u32;
+    while STOP_RETURNED.load(Ordering::Acquire) != round
+    {
+        spins = spins.wrapping_add(1);
+        if spins.is_multiple_of(POLL_SPINS)
+            && elapsed_us().map_or(true, |now| now.saturating_sub(start) > bound)
+        {
+            return;
+        }
+        core::hint::spin_loop();
+    }
 }
 
 /// Map the page at the faulting VA and reply RESUME, counting a reply that

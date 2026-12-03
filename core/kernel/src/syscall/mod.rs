@@ -1268,10 +1268,11 @@ fn sys_thread_bind_notification(tf: UserFrame) -> Result<u64, SyscallError>
 /// destruction of the handler thread, by destruction of the handler endpoint
 /// while the fault is still queued on it, or by a later receive on the
 /// handler thread that passes its capability and headroom checks while the
-/// fault reply is pending; a stop of the faulting thread defers the terminal
-/// fault, cancelling the episode before any reply claims it or keeping a
-/// claimed `KILL`, and it takes effect, and is posted, only if the thread is
-/// started again; see docs/fault-handling.md § Delivery, Resume, and Kill),
+/// fault reply is pending; a stop of the faulting thread cancels an episode
+/// no reply has claimed, whose fault is delivered again when the thread is
+/// next started, and defers a claimed `KILL`, which takes effect, and is
+/// posted, only if the thread is started again; see docs/fault-handling.md
+/// § Delivery, Resume, and Kill),
 /// the kernel posts the entry `(terminal-end reason, correlator)` to each
 /// bound observer; a later fault or exit of another thread of the space posts
 /// nothing (the space ends once, with the reason retained from its first

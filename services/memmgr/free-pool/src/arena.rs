@@ -473,12 +473,16 @@ pub struct DiskNode
 
 /// The payload of one arena slot.
 ///
-/// Its primitive representation fixes its layout: the tag is the byte at
+/// Its primitive representation fixes its layout: the tag is the word at
 /// offset 0, and a variant's payload follows it at the payload's alignment,
 /// so [`Arena`] reaches the counters of a [`Node::Cells`] slot at a fixed
-/// offset ([`CELLS_OFFSET`]) without reading the slot whole.
+/// offset ([`CELLS_OFFSET`]) without reading the slot whole. The tag is a
+/// full word, not a byte, so that every byte after it is word-aligned and a
+/// slot is copied by whole words: after a one-byte tag the compiler copies
+/// the rest as bytes, which riscv64, without unaligned access, moves one at
+/// a time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
+#[repr(u64)]
 pub enum Node
 {
     Free,
@@ -526,15 +530,14 @@ pub enum Node
     Cells(BudgetCells) = CELLS_TAG,
 }
 
-/// The tag of [`Node::Cells`]: the byte at offset 0 of a slot that holds one.
-const CELLS_TAG: u8 = 0xCE;
+/// The tag of [`Node::Cells`]: the word at offset 0 of a slot that holds one.
+const CELLS_TAG: u64 = 0xCE;
 
 /// The offset in a slot of the payload of a [`Node::Cells`]: the node is the
 /// slot's first field ([`Slot`] is `repr(C)`), and the payload of a
-/// `repr(u8)` enum's variant follows its one-byte tag at the payload's
-/// alignment.
-const CELLS_OFFSET: usize =
-    core::mem::offset_of!(Slot, node) + size_of::<u8>().next_multiple_of(align_of::<BudgetCells>());
+/// `repr(u64)` enum's variant follows its tag at the payload's alignment.
+const CELLS_OFFSET: usize = core::mem::offset_of!(Slot, node)
+    + size_of::<u64>().next_multiple_of(align_of::<BudgetCells>());
 
 /// An arena slot: a payload plus the index of the next slot on whichever
 /// list the slot is on (a free-run list, a per-process list, an index
@@ -856,11 +859,11 @@ impl<S: SlotStore> Arena<S>
         }
         // SAFETY: by the `SlotStore` contract, a non-null `slot` points to
         // the storage of carved slot `idx`, aligned and valid for reads,
-        // written whole since `add_page`; its first byte is the tag of its
+        // written whole since `add_page`; its first word is the tag of its
         // node (`Slot` is `repr(C)` with the node first, `Node` is
-        // `repr(u8)`), which only a write of the slot whole changes, and that
-        // takes `&mut self`.
-        if unsafe { slot.cast::<u8>().read() } != CELLS_TAG
+        // `repr(u64)`), which only a write of the slot whole changes, and
+        // that takes `&mut self`.
+        if unsafe { slot.cast::<u64>().read() } != CELLS_TAG
         {
             return None;
         }

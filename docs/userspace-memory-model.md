@@ -207,11 +207,12 @@ the process via the page-reservation allocator inside `std::sys::seraph`.
   maps such a window as one Svnapot translation when memmgr backs it from a
   congruent run ([Memory Subsystem Internals § NAPOT Contiguity
   (RISC-V)](../core/kernel/docs/memory-internals.md#napot-contiguity-risc-v)).
-  memmgr refills its per-CPU caches with chunk runs that start 64 KiB-aligned
-  wherever a free run and the refill's room allow it, so a chunk backed from a cache is congruent
-  unless its refill found no such run; a chunk backed from the pool, when
-  the cache is empty, takes its run with no alignment preference ([memmgr
-  Memory Pool § Per-CPU caches](../services/memmgr/docs/memory-pool.md#per-cpu-caches)).
+  memmgr's per-CPU cache refill prefers, among the runs its size-class
+  fit offers, one from which its chunk runs start 64 KiB-aligned, so a chunk
+  backed from a cache is often congruent but not always; a chunk backed
+  from the pool, when the cache is empty, takes its run with no alignment
+  preference ([memmgr Memory
+  Pool § Per-CPU caches](../services/memmgr/docs/memory-pool.md#per-cpu-caches)).
   A guarded stack aligns its usable base, above its guard. The arena takes
   the lowest aligned fit; the head of the run it skips stays free for a later
   reservation, so the run table's bound holds. Foreign Memory caps keep page-granular

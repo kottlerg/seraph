@@ -1491,9 +1491,16 @@ unsafe fn cancel_park(tcb: *mut crate::sched::thread::ThreadControlBlock, mode: 
                 };
                 if bound && may_cancel
                 {
+                    // The cancelled caller gets its turn back, before the
+                    // claim: after it nothing keeps the server live
+                    // (sched::turn::reclaim_turn).
+                    // SAFETY: the binding of tcb to server, re-read under tcb's
+                    // held sched_lock, keeps both live (CLOSURE LEMMA).
+                    unsafe { crate::sched::turn::reclaim_turn(server, tcb) };
                     // SAFETY: server is live for the CAS by the CLOSURE LEMMA:
                     // the blocked_on_object re-read under tcb's held sched_lock
-                    // still names it; reply_tcb is atomic.
+                    // still names it; reply_tcb is atomic. The CAS is this
+                    // arm's last access to server.
                     let cancelled = unsafe {
                         (*server).reply_tcb.compare_exchange(
                             tcb,
@@ -1512,10 +1519,6 @@ unsafe fn cancel_park(tcb: *mut crate::sched::thread::ThreadControlBlock, mode: 
                     // the error path instead of reading a stale ipc_msg.
                     if cancelled
                     {
-                        // The cancelled caller gets its
-                        // turn back.
-                        // SAFETY: the won CAS claimed tcb's binding to server.
-                        unsafe { crate::sched::turn::reclaim_turn(server, tcb) };
                         // A timed call's entry ends with its episode.
                         // SAFETY: tcb is valid, its park was just claimed by
                         // the CAS and not yet woken; no sleep-list lock is
@@ -1586,10 +1589,16 @@ unsafe fn cancel_park(tcb: *mut crate::sched::thread::ThreadControlBlock, mode: 
                 };
                 if bound
                 {
+                    // The faulter gets its turn back, before the claim, as in
+                    // the BlockedOnReply arm above.
+                    // SAFETY: the binding of tcb to server, re-read under tcb's
+                    // held sched_lock, keeps both live (CLOSURE LEMMA).
+                    unsafe { crate::sched::turn::reclaim_turn(server, tcb) };
                     // SAFETY: server is live for the CAS by the CLOSURE LEMMA
                     // (#317; mirrors the BlockedOnReply arm above): the
                     // blocked_on_object re-read under tcb's held sched_lock
-                    // still names it; reply_tcb is atomic.
+                    // still names it; reply_tcb is atomic. The CAS is this
+                    // arm's last access to server.
                     let cancelled = unsafe {
                         (*server).reply_tcb.compare_exchange(
                             tcb,
@@ -1601,9 +1610,6 @@ unsafe fn cancel_park(tcb: *mut crate::sched::thread::ThreadControlBlock, mode: 
                     .is_ok();
                     if cancelled
                     {
-                        // The faulter gets its turn back.
-                        // SAFETY: the won CAS claimed tcb's binding to server.
-                        unsafe { crate::sched::turn::reclaim_turn(server, tcb) };
                         // SAFETY: tcb is valid; fault_outcome is atomic, and
                         // the won CAS makes this the episode's sole depositor.
                         unsafe {

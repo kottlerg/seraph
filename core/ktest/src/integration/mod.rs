@@ -35,6 +35,7 @@ pub mod device_buffer;
 pub mod direct_switch_order;
 pub mod endpoint_no_receiver;
 pub mod fair_share_progress;
+pub mod fair_wake_behind_callers;
 pub mod fault_class_bindings;
 pub mod fault_debug;
 pub mod fault_exception_no_handler_kills;
@@ -239,6 +240,10 @@ pub fn run_all(ctx: &TestContext)
     run_integration_test!(
         "integration::fair_share_progress",
         fair_share_progress::run(ctx)
+    );
+    run_integration_test!(
+        "integration::fair_wake_behind_callers",
+        fair_wake_behind_callers::run(ctx)
     );
     run_integration_test!(
         "integration::handoff_pair_progress",

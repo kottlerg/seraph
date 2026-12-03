@@ -3272,11 +3272,12 @@ the acknowledgements is delivered again, as on x86-64.
 **Errors:** `InvalidCapability`, `InsufficientRights` (a cap lacks Notify),
 `InvalidArgument` (IRQ cap covers more than one line, or names an id outside the lines the
 discovered interrupt controllers implement: on x86-64 a GSI above the highest an I/O APIC reports,
-where the root Interrupt cap spans 32768 GSIs; on RISC-V an id outside those an admitted APLIC
-domain implements, where the root Interrupt cap spans 32768 ids; or `mode`
-sets a bit outside `IRQ_MODE_MASK`, differs from the mode the line is routed in, or is not 0 for a
-message-signaled target), `InvalidState` (the line is not routed, § `SYS_IRQ_ROUTE`; an id within
-those bounds that no controller implements, an x86-64 GSI between two I/O APICs' ranges, never is),
+where the root Interrupt cap spans 32768 GSIs; on RISC-V an id above the highest an admitted APLIC
+domain implements, where the root Interrupt cap spans 32768 ids; or `mode` sets a bit outside
+`IRQ_MODE_MASK`, differs from the mode the line is routed in, or is not 0 for a message-signaled
+target), `InvalidState` (the line is not routed, § `SYS_IRQ_ROUTE`; an id within those bounds
+that no controller implements, an x86-64 GSI between two I/O APICs' ranges, or a RISC-V id between
+two domains' ranges or of a domain the boot refused, never is),
 `QuotaExceeded` (the notification's object holds as many references as it may
 (`REF_COUNT_LIMIT`); the line already holds `MAX_IRQ_BINDINGS` bindings, through other objects; or
 a message-signaled target already holds its one binding, through another object). Nothing changes

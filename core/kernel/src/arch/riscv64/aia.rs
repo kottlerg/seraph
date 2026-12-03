@@ -221,6 +221,10 @@ static ROUTE_WORDS: AtomicPtr<AtomicU64> = AtomicPtr::new(core::ptr::null_mut())
 /// Number of words at [`ROUTE_WORDS`], stored before its base is published.
 static ROUTE_WORD_COUNT: AtomicU32 = AtomicU32::new(0);
 
+/// [`id_count`]: one past the highest id the domains admitted at [`init_bsp`]
+/// cover, stored once there, before the probe can refuse any of them.
+static ID_COUNT: AtomicU32 = AtomicU32::new(0);
+
 /// The EID-row slab: one [`SlotEntry`] per identity (identity 0 included) per
 /// CPU, the per-CPU element count set at boot from the IMSIC's identity count.
 const EID_ROW_SLAB: crate::sched::PerCpuSlab =
@@ -359,6 +363,7 @@ pub unsafe fn init_bsp()
     {
         no_usable_domain(first_refused);
     }
+    ID_COUNT.store(id_limit(domain_count(), domain), Ordering::Relaxed);
     for index in 0..domain_count()
     {
         let admitted = domain(index);
@@ -497,7 +502,7 @@ pub unsafe fn probe_domains(hart: u32)
     {
         return;
     };
-    let timebase = crate::platform::kernel_mmio().timebase_freq;
+    let timebase = super::timer::checked_timebase_freq();
     let wait = (timebase / 1000).saturating_mul(PROBE_WAIT_MS).max(1);
     let mut first_refused = None;
     let mut usable = 0usize;
@@ -687,12 +692,12 @@ pub unsafe fn init_hart(hart: u32)
 // ── Routing ───────────────────────────────────────────────────────────────────
 
 /// One past the highest interrupt id an admitted domain covers (ids
-/// `0..id_count()`, id 0 never a line), fixed by [`init_bsp`]: it sizes the
-/// routing table and the route words. A domain the probe later refuses keeps
-/// its ids in the count, unrouted.
+/// `0..id_count()`, id 0 never a line), fixed by [`init_bsp`] (`ID_COUNT`):
+/// it sizes the routing table and the route words. A domain the probe later
+/// refuses keeps its ids in the count, unrouted. Zero before [`init_bsp`].
 pub fn id_count() -> u32
 {
-    id_limit(domain_count(), domain)
+    ID_COUNT.load(Ordering::Relaxed)
 }
 
 /// The register window base and source of interrupt id `id`, or `None` when

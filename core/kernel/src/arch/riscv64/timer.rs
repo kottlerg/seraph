@@ -87,6 +87,21 @@ pub(super) fn read_time() -> u64
 
 // ── Public interface ──────────────────────────────────────────────────────────
 
+/// The firmware's timebase frequency (`KernelMmio::timebase_freq`), in Hz.
+/// Halts the boot when it is zero (undiscovered) or above `u32::MAX`. Each
+/// boot reader of the timebase (the APLIC probe's wait, then [`init`]) takes
+/// it from here, so a bad timebase halts the boot with this message before
+/// anything is computed from it.
+pub(super) fn checked_timebase_freq() -> u64
+{
+    let freq = crate::platform::kernel_mmio().timebase_freq;
+    if freq == 0 || freq > u64::from(u32::MAX)
+    {
+        crate::fatal("timebase-frequency undiscovered or out of range");
+    }
+    freq
+}
+
 /// Initialise the supervisor timer for periodic preemption at `period_us` µs.
 ///
 /// Verifies the bootloader-discovered hart capabilities (Sstc) and timebase,
@@ -112,12 +127,7 @@ pub unsafe fn init(period_us: u64)
         // log-lint: allow(capitalised) Sstc is the extension's name
         crate::fatal("Sstc not advertised for every hart, required by RVA23");
     }
-    if km.timebase_freq == 0 || km.timebase_freq > u64::from(u32::MAX)
-    {
-        crate::fatal("timebase-frequency undiscovered or out of range");
-    }
-
-    let freq = km.timebase_freq;
+    let freq = checked_timebase_freq();
     TIMEBASE_FREQ_HZ.store(freq, Ordering::Relaxed);
 
     let period_ticks = ticks_for_period(freq, period_us).max(1);

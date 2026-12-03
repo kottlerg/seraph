@@ -151,26 +151,28 @@ benchmark but `tlb_reach`, so that its processes' deaths and the pages memmgr re
 fall in no other benchmark's windows: memmgr serves that reclaim before the faults that back
 `tlb_reach`'s region, which precede its first window.
 
-`tlb_reach` measures what a read costs as the pages it reaches outgrow the TLBs, on the demand
-path a process's own memory takes (`register_demand_paged`), the path that large pages for
-userspace change (#44). Its two cases read 32768 words in the same order, each at the same offset
-in its page in both and alone in its aligned pair of cache lines, so that no adjacent-line prefetch
-fills a line another read takes; they differ in how many pages the words spread over: 32768 at
-`mib=256`, past every level of a TLB of 4 KiB pages, and 1024 at `mib=4`, within a second-level
-TLB. The instructions, the number of lines and their offsets are the same in both, so `mib=256`
-less `mib=4` in one host-mode run is the translation's cost, the walks and the page-table lines they
+`tlb_reach` measures what a read costs as the pages it reaches outgrow the TLBs, on the demand path
+a process's own memory takes (`register_demand_paged`), the path that large pages for userspace
+change (#44). Its two cases read 32768 words in the same order, each at the same offset in its page
+in both and alone in its aligned pair of cache lines, so that no adjacent-line prefetch fills a line
+another read takes; they differ in how many pages the words spread over: 32768 at `mib=256`, past
+every level of a TLB of 4 KiB pages, and 1024 at `mib=4`, within a second-level TLB. The
+instructions, the number of lines and their offsets are the same in both, so `mib=256` less `mib=4`
+in host mode, read as below, is the translation's cost, the walks and the page-table lines they
 read, together with whatever the physical frames memmgr backed each case with do to the caches'
-sets, which neither case chooses. With no hardware event
-counter on a line ([shared/bench/README.md § Event
-counters](../../shared/bench/README.md#event-counters)) that difference is how the cost is read.
-Under icount both cases count the same instructions, and their lines guard the loop and the absence
-of a fault in it. On the reference host the host-mode `mib=256` line is bimodal from boot to boot:
-of the five boots its baseline was taken from, three read a p50 of 385k to 532k cycles and two
-1.57M to 1.77M, so its band is wide. A comparison of a mechanism with it, such as large pages, reads
-both lines of the same boot and not the stored baseline. Each read takes its address from the one
-before it, so no two walks overlap and no prefetcher predicts the next line. The windows run whole
-laps of the cycle, so the chase ends at its first word, which the case checks after its last
-window.
+sets, which neither case chooses. With no hardware event counter on a line ([shared/bench/README.md
+§ Event counters](../../shared/bench/README.md#event-counters)) that difference is how the cost is
+read. Under icount both cases count the same instructions, and their lines guard the loop and the
+absence of a fault in it. On the reference host the host-mode `mib=256` line is bimodal from boot to
+boot, and `mib=4` is not: of the five boots its baseline was taken from, three read a `mib=256` p50
+of 385k to 532k cycles and two 1.57M to 1.77M, while `mib=4` read 201k to 320k in all five, so its
+band is wide and one boot's difference carries the mode it fell in (75k to 1.45M over those boots).
+A comparison of a mechanism with it, such as large pages, therefore boots each image at least five
+times under the grant and compares each image's lowest `mib=256` and lowest `mib=4` p50 over its
+boots, never one boot's difference with another's or with the stored baseline. Each read takes its
+address from the one before it, so no two walks overlap and no prefetcher predicts the next line.
+The windows run whole laps of the cycle, so the chase ends at its first word, which the case checks
+after its last window.
 
 Before its windows the benchmark backs every page of the region by a store, so no timed read
 faults, and it holds the region resident: memmgr sweeps, harvests and evicts only while its

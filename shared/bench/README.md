@@ -17,7 +17,7 @@ bench/
     ├── counters.rs         # Counters, Reading
     ├── events.rs           # ColumnPlan, Column, EventCounters (feature `pmu`)
     ├── stats.rs            # Samples, Summary, summarize
-    ├── rate.rs             # CycleRate: the window rate check
+    ├── rate.rs             # CycleRate: the window rate check and cycles to time
     ├── line.rs             # Report, Unit, Value, parse_line, Parsed, LineError, ParseError
     ├── window.rs           # WindowShape, WindowEnd, WindowTally
     └── arch/
@@ -53,7 +53,9 @@ reading, column by column, each wrapping at 64 bits; `Reading::since_width` subt
 The kernel reads the same counter: a kernel built with its `sched-stages` feature calls
 `Counters::open()` and `read()` from `schedule()`, in kernel mode with interrupts disabled
 ([core/kernel/docs/scheduler.md](../../core/kernel/docs/scheduler.md#stage-breakdown) § Stage
-Breakdown).
+Breakdown), and memmgr reads it on each receive thread's own CPU to time each hold of its ledger
+lock ([services/memmgr/docs/memory-pool.md](../../services/memmgr/docs/memory-pool.md#concurrency)
+§ Concurrency).
 Both therefore stay free of syscalls, allocation and any other side effect: `open` builds the
 handle alone, and `read` executes the counter read and nothing else.
 
@@ -273,6 +275,10 @@ CPU did not halt. A left-out window therefore says that its sample could not be 
 that the counter stopped; a window that counted its time and in which its CPU did not halt is never
 left out. On x86-64 the elapsed clock is the TSC itself, so only such a delay leaves a window out,
 and the check rests on the invariant TSC § Counters requires.
+
+`CycleRate::nanos` converts a count of the counter's cycles to nanoseconds at the rate: ubench's
+`fault_rate` reports memmgr's holds of its ledger lock, which memmgr counts in cycles, as time this
+way.
 
 ---
 

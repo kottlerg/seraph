@@ -281,6 +281,10 @@ pub const DONATE_MEMORY_CAPS: u64 = 5;
 /// * `data[28]`, `data[29]` — the restores of evicted chunks memmgr made
 ///   with its ledger lock held throughout, and the microseconds it held it
 ///   across them. Counts that only move up.
+/// * `data[31]` to `data[38]` — the holds of memmgr's ledger lock by kind,
+///   each kind's count and then the ticks of the holder's cycle counter they
+///   lasted: a demand fault's holds until its map, its hold after it, a
+///   cache refill's holds, and every other hold. Counts that only move up.
 ///
 /// The pages in no account are `data[2]` less `data[3]`, `data[4]`,
 /// `data[9]`, `data[20]` and `data[21]`. memmgr keeps each page it owns
@@ -289,7 +293,7 @@ pub const DONATE_MEMORY_CAPS: u64 = 5;
 /// The all-RAM-accounted identity is `data[0] == data[1] + data[2]`: every
 /// page of RAM is either fixed kernel reserve or in memmgr's pool, with no
 /// invisible residue. A nonzero `data[0] - data[1] - data[2]` is leaked
-/// "dark" memory. `data[3]` to `data[29]` are appended fields — readers
+/// "dark" memory. `data[3]` to `data[38]` are appended fields — readers
 /// needing only the identity may ignore them.
 pub const QUERY_POOL_STATUS: u64 = 6;
 /// Register a demand-paged anonymous region for the calling process.

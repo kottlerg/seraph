@@ -594,7 +594,10 @@ under the faulting process's stripe alone, the chunk pinned against eviction. `M
 [#1859](https://github.com/kottlerg/seraph/issues/1859). `QUERY_POOL_STATUS` reports
 the contended takes of G and of the stripes and the spins they cost, and the restores and the time
 they held G, in `data[24]` to `data[29]` ([ipc-interface.md](ipc-interface.md) § Label 6), so a
-measurement shows what each lock costs.
+measurement shows what each lock costs. It reports every hold of G by kind too, in `data[31]` to
+`data[38]`: a fault's holds until its map, its hold after it, a cache refill's holds, and every
+other hold, each kind's count and the ticks of the holder's cycle counter they lasted, so a
+measurement shows which sections of the fault path hold G and for how long.
 
 ---
 

@@ -7,10 +7,12 @@
 //! (services/memmgr/docs/memory-pool.md § Concurrency): [`SpinMutex`], the
 //! ledger lock G that owns every piece of memmgr's state the threads share,
 //! and [`Stripes`], the per-process stripe locks that order the requests
-//! acting on one process; and [`Claim`] and [`Once`], the checked cells of the
-//! state those locks serialise or that is set once at start.
+//! acting on one process; [`Claim`] and [`Once`], the checked cells of the
+//! state those locks serialise or that is set once at start; and
+//! [`LockWaits`] and [`HoldTimes`], the counts of what the takes of a lock
+//! waited and how long its holds lasted.
 //!
-//! Both are ticket locks: a taker draws a ticket and spins, without yielding,
+//! The two locks are ticket locks: a taker draws a ticket and spins, without yielding,
 //! until the lock serves it, so takers are served in the order they arrived.
 //! Spinning is sound only where no two takers share a CPU and nothing that
 //! outranks a holder runs on its CPU, as memmgr's receive threads are placed;
@@ -62,6 +64,68 @@ impl LockWaits
 }
 
 impl Default for LockWaits
+{
+    fn default() -> Self
+    {
+        Self::new()
+    }
+}
+
+/// The holds of a lock by the kind of section that held it: for each of
+/// `KINDS` kinds, the holds counted and the ticks they lasted, read from a
+/// counter the holder reads on its own CPU at its take and at its release
+/// (`services/memmgr/docs/memory-pool.md` § Concurrency). Both are counts that
+/// only move up, wrapping.
+pub struct HoldTimes<const KINDS: usize>
+{
+    holds: [AtomicU64; KINDS],
+    ticks: [AtomicU64; KINDS],
+}
+
+impl<const KINDS: usize> HoldTimes<KINDS>
+{
+    /// No hold counted.
+    #[must_use]
+    pub const fn new() -> Self
+    {
+        Self {
+            holds: [const { AtomicU64::new(0) }; KINDS],
+            ticks: [const { AtomicU64::new(0) }; KINDS],
+        }
+    }
+
+    /// Count a hold of kind `kind` that the counter read `taken` at its take
+    /// and `released` at its release. The ticks between them are taken
+    /// modulo 2^64, so a hold across the counter's wrap counts its own. A
+    /// `kind` of `KINDS` or more counts nothing.
+    pub fn count(&self, kind: usize, taken: u64, released: u64)
+    {
+        let (Some(holds), Some(ticks)) = (self.holds.get(kind), self.ticks.get(kind))
+        else
+        {
+            return;
+        };
+        holds.fetch_add(1, Ordering::Relaxed);
+        ticks.fetch_add(released.wrapping_sub(taken), Ordering::Relaxed);
+    }
+
+    /// The holds of kind `kind` counted so far and their ticks; `(0, 0)` for a
+    /// `kind` of `KINDS` or more.
+    #[must_use]
+    pub fn read(&self, kind: usize) -> (u64, u64)
+    {
+        match (self.holds.get(kind), self.ticks.get(kind))
+        {
+            (Some(holds), Some(ticks)) =>
+            {
+                (holds.load(Ordering::Relaxed), ticks.load(Ordering::Relaxed))
+            }
+            _ => (0, 0),
+        }
+    }
+}
+
+impl<const KINDS: usize> Default for HoldTimes<KINDS>
 {
     fn default() -> Self
     {
@@ -572,6 +636,47 @@ mod tests
     use std::thread;
 
     use super::*;
+
+    #[test]
+    fn holds_are_counted_under_their_own_kind()
+    {
+        let h = HoldTimes::<3>::new();
+        h.count(0, 10, 25);
+        h.count(2, 100, 103);
+        h.count(0, 5, 6);
+        assert_eq!(h.read(0), (2, 16));
+        assert_eq!(h.read(1), (0, 0));
+        assert_eq!(h.read(2), (1, 3));
+    }
+
+    #[test]
+    fn a_kind_past_the_last_counts_nothing()
+    {
+        let h = HoldTimes::<2>::new();
+        h.count(2, 0, 7);
+        assert_eq!((h.read(0), h.read(1), h.read(2)), ((0, 0), (0, 0), (0, 0)));
+    }
+
+    // Defect guarded: a hold across the counter's wrap counted as near 2^64
+    // ticks, or clamped to none.
+    #[test]
+    fn a_hold_across_the_counter_wrap_counts_its_own_ticks()
+    {
+        let h = HoldTimes::<1>::new();
+        h.count(0, u64::MAX - 1, 3);
+        assert_eq!(h.read(0), (1, 5));
+    }
+
+    // Defect guarded: a tick sum that saturates instead of wrapping, which a
+    // reader that subtracts two readings modulo 2^64 would read as no hold.
+    #[test]
+    fn the_tick_sum_wraps()
+    {
+        let h = HoldTimes::<1>::new();
+        h.count(0, 0, u64::MAX);
+        h.count(0, 0, 2);
+        assert_eq!(h.read(0), (2, 1));
+    }
 
     #[test]
     fn a_take_counts_a_wait_only_when_it_found_the_lock_held()

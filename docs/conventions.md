@@ -350,16 +350,24 @@ A PR's head MUST contain `master` when it merges, unless all of these hold at th
 - the PR's head and `master`'s tip have one merge base;
 - `master`'s change since that merge base (`git diff --name-only --no-renames <merge base>
   master`, so a rename names both its paths) names no file that the PR's own change from it
-  names;
-- GitHub reports the PR mergeable without conflict;
+  names, apart from Markdown files that no build embeds;
+- GitHub reports the PR mergeable without conflict, and, when the two changes share such a
+  Markdown file, a trial merge of the PR's head into `master`'s tip (`git merge-tree
+  --write-tree`) is clean;
 - `master`'s tip admits a merge (§ CI Gating): its CI run has finished green, or the PR joins
   the batch above the newest green run.
 
 The PR's green CI at its head and its run record for the head are owed as for any merge. When
-`master`'s change names a file the PR changes, comment-only or not, the PR syncs before it
-merges, under the rules below. That change holds every merge of the batch that the PR's head
-does not contain, so a PR joins a batch only when no merge of it before the PR's own shares a
-file with it, apart from a merge the head contains, which a sync built the head with.
+`master`'s change names a file the PR changes other than Markdown that no build embeds,
+comment-only or not, or when a shared Markdown file does not merge clean, the PR syncs before it
+merges, under the rules below. A Markdown file that both changed and that merges clean owes no
+sync: the merge combines the two edits without anyone reading them together, so two edits that
+contradict each other in one document are caught by the composition check after the merge
+(§ Composition check), which reads the files two merges share. `master`'s change holds every
+merge of the batch that the PR's head does not contain, so a PR joins a batch only when no merge
+of it before the PR's own shares a file with it under these rules, apart from a merge the head
+contains, which a sync built the head with; two PRs that share only Markdown may both join a
+batch when the second still merges clean onto the tip that holds the first.
 `cargo xtask pr-check <N> --gate` checks these conditions and prints which case held.
 
 A sync is a merge of `master` into the PR's branch, and its incoming diff is what that merge
@@ -621,9 +629,10 @@ passes proves a batch's merges together:
   empty when the tip's run passed, and any PR that may merge in every other respect merges then.
 - While the tip's run has not finished (or not started), a PR joins the batch as its next merge
   when the batch holds fewer than four merges and no run of a merge of it has finished red or
-  without a verdict. Its head contains `master`, or the PR is disjoint from `master`'s change
-  since its merge base, which holds every merge of the batch the head lacks (§ Syncing with
-  `master`). A head that contains the tip owes nothing more than a disjoint one: its own run
+  without a verdict. Its head contains `master`, or the PR may merge without a sync: `master`'s
+  change since its merge base, which holds every merge of the batch the head lacks, shares with
+  the PR's at most Markdown that merges clean (§ Syncing with `master`). A head that contains
+  the tip owes nothing more than one that does not: its own run
   proved its change, and the batch's next passing run proves the combination. A batch of four
   merges takes no more until a run of one of them passes.
 - A red run of a merge of the batch, or one that ended without a verdict, is a composition

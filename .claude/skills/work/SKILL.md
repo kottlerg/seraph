@@ -29,7 +29,8 @@ Read `.claude/agents/worker.md` and follow it in **standalone** mode, with these
   follow-up Issue of a scope that has none without asking, any other with the maintainer's
   approval in the conversation.
 - Sync onto `master` yourself right before the validation run when `master` has changed a
-  file the PR changes since its merge base, and again if `master` changes one before the
+  file the PR changes since its merge base (apart from Markdown that no build embeds and that
+  merges clean), and again if `master` changes one before the
   merge, or the gate refuses a merge without a sync for several merge bases or a conflict; any
   other PR merges without a sync once `master`'s tip admits it (a green CI run, or a batch with
   room, docs/conventions.md § CI Gating).

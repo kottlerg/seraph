@@ -1926,9 +1926,23 @@ pub enum MasterCase
     {
         behind: usize, files: usize
     },
+    /// The tip is not, the files the base branch changed since the one merge
+    /// base share with the PR's own change only Markdown files no build
+    /// embeds (`shared`), and a trial merge of the two is clean: `behind`
+    /// commits the head lacks, which change `files` files.
+    MarkdownOverlap
+    {
+        behind: usize,
+        files: usize,
+        shared: Vec<String>,
+    },
     /// The base branch changed these files of the PR's own change since the
-    /// merge base.
+    /// merge base, and they hold a file other than Markdown or one a build
+    /// embeds: only those are named.
     Overlap(Vec<String>),
+    /// The base branch changed only these Markdown files of the PR's own
+    /// change, and a trial merge of the two conflicts.
+    MarkdownConflict(Vec<String>),
     /// The head and the tip have this many merge bases (a criss-cross
     /// history), so no one diff is the PR's own change.
     MergeBases(usize),
@@ -1946,12 +1960,67 @@ impl MasterCase
                 "disjoint: the head lacks {behind} commit(s) of {base}, whose {files} changed \
                  file(s) are none of the PR's"
             ),
+            MasterCase::MarkdownOverlap {
+                behind,
+                files,
+                shared,
+            } => format!(
+                "markdown overlap: the head lacks {behind} commit(s) of {base}, whose {files} \
+                 changed file(s) share only {} Markdown file(s) with the PR's ({}), and a trial \
+                 merge is clean",
+                shared.len(),
+                named_files(shared)
+            ),
             MasterCase::Overlap(shared) => format!(
-                "overlap: {base} changed {} of the PR's files since the merge base",
+                "overlap: {base} changed {} of the PR's files other than Markdown since the \
+                 merge base",
+                shared.len()
+            ),
+            MasterCase::MarkdownConflict(shared) => format!(
+                "markdown conflict: {base} changed {} Markdown file(s) of the PR's since the \
+                 merge base, and a trial merge conflicts",
                 shared.len()
             ),
             MasterCase::MergeBases(n) => format!("{n} merge bases with {base}"),
         }
+    }
+}
+
+/// The first `SHARED_FILES_NAMED` of `shared`, joined, with `...` when there
+/// are more.
+fn named_files(shared: &[String]) -> String
+{
+    let mut named = shared
+        .iter()
+        .take(SHARED_FILES_NAMED)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if shared.len() > SHARED_FILES_NAMED
+    {
+        named.push_str(", ...");
+    }
+    named
+}
+
+/// Whether a merge of `head` into `base` is free of conflict, from `git
+/// merge-tree --write-tree`, which merges without touching the work tree or
+/// the index: it exits 0 for a clean merge and 1 for a conflict.
+fn trial_merge_clean(root: &Path, base: &str, head: &str) -> Result<bool>
+{
+    let output = Command::new("git")
+        .args(["merge-tree", "--write-tree", "--no-messages", base, head])
+        .current_dir(root)
+        .output()
+        .context("failed to launch git merge-tree")?;
+    match output.status.code()
+    {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => bail!(
+            "git merge-tree failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
     }
 }
 
@@ -1974,7 +2043,9 @@ pub fn shared_files(ours: &str, theirs: &str) -> Vec<String>
 /// Read how `head` stands to `base`. The two sides are the net changes
 /// from the merge base, `git diff --name-only --no-renames`, so a rename
 /// names its old and its new path: the files a merge of the two would
-/// combine.
+/// combine. A shared file holds the merge back unless it is Markdown that no
+/// build embeds at either side (docs/conventions.md § Syncing with
+/// `master`); when every shared file is such Markdown, a trial merge decides.
 fn master_case(root: &Path, base: &str, head: &str) -> Result<MasterCase>
 {
     if git_ok(root, &["merge-base", "--is-ancestor", base, head])
@@ -1998,13 +2069,39 @@ fn master_case(root: &Path, base: &str, head: &str) -> Result<MasterCase>
     let shared = shared_files(&ours, &theirs);
     if !shared.is_empty()
     {
-        return Ok(MasterCase::Overlap(shared));
+        let mut embedded = embedded_at(root, base)?;
+        embedded.extend(embedded_at(root, head)?);
+        let blocking: Vec<String> = shared
+            .iter()
+            .filter(|path| !is_markdown(path) || embedded.contains(path))
+            .cloned()
+            .collect();
+        if !blocking.is_empty()
+        {
+            return Ok(MasterCase::Overlap(blocking));
+        }
+        if !trial_merge_clean(root, base, head)?
+        {
+            return Ok(MasterCase::MarkdownConflict(shared));
+        }
     }
     let behind = git(root, &["rev-list", "--count", &format!("{head}..{base}")])?;
-    Ok(MasterCase::Disjoint {
-        behind: behind.trim().parse().unwrap_or(0),
-        files: theirs.lines().filter(|l| !l.is_empty()).count(),
-    })
+    let behind = behind.trim().parse().unwrap_or(0);
+    let files = theirs.lines().filter(|l| !l.is_empty()).count();
+    Ok(
+        if shared.is_empty()
+        {
+            MasterCase::Disjoint { behind, files }
+        }
+        else
+        {
+            MasterCase::MarkdownOverlap {
+                behind,
+                files,
+                shared,
+            }
+        },
+    )
 }
 
 /// The base branch's CI state at its tip: that of the `BASE_WORKFLOW` run on
@@ -2391,27 +2488,24 @@ pub fn check_master(
     match case
     {
         MasterCase::Contained => check_contained(batch, head_selected, base),
-        MasterCase::Overlap(shared) =>
-        {
-            let mut named = shared
-                .iter()
-                .take(SHARED_FILES_NAMED)
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join(", ");
-            if shared.len() > SHARED_FILES_NAMED
-            {
-                named.push_str(", ...");
-            }
-            vec![Diag::error(
-                "gate-includes-master",
-                at,
-                format!(
-                    "{base} is not an ancestor of the PR head and changed files the PR changes \
-                     since the merge base ({named}); sync the branch"
-                ),
-            )]
-        }
+        MasterCase::Overlap(shared) => vec![Diag::error(
+            "gate-includes-master",
+            at,
+            format!(
+                "{base} is not an ancestor of the PR head and changed files the PR changes \
+                 since the merge base, other than Markdown no build embeds ({}); sync the branch",
+                named_files(shared)
+            ),
+        )],
+        MasterCase::MarkdownConflict(shared) => vec![Diag::error(
+            "gate-includes-master",
+            at,
+            format!(
+                "{base} is not an ancestor of the PR head, changed Markdown files the PR changes \
+                 since the merge base ({}), and a trial merge of the two conflicts; sync the branch",
+                named_files(shared)
+            ),
+        )],
         MasterCase::MergeBases(n) => vec![Diag::error(
             "gate-includes-master",
             at,
@@ -2420,7 +2514,7 @@ pub fn check_master(
                  sync the branch"
             ),
         )],
-        MasterCase::Disjoint { .. } =>
+        MasterCase::Disjoint { .. } | MasterCase::MarkdownOverlap { .. } =>
         {
             let mut out = Vec::new();
             match mergeable
@@ -2622,7 +2716,12 @@ fn gate(
         Ok(case) =>
         {
             println!("    master: {}", case.describe(base));
-            let reads = matches!(case, MasterCase::Disjoint { .. } | MasterCase::Contained);
+            let reads = matches!(
+                case,
+                MasterCase::Disjoint { .. }
+                    | MasterCase::MarkdownOverlap { .. }
+                    | MasterCase::Contained
+            );
             let batch = reads.then(|| match &tip
             {
                 Ok(tip) => read_batch(&ctx.root, branch, tip),
@@ -4168,6 +4267,90 @@ mod tests
                 at: "2026-11-24T12:40:05Z".to_owned(),
             },
         ]
+    }
+
+    /// A repository whose PR and master both change `doc.md`, line 1 on
+    /// master and line `pr_line` (1-based, of five) on the PR, master also
+    /// changing `c.rs`; the PR head.
+    fn markdown_overlap(name: &str, pr_line: usize) -> (Repo, String)
+    {
+        let repo = Repo::new(name);
+        repo.git(&["checkout", "-q", "master"]);
+        repo.commit("doc.md", "one\ntwo\nthree\nfour\nfive\n");
+        repo.git(&["branch", "-q", "-f", "pr"]);
+        repo.git(&["checkout", "-q", "pr"]);
+        let mut lines = ["one", "two", "three", "four", "five"];
+        lines[pr_line - 1] = "pr";
+        let head = repo.commit("doc.md", lines.join("\n") + "\n");
+        repo.on_master("doc.md", "master\ntwo\nthree\nfour\nfive\n");
+        repo.on_master("c.rs", "fn c() {}\n");
+        (repo, head)
+    }
+
+    // Defect caught: a PR held for a sync when master shares only Markdown
+    // with it and the two merge clean, or let through when that Markdown
+    // conflicts.
+    #[test]
+    fn a_markdown_only_overlap_merges_without_a_sync_when_the_trial_merge_is_clean()
+    {
+        let (repo, head) = markdown_overlap("master-md-clean", 5);
+        let case = master_case(&repo.root, "master", &head).unwrap();
+        assert_eq!(
+            case,
+            MasterCase::MarkdownOverlap {
+                behind: 2,
+                files: 2,
+                shared: vec!["doc.md".to_owned()]
+            }
+        );
+        let green = batch_of(&[], GREEN);
+        let pass = check_master(&case, "MERGEABLE", Some(&green), None, "master", &head);
+        assert_eq!(pass, [] as [Diag; 0]);
+        let pending = batch_of(&[BaseCi::Pending], GREEN);
+        let joins = check_master(&case, "MERGEABLE", Some(&pending), None, "master", &head);
+        assert_eq!(joins, [] as [Diag; 0]);
+
+        let (repo, head) = markdown_overlap("master-md-conflict", 1);
+        let case = master_case(&repo.root, "master", &head).unwrap();
+        assert_eq!(
+            case,
+            MasterCase::MarkdownConflict(vec!["doc.md".to_owned()])
+        );
+        let found = check_master(&case, "MERGEABLE", Some(&green), None, "master", &head);
+        assert_eq!(rules(&found), ["gate-includes-master"]);
+        assert!(found[0].message.contains("sync"), "{}", found[0].message);
+    }
+
+    // Defect caught: a shared code file, or a shared Markdown file a build
+    // embeds, let through because the other shared files are Markdown.
+    #[test]
+    fn a_shared_file_other_than_unembedded_markdown_still_owes_a_sync()
+    {
+        let (repo, _) = markdown_overlap("master-md-mixed", 5);
+        let head_mixed = repo.commit("c.rs", "fn c() -> u8 {\n    2\n}\n");
+        assert_eq!(
+            master_case(&repo.root, "master", &head_mixed).unwrap(),
+            MasterCase::Overlap(vec!["c.rs".to_owned()])
+        );
+        let (repo, head) = markdown_overlap("master-md-embedded", 5);
+        repo.on_master(
+            "lib.rs",
+            "pub const DOC: &str = include_str!(\"doc.md\");\n",
+        );
+        let found = master_case(&repo.root, "master", &head).unwrap();
+        assert_eq!(found, MasterCase::Overlap(vec!["doc.md".to_owned()]));
+        let green = batch_of(&[], GREEN);
+        assert_eq!(
+            rules(&check_master(
+                &found,
+                "MERGEABLE",
+                Some(&green),
+                None,
+                "master",
+                &head
+            )),
+            ["gate-includes-master"]
+        );
     }
 
     #[test]

@@ -29,7 +29,7 @@ use free_pool::{
     fault_window, leaf_windows, pending_from, region_grants, reserve_pages,
 };
 
-use free_pool::lock::{Once, SpinGuard, SpinMutex, StripeGuard, Stripes};
+use free_pool::lock::{HoldTimes, Once, SpinGuard, SpinMutex, StripeGuard, Stripes};
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels};
 use process_abi::{PROCESS_ABI_VERSION, ProcessInfo, StartupInfo, process_info_ref};
 use syscall_abi::{
@@ -426,25 +426,133 @@ static LEDGER: SpinMutex<MemLedger> = SpinMutex::new(Ledger::new(
 /// § Concurrency).
 static STRIPES: Stripes = Stripes::new();
 
-/// G, held by this thread: the way to the ledger.
-type Held = SpinGuard<'static, MemLedger>;
+/// The kinds of hold of G that [`HOLDS`] counts apart, each with its index
+/// there, which orders its words in `QUERY_POOL_STATUS`
+/// (services/memmgr/docs/ipc-interface.md § Label 6). A hold takes the kind
+/// its holder last set ([`Held::set_kind`]) before its release, `Other` when
+/// none was set.
+#[derive(Clone, Copy)]
+enum HoldKind
+{
+    /// A fault's holds until its run is mapped: the selection and record of
+    /// its run, the funding of its map, an undo; and the one hold of a fault
+    /// that maps no run, with its turn's tail.
+    FaultTake = 0,
+    /// A fault's hold after its map: the unpin and its turn's tail.
+    FaultEnd = 1,
+    /// A cache refill's holds ([`refill_cache`]), from its reply's send.
+    Refill = 2,
+    /// Every other hold.
+    Other = 3,
+}
+
+/// The kinds of [`HoldKind`].
+const HOLD_KINDS: usize = 4;
+
+/// The holds of G by kind, and of a sample of them their cycle-counter ticks
+/// ([`hold_ticks`]), reported in `QUERY_POOL_STATUS`
+/// (services/memmgr/docs/ipc-interface.md § Label 6), so a measurement shows
+/// which sections of the fault path hold G and for how long
+/// (services/memmgr/docs/memory-pool.md § Concurrency). Every hold that
+/// counts excludes every other, as [`HoldTimes`] requires.
+static HOLDS: HoldTimes<HOLD_KINDS> = HoldTimes::new();
+
+/// The cycle counter of this CPU, which times a hold of G ([`HOLDS`]). A
+/// hold is taken and released on one CPU, since only the receive threads
+/// take G and each runs on its own CPU from before its first hold (the main
+/// thread pins itself to CPU 0 before `ledger_init`), so its ticks are that
+/// CPU's alone.
+fn hold_ticks() -> u64
+{
+    bench::Counters::open().read().cycles
+}
+
+/// G, held by this thread: the way to the ledger, and the kind and start of
+/// the hold, which its release counts ([`HOLDS`]).
+struct Held
+{
+    guard: SpinGuard<'static, MemLedger>,
+    kind: HoldKind,
+    /// [`hold_ticks`] at the take, when the hold is one [`HOLDS`] times.
+    taken: Option<u64>,
+}
+
+/// The start of a hold of G just taken: [`hold_ticks`] when [`HOLDS`]
+/// picks the hold to time, else none.
+fn hold_start() -> Option<u64>
+{
+    HOLDS.sample().then(hold_ticks)
+}
+
+impl Held
+{
+    /// Count the hold of G that ends now ([`HOLDS`]).
+    fn count_hold(&self)
+    {
+        HOLDS.count(
+            self.kind as usize,
+            self.taken.map(|taken| (taken, hold_ticks())),
+        );
+    }
+
+    /// Count the hold this guard is in, and every later one, as `kind`.
+    fn set_kind(&mut self, kind: HoldKind)
+    {
+        self.kind = kind;
+    }
+}
+
+impl core::ops::Deref for Held
+{
+    type Target = MemLedger;
+
+    fn deref(&self) -> &MemLedger
+    {
+        &self.guard
+    }
+}
+
+impl core::ops::DerefMut for Held
+{
+    fn deref_mut(&mut self) -> &mut MemLedger
+    {
+        &mut self.guard
+    }
+}
+
+impl Drop for Held
+{
+    // Before the guard, a field, drops and releases G.
+    fn drop(&mut self)
+    {
+        self.count_hold();
+    }
+}
 
 /// Take G for a section of a turn, which starts the section's one deferred
 /// recheck ([`recheck_deferred`]).
 fn lock_ledger() -> Held
 {
-    let held = LEDGER.lock();
+    let guard = LEDGER.lock();
+    let held = Held {
+        guard,
+        kind: HoldKind::Other,
+        taken: hold_start(),
+    };
     begin_section();
     held
 }
 
 /// Run `f` with G released, after sending the limit events of the section
-/// it ends ([`signal_limits`]), and take G again for a new section. G is
-/// never held across a receive, a reply, a wait or a yield, which `f` makes.
+/// it ends ([`signal_limits`]), and take G again for a new section, of the
+/// same kind ([`HOLDS`]). G is never held across a receive, a reply, a wait
+/// or a yield, which `f` makes.
 fn release_for<R>(held: &mut Held, f: impl FnOnce() -> R) -> R
 {
     signal_limits(held);
-    let r = held.unlocked(f);
+    held.count_hold();
+    let r = held.guard.unlocked(f);
+    held.taken = hold_start();
     begin_section();
     r
 }
@@ -497,7 +605,7 @@ fn ledger_init(self_aspace_cap: u64)
             Err(_) => META_ARENA_BASE_DEFAULT,
         };
     SELF_ASPACE.store(self_aspace_cap, Ordering::Release);
-    let mut held = LEDGER.lock();
+    let mut held = lock_ledger();
     let l = &mut *held;
     *l = Ledger::new(
         MappedSlots {
@@ -2200,7 +2308,8 @@ fn pool_run_of(slot: u64) -> Option<FreeRun>
 /// committed draw found too few free pages since the draw room last opened,
 /// so memmgr evicts for frames until it opens, then the receive threads'
 /// cached pages, the lock and restore counts, and the swapped pages of the
-/// chunks lent to the committed draws, one snapshot so the
+/// chunks lent to the committed draws, and the holds of G by kind, one
+/// snapshot so the
 /// pool's accounts sum (services/memmgr/docs/ipc-interface.md § Label 6).
 /// Read-only; the caller asserts `system_ram == kernel_reserved + pool_total`.
 /// `pool_total` is the monotonic owned-RAM counter scaled to bytes; `free` is
@@ -2216,6 +2325,13 @@ fn handle_query_pool_status(l: &mut MemLedger, answer: &mut Answer, boot: &InitB
     let deferred_bytes = l.deferred.pages().saturating_mul(PAGE_SIZE);
     let largest_bytes = l.pool.largest_pages(&l.arena).saturating_mul(PAGE_SIZE);
     let reserve_bytes = reserve_pages(pool_total_pages()).saturating_mul(PAGE_SIZE);
+    let [take, end, refill, other] = [
+        HoldKind::FaultTake,
+        HoldKind::FaultEnd,
+        HoldKind::Refill,
+        HoldKind::Other,
+    ]
+    .map(|kind| HOLDS.read(kind as usize));
     // One `words` call: a chain of `word` calls copies the builder once per
     // word, past the stack-frame bound.
     let words = [
@@ -2250,6 +2366,18 @@ fn handle_query_pool_status(l: &mut MemLedger, answer: &mut Answer, boot: &InitB
         RESTORES.load(Ordering::Relaxed),
         RESTORE_HELD_US.load(Ordering::Relaxed),
         l.lent_pages().saturating_mul(PAGE_SIZE),
+        take.0,
+        take.1,
+        take.2,
+        end.0,
+        end.1,
+        end.2,
+        refill.0,
+        refill.1,
+        refill.2,
+        other.0,
+        other.1,
+        other.2,
     ];
     let reply = IpcMessage::builder(memmgr_errors::SUCCESS)
         .words(0, &words)
@@ -3274,6 +3402,7 @@ fn select_fault_pages(
 /// region ([`attachment_fault`]).
 fn handle_fault(held: &mut Held, req: &IpcMessage, answer: &mut Answer)
 {
+    held.set_kind(HoldKind::FaultTake);
     let l: &mut MemLedger = held;
     if req.word(0) != syscall_abi::FAULT_KIND_VM
     {
@@ -3369,7 +3498,13 @@ fn handle_fault(held: &mut Held, req: &IpcMessage, answer: &mut Answer)
     target.cache = answer.cache;
     match serve_span(held, &target, &region, reg, req.word(2), span_pages)
     {
-        Ok(()) => answer.set_status(syscall_abi::FAULT_REPLY_RESUME),
+        Ok(()) =>
+        {
+            // The run is mapped, and G is held again for the unpin and the
+            // turn's tail.
+            held.set_kind(HoldKind::FaultEnd);
+            answer.set_status(syscall_abi::FAULT_REPLY_RESUME);
+        }
         Err((reason, detail)) => decline_fault(answer, reason, detail),
     }
 }
@@ -6351,6 +6486,14 @@ fn main(startup: &StartupInfo, sched_control: u64) -> !
         syscall::thread_exit();
     };
 
+    // The main thread is CPU 0's receive thread; each other CPU gets its own
+    // (services/memmgr/docs/memory-pool.md § Receive threads). It moves there
+    // before its first hold of G, so every hold is timed on one CPU
+    // ([`hold_ticks`]): a running thread leaves its CPU for the one its
+    // affinity names at its next schedule, which the yield makes now.
+    let _ = syscall::thread_set_affinity(startup.self_thread, 0);
+    let _ = syscall::thread_yield();
+
     // The ledger maps arena and index pages into memmgr's own AS; record the
     // cap and draw the arena base before the first run is ingested (whose
     // insert carves the first arena page).
@@ -6387,9 +6530,8 @@ fn main(startup: &StartupInfo, sched_control: u64) -> !
     // before (services/memmgr/docs/memory-pool.md § Eviction).
     let _ = evict::start_worker(l, startup.self_cspace, sched_control);
 
-    // The main thread is CPU 0's receive thread; each other CPU gets its own
-    // (services/memmgr/docs/memory-pool.md § Receive threads). The threads
-    // read the bootstrap from `BOOT`, set before any of them starts. A
+    // The other receive threads read the bootstrap from `BOOT`, set before
+    // any of them starts. A
     // receive thread with no chunk buffer could restore no chunk: memmgr
     // refuses to serve without the main thread's, as without its boot records.
     let Some(chunk_buf) = map_chunk_buf(l, 0)
@@ -6397,7 +6539,6 @@ fn main(startup: &StartupInfo, sched_control: u64) -> !
     {
         syscall::thread_exit();
     };
-    let _ = syscall::thread_set_affinity(startup.self_thread, 0);
     let _ = BOOT.set(boot);
     start_receive_threads(l, startup.self_cspace, sched_control);
     drop(held);
@@ -6596,6 +6737,7 @@ fn refill_cache(held: &mut Held, answer: &mut Answer)
         return;
     }
     answer.flush(held);
+    held.set_kind(HoldKind::Refill);
     // The flush released G: another thread may have moved the level off
     // NORMAL and drained the caches since.
     if current_pressure() != PressureLevel::Normal

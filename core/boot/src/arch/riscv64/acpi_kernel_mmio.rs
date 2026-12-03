@@ -6,7 +6,7 @@
 //! RISC-V `kernel_mmio` extraction from ACPI.
 //!
 //! Reads the MADT's APLIC, IMSIC and RINTC structures (types 0x1A, 0x19,
-//! 0x18) into [`KernelMmio::aplic`] and [`KernelMmio::imsic`], the SPCR's
+//! 0x18) into [`KernelMmio::aplics`] and [`KernelMmio::imsic`], the SPCR's
 //! UART into [`KernelMmio::uart_base`] and `uart_size`, and the RHCT into
 //! the non-MMIO hart facts [`KernelMmio::timebase_freq`] and
 //! [`KernelMmio::hart_caps`]. Fields already non-zero are left untouched so
@@ -39,7 +39,8 @@ pub fn spcr_uart_base(acpi: &Acpi<'_, '_>) -> Option<u64>
 
 /// Populate the arch-specific `kernel_mmio` fields for RISC-V from ACPI:
 /// - The MADT's APLIC, IMSIC and RINTC structures ([`madt_aia`]) →
-///   `km.aplic` and `km.imsic`.
+///   `km.aplics` (every APLIC structure, each at its GSI base) and
+///   `km.imsic`.
 /// - The SPCR ([`spcr_uart_base`]) → `km.uart_base`; `km.uart_size` is the
 ///   ns16550a conventional [`NS16550A_MMIO_SIZE`] (0x100), since SPCR
 ///   carries no size.
@@ -71,16 +72,17 @@ pub fn parse_kernel_mmio(acpi: &Acpi<'_, '_>, km: &mut KernelMmio)
     km.hart_caps |= caps;
 }
 
-/// Write the MADT's supervisor-level APLIC domain and IMSIC layout
-/// ([`madt_aia`]) into `km.aplic` and `km.imsic`, each only when still zero.
+/// Write the MADT's supervisor-level APLIC domains and IMSIC layout
+/// ([`madt_aia`]) into `km.aplics` and `km.imsic`, each only when still
+/// empty.
 /// An IMSIC whose harts' files lie off its layout is not reported, and a
 /// diagnostic names the first such hart.
 fn fill_aia(table: &[u8], km: &mut KernelMmio)
 {
     let aia = madt_aia(table);
-    if km.aplic.base == 0
+    if km.aplics.is_empty()
     {
-        km.aplic = aia.aplic;
+        km.aplics = aia.aplics;
     }
     if km.imsic.base == 0
     {

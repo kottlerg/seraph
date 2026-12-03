@@ -738,9 +738,9 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         self.short.note(self.pass, spare);
     }
 
-    /// Protect the committed chunk of region `reg` at `base`, just restored,
-    /// from background eviction until the draw room opens, while a committed
-    /// draw is short ([`ShortDraw::protect`]).
+    /// Protect the committed or lent chunk of region `reg` at `base`, just
+    /// restored, from background eviction until the draw room opens, while a
+    /// committed draw is short ([`ShortDraw::protect`]).
     pub fn protect_restored(&mut self, reg: NodeIdx, base: u64)
     {
         self.short.protect(reg, base);

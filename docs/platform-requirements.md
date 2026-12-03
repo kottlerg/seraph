@@ -258,7 +258,9 @@ Each feature is classified per architecture as one of:
 - **ASID-tagged TLBs** — the `satp` ASID field, the RISC-V counterpart of PCID; see
   [memory-model.md](memory-model.md).
 - **AIA (Ssaia, APLIC, IMSIC)** — the only external-interrupt path the kernel drives: Ssaia on
-  every hart, a supervisor-level APLIC domain that supports MSI delivery mode, and a
+  every hart, at least one supervisor-level APLIC domain, every one reported in
+  `KernelMmio.aplics` and supporting MSI delivery mode and forwarding to the boot hart's file as the
+  boot probe checks (a domain that fails is refused), and a
   supervisor-level IMSIC file per hart at the layout the firmware tables report (both from
   `BootInfo.kernel_mmio`). The kernel halts the boot without them (see
   [initialization.md](../core/kernel/docs/initialization.md) § Phase 5: Architecture Hardware
@@ -440,7 +442,8 @@ feature it halts with a message naming the specific feature, rather than failing
   extensions, AIA) are asserted by that subsystem during boot — the timer, for example, refuses to
   boot unless the bootloader confirmed Sstc (and a timebase frequency) for every hart from the
   firmware tables (ACPI RHCT, or the DTB `/cpus` nodes), and the interrupt initialisation unless it
-  confirmed Ssaia for every hart and reported a supervisor-level APLIC domain and IMSIC layout.
+  confirmed Ssaia for every hart and reported at least one supervisor-level APLIC domain and an
+  IMSIC layout, and halts when no reported domain passes the boot probe.
 
 Platform features that are not CPU-detectable (the PIT, UEFI, ACPI/DTB, the UART) are not probed by
 the gate; their absence manifests as a boot failure on the discovery path they feed. Where the

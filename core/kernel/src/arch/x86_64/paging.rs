@@ -872,6 +872,29 @@ pub unsafe fn map_user_page_pooled(
     Ok(classify_user_map(prior, pte.0))
 }
 
+/// Pages one [`map_user_group_pooled`] call maps: one, since x86-64 has no
+/// contiguity hint for 4 KiB leaves, so every page is mapped on its own.
+pub const USER_MAP_GROUP_PAGES: usize = 1;
+
+/// The x86-64 side of the RISC-V group map: no group exists, so it maps
+/// nothing and returns `false`; `syscall::mem` never calls it, since
+/// [`USER_MAP_GROUP_PAGES`] is one.
+///
+/// # Safety
+/// None needed: it touches no state.
+#[cfg(not(test))]
+pub unsafe fn map_user_group_pooled(
+    _root_virt: u64,
+    _virt: u64,
+    _phys: u64,
+    _flags: crate::mm::paging::PageFlags,
+    _grant: LeafGrant,
+    _aso: &crate::cap::object::AddressSpaceObject,
+) -> bool
+{
+    false
+}
+
 /// A user 4 KiB leaf for `phys` with the rights of `flags` and the software
 /// bits of `grant`.
 fn new_user_leaf(phys: u64, flags: PageFlags, grant: LeafGrant) -> PageTableEntry

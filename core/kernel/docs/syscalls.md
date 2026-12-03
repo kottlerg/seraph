@@ -556,9 +556,9 @@ releases the pending caller (a receive refused before then leaves the binding, a
 try-once that finds no caller, which therefore leaves the reply owed; a try-once that finds one
 releases the pending caller as it binds the new one, and a bounded receive releases it before it
 waits, whether or not the wait then times out): its `SYS_IPC_CALL` returns `Interrupted`, a
-fault-blocked caller is killed as for any cancelled fault episode (for the fault of a restartable
-syscall's user copy, that syscall fails with `InvalidAddress`), and a caller blocked in an upcall
-delivery has its upcall dropped and resumes
+fault-blocked caller is killed as for any fault episode its handler's side cancels (for the fault
+of a restartable syscall's user copy, that syscall fails with `InvalidAddress`), and a caller
+blocked in an upcall delivery has its upcall dropped and resumes
 ([fault-handling.md](../../../docs/fault-handling.md#asynchronous-upcalls) § Asynchronous Upcalls).
 The binding is therefore never overwritten ([ipc-design.md](../../../docs/ipc-design.md) § The
 Call/Reply Model).
@@ -1894,7 +1894,9 @@ one batch to the next.
 
 Between two batches the call takes the interrupts pending on its CPU and then, when that CPU's
 return work holds a stop, an upcall, or a run-limit fault, or a preemption with a thread queued on
-the CPU that outranks the caller, or when the caller is marked to leave the CPU (stopped by
+the CPU that outranks the caller or with a home pass's displacement request naming the caller
+([scheduler.md](scheduler.md) § Wake Preemption, The home pass's displacement), or when the caller
+is marked to leave the CPU (stopped by
 `SYS_THREAD_STOP`, held by `SYS_ASPACE_HOLD`, or moved by a hard-affinity change;
 [scheduling-internals.md](scheduling-internals.md) § Return Work), returns the pages zeroed so far;
 the return to user mode that follows switches, stops or delivers, and deschedules a caller marked to
@@ -1903,8 +1905,11 @@ The return work is read only between batches, so every call zeroes at least one 
 that is always outranked still advances. A slice expiry does not end the call: a tick that lands in
 a window between batches refills the slice without rescheduling, as in every preemption-disabled
 window (§ `SYS_THREAD_STOP`, Latency contract). The return switches only to a thread that outranks
-the caller, so a thread at the caller's own level runs at the caller's first slice expiry with
-preemption enabled after that refill, a full slice later at the least, not when the call returns. A
+the caller, or, when a home pass displaces the caller, to the head of the CPU's front segment: the
+threads passed there, the one passed home among them, run in the order of their links before the
+caller ([scheduler.md](scheduler.md) § Run Queue Structure). Any other thread at the caller's own
+level runs at the caller's first slice expiry with preemption enabled after that refill, a full
+slice later at the least, not when the call returns. A
 batch after the first whose checks fail (a split shrank the region, a retype reached the range, the
 handle was revoked or deleted) also ends the call with the count so far, and the next call, starting
 at that batch, returns the error.
@@ -3272,11 +3277,12 @@ the acknowledgements is delivered again, as on x86-64.
 **Errors:** `InvalidCapability`, `InsufficientRights` (a cap lacks Notify),
 `InvalidArgument` (IRQ cap covers more than one line, or names an id outside the lines the
 discovered interrupt controllers implement: on x86-64 a GSI above the highest an I/O APIC reports,
-where the root Interrupt cap spans 32768 GSIs; on RISC-V a source outside the APLIC's reported
-`1..=riscv,num-sources`, where the root Interrupt cap spans the APLIC's 1024-id space; or `mode`
-sets a bit outside `IRQ_MODE_MASK`, differs from the mode the line is routed in, or is not 0 for a
-message-signaled target), `InvalidState` (the line is not routed, § `SYS_IRQ_ROUTE`; an id within
-those bounds that no controller implements, an x86-64 GSI between two I/O APICs' ranges, never is),
+where the root Interrupt cap spans 32768 GSIs; on RISC-V an id above the highest an admitted APLIC
+domain implements, where the root Interrupt cap spans 32768 ids; or `mode` sets a bit outside
+`IRQ_MODE_MASK`, differs from the mode the line is routed in, or is not 0 for a message-signaled
+target), `InvalidState` (the line is not routed, § `SYS_IRQ_ROUTE`; an id within those bounds
+that no controller implements, an x86-64 GSI between two I/O APICs' ranges, or a RISC-V id between
+two domains' ranges or of a domain the boot refused, never is),
 `QuotaExceeded` (the notification's object holds as many references as it may
 (`REF_COUNT_LIMIT`); the line already holds `MAX_IRQ_BINDINGS` bindings, through other objects; or
 a message-signaled target already holds its one binding, through another object). Nothing changes
@@ -3470,9 +3476,9 @@ APIC redirection entry is programmed: with interrupt remapping off (§ `SYS_IRQ_
 compatibility format, naming the CPU's APIC id; with it on in the remappable format, naming the
 handle of the vector's remapping entry (`CAP_INFO_IRQ_REMAP_ENTRY`; handle bits 14:0 in entry
 bits 63:49, the format bit 48, handle bit 15 in bit 11, and the vector kept in bits 7:0, which an
-I/O APIC matches against an EOI). On RISC-V the APLIC source is given a target hart and an
-interrupt identity in that hart's supervisor-level IMSIC file. `irq_cap`'s own object becomes the
-route's holder.
+I/O APIC matches against an EOI). On RISC-V the interrupt id's APLIC source is given a target
+hart and an interrupt identity in that hart's supervisor-level IMSIC file. `irq_cap`'s own object
+becomes the route's holder.
 
 A line already routed in `mode` gains the object as a further holder; through an object that holds
 the route already the call changes nothing. The route, and so the line's CPU, slot and mode, lasts
@@ -3495,8 +3501,8 @@ boot.
 **Errors:** `InvalidCapability` (`irq_cap` names no Interrupt capability), `InsufficientRights`
 (it lacks Mint), `InvalidArgument` (it covers more than one id, or names a message-signaled
 target, or an id no discovered interrupt controller implements: on x86-64 a GSI no I/O APIC
-reports, where the root Interrupt cap spans 32768 GSIs; on RISC-V a source outside the APLIC's
-reported `1..=riscv,num-sources`, where the root Interrupt cap spans the APLIC's 1024-id space;
+reports, where the root Interrupt cap spans 32768 GSIs; on RISC-V an id outside those an
+admitted APLIC domain implements, where the root Interrupt cap spans 32768 ids;
 see [arch-interface.md](arch-interface.md) § Module-level constants and free functions; or `mode`
 sets a bit outside `IRQ_MODE_MASK`, or differs from the mode the line is routed in),
 `QuotaExceeded` (no CPU the current formats can name has a free slot: on x86-64 a device IDT
@@ -3795,17 +3801,23 @@ accessed bits. A pager calls it to find cold pages.
 
 Under the space's page-table lock the kernel reads the accessed (A) bit of each page's user leaf,
 changing none. Page `i` of the range is bit `i % 8` of byte `i / 8`, set when the page's A bit is
-set. A page with no leaf reads clear, and so do the bits of the last byte past `pages`. The kernel
-copies the bitmap to `bitmap_ptr`, then takes the lock again and clears A on each reported page
-that is still mapped. A page that gains A between the read and the clear was not reported and
-keeps the bit for the next harvest; a reported page accessed again in that window loses that
-access. No TLB entry is flushed, so a CPU that still caches a page's translation completes its
-accesses without setting A, and the next harvest can under-report the page. Every leaf the kernel
-installs or rewrites (`SYS_MEM_MAP`, `SYS_MEM_PROTECT`, a NAPOT demotion on riscv64) carries A, so
-a page mapped or reprotected since the previous harvest reads accessed. A set bit therefore means
-the page was accessed or its leaf written; a clear bit is a hint that it was not. On riscv64 the
-kernel sets A in its fault path when the hart does not
-([memory-internals.md § Accessed Bits](memory-internals.md#accessed-bits)).
+set. On riscv64 a page whose leaf is a member of a 64 KiB NAPOT group reads set when the A bit of
+any member of its group is set, since a hart may set A on whichever member it read: the report is
+per group there. A page with no leaf reads clear, and so do the bits of the last byte past `pages`.
+The kernel copies the bitmap to `bitmap_ptr`, then takes the lock again and clears A on each
+reported page that is still mapped. A page that gains A between the read and the clear was not
+reported and keeps the bit for the next harvest; a reported page accessed again in that window loses
+that access. A group's members are cleared in place, without demoting the group, and only when the
+range covers the group and the read reported every page of it, since a hart may have recorded an
+access to a page outside the range, or to one not reported (a group formed between the read and the
+clear), on a member that would be cleared: the group reads set until such a harvest, an
+over-report, never an under-report. No TLB entry is flushed, so a CPU that still caches a page's
+translation completes its accesses without setting A, and the next harvest can under-report the
+page. Every leaf the kernel installs or rewrites (`SYS_MEM_MAP`, `SYS_MEM_PROTECT`) carries A, so a
+page mapped or reprotected since the previous harvest reads accessed. A set bit therefore means the
+page was accessed or its leaf written; a clear bit is a hint that it was not. On riscv64 the kernel
+sets A in its fault path when the hart does not ([memory-internals.md § Accessed
+Bits](memory-internals.md#accessed-bits)).
 
 **Capability requirement:** `aspace_cap` MUST have the Map right. A holder of Map can already
 observe access to a page by unmapping it and waiting for the fault, so the call discloses nothing
@@ -4521,8 +4533,8 @@ intact (see [capability-internals.md](capability-internals.md) § Safe Delegatio
   bounded batches or in preempt-disabled, interrupt-enabled windows, and re-check
   state between batches (see [scheduling-internals.md](scheduling-internals.md)
   § Lock Hierarchy). `SYS_MEMORY_ZERO` and `SYS_MEMORY_WRITE`, whose length the caller chooses,
-  also return between two of their batches when a thread may outrank the caller, with the pages
-  stored so far (§ `SYS_MEMORY_ZERO`, § `SYS_MEMORY_WRITE`).
+  also return between two of their batches when a thread may outrank the caller or a home pass
+  displaces it, with the pages stored so far (§ `SYS_MEMORY_ZERO`, § `SYS_MEMORY_WRITE`).
 
 - **Blocking syscalls are interruptible.** Any syscall that can block (`SYS_IPC_CALL`,
   `SYS_IPC_RECV`, `SYS_IPC_REPLY_RECV`, `SYS_NOTIFICATION_WAIT`, `SYS_EVENT_RECV`,
@@ -4574,7 +4586,7 @@ intact (see [capability-internals.md](capability-internals.md) § Safe Delegatio
 | `KLOG_READ_MAX` | 16384 | Most bytes one `SYS_KERNEL_LOG_READ` writes |
 | `KLOG_STALL_MS` | 1000 | Milliseconds an attached kernel log reader may leave a record unread, measured from its append or from the reader's last read of a new record when that came later, before the kernel writes its lines directly |
 | `PMU_CONFIGURE_MAX` | 8 | Most events one `SYS_PMU_CONFIGURE` takes |
-| `BOOT_PROTOCOL_VERSION` | 27 | Expected version in `BootInfo.version` |
+| `BOOT_PROTOCOL_VERSION` | 28 | Expected version in `BootInfo.version` |
 
 The values are those of the [`abi/syscall`](../../../abi/syscall/src/lib.rs) and
 [`abi/boot-protocol`](../../../abi/boot-protocol/src/lib.rs) crates, which are the

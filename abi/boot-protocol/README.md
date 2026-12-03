@@ -102,6 +102,30 @@ A compliant bootloader MUST NOT:
 
 ---
 
+## riscv64 Interrupt Ids
+
+On riscv64 an interrupt id names one wired source of one supervisor-level APLIC domain
+(`KernelMmio.aplics`): source `s` of a domain is id `gsi_base + s`, for `s` in
+`1..=sources` (`AplicDomain` in [`src/lib.rs`](src/lib.rs)). A compliant bootloader sets each
+domain's `gsi_base` as follows, and every other component that turns a firmware description of a
+line into an id applies the same rule:
+
+- **ACPI.** `gsi_base` is the MADT APLIC structure's Global System Interrupt Base, so an id is
+  the GSI the firmware's other tables (a `_PRT` route, a `_CRS` interrupt, the SPCR) name the
+  line by.
+- **Devicetree.** A devicetree names a line by its APLIC node and source, and has no GSI, so the
+  id is defined here. The supervisor-level domains are the `riscv,aplic` nodes with a `reg`
+  whose `msi-parent` is the supervisor-level IMSIC. Ordered by the base of their first `reg`
+  window, tree order between equal bases, each domain's `gsi_base` is the sum of the
+  `riscv,num-sources` of the domains before it. On QEMU's `virt` machine this gives the
+  numbering its ACPI tables give.
+
+The kernel routes only an id below the width of its interrupt id space (`ROOT_IRQ_COUNT`); it
+refuses a domain whose ids pass that width or overlap another domain's
+([core/kernel/docs/initialization.md](../../core/kernel/docs/initialization.md) § Phase 5).
+
+---
+
 ## Source Layout
 
 ```

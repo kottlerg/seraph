@@ -9,8 +9,8 @@
 //! 1. Installs `trap_entry` in `stvec` (direct mode).
 //! 2. Clears `sstatus.SIE`, `sstatus.SPP`, `sstatus.SUM` for a clean initial state.
 //! 3. Enables `sie.SSIP` (IPIs), `sie.STIP` (timer), and `sie.SEIP` (external) bits.
-//! 4. Brings up AIA ([`super::aia`]): the APLIC domain in MSI delivery mode and
-//!    each hart's IMSIC interrupt file.
+//! 4. Brings up AIA ([`super::aia`]): each APLIC domain in MSI delivery mode, probed
+//!    on the boot hart, and each hart's IMSIC interrupt file.
 //!
 //! The trap vector dispatches:
 //! - Software interrupt (scause = 1 | MSB) → `handle_software_interrupt` (TLB shootdown /
@@ -807,7 +807,7 @@ unsafe fn terminate_faulted_thread(
         let reason = syscall::EXIT_FAULT_BASE.saturating_add(cause_code);
 
         // Terminal fault (no handler bound, or a Kill outcome: the handler
-        // replied KILL or the episode was cancelled; see docs/fault-handling.md
+        // replied KILL or its side cancelled the episode; see docs/fault-handling.md
         // § Delivery, Resume, and Kill): record it on the faulting thread's
         // address space before the `Exited` commit, so a holder that reads
         // the thread `Exited` also reads the space ended
@@ -1096,7 +1096,7 @@ unsafe fn redirect_user_fault(
     }
 }
 
-/// Mask (disable) APLIC source `irq` (`aia::mask`).
+/// Mask (disable) the APLIC source of interrupt id `irq` (`aia::mask`).
 pub fn mask(irq: u32)
 {
     #[cfg(not(test))]
@@ -1105,8 +1105,8 @@ pub fn mask(irq: u32)
     let _ = irq;
 }
 
-/// Unmask (enable) routed APLIC source `irq`, pending a level-sensitive source again
-/// while it is still asserted (`aia::unmask`).
+/// Unmask (enable) the APLIC source of routed interrupt id `irq`, pending a
+/// level-sensitive source again while it is still asserted (`aia::unmask`).
 pub fn unmask(irq: u32)
 {
     #[cfg(not(test))]
@@ -1115,7 +1115,8 @@ pub fn unmask(irq: u32)
     let _ = irq;
 }
 
-/// Route device IRQ (APLIC source) `irq`, leaving it masked at the controller: pick
+/// Route device IRQ `irq` (an APLIC domain's source, `aia::route`), leaving it masked
+/// at the controller: pick
 /// its target hart (the next in turn with a free IMSIC identity,
 /// `irq::next_target_cpu`), take an identity in that hart's file, and program the
 /// source's trigger and polarity from `mode` (the `SYS_IRQ_ROUTE` word, which
@@ -1126,7 +1127,7 @@ pub fn unmask(irq: u32)
 /// neither does, so the source is not routed when this runs.
 ///
 /// # Errors
-/// `NoSuchLine` for a source outside `1..=aia::source_count()`; `Exhausted` when no
+/// `NoSuchLine` for an id no usable APLIC domain implements; `Exhausted` when no
 /// hart's file has a free identity.
 ///
 /// # Safety
@@ -1189,7 +1190,7 @@ pub fn remap_handles() -> Result<u64, crate::irq::RemapError>
     Err(crate::irq::RemapError::NotSupported)
 }
 
-/// Release APLIC source `irq`'s route: disable it, make it inactive, and free its
+/// Release interrupt id `irq`'s route: disable its source, make it inactive, and free its
 /// identity in its target hart's file (`aia::unroute`, which reads the route it
 /// recorded, so `_target` is not needed).
 ///
@@ -1257,14 +1258,14 @@ pub fn message_data(target: crate::irq::Target) -> u32
     target.slot
 }
 
-/// Number of interrupt lines the routing table covers: APLIC sources
-/// `0..=aia::source_count()` (source 0 reserved).
+/// Number of interrupt lines the routing table covers: ids `0..aia::id_count()`,
+/// through the highest id an admitted APLIC domain implements (id 0 never a line).
 #[cfg(not(test))]
 #[must_use]
 pub fn irq_line_count() -> u32
 {
-    // At most 1024: an APLIC has at most 1023 sources.
-    super::aia::source_count().saturating_add(1)
+    // At most ROOT_IRQ_COUNT: init_bsp admits no domain with an id past it.
+    super::aia::id_count()
 }
 
 /// Claim this hart's top pending IMSIC identity and dispatch it to the source its
@@ -1355,15 +1356,16 @@ unsafe fn set_user_counters()
 }
 
 /// Initialise supervisor trap infrastructure for the BSP, and the APLIC
-/// domain. The BSP's IMSIC file is initialised by [`init_bsp_local`], once its
-/// per-CPU pointer is installed. `allocator` is unused: the APLIC keeps no state
-/// the kernel allocates (the x86-64 item allocates its I/O APICs' kept entries).
+/// domains, whose per-id route words `allocator` provides
+/// (`aia::init_route_storage`; the x86-64 item allocates its I/O APICs' kept
+/// entries the same way). The BSP's IMSIC file is initialised, and the domains
+/// probed, by [`init_bsp_local`], once its per-CPU pointer is installed.
 ///
 /// # Safety
 /// Must execute in supervisor mode with the direct physical map active, once,
 /// on the BSP.
 #[cfg(not(test))]
-pub unsafe fn init(_allocator: &mut crate::mm::BuddyAllocator)
+pub unsafe fn init(allocator: &mut crate::mm::BuddyAllocator)
 {
     // Install trap vector (stvec is a per-hart CSR; also called from init_ap).
     // SAFETY: caller ensures execution in S-mode; trap_entry is valid.
@@ -1429,17 +1431,21 @@ pub unsafe fn init(_allocator: &mut crate::mm::BuddyAllocator)
     // SAFETY: caller ensures S-mode on the BSP.
     unsafe { set_user_counters() };
 
-    // Bring up the APLIC domain (every source inactive and disabled, whatever
-    // firmware left enabled), whose source count sizes the IRQ routing table.
+    // Bring up the APLIC domains (every source inactive and disabled, whatever
+    // firmware left enabled), whose ids size the IRQ routing table and the
+    // route words.
     // SAFETY: the BSP in S-mode, once, with the direct map active and SIE clear
     // (above).
     unsafe { super::aia::init_bsp() };
+    super::aia::init_route_storage(allocator);
 }
 
 /// Initialise the BSP's own interrupt-controller state that needs its per-CPU
 /// pointer: its IMSIC file, whose first access to the AIA CSRs recovers from
 /// a trap and so runs on the trap entry's per-CPU stack floor and reads
-/// `current_cpu()` (`aia::init_hart`). Each AP does the same in [`init_ap`].
+/// `current_cpu()` (`aia::init_hart`), as each AP does in [`init_ap`]; then
+/// probe each APLIC domain's forward to that file (`aia::probe_domains`),
+/// which halts the boot when no domain forwards.
 ///
 /// # Safety
 /// Must execute in supervisor mode on the BSP, once, with interrupts disabled,
@@ -1456,6 +1462,10 @@ pub unsafe fn init_bsp_local()
     // per-CPU pointer (`percpu::init_bsp`) installed (caller contract); Phase
     // 4 allocated the EID rows.
     unsafe { super::aia::init_hart(current_hart()) };
+    // SAFETY: once, on the BSP after `init` brought up the domains and its own
+    // file is initialised (above), SIE clear; no line is routed or target
+    // minted before Phase 9.
+    unsafe { super::aia::probe_domains(current_hart()) };
 }
 
 /// No-op stub for host tests.
@@ -1604,7 +1614,7 @@ pub fn are_enabled() -> bool
     sstatus & (1 << 1) != 0
 }
 
-/// Acknowledge APLIC source `irq` at the controller after its dispatch: a no-op on
+/// Acknowledge interrupt id `irq` at the controller after its dispatch: a no-op on
 /// AIA. The claim (`aia::claim`) already cleared the identity's pending bit in the
 /// hart's IMSIC file, which needs no completion, and the APLIC cleared the source's
 /// pending bit when it forwarded it; a level-sensitive source still asserted is

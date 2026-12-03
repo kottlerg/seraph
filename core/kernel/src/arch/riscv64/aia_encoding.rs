@@ -4,9 +4,10 @@
 // core/kernel/src/arch/riscv64/aia_encoding.rs
 
 //! RISC-V Advanced Interrupt Architecture register-map arithmetic: the APLIC
-//! and IMSIC bounds the specification sets, the APLIC source modes and MSI
-//! targets, the IMSIC register count and EID rows, and the routed-source word
-//! (`aia` drives the controllers with them).
+//! and IMSIC bounds the specification sets, the admission of an APLIC domain
+//! and the location of an interrupt id among the admitted ones, the APLIC
+//! source modes and MSI targets, the IMSIC register count and EID rows, and the
+//! routed-source word (`aia` drives the controllers with them).
 //!
 //! Pure functions of their arguments with no dependency on the rest of the
 //! arch module.
@@ -31,16 +32,167 @@ pub(super) const IMSIC_MAX_IDS: u32 = 2047;
 /// its Hart Index field is bits 31:18, 14 bits wide.
 pub(super) const APLIC_MAX_HART_INDEX: u32 = (1 << 14) - 1;
 
-/// The source count of an APLIC domain reporting `reported` sources: the report
-/// when it lies in `1..=APLIC_MAX_SOURCES`, else `None` (no domain, or a count
-/// the specification does not admit; the boot refuses either).
-pub(super) fn aplic_sources_for(reported: u64) -> Option<u32>
+/// A supervisor-level APLIC domain the kernel admitted: its register window's
+/// physical base, and the interrupt ids `gsi_base + 1..=gsi_base + sources`
+/// its sources `1..=sources` are (`abi/boot-protocol/README.md` § riscv64
+/// Interrupt Ids). A domain the boot probe refused keeps its place with
+/// `sources` 0, so it implements no id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Domain
 {
-    match u32::try_from(reported)
+    /// Physical base of the domain's register window.
+    pub base: u64,
+    /// The id below the domain's source 1.
+    pub gsi_base: u32,
+    /// Number of sources the domain implements, 0 once refused.
+    pub sources: u32,
+}
+
+impl Domain
+{
+    /// The domain's first and last interrupt id, as `u64` so neither wraps.
+    const fn ids(self) -> (u64, u64)
     {
-        Ok(n) if (1..=APLIC_MAX_SOURCES).contains(&n) => Some(n),
-        _ => None,
+        // u32 values widened to u64 do not wrap, and `first` is at least 1.
+        let first = (self.gsi_base as u64).wrapping_add(1);
+        (
+            first,
+            first.wrapping_add(self.sources as u64).wrapping_sub(1),
+        )
     }
+}
+
+/// The check a reported APLIC domain fails, so the kernel refuses it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DomainCheck
+{
+    /// A zero base, or a window smaller than [`APLIC_MIN_WINDOW`].
+    Window,
+    /// A source count outside `1..=APLIC_MAX_SOURCES`.
+    Sources,
+    /// An id at or past the interrupt id space's width.
+    IdSpace,
+    /// An id an admitted domain implements too.
+    Overlap,
+    /// The domain does not read back MSI delivery mode.
+    MsiMode,
+    /// The boot probe saw no forward from the domain.
+    Probe,
+}
+
+impl DomainCheck
+{
+    /// The check's name, as a refusal's log line gives it.
+    pub(super) const fn name(self) -> &'static str
+    {
+        match self
+        {
+            Self::Window => "window",
+            Self::Sources => "sources",
+            Self::IdSpace => "id-space",
+            Self::Overlap => "overlap",
+            Self::MsiMode => "msi-mode",
+            Self::Probe => "probe",
+        }
+    }
+}
+
+/// The domain the bootloader reports as `reported`, admitted when its window
+/// has a non-zero base and at least [`APLIC_MIN_WINDOW`] bytes, its source count
+/// lies in `1..=APLIC_MAX_SOURCES`, its last id is below `id_count`, and none
+/// of its ids is one of `admitted`'s.
+///
+/// # Errors
+/// The first check, in that order, the domain fails.
+pub(super) fn admit_domain(
+    reported: &boot_protocol::AplicDomain,
+    admitted: impl IntoIterator<Item = Domain>,
+    id_count: u32,
+) -> Result<Domain, DomainCheck>
+{
+    if reported.base == 0 || reported.size < APLIC_MIN_WINDOW
+    {
+        return Err(DomainCheck::Window);
+    }
+    if !(1..=APLIC_MAX_SOURCES).contains(&reported.sources)
+    {
+        return Err(DomainCheck::Sources);
+    }
+    let domain = Domain {
+        base: reported.base,
+        gsi_base: reported.gsi_base,
+        sources: reported.sources,
+    };
+    let (first, last) = domain.ids();
+    if last >= u64::from(id_count)
+    {
+        return Err(DomainCheck::IdSpace);
+    }
+    let overlaps = |other: Domain| {
+        let (other_first, other_last) = other.ids();
+        other.sources != 0 && first <= other_last && other_first <= last
+    };
+    if admitted.into_iter().any(overlaps)
+    {
+        return Err(DomainCheck::Overlap);
+    }
+    Ok(domain)
+}
+
+/// The number of the `count` domains `domain(0..count)`, sorted by `gsi_base`,
+/// whose `gsi_base` is below `id`: the index a domain of `gsi_base` `id` is
+/// inserted at, and one past the domain that can implement id `id`.
+pub(super) fn domains_below(count: usize, domain: impl Fn(usize) -> Domain, id: u32) -> usize
+{
+    let (mut low, mut high) = (0, count);
+    while low < high
+    {
+        let mid = low.midpoint(high);
+        if domain(mid).gsi_base < id
+        {
+            // `mid` is below `high`, so this does not wrap.
+            low = mid.wrapping_add(1);
+        }
+        else
+        {
+            high = mid;
+        }
+    }
+    low
+}
+
+/// The domain index and source of interrupt id `id` among the `count` domains
+/// `domain(0..count)`, sorted by `gsi_base` and with disjoint ids (as
+/// [`admit_domain`] admits them): the last domain whose `gsi_base` is below
+/// `id`, and source `id - gsi_base` when that is one of its sources. `None`
+/// for an id no domain implements. A binary search, so no more than
+/// `log2(MAX_APLICS) + 1` domains are read.
+pub(super) fn locate(
+    count: usize,
+    domain: impl Fn(usize) -> Domain,
+    id: u32,
+) -> Option<(usize, u32)>
+{
+    let index = domains_below(count, &domain, id).checked_sub(1)?;
+    let found = domain(index);
+    // `found.gsi_base` is below `id`, so the difference is a source from 1.
+    let source = id.wrapping_sub(found.gsi_base);
+    (source <= found.sources).then_some((index, source))
+}
+
+/// One past the highest interrupt id the domains `domain(0..count)`, sorted by
+/// `gsi_base` with disjoint ids, implement: the last one's last id plus one, or
+/// 1 with none (id 0 is never a line). At most the `id_count` [`admit_domain`]
+/// checked them against.
+pub(super) fn id_limit(count: usize, domain: impl Fn(usize) -> Domain) -> u32
+{
+    let Some(last) = count.checked_sub(1).map(domain)
+    else
+    {
+        return 1;
+    };
+    // Admitted below the id space's width, a u32.
+    last.gsi_base.saturating_add(last.sources).saturating_add(1)
 }
 
 /// Whether an IMSIC file of `ids` interrupt identities lies in the range the
@@ -195,16 +347,141 @@ mod tests
         assert_eq!(aplic_msi_target(0, IMSIC_MAX_IDS + 1), None);
     }
 
-    // Defect caught: an APLIC source count or IMSIC identity count outside the
-    // specification accepted, which would size the routing table or the EID
-    // rows past the registers the controllers implement.
-    #[test]
-    fn controller_counts_outside_the_specification_are_refused()
+    fn reported(base: u64, size: u64, sources: u32, gsi_base: u32) -> boot_protocol::AplicDomain
     {
-        assert_eq!(aplic_sources_for(96), Some(96));
-        assert_eq!(aplic_sources_for(1023), Some(1023));
-        assert_eq!(aplic_sources_for(0), None);
-        assert_eq!(aplic_sources_for(1024), None);
+        boot_protocol::AplicDomain {
+            base,
+            size,
+            sources,
+            gsi_base,
+        }
+    }
+
+    fn domain(base: u64, gsi_base: u32, sources: u32) -> Domain
+    {
+        Domain {
+            base,
+            gsi_base,
+            sources,
+        }
+    }
+
+    // Defect caught: an APLIC domain admitted with a source count outside the
+    // specification, a window too small for its registers, or ids past the
+    // interrupt id space or shared with another domain, so a route writes
+    // past the domain's registers, the routing table is indexed past its end,
+    // or one id names two lines.
+    #[test]
+    fn admit_domain_refuses_each_check()
+    {
+        let id_count = 32768;
+        let socket0 = domain(0xd00_0000, 0, 96);
+        assert_eq!(
+            admit_domain(&reported(0xd00_8000, 0x8000, 96, 96), [socket0], id_count),
+            Ok(domain(0xd00_8000, 96, 96))
+        );
+        assert_eq!(
+            admit_domain(&reported(0, 0x8000, 96, 96), [], id_count),
+            Err(DomainCheck::Window)
+        );
+        assert_eq!(
+            admit_domain(
+                &reported(0xd00_8000, APLIC_MIN_WINDOW - 4, 96, 96),
+                [],
+                id_count
+            ),
+            Err(DomainCheck::Window)
+        );
+        for sources in [0, APLIC_MAX_SOURCES + 1]
+        {
+            assert_eq!(
+                admit_domain(&reported(0xd00_8000, 0x8000, sources, 96), [], id_count),
+                Err(DomainCheck::Sources)
+            );
+        }
+        assert_eq!(
+            admit_domain(
+                &reported(0xd00_8000, 0x4000, APLIC_MAX_SOURCES, 0),
+                [],
+                id_count
+            ),
+            Ok(domain(0xd00_8000, 0, APLIC_MAX_SOURCES))
+        );
+        // The last id is gsi_base + sources: 32767 fits, 32768 does not, and a
+        // GSI base near u32::MAX does not wrap into the space.
+        assert_eq!(
+            admit_domain(&reported(0x1000, 0x4000, 7, id_count - 8), [], id_count),
+            Ok(domain(0x1000, id_count - 8, 7))
+        );
+        for gsi_base in [id_count - 7, u32::MAX - 1]
+        {
+            assert_eq!(
+                admit_domain(&reported(0x1000, 0x4000, 7, gsi_base), [], id_count),
+                Err(DomainCheck::IdSpace)
+            );
+        }
+        // Ids 96 and 97 are the boundary: 96 is socket 0's last.
+        assert_eq!(
+            admit_domain(&reported(0xd00_8000, 0x8000, 96, 95), [socket0], id_count),
+            Err(DomainCheck::Overlap)
+        );
+        assert_eq!(
+            admit_domain(&reported(0xd00_8000, 0x8000, 10, 0), [socket0], id_count),
+            Err(DomainCheck::Overlap)
+        );
+        // A refused domain (sources 0) implements no id.
+        assert_eq!(
+            admit_domain(
+                &reported(0xd00_8000, 0x8000, 96, 0),
+                [domain(1, 0, 0)],
+                id_count
+            ),
+            Ok(domain(0xd00_8000, 0, 96))
+        );
+    }
+
+    // Defect caught: an id located in the domain below or above its own, a
+    // domain's GSI base taken as one of its sources (source 0 is reserved),
+    // its last source missed, an id in the gap between domains or past them
+    // located, or a refused domain's id located.
+    #[test]
+    fn locate_finds_each_id_in_its_own_domain()
+    {
+        let domains = [
+            domain(0xd00_0000, 0, 96),
+            domain(0xd00_8000, 96, 96),
+            domain(0xe00_0000, 300, 4),
+            domain(0xe00_8000, 400, 0),
+        ];
+        let at = |i: usize| domains[i];
+        let n = domains.len();
+        assert_eq!(locate(n, at, 0), None);
+        assert_eq!(locate(n, at, 1), Some((0, 1)));
+        assert_eq!(locate(n, at, 96), Some((0, 96)));
+        assert_eq!(locate(n, at, 97), Some((1, 1)));
+        assert_eq!(locate(n, at, 192), Some((1, 96)));
+        assert_eq!(locate(n, at, 193), None);
+        assert_eq!(locate(n, at, 300), None);
+        assert_eq!(locate(n, at, 301), Some((2, 1)));
+        assert_eq!(locate(n, at, 304), Some((2, 4)));
+        assert_eq!(locate(n, at, 305), None);
+        assert_eq!(locate(n, at, 401), None);
+        assert_eq!(locate(n, at, u32::MAX), None);
+        assert_eq!(locate(0, at, 1), None);
+        assert_eq!(domains_below(n, at, 96), 1);
+        assert_eq!(domains_below(n, at, 97), 2);
+        assert_eq!(domains_below(n, at, 0), 0);
+        assert_eq!(id_limit(3, at), 305);
+        assert_eq!(id_limit(1, at), 97);
+        assert_eq!(id_limit(0, at), 1);
+    }
+
+    // Defect caught: an IMSIC identity count outside the specification
+    // accepted, which would size the EID rows past the registers the file
+    // implements.
+    #[test]
+    fn imsic_counts_outside_the_specification_are_refused()
+    {
         assert!(imsic_ids_valid(63) && imsic_ids_valid(255) && imsic_ids_valid(2047));
         assert!(!imsic_ids_valid(62) && !imsic_ids_valid(2048) && !imsic_ids_valid(0));
     }

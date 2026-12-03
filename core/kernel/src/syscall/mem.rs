@@ -166,8 +166,8 @@ pub fn sys_mem_map(tf: UserFrame) -> Result<u64, SyscallError>
     }
 
     let (writable, executable) = permissions?;
-    // The memory type is each frame's own (`PageFlags::for_frame`), set in the
-    // mapping loop.
+    // The memory type is each frame's own (`PageFlags::for_frame`), set by
+    // `map_range`.
     let page_flags = PageFlags {
         readable: true,
         writable,
@@ -206,27 +206,78 @@ pub fn sys_mem_map(tf: UserFrame) -> Result<u64, SyscallError>
     // SAFETY: aso_raw is non-null and valid for the lifetime of the cap.
     unsafe { (*aso_raw).require_create_donation() }?;
 
-    // ── Mapping loop ──────────────────────────────────────────────────────────
-
-    let virts = (virt_base..virt_end).step_by(PAGE_SIZE);
-    let frames = (phys_base..phys_end).step_by(PAGE_SIZE);
-    for (virt, phys) in virts.zip(frames)
-    {
-        // SAFETY: as_ptr is the AddressSpace of the AddressSpaceObject
-        // `aspace_slot` pins for the call.
-        let aspace = unsafe { &*as_ptr };
-        // SAFETY: aso_raw is the AddressSpaceObject `aspace_slot` pins for the
-        // call.
-        let aso = unsafe { &*aso_raw };
-        // SAFETY: virt is in user range (validated above); phys is a 4 KiB-aligned
-        // frame of a Memory cap confirmed by the kernel at capability creation;
-        // aso wraps aspace, both resolved from the same capability.
-        unsafe { aspace.map_page_pooled(virt, phys, page_flags.for_frame(phys), grant, aso) }
-            .map_err(|()| SyscallError::OutOfMemory)?;
-    }
+    let (virts, frames) = (virt_base..virt_end, phys_base..phys_end);
+    // SAFETY: `aspace_slot` pins as_ptr and aso_raw for the call; the range
+    // is user, its frames those of the Memory cap checked above, pinned.
+    unsafe { map_range(as_ptr, aso_raw, virts, frames, page_flags, grant) }?;
 
     drop(pins);
     Ok(0)
+}
+
+/// Map the pages of `virts` to the frames of `phys`, in order, for
+/// [`sys_mem_map`]: `flags` with each frame's memory type, and `grant`
+/// recorded in each leaf. A whole group of the range (a RISC-V Svnapot
+/// 64 KiB group) whose address and frame are both group-aligned is mapped in
+/// one step, already coalesced; every other page, and a group that step
+/// declines, page by page (core/kernel/docs/memory-internals.md § NAPOT
+/// Contiguity (RISC-V)). Either way a call leaves what mapping page by page
+/// leaves: the pages before the first that fails stay mapped, and that one
+/// fails with `OutOfMemory`.
+///
+/// # Safety
+/// `aso` is a live `AddressSpaceObject` and `aspace` its `AddressSpace`, both
+/// pinned for the call; `virts` lies in the user range, and `phys` is a
+/// range of 4 KiB-aligned frames of a Memory cap the caller pins for the call.
+#[cfg(not(test))]
+// Inlined into SYS_MEM_MAP, its one caller: out of line, every map, a one-page
+// map included, pays a call, a frame and the callee-saved spills of the loop.
+#[inline(always)]
+unsafe fn map_range(
+    aspace: *const crate::mm::address_space::AddressSpace,
+    aso: *const crate::cap::object::AddressSpaceObject,
+    virts: core::ops::Range<u64>,
+    phys: core::ops::Range<u64>,
+    flags: crate::mm::paging::PageFlags,
+    grant: crate::mm::paging::LeafGrant,
+) -> Result<(), SyscallError>
+{
+    use crate::arch::current::paging::USER_MAP_GROUP_PAGES;
+    use crate::mm::PAGE_SIZE;
+
+    // SAFETY: the caller's contract.
+    let aspace = unsafe { &*aspace };
+    // SAFETY: the caller's contract.
+    let aso = unsafe { &*aso };
+    let group_bytes = (USER_MAP_GROUP_PAGES as u64).wrapping_mul(PAGE_SIZE as u64);
+    let mut virt = virts.start;
+    let mut frame = phys.start;
+    while virt < virts.end && frame < phys.end
+    {
+        // Each lies below its range's end, so neither difference wraps.
+        let step = if group_bytes > PAGE_SIZE as u64
+            && virts.end.wrapping_sub(virt) >= group_bytes
+            && phys.end.wrapping_sub(frame) >= group_bytes
+            && (virt | frame).is_multiple_of(group_bytes)
+            && let Some(group_flags) = flags.for_frames(frame, group_bytes)
+            // SAFETY: the caller's contract, for each page of the group, which
+            // lies in both ranges.
+            && unsafe { aspace.map_group_pooled(virt, frame, group_flags, grant, aso) }
+        {
+            group_bytes
+        }
+        else
+        {
+            // SAFETY: the caller's contract, for this page.
+            unsafe { aspace.map_page_pooled(virt, frame, flags.for_frame(frame), grant, aso) }
+                .map_err(|()| SyscallError::OutOfMemory)?;
+            PAGE_SIZE as u64
+        };
+        // Both stay at most their range's end, which does not wrap.
+        virt = virt.wrapping_add(step);
+        frame = frame.wrapping_add(step);
+    }
+    Ok(())
 }
 
 /// The `(writable, executable)` permissions of a `SYS_MEM_MAP` leaf, per
@@ -1359,10 +1410,11 @@ const STORE_BATCH_PAGES: usize = crate::cap::retype::CLEAR_BATCH_PAGES;
 /// caller is exited (`STOPPED`), it has an upcall to take (`UPCALL_SYSCALL`,
 /// `UPCALL_ANY`), or a run-limit fault (`RUN_LIMIT`). The return to user mode
 /// that follows handles each. `PREEMPT` (posted by a local or a remote link,
-/// a stale level, or the wake IPI) stops the call only when a thread queued on
-/// this CPU outranks the caller ([`store_stops`]): on riscv64 every TLB
-/// shootdown IPI posts it too, and a set bit without such a thread would end
-/// the call for a return that switches nothing. `RECLAIM` and `SOLE_REF` are
+/// a stale level, a home pass, or the wake IPI) stops the call only when a
+/// thread queued on this CPU outranks the caller or a home pass's
+/// displacement request names it ([`store_stops`]): on riscv64 every TLB
+/// shootdown IPI posts it too, and a set bit with neither would end the call
+/// for a return that switches nothing. `RECLAIM` and `SOLE_REF` are
 /// housekeeping that the return makes whenever the call ends, and do not stop
 /// it; nor does `PMU_GRANT`, since the caller reads no counter while in the
 /// kernel and the return applies its grant before it runs in user mode again.
@@ -2133,9 +2185,10 @@ mod tests
         );
     }
 
-    /// `PREEMPT` stops a store only when a queued thread outranks the caller:
-    /// a set bit with none (a shootdown IPI on riscv64, a link below the
-    /// caller's level) lets the call go on.
+    /// `PREEMPT` stops a store only when a queued thread outranks the caller
+    /// or a home pass displaces it (the `outranked` test): a set bit with
+    /// neither (a shootdown IPI on riscv64, a link below the caller's level)
+    /// lets the call go on.
     #[test]
     fn a_store_stops_on_preempt_only_when_outranked()
     {

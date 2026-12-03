@@ -82,9 +82,17 @@ jobs:
           if [ "$SKIP_PASSED" = true ]; then
             options+=(--skip-passed)
           fi
+          # The summary is written whether the plan passes or fails, so the
+          # pipeline's failure must not end the script first.
+          set +e
           cargo xtask kani --plan "${options[@]}" --github-output "$GITHUB_OUTPUT" 2>&1 \
             | tee "$RUNNER_TEMP/plan.log"
+          status=${PIPESTATUS[0]}
+          set -e
           { echo '```'; cat "$RUNNER_TEMP/plan.log"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$status" -ne 0 ]; then
+            exit "$status"
+          fi
           if grep -qx 'owed=false' "$GITHUB_OUTPUT"; then
             echo "::notice title=kani::no proof job owed"
           fi
@@ -96,12 +104,16 @@ jobs:
     # harnesses measured about 10 minutes, and no harness runs past xtask's
     # 600 s limit, so 40 minutes is a backstop (docs/testing.md § Bounded
     # verification). Run only when the plan owes a job, since a job of an
-    # empty matrix fails.
+    # empty matrix fails. Reading the stored parts, artifacts of other runs,
+    # needs `actions: read`.
     needs: plan
     if: needs.plan.outputs.owed == 'true'
     name: prove (${{ matrix.package }} ${{ matrix.shard }})
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    permissions:
+      contents: read
+      actions: read
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
@@ -128,13 +140,58 @@ jobs:
           cargo install --locked kani-verifier --version "$version"
           cargo kani setup
 
+      # With skip-passed, the job proves only the harnesses no stored part
+      # of its key records as passed (`--reuse-parts`), and the step
+      # summary gives how many it reused and how many it proved.
       - name: cargo xtask kani (${{ matrix.package }} ${{ matrix.shard }})
+        shell: bash
         env:
           PACKAGE: ${{ matrix.package }}
           SHARD: ${{ matrix.shard }}
-        run: >-
-          cargo xtask kani --component "$PACKAGE" --shard "$SHARD"
-          --pass-record "$RUNNER_TEMP/pass"
+          SKIP_PASSED: ${{ inputs.skip-passed }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          options=()
+          if [ "$SKIP_PASSED" = true ]; then
+            options+=(--reuse-parts)
+          fi
+          # The summary is written whether the job passes or fails, so the
+          # pipeline's failure must not end the script first.
+          set +e
+          cargo xtask kani --component "$PACKAGE" --shard "$SHARD" \
+            --pass-record "$RUNNER_TEMP/pass" "${options[@]}" 2>&1 | tee "$RUNNER_TEMP/prove.log"
+          status=${PIPESTATUS[0]}
+          set -e
+          grep -e '^==> Kani: shard harnesses' -e '^==> Kani: stored parts read' \
+            "$RUNNER_TEMP/prove.log" >> "$GITHUB_STEP_SUMMARY" || true
+          exit "$status"
+
+      # The harnesses of a job that did not pass whole (a harness failed, or
+      # the run was cancelled, as a newer push cancels it) that passed before
+      # it ended, stored as an artifact named by the job's key, so the job's
+      # next run with the same key proves only the rest. Kept 90 days, as a
+      # pass is.
+      - name: Find the passed harnesses
+        id: part
+        if: failure() || cancelled()
+        shell: bash
+        run: |
+          shopt -s nullglob
+          parts=("$RUNNER_TEMP"/pass/kani-part-*.txt)
+          if [ "${#parts[@]}" -eq 1 ]; then
+            echo "name=$(basename "${parts[0]}" .txt)" >> "$GITHUB_OUTPUT"
+            echo "path=${parts[0]}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Store the passed harnesses
+        if: (failure() || cancelled()) && steps.part.outputs.name != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.part.outputs.name }}
+          path: ${{ steps.part.outputs.path }}
+          retention-days: 90
+          if-no-files-found: error
+          overwrite: true
 
       # The pass of a job whose harnesses all passed, stored as an artifact
       # named by its key, which a later plan finds by that name alone. Kept

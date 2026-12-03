@@ -49,8 +49,12 @@
 //! runs the empty message between two children pinned to CPU 0, the caller
 //! timing its own calls while the harness waits: no thread of a round trip
 //! holds an I/O port binding, where the harness thread of every other case
-//! holds ktest's, so the `words=0 placement=same` line minus this one is what
-//! the I/O permission bitmap adds to a round trip
+//! holds ktest's. The caller runs at the harness thread's level and the server
+//! at the floor, as in `words=0 placement=same`: the server's reply wakes a
+//! caller that outranks it by preempting it (core/kernel/docs/scheduler.md
+//! § Wake Preemption), and one at its own level only once it blocks in its
+//! next receive, a round trip of other instructions. So the `placement=same`
+//! line minus this one is what the I/O permission bitmap adds to a round trip
 //! (core/kernel/docs/capability-internals.md § `IoPort` Bindings).
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1500,15 +1504,22 @@ extern "C" fn timed_caller_entry(arg: u64) -> !
     thread_exit()
 }
 
-/// Run the `iopb=none` case (x86-64): a server child and a caller child,
-/// neither holding an I/O port binding, pinned to CPU 0, the caller timing
-/// [`Harness::iters`] empty calls while the harness waits for it.
+/// Run the `iopb=none` case (x86-64): a server child at the floor level and
+/// a caller child at the harness thread's, neither holding an I/O port
+/// binding, pinned to CPU 0, the caller timing [`Harness::iters`] empty calls
+/// while the harness waits for it. The levels are those of the
+/// `placement=same` case, so the two lines differ by the binding alone.
 fn bench_iopb_none(ctx: &crate::TestContext, h: &mut Harness)
 {
     // An architecture without I/O ports has no such case, and what an
     // architecture decides is no SKIP (core/ktest/README.md).
     if !crate::arch::HAS_IO_PORTS
     {
+        return;
+    }
+    if ctx.sched_control_cap == 0
+    {
+        h.skip(NAME, "words=0 iopb=none: no SchedControl cap");
         return;
     }
     let Ok(ep) = cap_create_endpoint(ctx.memory_base)
@@ -1550,9 +1561,9 @@ fn bench_iopb_none(ctx: &crate::TestContext, h: &mut Harness)
     cap_delete(ep).ok();
 }
 
-/// Start the `iopb=none` caller into `caller`, pinned to CPU 0, wait for
-/// it, and return its samples' measurement, with CPU 0's idle halts from its
-/// start to its signal.
+/// Start the `iopb=none` caller into `caller`, pinned to CPU 0 at the
+/// harness thread's level, wait for it, and return its samples' measurement,
+/// with CPU 0's idle halts from its start to its signal.
 fn timed_children(
     ctx: &crate::TestContext,
     h: &mut Harness,
@@ -1562,7 +1573,10 @@ fn timed_children(
 {
     let iters = h.iters() as usize;
     super::CHILD_COMPLETED.store(0, Ordering::Relaxed);
-    *caller = spawn::new_child(ctx).map_err(|_| "new_child failed")?;
+    // PRIORITY_MAX == INIT_PRIORITY: the level of the harness thread, the
+    // caller of `placement=same`.
+    *caller = spawn::new_child_at(ctx, ctx.sched_control_cap, syscall_abi::PRIORITY_MAX)
+        .map_err(|_| "new_child_at failed")?;
     let child_ep =
         cap_copy(ep, caller.cs, syscall_abi::RIGHTS_EP_SEND).map_err(|_| "cap_copy failed")?;
     let child_done =

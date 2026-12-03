@@ -154,28 +154,48 @@ pub fn run(ctx: &BuildContext, args: &KaniArgs) -> Result<()>
         {
             let workspace = Workspace::load(&ctx.root)?;
             let files = key_files(&workspace, harnessed, &tracked_files(&ctx.root)?)?;
-            let digest = input_digest(&ctx.root, &files)?;
+            let digest = input_digest(&ctx.root, &files, &key_view(&workspace, harnessed)?)?;
             Some((dir, PassKey::new(harnessed, shard, &kani_version, &digest)))
         }
         (Some(_), _, _) => bail!("Kani: --pass-record needs one crate and --shard"),
         _ => None,
     };
-    let mut failed = Vec::new();
-    let mut outcomes = Vec::new();
-    let mut asked = Vec::new();
-    for harnessed in &crates
+    let reused = match (&pass, args.reuse_parts)
     {
-        let run = filter(&ctx.root, harnessed, args.harness.as_deref(), shard).and_then(|filter| {
-            if let Filter::Exact(names) = &filter
-            {
-                asked.extend(names.iter().cloned());
-            }
-            verify(&ctx.root, harnessed, &filter, &mut outcomes)
-        });
-        if let Err(e) = run
+        (Some((_, key)), true) => stored_parts(&ctx.root, key),
+        _ => Vec::new(),
+    };
+    let mut part = pass.as_ref().map(|(dir, key)| Part::new(dir, key));
+    if let Some(part) = part.as_mut()
+    {
+        for (harness, run) in &reused
         {
-            failed.push(format!("{e:#}"));
+            part.carry(harness, *run);
         }
+    }
+    let (failed, outcomes, asked) = prove(
+        &ctx.root,
+        &crates,
+        args.harness.as_deref(),
+        shard,
+        &reused,
+        part.as_mut(),
+    );
+    if let Some(shard) = shard
+    {
+        let proved = outcomes
+            .iter()
+            .filter(|(_, o)| o.verdict == Verdict::Passed)
+            .count();
+        step(&format!(
+            "Kani: shard harnesses, shard={shard} listed={} reused={} proved={proved} failed={}",
+            asked.len(),
+            asked
+                .iter()
+                .filter(|name| reused.iter().any(|(r, _)| &r == name))
+                .count(),
+            outcomes.len().saturating_sub(proved)
+        ));
     }
     step("Kani: every harness");
     print!("{}", outcome_table(&outcomes));
@@ -189,24 +209,90 @@ pub fn run(ctx: &BuildContext, args: &KaniArgs) -> Result<()>
     }
     if let Some((dir, key)) = pass
     {
-        record_pass(dir, &key, &asked, &outcomes)?;
+        record_pass(dir, &key, &asked, &reused, &outcomes)?;
     }
     Ok(())
 }
 
+/// Run Kani over each of `crates` ([`verify`]), on the harnesses
+/// [`filter`] picks for `harness` and `shard` less those of `reused`,
+/// skipping a crate none of whose picked harnesses is left, and add each
+/// harness that passes to `part` as its outcome becomes final. Returns the
+/// failure of each crate, every outcome, and the harnesses the shard lists,
+/// reused ones included.
+fn prove(
+    root: &Path,
+    crates: &[Harnessed],
+    harness: Option<&str>,
+    shard: Option<Shard>,
+    reused: &[(String, u64)],
+    mut part: Option<&mut Part>,
+) -> (Vec<String>, Vec<(String, Outcome)>, Vec<String>)
+{
+    let mut failed = Vec::new();
+    let mut outcomes = Vec::new();
+    let mut asked = Vec::new();
+    for harnessed in crates
+    {
+        let run = filter(root, harnessed, harness, shard).and_then(|filter| {
+            let filter = match filter
+            {
+                Filter::Exact(names) =>
+                {
+                    asked.extend(names.iter().cloned());
+                    let left: Vec<String> = names
+                        .into_iter()
+                        .filter(|name| !reused.iter().any(|(r, _)| r == name))
+                        .collect();
+                    if left.is_empty()
+                    {
+                        return Ok(());
+                    }
+                    Filter::Exact(left)
+                }
+                filter @ (Filter::All | Filter::Harness(_)) => filter,
+            };
+            verify(root, harnessed, &filter, &mut outcomes, &mut |outcome| {
+                if let Some(part) = part.as_mut()
+                {
+                    part.add(outcome);
+                }
+            })
+        });
+        if let Err(e) = run
+        {
+            failed.push(format!("{e:#}"));
+        }
+    }
+    (failed, outcomes, asked)
+}
+
 /// Write the record of `key`'s pass to `dir`, as the file the pass is
-/// stored as, when at least one harness ran and every one passed; otherwise
-/// write nothing, so CI stores no pass. Fails when the harnesses judged are
-/// not exactly `asked`, the shard's, since the key names the shard and not
-/// the harnesses that ran.
+/// stored as, when the shard holds a harness and every one of `asked`, the
+/// shard's, either passed in this run or is one of `reused` (a harness a
+/// stored part of the key records as passed, with the run that proved it);
+/// otherwise write nothing, so CI stores no pass. Fails when the harnesses
+/// judged are not exactly those of `asked` that `reused` does not hold,
+/// since the key names the shard and not the harnesses that ran.
 fn record_pass(
     dir: &Path,
     key: &PassKey,
     asked: &[String],
+    reused: &[(String, u64)],
     outcomes: &[(String, Outcome)],
 ) -> Result<()>
 {
-    let (missing, extra) = harness_difference(asked, outcomes);
+    let reused: Vec<(String, u64)> = reused
+        .iter()
+        .filter(|(name, _)| asked.contains(name))
+        .cloned()
+        .collect();
+    let left: Vec<String> = asked
+        .iter()
+        .filter(|name| !reused.iter().any(|(r, _)| r == *name))
+        .cloned()
+        .collect();
+    let (missing, extra) = harness_difference(&left, outcomes);
     if !missing.is_empty() || !extra.is_empty()
     {
         bail!(
@@ -215,7 +301,7 @@ fn record_pass(
             extra.join(",")
         );
     }
-    if outcomes.is_empty() || outcomes.iter().any(|(_, o)| o.verdict != Verdict::Passed)
+    if asked.is_empty() || outcomes.iter().any(|(_, o)| o.verdict != Verdict::Passed)
     {
         step(&format!(
             "Kani: no pass recorded, harnesses={}",
@@ -225,7 +311,7 @@ fn record_pass(
     }
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let path = dir.join(format!("{}.txt", key.name()));
-    std::fs::write(&path, key.record(outcomes))
+    std::fs::write(&path, key.record(outcomes, &reused))
         .with_context(|| format!("writing {}", path.display()))?;
     step(&format!("Kani: pass recorded, pass={}", key.name()));
     Ok(())
@@ -286,6 +372,9 @@ enum Reason
     BuildWide(String),
     /// The change touches an input of the crate's build.
     Input(Input),
+    /// The change touches a workspace file of [`SHARED`] and moves the
+    /// crate's share of it ([`share`]).
+    Share(String),
     /// The change touches the workflow that calls the jobs, and the crate
     /// holds the fewest harnesses: its jobs run whatever passes are stored, so
     /// the call is exercised.
@@ -308,6 +397,7 @@ impl Reason
             {
                 format!("{file} is an input of {package}, which the crate depends on")
             }
+            Self::Share(file) => format!("{file} changes the crate's share of it"),
             Self::Job(file) => format!(
                 "{file} calls the jobs, and the crate holds the fewest harnesses, so its jobs run \
                  whatever passes are stored"
@@ -319,20 +409,31 @@ impl Reason
 /// Each crate of `crates` the change to `changed` can affect in
 /// `workspace`, with the first reason found, in the order of `crates`:
 /// every crate when a changed file is an input of every verification
-/// ([`affected::WORKSPACE_WIDE`], [`KANI_INPUTS`]), else each crate with a
-/// changed input of its build, and, when the change touches [`KANI_JOB`],
-/// the first crate with the fewest harnesses, for that reason whatever other
-/// reason it has, so the plan runs its jobs whatever passes are stored. Fails
-/// naming a crate that is no workspace package.
+/// ([`affected::WORKSPACE_WIDE`], [`KANI_INPUTS`]) taken whole, else each
+/// crate with a changed input of its build, or with a changed file of
+/// [`SHARED`] for which `moved` says the crate's share of it moved, and,
+/// when the change touches [`KANI_JOB`], the first crate with the fewest
+/// harnesses, for that reason whatever other reason it has, so the plan runs
+/// its jobs whatever passes are stored. Fails naming a crate that is no
+/// workspace package, or when `moved` fails.
 fn affected_crates(
     crates: Vec<Harnessed>,
     workspace: &Workspace,
     changed: &[String],
+    moved: &dyn Fn(&str, &Harnessed) -> Result<bool>,
 ) -> Result<Vec<(Harnessed, Reason)>>
 {
     let fewest = crates.iter().min_by_key(|h| h.harnesses).cloned();
     let mut selected = Vec::new();
-    if let Some(file) = affected::first_under(changed, &every_verification())
+    let whole: Vec<&str> = every_verification()
+        .into_iter()
+        .filter(|f| !SHARED.contains(f))
+        .collect();
+    let shared: Vec<&String> = changed
+        .iter()
+        .filter(|f| SHARED.contains(&f.as_str()))
+        .collect();
+    if let Some(file) = affected::first_under(changed, &whole)
     {
         selected.extend(
             crates
@@ -350,6 +451,15 @@ fn affected_crates(
             if let Some(input) = input
             {
                 selected.push((harnessed, Reason::Input(input)));
+                continue;
+            }
+            for file in &shared
+            {
+                if moved(file, &harnessed)?
+                {
+                    selected.push((harnessed, Reason::Share((*file).clone())));
+                    break;
+                }
             }
         }
     }
@@ -375,7 +485,16 @@ fn affected_since(
 ) -> Result<Vec<(Harnessed, Option<Reason>)>>
 {
     let changed = affected::changed_files(root, base)?;
-    let picked = affected_crates(crates, &Workspace::load(root)?, &changed)?;
+    let merge_base = affected::merge_base(root, base)?;
+    let moved = |file: &str, harnessed: &Harnessed| -> Result<bool> {
+        let then = affected::git(root, &["show", &format!("{merge_base}:{file}")]).ok();
+        let now = std::fs::read_to_string(root.join(file)).ok();
+        let view = |text: Option<String>| {
+            text.map(|text| share(file, &text, &harnessed.package).ok_or(text))
+        };
+        Ok(view(then) != view(now))
+    };
+    let picked = affected_crates(crates, &Workspace::load(root)?, &changed, &moved)?;
     eprintln!(
         "==> Kani: the crates the change since {base} can affect ({} file(s) changed)",
         changed.len()
@@ -612,12 +731,20 @@ fn listed_names(text: &str) -> Result<Vec<String>>
 /// The version of the pass key's scheme: which fields [`PassKey::key`]
 /// feeds, in what order and form. A change to the scheme moves it, so no pass
 /// stored under an older scheme matches a newer key.
-const PASS_SCHEME: u32 = 1;
+const PASS_SCHEME: u32 = 2;
 
 /// The name of a stored pass, before its key: CI stores the pass of a job
 /// whose harnesses all passed as the workflow artifact of this name
 /// (docs/testing.md § Bounded verification).
 const PASS_PREFIX: &str = "kani-pass-";
+
+/// The name of a stored part, before its key: CI stores the record of the
+/// harnesses that passed in a job that did not pass whole as the workflow
+/// artifact of this name ([`Part`]).
+const PART_PREFIX: &str = "kani-part-";
+
+/// How many of a key's stored parts, newest first, a job reads.
+const PARTS_READ: usize = 5;
 
 /// How many hex digits of the SHA-512 of a pass key's fields its key keeps:
 /// 256 bits.
@@ -711,18 +838,45 @@ impl PassKey
         format!("{PASS_PREFIX}{}", self.key())
     }
 
+    /// The name the passed harnesses of a job with this key are stored under
+    /// when the job did not pass whole ([`Part`]).
+    fn part_name(&self) -> String
+    {
+        format!("{PART_PREFIX}{}", self.key())
+    }
+
     /// The record a stored pass holds, for whoever audits it: every field of
     /// the key, the run that proved it (from the environment GitHub Actions
-    /// gives a job, "-" outside one) and each harness with its time. Nothing
-    /// reads it to decide: the name is the claim.
-    fn record(&self, outcomes: &[(String, Outcome)]) -> String
+    /// gives a job, "-" outside one), each harness this run proved with its
+    /// time, and each of `reused` with the run whose stored part holds it.
+    /// Nothing reads it to decide: the name is the claim.
+    fn record(&self, outcomes: &[(String, Outcome)], reused: &[(String, u64)]) -> String
+    {
+        let mut record = self.header(&self.name());
+        let _ = writeln!(
+            record,
+            "harnesses: {}\nproved: {}\nreused: {}",
+            outcomes.len().saturating_add(reused.len()),
+            outcomes.len(),
+            reused.len()
+        );
+        record.push_str(&outcome_table(outcomes));
+        for (harness, run) in reused
+        {
+            let _ = writeln!(record, "REUSED  run={run}  {}: {harness}", self.package);
+        }
+        record
+    }
+
+    /// The lines that open a record named `name` of this key: every field of
+    /// the key and the run that writes it.
+    fn header(&self, name: &str) -> String
     {
         let env = |name: &str| std::env::var(name).unwrap_or_else(|_| "-".to_owned());
-        let mut record = format!(
-            "name: {}\npackage: {}\nshard: {}\nscheme: {PASS_SCHEME}\nkani: {}\narguments: {}\n\
+        format!(
+            "name: {name}\npackage: {}\nshard: {}\nscheme: {PASS_SCHEME}\nkani: {}\narguments: {}\n\
              memory limit: {} GiB\ninputs: {} files, sha512 {}\nrepository: {}\n\
-             run: {} attempt {}\nhead: {}\nref: {}\nharnesses: {}\n",
-            self.name(),
+             run: {} attempt {}\nhead: {}\nref: {}\n",
             self.package,
             self.shard,
             self.kani_version,
@@ -735,11 +889,107 @@ impl PassKey
             env("GITHUB_RUN_ATTEMPT"),
             env("GITHUB_SHA"),
             env("GITHUB_REF"),
-            outcomes.len(),
-        );
-        record.push_str(&outcome_table(outcomes));
-        record
+        )
     }
+}
+
+/// The record of the harnesses of one job that passed, written to
+/// `<dir>/kani-part-<key>.txt` as each passes, so a job cancelled or failed
+/// before its end leaves the proofs it finished: the key's header
+/// ([`PassKey::header`]), then one `reused: <harness> run=<run>` line for
+/// each harness the job reused from a stored part, and one
+/// `passed: <harness>` line for each harness that passed in it. CI
+/// stores it when the job does not pass whole, and a later job with the key
+/// proves only the harnesses no stored part holds ([`stored_parts`]).
+struct Part
+{
+    path: std::path::PathBuf,
+    header: String,
+    /// Whether the file holds the header: it is written with the first
+    /// harness, so a job in which none passed leaves no part.
+    begun: bool,
+}
+
+impl Part
+{
+    /// The part of the job with `key`, in `dir`.
+    fn new(dir: &Path, key: &PassKey) -> Self
+    {
+        let name = key.part_name();
+        Self {
+            path: dir.join(format!("{name}.txt")),
+            header: key.header(&name),
+            begun: false,
+        }
+    }
+
+    /// Add `outcome`, which no later line of Kani's output can change, when
+    /// it passed.
+    fn add(&mut self, outcome: &Outcome)
+    {
+        if outcome.verdict == Verdict::Passed
+        {
+            self.write(&format!("passed: {}\n", outcome.harness));
+        }
+    }
+
+    /// Add `harness`, which the stored part of run `run` holds, so this
+    /// part holds every harness of the key known to pass, however many runs
+    /// proved them.
+    fn carry(&mut self, harness: &str, run: u64)
+    {
+        self.write(&format!("reused: {harness} run={run}\n"));
+    }
+
+    /// Append `line`, after the header when the file has none. A failed
+    /// write loses the part, never a verdict, so it is reported and the run
+    /// goes on.
+    fn write(&mut self, line: &str)
+    {
+        let written = if self.begun
+        {
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&self.path)
+                .and_then(|mut file| std::io::Write::write_all(&mut file, line.as_bytes()))
+        }
+        else
+        {
+            self.path
+                .parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| std::fs::write(&self.path, format!("{}{line}", self.header)))
+        };
+        match written
+        {
+            Ok(()) => self.begun = true,
+            Err(e) => eprintln!(
+                "Kani: part not written, path={} error={e}",
+                self.path.display()
+            ),
+        }
+    }
+}
+
+/// The harnesses the part `text` records as passed, each with the run that
+/// proved it when the part carries it from an earlier part (`None`: the run
+/// that stored the part), when its first line names it `name`; `None`
+/// otherwise.
+fn part_harnesses(text: &str, name: &str) -> Option<Vec<(String, Option<u64>)>>
+{
+    let mut lines = text.lines();
+    (lines.next()? == format!("name: {name}")).then(|| {
+        lines
+            .filter_map(|line| {
+                if let Some(harness) = line.strip_prefix("passed: ")
+                {
+                    return Some((harness.to_owned(), None));
+                }
+                let (harness, run) = line.strip_prefix("reused: ")?.rsplit_once(" run=")?;
+                Some((harness.to_owned(), Some(run.parse().ok()?)))
+            })
+            .collect()
+    })
 }
 
 /// `bytes` in lower-case hex.
@@ -762,6 +1012,303 @@ fn every_verification() -> Vec<&'static str>
         .chain(KANI_INPUTS)
         .copied()
         .collect()
+}
+
+/// The inputs of every build that enter a crate's key, and decide whether a
+/// change selects it, as the crate's share of them ([`share`]) rather than
+/// whole: a change to the rest of the file moves no build of the crate.
+const SHARED: &[&str] = &["Cargo.lock", "Cargo.toml"];
+
+/// The share of the workspace file `file` (a path of [`SHARED`], its
+/// content `text`) that the build of `package` reads, or `None` when
+/// `file` is not one of them or its share cannot be taken, and the whole
+/// file is the input: of `Cargo.lock`, [`lock_share`]; of `Cargo.toml`,
+/// [`manifest_share`].
+fn share(file: &str, text: &str, package: &str) -> Option<String>
+{
+    match file
+    {
+        "Cargo.lock" => lock_share(text, package),
+        "Cargo.toml" => manifest_share(text),
+        _ => None,
+    }
+}
+
+/// One `[[package]]` entry of a lock file.
+struct Locked<'a>
+{
+    name: &'a str,
+    version: &'a str,
+    /// Its `source`; `None` for a path package of the workspace.
+    source: Option<&'a str>,
+    /// Its `dependencies`, each `name`, `name version` or
+    /// `name version (source)`.
+    dependencies: Vec<&'a str>,
+    /// Its lines, as the lock gives them.
+    text: String,
+}
+
+/// The share of the lock file `text` that the build of `package` reads:
+/// the lines before its first table (the format `version`), its
+/// `[metadata]` table, and the `[[package]]` entries of the packages the
+/// lock's dependency edges reach from `package`'s, each as the lock gives
+/// it. The lock lists every edge of every kind (normal, build, dev) on every
+/// target, so the packages reached are all that any build of `package`
+/// resolves. `[[patch.unused]]` entries, patches no package resolves to,
+/// are left out. `None`, so the whole file is the input, when the lock holds
+/// another table, an entry with a key other than `name`, `version`,
+/// `source`, `checksum` and `dependencies`, no path package named
+/// `package` or more than one, or a dependency that names no entry, or more
+/// than one.
+fn lock_share(text: &str, package: &str) -> Option<String>
+{
+    let (mut kept, entries) = parse_lock(text)?;
+    let mut root = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.name == package && e.source.is_none());
+    let (first, _) = root.next()?;
+    if root.next().is_some()
+    {
+        return None;
+    }
+    let mut reached = vec![first];
+    let mut next = 0;
+    while let Some(&at) = reached.get(next)
+    {
+        next = next.saturating_add(1);
+        for dependency in &entries.get(at)?.dependencies
+        {
+            let found = locked_entry(&entries, dependency)?;
+            if !reached.contains(&found)
+            {
+                reached.push(found);
+            }
+        }
+    }
+    reached.sort_unstable();
+    for at in reached
+    {
+        kept.push_str("[[package]]\n");
+        kept.push_str(&entries.get(at)?.text);
+    }
+    Some(kept)
+}
+
+/// The lock file `text` read as [`lock_share`] reads it: the lines it keeps
+/// whatever the package (those before the first table, and `[metadata]`),
+/// and every `[[package]]` entry; `None` for a lock it cannot read.
+fn parse_lock(text: &str) -> Option<(String, Vec<Locked<'_>>)>
+{
+    let mut kept = String::new();
+    let mut entries: Vec<Locked<'_>> = Vec::new();
+    let mut table: Option<&str> = None;
+    let mut lines = text.lines();
+    while let Some(line) = lines.next()
+    {
+        if line.starts_with('[')
+        {
+            table = Some(line.trim());
+            match line.trim()
+            {
+                "[[package]]" => entries.push(Locked {
+                    name: "",
+                    version: "",
+                    source: None,
+                    dependencies: Vec::new(),
+                    text: String::new(),
+                }),
+                "[metadata]" =>
+                {
+                    kept.push_str(line);
+                    kept.push('\n');
+                }
+                "[[patch.unused]]" =>
+                {}
+                _ => return None,
+            }
+            continue;
+        }
+        match table
+        {
+            None | Some("[metadata]") =>
+            {
+                kept.push_str(line);
+                kept.push('\n');
+            }
+            Some("[[package]]") =>
+            {
+                // A blank line separates entries and is no part of one.
+                if line.trim().is_empty()
+                {
+                    continue;
+                }
+                let entry = entries.last_mut()?;
+                entry.text.push_str(line);
+                entry.text.push('\n');
+                let (key, value) = line.split_once('=')?;
+                let value = value.trim();
+                match key.trim()
+                {
+                    "name" => entry.name = unquoted(value)?,
+                    "version" => entry.version = unquoted(value)?,
+                    "source" => entry.source = Some(unquoted(value)?),
+                    "checksum" =>
+                    {}
+                    "dependencies" if value == "[]" =>
+                    {}
+                    "dependencies" if value == "[" =>
+                    {
+                        loop
+                        {
+                            let item = lines.next()?;
+                            entry.text.push_str(item);
+                            entry.text.push('\n');
+                            if item.trim() == "]"
+                            {
+                                break;
+                            }
+                            let item = item.trim().strip_suffix(',')?;
+                            entry.dependencies.push(unquoted(item)?);
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            _ =>
+            {}
+        }
+    }
+    Some((kept, entries))
+}
+
+/// The index in `entries` of the one entry the dependency `dependency`
+/// (`name`, `name version` or `name version (source)`) names, or `None`
+/// when none or several match.
+fn locked_entry(entries: &[Locked<'_>], dependency: &str) -> Option<usize>
+{
+    let mut parts = dependency.splitn(3, ' ');
+    let name = parts.next()?;
+    let version = parts.next();
+    let source = match parts.next()
+    {
+        Some(source) => Some(source.strip_prefix('(')?.strip_suffix(')')?),
+        None => None,
+    };
+    let mut matching = entries.iter().enumerate().filter(|(_, e)| {
+        e.name == name
+            && version.is_none_or(|v| v == e.version)
+            && source.is_none_or(|s| Some(s) == e.source)
+    });
+    let (found, _) = matching.next()?;
+    matching.next().is_none().then_some(found)
+}
+
+/// The text inside the double quotes of `value`, which holds no other
+/// quote or backslash.
+fn unquoted(value: &str) -> Option<&str>
+{
+    let inner = value.strip_prefix('"')?.strip_suffix('"')?;
+    (!inner.contains(['"', '\\'])).then_some(inner)
+}
+
+/// The share of the workspace manifest `text` that a crate's build reads:
+/// the manifest without the `members` and `default-members` arrays of its
+/// `[workspace]` table, every other line kept (`[workspace.dependencies]`,
+/// `[patch]`, the profiles, the lints, `exclude`, comments). A member's
+/// build with `-p` reads the member list only for which packages are
+/// members: a path dependency inside the workspace is a member whatever the
+/// list says, and what the list adds to the build's resolution lies in the
+/// lock file, whose share the key holds ([`lock_share`]). That holds while
+/// Cargo gives a member no setting through the list; a setting keyed by a
+/// member is a table of its own (`[profile.<p>.package.<name>]`), kept.
+/// `None`, so the whole file is the input, when the `[workspace]` table
+/// holds no `members` array, or either array is not one quoted path an item,
+/// one a line or all on its line, with no other text but a comment.
+fn manifest_share(text: &str) -> Option<String>
+{
+    let mut kept = String::new();
+    let mut table = "";
+    let mut members = false;
+    let mut lines = text.lines();
+    while let Some(line) = lines.next()
+    {
+        let code = line.split('#').next().unwrap_or_default().trim();
+        if code.starts_with('[') && !code.contains('=')
+        {
+            table = code;
+        }
+        else if table == "[workspace]"
+            && let Some((key, value)) = code.split_once('=')
+            && matches!(key.trim(), "members" | "default-members")
+        {
+            members |= key.trim() == "members";
+            let value = value.trim();
+            if value == "["
+            {
+                loop
+                {
+                    let item = lines.next()?;
+                    let item = item.split('#').next().unwrap_or_default().trim();
+                    if item == "]"
+                    {
+                        break;
+                    }
+                    if !item.is_empty()
+                    {
+                        unquoted(item.strip_suffix(',').unwrap_or(item))?;
+                    }
+                }
+            }
+            else
+            {
+                let inner = value.strip_prefix('[')?.strip_suffix(']')?;
+                for item in inner.split(',').map(str::trim).filter(|i| !i.is_empty())
+                {
+                    unquoted(item)?;
+                }
+            }
+            continue;
+        }
+        kept.push_str(line);
+        kept.push('\n');
+    }
+    members.then_some(kept)
+}
+
+/// The view of an input file that `harnessed`'s key takes ([`input_digest`]):
+/// its share ([`share`]) for a file of [`SHARED`] that no source of the
+/// crate's closure reads (`include!`, `include_str!`, `include_bytes!` or
+/// `#[path]`), and the whole file otherwise, so a file a source reads whole,
+/// whose change selects the crate as an input of its build, moves its key
+/// with any change. Fails when no workspace package lies in the crate's
+/// directory.
+fn key_view(
+    workspace: &Workspace,
+    harnessed: &Harnessed,
+) -> Result<impl Fn(&str, &str) -> Option<String> + use<>>
+{
+    let mut shared = Vec::new();
+    for file in SHARED
+    {
+        if workspace
+            .first_input(&harnessed.dir, &[(*file).to_owned()])?
+            .is_none()
+        {
+            shared.push(*file);
+        }
+    }
+    let package = harnessed.package.clone();
+    Ok(move |file: &str, text: &str| {
+        if shared.contains(&file)
+        {
+            share(file, text, &package)
+        }
+        else
+        {
+            None
+        }
+    })
 }
 
 /// The files of `tracked` (paths relative to the root) that are inputs of
@@ -804,10 +1351,15 @@ fn tracked_files(root: &Path) -> Result<Vec<String>>
 
 /// The SHA-512, in hex, of `files` (paths relative to `root`) and how many
 /// there are: for each, its path, then a kind byte and the file's content,
-/// a symbolic link's target, or nothing for a file the working tree lacks,
-/// each item after its length. A change to the content, the path or the
-/// presence of any of them changes it.
-fn input_digest(root: &Path, files: &[String]) -> Result<(String, usize)>
+/// the share `view` gives of it (a file of [`SHARED`], [`share`]), a
+/// symbolic link's target, or nothing for a file the working tree lacks, each
+/// item after its length. A change to the content, the share, the path or
+/// the presence of any of them changes it.
+fn input_digest(
+    root: &Path,
+    files: &[String],
+    view: &dyn Fn(&str, &str) -> Option<String>,
+) -> Result<(String, usize)>
 {
     let mut hasher = crypto::Sha512::new();
     let mut feed = |bytes: &[u8]| {
@@ -831,8 +1383,19 @@ fn input_digest(root: &Path, files: &[String]) -> Result<(String, usize)>
             {
                 let content =
                     std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-                feed(b"f");
-                feed(&content);
+                let shared = std::str::from_utf8(&content)
+                    .ok()
+                    .and_then(|text| view(file, text));
+                if let Some(shared) = shared
+                {
+                    feed(b"s");
+                    feed(shared.as_bytes());
+                }
+                else
+                {
+                    feed(b"f");
+                    feed(&content);
+                }
             }
             Err(_) => feed(b"-"),
         }
@@ -849,41 +1412,124 @@ struct StoredPass
 }
 
 /// The pass named `name` in a reply of GitHub's list of a repository's
-/// artifacts (`GET /repos/{owner}/{repo}/actions/artifacts?name=<name>`):
-/// the first artifact of exactly that name that has not expired and that a
-/// run of the repository's own code made, its head repository the
-/// repository itself, so a fork's run, which can upload an artifact of any
-/// name, never counts. `None` when the reply holds none.
+/// artifacts: the first of [`stored`]. `None` when the reply holds none.
 fn stored_pass(reply: &json::Value, name: &str) -> Option<StoredPass>
+{
+    stored(reply, name).into_iter().next()
+}
+
+/// The artifacts named `name` in a reply of GitHub's list of a repository's
+/// artifacts (`GET /repos/{owner}/{repo}/actions/artifacts?name=<name>`),
+/// in the reply's order, newest first: each of exactly that name that has
+/// not expired and that a run of the repository's own code made, its head
+/// repository the repository itself, so a fork's run, which can upload an
+/// artifact of any name, never counts.
+fn stored(reply: &json::Value, name: &str) -> Vec<StoredPass>
 {
     let Some(json::Value::Array(artifacts)) = reply.get("artifacts")
     else
     {
-        return None;
+        return Vec::new();
     };
-    artifacts.iter().find_map(|artifact| {
-        let run = artifact.get("workflow_run")?;
-        let own = run.get("repository_id").and_then(json::Value::as_u64)?;
-        let head = run
-            .get("head_repository_id")
-            .and_then(json::Value::as_u64)?;
-        let named = artifact.get("name").and_then(json::Value::as_str) == Some(name);
-        let live = matches!(artifact.get("expired"), Some(json::Value::Bool(false)));
-        (named && live && head == own).then(|| StoredPass {
-            run: run.get("id").and_then(json::Value::as_u64).unwrap_or(0),
-            head: run
-                .get("head_sha")
-                .and_then(json::Value::as_str)
-                .unwrap_or("-")
-                .to_owned(),
+    artifacts
+        .iter()
+        .filter_map(|artifact| {
+            let run = artifact.get("workflow_run")?;
+            let own = run.get("repository_id").and_then(json::Value::as_u64)?;
+            let head = run
+                .get("head_repository_id")
+                .and_then(json::Value::as_u64)?;
+            let named = artifact.get("name").and_then(json::Value::as_str) == Some(name);
+            let live = matches!(artifact.get("expired"), Some(json::Value::Bool(false)));
+            (named && live && head == own).then(|| StoredPass {
+                run: run.get("id").and_then(json::Value::as_u64).unwrap_or(0),
+                head: run
+                    .get("head_sha")
+                    .and_then(json::Value::as_str)
+                    .unwrap_or("-")
+                    .to_owned(),
+            })
         })
-    })
+        .collect()
 }
 
 /// The pass stored under `name` in the repository of the checkout at
 /// `root`, asked of GitHub with `gh api`. A failed request finds none, so
 /// the job runs.
 fn look_up(root: &Path, name: &str) -> Option<StoredPass>
+{
+    stored_pass(&listed(root, name)?, name)
+}
+
+/// The harnesses the stored parts of `key` record as passed, each with the
+/// run that proved it, from the newest [`PARTS_READ`] parts GitHub lists
+/// ([`stored`]), each downloaded with `gh run download` and read only when
+/// its first line names it. A failed request or an unreadable part gives
+/// nothing, so its harnesses are proved.
+fn stored_parts(root: &Path, key: &PassKey) -> Vec<(String, u64)>
+{
+    let name = key.part_name();
+    let Some(reply) = listed(root, &name)
+    else
+    {
+        return Vec::new();
+    };
+    let mut reused: Vec<(String, u64)> = Vec::new();
+    for part in stored(&reply, &name).into_iter().take(PARTS_READ)
+    {
+        let run = part.run.to_string();
+        let dir = root.join("target/xtask/kani/parts").join(&run);
+        let _ = std::fs::remove_dir_all(&dir);
+        let output = Command::new("gh")
+            .args(["run", "download", &run, "-n", &name, "-D"])
+            .arg(&dir)
+            .current_dir(root)
+            .output();
+        match output
+        {
+            Ok(output) if output.status.success() =>
+            {}
+            Ok(output) =>
+            {
+                eprintln!(
+                    "Kani: part download failed, name={name} run={run} status={} stderr={}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+                continue;
+            }
+            Err(e) =>
+            {
+                eprintln!("Kani: part download failed, name={name} run={run} error={e}");
+                continue;
+            }
+        }
+        let text = std::fs::read_to_string(dir.join(format!("{name}.txt"))).unwrap_or_default();
+        let Some(harnesses) = part_harnesses(&text, &name)
+        else
+        {
+            eprintln!("Kani: part unreadable, name={name} run={run}");
+            continue;
+        };
+        for (harness, run) in harnesses
+        {
+            if !reused.iter().any(|(h, _)| *h == harness)
+            {
+                reused.push((harness, run.unwrap_or(part.run)));
+            }
+        }
+    }
+    step(&format!(
+        "Kani: stored parts read, name={name} harnesses={}",
+        reused.len()
+    ));
+    reused
+}
+
+/// GitHub's list of the artifacts named `name` in the repository of the
+/// checkout at `root`, asked with `gh api`; `None`, reported, when the
+/// request fails.
+fn listed(root: &Path, name: &str) -> Option<json::Value>
 {
     let output = Command::new("gh")
         .args([
@@ -904,7 +1550,7 @@ fn look_up(root: &Path, name: &str) -> Option<StoredPass>
         Ok(output) =>
         {
             eprintln!(
-                "Kani: pass lookup failed, name={name} status={} stderr={}",
+                "Kani: artifact lookup failed, name={name} status={} stderr={}",
                 output.status,
                 String::from_utf8_lossy(&output.stderr).trim()
             );
@@ -912,16 +1558,16 @@ fn look_up(root: &Path, name: &str) -> Option<StoredPass>
         }
         Err(e) =>
         {
-            eprintln!("Kani: pass lookup failed, name={name} error={e}");
+            eprintln!("Kani: artifact lookup failed, name={name} error={e}");
             return None;
         }
     };
     match json::parse(&String::from_utf8_lossy(&reply))
     {
-        Ok(reply) => stored_pass(&reply, name),
+        Ok(reply) => Some(reply),
         Err(e) =>
         {
-            eprintln!("Kani: pass lookup failed, name={name} error={e}");
+            eprintln!("Kani: artifact lookup failed, name={name} error={e}");
             None
         }
     }
@@ -951,7 +1597,8 @@ fn unproved(
         if !digests.iter().any(|(p, _)| *p == package)
         {
             let files = key_files(&workspace, harnessed, &tracked)?;
-            digests.push((package.clone(), input_digest(root, &files)?));
+            let view = key_view(&workspace, harnessed)?;
+            digests.push((package.clone(), input_digest(root, &files, &view)?));
         }
         let Some((_, digest)) = digests.iter().find(|(p, _)| *p == package)
         else
@@ -1298,13 +1945,15 @@ fn kani_command(root: &Path, package: &str, filter: &Filter) -> Command
 }
 
 /// Run Kani over one crate under [`MEMORY_LIMIT_GIB`], printing its output as
-/// it comes, add each harness's outcome to `outcomes`, and fail on what
+/// it comes, give `settled` each harness's outcome as soon as no later line
+/// can change it, add each harness's outcome to `outcomes`, and fail on what
 /// [`Judge`] finds.
 fn verify(
     root: &Path,
     harnessed: &Harnessed,
     filter: &Filter,
     outcomes: &mut Vec<(String, Outcome)>,
+    settled: &mut dyn FnMut(&Outcome),
 ) -> Result<()>
 {
     step(&format!("Kani: {}", harnessed.package));
@@ -1313,6 +1962,7 @@ fn verify(
         .spawn()
         .context("failed to launch prlimit (util-linux), which runs cargo kani")?;
     let mut judge = Judge::default();
+    let mut given = 0;
     if let Some(stdout) = child.stdout.take()
     {
         for line in BufReader::new(stdout).split(b'\n')
@@ -1321,6 +1971,11 @@ fn verify(
             let line = String::from_utf8_lossy(&line);
             println!("{line}");
             judge.line(&line);
+            for outcome in judge.finalized().get(given..).unwrap_or_default()
+            {
+                settled(outcome);
+            }
+            given = judge.finalized().len();
         }
     }
     let status = child.wait().context("failed to wait for cargo kani")?;
@@ -1488,6 +2143,12 @@ struct Judge
     outcomes: Vec<Outcome>,
     /// The summary's counts: harnesses verified, failures, total.
     summary: Option<(usize, usize, usize)>,
+    /// How many outcomes, from the first, no later line can change: those
+    /// before the start of the next harness or the summary.
+    finalized: usize,
+    /// Lines that mark a harness out of memory or over budget after the next
+    /// harness started, which no outcome takes.
+    stray: Vec<String>,
 }
 
 impl Judge
@@ -1499,6 +2160,7 @@ impl Judge
         if let Some(name) = line.strip_prefix("Checking harness ")
         {
             self.unjudged();
+            self.finalized = self.outcomes.len();
             self.current = Some(name.trim_end_matches("...").to_owned());
             self.failed = 0;
             self.undetermined = 0;
@@ -1528,15 +2190,20 @@ impl Judge
         }
         else if line.starts_with("CBMC timed out")
         {
-            if let Some(last) = self.outcomes.last_mut()
+            if let Some(last) = self.open_last()
             {
                 last.verdict = Verdict::OverBudget;
                 last.seconds = Some(f64::from(HARNESS_TIME_LIMIT_SECS));
+            }
+            else
+            {
+                self.stray.push(line.to_owned());
             }
         }
         else if let Some(counts) = line.strip_prefix("Complete - ")
         {
             self.unjudged();
+            self.finalized = self.outcomes.len();
             self.summary = summary_counts(counts);
         }
         else if !line.starts_with("- Description: ")
@@ -1546,11 +2213,34 @@ impl Judge
             {
                 self.out_of_memory = true;
             }
-            else if let Some(last) = self.outcomes.last_mut()
+            else if let Some(last) = self.open_last()
             {
                 last.verdict = Verdict::OutOfMemory;
             }
+            else if !self.outcomes.is_empty()
+            {
+                self.stray.push(line.to_owned());
+            }
         }
+    }
+
+    /// The last outcome, when a later line can still change it.
+    fn open_last(&mut self) -> Option<&mut Outcome>
+    {
+        if self.outcomes.len() > self.finalized
+        {
+            self.outcomes.last_mut()
+        }
+        else
+        {
+            None
+        }
+    }
+
+    /// The outcomes no later line can change, from the first.
+    fn finalized(&self) -> &[Outcome]
+    {
+        self.outcomes.get(..self.finalized).unwrap_or_default()
     }
 
     /// Judge the current harness on its `VERIFICATION:-` result. A harness
@@ -1651,6 +2341,11 @@ impl Judge
                 }
             })
             .collect();
+        findings.extend(
+            self.stray
+                .iter()
+                .map(|line| format!("a line no harness takes: {line}")),
+        );
         match self.summary
         {
             None => findings.push("no `Complete -` summary: Kani did not finish".to_owned()),
@@ -1839,22 +2534,33 @@ mod tests
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, file.as_bytes()).unwrap();
         }
-        let base = input_digest(&dir, &files).unwrap();
+        let whole = |_: &str, _: &str| None;
+        let base = input_digest(&dir, &files, &whole).unwrap();
         assert_eq!(base.1, files.len());
         for file in &files
         {
             let path = dir.join(file);
             std::fs::write(&path, b"changed").unwrap();
-            assert_ne!(input_digest(&dir, &files).unwrap(), base, "{file}");
+            assert_ne!(input_digest(&dir, &files, &whole).unwrap(), base, "{file}");
             std::fs::write(&path, file.as_bytes()).unwrap();
         }
-        assert_eq!(input_digest(&dir, &files).unwrap(), base);
+        assert_eq!(input_digest(&dir, &files, &whole).unwrap(), base);
         std::fs::remove_file(dir.join(&files[3])).unwrap();
-        assert_ne!(input_digest(&dir, &files).unwrap(), base);
+        assert_ne!(input_digest(&dir, &files, &whole).unwrap(), base);
         let mut renamed = files.clone();
         renamed[3] = "shared/dep/src/main.rs".to_owned();
         std::fs::write(dir.join(&renamed[3]), files[3].as_bytes()).unwrap();
-        assert_ne!(input_digest(&dir, &renamed).unwrap(), base);
+        assert_ne!(input_digest(&dir, &renamed, &whole).unwrap(), base);
+        // A file's share stands for its content: the digest moves with the
+        // share and not with the rest of the file.
+        let first_word = |_: &str, text: &str| text.split(' ').next().map(str::to_owned);
+        let lock = dir.join(&files[0]);
+        let shared = input_digest(&dir, &files, &first_word).unwrap();
+        assert_ne!(shared, input_digest(&dir, &files, &whole).unwrap());
+        std::fs::write(&lock, b"Cargo.lock rest").unwrap();
+        assert_eq!(input_digest(&dir, &files, &first_word).unwrap(), shared);
+        std::fs::write(&lock, b"Cargo.lock2 rest").unwrap();
+        assert_ne!(input_digest(&dir, &files, &first_word).unwrap(), shared);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1877,6 +2583,7 @@ mod tests
                     vec![harnessed.clone()],
                     &workspace,
                     std::slice::from_ref(file),
+                    &|_, _| Ok(true),
                 )
                 .unwrap();
                 let selects = picked
@@ -1948,26 +2655,122 @@ mod tests
             )
         };
         let short = [outcome("proofs::a", Verdict::Passed)];
-        assert!(record_pass(&dir, &key, &asked, &short).is_err());
+        assert!(record_pass(&dir, &key, &asked, &[], &short).is_err());
         let more = [
             outcome("proofs::a", Verdict::Passed),
             outcome("proofs::b", Verdict::Passed),
             outcome("proofs::c", Verdict::Passed),
         ];
-        assert!(record_pass(&dir, &key, &asked, &more).is_err());
+        assert!(record_pass(&dir, &key, &asked, &[], &more).is_err());
         let failed = [
             outcome("proofs::a", Verdict::Passed),
             outcome("proofs::b", Verdict::OverBudget),
         ];
-        record_pass(&dir, &key, &asked, &failed).unwrap();
+        record_pass(&dir, &key, &asked, &[], &failed).unwrap();
         assert!(!file.exists());
         let passed = [
             outcome("proofs::b", Verdict::Passed),
             outcome("proofs::a", Verdict::Passed),
         ];
-        record_pass(&dir, &key, &asked, &passed).unwrap();
+        record_pass(&dir, &key, &asked, &[], &passed).unwrap();
         let record = std::fs::read_to_string(&file).unwrap();
         assert!(record.starts_with(&format!("name: {}\npackage: elf\nshard: 1/2\n", key.name())));
+        std::fs::remove_file(&file).unwrap();
+        // A harness a stored part holds is not judged again, and the pass
+        // names the run that proved it.
+        let reused = [("proofs::b".to_owned(), 77), ("proofs::z".to_owned(), 78)];
+        let rest = [outcome("proofs::a", Verdict::Passed)];
+        assert!(record_pass(&dir, &key, &asked, &reused, &passed).is_err());
+        record_pass(&dir, &key, &asked, &reused, &[]).unwrap_err();
+        record_pass(&dir, &key, &asked, &reused, &rest).unwrap();
+        let record = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            record.contains("harnesses: 2\nproved: 1\nreused: 1\n"),
+            "{record}"
+        );
+        assert!(
+            record.contains("REUSED  run=77  elf: proofs::b\n"),
+            "{record}"
+        );
+        assert!(!record.contains("proofs::z"), "{record}");
+        std::fs::remove_file(&file).unwrap();
+        // Every harness reused: the pass is stored with none proved.
+        let all = [("proofs::a".to_owned(), 5), ("proofs::b".to_owned(), 6)];
+        record_pass(&dir, &key, &asked, &all, &[]).unwrap();
+        assert!(file.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // Defect caught: a part recording a harness whose outcome a later line
+    // of Kani's output still changes (an out-of-memory kill or a timeout
+    // reported after its verdict), or one that did not pass, so a later job
+    // reuses a proof that never completed.
+    #[test]
+    fn a_part_records_only_passes_no_later_line_can_change()
+    {
+        let dir = std::env::temp_dir().join(format!("xtask-kani-part-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let key = pass_key();
+        let mut part = Part::new(&dir, &key);
+        let mut judge = Judge::default();
+        let mut given = 0;
+        let mut feed = |judge: &mut Judge, line: &str| {
+            judge.line(line);
+            for outcome in judge.finalized().get(given..).unwrap_or_default()
+            {
+                part.add(outcome);
+            }
+            given = judge.finalized().len();
+        };
+        feed(&mut judge, "Checking harness proofs::a...");
+        feed(&mut judge, "VERIFICATION:- SUCCESSFUL");
+        assert_eq!(judge.finalized().len(), 0);
+        feed(
+            &mut judge,
+            "CBMC timed out. You may want to rerun your proof with a larger timeout",
+        );
+        feed(&mut judge, "Checking harness proofs::b...");
+        feed(&mut judge, "VERIFICATION:- SUCCESSFUL");
+        feed(&mut judge, "Checking harness proofs::c...");
+        assert_eq!(judge.finalized().len(), 2);
+        // A timeout line after the next harness started changes no outcome
+        // already given out; the judge reports it instead.
+        feed(
+            &mut judge,
+            "CBMC timed out. You may want to rerun your proof with a larger timeout",
+        );
+        assert_eq!(judge.finalized()[1].verdict, Verdict::Passed);
+        feed(&mut judge, "VERIFICATION:- FAILED");
+        feed(&mut judge, "Checking harness proofs::d...");
+        feed(&mut judge, "VERIFICATION:- SUCCESSFUL");
+        feed(
+            &mut judge,
+            "Complete - 2 successfully verified harnesses, 2 failures, 4 total.",
+        );
+        assert_eq!(judge.finalized().len(), 4);
+        let name = key.part_name();
+        let text = std::fs::read_to_string(dir.join(format!("{name}.txt"))).unwrap();
+        assert_eq!(
+            part_harnesses(&text, &name).unwrap(),
+            [
+                ("proofs::b".to_owned(), None),
+                ("proofs::d".to_owned(), None)
+            ]
+        );
+        let mut carried = Part::new(&dir.join("carried"), &key);
+        carried.carry("proofs::e", 41);
+        let text =
+            std::fs::read_to_string(dir.join("carried").join(format!("{name}.txt"))).unwrap();
+        assert_eq!(
+            part_harnesses(&text, &name).unwrap(),
+            [("proofs::e".to_owned(), Some(41))]
+        );
+        assert!(part_harnesses(&text, &key.name()).is_none());
+        let (_, findings) = judge.finish();
+        assert!(
+            findings.iter().any(|f| f.contains("no harness takes")),
+            "{findings:?}"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2406,11 +3209,13 @@ mod tests
             &[],
         );
         let changed: Vec<String> = changed.iter().map(|c| (*c).to_owned()).collect();
-        affected_crates(crates(), &workspace, &changed)
-            .unwrap()
-            .into_iter()
-            .map(|(h, r)| (h.package, r))
-            .collect()
+        affected_crates(crates(), &workspace, &changed, &|_, h| {
+            Ok(h.package == "proto")
+        })
+        .unwrap()
+        .into_iter()
+        .map(|(h, r)| (h.package, r))
+        .collect()
     }
 
     fn input(file: &str, package: &str) -> Reason
@@ -2458,17 +3263,15 @@ mod tests
 
     // Defect caught: a change to an input of every verification (the Kani
     // pin, the arguments and the judge in this command, the workflow that
-    // runs it and stores its passes, the lock file, the
-    // toolchain pin, the workspace manifest, Cargo's configuration) that
-    // leaves a crate out, though it can move any harness's verdict.
+    // runs it and stores its passes, the toolchain pin, Cargo's
+    // configuration) that leaves a crate out, though it can move any
+    // harness's verdict.
     #[test]
     fn a_change_to_the_pin_or_an_input_of_every_build_selects_every_crate()
     {
         for file in [
             "xtask/src/commands/kani.rs",
             ".github/workflows/kani.yml",
-            "Cargo.lock",
-            "Cargo.toml",
             "rust-toolchain.toml",
             ".cargo/config.toml",
         ]
@@ -2478,6 +3281,326 @@ mod tests
                 [
                     ("gpt".to_owned(), Reason::BuildWide(file.to_owned())),
                     ("proto".to_owned(), Reason::BuildWide(file.to_owned())),
+                ],
+                "{file}"
+            );
+        }
+    }
+
+    /// A lock file of three path packages and one registry package, `a`
+    /// reaching `b` and the registry `c`, `d` reaching `c` alone.
+    const LOCK: &str = "# This file is automatically @generated by Cargo.
+version = 4
+
+[[package]]
+name = \"a\"
+version = \"0.1.0\"
+dependencies = [
+ \"b\",
+ \"c 1.0.0 (registry+https://example.invalid/index)\",
+]
+
+[[package]]
+name = \"b\"
+version = \"0.1.0\"
+
+[[package]]
+name = \"c\"
+version = \"1.0.0\"
+source = \"registry+https://example.invalid/index\"
+checksum = \"00\"
+
+[[package]]
+name = \"d\"
+version = \"0.1.0\"
+dependencies = [
+ \"c\",
+]
+";
+
+    // Defect caught: a lock share that leaves out a package the crate's
+    // build resolves, or an entry's checksum or the format version, so a
+    // change the build reads moves no key; or one that keeps a package the
+    // crate never reaches, so a bump of another crate's dependency selects
+    // it; or one taken from a lock it cannot read whole, instead of the
+    // whole file.
+    #[test]
+    fn a_lock_share_holds_exactly_the_entries_the_crate_reaches()
+    {
+        let a = lock_share(LOCK, "a").unwrap();
+        assert!(a.starts_with("# This file is automatically @generated by Cargo.\nversion = 4\n"));
+        for name in ["a", "b", "c"]
+        {
+            assert!(a.contains(&format!("name = \"{name}\"")), "{name}: {a}");
+        }
+        assert!(a.contains("checksum = \"00\""));
+        assert!(!a.contains("name = \"d\""));
+        let d = lock_share(LOCK, "d").unwrap();
+        assert!(!d.contains("name = \"a\"") && !d.contains("name = \"b\""));
+        // A bump of what only `a` reaches leaves `d`'s share alone.
+        let bumped = LOCK.replace(
+            "name = \"b\"\nversion = \"0.1.0\"",
+            "name = \"b\"\nversion = \"0.2.0\"",
+        );
+        assert_ne!(lock_share(&bumped, "a"), Some(a.clone()));
+        assert_eq!(lock_share(&bumped, "d"), Some(d.clone()));
+        let checksum = LOCK.replace("\"00\"", "\"01\"");
+        assert_ne!(lock_share(&checksum, "d"), Some(d.clone()));
+        assert_ne!(
+            lock_share(&LOCK.replace("version = 4", "version = 5"), "d"),
+            Some(d.clone())
+        );
+        // Metadata is kept; an unused patch is not.
+        let metadata = format!("{LOCK}\n[metadata]\nx = \"y\"\n");
+        assert!(lock_share(&metadata, "d").unwrap().contains("x = \"y\""));
+        let unused = format!("{LOCK}\n[[patch.unused]]\nname = \"e\"\nversion = \"1.0.0\"\n");
+        assert_eq!(lock_share(&unused, "d"), Some(d));
+        // What it cannot read gives no share, so the whole file is the
+        // input.
+        for broken in [
+            format!("{LOCK}\n[other]\nx = 1\n"),
+            LOCK.replace("checksum = \"00\"", "unknown = \"00\""),
+            LOCK.replace(" \"b\",", " \"missing\","),
+        ]
+        {
+            assert!(lock_share(&broken, "a").is_none(), "{broken}");
+        }
+        let ambiguous = format!(
+            "{LOCK}\n[[package]]\nname = \"c\"\nversion = \"2.0.0\"\nsource = \"registry+https://example.invalid/index\"\n"
+        );
+        assert!(lock_share(&ambiguous, "d").is_none());
+        assert!(lock_share(&ambiguous, "a").is_some());
+        assert!(lock_share(LOCK, "e").is_none());
+        let twice = format!("{LOCK}\n[[package]]\nname = \"a\"\nversion = \"0.2.0\"\n");
+        assert!(lock_share(&twice, "a").is_none());
+    }
+
+    // Defect caught: a manifest share that keeps the member list, so adding
+    // a member moves every key, or drops a line a member's build reads (a
+    // workspace dependency, a patch, a profile, the lints, `exclude`), so a
+    // change to it moves none; or one taken from a member list it cannot
+    // read, instead of the whole file.
+    #[test]
+    fn a_manifest_share_drops_only_the_member_lists()
+    {
+        let manifest = "[workspace]\nresolver = \"2\"\nmembers = [\n    \"a\", # first\n    \"b\",\n]\n\
+                        default-members = [\"a\"]\nexclude = [\"x\"]\n\n[workspace.dependencies]\n\
+                        b = { path = \"b\" }\n\n[profile.release]\nlto = true\n\n[workspace.lints.rust]\n\
+                        unsafe_code = \"deny\"\n";
+        let share = manifest_share(manifest).unwrap();
+        assert_eq!(
+            share,
+            "[workspace]\nresolver = \"2\"\nexclude = [\"x\"]\n\n[workspace.dependencies]\n\
+             b = { path = \"b\" }\n\n[profile.release]\nlto = true\n\n[workspace.lints.rust]\n\
+             unsafe_code = \"deny\"\n"
+        );
+        let added = manifest.replace("    \"b\",\n", "    \"b\",\n    \"c\",\n");
+        assert_eq!(manifest_share(&added).as_ref(), Some(&share));
+        for line in [
+            "resolver = \"2\"",
+            "exclude = [\"x\"]",
+            "b = { path = \"b\" }",
+            "lto = true",
+            "unsafe_code = \"deny\"",
+        ]
+        {
+            let changed = manifest.replace(line, &format!("{line}\nchanged = 1"));
+            assert_ne!(manifest_share(&changed).as_ref(), Some(&share), "{line}");
+        }
+        // A member list it cannot read, or none, gives no share.
+        assert!(manifest_share(&manifest.replace("    \"b\",\n", "    { b = 1 },\n")).is_none());
+        assert!(
+            manifest_share(&manifest.replace("members = [\n", "members = [\"a\",\n")).is_none()
+        );
+        assert!(manifest_share("[package]\nname = \"a\"\n").is_none());
+        // A `members` key of another table is kept.
+        let other = format!("{manifest}\n[x]\nmembers = [\"z\"]\n");
+        assert!(
+            manifest_share(&other)
+                .unwrap()
+                .contains("members = [\"z\"]")
+        );
+    }
+
+    // Defect caught: a key that takes only its share of a workspace file a
+    // source of the crate's closure reads whole, so a change to the file
+    // selects the crate as an input of its build while its key, and its
+    // stored pass, stay as they were.
+    #[test]
+    fn a_shared_file_a_source_reads_enters_the_key_whole()
+    {
+        let package = |name: &str, dir: &str, deps: &[&str]| affected::Package {
+            name: name.to_owned(),
+            dir: dir.to_owned(),
+            deps: deps.iter().map(|d| (*d).to_owned()).collect(),
+        };
+        let workspace = Workspace::new(
+            vec![
+                package("gpt", "services/gpt", &[]),
+                package("proto", "shared/proto", &["abi/abi"]),
+                package("abi", "abi/abi", &[]),
+            ],
+            &[("abi/abi/src/lib.rs", "Cargo.lock")],
+        );
+        let [gpt, proto] = crates().try_into().unwrap();
+        let gpt_view = key_view(&workspace, &gpt).unwrap();
+        let proto_view = key_view(&workspace, &proto).unwrap();
+        let lock = LOCK.replace("name = \"a\"", "name = \"gpt\"");
+        assert!(gpt_view("Cargo.lock", &lock).is_some());
+        assert_eq!(proto_view("Cargo.lock", &lock), None);
+        assert_eq!(gpt_view("rust-toolchain.toml", "x"), None);
+        let changed = ["Cargo.lock".to_owned()];
+        let picked = affected_crates(vec![proto], &workspace, &changed, &|_, _| Ok(false)).unwrap();
+        assert!(matches!(picked.as_slice(), [(_, Reason::Input(_))]));
+    }
+
+    // Defect caught: a lock share that misses a package Cargo itself
+    // resolves for a harnessed crate's build (an edge kind or a target the
+    // walk of the lock does not follow), so a change to it moves no key and
+    // a stored pass stands for a build that differs. Cargo's resolve, every
+    // edge kind on every target, must lie inside the share of the
+    // repository's own lock; a miss fails here and never narrows the share.
+    #[test]
+    fn every_package_cargo_resolves_for_a_harnessed_crate_is_in_its_lock_share()
+    {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let lock = std::fs::read_to_string(root.join("Cargo.lock")).unwrap();
+        let output = Command::new("cargo")
+            .args(["metadata", "--format-version", "1", "--locked"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "cargo metadata failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let metadata = json::parse(&String::from_utf8_lossy(&output.stdout)).unwrap();
+        let crates = super::harnessed(&root).unwrap();
+        assert_ne!(crates.len(), 0);
+        for harnessed in &crates
+        {
+            let share = lock_share(&lock, &harnessed.package)
+                .unwrap_or_else(|| panic!("{}: the lock gives no share", harnessed.package));
+            let locked = share_packages(&share);
+            for package in resolved(&metadata, &harnessed.package)
+            {
+                assert!(
+                    locked.contains(&package),
+                    "{}: cargo resolves {package:?}, which its lock share lacks",
+                    harnessed.package
+                );
+            }
+        }
+    }
+
+    /// A package as the lock names it: its name, version and source.
+    type Identity = (String, String, Option<String>);
+
+    /// The packages of the lock share `share`.
+    fn share_packages(share: &str) -> Vec<Identity>
+    {
+        share
+            .split("[[package]]\n")
+            .skip(1)
+            .map(|entry| {
+                let value = |key: &str| {
+                    entry.lines().find_map(|l| {
+                        l.strip_prefix(&format!("{key} = "))
+                            .and_then(unquoted)
+                            .map(str::to_owned)
+                    })
+                };
+                (
+                    value("name").unwrap(),
+                    value("version").unwrap(),
+                    value("source"),
+                )
+            })
+            .collect()
+    }
+
+    /// Every package Cargo's resolve graph in `metadata` (`cargo metadata`'s
+    /// output) reaches from the workspace package `package`, over every edge
+    /// kind on every target, `package` included.
+    fn resolved(metadata: &json::Value, package: &str) -> Vec<Identity>
+    {
+        let field = |value: &json::Value, key: &str| {
+            value
+                .get(key)
+                .and_then(json::Value::as_str)
+                .map(str::to_owned)
+        };
+        let Some(json::Value::Array(packages)) = metadata.get("packages")
+        else
+        {
+            panic!("cargo metadata lists no packages");
+        };
+        let identity = |id: &str| -> Identity {
+            let p = packages
+                .iter()
+                .find(|p| field(p, "id").as_deref() == Some(id))
+                .unwrap();
+            (
+                field(p, "name").unwrap(),
+                field(p, "version").unwrap(),
+                field(p, "source"),
+            )
+        };
+        let Some(json::Value::Array(nodes)) = metadata.get("resolve").and_then(|r| r.get("nodes"))
+        else
+        {
+            panic!("cargo metadata gives no resolve graph");
+        };
+        let start = packages
+            .iter()
+            .find(|p| field(p, "name").as_deref() == Some(package) && field(p, "source").is_none())
+            .and_then(|p| field(p, "id"))
+            .unwrap();
+        let mut reached = vec![start];
+        let mut next = 0;
+        while let Some(id) = reached.get(next).cloned()
+        {
+            next += 1;
+            let node = nodes
+                .iter()
+                .find(|n| field(n, "id").as_deref() == Some(id.as_str()))
+                .unwrap();
+            if let Some(json::Value::Array(deps)) = node.get("deps")
+            {
+                for dep in deps.iter().map(|d| field(d, "pkg").unwrap())
+                {
+                    if !reached.contains(&dep)
+                    {
+                        reached.push(dep);
+                    }
+                }
+            }
+        }
+        reached.iter().map(|id| identity(id)).collect()
+    }
+
+    // Defect caught: a change to the lock file or the workspace manifest
+    // selecting every crate although it moves the share of only some (a
+    // dependency of one service bumped), or selecting a crate whose share
+    // did not move, or none whose share did. `select` says that only
+    // proto's share moved.
+    #[test]
+    fn a_change_to_a_shared_file_selects_the_crates_whose_share_moved()
+    {
+        for file in SHARED
+        {
+            let file = *file;
+            assert_eq!(
+                select(&["docs/x.md", file]),
+                [("proto".to_owned(), Reason::Share(file.to_owned()))],
+                "{file}"
+            );
+            assert_eq!(
+                select(&["services/gpt/src/lib.rs", file]),
+                [
+                    ("gpt".to_owned(), input("services/gpt/src/lib.rs", "gpt")),
+                    ("proto".to_owned(), Reason::Share(file.to_owned())),
                 ],
                 "{file}"
             );
@@ -2524,11 +3647,18 @@ mod tests
                 [("proto".to_owned(), Reason::Job(job.to_owned()))]
             );
             assert_eq!(
-                select(&["Cargo.lock", job]),
+                select(&["rust-toolchain.toml", job]),
                 [
-                    ("gpt".to_owned(), Reason::BuildWide("Cargo.lock".to_owned())),
+                    (
+                        "gpt".to_owned(),
+                        Reason::BuildWide("rust-toolchain.toml".to_owned())
+                    ),
                     ("proto".to_owned(), Reason::Job(job.to_owned())),
                 ]
+            );
+            assert_eq!(
+                select(&["Cargo.lock", job]),
+                [("proto".to_owned(), Reason::Job(job.to_owned()))]
             );
         }
     }

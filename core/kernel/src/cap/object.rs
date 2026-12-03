@@ -1254,7 +1254,7 @@ impl MmioObject
 pub struct InterruptObject
 {
     pub header: KernelObjectHeader,
-    /// First source id in the range: a GSI on x86-64, an APLIC source on RISC-V,
+    /// First source id in the range: a GSI on x86-64, an interrupt id of an APLIC domain on RISC-V,
     /// or a message-signaled target's id (`irq::MESSAGE_ID_BASE` and up, with
     /// `count` 1).
     pub start: u32,

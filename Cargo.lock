@@ -601,6 +601,7 @@ dependencies = [
 name = "memmgr"
 version = "0.1.5"
 dependencies = [
+ "bench",
  "boot-protocol",
  "ipc",
  "memmgr-free-pool",
@@ -722,6 +723,8 @@ name = "program-modes"
 version = "0.1.5"
 dependencies = [
  "ipc",
+ "process-abi",
+ "process-layout",
  "syscall",
  "syscall-abi",
 ]

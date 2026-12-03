@@ -62,7 +62,8 @@ Cross-Boundary VAs).
 | `IMAGE_WINDOW`, `IMAGE_MAX_SPAN`, `choose_image_bias`, `validate_image_placement` | ET_DYN load-bias window and fixed-tier placement validation (`IMAGE_MAX_SPAN` derived, 28 GiB). |
 | `FIXED_IMAGE_ZONE_END`, `image_max_span`, `validate_image_placement_below` | Image-zone end of the fixed tier, the span an image zone holds, and validation against any zone end. |
 | `MAX_WINDOW_REGION_PAGES` | Largest region hanging off a window draw (1 GiB stride gap); bounds the stack reservation, the main TLS block, and the `ProcessInfo` page with the argv/env region after it. |
-| `GrowthZone`, `AddressSpaceZones`, `SV39_ZONES`, `growth_zones(u64) -> AddressSpaceZones` | Heap, arena, and image zones sized to a user half; the Sv39 zones also serve an unknown size. |
+| `GrowthZone`, `AddressSpaceZones`, `SV39_ZONES`, `growth_zones(u64) -> AddressSpaceZones` | Heap, arena, and image zones sized to a user half; the Sv39 zones also serve an unknown size. `GrowthZone::aligned_base` draws a base at an alignment (the heap's demand floor). |
+| `DEMAND_REGION_ALIGN`, `demand_region_align(u64) -> u64`, `aligned_fit` | The alignment of a demand region's base (64 KiB, a demand chunk and a riscv64 Svnapot group), and the lowest aligned start a free VA run holds for a region; ruststd's reservation arena places demand regions and guarded stacks with them. |
 | `LAYOUT_ENTROPY_BYTES` | Entropy bytes one layout draw consumes. |
 | `main_stack_growth(u64, u64, u64) -> Option<(u64, u64)>` | The demand-growth range below a main-thread stack's committed pages, inside the stack reservation; ruststd's `_start` registers it with the pager. |
 | `DEFAULT_PROCESS_INFO_VA`, `DEFAULT_STACK_TOP`, `DEFAULT_MAIN_TLS_VA`, `DEFAULT_IPC_BUFFER_VA` | Degraded-fallback addresses (outside the draw windows by design, each with its window's region tail). |
@@ -84,7 +85,7 @@ process-layout/
     └── lib.rs      # ProcessLayout, choose_process_layout, VaWindow and the per-surface
                     #   windows, image-bias placement, DEFAULT_* fallbacks, growth zones,
                     #   const-asserted zone disjointness, the main-thread stack growth
-                    #   range, host tests
+                    #   range, the demand-region alignment, host tests
 ```
 
 ---

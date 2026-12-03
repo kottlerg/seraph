@@ -205,8 +205,8 @@ copied from its installed file, are packed into
 [`xtask/README.md`](../xtask/README.md) for the producer side and
 [`abi/boot-protocol`](../abi/boot-protocol/README.md)'s
 [`bundle.rs`](../abi/boot-protocol/src/bundle.rs) for the
-wire format); the bootloader exposes each non-`init` entry as a named
-`BootModule`, the kernel publishes those names in the `InitInfo` module-name table,
+wire format); the bootloader exposes each entry but `init` and the bundle's signed index as a
+named `BootModule`, the kernel publishes those names in the `InitInfo` module-name table,
 and init looks each module up by name there.
 
 ---

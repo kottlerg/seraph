@@ -29,7 +29,7 @@ code reuse only.
 | `embed::{MARKER, Embedded, find}` | The layout that embeds a trust store in a bootloader image, `MARKER` (16 bytes) `\|\| len` (`u32` LE) `\|\| store`, and `find`, which locates the one `Embedded` store in an image's bytes |
 | `key_id` | The key id of a composite public key: the first 16 bytes of the SHA-512 of all 1,984 bytes |
 | `enrol::{EnrolledStore, TrustRequest, merge, apply}` | The trust store enrolled in firmware storage and the trust request that changes it ([docs/signing.md](../../docs/signing.md) § Trust Store): each type parses and encodes its format; `merge` writes the store a boot runs on from the built-in and the enrolled store (both stores' anchors and revoked key ids, the built-in floor); `apply` writes the enrolled store a request gives, or reports that it changes nothing or passes the bound (`MAX_ANCHORS`, 3; `MAX_REVOKED`, 120; `MAX_STORE_LEN`, 8,006 bytes). `REQUEST_NAME` is the name a request is signed under in the enrolment role |
-| `index::{Index, encode}` | The signed index of a configuration or drivers directory ([docs/signing.md](../../docs/signing.md) § Configuration): `Index::parse` checks the format (one line per file, `\n`-terminated: a canonical path component, a space and the lowercase hex SHA-512 of the file's body (`body_digest`); names strictly ascending byte for byte, never `index` itself), `Index::matches_digest` compares a body's digest with its line, and `encode` writes it, refusing what the parser refuses |
+| `index::{Index, Names, encode, encode_as}` | The signed index of a configuration or drivers directory ([docs/signing.md](../../docs/signing.md) § Configuration) and of the bootstrap bundle (§ Which Stage Verifies What): `Index::parse_as` checks the format (one line per file, `\n`-terminated: a name, a space and the lowercase hex SHA-512 of the file's body (`body_digest`); names strictly ascending byte for byte) under a names rule, `Names::Directory` (a canonical path component, never `index` itself; `Index::parse`) or `Names::Bundle` (`init` or a canonical install path); `Index::contains` and `names` give the set, `Index::matches_digest` compares a body's digest with its line, and `encode` and `encode_as` write it, refusing what the parser refuses |
 
 A `Refusal` is a parse error, `Untrusted` when no record names an anchor of the store (by
 `signer_key_id` without a certificate, by the certificate's `issuer_key_id` with one), or the
@@ -42,12 +42,15 @@ what the parsers refuse, so what it writes parses.
 The parsers read bytes before any signature over them is checked, so they carry the parser rule's
 property and its three drivers ([docs/testing.md](../../docs/testing.md#fuzzing) § Fuzzing,
 § Bounded verification). The property, `property::objsig_holds`, holds `split`,
-`Attributes::parse`, `Certificate::parse`, `TrustStore::parse`, `EnrolledStore::parse` and
-`TrustRequest::parse` to their documented contracts on any input. Its drivers are the fuzz target
+`Attributes::parse`, `Certificate::parse`, `TrustStore::parse`, `EnrolledStore::parse`,
+`TrustRequest::parse`, and `Index::parse_as` under each names rule, to their documented contracts
+on any input. Its drivers are the fuzz target
 `objsig` (`xtask/fuzz/targets`), which starts from the seeds under `fuzz/objsig/seeds/`; the
 replay of those seeds and any `fuzz/objsig/regressions/` in the crate's tests; and the Kani proofs
 in `trailer.rs`, `attrs.rs`, `cert.rs`, `store.rs` and `enrol.rs`, whose module comments state
-their bounds and how they compose into the property.
+their bounds and how they compose into the property. The index's parse has no proof: a consumer
+parses only a body whose signature has verified, and one line is at least 131 bytes, so a proof
+would reach no input of more than a line or two; the fuzz target covers it.
 
 `MAX_RECORDS` (8), `CERTIFICATE_CACHE_LEN` (4) and the enrolled store's `MAX_ANCHORS` (3) and
 `MAX_REVOKED` (120) are the crate's bounds beside the formats'

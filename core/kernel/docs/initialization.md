@@ -333,7 +333,7 @@ address, the reason, and the span's end.
    passes is copied into kernel storage (the per-CPU `NUMA_CPU_NODES` slab and zeroed slabs for the
    range table and the distance matrix) and logged as "numa: nodes=N ranges=R
    distances=firmware|default". An all-zero block logs "numa: nodes=1 ranges=0 distances=default";
-   a block that fails a check is dropped with "numa: topology dropped: <reason>", and the machine
+   a block that fails a check is dropped with "numa: topology dropped, <reason>", and the machine
    is one node. The boot never refuses on a NUMA block
 5. Allocate the frame map table: a chunk table with one slot per GiB of the DRAM span,
    and one 1 MiB chunk of per-frame user-mapping counts for each GiB that holds RAM

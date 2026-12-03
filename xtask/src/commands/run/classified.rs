@@ -1807,7 +1807,7 @@ mod tests
     #[test]
     fn kernel_exception_classifies_fail()
     {
-        let log = "[20.09] ktest: stress::concurrent_ipc starting\n\
+        let log = "[   20.090000] INFO   [ktest] stress::concurrent_ipc starting\n\
                    [   22.860000] EMERG  [kernel] KERNEL EXCEPTION: cpu=0 cause=#PF page fault (vec=14 err=0x10)\n\
                    [   22.860000] EMERG  [kernel]   rip=0x0000000000000000  cr2=0x0000000000000000\n\
                    [   22.860000] EMERG  [kernel] FATAL: unhandled kernel exception\n";
@@ -2539,7 +2539,7 @@ mod tests
         };
         assert_eq!(saved_log_name(&saved), "riscv64-65cpu-2.log");
         let text = format!(
-            "[1.000000] ktest: starting\n{}\n",
+            "[    1.000000] INFO   [ktest] starting\n{}\n",
             trailer_line(&saved, &outcome)
         );
         let t = crate::timing::parse_log(&text).unwrap();

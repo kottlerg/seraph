@@ -65,9 +65,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         let node = memory_node(slot)?;
         if node >= nodes
         {
-            crate::log_args(format_args!(
-                "ktest: numa ram cap slot={slot} node={node:#x}"
-            ));
+            crate::log_args(format_args!("numa ram cap slot={slot} node={node:#x}"));
             return Err("integration::numa_topology: a RAM cap lies on no node");
         }
         seen(&mut ram_nodes, node);
@@ -83,7 +81,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         0
     };
     crate::log_args(format_args!(
-        "ktest: numa nodes={nodes} cpu_nodes={} ram_nodes={} remote={remote}",
+        "numa nodes={nodes} cpu_nodes={} ram_nodes={} remote={remote}",
         count(&cpu_nodes),
         count(&ram_nodes)
     ));
@@ -103,7 +101,7 @@ fn check_distances(nodes: u64) -> TestResult
             if (from == to) != (d == LOCAL) || d < LOCAL
             {
                 crate::log_args(format_args!(
-                    "ktest: numa distance from={from} to={to} distance={d}"
+                    "numa distance from={from} to={to} distance={d}"
                 ));
                 return Err("integration::numa_topology: a distance is not 10 local, above remote");
             }

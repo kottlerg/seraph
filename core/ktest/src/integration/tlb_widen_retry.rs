@@ -90,7 +90,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "integration::tlb_widen_retry: system_info(CpuCount) failed")?;
     if cpus < 2
     {
-        crate::log("ktest: integration::tlb_widen_retry SKIP (need 2+ CPUs)");
+        crate::log("integration::tlb_widen_retry SKIP (need 2+ CPUs)");
         return Ok(());
     }
     run_mode(ctx, WRITE_STORE)?;

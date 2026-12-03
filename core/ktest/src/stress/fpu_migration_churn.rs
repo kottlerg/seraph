@@ -36,7 +36,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "stress::fpu_migration_churn: system_info(CpuCount) failed")?;
     if cpus < 2
     {
-        crate::log("ktest: stress::fpu_migration_churn SKIP (requires SMP)");
+        crate::log("stress::fpu_migration_churn SKIP (requires SMP)");
         return Ok(());
     }
 

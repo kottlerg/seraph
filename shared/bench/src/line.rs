@@ -706,7 +706,7 @@ mod tests
     {
         for line in [
             "",
-            "ktest: bench context_switch SKIP (no SchedControl cap)",
+            "[    1.000000] INFO   [ktest] bench context_switch SKIP (no SchedControl cap)",
             "[fsbench] benchmarks done",
             "fsbench.read size=16",
             "xbench ktest.a arch=x86_64",

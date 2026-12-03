@@ -112,15 +112,15 @@ fn loaded_values(th: u64, size: u64) -> TestResult
         };
         if got & mask != want
         {
-            crate::log_u64("ktest: integration::thread_ext_regs offset=", offset);
-            crate::log_u64("ktest: integration::thread_ext_regs got=", got);
+            crate::log_u64("integration::thread_ext_regs offset=", offset);
+            crate::log_u64("integration::thread_ext_regs got=", got);
             return false;
         }
         true
     });
     if let Some(offset) = failed
     {
-        crate::log_u64("ktest: integration::thread_ext_regs offset=", offset);
+        crate::log_u64("integration::thread_ext_regs offset=", offset);
         return Err("integration::thread_ext_regs: an 8-byte read inside the image was refused");
     }
     if !held
@@ -155,7 +155,7 @@ fn windows_match_chunks(th: u64, size: u64) -> TestResult
             let n = left.min(want.saturating_sub(at));
             if window.get(at..at.saturating_add(n)) != chunk.get(..n)
             {
-                crate::log_u64("ktest: integration::thread_ext_regs offset=", offset);
+                crate::log_u64("integration::thread_ext_regs offset=", offset);
                 return Err("integration::thread_ext_regs: chunked reads differ from window reads");
             }
         }

@@ -565,7 +565,9 @@ same shape at its own level, its stamp `[------------]` before the kernel's time
 ([shared/console-prefix](../shared/console-prefix/README.md);
 [core/kernel/src/console.rs](../core/kernel/src/console.rs) `prefix`). So does a line init's
 main thread writes to the UART itself before init-logd is spawned, as an `[init]` line at its
-level ([services/init/src/logging.rs](../services/init/src/logging.rs) `serial_line`). A panic's
+level ([services/init/src/logging.rs](../services/init/src/logging.rs) `serial_line`), and every
+line ktest writes, as a `[ktest]` line at info
+([core/ktest/src/main.rs](../core/ktest/src/main.rs) `write_prefix`). A panic's
 report starts with a line whose text begins `PANIC at` or `PANIC:` and continues on lines whose
 text is indented. A line longer than the column limit continues on an indented line.
 

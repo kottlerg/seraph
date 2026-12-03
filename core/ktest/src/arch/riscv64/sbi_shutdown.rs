@@ -32,7 +32,7 @@ pub fn shutdown(info: &InitInfo)
     let sbi_cap = info.sbi_control_cap;
     if sbi_cap == 0
     {
-        crate::log("ktest: shutdown failed (no SbiControl cap)");
+        crate::log("shutdown failed (no SbiControl cap)");
         return;
     }
 

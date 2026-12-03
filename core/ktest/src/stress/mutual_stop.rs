@@ -206,18 +206,18 @@ struct ChildLabels
 
 const CHILD_LABELS: [ChildLabels; CHILDREN] = [
     ChildLabels {
-        progress: "ktest: stress::mutual_stop child0 progress=",
-        stops_ok: "ktest: stress::mutual_stop child0 stops_ok=",
-        starts_ok: "ktest: stress::mutual_stop child0 starts_ok=",
-        starts_interrupted: "ktest: stress::mutual_stop child0 starts_interrupted=",
-        controller_starts_ok: "ktest: stress::mutual_stop child0 controller_starts_ok=",
+        progress: "stress::mutual_stop child0 progress=",
+        stops_ok: "stress::mutual_stop child0 stops_ok=",
+        starts_ok: "stress::mutual_stop child0 starts_ok=",
+        starts_interrupted: "stress::mutual_stop child0 starts_interrupted=",
+        controller_starts_ok: "stress::mutual_stop child0 controller_starts_ok=",
     },
     ChildLabels {
-        progress: "ktest: stress::mutual_stop child1 progress=",
-        stops_ok: "ktest: stress::mutual_stop child1 stops_ok=",
-        starts_ok: "ktest: stress::mutual_stop child1 starts_ok=",
-        starts_interrupted: "ktest: stress::mutual_stop child1 starts_interrupted=",
-        controller_starts_ok: "ktest: stress::mutual_stop child1 controller_starts_ok=",
+        progress: "stress::mutual_stop child1 progress=",
+        stops_ok: "stress::mutual_stop child1 stops_ok=",
+        starts_ok: "stress::mutual_stop child1 starts_ok=",
+        starts_interrupted: "stress::mutual_stop child1 starts_interrupted=",
+        controller_starts_ok: "stress::mutual_stop child1 controller_starts_ok=",
     },
 ];
 
@@ -267,7 +267,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "stress::mutual_stop: system_info(CpuCount) failed")?;
     if cpus < MIN_CPUS
     {
-        crate::log("ktest: stress::mutual_stop SKIP (need 3+ CPUs)");
+        crate::log("stress::mutual_stop SKIP (need 3+ CPUs)");
         return Ok(());
     }
     for counter in [
@@ -383,15 +383,12 @@ fn log_tallies(tally: &Tally)
         }
     }
     crate::log_u64(
-        "ktest: stress::mutual_stop both_restarted=",
+        "stress::mutual_stop both_restarted=",
         u64::from(tally.both_restarted),
     );
+    crate::log_u64("stress::mutual_stop starved=", u64::from(tally.starved));
     crate::log_u64(
-        "ktest: stress::mutual_stop starved=",
-        u64::from(tally.starved),
-    );
-    crate::log_u64(
-        "ktest: stress::mutual_stop extra_rounds=",
+        "stress::mutual_stop extra_rounds=",
         u64::from(tally.extra_rounds),
     );
 }
@@ -605,7 +602,7 @@ fn restart(child: u64) -> Result<bool, &'static str>
         Err(e) if e == SyscallError::InvalidArgument as i64 => Ok(false),
         Err(e) =>
         {
-            log_error("ktest: stress::mutual_stop thread_start error=", e);
+            log_error("stress::mutual_stop thread_start error=", e);
             Err("stress::mutual_stop: a restart by the controller failed")
         }
     }
@@ -675,7 +672,7 @@ fn finish(th: [u64; CHILDREN], tally: &mut Tally) -> TestResult
             .map_err(|_| "stress::mutual_stop: a child did not reach Exited")?;
         if reason != EXIT_VOLUNTARY
         {
-            crate::log_u64("ktest: stress::mutual_stop exit reason=", reason);
+            crate::log_u64("stress::mutual_stop exit reason=", reason);
             return Err("stress::mutual_stop: a child died rather than exiting");
         }
     }

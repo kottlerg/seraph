@@ -211,7 +211,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "stress::thread_cap_delete_under_use: system_info(CpuCount) failed")?;
     if cpus < MIN_CPUS
     {
-        crate::log("ktest: stress::thread_cap_delete_under_use SKIP (need 3+ CPUs)");
+        crate::log("stress::thread_cap_delete_under_use SKIP (need 3+ CPUs)");
         return Ok(());
     }
     thread_set_affinity(ctx.thread_cap, CONTROLLER_CPU)
@@ -229,11 +229,11 @@ fn phases(ctx: &TestContext) -> TestResult
     for (free, name) in [
         (
             Free::Delete,
-            "ktest: stress::thread_cap_delete_under_use phase delete",
+            "stress::thread_cap_delete_under_use phase delete",
         ),
         (
             Free::RevokeThenDelete,
-            "ktest: stress::thread_cap_delete_under_use phase revoke",
+            "stress::thread_cap_delete_under_use phase revoke",
         ),
     ]
     {
@@ -513,7 +513,7 @@ fn finish(caller: u64) -> TestResult
     if reason != EXIT_VOLUNTARY || CALLER_EXITED.load(Ordering::Acquire) == 0
     {
         crate::log_u64(
-            "ktest: stress::thread_cap_delete_under_use caller exit reason=",
+            "stress::thread_cap_delete_under_use caller exit reason=",
             reason,
         );
         return Err("stress::thread_cap_delete_under_use: the caller died rather than exiting");

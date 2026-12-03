@@ -97,7 +97,7 @@ pub fn run(ctx: &TestContext) -> TestResult
     ]
     {
         run_phase(ctx, source).inspect_err(|_| {
-            crate::log("ktest: integration::destroyed_source_interrupts failing phase:");
+            crate::log("integration::destroyed_source_interrupts failing phase:");
             crate::log(name);
         })?;
     }

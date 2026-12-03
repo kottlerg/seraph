@@ -78,7 +78,7 @@ const OFF_MARKER: &str = "shadow stacks: off";
 const KASLR_MARKER: &str = "kaslr: slide=";
 
 /// ktest's first line, by which the system is making system calls.
-const KTEST_STARTED: &str = "ktest: starting";
+const KTEST_STARTED: &str = "[ktest] starting";
 
 /// ktest's terminal pass marker, and the lines that end a boot as a failure.
 const PASS_MARKER: &str = "[ktest] ALL TESTS PASSED";
@@ -650,7 +650,7 @@ mod tests
                     qemu-system-x86_64: Host doesn't support requested features\n";
         assert!(refusal(qemu).unwrap().contains("cet-ss"));
         assert_eq!(refusal("qemu-system-x86_64: some other warning"), None);
-        let off = lines("[0.1] ktest: starting\n[ktest] ALL TESTS PASSED");
+        let off = lines("[    0.100000] INFO   [ktest] starting\n[ktest] ALL TESTS PASSED");
         let err = check_ktest(&off).unwrap_err().to_string();
         assert!(err.contains("CET_SS"), "{err}");
     }
@@ -664,7 +664,7 @@ mod tests
         let off = lines(
             "[    1.000000] INFO   [kernel] shadow stacks: off, CET_SS reported but the \
                 retpoline sequence is selected
-             [0.1] ktest: starting
+             [    0.100000] INFO   [ktest] starting
 [ktest] ALL TESTS PASSED",
         );
         for err in [
@@ -732,11 +732,11 @@ mod tests
         let started = lines(
             "[    1.000000] INFO   [kernel] kaslr: slide=0x47600000 \
                 image_base=0xffffffffc7600000\n[    1.000000] INFO   [kernel] shadow \
-             stacks: on\n[0.17] ktest: starting",
+             stacks: on\n[    0.170000] INFO   [ktest] starting",
         );
         assert_eq!(check_started(&started).unwrap(), 0x4760_0000);
         let off = lines(
-            "[    1.000000] INFO   [kernel] kaslr: slide=0x47600000 image\n[0.17] ktest: starting",
+            "[    1.000000] INFO   [kernel] kaslr: slide=0x47600000 image\n[    0.170000] INFO   [ktest] starting",
         );
         check_started(&off).unwrap_err();
         let faulted = lines(

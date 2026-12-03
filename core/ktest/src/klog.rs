@@ -93,7 +93,7 @@ fn read_all(cap: u64)
             if rec.seq > expected && expected > 1
             {
                 crate::log_line_raw(format_args!(
-                    "ktest: kernel log records {}-{} lost",
+                    "kernel log records {}-{} lost",
                     expected,
                     rec.seq.saturating_sub(1)
                 ));

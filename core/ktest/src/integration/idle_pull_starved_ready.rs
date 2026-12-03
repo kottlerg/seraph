@@ -126,7 +126,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "idle_pull_starved_ready: system_info(CpuCount) failed")?;
     if cpus < 2
     {
-        crate::log("ktest: idle_pull_starved_ready SKIP (needs 2 CPUs)");
+        crate::log("idle_pull_starved_ready SKIP (needs 2 CPUs)");
         return Ok(());
     }
     // ktest is loaded as init and holds the root SchedControl spanning the full
@@ -134,7 +134,7 @@ pub fn run(ctx: &TestContext) -> TestResult
     let sched_cap = ctx.sched_control_cap;
     if sched_cap == 0
     {
-        crate::log("ktest: idle_pull_starved_ready SKIP (no SchedControl cap in initial cap set)");
+        crate::log("idle_pull_starved_ready SKIP (no SchedControl cap in initial cap set)");
         return Ok(());
     }
     let cpu = u32::try_from(cpus.saturating_sub(1))

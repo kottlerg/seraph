@@ -249,7 +249,7 @@ impl Harness
         &mut self.buf[..]
     }
 
-    /// Log `ktest: bench <name> SKIP (<reason>)`: the line of a benchmark
+    /// Log `bench <name> SKIP (<reason>)`: the line of a benchmark
     /// that cannot run, logged in place of its result line, so that every
     /// benchmark [`run_all`] runs leaves one line or the other.
     #[expect(
@@ -259,13 +259,13 @@ impl Harness
     )]
     pub(super) fn skip(&self, name: &str, reason: impl core::fmt::Display)
     {
-        crate::log_args(format_args!("ktest: bench {name} SKIP ({reason})"));
+        crate::log_args(format_args!("bench {name} SKIP ({reason})"));
     }
 
     /// Log the result line `bench ktest.<name> ...` of `measured`, with its
     /// variant parameters and extras, and then its `idle_halts=` when it has
     /// the count; a benchmark that recorded no sample logs
-    /// `ktest: bench <name> SKIP (no sample recorded)` instead. The line is
+    /// `bench <name> SKIP (no sample recorded)` instead. The line is
     /// streamed to the output channels whole, with no length cut.
     pub(super) fn report(
         &self,
@@ -288,7 +288,7 @@ impl Harness
         else
         {
             crate::log_args(format_args!(
-                "ktest: bench {name} FAIL (more than {MAX_EXTRAS} extras)"
+                "bench {name} FAIL (more than {MAX_EXTRAS} extras)"
             ));
             return;
         };
@@ -317,7 +317,7 @@ impl Harness
         };
         if let Err(e) = report.validate()
         {
-            crate::log_args(format_args!("ktest: bench {name} FAIL (result line: {e})"));
+            crate::log_args(format_args!("bench {name} FAIL (result line: {e})"));
             return;
         }
         // `write` cannot fail after `validate`: the output channels accept
@@ -433,7 +433,7 @@ pub fn run_all(ctx: &crate::TestContext, iters: u32)
     // harts' `cycle` counters are kept in step on riscv64.
     if !pin_harness(ctx)
     {
-        crate::log("ktest: bench SKIP (the harness thread did not move to CPU 0)");
+        crate::log("bench SKIP (the harness thread did not move to CPU 0)");
         let _ = syscall::thread_set_affinity(ctx.thread_cap, AFFINITY_ANY);
         return;
     }
@@ -466,7 +466,7 @@ pub fn run_all(ctx: &crate::TestContext, iters: u32)
 
     if syscall::thread_set_affinity(ctx.thread_cap, AFFINITY_ANY).is_err()
     {
-        crate::log("ktest: bench: restoring the harness thread's affinity failed");
+        crate::log("bench: restoring the harness thread's affinity failed");
     }
 }
 

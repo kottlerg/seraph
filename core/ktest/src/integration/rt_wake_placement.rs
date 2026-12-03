@@ -111,12 +111,12 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "rt_wake_placement: system_info(CpuCount) failed")?;
     if cpus < 4
     {
-        crate::log("ktest: rt_wake_placement SKIP (needs 4 CPUs)");
+        crate::log("rt_wake_placement SKIP (needs 4 CPUs)");
         return Ok(());
     }
     if ctx.sched_control_cap == 0
     {
-        crate::log("ktest: rt_wake_placement SKIP (no SchedControl cap in initial cap set)");
+        crate::log("rt_wake_placement SKIP (no SchedControl cap in initial cap set)");
         return Ok(());
     }
 
@@ -278,7 +278,7 @@ fn rounds(
         if woke_on == HARNESS_CPU || woke_on == PEER_CPU
         {
             crate::log_u64(
-                "ktest: rt_wake_placement woke behind a thread it does not outrank on ",
+                "rt_wake_placement woke behind a thread it does not outrank on ",
                 u64::from(woke_on),
             );
             return Err("rt_wake_placement: an RT wake went to a CPU running its level or above");
@@ -289,7 +289,7 @@ fn rounds(
     {
         return Err("rt_wake_placement: a worker syscall failed");
     }
-    crate::log_u64("ktest: rt_wake_placement placed=", u64::from(placed));
+    crate::log_u64("rt_wake_placement placed=", u64::from(placed));
     if placed < ROUNDS / 2
     {
         return Err("rt_wake_placement: fewer than half the wakes left the worker's busy CPU");

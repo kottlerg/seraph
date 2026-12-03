@@ -143,7 +143,7 @@ pub fn run(ctx: &TestContext) -> TestResult
     back?;
     released.map_err(|_| "integration::pmu: release of CPU A's counters failed")?;
     restored.map_err(|_| "integration::pmu: restoring this thread's affinity failed")?;
-    crate::log("ktest: integration::pmu PASS");
+    crate::log("integration::pmu PASS");
     Ok(())
 }
 
@@ -154,14 +154,14 @@ pub fn run(ctx: &TestContext) -> TestResult
 /// where counters exist.
 fn no_counters(ctx: &TestContext, pmu: Pmu) -> TestResult
 {
-    crate::log("ktest: integration::pmu no counters");
+    crate::log("integration::pmu no counters");
     refusals(ctx, SyscallError::NotSupported)?;
     pin(ctx, CPU_A)?;
     let result = no_counters_pinned(ctx, pmu);
     let restored = thread_set_affinity(ctx.thread_cap, AFFINITY_ANY);
     result?;
     restored.map_err(|_| "integration::pmu: restoring this thread's affinity failed")?;
-    crate::log("ktest: integration::pmu PASS");
+    crate::log("integration::pmu PASS");
     Ok(())
 }
 
@@ -328,7 +328,7 @@ fn measure(ctx: &TestContext, pmu: Pmu, info: Info) -> TestResult
     let cycles = counters.delta(c0, c1);
     let instructions = counters.delta(i0, i1);
     crate::log_args(format_args!(
-        "ktest: integration::pmu cycles={cycles} instructions={instructions}"
+        "integration::pmu cycles={cycles} instructions={instructions}"
     ));
     if cycles == 0 || instructions == 0 || c1 < c0 || i1 < i0
     {
@@ -418,7 +418,7 @@ fn revoke(ctx: &TestContext, pmu: Pmu) -> TestResult
         .map_err(|_| "integration::pmu: system_info(CpuCount) failed")?;
     if cpus < 2
     {
-        crate::log("ktest: integration::pmu revoke SKIP (needs 2 CPUs)");
+        crate::log("integration::pmu revoke SKIP (needs 2 CPUs)");
         return Ok(());
     }
     let result = revoke_on_b(ctx, &pmu);

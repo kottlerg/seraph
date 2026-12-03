@@ -146,12 +146,12 @@ fn expect_zero(
         if word != expected
         {
             crate::log_u64(
-                "ktest: freed byte offset=",
+                "freed byte offset=",
                 first
                     .wrapping_mul(PAGE_SIZE)
                     .wrapping_add(i.wrapping_mul(8)),
             );
-            crate::log_u64("ktest: freed word=", word);
+            crate::log_u64("freed word=", word);
             result = Err("integration::freed_object_bytes_zeroed: a dead object's bytes survive");
             break;
         }

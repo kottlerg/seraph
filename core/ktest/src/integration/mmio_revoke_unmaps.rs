@@ -50,7 +50,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map(|d| d.slot)
     else
     {
-        crate::log("ktest: integration::mmio_revoke_unmaps SKIP (no probe Mmio cap)");
+        crate::log("integration::mmio_revoke_unmaps SKIP (no probe Mmio cap)");
         return Ok(());
     };
 

@@ -45,26 +45,26 @@ pub fn shutdown(info: &InitInfo)
     let Some((pm1a_cnt_blk, dsdt_phys)) = locate_fadt_fields(info)
     else
     {
-        crate::log("ktest: shutdown failed (FADT not found)");
+        crate::log("shutdown failed (FADT not found)");
         return;
     };
 
     if pm1a_cnt_blk == 0
     {
-        crate::log("ktest: shutdown failed (PM1a_CNT_BLK is zero)");
+        crate::log("shutdown failed (PM1a_CNT_BLK is zero)");
         return;
     }
 
     let Some(slp_typa) = locate_and_parse_dsdt(info, dsdt_phys)
     else
     {
-        crate::log("ktest: shutdown failed (DSDT not found or \\_S5_ missing)");
+        crate::log("shutdown failed (DSDT not found or \\_S5_ missing)");
         return;
     };
 
     if !super::ioport::bind_port_range(info.thread_cap, pm1a_cnt_blk, PM1A_CNT_PORTS)
     {
-        crate::log("ktest: shutdown failed (ioport_bind)");
+        crate::log("shutdown failed (ioport_bind)");
         return;
     }
 

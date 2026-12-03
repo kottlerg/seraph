@@ -921,7 +921,7 @@ pub fn cspace_indirect_region(ctx: &TestContext) -> TestResult
     }
     else
     {
-        crate::log("ktest: retype::cspace_indirect_region deep half SKIP (low memory)");
+        crate::log("retype::cspace_indirect_region deep half SKIP (low memory)");
         // Small augment instead: enough pool to cover INDIRECT_SLOT.
         if cap_create_cspace(memory, cspace, pages_to_cover(INDIRECT_SLOT)).is_err()
         {
@@ -1022,7 +1022,7 @@ pub fn cspace_double_indirect_region(ctx: &TestContext) -> TestResult
         .ok_or("retype::double: pool size out of range")?;
     if baseline <= need
     {
-        crate::log("ktest: retype::cspace_double_indirect_region SKIP (low memory)");
+        crate::log("retype::cspace_double_indirect_region SKIP (low memory)");
         return Ok(());
     }
     let probe = cap_create_notification(memory)
@@ -1523,10 +1523,10 @@ fn split_latency_source(ctx: &TestContext) -> Result<u64, &'static str>
     let size = cap_info(ctx.memory_base, CAP_INFO_MEMORY_SIZE)
         .map_err(|_| "retype::pool_latency: cap_info(memory_base size) failed")?;
     crate::log_u64(
-        "ktest: pool_latency memory_base_available_pages=",
+        "pool_latency memory_base_available_pages=",
         available / PAGE,
     );
-    crate::log_u64("ktest: pool_latency source_pages=", LAT_SOURCE_PAGES);
+    crate::log_u64("pool_latency source_pages=", LAT_SOURCE_PAGES);
     if available < need
     {
         return Err("retype::pool_latency: memory_base has fewer pages available than the source");
@@ -1669,7 +1669,7 @@ pub fn cspace_teardown_takes_interrupts(ctx: &TestContext) -> TestResult
     teardown_case(
         ctx,
         TeardownTarget::CSpace,
-        "ktest: pool_latency call=cspace_delete",
+        "pool_latency call=cspace_delete",
     )
 }
 
@@ -1679,7 +1679,7 @@ pub fn aspace_teardown_takes_interrupts(ctx: &TestContext) -> TestResult
     teardown_case(
         ctx,
         TeardownTarget::AddressSpace,
-        "ktest: pool_latency call=aspace_delete",
+        "pool_latency call=aspace_delete",
     )
 }
 
@@ -1724,14 +1724,14 @@ pub fn pool_seeding_takes_interrupts(ctx: &TestContext) -> TestResult
                 memory: source,
                 pages: LAT_SOURCE_PAGES,
             },
-            "ktest: pool_latency call=cspace_create",
+            "pool_latency call=cspace_create",
         ),
         (
             Call::CreateAspace {
                 memory: source,
                 pages: LAT_SOURCE_PAGES,
             },
-            "ktest: pool_latency call=aspace_create",
+            "pool_latency call=aspace_create",
         ),
     ];
     let measured = (|| {
@@ -1810,5 +1810,5 @@ pub fn explicit_placement_takes_interrupts(ctx: &TestContext) -> TestResult
         .map_err(|_| "retype::placement_latency: cap_delete(notification) failed");
     let m = measured?;
     deleted?;
-    latency::check_measured("ktest: pool_latency call=cap_copy_explicit_slot", &m)
+    latency::check_measured("pool_latency call=cap_copy_explicit_slot", &m)
 }

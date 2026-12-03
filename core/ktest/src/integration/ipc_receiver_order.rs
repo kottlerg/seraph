@@ -292,12 +292,12 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "ipc_receiver_order: system_info(CpuCount) failed")?;
     if cpus < u64::from(CPUS)
     {
-        crate::log("ktest: ipc_receiver_order SKIP (needs 4 CPUs)");
+        crate::log("ipc_receiver_order SKIP (needs 4 CPUs)");
         return Ok(());
     }
     if ctx.sched_control_cap == 0
     {
-        crate::log("ktest: ipc_receiver_order SKIP (no SchedControl cap in initial cap set)");
+        crate::log("ipc_receiver_order SKIP (no SchedControl cap in initial cap set)");
         return Ok(());
     }
     let result = pin_self(ctx)
@@ -674,7 +674,7 @@ fn check_results(script: Script, base: u32) -> TestResult
         if id != expected.expect_id || (expected.expect_cpu != NO_CPU && cpu != expected.expect_cpu)
         {
             crate::log_args(format_args!(
-                "ktest: ipc_receiver_order mismatch: step={at} from_cpu={} expected={} got={id} on_cpu={cpu}",
+                "ipc_receiver_order mismatch: step={at} from_cpu={} expected={} got={id} on_cpu={cpu}",
                 expected.cpu, expected.expect_id
             ));
             return Err("ipc_receiver_order: a call reached the wrong receiver");
@@ -702,7 +702,7 @@ fn pinned_pool(ctx: &TestContext, fx: &mut Fixture) -> TestResult
     {
         return Err("ipc_receiver_order: a receiver was woken across CPUs");
     }
-    crate::log("ktest: ipc_receiver_order pinned_pool: calls=16");
+    crate::log("ipc_receiver_order pinned_pool: calls=16");
     Ok(())
 }
 
@@ -737,7 +737,7 @@ fn unpinned_pool(ctx: &TestContext, fx: &mut Fixture) -> TestResult
     spawn_caller(ctx, fx, CALLER_A, ep, (Script::Unpinned, 0, BIT_A))?;
     wait_done(fx, BIT_A)?;
     check_results(Script::Unpinned, 0)?;
-    crate::log("ktest: ipc_receiver_order unpinned_pool: calls=3");
+    crate::log("ipc_receiver_order unpinned_pool: calls=3");
     Ok(())
 }
 
@@ -764,7 +764,7 @@ fn fifo_fallback(ctx: &TestContext, fx: &mut Fixture) -> TestResult
     wait_done(fx, BIT_A)?;
     check_results(Script::FifoA, 0)?;
     check_results(Script::FifoB, B_BASE)?;
-    crate::log("ktest: ipc_receiver_order fifo_fallback: calls=7");
+    crate::log("ipc_receiver_order fifo_fallback: calls=7");
     Ok(())
 }
 
@@ -790,7 +790,7 @@ fn full_table(ctx: &TestContext, fx: &mut Fixture) -> TestResult
     spawn_caller(ctx, fx, CALLER_A, first, (Script::Full, 0, BIT_A))?;
     wait_done(fx, BIT_A)?;
     check_results(Script::Full, 0)?;
-    crate::log("ktest: ipc_receiver_order full_table: calls=2");
+    crate::log("ipc_receiver_order full_table: calls=2");
     Ok(())
 }
 
@@ -817,7 +817,7 @@ fn stress(ctx: &TestContext) -> TestResult
             with_fixture(ctx, |fx| stress_round(ctx, fx, removal))?;
         }
         crate::log_args(format_args!(
-            "ktest: ipc_receiver_order stress {name}: rounds={STRESS_ROUNDS}"
+            "ipc_receiver_order stress {name}: rounds={STRESS_ROUNDS}"
         ));
     }
     Ok(())

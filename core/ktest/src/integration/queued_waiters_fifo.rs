@@ -175,7 +175,7 @@ pub fn run(ctx: &TestContext) -> TestResult
     for (kind, script, name) in phases
     {
         run_phase(ctx, kind, script).inspect_err(|_| {
-            crate::log("ktest: integration::queued_waiters_fifo failing phase:");
+            crate::log("integration::queued_waiters_fifo failing phase:");
             crate::log(name);
         })?;
     }

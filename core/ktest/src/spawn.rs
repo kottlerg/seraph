@@ -314,7 +314,7 @@ pub fn reg_word(regs: &[u8], at: usize) -> Result<u64, &'static str>
         .and_then(|end| regs.get(at..end))
         .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
         .map(u64::from_le_bytes)
-        .ok_or("ktest: register offset past the register file")
+        .ok_or("register offset past the register file")
 }
 
 /// Store `value` as the little-endian 8-byte register word at byte offset `at`
@@ -328,7 +328,7 @@ pub fn set_reg_word(regs: &mut [u8], at: usize, value: u64) -> Result<(), &'stat
     let bytes = at
         .checked_add(8)
         .and_then(|end| regs.get_mut(at..end))
-        .ok_or("ktest: register offset past the register file")?;
+        .ok_or("register offset past the register file")?;
     bytes.copy_from_slice(&value.to_le_bytes());
     Ok(())
 }

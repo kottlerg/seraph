@@ -272,7 +272,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "stress::stop_fault_sender: system_info(CpuCount) failed")?;
     if cpus < MIN_CPUS
     {
-        crate::log("ktest: stress::stop_fault_sender SKIP (need 3+ CPUs)");
+        crate::log("stress::stop_fault_sender SKIP (need 3+ CPUs)");
         return Ok(());
     }
     for counter in [
@@ -319,29 +319,23 @@ fn report(tally: &Tally) -> TestResult
     let redelivered = REDELIVERED.load(Ordering::Acquire);
     for (label, value) in [
         (
-            "ktest: stress::stop_fault_sender stopped_in_fault=",
+            "stress::stop_fault_sender stopped_in_fault=",
             tally.stopped_in_fault,
         ),
         (
-            "ktest: stress::stop_fault_sender survived_in_fault=",
+            "stress::stop_fault_sender survived_in_fault=",
             tally.survived_in_fault,
         ),
         (
-            "ktest: stress::stop_fault_sender reply_during_stop=",
+            "stress::stop_fault_sender reply_during_stop=",
             tally.reply_during_stop,
         ),
-        ("ktest: stress::stop_fault_sender starved=", tally.starved),
-        (
-            "ktest: stress::stop_fault_sender held_rounds=",
-            tally.held_rounds,
-        ),
-        ("ktest: stress::stop_fault_sender completed=", progress),
-        ("ktest: stress::stop_fault_sender resumed=", resumed),
-        (
-            "ktest: stress::stop_fault_sender reply_failed=",
-            reply_failed,
-        ),
-        ("ktest: stress::stop_fault_sender redelivered=", redelivered),
+        ("stress::stop_fault_sender starved=", tally.starved),
+        ("stress::stop_fault_sender held_rounds=", tally.held_rounds),
+        ("stress::stop_fault_sender completed=", progress),
+        ("stress::stop_fault_sender resumed=", resumed),
+        ("stress::stop_fault_sender reply_failed=", reply_failed),
+        ("stress::stop_fault_sender redelivered=", redelivered),
     ]
     {
         crate::log_u64(label, u64::from(value));
@@ -670,7 +664,7 @@ fn stop_and_restart(th: u64, handler: u64, held: u32, tally: &mut Tally) -> Test
         {
             return faulter_exited(th);
         }
-        log_error("ktest: stress::stop_fault_sender thread_stop error=", e);
+        log_error("stress::stop_fault_sender thread_stop error=", e);
         return Err("stress::stop_fault_sender: thread_stop failed");
     }
     // Stopped: the faulter's counters are stable until the restart.
@@ -690,7 +684,7 @@ fn stop_and_restart(th: u64, handler: u64, held: u32, tally: &mut Tally) -> Test
         {
             return faulter_exited(th);
         }
-        log_error("ktest: stress::stop_fault_sender thread_start error=", e);
+        log_error("stress::stop_fault_sender thread_start error=", e);
         return Err("stress::stop_fault_sender: thread_start failed");
     }
     let completed = || PROGRESS.load(Ordering::Acquire) != before;
@@ -767,7 +761,7 @@ fn faulter_exited(th: u64) -> TestResult
     let reason = spawn::wait_until_exited(th, crate::scaled_polls(EXIT_POLLS))
         .map_err(|_| "stress::stop_fault_sender: the faulter's exit reason could not be read")?;
     crate::klog::drain();
-    crate::log_u64("ktest: stress::stop_fault_sender exit reason=", reason);
+    crate::log_u64("stress::stop_fault_sender exit reason=", reason);
     Err("stress::stop_fault_sender: the faulter exited during the rounds (a stop killed it)")
 }
 
@@ -842,7 +836,7 @@ fn finish(parts: &Parts) -> TestResult
         if let Err(e) = thread_start(th)
             && e != SyscallError::InvalidArgument as i64
         {
-            log_error("ktest: stress::stop_fault_sender final restart error=", e);
+            log_error("stress::stop_fault_sender final restart error=", e);
             return Err("stress::stop_fault_sender: final restart of the faulter failed");
         }
         let reason = spawn::wait_until_exited(th, crate::scaled_polls(EXIT_POLLS))
@@ -850,11 +844,11 @@ fn finish(parts: &Parts) -> TestResult
         if reason != EXIT_VOLUNTARY
         {
             crate::klog::drain();
-            crate::log_u64("ktest: stress::stop_fault_sender exit reason=", reason);
+            crate::log_u64("stress::stop_fault_sender exit reason=", reason);
             return Err("stress::stop_fault_sender: the faulter did not exit voluntarily");
         }
     }
-    crate::log("ktest: stress::stop_fault_sender rounds done");
+    crate::log("stress::stop_fault_sender rounds done");
     quit_handler(parts)?;
     let handler = parts
         .handler

@@ -94,12 +94,12 @@ impl Default for BadTally
     }
 }
 
-/// Log `value` after `ktest: <cell><suffix>` (`crate::log_args`, cut at its
+/// Log `value` after `<cell><suffix>` (`crate::log_args`, cut at its
 /// line length). `cell` is the cell's log name (`stress::<name>`) and
 /// `suffix` starts with the separating space.
 pub fn log_cell_u64(cell: &str, suffix: &str, value: u64)
 {
-    crate::log_args(format_args!("ktest: {cell}{suffix}{value}"));
+    crate::log_args(format_args!("{cell}{suffix}{value}"));
 }
 
 /// Log a syscall error word after `label`.
@@ -122,8 +122,8 @@ pub fn recv_diag(stage: RecvFailureStage, error: i64)
 {
     let label = match stage
     {
-        RecvFailureStage::First => "ktest: blocking receive failing, backing off; error=",
-        RecvFailureStage::Fatal => "ktest: blocking receive wedged, exiting; error=",
+        RecvFailureStage::First => "blocking receive failing, backing off; error=",
+        RecvFailureStage::Fatal => "blocking receive wedged, exiting; error=",
     };
     log_error(label, error);
 }

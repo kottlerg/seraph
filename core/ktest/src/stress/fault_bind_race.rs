@@ -143,7 +143,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "stress::fault_bind_race: system_info(CpuCount) failed")?;
     if cpus < MIN_CPUS
     {
-        crate::log("ktest: stress::fault_bind_race SKIP (need 3+ CPUs)");
+        crate::log("stress::fault_bind_race SKIP (need 3+ CPUs)");
         return Ok(());
     }
     thread_set_affinity(ctx.thread_cap, CONTROLLER_CPU)

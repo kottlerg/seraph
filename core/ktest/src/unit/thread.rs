@@ -1276,7 +1276,7 @@ pub fn affinity_bind_cpu1(ctx: &TestContext) -> TestResult
         system_info(SystemInfoType::CpuCount as u64).map_err(|_| "system_info(CpuCount) failed")?;
     if cpus < 2
     {
-        crate::log("ktest: thread::affinity_bind_cpu1 SKIP (requires SMP)");
+        crate::log("thread::affinity_bind_cpu1 SKIP (requires SMP)");
         return Ok(());
     }
 
@@ -1358,7 +1358,7 @@ pub fn affinity_migrate_ready_queued(ctx: &TestContext) -> TestResult
         system_info(SystemInfoType::CpuCount as u64).map_err(|_| "system_info(CpuCount) failed")?;
     if cpus < 2
     {
-        crate::log("ktest: thread::affinity_migrate_ready_queued SKIP (requires SMP)");
+        crate::log("thread::affinity_migrate_ready_queued SKIP (requires SMP)");
         return Ok(());
     }
 
@@ -1459,7 +1459,7 @@ pub fn affinity_migrate_running(ctx: &TestContext) -> TestResult
         system_info(SystemInfoType::CpuCount as u64).map_err(|_| "system_info(CpuCount) failed")?;
     if cpus < 2
     {
-        crate::log("ktest: thread::affinity_migrate_running SKIP (requires SMP)");
+        crate::log("thread::affinity_migrate_running SKIP (requires SMP)");
         return Ok(());
     }
 
@@ -1651,7 +1651,7 @@ pub fn load_balancer_redistributes_skewed(ctx: &TestContext) -> TestResult
         system_info(SystemInfoType::CpuCount as u64).map_err(|_| "system_info(CpuCount) failed")?;
     if cpus < 2
     {
-        crate::log("ktest: thread::load_balancer_redistributes_skewed SKIP (requires SMP)");
+        crate::log("thread::load_balancer_redistributes_skewed SKIP (requires SMP)");
         return Ok(());
     }
     let n = core::cmp::min(
@@ -1707,7 +1707,7 @@ pub fn load_balancer_skips_pinned(ctx: &TestContext) -> TestResult
         system_info(SystemInfoType::CpuCount as u64).map_err(|_| "system_info(CpuCount) failed")?;
     if cpus < 2
     {
-        crate::log("ktest: thread::load_balancer_skips_pinned SKIP (requires SMP)");
+        crate::log("thread::load_balancer_skips_pinned SKIP (requires SMP)");
         return Ok(());
     }
     let n = 4usize.min(BALANCE_MAX_SPINNERS);
@@ -1753,7 +1753,7 @@ pub fn affinity_respected(ctx: &TestContext) -> TestResult
         system_info(SystemInfoType::CpuCount as u64).map_err(|_| "system_info(CpuCount) failed")?;
     if cpus < 2
     {
-        crate::log("ktest: thread::affinity_respected SKIP (requires SMP)");
+        crate::log("thread::affinity_respected SKIP (requires SMP)");
         return Ok(());
     }
 
@@ -1813,7 +1813,7 @@ pub fn default_affinity_runs(ctx: &TestContext) -> TestResult
         system_info(SystemInfoType::CpuCount as u64).map_err(|_| "system_info(CpuCount) failed")?;
     if cpus < 2
     {
-        crate::log("ktest: thread::default_affinity_runs SKIP (requires SMP)");
+        crate::log("thread::default_affinity_runs SKIP (requires SMP)");
         return Ok(());
     }
 
@@ -2250,7 +2250,7 @@ pub fn configure_non_user_address_err(ctx: &TestContext) -> TestResult
     {
         if result != Err(SyscallError::InvalidArgument as i64)
         {
-            crate::log("ktest: thread::configure_non_user_address_err: not refused:");
+            crate::log("thread::configure_non_user_address_err: not refused:");
             crate::log(case);
             return Err("thread_configure with a non-user address was not refused");
         }

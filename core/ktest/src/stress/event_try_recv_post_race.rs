@@ -217,7 +217,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "stress::event_try_recv_post_race: system_info(CpuCount) failed")?;
     if cpus < 2
     {
-        crate::log("ktest: stress::event_try_recv_post_race SKIP (need 2+ CPUs)");
+        crate::log("stress::event_try_recv_post_race SKIP (need 2+ CPUs)");
         return Ok(());
     }
 
@@ -294,10 +294,7 @@ pub fn run(ctx: &TestContext) -> TestResult
 
     let armed = ARMED.load(Ordering::Acquire);
     let consumed = CONSUMED.load(Ordering::Acquire);
-    crate::log_u64(
-        "ktest: stress::event_try_recv_post_race armed=",
-        u64::from(armed),
-    );
+    crate::log_u64("stress::event_try_recv_post_race armed=", u64::from(armed));
 
     if consumed != CYCLES
     {

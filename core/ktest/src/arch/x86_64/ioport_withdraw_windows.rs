@@ -34,7 +34,7 @@ pub fn withdraw_takes_interrupts(ctx: &TestContext) -> TestResult
     let Some(wide) = super::io_port_cap()
     else
     {
-        crate::log("ktest: locked_windows call=ioport_withdraw SKIP (no IoPort cap)");
+        crate::log("locked_windows call=ioport_withdraw SKIP (no IoPort cap)");
         return Ok(());
     };
     // One shared CSpace funds every thread's binding table: a slot page and
@@ -44,7 +44,7 @@ pub fn withdraw_takes_interrupts(ctx: &TestContext) -> TestResult
         .and_then(|bound| bound.checked_mul(IOPORT_BINDING_TABLE_PAGES))
         .and_then(|tables| tables.checked_add(1))
         .ok_or("locked_windows::ioport_withdraw: pool size out of range")?;
-    run("ktest: locked_windows call=ioport_withdraw", || {
+    run("locked_windows call=ioport_withdraw", || {
         let funder = Owned(
             cap_create_cspace(ctx.memory_base, 0, pages)
                 .map_err(|_| "locked_windows::ioport_withdraw: create the funding CSpace failed")?,

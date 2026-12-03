@@ -9,12 +9,13 @@
 //!
 //! Everything here is pure over text, so the parser, the reports, and the
 //! baseline round trip are host-tested; `commands/ktest_timing.rs` does the
-//! file and host I/O. The stamps parsed are the ones `core/ktest/src/main.rs`
-//! prints: every `log` line opens with `[S.uuuuuu] `, a Tier 1 cell is bounded
-//! by `ktest: RUN <name>` and `ktest: PASS|FAIL <name>`, a Tier 2 or Tier S cell
-//! by `ktest: <name> starting` and the same end line, a tier by its
-//! `ktest: --- Tier <id>: ... ---` marker, and the run by `ktest: starting` and
-//! `ktest: passed=`. The width is the kernel's `scheduler initialised, N CPUs`
+//! file and host I/O. The lines parsed are the ones `core/ktest/src/main.rs`
+//! prints: every `log` line opens with the console prefix
+//! `[    S.uuuuuu] INFO   [ktest] `, and the texts named here follow it. A
+//! Tier 1 cell is bounded by `RUN <name>` and `PASS|FAIL <name>`, a Tier 2 or
+//! Tier S cell by `<name> starting` and the same end line, a tier by its
+//! `--- Tier <id>: ... ---` marker, and the run by `starting` and `passed=`.
+//! The width is the kernel's `scheduler initialised, N CPUs`
 //! line, the architecture its `Seraph kernel v<version> (<arch>)` banner, and the
 //! host wall time the trailer `cargo xtask run --runs N --save-logs` appends.
 //! The baseline format is documented in `xtask/README.md`
@@ -38,9 +39,9 @@ pub const TRAILER_PREFIX: &str = "[run] ";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CellOutcome
 {
-    /// The cell's `ktest: PASS <name>` line closed it.
+    /// The cell's `PASS <name>` line closed it.
     Pass,
-    /// The cell's `ktest: FAIL <name>` line closed it.
+    /// The cell's `FAIL <name>` line closed it.
     Fail,
     /// The cell's start stamp has no end stamp: the log ends inside it (a
     /// HANG, or a kill). Its time runs to the log's last stamp.
@@ -119,9 +120,9 @@ pub struct Timing
     pub marker: Option<String>,
     /// The accelerator the trailer names (`kvm`, `tcg`).
     pub accel: Option<String>,
-    /// Kernel timer start to `ktest: starting`.
+    /// Kernel timer start to ktest's `starting` line.
     pub boot_secs: Option<f64>,
-    /// `ktest: starting` to the log's last stamp.
+    /// ktest's `starting` line to the log's last stamp.
     pub ktest_secs: Option<f64>,
     /// The host's wall time for the whole QEMU run, from the trailer.
     pub wall_secs: Option<f64>,
@@ -131,31 +132,13 @@ pub struct Timing
     pub cells: Vec<Cell>,
 }
 
-/// Which ktest line a stamp heads.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LineKind
+/// The offset of the message in `text`, the rest of a line after a stamp,
+/// when it opens with the rest of ktest's prefix: a level tag and `[ktest] `
+/// (`console_prefix::Prefix`); `None` for any other text.
+fn ktest_prefix(text: &str) -> Option<usize>
 {
-    /// `ktest: <message>`.
-    Ktest,
-    /// `[ktest] <terminal marker>`.
-    Marker,
-}
-
-/// The ktest prefix `text` opens with, and the offset of the message after it.
-fn ktest_prefix(text: &str) -> Option<(LineKind, usize)>
-{
-    if text.starts_with("ktest: ")
-    {
-        Some((LineKind::Ktest, "ktest: ".len()))
-    }
-    else if text.starts_with("[ktest] ")
-    {
-        Some((LineKind::Marker, "[ktest] ".len()))
-    }
-    else
-    {
-        None
-    }
+    let rest = crate::whole_lines::strip_level_tag(text)?.strip_prefix("[ktest] ")?;
+    text.len().checked_sub(rest.len())
 }
 
 /// One `[S.uuuuuu] ` stamp on a line: its byte span and its seconds.
@@ -216,6 +199,9 @@ struct Scan
     open: Vec<OpenCell>,
     seen: HashMap<String, u32>,
     trailer: HashMap<String, String>,
+    /// The last line held ktest's prefix with no message after it, so the
+    /// message may open the next line ([`Scan::line`]).
+    message_due: bool,
 }
 
 impl Scan
@@ -293,7 +279,14 @@ impl Scan
 
     fn ktest_line(&mut self, p: &Patterns, at: f64, msg: &str)
     {
-        if msg == "starting"
+        if matches!(
+            msg,
+            "ALL TESTS PASSED" | "SELECTED TESTS PASSED" | "SOME TESTS FAILED"
+        )
+        {
+            self.timing.marker = Some(msg.to_string());
+        }
+        else if msg == "starting"
         {
             self.ktest_start = Some(at);
             self.timing.boot_secs = Some(at);
@@ -369,24 +362,23 @@ impl Scan
         {
             self.last = Some(s.at);
         }
-        let Some((kind, at, msg)) = locate_ktest_message(line, &stamps, before)
-        else
+        let due = std::mem::take(&mut self.message_due);
+        if let Some((at, msg)) = locate_ktest_message(line, &stamps)
         {
-            return;
-        };
-        match kind
-        {
-            LineKind::Ktest => self.ktest_line(p, at, msg),
-            LineKind::Marker =>
+            if msg.is_empty()
             {
-                if matches!(
-                    msg,
-                    "ALL TESTS PASSED" | "SELECTED TESTS PASSED" | "SOME TESTS FAILED"
-                )
-                {
-                    self.timing.marker = Some(msg.to_string());
-                }
+                self.message_due = true;
             }
+            else
+            {
+                self.ktest_line(p, at, msg);
+            }
+        }
+        else if due
+            && let Some(at) = before
+            && let Some(msg) = orphan_message(line, &stamps)
+        {
+            self.ktest_line(p, at, msg);
         }
     }
 
@@ -434,39 +426,33 @@ fn stamps_of(p: &Patterns, line: &str) -> Vec<Stamp>
         .collect()
 }
 
-/// The ktest message on `line`, its kind, and its time. ktest writes a line's
-/// stamp, its message, and its newline separately, so kernel output can land
-/// between them on the same serial line: the message is the one after the
-/// line's last ktest-prefixed stamp, ending where the next stamp begins, and a
-/// line that opens with a ktest prefix but no stamp (its stamp went to the
-/// line before, ahead of a kernel line) takes `before`, the latest stamp seen
-/// before it.
-fn locate_ktest_message<'a>(
-    line: &'a str,
-    stamps: &[Stamp],
-    before: Option<f64>,
-) -> Option<(LineKind, f64, &'a str)>
+/// The ktest message on `line` and its time. ktest writes a line's prefix,
+/// its message, and its newline separately, so kernel output can land between
+/// them on the same serial line: the message is the one after the line's last
+/// ktest prefix, ending where the next stamp begins. It is empty when kernel
+/// output followed the prefix at once; the message then opens the next line
+/// ([`orphan_message`]).
+fn locate_ktest_message<'a>(line: &'a str, stamps: &[Stamp]) -> Option<(f64, &'a str)>
 {
-    let stamped = stamps.iter().enumerate().rev().find_map(|(i, s)| {
-        let (kind, len) = ktest_prefix(line.get(s.end..)?)?;
-        Some((i, kind, s.at, s.end.checked_add(len)?))
-    });
-    let (kind, at, start, end) = if let Some((i, kind, at, start)) = stamped
-    {
-        (
-            kind,
-            at,
-            start,
-            stamps.iter().skip(i).nth(1).map(|s| s.start),
-        )
-    }
-    else
-    {
-        let (kind, len) = ktest_prefix(line)?;
-        (kind, before?, len, stamps.first().map(|s| s.start))
-    };
-    let msg = line.get(start..end.unwrap_or(line.len()))?.trim_end();
-    Some((kind, at, msg))
+    let (i, at, start) = stamps.iter().enumerate().rev().find_map(|(i, s)| {
+        let len = ktest_prefix(line.get(s.end..)?)?;
+        Some((i, s.at, s.end.checked_add(len)?))
+    })?;
+    let end = stamps
+        .get(i.saturating_add(1))
+        .map_or(line.len(), |s| s.start);
+    Some((at, line.get(start..end)?.trim_end()))
+}
+
+/// The ktest message that opens `line`, a line after one whose ktest prefix a
+/// kernel line followed at once (ktest wrote its prefix, the kernel its own
+/// line, then ktest its message and newline): the text up to the line's first
+/// stamp; `None` when the line opens with a stamp or holds no text.
+fn orphan_message<'a>(line: &'a str, stamps: &[Stamp]) -> Option<&'a str>
+{
+    let end = stamps.first().map_or(line.len(), |s| s.start);
+    let msg = line.get(..end)?.trim_end();
+    (!msg.is_empty()).then_some(msg)
 }
 
 /// A cell name without its ` #<n>` occurrence suffix.
@@ -650,7 +636,7 @@ type RunTime = fn(&Timing) -> Option<f64>;
 /// creep there is firmware or kernel bring-up, not a cell), ktest's own span,
 /// and the host's wall time for the run.
 const RUN_TIMES: [(&str, RunTime); 3] = [
-    ("boot (kernel to ktest: starting)", |t| t.boot_secs),
+    ("boot (kernel to ktest's start)", |t| t.boot_secs),
     ("ktest (starting to last stamp)", |t| t.ktest_secs),
     ("host wall (run)", |t| t.wall_secs),
 ];
@@ -1130,20 +1116,20 @@ mod tests
             out,
             "[    0.081435] INFO   [kernel] scheduler initialised, {cpus} CPUs"
         );
-        out.push_str("[2.000000] ktest: starting\n");
-        out.push_str("[2.100000] ktest: --- Tier 1: syscall isolation ---\n");
-        out.push_str("[2.200000] ktest: RUN cap::create_endpoint\n");
-        out.push_str("[2.700000] ktest: PASS cap::create_endpoint\n");
-        out.push_str("[3.000000] ktest: --- Tier S: stress ---\n");
+        out.push_str("[    2.000000] INFO   [ktest] starting\n");
+        out.push_str("[    2.100000] INFO   [ktest] --- Tier 1: syscall isolation ---\n");
+        out.push_str("[    2.200000] INFO   [ktest] RUN cap::create_endpoint\n");
+        out.push_str("[    2.700000] INFO   [ktest] PASS cap::create_endpoint\n");
+        out.push_str("[    3.000000] INFO   [ktest] --- Tier S: stress ---\n");
         let mut at = 3.0;
         for (name, secs) in stress
         {
-            let _ = writeln!(out, "[{at:.6}] ktest: {name} starting");
+            let _ = writeln!(out, "[{at:12.6}] INFO   [ktest] {name} starting");
             at += secs;
-            let _ = writeln!(out, "[{at:.6}] ktest: PASS {name}");
+            let _ = writeln!(out, "[{at:12.6}] INFO   [ktest] PASS {name}");
         }
-        let _ = writeln!(out, "[{at:.6}] ktest: passed=2");
-        let _ = writeln!(out, "[{at:.6}] [ktest] ALL TESTS PASSED");
+        let _ = writeln!(out, "[{at:12.6}] INFO   [ktest] passed=2");
+        let _ = writeln!(out, "[{at:12.6}] INFO   [ktest] ALL TESTS PASSED");
         out
     }
 
@@ -1184,14 +1170,14 @@ mod tests
     #[test]
     fn a_focused_ktest_marker_is_recorded()
     {
-        let text = "[1.000000] ktest: starting\n\
-                    [1.000000] ktest: selection stress::stop_\n\
-                    [1.000000] ktest: --- Tier S: stress ---\n\
-                    [1.000000] ktest: stress::stop_repark starting\n\
-                    [2.000000] ktest: PASS stress::stop_repark\n\
-                    [2.000000] ktest: passed=1\n\
-                    [2.000000] ktest: failed=0\n\
-                    [2.000000] [ktest] SELECTED TESTS PASSED\n";
+        let text = "[    1.000000] INFO   [ktest] starting\n\
+                    [    1.000000] INFO   [ktest] selection stress::stop_\n\
+                    [    1.000000] INFO   [ktest] --- Tier S: stress ---\n\
+                    [    1.000000] INFO   [ktest] stress::stop_repark starting\n\
+                    [    2.000000] INFO   [ktest] PASS stress::stop_repark\n\
+                    [    2.000000] INFO   [ktest] passed=1\n\
+                    [    2.000000] INFO   [ktest] failed=0\n\
+                    [    2.000000] INFO   [ktest] SELECTED TESTS PASSED\n";
         let t = parse_log(text).unwrap();
         assert_eq!(t.marker.as_deref(), Some("SELECTED TESTS PASSED"));
         assert_eq!(cell(&t, "stress::stop_repark").outcome, CellOutcome::Pass);
@@ -1200,13 +1186,13 @@ mod tests
     #[test]
     fn a_failed_cell_and_a_cell_the_log_ends_inside_are_reported()
     {
-        let text = "[1.000000] ktest: starting\n\
-                    [1.000000] ktest: --- Tier 2: integration ---\n\
-                    [1.000000] ktest: ipc::call_reply starting\n\
-                    [1.500000] ktest: FAIL ipc::call_reply\n\
-                    [1.500000] ktest: reason text\n\
-                    [2.000000] ktest: stress::mutual_stop starting\n\
-                    [9.000000] ktest: stress::mutual_stop: round 3\n\
+        let text = "[    1.000000] INFO   [ktest] starting\n\
+                    [    1.000000] INFO   [ktest] --- Tier 2: integration ---\n\
+                    [    1.000000] INFO   [ktest] ipc::call_reply starting\n\
+                    [    1.500000] INFO   [ktest] FAIL ipc::call_reply\n\
+                    [    1.500000] INFO   [ktest] reason text\n\
+                    [    2.000000] INFO   [ktest] stress::mutual_stop starting\n\
+                    [    9.000000] INFO   [ktest] stress::mutual_stop: round 3\n\
                     [   12.000000] CRIT   [kernel] === WATCHDOG owed wake\n";
         let t = parse_log(text).unwrap();
         assert_eq!(cell(&t, "ipc::call_reply").outcome, CellOutcome::Fail);
@@ -1222,9 +1208,9 @@ mod tests
     #[test]
     fn a_ktest_stamp_after_interleaved_kernel_output_on_one_line_is_found()
     {
-        let text = "[1.000000] ktest: starting\n\
-                    [1.000000] ktest: RUN cap::a\n\
-                    [    1.100000] INFO   [kernel] noise[1.250000] ktest: PASS cap::a\r\n";
+        let text = "[    1.000000] INFO   [ktest] starting\n\
+                    [    1.000000] INFO   [ktest] RUN cap::a\n\
+                    [    1.100000] INFO   [kernel] noise[    1.250000] INFO   [ktest] PASS cap::a\r\n";
         let t = parse_log(text).unwrap();
         assert!(close(cell(&t, "cap::a").secs, 0.25));
     }
@@ -1232,8 +1218,8 @@ mod tests
     #[test]
     fn kernel_output_after_a_ktest_message_on_one_line_does_not_hide_it()
     {
-        let text = "[1.000000] ktest: RUN cap::a[    1.010000] INFO   [kernel] noise\n\
-                    [1.250000] ktest: PASS cap::a[    1.300000] INFO   [kernel] more noise\n";
+        let text = "[    1.000000] INFO   [ktest] RUN cap::a[    1.010000] INFO   [kernel] noise\n\
+                    [    1.250000] INFO   [ktest] PASS cap::a[    1.300000] INFO   [kernel] more noise\n";
         let t = parse_log(text).unwrap();
         let c = cell(&t, "cap::a");
         assert_eq!(c.outcome, CellOutcome::Pass);
@@ -1245,13 +1231,13 @@ mod tests
     {
         // Kernel output landed inside `PASS cap::a`, so no end line matches;
         // the next cell's start, and then the summary, show ktest went on.
-        let text = "[1.000000] ktest: --- Tier 1: syscall isolation ---\n\
-                    [1.000000] ktest: RUN cap::a\n\
-                    [1.200000] ktest: PASS cap[    1.210000] INFO   [kernel] noise\n\
+        let text = "[    1.000000] INFO   [ktest] --- Tier 1: syscall isolation ---\n\
+                    [    1.000000] INFO   [ktest] RUN cap::a\n\
+                    [    1.200000] INFO   [ktest] PASS cap[    1.210000] INFO   [kernel] noise\n\
                     ::a\n\
-                    [1.300000] ktest: RUN cap::b\n\
-                    [1.400000] ktest: PASS c[    1.410000] INFO   [kernel] noise\n\
-                    [1.500000] ktest: passed=2\n\
+                    [    1.300000] INFO   [ktest] RUN cap::b\n\
+                    [    1.400000] INFO   [ktest] PASS c[    1.410000] INFO   [kernel] noise\n\
+                    [    1.500000] INFO   [ktest] passed=2\n\
                     [    9.000000] INFO   [kernel] later output\n";
         let t = parse_log(text).unwrap();
         let a = cell(&t, "cap::a");
@@ -1264,13 +1250,13 @@ mod tests
     }
 
     #[test]
-    fn a_ktest_line_whose_stamp_a_kernel_line_took_uses_the_latest_stamp()
+    fn a_ktest_message_a_kernel_line_split_from_its_prefix_takes_the_latest_stamp()
     {
-        // ktest wrote `[1.200000] `, the kernel then wrote its own line, and
+        // ktest wrote its prefix, the kernel then wrote its own line, and
         // ktest's message and newline followed on a line of their own.
-        let text = "[1.000000] ktest: RUN cap::a\n\
-                    [1.200000] [    1.210000] INFO   [kernel] noise\n\
-                    ktest: PASS cap::a\n";
+        let text = "[    1.000000] INFO   [ktest] RUN cap::a\n\
+                    [    1.200000] INFO   [ktest] [    1.210000] INFO   [kernel] noise\n\
+                    PASS cap::a\n";
         let t = parse_log(text).unwrap();
         let c = cell(&t, "cap::a");
         assert_eq!(c.outcome, CellOutcome::Pass);
@@ -1280,11 +1266,11 @@ mod tests
     #[test]
     fn progress_lines_ending_in_starting_do_not_open_cells()
     {
-        let text = "[1.000000] ktest: starting\n\
-                    [1.000000] ktest: stress::a starting\n\
-                    [1.100000] ktest: stress::a: phase 2 starting\n\
-                    [1.200000] ktest: worker starting\n\
-                    [2.000000] ktest: PASS stress::a\n";
+        let text = "[    1.000000] INFO   [ktest] starting\n\
+                    [    1.000000] INFO   [ktest] stress::a starting\n\
+                    [    1.100000] INFO   [ktest] stress::a: phase 2 starting\n\
+                    [    1.200000] INFO   [ktest] worker starting\n\
+                    [    2.000000] INFO   [ktest] PASS stress::a\n";
         let t = parse_log(text).unwrap();
         assert_eq!(t.cells.len(), 1);
         assert!(close(t.cells[0].secs, 1.0));
@@ -1293,10 +1279,10 @@ mod tests
     #[test]
     fn a_repeated_cell_name_is_matched_by_occurrence()
     {
-        let text = "[1.000000] ktest: RUN hw::ioport_bind\n\
-                    [1.500000] ktest: PASS hw::ioport_bind\n\
-                    [2.000000] ktest: RUN hw::ioport_bind\n\
-                    [4.000000] ktest: PASS hw::ioport_bind\n";
+        let text = "[    1.000000] INFO   [ktest] RUN hw::ioport_bind\n\
+                    [    1.500000] INFO   [ktest] PASS hw::ioport_bind\n\
+                    [    2.000000] INFO   [ktest] RUN hw::ioport_bind\n\
+                    [    4.000000] INFO   [ktest] PASS hw::ioport_bind\n";
         let t = parse_log(text).unwrap();
         assert!(close(cell(&t, "hw::ioport_bind").secs, 0.5));
         assert!(close(cell(&t, "hw::ioport_bind #2").secs, 2.0));
@@ -1305,7 +1291,7 @@ mod tests
     #[test]
     fn the_trailer_supplies_wall_time_and_fills_a_missing_width()
     {
-        let text = "[1.000000] ktest: starting\n\
+        let text = "[    1.000000] INFO   [ktest] starting\n\
                     [run] arch=riscv64 cpus=65 accel=tcg run=1 outcome=PASS wall_s=71.250\n";
         let t = parse_log(text).unwrap();
         assert_eq!(t.arch.as_deref(), Some("riscv64"));
@@ -1369,7 +1355,7 @@ mod tests
     #[test]
     fn cross_width_refuses_logs_without_a_width_or_of_different_arches()
     {
-        let base = parse_log("[1.000000] ktest: starting\n").unwrap();
+        let base = parse_log("[    1.000000] INFO   [ktest] starting\n").unwrap();
         let wide = parse_log(&log(128, &[])).unwrap();
         cross_width_report(&base, &wide, RULE).unwrap_err();
         let mut other = parse_log(&log(16, &[])).unwrap();

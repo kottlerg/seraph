@@ -89,7 +89,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "stress::affinity_swap_handoff: system_info(CpuCount) failed")?;
     if cpus < 2
     {
-        crate::log("ktest: stress::affinity_swap_handoff SKIP (need 2+ CPUs)");
+        crate::log("stress::affinity_swap_handoff SKIP (need 2+ CPUs)");
         return Ok(());
     }
     for cpu in &WORKER_CPU
@@ -198,7 +198,7 @@ fn swap_rounds(
         await_workers_on(moved, wanted)?;
     }
     crate::log_u64(
-        "ktest: stress::affinity_swap_handoff swaps=",
+        "stress::affinity_swap_handoff swaps=",
         u64::from(ROUNDS).saturating_mul(pairs as u64),
     );
     Ok(())

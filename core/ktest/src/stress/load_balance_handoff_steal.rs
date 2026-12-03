@@ -206,7 +206,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "stress::load_balance_handoff_steal: system_info(CpuCount) failed")?;
     if cpus < 2
     {
-        crate::log("ktest: stress::load_balance_handoff_steal SKIP (need 2+ CPUs)");
+        crate::log("stress::load_balance_handoff_steal SKIP (need 2+ CPUs)");
         return Ok(());
     }
     let cpu_mod = server_cpus(cpus);
@@ -401,24 +401,21 @@ pub fn run(ctx: &TestContext) -> TestResult
     let roundtrips = ROUNDTRIPS.load(Ordering::Relaxed);
     let migrations = MIGRATIONS.load(Ordering::Relaxed);
     let observed = OBSERVED_CPUS.load(Ordering::Relaxed);
+    crate::log_u64("stress::load_balance_handoff_steal roundtrips=", roundtrips);
     crate::log_u64(
-        "ktest: stress::load_balance_handoff_steal roundtrips=",
-        roundtrips,
-    );
-    crate::log_u64(
-        "ktest: stress::load_balance_handoff_steal cpus_observed=",
+        "stress::load_balance_handoff_steal cpus_observed=",
         u64::from(observed.count_ones()),
     );
     crate::log_u64(
-        "ktest: stress::load_balance_handoff_steal migrations=",
+        "stress::load_balance_handoff_steal migrations=",
         u64::from(migrations),
     );
     crate::log_u64(
-        "ktest: stress::load_balance_handoff_steal client_pulls=",
+        "stress::load_balance_handoff_steal client_pulls=",
         client_pulls,
     );
     crate::log_u64(
-        "ktest: stress::load_balance_handoff_steal front_steals=",
+        "stress::load_balance_handoff_steal front_steals=",
         front_steals,
     );
 

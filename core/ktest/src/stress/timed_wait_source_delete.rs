@@ -121,7 +121,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "stress::timed_wait_source_delete: system_info(CpuCount) failed")?;
     if cpus < 2
     {
-        crate::log("ktest: stress::timed_wait_source_delete SKIP (need 2+ CPUs)");
+        crate::log("stress::timed_wait_source_delete SKIP (need 2+ CPUs)");
         return Ok(());
     }
     BAD_WAITS.reset();
@@ -133,12 +133,9 @@ pub fn run(ctx: &TestContext) -> TestResult
     let (interrupted, extra_rounds) = result?;
     restore?;
 
+    crate::log_u64("stress::timed_wait_source_delete interrupted=", interrupted);
     crate::log_u64(
-        "ktest: stress::timed_wait_source_delete interrupted=",
-        interrupted,
-    );
-    crate::log_u64(
-        "ktest: stress::timed_wait_source_delete extra_rounds=",
+        "stress::timed_wait_source_delete extra_rounds=",
         u64::from(extra_rounds),
     );
     if interrupted == 0

@@ -108,12 +108,12 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "busy_cpu_placement: system_info(CpuCount) failed")?;
     if cpus < 3
     {
-        crate::log("ktest: busy_cpu_placement SKIP (needs 3 CPUs)");
+        crate::log("busy_cpu_placement SKIP (needs 3 CPUs)");
         return Ok(());
     }
     if ctx.sched_control_cap == 0
     {
-        crate::log("ktest: busy_cpu_placement SKIP (no SchedControl cap in initial cap set)");
+        crate::log("busy_cpu_placement SKIP (no SchedControl cap in initial cap set)");
         return Ok(());
     }
     let home = u32::try_from(cpus.saturating_sub(1))
@@ -288,7 +288,7 @@ fn rounds(
     {
         return Err("busy_cpu_placement: a worker syscall failed");
     }
-    crate::log_u64("ktest: busy_cpu_placement placed=", u64::from(placed));
+    crate::log_u64("busy_cpu_placement placed=", u64::from(placed));
     if placed < ROUNDS / 2
     {
         return Err("busy_cpu_placement: fewer than half the wakes left the worker's CPU");
@@ -329,7 +329,7 @@ fn check(cpus: u64, home: u32, woke_on: u32) -> TestResult
     if woke_on == BUSY_CPU
     {
         crate::log_u64(
-            "ktest: busy_cpu_placement woke on the busy CPU ",
+            "busy_cpu_placement woke on the busy CPU ",
             u64::from(woke_on),
         );
         return Err(
@@ -342,7 +342,7 @@ fn check(cpus: u64, home: u32, woke_on: u32) -> TestResult
     if idle_core && shares_core_with_busy(woke_on, cpus, home)
     {
         crate::log_u64(
-            "ktest: busy_cpu_placement woke beside a busy sibling on ",
+            "busy_cpu_placement woke beside a busy sibling on ",
             u64::from(woke_on),
         );
         return Err("busy_cpu_placement: a wake went beside a busy SMT sibling while a core idled");

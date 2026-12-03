@@ -221,7 +221,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "stress::stop_target_vanishes: system_info(CpuCount) failed")?;
     if cpus < MIN_CPUS
     {
-        crate::log("ktest: stress::stop_target_vanishes SKIP (need 3+ CPUs)");
+        crate::log("stress::stop_target_vanishes SKIP (need 3+ CPUs)");
         return Ok(());
     }
     thread_set_affinity(ctx.thread_cap, CONTROLLER_CPU)
@@ -237,14 +237,8 @@ pub fn run(ctx: &TestContext) -> TestResult
 fn phases(ctx: &TestContext) -> TestResult
 {
     for (kind, name) in [
-        (
-            Vanish::Delete,
-            "ktest: stress::stop_target_vanishes phase delete",
-        ),
-        (
-            Vanish::Move,
-            "ktest: stress::stop_target_vanishes phase move",
-        ),
+        (Vanish::Delete, "stress::stop_target_vanishes phase delete"),
+        (Vanish::Move, "stress::stop_target_vanishes phase move"),
     ]
     {
         crate::log(name);
@@ -283,51 +277,51 @@ fn log_tallies(seen: &Seen)
 {
     for (label, value) in [
         (
-            "ktest: stress::stop_target_vanishes stopper progress=",
+            "stress::stop_target_vanishes stopper progress=",
             seen.progress_in_rounds,
         ),
         (
-            "ktest: stress::stop_target_vanishes stops_ok=",
+            "stress::stop_target_vanishes stops_ok=",
             STOPS_OK.load(Ordering::Acquire),
         ),
         (
-            "ktest: stress::stop_target_vanishes stops_refused=",
+            "stress::stop_target_vanishes stops_refused=",
             STOPS_REFUSED.load(Ordering::Acquire),
         ),
         (
-            "ktest: stress::stop_target_vanishes starts_ok=",
+            "stress::stop_target_vanishes starts_ok=",
             STARTS_OK.load(Ordering::Acquire),
         ),
         (
-            "ktest: stress::stop_target_vanishes starts_refused=",
+            "stress::stop_target_vanishes starts_refused=",
             STARTS_REFUSED.load(Ordering::Acquire),
         ),
         (
-            "ktest: stress::stop_target_vanishes starts_interrupted=",
+            "stress::stop_target_vanishes starts_interrupted=",
             STARTS_INTERRUPTED.load(Ordering::Acquire),
         ),
         (
-            "ktest: stress::stop_target_vanishes vanished_stops=",
+            "stress::stop_target_vanishes vanished_stops=",
             VANISHED_STOPS.load(Ordering::Acquire),
         ),
         (
-            "ktest: stress::stop_target_vanishes vanished_starts=",
+            "stress::stop_target_vanishes vanished_starts=",
             VANISHED_STARTS.load(Ordering::Acquire),
         ),
         (
-            "ktest: stress::stop_target_vanishes stopped_in_drain=",
+            "stress::stop_target_vanishes stopped_in_drain=",
             seen.stopped_in_drain,
         ),
         (
-            "ktest: stress::stop_target_vanishes stopped_elsewhere=",
+            "stress::stop_target_vanishes stopped_elsewhere=",
             seen.stopped_elsewhere,
         ),
         (
-            "ktest: stress::stop_target_vanishes probe_stops_ok=",
+            "stress::stop_target_vanishes probe_stops_ok=",
             seen.probe_stops_ok,
         ),
         (
-            "ktest: stress::stop_target_vanishes restarts_ok=",
+            "stress::stop_target_vanishes restarts_ok=",
             seen.restarts_ok,
         ),
     ]
@@ -471,7 +465,7 @@ fn stop_and_classify(cycle: u32, children: &Children, seen: &mut Seen) -> TestRe
         core::hint::spin_loop();
     }
     thread_stop(stopper).map_err(|e| {
-        log_error("ktest: stress::stop_target_vanishes thread_stop error=", e);
+        log_error("stress::stop_target_vanishes thread_stop error=", e);
         "stress::stop_target_vanishes: thread_stop of the stopper failed"
     })?;
     let in_stop = STOPPER_IN_STOP.load(Ordering::Acquire) != 0;
@@ -485,7 +479,7 @@ fn stop_and_classify(cycle: u32, children: &Children, seen: &mut Seen) -> TestRe
         Err(e) if e == SyscallError::InvalidState as i64 => true,
         Err(e) =>
         {
-            log_error("ktest: stress::stop_target_vanishes probe stop error=", e);
+            log_error("stress::stop_target_vanishes probe stop error=", e);
             return Err("stress::stop_target_vanishes: the probe stop of the target failed");
         }
     };
@@ -545,7 +539,7 @@ fn move_target(ctx: &TestContext, children: &mut Children) -> TestResult
 {
     let (_, target) = handles(children)?;
     let moved = cap_move(target, ctx.cspace_cap, 0).map_err(|e| {
-        log_error("ktest: stress::stop_target_vanishes cap_move error=", e);
+        log_error("stress::stop_target_vanishes cap_move error=", e);
         "stress::stop_target_vanishes: move target failed"
     })?;
     children.target = Some(moved);
@@ -573,7 +567,7 @@ fn restart(child: u64) -> Result<bool, &'static str>
         Err(e) if e == SyscallError::InvalidArgument as i64 => Ok(false),
         Err(e) =>
         {
-            log_error("ktest: stress::stop_target_vanishes thread_start error=", e);
+            log_error("stress::stop_target_vanishes thread_start error=", e);
             Err("stress::stop_target_vanishes: a restart by the controller failed")
         }
     }
@@ -659,7 +653,7 @@ fn finish(children: &Children) -> TestResult
             .map_err(|_| "stress::stop_target_vanishes: a child did not reach Exited")?;
         if reason != EXIT_VOLUNTARY
         {
-            crate::log_u64("ktest: stress::stop_target_vanishes exit reason=", reason);
+            crate::log_u64("stress::stop_target_vanishes exit reason=", reason);
             return Err("stress::stop_target_vanishes: a child died rather than exiting");
         }
     }

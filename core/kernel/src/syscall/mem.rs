@@ -230,6 +230,9 @@ pub fn sys_mem_map(tf: UserFrame) -> Result<u64, SyscallError>
 /// pinned for the call; `virts` lies in the user range, and `phys` is a
 /// range of 4 KiB-aligned frames of a Memory cap the caller pins for the call.
 #[cfg(not(test))]
+// Inlined into SYS_MEM_MAP, its one caller: out of line, every map, a one-page
+// map included, pays a call, a frame and the callee-saved spills of the loop.
+#[inline(always)]
 unsafe fn map_range(
     aspace: *const crate::mm::address_space::AddressSpace,
     aso: *const crate::cap::object::AddressSpaceObject,
@@ -253,9 +256,9 @@ unsafe fn map_range(
     {
         // Each lies below its range's end, so neither difference wraps.
         let step = if group_bytes > PAGE_SIZE as u64
-            && (virt | frame).is_multiple_of(group_bytes)
             && virts.end.wrapping_sub(virt) >= group_bytes
             && phys.end.wrapping_sub(frame) >= group_bytes
+            && (virt | frame).is_multiple_of(group_bytes)
             && let Some(group_flags) = flags.for_frames(frame, group_bytes)
             // SAFETY: the caller's contract, for each page of the group, which
             // lies in both ranges.

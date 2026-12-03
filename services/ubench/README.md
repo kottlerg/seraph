@@ -141,15 +141,26 @@ byte that its chunks are backed, and reads its counter again, a window row ([sha
 § Window rows](../../shared/bench/README.md#window-rows)). Process 0 shares CPU 0 with the observer,
 which is blocked in its read for most of the window. Every window in which CPU 0 halted is checked
 against the kernel's elapsed microseconds as `pipeline`'s are, the windows left out counted in
-`clock_stopped=`, and a
-line all of whose windows were left out is the benchmark's FAIL line. Each line's extras:
-`window_ops=`, the chunks a window backs; `clock_stopped=`; `window_us=`, the mean elapsed
-microseconds of a timed window, over every one; and `faults_per_s=`, `window_ops=` per `window_us=`
-in chunks per second, the rate whose ratio between 8 CPUs and 1 judges memmgr's fault path's
-scaling. The line at one CPU gates like every other; the lines at more report. It runs after every
-benchmark but `tlb_reach`, so that its processes' deaths and the pages memmgr reclaims from them
-fall in no other benchmark's windows: memmgr serves that reclaim before the faults that back
-`tlb_reach`'s region, which precede its first window.
+`clock_stopped=`, and a line all of whose windows were left out is the benchmark's FAIL line. Each
+line's extras: `window_ops=`, the chunks a window backs; `clock_stopped=`; `window_us=`, the mean
+elapsed microseconds of a timed window, over every one; and `faults_per_s=`, `window_ops=` per
+`window_us=` in chunks per second, the rate whose ratio between 8 CPUs and 1 judges memmgr's fault
+path's scaling. The line at one CPU gates like every other; the lines at more report. After each
+result line ubench logs `fault_rate locks: procs=<k> cpus=<n>` with `ledger_contended=`,
+`ledger_spins=`, `stripe_contended=` and `stripe_spins=`: how much memmgr's lock-wait counts grew
+over the timed windows, summed, each window's growth read from two `QUERY_POOL_STATUS` replies
+(`data[24]` to `data[27]`, [memmgr IPC Interface § Label
+6](../memmgr/docs/ipc-interface.md#label-6-query_pool_status)) taken outside its counter reads,
+while every process waits. They count lock takes, not faults: `ledger_contended=` the takes of the
+ledger lock that found it held and `ledger_spins=` the spin iterations they made until it served
+them, `stripe_contended=` and `stripe_spins=` the same of the per-process stripe locks ([memmgr
+Memory Pool § Concurrency](../memmgr/docs/memory-pool.md#concurrency)). A fault takes the ledger
+lock in at least two sections, a cache refill after its reply takes it again, and the counts also
+hold the takes of every other request memmgr served in those windows, so `ledger_contended=` can
+exceed the faults the windows served, `window_ops=` times 16. It runs after every benchmark but
+`tlb_reach`, so that its processes' deaths and the pages memmgr reclaims from them fall in no other
+benchmark's windows: memmgr serves that reclaim before the faults that back `tlb_reach`'s region,
+which precede its first window.
 
 `tlb_reach` measures what a read costs as the pages it reaches outgrow the TLBs, on the demand path
 a process's own memory takes (`register_demand_paged`), the path that large pages for userspace

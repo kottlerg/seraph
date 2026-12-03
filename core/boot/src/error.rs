@@ -101,6 +101,17 @@ pub enum BootError
         refusal: objsig::Refusal,
     },
 
+    /// The bundle's entries are not the ones its signed index names, each
+    /// with its body (docs/signing.md § Which Stage Verifies What): `object`
+    /// is the entry, or the index line, the check stopped at, `reason` why.
+    BundleIndex
+    {
+        /// The bundle entry's name, or the name an index line holds.
+        object: ObjectName,
+        /// How the entry and the index disagree.
+        reason: &'static str,
+    },
+
     /// The machine's security floor, in firmware storage, is above the floor
     /// of the trust store built into this bootloader: the machine has booted
     /// a newer one (docs/signing.md § Rollback Floor).
@@ -234,6 +245,7 @@ impl BootError
             | BootError::MapAddressRange
             | BootError::TrustStore(_)
             | BootError::SignatureRefused { .. }
+            | BootError::BundleIndex { .. }
             | BootError::FloorAboveStore { .. }
             | BootError::FloorMalformed(_)
             | BootError::EnrolledMalformed(_) => None,
@@ -269,6 +281,7 @@ impl BootError
             BootError::MapAddressRange => "a range to map runs past the end of the address space",
             BootError::TrustStore(_) => "the trust store built into the bootloader does not parse",
             BootError::SignatureRefused { .. } => "signature verification refused",
+            BootError::BundleIndex { .. } => "bootstrap.bundle does not match its signed index",
             BootError::FloorAboveStore { .. } =>
             {
                 "this bootloader is older than the machine's security floor"
@@ -307,6 +320,10 @@ impl core::fmt::Display for BootError
         if let BootError::SignatureRefused { object, refusal } = self
         {
             write!(f, ": {object}: {refusal:?}")?;
+        }
+        if let BootError::BundleIndex { object, reason } = self
+        {
+            write!(f, ": {object}: {reason}")?;
         }
         if let BootError::FloorAboveStore { machine, carried } = self
         {
@@ -367,6 +384,10 @@ mod tests
             BootError::SignatureRefused {
                 object: ObjectName::new(b"kernel"),
                 refusal: objsig::Refusal::Untrusted,
+            },
+            BootError::BundleIndex {
+                object: ObjectName::new(b"/services/drivers/serial"),
+                reason: "not named by the index",
             },
             BootError::FloorAboveStore {
                 machine: 2,
@@ -452,6 +473,23 @@ mod tests
         assert_eq!(
             std::format!("{fits}"),
             "/config/devmgr/platform/qemu-virt.platform"
+        );
+    }
+
+    // Defect caught: a bundle the index refuses whose fatal line does not name
+    // the entry and the disagreement, which a boot log reader needs to tell an
+    // added entry from a replaced or a missing one.
+    #[test]
+    fn a_bundle_index_refusal_names_the_entry_and_the_reason()
+    {
+        let err = BootError::BundleIndex {
+            object: ObjectName::new(b"/services/drivers/serial"),
+            reason: "not named by the index",
+        };
+        assert_eq!(
+            std::format!("{err}"),
+            "bootstrap.bundle does not match its signed index: /services/drivers/serial: not \
+             named by the index"
         );
     }
 

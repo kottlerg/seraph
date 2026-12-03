@@ -18,11 +18,18 @@
 //! it halted is also checked against the kernel's elapsed microseconds
 //! ([`bench::CycleRate::window_counted`]), and a window whose counter did not
 //! count its elapsed time is left out.
+//!
+//! Around each timed window, outside its counter reads, the observer also
+//! reads memmgr's lock-wait counts (`QUERY_POOL_STATUS`), and after each
+//! result line logs how much they grew over the timed windows
+//! (services/ubench/README.md § Benchmarks).
 
 use std::io::{Read, Write};
+use std::os::seraph::startup_info;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use bench::{Counters, Value, WINDOW_OPS_KEY};
+use ipc::{IpcMessage, memmgr_errors, memmgr_labels};
 
 use crate::harness::{IdleSpan, Outcome, calibrate, elapsed_us, report, skip};
 
@@ -47,6 +54,16 @@ const WINDOWS: u64 = 16;
 
 /// Microseconds in a second, for `faults_per_s=`.
 const MICROS_PER_SECOND: u64 = 1_000_000;
+
+/// The lock-wait counts a `fault_rate locks:` line reports, in its order,
+/// each with the `QUERY_POOL_STATUS` data word that holds it
+/// (services/memmgr/docs/ipc-interface.md § Label 6).
+const LOCK_WAITS: [(&str, usize); 4] = [
+    ("ledger_contended", 24),
+    ("ledger_spins", 25),
+    ("stripe_contended", 26),
+    ("stripe_spins", 27),
+];
 
 /// Run the benchmark: one result line per process count the CPUs online
 /// allow, a SKIP line for each other.
@@ -91,6 +108,9 @@ struct Measured
     window_us: u64,
     /// The halts of [`BENCH_CPU`] over the calibration and the windows.
     idle_halts: Option<u64>,
+    /// How much each count of [`LOCK_WAITS`] grew over the timed windows,
+    /// summed.
+    lock_waits: [u64; LOCK_WAITS.len()],
 }
 
 /// Measure `procs` processes and log their line.
@@ -129,7 +149,19 @@ fn line(counters: &Counters, cpus: u32, procs: u32) -> Outcome
             ("faults_per_s", faults_per_s),
         ],
         measured.idle_halts,
-    )
+    )?;
+    // The lock waits take a line of their own: with them the result line
+    // could pass the length the log carries whole (harness::LOG_LINE_BYTES).
+    let waits: Vec<String> = LOCK_WAITS
+        .iter()
+        .zip(measured.lock_waits)
+        .map(|((key, _), grown)| format!("{key}={grown}"))
+        .collect();
+    std::os::seraph::log!(
+        "fault_rate locks: procs={procs} cpus={cpus} {}",
+        waits.join(" ")
+    );
+    Ok(())
 }
 
 /// The observer: once every process registered its first region, calibrate
@@ -141,6 +173,7 @@ fn observe(counters: &Counters, storm: &mut Storm) -> Result<Measured, String>
     let mut samples = Vec::new();
     let mut clock_stopped = 0u64;
     let mut elapsed = 0u64;
+    let mut lock_waits = [0u64; LOCK_WAITS.len()];
     let mut idle = IdleSpan::open();
     let rate = calibrate(counters, timed)?;
     for i in 0..WARMUP_WINDOWS + WINDOWS
@@ -150,14 +183,32 @@ fn observe(counters: &Counters, storm: &mut Storm) -> Result<Measured, String>
             storm.send_all(b'n')?;
             storm.expect_all(b'r')?;
         }
+        let timed_window = i >= WARMUP_WINDOWS;
+        // The lock waits of the window alone: read after the processes
+        // replaced their regions and before the window starts them.
+        let waits_before = if timed_window
+        {
+            Some(read_lock_waits()?)
+        }
+        else
+        {
+            None
+        };
         // The halts of BENCH_CPU in the window alone: the mark before it ends
         // the span's part since the last window.
         let _ = idle.mark();
         let (cycles, micros) = window(counters, storm)?;
         let halts = idle.mark();
-        if i < WARMUP_WINDOWS
+        let Some(before) = waits_before
+        else
         {
             continue;
+        };
+        let after = read_lock_waits()?;
+        for ((sum, now), then) in lock_waits.iter_mut().zip(after).zip(before)
+        {
+            // Each count only moves up, wrapping (ipc-interface.md § Label 6).
+            *sum = sum.saturating_add(now.wrapping_sub(then));
         }
         elapsed = elapsed.saturating_add(micros);
         if rate.window_counted(cycles, micros, halts)
@@ -175,7 +226,32 @@ fn observe(counters: &Counters, storm: &mut Storm) -> Result<Measured, String>
         clock_stopped,
         window_us: elapsed / WINDOWS,
         idle_halts,
+        lock_waits,
     })
+}
+
+/// memmgr's lock-wait counts now, in the order of [`LOCK_WAITS`].
+fn read_lock_waits() -> Result<[u64; LOCK_WAITS.len()], String>
+{
+    let memmgr = startup_info().memmgr_endpoint;
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    let msg = IpcMessage::new(memmgr_labels::QUERY_POOL_STATUS);
+    // SAFETY: ipc_buf is this thread's registered IPC buffer page.
+    let reply = unsafe { ipc::ipc_call(memmgr, &msg, ipc_buf) }
+        .map_err(|e| format!("QUERY_POOL_STATUS: err={e}"))?;
+    if reply.label != memmgr_errors::SUCCESS
+    {
+        return Err(format!("QUERY_POOL_STATUS: label={:#x}", reply.label));
+    }
+    let last = LOCK_WAITS.iter().map(|&(_, word)| word).max().unwrap_or(0);
+    if reply.word_count() <= last
+    {
+        return Err(format!(
+            "QUERY_POOL_STATUS: words={} lock_waits_word={last}",
+            reply.word_count()
+        ));
+    }
+    Ok(LOCK_WAITS.map(|(_, word)| reply.word(word)))
 }
 
 /// One window: the counter read, every process started, each one's word that

@@ -306,8 +306,9 @@ pub struct BootModule
     /// Name copied verbatim from the bundle entry header, NUL-padded to
     /// [`BOOT_MODULE_NAME_LEN`] bytes, or [`TRUST_STORE_MODULE`]. The
     /// bundle's entry named `"init"` is consumed by the bootloader as the
-    /// userspace init image and does not appear here; every other entry is
-    /// exposed as a `BootModule`.
+    /// userspace init image, and the bundle's signed index
+    /// ([`bundle::INDEX_ENTRY_NAME`]) by its verification; neither appears
+    /// here, and every other entry is exposed as a `BootModule`.
     pub name: [u8; BOOT_MODULE_NAME_LEN],
     /// Physical base address of the module data.
     pub physical_base: u64,
@@ -1322,9 +1323,9 @@ pub struct BootInfo
     /// segment array so the kernel can map init without an ELF parser.
     pub init_image: InitImage,
 
-    /// Additional boot modules: the bundle's entries other than `init`
-    /// (ELF images for early services, and data entries), then the
-    /// [`TRUST_STORE_MODULE`]; see the [`bundle`] module for the wire
+    /// Additional boot modules: the bundle's entries other than `init` and
+    /// the signed index (ELF images for early services, and data entries),
+    /// then the [`TRUST_STORE_MODULE`]; see the [`bundle`] module for the wire
     /// format and the `init` entry name special-cased by the bootloader.
     pub modules: ModuleSlice,
 

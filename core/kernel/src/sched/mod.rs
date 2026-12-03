@@ -6033,7 +6033,7 @@ pub unsafe fn migrate_ready_thread(
     // src→dst, all under the held locks. Here the caller (sys_thread_set_affinity)
     // has just set cpu_affinity = dst_cpu, so the affinity gate passes.
     // SAFETY: sched_lock + both run-queue locks held (ascending CPU order).
-    let moved = unsafe { relocate_ready_thread(tcb, src_cpu, dst_cpu, priority) };
+    let moved = unsafe { relocate_ready_thread(tcb, src_cpu, dst_cpu, priority, WakeLink::Tail) };
 
     // SAFETY: paired with the lock_raw of hi above; released first, as the
     // inner lock. The caller's sched_lock stays held.
@@ -6067,6 +6067,13 @@ pub unsafe fn migrate_ready_thread(
 /// candidate on `src`, corrected by the next `schedule()` cross-affinity arm or
 /// balance tick — eventual consistency, not instant re-homing (#116).
 ///
+/// The thread links on `dst` at `link`'s end ([`PerCpuScheduler::enqueue_woken`]):
+/// the tail for [`WakeLink::Tail`], or, for a fair thread a pull keeps its pass
+/// ([`WakeLink::Home`]), the end of `dst`'s front segment, with a request to
+/// displace the fair thread `dst` runs, which `dst`'s next return to user mode
+/// decides (core/kernel/docs/scheduler.md § Load Balancing). Neither starts a
+/// turn: a thread moved runs on the turn it has.
+///
 /// Returns `true` iff the thread was relocated.
 ///
 /// # Safety
@@ -6085,6 +6092,7 @@ unsafe fn relocate_ready_thread(
     src_cpu: usize,
     dst_cpu: usize,
     priority: u8,
+    link: WakeLink,
 ) -> bool
 {
     use core::sync::atomic::Ordering;
@@ -6131,7 +6139,7 @@ unsafe fn relocate_ready_thread(
     // initialised by init().
     let dst_sched = unsafe { scheduler_for(dst_cpu) };
     // SAFETY: tcb no longer on src; dst's run-queue lock is held.
-    let linked = unsafe { dst_sched.enqueue(tcb, priority) };
+    let linked = unsafe { dst_sched.enqueue_woken(tcb, priority, link) };
     debug_assert!(
         linked,
         "relocate_ready_thread: enqueue skipped after successful remove"
@@ -6140,6 +6148,11 @@ unsafe fn relocate_ready_thread(
     {
         // SAFETY: tcb valid; sched_lock + both run-queue locks held.
         unsafe { (*tcb).preferred_cpu = dst_cpu as u32 };
+        if link == WakeLink::Home && is_fair_level(priority)
+        {
+            // SAFETY: dst's run-queue lock is held.
+            unsafe { dst_sched.request_displacement() };
+        }
     }
     // The relocated thread is linked on dst at exactly `priority` (a stale
     // tag here would mean a double-relocate left an inconsistent link).
@@ -7421,8 +7434,28 @@ unsafe fn pull_under_cpu_locks(src_cpu: usize, dst_cpu: usize, rule: PullRule) -
     // asserts is zero.
     // SAFETY: src's lock is held (caller's contract); tcb is linked on src.
     let front_steal = unsafe { src.takes_from_skipped_front(tcb, priority, front) };
+    // A passed thread keeps its pass on dst: a thread in src's front segment,
+    // or a server on its caller's turn that src's RT work preempted to the
+    // head of its queue, outside the segment. Linked at dst's tail, it would
+    // wait out the slice of the fair thread dst runs, which the bound of
+    // core/kernel/docs/scheduler.md § Service Call Latency does not allow.
+    // The turn is read once, Relaxed: a claimant that takes it back meanwhile
+    // leaves the thread one pass on its own slice.
+    // SAFETY: tcb is linked on src under its held lock, so valid; its
+    // sched_lock is held; lent_turn is atomic.
+    let word = unsafe { (*tcb).lent_turn.load(core::sync::atomic::Ordering::Relaxed) };
+    // SAFETY: src's lock is held (caller's contract); tcb is linked on src.
+    let passed = unsafe { src.in_front_segment(tcb, priority) } || turn::holds_callers_turn(word);
+    let link = if passed && is_fair_level(priority)
+    {
+        WakeLink::Home
+    }
+    else
+    {
+        WakeLink::Tail
+    };
     // SAFETY: sched_lock + both run-queue locks held.
-    let moved = unsafe { relocate_ready_thread(tcb, src_cpu, dst_cpu, priority) };
+    let moved = unsafe { relocate_ready_thread(tcb, src_cpu, dst_cpu, priority, link) };
     if moved
     {
         // SAFETY: tcb valid (linked on dst under its held lock); its sched_lock,

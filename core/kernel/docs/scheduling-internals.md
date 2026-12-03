@@ -867,7 +867,9 @@ release),
 home pass named), and `relocate_ready_thread`'s destination link
 (`migrate_ready_thread` and the load balancer's `pull_unpinned_ready`) — funnels through
 `PerCpuScheduler::enqueue` (the deferred re-link through its head-of-queue form,
-`enqueue_at_head`, or `enqueue_displaced`). That chokepoint refuses a
+`enqueue_at_head`, or `enqueue_displaced`; a wake and the destination link through
+`enqueue_woken`, which links a pass, or a pulled thread that keeps its pass, into the front
+segment). That chokepoint refuses a
 double-link via the per-TCB `queued_on` tag: the priority level the TCB is
 currently linked at (the level its linker passed, which names its run queue; a
 fair thread the load balancer pulled carries the lowest fair level), or `-1` when
@@ -1042,7 +1044,7 @@ publication only the other's `switch()` makes, forever, with interrupts masked (
 CPU with a non-idle outgoing thread reads `next.context_saved` under `next.sched_lock` at the
 dispatch flip; on `0` it leaves `next` `Ready`, re-links it at the head of its run queue on its own
 queue (so it keeps the round-robin turn it was dequeued in), or right behind the front segment when
-a home pass's displacement request names it (§ Wake Protocol Invariants), and switches to idle.
+a displacement request names it (§ Wake Protocol Invariants), and switches to idle.
 Idle's next pass of its loop (after its deferred-reclaim drain) finds the link in its masked
 `has_runnable` check and calls `schedule()`, which dispatches the highest queued thread, through the
 wait: `next` when nothing of higher priority has arrived meanwhile, after any caller passed home
@@ -1245,7 +1247,7 @@ its own state as it did before the word existed. A bit says only that a check ma
 | `UPCALL_SYSCALL`, `UPCALL_ANY` | `ipc::upcall::post` for a `Running`, unmasked target; `schedule()`'s dispatch of a thread with an unmasked upcall pending; the unmask (`upcall::set_mask`) | the target's `preferred_cpu`; the dispatching CPU; its own |
 | `RUN_LIMIT` | the timer tick that brings its current thread's run-limit count to the limit (`sched::run_limit::tick`); `schedule()`'s switch to a thread with a run-limit fault pending, after its `context_saved` Acquire (`sched::run_limit::follow_to_cpu`; [scheduler.md](scheduler.md#run-limit) § Run Limit) | its own; the switching CPU |
 | `PMU_GRANT` | `SYS_PMU_BIND` of a `Running` thread, under its `sched_lock` (`perfmon::bind`; [perfmon.md](perfmon.md) § The grant) | the target's `preferred_cpu`, its own included |
-| `PREEMPT` | a run-queue link, or a priority change's move (`relink`), that leaves a queued thread outranking the running one; `mark_level_stale`; a home pass's displacement request (`request_displacement`); the wake IPI's handler; a preemption or displacement the boot transient or a preemption-disabled window declined | the linked CPU; the CPU running the thread; the IPI's target; its own |
+| `PREEMPT` | a run-queue link, or a priority change's move (`relink`), that leaves a queued thread outranking the running one; `mark_level_stale`; a home pass's displacement request, or a pull's that keeps a pass (`request_displacement`); the wake IPI's handler; a preemption or displacement the boot transient or a preemption-disabled window declined | the linked CPU; the CPU running the thread; the IPI's target; its own |
 
 The return points and the bits they handle:
 

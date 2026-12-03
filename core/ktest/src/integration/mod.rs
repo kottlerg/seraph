@@ -71,6 +71,7 @@ pub mod park_interrupted_stop_start;
 pub mod pinned_reply_passes;
 pub mod pmu;
 pub mod priority_preemption;
+pub mod pulled_server_keeps_pass;
 pub mod queued_waiters_fifo;
 pub mod range_copy_lineage;
 pub mod read_regs_blocked_syscall;
@@ -252,6 +253,10 @@ pub fn run_all(ctx: &TestContext)
     run_integration_test!(
         "integration::pinned_reply_passes",
         pinned_reply_passes::run(ctx)
+    );
+    run_integration_test!(
+        "integration::pulled_server_keeps_pass",
+        pulled_server_keeps_pass::run(ctx)
     );
     run_integration_test!(
         "integration::direct_switch_order",

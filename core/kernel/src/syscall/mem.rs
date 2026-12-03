@@ -1461,7 +1461,7 @@ enum StoreEnd
 /// then, says a thread queued on this CPU outranks the caller
 /// (`PerCpuScheduler::outranked`, the test the return's preemption decision
 /// makes first, true for any queued thread while the level is stale) or a
-/// home pass asks this CPU to displace it
+/// home pass or a pull asks this CPU to displace it
 /// (`PerCpuScheduler::owes_displacement`), and otherwise goes on.
 fn store_stops(
     pending: u32,
@@ -1662,7 +1662,7 @@ fn store_pages<E: From<SyscallError>>(
                 // interrupts are masked, as `PerCpuScheduler::outranked`
                 // and `PerCpuScheduler::owes_displacement` read them.
                 let sched = unsafe { crate::percpu::current_scheduler() };
-                // A home pass's displacement ends the call as a preemption
+                // A displacement request ends the call as a preemption
                 // does.
                 sched.outranked() || sched.owes_displacement()
             },

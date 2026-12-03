@@ -888,8 +888,8 @@ pub struct PerCpuScheduler
     /// published; null before it, and in the host tests that set none.
     return_work: AtomicPtr<AtomicU32>,
 
-    /// The thread a home pass linked on this CPU asks it to displace
-    /// (`sched::WakeLink::Home`), or null: the thread this CPU's `schedule()`
+    /// The thread a home pass, or a pull that keeps a pass, linked on this CPU
+    /// asks it to displace (`sched::WakeLink::Home`), or null: the thread this CPU's `schedule()`
     /// had selected to run when the link was made, as `current` named it
     /// under `lock`. Written under `lock` by the home link, on any CPU
     /// ([`request_displacement`](Self::request_displacement)), and cleared
@@ -1410,8 +1410,9 @@ impl PerCpuScheduler
         self.outranking.load(Ordering::Relaxed) == LEVEL_STALE
     }
 
-    /// Ask this CPU to displace the thread it runs, for the thread a home pass
-    /// just linked in its front segment (`sched::WakeLink::Home`): name the
+    /// Ask this CPU to displace the thread it runs, for the thread a home pass,
+    /// or a pull that keeps a pass, just linked in its front segment
+    /// (`sched::WakeLink::Home`): name the
     /// thread `current` holds in the request and post
     /// `percpu::return_work::PREEMPT`, so this CPU's next return to user mode
     /// decides it (`sched::preempt_if_outranked`). Nothing for the idle
@@ -1870,7 +1871,18 @@ impl PerCpuScheduler
         front: FrontSegment,
     ) -> bool
     {
-        if queue_index(priority) != FAIR_QUEUE || front != FrontSegment::Skip
+        // SAFETY: the caller's contract is this function's.
+        front == FrontSegment::Skip && unsafe { self.in_front_segment(tcb, priority) }
+    }
+
+    /// Whether `tcb`, queued here at `priority`, is linked in the fair queue's
+    /// front segment. O(n) in the segment's length.
+    ///
+    /// # Safety
+    /// The caller holds `self.lock`; `tcb` is a valid TCB.
+    pub unsafe fn in_front_segment(&self, tcb: *mut ThreadControlBlock, priority: u8) -> bool
+    {
+        if queue_index(priority) != FAIR_QUEUE
         {
             return false;
         }

@@ -1894,8 +1894,8 @@ one batch to the next.
 
 Between two batches the call takes the interrupts pending on its CPU and then, when that CPU's
 return work holds a stop, an upcall, or a run-limit fault, or a preemption with a thread queued on
-the CPU that outranks the caller or with a home pass's displacement request naming the caller
-([scheduler.md](scheduler.md) § Wake Preemption, The home pass's displacement), or when the caller
+the CPU that outranks the caller or with a displacement request naming the caller
+([scheduler.md](scheduler.md) § Wake Preemption, A pass's displacement), or when the caller
 is marked to leave the CPU (stopped by
 `SYS_THREAD_STOP`, held by `SYS_ASPACE_HOLD`, or moved by a hard-affinity change;
 [scheduling-internals.md](scheduling-internals.md) § Return Work), returns the pages zeroed so far;

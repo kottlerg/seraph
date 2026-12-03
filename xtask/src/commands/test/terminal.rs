@@ -33,6 +33,12 @@
 //! exercises a built-in whose output and the shell's `$ ` prompt are asserted
 //! on serial.
 //!
+//! Once the rounds pass, the case checks init-logd's window of the boot's
+//! serial log (`whole_lines::check_init_logd_window`): the terminal writes
+//! the UART through the serial driver, and none of its bytes may reach it while
+//! init-logd still writes it directly (docs/console-model.md § Ownership
+//! across the boot lifecycle).
+//!
 //! A pure runner: it does not build, and stages only the GDB stub, which it
 //! removes again, repacking the disk images in the layout they had.
 //! `terminal.svc` ships in the default boot set, so a plain `cargo xtask build`
@@ -267,11 +273,23 @@ fn boot(ctx: &Context, args: &CaseArgs, layout: DiskLayout) -> Result<()>
         qemu_stdin,
         round: Round::Boot,
         transcript: String::new(),
+        log: String::new(),
+        early_prompt: false,
         stub: None,
     };
     let driven = test
         .drive(&rx)
         .and_then(|()| test.passed())
+        .and_then(|()| {
+            crate::whole_lines::check_init_logd_window(&test.log)
+                .map(|_| ())
+                .context("terminal interactive test: init-logd's window holds a torn line")
+        })
+        .and_then(|()| {
+            crate::whole_lines::check_serial_clients_release(&test.log).context(
+                "terminal interactive test: the terminal launched without the log sink's signal",
+            )
+        })
         .map_err(|e| explain_exit(e, &mut child, stderr.as_mut()));
 
     let _ = child.kill();
@@ -296,6 +314,13 @@ struct Test<'a>
     round: Round,
     /// The serial lines since the current round started.
     transcript: String,
+    /// Every serial line of the boot.
+    log: String,
+    /// Whether the shell's first prompt reached the serial stream before the
+    /// terminal's [`READY_MARKER`] line, which passes through logd's journal
+    /// while the prompt goes to the serial driver directly, so it can come
+    /// first; the keyboard round counts it as its prompt.
+    early_prompt: bool,
     /// The connection to the GDB stub, once it has attached.
     stub: Option<Stub>,
 }
@@ -311,7 +336,7 @@ impl Test<'_>
             return Ok(());
         }
         let saw_child = self.transcript.contains(CHILD_LINE);
-        let saw_prompt = self.transcript.contains(PROMPT);
+        let saw_prompt = self.saw_prompt();
         let saw_echo = is_subsequence(&self.transcript, ECHO_SUBSEQUENCE);
         bail!(
             "terminal interactive test: incomplete within {}s (failed at {}; \
@@ -342,6 +367,8 @@ impl Test<'_>
             }
             self.transcript.push_str(&line);
             self.transcript.push('\n');
+            self.log.push_str(&line);
+            self.log.push('\n');
             self.advance(&line)?;
         }
         Ok(())
@@ -367,12 +394,13 @@ impl Test<'_>
     fn advance(&mut self, line: &str) -> Result<()>
     {
         let round_done = self.transcript.contains(CHILD_LINE)
-            && self.transcript.contains(PROMPT)
+            && self.saw_prompt()
             && is_subsequence(&self.transcript, ECHO_SUBSEQUENCE);
         match self.round
         {
             Round::Boot if line.contains(READY_MARKER) =>
             {
+                self.early_prompt = self.transcript.contains(PROMPT);
                 self.next(Round::Keyboard);
                 qmp::inject_events(self.qmp, EVENTS).context("QMP key injection failed")?;
             }
@@ -422,6 +450,14 @@ impl Test<'_>
             {}
         }
         Ok(())
+    }
+
+    /// Whether the current round has seen the shell's prompt: in its
+    /// transcript, or, in the keyboard round, before the terminal's
+    /// [`READY_MARKER`] ([`Self::early_prompt`]).
+    fn saw_prompt(&self) -> bool
+    {
+        self.transcript.contains(PROMPT) || (self.round == Round::Keyboard && self.early_prompt)
     }
 
     /// Start `round` on a cleared transcript, so its assertions cannot be

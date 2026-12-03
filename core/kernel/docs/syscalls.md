@@ -1895,9 +1895,11 @@ The return work is read only between batches, so every call zeroes at least one 
 that is always outranked still advances. A slice expiry does not end the call: a tick that lands in
 a window between batches refills the slice without rescheduling, as in every preemption-disabled
 window (§ `SYS_THREAD_STOP`, Latency contract). The return switches only to a thread that outranks
-the caller, or to a fair thread a home pass linked in the CPU's front segment, which displaces the
-caller; any other thread at the caller's own level runs at the caller's first slice expiry with
-preemption enabled after that refill, a full slice later at the least, not when the call returns. A
+the caller, or, when a home pass displaces the caller, to the head of the CPU's front segment: the
+threads passed there, the one passed home among them, run in the order of their links before the
+caller ([scheduler.md](scheduler.md) § Run Queue Structure). Any other thread at the caller's own
+level runs at the caller's first slice expiry with preemption enabled after that refill, a full
+slice later at the least, not when the call returns. A
 batch after the first whose checks fail (a split shrank the region, a retype reached the range, the
 handle was revoked or deleted) also ends the call with the count so far, and the next call, starting
 at that batch, returns the error.

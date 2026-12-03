@@ -676,9 +676,11 @@ or cancelled run took that change in and failed, so it is charged then. A push t
 newest commit whose run passed, so `master`'s own runs prove every commit between them. A cell that
 a red or cancelled `master` run left unproven therefore stays owed by every later run until a run
 proves it. One that a run left unproven when it failed after a pull request's run selected its cells
-is proved again before that pull request merges when the failure came first (above). When the pull
-request merged into the batch while that run went on, it is proved by the next run of `master` that
-passes, and nothing else merges before that run. When no such commit is found, or the runs cannot
+is proved before that pull request merges when the run failed first, since a failed run of the tip
+then admits only a head whose run selected its cells after the failure (the batch rule above). When
+the pull request merged into the batch while that run went on, the cell is proved by the next run of
+`master` that passes; until a run passes, the failed run is in the batch, so nothing merges but a
+fix the batch rule admits. When no such commit is found, or the runs cannot
 be read, every cell is owed.
 
 `host-tests` runs on every change. The `kani` jobs prove the crates the change can affect, one job

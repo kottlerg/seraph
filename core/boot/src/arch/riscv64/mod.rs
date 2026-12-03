@@ -133,12 +133,27 @@ pub unsafe fn populate_kernel_mmio(
         km.hart_caps & boot_protocol::HART_CAP_SVNAPOT != 0,
         km.hart_caps & boot_protocol::HART_CAP_SSAIA != 0
     );
+    for aplic in km.aplics.as_slice()
+    {
+        let (size, unit) = binary_size(aplic.size);
+        crate::bprintln!(
+            "[--------] boot: aia: APLIC base={:#x} size={size} {unit} sources={} gsi-base={}",
+            aplic.base,
+            aplic.sources,
+            aplic.gsi_base
+        );
+    }
+    if km.aplics.dropped != 0
+    {
+        crate::bprintln!(
+            "[--------] boot: aia: {} APLIC domains not reported limit={}",
+            km.aplics.dropped,
+            boot_protocol::MAX_APLICS
+        );
+    }
     crate::bprintln!(
-        "[--------] boot: AIA: APLIC base={:#x} size={:#x} sources={}, IMSIC base={:#x} ids={} \
+        "[--------] boot: aia: IMSIC base={:#x} ids={} \
          guest-bits={} hart-bits={} group-bits={} group-shift={}",
-        km.aplic.base,
-        km.aplic.size,
-        km.aplic.sources,
         km.imsic.base,
         km.imsic.ids,
         km.imsic.guest_index_bits,
@@ -146,6 +161,24 @@ pub unsafe fn populate_kernel_mmio(
         km.imsic.group_index_bits,
         km.imsic.group_index_shift
     );
+}
+
+/// `bytes` in the largest binary unit up to MiB that gives a whole number,
+/// as `(value, unit)`.
+fn binary_size(bytes: u64) -> (u64, &'static str)
+{
+    if bytes != 0 && bytes.is_multiple_of(1 << 20)
+    {
+        (bytes >> 20, "MiB")
+    }
+    else if bytes != 0 && bytes.is_multiple_of(1 << 10)
+    {
+        (bytes >> 10, "KiB")
+    }
+    else
+    {
+        (bytes, "B")
+    }
 }
 
 /// Query `EFI_RISCV_BOOT_PROTOCOL` for the boot hart ID.

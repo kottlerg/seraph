@@ -38,15 +38,15 @@ pub const ARCH_NAME: &str = "riscv64";
 /// type when Phase 9 applies init's `.rela.dyn` fix-ups (`mm::init_reloc`).
 pub const EXPECTED_ELF_MACHINE: u16 = elf::EM_RISCV;
 
-/// Maximum APLIC source number the IRQ id range admits: the AIA specification's last
-/// source, 1023 (`aia_encoding::APLIC_MAX_SOURCES`); source 0 is reserved by the spec.
+/// Largest interrupt id the IRQ id range admits: the last id of the interrupt id
+/// space ([`ROOT_IRQ_COUNT`]). An id is source `id - gsi_base` of the APLIC domain
+/// that implements it (`abi/boot-protocol/README.md` § riscv64 Interrupt Ids).
 /// `SYS_IRQ_REGISTER` refuses an id outside `MIN_IRQ_ID..=MAX_IRQ_ID`; within it,
-/// `irq::register` refuses a source past the APLIC domain's reported count
-/// (`aia::source_count`).
-pub const MAX_IRQ_ID: u32 = aia_encoding::APLIC_MAX_SOURCES;
+/// `irq::register` refuses an id no usable domain implements (`aia::route`).
+pub const MAX_IRQ_ID: u32 = ROOT_IRQ_COUNT - 1;
 
-/// Minimum valid APLIC source number. APLIC source 0 is reserved and never
-/// wired to a real device.
+/// Minimum valid interrupt id. Id 0 is no domain's source: a domain's source 0
+/// is reserved and never wired to a real device, and the lowest `gsi_base` is 0.
 pub const MIN_IRQ_ID: u32 = 1;
 
 /// RISC-V has no I/O port space: no root `IoPort` capability is minted and
@@ -56,13 +56,20 @@ pub const HAS_IO_PORTS: bool = false;
 /// RISC-V exposes SBI firmware; one root `SbiControl` capability is minted.
 pub const HAS_SBI: bool = true;
 
-/// Width of the root `Interrupt` range capability minted at Phase 7: the
-/// APLIC's 1024-entry source space (source 0 reserved, sources 1–1023); most
-/// platforms expose far fewer. The cap spans sources the APLIC domain does not
-/// implement; a split can name them, `SYS_IRQ_REGISTER` refuses them with
-/// `InvalidArgument`, and the teardown of a cap naming one leaves the routing table
-/// and the APLIC untouched.
-pub const ROOT_IRQ_COUNT: u32 = 1024;
+/// Width of the root `Interrupt` range capability minted at Phase 7, the
+/// interrupt id space: 32768 ids, the x86-64 width, which holds 32 APLIC domains
+/// (`boot_protocol::MAX_APLICS`) of the specification's 1023 sources each; most
+/// platforms implement far fewer. The cap spans ids no APLIC domain implements; a
+/// split can name them, `SYS_IRQ_REGISTER` refuses them with `InvalidArgument`, and
+/// the teardown of a cap naming one leaves the routing table and the APLICs
+/// untouched. The kernel refuses a domain whose ids pass it (`aia::init_bsp`).
+pub const ROOT_IRQ_COUNT: u32 = 32768;
+
+const _: () = assert!(
+    (boot_protocol::MAX_APLICS as u64) * (aia_encoding::APLIC_MAX_SOURCES as u64)
+        < (ROOT_IRQ_COUNT as u64),
+    "the interrupt id space holds MAX_APLICS domains of the most sources"
+);
 
 /// A thread's I/O permission bitmap and its page-sized parts (re-exported from
 /// gdt for architecture-independent code: `ThreadControlBlock` and the

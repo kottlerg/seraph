@@ -278,9 +278,10 @@ pub struct InitInfo
     /// Handle of the root `Interrupt` range capability.
     ///
     /// Covers the target arch's whole Interrupt id space (x86-64: GSIs
-    /// 0..32768, `MAX_IOAPICS` I/O APICs of 256 pins each; RISC-V: the APLIC's
-    /// 1024-id space, sources 1..1023); the cap's `CapDescriptor` `aux1` gives
-    /// the count, and `SYS_IRQ_REGISTER` refuses an id no discovered
+    /// 0..32768, `MAX_IOAPICS` I/O APICs of 256 pins each; RISC-V: ids
+    /// 0..32768, each the source `id - gsi_base` of an APLIC domain,
+    /// `abi/boot-protocol/README.md` § riscv64 Interrupt Ids); the cap's
+    /// `CapDescriptor` `aux1` gives the count, and `SYS_IRQ_REGISTER` refuses an id no discovered
     /// controller implements. Userspace splits this cap with `SYS_IRQ_SPLIT`
     /// to produce single-IRQ sub-caps for device drivers.
     pub irq_range_cap: u64,

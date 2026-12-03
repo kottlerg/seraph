@@ -119,13 +119,14 @@ pub const PAGE_FAULT_LOAD_VECTOR: u64 = 13;
 
 /// Interrupt ids the root Interrupt cap names but the kernel does not route,
 /// which `unit::hw::irq_register_unroutable_id_err` expects `irq_register` to
-/// refuse: source 127, past the QEMU `virt` APLIC's implemented sources (96 by
-/// `riscv,num-sources`), and 1023, the last source of the APLIC's 1024-id
-/// space.
-pub const UNROUTABLE_IRQ_IDS: &[u32] = &[127, 1023];
+/// refuse: 1023, past the ids of the QEMU `virt` APLIC domains at its most
+/// sockets (8 domains of 96 sources, ids 1 to 768), and 32767, the last id of
+/// the 32768-id space.
+pub const UNROUTABLE_IRQ_IDS: &[u32] = &[1023, 32767];
 
 /// Interrupt ids the kernel routes, which `unit::hw::irq_register_high_id`
-/// expects `irq_register` to accept: source 96, the QEMU `virt` APLIC's last.
+/// expects `irq_register` to accept: 96, the last source of the QEMU `virt`
+/// socket 0 APLIC domain, whose ids start at 1 at any socket count.
 pub const ROUTABLE_HIGH_IRQ_IDS: &[u32] = &[96];
 
 /// Whether `address` and `data` are a message `unit::hw` expects

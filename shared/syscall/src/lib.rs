@@ -2966,8 +2966,8 @@ pub fn wait_set_try_wait(ws_cap: u64) -> Result<u64, i64>
 /// Returns a negative `i64` error code if either cap is invalid or lacks
 /// Notify rights, `InvalidArgument` if `irq_cap` covers more than one line or
 /// names an id outside the lines the discovered interrupt controllers implement
-/// (a GSI above the highest an I/O APIC reports on x86-64, a source outside the
-/// APLIC's `1..=riscv,num-sources` on RISC-V), if `mode` sets a bit outside
+/// (a GSI above the highest an I/O APIC reports on x86-64, an id outside those an
+/// admitted APLIC domain implements on RISC-V), if `mode` sets a bit outside
 /// `IRQ_MODE_MASK`, if it differs from the mode the line is routed in, or if it
 /// is not 0 for a message-signaled target, `InvalidState` if the line is not
 /// routed (an id within those bounds that no controller implements, a GSI

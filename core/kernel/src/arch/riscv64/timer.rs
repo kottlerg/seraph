@@ -75,7 +75,7 @@ fn write_stimecmp(val: u64)
 
 /// Read the `time` CSR (supervisor-mode read of the machine-mode timer).
 #[cfg(not(test))]
-fn read_time() -> u64
+pub(super) fn read_time() -> u64
 {
     let t: u64;
     // SAFETY: time CSR is always readable in S-mode; read-only, no side effects.

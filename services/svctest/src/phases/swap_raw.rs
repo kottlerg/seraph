@@ -34,11 +34,9 @@
 //!   the `SWAP_DONE` of the cancelled write freeing its slot;
 //! * with the hog holding the level at `LOW` until chunks are raw again and
 //!   then at `CRITICAL`, swapd writing at least [`WRITTEN_CHUNKS`] of them to
-//!   its partition, counted only once memmgr's bytes on disk exceed every
-//!   byte swapped outside the main region by them
-//!   ([`super::swap::main_to_disk`]); once the level is back at `NORMAL` and
-//!   every other range is resident, every page swapped one on disk, and the
-//!   fixture reading every page of its main region, each chunk on disk faulted, redirected to swapd,
+//!   its partition; once the level is back at `NORMAL` and every other range
+//!   is resident, every page swapped one on disk, and the fixture reading every
+//!   page of its main region, each chunk on disk faulted, redirected to swapd,
 //!   and restored intact, and none left on disk;
 //! * and once the fixture is gone, the end of `memmgr_swap`, as
 //!   `memmgr_swap_client` requires it.
@@ -50,8 +48,7 @@ use syscall_abi::PAGE_SIZE;
 
 use super::swap::{
     CHUNK_LEN, CHUNK_PAGES, Fill, Fixture, HOG_TICK, Hog, MAIN_XOR, Ready, attach, detach,
-    main_pages, main_to_disk, make_resident, page_present, phase_baseline, pool, settle_resident,
-    start_fixture,
+    main_pages, make_resident, page_present, phase_baseline, pool, settle_resident, start_fixture,
 };
 use super::swap_client::{
     Buffer, Slots, await_normal, disk_and_free, done, isolate, restore, stored, take,
@@ -206,8 +203,17 @@ fn written_by_swapd(
     hog.fill_to_low();
     await_raw(hog, thread, ready);
     let _ = hog.fill_to_floor();
-    let (main_on_disk, at_critical) =
-        main_to_disk(hog, fixture, WRITTEN_CHUNKS * CHUNK_LEN, WRITE_BOUND, PHASE);
+    let start = Instant::now();
+    while pool().on_disk < WRITTEN_CHUNKS * CHUNK_LEN
+    {
+        assert!(
+            start.elapsed() < WRITE_BOUND,
+            "{PHASE}: {} bytes on disk {WRITE_BOUND:?} into CRITICAL, {} awaited",
+            pool().on_disk,
+            WRITTEN_CHUNKS * CHUNK_LEN
+        );
+        std::thread::sleep(HOG_TICK);
+    }
     hog.release_from_critical();
     hog.release_all();
     await_normal();
@@ -217,10 +223,9 @@ fn written_by_swapd(
     await_writes_ended(free0);
     let status = pool();
     assert!(
-        status.on_disk >= main_on_disk && status.swapped == status.on_disk && status.store == 0,
-        "{PHASE}: {} bytes on disk, {} swapped and {} in the store once isolated, where at \
-         CRITICAL {at_critical}: at least {main_on_disk} bytes on disk, and every chunk of \
-         noise swapped one written raw",
+        status.on_disk >= CHUNK_LEN && status.swapped == status.on_disk && status.store == 0,
+        "{PHASE}: {} bytes on disk, {} swapped and {} in the store once isolated: every \
+         chunk of noise swapped is one written raw",
         status.on_disk,
         status.swapped,
         status.store

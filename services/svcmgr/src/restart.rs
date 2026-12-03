@@ -1254,10 +1254,11 @@ pub(crate) enum Procmgr
 /// before its bootstrap request, while svcmgr's round waited for it: write
 /// the hang first, since the destroy takes the instance's retained lines with
 /// it, then destroy it ([`kill_hung_sink`]). The hang is logged when the
-/// instance has a handover source, since init-logd then still serves the log
-/// endpoint (`kill_lines`), and printed on the serial driver otherwise
-/// (`crate::emergency`), since no log sink takes svcmgr's lines. procmgr has
-/// just answered the instance's create and start.
+/// instance has a handover source, since init-logd then serves the log
+/// endpoint outside the window `kill_lines` names, in which the line is
+/// dropped once its bound is spent; it is printed on the serial driver
+/// otherwise (`crate::emergency`), since no log sink takes svcmgr's lines.
+/// procmgr has just answered the instance's create and start.
 pub(crate) fn kill_hung_round(
     name: &str,
     start: SinkStart,

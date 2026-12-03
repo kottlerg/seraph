@@ -7,10 +7,12 @@
 //! (services/memmgr/docs/memory-pool.md § Concurrency): [`SpinMutex`], the
 //! ledger lock G that owns every piece of memmgr's state the threads share,
 //! and [`Stripes`], the per-process stripe locks that order the requests
-//! acting on one process; and [`Claim`] and [`Once`], the checked cells of the
-//! state those locks serialise or that is set once at start.
+//! acting on one process; [`Claim`] and [`Once`], the checked cells of the
+//! state those locks serialise or that is set once at start; and
+//! [`LockWaits`] and [`HoldTimes`], the counts of what the takes of a lock
+//! waited and how long its holds lasted.
 //!
-//! Both are ticket locks: a taker draws a ticket and spins, without yielding,
+//! The two locks are ticket locks: a taker draws a ticket and spins, without yielding,
 //! until the lock serves it, so takers are served in the order they arrived.
 //! Spinning is sound only where no two takers share a CPU and nothing that
 //! outranks a holder runs on its CPU, as memmgr's receive threads are placed;
@@ -67,6 +69,123 @@ impl Default for LockWaits
     {
         Self::new()
     }
+}
+
+/// One hold in this many is timed ([`HoldTimes::sample`]): enough timed
+/// holds for a mean of each kind, at a sixteenth of the cost of timing every
+/// hold.
+pub const HOLD_SAMPLE_PERIOD: u64 = 16;
+
+/// The holds of a lock by the kind of section that held it: for each of
+/// `KINDS` kinds, the holds counted, the holds of them that were timed, and
+/// the ticks the timed ones lasted, read from a counter the holder reads on
+/// its own CPU at its take and at its release
+/// (`services/memmgr/docs/memory-pool.md` § Concurrency). One hold in
+/// [`HOLD_SAMPLE_PERIOD`] is timed, chosen at random, so a reader takes the
+/// mean hold of a kind from its timed holds and the time the kind held the
+/// lock as that mean times its holds. All three are counts that only move up,
+/// wrapping.
+///
+/// Only a holder that excludes every other holder calls [`Self::sample`]
+/// and [`Self::count`], so each is a load and a store, no read-modify-write,
+/// and the counts' cache lines move only between holders of the lock in turn.
+/// A call made without that exclusion can lose a count, never corrupt one.
+pub struct HoldTimes<const KINDS: usize>
+{
+    holds: [AtomicU64; KINDS],
+    timed: [AtomicU64; KINDS],
+    ticks: [AtomicU64; KINDS],
+    /// The state of the xorshift generator that picks the timed holds; never
+    /// `0`, the generator's one fixed point.
+    pick: AtomicU64,
+}
+
+impl<const KINDS: usize> HoldTimes<KINDS>
+{
+    /// No hold counted.
+    #[must_use]
+    pub const fn new() -> Self
+    {
+        Self {
+            holds: [const { AtomicU64::new(0) }; KINDS],
+            timed: [const { AtomicU64::new(0) }; KINDS],
+            ticks: [const { AtomicU64::new(0) }; KINDS],
+            pick: AtomicU64::new(0x9E37_79B9_7F4A_7C15),
+        }
+    }
+
+    /// Whether the hold the caller just took is one to time: true for one
+    /// hold in [`HOLD_SAMPLE_PERIOD`] on average, picked by an xorshift64*
+    /// step, so the timed holds follow no period that a fixed order of
+    /// sections could fall in step with.
+    pub fn sample(&self) -> bool
+    {
+        let mut x = self.pick.load(Ordering::Relaxed);
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.pick.store(x, Ordering::Relaxed);
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+            .is_multiple_of(HOLD_SAMPLE_PERIOD)
+    }
+
+    /// Count a hold of kind `kind`; `timed` is `Some((taken, released))`
+    /// when the hold was timed ([`Self::sample`]), the counter's reads at its
+    /// take and at its release. The ticks between them are taken modulo 2^64,
+    /// so a hold across the counter's wrap counts its own. A `kind` of
+    /// `KINDS` or more counts nothing.
+    pub fn count(&self, kind: usize, timed: Option<(u64, u64)>)
+    {
+        let Some(holds) = self.holds.get(kind)
+        else
+        {
+            return;
+        };
+        bump(holds, 1);
+        if let (Some((taken, released)), Some(count), Some(ticks)) =
+            (timed, self.timed.get(kind), self.ticks.get(kind))
+        {
+            bump(count, 1);
+            bump(ticks, released.wrapping_sub(taken));
+        }
+    }
+
+    /// The holds of kind `kind` counted so far, the timed holds of them, and
+    /// the timed holds' ticks; `(0, 0, 0)` for a `kind` of `KINDS` or more.
+    #[must_use]
+    pub fn read(&self, kind: usize) -> (u64, u64, u64)
+    {
+        match (
+            self.holds.get(kind),
+            self.timed.get(kind),
+            self.ticks.get(kind),
+        )
+        {
+            (Some(holds), Some(timed), Some(ticks)) => (
+                holds.load(Ordering::Relaxed),
+                timed.load(Ordering::Relaxed),
+                ticks.load(Ordering::Relaxed),
+            ),
+            _ => (0, 0, 0),
+        }
+    }
+}
+
+impl<const KINDS: usize> Default for HoldTimes<KINDS>
+{
+    fn default() -> Self
+    {
+        Self::new()
+    }
+}
+
+/// Add `by` to `count`, wrapping, as its one writer: a load and a store.
+fn bump(count: &AtomicU64, by: u64)
+{
+    count.store(
+        count.load(Ordering::Relaxed).wrapping_add(by),
+        Ordering::Relaxed,
+    );
 }
 
 /// A FIFO spin lock with no data of its own.
@@ -572,6 +691,109 @@ mod tests
     use std::thread;
 
     use super::*;
+
+    #[test]
+    fn holds_are_counted_under_their_own_kind()
+    {
+        let h = HoldTimes::<3>::new();
+        h.count(0, Some((10, 25)));
+        h.count(2, Some((100, 103)));
+        h.count(0, None);
+        h.count(0, Some((5, 6)));
+        assert_eq!(h.read(0), (3, 2, 16));
+        assert_eq!(h.read(1), (0, 0, 0));
+        assert_eq!(h.read(2), (1, 1, 3));
+    }
+
+    // Defect guarded: an untimed hold that went uncounted, which would make
+    // the holds a reader scales the mean hold by the timed ones alone.
+    #[test]
+    fn an_untimed_hold_counts_as_a_hold_alone()
+    {
+        let h = HoldTimes::<1>::new();
+        h.count(0, None);
+        h.count(0, None);
+        assert_eq!(h.read(0), (2, 0, 0));
+    }
+
+    #[test]
+    fn a_kind_past_the_last_counts_nothing()
+    {
+        let h = HoldTimes::<2>::new();
+        h.count(2, Some((0, 7)));
+        h.count(2, None);
+        assert_eq!(
+            (h.read(0), h.read(1), h.read(2)),
+            ((0, 0, 0), (0, 0, 0), (0, 0, 0))
+        );
+    }
+
+    // Defect guarded: a hold across the counter's wrap counted as near 2^64
+    // ticks, or clamped to none.
+    #[test]
+    fn a_hold_across_the_counter_wrap_counts_its_own_ticks()
+    {
+        let h = HoldTimes::<1>::new();
+        h.count(0, Some((u64::MAX - 1, 3)));
+        assert_eq!(h.read(0), (1, 1, 5));
+    }
+
+    // Defect guarded: a tick sum that saturates instead of wrapping, which a
+    // reader that subtracts two readings modulo 2^64 would read as no hold.
+    #[test]
+    fn the_tick_sum_wraps()
+    {
+        let h = HoldTimes::<1>::new();
+        h.count(0, Some((0, u64::MAX)));
+        h.count(0, Some((0, 2)));
+        assert_eq!(h.read(0), (2, 2, 1));
+    }
+
+    // Defect guarded: a pick that times far more or far fewer holds than one
+    // in HOLD_SAMPLE_PERIOD, which moves the cost the timing adds or leaves
+    // too few timed holds for a mean; and a generator stuck at its fixed
+    // point, which would time every hold or none from then on.
+    #[test]
+    fn one_hold_in_the_period_is_timed()
+    {
+        let h = HoldTimes::<1>::new();
+        let takes = 160_000u64;
+        let timed = (0..takes).filter(|_| h.sample()).count() as u64;
+        let expected = takes / HOLD_SAMPLE_PERIOD;
+        assert!(
+            timed.abs_diff(expected) < expected / 20,
+            "timed {timed} of {takes}"
+        );
+        assert_ne!(h.pick.load(Ordering::Relaxed), 0);
+    }
+
+    // Defect guarded: a pick in step with a fixed order of sections, so that
+    // a kind that always takes the same place in a turn's holds is never
+    // timed, or always is.
+    #[test]
+    fn every_place_in_a_repeating_order_is_timed()
+    {
+        let h = HoldTimes::<1>::new();
+        for order in [2usize, 3, 4, 16]
+        {
+            let mut timed = vec![0u64; order];
+            for i in 0..order * 16_000
+            {
+                if h.sample()
+                {
+                    timed[i % order] += 1;
+                }
+            }
+            let expected = 16_000 / HOLD_SAMPLE_PERIOD;
+            for (place, &n) in timed.iter().enumerate()
+            {
+                assert!(
+                    n.abs_diff(expected) < expected / 5,
+                    "order {order} place {place}: {n}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn a_take_counts_a_wait_only_when_it_found_the_lock_held()

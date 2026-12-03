@@ -157,10 +157,20 @@ them, `stripe_contended=` and `stripe_spins=` the same of the per-process stripe
 Memory Pool § Concurrency](../memmgr/docs/memory-pool.md#concurrency)). A fault takes the ledger
 lock in at least two sections, a cache refill after its reply takes it again, and the counts also
 hold the takes of every other request memmgr served in those windows, so `ledger_contended=` can
-exceed the faults the windows served, `window_ops=` times 16. It runs after every benchmark but
-`tlb_reach`, so that its processes' deaths and the pages memmgr reclaims from them fall in no other
-benchmark's windows: memmgr serves that reclaim before the faults that back `tlb_reach`'s region,
-which precede its first window.
+exceed the faults the windows served, `window_ops=` times 16. After the locks line ubench logs one
+`fault_rate holds: procs=<k> cpus=<n> kind=<kind>` line for each kind of hold of memmgr's ledger
+lock, in the order `fault_take`, `fault_end`, `refill` and `other`, which `data[31]` to `data[38]`
+define ([memmgr IPC Interface § Label
+6](../memmgr/docs/ipc-interface.md#label-6-query_pool_status)), read with the lock waits: `holds=`,
+how much the kind's holds grew over the timed windows, summed; `held_us=`, the microseconds they
+held the lock, from the ticks of the cycle counter memmgr reads on each holder's CPU, converted at
+the rate ubench calibrated on its own CPU's counter, which advances at the same rate; and
+`median_ns=`, the median over the timed windows of a window's ticks per hold, in nanoseconds. A hold
+during which its CPU stopped running, as a virtual CPU the host deschedules does, adds that time to
+`held_us=`, and moves `median_ns=` only when it falls in half the windows or more. It runs after
+every benchmark but `tlb_reach`, so that its processes' deaths and the pages memmgr reclaims from
+them fall in no other benchmark's windows: memmgr serves that reclaim before the faults that back
+`tlb_reach`'s region, which precede its first window.
 
 `tlb_reach` measures what a read costs as the pages it reaches outgrow the TLBs, on the demand path
 a process's own memory takes (`register_demand_paged`), the path that large pages for userspace

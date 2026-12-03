@@ -459,6 +459,13 @@ sources and a restart of the input driver in one boot (command reference:
    the same echo and child output, which a terminal still holding the dead
    driver never shows.
 
+Once the rounds pass, the host checks the boot's serial log: init-logd's
+window, up to its `handover complete` line, holds whole console lines only,
+and svcmgr launched the terminal on logd's signal that its console writers are
+open, not on the wait's bound
+([svcmgr service definitions](../services/svcmgr/docs/service-definitions.md#serial-clients)
+§ Serial clients).
+
 Unlike the other harnesses the verdict is computed by the host (the terminal
 cannot know the expected sequence), and the host kills QEMU on success. The
 driver carries no test hooks — injection happens at the hardware boundary, so
@@ -1581,8 +1588,10 @@ The `memhog` fixture (`memhog.svc`, `restart = on_failure`, `oom_stop = yes`) is
 `logd_reserve` phase has it fill memory while logd is killed and restarted. The `ci`, `burn-in` and
 `none` sets stage crashd, so the held-write path of that phase (a child's page fault crashd holds
 until oomd's stop frees memory), and the write part of the `memmgr_swap_commit` phase (a child's
-commitment past the draw room, its commit overruns held by crashd until write-out to swap opens
-memmgr's draw room), run in each of them. The `stopsrc` fixture (`stopsrc.svc`, `restart
+commitment past the draw room, served by memmgr's direct reclaim or held by crashd until write-out
+to swap opens memmgr's draw room, neither required), and the `memmgr_commit_lend` phase (the same
+commitment written with none of it resident at the floor, served by uncommitted chunks lent to the
+committed draws), run in each of them. The `stopsrc` fixture (`stopsrc.svc`, `restart
 = always`, `stop_source = program`) is in both sets: svctest's `svcmgr_stop_service` phase reads
 that svcmgr lists it, beside sessiond, as a stop source of the program class and that a job it
 started ends with it, and its `oom_policy` phase has it start a job that oomd stops before memhog.

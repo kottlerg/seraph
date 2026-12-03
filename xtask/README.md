@@ -294,7 +294,7 @@ CI's cells, burn-in and the local and release host runs boot, and how timing-dep
 
 ```
 cargo xtask run [--arch x86_64|riscv64] \
-    [--cpus N] [--threads-per-core N] [--mem MIB] [--riscv-mmu sv39|sv48|sv57] \
+    [--cpus N] [--threads-per-core N] [--numa-nodes N] [--mem MIB] [--riscv-mmu sv39|sv48|sv57] \
     [--riscv-zkr on|off] [--x86-paging 4|5] [--x86-shadow-stack off|on] \
     [--idle-wait off|on] [--iommu attached|absent] \
     [--second-disk PATH [--second-disk-block-size BYTES] [--second-disk-shared-line]] \
@@ -314,6 +314,7 @@ The launch options, the same in both modes:
 | `--arch` | Target architecture (default: `x86_64`) |
 | `--cpus` | Number of vCPUs to expose to the guest (default: `4`; bounded by `1..=8192`, `boot_protocol::MAX_CPUS`, the boot protocol's CPU ceiling) |
 | `--threads-per-core` | Logical CPUs per core in the guest's topology (default: `1`; must divide `--cpus`). Above 1 the launch passes `-smp <cpus>,threads=<n>`, and QEMU derives the cores from it. On x86_64 the guest's `CPUID` leaf 0BH reports the SMT level under TCG and KVM alike, so `2` boots SMT sibling pairs, which the kernel's placement spreads threads across ([core/kernel/docs/scheduler.md](../core/kernel/docs/scheduler.md) § SMT Awareness); ktest's `integration::smt_siblings` logs the cores it finds. On riscv64 the kernel takes each hart as a core of its own whatever the topology says |
+| `--numa-nodes` | NUMA nodes in the guest's machine (default: `1`, which passes no `-numa`; bounded by `1..=256`, `boot_protocol::MAX_NUMA_NODES`). Must divide `--cpus` into whole cores of `--threads-per-core` and `--mem` into whole MiB. Above 1 each node is a socket (`-smp` `sockets=<n>`) with an equal, contiguous share of the vCPUs and the memory, and every pair of nodes is 21 apart, not 20, the distance the kernel takes when the firmware gives none, so a boot's reported distances show that the firmware's were read. The firmware's tables (the ACPI SRAT and SLIT, and the device tree's `numa-node-id` and `distance-map`) name the nodes, which the kernel reports. A multi-node ktest boot runs at `--mem 1024`: ktest's retype cases need about 280 MiB in the largest RAM cap, and at the default 512 MiB split over two nodes the cut at the node boundary leaves each RAM cap under 256 MiB. After `cargo xtask mkdisk --harness ktest`, `cargo xtask run --arch <a> --runs 1 --timeout <s> --cpus 4 --numa-nodes 2 --mem 1024 --require 'ktest: numa nodes=2 cpu_nodes=2 ram_nodes=2 remote=21'` boots it and checks ktest's `integration::numa_topology` line |
 | `--mem` | Guest memory size in MiB (default: `512`) |
 | `--riscv-mmu` | Guest RISC-V paging-mode ceiling (default: `sv48`; riscv64 only, ignored on x86_64). Sets the QEMU `svNN` CPU properties, which cap the `satp` modes the CPU implements (and the DTB `mmu-type` QEMU authors); the bootloader takes the DTB `mmu-type` as the candidate (Sv57 when the firmware publishes no DTB, as under EDK2) and confirms it with a `satp` write-probe that falls back to the next-narrower mode ([core/boot/docs/page-tables.md](../core/boot/docs/page-tables.md) § Mode negotiation), and the kernel recovers the active mode from `satp`, per [docs/memory-model.md](../docs/memory-model.md) § RISC-V (Sv39 / Sv48 / Sv57). The default pins `sv48` because QEMU ≥ 8.0 otherwise defaults the rv64 CPU to `sv57` |
 | `--riscv-zkr` | Whether the guest RISC-V CPU implements the Zkr entropy source (default: `on`; riscv64 only, ignored on x86_64). Appends `zkr=on` or `zkr=off` to the QEMU `-cpu` model. With it, OpenSBI grants S-mode the `seed` CSR and the kernel's pool seeds from it beside the firmware boot seed (`entropy: seeded from hardware RNG`); `off` boots the path without the source, where the kernel's probe of the CSR traps and the pool seeds from the boot seed and jitter ([core/kernel/docs/entropy.md](../core/kernel/docs/entropy.md) § Sources and graceful degradation). Runs with `off` are manual ([docs/testing.md](../docs/testing.md#coverage-tiers) § Coverage tiers) |
@@ -426,11 +427,11 @@ and the distro ships standard firmware packages.
 
 | Var | Effect |
 |---|---|
-| `SERAPH_OVMF_CODE` | Direct path to the OVMF code firmware. Must be set together with `SERAPH_OVMF_VARS`, as the RISC-V pair is; the two skip the per-platform default search. |
+| `SERAPH_OVMF_CODE` | Direct path to the OVMF code firmware. Must be set together with `SERAPH_OVMF_VARS`, as the RISC-V pair is; the two skip the per-platform default search. CI sets the pair to Arch's `edk2-ovmf` images; a host whose OVMF predates edk2-stable202602 (Ubuntu's 2025.11 among them) sets it to a build with the warm-reset fix ([docs/build-system.md](../docs/build-system.md) § QEMU and Firmware). |
 | `SERAPH_OVMF_VARS` | Direct path to the OVMF variable-store template of the same build (`OVMF_VARS.fd`). See the pairing rule of `SERAPH_RISCV_CODE`. |
 | `SERAPH_RISCV_CODE` | Direct path to `RISCV_VIRT_CODE.fd`. Must be set together with `SERAPH_RISCV_VARS` — partial overrides are rejected (a custom code image paired against the system vars template corrupts NVRAM state). |
 | `SERAPH_RISCV_VARS` | Direct path to `RISCV_VIRT_VARS.fd`. See pairing rule above. |
-| `SERAPH_OVMF_SECURE_CODE` | Direct path to an OVMF code image built with Secure Boot and SMM, for the Secure Boot boots (`cargo xtask test secureboot`) alone. Set together with `SERAPH_OVMF_SECURE_VARS`. |
+| `SERAPH_OVMF_SECURE_CODE` | Direct path to an OVMF code image built with Secure Boot and SMM, for the Secure Boot boots (`cargo xtask test secureboot`) alone. Set together with `SERAPH_OVMF_SECURE_VARS`. CI sets the pair to Arch's `edk2-ovmf` images, as it does the default pair. |
 | `SERAPH_OVMF_SECURE_VARS` | Direct path to the variable-store template of the same build. |
 | `SERAPH_RISCV_SECURE_CODE` | Direct path to a `RISCV_VIRT_CODE.fd` built with Secure Boot, for the Secure Boot boots alone. Set together with `SERAPH_RISCV_SECURE_VARS`. CI sets the pair to Arch's `edk2-riscv64` images ([docs/build-system.md](../docs/build-system.md) § QEMU and Firmware). |
 | `SERAPH_RISCV_SECURE_VARS` | Direct path to the variable-store template of the same build. |
@@ -986,7 +987,10 @@ releases the driver, waits for the guest to print
 sequence (`help`, a stray `x`, Backspace, Return) via QMP `input-send-event`,
 and asserts — host-side — that the terminal's local echo, the shell's `$ `
 prompt, and the relayed `help` output (`shell built-ins:`) appear on the serial
-stream. After the keyboard round passes, the transcript is cleared and the same
+stream. The shell's first prompt goes to the serial driver directly while the
+terminal's READY line passes through logd's journal, so the prompt can come
+first; the keyboard round counts a prompt seen before the READY line. After the
+keyboard round passes, the transcript is cleared and the same
 sequence is written to the guest UART over QEMU's bidirectional `-serial stdio`,
 with the same echo, prompt, and `shell built-ins:` assertions (the serial RX
 round, #291). It then kills the virtio-input driver through the stub, moving its
@@ -994,8 +998,14 @@ main thread to program counter 0, waits for the terminal's
 `[terminal] input driver at ordinal 1` line once devmgr has restarted it, and
 injects the key sequence again on a cleared transcript, with the echo and
 `shell built-ins:` assertions (the input restart round). The stub's recipe is
-removed and the disk images repacked in the layout they had afterwards. The case fails on an
-injection or stub error or the 300 s timeout. This
+removed and the disk images repacked in the layout they had afterwards. Once the rounds pass, the
+case checks the boot's serial log: init-logd's window, from its first line to
+`handover complete; init-logd thread exiting`, holds whole console lines only, and svcmgr's
+`serial clients released: log sink open` line follows that last line, so the terminal was
+launched on logd's signal and not on the bound
+([svcmgr service definitions](../services/svcmgr/docs/service-definitions.md#serial-clients)
+§ Serial clients). The case fails on an injection or stub error, a failed log check, or the
+300 s timeout. This
 subsumes the former standalone keyboard smoke test: the echoed `help` proves
 keysym decode, and Return/Backspace prove the named-key decodes.
 
@@ -1880,7 +1890,7 @@ cargo xtask cells [--since <COMMIT> | --since-green <REV> | --since-covered <REV
 |---|---|---|
 | `--since <COMMIT>` | no base | The change from the merge base of this commit and `HEAD` to the working tree |
 | `--since-green <REV>` | no base | The change from the newest commit of `REV`'s first-parent history, 200 commits at most, whose `build-test` run on a push to `master` passed (`gh run list`, the 200 newest runs); every cell, after a `WARNING:` line, when there is none or the runs cannot be read. A push to `master` takes this base, so `master`'s own runs prove every commit, and a cell a red or cancelled run left unproven stays owed |
-| `--since-covered <REV>` | no base | As `--since-green`, but a commit whose run has not finished counts too, unless a newer commit of the history has a red or cancelled run, which took that change in and failed: a pull request takes this base, so it is not charged the change a running `master` run is proving; a red or cancelled run's change stays owed, and the merge gate waits for a running tip (`gate-base-green`) |
+| `--since-covered <REV>` | no base | As `--since-green`, but a commit whose run has not finished counts too, unless a newer commit of the history has a red or cancelled run, which took that change in and failed: a pull request takes this base, so it is not charged the change a running `master` run is proving; a red or cancelled run's change stays owed, and a merge on a running tip joins its batch under the merge gate's rule (`gate-base-green`) |
 | `--github-output <FILE>` | none | Append the workflow's outputs to `FILE` (`$GITHUB_OUTPUT`): `validate`, `build` and `bench`, each a matrix's `include` list, `build` holding one tree per architecture and profile a `validate` cell is owed in and the release trees when the `bench` cell is owed, those with `bench` true; `validate-owed`, `build-owed` and `bench-owed`, whether the list is not empty; `ktest-bench`, whether the `bench` cell's ktest boots are owed; `fuzz-owed`, whether the `fuzz` job is; `base`, the base commit the selection measured from, empty when there is none |
 
 Without a base, every cell is owed. With one, the command places each changed file (`git diff
@@ -2561,8 +2571,8 @@ fails the gate.
 |---|---|---|
 | `gate-merge-state` | error | GitHub reports the merge state `CLEAN`. |
 | `gate-checks` | error | Every check of the rollup has succeeded, or is neutral or skipped. |
-| `gate-includes-master` | error | The base branch's tip is an ancestor of the PR head; or the two have one merge base, the base branch's change since it (`git diff --name-only --no-renames`, a rename naming both its paths) names no file the PR's own change from it names, and GitHub reports the PR `MERGEABLE` (docs/conventions.md § Syncing with `master`); `UNKNOWN`, before GitHub has computed it, asks for the gate to be run again. The command prints which case held on a `master:` line: `contains`, `disjoint` with the number of commits the head lacks, `overlap`, or the number of merge bases. |
-| `gate-base-green` | error | The tip's own CI run, the newest `build-test.yml` run on the push of the tip commit (`gh run list --commit`), has finished green; or the head contains the tip, the tip's run failed or ended without a verdict (cancelled, skipped), and the newest `select` job of the head's newest `build-test.yml` run on the pull request, of any attempt (the one whose cells a re-run of the failed jobs alone keeps), started after the tip's run ended (its `started_at` against the tip run's `updatedAt`), so it proved the tip's change too (docs/conventions.md § CI Gating). A pending tip run, a tip with no run, and a state that cannot be read are errors, for a head that contains the tip too, since a pull request's run leaves a running tip's change to that run. |
+| `gate-includes-master` | error | The base branch's tip is an ancestor of the PR head; or the two have one merge base, the base branch's change since it (`git diff --name-only --no-renames`, a rename naming both its paths) names no file the PR's own change from it names, apart from Markdown files that no build embeds at either side (an `include_str!` or `include_bytes!` of a tracked Rust source), and GitHub reports the PR `MERGEABLE` (docs/conventions.md § Syncing with `master`); `UNKNOWN`, before GitHub has computed it, asks for the gate to be run again. When the two share such Markdown, the base branch must have changed it only since its previous release tag (the newest `v<version>` tag the tip contains, from which the composition check reads), and a trial merge of the head into the tip (`git merge-tree --write-tree`, which touches neither the work tree nor the index) must be clean. Since the base branch's change is read up to its tip, it holds every merge of the batch (`gate-base-green`) that the head does not contain. The command prints which case held on a `master:` line: `contains`, `disjoint` with the number of commits the head lacks, `markdown overlap` with the shared Markdown files and a clean trial merge, `overlap` naming the shared files other than such Markdown, `markdown before <tag>` naming the Markdown changed before the release tag, `markdown conflict` naming the conflicting Markdown, or the number of merge bases. |
+| `gate-base-green` | error | The base branch's tip admits the merge (docs/conventions.md § CI Gating). A commit's run is the newest `build-test.yml` run on the push of that commit (`gh run list --commit`), and the batch is the base branch's first-parent commits from the tip back to the newest one whose run finished green, of which the command reads at most four. An empty batch, a tip whose run finished green, admits the merge. While the tip's run is pending or has not started, the batch admits it, for a head that contains the tip as for a disjoint one, when it holds fewer than four commits, no run of one of them finished red or without a verdict (cancelled, skipped), and each run could be read; the error otherwise names the run to wait for, the tip's when a run of the batch failed and the oldest commit's when the batch is full. When the tip's run failed or ended without a verdict, only a head that contains the tip passes, when the newest `select` job of the head's newest `build-test.yml` run on the pull request, of any attempt (the one whose cells a re-run of the failed jobs alone keeps), started after the tip's run ended (its `started_at` against the tip run's `updatedAt`), so it proved the tip's change too. A state that cannot be read is an error. The command prints the batch on a `batch:` line: its case (`closed`, `open`, `full`, `red` or `unread`), then each commit with its pull request and its run's state. |
 | `gate-base-fresh` | error | The clone's `origin/<base>` is the base branch's tip on GitHub (`gh api`), since the two rules above read that ref: a stale one is refused with the advice to `git fetch origin`. |
 | `gate-audit-not-run` | error | The last run record for the PR head is not a run of the reviewer alone (`audit_verdict` `NOT RUN`): the audit is still owed at that head, as an `audit` record with a greater `stats.run`. |
 | `record-run-kind` | error | The last run record for the PR head, when it is a `full` or `delta` record of the defect form, has no audit section of another run kind (§ `cargo xtask review-ledger`). |

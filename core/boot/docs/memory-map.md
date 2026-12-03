@@ -120,6 +120,7 @@ The `Loaded` allocations are:
 - `BootInfo.modules` descriptor page.
 - `MmioAperture` array pages (`mmio_apertures.entries`).
 - CPU-id pages (`BootInfo.cpu_ids`).
+- NUMA pages (the arrays `BootInfo.numa` names), when the firmware names a topology.
 - Raw UEFI memory-map buffers (the `GetMemoryMap` outputs): the map `efi_main` takes at entry,
   which bounds every firmware-table read, and step 7's.
 - Translated `MemoryMapEntry` array (`BootInfo.memory_map`).
@@ -163,7 +164,7 @@ a first guess, not a proof.
 The guess is checked before `ExitBootServices`: when the reach of step 7's map
 buffer exceeds the array, the bootloader frees every allocation of steps 6
 and 7, the page-table frame pool included (the AP trampoline page, the CPU-id
-pages and the x86-64 LA57 toggle page are earlier steps' and stay), and runs both
+and NUMA pages and the x86-64 LA57 toggle page are earlier steps' and stay), and runs both
 again with twice the slack. The redo counts the map after those frees, so its count
 includes what the firmware itself allocated during the first window. After
 `MEM_MAP_ATTEMPTS` (3) attempts a buffer that still reaches past its array fails

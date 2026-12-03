@@ -83,9 +83,11 @@ fills the pool up to the reserve; oomd stops the crashme job after the grace, th
 then the session or sessions, then memhog, a cooldown apart; the session's relay gives the leader's
 end. The level falls to `NORMAL`, memhog's next instance is idle, and oomd has logged one stop of
 each. In a boot that stages crashd with a stall, a child of svctest writes the pages of a demand
-region while the pool is full, its start deferred until sessiond lists no candidate, so crashd's
-hold of the write memmgr declines covers only memhog's stop, and crashd resumes it once the stop
-frees memory. With `OOMD_STOP=no`, the phase checks that nothing stops memhog
+region while the pool is full. svctest sets stopsrc's gate, which oomd stops after every job and
+session and fails to stop while it is set, so oomd stops nothing past it; svctest starts the write
+once sessiond lists no candidate and withdraws the gate once crashd holds the write, so the hold
+covers only memhog's stop, and crashd resumes the write once the stop frees memory. With
+`OOMD_STOP=no`, the phase checks that nothing stops memhog
 ([services/svctest/README.md](../svctest/README.md)).
 
 ---

@@ -304,6 +304,10 @@ enum QueueEnd
     /// At the end of the queue's front segment: behind the TCBs linked there
     /// before it, ahead of every other.
     Front,
+    /// Right behind the queue's front segment, outside it: behind the TCBs
+    /// linked there, ahead of every other, at the head when the segment is
+    /// empty.
+    BehindFront,
 }
 
 /// The CPU a scan for a thread to move away ([`PerCpuScheduler::find_runnable`])
@@ -339,9 +343,11 @@ pub enum FrontSegment
 /// Intrusive FIFO queue of the ready TCBs of one run queue (a single RT level,
 /// or every fair level together), except that a TCB just dequeued and handed
 /// back undispatched returns to the head ([`enqueue_head`](Self::enqueue_head)),
-/// keeping its turn, and that a passed TCB joins the front segment
+/// keeping its turn, that a passed TCB joins the front segment
 /// ([`enqueue_front`](Self::enqueue_front)): the run of TCBs at the head that
-/// such links put there, in the order of their links.
+/// such links put there, in the order of their links, and that a TCB a home
+/// pass displaced goes right behind that segment
+/// ([`enqueue_behind_front`](Self::enqueue_behind_front)).
 struct RunQueue
 {
     head: Option<*mut ThreadControlBlock>,
@@ -369,6 +375,17 @@ impl RunQueue
     #[track_caller]
     fn enqueue_front(&mut self, tcb: *mut ThreadControlBlock)
     {
+        self.enqueue_behind_front(tcb);
+        self.front = Some(tcb);
+    }
+
+    /// Link `tcb` right behind the front segment, outside it: behind the TCBs
+    /// linked there, ahead of every other, at the head when the segment is
+    /// empty. The segment is left as it is. The double-enqueue tripwires are
+    /// [`enqueue`](Self::enqueue)'s.
+    #[track_caller]
+    fn enqueue_behind_front(&mut self, tcb: *mut ThreadControlBlock)
+    {
         match self.front
         {
             Some(front) =>
@@ -385,7 +402,8 @@ impl RunQueue
                 unsafe {
                     assert!(
                         (*tcb).run_queue_next.is_none() && self.tail != Some(tcb),
-                        "run_queue::enqueue_front: tcb {tcb:p} already linked — double-enqueue",
+                        "run_queue::enqueue_behind_front: tcb {tcb:p} already linked — \
+                         double-enqueue",
                     );
                 }
                 // SAFETY: front is a valid TCB linked on this queue.
@@ -401,7 +419,6 @@ impl RunQueue
             }
             None => self.enqueue_head(tcb),
         }
-        self.front = Some(tcb);
     }
 
     /// Append `tcb` to the tail of the queue (FIFO scheduling within the queue).
@@ -870,6 +887,22 @@ pub struct PerCpuScheduler
     /// Written once by `percpu::init_storage`, before the slabs are
     /// published; null before it, and in the host tests that set none.
     return_work: AtomicPtr<AtomicU32>,
+
+    /// The thread a home pass linked on this CPU asks it to displace
+    /// (`sched::WakeLink::Home`), or null: the thread this CPU's `schedule()`
+    /// had selected to run when the link was made, as `current` named it
+    /// under `lock`. Written under `lock` by the home link, on any CPU
+    /// ([`request_displacement`](Self::request_displacement)), and cleared
+    /// under `lock` by this CPU's `schedule()` where it selects another
+    /// thread ([`clear_displacement`](Self::clear_displacement)), so a request
+    /// names the running thread or none (a deferred dispatch's hand-back takes
+    /// it, [`take_displacement_of`](Self::take_displacement_of)); taken by this
+    /// CPU, without `lock`,
+    /// at a return to user mode ([`takes_displacement`](Self::takes_displacement)),
+    /// after the Acquire take of its return-work word, which the link's
+    /// `percpu::return_work::PREEMPT` post publishes it with. Never
+    /// dereferenced: it is compared with `current`.
+    displace: AtomicPtr<ThreadControlBlock>,
 }
 
 #[expect(
@@ -913,6 +946,7 @@ impl PerCpuScheduler
             saved_lock_flags: AtomicU64::new(0),
             deferred_reclaim_head: AtomicPtr::new(core::ptr::null_mut()),
             return_work: AtomicPtr::new(core::ptr::null_mut()),
+            displace: AtomicPtr::new(core::ptr::null_mut()),
         }
     }
 
@@ -990,11 +1024,28 @@ impl PerCpuScheduler
         unsafe { self.link(tcb, priority, QueueEnd::Head) }
     }
 
+    /// [`enqueue`](Self::enqueue) right behind the front segment of the
+    /// level's run queue, ahead of every other queued thread and outside the
+    /// segment, at the head when the segment is empty: for the running thread a
+    /// home pass displaced (`sched::Requeue::Displaced`), which keeps its turn
+    /// and runs after the threads passed onto this CPU.
+    ///
+    /// # Safety
+    /// As for [`enqueue`](Self::enqueue).
+    #[must_use]
+    #[track_caller]
+    pub unsafe fn enqueue_displaced(&self, tcb: *mut ThreadControlBlock, priority: u8) -> bool
+    {
+        // SAFETY: the caller's contract is this function's.
+        unsafe { self.link(tcb, priority, QueueEnd::BehindFront) }
+    }
+
     /// [`enqueue`](Self::enqueue) at the end `link` names: for a fair
-    /// `priority` a wake passed ([`WakeLink::Front`]) links at the end of the
-    /// front segment of the fair queue, where it runs ahead of every other
-    /// queued fair thread and behind the threads passed before it; every other
-    /// wake, an RT or idle level's included, links at the tail.
+    /// `priority` a wake passed ([`WakeLink::Front`]) or passed home
+    /// ([`WakeLink::Home`]) links at the end of the front segment of the fair
+    /// queue, where it runs ahead of every other queued fair thread and behind
+    /// the threads passed before it; every other wake, an RT or idle level's
+    /// included, links at the tail.
     ///
     /// # Safety
     /// As for [`enqueue`](Self::enqueue).
@@ -1015,16 +1066,17 @@ impl PerCpuScheduler
     {
         let end = match link
         {
-            WakeLink::Front if super::is_fair_level(priority) => QueueEnd::Front,
-            WakeLink::Front | WakeLink::Tail => QueueEnd::Tail,
+            WakeLink::Front | WakeLink::Home if super::is_fair_level(priority) => QueueEnd::Front,
+            WakeLink::Front | WakeLink::Home | WakeLink::Tail => QueueEnd::Tail,
         };
         // SAFETY: the caller's contract is this function's.
         unsafe { self.link(tcb, priority, end) }
     }
 
     /// The shared body of [`enqueue`](Self::enqueue),
-    /// [`enqueue_at_head`](Self::enqueue_at_head) and
-    /// [`enqueue_front`](Self::enqueue_front), linking at `end`.
+    /// [`enqueue_at_head`](Self::enqueue_at_head),
+    /// [`enqueue_woken`](Self::enqueue_woken) and
+    /// [`enqueue_displaced`](Self::enqueue_displaced), linking at `end`.
     ///
     /// # Safety
     /// As for [`enqueue`](Self::enqueue).
@@ -1134,6 +1186,7 @@ impl PerCpuScheduler
             QueueEnd::Tail => queue.enqueue(tcb),
             QueueEnd::Head => queue.enqueue_head(tcb),
             QueueEnd::Front => queue.enqueue_front(tcb),
+            QueueEnd::BehindFront => queue.enqueue_behind_front(tcb),
         }
         // Tag the link under the owning scheduler.lock so any subsequent enqueue
         // (this or another CPU) observes it via the guard above. `priority` is a
@@ -1355,6 +1408,87 @@ impl PerCpuScheduler
     pub fn level_stale(&self) -> bool
     {
         self.outranking.load(Ordering::Relaxed) == LEVEL_STALE
+    }
+
+    /// Ask this CPU to displace the thread it runs, for the thread a home pass
+    /// just linked in its front segment (`sched::WakeLink::Home`): name the
+    /// thread `current` holds in the request and post
+    /// `percpu::return_work::PREEMPT`, so this CPU's next return to user mode
+    /// decides it (`sched::preempt_if_outranked`). Nothing for the idle
+    /// thread, whose loop dispatches the linked thread itself. The request is
+    /// decided on this CPU, which never applies it to a thread at an RT level or
+    /// to one other than the thread it names
+    /// ([`takes_displacement`](Self::takes_displacement)).
+    ///
+    /// # Safety
+    /// The caller holds `lock`.
+    pub unsafe fn request_displacement(&self)
+    {
+        let current = self.current();
+        if core::ptr::eq(current, self.idle())
+        {
+            return;
+        }
+        self.displace.store(current, Ordering::Relaxed);
+        self.post_preempt();
+    }
+
+    /// Take the displacement request and report whether it named `tcb`: for a
+    /// thread this CPU's `schedule()` claimed as current and hands back
+    /// undispatched (a deferred dispatch), which a home pass that linked here
+    /// since the claim named. Called under `lock`.
+    pub fn take_displacement_of(&self, tcb: *mut ThreadControlBlock) -> bool
+    {
+        let named = self.displace.swap(core::ptr::null_mut(), Ordering::Relaxed);
+        core::ptr::eq(named, tcb)
+    }
+
+    /// Clear the displacement request: `current` changes, under `lock`, and a
+    /// request named the thread it held (`sched::set_running`).
+    #[inline]
+    pub fn clear_displacement(&self)
+    {
+        self.displace
+            .store(core::ptr::null_mut(), Ordering::Relaxed);
+    }
+
+    /// Whether a home pass asked this CPU to displace the thread it runs
+    /// ([`request_displacement`](Self::request_displacement)). One Relaxed
+    /// load, by this CPU with interrupts masked.
+    #[inline]
+    pub fn displacement_requested(&self) -> bool
+    {
+        !self.displace.load(Ordering::Relaxed).is_null()
+    }
+
+    /// Take the displacement request and decide it for `current`, the thread
+    /// this CPU runs: true when the request named `current` and its recorded
+    /// level is fair and not [stale](Self::level_stale), so a request is never
+    /// applied to an RT thread, to the idle thread, or to a thread other than
+    /// the one it names. Called by this CPU with interrupts masked.
+    pub fn takes_displacement(&self, current: *mut ThreadControlBlock) -> bool
+    {
+        let named = self.displace.swap(core::ptr::null_mut(), Ordering::Relaxed);
+        core::ptr::eq(named, current) && self.runs_fair()
+    }
+
+    /// Whether a home pass's request stands for the thread this CPU runs, at a
+    /// fair recorded level that is not stale: the test a long store's batches
+    /// make beside [`outranked`](Self::outranked), so the store ends its call
+    /// for the displacement as it does for a preemption
+    /// (`syscall::mem::store_pages`). Called by this CPU with interrupts
+    /// masked.
+    pub fn owes_displacement(&self) -> bool
+    {
+        self.displacement_requested() && self.runs_fair()
+    }
+
+    /// Whether the recorded level of the thread this CPU runs is fair and not
+    /// [stale](Self::level_stale). Exact on this CPU, the only writer of the
+    /// level, with interrupts masked.
+    fn runs_fair(&self) -> bool
+    {
+        !self.level_stale() && super::is_fair_level(self.current_level())
     }
 
     /// Decide what a timer tick does to the running thread, whose slice holds
@@ -3322,6 +3456,123 @@ mod tests
         assert!(enq(&sched, tail, fair));
         assert_eq!(deq(&sched), first);
         assert_eq!(deq(&sched), tail);
+    }
+
+    #[track_caller]
+    fn enq_displaced(s: &PerCpuScheduler, tcb: *mut ThreadControlBlock, prio: u8) -> bool
+    {
+        // SAFETY: single-threaded test; tcb is a live boxed TCB.
+        unsafe { s.enqueue_displaced(tcb, prio) }
+    }
+
+    // Defect caught (#1866): a thread a home pass displaced linked ahead of a
+    // passed thread, or inside the front segment, so a later pass queues
+    // behind it; or behind a tail link, so it loses its turn; or a home pass
+    // at an RT level linked anywhere but its queue's tail.
+    #[test]
+    fn a_displaced_thread_goes_behind_the_front_segment_and_ahead_of_the_rest()
+    {
+        let sched = PerCpuScheduler::new();
+        let fair = syscall::PRIORITY_MIN;
+        let mut tail = make_tcb();
+        let mut home = make_tcb();
+        let mut displaced = make_tcb();
+        let mut later = make_tcb();
+        let (tail, home, displaced, later) = (
+            &raw mut *tail,
+            &raw mut *home,
+            &raw mut *displaced,
+            &raw mut *later,
+        );
+        assert!(enq(&sched, tail, fair));
+        // SAFETY: single-threaded test; home is a live boxed TCB.
+        assert!(unsafe { sched.enqueue_woken(home, fair, WakeLink::Home) });
+        assert!(enq_displaced(&sched, displaced, fair));
+        assert!(enq_front(&sched, later, fair));
+        assert_eq!(deq(&sched), home);
+        assert_eq!(deq(&sched), later);
+        assert_eq!(deq(&sched), displaced);
+        assert_eq!(deq(&sched), tail);
+        assert!(deq(&sched).is_null());
+
+        // With the segment empty, the displaced thread goes to the head and the
+        // segment stays empty.
+        assert!(enq(&sched, tail, fair));
+        assert!(enq_displaced(&sched, displaced, fair));
+        assert!(enq_front(&sched, later, fair));
+        assert_eq!(deq(&sched), later);
+        assert_eq!(deq(&sched), displaced);
+        assert_eq!(deq(&sched), tail);
+
+        // An RT home pass is a tail link.
+        let rt = RT_PRIORITY_MIN;
+        assert!(enq(&sched, tail, rt));
+        // SAFETY: single-threaded test; home is a live, unlinked boxed TCB.
+        assert!(unsafe { sched.enqueue_woken(home, rt, WakeLink::Home) });
+        assert_eq!(deq(&sched), tail);
+        assert_eq!(deq(&sched), home);
+    }
+
+    // Defect caught (#1866): a displacement request applied to a thread other
+    // than the one running when the home pass linked (one a switch put there
+    // since), to an RT thread, to a thread whose level is stale, or to the idle
+    // thread; a request left standing after a switch or taken twice; or a
+    // request posted without PREEMPT, so the CPU decides it only at a tick.
+    #[test]
+    fn a_displacement_request_names_the_running_fair_thread_once()
+    {
+        let sched = PerCpuScheduler::new();
+        let word = return_work_word(&sched);
+        let mut idle = make_tcb();
+        let mut running = make_tcb();
+        let mut other = make_tcb();
+        let (idle, running, other) = (&raw mut *idle, &raw mut *running, &raw mut *other);
+        sched.set_idle(idle);
+        let fair = syscall::PRIORITY_MIN;
+        let request = |s: &PerCpuScheduler| {
+            // SAFETY: single-threaded test, which stands in for the lock.
+            unsafe { s.request_displacement() };
+        };
+
+        sched.set_current(running);
+        sched.set_current_level(fair);
+        request(&sched);
+        assert_eq!(
+            word.swap(0, Ordering::Relaxed),
+            crate::percpu::return_work::PREEMPT
+        );
+        assert!(sched.displacement_requested());
+        assert!(sched.owes_displacement());
+        assert!(!sched.takes_displacement(other));
+        assert!(!sched.displacement_requested());
+        request(&sched);
+        assert!(sched.takes_displacement(running));
+        assert!(!sched.takes_displacement(running));
+
+        // A switch clears it.
+        request(&sched);
+        sched.clear_displacement();
+        assert!(!sched.displacement_requested());
+        assert!(!sched.takes_displacement(running));
+
+        // An RT or stale level refuses it.
+        sched.set_current_level(RT_PRIORITY_MIN);
+        request(&sched);
+        assert!(!sched.owes_displacement());
+        assert!(!sched.takes_displacement(running));
+        sched.set_current_level(fair);
+        sched.mark_level_stale();
+        request(&sched);
+        assert!(!sched.owes_displacement());
+        assert!(!sched.takes_displacement(running));
+
+        // The idle thread is never named.
+        word.store(0, Ordering::Relaxed);
+        sched.set_current(idle);
+        sched.set_current_level(IDLE_PRIORITY);
+        request(&sched);
+        assert!(!sched.displacement_requested());
+        assert_eq!(word.load(Ordering::Relaxed), 0);
     }
 
     // ── Direct switch ─────────────────────────────────────────────────────────

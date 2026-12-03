@@ -940,9 +940,9 @@ fn handle_register_death_eq(req: &IpcMessage, reply: &mut Reply)
 /// `MAKE_PRIVATE`, `DECLARE_NO_DEBUG`, `DECLARE_NO_CORE`, and
 /// `REGISTER_THREAD`, and answer any other opcode `UNKNOWN_OPCODE`, deleting
 /// the caps it carried. Every label but `REGISTER_CRASH_SERVICE`, which reads
-/// no table and calls the crash decliner, and `MAKE_RESIDENT` and
-/// `MAKE_PRIVATE`, which call memmgr at `memmgr_ep` after the lock, is served
-/// under the table lock: each makes syscalls (`ATTACH_PROCESS`'s reply among
+/// no table and calls the crash decliner, and `MAKE_RESIDENT`,
+/// `MAKE_PRIVATE` and `DECLARE_NO_DEBUG`, which call memmgr at `memmgr_ep`
+/// outside the lock, is served under the table lock: each makes syscalls (`ATTACH_PROCESS`'s reply among
 /// them), and a failed rebind's log line
 /// (services/procmgr/README.md § Concurrency). `headroom` is the request's
 /// hold of procmgr's `CSpace`, which `REGISTER_THREAD` reads; `service_ep`
@@ -975,6 +975,12 @@ fn dispatch_debug(
         handle_make_private(req, ipc_buf, tables, memmgr_ep, reply);
         return;
     }
+    if label == procmgr_labels::DECLARE_NO_DEBUG
+    {
+        release_caps(req.caps());
+        handle_declare_no_debug(req.badge, ipc_buf, tables, memmgr_ep, reply);
+        return;
+    }
     let table = &mut tables.lock().table;
     match label
     {
@@ -998,11 +1004,6 @@ fn dispatch_debug(
             handle_detach_process(req, table, reply);
         }
         procmgr_labels::REGISTER_THREAD => handle_register_thread(req, table, headroom, reply),
-        procmgr_labels::DECLARE_NO_DEBUG =>
-        {
-            release_caps(req.caps());
-            handle_declare_no_debug(req.badge, table, reply);
-        }
         procmgr_labels::DECLARE_NO_CORE =>
         {
             release_caps(req.caps());
@@ -1441,15 +1442,45 @@ fn derive_attach_page(
 }
 
 /// Handle `DECLARE_NO_DEBUG` from the process `badge` names, on its own
-/// procmgr cap: mark it undebuggable, delete the debugger watch an attach
-/// left, unbind its main thread and every thread it registered from the
-/// crash endpoint and from any debugger (`process::unbind_declared`), and
-/// release the registered threads; the runtime copies a binding, unbound,
-/// onto the threads it spawns after. Reply `SUCCESS`, or `INVALID_BADGE`
-/// when the badge names no live process
+/// procmgr cap. First have memmgr mark it no-lend (`process::mark_no_lend`),
+/// outside the table lock, as for `MAKE_RESIDENT`: memmgr declines the
+/// restore of a lent chunk with code 11, which only the crash binding the
+/// declaration removes would serve, so the mark comes before the unbinding,
+/// and a failed mark fails the declaration with nothing removed. A process
+/// created while memmgr was unwired (memmgr badge 0) has no memmgr record,
+/// lends nothing and takes no mark. Then, under the lock, mark it undebuggable, delete the debugger
+/// watch an attach left, unbind its main thread and every thread it
+/// registered from the crash endpoint and from any debugger
+/// (`process::unbind_declared`), and release the registered threads; the
+/// runtime copies a binding, unbound, onto the threads it spawns after. Reply
+/// `SUCCESS`, `INVALID_BADGE` when the badge names no live process, or
+/// `OUT_OF_MEMORY` when the mark failed
 /// (`services/procmgr/docs/ipc-interface.md` § `DECLARE_NO_DEBUG`).
-fn handle_declare_no_debug(badge: u64, table: &mut process::ProcessTable, reply: &mut Reply)
+fn handle_declare_no_debug(
+    badge: u64,
+    ipc_buf: *mut u64,
+    tables: &process::Tables,
+    memmgr_ep: u64,
+    reply: &mut Reply,
+)
 {
+    let memmgr_badge = tables
+        .lock()
+        .table
+        .find_by_badge(badge)
+        .map(|e| e.memmgr_badge);
+    let marked = match memmgr_badge
+    {
+        None => procmgr_errors::INVALID_BADGE,
+        Some(0) => procmgr_errors::SUCCESS,
+        Some(m) => process::mark_no_lend(memmgr_ep, m, ipc_buf),
+    };
+    if marked != procmgr_errors::SUCCESS
+    {
+        reply.set_status(marked);
+        return;
+    }
+    let table = &mut tables.lock().table;
     let code = match table.declare_no_debug(badge)
     {
         Some(declared) =>

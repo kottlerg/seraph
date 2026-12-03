@@ -123,6 +123,7 @@ fn launch(qemu_binary: &Path, ctx: &Context, args: &CaseArgs, sock: &Path) -> Re
         smm: firmware.smm,
         cpus: args.cpus,
         threads_per_core: 1,
+        numa_nodes: 1,
         mem_mib: args.mem,
         display: QemuDisplay::Headless,
         gdb: GdbMode::Off,

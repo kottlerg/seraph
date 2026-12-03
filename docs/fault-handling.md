@@ -99,9 +99,9 @@ crash endpoint, the forward of a declined page fault (`FAULT_REPLY_FORWARD`), th
 procmgr's registry of the threads the runtime spawns, through which a fault of any registered thread
 is reported with its registers ([Crash Reports](#crash-reports)).
 
-A change of the binding of an in-flight fault's class cancels that delivery and delivers the
-fault again under the binding current then ([Rebind](#delivery-resume-and-kill)), on both
-architectures.
+A change of the binding of an in-flight fault's class, or a stop of the faulting thread before any
+reply, cancels that delivery and delivers the fault again under the binding current when the thread
+next runs ([Rebind and Stop](#delivery-resume-and-kill)), on both architectures.
 
 A handler's redirect of a fault to an endpoint its reply names (`FAULT_REPLY_REDIRECT`,
 [Reply](#reply)) is implemented on both architectures, for a fault of a user-mode access and for a
@@ -327,9 +327,8 @@ syscall's return on RISC-V resumes the same way ([Run-Limit Faults](#run-limit-f
   ([Liveness](#liveness) rule 3) — the fault is unhandled ([Reply](#reply)): the
   faulting thread is killed, or, for a kernel copy's fault, its syscall fails
   ([Kernel Copies](#kernel-copies)). A stop of the faulting thread before any reply claims the
-  fault also cancels the episode, but acts on nothing at once: it gives the episode a kill outcome
-  and leaves the thread `Stopped`; when next started, the fault is unhandled. A stop after the
-  handler's reply claimed the fault leaves that reply's disposition: when next started, the thread
+  fault does not kill it (Stop, below). A stop after the handler's reply claimed the fault leaves
+  that reply's disposition: when next started, the thread
   resumes on a `FAULT_REPLY_RESUME` reply, the fault is unhandled on a `FAULT_REPLY_KILL` reply,
   and a `FAULT_REPLY_FORWARD` reply is acted on as at any forward ([Reply](#reply)): the fault is
   delivered through the exception class when the reply answered the `FAULT_CLASS_VM` delivery of
@@ -338,8 +337,7 @@ syscall's return on RISC-V resumes the same way ([Run-Limit Faults](#run-limit-f
   endpoint, and one that named none leaves the fault unhandled. Destroying it while stopped ends
   it as for any stopped thread, and releases the endpoint a redirect named. A cancelled
   fault-blocked thread is never resumed at its faulting instruction: a thread whose own access
-  faulted is killed (a stopped one when next started), and one whose kernel copy faulted has that
-  syscall fail.
+  faulted is killed, and one whose kernel copy faulted has that syscall fail.
 - **Rebind (redelivery).** A change of the binding of the fault's class, by
   `SYS_THREAD_SET_FAULT_HANDLER` or `SYS_THREAD_INHERIT_FAULT_HANDLER` (an unbind, or a bind to
   another endpoint or with another badge), while a fault is in flight, before any reply or other
@@ -362,6 +360,20 @@ syscall's return on RISC-V resumes the same way ([Run-Limit Faults](#run-limit-f
   delivery redirected: a change of that class's binding cancels it as it cancels a delivery
   through the binding, and the fault is delivered again under that class's binding, not to the
   endpoint the redirect named.
+- **Stop (redelivery).** A stop of the faulting thread (`SYS_THREAD_STOP`) before any reply claims
+  the fault cancels the delivery as a rebind does, and leaves the thread `Stopped`: the queued
+  fault message is withdrawn, or a handler that received it finds no pending reply (its
+  `SYS_IPC_REPLY` fails with `InvalidCapability`). When the thread is next started, the fault is
+  delivered again under the binding current then, in the class it was delivered in (a forwarded
+  fault stays in the exception class, a redirected one goes to that class's binding), and takes the
+  outcome its handler's reply gives it. A stopper that does not own the thread's handlers, such as
+  a debugger or a test, therefore never kills a thread by a stop and a start: a demand-paged
+  thread's page fault is served when it is started, and a kernel copy's fault restarts its
+  syscall on a resume. A handler may see one more fault message for a fault it already served,
+  when the stop landed between its receive and its reply; it serves that message from the state
+  the first service left, as it serves a rebind's redelivery. The redelivered message reports the
+  fault as the thread took it, whatever registers were written while the thread was stopped
+  ([Debugging](#debugging)).
 
 ### Modifying the faulting thread
 
@@ -639,7 +651,6 @@ Every disposition resumes the thread at its registers:
 - A `FAULT_REPLY_KILL` reply. This declines the upcall, which drops it.
 - A cancellation that drops the upcall. The cancellations are those of a fault
   ([Delivery, Resume, and Kill](#delivery-resume-and-kill)):
-  - a stop of the thread before a reply (the thread resumes when next started);
   - the handler thread's destruction;
   - the handler thread receiving again;
   - the handler endpoint's loss of its last Receive-right capability, or its destruction, while the
@@ -650,7 +661,10 @@ A `FAULT_REPLY_REDIRECT` reply ([Reply](#reply)) delivers the upcall, as it deli
 endpoint it names, whose reply then disposes of it as above; one that names no endpoint drops it.
 
 A change of the upcall class's binding during a delivery delivers the upcall again under the new
-binding, as for a fault. The [Liveness](#liveness) rules hold unchanged.
+binding, as for a fault, and so does a stop of the thread before a reply: the upcall is delivered
+again, with its cookie, when the thread is next started
+([Delivery, Resume, and Kill](#delivery-resume-and-kill), Stop). The [Liveness](#liveness) rules
+hold unchanged.
 
 ### Blocking syscalls
 
@@ -805,10 +819,15 @@ itself (§ Label 20: `ATTACH_PROCESS` there). The pieces are:
     itself; the decoder refuses both.
 - **Registers.** A handler reads and writes a stopped thread's registers with
   `SYS_THREAD_READ_REGS` and `SYS_THREAD_WRITE_REGS` ([Modifying the faulting
-  thread](#modifying-the-faulting-thread)), and reads its extended (floating-point, SIMD and
-  vector) state with `SYS_THREAD_READ_EXT_REGS`, under `OBSERVE`, in parts of at most
-  `MAX_THREAD_MEM_COPY` bytes: on x86-64 the XSAVE area, on riscv64 the layout the
-  `EXT_REGS_RISCV64_*` offsets of `abi/syscall` give
+  thread](#modifying-the-faulting-thread)). A thread stopped in a fault or upcall delivery delivers
+  it again at its start, its message reporting the fault as taken, and resumes at the written
+  registers only on that delivery's resume ([Delivery, Resume, and Kill](#delivery-resume-and-kill),
+  Stop); a debugger that moves such a thread off its fault, rather than leaving the fault to the
+  thread's handler, binds the fault's class to its own endpoint before the start, receives the
+  redelivered fault there, and replies `FAULT_REPLY_RESUME`. It reads its extended
+  (floating-point, SIMD and vector) state with `SYS_THREAD_READ_EXT_REGS`, under `OBSERVE`, in
+  parts of at most `MAX_THREAD_MEM_COPY` bytes: on x86-64 the XSAVE area, on riscv64 the layout
+  the `EXT_REGS_RISCV64_*` offsets of `abi/syscall` give
   ([syscalls.md](../core/kernel/docs/syscalls.md) § `SYS_THREAD_READ_EXT_REGS` (68)).
 - **Memory.** A debugger reads and writes the memory of the address space a thread executes in with
   `SYS_THREAD_READ_MEM` and `SYS_THREAD_WRITE_MEM`, at most `MAX_THREAD_MEM_COPY` bytes a call, all
@@ -932,8 +951,14 @@ format, the contract the host-side symbolizer reads, in
   stages them, svctest and the GDB stub, debug-authority holders, declare too. init, memmgr, and
   procmgr are not created by procmgr and are never bound. A fault of any of these takes the
   outcome it has with no handler bound, and the kernel's `fault unhandled` and `USERSPACE FAULT`
-  lines are its only report. Any process may declare itself so; the declaration affects the
-  declarer alone and is one-way. The serial and framebuffer drivers do not declare: logd writes
+  lines are its only report. So memmgr lends none of a declared process's chunks to a committed
+  draw, whose restore it would decline with code 11 for the crash service to hold: procmgr marks
+  the process at the declaration, before it unbinds it, and a mark that fails fails the declaration;
+  procmgr marks a restore of a checkpoint that declared it before its entry exists, a failed mark
+  failing the create
+  ([memmgr Memory Pool](../services/memmgr/docs/memory-pool.md#eviction) § Eviction, Lent
+  chunks). Any process may declare itself so; the declaration affects the declarer alone and is
+  one-way. The serial and framebuffer drivers do not declare: logd writes
   every line to each through that sink's own writer thread, and no other thread of logd's, so none
   that serves the crash service's log calls, waits on either driver for longer than
   `SINK_STALL_MS` ([Console Model](console-model.md)). A fault of either reaches the crash

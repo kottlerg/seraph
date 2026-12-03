@@ -174,6 +174,45 @@ pub fn report(
     Ok(())
 }
 
+/// The caller's own charge, from memmgr's `QUERY_MEMORY_USAGE`
+/// (services/memmgr/docs/ipc-interface.md § Label 10).
+#[derive(Clone, Copy)]
+pub struct MemoryUsage
+{
+    /// Pages charged to the caller's budget node (`own_pages`).
+    pub own: u64,
+    /// The pages of [`MemoryUsage::own`] not swapped (`resident_pages`).
+    pub resident: u64,
+    /// The pages of [`MemoryUsage::own`] memmgr evicted (`swapped_pages`).
+    pub swapped: u64,
+}
+
+/// The caller's charge, read from memmgr.
+///
+/// # Errors
+/// A failed call, or a reply other than `SUCCESS`.
+pub fn memory_usage() -> Result<MemoryUsage, String>
+{
+    let memmgr = std::os::seraph::startup_info().memmgr_endpoint;
+    let msg = ipc::IpcMessage::new(ipc::memmgr_labels::QUERY_MEMORY_USAGE);
+    let ipc_buf = std::os::seraph::current_ipc_buf();
+    // SAFETY: ipc_buf is this thread's registered IPC buffer page.
+    let reply = unsafe { ipc::ipc_call(memmgr, &msg, ipc_buf) }
+        .map_err(|e| format!("QUERY_MEMORY_USAGE call failed: error {e}"))?;
+    if reply.label != ipc::memmgr_errors::SUCCESS
+    {
+        return Err(format!(
+            "QUERY_MEMORY_USAGE answered label={:#x}",
+            reply.label
+        ));
+    }
+    Ok(MemoryUsage {
+        own: reply.word(0),
+        resident: reply.word(3),
+        swapped: reply.word(4),
+    })
+}
+
 /// Log the SKIP line of one case of `name`, the case and why it did not run in
 /// `why`.
 pub fn skip(name: &str, why: &str)

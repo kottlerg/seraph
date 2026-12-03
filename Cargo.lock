@@ -487,13 +487,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "klog-expect"
-version = "0.1.5"
-dependencies = [
- "syscall-abi",
-]
-
-[[package]]
 name = "ktest"
 version = "0.1.5"
 dependencies = [
@@ -503,7 +496,6 @@ dependencies = [
  "font",
  "init-protocol",
  "ipc",
- "klog-expect",
  "pmu",
  "process-layout",
  "riscv-step",
@@ -945,6 +937,7 @@ version = "0.1.5"
 dependencies = [
  "death-set",
  "ipc",
+ "logd-codec",
  "namespace-protocol",
  "objsig",
  "process-abi",
@@ -985,6 +978,7 @@ dependencies = [
  "restart-budget",
  "shmem",
  "storage-statement",
+ "svcmgr-defs",
  "svctest-fixtures",
  "syscall",
  "syscall-abi",

@@ -80,23 +80,23 @@ pub use syscall_abi::{
     CAP_INFO_ASPACE_END, CAP_INFO_ASPACE_PT_BUDGET, CAP_INFO_CSPACE_BUDGET,
     CAP_INFO_CSPACE_CAPACITY, CAP_INFO_CSPACE_USED, CAP_INFO_IRQ_MSG_ADDRESS,
     CAP_INFO_IRQ_MSG_DATA, CAP_INFO_MEMORY_AVAILABLE, CAP_INFO_MEMORY_HAS_RETYPE,
-    CAP_INFO_MEMORY_MAPPINGS, CAP_INFO_MEMORY_MAPPINGS_MAX_PAGES, CAP_INFO_MEMORY_PHYS_BASE,
-    CAP_INFO_MEMORY_SIZE, CAP_INFO_SOLE_REFERENCE, CAP_INFO_TAG_RIGHTS, CAP_INFO_THREAD_PLACEMENT,
-    CAP_TAG_ENDPOINT, CAP_TAG_MEMORY, CAP_TAG_NOTIFICATION, EXIT_FAULT_BASE, EXIT_KILLED,
-    EXIT_VOLUNTARY, IPC_REPLY_TRANSFER_FAILED, IRQ_MODE_ACTIVE_LOW, IRQ_MODE_LEVEL, IRQ_MODE_MASK,
-    KLOG_FLAG_TRUNCATED, KLOG_HEADER_BYTES, KLOG_LINE_MAX, KLOG_READ_MAX, KLOG_RECORD_MAX,
-    KLOG_STALL_MS, KernelLogRecord, KernelLogRecords, MAP_EXECUTABLE, MAP_FROM_CAP, MAP_READ,
-    MAP_WRITABLE, MAX_ENTROPY_CONTRIBUTE_LEN, MAX_GETRANDOM_LEN, MAX_HARVEST_PAGES,
-    MSG_REGS_DATA_MAX, RIGHTS_ALL, RIGHTS_AS_CONTROL, RIGHTS_AS_MAP, RIGHTS_AS_READ, RIGHTS_CS_ALL,
-    RIGHTS_CS_DELETE, RIGHTS_CS_DERIVE, RIGHTS_CS_INSERT, RIGHTS_CS_REVOKE,
-    RIGHTS_ENTROPY_CONTRIBUTE, RIGHTS_EP_GRANT, RIGHTS_EP_IDENTIFY, RIGHTS_EP_RECEIVE,
-    RIGHTS_EP_SEND, RIGHTS_EP_SEND_GRANT, RIGHTS_EQ_POST, RIGHTS_EQ_RECV, RIGHTS_IOPORT_USE,
-    RIGHTS_IRQ_MINT, RIGHTS_IRQ_NOTIFY, RIGHTS_KLOG_READ, RIGHTS_MEM_EXECUTE, RIGHTS_MEM_MAP,
-    RIGHTS_MEM_MAP_RW, RIGHTS_MEM_MAP_RX, RIGHTS_MEM_PHYS, RIGHTS_MEM_RETYPE, RIGHTS_MEM_WRITE,
-    RIGHTS_MMIO_MAP, RIGHTS_MMIO_WRITE, RIGHTS_NTF_NOTIFY, RIGHTS_NTF_WAIT, RIGHTS_PMU_CONFIGURE,
-    RIGHTS_SBI_BASE, RIGHTS_SBI_CPPC, RIGHTS_SBI_DBCN, RIGHTS_SBI_RESET, RIGHTS_SBI_SUSPEND,
-    RIGHTS_THREAD, RIGHTS_THREAD_CONTROL, RIGHTS_THREAD_OBSERVE, RIGHTS_THREAD_UPCALL,
-    RIGHTS_WS_MODIFY, RIGHTS_WS_WAIT, WAIT_TRY_ONCE,
+    CAP_INFO_MEMORY_MAPPINGS, CAP_INFO_MEMORY_MAPPINGS_MAX_PAGES, CAP_INFO_MEMORY_NODE,
+    CAP_INFO_MEMORY_PHYS_BASE, CAP_INFO_MEMORY_SIZE, CAP_INFO_SOLE_REFERENCE, CAP_INFO_TAG_RIGHTS,
+    CAP_INFO_THREAD_PLACEMENT, CAP_TAG_ENDPOINT, CAP_TAG_MEMORY, CAP_TAG_NOTIFICATION,
+    EXIT_FAULT_BASE, EXIT_KILLED, EXIT_VOLUNTARY, IPC_REPLY_TRANSFER_FAILED, IRQ_MODE_ACTIVE_LOW,
+    IRQ_MODE_LEVEL, IRQ_MODE_MASK, KLOG_FLAG_TRUNCATED, KLOG_HEADER_BYTES, KLOG_LINE_MAX,
+    KLOG_READ_MAX, KLOG_RECORD_MAX, KLOG_STALL_MS, KernelLogRecord, KernelLogRecords,
+    MAP_EXECUTABLE, MAP_FROM_CAP, MAP_READ, MAP_WRITABLE, MAX_ENTROPY_CONTRIBUTE_LEN,
+    MAX_GETRANDOM_LEN, MAX_HARVEST_PAGES, MSG_REGS_DATA_MAX, RIGHTS_ALL, RIGHTS_AS_CONTROL,
+    RIGHTS_AS_MAP, RIGHTS_AS_READ, RIGHTS_CS_ALL, RIGHTS_CS_DELETE, RIGHTS_CS_DERIVE,
+    RIGHTS_CS_INSERT, RIGHTS_CS_REVOKE, RIGHTS_ENTROPY_CONTRIBUTE, RIGHTS_EP_GRANT,
+    RIGHTS_EP_IDENTIFY, RIGHTS_EP_RECEIVE, RIGHTS_EP_SEND, RIGHTS_EP_SEND_GRANT, RIGHTS_EQ_POST,
+    RIGHTS_EQ_RECV, RIGHTS_IOPORT_USE, RIGHTS_IRQ_MINT, RIGHTS_IRQ_NOTIFY, RIGHTS_KLOG_READ,
+    RIGHTS_MEM_EXECUTE, RIGHTS_MEM_MAP, RIGHTS_MEM_MAP_RW, RIGHTS_MEM_MAP_RX, RIGHTS_MEM_PHYS,
+    RIGHTS_MEM_RETYPE, RIGHTS_MEM_WRITE, RIGHTS_MMIO_MAP, RIGHTS_MMIO_WRITE, RIGHTS_NTF_NOTIFY,
+    RIGHTS_NTF_WAIT, RIGHTS_PMU_CONFIGURE, RIGHTS_SBI_BASE, RIGHTS_SBI_CPPC, RIGHTS_SBI_DBCN,
+    RIGHTS_SBI_RESET, RIGHTS_SBI_SUSPEND, RIGHTS_THREAD, RIGHTS_THREAD_CONTROL,
+    RIGHTS_THREAD_OBSERVE, RIGHTS_THREAD_UPCALL, RIGHTS_WS_MODIFY, RIGHTS_WS_WAIT, WAIT_TRY_ONCE,
 };
 pub use syscall_abi::{
     EXT_REGS_RISCV64_F0_OFFSET, EXT_REGS_RISCV64_FCSR_OFFSET, EXT_REGS_RISCV64_V0_OFFSET,
@@ -1645,20 +1645,22 @@ pub unsafe fn thread_configure_with_tls(
 /// § `SYS_ASPACE_HOLD` (71)). A thread the hold stopped, not one a stop
 /// stopped, is refused with `InvalidArgument`.
 ///
-/// A `Stopped` thread whose fault episode a stop cancelled before any reply
-/// claimed it, or whose handler's claiming reply was `FAULT_REPLY_KILL` (or a
-/// `FAULT_REPLY_FORWARD` of a delivery other than a virtual-memory one, of one
-/// with no exception handler bound, or of the fault of a restartable syscall's
-/// user copy, or a `FAULT_REPLY_REDIRECT` that named no endpoint), is not
-/// resumed: starting it kills it as an unhandled fault, which posts its death
-/// observers and, when the fault is its address space's terminal end (the
-/// first fault or exit of any of its threads), the space's observers, or, for the fault of a restartable syscall's user
-/// copy, fails that syscall with `InvalidAddress` (docs/fault-handling.md
-/// § Delivery, Resume, and Kill). Starting one whose claiming reply was a
-/// `FAULT_REPLY_REDIRECT` that named an endpoint delivers the fault there. An
-/// upcall delivery (`FAULT_KIND_UPCALL`) that a stop cancelled, or
+/// A `Stopped` thread whose fault or upcall delivery a stop cancelled before
+/// any reply claimed it has the delivery made again, under the binding current
+/// then, and takes the outcome its handler's reply gives it ([`thread_stop`]).
+/// A `Stopped` thread whose handler's claiming reply was `FAULT_REPLY_KILL` (or
+/// a `FAULT_REPLY_FORWARD` of a delivery other than a virtual-memory one, of
+/// one with no exception handler bound, or of the fault of a restartable
+/// syscall's user copy, or a `FAULT_REPLY_REDIRECT` that named no endpoint), is
+/// not resumed: starting it kills it as an unhandled fault, which posts its
+/// death observers and, when the fault is its address space's terminal end (the
+/// first fault or exit of any of its threads), the space's observers, or, for
+/// the fault of a restartable syscall's user copy, fails that syscall with
+/// `InvalidAddress` (docs/fault-handling.md § Delivery, Resume, and Kill).
+/// Starting one whose claiming reply was a `FAULT_REPLY_REDIRECT` that named an
+/// endpoint delivers the fault there. An upcall delivery (`FAULT_KIND_UPCALL`)
 /// that the claiming reply declined (`FAULT_REPLY_KILL`, or
-/// `FAULT_REPLY_FORWARD`, a decline for an upcall), drops the upcall instead,
+/// `FAULT_REPLY_FORWARD`, a decline for an upcall) drops the upcall instead,
 /// and the start resumes the thread at its registers (docs/fault-handling.md
 /// § Asynchronous Upcalls).
 ///
@@ -2217,6 +2219,69 @@ pub fn smt_sibling(cpu: u64) -> Result<u64, i64>
             SYS_SYSTEM_INFO,
             syscall_abi::SystemInfoType::SmtSibling as u64,
             cpu,
+        )
+    };
+    if ret < 0 { Err(ret) } else { Ok(ret as u64) }
+}
+
+/// The number of NUMA nodes, at least 1 (`SystemInfoType::NodeCount`).
+///
+/// # Errors
+/// Returns a negative `i64` error code from a kernel that predates the
+/// query.
+#[inline]
+pub fn node_count() -> Result<u64, i64>
+{
+    system_info(syscall_abi::SystemInfoType::NodeCount as u64)
+}
+
+/// The NUMA node of logical CPU `cpu` (`SystemInfoType::CpuNode`).
+///
+/// # Errors
+/// Returns a negative `i64` error code: `InvalidArgument` when `cpu` is at
+/// or past `SystemInfoType::CpuCount`.
+#[expect(
+    clippy::cast_sign_loss,
+    reason = "a non-negative return is the queried value"
+)]
+#[inline]
+pub fn cpu_node(cpu: u64) -> Result<u64, i64>
+{
+    // SAFETY: syscall2 issues raw syscall instruction; arg0 is the CpuNode
+    // discriminant and arg1 the CPU index, which the kernel validates.
+    let ret = unsafe {
+        syscall2(
+            SYS_SYSTEM_INFO,
+            syscall_abi::SystemInfoType::CpuNode as u64,
+            cpu,
+        )
+    };
+    if ret < 0 { Err(ret) } else { Ok(ret as u64) }
+}
+
+/// The relative distance from NUMA node `from` to node `to`
+/// (`SystemInfoType::NodeDistance`): 10 from a node to itself, more between
+/// two.
+///
+/// # Errors
+/// Returns a negative `i64` error code: `InvalidArgument` when a node is at
+/// or past `SystemInfoType::NodeCount`.
+#[expect(
+    clippy::cast_sign_loss,
+    reason = "a non-negative return is the queried value"
+)]
+#[inline]
+pub fn node_distance(from: u64, to: u64) -> Result<u64, i64>
+{
+    // SAFETY: syscall3 issues raw syscall instruction; arg0 is the
+    // NodeDistance discriminant and arg1 and arg2 the nodes, which the kernel
+    // validates.
+    let ret = unsafe {
+        syscall3(
+            SYS_SYSTEM_INFO,
+            syscall_abi::SystemInfoType::NodeDistance as u64,
+            from,
+            to,
         )
     };
     if ret < 0 { Err(ret) } else { Ok(ret as u64) }
@@ -3092,12 +3157,15 @@ pub fn ioport_bind(thread_cap: u64, ioport_cap: u64) -> Result<(), i64>
 /// contract is in `core/kernel/docs/syscalls.md` § `SYS_THREAD_STOP`. A thread may stop
 /// itself (pass its own thread cap).
 ///
-/// If the thread is blocked on a fault, its fault episode is cancelled with a
-/// kill outcome, unless the handler's reply claimed it first, in which case
-/// that reply's outcome is kept; no syscall returns on the target, and the
-/// outcome takes effect at the next [`thread_start`], which kills the thread
-/// on a kill outcome (for the fault of a restartable syscall's user copy,
-/// fails that syscall with `InvalidAddress`), resumes its faulting
+/// If the thread is blocked on a fault, its delivery is cancelled, unless the
+/// handler's reply claimed it first, in which case that reply's outcome is
+/// kept; no syscall returns on the target. A handler that received the
+/// cancelled delivery finds no pending reply, and the next [`thread_start`]
+/// delivers the fault again under the binding current then, so a stop and a
+/// start never kill a thread whose fault a handler would have resolved. A
+/// kept outcome takes effect at the next [`thread_start`], which kills the
+/// thread on `FAULT_REPLY_KILL` (for the fault of a restartable syscall's
+/// user copy, fails that syscall with `InvalidAddress`), resumes its faulting
 /// instruction on `FAULT_REPLY_RESUME`, and on `FAULT_REPLY_FORWARD` delivers
 /// the fault through the thread's exception-class handler when the reply
 /// answered the virtual-memory class's delivery of a fault other than a kernel
@@ -3105,12 +3173,13 @@ pub fn ioport_bind(thread_cap: u64, ioport_cap: u64) -> Result<(), i64>
 /// outcome; on `FAULT_REPLY_REDIRECT` it delivers the fault to the endpoint
 /// the reply named, or takes the kill outcome when it named none, as
 /// [`thread_start`] says (docs/fault-handling.md § Delivery, Resume, and
-/// Kill). A thread blocked in an upcall delivery is never killed: the upcall
-/// is settled or dropped and the start resumes the thread at its registers,
-/// except after a `FAULT_REPLY_REDIRECT` that named an endpoint, when the
-/// start delivers the upcall there and the thread stays fault-blocked until
-/// that endpoint's reply disposes of it (docs/fault-handling.md
-/// § Asynchronous Upcalls).
+/// Kill). A thread blocked in an upcall delivery is never killed: a stop
+/// before any reply makes the start deliver the upcall again, and otherwise
+/// the upcall is settled or dropped and the start resumes the thread at its
+/// registers, except after a `FAULT_REPLY_REDIRECT` that named an endpoint,
+/// when the start delivers the upcall there and the thread stays
+/// fault-blocked until that endpoint's reply disposes of it
+/// (docs/fault-handling.md § Asynchronous Upcalls).
 ///
 /// If the thread is running on another CPU, the call returns once that CPU
 /// has descheduled it and published its register save, or once an object
@@ -4217,10 +4286,11 @@ pub fn thread_bind_notification(
 ///   passes its capability and headroom checks while the fault reply is
 ///   pending.
 ///
-/// A stop of the faulting thread defers the terminal fault: it cancels the
-/// episode before any reply claims it, or keeps a claimed `KILL`, and the
-/// fault takes effect, and is posted, only if the thread is started again
-/// (docs/fault-handling.md § Delivery, Resume, and Kill). The fault of a
+/// A stop of the faulting thread after a `KILL` reply claimed the fault
+/// defers the terminal fault, which takes effect, and is posted, only if the
+/// thread is started again; a stop before any reply cancels the delivery,
+/// and the start delivers the fault again (docs/fault-handling.md
+/// § Delivery, Resume, and Kill). The fault of a
 /// restartable syscall's copy of a user buffer is never terminal: in each of
 /// these cases it fails that syscall with `InvalidAddress` and posts nothing
 /// (docs/fault-handling.md § Kernel Copies).

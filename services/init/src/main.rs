@@ -178,8 +178,7 @@ fn keep_send_rights(ep: u64, rights: u64) -> u64
     };
     if syscall::cap_delete(ep).is_err()
     {
-        // log-lint: allow(sender-name) init's UART path before init-logd adds no sender name
-        logging::log("init: cannot delete a server endpoint's full-rights cap");
+        logging::log("cannot delete a server endpoint's full-rights cap");
     }
     kept
 }

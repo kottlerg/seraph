@@ -161,7 +161,9 @@ std::os::seraph::log!(...);
 ```
 
 An allow that suppresses nothing, names no property the lint knows, or gives no reason is a finding
-too.
+too. A log function the list above does not name is not read: ktest's `log`, `log_u64` and
+`log_args` are read only where `core/ktest/src/main.rs`, which defines `log`, calls `log` by its
+bare name.
 
 Cargo judges each unit of the build current by the checksums of the files rustc read for it, not
 by their modification times (`.cargo/config.toml`), so a checkout, a cache restore or a `touch`

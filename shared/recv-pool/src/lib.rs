@@ -124,9 +124,9 @@ struct Shared<H>
 /// spawned thread's start in the runtime can wait on procmgr (its thread
 /// registration, `runtime/ruststd/README.md` § Thread registration), and
 /// [`Self::spawn`] returns only once every worker it spawned has started
-/// running its code. So a service that procmgr may be waiting on (logd, which
-/// serves procmgr's log calls) spawns its workers while something else still
-/// serves the endpoint, and opens the gate when it takes the endpoint over.
+/// running its code. So a service that procmgr may be waiting on spawns its
+/// workers while something else still serves the endpoint, and opens the gate
+/// when it takes the endpoint over.
 ///
 /// The worker count is a concurrency setting of the service. It bounds no
 /// capacity: callers beyond it queue on the endpoint.

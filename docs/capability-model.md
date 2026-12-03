@@ -213,7 +213,9 @@ full rights let the caps donate into memmgr's pool as general RAM at init's
 reap. Only firmware-table Memory caps (ACPI regions, RSDP, DTB)
 mint with `Map` alone — mappable references to fixed-purpose memory that
 cannot be consumed for kernel-object creation, whose physical bases init's
-`InitInfo` descriptors already carry.
+`InitInfo` descriptors already carry — and the persistent-store Memory cap with `Map | Write`:
+memory that keeps its bytes across a warm reset, mapped write-through and never retyped or
+pooled.
 
 memmgr strips `Phys` from every grant except to devmgr and the IOMMU drivers, the
 processes that program devices with physical addresses
@@ -1115,6 +1117,9 @@ The kernel mints these during Phases 7–9 of
 - Map-only Memory capabilities over each `AcpiReclaimable` memory-map region, the page
   holding `BootInfo.acpi_rsdp`, and the `BootInfo.device_tree` blob, allowing userspace
   to parse ACPI or Device Tree data
+- One Memory capability (Map | Write) over the persistent-store region, when the boot has one
+  (`InitInfo.pstore_memory_cap`; [core/boot/docs/boot-flow.md](../core/boot/docs/boot-flow.md)
+  § Persistent store); every mapping of its frames is write-through
 - One root IoPort capability covering the full 64K I/O port space (x86-64 only)
 - One SbiControl capability (RISC-V only) carrying every sanctioned SBI right
 - One SchedControl capability spanning the full userspace priority range `[1, PRIORITY_MAX]`

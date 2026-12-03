@@ -62,6 +62,10 @@ A machine's floor above the store's is fatal (`BootError::FloorAboveStore`), and
 malformed variable (`BootError::FloorMalformed`), before any object is loaded; a read the
 firmware fails is one warning, and the boot runs on the store's floor.
 
+Next, before any other allocation of the boot but the buffer of the entry memory-map snapshot,
+the bootloader reserves the persistent-store region (§ Persistent store below), unless the
+`\EFI\seraph\nopstore` knob is present.
+
 Detail: [uefi-environment.md](uefi-environment.md)
 
 ### Step 2: Load Bootstrap Bundle
@@ -133,19 +137,33 @@ Detail: [elf-loading.md](elf-loading.md)
 
 ### Step 4: Parse Bundle (Init ELF + Boot Modules)
 
-The bootloader walks the bundle header from step 2 twice. The first walk verifies every
-entry against the trust store under its entry name, `init` as init, an entry under `/config/`
-but a platform table (`bundle::is_configuration`) as configuration, and every other entry, the
-tables included, as a boot module
-([docs/signing.md](../../../docs/signing.md) § Which Stage Verifies What), before any entry is
-parsed or exposed; a refusal is fatal (`BootError::SignatureRefused`, naming the entry), and so
-is an entry named `trust-store` (`BootError::InvalidBundle`), a name the bootloader reserves,
-an entry whose body starts before the page boundary after the previous entry's body
-(`BootError::InvalidBundle`; bodies are in header order, no two on one page,
-[bundle.rs](../../../abi/boot-protocol/src/bundle.rs)), and a bundle with no boot-time policy
-entry `/config/boot/policy.conf` (`bundle::POLICY_ENTRY_NAME`) or with two
-(`BootError::InvalidBundle`;
-[docs/signing.md](../../../docs/signing.md) § Configuration). The second walk produces both
+The bootloader walks the bundle header from step 2 twice. The first walk (`verify_bundle`)
+checks the bundle against its signed index and verifies every entry before any entry is parsed or
+exposed, in the strict order [docs/signing.md](../../../docs/signing.md) § Which Stage Verifies
+What sets, each step only once the one before it has passed:
+
+1. The header alone (`bundle_index_entry`): at most `MAX_BOOT_MODULES + 1` entries; each body
+   starting at or past the page boundary after the previous entry's body (bodies are in header
+   order, no two on one page, [bundle.rs](../../../abi/boot-protocol/src/bundle.rs)); every name
+   `init` or an install path, so none is `trust-store`, a name the bootloader reserves; no name
+   twice; and the index entry `/config/boot/bundle.index` (`bundle::INDEX_ENTRY_NAME`) among them.
+   A failure is `BootError::InvalidBundle`.
+2. The index, verified in the configuration role under its name; only then is its verified body
+   parsed (`objsig::index`, `Names::Bundle`), a body that does not parse being
+   `BootError::InvalidBundle`.
+3. The set, on names alone (`bundle_set_matches`): every entry but the index named by the index,
+   every name of the index an entry's, and the index not naming itself. No other entry is verified
+   before the set matches.
+4. Each other entry, verified under its entry name, `init` as init, an entry under `/config/` but
+   a platform table (`bundle::is_configuration`) as configuration, and every other entry, the
+   tables included, as a boot module, its body's SHA-512 compared with its index line; and a
+   boot-time policy entry `/config/boot/policy.conf` (`bundle::POLICY_ENTRY_NAME`) among them
+   ([docs/signing.md](../../../docs/signing.md) § Configuration), its absence being
+   `BootError::InvalidBundle`.
+
+A refusal is fatal: `BootError::SignatureRefused` for an object the verifier refuses, and
+`BootError::BundleIndex` for an entry the index does not name, a name of the index the bundle
+lacks, or a body other than its line's, each naming the entry. The second walk produces both
 [`InitImage`](../../../abi/boot-protocol/src/lib.rs) and the `BootModule[]` array.
 
 **Init** is the bundle entry whose name (NUL-trimmed) equals
@@ -158,7 +176,8 @@ and file data copied in. The resulting `InitImage` is stored in
 `BootInfo.init_image`. Exactly one bundle entry MUST carry this name;
 zero or two is `BootError::InvalidBundle`.
 
-**Boot modules** are every *other* bundle entry. For each one the bootloader synthesises a
+**Boot modules** are every bundle entry but `init` and the index, which no stage after the
+bootloader reads. For each one the bootloader synthesises a
 `BootModule { name, physical_base: bundle_phys + entry.offset, size }` record directly, `size` being
 the whole signed object, its trailer included — there is no per-module allocation or copy because
 the bundle bodies are already 4096-byte aligned within the bundle allocation. At most
@@ -378,7 +397,7 @@ this donated page after consuming them. The `version` field is set to
 | `kernel_virtual_base` | KASLR-biased kernel image virtual base (link base + slide from step 5d) |
 | `kernel_size` | Total span of kernel ELF LOAD segments from step 3 |
 | `init_image` | Pre-parsed init ELF segments and entry point from step 4 |
-| `modules` | Name, physical base, and size of each non-`init` bundle entry from step 4, at most `MAX_BOOT_MODULES - 1` (`MAX_BOOT_MODULES` is 85; a larger bundle fails step 4 by name), in an array step 6 allocates at the bundle's size, then the `trust-store` module step 4 allocated; never empty |
+| `modules` | Name, physical base, and size of each bundle entry but `init` and the index from step 4, at most `MAX_BOOT_MODULES - 1` (`MAX_BOOT_MODULES` is 85; a larger bundle fails step 4 by name), in an array step 6 allocates at the bundle's size, then the `trust-store` module step 4 allocated; never empty |
 | `framebuffer` | GOP framebuffer from step 1 (zeroed if GOP is absent) |
 | `boot_device` | Boot device record from step 1: the ESP's GPT descriptor (partition number, first block, size in blocks, partition GUID) and its controller's PCI location, each flagged present or all zero |
 | `acpi_rsdp` | Physical address of ACPI RSDP from step 5; zero if GUID absent |
@@ -390,12 +409,13 @@ this donated page after consuming them. The `version` field is set to
 | `cpu_ids` | Physical address of the per-CPU hardware identifiers, `cpu_count` `u32`s in pages of their own allocated in step 5; `cpu_ids[0] == bsp_id` |
 | `numa` | `NumaInfo` from step 5: the node count, the range count, and the physical addresses of the per-CPU node array (`cpu_count` `u32`s parallel to `cpu_ids`), the RAM ranges (`NumaRange` `{base, size, node}`: page-aligned, ascending, non-overlapping, adjacent ranges of one node joined) and the `node_count` squared distance bytes (row-major; zero when the firmware gave none), all in pages of their own. All zero (`NumaInfo::NONE`) names no topology: the kernel takes one node. The kernel checks and copies the block at Phase 4 ([initialization.md § Phase 4](../../kernel/docs/initialization.md)). |
 | `ap_trampoline_page` | 4 KiB physical frame for AP startup code. x86-64: below 1 MiB (SIPI vector constraint). RISC-V: any 4 KiB page (SBI HSM has no placement constraint). Zero if allocation failed; the kernel then halts at Phase 8 when more than one CPU is listed ([initialization.md § Phase 8](../../kernel/docs/initialization.md)). |
-| `reclaim_ranges` | `ReclaimSlice` over a dedicated 4 KiB scratch page recording bootloader pages the kernel reclaims into the cap surface. Populated from `BootAllocations` (`BootInfo` page, module descriptor array, memory-map entry array, MMIO aperture array, the named and heuristic aperture-seed buffers, the reclaim-array page itself, the AP trampoline page), the CPU-id and NUMA pages from step 5, the raw UEFI memory-map buffer from step 7 (zeroed after its last read here), the buffer of the memory map `efi_main` took at entry, which bounds every firmware-table read (zeroed after the VMGENID scan, its last reader), `page_table.reclaim_spans()` (the bootloader's page-table frame pool as one range, and on x86-64 the LA57 toggle page when one is installed), and per-gap carve-outs over the bundle allocation — the header + entry table + leading pad, the init ELF source body (no longer needed after `load_init` copied segments out), and any inter-module or trailing slack pages. Module bodies, and the `trust-store` module's pages outside the bundle, are skipped here because `cap::mint_module_memory_caps` already mints Memory caps over them; pushing them again would double-register pages in the buddy ledger. Each `ReclaimRange` carries a `flags: u32`; bit 0 (`RECLAIM_FLAG_LATE`) marks the AP trampoline entry so the kernel defers minting it until the post-SMP-bringup late-reclaim pass. All other entries are minted by `cap::mint_reclaim_memory_caps`, which `cap::init_capability_system` calls in Phase 7 after `populate_cspace` returns ([initialization.md § Phase 7](../../kernel/docs/initialization.md#phase-7-capability-system)). |
+| `reclaim_ranges` | `ReclaimSlice` over a dedicated 4 KiB scratch page recording bootloader pages the kernel reclaims into the cap surface. Populated from `BootAllocations` (`BootInfo` page, module descriptor array, memory-map entry array, MMIO aperture array, the named and heuristic aperture-seed buffers, the reclaim-array page itself, the AP trampoline page), the CPU-id and NUMA pages from step 5, the raw UEFI memory-map buffer from step 7 (zeroed after its last read here), the buffer of the memory map `efi_main` took at entry, which bounds every firmware-table read (zeroed after the VMGENID scan, its last reader), `page_table.reclaim_spans()` (the bootloader's page-table frame pool as one range, and on x86-64 the LA57 toggle page when one is installed), and per-gap carve-outs over the bundle allocation — the header + entry table + leading pad, the init ELF source body (no longer needed after `load_init` copied segments out), the bundle's index body (read only by step 4's verification), and any inter-module or trailing slack pages. Module bodies, and the `trust-store` module's pages outside the bundle, are skipped here because `cap::mint_module_memory_caps` already mints Memory caps over them; pushing them again would double-register pages in the buddy ledger. Each `ReclaimRange` carries a `flags: u32`; bit 0 (`RECLAIM_FLAG_LATE`) marks the AP trampoline entry so the kernel defers minting it until the post-SMP-bringup late-reclaim pass. All other entries are minted by `cap::mint_reclaim_memory_caps`, which `cap::init_capability_system` calls in Phase 7 after `populate_cspace` returns ([initialization.md § Phase 7](../../kernel/docs/initialization.md#phase-7-capability-system)). |
 | `boot_entropy_seed` | Conditioned entropy seed for the pool, drawn from `EFI_RNG_PROTOCOL` (or a DTB `/chosen/rng-seed` fallback) in step 5c; valid for `boot_entropy_len` bytes, remainder zero. Absorbed into the kernel entropy pool at Phase 5 ([entropy.md](../../kernel/docs/entropy.md)). The separate KASLR entropy words never appear in `BootInfo`. |
 | `boot_entropy_len` | Valid leading byte count of `boot_entropy_seed`; zero when neither source yields a seed, in which case the kernel seeds from its remaining sources. |
 | `vmgenid_paddr` | Physical address of the 16-byte ACPI VMGENID GUID (QEMU VMGENID SSDT scan in step 9, run wherever an RSDP is present; only x86-64 QEMU wires the device today; see [firmware-parsing.md](firmware-parsing.md)); zero when absent. |
 | `direct_map_base` | KASLR-chosen direct-map virtual base — a 1 GiB-aligned base at or above the paging mode's kernel-half floor, chosen in step 9 from the KASLR entropy and the final memory map. A KASLR secret; the kernel scrubs it at Phase 5, after its Phase-3 consumers have run. |
 | `kaslr_flags` | `KASLR_*` status bits: which layout dimensions were randomized, the entropy source, and any skip reason (knob / window-limited); `KASLR_IMAGE_RANDOMIZED` marks a slide drawn from entropy whichever slot it selected, so an `ET_EXEC` image with entropy carries its source bits with that bit clear. Zero means an entirely un-randomized layout. |
+| `pstore` | The persistent-store region reserved in step 1 (§ Persistent store): its physical base, `PSTORE_REGION_BYTES`, and `PSTORE_FRESH` when it was placed at a base no earlier boot recorded; all zero when none was reserved |
 
 All arrays pointed to by `BootInfo` fields reside in bootloader `EfiLoaderData`
 allocations, which the translated memory map marks as `Loaded`, ensuring they survive
@@ -428,6 +448,59 @@ chooses to reclaim it ([memory-map.md](memory-map.md)).
 Slices within `BootInfo` (`memory_map`, `modules`, `mmio_apertures`, `reclaim_ranges`) point to
 separately allocated physical regions. These regions must also remain readable until
 the kernel has consumed them.
+
+---
+
+## Persistent store
+
+The persistent-store region is `PSTORE_REGION_BYTES` (64 KiB) of RAM that the bootloader
+reserves at the same physical base on every boot, so that what one boot writes there can be read
+by the next after a warm reset, which leaves RAM as it was. The kernel owns its first page, a
+header holding a boot count; the rest is for the system log's previous-boot record
+([initialization.md § Phase 7](../../kernel/docs/initialization.md#phase-7-capability-system)).
+The bootloader never writes the region's bytes.
+
+The base is remembered in the UEFI variable `SeraphPstore` under the Seraph vendor GUID: eight
+bytes, the base little-endian, with exactly the attributes non-volatile and boot-services access
+([uefi-environment.md](uefi-environment.md) § Variable Services). Without runtime access, no
+operating system can set it. `pstore::reserve` runs before any other allocation of the boot but
+one: the buffer of the memory-map snapshot that `efi_main` takes at entry
+([firmware-parsing.md](firmware-parsing.md) § Table Bounds), which the firmware places
+(`AllocateAnyPages`). That buffer is the only allocation of the boot that can hold the base an
+earlier boot recorded, and only a base the `AllocateAnyPages` fallback below chose, in which case
+the region is placed afresh. The reservation runs as follows:
+
+1. It reads the variable. Another length, other attributes, or a base that is zero, not
+   page-aligned, or wraps the address space is ignored and later overwritten.
+2. With a recorded base, it asks the firmware for the region at that base
+   (`AllocatePages(AllocateAddress)`, `EfiLoaderData`). When the firmware gives it, the region
+   is kept, and nothing is written.
+3. Otherwise it places the region afresh, records the new base in the variable, and reports the
+   region fresh (`PSTORE_FRESH`): no earlier boot's bytes are in it, and the kernel zeroes it.
+   It reads the firmware's memory map, takes the largest run of conventional memory, and asks
+   for the region 64 MiB above the run's base (`pstore::PLACEMENT_OFFSET`), or at the run's
+   middle in a run under 128 MiB, rounded down to a multiple of 64 KiB (`pstore::placement`,
+   `AllocateAddress`); when the firmware refuses that, it reserves the region anywhere
+   (`AllocateAnyPages`). Firmware takes its own pages from the ends of free memory, EDK2
+   top-down from the top of the highest run and at fixed addresses low in RAM, and a page it takes
+   and frees on a later boot, before the bootloader runs, does not keep its bytes (OVMF overwrites
+   it on every boot at the top, where `AllocateAnyPages` puts the region). The offset keeps the
+   region clear of both ends, and keeps the rest of the run above it in one piece, the largest
+   piece of RAM the kernel hands out
+   ([initialization.md § Phase 7](../../kernel/docs/initialization.md#phase-7-capability-system)),
+   which a region in the run's middle would halve.
+4. When the firmware gives no pages, or refuses the variable write, the boot has no region: the
+   pages of a refused write are freed, since the next boot could not find them. Neither stops the
+   boot.
+
+Each outcome is one console line under the `pstore:` topic. The size never comes from the
+variable. The region is `EfiLoaderData`, so the memory map reports it as `Loaded`, and the kernel
+keeps it out of the RAM it hands out ([memory-map.md](memory-map.md)).
+
+The presence-only knob `\EFI\seraph\nopstore` (staged by `cargo xtask mkdisk --knob nopstore`)
+switches the reservation off: no variable is read or written, an existing one is left as it is,
+`BootInfo.pstore` is all zero, and the system runs with no region. The knob is unsigned, so whoever
+can write the ESP can switch the region off; that costs a diagnostic, not a protection.
 
 ---
 

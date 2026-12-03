@@ -488,7 +488,7 @@ boots ktest, which runs no svcmgr to launch the stub.
 | `--require` | (none) | A regex a line of the log must match for the run to pass; repeatable, each must match a line. A run whose `--pass` matched but whose log has no line matching one of them is `FAIL`, its reason naming the pattern |
 | `--crash-reports` | (none) | Check the crash service's report blocks in each passing run's log: every block must be complete and hold the fields its kind, thread, and status require, read with `shared/crash-report`, the crate crashd emits them with ([services/crashd/docs/block-format.md](../services/crashd/docs/block-format.md)). `reports` also requires one `vm` and one `exception` block of the `crashme` fixture's main thread and one `exception` block of a `spawned` thread (its `worker` mode), found through the badge logd's `reclaim:` line names it by, each complete, its walk starting at its instruction pointer, matched by the kernel's `handler declined, reason=0x<id>` line, and carrying the stack pointer the kernel's `USERSPACE FAULT` register dump of that line's thread prints, so the block read the thread the kernel killed; the `vm` block's `addr` must also be the faulting address that dump prints (`cr2` on x86_64, `stval` on riscv64). `none` requires no block at all. A run whose check fails is `FAIL`, its reason the check's; a `QEMU-CRASH` run is not checked. CI's svctest boot passes `reports`, its `crash-endpoint` svctest boot and its usertest boot `none`; the model is in [docs/testing.md](../docs/testing.md) § Crash reports |
 | `--whole-lines` | (none) | Check the console in each passing run's log between the lines `<TAG> begin` and `<TAG> end ...`: every line there is one console line, and each sender's numbered lines arrive whole, in order, none missing. Repeatable: each tag's window is checked. A run whose check fails is `FAIL`, its reason the check's, naming the tag; a `QEMU-CRASH` run is not checked. CI's svctest boot passes `--whole-lines whole-lines --whole-lines serial-burst --whole-lines log-flood`, the tags svctest's `console_whole_lines`, `serial_transmit` and `logd_flood` phases log ([services/svctest/README.md](../services/svctest/README.md); the console is in [docs/console-model.md](../docs/console-model.md)) |
-| `--fail-grace-secs` | `10` | After the first `--fail` match, or the first death line of rule 2 below, wait this many seconds (bounded by `--timeout`) before SIGKILL, so the trailing fault dump still lands in the log. A crashed run thus aborts ~grace seconds after the first match instead of idling to `--timeout` |
+| `--fail-grace-secs` | `10` | After the first `--fail` match, the first death line of rule 2 below, or the first refusal line of rule 3, wait this many seconds (bounded by `--timeout`) before SIGKILL, so the trailing fault dump still lands in the log. A crashed run thus aborts ~grace seconds after the first match instead of idling to `--timeout` |
 | `--hold-on-hang` | off | On a hard-timeout `HANG` (no `--fail` match), do not kill QEMU: print the attach instructions and block until the instance is terminated externally, preserving the wedged guest for a debugger. Pair with `--debug-listen`. Requires `--parallel 1` |
 | `--ktest-only-ok` | off | Accept an image whose ktest a focused build made (`build --ktest-only`), as the image's pack recorded it in `sysroot/.image-harness`, whatever ktest a later build installed: without it `--runs` refuses such an image, since a focused boot validates nothing, and with it the default `--pass` is the focused run's marker. Refused for an image that boots no focused ktest |
 | `--save-logs` | off | Also copy every run's log, whatever its outcome, to `DIR/<arch>-<cpus>cpu-<run>.log`, with a trailer line `[run] arch=<a> cpus=<n> accel=<kvm\|tcg\|...> icount=<on\|off> run=<r> outcome=<STATUS> wall_s=<secs> clocksource=<name>` appended, `clocksource` being the host kernel's clocksource as the run ended (`/sys/devices/system/clocksource/clocksource0/current_clocksource`, `unknown` on a host that reports none). DIR is created if absent and never purged, and a file of the same name is overwritten. The copies are what `ktest-timing`, `bench-check` and `bench-baseline` read |
@@ -538,17 +538,29 @@ an earlier one left under `target/xtask/run/`, so the preserved files are its ow
    pass marker, the harness's own exit after a `SHUTDOWN` that pwrmgr answered, changes nothing,
    and a marker a restarted instance logs after the death does not make the run a `PASS`. ktest
    has no supervisor to log its death: a fault of its own thread stays a `HANG`
-3. `--pass` regex matches → `PASS` (even if QEMU was watchdog-killed,
+3. svcmgr's report of a file of one of its configuration directories, `/config/svcmgr/services/`
+   (the recipes) and `/config/devmgr/classes/` (devmgr's class files), or of a directory's index,
+   that it did not apply: a `[svcmgr]` line at `WARN` or a more severe level whose text names a
+   path of one of them, anywhere in the log → `FAIL`, its reason naming the line. svcmgr logs each
+   such file it refuses, cannot parse, does not read or drops, and a pass that applies no file of a
+   directory, on such a line
+   ([services/svcmgr/docs/service-definitions.md](../services/svcmgr/docs/service-definitions.md)
+   § Reconciliation and § Device class files), and the boot runs on without what the file
+   configures, so a pass marker before or after the line does not make the run a `PASS`. A live
+   match arms the `--fail-grace-secs` kill as rule 1's does. The check is always on: `--fail`
+   does not replace it. The `signing` case, whose boots refuse such files on purpose, boots
+   through its own judge, not `run`
+4. `--pass` regex matches → `PASS` (even if QEMU was watchdog-killed,
    which is the normal case for kernels that idle after success), unless a `--require` pattern
    matches no line of the log or the `--crash-reports` or `--whole-lines` check fails → `FAIL`, its
    reason naming the pattern or the defect
-4. init-logd's last line, `handover complete; init-logd thread exiting`, with no userspace line
+5. init-logd's last line, `handover complete; init-logd thread exiting`, with no userspace line
    (`[<seconds>] LEVEL  [<name>] ...`) after it → `FAIL`, its reason naming the lost console:
    real-logd, which owns the console from the handover on, wrote nothing to it. A run with nothing
    at all after that line, as one the watchdog cut off there, is not judged by it, nor is a run
-   killed by SIGSEGV or SIGABRT (rule 7), nor a boot with no handover (ktest)
-5. Watchdog timeout → `HANG`
-6. Exit code 0 with no marker → `RESET` when the reason of QEMU's QMP `SHUTDOWN` event is
+   killed by SIGSEGV or SIGABRT (rule 8), nor a boot with no handover (ktest)
+6. Watchdog timeout → `HANG`
+7. Exit code 0 with no marker → `RESET` when the reason of QEMU's QMP `SHUTDOWN` event is
    `guest-reset`: the guest reset the machine (a triple fault, or a reset it asked for), which
    `-no-reboot` turns into an exit as a power-off is. Each run serves QEMU a QMP socket that QEMU
    waits on before it runs the guest, so no event comes before the run's watcher has connected.
@@ -556,7 +568,7 @@ an earlier one left under `target/xtask/run/`, so the preserved files are its ow
    after it connected reads no reason and is `OK` too, with a warning naming the error: there the
    two cannot be told apart. A watcher that cannot connect leaves the guest unstarted, so the run
    is a `HANG`, with the same warning. `RESET` fails the set as `OK` does
-7. Killed by SIGSEGV/SIGABRT with no marker → `QEMU-CRASH` — the host emulator
+8. Killed by SIGSEGV/SIGABRT with no marker → `QEMU-CRASH` — the host emulator
    crashed. Tallied in the summary and preserved as `QEMU-CRASH-<run>.log`. Beside a `PASS` it
    does not fail the set, as an infrastructure flake (the recurring case is the QEMU 8.2.x
    multi-threaded-TCG segfault,
@@ -564,7 +576,7 @@ an earlier one left under `target/xtask/run/`, so the preserved files are its ow
    `PASS` fails whatever its `QEMU-CRASH` count, so a `--runs 1` boot that crashes QEMU exits
    non-zero, since QEMU also aborts on assertions in its device models that a guest can trigger.
    SIGKILL is excluded (the `--timeout` kill, or an OOM).
-8. Other exit code → `ERR rc=<n>` (a signal death is reported as `128 + signum`,
+9. Other exit code → `ERR rc=<n>` (a signal death is reported as `128 + signum`,
    e.g. `139` for SIGSEGV)
 
 ---
@@ -606,18 +618,20 @@ path: `/config/bundle/init.x86_64.list` or `init.riscv64.list` for `init`, and
 `/config/bundle/ktest.list` for `ktest`, installed from
 [`rootfs/config/bundle/`](../rootfs/config/bundle/). A list holds one `init <path>` line, naming the
 object of the bundle's `init` slot, and one install path per line for every other entry; `#` starts
-a comment. A harness has either one list for every architecture or one per architecture, never
-both. The bootloader and init address entries by name, so order is not significant. `init`'s
-bundle holds 10 entries: `init`, the 6 boot modules, the IOMMU driver of the architecture's
+a comment. A harness has either one list for every architecture or one per architecture, never both.
+The bootloader and init address entries by name, so order is not significant. The compose appends
+one entry no list names, the bundle's signed index `/config/boot/bundle.index`, as its last entry
+([docs/signing.md](../docs/signing.md) § Which Stage Verifies What); the counts below leave it out.
+`init`'s bundle holds 10 entries: `init`, the 6 boot modules, the IOMMU driver of the architecture's
 family (`iommu-vtd` on x86-64, `iommu-riscv` on riscv64), the log-level configuration
-`/config/init/log-levels.conf`, installed from the repository's `services/init/log-levels.conf`,
-or from the file `--log-levels` names, and the boot-time policy `/config/boot/policy.conf`, which
-every bundle carries ([docs/signing.md](../docs/signing.md) § Configuration). The log-level
-configuration names the log level of each service init spawns
+`/config/init/log-levels.conf`, installed from the repository's `services/init/log-levels.conf`, or
+from the file `--log-levels` names, and the boot-time policy `/config/boot/policy.conf`, which every
+bundle carries ([docs/signing.md](../docs/signing.md) § Configuration). The log-level configuration
+names the log level of each service init spawns
 ([services/init/docs/bootstrap.md](../services/init/docs/bootstrap.md) § Log levels); an edit to it
 takes effect at the next `mkdisk` or `build`, with no rebuild of a component, as does an edit to a
-list. `ktest`'s bundle holds 2 entries: `ktest` as its `init` entry and the boot-time
-policy, which ktest does not read; ktest is monolithic and does not spawn userspace.
+list. `ktest`'s bundle holds 2 entries: `ktest` as its `init` entry and the boot-time policy, which
+ktest does not read; ktest is monolithic and does not spawn userspace.
 
 `disk.img` carries four GPT partitions: the EFI System Partition
 (from `sysroot/esp/`), the arch-specific Seraph root (from `sysroot/`,
@@ -680,19 +694,19 @@ It then makes the check every pack makes of the ESP it composes (`src/esp.rs`), 
 time ([docs/boot-media.md](../docs/boot-media.md) § The ESP): the bootloader at both of its paths
 equals `/boot/boot.efi`, the kernel `/boot/kernel`, and each entry of the bundle the installed file
 its bundle list names, the lists read from the root partition's `/config/bundle/` and the harness
-chosen by the bundle's entries; the bundle holds every entry its list names and no other; and the
-ESP holds no other file than an empty presence-only knob in `\EFI\seraph\` or a trust request at
-`\EFI\seraph\trust-request`. The architecture is the root partition's type. For the kernel layer's
-image, whose root partition holds nothing, the installed files and the lists are the sysroot's, and
-the ktest bundle's list must name only files of the kernel layer. It fails naming every object that
-differs, is missing, or copies a file that is not installed. A pack that writes substitutes in place
-of installed files, as the `signing` case's refusal images do, skips the ESP check, since its ESP is
-by design no copy of the installed files. The check adds about half a second to a pack at 512-byte
-blocks, and under a second at 4096.
+chosen by the bundle's entries; the bundle holds every entry its list names, and its index, and no
+other; and the ESP holds no other file than an empty presence-only knob in `\EFI\seraph\` or a trust
+request at `\EFI\seraph\trust-request`. The architecture is the root partition's type. For the
+kernel layer's image, whose root partition holds nothing, the installed files and the lists are the
+sysroot's, and the ktest bundle's list must name only files of the kernel layer. It fails naming
+every object that differs, is missing, or copies a file that is not installed. A pack that writes
+substitutes in place of installed files, as the `signing` case's refusal images do, skips the ESP
+check, since its ESP is by design no copy of the installed files. The check adds about half a second
+to a pack at 512-byte blocks, and under a second at 4096.
 
 ```
 cargo xtask mkdisk [--arch x86_64|riscv64] [--repack-only] [--harness init|ktest] \
-    [--svctest ci|burn-in|none|crash-endpoint | --ubench] [--knob nokaslr|mapredo]... \
+    [--svctest ci|burn-in|none|crash-endpoint | --ubench] [--knob nokaslr|mapredo|nopstore]... \
     [--log-levels FILE] \
     [--block-size 512|4096] [--split-data]
 ```
@@ -704,7 +718,7 @@ cargo xtask mkdisk [--arch x86_64|riscv64] [--repack-only] [--harness init|ktest
 | `--harness` | the recorded one | Record the harness whose bundle this and every later pack composes: `init` for the regular userspace init, `ktest` for the kernel-test harness |
 | `--svctest` | none | Stage the svctest boot with a fixture set, on the services layer (below): svctest's recipe, sessiond's test recipe and the set's fixture recipes copied from `config/svcmgr/tests/` into `config/svcmgr/services/`, every other fixture's recipe removed from it, oomd's and logdisk's test recipes copied over the default ones, crashd's test recipe copied over the default one (no crashd at all for `crash-endpoint`), the test class files of `config/devmgr/tests/` copied into `config/devmgr/classes/`, and the set's record written into the staged recipe's `env` line as `SVCTEST_FIXTURES` (with `SVCTEST_PHASES` for a set that selects phases); `ci` stages every fixture, as the canonical svctest cells do, `burn-in` `memhog`, `reserve-creator` and `stopsrc`, as the burn-in cell does, `none` no fixture, and `crash-endpoint` no fixture and no crashd, with svctest running only its startup phases, `svctest_fixtures` and `crash_endpoint`; refused when a recipe the set needs is missing ([docs/testing.md](../docs/testing.md#gating) § Gating, svctest fixture sets) |
 | `--ubench` | `false` | Stage the ubench boot on the services layer, as `--svctest` stages svctest's: ubench's recipe copied from `config/svcmgr/tests/` into `config/svcmgr/services/`, and logdisk's recipe removed, whose writes would run beside the measurements; conflicts with `--svctest` |
-| `--knob` | none | Stage a presence-only bootloader knob in `\EFI\seraph\`, repeatable or comma-separated: `nokaslr` boots the kernel at its deterministic (un-randomized) layout ([core/boot/docs/boot-flow.md](../core/boot/docs/boot-flow.md) § Step 5d: Apply the KASLR Slide), for GDB / symbolization; `mapredo` makes the first attempt of the bootloader's steps 6 and 7 redo whatever its memory map's size ([core/boot/docs/memory-map.md](../core/boot/docs/memory-map.md) § Sizing the Entry Array). Every knob not named is removed |
+| `--knob` | none | Stage a presence-only bootloader knob in `\EFI\seraph\`, repeatable or comma-separated: `nokaslr` boots the kernel at its deterministic (un-randomized) layout ([core/boot/docs/boot-flow.md](../core/boot/docs/boot-flow.md) § Step 5d: Apply the KASLR Slide), for GDB / symbolization; `mapredo` makes the first attempt of the bootloader's steps 6 and 7 redo whatever its memory map's size ([core/boot/docs/memory-map.md](../core/boot/docs/memory-map.md) § Sizing the Entry Array); `nopstore` makes the bootloader reserve no persistent-store region. Every knob not named is removed |
 | `--log-levels` | the repository's | Install `FILE` at `/config/init/log-levels.conf` in place of `services/init/log-levels.conf`; refused, before anything changes, unless init's parser (`services/init/log-levels`) accepts every line, since init ignores a line it refuses |
 | `--block-size` | `512` | Logical block size of the authored images: `4096` writes the GPT at 4096-byte LBAs and formats every FAT volume with 4096-byte sectors (a 4Kn disk) |
 | `--split-data` | `false` | Author the data and swap partitions on `disk-data.img` and the ESP and root on `disk.img`, both at `--block-size`, and stage the storage statement naming the two on the disk at the second disk's slot; omit to author all four on `disk.img` and remove a stale `disk-data.img` and the staged statement |
@@ -875,9 +889,10 @@ options it takes:
 | `vmgenid` | x86_64 (2) | init | usertest | none |
 | `tpm` | x86_64 (2) | init | host run | none |
 | `kaslr` | x86_64 (3), riscv64 (3) | ktest | ktest | `--riscv-mmu`, `--x86-paging` |
+| `pstore` | x86_64 (3), riscv64 (3) | ktest | ktest | none |
 | `shutdown` | x86_64 (9), riscv64 (8) | init | usertest | `--cause` |
 | `debug-port` | x86_64 (2), riscv64 (2) | init | host run | `--port`, `--gdb` |
-| `signing` | x86_64 (8), riscv64 (8) | init | usertest | `--release` |
+| `signing` | x86_64 (10), riscv64 (10) | init | usertest | `--release` |
 | `dma-confinement` | x86_64 (2), riscv64 (2) | init | usertest | none |
 | `rollback` | x86_64 (3), riscv64 (3) | init | usertest | `--release` |
 | `enrolment` | x86_64 (6), riscv64 (6) | init | usertest | none |
@@ -886,18 +901,18 @@ options it takes:
 | `storage-roles` | x86_64 (4), riscv64 (4) | init | usertest | none |
 
 Before a case runs, `test` checks that the case runs on the architecture, that the sysroot was built
-for it, and that the recorded harness is the case's bundle (`ktest` for `kaslr` and `cet`, `init`
-for every other), and when it is not, names the `cargo xtask mkdisk --arch A --harness X` that
-records it. A case is a pure runner: it builds nothing but the `signing` case's revoking and
+for it, and that the recorded harness is the case's bundle (`ktest` for `kaslr`, `pstore` and `cet`,
+`init` for every other), and when it is not, names the `cargo xtask mkdisk --arch A --harness X`
+that records it. A case is a pure runner: it builds nothing but the `signing` case's revoking and
 role-scoped bootloaders and the `rollback` case's raising one, boots the sysroot as the last pack
 left it but for a staged trust request, which the runner sets aside (above), stages and removes only
 what it needs itself, and leaves the images in the layout it found them in; the sections below state
 each one's staging. A new host-driven QEMU test is a case, added to the registry and to `TestCase`
 in `src/cli.rs`, not a command; `cargo xtask lint-docs` fails until the table above, a section of
 its own below, a heading of [docs/testing.md](../docs/testing.md#gating) § Gating, and the cell
-table of its § Coverage tiers
-state it (its `md-test-cells` rule, [§ `cargo xtask lint-docs`](#cargo-xtask-lint-docs)). See
-[docs/testing.md](../docs/testing.md) for the harness model.
+table of its § Coverage tiers state it (its `md-test-cells` rule, [§ `cargo xtask
+lint-docs`](#cargo-xtask-lint-docs)). See [docs/testing.md](../docs/testing.md) for the harness
+model.
 
 Every unix socket a case (or `capture-acpi`) has QEMU or `swtpm` serve, a QMP socket or QEMU's
 gdbstub, is in a directory of its own, `seraph-sock-<pid>-<n>` under the host's temporary directory
@@ -1146,6 +1161,29 @@ whose floor the `nokaslr` boot expects.
 See [docs/testing.md](../docs/testing.md#kaslr-randomization-kaslr-case) § KASLR randomization for
 the harness model and [docs/memory-model.md](../docs/memory-model.md) for the randomized layout.
 
+#### The `pstore` case
+
+Verify that the 64 KiB persistent-store region of RAM keeps its bytes across a warm reset at the
+same base, that its boot count rises, and that the `nopstore` knob switches it off, on either arch.
+Boots the ktest bundle headless on one QEMU with a QMP socket and without `-no-reboot`, on a fresh
+copy of the firmware variable store. Boot 1 must show the bootloader's `region placed fresh` line,
+the kernel's `zeroed, fresh` line and ktest's `boot count 0, previous record absent` line. A QMP
+`system_reset` restarts the guest on the same serial stream, and boot 2 must show `region kept`,
+the kernel's `region kept, boot count 1` and ktest's `boot count 1, previous record found`. Then
+stages the `nopstore` knob, repacks the disk images in the layout they have, boots a second QEMU,
+and requires the bootloader's `switched off by the nopstore knob` line, the kernel's
+`pstore: no region` and ktest's `ktest: pstore: no region`; the knob is removed and the images
+packed again on every path. Each boot's serial log is saved under
+`target/xtask/test/pstore/<arch>/`, and a failure names the line that was missing or wrong.
+
+```sh
+cargo xtask build [--arch x86_64|riscv64]
+cargo xtask mkdisk --harness ktest [--arch x86_64|riscv64]
+cargo xtask test pstore [--arch x86_64|riscv64] [--cpus N] [--mem MIB]
+```
+
+See [docs/testing.md](../docs/testing.md#persistent-store-pstore-case) § Persistent store.
+
 #### The `shutdown` case
 
 Check that the machine shuts down for each cause, on either arch, one boot per cause. The boots
@@ -1279,7 +1317,7 @@ Check that every signature verifier refuses an object that does not verify, with
 owes, on either arch ([docs/signing.md](../docs/signing.md) § Which Stage Verifies What). The
 case packs the disk images once with the default-init bundle, so the sysroot is signed and the
 ESP holds that bundle, composed from the installed files; writes each boot's objects into
-`target/xtask/test/signing/<arch>/` from the signed ones; and boots the current sysroot eight
+`target/xtask/test/signing/<arch>/` from the signed ones; and boots the current sysroot ten
 times, each from images packed with the default-init bundle and those objects in place of the
 ESP's or the sysroot's files (`disk::create_disk_image_substituting`):
 
@@ -1287,7 +1325,9 @@ ESP's or the sysroot's files (`disk::create_disk_image_substituting`):
 |---|---|---|
 | `kernel` | the kernel with a body byte flipped | `SERAPH BOOT FATAL: signature verification refused: kernel: Failed(BodyHash)` |
 | `bundle` | the bundle with a body byte of its `/services/drivers/virtio-blk` entry flipped | `SERAPH BOOT FATAL: signature verification refused: /services/drivers/virtio-blk: Failed(BodyHash)` |
-| `policy-missing` | the bundle without its `/config/boot/policy.conf` entry | `` SERAPH BOOT FATAL: bootstrap.bundle is malformed or missing: bundle missing `/config/boot/policy.conf` entry `` |
+| `bundle-added` | the bundle with `/services/drivers/serial` added, validly signed under its install path in the driver and boot-module roles as a boot-bundle driver is, its index as it was, which does not name it | `SERAPH BOOT FATAL: bootstrap.bundle does not match its signed index: /services/drivers/serial: the index does not name it` |
+| `bundle-mixed` | the bundle's `/services/drivers/virtio-blk` entry validly signed (same roles and name) over its body with one byte appended, its index as it was | `SERAPH BOOT FATAL: bootstrap.bundle does not match its signed index: /services/drivers/virtio-blk: its body is not the one the index names` |
+| `policy-missing` | the bundle without its `/config/boot/policy.conf` entry, its index signed again without that line | `` SERAPH BOOT FATAL: bootstrap.bundle is malformed or missing: bundle missing `/config/boot/policy.conf` entry `` |
 | `revoked` | both ESP copies of the bootloader, built under the build's trust store with the signing key's id revoked | `SERAPH BOOT FATAL: signature verification refused: kernel: Failed(Revoked)` |
 | `rootfs` | `/services/timed` with a body byte flipped, `/services/pwrmgr` signed with the data role alone, `/services/crashd` signed by a key no anchor holds; the kernel and `/programs/terminal` each with a record of that key before their own; `/services/drivers/virtio-console` with a byte of its declaration note flipped and the drivers directory's `/services/drivers/virtio-blk` unsigned; `/services/drivers/index`, validly signed, not naming one driver whose device the launch does not attach (`tpm` on x86_64, `framebuffer` on riscv64) and naming a `removed` driver the directory lacks; the directory's copy of the IOMMU driver (`iommu-vtd` on x86_64, `iommu-riscv` on riscv64; bound from its boot module) validly signed over another body; on riscv64 also `/config/devmgr/platform/qemu-virt.platform` with a body byte flipped | procmgr's `signature verification refused: <path>: <refusal>` (`Failed(BodyHash)`, `Failed(Role)`, `Untrusted`) and svcmgr's `create: "<path>" refused: its signature did not verify` for each of the three, and `terminal: READY for injection`, and procmgr's `signature verification refused: /services/drivers/virtio-console: Failed(BodyHash)` and `signature verification refused: /services/drivers/virtio-blk: Parse(Magic)`, and devmgr's `/services/drivers/<tpm|framebuffer>: not named by the directory's index; not read`, `/services/drivers/removed: named by the index, not read (NotFound); not bound` and `/services/drivers/<iommu>: its body is not the one the directory's index was signed with; refused`; on riscv64 also procmgr's `signature verification refused: /config/devmgr/platform/qemu-virt.platform: Failed(BodyHash)` and devmgr's `platform table /config/devmgr/platform/qemu-virt.platform: procmgr's verified read refused it (InvalidData); passed over` and `no platform description table for this machine; no platform-table records` |
 | `configuration` | a bootloader built under the build's trust store with two more anchors, one trusted for every role but configuration and one for configuration alone; in `/config/svcmgr/services/`, `timed.svc` with a body byte flipped, `pwrmgr.svc` unsigned, `crashd.svc` signed by the first anchor's key, `oomd.svc` signed by the second's, which signs `/services/oomd` as a service too, `entropyd.svc` validly signed over a body other than the one the index holds, and an index, validly signed, that names a `removed.svc` the directory lacks and omits the `swapd.svc` it holds; `/config/devmgr/classes/rtc.class` with a body byte flipped | procmgr's `signature verification refused: <path>: <refusal>` for `timed.svc` (`Failed(BodyHash)`), `pwrmgr.svc` (`Parse(Magic)`), `crashd.svc` (`Failed(KeyUsage)`) and `rtc.class` (`Failed(BodyHash)`), each followed by svcmgr's `<path>: named by the index, not read (InvalidData); dropped` (for `rtc.class`, `...; class not configured`); procmgr's refusal of `/services/oomd` (`Failed(KeyUsage)`) and svcmgr's `create: "/services/oomd" refused: its signature did not verify`; svcmgr's `/config/svcmgr/services/entropyd.svc: its body is not the one the directory's index was signed with; refused`, followed by its `named by the index, not read (InvalidData); dropped`; `/config/svcmgr/services/removed.svc: named by the index, not read (NotFound); dropped`; `/config/svcmgr/services/swapd.svc: not named by the directory's index; not read`; and `terminal: READY for injection` |

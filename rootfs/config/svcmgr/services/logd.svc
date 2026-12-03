@@ -19,7 +19,8 @@
 # the death's lines only once it runs, but for a first launch's death before
 # its bootstrap request (see services/svcmgr/docs/restart-protocol.md). `critical =
 # yes`: a permanently-down logd leaves the system blind, so graceful shutdown
-# is the terminal escape once the restart budget is spent.
+# is the terminal escape once the restart budget, or the memory wait of its
+# restart, is spent.
 #
 # `argv = logd` names the process for procmgr's LIST_PROCESSES, through
 # which a debugger, and svctest's logd_reserve and logd_restart phases, find
@@ -36,10 +37,12 @@
 # through logd with a synchronous call, so a service they call on that path
 # is a reserve service too (services/svcmgr/docs/service-definitions.md
 # § `reserve`): outside the reserve, a first touch of logd's heap while the
-# free pool is at the reserve is declined and kills it, and svcmgr's one
-# create of its next instance is refused while the pool stays there, which,
-# logd being critical, shuts the system down. A reserve holder has a core
-# role, which `log_sink` gives logd already.
+# free pool is at the reserve is declined and kills it, and svcmgr's create
+# of its next instance is refused while the pool stays there; once the log
+# sink's memory wait is spent (about 10 s; § Decision tree of
+# services/svcmgr/docs/restart-protocol.md), logd being critical, that
+# shuts the system down. A reserve holder has a core role, which `log_sink` gives
+# logd already.
 binary    = /services/logd
 argv      = logd
 priority  = 18

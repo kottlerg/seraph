@@ -79,6 +79,10 @@ crate::argparse::value_enum! {
         /// steps 6 and 7 whatever its memory map's size.
         #[value(name = "mapredo")]
         MapRedo,
+        /// `\EFI\seraph\nopstore`: the bootloader reserves no persistent-store
+        /// region.
+        #[value(name = "nopstore")]
+        NoPstore,
     }
 }
 
@@ -269,10 +273,12 @@ fn read_tree(dir: &Path, path: &str, out: &mut BTreeMap<String, Vec<u8>>) -> Res
 /// - the bootloader's two copies ([`bootloader_copies`]) equal
 ///   `/boot/boot.efi`, and the kernel's copy ([`kernel_copy`]) `/boot/kernel`;
 /// - the bundle ([`bundle::ESP_PATH`]) parses, its first entry is `init`, its
-///   other entries are the entries of its bundle list, once each in the list's
-///   order, and each entry equals the installed file the list names for it.
-///   The list is the one of `lists` whose entries the bundle's are, or the one
-///   list `lists` holds;
+///   last its index ([`bundle::INDEX_NAME`]), the entries between them are the
+///   entries of its bundle list, once each in the list's order, each entry
+///   equals the installed file the list names for it, the index the installed
+///   index, and the index names every other entry with the SHA-512 of its
+///   body and nothing else ([`check_bundle_index`]). The list is the one of
+///   `lists` whose entries the bundle's are, or the one list `lists` holds;
 /// - `\EFI\seraph\trust-request`, when present, is a trust request
 ///   (`crate::signing::request::is_request`);
 /// - every other file is empty and in `\EFI\seraph\`: a presence-only knob of
@@ -282,8 +288,9 @@ fn read_tree(dir: &Path, path: &str, out: &mut BTreeMap<String, Vec<u8>>) -> Res
 ///
 /// Naming every object that is missing, differs from its installed file, or
 /// copies an installed file that is missing; a bundle entry its list does not
-/// name, or one the list names that the bundle lacks; and every other file
-/// that is not a knob. Also those of `installed`.
+/// name, or one the list names that the bundle lacks; a bundle without its
+/// index last, or whose index does not name its entries with their bodies;
+/// and every other file that is not a knob. Also those of `installed`.
 pub fn check(
     esp: &BTreeMap<String, Vec<u8>>,
     installed: &dyn Fn(&str) -> Result<Option<Vec<u8>>>,
@@ -398,6 +405,17 @@ fn check_bundle(
         faults.push(format!("{at}: its first entry is {first}, not {INIT_SLOT}"));
         return Ok(());
     }
+    let Some(((_, index), modules)) = modules
+        .split_last()
+        .filter(|((last, _), _)| last == bundle::INDEX_NAME)
+    else
+    {
+        faults.push(format!(
+            "{at}: its last entry is not its index {}",
+            bundle::INDEX_NAME
+        ));
+        return Ok(());
+    };
     let names: Vec<&str> = modules.iter().map(|(name, _)| name.as_str()).collect();
     let list = if let [one] = lists
     {
@@ -441,7 +459,7 @@ fn check_bundle(
     for (name, body) in &entries
     {
         let install = if name == INIT_SLOT { &list.init } else { name };
-        if name == INIT_SLOT || list.entries.contains(name)
+        if name == INIT_SLOT || name == bundle::INDEX_NAME || list.entries.contains(name)
         {
             compare(
                 faults,
@@ -452,7 +470,55 @@ fn check_bundle(
             )?;
         }
     }
+    check_bundle_index(
+        faults,
+        index,
+        entries.split_last().map_or(&[], |(_, named)| named),
+    );
     Ok(())
+}
+
+/// Add to `faults` each way the bundle's index `index` is not the index of
+/// the bundle's other entries `named`: its body parses as an index of bundle
+/// names (`objsig::index::Names::Bundle`) naming each of `named` with the
+/// SHA-512 of its object's body, and nothing else, which the bootloader
+/// requires (docs/signing.md § Which Stage Verifies What).
+fn check_bundle_index(faults: &mut Vec<String>, index: &[u8], named: &[(String, &[u8])])
+{
+    let at = bundle::ESP_PATH;
+    let parsed = crate::signing::body_of(index).and_then(|body| {
+        objsig::Index::parse_as(body, objsig::Names::Bundle)
+            .map_err(|e| err!("it does not parse ({e:?})"))
+    });
+    let index = match parsed
+    {
+        Ok(index) => index,
+        Err(error) =>
+        {
+            faults.push(format!("{at}: its index: {error:#}"));
+            return;
+        }
+    };
+    for (name, object) in named
+    {
+        let matches = crate::signing::body_of(object).is_ok_and(|body| {
+            index.matches_digest(name.as_bytes(), &objsig::index::body_digest(body))
+        });
+        if !matches
+        {
+            faults.push(format!(
+                "{at}: its index does not name its entry {name} with its body"
+            ));
+        }
+    }
+    if index.len() != named.len()
+    {
+        faults.push(format!(
+            "{at}: its index names {} entries and the bundle carries {} beside it",
+            index.len(),
+            named.len()
+        ));
+    }
 }
 
 /// The bytes of the installed file at `path`.
@@ -507,16 +573,23 @@ mod tests
     use boot_protocol::bundle as fmt;
 
     /// An ESP of the installed files `installed` for x86_64 whose bundle is the
-    /// one of `list`, holding the `nokaslr` knob.
-    fn esp_of(installed: &BTreeMap<String, Vec<u8>>, list: &BundleList)
-    -> BTreeMap<String, Vec<u8>>
+    /// one of `list`, its index last, holding the `nokaslr` knob; the index
+    /// ([`index_of`]) goes into `installed` as the installed one.
+    fn esp_of(
+        installed: &mut BTreeMap<String, Vec<u8>>,
+        list: &BundleList,
+    ) -> BTreeMap<String, Vec<u8>>
     {
         let dir = scratch("esp-of");
         let out = dir.join("bundle");
-        let entries: Vec<(String, Vec<u8>)> = std::iter::once((INIT_SLOT.to_owned(), &list.init))
-            .chain(list.entries.iter().map(|path| (path.clone(), path)))
-            .map(|(name, install)| (name, installed[install].clone()))
-            .collect();
+        let mut entries: Vec<(String, Vec<u8>)> =
+            std::iter::once((INIT_SLOT.to_owned(), &list.init))
+                .chain(list.entries.iter().map(|path| (path.clone(), path)))
+                .map(|(name, install)| (name, installed[install].clone()))
+                .collect();
+        let index = index_of(&entries);
+        installed.insert(bundle::INDEX_NAME.to_owned(), index.clone());
+        entries.push((bundle::INDEX_NAME.to_owned(), index));
         bundle::write_bundle(&out, u32::try_from(entries.len()).unwrap(), &entries).unwrap();
         let mut esp = BTreeMap::new();
         for path in bootloader_paths(Arch::X86_64)
@@ -528,6 +601,13 @@ mod tests
         esp.insert(format!("{VENDOR_DIR}/nokaslr"), Vec::new());
         let _ = fs::remove_dir_all(&dir);
         esp
+    }
+
+    /// The bundle's index of the `(name, object)` entries `named`, unsigned
+    /// (`bundle::index_body_of`).
+    fn index_of(named: &[(String, Vec<u8>)]) -> Vec<u8>
+    {
+        bundle::index_body_of(named).unwrap()
     }
 
     /// Installed files, and the bundle lists of two harnesses over them.
@@ -574,10 +654,10 @@ mod tests
     #[test]
     fn an_esp_of_its_installed_files_passes_the_check()
     {
-        let (installed, lists) = installed_files();
+        let (mut installed, lists) = installed_files();
         for list in &lists
         {
-            let esp = esp_of(&installed, list);
+            let esp = esp_of(&mut installed, list);
             checked(&esp, &installed, &lists).unwrap();
             checked(&esp, &installed, std::slice::from_ref(list)).unwrap();
         }
@@ -589,8 +669,8 @@ mod tests
     #[test]
     fn an_object_that_differs_from_its_installed_file_is_refused_naming_it()
     {
-        let (installed, lists) = installed_files();
-        let good = esp_of(&installed, &lists[1]);
+        let (mut installed, lists) = installed_files();
+        let good = esp_of(&mut installed, &lists[1]);
         let [named, fallback] = bootloader_paths(Arch::X86_64);
         for path in [named, fallback, kernel_path()]
         {
@@ -621,8 +701,8 @@ mod tests
     #[test]
     fn an_object_or_installed_file_that_is_missing_is_refused_naming_it()
     {
-        let (installed, lists) = installed_files();
-        let good = esp_of(&installed, &lists[1]);
+        let (mut installed, lists) = installed_files();
+        let good = esp_of(&mut installed, &lists[1]);
         for install in [KERNEL_INSTALL, "/services/vfsd"]
         {
             let mut gone = installed.clone();
@@ -655,7 +735,8 @@ mod tests
                 init: list.init.clone(),
                 entries: entries.iter().map(|path| (*path).to_owned()).collect(),
             };
-            let mut esp = esp_of(&installed, &changed);
+            let mut installed = installed.clone();
+            let mut esp = esp_of(&mut installed, &changed);
             if let Some(name) = first
             {
                 // Another name in the init slot.
@@ -688,19 +769,97 @@ mod tests
             "its first entry is /services/init",
         );
         // Among several lists, one whose entries the bundle's are none of.
+        let mut held = installed.clone();
         let esp = esp_of(
-            &installed,
+            &mut held,
             &BundleList {
                 init: list.init.clone(),
                 entries: vec!["/services/vfsd".to_owned()],
             },
         );
-        let error = checked(&esp, &installed, &lists).unwrap_err();
+        let error = checked(&esp, &held, &lists).unwrap_err();
         assert!(error.contains("no harness's bundle list"), "{error}");
-        let mut esp = esp_of(&installed, list);
+        let mut held = installed.clone();
+        let mut esp = esp_of(&mut held, list);
         esp.get_mut(bundle::ESP_PATH).unwrap().truncate(8);
-        let error = checked(&esp, &installed, &lists).unwrap_err();
+        let error = checked(&esp, &held, &lists).unwrap_err();
         assert!(error.contains("does not parse"), "{error}");
+    }
+
+    // Defect caught: a bundle without its index last, with an index other
+    // than the installed one, or whose index does not name each other entry
+    // with its body and nothing else, which the bootloader refuses, accepted.
+    #[test]
+    fn a_bundle_whose_index_is_not_its_entries_is_refused()
+    {
+        let (mut installed, lists) = installed_files();
+        let list = &lists[1];
+        let good = esp_of(&mut installed, list);
+        let entries = |esp: &BTreeMap<String, Vec<u8>>| -> Vec<(String, Vec<u8>)> {
+            bundle::parse_entries(&esp[bundle::ESP_PATH])
+                .unwrap()
+                .into_iter()
+                .map(|(name, body)| (name, body.to_vec()))
+                .collect()
+        };
+        let with_bundle = |entries: &[(String, Vec<u8>)]| {
+            let dir = scratch("esp-index");
+            let out = dir.join("bundle");
+            bundle::write_bundle(&out, u32::try_from(entries.len()).unwrap(), entries).unwrap();
+            let mut esp = good.clone();
+            esp.insert(bundle::ESP_PATH.to_owned(), fs::read(&out).unwrap());
+            let _ = fs::remove_dir_all(&dir);
+            esp
+        };
+        let refused =
+            |esp: &BTreeMap<String, Vec<u8>>, held: &BTreeMap<String, Vec<u8>>, says: &str| {
+                let error = checked(esp, held, std::slice::from_ref(list)).unwrap_err();
+                assert!(error.contains(says), "{error}");
+            };
+        // No index.
+        let mut all = entries(&good);
+        all.pop();
+        refused(
+            &with_bundle(&all),
+            &installed,
+            "its last entry is not its index",
+        );
+        // The installed index differs from the bundle's.
+        let mut stale = installed.clone();
+        stale.get_mut(bundle::INDEX_NAME).unwrap().push(b'x');
+        refused(
+            &good,
+            &stale,
+            "entry /config/boot/bundle.index differs from its installed file",
+        );
+        // An index of other bodies, installed and carried alike.
+        let mut other = entries(&good);
+        let named = other.len() - 1;
+        let mut changed = other[..named].to_vec();
+        changed[1].1.push(b'x');
+        other[named].1 = index_of(&changed);
+        let mut held = installed.clone();
+        held.insert(bundle::INDEX_NAME.to_owned(), other[named].1.clone());
+        refused(
+            &with_bundle(&other),
+            &held,
+            "its index does not name its entry /services/vfsd with its body",
+        );
+        // An index naming an entry the bundle lacks.
+        let mut more = changed.clone();
+        more[1].1.pop();
+        more.push(("/services/extra".to_owned(), b"extra".to_vec()));
+        other[named].1 = index_of(&more);
+        held.insert(bundle::INDEX_NAME.to_owned(), other[named].1.clone());
+        refused(
+            &with_bundle(&other),
+            &held,
+            "its index names 4 entries and the bundle carries 3 beside it",
+        );
+        // An index that does not parse.
+        other[named].1 = b"not an index".to_vec();
+        held.insert(bundle::INDEX_NAME.to_owned(), other[named].1.clone());
+        refused(&with_bundle(&other), &held, "its index: it does not parse");
     }
 
     // Defect caught: a hand-placed or stale file on the ESP, which the firmware or the
@@ -708,8 +867,8 @@ mod tests
     #[test]
     fn a_file_that_is_neither_an_object_nor_a_knob_is_refused()
     {
-        let (installed, lists) = installed_files();
-        let good = esp_of(&installed, &lists[1]);
+        let (mut installed, lists) = installed_files();
+        let good = esp_of(&mut installed, &lists[1]);
         for (path, bytes) in [
             ("/EFI/seraph/init", b"\x7fELF".as_slice()),
             ("/EFI/seraph/nokaslr", b"x"),
@@ -730,8 +889,8 @@ mod tests
     #[test]
     fn a_trust_request_is_accepted_at_its_path_alone()
     {
-        let (installed, lists) = installed_files();
-        let good = esp_of(&installed, &lists[1]);
+        let (mut installed, lists) = installed_files();
+        let good = esp_of(&mut installed, &lists[1]);
         let revoke = [[1u8; objsig::KEY_ID_LEN]];
         let mut request = vec![0u8; objsig::enrol::encoded_len(0, revoke.len()).unwrap()];
         objsig::enrol::TrustRequest::encode(&[], &revoke, &mut request).unwrap();
@@ -847,8 +1006,9 @@ mod tests
                 .filter(|knob| knob_path(ctx, *knob).is_file())
                 .collect()
         };
-        set_knobs(&ctx, &[Knob::NoKaslr, Knob::MapRedo]).unwrap();
-        assert_eq!(staged(&ctx), [Knob::NoKaslr, Knob::MapRedo]);
+        set_knobs(&ctx, &[Knob::NoKaslr, Knob::MapRedo, Knob::NoPstore]).unwrap();
+        assert_eq!(staged(&ctx), [Knob::NoKaslr, Knob::MapRedo, Knob::NoPstore]);
+        assert_eq!(Knob::NoPstore.name(), "nopstore");
         set_knobs(&ctx, &[Knob::MapRedo]).unwrap();
         assert_eq!(staged(&ctx), [Knob::MapRedo]);
         set_knobs(&ctx, &[]).unwrap();

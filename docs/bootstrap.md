@@ -14,11 +14,11 @@ UEFI firmware loads the bootloader from the EFI System Partition; the bootloader
 `\EFI\seraph\bootstrap.bundle` (a Seraph-defined container that packs init and every boot module
 into one file — see [`abi/boot-protocol::bundle`](../abi/boot-protocol/src/bundle.rs)), loads the
 kernel from `\EFI\seraph\kernel`, ELF-parses the bundle entry named `init` into
-`BootInfo.init_image`, exposes every other bundle entry as a named `BootModule`, builds initial page
-tables, queries the final UEFI memory map (redoing the page-table step with more slack, a bounded
-number of times, when the final map's buffer outgrows the array sized for it), calls
-`ExitBootServices`, populates `BootInfo`, and jumps to the kernel entry point. The sequence is
-specified in ten bootloader steps in
+`BootInfo.init_image`, exposes every bundle entry but `init` and the bundle's signed index as a
+named `BootModule`, builds initial page tables, queries the final UEFI memory map (redoing the
+page-table step with more slack, a bounded number of times, when the final map's buffer outgrows the
+array sized for it), calls `ExitBootServices`, populates `BootInfo`, and jumps to the kernel entry
+point. The sequence is specified in ten bootloader steps in
 [`core/boot/docs/boot-flow.md`](../core/boot/docs/boot-flow.md). The bootloader verifies the
 signature of the kernel, `init` and every other bundle entry against the trust store built into it
 merged with the one it keeps in firmware storage, before it parses any of them, and hands that store
@@ -37,6 +37,8 @@ override knob
 the optional presence-only `\EFI\seraph\mapredo` test knob, which makes the
 first memory-map attempt redo
 ([memory-map.md § Sizing the Entry Array](../core/boot/docs/memory-map.md#sizing-the-entry-array)),
+the optional presence-only `\EFI\seraph\nopstore` knob, which boots with no persistent-store
+region ([boot-flow.md § Persistent store](../core/boot/docs/boot-flow.md#persistent-store)),
 the optional trust request `\EFI\seraph\trust-request`, which enrols roots and revokes key ids
 ([signing.md § Trust Store](signing.md#trust-store)),
 and the bootloader binary itself, a copy of its installed file `/boot/boot.efi`
@@ -70,7 +72,7 @@ and per-phase failure behavior are in
 [`core/kernel/docs/initialization.md`](../core/kernel/docs/initialization.md). Phase 7
 is the capability-minting phase: the kernel mints the initial capability
 set from `BootInfo.memory_map` (via the drained buddy), `mmio_apertures`,
-`kernel_mmio` (the RISC-V console UART), `acpi_rsdp`, `device_tree`,
+`kernel_mmio` (the RISC-V console UART), `acpi_rsdp`, `device_tree`, `pstore`,
 `modules`, and the `reclaim_ranges` entries without `RECLAIM_FLAG_LATE`,
 and populates the root CSpace that Phase 9 hands to init (see
 [initialization.md § Phase 7](../core/kernel/docs/initialization.md#phase-7-capability-system);

@@ -36,6 +36,7 @@ bootloader carries five hardcoded ESP path constants in
 | Kernel | `\EFI\seraph\kernel` |
 | Bootstrap bundle | `\EFI\seraph\bootstrap.bundle` |
 | KASLR override knob | `\EFI\seraph\nokaslr` (presence-only) |
+| Persistent-store off knob | `\EFI\seraph\nopstore` (presence-only; [boot-flow.md](boot-flow.md#persistent-store)) |
 | Steps 6 and 7 redo test knob | `\EFI\seraph\mapredo` (presence-only; [memory-map.md](memory-map.md#sizing-the-entry-array)) |
 | Trust request | `\EFI\seraph\trust-request` (optional; [docs/signing.md](../../../docs/signing.md) § Trust Store) |
 
@@ -207,7 +208,8 @@ module, the bootloader's bundle walker:
 1. Validate the bundle header with `boot_protocol::bundle::parse_header`,
    then read each of its `entry_count` entry headers with `bundle::entry_at`.
 2. Skip the entry literally named "init" (that body becomes init's
-   ELF source, parsed separately).
+   ELF source, parsed separately) and the signed index
+   (`bundle::INDEX_ENTRY_NAME`), whose pages are reclaimed.
 3. For every other entry, record a `BootModule { name, physical_base,
    size }` where `physical_base = bundle_phys + entry.offset` and
    `size = entry.size` (the file-byte size, trailer included, not
@@ -232,8 +234,8 @@ The bundle is the single boot-module container. Adding a new boot
 module is a line in its harness's bundle list in
 [`rootfs/config/bundle/`](../../../rootfs/config/bundle/); the bootloader
 binary needs no change. `BootInfo.modules.count` is the bundle's
-non-`init` entry count plus one, the `trust-store` module, which is
-always last; the kernel iterates the modules without assuming a fixed
+entry count without `init` and the index, plus one, the `trust-store`
+module, which is always last; the kernel iterates the modules without assuming a fixed
 count or ordering, and init looks
 modules up by name in the `InitInfo` module-name table rather than by
 ordinal ([init bootstrap.md](../../../services/init/docs/bootstrap.md#initial-cspace-at-_start)).

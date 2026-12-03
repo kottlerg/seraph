@@ -486,7 +486,7 @@ pub const INSTALL_ROWS: &[(&str, Layer, Role, &str)] = &[
         "config/boot/",
         Layer::Kernel,
         Role::System,
-        "the boot-time policy the bootloader reads",
+        "the boot-time policy and the bundle's index, which the bootloader reads",
     ),
     (
         "config/bundle/ktest.list",
@@ -1248,6 +1248,7 @@ mod tests
         for (path, want) in [
             ("boot/kernel", Some((kernel, system))),
             ("config/boot/policy.conf", Some((kernel, system))),
+            ("config/boot/bundle.index", Some((kernel, system))),
             ("config/bundle/ktest.list", Some((kernel, test))),
             ("config/bundle/init.x86_64.list", Some((services, system))),
             ("config/svcmgr/tests/svctest.svc", Some((services, test))),

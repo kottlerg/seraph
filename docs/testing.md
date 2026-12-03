@@ -539,6 +539,18 @@ In CI the `ktest` cell's `cargo xtask test --cell ktest` runs it (both arches, b
 after the cell's own boot and a plain `cargo xtask mkdisk`, which drops the `mapredo` knob of the
 cell's staging.
 
+### Persistent store (`pstore` case)
+
+The 64 KiB persistent-store region of RAM must keep its bytes across a warm reset at the same base.
+`cargo xtask test pstore [--arch]` (both arches, on the ktest bundle) boots one QEMU without
+`-no-reboot` on a fresh variable store: boot 1 must show the region placed fresh and ktest's boot
+count 0 with no previous record, and after a QMP `system_reset` boot 2 must show it kept, boot
+count 1, and the record boot 1 wrote. A second QEMU with the `\EFI\seraph\nopstore` knob staged
+must show the bootloader's knob line and no region in the kernel and in ktest. See
+[xtask/README.md § The `pstore` case](../xtask/README.md#the-pstore-case) for the command. In CI
+the `ktest` cell's `cargo xtask test --cell ktest` runs it (both arches, both profiles), after
+the `kaslr` case.
+
 ### Steps 6 and 7 redo (ktest cell)
 
 The bootloader redoes its steps 6 and 7 (frees every allocation of both and
@@ -715,10 +727,10 @@ ran where:
 
 Such a window therefore counts only when both reads ran on the measuring CPU and that CPU did not
 halt between them, or its counter ran through the halt: a row whose pinned reader blocks in the
-window (`ubench.pipeline`) checks each window against the kernel's elapsed microseconds and leaves
-out one whose counter did not count them ([shared/bench/README.md § Window rate
-check](../shared/bench/README.md#window-rate-check)). A row whose reads a thread pinned to that CPU
-takes has the first by its pin. A row whose measured thread takes them, with no affinity between
+window (`ubench.pipeline`) checks each window in which that CPU halted against the kernel's elapsed
+microseconds and leaves out one whose counter did not count them ([shared/bench/README.md § Window
+rate check](../shared/bench/README.md#window-rate-check)). A row whose reads a thread pinned to that
+CPU takes has the first by its pin. A row whose measured thread takes them, with no affinity between
 them, takes the opening read while still pinned and closes its idle-halt span right after the
 closing read: the close fails on another CPU than the span's open, and otherwise returns the halts
 between them. The one move the span does not see is a move onto the measuring CPU in the few
@@ -1089,7 +1101,7 @@ device cell of the local and release host runs (Coverage tiers below).
 
 Every verifier of [signing.md](signing.md) § Which Stage Verifies What refuses an object that
 does not verify, and a refusal path no boot takes is not shown to work. `cargo xtask test signing
-[--arch] [--release]` (both arches) boots the current sysroot eight times from disk images that
+[--arch] [--release]` (both arches) boots the current sysroot ten times from disk images that
 carry objects no build makes, written in place of the sysroot's files at pack time, so the
 sysroot itself is never changed:
 
@@ -1097,11 +1109,19 @@ sysroot itself is never changed:
    `Failed(BodyHash)`.
 2. `bundle`: the bundle's `/services/drivers/virtio-blk` entry with a body byte flipped. The
    bootloader refuses it, `Failed(BodyHash)`.
-3. `policy-missing`: the bundle without its boot-time policy entry, `/config/boot/policy.conf`.
-   The bootloader refuses the bundle, naming the entry it lacks.
-4. `revoked`: a bootloader built under the build's trust store with the signing key revoked. It
+3. `bundle-added`: the bundle with `/services/drivers/serial` added, validly signed under its
+   install path in the driver and boot-module roles as a boot-bundle driver is, the bundle's index
+   as it was, which does not name it. The bootloader refuses the bundle before it verifies that
+   entry.
+4. `bundle-mixed`: the bundle's `/services/drivers/virtio-blk` entry validly signed, in the same
+   roles and under the same name, over its body with one byte appended, the bundle's index as it
+   was. The bootloader refuses the entry, whose body is not the one the index names.
+5. `policy-missing`: the bundle without its boot-time policy entry, `/config/boot/policy.conf`.
+   The bundle's index is signed again without that line. The bootloader refuses the bundle, naming
+   the entry it lacks.
+6. `revoked`: a bootloader built under the build's trust store with the signing key revoked. It
    refuses the kernel, `Failed(Revoked)`.
-5. `rootfs`: `/services/timed` with a body byte flipped, `/services/pwrmgr` signed with the data
+7. `rootfs`: `/services/timed` with a body byte flipped, `/services/pwrmgr` signed with the data
    role alone, and `/services/crashd` signed by a key no anchor holds. procmgr refuses each
    (`Failed(BodyHash)`, `Failed(Role)`, `Untrusted`) and svcmgr reports each refused launch.
    The kernel and `/programs/terminal` each carry a record of that key before their own, which
@@ -1119,7 +1139,7 @@ sysroot itself is never changed:
    `/config/devmgr/platform/qemu-virt.platform` also has a body byte flipped: procmgr refuses
    devmgr's verified read of it, `Failed(BodyHash)`, and devmgr passes it over and adds no
    platform-table record.
-6. `configuration`: a bootloader built under the build's trust store with two more anchors, one
+8. `configuration`: a bootloader built under the build's trust store with two more anchors, one
    trusted for every role but configuration and one for configuration alone, and, in
    `/config/svcmgr/services/`, `timed.svc` with a body byte flipped, `pwrmgr.svc` unsigned,
    `crashd.svc` signed by the first anchor's key, and `oomd.svc` by the second's, which signs
@@ -1132,10 +1152,10 @@ sysroot itself is never changed:
    line; procmgr refuses the service `oomd.svc`'s anchor signs (`Failed(KeyUsage)`); svcmgr reports
    the file the index names but the directory lacks, and the file it does not name; the boot reaches
    the terminal's READY line.
-7. `policy-key`: the `configuration` boot's bootloader, and the bundle's policy entry signed in
+9. `policy-key`: the `configuration` boot's bootloader, and the bundle's policy entry signed in
    the configuration role by the key its store trusts for every role but configuration. The
    bootloader refuses the entry, `Failed(KeyUsage)`.
-8. `index`: the indexes of `/config/svcmgr/services/`, `/config/devmgr/classes/` and
+10. `index`: the indexes of `/config/svcmgr/services/`, `/config/devmgr/classes/` and
    `/services/drivers/` each with a body byte flipped. procmgr refuses each (`Failed(BodyHash)`),
    svcmgr reports that it read no recipe and configured no class, devmgr that it read no driver of
    the directory, and svcmgr reports every service init registered as one without a definition.
@@ -1591,17 +1611,18 @@ CI matrix cells follow these rules per boot. The `usertest` cell boots `usertest
 present), `cargo xtask test --cell usertest --lanes 3` runs the cell's cases in three lanes side by
 side, each lane on its own copy of the checkout and its cases one after another in the registry's
 order ([xtask/README.md § Cells](../xtask/README.md#cells)): the `terminal` case's boot, the
-`signing` case's eight boots, the `dma-confinement` case's two boots, the `rollback` case's three
+`signing` case's ten boots, the `dma-confinement` case's two boots, the `rollback` case's three
 boots, the `enrolment` case's six boots, the `secureboot` case's four boots, the `wedge` case's
 boots (two on x86_64, four on riscv64), on x86_64 the `vmgenid` case's save/restore boot pair, the
 `storage-roles` case's five boots, and the `shutdown` case's boots, nine on x86_64 (the reboot, the
 power button and the seven core deaths) and eight on riscv64. The `ktest` cell's cases are the
-`kaslr` case's three boots; the `svctest` cell has none. The terminal and wedge boots have *no*
-shutdown-invoking harness: the `terminal` and `wedge` cases compute the verdict host-side and kill
-QEMU themselves. The reboot boot's fixture invokes `REBOOT`, the host reads the reset over QMP, and
-QEMU exits on its own. Each core-death boot is powered off by the death it makes, read over QMP, and
-QEMU exits on its own. The power-button boot is powered off by its press: the host presses the
-button over QMP, reads the power-off there, and QEMU exits on its own.
+`kaslr` case's three boots and the `pstore` case's three; the `svctest` cell has none. The terminal
+and wedge boots have *no* shutdown-invoking harness: the `terminal` and `wedge` cases compute the
+verdict host-side and kill QEMU themselves. The reboot boot's fixture invokes `REBOOT`, the host
+reads the reset over QMP, and QEMU exits on its own. Each core-death boot is powered off by the
+death it makes, read over QMP, and QEMU exits on its own. The power-button boot is powered off by
+its press: the host presses the button over QMP, reads the power-off there, and QEMU exits on its
+own.
 
 A local run of a cell takes `--lanes` as CI does when the host allows it: each lane's boots are
 small boots of the host launch rules
@@ -1683,7 +1704,7 @@ registry runs it on (its `md-test-cells` rule).
 |---|---|---|---|---|---|
 | `svctest` | Canonical | x86_64, riscv64; debug, release | the main set with the test devices (`--test-devices`); svctest staged with its fixtures (`crasher`, `crasher-worker`, `crasher-boot`, `crasher-once`, `memhog`, `reserve-creator`, `stopsrc`), crashd's test recipe, oomd's test recipe and logdisk's test recipe; in release, QEMU std VGA with no window (`--display framebuffer`), failing on `framebuffer case skipped` | none | the services harness: the main set's drivers and the test devices, in release the framebuffer driver and the framebuffer cases of svctest's drivers and `logd_sinks` phases (Framebuffer cell below), in debug the boot with no display, DMA confinement and MSI delivery, the filesystem, the restart, out-of-memory, and stop-source paths its fixtures drive, the crash reports of its boot ([Crash reports](#crash-reports)), and the console's whole lines ([Console whole lines](#console-whole-lines)) |
 | `usertest` | Canonical | x86_64, riscv64; debug, release | the main set; usertest staged; vfsd at debug (`mkdisk --log-levels`) | `terminal`, `signing`, `dma-confinement`, `rollback`, `enrolment`, `secureboot`, `wedge`, `vmgenid` (x86_64), `storage-roles`, `shutdown` | the programs surface, a boot with no crash report ([Crash reports](#crash-reports)), the delivery of log levels ([Log levels](#log-levels-usertest-cell)), and what each case covers (Gating) |
-| `ktest` | Canonical | x86_64, riscv64; debug, release | the composed ktest bundle with the `mapredo` knob; on riscv64 debug with `--idle-wait on`, and on x86_64 debug a second boot, of a focused ktest with `--idle-wait on` | `kaslr` | the kernel tests, the bootloader's redo of steps 6 and 7 ([Steps 6 and 7 redo](#steps-6-and-7-redo-ktest-cell)), KASLR, and the monitored idle wait ([Idle wait](#idle-wait-ktest-cell)) |
+| `ktest` | Canonical | x86_64, riscv64; debug, release | the composed ktest bundle with the `mapredo` knob; on riscv64 debug with `--idle-wait on`, and on x86_64 debug a second boot, of a focused ktest with `--idle-wait on` | `kaslr`, `pstore` | the kernel tests, the bootloader's redo of steps 6 and 7 ([Steps 6 and 7 redo](#steps-6-and-7-redo-ktest-cell)), KASLR, the persistent-store region across a warm reset ([Persistent store](#persistent-store-pstore-case)), and the monitored idle wait ([Idle wait](#idle-wait-ktest-cell)) |
 | `bench` | Canonical | x86_64, riscv64; release | the bench-only ktest bundle, then the init image with ubench staged and a framebuffer, each under icount (`--icount`), at 1 CPU (three runs) and 4 CPUs (one) | none | each kernel and userspace benchmark's instruction count against its baseline ([Benchmarks](#benchmarks-bench-cell)), and ktest's Tier I counts, exact at 1 CPU ([core/ktest/README.md § Tier I](../core/ktest/README.md#tier-i--archrun_icount)) |
 | boundary | Local and release host runs | x86_64, riscv64; debug, and release at release runs | the ktest bundle at 16 and at 128 CPUs | none | the CPU-count surface (Boundary surface below) |
 | memory | Local and release host runs | x86_64 or riscv64; debug | the current sysroot at 4 CPUs and 1024 MiB | none | the memory surface (Memory surface below) |

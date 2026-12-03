@@ -998,6 +998,44 @@ impl<'a> Iterator for KernelLogRecords<'a>
     }
 }
 
+// ── Persistent store header ─────────────────────────────────────────────────
+
+/// Bytes at the start of the persistent-store region that the kernel owns:
+/// one page, a [`PstoreHeader`] followed by zeros. The region's Memory
+/// capability covers this page too; its holder reads the header and writes
+/// only past it.
+pub const PSTORE_HEADER_BYTES: u64 = 4096;
+
+/// [`PstoreHeader::magic`]: `SRPSTORE` in little-endian byte order.
+pub const PSTORE_MAGIC: u64 = u64::from_le_bytes(*b"SRPSTORE");
+
+/// [`PstoreHeader::version`] of the layout this crate defines.
+pub const PSTORE_HEADER_VERSION: u32 = 1;
+
+/// The header the kernel keeps at the start of the persistent-store region,
+/// RAM that one boot leaves to the next across a warm reset
+/// (core/kernel/docs/initialization.md § Phase 7: Capability System).
+///
+/// The kernel writes it once per boot, before init runs. A region the
+/// bootloader reports fresh, or whose header carries another magic or
+/// version, is zeroed whole and takes a header with `boot_count` 0; any
+/// other region keeps its bytes and has `boot_count` raised by one. A holder
+/// that stamps the count it read beside what it writes can tell, on a later
+/// boot, how many boots ago that was written.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PstoreHeader
+{
+    /// [`PSTORE_MAGIC`].
+    pub magic: u64,
+    /// [`PSTORE_HEADER_VERSION`].
+    pub version: u32,
+    /// Zero.
+    pub reserved: u32,
+    /// The boots since the region was last zeroed, this one excluded.
+    pub boot_count: u64,
+}
+
 /// [`SYS_IRQ_REMAP`] setting (arg1): compatibility formats, a message or an
 /// I/O APIC entry naming its CPU and vector.
 pub const IRQ_REMAP_OFF: u64 = 0;

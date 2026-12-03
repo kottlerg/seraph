@@ -991,7 +991,8 @@ args! {
         /// Stage a bootloader knob in `\EFI\seraph\`: `nokaslr` boots the
         /// kernel at its deterministic (un-randomized) layout, for GDB and
         /// symbolization; `mapredo` makes the bootloader redo the first
-        /// attempt of its steps 6 and 7. Repeatable, or comma-separated. The
+        /// attempt of its steps 6 and 7; `nopstore` makes it reserve no
+        /// persistent-store region. Repeatable, or comma-separated. The
         /// image carries exactly the knobs named: every other is removed.
         #[arg(long, value_delimiter = ',')]
         pub knob: Vec<Knob>,
@@ -1437,10 +1438,14 @@ value_enum! {
         /// The kernel's randomized layout differs between boots, and the
         /// `nokaslr` knob gives the deterministic one.
         Kaslr,
+        /// The persistent-store region keeps its bytes across a warm reset and its
+        /// boot count rises, and the `nopstore` knob switches it off.
+        Pstore,
         /// Each signature verifier refuses a tampered kernel, a tampered bundle
-        /// entry, a bundle without its boot-time policy or with one signed by a
-        /// key not trusted for configuration, a revoked key, and tampered,
-        /// wrong-role and foreign-signed rootfs images.
+        /// entry, a bundle entry its signed index does not name or holds with
+        /// another body, a bundle without its boot-time policy or with one
+        /// signed by a key not trusted for configuration, a revoked key, and
+        /// tampered, wrong-role and foreign-signed rootfs images.
         Signing,
         /// With the boot policy requiring DMA confinement, devmgr gives no
         /// driver to a device no IOMMU unit confines, and the boot set runs

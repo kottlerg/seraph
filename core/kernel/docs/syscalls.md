@@ -1560,6 +1560,10 @@ most a later `SYS_MEM_PROTECT` may make of the page, and what a `THREAD_MEM_TEXT
 [memory-internals.md § Leaf Grant](memory-internals.md#leaf-grant)). A page mapped through a
 Map-only cap stays read-only and never executable.
 
+Each page takes its frame's memory type: write-through inside the persistent-store region
+(`InitInfo.pstore_memory_cap`, and any cap derived from it), write-back elsewhere, whatever cap
+maps it (see [arch-interface.md § `paging`](arch-interface.md#paging--archcurrentpaging)).
+
 An executable mapping synchronises instruction fetch on every CPU before its first leaf is
 installed, so bytes written to its frames before the call run as written (see
 [docs/memory-model.md § Instruction-Fetch Coherence](../../../docs/memory-model.md#instruction-fetch-coherence)).
@@ -1958,8 +1962,9 @@ caller's page-table lock, and raises each page's frame count in the frame map, a
 § `SYS_MEM_MAP` takes of its range ([memory-internals.md](memory-internals.md) § Frame Map
 Table). It then releases the page-table lock and copies each pinned frame through the direct map
 into the destination's, so the call takes no user access and no fault in the kernel. A source
-page must be mapped by a 4 KiB user leaf that grants read, of normal memory (a write-back leaf, as
-`SYS_MEM_MAP` installs; never a `SYS_MMIO_MAP` mapping, whose leaf is uncacheable), naming a
+page must be mapped by a 4 KiB user leaf that grants read, of normal memory (a write-back or
+write-through leaf, as `SYS_MEM_MAP` installs; never a `SYS_MMIO_MAP` mapping, whose leaf is
+uncacheable), naming a
 frame below the top of RAM. The kernel reads no device memory for the call, and a batch copies
 at most 16 pages of RAM with interrupts masked. The walk stops at the first page that fails these
 conditions, and the batch copies the pages before it. A pinned frame stays reserved until the

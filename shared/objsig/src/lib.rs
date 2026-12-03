@@ -12,9 +12,10 @@
 //! inside the slice, never panics, and refuses anything the format does not
 //! define. The `property` module holds the parsers ([`split`], [`Attributes::parse`],
 //! [`Certificate::parse`], [`TrustStore::parse`],
-//! [`enrol::EnrolledStore::parse`], [`enrol::TrustRequest::parse`]) to their
-//! contracts, which the fuzz target `objsig` and the `proofs` modules of
-//! their files check (docs/testing.md § Fuzzing, § Bounded verification).
+//! [`enrol::EnrolledStore::parse`], [`enrol::TrustRequest::parse`],
+//! [`Index::parse_as`]) to their contracts, which the fuzz target `objsig`
+//! checks, and the `proofs` modules of their files but `index`'s
+//! (docs/testing.md § Fuzzing, § Bounded verification).
 //! The encoders write into a caller's buffer and refuse what the parsers
 //! would refuse, so an encoded object always parses.
 //!
@@ -29,7 +30,8 @@
 //!   request that alters it, and its merge with the built-in store.
 //! - [`embed`]: the trust store as the bootloader image embeds it.
 //! - [`name`]: the canonical form of the name an object is signed under.
-//! - [`index`]: the signed index of a configuration directory's files.
+//! - [`index`]: the signed index of a configuration or drivers directory's
+//!   files, and of the bootstrap bundle's entries.
 //! - [`verify()`]: the verifier and its policy.
 
 #![no_std]
@@ -54,7 +56,7 @@ mod testutil;
 
 pub use attrs::Attributes;
 pub use cert::{Certificate, CertificateBody};
-pub use index::{INDEX_NAME, Index, IndexError};
+pub use index::{INDEX_NAME, Index, IndexError, Names};
 pub use name::{NAME_MAX, name_is_canonical, name_is_component, name_is_install_path};
 pub use store::{Anchor, AnchorSpec, TrustStore};
 pub use trailer::{Record, RecordSpec, Records, Signed, encode_trailer, split, trailer_len};
@@ -424,7 +426,7 @@ mod tests
     extern crate std;
     use std::vec::Vec;
 
-    use super::{Attributes, Certificate, TrustStore, cert, property, split};
+    use super::{Attributes, Certificate, Index, Names, TrustStore, cert, property, split};
     use crate::enrol::{EnrolledStore, TrustRequest};
 
     /// The checked-in fuzz inputs of the kinds given (`seeds`,
@@ -504,5 +506,12 @@ mod tests
                 .is_ok_and(|request| request.additions().count() > 0)),
             "no seed is a trust request adding an anchor"
         );
+        for names in [Names::Directory, Names::Bundle]
+        {
+            assert!(
+                taken(&|bytes| Index::parse_as(bytes, names).is_ok_and(|index| index.len() > 1)),
+                "no seed is an index of {names:?} of two lines"
+            );
+        }
     }
 }

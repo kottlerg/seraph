@@ -151,6 +151,12 @@ that sets no level logs at info.
   ([xtask/README.md](../../../xtask/README.md#cargo-xtask-symbolize)), is
   one. A line whose text contains
   `FATAL:`, which CI's fail pattern matches, keeps its text at any level.
+  svcmgr's report of a file of its configuration directories, or of a
+  directory's index, that it did not apply stays at warn and names the path,
+  and svcmgr names such a path at warn or above in no other line:
+  `run --runs` fails a boot on a `[svcmgr]` line at warn or above that names
+  one ([service-definitions.md](../../svcmgr/docs/service-definitions.md)
+  § Reconciliation).
   A line given a level from emergency to warn drops a leading `error:`,
   `warning:`, or `FAILED` from its text, since the tag replaces it, unless a
   check matches the word.

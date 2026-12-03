@@ -160,6 +160,7 @@ fn prepare(ctx: &Context, args: &CaseArgs, dir: &Path) -> Result<Vec<(Case, Iomm
         "bootstrap.bundle.required",
         &read_sysroot(ctx, BUNDLE)?,
         Some(&policy),
+        &signer,
     )?;
     let boot = |name, expect: &[&str]| Case {
         name,

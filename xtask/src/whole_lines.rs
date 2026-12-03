@@ -112,14 +112,21 @@ const LEVEL_TAG_WIDTH: usize = 6;
 /// does not start with one.
 pub(crate) fn strip_level_tag(text: &str) -> Option<&str>
 {
-    LEVEL_TAGS.iter().find_map(|tag| {
+    split_level_tag(text).map(|(_, rest)| rest)
+}
+
+/// The leading level tag of `text`, without its padding, and the text after
+/// it, as [`strip_level_tag`] reads them.
+pub(crate) fn split_level_tag(text: &str) -> Option<(&'static str, &str)>
+{
+    LEVEL_TAGS.iter().find_map(|&tag| {
         let rest = text.strip_prefix(tag)?;
         let pad = LEVEL_TAG_WIDTH.saturating_sub(tag.len()).saturating_add(1);
         let spaces = rest.get(..pad)?;
         spaces
             .bytes()
             .all(|b| b == b' ')
-            .then(|| rest.get(pad..))
+            .then(|| rest.get(pad..).map(|rest| (tag, rest)))
             .flatten()
     })
 }

@@ -369,6 +369,15 @@ zeroed whole by the bootloader before the image is copied in
 ([core/boot/docs/elf-loading.md](../../boot/docs/elf-loading.md) § Init ELF
 Loading).
 
+The persistent-store region is the one range no scrub covers, by design: it exists to carry
+bytes from one boot to the next. Across a warm reset that keeps RAM, the bootloader asks for
+the same pages and Phase 7 keeps their contents (`mm::pstore::init_header`), so the holder
+of `InitInfo.pstore_memory_cap`, init and whoever it passes the capability to, reads what the
+previous boot's holder wrote there. The kernel writes only the region's header (magic,
+version, boot count), and zeroes the whole region when the bootloader flags it fresh or the
+header is not this kernel's. No kernel address or kernel state reaches the region
+([boot-flow.md](../../boot/docs/boot-flow.md) § Persistent store).
+
 From Phase 3 to the Phase 7 drain, the buddy allocator also keeps kernel state in
 free RAM: the first 16 bytes of every free block hold its free-list header, the
 physical address of the next free block and the block's order

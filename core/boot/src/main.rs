@@ -32,6 +32,7 @@ mod firmware;
 mod framebuffer;
 mod memory_map;
 mod paging;
+mod pstore;
 mod rollback;
 mod secure_boot;
 mod signing;
@@ -39,7 +40,7 @@ mod tables;
 mod uefi;
 
 use crate::elf::{ElfKind, KernelInfo, load_init, load_kernel};
-use crate::error::BootError;
+use crate::error::{BootError, ObjectName};
 use crate::firmware::{FirmwareInfo, discover_firmware};
 use crate::paging::{PageTableBuilder, build_initial_tables};
 use crate::signing::{Verifier, parse_store};
@@ -59,9 +60,11 @@ use boot_protocol::{
     BOOT_MODULE_NAME_LEN, BOOT_PROTOCOL_VERSION, BootDevice, BootInfo, BootModule, FramebufferInfo,
     InitImage, KernelMmio, MAX_CPUS, MAX_NUMA_NODES, MAX_NUMA_RANGES, MAX_RECLAIM_RANGES,
     MemoryMapEntry, MemoryMapSlice, MmioAperture, MmioApertureSlice, ModuleSlice, NumaInfo,
-    NumaRange, RECLAIM_FLAG_LATE, ReclaimRange, ReclaimSlice, TRUST_STORE_MODULE, bundle,
+    NumaRange, PstoreRegion, RECLAIM_FLAG_LATE, ReclaimRange, ReclaimSlice, TRUST_STORE_MODULE,
+    bundle,
 };
 use objsig::Role;
+use objsig::index::{Index, Names};
 
 /// Maximum boot modules carried in [`BootInfo::modules`]: the ABI bound. Step 6
 /// sizes the module array to the boot's own count ([`module_array_pages`]).
@@ -95,6 +98,20 @@ static NOKASLR_PATH: [u16; 20] = [
     b's' as u16, b'e' as u16, b'r' as u16, b'a' as u16, b'p' as u16,
     b'h' as u16, b'\\' as u16, b'n' as u16, b'o' as u16, b'k' as u16,
     b'a' as u16, b's' as u16, b'l' as u16, b'r' as u16, 0u16,
+];
+
+/// `\EFI\seraph\nopstore` as a NUL-terminated UTF-16 path: the presence of
+/// this file switches the persistent-store reservation off, with no variable
+/// read or written (staged by `cargo xtask mkdisk --knob nopstore`).
+// rustfmt::skip keeps the UTF-16 code units in rows of five, which rustfmt would
+// spread one per line.
+#[rustfmt::skip]
+static NOPSTORE_PATH: [u16; 21] = [
+    b'\\' as u16, b'E' as u16, b'F' as u16, b'I' as u16, b'\\' as u16,
+    b's' as u16, b'e' as u16, b'r' as u16, b'a' as u16, b'p' as u16,
+    b'h' as u16, b'\\' as u16, b'n' as u16, b'o' as u16, b'p' as u16,
+    b's' as u16, b't' as u16, b'o' as u16, b'r' as u16, b'e' as u16,
+    0u16,
 ];
 
 /// `\EFI\seraph\mapredo` as a NUL-terminated UTF-16 path — the presence of
@@ -662,6 +679,9 @@ unsafe fn boot_sequence(
         &mut unsafe { FirmwareVariables::new(ctx.st) },
         builtin.security_floor(),
     )?;
+    // SAFETY: ctx.esp_root is a valid FAT directory handle; ctx.st and ctx.bs
+    // are valid pre-exit.
+    let pstore = unsafe { step2a_reserve_pstore(&ctx) };
     // SAFETY: ctx.bs is valid pre-exit.
     let workspace = unsafe { TrustWorkspace::allocate(&ctx, &builtin)? };
     // SAFETY: ctx.esp_root is a valid FAT directory handle.
@@ -763,6 +783,7 @@ unsafe fn boot_sequence(
             &uefi_map,
             snapshot,
             &page_table,
+            pstore,
         )?;
     }
     // Scrub the bootloader's own copies of the KASLR entropy words
@@ -1036,14 +1057,15 @@ fn bundle_body(bytes: &[u8], start: u64, len: u64) -> Option<&[u8]>
     bytes.get(start..start.checked_add(len)?)
 }
 
-/// Walk the bundle header twice. The first walk verifies every entry through
-/// `verifier` under its entry name in the role [`verify_bundle`] chooses
-/// (`init` as init, configuration as configuration, every other entry, which
-/// an install path names, as a boot module); the second, once
-/// every entry has passed, ELF-loads the body of the entry named
-/// [`bundle::INIT_ENTRY_NAME`] into a fresh set of segment pages and exposes
-/// every other entry, its trailer included, as a [`BootModule`] referencing the
-/// bundle allocation in place. Last, `store_bytes` is copied into a page
+/// Walk the bundle header twice. The first walk, [`verify_bundle`], checks
+/// the bundle against its signed index and verifies every entry through
+/// `verifier` under its entry name, in the role it chooses (`init` as init,
+/// configuration as configuration, every other entry, which an install path
+/// names, as a boot module); the second, once every entry has passed,
+/// ELF-loads the body of the entry named [`bundle::INIT_ENTRY_NAME`] into a
+/// fresh set of segment pages and exposes every entry but `init` and the
+/// index ([`bundle::INDEX_ENTRY_NAME`]), its trailer included, as a
+/// [`BootModule`] referencing the bundle allocation in place. Last, `store_bytes` is copied into a page
 /// allocation of its own, the trust-store module.
 ///
 /// # Safety
@@ -1086,7 +1108,8 @@ unsafe fn step4_parse_bundle(
         init_body.len() as u64
     );
 
-    // Second walk: expose every entry but init, whole, as a module.
+    // Second walk: expose every entry but init and the index, whole, as a
+    // module.
     let mut modules = [ModuleBody {
         entry: 0,
         physical_base: 0,
@@ -1096,7 +1119,8 @@ unsafe fn step4_parse_bundle(
     for i in 0..header.entry_count
     {
         let (entry, _) = bundle_entry(bytes, i)?;
-        if bundle::name_str(&entry.name) == bundle::INIT_ENTRY_NAME
+        let name = bundle::name_str(&entry.name);
+        if name == bundle::INIT_ENTRY_NAME || name == bundle::INDEX_ENTRY_NAME
         {
             continue;
         }
@@ -1153,31 +1177,104 @@ fn parse_bundle_header(bytes: &[u8]) -> Result<bundle::BundleHeader, BootError>
     })
 }
 
-/// The first walk of [`step4_parse_bundle`]: verify each of the bundle's
-/// `entry_count` entries through `verifier` under its entry name, `init` as init,
-/// an entry under `/config/` as configuration (`bundle::is_configuration`),
-/// save a platform description table, and every other entry, the tables
-/// included, as a boot module, before any is parsed or exposed
-/// (docs/signing.md § Verifier Discipline), and require the boot-time policy
-/// entry `bundle::POLICY_ENTRY_NAME` (docs/signing.md § Configuration). Every
-/// entry but init is named by an install path, so none takes
+/// The first walk of [`step4_parse_bundle`]: check the bundle against its
+/// signed index and verify every entry, before any is parsed or exposed
+/// (docs/signing.md § Which Stage Verifies What, § Verifier Discipline):
+///
+/// 1. the header alone ([`bundle_index_entry`]): bodies in order on pages of
+///    their own, every name `init` or an install path, none twice, and the
+///    index entry `bundle::INDEX_ENTRY_NAME` among them;
+/// 2. the index, verified in the configuration role under its name, then its
+///    verified body parsed (`objsig::index`, [`Names::Bundle`]); no byte of
+///    it is parsed before its signature verifies;
+/// 3. the set ([`bundle_set_matches`]): every other entry named by the
+///    index, and every name of the index an entry; no entry is verified
+///    before the set matches;
+/// 4. each other entry, verified under its name in the role
+///    [`bundle_entry_role`] gives, its body the one its index line holds, and
+///    the boot-time policy `bundle::POLICY_ENTRY_NAME` among them
+///    (docs/signing.md § Configuration).
+///
+/// Every entry but init is named by an install path, so none takes
 /// [`TRUST_STORE_MODULE`], the name the bootloader gives the module it adds.
 /// Returns init's verified body.
 ///
 /// # Errors
-/// [`BootError::SignatureRefused`] for the first entry the verifier refuses;
-/// [`BootError::InvalidBundle`] for an entry other than init not named by an
-/// install path, a second `init` entry or none, a second policy entry or none,
-/// an entry past the end of `bytes`, or an entry whose body does not start at
-/// or past the page boundary after the body before it ([`body_layout_end`]).
+/// [`BootError::SignatureRefused`] for the index or the first entry the
+/// verifier refuses; [`BootError::BundleIndex`] for an entry the index does
+/// not name, a name of the index no entry carries, or a body other than its
+/// line's; [`BootError::InvalidBundle`] for those of [`bundle_index_entry`],
+/// an index that does not parse, and no `init` entry or no policy entry.
 fn verify_bundle<'a>(
     bytes: &'a [u8],
     entry_count: u32,
     verifier: &mut Verifier<'_>,
 ) -> Result<&'a [u8], BootError>
 {
+    let index_object = bundle_index_entry(bytes, entry_count)?;
+    let index_body =
+        verifier.object(index_object, Role::Configuration, bundle::INDEX_ENTRY_NAME)?;
+    let index = Index::parse_as(index_body, Names::Bundle)
+        .map_err(|_| BootError::InvalidBundle("bundle index does not parse"))?;
+    bundle_set_matches(bytes, entry_count, index)?;
+
     let mut init_body: Option<&[u8]> = None;
     let mut policy = false;
+    for i in 0..entry_count
+    {
+        let (entry, object) = bundle_entry(bytes, i)?;
+        let name = bundle::name_str(&entry.name);
+        if name == bundle::INDEX_ENTRY_NAME
+        {
+            continue;
+        }
+        let (body, digest) = verifier.object_and_digest(object, bundle_entry_role(name), name)?;
+        if !index.matches_digest(name, &digest)
+        {
+            return Err(BootError::BundleIndex {
+                object: ObjectName::new(name),
+                reason: "its body is not the one the index names",
+            });
+        }
+        if name == bundle::INIT_ENTRY_NAME
+        {
+            init_body = Some(body);
+        }
+        policy |= name == bundle::POLICY_ENTRY_NAME;
+    }
+    let init_body = init_body.ok_or(BootError::InvalidBundle("bundle missing `init` entry"))?;
+    if !policy
+    {
+        return Err(BootError::InvalidBundle(
+            "bundle missing `/config/boot/policy.conf` entry",
+        ));
+    }
+    Ok(init_body)
+}
+
+/// Most entries a bundle holds: `init`, the index, and
+/// [`MAX_BUNDLE_MODULES`] modules.
+const MAX_BUNDLE_ENTRIES: usize = MAX_BUNDLE_MODULES + 2;
+
+/// The header walk of [`verify_bundle`], which reads no body: each entry's
+/// body at or past the page boundary after the one before it
+/// ([`body_layout_end`]), each name `init` or an install path and none
+/// twice, at most [`MAX_BUNDLE_ENTRIES`] entries. Returns the object of the
+/// index entry, `bundle::INDEX_ENTRY_NAME`.
+///
+/// # Errors
+/// [`BootError::InvalidBundle`] for more entries than the bound, an entry
+/// past the end of `bytes` or out of offset order, a name neither `init` nor
+/// an install path, a name twice, and no index entry.
+fn bundle_index_entry(bytes: &[u8], entry_count: u32) -> Result<&[u8], BootError>
+{
+    if usize::try_from(entry_count).map_or(true, |count| count > MAX_BUNDLE_ENTRIES)
+    {
+        return Err(BootError::InvalidBundle(
+            "bundle exceeds MAX_BOOT_MODULES + 1 entries",
+        ));
+    }
+    let mut index = None;
     let mut layout_end = 0u64;
     for i in 0..entry_count
     {
@@ -1190,53 +1287,95 @@ fn verify_bundle<'a>(
         }
         layout_end = body_layout_end(entry.offset, entry.size);
         let name = bundle::name_str(&entry.name);
-        if name == bundle::INIT_ENTRY_NAME
-        {
-            if init_body.is_some()
-            {
-                return Err(BootError::InvalidBundle(
-                    "bundle has multiple `init` entries",
-                ));
-            }
-            init_body = Some(verifier.object(object, Role::Init, name)?);
-        }
-        else if objsig::name_is_install_path(name)
-        {
-            let role = if bundle::is_configuration(name)
-            {
-                Role::Configuration
-            }
-            else
-            {
-                Role::BootModule
-            };
-            verifier.object(object, role, name)?;
-            if name == bundle::POLICY_ENTRY_NAME
-            {
-                if policy
-                {
-                    return Err(BootError::InvalidBundle(
-                        "bundle has multiple `/config/boot/policy.conf` entries",
-                    ));
-                }
-                policy = true;
-            }
-        }
-        else
+        if name != bundle::INIT_ENTRY_NAME && !objsig::name_is_install_path(name)
         {
             return Err(BootError::InvalidBundle(
                 "bundle has an entry other than `init` not named by an install path",
             ));
         }
+        for earlier in 0..i
+        {
+            if bundle::name_str(&bundle_entry(bytes, earlier)?.0.name) == name
+            {
+                return Err(BootError::InvalidBundle(
+                    "bundle has two entries of one name",
+                ));
+            }
+        }
+        if name == bundle::INDEX_ENTRY_NAME
+        {
+            index = Some(object);
+        }
     }
-    let init_body = init_body.ok_or(BootError::InvalidBundle("bundle missing `init` entry"))?;
-    if !policy
+    index.ok_or(BootError::InvalidBundle(
+        "bundle missing `/config/boot/bundle.index` entry",
+    ))
+}
+
+/// The set check of [`verify_bundle`], on names alone: every entry of the
+/// bundle but the index is named by `index`, and every name of `index` is an
+/// entry's.
+///
+/// # Errors
+/// [`BootError::BundleIndex`] naming the first entry the index does not
+/// name, or the first name of the index no entry carries; those of
+/// [`bundle_entry`].
+fn bundle_set_matches(bytes: &[u8], entry_count: u32, index: Index<'_>) -> Result<(), BootError>
+{
+    for i in 0..entry_count
     {
-        return Err(BootError::InvalidBundle(
-            "bundle missing `/config/boot/policy.conf` entry",
-        ));
+        let (entry, _) = bundle_entry(bytes, i)?;
+        let name = bundle::name_str(&entry.name);
+        if name != bundle::INDEX_ENTRY_NAME && !index.contains(name)
+        {
+            return Err(BootError::BundleIndex {
+                object: ObjectName::new(name),
+                reason: "the index does not name it",
+            });
+        }
     }
-    Ok(init_body)
+    if index.contains(bundle::INDEX_ENTRY_NAME)
+    {
+        return Err(BootError::BundleIndex {
+            object: ObjectName::new(bundle::INDEX_ENTRY_NAME),
+            reason: "the index names itself",
+        });
+    }
+    for line in index.names()
+    {
+        let mut held = false;
+        for i in 0..entry_count
+        {
+            held |= bundle::name_str(&bundle_entry(bytes, i)?.0.name) == line;
+        }
+        if !held
+        {
+            return Err(BootError::BundleIndex {
+                object: ObjectName::new(line),
+                reason: "the index names it and the bundle lacks it",
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The role the bootloader verifies the bundle entry `name` in: init for
+/// `init`, configuration for a name under `/config/` but a platform table
+/// (`bundle::is_configuration`), boot module for every other.
+fn bundle_entry_role(name: &[u8]) -> Role
+{
+    if name == bundle::INIT_ENTRY_NAME
+    {
+        Role::Init
+    }
+    else if bundle::is_configuration(name)
+    {
+        Role::Configuration
+    }
+    else
+    {
+        Role::BootModule
+    }
 }
 
 /// The end of the pages a bundle entry body of `size` bytes at `offset`
@@ -2250,6 +2389,30 @@ unsafe fn nokaslr_override(ctx: &UefiContext) -> KaslrOverride
     }
 }
 
+/// Reserve the persistent-store region (`pstore::reserve`) unless the
+/// `\EFI\seraph\nopstore` knob is present; the first allocation of the boot
+/// after the entry memory-map snapshot's buffer, so that no other allocation
+/// of this boot has taken the base an earlier boot recorded.
+///
+/// # Safety
+/// `ctx.esp_root` must be a valid ESP root directory handle, and `ctx.st`
+/// and `ctx.bs` valid before `ExitBootServices`.
+unsafe fn step2a_reserve_pstore(ctx: &UefiContext) -> PstoreRegion
+{
+    // SAFETY: caller contract; the path is NUL-terminated UTF-16.
+    if unsafe { knob_present(ctx, &NOPSTORE_PATH, "\\EFI\\seraph\\nopstore") }
+    {
+        bprintln!("[--------] boot: pstore: switched off by the nopstore knob");
+        return PstoreRegion::NONE;
+    }
+    // SAFETY: ctx.st and ctx.bs are valid pre-exit (caller contract), and
+    // both values are dropped at the end of the statement.
+    pstore::reserve(
+        &mut unsafe { FirmwareVariables::new(ctx.st) },
+        &mut unsafe { pstore::FirmwareFrames::new(ctx.bs) },
+    )
+}
+
 /// Whether the presence-only knob file at `path` (NUL-terminated UTF-16,
 /// named `name` in logs) exists on the ESP. A failed open reads as an absent
 /// knob; the handle of a successful one is closed at once.
@@ -2918,6 +3081,7 @@ unsafe fn step9_populate_boot_info(
     uefi_map: &uefi::MemoryMapResult,
     snapshot: Snapshot,
     page_table: &arch::current::BootPageTable,
+    pstore: PstoreRegion,
 ) -> Result<(), BootError>
 {
     bprintln!("[--------] boot: step 9/10: populate BootInfo");
@@ -3198,10 +3362,11 @@ unsafe fn step9_populate_boot_info(
     // `physical_base` because `xtask/src/bundle.rs::write_bundle` lays
     // bodies out at a monotonically-increasing aligned cursor and
     // `step4_parse_bundle` preserves header-entry order while filtering
-    // `init` out. The gaps walked here cover the bundle header + entry
-    // table + leading pad, the init ELF source body (no longer needed —
-    // `load_init` copied segments out into separate allocations during
-    // step 4), and any inter-module or trailing slack pages.
+    // `init` and the bundle's index out. The gaps walked here cover the
+    // bundle header + entry table + leading pad, the init ELF source body (no
+    // longer needed — `load_init` copied segments out into separate
+    // allocations during step 4), the index's body (read only by step 4's
+    // verification), and any inter-module or trailing slack pages.
     //
     // Module bodies are minted separately and are skipped here; the
     // trust-store module lies in an allocation of its own, outside the bundle,
@@ -3369,6 +3534,7 @@ unsafe fn step9_populate_boot_info(
                 direct_map_base,
                 kaslr_flags,
                 boot_device: *boot_device,
+                pstore,
                 numa: cpus.numa,
             },
         );
@@ -3523,13 +3689,73 @@ mod tests
         verified_under(&store_of(&ROOT_SEED), entries)
     }
 
-    /// `verify_bundle` of `entries` under the encoded store `store`.
+    /// `verify_bundle` of `entries` and the root's index of them
+    /// ([`indexed`]) under the encoded store `store`.
     fn verified_under(store: &[u8], entries: &[(&str, Vec<u8>)]) -> Result<Vec<u8>, BootError>
+    {
+        verified_as_is(store, &indexed(entries))
+    }
+
+    /// `verify_bundle` of the bundle of `entries` alone, under the encoded
+    /// store `store`.
+    fn verified_as_is(store: &[u8], entries: &[(&str, Vec<u8>)]) -> Result<Vec<u8>, BootError>
     {
         let mut verifier = Verifier::new(TrustStore::parse(store).unwrap());
         let bytes = bundle_of(entries);
         let header = bundle::parse_header(&bytes).unwrap();
         verify_bundle(&bytes, header.entry_count, &mut verifier).map(<[u8]>::to_vec)
+    }
+
+    /// The name of the bundle's index entry.
+    fn index_name() -> &'static str
+    {
+        core::str::from_utf8(bundle::INDEX_ENTRY_NAME).unwrap()
+    }
+
+    /// The text of an index naming each of `entries` with the digest of its
+    /// object's body (of the whole object when it is not signed), in byte
+    /// order, a name given twice once, as `sign_sysroot` writes one; the
+    /// names are not checked, so a test can index one the parser refuses.
+    fn index_of(entries: &[(&str, Vec<u8>)]) -> Vec<u8>
+    {
+        let lines: std::collections::BTreeMap<&[u8], objsig::index::Digest> = entries
+            .iter()
+            .map(|(name, object)| {
+                let body = objsig::split(object).map_or(object.as_slice(), |signed| signed.body());
+                (name.as_bytes(), objsig::index::body_digest(body))
+            })
+            .collect();
+        let mut out = Vec::new();
+        for (name, digest) in lines
+        {
+            out.extend_from_slice(name);
+            out.push(b' ');
+            for byte in digest
+            {
+                out.extend_from_slice(std::format!("{byte:02x}").as_bytes());
+            }
+            out.push(b'\n');
+        }
+        out
+    }
+
+    /// `index` signed by the root in the configuration role, as the bundle's
+    /// index entry.
+    fn index_entry(index: &[u8]) -> (&'static str, Vec<u8>)
+    {
+        let name = index_name();
+        (
+            name,
+            signed(&ROOT_SEED, index, &[Role::Configuration], name.as_bytes()),
+        )
+    }
+
+    /// `entries` and, last, the root's index of them ([`index_of`]).
+    fn indexed<'a>(entries: &[(&'a str, Vec<u8>)]) -> Vec<(&'a str, Vec<u8>)>
+    {
+        let mut out = entries.to_vec();
+        out.push(index_entry(&index_of(entries)));
+        out
     }
 
     /// The name of the boot-time policy entry.
@@ -3552,11 +3778,18 @@ mod tests
         (name, object)
     }
 
-    /// The bootloader's refusal of `entries`: the object it names and the
-    /// verifier's reason.
+    /// The bootloader's refusal of `entries` and the root's index of them:
+    /// the object it names and the verifier's reason.
     fn refusal_under(store: &[u8], entries: &[(&str, Vec<u8>)]) -> (std::string::String, Refusal)
     {
-        match verified_under(store, entries)
+        refusal_as_is(store, &indexed(entries))
+    }
+
+    /// The bootloader's refusal of the bundle of `entries` alone: the object
+    /// it names and the verifier's reason.
+    fn refusal_as_is(store: &[u8], entries: &[(&str, Vec<u8>)]) -> (std::string::String, Refusal)
+    {
+        match verified_as_is(store, entries)
         {
             Err(BootError::SignatureRefused { object, refusal }) => (
                 std::string::String::from_utf8(object.as_bytes().to_vec()).unwrap(),
@@ -3729,7 +3962,7 @@ mod tests
             ("/services/b", module("/services/b")),
             policy(&[Role::Configuration]),
         ];
-        let bytes = bundle_of(&entries);
+        let bytes = bundle_of(&indexed(&entries));
         let store = store_of(&ROOT_SEED);
         let verify = |bytes: &[u8]| {
             let mut verifier = Verifier::new(TrustStore::parse(&store).unwrap());
@@ -3784,7 +4017,7 @@ mod tests
                 policy(&[Role::Configuration]),
             ]),
             Err(BootError::InvalidBundle(
-                "bundle has multiple `/config/boot/policy.conf` entries"
+                "bundle has two entries of one name"
             ))
         ));
         let store = store_of(&ROOT_SEED);
@@ -3816,14 +4049,189 @@ mod tests
             .into_iter()
             .filter(|&role| role != Role::Configuration)
             .collect();
+        // The index, the first configuration entry the bootloader verifies.
         let scoped = store_scoped(&ROOT_SEED, RoleSet::of(&without_configuration));
         assert_eq!(
             refusal_under(&scoped, &[("init", init), policy(&[Role::Configuration])]),
             (
-                policy_name().into(),
+                index_name().into(),
                 Refusal::Failed(RecordFailure::KeyUsage)
             )
         );
+    }
+
+    // Defect caught: an entry added to the unsigned container, though signed
+    // for its name and role, exposed as a boot module and so run by devmgr
+    // as a boot-bundle driver; an entry's body swapped for another validly
+    // signed one, or an entry the index names dropped; the index parsed
+    // before its signature verifies, or an entry verified before the set
+    // matches the index (docs/signing.md § Which Stage Verifies What).
+    #[test]
+    fn the_bundle_is_the_set_its_signed_index_names()
+    {
+        const DEVMGR: &str = "/services/devmgr";
+        const SERIAL: &str = "/services/drivers/serial";
+        let init = (
+            "init",
+            signed(&ROOT_SEED, b"init image", &[Role::Init], b"init"),
+        );
+        let module = |name: &'static str, body: &[u8]| {
+            (
+                name,
+                signed(
+                    &ROOT_SEED,
+                    body,
+                    &[Role::Service, Role::BootModule],
+                    name.as_bytes(),
+                ),
+            )
+        };
+        let devmgr = module(DEVMGR, b"devmgr image");
+        let base = [init, devmgr.clone(), policy(&[Role::Configuration])];
+        let store = store_of(&ROOT_SEED);
+        let as_is = |entries: &[(&str, Vec<u8>)]| verified_as_is(&store, entries);
+        let index = index_entry(&index_of(&base));
+        let with = |extra: &[(&'static str, Vec<u8>)]| {
+            let mut entries = base.to_vec();
+            entries.extend_from_slice(extra);
+            entries
+        };
+        let index_refusal = |result: Result<Vec<u8>, BootError>| match result
+        {
+            Err(BootError::BundleIndex { object, reason }) => (
+                std::string::String::from_utf8(object.as_bytes().to_vec()).unwrap(),
+                reason,
+            ),
+            other => panic!("expected an index refusal, got {other:?}"),
+        };
+        assert_eq!(
+            as_is(&with(std::slice::from_ref(&index))).unwrap(),
+            b"init image"
+        );
+
+        // A boot-bundle driver signed for its name and the boot-module role,
+        // added to the container; refused before it is verified, so an
+        // unsigned one is refused the same way.
+        let serial = module(SERIAL, b"serial driver image");
+        let unindexed = "the index does not name it";
+        assert_eq!(
+            index_refusal(as_is(&with(&[serial.clone(), index.clone()]))),
+            (SERIAL.into(), unindexed)
+        );
+        assert_eq!(
+            index_refusal(as_is(&with(&[
+                (SERIAL, b"not an object".to_vec()),
+                index.clone()
+            ]))),
+            (SERIAL.into(), unindexed)
+        );
+        // Another validly signed body for an entry the index names.
+        let mut mixed = with(std::slice::from_ref(&index));
+        mixed[1] = module(DEVMGR, b"another devmgr image");
+        assert_eq!(
+            index_refusal(as_is(&mixed)),
+            (DEVMGR.into(), "its body is not the one the index names")
+        );
+        // An entry the index names dropped from the bundle.
+        let lacks = "the index names it and the bundle lacks it";
+        let mut dropped = base.to_vec();
+        dropped.remove(1);
+        dropped.push(index.clone());
+        assert_eq!(index_refusal(as_is(&dropped)), (DEVMGR.into(), lacks));
+        assert_eq!(
+            index_refusal(as_is(&with(&[index_entry(&index_of(&with(&[serial])))]))),
+            (SERIAL.into(), lacks)
+        );
+        // An index naming itself.
+        let mut self_named = base.to_vec();
+        self_named.push((index_name(), Vec::new()));
+        assert_eq!(
+            index_refusal(as_is(&with(&[index_entry(&index_of(&self_named))]))),
+            (index_name().into(), "the index names itself")
+        );
+    }
+
+    // Defect caught: a bundle booted without its index or with two, or an
+    // index parsed before the verifier accepts it in the configuration role
+    // under its name.
+    #[test]
+    fn the_index_is_one_entry_verified_as_configuration_before_it_is_parsed()
+    {
+        let base = [
+            (
+                "init",
+                signed(&ROOT_SEED, b"init image", &[Role::Init], b"init"),
+            ),
+            policy(&[Role::Configuration]),
+        ];
+        let store = store_of(&ROOT_SEED);
+        let as_is = |entries: &[(&str, Vec<u8>)]| verified_as_is(&store, entries);
+        let index = index_entry(&index_of(&base));
+        let with = |extra: &[(&'static str, Vec<u8>)]| {
+            let mut entries = base.to_vec();
+            entries.extend_from_slice(extra);
+            entries
+        };
+        assert_eq!(
+            as_is(&with(std::slice::from_ref(&index))).unwrap(),
+            b"init image"
+        );
+        // No index, or two.
+        assert!(matches!(
+            as_is(&base),
+            Err(BootError::InvalidBundle(
+                "bundle missing `/config/boot/bundle.index` entry"
+            ))
+        ));
+        assert!(matches!(
+            as_is(&with(&[index.clone(), index])),
+            Err(BootError::InvalidBundle(
+                "bundle has two entries of one name"
+            ))
+        ));
+        // An index that is not signed, or not for configuration: refused by
+        // the verifier before a byte of it is parsed, so one that would not
+        // parse is refused the same way.
+        let text = index_of(&base);
+        for body in [text.as_slice(), b"not an index"]
+        {
+            assert!(matches!(
+                refusal_as_is(&store, &with(&[(index_name(), body.to_vec())])),
+                (name, Refusal::Parse(_)) if name == index_name()
+            ));
+        }
+        let as_module = signed(
+            &ROOT_SEED,
+            &text,
+            &[Role::BootModule],
+            bundle::INDEX_ENTRY_NAME,
+        );
+        assert_eq!(
+            refusal_as_is(&store, &with(&[(index_name(), as_module)])),
+            (index_name().into(), Refusal::Failed(RecordFailure::Role))
+        );
+        // A signed index that does not parse.
+        assert!(matches!(
+            as_is(&with(&[index_entry(b"not an index")])),
+            Err(BootError::InvalidBundle("bundle index does not parse"))
+        ));
+    }
+
+    // Defect caught: a bundle of more entries than the bootloader exposes
+    // walked whole, the name check of each entry against every one before it
+    // left unbounded.
+    #[test]
+    fn a_bundle_of_more_entries_than_the_modules_is_refused()
+    {
+        let entries: Vec<(&str, Vec<u8>)> = (0..=super::MAX_BUNDLE_ENTRIES)
+            .map(|_| ("init", Vec::new()))
+            .collect();
+        assert!(matches!(
+            verified_as_is(&store_of(&ROOT_SEED), &entries),
+            Err(BootError::InvalidBundle(
+                "bundle exceeds MAX_BOOT_MODULES + 1 entries"
+            ))
+        ));
     }
 
     // Defect caught: a platform description table verified in the

@@ -261,16 +261,18 @@ devmgr collects declarations from two places:
 ### Declaration Bounds
 
 A declaration is untrusted input to devmgr, and devmgr acts only on one a key the system trusts
-signed for its driver: a boot-bundle declaration from a module the bootloader verified, a
-drivers-directory one from a copy procmgr verified in the driver role under the entry's install
-path whose body is the one the directory's signed index holds ([signing.md](signing.md)
-§ Threat Model). Writing `/services/drivers/` therefore supplies no declaration, and runs no
-driver, that the deployer did not install: a driver the index does not name is not read, an
-older signed copy of one it names is refused, and a removed one is reported. A whole older
-directory with its older index still verifies, as an older configuration directory does
-([signing.md](signing.md) § Threat Model, Driver removal, addition or mixing). The bounds
-below make sure a declaration never claims more than its device and the system's policy give
-it, whoever signed it:
+signed for its driver: a boot-bundle declaration from a module the bootloader verified whose body
+is the one the bundle's signed index holds, a drivers-directory one from a copy procmgr verified in
+the driver role under the entry's install path whose body is the one the directory's signed index
+holds ([signing.md](signing.md) § Threat Model). Writing `/services/drivers/` therefore supplies
+no declaration, and runs no driver, that the deployer did not install: a driver the index does not
+name is not read, an older signed copy of one it names is refused, and a removed one is reported.
+Writing the bootstrap bundle supplies none either: the bootloader refuses a bundle with an entry its
+index does not name, or with a body its index does not hold. A whole older directory or bundle with
+its older index still verifies, as an older configuration directory does ([signing.md](signing.md)
+§ Threat Model, Driver removal, addition or mixing, and Bundle entry removal, addition or
+mixing). The bounds below make sure a declaration never claims more than its device and the
+system's policy give it, whoever signed it:
 
 - **Resources.** devmgr carves only from the device record. A declaration selects among the
   record's resources; it cannot name an address, a port, an interrupt, or a DMA right the

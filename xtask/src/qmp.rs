@@ -10,7 +10,8 @@
 //! and `quit` (snapshot-resume test), `stop` + `pmemsave` (the ACPI table
 //! capture), `blockdev-add`, `device_add` and `device_del` (the hotplug
 //! test), and
-//! `system_powerdown` (the power-button test); and waits for the
+//! `system_powerdown` (the power-button test), `system_reset` (the persistent-store
+//! test); and waits for the
 //! `SHUTDOWN` event (the reboot and power-button tests, and the classified
 //! run, `commands/run/classified.rs`) and the
 //! `DEVICE_DELETED` event (the hotplug test).
@@ -471,6 +472,17 @@ fn device_deleted(line: &str, id: &str) -> bool
 {
     string_field(line, "event") == Some("DEVICE_DELETED")
         && string_field(line, "device") == Some(id)
+}
+
+/// Reset the guest as a warm reset does (`system_reset`): QEMU restarts it
+/// on the same serial stream and keeps RAM, which holds when QEMU runs without
+/// `-no-reboot`.
+pub fn system_reset(socket: &Path) -> Result<()>
+{
+    let mut client = Client::connect(socket)?;
+    client.send(r#"{"execute":"system_reset"}"#)?;
+    client.read_result().context("system_reset")?;
+    Ok(())
 }
 
 /// Ask QEMU to exit. The response read is best-effort: QEMU may close the

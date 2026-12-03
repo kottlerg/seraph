@@ -1651,7 +1651,7 @@ specific slot numbers.
 | 2 | 7 | Mmio capabilities, Map and Write rights (one over the kernel console UART on RISC-V, then one per validated `BootInfo.mmio_apertures` entry) |
 | 3 | 7 | SchedControl capability (band `[1, PRIORITY_MAX]`) |
 | 4 | 7 | One root Interrupt range capability (every valid IRQ id on the architecture; Notify and Mint rights) |
-| 5 | 7 | Map-only Memory capabilities (one per `AcpiReclaimable` memory-map region, as many as the map reports, then the page holding `BootInfo.acpi_rsdp`, then the `BootInfo.device_tree` blob) |
+| 5 | 7 | Map-only Memory capabilities (one per `AcpiReclaimable` memory-map region, as many as the map reports, then the page holding `BootInfo.acpi_rsdp`, then the `BootInfo.device_tree` blob), then, when the boot has one, the persistent-store region's Memory capability (Map and Write) |
 | 6 | 7 | One root IoPort capability over the full 64K I/O port space (x86-64 only), or one SbiControl capability carrying every sanctioned SBI right (RISC-V only) |
 | 7 | 7 | One EntropyControl capability carrying Contribute |
 | 8 | 7 | One KernelLog capability carrying Read |

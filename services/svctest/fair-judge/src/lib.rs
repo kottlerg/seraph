@@ -4,17 +4,19 @@
 // services/svctest/fair-judge/src/lib.rs
 
 //! The judgement of the `fair_load` phase's median call under a load, as pure
-//! host-tested logic: which calls a host stall of the probe's CPU overlapped,
+//! host-tested logic: which calls a host stall overlapped,
 //! the median of the rest, and whether too few calls are left to take one,
 //! with the cause of the shortfall. The phase
 //! (`services/svctest/src/phases/fair_load.rs`) measures; this crate decides.
 //!
-//! The stalls are the spans over which a thread that outranks every fair
-//! thread on the probe's CPU did not run: the kernel runs such a thread at its
-//! wake whatever fair work the CPU holds, so a wake that came late is the host
-//! holding the CPU, not the kernel running something else there. A call
-//! slower than the rules' `slow` that overlaps one is left out of the median. A
-//! call the kernel delayed overlaps none.
+//! The stalls are the spans over which a sleeping thread that outranks every
+//! fair thread on the probe's CPU did not run: the kernel runs such a thread at
+//! its wake whatever fair work the CPU holds, and CPU 0's tick makes every
+//! timed wake, so a wake that came late is the host holding the probe's CPU or
+//! CPU 0, not the kernel running something else there. Either hold delays the
+//! probe's calls. A call slower than the rules' `slow` that overlaps a stall is
+//! left out of the median, a call the kernel delayed as well when a stall
+//! overlaps it; one that no stall overlaps stays, however slow.
 
 use std::time::Duration;
 
@@ -69,11 +71,11 @@ pub struct MedianRules
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shortfall
 {
-    /// The probe made its calls at a rate, over the time its CPU ran, that
-    /// gives the minimum over the whole window: the host held the CPU.
+    /// The probe made its calls at a rate, over the time outside the stalls,
+    /// that gives the minimum over the whole window: the host held the CPUs.
     HostStalls,
-    /// The probe made too few calls even over the time its CPU ran: the
-    /// kernel ran it too little.
+    /// The probe made too few calls even over the time outside the stalls:
+    /// the kernel ran it too little.
     Kernel,
 }
 
@@ -121,9 +123,9 @@ pub fn stalled_within(stalls: &[Span], window: Span) -> Duration
 /// `rules.slow` that a stall overlaps left out, by `rules`.
 ///
 /// With fewer than `rules.min_calls` left, the shortfall is the host's when
-/// the probe's calls over the time its CPU ran, the window less the stalls in
-/// it, come at a rate that gives the minimum over the whole window, and the
-/// kernel's otherwise.
+/// the probe's calls over the time outside the stalls, the window less the
+/// stalls in it, come at a rate that gives the minimum over the whole window,
+/// and the kernel's otherwise.
 #[must_use]
 pub fn judge_median(
     calls: &[Span],

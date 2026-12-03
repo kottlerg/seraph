@@ -8,7 +8,7 @@ edition.workspace = true
 publish.workspace = true
 
 # Pure logic: the fair_load phase's median judgement under a load, with the
-# host stalls of the probe's CPU left out. Built against std, as svctest is.
+# slow calls a host stall overlapped left out. Built against std, as svctest is.
 # Host-tested.
 
 [lints]

@@ -47,13 +47,17 @@
 //! Under the mixed load the spinners are no such witness: logd and its
 //! callers are not pinned, so the kernel may run them on the probe's CPU while
 //! the spinners wait. A watcher at [`STALL_WATCH_LEVEL`], above every fair
-//! level, pinned to the probe's CPU, sleeps a millisecond at a time instead;
-//! the kernel runs it at each wake whatever fair work the CPU holds, so a
-//! sleep that took past [`STALL_GAP`] is the host holding the CPU. A logd call
-//! past [`TIMED_BOUND`] that such a stall overlaps is left out of the median.
-//! With fewer than [`MIN_MEDIAN_CALLS`] calls left, the phase fails without a
-//! median, as host stalls when the probe's calls over the time its CPU ran
-//! come at a rate that gives that many over its whole window, and as the
+//! level, pinned to the probe's CPU, sleeps a millisecond at a time instead.
+//! The kernel runs it at each wake whatever fair work the CPU holds, and only
+//! CPU 0's tick wakes a sleeper, so a sleep that took past [`STALL_GAP`] is the
+//! host holding the probe's CPU or CPU 0. Either hold delays the probe's
+//! calls: CPU 0's tick also ends the probe's own sleeps between calls, and
+//! logd and its callers may run on CPU 0. A logd call past [`TIMED_BOUND`]
+//! that such a stall overlaps is left out of the median, whether or not the
+//! kernel delayed it too; one no stall overlaps stays. With fewer than
+//! [`MIN_MEDIAN_CALLS`] calls left, the phase fails without a median, as host
+//! stalls when the probe's calls over the time outside the stalls come at a
+//! rate that gives that many over its whole window, and as the
 //! kernel running the probe too little otherwise (`svctest_fair_judge`).
 
 use std::os::seraph::thread::BuilderExt;
@@ -145,7 +149,7 @@ const STALL_WATCH_LEVEL: u8 = 21;
 const STALL_WATCH_SLEEP: Duration = Duration::from_millis(1);
 
 /// The length past which one of the stall watcher's sleeps is a host stall
-/// of its CPU: half the default level's slice, well past a 1 ms sleep's wake
+/// of its CPU or of CPU 0, whose tick wakes it: half the default level's slice, well past a 1 ms sleep's wake
 /// at the next tick and the RT work above the watcher's level.
 const STALL_GAP: Duration = Duration::from_millis(5);
 
@@ -193,7 +197,7 @@ struct Rate
 }
 
 /// A run of the CPU-bound load: the probe's calls and the witness's rate,
-/// and the probe's window, its logd calls and the stalls of its CPU the stall
+/// and the probe's window, its logd calls and the host stalls the stall
 /// watcher saw, as spans from the load's start (no stall without the
 /// watcher).
 struct SpinRun

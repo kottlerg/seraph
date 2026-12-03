@@ -3,6 +3,8 @@
 
 // services/svctest/fair-judge/src/tests.rs
 
+//! Host tests of the median judgement, the stall cover, and the quantile.
+
 use std::time::Duration;
 
 use super::{MedianRules, MedianVerdict, Shortfall, Span, judge_median, quantile, stalled_within};
@@ -84,7 +86,7 @@ fn a_median_is_never_taken_over_fewer_calls_than_the_minimum()
 #[test]
 fn a_shortfall_over_a_stalled_cpu_is_the_hosts()
 {
-    // The probe's CPU stalled for all but 75 ms of the window and the probe
+    // The watcher saw stalls for all but 75 ms of the window and the probe
     // made one call, which a stall overlaps: at one call per 75 ms of running,
     // the whole window gives nineteen.
     let window = span(ms(300), ms(1425));

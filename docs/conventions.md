@@ -95,9 +95,11 @@ Each `Y` bump (`v0.1.0`, `v0.2.0`, …) and each `Z` patch (`v0.1.1`, …), ship
 a GitHub milestone. The current milestone is the lowest-versioned open one. Only an Issue that
 cannot be worked on now MAY stay unassigned: it needs hardware the project does not have, it is
 not possible yet, or whether it belongs in the project is itself undecided. Its body MUST state
-which. Every other Issue carries a milestone from creation: the current milestone, or a later
-one when it depends on an Issue of that milestone, which its body names. The size of a milestone
-and the date of a release are not reasons for a later milestone or for none. A follow-up Issue
+which. Every other Issue carries a milestone from creation: the current milestone, a later one
+when it depends on an Issue of that milestone, or the planned milestone a planning Issue assigns
+it, which its body names. A planning Issue's sequence of planned milestones, each with its theme,
+is the maintainer's to approve. The size of a milestone and the date of a release are not reasons
+for a later milestone or for none, nor for moving an Issue out of its milestone. A follow-up Issue
 the pre-merge review files (§ Follow-up Issues) MUST carry the current milestone: it records
 findings on work the current release contains, and step 8 of § Release Production settles it
 when the release closes. A rolling Issue belongs to that one milestone: step 8 closes it, and it

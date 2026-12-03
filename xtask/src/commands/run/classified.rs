@@ -2425,7 +2425,7 @@ mod tests
     fn qemu_sigsegv_no_marker_classifies_qemu_crash()
     {
         let markers = default_markers();
-        let log = "[0.12] INFO   [init] requesting procmgr to create vfsd (with caps)\n\
+        let log = "[0.12] INFO   [init] phase 1 bootstrap complete\n\
                    [0.13] INFO   [devmgr] devmgr: ECAM phys=0xe0000000 size=0x10000000 buses 0..=255\n";
         let (status, matched) = classify(RC_SIGSEGV, false, log, &markers);
         assert!(matches!(status, Status::QemuCrash(c) if c == RC_SIGSEGV));

@@ -227,8 +227,8 @@ const RETYPE_PAUSE: Duration = Duration::from_secs(2);
 /// The route to `target`'s thread.
 fn route(target: Target) -> Route
 {
-    const MEMMGR_BIAS: &str = "init: memmgr image bias=";
-    const PROCMGR_BIAS: &str = "init: procmgr image bias=";
+    const MEMMGR_BIAS: &str = "[init] memmgr image bias=";
+    const PROCMGR_BIAS: &str = "[init] procmgr image bias=";
     match target
     {
         // A receive thread other than the main one, in the admission of an

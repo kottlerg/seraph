@@ -33,7 +33,7 @@ console-prefix/
 
 | Consumer | Use |
 |---|---|
-| [`services/logd/codec`](../../services/logd/codec/README.md) | The prefix init-logd and logd write before each console line |
+| [`services/logd/codec`](../../services/logd/codec/README.md) | The prefix init-logd and logd write before each console line, and init's main thread before init-logd is spawned |
 | [`core/kernel`](../../core/kernel/README.md) | The prefix of every line the kernel writes itself (`console.rs`) |
 | [`core/ktest`](../../core/ktest/README.md) | The prefix of a kernel log record ktest renders |
 | [`xtask`](../../xtask/README.md) | The level tags its boot-log readers parse |

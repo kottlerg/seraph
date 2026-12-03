@@ -191,7 +191,7 @@ serves the bootstrap rounds of memmgr, procmgr, devmgr, vfsd and svcmgr, and rea
 thread while it waits for each request ([init Bootstrap Stages § A death during the
 bootstrap](../services/init/docs/bootstrap.md#a-death-during-the-bootstrap)). A death init sees
 there is system death, and before the handover system death is a logged halt, not a power-off:
-init logs `init: FATAL: <service> died during its bootstrap (exit reason 0x<reason>)`, serves
+init logs `FATAL: <service> died in bootstrap, exit reason 0x<reason>`, serves
 nothing more and its main thread exits, and the system stays up, halted, until an operator or a
 watchdog acts. No power-off is reachable there on x86-64: S5 needs the `\_S5_` sleep value, which
 only acpid evaluates, and acpid is a driver launched after the handover. One halt on both

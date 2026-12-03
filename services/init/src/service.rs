@@ -17,6 +17,7 @@ use crate::{BootChild, idle_loop};
 use crate::{module_name, walk};
 use init_log_levels::Service;
 use init_protocol::{CapType, InitInfo};
+use ipc::stream_labels::{LEVEL_EMERGENCY, LEVEL_ERROR, LEVEL_INFO, LEVEL_WARN};
 use ipc::{IpcMessage, procmgr_errors, procmgr_labels, svcmgr_labels};
 use svcmgr_endowment::{SubstrateObserver, encode_substrate};
 
@@ -91,7 +92,8 @@ fn create_from_module(
 ) -> Option<(u64, u64)>
 {
     let (module, len, name) = module;
-    let failed = |what: &str| log_parts(&[name, b": CREATE_PROCESS ", what.as_bytes()]);
+    let failed =
+        |what: &str| log_parts(LEVEL_ERROR, &[name, b": CREATE_PROCESS ", what.as_bytes()]);
     let label = procmgr_labels::CREATE_PROCESS
         | flags
         | argv_env
@@ -142,7 +144,7 @@ fn create_from_module(
         }
         (procmgr_errors::SIGNATURE_REFUSED, _) =>
         {
-            failed("refused: the signature did not verify");
+            failed("refused, signature not verified");
             None
         }
         _ =>
@@ -200,7 +202,10 @@ fn configure_child_namespace(
     let Ok(ns_cap) = syscall::cap_copy(system_root_cap, init_self_cspace, syscall::RIGHTS_EP_SEND)
     else
     {
-        log("phase 3: cap_copy of system root for child failed");
+        log(
+            LEVEL_ERROR,
+            "phase 3: cap_copy of system root for child failed",
+        );
         destroy_partial_child(process_handle, ipc_buf);
         return false;
     };
@@ -212,7 +217,7 @@ fn configure_child_namespace(
         let Some(c) = (unsafe { walk::walk_to_dir(system_root_cap, path, rights, ipc_buf) })
         else
         {
-            log("phase 3: cwd walk for child failed");
+            log(LEVEL_ERROR, "phase 3: cwd walk for child failed");
             let _ = syscall::cap_delete(ns_cap);
             destroy_partial_child(process_handle, ipc_buf);
             return false;
@@ -244,7 +249,7 @@ fn configure_child_namespace(
         Ok(r) if r.label == 0 => true,
         _ =>
         {
-            log("phase 3: CONFIGURE_NAMESPACE failed");
+            log(LEVEL_ERROR, "phase 3: CONFIGURE_NAMESPACE failed");
             destroy_partial_child(process_handle, ipc_buf);
             false
         }
@@ -281,12 +286,12 @@ fn start_process(process_handle: u64, ipc_buf: *mut u64, ok_msg: &str, fail_msg:
     {
         Ok(reply) if reply.label == 0 =>
         {
-            log(ok_msg);
+            log(LEVEL_INFO, ok_msg);
             true
         }
         _ =>
         {
-            log(fail_msg);
+            log(LEVEL_ERROR, fail_msg);
             false
         }
     }
@@ -333,7 +338,7 @@ fn serve_checked(
 {
     // SAFETY: ipc_buf is caller's registered IPC buffer.
     unsafe { crate::serve_child(bootstrap_ep, child, ipc_buf, done, caps, data) }
-        .inspect_err(|_| log(context))
+        .inspect_err(|_| log(LEVEL_ERROR, context))
 }
 
 // ── Hardware cap partitioning for devmgr ────────────────────────────────────
@@ -481,7 +486,10 @@ fn pooled_extents(info: &InitInfo) -> impl Iterator<Item = (u64, u64)> + '_
         }
         else
         {
-            log("devmgr: an extent of init's own memory unread; sent as all memory");
+            log(
+                LEVEL_WARN,
+                "devmgr: an extent of init's own memory unread, sent as all memory",
+            );
             (0, u64::MAX)
         }
     });
@@ -614,13 +622,16 @@ fn serve_module_rounds(
                 .map(|d| d.aux1)
             else
             {
-                log("devmgr: boot module has no descriptor; module skipped");
+                log(
+                    LEVEL_WARN,
+                    "devmgr: boot module without a descriptor skipped",
+                );
                 continue;
             };
             let Ok(copy) = syscall::cap_derive(entry.slot, MODULE_COPY_RIGHTS)
             else
             {
-                log("devmgr: boot module cap derive failed; module skipped");
+                log(LEVEL_WARN, "devmgr: boot module cap derive failed");
                 continue;
             };
             // The loop breaks once `n` reaches `MODULES_PER_ROUND`, so both slots exist.
@@ -738,7 +749,7 @@ fn serve_region_rounds(
             let Ok(c) = syscall::cap_derive(slot, syscall::RIGHTS_ALL)
             else
             {
-                log("devmgr: region cap derive failed; region skipped");
+                log(LEVEL_WARN, "devmgr: region cap derive failed");
                 continue;
             };
             // At most four regions are taken, matching the four cap and pair slots.
@@ -857,7 +868,7 @@ pub fn create_devmgr_with_caps(
     let Ok(registry_copy) = syscall::cap_derive(registry_ep, syscall::RIGHTS_ALL)
     else
     {
-        log("devmgr: registry cap derive failed");
+        log(LEVEL_ERROR, "devmgr: registry cap derive failed");
         destroy_partial_child(process_handle, ipc_buf);
         return None;
     };
@@ -902,7 +913,7 @@ pub fn create_devmgr_with_caps(
     if !start_process(
         process_handle,
         ipc_buf,
-        "devmgr started; serving bootstrap",
+        "devmgr started",
         "devmgr: START_PROCESS failed",
     )
     {
@@ -1060,11 +1071,14 @@ pub fn create_devmgr_with_caps(
     };
     if prep_failed
     {
-        log("devmgr: SVCMGR_BUNDLE prep skipped — no svcmgr service endpoint");
+        log(
+            LEVEL_ERROR,
+            "devmgr: no svcmgr service endpoint for SVCMGR_BUNDLE",
+        );
     }
     else if svcmgr_publish == 0
     {
-        log("devmgr: PUBLISH_AUTHORITY cap derive failed");
+        log(LEVEL_ERROR, "devmgr: PUBLISH_AUTHORITY cap derive failed");
     }
     if svcmgr_publish == 0
     {
@@ -1158,7 +1172,7 @@ fn request_block_class(registry_ep: u64, ipc_buf: *mut u64) -> Option<u64>
     let _ = syscall::cap_delete(minter);
     if block_class.is_err()
     {
-        log("vfsd: devmgr refused the block class SEND");
+        log(LEVEL_WARN, "vfsd: devmgr refused the block class SEND");
     }
     block_class.ok()
 }
@@ -1245,7 +1259,7 @@ pub fn create_vfsd_with_caps(
     if !start_process(
         process_handle,
         ipc_buf,
-        "vfsd started; serving bootstrap",
+        "vfsd started",
         "vfsd: START_PROCESS failed",
     )
     {
@@ -1375,7 +1389,10 @@ pub fn create_svcmgr_from_file(
         }
         let _ = syscall::cap_delete(walked.file_cap);
         let _ = syscall::cap_delete(badged_creator);
-        log("phase 3: svcmgr CREATE_FROM_FILE request not built");
+        log(
+            LEVEL_ERROR,
+            "phase 3: svcmgr CREATE_FROM_FILE request not built",
+        );
         return None;
     };
     let msg = builder.build();
@@ -1389,12 +1406,15 @@ pub fn create_svcmgr_from_file(
     let Ok(reply) = call
     else
     {
-        log("phase 3: svcmgr CREATE_FROM_FILE ipc_call failed");
+        log(
+            LEVEL_ERROR,
+            "phase 3: svcmgr CREATE_FROM_FILE ipc_call failed",
+        );
         return None;
     };
     if reply.label != 0
     {
-        log("phase 3: svcmgr CREATE_FROM_FILE failed");
+        log(LEVEL_ERROR, "phase 3: svcmgr CREATE_FROM_FILE failed");
         return None;
     }
 
@@ -1405,13 +1425,13 @@ pub fn create_svcmgr_from_file(
         [process_handle, thread_cap, ..] => (process_handle, thread_cap),
         [process_handle] =>
         {
-            log("phase 3: svcmgr reply missing its thread cap");
+            log(LEVEL_ERROR, "phase 3: svcmgr reply missing its thread cap");
             destroy_partial_child(process_handle, ipc_buf);
             return None;
         }
         [] =>
         {
-            log("phase 3: svcmgr reply missing caps");
+            log(LEVEL_ERROR, "phase 3: svcmgr reply missing caps");
             return None;
         }
     };
@@ -1588,14 +1608,14 @@ fn endow_svcmgr(
     let Ok(service_copy) = syscall::cap_derive(endow.svcmgr_service_ep, syscall::RIGHTS_ALL)
     else
     {
-        log("phase 3: svcmgr service-ep derive failed; svcmgr not started");
+        log(LEVEL_ERROR, "phase 3: svcmgr service-ep derive failed");
         destroy_partial_child(process_handle, ipc_buf);
         return false;
     };
     let Ok(boot_copy) = syscall::cap_derive(endow.svcmgr_bootstrap_ep, syscall::RIGHTS_ALL)
     else
     {
-        log("phase 3: svcmgr bootstrap-ep derive failed; svcmgr not started");
+        log(LEVEL_ERROR, "phase 3: svcmgr bootstrap-ep derive failed");
         destroy_partial_child(process_handle, ipc_buf);
         return false;
     };
@@ -1603,7 +1623,7 @@ fn endow_svcmgr(
     if !start_process(
         process_handle,
         ipc_buf,
-        "phase 3: svcmgr started; serving endowment",
+        "phase 3: svcmgr started",
         "phase 3: svcmgr START_PROCESS failed",
     )
     {
@@ -1765,7 +1785,10 @@ fn serve_substrate_rounds(
                 }
                 else
                 {
-                    log("phase 3: substrate address-space observer cap not derived");
+                    log(
+                        LEVEL_WARN,
+                        "phase 3: substrate address-space observer cap not derived",
+                    );
                     SubstrateObserver::None
                 }
             }
@@ -1774,7 +1797,10 @@ fn serve_substrate_rounds(
         let Some(round) = encode_substrate(name, caps.thread, observer)
         else
         {
-            log("phase 3: substrate name exceeds svcmgr's NAME_MAX; not endowed");
+            log(
+                LEVEL_WARN,
+                "phase 3: substrate name past svcmgr's NAME_MAX not endowed",
+            );
             if let SubstrateObserver::AddressSpace(control) = observer
             {
                 let _ = syscall::cap_delete(control);
@@ -1861,11 +1887,13 @@ pub fn phase3_svcmgr_handover(
     let Ok(svcmgr_bootstrap_ep) = syscall::cap_create_endpoint(crate::endpoint_slab())
     else
     {
-        log("phase 3: cannot create svcmgr bootstrap endpoint");
+        log(
+            LEVEL_EMERGENCY,
+            "phase 3: cannot create svcmgr bootstrap endpoint",
+        );
         idle_loop();
     };
 
-    log("phase 3: loading svcmgr from /services/svcmgr");
     let Some((svcmgr_handle, svcmgr_child)) = create_svcmgr_from_file(
         info,
         procmgr_ep,
@@ -1876,7 +1904,7 @@ pub fn phase3_svcmgr_handover(
     )
     else
     {
-        log("phase 3: failed to create svcmgr, idling");
+        log(LEVEL_EMERGENCY, "phase 3: svcmgr create failed");
         idle_loop();
     };
 
@@ -1954,7 +1982,10 @@ pub fn phase3_svcmgr_handover(
     }
     else
     {
-        log("phase 3: svcmgr endowment failed; handover skipped");
+        log(
+            LEVEL_ERROR,
+            "phase 3: svcmgr endowment failed, handover skipped",
+        );
     }
 
     // Reap-handoff (donation + arm): stream init's reclaimable Memory caps to
@@ -1975,7 +2006,7 @@ pub fn phase3_svcmgr_handover(
         );
     }
 
-    log("main thread exiting; init handed off to procmgr for reap");
+    log(LEVEL_INFO, "main thread exiting");
     syscall::thread_exit();
 }
 
@@ -1998,11 +2029,11 @@ fn send_handover_complete(svcmgr_service_ep: u64, ipc_buf: *mut u64)
             let _ = syscall::cap_delete(handover_send);
             match result
             {
-                Ok(reply) if reply.label == 0 => log("phase 3: handover complete"),
-                _ => log("phase 3: handover failed"),
+                Ok(reply) if reply.label == 0 => log(LEVEL_INFO, "phase 3: handover complete"),
+                _ => log(LEVEL_ERROR, "phase 3: handover failed"),
             }
         }
-        Err(_) => log("phase 3: handover cap derive failed"),
+        Err(_) => log(LEVEL_ERROR, "phase 3: handover cap derive failed"),
     }
 }
 
@@ -2039,8 +2070,8 @@ unsafe fn send_teardown_round(procmgr_ep: u64, slots: &[u64], ipc_buf: *mut u64)
     {
         Ok(reply) if reply.label == ipc::procmgr_errors::SUCCESS =>
         {}
-        Ok(_) => log("reap-handoff: donation round refused"),
-        Err(_) => log("reap-handoff: donation round IPC failed"),
+        Ok(_) => log(LEVEL_ERROR, "reap-handoff: donation round refused"),
+        Err(_) => log(LEVEL_ERROR, "reap-handoff: donation round IPC failed"),
     }
 }
 
@@ -2101,12 +2132,15 @@ fn register_init_reap_objects(
         Ok(reply) if reply.label == ipc::procmgr_errors::SUCCESS => true,
         Ok(_) =>
         {
-            log("reap-handoff: procmgr refused kernel-object round; skipping reap handoff");
+            log(
+                LEVEL_ERROR,
+                "reap-handoff: procmgr refused the kernel-object round",
+            );
             false
         }
         Err(_) =>
         {
-            log("reap-handoff: kernel-object round IPC failed; skipping reap handoff");
+            log(LEVEL_ERROR, "reap-handoff: kernel-object round IPC failed");
             false
         }
     }
@@ -2263,6 +2297,6 @@ fn finish_init_reap_handoff(
     {
         Ok(reply) if reply.label == ipc::procmgr_errors::SUCCESS =>
         {}
-        _ => log("reap-handoff: INIT_TEARDOWN_DONE IPC failed (reap may not run)"),
+        _ => log(LEVEL_ERROR, "reap-handoff: INIT_TEARDOWN_DONE IPC failed"),
     }
 }

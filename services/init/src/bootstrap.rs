@@ -13,9 +13,10 @@
 //!
 //! All subsequent services are created through procmgr IPC.
 
-use crate::logging::{log, log_parts};
+use crate::logging::{log, log_fmt};
 use crate::{MemoryAlloc, PAGE_SIZE, TEMP_MAP_BASE, arch};
 use init_protocol::{CapDescriptor, InitInfo};
+use ipc::stream_labels::{LEVEL_ERROR, LEVEL_INFO, LEVEL_WARN};
 use process_abi::PROCESS_ABI_VERSION;
 use process_layout::{ProcessLayout, choose_process_layout};
 
@@ -67,7 +68,7 @@ fn choose_child_layout() -> ProcessLayout
     let entropy = draw_layout_entropy();
     if entropy.is_none()
     {
-        log("child layout at default, reason=draw-failed");
+        log(LEVEL_WARN, "child layout at default, reason=draw-failed");
     }
     choose_process_layout(entropy.as_ref())
 }
@@ -81,74 +82,8 @@ fn choose_image_bias_or_default() -> u64
     {
         return process_layout::choose_image_bias(r);
     }
-    log("image bias at window base, reason=draw-failed");
+    log(LEVEL_WARN, "image bias at window base, reason=draw-failed");
     process_layout::IMAGE_WINDOW.base
-}
-
-/// A `u64` as `0x` and its lowercase hex digits, without leading zeros:
-/// init's `log` takes only bytes, and the `no_std` bootstrap path has no
-/// `core::fmt`.
-pub(crate) struct HexText
-{
-    buf: [u8; 18],
-    len: usize,
-}
-
-impl HexText
-{
-    pub(crate) fn new(value: u64) -> Self
-    {
-        let mut text = Self {
-            buf: [0; 18],
-            len: 0,
-        };
-        text.push(b'0');
-        text.push(b'x');
-        let mut started = false;
-        for nibble in (0..16u32).rev()
-        {
-            // `nibble` is below 16, so the shift is below 64 and `checked_shr` never refuses.
-            let digit = ((value.checked_shr(nibble.saturating_mul(4)).unwrap_or(0)) & 0xF) as u8;
-            if digit != 0 || started || nibble == 0
-            {
-                text.push(
-                    if digit < 10
-                    {
-                        b'0'.saturating_add(digit)
-                    }
-                    else
-                    {
-                        // `digit` is at most 15.
-                        b'a'.saturating_add(digit.saturating_sub(10))
-                    },
-                );
-                started = true;
-            }
-        }
-        text
-    }
-
-    /// Append `b`; the 18 bytes hold `0x` and the 16 digits of any `u64`.
-    fn push(&mut self, b: u8)
-    {
-        if let Some(slot) = self.buf.get_mut(self.len)
-        {
-            *slot = b;
-            // `len` indexed a slot, so it is below the buffer length.
-            self.len = self.len.saturating_add(1);
-        }
-    }
-
-    pub(crate) fn as_bytes(&self) -> &[u8]
-    {
-        self.buf.get(..self.len).unwrap_or_default()
-    }
-}
-
-/// Log `prefix` followed by `value` in hex ([`HexText`]).
-pub(crate) fn log_hex(prefix: &str, value: u64)
-{
-    log_parts(&[prefix.as_bytes(), HexText::new(value).as_bytes()]);
 }
 
 // ── Bootstrap arena ────────────────────────────────────────────────────────────
@@ -1019,7 +954,10 @@ pub fn bootstrap_memmgr(
     let Some(module_pages) = module_scratch_pages(module_size)
     else
     {
-        log("memmgr module too large for the scratch region");
+        log(
+            LEVEL_ERROR,
+            "memmgr module too large for the scratch region",
+        );
         return None;
     };
 
@@ -1064,8 +1002,7 @@ pub fn bootstrap_memmgr(
             return None;
         }
         // Load-bias observability: debugging correlates through this line.
-        // log-lint: allow(sender-name) xtask core_death.rs MEMMGR_BIAS and path_account.rs match it
-        log_hex("init: memmgr image bias=", bias);
+        log_fmt(LEVEL_INFO, format_args!("memmgr image bias={bias:#x}"));
     }
     let entry = elf::entry_point(ehdr).checked_add(bias)?;
     let rela = if kind == elf::ElfKind::Dyn
@@ -1110,24 +1047,19 @@ pub fn bootstrap_memmgr(
     )
     .ok()?;
 
-    log("created memmgr kernel objects");
-    log("loading memmgr ELF segments");
-
     // SAFETY: the target is the child address space `cap_create_aspace` retyped
     // above for this service, never init's own.
     let applied_relocs =
         unsafe { load_elf_into_arena(&mut arena, ehdr, module_bytes, mm_aspace, bias, rela) }?;
     if applied_relocs != total_relocs
     {
-        log("memmgr reloc application mismatch");
+        log(LEVEL_ERROR, "memmgr reloc application mismatch");
         return None;
     }
     // SAFETY: the module's scratch mapping; `module_bytes` and the header
     // borrowed from it are not used past this point.
     let _ = unsafe { syscall::mem_unmap(init_aspace, TEMP_MAP_BASE, module_pages) };
     let _ = syscall::cap_delete(module_ro);
-    log("loaded memmgr ELF");
-
     // Badged creator endpoint for memmgr (init serves the bootstrap round
     // for memmgr, so memmgr's `request_round` lands on init's bootstrap ep
     // tagged with this badge).
@@ -1368,14 +1300,14 @@ pub fn finalize_memmgr(
         let Ok(packed) = syscall::cap_info(src_slot, syscall::CAP_INFO_TAG_RIGHTS)
         else
         {
-            log("RAM Memory cap cap_info failed");
+            log(LEVEL_ERROR, "RAM Memory cap cap_info failed");
             return None;
         };
         // Packed value is `(tag << 32) | rights`; `RIGHTS_MEM_RETYPE` is a
         // low-bit-position right so the u64 mask is exact.
         if packed & syscall::RIGHTS_MEM_RETYPE == 0
         {
-            log("RAM Memory cap lacks RIGHTS_MEM_RETYPE");
+            log(LEVEL_ERROR, "RAM Memory cap lacks RIGHTS_MEM_RETYPE");
             return None;
         }
         let Ok(dst_slot) = syscall::cap_move(src_slot, mm.mm_cspace, 0)
@@ -1470,7 +1402,7 @@ pub fn finalize_memmgr(
     }
     .ok()?;
     crate::start_thread(mm.mm_thread).ok()?;
-    log("memmgr started");
+    log(LEVEL_INFO, "memmgr started");
 
     Some(MemmgrFinalize {
         mm_memory_base,
@@ -1887,7 +1819,10 @@ pub fn bootstrap_procmgr(
     let Some(module_pages) = module_scratch_pages(module_size)
     else
     {
-        log("procmgr module too large for the scratch region");
+        log(
+            LEVEL_ERROR,
+            "procmgr module too large for the scratch region",
+        );
         return None;
     };
 
@@ -1929,8 +1864,7 @@ pub fn bootstrap_procmgr(
             return None;
         }
         // Load-bias observability: debugging correlates through this line.
-        // log-lint: allow(sender-name) xtask/README.md § cargo xtask run (--gdb) names it
-        log_hex("init: procmgr image bias=", bias);
+        log_fmt(LEVEL_INFO, format_args!("procmgr image bias={bias:#x}"));
     }
     let entry = elf::entry_point(ehdr).checked_add(bias)?;
     let rela = if kind == elf::ElfKind::Dyn
@@ -1978,16 +1912,13 @@ pub fn bootstrap_procmgr(
     )
     .ok()?;
 
-    log("created procmgr kernel objects");
-    log("loading procmgr ELF segments");
-
     // SAFETY: the target is the child address space `cap_create_aspace` retyped
     // above for this service, never init's own.
     let applied_relocs =
         unsafe { load_elf_into_arena(&mut arena, ehdr, module_bytes, pm_aspace, bias, rela) }?;
     if applied_relocs != total_relocs
     {
-        log("procmgr reloc application mismatch");
+        log(LEVEL_ERROR, "procmgr reloc application mismatch");
         return None;
     }
 
@@ -2014,8 +1945,6 @@ pub fn bootstrap_procmgr(
     // borrowed from it are not used past this point.
     let _ = unsafe { syscall::mem_unmap(init_aspace, TEMP_MAP_BASE, module_pages) };
     let _ = syscall::cap_delete(module_ro);
-
-    log("loaded procmgr ELF");
 
     // Derive badged creator endpoint for procmgr.
     let procmgr_badge = mint_bootstrap_badge()?;

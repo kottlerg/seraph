@@ -54,7 +54,8 @@ use ipc::log_labels::{HANDOVER_PULL, HANDOVER_RELEASE};
 use ipc::log_record::{RECORD_MAX_BYTES, Record};
 use ipc::serve::{Reply, next_request};
 use ipc::stream_labels::{
-    LEVEL_INFO, LEVEL_WARN, RECORD_ACCEPTED, RECORD_REJECTED, STREAM_BYTES, STREAM_RECORD, level_of,
+    LEVEL_CRITICAL, LEVEL_EMERGENCY, LEVEL_INFO, LEVEL_WARN, RECORD_ACCEPTED, RECORD_REJECTED,
+    STREAM_BYTES, STREAM_RECORD, level_bits, level_of,
 };
 use logd_codec::LINE_BUF_SIZE;
 use logd_codec::handover::{self, NameResend};
@@ -121,9 +122,31 @@ static mut MAIN_IPC_BUF: *mut u64 = core::ptr::null_mut();
 
 // ── Public interface ─────────────────────────────────────────────────────────
 
-/// Log a message. Uses direct serial before the log thread is running,
-/// then switches to IPC-based logging through the log thread.
-pub fn log(s: &str)
+/// The name init's own lines carry: the name it registers with init-logd,
+/// and the one its lines written straight to the UART show.
+pub(crate) const INIT_NAME: &[u8] = b"init";
+
+/// Log `text` as one line at `level`, an `ipc::stream_labels::LEVEL_*`
+/// severity (services/logd/docs/ipc-interface.md § Levels). Uses direct
+/// serial before the log thread is running, then the IPC path through the
+/// log thread; both show the line as `[sec.usfrac] LEVEL  [init] text`.
+pub fn log(level: u64, text: &str)
+{
+    log_parts(level, &[text.as_bytes()]);
+}
+
+/// [`log`] of the line `args` formats, cut at `LINE_BUF_SIZE` bytes.
+pub fn log_fmt(level: u64, args: core::fmt::Arguments<'_>)
+{
+    let mut text = logd_codec::BoundedStr::<LINE_BUF_SIZE>::new();
+    // `BoundedStr` cuts rather than fails, so the write cannot fail.
+    let _ = core::fmt::Write::write_fmt(&mut text, args);
+    log(level, text.as_str());
+}
+
+/// [`log`] of one line made of `parts`, which need not be UTF-8 (a line of a
+/// boot module's text among them) and hold no newline.
+pub fn log_parts(level: u64, parts: &[&[u8]])
 {
     // SAFETY: INIT_LOG_SEND and MAIN_IPC_BUF are written once by the main
     // thread before any IPC log call; log thread only reads its own argument.
@@ -133,41 +156,16 @@ pub fn log(s: &str)
 
     if cap != 0 && !ipc_buf.is_null()
     {
-        ipc_log(cap, ipc_buf, s.as_bytes());
-        // Append a newline so the receiver flushes the line.
-        ipc_log(cap, ipc_buf, b"\n");
-    }
-    else
-    {
-        serial_log(s);
-    }
-}
-
-/// [`log`] of one line made of `parts`, which need not be UTF-8 (a line of a
-/// boot module's text among them) and hold no newline.
-pub fn log_parts(parts: &[&[u8]])
-{
-    // SAFETY: as in `log`.
-    let cap = unsafe { INIT_LOG_SEND };
-    // SAFETY: as in `log`.
-    let ipc_buf = unsafe { MAIN_IPC_BUF };
-
-    if cap != 0 && !ipc_buf.is_null()
-    {
         for part in parts
         {
-            ipc_log(cap, ipc_buf, part);
+            ipc_log(cap, ipc_buf, level, part);
         }
-        ipc_log(cap, ipc_buf, b"\n");
+        // The newline ends the line, so the receiver flushes it.
+        ipc_log(cap, ipc_buf, level, b"\n");
     }
     else
     {
-        for &b in parts.iter().copied().flatten()
-        {
-            arch::current::serial_write_byte(b);
-        }
-        arch::current::serial_write_byte(b'\r');
-        arch::current::serial_write_byte(b'\n');
+        serial_line(level, parts);
     }
 }
 
@@ -214,12 +212,15 @@ pub fn register_name(name: &[u8])
 
 // ── Serial output ────────────────────────────────────────────────────────────
 
-/// Direct serial output for the main thread before init-logd is up, and for
-/// the log thread's setup-failure diagnostic; see `docs/console-model.md`
-/// § Ownership across the boot lifecycle (init-logd direct-UART fallback).
-pub(crate) fn serial_log(s: &str)
+/// Direct serial output of one line of init's main thread before init-logd
+/// is up: the prefix init-logd gives init's lines (`logd_codec::prefix::write`,
+/// stamped now, under [`INIT_NAME`]), then `parts` and `\r\n`; see
+/// `docs/console-model.md` § Ownership across the boot lifecycle.
+fn serial_line(level: u64, parts: &[&[u8]])
 {
-    for &b in s.as_bytes()
+    let us = syscall::system_info(syscall_abi::SystemInfoType::ElapsedUs as u64).unwrap_or(0);
+    logd_codec::prefix::write(us, level, INIT_NAME, 1, arch::current::serial_write_byte);
+    for &b in parts.iter().copied().flatten()
     {
         if b == b'\n'
         {
@@ -234,9 +235,10 @@ pub(crate) fn serial_log(s: &str)
 // ── Stream byte sender (matches ruststd's stdio path) ──────────────────────
 
 /// Send up to `STREAM_CHUNK_SIZE` bytes per IPC call on `cap` using the
-/// `STREAM_BYTES` label. Sends multiple calls if `bytes` exceeds the chunk
-/// size; the receiver concatenates each call's payload in order.
-fn ipc_log(cap: u64, ipc_buf: *mut u64, bytes: &[u8])
+/// `STREAM_BYTES` label at `level` (`level_bits`). Sends multiple calls if
+/// `bytes` exceeds the chunk size; the receiver concatenates each call's
+/// payload in order and gives the line the level of its first byte's call.
+fn ipc_log(cap: u64, ipc_buf: *mut u64, level: u64, bytes: &[u8])
 {
     if bytes.is_empty()
     {
@@ -246,7 +248,7 @@ fn ipc_log(cap: u64, ipc_buf: *mut u64, bytes: &[u8])
     for chunk in bytes.chunks(STREAM_CHUNK_SIZE)
     {
         let chunk_len = chunk.len();
-        let label = STREAM_BYTES | ((chunk_len as u64 & 0xFFFF) << 16);
+        let label = STREAM_BYTES | ((chunk_len as u64 & 0xFFFF) << 16) | level_bits(level);
         let msg = ipc::IpcMessage::builder(label).bytes(0, chunk).build();
         // SAFETY: ipc_buf was registered by the caller (init main thread).
         let _ = unsafe { ipc::ipc_call(cap, &msg, ipc_buf) };
@@ -303,8 +305,7 @@ pub unsafe fn spawn_log_thread(
         };
         if placed.is_none()
         {
-            // log-lint: allow(sender-name) init's UART path before init-logd adds no sender name
-            log("init: FATAL: cannot place log thread stack");
+            log(LEVEL_EMERGENCY, "FATAL: cannot place log thread stack");
             syscall::thread_exit();
         }
     }
@@ -322,8 +323,7 @@ pub unsafe fn spawn_log_thread(
     };
     if placed.is_none()
     {
-        // log-lint: allow(sender-name) init's UART path before init-logd adds no sender name
-        log("init: FATAL: cannot place log thread IPC buffer");
+        log(LEVEL_EMERGENCY, "FATAL: cannot place log thread IPC buffer");
         syscall::thread_exit();
     }
 
@@ -342,8 +342,7 @@ pub unsafe fn spawn_log_thread(
     )
     else
     {
-        // log-lint: allow(sender-name) init's UART path before init-logd adds no sender name
-        log("init: FATAL: cannot create log thread");
+        log(LEVEL_EMERGENCY, "FATAL: cannot create log thread");
         syscall::thread_exit();
     };
 
@@ -353,8 +352,7 @@ pub unsafe fn spawn_log_thread(
     // stops for both threads rather than faulting the log thread.
     if ioport_cap != 0 && syscall::ioport_bind(thread_cap, ioport_cap).is_err()
     {
-        // log-lint: allow(sender-name) init's UART path before init-logd adds no sender name
-        log("init: log thread: ioport_bind failed; serial output stops");
+        log(LEVEL_CRITICAL, "log thread: ioport_bind failed");
         arch::current::serial_unbound();
     }
 
@@ -376,14 +374,12 @@ pub unsafe fn spawn_log_thread(
     };
     if configured.is_err()
     {
-        // log-lint: allow(sender-name) init's UART path before init-logd adds no sender name
-        log("init: FATAL: cannot configure log thread");
+        log(LEVEL_EMERGENCY, "FATAL: cannot configure log thread");
         syscall::thread_exit();
     }
     if crate::start_thread(thread_cap).is_err()
     {
-        // log-lint: allow(sender-name) init's UART path before init-logd adds no sender name
-        log("init: FATAL: cannot start log thread");
+        log(LEVEL_EMERGENCY, "FATAL: cannot start log thread");
         syscall::thread_exit();
     }
     thread_cap
@@ -401,7 +397,7 @@ extern "C" fn log_thread_entry(arg: u64) -> !
     // it only through the raw `ipc_buf` pointer below.
     if unsafe { syscall::ipc_buffer_set(LOG_THREAD_IPC_BUF_VA) }.is_err()
     {
-        serial_log("init: log thread: ipc_buffer_set failed");
+        write_init_logd_line(LEVEL_CRITICAL, b"ipc_buffer_set failed");
         syscall::thread_exit();
     }
 

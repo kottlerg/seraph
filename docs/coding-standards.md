@@ -563,9 +563,11 @@ states, and render each record they read from the kernel's log ring the same way
 reader attaches (the first example), as an NMI handler does, and in a panic's report, takes the
 same shape at its own level, its stamp `[------------]` before the kernel's timer is calibrated
 ([shared/console-prefix](../shared/console-prefix/README.md);
-[core/kernel/src/console.rs](../core/kernel/src/console.rs) `prefix`). A panic's report starts
-with a line whose text begins `PANIC at` or `PANIC:` and continues on lines whose text is
-indented. A line longer than the column limit continues on an indented line.
+[core/kernel/src/console.rs](../core/kernel/src/console.rs) `prefix`). So does a line init's
+main thread writes to the UART itself before init-logd is spawned, as an `[init]` line at its
+level ([services/init/src/logging.rs](../services/init/src/logging.rs) `serial_line`). A panic's
+report starts with a line whose text begins `PANIC at` or `PANIC:` and continues on lines whose
+text is indented. A line longer than the column limit continues on an indented line.
 
 ```
 kernel: MMIO: 261 MiB address-space windows outside DRAM (PCIe MMCFG / LAPIC / APLIC / CLINT /

@@ -183,12 +183,13 @@ parkers (notification/event/waitset, and the endpoint send/recv queues) commit `
 under the source lock before any waker can claim them. The reply wake takes no source lock
 (its claimants win the `reply_tcb` CAS; [scheduling-internals.md](scheduling-internals.md)
 § Lock Hierarchy rule 5). `endpoint_reply` reaches the binding only after the caller's
-`Blocked` commit under `ep.lock`, but the dying-server reply-bound wake in
-`dealloc_object(Thread)` does not take `ep.lock`: it can claim `reply_tcb` between
-`endpoint_call`'s `reply_tcb` publish and its park commit, find the caller still
-`Running`, and set `wake_pending`. The caller's commit then returns `RefusedWake` and
-`endpoint_call` rolls the call back. That wake is the one current waker that reaches the
-`Running` arm.
+`Blocked` commit under `ep.lock`, and so does the dying-server reply-bound wake in
+`dealloc_object(Thread)`, which takes no `ep.lock`: its claim follows the dying thread's
+park-cancelling `Exited` commit and off-CPU gates, which order it after the caller's commit
+([thread-lifecycle-and-sleep.md](thread-lifecycle-and-sleep.md) § `dealloc_object(Thread)`
+Drain Protocol, step 10). No current waker reaches the `Running` arm; a waker that did would
+set `wake_pending`, the caller's commit would return `RefusedWake`, and `endpoint_call`
+would roll the call back.
 
 **Why a `Ready` coalesce can always be dropped (the linchpin for
 `enqueue_and_wake`'s `Ready` arm).** The register-waiter → `commit_blocked` sequence runs entirely
@@ -203,7 +204,7 @@ duplicate — never a wake-before-park case ([scheduling-internals.md](schedulin
 § Lock Hierarchy). Dropping it loses nothing, and there
 is no "preempted-mid-registration" window that would require `wake_pending` on
 the `Ready` arm. (`Running` keeps `wake_pending` as the net for a waker that is not
-source-lock-serialized, today the dying-server reply-bound wake above.)
+source-lock-serialized; none reaches it today, as above.)
 
 ## 3. What the implementation does (the migration, ordered as it landed)
 

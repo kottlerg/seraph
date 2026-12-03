@@ -3790,10 +3790,11 @@ per group there. A page with no leaf reads clear, and so do the bits of the last
 The kernel copies the bitmap to `bitmap_ptr`, then takes the lock again and clears A on each
 reported page that is still mapped. A page that gains A between the read and the clear was not
 reported and keeps the bit for the next harvest; a reported page accessed again in that window loses
-that access. A group's members are cleared in place, without demoting the group. A range that cuts
-a group clears none of its members, since a hart may have recorded an access to a page outside the
-range on a member inside it: the group reads set until a harvest covers it whole, an over-report,
-never an under-report. No TLB entry is flushed, so a CPU that still caches a page's
+that access. A group's members are cleared in place, without demoting the group, and only when the
+range covers the group and the read reported every page of it, since a hart may have recorded an
+access to a page outside the range, or to one not reported (a group formed between the read and the
+clear), on a member that would be cleared: the group reads set until such a harvest, an
+over-report, never an under-report. No TLB entry is flushed, so a CPU that still caches a page's
 translation completes its accesses without setting A, and the next harvest can under-report the
 page. Every leaf the kernel installs or rewrites (`SYS_MEM_MAP`, `SYS_MEM_PROTECT`) carries A, so a
 page mapped or reprotected since the previous harvest reads accessed. A set bit therefore means the

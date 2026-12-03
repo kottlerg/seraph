@@ -418,9 +418,11 @@ has A set (`napot_group_accessed`): a hart may set A on whichever alias it read,
 slot does not say whether that page was accessed. A harvest therefore reports every page of a group
 when any was accessed, and the pager learns accessed state per 64 KiB group, the granule memmgr ages
 demand chunks at. The clear changes each reported member's A in place and does not demote the
-group. A range that cuts a group clears none of its members: a hart may have recorded an access to a
-page outside the range on a member inside it, so the group keeps reading accessed until a harvest
-covers it whole, an over-report and never an under-report. A demotion gives every page of the group
+group, and clears a group only when the range covers it whole and the read reported every page of
+it (`napot_group_clearable`): a hart may have recorded an access to a page outside the range, or to
+one the read did not report (a group promoted between the read and the clear), on a member that
+would be cleared, so the group keeps reading accessed until such a harvest, an over-report and never
+an under-report. A demotion gives every page of the group
 the A and D any member holds (§ NAPOT Contiguity (RISC-V)), for the same reason.
 
 Each update of a leaf's A or D bit is an atomic read-modify-write of the leaf word (`leaf_word`),
@@ -529,8 +531,8 @@ holds the alias word the walk read, outside A and D (`napot_set_bits`). Against 
   when that leaf still lacks the bit, which the per-page path then sets.
 - *Unmap.* The unmap demotes, then clears the slot; a cleared or demoted slot never matches the
   alias word, so the fault path cannot set a bit on it or make it valid again.
-- *Harvest.* The clear of A is an atomic AND on each reported member of a group the range covers
-  whole. A bit the fault path sets
+- *Harvest.* The clear of A is an atomic AND on each member of a group the range covers whole and
+  the read reported whole. A bit the fault path sets
   after the clear is reported by the next harvest; one set between the harvest's read and its clear
   is lost, as for any leaf ([syscalls.md §
   `SYS_ASPACE_HARVEST`](syscalls.md#sys_aspace_harvest-66)).

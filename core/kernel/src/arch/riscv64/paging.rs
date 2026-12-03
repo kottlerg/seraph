@@ -435,13 +435,23 @@ fn napot_set_bits(l0: &mut [PageTableEntry; 512], virt: u64, member: u64, bits: 
     }
 }
 
-/// Whether the 64 KiB group holding page `va` lies wholly in the span
-/// `[virt_base, virt_end)`.
-fn napot_group_in_span(va: u64, virt_base: u64, virt_end: u64) -> bool
+/// Bytes a NAPOT group maps.
+const NAPOT_64K_BYTES: u64 = (NAPOT_64K_PAGES as u64) * 4096;
+
+/// Whether a harvest of `[virt_base, virt_end)` may clear the members of the
+/// 64 KiB group holding page `va`: the group lies wholly in the span, and
+/// `reported` names every page of it. A hart may record an access to one page
+/// of a group on another alias, so a group is cleared whole or not at all.
+fn napot_group_clearable(
+    va: u64,
+    virt_base: u64,
+    virt_end: u64,
+    reported: &impl Fn(u64) -> bool,
+) -> bool
 {
-    const GROUP_BYTES: u64 = (NAPOT_64K_PAGES as u64) * 4096;
-    let start = va & !(GROUP_BYTES - 1);
-    start >= virt_base && start.saturating_add(GROUP_BYTES) <= virt_end
+    let start = va & !(NAPOT_64K_BYTES - 1);
+    let end = start.saturating_add(NAPOT_64K_BYTES);
+    start >= virt_base && end <= virt_end && (start..end).step_by(4096).all(reported)
 }
 
 /// The aligned 16-slot NAPOT group of `l0` that holds `virt`'s leaf. A table is
@@ -1534,12 +1544,13 @@ pub unsafe fn read_user_accessed(
 /// is skipped.
 ///
 /// A NAPOT member is cleared in place, without demoting its group: A is a
-/// member's own bit ([`MEMBER_OWN`]). A span that cuts a group clears none of
-/// its members ([`napot_group_in_span`]): a hart may have recorded an access
-/// to a page outside the span on an alias inside it, so the group keeps
-/// reading accessed until a harvest covers it whole, an over-report and never
-/// an under-report ([memory-internals.md](../../../docs/memory-internals.md)
-/// § Accessed Bits).
+/// member's own bit ([`MEMBER_OWN`]). A group is cleared only when the span
+/// covers it whole and `reported` names every page of it
+/// ([`napot_group_clearable`]): a hart may have recorded an access to a page
+/// outside the span, or to one the read did not report (a group promoted
+/// since), on an alias that would be cleared, so the group keeps reading
+/// accessed instead, an over-report and never an under-report
+/// ([memory-internals.md](../../../docs/memory-internals.md) § Accessed Bits).
 /// Flushes no TLB: a hart that still caches the leaf with A set completes
 /// accesses without setting it again, so the next harvest under-reports that
 /// page (the same section).
@@ -1554,7 +1565,11 @@ pub unsafe fn clear_user_accessed(
     reported: &impl Fn(u64) -> bool,
 )
 {
+    use crate::mm::PAGE_SIZE;
+
     let virt_end = virt_base.saturating_add((page_count as u64).saturating_mul(PAGE_SIZE as u64));
+    // The last group judged, by its first VA, and whether it may be cleared.
+    let mut judged: Option<(u64, bool)> = None;
     // SAFETY: as for read_user_accessed (caller's contract).
     unsafe {
         for_each_leaf_slot(root_virt, virt_base, page_count, &mut |l0, va| {
@@ -1562,9 +1577,19 @@ pub unsafe fn clear_user_accessed(
             {
                 return;
             }
-            if is_napot(l0, va) && !napot_group_in_span(va, virt_base, virt_end)
+            if is_napot(l0, va)
             {
-                return;
+                let start = va & !(NAPOT_64K_BYTES - 1);
+                let clearable = match judged
+                {
+                    Some((group, clearable)) if group == start => clearable,
+                    _ => napot_group_clearable(va, virt_base, virt_end, reported),
+                };
+                judged = Some((start, clearable));
+                if !clearable
+                {
+                    return;
+                }
             }
             if let Some(slot) = entry_mut(l0, 0, va)
             {
@@ -2601,35 +2626,37 @@ mod tests
         }
     }
 
-    // Defect caught: a harvest whose span cuts a group clearing members in
-    // the span, which may hold the only record of an access to a page
-    // outside it.
+    // Defect caught: a harvest clearing members of a group its span cuts, or
+    // of a group the read did not report whole, which may hold the only
+    // record of an access to a page outside the span or not reported.
     #[test]
-    fn napot_group_in_span_only_when_the_span_covers_the_group()
+    fn napot_group_clearable_only_when_covered_and_reported_whole()
     {
         let base = 0x40_0000;
         let group = 16 * 4096;
-        assert!(napot_group_in_span(base + 3 * 4096, base, base + group));
-        assert!(napot_group_in_span(
-            base + 3 * 4096,
+        let all = |_: u64| true;
+        let page = base + 3 * 4096;
+        assert!(napot_group_clearable(page, base, base + group, &all));
+        assert!(napot_group_clearable(
+            page,
             base - 4096,
-            base + 2 * group
+            base + 2 * group,
+            &all
         ));
-        assert!(!napot_group_in_span(
-            base + 3 * 4096,
+        assert!(!napot_group_clearable(
+            page,
             base,
-            base + group - 4096
+            base + group - 4096,
+            &all
         ));
-        assert!(!napot_group_in_span(
-            base + 3 * 4096,
+        assert!(!napot_group_clearable(
+            page,
             base + 4096,
-            base + group
+            base + group,
+            &all
         ));
-        assert!(!napot_group_in_span(
-            base + 12 * 4096,
-            base + 8 * 4096,
-            base + 12 * 4096 + 4096
-        ));
+        let but_one = |va: u64| va != base + 9 * 4096;
+        assert!(!napot_group_clearable(page, base, base + group, &but_one));
     }
 
     // Defect caught: a member read as not accessed because the hart set A on

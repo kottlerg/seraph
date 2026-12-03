@@ -104,6 +104,37 @@ fn a_shortfall_over_a_stalled_cpu_is_the_hosts()
 }
 
 #[test]
+fn a_probe_a_stall_kept_out_of_all_but_microseconds_of_its_window_is_the_hosts()
+{
+    // The host held the probe's CPU from before the window opened to 12 us
+    // before its end, and the probe made no call.
+    let window = span(ms(300), ms(2100));
+    let stalls = [span(ms(250), ms(2150).saturating_sub(us(12)))];
+    assert_eq!(
+        judge_median(&[], &stalls, window, &RULES),
+        MedianVerdict::TooFew {
+            judged: 0,
+            stalled: ms(2100).saturating_sub(us(12)),
+            cause: Shortfall::HostStalls,
+        }
+    );
+}
+
+#[test]
+fn a_probe_that_made_no_call_over_a_running_cpu_is_the_kernels()
+{
+    let window = span(ms(300), ms(2100));
+    assert!(matches!(
+        judge_median(&[], &[], window, &RULES),
+        MedianVerdict::TooFew {
+            judged: 0,
+            cause: Shortfall::Kernel,
+            ..
+        }
+    ));
+}
+
+#[test]
 fn a_shortfall_with_the_cpu_running_most_of_the_window_is_the_kernels()
 {
     let window = span(ms(0), ms(2400));

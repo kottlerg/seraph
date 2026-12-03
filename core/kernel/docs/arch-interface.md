@@ -181,6 +181,25 @@ pub unsafe fn map_user_page_pooled(
     aso: &AddressSpaceObject,
 ) -> Result<MapOutcome, ()>;
 
+/// Pages one `map_user_group_pooled` call maps: 16 on RISC-V, one Svnapot
+/// 64 KiB group; 1 on x86-64, which has no group and never takes that path.
+pub const USER_MAP_GROUP_PAGES: usize;
+
+/// As `map_user_page_pooled` for the `USER_MAP_GROUP_PAGES` pages from
+/// `virt` to the contiguous frames from `phys`, both aligned to the group,
+/// written as one group under the `pt_lock` the caller holds: `true` once
+/// every page is mapped, `false` with no leaf written when a page of the
+/// window is already mapped or no page-table frame is left
+/// (memory-internals.md § NAPOT Contiguity (RISC-V)). x86-64 returns `false`.
+pub unsafe fn map_user_group_pooled(
+    root_virt: u64,
+    virt: u64,
+    phys: u64,
+    flags: PageFlags,
+    grant: LeafGrant,
+    aso: &AddressSpaceObject,
+) -> bool;
+
 /// Change permissions on an existing user mapping without changing the frame,
 /// the mapping's memory type, or its grant; `PagingError::NotGranted`, with
 /// the leaf unchanged, when `flags` asks for write or execute the grant lacks.

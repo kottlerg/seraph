@@ -198,10 +198,12 @@ Every path that installs or removes a user leaf keeps it, on both architectures,
 code's comments refer here rather than restate it:
 
 - **Install.** `AddressSpace::map_page` and `map_page_pooled` raise the new frame's count before
-  the leaf is written, so the count covers the leaf from the moment any CPU can walk it. These
-  two functions back every user mapping: `SYS_MEM_MAP`, `SYS_MMIO_MAP`, and the Phase-9
-  bootstrap maps of init's address space. Both refuse a page outside the user range
-  `[USER_VA_FLOOR, user_va_top)` before the count is raised, so no path installs a leaf below the
+  the leaf is written, so the count covers the leaf from the moment any CPU can walk it, and
+  `map_group_pooled` raises the counts of all 16 frames of a group before it writes any leaf and
+  lowers them again when it writes none (§ NAPOT Contiguity (RISC-V)). These three functions back
+  every user mapping: `SYS_MEM_MAP`, `SYS_MMIO_MAP`, and the Phase-9 bootstrap maps of init's
+  address space. Each refuses a page outside the user range `[USER_VA_FLOOR, user_va_top)`, or a
+  group with any page outside it, before a count is raised, so no path installs a leaf below the
   floor ([docs/memory-model.md § Userspace Layout](../../../docs/memory-model.md#userspace-layout)).
 - **Replace.** A map over a present leaf lowers the replaced frame's count after the rewrite's
   TLB invalidation (the remote shootdown when the rewrite needs one) has completed.
@@ -498,6 +500,20 @@ memory type takes no part beyond agreeing, so a cacheable run coalesces as an MM
 backs a demand chunk of a 64 KiB-aligned region from a 64 KiB-aligned run where it can
 ([services/memmgr/docs/memory-pool.md](../../../services/memmgr/docs/memory-pool.md) § Per-CPU
 caches), which is what makes demand-paged memory eligible.
+
+A `SYS_MEM_MAP` call writes a group it covers whole without that rewrite: each window of its range
+whose VA and frame are both 64 KiB-aligned and whose 16 frames take one memory type
+(`PageFlags::for_frames`) goes to `AddressSpace::map_group_pooled`, which raises the 16 frames'
+mapping counts and, in one `pt_lock` hold and one descent (`map_user_group_pooled`), checks that
+all 16 slots are invalid before it writes any (`install_napot_group`). It stores the 16 per-page
+leaves, then, after a store-store fence, turns each slot into its member of the group by one atomic
+XOR of the N bit and `ppn[3:0]` that keeps the slot's A and D, so that no slot is a member while
+another slot of its group is still invalid, and a hart sees each slot as its per-page leaf or as its
+member, which translate its VA alike. A window with a slot in use, a saturated mapping count, or no
+page-table frame left is written by neither and mapped page by page, so the call leaves what
+mapping page by page leaves. A group completed across calls, or around a page already mapped, still
+forms by the rewrite when its last leaf is installed. The window costs one lock hold and one descent
+in place of 16 installs, each of which ran the promotion check.
 
 A and D are each member's own (`MEMBER_OWN`): a hart may set them on whichever alias it read, so
 promotion and demotion rewrite each slot with one compare-and-swap loop that keeps the slot's

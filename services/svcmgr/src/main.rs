@@ -35,6 +35,7 @@ mod classes;
 mod config;
 mod death_queues;
 mod definitions;
+mod emergency;
 mod endowed_servers;
 mod restart;
 mod service;
@@ -49,7 +50,8 @@ use std::os::seraph::{StartupInfo, startup_info};
 use svcmgr_defs::DeathTag;
 use svcmgr_defs::drivers_dir;
 use svcmgr_defs::memory_wait::{MemoryWaits, Timer, Waiters, Wake};
-use svcmgr_defs::serial_clients::{Release, SINK_OPEN_BOUND_MS, Step};
+use svcmgr_defs::serial_clients::{Release, SINK_OPEN_BOUND_MS, Step, shorter_timeout};
+use svcmgr_defs::sink_watch::{NotOpenLine, OpenLine, Reached, Watch};
 use syscall_abi::SyscallError;
 
 /// Monotonic time since the first call, in nanoseconds, for the windowed
@@ -772,6 +774,9 @@ fn event_loop(
         pressure_notification,
         memory_waits: core::cell::Cell::new(MemoryWaits::new(pressure_notification != 0)),
         sink_open_notification,
+        sink_start: core::cell::Cell::new(None),
+        sink_held: core::cell::Cell::new(None),
+        writers_opened: core::cell::Cell::new(false),
     };
 
     // One guard covers both spin shapes: a failing wait_set_wait, and a
@@ -786,38 +791,13 @@ fn event_loop(
     {
         // SAFETY: ipc_buf is the registered IPC buffer.
         unsafe { reply.flush(caps.service_ep, ipc_buf) };
-        // The retry timer of the restarts that wait for memory
-        // (`MemoryWaits::poll_timer`): its deadline is kept across every
-        // wake, so no stream of requests holds a timed retry off, and with no
-        // restart waiting, or no level read and the log sink's not among
-        // them, the wait has no timeout, so svcmgr makes no idle wake-up.
-        let waiting = memory_waiters(state);
-        let mut waits = restart_ctx.memory_waits.get();
-        let timer = waits.poll_timer(waiting, now_ns());
-        restart_ctx.memory_waits.set(waits);
-        let memory_ms = match timer
+        // The main loop's timers; one that was due was handled, and the loop
+        // goes round again before it waits.
+        let Some(timeout_ms) = wait_timeout(state, &restart_ctx)
+        else
         {
-            Timer::Off => 0,
-            Timer::Wait { ms } => ms,
-            Timer::Due =>
-            {
-                retry_memory_waits(state, &restart_ctx, Wake::Timer);
-                continue;
-            }
+            continue;
         };
-        // The serial clients' wait for the log sink's signal: its bound and an
-        // absent log sink are read before every wait, the signal on its badge.
-        let sink_open_ms = match poll_serial_clients(state, false)
-        {
-            None => 0,
-            Some(Step::Wait { ms }) => ms,
-            Some(Step::Release(release)) =>
-            {
-                release_serial_clients(state, &restart_ctx, release);
-                continue;
-            }
-        };
-        let timeout_ms = svcmgr_defs::serial_clients::shorter_timeout(memory_ms, sink_open_ms);
         // Read every time: a bind that grows the death queues may have
         // replaced the wait set.
         let badge = match syscall::wait_set_wait_timeout(restart_ctx.deaths.ws_cap(), timeout_ms)
@@ -855,6 +835,7 @@ fn event_loop(
             {
                 let bits =
                     syscall::notification_try_wait(restart_ctx.sink_open_notification).unwrap_or(0);
+                sink_steps(state, &restart_ctx, bits);
                 if svcmgr_defs::serial_clients::writers_open(bits)
                     && let Some(Step::Release(release)) = poll_serial_clients(state, true)
                 {
@@ -864,6 +845,127 @@ fn event_loop(
             other => std::os::seraph::log!(warn: "unexpected wait-set badge {other}"),
         }
     }
+}
+
+/// The name of the log-sink service, the entry whose recipe sets `log_sink`.
+fn log_sink_name(table: &ServiceTable) -> Option<&str>
+{
+    table
+        .services
+        .iter()
+        .zip(&table.recipes)
+        .find(|(_, recipe)| recipe.as_ref().is_some_and(|r| r.log_sink))
+        .map(|(svc, _)| svc.name_str())
+}
+
+/// Record the step `bits` the running log-sink instance signalled
+/// (`SinkStart::on_bits`), and log its open line once its gate opens.
+fn sink_steps(state: &SvcmgrState, ctx: &restart::RestartCtx, bits: u64)
+{
+    let Some(mut start) = ctx.sink_start.get()
+    else
+    {
+        return;
+    };
+    if start.on_bits(bits, now_ns())
+        && let Some(service) = log_sink_name(&state.table)
+    {
+        let line = OpenLine {
+            service,
+            kind: start.kind(),
+            times: start.times(),
+        };
+        std::os::seraph::log!("{line}");
+    }
+    ctx.sink_start.set(Some(start));
+}
+
+/// A restarted log-sink instance has not opened its gate within its bound,
+/// having reached `reached`: print that, and the held lines of the death it
+/// restarted, on the serial driver (`emergency::print`), since no log sink
+/// takes svcmgr's lines. The report is made once per instance.
+fn report_sink_not_open(state: &mut SvcmgrState, ctx: &restart::RestartCtx, reached: Reached)
+{
+    if let Some(mut start) = ctx.sink_start.get()
+    {
+        start.reported();
+        ctx.sink_start.set(Some(start));
+    }
+    let SvcmgrState {
+        table, registry, ..
+    } = state;
+    let Some(service) = log_sink_name(table)
+    else
+    {
+        return;
+    };
+    let not_open = svcmgr_defs::held_lines::Line::NotOpen(NotOpenLine { service, reached });
+    let held = ctx.sink_held.get();
+    let died = held.into_iter().flat_map(|held| held.died(service));
+    emergency::print(
+        registry,
+        ctx.ipc_buf,
+        core::iter::once(not_open).chain(died),
+    );
+}
+
+/// The main loop's wait timeout in milliseconds (0: none), the shortest of
+/// its three timers; `None` when one of them was due and has been handled, so
+/// the loop goes round again before it waits.
+///
+/// - The retry timer of the restarts that wait for memory
+///   (`MemoryWaits::poll_timer`): its deadline is kept across every wake, so
+///   no stream of requests holds a timed retry off, and with no restart
+///   waiting, or no level read and the log sink's not among them, it is off,
+///   so svcmgr makes no idle wake-up.
+/// - The serial clients' wait for the log sink's signal: its bound and an
+///   absent log sink are read before every wait, the signal on its badge, or
+///   the console writers' bit svcmgr cleared before a log-sink start.
+/// - The watch of a restarted log sink's gate (`SinkStart::poll`).
+fn wait_timeout(state: &mut SvcmgrState, ctx: &restart::RestartCtx) -> Option<u64>
+{
+    let waiting = memory_waiters(state);
+    let mut waits = ctx.memory_waits.get();
+    let timer = waits.poll_timer(waiting, now_ns());
+    ctx.memory_waits.set(waits);
+    let memory_ms = match timer
+    {
+        Timer::Off => 0,
+        Timer::Wait { ms } => ms,
+        Timer::Due =>
+        {
+            retry_memory_waits(state, ctx, Wake::Timer);
+            return None;
+        }
+    };
+    let sink_open_ms = match poll_serial_clients(state, ctx.writers_opened.take())
+    {
+        None => 0,
+        Some(Step::Wait { ms }) => ms,
+        Some(Step::Release(release)) =>
+        {
+            release_serial_clients(state, ctx, release);
+            return None;
+        }
+    };
+    let watch = ctx
+        .sink_start
+        .get()
+        .map_or(Watch::Idle, |start| start.poll(now_ns()));
+    let watch_ms = match watch
+    {
+        Watch::Idle => 0,
+        Watch::Wait { ms } => ms,
+        Watch::Report(reached) =>
+        {
+            report_sink_not_open(state, ctx, reached);
+            return None;
+        }
+    };
+    Some(shorter_timeout(
+        shorter_timeout(memory_ms, sink_open_ms),
+        watch_ms,
+    ))
 }
 
 /// Which services wait for memory to restart: none, some, or the log sink

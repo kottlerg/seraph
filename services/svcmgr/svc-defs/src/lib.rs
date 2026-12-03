@@ -31,9 +31,12 @@ pub mod class;
 pub mod death_caps;
 pub mod death_tag;
 pub mod drivers_dir;
+pub mod emergency;
+pub mod held_lines;
 pub mod memory_wait;
 pub mod parse;
 pub mod serial_clients;
+pub mod sink_watch;
 pub mod stop;
 
 pub use death_tag::DeathTag;

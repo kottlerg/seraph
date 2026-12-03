@@ -17,6 +17,7 @@ use ipc::procmgr_labels;
 use registry::{Resolver, Visibility};
 use svcmgr_defs::DeathTag;
 use svcmgr_defs::class::class_publication;
+use svcmgr_defs::sink_watch::Kind;
 
 use super::{Definition, NamespaceShape, ProvidedName, build_blob, cwd_rights};
 use crate::registry_lookup_derived;
@@ -547,6 +548,11 @@ fn launch_created(
         assemble_provided_boot_caps(def, created, ctx, registry, role)?
     };
 
+    if def.log_sink
+    {
+        ctx.clear_sink_open();
+    }
+    let created_ns = crate::now_ns();
     if !start_process(created.process_handle, ctx.ipc_buf)
     {
         delete_caps(&boot_caps);
@@ -585,6 +591,12 @@ fn launch_created(
             return None;
         }
     };
+
+    if def.log_sink && died.is_none()
+    {
+        ctx.sink_held.set(None);
+        ctx.sink_started(Kind::Launch, created_ns);
+    }
 
     // Publish the provided name now that the endpoint exists, so consumers
     // launched after this provider resolve it.

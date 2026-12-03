@@ -234,7 +234,9 @@ services/svctest/
         │                      #   2 ms, each within 5 ms, the median within 10 times the
         │                      #   quiet one), two pinned beside the probe as the witness
         │                      #   that tells a kernel miss from a host stall (at most 3
-        │                      #   stalls, left out); seven logd callers, and both, logged
+        │                      #   stalls, left out); seven logd callers, logged; and both,
+        │                      #   with logd's median call judged (within 10 times the quiet
+        │                      #   one, at least 2 ms)
         ├── unmount.rs         # vfsd `UNMOUNT`: refusals, busy then forced, stale handles,
         │                      #   fall-through, remount, a mapped page across the unmount,
         │                      #   a killed fs driver, its death's reason from a worker's exit
@@ -749,7 +751,7 @@ unmatched token falls through to the normal run.
 | `swap-commit-writer`        | `swap_commit`  | `memmgr_swap_commit` (writes past the draw room) |
 | `blk-region-child`          | `blk_regions`  | `blk_regions` (registers a region, killed)  |
 | `fair-load-flood`           | `fair_load`    | `fair_load` (seven threads calling logd)    |
-| `fair-load-mixed`           | `fair_load`    | `fair_load` (both kinds of thread)          |
+| `fair-load-mixed`           | `fair_load`    | `fair_load` (seven threads calling logd, beside svctest's own spinners) |
 | `pipestress-spawner`        | `pipestress`   | `pipestress` (spawn-drain loop, doorbell trial) |
 | `reboot`                    | `pwrmgr`       | the `reboot.svc` test recipe (`shutdown` case) |
 

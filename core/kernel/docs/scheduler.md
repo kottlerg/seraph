@@ -192,6 +192,11 @@ pub struct PerCpuScheduler
     /// found nothing it could take, or past a window in which a tick found no
     /// backlog (§ Load Balancing, "Scan windows").
     idle_pull_cursor: AtomicUsize,
+
+    /// The thread a home pass asks this CPU to displace, or null: `current` as the
+    /// home link found it under `lock`, cleared under `lock` when `schedule()`
+    /// selects another thread (§ Wake Preemption).
+    displace: AtomicPtr<ThreadControlBlock>,
 }
 
 struct RunQueue
@@ -224,6 +229,13 @@ reads it after every other queued thread for a puller with none (`has_no_work` u
 where a moved thread runs at once. While RT work runs or waits on the CPU (its effective rank is
 above the fair level's), a passed thread waits behind it and is pulled as any queued fair thread
 is (§ Load Balancing).
+
+A home pass (§ Thread Assignment) links into the segment as a pass does. The fair thread a home pass
+displaces (§ Wake Preemption) is linked right behind the segment, outside it
+(`PerCpuScheduler::enqueue_displaced`): behind the threads passed there and ahead of every other
+queued thread, at the head when the segment is empty, with `front` left as it is. It runs once the
+passed threads have run, and a scan for a thread to move away reads it as any thread outside the
+segment.
 
 ### Time Slice Policy
 
@@ -278,7 +290,8 @@ Slice expiry never hands the CPU to a lower RT level, nor from an RT thread to a
 expiring thread is requeued at its run queue's tail and the highest non-empty queue runs next.
 Within an RT level, and within the fair queue, threads share the CPU in round-robin order (FIFO
 queue drained cyclically). A thread preempted by an outranking one is requeued at its queue's
-head instead, so the preemption costs it no turn (§ Wake Preemption).
+head instead, so the preemption costs it no turn, and a fair thread a home pass displaces right
+behind the front segment, so the displacement costs it none either (§ Wake Preemption).
 
 ### Selection
 
@@ -650,7 +663,8 @@ the waker: a call that finds a receiver parked, a fault delivery that finds a ha
 a reply. The thread is linked on the waker's CPU, into the front segment of its fair queue
 (§ Run Queue Structure), ahead of every fair thread that CPU queues, whatever its load, its
 preferred CPU or the save-window pin; a hard affinity that names another CPU, or a rule that
-leaves the waker's CPU out (below), sends it to the other rules and the tail instead. A waker that
+leaves the waker's CPU out (below), sends it to the other rules and the tail instead, but for the
+home pass of a reply (below). A waker that
 blocks in the same syscall (`WakeHint::Sync`) leaves the thread to run at once; one that runs on
 (`WakeHint::WakerRuns`) leaves it to run when the waker blocks, yields or its slice ends. The
 thread runs on the turn its caller lent (§ Time Slice Policy), and the pass is what bounds the
@@ -668,6 +682,19 @@ at that moment would link it, and the CPU runs its idle thread, which selects at
 in which the CPU runs its threads is the one the link and the selection give
 ([scheduling-internals.md](scheduling-internals.md) § Wake Protocol Invariants, "The direct
 switch").
+
+A reply to a fair caller whose hard affinity names a CPU other than the server's passes the caller
+home, while its turn lasts (a hint other than `WakeHint::None`): the caller is linked into the front
+segment of the fair queue of the CPU its affinity names (`WakeLink::Home`,
+`sched::select_reply_target`), ahead of every fair thread queued there, and that CPU displaces the
+fair thread it runs at its next return to user mode (§ Wake Preemption). The reply to a fault
+between fair threads is such a reply. The caller runs on the turn the reply gave back, as a passed
+thread does. A call, a fault delivery and every other wake of a thread pinned elsewhere link it at
+the tail there: a server woken by a call runs on its caller's turn, which began on the caller's CPU,
+and a home pass of it would bring every caller's turn to the server's CPU, so callers on several
+CPUs feeding a server pinned to one CPU would starve that CPU's own fair threads; a reply returns
+the caller's turn to the CPU where that turn began, and brings none
+([scheduling-internals.md](scheduling-internals.md) § Wake Protocol Invariants, "The home pass").
 
 A synchronous wake that does not pass places its thread by its waker too. A call that finds a
 receiver parked, and a fault delivery that finds a handler parked, wake it with `WakeHint::Sync`
@@ -1305,7 +1332,8 @@ A thread queued on a CPU outranks the CPU's running thread when the highest non-
 other than the idle queue is above the queue of the running thread's level
 (`PerCpuScheduler::outranked`): any RT level outranks a fair level and the idle level, and a
 higher RT level a lower one. No level outranks its own, so one fair level never outranks another,
-all of them sharing the fair queue, and threads of one RT level share it round-robin. The running
+all of them sharing the fair queue, and threads of one RT level share it round-robin; a home pass's
+displacement (below) is no outranking. The running
 level is the one the CPU recorded at the thread's dispatch, or re-recorded after a change of its
 priority (`current_level`, § Time Slice Policy).
 
@@ -1387,6 +1415,26 @@ the one-turn bound of § Scheduling Classes. Slice expiry and a yield requeue at
 (`Requeue::Always`). A preempted thread whose hard affinity now names another CPU is linked at
 that CPU's tail, as any requeue its affinity routes there (§ Active migration on affinity change).
 
+**The home pass's displacement.** One fair thread displaces another in one case: a home pass (§
+Thread Assignment) that links a fair caller into the front segment of a CPU running a fair thread
+other than its idle thread names that thread, under the CPU's run-queue lock, in the CPU's
+displacement request (`PerCpuScheduler::request_displacement`) and posts `PREEMPT`. When the
+decision at the CPU's next return to user mode finds no queued thread outranking the running one, it
+takes the request (`sched::displace_if_requested`) and, when the request names the running thread
+and that thread's recorded level is fair and not stale, calls `schedule(Requeue::Displaced)`, which
+links the thread right behind the front segment (§ Run Queue Structure), keeping its turn and the
+rest of its slice. When a queued thread outranks the running one and the request names it, the
+preemption requeues it the same way, so the caller does not wait behind it once the RT work is done.
+The request is never applied to an RT thread, to a thread whose level a priority change left stale,
+or to a thread other than the one it names: `schedule()` clears it under the same lock where it
+makes another thread current, so a request names the running thread or none. A thread that
+`schedule()` made current and hands back before it runs (a deferred dispatch, whose registers
+another CPU has not yet saved) takes a request that names it and is linked behind the front segment
+as a displaced thread is, so the caller passed home meanwhile runs first. A decision that the
+boot transient or a preemption-disabled window declines keeps the request and posts `PREEMPT` again.
+A direct-map store ends its call between batches for a request as it does for an outranking thread
+(`syscall::mem::store_pages`).
+
 **Latency bound.** A cross-CPU wake of an RT thread onto a CPU whose running thread it outranks
 runs within the waker's release of the thread's `sched_lock` and of the target's run-queue lock,
 the wake IPI's delivery, the target's longest interval with interrupts masked or preemption
@@ -1432,7 +1480,9 @@ the rule of § Thread Assignment and the turn of § Time Slice Policy:
 - **The rule.** The call, the reply and a fault delivery pass the woken thread: it is linked on
   its waker's CPU ahead of every fair thread queued there, or, when the waker blocks and nothing
   queued there runs first, switched to directly (§ Thread Assignment). The thread runs on its
-  caller's turn, which the call moved to it, and the reply moves what is left back.
+  caller's turn, which the call moved to it, and the reply moves what is left back. A reply to a
+  caller pinned to another CPU passes it home there instead, displacing the fair thread that CPU
+  runs (§ Wake Preemption).
 - **The bound.** For a fair thread T that calls a fair server S, while T's turn lasts, the call
   completes within the time S's request path takes, two switches, and the RT work on the CPUs
   that run S and T meanwhile, plus, when no receive thread of S is parked at the call, the
@@ -1467,16 +1517,29 @@ the rule of § Thread Assignment and the turn of § Time Slice Policy:
 - **A turn that runs out.** A caller whose turn runs out during the request is sent to the tail
   by the reply, where it starts a fresh turn (§ Time Slice Policy), so a thread that calls in a
   loop runs ahead of its CPU's queue for at most one turn between two tail links.
+- **A caller pinned off the server's CPU.** For T pinned to a CPU other than S's, while T's turn
+  lasts, T runs after the reply within the wake IPI's delivery, the longest interval with interrupts
+  masked or preemption disabled on T's CPU, one `schedule()` with its switch, the RT work on T's
+  CPU, and the threads passed into that CPU's front segment ahead of T; no term depends on the
+  number of fair threads queued on T's CPU, nor on their slices. Each reply that passes T home asks
+  T's CPU for one displacement, which that CPU takes at most once, so it forces at most two switches
+  there per call: one to T, and one back to the displaced thread when T blocks again, that thread
+  having kept its turn and the rest of its slice. T runs on its own turn, which the call lent and
+  the reply gave back, so between two tail links of T a fair thread on T's CPU loses at most one
+  turn of T to these switches and keeps its share (`integration::pinned_reply_passes` in ktest).
+- **A server pinned off its caller's CPU.** The call links such a server at the tail of its CPU's
+  fair queue (§ Thread Assignment says why), so the call waits for the fair threads queued there:
+  such a service is outside the bound, as one outside the precondition is.
 
 The reverse direction is bounded as the fair class bounds any thread. A pass is made only on the
 waker's CPU, which the waker holds while it makes it, so a pair converges on one CPU and does not
-hop. Every tick of a fair service is charged to a turn of a caller it serves or to its own slice,
-and a turn moves and is never copied, so a fair thread queued on the service's CPU waits at most
-one turn of each thread ahead of it, the service's callers' turns being spent there in their
-place, and at most one slice of the service. A call-and-reply pair handing off on one CPU leaves
-the CPU's other fair threads their turns (`integration::handoff_pair_progress` in ktest). An RT
-service is not charged to any turn: it preempts fair threads as the RT class does
-(§ Scheduling Classes).
+hop; a home pass sends a caller only to the CPU its hard affinity names. Every tick of a fair
+service is charged to a turn of a caller it serves or to its own slice, and a turn moves and is
+never copied, so a fair thread queued on the service's CPU waits at most one turn of each thread
+ahead of it, the service's callers' turns being spent there in their place, and at most one slice of
+the service. A call-and-reply pair handing off on one CPU leaves the CPU's other fair threads their
+turns (`integration::handoff_pair_progress` in ktest). An RT service is not charged to any turn: it
+preempts fair threads as the RT class does (§ Scheduling Classes).
 
 ### Kernel-Mode Preemption Points
 

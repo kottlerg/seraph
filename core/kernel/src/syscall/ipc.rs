@@ -1730,8 +1730,8 @@ unsafe fn wake_replied(
     let server_level = unsafe { (*server).priority };
     let this_cpu = crate::arch::current::cpu::current_cpu() as usize;
     let exclude = crate::sched::reply_wake_exclusion(hint, server_level, caller_level, this_cpu);
-    // SAFETY: the contract, which is select_wake_target's.
-    let target = unsafe { crate::sched::select_wake_target(caller, exclude, hint) };
+    // SAFETY: the contract, which is select_reply_target's.
+    let target = unsafe { crate::sched::select_reply_target(caller, exclude, hint) };
     // SAFETY: caller is pinned by the claim; target came from
     // select_wake_target.
     unsafe { crate::sched::enqueue_and_wake_at(caller, target) };
@@ -1763,9 +1763,9 @@ unsafe fn wake_replied_passing(
     caller: *mut crate::sched::thread::ThreadControlBlock,
 ) -> Option<crate::sched::PassedThread>
 {
-    // SAFETY: the contract, which is select_wake_target's for a Sync hint.
+    // SAFETY: the contract, which is select_reply_target's for a Sync hint.
     let target =
-        unsafe { crate::sched::select_wake_target(caller, None, crate::sched::WakeHint::Sync) };
+        unsafe { crate::sched::select_reply_target(caller, None, crate::sched::WakeHint::Sync) };
     if target.link == crate::sched::WakeLink::Front
     {
         // SAFETY: caller is pinned by the claim; target, a pass, came from

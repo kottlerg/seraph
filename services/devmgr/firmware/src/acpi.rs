@@ -643,6 +643,42 @@ pub fn madt_names_aplic(madt_bytes: &[u8]) -> bool
     })
 }
 
+/// Where the XSDT lists the first table of a signature ([`first_listed`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Listed<T>
+{
+    /// The table, at the entry the XSDT lists it in.
+    At(T),
+    /// The XSDT lists no such table.
+    Absent,
+    /// An entry whose header cannot be read comes before any such table, so
+    /// it may be the table.
+    Unreadable,
+}
+
+/// The first XSDT entry whose signature is `sig`, from `entries` in XSDT
+/// order, each its table and its signature (`None` for a header that cannot
+/// be read). A reader that must not take a failed read for an absent table
+/// gets [`Listed::Unreadable`] there; `entries` is read no further than the
+/// first match.
+pub fn first_listed<T>(
+    entries: impl IntoIterator<Item = (T, Option<[u8; 4]>)>,
+    sig: [u8; 4],
+) -> Listed<T>
+{
+    for (table, signature) in entries
+    {
+        match signature
+        {
+            Some(s) if s == sig => return Listed::At(table),
+            Some(_) =>
+            {}
+            None => return Listed::Unreadable,
+        }
+    }
+    Listed::Absent
+}
+
 /// The I/O APIC of `io_apics` that delivers `gsi`: the one with the highest
 /// GSI base at or below it, since each I/O APIC delivers a contiguous run of
 /// GSIs from its base, and the runs do not overlap. `None` when every base
@@ -994,6 +1030,33 @@ mod tests
         assert_eq!(
             madt_controller_window(&table, MADT_TYPE_IO_APIC, at, 12),
             None
+        );
+    }
+
+    // Defect caught: devmgr taking an XSDT entry it could not read for the
+    // absence of the MADT, and numbering a Device Tree's PCI lines by the
+    // Device Tree's rule on a machine whose MADT numbered the APLIC domains.
+    #[test]
+    fn first_listed_takes_no_unread_entry_for_an_absent_table()
+    {
+        let apic = Some(*b"APIC");
+        let facp = Some(*b"FACP");
+        assert_eq!(
+            first_listed([(1, facp), (2, apic), (3, None)], *b"APIC"),
+            Listed::At(2)
+        );
+        assert_eq!(
+            first_listed([(1, facp), (2, facp)], *b"APIC"),
+            Listed::Absent
+        );
+        assert_eq!(first_listed::<u32>([], *b"APIC"), Listed::Absent);
+        assert_eq!(
+            first_listed([(1, None), (2, apic)], *b"APIC"),
+            Listed::Unreadable
+        );
+        assert_eq!(
+            first_listed([(1, facp), (2, None)], *b"APIC"),
+            Listed::Unreadable
         );
     }
 

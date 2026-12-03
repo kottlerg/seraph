@@ -251,8 +251,8 @@ For each matched device, devmgr:
    numbered from that domain's first interrupt id as
    [abi/boot-protocol/README.md](../../../abi/boot-protocol/README.md)
    § riscv64 Interrupt Ids gives it; a firmware that states neither, or
-   only an `interrupt-map` under the MADT's numbering, gives no line,
-   logged). The first
+   only an `interrupt-map` under the MADT's numbering or beside an MADT
+   devmgr cannot read, gives no line, logged). The first
    time any device asks for a GSI, devmgr splits the line's cap off its
    Interrupt range cap and routes the line through it (`SYS_IRQ_ROUTE`, in
    the line's mode, below); the lines below and above it stay in devmgr's

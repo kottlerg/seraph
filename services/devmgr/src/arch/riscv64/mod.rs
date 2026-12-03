@@ -88,6 +88,10 @@ enum RoutesFrom
     /// The definition blocks state none, and the MADT numbers the interrupt
     /// ids, so the Device Tree blob's are not read.
     MadtNumbered,
+    /// The definition blocks state none, and an RSDP was delivered whose MADT
+    /// cannot be read, so which rule numbers the ids is not known and the
+    /// Device Tree blob's are not read.
+    MadtUnread,
     /// Neither states a route.
     None,
 }
@@ -97,10 +101,12 @@ enum RoutesFrom
 /// state any, else those of the Device Tree blob when the bootloader numbered
 /// the APLIC domains by the Device Tree's rule, which it does when the MADT
 /// names no APLIC (`firmware::acpi::madt_names_aplic`;
-/// `abi/boot-protocol/README.md` § riscv64 Interrupt Ids). Under the MADT's
-/// numbering a Device Tree line has no id, so its routes give none. A
-/// definition block or blob that cannot be read, or whose routes cannot be
-/// held, is logged and gives none.
+/// `abi/boot-protocol/README.md` § riscv64 Interrupt Ids): no RSDP was
+/// delivered, the XSDT lists no MADT, or the MADT names none. Under the MADT's
+/// numbering a Device Tree line has no id, so its routes give none, and so do
+/// they when the XSDT or the MADT cannot be read, since the rule is then not
+/// known. A definition block or blob that cannot be read, or whose routes
+/// cannot be held, is logged and gives none.
 fn pci_root_routes(firmware: &Firmware) -> (Vec<firmware::root_routes::RootRoute>, RoutesFrom)
 {
     let mut acpi = firmware::root_routes::AcpiRoutes::new();
@@ -122,16 +128,23 @@ fn pci_root_routes(firmware: &Firmware) -> (Vec<firmware::root_routes::RootRoute
         {}
         Err(_) => std::os::seraph::log!(warn: "PCI INTx routes not held, no memory for their list"),
     }
-    let madt_numbered = crate::tables::locate_table_by_sig(firmware, *b"APIC")
-        .and_then(|madt| {
+    let madt_names_aplic = match crate::tables::lookup_table_by_sig(firmware, *b"APIC")
+    {
+        firmware::acpi::Listed::Absent => Some(false),
+        firmware::acpi::Listed::At(madt) =>
+        {
             crate::tables::with_acpi_table(firmware, madt, |bytes| {
                 Some(firmware::acpi::madt_names_aplic(bytes))
             })
-        })
-        .unwrap_or(false);
-    if madt_numbered
+        }
+        firmware::acpi::Listed::Unreadable => None,
+    };
+    match madt_names_aplic
     {
-        return (Vec::new(), RoutesFrom::MadtNumbered);
+        Some(false) =>
+        {}
+        Some(true) => return (Vec::new(), RoutesFrom::MadtNumbered),
+        None => return (Vec::new(), RoutesFrom::MadtUnread),
     }
     let dtb = crate::tables::with_dtb(firmware, |fdt| {
         let routes = fdt.find_pci_root_routes().ok();
@@ -184,6 +197,12 @@ pub fn read_intx_routes(firmware: &Firmware)
         {
             std::os::seraph::log!(
                 warn: "pci: no INTx route in the _PRT, and the MADT numbers the interrupt ids: interrupt-map not read"
+            );
+        }
+        RoutesFrom::MadtUnread =>
+        {
+            std::os::seraph::log!(
+                warn: "pci: no INTx route in the _PRT, and the MADT cannot be read: interrupt-map not read"
             );
         }
         RoutesFrom::None =>

@@ -197,6 +197,31 @@ fn locate_nth_table_by_sig(firmware: &Firmware, sig: [u8; 4], index: usize) -> O
         .nth(index)
 }
 
+/// Where the XSDT lists the first ACPI table with signature `sig`, a failed
+/// read told apart from an absent table (`firmware::acpi::first_listed`):
+/// `Absent` when no RSDP was delivered or every entry before the end was
+/// read, `Unreadable` when the RSDP, the XSDT, or an entry's header before
+/// the table cannot be read.
+pub fn lookup_table_by_sig(firmware: &Firmware, sig: [u8; 4]) -> firmware::acpi::Listed<u64>
+{
+    if firmware.rsdp_memory_cap == 0
+    {
+        return firmware::acpi::Listed::Absent;
+    }
+    let Some(entries) =
+        read_xsdt_phys(firmware).and_then(|xsdt_phys| read_xsdt_entries(firmware, xsdt_phys))
+    else
+    {
+        return firmware::acpi::Listed::Unreadable;
+    };
+    firmware::acpi::first_listed(
+        entries
+            .into_iter()
+            .map(|tbl_phys| (tbl_phys, read_table_sig(firmware, tbl_phys))),
+        sig,
+    )
+}
+
 /// Whether one of the ACPI regions devmgr holds covers `phys`.
 pub fn acpi_region_holds(firmware: &Firmware, phys: u64) -> bool
 {

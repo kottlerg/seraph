@@ -321,15 +321,15 @@ wait is one state machine, `svcmgr_defs::memory_wait` (host-tested over every tr
   `<failure>` naming the failure of the create that entered the wait:
   `out-of-memory` for procmgr's refusal for want of memory, `other` for any other. When the wait
   ends down, svcmgr writes them at once, with `restart of logd given up: create failed` and the
-  waited line counting the last refused retry, on the serial driver itself unless init-logd may
-  still serve (§ Log sink start and emergency print). An instance a
+  waited line counting the last refused retry, on the serial driver itself unless svcmgr knows
+  init-logd serves (§ Log sink start and emergency print). An instance a
   retry makes that dies during its bootstrap is a new death, charged to the budget; a wait it enters
   carries the timed retries and that failure on, so the log sink's whole wait stays within the
   limit, and its held lines name the death the wait restarted and count the instances that died
   since.
 - **Down.** `permanent_death_outcome`: `critical` decides the rest, an `Unrecoverable` outcome
   starting the graceful shutdown. For the log sink it first writes the held lines, on the serial
-  driver itself unless init-logd may still serve (§ Log sink start and emergency print).
+  driver itself unless svcmgr knows init-logd serves (§ Log sink start and emergency print).
 
 svcmgr waits on its own Notification (`std::os::seraph::memory_pressure_notification`, which the
 std runtime registers for every process) in its main wait set (badge 2), and takes its bits before
@@ -729,7 +729,9 @@ bit. Its kill deadline (`SinkStart::kill_deadline_ns`) is the earlier of the las
 start that keeps advancing is killed only at the cap. The step bound is twice the worst step
 measured on a healthy start, and the cap is set by the restart budget (below); both are
 docs/limits.md rows. The main loop's wait is bounded by the time left to the deadline, as to the
-report.
+report. When svcmgr holds no open Notification (it could not make one or add it to its wait set),
+it reads none of an instance's steps, and a healthy start would not advance past its round: the kill
+then bounds the round alone (`SinkStart::without_steps`), and the report is still made.
 
 **The bootstrap round.** While svcmgr serves an instance's bootstrap round, its only thread waits
 for the instance's request. The round of a log-sink instance ends at the kill deadline
@@ -761,7 +763,8 @@ while svcmgr was busy counts and moves the deadline. When none did:
    - Otherwise svcmgr prints them on the serial driver (§ Log sink start and emergency print): an
      instance of kind `restart` has no init-logd beside it, one started once init-logd may have
      been released has none certain, and one at `writers` follows init-logd's acknowledged
-     release.
+     release, or the end of its handover attempts with none, after which init-logd still serves
+     and the print can land beside its lines (step 4).
 2. When the instance's death is already posted, svcmgr routes it as any death, its held lines
    starting with the hang as in step 3, with no destroy time. Otherwise, while
    memmgr and procmgr are alive as far as svcmgr knows, it sends `DESTROY_PROCESS` on the
@@ -790,7 +793,10 @@ while svcmgr was busy counts and moves the deadline. When none did:
    the lines instead, within what the print left of `PRINT_BOUND_MS`, for init-logd to write when
    it still serves; a print that made a write call, whole or cut short, is not followed by a log
    (`svcmgr_defs::emergency::log_unprinted`). The print lands inside init-logd's last lines only
-   when the hang lies inside the handover
+   when init-logd still serves: when the hang lies inside the handover, when the instance reached
+   `writers` after its handover attempts ended with no acknowledgement, or when an earlier instance
+   reached `owner` (with no Notification to read, had its round served) and died before init-logd
+   acknowledged its release (§ Log sink start and emergency print)
    ([console model](../../../docs/console-model.md#ownership-across-the-boot-lifecycle) § Ownership
    across the boot lifecycle).
    A `critical = yes` sink then starts the graceful shutdown.

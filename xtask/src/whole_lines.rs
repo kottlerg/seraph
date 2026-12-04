@@ -17,6 +17,22 @@
 //! carry `len` lowercase letters as its payload, and each `t`'s numbers must
 //! run 0, 1, 2, ... with none missing. The end line, `<TAG> end senders=<s>
 //! lines=<l>`, must name as many senders and lines as the window holds.
+//!
+//! One case is accepted: the console model lets a kernel line meet a
+//! userspace line on the UART while the kernel log's reader is stalled
+//! (docs/console-model.md § Why the direct paths remain). Once a line of the
+//! window holds the kernel's report that it detached a stalled reader
+//! ([`STALL_REPORT`], its bytes in order, since the report itself can be
+//! torn), a run of lines that fail the shape check is accepted when its bytes
+//! hold a kernel line's tag ([`KERNEL_TAG`]) in order, and a numbered line
+//! missing from the whole lines counts as seen when its `<TAG> t=<t> n=<n>
+//! len=` is found, in order, in the bytes of the runs accepted since that
+//! sender's line before it. A tear before the report, a torn run with no
+//! kernel line's bytes, and a numbered line lost or out of order fail as
+//! before. The check cannot tell a direct kernel write after the reader read
+//! again from one while it was detached, since no line marks the reader's
+//! return, so after a report it accepts both; the run's report names the
+//! report's line and each run accepted ([`Summary::note`]).
 
 use std::collections::BTreeMap;
 
@@ -25,14 +41,142 @@ use crate::error::{Result, bail, err};
 /// The longest excerpt of a line an error quotes.
 const EXCERPT: usize = 120;
 
+/// The bytes, in order, of the kernel's line that it detached a stalled
+/// kernel log reader (`stall_check` in core/kernel/src/klog/mod.rs). The
+/// kernel writes it, and every line after it until the reader reads again,
+/// directly to the UART, where it can meet a line the serial driver is
+/// writing (docs/console-model.md § Why the direct paths remain): its bytes
+/// are in order but can have another line's between them.
+const STALL_REPORT: &str = "[kernel] klog: reader stalled, record=";
+
+/// The bytes, in order, that every line the kernel writes holds.
+const KERNEL_TAG: &str = "[kernel] ";
+
 /// What the window held, for the run's report.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Summary
 {
-    /// Console lines inside the window.
+    /// Console lines inside the window, torn ones included.
     pub(crate) lines: usize,
-    /// Numbered lines inside the window.
+    /// Numbered lines inside the window, those recovered from torn lines
+    /// included.
     pub(crate) numbered: u64,
+    /// The log line of the kernel's report that it detached a stalled
+    /// reader, when the window holds one.
+    pub(crate) stall: Option<usize>,
+    /// The first log line of each run of torn lines accepted after it.
+    pub(crate) torn: Vec<usize>,
+}
+
+impl Summary
+{
+    /// The note a run's report carries for a window that held a stall, or
+    /// `None`.
+    pub(crate) fn note(&self) -> Option<String>
+    {
+        let stall = self.stall?;
+        let torn: Vec<String> = self.torn.iter().map(ToString::to_string).collect();
+        Some(format!(
+            "the kernel reported a stalled log reader at log line {stall}; torn lines accepted \
+             from log lines [{}]",
+            torn.join(", ")
+        ))
+    }
+}
+
+/// Lines that failed the shape check, back to back, while they are read.
+struct TornRun
+{
+    /// The log line of the first.
+    first: usize,
+    /// Their bytes, one after the other.
+    bytes: String,
+    /// Why the first failed, for a run the check refuses.
+    why: String,
+}
+
+/// The window's state while [`check_log`] reads it.
+#[derive(Default)]
+struct Window
+{
+    /// Each sender's next number due.
+    next: BTreeMap<u64, u64>,
+    /// Numbered lines seen whole or recovered.
+    numbered: u64,
+    /// See [`Summary::stall`].
+    stall: Option<usize>,
+    /// See [`Summary::torn`].
+    torn: Vec<usize>,
+    /// The bytes of every run of torn lines accepted, one after the other.
+    torn_bytes: String,
+    /// For each sender, the length `torn_bytes` had when its last numbered
+    /// line was seen, whole or recovered, where a search for its next line
+    /// starts.
+    since: BTreeMap<u64, usize>,
+}
+
+impl Window
+{
+    /// Accept `run` or refuse it: a run that holds the kernel's stall report,
+    /// or follows it, and holds a kernel line's bytes is a kernel line written
+    /// directly into the console's lines, which the console model accepts
+    /// while the reader is detached; any other is the tear the check exists
+    /// to catch.
+    fn take_run(&mut self, run: &TornRun) -> Result<()>
+    {
+        if self.stall.is_none() && subsequence_end(&run.bytes, 0, STALL_REPORT).is_some()
+        {
+            self.stall = Some(run.first);
+        }
+        let Some(stall) = self.stall
+        else
+        {
+            bail!("{}", run.why);
+        };
+        if subsequence_end(&run.bytes, 0, KERNEL_TAG).is_none()
+        {
+            bail!(
+                "log line {}: torn after the kernel's stall report at log line {stall}, and no \
+                 kernel line among its bytes: {:?}",
+                run.first,
+                excerpt(&run.bytes)
+            );
+        }
+        self.torn.push(run.first);
+        self.torn_bytes.push_str(&run.bytes);
+        self.torn_bytes.push('\n');
+        Ok(())
+    }
+
+    /// Recover sender `t`'s numbered lines from its number due up to `upto`
+    /// (exclusive), or as many as are there when `upto` is `None`, from the
+    /// torn bytes since its last numbered line: each line's `<TAG> t=<t>
+    /// n=<n> len=` must be there in order, after the one before it. Returns
+    /// whether every line up to `upto` was.
+    fn recover(&mut self, tag: &str, t: u64, upto: Option<u64>) -> bool
+    {
+        if self.stall.is_none()
+        {
+            return upto.is_none();
+        }
+        let mut want = self.next.get(&t).copied().unwrap_or(0);
+        let mut from = self.since.get(&t).copied().unwrap_or(0);
+        while upto.is_none_or(|upto| want < upto)
+        {
+            let header = format!("{tag} t={t} n={want} len=");
+            let Some(end) = subsequence_end(&self.torn_bytes, from, &header)
+            else
+            {
+                break;
+            };
+            from = end;
+            want = want.saturating_add(1);
+            self.numbered = self.numbered.saturating_add(1);
+        }
+        self.next.insert(t, want);
+        self.since.insert(t, from);
+        upto.is_none_or(|upto| want == upto)
+    }
 }
 
 /// Check `log` for the window of `tag`: see the module documentation.
@@ -49,53 +193,109 @@ pub(crate) fn check_log(log: &str, tag: &str) -> Result<Summary>
     {
         bail!("no line reads {begin:?}");
     }
-    let mut next: BTreeMap<u64, u64> = BTreeMap::new();
-    let mut numbered = 0u64;
+    let mut window = Window::default();
+    let mut run: Option<TornRun> = None;
     let mut inside = 0usize;
     for (number, line) in lines
     {
-        let Some(text) = console_text(line)
-        else
+        let text = match whole_text(line, &numbered_prefix)
         {
-            bail!(
-                "log line {number}: not one console line: {:?}",
-                excerpt(line)
-            );
+            Ok(text) => text,
+            Err(why) =>
+            {
+                let torn = run.get_or_insert_with(|| TornRun {
+                    first: number,
+                    bytes: String::new(),
+                    why: format!("log line {number}: {why}"),
+                });
+                torn.bytes.push_str(line);
+                inside = inside.saturating_add(1);
+                continue;
+            }
         };
-        if let Some(stamp) = second_stamp(line)
+        if let Some(torn) = run.take()
         {
-            bail!(
-                "log line {number}: a second line starts at byte {stamp}: {:?}",
-                excerpt(line)
-            );
+            window.take_run(&torn)?;
+        }
+        if window.stall.is_none() && subsequence_end(line, 0, STALL_REPORT).is_some()
+        {
+            window.stall = Some(number);
         }
         if let Some(rest) = text.strip_prefix(&end)
         {
-            check_end(rest, &next, numbered).map_err(|e| err!("log line {number}: {e}"))?;
+            let senders: Vec<u64> = window.next.keys().copied().collect();
+            for t in senders
+            {
+                window.recover(tag, t, None);
+            }
+            check_end(rest, &window.next, window.numbered)
+                .map_err(|e| err!("log line {number}: {e}"))?;
             return Ok(Summary {
                 lines: inside,
-                numbered,
+                numbered: window.numbered,
+                stall: window.stall,
+                torn: window.torn,
             });
         }
         inside = inside.saturating_add(1);
         if let Some(rest) = text.strip_prefix(&numbered_prefix)
         {
-            let (t, n) = parse_numbered(rest).ok_or_else(|| {
-                err!(
-                    "log line {number}: a cut numbered line: {:?}",
-                    excerpt(line)
-                )
-            })?;
-            let want = next.entry(t).or_insert(0);
-            if n != *want
+            // `whole_text` refused a numbered line that does not parse.
+            let Some((t, n)) = parse_numbered(rest)
+            else
+            {
+                continue;
+            };
+            let want = window.next.get(&t).copied().unwrap_or(0);
+            if n != want && !(n > want && window.recover(tag, t, Some(n)))
             {
                 bail!("log line {number}: sender {t}'s line {n} where its line {want} was due");
             }
-            *want = want.saturating_add(1);
-            numbered = numbered.saturating_add(1);
+            window.next.insert(t, n.saturating_add(1));
+            window.since.insert(t, window.torn_bytes.len());
+            window.numbered = window.numbered.saturating_add(1);
         }
     }
     bail!("no line after {begin:?} starts {:?}", end.trim_end());
+}
+
+/// The text of `line` when it is one whole console line, and, for a
+/// numbered line, one whose payload is whole; why not otherwise.
+fn whole_text<'a>(line: &'a str, numbered_prefix: &str) -> core::result::Result<&'a str, String>
+{
+    let Some(text) = console_text(line)
+    else
+    {
+        return Err(format!("not one console line: {:?}", excerpt(line)));
+    };
+    if let Some(stamp) = second_stamp(line)
+    {
+        return Err(format!(
+            "a second line starts at byte {stamp}: {:?}",
+            excerpt(line)
+        ));
+    }
+    if text
+        .strip_prefix(numbered_prefix)
+        .is_some_and(|rest| parse_numbered(rest).is_none())
+    {
+        return Err(format!("a cut numbered line: {:?}", excerpt(line)));
+    }
+    Ok(text)
+}
+
+/// The byte offset in `hay` just past the first match of `needle`'s bytes,
+/// in order but not necessarily together, at or after `from`; `None` when
+/// they are not all there.
+fn subsequence_end(hay: &str, from: usize, needle: &str) -> Option<usize>
+{
+    let mut at = from;
+    for &b in needle.as_bytes()
+    {
+        let found = hay.as_bytes().get(at..)?.iter().position(|&h| h == b)?;
+        at = at.saturating_add(found).saturating_add(1);
+    }
+    Some(at)
 }
 
 // The level tags the log receivers and the kernel write after a line's stamp,
@@ -410,7 +610,9 @@ mod tests
             check_log(&window(&body, 2, 3), TAG).unwrap(),
             Summary {
                 lines: 6,
-                numbered: 3
+                numbered: 3,
+                stall: None,
+                torn: Vec::new()
             }
         );
     }
@@ -542,6 +744,161 @@ mod tests
         let body = ["[1.000100] INFO   [svcmgr] reconc[1.000150] INFO   [vfsd] mounted"];
         let err = check_init_logd_window(&init_logd_window(&body)).unwrap_err();
         assert!(format!("{err}").contains("second line starts"), "{err}");
+    }
+
+    /// The kernel's stall report, as the kernel writes it directly.
+    const STALL_LINE: &str =
+        "[  214.796040] WARN   [kernel] klog: reader stalled, record=304 stalled_for=1000 ms";
+
+    /// `kernel` written into `user` on one UART: a byte of `kernel` after
+    /// every `every` bytes of `user`, then the kernel's line end, then the
+    /// rest of `user` on the next line.
+    fn tear(kernel: &str, user: &str, every: usize) -> String
+    {
+        let mut out = String::new();
+        let mut user = user.chars();
+        for k in kernel.chars()
+        {
+            out.extend(user.by_ref().take(every));
+            out.push(k);
+        }
+        out.push_str("\r\n");
+        out.extend(user);
+        out
+    }
+
+    // The saved failure (PR #1945 at dcaf78686, x86_64 shared-line beside two
+    // QEMUs), log lines 6073 and 6074, with the kernel's line as it read then:
+    //   [214.796040] kernel:[  213.725814] IN klFO  o g[: srvctest]e wahdole-lineesr stalled at r t=2 n=191 ecord 304 for 1000 mlen=47 lmnopqrstuvwxyzabcdefghijklmnopqs
+    //   rstuvwxyzabcdef
+    // The case below writes the kernel's line as it reads now into the same
+    // numbered line. Defect caught: the check failing a boot on a tear that the
+    // console model accepts while the reader is stalled.
+    #[test]
+    fn a_kernel_line_torn_in_after_its_stall_report_passes()
+    {
+        let user = "[  213.725814] INFO   [svctest] whole-lines t=0 n=1 len=47 \
+                    lmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdef";
+        let body = vec![numbered(0, 0), tear(STALL_LINE, user, 1), numbered(0, 2)];
+        let log = window(&body, 1, 3);
+        assert_eq!(
+            check_log(&log, TAG).unwrap(),
+            Summary {
+                lines: 4,
+                numbered: 3,
+                stall: Some(4),
+                torn: vec![4]
+            }
+        );
+        // Later direct kernel lines torn in too, the last one before the end.
+        let fault = "[  214.800000] INFO   [kernel] fault unhandled: tid=7 handler declined";
+        let user3 = "[  213.725900] INFO   [svctest] whole-lines t=0 n=3 len=3 abc";
+        let body = vec![
+            numbered(0, 0),
+            tear(STALL_LINE, user, 1),
+            numbered(0, 2),
+            tear(fault, user3, 2),
+        ];
+        let summary = check_log(&window(&body, 1, 4), TAG).unwrap();
+        assert_eq!((summary.numbered, &summary.torn[..]), (4, &[4, 7][..]));
+        assert!(
+            summary.note().unwrap().contains("log line 4"),
+            "{summary:?}"
+        );
+    }
+
+    // Defect caught: a torn line accepted with no stall report before it, so a
+    // kernel line written directly while the reader is attached passes.
+    #[test]
+    fn a_tear_with_no_stall_report_fails()
+    {
+        let fault = "[  214.800000] INFO   [kernel] fault unhandled: tid=7 handler declined";
+        let user = "[  213.725814] INFO   [svctest] whole-lines t=0 n=1 len=3 abc";
+        let body = vec![numbered(0, 0), tear(fault, user, 1), numbered(0, 2)];
+        let err = check_log(&window(&body, 1, 3), TAG).unwrap_err();
+        assert!(
+            format!("{err}").contains("log line 4: not one console line"),
+            "{err}"
+        );
+    }
+
+    // Defect caught: after a stall report, a tear between userspace lines
+    // alone accepted as the kernel's.
+    #[test]
+    fn a_tear_with_no_kernel_bytes_after_a_stall_report_fails()
+    {
+        let body = vec![
+            STALL_LINE.to_string(),
+            numbered(0, 0),
+            "[1.000100] INFO   [svctest] whole-lines t=0 n=1 len=3 a".to_string(),
+            "bc".to_string(),
+            numbered(0, 2),
+        ];
+        let err = check_log(&window(&body, 1, 3), TAG).unwrap_err();
+        assert!(format!("{err}").contains("no kernel line"), "{err}");
+    }
+
+    // Defect caught: a numbered line lost after a stall report passing because
+    // a torn run stands where it was due.
+    #[test]
+    fn a_lost_line_after_a_stall_report_fails()
+    {
+        let fault = "[  214.800000] INFO   [kernel] fault unhandled: tid=7 handler declined";
+        let crash = "[  213.725814] NOTICE [crashd] CRASH id=1 kind=vm";
+        let body = vec![
+            STALL_LINE.to_string(),
+            numbered(0, 0),
+            tear(fault, crash, 1),
+            numbered(0, 2),
+        ];
+        let err = check_log(&window(&body, 1, 2), TAG).unwrap_err();
+        assert!(
+            format!("{err}").contains("sender 0's line 2 where its line 1 was due"),
+            "{err}"
+        );
+        // Lost at the window's end: the end line's count does not match.
+        let body = vec![
+            STALL_LINE.to_string(),
+            numbered(0, 0),
+            tear(fault, crash, 1),
+        ];
+        let err = check_log(&window(&body, 1, 2), TAG).unwrap_err();
+        assert!(
+            format!("{err}").contains("2 numbered lines logged, 1 seen"),
+            "{err}"
+        );
+    }
+
+    // Defect caught: numbered lines out of order after a stall report passing,
+    // whole or recovered from a torn run.
+    #[test]
+    fn a_reordered_line_after_a_stall_report_fails()
+    {
+        let body = vec![
+            STALL_LINE.to_string(),
+            numbered(0, 0),
+            numbered(0, 2),
+            numbered(0, 1),
+        ];
+        let err = check_log(&window(&body, 1, 3), TAG).unwrap_err();
+        assert!(
+            format!("{err}").contains("sender 0's line 2 where its line 1 was due"),
+            "{err}"
+        );
+        // Line 1 torn in after line 2: its header is in no torn run since line 0.
+        let user = "[  213.725814] INFO   [svctest] whole-lines t=0 n=1 len=3 abc";
+        let fault = "[  214.800000] INFO   [kernel] fault unhandled: tid=7 handler declined";
+        let body = vec![
+            STALL_LINE.to_string(),
+            numbered(0, 0),
+            numbered(0, 2),
+            tear(fault, user, 1),
+        ];
+        let err = check_log(&window(&body, 1, 3), TAG).unwrap_err();
+        assert!(
+            format!("{err}").contains("sender 0's line 2 where its line 1 was due"),
+            "{err}"
+        );
     }
 
     #[test]

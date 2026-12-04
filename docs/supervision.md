@@ -137,10 +137,11 @@ before each thread's loop starts
 ([services/memmgr/docs/memory-pool.md §
 Concurrency](../services/memmgr/docs/memory-pool.md#concurrency)). A thread that passes it takes a
 run-limit fault, which no handler resolves, and its end is memmgr's death, which powers the system
-off as any other. memmgr bounds every stretch of its own between two blocking syscalls well under
-the limit ([limits.md § memmgr](limits.md#memmgr)). The cost is a false positive: a memmgr thread
-that spins for 5 s on a lock whose holder's vCPU the host stalls that long is faulted, and the
-system powers off.
+off as any other. memmgr's stretches between two blocking syscalls stay well under the limit, but
+for four under its ledger lock that grow with a process's holdings or the pool's fragmentation,
+which #2063 bounds ([limits.md § memmgr](limits.md#memmgr)). The cost is a false positive: a
+memmgr thread that spins for 5 s on a lock whose holder's vCPU the host stalls that long is
+faulted, and the system powers off.
 
 devmgr and vfsd are `restart = never`, `critical = yes`, and are not in the core set: their restart
 is future work that no principle excludes, and no restart of either is designed yet. The death of

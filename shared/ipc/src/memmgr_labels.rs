@@ -835,8 +835,9 @@ pub const PRESSURE_CRITICAL: u64 = 2;
 
 /// `REQUEST_MEMORY_CAPS` flag: reply MUST contain exactly one Memory cap
 /// covering all `want_pages`, or fail with
-/// `memmgr_errors::OUT_OF_MEMORY_CONTIGUOUS`. Bit position 0 within
-/// the flags half of `data[0]`.
+/// `memmgr_errors::OUT_OF_MEMORY_CONTIGUOUS`, as it always does for a
+/// `want_pages` over 2^18 (memmgr's `GRANT_REPLY_PAGES`). Bit position 0
+/// within the flags half of `data[0]`.
 pub const REQUIRE_CONTIGUOUS: u32 = 1 << 0;
 
 /// `REQUEST_MEMORY_CAPS` flag (bit 1 of the flags half of `data[0]`):

@@ -2949,6 +2949,25 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         Some(region_id)
     }
 
+    /// Charge `pages` to the budget node `node` for runs taken from the pool
+    /// for a grant and on no frame list yet: a `REQUEST_MEMORY_CAPS` grant
+    /// while its zero runs with no lock held. The charge holds the room the
+    /// grant was admitted to against every other admission, and keeps the node
+    /// alive whatever teardown runs meanwhile ([`budget::uncharge`] frees a
+    /// node only once nothing refers to it and nothing is charged to it), so
+    /// [`Ledger::uncharge_in_flight`] finds it.
+    pub fn charge_in_flight(&mut self, node: NodeIdx, pages: u64)
+    {
+        budget::charge(&mut self.arena, node, pages);
+    }
+
+    /// Release a charge [`Ledger::charge_in_flight`] made, freeing the node
+    /// when nothing else refers to it or is charged to it.
+    pub fn uncharge_in_flight(&mut self, node: NodeIdx, pages: u64)
+    {
+        budget::uncharge(&mut self.arena, node, pages);
+    }
+
     /// The budget node the frame `f` of the record `r`'s frame list is
     /// charged to: its own charge node ([`FrameDesc::charge`]), or the
     /// record's.
@@ -7383,6 +7402,48 @@ mod tests
         l.recheck_deferred(RecheckBudget::UNBOUNDED, |_| 1, pool_all);
         assert!(budget::node(&l.arena, child_node).is_none());
         assert!(budget::node(&l.arena, parent_node).is_none());
+    }
+
+    // Defect caught: a grant's in-flight charge that does not keep its node
+    // alive across the requester's death, so its release reads a freed or
+    // reused slot, or leaves the parent's subtree charged.
+    // `handle_request_memory_caps` charges a grant's runs in flight while it
+    // zeroes them with no lock held, and the requester's `PROCESS_DIED` can run
+    // meanwhile (services/memmgr/docs/memory-pool.md § Concurrency, A grant's
+    // zero).
+    #[test]
+    fn an_in_flight_charge_keeps_its_node_through_the_requesters_death()
+    {
+        let mut l = ledger();
+        let parent = l.insert_process(1, NodeSpec::TOP).unwrap();
+        let parent_node = l.record(parent).unwrap().budget;
+        let child = l
+            .insert_process(
+                2,
+                NodeSpec {
+                    parent: parent_node,
+                    max: NO_MAX,
+                    reserve: false,
+                },
+            )
+            .unwrap();
+        let child_node = l.record(child).unwrap().budget;
+        assert!(l.push_frame(child, frame(1, 3, 0x1000, UNMAPPED)));
+        l.charge_in_flight(child_node, 7);
+        assert_eq!(usage(&l, parent), (0, 10));
+        // The requester dies while its grant is zeroed: its frames go back,
+        // and its node stays, charged with the grant alone.
+        l.remove_process(2, pool_all, |_| {}).unwrap();
+        assert!(l.find(2).is_none());
+        let c = budget::node(&l.arena, child_node).unwrap();
+        let cc = budget::counts(&l.arena, child_node);
+        assert_eq!((c.refs, cc.own, cc.subtree), (0, 7, 7));
+        assert_eq!(usage(&l, parent), (0, 7));
+        // The zero's end releases the charge: the node is freed, and the
+        // parent counts nothing.
+        l.uncharge_in_flight(child_node, 7);
+        assert!(budget::node(&l.arena, child_node).is_none());
+        assert_eq!(usage(&l, parent), (0, 0));
     }
 
     #[test]

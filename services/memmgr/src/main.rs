@@ -443,8 +443,9 @@ static LEDGER: SpinRwLock<MemLedger> = SpinRwLock::new(Ledger::new(
 /// The per-process stripe locks: a request takes the stripe of the process it
 /// acts for before G and keeps it until its reply is settled
 /// ([`Answer::settle`]), so no request acting for that process runs between
-/// the reply's effect and its undo (services/memmgr/docs/memory-pool.md
-/// § Concurrency).
+/// the reply's effect and its undo; a grant drops it for its zero, before it
+/// has any effect, and takes it again after ([`release_turn_for`])
+/// (services/memmgr/docs/memory-pool.md § Concurrency).
 static STRIPES: Stripes = Stripes::new();
 
 /// The kinds of hold of G that [`HOLDS`] counts apart, each with its index
@@ -1706,44 +1707,59 @@ fn grant_rights(badge: u64) -> u64
     }
 }
 
-/// Roll back a grant: return its first `entries` runs to the pool and delete
-/// the inner derivations already minted.
 /// The most pages one `REQUEST_MEMORY_CAPS` reply grants, 2^18 (1 GiB)
 /// (services/memmgr/docs/ipc-interface.md § Label 1): a best-effort request
 /// for more gets a partial grant of this many, which the caller completes with
 /// more requests, and a contiguous one fails. It bounds a grant's zero, which
-/// runs with G released but under the caller's stripe and counts toward the
-/// zeroing thread's run limit ([`RUN_LIMIT_TICKS`]): about a second at the
-/// 1 GiB/s of a slow memory system, five times under the limit, for which only
-/// the caller's own requests and faults, and those of a process whose stripe
-/// it shares, wait (docs/limits.md § memmgr).
+/// runs with neither G nor a stripe held, so no other thread waits on it, but
+/// counts toward the zeroing thread's run limit ([`RUN_LIMIT_TICKS`]): about a
+/// second at the 1 GiB/s of a slow memory system, five times under the limit
+/// (docs/limits.md § memmgr).
 const GRANT_REPLY_PAGES: u32 = 1 << 18;
 
-/// Zero every run of `grant`, recorded on `rec` with the caller's copies in
-/// `inner`, before it leaves memmgr (services/memmgr/docs/memory-pool.md
-/// § Frame contents), with G released: the runs are on the caller's record,
-/// which only a request holding its stripe, this one's, reads or changes, and
-/// the caller holds no cap to them until the reply. A run that cannot be
-/// cleared stays with memmgr: with G taken again the grant's record and charge
-/// are undone and it goes back whole, as a reply that is not delivered takes
-/// it back ([`Undo::run`]). Returns whether every run is zero.
-fn zero_recorded_grant(held: &mut Held, rec: NodeIdx, grant: &Grant, inner: &[u64]) -> bool
+/// Run `f` with neither G nor the turn's stripe held, then take the stripe of
+/// `key` and G again, in that order (services/memmgr/docs/memory-pool.md
+/// § Concurrency), for a stretch whose length a caller's request sets, which
+/// no other thread then waits on: a grant's zero ([`zero_grant`]). The stripe
+/// taken is released once the reply is settled, as the turn's first would
+/// have been.
+fn release_turn_for<R>(held: &mut Held, answer: &mut Answer, key: u64, f: impl FnOnce() -> R) -> R
+{
+    release_for(held, || {
+        drop(answer.stripe.take());
+        let r = f();
+        answer.stripe = Some(STRIPES.lock(key));
+        r
+    })
+}
+
+/// Zero every run of `grant` before it leaves memmgr
+/// (services/memmgr/docs/memory-pool.md § Frame contents), with no lock held
+/// ([`release_turn_for`], taking the stripe of `key` again after), its pages
+/// charged to the budget node `node` while the zero runs, so no other
+/// admission takes the room the grant was admitted to. The runs are on no
+/// frame list and in no pool meanwhile, and memmgr's caps are the only ones to
+/// them, so no other request, nor the requester's death, reaches them. Returns
+/// whether every run is zero; the charge is released either way, under G.
+fn zero_grant(held: &mut Held, answer: &mut Answer, key: u64, node: NodeIdx, grant: &Grant)
+-> bool
 {
     let entries = grant.entries();
-    let zeroed = release_for(held, || {
+    let pages = entries
+        .iter()
+        .fold(0u64, |sum, &(_, p, _)| sum.saturating_add(u64::from(p)));
+    held.charge_in_flight(node, pages);
+    let zeroed = release_turn_for(held, answer, key, || {
         entries
             .iter()
-            .all(|&(outer, pages, _)| zero_run(outer, u64::from(pages)).is_ok())
+            .all(|&(outer, p, _)| zero_run(outer, u64::from(p)).is_ok())
     });
-    if !zeroed
-    {
-        let l: &mut MemLedger = held;
-        pop_frames(l, rec, grant.count);
-        rollback_grant(l, grant, inner);
-    }
+    held.uncharge_in_flight(node, pages);
     zeroed
 }
 
+/// Roll back a grant: return its runs to the pool and delete the inner
+/// derivations already minted, `inner`.
 fn rollback_grant(l: &mut MemLedger, grant: &Grant, inner: &[u64])
 {
     for &(o, p, phys) in grant.entries()
@@ -1856,12 +1872,12 @@ fn request_target(
 /// handle in `caps[0]` (services/memmgr/docs/ipc-interface.md § Label 1). A
 /// cap in `caps[0]` is deleted on every path.
 ///
-/// The grant's runs are recorded on the caller's record, charged and their
-/// caller's copies derived under G, then zeroed with G released, under the
-/// caller's stripe alone, which keeps every request that can name the runs
-/// off them until the reply hands them over
-/// (services/memmgr/docs/memory-pool.md § Concurrency, A grant's zero). A
-/// reply grants at most [`GRANT_REPLY_PAGES`].
+/// The grant's runs are selected and charged under G, zeroed with neither G
+/// nor the caller's stripe held, on no record meanwhile ([`zero_grant`]), and
+/// recorded on the caller's record, with the caller's copies derived, once G
+/// and the stripe are taken again (services/memmgr/docs/memory-pool.md
+/// § Concurrency, A grant's zero). A reply grants at most
+/// [`GRANT_REPLY_PAGES`].
 fn handle_request_memory_caps(
     held: &mut Held,
     req: &IpcMessage,
@@ -1932,6 +1948,68 @@ fn handle_request_memory_caps(
         }
     };
 
+    // The grant is zeroed before anything records it, charged meanwhile to the
+    // node it was admitted to. The caller's stripe is its own (the label names
+    // no child, `stripe_key`).
+    let node = if charge == NODE_NULL
+    {
+        l.record(rec).map(|r| r.budget)
+    }
+    else
+    {
+        Some(charge)
+    };
+    let Some(node) = node
+    else
+    {
+        rollback_grant(l, &grant, &[]);
+        answer.set_status(memmgr_errors::INVALID_ARGUMENT);
+        return;
+    };
+    if !zero_grant(held, answer, req.badge, node, &grant)
+    {
+        // A run that cannot be cleared stays with memmgr: the grant goes back
+        // to the pool whole, and every hand-out zeroes what it takes.
+        rollback_grant(held, &grant, &[]);
+        answer.set_status(memmgr_errors::QUOTA);
+        return;
+    }
+    let l: &mut MemLedger = held;
+    // The caller, or the node handle it charges, may have gone while the zero
+    // ran, and other requests may have taken the slots ensured above: the runs
+    // then go back to the pool, zero.
+    let Some((rec, charge)) =
+        request_target(l, req.badge, flags, charge_badge).filter(|&(_, c)| c == charge)
+    else
+    {
+        rollback_grant(l, &grant, &[]);
+        answer.set_status(memmgr_errors::INVALID_ARGUMENT);
+        return;
+    };
+    if !ensure_slots(l, (MAX_GRANT_RUNS as u64).saturating_add(link))
+    {
+        rollback_grant(l, &grant, &[]);
+        answer.set_status(memmgr_errors::QUOTA);
+        return;
+    }
+
+    record_grant(l, req, rec, charge, grant, answer);
+}
+
+/// Record the zeroed `grant` on the caller's record `rec`, charged to
+/// `charge` ([`NODE_NULL`] for the record's own node), each run under a
+/// fresh region id, derive the caller's copies, and set the reply with its
+/// undo ([`handle_request_memory_caps`]). On any failure the whole grant
+/// goes back to the pool.
+fn record_grant(
+    l: &mut MemLedger,
+    req: &IpcMessage,
+    rec: NodeIdx,
+    charge: NodeIdx,
+    grant: Grant,
+    answer: &mut Answer,
+)
+{
     // Account each peeled outer to the caller's record under a fresh region
     // id, then derive the inner copy that ships in the reply. On any failure,
     // roll the entire grant back to the pool.
@@ -1967,17 +2045,6 @@ fn handle_request_memory_caps(
         {
             *slot = d;
         }
-    }
-
-    if !zero_recorded_grant(
-        held,
-        rec,
-        &grant,
-        inner.get(..grant.count).unwrap_or_default(),
-    )
-    {
-        answer.set_status(memmgr_errors::QUOTA);
-        return;
     }
 
     // Build the reply:

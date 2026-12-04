@@ -1282,20 +1282,16 @@ pub struct PerCpuScheduler
     /// CPU's tick under `lock`; read under `lock`.
     fair_clock: AtomicU64,
 
-    /// The thread the last dispatch from this CPU's fair queue took from the
-    /// queue's tail, or null: written under `lock` by every
-    /// [`dequeue_highest`](Self::dequeue_highest) from the fair queue, null
-    /// when it took no thread from the tail, and cleared
+    /// The thread the last dispatch on this CPU took from the fair queue's
+    /// tail, or null: written under `lock` by every
+    /// [`dequeue_highest`](Self::dequeue_highest), null when it took no
+    /// thread from there, and cleared
     /// ([`clear_tail_pick`](Self::clear_tail_pick)) where `schedule()`
-    /// switches to a passed thread without a dequeue, and where the level of
-    /// the running thread is recorded again after a change of its priority. A
-    /// fair thread becomes current at a fair level only by one of these, so
-    /// while `current_level` is fair the pick names `current` exactly when
-    /// the dispatch that made it current took it from the tail, which then runs
-    /// a turn of its own that its slice bounds; a dispatch from an RT queue
-    /// leaves it, at an RT level. Read under `lock` by the tick and a
-    /// hand-back, each at a fair `current_level`. Never dereferenced: it is
-    /// compared with a thread.
+    /// switches to a passed thread without a dequeue, so it names `current`
+    /// exactly when the dispatch that made `current` took it from the tail,
+    /// which then runs a turn of its own that its slice bounds. Read under
+    /// `lock` by the tick and a hand-back. Never dereferenced: it is compared
+    /// with a thread.
     tail_pick: AtomicPtr<ThreadControlBlock>,
 }
 
@@ -1358,10 +1354,15 @@ impl PerCpuScheduler
     #[inline(always)]
     fn due_point(&self, queue: &RunQueue, tcb: *mut ThreadControlBlock) -> u64
     {
-        // The idle thread runs at IDLE_PRIORITY, which is no fair level, so
-        // the level test leaves it out.
         let level = self.current_level();
-        let running = if super::is_fair_level(level) && !core::ptr::eq(self.current(), tcb)
+        let current = self.current();
+        // The idle thread is tested apart from its level: `schedule()`
+        // records IDLE_PRIORITY only after it names idle current and drops
+        // this lock, and a link in between finds the level of the thread that
+        // ran before it.
+        let running = if super::is_fair_level(level)
+            && !core::ptr::eq(current, tcb)
+            && !core::ptr::eq(current, self.idle())
         {
             u64::from(level)
         }
@@ -1455,12 +1456,9 @@ impl PerCpuScheduler
     }
 
     /// Clear the tail pick (`tail_pick`), where this CPU's `schedule()`
-    /// switches to a passed thread without a dequeue (the direct switch), and
-    /// where the running thread's level is recorded again after a change of
-    /// its priority, so that the pick of an earlier dispatch is not read as the
-    /// running thread's. Called on this CPU with interrupts disabled, under
-    /// `lock` or, at the re-record, under the running thread's `sched_lock`:
-    /// nothing else writes the pick meanwhile.
+    /// switches to a passed thread without a dequeue (the direct switch), so
+    /// that the pick of an earlier dispatch is not read as this one's. Called
+    /// under `lock`.
     pub fn clear_tail_pick(&self)
     {
         self.tail_pick
@@ -1626,7 +1624,6 @@ impl PerCpuScheduler
     pub unsafe fn enqueue_handed_back(&self, tcb: *mut ThreadControlBlock, priority: u8) -> bool
     {
         let from_tail = super::is_fair_level(priority)
-            && super::is_fair_level(self.current_level())
             && core::ptr::eq(self.current(), tcb)
             && core::ptr::eq(self.tail_pick.load(Ordering::Relaxed), tcb);
         let end = if from_tail
@@ -1983,14 +1980,12 @@ impl PerCpuScheduler
         {
             return self.heal_stale_bit(q);
         };
-        // A dispatch from an RT queue leaves the tail pick, which no reader
-        // takes for the thread it runs (`tail_pick`).
         if q == FAIR_QUEUE
         {
             queue.uncount(tcb);
-            self.tail_pick
-                .store(core::ptr::null_mut(), Ordering::Relaxed);
         }
+        self.tail_pick
+            .store(core::ptr::null_mut(), Ordering::Relaxed);
         // SAFETY: the caller's contract is finish_dequeue's.
         unsafe { self.finish_dequeue(queue, q, tcb) }
     }
@@ -4414,9 +4409,11 @@ mod tests
         assert!(tail(&sched, y)); // due 11, behind x
         clock(&sched, 12);
         assert_eq!(deq(&sched), x);
-        // The claim of x, then its hand-back.
+        // The claim of x, then its hand-back. A deferred dispatch hands the
+        // thread back before it records its level, so the level recorded is
+        // the outgoing thread's, here an RT one.
         sched.set_current(x);
-        sched.set_current_level(level(x));
+        sched.set_current_level(RT_PRIORITY_MIN);
         // SAFETY: single-threaded test; x is the current thread, unlinked.
         assert!(unsafe { sched.enqueue_handed_back(x, level(x)) });
         assert!(front(&sched, pass));
@@ -4435,6 +4432,43 @@ mod tests
         assert!(unsafe { sched.enqueue_handed_back(a, level(a)) });
         assert_eq!(deq(&sched), a);
         assert_eq!(deq(&sched), x);
+    }
+
+    // Defects caught (PR #2044's review at 77b46d07c): a dispatch from an RT
+    // queue left the tail pick of an earlier dispatch, and a tail link while
+    // the idle thread is current, before `schedule()` records its level,
+    // counted the level of the thread that ran before it as a running quantum.
+    #[test]
+    fn an_rt_dispatch_clears_the_tail_pick_and_idle_counts_no_running_quantum()
+    {
+        let sched = PerCpuScheduler::new();
+        let (x, rt, a, y, idle) = (
+            fair_tcb(10),
+            fair_tcb(10),
+            fair_tcb(10),
+            fair_tcb(10),
+            fair_tcb(10),
+        );
+        assert!(tail(&sched, x));
+        assert_eq!(deq(&sched), x);
+        assert!(core::ptr::eq(sched.tail_pick.load(Ordering::Relaxed), x));
+        // SAFETY: single-threaded test; rt is a valid, unlinked TCB.
+        unsafe { (*rt).priority = RT_PRIORITY_MIN };
+        // SAFETY: as above.
+        assert!(unsafe { sched.enqueue(rt, RT_PRIORITY_MIN) });
+        assert_eq!(deq(&sched), rt);
+        assert!(sched.tail_pick.load(Ordering::Relaxed).is_null());
+
+        // The idle thread current, at the fair level of the thread before it.
+        sched.set_idle(idle);
+        sched.set_current(idle);
+        sched.set_current_level(10);
+        clock(&sched, 5);
+        assert!(front(&sched, a));
+        assert!(tail(&sched, y));
+        // One turn of a, and no running quantum.
+        // SAFETY: y is a valid TCB this queue links, in a single-threaded test.
+        assert_eq!(unsafe { fair_link(y) }.due, 15);
     }
 
     // Defect caught (#1609, the x86_64 ktest boot of PR #2044 at 902789828,

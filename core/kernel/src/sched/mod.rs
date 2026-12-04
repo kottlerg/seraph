@@ -11637,9 +11637,6 @@ unsafe fn preempt_outranked(sched: &PerCpuScheduler) -> bool
         let saved = unsafe { lock.lock_raw() };
         // SAFETY: priority is written under the sched_lock held here.
         sched.set_current_level(unsafe { (*current).priority });
-        // The dispatch that made the thread current was at its old level, so
-        // no tail pick is the running thread's at the new one.
-        sched.clear_tail_pick();
         // SAFETY: saved is the word the lock_raw above returned.
         unsafe { lock.unlock_raw(saved) };
         if !sched.outranked()

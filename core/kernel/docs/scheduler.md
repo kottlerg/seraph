@@ -205,11 +205,10 @@ pub struct PerCpuScheduler
     /// which the due points of its fair queue are counted; owned by `lock`.
     fair_clock: AtomicU64,
 
-    /// The thread the last dispatch from the fair queue took from its tail, or null:
-    /// written under `lock` by every dispatch from the fair queue, and cleared where a
-    /// thread becomes `current` with no dequeue or its level is recorded again, so while
-    /// `current` runs at a fair level it names `current` exactly when `current` was
-    /// taken from the tail and runs a turn of its own.
+    /// The thread the last dispatch took from the fair queue's tail, or null: written
+    /// by every dispatch under `lock`, and cleared where a thread becomes `current` with
+    /// no dequeue, so it names `current` exactly when `current` was taken from the tail
+    /// and runs a turn of its own.
     tail_pick: AtomicPtr<ThreadControlBlock>,
 }
 

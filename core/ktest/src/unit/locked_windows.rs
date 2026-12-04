@@ -53,8 +53,17 @@ use crate::{TestContext, TestResult};
 const WAITERS: usize = 512;
 /// Threads bound to the dying object of the stop, hold and withdrawal cases:
 /// 1024 acted visits of the registry walk, 128 batches of its
-/// `REGISTRY_BATCH_COST`, so even the hold's walk of never-started threads, the
-/// cheapest visit, lasts long enough for a probe to land in its first half.
+/// `REGISTRY_BATCH_COST`, a walk of about a millisecond or less on KVM. A probe
+/// lands inside it only while the host runs the probe's and the worker's CPUs at
+/// once: a host that runs them in turn for all of
+/// [`latency::ATTEMPT_BUDGET_US`] leaves every call inconclusive, and the case
+/// fails by the rig's message for a measure with no conclusive call. Growing the
+/// fixture toward a loaded host's probe delay ([`latency::attempt_growing`])
+/// would take more thread retypes (`ThreadRetypeBytes` each) than ktest's memory
+/// holds, and no interrupt the worker's own CPU takes inside the call leaves
+/// state the walk orders against: its timer tick wakes no sleeper, since sleeps
+/// expire on the boot CPU's tick. A pass still needs a probe acknowledged inside
+/// a call, so a kernel that masks the whole walk never passes.
 pub(crate) const BOUND: usize = 1024;
 /// Most threads a [`ThreadSet`] holds.
 const THREADS_MAX: usize = BOUND;
@@ -555,7 +564,8 @@ pub fn endpoint_callers_drain_takes_interrupts(ctx: &TestContext) -> TestResult
 /// A dying `CSpace`'s stop of the [`BOUND`] threads bound to it takes interrupts
 /// between its batches of visits. The registry walk visits the newest thread
 /// first, so the thread created last reads `Exited` at the walk's first step
-/// and the one created first at its last.
+/// and the one created first at its last. Conclusive only in a call during
+/// which the host runs the rig's two CPUs at once ([`BOUND`]).
 pub fn bound_thread_stop_takes_interrupts(ctx: &TestContext) -> TestResult
 {
     if !latency::cpus_present()
@@ -591,7 +601,8 @@ pub fn bound_thread_stop_takes_interrupts(ctx: &TestContext) -> TestResult
 /// `SYS_ASPACE_HOLD`'s walk over the registry, with [`BOUND`] never-started threads
 /// bound to the held space, takes interrupts between its batches. No step of
 /// the walk shows from outside and the hold opens one more window after it, so
-/// the call is judged by its first half.
+/// the call is judged by its first half. Conclusive only in a call during which
+/// the host runs the rig's two CPUs at once ([`BOUND`]).
 pub fn aspace_hold_takes_interrupts(ctx: &TestContext) -> TestResult
 {
     if !latency::cpus_present()

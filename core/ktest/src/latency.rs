@@ -27,7 +27,11 @@
 //! off shows as a probe issued late in the call, or one returned well past
 //! its end. Only the first counts against the case's conclusive calls; the
 //! second is inconclusive, and the attempts end on a wall-clock budget
-//! ([`ATTEMPT_BUDGET_US`]) rather than a count.
+//! ([`ATTEMPT_BUDGET_US`]) rather than a count. A call that ends inside one
+//! host turn of the worker's CPU, on a fixture that cannot grow (the registry
+//! walks of `unit::locked_windows`), is conclusive only while the host runs the
+//! probe's CPU beside it; a host that runs the two in turn for the whole budget
+//! fails such a case by `NO_CONCLUSIVE_CALL`.
 //!
 //! A call that opens other windows besides the ones under test is judged by
 //! a [`Bracket`] instead ([`measure_bracketed`]): two reads of kernel state

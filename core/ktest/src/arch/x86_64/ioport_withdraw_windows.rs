@@ -13,7 +13,9 @@
 //! wide `IoPort` cap (a copy or derivation references an object of its own,
 //! docs/capability-model.md § `IoPort`), and the worker deletes the one cap to
 //! it. The walk changes nothing a guest can read, so the call is judged by its
-//! first half.
+//! first half. As for the stop and hold cases of `unit::locked_windows`, the
+//! call is conclusive only while the host runs the rig's two CPUs at once
+//! (`locked_windows::BOUND`).
 
 use syscall::{cap_create_cspace, cap_create_thread, cap_derive, ioport_bind};
 use syscall_abi::{IOPORT_BINDING_TABLE_PAGES, RIGHTS_ALL};

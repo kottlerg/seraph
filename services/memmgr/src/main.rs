@@ -4245,9 +4245,19 @@ fn map_job_locked(
 fn run_map_jobs(aspace_cap: u64, jobs: &[MapJob], from: usize) -> Result<(), (usize, i64)>
 {
     let mut base: usize = 0;
-    for job in jobs
+    for (i, job) in jobs.iter().enumerate()
     {
-        let maps = map_count(job);
+        // A job's map count serves only to pass over its maps made already
+        // and to index the jobs after it: a demand fault's one job, mapped
+        // from its first map, counts none.
+        let maps = if i.saturating_add(1) == jobs.len() && from <= base
+        {
+            usize::MAX
+        }
+        else
+        {
+            map_count(job)
+        };
         if from < base.saturating_add(maps)
         {
             run_map_job(aspace_cap, job, from.saturating_sub(base))

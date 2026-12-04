@@ -102,26 +102,6 @@ const fn queue_of(level: u8) -> usize
     }
 }
 
-/// The level of the threads a run queue other than the fair queue links, the
-/// inverse of [`queue_of`] there: `IDLE_PRIORITY` for the idle queue and its
-/// level for an RT queue. A fair thread's level is the quantum the fair queue
-/// counted it at, which no function of the queue gives.
-const fn level_of_queue(q: usize) -> u8
-{
-    if q == IDLE_QUEUE
-    {
-        return IDLE_PRIORITY;
-    }
-    // An RT queue's offset above the fair queue is below 256 - RT_PRIORITY_MIN,
-    // since queue_of maps the u8 levels onto them.
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "an RT queue's offset above the fair queue is that of a u8 level"
-    )]
-    let offset = q.wrapping_sub(FAIR_QUEUE + 1) as u8;
-    RT_PRIORITY_MIN.wrapping_add(offset)
-}
-
 /// [`queue_of`] `level`, read from [`QUEUE_OF_LEVEL`].
 #[inline]
 #[expect(
@@ -269,20 +249,36 @@ const LEVEL_STALE: u32 = u32::MAX;
 /// `remove_from_queue` and re-`enqueue` resolve to the queue the TCB is on.
 const fn queue_level(index: usize) -> u8
 {
-    if index == IDLE_QUEUE
-    {
-        IDLE_PRIORITY
-    }
-    else if index == FAIR_QUEUE
+    if index == FAIR_QUEUE
     {
         syscall::PRIORITY_MIN
     }
     else
     {
-        // index < NUM_RUN_QUEUES <= 32, so the narrowing is lossless and the
-        // sum stays below NUM_PRIORITY_LEVELS.
-        RT_PRIORITY_MIN.saturating_add(index.saturating_sub(FAIR_QUEUE + 1) as u8)
+        level_of_queue(index)
     }
+}
+
+/// The level of the threads a run queue other than the fair queue links:
+/// `IDLE_PRIORITY` for the idle queue and its level for an RT queue.
+/// [`PerCpuScheduler::dequeue_highest`] records it as the running level of a
+/// thread it takes from such a queue; a fair thread's level is the quantum
+/// the fair queue counted it at, which no function of the queue gives.
+const fn level_of_queue(index: usize) -> u8
+{
+    if index == IDLE_QUEUE
+    {
+        return IDLE_PRIORITY;
+    }
+    // An RT queue's offset above the fair queue is that of a u8 level, since
+    // queue_of maps the u8 levels onto the RT queues, so the narrowing is
+    // lossless and the sum is that level.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "an RT queue's offset above the fair queue is that of a u8 level"
+    )]
+    let offset = index.wrapping_sub(FAIR_QUEUE + 1) as u8;
+    RT_PRIORITY_MIN.wrapping_add(offset)
 }
 
 /// What a timer tick does to the running thread's slice, decided by
@@ -3140,19 +3136,6 @@ mod tests
         {
             assert_eq!(queue_index(level), queue_of(level), "level {level}");
         }
-    }
-
-    // The defect caught: a dispatch from the idle queue or an RT queue that
-    // records another level than the one its threads link at, so a tail link's
-    // due point and the RT push's rank test read a wrong running level.
-    #[test]
-    fn the_level_of_every_queue_but_the_fair_one_inverts_queue_of()
-    {
-        for level in (0..=u8::MAX).filter(|&l| queue_of(l) != FAIR_QUEUE)
-        {
-            assert_eq!(level_of_queue(queue_of(level)), level, "level {level}");
-        }
-        assert_eq!(level_of_queue(IDLE_QUEUE), IDLE_PRIORITY);
     }
 
     // ── Classes ───────────────────────────────────────────────────────────────

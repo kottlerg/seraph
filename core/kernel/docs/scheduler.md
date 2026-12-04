@@ -205,9 +205,12 @@ pub struct PerCpuScheduler
     /// which the due points of its fair queue are counted; owned by `lock`.
     fair_clock: AtomicU64,
 
-    /// Whether `current` was taken from the fair queue's tail, so that it runs a turn
-    /// of its own; set where `schedule()` makes a thread current, under `lock`.
-    running_tail: AtomicBool,
+    /// The thread the last dispatch from the fair queue took from its tail, or null:
+    /// written under `lock` by every dispatch from the fair queue, and cleared where a
+    /// thread becomes `current` with no dequeue or its level is recorded again, so while
+    /// `current` runs at a fair level it names `current` exactly when `current` was
+    /// taken from the tail and runs a turn of its own.
+    tail_pick: AtomicPtr<ThreadControlBlock>,
 }
 
 struct RunQueue
@@ -220,8 +223,8 @@ struct RunQueue
     queued_quanta: u32,
     /// The first and the last thread of the due chain; the first holds the least
     /// due point of the tail.
-    due_first: Option<*mut ThreadControlBlock>,
-    due_last: Option<*mut ThreadControlBlock>,
+    due_first: Option<NonNull<ThreadControlBlock>>,
+    due_last: Option<NonNull<ThreadControlBlock>>,
 }
 ```
 
@@ -270,7 +273,7 @@ thread running there, when that is another thread. While a thread at the tail is
   segment;
 - each tick displaces the running fair thread into the segment, keeping its turn and the rest of its
   slice (§ Timer-Driven Preemption), unless a dispatch took it from the tail and it runs a turn of
-  its own (`running_tail`), which its slice bounds; a thread passed ahead of the tail, and one
+  its own (`tail_pick`), which its slice bounds; a thread passed ahead of the tail, and one
   running on a caller's turn (`turn::holds_callers_turn`), which no slice of its own bounds, are
   displaced.
 
@@ -427,8 +430,8 @@ pub struct ThreadControlBlock
     /// Intrusive run-queue link (next TCB in the same run queue).
     run_queue_next: Option<*mut ThreadControlBlock>,
 
-    /// Its place in its CPU's fair queue, the quantum it counts there, its due point
-    /// and its due-chain links (§ Run Queue Structure); owned by that CPU's lock.
+    /// The quantum it counts in its CPU's fair queue, its due point and its due-chain
+    /// links (§ Run Queue Structure); owned by that CPU's lock.
     fair: FairLink,
 
     // === Run limit (§ Run Limit) ===

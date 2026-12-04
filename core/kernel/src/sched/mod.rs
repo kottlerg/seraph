@@ -9651,6 +9651,12 @@ pub enum Requeue
 /// # Safety
 /// As for `PerCpuScheduler::enqueue`: the caller holds `sched.lock`, and
 /// `current` is a valid, unlinked TCB.
+#[expect(
+    clippy::inline_always,
+    reason = "the requeue of the outgoing thread in every `schedule()`, its one caller; out of \
+              line it costs a call and its register saves on every context switch"
+)]
+#[inline(always)]
 unsafe fn requeue_local(
     sched: &PerCpuScheduler,
     current: *mut ThreadControlBlock,
@@ -9777,9 +9783,7 @@ impl Outgoing
 /// (core/kernel/docs/scheduling-internals.md § Per-CPU Current Thread). A
 /// displacement request names the thread `current` held when its link or tick
 /// found it, so it is cleared first, under the same lock: a request made from
-/// here on names `tcb`. Whether `tcb` was taken from the fair queue's tail is
-/// noted for the tick's due-point test
-/// ([`PerCpuScheduler::note_running`]).
+/// here on names `tcb`.
 ///
 /// # Safety
 /// `sched` is this CPU's scheduler, whose lock the caller holds (except in
@@ -9790,7 +9794,6 @@ impl Outgoing
 unsafe fn set_running(sched: &PerCpuScheduler, tcb: *mut ThreadControlBlock)
 {
     sched.clear_displacement();
-    sched.note_running(tcb);
     sched.set_current(tcb);
     // SAFETY: the per-CPU pointer is installed and interrupts are disabled
     // (contract).
@@ -10247,6 +10250,9 @@ unsafe fn schedule_dispatch<const PASS: bool>(requeue: Requeue, passed: *mut Thr
         // SAFETY: this CPU's run-queue lock is held.
         if PASS && unsafe { sched.pass_runs_next() }
         {
+            // The passed thread is taken with no dequeue, so no tail pick
+            // names it.
+            sched.clear_tail_pick();
             direct = true;
             break passed;
         }
@@ -10282,11 +10288,9 @@ unsafe fn schedule_dispatch<const PASS: bool>(requeue: Requeue, passed: *mut Thr
     }
     stages::lap(cpu, stages::Stage::Pick);
 
-    // If the scheduler selected the same thread, nothing to do but note where
-    // it was taken from, under this CPU's lock, still held.
+    // If the scheduler selected the same thread, nothing to do.
     if next == current
     {
-        sched.note_running(next);
         // Same thread re-selected (no switch). Re-mark Running under
         // `current.sched_lock` (held); `context_saved` is untouched because no
         // register save happens.
@@ -11633,6 +11637,9 @@ unsafe fn preempt_outranked(sched: &PerCpuScheduler) -> bool
         let saved = unsafe { lock.lock_raw() };
         // SAFETY: priority is written under the sched_lock held here.
         sched.set_current_level(unsafe { (*current).priority });
+        // The dispatch that made the thread current was at its old level, so
+        // no tail pick is the running thread's at the new one.
+        sched.clear_tail_pick();
         // SAFETY: saved is the word the lock_raw above returned.
         unsafe { lock.unlock_raw(saved) };
         if !sched.outranked()

@@ -371,20 +371,26 @@ entry records:
 - The chunk's state: unbacked; resident, its pages backed by the runs on the entry's run list and
   mapped in the process; evicting; compressed; raw, its runs held unmapped on the entry's run list
   until the swap service takes them for a slot; writing or on disk, its pages taken by the swap
-  service ([Disk tier](#disk-tier)); or lost, its swap slot's bytes having failed authentication.
-  A raw flag marks a chunk held raw, from then until it is resident again or lost.
+  service ([Disk tier](#disk-tier)); restoring, its new runs on the entry's run list while they are
+  filled and mapped with G released ([Eviction](#eviction), States), its store runs or its disk node
+  kept beside them until the restore completes or is undone; or lost, its swap slot's bytes having
+  failed authentication. A raw flag marks a chunk held raw, from then until it is resident again or
+  lost.
 - A pin flag and a two-bit age.
 - The job slot of its eviction while it is evicting, so a completion is applied only to the
   eviction it was posted for.
 - A link: the head of the chunk's run list while it is resident, evicting or raw, and while a raw
   chunk is writing; the head of the list of store runs its pages are stored in while it is
   compressed, and while a compressed chunk is writing.
-- Its disk node while it is writing or on disk, and, over the same time, the tag of a raw chunk's
-  seal ([Disk tier](#disk-tier), Write-out).
+- Its disk node while it is writing or on disk, or restoring from disk, and, over the same time,
+  the tag of a raw chunk's seal ([Disk tier](#disk-tier), Write-out); the head of its store runs
+  while it is restoring from them.
 
 The evicting, compressed and raw states, the pin flag, and the age are the swap path's: memmgr
 reclaiming a cold chunk's runs under memory pressure and storing its pages, a fault restoring them
-([Eviction](#eviction)); the writing, on-disk and lost states are the disk tier's. A fault on an
+([Eviction](#eviction)), and the restoring state, which keeps eviction, a write-out and a second
+restore off the chunk while its restore runs with G released; the writing, on-disk and lost
+states are the disk tier's. A fault on an
 evicting, compressed, raw or writing chunk makes the whole chunk resident before it backs anything,
 so a resident chunk's every backed page is mapped; a fault on a chunk on disk is redirected to the
 swap service, and one on a lost chunk is declined.
@@ -536,7 +542,10 @@ refuses a map with `OutOfMemory` for a frame already named by `u32::MAX` mapping
 bound memmgr would turn its free pool into page tables no map uses. The window that fails ends its
 map, which then unmaps every page it mapped, so a failed map costs at most four donations and
 leaves none of its span mapped. Like arena pages, donated frames leave the free pool for good and
-stay in `pool_total` as memmgr-owned metadata.
+stay in `pool_total` as memmgr-owned metadata. A receive thread's chunk window ([Receive
+threads](#receive-threads)) is funded so once, when its thread's slot is set up: memmgr maps a
+chunk's pages there and unmaps them with a plain unmap, which keeps the page tables, so every later
+map at the window finds its tables, funds nothing, and needs no G.
 
 The arena only grows, and a page once carved is permanent memmgr-owned metadata. This preserves the
 all-RAM-accounted identity: the page was counted in `pool_total` at ingest and is never returned,
@@ -593,7 +602,12 @@ delivered, or its undo run (§ Receive loop, A reply not delivered). The order i
 thread holds at most one stripe and takes none while it holds G. So no other request acting for
 that process, a fault of another of its threads or procmgr's teardown of it, runs between a
 request's effect and its undo; requests for other processes, eviction and the disk tier's labels
-can, under G.
+can, under G. A `SWAP_RESTORE` arrives on the swap service's stripe and acts on another process's
+chunk: once it has resolved the chunk under G, it releases G, drops the swap service's stripe,
+takes the chunk's process's, and holds that one until its reply is settled (§ Disk tier,
+Read-back). A thread takes a stripe only at its turn's start and at that switch, which runs with G
+released and drops the stripe held before it takes the next (`switch_stripe`), so the order holds
+by construction.
 
 The ledger state a holder of G shared may read is atomic, each value written by an exclusive holder
 alone, through `&mut`, so the compiler rejects a write from a shared one: the free pool's totals,
@@ -623,13 +637,17 @@ and the record's completion or undo in the next. Each thread draws from and refi
 slot cache, which no other thread reaches. The run's zeroing or copy
 and its map into the client, the kernel calls that are most of a fault's cost, run with G released,
 under the faulting process's stripe alone, the chunk pinned against eviction. `MAKE_PRIVATE` and
-`FILL_REGION` write and map their runs under G. A fault that makes an evicted chunk resident, and a
-`SWAP_RESTORE`, hold G for the whole restore (§ Eviction); moving the restore off G is
-[#1859](https://github.com/kottlerg/seraph/issues/1859). `QUERY_POOL_STATUS` reports
-the contended takes of G and of the stripes and the spins they cost, and the restores and the time
-they held G, in `data[24]` to `data[29]` ([ipc-interface.md](ipc-interface.md) § Label 6), so a
-measurement shows what each lock costs. It reports every hold of G by kind too, in `data[31]` to
-`data[42]`: a fault's holds until its map, its hold after it, a cache refill's holds, and every
+`FILL_REGION` write and map their runs under G. A restore of an evicted chunk, for a fault, a
+`MAKE_RESIDENT` or a `SWAP_RESTORE`, holds G likewise (§ Eviction, States): for its admission,
+whose direct reclaim runs in the same section, the selection of its runs and their record on the
+chunk, which is then restoring, and, after their fill and map with G released, for its completion
+or its undo. The restoring state keeps eviction, a write-out and a second restore off the chunk,
+and its process's stripe keeps that process's other requests off it. A remap of an evicting or raw
+chunk, which maps the chunk's own runs back and fills nothing, holds G whole. `QUERY_POOL_STATUS`
+reports the contended takes of G and of the stripes and the spins they cost, and the restores and
+the time they held G, in `data[24]` to `data[29]` ([ipc-interface.md](ipc-interface.md) § Label 6),
+so a measurement shows what each lock costs. It reports every hold of G by kind too, in `data[31]`
+to `data[42]`: a fault's holds until its map, its hold after it, a cache refill's holds, and every
 other hold, each kind's count, and of a sample of them, one hold in 16 picked at random as it is
 taken, the count and the ticks of the holder's cycle counter they lasted, so a measurement shows
 which sections of the fault path hold G and for how long. Timing one hold in 16 costs the path a
@@ -708,13 +726,20 @@ kernel reports (`SystemInfoType::CpuCount`), each in that CPU's slot of the rece
   the page registered with `SYS_IPC_BUFFER_SET` by the thread itself;
 - a 64 KiB chunk buffer, mapped from one pool run after a guard page, where the thread puts a
   chunk's pages together before the kernel writes them out (a restore's, a capture's; [Frame
-  contents](#frame-contents)), reached only through the thread's answer to its turn.
+  contents](#frame-contents)), and where a `SWAP_RESTORE` opens a slot's bytes first
+  ([Disk tier](#disk-tier), Read-back);
+- a 64 KiB chunk window and a guard page in the CPU's slot of the chunk-window zone
+  (`CHUNK_WINDOW_ZONE_VA`), where the thread alone maps, read-only, what it reads a chunk from: a
+  compressed chunk's store runs, a raw chunk's runs, or the swap service's buffer holding a slot's
+  bytes. Its page tables are made when the slot is set up ([Metadata Arena](#metadata-arena)), so a
+  map there runs with G released, and every receive thread fills its own restore at once.
 
-The main thread's slot holds its chunk buffer alone, mapped at startup; memmgr does not serve
-without it, as without its boot records. The runs leave the pool for good and stay in `pool_total`
-as memmgr's metadata, as the compression worker's run does. A CPU whose thread cannot be created,
-mapped or placed (an offline CPU refuses the affinity) gets none: memmgr serves on the threads it
-has, since every thread receives on the one endpoint.
+The buffer and the window are reached only through the thread's answer to its turn. The main
+thread's slot holds its chunk buffer alone, mapped at startup, beside its chunk window, prepared
+then; memmgr does not serve without them, as without its boot records. The runs leave the pool for
+good and stay in `pool_total` as memmgr's metadata, as the compression worker's run does. A CPU
+whose thread cannot be created, mapped or placed (an offline CPU refuses the affinity) gets none:
+memmgr serves on the threads it has, since every thread receives on the one endpoint.
 
 No receive thread has a fault handler. A fault of any receive thread ends memmgr's address space,
 which the kernel ends at the first terminal end of any of its threads, and so does a panic of any,
@@ -1790,14 +1815,24 @@ committed draw instead ([Commit](#commit), Overcommit; Lent chunks, below): a co
 draws from `promised`, and either is declined with code 11 when it finds no frame. The chunk is the
 granule, so a restore is never clamped to part of a chunk. memmgr takes runs covering exactly the
 chunk's backed pages (no run spans an unbacked page of a chunk backed in parts), selected as a
-demand fault selects ([Demand faults](#demand-faults), run selection only), maps the chunk's store
-runs at a stream window, decodes the chunk's pages into the receive thread's chunk buffer,
-decompressing each stored page and zero-filling each all-zero page, and has the kernel write every
-byte of every page of each run from it ([Frame contents](#frame-contents)) before it maps the run
-into the process. That full write replaces the hand-out clear of [Frame contents](#frame-contents),
-so no byte of a run's earlier owner reaches the process. It then returns the store runs to the free
-pool and resumes the thread. A stream that does not decode, which only a corruption of memmgr's
-memory makes, declines the fault with code 9 and detail 0, the chunk staying compressed.
+demand fault selects ([Demand faults](#demand-faults), run selection only), and records them on the
+chunk as its run list, the chunk restoring and its store runs kept on its entry: the admission, the
+selection and the record are one section of G. With G released, memmgr maps the chunk's store runs
+at the receive thread's chunk window ([Receive threads](#receive-threads)), decodes the chunk's
+pages into the thread's chunk buffer, decompressing each stored page and zero-filling each all-zero
+page, and has the kernel write every byte of every page of each run from it ([Frame
+contents](#frame-contents)) before it maps the run into the process, a page-table donation the map
+needs taking G for the donation alone, as a demand fault's map does. That full write replaces the
+hand-out clear of [Frame contents](#frame-contents), so no byte of a run's earlier owner reaches the
+process. Under G again, memmgr returns the store runs to the free pool and marks the chunk resident
+on its runs, then resumes the thread. A fill or a map that fails undoes the record instead: each run
+unmapped and back in the free pool, the chunk compressed on its store runs as before. A stream that
+does not decode, which only a corruption of memmgr's memory makes, declines the fault with code 9
+and detail 0, the chunk staying compressed. A restore that runs with G released meets no other on
+its chunk: a fault and a `MAKE_RESIDENT` hold the chunk's process's stripe, as a `SWAP_RESTORE`
+does once it has resolved its chunk ([Concurrency](#concurrency)), and eviction and a write-out pass
+over a restoring chunk. Restores of different processes' chunks fill at once, each in its own
+thread's window and buffer. A remap of an evicting or raw chunk (above) runs under G whole.
 
 **Direct reclaim.** A restore the free pages do not admit evicts victims itself, in its turn, before
 it is declined: the kept victim of the greatest age first, checked again as resident, eligible,
@@ -1999,12 +2034,17 @@ another seal, was made for a use of the slot that ended (the chunk restored, by 
 fault or ahead of one, or torn down, and the slot taken again since): memmgr replies `RESTORE_STALE`
 and changes nothing, and the swap service resumes the thread, which faults again and is served as
 the chunk now stands. So a late or repeated request never reaches a chunk it was not made for, and a
-tag failure is always the failure of the chunk's own slot. memmgr maps the buffer read-only, copies
-the bytes into its own buffer, and checks the tag there, so the check and the decryption read one
-snapshot. A good slot is restored as a compressed chunk is ([Eviction](#eviction), States), a raw
-chunk's opened pages copied whole into the new runs: admitted, with direct reclaim, its pages
-written whole into new runs and mapped, its slot and disk node freed. A restore memmgr cannot make
-is declined with that restore's code, and the chunk stays on disk. A tag failure makes the chunk
+tag failure is always the failure of the chunk's own slot. memmgr resolves the word under G, then
+releases G and moves to the stripe of the chunk's process ([Concurrency](#concurrency)), maps the
+buffer read-only at the receive thread's chunk window, copies the bytes into the thread's chunk
+buffer, and checks the tag there, so the check and the decryption read one snapshot, and every
+receive thread opens a slot at once. Under G again it checks the word once more, since the slot may
+have been freed, or taken again, while G was released, and replies `RESTORE_STALE` then, as above.
+A good slot is restored as a compressed chunk is ([Eviction](#eviction), States), a stream decoded a
+page at a time into the buffer's last page, which no stream reaches, and a raw chunk's opened pages
+copied whole into the new runs: admitted, with direct reclaim, its pages written whole into new runs
+and mapped with G released, its slot and disk node freed. A restore memmgr cannot make is declined
+with that restore's code, and the chunk stays on disk. A tag failure makes the chunk
 lost, its slot freed: the reply carries the decline word of code 12 with detail 1, which the swap
 service forwards the held fault with, so the faulting thread is killed, as every later fault on the
 chunk is. A fault on a chunk on disk with no swap service registered is declined with code 12 and

@@ -475,10 +475,11 @@ pub enum FaultPath
     DeclineUnregistered,
     /// Declined: the chunk's bytes failed authentication, and it is lost.
     DeclineLost,
-    /// Declined: another receive thread is restoring the chunk. A fault holds
-    /// its process's stripe, as every restore does, so no fault meets a
-    /// restoring chunk unless that exclusion is broken.
-    DeclineRestoring,
+    /// Resumed: another receive thread is restoring the chunk, and the fault
+    /// faults again once it is resident. A fault holds its process's stripe,
+    /// as every restore does, so no fault meets a restoring chunk while that
+    /// exclusion holds.
+    ResumeRestoring,
 }
 
 /// The path a fault on a chunk whose entry is `entry` takes, with a swap
@@ -498,7 +499,7 @@ pub const fn fault_path(entry: &ChunkEntry, registered: Registered) -> FaultPath
             Registered::No => FaultPath::DeclineUnregistered,
         },
         ChunkState::Lost => FaultPath::DeclineLost,
-        ChunkState::Restoring => FaultPath::DeclineRestoring,
+        ChunkState::Restoring => FaultPath::ResumeRestoring,
     }
 }
 

@@ -3040,6 +3040,48 @@ fn handle_mark_no_lend(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer,
     answer.set_status(status);
 }
 
+/// `QUERY_RESIDENCY`, procmgr only: count the pages of a range of a
+/// process's address space by residency state for a debugger, reading the
+/// ledger and changing nothing ([`free_pool::Ledger::residency`]): no chunk
+/// changes state, no age is touched and no charge moves. procmgr alone sends
+/// it, for a holder of its debug authority. Words are `[badge, va, len]`, the
+/// process named by its memmgr badge, `va` and `len` page-aligned and `len`
+/// nonzero. The walk visits at most [`free_pool::RESIDENCY_VISITS`] regions
+/// and chunks with an entry; the reply's word 0 is where it stopped, the
+/// range's end when it is all done, from which the sender asks again, and its
+/// later words the pages from `va` to there in each state
+/// (`services/memmgr/docs/ipc-interface.md` § Label 39: `QUERY_RESIDENCY`).
+fn handle_query_residency(l: &MemLedger, req: &IpcMessage, answer: &mut Answer, procmgr_badge: u64)
+{
+    if req.badge != procmgr_badge
+    {
+        answer.set_status(memmgr_errors::UNAUTHORIZED);
+        return;
+    }
+    let (va, len) = (req.word(1), req.word(2));
+    let aligned = va.is_multiple_of(PAGE_SIZE) && len.is_multiple_of(PAGE_SIZE) && len != 0;
+    let (Some(rec), Some(end), true) = (l.find(req.word(0)), va.checked_add(len), aligned)
+    else
+    {
+        answer.set_status(memmgr_errors::INVALID_ARGUMENT);
+        return;
+    };
+    let (count, stop) = l.residency(rec, va, end);
+    let reply = IpcMessage::builder(memmgr_errors::SUCCESS)
+        .word(memmgr_labels::RESIDENCY_STOP, stop)
+        .word(memmgr_labels::RESIDENCY_RESIDENT, count.resident)
+        .word(memmgr_labels::RESIDENCY_EVICTING, count.evicting)
+        .word(memmgr_labels::RESIDENCY_RAW, count.raw)
+        .word(memmgr_labels::RESIDENCY_COMPRESSED, count.compressed)
+        .word(memmgr_labels::RESIDENCY_WRITING, count.writing)
+        .word(memmgr_labels::RESIDENCY_ON_DISK, count.on_disk)
+        .word(memmgr_labels::RESIDENCY_LOST, count.lost)
+        .word(memmgr_labels::RESIDENCY_UNBACKED, count.unbacked)
+        .word(memmgr_labels::RESIDENCY_UNREGISTERED, count.unregistered)
+        .build();
+    answer.set(reply);
+}
+
 fn handle_make_private(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer, procmgr_badge: u64)
 {
     if req.badge != procmgr_badge
@@ -6605,7 +6647,8 @@ fn route(
         | memmgr_labels::MAKE_PRIVATE
         | memmgr_labels::CAPTURE_CHUNKS
         | memmgr_labels::MARK_CHECKPOINT
-        | memmgr_labels::MARK_NO_LEND =>
+        | memmgr_labels::MARK_NO_LEND
+        | memmgr_labels::QUERY_RESIDENCY =>
         {
             route_procmgr(held, opcode, req, kept, answer, boot);
         }
@@ -6638,8 +6681,8 @@ fn route(
 }
 
 /// Hand a request of a label only procmgr's badge may send (`MAKE_RESIDENT`,
-/// `MAKE_PRIVATE`, `CAPTURE_CHUNKS`, `MARK_CHECKPOINT`, `MARK_NO_LEND`)
-/// to its handler, which checks the badge.
+/// `MAKE_PRIVATE`, `CAPTURE_CHUNKS`, `MARK_CHECKPOINT`, `MARK_NO_LEND`,
+/// `QUERY_RESIDENCY`) to its handler, which checks the badge.
 fn route_procmgr(
     held: &mut Held,
     opcode: u64,
@@ -6655,6 +6698,10 @@ fn route_procmgr(
         memmgr_labels::MAKE_RESIDENT => handle_make_resident(held, req, answer, procmgr_badge),
         memmgr_labels::MAKE_PRIVATE => handle_make_private(held, req, answer, procmgr_badge),
         memmgr_labels::MARK_NO_LEND => handle_mark_no_lend(held, req, answer, procmgr_badge),
+        memmgr_labels::QUERY_RESIDENCY =>
+        {
+            handle_query_residency(held, req, answer, procmgr_badge);
+        }
         memmgr_labels::MARK_CHECKPOINT =>
         {
             object::handle_mark_checkpoint(held, req, kept, answer, procmgr_badge, boot.service_ep);
@@ -7134,9 +7181,9 @@ fn serve(
 /// The key of the stripe a request takes ([`STRIPES`]): the process it acts
 /// for. That is the child a procmgr label names by its memmgr badge in
 /// `data[0]` (`PROCESS_DIED`, `DELEGATE_ASPACE`, `MAKE_RESIDENT`,
-/// `MAKE_PRIVATE`, `CAPTURE_CHUNKS`, `MARK_NO_LEND`), and the caller's
-/// badge otherwise, a
-/// fault delivery's, which names the faulting process, included.
+/// `MAKE_PRIVATE`, `CAPTURE_CHUNKS`, `MARK_NO_LEND`, `QUERY_RESIDENCY`), and the
+/// caller's badge otherwise, a fault delivery's, which names the faulting
+/// process, included.
 fn stripe_key(req: &IpcMessage, procmgr_badge: u64) -> u64
 {
     let names_child = req.label != syscall_abi::FAULT_LABEL
@@ -7148,6 +7195,7 @@ fn stripe_key(req: &IpcMessage, procmgr_badge: u64) -> u64
                 | memmgr_labels::MAKE_PRIVATE
                 | memmgr_labels::CAPTURE_CHUNKS
                 | memmgr_labels::MARK_NO_LEND
+                | memmgr_labels::QUERY_RESIDENCY
         );
     free_pool::lock::acted_for(req.badge, procmgr_badge, names_child.then(|| req.word(0)))
 }

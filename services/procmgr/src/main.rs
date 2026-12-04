@@ -937,13 +937,14 @@ fn handle_register_death_eq(req: &IpcMessage, reply: &mut Reply)
 
 /// Dispatch the debug-authority labels, `REGISTER_CRASH_SERVICE`,
 /// `ATTACH_PROCESS`, `LIST_PROCESSES`, `DETACH_PROCESS`, `MAKE_RESIDENT`,
-/// `MAKE_PRIVATE`, `DECLARE_NO_DEBUG`, `DECLARE_NO_CORE`, and
-/// `REGISTER_THREAD`, and answer any other opcode `UNKNOWN_OPCODE`, deleting
-/// the caps it carried. Every label but `REGISTER_CRASH_SERVICE`, which reads
-/// no table and calls the crash decliner, and `MAKE_RESIDENT`,
-/// `MAKE_PRIVATE` and `DECLARE_NO_DEBUG`, which call memmgr at `memmgr_ep`
-/// outside the lock, is served under the table lock: each makes syscalls (`ATTACH_PROCESS`'s reply among
-/// them), and a failed rebind's log line
+/// `MAKE_PRIVATE`, `QUERY_RESIDENCY`, `DECLARE_NO_DEBUG`,
+/// `DECLARE_NO_CORE`, and `REGISTER_THREAD`, and answer any other opcode
+/// `UNKNOWN_OPCODE`, deleting the caps it carried. Every label but
+/// `REGISTER_CRASH_SERVICE`, which reads no table and calls the crash
+/// decliner, and `MAKE_RESIDENT`, `MAKE_PRIVATE`, `QUERY_RESIDENCY` and
+/// `DECLARE_NO_DEBUG`, which call memmgr at `memmgr_ep` outside the lock, is
+/// served under the table lock: each makes syscalls (`ATTACH_PROCESS`'s reply
+/// among them), and a failed rebind's log line
 /// (services/procmgr/README.md § Concurrency). `headroom` is the request's
 /// hold of procmgr's `CSpace`, which `REGISTER_THREAD` reads; `service_ep`
 /// is the endpoint the worker serves, which a reply sent before work names.
@@ -973,6 +974,12 @@ fn dispatch_debug(
     {
         release_caps(req.caps());
         handle_make_private(req, ipc_buf, tables, memmgr_ep, reply);
+        return;
+    }
+    if label == procmgr_labels::QUERY_RESIDENCY
+    {
+        release_caps(req.caps());
+        handle_query_residency(req, ipc_buf, tables, memmgr_ep, reply);
         return;
     }
     if label == procmgr_labels::DECLARE_NO_DEBUG
@@ -1375,6 +1382,57 @@ fn handle_make_private(
     }
     let msg = IpcMessage::builder(code).word(0, reached).build();
     reply.set(msg);
+}
+
+/// Handle `QUERY_RESIDENCY` — have memmgr count the pages of the range
+/// `data[1]`, `data[2]` (an address and a length) of the process `data[0]`
+/// names by residency state (`services/procmgr/docs/ipc-interface.md`
+/// § Label 36: `QUERY_RESIDENCY`). A process that declared itself
+/// undebuggable is refused `NOT_ATTACHABLE`: the count reads its layout and
+/// which of its pages went cold, which it withheld from every debugger. The
+/// target is found under the table lock, and memmgr is called after it, as
+/// for `MAKE_RESIDENT`. A success carries memmgr's reply words unchanged:
+/// where it stopped, which the sender asks again from until it is the range's
+/// end, and the pages counted in each state.
+fn handle_query_residency(
+    req: &IpcMessage,
+    ipc_buf: *mut u64,
+    tables: &process::Tables,
+    memmgr_ep: u64,
+    reply: &mut Reply,
+)
+{
+    if !process_table::debug_authorized(req.badge)
+    {
+        reply.set_status(procmgr_errors::UNAUTHORIZED);
+        return;
+    }
+    let target = tables
+        .lock()
+        .table
+        .find_by_badge(req.word(0))
+        .map(|e| (e.memmgr_badge, e.no_debug));
+    let (code, words) = match target
+    {
+        Some((_, true)) => (
+            procmgr_errors::NOT_ATTACHABLE,
+            [0; memmgr_labels::RESIDENCY_WORDS],
+        ),
+        Some((badge, false)) =>
+        {
+            process::query_residency(memmgr_ep, badge, req.word(1), req.word(2), ipc_buf)
+        }
+        None => (
+            procmgr_errors::INVALID_BADGE,
+            [0; memmgr_labels::RESIDENCY_WORDS],
+        ),
+    };
+    if code != procmgr_errors::SUCCESS
+    {
+        reply.set_status(code);
+        return;
+    }
+    reply.set(IpcMessage::builder(code).words(0, &words).build());
 }
 
 /// Times an attach sweeps and derives its page again when a registered

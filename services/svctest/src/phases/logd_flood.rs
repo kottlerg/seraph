@@ -52,7 +52,8 @@
 //! Each probe line is numbered, `log-flood t=0 n=<n> len=<len> <payload>`, and
 //! the end line names them all, so the boot's `cargo xtask run --whole-lines
 //! log-flood` check requires every probe line on serial whole, in `seq` order,
-//! none missing (`xtask/README.md` § `--whole-lines`).
+//! none missing, outside a stall of the kernel's log reader
+//! (`xtask/README.md` § `--whole-lines`).
 
 use std::collections::VecDeque;
 use std::io::Read;

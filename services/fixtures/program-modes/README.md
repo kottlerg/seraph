@@ -90,17 +90,17 @@ The fixture registers the log name `capexhaust` and logs these lines:
 |---|---|
 | `cap_create_endpoint failed` | Endpoint creation failed, before the exit with code 1 |
 | `general slots exhausted after <n> derives` | The reserve loop has ended (logged after it, so the log cannot take reserved slots) |
-| `<n> grants landed in the IPC receive reserve; reserve spent` | The reserve loop has ended |
+| `<n> grants landed in the IPC receive reserve` | The reserve loop has ended |
 | `REQUEST_MEMORY_CAPS unexpected reply label <l>` | memmgr answered a grant with neither a grant nor a failed transfer, before the exit with code 1 |
-| `REQUEST_MEMORY_CAPS call failed (err=<e>)` | A grant call failed, before the exit with code 1 |
+| `REQUEST_MEMORY_CAPS call failed, err=<e>` | A grant call failed, before the exit with code 1 |
 | `CREATE_SUB_NODE unexpected reply label <l>` | memmgr answered a sub-node request with other than a failed transfer, before the exit with code 1 |
-| `CREATE_SUB_NODE call failed (err=<e>)` | A sub-node call failed, before the exit with code 1 |
+| `CREATE_SUB_NODE call failed, err=<e>` | A sub-node call failed, before the exit with code 1 |
 | `QUERY_MEMORY_USAGE failed` | A query of the fixture's charge failed, before the exit with code 1 |
 | `QUERY_POOL_STATUS failed` | A pool query failed, before the exit with code 1 |
 | `undo window moved, retrying: attempt=<i> charge=<a>-><b> free=<a>-><b> memmgr_slots=<a>-><b>` | The fixture's charge, the pool's `free_bytes` or memmgr's used `CSpace` slots differ across one window |
 | `failed-reply undo verified` | A window's readings match |
-| `ipc_recv failing (err=<e>); backing off` | `RecvGuard` reports the first failure of a streak |
-| `ipc_recv wedged (err=<e>); exiting` | `RecvGuard` reports the fatal failure, before the exit |
+| `ipc_recv failing, err=<e>` | `RecvGuard` reports the first failure of a streak |
+| `ipc_recv wedged, err=<e>` | `RecvGuard` reports the fatal failure, before the exit |
 
 The `ipc_recv failing` line also shows that logging still works from a fully exhausted
 `CSpace`: log messages and their replies carry no caps.
@@ -501,7 +501,7 @@ loader maps read-only once relocations are applied (see
 static's address.
 
 The write is expected to fault, so nothing after it runs. If it does not fault, the fixture
-logs `relrofault: WRITE SUCCEEDED (RELRO not enforced)` and returns from `main`, exiting
+logs `relrofault: write succeeded` and returns from `main`, exiting
 cleanly.
 
 The `relro_write` phase in

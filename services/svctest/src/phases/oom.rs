@@ -643,11 +643,11 @@ struct Positions
 }
 
 /// The milliseconds an oomd stop line gives the level as critical for:
-/// `... memory critical for <ms> ms`.
+/// `... critical_ms=<ms>`.
 fn critical_ms(line: &[u8]) -> Option<u64>
 {
     let text = core::str::from_utf8(line).ok()?;
-    let (_, rest) = text.split_once("critical for ")?;
+    let (_, rest) = text.split_once("critical_ms=")?;
     rest.split(' ').next()?.parse().ok()
 }
 

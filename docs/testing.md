@@ -1304,8 +1304,8 @@ boot, whatever the first boot's outcome:
    after the first step, the breakpoint's stop, the rewritten counter and register, a step that
    moved the pointer, the second thread's registers, and GDB's `[Inferior 1 (Remote target)
    detached]`.
-4. Wait up to 30 s for the stub's
-   `[gdbstub] detached from gdb-target, crash_bindings_restored=true` line: procmgr took the target's crash bindings back.
+4. Wait up to 30 s for the stub's `[gdbstub] detached from gdb-target, crash_bindings_restored=true`
+   line: procmgr took the target's crash bindings back.
 5. Restart the port's driver under the stub: connect again, `qSupported` (the stub attaches to
    the target anew), and kill the `virtio-console` driver through QEMU's gdbstub as
    the case's transport boot does, at the function the stub's reads reach; wait for the stub's
@@ -1532,7 +1532,7 @@ per hotplug control, and then makes a disk leave and arrive again and a second d
    startup, and the fixture holds a file open there and knows the root mount's driver by its name,
    `fatfs:/`.
 9. Remove the disk with its driver idle, and require devmgr's removal lines, vfsd's
-   `disk N: removed; tearing down its mounts` line, and the fixture's `TORN DOWN /data` line: the
+   `disk removed, ordinal=N` line, and the fixture's `TORN DOWN /data` line: the
    mount is gone, the disk marked removed, the open file stale. Hot-add a copy of
    `disk-data.img`, taken before the boot, behind the second port, and require vfsd's line that
    `/data`'s named partition is not on its disk and is seen on the disk at the second port's

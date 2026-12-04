@@ -745,7 +745,7 @@ fn start_poller(posted: mpsc::Sender<Job>, job_note: u64, aspace: u64) -> Option
         });
     if started.is_err()
     {
-        std::os::seraph::log!(warn: "hotplug: poller thread not started, no slot managed");
+        std::os::seraph::log!(warn: "hotplug: poller thread not started");
         return None;
     }
     Some(Poller {

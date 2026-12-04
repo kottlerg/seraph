@@ -140,7 +140,7 @@ fn shutdown(pwrmgr_auth: u64)
     match unsafe { ipc::ipc_call(pwrmgr_auth, &msg, ipc_buf) }
     {
         Ok(r) => std::os::seraph::log!(
-            "pwrmgr SHUTDOWN returned unexpectedly (label={:#x})",
+            "pwrmgr SHUTDOWN returned unexpectedly, label={:#x}",
             r.label
         ),
         Err(e) => std::os::seraph::log!("pwrmgr SHUTDOWN ipc_call failed: error {e}"),

@@ -41,11 +41,11 @@ fn recv_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
     {
         ipc::recv_guard::RecvFailureStage::First =>
         {
-            std::os::seraph::log!("ipc_recv failing (err={err}); backing off");
+            std::os::seraph::log!("ipc_recv failing, err={err}");
         }
         ipc::recv_guard::RecvFailureStage::Fatal =>
         {
-            std::os::seraph::log!("ipc_recv wedged (err={err}); exiting");
+            std::os::seraph::log!("ipc_recv wedged, err={err}");
         }
     }
 }
@@ -116,7 +116,7 @@ fn sub_node_fails(memmgr: u64, ipc_buf: *mut u64)
         }
         Err(e) =>
         {
-            std::os::seraph::log!("CREATE_SUB_NODE call failed (err={e})");
+            std::os::seraph::log!("CREATE_SUB_NODE call failed, err={e}");
             std::process::exit(1);
         }
     }
@@ -145,7 +145,7 @@ fn request_one_page(memmgr: u64, ipc_buf: *mut u64) -> Option<usize>
         }
         Err(e) =>
         {
-            std::os::seraph::log!("REQUEST_MEMORY_CAPS call failed (err={e})");
+            std::os::seraph::log!("REQUEST_MEMORY_CAPS call failed, err={e}");
             std::process::exit(1);
         }
     }
@@ -201,7 +201,7 @@ pub fn main() -> !
     }
     std::os::seraph::log!("general slots exhausted after {derived} derives");
     assert!(landed > 0, "no grant landed in the IPC receive reserve");
-    std::os::seraph::log!("{landed} grants landed in the IPC receive reserve; reserve spent");
+    std::os::seraph::log!("{landed} grants landed in the IPC receive reserve");
 
     // A cap-bearing reply into the spent CSpace fails at the kernel's
     // reply-side pre-allocate, and the caller is woken with a synthetic

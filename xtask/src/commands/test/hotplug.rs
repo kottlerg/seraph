@@ -154,7 +154,8 @@ const ELSEWHERE_MARKER: &str = "/data: no partition named by the storage stateme
 /// vfsd's line for `/data` once it took the partition the storage statement
 /// names, up to the block it starts at. Kept in sync with `resolve_role` in
 /// `services/vfsd/src/main.rs`.
-const NAMED_DATA_MARKER: &str = "[vfsd] /data: partition named by the storage statement, first_lba=";
+const NAMED_DATA_MARKER: &str =
+    "[vfsd] /data: partition named by the storage statement, first_lba=";
 
 /// The id `device_add` gives the storage boot's copy of the data disk.
 const COPY_DISK_ID: &str = "hotplug-copy-disk";
@@ -191,7 +192,7 @@ const EJECT_MARKER: &str = "ejected, functions=1";
 
 /// vfsd's line once it found a disk it holds removed. Kept in sync with
 /// `services/vfsd/src/watch.rs`.
-const VFSD_REMOVED_MARKER: &str = "removed; tearing down its mounts";
+const VFSD_REMOVED_MARKER: &str = "disk removed, ordinal=";
 
 /// vfsd's line once its root filesystem is lost. Kept in sync with
 /// `services/vfsd/src/watch.rs`.
@@ -1066,7 +1067,9 @@ mod tests
             "[    1.0] INFO   [virtio-blkx{ready}"
         )));
         assert!(!disk_ready("[    1.0] INFO   [virtio-blk] serving"));
-        assert!(!disk_ready("[    1.0] INFO   [virtio-blk] ready queue full"));
+        assert!(!disk_ready(
+            "[    1.0] INFO   [virtio-blk] ready queue full"
+        ));
     }
 
     // Defect caught: the copy's step read as a pass when vfsd took the

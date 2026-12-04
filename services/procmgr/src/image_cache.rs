@@ -53,7 +53,7 @@ pub fn register_store(memmgr_ep: u64, ipc_buf: *mut u64)
     let store = crate::register_with_memmgr(memmgr_ep, &budget, ipc_buf);
     if store.cap == 0
     {
-        std::os::seraph::log!(warn: "image store not registered; images load private");
+        std::os::seraph::log!(warn: "image store not registered");
         return;
     }
     let _ = STORE.set(store.cap);

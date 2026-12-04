@@ -131,14 +131,14 @@ pub fn pci_line_overrides(firmware: &Firmware) -> Vec<SourceOverride>
     else
     {
         std::os::seraph::log!(
-            warn: "MADT missing or malformed, PCI INTx lines default to level active-low"
+            warn: "MADT missing or malformed"
         );
         return Vec::new();
     };
     if !well_formed
     {
         std::os::seraph::log!(
-            warn: "MADT malformed after {} overrides, later lines default to level active-low",
+            warn: "MADT malformed after {} overrides",
             overrides.len()
         );
     }

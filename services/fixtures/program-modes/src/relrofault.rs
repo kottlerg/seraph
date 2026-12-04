@@ -26,5 +26,5 @@ pub fn main()
     // SAFETY: deliberately invalid — the write targets the read-only
     // RELRO page and must fault. Nothing after it is expected to run.
     unsafe { target.write_volatile(0xDEAD) };
-    std::os::seraph::log!("relrofault: WRITE SUCCEEDED (RELRO not enforced)");
+    std::os::seraph::log!("relrofault: write succeeded");
 }

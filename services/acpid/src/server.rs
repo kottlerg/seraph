@@ -195,7 +195,7 @@ pub fn serve(
         {
             // A request would wait unanswered behind a held `WAIT_EVENT`, as
             // when a receiver ends: exit, and svcmgr restarts acpid.
-            std::os::seraph::log!(error: "receiver not spawned: {e}; exiting");
+            std::os::seraph::log!(error: "receiver not spawned: {e}");
             syscall::process_exit(1);
         }
     }
@@ -212,7 +212,7 @@ pub fn serve(
         let Ok(job) = jobs.recv()
         else
         {
-            std::os::seraph::log!(critical: "the work channel closed; exiting");
+            std::os::seraph::log!(critical: "the work channel closed");
             syscall::process_exit(1);
         };
         match job
@@ -305,7 +305,7 @@ fn start_hotplug(
         });
     if let Err(e) = spawned
     {
-        std::os::seraph::log!(error: "hotplug thread not spawned: {e}; exiting");
+        std::os::seraph::log!(error: "hotplug thread not spawned: {e}");
         syscall::process_exit(1);
     }
     HotplugServer {
@@ -369,7 +369,7 @@ impl HotplugServer
                 continue;
             };
             std::os::seraph::log!(
-                "hotplug: {} of {at} (port {}:{}:{}.{}); asking devmgr",
+                "hotplug: {} of {at}, port={}:{}:{}.{}",
                 event.name(),
                 port.segment,
                 port.bus,
@@ -464,9 +464,7 @@ fn run_hotplug_methods(
         {
             Some(Ok(())) =>
             {
-                std::os::seraph::log!(
-                    "hotplug: {at} ejected, functions={functions}"
-                );
+                std::os::seraph::log!("hotplug: {at} ejected, functions={functions}");
                 Outcome::Done
             }
             Some(Err(fault)) =>
@@ -569,7 +567,7 @@ fn arm(
     };
     if !taken
     {
-        std::os::seraph::log!(warn: "the SCI is not taken; no events");
+        std::os::seraph::log!(warn: "the SCI is not taken");
         events::clear(&mut *lock(&regs), &layout);
         return None;
     }
@@ -653,7 +651,7 @@ fn watch(
         let _ = syscall::irq_ack(events.sci());
         if let Err(e) = syscall::notification_wait(notification)
         {
-            std::os::seraph::log!(error: "waiting for the SCI failed, err={e}; exiting");
+            std::os::seraph::log!(error: "waiting for the SCI failed, err={e}");
             return;
         }
     }
@@ -906,7 +904,7 @@ fn sleep(
     let mut ev = Evaluator::new(ns, platform);
     if let Some(fault) = power::prepare(&mut ev, state)
     {
-        std::os::seraph::log!(warn: "\\_PTS({state}) faulted: {fault:?}; sleeping anyway");
+        std::os::seraph::log!(warn: "\\_PTS({state}) faulted: {fault:?}");
     }
     let quiesced = armed.map(|(armed, mailbox, work)| {
         let (taken, quiesced) = events::quiesce(&mut *lock(&armed.regs), &armed.layout);

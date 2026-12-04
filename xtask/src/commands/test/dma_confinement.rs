@@ -60,7 +60,7 @@ const NO_DRIVER: &str = "DMA-capable devices not bound, dma-confinement=required
 
 /// The words of devmgr's line refusing one device's driver
 /// (`services/devmgr/src/bind.rs`).
-const DEVICE_REFUSED: &str = "unconfined device not bound, device=";
+const DEVICE_REFUSED: &str = "unconfined device not bound, dma-confinement=required device=";
 
 /// vfsd's line when devmgr serves it no block device
 /// (`services/vfsd/src/main.rs`).

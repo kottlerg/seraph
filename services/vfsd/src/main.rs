@@ -331,7 +331,7 @@ fn main() -> !
     let Some(pool) = WorkerPool::new()
     else
     {
-        std::os::seraph::log!(error: "FATAL: worker pool setup failed");
+        std::os::seraph::log!(emergency: "FATAL: worker pool setup failed");
         idle_loop();
     };
     caps.bootstrap_ep = pool.bootstrap_ep();
@@ -341,7 +341,7 @@ fn main() -> !
     let Some(watch) = watch::WatchSet::new(caps.block_class, ipc_buf)
     else
     {
-        std::os::seraph::log!(error: "FATAL: block class watch setup failed");
+        std::os::seraph::log!(emergency: "FATAL: block class watch setup failed");
         idle_loop();
     };
 
@@ -354,7 +354,7 @@ fn main() -> !
         partition::Discovery::new(caps.block_class, caps.memmgr_ep, caps.self_aspace, ipc_buf)
     else
     {
-        std::os::seraph::log!(error: "FATAL: GPT scratch allocation failed");
+        std::os::seraph::log!(emergency: "FATAL: GPT scratch allocation failed");
         idle_loop();
     };
 
@@ -384,7 +384,7 @@ fn main() -> !
     let Some(namespace_ep) = std::os::seraph::create_endpoint()
     else
     {
-        std::os::seraph::log!(error: "FATAL: namespace endpoint creation failed");
+        std::os::seraph::log!(emergency: "FATAL: namespace endpoint creation failed");
         idle_loop();
     };
 
@@ -400,7 +400,7 @@ fn main() -> !
         syscall::cap_derive_badge(namespace_ep, syscall::RIGHTS_EP_SEND, badge)
     else
     {
-        std::os::seraph::log!(error: "FATAL: internal system-root cap derive failed");
+        std::os::seraph::log!(emergency: "FATAL: internal system-root cap derive failed");
         idle_loop();
     };
 
@@ -428,7 +428,7 @@ fn main() -> !
         .spawn(move || namespace_loop(runtime))
         .is_err()
     {
-        std::os::seraph::log!(error: "FATAL: namespace thread spawn failed");
+        std::os::seraph::log!(emergency: "FATAL: namespace thread spawn failed");
         idle_loop();
     }
 
@@ -452,7 +452,7 @@ fn main() -> !
             .spawn(move || service_loop(runtime))
             .is_err()
         {
-            std::os::seraph::log!(error: "FATAL: service helper thread spawn failed");
+            std::os::seraph::log!(emergency: "FATAL: service helper thread spawn failed");
             idle_loop();
         }
     }
@@ -1504,7 +1504,7 @@ fn self_mount(rt: &VfsdRuntime, ipc_buf: *mut u64) -> bool
         }
         Err(code) =>
         {
-            std::os::seraph::log!(error: "FATAL: root self-mount failed: code={code}");
+            std::os::seraph::log!(emergency: "FATAL: root self-mount failed: code={code}");
             return false;
         }
     }
@@ -1641,7 +1641,7 @@ fn decline_root_disk_restart(rt: &VfsdRuntime, ipc_buf: *mut u64)
     let Some(ordinal) = ordinal
     else
     {
-        std::os::seraph::log!(warn: "root disk not found; its driver's restart not declined");
+        std::os::seraph::log!(warn: "root disk not found");
         return;
     };
     // SAFETY: ipc_buf is the registered IPC buffer.
@@ -1894,7 +1894,7 @@ fn do_unmount(rt: &VfsdRuntime, ipc_buf: *mut u64, path: &[u8], force: Force) ->
         }
         DriverUnmount::Busy(_) | DriverUnmount::Failed =>
         {
-            std::os::seraph::log!(warn: "unmount: the driver did not unmount; tearing it down");
+            std::os::seraph::log!(warn: "unmount: the driver did not unmount");
         }
     }
 
@@ -1916,7 +1916,7 @@ fn force_unmount(rt: &VfsdRuntime, idx: u32, mount: &Mount, ipc_buf: *mut u64)
         DriverUnmount::Done
     )
     {
-        std::os::seraph::log!(warn: "forced unmount: the driver did not unmount; tearing it down");
+        std::os::seraph::log!(warn: "forced unmount: the driver did not unmount");
     }
     teardown_mount(mount, ipc_buf);
     finish_unmount(rt, idx, ipc_buf);

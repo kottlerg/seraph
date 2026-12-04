@@ -324,7 +324,7 @@ fn disk_lost(rt: &VfsdRuntime, disk: usize, ipc_buf: *mut u64)
     {
         return;
     };
-    std::os::seraph::log!(warn: "disk {ordinal}: removed; tearing down its mounts");
+    std::os::seraph::log!(warn: "disk removed, ordinal={ordinal}");
     while let Some((idx, mount)) = claim(rt, |m| m.disk == disk)
     {
         crate::force_unmount(rt, idx, &mount, ipc_buf);

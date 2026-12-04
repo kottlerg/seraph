@@ -99,10 +99,10 @@ the level before oomd stops another. An act:
    `CRITICAL`, and ends;
 2. reads the level again, and ends when it no longer reads `CRITICAL`, since the walk took calls
    to each source;
-3. with `OOMD_STOP=no`, logs `would stop <name>: <pages> pages, memory critical for <ms> ms` at
+3. with `OOMD_STOP=no`, logs `would stop <name>: pages=<pages> critical_ms=<ms>` at
    notice and ends;
-4. stops the candidate through its source, then logs `stopped <name>: <pages> pages, memory
-   critical for <ms> ms` at notice, or `stop of <name> failed: <why>` as a warning. The stop is
+4. stops the candidate through its source, then logs `stopped <name>: pages=<pages>
+   critical_ms=<ms>` at notice, or `stop of <name> failed: <why>` as a warning. The stop is
    made before its line, so a log write that waits does not delay it.
 
 oomd stops at most one candidate per cooldown and never one no source lists. It holds no fault:

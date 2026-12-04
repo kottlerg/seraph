@@ -2178,14 +2178,14 @@ fn grant_dma(
     if !firmware::dma::admits(caps.dma_confinement, confinement)
     {
         std::os::seraph::log!(
-            error: "{}: unconfined device not bound, device={:04x}:{:02x}:{:02x}.{} {}={}",
+            error: "{}: unconfined device not bound, {}={} device={:04x}:{:02x}:{:02x}.{}",
             name,
+            boot_policy::DmaConfinement::KEY,
+            caps.dma_confinement.value(),
             pci_dev.segment,
             pci_dev.bus,
             pci_dev.dev,
-            pci_dev.func,
-            boot_policy::DmaConfinement::KEY,
-            caps.dma_confinement.value()
+            pci_dev.func
         );
         return None;
     }
@@ -3222,7 +3222,7 @@ pub fn return_bar(held: &mut SpanTable<u64>, bar: BarCap)
     {
         let _ = syscall::cap_delete(span.slot);
         std::os::seraph::log!(
-            warn: "BAR pages {:#x}..{:#x} not given back; lost for the boot",
+            warn: "BAR pages {:#x}..{:#x} not given back",
             span.base,
             span.end
         );

@@ -282,7 +282,7 @@ impl Power
             });
             if control.is_none()
             {
-                std::os::seraph::log!(warn: "no sleep register: SLEEP cannot run");
+                std::os::seraph::log!(warn: "no sleep register");
             }
             // Clear the WAK_STS the platform's wake left set, as a legacy
             // platform's acpid clears it with every PM1 status at its start,
@@ -421,7 +421,10 @@ impl Power
         {
             return false;
         };
-        std::os::seraph::log!("resetting, RESET_REG={} value={value:#x}", register.describe());
+        std::os::seraph::log!(
+            "resetting, RESET_REG={} value={value:#x}",
+            register.describe()
+        );
         crate::flush_log(flush);
         register.write(value);
         true
@@ -457,7 +460,7 @@ impl Events
             Ok(pm1) => pm1,
             Err(e) =>
             {
-                std::os::seraph::log!(warn: "no PM1a event block, {e}; no events");
+                std::os::seraph::log!(warn: "no PM1a event block, {e}");
                 return None;
             }
         };
@@ -470,7 +473,7 @@ impl Events
             }
             Ok(gpe0) =>
             {
-                std::os::seraph::log!(warn: "GPE0 block not usable; no GPEs");
+                std::os::seraph::log!(warn: "GPE0 block not usable");
                 let _ = syscall::cap_delete(gpe0.cap);
                 None
             }
@@ -489,7 +492,7 @@ impl Events
         let Some(layout) = Layout::new(pm1.port, pm1.count, gpe0.map(|g| (g.port, g.count)))
         else
         {
-            std::os::seraph::log!(warn: "PM1a event block not usable; no events");
+            std::os::seraph::log!(warn: "PM1a event block not usable");
             release(&[Some(pm1.cap), gpe0.map(|g| g.cap)]);
             return None;
         };
@@ -502,7 +505,7 @@ impl Events
             bind(thread, pm1.cap).and_then(|()| gpe0.map_or(Ok(()), |g| bind(thread, g.cap)));
         if let Err(e) = bound
         {
-            std::os::seraph::log!(warn: "event blocks not bound, err={e}; no events");
+            std::os::seraph::log!(warn: "event blocks not bound, err={e}");
             release(&[Some(pm1.cap), gpe0.map(|g| g.cap)]);
             return None;
         }
@@ -515,7 +518,7 @@ impl Events
             Ok(sci) => sci,
             Err(e) =>
             {
-                std::os::seraph::log!(warn: "no SCI, {e}; no events");
+                std::os::seraph::log!(warn: "no SCI, {e}");
                 acpid::events::clear(&mut Ports { layout }, &layout);
                 release(&[Some(pm1.cap), gpe0.map(|g| g.cap)]);
                 return None;
@@ -534,7 +537,7 @@ impl Events
         let Some(&cap) = sci.caps().first()
         else
         {
-            std::os::seraph::log!(warn: "devmgr served the SCI without its cap; no events");
+            std::os::seraph::log!(warn: "devmgr served the SCI without its cap");
             release(&[Some(pm1.cap), gpe0.map(|g| g.cap)]);
             return None;
         };
@@ -701,7 +704,7 @@ pub fn enable_acpi(devmgr: &Devmgr, thread: u64, power: &Power)
     let Some(pm1) = power.pm1a
     else
     {
-        return std::os::seraph::log!(warn: "no PM1a control block; ACPI mode not checked");
+        return std::os::seraph::log!(warn: "no PM1a control block");
     };
     // SAFETY: `pm1.port` starts the two-port control block bound above; the
     // read has no side effect.

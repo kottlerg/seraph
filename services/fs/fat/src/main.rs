@@ -263,14 +263,14 @@ fn spawn_pressure_thread(service: u64)
     if std::os::seraph::memory_pressure_notification().is_none()
     {
         std::os::seraph::log!(
-            warn: "not registered for memory pressure; cache kept under memory pressure"
+            warn: "not registered for memory pressure"
         );
         return;
     }
     let Ok(wake) = syscall::cap_derive(service, syscall::RIGHTS_EP_SEND)
     else
     {
-        std::os::seraph::log!(warn: "no wake cap; cache kept under memory pressure");
+        std::os::seraph::log!(warn: "memory pressure: no wake cap");
         return;
     };
     if std::thread::Builder::new()
@@ -279,7 +279,7 @@ fn spawn_pressure_thread(service: u64)
         .is_err()
     {
         std::os::seraph::log!(
-            warn: "pressure thread spawn failed; cache kept under memory pressure"
+            warn: "pressure thread spawn failed"
         );
         let _ = syscall::cap_delete(wake);
     }
@@ -305,7 +305,7 @@ fn pressure_thread(wake: u64)
             Err(e) =>
             {
                 std::os::seraph::log!(
-                    warn: "memory-pressure wait failed, {e}; cache kept under memory pressure"
+                    warn: "memory-pressure wait failed, {e}"
                 );
                 break;
             }
@@ -382,14 +382,14 @@ fn spawn_donation_end_thread(service: u64, ipc_buf: *mut u64)
     else
     {
         std::os::seraph::log!(
-            warn: "no donation-end Notification; sessions swept on schedule only"
+            warn: "no donation-end Notification"
         );
         return;
     };
     if !register_donation_end(signal, ipc_buf)
     {
         std::os::seraph::log!(
-            warn: "donation-end registration refused; sessions swept on schedule only"
+            warn: "donation-end registration refused"
         );
         let _ = syscall::cap_delete(signal);
         return;
@@ -397,7 +397,7 @@ fn spawn_donation_end_thread(service: u64, ipc_buf: *mut u64)
     let Ok(wake) = syscall::cap_derive(service, syscall::RIGHTS_EP_SEND)
     else
     {
-        std::os::seraph::log!(warn: "no wake cap; sessions swept on schedule only");
+        std::os::seraph::log!(warn: "donation-end: no wake cap");
         let _ = syscall::cap_delete(signal);
         return;
     };
@@ -407,7 +407,7 @@ fn spawn_donation_end_thread(service: u64, ipc_buf: *mut u64)
         .is_err()
     {
         std::os::seraph::log!(
-            warn: "donation-end thread spawn failed; sessions swept on schedule only"
+            warn: "donation-end thread spawn failed"
         );
         let _ = syscall::cap_delete(wake);
         let _ = syscall::cap_delete(signal);
@@ -453,7 +453,7 @@ fn donation_end_thread(signal: u64, wake: u64)
             Err(e) =>
             {
                 std::os::seraph::log!(
-                    warn: "donation-end wait failed, err={e}; sessions swept on schedule only"
+                    warn: "donation-end wait failed, err={e}"
                 );
                 break;
             }

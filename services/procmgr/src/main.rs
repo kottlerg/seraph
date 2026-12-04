@@ -131,7 +131,7 @@ fn main() -> !
     let Some((store_cap, store_len)) = boot.trust_store
     else
     {
-        std::os::seraph::log!(error: "init handed no trust store; exiting");
+        std::os::seraph::log!(error: "init handed no trust store");
         syscall::thread_exit();
     };
     let Some(trust_store) = trust_store::receive(startup.self_aspace, store_cap, store_len)
@@ -185,7 +185,7 @@ fn main() -> !
         .spawn(move || reap_loop(ctx))
         .is_err()
     {
-        std::os::seraph::log!(error: "reaper thread not started; exiting");
+        std::os::seraph::log!(error: "reaper thread not started");
         syscall::thread_exit();
     }
 
@@ -224,7 +224,7 @@ fn reap_loop(ctx: &ProcmgrCtx) -> !
     let ipc_buf = std::os::seraph::current_ipc_buf();
     if ipc_buf.is_null()
     {
-        std::os::seraph::log!(error: "reaper has no IPC buffer; exiting");
+        std::os::seraph::log!(error: "reaper has no IPC buffer");
         syscall::thread_exit();
     }
     // A failing wait counts toward the guard's fatal streak. A wait the
@@ -633,7 +633,7 @@ fn hold_cspace_headroom(self_cspace: u64) -> process_table::Headroom
     let held = HEADROOM.hold(self_cspace);
     if HEADROOM.failure_to_report()
     {
-        std::os::seraph::log!(warn: "CSpace headroom top-up failed; retrying each pass");
+        std::os::seraph::log!(warn: "CSpace headroom top-up failed");
     }
     if held
     {
@@ -1103,7 +1103,7 @@ fn handle_register_crash_service(
                 // undone and the decliner receives again.
                 let _ = syscall::cap_delete(registered.recv);
                 crash::unregister(&registered);
-                std::os::seraph::log!(warn: "crash service reply undeliverable; registration undone");
+                std::os::seraph::log!(warn: "crash service reply undeliverable");
                 return;
             }
             std::os::seraph::log!("crash service registered");
@@ -1817,7 +1817,7 @@ fn dispatch_death(ctx: &ProcmgrCtx, ipc_buf: *mut u64, batch: &mut Vec<syscall::
     }
     if full || dropped
     {
-        std::os::seraph::log!(warn: "a death queue drained full; resyncing the process table");
+        std::os::seraph::log!(warn: "a death queue drained full");
         resync_deaths(memmgr_ep, ipc_buf, &ctx.tables);
     }
 }
@@ -2175,7 +2175,7 @@ fn refuse_unarmed_create(
     {
         HoldRefusal::NoRoom =>
         {
-            std::os::seraph::log!(warn: "no room for a held reclaim; destroying the child");
+            std::os::seraph::log!(warn: "no room for a held reclaim");
         }
         HoldRefusal::NotFound =>
         {
@@ -2183,7 +2183,7 @@ fn refuse_unarmed_create(
         }
         HoldRefusal::NoToken =>
         {
-            std::os::seraph::log!(warn: "release token not derived; destroying the child");
+            std::os::seraph::log!(warn: "release token not derived");
         }
     }
     let _ = syscall::cap_delete(result.thread_for_caller);
@@ -2281,7 +2281,7 @@ fn reply_create_result(
     {
         if answer == process_table::CreateAnswer::Undelivered
         {
-            std::os::seraph::log!(warn: "create reply undeliverable; destroying the child");
+            std::os::seraph::log!(warn: "create reply undeliverable");
         }
         let _ = syscall::cap_delete(result.thread_for_caller);
         let _ = syscall::cap_delete(result.process_handle);

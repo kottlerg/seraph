@@ -436,7 +436,7 @@ pub fn load_fsinfo(state: &mut FatState, cache: &PageCache, ipc_buf: *mut u64)
     };
     if !cache.read_sector(u64::from(state.fsinfo_sector), &mut *buf, ipc_buf)
     {
-        std::os::seraph::log!(warn: "FSInfo: sector read failed; allocator falls back to FAT scan");
+        std::os::seraph::log!(warn: "FSInfo: sector read failed");
         state.fsinfo_sector = u32::MAX;
         return;
     }

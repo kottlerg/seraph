@@ -1421,7 +1421,7 @@ build's key; and boots the current sysroot twice from images carrying it:
 
 | Boot | Machine | Owed lines |
 |---|---|---|
-| `absent` | no IOMMU (`--iommu absent`) | devmgr's `boot policy: dma-confinement = required`, its `DMA-capable devices not bound, dma-confinement=required`, a device's `<driver>: unconfined device not bound, device=<BDF> dma-confinement=required`, and vfsd's `no block device available` |
+| `absent` | no IOMMU (`--iommu absent`) | devmgr's `boot policy: dma-confinement = required`, its `DMA-capable devices not bound, dma-confinement=required`, a device's `<driver>: unconfined device not bound, dma-confinement=required device=<BDF>`, and vfsd's `no block device available` |
 | `attached` | the default, every `virtio-pci` device behind the IOMMU | devmgr's `boot policy: dma-confinement = required` and `terminal: READY for injection` |
 
 A boot is judged as the `signing` case judges one, with a line holding
@@ -1592,8 +1592,8 @@ Then two storage boots on the split-data layout, under native control, with the 
 (`hotplug-check-disk.svc`) staged alone:
 
 3. the data disk (`disk-data.img`) behind the first port from boot: the host removes it (QMP
-   `device_del`), requires devmgr's removal lines and vfsd's `disk N: removed; tearing down its
-   mounts`; it adds a raw block node over a copy of `disk-data.img` taken before the boot
+   `device_del`), requires devmgr's removal lines and vfsd's `disk removed, ordinal=N`; it adds a
+   raw block node over a copy of `disk-data.img` taken before the boot
    (`target/xtask/hotplug-copy-disk.img`, removed after the boot) and a `virtio-blk-pci` on it
    behind the second port, with the data disk's properties, and requires vfsd's `/data: no partition
    named by the storage statement: not on` line naming the second port's location, with no mount

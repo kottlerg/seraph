@@ -147,7 +147,7 @@ enum Contact
 
 /// The start of svcmgr's line as it launches a service. Kept in sync with
 /// `services/svcmgr/src/definitions/reconcile.rs`.
-const LAUNCHING_MARKER: &str = "svcmgr: launching: ";
+const LAUNCHING_MARKER: &str = "[svcmgr] launching ";
 
 /// Budget for the stub's answer to the host's first request: the stub
 /// answers once its look for the target at its start has ended, which takes
@@ -159,9 +159,9 @@ const FIRST_ANSWER_TIMEOUT: Duration = Duration::from_mins(2);
 const RESTARTED_MARKER: &str = "service restarted: ";
 
 /// The end of svcmgr's line when a service it launched from its recipe dies
-/// before its bootstrap request, after `svcmgr: <name>`. Kept in sync with
+/// before its bootstrap request, after `[svcmgr] <name>`. Kept in sync with
 /// `services/svcmgr/src/definitions/reconcile.rs`.
-const BOOT_DEATH_MARKER: &str = " died during its bootstrap";
+const BOOT_DEATH_MARKER: &str = " died in bootstrap";
 
 /// The pause after a kill before the stub is asked to attach again, so its
 /// walk does not find the dying instance.
@@ -563,7 +563,7 @@ fn kill_through_stub(
             // The restarted instance must take the handover from it, as the
             // first launch would have, or both write the UART and their lines
             // interleave byte by byte.
-            let died_early = format!("svcmgr: {name}{BOOT_DEATH_MARKER}");
+            let died_early = format!("[svcmgr] {name}{BOOT_DEATH_MARKER}");
             if kill == 2
                 && !seen
                     .iter()

@@ -1022,7 +1022,7 @@ the fault is terminal. Two routes reach the thread:
   window) spent and is permanent. The stub's
   lines reach the serial line through logd once logd has taken the log over from init, so a stub
   holding logd cannot log its attach: for logd the host connects once svcmgr's
-  `svcmgr: launching: logd` line has appeared, and the stub answers its first request once it
+  `launching logd` line has appeared, and the stub answers its first request once it
   holds logd.
 - **QEMU's own gdbstub**, for memmgr and procmgr, which init creates with raw syscalls, so no
   debugger can attach to them. Once the terminal's READY line and pwrmgr's `core-death power-off

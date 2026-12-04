@@ -105,7 +105,10 @@ impl Line<'_>
     {
         match self
         {
-            Self::Died { .. } | Self::ExitReason { .. } | Self::PolicyNoRestart { .. } => LEVEL_INFO,
+            Self::Died { .. } | Self::ExitReason { .. } | Self::PolicyNoRestart { .. } =>
+            {
+                LEVEL_INFO
+            }
             Self::Down { lost, .. } =>
             {
                 if *lost
@@ -154,8 +157,7 @@ impl fmt::Display for Line<'_>
                 last_reason,
             } => write!(
                 f,
-                "{service} died during its bootstrap {count} time(s), last \
-                 exit_reason={last_reason:#018x}"
+                "{service} died in bootstrap, count={count} last_exit_reason={last_reason:#018x}"
             ),
             Self::Waited(line) => line.fmt(f),
             Self::Restarting { service, attempt } =>
@@ -462,7 +464,7 @@ mod tests
                 (LEVEL_INFO, "  exit_reason=0x0000000000002000".to_owned()),
                 (
                     LEVEL_WARN,
-                    "logd died during its bootstrap 2 time(s), last exit_reason=0x0000000100000003"
+                    "logd died in bootstrap, count=2 last_exit_reason=0x0000000100000003"
                         .to_owned()
                 ),
                 (
@@ -501,7 +503,10 @@ mod tests
             tail(Down::BudgetSpent, true),
             [
                 (LEVEL_ALERT, "restart budget spent: logd".to_owned()),
-                (LEVEL_ALERT, "critical service unrecoverable: logd".to_owned()),
+                (
+                    LEVEL_ALERT,
+                    "critical service unrecoverable: logd".to_owned()
+                ),
             ]
         );
         assert_eq!(
@@ -532,7 +537,10 @@ mod tests
                     LEVEL_WARN,
                     "restart of logd given up: create failed".to_owned()
                 ),
-                (LEVEL_ALERT, "critical service unrecoverable: logd".to_owned()),
+                (
+                    LEVEL_ALERT,
+                    "critical service unrecoverable: logd".to_owned()
+                ),
             ]
         );
     }

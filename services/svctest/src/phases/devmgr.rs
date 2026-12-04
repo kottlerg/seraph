@@ -692,7 +692,7 @@ fn on_demand_bind_phase(caps: &Caps)
 
 /// The line devmgr logs when a driver dies before a bootstrap request it
 /// waits for (`serve_list_round` in `services/devmgr/src/spawn.rs`).
-const DIED_IN_BOOTSTRAP: &[u8] = b"driver died during its bootstrap";
+const DIED_IN_BOOTSTRAP: &[u8] = b"driver died in bootstrap";
 
 /// devmgr logged the death of the fixture that exits before its next
 /// bootstrap request, read from logd's history through `query`

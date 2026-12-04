@@ -541,8 +541,7 @@ fn handle_definition(
     }
 
     // Not registered by init → svcmgr launches it.
-    // log-lint: allow(sender-name) the shutdown case's LAUNCHING_MARKER (xtask/src/commands/test/shutdown/core_death.rs)
-    crate::log!("svcmgr: launching: {}", def.name);
+    crate::log!("launching {}", def.name);
 
     // Every launch is supervised, a `restart = never` one included, whose
     // death is observed and logged and never restarted (`handle_death`).
@@ -616,13 +615,11 @@ fn handle_definition(
 /// Log the death of a service launched from `def` before its bootstrap
 /// request. The line reaches the serial line through whichever logger serves
 /// the log endpoint: a dead log sink's first launch leaves init-logd serving
-/// it. The `shutdown` case's death boots match the line's `died during its
-/// bootstrap`.
+/// it. The `shutdown` case's death boots match the line's `died in bootstrap`.
 fn log_boot_death(def: &Definition, exit_reason: u64)
 {
-    // log-lint: allow(sender-name) the shutdown case's BOOT_DEATH_MARKER (xtask/src/commands/test/shutdown/core_death.rs)
     crate::log!(
-        warn: "svcmgr: {} died during its bootstrap (exit reason {exit_reason:#x})",
+        warn: "{} died in bootstrap, exit reason {exit_reason:#x}",
         def.name
     );
 }

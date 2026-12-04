@@ -790,7 +790,7 @@ pub fn handle_death(
         };
         if lines == DeathLines::Written
         {
-            crate::log!(warn: "{} died during its bootstrap", svc.name_str());
+            crate::log!(warn: "{} died in bootstrap", svc.name_str());
         }
         bootstrap_deaths = bootstrap_deaths.saturating_add(1);
         exit_reason = reason;
@@ -910,7 +910,7 @@ pub fn retry_memory_wait(
             svc.restart_count = svc.restart_count.saturating_add(1);
             if lines == DeathLines::Written
             {
-                crate::log!(warn: "{} died during its bootstrap", svc.name_str());
+                crate::log!(warn: "{} died in bootstrap", svc.name_str());
             }
             let tag = DeathTag {
                 slot,

@@ -1865,7 +1865,7 @@ mod tests
     #[test]
     fn console_lost_after_the_handover_classifies_fail()
     {
-        let log = "[46.520887] INFO   [svcmgr] svcmgr: launching: svctest\n\
+        let log = "[46.520887] INFO   [svcmgr] launching svctest\n\
                    [46.540540] INFO   [init-logd] handover complete; init-logd thread exiting\n\
                    [   47.331494] WARN   [kernel] USERSPACE FAULT: tid=2589005658 cpu=0 cause=store/AMO page fault (scause=0xf)\n\
                    [   47.332085] WARN   [kernel]   sepc=0x0000003133369ef0  stval=0x0000000000000000\n";

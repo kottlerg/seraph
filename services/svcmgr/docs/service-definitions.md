@@ -376,7 +376,7 @@ targets, with `restart` and `critical` behaving as for any other service. On a
 logd receives until then, and writes the death's lines once the new instance
 runs ([restart-protocol.md](restart-protocol.md#supervision-hierarchy)). The
 one exception is a first launch that dies before its bootstrap request, whose
-`died during its bootstrap` line svcmgr writes at once, since init-logd still
+`died in bootstrap` line svcmgr writes at once, since init-logd still
 receives on the endpoint then ([restart-protocol.md](restart-protocol.md#death-detection)).
 
 ```

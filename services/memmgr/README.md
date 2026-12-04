@@ -206,6 +206,8 @@ The full memmgr IPC specification is in
   (procmgr-only)
 - `MAKE_PRIVATE(badge, va, len) → reached` — give each page of a range of a process's attachments
   that maps its origin a copy of its own, for a debugger (procmgr-only)
+- `QUERY_RESIDENCY(badge, va, len) → stop, counts…` — count the pages of a range of a process's
+  address space by residency state, for a debugger, changing nothing (procmgr-only)
 - `CAPTURE_CHUNKS(badge, cursor, end, flags, offset, pages…) → cursor, written, need, descriptors`
   — describe a held target's regions, and write what memmgr holds of each into the Memory caps the
   request carries, for procmgr's `SNAPSHOT` (procmgr-only)

@@ -597,8 +597,8 @@ Per-process exclusion is a stripe: one of `STRIPES` (256) ticket locks
 (`free_pool::lock::Stripes`), picked by a mix of the key of the process a request acts for
 (`free_pool::lock::acted_for`). That is the child a procmgr label names by its memmgr badge in
 `data[0]` (`PROCESS_DIED`, `DELEGATE_ASPACE`, `MAKE_RESIDENT`, `MAKE_PRIVATE`,
-`CAPTURE_CHUNKS`, `MARK_NO_LEND`), and the caller's badge otherwise; a fault's badge names the
-faulting process.
+`CAPTURE_CHUNKS`, `MARK_NO_LEND`, `QUERY_RESIDENCY`), and the caller's badge otherwise; a fault's
+badge names the faulting process.
 A thread takes its request's stripe before G and holds it until the request's reply is settled:
 delivered, or its undo run (§ Receive loop, A reply not delivered). The order is stripe, then G; a
 thread holds at most one stripe and takes none while it holds G. So no other request acting for
@@ -1978,6 +1978,17 @@ memmgr's walk stopped, past the chunks on disk, so a swap service that is down o
 slot leaves their pages not present and the rest of the range resident. A lost chunk, and a chunk on
 disk with no swap service to ask, are passed over; a page of either stays not present
 ([Disk tier](#disk-tier)).
+
+**Residency counts.** A holder of the debug authority asks procmgr how a range of a process's pages
+lies across these states (`QUERY_RESIDENCY`, [`ipc-interface.md`](ipc-interface.md) § Label 39), and
+memmgr takes the request from procmgr alone: it counts the range's pages resident, evicting, raw,
+compressed, writing, on disk and lost, each page by its chunk's backed mask and state, and the pages
+that hold no data or lie in no region, and changes nothing. The walk is `MAKE_RESIDENT`'s with
+nothing restored: it visits only the chunks that have an entry, at most a bounded number per request
+([docs/limits.md](../../../docs/limits.md) § memmgr), and the reply says where it stopped, from
+which the reader asks again; each request's part is counted at one instant, a range counted over
+several requests is not. svctest's `memmgr_swap_raw` phase counts its fixture's chunks on disk this
+way.
 
 ---
 

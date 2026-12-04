@@ -1107,6 +1107,28 @@ pub const QUIESCE: u64 = 34;
 /// `CHECKPOINT`.
 pub const CHECKPOINT: u64 = 35;
 
+/// Count the pages of a range of a process's address space by residency
+/// state, for a debugger (`crate::memmgr_labels::QUERY_RESIDENCY`): memmgr
+/// reads its ledger and changes nothing, so no chunk changes state, no age is
+/// touched and no charge moves. Served only on a badge carrying
+/// [`DEBUG_AUTHORITY`]. `data[0]` is the target's process badge, `data[1]`
+/// the address and `data[2]` the length in bytes, both page-aligned, the
+/// length nonzero. Replies `SUCCESS` with memmgr's reply words: `data[0]`
+/// where memmgr stopped, which counts a bounded part of the range per
+/// request: the range's end when it is all counted, else the address to ask
+/// again from; and the words `crate::memmgr_labels::RESIDENCY_RESIDENT` to
+/// `crate::memmgr_labels::RESIDENCY_UNREGISTERED` the pages from `data[1]`
+/// to there in each state. Each request counts its part at one instant, so a
+/// range counted over several requests is not counted at one instant.
+/// `UNAUTHORIZED` without the authority; `INVALID_BADGE` when no live
+/// process carries the badge; `NOT_ATTACHABLE` for a process that declared
+/// itself undebuggable ([`DECLARE_NO_DEBUG`]), whose state no debugger may
+/// read; `INVALID_ARGUMENT` for an address or a length off a page, a zero
+/// length, or a range past the address space; `OUT_OF_MEMORY` when the call
+/// to memmgr failed. Specified in `services/procmgr/docs/ipc-interface.md`
+/// § Label 36: `QUERY_RESIDENCY`.
+pub const QUERY_RESIDENCY: u64 = 36;
+
 /// The most bytes a [`READ_VERIFIED`] file may hold, its trailer included:
 /// 32 KiB, room for a platform description table
 /// (`MAX_TABLE_BYTES`, 8 KiB) and the other policy-bearing configuration
@@ -1195,9 +1217,9 @@ pub fn read_verified_name(req: &crate::IpcMessage) -> Option<&[u8]>
 
 /// Badge bit on procmgr service caps that authorises
 /// [`REGISTER_CRASH_SERVICE`], [`ATTACH_PROCESS`], [`LIST_PROCESSES`],
-/// [`DETACH_PROCESS`], [`MAKE_RESIDENT`], [`MAKE_PRIVATE`] and [`SNAPSHOT`]. svcmgr mints it for
-/// a service whose definition sets `debug_authority = yes`; no other
-/// path mints it. Who holds it is in
+/// [`DETACH_PROCESS`], [`MAKE_RESIDENT`], [`MAKE_PRIVATE`], [`SNAPSHOT`] and
+/// [`QUERY_RESIDENCY`]. svcmgr mints it for a service whose definition sets
+/// `debug_authority = yes`; no other path mints it. Who holds it is in
 /// `services/procmgr/docs/ipc-interface.md` § `ATTACH_PROCESS`.
 pub const DEBUG_AUTHORITY: u64 = 1u64 << 60;
 const _: () = core::assert!(

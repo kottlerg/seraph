@@ -243,8 +243,9 @@ class, a disk included: a boot-bundle copy of a driver binds no device after the
 ([docs/driver-binding.md](../../../docs/driver-binding.md#declaration-bounds) § Declaration Bounds).
 It takes the next ordinal of its class, and a bound driver signals the class's watches.
 
-A hot-added function's `INTx` route is computed through the bridges of the records
-(`PciRecords::append`). On x86-64 no firmware programmed its Interrupt Line, so devmgr gives
+A hot-added function's `INTx` route is computed through the bridges of the current records each
+time its line is looked up (`firmware::pci_records::intx_route`). On x86-64 no firmware
+programmed its Interrupt Line, so devmgr gives
 it the line that the PIC-model `_PRT` table that routes it (`PRT_PIC_MODE`, which acpid reads
 before `_PIC(1)`) gives the pin and device number its interrupt reaches that table's bus with:
 the table of the nearest PCI-to-PCI bridge above it that has one, or its host bridge's

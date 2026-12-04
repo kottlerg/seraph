@@ -33,17 +33,23 @@
 //!   chunks still raw and on the one in flight mapping their frames back, and
 //!   the `SWAP_DONE` of the cancelled write freeing its slot;
 //! * with the hog holding the level at `LOW` until chunks are raw again and
-//!   then at `CRITICAL`, swapd writing at least [`WRITTEN_CHUNKS`] of them to
-//!   its partition; once the level is back at `NORMAL` and every other range
-//!   is resident, every page swapped one on disk, and the fixture reading every
-//!   page of its main region, each chunk on disk faulted, redirected to swapd,
-//!   and restored intact, and none left on disk;
+//!   then at `CRITICAL`, swapd writing at least [`WRITTEN_CHUNKS`] chunks of
+//!   the main region to its partition, which procmgr's `QUERY_RESIDENCY`
+//!   counts; once the level is back at `NORMAL` and every other range is
+//!   resident, at least those chunks of the main region on disk, every page on
+//!   disk one of them and every page swapped one on disk, and the fixture
+//!   reading every page of its main region, each chunk on disk faulted,
+//!   redirected to swapd, and restored intact, and none left on disk;
+//! * `QUERY_RESIDENCY` refused `UNAUTHORIZED` over svctest's procmgr cap,
+//!   which carries no debug authority, and `INVALID_BADGE` for the fixture
+//!   once it has exited;
 //! * and once the fixture is gone, the end of `memmgr_swap`, as
 //!   `memmgr_swap_client` requires it.
 
+use std::os::seraph::{current_ipc_buf, startup_info};
 use std::time::{Duration, Instant};
 
-use ipc::{memmgr_errors, procmgr_errors};
+use ipc::{IpcMessage, memmgr_errors, memmgr_labels, procmgr_errors, procmgr_labels};
 use syscall_abi::PAGE_SIZE;
 
 use super::swap::{
@@ -164,6 +170,55 @@ fn await_raw(hog: &mut Hog, thread: u64, ready: &Ready)
     }
 }
 
+/// One procmgr `QUERY_RESIDENCY` request over `cap` for `[va, end)` of
+/// `process`.
+fn query_residency(cap: u64, process: u64, va: u64, end: u64) -> IpcMessage
+{
+    let req = IpcMessage::builder(procmgr_labels::QUERY_RESIDENCY)
+        .word(0, process)
+        .word(1, va)
+        .word(2, end.saturating_sub(va))
+        .build();
+    // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
+    unsafe { ipc::ipc_call(cap, &req, current_ipc_buf()) }
+        .unwrap_or_else(|e| panic!("{PHASE}: QUERY_RESIDENCY: ipc_call failed ({e})"))
+}
+
+/// The pages of the fixture's main region on disk, by procmgr's
+/// `QUERY_RESIDENCY`, asked again from where each reply stopped until it
+/// reaches the region's end: memmgr counts a bounded part of a range per
+/// request. Each reply must count every page from where it was asked to where
+/// it stopped, in one state or another.
+fn main_on_disk(authority: u64, process: u64, ready: &Ready) -> u64
+{
+    let end = ready
+        .region
+        .saturating_add(ready.chunks.saturating_mul(CHUNK_LEN));
+    let mut at = ready.region;
+    let mut on_disk = 0u64;
+    while at < end
+    {
+        let reply = query_residency(authority, process, at, end);
+        assert_eq!(
+            reply.label,
+            procmgr_errors::SUCCESS,
+            "{PHASE}: QUERY_RESIDENCY of the fixture's main region from {at:#x} replied {:#x}",
+            reply.label
+        );
+        let stop = reply.word(memmgr_labels::RESIDENCY_STOP);
+        let counted = (memmgr_labels::RESIDENCY_RESIDENT..memmgr_labels::RESIDENCY_WORDS)
+            .fold(0u64, |sum, w| sum.saturating_add(reply.word(w)));
+        assert!(
+            stop > at && stop <= end && counted == stop.saturating_sub(at) / PAGE_SIZE,
+            "{PHASE}: QUERY_RESIDENCY from {at:#x} to {end:#x} stopped at {stop:#x}, counting \
+             {counted} pages"
+        );
+        on_disk = on_disk.saturating_add(reply.word(memmgr_labels::RESIDENCY_ON_DISK));
+        at = stop;
+    }
+    on_disk
+}
+
 /// Wait until no write is in flight, every slot taken of the `free0` free at
 /// the start holding a chunk on disk, within [`WRITE_BOUND`].
 fn await_writes_ended(free0: u64)
@@ -189,7 +244,8 @@ fn await_writes_ended(free0: u64)
 
 /// swapd's write-out of raw chunks and the fault path back (see the module
 /// documentation), with `free0` slots free and nothing on disk at its start.
-/// Returns the chunks on disk once the level is back at `NORMAL`.
+/// Returns the chunks of the main region on disk once the level is back at
+/// `NORMAL` and every other range is resident.
 fn written_by_swapd(
     authority: u64,
     hog: &mut Hog,
@@ -203,14 +259,21 @@ fn written_by_swapd(
     hog.fill_to_low();
     await_raw(hog, thread, ready);
     let _ = hog.fill_to_floor();
+    // swapd writes any process's chunks: the wait counts the main region's.
+    let awaited = WRITTEN_CHUNKS.saturating_mul(CHUNK_PAGES);
     let start = Instant::now();
-    while pool().on_disk < WRITTEN_CHUNKS * CHUNK_LEN
+    loop
     {
+        let on_disk = main_on_disk(authority, process, ready);
+        if on_disk >= awaited
+        {
+            break;
+        }
         assert!(
             start.elapsed() < WRITE_BOUND,
-            "{PHASE}: {} bytes on disk {WRITE_BOUND:?} into CRITICAL, {} awaited",
-            pool().on_disk,
-            WRITTEN_CHUNKS * CHUNK_LEN
+            "{PHASE}: {on_disk} pages of the fixture's main region on disk {WRITE_BOUND:?} into \
+             CRITICAL, {awaited} awaited, {} bytes on disk in all",
+            pool().on_disk
         );
         std::thread::sleep(HOG_TICK);
     }
@@ -222,13 +285,30 @@ fn written_by_swapd(
     let _ = isolate(authority, process, ready, fixture);
     await_writes_ended(free0);
     let status = pool();
+    let main = main_on_disk(authority, process, ready);
     assert!(
-        status.on_disk >= CHUNK_LEN && status.swapped == status.on_disk && status.store == 0,
-        "{PHASE}: {} bytes on disk, {} swapped and {} in the store once isolated: every \
-         chunk of noise swapped is one written raw",
+        main >= awaited
+            && status.on_disk == main.saturating_mul(PAGE_SIZE)
+            && status.swapped == status.on_disk
+            && status.store == 0,
+        "{PHASE}: {main} pages of the fixture's main region on disk of the {awaited} awaited, \
+         and {} bytes on disk, {} swapped and {} in the store once isolated: every page on \
+         disk is one of the main region's, and every chunk of noise swapped one written raw",
         status.on_disk,
         status.swapped,
         status.store
+    );
+    let unauthorized = query_residency(
+        startup_info().procmgr_endpoint,
+        process,
+        ready.region,
+        ready.region.saturating_add(CHUNK_LEN),
+    );
+    assert_eq!(
+        unauthorized.label,
+        procmgr_errors::UNAUTHORIZED,
+        "{PHASE}: QUERY_RESIDENCY without the debug authority replied {:#x}",
+        unauthorized.label
     );
     fixture.send("verify");
     let verdict = fixture.line(None, "verify");
@@ -242,7 +322,7 @@ fn written_by_swapd(
         (0, free0),
         "{PHASE}: pages on disk and free slots after the fixture read every page"
     );
-    status.on_disk / CHUNK_LEN
+    main / CHUNK_PAGES
 }
 
 /// The phase (see the module documentation).
@@ -409,6 +489,18 @@ fn swap_raw_phase(caps: &Caps)
     fixture.send("exit");
     let status = fixture.exit_status();
     assert!(status.success(), "{PHASE}: the fixture exited {status:?}");
+    let gone = query_residency(
+        authority,
+        process,
+        ready.region,
+        ready.region.saturating_add(CHUNK_LEN),
+    );
+    assert_eq!(
+        gone.label,
+        procmgr_errors::INVALID_BADGE,
+        "{PHASE}: QUERY_RESIDENCY of the fixture once it exited replied {:#x}",
+        gone.label
+    );
     buf.release();
     let end = settle_resident(authority, PHASE, Some(&baseline));
     std::os::seraph::log!(

@@ -42,9 +42,9 @@ handle only, and refused on any other cap with `UNAUTHORIZED` (§ Label 25, § P
 in § Crash Endpoint and Debug Authority, label 25 in § Label 25: `BIND_DEATH_OBSERVER`, labels 27–29
 in § Process Tree, label 30 in § Label 30: `MAKE_RESIDENT`, label 31 in § Label 31: `READ_VERIFIED`,
 label 32 in § Label 32: `MAKE_PRIVATE`, label 33 in § Label 33: `SNAPSHOT`, label 34 in § Label 34:
-`QUIESCE`, and label 35 in § Label 35: `CHECKPOINT`. Labels 4–7 and 10 are unassigned; procmgr
-replies `UNKNOWN_OPCODE` (`0xFFFF`) to them and to any other unknown opcode, and deletes the caps
-such a request carried (see § Capability Transfer).
+`QUIESCE`, label 35 in § Label 35: `CHECKPOINT`, and label 36 in § Label 36: `QUERY_RESIDENCY`.
+Labels 4–7 and 10 are unassigned; procmgr replies `UNKNOWN_OPCODE` (`0xFFFF`) to them and to any
+other unknown opcode, and deletes the caps such a request carried (see § Capability Transfer).
 
 Memory-cap allocation is owned by memmgr, not procmgr, per
 [docs/process-lifecycle.md](../../../docs/process-lifecycle.md)
@@ -1107,10 +1107,10 @@ has with no handler bound, and the kernel's decline line for a forwarded fault i
 pager's own decline printed. The decliner shares nothing with procmgr's request workers but a wake
 notification, so a receive on the endpoint never waits behind a request.
 
-Labels 19–21, 23, 24, 30, 32 and 33 are the **debug authority**, label 22 the **thread registry**
-it reads, and label 26 the **core-path declaration** its `ATTACH_PROCESS` reply reports.
+Labels 19–21, 23, 24, 30, 32, 33 and 36 are the **debug authority**, label 22 the **thread
+registry** it reads, and label 26 the **core-path declaration** its `ATTACH_PROCESS` reply reports.
 `REGISTER_CRASH_SERVICE`, `ATTACH_PROCESS`, `LIST_PROCESSES`, `DETACH_PROCESS`, `MAKE_RESIDENT`,
-`MAKE_PRIVATE` and `SNAPSHOT` are served only on a badge carrying
+`MAKE_PRIVATE`, `SNAPSHOT` and `QUERY_RESIDENCY` are served only on a badge carrying
 `procmgr_labels::DEBUG_AUTHORITY`, which svcmgr mints, from the un-badged procmgr source init endows
 it, for a service whose definition sets `debug_authority = yes`
 ([`.svc` Service Definitions](../../svcmgr/docs/service-definitions.md)); no other path mints it,
@@ -1819,6 +1819,40 @@ mark. svctest's `procmgr_checkpoint` phase checkpoints a quiesced child and read
 section back, and checks the refusals of a child at no point, after its point ended and after a
 point that timed out, without an account, on a cap that is no process handle, and of a pinned
 child's `QUIESCE`.
+
+### Label 36: `QUERY_RESIDENCY`
+
+| Field | Meaning |
+|---|---|
+| label | `procmgr_labels::QUERY_RESIDENCY` (36) |
+| caller's cap badge | MUST carry `DEBUG_AUTHORITY` |
+| `data[0]` | The target's process badge |
+| `data[1]` | The first address of the range, page-aligned |
+| `data[2]` | The range's length in bytes, a nonzero multiple of the page size |
+| caps | none; procmgr deletes any cap the message carried |
+
+A debugger or a test that must know where a process's pages are asks here how a range of them lies
+across memmgr's residency states: resident, being evicted, held raw or compressed, being written to
+a swap slot, on disk, lost, holding no data, or in no region
+([services/memmgr/docs/memory-pool.md](../../memmgr/docs/memory-pool.md#eviction) § Eviction).
+procmgr finds the target under the table lock and, after it, sends memmgr its `QUERY_RESIDENCY` with
+the target's memmgr badge
+([services/memmgr/docs/ipc-interface.md](../../memmgr/docs/ipc-interface.md) § Label 39), which
+counts the range's pages by state, a bounded part of the range per request, and changes nothing. A
+process that declared itself undebuggable (Label 21) is refused: the counts read its layout and
+which of its pages went cold, which it withheld from every debugger.
+
+Replies `SUCCESS` with memmgr's reply words unchanged: `data[0]` the address memmgr stopped at, the
+range's end when the whole range is counted, else the address the caller asks again from, with the
+rest of the range; and `data[1]` to `data[9]` the pages from the range's start to there in each
+state, as memmgr's § Label 39 lists them (`memmgr_labels::RESIDENCY_*`). Each request's part is
+counted at one instant; a range counted over several requests is not counted at one instant.
+Refusals, in order: `UNAUTHORIZED` without the authority; `INVALID_BADGE` when no live process
+carries the badge; `NOT_ATTACHABLE` for a process that declared itself undebuggable; then memmgr's:
+`INVALID_ARGUMENT` for an address or a length off a page, a zero length, or a range past the address
+space; and `OUT_OF_MEMORY` when the call to memmgr failed. svctest's `memmgr_swap_raw` phase counts
+the pages of its fixture's main region on disk this way, and checks the refusals without the
+authority and for an exited process.
 
 ### Snapshot object layout
 

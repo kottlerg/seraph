@@ -1208,7 +1208,9 @@ fn pressure_member(deaths: &death_set::DeathSet) -> u64
 /// Create the Notification the log sink signals once its console writers are
 /// open and add it to the main wait set under [`WS_BADGE_SINK_OPEN`], and
 /// return it; `0`, logged, when it cannot be made or added. Without it no
-/// serial client waits for the log sink (`svcmgr_defs::serial_clients`).
+/// serial client waits for the log sink (`svcmgr_defs::serial_clients`), and
+/// the kill of a hung log sink bounds its round alone
+/// (`svcmgr_defs::sink_watch::SinkStart::without_steps`).
 fn sink_open_member(deaths: &death_set::DeathSet) -> u64
 {
     let Some(notification) =

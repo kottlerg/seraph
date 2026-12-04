@@ -92,8 +92,12 @@ direct console paths remain as fallbacks for the life of the system.
    hung between its owner thread's start and its writers' open, when procmgr then does not answer
    or refuses the destroy: svcmgr prints the kill's lines on the serial driver, since the handover
    may already have released init-logd, and when the hang lies inside the handover they can land
-   inside init-logd's last lines. When the print reaches no serial driver, so that no byte of it is
-   written, svcmgr logs the lines instead, for init-logd to write when it still serves
+   inside init-logd's last lines. svcmgr's prints can land there too after a real-logd instance
+   reached its owner thread's start and died before init-logd acknowledged its release: svcmgr
+   then counts init-logd as possibly released and prints the next instance's lines at its kill,
+   at its death before its gate, or when the log sink ends down, while init-logd still writes.
+   When the print reaches no serial driver, so that no byte of it is written, svcmgr logs the
+   lines instead, for init-logd to write when it still serves
    ([svcmgr restart protocol](../services/svcmgr/docs/restart-protocol.md#hung-log-sink) § Hung log
    sink).
 

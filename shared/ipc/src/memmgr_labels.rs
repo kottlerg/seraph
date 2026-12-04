@@ -976,6 +976,59 @@ pub const MARK_CHECKPOINT: u64 = 37;
 /// `services/memmgr/docs/ipc-interface.md` § Label 38: `MARK_NO_LEND`.
 pub const MARK_NO_LEND: u64 = 38;
 
+/// procmgr only: count the pages of a range of a process's address space by
+/// residency state, for a debugger (`procmgr_labels::QUERY_RESIDENCY`),
+/// changing nothing: no chunk changes state, no age is touched and no charge
+/// moves.
+///
+/// Wire format:
+/// * `data[0]` — the process's memmgr badge (from its `REGISTER_PROCESS`
+///   reply).
+/// * `data[1]` — `va`, page-aligned.
+/// * `data[2]` — `len_bytes`, a nonzero multiple of the page size.
+///
+/// memmgr walks a bounded number of regions and chunks per request, each
+/// request's part counted at one instant under its ledger lock, so a range
+/// counted over several requests is not counted at one instant.
+///
+/// Reply: `memmgr_errors::SUCCESS` with word [`RESIDENCY_STOP`] where
+/// memmgr stopped: `va + len_bytes` when the whole range is counted, else
+/// the address to send the request again from; and the words
+/// [`RESIDENCY_RESIDENT`] to [`RESIDENCY_UNREGISTERED`] the pages from `va`
+/// to there in each state, which sum to those pages; `UNAUTHORIZED` (caller
+/// is not procmgr); or `INVALID_ARGUMENT` (unknown badge, a `va` or length
+/// off a page, a zero length, or a range past the address space). Specified
+/// in `services/memmgr/docs/ipc-interface.md` § Label 39: `QUERY_RESIDENCY`.
+pub const QUERY_RESIDENCY: u64 = 39;
+/// [`QUERY_RESIDENCY`] reply word: where the count stopped.
+pub const RESIDENCY_STOP: usize = 0;
+/// [`QUERY_RESIDENCY`] reply word: pages mapped on runs of the process's
+/// own, a chunk being restored included.
+pub const RESIDENCY_RESIDENT: usize = 1;
+/// [`QUERY_RESIDENCY`] reply word: pages of a chunk whose eviction is in
+/// flight.
+pub const RESIDENCY_EVICTING: usize = 2;
+/// [`QUERY_RESIDENCY`] reply word: pages held raw, waiting for a swap slot.
+pub const RESIDENCY_RAW: usize = 3;
+/// [`QUERY_RESIDENCY`] reply word: pages held compressed in memmgr's store.
+pub const RESIDENCY_COMPRESSED: usize = 4;
+/// [`QUERY_RESIDENCY`] reply word: pages the swap service is writing to a
+/// swap slot.
+pub const RESIDENCY_WRITING: usize = 5;
+/// [`QUERY_RESIDENCY`] reply word: pages held only in a swap slot.
+pub const RESIDENCY_ON_DISK: usize = 6;
+/// [`QUERY_RESIDENCY`] reply word: pages whose bytes failed authentication
+/// when read back from their swap slot.
+pub const RESIDENCY_LOST: usize = 7;
+/// [`QUERY_RESIDENCY`] reply word: pages of a registered region that hold
+/// no data of the process's own: no fault backed them, or, in a memory-object
+/// attachment, no write copied them.
+pub const RESIDENCY_UNBACKED: usize = 8;
+/// [`QUERY_RESIDENCY`] reply word: pages in no registered region.
+pub const RESIDENCY_UNREGISTERED: usize = 9;
+/// Words of a [`QUERY_RESIDENCY`] reply.
+pub const RESIDENCY_WORDS: usize = 10;
+
 /// Whether `opcode` is an object label, served only over an object handle
 /// ([`OBJECT_HANDLE_TAG`]): [`OBJECT_RELEASE`] alone. The labels that
 /// answer about an object (`OBJECT_READ`, `FILL_REGION`) take its handle

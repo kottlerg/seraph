@@ -8,8 +8,9 @@
 //! budget nodes processes are charged to, the chunk table of each demand
 //! region, the commitment bounds of a committed region, the memory-pressure
 //! levels, the demand-region interval arithmetic and protection check, the
-//! chunks a `FILL_REGION` request names, and the leaf-table windows memmgr
-//! makes a map in.
+//! chunks a `FILL_REGION` request names, the pages of a range in each
+//! residency state a `QUERY_RESIDENCY` request counts, and the leaf-table
+//! windows memmgr makes a map in.
 //!
 //! The crate performs no IPC and issues no syscalls. Storage arrives through
 //! the [`SlotStore`] and [`WordStore`] traits (mapped pool pages in memmgr, a
@@ -41,6 +42,7 @@ pub mod pool;
 pub mod pressure;
 #[cfg(test)]
 mod reserve_model;
+pub mod residency;
 pub mod short_draw;
 pub mod store;
 
@@ -76,6 +78,7 @@ pub use pressure::{
     PRESSURE_BAND_DIVISOR, PRESSURE_LOW_DIVISOR, PressureBits, PressureLevel, PressureSignal,
     PressureState, band, normal_room, pressure_level,
 };
+pub use residency::{RESIDENCY_VISITS, Residency};
 pub use short_draw::{SHORT_DRAW_PROTECTED, ShortDraw};
 
 use syscall_abi::{FAULT_ACCESS_EXEC, FAULT_ACCESS_WRITE, MAP_EXECUTABLE, MAP_WRITABLE, PAGE_SIZE};

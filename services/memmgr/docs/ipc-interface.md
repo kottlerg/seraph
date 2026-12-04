@@ -36,8 +36,9 @@ Two privilege classes:
 
 - **Procmgr-only** labels (`REGISTER_PROCESS`, `PROCESS_DIED`,
   `DONATE_MEMORY_CAPS`, `DELEGATE_ASPACE`, `MAKE_RESIDENT`,
-  `MAKE_PRIVATE`, `CAPTURE_CHUNKS`, `MARK_CHECKPOINT`, `MARK_NO_LEND`) are callable only
-  over the cap that init transfers to procmgr at procmgr's bootstrap round. memmgr
+  `MAKE_PRIVATE`, `CAPTURE_CHUNKS`, `MARK_CHECKPOINT`, `MARK_NO_LEND`,
+  `QUERY_RESIDENCY`) are callable only over the cap that init transfers to procmgr at procmgr's
+  bootstrap round. memmgr
   identifies this cap by badge and rejects procmgr-only calls received over
   any other badged cap, replying `UNAUTHORIZED`.
 - **Universal** labels (`REQUEST_MEMORY_CAPS`, `RELEASE_MEMORY_CAPS`,
@@ -1974,6 +1975,63 @@ is short, a decline only the crash service holds ([`memory-pool.md`](memory-pool
 | Code | Name | Meaning |
 |---|---|---|
 | 4 | `INVALID_ARGUMENT` | The badge names no process |
+| 5 | `UNAUTHORIZED` | The caller is not procmgr |
+
+### Label 39: `QUERY_RESIDENCY`
+
+Count the pages of a range of a process's address space by residency state, for a debugger or a test
+that must know where a process's pages are ([`memory-pool.md`](memory-pool.md#eviction) § Eviction,
+and § Disk tier). memmgr reads the process's regions and their chunk tables and changes nothing: no
+chunk changes state, no age is touched, no restore is begun and no charge moves. The reply carries
+counts and one address, which lies in the range the sender named. Privilege: procmgr only, which
+sends it for a holder of its debug authority (`services/procmgr/docs/ipc-interface.md` § Label 36:
+`QUERY_RESIDENCY`).
+
+**Request:**
+
+| Field | Value |
+|---|---|
+| label | 39 |
+| data[0] | the process's memmgr badge (from its `REGISTER_PROCESS` reply) |
+| data[1] | `va`, page-aligned |
+| data[2] | `len_bytes`, a nonzero multiple of the page size |
+
+memmgr counts under the ledger lock, taken exclusively after the process's stripe
+([`memory-pool.md`](memory-pool.md#concurrency) § Concurrency), so the part of the range one request
+counts is counted at one instant. It walks the process's regions in address order and, in each, only
+the chunks that have an entry, counting the pages between them by arithmetic, and stops after
+`RESIDENCY_VISITS` (64) regions and chunks with an entry visited
+([docs/limits.md](../../../docs/limits.md) § memmgr), so a request holds the lock no longer than a
+`MAKE_RESIDENT` that finds nothing to restore. A range past that bound is counted over several
+requests, each from where the one before stopped: the parts are disjoint, so no page is counted
+twice, but a range counted over several requests is not counted at one instant, and a chunk can
+change state between two of them. A process with no delegated address space is counted as any other.
+
+**Reply (success):**
+
+| Field | Value |
+|---|---|
+| label | 0 |
+| data[0] | where memmgr stopped: `va + len_bytes` when the whole range is counted, else the address to send the request again from, with the rest of the range |
+| data[1] | pages resident: mapped in the process on runs of its own, a chunk being restored included |
+| data[2] | pages of a chunk whose eviction is in flight |
+| data[3] | pages held raw, waiting for a swap slot |
+| data[4] | pages held compressed in the store |
+| data[5] | pages the swap service is writing to a swap slot, compressed or raw |
+| data[6] | pages held only in a swap slot |
+| data[7] | pages lost: their bytes failed authentication when read back |
+| data[8] | pages of a registered region that hold no data of the process's own: no fault backed them, or, in a memory-object attachment, no write copied them |
+| data[9] | pages in no registered region |
+
+A page of a chunk is counted in the chunk's state when the chunk's backed mask names it, and in
+`data[8]` otherwise. Words 1 to 9 sum to the pages from `va` to `data[0]`.
+`memmgr_labels::RESIDENCY_STOP` to `memmgr_labels::RESIDENCY_UNREGISTERED` name the words.
+
+**Error codes:**
+
+| Code | Name | Meaning |
+|---|---|---|
+| 4 | `INVALID_ARGUMENT` | Unknown badge, a `va` or a length off a page, a zero length, or a range past the address space |
 | 5 | `UNAUTHORIZED` | The caller is not procmgr |
 
 ### Kernel-origin fault message (`FAULT_LABEL`)

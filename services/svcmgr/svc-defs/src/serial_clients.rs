@@ -45,7 +45,10 @@ pub(crate) const HANDOVER_ATTEMPTS_MS: u64 =
 ///
 /// The same bound times svcmgr's report of a restarted log-sink instance with
 /// no handover source whose gate is still closed (`crate::sink_watch`), where
-/// the handover the derivation above counts is not made: past it svcmgr prints
+/// the handover the derivation above counts is not made, and, when svcmgr
+/// holds no open Notification, of any instance that may have no receiver
+/// before its gate, whose handover the bound covers as it does the serial
+/// clients' wait (`SinkStart::without_steps`): past it svcmgr prints
 /// a `log sink not open` line and the death's held lines on the serial driver.
 /// svcmgr holds those lines until it reads the instance's gate bit
 /// (`crate::held_lines::SinkHeld`), so a gate that opens before the report

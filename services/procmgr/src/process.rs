@@ -4354,6 +4354,47 @@ pub fn make_private(
     }
 }
 
+/// Have memmgr count the pages of the range `[va, va + len)` of the process
+/// its badge `memmgr_badge` names by residency state
+/// (`memmgr_labels::QUERY_RESIDENCY`), and return the reply code with, on
+/// `SUCCESS`, memmgr's reply words: where it stopped, the range's end when
+/// it is all counted, else the address to ask again from, memmgr bounding the
+/// walk of one request; and the pages counted in each state. The code is
+/// `INVALID_ARGUMENT` for a range memmgr refuses, and `OUT_OF_MEMORY` when
+/// the call failed.
+pub fn query_residency(
+    memmgr_ep: u64,
+    memmgr_badge: u64,
+    va: u64,
+    len: u64,
+    ipc_buf: *mut u64,
+) -> (u64, [u64; memmgr_labels::RESIDENCY_WORDS])
+{
+    let msg = IpcMessage::builder(memmgr_labels::QUERY_RESIDENCY)
+        .word(0, memmgr_badge)
+        .word(1, va)
+        .word(2, len)
+        .build();
+    let mut words = [0; memmgr_labels::RESIDENCY_WORDS];
+    // SAFETY: ipc_buf is the registered IPC buffer page.
+    match unsafe { ipc::ipc_call(memmgr_ep, &msg, ipc_buf) }
+    {
+        Ok(reply) if reply.label == memmgr_errors::SUCCESS =>
+        {
+            for (i, word) in words.iter_mut().enumerate()
+            {
+                *word = reply.word(i);
+            }
+            (procmgr_errors::SUCCESS, words)
+        }
+        Ok(reply) if reply.label == memmgr_errors::INVALID_ARGUMENT =>
+        {
+            (procmgr_errors::INVALID_ARGUMENT, words)
+        }
+        _ => (procmgr_errors::OUT_OF_MEMORY, words),
+    }
+}
+
 /// Notify memmgr that a process died. Memmgr returns every memory cap attributed
 /// to the process badge to the free pool. Idempotent on memmgr's side.
 fn notify_memmgr_died(memmgr_ep: u64, memmgr_badge: u64, ipc_buf: *mut u64)

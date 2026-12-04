@@ -1532,6 +1532,12 @@ value_enum! {
         /// The death of a memmgr receive thread other than the main one, in an
         /// allocation.
         Memmgr,
+        /// A memmgr thread wedged in a loop with no exit under its ledger
+        /// lock, which its run limit ends.
+        MemmgrLoop,
+        /// memmgr's ledger lock deadlocked, which the run limit of a thread
+        /// that spins on it ends.
+        MemmgrDeadlock,
         /// The death of a procmgr request worker, in a create.
         Procmgr,
         /// The death of procmgr's reaper thread, in a reap.

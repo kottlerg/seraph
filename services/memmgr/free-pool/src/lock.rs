@@ -191,6 +191,12 @@ fn bump(count: &AtomicU64, by: u64)
 }
 
 /// A FIFO spin lock with no data of its own.
+///
+/// `repr(C)` with `next` first, so `next` lies at the lock's own address:
+/// the `shutdown` case's `memmgr-deadlock` cause draws a ticket no taker
+/// holds by adding one to it from the host, through QEMU's gdbstub, at the
+/// address of memmgr's ledger lock (`xtask/src/commands/test/shutdown/core_death.rs`).
+#[repr(C)]
 pub struct TicketLock
 {
     /// The ticket the next taker draws.
@@ -323,6 +329,10 @@ impl Default for ReaderSlot
 /// ([`Self::install_readers`]), so every exclusive taker served after reads
 /// them; until then no shared take is made and the lock takes exclusive
 /// holds alone.
+///
+/// `repr(C)` with the exclusive side's [`TicketLock`] first, so its ticket
+/// dispenser lies at the lock's own address (as [`TicketLock`] says).
+#[repr(C)]
 pub struct SpinRwLock<T>
 {
     writer: TicketLock,
@@ -702,6 +712,12 @@ impl Default for Stripes
 }
 
 const _: () = assert!(STRIPES.is_power_of_two() && STRIPES > 1 && STRIPES < (1 << 32));
+
+// The ticket dispenser of a [`SpinRwLock`]'s exclusive side lies at the
+// lock's own address, which the host's deadlock cause writes ([`TicketLock`]).
+const _: () = assert!(core::mem::offset_of!(TicketLock, next) == 0);
+const _: () = assert!(core::mem::offset_of!(SpinRwLock<u64>, writer) == 0);
+const _: () = assert!(core::mem::size_of::<AtomicU32>() == 4);
 
 /// The shift that leaves a mixed key's top bits, the stripe's index.
 const STRIPE_SHIFT: u32 = u64::BITS - STRIPES.trailing_zeros();
@@ -1210,6 +1226,97 @@ mod tests
         assert!(s.try_lock(other).is_some());
         drop(held);
         assert!(s.try_lock(7).is_some());
+    }
+
+    // Defect caught: a grant zeroed with G released that its requester's
+    // death reaches mid-zero, through a death keyed to another stripe than the
+    // requester's own requests or taken under G alone, so the death reclaims
+    // frames still being zeroed; or a reply built before the zero ends. The
+    // model follows `handle_request_memory_caps`
+    // (services/memmgr/docs/memory-pool.md § Concurrency, A grant's zero):
+    // record under G, release G and zero under the stripe alone, then reply.
+    #[test]
+    fn a_requesters_death_waits_for_its_grant_zeroed_with_g_released()
+    {
+        const PROCMGR: u64 = 7;
+        const REQUESTER: u64 = 42;
+        /// The requester's grant on the ledger: recorded, and zeroed.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct GrantState
+        {
+            recorded: bool,
+            zeroed: bool,
+        }
+        let ledger = Arc::new(SpinRwLock::new(GrantState {
+            recorded: false,
+            zeroed: false,
+        }));
+        let stripes = Arc::new(Stripes::new());
+        let zeroing = Arc::new(AtomicBool::new(false));
+        let zero_bytes = Arc::new(AtomicU32::new(1));
+
+        let request = {
+            let (ledger, stripes, zeroing, zero_bytes) = (
+                Arc::clone(&ledger),
+                Arc::clone(&stripes),
+                Arc::clone(&zeroing),
+                Arc::clone(&zero_bytes),
+            );
+            thread::spawn(move || {
+                let _stripe = stripes.lock(acted_for(REQUESTER, PROCMGR, None));
+                let mut g = ledger.write();
+                g.recorded = true;
+                g.unlocked(|| {
+                    zeroing.store(true, Ordering::SeqCst);
+                    // The death below is waiting to take the stripe by now,
+                    // or will be: give it every chance to cut in.
+                    thread::sleep(std::time::Duration::from_millis(50));
+                    zero_bytes.store(0, Ordering::SeqCst);
+                });
+                g.zeroed = true;
+                // The reply: the requester sees the frames only now.
+                *g
+            })
+        };
+        while !zeroing.load(Ordering::SeqCst)
+        {
+            spin_loop();
+        }
+        // procmgr's PROCESS_DIED for the requester, which names it.
+        let death = {
+            let (ledger, stripes, zero_bytes) = (
+                Arc::clone(&ledger),
+                Arc::clone(&stripes),
+                Arc::clone(&zero_bytes),
+            );
+            thread::spawn(move || {
+                let _stripe = stripes.lock(acted_for(PROCMGR, PROCMGR, Some(REQUESTER)));
+                let mut g = ledger.write();
+                let seen = *g;
+                // Its teardown returns the frames to the pool.
+                g.recorded = false;
+                (seen, zero_bytes.load(Ordering::SeqCst))
+            })
+        };
+        let replied = request.join().unwrap();
+        let (seen, bytes) = death.join().unwrap();
+        assert_eq!(
+            replied,
+            GrantState {
+                recorded: true,
+                zeroed: true
+            }
+        );
+        assert_eq!(
+            (seen, bytes),
+            (
+                GrantState {
+                    recorded: true,
+                    zeroed: true
+                },
+                0
+            )
+        );
     }
 
     #[test]

@@ -259,6 +259,14 @@ and when those fall short while the pool's free pages still cover
 with `want_pages` and request the remainder (see
 [`memory-pool.md`](memory-pool.md) §"Allocation").
 
+One reply grants at most `GRANT_REPLY_PAGES`, 2^18 pages (1 GiB): a
+best-effort request for more is served as one for 2^18 pages, a partial grant
+the caller completes as above, and a `REQUIRE_CONTIGUOUS` request for more
+fails `OUT_OF_MEMORY_CONTIGUOUS`. The bound is on memmgr's zero of the grant
+before the reply ([`memory-pool.md`](memory-pool.md#concurrency)
+§ Concurrency, A grant's zero; [docs/limits.md](../../../docs/limits.md#memmgr)
+§ memmgr).
+
 The `region_id_for_cap_i` field is the name `RELEASE_MEMORY_CAPS` takes
 for the i-th returned cap's run. It is a per-process sequence number from 1:
 memmgr gives each grant to a process the next id of that process's record and
@@ -306,7 +314,7 @@ charge. The charge stays on the node when the node's handle state goes
 
 | Code | Name | Meaning |
 |---|---|---|
-| 1 | `OUT_OF_MEMORY_CONTIGUOUS` | `REQUIRE_CONTIGUOUS` set; no run satisfies, or the grant, charged to a node outside the system reserve, would take the growth floor |
+| 1 | `OUT_OF_MEMORY_CONTIGUOUS` | `REQUIRE_CONTIGUOUS` set; `want_pages` is over `GRANT_REPLY_PAGES`, no run satisfies, or the grant, charged to a node outside the system reserve, would take the growth floor |
 | 2 | `OUT_OF_MEMORY_BEST_EFFORT` | Best-effort: the pool's free pages do not cover `want_pages`, no run could be taken, the grant, charged to a node outside the system reserve, would take the growth floor, or deriving the caller's copy failed |
 | 3 | `QUOTA` | Tracking-metadata arena could not grow (system RAM exhausted), the kernel's zero of a selected run failed ([`memory-pool.md`](memory-pool.md#frame-contents) § Frame contents), or the caller's region-id sequence is spent (unreachable: 2^64 − 1 grants) |
 | 4 | `INVALID_ARGUMENT` | `want_pages == 0`, `flags` reserved bits set, badge unknown, or, with `REQUEST_CHARGE_NODE`, `cap[0]` missing, not a node handle, or naming no handle state |

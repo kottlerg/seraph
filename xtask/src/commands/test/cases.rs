@@ -274,11 +274,11 @@ pub fn case(case: TestCase) -> Case
         },
         // One boot per cause the architecture has.
         TestCase::Shutdown => Case {
-            arches: &[(Arch::X86_64, 9), (Arch::Riscv64, 8)],
+            arches: &[(Arch::X86_64, 11), (Arch::Riscv64, 10)],
             bundle: Harness::Init,
             cell: Cell::Ci(Tester::Usertest),
             options: &[CaseOption::Cause],
-            weight: Some(135),
+            weight: Some(175),
             run: shutdown::run,
         },
         // The echo fixture's boot, then the GDB stub's.

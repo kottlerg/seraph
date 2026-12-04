@@ -3,13 +3,16 @@
 
 // xtask/src/breakpoint_kill.rs
 
-//! The kill of a guest process from outside the guest at a hardware
-//! breakpoint, through QEMU's gdbstub: the CPU that runs a function of the
-//! process's binary is moved to program counter 0, an address no process
-//! maps, so the process takes a fault no handler resolves. The `shutdown`
-//! case's death boots kill memmgr and procmgr so, and the `debug-port` case's
-//! boots the debug port's driver, which declares itself undebuggable and so is
-//! out of every in-guest debugger's reach.
+//! The kill or the wedge of a guest process from outside the guest at a
+//! hardware breakpoint, through QEMU's gdbstub: the CPU that runs a function
+//! of the process's binary is stopped there and acted on ([`Act`]). A kill
+//! moves it to program counter 0, an address no process maps, so the process
+//! takes a fault no handler resolves: the `shutdown` case's death boots kill
+//! memmgr and procmgr so, and the `debug-port` case's boots the debug port's
+//! driver, which declares itself undebuggable and so is out of every in-guest
+//! debugger's reach. A wedge leaves the process alive and serving nothing: the
+//! `shutdown` case's `memmgr-loop` and `memmgr-deadlock` causes wedge memmgr
+//! so.
 
 use std::path::Path;
 use std::thread;
@@ -21,7 +24,7 @@ use crate::arch::Arch;
 use crate::context::Context;
 use crate::debug_stub;
 use crate::error::{Context as _, Result, bail};
-use crate::qemu_gdb::{Stub, field_hex, function_path, le_hex, stop_thread};
+use crate::qemu_gdb::{Stub, field_hex, function_path, le_hex, spin_instruction, stop_thread};
 use crate::symbolize::store::Store;
 
 /// Budget for one reply of QEMU's gdbstub, and for the breakpoint's hit.
@@ -70,6 +73,26 @@ impl Take
     }
 }
 
+/// What the host does to the CPU it stops in the target's code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Act
+{
+    /// Move its program counter to 0: a kill.
+    Kill,
+    /// Write a jump to itself at its program counter ([`spin_instruction`]),
+    /// so the thread runs in place without end, holding what it holds: a
+    /// loop with no exit.
+    Spin,
+    /// Add one to the 32-bit word at the guest address `at` of the stopped
+    /// CPU's address space, a ticket lock's dispenser: the lock then serves a
+    /// ticket no taker holds once its holder releases it, so every later
+    /// taker spins without end, as when a holder never releases.
+    DrawTicket
+    {
+        at: u64
+    },
+}
+
 /// The register number of the stack pointer in `arch`'s register block.
 fn sp_regnum(arch: Arch) -> Result<usize>
 {
@@ -103,9 +126,9 @@ pub struct Function
     pub code: Vec<u8>,
 }
 
-/// What [`kill_at_breakpoint`] did: the program counter it moved, the CPU
-/// whose it was (QEMU's index, from 0), the moment the VM resumed, and the
-/// trigger's result.
+/// What [`act_at_breakpoint`] did: the program counter of the stop it acted
+/// on, the CPU whose it was (QEMU's index, from 0), the moment the VM
+/// resumed, and the trigger's result.
 pub struct Killed<T>
 {
     pub pc: u64,
@@ -140,15 +163,31 @@ pub fn spawn_bias<S: AsRef<str>>(lines: &[S], name: &str) -> Option<u64>
 /// Over QEMU's gdbstub at `sock`, break on `function` at `bias`, run
 /// `trigger` on a thread of its own once the VM runs again, and move the
 /// CPU stopped in the function's code, by a stop `take` takes, to program
-/// counter 0.
-/// The trigger is joined after the detach that resumes the VM; a function the
-/// target runs unasked needs none.
+/// counter 0 ([`act_at_breakpoint`] with [`Act::Kill`]).
 pub fn kill_at_breakpoint<T: Send + 'static>(
     arch: Arch,
     sock: &Path,
     bias: u64,
     function: &Function,
     take: Take,
+    trigger: impl FnOnce() -> T + Send + 'static,
+) -> Result<Killed<T>>
+{
+    act_at_breakpoint(arch, sock, bias, function, take, Act::Kill, trigger)
+}
+
+/// Over QEMU's gdbstub at `sock`, break on `function` at `bias`, run
+/// `trigger` on a thread of its own once the VM runs again, and do `act` to
+/// the CPU stopped in the function's code, by a stop `take` takes.
+/// The trigger is joined after the detach that resumes the VM; a function the
+/// target runs unasked needs none.
+pub fn act_at_breakpoint<T: Send + 'static>(
+    arch: Arch,
+    sock: &Path,
+    bias: u64,
+    function: &Function,
+    take: Take,
+    act: Act,
     trigger: impl FnOnce() -> T + Send + 'static,
 ) -> Result<Killed<T>>
 {
@@ -185,7 +224,23 @@ pub fn kill_at_breakpoint<T: Send + 'static>(
         {
             if take.take(stub.read_register(sp_reg)?)
             {
-                stub.expect_ok(format!("P{pc_reg:x}={}", le_hex(0)).as_bytes())?;
+                match act
+                {
+                    Act::Kill =>
+                    {
+                        stub.expect_ok(format!("P{pc_reg:x}={}", le_hex(0)).as_bytes())?;
+                    }
+                    Act::Spin => stub.write_memory(pc, spin_instruction(arch))?,
+                    Act::DrawTicket { at } =>
+                    {
+                        let word: [u8; 4] = stub
+                            .read_memory(at, 4)?
+                            .try_into()
+                            .map_err(|_| crate::error::err!("a short read at {at:#x}"))?;
+                        let drawn = u32::from_le_bytes(word).wrapping_add(1);
+                        stub.write_memory(at, &drawn.to_le_bytes())?;
+                    }
+                }
                 break (pc, thread.saturating_sub(FIRST_CPU_THREAD));
             }
             passed = passed.saturating_add(1);
@@ -250,15 +305,44 @@ fn breakpoint_kind(arch: Arch) -> u32
     }
 }
 
+/// The link address of the static whose demangled path is `path` in the
+/// binary installed at `installed` under the sysroot, read from the symbols
+/// store's file of its build id as [`resolve_installed`] reads a function.
+pub fn resolve_installed_static(ctx: &Context, installed: &str, path: &str) -> Result<u64>
+{
+    let file = Store::at(ctx.symbols_dir()).symbols_path(&ctx.sysroot.join(installed))?;
+    let data = std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
+    let elf = object::File::parse(&*data).context("parsing the ELF")?;
+    symbol_address(&elf, path, SymbolKind::Data)
+        .with_context(|| format!("finding {path} in {}", file.display()))
+}
+
 /// Find the function whose demangled path is `path` in the ELF `data`: its
 /// link address and its first code bytes.
 pub fn resolve(data: &[u8], path: &str) -> Result<Function>
 {
     let file = object::File::parse(data).context("parsing the ELF")?;
+    let address = symbol_address(&file, path, SymbolKind::Text)?;
+    let code = file
+        .sections()
+        .find_map(|s| {
+            s.data_range(address, CODE_CHECK_BYTES as u64)
+                .ok()
+                .flatten()
+        })
+        .with_context(|| format!("no section holds {path}'s code"))?
+        .to_vec();
+    Ok(Function { address, code })
+}
+
+/// The link address of the defined symbol of kind `kind` whose demangled path
+/// is `path` in `file`.
+fn symbol_address(file: &object::File<'_>, path: &str, kind: SymbolKind) -> Result<u64>
+{
     let mut found = None;
     for sym in file.symbols()
     {
-        if sym.kind() != SymbolKind::Text || !sym.is_definition() || sym.size() == 0
+        if sym.kind() != kind || !sym.is_definition() || sym.size() == 0
         {
             continue;
         }
@@ -278,17 +362,7 @@ pub fn resolve(data: &[u8], path: &str) -> Result<Function>
             bail!("two symbols named {path}");
         }
     }
-    let address = found.with_context(|| format!("no symbol {path} (is it inlined?)"))?;
-    let code = file
-        .sections()
-        .find_map(|s| {
-            s.data_range(address, CODE_CHECK_BYTES as u64)
-                .ok()
-                .flatten()
-        })
-        .with_context(|| format!("no section holds {path}'s code"))?
-        .to_vec();
-    Ok(Function { address, code })
+    found.with_context(|| format!("no symbol {path} (is it inlined?)"))
 }
 
 #[cfg(test)]
@@ -320,6 +394,37 @@ mod tests
     {
         assert_eq!(sp_regnum(Arch::X86_64).unwrap(), 7);
         assert_eq!(sp_regnum(Arch::Riscv64).unwrap(), 2);
+    }
+
+    /// A static the test below finds in the test binary.
+    #[used]
+    static PROBE: [u8; 8] = [0x5A; 8];
+
+    // Defect caught: the deadlock cause's lock address read from a function's
+    // symbol, or a static named by another path; a function named as a static.
+    #[test]
+    fn a_static_is_resolved_by_its_path_and_kind()
+    {
+        let exe = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        let file = object::File::parse(&*exe).unwrap();
+        let at = symbol_address(
+            &file,
+            "xtask::breakpoint_kill::tests::PROBE",
+            SymbolKind::Data,
+        )
+        .unwrap();
+        let bytes = file
+            .sections()
+            .find_map(|s| s.data_range(at, 8).ok().flatten())
+            .unwrap();
+        assert_eq!(bytes, PROBE);
+        symbol_address(&file, "xtask::breakpoint_kill::resolve", SymbolKind::Data).unwrap_err();
+        symbol_address(
+            &file,
+            "xtask::breakpoint_kill::tests::PROBE",
+            SymbolKind::Text,
+        )
+        .unwrap_err();
     }
 
     // Defect caught: a breakpoint set on another function than the one

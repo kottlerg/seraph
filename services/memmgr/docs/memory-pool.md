@@ -193,9 +193,11 @@ and page counts
 ([core/kernel/docs/memory-internals.md](../../../core/kernel/docs/memory-internals.md) § Kernel
 Object Memory). memmgr does not rely on any path that returns a run to the pool to clear it, so it
 clears each run once, at hand-out, after selection and before the run is derived or mapped into
-the process. A grant's run is cleared before it is accounted; a demand fault's is recorded on its
-chunk first, pinned, so that its clear runs with the ledger lock released ([Demand
-faults](#demand-faults)). A restore's full write of the run, below, takes the place of that clear.
+the process. A grant's runs are recorded on the requester's record and charged first, so that their
+clear runs with the ledger lock released, under the requester's stripe ([Concurrency](#concurrency),
+A grant's zero); a demand fault's is recorded on its chunk first, pinned, for the same reason
+([Demand faults](#demand-faults)). A restore's full write of the run, below, takes the place of that
+clear.
 
 The kernel clears the run through its direct map: memmgr calls `SYS_MEMORY_ZERO` on the run's
 capability, again from where a call stopped until every page is zero
@@ -204,9 +206,10 @@ capability, again from where a call stopped until every page is zero
 table and unmaps nothing. A zero frame of the zero object ([Memory objects](#memory-objects)) is
 cleared the same way when memmgr takes it.
 
-When the kernel refuses the zero, memmgr keeps the run: a grant goes back to the pool whole and the
-request fails with `QUOTA`, and a demand fault's run goes back to the pool and the fault is
-declined with code 9 ([`ipc-interface.md`](ipc-interface.md) § Kernel-origin fault message).
+When the kernel refuses the zero, memmgr keeps the run: a grant's record and charge are undone, it
+goes back to the pool whole and the request fails with `QUOTA`, and a demand fault's run goes back
+to the pool and the fault is declined with code 9 ([`ipc-interface.md`](ipc-interface.md) §
+Kernel-origin fault message).
 
 The clearing costs one `SYS_MEMORY_ZERO` call per run, the kernel's stores over its pages in its
 16-page batches. The ubench suite's `ubench.fault_fill` lines report the cycles of a 16-page demand
@@ -573,13 +576,13 @@ takes G for its turn's work and releases it only around a send (a reply sent alo
 that ends the turn, § Receive loop), a demand fault's write and map of its run and the unmap that
 takes a run back (§ Demand faults), a restore's fill and map of an evicted chunk's runs, for a
 fault, a `MAKE_RESIDENT` or a `SWAP_RESTORE` (§ Eviction, States), a `SWAP_RESTORE`'s move to the
-chunk's process's stripe and its open of the slot's bytes (§ Disk tier, Read-back), and a cache
-refill's split (§ Per-CPU caches); each retake of G starts a new section (§ Receive loop, Sections
-of G), and another thread's section can run between two of them. G is never held across a receive, a
-reply, a wait, a sleep or a yield. A Notification send, which never blocks, is made under G: a limit
-event, a pressure broadcast, the compression worker's wake. Spinning is sound because no two receive
-threads share a CPU and no thread runs above `MEMMGR_PRIORITY`, so G's holder is never preempted by
-a thread that waits for it.
+chunk's process's stripe and its open of the slot's bytes (§ Disk tier, Read-back), a grant's zero
+(A grant's zero, below), and a cache refill's split (§ Per-CPU caches); each retake of G starts a
+new section (§ Receive loop, Sections of G), and another thread's section can run between two of
+them. G is never held across a receive, a reply, a wait, a sleep or a yield. A Notification send,
+which never blocks, is made under G: a limit event, a pressure broadcast, the compression worker's
+wake. Spinning is sound because no two receive threads share a CPU and no thread runs above
+`MEMMGR_PRIORITY`, so G's holder is never preempted by a thread that waits for it.
 
 G's exclusive side is a ticket lock, so exclusive takers are served in the order they arrived, and
 a flag the taker it serves sets before it waits for the shared holds in flight to end. A shared
@@ -657,6 +660,53 @@ sixteenth of what timing each would: the two counter reads fall inside the hold,
 G's holds are the path's serial part. Only a holder that excludes every other counts a hold, so
 the counts are written by one holder at a time and add no shared write that concurrent holders
 would contend for.
+
+**A grant's zero.** `REQUEST_MEMORY_CAPS` (`handle_request_memory_caps`) selects its runs, records
+each on the requester's record as a frame descriptor with its region id (`push_grant`), charges it,
+and derives the requester's copy of its cap, all under G; then it zeroes the runs with G released,
+under the requester's stripe alone (`release_for`), and takes G again to build the reply. One reply
+grants at most `GRANT_REPLY_PAGES`, 2^18 pages ([`ipc-interface.md`](ipc-interface.md) § Label 1),
+so the zero lasts about a second at the 1 GiB/s of a slow memory system, under the run limit below
+and off every other process's path. Four things keep a recorded run that is not yet zero from
+leaving memmgr:
+
+- Only a request acting for the requester reaches its record's frame list, so its stripe, which
+  the grant holds until its reply is settled, keeps every one of them off the runs. The list is
+  read or changed by `push_grant` and `pop_frame` (`REQUEST_MEMORY_CAPS` and its undo),
+  `release_frame_by_region` (`RELEASE_MEMORY_CAPS`), `granted_frame`, `seal_object` and
+  `unseal_object` (`SEAL_OBJECT` and its undo), `remove_process` (`PROCESS_DIED`, which procmgr's
+  label names the requester in and so takes its stripe, and a registration's undo), and
+  `push_frame` for a fault, a restore, `FILL_REGION`, `MAKE_PRIVATE` or `MAKE_RESIDENT` of the
+  process (`fund_client_page_tables`, `undo_fault_run`, `release_unmapped_chunk`), each under the
+  stripe of the process whose record it changes, and the boot's ingest, before any receive thread
+  starts (all in `free-pool/src/ledger.rs` and `src/main.rs`). The paths that hold G alone, the
+  eviction sweep and its clock, direct reclaim, the deferred recheck, coalescing and
+  `QUERY_POOL_STATUS`, read the free pool, the chunk table and the totals, never a record's frame
+  list, so none reaches the runs; a `CAPTURE_CHUNKS` for the requester takes its stripe.
+- A zero that fails part-way, with G taken again, takes the descriptors off the record and the
+  charge off the node (`pop_frame`), returns every run to the pool and deletes the requester's
+  copies, as an undelivered reply's undo does (§ Receive loop, A reply not delivered), and the
+  request fails with `QUOTA`.
+- The requester holds no cap to a run until the reply moves its copies, and the reply is built only
+  after every run is zero: the copies wait in memmgr's `CSpace` meanwhile.
+- A host test (`free_pool::lock`,
+  `a_requesters_death_waits_for_its_grant_zeroed_with_g_released`) runs the order, record under G,
+  zero with G released under the requester's stripe, then reply, against the requester's death
+  from procmgr's `PROCESS_DIED` on another thread, and checks that the death sees the grant only
+  once it is zero.
+
+**Run limit.** Every memmgr thread runs under a kernel run limit of `RUN_LIMIT_TICKS`, 5000 timer
+ticks (5 s): the main receive thread from just before it serves, after the boot's ingest, and each
+other receive thread and the compression worker from before their start (`set_run_limit`;
+[core/kernel/docs/scheduler.md § Run Limit](../../../core/kernel/docs/scheduler.md#run-limit)). A
+thread that runs that long without a blocking syscall or a yield takes a run-limit fault, which no
+handler resolves, and its end is memmgr's death and system death
+([docs/supervision.md § Core Set and System
+Death](../../../docs/supervision.md#core-set-and-system-death)). Every turn ends in a receive, which
+resets the count, and the worker's wait resets it too; a spin on G or on a stripe counts, so a
+deadlock faults every spinner. Each stretch between two resets is bounded well under the limit: a
+hold of G lasts a few milliseconds, and a grant's zero, the longest stretch, about a second at
+`GRANT_REPLY_PAGES` ([docs/limits.md](../../../docs/limits.md#memmgr) § memmgr).
 
 ---
 

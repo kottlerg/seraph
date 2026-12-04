@@ -1708,6 +1708,42 @@ fn grant_rights(badge: u64) -> u64
 
 /// Roll back a grant: return its first `entries` runs to the pool and delete
 /// the inner derivations already minted.
+/// The most pages one `REQUEST_MEMORY_CAPS` reply grants, 2^18 (1 GiB)
+/// (services/memmgr/docs/ipc-interface.md § Label 1): a best-effort request
+/// for more gets a partial grant of this many, which the caller completes with
+/// more requests, and a contiguous one fails. It bounds a grant's zero, which
+/// runs with G released but under the caller's stripe and counts toward the
+/// zeroing thread's run limit ([`RUN_LIMIT_TICKS`]): about a second at the
+/// 1 GiB/s of a slow memory system, five times under the limit, for which only
+/// the caller's own requests and faults, and those of a process whose stripe
+/// it shares, wait (docs/limits.md § memmgr).
+const GRANT_REPLY_PAGES: u32 = 1 << 18;
+
+/// Zero every run of `grant`, recorded on `rec` with the caller's copies in
+/// `inner`, before it leaves memmgr (services/memmgr/docs/memory-pool.md
+/// § Frame contents), with G released: the runs are on the caller's record,
+/// which only a request holding its stripe, this one's, reads or changes, and
+/// the caller holds no cap to them until the reply. A run that cannot be
+/// cleared stays with memmgr: with G taken again the grant's record and charge
+/// are undone and it goes back whole, as a reply that is not delivered takes
+/// it back ([`Undo::run`]). Returns whether every run is zero.
+fn zero_recorded_grant(held: &mut Held, rec: NodeIdx, grant: &Grant, inner: &[u64]) -> bool
+{
+    let entries = grant.entries();
+    let zeroed = release_for(held, || {
+        entries
+            .iter()
+            .all(|&(outer, pages, _)| zero_run(outer, u64::from(pages)).is_ok())
+    });
+    if !zeroed
+    {
+        let l: &mut MemLedger = held;
+        pop_frames(l, rec, grant.count);
+        rollback_grant(l, grant, inner);
+    }
+    zeroed
+}
+
 fn rollback_grant(l: &mut MemLedger, grant: &Grant, inner: &[u64])
 {
     for &(o, p, phys) in grant.entries()
@@ -1819,8 +1855,15 @@ fn request_target(
 /// its own budget node, or with `REQUEST_CHARGE_NODE` to the node of the node
 /// handle in `caps[0]` (services/memmgr/docs/ipc-interface.md § Label 1). A
 /// cap in `caps[0]` is deleted on every path.
+///
+/// The grant's runs are recorded on the caller's record, charged and their
+/// caller's copies derived under G, then zeroed with G released, under the
+/// caller's stripe alone, which keeps every request that can name the runs
+/// off them until the reply hands them over
+/// (services/memmgr/docs/memory-pool.md § Concurrency, A grant's zero). A
+/// reply grants at most [`GRANT_REPLY_PAGES`].
 fn handle_request_memory_caps(
-    l: &mut MemLedger,
+    held: &mut Held,
     req: &IpcMessage,
     caps: &[u64],
     answer: &mut Answer,
@@ -1833,6 +1876,7 @@ fn handle_request_memory_caps(
     // takes more requests.
     let want_pages = (arg & 0xFFFF_FFFF) as u32;
     let flags = (arg >> 32) as u32;
+    let l: &mut MemLedger = held;
     // The charge node's handle is read and deleted first, so no path keeps it.
     let charge_badge = caps.first().and_then(|&cap| cap_badge(service_ep, cap));
 
@@ -1842,6 +1886,15 @@ fn handle_request_memory_caps(
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
         return;
     }
+    // One reply grants at most [`GRANT_REPLY_PAGES`]: a best-effort request
+    // over it gets a partial grant, which the caller completes; a contiguous
+    // one cannot be split, and fails.
+    if flags & memmgr_labels::REQUIRE_CONTIGUOUS != 0 && want_pages > GRANT_REPLY_PAGES
+    {
+        answer.set_status(memmgr_errors::OUT_OF_MEMORY_CONTIGUOUS);
+        return;
+    }
+    let want_pages = want_pages.min(GRANT_REPLY_PAGES);
 
     let Some((rec, charge)) = request_target(l, req.badge, flags, charge_badge)
     else
@@ -1879,19 +1932,6 @@ fn handle_request_memory_caps(
         }
     };
 
-    // Zero every run before it leaves memmgr (services/memmgr/docs/
-    // memory-pool.md § Frame contents). A run that cannot be cleared stays
-    // with memmgr: the grant goes back whole, before anything is accounted.
-    for &(outer, pages, _) in grant.entries()
-    {
-        if zero_run(outer, u64::from(pages)).is_err()
-        {
-            rollback_grant(l, &grant, &[]);
-            answer.set_status(memmgr_errors::QUOTA);
-            return;
-        }
-    }
-
     // Account each peeled outer to the caller's record under a fresh region
     // id, then derive the inner copy that ships in the reply. On any failure,
     // roll the entire grant back to the pool.
@@ -1927,6 +1967,17 @@ fn handle_request_memory_caps(
         {
             *slot = d;
         }
+    }
+
+    if !zero_recorded_grant(
+        held,
+        rec,
+        &grant,
+        inner.get(..grant.count).unwrap_or_default(),
+    )
+    {
+        answer.set_status(memmgr_errors::QUOTA);
+        return;
     }
 
     // Build the reply:
@@ -6755,6 +6806,11 @@ fn main(startup: &StartupInfo, sched_control: u64) -> !
     {
         syscall::thread_exit();
     };
+    // From here every stretch of the main thread between two blocking
+    // syscalls is bounded ([`RUN_LIMIT_TICKS`]); the ingest above is not, and
+    // runs before. A refused limit leaves the thread serving without one,
+    // which only an invalid cap of memmgr's own makes.
+    let _ = set_run_limit(startup.self_thread, sched_control);
     serve(evict::RECLAIM_WAIT_MS, ipc_buf, space, boot)
 }
 
@@ -6800,8 +6856,9 @@ fn start_receive_threads(l: &mut MemLedger, self_cspace: u64, sched: u64)
 /// buffer page, and a run mapped as its chunk buffer, with its chunk window's
 /// page tables made ([`map_chunk_space`]).
 /// The runs leave the pool for good and stay in `pool_total` as memmgr's
-/// metadata. The thread has no fault handler: its fault, like any
-/// exit of a receive thread, ends memmgr. `false` when it cannot start.
+/// metadata. The thread runs under [`RUN_LIMIT_TICKS`] from its start, and
+/// has no fault handler: its fault, its run limit's included, like any exit
+/// of a receive thread, ends memmgr. `false` when it cannot start.
 fn start_receive_thread(
     l: &mut MemLedger,
     self_cspace: u64,
@@ -6880,7 +6937,26 @@ fn start_receive_thread(
     let configured = unsafe {
         syscall::thread_configure(thread, receive_entry as *const () as u64, top, ipc_page)
     };
-    configured.is_ok() && syscall::thread_start(thread).is_ok()
+    configured.is_ok() && set_run_limit(thread, sched) && syscall::thread_start(thread).is_ok()
+}
+
+/// The timer ticks a memmgr thread may run between two syscalls that reset
+/// its count, every syscall that can block and `SYS_THREAD_YIELD`, before the
+/// kernel faults it (core/kernel/docs/scheduler.md § Run Limit): 5000 ticks of
+/// 1 ms, 5 s. memmgr binds no handler for the fault, so the thread ends, and
+/// its end is memmgr's death, which powers the system off
+/// (docs/supervision.md § Core Set and System Death): a thread that loops
+/// without end, or spins on a lock no one will release, ends the system
+/// instead of hanging every process that faults. A thread spinning on G or a
+/// stripe counts its spin, so a hold of either must end well within the limit
+/// (services/memmgr/docs/memory-pool.md § Concurrency, Run limit).
+pub(crate) const RUN_LIMIT_TICKS: u32 = 5000;
+
+/// Put `thread` under [`RUN_LIMIT_TICKS`], with memmgr's `SchedControl` cap
+/// `sched`. `false` when the kernel refuses the caps.
+pub(crate) fn set_run_limit(thread: u64, sched: u64) -> bool
+{
+    syscall::thread_set_run_limit(thread, sched, RUN_LIMIT_TICKS).is_ok()
 }
 
 /// Map CPU `cpu`'s chunk buffer, in its slot of the receive-thread zone

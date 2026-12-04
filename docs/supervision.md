@@ -126,6 +126,22 @@ recipes of memmgr and procmgr are `restart = never`, `critical = yes`, and a dea
 svcmgr's resync finds is marked and left to pwrmgr ([Restart Protocol § Decision
 tree](../services/svcmgr/docs/restart-protocol.md#decision-tree)).
 
+A wedged memmgr is system death too. memmgr is the only pager, so a memmgr that is alive and serves
+nothing hangs every process that faults, with no exit. memmgr waits on no service, so a wedge of it
+is a thread that runs without end, in a loop with no exit or a deadlock of its spin locks, and at
+memmgr's priority no lower level runs on that CPU, so no thread can be relied on to see it. The
+kernel sees it: every memmgr thread runs under a run limit of 5000 timer ticks, 5 s of running with
+no blocking syscall or yield between
+([core/kernel/docs/scheduler.md § Run Limit](../core/kernel/docs/scheduler.md#run-limit)), set
+before each thread's loop starts
+([services/memmgr/docs/memory-pool.md §
+Concurrency](../services/memmgr/docs/memory-pool.md#concurrency)). A thread that passes it takes a
+run-limit fault, which no handler resolves, and its end is memmgr's death, which powers the system
+off as any other. memmgr bounds every stretch of its own between two blocking syscalls well under
+the limit ([limits.md § memmgr](limits.md#memmgr)). The cost is a false positive: a memmgr thread
+that spins for 5 s on a lock whose holder's vCPU the host stalls that long is faulted, and the
+system powers off.
+
 devmgr and vfsd are `restart = never`, `critical = yes`, and are not in the core set: their restart
 is future work that no principle excludes, and no restart of either is designed yet. The death of
 either, of its main thread or of any worker thread, is system death through the same graceful
@@ -152,39 +168,38 @@ Invariants](storage.md#failure-and-revocation-invariants)).
 The path from a core or critical death to power-off MUST NOT depend on the service that died.
 `cargo xtask test shutdown` kills memmgr, procmgr (a request worker, and its reaper thread),
 svcmgr, devmgr, vfsd and logd (until svcmgr's restart budget for it is spent), one boot each, by a
-terminal fault made from outside the guest, and checks that the system powers off, on both
-architectures ([Testing § Core death](testing.md#core-death-shutdown-case)). It kills devmgr and
-vfsd once svcmgr has reconciled its recipes, and logd from the stub's first attach to it, which can
-fall before logd asks svcmgr for its bootstrap round. svcmgr does not wait for good on a service
-that dies after its start and before that request: its wait for the request ends at the death,
-which it routes by the service's restart policy, on the first launch and on a restart alike, and it
-goes on with its reconciliation or its
-supervision ([Restart Protocol § Death
+terminal fault made from outside the guest, wedges memmgr in a loop with no exit and in a deadlock
+of its ledger lock, and checks that the system powers off, after a wedge no sooner than its run
+limit allows, on both architectures ([Testing § Core death](testing.md#core-death-shutdown-case)).
+It kills devmgr and vfsd once svcmgr has reconciled its recipes, and logd from the stub's first
+attach to it, which can fall before logd asks svcmgr for its bootstrap round. svcmgr does not wait
+for good on a service that dies after its start and before that request: its wait for the request
+ends at the death, which it routes by the service's restart policy, on the first launch and on a
+restart alike, and it goes on with its reconciliation or its supervision ([Restart Protocol § Death
 detection](../services/svcmgr/docs/restart-protocol.md#death-detection)). For a core death the path
 holds the requirement by construction. pwrmgr is pinned: svcmgr creates the shutdown actuator with
-`CREATE_PINNED`, so no page of it is demand-paged on memmgr or evicted by it ([Fault Handling
-§ Default System Pager](fault-handling.md#default-system-pager)). Its power-off on an entry of the
+`CREATE_PINNED`, so no page of it is demand-paged on memmgr or evicted by it ([Fault Handling §
+Default System Pager](fault-handling.md#default-system-pager)). Its power-off on an entry of the
 core-death queue allocates nothing and logs nothing, and the one service it calls is logd's flush
-barrier, for at most logd's stall bound of 1 s, whose failure or silence only ends that wait
-([logd IPC interface § Flush barrier](../services/logd/docs/ipc-interface.md#flush-barrier)). The
-power-off itself is on riscv64 the SBI SRST call,
-on x86-64 a write of the S5 sleep type from pwrmgr itself to the register acpid's `SLEEP` writes,
-`PM1a_CNT` or, on a hardware-reduced platform, `SLEEP_CONTROL_REG`, which acpid hands it at its
-start with the `SLP_TYPa` (`acpid_labels::QUERY_SLEEP`); a port is bound to pwrmgr's main thread
-then, and a memory register's page mapped, so the write takes no fault. An allocation guard that
-fails every allocation of the thread running the power-off makes the property checkable: an
-allocation there ends pwrmgr and no power-off follows, which the test above detects, since it kills
-memmgr and procmgr once pwrmgr has logged `core-death power-off armed`. No QEMU machine boots the
-system on a hardware-reduced x86-64 platform, and no route kills a core member on real hardware,
-since no core service carries a hook that could make it die; there the write is covered by host
-tests and the boot by a hardware procedure ([testing.md § Hardware-reduced
-power-off](testing.md#hardware-reduced-power-off)). On x86-64 that power-off runs no `\_PTS(5)`. A
-requested shutdown, and the death of a critical service outside the core set, still take svcmgr's
-graceful shutdown through pwrmgr and acpid's `SLEEP(5)`, with `\_PTS`, whose path depends on no dead
-pager. Until pwrmgr holds its power-off (while acpid has not yet answered it at pwrmgr's start, or
-on a platform with neither register), a core death takes pwrmgr's ordinary shutdown, the path a
-`SHUTDOWN` request takes; and on a power-off that does not take effect pwrmgr logs the death and
-takes that path too.
+barrier, for at most logd's stall bound of 1 s, whose failure or silence only ends that wait ([logd
+IPC interface § Flush barrier](../services/logd/docs/ipc-interface.md#flush-barrier)). The power-off
+itself is on riscv64 the SBI SRST call, on x86-64 a write of the S5 sleep type from pwrmgr itself to
+the register acpid's `SLEEP` writes, `PM1a_CNT` or, on a hardware-reduced platform,
+`SLEEP_CONTROL_REG`, which acpid hands it at its start with the `SLP_TYPa`
+(`acpid_labels::QUERY_SLEEP`); a port is bound to pwrmgr's main thread then, and a memory register's
+page mapped, so the write takes no fault. An allocation guard that fails every allocation of the
+thread running the power-off makes the property checkable: an allocation there ends pwrmgr and no
+power-off follows, which the test above detects, since it kills memmgr and procmgr once pwrmgr has
+logged `core-death power-off armed`. No QEMU machine boots the system on a hardware-reduced x86-64
+platform, and no route kills a core member on real hardware, since no core service carries a hook
+that could make it die; there the write is covered by host tests and the boot by a hardware
+procedure ([testing.md § Hardware-reduced power-off](testing.md#hardware-reduced-power-off)). On
+x86-64 that power-off runs no `\_PTS(5)`. A requested shutdown, and the death of a critical service
+outside the core set, still take svcmgr's graceful shutdown through pwrmgr and acpid's `SLEEP(5)`,
+with `\_PTS`, whose path depends on no dead pager. Until pwrmgr holds its power-off (while acpid has
+not yet answered it at pwrmgr's start, or on a platform with neither register), a core death takes
+pwrmgr's ordinary shutdown, the path a `SHUTDOWN` request takes; and on a power-off that does not
+take effect pwrmgr logs the death and takes that path too.
 
 Before svcmgr's handover no supervisor runs, and init is the one process placed to see a death: it
 serves the bootstrap rounds of memmgr, procmgr, devmgr, vfsd and svcmgr, and reads the child's main
@@ -315,7 +330,7 @@ pwrmgr that is down when a core member dies leaves that death unobserved.
 
 Each item below is specified above or in the document it names, and is not yet implemented:
 
-- procmgr tears down the processes a dead pager other than memmgr served: #226.
+- procmgr tears down the processes a dead pager other than memmgr served: #229.
 - sessiond supervises every session, and oomd stops a session's programs before any service
   ([Session Supervision](session-supervision.md)).
 

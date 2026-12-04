@@ -564,20 +564,22 @@ kernel objects, as `metadata_bytes` ([`ipc-interface.md`](ipc-interface.md) § L
 
 ## Concurrency
 
-memmgr serves on one receive thread per CPU (§ Receive threads), and every thread reaches the
-same bookkeeping: the ledger (the arena, the free pool, the deferred list, the process index and
-every record), and the state beside it, the eviction and disk-tier state, the pressure level and
-the draw room. All of it sits behind one ledger lock, G, a reader-writer spin lock that spins
-without yielding (`free_pool::lock::SpinRwLock`), and memmgr takes it exclusively alone (below). A
-thread takes G for its turn's work and releases it only
-around a send (a reply sent alone, and the receive that ends the turn, § Receive loop), a demand
-fault's write and map of its run and the unmap that takes a run back (§ Demand faults), and a cache
+memmgr serves on one receive thread per CPU (§ Receive threads), and every thread reaches the same
+bookkeeping: the ledger (the arena, the free pool, the deferred list, the process index and every
+record), and the state beside it, the eviction and disk-tier state, the pressure level and the draw
+room. All of it sits behind one ledger lock, G, a reader-writer spin lock that spins without
+yielding (`free_pool::lock::SpinRwLock`), and memmgr takes it exclusively alone (below). A thread
+takes G for its turn's work and releases it only around a send (a reply sent alone, and the receive
+that ends the turn, § Receive loop), a demand fault's write and map of its run and the unmap that
+takes a run back (§ Demand faults), a restore's fill and map of an evicted chunk's runs, for a
+fault, a `MAKE_RESIDENT` or a `SWAP_RESTORE` (§ Eviction, States), a `SWAP_RESTORE`'s move to the
+chunk's process's stripe and its open of the slot's bytes (§ Disk tier, Read-back), and a cache
 refill's split (§ Per-CPU caches); each retake of G starts a new section (§ Receive loop, Sections
-of G), and another thread's section can run between two of them. G is never
-held across a receive, a reply, a wait, a sleep or a yield. A Notification send, which never
-blocks, is made under G: a limit event, a pressure broadcast, the compression worker's wake.
-Spinning is sound because no two receive threads share a CPU and no thread runs above
-`MEMMGR_PRIORITY`, so G's holder is never preempted by a thread that waits for it.
+of G), and another thread's section can run between two of them. G is never held across a receive, a
+reply, a wait, a sleep or a yield. A Notification send, which never blocks, is made under G: a limit
+event, a pressure broadcast, the compression worker's wake. Spinning is sound because no two receive
+threads share a CPU and no thread runs above `MEMMGR_PRIORITY`, so G's holder is never preempted by
+a thread that waits for it.
 
 G's exclusive side is a ticket lock, so exclusive takers are served in the order they arrived, and
 a flag the taker it serves sets before it waits for the shared holds in flight to end. A shared
@@ -766,7 +768,10 @@ one receive's return to the next receive, in this order:
 
 1. **The request.** The thread takes the request's stripe, then G (§ Concurrency). The handler
    applies the request and sets the reply, or a request that took no effect sets its refusal. A
-   fault releases G for its run's write and map (§ Demand faults).
+   fault releases G for its run's write and map (§ Demand faults), a restore of an evicted chunk,
+   for a fault, a `MAKE_RESIDENT` or a `SWAP_RESTORE`, for its runs' fill and map (§ Eviction,
+   States), and a `SWAP_RESTORE` for its move to the chunk's process's stripe and its open of the
+   slot's bytes (§ Disk tier, Read-back).
 2. **Retire objects.** The objects the request queued are freed (§ Memory objects, Release).
 3. **Eviction.** The compression jobs the worker marked done are drained, and a slice of the clock
    runs when one is due (§ Eviction).
@@ -789,10 +794,12 @@ worker finishes is drained by whichever thread next holds G.
 
 **Sections of G.** A hold of G is a section; a thread's turn is one section, or several when it
 releases G in the middle of it: to send a reply alone, for a demand fault's write, map or unmap of
-its run (§ Demand faults), or for a cache refill's split (§ Per-CPU caches). The limit event of each
-node a section's charges marked is sent at the end of that section, before G is released
-(§ Distribution policy), so a charge's event goes out before another thread's section can run. A
-failed selection rechecks the deferred list at most once per section (§ Reclamation).
+its run (§ Demand faults), for a restore's fill and map of an evicted chunk's runs (§ Eviction,
+States), for a `SWAP_RESTORE`'s move to the chunk's process's stripe and its open of the slot's
+bytes (§ Disk tier, Read-back), or for a cache refill's split (§ Per-CPU caches). The limit event of
+each node a section's charges marked is sent at the end of that section, before G is released (§
+Distribution policy), so a charge's event goes out before another thread's section can run. A failed
+selection rechecks the deferred list at most once per section (§ Reclamation).
 
 **Work in front of a reply.** Each of steps 2 to 6 first checks whether it has work to do, and a
 step that has sends the reply alone (`SYS_IPC_REPLY`) before doing it, with G released for the send

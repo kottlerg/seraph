@@ -97,7 +97,7 @@ The fixture registers the log name `capexhaust` and logs these lines:
 | `CREATE_SUB_NODE call failed (err=<e>)` | A sub-node call failed, before the exit with code 1 |
 | `QUERY_MEMORY_USAGE failed` | A query of the fixture's charge failed, before the exit with code 1 |
 | `QUERY_POOL_STATUS failed` | A pool query failed, before the exit with code 1 |
-| `undo window moved, retrying: attempt=<i> charge=<a>-><b> free_bytes=<a>-><b> memmgr_slots=<a>-><b>` | The fixture's charge, the pool's `free_bytes` or memmgr's used `CSpace` slots differ across one window |
+| `undo window moved, retrying: attempt=<i> charge=<a>-><b> free=<a>-><b> memmgr_slots=<a>-><b>` | The fixture's charge, the pool's `free_bytes` or memmgr's used `CSpace` slots differ across one window |
 | `failed-reply undo verified` | A window's readings match |
 | `ipc_recv failing (err=<e>); backing off` | `RecvGuard` reports the first failure of a streak |
 | `ipc_recv wedged (err=<e>); exiting` | `RecvGuard` reports the fatal failure, before the exit |

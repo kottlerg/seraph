@@ -432,7 +432,10 @@ fn part_c(
 {
     let authority = caps.debug_authority;
     let on_disk = to_disk(authority, hog, fixture, ready, process, &[]);
-    std::os::seraph::log!("{PHASE}: part C: {on_disk} bytes of the main region on disk");
+    std::os::seraph::log!(
+        "{PHASE}: part C: {} of the main region on disk",
+        byte_size::ByteSize(on_disk)
+    );
     require_snapshot(authority, process, ready, PHASE);
     assert_eq!(
         pool().on_disk,

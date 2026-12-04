@@ -549,7 +549,10 @@ fn query_geometry(block_dev: u64, ipc_buf: *mut u64) -> Option<(u32, u64)>
     let size = u32::try_from(reply.word(0)).ok()?;
     if !fat_parse::is_sector_size(size as usize)
     {
-        std::os::seraph::log!(warn: "unsupported device block size {size}");
+        std::os::seraph::log!(
+            warn: "unsupported device block size {}",
+            byte_size::ByteSize(u64::from(size))
+        );
         return None;
     }
     Some((size, reply.word(1)))

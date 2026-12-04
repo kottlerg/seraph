@@ -38,7 +38,7 @@ use crate::socket_dir::SocketDir;
 use crate::util::{require_tool, step};
 
 /// The TPM driver's line once its first `READ` is answered with bytes.
-const READ_MARKER: &str = "first READ answered, bytes=";
+const READ_MARKER: &str = "first READ answered, size=";
 
 /// entropyd's line once the kernel accepts its first contribution
 /// (`services/entropyd`); the TPM is the class's only member, ordinal 0.

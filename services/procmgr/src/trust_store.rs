@@ -52,7 +52,10 @@ fn copy_out(self_aspace: u64, cap: u64, len: u64) -> Option<Vec<u8>>
         .ok()?;
     if len == 0 || len > pages.saturating_mul(PAGE_SIZE)
     {
-        std::os::seraph::log!(error: "trust store length {} is not within its cap", len);
+        std::os::seraph::log!(
+            error: "trust store length {} is not within its cap",
+            byte_size::ByteSize(len)
+        );
         return None;
     }
     // SAFETY: `scratch` maps the cap's `pages` pages read-only at `va()`, and

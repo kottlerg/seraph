@@ -8,6 +8,8 @@ publish.workspace = true
 # The firmware-table decoders over slices (core/boot/firmware/README.md).
 boot-firmware = { path = "firmware" }
 boot-protocol = { workspace = true }
+# The form of a size in a log line.
+byte-size = { workspace = true }
 elf = { path = "../../shared/elf" }
 # The table formats boot-firmware reads, for the walk from the RSDP and the
 # device tree header that core/boot/src/tables.rs makes.

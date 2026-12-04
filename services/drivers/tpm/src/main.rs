@@ -354,7 +354,10 @@ impl Reader
             {
                 if !self.answered && n > 0
                 {
-                    std::os::seraph::log!("first READ answered, bytes={n}");
+                    std::os::seraph::log!(
+                        "first READ answered, size={}",
+                        byte_size::ByteSize(n as u64)
+                    );
                     self.answered = true;
                 }
                 if self.failing

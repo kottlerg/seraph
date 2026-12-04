@@ -24,8 +24,9 @@ use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use boot_firmware::dtb::{Limits, MAX_DEPTH, MAX_REG_ENTRIES, Tree};
-use boot_firmware::region::{ByteSize, Refusal, firmware_range};
+use boot_firmware::region::{Refusal, firmware_range};
 use boot_firmware::seeds::{AcpiSeedProfile, Seeds, acpi_table_seeds};
+use byte_size::ByteSize;
 use firmware_tables::acpi::{
     RSDP_LEN, SDT_HDR_LEN, iter_xsdt_entries, rsdp_xsdt_phys, sdt_length, sdt_signature,
 };

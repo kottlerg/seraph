@@ -358,7 +358,10 @@ fn init_device(transport: &PciTransport) -> Geometry
     let Some(geometry) = Geometry::new(capacity, blk_size)
     else
     {
-        std::os::seraph::log!(error: "unsupported logical block size {}", virtio_blk::Bytes(blk_size.unwrap_or(512)));
+        std::os::seraph::log!(
+            error: "unsupported logical block size {}",
+            byte_size::ByteSize(u64::from(blk_size.unwrap_or(512)))
+        );
         syscall::thread_exit();
     };
     geometry
@@ -1750,7 +1753,7 @@ fn main() -> !
     std::os::seraph::log!(
         "disk: blocks={} block_size={}",
         geometry.capacity,
-        virtio_blk::Bytes(geometry.block_size)
+        byte_size::ByteSize(u64::from(geometry.block_size))
     );
 
     // Set up virtqueue and data buffer.

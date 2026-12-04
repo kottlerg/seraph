@@ -240,9 +240,9 @@ pub fn main() -> !
         }
         std::os::seraph::log!(
             "undo window moved, retrying: attempt={attempt} \
-             charge={own_before}->{own_after} free_bytes={}->{} memmgr_slots={}->{}",
-            pool_before.0,
-            pool_after.0,
+             charge={own_before}->{own_after} free={}->{} memmgr_slots={}->{}",
+            byte_size::ByteSize(pool_before.0),
+            byte_size::ByteSize(pool_after.0),
             pool_before.1,
             pool_after.1
         );

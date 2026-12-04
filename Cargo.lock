@@ -7,6 +7,7 @@ name = "acpid"
 version = "0.1.5"
 dependencies = [
  "aml",
+ "byte-size",
  "ipc",
  "log",
  "mmio",
@@ -37,6 +38,7 @@ version = "0.1.5"
 dependencies = [
  "boot-firmware",
  "boot-protocol",
+ "byte-size",
  "crypto",
  "elf",
  "firmware-tables",
@@ -66,6 +68,10 @@ name = "boot-protocol"
 version = "0.1.5"
 
 [[package]]
+name = "byte-size"
+version = "0.1.5"
+
+[[package]]
 name = "cmos-rtc"
 version = "0.1.5"
 dependencies = [
@@ -91,6 +97,7 @@ dependencies = [
 name = "crashd"
 version = "0.1.5"
 dependencies = [
+ "byte-size",
  "crash-report",
  "crashd-core-file",
  "crashd-oom-hold",
@@ -181,6 +188,7 @@ version = "0.1.5"
 dependencies = [
  "boot-policy",
  "boot-protocol",
+ "byte-size",
  "death-set",
  "devmgr-firmware",
  "driver-binding",
@@ -235,6 +243,7 @@ dependencies = [
 name = "entropyd"
 version = "0.1.5"
 dependencies = [
+ "byte-size",
  "hwrng-protocol",
  "ipc",
  "syscall",
@@ -245,6 +254,7 @@ dependencies = [
 name = "fatfs"
 version = "0.1.5"
 dependencies = [
+ "byte-size",
  "fatfs-parse",
  "ipc",
  "namespace-protocol",
@@ -481,6 +491,7 @@ version = "0.1.5"
 dependencies = [
  "bench",
  "boot-protocol",
+ "byte-size",
  "console-prefix",
  "crypto",
  "elf",
@@ -704,6 +715,7 @@ dependencies = [
 name = "procmgr"
 version = "0.1.5"
 dependencies = [
+ "byte-size",
  "death-set",
  "elf",
  "ipc",
@@ -731,6 +743,7 @@ dependencies = [
 name = "program-modes"
 version = "0.1.5"
 dependencies = [
+ "byte-size",
  "ipc",
  "process-abi",
  "process-layout",
@@ -970,6 +983,7 @@ name = "svctest"
 version = "0.1.5"
 dependencies = [
  "bench",
+ "byte-size",
  "driver-binding",
  "elf",
  "fatfs-parse",
@@ -1065,6 +1079,7 @@ dependencies = [
 name = "test-fault"
 version = "0.1.5"
 dependencies = [
+ "byte-size",
  "driver-binding",
  "ipc",
  "syscall",
@@ -1091,6 +1106,7 @@ dependencies = [
 name = "tpm"
 version = "0.1.5"
 dependencies = [
+ "byte-size",
  "driver-binding",
  "hwrng-protocol",
  "ipc",
@@ -1172,6 +1188,7 @@ dependencies = [
 name = "virtio-blk"
 version = "0.1.5"
 dependencies = [
+ "byte-size",
  "driver-binding",
  "ipc",
  "recv-pool",

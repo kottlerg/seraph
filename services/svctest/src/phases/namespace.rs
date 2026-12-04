@@ -420,7 +420,10 @@ pub fn ns_mount_boundary_phase(_: &Caps)
         kind, 0,
         "ns_mount_boundary: /config/svcmgr/services/logd.svc must be File"
     );
-    std::os::seraph::log!("ns_mount_boundary: NS_LOOKUP logd.svc ok, size_hint={size_hint}");
+    std::os::seraph::log!(
+        "ns_mount_boundary: NS_LOOKUP logd.svc ok, size_hint={}",
+        byte_size::ByteSize(size_hint)
+    );
 
     let (size, _mtime, kind) =
         ns_stat(file_cap, ipc_buf).expect("ns_mount_boundary: NS_STAT logd.svc failed");

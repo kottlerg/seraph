@@ -574,9 +574,9 @@ pub fn verified_decl(file: DriverFile) -> Result<(DriverDecl, Binary), Unread>
     if size == 0 || size > ipc::procmgr_labels::READ_VERIFIED_IMAGE_MAX
     {
         std::os::seraph::log!(
-            warn: "{}: driver image skipped, {} bytes past its bound",
+            warn: "{}: driver image skipped, {} past its bound",
             path,
-            size
+            byte_size::ByteSize(size)
         );
         let _ = syscall::cap_delete(cap);
         return Err(Unread::Final);

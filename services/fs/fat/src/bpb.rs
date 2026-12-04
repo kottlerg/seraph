@@ -251,7 +251,8 @@ pub fn parse_bpb(
         Err(fat_parse::BpbError::UnsupportedSectorSize) =>
         {
             std::os::seraph::log!(
-                warn: "unsupported BPB: bytes_per_sector is not the device block size {block_size}"
+                warn: "unsupported BPB: bytes_per_sector is not the device block size {}",
+                byte_size::ByteSize(u64::from(block_size))
             );
             return false;
         }

@@ -36,17 +36,16 @@ direct console paths remain as fallbacks for the life of the system.
    append, the kernel writes them directly again, and before a failure report it writes the
    records no reader has written
    ([core/kernel/docs/kernel-log.md](../core/kernel/docs/kernel-log.md)). A stall's lines are
-   bounded on the console: the kernel's report `klog: reader stalled, record=<n> ...` comes
-   before the first line it writes directly, and the record `klog: reader attached again,
-   record=<n>`, which the reader writes when it reads again, after the last
-   ([core/kernel/docs/kernel-log.md](../core/kernel/docs/kernel-log.md) § Readers). In a normally-composed
-   boot the reader is init-logd and then real-logd (items 3 and 4), which write each record as a
-   `[kernel]` line between whole userspace lines; in a ktest boot it is ktest. The kernel
-   framebuffer renderer is similarly **retained**: it carries the console lines the kernel writes
-   directly (`kprintln!` with no reader attached, and `kprintln_direct!`), including the
+   bounded on the console (that document's § Readers): the kernel's report `klog: reader stalled,
+   record=<n> ...` comes before the first line it writes directly, and the record `klog: reader
+   attached again, record=<n>`, which the reader writes when it reads again, after the last. In a
+   normally-composed boot the reader is init-logd and then real-logd (items 3 and 4), which write
+   each record as a `[kernel]` line between whole userspace lines; in a ktest boot it is ktest. The
+   kernel framebuffer renderer is similarly **retained**: it carries the console lines the kernel
+   writes directly (`kprintln!` with no reader attached, and `kprintln_direct!`), including the
    address-free header line of a fatal `KERNEL EXCEPTION` dump, while the panic path itself is
-   serial-only (`console::panic_write_fmt`). The dump's kernel-address lines are serial-only.
-   The kernel never becomes a client of the userspace serial or framebuffer driver.
+   serial-only (`console::panic_write_fmt`). The dump's kernel-address lines are serial-only. The
+   kernel never becomes a client of the userspace serial or framebuffer driver.
 
    A **serial-only class** of kernel output writes the UART but skips the
    framebuffer and is never a kernel log record: the spin-locking `kprintln_serial!` /

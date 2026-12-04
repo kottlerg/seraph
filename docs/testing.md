@@ -2343,8 +2343,8 @@ run the PR owes, blocks the PR. Of a run that ran beside another QEMU and HANGs 
 check, the outcome judged is its re-run's alone (When the runs are owed). A flagged row of the
 timing report is neither a HANG nor a failure.
 
-**Disk variations.** Four svctest boots, on each architecture, vary the disk: a 4Kn disk (`mkdisk
---block-size 4096`), booted from a 4096-byte-block ESP with its root and data partitions at
+**Disk variations.** Four svctest boots on x86_64, and five on riscv64, vary the disk: a 4Kn disk
+(`mkdisk --block-size 4096`), booted from a 4096-byte-block ESP with its root and data partitions at
 4096-byte blocks; the data and swap partitions on a second disk, which the storage statement the
 pack stages names (`mkdisk --split-data`, booted with `--second-disk disk-data.img`), so `/data`
 lives only there; the same two disks on one `INTx` line (`--second-disk-shared-line`, which moves
@@ -2363,11 +2363,11 @@ Delivery), and [xtask/README.md](../xtask/README.md#cargo-xtask-run) gives the o
 staged as the canonical cells stage it, and its pass marker passes each boot. Each budget, 900 s, is
 the larger of three times the slowest of these boots on the reference host (the riscv64 8192-byte
 boot, 296 s) and that boot plus 100 s, rounded up to a minute, the rule the boundary budgets above
-follow; a change to these boots' times re-derives it. Each boot is a storage cell (Device surfaces
-above): in the commands below, 4kn is the first `run --runs` boot, second-disk the second,
+follow; a change to these boots' times re-derives it. The boots make the four storage cells (Device
+surfaces above): in the commands below, 4kn is the first `run --runs` boot, second-disk the second,
 shared-line the third (and on riscv64 the fourth), and oversize-block the last, each after the
 `mkdisk` before it; a PR that owes some of the cells runs those boots, and the release host runs run
-all four.
+every boot of the list.
 
 ```sh
 # Disk variations, per architecture (clean between architectures):

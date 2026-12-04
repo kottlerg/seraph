@@ -60,6 +60,16 @@
 //! calls over the time outside the stalls come at a rate that gives that many
 //! over its whole window, and as the kernel running the probe too little
 //! otherwise (`svctest_fair_judge`).
+//!
+//! A shortfall the host stalls caused fails the boot as well, though the
+//! phase does not control the host: the phase then judged nothing, and a pass
+//! would let the host's scheduling alone pass it. The watcher's attribution
+//! also rests on the kernel waking an RT sleeper on time, so a kernel that
+//! delayed the watcher's wakes would show its delay as host stalls, and a pass
+//! on them could hide the defect the phase is there to catch. The failure is
+//! a timing failure in the sense of docs/testing.md § Coverage tiers (When
+//! the runs are owed): a boot that ran beside another QEMU and fails this way
+//! is run again once with `--alone`, and the re-run's outcome stands.
 
 use std::os::seraph::thread::BuilderExt;
 use std::process::Command;
@@ -506,7 +516,8 @@ fn judge(probe: &Probe, rate: &Rate, quiet_median: Duration)
 /// the load `what`, those past [`TIMED_BOUND`] that a host stall overlaps
 /// left out, is taken over at least [`MIN_MEDIAN_CALLS`] calls and is at most
 /// [`MEDIAN_FACTOR`] times `quiet_median`, or [`TIMED_BOUND`] when that is
-/// more.
+/// more. A shortfall of calls fails it whatever its cause, host stalls
+/// included (the module documentation says why).
 fn judge_median(service: &str, what: &str, run: &SpinRun, quiet_median: Duration)
 {
     let bound = quiet_median.saturating_mul(MEDIAN_FACTOR).max(TIMED_BOUND);

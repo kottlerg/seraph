@@ -256,7 +256,9 @@ pub const fn kill_lines(start: &SinkStart, reached: Reached) -> KillLines
 /// After the instance's owner bit a log call could go to an endpoint no one
 /// drains, since its handover may have released init-logd, and these are the
 /// last lines before a critical log sink's shutdown; the print lands beside
-/// init-logd's last lines only when the hang lies inside the handover
+/// init-logd's last lines only when init-logd still serves: when the hang
+/// lies inside the handover, or when an earlier instance reached its owner
+/// step and died before init-logd acknowledged its release ([`InitLogd`])
 /// (`docs/console-model.md` § Ownership across the boot lifecycle). With no
 /// driver to print on nothing can land beside them, and init-logd, when it
 /// still serves, writes the logged lines.

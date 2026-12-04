@@ -38,6 +38,8 @@ memmgr/
 │                               # worker, the store, restore
 │   ├── capture.rs              # CAPTURE_CHUNKS: a held target's regions described,
 │                               # their content written into procmgr's frames
+│   ├── chunk_space.rs          # A receive thread's chunk buffer and per-CPU
+│                               # chunk window, where it reads a chunk's source
 │   ├── object.rs               # OBJECT_READ, FILL_REGION, MARK_CHECKPOINT: an
 │                               # object's pages read, copied into the caller's
 │                               # regions, and its checkpoint mark

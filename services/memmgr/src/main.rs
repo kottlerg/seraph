@@ -37,7 +37,10 @@ use syscall_abi::{
     FAULT_ACCESS_WRITE, MAP_EXECUTABLE, MAP_READ, MAP_WRITABLE, PAGE_SIZE, SyscallError,
 };
 
+use crate::chunk_space::ChunkSpace;
+
 mod capture;
+mod chunk_space;
 mod disk;
 mod evict;
 mod object;
@@ -155,11 +158,13 @@ const FRAME_VA_UNMAPPED: u64 = u64::MAX;
 // reservation-arena zones) are free in its address space. memmgr's private
 // windows, in address order, all below `MAIN_TLS_WINDOW.base`:
 //
-//   eviction windows    [evict::EVICT_ZONE_VA, + 256 KiB)   a job's input, a
-//                                                            restore's victim,
-//                                                            a chunk's stream
-//   swap window        [disk::SWAP_WINDOW_VA, + 64 KiB)  a swap service's
-//                                                            buffer
+//   eviction windows    [evict::EVICT_ZONE_VA, + 192 KiB)   a job's input, a
+//                                                            restore's victim
+//   chunk windows       [chunk_space::CHUNK_WINDOW_ZONE_VA,  a window per CPU:
+//                        CHUNK_WINDOW_ZONE_END)              a chunk's store
+//                                                            runs, its runs,
+//                                                            or a swap
+//                                                            service's buffer
 //   receive threads     [THREAD_ZONE_VA, THREAD_ZONE_END)   a slot per CPU:
 //                                                            a stack, an IPC
 //                                                            buffer page and
@@ -230,7 +235,8 @@ pub(crate) const CHUNK_BUF_BYTES: usize = CHUNK_BYTES as usize;
 /// A receive thread's own buffer, where it decodes a chunk's pages before it
 /// writes them into the frames that take them through the kernel
 /// (`SYS_MEMORY_WRITE`), which reads a page-aligned source: a restore's
-/// (`evict::restore`) and a capture's (`capture::chunk`). It lies in the
+/// (`evict::restore`) and a capture's (`capture::chunk`). A `SWAP_RESTORE`
+/// copies and opens a slot's bytes in it first (`disk::restore`). It lies in the
 /// thread's slot of the receive-thread zone ([`THREAD_ZONE_VA`]), mapped once
 /// when the thread starts, and only that thread reaches it, through its
 /// [`Answer`] (services/memmgr/docs/memory-pool.md § Receive threads).
@@ -296,8 +302,8 @@ const META_ARENA_HIGH_END: u64 = 1 << 56;
 // Zone-map invariants: each window ends before the next begins, and the
 // arena's worst-case base draw leaves its low zone non-empty.
 const _: () = {
-    assert!(evict::EVICT_ZONE_END <= disk::SWAP_WINDOW_VA);
-    assert!(disk::SWAP_WINDOW_END <= THREAD_ZONE_VA);
+    assert!(evict::EVICT_ZONE_END <= chunk_space::CHUNK_WINDOW_ZONE_VA);
+    assert!(chunk_space::CHUNK_WINDOW_ZONE_END <= THREAD_ZONE_VA);
     assert!(THREAD_ZONE_VA.is_multiple_of(PAGE_SIZE) && THREAD_ZONE_END <= disk::SWAP_SLOTS_VA);
     assert!(CHUNK_BUF_OFFSET + CHUNK_BUF_PAGES <= THREAD_SLOT_PAGES);
     assert!(disk::SWAP_SLOTS_END <= PHYS_TABLE_TEMP_VA);
@@ -558,6 +564,31 @@ fn lock_ledger() -> Held
     held
 }
 
+/// Move the turn of `answer` from the stripe it holds to the stripe of the
+/// process `key` ([`STRIPES`]), and run `f` there with the thread's chunk
+/// space, all with G released ([`release_for`]): a request that arrives on
+/// one process's stripe and acts on another's chunk (`SWAP_RESTORE`, on the
+/// swap service's) moves to it before it acts. The order holds by
+/// construction: the turn drops its stripe before it takes the next, so it
+/// never holds two, and takes it with G released, so a stripe is always taken
+/// before G (services/memmgr/docs/memory-pool.md § Concurrency). The new
+/// stripe is released once the reply is settled, as the turn's first would
+/// have been.
+fn switch_stripe<R>(
+    held: &mut Held,
+    answer: &mut Answer,
+    key: u64,
+    f: impl FnOnce(&mut ChunkSpace) -> R,
+) -> R
+{
+    release_for(held, || {
+        // The stripe held goes before the next is taken.
+        drop(answer.stripe.take());
+        answer.stripe = Some(STRIPES.lock(key));
+        f(&mut answer.space)
+    })
+}
+
 /// Run `f` with G released, after sending the limit events of the section
 /// it ends ([`signal_limits`]), and take G again for a new section, of the
 /// same kind ([`HOLDS`]). G is never held across a receive, a reply, a wait
@@ -572,21 +603,66 @@ fn release_for<R>(held: &mut Held, f: impl FnOnce() -> R) -> R
     r
 }
 
-/// The times memmgr made an evicted chunk resident under G, for a fault
+/// The times memmgr made an evicted chunk resident, for a fault
 /// ([`evict::make_resident`]) or a `SWAP_RESTORE` (`disk`), a count, and the
-/// microseconds G was held across them, reported in `QUERY_POOL_STATUS`
+/// microseconds G was held for them, reported in `QUERY_POOL_STATUS`
 /// `data[28]` and `data[29]` (services/memmgr/docs/ipc-interface.md
-/// § Label 6): such a restore runs under G whole, so these show what it costs
-/// the other receive threads ([`count_restore`]).
+/// § Label 6): the sections of each under G, its admission, selection and
+/// record and its completion, or a remap's one section, but neither the fill
+/// and the map, which run with G released (`evict::restore`), nor a
+/// page-table funding they take G for, so these show what a restore costs the
+/// other receive threads ([`RestoreClock`]).
 static RESTORES: AtomicU64 = AtomicU64::new(0);
 static RESTORE_HELD_US: AtomicU64 = AtomicU64::new(0);
 
-/// Count a restore that began at `start` ([`elapsed_us`]) and held G
-/// throughout ([`RESTORES`]).
-pub(crate) fn count_restore(start: u64)
+/// The microseconds one restore holds G ([`RESTORES`]): running from its
+/// start, under G, paused while the restore releases G, and counted once at
+/// its end.
+pub(crate) struct RestoreClock
 {
-    RESTORES.fetch_add(1, Ordering::Relaxed);
-    RESTORE_HELD_US.fetch_add(elapsed_us().saturating_sub(start), Ordering::Relaxed);
+    held_us: u64,
+    /// [`elapsed_us`] when the clock last ran on, `None` while paused.
+    since: Option<u64>,
+}
+
+impl RestoreClock
+{
+    /// A clock running from now, G held.
+    pub(crate) fn start() -> Self
+    {
+        Self {
+            held_us: 0,
+            since: Some(elapsed_us()),
+        }
+    }
+
+    /// G is released: the clock stops.
+    pub(crate) fn pause(&mut self)
+    {
+        if let Some(since) = self.since.take()
+        {
+            self.held_us = self
+                .held_us
+                .saturating_add(elapsed_us().saturating_sub(since));
+        }
+    }
+
+    /// G is held again: the clock runs on.
+    pub(crate) fn resume(&mut self)
+    {
+        if self.since.is_none()
+        {
+            self.since = Some(elapsed_us());
+        }
+    }
+
+    /// Count the restore and the microseconds it held G ([`RESTORES`]).
+    pub(crate) fn count(mut self)
+    {
+        self.pause();
+        RESTORES.fetch_add(1, Ordering::Relaxed);
+        RESTORE_HELD_US.fetch_add(self.held_us, Ordering::Relaxed);
+    }
 }
 
 /// The microseconds since boot (`SystemInfoType::ElapsedUs`), `0` when the
@@ -2744,11 +2820,32 @@ const MAKE_RESIDENT_CHUNKS: u32 = 4;
 /// that need nothing.
 const MAKE_RESIDENT_VISITS: u32 = 64;
 
+/// Make the chunk at `chunk_base` of the region `reg`, `region`, of `rec`,
+/// whose address space is `aspace`, resident for `MAKE_RESIDENT`
+/// ([`evict::make_resident`]). [`RESTORES`] does not count it: it is no
+/// fault's restore. `false` when it fails.
+fn make_resident_for_read(
+    held: &mut Held,
+    (rec, reg, region, chunk_base, aspace): (NodeIdx, NodeIdx, &DemandRegion, u64, u64),
+    answer: &mut Answer,
+) -> bool
+{
+    let at = evict::ChunkAt {
+        rec,
+        reg,
+        region,
+        page_base: chunk_base,
+        aspace,
+    };
+    evict::make_resident(held, &at, answer.space(), &mut RestoreClock::start()).is_ok()
+}
+
 /// Make a range of a process's demand regions resident for a debugger's read
 /// (services/memmgr/docs/ipc-interface.md § Label 21), doing for each page
 /// what a read fault on it does when that read takes no page: each evicted
-/// chunk the range meets is restored from the store, or mapped back while its
-/// eviction is in flight ([`evict::make_resident`]), which counts as an
+/// chunk the range meets is restored from the store, G released for its fill
+/// and map, or mapped back while its eviction is in flight
+/// ([`evict::make_resident`]), which counts as an
 /// access in its age, and an attachment's page with no copy of its own maps
 /// its origin read-only ([`resident_origin`]); a page of an ordinary region
 /// no fault backed stays not present. A chunk on disk is posted
@@ -2769,12 +2866,7 @@ const MAKE_RESIDENT_VISITS: u32 = 64;
 /// swap service has had time to restore it. Word 2 is where the walk stopped,
 /// past every chunk it posted, from which a sender that will wait no longer
 /// asks again, leaving the posted chunks not present.
-fn handle_make_resident(
-    l: &mut MemLedger,
-    req: &IpcMessage,
-    answer: &mut Answer,
-    procmgr_badge: u64,
-)
+fn handle_make_resident(held: &mut Held, req: &IpcMessage, answer: &mut Answer, procmgr_badge: u64)
 {
     if req.badge != procmgr_badge
     {
@@ -2782,7 +2874,7 @@ fn handle_make_resident(
         return;
     }
     let (va, len) = (req.word(1), req.word(2));
-    let (Some(rec), Some(end)) = (l.find(req.word(0)), va.checked_add(len))
+    let (Some(rec), Some(end)) = (held.find(req.word(0)), va.checked_add(len))
     else
     {
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
@@ -2793,7 +2885,7 @@ fn handle_make_resident(
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
         return;
     }
-    let aspace = l.aspace_cap(rec);
+    let aspace = held.aspace_cap(rec);
     let wants = disk::wants_registered();
     let mut at = va & !(PAGE_SIZE - 1);
     let (mut made, mut visits) = (0u32, 0u32);
@@ -2805,7 +2897,7 @@ fn handle_make_resident(
         && aspace != 0
         && made < MAKE_RESIDENT_CHUNKS
         && visits < MAKE_RESIDENT_VISITS
-        && let Some((reg, node)) = l.region_from(rec, at)
+        && let Some((reg, node)) = held.region_from(rec, at)
         && node.region.va_base < end
     {
         visits = visits.saturating_add(1);
@@ -2813,14 +2905,14 @@ fn handle_make_resident(
         let from = at.max(node.region.va_base);
         // An attachment's page no write copied has no entry, yet a read maps
         // its origin: the walk visits each of its chunks from `from`.
-        let attachment = l.attachment(reg);
+        let attachment = held.attachment(reg);
         let next = if attachment.is_some()
         {
             Some(from)
         }
         else
         {
-            l.next_chunk_with_entry(reg, from)
+            held.next_chunk_with_entry(reg, from)
         };
         let Some(next) = next
         else
@@ -2834,14 +2926,14 @@ fn handle_make_resident(
             at = end;
             break;
         }
-        let entry = l.chunk_at(reg, chunk_base);
+        let entry = held.chunk_at(reg, chunk_base);
         let path = free_pool::resident_path(&entry, wants);
         match path
         {
             ResidentPath::Restore =>
             {
-                let buf = answer.chunk_buf();
-                if evict::make_resident(l, rec, reg, &node.region, chunk_base, aspace, buf).is_err()
+                let at = (rec, reg, &node.region, chunk_base, aspace);
+                if !make_resident_for_read(held, at, answer)
                 {
                     answer.set_status(memmgr_errors::OUT_OF_MEMORY_BEST_EFFORT);
                     return;
@@ -2852,7 +2944,7 @@ fn handle_make_resident(
             // a fault; the reply sends the reader back here.
             ResidentPath::Want =>
             {
-                if disk::post_want(l, entry.disk())
+                if disk::post_want(held, entry.disk())
                 {
                     pending.get_or_insert(chunk_base);
                 }
@@ -2868,7 +2960,7 @@ fn handle_make_resident(
             && matches!(path, ResidentPath::Skip | ResidentPath::Restore)
         {
             let Ok((resume, mapped)) =
-                resident_origin(l, rec, reg, &node.region, att, next, aspace)
+                resident_origin(held, rec, reg, &node.region, att, next, aspace)
             else
             {
                 answer.set_status(memmgr_errors::OUT_OF_MEMORY_BEST_EFFORT);
@@ -3459,24 +3551,25 @@ fn handle_fault(held: &mut Held, req: &IpcMessage, answer: &mut Answer)
         free_pool::FaultPath::Remap | free_pool::FaultPath::RestoreFromStore
     )
     {
-        // The restore runs under G whole; its hold is counted (`RESTORES`).
-        let start = elapsed_us();
-        let made = evict::make_resident(
-            l,
+        // A restore releases G for its fill and map, its process's stripe
+        // held throughout; its holds of G are counted (`RESTORES`).
+        let at = evict::ChunkAt {
             rec,
             reg,
-            &region,
+            region: &region,
             page_base,
-            aspace_cap,
-            answer.chunk_buf(),
-        );
-        count_restore(start);
+            aspace: aspace_cap,
+        };
+        let mut clock = RestoreClock::start();
+        let made = evict::make_resident(held, &at, answer.space(), &mut clock);
+        clock.count();
         if let Err((reason, detail)) = made
         {
             decline_fault(answer, reason, detail);
             return;
         }
     }
+    let l: &mut MemLedger = held;
     // The part of the faulting page's chunk no earlier run backs. None: the
     // page itself is backed, because another thread's fault on it was served
     // first, and that mapping satisfies this granted access. Resume. Else
@@ -4145,21 +4238,75 @@ fn map_job_locked(
     }
 }
 
-/// Where [`place_released`]'s section with G released stopped.
-enum Placing
+/// Make the maps of each of `jobs` in turn, as [`run_map_job`] makes one,
+/// from the `from`th map counted across them; the ones before it are made
+/// already. Needs no G. Returns the index across them of the map that failed
+/// and its error.
+fn run_map_jobs(aspace_cap: u64, jobs: &[MapJob], from: usize) -> Result<(), (usize, i64)>
+{
+    let mut base: usize = 0;
+    for (i, job) in jobs.iter().enumerate()
+    {
+        // A job's map count serves only to pass over its maps made already
+        // and to index the jobs after it: a demand fault's one job, mapped
+        // from its first map, counts none.
+        let maps = if i.saturating_add(1) == jobs.len() && from <= base
+        {
+            usize::MAX
+        }
+        else
+        {
+            map_count(job)
+        };
+        if from < base.saturating_add(maps)
+        {
+            run_map_job(aspace_cap, job, from.saturating_sub(base))
+                .map_err(|(index, e)| (base.saturating_add(index), e))?;
+        }
+        base = base.saturating_add(maps);
+    }
+    Ok(())
+}
+
+/// The maps [`run_map_job`] makes for `job`: one per leaf-table window of
+/// each step.
+fn map_count(job: &MapJob) -> usize
+{
+    let step = job.step.max(1);
+    let mut maps: usize = 0;
+    let mut done: u64 = 0;
+    while done < job.pages
+    {
+        let pages = step.min(job.pages.saturating_sub(done));
+        let base = job.va.saturating_add(done.saturating_mul(PAGE_SIZE));
+        maps = maps.saturating_add(leaf_windows(base, pages).count());
+        done = done.saturating_add(pages);
+    }
+    maps
+}
+
+/// Where [`place_jobs_released`]'s section with G released stopped.
+enum Placing<E>
 {
     /// The `prepare` step failed with this error.
-    Prepare(i64),
+    Prepare(E),
     /// The map of this index failed with this error.
     Map(usize, i64),
 }
 
+/// Why [`place_jobs_released`] placed nothing.
+pub(crate) enum Placed<E>
+{
+    /// The `prepare` step failed with this error; nothing was mapped.
+    Prepare(E),
+    /// A map failed as [`map_client_chunk`]'s does; the maps before it may
+    /// stand.
+    Map(MapRefusal),
+}
+
 /// Run `prepare` and make the maps of `job` into the client address space
-/// of `target` with G released, as [`map_job_locked`] does under G: a map
-/// the client's page-table pool cannot fund takes G for the funding alone
-/// ([`fund_client_page_tables`], beside `pending` pages) and releases it to
-/// map again. G is held on return. A failed `prepare` maps nothing and ends
-/// with [`MapRefusal::Map`].
+/// of `target` with G released ([`place_jobs_released`]). A failed
+/// `prepare` maps nothing and ends with [`MapRefusal::Map`].
 ///
 /// # Errors
 /// As [`map_client_chunk`]'s.
@@ -4171,6 +4318,32 @@ fn place_released(
     prepare: impl FnOnce() -> Result<(), i64>,
 ) -> Result<(), MapRefusal>
 {
+    place_jobs_released(held, target, core::slice::from_ref(job), pending, prepare).map_err(
+        |placed| match placed
+        {
+            Placed::Prepare(e) => MapRefusal::Map(e),
+            Placed::Map(refusal) => refusal,
+        },
+    )
+}
+
+/// Run `prepare` and make the maps of each of `jobs` into the client
+/// address space of `target` with G released, as [`map_job_locked`] does
+/// under G: a map the client's page-table pool cannot fund takes G for the
+/// funding alone ([`fund_client_page_tables`], beside `pending` pages) and
+/// releases it to map again. G is held on return.
+///
+/// # Errors
+/// [`Placed::Prepare`] with `prepare`'s error, nothing then mapped, and
+/// [`Placed::Map`] as [`map_client_chunk`]'s.
+pub(crate) fn place_jobs_released<E>(
+    held: &mut Held,
+    target: &FaultTarget,
+    jobs: &[MapJob],
+    pending: u64,
+    prepare: impl FnOnce() -> Result<(), E>,
+) -> Result<(), Placed<E>>
+{
     let mut prepare = Some(prepare);
     let (mut from, mut rounds) = (0, 0u32);
     let aspace_cap = target.aspace_cap;
@@ -4181,19 +4354,19 @@ fn place_released(
             {
                 prepare().map_err(Placing::Prepare)?;
             }
-            run_map_job(aspace_cap, job, from).map_err(|(index, e)| Placing::Map(index, e))
+            run_map_jobs(aspace_cap, jobs, from).map_err(|(index, e)| Placing::Map(index, e))
         });
         match placing
         {
             Ok(()) => return Ok(()),
-            Err(Placing::Prepare(e)) => return Err(MapRefusal::Map(e)),
+            Err(Placing::Prepare(e)) => return Err(Placed::Prepare(e)),
             Err(Placing::Map(index, e)) =>
             {
                 if index != from
                 {
                     (from, rounds) = (index, 0);
                 }
-                fund_or_refuse(held, target, pending, e, rounds)?;
+                fund_or_refuse(held, target, pending, e, rounds).map_err(Placed::Map)?;
                 rounds = rounds.saturating_add(1);
             }
         }
@@ -5852,8 +6025,8 @@ struct Answer
     ep: u64,
     /// This thread's registered IPC buffer page ([`Self::new`]'s contract).
     ipc_buf: *mut u64,
-    /// This thread's chunk buffer ([`Self::new`]'s contract).
-    chunk_buf: *mut ChunkBuf,
+    /// This thread's chunk buffer and chunk window.
+    space: ChunkSpace,
     /// This thread's cache of free demand-chunk runs (`free_pool::FreePool`),
     /// [`NODE_NULL`] while it has none.
     cache: NodeIdx,
@@ -5865,16 +6038,14 @@ struct Answer
 impl Answer
 {
     /// An empty answer, sent through `ipc_buf` by receives on `ep`, which
-    /// memmgr's other receive threads share, with `chunk_buf` the thread's
-    /// chunk buffer ([`Self::chunk_buf`]).
+    /// memmgr's other receive threads share, with `space` the thread's chunk
+    /// buffer and chunk window ([`Self::space`]).
     ///
     /// # Safety
     /// `ipc_buf` must point to the calling thread's 4 KiB-aligned IPC buffer
-    /// page as registered via `syscall::ipc_buffer_set`, `chunk_buf` to the
-    /// thread's chunk buffer, mapped read-write for it alone and reached by
-    /// nothing but this answer, and the answer must stay on that thread, the
-    /// only one that sends through it.
-    const unsafe fn new(ep: u64, ipc_buf: *mut u64, chunk_buf: *mut ChunkBuf) -> Self
+    /// page as registered via `syscall::ipc_buffer_set`, and the answer must
+    /// stay on that thread, the only one that sends through it.
+    const unsafe fn new(ep: u64, ipc_buf: *mut u64, space: ChunkSpace) -> Self
     {
         Self {
             reply: ipc::serve::Reply::pooled(),
@@ -5883,20 +6054,17 @@ impl Answer
             stripe: None,
             ep,
             ipc_buf,
-            chunk_buf,
+            space,
             cache: NODE_NULL,
             slots: SlotCache::EMPTY,
         }
     }
 
-    /// This thread's chunk buffer, borrowed through the answer, so no two
-    /// borrows of it are live at once.
-    fn chunk_buf(&mut self) -> &mut ChunkBuf
+    /// This thread's chunk buffer and chunk window, borrowed through the
+    /// answer.
+    fn space(&mut self) -> &mut ChunkSpace
     {
-        // SAFETY: [`Self::new`]'s contract maps the buffer read-write for this
-        // thread alone and lets nothing but this answer reach it; the borrow
-        // of `self` keeps the reference unique while it lives.
-        unsafe { &mut *self.chunk_buf }
+        &mut self.space
     }
 
     /// Answer the caller with `msg`.
@@ -6290,7 +6458,6 @@ fn dispatch(held: &mut Held, req: &IpcMessage, answer: &mut Answer, boot: &InitB
         handle_fault(held, req, answer);
         return;
     }
-    let l: &mut MemLedger = held;
     let opcode = req.label & 0xFFFF;
     let (kept, stray) = attached.split_at(contract_cap_count(opcode, attached.len()));
     delete_caps(stray);
@@ -6314,7 +6481,7 @@ fn dispatch(held: &mut Held, req: &IpcMessage, answer: &mut Answer, boot: &InitB
         answer.set_status(memmgr_errors::UNAUTHORIZED);
         return;
     }
-    route(l, opcode, req, kept, answer, boot);
+    route(held, opcode, req, kept, answer, boot);
 }
 
 /// Hand a budget-node request to its label's handler, with the caps its
@@ -6368,7 +6535,7 @@ fn route_node(
 /// Hand a request a client sent to its label's handler, with the caps its
 /// contract keeps ([`dispatch`]).
 fn route(
-    l: &mut MemLedger,
+    held: &mut Held,
     opcode: u64,
     req: &IpcMessage,
     kept: &[u64],
@@ -6380,59 +6547,59 @@ fn route(
     {
         memmgr_labels::REQUEST_MEMORY_CAPS =>
         {
-            handle_request_memory_caps(l, req, kept, answer, boot.service_ep);
+            handle_request_memory_caps(held, req, kept, answer, boot.service_ep);
         }
         memmgr_labels::RELEASE_MEMORY_CAPS =>
         {
-            handle_release_memory_caps(l, req, answer);
+            handle_release_memory_caps(held, req, answer);
         }
         memmgr_labels::REGISTER_PROCESS =>
         {
-            handle_register_process(l, req, kept, answer, boot.service_ep, boot.procmgr_badge);
+            handle_register_process(held, req, kept, answer, boot.service_ep, boot.procmgr_badge);
         }
         memmgr_labels::PROCESS_DIED =>
         {
-            handle_process_died(l, req, answer, boot.procmgr_badge);
+            handle_process_died(held, req, answer, boot.procmgr_badge);
         }
         memmgr_labels::DONATE_MEMORY_CAPS =>
         {
-            handle_donate_memory_caps(l, req.badge, kept, answer, boot.procmgr_badge);
+            handle_donate_memory_caps(held, req.badge, kept, answer, boot.procmgr_badge);
         }
         memmgr_labels::QUERY_POOL_STATUS =>
         {
-            handle_query_pool_status(l, answer, boot);
+            handle_query_pool_status(held, answer, boot);
         }
         memmgr_labels::REGISTER_REGION =>
         {
-            handle_register_region(l, req, answer);
+            handle_register_region(held, req, answer);
         }
         memmgr_labels::UNREGISTER_REGION =>
         {
-            handle_unregister_region(l, req, answer);
+            handle_unregister_region(held, req, answer);
         }
         memmgr_labels::DELEGATE_ASPACE =>
         {
-            handle_delegate_aspace(l, req, kept, answer, boot.procmgr_badge);
+            handle_delegate_aspace(held, req, kept, answer, boot.procmgr_badge);
         }
         memmgr_labels::QUERY_MEMORY_USAGE =>
         {
-            handle_query_memory_usage(l, req, answer);
+            handle_query_memory_usage(held, req, answer);
         }
         memmgr_labels::REGISTER_PRESSURE =>
         {
-            handle_register_pressure(l, req, kept, answer);
+            handle_register_pressure(held, req, kept, answer);
         }
         memmgr_labels::EXTEND_REGION =>
         {
-            handle_extend_region(l, req, answer);
+            handle_extend_region(held, req, answer);
         }
         memmgr_labels::SHRINK_REGION =>
         {
-            handle_shrink_region(l, req, answer);
+            handle_shrink_region(held, req, answer);
         }
         memmgr_labels::DISCARD_RANGE =>
         {
-            handle_discard_range(l, req, answer);
+            handle_discard_range(held, req, answer);
         }
         memmgr_labels::MAKE_RESIDENT
         | memmgr_labels::MAKE_PRIVATE
@@ -6440,28 +6607,28 @@ fn route(
         | memmgr_labels::MARK_CHECKPOINT
         | memmgr_labels::MARK_NO_LEND =>
         {
-            route_procmgr(l, opcode, req, kept, answer, boot);
+            route_procmgr(held, opcode, req, kept, answer, boot);
         }
         memmgr_labels::NODE_SET_MAX..=memmgr_labels::NODE_RELEASE
         | memmgr_labels::CREATE_SUB_NODE
         | memmgr_labels::NODE_SET_RECLAIM
         | memmgr_labels::NODE_CHARGE_HANDLE =>
         {
-            route_node(l, opcode, req, kept, answer, boot.service_ep);
+            route_node(held, opcode, req, kept, answer, boot.service_ep);
         }
         memmgr_labels::REGISTER_DONATION_END =>
         {
-            handle_register_donation_end(l, req, kept, answer);
+            handle_register_donation_end(held, req, kept, answer);
         }
         memmgr_labels::SWAP_REGISTER..=memmgr_labels::SWAP_WANTED =>
         {
-            disk::route(l, opcode, req, kept, answer, boot.service_ep);
+            disk::route(held, opcode, req, kept, answer, boot.service_ep);
         }
         memmgr_labels::SEAL_OBJECT..=memmgr_labels::OBJECT_RELEASE
         | memmgr_labels::OBJECT_READ
         | memmgr_labels::FILL_REGION =>
         {
-            route_object(l, opcode, req, kept, answer, boot.service_ep);
+            route_object(held, opcode, req, kept, answer, boot.service_ep);
         }
         _ =>
         {
@@ -6474,7 +6641,7 @@ fn route(
 /// `MAKE_PRIVATE`, `CAPTURE_CHUNKS`, `MARK_CHECKPOINT`, `MARK_NO_LEND`)
 /// to its handler, which checks the badge.
 fn route_procmgr(
-    l: &mut MemLedger,
+    held: &mut Held,
     opcode: u64,
     req: &IpcMessage,
     kept: &[u64],
@@ -6485,14 +6652,17 @@ fn route_procmgr(
     let procmgr_badge = boot.procmgr_badge;
     match opcode
     {
-        memmgr_labels::MAKE_RESIDENT => handle_make_resident(l, req, answer, procmgr_badge),
-        memmgr_labels::MAKE_PRIVATE => handle_make_private(l, req, answer, procmgr_badge),
-        memmgr_labels::MARK_NO_LEND => handle_mark_no_lend(l, req, answer, procmgr_badge),
+        memmgr_labels::MAKE_RESIDENT => handle_make_resident(held, req, answer, procmgr_badge),
+        memmgr_labels::MAKE_PRIVATE => handle_make_private(held, req, answer, procmgr_badge),
+        memmgr_labels::MARK_NO_LEND => handle_mark_no_lend(held, req, answer, procmgr_badge),
         memmgr_labels::MARK_CHECKPOINT =>
         {
-            object::handle_mark_checkpoint(l, req, kept, answer, procmgr_badge, boot.service_ep);
+            object::handle_mark_checkpoint(held, req, kept, answer, procmgr_badge, boot.service_ep);
         }
-        _ => capture::handle_capture_chunks(l, req, kept, answer, procmgr_badge, boot.service_ep),
+        _ =>
+        {
+            capture::handle_capture_chunks(held, req, kept, answer, procmgr_badge, boot.service_ep);
+        }
     }
 }
 
@@ -6572,7 +6742,7 @@ fn main(startup: &StartupInfo, sched_control: u64) -> !
     // any of them starts. A
     // receive thread with no chunk buffer could restore no chunk: memmgr
     // refuses to serve without the main thread's, as without its boot records.
-    let Some(chunk_buf) = map_chunk_buf(l, 0)
+    let Some(space) = map_chunk_space(l, 0)
     else
     {
         syscall::thread_exit();
@@ -6585,7 +6755,7 @@ fn main(startup: &StartupInfo, sched_control: u64) -> !
     {
         syscall::thread_exit();
     };
-    serve(evict::RECLAIM_WAIT_MS, ipc_buf, chunk_buf, boot)
+    serve(evict::RECLAIM_WAIT_MS, ipc_buf, space, boot)
 }
 
 /// The bootstrap init handed memmgr, which every receive thread reads: set by
@@ -6627,7 +6797,8 @@ fn start_receive_threads(l: &mut MemLedger, self_cspace: u64, sched: u64)
 /// `thread_pages` pages from the pool retyped into the thread, at
 /// `ipc::sched_policy::MEMMGR_PRIORITY` under memmgr's `SchedControl` cap
 /// `sched`, hard-affine to the CPU, a run mapped as its stack and its IPC
-/// buffer page, and a run mapped as its chunk buffer ([`map_chunk_buf`]).
+/// buffer page, and a run mapped as its chunk buffer, with its chunk window's
+/// page tables made ([`map_chunk_space`]).
 /// The runs leave the pool for good and stay in `pool_total` as memmgr's
 /// metadata. The thread has no fault handler: its fault, like any
 /// exit of a receive thread, ends memmgr. `false` when it cannot start.
@@ -6668,7 +6839,7 @@ fn start_receive_thread(
         return false;
     }
     l.add_own_pages(u64::from(run_pages));
-    if map_chunk_buf(l, cpu).is_none()
+    if map_chunk_space(l, cpu).is_none()
     {
         return false;
     }
@@ -6714,11 +6885,13 @@ fn start_receive_thread(
 
 /// Map CPU `cpu`'s chunk buffer, in its slot of the receive-thread zone
 /// ([`THREAD_ZONE_VA`]), from a contiguous run of the pool, which leaves the
-/// pool for good as memmgr's metadata, and return it. Mapped when the thread
-/// starts, while the pool is full, never later: a restore needs the buffer
-/// most under memory pressure, where a map would be likeliest to fail.
-/// `None` when no run or no map is to be had.
-fn map_chunk_buf(l: &mut MemLedger, cpu: u64) -> Option<*mut ChunkBuf>
+/// pool for good as memmgr's metadata, and make the page tables of its chunk
+/// window (`chunk_space::prepare_window`), and return the two as the
+/// thread's chunk space. Made when the thread starts, while the pool is full,
+/// never later: a restore needs them most under memory pressure, where a map
+/// or a page table's funding would be likeliest to fail. `None` when no run
+/// or no map is to be had.
+fn map_chunk_space(l: &mut MemLedger, cpu: u64) -> Option<ChunkSpace>
 {
     let va = THREAD_ZONE_VA
         .saturating_add(cpu.saturating_mul(THREAD_SLOT_PAGES * PAGE_SIZE))
@@ -6732,8 +6905,20 @@ fn map_chunk_buf(l: &mut MemLedger, cpu: u64) -> Option<*mut ChunkBuf>
         return_taken(l, run, run_pages, phys);
         return None;
     }
+    let Some(window) = chunk_space::prepare_window(l, run, cpu)
+    else
+    {
+        // SAFETY: as above; the slot holds nothing memmgr runs on yet.
+        let _ = unsafe { syscall::mem_unmap(self_aspace(), va, CHUNK_BUF_PAGES) };
+        return_taken(l, run, run_pages, phys);
+        return None;
+    };
     l.add_own_pages(u64::from(run_pages));
-    Some(va as *mut ChunkBuf)
+    // SAFETY: the buffer is mapped read-write in CPU `cpu`'s slot, and the
+    // window's page tables are made with nothing mapped there; only the
+    // thread of that CPU reaches either, through the space it is handed or
+    // makes again from its slot (`receive_entry`).
+    Some(unsafe { ChunkSpace::new(va as *mut ChunkBuf, window) })
 }
 
 /// A cache of free demand-chunk runs for the calling receive thread
@@ -6837,7 +7022,8 @@ fn refill_slots(held: &mut Held, answer: &mut Answer)
 }
 
 /// A receive thread other than the main one: register its IPC buffer page,
-/// `ipc_page`, and serve, with the chunk buffer of its slot.
+/// `ipc_page`, and serve, with the chunk buffer of its slot and the chunk
+/// window of its CPU.
 extern "C" fn receive_entry(ipc_page: u64) -> !
 {
     // SAFETY: `ipc_page` is this thread's IPC buffer page, mapped in its slot
@@ -6851,9 +7037,19 @@ extern "C" fn receive_entry(ipc_page: u64) -> !
     {
         syscall::thread_exit();
     };
-    // The slot's chunk buffer lies past the IPC page and a guard page.
+    // The slot's chunk buffer lies past the IPC page and a guard page; the
+    // slot's index is the thread's CPU, whose chunk window it uses.
     let chunk_buf = ipc_page.saturating_add((CHUNK_BUF_OFFSET - IPC_PAGE_OFFSET) * PAGE_SIZE);
-    serve(0, ipc_page as *mut u64, chunk_buf as *mut ChunkBuf, boot)
+    let cpu = ipc_page
+        .saturating_sub(THREAD_ZONE_VA + IPC_PAGE_OFFSET * PAGE_SIZE)
+        .checked_div(THREAD_SLOT_PAGES * PAGE_SIZE)
+        .unwrap_or(0);
+    // SAFETY: `start_receive_thread` mapped the buffer read-write in this
+    // thread's slot and made the page tables of its CPU's chunk window before
+    // it started the thread (`map_chunk_space`); only this thread reaches
+    // either.
+    let space = unsafe { ChunkSpace::new(chunk_buf as *mut ChunkBuf, chunk_space::window_va(cpu)) };
+    serve(0, ipc_page as *mut u64, space, boot)
 }
 
 /// A receive thread's loop (services/memmgr/docs/memory-pool.md
@@ -6869,7 +7065,7 @@ extern "C" fn receive_entry(ipc_page: u64) -> !
 fn serve(
     reclaim_wait_ms: u64,
     ipc_buf: *mut u64,
-    chunk_buf: *mut ChunkBuf,
+    space: ChunkSpace,
     boot: &'static InitBootstrap,
 ) -> !
 {
@@ -6877,10 +7073,9 @@ fn serve(
     // the kernel's rate-limited pre-allocate diagnostic and the loud
     // EXIT_RECV_WEDGE death itself.
     let mut guard = ipc::recv_guard::RecvGuard::new(|_, _| {});
-    // SAFETY: ipc_buf is this thread's registered IPC buffer page and
-    // chunk_buf its chunk buffer, mapped for it alone, and the answer stays on
-    // this thread, the only one that sends through it.
-    let mut answer = unsafe { Answer::new(boot.service_ep, ipc_buf, chunk_buf) };
+    // SAFETY: ipc_buf is this thread's registered IPC buffer page, and the
+    // answer stays on this thread, the only one that sends through it.
+    let mut answer = unsafe { Answer::new(boot.service_ep, ipc_buf, space) };
     answer.cache = add_cache();
     // The request buffer every receive reads into, valid while `has_req`.
     let mut req = IpcMessage::new(0);

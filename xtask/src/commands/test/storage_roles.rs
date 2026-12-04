@@ -64,7 +64,7 @@ const SWAP_MARKER: &str = "swap partition: ";
 
 /// swapd's line when vfsd hands it no swap partition. Kept in sync with
 /// `services/swapd/src/main.rs`.
-const NO_SWAP_MARKER: &str = "no swap partition; swap stays in RAM";
+const NO_SWAP_MARKER: &str = "] no swap partition";
 
 /// The text of vfsd's line for a role whose named partition is not on the
 /// disk the statement binds it to, after the role's name and up to that
@@ -460,7 +460,7 @@ mod tests
             "/data: no partition named by the storage statement, bound=PCI 0000:00:12.0 seen_disk=1 seen_location=PCI 0000:00:11.0",
             "swap: no partition named by the storage statement, bound=PCI 0000:00:12.0 seen_disk=1 seen_location=PCI 0000:00:11.0",
         ]);
-        untaken.push("[swapd] no swap partition; swap stays in RAM".into());
+        untaken.push("[swapd] no swap partition".into());
         check(&untaken, moved).unwrap();
         check(&untaken[..untaken.len() - 1], moved).unwrap_err();
         check(&untaken, [On::BootDisk; 4]).unwrap_err();
@@ -472,7 +472,7 @@ mod tests
             ESP,
             "/data: partition named by the storage statement, first_lba=2048 disk=1 location=PCI 0000:00:11.0",
             "swap: no partition named by the storage statement, bound=PCI 0000:00:12.0 seen_disk=1 seen_location=PCI 0000:00:11.0",
-            "[swapd] no swap partition; swap stays in RAM",
+            "[swapd] no swap partition",
         ]);
         check(&taken, moved).unwrap_err();
 
@@ -483,7 +483,7 @@ mod tests
             ESP,
             "/data: no partition named by the storage statement on PCI 0000:00:12.0, none found",
             "swap: no partition named by the storage statement, bound=PCI 0000:00:12.0 seen_disk=1 seen_location=PCI 0000:00:11.0",
-            "[swapd] no swap partition; swap stays in RAM",
+            "[swapd] no swap partition",
         ]);
         check(&unseen, moved).unwrap_err();
     }

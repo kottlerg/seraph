@@ -88,7 +88,7 @@ const ADVICE_LINE: &[u8] = b"would stop ";
 const HELD_LINE: &[u8] = b"held: memory critical";
 
 /// The part of crashd's line for a held fault it resumed.
-const RESUMED_LINE: &[u8] = b"resumed after";
+const RESUMED_LINE: &[u8] = b"fault resumed: ";
 
 /// The pages of the demand region the `oom-touch` child writes, one after
 /// another: twice the largest program the phase starts ([`HOLD_PAGES`]). A stop
@@ -833,7 +833,7 @@ struct Toucher
     stdout: BufReader<ChildStdout>,
     line: String,
     /// The start of crashd's line for a fault of the child's main thread,
-    /// which writes, made before the fill: `fault badge=<badge> addr=`.
+    /// which writes, made before the fill: `badge=<badge> addr=`.
     fault: Vec<u8>,
 }
 
@@ -882,7 +882,7 @@ impl Toucher
             stdin,
             stdout,
             line,
-            fault: format!("fault badge={badge} addr=").into_bytes(),
+            fault: format!("badge={badge} addr=").into_bytes(),
         }
     }
 

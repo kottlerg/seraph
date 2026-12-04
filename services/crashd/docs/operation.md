@@ -28,7 +28,7 @@ request, bounds that handling, and what it cannot report.
    to ([procmgr IPC Interface](../../procmgr/docs/ipc-interface.md) § Crash Endpoint and Debug
    Authority).
 5. With a stall set, it makes its hold endpoints and wait set and touches its stack and heap
-   ([Hold](#hold)), and logs `holding faults declined for want of memory up to <stall> ms`. It
+   ([Hold](#hold)), and logs `fault hold on, deadline_ms=<stall>`. It
    logs `reporting crashes` and receives faults, and live-core requests, one at a time from a wait
    set of both endpoints.
 
@@ -162,43 +162,43 @@ A holdable fault that arrives:
 - while its memory is short, with a slot free, is redirected (`FAULT_REPLY_REDIRECT`,
   [docs/fault-handling.md](../../../docs/fault-handling.md) § Reply) to that slot's endpoint, with
   the slot as its reason word. crashd keeps the fault's message as it arrived and logs
-  `fault badge=<badge> addr=<addr> held: <short> (reason=<code>), up to <stall> ms`, `<short>`
+  `fault held: <short>, badge=<badge> addr=<addr> reason=<code> deadline_ms=<stall>`, `<short>`
   being `memory critical` for the level, `no commit draw room` for the draw room, and
   `memory critical and no commit draw room` for either. The
   thread stays fault-blocked, and its fault reaches that endpoint when the thread next runs, to
   wait there queued; no thread of crashd waits on it, so crashd goes on receiving and reporting
   other faults. The endpoint is in crashd's wait set from the redirect until the fault arrives;
-- while its memory is short, with every slot taken, is logged `not held: no free hold slot` as a
+- while its memory is short, with every slot taken, is logged `fault not held: no free hold slot` as a
   warning, then reported and declined;
 - with its memory there, the level having fallen below `CRITICAL`, or the draw room having
   opened, between memmgr's decline and crashd's receive, is resumed at once (`FAULT_REPLY_RESUME`),
-  logged `resumed at once: <back>`, `<back>` being `memory no longer critical` for the level,
+  logged `fault resumed at once: <back>`, `<back>` being `memory no longer critical` for the level,
   `commit draw room open` for the draw room, and `memory no longer critical or commit draw room
   open` for either.
 When the memory a held fault waits for is there, the level below `CRITICAL` or the draw room open,
 crashd receives each such held fault that has arrived from its endpoint without blocking and resumes
-it, logging `resumed after <ms> ms: <back>`; the thread retries its access, which faults into memmgr
+it, logging `fault resumed: <back>`, with the time it was held as `held_ms`; the thread retries its access, which faults into memmgr
 again. A fault that has not arrived yet stays held, and is resumed when it arrives. memmgr evicts
 for a commit overrun until the draw room next opens, and another draw can close the room again
 before crashd reads it, which would leave the held fault waiting on a room nothing opens. So after
 each read, every held commit overrun that has arrived while the room reads short and memmgr not
-evicting is re-asked: crashd resumes it, logging `re-asked after <ms> ms: no commit draw room and
-memmgr not evicting`, and its thread faults into memmgr again, which backs it or declines it again
+evicting is re-asked: crashd resumes it, logging `fault re-asked: no commit draw room without
+eviction`, and its thread faults into memmgr again, which backs it or declines it again
 and evicts. Each is re-asked at once, since one memmgr backs leaves nothing to read the room again
 for the others. A fault of code 7 is not re-asked: memmgr's decline of it starts no such eviction.
 The repeat is held again, with no line of its own, to the re-asked hold's deadline. crashd keeps
 the re-asked fault's slot for it until then, but lends the slot to a new fault that finds no other
 free, and stops keeping it when the thread faults at another page: a re-asked fault memmgr backed
 sends no repeat, and crashd cannot tell it from one on its way. When a hold's
-deadline passes first, crashd receives that fault, logs `hold timed out after <ms> ms` as a warning,
+deadline passes first, crashd receives that fault, logs `fault hold timed out` as a warning,
 and reports and declines it as [Per Fault](#per-fault) does, from the message it kept. A receive
-that finds nothing after the fault arrived frees the slot with no answer, logged `withdrawn after
-<ms> ms held`: the fault left the endpoint while held, when a debugger's attach stopped the thread,
+that finds nothing after the fault arrived frees the slot with no answer, logged `fault
+withdrawn`: the fault left the endpoint while held, when a debugger's attach stopped the thread,
 which cancels its fault, the process was destroyed, or the thread's exception class was rebound,
 which delivers the fault again under the new binding
 ([docs/fault-handling.md](../../../docs/fault-handling.md) § Delivery, Resume, and Kill). A fault
 that has not arrived when its deadline passes (its thread was stopped or destroyed before it ran) is
-logged `not delivered to its hold in <ms> ms` as a warning, and crashd replaces the slot's endpoint
+logged `fault not delivered to its hold` as a warning, and crashd replaces the slot's endpoint
 with a new one, so a slot's endpoint only ever queues the fault crashd holds there. Should that
 fault reach the old endpoint later, its delivery holds the endpoint's last reference, and the fault
 is released unhandled, its thread killed with no report
@@ -208,10 +208,10 @@ endpoint cannot be made is retired, logged, and holds no fault again until crash
 crashd remembers each fault it resumed, by its badge and faulting page, until that fault's hold
 deadline, in 16 entries, the one that expires first replaced when they are full. A fault of the same
 badge and page before then repeats it: while its memory is short it is held only until that
-deadline. With its memory there, a repeat of a fault that waits on the level is logged `not held:
+deadline. With its memory there, a repeat of a fault that waits on the level is logged `fault not held:
 repeats a resumed fault` as a warning, then reported and declined, so an access memmgr cannot back
 once memory is freed is not resumed into a loop. A repeat of a commit overrun with the draw room
-open is resumed again, logged `resumed at once: commit draw room open`, and remembered until the
+open is resumed again, logged `fault resumed at once: commit draw room open`, and remembered until the
 same deadline: one opening of the draw room backs one committed draw, and another may have taken
 it between the resume and the retry. A repeat of a fault of code 7 waits on the level alone, so a
 demand page that the draw room's opening resumed and memmgr declines again is resumed into that

@@ -1294,7 +1294,7 @@ boot, whatever the first boot's outcome:
    `/config/svcmgr/tests/`, and the stub's template from `/config/svcmgr/debug/` naming it, into
    `/config/svcmgr/services/`, and repack the disk images in the layout they have.
 2. Boot the current sysroot once with the debug port, and wait for the stub's
-   `[gdbstub] attached; serving the debug port` line on the serial stream.
+   `[gdbstub] attached to gdb-target` line on the serial stream.
 3. Run `gdb -batch` against the port with the target's binary for symbols: list the threads,
    single-step from where the attach stopped the main thread, on text the target attaches shared
    from its binary's image object, break on the tick function and continue to it, read the pointer,
@@ -1304,8 +1304,8 @@ boot, whatever the first boot's outcome:
    after the first step, the breakpoint's stop, the rewritten counter and register, a step that
    moved the pointer, the second thread's registers, and GDB's `[Inferior 1 (Remote target)
    detached]`.
-4. Wait up to 30 s for the stub's `[gdbstub] detached from gdb-target (crash bindings restored:
-   true)` line: procmgr took the target's crash bindings back.
+4. Wait up to 30 s for the stub's
+   `[gdbstub] detached from gdb-target, crash_bindings_restored=true` line: procmgr took the target's crash bindings back.
 5. Restart the port's driver under the stub: connect again, `qSupported` (the stub attaches to
    the target anew), and kill the `virtio-console` driver through QEMU's gdbstub as
    the case's transport boot does, at the function the stub's reads reach; wait for the stub's

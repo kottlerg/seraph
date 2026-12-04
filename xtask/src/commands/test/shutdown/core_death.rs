@@ -513,7 +513,7 @@ fn kill_through_stub(
     {
         Contact::Attached => guest
             .collect_until(
-                &format!("{} ({name})", debug_stub::ATTACHED_MARKER),
+                &format!("{}{name}", debug_stub::ATTACHED_MARKER),
                 BOOT_TIMEOUT,
             )
             .context("the stub's attach")?,

@@ -1335,13 +1335,13 @@ It passes when every answer of the exchange and of the restart round arrives as 
 `gdb-target` recipe (`services/fixtures/debugger --gdb-target`) from `config/svcmgr/tests/` and the
 stub's template from `config/svcmgr/debug/` naming it, as `run --debug-target gdb-target` does,
 repacks the disk images in the layout they have, boots the current sysroot once with the debug port
-attached (headless), and waits for the stub's `[gdbstub] attached; serving the debug port` line on
+attached (headless), and waits for the stub's `[gdbstub] attached to gdb-target` line on
 the serial stream. It then runs `gdb -nx -batch` against the port with the symbols store's file of
 the target binary's build id for symbols: the session lists the threads, single-steps from where the
 attach stopped the main thread, breaks on the target's tick function and continues to it, rewrites a
 variable and a register and reads each back, single-steps again, selects the second thread and reads
 its registers, and detaches; the case then waits up to 30 s for the stub's
-`[gdbstub] detached from gdb-target (crash bindings restored: ...)` line. A restart round follows:
+`[gdbstub] detached from gdb-target, crash_bindings_restored=...` line. A restart round follows:
 the case connects to the stub, which attaches to the target anew, kills the port's driver through
 QEMU's gdbstub as the transport boot does, waits for the stub's
 `[gdbstub] debug port driver at ordinal 1` line, and requires the session to go on on the same
@@ -1631,9 +1631,9 @@ host runs ([docs/testing.md](../docs/testing.md#coverage-tiers) § Coverage tier
 Check that vfsd gives each storage role to the boot disk or to the partition the storage statement
 names on the disk it binds it to, and none to another disk, on either arch. Boots the default boot
 set headless five times, each with a second disk (`virtio-blk-pci`, drive `hd1`), to the terminal's
-`terminal: READY for injection` line and swapd's `swap partition:` line, or its `no swap partition;
-swap stays in RAM` line in the boot that takes none, and reads vfsd's `boot controller:`, `boot
-disk:` and role lines (`root:`, `/esp:`, `/data:`, `swap:`, each naming its disk's location):
+`terminal: READY for injection` line and swapd's `swap partition:` line, or its `no swap partition`
+line in the boot that takes none, and reads vfsd's `boot controller:`, `boot
+disk found,` and role lines (`root:`, `/esp:`, `/data:`, `swap:`, each naming its disk's location):
 
 1. the images repacked in the split-data layout, `disk-data.img` on the second slot: the root and
    `/esp` on the boot disk, `/data` and swap named by the staged statement on the second disk;

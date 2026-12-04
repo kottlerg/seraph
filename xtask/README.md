@@ -1596,7 +1596,8 @@ Then two storage boots on the split-data layout, under native control, with the 
    raw block node over a copy of `disk-data.img` taken before the boot
    (`target/xtask/hotplug-copy-disk.img`, removed after the boot) and a `virtio-blk-pci` on it
    behind the second port, with the data disk's properties, and requires vfsd's `/data: no partition
-   named by the storage statement: not on` line naming the second port's location, with no mount
+   named by the storage statement, bound=` line, which names the bound disk's location, then the
+   copy's disk and location (`seen_disk=`, `seen_location=`, the second port's), with no mount
    before the data disk is back; it adds the data disk again (`device_add` of a `virtio-blk-pci` on
    the kept block node) and requires vfsd's line placing `/data`'s named partition on the disk at
    the first port's location and the fixture's `MOUNTED /data on the re-added disk beside the copy

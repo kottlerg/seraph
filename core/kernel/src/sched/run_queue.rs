@@ -1314,7 +1314,10 @@ pub struct PerCpuScheduler
     /// by the dispatch that takes the thread, before `schedule()` names it
     /// `current` and releases `lock`, so a tail link another CPU makes before
     /// the dispatch records the thread's level (`current_level`) still counts
-    /// it. Read under `lock`, by a tail link, while `current` is that thread:
+    /// it; written again, by this CPU alone, wherever that level is recorded
+    /// ([`set_current_level`](Self::set_current_level)), so the count follows
+    /// a change of the thread's priority. Read under `lock`, by a tail link,
+    /// while `current` is that thread:
     /// a link finds `current` the idle thread after a dispatch that claimed
     /// idle in its place, and reads nothing then.
     running_quantum: AtomicU8,
@@ -2250,14 +2253,30 @@ impl PerCpuScheduler
     }
 
     /// Record `level` as the level of the thread this CPU is dispatching, for
-    /// [`tick_outcome`](Self::tick_outcome) and [`outranked`](Self::outranked).
-    /// Called only by this CPU, with interrupts masked, at a dispatch or at
-    /// the re-record a stale level forces (see the `current_level` field).
+    /// [`tick_outcome`](Self::tick_outcome) and [`outranked`](Self::outranked),
+    /// and the quantum it counts in a due point (`running_quantum`): `level`
+    /// for a fair level, none for another. Called only by this CPU, with
+    /// interrupts masked, at a dispatch or at the re-record a stale level
+    /// forces (see the `current_level` field), so the count follows a change
+    /// of the running thread's priority as its level does.
     pub fn set_current_level(&self, level: u8)
     {
         self.current_level.store(level, Ordering::Relaxed);
         self.outranking
             .store(queues_above(level), Ordering::Relaxed);
+        // A fair level's quantum is the level (`sched::quantum_ticks`). No
+        // `lock` is needed: only this CPU writes the field, and a tail link
+        // reads it once under `lock`, finding the count before or after the
+        // re-record.
+        let quantum = if super::is_fair_level(level)
+        {
+            level
+        }
+        else
+        {
+            0
+        };
+        self.running_quantum.store(quantum, Ordering::Relaxed);
     }
 
     /// Mark the level recorded for the running thread stale: its priority
@@ -4627,11 +4646,58 @@ mod tests
         unsafe { (*rt).priority = RT_PRIORITY_MIN };
         // SAFETY: as above.
         assert!(unsafe { sched.enqueue(rt, RT_PRIORITY_MIN) });
+        sched.set_current_level(10);
         assert_eq!(deq(&sched), rt);
         sched.set_current(rt);
-        sched.set_current_level(10);
         assert!(tail(&sched, fifth));
         assert_eq!(due(fifth), 20);
+    }
+
+    // Defect caught (PR #2066's review at 6e4acb4fc): the running quantum a
+    // dispatch recorded stood for the rest of the thread's turn, so a tail
+    // link after a change of the running thread's priority, once its level
+    // was re-recorded, counted the level it was dispatched at.
+    #[test]
+    fn a_re_recorded_level_recounts_the_running_thread()
+    {
+        let sched = PerCpuScheduler::new();
+        let (idle, running, first, second, third) = (
+            fair_tcb(1),
+            fair_tcb(20),
+            fair_tcb(10),
+            fair_tcb(10),
+            fair_tcb(10),
+        );
+        let due = |tcb| {
+            // SAFETY: tcb is a valid TCB this queue links, in a
+            // single-threaded test.
+            unsafe { fair_link(tcb) }.due
+        };
+        sched.set_idle(idle);
+        sched.set_current(idle);
+        assert!(tail(&sched, running));
+        assert_eq!(deq(&sched), running);
+        sched.set_current(running);
+        sched.set_current_level(20);
+
+        // Raised to an RT level: it does no fair work, and counts nothing.
+        sched.set_current_level(RT_PRIORITY_MIN);
+        assert!(tail(&sched, first));
+        assert_eq!(due(first), 0);
+
+        // Lowered to fair 2: first's 10 and its 2, not the 20 it was
+        // dispatched at.
+        sched.set_current_level(2);
+        assert!(tail(&sched, second));
+        assert_eq!(due(second), 12);
+
+        // An RT thread lowered to a fair level counts that level.
+        assert_eq!(deq(&sched), first);
+        sched.set_current(first);
+        sched.set_current_level(RT_PRIORITY_MIN);
+        sched.set_current_level(5);
+        assert!(tail(&sched, third));
+        assert_eq!(due(third), 15);
     }
 
     // Defect caught (#1609, the x86_64 ktest boot of PR #2044 at 902789828,

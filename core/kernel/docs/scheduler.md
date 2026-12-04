@@ -274,8 +274,10 @@ thread running there, when that is another thread. The running thread's quantum 
 dispatch that took it records under the CPU's lock (`running_quantum`): the quantum the queue
 counted it at, a pass's level where the dispatch switches to the passed thread without a dequeue,
 none for a thread from an RT queue or the idle thread. `schedule()` records the thread's level only
-after it releases that lock, so a link another CPU makes in between still counts the thread. While a
-thread at the tail is due:
+after it releases that lock, so a link another CPU makes in between still counts the thread. Each
+record of the running thread's level, at the dispatch and at the re-record a change of its priority
+forces (§ Time Slice Policy), records its quantum again from that level, so a link counts the thread
+at the level it runs at. While a thread at the tail is due:
 
 - a dispatch takes the first thread behind the segment instead of the head (`dequeue_highest`);
 - no pass is switched to directly (`pass_runs_next`, § Thread Assignment): it links into the

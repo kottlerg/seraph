@@ -903,14 +903,22 @@ lines between `whole-lines begin` and `whole-lines end senders=4 lines=N` for up
 `program-modes relrofault` fixture faults in a loop and `capexhaust` wedges its CSpace. The guest
 cannot read its own serial output, so `cargo xtask run --whole-lines <TAG>` checks a passing run's
 log: between `<TAG> begin` and `<TAG> end ...` every line is one console line and each sender's
-numbered lines arrive whole, in order, none missing. A run whose check fails is `FAIL`; a
-`QEMU-CRASH` run is not checked. svctest's `serial_transmit` phase, right after it, writes numbered
-lines to the serial driver itself between `serial-burst begin` and `serial-burst end senders=1
-lines=N` while the driver's transmitter is stopped, so their bytes wait in the driver's transmit
-ring until it is started again, and the same check reads them. svctest's `logd_flood` phase, before
-the `logd_sinks` phases, logs probe lines `log-flood t=0 n=<n> len=<len> <payload>` between
-`log-flood begin` and `log-flood end` while two processes flood logd, and the same check reads
-them. The svctest cell's CI boot passes
+numbered lines arrive whole, in order, none missing. One span is exempt: on a loaded host the
+kernel's log reader can stall, and from the kernel's report of the stall to its record of the
+reader's next attach the kernel writes its lines directly, where they can tear a userspace line
+([core/kernel/docs/kernel-log.md](../core/kernel/docs/kernel-log.md) § Readers). A line inside
+that span that is not one console line is torn and accepted, and a numbered line torn there counts
+as not seen: a sender's numbers may skip, and the end line's counts may exceed the lines seen, by
+no more than the span's torn lines hold, one each. A tear, a skip or a reorder anywhere else
+fails, as does a tear after a stall report with no record of the next attach. A passing run
+whose window a span reached says so in a `note:` line naming the span's log lines. A run whose
+check fails is `FAIL`; a `QEMU-CRASH` run is not checked. svctest's `serial_transmit` phase, right
+after it, writes numbered lines to the serial driver itself between `serial-burst begin` and
+`serial-burst end senders=1 lines=N` while the driver's transmitter is stopped, so their bytes wait
+in the driver's transmit ring until it is started again, and the same check reads them. svctest's
+`logd_flood` phase, before the `logd_sinks` phases, logs probe lines `log-flood t=0 n=<n> len=<len>
+<payload>` between `log-flood begin` and `log-flood end` while two processes flood logd, and the
+same check reads them. The svctest cell's CI boot passes
 `--whole-lines whole-lines --whole-lines serial-burst --whole-lines log-flood`
 ([docs/console-model.md](console-model.md);
 [xtask/README.md](../xtask/README.md#classified-boots---runs)). It also passes

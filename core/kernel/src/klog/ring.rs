@@ -399,6 +399,11 @@ pub struct Cursor
     /// past `last_read_seq`, and the append of the oldest unread record
     /// ([`Self::seen`]).
     pub since_us: u64,
+    /// The record a stall detached the reader at, which the kernel's report of
+    /// the stall names ([`Self::detach`]); 0 once a read has attached the
+    /// reader again, and before any stall. Never 0 after a stall, since record
+    /// numbers start at 1.
+    pub stalled_at: u64,
 }
 
 impl Cursor
@@ -439,15 +444,39 @@ impl Cursor
     /// mark only grows, and never past `newest`. The stall bound starts again
     /// only when the read attached the reader or returned a record it had not
     /// read: a read that returns nothing new leaves it running.
-    pub fn on_read(&mut self, ack_seq: u64, returned_last: u64, newest: u64, now_us: u64)
+    ///
+    /// Returns the record a stall detached the reader at when this read
+    /// attached it again after that stall, and `None` for any other read, the
+    /// first attach of a boot among them.
+    pub fn on_read(
+        &mut self,
+        ack_seq: u64,
+        returned_last: u64,
+        newest: u64,
+        now_us: u64,
+    ) -> Option<u64>
     {
+        let reattached = (!self.attached && self.stalled_at != 0).then_some(self.stalled_at);
         if !self.attached || returned_last > self.last_read_seq
         {
             self.since_us = now_us;
         }
         self.attached = true;
+        self.stalled_at = 0;
         self.acknowledge(ack_seq, newest);
         self.last_read_seq = self.last_read_seq.max(returned_last);
+        reattached
+    }
+
+    /// Detach a reader that has stalled ([`Self::stalled`]): a print is
+    /// written directly from now on. Returns the record it stalled at, the
+    /// oldest unread one, which the next read that attaches it reports
+    /// ([`Self::on_read`]).
+    pub fn detach(&mut self) -> u64
+    {
+        self.attached = false;
+        self.stalled_at = self.seen().saturating_add(1);
+        self.stalled_at
     }
 
     /// Record the append of record `seq` at `us`: when no record was unread
@@ -796,7 +825,7 @@ mod tests
         c.on_read(0, 5, 5, 1_000_000);
         c.on_append(6, 2_000_000);
         assert!(c.stalled(6, 3_000_001, 1_000_000));
-        c.attached = false;
+        c.detach();
         c.on_read(5, 0, 6, 9_000_000);
         assert!(c.attached);
         assert!(
@@ -827,5 +856,29 @@ mod tests
         c.on_append(8, 20_000_000);
         assert!(!c.stalled(8, 21_000_000, 1_000_000), "at the bound");
         assert!(c.stalled(8, 21_000_001, 1_000_000));
+    }
+
+    // Defect guarded: the attach after a stall not reported, so nothing in the
+    // log marks where the kernel stopped writing directly; or one reported at
+    // the first attach of a boot, at a read of a reader already attached, or
+    // twice for one stall; or one naming another record than the stall's
+    // report.
+    #[test]
+    fn only_the_attach_after_a_stall_is_reported_naming_its_record()
+    {
+        let mut c = Cursor::default();
+        assert_eq!(c.on_read(0, 0, 0, 1_000_000), None, "the first attach");
+        assert_eq!(c.on_read(0, 5, 5, 1_100_000), None, "an attached reader");
+        c.on_append(6, 2_000_000);
+        assert!(c.stalled(6, 3_000_001, 1_000_000));
+        assert_eq!(c.detach(), 6, "the oldest unread record");
+        assert!(!c.attached);
+        assert_eq!(c.on_read(5, 6, 6, 4_000_000), Some(6));
+        assert_eq!(c.on_read(6, 0, 6, 4_100_000), None, "once per stall");
+        // A second stall reports its own record.
+        c.on_append(7, 5_000_000);
+        c.on_append(8, 5_100_000);
+        assert_eq!(c.detach(), 7);
+        assert_eq!(c.on_read(6, 0, 8, 7_000_000), Some(7));
     }
 }

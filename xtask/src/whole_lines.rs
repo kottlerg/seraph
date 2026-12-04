@@ -17,6 +17,16 @@
 //! carry `len` lowercase letters as its payload, and each `t`'s numbers must
 //! run 0, 1, 2, ... with none missing. The end line, `<TAG> end senders=<s>
 //! lines=<l>`, must name as many senders and lines as the window holds.
+//!
+//! One span is exempt: while the kernel's log reader is detached after a
+//! stall, the kernel writes its lines directly to the UART, where they can
+//! tear a userspace line (docs/console-model.md). The span runs from the
+//! kernel's report of the stall to its record of the reader's next attach
+//! (core/kernel/docs/kernel-log.md § Readers). A line inside it that is not
+//! one console line is torn, not a failure, and a numbered line torn there
+//! counts as not seen: a sender's numbers may skip, and the end line's counts
+//! may exceed what was seen, by no more lines than the torn lines between can
+//! hold, one each.
 
 use std::collections::BTreeMap;
 
@@ -25,14 +35,91 @@ use crate::error::{Result, bail, err};
 /// The longest excerpt of a line an error quotes.
 const EXCERPT: usize = 120;
 
+/// The bytes, in order, of the kernel's report that it detached a stalled
+/// log reader (`stall_check` in core/kernel/src/klog/mod.rs) as the console
+/// shows it, from its stamp's opening bracket on, each `0` standing for the
+/// digits of a value. The kernel writes it directly, so another line's bytes can
+/// stand between its own, and its bytes can fall on as many as
+/// [`STALL_REPORT_LINES`] log lines.
+const STALL_REPORT: &str = "[0.0] WARN   [kernel] klog: reader stalled, record=0 stalled_for=0 ms";
+
+/// The start of the report after its stamp, on a line it opens.
+const STALL_REPORT_OPENING: &str = "WARN   [kernel] klog: reader stalled, record=";
+
+/// The log lines the stall report can fall on: one for its own line, and one
+/// more for each userspace line that ends while the kernel writes it.
+const STALL_REPORT_LINES: usize = 4;
+
+/// The text of the record the kernel appends when a read attaches a reader a
+/// stall detached, up to the record number it names
+/// (`complete_read` in core/kernel/src/klog/mod.rs).
+const REATTACH_RECORD: &str = "klog: reader attached again, record=";
+
 /// What the window held, for the run's report.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Summary
 {
-    /// Console lines inside the window.
+    /// Console lines inside the window, torn ones included.
     pub(crate) lines: usize,
-    /// Numbered lines inside the window.
+    /// Numbered lines inside the window seen whole.
     pub(crate) numbered: u64,
+    /// The stall spans that hold one of the window's lines.
+    pub(crate) stalls: Vec<StallSummary>,
+    /// Numbered lines the end line counts that were not seen whole.
+    pub(crate) unseen: u64,
+}
+
+/// One stall span, as the window met it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct StallSummary
+{
+    /// The log line the kernel's stall report starts on.
+    pub(crate) first: usize,
+    /// The log line of the kernel's record of the next attach.
+    pub(crate) last: usize,
+    /// The window's lines inside the span that are not one console line.
+    pub(crate) torn: usize,
+}
+
+impl Summary
+{
+    /// The note a run's report carries for a window a stall span reached, or
+    /// `None`.
+    pub(crate) fn note(&self) -> Option<String>
+    {
+        if self.stalls.is_empty()
+        {
+            return None;
+        }
+        let spans: Vec<String> = self
+            .stalls
+            .iter()
+            .map(|s| format!("log lines {}-{} ({} torn)", s.first, s.last, s.torn))
+            .collect();
+        Some(format!(
+            "the kernel's log reader was detached after a stall over {}; {} numbered lines not seen whole",
+            spans.join(", "),
+            self.unseen
+        ))
+    }
+}
+
+/// A stall span over the log: the 1-based numbers of the line the kernel's
+/// stall report starts on and of the line of its record of the next attach,
+/// `None` when the log holds no such record after it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Span
+{
+    first: usize,
+    last: Option<usize>,
+}
+
+impl Span
+{
+    fn holds(&self, number: usize) -> bool
+    {
+        number >= self.first && self.last.is_none_or(|last| number <= last)
+    }
 }
 
 /// Check `log` for the window of `tag`: see the module documentation.
@@ -41,61 +128,347 @@ pub(crate) fn check_log(log: &str, tag: &str) -> Result<Summary>
     let begin = format!("{tag} begin");
     let end = format!("{tag} end ");
     let numbered_prefix = format!("{tag} t=");
+    let all: Vec<&str> = log.lines().map(|l| l.trim_end_matches('\r')).collect();
+    let spans = stall_spans(&all, &numbered_prefix);
     // Each line with its 1-based number in the log.
-    let mut lines = (1usize..).zip(log.lines().map(|l| l.trim_end_matches('\r')));
-    if !lines
+    let mut lines = (1usize..).zip(all.iter().copied());
+    let Some((begin_number, _)) = lines
         .by_ref()
-        .any(|(_, l)| console_text(l).is_some_and(|text| text == begin))
+        .find(|(_, l)| console_text(l).is_some_and(|text| text == begin))
+    else
     {
         bail!("no line reads {begin:?}");
-    }
-    let mut next: BTreeMap<u64, u64> = BTreeMap::new();
-    let mut numbered = 0u64;
-    let mut inside = 0usize;
+    };
+    let mut window = Window::new(begin_number);
     for (number, line) in lines
     {
-        let Some(text) = console_text(line)
-        else
+        let text = match whole_text(line, &numbered_prefix)
         {
-            bail!(
-                "log line {number}: not one console line: {:?}",
-                excerpt(line)
-            );
+            Ok(text) => text,
+            Err(why) =>
+            {
+                window.take_torn(number, &spans, &why)?;
+                continue;
+            }
         };
-        if let Some(stamp) = second_stamp(line)
-        {
-            bail!(
-                "log line {number}: a second line starts at byte {stamp}: {:?}",
-                excerpt(line)
-            );
-        }
         if let Some(rest) = text.strip_prefix(&end)
         {
-            check_end(rest, &next, numbered).map_err(|e| err!("log line {number}: {e}"))?;
-            return Ok(Summary {
-                lines: inside,
-                numbered,
-            });
+            let unseen = window
+                .check_end(rest)
+                .map_err(|e| err!("log line {number}: {e}"))?;
+            return Ok(window.summary(number, &spans, unseen));
         }
-        inside = inside.saturating_add(1);
+        window.inside = window.inside.saturating_add(1);
         if let Some(rest) = text.strip_prefix(&numbered_prefix)
         {
-            let (t, n) = parse_numbered(rest).ok_or_else(|| {
-                err!(
-                    "log line {number}: a cut numbered line: {:?}",
-                    excerpt(line)
-                )
-            })?;
-            let want = next.entry(t).or_insert(0);
-            if n != *want
+            // `whole_text` refused a numbered line that does not parse.
+            if let Some((t, n)) = parse_numbered(rest)
             {
-                bail!("log line {number}: sender {t}'s line {n} where its line {want} was due");
+                window
+                    .take_numbered(t, n, number)
+                    .map_err(|e| err!("log line {number}: {e}"))?;
             }
-            *want = want.saturating_add(1);
-            numbered = numbered.saturating_add(1);
         }
     }
     bail!("no line after {begin:?} starts {:?}", end.trim_end());
+}
+
+/// The window as it is read.
+struct Window
+{
+    /// The log line of the window's begin line.
+    begin: usize,
+    /// Lines inside the window so far, torn ones included.
+    inside: usize,
+    /// Each sender's next number due, and the log line of its last line seen.
+    next: BTreeMap<u64, (u64, usize)>,
+    /// Numbered lines seen whole.
+    numbered: u64,
+    /// The log lines inside the window that are torn, in order.
+    torn: Vec<usize>,
+    /// Numbered lines a sender skipped before a line seen whole.
+    skipped: u64,
+}
+
+impl Window
+{
+    fn new(begin: usize) -> Self
+    {
+        Self {
+            begin,
+            inside: 0,
+            next: BTreeMap::new(),
+            numbered: 0,
+            torn: Vec::new(),
+            skipped: 0,
+        }
+    }
+
+    /// Take log line `number`, which is not one console line for `why`: a
+    /// torn line inside a stall span with a record of the next attach, a
+    /// failure anywhere else.
+    fn take_torn(&mut self, number: usize, spans: &[Span], why: &str) -> Result<()>
+    {
+        let Some(span) = spans.iter().find(|s| s.holds(number))
+        else
+        {
+            bail!("log line {number}: {why}");
+        };
+        if span.last.is_none()
+        {
+            bail!(
+                "log line {number}: {why}, after the kernel's report of a stalled log reader at \
+                 log line {}, with no {REATTACH_RECORD:?} record after it",
+                span.first
+            );
+        }
+        self.torn.push(number);
+        self.inside = self.inside.saturating_add(1);
+        Ok(())
+    }
+
+    /// Take sender `t`'s line `n`, seen whole at log line `number`: due, or
+    /// past its due number by no more lines than the torn lines since the
+    /// sender's last line can hold.
+    fn take_numbered(&mut self, t: u64, n: u64, number: usize) -> Result<()>
+    {
+        let (due, since) = self.next.get(&t).copied().unwrap_or((0, self.begin));
+        if n != due
+        {
+            let skip = n.saturating_sub(due);
+            let room = self
+                .torn
+                .iter()
+                .filter(|&&l| l > since && l < number)
+                .count();
+            if n < due || skip > u64::try_from(room).unwrap_or(u64::MAX)
+            {
+                bail!("sender {t}'s line {n} where its line {due} was due");
+            }
+            self.skipped = self.skipped.saturating_add(skip);
+        }
+        self.next.insert(t, (n.saturating_add(1), number));
+        self.numbered = self.numbered.saturating_add(1);
+        Ok(())
+    }
+
+    /// Check the end line's `senders=<s> lines=<l>` against the window, and
+    /// return how many of the `l` lines were not seen whole. The torn lines
+    /// hold each one at most: a log line ends at the first line end of
+    /// either writer, so it holds part of one userspace line at most.
+    fn check_end(&self, rest: &str) -> Result<u64>
+    {
+        let field = |key: &str| -> Option<u64> {
+            rest.split(' ')
+                .find_map(|w| w.strip_prefix(key)?.strip_prefix('=')?.parse().ok())
+        };
+        let (Some(senders), Some(lines)) = (field("senders"), field("lines"))
+        else
+        {
+            bail!("the end line names no senders= and lines=: {rest:?}");
+        };
+        let torn = u64::try_from(self.torn.len()).unwrap_or(u64::MAX);
+        let unseen = lines.saturating_sub(self.numbered);
+        // Lines a sender skipped are counted in `lines`, and so are its lines
+        // after its last one seen: at least one for a sender never seen.
+        let seen = u64::try_from(self.next.len()).unwrap_or(u64::MAX);
+        let after_last = unseen.saturating_sub(self.skipped);
+        if lines < self.numbered.saturating_add(self.skipped)
+        {
+            bail!(
+                "{lines} numbered lines logged, {} seen whole and {} skipped",
+                self.numbered,
+                self.skipped
+            );
+        }
+        if unseen > torn
+        {
+            if torn == 0
+            {
+                bail!(
+                    "{lines} numbered lines logged, {} seen whole",
+                    self.numbered
+                );
+            }
+            bail!(
+                "{lines} numbered lines logged, {} seen whole, and the {torn} torn lines of the \
+                 stall spans hold at most {torn} of the {unseen} others",
+                self.numbered
+            );
+        }
+        if seen > senders || senders.saturating_sub(seen) > after_last
+        {
+            bail!("{senders} senders logged, {seen} seen");
+        }
+        Ok(unseen)
+    }
+
+    /// The window's summary, its end line at log line `end`.
+    fn summary(&self, end: usize, spans: &[Span], unseen: u64) -> Summary
+    {
+        let stalls = spans
+            .iter()
+            .filter_map(|s| {
+                let last = s.last?;
+                (s.first < end && last > self.begin).then(|| StallSummary {
+                    first: s.first,
+                    last,
+                    torn: self.torn.iter().filter(|&&l| s.holds(l)).count(),
+                })
+            })
+            .collect();
+        Summary {
+            lines: self.inside,
+            numbered: self.numbered,
+            stalls,
+            unseen,
+        }
+    }
+}
+
+/// The stall spans of `lines`, a log's lines: each from the line the
+/// kernel's report of a stall starts on to the line of its record of the
+/// reader's next attach. A report found while a span is open extends it to the
+/// record after the one that closes the earlier report, since the kernel
+/// reports a stall only while the reader is attached, and the records come in
+/// the order of their reports. A span with no record after it runs to the
+/// log's end.
+fn stall_spans(lines: &[&str], numbered_prefix: &str) -> Vec<Span>
+{
+    let mut spans = Vec::new();
+    let mut open: Option<(usize, usize)> = None;
+    let mut from = 0usize;
+    for (at, line) in lines.iter().enumerate()
+    {
+        let number = at.saturating_add(1);
+        if let Some((first, pending)) = open
+            && console_line(line).is_some_and(|(name, text)| {
+                name == KERNEL_NAME && text.starts_with(REATTACH_RECORD)
+            })
+        {
+            let pending = pending.saturating_sub(1);
+            if pending == 0
+            {
+                spans.push(Span {
+                    first,
+                    last: Some(number),
+                });
+                open = None;
+            }
+            else
+            {
+                open = Some((first, pending));
+            }
+            from = number;
+            continue;
+        }
+        let Some(start) = report_start(lines, from, at, numbered_prefix)
+        else
+        {
+            continue;
+        };
+        from = number;
+        open = Some(match open
+        {
+            Some((first, pending)) => (first, pending.saturating_add(1)),
+            None => (start.saturating_add(1), 1),
+        });
+    }
+    if let Some((first, _)) = open
+    {
+        spans.push(Span { first, last: None });
+    }
+    spans
+}
+
+/// The name the kernel's lines carry.
+const KERNEL_NAME: &str = "kernel";
+
+/// The 0-based index of the line a stall report that ends on line `at` starts
+/// on, when one does, looking no further back than line `from`: the latest
+/// line from which [`STALL_REPORT`]'s bytes run, in order, to line `at`
+/// within [`STALL_REPORT_LINES`] lines.
+///
+/// A userspace line's own stamp can stand in for the report's on that line:
+/// when the kernel began its report inside the userspace line before, and that
+/// line's end came while the kernel wrote its stamp, the stamp's opening is on
+/// the line before. So when the line found does not open with the report
+/// itself, the line before it is taken too when it is not one console line and
+/// holds a `[` after its first byte, the report's opening bracket. A line that
+/// holds no such bracket, or one before a line the report opens, holds no byte
+/// of the report.
+fn report_start(lines: &[&str], from: usize, at: usize, numbered_prefix: &str) -> Option<usize>
+{
+    let lowest = from.max(at.saturating_add(1).saturating_sub(STALL_REPORT_LINES));
+    let start = (lowest..=at).rev().find(|&s| {
+        let run = lines.get(s..=at).unwrap_or_default();
+        is_subsequence(
+            run.iter()
+                .flat_map(|l| l.bytes().chain(std::iter::once(b'\n'))),
+            STALL_REPORT,
+        )
+    })?;
+    let opens = lines
+        .get(start)
+        .and_then(|line| strip_stamp(line))
+        .is_some_and(|rest| rest.starts_with(STALL_REPORT_OPENING));
+    if opens
+    {
+        return Some(start);
+    }
+    let before = start.checked_sub(1).filter(|&b| b >= from);
+    Some(match before.and_then(|b| lines.get(b))
+    {
+        Some(line)
+            if whole_text(line, numbered_prefix).is_err()
+                && line.char_indices().any(|(at, c)| at > 0 && c == '[') =>
+        {
+            start.saturating_sub(1)
+        }
+        _ => start,
+    })
+}
+
+/// Whether `needle`'s bytes occur in `hay` in order, not necessarily
+/// together, a `0` of `needle` matching any digit.
+fn is_subsequence(hay: impl Iterator<Item = u8>, needle: &str) -> bool
+{
+    let mut want = needle.bytes().peekable();
+    for b in hay
+    {
+        if want
+            .peek()
+            .is_some_and(|&w| w == b || (w == b'0' && b.is_ascii_digit()))
+        {
+            want.next();
+        }
+    }
+    want.peek().is_none()
+}
+
+/// The text of `line` when it is one whole console line, and, for a
+/// numbered line, one whose payload is whole; why not otherwise.
+fn whole_text<'a>(line: &'a str, numbered_prefix: &str) -> core::result::Result<&'a str, String>
+{
+    let Some(text) = console_text(line)
+    else
+    {
+        return Err(format!("not one console line: {:?}", excerpt(line)));
+    };
+    if let Some(stamp) = second_stamp(line)
+    {
+        return Err(format!(
+            "a second line starts at byte {stamp}: {:?}",
+            excerpt(line)
+        ));
+    }
+    if text
+        .strip_prefix(numbered_prefix)
+        .is_some_and(|rest| parse_numbered(rest).is_none())
+    {
+        return Err(format!("a cut numbered line: {:?}", excerpt(line)));
+    }
+    Ok(text)
 }
 
 // The level tags the log receivers and the kernel write after a line's stamp,
@@ -307,30 +680,6 @@ fn parse_numbered(rest: &str) -> Option<(u64, u64)>
     (payload.len() == len && payload.bytes().all(|b| b.is_ascii_lowercase())).then_some((t, n))
 }
 
-/// Check the end line's `senders=<s> lines=<l>` against the window.
-fn check_end(rest: &str, next: &BTreeMap<u64, u64>, numbered: u64) -> Result<()>
-{
-    let field = |key: &str| -> Option<u64> {
-        rest.split(' ')
-            .find_map(|w| w.strip_prefix(key)?.strip_prefix('=')?.parse().ok())
-    };
-    let (Some(senders), Some(lines)) = (field("senders"), field("lines"))
-    else
-    {
-        bail!("the end line names no senders= and lines=: {rest:?}");
-    };
-    let seen = u64::try_from(next.len()).unwrap_or(u64::MAX);
-    if seen != senders
-    {
-        bail!("{senders} senders logged, {seen} seen");
-    }
-    if numbered != lines
-    {
-        bail!("{lines} numbered lines logged, {numbered} seen whole");
-    }
-    Ok(())
-}
-
 /// At most [`EXCERPT`] characters of `line`.
 fn excerpt(line: &str) -> String
 {
@@ -410,7 +759,9 @@ mod tests
             check_log(&window(&body, 2, 3), TAG).unwrap(),
             Summary {
                 lines: 6,
-                numbered: 3
+                numbered: 3,
+                stalls: Vec::new(),
+                unseen: 0
             }
         );
     }
@@ -542,6 +893,309 @@ mod tests
         let body = ["[1.000100] INFO   [svcmgr] reconc[1.000150] INFO   [vfsd] mounted"];
         let err = check_init_logd_window(&init_logd_window(&body)).unwrap_err();
         assert!(format!("{err}").contains("second line starts"), "{err}");
+    }
+
+    /// The kernel's stall report, as the kernel writes it directly.
+    const STALL_LINE: &str =
+        "[  214.796040] WARN   [kernel] klog: reader stalled, record=304 stalled_for=1000 ms";
+
+    /// The kernel's record of the reader's next attach, as logd writes it.
+    const REATTACH_LINE: &str =
+        "[  215.000000] INFO   [kernel] klog: reader attached again, record=304";
+
+    /// A kernel line the kernel writes directly while the reader is detached.
+    const FAULT_LINE: &str =
+        "[  214.800000] INFO   [kernel] fault unhandled: tid=7 handler declined";
+
+    /// `kernel` written into `user` on one UART: a byte of `kernel` after
+    /// every `every` bytes of `user`, then the kernel's line end, then the
+    /// rest of `user` on the next line.
+    fn tear(kernel: &str, user: &str, every: usize) -> String
+    {
+        let mut out = String::new();
+        let mut user = user.chars();
+        for k in kernel.chars()
+        {
+            out.extend(user.by_ref().take(every));
+            out.push(k);
+        }
+        out.push_str("\r\n");
+        out.extend(user);
+        out
+    }
+
+    // The saved failure (PR #1945 at dcaf78686, x86_64 shared-line beside two
+    // QEMUs), log lines 6073 and 6074: the kernel's stall report written into
+    // sender 2's line 191, the rest of that line on the next log line. Defect
+    // caught: the check failing a boot on a tear inside the span the console
+    // model allows, from the report to the record of the next attach; or
+    // counting a numbered line torn there as seen; or the run's note not
+    // naming the span.
+    #[test]
+    fn a_line_torn_inside_a_stall_span_passes()
+    {
+        let user = "[  213.725814] INFO   [svctest] whole-lines t=0 n=1 len=47 \
+                    lmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdef";
+        let body = vec![
+            numbered(0, 0),
+            tear(STALL_LINE, user, 1),
+            tear(FAULT_LINE, &numbered(0, 2), 2),
+            REATTACH_LINE.to_string(),
+            numbered(0, 3),
+        ];
+        let summary = check_log(&window(&body, 1, 4), TAG).unwrap();
+        // Log lines 3 to 10: the window's begin is line 2, each tear takes two.
+        assert_eq!(
+            summary,
+            Summary {
+                lines: 7,
+                numbered: 2,
+                stalls: vec![StallSummary {
+                    first: 4,
+                    last: 8,
+                    torn: 4
+                }],
+                unseen: 2
+            }
+        );
+        let note = summary.note().unwrap();
+        assert!(note.contains("log lines 4-8 (4 torn)"), "{note}");
+        assert!(note.contains("2 numbered lines not seen whole"), "{note}");
+    }
+
+    // Defect caught: a torn line accepted outside a stall span, before the
+    // stall report or after the record of the next attach, so a kernel line
+    // written directly while the reader is attached, or a userspace line torn
+    // by another, passes.
+    #[test]
+    fn a_line_torn_outside_a_stall_span_fails()
+    {
+        let before = vec![
+            numbered(0, 0),
+            tear(FAULT_LINE, &numbered(0, 1), 1),
+            STALL_LINE.to_string(),
+            REATTACH_LINE.to_string(),
+            numbered(0, 2),
+        ];
+        let err = check_log(&window(&before, 1, 3), TAG).unwrap_err();
+        assert!(format!("{err}").contains("log line 4: "), "{err}");
+        let after = vec![
+            numbered(0, 0),
+            STALL_LINE.to_string(),
+            REATTACH_LINE.to_string(),
+            tear(FAULT_LINE, &numbered(0, 1), 1),
+            numbered(0, 2),
+        ];
+        let err = check_log(&window(&after, 1, 3), TAG).unwrap_err();
+        assert!(format!("{err}").contains("log line 6: "), "{err}");
+    }
+
+    // Defect caught: a span left open with no record of the next attach
+    // exempting the rest of the window, so a kernel that never reports the
+    // attach, or a line that only resembles the report, hides every later
+    // tear.
+    #[test]
+    fn a_tear_after_a_stall_report_with_no_attach_record_fails()
+    {
+        let body = vec![
+            numbered(0, 0),
+            STALL_LINE.to_string(),
+            tear(FAULT_LINE, &numbered(0, 1), 1),
+            numbered(0, 2),
+        ];
+        let err = check_log(&window(&body, 1, 3), TAG).unwrap_err();
+        assert!(
+            format!("{err}").contains("with no \"klog: reader attached again, record=\" record"),
+            "{err}"
+        );
+    }
+
+    // Defect caught: a numbered line lost or reordered outside a stall span
+    // passing because a span stands elsewhere in the window, or a skip across
+    // a span by more lines than its torn lines can hold.
+    #[test]
+    fn a_numbered_line_lost_or_reordered_outside_a_span_fails()
+    {
+        let span = [STALL_LINE.to_string(), REATTACH_LINE.to_string()];
+        let lost: Vec<String> = [numbered(0, 0), numbered(0, 2)]
+            .into_iter()
+            .chain(span.clone())
+            .collect();
+        let err = check_log(&window(&lost, 1, 3), TAG).unwrap_err();
+        assert!(
+            format!("{err}").contains("sender 0's line 2 where its line 1 was due"),
+            "{err}"
+        );
+        let reordered: Vec<String> = [numbered(0, 0)]
+            .into_iter()
+            .chain(span.clone())
+            .chain([numbered(0, 2), numbered(0, 1)])
+            .collect();
+        let err = check_log(&window(&reordered, 1, 3), TAG).unwrap_err();
+        assert!(
+            format!("{err}").contains("sender 0's line 2 where its line 1 was due"),
+            "{err}"
+        );
+        // One torn line holds one numbered line at most: a skip of two across
+        // it fails.
+        let skip = vec![
+            numbered(0, 0),
+            STALL_LINE.to_string(),
+            format!("{}{FAULT_LINE}", numbered(0, 1)),
+            REATTACH_LINE.to_string(),
+            numbered(0, 3),
+        ];
+        let err = check_log(&window(&skip, 1, 4), TAG).unwrap_err();
+        assert!(
+            format!("{err}").contains("sender 0's line 3 where its line 1 was due"),
+            "{err}"
+        );
+    }
+
+    // Defect caught: the end line's counts accepted short of what was seen by
+    // more lines than the stall spans' torn lines can hold, so a line lost
+    // outside a span at the window's end passes; or a sender never seen
+    // accepted with no line left for it.
+    #[test]
+    fn the_end_counts_exceed_the_seen_lines_by_the_torn_lines_at_most()
+    {
+        let body = vec![
+            numbered(0, 0),
+            STALL_LINE.to_string(),
+            format!("{}{FAULT_LINE}", numbered(0, 1)),
+            format!("{}{FAULT_LINE}", numbered(1, 0)),
+            REATTACH_LINE.to_string(),
+        ];
+        // Two torn lines: sender 0's line 1 and sender 1's only line.
+        let summary = check_log(&window(&body, 2, 3), TAG).unwrap();
+        assert_eq!((summary.numbered, summary.unseen), (1, 2));
+        let err = check_log(&window(&body, 2, 4), TAG).unwrap_err();
+        assert!(
+            format!("{err}").contains("hold at most 2 of the 3 others"),
+            "{err}"
+        );
+        // Two senders never seen take one line each of the two not seen.
+        check_log(&window(&body, 3, 3), TAG).unwrap();
+        let err = check_log(&window(&body, 4, 3), TAG).unwrap_err();
+        assert!(
+            format!("{err}").contains("4 senders logged, 1 seen"),
+            "{err}"
+        );
+    }
+
+    // Defect caught: a stall report whose stamp a userspace line end cut onto
+    // the line before left out of its span, so that line fails though the
+    // kernel's bytes tore it; or a report spread over two lines not found.
+    #[test]
+    fn a_stall_report_cut_by_a_line_end_opens_its_span_at_its_first_byte()
+    {
+        let stamp_before = vec![
+            numbered(0, 0),
+            format!("{}[  214.79", numbered(0, 1)),
+            "6040] WARN   [kernel] klog: reader stalled, record=304 stalled_for=1000 ms"
+                .to_string(),
+            REATTACH_LINE.to_string(),
+            numbered(0, 2),
+        ];
+        let summary = check_log(&window(&stamp_before, 1, 3), TAG).unwrap();
+        assert_eq!(summary.stalls[0].first, 4);
+        let split = vec![
+            numbered(0, 0),
+            format!("{}[  214.796040] WARN   [kern", numbered(0, 1)),
+            "el] klog: reader stalled, record=304 stalled_for=1000 ms".to_string(),
+            REATTACH_LINE.to_string(),
+            numbered(0, 2),
+        ];
+        let summary = check_log(&window(&split, 1, 3), TAG).unwrap();
+        assert_eq!(summary.stalls[0].first, 4);
+    }
+
+    // Defect caught: a torn line just before a stall report taken into its
+    // span though it holds none of the report's bytes: one with no opening
+    // bracket of a stamp after its start, or any line before a report that
+    // opens its own line, so a tear the stall did not make passes there.
+    #[test]
+    fn a_torn_line_before_a_stall_report_that_holds_none_of_it_fails()
+    {
+        let tail = [
+            STALL_LINE.to_string(),
+            REATTACH_LINE.to_string(),
+            numbered(0, 2),
+        ];
+        let fragment: Vec<String> = [numbered(0, 0), numbered(0, 1), "ra=0x0 sp=0x0".to_string()]
+            .into_iter()
+            .chain(tail.clone())
+            .collect();
+        let err = check_log(&window(&fragment, 1, 3), TAG).unwrap_err();
+        assert!(format!("{err}").contains("log line 5: "), "{err}");
+        let torn: Vec<String> = [numbered(0, 0), format!("{}{FAULT_LINE}", numbered(0, 1))]
+            .into_iter()
+            .chain(tail)
+            .collect();
+        let err = check_log(&window(&torn, 1, 3), TAG).unwrap_err();
+        assert!(format!("{err}").contains("log line 4: "), "{err}");
+    }
+
+    // Defect caught: a stall report begun inside a userspace line whose end
+    // came while the kernel wrote its stamp left out of its span on that line,
+    // when the next userspace line's own stamp stands in for the rest of it,
+    // so a boot the stall alone tore fails.
+    #[test]
+    fn a_stall_report_begun_inside_the_line_before_opens_its_span_there()
+    {
+        let rest = tear(
+            "4.796040] WARN   [kernel] klog: reader stalled, record=304 stalled_for=1000 ms",
+            &numbered(0, 2),
+            1,
+        );
+        let body = vec![
+            numbered(0, 0),
+            format!("{}[  21", numbered(0, 1)),
+            rest,
+            REATTACH_LINE.to_string(),
+            numbered(0, 3),
+        ];
+        let summary = check_log(&window(&body, 1, 4), TAG).unwrap();
+        assert_eq!(
+            summary.stalls,
+            vec![StallSummary {
+                first: 4,
+                last: 7,
+                torn: 3
+            }]
+        );
+        assert_eq!(summary.unseen, 2);
+    }
+
+    // Defect caught: a second stall reported before the record of the first
+    // attach reaches the console ending the span at that record, so a line
+    // the kernel tore after it fails; or the span outliving the second record.
+    #[test]
+    fn a_stall_inside_a_span_extends_it_to_its_own_record()
+    {
+        let body = |tail: String| {
+            vec![
+                numbered(0, 0),
+                STALL_LINE.to_string(),
+                STALL_LINE.to_string(),
+                REATTACH_LINE.to_string(),
+                tear(FAULT_LINE, &numbered(0, 1), 1),
+                REATTACH_LINE.to_string(),
+                tail,
+            ]
+        };
+        let summary = check_log(&window(&body(numbered(0, 2)), 1, 3), TAG).unwrap();
+        assert_eq!(
+            summary.stalls,
+            vec![StallSummary {
+                first: 4,
+                last: 9,
+                torn: 2
+            }]
+        );
+        let torn = tear(FAULT_LINE, &numbered(0, 2), 1);
+        let err = check_log(&window(&body(torn), 1, 3), TAG).unwrap_err();
+        assert!(format!("{err}").contains("log line 10: "), "{err}");
     }
 
     #[test]

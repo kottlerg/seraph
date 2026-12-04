@@ -30,7 +30,8 @@
 //! ring in order with the burst; the boot's
 //! `cargo xtask run --whole-lines serial-burst` check requires every line
 //! between them to be one console line and the burst's numbered lines to
-//! arrive whole, in order, none missing (`xtask/README.md` § `--whole-lines`).
+//! arrive whole, in order, none missing, outside a stall of the kernel's log
+//! reader (`xtask/README.md` § `--whole-lines`).
 //! No assertion panics while the transmitter is stopped: a panic's message
 //! goes through logd to this driver and would wait behind it.
 

@@ -1386,9 +1386,10 @@ impl PerCpuScheduler
     {
         let current = self.current();
         // The running thread counts the quantum its dispatch recorded under
-        // this lock, not its level: `schedule()` records the level only after
-        // it names the thread current and drops this lock, and a link in
-        // between would find the level of the thread that ran before it. The
+        // this lock until its level is recorded, then that level's
+        // (`set_current_level`): `schedule()` records the level only after it
+        // names the thread current and drops this lock, and a link in between
+        // would find the level of the thread that ran before it. The
         // idle thread counts none, and a dispatch that claims it in place of
         // the thread it took records nothing.
         let running = if core::ptr::eq(current, tcb) || core::ptr::eq(current, self.idle())

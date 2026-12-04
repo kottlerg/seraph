@@ -211,9 +211,11 @@ pub struct PerCpuScheduler
     /// and runs a turn of its own.
     tail_pick: AtomicPtr<ThreadControlBlock>,
 
-    /// The quantum the thread the last dispatch took counts in a due point while it
-    /// runs: the quantum the fair queue counted it at, a direct switch's pass's level,
-    /// zero for a thread from an RT queue; written by the dispatch under `lock`.
+    /// The quantum the thread this CPU runs counts in a due point: written by the
+    /// dispatch under `lock` (the quantum the fair queue counted it at, a direct
+    /// switch's pass's level, zero for a thread from an RT queue), then again, by this
+    /// CPU alone and without `lock`, wherever `set_current_level` records the thread's
+    /// level (that level when it is fair, else zero).
     running_quantum: AtomicU8,
 }
 

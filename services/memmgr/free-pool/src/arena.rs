@@ -15,9 +15,11 @@
 //! [`Arena::add_page`]. See `services/memmgr/docs/memory-pool.md`
 //! § Metadata Arena.
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use syscall_abi::PAGE_SIZE;
 
-use crate::budget::{BudgetNode, Reclaim};
+use crate::budget::{BudgetCells, BudgetNode, Count, Reclaim};
 use crate::chunk::{ChunkEntry, DIR_FANOUT};
 use crate::pool::PooledRun;
 use crate::pressure::PressureBits;
@@ -411,6 +413,7 @@ const _: () = assert!(size_of::<FrameDesc>() <= size_of::<ProcessRecord>());
 const _: () = assert!(size_of::<HolderLink>() <= size_of::<ProcessRecord>());
 const _: () = assert!(size_of::<PooledRun>() <= size_of::<ProcessRecord>());
 const _: () = assert!(size_of::<CacheNode>() <= size_of::<ProcessRecord>());
+const _: () = assert!(size_of::<BudgetCells>() <= size_of::<ProcessRecord>());
 
 /// A receive thread's cache of free demand-chunk runs
 /// (`services/memmgr/docs/memory-pool.md` § Per-CPU caches): its runs, each
@@ -469,7 +472,17 @@ pub struct DiskNode
 }
 
 /// The payload of one arena slot.
+///
+/// Its primitive representation fixes its layout: the tag is the word at
+/// offset 0, and a variant's payload follows it at the payload's alignment,
+/// so [`Arena`] reaches the counters of a [`Node::Cells`] slot at a fixed
+/// offset ([`CELLS_OFFSET`]) without reading the slot whole. The tag is a
+/// full word, not a byte, so that every byte after it is word-aligned and a
+/// slot is copied by whole words: after a one-byte tag the compiler copies
+/// the rest as bytes, which riscv64, without unaligned access, moves one at
+/// a time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u64)]
 pub enum Node
 {
     Free,
@@ -512,12 +525,26 @@ pub enum Node
     Holder(HolderLink),
     /// A receive thread's cache of free demand-chunk runs.
     Cache(CacheNode),
+    /// The counters of the budget node whose [`BudgetNode::cells`] names this
+    /// slot, reached as atomics ([`Arena::count`]).
+    Cells(BudgetCells) = CELLS_TAG,
 }
+
+/// The tag of [`Node::Cells`]: the word at offset 0 of a slot that holds one.
+const CELLS_TAG: u64 = 0xCE;
+
+/// The offset in a slot of the payload of a [`Node::Cells`]: the node is the
+/// slot's first field ([`Slot`] is `repr(C)`), and the payload of a
+/// `repr(u64)` enum's variant follows its tag at the payload's alignment.
+const CELLS_OFFSET: usize = core::mem::offset_of!(Slot, node)
+    + size_of::<u64>().next_multiple_of(align_of::<BudgetCells>());
 
 /// An arena slot: a payload plus the index of the next slot on whichever
 /// list the slot is on (a free-run list, a per-process list, an index
-/// bucket, or the arena free list).
+/// bucket, or the arena free list). `repr(C)`, so the node is at offset 0
+/// ([`CELLS_OFFSET`]).
 #[derive(Clone, Copy, Debug)]
+#[repr(C)]
 pub struct Slot
 {
     pub node: Node,
@@ -552,7 +579,17 @@ fn frame_pages_of(node: &Node) -> u64
 }
 
 /// Backing storage for arena slots.
-pub trait SlotStore
+///
+/// # Safety
+/// For every index below the slot count the owning [`Arena`] has carved,
+/// [`SlotStore::slot_ptr`] MUST return null or a pointer to the storage that
+/// [`SlotStore::read`] and [`SlotStore::write`] reach for that index,
+/// aligned for [`Slot`] and valid for reads and writes through `&self`
+/// until the store's next call that takes `&mut self` ([`SlotStore::write`],
+/// [`SlotStore::replace`]), which may move the storage. [`Arena`]'s safe
+/// counter accessors ([`Arena::count`], [`Arena::set_count`]) read and write
+/// through it, never across such a call.
+pub unsafe trait SlotStore
 {
     /// Read the slot at `idx`.
     ///
@@ -573,6 +610,15 @@ pub trait SlotStore
     /// # Safety
     /// As [`SlotStore::read`].
     unsafe fn replace(&mut self, idx: NodeIdx, slot: Slot) -> Slot;
+
+    /// A pointer to the slot at `idx`, through which [`Arena`] reaches the
+    /// counters of a [`Node::Cells`] slot as atomics, never reading or
+    /// writing the slot whole; null when the store holds no storage for
+    /// `idx`. What it points to is the trait's contract.
+    ///
+    /// # Safety
+    /// As [`SlotStore::read`].
+    unsafe fn slot_ptr(&self, idx: NodeIdx) -> *mut Slot;
 }
 
 /// The slot allocator: a free list over every carved slot.
@@ -581,8 +627,11 @@ pub trait SlotStore
 /// [`Arena::alloc_reserved`] takes them, so a caller can keep slots for a
 /// path that must not fail while every other path sees the arena as full.
 ///
-/// Every write goes through [`Arena::set`], which keeps the pages of the
-/// frame records the arena holds ([`Arena::frame_pages`]).
+/// Every write of a whole slot goes through [`Arena::set`], which keeps the
+/// pages of the frame records the arena holds ([`Arena::frame_pages`]); the
+/// counters of a [`Node::Cells`] slot are written as atomics
+/// ([`Arena::set_count`]), only through `&mut self`, so no write of a counter
+/// overlaps a read of its slot whole.
 ///
 /// Holds no global state, so several arenas (one per pool shard) can coexist.
 pub struct Arena<S>
@@ -593,7 +642,7 @@ pub struct Arena<S>
     carved: u64,
     reserve: u64,
     /// The pages of every [`Node::Frame`] slot.
-    frame_pages: u64,
+    frame_pages: AtomicU64,
 }
 
 impl<S: SlotStore> Arena<S>
@@ -607,7 +656,7 @@ impl<S: SlotStore> Arena<S>
             free_count: 0,
             carved: 0,
             reserve: 0,
-            frame_pages: 0,
+            frame_pages: AtomicU64::new(0),
         }
     }
 
@@ -642,9 +691,9 @@ impl<S: SlotStore> Arena<S>
     /// processes and memory objects hold. Kept by [`Arena::set`], so reading
     /// it walks nothing.
     #[must_use]
-    pub const fn frame_pages(&self) -> u64
+    pub fn frame_pages(&self) -> u64
     {
-        self.frame_pages
+        self.frame_pages.load(Ordering::Relaxed)
     }
 
     /// Slots on the free list.
@@ -658,10 +707,10 @@ impl<S: SlotStore> Arena<S>
     /// SLOTS_PER_PAGE)`) onto the free list.
     ///
     /// # Safety
-    /// The store MUST accept [`SlotStore::read`] and [`SlotStore::write`] for
-    /// every index in that range for the arena's life: in memmgr, page
-    /// `pages()` of the arena window is mapped writable and nothing else uses
-    /// it.
+    /// The store MUST accept [`SlotStore::read`], [`SlotStore::write`] and
+    /// [`SlotStore::slot_ptr`] for every index in that range for the arena's
+    /// life: in memmgr, page `pages()` of the arena window is mapped writable
+    /// and nothing else uses it.
     pub unsafe fn add_page(&mut self)
     {
         let first = self.carved;
@@ -769,7 +818,8 @@ impl<S: SlotStore> Arena<S>
         let old = frame_pages_of(&unsafe { self.store.replace(idx, slot) }.node);
         // Every page counted is a frame record's, so the old record's pages
         // are in the count.
-        self.frame_pages = self.frame_pages.saturating_sub(old).saturating_add(new);
+        let pages = self.frame_pages.get_mut();
+        *pages = pages.saturating_sub(old).saturating_add(new);
     }
 
     /// Replace the `next` link of `idx`, keeping its payload.
@@ -786,6 +836,94 @@ impl<S: SlotStore> Arena<S>
         let mut slot = self.get(idx);
         slot.node = node;
         self.set(idx, slot);
+    }
+
+    /// The counter `count` of the [`Node::Cells`] slot `idx` as an atomic,
+    /// reached without reading the slot whole; `None` when `idx` was never
+    /// carved or holds another node.
+    ///
+    /// # Safety
+    /// A store through the returned atomic MUST NOT overlap an access of the
+    /// slot `idx` as a whole ([`Arena::get`], [`Arena::set`]) by another
+    /// thread. A load conflicts with none: a write of the slot whole takes
+    /// `&mut self`.
+    unsafe fn cell(&self, idx: NodeIdx, count: Count) -> Option<&AtomicU64>
+    {
+        if idx >= self.carved
+        {
+            return None;
+        }
+        // SAFETY: `idx < carved`, which `add_page`'s contract made valid.
+        let slot = unsafe { self.store.slot_ptr(idx) };
+        if slot.is_null()
+        {
+            return None;
+        }
+        // SAFETY: by the `SlotStore` contract, a non-null `slot` points to
+        // the storage of carved slot `idx`, aligned and valid for reads,
+        // written whole since `add_page`; its first word is the tag of its
+        // node (`Slot` is `repr(C)` with the node first, `Node` is
+        // `repr(u64)`), which only a write of the slot whole changes, and
+        // that takes `&mut self`.
+        if unsafe { slot.cast::<u64>().read() } != CELLS_TAG
+        {
+            return None;
+        }
+        // SAFETY: the slot holds a `Node::Cells`, whose payload lies at
+        // `CELLS_OFFSET` and its counter at `count.offset()` within it, inside
+        // the slot's `SLOT_SIZE` bytes.
+        let word =
+            unsafe { slot.byte_add(CELLS_OFFSET.saturating_add(count.offset())) }.cast::<u64>();
+        // SAFETY: `word` is 8-aligned (the `SlotStore` contract aligns the
+        // slot for `Slot`, whose alignment is 8, and the payload and each
+        // counter lie at multiples of 8 in it), initialised (every byte of a
+        // `BudgetCells` is a counter's, written with the slot), and valid for
+        // reads and writes through `&self` until the store's next `&mut self`
+        // call (the `SlotStore` contract), which cannot come while the
+        // returned reference, borrowed from `&self`, lives; the caller's
+        // contract keeps every store through it from overlapping a
+        // non-atomic access of the slot.
+        Some(unsafe { AtomicU64::from_ptr(word) })
+    }
+
+    /// The counter `count` of the [`Node::Cells`] slot `idx`; 0 when `idx`
+    /// holds no counters.
+    #[must_use]
+    pub fn count(&self, idx: NodeIdx, count: Count) -> u64
+    {
+        // SAFETY: only a load is made through the atomic.
+        unsafe { self.cell(idx, count) }.map_or(0, |c| c.load(Ordering::Relaxed))
+    }
+
+    /// Every counter of the [`Node::Cells`] slot `idx`; all 0 when `idx`
+    /// holds no counters.
+    #[must_use]
+    pub fn counts(&self, idx: NodeIdx) -> BudgetCells
+    {
+        BudgetCells {
+            own: self.count(idx, Count::Own),
+            subtree: self.count(idx, Count::Subtree),
+            resident: self.count(idx, Count::Resident),
+            resident_committed: self.count(idx, Count::ResidentCommitted),
+        }
+    }
+
+    /// Set the counter `count` of the [`Node::Cells`] slot `idx` to `value`;
+    /// nothing when `idx` holds no counters.
+    pub fn set_count(&mut self, idx: NodeIdx, count: Count, value: u64)
+    {
+        self.update_count(idx, count, |_| value);
+    }
+
+    /// Replace the counter `count` of the [`Node::Cells`] slot `idx` by `f`
+    /// of it; nothing when `idx` holds no counters.
+    pub fn update_count(&mut self, idx: NodeIdx, count: Count, f: impl FnOnce(u64) -> u64)
+    {
+        // SAFETY: `&mut self` excludes every other access of the arena.
+        if let Some(cell) = unsafe { self.cell(idx, count) }
+        {
+            cell.store(f(cell.load(Ordering::Relaxed)), Ordering::Relaxed);
+        }
     }
 }
 
@@ -845,36 +983,56 @@ impl ArenaLayout
 #[cfg(test)]
 pub(crate) mod test_store
 {
+    use core::cell::UnsafeCell;
+
     use super::{NodeIdx, Slot, SlotStore, VACANT};
 
+    /// Slots in cells, so [`SlotStore::slot_ptr`] may hand out a pointer
+    /// that is written through.
     #[derive(Default)]
-    pub struct VecStore(pub Vec<Slot>);
+    pub struct VecStore(pub Vec<UnsafeCell<Slot>>);
 
-    impl SlotStore for VecStore
+    impl VecStore
+    {
+        /// The cell of slot `idx`, the store grown to hold it.
+        fn grown(&mut self, idx: NodeIdx) -> &mut Slot
+        {
+            let i = usize::try_from(idx).unwrap();
+            if self.0.len() <= i
+            {
+                self.0.resize_with(i + 1, || UnsafeCell::new(VACANT));
+            }
+            self.0[i].get_mut()
+        }
+    }
+
+    // SAFETY: `slot_ptr` returns the cell of slot `idx`, which `read` and
+    // `write` reach, aligned for `Slot` and writable through `UnsafeCell`;
+    // a carved index lies below the vector's length, and the vector moves
+    // its cells only when it grows, in `write` and `replace`, which take
+    // `&mut self`.
+    unsafe impl SlotStore for VecStore
     {
         unsafe fn read(&self, idx: NodeIdx) -> Slot
         {
-            self.0[usize::try_from(idx).unwrap()]
+            // SAFETY: the arena writes a slot whole only through `&mut self`,
+            // and its counters only as atomics, which a read does not race.
+            unsafe { *self.0[usize::try_from(idx).unwrap()].get() }
         }
 
         unsafe fn write(&mut self, idx: NodeIdx, slot: Slot)
         {
-            let i = usize::try_from(idx).unwrap();
-            if self.0.len() <= i
-            {
-                self.0.resize(i + 1, VACANT);
-            }
-            self.0[i] = slot;
+            *self.grown(idx) = slot;
         }
 
         unsafe fn replace(&mut self, idx: NodeIdx, slot: Slot) -> Slot
         {
-            let i = usize::try_from(idx).unwrap();
-            if self.0.len() <= i
-            {
-                self.0.resize(i + 1, VACANT);
-            }
-            core::mem::replace(&mut self.0[i], slot)
+            core::mem::replace(self.grown(idx), slot)
+        }
+
+        unsafe fn slot_ptr(&self, idx: NodeIdx) -> *mut Slot
+        {
+            self.0[usize::try_from(idx).unwrap()].get()
         }
     }
 }
@@ -998,5 +1156,46 @@ mod tests
             layout.slot_va(SLOTS_PER_PAGE * 2 + 1),
             Some(0x10_0000 + SLOT_SIZE as u64)
         );
+    }
+
+    #[test]
+    fn the_counters_of_a_cells_slot_are_reached_in_place_and_other_slots_have_none()
+    {
+        let mut arena = Arena::new(VecStore::default());
+        // SAFETY: VecStore grows on write.
+        unsafe { arena.add_page() };
+        let cells = BudgetCells {
+            own: 1,
+            subtree: 2,
+            resident: 3,
+            resident_committed: 4,
+        };
+        let c = arena.alloc(Node::Cells(cells), NODE_NULL).unwrap();
+        // Each counter reads where the slot written whole put it.
+        assert_eq!(arena.counts(c), cells);
+        // A counter written in place reads back in the slot read whole, the
+        // other counters and the link unchanged.
+        arena.set_count(c, Count::Subtree, 9);
+        arena.set_next(c, 7);
+        let slot = arena.get(c);
+        assert_eq!(
+            (slot.node, slot.next),
+            (
+                Node::Cells(BudgetCells {
+                    subtree: 9,
+                    ..cells
+                }),
+                7
+            )
+        );
+        // A slot of another node, a free one and an uncarved index have no
+        // counters: they read 0 and a write leaves the slot as it was.
+        let f = arena.alloc(frame(3), NODE_NULL).unwrap();
+        arena.set_count(f, Count::Own, 5);
+        assert_eq!(arena.get(f).node, frame(3));
+        assert_eq!(arena.count(f, Count::Own), 0);
+        arena.free(f);
+        assert_eq!(arena.count(f, Count::Own), 0);
+        assert_eq!(arena.counts(SLOTS_PER_PAGE + 1), BudgetCells::ZERO);
     }
 }

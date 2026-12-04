@@ -872,6 +872,7 @@ fn child<S: SlotStore>(arena: &Arena<S>, dir: NodeIdx, pos: usize) -> NodeIdx
         | Node::ZeroFrame(_)
         | Node::Reclaim(_)
         | Node::Cache(_)
+        | Node::Cells(_)
         | Node::Holder(_) => NODE_NULL,
     }
 }
@@ -933,6 +934,7 @@ pub fn entry<S: SlotStore>(arena: &Arena<S>, root: NodeIdx, height: u32, index: 
             | Node::ZeroFrame(_)
             | Node::Reclaim(_)
             | Node::Cache(_)
+            | Node::Cells(_)
             | Node::Holder(_),
         )
         | None => ChunkEntry::UNBACKED,
@@ -1075,6 +1077,7 @@ pub fn release<S: SlotStore>(
             | Node::ZeroFrame(_)
             | Node::Reclaim(_)
             | Node::Cache(_)
+            | Node::Cells(_)
             | Node::Holder(_) =>
             {
                 continue;

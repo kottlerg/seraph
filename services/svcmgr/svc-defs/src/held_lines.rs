@@ -90,7 +90,7 @@ pub enum Line<'a>
     {
         service: &'a str, lost: bool
     },
-    /// A restarted log sink did not open its gate within its bound
+    /// A log-sink instance svcmgr reports did not open its gate within its bound
     /// ([`NotOpenLine`]).
     NotOpen(NotOpenLine<'a>),
     /// svcmgr killed a hung log-sink instance ([`HungLine`]).

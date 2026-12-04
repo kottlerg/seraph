@@ -95,7 +95,8 @@ direct console paths remain as fallbacks for the life of the system.
    inside init-logd's last lines. svcmgr's prints can land there too after a real-logd instance
    reached its owner thread's start and died before init-logd acknowledged its release: svcmgr
    then counts init-logd as possibly released and prints the next instance's lines at its kill,
-   at its death before its gate, or when the log sink ends down, while init-logd still writes.
+   at its death before its gate, at its report when svcmgr holds no open Notification, or when
+   the log sink ends down, while init-logd still writes.
    When the print reaches no serial driver, so that no byte of it is written, svcmgr logs the
    lines instead, for init-logd to write when it still serves
    ([svcmgr restart protocol](../services/svcmgr/docs/restart-protocol.md#hung-log-sink) § Hung log
@@ -195,12 +196,12 @@ direct console paths remain as fallbacks for the life of the system.
    takes a restarted logd's `REGISTER_DEATH_EQ` in place of the dead instance's, per [svcmgr
    restart protocol](../services/svcmgr/docs/restart-protocol.md) § Supervision hierarchy.
 
-   When no log sink takes svcmgr's lines (a restarted instance whose gate stays closed past its
-   bound, a log-sink instance killed as hung with no init-logd known to serve the log endpoint, a
-   log sink that ends permanently down once init-logd may no longer serve or, as item 3 states,
-   ends down after a kill inside its handover whose destroy procmgr does not make), svcmgr prints
-   them on the serial driver itself, the one userspace fallback beside init-logd's (svcmgr restart
-   protocol,
+   When no log sink takes svcmgr's lines (an instance svcmgr reports with its gate still closed
+   past its bound, a log-sink instance killed as hung with no init-logd known to serve the log
+   endpoint, a log sink that ends permanently down once init-logd may no longer serve or, as item 3
+   states, ends down after a kill inside its handover whose destroy procmgr does not make), svcmgr
+   prints them on the serial driver itself, the one userspace fallback beside init-logd's (svcmgr
+   restart protocol,
    [§ Log sink start and emergency print](../services/svcmgr/docs/restart-protocol.md#log-sink-start-and-emergency-print)).
 
 5. **Framebuffer-driver-mediated path** — once devmgr has spawned the

@@ -369,9 +369,10 @@ slot of the arena's free list; the limit events of the process's chain are sent 
 unpins the chunk and reads whether the turn's tail has work to do ([Receive loop](#receive-loop)).
 A fault that is not the common one, or whose admission a max or the growth floor refuses, goes to an
 exclusive hold with nothing changed, so every decline, clamp and fault-around above is the exclusive
-path's. A committed region's fault stays exclusive: its draw takes from `promised` and the free
-pages together and can evict. A zero or a map that fails takes G exclusively, funds the map and maps
-again as above, or takes the run back and serves the fault again under that hold.
+path's; the record and region the shared section found go with it ([Concurrency](#concurrency)).
+A committed region's fault stays exclusive: its draw takes from `promised` and the free pages
+together and can evict. A zero or a map that fails takes G exclusively, funds the map and maps again
+as above, or takes the run back and serves the fault again under that hold.
 
 ---
 
@@ -623,12 +624,17 @@ delivered, or its undo run (§ Receive loop, A reply not delivered). The order i
 thread holds at most one stripe and takes none while it holds G. So no other request acting for
 that process, a fault of another of its threads or procmgr's teardown of it, runs between a
 request's effect and its undo; requests for other processes, eviction and the disk tier's labels
-can, under G. A `SWAP_RESTORE` arrives on the swap service's stripe and acts on another process's
-chunk: once it has resolved the chunk under G, it releases G, drops the swap service's stripe,
-takes the chunk's process's, and holds that one until its reply is settled (§ Disk tier,
-Read-back). A thread takes a stripe only at its turn's start and at that switch, which runs with G
-released and drops the stripe held before it takes the next (`switch_stripe`), so the order holds
-by construction.
+can, under G. A process's record and its regions are removed only by a request on its stripe
+(`PROCESS_DIED`, `UNREGISTER_REGION`, the undo of a `REGISTER_REGION`), or, for a record whose
+registration fails or whose reply is not delivered, before any message can name its badge. So the
+record and region a request found stay that process's own while its stripe is held, across a
+release of G: a demand fault that its shared section declines hands them to its exclusive hold,
+which looks neither up again (§ Demand faults). A `SWAP_RESTORE` arrives on the swap service's
+stripe and acts on another process's chunk: once it has resolved the chunk under G, it releases G,
+drops the swap service's stripe, takes the chunk's process's, and holds that one until its reply is
+settled (§ Disk tier, Read-back). A thread takes a stripe only at its turn's start and at that
+switch, which runs with G released and drops the stripe held before it takes the next
+(`switch_stripe`), so the order holds by construction.
 
 memmgr holds G shared for one path alone, the common demand fault (§ Demand faults), and
 exclusively for everything else. A shared holder reads any ledger state and writes two kinds of it.

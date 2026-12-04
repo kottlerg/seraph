@@ -3647,6 +3647,13 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         None
     }
 
+    /// The region in slot `reg`, or `None` when the slot holds no region.
+    #[must_use]
+    pub fn region(&self, reg: NodeIdx) -> Option<DemandRegion>
+    {
+        self.region_node(reg).map(|node| node.region)
+    }
+
     /// The slot of the region of `rec` exactly matching `[va_base, va_base +
     /// len)`.
     #[must_use]
@@ -6614,6 +6621,20 @@ mod tests
         assert!(l.remove_region(rec, reg, pool_all).is_none());
         assert!(l.region_for(rec, 0x3800).is_none());
         assert!(l.region_for(rec, 0x1000).is_some());
+    }
+
+    #[test]
+    fn region_reads_the_region_a_slot_holds_and_nothing_from_another_slot()
+    {
+        let mut l = ledger();
+        let rec = l.insert_process(1, NodeSpec::TOP).unwrap();
+        let reg = l
+            .add_region(rec, region(0x1000, 0x2000), Commit::Uncommitted)
+            .unwrap();
+        assert_eq!(l.region(reg), Some(region(0x1000, 0x2000)));
+        assert_eq!(l.region(rec), None);
+        assert!(l.remove_region(rec, reg, pool_all).is_some());
+        assert_eq!(l.region(reg), None);
     }
 
     /// The base of the region [`backed_ledger`] registers.

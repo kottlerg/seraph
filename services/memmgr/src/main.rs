@@ -3645,16 +3645,9 @@ fn handle_fault(held: &mut Held, req: &IpcMessage, answer: &mut Answer)
     let va = req.word(1);
     let page_base = va & !(PAGE_SIZE - 1);
 
-    let Some(rec) = l.find_front(req.badge)
+    let Some((rec, reg, region)) = fault_region(l, req.badge, va, answer)
     else
     {
-        decline_fault(answer, FaultDecline::UnknownProcess, 0);
-        return;
-    };
-    let Some((reg, region)) = l.region_for(rec, va)
-    else
-    {
-        decline_fault(answer, FaultDecline::NoRegion, 0);
         return;
     };
     // A write or fetch the region's protection refuses faults again on every
@@ -3743,6 +3736,46 @@ fn handle_fault(held: &mut Held, req: &IpcMessage, answer: &mut Answer)
         }
         Err((reason, detail)) => decline_fault(answer, reason, detail),
     }
+}
+
+/// The record and region slots of the process whose badge is `badge` and
+/// of its region holding `va`, and the region: those the turn's section
+/// with G held shared found (`found`, [`record_shared`]), else found by a
+/// lookup. The faulting process's stripe, held since that section, keeps
+/// them the process's own across the release of G between, since only a
+/// request on that stripe removes the process's record or one of its regions
+/// (services/memmgr/docs/memory-pool.md § Concurrency). `None` when the
+/// fault is declined: from a process memmgr does not track, or at an address
+/// in none of its regions.
+fn fault_region(
+    l: &mut MemLedger,
+    badge: u64,
+    va: u64,
+    answer: &mut Answer,
+) -> Option<(NodeIdx, NodeIdx, DemandRegion)>
+{
+    if let Some((rec, reg)) = answer.found.take()
+        && let Some(region) = l.region(reg)
+    {
+        debug_assert!(
+            l.find(badge) == Some(rec) && l.region_for(rec, va).map(|(r, _)| r) == Some(reg),
+            "a fault's record and region changed while its stripe was held"
+        );
+        return Some((rec, reg, region));
+    }
+    let Some(rec) = l.find_front(badge)
+    else
+    {
+        decline_fault(answer, FaultDecline::UnknownProcess, 0);
+        return None;
+    };
+    let Some((reg, region)) = l.region_for(rec, va)
+    else
+    {
+        decline_fault(answer, FaultDecline::NoRegion, 0);
+        return None;
+    };
+    Some((rec, reg, region))
 }
 
 /// What the section of a demand fault with G held shared left its turn
@@ -3855,6 +3888,9 @@ fn record_shared(l: &MemLedger, req: &IpcMessage, answer: &mut Answer) -> Option
     let va = req.word(1);
     let rec = l.find(req.badge)?;
     let (reg, region) = l.region_for(rec, va)?;
+    // From here every decline sends the fault to an exclusive hold, which
+    // takes the record and region found here ([`fault_region`]).
+    answer.found = Some((rec, reg));
     // A committed region's fault stays exclusive (`fault_shared`): decline it
     // before the reads only an admission needs.
     if l.is_committed(reg)
@@ -6426,6 +6462,10 @@ struct Answer
     /// This thread's cache of free arena slots, from which its demand faults
     /// record their runs first ([`refill_slots`]).
     slots: SlotCache,
+    /// The record and region slots the turn's fault found with G held shared
+    /// and handed to its exclusive hold ([`record_shared`], [`fault_region`]),
+    /// cleared at each turn's start.
+    found: Option<(NodeIdx, NodeIdx)>,
 }
 
 impl Answer
@@ -6450,6 +6490,7 @@ impl Answer
             space,
             cache: NODE_NULL,
             slots: SlotCache::EMPTY,
+            found: None,
         }
     }
 
@@ -7513,6 +7554,7 @@ fn serve(
     {
         // The stripe of the process the request acts for, before G.
         answer.stripe = has_req.then(|| STRIPES.lock(stripe_key(&req, boot.procmgr_badge)));
+        answer.found = None;
         let shared = if has_req
         {
             shared_fault(&req, &mut answer, slot)

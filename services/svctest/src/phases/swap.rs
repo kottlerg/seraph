@@ -301,7 +301,8 @@ pub(super) struct Pool
     committed_swapped: u64,
     /// `data[20]`: memmgr's metadata pages.
     metadata: u64,
-    /// `data[21]`: the pages memmgr's frame records hold.
+    /// `data[21]`: the pages memmgr's frame records, and the grants it is
+    /// zeroing, hold.
     held: u64,
     /// `data[23]`: the free pages memmgr's receive threads hold cached,
     /// which `free` counts.

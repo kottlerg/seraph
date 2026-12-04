@@ -268,7 +268,8 @@ pub const DONATE_MEMORY_CAPS: u64 = 5;
 ///   swap slot map's pages, the zero frames it keeps, and the pages it
 ///   retyped into its own page tables, `CSpace` growth and eviction worker.
 /// * `data[21]` — `held_bytes`: the pages the frame records of processes
-///   and memory objects hold, each charged to a budget node; a run on the
+///   and memory objects hold, and a grant's runs while memmgr zeroes them,
+///   before a record holds them, each charged to a budget node; a run on the
 ///   deferred list or in the store is not counted.
 /// * `data[22]` — `draw_short`: 1 while a committed draw has found too few
 ///   free pages since the draw room (`data[16]`) last opened, which keeps

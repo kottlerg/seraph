@@ -7713,7 +7713,7 @@ mod tests
         assert_eq!(l.raw_chunks(), raw);
         assert_eq!(l.held_pages(), frames + l.in_flight.load(Ordering::Relaxed));
         assert_eq!(l.deferred.pages(), deferred);
-        l.pool.free_pages() + store + frames + deferred
+        l.pool.free_pages() + store + frames + l.in_flight.load(Ordering::Relaxed) + deferred
     }
 
     /// A store run of `pages` pages taken from the pool.

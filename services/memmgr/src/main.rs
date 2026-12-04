@@ -2500,7 +2500,8 @@ fn pool_run_of(slot: u64) -> Option<FreeRun>
 /// outside `promised`, the part of `promised` the evicted chunks of
 /// committed regions hold, the used slots of memmgr's own `CSpace`, a
 /// count, which a cap memmgr kept by mistake raises for good, memmgr's
-/// metadata pages and the pages the frame records hold, and whether a
+/// metadata pages and the pages the frame records and the grants being
+/// zeroed hold, and whether a
 /// committed draw found too few free pages since the draw room last opened,
 /// so memmgr evicts for frames until it opens, then the receive threads'
 /// cached pages, the lock and restore counts, and the swapped pages of the

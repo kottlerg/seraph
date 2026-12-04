@@ -249,20 +249,36 @@ const LEVEL_STALE: u32 = u32::MAX;
 /// `remove_from_queue` and re-`enqueue` resolve to the queue the TCB is on.
 const fn queue_level(index: usize) -> u8
 {
-    if index == IDLE_QUEUE
-    {
-        IDLE_PRIORITY
-    }
-    else if index == FAIR_QUEUE
+    if index == FAIR_QUEUE
     {
         syscall::PRIORITY_MIN
     }
     else
     {
-        // index < NUM_RUN_QUEUES <= 32, so the narrowing is lossless and the
-        // sum stays below NUM_PRIORITY_LEVELS.
-        RT_PRIORITY_MIN.saturating_add(index.saturating_sub(FAIR_QUEUE + 1) as u8)
+        level_of_queue(index)
     }
+}
+
+/// The level of the threads a run queue other than the fair queue links:
+/// `IDLE_PRIORITY` for the idle queue and its level for an RT queue.
+/// [`PerCpuScheduler::dequeue_highest`] records it as the running level of a
+/// thread it takes from such a queue; a fair thread's level is the quantum
+/// the fair queue counted it at, which no function of the queue gives.
+const fn level_of_queue(index: usize) -> u8
+{
+    if index == IDLE_QUEUE
+    {
+        return IDLE_PRIORITY;
+    }
+    // An RT queue's offset above the fair queue is that of a u8 level, since
+    // queue_of maps the u8 levels onto the RT queues, so the narrowing is
+    // lossless and the sum is that level.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "an RT queue's offset above the fair queue is that of a u8 level"
+    )]
+    let offset = index.wrapping_sub(FAIR_QUEUE + 1) as u8;
+    RT_PRIORITY_MIN.wrapping_add(offset)
 }
 
 /// What a timer tick does to the running thread's slice, decided by
@@ -509,18 +525,19 @@ impl RunQueue
     }
 
     /// Take the quantum `tcb`, just unlinked from this fair queue, counted
-    /// out of the queue's sum.
+    /// out of the queue's sum, and return it.
     #[inline]
-    fn uncount(&mut self, tcb: *mut ThreadControlBlock)
+    fn uncount(&mut self, tcb: *mut ThreadControlBlock) -> u8
     {
         // SAFETY: tcb is a valid TCB this queue just unlinked, under the owning
         // lock the caller holds.
-        let quantum = u32::from(unsafe { (*tcb).fair.quantum });
+        let quantum = unsafe { (*tcb).fair.quantum };
         debug_assert!(
-            self.queued_quanta >= quantum,
+            self.queued_quanta >= u32::from(quantum),
             "run_queue: fair queue sum below a linked thread's quantum"
         );
-        self.queued_quanta = self.queued_quanta.wrapping_sub(quantum);
+        self.queued_quanta = self.queued_quanta.wrapping_sub(u32::from(quantum));
+        quantum
     }
 
     /// Link `tcb` at the tail with the due point `due`, count it at
@@ -1103,24 +1120,33 @@ pub struct PerCpuScheduler
     idle: AtomicPtr<ThreadControlBlock>,
 
     /// Level of `current` as of its dispatch. Written only by this CPU, with
-    /// interrupts masked, where it dispatches a thread: `schedule()`'s dispatch
-    /// flip under the incoming thread's `sched_lock`, its same-thread re-mark
-    /// under the running thread's, `IDLE_PRIORITY` when it switches to idle, and
-    /// `sched::enter`'s boot dispatch of init; and where a return to user mode
-    /// re-records a stale level (`sched::preempt_if_outranked`), under the
-    /// running thread's `sched_lock`. Read by this CPU, by its `timer_tick`,
-    /// through [`tick_outcome`](Self::tick_outcome) (its returns to user mode
-    /// compare its mask, `outranking`); and by a wake's placement on any CPU,
-    /// as a hint, through [`ranks`](Self::ranks). It stands
-    /// in for `(*current).priority`, which neither may read without the
-    /// thread's `sched_lock`, so a priority change of a running thread reaches
-    /// its slice (bounded by the new level's quantum from the first tick after
-    /// it) and its class at its next dispatch, or at the earlier re-record that
-    /// a stale `outranking` forces. Atomic so a shared reference can reach it;
-    /// Relaxed, since one CPU writes it and decides on it, and the placement's
-    /// read from another CPU is a hint no locked step depends on.
+    /// interrupts masked, where it dispatches a thread: first under `lock` by
+    /// the dispatch that takes the thread (`dequeue_highest` records the level
+    /// the fair queue counted it at, or its RT queue's; the direct switch,
+    /// through [`record_direct_pass`](Self::record_direct_pass), the level the
+    /// pass's reservation read), before `schedule()` names it `current` and
+    /// drops `lock`, so a tail link another CPU makes before the dispatch flip
+    /// counts it ([`due_point`](Self::due_point)), with `outranking` left as it
+    /// was until the flip; then `schedule()`'s dispatch flip under the incoming
+    /// thread's `sched_lock`, its same-thread re-mark under the running
+    /// thread's, `IDLE_PRIORITY` when it switches to idle, and `sched::enter`'s
+    /// boot dispatch of init; and where a return to user mode re-records a
+    /// stale level (`sched::preempt_if_outranked`), under the running thread's
+    /// `sched_lock`. Read by this CPU, by its `timer_tick`, through
+    /// [`tick_outcome`](Self::tick_outcome) (its returns to user mode compare
+    /// its mask, `outranking`); by a tail link on any CPU, under `lock`,
+    /// through [`due_point`](Self::due_point); and by a wake's placement on any
+    /// CPU, as a hint, through [`ranks`](Self::ranks). It stands in for
+    /// `(*current).priority`, which none of them may read without the thread's
+    /// `sched_lock`, so a priority change of a running thread reaches its slice
+    /// (bounded by the new level's quantum from the first tick after it), its
+    /// count in a due point, and its class at its next dispatch, or at the
+    /// earlier re-record that a stale `outranking` forces. Atomic so a shared
+    /// reference can reach it; Relaxed, since one CPU writes it and decides on
+    /// it, a tail link reads the dispatch's store under the `lock` it was made
+    /// under, and the placement's read from another CPU is a hint no locked
+    /// step depends on.
     current_level: AtomicU8,
-
     /// The `non_empty` bits of the run queues whose threads outrank the running
     /// one: every queue above the queue of `current_level`
     /// ([`queues_above`]), which [`set_current_level`](Self::set_current_level)
@@ -1295,7 +1321,7 @@ pub struct PerCpuScheduler
     /// tail, or null: written under `lock` by every
     /// [`dequeue_highest`](Self::dequeue_highest), null when it took no
     /// thread from there, and cleared
-    /// ([`clear_tail_pick`](Self::clear_tail_pick)) where `schedule()`
+    /// ([`record_direct_pass`](Self::record_direct_pass)) where `schedule()`
     /// switches to a passed thread without a dequeue, so it names `current`
     /// exactly when the dispatch that made `current` took it from the tail,
     /// which then runs a turn of its own that its slice bounds. Read under
@@ -1365,10 +1391,14 @@ impl PerCpuScheduler
     {
         let level = self.current_level();
         let current = self.current();
-        // The idle thread is tested apart from its level: `schedule()`
-        // records IDLE_PRIORITY only after it names idle current and drops
-        // this lock, and a link in between finds the level of the thread that
-        // ran before it.
+        // The level is the running thread's from the dispatch on: the dispatch
+        // that takes a thread records its level under this lock
+        // (`dequeue_highest`, `record_direct_pass`), before `schedule()` names
+        // it current and drops this lock, so a link in between counts it. The
+        // idle thread is tested apart from its level: `schedule()` records
+        // IDLE_PRIORITY only after it names idle current and drops this lock,
+        // and a link in between finds the level of the thread the dispatch
+        // took or the one that ran before it.
         let running = if super::is_fair_level(level)
             && !core::ptr::eq(current, tcb)
             && !core::ptr::eq(current, self.idle())
@@ -1465,14 +1495,17 @@ impl PerCpuScheduler
         queue.enqueue_due(tcb, due, priority);
     }
 
-    /// Clear the tail pick (`tail_pick`), where this CPU's `schedule()`
-    /// switches to a passed thread without a dequeue (the direct switch), so
-    /// that the pick of an earlier dispatch is not read as this one's. Called
-    /// under `lock`.
-    pub fn clear_tail_pick(&self)
+    /// Record the dispatch where this CPU's `schedule()` switches to a passed
+    /// thread without a dequeue (the direct switch): clear the tail pick
+    /// (`tail_pick`), so that the pick of an earlier dispatch is not read as
+    /// this one's, and record `level`, the passed thread's level as its
+    /// reservation read it, as the running level (`current_level`), as a
+    /// dequeue records a dequeued thread's. Called under `lock`.
+    pub fn record_direct_pass(&self, level: u8)
     {
         self.tail_pick
             .store(core::ptr::null_mut(), Ordering::Relaxed);
+        self.current_level.store(level, Ordering::Relaxed);
     }
 
     /// The fair clock's part of a timer tick on this CPU, under `lock`:
@@ -2053,10 +2086,18 @@ impl PerCpuScheduler
         {
             return self.heal_stale_bit(q);
         };
-        if q == FAIR_QUEUE
+        // The taken thread's level, recorded under this lock for a tail link's
+        // due point (see the `current_level` field): the level the fair queue
+        // counted it at, or its queue's.
+        let level = if q == FAIR_QUEUE
         {
-            queue.uncount(tcb);
+            queue.uncount(tcb)
         }
+        else
+        {
+            level_of_queue(q)
+        };
+        self.current_level.store(level, Ordering::Relaxed);
         // SAFETY: the caller's contract is finish_dequeue's.
         unsafe { self.finish_dequeue(queue, q, tcb) }
     }
@@ -2144,7 +2185,8 @@ impl PerCpuScheduler
         {
             return self.heal_stale_bit(FAIR_QUEUE);
         };
-        queue.uncount(tcb);
+        let level = queue.uncount(tcb);
+        self.current_level.store(level, Ordering::Relaxed);
         let from_tail = due || !segment;
         let pick = if from_tail
         {
@@ -3260,12 +3302,14 @@ mod tests
     }
 
     // Defect caught: a destination dispatch that the push's re-decision cannot
-    // see (the destination records its level after it releases its lock)
-    // leaving the moved thread waiting there with no CPU's push able to move it
-    // again. The model: the destination has dequeued a higher thread under its
-    // lock but not yet recorded its level when the push re-decides; once it
-    // records the level, the moved thread waits there, and that CPU's own
-    // waiting test, at its next tick, finds it for a CPU that still runs lower.
+    // see leaving the moved thread waiting there with no CPU's push able to
+    // move it again. The model: the push moves the thread to a destination
+    // that runs lower; a wake then links a higher thread there, which the
+    // destination's next dispatch takes ahead of it; the moved thread waits
+    // there, and that CPU's own waiting test, at its next tick, finds it for a
+    // CPU that still runs lower. A push that re-decides after that dispatch's
+    // dequeue reads the level the dequeue records under the destination's lock,
+    // and refuses the move.
     #[test]
     fn a_thread_a_push_moves_behind_a_racing_dispatch_waits_on_for_that_cpus_push()
     {
@@ -3282,10 +3326,7 @@ mod tests
         other.set_current_level(syscall::PRIORITY_MIN);
         assert_eq!(src.waiting_rt(), bit(waiting_level));
 
-        // The destination's dispatch dequeues its higher thread under its lock.
-        assert!(enq(&dst, &raw mut *high, RT_PRIORITY_MIN + 9));
-        assert_eq!(deq(&dst), &raw mut *high);
-        // The push re-decides under both locks on the level not yet recorded.
+        // The push re-decides under both locks and moves the thread.
         let window = push_window(src.waiting_rt(), dst.ranks());
         assert_eq!(window, bit(waiting_level));
         // SAFETY: single-threaded test.
@@ -3295,16 +3336,21 @@ mod tests
         assert!(enq(&dst, pl, waiting_level));
         assert_eq!(src.waiting_rt(), 0);
 
-        // The dispatch records its level: the moved thread waits there, and the
-        // destination's own test finds it for the CPU that still runs lower.
+        // A higher thread linked after the move is the destination's next
+        // dispatch. A push of a thread above the moved one that re-decides
+        // after that dequeue, before the dispatch flip, reads the level the
+        // dequeue recorded and refuses the move.
+        assert!(enq(&dst, &raw mut *high, RT_PRIORITY_MIN + 9));
+        assert_eq!(deq(&dst), &raw mut *high);
+        assert_eq!(push_window(bit(RT_PRIORITY_MIN + 5), dst.ranks()), 0);
+        // After the flip the moved thread waits there, and the destination's
+        // own test finds it for the CPU that still runs lower.
         dst.set_current_level(RT_PRIORITY_MIN + 9);
         assert_eq!(dst.waiting_rt(), bit(waiting_level));
         assert_eq!(
             push_window(dst.waiting_rt(), other.ranks()),
             bit(waiting_level)
         );
-        // Had the push seen the recorded level, it would have refused the move.
-        assert_eq!(push_window(bit(waiting_level), dst.ranks()), 0);
     }
 
     // ── Return work ───────────────────────────────────────────────────────────
@@ -4480,11 +4526,10 @@ mod tests
         assert!(tail(&sched, y)); // due 11, behind x
         clock(&sched, 12);
         assert_eq!(deq(&sched), x);
-        // The claim of x, then its hand-back. A deferred dispatch hands the
-        // thread back before it records its level, so the level recorded is
-        // the outgoing thread's, here an RT one.
+        // The claim of x, then its hand-back: a deferred dispatch hands back
+        // the thread its dequeue recorded the level of, before the dispatch
+        // flip.
         sched.set_current(x);
-        sched.set_current_level(RT_PRIORITY_MIN);
         // SAFETY: single-threaded test; x is the current thread, unlinked.
         assert!(unsafe { sched.enqueue_handed_back(x, level(x)) });
         assert!(front(&sched, pass));
@@ -4540,6 +4585,118 @@ mod tests
         // One turn of a, and no running quantum.
         // SAFETY: y is a valid TCB this queue links, in a single-threaded test.
         assert_eq!(unsafe { fair_link(y) }.due, 15);
+    }
+
+    // Defect caught (#1609, PR #2044's review at 4e4520242): a due point took
+    // the running thread's quantum from the level `schedule()` records only
+    // after it names the dispatched thread current and releases the CPU's
+    // lock, so a tail link another CPU made in between counted the outgoing
+    // thread's level (none for an RT one) and the dispatched thread nowhere.
+    #[test]
+    fn a_tail_link_before_the_dispatch_records_its_level_counts_the_dispatched_thread()
+    {
+        let sched = PerCpuScheduler::new();
+        let (idle, first, second, third, fourth, fifth, pass, rt) = (
+            fair_tcb(1),
+            fair_tcb(20),
+            fair_tcb(10),
+            fair_tcb(10),
+            fair_tcb(10),
+            fair_tcb(10),
+            fair_tcb(15),
+            fair_tcb(10),
+        );
+        let due = |tcb| {
+            // SAFETY: tcb is a valid TCB this queue links, in a
+            // single-threaded test.
+            unsafe { fair_link(tcb) }.due
+        };
+        sched.set_idle(idle);
+        sched.set_current(idle);
+
+        // An RT thread ran before first, taken from the tail and named current
+        // before the dispatch flip: second's turn counts first's quantum.
+        sched.set_current_level(RT_PRIORITY_MIN);
+        assert!(tail(&sched, first));
+        assert_eq!(deq(&sched), first);
+        sched.set_current(first);
+        assert!(tail(&sched, second));
+        assert_eq!(due(second), 20);
+
+        // A fair thread at 5 ran before second: third's turn counts second's
+        // 10, not 5.
+        sched.set_current_level(5);
+        assert_eq!(deq(&sched), second);
+        sched.set_current(second);
+        assert!(tail(&sched, third));
+        assert_eq!(due(third), 10);
+
+        // A pass switched to directly counts its level: third's 10 and the
+        // pass's 15.
+        sched.record_direct_pass(level(pass));
+        assert!(sched.tail_pick.load(Ordering::Relaxed).is_null());
+        sched.set_current(pass);
+        assert!(tail(&sched, fourth));
+        assert_eq!(due(fourth), 25);
+
+        // A thread from an RT queue counts nothing, whatever fair level stands
+        // recorded: fifth's turn is the queued third and fourth alone.
+        // SAFETY: single-threaded test; rt is a valid, unlinked TCB.
+        unsafe { (*rt).priority = RT_PRIORITY_MIN };
+        // SAFETY: as above.
+        assert!(unsafe { sched.enqueue(rt, RT_PRIORITY_MIN) });
+        sched.set_current_level(10);
+        assert_eq!(deq(&sched), rt);
+        sched.set_current(rt);
+        assert!(tail(&sched, fifth));
+        assert_eq!(due(fifth), 20);
+    }
+
+    // Defect caught (PR #2066's review at 6e4acb4fc): the quantum a dispatch
+    // recorded for the running thread stood for the rest of its turn, so a tail
+    // link after a change of the running thread's priority, once its level
+    // was re-recorded, counted the level it was dispatched at.
+    #[test]
+    fn a_re_recorded_level_recounts_the_running_thread()
+    {
+        let sched = PerCpuScheduler::new();
+        let (idle, running, first, second, third) = (
+            fair_tcb(1),
+            fair_tcb(20),
+            fair_tcb(10),
+            fair_tcb(10),
+            fair_tcb(10),
+        );
+        let due = |tcb| {
+            // SAFETY: tcb is a valid TCB this queue links, in a
+            // single-threaded test.
+            unsafe { fair_link(tcb) }.due
+        };
+        sched.set_idle(idle);
+        sched.set_current(idle);
+        assert!(tail(&sched, running));
+        assert_eq!(deq(&sched), running);
+        sched.set_current(running);
+        sched.set_current_level(20);
+
+        // Raised to an RT level: it does no fair work, and counts nothing.
+        sched.set_current_level(RT_PRIORITY_MIN);
+        assert!(tail(&sched, first));
+        assert_eq!(due(first), 0);
+
+        // Lowered to fair 2: first's 10 and its 2, not the 20 it was
+        // dispatched at.
+        sched.set_current_level(2);
+        assert!(tail(&sched, second));
+        assert_eq!(due(second), 12);
+
+        // An RT thread lowered to a fair level counts that level.
+        assert_eq!(deq(&sched), first);
+        sched.set_current(first);
+        sched.set_current_level(RT_PRIORITY_MIN);
+        sched.set_current_level(5);
+        assert!(tail(&sched, third));
+        assert_eq!(due(third), 15);
     }
 
     // Defect caught (#1609, the x86_64 ktest boot of PR #2044 at 902789828,
@@ -4653,7 +4810,10 @@ mod tests
     // Defect caught (#1609): bookkeeping of the fair queue that drifts from
     // its order under a mix of links, dispatches and removals: a sum of quanta
     // that does not count the queued threads, a due chain whose first is not
-    // the least due of the tail, or a dispatch that takes the wrong thread.
+    // the least due of the tail, a dispatch that takes the wrong thread, or a
+    // due point that does not count the thread a dispatch took while the
+    // dispatch has yet to record its level (#1609, PR #2044's review at
+    // 4e4520242).
     #[test]
     fn the_fair_queue_keeps_its_sum_and_least_due_under_any_mix_of_operations()
     {
@@ -4669,6 +4829,18 @@ mod tests
             usize::try_from(seed >> 33).unwrap_or(0) % bound
         };
         let mut clock_now = 0u64;
+        // Each dispatch names the thread it took current with no dispatch flip,
+        // as `schedule()` leaves it between the release of the CPU's lock and
+        // its flip, where another CPU's tail link can land: the level is the
+        // one the dequeue recorded under the lock, so a due point counts the
+        // running thread only through that record. The RT level set here, which
+        // counts no quantum, stands only for the links before the first
+        // dispatch.
+        let idle = fair_tcb(1);
+        sched.set_idle(idle);
+        sched.set_current(idle);
+        sched.set_current_level(RT_PRIORITY_MIN);
+        let mut running: Option<*mut ThreadControlBlock> = None;
         for _ in 0..20_000
         {
             let pick = pool[next(pool.len())];
@@ -4677,7 +4849,10 @@ mod tests
             {
                 (0, None) =>
                 {
-                    let due = clock_now + model.quanta();
+                    let counted = running
+                        .filter(|&r| r != pick)
+                        .map_or(0, |r| u64::from(level(r)));
+                    let due = clock_now + model.quanta() + counted;
                     assert!(tail(&sched, pick));
                     model.order.push((pick, Some(due)));
                 }
@@ -4710,25 +4885,32 @@ mod tests
                     assert_eq!(taken, model.take(at));
                     let pick = sched.tail_pick.load(Ordering::Relaxed);
                     assert_eq!(core::ptr::eq(pick, taken), from_tail);
+                    sched.set_current(taken);
+                    running = Some(taken);
                     // A deferred dispatch's hand-back of a thread taken from
                     // the tail, which returns it to the tail's first place
-                    // with the due point it kept.
+                    // with the due point it kept, and claims idle.
                     if from_tail && next(2) == 0
                     {
-                        sched.set_current(taken);
-                        sched.set_current_level(level(taken));
                         // SAFETY: single-threaded test; taken is live.
                         let kept = unsafe { fair_link(taken) }.due;
                         // SAFETY: single-threaded test; taken is this CPU's
                         // current thread, live and unlinked.
                         assert!(unsafe { sched.enqueue_handed_back(taken, level(taken)) });
                         model.order.insert(model.segment, (taken, Some(kept)));
-                        // No fair thread runs here again, as the model's due
-                        // points count none.
-                        sched.set_current_level(IDLE_PRIORITY);
+                        sched.set_current(idle);
+                        running = None;
                     }
                 }
                 _ => continue,
+            }
+            // The running thread linked again (a requeue) is followed by the
+            // next dispatch under the same hold of the lock, which no other
+            // CPU's link can come between: idle stands for it until then.
+            if running.is_some_and(|r| model.order.iter().any(|&(t, _)| t == r))
+            {
+                sched.set_current(idle);
+                running = None;
             }
             clock(&sched, clock_now);
             // SAFETY: single-threaded test; no `&mut` to the queues is live.
@@ -4754,6 +4936,9 @@ mod tests
         assert_eq!(deq(&sched), waiting);
         assert_eq!(deq(&sched), preempted);
 
+        // running, dispatched from the head, not from the tail.
+        assert!(front(&sched, running));
+        assert_eq!(deq(&sched), running);
         sched.set_current(running);
         sched.set_current_level(5);
         clock(&sched, 0);

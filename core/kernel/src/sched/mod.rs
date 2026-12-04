@@ -7723,6 +7723,10 @@ const fn wake_link_of(link: u8) -> WakeLink
 pub struct PassedThread
 {
     tcb: *mut ThreadControlBlock,
+    /// Its fair level as the reservation read it under its `sched_lock`:
+    /// the quantum a direct switch to it records as this CPU's running
+    /// quantum (`PerCpuScheduler::record_direct_pass`).
+    level: u8,
 }
 
 #[cfg(not(test))]
@@ -7733,6 +7737,13 @@ impl PassedThread
     fn into_tcb(self) -> *mut ThreadControlBlock
     {
         self.tcb
+    }
+
+    /// The reserved thread and its level, taken by the [`schedule_passing`]
+    /// that settles it.
+    fn into_parts(self) -> (*mut ThreadControlBlock, u8)
+    {
+        (self.tcb, self.level)
     }
 }
 
@@ -7816,7 +7827,10 @@ pub unsafe fn wake_passing(tcb: *mut ThreadControlBlock, target: WakeTarget)
     let tcb_lock = unsafe { &(*tcb).sched_lock };
     // SAFETY: paired with lock_for_wake's lock_raw.
     unsafe { tcb_lock.unlock_raw(sched_saved) };
-    Some(PassedThread { tcb })
+    Some(PassedThread {
+        tcb,
+        level: priority,
+    })
 }
 
 /// The wake of [`enqueue_and_wake_at`], one copy for each link code `LINK`
@@ -9987,7 +10001,7 @@ unsafe fn mark_dispatched(
 pub unsafe fn schedule(requeue: Requeue)
 {
     // SAFETY: the caller's contract is schedule_dispatch's without a pass.
-    unsafe { schedule_dispatch::<false>(requeue, core::ptr::null_mut()) };
+    unsafe { schedule_dispatch::<false>(requeue, core::ptr::null_mut(), 0) };
 }
 
 /// [`schedule`] with [`Requeue::IfRunnable`] for a waker whose
@@ -10008,13 +10022,15 @@ pub unsafe fn schedule(requeue: Requeue)
 #[cfg(not(test))]
 pub unsafe fn schedule_passing(passed: PassedThread)
 {
+    let (tcb, level) = passed.into_parts();
     // SAFETY: the caller's contract is schedule_dispatch's with a pass.
-    unsafe { schedule_dispatch::<true>(Requeue::IfRunnable, passed.into_tcb()) };
+    unsafe { schedule_dispatch::<true>(Requeue::IfRunnable, tcb, level) };
 }
 
 /// The body of [`schedule`] (`PASS` false, `passed` null) and of
-/// [`schedule_passing`] (`PASS` true, `passed` its reserved thread), one copy
-/// each, so a `schedule()` carries none of the direct switch's tests.
+/// [`schedule_passing`] (`PASS` true, `passed` its reserved thread and
+/// `passed_level` the fair level its reservation read), one copy each, so a
+/// `schedule()` carries none of the direct switch's tests.
 ///
 /// # Safety
 /// As for [`schedule`]; with `PASS`, as for [`schedule_passing`].
@@ -10027,7 +10043,11 @@ pub unsafe fn schedule_passing(passed: PassedThread)
 // so neither pays a frame and the spills of a call across the switch.
 #[inline(always)]
 #[cfg(not(test))]
-unsafe fn schedule_dispatch<const PASS: bool>(requeue: Requeue, passed: *mut ThreadControlBlock)
+unsafe fn schedule_dispatch<const PASS: bool>(
+    requeue: Requeue,
+    passed: *mut ThreadControlBlock,
+    passed_level: u8,
+)
 {
     use crate::arch::current::context::switch;
     use thread::ThreadState;
@@ -10323,8 +10343,9 @@ unsafe fn schedule_dispatch<const PASS: bool>(requeue: Requeue, passed: *mut Thr
         if PASS && unsafe { sched.pass_runs_next() }
         {
             // The passed thread is taken with no dequeue, so no tail pick
-            // names it.
-            sched.clear_tail_pick();
+            // names it, and its running quantum is its level, recorded here
+            // under this lock as a dequeue records a dequeued thread's.
+            sched.record_direct_pass(passed_level);
             direct = true;
             break passed;
         }

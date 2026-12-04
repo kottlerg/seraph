@@ -969,8 +969,10 @@ impl<S: SlotStore> Arena<S>
         // the storage of carved slot `idx`, aligned and valid for reads,
         // written whole since `add_page`; its first word is the tag of its
         // node (`Slot` is `repr(C)` with the node first, `Node` is
-        // `repr(u64)`), which only a write of the slot whole changes, and
-        // that takes `&mut self`.
+        // `repr(u64)`), which only a write of the slot whole changes: one
+        // through `&mut self`, or one through `OwnedSlots`, whose contract
+        // confines it to slots its owner alone reaches, never a `Node::Cells`
+        // slot another thread's counters live in.
         if unsafe { slot.cast::<u64>().read() } != CELLS_TAG
         {
             return None;

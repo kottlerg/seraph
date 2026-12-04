@@ -1464,3 +1464,114 @@ mod tests
         assert_eq!(node(&a, top), Some(b));
     }
 }
+
+#[cfg(kani)]
+mod proofs
+{
+    use super::*;
+    use crate::arena::test_store::VecStore;
+
+    /// The most pages a count or a reservation holds in the proof: far above
+    /// any pool, and low enough that no sum of two overflows.
+    const PAGES_BOUND: u64 = 1 << 40;
+
+    /// Any max, [`NO_MAX`] among them.
+    fn any_max() -> u64
+    {
+        let max: u64 = kani::any();
+        kani::assume(max == NO_MAX || max < PAGES_BOUND);
+        max
+    }
+
+    /// Any count below [`PAGES_BOUND`].
+    fn any_count() -> u64
+    {
+        let count: u64 = kani::any();
+        kani::assume(count < PAGES_BOUND);
+        count
+    }
+
+    // Bounds: one arena page, whose carving loop runs `SLOTS_PER_PAGE` times,
+    // which bounds every loop the proof reaches (each walk of the chain runs
+    // at most 3 times); a chain of three nodes, each of any max and any
+    // subtree and own count, and the reservation made at any of them, so a
+    // chain of one, two or three nodes; any page count of at least 1, as a
+    // fault's. Every chain a reservation walks is one of these: the property
+    // is per node, and a longer chain repeats a node's step.
+    #[kani::proof]
+    #[kani::unwind(65)]
+    fn a_reservation_raises_the_whole_chain_within_each_max_or_changes_nothing()
+    {
+        let mut a = Arena::new(VecStore::default());
+        // SAFETY: VecStore grows on write.
+        unsafe { a.add_page() };
+        let top = create(&mut a, NodeSpec::TOP).unwrap();
+        let mid = create(
+            &mut a,
+            NodeSpec {
+                parent: top,
+                max: NO_MAX,
+                reserve: false,
+            },
+        )
+        .unwrap();
+        let leaf = create(
+            &mut a,
+            NodeSpec {
+                parent: mid,
+                max: NO_MAX,
+                reserve: false,
+            },
+        )
+        .unwrap();
+        let nodes = [leaf, mid, top];
+        for &n in &nodes
+        {
+            set_max(&mut a, n, any_max());
+            let cells = node(&a, n).unwrap().cells;
+            a.update_count(cells, Count::Subtree, |_| any_count());
+            a.update_count(cells, Count::Own, |_| any_count());
+        }
+        let from: usize = kani::any();
+        kani::assume(from < nodes.len());
+        let pages = any_count();
+        kani::assume(pages >= 1);
+        let before = nodes.map(|n| counts(&a, n));
+        let admitted = admit(&a, nodes[from], pages, 0, u64::MAX, 0).is_ok();
+        // SAFETY: one thread reaches the arena.
+        let got = unsafe { reserve(&a, nodes[from], pages) };
+        assert_eq!(
+            got.is_ok(),
+            admitted,
+            "a reservation and the admission differ"
+        );
+        let after = nodes.map(|n| counts(&a, n));
+        for k in 0..nodes.len()
+        {
+            let raised = got.is_ok() && k >= from;
+            let subtree = if raised
+            {
+                before[k].subtree + pages
+            }
+            else
+            {
+                before[k].subtree
+            };
+            assert_eq!(after[k].subtree, subtree);
+            let own = if got.is_ok() && k == from
+            {
+                before[k].own + pages
+            }
+            else
+            {
+                before[k].own
+            };
+            assert_eq!(after[k].own, own);
+            if raised
+            {
+                let max = node(&a, nodes[k]).unwrap().max;
+                assert!(max == NO_MAX || after[k].subtree <= max);
+            }
+        }
+    }
+}

@@ -1065,3 +1065,51 @@ mod tests
         grant.unwrap();
     }
 }
+
+#[cfg(kani)]
+mod proofs
+{
+    use super::*;
+
+    /// The most pages a count holds in the proof: far above any pool, and
+    /// low enough that no sum of two overflows.
+    const PAGES_BOUND: u64 = 1 << 40;
+
+    fn any_pages() -> u64
+    {
+        let pages: u64 = kani::any();
+        kani::assume(pages < PAGES_BOUND);
+        pages
+    }
+
+    // Bounds: none; the take reaches no loop. Any pooled, listed and cached
+    // pages, any take, and the room a shared fault checks
+    // (`crate::Ledger::fault_shared`): the free pages outside `promised`
+    // at the selectable pages, with any allowance and `promised`, less any
+    // floor.
+    #[kani::proof]
+    fn a_take_of_cached_pages_is_the_admission_at_the_pages_it_read()
+    {
+        let pool = FreePool::default();
+        let (pooled, listed, pages) = (any_pages(), any_pages(), any_pages());
+        let cached = listed + any_pages();
+        pool.free_pages.store(pooled, Ordering::Relaxed);
+        pool.listed.store(listed, Ordering::Relaxed);
+        pool.cached.store(cached, Ordering::Relaxed);
+        let (allowance, promised, floor) = (any_pages(), any_pages(), any_pages());
+        let uncommitted_free = |selectable: u64| {
+            (selectable + allowance)
+                .saturating_sub(promised)
+                .min(selectable)
+        };
+        let admitted = listed >= pages && uncommitted_free(pooled + listed) >= pages + floor;
+        let taken = pool.reserve_listed(pages, |selectable| {
+            uncommitted_free(selectable).saturating_sub(floor)
+        });
+        assert_eq!(taken, admitted, "a take and the admission differ");
+        let moved = if taken { pages } else { 0 };
+        assert_eq!(pool.listed.load(Ordering::Relaxed), listed - moved);
+        assert_eq!(pool.cached.load(Ordering::Relaxed), cached - moved);
+        assert_eq!(pool.free_pages.load(Ordering::Relaxed), pooled);
+    }
+}

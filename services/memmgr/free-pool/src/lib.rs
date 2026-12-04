@@ -39,6 +39,8 @@ mod lock_model;
 pub mod object_va;
 pub mod pool;
 pub mod pressure;
+#[cfg(test)]
+mod reserve_model;
 pub mod short_draw;
 pub mod store;
 

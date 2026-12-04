@@ -7325,6 +7325,226 @@ mod tests
         }));
     }
 
+    /// Demand faults served with the ledger lock held shared, on host threads
+    /// under the real lock (`services/memmgr/docs/memory-pool.md`
+    /// § Concurrency, § Demand faults): each faulting thread acts for its own
+    /// process, as its stripe makes it, and records a run from its own cache
+    /// under a shared hold ([`Ledger::fault_shared`]); a fault that escalates
+    /// takes the lock exclusive, refills the thread's caches and backs the
+    /// chunk as the exclusive path does, when the admission allows it. The run
+    /// is mapped with the lock released, then unpinned under a shared hold
+    /// ([`Ledger::unpin_shared`]), or, for one fault in four, taken back
+    /// under an exclusive one, as a run the map refused is. A checker's
+    /// exclusive sections find every page in one account, every record's
+    /// charge within the max it set, and the free pages outside `promised` at
+    /// the floor or above, and lower and lift the maxes and drain the caches.
+    /// The pool holds fewer pages than the faults ask for, so the floor
+    /// refuses some. At the end every chunk is unpinned, the charges are the
+    /// backed chunks', and every resident count matches its chunks.
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one model: the setup, the faulting threads, the checker and the final audit share its state"
+    )]
+    fn shared_faults_beside_exclusive_sections_keep_every_bound_and_account()
+    {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        use crate::FreeRun;
+        use crate::lock::{ReaderSlot, SpinRwLock};
+
+        const THREADS: u64 = 8;
+        const FAULTS: u64 = 48;
+        const BOUND: u32 = 4;
+        const FLOOR: u64 = 256;
+        const PAGES: u64 = DEMAND_CHUNK_PAGES as u64;
+        let mut l = ledger();
+        for _ in 0..64
+        {
+            // SAFETY: VecStore grows on write.
+            unsafe { l.arena.add_page() };
+        }
+        let total = THREADS * FAULTS * PAGES / 2 + FLOOR;
+        l.pool
+            .push(
+                &mut l.arena,
+                FreeRun {
+                    cap_slot: 1,
+                    page_count: total,
+                    phys_base: 0,
+                },
+            )
+            .unwrap();
+        let mut setup = Vec::new();
+        for t in 0..THREADS
+        {
+            let rec = l.insert_process(10 + t, NodeSpec::TOP).unwrap();
+            let base = BASE + t * FAULTS * CHUNK;
+            l.add_region(rec, region(base, FAULTS * CHUNK), Commit::Uncommitted)
+                .unwrap();
+            let reg = l.region_exact(rec, base, FAULTS * CHUNK).unwrap();
+            let cache = l.pool.add_cache(&mut l.arena).unwrap();
+            setup.push((rec, reg, base, cache));
+        }
+        let readers: &'static [ReaderSlot] =
+            Box::leak((0..THREADS).map(|_| ReaderSlot::new()).collect());
+        let g = SpinRwLock::new(l);
+        assert!(g.install_readers(readers).is_ok());
+        let caps = AtomicU64::new(100);
+        let split = |_: u64, _: u64| Some(caps.fetch_add(1, Ordering::Relaxed));
+        let (shared, refused) = (AtomicU64::new(0), AtomicU64::new(0));
+        let done = AtomicBool::new(false);
+        let audit = |l: &Ledger<VecStore, VecWords>| {
+            let charged: u64 = setup.iter().map(|s| l.counts(s.0).unwrap().own).sum();
+            assert_eq!(l.pool.free_pages() + charged, total);
+            assert!(l.pool.listed_pages() <= l.pool.cached_pages());
+            assert!(l.uncommitted_free() >= FLOOR);
+            for s in &setup
+            {
+                let c = l.counts(s.0).unwrap();
+                assert_eq!(c.own, c.subtree);
+            }
+        };
+        std::thread::scope(|s| {
+            let faulting: Vec<_> = setup
+                .iter()
+                .enumerate()
+                .map(|(t, &(rec, reg, base, cache))| {
+                    let (g, split, shared, refused) = (&g, &split, &shared, &refused);
+                    s.spawn(move || {
+                        let mut x = 0x9E37_79B9_7F4A_7C15 ^ (t as u64 + 1);
+                        let mut slots = SlotCache::EMPTY;
+                        for i in 0..FAULTS
+                        {
+                            let va = base + i * CHUNK;
+                            let got = {
+                                let l = g.read(t);
+                                // SAFETY: the thread holds G shared and acts
+                                // for its own process alone, as its stripe
+                                // makes it; `cache` and `slots` are its own.
+                                unsafe { l.fault_shared(rec, reg, va, cache, &mut slots, FLOOR) }
+                            };
+                            let f = if let Ok(f) = got
+                            {
+                                shared.fetch_add(1, Ordering::Relaxed);
+                                f
+                            }
+                            else
+                            {
+                                let mut l = g.write();
+                                let l = &mut *l;
+                                l.arena.fill_cache(&mut slots);
+                                let room = l.normal_room(total);
+                                if let Some(refill) =
+                                    l.pool.begin_refill(&mut l.arena, cache, BOUND, room, split)
+                                {
+                                    let mut runs = refill.split(split);
+                                    l.pool.end_refill(
+                                        &mut l.arena,
+                                        cache,
+                                        BOUND,
+                                        &mut runs,
+                                        |_, _| true,
+                                    );
+                                    assert_eq!(runs.pop(), None);
+                                }
+                                let run = l
+                                    .admit(rec, PAGES, 0, FLOOR)
+                                    .ok()
+                                    .and_then(|()| l.pool.cache_pop(&mut l.arena, cache));
+                                let Some(run) = run
+                                else
+                                {
+                                    refused.fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                };
+                                let f = frame(run.cap_slot, 16, run.phys_base, va);
+                                l.back_chunk_pinned(rec, reg, f, &mut slots).unwrap();
+                                f
+                            };
+                            // The write and the map, with G released.
+                            std::thread::yield_now();
+                            if xorshift(&mut x) % 4 == 0
+                            {
+                                let mut l = g.write();
+                                let l = &mut *l;
+                                l.unback_chunk(rec, reg, f).unwrap();
+                                l.pool
+                                    .push(
+                                        &mut l.arena,
+                                        FreeRun {
+                                            cap_slot: f.cap_slot,
+                                            page_count: PAGES,
+                                            phys_base: f.phys_base,
+                                        },
+                                    )
+                                    .unwrap();
+                            }
+                            else
+                            {
+                                let l = g.read(t);
+                                // SAFETY: as for the record above.
+                                unsafe { l.unpin_shared(rec, reg, va) };
+                            }
+                        }
+                    })
+                })
+                .collect();
+            s.spawn(|| {
+                let mut x = 0x2545_F491_4F6C_DD1D;
+                let mut limits = vec![NO_MAX; setup.len()];
+                while !done.load(Ordering::Relaxed)
+                {
+                    let mut l = g.write();
+                    audit(&l);
+                    for (s, &limit) in setup.iter().zip(&limits)
+                    {
+                        assert!(l.counts(s.0).unwrap().own <= limit);
+                    }
+                    let l = &mut *l;
+                    let pick = xorshift(&mut x);
+                    let t = (pick % THREADS) as usize;
+                    limits[t] = if limits[t] == NO_MAX
+                    {
+                        l.counts(setup[t].0).unwrap().own + 2 * PAGES
+                    }
+                    else
+                    {
+                        NO_MAX
+                    };
+                    l.set_max(setup[t].0, limits[t]);
+                    if pick % 8 == 0
+                    {
+                        l.pool.drain_caches(&mut l.arena);
+                    }
+                }
+            });
+            for t in faulting
+            {
+                t.join().unwrap();
+            }
+            done.store(true, Ordering::Relaxed);
+        });
+        let l = g.write();
+        audit(&l);
+        assert!(shared.load(Ordering::Relaxed) > 0);
+        assert!(refused.load(Ordering::Relaxed) > 0);
+        let backed: u64 = setup
+            .iter()
+            .map(|&(_, reg, base, _)| {
+                (0..FAULTS)
+                    .filter(|i| l.chunk_at(reg, base + i * CHUNK).backed() == 0xFFFF)
+                    .count() as u64
+            })
+            .sum();
+        let charged: u64 = setup.iter().map(|s| l.counts(s.0).unwrap().own).sum();
+        assert_eq!(charged, backed * PAGES);
+        assert!(setup.iter().all(|&(_, reg, base, _)| {
+            (0..FAULTS).all(|i| !l.chunk_at(reg, base + i * CHUNK).pinned())
+        }));
+        assert_eq!(pool_pages(&l), total);
+    }
+
     #[test]
     fn next_chunk_with_entry_skips_the_chunks_with_none()
     {

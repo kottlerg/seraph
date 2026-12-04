@@ -53,7 +53,7 @@ pub fn kernel_version(_ctx: &TestContext) -> TestResult
         return Err("system_info(KernelVersion) returned unexpected value");
     }
     // Log the version in "vMAJOR.MINOR.PATCH" format for visibility.
-    crate::log_version("ktest: kernel version ", ver);
+    crate::log_version("kernel version ", ver);
     Ok(())
 }
 
@@ -70,7 +70,7 @@ pub fn cpu_count(_ctx: &TestContext) -> TestResult
     {
         return Err("system_info(CpuCount) returned 0 (expected at least 1)");
     }
-    crate::log_u64("ktest: CpuCount=", cpus);
+    crate::log_u64("CpuCount=", cpus);
     Ok(())
 }
 
@@ -192,7 +192,7 @@ pub fn current_cpu(_ctx: &TestContext) -> TestResult
     {
         return Err("system_info(CurrentCpu) returned an out-of-range CPU id");
     }
-    crate::log_u64("ktest: CurrentCpu=", cpu);
+    crate::log_u64("CurrentCpu=", cpu);
     Ok(())
 }
 
@@ -206,10 +206,10 @@ pub fn cpu_count_smp(_ctx: &TestContext) -> TestResult
         system_info(SystemInfoType::CpuCount as u64).map_err(|_| "system_info(CpuCount) failed")?;
     if cpus < 2
     {
-        crate::log("ktest: sysinfo::cpu_count_smp SKIP (boot with -smp N for SMP test)");
+        crate::log("sysinfo::cpu_count_smp SKIP (boot with -smp N for SMP test)");
         return Ok(());
     }
-    crate::log_u64("ktest: SMP CpuCount=", cpus);
+    crate::log_u64("SMP CpuCount=", cpus);
     Ok(())
 }
 
@@ -237,7 +237,7 @@ pub fn user_va_top(ctx: &TestContext) -> TestResult
     {
         return Err("system_info(UserVaTop) is no supported mode's user top");
     }
-    crate::log_u64("ktest: UserVaTop=", top);
+    crate::log_u64("UserVaTop=", top);
 
     let memory_cap =
         crate::frame_pool::alloc().ok_or("sysinfo::user_va_top: frame pool exhausted")?;
@@ -330,7 +330,7 @@ pub fn thread_retype_bytes_funds_one_thread(ctx: &TestContext) -> TestResult
     {
         return Err("system_info(ThreadRetypeBytes) is not a slot of seven or more whole pages");
     }
-    crate::log_u64("ktest: ThreadRetypeBytes=", bytes);
+    crate::log_u64("ThreadRetypeBytes=", bytes);
     let pages = bytes / PAGE_SIZE;
 
     let short = split_top(
@@ -391,7 +391,7 @@ pub fn endpoint_retype_bytes_funds_one_endpoint(ctx: &TestContext) -> TestResult
     {
         return Err("system_info(EndpointRetypeBytes) is not 72 bytes and two bits per CPU");
     }
-    crate::log_u64("ktest: EndpointRetypeBytes=", bytes);
+    crate::log_u64("EndpointRetypeBytes=", bytes);
     // The kernel's size classes: the 128- and 512-byte bins, whole pages
     // above.
     let class = syscall_abi::retype_class_bytes(bytes);
@@ -678,10 +678,7 @@ pub fn idle_halts_rise_across_a_sleep(ctx: &TestContext) -> TestResult
                 {
                     if sleeps > 1
                     {
-                        crate::log_u64(
-                            "ktest: idle_halts: halt counted after sleeps=",
-                            u64::from(sleeps),
-                        );
+                        crate::log_u64("idle_halts: halt counted after sleeps=", u64::from(sleeps));
                     }
                     outcome = Ok(());
                     break;
@@ -789,7 +786,7 @@ pub fn idle_halts_mark_per_thread_and_cpu(ctx: &TestContext) -> TestResult
     if cpus < 2
     {
         crate::log(
-            "ktest: sysinfo::idle_halts_mark_per_thread_and_cpu SKIP (the moved-thread half needs 2 CPUs)",
+            "sysinfo::idle_halts_mark_per_thread_and_cpu SKIP (the moved-thread half needs 2 CPUs)",
         );
         return Ok(());
     }

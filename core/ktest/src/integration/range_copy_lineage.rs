@@ -72,7 +72,7 @@ pub fn run(ctx: &TestContext) -> TestResult
     let Some(root) = crate::arch::fresh_range_root(ctx)
     else
     {
-        crate::log("ktest: integration::range_copy_lineage SKIP (no fresh range root)");
+        crate::log("integration::range_copy_lineage SKIP (no fresh range root)");
         return Ok(());
     };
 

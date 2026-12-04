@@ -235,14 +235,14 @@ pub fn run(ctx: &TestContext) -> TestResult
     crate::log("memory_zero_preempt: starting");
     if ctx.sched_control_cap == 0
     {
-        crate::log("ktest: memory_zero_preempt SKIP (no SchedControl cap in initial cap set)");
+        crate::log("memory_zero_preempt SKIP (no SchedControl cap in initial cap set)");
         return Ok(());
     }
     let cpus = system_info(SystemInfoType::CpuCount as u64)
         .map_err(|_| "memory_zero_preempt: system_info(CpuCount) failed")?;
     if cpus < 2
     {
-        crate::log("ktest: memory_zero_preempt SKIP (needs 2 CPUs)");
+        crate::log("memory_zero_preempt SKIP (needs 2 CPUs)");
         return Ok(());
     }
 
@@ -292,7 +292,7 @@ fn attempts(ctx: &TestContext, piece: u64) -> TestResult
         {
             return Ok(());
         }
-        crate::log("ktest: memory_zero_preempt attempt inconclusive");
+        crate::log("memory_zero_preempt attempt inconclusive");
     }
     Err("memory_zero_preempt: no attempt of ATTEMPT_LIMIT was conclusive")
 }

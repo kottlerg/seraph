@@ -132,12 +132,14 @@ builds it.
 
 The log message lint reads the first string literal of each log call (`log!`, the kernel's
 `kprintln*!`, `dump_println!`, `dump_serial!` and `fatal`; init's `logging::log`, called bare
-in a file that imports or defines it, `log_hex`, whose prefix it reads, and `log_parts`, whose
-first part it reads when that is a literal; logd's `self_log`, `fatal` and `retain_own`, whose
-level argument it skips; and std's `__emit` and `__emit_at`, whose `format_args!` it reads),
-after the message's level keyword, and checks the properties of
-[docs/coding-standards.md](../docs/coding-standards.md#log-messages) § Log Messages that the
-literal shows by itself, each by its name:
+in a file that imports or defines it, `log_fmt`, whose `format_args!` it reads, and `log_parts`,
+whose first part it reads when that is a literal, each after its `LEVEL_*` constant, which gives
+the call its level; ktest's `crate::log`, called bare in the file that defines it, `log_u64` and
+`log_version`, whose prefix it reads, and `log_args`, whose `format_args!` it reads; logd's
+`self_log`, `fatal` and `retain_own`, whose level argument it skips; and std's `__emit` and
+`__emit_at`, whose `format_args!` it reads), after the message's level keyword, and checks the
+properties of [docs/coding-standards.md](../docs/coding-standards.md#log-messages) § Log Messages
+that the literal shows by itself, each by its name:
 
 | Property | A message breaks it when it |
 |---|---|
@@ -318,7 +320,7 @@ The launch options, the same in both modes:
 | `--arch` | Target architecture (default: `x86_64`) |
 | `--cpus` | Number of vCPUs to expose to the guest (default: `4`; bounded by `1..=8192`, `boot_protocol::MAX_CPUS`, the boot protocol's CPU ceiling) |
 | `--threads-per-core` | Logical CPUs per core in the guest's topology (default: `1`; must divide `--cpus`). Above 1 the launch passes `-smp <cpus>,threads=<n>`, and QEMU derives the cores from it. On x86_64 the guest's `CPUID` leaf 0BH reports the SMT level under TCG and KVM alike, so `2` boots SMT sibling pairs, which the kernel's placement spreads threads across ([core/kernel/docs/scheduler.md](../core/kernel/docs/scheduler.md) § SMT Awareness); ktest's `integration::smt_siblings` logs the cores it finds. On riscv64 the kernel takes each hart as a core of its own whatever the topology says |
-| `--numa-nodes` | NUMA nodes in the guest's machine (default: `1`, which passes no `-numa`; bounded by `1..=256`, `boot_protocol::MAX_NUMA_NODES`). Must divide `--cpus` into whole cores of `--threads-per-core` and `--mem` into whole MiB. Above 1 each node is a socket (`-smp` `sockets=<n>`) with an equal, contiguous share of the vCPUs and the memory, and every pair of nodes is 21 apart, not 20, the distance the kernel takes when the firmware gives none, so a boot's reported distances show that the firmware's were read. The firmware's tables (the ACPI SRAT and SLIT, and the device tree's `numa-node-id` and `distance-map`) name the nodes, which the kernel reports. A multi-node ktest boot runs at `--mem 1024`: ktest's retype cases need about 280 MiB in the largest RAM cap, and at the default 512 MiB split over two nodes the cut at the node boundary leaves each RAM cap under 256 MiB. After `cargo xtask mkdisk --harness ktest`, `cargo xtask run --arch <a> --runs 1 --timeout <s> --cpus 4 --numa-nodes 2 --mem 1024 --require 'ktest: numa nodes=2 cpu_nodes=2 ram_nodes=2 remote=21'` boots it and checks ktest's `integration::numa_topology` line |
+| `--numa-nodes` | NUMA nodes in the guest's machine (default: `1`, which passes no `-numa`; bounded by `1..=256`, `boot_protocol::MAX_NUMA_NODES`). Must divide `--cpus` into whole cores of `--threads-per-core` and `--mem` into whole MiB. Above 1 each node is a socket (`-smp` `sockets=<n>`) with an equal, contiguous share of the vCPUs and the memory, and every pair of nodes is 21 apart, not 20, the distance the kernel takes when the firmware gives none, so a boot's reported distances show that the firmware's were read. The firmware's tables (the ACPI SRAT and SLIT, and the device tree's `numa-node-id` and `distance-map`) name the nodes, which the kernel reports. A multi-node ktest boot runs at `--mem 1024`: ktest's retype cases need about 280 MiB in the largest RAM cap, and at the default 512 MiB split over two nodes the cut at the node boundary leaves each RAM cap under 256 MiB. After `cargo xtask mkdisk --harness ktest`, `cargo xtask run --arch <a> --runs 1 --timeout <s> --cpus 4 --numa-nodes 2 --mem 1024 --require '\[ktest\] numa nodes=2 cpu_nodes=2 ram_nodes=2 remote=21'` boots it and checks ktest's `integration::numa_topology` line |
 | `--mem` | Guest memory size in MiB (default: `512`) |
 | `--riscv-mmu` | Guest RISC-V paging-mode ceiling (default: `sv48`; riscv64 only, ignored on x86_64). Sets the QEMU `svNN` CPU properties, which cap the `satp` modes the CPU implements (and the DTB `mmu-type` QEMU authors); the bootloader takes the DTB `mmu-type` as the candidate (Sv57 when the firmware publishes no DTB, as under EDK2) and confirms it with a `satp` write-probe that falls back to the next-narrower mode ([core/boot/docs/page-tables.md](../core/boot/docs/page-tables.md) § Mode negotiation), and the kernel recovers the active mode from `satp`, per [docs/memory-model.md](../docs/memory-model.md) § RISC-V (Sv39 / Sv48 / Sv57). The default pins `sv48` because QEMU ≥ 8.0 otherwise defaults the rv64 CPU to `sv57` |
 | `--riscv-zkr` | Whether the guest RISC-V CPU implements the Zkr entropy source (default: `on`; riscv64 only, ignored on x86_64). Appends `zkr=on` or `zkr=off` to the QEMU `-cpu` model. With it, OpenSBI grants S-mode the `seed` CSR and the kernel's pool seeds from it beside the firmware boot seed (`entropy: seeded from hardware RNG`); `off` boots the path without the source, where the kernel's probe of the CSR traps and the pool seeds from the boot seed and jitter ([core/kernel/docs/entropy.md](../core/kernel/docs/entropy.md) § Sources and graceful degradation). Runs with `off` are manual ([docs/testing.md](../docs/testing.md#coverage-tiers) § Coverage tiers) |
@@ -340,7 +342,7 @@ The interactive boot's own options, which `--runs` refuses:
 
 | Option | Description |
 |---|---|
-| `--gdb` | Start QEMU with a GDB server on localhost:1234; QEMU pauses at startup. Userspace binaries are PIE with a per-spawn randomized base (ASLR, #39; see [docs/userspace-memory-model.md](../docs/userspace-memory-model.md) § Image Placement): take the bias from the creator's log line (procmgr `spawn image bias=0x… (<argv0>)`, init `init: <svc> image bias=0x…`, kernel `init: PIE bias=0x…`) and load symbols with `add-symbol-file symbols/<file> -o <bias>`, `<file>` being the store file `symbols/manifest` lists for the image's install path: the installed image is stripped and carries no symbols ([docs/build-system.md](../docs/build-system.md#symbols-store) § Symbols Store) |
+| `--gdb` | Start QEMU with a GDB server on localhost:1234; QEMU pauses at startup. Userspace binaries are PIE with a per-spawn randomized base (ASLR, #39; see [docs/userspace-memory-model.md](../docs/userspace-memory-model.md) § Image Placement): take the bias from the creator's log line (procmgr `spawn image bias=0x… (<argv0>)`, init `[init] <svc> image bias=0x…`, kernel `init: PIE bias=0x…`) and load symbols with `add-symbol-file symbols/<file> -o <bias>`, `<file>` being the store file `symbols/manifest` lists for the image's install path: the installed image is stripped and carries no symbols ([docs/build-system.md](../docs/build-system.md#symbols-store) § Symbols Store) |
 | `--verbose` | Show all serial output; by default output is filtered until `[--------] boot:` appears |
 
 **x86-64** selects an acceleration backend per host: KVM on Linux,
@@ -1188,7 +1190,7 @@ the kernel's `zeroed, fresh` line and ktest's `boot count 0, previous record abs
 the kernel's `region kept, boot count 1` and ktest's `boot count 1, previous record found`. Then
 stages the `nopstore` knob, repacks the disk images in the layout they have, boots a second QEMU,
 and requires the bootloader's `switched off by the nopstore knob` line, the kernel's
-`pstore: no region` and ktest's `ktest: pstore: no region`; the knob is removed and the images
+`pstore: no region` and ktest's `[ktest] pstore: no region`; the knob is removed and the images
 packed again on every path. Each boot's serial log is saved under
 `target/xtask/test/pstore/<arch>/`, and a failure names the line that was missing or wrong.
 
@@ -2133,18 +2135,19 @@ cargo xtask ktest-timing --write-baseline FILE [--commit REV] LOG
 | `--min-secs` | `1.0` | Flag a row only when its time exceeds the expected time (`F` times the base, or the baseline's) by at least this many seconds |
 
 The times come from the stamps ktest prints ([core/ktest/README.md](../core/ktest/README.md)
-§ Test infrastructure): every line ktest logs opens with `[S.uuuuuu] `, the microseconds since
-the kernel's timer started, the stamp the kernel console prints too. A cell runs from its
-`ktest: RUN <name>` (Tier 1) or `ktest: <name> starting` (Tier 2, Tier S) line to its
-`ktest: PASS <name>` or `ktest: FAIL <name>` line; a cell whose log ends before its end line is
-`unfinished` and runs to the log's last stamp of any kind (a watchdog dump included), which locates
-a HANG. Kernel output can share a serial line with a ktest line, since ktest writes its stamp, its
-message, and the newline separately, and its UART writes take no lock the kernel console shares, so
-kernel output can also land inside a message: a ktest message ends where the next stamp begins, a
-`ktest: ` line whose stamp a kernel line took takes the latest stamp before it, and a cell whose end
-line the output broke up is `end-lost` when ktest goes on (a later cell, tier marker, or summary
+§ Test infrastructure): every line ktest logs opens with the console prefix
+`[    S.uuuuuu] INFO   [ktest] `, its stamp the microseconds since the kernel's timer started, as
+the kernel console's is, and the texts named here follow it. A cell runs from its `RUN <name>`
+(Tier 1) or `<name> starting` (Tier 2, Tier S) line to its `PASS <name>` or `FAIL <name>` line;
+a cell whose log ends before its end line is `unfinished` and runs to the log's last stamp of any
+kind (a watchdog dump included), which locates a HANG. Kernel output can share a serial line with
+a ktest line, since ktest writes its prefix, its message, and the newline separately, and its UART
+writes take no lock the kernel console shares, so kernel output can also land inside a message: a
+ktest message ends where the next stamp begins, a message a kernel line split from its prefix, onto
+the next line, takes the latest stamp before it, and a cell whose end line the output broke up is
+`end-lost` when ktest goes on (a later cell, tier marker, or summary
 follows; ktest runs its cells one at a time), its time running to that line, an upper bound. A tier
-runs from its `ktest: --- Tier <id>: ... ---` marker to the next marker or the `ktest: passed=`
+runs from its `--- Tier <id>: ... ---` marker to the next marker or the `passed=`
 summary. A name logged twice is matched by occurrence (`<name> #2`). The width is read from the
 kernel's `scheduler initialised, N CPUs` line and the architecture from its
 `Seraph kernel v<version> (<arch>)` banner, each else from the trailer, which also gives the host
@@ -2152,7 +2155,7 @@ wall time.
 
 A comparison table lists the tier rows first, then the cells sorted by their normalised ratio,
 highest first (cells missing from one side last, with a note), then three whole-run rows: the boot
-(kernel timer start to `ktest: starting`), ktest's span (`ktest: starting` to the log's last
+(kernel timer start to ktest's `starting` line), ktest's span (that line to the log's last
 stamp), and the host wall time (from the trailer; it also covers the firmware and the
 bootloader). The `FLAG` column comes first; the table ends with the count of flagged rows.
 
@@ -2233,7 +2236,7 @@ whose lines lack the count, then a
   windows to report, [shared/bench/README.md § Window rows](../shared/bench/README.md#window-rows)),
   when a gating measurement's CPU halted in its measured loop in any log, or a line of it lacks
   `idle_halts=`, whatever its verdict, since a window that idled counted host time, or when a
-  benchmark logged a `FAIL` line: ktest's `ktest: bench <name> FAIL`, or a userspace suite's
+  benchmark logged a `FAIL` line: ktest's `[ktest] bench <name> FAIL`, or a userspace suite's
   `[<suite>] bench <name> FAIL`. The halts of a measurement that does not gate are reported
   only.
 - **host.** Each measurement's band is its line in `BANDS`, a percentage of its baseline,
@@ -2457,7 +2460,7 @@ cargo xtask symbolize --log FILE [--symbols DIR]
 |---|---|---|
 | `--binary` | | The ELF image the addresses fall in: a sysroot binary, or its build output under `target/` |
 | `--kernel` | | Resolve against the sysroot's kernel image, `sysroot/esp/EFI/seraph/kernel` |
-| `--bias` | `0` | The image's load bias in hex: for a userspace process its creator's log line (procmgr `spawn image bias=0x… (<argv0>)`, init `init: <svc> image bias=0x…`, and, for init itself, the kernel's `init: PIE bias=0x…`), for the kernel the KASLR slide from its serial-only `kaslr: slide=` line (`0` in a boot authored with `mkdisk --knob nokaslr`) |
+| `--bias` | `0` | The image's load bias in hex: for a userspace process its creator's log line (procmgr `spawn image bias=0x… (<argv0>)`, init `[init] <svc> image bias=0x…`, and, for init itself, the kernel's `init: PIE bias=0x…`), for the kernel the KASLR slide from its serial-only `kaslr: slide=` line (`0` in a boot authored with `mkdisk --knob nokaslr`) |
 | `ADDR...` | (required without `--log`) | Runtime addresses, in hex (`0x` optional) |
 | `--log` | | A serial log: symbolize every crash-report block in it (below) instead of `ADDR...` |
 | `--symbols` | the build's `symbols/` | The symbols store to read in place of the build's, such as a release's symbols archive unpacked. With `--log`, the images are the store's own files named by its manifest, and the sysroot is not read |

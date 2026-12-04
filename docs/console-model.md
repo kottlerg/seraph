@@ -67,7 +67,8 @@ direct console paths remain as fallbacks for the life of the system.
    `log_labels::HANDOVER_RELEASE` — at which point init-logd self-terminates (see
    [logd handover protocol](../services/logd/docs/handover-protocol.md)). This direct path is a
    fixed part of the boot design, not a stopgap: together with init's main thread, which writes
-   the UART directly until init-logd is spawned, it is the only userspace writer until real-logd
+   the UART directly until init-logd is spawned, in the line shape init-logd gives init's lines
+   (`[<t>] LEVEL  [init] <text>`), it is the only userspace writer until real-logd
    takes the endpoint. real-logd starts before that and holds its own diagnostics until init-logd
    has acknowledged the release, since the two writers share no lock and their lines would
    interleave on the UART byte by byte; init-logd writes its last line before that

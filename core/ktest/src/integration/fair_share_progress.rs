@@ -90,7 +90,7 @@ pub fn run(ctx: &TestContext) -> TestResult
     let sched_cap = ctx.sched_control_cap;
     if sched_cap == 0
     {
-        crate::log("ktest: fair_share_progress SKIP (no SchedControl cap in initial cap set)");
+        crate::log("fair_share_progress SKIP (no SchedControl cap in initial cap set)");
         return Ok(());
     }
 

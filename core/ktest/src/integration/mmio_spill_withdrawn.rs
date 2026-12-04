@@ -42,7 +42,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map(|d| d.slot)
     else
     {
-        crate::log("ktest: integration::mmio_spill_withdrawn SKIP (no probe Mmio cap)");
+        crate::log("integration::mmio_spill_withdrawn SKIP (no probe Mmio cap)");
         return Ok(());
     };
     let granted = cap_derive(boot_cap, syscall::RIGHTS_ALL)

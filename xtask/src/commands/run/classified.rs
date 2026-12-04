@@ -1807,7 +1807,7 @@ mod tests
     #[test]
     fn kernel_exception_classifies_fail()
     {
-        let log = "[20.09] ktest: stress::concurrent_ipc starting\n\
+        let log = "[   20.090000] INFO   [ktest] stress::concurrent_ipc starting\n\
                    [   22.860000] EMERG  [kernel] KERNEL EXCEPTION: cpu=0 cause=#PF page fault (vec=14 err=0x10)\n\
                    [   22.860000] EMERG  [kernel]   rip=0x0000000000000000  cr2=0x0000000000000000\n\
                    [   22.860000] EMERG  [kernel] FATAL: unhandled kernel exception\n";
@@ -2425,7 +2425,7 @@ mod tests
     fn qemu_sigsegv_no_marker_classifies_qemu_crash()
     {
         let markers = default_markers();
-        let log = "[0.12] INFO   [init] requesting procmgr to create vfsd (with caps)\n\
+        let log = "[0.12] INFO   [init] phase 1 bootstrap complete\n\
                    [0.13] INFO   [devmgr] devmgr: ECAM phys=0xe0000000 size=0x10000000 buses 0..=255\n";
         let (status, matched) = classify(RC_SIGSEGV, false, log, &markers);
         assert!(matches!(status, Status::QemuCrash(c) if c == RC_SIGSEGV));
@@ -2539,7 +2539,7 @@ mod tests
         };
         assert_eq!(saved_log_name(&saved), "riscv64-65cpu-2.log");
         let text = format!(
-            "[1.000000] ktest: starting\n{}\n",
+            "[    1.000000] INFO   [ktest] starting\n{}\n",
             trailer_line(&saved, &outcome)
         );
         let t = crate::timing::parse_log(&text).unwrap();

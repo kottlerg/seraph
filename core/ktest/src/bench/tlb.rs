@@ -118,7 +118,7 @@ pub(super) fn bench_tlb_shootdown(ctx: &crate::TestContext, h: &mut Harness)
     // Log a start line up front so failures in the spawn / notification_wait /
     // measure loop are bisectable on the boot log instead of looking
     // like the bench never ran. The result line follows the teardown.
-    crate::log("ktest: bench tlb_shootdown_unmap start");
+    crate::log("bench tlb_shootdown_unmap start");
 
     let cpus = system_info(SystemInfoType::CpuCount as u64).unwrap_or(1);
     #[expect(
@@ -224,11 +224,7 @@ pub(super) fn bench_tlb_shootdown(ctx: &crate::TestContext, h: &mut Harness)
     // Wait for every spawned child's unique ready-bit (saturate then drop
     // the loop). Identical bits from N workers would coalesce into one
     // wakeup (docs/ipc-design.md § Notifications), so each worker sends `1 << i`.
-    let _ = await_worker_bits(
-        ready,
-        spawned,
-        "ktest: bench  tlb: a worker never reported ready",
-    );
+    let _ = await_worker_bits(ready, spawned, "bench  tlb: a worker never reported ready");
 
     let Some(memory_cap) = crate::frame_pool::alloc()
     else
@@ -316,11 +312,7 @@ fn teardown(
     done: u64,
 ) -> u64
 {
-    let reported = await_worker_bits(
-        done,
-        spawned,
-        "ktest: bench  tlb: a worker never reported done",
-    );
+    let reported = await_worker_bits(done, spawned, "bench  tlb: a worker never reported done");
     for worker in workers.iter_mut().take(spawned)
     {
         worker.delete_thread().ok();
@@ -531,7 +523,7 @@ extern "C" fn conc_worker_entry(arg: u64) -> !
 )]
 pub(super) fn bench_tlb_shootdown_concurrent(ctx: &crate::TestContext, h: &mut Harness)
 {
-    crate::log("ktest: bench tlb_shootdown_concurrent start");
+    crate::log("bench tlb_shootdown_concurrent start");
 
     let cpus = system_info(SystemInfoType::CpuCount as u64).unwrap_or(1);
     #[expect(
@@ -689,11 +681,7 @@ pub(super) fn bench_tlb_shootdown_concurrent(ctx: &crate::TestContext, h: &mut H
     }
 
     // Wait for every worker's unique ready bit, then release them together.
-    let _ = await_worker_bits(
-        ready,
-        spawned,
-        "ktest: bench  tlb: a worker never reported ready",
-    );
+    let _ = await_worker_bits(ready, spawned, "bench  tlb: a worker never reported ready");
     CONC_GO.store(true, Ordering::Release);
 
     // Cooperative teardown: wait every worker's done bit (each is about to

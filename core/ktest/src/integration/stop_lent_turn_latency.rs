@@ -153,12 +153,12 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "stop_lent_turn_latency: system_info(CpuCount) failed")?;
     if cpus < 3
     {
-        crate::log("ktest: stop_lent_turn_latency SKIP (needs 3 CPUs)");
+        crate::log("stop_lent_turn_latency SKIP (needs 3 CPUs)");
         return Ok(());
     }
     if ctx.sched_control_cap == 0
     {
-        crate::log("ktest: stop_lent_turn_latency SKIP (no SchedControl cap in initial cap set)");
+        crate::log("stop_lent_turn_latency SKIP (no SchedControl cap in initial cap set)");
         return Ok(());
     }
     let result = thread_set_affinity(ctx.thread_cap, HARNESS_CPU)
@@ -424,7 +424,7 @@ fn phases(
     // (core/ktest/README.md § Tier S): each latency is cross-CPU handoffs.
     let bound_us = crate::scaled_bound(BOUND_MS * 1_000);
     crate::log_args(format_args!(
-        "ktest: stop_lent_turn_latency: stop {stop_us} us, move {move_us} us (moved={moved}), \
+        "stop_lent_turn_latency: stop {stop_us} us, move {move_us} us (moved={moved}), \
          bound {bound_us} us, served {}",
         SERVED.load(Ordering::Acquire)
     ));

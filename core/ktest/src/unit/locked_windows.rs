@@ -431,7 +431,7 @@ pub fn notification_drain_takes_interrupts(ctx: &TestContext) -> TestResult
         })
     }
     let case = Case {
-        line: "ktest: locked_windows call=notification_drain",
+        line: "locked_windows call=notification_drain",
         delete_failed: "locked_windows::notification_drain: the worker's delete failed",
         not_woken: "locked_windows::notification_drain: a waiter was not woken once",
     };
@@ -453,7 +453,7 @@ pub fn event_queue_drain_takes_interrupts(ctx: &TestContext) -> TestResult
         })
     }
     let case = Case {
-        line: "ktest: locked_windows call=event_queue_drain",
+        line: "locked_windows call=event_queue_drain",
         delete_failed: "locked_windows::event_queue_drain: the worker's delete failed",
         not_woken: "locked_windows::event_queue_drain: a waiter was not woken once",
     };
@@ -475,7 +475,7 @@ pub fn wait_set_drain_takes_interrupts(ctx: &TestContext) -> TestResult
         })
     }
     let case = Case {
-        line: "ktest: locked_windows call=wait_set_drain",
+        line: "locked_windows call=wait_set_drain",
         delete_failed: "locked_windows::wait_set_drain: the worker's delete failed",
         not_woken: "locked_windows::wait_set_drain: a waiter was not woken once",
     };
@@ -502,7 +502,7 @@ pub fn endpoint_receivers_drain_takes_interrupts(ctx: &TestContext) -> TestResul
         })
     }
     let case = Case {
-        line: "ktest: locked_windows call=endpoint_receivers_drain",
+        line: "locked_windows call=endpoint_receivers_drain",
         delete_failed: "locked_windows::endpoint_receivers_drain: the worker's delete failed",
         not_woken: "locked_windows::endpoint_receivers_drain: a waiter was not woken once",
     };
@@ -545,7 +545,7 @@ pub fn endpoint_callers_drain_takes_interrupts(ctx: &TestContext) -> TestResult
         })
     }
     let case = Case {
-        line: "ktest: locked_windows call=endpoint_callers_drain",
+        line: "locked_windows call=endpoint_callers_drain",
         delete_failed: "locked_windows::endpoint_callers_drain: the worker's delete failed",
         not_woken: "locked_windows::endpoint_callers_drain: a waiter was not woken once",
     };
@@ -562,7 +562,7 @@ pub fn bound_thread_stop_takes_interrupts(ctx: &TestContext) -> TestResult
     {
         return Ok(());
     }
-    run("ktest: locked_windows call=bound_thread_stop", || {
+    run("locked_windows call=bound_thread_stop", || {
         let mut dying = Owned(
             cap_create_cspace(ctx.memory_base, 0, DYING_CSPACE_PAGES)
                 .map_err(|_| "locked_windows::bound_thread_stop: create the dying CSpace failed")?,
@@ -598,7 +598,7 @@ pub fn aspace_hold_takes_interrupts(ctx: &TestContext) -> TestResult
     {
         return Ok(());
     }
-    run("ktest: locked_windows call=aspace_hold", || {
+    run("locked_windows call=aspace_hold", || {
         let space = Owned(
             cap_create_aspace(ctx.memory_base, 0, HELD_SPACE_PAGES)
                 .map_err(|_| "locked_windows::aspace_hold: create the space failed")?,

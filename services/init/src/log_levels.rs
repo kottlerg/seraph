@@ -16,6 +16,7 @@ use init_protocol::InitInfo;
 
 use crate::logging::{log, log_parts};
 use crate::{MemoryAlloc, TEMP_MAP_BASE};
+use ipc::stream_labels::LEVEL_WARN;
 
 /// Name of the boot module that holds the configuration: the install path
 /// its signature names.
@@ -40,7 +41,7 @@ pub(crate) unsafe fn read(info: &InitInfo) -> Levels
     let Some(size) = crate::bootstrap::descriptor_for(info, slot).map(|d| d.aux1)
     else
     {
-        log("log-levels: no module descriptor");
+        log(LEVEL_WARN, "log-levels: no module descriptor");
         return Levels::default();
     };
     if size == 0
@@ -50,13 +51,16 @@ pub(crate) unsafe fn read(info: &InitInfo) -> Levels
     let Some(pages) = crate::bootstrap::module_scratch_pages(size)
     else
     {
-        log("log-levels: module too large for the scratch region");
+        log(
+            LEVEL_WARN,
+            "log-levels: module too large for the scratch region",
+        );
         return Levels::default();
     };
     let Ok(module_ro) = syscall::cap_derive(slot, syscall::RIGHTS_MEM_MAP)
     else
     {
-        log("log-levels: module cap derive failed");
+        log(LEVEL_WARN, "log-levels: module cap derive failed");
         return Levels::default();
     };
     // SAFETY: the caller's contract: the span at TEMP_MAP_BASE is unmapped
@@ -74,7 +78,7 @@ pub(crate) unsafe fn read(info: &InitInfo) -> Levels
     }
     .is_err()
     {
-        log("log-levels: module map failed");
+        log(LEVEL_WARN, "log-levels: module map failed");
         let _ = syscall::cap_delete(module_ro);
         return Levels::default();
     }
@@ -82,15 +86,18 @@ pub(crate) unsafe fn read(info: &InitInfo) -> Levels
     // within its `pages` pages.
     let module = unsafe { core::slice::from_raw_parts(TEMP_MAP_BASE as *const u8, size as usize) };
     let levels = init_log_levels::parse_module(module, |line, e| {
-        log_parts(&[
-            b"log-levels: line ignored, ",
-            e.describe().as_bytes(),
-            b": ",
-            line,
-        ]);
+        log_parts(
+            LEVEL_WARN,
+            &[
+                b"log-levels: line ignored, ",
+                e.describe().as_bytes(),
+                b": ",
+                line,
+            ],
+        );
     })
     .unwrap_or_else(|_| {
-        log("log-levels: module signature trailer unparsed");
+        log(LEVEL_WARN, "log-levels: module signature trailer unparsed");
         Levels::default()
     });
     // SAFETY: the module's scratch mapping; `module` is not used past the parse.
@@ -146,7 +153,7 @@ impl SpawnEnv
     pub(crate) fn new(levels: Levels, alloc: &mut MemoryAlloc) -> Self
     {
         let page = alloc.alloc_page().unwrap_or_else(|| {
-            log("spawn argv page alloc failed");
+            log(LEVEL_WARN, "spawn argv page alloc failed");
             0
         });
         Self { levels, page }
@@ -188,7 +195,7 @@ impl SpawnEnv
         }
         .is_err()
         {
-            log("spawn argv page map failed");
+            log(LEVEL_WARN, "spawn argv page map failed");
             return None;
         }
         let name = service.name();
@@ -211,7 +218,7 @@ impl SpawnEnv
         let env_bytes = match self.levels.get(service)
         {
             Some(level) => log::level_entry(level, env).unwrap_or_else(|| {
-                log("log-levels: level has no entry");
+                log(LEVEL_WARN, "log-levels: level has no entry");
                 0
             }),
             None => 0,
@@ -221,7 +228,7 @@ impl SpawnEnv
         let Ok(cap) = syscall::cap_derive(self.page, syscall::RIGHTS_MEM_MAP)
         else
         {
-            log("spawn argv cap derive failed");
+            log(LEVEL_WARN, "spawn argv cap derive failed");
             return None;
         };
         let header = ipc::procmgr_labels::ArgvEnvHeader {

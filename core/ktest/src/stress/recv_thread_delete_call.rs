@@ -171,7 +171,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "stress::recv_thread_delete_call: system_info(CpuCount) failed")?;
     if cpus < MIN_CPUS
     {
-        crate::log("ktest: stress::recv_thread_delete_call SKIP (need 3+ CPUs)");
+        crate::log("stress::recv_thread_delete_call SKIP (need 3+ CPUs)");
         return Ok(());
     }
     let result = pin_self(ctx).and_then(|()| parked(ctx).and_then(|()| served(ctx)));

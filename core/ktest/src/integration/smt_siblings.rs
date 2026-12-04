@@ -77,7 +77,7 @@ pub fn run(ctx: &TestContext) -> TestResult
             if got != u64::from(next.cpu)
             {
                 crate::log_args(format_args!(
-                    "ktest: smt cpu={} key={:#x} sibling={} expected={}",
+                    "smt cpu={} key={:#x} sibling={} expected={}",
                     slot.cpu, slot.key, got, next.cpu
                 ));
                 return Err("integration::smt_siblings: a ring is not its core's CPUs");
@@ -87,7 +87,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         max_threads = max_threads.max(core.len());
     }
     crate::log_args(format_args!(
-        "ktest: smt cores={cores} threads_per_core={max_threads} on {cpus} CPUs"
+        "smt cores={cores} threads_per_core={max_threads} on {cpus} CPUs"
     ));
     Ok(())
 }

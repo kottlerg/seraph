@@ -107,11 +107,11 @@ pub fn placements(lines: &[String], init: &str) -> Vec<Placement>
         {
             named(init, "bias=")
         }
-        else if line.contains("init: memmgr image bias=")
+        else if line.contains("[init] memmgr image bias=")
         {
             named("memmgr", "bias=")
         }
-        else if line.contains("init: procmgr image bias=")
+        else if line.contains("[init] procmgr image bias=")
         {
             named("procmgr", "bias=")
         }
@@ -907,8 +907,8 @@ fn		f	1
         let lines: Vec<String> = [
             "[------------] INFO   [kernel] kaslr: slide=0x7fa00000 image_base=0xffffffffffa00000",
             "[    0.253334] INFO   [kernel] init: PIE bias=0x339d749000 relocations=20",
-            "[0.282779] [init] init: memmgr image bias=0x36fde57000",
-            "[0.283550] [init] init: procmgr image bias=0x30c0606000",
+            "[    0.282779] INFO   [init] memmgr image bias=0x36fde57000",
+            "[    0.283550] INFO   [init] procmgr image bias=0x30c0606000",
             "[0.350848] [procmgr] spawn image bias=0x34aeaa4000 (devmgr)",
             "[0.502772] [procmgr] spawn image bias=0x37036e3000 (/services/drivers/virtio-blk)",
             "[0.641718] [procmgr] spawn image bias=0x36c6f02000 (fatfs:/data)",

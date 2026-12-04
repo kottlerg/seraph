@@ -245,7 +245,7 @@ fn with_device(ctx: &TestContext, b: u64, th: u64) -> TestResult
         cap_delete(lo).ok();
         return result;
     }
-    crate::log("ktest: integration::thread_list_pages device page SKIP (no Mmio)");
+    crate::log("integration::thread_list_pages device page SKIP (no Mmio)");
     listings(th, None)
 }
 
@@ -389,11 +389,8 @@ fn log_runs(listing: &Listing)
 {
     for run in listing.runs()
     {
-        crate::log_u64("ktest: integration::thread_list_pages run va=", run.va);
-        crate::log_u64(
-            "ktest: integration::thread_list_pages run pages=",
-            run.pages,
-        );
-        crate::log_u64("ktest: integration::thread_list_pages run prot=", run.prot);
+        crate::log_u64("integration::thread_list_pages run va=", run.va);
+        crate::log_u64("integration::thread_list_pages run pages=", run.pages);
+        crate::log_u64("integration::thread_list_pages run prot=", run.prot);
     }
 }

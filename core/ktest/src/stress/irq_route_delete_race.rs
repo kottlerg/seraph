@@ -376,7 +376,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "stress::irq_route_delete_race: system_info(CpuCount) failed")?;
     if cpus < MIN_CPUS
     {
-        crate::log("ktest: stress::irq_route_delete_race SKIP (need 2+ CPUs)");
+        crate::log("stress::irq_route_delete_race SKIP (need 2+ CPUs)");
         return Ok(());
     }
     if !crate::serial::is_ready()

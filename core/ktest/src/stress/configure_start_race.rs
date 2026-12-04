@@ -199,7 +199,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "stress::configure_start_race: system_info(CpuCount) failed")?;
     if cpus < MIN_CPUS
     {
-        crate::log("ktest: stress::configure_start_race SKIP (need 2+ CPUs)");
+        crate::log("stress::configure_start_race SKIP (need 2+ CPUs)");
         return Ok(());
     }
     let target_cpu = if cpus > u64::from(IDLE_CPU)
@@ -224,15 +224,15 @@ pub fn run(ctx: &TestContext) -> TestResult
 fn report(tally: &Tally) -> TestResult
 {
     crate::log_u64(
-        "ktest: stress::configure_start_race configured=",
+        "stress::configure_start_race configured=",
         u64::from(tally.configured),
     );
     crate::log_u64(
-        "ktest: stress::configure_start_race refused=",
+        "stress::configure_start_race refused=",
         u64::from(tally.refused),
     );
     crate::log_u64(
-        "ktest: stress::configure_start_race extra_rounds=",
+        "stress::configure_start_race extra_rounds=",
         u64::from(tally.extra_rounds),
     );
     if tally.refused == 0
@@ -451,7 +451,7 @@ fn race(th: u64, seq: u32, timing: Timing) -> Result<u32, &'static str>
     GO.store(seq, Ordering::Release);
     lead_in(seq, timing)?;
     thread_start(th).map_err(|e| {
-        log_error("ktest: stress::configure_start_race thread_start error=", e);
+        log_error("stress::configure_start_race thread_start error=", e);
         "stress::configure_start_race: the start failed"
     })?;
     // Lets a thread pinned to this CPU (the two-CPU case) run now, while the
@@ -513,7 +513,7 @@ fn await_exit(th: u64) -> TestResult
         .map_err(|_| "stress::configure_start_race: the thread did not reach Exited")?;
     if reason != EXIT_VOLUNTARY
     {
-        crate::log_u64("ktest: stress::configure_start_race exit reason=", reason);
+        crate::log_u64("stress::configure_start_race exit reason=", reason);
         return Err("stress::configure_start_race: the thread died rather than exiting");
     }
     Ok(())
@@ -541,12 +541,9 @@ fn check_ran(seq: u32, outcome: u32) -> TestResult
     {
         return Ok(());
     }
-    crate::log_u64(
-        "ktest: stress::configure_start_race outcome=",
-        u64::from(outcome),
-    );
-    crate::log_u64("ktest: stress::configure_start_race ran_a=", ran_a);
-    crate::log_u64("ktest: stress::configure_start_race ran_b=", ran_b);
+    crate::log_u64("stress::configure_start_race outcome=", u64::from(outcome));
+    crate::log_u64("stress::configure_start_race ran_a=", ran_a);
+    crate::log_u64("stress::configure_start_race ran_b=", ran_b);
     Err(
         "stress::configure_start_race: the entry that ran, or its argument, disagrees with the \
          configure's result",
@@ -562,10 +559,7 @@ fn finish(helper: u64) -> TestResult
         .map_err(|_| "stress::configure_start_race: the helper did not reach Exited")?;
     if HELPER_EXITED.load(Ordering::Acquire) == 0 || reason != EXIT_VOLUNTARY
     {
-        crate::log_u64(
-            "ktest: stress::configure_start_race helper exit reason=",
-            reason,
-        );
+        crate::log_u64("stress::configure_start_race helper exit reason=", reason);
         return Err("stress::configure_start_race: the helper died rather than exiting");
     }
     Ok(())

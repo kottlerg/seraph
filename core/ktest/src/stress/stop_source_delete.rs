@@ -455,7 +455,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "stress::stop_source_delete: system_info(CpuCount) failed")?;
     if cpus < MIN_CPUS
     {
-        crate::log("ktest: stress::stop_source_delete SKIP (need 3+ CPUs)");
+        crate::log("stress::stop_source_delete SKIP (need 3+ CPUs)");
         return Ok(());
     }
     thread_set_affinity(ctx.thread_cap, CONTROLLER_CPU)
@@ -484,9 +484,7 @@ fn phases(ctx: &TestContext, cpus: u64) -> TestResult
         {
             if kind == Kind::CallServed && cpus < SERVED_MIN_CPUS
             {
-                crate::log(
-                    "ktest: stress::stop_source_delete served-call phase SKIP (need 4+ CPUs)",
-                );
+                crate::log("stress::stop_source_delete served-call phase SKIP (need 4+ CPUs)");
                 continue;
             }
             crate::log(phase_name(kind, race));
@@ -503,44 +501,38 @@ fn phase_name(kind: Kind, race: Race) -> &'static str
 {
     match (race, kind)
     {
-        (Race::Stop, Kind::Notification) =>
-        {
-            "ktest: stress::stop_source_delete phase stop notification"
-        }
-        (Race::Stop, Kind::EventQueue) =>
-        {
-            "ktest: stress::stop_source_delete phase stop event-queue"
-        }
-        (Race::Stop, Kind::WaitSet) => "ktest: stress::stop_source_delete phase stop wait-set",
-        (Race::Stop, Kind::Recv) => "ktest: stress::stop_source_delete phase stop endpoint-recv",
-        (Race::Stop, Kind::Call) => "ktest: stress::stop_source_delete phase stop endpoint-call",
+        (Race::Stop, Kind::Notification) => "stress::stop_source_delete phase stop notification",
+        (Race::Stop, Kind::EventQueue) => "stress::stop_source_delete phase stop event-queue",
+        (Race::Stop, Kind::WaitSet) => "stress::stop_source_delete phase stop wait-set",
+        (Race::Stop, Kind::Recv) => "stress::stop_source_delete phase stop endpoint-recv",
+        (Race::Stop, Kind::Call) => "stress::stop_source_delete phase stop endpoint-call",
         (Race::Stop, Kind::CallServed) =>
         {
-            "ktest: stress::stop_source_delete phase stop endpoint-call-served"
+            "stress::stop_source_delete phase stop endpoint-call-served"
         }
         (Race::ThreadDelete, Kind::Notification) =>
         {
-            "ktest: stress::stop_source_delete phase thread-delete notification"
+            "stress::stop_source_delete phase thread-delete notification"
         }
         (Race::ThreadDelete, Kind::EventQueue) =>
         {
-            "ktest: stress::stop_source_delete phase thread-delete event-queue"
+            "stress::stop_source_delete phase thread-delete event-queue"
         }
         (Race::ThreadDelete, Kind::WaitSet) =>
         {
-            "ktest: stress::stop_source_delete phase thread-delete wait-set"
+            "stress::stop_source_delete phase thread-delete wait-set"
         }
         (Race::ThreadDelete, Kind::Recv) =>
         {
-            "ktest: stress::stop_source_delete phase thread-delete endpoint-recv"
+            "stress::stop_source_delete phase thread-delete endpoint-recv"
         }
         (Race::ThreadDelete, Kind::Call) =>
         {
-            "ktest: stress::stop_source_delete phase thread-delete endpoint-call"
+            "stress::stop_source_delete phase thread-delete endpoint-call"
         }
         (Race::ThreadDelete, Kind::CallServed) =>
         {
-            "ktest: stress::stop_source_delete phase thread-delete endpoint-call-served"
+            "stress::stop_source_delete phase thread-delete endpoint-call-served"
         }
     }
 }

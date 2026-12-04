@@ -132,11 +132,10 @@ pub fn run_isolated(body: impl FnOnce() -> TestResult) -> TestResult
 /// runs in a closure through [`run_isolated`], so it cannot `return` from or
 /// `?` out of the caller.
 ///
-/// Prints `ktest: RUN <name>` before the body, then one line per test:
-/// `ktest: PASS <name>` or `ktest: FAIL <name>` followed by the failure
-/// reason. Tests always continue past failures. Before that line it checks
+/// Prints `RUN <name>` before the body, then one line per test: `PASS <name>`
+/// or `FAIL <name>` followed by the failure reason. Tests always continue past failures. Before that line it checks
 /// the frame pool's entries (`frame_pool::check_slots`), which logs a
-/// `ktest: BUG frame pool entry changed` line for each entry the test, or a
+/// `BUG frame pool entry changed` line for each entry the test, or a
 /// stray write during it, changed. The RUN line means a test
 /// that hangs identifies itself in the serial log instead of leaving only
 /// the previous test's PASS line as the last output.
@@ -154,19 +153,19 @@ macro_rules! run_test {
     ($name:literal, $body:expr) => {{
         if $crate::cmdline::KtestConfig::BUILT.selects($name)
         {
-            $crate::log(concat!("ktest: RUN ", $name));
+            $crate::log(concat!("RUN ", $name));
             let result: $crate::TestResult = $crate::run_isolated(|| $body);
             $crate::frame_pool::check_slots();
             match result
             {
                 Ok(()) =>
                 {
-                    $crate::log(concat!("ktest: PASS ", $name));
+                    $crate::log(concat!("PASS ", $name));
                     $crate::PASS_COUNT.fetch_add(1, ::core::sync::atomic::Ordering::Relaxed);
                 }
                 Err(reason) =>
                 {
-                    $crate::log(concat!("ktest: FAIL ", $name));
+                    $crate::log(concat!("FAIL ", $name));
                     $crate::log(reason);
                     $crate::FAIL_COUNT.fetch_add(1, ::core::sync::atomic::Ordering::Relaxed);
                 }
@@ -178,7 +177,7 @@ macro_rules! run_test {
 /// Run a named integration test and update the global pass/fail counters.
 ///
 /// Like [`run_test!`] (the frame-pool check and the selection included) but emits a
-/// `"ktest: <name> starting"` line before running the test body. Integration tests typically emit step-by-step
+/// `"<name> starting"` line before running the test body. Integration tests typically emit step-by-step
 /// progress logs from within their body; the starting line marks their
 /// beginning and the PASS/FAIL line marks their end.
 ///
@@ -191,19 +190,19 @@ macro_rules! run_integration_test {
     ($name:literal, $body:expr) => {{
         if $crate::cmdline::KtestConfig::BUILT.selects($name)
         {
-            $crate::log(concat!("ktest: ", $name, " starting"));
+            $crate::log(concat!($name, " starting"));
             let result: $crate::TestResult = $crate::run_isolated(|| $body);
             $crate::frame_pool::check_slots();
             match result
             {
                 Ok(()) =>
                 {
-                    $crate::log(concat!("ktest: PASS ", $name));
+                    $crate::log(concat!("PASS ", $name));
                     $crate::PASS_COUNT.fetch_add(1, ::core::sync::atomic::Ordering::Relaxed);
                 }
                 Err(reason) =>
                 {
-                    $crate::log(concat!("ktest: FAIL ", $name));
+                    $crate::log(concat!("FAIL ", $name));
                     $crate::log(reason);
                     $crate::FAIL_COUNT.fetch_add(1, ::core::sync::atomic::Ordering::Relaxed);
                 }
@@ -400,8 +399,7 @@ impl<const PAGES: usize> GuardedStack<PAGES>
             };
             if unmapped.is_err()
             {
-                // log-lint: allow(sender-name) ktest's log writes no sender name
-                log("ktest: FATAL: cannot unmap a child stack's guard");
+                log("FATAL: cannot unmap a child stack's guard");
                 halt();
             }
         }
@@ -427,7 +425,7 @@ impl<const PAGES: usize> GuardedStack<PAGES>
         index: usize,
     ) -> Result<u64, &'static str>
     {
-        let stack = elem_ptr(stacks, index).ok_or("ktest: child stack index past its array")?;
+        let stack = elem_ptr(stacks, index).ok_or("child stack index past its array")?;
         // SAFETY: `stack` is an element of the static array at `stacks`, which
         // the caller's contract keeps free of references.
         Ok(unsafe { Self::top(stack) })
@@ -518,7 +516,7 @@ impl IpcPage
     {
         elem_ptr_mut(pages, index)
             .map(Self::addr)
-            .ok_or("ktest: IPC page index past its array")
+            .ok_or("IPC page index past its array")
     }
 }
 
@@ -698,8 +696,7 @@ extern "C" fn run(info_ptr: u64) -> !
     // SAFETY: called once, single-threaded, InitInfo is valid.
     unsafe { framebuffer::init(info, info.aspace_cap) };
 
-    // log-lint: allow(sender-name) ktest's log adds no name; xtask cet.rs, timing.rs match it
-    log("ktest: starting");
+    log("starting");
 
     let aspace_cap = info.aspace_cap;
     SELF_ASPACE.store(aspace_cap, Ordering::Release);
@@ -712,8 +709,7 @@ extern "C" fn run(info_ptr: u64) -> !
     // object lives in it besides the buffer, which ktest reaches only through
     // the raw `ipc_buf` pointer, holding no reference across an IPC syscall.
     unsafe { syscall::ipc_buffer_set(ipc_buf_ptr as u64) }.unwrap_or_else(|_| {
-        // log-lint: allow(sender-name) ktest's log writes no sender name
-        log("ktest: FATAL: ipc_buffer_set failed");
+        log("FATAL: ipc_buffer_set failed");
         halt()
     });
 
@@ -757,7 +753,7 @@ extern "C" fn run(info_ptr: u64) -> !
         // Streamed, since a list of prefixes can outrun a `Line`.
         // The channels take every write, so the write cannot fail.
         log_with(|out| {
-            let _ = out.write_fmt(format_args!("ktest: selection {selection}"));
+            let _ = out.write_fmt(format_args!("selection {selection}"));
         });
     }
 
@@ -777,15 +773,14 @@ extern "C" fn run(info_ptr: u64) -> !
     {
         if config.timeout_secs > 0
         {
-            log_u64("ktest: shutdown in ", u64::from(config.timeout_secs));
+            log_u64("shutdown in ", u64::from(config.timeout_secs));
             wait_seconds(config.timeout_secs);
         }
 
-        // log-lint: allow(sender-name) ktest's log writes no sender name
-        log("ktest: shutdown");
+        log("shutdown");
         // Brief unconditional wait so the terminal-marker lines (the
-        // `[ktest] ALL TESTS PASSED` / `SOME TESTS FAILED` line and
-        // the `ktest: shutdown` line above) have time to drain through
+        // `ALL TESTS PASSED` / `SOME TESTS FAILED` line and
+        // the `shutdown` line above) have time to drain through
         // QEMU's chardev backend before the shutdown port write tears
         // the VM down. On slow TCG hosts (CI runners with QEMU stdio
         // chardev) the chardev's last-buffer flush is not synchronous
@@ -798,8 +793,7 @@ extern "C" fn run(info_ptr: u64) -> !
         arch::shutdown(info);
 
         // The shutdown could not be issued; fall through to thread_exit.
-        // log-lint: allow(sender-name) ktest's log writes no sender name
-        log("ktest: shutdown failed, exiting harness thread");
+        log("shutdown failed, exiting harness thread");
     }
 
     syscall::thread_exit()
@@ -812,40 +806,35 @@ fn run_tiers(ctx: &TestContext, config: &cmdline::KtestConfig)
     // ── Tier 1: per-syscall isolation ─────────────────────────────────────────
     if config.run_unit
     {
-        // log-lint: allow(sender-name) ktest's log adds no name; xtask timing.rs matches it
-        log("ktest: --- Tier 1: syscall isolation ---");
+        log("--- Tier 1: syscall isolation ---");
         unit::run_all(ctx);
     }
 
     // ── Tier 2: cross-subsystem integration ───────────────────────────────────
     if config.run_integration
     {
-        // log-lint: allow(sender-name) ktest's log adds no name; xtask timing.rs matches it
-        log("ktest: --- Tier 2: integration ---");
+        log("--- Tier 2: integration ---");
         integration::run_all(ctx);
     }
 
     // ── Tier S: stress tests ─────────────────────────────────────────────────
     if config.run_stress
     {
-        // log-lint: allow(sender-name) ktest's log adds no name; xtask timing.rs matches it
-        log("ktest: --- Tier S: stress ---");
+        log("--- Tier S: stress ---");
         stress::run_all(ctx);
     }
 
     // ── Tier 3: benchmarks ────────────────────────────────────────────────────
     if config.run_bench
     {
-        // log-lint: allow(sender-name) ktest's log adds no name; xtask timing.rs matches it
-        log("ktest: --- Tier 3: benchmarks ---");
+        log("--- Tier 3: benchmarks ---");
         bench::run_all(ctx, config.bench_iters);
     }
 
     // ── Tier I: exact counts under icount ─────────────────────────────────────
     if config.run_icount
     {
-        // log-lint: allow(sender-name) ktest's log adds no name; xtask timing.rs matches it
-        log("ktest: --- Tier I: exact counts under icount ---");
+        log("--- Tier I: exact counts under icount ---");
         arch::run_icount(ctx);
     }
 }
@@ -857,37 +846,36 @@ fn report(config: &cmdline::KtestConfig) -> bool
 {
     let passed = PASS_COUNT.load(Ordering::Relaxed);
     let failed = FAIL_COUNT.load(Ordering::Relaxed);
-    log_u64("ktest: passed=", passed as u64);
-    log_u64("ktest: failed=", failed as u64);
+    log_u64("passed=", passed as u64);
+    log_u64("failed=", failed as u64);
     // A selection that ran no test is a failed run, so a mistyped prefix
     // cannot pass.
     let unmatched = config.selection.is_some() && passed == 0 && failed == 0;
     if unmatched
     {
-        // log-lint: allow(sender-name) ktest's log adds no name; core/ktest/README.md names it
-        log("ktest: selection matched no test");
+        log("selection matched no test");
     }
     let all_passed = failed == 0 && !unmatched;
     if !all_passed
     {
-        log("[ktest] SOME TESTS FAILED");
+        log("SOME TESTS FAILED");
     }
     else if config.selection.is_some()
     {
         // A focused run never prints the full run's pass marker.
-        log("[ktest] SELECTED TESTS PASSED");
+        log("SELECTED TESTS PASSED");
     }
     else
     {
-        log("[ktest] ALL TESTS PASSED");
+        log("ALL TESTS PASSED");
     }
     all_passed
 }
 
 // ── Utilities ─────────────────────────────────────────────────────────────────
 
-/// Capacity of one composed log line in bytes, the timestamp prefix apart; a
-/// longer line is cut at a character boundary.
+/// Capacity of one composed log line in bytes, the prefix apart; a longer
+/// line is cut at a character boundary.
 const LINE_BYTES: usize = 128;
 
 /// A log line composed on the stack (ktest has no heap): a `fmt::Write`
@@ -954,18 +942,29 @@ impl core::fmt::Write for Line
     }
 }
 
-/// Write a `[S.NNNNNN] ` timestamp prefix to all output channels.
-///
-/// S is whole seconds (variable width) and NNNNNN is zero-padded microseconds
-/// (6 digits). `us` is microseconds since kernel timer init:
-/// `SYS_SYSTEM_INFO(ElapsedUs)` for ktest's own line.
-fn write_timestamp(us: u64)
+/// The name ktest's own lines carry in their prefix.
+const KTEST_NAME: &str = "ktest";
+
+/// Write the prefix of one of ktest's own lines, stamped `us`, to all output
+/// channels in one write: `[    S.UUUUUU] INFO   [ktest] `, the shape every
+/// console line takes (`console_prefix::Prefix`). Every line of a test
+/// harness is at info (docs/coding-standards.md § Log Messages). `us` is
+/// microseconds since kernel timer init: `SYS_SYSTEM_INFO(ElapsedUs)` for
+/// ktest's own line.
+fn write_prefix(us: u64)
 {
     let mut line = Line::new();
-    // `Line` cuts rather than fails, so the write cannot fail.
+    // `Line` cuts rather than fails, and the prefix fits it.
     let _ = core::fmt::Write::write_fmt(
         &mut line,
-        format_args!("[{}.{:06}] ", us / 1_000_000, us % 1_000_000),
+        format_args!(
+            "{}",
+            console_prefix::Prefix {
+                us: Some(us),
+                level: ipc::stream_labels::LEVEL_INFO,
+                name: KTEST_NAME,
+            }
+        ),
     );
     serial::write_str(line.as_str());
     framebuffer::write_str(line.as_str());
@@ -973,14 +972,14 @@ fn write_timestamp(us: u64)
 
 /// Write a string to all available output channels (serial + framebuffer).
 ///
-/// Each line is prefixed with a `[S.NNNNNN] ` timestamp ([`write_timestamp`]).
+/// Each line opens with ktest's prefix ([`write_prefix`]).
 /// Each channel is best-effort: no-op if its initialisation
 /// failed. The kernel log's records are written first ([`klog::drain`]).
 #[inline]
 pub fn log(msg: &str)
 {
     klog::drain();
-    write_timestamp(elapsed_us());
+    write_prefix(elapsed_us());
     serial::write_str(msg);
     serial::write_byte(b'\n');
     framebuffer::write_str(msg);
@@ -1013,30 +1012,30 @@ impl core::fmt::Write for Channels
 
 /// Log the line `write` writes, streamed to the output channels as it is
 /// written, so no length cut applies (a [`Line`] cuts at [`LINE_BYTES`]).
-/// The line takes the timestamp prefix and the line end [`log`] gives it.
+/// The line takes the prefix and the line end [`log`] gives it.
 pub fn log_with<R>(write: impl FnOnce(&mut dyn core::fmt::Write) -> R) -> R
 {
     klog::drain();
-    write_timestamp(elapsed_us());
+    write_prefix(elapsed_us());
     let result = write(&mut Channels);
     serial::write_byte(b'\n');
     framebuffer::newline();
     result
 }
 
-/// Write the line `args` formats with the timestamp `us`, streamed to the
+/// Write the line `args` formats with ktest's prefix stamped `us`, streamed to the
 /// output channels, and without draining the kernel log: for a line of
 /// ktest's own that [`klog::drain`] writes.
 fn log_line_at(us: u64, args: core::fmt::Arguments<'_>)
 {
-    write_timestamp(us);
+    write_prefix(us);
     let _ = core::fmt::Write::write_fmt(&mut Channels, args);
     serial::write_byte(b'\n');
     framebuffer::newline();
 }
 
 /// Write the line `args` formats after `prefix` in place of ktest's own
-/// timestamp, streamed to the output channels, without draining the kernel
+/// prefix, streamed to the output channels, without draining the kernel
 /// log: a kernel log record, which [`klog::drain`] writes in the shape the
 /// kernel writes its own lines in.
 pub fn log_prefixed_line(prefix: console_prefix::Prefix<'_>, args: core::fmt::Arguments<'_>)

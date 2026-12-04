@@ -168,7 +168,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "stress::copy_source_delete: system_info(CpuCount) failed")?;
     if cpus < MIN_CPUS
     {
-        crate::log("ktest: stress::copy_source_delete SKIP (need 2+ CPUs)");
+        crate::log("stress::copy_source_delete SKIP (need 2+ CPUs)");
         return Ok(());
     }
     thread_set_affinity(ctx.thread_cap, CONTROLLER_CPU)
@@ -184,13 +184,10 @@ pub fn run(ctx: &TestContext) -> TestResult
 fn phases(ctx: &TestContext) -> TestResult
 {
     for (free, name) in [
-        (
-            Free::Delete,
-            "ktest: stress::copy_source_delete phase delete",
-        ),
+        (Free::Delete, "stress::copy_source_delete phase delete"),
         (
             Free::RevokeThenDelete,
-            "ktest: stress::copy_source_delete phase revoke",
+            "stress::copy_source_delete phase revoke",
         ),
     ]
     {
@@ -422,10 +419,7 @@ fn finish(caller: u64) -> TestResult
         .map_err(|_| "stress::copy_source_delete: the caller did not exit")?;
     if reason != EXIT_VOLUNTARY || CALLER_EXITED.load(Ordering::Acquire) == 0
     {
-        crate::log_u64(
-            "ktest: stress::copy_source_delete caller exit reason=",
-            reason,
-        );
+        crate::log_u64("stress::copy_source_delete caller exit reason=", reason);
         return Err("stress::copy_source_delete: the caller died rather than exiting");
     }
     Ok(())

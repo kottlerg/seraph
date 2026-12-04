@@ -246,7 +246,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "stress::reply_caller_delete: system_info(CpuCount) failed")?;
     if cpus < MIN_CPUS
     {
-        crate::log("ktest: stress::reply_caller_delete SKIP (need 3+ CPUs)");
+        crate::log("stress::reply_caller_delete SKIP (need 3+ CPUs)");
         return Ok(());
     }
     BAD_SERVER.reset();
@@ -284,7 +284,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         // A one-sided sweep is the host's timing (see the module doc); the
         // steered rounds already reached both sides of the claim.
         crate::log(
-            "ktest: stress::reply_caller_delete note: every race round fell on one side of the \
+            "stress::reply_caller_delete note: every race round fell on one side of the \
              claim",
         );
     }

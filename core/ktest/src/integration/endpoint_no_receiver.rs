@@ -124,7 +124,7 @@ pub fn run(ctx: &TestContext) -> TestResult
     ]
     {
         run_phase(ctx, phase).inspect_err(|_| {
-            crate::log("ktest: integration::endpoint_no_receiver failing phase:");
+            crate::log("integration::endpoint_no_receiver failing phase:");
             crate::log(name);
         })?;
     }

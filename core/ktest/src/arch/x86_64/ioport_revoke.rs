@@ -42,7 +42,7 @@ pub fn run(ctx: &TestContext) -> TestResult
     let Some(held) = super::ioport::carve_port_range(PORT, 1)
     else
     {
-        crate::log("ktest: integration::ioport_revoke SKIP (cannot carve port 0x4D0)");
+        crate::log("integration::ioport_revoke SKIP (cannot carve port 0x4D0)");
         return Ok(());
     };
     let result = check(ctx, held);

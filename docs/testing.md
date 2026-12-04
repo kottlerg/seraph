@@ -113,8 +113,9 @@ boot can never print the full run's pass marker; a failing one ends `[ktest] SOM
   produces the `[<name>]` prefix automatically; the harness payload is just
   `"ALL TESTS PASSED"` or `"SOME TESTS FAILED"`.
 - For harnesses launched as the init replacement (`ktest`), logd is not
-  available; the harness writes the full bracketed line directly to the
-  serial port.
+  available; the harness writes its lines directly to the serial port, each
+  after the prefix the sinks give a line (`[<t>] INFO   [ktest] `,
+  `console_prefix::Prefix`), so its payload is the same bare text.
 
 `cargo xtask run --runs`, which every CI boot uses, passes a run on the pass marker of the harness
 the image boots, with that harness's name, never on the bare substring `ALL TESTS PASSED`, so a

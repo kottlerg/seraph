@@ -66,7 +66,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map(|d| d.slot)
     else
     {
-        crate::log("ktest: integration::device_buffer SKIP (no probe Mmio cap)");
+        crate::log("integration::device_buffer SKIP (no probe Mmio cap)");
         return Ok(());
     };
     // Deleting the derived cap unmaps the device page.

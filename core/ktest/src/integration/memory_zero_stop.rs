@@ -227,14 +227,14 @@ pub fn run(ctx: &TestContext) -> TestResult
 {
     if ctx.sched_control_cap == 0
     {
-        crate::log("ktest: memory_zero_stop SKIP (no SchedControl cap in initial cap set)");
+        crate::log("memory_zero_stop SKIP (no SchedControl cap in initial cap set)");
         return Ok(());
     }
     let cpus = system_info(SystemInfoType::CpuCount as u64)
         .map_err(|_| "memory_zero_stop: system_info(CpuCount) failed")?;
     if cpus < 2
     {
-        crate::log("ktest: memory_zero_stop SKIP (needs 2 CPUs)");
+        crate::log("memory_zero_stop SKIP (needs 2 CPUs)");
         return Ok(());
     }
 
@@ -286,7 +286,7 @@ fn attempts(ctx: &TestContext, piece: u64) -> TestResult
         {
             return Ok(());
         }
-        crate::log("ktest: memory_zero_stop attempt inconclusive");
+        crate::log("memory_zero_stop attempt inconclusive");
     }
     Err("memory_zero_stop: no attempt of ATTEMPT_LIMIT was conclusive")
 }

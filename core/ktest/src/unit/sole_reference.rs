@@ -808,7 +808,7 @@ pub fn leftover_posts_while_their_cpu_stays_in_the_kernel(ctx: &TestContext) -> 
     if cpus < 2
     {
         crate::log(
-            "ktest: sole_reference::leftover_posts_while_their_cpu_stays_in_the_kernel SKIP (one CPU)",
+            "sole_reference::leftover_posts_while_their_cpu_stays_in_the_kernel SKIP (one CPU)",
         );
         return Ok(());
     }
@@ -870,7 +870,7 @@ fn stay_attempts(ctx: &TestContext, first: u64, rest: u64, spinners: usize) -> T
                 if posted >= STAY_POSTED
                 {
                     crate::log_args(format_args!(
-                        "ktest: sole_reference::leftover_posts_while_their_cpu_stays_in_the_kernel conclusive at attempt {attempt} of {STAY_ATTEMPTS} ({pages} pages, {empty} empty, {held} held)"
+                        "sole_reference::leftover_posts_while_their_cpu_stays_in_the_kernel conclusive at attempt {attempt} of {STAY_ATTEMPTS} ({pages} pages, {empty} empty, {held} held)"
                     ));
                     return Ok(());
                 }
@@ -971,7 +971,7 @@ fn log_stay_attempt(attempt: u32, outcome: StayPoll, pages: u64, per_ms: u64)
         StayPoll::Late => "late",
     };
     crate::log_args(format_args!(
-        "ktest: stay attempt {attempt}: {outcome} ({pages} pages, ran_us={}, off_us={}, max_gap_us={})",
+        "stay attempt {attempt}: {outcome} ({pages} pages, ran_us={}, off_us={}, max_gap_us={})",
         us(&OBSERVER_RAN),
         us(&OBSERVER_OFF),
         us(&OBSERVER_MAX_GAP),

@@ -192,7 +192,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "stress::reply_pair_delete: system_info(CpuCount) failed")?;
     if cpus < MIN_CPUS
     {
-        crate::log("ktest: stress::reply_pair_delete SKIP (need 4+ CPUs)");
+        crate::log("stress::reply_pair_delete SKIP (need 4+ CPUs)");
         return Ok(());
     }
     let result = pin_self(ctx).and_then(|()| rounds(ctx));

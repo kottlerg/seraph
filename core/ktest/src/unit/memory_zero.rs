@@ -76,7 +76,7 @@ impl Drop for Piece<'_>
     {
         if memory_merge(self.ctx.memory_base, self.cap).is_err()
         {
-            crate::log("ktest: memory_zero: a piece did not merge back into memory_base");
+            crate::log("memory_zero: a piece did not merge back into memory_base");
         }
     }
 }
@@ -136,7 +136,7 @@ impl Drop for Mapped<'_>
         // into it is live.
         if unsafe { mem_unmap(self.piece.ctx.aspace_cap, ZERO_VA, PIECE_PAGES) }.is_err()
         {
-            crate::log("ktest: memory_zero: unmapping the piece failed");
+            crate::log("memory_zero: unmapping the piece failed");
         }
     }
 }
@@ -323,5 +323,5 @@ pub fn zero_takes_interrupts(ctx: &TestContext) -> TestResult
         }
         Ok(m)
     })?;
-    latency::check_measured("ktest: memory_zero_latency call=memory_zero", &m)
+    latency::check_measured("memory_zero_latency call=memory_zero", &m)
 }

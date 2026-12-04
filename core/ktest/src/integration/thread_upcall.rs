@@ -282,8 +282,8 @@ fn syscall_delivery(ctx: &TestContext, th: u64, ep_up: u64) -> TestResult
     let ip = expect_upcall_ip(ctx, ep_up, 0x5150_0001, UPCALL_POINT_SYSCALL)?;
     if ip != site
     {
-        crate::log_u64("ktest: integration::thread_upcall upcall ip=", ip);
-        crate::log_u64("ktest: integration::thread_upcall yield site=", site);
+        crate::log_u64("integration::thread_upcall upcall ip=", ip);
+        crate::log_u64("integration::thread_upcall yield site=", site);
         return Err(
             "integration::thread_upcall: a syscall-point upcall did not report the syscall \
              instruction's pointer",

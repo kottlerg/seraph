@@ -194,7 +194,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "stress::timed_wait_reuse: system_info(CpuCount) failed")?;
     if cpus < 2
     {
-        crate::log("ktest: stress::timed_wait_reuse SKIP (need 2+ CPUs)");
+        crate::log("stress::timed_wait_reuse SKIP (need 2+ CPUs)");
         return Ok(());
     }
     TIMED.store(0, Ordering::Release);
@@ -219,23 +219,23 @@ pub fn run(ctx: &TestContext) -> TestResult
     restore?;
 
     crate::log_u64(
-        "ktest: stress::timed_wait_reuse notification late deliveries=",
+        "stress::timed_wait_reuse notification late deliveries=",
         tally.delivered[NOTIFICATION],
     );
     crate::log_u64(
-        "ktest: stress::timed_wait_reuse notification late timeouts=",
+        "stress::timed_wait_reuse notification late timeouts=",
         tally.timed_out[NOTIFICATION],
     );
     crate::log_u64(
-        "ktest: stress::timed_wait_reuse event queue late deliveries=",
+        "stress::timed_wait_reuse event queue late deliveries=",
         tally.delivered[QUEUE],
     );
     crate::log_u64(
-        "ktest: stress::timed_wait_reuse event queue late timeouts=",
+        "stress::timed_wait_reuse event queue late timeouts=",
         tally.timed_out[QUEUE],
     );
     crate::log_u64(
-        "ktest: stress::timed_wait_reuse extra_rounds=",
+        "stress::timed_wait_reuse extra_rounds=",
         u64::from(tally.extra_rounds),
     );
     if tally.delivered[NOTIFICATION] == 0 || tally.timed_out[NOTIFICATION] == 0

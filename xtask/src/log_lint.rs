@@ -637,8 +637,9 @@ impl Cursor
         }
     }
 
-    /// The level keyword a log call's arguments start with, consumed with its colon; `None`, the
-    /// cursor unmoved, when they start with none.
+    /// The level a log call's arguments start with: a level keyword, consumed with its colon
+    /// (`warn:`), or a level constant ([`Self::level_constant`]); `None`, the cursor unmoved,
+    /// when they start with neither.
     fn level(&mut self) -> Option<String>
     {
         let (pos, line) = (self.pos, self.line);
@@ -650,6 +651,42 @@ impl Cursor
         {
             self.bump();
             return Some(ident);
+        }
+        self.pos = pos;
+        self.line = line;
+        self.level_constant()
+    }
+
+    /// The level of a first argument that is an `ipc::stream_labels::LEVEL_*` constant, by a
+    /// path or bare (`LEVEL_WARN`), consumed with the comma after it, as its keyword; `None`,
+    /// the cursor unmoved, for any other first argument.
+    fn level_constant(&mut self) -> Option<String>
+    {
+        let (pos, line) = (self.pos, self.line);
+        let mut last = String::new();
+        loop
+        {
+            let ident = self.identifier();
+            if ident.is_empty()
+            {
+                break;
+            }
+            last = ident;
+            if !self.starts_with("::")
+            {
+                break;
+            }
+            self.skip(2);
+        }
+        self.skip_trivia();
+        let level = last
+            .strip_prefix("LEVEL_")
+            .map(str::to_ascii_lowercase)
+            .filter(|level| LEVELS.contains(&level.as_str()));
+        if let Some(level) = level
+            && self.eat(',')
+        {
+            return Some(level);
         }
         self.pos = pos;
         self.line = line;
@@ -716,23 +753,30 @@ impl MessageArg
 }
 
 /// Where the message stands when `name`, qualified by the path segment `qualifier`, is a log
-/// function: init's `logging::log` (bare where [`BareLog::Logging`]), its `log_hex` (the prefix)
-/// and `log_parts` (the first part), logd's `self_log` and `retain_own` (after its level), the
+/// function: init's `logging::log` (bare where [`BareLog::Logging`]), its `log_fmt`, whose message
+/// is a `format_args!`, and `log_parts` (the first part), each after its level constant
+/// ([`Cursor::level_constant`]), ktest's `crate::log` (bare where [`BareLog::Logging`]),
+/// `log_u64` and `log_version` (the prefix) and `log_args`, whose message is a `format_args!`
+/// (no other crate defines a function by these names at its root), logd's `self_log` and
+/// `retain_own` (after its level), the
 /// `fatal` of the kernel and of logd, and std's `__emit` and `__emit_at` (after its level), whose
 /// message is a `format_args!`; `None` for any other function.
 fn log_function(qualifier: Option<&str>, name: &str, bare_log: BareLog) -> Option<MessageArg>
 {
     match name
     {
-        "log" if qualifier == Some("logging") => Some(MessageArg::at(0, Wrap::Bare)),
+        "log" if matches!(qualifier, Some("logging" | "crate")) =>
+        {
+            Some(MessageArg::at(0, Wrap::Bare))
+        }
         "log" if qualifier.is_none() && bare_log == BareLog::Logging =>
         {
             Some(MessageArg::at(0, Wrap::Bare))
         }
-        "self_log" | "fatal" | "log_hex" => Some(MessageArg::at(0, Wrap::Bare)),
+        "self_log" | "fatal" | "log_u64" | "log_version" => Some(MessageArg::at(0, Wrap::Bare)),
         "retain_own" => Some(MessageArg::at(1, Wrap::Bare)),
         "log_parts" => Some(MessageArg::at(0, Wrap::Slice)),
-        "__emit" => Some(MessageArg::at(0, Wrap::FormatArgs)),
+        "__emit" | "log_fmt" | "log_args" => Some(MessageArg::at(0, Wrap::FormatArgs)),
         "__emit_at" => Some(MessageArg::at(1, Wrap::FormatArgs)),
         _ => None,
     }
@@ -1306,7 +1350,8 @@ mod tests
     fn the_scan_takes_inits_and_logds_log_functions_but_no_other_log_function()
     {
         let src = concat!(
-            "logging::log(\"a\");\nself_log(\"b\");\nother::log(\"c\");\nlog(\"d\");\n",
+            "logging::log(LEVEL_INFO, \"a\");\nself_log(\"b\");\nother::log(\"c\");\n",
+            "log(LEVEL_INFO, \"d\");\n",
             "self_log(buf);\nfatal(\"e\");\nretain_own(LEVEL_WARN, b\"f\");\n",
             "retain_own(level(1, 2), b\"g\");\nretain_own(LEVEL_WARN, buf.as_bytes());\n",
         );
@@ -1316,27 +1361,69 @@ mod tests
     }
 
     #[test]
-    fn the_scan_reads_inits_hex_and_parts_messages_and_stds_format_arguments()
+    fn the_scan_reads_inits_formatted_and_parts_messages_and_stds_format_arguments()
     {
         let src = concat!(
-            "bootstrap::log_hex(\"a=\", bias);\n",
-            "log_parts(&[b\"b \", name]);\n",
-            "logging::log_parts(&[\n    b\"c \",\n]);\n",
-            "log_parts(&[name, b\": not read\"]);\n",
-            "log_parts(parts);\n",
+            "logging::log_fmt(LEVEL_INFO, format_args!(\"a={bias:#x}\"));\n",
+            "log_parts(LEVEL_WARN, &[b\"b \", name]);\n",
+            "logging::log_parts(\n    ipc::stream_labels::LEVEL_ERROR,\n    &[\n        b\"c \",\n    ],\n);\n",
+            "log_parts(LEVEL_WARN, &[name, b\": not read\"]);\n",
+            "log_parts(level, parts);\n",
             "__emit_at(LEVEL_WARN, core::format_args!(\"d {err}\"));\n",
             "__emit(::core::format_args!(\"e\"));\n",
             "__emit_at(level, args);\n",
         );
         let (calls, _) = scan(src);
         let texts: Vec<&str> = calls.iter().map(|c| c.text.as_str()).collect();
-        assert_eq!(texts, ["a=", "b ", "c ", "d {err}", "e"]);
+        assert_eq!(texts, ["a={bias:#x}", "b ", "c ", "d {err}", "e"]);
+    }
+
+    #[test]
+    fn the_scan_takes_ktests_log_functions()
+    {
+        let src = concat!(
+            "crate::log(\"a\");\n",
+            "crate::log_u64(\"b=\", n);\n",
+            "crate::log_version(\"c \", v);\n",
+            "crate::log_args(format_args!(\"d {n}\"));\n",
+            "log_args(core::format_args!(\"e\"));\n",
+            "crate::log(reason);\n",
+            "crate::log_with(|out| out.write_str(\"f\"));\n",
+        );
+        let (calls, _) = scan(src);
+        let texts: Vec<&str> = calls.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, ["a", "b=", "c ", "d {n}", "e"]);
+    }
+
+    #[test]
+    fn a_level_constant_before_the_message_gives_the_call_its_level()
+    {
+        let src = concat!(
+            "logging::log(ipc::stream_labels::LEVEL_WARN, \"FAILED to bind\");\n",
+            "logging::log(LEVEL_INFO, \"FAILED to bind\");\n",
+            "logging::log(LEVEL_LOUD, \"x\");\n",
+            "logging::log(level, text);\n",
+        );
+        let (calls, _) = scan(src);
+        let read: Vec<(Option<&str>, &str)> = calls
+            .iter()
+            .map(|c| (c.level.as_deref(), c.text.as_str()))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (Some("warn"), "FAILED to bind"),
+                (Some("info"), "FAILED to bind")
+            ]
+        );
+        assert_eq!(findings(src), [(1, Finding::Breaks(Property::LevelWord))]);
     }
 
     #[test]
     fn a_bare_log_call_is_read_where_the_file_imports_or_defines_inits_log()
     {
-        let imported = "use crate::logging::{log, log_parts};\nfn f() { log(\"a\"); }\n";
+        let imported =
+            "use crate::logging::{log, log_parts};\nfn f() { log(LEVEL_INFO, \"a\"); }\n";
         let defined = "pub fn log(msg: &str) {}\nfn f() { log(\"b\"); }\n";
         let other = "use crate::logging::log_parts;\nfn f() { log(\"c\"); }\n";
         let texts = |src| -> Vec<String> { scan(src).0.into_iter().map(|c| c.text).collect() };

@@ -482,7 +482,7 @@ mod tests
     fn init_logd_window(body: &[&str]) -> String
     {
         let mut log = vec![
-            "[0.100000] INFO   [init] init: loading memmgr",
+            "[0.100000] INFO   [init] memmgr started",
             "\u{1b}[0mtorn before the window",
             "[0.200000] INFO   [init-logd] badge=1 registered name='init'",
         ];

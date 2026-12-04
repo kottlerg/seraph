@@ -28,6 +28,7 @@ const RULES: MedianRules = MedianRules {
     bound: Duration::from_millis(2),
     min_calls: 10,
     slow: Duration::from_millis(2),
+    round: Duration::from_millis(20),
 };
 
 /// `n` calls of `took` each, one every `every` from `from`.
@@ -128,6 +129,21 @@ fn a_probe_that_made_no_call_over_a_running_cpu_is_the_kernels()
         judge_median(&[], &[], window, &RULES),
         MedianVerdict::TooFew {
             judged: 0,
+            cause: Shortfall::Kernel,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn a_probe_one_call_short_over_a_running_cpu_is_the_kernels()
+{
+    let window = span(ms(0), ms(2400));
+    let nine = calls(9, ms(0), ms(200), us(500));
+    assert!(matches!(
+        judge_median(&nine, &[], window, &RULES),
+        MedianVerdict::TooFew {
+            judged: 9,
             cause: Shortfall::Kernel,
             ..
         }

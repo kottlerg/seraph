@@ -56,10 +56,10 @@
 //! that such a stall overlaps is left out of the median, whether or not the
 //! kernel delayed it too; one no stall overlaps stays. With fewer than
 //! [`MIN_MEDIAN_CALLS`] calls left, the phase fails without a median, as host
-//! stalls when the probe's calls over the time outside the stalls, with the
-//! one the window's end cut off, come at a rate that gives that many over its
-//! whole window, and as the kernel running the probe too little otherwise
-//! (`svctest_fair_judge`).
+//! stalls when the stalls left the probe less than one round to run or its
+//! calls over the time outside the stalls come at a rate that gives that many
+//! over its whole window, and as the kernel running the probe too little
+//! otherwise (`svctest_fair_judge`).
 
 use std::os::seraph::thread::BuilderExt;
 use std::process::Command;
@@ -514,6 +514,7 @@ fn judge_median(service: &str, what: &str, run: &SpinRun, quiet_median: Duration
         bound,
         min_calls: MIN_MEDIAN_CALLS,
         slow: TIMED_BOUND,
+        round: GAP.saturating_mul(2),
     };
     match svctest_fair_judge::judge_median(&run.logd, &run.stalls, run.window, &rules)
     {

@@ -65,15 +65,18 @@ pub struct MedianRules
     pub min_calls: usize,
     /// The length past which a call a host stall overlaps is left out.
     pub slow: Duration,
+    /// One round of the probe: stalls that left it less than this to run
+    /// left it no time to make a call.
+    pub round: Duration,
 }
 
 /// What a shortfall of calls is put down to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shortfall
 {
-    /// The probe made its calls, with the one the window's end cut off, at a
-    /// rate over the time outside the stalls that gives the minimum over the
-    /// whole window: the host held the CPUs.
+    /// The stalls left the probe less than one round to run, or it made its
+    /// calls at a rate over the time outside the stalls that gives the minimum
+    /// over the whole window: the host held the CPUs.
     HostStalls,
     /// The probe made too few calls even over the time outside the stalls:
     /// the kernel ran it too little.
@@ -124,9 +127,9 @@ pub fn stalled_within(stalls: &[Span], window: Span) -> Duration
 /// `rules.slow` that a stall overlaps left out, by `rules`.
 ///
 /// With fewer than `rules.min_calls` left, the shortfall is the host's when
-/// the probe's calls over the time outside the stalls, the window less the
-/// stalls in it, come at a rate that gives the minimum over the whole window,
-/// the call the window's end cut off counted with them, and the kernel's
+/// the stalls left the probe less than `rules.round` to run, or when its calls
+/// over the time outside the stalls, the window less the stalls in it, come at
+/// a rate that gives the minimum over the whole window; and the kernel's
 /// otherwise.
 #[must_use]
 pub fn judge_median(
@@ -145,16 +148,14 @@ pub fn judge_median(
     {
         let stalled = stalled_within(stalls, window);
         let ran = window.took.saturating_sub(stalled);
-        // The call the window's end cut off counts: a probe kept out of all
-        // but a few microseconds of its window made none, and its rate over
-        // what it ran is then no evidence against the host.
-        let at_rate = u128::try_from(calls.len().saturating_add(1))
+        let at_rate = u128::try_from(calls.len())
             .unwrap_or(u128::MAX)
             .saturating_mul(window.took.as_micros());
         let needed = u128::try_from(rules.min_calls)
             .unwrap_or(u128::MAX)
             .saturating_mul(ran.as_micros());
-        let cause = if at_rate >= needed
+        let held_out = !stalled.is_zero() && ran < rules.round;
+        let cause = if held_out || at_rate >= needed
         {
             Shortfall::HostStalls
         }

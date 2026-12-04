@@ -898,32 +898,25 @@ first or the second check on its boot's own log
 ### Console whole lines
 
 svctest's `console_whole_lines` phase, before the `logd_sinks` phases (whose stopped serial driver
-leaves logd's serial sink dropping lines until it writes again), has four threads log numbered lines
-between `whole-lines begin` and `whole-lines end senders=4 lines=N` for up to 3 s, while the
+leaves logd's serial sink dropping lines until it writes again), has four threads log numbered
+lines between `whole-lines begin` and `whole-lines end senders=4 lines=N` for up to 3 s, while the
 `program-modes relrofault` fixture faults in a loop and `capexhaust` wedges its CSpace. The guest
 cannot read its own serial output, so `cargo xtask run --whole-lines <TAG>` checks a passing run's
 log: between `<TAG> begin` and `<TAG> end ...` every line is one console line and each sender's
-numbered lines arrive whole, in order, none missing. One tear is accepted, the one
-[docs/console-model.md](console-model.md) § Why the direct paths remain allows: once a line of the
-window holds the kernel's report that it detached a stalled log reader, a run of torn lines passes
-when its bytes are one or more of the kernel's direct lines merged byte by byte with whole console
-lines, each numbered one its sender's next due; a tear with no whole kernel line in it, and a lost
-or reordered numbered line, still fail, and the run's
-report names the stall and the torn lines (`xtask/src/whole_lines.rs`). A direct kernel write after
-the reader reads again, in a window that held a stall, is not told apart from one while it was
-detached. A run whose check fails is `FAIL`; a `QEMU-CRASH` run is not checked. svctest's
-`serial_transmit` phase, right after it, writes numbered lines to the serial driver itself between
-`serial-burst begin` and `serial-burst end senders=1 lines=N` while the driver's transmitter is
-stopped, so their bytes wait in the driver's transmit ring until it is started again, and the same
-check reads them. svctest's `logd_flood` phase, before the `logd_sinks` phases, logs probe lines
-`log-flood t=0 n=<n> len=<len> <payload>` between `log-flood begin` and `log-flood end` while two
-processes flood logd, and the same check reads them. The svctest cell's CI boot passes
+numbered lines arrive whole, in order, none missing. A run whose check fails is `FAIL`; a
+`QEMU-CRASH` run is not checked. svctest's `serial_transmit` phase, right after it, writes numbered
+lines to the serial driver itself between `serial-burst begin` and `serial-burst end senders=1
+lines=N` while the driver's transmitter is stopped, so their bytes wait in the driver's transmit
+ring until it is started again, and the same check reads them. svctest's `logd_flood` phase, before
+the `logd_sinks` phases, logs probe lines `log-flood t=0 n=<n> len=<len> <payload>` between
+`log-flood begin` and `log-flood end` while two processes flood logd, and the same check reads
+them. The svctest cell's CI boot passes
 `--whole-lines whole-lines --whole-lines serial-burst --whole-lines log-flood`
 ([docs/console-model.md](console-model.md);
-[xtask/README.md](../xtask/README.md#classified-boots---runs)). It also passes `--fail-also
-'logd_sinks: a debug line no default sink shows'`: svctest's `logd_sinks` phase logs that line at
-debug and requires it in logd's history, and the serial sink, at its default level of info, must not
-write it ([services/logd/docs/sinks.md](../services/logd/docs/sinks.md) § Settings).
+[xtask/README.md](../xtask/README.md#classified-boots---runs)). It also passes
+`--fail-also 'logd_sinks: a debug line no default sink shows'`: svctest's `logd_sinks` phase logs
+that line at debug and requires it in logd's history, and the serial sink, at its default level of
+info, must not write it ([services/logd/docs/sinks.md](../services/logd/docs/sinks.md) § Settings).
 
 The crash service cannot cover every process. init, memmgr, and procmgr are not created by procmgr,
 and the debug port's virtio-console driver and crashd declare themselves undebuggable, as svctest

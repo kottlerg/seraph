@@ -16,8 +16,7 @@
 //! `cargo xtask run --whole-lines whole-lines` check reads the serial log
 //! and requires every line between the two to be one console line, and each
 //! thread's numbered lines to arrive whole and in order, none missing
-//! (`xtask/README.md` § `--whole-lines`), but for the tear the console model
-//! allows once the kernel reports a stalled log reader in the window.
+//! (`xtask/README.md` § `--whole-lines`).
 
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

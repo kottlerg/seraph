@@ -870,10 +870,8 @@ args! {
         /// one console line, and each sender's numbered lines arrive whole, in
         /// order, none missing (svctest's `console_whole_lines`,
         /// `serial_transmit` and `logd_flood` phases); repeatable, each tag's window is
-        /// checked. Torn lines that are the kernel's direct lines merged with
-        /// whole console lines, after the kernel's report of a stalled log
-        /// reader in the window, pass (docs/testing.md § Console whole lines). A run whose check fails is FAIL; a QEMU-CRASH
-        /// run is not checked.
+        /// checked. A run whose check fails is FAIL; a QEMU-CRASH run is not
+        /// checked.
         #[arg(long, value_name = "TAG", requires = "runs")]
         pub whole_lines: Vec<String>,
 

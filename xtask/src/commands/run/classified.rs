@@ -445,13 +445,6 @@ fn run_waves(
                 let (status, matched) = classify(exit_rc, hung, &log_text, &markers);
                 let status = shutdown_status(status, reason.as_deref());
                 let (status, matched) = checks.judge(status, matched, &log_text);
-                if matches!(status, Status::Pass)
-                {
-                    for note in checks.notes(&log_text)
-                    {
-                        eprintln!("run={run_id}: note: {note}");
-                    }
-                }
 
                 let outcome = RunOutcome {
                     run: run_id,
@@ -905,20 +898,6 @@ impl PassChecks
             }
         }
         (status, matched)
-    }
-
-    /// The notes a passing run's report carries from its `--whole-lines`
-    /// windows: one for each window that held the kernel's report of a
-    /// stalled log reader, naming it and the torn lines accepted after it.
-    fn notes(&self, log: &str) -> Vec<String>
-    {
-        self.whole_lines
-            .iter()
-            .filter_map(|tag| {
-                let note = crate::whole_lines::check_log(log, tag).ok()?.note()?;
-                Some(format!("--whole-lines {tag}: {note}"))
-            })
-            .collect()
     }
 }
 

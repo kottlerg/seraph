@@ -1358,11 +1358,10 @@ impl PerCpuScheduler
     #[inline(always)]
     fn due_point(&self, queue: &RunQueue, tcb: *mut ThreadControlBlock) -> u64
     {
+        // The idle thread runs at IDLE_PRIORITY, which is no fair level, so
+        // the level test leaves it out.
         let level = self.current_level();
-        let current = self.current();
-        let running = if super::is_fair_level(level)
-            && !core::ptr::eq(current, tcb)
-            && !core::ptr::eq(current, self.idle())
+        let running = if super::is_fair_level(level) && !core::ptr::eq(self.current(), tcb)
         {
             u64::from(level)
         }
@@ -1445,7 +1444,8 @@ impl PerCpuScheduler
     #[track_caller]
     #[expect(
         clippy::inline_always,
-        reason = "the work of `link_fair_tail`, inlined into it, which is out of line itself"
+        reason = "the work of a tail link, inlined into `link_fair_tail`, which is out of line \
+                  itself, and into `requeue_at_tail`, whose caller has saved its registers"
     )]
     #[inline(always)]
     fn link_tail(&self, queue: &mut RunQueue, tcb: *mut ThreadControlBlock, priority: u8)
@@ -1565,6 +1565,36 @@ impl PerCpuScheduler
     {
         // SAFETY: the caller's contract is this function's.
         unsafe { self.link(tcb, priority, QueueEnd::Tail) }
+    }
+
+    /// [`enqueue`](Self::enqueue) of this CPU's running thread, from the
+    /// requeue of `schedule()`: a link at the fair queue's tail made inline,
+    /// where `schedule()` has saved its registers already, so a yield or an
+    /// expired slice pays no call for it, while every other tail link is out
+    /// of line ([`link_fair_tail`](Self::link_fair_tail)).
+    ///
+    /// # Safety
+    /// As for [`enqueue`](Self::enqueue).
+    #[must_use]
+    #[track_caller]
+    #[expect(
+        clippy::inline_always,
+        reason = "the requeue of every yielding or expired thread, inlined into `schedule()`, its \
+                  one caller"
+    )]
+    #[inline(always)]
+    pub unsafe fn requeue_at_tail(&self, tcb: *mut ThreadControlBlock, priority: u8) -> bool
+    {
+        if queue_index(priority) == FAIR_QUEUE
+        {
+            // Laid out off the straight path of an RT switch, which carries
+            // none of the tail link's work.
+            core::hint::cold_path();
+            // SAFETY: the caller's contract is link_body's.
+            return unsafe { self.link_body(tcb, priority, QueueEnd::Tail) };
+        }
+        // SAFETY: the caller's contract is link_body's.
+        unsafe { self.link_body(tcb, priority, QueueEnd::Tail) }
     }
 
     /// [`enqueue`](Self::enqueue) at the head of the level's run queue instead

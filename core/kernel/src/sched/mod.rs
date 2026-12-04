@@ -9678,8 +9678,8 @@ unsafe fn requeue_local(
         }
         Requeue::Always | Requeue::IfRunnable =>
         {
-            // SAFETY: the caller's contract is enqueue's.
-            unsafe { sched.enqueue(current, priority) }
+            // SAFETY: the caller's contract is requeue_at_tail's.
+            unsafe { sched.requeue_at_tail(current, priority) }
         }
     }
 }

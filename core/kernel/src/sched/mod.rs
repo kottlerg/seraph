@@ -7994,11 +7994,11 @@ unsafe fn lock_for_wake(tcb: *mut ThreadControlBlock) -> Option<u64>
 /// The link of a wake [`lock_for_wake`] left to its caller: on `link_cpu`,
 /// the CPU [`locked_link_cpu`] chose over the waker's `target_cpu`, in the
 /// front segment for a pass or a home pass (`LINK` [`LINK_FRONT`] or
-/// [`LINK_HOME`]) made there at a fair level, else at the tail. A home pass
-/// linked there then asks `link_cpu` to displace the thread it runs
-/// (`PerCpuScheduler::request_displacement`). Writes the wake under both
-/// locks, releases the pin and both locks, and wakes `link_cpu` when it is
-/// another CPU's.
+/// [`LINK_HOME`]) made there at a fair level, else at the tail. A link at
+/// the fair queue's tail is made by [`link_woken_fair_tail`], out of line, so
+/// that every other wake carries none of its work and saves no register for a
+/// call. Writes the wake under both locks, releases the pin and both locks,
+/// and wakes `link_cpu` when it is another CPU's ([`link_woken_at`]).
 ///
 /// # Safety
 /// As for [`enqueue_and_wake`]; the caller holds `tcb`'s `sched_lock`, taken
@@ -8018,8 +8018,6 @@ unsafe fn link_woken<const LINK: u8>(
     sched_saved: u64,
 )
 {
-    // SAFETY: tcb is valid (the caller's contract).
-    let tcb_lock = unsafe { &(*tcb).sched_lock };
     let link = if LINK == LINK_TAIL
     {
         WakeLink::Tail
@@ -8032,6 +8030,73 @@ unsafe fn link_woken<const LINK: u8>(
         }
         .link_on(link_cpu)
     };
+    // Read once, under the held sched_lock, which every write of it holds
+    // (sys_thread_set_priority), so the link is made at the value such a
+    // write last published, and the test below and the link's own read one
+    // value.
+    // SAFETY: tcb valid; its sched_lock is held.
+    let priority = unsafe { (*tcb).priority };
+    if link == WakeLink::Tail && run_queue::on_fair_queue(priority)
+    {
+        // SAFETY: the caller's contract is link_woken_fair_tail's.
+        unsafe { link_woken_fair_tail(tcb, link_cpu, sched_saved, priority) };
+        return;
+    }
+    // SAFETY: the caller's contract; the link is none at the fair queue's tail.
+    unsafe { link_woken_at::<LINK, false>(tcb, link, link_cpu, sched_saved, priority) };
+}
+
+/// [`link_woken`] of a thread at the fair `priority` at the tail of the fair
+/// queue: one copy of the locked section, out of line, which makes the tail
+/// link inline (`PerCpuScheduler::enqueue_at_fair_tail`).
+///
+/// # Safety
+/// As for [`link_woken`], with `priority` the thread's level read under its
+/// held `sched_lock`, a fair level.
+#[cfg(not(test))]
+#[inline(never)]
+unsafe fn link_woken_fair_tail(
+    tcb: *mut ThreadControlBlock,
+    link_cpu: usize,
+    sched_saved: u64,
+    priority: u8,
+)
+{
+    // SAFETY: the caller's contract is link_woken_at's.
+    unsafe {
+        link_woken_at::<LINK_TAIL, true>(tcb, WakeLink::Tail, link_cpu, sched_saved, priority);
+    }
+}
+
+/// The locked section of [`link_woken`]: the link at `link` on `link_cpu`
+/// at `priority`, at the fair queue's tail when `FAIR_TAIL`, under both
+/// locks, then the release of the pin and both locks, and the wake of
+/// `link_cpu` when it is another CPU's. A home pass linked there then asks
+/// `link_cpu` to displace the thread it runs
+/// (`PerCpuScheduler::request_displacement`).
+///
+/// # Safety
+/// As for [`link_woken`], with `priority` the thread's level read under its
+/// held `sched_lock`; when `FAIR_TAIL`, `link` is [`WakeLink::Tail`] and
+/// `priority` a fair level, and otherwise the link is none at the fair queue's
+/// tail.
+#[cfg(not(test))]
+#[expect(
+    clippy::inline_always,
+    reason = "the locked section of `link_woken`, inlined into it and into \
+              `link_woken_fair_tail` for the same reason"
+)]
+#[inline(always)]
+unsafe fn link_woken_at<const LINK: u8, const FAIR_TAIL: bool>(
+    tcb: *mut ThreadControlBlock,
+    link: WakeLink,
+    link_cpu: usize,
+    sched_saved: u64,
+    priority: u8,
+)
+{
+    // SAFETY: tcb is valid (the caller's contract).
+    let tcb_lock = unsafe { &(*tcb).sched_lock };
     let target_cpu = link_cpu;
     // A link on this CPU, the waker's (every pass, and most wakes): it reaches
     // this CPU's scheduler through the per-CPU pointer, counts no remote or
@@ -8057,23 +8122,30 @@ unsafe fn link_woken<const LINK: u8>(
         clippy::multiple_unsafe_ops_per_block,
         reason = "every access is to a field of `tcb` that its sched_lock, held, serialises"
     )]
-    // SAFETY: both locks held; tcb valid. Read priority under the held sched_lock
-    // (and target run-queue lock) so the enqueue links at whatever value
-    // sys_thread_set_priority last published under that same per-TCB sched_lock.
-    // These writes stay ungated on the link result: for
-    // an already-linked (skip) TCB they are idempotent or consistency-improving
-    // (a linked thread must be Ready with no block binding). wake_pending
-    // cleared defensively.
-    let priority = unsafe {
+    // SAFETY: both locks held; tcb valid. These writes stay ungated on the
+    // link result: for an already-linked (skip) TCB they are idempotent or
+    // consistency-improving (a linked thread must be Ready with no block
+    // binding). wake_pending cleared defensively.
+    unsafe {
         (*tcb).state = thread::ThreadState::Ready;
         (*tcb).ipc_state = thread::IpcThreadState::None;
         (*tcb).blocked_on_object = core::ptr::null_mut();
         (*tcb).wake_pending = false;
-        (*tcb).priority
-    };
+    }
 
-    // SAFETY: both locks held; tcb is valid.
-    if unsafe { sched.enqueue_woken(tcb, priority, link) }
+    let linked = if FAIR_TAIL
+    {
+        // SAFETY: both locks held; tcb is valid; priority is a fair level
+        // (contract).
+        unsafe { sched.enqueue_at_fair_tail(tcb, priority) }
+    }
+    else
+    {
+        // SAFETY: both locks held; tcb is valid; the link is none at the fair
+        // queue's tail (contract).
+        unsafe { sched.enqueue_woken_off_fair_tail(tcb, priority, link) }
+    };
+    if linked
     {
         // A fair thread linked at the tail starts a fresh turn; a pass or a
         // home pass runs on the turn it has. Written before the CPU lock's release publishes the

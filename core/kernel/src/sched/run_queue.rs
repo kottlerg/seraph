@@ -113,6 +113,15 @@ fn queue_index(level: u8) -> usize
     QUEUE_OF_LEVEL[usize::from(level)] as usize
 }
 
+/// Whether threads at `level` link on the fair queue: a fair level
+/// (`sched::is_fair_level`), read from the queue map, so that a caller's test
+/// and the link's own read one table entry and fold into one.
+#[inline]
+pub fn on_fair_queue(level: u8) -> bool
+{
+    queue_index(level) == FAIR_QUEUE
+}
+
 /// Whether a thread at `level` outranks one running at `other`: its run queue
 /// is above `other`'s. Any RT level outranks a fair level and the idle level,
 /// and a higher RT level a lower one; no fair level outranks another, all of
@@ -1445,8 +1454,9 @@ impl PerCpuScheduler
     #[track_caller]
     #[expect(
         clippy::inline_always,
-        reason = "the work of a tail link, inlined into `link_fair_tail`, which is out of line \
-                  itself, and into `requeue_at_tail`, whose caller has saved its registers"
+        reason = "the work of a tail link, inlined into `link_fair_tail` and \
+                  `enqueue_at_fair_tail`, whose callers are out of line themselves, and into \
+                  `requeue_at_tail`, whose caller has saved its registers"
     )]
     #[inline(always)]
     fn link_tail(&self, queue: &mut RunQueue, tcb: *mut ThreadControlBlock, priority: u8)
@@ -1595,6 +1605,30 @@ impl PerCpuScheduler
         unsafe { self.link_body(tcb, priority, QueueEnd::Tail) }
     }
 
+    /// [`enqueue`](Self::enqueue) at the fair `priority`, the link at the fair
+    /// queue's tail made inline: for the wake that links a thread there
+    /// (`sched::link_woken_fair_tail`), out of line itself, so that it pays no
+    /// call for it, while the wake of every other link carries none of its work.
+    ///
+    /// # Safety
+    /// As for [`enqueue`](Self::enqueue); `priority` is a fair level.
+    #[must_use]
+    #[track_caller]
+    #[expect(
+        clippy::inline_always,
+        reason = "the link of the out-of-line wake at the fair queue's tail, its one caller"
+    )]
+    #[inline(always)]
+    pub unsafe fn enqueue_at_fair_tail(&self, tcb: *mut ThreadControlBlock, priority: u8) -> bool
+    {
+        debug_assert!(
+            on_fair_queue(priority),
+            "run_queue: a fair-tail link at a level outside the fair class"
+        );
+        // SAFETY: the caller's contract is link_body's.
+        unsafe { self.link_body(tcb, priority, QueueEnd::Tail) }
+    }
+
     /// [`enqueue`](Self::enqueue) at the head of the level's run queue instead
     /// of its tail: for a TCB [`dequeue_highest`](Self::dequeue_highest) just returned
     /// that the caller hands back undispatched, so it keeps its turn.
@@ -1681,18 +1715,54 @@ impl PerCpuScheduler
         link: WakeLink,
     ) -> bool
     {
+        if link == WakeLink::Tail && on_fair_queue(priority)
+        {
+            // SAFETY: the caller's contract is link_fair_tail's.
+            return unsafe { self.link_fair_tail(tcb, priority, QueueEnd::Tail) };
+        }
+        // SAFETY: the caller's contract is this function's; the link is none at
+        // the fair queue's tail.
+        unsafe { self.enqueue_woken_off_fair_tail(tcb, priority, link) }
+    }
+
+    /// [`enqueue_woken`](Self::enqueue_woken) of a wake that links at no fair
+    /// queue's tail: `link` is no [`WakeLink::Tail`] at a fair `priority`, a
+    /// link [`enqueue_at_fair_tail`](Self::enqueue_at_fair_tail) makes. It
+    /// carries no call, so the wake that inlines it saves no register for one.
+    ///
+    /// # Safety
+    /// As for [`enqueue`](Self::enqueue); `link` is no [`WakeLink::Tail`]
+    /// when `priority` is a fair level.
+    #[must_use]
+    #[track_caller]
+    #[expect(
+        clippy::inline_always,
+        reason = "the link of every wake but one at the fair queue's tail; inlined for the \
+                  reason of `enqueue_woken`"
+    )]
+    #[inline(always)]
+    pub unsafe fn enqueue_woken_off_fair_tail(
+        &self,
+        tcb: *mut ThreadControlBlock,
+        priority: u8,
+        link: WakeLink,
+    ) -> bool
+    {
+        let fair = on_fair_queue(priority);
+        debug_assert!(
+            !(fair && link == WakeLink::Tail),
+            "run_queue: a fair-tail wake linked by the link of the other wakes"
+        );
         let end = match link
         {
-            WakeLink::Home
-                if super::is_fair_level(priority) && core::ptr::eq(self.current(), tcb) =>
-            {
-                QueueEnd::Head
-            }
-            WakeLink::Front | WakeLink::Home if super::is_fair_level(priority) => QueueEnd::Front,
+            WakeLink::Home if fair && core::ptr::eq(self.current(), tcb) => QueueEnd::Head,
+            WakeLink::Front | WakeLink::Home if fair => QueueEnd::Front,
+            // An RT or the idle level, whose queue has no due point: the body's
+            // link at a tail, made inline.
             WakeLink::Front | WakeLink::Home | WakeLink::Tail => QueueEnd::Tail,
         };
         // SAFETY: the caller's contract is this function's.
-        unsafe { self.link(tcb, priority, end) }
+        unsafe { self.link_body(tcb, priority, end) }
     }
 
     /// The shared body of [`enqueue`](Self::enqueue),
@@ -1711,7 +1781,7 @@ impl PerCpuScheduler
     #[inline(always)]
     unsafe fn link(&self, tcb: *mut ThreadControlBlock, priority: u8, end: QueueEnd) -> bool
     {
-        if matches!(end, QueueEnd::Tail | QueueEnd::TailHead) && queue_index(priority) == FAIR_QUEUE
+        if matches!(end, QueueEnd::Tail | QueueEnd::TailHead) && on_fair_queue(priority)
         {
             // SAFETY: the caller's contract is link_fair_tail's.
             return unsafe { self.link_fair_tail(tcb, priority, end) };

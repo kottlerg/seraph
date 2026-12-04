@@ -870,7 +870,8 @@ displacement request named), and `relocate_ready_thread`'s destination link
 `PerCpuScheduler::enqueue` (the deferred re-link through its head-of-queue form,
 `enqueue_at_head`, or `enqueue_displaced`; a wake and the destination link through
 `enqueue_woken`, which links a pass, or a pulled thread that keeps its pass, into the front
-segment). That chokepoint refuses a
+segment, a wake through its two forms: `enqueue_at_fair_tail` for a fair thread at the tail,
+`enqueue_woken_off_fair_tail` for every other link). That chokepoint refuses a
 double-link via the per-TCB `queued_on` tag: the priority level the TCB is
 currently linked at (the level its linker passed, which names its run queue; a
 fair thread the load balancer pulled carries the lowest fair level), or `-1` when
@@ -1475,13 +1476,14 @@ waker's CPU k, with a hint other than `WakeHint::None`, targets b with `WakeLink
 included). `enqueue_and_wake_at` links it through `wake_linking`'s home copy, which runs producer
 steps 1 to 5 as a tail wake does: `link_woken` links it at the end of b's front segment
 (`WakeTarget::link_on` keeps the home link only on b, so a hard affinity read under `sched_lock`
-that names a third CPU links it at the tail there, and `enqueue_woken` links a level read as RT at
-the tail), starts no turn, and, under b's run-queue lock and only when the link was made at a fair
-level, records b's displacement request (`PerCpuScheduler::request_displacement`): the thread b's
-`current` names, unless that is b's idle thread, with `PREEMPT` posted Release after it. A caller
-that is itself b's `current`, the reply having come inside its block window, is linked at the head
-of b's fair queue instead (`enqueue_woken`), where b's `schedule()` re-selects it, and no request is
-made, since the thread it would name is the caller. The wake
+that names a third CPU links it at the tail there, through `link_woken_fair_tail`, and
+`enqueue_woken_off_fair_tail` links a level read as RT at the tail), starts no turn, and, under
+b's run-queue lock and only when the link was made at a fair level, records b's displacement
+request (`PerCpuScheduler::request_displacement`): the thread b's `current` names, unless that is
+b's idle thread, with `PREEMPT` posted Release after it. A caller that is itself b's `current`, the
+reply having come inside its block window, is linked at the head of b's fair queue instead
+(`enqueue_woken_off_fair_tail`), where b's `schedule()` re-selects it, and no request is made,
+since the thread it would name is the caller. The wake
 IPI follows as for any remote link. `set_running` clears the request under b's lock, before it names
 a new `current`, so a request names b's running thread or none. A deferred dispatch (step 3.5 of
 § Cross-CPU TCB Ownership) hands back a thread b's `schedule()` made current with

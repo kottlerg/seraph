@@ -135,7 +135,7 @@ const REFUSAL_MARKERS: [&str; 3] = [
 
 /// Text of devmgr's lines refusing a device's driver, and every driver,
 /// under the boot policy's required DMA confinement.
-pub(super) const DMA_REFUSED: &str = "the boot policy sets dma-confinement = required";
+pub(super) const DMA_REFUSED: &str = "dma-confinement=required";
 
 /// Text of a line that ends a boot in failure: the fatal markers of
 /// `run --runs`'s default fail pattern. A test harness's own verdict is
@@ -218,8 +218,7 @@ const PLATFORM_TABLE: &str = "config/devmgr/platform/qemu-virt.platform";
 
 /// devmgr's lines once procmgr refuses its read of [`PLATFORM_TABLE`] and it
 /// has no other table (`services/devmgr/src/platform.rs`).
-const TABLE_REFUSED: &str =
-    "platform table /config/devmgr/platform/qemu-virt.platform: verified read refused, err=InvalidData";
+const TABLE_REFUSED: &str = "platform table /config/devmgr/platform/qemu-virt.platform: verified read refused, err=InvalidData";
 const NO_TABLE: &str = "no platform description table";
 
 /// The bundle entry the `bundle` case tampers with, and the one the

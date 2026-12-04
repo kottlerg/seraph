@@ -817,7 +817,7 @@ pub fn retry(
         {
             let name = source.name;
             std::os::seraph::log!(
-                "{}: create retry {} of {}",
+                "{}: create retried, retry={} limit={}",
                 name.as_str(),
                 source.create_retries,
                 CREATE_RETRY_LIMIT
@@ -952,7 +952,7 @@ fn queue_retry(
     else
     {
         std::os::seraph::log!(
-            warn: "{}: create refused ({:#x}) after {} retries; given up",
+            warn: "{}: create given up, label={:#x} retries={}",
             name,
             label,
             CREATE_RETRY_LIMIT
@@ -970,7 +970,7 @@ fn queue_retry(
     source.create_retries = retry;
     source.platform = platform;
     std::os::seraph::log!(
-        warn: "{}: create refused ({:#x}); retry {} of {} in {} ms",
+        warn: "{}: create refused, label={:#x} retry={} limit={} delay_ms={}",
         name,
         label,
         retry,
@@ -2178,8 +2178,7 @@ fn grant_dma(
     if !firmware::dma::admits(caps.dma_confinement, confinement)
     {
         std::os::seraph::log!(
-            error: "{}: device {:04x}:{:02x}:{:02x}.{} is confined by no IOMMU unit and the boot \
-                    policy sets {} = {}; not bound",
+            error: "{}: unconfined device not bound, device={:04x}:{:02x}:{:02x}.{} {}={}",
             name,
             pci_dev.segment,
             pci_dev.bus,

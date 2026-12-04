@@ -350,7 +350,7 @@ impl Hotplug
                 {
                     let by = match by
                     {
-                        hp::GrantBy::PlatformTable => "the platform table",
+                        hp::GrantBy::PlatformTable => "platform-table",
                         hp::GrantBy::Osc => "_OSC",
                     };
                     self.manage(index, slot, records, caps, by)
@@ -473,7 +473,7 @@ impl Hotplug
         // accesses, so none is made between the hand-over and the hold.
         hp::hold_port(&mut records.pci, slot.port);
         std::os::seraph::log!(
-            "hotplug: slot {}:{}:{}.{} managed (native control by {})",
+            "hotplug: slot {}:{}:{}.{} managed, granted_by={}",
             s,
             b,
             d,
@@ -556,8 +556,7 @@ impl Hotplug
                 if matches!(owner, Owner::Acpi(_))
                 {
                     std::os::seraph::log!(
-                        "hotplug: slot {}:{}:{}.{}: removing its functions (the firmware's eject \
-                         request)",
+                        "hotplug: slot {}:{}:{}.{}: removing functions: firmware eject request",
                         s,
                         b,
                         d,
@@ -711,8 +710,7 @@ fn firmware(slot: Slot, osc: Osc, records: &bind::Records, caps: &mut caps::Devm
     if osc.evaluated
     {
         std::os::seraph::log!(
-            "hotplug: slot {}:{}:{}.{}: firmware hotplug: _OSC control {:#x} withholds native \
-             hotplug; acpid posts its events",
+            "hotplug: slot {}:{}:{}.{}: left to firmware, osc_control={:#x}",
             s,
             b,
             d,
@@ -723,8 +721,7 @@ fn firmware(slot: Slot, osc: Osc, records: &bind::Records, caps: &mut caps::Devm
     else
     {
         std::os::seraph::log!(
-            "hotplug: slot {}:{}:{}.{}: firmware hotplug: _OSC failed, status {:#x}; acpid posts \
-             its events",
+            "hotplug: slot {}:{}:{}.{}: left to firmware, osc_status={:#x}",
             s,
             b,
             d,
@@ -911,7 +908,7 @@ fn poll(slot: &mut Polled, aspace: u64, posted: &mpsc::Sender<Job>, job_note: u6
             Action::Remove =>
             {
                 std::os::seraph::log!(
-                    "hotplug: slot {}:{}:{}.{}: removing its functions ({})",
+                    "hotplug: slot {}:{}:{}.{}: removing functions: {}",
                     seg,
                     b,
                     d,
@@ -970,22 +967,22 @@ fn power_off(slot: &mut Polled, aspace: u64)
     });
     let (state, present) = state.unwrap_or_else(|| (hp::completed(current, u16::MAX), false));
     std::os::seraph::log!(
-        "hotplug: slot {}:{}:{}.{}: powered off ({})",
+        "hotplug: slot {}:{}:{}.{}: powered off, card={}",
         seg,
         b,
         d,
         f,
         if state == SlotState::Off
         {
-            "card still present"
+            "present"
         }
         else if present
         {
-            "a card inserted or asked for meanwhile; powering it up"
+            "inserted"
         }
         else
         {
-            "empty"
+            "none"
         }
     );
     slot.state = state;
@@ -1492,8 +1489,8 @@ fn remove(
         }
     };
     std::os::seraph::log!(
-        "hotplug: slot {}:{}:{}.{}: functions removed: {}, drivers withdrawn: {}, held BAR spans \
-         returned: {}",
+        "hotplug: slot {}:{}:{}.{}: removal done, functions={} drivers_withdrawn={} \
+         bar_spans_returned={}",
         s,
         b,
         d,

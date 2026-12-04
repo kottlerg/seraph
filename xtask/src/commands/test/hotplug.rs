@@ -169,10 +169,10 @@ const COPY_DISK_NODE: &str = "hotplug-copy-disk-node";
 /// in sync with `services/devmgr/src/hotplug.rs` and
 /// `services/devmgr/src/bind.rs`.
 const NATIVE_REMOVAL: [&str; 4] = [
-    "removing its functions (its attention button's abort window elapsed)",
+    "removing functions: its attention button's abort window elapsed",
     "driver withdrawn, its memory released",
-    "functions removed: 1, drivers withdrawn: 1,",
-    "powered off (empty)",
+    "removal done, functions=1 drivers_withdrawn=1 ",
+    "powered off, card=none",
 ];
 
 /// devmgr's lines of a removal the firmware asks for, in the order they must
@@ -180,9 +180,9 @@ const NATIVE_REMOVAL: [&str; 4] = [
 /// once its device is withdrawn, and the removal job ends. Kept in sync with
 /// `services/devmgr/src/hotplug.rs` and `services/devmgr/src/bind.rs`.
 const FIRMWARE_REMOVAL: [&str; 3] = [
-    "removing its functions (the firmware's eject request)",
+    "removing functions: firmware eject request",
     "driver withdrawn, its memory released",
-    "functions removed: 1, drivers withdrawn: 1,",
+    "removal done, functions=1 drivers_withdrawn=1 ",
 ];
 
 /// acpid's line once it ran the slot's `_EJ0` after devmgr's removal job.
@@ -209,12 +209,12 @@ const FAIL_MARKER: &str = "[hotplug-check] FAIL";
 
 /// devmgr's line once it manages a slot. Kept in sync with
 /// `services/devmgr/src/hotplug.rs`.
-const MANAGED_MARKER: &str = "managed (native control by";
+const MANAGED_MARKER: &str = "managed, granted_by=";
 
 /// devmgr's line for a slot whose host bridge's `_OSC` withholds native
 /// control, which it leaves to the firmware. Kept in sync with
 /// `services/devmgr/src/hotplug.rs`.
-const FIRMWARE_MARKER: &str = "firmware hotplug: _OSC control";
+const FIRMWARE_MARKER: &str = "left to firmware, osc_control=";
 
 /// The id `device_add` gives the hot-added `edu`.
 const DEVICE_ID: &str = "hotplug-edu";

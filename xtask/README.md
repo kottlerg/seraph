@@ -1421,11 +1421,11 @@ build's key; and boots the current sysroot twice from images carrying it:
 
 | Boot | Machine | Owed lines |
 |---|---|---|
-| `absent` | no IOMMU (`--iommu absent`) | devmgr's `boot policy: dma-confinement = required`, its `no DMA-capable device is given a driver, as the boot policy sets dma-confinement = required`, a device's `<driver>: device <BDF> is confined by no IOMMU unit and the boot policy sets dma-confinement = required; not bound`, and vfsd's `no block device available` |
+| `absent` | no IOMMU (`--iommu absent`) | devmgr's `boot policy: dma-confinement = required`, its `DMA-capable devices not bound, dma-confinement=required`, a device's `<driver>: unconfined device not bound, device=<BDF> dma-confinement=required`, and vfsd's `no block device available` |
 | `attached` | the default, every `virtio-pci` device behind the IOMMU | devmgr's `boot policy: dma-confinement = required` and `terminal: READY for injection` |
 
-A boot is judged as the `signing` case judges one, with a line holding `the boot policy sets
-dma-confinement = required` a refusal: the `attached` boot fails on one. Each boot's deadline is
+A boot is judged as the `signing` case judges one, with a line holding
+`dma-confinement=required` a refusal: the `attached` boot fails on one. Each boot's deadline is
 six minutes. Every boot's serial log is saved as
 `target/xtask/test/dma-confinement/<arch>/<boot>.log`, and the images are packed again from the
 sysroot in the layout they had, with the recorded harness's bundle, whatever the outcome. The case
@@ -1567,13 +1567,13 @@ have. It boots the current sysroot headless, with two empty `pcie-root-port`s
 `-device pcie-root-port,id=hotplug-disk-port,chassis=2,slot=2,addr=0x1d`) and a QMP socket:
 
 1. on x86_64 only, under the machine's default, the firmware's ACPI PCI hotplug, whose `_OSC`
-   withholds native hotplug control: devmgr must log the slot `firmware hotplug: _OSC control`,
+   withholds native hotplug control: devmgr must log the slot `left to firmware, osc_control=`,
    and the cycle of step 2 runs with the firmware's removal: devmgr's removal lines on its eject
    request, then acpid's `ejected, functions=1`;
 2. under native control (on x86_64 with `-global
    ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off`, so `_OSC` grants it; on riscv64 the
    `qemu-virt.platform` key grants it once devmgr has read the table): once devmgr logs the slot
-   `managed (native control by` and the fixture logs `[hotplug-check] READY for the hot-added
+   `managed, granted_by=` and the fixture logs `[hotplug-check] READY for the hot-added
    device`, it hot-adds QEMU's `edu` device behind the first port (QMP `device_add`,
    `dma_mask=0xffffffff` as the test devices' `edu` has). Once the fixture logs `[hotplug-check]
    READY for the removal`, it removes the device (QMP `device_del`) and waits up to a minute for

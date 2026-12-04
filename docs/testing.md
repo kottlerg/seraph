@@ -1490,8 +1490,8 @@ per hotplug control, and then makes a disk leave and arrive again and a second d
    native hotplug control, then under native control (QEMU's ACPI PCI hotplug off, so `_OSC`
    grants it); on riscv64 under native control alone, which the `qemu-virt.platform` key grants once
    devmgr has read the table from the root filesystem. Steps 3 to 7 run in each of these boots.
-3. Wait for devmgr's grant line for a slot, `firmware hotplug: _OSC control` under the
-   firmware's control and `managed (native control by` under native control (the other one fails
+3. Wait for devmgr's grant line for a slot, `left to firmware, osc_control=` under the
+   firmware's control and `managed, granted_by=` under native control (the other one fails
    the boot), and the fixture's `READY for the hot-added device` line.
 4. Hot-add QEMU's `edu` device behind the first port (QMP `device_add`), and wait for the fixture's
    `READY for the removal` line: it waits on the `test-dma` class's watch for the `test-dma` driver

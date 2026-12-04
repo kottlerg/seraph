@@ -1975,6 +1975,9 @@ impl PerCpuScheduler
             q != FAIR_QUEUE || queue.front == queue.tail,
             "run_queue: a fair queue with no tail thread holds a thread behind its front segment"
         );
+        // No thread this dispatch takes is from the fair queue's tail.
+        self.tail_pick
+            .store(core::ptr::null_mut(), Ordering::Relaxed);
         let Some(tcb) = queue.dequeue()
         else
         {
@@ -1984,8 +1987,6 @@ impl PerCpuScheduler
         {
             queue.uncount(tcb);
         }
-        self.tail_pick
-            .store(core::ptr::null_mut(), Ordering::Relaxed);
         // SAFETY: the caller's contract is finish_dequeue's.
         unsafe { self.finish_dequeue(queue, q, tcb) }
     }

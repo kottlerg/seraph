@@ -689,7 +689,10 @@ kind `launch` or `handover-restart` is not reported: init-logd receives until it
 the serial clients' wait bounds its open ([service-definitions.md § Serial
 clients](service-definitions.md#serial-clients)). One started once init-logd may have been released
 holds the held lines to its gate as one of kind `restart` does, and prints them at its kill or at
-its death before its gate.
+its death before its gate. When svcmgr holds no open Notification, it reads no gate and the kill
+ends at the round (§ Hung log sink), so every instance that holds the held lines to its gate is
+reported, of any kind, and the report prints them; its `<step>` is then `round`, the last step
+svcmgr can read, not the step the instance stopped at.
 
 **A dead log sink.** When the log sink ends permanently down (§ Decision tree), before
 `route_death` starts any graceful shutdown, svcmgr writes the death's held lines, the line that says
@@ -731,7 +734,12 @@ measured on a healthy start, and the cap is set by the restart budget (below); b
 docs/limits.md rows. The main loop's wait is bounded by the time left to the deadline, as to the
 report. When svcmgr holds no open Notification (it could not make one or add it to its wait set),
 it reads none of an instance's steps, and a healthy start would not advance past its round: the kill
-then bounds the round alone (`SinkStart::without_steps`), and the report is still made.
+then bounds the round alone (`SinkStart::without_steps`). What svcmgr reports of such an instance
+is then exactly this: a hang before its bootstrap request, killed at the deadline and written with
+the step `created`; the report at `SINK_OPEN_BOUND_MS` after the round, made for every instance
+that holds the held lines to its gate (§ Log sink start and emergency print), which says only that
+svcmgr read no gate; and its death, routed as any death. A hang after the round is neither reported
+nor killed: with no step to read, svcmgr cannot tell it from a healthy start.
 
 **The bootstrap round.** While svcmgr serves an instance's bootstrap round, its only thread waits
 for the instance's request. The round of a log-sink instance ends at the kill deadline

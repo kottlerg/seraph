@@ -62,7 +62,7 @@ use service::bootstrap_caps;
 use std::os::seraph::{StartupInfo, startup_info};
 use svcmgr_defs::DeathTag;
 use svcmgr_defs::drivers_dir;
-use svcmgr_defs::held_lines::{Line, SinkHeld};
+use svcmgr_defs::held_lines::{Hangs, KillOf, Line, SinkHeld};
 use svcmgr_defs::memory_wait::{MemoryWaits, Timer, Waiters, Wake};
 use svcmgr_defs::serial_clients::{Release, SINK_OPEN_BOUND_MS, Step, shorter_timeout};
 use svcmgr_defs::sink_watch::{
@@ -793,7 +793,8 @@ fn event_loop(
         sink_open_notification,
         sink_start: sink_bound::WatchedStart::new(),
         sink_held: core::cell::Cell::new(None),
-        sink_hang: core::cell::Cell::new(None),
+        sink_hang: core::cell::Cell::new(Hangs::default()),
+        init_logd: core::cell::Cell::new(svcmgr_defs::sink_watch::InitLogd::Serves),
         sink_kill_lines: core::cell::Cell::new(KillLines::Printed),
         writers_opened: core::cell::Cell::new(false),
     };
@@ -1009,9 +1010,10 @@ fn write_sink_lines(
 fn kill_hung_sink(state: &mut SvcmgrState, ctx: &restart::RestartCtx, kill: Kill)
 {
     let Kill { hang, print } = kill;
-    let lines = ctx.sink_start.get().map_or(KillLines::Printed, |start| {
-        kill_lines(start.kind(), hang.reached)
-    });
+    let lines = ctx
+        .sink_start
+        .get()
+        .map_or(KillLines::Printed, |start| kill_lines(&start, hang.reached));
     // A kill whose lines are held writes nothing: the hang goes with the
     // held lines of the death it routes, or with its down lines.
     if print && lines != KillLines::Held
@@ -1020,7 +1022,7 @@ fn kill_hung_sink(state: &mut SvcmgrState, ctx: &restart::RestartCtx, kill: Kill
             Line::Hung(HungLine { service, hang })
         });
     }
-    ctx.sink_start.set(None);
+    ctx.drop_sink_start();
     let Some(idx) = log_sink_slot(&state.table)
     else
     {
@@ -1045,7 +1047,8 @@ fn kill_hung_sink(state: &mut SvcmgrState, ctx: &restart::RestartCtx, kill: Kill
         // The death the kill routes carries the hang in its held lines, as
         // a destroy's does (`restart::kill_hung_sink`): a kill whose lines
         // are held wrote nothing else of it.
-        ctx.sink_hang.set(Some(hang));
+        ctx.sink_hang
+            .set(ctx.sink_hang.get().record(KillOf::Routed, hang));
         ctx.sink_kill_lines.set(lines);
         let exit_reason = process_death_reason(state, ctx, tag, exit_reason);
         route_death(tag, exit_reason, state, ctx);
@@ -1067,7 +1070,13 @@ fn kill_hung_sink(state: &mut SvcmgrState, ctx: &restart::RestartCtx, kill: Kill
     {
         return;
     };
-    let killed = restart::kill_hung_sink(&mut entry.process_handle, procmgr, ctx, hang, lines);
+    let killed = restart::kill_hung_sink(
+        &mut entry.process_handle,
+        procmgr,
+        ctx,
+        (KillOf::Routed, hang),
+        lines,
+    );
     let outcome = match killed
     {
         Killed::Route { exit_reason } =>

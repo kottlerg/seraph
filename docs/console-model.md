@@ -190,7 +190,7 @@ direct console paths remain as fallbacks for the life of the system.
 
    When no log sink takes svcmgr's lines (a restarted instance whose gate stays closed past its
    bound, a log-sink instance killed as hung with no init-logd known to serve the log endpoint, a
-   log sink that ends permanently down once init-logd no longer serves or, as item 3 states,
+   log sink that ends permanently down once init-logd may no longer serve or, as item 3 states,
    ends down after a kill inside its handover whose destroy procmgr does not make), svcmgr prints
    them on the serial driver itself, the one userspace fallback beside init-logd's (svcmgr restart
    protocol,

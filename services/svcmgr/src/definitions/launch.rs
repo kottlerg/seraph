@@ -16,8 +16,9 @@ use ipc::bootstrap::{RoundEnd, ServeFailure};
 use ipc::procmgr_labels;
 use registry::{Resolver, Visibility};
 use svcmgr_defs::DeathTag;
+use svcmgr_defs::boot_round::{HungInBootstrap, round_deadline_ns};
 use svcmgr_defs::class::class_publication;
-use svcmgr_defs::held_lines::Down;
+use svcmgr_defs::held_lines::{Down, KillOf};
 use svcmgr_defs::sink_watch::{Killed, Kind, SinkStart};
 
 use super::{Definition, NamespaceShape, ProvidedName, build_blob, cwd_rights};
@@ -42,8 +43,9 @@ pub struct Launched
     /// The node handle of the child's budget node for an `oom_stop = yes`
     /// service ([`CreatedProcess::node_handle`]); zero for every other.
     pub node_handle: u64,
-    /// The exit reason of a child that died during its bootstrap rounds, which
-    /// the caller routes as the service's death; `None` for a child that took
+    /// The exit reason of a child that died during its bootstrap rounds, or
+    /// `EXIT_KILLED` for one that hung in them past their deadline, which the
+    /// caller routes as the service's death; `None` for a child that took
     /// them.
     pub died: Option<u64>,
     /// A log-sink child that hung before its bootstrap request and that
@@ -115,9 +117,10 @@ pub(crate) fn assemble_boot_caps(provided_recv: u64, seeds: Vec<u64>) -> Vec<u64
 /// routes, for good. The read is svcmgr's own `cap_info`, which no other
 /// service answers. Then `deadline_ns`, svcmgr's monotonic time, is read: a
 /// live child that has sent no request by then ends the serve
-/// ([`RoundEnd::Stopped`]), and with no deadline it is waited for. svcmgr
-/// gives the log sink's kill deadline (`SinkStart::kill_deadline_ns`), and
-/// no other service a deadline.
+/// ([`RoundEnd::Stopped`]). The deadline covers every round, counted from
+/// the child's `START_PROCESS`: the log sink's kill deadline
+/// (`SinkStart::kill_deadline_ns`), and for every other service the
+/// bootstrap round bound (`svcmgr_defs::boot_round::round_deadline_ns`).
 ///
 /// # Errors
 /// The [`RoundEnd`] of the first round that fails: the child's death, the
@@ -128,7 +131,7 @@ pub(crate) fn serve_boot_slots(
     child_badge: u64,
     thread_cap: u64,
     slots: &[u64],
-    deadline_ns: Option<u64>,
+    deadline_ns: u64,
 ) -> Result<(), RoundEnd<()>>
 {
     let rounds = ipc::bootstrap::slot_round_count(slots.len());
@@ -145,11 +148,7 @@ pub(crate) fn serve_boot_slots(
                 &[packed.presence()],
                 ipc::bootstrap::WATCH_POLL_MS,
                 || caps_death(thread_cap, 0),
-                || {
-                    deadline_ns
-                        .is_some_and(|at| crate::now_ns() >= at)
-                        .then_some(())
-                },
+                || (crate::now_ns() >= deadline_ns).then_some(()),
             )
         }?;
     }
@@ -593,11 +592,12 @@ fn launch_created(
         return None;
     }
 
-    // The log sink's round ends at its kill deadline (`SinkStart::kill_deadline_ns`).
+    // The rounds end at their deadline: the log sink's kill deadline
+    // (`SinkStart::kill_deadline_ns`), every other service's bound.
     let sink = def
         .log_sink
-        .then(|| SinkStart::new(Kind::Launch, created_ns));
-    let deadline_ns = sink.and_then(|start| start.kill_deadline_ns());
+        .then(|| SinkStart::new(Kind::Launch, ctx.init_logd.get(), created_ns));
+    let deadline_ns = round_deadline_ns(created_ns, sink.as_ref());
     let mut process_handle = created.process_handle;
     let mut not_destroyed = None;
     let died = match serve_boot_slots(
@@ -611,19 +611,17 @@ fn launch_created(
         Ok(()) => None,
         Err(RoundEnd::Stopped(())) =>
         {
-            // The log sink hung before its bootstrap request. A destroy
-            // procmgr did not make ends the log sink down.
             delete_caps(&boot_caps);
-            let start = SinkStart::new(Kind::Launch, created_ns);
-            match kill_hung_round(&def.name, start, &mut process_handle, ctx, registry)
-            {
-                Killed::Route { exit_reason } => Some(exit_reason),
-                Killed::Down(down) =>
-                {
-                    not_destroyed = Some(down);
-                    Some(syscall_abi::EXIT_KILLED)
-                }
-            }
+            let (died, down) = hung_in_rounds(
+                &def.name,
+                sink,
+                created_ns,
+                &mut process_handle,
+                ctx,
+                registry,
+            );
+            not_destroyed = down;
+            Some(died)
         }
         Err(RoundEnd::Failed(ServeFailure::ChildDied(exit_reason))) =>
         {
@@ -668,6 +666,35 @@ fn launch_created(
         died,
         not_destroyed,
     })
+}
+
+/// The first launch of service `name`, started at `started_ns`, that sent
+/// no bootstrap request by its rounds' deadline: the exit reason its death is
+/// routed with, and the reason the log sink ends down instead when procmgr
+/// did not destroy it. The log sink's instance, `sink` its start, is killed
+/// as hung (`kill_hung_round`); any other service's is logged and routed as
+/// `EXIT_KILLED`, and the routing's release destroys it.
+fn hung_in_rounds(
+    name: &str,
+    sink: Option<SinkStart>,
+    started_ns: u64,
+    process_handle: &mut u64,
+    ctx: &RestartCtx,
+    registry: &mut registry::Registry,
+) -> (u64, Option<Down>)
+{
+    let Some(start) = sink
+    else
+    {
+        let line = HungInBootstrap::new(name, started_ns, crate::now_ns());
+        crate::log!(warn: "{line}");
+        return (syscall_abi::EXIT_KILLED, None);
+    };
+    match kill_hung_round(name, start, process_handle, ctx, registry, KillOf::Routed)
+    {
+        Killed::Route { exit_reason } => (exit_reason, None),
+        Killed::Down(down) => (syscall_abi::EXIT_KILLED, Some(down)),
+    }
 }
 
 /// Resolve each `seed = ...` name to a derived `RIGHTS_EP_SEND` cap on

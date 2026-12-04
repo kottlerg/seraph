@@ -4,7 +4,8 @@
 // services/svcmgr/src/sink_bound.rs
 
 //! svcmgr's log calls while it watches the start of a log-sink instance that
-//! no receiver stands in for before its gate (`Kind::receives_before_gate`):
+//! no receiver certainly stands in for before its gate
+//! (`SinkStart::receives_before_gate`):
 //! each is made under the watch's next deadline
 //! (`std::os::seraph::with_call_deadline`, `Watch::call_bound_ms`), so no line
 //! svcmgr writes to an instance whose gate stays closed holds its only thread
@@ -69,7 +70,7 @@ pub(crate) fn bounded<R>(log: impl FnOnce() -> R) -> R
 {
     let bound = WATCHED
         .with(Cell::get)
-        .filter(|start| !start.kind().receives_before_gate())
+        .filter(|start| !start.receives_before_gate())
         .and_then(|start| start.poll(crate::now_ns()).call_bound_ms());
     match bound
         .and_then(|ms| std::time::Instant::now().checked_add(std::time::Duration::from_millis(ms)))

@@ -184,7 +184,8 @@ fn is_recipe_name(name: &str) -> bool
 /// procmgr refuses reads no recipe: it is logged, and every pending
 /// registration is reported as one without a definition. `pending` is consumed:
 /// entries that match a definition are marked `consumed`; entries
-/// left unconsumed after the scan are reported as a configuration
+/// left unconsumed once every recipe has launched, the deferred serial
+/// clients included ([`launch_deferred`]), are reported as a configuration
 /// error; when the scan has no memory for the parsed recipes they are
 /// released to run unsupervised instead.
 ///
@@ -321,7 +322,14 @@ pub fn reconcile_and_launch(
         ctx,
         registry,
     );
-    report_orphans(pending);
+    // A pending registration a serial client's recipe matches is consumed
+    // when that recipe launches, so the orphans are reported once every
+    // recipe has launched: here when none is deferred, otherwise at the end
+    // of `launch_deferred`.
+    if deferred_from >= defs.len()
+    {
+        report_orphans(pending);
+    }
     let deferred = (deferred_from < defs.len()).then(|| Deferred {
         defs,
         from: deferred_from,
@@ -346,7 +354,8 @@ pub struct Deferred
 
 /// Launch the serial clients `deferred` holds, once svcmgr's wait for the log
 /// sink's signal has ended, as the reconciliation launches the recipes before
-/// them ([`launch_defs`]).
+/// them ([`launch_defs`]), then report the pending registrations no recipe
+/// consumed ([`report_orphans`]), every recipe having launched.
 pub fn launch_deferred(
     deferred: &Deferred,
     pending: &mut [PendingRegistration],
@@ -355,14 +364,16 @@ pub fn launch_deferred(
     registry: &mut registry::Registry,
 ) -> Reconciled
 {
-    launch_defs(
+    let reconciled = launch_defs(
         deferred.defs.get(deferred.from..).unwrap_or_default(),
         deferred.actuator.and_then(|a| a.checked_sub(deferred.from)),
         pending,
         table,
         ctx,
         registry,
-    )
+    );
+    report_orphans(pending);
+    reconciled
 }
 
 /// Route each of `defs`, in order, to the bind-only or launch path
@@ -850,22 +861,23 @@ pub fn release_unsupervised(pending: &mut [PendingRegistration], reason: &str)
 }
 
 /// Log every entry in `pending` that was never matched by a `.svc`
-/// definition and release its caps. Per the reconciliation
+/// definition and release its caps, once every recipe of the reconciliation
+/// has launched. Per the reconciliation
 /// contract these are hard errors but non-fatal — svcmgr keeps
 /// running for the services that did resolve cleanly. Releasing the
 /// caps here avoids leaking a slot per orphaned registration
-/// over svcmgr's lifetime.
-fn report_orphans(pending: &[PendingRegistration])
+/// over svcmgr's lifetime. Each reported entry is marked consumed, so no
+/// later match binds the caps released here and no later report releases
+/// them again.
+fn report_orphans(pending: &mut [PendingRegistration])
 {
-    for slot in pending
+    for slot in pending.iter_mut().filter(|p| !p.consumed)
     {
-        if !slot.consumed
-        {
-            crate::log!(
-                warn: "registered without definition: {}",
-                slot.name_str()
-            );
-            release_registration(slot);
-        }
+        crate::log!(
+            warn: "registered without definition: {}",
+            slot.name_str()
+        );
+        release_registration(slot);
+        slot.consumed = true;
     }
 }

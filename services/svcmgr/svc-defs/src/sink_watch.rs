@@ -122,6 +122,11 @@ pub enum KillLines
     Logged,
     /// Printed on the serial driver (`crate::emergency`).
     Printed,
+    /// Printed on the serial driver, and logged instead when no write of the
+    /// print reached a driver, so no byte of it can land beside init-logd's
+    /// (`crate::emergency`): the down lines of a kill at the owner step whose
+    /// destroy is not made or not answered ([`not_destroyed_lines`]).
+    PrintedElseLogged,
     /// Not written at the kill: the hang goes with the held lines of the
     /// death the kill routes (`crate::held_lines::HeldLines::hang`), which
     /// svcmgr writes where the log endpoint's receiver is known. Its down
@@ -169,16 +174,23 @@ pub const fn kill_lines(kind: Kind, reached: Reached) -> KillLines
 /// How svcmgr writes the down lines of a kill written as `kill` says when
 /// its destroy is not made or not answered, so that the log sink ends down
 /// with no death to route and no question to procmgr: as the kill's, and for
-/// [`KillLines::Held`], with no later delivery left, logged: init-logd
-/// takes them when it still serves, and they are dropped when a handover,
-/// this instance's or an earlier one's, released it.
+/// [`KillLines::Held`], with no later delivery left, printed, or logged when
+/// the print reaches no serial driver ([`KillLines::PrintedElseLogged`]).
+/// After the instance's owner bit a log call could go to an endpoint no one
+/// drains, since its handover may have released init-logd, and these are the
+/// last lines before a critical log sink's shutdown; the print lands beside
+/// init-logd's last lines only when the hang lies inside the handover
+/// (`docs/console-model.md` § Ownership across the boot lifecycle). With no
+/// driver to print on nothing can land beside them, and init-logd, when it
+/// still serves, writes the logged lines.
 #[must_use]
 pub const fn not_destroyed_lines(kill: KillLines) -> KillLines
 {
     match kill
     {
-        KillLines::Logged | KillLines::Held => KillLines::Logged,
-        KillLines::Printed => KillLines::Printed,
+        KillLines::Logged => KillLines::Logged,
+        KillLines::Printed | KillLines::PrintedElseLogged => KillLines::Printed,
+        KillLines::Held => KillLines::PrintedElseLogged,
     }
 }
 
@@ -1289,7 +1301,8 @@ mod tests
 
     // At the owner step the kill writes nothing. An answered destroy routes a
     // death whose held lines open with the hang; one not made or not answered
-    // ends the log sink down with its down lines written at once.
+    // ends the log sink down with its down lines printed at once, or logged
+    // when the print reaches no serial driver.
     #[test]
     fn a_hang_at_the_owner_step_goes_with_the_held_lines_or_the_down_lines()
     {
@@ -1315,7 +1328,7 @@ mod tests
             let first = held.restarted("logd", 1).next();
             assert!(matches!(first, Some(Line::Hung(HungLine { hang: h, .. })) if h == hang));
 
-            assert_eq!(not_destroyed_lines(kill), KillLines::Logged);
+            assert_eq!(not_destroyed_lines(kill), KillLines::PrintedElseLogged);
         }
         assert_eq!(not_destroyed_lines(KillLines::Logged), KillLines::Logged);
         assert_eq!(not_destroyed_lines(KillLines::Printed), KillLines::Printed);

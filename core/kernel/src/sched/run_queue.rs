@@ -4848,11 +4848,13 @@ mod tests
             usize::try_from(seed >> 33).unwrap_or(0) % bound
         };
         let mut clock_now = 0u64;
-        // Each dispatch names the thread it took current and records no level,
+        // Each dispatch names the thread it took current with no dispatch flip,
         // as `schedule()` leaves it between the release of the CPU's lock and
-        // its dispatch flip, where another CPU's tail link can land: the level
-        // stays an RT one, which counts no quantum, so a due point counts the
-        // running thread only through what its dequeue recorded.
+        // its flip, where another CPU's tail link can land: the level is the
+        // one the dequeue recorded under the lock, so a due point counts the
+        // running thread only through that record. The RT level set here, which
+        // counts no quantum, stands only for the links before the first
+        // dispatch.
         let idle = fair_tcb(1);
         sched.set_idle(idle);
         sched.set_current(idle);

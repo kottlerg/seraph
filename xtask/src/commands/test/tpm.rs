@@ -38,7 +38,7 @@ use crate::socket_dir::SocketDir;
 use crate::util::{require_tool, step};
 
 /// The TPM driver's line once its first `READ` is answered with bytes.
-const READ_MARKER: &str = "first READ answered:";
+const READ_MARKER: &str = "first READ answered, bytes=";
 
 /// entropyd's line once the kernel accepts its first contribution
 /// (`services/entropyd`); the TPM is the class's only member, ordinal 0.
@@ -58,8 +58,8 @@ const fn interface_marker(interface: TpmInterface) -> &'static str
 {
     match interface
     {
-        TpmInterface::Fifo => "FIFO interface (interface id",
-        TpmInterface::Crb => "CRB interface (interface id",
+        TpmInterface::Fifo => "FIFO interface found, id=",
+        TpmInterface::Crb => "CRB interface found, id=",
     }
 }
 

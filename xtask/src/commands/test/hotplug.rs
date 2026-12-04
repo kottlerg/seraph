@@ -252,7 +252,7 @@ const DISK_DIRECTORY_MARKER: &str = "virtio-blk: boot tier not granted from the 
 /// § Display names). Kept in sync with
 /// `services/drivers/virtio/blk/src/main.rs`.
 const DISK_READY_LABEL: &str = "[virtio-blk";
-const DISK_READY_TEXT: &str = "] ready, entering service loop";
+const DISK_READY_TEXT: &str = "] ready";
 
 /// Whether `line` is a virtio-blk driver's ready line, under the label of
 /// any instance of its name.
@@ -273,7 +273,7 @@ fn disk_ready(line: &str) -> bool
             Some(_) => return false,
             None => rest,
         };
-        rest.starts_with(DISK_READY_TEXT)
+        rest.trim_end() == DISK_READY_TEXT
     })
 }
 
@@ -1051,7 +1051,7 @@ mod tests
     #[test]
     fn the_ready_line_of_any_instance_of_the_disk_driver_is_read()
     {
-        let ready = "] ready, entering service loop";
+        let ready = "] ready";
         assert!(disk_ready(&format!("[    1.0] INFO   [virtio-blk{ready}")));
         assert!(disk_ready(&format!(
             "[    1.0] INFO   [virtio-blk#2{ready}"
@@ -1066,6 +1066,7 @@ mod tests
             "[    1.0] INFO   [virtio-blkx{ready}"
         )));
         assert!(!disk_ready("[    1.0] INFO   [virtio-blk] serving"));
+        assert!(!disk_ready("[    1.0] INFO   [virtio-blk] ready queue full"));
     }
 
     // Defect caught: the copy's step read as a pass when vfsd took the

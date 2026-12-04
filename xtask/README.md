@@ -1135,7 +1135,7 @@ interface), each backed by an `swtpm` emulator the case starts on a fresh state 
 under `target/xtask/tpm/`, so each boot meets a TPM no firmware or earlier boot has used. A TPM
 launch leaves `virtio-rng-pci` out, so the TPM driver is the `hwrng` class's only member, and
 OVMF's own RDRAND-backed `EFI_RNG_PROTOCOL` answers the bootloader's draw. Each boot passes on the
-TPM driver's line naming the interface it found, its `first READ answered:` line, and
+TPM driver's line naming the interface it found, its `first READ answered` line, and
 entropyd's `entropy contribution accepted:` line naming `hwrng ordinal 0`, which can then only
 be the TPM's.
 
@@ -1584,9 +1584,9 @@ have. It boots the current sysroot headless, with two empty `pcie-root-port`s
    (`iommu_platform=on`) with no MSI-X vectors (`vectors=0`), and passes once devmgr logs `[devmgr]
    virtio-blk: binds PCI`, `virtio-blk: boot tier not granted from the drivers directory` (the
    drivers directory's copy, at the auxiliary tier) and `[devmgr] virtio-blk: Wired interrupt, 1
-   vector(s)` (the line of the disk's `INTx` pin) and the driver logs `ready, entering service
-   loop` under a label of its name, `[virtio-blk#2]` as a later instance than the boot disk's
-   driver ([services/logd/docs/sinks.md](../services/logd/docs/sinks.md) § Display names).
+   vector(s)` (the line of the disk's `INTx` pin) and the driver logs `ready` under a label of its
+   name, `[virtio-blk#2]` as a later instance than the boot disk's driver
+   ([services/logd/docs/sinks.md](../services/logd/docs/sinks.md) § Display names).
 
 Then two storage boots on the split-data layout, under native control, with the disk-mode recipe
 (`hotplug-check-disk.svc`) staged alone:

@@ -681,7 +681,7 @@ fn isr_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
 /// Handle incoming IPC requests on the service endpoint.
 fn service_loop(service_ep: u64, ipc_buf: *mut u64, rt: &mut BlkRuntime) -> !
 {
-    std::os::seraph::log!("ready, entering service loop");
+    std::os::seraph::log!("ready");
     let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
     let mut reply = Reply::new();
     loop

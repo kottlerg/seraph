@@ -1518,7 +1518,7 @@ per hotplug control, and then makes a disk leave and arrive again and a second d
    `INTx` pin: on x86_64 the one acpid's PIC-model `_PRT` routes, on riscv64 the one the
    firmware's static routes give, as
    [services/devmgr/docs/pci-enumeration.md](../services/devmgr/docs/pci-enumeration.md)
-   § Per-Device Capability Creation says), and the driver's `ready, entering service loop`
+   § Per-Device Capability Creation says), and the driver's `ready`
    line: the disk is bound from the drivers directory's virtio-blk at the auxiliary tier, as every
    device unbound after the boot pass is, on the wired line the firmware never programmed into it
    ([services/devmgr/docs/hotplug.md](../services/devmgr/docs/hotplug.md#binding) § Binding).
@@ -1569,10 +1569,10 @@ riscv64 `virt` machine does not decode) boots the default boot set twice, each t
 backed by an `swtpm` emulator the command starts on a fresh state directory:
 
 1. Boot with QEMU's `tpm-tis` device, the FIFO interface, and wait for the TPM driver's
-   `FIFO interface` line, its `first READ answered:` line, and entropyd's
+   `FIFO interface found` line, its `first READ answered` line, and entropyd's
    `entropy contribution accepted:` line naming `hwrng ordinal 0`.
 2. Boot again with `tpm-crb`, the CRB interface, and wait for the same lines with
-   `CRB interface` in place of the first.
+   `CRB interface found` in place of the first.
 
 A TPM launch leaves `virtio-rng-pci` out, so the TPM driver is the `hwrng` class's only member, and
 the contribution entropyd names can only be the TPM's. Each boot exercises the bootloader's `TPM2`

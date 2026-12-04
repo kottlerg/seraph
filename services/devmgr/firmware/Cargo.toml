@@ -32,5 +32,10 @@ svc-grammar = { path = "../../../shared/svc-grammar" }
 # The `SYS_IRQ_REGISTER` mode bits a MADT override maps to.
 syscall-abi = { path = "../../../abi/syscall" }
 
+[dev-dependencies]
+# The bootloader's devicetree reader, whose APLIC domain numbering the host
+# tests check devmgr's against.
+boot-firmware = { path = "../../../core/boot/firmware" }
+
 [lints]
 workspace = true

@@ -322,6 +322,9 @@ fn enumerate_records(
     // the instance ordinals the registry serves counted, in segment, bus,
     // device, function order, then the platform records in firmware table
     // order.
+    // Before any device is bound: a function with no Interrupt Line takes its
+    // line from these routes on riscv64.
+    arch::current::read_intx_routes(&caps.firmware);
     let modules = decls::classify_modules(caps);
     let (platform_records, platform_grant) = platform::enumerate(caps, &modules.tables);
     let records = firmware::pci_records::PciRecords::new(devices)

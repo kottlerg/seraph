@@ -22,11 +22,11 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use free_pool::{
     ArenaLayout, Attachment, CHUNK_BYTES, ChargeError, Commit, CommitNeed, DEMAND_CHUNK_PAGES,
     DemandRegion, Evict, Fit, FrameDesc, FreeRun, Grant, Ledger, MAX_GRANT_RUNS, NO_MAX,
-    NO_REGION_ID, NODE_NULL, Node, NodeError, NodeHandle, NodeIdx, NodeSpec, PT_DONATION_PAGES,
-    PressureBits, PressureLevel, PressureState, RecheckBudget, RegionError, ResidentPath,
-    ResizeError, SealError, SelectError, Share, SlotStore, WordStore, ZERO_FRAME_SPAN, arena::Slot,
-    chunk::table_height, chunk_count, chunk_for, commit::grow_need, commit::regrow_need,
-    fault_window, leaf_windows, pending_from, region_grants, reserve_pages,
+    NO_REGION_ID, NODE_NULL, Node, NodeError, NodeHandle, NodeIdx, NodeSpec, PROCESS_SLOTS,
+    PT_DONATION_PAGES, PressureBits, PressureLevel, PressureState, RecheckBudget, RegionError,
+    ResidentPath, ResizeError, SUB_NODE_SLOTS, SealError, SelectError, Share, SlotStore, WordStore,
+    ZERO_FRAME_SPAN, arena::Slot, chunk::table_height, chunk_count, chunk_for, commit::grow_need,
+    commit::regrow_need, fault_window, leaf_windows, pending_from, region_grants, reserve_pages,
 };
 
 use free_pool::lock::{HoldTimes, Once, SpinRwLock, SpinWriteGuard, StripeGuard, Stripes};
@@ -314,7 +314,12 @@ struct MappedSlots
     layout: ArenaLayout,
 }
 
-impl SlotStore for MappedSlots
+// SAFETY: `slot_ptr` returns the slot's address in the arena window,
+// which `read` and `write` reach, or null outside the layout; slots are
+// 8-aligned and never straddle a page, and `arena_grow` maps each page
+// writable before the arena carves it, and the arena never gives a carved
+// page back.
+unsafe impl SlotStore for MappedSlots
 {
     unsafe fn read(&self, idx: NodeIdx) -> Slot
     {
@@ -353,6 +358,15 @@ impl SlotStore for MappedSlots
         };
         // SAFETY: as in `read`.
         unsafe { core::ptr::replace(va as *mut Slot, slot) }
+    }
+
+    unsafe fn slot_ptr(&self, idx: NodeIdx) -> *mut Slot
+    {
+        // A pointer to the slot's mapped bytes, as `read` reaches them; null
+        // outside the layout.
+        self.layout
+            .slot_va(idx)
+            .map_or(core::ptr::null_mut(), |va| va as *mut Slot)
     }
 }
 
@@ -534,12 +548,12 @@ impl Drop for Held
 fn lock_ledger() -> Held
 {
     let guard = LEDGER.write();
-    let held = Held {
+    let mut held = Held {
         guard,
         kind: HoldKind::Other,
         taken: hold_start(),
     };
-    begin_section();
+    begin_section(&mut held);
     held
 }
 
@@ -553,7 +567,7 @@ fn release_for<R>(held: &mut Held, f: impl FnOnce() -> R) -> R
     held.count_hold();
     let r = held.guard.unlocked(f);
     held.taken = hold_start();
-    begin_section();
+    begin_section(held);
     r
 }
 
@@ -741,7 +755,7 @@ fn admit_node(l: &mut MemLedger, node: NodeIdx, pages: u64) -> Result<(), Charge
         coalesce(l);
         l.admit_node(node, pages, 0, reserve)
     });
-    note_limit_check(node, if r.is_ok() { 0 } else { pages });
+    note_limit_check(l, node, if r.is_ok() { 0 } else { pages });
     r
 }
 
@@ -784,45 +798,26 @@ fn admissible(l: &mut MemLedger, rec: NodeIdx, want: u64) -> Result<u64, ChargeE
     r
 }
 
-/// The budget node whose chain the limit events of this section of a turn
-/// are checked on ([`NODE_NULL`] while the section has admitted nothing),
-/// and the most pages a charge to it was refused in the section
-/// ([`signal_limits`]). Written and read only under G, which orders every
-/// access, so each pair of accesses reads the pair one holder wrote.
-static LIMIT_NODE: AtomicU64 = AtomicU64::new(NODE_NULL);
-
-/// The refused pages of [`LIMIT_NODE`]'s check.
-static LIMIT_REFUSED: AtomicU64 = AtomicU64::new(0);
-
 /// Note an admission for the budget node of `rec`, of which `refused`
 /// pages were refused (`0` for an admission that passed), so the turn's
 /// end checks its chain for limit events. A refusal for want of free RAM
 /// rather than of a max signals no node: each node is checked against its
 /// own max ([`free_pool::budget::at_limit`]).
-fn note_admission(l: &MemLedger, rec: NodeIdx, refused: u64)
+fn note_admission(l: &mut MemLedger, rec: NodeIdx, refused: u64)
 {
     let Some(node) = l.record(rec).map(|r| r.budget)
     else
     {
         return;
     };
-    note_limit_check(node, refused);
+    note_limit_check(l, node, refused);
 }
 
-/// Mark the chain of the budget node `node` for this turn's limit check, with
-/// `refused` pages refused at it.
-fn note_limit_check(node: NodeIdx, refused: u64)
+/// Mark the chain of the budget node `node` for this section's limit check,
+/// with `refused` pages refused at it ([`SectionState::note_limit`]).
+fn note_limit_check(l: &mut MemLedger, node: NodeIdx, refused: u64)
 {
-    let refused = if LIMIT_NODE.load(Ordering::Relaxed) == node
-    {
-        LIMIT_REFUSED.load(Ordering::Relaxed).max(refused)
-    }
-    else
-    {
-        refused
-    };
-    LIMIT_NODE.store(node, Ordering::Relaxed);
-    LIMIT_REFUSED.store(refused, Ordering::Relaxed);
+    l.section.note_limit(node, refused);
 }
 
 /// Send the limit event of each node on the chain this section of a turn
@@ -833,14 +828,13 @@ fn note_limit_check(node: NodeIdx, refused: u64)
 /// to its max, a refused charge, and a max set at or below the usage each
 /// signal once. A send never blocks; one that fails (a cap the holder revoked)
 /// is dropped.
-fn signal_limits(l: &MemLedger)
+fn signal_limits(l: &mut MemLedger)
 {
-    let node = LIMIT_NODE.swap(NODE_NULL, Ordering::Relaxed);
-    if node == NODE_NULL
+    let Some((node, refused)) = l.section.take_limit_mark()
+    else
     {
         return;
-    }
-    let refused = LIMIT_REFUSED.load(Ordering::Relaxed);
+    };
     l.for_each_limit(node, refused, |cap, bits| {
         let _ = syscall::notification_send(cap, bits);
     });
@@ -908,19 +902,17 @@ fn unmapped(cap: u64, pages: u64) -> bool
     true
 }
 
-/// Whether this section of a turn has run its deferred recheck. A section is
-/// one hold of G ([`lock_ledger`], [`release_for`]): a turn's handling of
-/// its message, or a step of its tail after a reply was sent, or the top-up
-/// before a failed receive's retry. A handler's own recheck therefore comes
-/// first in its section, and the top-up before a failed receive's retry can
-/// recheck. Written and read only under G.
-static RECHECKED_THIS_SECTION: AtomicBool = AtomicBool::new(false);
-
-/// Start a section of a turn, when G is taken: its first
-/// [`recheck_deferred`] runs.
-fn begin_section()
+/// Start a section of a turn, when G is taken exclusive: its first
+/// [`recheck_deferred`] runs ([`SectionState::begin`]). A section is one
+/// exclusive hold of G ([`lock_ledger`], [`release_for`]): a turn's
+/// handling of its message, or a step of its tail after a reply was sent, or
+/// the top-up before a failed receive's retry. A handler's own recheck
+/// therefore comes first in its section, and the top-up before a failed
+/// receive's retry can recheck. A shared hold of G has no section state: a
+/// path that holds G shared keeps its own marks.
+fn begin_section(l: &mut MemLedger)
 {
-    RECHECKED_THIS_SECTION.store(false, Ordering::Relaxed);
+    l.section.begin();
 }
 
 /// Move the deferred runs that have become [`quiescent`] to the free pool:
@@ -932,7 +924,7 @@ fn begin_section()
 /// moved; the caller coalesces.
 fn recheck_deferred(l: &mut MemLedger) -> u64
 {
-    if RECHECKED_THIS_SECTION.swap(true, Ordering::Relaxed)
+    if !l.section.take_recheck()
     {
         return 0;
     }
@@ -2018,13 +2010,14 @@ fn handle_register_process(
         return;
     };
 
-    // The record, its caps, its budget node, the node's reclaim state and,
-    // with `REGISTER_NODE_HANDLE`, the node's handle state are arena nodes and
+    // The record, its caps, its budget node, the node's reclaim state and
+    // counters and, with `REGISTER_NODE_HANDLE`, the node's handle state are
+    // arena nodes and
     // the index grows with them, so the table refuses for want of room only
     // when the arena cannot grow: system RAM is exhausted.
     let want_handle = flags & memmgr_labels::REGISTER_NODE_HANDLE != 0;
     ensure_index(l);
-    if !ensure_slots(l, if want_handle { 5 } else { 4 })
+    if !ensure_slots(l, PROCESS_SLOTS.saturating_add(u64::from(want_handle)))
     {
         answer.set_status(memmgr_errors::TOO_MANY_PROCESSES);
         return;
@@ -2404,11 +2397,12 @@ fn handle_query_memory_usage(l: &mut MemLedger, req: &IpcMessage, answer: &mut A
         return;
     };
     let swapped = l.swapped_of(rec);
+    let counts = l.arena.counts(node.cells);
     let reply = IpcMessage::builder(memmgr_errors::SUCCESS)
-        .word(0, node.own)
+        .word(0, counts.own)
         .word(1, node.max)
-        .word(2, node.subtree)
-        .word(3, node.own.saturating_sub(swapped))
+        .word(2, counts.subtree)
+        .word(3, counts.own.saturating_sub(swapped))
         .word(4, swapped)
         .build();
     answer.set(reply);
@@ -4809,7 +4803,7 @@ fn handle_node_set_max(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer)
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
         return;
     };
-    note_limit_check(s.node, 0);
+    note_limit_check(l, s.node, 0);
     let reply = IpcMessage::builder(memmgr_errors::SUCCESS)
         .word(0, max)
         .build();
@@ -4892,7 +4886,7 @@ fn handle_create_sub_node(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answ
         return;
     };
     ensure_index(l);
-    if !ensure_slots(l, 3)
+    if !ensure_slots(l, SUB_NODE_SLOTS)
     {
         answer.set_status(memmgr_errors::QUOTA);
         return;
@@ -4963,10 +4957,11 @@ fn handle_node_query_usage(l: &mut MemLedger, req: &IpcMessage, answer: &mut Ans
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
         return;
     };
+    let counts = l.arena.counts(node.cells);
     let reply = IpcMessage::builder(memmgr_errors::SUCCESS)
-        .word(0, node.own)
+        .word(0, counts.own)
         .word(1, node.max)
-        .word(2, node.subtree)
+        .word(2, counts.subtree)
         .word(3, floor)
         .word(4, u64::from(weight))
         .word(5, resident)
@@ -5952,7 +5947,7 @@ impl Answer
         {
             self.flush(&mut held);
         }
-        signal_limits(&held);
+        signal_limits(&mut held);
         // G before the stripe: the reverse of the order they are taken in.
         drop(held);
         self.stripe = None;
@@ -6056,7 +6051,7 @@ fn hold_cspace_headroom(self_cspace: u64)
 {
     let mut held = lock_ledger();
     top_up_cspace(&mut held, self_cspace);
-    signal_limits(&held);
+    signal_limits(&mut held);
 }
 
 /// Whether memmgr's own `CSpace` `self_cspace` is below the headroom
@@ -6187,7 +6182,7 @@ fn insert_boot_records(l: &mut MemLedger, procmgr_badge: u64) -> bool
         .into_iter()
         .all(|badge| {
             ensure_index(l);
-            ensure_slots(l, 4) && l.insert_process(badge, NodeSpec::TOP_RESERVE).is_ok()
+            ensure_slots(l, PROCESS_SLOTS) && l.insert_process(badge, NodeSpec::TOP_RESERVE).is_ok()
         })
 }
 

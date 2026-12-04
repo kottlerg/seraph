@@ -49,8 +49,8 @@ pub use arena::{
     Share, SlotStore, ZERO_FRAME_SPAN, ZeroFrame,
 };
 pub use budget::{
-    BudgetNode, ChargeError, NO_MAX, NodeError, NodeSpec, SYSTEM_RESERVE_DIVISOR, growth_floor,
-    reserve_pages, restore_headroom,
+    BudgetCells, BudgetNode, ChargeError, Count, NO_MAX, NodeError, NodeSpec,
+    SYSTEM_RESERVE_DIVISOR, growth_floor, reserve_pages, restore_headroom,
 };
 pub use chunk::{COLD_SWEEPS, ChunkEntry, ChunkError, ChunkState, RECLAIM_IDLE_SWEEPS};
 pub use commit::{CommitNeed, PT_DONATION_PAGES, attach_promise};
@@ -62,8 +62,8 @@ pub use disk::{
 pub use fill::{FILL_CHUNKS, FillChunk, FillPath, fill_chunks, fill_path};
 pub use index::{BUCKETS_PER_PAGE, ProcessIndex, WordStore, key_of};
 pub use ledger::{
-    BackError, ClockHand, Commit, Finds, Ledger, Membership, RegionError, ResizeError,
-    SWEEP_SPAN_CHUNKS, SealError, SwapError, Victim,
+    BackError, ClockHand, Commit, Finds, Ledger, Membership, PROCESS_SLOTS, RegionError,
+    ResizeError, SUB_NODE_SLOTS, SWEEP_SPAN_CHUNKS, SealError, SectionState, SwapError, Victim,
 };
 pub use object_va::ObjectVa;
 pub use pool::{

@@ -391,7 +391,9 @@ the wired line that reads the ISR and acknowledges every delivery at once,
 a request in flight or not, as a driver on a shared line must
 ([driver-model.md](../../docs/driver-model.md) rule 5), and reads the ISR
 on a bounded timeout too, so an interrupt whose edge was lost is still
-seen; on an MSI-X vector it relays each delivery. The depth of 1 is the
+seen, and logs the line's first delivery once
+(`interrupt: first delivery on the wired line`, which the shared-line
+storage cell requires); on an MSI-X vector it relays each delivery. The depth of 1 is the
 design: the service loop receives one request, waits for its completion,
 and replies before it receives the next, so the virtqueue is sized to one
 three-descriptor chain (four descriptors, one ring page). A device whose

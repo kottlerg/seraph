@@ -280,7 +280,7 @@ fn disk_ready(line: &str) -> bool
 /// devmgr's line when it gives virtio-blk a wired line: after the hot-add
 /// of the disk, which has no MSI-X vectors ([`add_disk`]), the line its
 /// `INTx` pin is routed to (on `x86_64` by the `_PRT` acpid pushed, on
-/// riscv64 by the `virt` host's swizzle). Kept in sync with
+/// riscv64 by the firmware's static routes). Kept in sync with
 /// `services/devmgr/src/bind.rs`.
 const DISK_WIRED_MARKER: &str = "[devmgr] virtio-blk: Wired interrupt, 1 vector(s)";
 

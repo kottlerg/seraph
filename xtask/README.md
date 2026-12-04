@@ -3071,6 +3071,7 @@ cargo xtask capture-acpi --config <configuration> [--out DIR] [--timeout SECS]
 | `x86-rootport` | `-device pcie-root-port,id=rp0,chassis=1,addr=0x1c` |
 | `x86-rootport-native` | The `x86-rootport` root port and `-global ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off` |
 | `riscv64-rootport` | `-device pcie-root-port,id=rp0,chassis=1` |
+| `riscv64-numa2` | Nothing, at two NUMA nodes and 1024 MiB (`run --numa-nodes 2 --mem 1024`) |
 
 Needs no sysroot. The boot is a small one of the host launch rules (below). The command fails
 when no RSDP's walk succeeds, when two give different tables, and on a QMP error or a timeout:

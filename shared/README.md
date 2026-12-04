@@ -9,6 +9,7 @@ Utility crates shared across components, none of them a kernel/userspace ABI;
 | [`aml/`](aml/README.md) | ACPI Machine Language encodings, resource-template decoder, term parser, namespace and evaluator, host-tested over QEMU's tables |
 | [`bench/`](bench/README.md) | Benchmark counters, the hardware event counters (feature `pmu`), sample statistics, and the one result line every benchmark reports, with its parser; `no_std`, no allocation |
 | [`boot-policy/`](boot-policy/README.md) | Parser of the boot-time policy, `/config/boot/policy.conf`, shared by devmgr and xtask, `no_std`, no allocation |
+| [`byte-size/`](byte-size/README.md) | A byte count in the form a size takes in a log message, the largest binary unit that gives a whole number, for every log line that prints a size, `no_std`, no dependencies |
 | [`console-prefix/`](console-prefix/README.md) | The prefix of a console line in the system log's shape, `[sec.usfrac] LEVEL  [name] `, for its every writer and reader, `no_std`, no dependencies |
 | [`crash-report/`](crash-report/README.md) | Crash-report block emitter and parser, shared by crashd and xtask |
 | [`crypto/`](crypto/README.md) | In-OS crypto primitives — SHA-512 hashing, Ed25519 and ML-DSA-65 signature verification, Ed25519 and ML-DSA-65 key generation and signing for the host signer, and ChaCha20-Poly1305 AEAD, `no_std`, zero-dependency |

@@ -77,7 +77,7 @@ fn fixed_power_button(devmgr: &Devmgr, aspace: u64) -> bool
         .and_then(|view| with_table(aspace, &view, acpid::events::fixed_power_button))
         .flatten();
     fixed.unwrap_or_else(|| {
-        std::os::seraph::log!(warn: "the FADT could not be read; no fixed power button");
+        std::os::seraph::log!(warn: "the FADT could not be read");
         false
     })
 }
@@ -201,7 +201,7 @@ fn addresses(
             None =>
             {
                 std::os::seraph::log!(
-                    warn: "{}: a bridge above it reads no bus; its _PRT is not pushed",
+                    warn: "{}: a bridge above it reads no bus",
                     path(ns, p.node)
                 );
             }
@@ -223,7 +223,7 @@ fn load(devmgr: &Devmgr, aspace: u64) -> Option<(Namespace, usize)>
     let dsdt = devmgr.table(*b"DSDT", 0);
     if !dsdt.is_ok_and(|view| load_one(&mut ns, aspace, &view, "DSDT"))
     {
-        std::os::seraph::log!(error: "the DSDT could not be loaded; no AML runs");
+        std::os::seraph::log!(error: "the DSDT could not be loaded");
         return None;
     }
     let mut tables = 1usize;

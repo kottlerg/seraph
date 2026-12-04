@@ -352,7 +352,7 @@ impl Test<'_>
     fn drive(&mut self, rx: &mpsc::Receiver<String>) -> Result<()>
     {
         let start = Instant::now();
-        let attached = format!("{} ({INPUT_DRIVER})", debug_stub::ATTACHED_MARKER);
+        let attached = format!("{}{INPUT_DRIVER}", debug_stub::ATTACHED_MARKER);
         while self.round != Round::Passed
         {
             let remaining = TIMEOUT.saturating_sub(start.elapsed());

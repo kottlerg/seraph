@@ -52,7 +52,10 @@ pub enum Line<'a>
         service: &'a str, attempt: u32
     },
     /// The restart policy wants no restart for this death.
-    PolicyNoRestart,
+    PolicyNoRestart
+    {
+        service: &'a str
+    },
     /// The service has no binary path to restart from.
     NoPath
     {
@@ -102,7 +105,10 @@ impl Line<'_>
     {
         match self
         {
-            Self::Died { .. } | Self::ExitReason { .. } | Self::PolicyNoRestart => LEVEL_INFO,
+            Self::Died { .. } | Self::ExitReason { .. } | Self::PolicyNoRestart { .. } =>
+            {
+                LEVEL_INFO
+            }
             Self::Down { lost, .. } =>
             {
                 if *lost
@@ -131,7 +137,8 @@ impl Line<'_>
             | Self::GivenUp { .. }
             | Self::NotDestroyed { .. } => LEVEL_WARN,
             Self::Restarting { .. } => LEVEL_DEBUG,
-            Self::Unrecoverable { .. } | Self::NotOpen(_) | Self::Hung(_) => LEVEL_ERROR,
+            Self::Unrecoverable { .. } => LEVEL_ALERT,
+            Self::NotOpen(_) | Self::Hung(_) => LEVEL_ERROR,
         }
     }
 }
@@ -150,15 +157,14 @@ impl fmt::Display for Line<'_>
                 last_reason,
             } => write!(
                 f,
-                "{service} died during its bootstrap {count} time(s), last \
-                 exit_reason={last_reason:#018x}"
+                "{service} died in bootstrap, count={count} last_exit_reason={last_reason:#018x}"
             ),
             Self::Waited(line) => line.fmt(f),
             Self::Restarting { service, attempt } =>
             {
                 write!(f, "restarting {service}, attempt {attempt}")
             }
-            Self::PolicyNoRestart => f.write_str("restart policy says no restart"),
+            Self::PolicyNoRestart { service } => write!(f, "not restarted by policy: {service}"),
             Self::NoPath { service } => write!(f, "restart {service}: no vfs_path"),
             Self::BudgetSpent { service, .. } => write!(f, "restart budget spent: {service}"),
             Self::GivenUp { service } => write!(f, "restart of {service} given up: create failed"),
@@ -169,10 +175,7 @@ impl fmt::Display for Line<'_>
             }
             Self::Unrecoverable { service } =>
             {
-                write!(
-                    f,
-                    "critical service unrecoverable: {service}; initiating graceful shutdown"
-                )
+                write!(f, "critical service unrecoverable: {service}")
             }
             Self::Down { service, .. } => write!(f, "service down: {service}"),
             Self::NotOpen(line) => line.fmt(f),
@@ -229,7 +232,7 @@ impl Down
         let Service { name, critical } = service;
         match self
         {
-            Self::Policy => Line::PolicyNoRestart,
+            Self::Policy => Line::PolicyNoRestart { service: name },
             Self::NoPath => Line::NoPath { service: name },
             Self::BudgetSpent => Line::BudgetSpent {
                 service: name,
@@ -461,7 +464,7 @@ mod tests
                 (LEVEL_INFO, "  exit_reason=0x0000000000002000".to_owned()),
                 (
                     LEVEL_WARN,
-                    "logd died during its bootstrap 2 time(s), last exit_reason=0x0000000100000003"
+                    "logd died in bootstrap, count=2 last_exit_reason=0x0000000100000003"
                         .to_owned()
                 ),
                 (
@@ -501,8 +504,8 @@ mod tests
             [
                 (LEVEL_ALERT, "restart budget spent: logd".to_owned()),
                 (
-                    LEVEL_ERROR,
-                    "critical service unrecoverable: logd; initiating graceful shutdown".to_owned()
+                    LEVEL_ALERT,
+                    "critical service unrecoverable: logd".to_owned()
                 ),
             ]
         );
@@ -516,7 +519,7 @@ mod tests
         assert_eq!(
             tail(Down::Policy, false),
             [
-                (LEVEL_INFO, "restart policy says no restart".to_owned()),
+                (LEVEL_INFO, "not restarted by policy: logd".to_owned()),
                 (LEVEL_INFO, "service down: logd".to_owned()),
             ]
         );
@@ -535,8 +538,8 @@ mod tests
                     "restart of logd given up: create failed".to_owned()
                 ),
                 (
-                    LEVEL_ERROR,
-                    "critical service unrecoverable: logd; initiating graceful shutdown".to_owned()
+                    LEVEL_ALERT,
+                    "critical service unrecoverable: logd".to_owned()
                 ),
             ]
         );

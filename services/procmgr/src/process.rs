@@ -219,7 +219,7 @@ fn choose_child_layout() -> ProcessLayout
     let entropy = draw_layout_entropy();
     if entropy.is_none()
     {
-        std::os::seraph::log!(warn: "layout entropy draw failed; using default layout");
+        std::os::seraph::log!(warn: "layout entropy draw failed");
     }
     choose_process_layout(entropy.as_ref())
 }
@@ -242,7 +242,7 @@ fn choose_image_bias_or_default() -> u64
     {
         return process_layout::choose_image_bias(r);
     }
-    std::os::seraph::log!(warn: "image-bias entropy draw failed; using window base");
+    std::os::seraph::log!(warn: "image-bias entropy draw failed");
     process_layout::IMAGE_WINDOW.base
 }
 
@@ -988,7 +988,7 @@ pub fn settle_failed_argv_env(mms: MemmgrSendGuard, e: ArgvEnvCopyError)
     if e == ArgvEnvCopyError::StillMapped
     {
         std::os::seraph::log!(
-            warn: "argv/env copy left pages mapped; the child's memmgr record is withheld"
+            warn: "argv/env copy left pages mapped"
         );
         let _ = mms.disarm();
     }
@@ -1127,7 +1127,7 @@ impl Drop for CopyWindows
         self.unmap();
         if self.stuck
         {
-            std::os::seraph::log!(warn: "argv/env copy window unmap failed; its VA stays reserved");
+            std::os::seraph::log!(warn: "argv/env copy window unmap failed");
             return;
         }
         if let Some(src) = self.src.take()
@@ -2540,7 +2540,7 @@ fn bind_crash_endpoint(child_thread: u64, badge: u64)
 {
     if crate::crash::endpoint() != 0 && !bind_exception_class(child_thread, badge)
     {
-        std::os::seraph::log!(warn: "crash endpoint not bound; exceptions stay unbound");
+        std::os::seraph::log!(warn: "crash endpoint not bound");
     }
 }
 
@@ -2768,7 +2768,7 @@ pub fn restore_crash_bindings(table: &mut ProcessTable, badge: u64)
     }
     else
     {
-        std::os::seraph::log!(warn: "no heap for crash badges; threads without one keep their binding");
+        std::os::seraph::log!(warn: "no heap for crash badges");
     }
     for t in threads.iter_mut()
     {

@@ -236,12 +236,20 @@ pub fn main() -> ExitCode
         if drop > POOL_SLACK_BYTES
         {
             log!(
-                "FAIL pool drop {drop} > slack {POOL_SLACK_BYTES} (before {before}, after {after})"
+                "FAIL pool drop over slack, drop={} slack={} before={} after={}",
+                byte_size::ByteSize(drop),
+                byte_size::ByteSize(POOL_SLACK_BYTES),
+                byte_size::ByteSize(before),
+                byte_size::ByteSize(after)
             );
             println!("threadchurn: FAIL pool free dropped {drop} exceeds slack {POOL_SLACK_BYTES}");
             return ExitCode::from(1);
         }
-        log!("pool drop {drop} <= slack {POOL_SLACK_BYTES}");
+        log!(
+            "pool drop within slack, drop={} slack={}",
+            byte_size::ByteSize(drop),
+            byte_size::ByteSize(POOL_SLACK_BYTES)
+        );
     }
 
     log!("PASS growth {growth} <= slack {SLACK}");

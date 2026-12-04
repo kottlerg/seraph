@@ -51,7 +51,7 @@ const FIXTURE_MARKER: &str = "reboot fixture: requesting REBOOT";
 
 /// acpid's line before its `RESET_REG` write on `x86_64`. Kept in sync with
 /// `services/acpid/src/arch/x86_64/mod.rs`.
-const ACPID_RESET_MARKER: &str = "RESET: RESET_REG";
+const ACPID_RESET_MARKER: &str = "resetting, RESET_REG=";
 
 /// The `SHUTDOWN` event's reason for a guest reset under `-no-reboot`.
 const RESET_REASON: &str = "guest-reset";

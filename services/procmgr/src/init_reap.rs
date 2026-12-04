@@ -230,7 +230,7 @@ fn refuse(refusal: Refusal, caps: &[u64], reply: &mut Reply)
         CapDisposition::Keep =>
         {
             std::os::seraph::log!(
-                warn: "init-reap: refusing a round; {} caps left in procmgr",
+                warn: "init-reap: round refused, caps_left={}",
                 caps.len()
             );
         }
@@ -310,7 +310,7 @@ pub fn handle_register(
         refuse(Refusal::Invalid(CapDisposition::Keep), caps, reply);
         // SAFETY: ipc_buf is the worker's registered IPC buffer page.
         unsafe { reply.flush(service_ep, ipc_buf) };
-        std::os::seraph::log!(warn: "init-reap: thread_bind_notification failed; refusing handoff");
+        std::os::seraph::log!(warn: "init-reap: thread_bind_notification failed");
         return;
     }
     guard.open(InitReapState {
@@ -357,7 +357,7 @@ pub fn run_reap(memmgr_ep: u64, ipc_buf: *mut u64)
         DeathOutcome::Pending(remaining) =>
         {
             std::os::seraph::log!(
-                debug: "init-reap: an init thread exited; {} still running",
+                debug: "init-reap: init thread exited, running={}",
                 remaining
             );
         }

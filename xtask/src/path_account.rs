@@ -85,7 +85,7 @@ fn hex_after(line: &str, field: &str) -> Option<u64>
 /// named `init` (ktest, in the ktest harness), memmgr and procmgr, which init
 /// loads, and each process procmgr creates (`spawn image bias=0x.. (<name>)`).
 /// A process created without a name takes the name of the service svcmgr
-/// logged it was launching (`svcmgr: launching: <name>`) just before; one
+/// logged it was launching (`[svcmgr] launching <name>`) just before; one
 /// with neither has no placement, and its instructions are no image's.
 pub fn placements(lines: &[String], init: &str) -> Vec<Placement>
 {
@@ -115,7 +115,7 @@ pub fn placements(lines: &[String], init: &str) -> Vec<Placement>
         {
             named("procmgr", "bias=")
         }
-        else if let Some((_, service)) = line.split_once("svcmgr: launching: ")
+        else if let Some((_, service)) = line.split_once("[svcmgr] launching ")
         {
             launching = Some(service.trim().to_owned());
             None
@@ -912,10 +912,10 @@ fn		f	1
             "[0.350848] [procmgr] spawn image bias=0x34aeaa4000 (devmgr)",
             "[0.502772] [procmgr] spawn image bias=0x37036e3000 (/services/drivers/virtio-blk)",
             "[0.641718] [procmgr] spawn image bias=0x36c6f02000 (fatfs:/data)",
-            "[0.900000] [svcmgr] svcmgr: launching: acpid",
+            "[0.900000] [svcmgr] launching acpid",
             "[1.000000] [procmgr] spawn image bias=0x30c0dc6000 ()",
             "[1.050000] [procmgr] spawn image bias=0x30c0dc7000 ()",
-            "[1.060000] [svcmgr] svcmgr: launching: sessiond",
+            "[1.060000] [svcmgr] launching sessiond",
             "[1.070000] [procmgr] spawn image bias=0x30d55da000 (sessiond)",
             "[1.100000] [ubench] bench ubench.ipc_rt words=0 arch=riscv64",
         ]

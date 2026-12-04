@@ -581,7 +581,7 @@ fn parse_gpt(
     if let (GptCopy::Backup, Some(fault)) = (gpt.copy, gpt.primary_fault)
     {
         std::os::seraph::log!(
-            warn: "disk {ordinal}: GPT: primary invalid ({fault}); using the backup"
+            warn: "disk {ordinal}: GPT: primary invalid, {fault}"
         );
     }
     for entry in &gpt.scan.entries

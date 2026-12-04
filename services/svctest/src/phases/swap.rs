@@ -979,8 +979,9 @@ pub(super) fn main_to_disk(
         }
         assert!(
             start.elapsed() < bound,
-            "{phase}: {seen}: {main_on_disk} bytes of the main region on disk {bound:?} into \
-             CRITICAL, {want} awaited"
+            "{phase}: {seen}: {} of the main region on disk {bound:?} into \
+             CRITICAL, {want} awaited",
+            byte_size::ByteSize(main_on_disk)
         );
         std::thread::sleep(HOG_TICK);
         let _ = hog.fill_to_floor();
@@ -1619,10 +1620,10 @@ pub(super) fn await_swapped(hog: &mut Hog, fixture: &mut Fixture, want: u64)
         if swapped >= want && status.swapped > 0 && status.store > 0
         {
             std::os::seraph::log!(
-                "{PHASE}: fixture counts {:?}, swapped={} bytes store={} bytes reserve={} pages",
+                "{PHASE}: fixture counts {:?}, swapped={} store={} reserve={} pages",
                 line.trim(),
-                status.swapped,
-                status.store,
+                byte_size::ByteSize(status.swapped),
+                byte_size::ByteSize(status.store),
                 status.reserve_pages()
             );
             return;

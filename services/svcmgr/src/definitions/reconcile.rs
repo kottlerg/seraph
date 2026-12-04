@@ -222,9 +222,8 @@ pub fn reconcile_and_launch(
         Err(e) =>
         {
             server_death(pending)?;
-            // log-lint: allow(sender-name) the signing case `index` (xtask/src/commands/test/signing.rs)
             crate::log!(
-                warn: "svcmgr: {SERVICES_DIR}/index not read ({:?}); no recipe is read",
+                warn: "{SERVICES_DIR}/index not read, err={:?}",
                 e.kind()
             );
             // Still report pending-without-def errors so an index that is
@@ -247,7 +246,7 @@ pub fn reconcile_and_launch(
     {
         if !is_recipe_name(name)
         {
-            crate::log!(warn: "{SERVICES_DIR}/{name}: named by the index but not a recipe");
+            crate::log!(warn: "{SERVICES_DIR}/{name}: named by the index, not a recipe");
             continue;
         }
         if entries.try_reserve(1).is_err()
@@ -448,9 +447,8 @@ fn parse_recipes(
                 {
                     return Err(exit_reason);
                 }
-                // log-lint: allow(sender-name) the signing case `configuration` (xtask/src/commands/test/signing.rs)
                 crate::log!(
-                    warn: "svcmgr: {}/{filename}: named by the index, not read ({:?}); dropped",
+                    warn: "{}/{filename}: named by the index, not read, err={:?}",
                     dir.dir(),
                     e.kind()
                 );
@@ -541,8 +539,7 @@ fn handle_definition(
     }
 
     // Not registered by init → svcmgr launches it.
-    // log-lint: allow(sender-name) the shutdown case's LAUNCHING_MARKER (xtask/src/commands/test/shutdown/core_death.rs)
-    crate::log!("svcmgr: launching: {}", def.name);
+    crate::log!("launching {}", def.name);
 
     // Every launch is supervised, a `restart = never` one included, whose
     // death is observed and logged and never restarted (`handle_death`).
@@ -616,13 +613,11 @@ fn handle_definition(
 /// Log the death of a service launched from `def` before its bootstrap
 /// request. The line reaches the serial line through whichever logger serves
 /// the log endpoint: a dead log sink's first launch leaves init-logd serving
-/// it. The `shutdown` case's death boots match the line's `died during its
-/// bootstrap`.
+/// it. The `shutdown` case's death boots match the line's `died in bootstrap`.
 fn log_boot_death(def: &Definition, exit_reason: u64)
 {
-    // log-lint: allow(sender-name) the shutdown case's BOOT_DEATH_MARKER (xtask/src/commands/test/shutdown/core_death.rs)
     crate::log!(
-        warn: "svcmgr: {} died during its bootstrap (exit reason {exit_reason:#x})",
+        warn: "{} died in bootstrap, exit reason {exit_reason:#x}",
         def.name
     );
 }
@@ -866,9 +861,8 @@ fn report_orphans(pending: &[PendingRegistration])
     {
         if !slot.consumed
         {
-            // log-lint: allow(sender-name) the signing case `index` (xtask/src/commands/test/signing.rs)
             crate::log!(
-                warn: "svcmgr: registered without definition: {} (refusing to bind)",
+                warn: "registered without definition: {}",
                 slot.name_str()
             );
             release_registration(slot);

@@ -149,12 +149,13 @@ const DISK_MOUNTED_MARKER: &str =
 /// storage statement names is not on the disk it binds it to and a disk
 /// elsewhere carries it, up to the bound disk's location. Kept in sync with
 /// `resolve_role` in `services/vfsd/src/main.rs`.
-const ELSEWHERE_MARKER: &str = "/data: no partition named by the storage statement: not on ";
+const ELSEWHERE_MARKER: &str = "/data: no partition named by the storage statement, bound=";
 
 /// vfsd's line for `/data` once it took the partition the storage statement
 /// names, up to the block it starts at. Kept in sync with `resolve_role` in
 /// `services/vfsd/src/main.rs`.
-const NAMED_DATA_MARKER: &str = "[vfsd] /data: partition named by the storage statement at block ";
+const NAMED_DATA_MARKER: &str =
+    "[vfsd] /data: partition named by the storage statement, first_lba=";
 
 /// The id `device_add` gives the storage boot's copy of the data disk.
 const COPY_DISK_ID: &str = "hotplug-copy-disk";
@@ -169,10 +170,10 @@ const COPY_DISK_NODE: &str = "hotplug-copy-disk-node";
 /// in sync with `services/devmgr/src/hotplug.rs` and
 /// `services/devmgr/src/bind.rs`.
 const NATIVE_REMOVAL: [&str; 4] = [
-    "removing its functions (its attention button's abort window elapsed)",
+    "removing functions: its attention button's abort window elapsed",
     "driver withdrawn, its memory released",
-    "functions removed: 1, drivers withdrawn: 1,",
-    "powered off (empty)",
+    "removal done, functions=1 drivers_withdrawn=1 ",
+    "powered off, card=none",
 ];
 
 /// devmgr's lines of a removal the firmware asks for, in the order they must
@@ -180,26 +181,26 @@ const NATIVE_REMOVAL: [&str; 4] = [
 /// once its device is withdrawn, and the removal job ends. Kept in sync with
 /// `services/devmgr/src/hotplug.rs` and `services/devmgr/src/bind.rs`.
 const FIRMWARE_REMOVAL: [&str; 3] = [
-    "removing its functions (the firmware's eject request)",
+    "removing functions: firmware eject request",
     "driver withdrawn, its memory released",
-    "functions removed: 1, drivers withdrawn: 1,",
+    "removal done, functions=1 drivers_withdrawn=1 ",
 ];
 
 /// acpid's line once it ran the slot's `_EJ0` after devmgr's removal job.
 /// Kept in sync with `services/acpid/src/server.rs`.
-const EJECT_MARKER: &str = "ejected (_EJ0) once devmgr removed 1 functions";
+const EJECT_MARKER: &str = "ejected, functions=1";
 
 /// vfsd's line once it found a disk it holds removed. Kept in sync with
 /// `services/vfsd/src/watch.rs`.
-const VFSD_REMOVED_MARKER: &str = "removed; tearing down its mounts";
+const VFSD_REMOVED_MARKER: &str = "disk removed, ordinal=";
 
 /// vfsd's line once its root filesystem is lost. Kept in sync with
 /// `services/vfsd/src/watch.rs`.
-const ROOT_LOST_MARKER: &str = "ERROR  [vfsd] FATAL: root filesystem lost";
+const ROOT_LOST_MARKER: &str = "CRIT   [vfsd] FATAL: root filesystem lost";
 
 /// svcmgr's line once a critical service, here vfsd, died. Kept in sync
 /// with `services/svcmgr/src/restart.rs`.
-const SHUTDOWN_MARKER: &str = "critical service unrecoverable: vfsd; initiating graceful shutdown";
+const SHUTDOWN_MARKER: &str = "critical service unrecoverable: vfsd";
 
 /// The fixture's line when every check passed.
 const PASS_MARKER: &str = "[hotplug-check] PASS";
@@ -209,12 +210,12 @@ const FAIL_MARKER: &str = "[hotplug-check] FAIL";
 
 /// devmgr's line once it manages a slot. Kept in sync with
 /// `services/devmgr/src/hotplug.rs`.
-const MANAGED_MARKER: &str = "managed (native control by";
+const MANAGED_MARKER: &str = "managed, granted_by=";
 
 /// devmgr's line for a slot whose host bridge's `_OSC` withholds native
 /// control, which it leaves to the firmware. Kept in sync with
 /// `services/devmgr/src/hotplug.rs`.
-const FIRMWARE_MARKER: &str = "firmware hotplug: _OSC control";
+const FIRMWARE_MARKER: &str = "left to firmware, osc_control=";
 
 /// The id `device_add` gives the hot-added `edu`.
 const DEVICE_ID: &str = "hotplug-edu";
@@ -252,7 +253,7 @@ const DISK_DIRECTORY_MARKER: &str = "virtio-blk: boot tier not granted from the 
 /// § Display names). Kept in sync with
 /// `services/drivers/virtio/blk/src/main.rs`.
 const DISK_READY_LABEL: &str = "[virtio-blk";
-const DISK_READY_TEXT: &str = "] ready, entering service loop";
+const DISK_READY_TEXT: &str = "] ready";
 
 /// Whether `line` is a virtio-blk driver's ready line, under the label of
 /// any instance of its name.
@@ -273,7 +274,7 @@ fn disk_ready(line: &str) -> bool
             Some(_) => return false,
             None => rest,
         };
-        rest.starts_with(DISK_READY_TEXT)
+        rest.trim_end() == DISK_READY_TEXT
     })
 }
 
@@ -788,9 +789,8 @@ fn elsewhere_seen(line: &str, port: &str) -> Result<()>
     };
     let seen = rest
         .strip_prefix(port)
-        .and_then(|rest| rest.strip_prefix("; seen on disk "))
-        .and_then(|rest| rest.strip_suffix("; not taken"))
-        .and_then(|rest| rest.split_once(" at "));
+        .and_then(|rest| rest.strip_prefix(" seen_disk="))
+        .and_then(|rest| rest.split_once(" seen_location="));
     match seen
     {
         Some((_, at)) if at != port => Ok(()),
@@ -809,7 +809,7 @@ fn mounted_on(line: &str, port: &str) -> Result<(bool, bool)>
     }
     if line.contains(NAMED_DATA_MARKER)
     {
-        if !line.trim_end().ends_with(&format!(" at {port}"))
+        if !line.trim_end().ends_with(&format!(" location={port}"))
         {
             bail!("vfsd placed /data on another disk than the one at {port}: {line}");
         }
@@ -1014,6 +1014,21 @@ mod tests
 
     const PORT: &str = "PCI 0000:01:00.0";
 
+    // Defect caught: a root-lost marker whose level tag is not the one logd
+    // renders before vfsd's critical line, so the storage boot never reads
+    // the loss of its root and times out.
+    #[test]
+    fn the_root_lost_marker_carries_the_critical_tag()
+    {
+        let mut prefix = Vec::new();
+        logd_codec::prefix::write(0, ipc::stream_labels::LEVEL_CRITICAL, b"vfsd", 1, |b| {
+            prefix.push(b);
+        });
+        let prefix = String::from_utf8(prefix).unwrap();
+        let tagged = &prefix[prefix.find("] ").unwrap() + 2..];
+        assert!(ROOT_LOST_MARKER.starts_with(tagged), "{tagged:?}");
+    }
+
     // Defect caught: the case booted beside a staged harness, whose phase
     // failed at the root driver's stop and shut the system down before vfsd's
     // loss of its root was read, failing the case by the order of two tasks.
@@ -1037,7 +1052,7 @@ mod tests
     #[test]
     fn the_ready_line_of_any_instance_of_the_disk_driver_is_read()
     {
-        let ready = "] ready, entering service loop";
+        let ready = "] ready";
         assert!(disk_ready(&format!("[    1.0] INFO   [virtio-blk{ready}")));
         assert!(disk_ready(&format!(
             "[    1.0] INFO   [virtio-blk#2{ready}"
@@ -1052,6 +1067,9 @@ mod tests
             "[    1.0] INFO   [virtio-blkx{ready}"
         )));
         assert!(!disk_ready("[    1.0] INFO   [virtio-blk] serving"));
+        assert!(!disk_ready(
+            "[    1.0] INFO   [virtio-blk] ready queue full"
+        ));
     }
 
     // Defect caught: the copy's step read as a pass when vfsd took the
@@ -1061,16 +1079,16 @@ mod tests
     fn only_a_sighting_off_the_named_location_passes_the_copy_step()
     {
         elsewhere_seen(
-            "WARN   [vfsd] /data: no partition named by the storage statement: not on PCI \
-             0000:01:00.0; seen on disk 2 at PCI 0000:02:00.0; not taken",
+            "WARN   [vfsd] /data: no partition named by the storage statement, bound=PCI \
+             0000:01:00.0 seen_disk=2 seen_location=PCI 0000:02:00.0",
             PORT,
         )
         .unwrap();
         for line in [
-            "WARN   [vfsd] /data: no partition named by the storage statement: not on PCI \
-             0000:01:00.0; seen on disk 2 at PCI 0000:01:00.0; not taken",
-            "WARN   [vfsd] /data: no partition named by the storage statement: not on PCI \
-             0000:02:00.0; seen on disk 2 at PCI 0000:03:00.0; not taken",
+            "WARN   [vfsd] /data: no partition named by the storage statement, bound=PCI \
+             0000:01:00.0 seen_disk=2 seen_location=PCI 0000:01:00.0",
+            "WARN   [vfsd] /data: no partition named by the storage statement, bound=PCI \
+             0000:02:00.0 seen_disk=2 seen_location=PCI 0000:03:00.0",
             "[hotplug-check] MOUNTED /data on the re-added disk beside the copy of it",
             "[hotplug-check] FAIL: MOUNT at /data answered 0x7",
         ]
@@ -1086,8 +1104,8 @@ mod tests
     {
         assert_eq!(
             mounted_on(
-                "[vfsd] /data: partition named by the storage statement at block 2048 on disk 3 \
-                 at PCI 0000:01:00.0",
+                "[vfsd] /data: partition named by the storage statement, first_lba=2048 disk=3 \
+                 location=PCI 0000:01:00.0",
                 PORT
             )
             .unwrap(),
@@ -1098,8 +1116,8 @@ mod tests
             (false, true)
         );
         mounted_on(
-            "[vfsd] /data: partition named by the storage statement at block 2048 on disk 2 at \
-             PCI 0000:02:00.0",
+            "[vfsd] /data: partition named by the storage statement, first_lba=2048 disk=2 \
+             location=PCI 0000:02:00.0",
             PORT,
         )
         .unwrap_err();

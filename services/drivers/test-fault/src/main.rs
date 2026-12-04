@@ -151,8 +151,8 @@ fn touch(why: &str) -> Vec<u8>
 {
     let held = std::vec![0xA5u8; test_fault_labels::HOLD_BYTES];
     std::os::seraph::log!(
-        "holding {} MiB, role={}",
-        test_fault_labels::HOLD_BYTES >> 20,
+        "holding {}, role={}",
+        byte_size::ByteSize(test_fault_labels::HOLD_BYTES as u64),
         why
     );
     held

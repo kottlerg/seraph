@@ -358,7 +358,10 @@ fn init_device(transport: &PciTransport) -> Geometry
     let Some(geometry) = Geometry::new(capacity, blk_size)
     else
     {
-        std::os::seraph::log!(error: "unsupported logical block size {}", virtio_blk::Bytes(blk_size.unwrap_or(512)));
+        std::os::seraph::log!(
+            error: "unsupported logical block size {}",
+            byte_size::ByteSize(u64::from(blk_size.unwrap_or(512)))
+        );
         syscall::thread_exit();
     };
     geometry
@@ -681,7 +684,7 @@ fn isr_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
 /// Handle incoming IPC requests on the service endpoint.
 fn service_loop(service_ep: u64, ipc_buf: *mut u64, rt: &mut BlkRuntime) -> !
 {
-    std::os::seraph::log!("ready, entering service loop");
+    std::os::seraph::log!("ready");
     let mut guard = ipc::recv_guard::RecvGuard::new(recv_pool::log_recv_failure);
     let mut reply = Reply::new();
     loop
@@ -1750,7 +1753,7 @@ fn main() -> !
     std::os::seraph::log!(
         "disk: blocks={} block_size={}",
         geometry.capacity,
-        virtio_blk::Bytes(geometry.block_size)
+        byte_size::ByteSize(u64::from(geometry.block_size))
     );
 
     // Set up virtqueue and data buffer.

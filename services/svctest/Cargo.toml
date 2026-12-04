@@ -10,6 +10,8 @@ path = "src/main.rs"
 test = false
 
 [dependencies]
+# The form of a size in a log line.
+byte-size = { workspace = true }
 # `EventCounters`: the pmu_authority phase counts a loop through the event
 # columns a benchmark reports, with the copy svcmgr delivers.
 bench = { path = "../../shared/bench", features = ["pmu"] }

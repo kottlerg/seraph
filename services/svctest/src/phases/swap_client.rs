@@ -621,9 +621,9 @@ fn swap_client_phase(caps: &Caps)
     release_buffer(buf);
     let end = settle_resident(authority, PHASE, Some(&baseline));
     std::os::seraph::log!(
-        "memmgr_swap_client: sealed={} bytes chi_square={chi} unaccounted={} pages \
+        "memmgr_swap_client: sealed={} chi_square={chi} unaccounted={} pages \
          start_unaccounted={} pages",
-        sealed.len(),
+        byte_size::ByteSize(sealed.len() as u64),
         end / PAGE_SIZE,
         baseline.unaccounted / PAGE_SIZE
     );

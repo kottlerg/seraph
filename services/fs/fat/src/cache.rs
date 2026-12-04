@@ -1721,7 +1721,7 @@ pub unsafe fn block_call(cap: u64, msg: &IpcMessage, ipc_buf: *mut u64) -> Optio
     };
     if revoked(cap) || revoked(BLOCK_DEV.load(Ordering::Acquire))
     {
-        std::os::seraph::log!(error: "block device gone, err={err}; exiting");
+        std::os::seraph::log!(error: "block device gone, err={err}");
         DEVICE_GONE.store(true, Ordering::Release);
     }
     None

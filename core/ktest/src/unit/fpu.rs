@@ -241,7 +241,7 @@ pub fn preempt_isolation_cross_cpu(ctx: &TestContext) -> TestResult
         .map_err(|_| "system_info(CpuCount) for preempt_isolation_cross_cpu failed")?;
     if cpus < 2
     {
-        crate::log("ktest: fpu::preempt_isolation_cross_cpu SKIP (requires SMP)");
+        crate::log("fpu::preempt_isolation_cross_cpu SKIP (requires SMP)");
         return Ok(());
     }
 
@@ -419,7 +419,7 @@ pub fn migrate_round_trip(ctx: &TestContext) -> TestResult
         .map_err(|_| "system_info(CpuCount) for fpu::migrate_round_trip failed")?;
     if cpus < 2
     {
-        crate::log("ktest: fpu::migrate_round_trip SKIP (requires SMP)");
+        crate::log("fpu::migrate_round_trip SKIP (requires SMP)");
         return Ok(());
     }
     // Land the harness on CPU 1: the affinity-recheck branch of `schedule()`
@@ -652,7 +652,7 @@ fn child_outcome() -> TestResult
         _ =>
         {
             crate::log_u64(
-                "ktest: fpu::initial_state status after the division=",
+                "fpu::initial_state status after the division=",
                 DIVIDE_VALUE.load(Ordering::Relaxed),
             );
             Err("fpu::initial_state: an inexact division left a wrong status word")
@@ -669,7 +669,7 @@ fn control_words_hold(whose: &str, check: Result<(), (usize, u64)>) -> TestResul
     {
         return Ok(());
     };
-    crate::log("ktest: fpu::initial_state: a control word differs in the state of");
+    crate::log("fpu::initial_state: a control word differs in the state of");
     crate::log(whose);
     crate::log(
         crate::arch::fpu::STATE_WORDS
@@ -677,6 +677,6 @@ fn control_words_hold(whose: &str, check: Result<(), (usize, u64)>) -> TestResul
             .copied()
             .unwrap_or("an unnamed word"),
     );
-    crate::log_u64("ktest: fpu::initial_state value=", got);
+    crate::log_u64("fpu::initial_state value=", got);
     Err("fpu::initial_state: a control word does not hold its initial value")
 }

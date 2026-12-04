@@ -445,6 +445,13 @@ fn run_waves(
                 let (status, matched) = classify(exit_rc, hung, &log_text, &markers);
                 let status = shutdown_status(status, reason.as_deref());
                 let (status, matched) = checks.judge(status, matched, &log_text);
+                if matches!(status, Status::Pass)
+                {
+                    for note in checks.notes(&log_text)
+                    {
+                        eprintln!("run={run_id}: note: {note}");
+                    }
+                }
 
                 let outcome = RunOutcome {
                     run: run_id,
@@ -898,6 +905,20 @@ impl PassChecks
             }
         }
         (status, matched)
+    }
+
+    /// The notes a passing run's report carries from its `--whole-lines`
+    /// windows: one for each window that held the kernel's report of a
+    /// stalled log reader, naming it and the torn lines accepted after it.
+    fn notes(&self, log: &str) -> Vec<String>
+    {
+        self.whole_lines
+            .iter()
+            .filter_map(|tag| {
+                let note = crate::whole_lines::check_log(log, tag).ok()?.note()?;
+                Some(format!("--whole-lines {tag}: {note}"))
+            })
+            .collect()
     }
 }
 
@@ -1807,7 +1828,7 @@ mod tests
     #[test]
     fn kernel_exception_classifies_fail()
     {
-        let log = "[20.09] ktest: stress::concurrent_ipc starting\n\
+        let log = "[   20.090000] INFO   [ktest] stress::concurrent_ipc starting\n\
                    [   22.860000] EMERG  [kernel] KERNEL EXCEPTION: cpu=0 cause=#PF page fault (vec=14 err=0x10)\n\
                    [   22.860000] EMERG  [kernel]   rip=0x0000000000000000  cr2=0x0000000000000000\n\
                    [   22.860000] EMERG  [kernel] FATAL: unhandled kernel exception\n";
@@ -1865,7 +1886,7 @@ mod tests
     #[test]
     fn console_lost_after_the_handover_classifies_fail()
     {
-        let log = "[46.520887] INFO   [svcmgr] svcmgr: launching: svctest\n\
+        let log = "[46.520887] INFO   [svcmgr] launching svctest\n\
                    [46.540540] INFO   [init-logd] handover complete; init-logd thread exiting\n\
                    [   47.331494] WARN   [kernel] USERSPACE FAULT: tid=2589005658 cpu=0 cause=store/AMO page fault (scause=0xf)\n\
                    [   47.332085] WARN   [kernel]   sepc=0x0000003133369ef0  stval=0x0000000000000000\n";
@@ -2099,20 +2120,16 @@ mod tests
         let refusals = [
             "WARN   [svcmgr] parse /config/svcmgr/services/logd.svc: not UTF-8",
             "WARN   [svcmgr] parse /config/svcmgr/services/logd.svc: line 4: unknown key `sink`",
-            "WARN   [svcmgr] /config/svcmgr/services/logd.svc: its body is not the one the \
-             directory's index was signed with; refused",
-            "WARN   [svcmgr] svcmgr: /config/svcmgr/services/logd.svc: named by the index, not \
-             read (InvalidData); dropped",
-            "WARN   [svcmgr] svcmgr: /config/svcmgr/services/index not read (InvalidData); no \
-             recipe is read",
-            "WARN   [svcmgr] /config/svcmgr/services/stray.svc: not named by the directory's \
-             index; not read",
-            "WARN   [svcmgr] /config/svcmgr/services/notes: named by the index but not a recipe",
+            "WARN   [svcmgr] /config/svcmgr/services/logd.svc: body does not match the signed index",
+            "WARN   [svcmgr] /config/svcmgr/services/logd.svc: named by the index, not read, \
+             err=InvalidData",
+            "WARN   [svcmgr] /config/svcmgr/services/index not read, err=InvalidData",
+            "WARN   [svcmgr] /config/svcmgr/services/stray.svc: not named by the index",
+            "WARN   [svcmgr] /config/svcmgr/services/notes: named by the index, not a recipe",
             "WARN   [svcmgr] cannot list /config/svcmgr/services: NotFound",
-            "WARN   [svcmgr] /config/devmgr/classes/index not read (NotFound); no device class \
-             configured",
-            "WARN   [svcmgr] /config/devmgr/classes/rtc.class: named by the index, not read \
-             (InvalidData); class not configured",
+            "WARN   [svcmgr] /config/devmgr/classes/index not read, err=NotFound",
+            "WARN   [svcmgr] /config/devmgr/classes/rtc.class: named by the index, not read, \
+             err=InvalidData",
             "WARN   [svcmgr] parse /config/devmgr/classes/rtc.class: line 1: unknown key `verb`",
             "WARN   [svcmgr] /config/svcmgr/services/logd.svc: no memory to list",
             "WARN   [svcmgr] /config/svcmgr/services: no memory to parse 14 recipes",
@@ -2154,11 +2171,10 @@ mod tests
             "DEBUG  [svcmgr] scanning /config/svcmgr/services",
             "INFO   [svcmgr] parse /config/svcmgr/services/logd.svc: not UTF-8",
             "NOTICE [svcmgr] /config/devmgr/classes/rtc.class: class not configured",
-            "WARN   [devmgr] /config/devmgr/classes/rtc.class: named by the index, not read \
-             (InvalidData); class not configured",
-            "WARN   [devmgr] /services/drivers/tpm: not named by the directory's index; not read",
-            "WARN   [svcmgr] /config/svcmgr/tests/svctest.svc: not named by the directory's index; \
-             not read",
+            "WARN   [devmgr] /config/devmgr/classes/rtc.class: named by the index, not read, \
+             err=InvalidData",
+            "WARN   [devmgr] /services/drivers/tpm: not named by the index",
+            "WARN   [svcmgr] /config/svcmgr/tests/svctest.svc: not named by the index",
             "WARN   [svcmgr] /config/svcmgr/services-old/logd.svc: not read",
             "WARN   [svcmgr] seed cycle: pwrmgr launched before a provider it seeds from",
             "INFO   [kernel] /config/svcmgr/services/logd.svc",
@@ -2425,7 +2441,7 @@ mod tests
     fn qemu_sigsegv_no_marker_classifies_qemu_crash()
     {
         let markers = default_markers();
-        let log = "[0.12] INFO   [init] requesting procmgr to create vfsd (with caps)\n\
+        let log = "[0.12] INFO   [init] phase 1 bootstrap complete\n\
                    [0.13] INFO   [devmgr] devmgr: ECAM phys=0xe0000000 size=0x10000000 buses 0..=255\n";
         let (status, matched) = classify(RC_SIGSEGV, false, log, &markers);
         assert!(matches!(status, Status::QemuCrash(c) if c == RC_SIGSEGV));
@@ -2539,7 +2555,7 @@ mod tests
         };
         assert_eq!(saved_log_name(&saved), "riscv64-65cpu-2.log");
         let text = format!(
-            "[1.000000] ktest: starting\n{}\n",
+            "[    1.000000] INFO   [ktest] starting\n{}\n",
             trailer_line(&saved, &outcome)
         );
         let t = crate::timing::parse_log(&text).unwrap();

@@ -38,6 +38,8 @@ memmgr/
 │                               # worker, the store, restore
 │   ├── capture.rs              # CAPTURE_CHUNKS: a held target's regions described,
 │                               # their content written into procmgr's frames
+│   ├── chunk_space.rs          # A receive thread's chunk buffer and per-CPU
+│                               # chunk window, where it reads a chunk's source
 │   ├── object.rs               # OBJECT_READ, FILL_REGION, MARK_CHECKPOINT: an
 │                               # object's pages read, copied into the caller's
 │                               # regions, and its checkpoint mark
@@ -245,6 +247,7 @@ The remaining constants are tuning values that bound no capacity:
 | `ASPACE_TOPUP_PAGES`, `PT_FUND_ROUNDS` | 4 pages, 4 rounds | Page-table funding step, and retries per leaf-table window of a map, for memmgr's own maps and a demand fault's map into a process |
 | `MAX_LOAD` | 2 | Mean index chain length before a bucket split |
 | `ARENA_RETURN_RESERVE` | 1 slot | Arena slot kept for last-resort returns of a run to the pool |
+| `SLOT_CACHE_SLOTS`, `SLOT_CACHE_MARK` | 8 slots, 4 slots | A receive thread's cache of free arena slots, from which its demand faults record their runs first, holds at most 8, and its turn's tail refills it below 4 ([`docs/memory-pool.md`](docs/memory-pool.md) § Metadata Arena) |
 | `DEFERRED_RECHECK_BATCH` | 64 runs | Deferred runs one recheck checks; a run not pooled goes to the back |
 | `DEFERRED_RECHECK_WINDOWS` | 256 windows | Mapping-count windows one recheck spends; the run that crosses the budget is still read whole |
 | `PROCESS_INDEX_VA`..`PROCESS_INDEX_END` | 1 GiB | Bucket-array window; past it chains lengthen |

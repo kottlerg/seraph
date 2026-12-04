@@ -178,7 +178,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "stress::stop_park_race: system_info(CpuCount) failed")?;
     if cpus < 2
     {
-        crate::log("ktest: stress::stop_park_race SKIP (need 2+ CPUs)");
+        crate::log("stress::stop_park_race SKIP (need 2+ CPUs)");
         return Ok(());
     }
     thread_set_affinity(ctx.thread_cap, 0)
@@ -210,8 +210,8 @@ fn all_phases(ctx: &TestContext, server_cpu: u32) -> TestResult
         (
             Kind::Notification,
             KindLabels {
-                interrupted: "ktest: stress::stop_park_race notification interrupted=",
-                extra_rounds: "ktest: stress::stop_park_race notification extra_rounds=",
+                interrupted: "stress::stop_park_race notification interrupted=",
+                extra_rounds: "stress::stop_park_race notification extra_rounds=",
                 never_armed: "stress::stop_park_race: no stop cancelled a notification wait \
                               (never armed)",
             },
@@ -219,16 +219,16 @@ fn all_phases(ctx: &TestContext, server_cpu: u32) -> TestResult
         (
             Kind::Call,
             KindLabels {
-                interrupted: "ktest: stress::stop_park_race call interrupted=",
-                extra_rounds: "ktest: stress::stop_park_race call extra_rounds=",
+                interrupted: "stress::stop_park_race call interrupted=",
+                extra_rounds: "stress::stop_park_race call extra_rounds=",
                 never_armed: "stress::stop_park_race: no stop cancelled an IPC call (never armed)",
             },
         ),
         (
             Kind::Sleep,
             KindLabels {
-                interrupted: "ktest: stress::stop_park_race sleep interrupted=",
-                extra_rounds: "ktest: stress::stop_park_race sleep extra_rounds=",
+                interrupted: "stress::stop_park_race sleep interrupted=",
+                extra_rounds: "stress::stop_park_race sleep extra_rounds=",
                 never_armed: "stress::stop_park_race: no stop cancelled a sleep (never armed)",
             },
         ),

@@ -123,9 +123,9 @@ pub fn check_slots()
         let then = shadow.load(Ordering::Relaxed);
         if now != then
         {
-            crate::log_u64("ktest: BUG frame pool entry changed, index=", i as u64);
-            crate::log_u64("ktest: BUG frame pool entry value=", now);
-            crate::log_u64("ktest: BUG frame pool entry expected=", then);
+            crate::log_u64("BUG frame pool entry changed, index=", i as u64);
+            crate::log_u64("BUG frame pool entry value=", now);
+            crate::log_u64("BUG frame pool entry expected=", then);
             shadow.store(now, Ordering::Relaxed);
         }
     }
@@ -404,7 +404,7 @@ impl Drop for FrameGuard
             .is_some_and(|va| unsafe { syscall::mem_unmap(self.aspace_cap, va, 1) }.is_err());
         if unmap_failed
         {
-            crate::log("ktest: frame_pool: FrameGuard unmap failed; frame not returned");
+            crate::log("frame_pool: FrameGuard unmap failed; frame not returned");
             return;
         }
 

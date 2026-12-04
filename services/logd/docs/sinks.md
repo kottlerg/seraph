@@ -403,8 +403,8 @@ wall-clock display and the colour (#1493), and the instance numbers (#1492).*
 The default console line, the same on serial and the framebuffer:
 
 ```
-[    0.259459] INFO   [init] created memmgr kernel objects
-[    6.308457] WARN   [svcmgr] crasher-boot died during its bootstrap (exit reason 0x2000)
+[    0.259459] INFO   [init] memmgr started
+[    6.308457] WARN   [svcmgr] crasher-boot died in bootstrap, exit reason 0x2000
 [    6.401120] ERROR  [vfsd#2] mount of /data failed
 [  104.553210] CRIT   [kernel] page fault in kernel mode at 0xffff800000123456
 ```

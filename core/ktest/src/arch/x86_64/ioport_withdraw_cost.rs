@@ -117,7 +117,7 @@ pub fn withdraw_cost_ignores_kept_widths(ctx: &TestContext) -> TestResult
     let Some(wide) = super::io_port_cap()
     else
     {
-        crate::log("ktest: hw::ioport_withdraw_cost SKIP (no IoPort cap)");
+        crate::log("hw::ioport_withdraw_cost SKIP (no IoPort cap)");
         return Ok(());
     };
     // The copies' handles live in this frame and the threads in
@@ -174,7 +174,7 @@ fn compare_deletes(ctx: &TestContext, wide: u64, copies: &mut [Owned]) -> TestRe
         none_min = none_min.min(none);
     }
     crate::log_args(format_args!(
-        "ktest: hw::ioport_withdraw_cost bindings={bound} threads={THREADS} kept_cycles={} \
+        "hw::ioport_withdraw_cost bindings={bound} threads={THREADS} kept_cycles={} \
          kept_us={} none_cycles={} none_us={}",
         kept_min.0, kept_min.1, none_min.0, none_min.1
     ));

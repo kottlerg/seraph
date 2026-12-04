@@ -132,12 +132,14 @@ builds it.
 
 The log message lint reads the first string literal of each log call (`log!`, the kernel's
 `kprintln*!`, `dump_println!`, `dump_serial!` and `fatal`; init's `logging::log`, called bare
-in a file that imports or defines it, `log_hex`, whose prefix it reads, and `log_parts`, whose
-first part it reads when that is a literal; logd's `self_log`, `fatal` and `retain_own`, whose
-level argument it skips; and std's `__emit` and `__emit_at`, whose `format_args!` it reads),
-after the message's level keyword, and checks the properties of
-[docs/coding-standards.md](../docs/coding-standards.md#log-messages) § Log Messages that the
-literal shows by itself, each by its name:
+in a file that imports or defines it, `log_fmt`, whose `format_args!` it reads, and `log_parts`,
+whose first part it reads when that is a literal, each after its `LEVEL_*` constant, which gives
+the call its level; ktest's `crate::log`, called bare in the file that defines it, `log_u64` and
+`log_version`, whose prefix it reads, and `log_args`, whose `format_args!` it reads; logd's
+`self_log`, `fatal` and `retain_own`, whose level argument it skips; and std's `__emit` and
+`__emit_at`, whose `format_args!` it reads), after the message's level keyword, and checks the
+properties of [docs/coding-standards.md](../docs/coding-standards.md#log-messages) § Log Messages
+that the literal shows by itself, each by its name:
 
 | Property | A message breaks it when it |
 |---|---|
@@ -318,7 +320,7 @@ The launch options, the same in both modes:
 | `--arch` | Target architecture (default: `x86_64`) |
 | `--cpus` | Number of vCPUs to expose to the guest (default: `4`; bounded by `1..=8192`, `boot_protocol::MAX_CPUS`, the boot protocol's CPU ceiling) |
 | `--threads-per-core` | Logical CPUs per core in the guest's topology (default: `1`; must divide `--cpus`). Above 1 the launch passes `-smp <cpus>,threads=<n>`, and QEMU derives the cores from it. On x86_64 the guest's `CPUID` leaf 0BH reports the SMT level under TCG and KVM alike, so `2` boots SMT sibling pairs, which the kernel's placement spreads threads across ([core/kernel/docs/scheduler.md](../core/kernel/docs/scheduler.md) § SMT Awareness); ktest's `integration::smt_siblings` logs the cores it finds. On riscv64 the kernel takes each hart as a core of its own whatever the topology says |
-| `--numa-nodes` | NUMA nodes in the guest's machine (default: `1`, which passes no `-numa`; bounded by `1..=256`, `boot_protocol::MAX_NUMA_NODES`). Must divide `--cpus` into whole cores of `--threads-per-core` and `--mem` into whole MiB. Above 1 each node is a socket (`-smp` `sockets=<n>`) with an equal, contiguous share of the vCPUs and the memory, and every pair of nodes is 21 apart, not 20, the distance the kernel takes when the firmware gives none, so a boot's reported distances show that the firmware's were read. The firmware's tables (the ACPI SRAT and SLIT, and the device tree's `numa-node-id` and `distance-map`) name the nodes, which the kernel reports. A multi-node ktest boot runs at `--mem 1024`: ktest's retype cases need about 280 MiB in the largest RAM cap, and at the default 512 MiB split over two nodes the cut at the node boundary leaves each RAM cap under 256 MiB. After `cargo xtask mkdisk --harness ktest`, `cargo xtask run --arch <a> --runs 1 --timeout <s> --cpus 4 --numa-nodes 2 --mem 1024 --require 'ktest: numa nodes=2 cpu_nodes=2 ram_nodes=2 remote=21'` boots it and checks ktest's `integration::numa_topology` line |
+| `--numa-nodes` | NUMA nodes in the guest's machine (default: `1`, which passes no `-numa`; bounded by `1..=256`, `boot_protocol::MAX_NUMA_NODES`). Must divide `--cpus` into whole cores of `--threads-per-core` and `--mem` into whole MiB. Above 1 each node is a socket (`-smp` `sockets=<n>`) with an equal, contiguous share of the vCPUs and the memory, and every pair of nodes is 21 apart, not 20, the distance the kernel takes when the firmware gives none, so a boot's reported distances show that the firmware's were read. The firmware's tables (the ACPI SRAT and SLIT, and the device tree's `numa-node-id` and `distance-map`) name the nodes, which the kernel reports. A multi-node ktest boot runs at `--mem 1024`: ktest's retype cases need about 280 MiB in the largest RAM cap, and at the default 512 MiB split over two nodes the cut at the node boundary leaves each RAM cap under 256 MiB. After `cargo xtask mkdisk --harness ktest`, `cargo xtask run --arch <a> --runs 1 --timeout <s> --cpus 4 --numa-nodes 2 --mem 1024 --require '\[ktest\] numa nodes=2 cpu_nodes=2 ram_nodes=2 remote=21'` boots it and checks ktest's `integration::numa_topology` line |
 | `--mem` | Guest memory size in MiB (default: `512`) |
 | `--riscv-mmu` | Guest RISC-V paging-mode ceiling (default: `sv48`; riscv64 only, ignored on x86_64). Sets the QEMU `svNN` CPU properties, which cap the `satp` modes the CPU implements (and the DTB `mmu-type` QEMU authors); the bootloader takes the DTB `mmu-type` as the candidate (Sv57 when the firmware publishes no DTB, as under EDK2) and confirms it with a `satp` write-probe that falls back to the next-narrower mode ([core/boot/docs/page-tables.md](../core/boot/docs/page-tables.md) § Mode negotiation), and the kernel recovers the active mode from `satp`, per [docs/memory-model.md](../docs/memory-model.md) § RISC-V (Sv39 / Sv48 / Sv57). The default pins `sv48` because QEMU ≥ 8.0 otherwise defaults the rv64 CPU to `sv57` |
 | `--riscv-zkr` | Whether the guest RISC-V CPU implements the Zkr entropy source (default: `on`; riscv64 only, ignored on x86_64). Appends `zkr=on` or `zkr=off` to the QEMU `-cpu` model. With it, OpenSBI grants S-mode the `seed` CSR and the kernel's pool seeds from it beside the firmware boot seed (`entropy: seeded from hardware RNG`); `off` boots the path without the source, where the kernel's probe of the CSR traps and the pool seeds from the boot seed and jitter ([core/kernel/docs/entropy.md](../core/kernel/docs/entropy.md) § Sources and graceful degradation). Runs with `off` are manual ([docs/testing.md](../docs/testing.md#coverage-tiers) § Coverage tiers) |
@@ -340,7 +342,7 @@ The interactive boot's own options, which `--runs` refuses:
 
 | Option | Description |
 |---|---|
-| `--gdb` | Start QEMU with a GDB server on localhost:1234; QEMU pauses at startup. Userspace binaries are PIE with a per-spawn randomized base (ASLR, #39; see [docs/userspace-memory-model.md](../docs/userspace-memory-model.md) § Image Placement): take the bias from the creator's log line (procmgr `spawn image bias=0x… (<argv0>)`, init `init: <svc> image bias=0x…`, kernel `init: PIE bias=0x…`) and load symbols with `add-symbol-file symbols/<file> -o <bias>`, `<file>` being the store file `symbols/manifest` lists for the image's install path: the installed image is stripped and carries no symbols ([docs/build-system.md](../docs/build-system.md#symbols-store) § Symbols Store) |
+| `--gdb` | Start QEMU with a GDB server on localhost:1234; QEMU pauses at startup. Userspace binaries are PIE with a per-spawn randomized base (ASLR, #39; see [docs/userspace-memory-model.md](../docs/userspace-memory-model.md) § Image Placement): take the bias from the creator's log line (procmgr `spawn image bias=0x… (<argv0>)`, init `[init] <svc> image bias=0x…`, kernel `init: PIE bias=0x…`) and load symbols with `add-symbol-file symbols/<file> -o <bias>`, `<file>` being the store file `symbols/manifest` lists for the image's install path: the installed image is stripped and carries no symbols ([docs/build-system.md](../docs/build-system.md#symbols-store) § Symbols Store) |
 | `--verbose` | Show all serial output; by default output is filtered until `[--------] boot:` appears |
 
 **x86-64** selects an acceleration backend per host: KVM on Linux,
@@ -491,7 +493,7 @@ boots ktest, which runs no svcmgr to launch the stub.
 | `--fail-also` | (none) | A further regex marking a failed run, matched beside `--fail` rather than in its place, so the default's markers still apply: a log matching either is `FAIL`, at `--fail`'s precedence and with its `--fail-grace-secs` kill. The framebuffer device cell passes `'framebuffer case skipped'`, so a boot in which svctest's framebuffer case skips fails |
 | `--require` | (none) | A regex a line of the log must match for the run to pass; repeatable, each must match a line. A run whose `--pass` matched but whose log has no line matching one of them is `FAIL`, its reason naming the pattern |
 | `--crash-reports` | (none) | Check the crash service's report blocks in each passing run's log: every block must be complete and hold the fields its kind, thread, and status require, read with `shared/crash-report`, the crate crashd emits them with ([services/crashd/docs/block-format.md](../services/crashd/docs/block-format.md)). `reports` also requires one `vm` and one `exception` block of the `crashme` fixture's main thread and one `exception` block of a `spawned` thread (its `worker` mode), found through the badge logd's `reclaim:` line names it by, each complete, its walk starting at its instruction pointer, matched by the kernel's `handler declined, reason=0x<id>` line, and carrying the stack pointer the kernel's `USERSPACE FAULT` register dump of that line's thread prints, so the block read the thread the kernel killed; the `vm` block's `addr` must also be the faulting address that dump prints (`cr2` on x86_64, `stval` on riscv64). `none` requires no block at all. A run whose check fails is `FAIL`, its reason the check's; a `QEMU-CRASH` run is not checked. CI's svctest boot passes `reports`, its `crash-endpoint` svctest boot and its usertest boot `none`; the model is in [docs/testing.md](../docs/testing.md) § Crash reports |
-| `--whole-lines` | (none) | Check the console in each passing run's log between the lines `<TAG> begin` and `<TAG> end ...`: every line there is one console line, and each sender's numbered lines arrive whole, in order, none missing. Repeatable: each tag's window is checked. A run whose check fails is `FAIL`, its reason the check's, naming the tag; a `QEMU-CRASH` run is not checked. CI's svctest boot passes `--whole-lines whole-lines --whole-lines serial-burst --whole-lines log-flood`, the tags svctest's `console_whole_lines`, `serial_transmit` and `logd_flood` phases log ([services/svctest/README.md](../services/svctest/README.md); the console is in [docs/console-model.md](../docs/console-model.md)) |
+| `--whole-lines` | (none) | Check the console in each passing run's log between the lines `<TAG> begin` and `<TAG> end ...`: every line there is one console line, and each sender's numbered lines arrive whole, in order, none missing, except in a stall span: from the kernel's `klog: reader stalled` report to its `klog: reader attached again` record, a line that is not one console line is torn and accepted, and each sender's numbers may skip, and the end line's counts exceed the lines seen, by no more lines than the span's torn lines hold ([docs/testing.md](../docs/testing.md#console-whole-lines) § Console whole lines). Repeatable: each tag's window is checked. A run whose check fails is `FAIL`, its reason the check's, naming the tag; a passing run whose window a stall span reached prints a `note:` line naming it; a `QEMU-CRASH` run is not checked. CI's svctest boot passes `--whole-lines whole-lines --whole-lines serial-burst --whole-lines log-flood`, the tags svctest's `console_whole_lines`, `serial_transmit` and `logd_flood` phases log ([services/svctest/README.md](../services/svctest/README.md); the console is in [docs/console-model.md](../docs/console-model.md)) |
 | `--fail-grace-secs` | `10` | After the first `--fail` match, the first death line of rule 2 below, or the first refusal line of rule 3, wait this many seconds (bounded by `--timeout`) before SIGKILL, so the trailing fault dump still lands in the log. A crashed run thus aborts ~grace seconds after the first match instead of idling to `--timeout` |
 | `--hold-on-hang` | off | On a hard-timeout `HANG` (no `--fail` match), do not kill QEMU: print the attach instructions and block until the instance is terminated externally, preserving the wedged guest for a debugger. Pair with `--debug-listen`. Requires `--parallel 1` |
 | `--ktest-only-ok` | off | Accept an image whose ktest a focused build made (`build --ktest-only`), as the image's pack recorded it in `sysroot/.image-harness`, whatever ktest a later build installed: without it `--runs` refuses such an image, since a focused boot validates nothing, and with it the default `--pass` is the focused run's marker. Refused for an image that boots no focused ktest |
@@ -1133,7 +1135,7 @@ interface), each backed by an `swtpm` emulator the case starts on a fresh state 
 under `target/xtask/tpm/`, so each boot meets a TPM no firmware or earlier boot has used. A TPM
 launch leaves `virtio-rng-pci` out, so the TPM driver is the `hwrng` class's only member, and
 OVMF's own RDRAND-backed `EFI_RNG_PROTOCOL` answers the bootloader's draw. Each boot passes on the
-TPM driver's line naming the interface it found, its `first READ answered:` line, and
+TPM driver's line naming the interface it found, its `first READ answered` line, and
 entropyd's `entropy contribution accepted:` line naming `hwrng ordinal 0`, which can then only
 be the TPM's.
 
@@ -1188,7 +1190,7 @@ the kernel's `zeroed, fresh` line and ktest's `boot count 0, previous record abs
 the kernel's `region kept, boot count 1` and ktest's `boot count 1, previous record found`. Then
 stages the `nopstore` knob, repacks the disk images in the layout they have, boots a second QEMU,
 and requires the bootloader's `switched off by the nopstore knob` line, the kernel's
-`pstore: no region` and ktest's `ktest: pstore: no region`; the knob is removed and the images
+`pstore: no region` and ktest's `[ktest] pstore: no region`; the knob is removed and the images
 packed again on every path. Each boot's serial log is saved under
 `target/xtask/test/pstore/<arch>/`, and a failure names the line that was missing or wrong.
 
@@ -1258,7 +1260,7 @@ images in the layout they have, and boots the current sysroot. The fixture sends
 QEMU runs with `-no-reboot`, so the reset ends it, and QMP's
 `SHUTDOWN` event names the cause. It then removes the recipe and repacks the images in that
 layout again, whatever the outcome. It passes when the fixture's `reboot fixture: requesting
-REBOOT` line appears, on `x86_64` acpid's `RESET: RESET_REG` line too, the `SHUTDOWN` event's
+REBOOT` line appears, on `x86_64` acpid's `resetting, RESET_REG=` line too, the `SHUTDOWN` event's
 reason is `guest-reset` (a power-off gives `guest-shutdown`), and QEMU exits on its own with
 success within 30 seconds of the event; [docs/testing.md](../docs/testing.md#reboot-shutdown-case)
 § Reboot says what each architecture's path is. The QMP socket is `reboot.qmp` in the case's
@@ -1269,8 +1271,8 @@ current sysroot, and waits up to five
 minutes for acpid's `events armed` line and the terminal's READY line. It then presses the ACPI
 power button with QMP `system_powerdown` and waits on the same connection for QMP's `SHUTDOWN`
 event. It passes when acpid's `power button pressed` line, pwrmgr's `power button: shutting down`
-line and acpid's `SLEEP(5): PM1a_CNT` line appear within a minute of the press, the `SHUTDOWN`
-event's reason is `guest-shutdown`, and QEMU exits on its own within 30 seconds;
+line and acpid's `sleep: entering S5, PM1a_CNT=` line appear within a minute of the press, the
+`SHUTDOWN` event's reason is `guest-shutdown`, and QEMU exits on its own within 30 seconds;
 [docs/testing.md](../docs/testing.md#power-button-shutdown-case) § Power button says what the
 press runs through. The QMP socket is `power-button.qmp` in the case's socket directory
 ([§ Cases](#cases)).
@@ -1333,13 +1335,13 @@ It passes when every answer of the exchange and of the restart round arrives as 
 `gdb-target` recipe (`services/fixtures/debugger --gdb-target`) from `config/svcmgr/tests/` and the
 stub's template from `config/svcmgr/debug/` naming it, as `run --debug-target gdb-target` does,
 repacks the disk images in the layout they have, boots the current sysroot once with the debug port
-attached (headless), and waits for the stub's `[gdbstub] attached; serving the debug port` line on
+attached (headless), and waits for the stub's `[gdbstub] attached to gdb-target` line on
 the serial stream. It then runs `gdb -nx -batch` against the port with the symbols store's file of
 the target binary's build id for symbols: the session lists the threads, single-steps from where the
 attach stopped the main thread, breaks on the target's tick function and continues to it, rewrites a
 variable and a register and reads each back, single-steps again, selects the second thread and reads
 its registers, and detaches; the case then waits up to 30 s for the stub's
-`[gdbstub] detached from gdb-target (crash bindings restored: ...)` line. A restart round follows:
+`[gdbstub] detached from gdb-target, crash_bindings_restored=...` line. A restart round follows:
 the case connects to the stub, which attaches to the target anew, kills the port's driver through
 QEMU's gdbstub as the transport boot does, waits for the stub's
 `[gdbstub] debug port driver at ordinal 1` line, and requires the session to go on on the same
@@ -1375,10 +1377,10 @@ ESP's or the sysroot's files (`disk::create_disk_image_substituting`):
 | `bundle-mixed` | the bundle's `/services/drivers/virtio-blk` entry validly signed (same roles and name) over its body with one byte appended, its index as it was | `SERAPH BOOT FATAL: bootstrap.bundle does not match its signed index: /services/drivers/virtio-blk: its body is not the one the index names` |
 | `policy-missing` | the bundle without its `/config/boot/policy.conf` entry, its index signed again without that line | `` SERAPH BOOT FATAL: bootstrap.bundle is malformed or missing: bundle missing `/config/boot/policy.conf` entry `` |
 | `revoked` | both ESP copies of the bootloader, built under the build's trust store with the signing key's id revoked | `SERAPH BOOT FATAL: signature verification refused: kernel: Failed(Revoked)` |
-| `rootfs` | `/services/timed` with a body byte flipped, `/services/pwrmgr` signed with the data role alone, `/services/crashd` signed by a key no anchor holds; the kernel and `/programs/terminal` each with a record of that key before their own; `/services/drivers/virtio-console` with a byte of its declaration note flipped and the drivers directory's `/services/drivers/virtio-blk` unsigned; `/services/drivers/index`, validly signed, not naming one driver whose device the launch does not attach (`tpm` on x86_64, `framebuffer` on riscv64) and naming a `removed` driver the directory lacks; the directory's copy of the IOMMU driver (`iommu-vtd` on x86_64, `iommu-riscv` on riscv64; bound from its boot module) validly signed over another body; on riscv64 also `/config/devmgr/platform/qemu-virt.platform` with a body byte flipped | procmgr's `signature verification refused: <path>: <refusal>` (`Failed(BodyHash)`, `Failed(Role)`, `Untrusted`) and svcmgr's `create: "<path>" refused: its signature did not verify` for each of the three, and `terminal: READY for injection`, and procmgr's `signature verification refused: /services/drivers/virtio-console: Failed(BodyHash)` and `signature verification refused: /services/drivers/virtio-blk: Parse(Magic)`, and devmgr's `/services/drivers/<tpm|framebuffer>: not named by the directory's index; not read`, `/services/drivers/removed: named by the index, not read (NotFound); not bound` and `/services/drivers/<iommu>: its body is not the one the directory's index was signed with; refused`; on riscv64 also procmgr's `signature verification refused: /config/devmgr/platform/qemu-virt.platform: Failed(BodyHash)` and devmgr's `platform table /config/devmgr/platform/qemu-virt.platform: procmgr's verified read refused it (InvalidData); passed over` and `no platform description table for this machine; no platform-table records` |
-| `configuration` | a bootloader built under the build's trust store with two more anchors, one trusted for every role but configuration and one for configuration alone; in `/config/svcmgr/services/`, `timed.svc` with a body byte flipped, `pwrmgr.svc` unsigned, `crashd.svc` signed by the first anchor's key, `oomd.svc` signed by the second's, which signs `/services/oomd` as a service too, `entropyd.svc` validly signed over a body other than the one the index holds, and an index, validly signed, that names a `removed.svc` the directory lacks and omits the `swapd.svc` it holds; `/config/devmgr/classes/rtc.class` with a body byte flipped | procmgr's `signature verification refused: <path>: <refusal>` for `timed.svc` (`Failed(BodyHash)`), `pwrmgr.svc` (`Parse(Magic)`), `crashd.svc` (`Failed(KeyUsage)`) and `rtc.class` (`Failed(BodyHash)`), each followed by svcmgr's `<path>: named by the index, not read (InvalidData); dropped` (for `rtc.class`, `...; class not configured`); procmgr's refusal of `/services/oomd` (`Failed(KeyUsage)`) and svcmgr's `create: "/services/oomd" refused: its signature did not verify`; svcmgr's `/config/svcmgr/services/entropyd.svc: its body is not the one the directory's index was signed with; refused`, followed by its `named by the index, not read (InvalidData); dropped`; `/config/svcmgr/services/removed.svc: named by the index, not read (NotFound); dropped`; `/config/svcmgr/services/swapd.svc: not named by the directory's index; not read`; and `terminal: READY for injection` |
+| `rootfs` | `/services/timed` with a body byte flipped, `/services/pwrmgr` signed with the data role alone, `/services/crashd` signed by a key no anchor holds; the kernel and `/programs/terminal` each with a record of that key before their own; `/services/drivers/virtio-console` with a byte of its declaration note flipped and the drivers directory's `/services/drivers/virtio-blk` unsigned; `/services/drivers/index`, validly signed, not naming one driver whose device the launch does not attach (`tpm` on x86_64, `framebuffer` on riscv64) and naming a `removed` driver the directory lacks; the directory's copy of the IOMMU driver (`iommu-vtd` on x86_64, `iommu-riscv` on riscv64; bound from its boot module) validly signed over another body; on riscv64 also `/config/devmgr/platform/qemu-virt.platform` with a body byte flipped | procmgr's `signature verification refused: <path>: <refusal>` (`Failed(BodyHash)`, `Failed(Role)`, `Untrusted`) and svcmgr's `create: "<path>" refused: its signature did not verify` for each of the three, and `terminal: READY for injection`, and procmgr's `signature verification refused: /services/drivers/virtio-console: Failed(BodyHash)` and `signature verification refused: /services/drivers/virtio-blk: Parse(Magic)`, and devmgr's `/services/drivers/<tpm|framebuffer>: not named by the index`, `/services/drivers/removed: named by the index, not read, err=NotFound` and `/services/drivers/<iommu>: body does not match the signed index`; on riscv64 also procmgr's `signature verification refused: /config/devmgr/platform/qemu-virt.platform: Failed(BodyHash)` and devmgr's `platform table /config/devmgr/platform/qemu-virt.platform: verified read refused, err=InvalidData` and `no platform description table` |
+| `configuration` | a bootloader built under the build's trust store with two more anchors, one trusted for every role but configuration and one for configuration alone; in `/config/svcmgr/services/`, `timed.svc` with a body byte flipped, `pwrmgr.svc` unsigned, `crashd.svc` signed by the first anchor's key, `oomd.svc` signed by the second's, which signs `/services/oomd` as a service too, `entropyd.svc` validly signed over a body other than the one the index holds, and an index, validly signed, that names a `removed.svc` the directory lacks and omits the `swapd.svc` it holds; `/config/devmgr/classes/rtc.class` with a body byte flipped | procmgr's `signature verification refused: <path>: <refusal>` for `timed.svc` (`Failed(BodyHash)`), `pwrmgr.svc` (`Parse(Magic)`), `crashd.svc` (`Failed(KeyUsage)`) and `rtc.class` (`Failed(BodyHash)`), each followed by svcmgr's `<path>: named by the index, not read, err=InvalidData`; procmgr's refusal of `/services/oomd` (`Failed(KeyUsage)`) and svcmgr's `create: "/services/oomd" refused: its signature did not verify`; svcmgr's `/config/svcmgr/services/entropyd.svc: body does not match the signed index`, followed by its `named by the index, not read, err=InvalidData`; `/config/svcmgr/services/removed.svc: named by the index, not read, err=NotFound`; `/config/svcmgr/services/swapd.svc: not named by the index`; and `terminal: READY for injection` |
 | `policy-key` | the `configuration` boot's bootloader; the bundle with its `/config/boot/policy.conf` entry signed in the configuration role by the key that bootloader's store trusts for every role but configuration | `SERAPH BOOT FATAL: signature verification refused: /config/boot/policy.conf: Failed(KeyUsage)` |
-| `index` | the indexes of `/config/svcmgr/services/`, `/config/devmgr/classes/` and `/services/drivers/` each with a body byte flipped | procmgr's `signature verification refused: <index path>: Failed(BodyHash)` for each, svcmgr's `<index path> not read (InvalidData); no recipe is read` and `<index path> not read (InvalidData); no device class configured`, devmgr's `/services/drivers/index not read (InvalidData); no driver of the directory is read`, and `svcmgr: registered without definition: ` |
+| `index` | the indexes of `/config/svcmgr/services/`, `/config/devmgr/classes/` and `/services/drivers/` each with a body byte flipped | procmgr's `signature verification refused: <index path>: Failed(BodyHash)` for each, svcmgr's `<index path> not read, err=InvalidData` for its two, devmgr's `/services/drivers/index not read, err=InvalidData`, and `registered without definition: ` |
 
 The untrusted key is a local identity generated for the run in a directory under the host's
 temporary directory, outside the work tree, and removed again. A boot passes once every owed line
@@ -1419,11 +1421,11 @@ build's key; and boots the current sysroot twice from images carrying it:
 
 | Boot | Machine | Owed lines |
 |---|---|---|
-| `absent` | no IOMMU (`--iommu absent`) | devmgr's `boot policy: dma-confinement = required`, its `no DMA-capable device is given a driver, as the boot policy sets dma-confinement = required`, a device's `<driver>: device <BDF> is confined by no IOMMU unit and the boot policy sets dma-confinement = required; not bound`, and vfsd's `no block device available` |
+| `absent` | no IOMMU (`--iommu absent`) | devmgr's `boot policy: dma-confinement = required`, its `DMA-capable devices not bound, dma-confinement=required`, a device's `<driver>: unconfined device not bound, dma-confinement=required device=<BDF>`, and vfsd's `no block device available` |
 | `attached` | the default, every `virtio-pci` device behind the IOMMU | devmgr's `boot policy: dma-confinement = required` and `terminal: READY for injection` |
 
-A boot is judged as the `signing` case judges one, with a line holding `the boot policy sets
-dma-confinement = required` a refusal: the `attached` boot fails on one. Each boot's deadline is
+A boot is judged as the `signing` case judges one, with a line holding
+`dma-confinement=required` a refusal: the `attached` boot fails on one. Each boot's deadline is
 six minutes. Every boot's serial log is saved as
 `target/xtask/test/dma-confinement/<arch>/<boot>.log`, and the images are packed again from the
 sysroot in the layout they had, with the recorded harness's bundle, whatever the outcome. The case
@@ -1565,13 +1567,13 @@ have. It boots the current sysroot headless, with two empty `pcie-root-port`s
 `-device pcie-root-port,id=hotplug-disk-port,chassis=2,slot=2,addr=0x1d`) and a QMP socket:
 
 1. on x86_64 only, under the machine's default, the firmware's ACPI PCI hotplug, whose `_OSC`
-   withholds native hotplug control: devmgr must log the slot `firmware hotplug: _OSC control`,
+   withholds native hotplug control: devmgr must log the slot `left to firmware, osc_control=`,
    and the cycle of step 2 runs with the firmware's removal: devmgr's removal lines on its eject
-   request, then acpid's `ejected (_EJ0) once devmgr removed 1 functions`;
+   request, then acpid's `ejected, functions=1`;
 2. under native control (on x86_64 with `-global
    ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off`, so `_OSC` grants it; on riscv64 the
    `qemu-virt.platform` key grants it once devmgr has read the table): once devmgr logs the slot
-   `managed (native control by` and the fixture logs `[hotplug-check] READY for the hot-added
+   `managed, granted_by=` and the fixture logs `[hotplug-check] READY for the hot-added
    device`, it hot-adds QEMU's `edu` device behind the first port (QMP `device_add`,
    `dma_mask=0xffffffff` as the test devices' `edu` has). Once the fixture logs `[hotplug-check]
    READY for the removal`, it removes the device (QMP `device_del`) and waits up to a minute for
@@ -1582,24 +1584,25 @@ have. It boots the current sysroot headless, with two empty `pcie-root-port`s
    (`iommu_platform=on`) with no MSI-X vectors (`vectors=0`), and passes once devmgr logs `[devmgr]
    virtio-blk: binds PCI`, `virtio-blk: boot tier not granted from the drivers directory` (the
    drivers directory's copy, at the auxiliary tier) and `[devmgr] virtio-blk: Wired interrupt, 1
-   vector(s)` (the line of the disk's `INTx` pin) and the driver logs `ready, entering service
-   loop` under a label of its name, `[virtio-blk#2]` as a later instance than the boot disk's
-   driver ([services/logd/docs/sinks.md](../services/logd/docs/sinks.md) § Display names).
+   vector(s)` (the line of the disk's `INTx` pin) and the driver logs `ready` under a label of its
+   name, `[virtio-blk#2]` as a later instance than the boot disk's driver
+   ([services/logd/docs/sinks.md](../services/logd/docs/sinks.md) § Display names).
 
 Then two storage boots on the split-data layout, under native control, with the disk-mode recipe
 (`hotplug-check-disk.svc`) staged alone:
 
 3. the data disk (`disk-data.img`) behind the first port from boot: the host removes it (QMP
-   `device_del`), requires devmgr's removal lines and vfsd's `disk N: removed; tearing down its
-   mounts`; it adds a raw block node over a copy of `disk-data.img` taken before the boot
+   `device_del`), requires devmgr's removal lines and vfsd's `disk removed, ordinal=N`; it adds a
+   raw block node over a copy of `disk-data.img` taken before the boot
    (`target/xtask/hotplug-copy-disk.img`, removed after the boot) and a `virtio-blk-pci` on it
    behind the second port, with the data disk's properties, and requires vfsd's `/data: no partition
-   named by the storage statement: not on` line naming the second port's location, with no mount
+   named by the storage statement, bound=` line, which names the bound disk's location, then the
+   copy's disk and location (`seen_disk=`, `seen_location=`, the second port's), with no mount
    before the data disk is back; it adds the data disk again (`device_add` of a `virtio-blk-pci` on
    the kept block node) and requires vfsd's line placing `/data`'s named partition on the disk at
    the first port's location and the fixture's `MOUNTED /data on the re-added disk beside the copy
    of it`; it then requires the fixture's `PASS`, vfsd's `FATAL: root filesystem lost`, svcmgr's
-   `critical service unrecoverable: vfsd; initiating graceful shutdown`, and QEMU's exit;
+   `critical service unrecoverable: vfsd`, and QEMU's exit;
 4. the boot disk behind the first port and the data disk at the second disk's slot, which the
    statement the images are repacked with for this boot names: the host removes
    the boot disk and requires the same last three.
@@ -1629,15 +1632,15 @@ host runs ([docs/testing.md](../docs/testing.md#coverage-tiers) § Coverage tier
 Check that vfsd gives each storage role to the boot disk or to the partition the storage statement
 names on the disk it binds it to, and none to another disk, on either arch. Boots the default boot
 set headless five times, each with a second disk (`virtio-blk-pci`, drive `hd1`), to the terminal's
-`terminal: READY for injection` line and swapd's `swap partition:` line, or its `no swap partition;
-swap stays in RAM` line in the boot that takes none, and reads vfsd's `boot controller:`, `boot
-disk:` and role lines (`root:`, `/esp:`, `/data:`, `swap:`, each naming its disk's location):
+`terminal: READY for injection` line and swapd's `swap partition:` line, or its `no swap partition`
+line in the boot that takes none, and reads vfsd's `boot controller:`, `boot
+disk found,` and role lines (`root:`, `/esp:`, `/data:`, `swap:`, each naming its disk's location):
 
 1. the images repacked in the split-data layout, `disk-data.img` on the second slot: the root and
    `/esp` on the boot disk, `/data` and swap named by the staged statement on the second disk;
 2. the same images, `disk-data.img` at slot `0x11`, a location the statement does not name: the
    root and `/esp` on the boot disk, `/data` and swap not taken, each with vfsd's `no partition
-   named by the storage statement: not on` line naming the disk it was seen on;
+   named by the storage statement, bound=` line naming the disk it was seen on;
 3. the single image, and a foreign disk (`target/xtask/storage-roles/foreign.img`, authored by
    `disk::create_foreign_image`) on the second slot whose four partitions carry priority `0xFFFF`
    under unique GUIDs of their own: every role on the boot disk;
@@ -2133,18 +2136,19 @@ cargo xtask ktest-timing --write-baseline FILE [--commit REV] LOG
 | `--min-secs` | `1.0` | Flag a row only when its time exceeds the expected time (`F` times the base, or the baseline's) by at least this many seconds |
 
 The times come from the stamps ktest prints ([core/ktest/README.md](../core/ktest/README.md)
-§ Test infrastructure): every line ktest logs opens with `[S.uuuuuu] `, the microseconds since
-the kernel's timer started, the stamp the kernel console prints too. A cell runs from its
-`ktest: RUN <name>` (Tier 1) or `ktest: <name> starting` (Tier 2, Tier S) line to its
-`ktest: PASS <name>` or `ktest: FAIL <name>` line; a cell whose log ends before its end line is
-`unfinished` and runs to the log's last stamp of any kind (a watchdog dump included), which locates
-a HANG. Kernel output can share a serial line with a ktest line, since ktest writes its stamp, its
-message, and the newline separately, and its UART writes take no lock the kernel console shares, so
-kernel output can also land inside a message: a ktest message ends where the next stamp begins, a
-`ktest: ` line whose stamp a kernel line took takes the latest stamp before it, and a cell whose end
-line the output broke up is `end-lost` when ktest goes on (a later cell, tier marker, or summary
+§ Test infrastructure): every line ktest logs opens with the console prefix
+`[    S.uuuuuu] INFO   [ktest] `, its stamp the microseconds since the kernel's timer started, as
+the kernel console's is, and the texts named here follow it. A cell runs from its `RUN <name>`
+(Tier 1) or `<name> starting` (Tier 2, Tier S) line to its `PASS <name>` or `FAIL <name>` line;
+a cell whose log ends before its end line is `unfinished` and runs to the log's last stamp of any
+kind (a watchdog dump included), which locates a HANG. Kernel output can share a serial line with
+a ktest line, since ktest writes its prefix, its message, and the newline separately, and its UART
+writes take no lock the kernel console shares, so kernel output can also land inside a message: a
+ktest message ends where the next stamp begins, a message a kernel line split from its prefix, onto
+the next line, takes the latest stamp before it, and a cell whose end line the output broke up is
+`end-lost` when ktest goes on (a later cell, tier marker, or summary
 follows; ktest runs its cells one at a time), its time running to that line, an upper bound. A tier
-runs from its `ktest: --- Tier <id>: ... ---` marker to the next marker or the `ktest: passed=`
+runs from its `--- Tier <id>: ... ---` marker to the next marker or the `passed=`
 summary. A name logged twice is matched by occurrence (`<name> #2`). The width is read from the
 kernel's `scheduler initialised, N CPUs` line and the architecture from its
 `Seraph kernel v<version> (<arch>)` banner, each else from the trailer, which also gives the host
@@ -2152,7 +2156,7 @@ wall time.
 
 A comparison table lists the tier rows first, then the cells sorted by their normalised ratio,
 highest first (cells missing from one side last, with a note), then three whole-run rows: the boot
-(kernel timer start to `ktest: starting`), ktest's span (`ktest: starting` to the log's last
+(kernel timer start to ktest's `starting` line), ktest's span (that line to the log's last
 stamp), and the host wall time (from the trailer; it also covers the firmware and the
 bootloader). The `FLAG` column comes first; the table ends with the count of flagged rows.
 
@@ -2233,7 +2237,7 @@ whose lines lack the count, then a
   windows to report, [shared/bench/README.md § Window rows](../shared/bench/README.md#window-rows)),
   when a gating measurement's CPU halted in its measured loop in any log, or a line of it lacks
   `idle_halts=`, whatever its verdict, since a window that idled counted host time, or when a
-  benchmark logged a `FAIL` line: ktest's `ktest: bench <name> FAIL`, or a userspace suite's
+  benchmark logged a `FAIL` line: ktest's `[ktest] bench <name> FAIL`, or a userspace suite's
   `[<suite>] bench <name> FAIL`. The halts of a measurement that does not gate are reported
   only.
 - **host.** Each measurement's band is its line in `BANDS`, a percentage of its baseline,
@@ -2457,7 +2461,7 @@ cargo xtask symbolize --log FILE [--symbols DIR]
 |---|---|---|
 | `--binary` | | The ELF image the addresses fall in: a sysroot binary, or its build output under `target/` |
 | `--kernel` | | Resolve against the sysroot's kernel image, `sysroot/esp/EFI/seraph/kernel` |
-| `--bias` | `0` | The image's load bias in hex: for a userspace process its creator's log line (procmgr `spawn image bias=0x… (<argv0>)`, init `init: <svc> image bias=0x…`, and, for init itself, the kernel's `init: PIE bias=0x…`), for the kernel the KASLR slide from its serial-only `kaslr: slide=` line (`0` in a boot authored with `mkdisk --knob nokaslr`) |
+| `--bias` | `0` | The image's load bias in hex: for a userspace process its creator's log line (procmgr `spawn image bias=0x… (<argv0>)`, init `[init] <svc> image bias=0x…`, and, for init itself, the kernel's `init: PIE bias=0x…`), for the kernel the KASLR slide from its serial-only `kaslr: slide=` line (`0` in a boot authored with `mkdisk --knob nokaslr`) |
 | `ADDR...` | (required without `--log`) | Runtime addresses, in hex (`0x` optional) |
 | `--log` | | A serial log: symbolize every crash-report block in it (below) instead of `ADDR...` |
 | `--symbols` | the build's `symbols/` | The symbols store to read in place of the build's, such as a release's symbols archive unpacked. With `--log`, the images are the store's own files named by its manifest, and the sysroot is not read |

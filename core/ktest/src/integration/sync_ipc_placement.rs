@@ -278,12 +278,12 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "sync_ipc_placement: system_info(CpuCount) failed")?;
     if cpus < 3
     {
-        crate::log("ktest: sync_ipc_placement SKIP (needs 3 CPUs)");
+        crate::log("sync_ipc_placement SKIP (needs 3 CPUs)");
         return Ok(());
     }
     if ctx.sched_control_cap == 0
     {
-        crate::log("ktest: sync_ipc_placement SKIP (no SchedControl cap in initial cap set)");
+        crate::log("sync_ipc_placement SKIP (no SchedControl cap in initial cap set)");
         return Ok(());
     }
     let result =
@@ -522,7 +522,7 @@ fn check(case: Case) -> TestResult
         if allowed && cpu != K && pulled == 0
         {
             crate::log_args(format_args!(
-                "ktest: sync_ipc_placement {}: a server placed on the caller's CPU ran on CPU {cpu}",
+                "sync_ipc_placement {}: a server placed on the caller's CPU ran on CPU {cpu}",
                 case.name
             ));
             return Err(
@@ -531,7 +531,7 @@ fn check(case: Case) -> TestResult
         }
     }
     crate::log_args(format_args!(
-        "ktest: sync_ipc_placement {}: rounds counted={counted} excluded={} on_caller_cpu={on_k}",
+        "sync_ipc_placement {}: rounds counted={counted} excluded={} on_caller_cpu={on_k}",
         case.name,
         ROUNDS.saturating_sub(counted)
     ));

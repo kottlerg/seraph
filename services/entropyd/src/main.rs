@@ -119,7 +119,10 @@ impl Log
     {
         if !self.accepted
         {
-            std::os::seraph::log!("{FIRST_LINE}: {bytes} bytes from hwrng ordinal {ordinal}");
+            std::os::seraph::log!(
+                "{FIRST_LINE}: {} from hwrng ordinal {ordinal}",
+                byte_size::ByteSize(bytes as u64)
+            );
             self.accepted = true;
         }
         self.failing.retain(|&o| o != ordinal);

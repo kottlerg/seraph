@@ -199,15 +199,12 @@ pub fn parse_run(text: &str) -> Result<RunLog>
     Ok(run)
 }
 
-/// The benchmark a `FAIL` line names, if `line` is one: ktest's
-/// `ktest: bench <name> FAIL (...)`, or a userspace suite's
-/// `[<suite>] bench <name> FAIL (...)`, the form a program's log line takes
-/// (services/ubench/README.md § Output).
+/// The benchmark a `FAIL` line names, if `line` is one:
+/// `[<suite>] bench <name> FAIL (...)`, the form a log line of ktest's or of a
+/// userspace suite takes (services/ubench/README.md § Output).
 fn failed_bench(line: &str) -> Option<&str>
 {
-    let (_, rest) = line
-        .split_once("ktest: bench ")
-        .or_else(|| line.split_once("] bench "))?;
+    let (_, rest) = line.split_once("] bench ")?;
     let (name, after) = rest.split_once(' ')?;
     after.starts_with("FAIL (").then_some(name)
 }
@@ -1212,7 +1209,7 @@ mod tests
     fn line(name: &str, cpus: u32, p50: u64) -> String
     {
         format!(
-            "[1.000000] ktest: bench ktest.{name} arch=riscv64 cpus={cpus} unit=insns n=8 \
+            "[    1.000000] INFO   [ktest] bench ktest.{name} arch=riscv64 cpus={cpus} unit=insns n=8 \
              min={p50} p50={p50} p90={p50} p99={p50} max={p50} idle_halts=0"
         )
     }
@@ -1266,10 +1263,10 @@ mod tests
             "on",
             &[
                 line("null_syscall_roundtrip", 1, 500),
-                "[2.0] ktest: bench ktest.ipc_round_trip words=6 arch=riscv64 cpus=1 unit=insns \
+                "[    2.000000] INFO   [ktest] bench ktest.ipc_round_trip words=6 arch=riscv64 cpus=1 unit=insns \
                  n=8 min=9 p50=9 p90=9 p99=9 max=9 harness_cpu=0"
                     .to_string(),
-                "[3.0] ktest: bench ktest.cap_info_lookup FAIL (result line: unit)".to_string(),
+                "[    3.000000] INFO   [ktest] bench ktest.cap_info_lookup FAIL (result line: unit)".to_string(),
             ],
         );
         assert_eq!(

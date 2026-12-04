@@ -112,7 +112,7 @@ pub fn run(ctx: &TestContext) -> TestResult
 {
     if ctx.sched_control_cap == 0
     {
-        crate::log("ktest: handoff_pair_progress SKIP (no SchedControl cap in initial cap set)");
+        crate::log("handoff_pair_progress SKIP (no SchedControl cap in initial cap set)");
         return Ok(());
     }
     STOP.store(false, Ordering::Release);
@@ -254,7 +254,7 @@ fn run_children(
     let elapsed_us = observed_at.wrapping_sub(started_at);
     let trips_when_ran = TRIPS_WHEN_LOW_RAN.load(Ordering::Acquire);
     crate::log_args(format_args!(
-        "ktest: handoff_pair_progress elapsed_us={elapsed_us} round_trips={}",
+        "handoff_pair_progress elapsed_us={elapsed_us} round_trips={}",
         trips_when_ran.saturating_sub(trips_at_start)
     ));
     if bits & LOW_BIT == 0

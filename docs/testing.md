@@ -113,8 +113,9 @@ boot can never print the full run's pass marker; a failing one ends `[ktest] SOM
   produces the `[<name>]` prefix automatically; the harness payload is just
   `"ALL TESTS PASSED"` or `"SOME TESTS FAILED"`.
 - For harnesses launched as the init replacement (`ktest`), logd is not
-  available; the harness writes the full bracketed line directly to the
-  serial port.
+  available; the harness writes its lines directly to the serial port, each
+  after the prefix the sinks give a line (`[<t>] INFO   [ktest] `,
+  `console_prefix::Prefix`), so its payload is the same bare text.
 
 `cargo xtask run --runs`, which every CI boot uses, passes a run on the pass marker of the harness
 the image boots, with that harness's name, never on the bare substring `ALL TESTS PASSED`, so a
@@ -902,14 +903,22 @@ lines between `whole-lines begin` and `whole-lines end senders=4 lines=N` for up
 `program-modes relrofault` fixture faults in a loop and `capexhaust` wedges its CSpace. The guest
 cannot read its own serial output, so `cargo xtask run --whole-lines <TAG>` checks a passing run's
 log: between `<TAG> begin` and `<TAG> end ...` every line is one console line and each sender's
-numbered lines arrive whole, in order, none missing. A run whose check fails is `FAIL`; a
-`QEMU-CRASH` run is not checked. svctest's `serial_transmit` phase, right after it, writes numbered
-lines to the serial driver itself between `serial-burst begin` and `serial-burst end senders=1
-lines=N` while the driver's transmitter is stopped, so their bytes wait in the driver's transmit
-ring until it is started again, and the same check reads them. svctest's `logd_flood` phase, before
-the `logd_sinks` phases, logs probe lines `log-flood t=0 n=<n> len=<len> <payload>` between
-`log-flood begin` and `log-flood end` while two processes flood logd, and the same check reads
-them. The svctest cell's CI boot passes
+numbered lines arrive whole, in order, none missing. One span is exempt: on a loaded host the
+kernel's log reader can stall, and from the kernel's report of the stall to its record of the
+reader's next attach the kernel writes its lines directly, where they can tear a userspace line
+([core/kernel/docs/kernel-log.md](../core/kernel/docs/kernel-log.md) § Readers). A line inside
+that span that is not one console line is torn and accepted, and a numbered line torn there counts
+as not seen: a sender's numbers may skip, and the end line's counts may exceed the lines seen, by
+no more than the span's torn lines hold, one each. A tear, a skip or a reorder anywhere else
+fails, as does a tear after a stall report with no record of the next attach. A passing run
+whose window a span reached says so in a `note:` line naming the span's log lines. A run whose
+check fails is `FAIL`; a `QEMU-CRASH` run is not checked. svctest's `serial_transmit` phase, right
+after it, writes numbered lines to the serial driver itself between `serial-burst begin` and
+`serial-burst end senders=1 lines=N` while the driver's transmitter is stopped, so their bytes wait
+in the driver's transmit ring until it is started again, and the same check reads them. svctest's
+`logd_flood` phase, before the `logd_sinks` phases, logs probe lines `log-flood t=0 n=<n> len=<len>
+<payload>` between `log-flood begin` and `log-flood end` while two processes flood logd, and the
+same check reads them. The svctest cell's CI boot passes
 `--whole-lines whole-lines --whole-lines serial-burst --whole-lines log-flood`
 ([docs/console-model.md](console-model.md);
 [xtask/README.md](../xtask/README.md#classified-boots---runs)). It also passes
@@ -959,7 +968,7 @@ ends in a power-off instead. `cargo xtask test shutdown --cause reboot [--arch]`
    disk images in the layout they have.
 2. Boot the current sysroot once with a QMP socket. The fixture logs
    `reboot fixture: requesting REBOOT` and sends pwrmgr `REBOOT`. On x86_64 pwrmgr has acpid write
-   the FADT's `RESET_VALUE` to its `RESET_REG` (acpid logs `RESET: RESET_REG`); on riscv64 it
+   the FADT's `RESET_VALUE` to its `RESET_REG` (acpid logs `resetting, RESET_REG=`); on riscv64 it
    makes the SBI system reset call (cold reboot).
 3. QEMU runs with `-no-reboot`, so the reset ends it. The test passes on the fixture's line, on
    x86_64 acpid's line, a QMP `SHUTDOWN` event whose reason is `guest-reset` (a power-off gives
@@ -982,7 +991,7 @@ hardware-reduced ACPI with no fixed power button) checks it host-side:
 2. Send QMP `system_powerdown`, which on q35 sets `PWRBTN_STS` in the PM1 event block and
    raises the SCI. acpid's event thread finds the press and logs `power button pressed`; pwrmgr,
    waiting in acpid's `WAIT_EVENT`, logs `power button: shutting down` and powers off through
-   acpid's `SLEEP(5)` (acpid logs `SLEEP(5): PM1a_CNT`).
+   acpid's `SLEEP(5)` (acpid logs `sleep: entering S5, PM1a_CNT=`).
 3. The test passes on the three lines, a QMP `SHUTDOWN` event whose reason is `guest-shutdown`, and
    QEMU's own exit.
 
@@ -1021,7 +1030,7 @@ the fault is terminal. Two routes reach the thread:
   window) spent and is permanent. The stub's
   lines reach the serial line through logd once logd has taken the log over from init, so a stub
   holding logd cannot log its attach: for logd the host connects once svcmgr's
-  `svcmgr: launching: logd` line has appeared, and the stub answers its first request once it
+  `launching logd` line has appeared, and the stub answers its first request once it
   holds logd.
 - **QEMU's own gdbstub**, for memmgr and procmgr, which init creates with raw syscalls, so no
   debugger can attach to them. Once the terminal's READY line and pwrmgr's `core-death power-off
@@ -1070,11 +1079,11 @@ Space](../services/devmgr/docs/pci-enumeration.md#ecam-configuration-space)):
    too), repack `disk.img`, write it to a boot device of the machine, and read the log on its
    serial line.
 2. Boot it. The log shows acpid's `SLEEP_CONTROL_REG: port ...` or `SLEEP_CONTROL_REG: memory ...`
-   line, its `QUERY_SLEEP(5): SLEEP_CONTROL_REG ...` line, and pwrmgr's
+   line, its `sleep: S5 query answered, register=SLEEP_CONTROL_REG.io ...` line, and pwrmgr's
    `core-death power-off armed`.
 3. svctest ends with `ALL TESTS PASSED` or, without the QEMU test devices, which no machine has,
    `SOME TESTS FAILED`; either way it sends `SHUTDOWN`. The log shows acpid's
-   `SLEEP(5): SLEEP_CONTROL_REG ...` line, and the machine powers off.
+   `sleep: entering S5, SLEEP_CONTROL_REG=...` line, and the machine powers off.
 
 The procedure passes when all three hold. The core-death write itself, pwrmgr's store to
 `SLEEP_CONTROL_REG`, is not run: no route kills a core member on real hardware, since no core
@@ -1293,7 +1302,7 @@ boot, whatever the first boot's outcome:
    `/config/svcmgr/tests/`, and the stub's template from `/config/svcmgr/debug/` naming it, into
    `/config/svcmgr/services/`, and repack the disk images in the layout they have.
 2. Boot the current sysroot once with the debug port, and wait for the stub's
-   `[gdbstub] attached; serving the debug port` line on the serial stream.
+   `[gdbstub] attached to gdb-target` line on the serial stream.
 3. Run `gdb -batch` against the port with the target's binary for symbols: list the threads,
    single-step from where the attach stopped the main thread, on text the target attaches shared
    from its binary's image object, break on the tick function and continue to it, read the pointer,
@@ -1303,8 +1312,8 @@ boot, whatever the first boot's outcome:
    after the first step, the breakpoint's stop, the rewritten counter and register, a step that
    moved the pointer, the second thread's registers, and GDB's `[Inferior 1 (Remote target)
    detached]`.
-4. Wait up to 30 s for the stub's `[gdbstub] detached from gdb-target (crash bindings restored:
-   true)` line: procmgr took the target's crash bindings back.
+4. Wait up to 30 s for the stub's `[gdbstub] detached from gdb-target, crash_bindings_restored=true`
+   line: procmgr took the target's crash bindings back.
 5. Restart the port's driver under the stub: connect again, `qSupported` (the stub attaches to
    the target anew), and kill the `virtio-console` driver through QEMU's gdbstub as
    the case's transport boot does, at the function the stub's reads reach; wait for the stub's
@@ -1489,8 +1498,8 @@ per hotplug control, and then makes a disk leave and arrive again and a second d
    native hotplug control, then under native control (QEMU's ACPI PCI hotplug off, so `_OSC`
    grants it); on riscv64 under native control alone, which the `qemu-virt.platform` key grants once
    devmgr has read the table from the root filesystem. Steps 3 to 7 run in each of these boots.
-3. Wait for devmgr's grant line for a slot, `firmware hotplug: _OSC control` under the
-   firmware's control and `managed (native control by` under native control (the other one fails
+3. Wait for devmgr's grant line for a slot, `left to firmware, osc_control=` under the
+   firmware's control and `managed, granted_by=` under native control (the other one fails
    the boot), and the fixture's `READY for the hot-added device` line.
 4. Hot-add QEMU's `edu` device behind the first port (QMP `device_add`), and wait for the fixture's
    `READY for the removal` line: it waits on the `test-dma` class's watch for the `test-dma` driver
@@ -1517,7 +1526,7 @@ per hotplug control, and then makes a disk leave and arrive again and a second d
    `INTx` pin: on x86_64 the one acpid's PIC-model `_PRT` routes, on riscv64 the one the
    firmware's static routes give, as
    [services/devmgr/docs/pci-enumeration.md](../services/devmgr/docs/pci-enumeration.md)
-   § Per-Device Capability Creation says), and the driver's `ready, entering service loop`
+   § Per-Device Capability Creation says), and the driver's `ready`
    line: the disk is bound from the drivers directory's virtio-blk at the auxiliary tier, as every
    device unbound after the boot pass is, on the wired line the firmware never programmed into it
    ([services/devmgr/docs/hotplug.md](../services/devmgr/docs/hotplug.md#binding) § Binding).
@@ -1531,7 +1540,7 @@ per hotplug control, and then makes a disk leave and arrive again and a second d
    startup, and the fixture holds a file open there and knows the root mount's driver by its name,
    `fatfs:/`.
 9. Remove the disk with its driver idle, and require devmgr's removal lines, vfsd's
-   `disk N: removed; tearing down its mounts` line, and the fixture's `TORN DOWN /data` line: the
+   `disk removed, ordinal=N` line, and the fixture's `TORN DOWN /data` line: the
    mount is gone, the disk marked removed, the open file stale. Hot-add a copy of
    `disk-data.img`, taken before the boot, behind the second port, and require vfsd's line that
    `/data`'s named partition is not on its disk and is seen on the disk at the second port's
@@ -1568,10 +1577,10 @@ riscv64 `virt` machine does not decode) boots the default boot set twice, each t
 backed by an `swtpm` emulator the command starts on a fresh state directory:
 
 1. Boot with QEMU's `tpm-tis` device, the FIFO interface, and wait for the TPM driver's
-   `FIFO interface` line, its `first READ answered:` line, and entropyd's
+   `FIFO interface found` line, its `first READ answered` line, and entropyd's
    `entropy contribution accepted:` line naming `hwrng ordinal 0`.
 2. Boot again with `tpm-crb`, the CRB interface, and wait for the same lines with
-   `CRB interface` in place of the first.
+   `CRB interface found` in place of the first.
 
 A TPM launch leaves `virtio-rng-pci` out, so the TPM driver is the `hwrng` class's only member, and
 the contribution entropyd names can only be the TPM's. Each boot exercises the bootloader's `TPM2`

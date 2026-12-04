@@ -96,7 +96,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "integration::stop_read_regs_remote: system_info(CpuCount) failed")?;
     if cpus < MIN_CPUS
     {
-        crate::log("ktest: integration::stop_read_regs_remote SKIP (need 2+ CPUs)");
+        crate::log("integration::stop_read_regs_remote SKIP (need 2+ CPUs)");
         return Ok(());
     }
     // The yield moves the controller onto its CPU now, not at its first
@@ -151,7 +151,7 @@ fn check_stack_use() -> TestResult
     if used > ChildStack::BYTES / 2
     {
         crate::log_u64(
-            "ktest: integration::stop_read_regs_remote stack_used=",
+            "integration::stop_read_regs_remote stack_used=",
             used as u64,
         );
         return Err(
@@ -174,10 +174,7 @@ fn rounds(child: &SpawnedChild) -> TestResult
             "integration::stop_read_regs_remote: the child did not progress before its stop",
         )?;
         thread_stop(child.th).map_err(|e| {
-            log_error(
-                "ktest: integration::stop_read_regs_remote thread_stop error=",
-                e,
-            );
+            log_error("integration::stop_read_regs_remote thread_stop error=", e);
             "integration::stop_read_regs_remote: thread_stop of the running child failed"
         })?;
         redirect(child, round)?;
@@ -198,7 +195,7 @@ fn redirect(child: &SpawnedChild, round: u32) -> TestResult
     let mut regs = [0u8; BUF];
     thread_read_regs(child.th, &mut regs[..BUF]).map_err(|e| {
         log_error(
-            "ktest: integration::stop_read_regs_remote thread_read_regs error=",
+            "integration::stop_read_regs_remote thread_read_regs error=",
             e,
         );
         "integration::stop_read_regs_remote: thread_read_regs refused the thread its stop \
@@ -211,7 +208,7 @@ fn redirect(child: &SpawnedChild, round: u32) -> TestResult
     );
     if !in_spin_code(ip)
     {
-        crate::log_u64("ktest: integration::stop_read_regs_remote saved ip=", ip);
+        crate::log_u64("integration::stop_read_regs_remote saved ip=", ip);
         return Err("integration::stop_read_regs_remote: the saved IP is outside the spin code");
     }
     ROUND.store(round, Ordering::Release);
@@ -227,16 +224,13 @@ fn redirect(child: &SpawnedChild, round: u32) -> TestResult
     // and a stack it owns.
     unsafe { thread_write_regs(child.th, &regs[..BUF]) }.map_err(|e| {
         log_error(
-            "ktest: integration::stop_read_regs_remote thread_write_regs error=",
+            "integration::stop_read_regs_remote thread_write_regs error=",
             e,
         );
         "integration::stop_read_regs_remote: thread_write_regs refused the stopped child"
     })?;
     thread_start(child.th).map_err(|e| {
-        log_error(
-            "ktest: integration::stop_read_regs_remote thread_start error=",
-            e,
-        );
+        log_error("integration::stop_read_regs_remote thread_start error=", e);
         "integration::stop_read_regs_remote: thread_start of the stopped child failed"
     })
 }

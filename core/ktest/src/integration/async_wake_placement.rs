@@ -138,7 +138,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "async_wake_placement: system_info(CpuCount) failed")?;
     if cpus < 2
     {
-        crate::log("ktest: async_wake_placement SKIP (needs 2 CPUs)");
+        crate::log("async_wake_placement SKIP (needs 2 CPUs)");
         return Ok(());
     }
     let home = u32::try_from(cpus.saturating_sub(1))
@@ -370,7 +370,7 @@ fn check(home: u32) -> TestResult
         if round == PULLED_ROUND && (cpu == home || pulls == 0)
         {
             crate::log_args(format_args!(
-                "ktest: async_wake_placement pull round woke unpulled cpu={cpu} wake_moves={moves} pulls={pulls}"
+                "async_wake_placement pull round woke unpulled cpu={cpu} wake_moves={moves} pulls={pulls}"
             ));
             return Err(
                 "async_wake_placement: no pull took the worker off its CPU before its park",
@@ -384,7 +384,7 @@ fn check(home: u32) -> TestResult
         else
         {
             crate::log_args(format_args!(
-                "ktest: async_wake_placement round left its CPU unexplained round={round} cpu={cpu} wake_moves={moves} pulls={pulls}"
+                "async_wake_placement round left its CPU unexplained round={round} cpu={cpu} wake_moves={moves} pulls={pulls}"
             ));
             return Err(
                 "async_wake_placement: a round left the worker's CPU by neither its wake nor a pull",
@@ -401,7 +401,7 @@ fn check(home: u32) -> TestResult
         }
     }
     crate::log_args(format_args!(
-        "ktest: async_wake_placement placed={placed} pulled={pulled}"
+        "async_wake_placement placed={placed} pulled={pulled}"
     ));
     if placed < ROUNDS / 2
     {

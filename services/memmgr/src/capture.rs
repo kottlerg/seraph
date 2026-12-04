@@ -38,7 +38,8 @@ use ipc::{IpcMessage, memmgr_errors, memmgr_labels};
 use syscall_abi::{MSG_CAP_SLOTS_MAX, PAGE_SIZE};
 
 use crate::{
-    Answer, ChunkBuf, MemLedger, cap_badge, delete_caps, disk, evict, object, write_pages,
+    Answer, MemLedger, cap_badge, chunk_space::ChunkSpace, delete_caps, disk, evict, object,
+    write_pages,
 };
 
 /// Chunks one request supplies at most: a tuning value that bounds the
@@ -83,7 +84,7 @@ pub(crate) fn handle_capture_chunks(
             None => (caps, Err(memmgr_errors::INVALID_ARGUMENT)),
         }
     };
-    let served = serve(l, req, dest, image, procmgr_badge, answer.chunk_buf());
+    let served = serve(l, req, dest, image, procmgr_badge, answer.space());
     delete_caps(dest);
     match served
     {
@@ -98,15 +99,15 @@ pub(crate) fn handle_capture_chunks(
 /// The reply to `req`, whose destination caps are `caps` and whose image
 /// handle's badge, with `CAPTURE_IMAGE`, is `image` (an error label for a
 /// handle that is missing or no SEND on memmgr), or the error label. Each
-/// chunk's pages are put together in the receive thread's chunk buffer
-/// `buf` ([`chunk`]).
+/// chunk's pages are put together in the chunk buffer of the receive
+/// thread's chunk space `space` ([`chunk`]).
 fn serve(
     l: &mut MemLedger,
     req: &IpcMessage,
     caps: &[u64],
     image: Result<Option<u64>, u64>,
     procmgr_badge: u64,
-    buf: &mut ChunkBuf,
+    space: &mut ChunkSpace,
 ) -> Result<IpcMessage, u64>
 {
     if req.badge != procmgr_badge
@@ -155,7 +156,7 @@ fn serve(
         pages: pages.get(..caps.len()).unwrap_or(&[]),
         used: 0,
     };
-    copy(l, rec, image, cursor, end, dest, buf)
+    copy(l, rec, image, cursor, end, dest, space)
 }
 
 /// Whether `va` may bound a walk of `rec`: it lies in no region, or is a
@@ -432,7 +433,7 @@ enum Stop
 }
 
 /// The reply to a copy request over `[cursor, end)` of `rec`, whose image is
-/// `image`, into `dest` through the chunk buffer `buf`, or
+/// `image`, into `dest` through the chunk space `space`, or
 /// `OUT_OF_MEMORY_BEST_EFFORT` when the kernel did not write a destination
 /// page.
 fn copy(
@@ -442,7 +443,7 @@ fn copy(
     cursor: u64,
     end: u64,
     mut dest: Dest<'_>,
-    buf: &mut ChunkBuf,
+    space: &mut ChunkSpace,
 ) -> Result<IpcMessage, u64>
 {
     let wants = disk::wants_registered();
@@ -456,7 +457,7 @@ fn copy(
             Item::Region(_) if count.saturating_add(2) > DESCRIPTORS_MAX => return Step::Before,
             Item::Region(r) => Descriptor::Region(r),
             Item::Range { va, pages } => Descriptor::Range { va, pages },
-            Item::Chunk(v) => match chunk(l, rec, &v, wants, &mut dest, buf)
+            Item::Chunk(v) => match chunk(l, rec, &v, wants, &mut dest, space)
             {
                 Ok(c) =>
                 {
@@ -520,7 +521,7 @@ fn copy(
 /// after the pages written, and describe it: its own backed pages where it
 /// reads them, and in an attachment of an object neither the image nor the
 /// zero object its other pages from the object, in page order, put together
-/// in the chunk buffer `buf` and written from it by the kernel
+/// in the chunk buffer of `space` and written from it by the kernel
 /// ([`Dest::write`]). A chunk on disk it posts to the swap service, pending,
 /// when it can.
 fn chunk(
@@ -529,9 +530,10 @@ fn chunk(
     v: &Visit,
     wants: free_pool::disk::Registered,
     dest: &mut Dest<'_>,
-    buf: &mut ChunkBuf,
+    space: &mut ChunkSpace,
 ) -> Result<Chunk, Stop>
 {
+    let (buf, mut window) = space.split();
     let entry = l.chunk_at(v.reg, v.base);
     let backed = entry.backed();
     let source = capture_source(&entry, wants);
@@ -579,11 +581,11 @@ fn chunk(
         && staged.get_mut(..own_bytes).is_some_and(|own_dst| {
             if matches!(source, CaptureSource::Runs)
             {
-                evict::read_raw(l, rec, v.reg, v.base, own_dst).is_some()
+                evict::read_raw(l, rec, v.reg, v.base, own_dst, &mut window).is_some()
             }
             else
             {
-                evict::decode_store(l, entry, own_dst)
+                evict::decode_store(l, entry, own_dst, &mut window)
             }
         });
     let own = if read { own } else { 0 };

@@ -501,11 +501,7 @@ fn affected_since(
     );
     if picked.is_empty()
     {
-        eprintln!(
-            "none: the change touches no input of a crate that holds a harness (its package, a \
-             package it depends on, a file they read, or an input of every build), so no \
-             harness is verified"
-        );
+        eprintln!("{}", none_affected(&changed));
     }
     for (harnessed, reason) in &picked
     {
@@ -516,6 +512,34 @@ fn affected_since(
         );
     }
     Ok(picked.into_iter().map(|(h, r)| (h, Some(r))).collect())
+}
+
+/// The line `affected_since` prints when the change to `changed` selects
+/// no crate, saying why: no changed file is an input of every crate's
+/// verification taken whole or of a crate that holds a harness, and, for each
+/// changed file of [`SHARED`], no such crate's share of it moved.
+fn none_affected(changed: &[String]) -> String
+{
+    let shared: Vec<&str> = changed
+        .iter()
+        .map(String::as_str)
+        .filter(|f| SHARED.contains(f))
+        .collect();
+    let moved = if shared.is_empty()
+    {
+        String::new()
+    }
+    else
+    {
+        format!(
+            ", and no such crate's share of {} moved",
+            shared.join(" or ")
+        )
+    };
+    format!(
+        "none: no changed file is an input of every crate's verification taken whole or of a \
+         crate that holds a harness{moved}, so no harness is verified"
+    )
 }
 
 // ── Shards and the plan ───────────────────────────────────────────────────────
@@ -3605,6 +3629,35 @@ dependencies = [
                 "{file}"
             );
         }
+    }
+
+    // Defect caught: the line saying that no crate is affected giving, after
+    // a change to `Cargo.lock` or `Cargo.toml` that moves no crate's share,
+    // only that no input was touched, so the changed file it weighed goes
+    // unnamed; or naming a shared file the change did not touch.
+    #[test]
+    fn the_none_line_names_each_changed_shared_file_whose_share_did_not_move()
+    {
+        let line = |changed: &[&str]| {
+            none_affected(&changed.iter().map(|f| (*f).to_owned()).collect::<Vec<_>>())
+        };
+        let plain = line(&["docs/x.md"]);
+        assert!(!plain.contains("share"), "{plain}");
+        for file in SHARED
+        {
+            let one = line(&["docs/x.md", file]);
+            assert!(one.contains(&format!("share of {file} moved")), "{one}");
+            assert!(
+                SHARED
+                    .iter()
+                    .filter(|f| *f != file)
+                    .all(|f| !one.contains(f)),
+                "{one}"
+            );
+        }
+        let both = line(SHARED);
+        assert!(SHARED.iter().all(|f| both.contains(f)), "{both}");
+        assert!(both.ends_with("so no harness is verified"), "{both}");
     }
 
     // Defect caught: a change that decides only whether the jobs run, or

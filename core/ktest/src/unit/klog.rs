@@ -100,9 +100,10 @@ fn address_text(va: u64) -> Line
     line
 }
 
-/// Whether a record from sequence number `from` on holds `needle`. Reads
-/// acknowledge only what ktest has already written.
-fn recorded(cap: u64, from: u64, needle: &str) -> Result<bool, &'static str>
+/// Give `each` the text of every record from sequence number `from` on, in
+/// order, until it returns true, and return whether it did. Reads acknowledge
+/// only what ktest has already written.
+fn scan(cap: u64, from: u64, each: &mut dyn FnMut(&[u8]) -> bool) -> Result<bool, &'static str>
 {
     // SAFETY: only the main thread runs the tests, one at a time, and no other
     // code reaches READ_BUF.
@@ -118,10 +119,7 @@ fn recorded(cap: u64, from: u64, needle: &str) -> Result<bool, &'static str>
         }
         for rec in syscall_abi::kernel_log_records(buf.get(..n).unwrap_or_default())
         {
-            if rec
-                .text
-                .windows(needle.len())
-                .any(|w| w == needle.as_bytes())
+            if each(rec.text)
             {
                 return Ok(true);
             }
@@ -129,6 +127,38 @@ fn recorded(cap: u64, from: u64, needle: &str) -> Result<bool, &'static str>
         }
     }
     Err("klog: the log did not end within 256 reads")
+}
+
+/// Whether a record from sequence number `from` on holds `needle`.
+fn recorded(cap: u64, from: u64, needle: &str) -> Result<bool, &'static str>
+{
+    scan(cap, from, &mut |text| {
+        text.windows(needle.len()).any(|w| w == needle.as_bytes())
+    })
+}
+
+/// The text of the record the kernel appends when a read attaches a reader a
+/// stall detached, up to the record number it names.
+const REATTACHED: &str = "klog: reader attached again, record=";
+
+/// The records from sequence number `from` on that report an attach after a
+/// stall: how many there are, and the record the last of them names (0 when
+/// none does, or its number does not parse).
+fn reattach_records(cap: u64, from: u64) -> Result<(u32, u64), &'static str>
+{
+    let (mut count, mut named) = (0u32, 0u64);
+    scan(cap, from, &mut |text| {
+        if let Some(rest) = text.strip_prefix(REATTACHED.as_bytes())
+        {
+            count = count.saturating_add(1);
+            named = core::str::from_utf8(rest)
+                .ok()
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0);
+        }
+        false
+    })?;
+    Ok((count, named))
 }
 
 /// The sequence number after the last record ktest has written, all the log
@@ -357,7 +387,9 @@ pub fn bind_replaced_and_cleared(ctx: &TestContext) -> TestResult
 
 /// A reader that leaves records unread past `KLOG_STALL_MS` is detached: a
 /// line after that reaches the console directly and is not a record. The
-/// next read attaches the reader again.
+/// next read attaches the reader again, and the kernel appends one record
+/// saying so, naming the record the reader stalled at; later reads append no
+/// other.
 pub fn stalled_reader_falls_back(ctx: &TestContext) -> TestResult
 {
     let cap = klog_cap(ctx)?;
@@ -373,13 +405,29 @@ pub fn stalled_reader_falls_back(ctx: &TestContext) -> TestResult
     {
         return Err("klog: a line after the reader stalled was a record, not a direct line");
     }
-    // The read above attached ktest again: a fault now is a record.
-    let from = next_seq();
+    // The read above attached ktest again and appended the record of it. The
+    // stall's record is the oldest ktest left unread, the first fault's or a
+    // later one's, so at or after `from`.
+    let (count, named) = reattach_records(cap, from)?;
+    if count != 1
+    {
+        return Err("klog: the attach after the stall was not reported by one record");
+    }
+    if named < from
+    {
+        return Err("klog: the attach record named a record from before the stall");
+    }
+    // A fault now is a record, and the reads since add no second report.
+    let again_from = next_seq();
     let again = FAULT_BASE + 0x6000;
     fault_at(ctx, again)?;
-    if !recorded(cap, from, address_text(again).as_str())?
+    if !recorded(cap, again_from, address_text(again).as_str())?
     {
         return Err("klog: a read after the stall did not attach the reader again");
+    }
+    if reattach_records(cap, from)?.0 != 1
+    {
+        return Err("klog: a read of an attached reader reported an attach");
     }
     Ok(())
 }

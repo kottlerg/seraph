@@ -4,8 +4,8 @@ Authoritative enumeration of the work init performs between kernel
 handoff (`_start`) and `sys_thread_exit`, organised into three
 stages: **Raw bootstrap**, **Root acquisition**, **Handover**. The
 names used in source `log()` strings — `"phase 1 bootstrap complete"`,
-`"phase 2: acquiring system-root cap"`, `"phase 2 bootstrap complete"`,
-`"phase 3: ..."` — are the searchable equivalents and remain stable.
+`"phase 2 bootstrap complete"`, `"phase 3: ..."` — are the searchable
+equivalents and remain stable.
 
 ---
 
@@ -58,8 +58,10 @@ process creation to procmgr IPC.
 - Spawn the init-logd thread — a second thread of the init process
   that drains the master log endpoint and writes lines to the serial
   UART directly (`logging::spawn_log_thread`, `../src/main.rs`, with the receive loop in
-  `../src/logging.rs`). After this point init's own `log()` lines
-  ride IPC through init-logd to the serial UART. init-logd outlives
+  `../src/logging.rs`). Before this point init's main thread writes
+  its own `log()` lines to the UART itself, in the shape init-logd
+  gives them (`[<t>] LEVEL  [init] <text>`, `logging::serial_line`);
+  after it they ride IPC through init-logd to the serial UART. init-logd outlives
   init's main thread: it covers the console across the init→svcmgr
   handover and svcmgr's reconcile, until the svcmgr-launched
   real-logd pulls its captured history via `HANDOVER_PULL` and
@@ -418,7 +420,7 @@ init deletes svcmgr's once the endowment ends; devmgr's and vfsd's reach svcmgr 
 A child that dies before its round reaches it is system death, which before svcmgr's handover is a
 logged halt ([Supervision § Core Set and System
 Death](../../../docs/supervision.md#core-set-and-system-death)): init logs
-`init: FATAL: <service> died during its bootstrap (exit reason 0x<reason>)` (`bootstrap_death`,
+`FATAL: <service> died in bootstrap, exit reason 0x<reason>` (`bootstrap_death`,
 `../src/main.rs`), serves nothing more, and its main thread exits. init-logd keeps serving the
 master log endpoint, so the line reaches the serial console, and nothing powers the system off.
 init reads only the child whose request it waits for: memmgr's or procmgr's death after its own
@@ -527,7 +529,7 @@ enumerates init's side of it.
 |---|---|---|
 | Raw bootstrap | memmgr | RAM `Memory` cap pool (every Memory cap not consumed by init/procmgr setup) |
 | Raw bootstrap | procmgr | memmgr SEND cap, log endpoint SEND, svcmgr service endpoint SEND, a map-only `trust-store` boot-module cap (with the store's length), boot-module `Memory` caps for downstream `CREATE_PROCESS` |
-| Raw bootstrap | devmgr | MMIO apertures, Interrupt range, ACPI/DTB Memory caps; cap-less rounds with the physical extent of every Memory cap init holds but the firmware tables' (usable RAM, boot modules, reclaim ranges, init's own segment, stack, and `InitInfo` pages), the RAM memmgr pools now or at init's reap; `MODULE` rounds of one Memory cap each, a copy of every boot module outside init's bootstrap set (init, procmgr, memmgr, devmgr, vfsd, fatfs, the log-level configuration, trust-store), untagged, with the module's size in bytes and its bundle entry name, its install path (32 words): the driver images, any platform description table, and the boot-time policy; a full-rights `IoPort` derivation (x86-64) or an `SbiControl` derivation narrowed to Reset and Suspend (RISC-V) via the terminal `SVCMGR_BUNDLE` round, the roots staying with init — the hardware + shutdown authority [devmgr](../../devmgr/docs/responsibilities.md#capabilities-received) brokers to drivers and to pwrmgr |
+| Raw bootstrap | devmgr | MMIO apertures, Interrupt range, ACPI/DTB Memory caps; cap-less rounds with the physical extent of every Memory cap init holds but the firmware tables' (usable RAM, boot modules, reclaim ranges, init's own segment, stack, and `InitInfo` pages), the RAM memmgr pools now or at init's reap; `MODULE` rounds of one Memory cap each, a copy of every boot module outside init's bootstrap set (init, procmgr, memmgr, devmgr, vfsd, fatfs, the log-level configuration, trust-store), untagged, with the module's size in bytes and its bundle entry name, its install path (32 words): the driver images, any platform description table, and the boot-time policy; a full-rights `IoPort` derivation (x86-64) or an `SbiControl` derivation narrowed to Reset (RISC-V) via the terminal `SVCMGR_BUNDLE` round, the roots staying with init — the hardware + shutdown authority [devmgr](../../devmgr/docs/responsibilities.md#capabilities-received) brokers to drivers and to pwrmgr |
 | Raw bootstrap | vfsd | Round 1: a full-rights copy of vfsd's own service endpoint and the `block` class SEND, which init requests from devmgr with `MINT_CLASS_SEND`, and on which devmgr serves the whole-disk cap (`QUERY_DEVICE`; the only other `block` class SEND is svcmgr's seed-only `devmgr.class.block` publication, which no shipped definition seeds), with six data words, the boot device record from `InitInfo.boot_device`, laid out by [`shared/ipc/src/vfsd_bootstrap.rs`](../../../shared/ipc/src/vfsd_bootstrap.rs); round 2: the fatfs module `Memory` cap, with `data[0]` the module's size in bytes. Init keeps a `SEED_AUTHORITY`-badged SEND on vfsd's endpoint for its own `GET_SYSTEM_ROOT_CAP` call. vfsd self-mounts root, so init issues no `MOUNT` and keeps no FS access of its own. |
 | Handover | svcmgr | `Universal` namespace seed (full `system_root_cap`) installed via `procmgr_labels::CONFIGURE_NAMESPACE` before `START_PROCESS`; then the handover endowment over the bootstrap protocol — the `CAPS` rounds: full-rights (`RIGHTS_ALL`, incl. RECV) caps on its own service + bootstrap endpoints, a `SEND` on vfsd's synthetic root derived from `system_root_cap` (svcmgr publishes as `rootfs.root`) and a badge-0 `SEND\|GRANT` source on `devmgr_registry_ep` (svcmgr mints the `devmgr.registry`, `devmgr.shutdown`, `devmgr.bind` publish caps, the `MINT_CLASS_SEND` cap, and the `SET_DRIVERS_DIR` cap), and a `MOUNT_AUTHORITY`-badged, a `DENY_BADGE`-badged and a `SWAP_AUTHORITY`-badged SEND on vfsd's service endpoint (svcmgr publishes as `vfsd.mount`, `vfsd.deny` and `vfsd.swap`), an `EntropyControl` copy carrying `Contribute`, derived from init's root (svcmgr derives the `entropy_authority = yes` service's copy from it per launch), a `PmuControl` copy carrying `Configure`, derived from init's root (svcmgr derives the `pmu_authority = yes` service's copy from it per launch), and a `SWAP_AUTHORITY`-badged `SEND\|GRANT` on memmgr's endpoint (svcmgr publishes as `memmgr.swap`); then the `SUBSTRATE` rounds: one `(name, thread_cap, observer)` per substrate service for death-supervision binding (the observer a Control-only address-space cap for memmgr and procmgr, the process handle for devmgr and vfsd); terminal round (`LOGD_SOURCES`): a `RIGHTS_ALL` master-log endpoint source, a badge-0 `SEND\|GRANT` procmgr source, an optional `KernelLog` source carrying `Read` and an optional persistent-store `Memory` source carrying Map and Write, all reserved for the system's lifetime so svcmgr can launch and supervise real-logd, minting its master-log RECV and `DEATH_EQ_AUTHORITY` `SEND\|GRANT` cap per launch, restart included, and its `HANDOVER_PULL` SEND on the first launch and on a restart until procmgr reports init reaped, minting from the master-log source the `LOG_QUERY_AUTHORITY`, `LOG_FOLLOW_AUTHORITY`, `LOG_CONTROL_AUTHORITY` and `LOG_FLUSH_AUTHORITY` caps it publishes as `logd.query`, `logd.follow`, `logd.control` and `logd.flush`, and minting from the procmgr source a `debug_authority = yes` service's `DEBUG_AUTHORITY` `SEND\|GRANT` cap per launch. svcmgr publishes all well-known names itself, configures devmgr's device classes and publishes each class SEND as `devmgr.class.<stem>`, sends `SET_DRIVERS_DIR` from these sources, and launches real-logd; init publishes nothing and does not talk to devmgr (see the [svcmgr IPC interface](../../svcmgr/docs/ipc-interface.md)). |
 | Reap | procmgr | Init's `AddressSpace`, `CSpace`, main `Thread`, init-logd `Thread`, every reclaimable Memory cap it solely owns (ELF segments, user stack, `InitInfo` pages, bootloader/bundle reclaim ranges, AP-trampoline memory cap, boot-module sources, the log-level env page) |

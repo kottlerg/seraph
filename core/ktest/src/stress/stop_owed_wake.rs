@@ -197,7 +197,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "stress::stop_owed_wake: system_info(CpuCount) failed")?;
     if cpus < 2
     {
-        crate::log("ktest: stress::stop_owed_wake SKIP (need 2+ CPUs)");
+        crate::log("stress::stop_owed_wake SKIP (need 2+ CPUs)");
         return Ok(());
     }
     for counter in [
@@ -229,7 +229,7 @@ pub fn run(ctx: &TestContext) -> TestResult
     }
     else
     {
-        crate::log("ktest: stress::stop_owed_wake racing phase SKIP (need 4+ CPUs)");
+        crate::log("stress::stop_owed_wake racing phase SKIP (need 4+ CPUs)");
         Phases::AloneOnly
     };
     // Without the racing phase the starter only waits for QUIT, so it may
@@ -251,19 +251,19 @@ pub fn run(ctx: &TestContext) -> TestResult
     restore?;
 
     crate::log_u64(
-        "ktest: stress::stop_owed_wake waits_entered=",
+        "stress::stop_owed_wake waits_entered=",
         u64::from(WAITS_ENTERED.load(Ordering::Acquire)),
     );
     crate::log_u64(
-        "ktest: stress::stop_owed_wake starved_rounds=",
+        "stress::stop_owed_wake starved_rounds=",
         u64::from(STARVED_ROUNDS.load(Ordering::Acquire)),
     );
     crate::log_u64(
-        "ktest: stress::stop_owed_wake first-phase delivered=",
+        "stress::stop_owed_wake first-phase delivered=",
         u64::from(armed.delivered),
     );
     crate::log_u64(
-        "ktest: stress::stop_owed_wake first-phase interrupted=",
+        "stress::stop_owed_wake first-phase interrupted=",
         u64::from(armed.interrupted),
     );
     BAD_WAITS.check(
@@ -293,19 +293,19 @@ pub fn run(ctx: &TestContext) -> TestResult
 fn check_race(race: &Race) -> TestResult
 {
     crate::log_u64(
-        "ktest: stress::stop_owed_wake starter_wins=",
+        "stress::stop_owed_wake starter_wins=",
         u64::from(race.starter_wins),
     );
     crate::log_u64(
-        "ktest: stress::stop_owed_wake controller_losses=",
+        "stress::stop_owed_wake controller_losses=",
         u64::from(race.controller_losses),
     );
     crate::log_u64(
-        "ktest: stress::stop_owed_wake starter_interrupted=",
+        "stress::stop_owed_wake starter_interrupted=",
         u64::from(race.starter_interrupted),
     );
     crate::log_u64(
-        "ktest: stress::stop_owed_wake extra_rounds=",
+        "stress::stop_owed_wake extra_rounds=",
         u64::from(race.extra_rounds),
     );
     if race.starter_wins == 0
@@ -426,7 +426,7 @@ fn run_phases(waiter_th: u64, starter_th: u64, phases: Phases) -> Result<Armed, 
     if alone_losses != 0
     {
         crate::log_u64(
-            "ktest: stress::stop_owed_wake first-phase losses=",
+            "stress::stop_owed_wake first-phase losses=",
             u64::from(alone_losses),
         );
         return Err(
@@ -494,7 +494,7 @@ fn rounds(waiter_th: u64, starter_th: Option<u64>) -> Result<u32, &'static str>
         if let Some(th) = paused
         {
             thread_start(th).map_err(|e| {
-                log_error("ktest: stress::stop_owed_wake starter restart error=", e);
+                log_error("stress::stop_owed_wake starter restart error=", e);
                 "stress::stop_owed_wake: restart of the starter failed"
             })?;
         }
@@ -573,7 +573,7 @@ fn await_waiter_entry(entered: u32)
 fn stop(thread: u64, message: &'static str) -> TestResult
 {
     thread_stop(thread).map_err(|e| {
-        log_error("ktest: stress::stop_owed_wake thread_stop error=", e);
+        log_error("stress::stop_owed_wake thread_stop error=", e);
         message
     })
 }
@@ -588,7 +588,7 @@ fn restart_waiter(waiter_th: u64) -> Result<bool, &'static str>
         Err(e) if e == SyscallError::InvalidArgument as i64 => Ok(true),
         Err(e) =>
         {
-            log_error("ktest: stress::stop_owed_wake thread_start error=", e);
+            log_error("stress::stop_owed_wake thread_start error=", e);
             Err("stress::stop_owed_wake: thread_start failed")
         }
     }
@@ -601,7 +601,7 @@ fn ensure_started(starter_th: u64) -> TestResult
     if let Err(e) = thread_start(starter_th)
         && e != SyscallError::InvalidArgument as i64
     {
-        log_error("ktest: stress::stop_owed_wake starter restart error=", e);
+        log_error("stress::stop_owed_wake starter restart error=", e);
         return Err("stress::stop_owed_wake: final restart of the starter failed");
     }
     Ok(())

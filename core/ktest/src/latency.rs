@@ -1027,14 +1027,11 @@ pub fn worker_results() -> Option<(u64, u64)>
 pub fn check_measured(call: &'static str, m: &Measured) -> TestResult
 {
     crate::log(call);
-    crate::log_u64("ktest: latency span_us=", m.span_us);
-    crate::log_u64("ktest: latency max_probe_wait_us=", m.max_wait_us);
-    crate::log_u64("ktest: latency acked_inside=", u64::from(m.acked_inside));
-    crate::log_u64("ktest: latency inconclusive=", u64::from(m.inconclusive));
-    crate::log_u64(
-        "ktest: latency conclusive_calls=",
-        u64::from(m.conclusive_calls),
-    );
+    crate::log_u64("latency span_us=", m.span_us);
+    crate::log_u64("latency max_probe_wait_us=", m.max_wait_us);
+    crate::log_u64("latency acked_inside=", u64::from(m.acked_inside));
+    crate::log_u64("latency inconclusive=", u64::from(m.inconclusive));
+    crate::log_u64("latency conclusive_calls=", u64::from(m.conclusive_calls));
     if m.max_wait_us > crate::scaled_bound(LATENCY_BOUND_US)
     {
         return Err("latency: a probe waited past LATENCY_BOUND_US for the call");
@@ -1065,7 +1062,7 @@ pub fn cpus_present() -> bool
     let cpus = system_info(SystemInfoType::CpuCount as u64).unwrap_or(1);
     if cpus <= u64::from(WORKER_CPU)
     {
-        crate::log("ktest: latency SKIP (need 2+ CPUs)");
+        crate::log("latency SKIP (need 2+ CPUs)");
         return false;
     }
     true
@@ -1124,7 +1121,7 @@ pub fn attempt_growing(
     let mut size = first.min(most);
     let mut delay_us = 0u64;
     attempt_until_acked(|| {
-        crate::log_u64("ktest: latency attempt size=", size);
+        crate::log_u64("latency attempt size=", size);
         let m = once(size)?;
         delay_us = delay_us.max(probe_delay_us(&m));
         if !m.acked_inside
@@ -1161,14 +1158,11 @@ fn grown_size(size: u64, most: u64, delay_us: u64, span_us: u64) -> u64
 /// folded into it.
 fn log_attempt(m: &Measured)
 {
-    crate::log_u64("ktest: latency attempt span_us=", m.span_us);
-    crate::log_u64("ktest: latency attempt max_probe_wait_us=", m.max_wait_us);
-    crate::log_u64(
-        "ktest: latency attempt inconclusive=",
-        u64::from(m.inconclusive),
-    );
+    crate::log_u64("latency attempt span_us=", m.span_us);
+    crate::log_u64("latency attempt max_probe_wait_us=", m.max_wait_us);
+    crate::log_u64("latency attempt inconclusive=", u64::from(m.inconclusive));
     if let Some(returned) = m.judged_return_us
     {
-        crate::log_u64("ktest: latency attempt judged_probe_return_us=", returned);
+        crate::log_u64("latency attempt judged_probe_return_us=", returned);
     }
 }

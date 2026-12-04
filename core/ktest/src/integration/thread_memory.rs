@@ -598,7 +598,7 @@ fn device_refused(ctx: &TestContext, b: u64, th: u64, memory: u64) -> TestResult
         cap_delete(lo).ok();
         return result;
     }
-    crate::log("ktest: integration::thread_memory device case SKIP (no Mmio)");
+    crate::log("integration::thread_memory device case SKIP (no Mmio)");
     Ok(())
 }
 

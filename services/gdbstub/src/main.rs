@@ -51,7 +51,7 @@ use ipc::{
 /// Logged once the stub is attached and serves the debug port; the batch
 /// test connects GDB on seeing it. Kept in sync with
 /// `xtask/src/commands/test/debug_port/gdb.rs`.
-const READY_MARKER: &str = "attached; serving the debug port";
+const READY_MARKER: &str = "attached to ";
 
 /// How long, and how often, the stub looks for its target in procmgr's
 /// process list at startup before it serves the port detached.
@@ -784,13 +784,13 @@ impl Stub
             // attaches again.
             let restored = session.detach(&mut self.sys);
             std::os::seraph::log!(
-                warn: "detached from {}: not started within the attach's wait (crash bindings restored: {restored})",
+                warn: "detached from {}: not started in time, crash_bindings_restored={restored}",
                 self.name
             );
             return;
         }
         self.session = Some(session);
-        std::os::seraph::log!("{READY_MARKER} ({})", self.name);
+        std::os::seraph::log!("{READY_MARKER}{}", self.name);
     }
 
     /// Carry out a resume packet's `plan`, after moving the planned thread's
@@ -886,7 +886,7 @@ impl Stub
         };
         let detached = session.detach(&mut self.sys);
         std::os::seraph::log!(
-            "detached from {} (crash bindings restored: {})",
+            "detached from {}, crash_bindings_restored={}",
             self.name,
             detached
         );

@@ -282,8 +282,8 @@ pub const DONATE_MEMORY_CAPS: u64 = 5;
 ///   found it held, and their spin iterations; `data[26]`, `data[27]` the
 ///   same for its per-process stripe locks. Counts that only move up.
 /// * `data[28]`, `data[29]` — the restores of evicted chunks memmgr made
-///   with its ledger lock held throughout, and the microseconds it held it
-///   across them. Counts that only move up.
+///   for a fault or a `SWAP_RESTORE`, and the microseconds those restores
+///   held its ledger lock (their sections only). Counts that only move up.
 /// * `data[30]` — `lent_swapped_bytes`: the part of `data[10]` in the
 ///   chunks of uncommitted regions lent to the committed draws: evicted for a
 ///   committed draw that found too few free pages while the headroom the

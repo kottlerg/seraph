@@ -90,7 +90,8 @@ pub const fn fill_path(state: ChunkState, backed: u16, mask: u16) -> FillPath
         | ChunkState::Raw
         | ChunkState::Writing
         | ChunkState::OnDisk
-        | ChunkState::Lost => FillPath::Refuse,
+        | ChunkState::Lost
+        | ChunkState::Restoring => FillPath::Refuse,
     }
 }
 

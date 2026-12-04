@@ -231,7 +231,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "stress::stop_repark: system_info(CpuCount) failed")?;
     if cpus < MIN_CPUS
     {
-        crate::log("ktest: stress::stop_repark SKIP (need 3+ CPUs)");
+        crate::log("stress::stop_repark SKIP (need 3+ CPUs)");
         return Ok(());
     }
     thread_set_affinity(ctx.thread_cap, CONTROLLER_CPU)
@@ -247,14 +247,8 @@ pub fn run(ctx: &TestContext) -> TestResult
 fn phases(ctx: &TestContext) -> TestResult
 {
     for (kind, name) in [
-        (
-            Kind::Notification,
-            "ktest: stress::stop_repark phase notification",
-        ),
-        (
-            Kind::EventQueue,
-            "ktest: stress::stop_repark phase event-queue",
-        ),
+        (Kind::Notification, "stress::stop_repark phase notification"),
+        (Kind::EventQueue, "stress::stop_repark phase event-queue"),
     ]
     {
         crate::log(name);
@@ -299,21 +293,12 @@ fn check_bad_waits() -> TestResult
 fn log_seen(seen: &Seen)
 {
     for (label, value) in [
-        ("ktest: stress::stop_repark delivered_a=", seen.delivered[0]),
-        ("ktest: stress::stop_repark delivered_b=", seen.delivered[1]),
-        (
-            "ktest: stress::stop_repark interrupted_a=",
-            seen.interrupted[0],
-        ),
-        (
-            "ktest: stress::stop_repark interrupted_b=",
-            seen.interrupted[1],
-        ),
-        ("ktest: stress::stop_repark starved=", seen.starved),
-        (
-            "ktest: stress::stop_repark extra_rounds=",
-            seen.extra_rounds,
-        ),
+        ("stress::stop_repark delivered_a=", seen.delivered[0]),
+        ("stress::stop_repark delivered_b=", seen.delivered[1]),
+        ("stress::stop_repark interrupted_a=", seen.interrupted[0]),
+        ("stress::stop_repark interrupted_b=", seen.interrupted[1]),
+        ("stress::stop_repark starved=", seen.starved),
+        ("stress::stop_repark extra_rounds=", seen.extra_rounds),
     ]
     {
         crate::log_u64(label, u64::from(value));
@@ -342,7 +327,7 @@ fn probe_waiter(waiter: u64)
         ];
         for (label, value) in counts
         {
-            crate::log_args(format_args!("ktest: {CELL} {stage}{label}{value}"));
+            crate::log_args(format_args!("{CELL} {stage}{label}{value}"));
         }
     };
     log_counts("stranded");
@@ -364,9 +349,7 @@ fn probe_waiter(waiter: u64)
             break;
         }
     }
-    crate::log_args(format_args!(
-        "ktest: {CELL} probe entered another wait={moved}"
-    ));
+    crate::log_args(format_args!("{CELL} probe entered another wait={moved}"));
     log_counts("restarted");
 }
 
@@ -375,7 +358,7 @@ fn log_result(stage: &str, result: Result<(), i64>)
 {
     #[expect(clippy::cast_sign_loss, reason = "the raw error word is only logged")]
     let word = result.err().map_or(0, |e| e as u64);
-    crate::log_args(format_args!("ktest: {CELL} {stage}={word}"));
+    crate::log_args(format_args!("{CELL} {stage}={word}"));
 }
 
 /// One phase: create the sources and the children, run the rounds, pause
@@ -594,7 +577,7 @@ fn require_consumed(waiter: u64, consumed: u32) -> TestResult
     // out is logged here, before the probe whose reading it weakens.
     if let Err(e) = pause_sender()
     {
-        crate::log_args(format_args!("ktest: {CELL} probe pause failed: {e}"));
+        crate::log_args(format_args!("{CELL} probe pause failed: {e}"));
     }
     probe_waiter(waiter);
     Err(
@@ -635,7 +618,7 @@ fn held_rounds(waiter: u64, starved: &mut u32) -> Result<u32, &'static str>
 fn stop_waiter(waiter: u64) -> TestResult
 {
     thread_stop(waiter).map_err(|e| {
-        log_error("ktest: stress::stop_repark thread_stop error=", e);
+        log_error("stress::stop_repark thread_stop error=", e);
         "stress::stop_repark: thread_stop of the waiter failed"
     })
 }
@@ -645,7 +628,7 @@ fn stop_waiter(waiter: u64) -> TestResult
 fn start_waiter(waiter: u64) -> TestResult
 {
     thread_start(waiter).map_err(|e| {
-        log_error("ktest: stress::stop_repark thread_start error=", e);
+        log_error("stress::stop_repark thread_start error=", e);
         "stress::stop_repark: thread_start of the waiter failed"
     })
 }
@@ -716,7 +699,7 @@ fn final_check(kind: Kind, sources: [u64; SOURCES]) -> TestResult
             if let Err(e) = deliver(kind, source, value)
                 && e != SyscallError::QueueFull as i64
             {
-                log_error("ktest: stress::stop_repark final delivery error=", e);
+                log_error("stress::stop_repark final delivery error=", e);
                 return Err(
                     "stress::stop_repark: a delivery by the controller failed after the \
                      rounds",

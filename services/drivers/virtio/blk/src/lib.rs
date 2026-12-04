@@ -1045,33 +1045,6 @@ impl IoOutcome
 /// bound that bounds no capacity: it decides only which requests are logged.
 pub const SLOW_REQUEST: Duration = Duration::from_secs(1);
 
-/// A byte count in its log form: in the largest binary unit that gives a
-/// whole number (docs/coding-standards.md § Log Messages), as the driver logs
-/// a logical block size.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Bytes(pub u32);
-
-impl fmt::Display for Bytes
-{
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result
-    {
-        // Each unit is 1024 times the one before; GiB is the largest a `u32`
-        // reaches.
-        let mut value = self.0;
-        let mut unit = "B";
-        for larger in ["KiB", "MiB", "GiB"]
-        {
-            if value == 0 || !value.is_multiple_of(1024)
-            {
-                break;
-            }
-            value /= 1024;
-            unit = larger;
-        }
-        write!(f, "{value} {unit}")
-    }
-}
-
 /// What ended the last completion wait before the poll that found a
 /// request's completion, or before the request's bound ran out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1230,21 +1203,6 @@ mod tests
     // Defect caught: a slow-request line whose timing fields are not each
     // a `key=value` pair (docs/coding-standards.md § Log Messages), so a
     // search for `completion=interrupt` finds no instance.
-    // Defect caught: a block size logged as a bare byte count, not in the
-    // largest binary unit that gives a whole number (docs/coding-standards.md
-    // § Log Messages).
-    #[test]
-    fn a_byte_count_reads_in_its_largest_whole_binary_unit()
-    {
-        assert_eq!(Bytes(512).to_string(), "512 B");
-        assert_eq!(Bytes(4096).to_string(), "4 KiB");
-        assert_eq!(Bytes(1536).to_string(), "1536 B");
-        assert_eq!(Bytes(0).to_string(), "0 B");
-        assert_eq!(Bytes(1 << 20).to_string(), "1 MiB");
-        assert_eq!(Bytes(3 << 30).to_string(), "3 GiB");
-        assert_eq!(Bytes(1025 * 1024).to_string(), "1025 KiB");
-    }
-
     #[test]
     fn a_request_timing_reads_as_key_value_pairs()
     {

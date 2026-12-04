@@ -27,7 +27,7 @@ pub fn bind(ctx: &TestContext) -> TestResult
         Ok(Some(_)) => Ok(()),
         Ok(None) =>
         {
-            crate::log("ktest: hw::ioport_bind SKIP (no IoPort cap)");
+            crate::log("hw::ioport_bind SKIP (no IoPort cap)");
             Ok(())
         }
         Err(e) => Err(e),
@@ -95,7 +95,7 @@ pub fn bind_table_outlives_no_pool(ctx: &TestContext) -> TestResult
         Err(e) => return Err(e),
         Ok(None) =>
         {
-            crate::log("ktest: hw::ioport_bind_teardown SKIP (no IoPort cap)");
+            crate::log("hw::ioport_bind_teardown SKIP (no IoPort cap)");
             return Ok(());
         }
         Ok(Some(_)) =>
@@ -131,7 +131,7 @@ pub fn split(_ctx: &TestContext) -> TestResult
         super::ioport::wide().filter(|&(_, base, end)| end.saturating_sub(base) >= 2)
     else
     {
-        crate::log("ktest: hw::ioport_split SKIP (no IoPort cap of two ports)");
+        crate::log("hw::ioport_split SKIP (no IoPort cap of two ports)");
         return Ok(());
     };
     // `base + 1 < end <= 0x10000`, so the split point fits a `u16`.

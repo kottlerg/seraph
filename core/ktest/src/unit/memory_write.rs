@@ -157,11 +157,11 @@ impl Drop for Piece<'_>
             // into it is live.
             && unsafe { mem_unmap(self.ctx.aspace_cap, self.va, self.mapped) }.is_err()
         {
-            crate::log("ktest: memory_write: unmapping a piece failed");
+            crate::log("memory_write: unmapping a piece failed");
         }
         if memory_merge(self.ctx.memory_base, self.cap).is_err()
         {
-            crate::log("ktest: memory_write: a piece did not merge back into memory_base");
+            crate::log("memory_write: a piece did not merge back into memory_base");
         }
     }
 }
@@ -480,7 +480,7 @@ pub fn refuses_a_device_source(ctx: &TestContext) -> TestResult
         .map(|d| d.slot)
     else
     {
-        crate::log("ktest: unit::memory_write::refuses_a_device_source SKIP (no probe Mmio cap)");
+        crate::log("unit::memory_write::refuses_a_device_source SKIP (no probe Mmio cap)");
         return Ok(());
     };
     let dst = Piece::new(ctx, DST_VA, PIECE_PAGES, |_| PATTERN)?;

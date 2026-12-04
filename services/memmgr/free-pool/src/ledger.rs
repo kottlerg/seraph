@@ -63,7 +63,7 @@ use crate::arena::{
     Arena, Attachment, Commitment, DeferredRun, DiskNode, DiskState, FrameDesc, HolderLink,
     LimitReg, MemObject, NO_REGION_ID, NODE_NULL, Node, NodeHandle, NodeIdx,
     OBJECT_MAX_ATTACHMENTS, ProcessCaps, ProcessRecord, RegionIds, RegionNode, Share, Slot,
-    SlotStore, ZERO_FRAME_SPAN, ZeroFrame,
+    SlotCache, SlotStore, ZERO_FRAME_SPAN, ZeroFrame,
 };
 use crate::budget::{self, BudgetCells, BudgetNode, ChargeError, NodeError, NodeSpec};
 use crate::chunk::{self, ChunkEntry, ChunkError, ChunkState, RECLAIM_IDLE_SWEEPS, SealTag};
@@ -210,7 +210,7 @@ pub enum BackError
 
 /// Why an eviction or restore step ([`Ledger::begin_evict`],
 /// [`Ledger::cancel_evict`], [`Ledger::finish_evict`],
-/// [`Ledger::restore_chunk`]) changed nothing.
+/// [`Ledger::begin_restore`]) changed nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SwapError
 {
@@ -3718,6 +3718,15 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         path.saturating_add(1)
     }
 
+    /// The slots of [`Ledger::back_slots`] that `cache` does not hold: those a
+    /// record from it ([`Ledger::back_chunk_pinned`]) still takes from the
+    /// free list.
+    #[must_use]
+    pub fn back_slots_beyond(&self, reg: NodeIdx, page_base: u64, cache: &SlotCache) -> u64
+    {
+        self.back_slots(reg, page_base).saturating_sub(cache.len())
+    }
+
     /// Record `frame`, a run memmgr mapped at `frame.va` in region `reg` of
     /// `rec`, on the run list of the chunk holding it, mark its pages backed in
     /// the chunk's entry ([`ChunkEntry::back`]), and charge it to the budget
@@ -3740,36 +3749,44 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         frame: FrameDesc,
     ) -> Result<(), BackError>
     {
-        self.back_chunk_as(rec, reg, frame, Backing::Mapped)
+        let mut none = SlotCache::EMPTY;
+        self.back_chunk_as(rec, reg, frame, Backing::Mapped, &mut none)
     }
 
     /// Record `frame` as [`Ledger::back_chunk`] does, before memmgr maps
     /// it, and pin its chunk ([`ChunkEntry::pin`]), so no eviction takes the
     /// chunk while the run is written and mapped with G released
-    /// (`services/memmgr/docs/memory-pool.md` § Demand faults). The chunk's
-    /// pages count in no evictable resident total while it is pinned. The
-    /// fault ends with [`Ledger::unpin_chunk`] once the run is mapped, or
-    /// with [`Ledger::unback_chunk`] when it is not.
+    /// (`services/memmgr/docs/memory-pool.md` § Demand faults). The slots of
+    /// the record, the run's descriptor and the missing nodes of the chunk's
+    /// path, come from `cache` first, then from the free list
+    /// ([`Arena::take`]). The chunk's pages count in no evictable resident
+    /// total while it is pinned. The fault ends with [`Ledger::unpin_chunk`]
+    /// once the run is mapped, or with [`Ledger::unback_chunk`] when it is
+    /// not.
     ///
     /// # Errors
-    /// As [`Ledger::back_chunk`]'s.
+    /// As [`Ledger::back_chunk`]'s, [`BackError::NoSlot`] when `cache` and
+    /// the free list together hold fewer slots than [`Ledger::back_slots`].
     pub fn back_chunk_pinned(
         &mut self,
         rec: NodeIdx,
         reg: NodeIdx,
         frame: FrameDesc,
+        cache: &mut SlotCache,
     ) -> Result<(), BackError>
     {
-        self.back_chunk_as(rec, reg, frame, Backing::Pinned)
+        self.back_chunk_as(rec, reg, frame, Backing::Pinned, cache)
     }
 
-    /// [`Ledger::back_chunk`], pinning the chunk for [`Backing::Pinned`].
+    /// [`Ledger::back_chunk`], pinning the chunk for [`Backing::Pinned`] and
+    /// taking its slots from `cache` first.
     fn back_chunk_as(
         &mut self,
         rec: NodeIdx,
         reg: NodeIdx,
         frame: FrameDesc,
         backing: Backing,
+        cache: &mut SlotCache,
     ) -> Result<(), BackError>
     {
         let charged = self.record(rec).ok_or(BackError::NoRecord)?.budget;
@@ -3798,13 +3815,13 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             .back(first, frame.page_count, NODE_NULL)
             .map_err(BackError::Chunk)?;
         let path = chunk::missing_slots(&self.arena, node.table, height, index);
-        if self.arena.available() < path.saturating_add(1)
+        if self.arena.available_with(cache) < path.saturating_add(1)
         {
             return Err(BackError::NoSlot);
         }
         let run = self
             .arena
-            .alloc(Node::Frame(frame), entry.runs())
+            .take(cache, Node::Frame(frame), entry.runs())
             .ok_or(BackError::NoSlot)?;
         let backed = entry
             .back(first, frame.page_count, run)
@@ -3814,7 +3831,14 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             Backing::Pinned => backed.pin(),
             Backing::Mapped => backed,
         };
-        if !chunk::set_entry(&mut self.arena, &mut node.table, height, index, backed)
+        if !chunk::set_entry_from(
+            &mut self.arena,
+            cache,
+            &mut node.table,
+            height,
+            index,
+            backed,
+        )
         {
             self.arena.free(run);
             return Err(BackError::NoSlot);
@@ -4435,7 +4459,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             return Err(SwapError::Chunk(ChunkError::State));
         }
         let waiting = entry.state() == ChunkState::Raw;
-        let resident = entry.restore(entry.runs()).map_err(SwapError::Chunk)?;
+        let resident = entry.remap().map_err(SwapError::Chunk)?;
         if let Some(disk) = entry.disk()
         {
             self.drop_disk(disk, u64::from(entry.backed().count_ones()));
@@ -4511,43 +4535,40 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             .then_some(n)
     }
 
-    /// Restore the compressed, writing or on-disk chunk holding `page_base` in
-    /// region `reg` of `rec` onto `runs`, a raw chunk's on disk included (one
-    /// raw or writing raw keeps its runs and is mapped back instead,
-    /// [`Ledger::remap_raw`]), which the caller filled with the
-    /// chunk's pages and mapped into the process: the chunk is resident on
-    /// them, its store runs return to the free pool, and `store_pages`,
-    /// `swapped_pages` and the record's swapped count fall. A writing chunk's
-    /// write is cancelled, its slot kept until the swap service ends the write
-    /// ([`Ledger::finish_write`]); an on-disk chunk's slot is freed, and
-    /// `disk_pages` falls. The runs are charged nothing: the budget node
-    /// stayed charged for the chunk's pages while they were evicted. A chunk of
-    /// a committed region takes its pages off `promised`, as a fault's run
-    /// does ([`Ledger::back_chunk`]), and a lent chunk off `lent_pages`, lent
-    /// no more. Returns the store pages freed.
+    /// Begin the restore of the compressed, writing or on-disk chunk holding
+    /// `page_base` in region `reg` of `rec` onto `runs`, a raw chunk's on
+    /// disk included (one raw or writing raw keeps its runs and is mapped back
+    /// instead, [`Ledger::remap_raw`]): the chunk is restoring
+    /// ([`ChunkEntry::begin_restore`]), `runs` its run list, which the caller
+    /// fills and maps into the process with the ledger lock released, and its
+    /// source stays on its entry until [`Ledger::complete_restore`] frees it
+    /// or [`Ledger::undo_restore`] keeps it. The chunk's pages leave the
+    /// swapped accounts now, as the runs hold them: `swapped_pages` and the
+    /// record's swapped count fall; a chunk of a committed region takes its
+    /// pages off `promised`, as a fault's run does ([`Ledger::back_chunk`]),
+    /// and a lent chunk off `lent_pages`. The runs are charged nothing: the
+    /// budget node stayed charged for the chunk's pages while they were
+    /// evicted. A writing chunk's write is cancelled, its slot kept until the
+    /// swap service ends the write ([`Ledger::finish_write`]). Returns the
+    /// restoring entry.
     ///
     /// # Errors
     /// [`SwapError::NoRegion`], [`SwapError::Chunk`] for a chunk in another
     /// state, or that holds its own runs, [`SwapError::Runs`] when `runs` do
-    /// not cover exactly the
-    /// chunk's backed pages, each inside the chunk and none over another, and
-    /// [`SwapError::NoSlot`] when the arena has fewer free slots outside its
-    /// reserve than `runs`. Nothing changes then, and `runs` stay the
-    /// caller's.
-    pub fn restore_chunk(
+    /// not cover exactly the chunk's backed pages, each inside the chunk and
+    /// none over another, and [`SwapError::NoSlot`] when the arena has fewer
+    /// free slots outside its reserve than `runs`. Nothing changes then, and
+    /// `runs` stay the caller's.
+    pub fn begin_restore(
         &mut self,
         rec: NodeIdx,
         reg: NodeIdx,
         page_base: u64,
         runs: &[FrameDesc],
-    ) -> Result<u64, SwapError>
+    ) -> Result<ChunkEntry, SwapError>
     {
         let (node, height, index, entry) = self.swap_chunk(rec, reg, page_base)?;
-        entry.restore(NODE_NULL).map_err(SwapError::Chunk)?;
-        if entry.runs() != NODE_NULL
-        {
-            return Err(SwapError::Chunk(ChunkError::State));
-        }
+        entry.begin_restore(NODE_NULL).map_err(SwapError::Chunk)?;
         let (chunk_base, _) = chunk_for(&node.region, page_base);
         // The runs back the chunk's pages exactly when backing an empty chunk
         // with each in turn accepts every one and yields the chunk's mask.
@@ -4582,14 +4603,14 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
                 .alloc(Node::Frame(*run), head)
                 .ok_or(SwapError::NoSlot)?;
         }
-        let resident = entry.restore(head).map_err(SwapError::Chunk)?;
-        let store_pages = self.free_store(entry.store().unwrap_or(NODE_NULL));
+        let restoring = entry.begin_restore(head).map_err(SwapError::Chunk)?;
         let pages = u64::from(entry.backed().count_ones());
-        if let Some(disk) = entry.disk()
+        if entry.state() == ChunkState::Writing
+            && let Some(disk) = entry.disk()
         {
             self.drop_disk(disk, pages);
         }
-        self.put_chunk(rec, reg, node, height, index, resident);
+        self.put_chunk(rec, reg, node, height, index, restoring);
         if self.commit_at(node.commit).is_some()
         {
             *self.promised.get_mut() = self.promised().saturating_sub(pages);
@@ -4599,10 +4620,81 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         {
             self.lent_pages = self.lent_pages.saturating_sub(pages);
         }
-        self.store_pages = self.store_pages.saturating_sub(store_pages);
         self.swapped_pages = self.swapped_pages.saturating_sub(pages);
         self.update_caps(rec, |c| c.swapped = c.swapped.saturating_sub(pages));
+        Ok(restoring)
+    }
+
+    /// Complete the restore of the restoring chunk holding `page_base` in
+    /// region `reg` of `rec`, whose runs the caller filled and mapped into
+    /// the process: the chunk is resident on them, lent no more, and its
+    /// source is freed: its store runs return to the free pool, `store_pages`
+    /// falling, or its slot and disk node are freed, `disk_pages` falling.
+    /// Returns the store pages freed.
+    ///
+    /// # Errors
+    /// [`SwapError::NoRegion`], and [`SwapError::Chunk`] for a chunk that is
+    /// not restoring. Nothing changes then.
+    pub fn complete_restore(
+        &mut self,
+        rec: NodeIdx,
+        reg: NodeIdx,
+        page_base: u64,
+    ) -> Result<u64, SwapError>
+    {
+        let (node, height, index, entry) = self.swap_chunk(rec, reg, page_base)?;
+        let resident = entry.complete_restore().map_err(SwapError::Chunk)?;
+        let store_pages = self.free_store(entry.store().unwrap_or(NODE_NULL));
+        if let Some(disk) = entry.disk()
+        {
+            self.drop_disk(disk, u64::from(entry.backed().count_ones()));
+        }
+        self.put_chunk(rec, reg, node, height, index, resident);
+        self.store_pages = self.store_pages.saturating_sub(store_pages);
         Ok(store_pages)
+    }
+
+    /// Undo the restore of the restoring chunk holding `page_base` in region
+    /// `reg` of `rec`, whose runs the caller failed to fill or map and holds
+    /// unmapped: the chunk is compressed or on disk again on the source it
+    /// kept ([`ChunkEntry::undo_restore`]), its runs' slots are freed and
+    /// the runs are the caller's again, and every account
+    /// [`Ledger::begin_restore`] moved moves back. A write cancelled when the
+    /// restore began stays cancelled. Returns the entry undone.
+    ///
+    /// # Errors
+    /// [`SwapError::NoRegion`], and [`SwapError::Chunk`] for a chunk that is
+    /// not restoring. Nothing changes then.
+    pub fn undo_restore(
+        &mut self,
+        rec: NodeIdx,
+        reg: NodeIdx,
+        page_base: u64,
+    ) -> Result<ChunkEntry, SwapError>
+    {
+        let (node, height, index, entry) = self.swap_chunk(rec, reg, page_base)?;
+        let undone = entry.undo_restore().map_err(SwapError::Chunk)?;
+        let mut run = entry.runs();
+        while let Node::Frame(_) = self.arena.get(run).node
+        {
+            let next = self.arena.get(run).next;
+            self.arena.free(run);
+            run = next;
+        }
+        self.put_chunk(rec, reg, node, height, index, undone);
+        let pages = u64::from(entry.backed().count_ones());
+        if self.commit_at(node.commit).is_some()
+        {
+            *self.promised.get_mut() = self.promised().saturating_add(pages);
+            self.committed_swapped = self.committed_swapped.saturating_add(pages);
+        }
+        if undone.is_lent()
+        {
+            self.lent_pages = self.lent_pages.saturating_add(pages);
+        }
+        self.swapped_pages = self.swapped_pages.saturating_add(pages);
+        self.update_caps(rec, |c| c.swapped = c.swapped.saturating_add(pages));
+        Ok(undone)
     }
 
     /// Return each store run of the list at `head` to the free pool, its slot
@@ -5838,6 +5930,31 @@ fn retire_entry<S: SlotStore, W: WordStore>(
                 retire(arena, pool, deferred, idx, &frame, charged, quiescent);
             });
         }
+        // The chunk's pages are on its runs since its restore began, so they
+        // count as a resident chunk's; its source still holds a copy of them,
+        // released as a compressed or on-disk chunk's is. Every restore holds
+        // its process's stripe, which keeps the teardown off it, so none is
+        // met but through a defect.
+        ChunkState::Restoring =>
+        {
+            chunk::take_runs(arena, entry, |arena, idx, frame| {
+                released.run_pages = released
+                    .run_pages
+                    .saturating_add(u64::from(frame.page_count));
+                retire(arena, pool, deferred, idx, &frame, charged, quiescent);
+            });
+            chunk::take_store(arena, entry, |arena, idx, run| {
+                released.store = released.store.saturating_add(run.page_count);
+                pool.push_node(arena, idx);
+            });
+            if let Some(disk) = entry.disk()
+                && let Node::Disk(n) = arena.get(disk).node
+            {
+                released.disk = released.disk.saturating_add(pages);
+                slots.release(n.slot);
+                arena.free(disk);
+            }
+        }
     }
 }
 
@@ -5856,6 +5973,35 @@ mod tests
     fn pool_all(_: &FreeRun) -> bool
     {
         true
+    }
+
+    /// A whole restore, as a fault makes it with nothing failing between its
+    /// sections: [`Ledger::begin_restore`], then
+    /// [`Ledger::complete_restore`]. Returns the store pages freed.
+    trait Restore
+    {
+        fn restore_chunk(
+            &mut self,
+            rec: NodeIdx,
+            reg: NodeIdx,
+            page_base: u64,
+            runs: &[FrameDesc],
+        ) -> Result<u64, SwapError>;
+    }
+
+    impl Restore for Ledger<VecStore, VecWords>
+    {
+        fn restore_chunk(
+            &mut self,
+            rec: NodeIdx,
+            reg: NodeIdx,
+            page_base: u64,
+            runs: &[FrameDesc],
+        ) -> Result<u64, SwapError>
+        {
+            self.begin_restore(rec, reg, page_base, runs)?;
+            self.complete_restore(rec, reg, page_base)
+        }
     }
 
     #[derive(Default)]
@@ -6308,7 +6454,8 @@ mod tests
         let (mut l, _, rec, reg) = backed_ledger();
         let before = charged_and_resident(&l, rec);
         let va = BASE + 5 * CHUNK;
-        l.back_chunk_pinned(rec, reg, frame(7, 16, 0x7_0000, va))
+        let mut none = SlotCache::EMPTY;
+        l.back_chunk_pinned(rec, reg, frame(7, 16, 0x7_0000, va), &mut none)
             .unwrap();
         let pinned = l.chunk_at(reg, va);
         assert!(pinned.pinned());
@@ -6348,7 +6495,8 @@ mod tests
             let counts = charged_and_resident(&l, rec);
             let free = l.arena.free_count();
             let run = frame(8, pages, 0x8_0000, va);
-            l.back_chunk_pinned(rec, reg, run).unwrap();
+            let mut none = SlotCache::EMPTY;
+            l.back_chunk_pinned(rec, reg, run, &mut none).unwrap();
             // Only the run at the head of the list is taken back.
             assert!(
                 l.unback_chunk(rec, reg, frame(9, pages, 0x9_0000, va))
@@ -6377,6 +6525,78 @@ mod tests
     }
 
     #[test]
+    fn a_pinned_back_takes_its_slots_from_the_cache_first()
+    {
+        let (mut l, _, rec, reg) = backed_ledger();
+        // A chunk under no node of the table yet: its record takes its
+        // descriptor and the nodes of its path.
+        let va = BASE + 40 * CHUNK;
+        let need = l.back_slots(reg, va);
+        assert!(need > 1);
+        // Every free slot outside the reserve goes into caches, so the free
+        // list alone cannot hold the record.
+        let mut caches = Vec::new();
+        loop
+        {
+            let mut cache = SlotCache::EMPTY;
+            if l.arena.fill_cache(&mut cache) == 0
+            {
+                break;
+            }
+            caches.push(cache);
+        }
+        assert_eq!(l.arena.available(), 0);
+        let mut slots = caches[0];
+        assert_eq!(slots.len(), crate::SLOT_CACHE_SLOTS);
+        let free = l.arena.free_count();
+        l.back_chunk_pinned(rec, reg, frame(8, 16, 0x8_0000, va), &mut slots)
+            .unwrap();
+        assert_eq!(slots.len(), crate::SLOT_CACHE_SLOTS - need);
+        assert_eq!(l.arena.free_count(), free);
+        assert!(l.chunk_at(reg, va).pinned());
+        // With no slot in the cache and none on the list, it is refused and
+        // changes nothing.
+        let far = BASE + 20 * CHUNK;
+        let before = l.chunk_at(reg, far);
+        let mut none = SlotCache::EMPTY;
+        assert_eq!(
+            l.back_chunk_pinned(rec, reg, frame(9, 16, 0x9_0000, far), &mut none),
+            Err(BackError::NoSlot)
+        );
+        assert_eq!(l.chunk_at(reg, far), before);
+        assert_eq!(l.arena.free_count(), free);
+    }
+
+    #[test]
+    fn a_retry_after_an_undo_takes_from_the_free_list_what_the_cache_gave()
+    {
+        let (mut l, _, rec, reg) = backed_ledger();
+        let va = BASE + 40 * CHUNK;
+        let need = l.back_slots(reg, va);
+        assert!(need > 1);
+        // A cache holding exactly the record's slots.
+        let mut slots = SlotCache::EMPTY;
+        l.arena.fill_cache(&mut slots);
+        while slots.len() > need
+        {
+            l.arena.take(&mut slots, Node::Free, NODE_NULL).unwrap();
+        }
+        assert_eq!(l.back_slots_beyond(reg, va, &slots), 0);
+        let run = frame(8, 16, 0x8_0000, va);
+        l.back_chunk_pinned(rec, reg, run, &mut slots).unwrap();
+        assert!(slots.is_empty());
+        // The run is not mapped: its record is undone, its descriptor freed
+        // to the free list, and its chunk's path kept. The retry's record
+        // takes a descriptor the empty cache no longer holds.
+        l.unback_chunk(rec, reg, run).unwrap();
+        assert_eq!(l.back_slots(reg, va), 1);
+        assert_eq!(l.back_slots_beyond(reg, va, &slots), 1);
+        let retry = frame(8, 8, 0x8_0000, va);
+        l.back_chunk_pinned(rec, reg, retry, &mut slots).unwrap();
+        assert!(l.chunk_at(reg, va).pinned());
+    }
+
+    #[test]
     fn unback_chunk_returns_a_committed_run_to_promised()
     {
         let (mut l, _, rec, _) = backed_ledger();
@@ -6386,7 +6606,8 @@ mod tests
         let reg = l.region_exact(rec, base, 4 * CHUNK).unwrap();
         let promised = l.promised();
         let run = frame(8, 16, 0x8_0000, base);
-        l.back_chunk_pinned(rec, reg, run).unwrap();
+        let mut none = SlotCache::EMPTY;
+        l.back_chunk_pinned(rec, reg, run, &mut none).unwrap();
         assert_eq!(l.promised(), promised.saturating_sub(16));
         l.unback_chunk(rec, reg, run).unwrap();
         assert_eq!(l.promised(), promised);
@@ -6535,6 +6756,8 @@ mod tests
                     let (g, split, audit) = (&g, &split, &audit);
                     s.spawn(move || {
                         let mut x = 0x9E37_79B9_7F4A_7C15 ^ (t as u64 + 1);
+                        // The thread's arena slots, which record its runs.
+                        let mut slots = SlotCache::EMPTY;
                         for i in 0..FAULTS
                         {
                             let va = base + i * CHUNK;
@@ -6556,7 +6779,7 @@ mod tests
                                         }
                                     });
                                 let f = frame(run.cap_slot, 16, run.phys_base, va);
-                                l.back_chunk_pinned(rec, reg, f).unwrap();
+                                l.back_chunk_pinned(rec, reg, f, &mut slots).unwrap();
                                 (run, f)
                             };
                             // The write and the map, with G released.
@@ -6574,6 +6797,7 @@ mod tests
                                 {
                                     l.unpin_chunk(rec, reg, va);
                                 }
+                                l.arena.fill_cache(&mut slots);
                                 let room = l.normal_room(total);
                                 l.pool.begin_refill(&mut l.arena, cache, BOUND, room, split)
                             };
@@ -11965,5 +12189,845 @@ mod tests
         assert!(!s.take_recheck());
         s.begin();
         assert!(s.take_recheck());
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one walk of a restore begun, undone, begun again and completed from each source, its accounts read at each step"
+    )]
+    fn an_undone_restore_moves_every_account_back_and_a_completed_one_frees_its_source()
+    {
+        let size = 4096;
+        let mut l = roomy_ledger(size);
+        let rec = l.insert_process(1, NodeSpec::TOP).unwrap();
+        let open = l
+            .add_region(rec, region(BASE, 4 * CHUNK), Commit::Uncommitted)
+            .unwrap();
+        let com = l
+            .add_region(rec, region(BASE + 8 * CHUNK, 2 * CHUNK), Commit::Committed)
+            .unwrap();
+        for c in 0..3
+        {
+            back_whole(&mut l, rec, open, c);
+        }
+        back_whole(&mut l, rec, com, 8);
+        let total = pool_pages(&l);
+        register_slots(&mut l, 8);
+        let va = |c: u64| BASE + c * CHUNK;
+        // Lent and compressed (0), compressed and writing (1), on disk (2),
+        // and compressed in a committed region (8).
+        assert!(evict_for_draw(&mut l, rec, open, 0, 1, 3, size));
+        swap_out(&mut l, rec, open, 1, 2, 3);
+        let writing = l.begin_write(rec, open, va(1), 1, 100, None).unwrap();
+        swap_out(&mut l, rec, open, 2, 3, 3);
+        let disk = l.begin_write(rec, open, va(2), 2, 100, None).unwrap();
+        l.finish_write(disk, pool_all).unwrap();
+        swap_out(&mut l, rec, com, 8, 4, 3);
+        let accounts = |l: &Ledger<VecStore, VecWords>| {
+            (
+                l.store_pages(),
+                l.swapped_pages(),
+                l.lent_pages(),
+                l.swapped_of(rec),
+                l.promised(),
+                l.disk_pages(),
+            )
+        };
+        for (c, reg) in [(0, open), (1, open), (2, open), (8, com)]
+        {
+            let before = accounts(&l);
+            let entry = l.chunk_at(reg, va(c));
+            let (cap, pages, phys) = take(&mut l, 16, crate::Fit::Contiguous);
+            let runs = [frame(cap, pages, phys, va(c))];
+            let restoring = l.begin_restore(rec, reg, va(c), &runs).unwrap();
+            assert_eq!(restoring.state(), ChunkState::Restoring);
+            // The pages leave the swapped accounts at the begin, the runs
+            // holding them; the source keeps its own until the end.
+            let mid = accounts(&l);
+            let lent = if entry.is_lent() { 16 } else { 0 };
+            let drawn = if reg == com { 16 } else { 0 };
+            assert_eq!(
+                mid,
+                (
+                    before.0,
+                    before.1 - 16,
+                    before.2 - lent,
+                    before.3 - 16,
+                    before.4 - drawn,
+                    before.5
+                ),
+                "{c}"
+            );
+            assert_eq!(pool_pages(&l), total);
+            assert_eq!(promised(&l), promised_by(&l));
+            // A second restore, an eviction and a write-out are refused.
+            assert_eq!(
+                l.begin_restore(rec, reg, va(c), &runs),
+                Err(SwapError::Chunk(ChunkError::State))
+            );
+            l.begin_evict(rec, reg, va(c), 9, None).unwrap_err();
+            l.begin_write(rec, reg, va(c), 9, 100, None).unwrap_err();
+            // Undone: the chunk as it was, a write in flight staying
+            // cancelled, and every account back.
+            let undone = l.undo_restore(rec, reg, va(c)).unwrap();
+            if c == 1
+            {
+                assert_eq!(undone.state(), ChunkState::Compressed);
+            }
+            else
+            {
+                assert_eq!(undone, entry);
+            }
+            assert_eq!(accounts(&l), before, "{c}");
+            l.pool
+                .push(
+                    &mut l.arena,
+                    FreeRun {
+                        cap_slot: cap,
+                        page_count: u64::from(pages),
+                        phys_base: phys,
+                    },
+                )
+                .unwrap();
+            assert_eq!(pool_pages(&l), total);
+            assert_eq!(promised(&l), promised_by(&l));
+            // Completed: resident on its runs, its source freed.
+            let (cap, pages, phys) = take(&mut l, 16, crate::Fit::Contiguous);
+            l.begin_restore(rec, reg, va(c), &[frame(cap, pages, phys, va(c))])
+                .unwrap();
+            let store = if c == 2 { 0 } else { 3 };
+            let on_disk = if c == 2 { 16 } else { 0 };
+            assert_eq!(l.complete_restore(rec, reg, va(c)), Ok(store));
+            assert_eq!(
+                accounts(&l),
+                (
+                    before.0 - store,
+                    mid.1,
+                    mid.2,
+                    mid.3,
+                    mid.4,
+                    before.5 - on_disk
+                ),
+                "{c}"
+            );
+            assert_eq!(l.chunk_at(reg, va(c)).state(), ChunkState::Resident);
+            assert_eq!(pool_pages(&l), total);
+            assert_eq!(promised(&l), promised_by(&l));
+        }
+        // The write chunk 1's restore cancelled frees its slot when it ends;
+        // chunk 2's restore freed its own.
+        assert_eq!(l.finish_write(writing, pool_all), Ok(0));
+        assert!(l.disk_at(writing).is_none() && l.disk_at(disk).is_none());
+    }
+
+    /// An exhaustive schedule model of a restore's sections against the other
+    /// requests that meet its chunk (`services/memmgr/docs/memory-pool.md`
+    /// § Eviction, Restore; § Concurrency), run on the real ledger. Each
+    /// thread is a list of steps, a step being one section of the ledger lock
+    /// G, taken with the stripe the request holds, or the move of a
+    /// `SWAP_RESTORE` from the swap service's stripe to its chunk's process's
+    /// stripe; what a thread does with G released (a fill, a map, the copy and
+    /// open of a slot's bytes) touches no ledger state and so is no step. The
+    /// model runs every order of the threads' steps a stripe admits, each
+    /// replayed from a fresh ledger, and after every step checks that every
+    /// page is in exactly one account ([`pool_pages`]), and that each
+    /// thread between its restore's begin and its end still owns what its
+    /// fill and map reach: the runs on its chunk's run list, and the source on
+    /// its entry.
+    mod restore_model
+    {
+        use super::*;
+
+        /// The two processes of the model, which share one pool.
+        const P: usize = 0;
+        const Q: usize = 1;
+        /// The swap service's stripe, beside one stripe for each process.
+        const SWAP: usize = 2;
+        const BADGES: [u64; 2] = [1, 2];
+        const BASES: [u64; 2] = [BASE, BASE + 8 * CHUNK];
+        /// The length of a compressed chunk's sealed bytes in its slot.
+        const LEN: u32 = 100;
+
+        /// What one thread of the model does.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Op
+        {
+            /// A fault on the compressed chunk `c` of process `p`, or a
+            /// `MAKE_RESIDENT` over it, on `p`'s stripe: the restore begins,
+            /// then completes, or, when `fails`, its fill or map fails and it
+            /// is undone.
+            Restore
+            {
+                p: usize, c: u64, fails: bool
+            },
+            /// A `SWAP_RESTORE` of the on-disk chunk `c` of process `p`,
+            /// arriving on the swap service's stripe: it resolves the slot
+            /// word, and, when `switch`, moves to `p`'s stripe and checks the
+            /// word again before it begins, as memmgr does; without `switch`
+            /// it stays on the swap service's stripe and checks nothing again,
+            /// the model's negative control.
+            SwapRestore
+            {
+                p: usize, c: u64, switch: bool
+            },
+            /// A background eviction of chunk `c` of process `p`, on no
+            /// stripe: begun in one section, stored in another.
+            Evict
+            {
+                p: usize, c: u64
+            },
+            /// A `SWAP_TAKE` of the compressed chunk `c` of process `p` and
+            /// the `SWAP_DONE` that ends its write, each on the swap
+            /// service's stripe for its section only.
+            Write
+            {
+                p: usize, c: u64
+            },
+            /// `UNREGISTER_REGION` of process `p`'s region, on `p`'s stripe.
+            Unregister
+            {
+                p: usize
+            },
+            /// `PROCESS_DIED` of process `p`, on `p`'s stripe.
+            Died
+            {
+                p: usize
+            },
+        }
+
+        /// How a thread's request ended.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Outcome
+        {
+            Pending,
+            Restored,
+            Undone,
+            /// A `SWAP_RESTORE` whose word no longer names its chunk.
+            Stale,
+            /// A request its chunk's state refused.
+            Refused,
+            Done,
+        }
+
+        struct Thread
+        {
+            op: Op,
+            pc: u8,
+            stripe: Option<usize>,
+            runs: Vec<FrameDesc>,
+            resolved: Option<DiskNode>,
+            slot: u32,
+            outcome: Outcome,
+        }
+
+        struct World
+        {
+            l: Ledger<VecStore, VecWords>,
+            total: u64,
+            procs: [NodeIdx; 2],
+            regs: [NodeIdx; 2],
+            /// The slot word of each process's chunk 1, on disk.
+            words: [u64; 2],
+            stripes: [Option<usize>; 3],
+            threads: Vec<Thread>,
+            nonce: u64,
+            violation: Option<String>,
+        }
+
+        fn va(p: usize, c: u64) -> u64
+        {
+            BASES[p] + c * CHUNK
+        }
+
+        impl World
+        {
+            /// Each process's region of four chunks, backed whole: chunk 0
+            /// compressed, chunk 1 on disk, chunk 2 resident, chunk 3
+            /// compressed; `slots` swap slots, the first two taken.
+            fn new(ops: &[Op], slots: u64) -> Self
+            {
+                let mut l = roomy_ledger(1000);
+                register_slots(&mut l, slots);
+                let mut procs = [NODE_NULL; 2];
+                let mut regs = [NODE_NULL; 2];
+                let mut words = [0; 2];
+                for p in [P, Q]
+                {
+                    let rec = l.insert_process(BADGES[p], NodeSpec::TOP).unwrap();
+                    let reg = l
+                        .add_region(rec, region(BASES[p], 4 * CHUNK), Commit::Uncommitted)
+                        .unwrap();
+                    for c in 0..4
+                    {
+                        let (cap, pages, phys) = take(&mut l, 16, crate::Fit::Contiguous);
+                        l.back_chunk(rec, reg, frame(cap, pages, phys, va(p, c)))
+                            .unwrap();
+                    }
+                    for c in [0, 1, 3]
+                    {
+                        l.begin_evict(rec, reg, va(p, c), 1, None).unwrap();
+                        let store = [store_run(&mut l, 3)];
+                        l.finish_evict(rec, reg, va(p, c), 1, &store, pool_all)
+                            .unwrap();
+                    }
+                    let nonce = 10 + p as u64;
+                    let slot = l.begin_write(rec, reg, va(p, 1), nonce, LEN, None).unwrap();
+                    l.finish_write(slot, pool_all).unwrap();
+                    words[p] = crate::disk::slot_word(slot, LEN, nonce);
+                    procs[p] = rec;
+                    regs[p] = reg;
+                }
+                let total = pool_pages(&l);
+                let threads = ops
+                    .iter()
+                    .map(|&op| Thread {
+                        op,
+                        pc: 0,
+                        stripe: None,
+                        runs: Vec::new(),
+                        resolved: None,
+                        slot: 0,
+                        outcome: Outcome::Pending,
+                    })
+                    .collect();
+                Self {
+                    l,
+                    total,
+                    procs,
+                    regs,
+                    words,
+                    stripes: [None; 3],
+                    threads,
+                    nonce: 100,
+                    violation: None,
+                }
+            }
+
+            /// The stripe thread `t`'s next step takes, when it takes one.
+            fn wants(&self, t: usize) -> Option<usize>
+            {
+                let th = &self.threads[t];
+                match (th.op, th.pc)
+                {
+                    (Op::Restore { p, .. } | Op::Unregister { p } | Op::Died { p }, 0)
+                    | (
+                        Op::SwapRestore {
+                            p, switch: true, ..
+                        },
+                        1,
+                    ) => Some(p),
+                    (Op::SwapRestore { .. }, 0) | (Op::Write { .. }, _) => Some(SWAP),
+                    (
+                        Op::Restore { .. }
+                        | Op::SwapRestore { .. }
+                        | Op::Evict { .. }
+                        | Op::Unregister { .. }
+                        | Op::Died { .. },
+                        _,
+                    ) => None,
+                }
+            }
+
+            fn enabled(&self, t: usize) -> bool
+            {
+                self.threads[t].outcome == Outcome::Pending
+                    && self
+                        .wants(t)
+                        .is_none_or(|s| self.stripes[s].is_none_or(|h| h == t))
+            }
+
+            fn take_stripe(&mut self, t: usize, s: usize)
+            {
+                if let Some(old) = self.threads[t].stripe.take()
+                {
+                    self.stripes[old] = None;
+                }
+                self.stripes[s] = Some(t);
+                self.threads[t].stripe = Some(s);
+            }
+
+            /// End thread `t`'s request with `outcome`, its stripe released.
+            fn end(&mut self, t: usize, outcome: Outcome)
+            {
+                if let Some(s) = self.threads[t].stripe.take()
+                {
+                    self.stripes[s] = None;
+                }
+                self.threads[t].outcome = outcome;
+            }
+
+            /// Fresh runs covering the whole chunk at `at`, from the pool.
+            fn select(&mut self, at: u64) -> Vec<FrameDesc>
+            {
+                let (cap, pages, phys) = take(&mut self.l, 16, crate::Fit::Contiguous);
+                vec![frame(cap, pages, phys, at)]
+            }
+
+            /// Return the runs a refused or undone restore held to the pool.
+            fn give_back(&mut self, runs: &[FrameDesc])
+            {
+                for f in runs
+                {
+                    self.l
+                        .pool
+                        .push(
+                            &mut self.l.arena,
+                            FreeRun {
+                                cap_slot: f.cap_slot,
+                                page_count: u64::from(f.page_count),
+                                phys_base: f.phys_base,
+                            },
+                        )
+                        .unwrap();
+                }
+            }
+
+            fn violate(&mut self, what: String)
+            {
+                if self.violation.is_none()
+                {
+                    self.violation = Some(what);
+                }
+            }
+
+            #[expect(
+                clippy::too_many_lines,
+                reason = "one match over the model's operations and their steps, each a few ledger calls"
+            )]
+            fn step(&mut self, t: usize)
+            {
+                if let Some(s) = self.wants(t)
+                {
+                    self.take_stripe(t, s);
+                }
+                let (op, pc) = (self.threads[t].op, self.threads[t].pc);
+                self.threads[t].pc += 1;
+                match (op, pc)
+                {
+                    (Op::Restore { p, c, .. }, 0) =>
+                    {
+                        // A fault on a chunk on disk goes to the swap service
+                        // instead.
+                        let entry = self.l.chunk_at(self.regs[p], va(p, c));
+                        if crate::disk::fault_path(&entry, crate::disk::Registered::Yes)
+                            != crate::disk::FaultPath::RestoreFromStore
+                        {
+                            self.end(t, Outcome::Refused);
+                            return;
+                        }
+                        let runs = self.select(va(p, c));
+                        if self
+                            .l
+                            .begin_restore(self.procs[p], self.regs[p], va(p, c), &runs)
+                            .is_ok()
+                        {
+                            self.threads[t].runs = runs;
+                        }
+                        else
+                        {
+                            self.give_back(&runs);
+                            self.end(t, Outcome::Refused);
+                        }
+                    }
+                    (Op::Restore { p, c, fails }, _) =>
+                    {
+                        let (rec, reg) = (self.procs[p], self.regs[p]);
+                        if fails
+                        {
+                            let undone = self.l.undo_restore(rec, reg, va(p, c));
+                            let runs = std::mem::take(&mut self.threads[t].runs);
+                            self.give_back(&runs);
+                            if undone.is_err()
+                            {
+                                self.violate(format!("{op:?}: the undo was refused"));
+                            }
+                            self.end(t, Outcome::Undone);
+                        }
+                        else
+                        {
+                            if self.l.complete_restore(rec, reg, va(p, c)).is_err()
+                            {
+                                self.violate(format!("{op:?}: the completion was refused"));
+                            }
+                            self.end(t, Outcome::Restored);
+                        }
+                    }
+                    (Op::SwapRestore { p, switch, .. }, 0) =>
+                    {
+                        match self.l.on_disk_named(self.words[p])
+                        {
+                            Some(n) => self.threads[t].resolved = Some(n),
+                            None => self.end(t, Outcome::Stale),
+                        }
+                        if !switch
+                        {
+                            self.threads[t].pc = 2;
+                        }
+                    }
+                    // The move to the process's stripe, made in `wants`.
+                    (Op::SwapRestore { .. }, 1) =>
+                    {}
+                    (Op::SwapRestore { p, switch, .. }, 2) =>
+                    {
+                        let n = self.threads[t].resolved.unwrap();
+                        if switch && self.l.on_disk_named(self.words[p]) != Some(n)
+                        {
+                            self.end(t, Outcome::Stale);
+                            return;
+                        }
+                        let runs = self.select(n.page_base);
+                        if self
+                            .l
+                            .begin_restore(n.rec, n.reg, n.page_base, &runs)
+                            .is_ok()
+                        {
+                            self.threads[t].runs = runs;
+                            self.threads[t].slot = n.slot;
+                        }
+                        else
+                        {
+                            self.give_back(&runs);
+                            if switch
+                            {
+                                self.violate(format!(
+                                    "{op:?}: a checked word's restore was refused"
+                                ));
+                            }
+                            self.end(t, Outcome::Stale);
+                        }
+                    }
+                    (Op::SwapRestore { .. }, _) =>
+                    {
+                        let n = self.threads[t].resolved.unwrap();
+                        if self.l.complete_restore(n.rec, n.reg, n.page_base).is_err()
+                        {
+                            self.violate(format!("{op:?}: the completion was refused"));
+                        }
+                        self.end(t, Outcome::Restored);
+                    }
+                    (Op::Evict { p, c }, 0) =>
+                    {
+                        let (rec, reg) = (self.procs[p], self.regs[p]);
+                        let before = self.l.chunk_at(reg, va(p, c)).state();
+                        let begun = self.l.begin_evict(rec, reg, va(p, c), 2, None).is_ok();
+                        if begun && before == ChunkState::Restoring
+                        {
+                            self.violate(format!("{op:?}: an eviction began on a restoring chunk"));
+                        }
+                        if !begun
+                        {
+                            self.end(t, Outcome::Refused);
+                        }
+                    }
+                    (Op::Evict { p, c }, _) =>
+                    {
+                        let (rec, reg) = (self.procs[p], self.regs[p]);
+                        let store = [store_run(&mut self.l, 3)];
+                        if self
+                            .l
+                            .finish_evict(rec, reg, va(p, c), 2, &store, pool_all)
+                            .is_err()
+                        {
+                            self.l.pool.push(&mut self.l.arena, store[0]).unwrap();
+                        }
+                        self.end(t, Outcome::Done);
+                    }
+                    (Op::Write { p, c }, 0) =>
+                    {
+                        let (rec, reg) = (self.procs[p], self.regs[p]);
+                        let before = self.l.chunk_at(reg, va(p, c)).state();
+                        self.nonce += 1;
+                        match self
+                            .l
+                            .begin_write(rec, reg, va(p, c), self.nonce, LEN, None)
+                        {
+                            Ok(slot) =>
+                            {
+                                if before == ChunkState::Restoring
+                                {
+                                    self.violate(format!(
+                                        "{op:?}: a write began on a restoring chunk"
+                                    ));
+                                }
+                                self.threads[t].slot = slot;
+                            }
+                            Err(_) => self.end(t, Outcome::Refused),
+                        }
+                        self.end_section(t);
+                    }
+                    (Op::Write { .. }, _) =>
+                    {
+                        let slot = self.threads[t].slot;
+                        if self.l.finish_write(slot, pool_all).is_err()
+                        {
+                            self.violate(format!("{op:?}: the write's end was refused"));
+                        }
+                        self.end(t, Outcome::Done);
+                    }
+                    (Op::Unregister { p }, _) =>
+                    {
+                        self.l.remove_region(self.procs[p], self.regs[p], pool_all);
+                        self.end(t, Outcome::Done);
+                    }
+                    (Op::Died { p }, _) =>
+                    {
+                        self.l.remove_process(BADGES[p], pool_all, |_| {});
+                        self.end(t, Outcome::Done);
+                    }
+                }
+                self.end_section(t);
+            }
+
+            /// Release a stripe held for one section only: the swap
+            /// service's, held by a write's step.
+            fn end_section(&mut self, t: usize)
+            {
+                if matches!(self.threads[t].op, Op::Write { .. })
+                    && let Some(s) = self.threads[t].stripe.take()
+                {
+                    self.stripes[s] = None;
+                }
+            }
+
+            /// Every page in one account, and each thread between its
+            /// restore's begin and its end owning its runs and its source.
+            fn audit(&mut self)
+            {
+                assert_eq!(pool_pages(&self.l), self.total);
+                for t in 0..self.threads.len()
+                {
+                    let th = &self.threads[t];
+                    if th.outcome != Outcome::Pending
+                    {
+                        continue;
+                    }
+                    let (reg, at, from_disk) = match (th.op, th.pc)
+                    {
+                        (Op::Restore { p, c, .. }, 1) => (self.regs[p], va(p, c), false),
+                        (Op::SwapRestore { .. }, 3) =>
+                        {
+                            let n = th.resolved.unwrap();
+                            (n.reg, n.page_base, true)
+                        }
+                        (
+                            Op::Restore { .. }
+                            | Op::SwapRestore { .. }
+                            | Op::Evict { .. }
+                            | Op::Write { .. }
+                            | Op::Unregister { .. }
+                            | Op::Died { .. },
+                            _,
+                        ) => continue,
+                    };
+                    let entry = self.l.chunk_at(reg, at);
+                    let mut runs = Vec::new();
+                    if entry.state() == ChunkState::Restoring
+                    {
+                        self.l.for_each_run(entry, |f| runs.push(*f));
+                    }
+                    let source = if from_disk
+                    {
+                        self.l.disk_at(th.slot).map(|(i, _)| i) == entry.disk()
+                            && entry.disk().is_some()
+                    }
+                    else
+                    {
+                        let mut store = 0;
+                        self.l.for_each_store_run(entry, |r| store += r.page_count);
+                        store == 3
+                    };
+                    if runs != th.runs || !source
+                    {
+                        let what =
+                            format!("{:?}: its chunk lost its runs or source mid-restore", th.op);
+                        self.violate(what);
+                    }
+                }
+            }
+        }
+
+        /// Run every order of the threads `ops` names over a world of
+        /// `slots` swap slots ([`World::new`]), calling `check` with each
+        /// finished world. Returns the orders run.
+        fn explore(ops: &[Op], slots: u64, mut check: impl FnMut(&World)) -> u64
+        {
+            // The order: for each step, the index of the thread chosen among
+            // the enabled ones, and how many were enabled.
+            let mut choices: Vec<(usize, usize)> = Vec::new();
+            let mut orders = 0;
+            loop
+            {
+                let mut w = World::new(ops, slots);
+                let mut depth = 0;
+                while w.violation.is_none()
+                {
+                    let ready: Vec<usize> =
+                        (0..w.threads.len()).filter(|&t| w.enabled(t)).collect();
+                    if ready.is_empty()
+                    {
+                        if w.threads.iter().any(|th| th.outcome == Outcome::Pending)
+                        {
+                            w.violate(String::from("deadlock"));
+                        }
+                        break;
+                    }
+                    if depth == choices.len()
+                    {
+                        choices.push((0, ready.len()));
+                    }
+                    let (pick, n) = choices[depth];
+                    assert_eq!(n, ready.len(), "a replay diverged");
+                    w.step(ready[pick]);
+                    w.audit();
+                    depth += 1;
+                }
+                check(&w);
+                orders += 1;
+                choices.truncate(depth);
+                while choices.last().is_some_and(|&(pick, n)| pick + 1 == n)
+                {
+                    choices.pop();
+                }
+                let Some(last) = choices.last_mut()
+                else
+                {
+                    return orders;
+                };
+                last.0 += 1;
+            }
+        }
+
+        /// Two threads restore compressed chunks of two processes in one
+        /// pool, each completing or undone, while an eviction meets one of
+        /// the chunks and a write-out the other.
+        #[test]
+        fn two_threads_restoring_beside_an_eviction_and_a_write_keep_every_page_in_one_account()
+        {
+            for fails in [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let ops = [
+                    Op::Restore {
+                        p: P,
+                        c: 0,
+                        fails: fails.0,
+                    },
+                    Op::Restore {
+                        p: Q,
+                        c: 0,
+                        fails: fails.1,
+                    },
+                    Op::Evict { p: P, c: 0 },
+                    Op::Write { p: Q, c: 0 },
+                ];
+                let (mut evicted, mut written) = (0, 0);
+                // A third slot, free, for the write.
+                let orders = explore(&ops, 3, |w| {
+                    assert_eq!(w.violation, None);
+                    assert_eq!(pool_pages(&w.l), w.total);
+                    let expect = |f| {
+                        if f
+                        {
+                            Outcome::Undone
+                        }
+                        else
+                        {
+                            Outcome::Restored
+                        }
+                    };
+                    assert_eq!(w.threads[0].outcome, expect(fails.0));
+                    // Q's chunk, written to disk before its fault, is
+                    // redirected to the swap service.
+                    let redirected = w.threads[1].outcome == Outcome::Refused
+                        && w.threads[3].outcome == Outcome::Done;
+                    assert!(redirected || w.threads[1].outcome == expect(fails.1));
+                    evicted += u64::from(w.threads[2].outcome == Outcome::Done);
+                    written += u64::from(w.threads[3].outcome == Outcome::Done);
+                });
+                // Each meeting happens in some order and not in another; an
+                // eviction only after a restore that completed.
+                assert_eq!(evicted > 0, !fails.0, "{fails:?}");
+                assert!(evicted < orders, "{fails:?}");
+                assert!(written > 0 && written < orders, "{fails:?}");
+            }
+        }
+
+        /// A `SWAP_RESTORE` meets its chunk's process's own requests between
+        /// its resolve and its begin, and between its begin and its end: a
+        /// restore of another chunk, `UNREGISTER_REGION` and `PROCESS_DIED`,
+        /// with a write-out that takes a freed slot again for another chunk.
+        /// Moved to the process's stripe and checking its word again, it
+        /// restores the chunk or finds the word stale, and stale only when the
+        /// process's region or the process went first.
+        #[test]
+        fn a_swap_restore_on_its_process_stripe_restores_or_finds_its_word_stale()
+        {
+            for other in [
+                Op::Restore {
+                    p: P,
+                    c: 0,
+                    fails: false,
+                },
+                Op::Restore {
+                    p: P,
+                    c: 0,
+                    fails: true,
+                },
+                Op::Unregister { p: P },
+                Op::Died { p: P },
+            ]
+            {
+                let ops = [
+                    Op::SwapRestore {
+                        p: P,
+                        c: 1,
+                        switch: true,
+                    },
+                    other,
+                    Op::Write { p: Q, c: 3 },
+                ];
+                let (mut restored, mut stale) = (0, 0);
+                // No free slot: the write takes one a restore or a teardown
+                // freed, under a nonce of its own.
+                explore(&ops, 2, |w| {
+                    assert_eq!(w.violation, None, "{other:?}");
+                    assert_eq!(pool_pages(&w.l), w.total);
+                    match w.threads[0].outcome
+                    {
+                        Outcome::Restored => restored += 1,
+                        Outcome::Stale => stale += 1,
+                        o @ (Outcome::Pending
+                        | Outcome::Undone
+                        | Outcome::Refused
+                        | Outcome::Done) => panic!("{other:?}: {o:?}"),
+                    }
+                });
+                assert!(restored > 0, "{other:?}");
+                let removes = matches!(other, Op::Unregister { .. } | Op::Died { .. });
+                assert_eq!(stale > 0, removes, "{other:?}");
+            }
+        }
+
+        /// The negative control: a `SWAP_RESTORE` that stays on the swap
+        /// service's stripe meets the teardown of its chunk mid-restore, its
+        /// runs taken from under its fill.
+        #[test]
+        fn a_swap_restore_left_on_the_swap_stripe_loses_its_runs_to_a_teardown()
+        {
+            for other in [Op::Unregister { p: P }, Op::Died { p: P }]
+            {
+                let ops = [
+                    Op::SwapRestore {
+                        p: P,
+                        c: 1,
+                        switch: false,
+                    },
+                    other,
+                ];
+                let mut lost = 0;
+                explore(&ops, 2, |w| lost += u64::from(w.violation.is_some()));
+                assert!(lost > 0, "{other:?}");
+            }
+        }
     }
 }

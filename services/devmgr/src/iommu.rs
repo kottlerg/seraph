@@ -1873,7 +1873,7 @@ fn no_confinement(requirement: DmaConfinement, why: &str)
             std::os::seraph::log!(warn: "{}: DMA-capable devices run unconfined", why);
         }
         DmaConfinement::Required => std::os::seraph::log!(
-            error: "{}: no DMA-capable device is given a driver, as the boot policy sets {} = {}",
+            error: "{}: DMA-capable devices not bound, {}={}",
             why,
             DmaConfinement::KEY,
             requirement.value()
@@ -2689,8 +2689,7 @@ impl Iommu
             eq,
         });
         std::os::seraph::log!(
-            "IOMMU driver restarted: {} domains attached again, {} mappings installed again, \
-             {} holds released",
+            notice: "IOMMU driver restarted, domains={} mappings={} holds_released={}",
             replayed.domains as u64,
             replayed.mappings as u64,
             released as u64

@@ -290,14 +290,14 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "stress::stop_reply_race: system_info(CpuCount) failed")?;
     if cpus < 2
     {
-        crate::log("ktest: stress::stop_reply_race SKIP (need 2+ CPUs)");
+        crate::log("stress::stop_reply_race SKIP (need 2+ CPUs)");
         return Ok(());
     }
     let cpu_count = u32::try_from(cpus).unwrap_or(2);
     let second_stopper = cpus >= 4;
     if !second_stopper
     {
-        crate::log("ktest: stress::stop_reply_race second-stopper race SKIP (need 4+ CPUs)");
+        crate::log("stress::stop_reply_race second-stopper race SKIP (need 4+ CPUs)");
         return cycles(
             ctx,
             Placement {
@@ -382,10 +382,7 @@ fn cycles(ctx: &TestContext, place: Placement, stops: Stops) -> TestResult
     if stops == Stops::Double
     {
         let extra = held_cycles(ctx, place)?;
-        crate::log_u64(
-            "ktest: stress::stop_reply_race extra_rounds=",
-            u64::from(extra),
-        );
+        crate::log_u64("stress::stop_reply_race extra_rounds=", u64::from(extra));
         check_second_stops()?;
     }
     Ok(())
@@ -627,11 +624,11 @@ fn check_second_stops() -> TestResult
 {
     let committed = SECOND_STOPS_OK.load(Ordering::Acquire);
     crate::log_u64(
-        "ktest: stress::stop_reply_race stop-first second stops ok=",
+        "stress::stop_reply_race stop-first second stops ok=",
         u64::from(committed),
     );
     crate::log_u64(
-        "ktest: stress::stop_reply_race stop-first second stops ok, stopper delayed=",
+        "stress::stop_reply_race stop-first second stops ok, stopper delayed=",
         u64::from(SECOND_STOPS_DELAYED_OK.load(Ordering::Acquire)),
     );
     if committed == 0

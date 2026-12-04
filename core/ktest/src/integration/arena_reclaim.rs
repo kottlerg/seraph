@@ -247,7 +247,7 @@ fn budget_floor(ctx: &TestContext) -> TestResult
     let Some(probe) = probe_mmio(ctx)
     else
     {
-        crate::log("ktest: integration::arena_reclaim budget_floor SKIP (no probe Mmio cap)");
+        crate::log("integration::arena_reclaim budget_floor SKIP (no probe Mmio cap)");
         return Ok(());
     };
     // One pool page, which the first slot takes: free slots remain on it, and
@@ -377,9 +377,7 @@ fn kept_in_spilled_record(ctx: &TestContext) -> TestResult
     let Some(probe) = probe_mmio(ctx)
     else
     {
-        crate::log(
-            "ktest: integration::arena_reclaim kept_in_spilled_record SKIP (no probe Mmio cap)",
-        );
+        crate::log("integration::arena_reclaim kept_in_spilled_record SKIP (no probe Mmio cap)");
         return Ok(());
     };
     let base_before = available(ctx.memory_base);
@@ -421,9 +419,7 @@ fn kept_on_freed_table_pages(ctx: &TestContext) -> TestResult
     let Some(probe) = probe_mmio(ctx)
     else
     {
-        crate::log(
-            "ktest: integration::arena_reclaim kept_on_freed_table_pages SKIP (no probe Mmio cap)",
-        );
+        crate::log("integration::arena_reclaim kept_on_freed_table_pages SKIP (no probe Mmio cap)");
         return Ok(());
     };
     let port = crate::arch::io_port_cap()
@@ -538,7 +534,7 @@ fn finish_kept(
         return Err("integration::arena_reclaim: the bodies were not placed and moved out");
     }
     crate::log_args(format_args!(
-        "ktest: integration::arena_reclaim {case} kept_pages={}",
+        "integration::arena_reclaim {case} kept_pages={}",
         pages.saturating_sub(held / PAGE)
     ));
     let kept_limit = pages

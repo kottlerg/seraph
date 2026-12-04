@@ -147,7 +147,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "stress::cap_delete_reply_wake: system_info(CpuCount) failed")?;
     if cpus < 2
     {
-        crate::log("ktest: stress::cap_delete_reply_wake SKIP (need 2+ CPUs)");
+        crate::log("stress::cap_delete_reply_wake SKIP (need 2+ CPUs)");
         return Ok(());
     }
     let cpu_mod = u32::try_from(cpus).unwrap_or(1).max(1);

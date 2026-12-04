@@ -320,7 +320,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "stress::stop_claimed_delete: system_info(CpuCount) failed")?;
     if cpus < MIN_CPUS
     {
-        crate::log("ktest: stress::stop_claimed_delete SKIP (need 4+ CPUs)");
+        crate::log("stress::stop_claimed_delete SKIP (need 4+ CPUs)");
         return Ok(());
     }
     thread_set_affinity(ctx.thread_cap, CONTROLLER_CPU)
@@ -340,22 +340,22 @@ fn phases(ctx: &TestContext) -> TestResult
         (
             Kind::Notification,
             Stops::Single,
-            "ktest: stress::stop_claimed_delete phase notification",
+            "stress::stop_claimed_delete phase notification",
         ),
         (
             Kind::EventQueue,
             Stops::Single,
-            "ktest: stress::stop_claimed_delete phase event-queue",
+            "stress::stop_claimed_delete phase event-queue",
         ),
         (
             Kind::Notification,
             Stops::Double,
-            "ktest: stress::stop_claimed_delete phase notification double-stop",
+            "stress::stop_claimed_delete phase notification double-stop",
         ),
         (
             Kind::EventQueue,
             Stops::Double,
-            "ktest: stress::stop_claimed_delete phase event-queue double-stop",
+            "stress::stop_claimed_delete phase event-queue double-stop",
         ),
     ]
     {
@@ -681,7 +681,7 @@ fn stop(waiter: u64, stops: Stops, cycle: u32, timing: Timing, seen: &mut Seen) 
     if stops == Stops::Single
     {
         return thread_stop(waiter).map_err(|e| {
-            log_error("ktest: stress::stop_claimed_delete thread_stop error=", e);
+            log_error("stress::stop_claimed_delete thread_stop error=", e);
             "stress::stop_claimed_delete: thread_stop of the waiter failed"
         });
     }
@@ -709,7 +709,7 @@ fn stop(waiter: u64, stops: Stops, cycle: u32, timing: Timing, seen: &mut Seen) 
         }
         Err(e) =>
         {
-            log_error("ktest: stress::stop_claimed_delete thread_stop error=", e);
+            log_error("stress::stop_claimed_delete thread_stop error=", e);
             return Err("stress::stop_claimed_delete: thread_stop of the waiter failed");
         }
     }

@@ -583,7 +583,7 @@ impl Opens
         }
         else
         {
-            std::os::seraph::log!(warn: "session: a page would not unmap; kept");
+            std::os::seraph::log!(warn: "session: a page would not unmap");
         }
     }
 }

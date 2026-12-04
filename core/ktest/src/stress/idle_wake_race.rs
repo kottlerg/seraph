@@ -72,7 +72,7 @@ pub fn run(ctx: &TestContext) -> TestResult
 
     if cpus < 2
     {
-        crate::log("ktest: stress::idle_wake_race SKIP (need 2+ CPUs)");
+        crate::log("stress::idle_wake_race SKIP (need 2+ CPUs)");
         return Ok(());
     }
 
@@ -145,16 +145,10 @@ pub fn run(ctx: &TestContext) -> TestResult
     }
 
     let overall = elapsed_us().saturating_sub(overall_start);
-    crate::log_u64(
-        "ktest: stress::idle_wake_race iters=",
-        u64::from(ITERATIONS),
-    );
-    crate::log_u64("ktest: stress::idle_wake_race worst_us=", worst_us);
-    crate::log_u64("ktest: stress::idle_wake_race total_us=", overall);
-    crate::log_u64(
-        "ktest: stress::idle_wake_race outliers=",
-        u64::from(outlier_count),
-    );
+    crate::log_u64("stress::idle_wake_race iters=", u64::from(ITERATIONS));
+    crate::log_u64("stress::idle_wake_race worst_us=", worst_us);
+    crate::log_u64("stress::idle_wake_race total_us=", overall);
+    crate::log_u64("stress::idle_wake_race outliers=", u64::from(outlier_count));
 
     // Tell the worker to exit and wait for its final ack before tearing
     // down, so the worker's `thread_exit` happens before we drop the

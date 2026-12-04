@@ -170,14 +170,14 @@ pub fn run(ctx: &TestContext) -> TestResult
 {
     if ctx.sched_control_cap == 0
     {
-        crate::log("ktest: pinned_reply_passes SKIP (no SchedControl cap in initial cap set)");
+        crate::log("pinned_reply_passes SKIP (no SchedControl cap in initial cap set)");
         return Ok(());
     }
     let cpus = system_info(SystemInfoType::CpuCount as u64)
         .map_err(|_| "pinned_reply_passes: system_info(CpuCount) failed")?;
     if cpus < 2
     {
-        crate::log("ktest: pinned_reply_passes SKIP (needs 2 CPUs)");
+        crate::log("pinned_reply_passes SKIP (needs 2 CPUs)");
         return Ok(());
     }
     let home = u32::try_from(cpus.saturating_sub(1))
@@ -254,7 +254,7 @@ fn judge(solo: Solo, cpus: u64) -> TestResult
         .checked_div(alone)
         .unwrap_or(0);
     crate::log_args(format_args!(
-        "ktest: pinned_reply_passes calls={calls} within={within} slowest_us={} \
+        "pinned_reply_passes calls={calls} within={within} slowest_us={} \
          window_us={took_us} spinner_share_pct={share_pct}",
         SLOWEST_US.load(Ordering::Acquire)
     ));

@@ -19,6 +19,8 @@
 
 use core::panic::PanicInfo;
 
+use ipc::stream_labels::{LEVEL_EMERGENCY, LEVEL_ERROR, LEVEL_INFO, LEVEL_WARN};
+
 use init_protocol::{
     CapDescriptor, CapType, INIT_INFO_MAX_PAGES, INIT_PROTOCOL_VERSION, InitInfo, InitModuleName,
 };
@@ -58,8 +60,10 @@ pub(crate) fn thread_retype_pages() -> u64
     let Some(pages) = query_thread_retype_pages()
     else
     {
-        // log-lint: allow(sender-name) init's UART path before init-logd adds no sender name
-        logging::log("init: FATAL: cannot query the Thread retype size");
+        logging::log(
+            LEVEL_EMERGENCY,
+            "FATAL: cannot query the Thread retype size",
+        );
         syscall::thread_exit();
     };
     pages
@@ -98,8 +102,10 @@ pub(crate) fn endpoint_retype_class() -> u64
     let Some(class) = query_endpoint_retype_class()
     else
     {
-        // log-lint: allow(sender-name) init's UART path before init-logd adds no sender name
-        logging::log("init: FATAL: cannot query the Endpoint retype size");
+        logging::log(
+            LEVEL_EMERGENCY,
+            "FATAL: cannot query the Endpoint retype size",
+        );
         syscall::thread_exit();
     };
     class
@@ -173,12 +179,18 @@ fn keep_send_rights(ep: u64, rights: u64) -> u64
     let Ok(kept) = syscall::cap_derive(ep, rights)
     else
     {
-        logging::log("FATAL: cannot derive a send-only copy of a server endpoint");
+        logging::log(
+            LEVEL_EMERGENCY,
+            "FATAL: cannot derive a send-only copy of a server endpoint",
+        );
         syscall::thread_exit();
     };
     if syscall::cap_delete(ep).is_err()
     {
-        logging::log("cannot delete a server endpoint's full-rights cap");
+        logging::log(
+            LEVEL_WARN,
+            "cannot delete a server endpoint's full-rights cap",
+        );
     }
     kept
 }
@@ -272,14 +284,12 @@ pub(crate) unsafe fn serve_child(
 /// serving the master log endpoint, so the line reaches the console.
 pub(crate) fn bootstrap_death(name: &[u8], reason: u64) -> !
 {
-    // log-lint: allow(sender-name) supervision.md, init's bootstrap.md give the line
-    logging::log_parts(&[
-        b"init: FATAL: ",
-        name,
-        b" died during its bootstrap (exit reason ",
-        bootstrap::HexText::new(reason).as_bytes(),
-        b")",
-    ]);
+    // A module name is ASCII; one that is not UTF-8 shows as `?`.
+    let name = core::str::from_utf8(name).unwrap_or("?");
+    logging::log_fmt(
+        LEVEL_EMERGENCY,
+        format_args!("FATAL: {name} died in bootstrap, exit reason {reason:#x}"),
+    );
     syscall::thread_exit();
 }
 
@@ -377,14 +387,14 @@ fn trust_store_for_procmgr(info: &InitInfo) -> Option<(u64, u64)>
     let Some(slot) = find_module_by_name(info, boot_protocol::TRUST_STORE_MODULE)
     else
     {
-        logging::log("no trust-store boot module");
+        logging::log(LEVEL_ERROR, "no trust-store boot module");
         return None;
     };
     let len = bootstrap::descriptor_for(info, slot).map(|d| d.aux1)?;
     let Ok(cap) = syscall::cap_derive(slot, syscall::RIGHTS_MEM_MAP)
     else
     {
-        logging::log("trust-store cap derive failed");
+        logging::log(LEVEL_ERROR, "trust-store cap derive failed");
         return None;
     };
     Some((cap, len))
@@ -711,31 +721,31 @@ fn run(info_ptr: u64) -> !
 
     if !thread_known
     {
-        // log-lint: allow(sender-name) init's UART path before init-logd adds no sender name
-        logging::log("init: FATAL: cannot query the Thread retype size");
+        logging::log(
+            LEVEL_EMERGENCY,
+            "FATAL: cannot query the Thread retype size",
+        );
         syscall::thread_exit();
     }
     if !endpoint_known
     {
-        // log-lint: allow(sender-name) init's UART path before init-logd adds no sender name
-        logging::log("init: FATAL: cannot query the Endpoint retype size");
+        logging::log(
+            LEVEL_EMERGENCY,
+            "FATAL: cannot query the Endpoint retype size",
+        );
         syscall::thread_exit();
     }
     let Some(mut init_arena) = init_arena
     else
     {
-        // log-lint: allow(sender-name) init's UART path before init-logd adds no sender name
-        logging::log("init: FATAL: cannot carve init bootstrap arena");
+        logging::log(LEVEL_EMERGENCY, "FATAL: cannot carve init bootstrap arena");
         syscall::thread_exit();
     };
     if let Some(Err(err)) = funded
     {
-        // The syscall error is the negative `SyscallError` code; its
-        // magnitude is logged.
-        // log-lint: allow(sender-name) init's UART path before init-logd adds no sender name
-        bootstrap::log_hex(
-            "init: FATAL: cannot fund init's own CSpace, error ",
-            err.unsigned_abs(),
+        logging::log_fmt(
+            LEVEL_EMERGENCY,
+            format_args!("FATAL: cannot fund init's own CSpace, err={err}"),
         );
         syscall::thread_exit();
     }
@@ -757,8 +767,7 @@ fn run(info_ptr: u64) -> !
     };
     if placed.is_none()
     {
-        // log-lint: allow(sender-name) init's UART path before init-logd adds no sender name
-        logging::log("init: FATAL: cannot place IPC buffer page");
+        logging::log(LEVEL_EMERGENCY, "FATAL: cannot place IPC buffer page");
         syscall::thread_exit();
     }
     // SAFETY: INIT_IPC_BUF_VA is the page placed above for the main thread
@@ -766,8 +775,7 @@ fn run(info_ptr: u64) -> !
     // raw `ipc_buf` pointer.
     if unsafe { syscall::ipc_buffer_set(INIT_IPC_BUF_VA) }.is_err()
     {
-        // log-lint: allow(sender-name) init's UART path before init-logd adds no sender name
-        logging::log("init: FATAL: ipc_buffer_set failed");
+        logging::log(LEVEL_EMERGENCY, "FATAL: ipc_buffer_set failed");
         syscall::thread_exit();
     }
 
@@ -779,22 +787,28 @@ fn run(info_ptr: u64) -> !
     let Ok(init_bootstrap_ep) = syscall::cap_create_endpoint(endpoint_slab())
     else
     {
-        // log-lint: allow(sender-name) init's UART path before init-logd adds no sender name
-        logging::log("init: FATAL: cannot create init bootstrap endpoint");
+        logging::log(
+            LEVEL_EMERGENCY,
+            "FATAL: cannot create init bootstrap endpoint",
+        );
         syscall::thread_exit();
     };
     let Ok(procmgr_service_ep) = syscall::cap_create_endpoint(endpoint_slab())
     else
     {
-        // log-lint: allow(sender-name) init's UART path before init-logd adds no sender name
-        logging::log("init: FATAL: cannot create procmgr service endpoint");
+        logging::log(
+            LEVEL_EMERGENCY,
+            "FATAL: cannot create procmgr service endpoint",
+        );
         syscall::thread_exit();
     };
     let Ok(memmgr_service_ep) = syscall::cap_create_endpoint(endpoint_slab())
     else
     {
-        // log-lint: allow(sender-name) init's UART path before init-logd adds no sender name
-        logging::log("init: FATAL: cannot create memmgr service endpoint");
+        logging::log(
+            LEVEL_EMERGENCY,
+            "FATAL: cannot create memmgr service endpoint",
+        );
         syscall::thread_exit();
     };
 
@@ -808,8 +822,10 @@ fn run(info_ptr: u64) -> !
     let Ok(svcmgr_service_ep) = syscall::cap_create_endpoint(endpoint_slab())
     else
     {
-        // log-lint: allow(sender-name) init's UART path before init-logd adds no sender name
-        logging::log("init: FATAL: cannot create svcmgr service endpoint");
+        logging::log(
+            LEVEL_EMERGENCY,
+            "FATAL: cannot create svcmgr service endpoint",
+        );
         syscall::thread_exit();
     };
 
@@ -830,8 +846,7 @@ fn run(info_ptr: u64) -> !
     let Ok(log_ep) = syscall::cap_create_endpoint(endpoint_slab())
     else
     {
-        // log-lint: allow(sender-name) init's UART path before init-logd adds no sender name
-        logging::log("init: FATAL: cannot create log endpoint");
+        logging::log(LEVEL_EMERGENCY, "FATAL: cannot create log endpoint");
         syscall::thread_exit();
     };
 
@@ -857,14 +872,13 @@ fn run(info_ptr: u64) -> !
     )
     else
     {
-        // log-lint: allow(sender-name) init's UART path before init-logd adds no sender name
-        logging::log("init: FATAL: cannot derive badged log SEND");
+        logging::log(LEVEL_EMERGENCY, "FATAL: cannot derive badged log SEND");
         syscall::thread_exit();
     };
     // INIT_IPC_BUF_VA is registered and page-aligned.
     let ipc_buf = INIT_IPC_BUF_VA as *mut u64;
     logging::set_ipc_logging(init_log_send, ipc_buf);
-    logging::register_name(b"init");
+    logging::register_name(logging::INIT_NAME);
 
     // Split init's full-range root SchedControl into the baseline band the
     // spawn chain distributes ([PRIORITY_MIN, sched_policy::BASELINE_PRIORITY_MAX])
@@ -882,7 +896,7 @@ fn run(info_ptr: u64) -> !
     )
     else
     {
-        logging::log("FATAL: SchedControl baseline split failed");
+        logging::log(LEVEL_EMERGENCY, "FATAL: SchedControl baseline split failed");
         syscall::thread_exit();
     };
 
@@ -897,7 +911,10 @@ fn run(info_ptr: u64) -> !
 
     if find_module_by_name(info, module_name::MEMMGR).is_none()
     {
-        logging::log("FATAL: memmgr boot module missing from bundle");
+        logging::log(
+            LEVEL_EMERGENCY,
+            "FATAL: memmgr boot module missing from bundle",
+        );
         syscall::thread_exit();
     }
 
@@ -914,7 +931,7 @@ fn run(info_ptr: u64) -> !
     )
     else
     {
-        logging::log("FATAL: failed to bootstrap memmgr");
+        logging::log(LEVEL_EMERGENCY, "FATAL: failed to bootstrap memmgr");
         syscall::thread_exit();
     };
 
@@ -933,7 +950,7 @@ fn run(info_ptr: u64) -> !
     )
     else
     {
-        logging::log("FATAL: failed to bootstrap procmgr");
+        logging::log(LEVEL_EMERGENCY, "FATAL: failed to bootstrap procmgr");
         syscall::thread_exit();
     };
 
@@ -955,7 +972,7 @@ fn run(info_ptr: u64) -> !
         (unsafe { alloc.alloc_zero_page(info.aspace_cap, TEMP_MAP_BASE) })
     else
     {
-        logging::log("FATAL: phys-table page alloc failed");
+        logging::log(LEVEL_EMERGENCY, "FATAL: phys-table page alloc failed");
         syscall::thread_exit();
     };
     // The read-only cap memmgr reads the page through is derived before
@@ -964,7 +981,7 @@ fn run(info_ptr: u64) -> !
     let Ok(phys_table_ro_cap) = syscall::cap_derive(phys_table_memory, syscall::RIGHTS_MEM_MAP)
     else
     {
-        logging::log("FATAL: phys-table RO derive failed");
+        logging::log(LEVEL_EMERGENCY, "FATAL: phys-table RO derive failed");
         syscall::thread_exit();
     };
     let Some(mm_final) = bootstrap::finalize_memmgr(
@@ -977,7 +994,7 @@ fn run(info_ptr: u64) -> !
     )
     else
     {
-        logging::log("FATAL: finalize_memmgr failed");
+        logging::log(LEVEL_EMERGENCY, "FATAL: finalize_memmgr failed");
         syscall::thread_exit();
     };
 
@@ -1004,7 +1021,10 @@ fn run(info_ptr: u64) -> !
     let Ok(mm_service_cap_for_mm) = syscall::cap_derive(memmgr_service_ep, syscall::RIGHTS_ALL)
     else
     {
-        logging::log("FATAL: cannot derive memmgr service cap for bootstrap");
+        logging::log(
+            LEVEL_EMERGENCY,
+            "FATAL: cannot derive memmgr service cap for bootstrap",
+        );
         syscall::thread_exit();
     };
     let mm_boot_data = [
@@ -1030,7 +1050,7 @@ fn run(info_ptr: u64) -> !
     }
     .is_err()
     {
-        logging::log("FATAL: memmgr bootstrap serve failed");
+        logging::log(LEVEL_EMERGENCY, "FATAL: memmgr bootstrap serve failed");
         syscall::thread_exit();
     }
 
@@ -1042,10 +1062,10 @@ fn run(info_ptr: u64) -> !
     // Memmgr is now ingesting; start procmgr.
     if bootstrap::start_procmgr(&pm).is_err()
     {
-        logging::log("FATAL: cannot start procmgr");
+        logging::log(LEVEL_EMERGENCY, "FATAL: cannot start procmgr");
         syscall::thread_exit();
     }
-    logging::log("procmgr started");
+    logging::log(LEVEL_INFO, "procmgr started");
 
     // Serve procmgr's bootstrap round.
     //
@@ -1067,7 +1087,10 @@ fn run(info_ptr: u64) -> !
     let Ok(pm_service_cap_for_pm) = syscall::cap_derive(procmgr_service_ep, syscall::RIGHTS_ALL)
     else
     {
-        logging::log("FATAL: cannot derive procmgr service cap for bootstrap");
+        logging::log(
+            LEVEL_EMERGENCY,
+            "FATAL: cannot derive procmgr service cap for bootstrap",
+        );
         syscall::thread_exit();
     };
     let trust_store = trust_store_for_procmgr(info);
@@ -1104,7 +1127,7 @@ fn run(info_ptr: u64) -> !
     }
     .is_err()
     {
-        logging::log("FATAL: procmgr bootstrap serve failed");
+        logging::log(LEVEL_EMERGENCY, "FATAL: procmgr bootstrap serve failed");
         syscall::thread_exit();
     }
 
@@ -1119,13 +1142,19 @@ fn run(info_ptr: u64) -> !
     let Ok(devmgr_registry_ep) = syscall::cap_create_endpoint(endpoint_slab())
     else
     {
-        logging::log("FATAL: cannot create devmgr registry endpoint");
+        logging::log(
+            LEVEL_EMERGENCY,
+            "FATAL: cannot create devmgr registry endpoint",
+        );
         syscall::thread_exit();
     };
     let Ok(vfsd_service_ep) = syscall::cap_create_endpoint(endpoint_slab())
     else
     {
-        logging::log("FATAL: cannot create vfsd service endpoint");
+        logging::log(
+            LEVEL_EMERGENCY,
+            "FATAL: cannot create vfsd service endpoint",
+        );
         syscall::thread_exit();
     };
 
@@ -1140,7 +1169,10 @@ fn run(info_ptr: u64) -> !
     )
     else
     {
-        logging::log("FATAL: cannot derive SEED_AUTHORITY cap on vfsd service ep");
+        logging::log(
+            LEVEL_EMERGENCY,
+            "FATAL: cannot derive SEED_AUTHORITY cap on vfsd service ep",
+        );
         syscall::thread_exit();
     };
 
@@ -1160,7 +1192,6 @@ fn run(info_ptr: u64) -> !
 
     if find_module_by_name(info, module_name::DEVMGR).is_some()
     {
-        logging::log("requesting procmgr to create devmgr (with hw caps)");
         thread_caps.devmgr = service::create_devmgr_with_caps(
             info,
             endpoint_cap,
@@ -1174,7 +1205,7 @@ fn run(info_ptr: u64) -> !
     }
     else
     {
-        logging::log("no devmgr module available");
+        logging::log(LEVEL_ERROR, "no devmgr module");
     }
 
     // devmgr now holds its own copy of its registry endpoint, and every copy
@@ -1189,7 +1220,6 @@ fn run(info_ptr: u64) -> !
 
     if find_module_by_name(info, module_name::VFSD).is_some()
     {
-        logging::log("requesting procmgr to create vfsd (with caps)");
         thread_caps.vfsd = service::create_vfsd_with_caps(
             info,
             endpoint_cap,
@@ -1205,7 +1235,7 @@ fn run(info_ptr: u64) -> !
     }
     else
     {
-        logging::log("no vfsd module available");
+        logging::log(LEVEL_ERROR, "no vfsd module");
     }
 
     // The same for vfsd's service endpoint: init keeps the badged `SEND`s it
@@ -1214,7 +1244,7 @@ fn run(info_ptr: u64) -> !
     // `FATAL` line instead of waiting.
     let vfsd_service_ep = keep_send_rights(vfsd_service_ep, syscall::RIGHTS_EP_SEND);
 
-    logging::log("phase 1 bootstrap complete");
+    logging::log(LEVEL_INFO, "phase 1 bootstrap complete");
 
     // ── Phase 2: acquire the system-root cap ─────────────────────────────────
 
@@ -1227,14 +1257,15 @@ fn run(info_ptr: u64) -> !
     // cap drives every Phase 3 walk-and-spawn — children receive a
     // `cap_copy` via `procmgr_labels::CONFIGURE_NAMESPACE`. The
     // `SEED_AUTHORITY` badged cap is required by vfsd's gate.
-    logging::log("phase 2: acquiring system-root cap (vfsd self-mounts root)");
     let system_root_cap = mount::request_system_root(vfsd_seed_cap, ipc_buf);
     if system_root_cap == 0
     {
-        logging::log("FATAL: GET_SYSTEM_ROOT_CAP from vfsd failed");
+        logging::log(
+            LEVEL_EMERGENCY,
+            "FATAL: GET_SYSTEM_ROOT_CAP from vfsd failed",
+        );
         syscall::thread_exit();
     }
-    logging::log("phase 2: root available");
 
     // init-logd (the serial-writer thread) serves the master log endpoint
     // and writes serial directly until the svcmgr-launched real-logd pulls
@@ -1242,7 +1273,7 @@ fn run(info_ptr: u64) -> !
     // only once both init threads have exited (reap-on-threadless). svcmgr
     // launches real-logd post-handover from the reserved log-sink sources
     // endowed in Phase 3.
-    logging::log("phase 2 bootstrap complete");
+    logging::log(LEVEL_INFO, "phase 2 bootstrap complete");
 
     // ── Phase 3: svcmgr, service registration, handover ────────────────────
 
@@ -1282,6 +1313,6 @@ pub(crate) fn idle_loop() -> !
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> !
 {
-    logging::log("PANIC");
+    logging::log(LEVEL_EMERGENCY, "PANIC");
     syscall::thread_exit();
 }

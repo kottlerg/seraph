@@ -692,7 +692,7 @@ fn on_demand_bind_phase(caps: &Caps)
 
 /// The line devmgr logs when a driver dies before a bootstrap request it
 /// waits for (`serve_list_round` in `services/devmgr/src/spawn.rs`).
-const DIED_IN_BOOTSTRAP: &[u8] = b"driver died during its bootstrap";
+const DIED_IN_BOOTSTRAP: &[u8] = b"driver died in bootstrap";
 
 /// devmgr logged the death of the fixture that exits before its next
 /// bootstrap request, read from logd's history through `query`
@@ -1121,14 +1121,13 @@ fn msi_churn_phase(caps: &Caps)
 
 /// The line devmgr logs when it restarted the IOMMU driver
 /// (`Iommu::attempt` in `services/devmgr/src/iommu.rs`): the marker, then
-/// `{D} domains attached again, {M} mappings installed again, {H} holds
-/// released`.
-const IOMMU_RESTARTED: &str = "IOMMU driver restarted: ";
+/// `domains={D} mappings={M} holds_released={H}`.
+const IOMMU_RESTARTED: &str = "IOMMU driver restarted, ";
 
-/// The leading decimal number of `text`, when `text` ends with `suffix`.
-fn counted(text: &str, suffix: &str) -> Option<u64>
+/// The decimal value of `text`, when `text` is `key=<value>`.
+fn counted(text: &str, key: &str) -> Option<u64>
 {
-    text.strip_suffix(suffix)?.trim().parse().ok()
+    text.strip_prefix(key)?.strip_prefix('=')?.parse().ok()
 }
 
 /// The counts of an [`IOMMU_RESTARTED`] line in `entry`: domains attached
@@ -1141,10 +1140,10 @@ fn parse_restarted(entry: &[u8]) -> Option<(u64, u64, u64)>
         text.find(IOMMU_RESTARTED)?
             .checked_add(IOMMU_RESTARTED.len())?..,
     )?;
-    let mut parts = rest.trim_end().split(", ");
-    let domains = counted(parts.next()?, " domains attached again")?;
-    let mappings = counted(parts.next()?, " mappings installed again")?;
-    let holds = counted(parts.next()?, " holds released")?;
+    let mut parts = rest.trim_end().split(' ');
+    let domains = counted(parts.next()?, "domains")?;
+    let mappings = counted(parts.next()?, "mappings")?;
+    let holds = counted(parts.next()?, "holds_released")?;
     Some((domains, mappings, holds))
 }
 

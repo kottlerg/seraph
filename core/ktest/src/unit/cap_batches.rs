@@ -65,8 +65,8 @@ impl Children
         {
             if let Err(e) = cap_copy(parent, children.cspace, RIGHTS_ALL)
             {
-                crate::log_u64("ktest: cap_batches copies_made=", u64::from(copied));
-                crate::log_u64("ktest: cap_batches copy_error=", e.unsigned_abs());
+                crate::log_u64("cap_batches copies_made=", u64::from(copied));
+                crate::log_u64("cap_batches copy_error=", e.unsigned_abs());
                 return Err("cap_batches: copy a child failed");
             }
         }
@@ -153,7 +153,7 @@ fn run(line: &'static str, once: impl FnMut() -> Result<Measured, &'static str>)
 /// all, taking interrupts between its batches.
 pub fn revoke_takes_interrupts(ctx: &TestContext) -> TestResult
 {
-    run("ktest: cap_batches call=cap_revoke", || {
+    run("cap_batches call=cap_revoke", || {
         let root = notification(ctx)?;
         let children = Children::of(ctx, root.0)?;
         let m = measure_ok(
@@ -173,7 +173,7 @@ pub fn revoke_takes_interrupts(ctx: &TestContext) -> TestResult
 /// the copy's parent, taking interrupts between its batches.
 pub fn delete_reparent_takes_interrupts(ctx: &TestContext) -> TestResult
 {
-    run("ktest: cap_batches call=cap_delete_reparent", || {
+    run("cap_batches call=cap_delete_reparent", || {
         let root = notification(ctx)?;
         let mut copy = Owned(
             cap_copy(root.0, ctx.cspace_cap, RIGHTS_ALL)
@@ -204,7 +204,7 @@ pub fn delete_reparent_takes_interrupts(ctx: &TestContext) -> TestResult
 /// child's parent link, taking interrupts between its batches.
 pub fn move_takes_interrupts(ctx: &TestContext) -> TestResult
 {
-    run("ktest: cap_batches call=cap_move", || {
+    run("cap_batches call=cap_move", || {
         let mut source = notification(ctx)?;
         let children = Children::of(ctx, source.0)?;
         let m = latency::measure_call(
@@ -238,7 +238,7 @@ pub fn move_takes_interrupts(ctx: &TestContext) -> TestResult
 /// the band's parent, taking interrupts between its batches.
 pub fn sched_split_takes_interrupts(ctx: &TestContext) -> TestResult
 {
-    run("ktest: cap_batches call=sched_split", || {
+    run("cap_batches call=sched_split", || {
         // The band's parent, of ktest's own, so that its revoke below reaches
         // no capability of ktest's other cases.
         let parent = Owned(
@@ -281,7 +281,7 @@ pub fn sched_split_takes_interrupts(ctx: &TestContext) -> TestResult
 /// the copy's parent and taking interrupts between the drain's batches.
 pub fn cspace_drain_takes_interrupts(ctx: &TestContext) -> TestResult
 {
-    run("ktest: cap_batches call=cspace_drain", || {
+    run("cap_batches call=cspace_drain", || {
         let root = notification(ctx)?;
         let mut copy = Owned(
             cap_copy(root.0, ctx.cspace_cap, RIGHTS_ALL)

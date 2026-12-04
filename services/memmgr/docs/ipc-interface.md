@@ -624,8 +624,8 @@ universal — returns aggregate counts only, no caps and no state change.
 | data[25] | `ledger_spins` — the spin iterations those takes made until the lock served them, a count that only moves up, wrapping |
 | data[26] | `stripe_contended` — the takes of a per-process stripe lock that found it held, a count that only moves up, wrapping |
 | data[27] | `stripe_spins` — the spin iterations those takes made, a count that only moves up, wrapping |
-| data[28] | `restores` — the times memmgr made an evicted chunk resident with its ledger lock held for the whole restore, for a fault or a `SWAP_RESTORE`, a count that only moves up, wrapping ([`memory-pool.md`](memory-pool.md#concurrency) § Concurrency) |
-| data[29] | `restore_held_us` — the microseconds the ledger lock was held across those restores, a sum that only moves up, wrapping |
+| data[28] | `restores` — the times memmgr made an evicted chunk resident for a fault or a `SWAP_RESTORE`, a count that only moves up, wrapping ([`memory-pool.md`](memory-pool.md#concurrency) § Concurrency) |
+| data[29] | `restore_held_us` — the microseconds those restores held the ledger lock: a restore's sections that admit it, select and record its runs, and complete or undo it, its fill and map running with the lock released, and a remap's whole; a sum that only moves up, wrapping |
 | data[30] | `lent_swapped_bytes` — the part of `data[10]` in the chunks of uncommitted regions lent to the committed draws: evicted for a committed draw that found too few free pages while the restore headroom the committed draws leave was short of `data[6]`; `data[11]` counts them and `data[16]`'s floor does not, and a lent chunk's restore is a committed draw ([`memory-pool.md`](memory-pool.md#eviction) § Eviction, Lent chunks) |
 | data[31] | `fault_take_holds` — the holds of memmgr's ledger lock by a demand fault until its map: the selection and record of its run, the funding of its map, an undo, and the one hold of a fault that maps nothing, with its turn's tail; a count that only moves up, wrapping ([`memory-pool.md`](memory-pool.md#concurrency) § Concurrency) |
 | data[32] | `fault_take_timed` — the holds of `data[31]` that memmgr timed: one hold in 16 on average, picked at random as it is taken; a count that only moves up, wrapping |
@@ -2118,7 +2118,7 @@ Lent chunks):
   process's budget node or an ancestor (10) or at the growth floor (9): either admits its
   donations as any other, whatever is left of the region's page-table reservation;
 - with code 9, when a map fails as any map can, and with detail 0 when a restore's store runs
-  cannot be mapped at the stream window or its stored bytes do not decode;
+  cannot be mapped at the receive thread's chunk window or its stored bytes do not decode;
 - with code 6 or 8, when memmgr's metadata arena cannot grow for a restore's run descriptors, or
   the runs cannot be recorded on the chunk;
 - with code 12, when the chunk is on disk and cannot be restored.

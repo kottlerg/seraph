@@ -237,7 +237,7 @@ impl Window
             .saturating_add(self.tail)
             .saturating_add(self.margin());
         crate::log_args(format_args!(
-            "ktest: icount::pmu_exact {} window count={count} low={low} high={high}",
+            "icount::pmu_exact {} window count={count} low={low} high={high}",
             self.name
         ));
         let within = match bound

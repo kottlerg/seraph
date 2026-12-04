@@ -33,7 +33,8 @@
 //! The hwrng read phase reads the entropy driver through a granted SEND on
 //! the `devmgr.class.hwrng` class SEND: a `READ` of the most bytes one reply
 //! carries answers with at least one byte and no more than asked, two such
-//! reads differ, and a `READ` of no bytes answers with none.
+//! reads differ, and a `READ` of no bytes answers with none. A `NOT_READY`
+//! reply is asked again, within a bound, as the protocol tells the caller to.
 //!
 //! The hwrng restart phase kills the entropy driver, through the debug
 //! authority, with a fault at an unmapped address, and requires devmgr to
@@ -461,10 +462,20 @@ fn stray_cap_flood_phase(caps: &Caps)
     let _ = syscall::cap_delete(input);
 }
 
+/// How long [`hwrng_read`] asks again while the entropy driver answers
+/// `NOT_READY`. The driver answers so once its `READ_WAIT` (1000 ms) passes
+/// with its buffer unfilled, and leaves the buffer posted for the caller's
+/// next read (services/drivers/virtio/rng/src/main.rs); QEMU's device fills
+/// it in microseconds, but a loaded host can hold the device's thread past
+/// one wait. A test wait bound.
+const HWRNG_READY_BOUND: Duration = Duration::from_secs(10);
+
 /// One `READ` of `out.len()` bytes on the entropy driver's SEND `driver`:
 /// the bytes it answered with, into the front of `out`, and their count. A
 /// `NOT_READY` reply, which a device that produced nothing within the
-/// driver's wait bound earns, fails the phase: QEMU's device answers at once.
+/// driver's wait bound earns, is asked again, as the protocol tells the
+/// caller to, until [`HWRNG_READY_BOUND`] has passed; the phase fails when
+/// no reply within it carries bytes, and on any other label at once.
 fn hwrng_read(driver: u64, out: &mut [u8]) -> usize
 {
     let asked = out.len();
@@ -472,9 +483,24 @@ fn hwrng_read(driver: u64, out: &mut [u8]) -> usize
     let msg = ipc::IpcMessage::builder(hwrng_protocol::READ)
         .word(0, asked as u64)
         .build();
-    // SAFETY: ipc_buf is the kernel-registered IPC buffer page.
-    let reply = unsafe { ipc::ipc_call(driver, &msg, ipc_buf) }
-        .unwrap_or_else(|_| panic!("hwrng READ({asked}): ipc_call failed"));
+    let start = Instant::now();
+    let mut not_ready = 0u32;
+    let reply = loop
+    {
+        // SAFETY: ipc_buf is the kernel-registered IPC buffer page.
+        let reply = unsafe { ipc::ipc_call(driver, &msg, ipc_buf) }
+            .unwrap_or_else(|_| panic!("hwrng READ({asked}): ipc_call failed"));
+        if reply.label != hwrng_errors::NOT_READY
+        {
+            break reply;
+        }
+        not_ready = not_ready.saturating_add(1);
+        assert!(
+            start.elapsed() < HWRNG_READY_BOUND,
+            "hwrng READ({asked}): {not_ready} NOT_READY replies and none with bytes in \
+             {HWRNG_READY_BOUND:?}"
+        );
+    };
     assert_eq!(
         reply.label,
         hwrng_errors::SUCCESS,
@@ -526,7 +552,11 @@ fn hwrng_read_phase(caps: &Caps)
         "hwrng READ(0) must answer no bytes"
     );
     let _ = syscall::cap_delete(driver);
-    std::os::seraph::log!("drivers_hwrng_read: reads of {n1} and {n2} bytes");
+    std::os::seraph::log!(
+        "drivers_hwrng_read: reads of {} and {}",
+        byte_size::ByteSize(n1 as u64),
+        byte_size::ByteSize(n2 as u64)
+    );
 }
 
 /// The entropy driver's process name: its install path, which devmgr creates
@@ -602,6 +632,7 @@ fn hwrng_restart_phase(caps: &Caps)
     );
     let _ = syscall::cap_delete(driver);
     std::os::seraph::log!(
-        "drivers_hwrng_restart: hwrng served again, withdrawn={ordinal} served={next} bytes={n}"
+        "drivers_hwrng_restart: hwrng served again, withdrawn={ordinal} served={next} size={}",
+        byte_size::ByteSize(n as u64)
     );
 }

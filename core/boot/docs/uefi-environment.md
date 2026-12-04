@@ -134,7 +134,8 @@ from `LocateHandleBuffer` and GOP `QueryMode`. A persistent-store region whose b
 firmware refused to record is freed unzeroed, since the bootloader never wrote it
 ([boot-flow.md](boot-flow.md) § Persistent store). Every other allocation is made once and
 kept; the bootloader does not implement a heap, and the scratch it keeps past
-`ExitBootServices` is recorded in `BootInfo.reclaim_ranges` for the kernel to reclaim.
+`ExitBootServices`, its stack aside (§ Stack), is recorded in `BootInfo.reclaim_ranges` for the
+kernel to reclaim.
 
 ---
 

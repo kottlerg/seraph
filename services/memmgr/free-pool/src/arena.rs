@@ -621,6 +621,68 @@ pub unsafe trait SlotStore
     unsafe fn slot_ptr(&self, idx: NodeIdx) -> *mut Slot;
 }
 
+/// The slots a [`SlotCache`] holds at most.
+pub const SLOT_CACHE_SLOTS: u64 = SLOT_CACHE_LEN as u64;
+
+/// [`SLOT_CACHE_SLOTS`], as the length of a [`SlotCache`]'s array.
+const SLOT_CACHE_LEN: usize = 8;
+
+/// A receive thread's cache of free arena slots, for the records a demand
+/// fault makes (services/memmgr/docs/memory-pool.md § Metadata Arena):
+/// slots [`Arena::fill_cache`] took off the free list, which count as
+/// allocated, each a [`Node::Free`] slot until [`Arena::take`] draws it. A
+/// fixed array of indices, so finding a cached slot reads and writes no slot.
+#[derive(Clone, Copy, Debug)]
+pub struct SlotCache
+{
+    slots: [NodeIdx; SLOT_CACHE_LEN],
+    len: u64,
+}
+
+impl SlotCache
+{
+    /// A cache holding no slot.
+    pub const EMPTY: Self = Self {
+        slots: [NODE_NULL; SLOT_CACHE_LEN],
+        len: 0,
+    };
+
+    /// The slots it holds.
+    #[must_use]
+    pub const fn len(&self) -> u64
+    {
+        self.len
+    }
+
+    /// Whether it holds no slot.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool
+    {
+        self.len == 0
+    }
+
+    /// Hold `idx`; the caller checked there is room.
+    fn push(&mut self, idx: NodeIdx)
+    {
+        if let Some(cell) = usize::try_from(self.len)
+            .ok()
+            .and_then(|i| self.slots.get_mut(i))
+        {
+            *cell = idx;
+            self.len = self.len.saturating_add(1);
+        }
+    }
+
+    /// The last slot it holds, given up.
+    fn pop(&mut self) -> Option<NodeIdx>
+    {
+        let len = self.len.checked_sub(1)?;
+        let idx = *self.slots.get(usize::try_from(len).ok()?)?;
+        self.len = len;
+        Some(idx)
+    }
+}
+
 /// The slot allocator: a free list over every carved slot.
 ///
 /// The last `reserve` free slots are held back from [`Arena::alloc`]; only
@@ -788,6 +850,48 @@ impl<S: SlotStore> Arena<S>
         self.free_head = idx;
         // `idx` is below `carved`, so the free list holds fewer than `carved` slots.
         self.free_count = self.free_count.saturating_add(1);
+    }
+
+    /// Fill `cache` from the free list, outside the reserve, until it holds
+    /// [`SLOT_CACHE_SLOTS`] slots or no slot outside the reserve is free.
+    /// Each slot taken stays a [`Node::Free`] slot, off the free list, until
+    /// [`Arena::take`] draws it. Returns the slots `cache` holds.
+    pub fn fill_cache(&mut self, cache: &mut SlotCache) -> u64
+    {
+        while cache.len < SLOT_CACHE_SLOTS
+        {
+            let Some(idx) = self.alloc(Node::Free, NODE_NULL)
+            else
+            {
+                break;
+            };
+            cache.push(idx);
+        }
+        cache.len
+    }
+
+    /// Take a slot for `node` and `next`: the last one `cache` holds, else a
+    /// free one outside the reserve ([`Arena::alloc`]). `None` when neither
+    /// has one.
+    pub fn take(&mut self, cache: &mut SlotCache, node: Node, next: NodeIdx) -> Option<NodeIdx>
+    {
+        match cache.pop()
+        {
+            Some(idx) =>
+            {
+                self.set(idx, Slot { node, next });
+                Some(idx)
+            }
+            None => self.alloc(node, next),
+        }
+    }
+
+    /// Slots [`Arena::take`] may draw with `cache`: those it holds and those
+    /// [`Arena::alloc`] may take.
+    #[must_use]
+    pub const fn available_with(&self, cache: &SlotCache) -> u64
+    {
+        self.available().saturating_add(cache.len)
     }
 
     /// The slot at `idx`. An index the arena never carved (a logic error)
@@ -1125,6 +1229,79 @@ mod tests
         assert!(arena.alloc_reserved(Node::Free, NODE_NULL).is_some());
         assert!(arena.alloc_reserved(Node::Free, NODE_NULL).is_some());
         assert!(arena.alloc_reserved(Node::Free, NODE_NULL).is_none());
+    }
+
+    #[test]
+    fn fill_cache_takes_free_slots_outside_the_reserve_up_to_its_bound()
+    {
+        let mut arena = Arena::new(VecStore::default());
+        arena.set_reserve(2);
+        let mut cache = SlotCache::EMPTY;
+        assert_eq!(arena.fill_cache(&mut cache), 0);
+        // SAFETY: VecStore grows on write.
+        unsafe { arena.add_page() };
+        assert_eq!(arena.fill_cache(&mut cache), SLOT_CACHE_SLOTS);
+        // The cached slots count as allocated.
+        assert_eq!(arena.free_count(), SLOTS_PER_PAGE - SLOT_CACHE_SLOTS);
+        assert_eq!(
+            arena.available_with(&cache),
+            arena.available() + SLOT_CACHE_SLOTS
+        );
+        // A full cache takes nothing more.
+        assert_eq!(arena.fill_cache(&mut cache), SLOT_CACHE_SLOTS);
+        assert_eq!(arena.free_count(), SLOTS_PER_PAGE - SLOT_CACHE_SLOTS);
+        // Filling from a list short of a cache's bound leaves the reserve.
+        while arena.available() > 3
+        {
+            arena.alloc(Node::Free, NODE_NULL).unwrap();
+        }
+        let mut short = SlotCache::EMPTY;
+        assert_eq!(arena.fill_cache(&mut short), 3);
+        assert_eq!((arena.free_count(), arena.available()), (2, 0));
+        // Every cached slot is distinct, free, and off the free list.
+        let mut held: Vec<_> = cache
+            .slots
+            .iter()
+            .chain(&short.slots[..3])
+            .copied()
+            .collect();
+        assert!(held.iter().all(|&i| arena.get(i).node == Node::Free));
+        held.sort_unstable();
+        held.dedup();
+        assert_eq!(held.len() as u64, SLOT_CACHE_SLOTS + 3);
+        while let Some(i) = arena.alloc_reserved(Node::Free, NODE_NULL)
+        {
+            assert!(!held.contains(&i));
+        }
+    }
+
+    #[test]
+    fn take_draws_the_cache_before_the_free_list()
+    {
+        let mut arena = Arena::new(VecStore::default());
+        // SAFETY: VecStore grows on write.
+        unsafe { arena.add_page() };
+        let mut cache = SlotCache::EMPTY;
+        arena.fill_cache(&mut cache);
+        let cached = cache.slots;
+        let free = arena.free_count();
+        // The cache gives its slots last in first out, writing the record
+        // into each, and leaves the free list alone.
+        for (n, &want) in cached.iter().rev().enumerate()
+        {
+            let idx = arena.take(&mut cache, frame(1), NODE_NULL).unwrap();
+            assert_eq!(idx, want);
+            assert_eq!(arena.get(idx).node, frame(1));
+            assert_eq!(arena.frame_pages(), n as u64 + 1);
+            assert_eq!(arena.free_count(), free);
+        }
+        assert!(cache.is_empty());
+        // An empty cache falls back to the free list, outside the reserve.
+        let idx = arena.take(&mut cache, frame(1), NODE_NULL).unwrap();
+        assert!(!cached.contains(&idx));
+        assert_eq!(arena.free_count(), free - 1);
+        arena.set_reserve(arena.free_count());
+        assert_eq!(arena.take(&mut cache, frame(1), NODE_NULL), None);
     }
 
     #[test]

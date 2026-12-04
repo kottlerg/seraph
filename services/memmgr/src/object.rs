@@ -337,7 +337,7 @@ fn fill_run(
     while at < end
     {
         let Some((mut target, _)) =
-            fault_target(l, rec, f.reg, &f.region, at, aspace_cap).map_err(decline_label)?
+            fault_target(l, rec, f.reg, &f.region, at, aspace_cap, 0).map_err(decline_label)?
         else
         {
             // The page holds data already, from a fault or an earlier

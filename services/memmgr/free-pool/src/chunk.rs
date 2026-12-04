@@ -26,7 +26,9 @@
 //! one slots, whatever runs the region or its process hold. See
 //! `services/memmgr/docs/memory-pool.md` § Chunk table.
 
-use crate::arena::{Arena, FrameDesc, NODE_NULL, Node, NodeIdx, ProcessRecord, SlotStore};
+use crate::arena::{
+    Arena, FrameDesc, NODE_NULL, Node, NodeIdx, ProcessRecord, SlotCache, SlotStore,
+};
 use crate::disk::TAG_BYTES;
 use crate::{DEMAND_CHUNK_PAGES, FreeRun};
 
@@ -978,7 +980,25 @@ pub fn set_entry<S: SlotStore>(
     entry: ChunkEntry,
 ) -> bool
 {
-    if index >= capacity(height) || arena.available() < missing_slots(arena, *root, height, index)
+    let mut none = SlotCache::EMPTY;
+    set_entry_from(arena, &mut none, root, height, index, entry)
+}
+
+/// [`set_entry`], taking the nodes of the path from `cache` first, then
+/// from the free list ([`Arena::take`]). Returns `false`, changing nothing,
+/// when the chunk lies past the table or the two together hold fewer slots
+/// than [`missing_slots`].
+pub fn set_entry_from<S: SlotStore>(
+    arena: &mut Arena<S>,
+    cache: &mut SlotCache,
+    root: &mut NodeIdx,
+    height: u32,
+    index: u64,
+    entry: ChunkEntry,
+) -> bool
+{
+    if index >= capacity(height)
+        || arena.available_with(cache) < missing_slots(arena, *root, height, index)
     {
         return false;
     }
@@ -997,8 +1017,8 @@ pub fn set_entry<S: SlotStore>(
             {
                 Node::ChunkDir([NODE_NULL; DIR_FANOUT])
             };
-            // The check above left a free slot for every missing node.
-            let Some(idx) = arena.alloc(node, NODE_NULL)
+            // The check above left a slot for every missing node.
+            let Some(idx) = arena.take(cache, node, NODE_NULL)
             else
             {
                 return false;
@@ -1645,6 +1665,54 @@ mod tests
         assert_eq!(entry(&a, root, height, far), ChunkEntry::UNBACKED);
         // A chunk past the table is refused whatever the arena holds.
         assert!(!set_entry(&mut a, &mut root, height, 1296, resident(0, 1)));
+    }
+
+    #[test]
+    fn set_entry_from_takes_the_path_from_the_cache_then_the_free_list()
+    {
+        let mut a = arena();
+        let height = table_height(1000);
+        let mut root = NODE_NULL;
+        assert!(set_entry(&mut a, &mut root, height, 0, resident(0, 1)));
+        let far = 999;
+        let need = missing_slots(&a, root, height, far);
+        assert!(need > 1);
+        // A cache one slot short of the path, and one free slot outside the
+        // reserve: neither holds the path alone.
+        let mut cache = SlotCache::EMPTY;
+        a.fill_cache(&mut cache);
+        while cache.len() > need - 1
+        {
+            a.take(&mut cache, Node::Free, NODE_NULL).unwrap();
+        }
+        while a.available() > 1
+        {
+            a.alloc(Node::Free, NODE_NULL).unwrap();
+        }
+        let free = a.free_count();
+        assert!(set_entry_from(
+            &mut a,
+            &mut cache,
+            &mut root,
+            height,
+            far,
+            resident(0, 2)
+        ));
+        assert!(cache.is_empty());
+        assert_eq!(a.free_count(), free - 1);
+        assert_eq!(entry(&a, root, height, far), resident(0, 2));
+        // Short of both, it changes nothing.
+        let mut none = SlotCache::EMPTY;
+        assert_eq!(missing_slots(&a, root, height, 500), need);
+        assert!(!set_entry_from(
+            &mut a,
+            &mut none,
+            &mut root,
+            height,
+            500,
+            resident(0, 1)
+        ));
+        assert_eq!(a.free_count(), free - 1);
     }
 
     #[test]

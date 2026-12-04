@@ -45,8 +45,8 @@ pub mod store;
 pub use arena::{
     Arena, ArenaLayout, Attachment, Commitment, DeferredRun, DiskNode, DiskState, FrameDesc,
     HolderLink, MemObject, NO_REGION_ID, NODE_NULL, Node, NodeHandle, NodeIdx,
-    OBJECT_MAX_ATTACHMENTS, ProcessCaps, ProcessRecord, RegionIds, RegionNode, SLOTS_PER_PAGE,
-    Share, SlotStore, ZERO_FRAME_SPAN, ZeroFrame,
+    OBJECT_MAX_ATTACHMENTS, ProcessCaps, ProcessRecord, RegionIds, RegionNode, SLOT_CACHE_SLOTS,
+    SLOTS_PER_PAGE, Share, SlotCache, SlotStore, ZERO_FRAME_SPAN, ZeroFrame,
 };
 pub use budget::{
     BudgetCells, BudgetNode, ChargeError, Count, NO_MAX, NodeError, NodeSpec,

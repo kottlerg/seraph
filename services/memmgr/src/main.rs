@@ -24,9 +24,10 @@ use free_pool::{
     DemandRegion, Evict, Fit, FrameDesc, FreeRun, Grant, Ledger, MAX_GRANT_RUNS, NO_MAX,
     NO_REGION_ID, NODE_NULL, Node, NodeError, NodeHandle, NodeIdx, NodeSpec, PROCESS_SLOTS,
     PT_DONATION_PAGES, PressureBits, PressureLevel, PressureState, RecheckBudget, RegionError,
-    ResidentPath, ResizeError, SUB_NODE_SLOTS, SealError, SelectError, Share, SlotStore, WordStore,
-    ZERO_FRAME_SPAN, arena::Slot, chunk::table_height, chunk_count, chunk_for, commit::grow_need,
-    commit::regrow_need, fault_window, leaf_windows, pending_from, region_grants, reserve_pages,
+    ResidentPath, ResizeError, SLOT_CACHE_SLOTS, SUB_NODE_SLOTS, SealError, SelectError, Share,
+    SlotCache, SlotStore, WordStore, ZERO_FRAME_SPAN, arena::Slot, chunk::table_height,
+    chunk_count, chunk_for, commit::grow_need, commit::regrow_need, fault_window, leaf_windows,
+    pending_from, region_grants, reserve_pages,
 };
 
 use free_pool::lock::{HoldTimes, Once, SpinRwLock, SpinWriteGuard, StripeGuard, Stripes};
@@ -951,6 +952,14 @@ fn recheck_deferred(l: &mut MemLedger) -> u64
 /// take freed), so one slot covers it. Every other allocation sees the arena
 /// as full before the reserve and grows it.
 const ARENA_RETURN_RESERVE: u64 = 1;
+
+/// The slots a receive thread's cache of free arena slots holds at least
+/// after its turn's tail ([`refill_slots`]), half its bound
+/// (`free_pool::SLOT_CACHE_SLOTS`): a fault takes at most the run's
+/// descriptor and one node per level of its chunk's path, so the cache
+/// records most faults whole, and one refill in two faults or more keeps it
+/// filled.
+const SLOT_CACHE_MARK: u64 = SLOT_CACHE_SLOTS / 2;
 
 /// Return `run` to the pool through the arena's reserve: the last resort
 /// once growth is ruled out. When even the reserve is spent, the run stays
@@ -3475,7 +3484,9 @@ fn handle_fault(held: &mut Held, req: &IpcMessage, answer: &mut Answer)
     // a fragmented pool, the largest free run, mapped over the part of the
     // span around the faulting page (services/memmgr/docs/memory-pool.md
     // § Demand faults).
-    let (mut target, span_pages) = match fault_target(l, rec, reg, &region, page_base, aspace_cap)
+    let cached = answer.slots.len();
+    let found = fault_target(l, rec, reg, &region, page_base, aspace_cap, cached);
+    let (mut target, span_pages) = match found
     {
         Ok(Some(found)) => found,
         Ok(None) =>
@@ -3490,7 +3501,8 @@ fn handle_fault(held: &mut Held, req: &IpcMessage, answer: &mut Answer)
         }
     };
     target.cache = answer.cache;
-    match serve_span(held, &target, &region, reg, req.word(2), span_pages)
+    let slots = &mut answer.slots;
+    match serve_span(held, &target, &region, reg, req.word(2), span_pages, slots)
     {
         Ok(()) =>
         {
@@ -3508,7 +3520,10 @@ fn handle_fault(held: &mut Held, req: &IpcMessage, answer: &mut Answer)
 /// its span: the part of the page's chunk around it that no earlier run
 /// backs, read from the chunk's entry in the region's chunk table, once the
 /// arena slots recording a run there takes (its descriptor, and the chunk's
-/// path in the table) are secured. `None` when the page itself is backed.
+/// path in the table) are secured: `cached` of them in the faulting
+/// thread's slot cache, which the record draws first
+/// (`free_pool::Ledger::back_chunk_pinned`), the rest free in the arena.
+/// `None` when the page itself is backed.
 /// Shared by a fault ([`handle_fault`]) and `MAKE_RESIDENT`'s read of an
 /// attachment ([`resident_origin`]).
 ///
@@ -3521,6 +3536,7 @@ fn fault_target(
     region: &DemandRegion,
     page_base: u64,
     aspace_cap: u64,
+    cached: u64,
 ) -> Result<Option<(FaultTarget, u32)>, (FaultDecline, u64)>
 {
     let (chunk_base, chunk_pages) = chunk_for(region, page_base);
@@ -3534,7 +3550,8 @@ fn fault_target(
     };
     let span_start = chunk_base.saturating_add(u64::from(first).saturating_mul(PAGE_SIZE));
     let span_end = chunk_base.saturating_add(u64::from(end).saturating_mul(PAGE_SIZE));
-    let need = l.back_slots(reg, page_base);
+    // The slots the thread's cache holds count toward the record's.
+    let need = l.back_slots(reg, page_base).saturating_sub(cached);
     let committed = l.is_committed(reg).then_some(reg);
     if !ensure_committed_slots(l, need, committed)
     {
@@ -3576,7 +3593,7 @@ fn resident_origin(
 {
     let page_base = va & !(PAGE_SIZE - 1);
     let past = page_base.saturating_add(PAGE_SIZE);
-    let Some((target, _)) = fault_target(l, rec, reg, region, page_base, aspace_cap)?
+    let Some((target, _)) = fault_target(l, rec, reg, region, page_base, aspace_cap, 0)?
     else
     {
         return Ok((past, false));
@@ -3599,8 +3616,8 @@ struct FaultTarget
     span: (u64, u64),
     /// The faulting page.
     page_base: u64,
-    /// The arena slots recording the run takes, held through a page-table
-    /// top-up.
+    /// The arena slots recording the run takes beyond those the faulting
+    /// thread's slot cache holds, kept free through a page-table top-up.
     held: u64,
     /// The region's slot when it is committed: its commitment carries the
     /// run's charge, its page-table reservation the donations the map needs,
@@ -3643,12 +3660,13 @@ fn back_fault_span(
     span_pages: u32,
     fill: Fill,
     mut unmap: Option<(u64, u64)>,
+    slots: &mut SlotCache,
 ) -> Result<(), (FaultDecline, u64)>
 {
     let mut cap = span_pages;
     loop
     {
-        let frame = take_fault_run(held, target, reg, cap)?;
+        let frame = take_fault_run(held, target, reg, cap, slots)?;
         // The run is recorded and charged: the map's funding admits no
         // pending pages beside it, and holds no slot for its record.
         let placed = FaultTarget {
@@ -3742,6 +3760,7 @@ fn take_fault_run(
     target: &FaultTarget,
     reg: NodeIdx,
     cap: u32,
+    slots: &mut SlotCache,
 ) -> Result<FrameDesc, (FaultDecline, u64)>
 {
     let grant = select_fault_run(l, target, cap).map_err(|reason| (reason, 0))?;
@@ -3756,7 +3775,7 @@ fn take_fault_run(
         charge: NODE_NULL,
     };
     if !ensure_committed_slots(l, target.held, target.committed)
-        || l.back_chunk_pinned(target.rec, reg, frame).is_err()
+        || l.back_chunk_pinned(target.rec, reg, frame, slots).is_err()
     {
         insert_run(
             l,
@@ -4327,12 +4346,13 @@ fn serve_span(
     reg: NodeIdx,
     access: u64,
     span_pages: u32,
+    slots: &mut SlotCache,
 ) -> Result<(), (FaultDecline, u64)>
 {
     match held.attachment(reg)
     {
-        Some(att) => attachment_fault(held, target, region, reg, att, access, span_pages),
-        None => back_fault_span(held, target, reg, span_pages, Fill::Zero, None),
+        Some(att) => attachment_fault(held, target, region, reg, att, access, span_pages, slots),
+        None => back_fault_span(held, target, reg, span_pages, Fill::Zero, None, slots),
     }
 }
 
@@ -4347,6 +4367,10 @@ fn serve_span(
 ///
 /// # Errors
 /// The [`FaultDecline`] and its detail word ([`decline_fault`]).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the fault's hold, target, region and its slot, attachment, access, span and slot cache are each read here"
+)]
 fn attachment_fault(
     held: &mut Held,
     target: &FaultTarget,
@@ -4355,6 +4379,7 @@ fn attachment_fault(
     att: Attachment,
     access: u64,
     span_pages: u32,
+    slots: &mut SlotCache,
 ) -> Result<(), (FaultDecline, u64)>
 {
     if access & FAULT_ACCESS_WRITE == 0
@@ -4363,12 +4388,12 @@ fn attachment_fault(
     }
     if held.zero_frame(att.object).is_none()
     {
-        return copy_object_page(held, target, region, reg, att);
+        return copy_object_page(held, target, region, reg, att, slots);
     }
     // The span's pages map its zero frame or nothing: they are unmapped
     // before the run is mapped writable there.
     let span = (target.span.0, u64::from(span_pages));
-    back_fault_span(held, target, reg, span_pages, Fill::Zero, Some(span))
+    back_fault_span(held, target, reg, span_pages, Fill::Zero, Some(span), slots)
 }
 
 /// The maps of the origin of the attachment `att` over the part of the
@@ -4509,6 +4534,7 @@ fn copy_object_page(
     region: &DemandRegion,
     reg: NodeIdx,
     att: Attachment,
+    slots: &mut SlotCache,
 ) -> Result<(), (FaultDecline, u64)>
 {
     let src_va = object_page_va(held, target, region, att)?;
@@ -4519,6 +4545,7 @@ fn copy_object_page(
         1,
         Fill::Copy(src_va),
         Some((target.page_base, 1)),
+        slots,
     )
 }
 
@@ -5818,6 +5845,9 @@ struct Answer
     /// This thread's cache of free demand-chunk runs (`free_pool::FreePool`),
     /// [`NODE_NULL`] while it has none.
     cache: NodeIdx,
+    /// This thread's cache of free arena slots, from which its demand faults
+    /// record their runs first ([`refill_slots`]).
+    slots: SlotCache,
 }
 
 impl Answer
@@ -5843,6 +5873,7 @@ impl Answer
             ipc_buf,
             chunk_buf,
             cache: NODE_NULL,
+            slots: SlotCache::EMPTY,
         }
     }
 
@@ -6764,6 +6795,31 @@ fn refill_cache(held: &mut Held, answer: &mut Answer)
     }
 }
 
+/// Refill this thread's cache of free arena slots when it holds fewer than
+/// [`SLOT_CACHE_MARK`] (services/memmgr/docs/memory-pool.md § Metadata
+/// Arena): the cache takes free slots outside the arena's reserve
+/// (`free_pool::Arena::fill_cache`). At NORMAL, when too few are free, the
+/// arena grows first ([`ensure_slots`]), after the reply goes alone
+/// ([`Answer::flush`]); at any other level the cache takes only the slots
+/// already free, so the pages a growth takes stay with the pool.
+fn refill_slots(held: &mut Held, answer: &mut Answer)
+{
+    let have = answer.slots.len();
+    if have >= SLOT_CACHE_MARK
+    {
+        return;
+    }
+    let want = SLOT_CACHE_SLOTS.saturating_sub(have);
+    if held.arena.available() < want && current_pressure() == PressureLevel::Normal
+    {
+        answer.flush(held);
+        // A failed growth leaves the slots already free, which the cache
+        // still takes.
+        let _ = ensure_slots(held, want);
+    }
+    held.arena.fill_cache(&mut answer.slots);
+}
+
 /// A receive thread other than the main one: register its IPC buffer page,
 /// `ipc_page`, and serve, with the chunk buffer of its slot.
 extern "C" fn receive_entry(ipc_page: u64) -> !
@@ -6834,6 +6890,7 @@ fn serve(
         // After the pressure step, which drains the caches when the level
         // left NORMAL, so a refill starts only at NORMAL.
         refill_cache(&mut held, &mut answer);
+        refill_slots(&mut held, &mut answer);
         let wait = if evict::in_flight() || evict::clocking()
         {
             reclaim_wait_ms

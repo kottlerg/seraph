@@ -680,7 +680,9 @@ the zero off every other request's path:
   the zero.
 - The charge holds the room the grant was admitted to against every other admission, and keeps the
   node alive whatever teardown runs meanwhile: a budget node is freed only once nothing refers to
-  it and nothing is charged to it.
+  it and nothing is charged to it. The runs count in the records' pages (`held_pages`) meanwhile,
+  so the accounts `QUERY_POOL_STATUS` reports still sum to the pool's total (§ Eviction,
+  Accounting).
 - With the stripe and G taken again, the requester is looked up afresh, and the node handle it
   charges with `REQUEST_CHARGE_NODE`: when either has gone, or the arena has no slot left for the
   grant's descriptors, every run goes back to the pool, zero, and the request fails. A zero that
@@ -1995,8 +1997,10 @@ all-zero page, nothing. When memmgr cannot start the worker at boot it evicts no
 
 **Accounting.** The identity `system_ram == kernel_reserved + pool_total` holds across eviction and
 restore, with `pool_total = free + deferred + Σ records + metadata + store`, where `store` is the
-pages the compressed store holds. `QUERY_POOL_STATUS` reports each term, the records' pages as
-`held_bytes` and the metadata's as `metadata_bytes`, so a page in none of them shows
+pages the compressed store holds, and `Σ records` counts a grant's runs while memmgr zeroes them,
+before its record holds them (§ Concurrency, A grant's zero). `QUERY_POOL_STATUS` reports each
+term, the records' pages as `held_bytes` and the metadata's as `metadata_bytes`, so a page in none
+of them shows
 ([`ipc-interface.md`](ipc-interface.md) § Label 6). The worker's thread and Notification are
 memmgr's metadata. A budget node stays charged for its evicted pages: a charge counts logical pages,
 resident and swapped. A raw chunk's runs stay in its record's terms until its write ends.

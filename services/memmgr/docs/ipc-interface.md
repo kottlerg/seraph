@@ -625,7 +625,7 @@ universal — returns aggregate counts only, no caps and no state change.
 | data[18] | `committed_swapped_bytes` — the part of `data[8]` the evicted chunks of committed regions hold for their restores: the subset of `data[10]` in committed regions, which `promised` holds again once a chunk holds no frame of its own ([`memory-pool.md`](memory-pool.md#commit) § Commit, Overcommit); the rest of `data[8]` is the commitments' pages never backed or discarded and their page-table and metadata bounds |
 | data[19] | `cspace_used_slots` — the used slots of memmgr's own `CSpace` (`CAP_INFO_CSPACE_USED`), a count, not bytes: the caps memmgr holds, its free runs' and grants' among them, so a cap it kept by mistake raises it for good ([`memory-pool.md`](memory-pool.md#cspace-headroom) § CSpace headroom; § Capability Transfer) |
 | data[20] | `metadata_bytes` — subset of `pool_total_bytes` memmgr holds as its own metadata, charged to no node: its arena's pages, its process index's and its swap slot map's, the zero frames it keeps, its receive threads' runs, and the pages it retyped into its own page tables, `CSpace` growth and eviction worker ([`memory-pool.md`](memory-pool.md#metadata-arena) § Metadata Arena); none goes back to the free runs but a zero frame a refused request took |
-| data[21] | `held_bytes` — subset of `pool_total_bytes` the frame records of processes and memory objects hold, each charged to a budget node: grants and page-table donations, the runs backing regions, a copy a make-private drew, and an object's frames; a run on the deferred list or in the store is not counted ([`memory-pool.md`](memory-pool.md#per-process-tracking) § Per-Process Tracking) |
+| data[21] | `held_bytes` — subset of `pool_total_bytes` the frame records of processes and memory objects hold, each charged to a budget node: grants and page-table donations, the runs backing regions, a copy a make-private drew, and an object's frames, and a grant's runs while memmgr zeroes them, before a record holds them ([`memory-pool.md`](memory-pool.md#concurrency) § Concurrency, A grant's zero); a run on the deferred list or in the store is not counted ([`memory-pool.md`](memory-pool.md#per-process-tracking) § Per-Process Tracking) |
 | data[22] | `draw_short` — 1 while a committed draw has found too few free pages since the draw room (`data[16]`) last opened, which keeps memmgr evicting for frames until it opens again, and 0 from the turn that ends with it open; read with `data[16]` in the one reply. It is that latch alone: with it 0, memmgr may still evict while `data[3]` is below `data[8]` ([`memory-pool.md`](memory-pool.md#commit) § Commit, Overcommit) |
 | data[23] | `cached_bytes` — subset of `data[3]` the receive threads' caches hold: free runs of exactly `DEMAND_CHUNK_PAGES` pages, owned, mapped nowhere and charged to no node, a multiple of `DEMAND_CHUNK_BYTES`; drained into the free runs below `PRESSURE_NORMAL` and before a selection fails ([`memory-pool.md`](memory-pool.md#per-cpu-caches) § Per-CPU caches) |
 | data[24] | `ledger_contended` — the takes of memmgr's ledger lock that found it held, a count that only moves up, wrapping ([`memory-pool.md`](memory-pool.md#concurrency) § Concurrency) |
@@ -702,9 +702,10 @@ total net of eviction.
 
 The pages in no account are `data[2]` less `data[3]`, `data[4]`, `data[9]`,
 `metadata_bytes` (`data[20]`) and `held_bytes` (`data[21]`): every page of the
-pool is free, deferred, in the store, memmgr's metadata, held by a frame record,
-or in no account. memmgr keeps each page it owns in one of the five accounts, so
-the pages in no account do not rise while it loses none; a reader that finds
+pool is free, deferred, in the store, memmgr's metadata, held by a frame record
+or a grant memmgr is zeroing, or in no account. memmgr keeps each page it owns
+in one of the five accounts, so the pages in no account do not rise while it
+loses none; a reader that finds
 them above an earlier read once eviction has settled (`data[9]` and `data[10]`
 zero) has found pages memmgr lost. Each of the five accounts is kept as a
 running sum, so the reply costs no walk.

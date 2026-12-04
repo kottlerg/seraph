@@ -462,6 +462,11 @@ pub struct Ledger<S, W>
     /// bounds ([`crate::commit`]). Atomic, so a holder of the ledger lock
     /// shared reads it; written through `&mut self` only.
     promised: AtomicU64,
+    /// Pool pages taken for grants and on no frame record yet, charged in
+    /// flight while their zero runs ([`Ledger::charge_in_flight`]), which
+    /// [`Ledger::held_pages`] counts with the frame records. Atomic, as
+    /// `promised` is.
+    in_flight: AtomicU64,
     /// Pool pages the compressed store holds: the store runs of every compressed
     /// chunk.
     store_pages: u64,
@@ -532,6 +537,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             index: ProcessIndex::new(words),
             section: SectionState::NEW,
             promised: AtomicU64::new(0),
+            in_flight: AtomicU64::new(0),
             store_pages: 0,
             swapped_pages: 0,
             raw_chunks: 0,
@@ -562,12 +568,15 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// Pool pages the frame records of processes and memory objects hold
     /// ([`Node::Frame`]): a process's grants and page-table donations, the
     /// runs backing its regions, a copy a make-private drew, and an object's
-    /// frames. Each is charged to a budget node. A run on the deferred list or
-    /// in the store is not counted.
+    /// frames; and a grant's runs while their zero runs, before any record
+    /// holds them ([`Self::charge_in_flight`]). Each is charged to a budget
+    /// node. A run on the deferred list or in the store is not counted.
     #[must_use]
     pub fn held_pages(&self) -> u64
     {
-        self.arena.frame_pages()
+        self.arena
+            .frame_pages()
+            .saturating_add(self.in_flight.load(Ordering::Relaxed))
     }
 
     /// Pool pages memmgr holds as its own metadata, charged to no node: the
@@ -2955,10 +2964,14 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// grant was admitted to against every other admission, and keeps the node
     /// alive whatever teardown runs meanwhile ([`budget::uncharge`] frees a
     /// node only once nothing refers to it and nothing is charged to it), so
-    /// [`Ledger::uncharge_in_flight`] finds it.
+    /// [`Ledger::uncharge_in_flight`] finds it. The pages count in
+    /// [`Ledger::held_pages`] meanwhile, so the accounts `QUERY_POOL_STATUS`
+    /// reports still sum to the pool's total.
     pub fn charge_in_flight(&mut self, node: NodeIdx, pages: u64)
     {
         budget::charge(&mut self.arena, node, pages);
+        let n = self.in_flight.get_mut();
+        *n = n.saturating_add(pages);
     }
 
     /// Release a charge [`Ledger::charge_in_flight`] made, freeing the node
@@ -2966,6 +2979,8 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     pub fn uncharge_in_flight(&mut self, node: NodeIdx, pages: u64)
     {
         budget::uncharge(&mut self.arena, node, pages);
+        let n = self.in_flight.get_mut();
+        *n = n.saturating_sub(pages);
     }
 
     /// The budget node the frame `f` of the record `r`'s frame list is
@@ -7429,8 +7444,11 @@ mod tests
             .unwrap();
         let child_node = l.record(child).unwrap().budget;
         assert!(l.push_frame(child, frame(1, 3, 0x1000, UNMAPPED)));
+        let held = l.held_pages();
         l.charge_in_flight(child_node, 7);
         assert_eq!(usage(&l, parent), (0, 10));
+        // The runs, out of the pool and on no record, count as held.
+        assert_eq!(l.held_pages(), held + 7);
         // The requester dies while its grant is zeroed: its frames go back,
         // and its node stays, charged with the grant alone.
         l.remove_process(2, pool_all, |_| {}).unwrap();
@@ -7444,6 +7462,7 @@ mod tests
         l.uncharge_in_flight(child_node, 7);
         assert!(budget::node(&l.arena, child_node).is_none());
         assert_eq!(usage(&l, parent), (0, 0));
+        assert_eq!(l.held_pages(), 0);
     }
 
     #[test]
@@ -7692,7 +7711,7 @@ mod tests
         assert_eq!(l.swapped_pages(), swapped);
         assert_eq!(l.lent_pages(), lent);
         assert_eq!(l.raw_chunks(), raw);
-        assert_eq!(l.held_pages(), frames);
+        assert_eq!(l.held_pages(), frames + l.in_flight.load(Ordering::Relaxed));
         assert_eq!(l.deferred.pages(), deferred);
         l.pool.free_pages() + store + frames + deferred
     }

@@ -2744,10 +2744,11 @@ impl PerCpuScheduler
     /// pull may take them.
     ///
     /// The rule reads this CPU's running level, which its `schedule` stores
-    /// under `self.lock` at the dispatch and again after it releases it (the
-    /// flip or the same-thread re-mark, or the idle level), so two reads under the lock can differ: a
-    /// caller that judges a scan against the rule passes the scan the value it
-    /// judges by ([`find_runnable_in`](Self::find_runnable_in)).
+    /// under `self.lock` at the dispatch and at the same-thread re-mark, and
+    /// after it releases it at the flip or as the idle level, so two reads
+    /// under the lock can differ: a caller that judges a scan against the rule
+    /// passes the scan the value it judges by
+    /// ([`find_runnable_in`](Self::find_runnable_in)).
     pub fn front_segment(&self, puller: Puller) -> FrontSegment
     {
         let fair_rank = level_rank(syscall::PRIORITY_MIN);

@@ -1679,8 +1679,9 @@ pub const RIGHTS_IOPORT_USE: u64 = 1 << 0;
 /// `SbiControl`: may forward the SBI System Reset (SRST) extension (RISC-V only).
 pub const RIGHTS_SBI_RESET: u64 = 1 << 0;
 
-/// `SbiControl`: may forward the SBI System Suspend (SUSP) extension (RISC-V only).
-pub const RIGHTS_SBI_SUSPEND: u64 = 1 << 1;
+// Bit 1 is reserved: `SYS_SBI_CALL` never forwards the SBI System Suspend (SUSP)
+// extension, and no other extension's right takes the bit
+// (docs/capability-model.md § `SbiControl`).
 
 /// `SbiControl`: may forward the SBI CPPC perf-control extension (RISC-V only).
 pub const RIGHTS_SBI_CPPC: u64 = 1 << 2;
@@ -1688,12 +1689,9 @@ pub const RIGHTS_SBI_CPPC: u64 = 1 << 2;
 /// `SbiControl`: may forward the read-only SBI Base extension (RISC-V only).
 pub const RIGHTS_SBI_BASE: u64 = 1 << 3;
 
-/// `SbiControl`: may forward the SBI Debug Console (DBCN) extension (RISC-V only).
-pub const RIGHTS_SBI_DBCN: u64 = 1 << 4;
-
-// Bit 5 is reserved: `SYS_SBI_CALL` never forwards the SBI Performance Monitoring
-// Unit (PMU) extension, and no other extension's right takes the bit
-// (docs/capability-model.md § `SbiControl`).
+// Bits 4 and 5 are reserved: `SYS_SBI_CALL` never forwards the SBI Debug Console
+// (DBCN) or Performance Monitoring Unit (PMU) extension, and no other extension's
+// right takes either bit (docs/capability-model.md § `SbiControl`).
 
 // EntropyControl ──
 
@@ -2796,13 +2794,7 @@ mod tests
             // IoPort
             &[RIGHTS_IOPORT_USE],
             // SbiControl
-            &[
-                RIGHTS_SBI_RESET,
-                RIGHTS_SBI_SUSPEND,
-                RIGHTS_SBI_CPPC,
-                RIGHTS_SBI_BASE,
-                RIGHTS_SBI_DBCN,
-            ],
+            &[RIGHTS_SBI_RESET, RIGHTS_SBI_CPPC, RIGHTS_SBI_BASE],
             // EntropyControl
             &[RIGHTS_ENTROPY_CONTRIBUTE],
             // KernelLog

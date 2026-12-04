@@ -225,7 +225,9 @@ Out of scope for v0.1.0; deferred until concrete consumers exist:
 
 - **Suspend** (ACPI S3) and **hibernate** (ACPI S4) — RAM-image
   persistence, driver quiescence protocol, BSP/AP resume vector. RISC-V
-  deep sleep via the SBI System Suspend (SUSP) extension.
+  deep sleep via the SBI System Suspend (SUSP) extension needs a kernel-owned
+  sleep entry first: `SYS_SBI_CALL` does not forward SUSP, whose caller would
+  choose the S-mode resume address.
 - **Runtime power management** — per-device D-states, CPU C-states / idle
   governors, frequency scaling.
 - **Battery and thermal monitoring** — ACPI `_BST` / `_TZ`, RISC-V

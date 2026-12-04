@@ -4206,9 +4206,10 @@ Forward a sanctioned SBI firmware call to M-mode on RISC-V, gated by a per-exten
 **Return:** `rax`/`a0`: the SBI call's return value on success; `SyscallError` on
 failure. A nonzero SBI firmware error collapses to `NotSupported`.
 
-Only a fixed set of five extensions is forwardable (SRST, SUSP, CPPC, BASE, DBCN);
-each maps to a distinct `SbiControl` right. Extensions outside that set are rejected
-(see [capability-model.md](../../../docs/capability-model.md) § SbiControl (RISC-V only)).
+Only a fixed set of three extensions is forwardable (SRST, CPPC, BASE); each maps to a
+distinct `SbiControl` right. Extensions outside that set are rejected, System Suspend (SUSP) and
+the Debug Console (DBCN) among them, since their arguments name physical addresses (see
+[capability-model.md](../../../docs/capability-model.md) § SbiControl (RISC-V only)).
 
 **Capability requirement:** `sbi_cap` must be an `SbiControl` cap holding the right that
 `extension` maps to.

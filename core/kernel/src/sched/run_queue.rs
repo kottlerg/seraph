@@ -613,13 +613,34 @@ impl RunQueue
     fn uncount(&mut self, tcb: *mut ThreadControlBlock, ahead: Option<*mut ThreadControlBlock>)
     {
         // SAFETY: tcb is a valid TCB this queue just unlinked, under the lock.
-        let link = unsafe { fair_link(tcb) };
-        if link.place == FairPlace::Out
+        let place = unsafe { (*tcb).fair.place };
+        if place == FairPlace::Out
         {
             return;
         }
-        self.queued_quanta = self.queued_quanta.saturating_sub(u32::from(link.quantum));
-        if link.place == FairPlace::Tail && self.in_due_chain(tcb)
+        // SAFETY: as at the read above.
+        let quantum = unsafe { (*tcb).fair.quantum };
+        self.queued_quanta = self.queued_quanta.saturating_sub(u32::from(quantum));
+        if place == FairPlace::Segment
+        {
+            // A segment link holds no due point and no chain link
+            // (`count_in_segment`), so clearing its place and quantum leaves
+            // `FairLink::OUT`, as the full write below would.
+            #[cfg(debug_assertions)]
+            {
+                // SAFETY: as at the read above.
+                let held = unsafe { fair_link(tcb) };
+                debug_assert!(held.due == 0 && held.prev.is_none() && held.next.is_none());
+            }
+            // SAFETY: as at the read above.
+            unsafe { (*tcb).fair.place = FairPlace::Out };
+            // SAFETY: as at the read above.
+            unsafe { (*tcb).fair.quantum = 0 };
+            return;
+        }
+        // SAFETY: as at the read above.
+        let link = unsafe { fair_link(tcb) };
+        if self.in_due_chain(tcb)
         {
             let heir = ahead.filter(|&p| {
                 // SAFETY: p was linked ahead of tcb on this queue.
@@ -665,16 +686,8 @@ impl RunQueue
         }
         // A tail thread keeps its due point out of the queue, for a hand-back
         // that returns it to the tail (`PerCpuScheduler::enqueue_handed_back`).
-        let due = if link.place == FairPlace::Tail
-        {
-            link.due
-        }
-        else
-        {
-            0
-        };
         let out = FairLink {
-            due,
+            due: link.due,
             ..FairLink::OUT
         };
         // SAFETY: as at the read above.
@@ -1774,6 +1787,20 @@ impl PerCpuScheduler
         true
     }
 
+    /// Heal a `non_empty` bit set for queue `q` while the queue is empty, a
+    /// desynchronised state [`dequeue_highest`](Self::dequeue_highest) finds,
+    /// and return the idle thread.
+    #[cold]
+    fn heal_stale_bit(&self, q: usize) -> *mut ThreadControlBlock
+    {
+        // Invariant: the `non_empty` bit is set iff the queue is non-empty.
+        // If desynchronised, heal the stale bit and fall back to idle rather
+        // than panicking the whole kernel.
+        debug_assert!(false, "non_empty bit set but queue {q} is empty");
+        self.non_empty.fetch_and(!(1 << q), Ordering::Relaxed);
+        self.idle()
+    }
+
     /// Dequeue the head TCB of the highest non-empty run queue (the highest RT
     /// level with a ready thread, else the fair queue), or return `idle` if all
     /// queues are empty.
@@ -1802,31 +1829,35 @@ impl PerCpuScheduler
         // SAFETY: the caller holds `self.lock` (contract), so no other
         // reference to the queues is live.
         let queues = unsafe { self.queues.as_mut_unchecked() };
-        let clock = self.fair_clock.load(Ordering::Relaxed);
         // A due tail thread is taken ahead of the front segment; a fair thread
         // taken with the segment empty is a tail thread too.
+        let Some(queue) = queues.get_mut(q)
+        else
+        {
+            return self.heal_stale_bit(q);
+        };
         let mut from_tail = false;
-        let Some((queue, tcb)) = queues.get_mut(q).and_then(|queue| {
-            let due = q == FAIR_QUEUE && queue.tail_due(clock);
-            from_tail = q == FAIR_QUEUE && (due || queue.front.is_none());
-            let taken = if due
+        let taken = if q == FAIR_QUEUE
+        {
+            let due = queue.tail_due(self.fair_clock.load(Ordering::Relaxed));
+            from_tail = due || queue.front.is_none();
+            if due
             {
                 queue.dequeue_tail_head()
             }
             else
             {
                 queue.dequeue()
-            };
-            taken.map(|tcb| (queue, tcb))
-        })
+            }
+        }
         else
         {
-            // Invariant: the `non_empty` bit is set iff the queue is
-            // non-empty. If desynchronised, heal the stale bit and fall back
-            // to idle rather than panicking the whole kernel.
-            debug_assert!(false, "non_empty bit set but queue {q} is empty");
-            self.non_empty.fetch_and(!(1 << q), Ordering::Relaxed);
-            return self.idle();
+            queue.dequeue()
+        };
+        let Some(tcb) = taken
+        else
+        {
+            return self.heal_stale_bit(q);
         };
         // Debug: detect use-after-free via magic cookie.
         // tcb is from the run queue; magic field is always readable on valid TCB.

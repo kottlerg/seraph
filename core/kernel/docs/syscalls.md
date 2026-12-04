@@ -1894,8 +1894,8 @@ one batch to the next.
 
 Between two batches the call takes the interrupts pending on its CPU and then, when that CPU's
 return work holds a stop, an upcall, or a run-limit fault, or a preemption with a thread queued on
-the CPU that outranks the caller or with a home pass's displacement request naming the caller
-([scheduler.md](scheduler.md) § Wake Preemption, The home pass's displacement), or when the caller
+the CPU that outranks the caller or with a displacement request naming the caller
+([scheduler.md](scheduler.md) § Wake Preemption, A displacement), or when the caller
 is marked to leave the CPU (stopped by
 `SYS_THREAD_STOP`, held by `SYS_ASPACE_HOLD`, or moved by a hard-affinity change;
 [scheduling-internals.md](scheduling-internals.md) § Return Work), returns the pages zeroed so far;
@@ -1905,9 +1905,11 @@ The return work is read only between batches, so every call zeroes at least one 
 that is always outranked still advances. A slice expiry does not end the call: a tick that lands in
 a window between batches refills the slice without rescheduling, as in every preemption-disabled
 window (§ `SYS_THREAD_STOP`, Latency contract). The return switches only to a thread that outranks
-the caller, or, when a home pass displaces the caller, to the head of the CPU's front segment: the
-threads passed there, the one passed home among them, run in the order of their links before the
-caller ([scheduler.md](scheduler.md) § Run Queue Structure). Any other thread at the caller's own
+the caller, or, when a displacement names the caller, to the thread the CPU's dispatch takes then:
+for a home pass or a pull, the head of the CPU's front segment, whose threads, the one passed home
+among them, run in the order of their links before the caller, which joins the segment's end; for
+a tick that found a thread at the tail of the fair queue due, the first thread behind the segment
+([scheduler.md](scheduler.md) § Run Queue Structure). Any other thread at the caller's own
 level runs at the caller's first slice expiry with preemption enabled after that refill, a full
 slice later at the least, not when the call returns. A
 batch after the first whose checks fail (a split shrank the region, a retype reached the range, the
@@ -4534,8 +4536,9 @@ intact (see [capability-internals.md](capability-internals.md) § Safe Delegatio
   bounded batches or in preempt-disabled, interrupt-enabled windows, and re-check
   state between batches (see [scheduling-internals.md](scheduling-internals.md)
   § Lock Hierarchy). `SYS_MEMORY_ZERO` and `SYS_MEMORY_WRITE`, whose length the caller chooses,
-  also return between two of their batches when a thread may outrank the caller or a home pass
-  displaces it, with the pages stored so far (§ `SYS_MEMORY_ZERO`, § `SYS_MEMORY_WRITE`).
+  also return between two of their batches when a thread may outrank the caller or a displacement
+  names it (a home pass, a pull that keeps a pass, or a tick that finds a tail thread due), with the
+  pages stored so far (§ `SYS_MEMORY_ZERO`, § `SYS_MEMORY_WRITE`).
 
 - **Blocking syscalls are interruptible.** Any syscall that can block (`SYS_IPC_CALL`,
   `SYS_IPC_RECV`, `SYS_IPC_REPLY_RECV`, `SYS_NOTIFICATION_WAIT`, `SYS_EVENT_RECV`,

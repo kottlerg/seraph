@@ -132,6 +132,17 @@ pub enum BootError
     /// do not parse (docs/signing.md § Trust Store). A boot past it would
     /// drop the revocations it holds.
     EnrolledMalformed(crate::enrolment::Malformed),
+
+    /// The bootloader's own stack reached past `bound` bytes
+    /// (`crate::stack::report`): into the band below it, or, in a debug
+    /// build, past the warn bound.
+    StackPeak
+    {
+        /// The deepest use, in bytes from the top of the allocation.
+        peak: usize,
+        /// The bound it passed.
+        bound: usize,
+    },
 }
 
 /// The name of an object the verifier refused, copied, so a [`BootError`]
@@ -248,7 +259,8 @@ impl BootError
             | BootError::BundleIndex { .. }
             | BootError::FloorAboveStore { .. }
             | BootError::FloorMalformed(_)
-            | BootError::EnrolledMalformed(_) => None,
+            | BootError::EnrolledMalformed(_)
+            | BootError::StackPeak { .. } => None,
         }
     }
 
@@ -292,6 +304,7 @@ impl BootError
                 "the enrolled trust store variable is malformed (the UEFI shell's dmpstore -d \
                  TrustStore -guid a53c3964-9d31-4f44-843a-526baa1271b8 deletes it)"
             }
+            BootError::StackPeak { .. } => "the bootloader's stack use passed its bound",
         }
     }
 }
@@ -336,6 +349,15 @@ impl core::fmt::Display for BootError
         if let BootError::EnrolledMalformed(how) = self
         {
             write!(f, ": {how}")?;
+        }
+        if let BootError::StackPeak { peak, bound } = self
+        {
+            write!(
+                f,
+                ": peak={} bound={}",
+                byte_size::ByteSize(*peak as u64),
+                byte_size::ByteSize(*bound as u64)
+            )?;
         }
         Ok(())
     }
@@ -395,6 +417,7 @@ mod tests
             },
             BootError::FloorMalformed(crate::rollback::Malformed::Length(0)),
             BootError::EnrolledMalformed(crate::enrolment::Malformed::Length(0)),
+            BootError::StackPeak { peak: 1, bound: 0 },
         ];
         for v in variants
         {
@@ -490,6 +513,21 @@ mod tests
             std::format!("{err}"),
             "bootstrap.bundle does not match its signed index: /services/drivers/serial: not \
              named by the index"
+        );
+    }
+
+    // Defect caught: a stack fatal line that does not give the peak and the
+    // bound it passed, which tell an overflow from a debug build's warn bound.
+    #[test]
+    fn a_stack_peak_names_the_peak_and_the_bound()
+    {
+        let err = BootError::StackPeak {
+            peak: 70 * 1024,
+            bound: 64 * 1024,
+        };
+        assert_eq!(
+            std::format!("{err}"),
+            "the bootloader's stack use passed its bound: peak=70 KiB bound=64 KiB"
         );
     }
 

@@ -7,8 +7,8 @@
 # that is data carries an `#[expect]` naming the value.
 max-fn-params-bools = 0
 
-# 32768 bytes, a quarter of the smallest stack the bootloader's code runs on:
-# the 128 KiB the UEFI specification guarantees an image during boot services,
-# on x64 and RISC-V. Every Rust frame of the bootloader runs on that firmware
-# stack (core/boot/docs/uefi-environment.md § Stack).
+# 32768 bytes, a quarter of the stack the bootloader's code runs on: the
+# 128 KiB stack efi_main allocates and switches to, the size the UEFI
+# specification guarantees an image during boot services on x64 and RISC-V
+# (core/boot/docs/uefi-environment.md § Stack).
 stack-size-threshold = 32768

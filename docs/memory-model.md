@@ -323,7 +323,7 @@ the free memory that leaves once its own page tables map all RAM, at Phase 3; se
 
 ### Bootloader Scratch Reclamation
 
-Pages the bootloader allocated for its own scratch use are recorded in
+Pages the bootloader allocated for its own scratch use, its stack aside, are recorded in
 `BootInfo.reclaim_ranges` and minted as reclaimable Memory caps into
 init's CSpace by the kernel-initialisation reclaim-minting steps. See
 [`core/kernel/docs/initialization.md`](../core/kernel/docs/initialization.md)
@@ -332,7 +332,7 @@ late-mint for the AP trampoline page) for the authoritative
 mechanism. Neither bootloader scratch nor firmware leftovers reach userspace
 with their contents intact: Phase 9 zeroes every recorded range before init
 runs, and Phase 7 zeroes every page of free RAM it drains into Memory caps,
-the UEFI stack the bootloader ran on among them.
+the bootloader's own stack among them.
 
 ### Buddy Allocator
 

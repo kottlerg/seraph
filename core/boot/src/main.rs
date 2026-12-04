@@ -36,6 +36,7 @@ mod pstore;
 mod rollback;
 mod secure_boot;
 mod signing;
+mod stack;
 mod tables;
 mod uefi;
 
@@ -598,9 +599,11 @@ struct BootAllocations
 /// On x86-64 UEFI firmware calls this function after loading and relocating
 /// the bootloader image; on RISC-V the `_start` trampoline in
 /// `core/boot/src/arch/riscv64/header.S` applies the image's relocations and
-/// tail-calls it (see `core/boot/docs/riscv-uefi-boot.md`). Delegates
-/// immediately to [`boot_sequence`] and prints a fatal error message before
-/// halting if the sequence fails.
+/// tail-calls it (see `core/boot/docs/riscv-uefi-boot.md`). Allocates the
+/// bootloader's own stack and runs [`boot_entry`] on it, before any deeper
+/// frame: the firmware's stack is not relied on past this frame
+/// (`core/boot/docs/uefi-environment.md` § Stack). Stays on the firmware's
+/// stack when the firmware has no pages for it.
 ///
 /// Returns a `usize` (UEFI `EFI_STATUS`) to satisfy the UEFI ABI, but in
 /// practice never returns — the boot sequence either jumps to the kernel or
@@ -614,6 +617,30 @@ struct BootAllocations
 )]
 #[unsafe(no_mangle)]
 pub extern "efiapi" fn efi_main(image: EfiHandle, st: *mut EfiSystemTable) -> usize
+{
+    // SAFETY: st is the firmware's valid system table.
+    let bs = unsafe { (*st).boot_services };
+    // SAFETY: bs is the firmware's boot services, which have not exited;
+    // called once.
+    match unsafe { stack::allocate(bs) }
+    {
+        Some(top) =>
+        {
+            // SAFETY: `top` is the top of the stack `stack::allocate`
+            // allocated, which stays allocated through the handoff;
+            // `boot_entry` takes only the firmware's handle and table, nothing
+            // on this stack.
+            unsafe { arch::current::run_on_stack(top, image, st, boot_entry) }
+        }
+        None => boot_entry(image, st),
+    }
+}
+
+/// The boot, on the bootloader's own stack (or the firmware's, when
+/// [`stack::allocate`] found no pages): the entry memory-map snapshot, the
+/// serial console, then [`boot_sequence`]; prints a fatal error message and
+/// halts if the sequence fails.
+extern "efiapi" fn boot_entry(image: EfiHandle, st: *mut EfiSystemTable) -> !
 {
     // The memory map that bounds every firmware-table read of the boot
     // (core/boot/docs/firmware-parsing.md § Table Bounds).
@@ -631,6 +658,20 @@ pub extern "efiapi" fn efi_main(image: EfiHandle, st: *mut EfiSystemTable) -> us
     // SAFETY: serial_init called exactly once, before boot_sequence.
     unsafe {
         crate::console::init_serial();
+    }
+    if let Some(base) = stack::base()
+    {
+        bprintln!(
+            "[--------] boot: stack base={base:#018x} size={}",
+            byte_size::ByteSize(stack::STACK_BYTES as u64)
+        );
+    }
+    else
+    {
+        bprintln!(
+            "[--------] boot: WARNING: no pages for the boot stack; running on the firmware's \
+             stack"
+        );
     }
 
     // SAFETY: image and st are valid UEFI handles passed from firmware; boot_sequence called once.
@@ -789,8 +830,8 @@ unsafe fn boot_sequence(
     // Scrub the bootloader's own copies of the KASLR entropy words
     // (`boot_entropy.kaslr`, and the `kaslr.dm_rand` copy step 9 consumed) and
     // of the pool seed; the BootInfo copy is the kernel's to scrub, and step 5c
-    // scrubs its own byte buffers. The kernel zeroes the whole UEFI stack (free
-    // RAM it drains at Phase 7) and every reclaim range before init runs
+    // scrubs its own byte buffers. The kernel zeroes the bootloader's whole stack
+    // (free RAM it drains at Phase 7) and every reclaim range before init runs
     // (core/kernel/docs/cross-boundary-disclosure.md § Kernel state in donated
     // memory); these local scrubs keep the secrets from outliving their last
     // bootloader consumer.
@@ -808,6 +849,9 @@ unsafe fn boot_sequence(
         core::ptr::write_volatile(core::ptr::addr_of_mut!(boot_entropy.len), 0u32);
         core::ptr::write_volatile(core::ptr::addr_of_mut!(kaslr.dm_rand), 0u64);
     }
+    // The deepest the bootloader's stack reached, read last, so that it
+    // covers every step (core/boot/docs/uefi-environment.md § Stack).
+    stack::report()?;
     // SAFETY: page_table root frames are valid; kernel_info.entry_virtual is
     // within the loaded kernel image; BootInfo at allocs.boot_info_phys is
     // populated; allocs.stack_top is the top of a 64 KiB identity-mapped stack.
@@ -2394,8 +2438,9 @@ unsafe fn nokaslr_override(ctx: &UefiContext) -> KaslrOverride
 
 /// Reserve the persistent-store region (`pstore::reserve`) unless the
 /// `\EFI\seraph\nopstore` knob is present; the first allocation of the boot
-/// after the entry memory-map snapshot's buffer, so that no other allocation
-/// of this boot has taken the base an earlier boot recorded.
+/// after the bootloader's stack and the entry memory-map snapshot's buffer, so
+/// that no other allocation of this boot has taken the base an earlier boot
+/// recorded.
 ///
 /// # Safety
 /// `ctx.esp_root` must be a valid ESP root directory handle, and `ctx.st`

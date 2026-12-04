@@ -45,6 +45,7 @@ core/boot/
     ├── pstore.rs               # The persistent-store region; its base in a UEFI variable
     ├── secure_boot.rs          # The firmware's UEFI Secure Boot state, read and logged
     ├── boot_device.rs          # The boot device record: device-path walk and reduction
+    ├── stack.rs                # The bootloader's own stack: allocation, paint, peak report
     └── arch/
         ├── mod.rs              # Re-exports the active arch module
         ├── x86_64/

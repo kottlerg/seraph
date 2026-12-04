@@ -5,9 +5,10 @@
 
 //! RISC-V 64-bit architecture module for the bootloader.
 //!
-//! Exports arch-specific constants, the kernel handoff function, the kernel
-//! image and AP trampoline allocation hooks, and pre-serial-init /
-//! boot-hart-ID discovery helpers.
+//! Exports arch-specific constants, the switch to the bootloader's own stack
+//! ([`run_on_stack`]), the kernel handoff function, the kernel image and AP
+//! trampoline allocation hooks, and pre-serial-init / boot-hart-ID discovery
+//! helpers.
 
 // Hand-crafted PE/COFF header for RISC-V UEFI builds. LLVM has no PE/COFF
 // backend for RISC-V, so we prepend this header and convert with
@@ -33,7 +34,7 @@ use crate::error::BootError;
 use crate::firmware::FirmwareInfo;
 use crate::tables::{Acpi, TableMap, device_tree, report_limits};
 use crate::uefi::{
-    EFI_SUCCESS, EfiBootServices, EfiGuid, EfiStatus, EfiSystemTable, allocate_pages,
+    EFI_SUCCESS, EfiBootServices, EfiGuid, EfiHandle, EfiStatus, EfiSystemTable, allocate_pages,
 };
 use boot_firmware::dtb::Tree;
 use boot_protocol::KernelMmio;
@@ -74,6 +75,40 @@ pub unsafe fn pre_serial_init(st: *mut EfiSystemTable, tables: TableMap<'_>)
 {
     // SAFETY: caller contract.
     unsafe { serial::discover_uart(st, tables) };
+}
+
+/// Run `entry(image, st)` on the stack whose top is `top`, abandoning the
+/// caller's stack: `sp` is set to `top` and `entry` is called with the
+/// standard calling convention UEFI uses (`a0`, `a1`). Never returns.
+///
+/// # Safety
+/// `top` must be the 16-byte-aligned top of a writable, identity-mapped
+/// region that nothing else uses and that stays allocated while `entry` runs
+/// (`crate::stack::allocate`). Nothing on the caller's stack may be
+/// referenced by `entry`.
+pub unsafe fn run_on_stack(
+    top: u64,
+    image: EfiHandle,
+    st: *mut EfiSystemTable,
+    entry: crate::stack::Entry,
+) -> !
+{
+    // SAFETY: `top` is a valid stack top (caller contract), so the frames
+    // `entry` pushes land in the owned region; `entry` never returns, so
+    // nothing runs after the call on a stack the caller still believes is
+    // its own. `jalr` sets `ra` to the `unimp`, which no return reaches.
+    unsafe {
+        core::arch::asm!(
+            "mv sp, {top}",
+            "jalr {entry}",
+            "unimp",
+            top = in(reg) top,
+            entry = in(reg) entry,
+            in("a0") image,
+            in("a1") st,
+            options(noreturn),
+        );
+    }
 }
 
 /// Return the MMIO base address of the discovered UART for identity mapping.

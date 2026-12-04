@@ -6,7 +6,8 @@
 //! x86-64 arch-dispatch surface for the bootloader.
 //!
 //! Defines the per-arch hooks the arch-neutral boot flow calls:
-//! [`EXPECTED_ELF_MACHINE`]; CPU identification via CPUID
+//! [`EXPECTED_ELF_MACHINE`]; the switch to the bootloader's own stack
+//! ([`run_on_stack`]); CPU identification via CPUID
 //! ([`bsp_hardware_id`], [`max_phys_addr_bits`]); AP trampoline reservation
 //! below 1 MiB ([`allocate_ap_trampoline`]); kernel image placement below
 //! 4 GiB ([`allocate_kernel_span`]); paging and handoff hooks
@@ -32,7 +33,7 @@ pub use paging::BootPageTable;
 use crate::error::BootError;
 use crate::firmware::FirmwareInfo;
 use crate::tables::{Acpi, TableMap};
-use crate::uefi::{EfiBootServices, EfiSystemTable, allocate_pages_max_addr};
+use crate::uefi::{EfiBootServices, EfiHandle, EfiSystemTable, allocate_pages_max_addr};
 use boot_protocol::KernelMmio;
 use elf::EM_X86_64;
 
@@ -84,6 +85,45 @@ pub unsafe fn allocate_kernel_span(bs: *mut EfiBootServices, pages: usize)
 /// # Safety
 /// `_st` and `_tables` are unused; the function is safe to call at any point.
 pub unsafe fn pre_serial_init(_st: *mut EfiSystemTable, _tables: TableMap<'_>) {}
+
+/// Run `entry(image, st)` on the stack whose top is `top`, abandoning the
+/// caller's stack: `rsp` is set to `top` and `entry` is called with the
+/// Microsoft x64 calling convention UEFI uses (`rcx`, `rdx`, 32 bytes of
+/// shadow space). Never returns.
+///
+/// # Safety
+/// `top` must be the 16-byte-aligned top of a writable, identity-mapped
+/// region that nothing else uses and that stays allocated while `entry` runs
+/// (`crate::stack::allocate`). Nothing on the caller's stack may be
+/// referenced by `entry`.
+pub unsafe fn run_on_stack(
+    top: u64,
+    image: EfiHandle,
+    st: *mut EfiSystemTable,
+    entry: crate::stack::Entry,
+) -> !
+{
+    // SAFETY: `top` is a valid stack top (caller contract), so the frames
+    // `entry` pushes land in the owned region; `entry` never returns, so
+    // nothing runs after the call on a stack the caller still believes is
+    // its own. The 32 bytes below `top` are the shadow space the convention
+    // reserves for the callee; `call` then leaves `rsp` 8 below a 16-byte
+    // boundary at entry, as the convention requires. The `ud2` is at the
+    // return address, which no return reaches.
+    unsafe {
+        core::arch::asm!(
+            "mov rsp, {top}",
+            "sub rsp, 32",
+            "call {entry}",
+            "ud2",
+            top = in(reg) top,
+            entry = in(reg) entry,
+            in("rcx") image,
+            in("rdx") st,
+            options(noreturn),
+        );
+    }
+}
 
 /// Negotiate the paging depth: 5-level when CPUID reports LA57, else 4-level
 /// (see [`paging::negotiate_paging`]). The DTB, map and boot hart arguments belong

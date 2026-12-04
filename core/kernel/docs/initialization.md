@@ -628,8 +628,8 @@ Phase 7.
    Phase 9 mints (init segments, InitInfo pages, init stack pages), plus alignment slack. Every
    drained extent exposed to userspace (each drained extent, and the seed extent's tail past the
    reserve) is zeroed through the direct map before step 3 mints it: free RAM still holds what
-   firmware and the bootloader left there, the UEFI stack among it, and the buddy's free-list
-   headers. The "cap: RAM drained to userspace" line reports the time the zeroing took
+   firmware and the bootloader left there, the bootloader's stack among it, and the buddy's
+   free-list headers. The "cap: RAM drained to userspace" line reports the time the zeroing took
 2. Boot-retype the root CSpace from SEED_MEMORY (`boot_retype_cspace`, `root_cspace_init_pages()`
    pages: one wrapper page plus a slot-page pool holding at least every capability body the boot
    mints (`boot_body_bound`), ROOT_CSPACE_BOOT_EXTRA_SLOTS = 4 (slot 0 and init's AddressSpace,

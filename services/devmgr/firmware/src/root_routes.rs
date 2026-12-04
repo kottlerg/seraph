@@ -6,7 +6,7 @@
 //! The `INTx` routes of the PCI root buses as the firmware states them
 //! statically: the lines devmgr gives a function whose Interrupt Line register
 //! is unset, from the pin and device number its interrupt reaches its root bus
-//! with (`crate::pci_records::host_intx`). An ACPI machine states them in each
+//! with (`crate::pci_records::intx_route`). An ACPI machine states them in each
 //! host bridge's `_PRT` package ([`AcpiRoutes`]), a devicetree machine in
 //! each PCI host node's `interrupt-map`
 //! (`crate::dtb::PciRootRoutes::find_pci_root_routes`).

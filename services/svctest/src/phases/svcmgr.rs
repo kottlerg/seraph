@@ -202,7 +202,7 @@ const ONE_SHOT_NAME: &[u8] = b"crasher.once";
 /// and the restart policy's decision.
 const ONE_SHOT_LINES: [&[u8]; 2] = [
     b"service died: crasher-once",
-    b"restart policy says no restart",
+    b"not restarted by policy: crasher-once",
 ];
 
 /// End to end: svcmgr observes and logs the death of a service it launched

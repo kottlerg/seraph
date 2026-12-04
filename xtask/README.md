@@ -1601,7 +1601,7 @@ Then two storage boots on the split-data layout, under native control, with the 
    the kept block node) and requires vfsd's line placing `/data`'s named partition on the disk at
    the first port's location and the fixture's `MOUNTED /data on the re-added disk beside the copy
    of it`; it then requires the fixture's `PASS`, vfsd's `FATAL: root filesystem lost`, svcmgr's
-   `critical service unrecoverable: vfsd; initiating graceful shutdown`, and QEMU's exit;
+   `critical service unrecoverable: vfsd`, and QEMU's exit;
 4. the boot disk behind the first port and the data disk at the second disk's slot, which the
    statement the images are repacked with for this boot names: the host removes
    the boot disk and requires the same last three.

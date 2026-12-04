@@ -199,7 +199,7 @@ const ROOT_LOST_MARKER: &str = "ERROR  [vfsd] FATAL: root filesystem lost";
 
 /// svcmgr's line once a critical service, here vfsd, died. Kept in sync
 /// with `services/svcmgr/src/restart.rs`.
-const SHUTDOWN_MARKER: &str = "critical service unrecoverable: vfsd; initiating graceful shutdown";
+const SHUTDOWN_MARKER: &str = "critical service unrecoverable: vfsd";
 
 /// The fixture's line when every check passed.
 const PASS_MARKER: &str = "[hotplug-check] PASS";

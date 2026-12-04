@@ -216,8 +216,7 @@ System Death](../../../docs/supervision.md#core-set-and-system-death)).
    `permanent_death_outcome`:
    * `system_critical` (`critical = yes`, per
      [service-definitions.md](service-definitions.md#critical)) → log
-     `critical service unrecoverable: <name>; initiating graceful shutdown`,
-     return `Unrecoverable`.
+     `critical service unrecoverable: <name>` at alert, return `Unrecoverable`.
    * Otherwise (`critical = no`) → log `service down: <name>`, at info
      when the restart policy wanted no restart and at critical when it
      wanted one svcmgr could not make, return `Degraded`.
@@ -648,12 +647,12 @@ the serial clients' wait bounds its open ([service-definitions.md § Serial
 clients](service-definitions.md#serial-clients)).
 
 **A dead log sink.** When the log sink ends permanently down (§ Decision tree), before
-`route_death` starts any graceful shutdown, svcmgr writes the death's held lines,
-the line that says why (`restart policy says no restart`, `restart <name>: no vfs_path`,
-`restart budget spent: <name>`, or `restart of <name> given up: create failed` when its memory
-wait ends down), and the last line: `critical service unrecoverable: <name>; initiating graceful
-shutdown` for a `critical = yes` sink, `service down: <name>` otherwise, each at the level the
-written path logs it. While procmgr does not report init reaped (`QUERY_INIT_REAP`, or the query
+`route_death` starts any graceful shutdown, svcmgr writes the death's held lines, the line that says
+why (`not restarted by policy: <name>`, `restart <name>: no vfs_path`,
+`restart budget spent: <name>`, or `restart of <name> given up: create failed` when its memory wait
+ends down), and the last line: `critical service unrecoverable: <name>`, at alert, for a
+`critical = yes` sink, `service down: <name>` otherwise, each at the level the written path logs it.
+While procmgr does not report init reaped (`QUERY_INIT_REAP`, or the query
 fails), init-logd may still serve the log endpoint, and it is then the UART's only userspace writer
 ([console model](../../../docs/console-model.md#ownership-across-the-boot-lifecycle) § Ownership
 across the boot lifecycle): svcmgr logs the lines, which init-logd takes. Otherwise no receiver is

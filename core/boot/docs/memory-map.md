@@ -16,8 +16,8 @@ The implementation lives in [`core/boot/src/memory_map.rs`](../src/memory_map.rs
 | UEFI `EFI_MEMORY_TYPE` | `MemoryType` | Rationale |
 |---|---|---|
 | `EfiConventionalMemory` | `Usable` | Free RAM. |
-| `EfiBootServicesCode` / `EfiBootServicesData` | `Usable` | No longer in use after `ExitBootServices`. |
-| `EfiLoaderCode` / `EfiLoaderData` | `Loaded` | Every bootloader allocation and the bootloader's own loaded image (enumerated in § Allocation-Class Classification). |
+| `EfiBootServicesCode` / `EfiBootServicesData` | `Usable` | No longer in use once the kernel runs: the firmware's are dead after `ExitBootServices`, and the bootloader's own stack after the handoff trampoline. |
+| `EfiLoaderCode` / `EfiLoaderData` | `Loaded` | Every bootloader allocation but its stack, and the bootloader's own loaded image (enumerated in § Allocation-Class Classification). |
 | `EfiACPIReclaimMemory` | `AcpiReclaimable` | Firmware tables; exposed to userspace read-only as Map-only Memory caps (one per region) and never returned to the allocator; see [initialization.md § Phase 7](../../kernel/docs/initialization.md#phase-7-capability-system). |
 | `EfiACPIMemoryNVS` | `Reserved` | Firmware-reserved. |
 | `EfiRuntimeServicesCode` / `EfiRuntimeServicesData` | `Reserved` | Seraph calls no UEFI runtime service after `ExitBootServices`; treat as off-limits. |
@@ -71,8 +71,11 @@ in-place, no-allocation, no-recursion implementation is preferred.
 
 ## Allocation-Class Classification
 
-Every bootloader allocation still held at `ExitBootServices` uses `EfiLoaderCode` or
-`EfiLoaderData` and therefore surfaces as `MemoryType::Loaded`. The kernel never hands
+Every bootloader allocation still held at `ExitBootServices` but its own stack uses
+`EfiLoaderCode` or `EfiLoaderData` and therefore surfaces as `MemoryType::Loaded`. The stack is
+`EfiBootServicesData` and surfaces as `Usable`: it is dead once the handoff trampoline loads the
+kernel handoff stack, and the bootloader keeps nothing on it that the kernel reads
+([uefi-environment.md](uefi-environment.md) § Stack). The kernel never hands
 `Loaded` regions to its buddy allocator. Three `Loaded` sets return to the
 pool, each through reclaimable Memory caps that the kernel hands to init;
 init hands those caps to procmgr, which donates them to memmgr when it reaps

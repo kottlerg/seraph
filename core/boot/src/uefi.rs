@@ -55,7 +55,8 @@ pub const ALLOCATE_MAX_ADDRESS: u32 = 1;
 pub const ALLOCATE_ADDRESS: u32 = 2;
 
 /// Memory type used for every bootloader allocation but the x86-64 LA57
-/// toggle page ([`allocate_code_pages_max_addr`]).
+/// toggle page ([`allocate_code_pages_max_addr`]) and the bootloader's own
+/// stack ([`allocate_boot_services_pages`]).
 ///
 /// `EfiLoaderData` regions appear in the final memory map as `Loaded` in the
 /// boot protocol, notifying to the kernel that these regions are in-use.

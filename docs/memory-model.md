@@ -323,7 +323,7 @@ the free memory that leaves once its own page tables map all RAM, at Phase 3; se
 
 ### Bootloader Scratch Reclamation
 
-Pages the bootloader allocated for its own scratch use are recorded in
+Pages the bootloader allocated for its own scratch use, its stack aside, are recorded in
 `BootInfo.reclaim_ranges` and minted as reclaimable Memory caps into
 init's CSpace by the kernel-initialisation reclaim-minting steps. See
 [`core/kernel/docs/initialization.md`](../core/kernel/docs/initialization.md)

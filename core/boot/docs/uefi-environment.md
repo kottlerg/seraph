@@ -93,11 +93,11 @@ referenced in place inside it), the kernel file buffer, the kernel image span on
 init image segments, the page-table frame pool on RISC-V (and the paging-mode probe root
 and the AP trampoline page), the `BootInfo` page, the module
 descriptor array, the `MemoryMapEntry` array, the `MmioAperture` array, the kernel stack,
-the reclaim-range array, the persistent-store region when its placement is refused, and the
-memory map buffers (the one taken at entry, the persistent-store placement's, and step 7's). The
-kernel image is placed as one contiguous span and its base recorded in
-`BootInfo.kernel_physical_base`, so kernel placement does not depend on a fixed firmware layout;
-see [elf-loading.md](elf-loading.md) for the placement sequence.
+the reclaim-range array, the persistent-store region when its placement is refused, the
+bootloader's own stack (§ Stack), and the memory map buffers (the one taken at entry, the
+persistent-store placement's, and step 7's). The kernel image is placed as one contiguous span
+and its base recorded in `BootInfo.kernel_physical_base`, so kernel placement does not depend on
+a fixed firmware layout; see [elf-loading.md](elf-loading.md) for the placement sequence.
 
 **`AllocateAddress`** — the firmware gives the range at a given base, or refuses it. Used only
 for the persistent-store region: at the base an earlier boot recorded, then at its placement in
@@ -116,11 +116,13 @@ toggle page, since the toggle trampoline runs with 32-bit addresses and loads th
 with a 32-bit move
 ([page-tables.md](page-tables.md) § x86-64: Negotiated Paging Depth).
 
-Every allocation uses memory type `EfiLoaderData` except the x86-64 LA57 toggle page, which
-is `EfiLoaderCode` because the bootloader executes it under the firmware's tables, whose NX
-policy may cover `EfiLoaderData`. UEFI memory map entries for `EfiLoaderCode` and
-`EfiLoaderData` regions translate to `MemoryType::Loaded` in the boot protocol,
-notifying to the kernel that these regions are in use and must not be reused until
+Every allocation uses memory type `EfiLoaderData` except two. The x86-64 LA57 toggle page is
+`EfiLoaderCode`, because the bootloader executes it under the firmware's tables, whose NX policy
+may cover `EfiLoaderData`. The bootloader's own stack is `EfiBootServicesData`, which the kernel
+takes as `Usable` RAM: it is dead once the handoff trampoline loads the kernel handoff stack,
+and nothing the kernel reads is kept on it (§ Stack). UEFI memory map entries for
+`EfiLoaderCode` and `EfiLoaderData` regions translate to `MemoryType::Loaded` in the boot
+protocol, notifying to the kernel that these regions are in use and must not be reused until
 explicitly reclaimed; [memory-map.md](memory-map.md) owns the full translation policy.
 
 Two `AllocatePages` allocations are returned with `FreePages` before `ExitBootServices`,

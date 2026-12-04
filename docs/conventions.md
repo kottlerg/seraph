@@ -789,7 +789,8 @@ Producing a release for tag `v<X>.<Y>.<Z>`:
    each in the debug profile and once each in the release profile, and
    the memory variation, the large-memory cell (svctest at `--mem 8192`,
    on both architectures), the disk variations (a 4Kn disk and three
-   second-disk boots, on both architectures), the no-IOMMU variant
+   second-disk boots, on both architectures, and on riscv64 a fourth,
+   the shared-line boot at two NUMA nodes), the no-IOMMU variant
    (`--iommu absent`, svctest, on both architectures), the framebuffer
    cell (`--display framebuffer`, svctest, on both architectures), the
    debug-port cell (`test debug-port`, on both architectures),

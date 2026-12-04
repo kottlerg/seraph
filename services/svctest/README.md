@@ -424,7 +424,9 @@ framebuffer. The
 ([`logd_sinks.rs`](src/phases/logd_sinks.rs) states its cases). The drivers hwrng read phase
 waits (bounded by `DEVICE_WAIT_MS`) for a granted SEND from `caps[16]`, then requires two `READ`
 calls of `MAX_READ_BYTES` (504) each to answer `SUCCESS` with at least 16 and at most 504 bytes, the
-two answers to differ, and `READ(0)` to answer zero bytes. The drivers hwrng restart phase kills the
+two answers to differ, and `READ(0)` to answer zero bytes; a `NOT_READY` reply, which the driver
+gives when its device fills nothing within its wait, is asked again for up to 10 s
+(`HWRNG_READY_BOUND`). The drivers hwrng restart phase kills the
 virtio-rng driver through `caps[26]`, requires its ordinal on `caps[16]` to answer `WITHDRAWN` and
 the class's next ordinal to answer with a new instance, and requires a `READ` through that instance
 to answer with bytes. The `rtc_create_retry` phase runs just before `timed_rtc_restart`; it skips

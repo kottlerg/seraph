@@ -35,6 +35,7 @@ pub mod device_buffer;
 pub mod direct_switch_order;
 pub mod endpoint_no_receiver;
 pub mod fair_share_progress;
+pub mod fair_wake_behind_callers;
 pub mod fault_class_bindings;
 pub mod fault_debug;
 pub mod fault_exception_no_handler_kills;
@@ -70,6 +71,7 @@ pub mod park_interrupted_stop_start;
 pub mod pinned_reply_passes;
 pub mod pmu;
 pub mod priority_preemption;
+pub mod pulled_server_keeps_pass;
 pub mod queued_waiters_fifo;
 pub mod range_copy_lineage;
 pub mod read_regs_blocked_syscall;
@@ -241,12 +243,20 @@ pub fn run_all(ctx: &TestContext)
         fair_share_progress::run(ctx)
     );
     run_integration_test!(
+        "integration::fair_wake_behind_callers",
+        fair_wake_behind_callers::run(ctx)
+    );
+    run_integration_test!(
         "integration::handoff_pair_progress",
         handoff_pair_progress::run(ctx)
     );
     run_integration_test!(
         "integration::pinned_reply_passes",
         pinned_reply_passes::run(ctx)
+    );
+    run_integration_test!(
+        "integration::pulled_server_keeps_pass",
+        pulled_server_keeps_pass::run(ctx)
     );
     run_integration_test!(
         "integration::direct_switch_order",

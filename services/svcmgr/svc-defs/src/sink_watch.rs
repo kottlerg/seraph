@@ -79,7 +79,8 @@ pub enum Kind
     /// handover source.
     Launch,
     /// A restart whose round carries a handover source: procmgr had not yet
-    /// reported init reaped, so init-logd still serves the log endpoint.
+    /// reported init reaped, so init-logd may still serve the log endpoint
+    /// ([`InitLogd`] says whether it is certain to).
     HandoverRestart,
     /// A restart whose round carries no handover source: nobody receives on
     /// the log endpoint until the instance's gate opens. The only kind whose
@@ -101,14 +102,92 @@ impl Kind
         }
     }
 
-    /// Whether the log endpoint has a receiver while an instance of this
-    /// kind starts: init-logd, which serves it until the handover ends, for
-    /// every kind but [`Kind::Restart`], whose instance is the endpoint's only
+    /// Whether an instance of this kind is given a handover source: every
+    /// kind but [`Kind::Restart`], whose instance is the log endpoint's only
     /// possible receiver and takes nothing before its gate opens.
     #[must_use]
-    pub const fn receives_before_gate(self) -> bool
+    pub const fn has_handover_source(self) -> bool
     {
         !matches!(self, Self::Restart)
+    }
+}
+
+/// What svcmgr knows of init-logd, the log endpoint's receiver until a
+/// handover releases it (`services/svcmgr/docs/restart-protocol.md`
+/// § Supervision hierarchy). init-logd exits on an acknowledged
+/// `HANDOVER_RELEASE`, which only an instance with a handover source sends,
+/// and that instance signals [`OWNER_STARTED`] before its first handover call;
+/// procmgr reports init reaped only some time after the exit, and that report
+/// also ends the fact ([`InitLogd::after_reap`]), since init-logd can end
+/// with no step bit svcmgr reads. The fact is
+/// sticky: once an instance may have released init-logd, no later read makes
+/// it certain again.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum InitLogd
+{
+    /// No instance with a handover source is known to have started its
+    /// owner thread, and procmgr has not reported init reaped: init-logd
+    /// serves the log endpoint, and takes svcmgr's lines at once.
+    Serves,
+    /// An instance with a handover source may have released init-logd: a
+    /// line svcmgr logs before a next instance's gate may go to an endpoint
+    /// no one drains.
+    MayBeReleased,
+}
+
+impl InitLogd
+{
+    /// The fact once svcmgr drops the record `start` of a log-sink instance,
+    /// at the routing of its death or at its kill. `last_read` is svcmgr's
+    /// last read of the open Notification, made before the next start clears
+    /// it: its bits and the time, passed to [`SinkStart::on_bits`], so a step
+    /// bit sent since the read before is not missed; `None` when svcmgr holds
+    /// no Notification. An instance with a handover source may have released
+    /// init-logd once it is known to have reached its owner step, or, with no
+    /// Notification to read that step from, once its round was served.
+    #[must_use]
+    pub const fn after(self, start: SinkStart, last_read: Option<(u64, u64)>) -> Self
+    {
+        let mut start = start;
+        let released = match last_read
+        {
+            Some((bits, now_ns)) =>
+            {
+                let _ = start.on_bits(bits, now_ns);
+                matches!(
+                    start.reached(),
+                    Reached::Owner | Reached::Writers | Reached::Gate
+                )
+            }
+            None => !matches!(start.reached(), Reached::Created),
+        };
+        if released && start.kind.has_handover_source()
+        {
+            Self::MayBeReleased
+        }
+        else
+        {
+            self
+        }
+    }
+
+    /// The fact once svcmgr reads procmgr's `QUERY_INIT_REAP` reply
+    /// (`reap_reply`, as [`crate::log_sink_handover_owed`] takes it). init
+    /// reaped means init-logd has exited, whatever ended it: a release no
+    /// step bit told svcmgr of (an instance whose step source was not
+    /// minted), or init-logd's own death. Any other answer leaves the fact as
+    /// it was.
+    #[must_use]
+    pub fn after_reap(self, reap_reply: Option<(u64, u64)>) -> Self
+    {
+        if crate::log_sink_handover_owed(reap_reply)
+        {
+            self
+        }
+        else
+        {
+            Self::MayBeReleased
+        }
     }
 }
 
@@ -138,28 +217,26 @@ pub enum KillLines
 /// How svcmgr writes the lines of a hung instance's kill (its hang line, and
 /// its down lines when its destroy is not made or not answered):
 ///
-/// - [`KillLines::Logged`] for an instance with a handover source
-///   ([`Kind::receives_before_gate`]) killed before its owner bit.
+/// - [`KillLines::Logged`] for an instance init-logd stands beside
+///   ([`SinkStart::receives_before_gate`]) killed before its owner bit.
 /// - [`KillLines::Held`] for such an instance killed after its owner bit
 ///   and before its writers opened, since its handover may or may not have
 ///   released init-logd.
-/// - [`KillLines::Printed`] for every other: an instance of kind
-///   [`Kind::Restart`], with no init-logd beside it, and one whose writers
-///   opened, after init-logd acknowledged its release.
+/// - [`KillLines::Printed`] for every other: an instance with no init-logd
+///   certain to be beside it (of kind [`Kind::Restart`], or started once an
+///   earlier instance may have released init-logd, [`InitLogd`]), and one
+///   whose writers opened, after init-logd acknowledged its release.
 ///
 /// Before its owner bit an instance has not begun its handover, so init-logd
 /// serves the log endpoint and is the UART's only userspace writer
 /// (`docs/console-model.md` § Ownership across the boot lifecycle): it takes
-/// the lines at once and writes them whole. The one exception is an earlier
-/// instance's handover that released init-logd while procmgr does not yet
-/// report init reaped (`crate::log_sink_handover_owed`): then no one takes
-/// them, and they are dropped once their bound is spent. Between its owner bit and its
+/// the lines at once and writes them whole. Between its owner bit and its
 /// writers a log call could go to an endpoint no one drains, and a print
 /// could land beside init-logd's lines, so the kill writes neither.
 #[must_use]
-pub const fn kill_lines(kind: Kind, reached: Reached) -> KillLines
+pub const fn kill_lines(start: &SinkStart, reached: Reached) -> KillLines
 {
-    if !kind.receives_before_gate()
+    if !start.receives_before_gate()
     {
         return KillLines::Printed;
     }
@@ -537,6 +614,7 @@ impl Destroy
 pub struct SinkStart
 {
     kind: Kind,
+    init_logd: InitLogd,
     created_ns: u64,
     round_ns: Option<u64>,
     owner_ns: Option<u64>,
@@ -570,12 +648,14 @@ const fn since_ms(from: u64, at: Option<u64>) -> Option<u64>
 
 impl SinkStart
 {
-    /// An instance of `kind` that svcmgr created at `now_ns`.
+    /// An instance of `kind` that svcmgr created at `now_ns`, when it knew
+    /// `init_logd` of init-logd.
     #[must_use]
-    pub const fn new(kind: Kind, now_ns: u64) -> Self
+    pub const fn new(kind: Kind, init_logd: InitLogd, now_ns: u64) -> Self
     {
         Self {
             kind,
+            init_logd,
             created_ns: now_ns,
             round_ns: None,
             owner_ns: None,
@@ -591,6 +671,17 @@ impl SinkStart
     pub const fn kind(&self) -> Kind
     {
         self.kind
+    }
+
+    /// Whether the log endpoint certainly has a receiver while the instance
+    /// starts: init-logd, for an instance with a handover source
+    /// ([`Kind::has_handover_source`]) started while init-logd served
+    /// ([`InitLogd::Serves`]). Otherwise a line svcmgr logs before the
+    /// instance's gate may go to an endpoint no one drains.
+    #[must_use]
+    pub const fn receives_before_gate(&self) -> bool
+    {
+        self.kind.has_handover_source() && matches!(self.init_logd, InitLogd::Serves)
     }
 
     /// svcmgr served the instance's bootstrap round at `now_ns`.
@@ -789,7 +880,7 @@ mod tests
     #[test]
     fn the_step_reached_follows_the_bits_read()
     {
-        let mut start = SinkStart::new(Kind::Restart, 0);
+        let mut start = SinkStart::new(Kind::Restart, InitLogd::Serves, 0);
         assert_eq!(start.reached(), Reached::Created);
         start.round_served(MS);
         assert_eq!(start.reached(), Reached::Round);
@@ -806,7 +897,7 @@ mod tests
     #[test]
     fn bits_read_together_take_one_time_and_an_unknown_bit_is_ignored()
     {
-        let mut start = SinkStart::new(Kind::Launch, 10 * MS);
+        let mut start = SinkStart::new(Kind::Launch, InitLogd::Serves, 10 * MS);
         start.round_served(12 * MS);
         assert!(!start.on_bits(1 << 40, 13 * MS));
         assert_eq!(start.reached(), Reached::Round);
@@ -825,7 +916,7 @@ mod tests
     #[test]
     fn a_later_read_keeps_the_first_time_of_a_step()
     {
-        let mut start = SinkStart::new(Kind::Restart, 0);
+        let mut start = SinkStart::new(Kind::Restart, InitLogd::Serves, 0);
         start.round_served(MS);
         start.round_served(9 * MS);
         let _ = start.on_bits(OWNER_STARTED, 2 * MS);
@@ -840,7 +931,7 @@ mod tests
     #[test]
     fn times_round_up_to_the_millisecond()
     {
-        let mut start = SinkStart::new(Kind::Restart, 0);
+        let mut start = SinkStart::new(Kind::Restart, InitLogd::Serves, 0);
         start.round_served(1);
         assert_eq!(start.times().round_ms, Some(1));
     }
@@ -850,7 +941,7 @@ mod tests
     {
         for kind in [Kind::Launch, Kind::HandoverRestart]
         {
-            let mut start = SinkStart::new(kind, 0);
+            let mut start = SinkStart::new(kind, InitLogd::Serves, 0);
             start.round_served(0);
             assert_eq!(
                 start.poll(SINK_OPEN_BOUND_NS + MS),
@@ -866,7 +957,7 @@ mod tests
     #[test]
     fn the_report_starts_at_the_round()
     {
-        let start = SinkStart::new(Kind::Restart, 0);
+        let start = SinkStart::new(Kind::Restart, InitLogd::Serves, 0);
         assert_eq!(
             start.poll(SINK_OPEN_BOUND_NS),
             Watch::Wait {
@@ -891,7 +982,7 @@ mod tests
     #[test]
     fn the_bound_reports_once_with_the_step_reached()
     {
-        let mut start = SinkStart::new(Kind::Restart, 0);
+        let mut start = SinkStart::new(Kind::Restart, InitLogd::Serves, 0);
         start.round_served(0);
         let _ = start.on_bits(OWNER_STARTED, MS);
         assert_eq!(start.poll(SINK_OPEN_BOUND_NS), Watch::Due);
@@ -916,7 +1007,7 @@ mod tests
     #[test]
     fn a_gate_read_at_the_deadline_cancels_the_report()
     {
-        let mut start = SinkStart::new(Kind::Restart, 0);
+        let mut start = SinkStart::new(Kind::Restart, InitLogd::Serves, 0);
         start.round_served(0);
         let _ = start.on_bits(OWNER_STARTED, MS);
         assert_eq!(start.poll(SINK_OPEN_BOUND_NS + MS), Watch::Due);
@@ -927,7 +1018,10 @@ mod tests
 
     /// The held lines of a death, for the tests of their write.
     const HELD: crate::held_lines::HeldLines = crate::held_lines::HeldLines {
-        hang: None,
+        hangs: crate::held_lines::Hangs {
+            routed: None,
+            bootstrap: None,
+        },
         routed_reason: EXIT_KILLED,
         bootstrap_deaths: 0,
         last_reason: EXIT_KILLED,
@@ -937,9 +1031,125 @@ mod tests
     #[test]
     fn only_an_instance_with_a_handover_source_takes_lines_before_its_gate()
     {
-        assert!(Kind::Launch.receives_before_gate());
-        assert!(Kind::HandoverRestart.receives_before_gate());
-        assert!(!Kind::Restart.receives_before_gate());
+        let start = |kind, init_logd| SinkStart::new(kind, init_logd, 0);
+        assert!(start(Kind::Launch, InitLogd::Serves).receives_before_gate());
+        assert!(start(Kind::HandoverRestart, InitLogd::Serves).receives_before_gate());
+        assert!(!start(Kind::Restart, InitLogd::Serves).receives_before_gate());
+        // An instance started once init-logd may have been released has no
+        // certain receiver before its gate, whatever its kind.
+        for kind in [Kind::Launch, Kind::HandoverRestart, Kind::Restart]
+        {
+            assert!(!start(kind, InitLogd::MayBeReleased).receives_before_gate());
+        }
+    }
+
+    // The defect caught (#1474): an instance with a handover source that
+    // reached its owner step may have released init-logd, which exits on the
+    // release before procmgr reports init reaped, so the next instance was
+    // given a handover source and svcmgr's lines were logged to an endpoint
+    // no one drained. svcmgr folds each dropped record into what it knows of
+    // init-logd, once it has read the open Notification a last time.
+    #[test]
+    fn a_routed_death_after_the_owner_step_may_have_released_init_logd()
+    {
+        let mut start = SinkStart::new(Kind::Launch, InitLogd::Serves, 0);
+        start.round_served(MS);
+        // The owner bit was sent but not yet read when the death is routed:
+        // the last read before the record is dropped finds it.
+        assert_eq!(
+            InitLogd::Serves.after(start, Some((0, 2 * MS))),
+            InitLogd::Serves
+        );
+        assert_eq!(
+            InitLogd::Serves.after(start, Some((OWNER_STARTED, 2 * MS))),
+            InitLogd::MayBeReleased
+        );
+        // The next instance then has no certain receiver before its gate,
+        // and the lines of its kill at any step are printed.
+        let next = SinkStart::new(Kind::HandoverRestart, InitLogd::MayBeReleased, 3 * MS);
+        assert!(!next.receives_before_gate());
+        assert_eq!(kill_lines(&next, Reached::Created), KillLines::Printed);
+    }
+
+    #[test]
+    fn a_kill_after_the_owner_step_may_have_released_init_logd()
+    {
+        // The main loop's kill, after which a destroy not made or not
+        // answered ends the log sink down with lines written from the fact.
+        let mut start = SinkStart::new(Kind::HandoverRestart, InitLogd::Serves, 0);
+        start.round_served(MS);
+        let _ = start.on_bits(OWNER_STARTED, 2 * MS);
+        assert!(matches!(
+            start.due(2 * MS + SINK_STEP_BOUND_NS),
+            Some(Due::Kill(_))
+        ));
+        assert_eq!(
+            InitLogd::Serves.after(start, Some((0, 3 * MS))),
+            InitLogd::MayBeReleased
+        );
+        for destroy in [Destroy::Unanswered, Destroy::Refused]
+        {
+            assert!(matches!(destroy.killed(), Killed::Down(_)));
+        }
+    }
+
+    #[test]
+    fn a_kill_or_death_before_the_owner_step_leaves_init_logd_serving()
+    {
+        // The kill of a round that waited (the record never served), and a
+        // death after the round with no owner bit read.
+        let created = SinkStart::new(Kind::Launch, InitLogd::Serves, 0);
+        assert_eq!(
+            InitLogd::Serves.after(created, Some((0, MS))),
+            InitLogd::Serves
+        );
+        assert_eq!(InitLogd::Serves.after(created, None), InitLogd::Serves);
+        let mut round = SinkStart::new(Kind::HandoverRestart, InitLogd::Serves, 0);
+        round.round_served(MS);
+        assert_eq!(
+            InitLogd::Serves.after(round, Some((0, 2 * MS))),
+            InitLogd::Serves
+        );
+        // With no Notification to read the owner step from, a served round
+        // is enough.
+        assert_eq!(InitLogd::Serves.after(round, None), InitLogd::MayBeReleased);
+    }
+
+    #[test]
+    fn a_reported_reap_ends_init_logd_serving_and_no_other_answer_does()
+    {
+        let ok = ipc::procmgr_errors::SUCCESS;
+        assert_eq!(
+            InitLogd::Serves.after_reap(Some((ok, 1))),
+            InitLogd::MayBeReleased
+        );
+        assert_eq!(InitLogd::Serves.after_reap(Some((ok, 0))), InitLogd::Serves);
+        assert_eq!(InitLogd::Serves.after_reap(None), InitLogd::Serves);
+        assert_eq!(
+            InitLogd::Serves.after_reap(Some((ok | (8 << 16), 1))),
+            InitLogd::MayBeReleased
+        );
+        assert_eq!(
+            InitLogd::MayBeReleased.after_reap(Some((ok, 0))),
+            InitLogd::MayBeReleased
+        );
+    }
+
+    #[test]
+    fn only_a_handover_source_releases_init_logd_and_the_fact_is_sticky()
+    {
+        let mut restart = SinkStart::new(Kind::Restart, InitLogd::Serves, 0);
+        restart.round_served(MS);
+        let all = OWNER_STARTED | CONSOLE_WRITERS_OPEN | GATE_OPEN;
+        assert_eq!(
+            InitLogd::Serves.after(restart, Some((all, 2 * MS))),
+            InitLogd::Serves
+        );
+        let created = SinkStart::new(Kind::Launch, InitLogd::Serves, 0);
+        assert_eq!(
+            InitLogd::MayBeReleased.after(created, Some((0, MS))),
+            InitLogd::MayBeReleased
+        );
     }
 
     // The defect caught (PR #2020's review): svcmgr logged a restarted
@@ -957,7 +1167,7 @@ mod tests
         while at_ms < SINK_OPEN_BOUND_MS
         {
             let gate = round + at_ms * MS;
-            let mut start = SinkStart::new(Kind::Restart, 0);
+            let mut start = SinkStart::new(Kind::Restart, InitLogd::Serves, 0);
             start.round_served(round);
             let mut held = crate::held_lines::SinkHeld::new(HELD, 2);
             assert!(held.owed());
@@ -976,7 +1186,7 @@ mod tests
     #[test]
     fn a_report_takes_the_owed_lines_and_a_later_gate_none()
     {
-        let mut start = SinkStart::new(Kind::Restart, 0);
+        let mut start = SinkStart::new(Kind::Restart, InitLogd::Serves, 0);
         start.round_served(0);
         let mut held = crate::held_lines::SinkHeld::new(HELD, 2);
         assert_eq!(start.poll(SINK_OPEN_BOUND_NS), Watch::Due);
@@ -994,7 +1204,7 @@ mod tests
     #[test]
     fn no_report_before_the_deadline()
     {
-        let mut start = SinkStart::new(Kind::Restart, 0);
+        let mut start = SinkStart::new(Kind::Restart, InitLogd::Serves, 0);
         assert_eq!(start.due(SINK_OPEN_BOUND_NS), None);
         start.round_served(0);
         assert_eq!(start.due(SINK_OPEN_BOUND_NS - 1), None);
@@ -1007,7 +1217,7 @@ mod tests
     #[test]
     fn an_open_gate_ends_the_watch()
     {
-        let mut start = SinkStart::new(Kind::Restart, 0);
+        let mut start = SinkStart::new(Kind::Restart, InitLogd::Serves, 0);
         start.round_served(0);
         assert!(start.on_bits(OWNER_STARTED | CONSOLE_WRITERS_OPEN | GATE_OPEN, MS));
         assert_eq!(start.poll(SINK_OPEN_BOUND_NS * 2), Watch::Idle);
@@ -1016,7 +1226,7 @@ mod tests
     #[test]
     fn the_open_line_gives_each_step_time()
     {
-        let mut start = SinkStart::new(Kind::Restart, 0);
+        let mut start = SinkStart::new(Kind::Restart, InitLogd::Serves, 0);
         start.round_served(3 * MS);
         let _ = start.on_bits(OWNER_STARTED, 41 * MS);
         let _ = start.on_bits(CONSOLE_WRITERS_OPEN | GATE_OPEN, 45 * MS);
@@ -1158,7 +1368,7 @@ mod tests
         {
             for kind in [Kind::Launch, Kind::HandoverRestart, Kind::Restart]
             {
-                let mut start = SinkStart::new(kind, 0);
+                let mut start = SinkStart::new(kind, InitLogd::Serves, 0);
                 start.round_served(MS);
                 let _ = start.on_bits(bits, 2 * MS);
                 let at = if bits == 0 { MS } else { 2 * MS } + STEP;
@@ -1192,7 +1402,7 @@ mod tests
     #[test]
     fn a_start_stuck_before_its_round_is_killed_one_step_bound_after_its_creation()
     {
-        let mut start = SinkStart::new(Kind::Restart, 5 * MS);
+        let mut start = SinkStart::new(Kind::Restart, InitLogd::Serves, 5 * MS);
         assert_eq!(start.kill_deadline_ns(), Some(5 * MS + STEP));
         assert_eq!(
             start.due(5 * MS + STEP),
@@ -1210,7 +1420,7 @@ mod tests
     #[test]
     fn a_start_that_advances_is_killed_at_the_cap()
     {
-        let mut start = SinkStart::new(Kind::Launch, 0);
+        let mut start = SinkStart::new(Kind::Launch, InitLogd::Serves, 0);
         // Each step comes just inside the step bound of the last.
         start.round_served(STEP - MS);
         let _ = start.on_bits(OWNER_STARTED, CAP - MS);
@@ -1223,7 +1433,7 @@ mod tests
     fn the_kill_prints_only_when_the_report_was_not_made()
     {
         // Reported at the round's bound: the kill does not print again.
-        let mut start = SinkStart::new(Kind::Restart, 0);
+        let mut start = SinkStart::new(Kind::Restart, InitLogd::Serves, 0);
         start.round_served(0);
         assert_eq!(
             start.due(SINK_OPEN_BOUND_NS),
@@ -1232,7 +1442,7 @@ mod tests
         assert_eq!(start.due(STEP), Some(kill_reported(Reached::Round, STEP)));
 
         // A report and a kill due at once: the kill, which prints.
-        let mut start = SinkStart::new(Kind::Restart, 0);
+        let mut start = SinkStart::new(Kind::Restart, InitLogd::Serves, 0);
         start.round_served(CAP - SINK_OPEN_BOUND_NS);
         assert_eq!(start.due(CAP), Some(kill(Reached::Round, CAP)));
         assert_eq!(
@@ -1245,7 +1455,7 @@ mod tests
     #[test]
     fn the_kill_is_made_once_and_ends_the_watch()
     {
-        let mut start = SinkStart::new(Kind::Launch, 0);
+        let mut start = SinkStart::new(Kind::Launch, InitLogd::Serves, 0);
         assert_eq!(start.due(STEP), Some(kill(Reached::Created, STEP)));
         assert_eq!(start.kill_deadline_ns(), None);
         assert_eq!(start.poll(CAP * 2), Watch::Idle);
@@ -1257,7 +1467,7 @@ mod tests
     #[test]
     fn a_gate_read_at_the_kill_deadline_cancels_the_kill()
     {
-        let mut start = SinkStart::new(Kind::HandoverRestart, 0);
+        let mut start = SinkStart::new(Kind::HandoverRestart, InitLogd::Serves, 0);
         start.round_served(MS);
         assert_eq!(start.poll(CAP), Watch::Due);
         assert!(start.on_bits(OWNER_STARTED | CONSOLE_WRITERS_OPEN | GATE_OPEN, CAP));
@@ -1271,7 +1481,7 @@ mod tests
     #[test]
     fn a_step_read_at_the_kill_deadline_rearms_it()
     {
-        let mut start = SinkStart::new(Kind::Launch, 0);
+        let mut start = SinkStart::new(Kind::Launch, InitLogd::Serves, 0);
         start.round_served(MS);
         let _ = start.on_bits(OWNER_STARTED, MS + STEP);
         assert_eq!(start.due(MS + STEP), None);
@@ -1283,11 +1493,15 @@ mod tests
     {
         for kind in [Kind::Launch, Kind::HandoverRestart]
         {
-            assert_eq!(kill_lines(kind, Reached::Created), KillLines::Logged);
-            assert_eq!(kill_lines(kind, Reached::Round), KillLines::Logged);
-            assert_eq!(kill_lines(kind, Reached::Owner), KillLines::Held);
-            assert_eq!(kill_lines(kind, Reached::Writers), KillLines::Printed);
+            let start = SinkStart::new(kind, InitLogd::Serves, 0);
+            assert_eq!(kill_lines(&start, Reached::Created), KillLines::Logged);
+            assert_eq!(kill_lines(&start, Reached::Round), KillLines::Logged);
+            assert_eq!(kill_lines(&start, Reached::Owner), KillLines::Held);
+            assert_eq!(kill_lines(&start, Reached::Writers), KillLines::Printed);
         }
+        // With no receiver certain before the gate (kind restart, or an
+        // earlier instance that may have released init-logd), every kill's
+        // lines are printed.
         for reached in [
             Reached::Created,
             Reached::Round,
@@ -1295,7 +1509,14 @@ mod tests
             Reached::Writers,
         ]
         {
-            assert_eq!(kill_lines(Kind::Restart, reached), KillLines::Printed);
+            for start in [
+                SinkStart::new(Kind::Restart, InitLogd::Serves, 0),
+                SinkStart::new(Kind::Launch, InitLogd::MayBeReleased, 0),
+                SinkStart::new(Kind::HandoverRestart, InitLogd::MayBeReleased, 0),
+            ]
+            {
+                assert_eq!(kill_lines(&start, reached), KillLines::Printed);
+            }
         }
     }
 
@@ -1310,7 +1531,7 @@ mod tests
 
         for kind in [Kind::Launch, Kind::HandoverRestart]
         {
-            let kill = kill_lines(kind, Reached::Owner);
+            let kill = kill_lines(&SinkStart::new(kind, InitLogd::Serves, 0), Reached::Owner);
             assert_eq!(kill, KillLines::Held);
 
             let hang = Hang {
@@ -1319,7 +1540,8 @@ mod tests
                 destroy_ms: Some(3),
             };
             let held = HeldLines {
-                hang: Some(hang),
+                hangs: crate::held_lines::Hangs::default()
+                    .record(crate::held_lines::KillOf::Routed, hang),
                 routed_reason: syscall_abi::EXIT_KILLED,
                 bootstrap_deaths: 0,
                 last_reason: syscall_abi::EXIT_KILLED,

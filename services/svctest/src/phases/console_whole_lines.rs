@@ -15,8 +15,9 @@
 //! The phase itself checks only that the fixtures ran; the boot's
 //! `cargo xtask run --whole-lines whole-lines` check reads the serial log
 //! and requires every line between the two to be one console line, and each
-//! thread's numbered lines to arrive whole and in order, none missing
-//! (`xtask/README.md` § `--whole-lines`).
+//! thread's numbered lines to arrive whole and in order, none missing,
+//! outside the span a stall of the kernel's log reader opens, where the
+//! kernel writes its lines directly (`xtask/README.md` § `--whole-lines`).
 
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

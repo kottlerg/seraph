@@ -80,6 +80,16 @@ pub const fn tag(word: u64) -> u64
     word & !TURN_TICKS
 }
 
+/// Whether `word` holds a caller's turn with a tick left: the thread runs on a
+/// caller's turn it took with the call it serves ([`take_turn`]), which a pull
+/// to another CPU keeps it on (core/kernel/docs/scheduler.md § Load
+/// Balancing). A word that holds the thread's own turn, or no tick of a
+/// caller's, holds none.
+pub const fn holds_callers_turn(word: u64) -> bool
+{
+    word & LENT != 0 && ticks(word) > 0
+}
+
 /// `word` with `more` ticks added, its tag kept.
 pub const fn with_more_ticks(word: u64, more: u64) -> u64
 {
@@ -625,6 +635,29 @@ mod tests
         assert_eq!(charged(1), (Some(0), TickCharge::OwnTurnEnds));
         assert_eq!(charged(0), (None, TickCharge::Slice));
     }
+
+    // Defect caught (#1609): a pull that takes a server serving on its
+    // caller's turn for a thread with no pass, so the server waits out the
+    // slice of the puller's running thread; or that keeps a pass for a thread
+    // on its own turn, or on a caller's turn run out or taken back.
+    #[test]
+    fn only_a_callers_turn_with_a_tick_left_is_held()
+    {
+        let caller = tcb(CALLER, LEVEL, 2);
+        let server = tcb(SERVER, LEVEL, 4);
+        start(server);
+        assert!(!holds_callers_turn(word(server)));
+        lend(caller);
+        let _ = take(server, caller);
+        assert!(holds_callers_turn(word(server)));
+        assert_eq!(tick(server), TickCharge::Lent);
+        assert!(holds_callers_turn(word(server)));
+        assert_eq!(tick(server), TickCharge::Lent);
+        assert!(!holds_callers_turn(word(server)));
+        reclaim(server, caller);
+        assert!(!holds_callers_turn(word(server)));
+    }
+
     /// A zeroed TCB with `tid` at `level` and `slice` ticks of slice. Only
     /// the fields the turn functions touch are set; the rest stay zero, as for
     /// the run-queue tests' TCBs. Leaked: a test reaches it through the raw

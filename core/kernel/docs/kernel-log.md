@@ -112,10 +112,22 @@ keeps one reader cursor, not one per capability: whoever reads is the reader.
   attached it or returned a record it had not read, whichever came later: a read that returns no
   new record, an acknowledgement alone among them, does not restart it, and a quiet period with
   nothing unread does not count against the next record. The check is a few loads, and takes the
-  lock only when they find a stall. A stalled reader is detached and the kernel
-  writes its lines directly again, after one R line naming the record the reader stalled at. The
-  records already in the ring stay there: the next read attaches the reader again and returns
-  them.
+  lock only when they find a stall. A stalled reader is detached, and in the same hold of
+  `KLOG_LOCK` the kernel writes one R line directly, `klog: reader stalled, record=<n>
+  stalled_for=<ms> ms`, at warn, naming the record the reader stalled at, the oldest unread one.
+  Every other direct write of `print` holds the same lock, so none comes before the report; the
+  kernel's lines after it are written directly too. The records already in the ring stay there.
+- **Attach after a stall.** The next read attaches the reader again and returns those records,
+  and in the same hold appends one record, `klog: reader attached again, record=<n>`, at info,
+  naming the record the stall report named (`ring::Cursor::on_read`, `ring::Cursor::detach`).
+  Every line the kernel wrote directly in between was written under `KLOG_LOCK` after the report
+  and before this record, so on the console the two lines bound every kernel line `print` wrote
+  directly while the reader was detached: the span in which such a line can meet a userspace line
+  ([docs/console-model.md](../../../docs/console-model.md) item 2), which
+  `cargo xtask run --whole-lines` exempts
+  ([docs/testing.md](../../../docs/testing.md#console-whole-lines) § Console whole lines). A
+  `print_direct` line (`kprintln_direct!`) takes no part in it: it is written outside the lock,
+  attached or not. The first attach of a boot appends no record.
 - **ktest.** ktest, loaded as init, holds the root capability and is a reader: it attaches at its
   start and drains the log before each line it writes and in its waits
   ([core/ktest/README.md](../../ktest/README.md)).

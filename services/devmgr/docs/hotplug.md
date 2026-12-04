@@ -303,17 +303,18 @@ The control thread runs the removal job (`firmware::hotplug::remove`), in this o
    The instance returns only here, once the driver is withdrawn and the record removed, so a
    driver never serves more devices than its limit.
 
-It logs `functions removed` with the number of records removed, drivers withdrawn and held spans
-returned. acpid's job then ends with its reply (§ ACPI Hotplug); the poller's posts the slot back to
-the poller, which powers it off in two Slot Control writes: the power controller off, then the power
-indicator off, logged `powered off`. QEMU unplugs the card on the write that leaves both off. The
-slot is then off while the card the removal removed is still present, until a press or a new
-insertion asks for it; it is empty when no card is present, or when a card was inserted or the
-button pressed while it was removing or by the power-off, so the next poll powers that card up
-(`firmware::hotplug::completed`). A slot is powered up again only from empty or off, so no add job
-for it runs before its previous occupant's DMA, IOMMU mappings and interrupt routes are gone. A
-removal job posted while the slot's add job waits runs after it, and withdraws what the add bound; a
-second removal job of a slot finds no live record and returns nothing.
+It logs `removal done` with `functions=` the number of records removed, `drivers_withdrawn=` and
+`bar_spans_returned=`, the held spans returned. acpid's job then ends with its reply (§ ACPI
+Hotplug); the poller's posts the slot back to the poller, which powers it off in two Slot Control
+writes: the power controller off, then the power indicator off, logged `powered off`. QEMU unplugs
+the card on the write that leaves both off. The slot is then off while the card the removal removed
+is still present, until a press or a new insertion asks for it; it is empty when no card is present,
+or when a card was inserted or the button pressed while it was removing or by the power-off, so the
+next poll powers that card up (`firmware::hotplug::completed`). A slot is powered up again only from
+empty or off, so no add job for it runs before its previous occupant's DMA, IOMMU mappings and
+interrupt routes are gone. A removal job posted while the slot's add job waits runs after it, and
+withdraws what the add bound; a second removal job of a slot finds no live record and returns
+nothing.
 
 An IOMMU fault is counted for a requester ID only while a DMA grant of a live record tracks it
 (`firmware::dma::FaultCounts`): the grant tracks it from zero, the withdrawal stops counting it

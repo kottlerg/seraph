@@ -327,7 +327,7 @@ impl Entry
 /// The role the bootloader verifies the bundle entry `name` in: init for the
 /// `init` slot, configuration for an install path under `/config/` save a
 /// platform table ([`fmt::is_configuration`], [`fmt::is_platform_table`]),
-/// boot module for every other entry/// (docs/signing.md § Which Stage Verifies What).
+/// boot module for every other entry (docs/signing.md § Which Stage Verifies What).
 pub fn entry_role(name: &str) -> Role
 {
     if name == INIT_SLOT

@@ -7722,10 +7722,12 @@ const fn wake_link_of(link: u8) -> WakeLink
               settles it"]
 pub struct PassedThread
 {
-    tcb: *mut ThreadControlBlock,
+    /// Non-null, so an `Option<PassedThread>` is two words, which
+    /// `wake_passing` returns in registers.
+    tcb: core::ptr::NonNull<ThreadControlBlock>,
     /// Its fair level as the reservation read it under its `sched_lock`:
-    /// the quantum a direct switch to it records as this CPU's running
-    /// quantum (`PerCpuScheduler::record_direct_pass`).
+    /// the level a direct switch to it records as this CPU's running level
+    /// (`PerCpuScheduler::record_direct_pass`).
     level: u8,
 }
 
@@ -7736,14 +7738,14 @@ impl PassedThread
     /// [`link_passed_now`] that settles it.
     fn into_tcb(self) -> *mut ThreadControlBlock
     {
-        self.tcb
+        self.tcb.as_ptr()
     }
 
     /// The reserved thread and its level, taken by the [`schedule_passing`]
     /// that settles it.
     fn into_parts(self) -> (*mut ThreadControlBlock, u8)
     {
-        (self.tcb, self.level)
+        (self.tcb.as_ptr(), self.level)
     }
 }
 
@@ -7823,13 +7825,19 @@ pub unsafe fn wake_passing(tcb: *mut ThreadControlBlock, target: WakeTarget)
     // The pin stays: the thread is on no queue and current nowhere until the
     // waker settles it (schedule_passing or link_passed_now), and the pin is what
     // holds dealloc_object(Thread) off it meanwhile.
+    // The level is read again here, not kept from the read above: held across
+    // the reservation's stores, it costs every call callee-saved register
+    // saves.
+    // SAFETY: tcb valid; priority is written under its sched_lock, held here.
+    let level = unsafe { (*tcb).priority };
     // SAFETY: tcb is valid (the caller's contract).
     let tcb_lock = unsafe { &(*tcb).sched_lock };
     // SAFETY: paired with lock_for_wake's lock_raw.
     unsafe { tcb_lock.unlock_raw(sched_saved) };
     Some(PassedThread {
-        tcb,
-        level: priority,
+        // SAFETY: tcb is a valid TCB (the caller's contract), so non-null.
+        tcb: unsafe { core::ptr::NonNull::new_unchecked(tcb) },
+        level,
     })
 }
 
@@ -10343,8 +10351,8 @@ unsafe fn schedule_dispatch<const PASS: bool>(
         if PASS && unsafe { sched.pass_runs_next() }
         {
             // The passed thread is taken with no dequeue, so no tail pick
-            // names it, and its running quantum is its level, recorded here
-            // under this lock as a dequeue records a dequeued thread's.
+            // names it, and its level is recorded here as the running level,
+            // under this lock, as a dequeue records a dequeued thread's.
             sched.record_direct_pass(passed_level);
             direct = true;
             break passed;

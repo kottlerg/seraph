@@ -158,8 +158,9 @@ pub struct PerCpuScheduler
     /// The idle TCB for this CPU.
     idle: AtomicPtr<ThreadControlBlock>,
 
-    /// Level of `current` as of its dispatch, which `timer_tick` reads for the slice
-    /// bound and refill.
+    /// Level of `current` as of its dispatch, recorded first under `lock` by the
+    /// dispatch that takes it, which `timer_tick` reads for the slice bound and
+    /// refill, and a tail link for the running thread's share of a due point.
     current_level: AtomicU8,
 
     /// The `non_empty` bits of the queues above `current_level`'s, stored with it,
@@ -210,13 +211,6 @@ pub struct PerCpuScheduler
     /// no dequeue, so it names `current` exactly when `current` was taken from the tail
     /// and runs a turn of its own.
     tail_pick: AtomicPtr<ThreadControlBlock>,
-
-    /// The quantum the thread this CPU runs counts in a due point: written by the
-    /// dispatch under `lock` (the quantum the fair queue counted it at, a direct
-    /// switch's pass's level, zero for a thread from an RT queue), then again, by this
-    /// CPU alone and without `lock`, wherever `set_current_level` records the thread's
-    /// level (that level when it is fair, else zero).
-    running_quantum: AtomicU8,
 }
 
 struct RunQueue
@@ -272,14 +266,14 @@ thread running there (`PerCpuScheduler::fair_tick`). A thread linked at the tail
 (a slice expiry, a yield, a wake that is no pass, a move from another level or another CPU) is due
 once the clock has passed its link by one turn of the queue as it stood then: the quanta of every
 thread queued there (`queued_quanta`, each counted at its level's quantum) and that of the fair
-thread running there, when that is another thread. The running thread's quantum is the one the
-dispatch that took it records under the CPU's lock (`running_quantum`): the quantum the queue
-counted it at, a pass's level where the dispatch switches to the passed thread without a dequeue,
-none for a thread from an RT queue or the idle thread. `schedule()` records the thread's level only
-after it releases that lock, so a link another CPU makes in between still counts the thread. Each
-record of the running thread's level, at the dispatch and at the re-record a change of its priority
-forces (§ Time Slice Policy), records its quantum again from that level, so a link counts the thread
-at the level it runs at. While a thread at the tail is due:
+thread running there, when that is another thread, at the level the CPU records for it
+(`current_level`, § Time Slice Policy). The dispatch that takes a thread records its level under
+the CPU's lock, before `schedule()` names it current and releases that lock: the level the queue
+counted it at, its RT queue's, or a pass's level where the dispatch switches to the passed thread
+without a dequeue. A link another CPU makes before the dispatch's flip therefore counts the thread
+the dispatch took, and the flip and the re-record a change of the thread's priority forces record
+its level again.
+While a thread at the tail is due:
 
 - a dispatch takes the first thread behind the segment instead of the head (`dequeue_highest`);
 - no pass is switched to directly (`pass_runs_next`, § Thread Assignment): it links into the
@@ -1157,11 +1151,11 @@ re-check under the locks refuses (`PullOutcome::RuleFailed`) because, between th
 the target's ranks and the re-check, a thread was linked on the target, a dispatch there recorded a
 higher level, or the target recorded again the level of its running thread that a priority change
 raised (`preempt_if_outranked`), adds a tick, since a push that found a target leaves the cursor
-where it was. One that such a dispatch or record on the target overtakes adds the bound again, now
-on the target: a dispatch records its level after it releases its run-queue lock
-(`mark_dispatched`), and a priority change of the running thread leaves its old level recorded
-until the target's next return to user mode records it again, so a push can read a level the
-target is leaving, move the thread there, and find it waiting again, where
+where it was. One that a link or a record on the target overtakes adds the bound again, now on the
+target: a thread linked there after the move, at a level above the moved thread's, is dispatched
+ahead of it, and a priority change of the running thread leaves its old level recorded until the
+target's next return to user mode records it again, so a push can read a level the target is
+leaving, move the thread there, and find it waiting again, where
 that CPU's pushes move it on from its own cursor, within one tick up to 129 CPUs and
 ceil((n - 1) / 128) ticks above. A tick pushes one thread, so each movable waiting thread that the
 pushes take first adds a tick too, and so does a priority change of the running thread, whose stale

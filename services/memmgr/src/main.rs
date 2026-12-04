@@ -3855,6 +3855,12 @@ fn record_shared(l: &MemLedger, req: &IpcMessage, answer: &mut Answer) -> Option
     let va = req.word(1);
     let rec = l.find(req.badge)?;
     let (reg, region) = l.region_for(rec, va)?;
+    // A committed region's fault stays exclusive (`fault_shared`): decline it
+    // before the reads only an admission needs.
+    if l.is_committed(reg)
+    {
+        return None;
+    }
     let aspace_cap = l.aspace_cap(rec);
     if !region_grants(&region, req.word(2)) || aspace_cap == 0
     {

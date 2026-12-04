@@ -1118,7 +1118,7 @@ impl Resync
                 // The list's memory is freed here, not by the owner.
                 drop(core::mem::take(&mut *internal::LIVE.lender()));
             }
-            None => self_log("resync: live-process walk failed; slots kept"),
+            None => self_log("resync: live-process walk failed"),
         }
         if self.gate.finished()
         {
@@ -1228,11 +1228,11 @@ fn recv_diag(stage: ipc::recv_guard::RecvFailureStage, err: i64)
     {
         ipc::recv_guard::RecvFailureStage::First =>
         {
-            write!(buf, "recv loop failing (err={err}); backing off")
+            write!(buf, "recv loop failing, err={err}")
         }
         ipc::recv_guard::RecvFailureStage::Fatal =>
         {
-            write!(buf, "recv loop wedged (err={err}); exiting")
+            write!(buf, "recv loop wedged, err={err}")
         }
     };
     self_log(buf.as_str());
@@ -1273,11 +1273,7 @@ fn drain_deaths(st: &mut LogdState, logd: &Logd)
         if full
         {
             let mut buf = SerialFmt::new();
-            let _ = write!(
-                buf,
-                "death queue gave up {DEATH_EQ_CAPACITY} events (its capacity) since it was last \
-                 empty; resyncing"
-            );
+            let _ = write!(buf, "death queue overflowed, capacity={DEATH_EQ_CAPACITY}");
             st.retain_own(LEVEL_INFO, buf.as_str().as_bytes());
             let _ = syscall::notification_send(logd.resync_note, RESYNC_REQUESTED);
         }
@@ -2638,7 +2634,7 @@ impl OutputDriver
             Err(e) =>
             {
                 let mut buf = SerialFmt::new();
-                let _ = write!(buf, "{what} class watch refused ({e:?}); resolved once");
+                let _ = write!(buf, "{what} class watch refused, {e:?}");
                 self_log(buf.as_str());
             }
         }
@@ -2683,11 +2679,7 @@ impl OutputDriver
                 Err(e) =>
                 {
                     let mut buf = SerialFmt::new();
-                    let _ = write!(
-                        buf,
-                        "{} class watch refused ({e:?}); resolved once",
-                        start.what
-                    );
+                    let _ = write!(buf, "{} class watch refused, {e:?}", start.what);
                     self_log(buf.as_str());
                 }
             }
@@ -2696,7 +2688,7 @@ impl OutputDriver
         let mut buf = SerialFmt::new();
         let _ = write!(
             buf,
-            "{} driver resolved after the gate: start bound {DRIVER_RESOLVE_MS} ms passed",
+            "{} driver resolved after the gate, start bound {DRIVER_RESOLVE_MS} ms",
             start.what
         );
         self_log(buf.as_str());

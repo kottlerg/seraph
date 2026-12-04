@@ -58,12 +58,12 @@ const TARGET_NAME: &str = "gdb-target";
 
 /// The stub's line once it is attached. Kept in sync with
 /// `services/gdbstub/src/main.rs`.
-const READY_MARKER: &str = "[gdbstub] attached; serving the debug port";
+const READY_MARKER: &str = "[gdbstub] attached to gdb-target";
 
 /// The start of the stub's line once it has detached, which ends with
 /// whether procmgr restored the target's crash bindings. Kept in sync with
 /// `services/gdbstub/src/main.rs`.
-const DETACHED_MARKER: &str = "[gdbstub] detached from gdb-target (crash bindings restored: ";
+const DETACHED_MARKER: &str = "[gdbstub] detached from gdb-target, crash_bindings_restored=";
 
 /// The stub's line once it holds the driver devmgr restarted at the class's
 /// next ordinal. Kept in sync with `shared/device-tracker`.
@@ -610,7 +610,7 @@ fn expect(output: &str) -> Result<()>
 /// back.
 fn expect_restored(line: &str) -> Result<()>
 {
-    if !line.contains(&format!("{DETACHED_MARKER}true)"))
+    if !line.trim_end().ends_with(&format!("{DETACHED_MARKER}true"))
     {
         bail!("the stub detached without restoring the crash bindings: {line}");
     }
@@ -690,7 +690,7 @@ mod tests
     #[test]
     fn a_detach_without_the_restored_bindings_fails_the_check()
     {
-        let line = "$ [1.7] [gdbstub] detached from gdb-target (crash bindings restored: true)";
+        let line = "$ [1.7] [gdbstub] detached from gdb-target, crash_bindings_restored=true";
         expect_restored(line).unwrap();
         assert!(expect_restored(&line.replace("true", "false")).is_err());
     }

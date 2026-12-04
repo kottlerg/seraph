@@ -15,6 +15,8 @@ path = "src/main.rs"
 test = false
 
 [dependencies]
+# The form of a size in a log line.
+byte-size = { workspace = true }
 # The driver's declaration note and the resource list devmgr delivers it.
 driver-binding = { path = "../../../shared/driver-binding" }
 ipc = { path = "../../../shared/ipc" }

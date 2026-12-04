@@ -577,7 +577,7 @@ fn driver_argv_env(mount_path: &[u8]) -> Option<ArgvEnvCap>
         Ok(argv_env) => argv_env,
         Err(e) =>
         {
-            std::os::seraph::log!(warn: "fatfs spawn: argv/env not built, {e}; driver unnamed");
+            std::os::seraph::log!(warn: "fatfs spawn: argv/env not built, {e}");
             None
         }
     }

@@ -1395,8 +1395,10 @@ pub fn frame_reclaim_live_object_phase(_: &Caps)
         "frame_reclaim_live_object: endpoint page after its last SEND went",
     );
     std::os::seraph::log!(
-        "frame_reclaim_live_object: endpoint page pooled once the SEND went, deferred {baseline} \
-         -> {after_kill} bytes"
+        "frame_reclaim_live_object: endpoint page pooled once the SEND went, deferred {} \
+         -> {}",
+        byte_size::ByteSize(baseline),
+        byte_size::ByteSize(after_kill)
     );
 }
 
@@ -1468,8 +1470,10 @@ pub fn frame_reclaim_mapped_release_phase(_: &Caps)
         "frame_reclaim_mapped_release: released page after its mapping went",
     );
     std::os::seraph::log!(
-        "frame_reclaim_mapped_release: released page pooled once unmapped, deferred {baseline} -> \
-         {held} bytes"
+        "frame_reclaim_mapped_release: released page pooled once unmapped, deferred {} -> \
+         {}",
+        byte_size::ByteSize(baseline),
+        byte_size::ByteSize(held)
     );
 }
 
@@ -1520,7 +1524,9 @@ pub fn frame_reclaim_held_cap_release_phase(_: &Caps)
     );
     std::os::seraph::log!(
         "frame_reclaim_held_cap_release: released page pooled once the cap went, deferred \
-         {baseline} -> {held} bytes"
+         {} -> {}",
+        byte_size::ByteSize(baseline),
+        byte_size::ByteSize(held)
     );
 }
 

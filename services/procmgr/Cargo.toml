@@ -17,6 +17,8 @@ death-set = { path = "../../shared/death-set" }
 # The request workers that receive on the service endpoint (`RecvPool`),
 # and the default `RecvGuard` diagnostic hook (`log_recv_failure`).
 recv-pool = { path = "../../shared/recv-pool" }
+# The form of a size in a log line.
+byte-size = { path = "../../shared/byte-size" }
 process-abi = { path = "../../abi/process-abi" }
 process-layout = { path = "../../shared/process-layout" }
 elf = { path = "../../shared/elf" }

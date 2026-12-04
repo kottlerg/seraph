@@ -597,7 +597,7 @@ fn end_from_a_worker(authority: u64, driver: u64)
 /// to the relay, and not its main thread's.
 fn require_worker_reason(query: u64)
 {
-    const DIED: &[u8] = b"fs driver of the mount on disk index";
+    const DIED: &[u8] = b"fs driver died, ";
     let history = super::procmgr::logd_history(query, None);
     let line = history
         .iter()
@@ -605,7 +605,7 @@ fn require_worker_reason(query: u64)
         .find(|bytes| bytes.windows(DIED.len()).any(|w| w == DIED))
         .expect("vfsd_driver_death: no vfsd line about the driver's death in logd's history");
     let want = format!(
-        "died (reason={:#x})",
+        "exit_reason={:#x}",
         syscall_abi::encode_exit_code(WORKER_EXIT_CODE)
     );
     assert!(

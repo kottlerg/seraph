@@ -81,7 +81,7 @@ pub fn start()
     let Some(ep) = std::os::seraph::create_endpoint()
     else
     {
-        std::os::seraph::log!(warn: "crash endpoint not created; exceptions stay unbound");
+        std::os::seraph::log!(warn: "crash endpoint not created");
         return;
     };
     let Some(wake) =
@@ -91,7 +91,7 @@ pub fn start()
     else
     {
         let _ = syscall::cap_delete(ep);
-        std::os::seraph::log!(warn: "crash wake notification not created; exceptions stay unbound");
+        std::os::seraph::log!(warn: "crash wake notification not created");
         return;
     };
     if std::thread::Builder::new()
@@ -101,7 +101,7 @@ pub fn start()
     {
         let _ = syscall::cap_delete(ep);
         let _ = syscall::cap_delete(wake);
-        std::os::seraph::log!(warn: "crash decliner not started; exceptions stay unbound");
+        std::os::seraph::log!(warn: "crash decliner not started");
         return;
     }
     WAKE.store(wake, Ordering::Release);
@@ -301,7 +301,7 @@ fn take_back_if_gone(registrant: &mut Registrant) -> bool
 /// [`REGISTRATION`] is released.
 fn log_taken_back()
 {
-    std::os::seraph::log!(warn: "crash service gone; declining faults again");
+    std::os::seraph::log!(warn: "crash service gone");
 }
 
 /// Undo `registered`, whose `RECV` cap never reached the service (the reply

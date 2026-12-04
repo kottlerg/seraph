@@ -64,7 +64,10 @@ pub fn install_failure_hooks()
 /// stack buffer, and [`fail_run`] builds its IPC messages on the stack.
 fn alloc_error_hook(layout: std::alloc::Layout)
 {
-    std::os::seraph::log!("memory allocation of {} bytes failed", layout.size());
+    std::os::seraph::log!(
+        "memory allocation of {} failed",
+        byte_size::ByteSize(layout.size() as u64)
+    );
     fail_run();
 }
 

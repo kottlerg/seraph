@@ -678,7 +678,10 @@ fn log_core(id: u64, outcome: &dump::Outcome)
         dump::Outcome::Written { name, bytes, .. } =>
         {
             // log-lint: allow(hex-prefix) the id in its crash block's form (block-format.md)
-            std::os::seraph::log!(notice: "core id={id:016x} written /crash/{name} bytes={bytes}");
+            std::os::seraph::log!(
+                notice: "core id={id:016x} written /crash/{name} size={}",
+                byte_size::ByteSize(*bytes)
+            );
         }
         dump::Outcome::Failed(why) =>
         {

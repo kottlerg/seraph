@@ -130,7 +130,7 @@ fn main() -> !
 
     if caps.registry_ep == 0
     {
-        std::os::seraph::log!(error: "no registry endpoint injected, halting");
+        std::os::seraph::log!(emergency: "FATAL: no registry endpoint injected");
         halt_loop();
     }
 
@@ -151,7 +151,7 @@ fn main() -> !
     caps.dma = dma::DmaService::start();
     if caps.dma.is_none()
     {
-        std::os::seraph::log!(error: "no DMA service, halting");
+        std::os::seraph::log!(emergency: "FATAL: no DMA service");
         halt_loop();
     }
 
@@ -277,7 +277,7 @@ fn driver_watch(records: &bind::Records) -> settle::DriverWatch
     let Some(watch) = settle::DriverWatch::new(driver_count)
     else
     {
-        std::os::seraph::log!(error: "no driver death watch, halting");
+        std::os::seraph::log!(emergency: "FATAL: no driver death watch");
         halt_loop();
     };
     watch
@@ -310,7 +310,7 @@ fn enumerate_records(
     }
     if windows_scanned == 0
     {
-        std::os::seraph::log!(error: "no PCI ECAM window found, halting");
+        std::os::seraph::log!(emergency: "FATAL: no PCI ECAM window found");
         halt_loop();
     }
     std::os::seraph::log!(
@@ -332,7 +332,7 @@ fn enumerate_records(
     let Some(records) = records
     else
     {
-        std::os::seraph::log!(error: "no memory for the device records, halting");
+        std::os::seraph::log!(emergency: "FATAL: no memory for the device records");
         halt_loop();
     };
     (records, modules, slots, platform_grant)
@@ -376,7 +376,7 @@ fn start_registry_workers(registry: &Arc<Registry>)
         ),
         Err(e) =>
         {
-            std::os::seraph::log!(error: "no registry worker started, err={}, halting", e.error);
+            std::os::seraph::log!(emergency: "FATAL: no registry worker started, err={}", e.error);
             halt_loop();
         }
     }
@@ -3165,12 +3165,12 @@ fn refuse_translatable_aspace(self_aspace: u64)
         {}
         Ok(_) =>
         {
-            std::os::seraph::log!(error: "own address space carries RIGHTS_AS_READ, halting");
+            std::os::seraph::log!(emergency: "FATAL: own address space carries RIGHTS_AS_READ");
             halt_loop();
         }
         Err(e) =>
         {
-            std::os::seraph::log!(error: "own address space rights unreadable, err={e}, halting");
+            std::os::seraph::log!(emergency: "FATAL: own address space rights unreadable, err={e}");
             halt_loop();
         }
     }

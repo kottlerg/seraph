@@ -501,7 +501,7 @@ fn serve_list_round(
         Err(ipc::bootstrap::ServeFailure::ChildDied(reason)) =>
         {
             std::os::seraph::log!(
-                warn: "driver died during its bootstrap, exit_reason={reason:#x}"
+                warn: "driver died in bootstrap, exit reason {reason:#x}"
             );
             false
         }

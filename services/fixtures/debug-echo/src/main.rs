@@ -53,13 +53,13 @@ fn main()
     let Some(debug_port_class) = bootstrap_seed(info.creator_endpoint, ipc_buf)
     else
     {
-        std::os::seraph::log!("no devmgr.class.debug-port seed; exiting");
+        std::os::seraph::log!("no devmgr.class.debug-port seed");
         return;
     };
     let Some(port) = Port::open(debug_port_class, ipc_buf)
     else
     {
-        std::os::seraph::log!("no debug port served; exiting");
+        std::os::seraph::log!("no debug port served");
         return;
     };
     std::os::seraph::log!("{READY_MARKER}");
@@ -160,7 +160,7 @@ fn register_rx_notify(port: u64, notif: u64, ipc_buf: *mut u64)
     let Ok(copy) = syscall::cap_derive(notif, syscall::RIGHTS_ALL)
     else
     {
-        std::os::seraph::log!("RX notification not registered; polling");
+        std::os::seraph::log!("RX notification not registered");
         return;
     };
     let req = IpcMessage::builder(serial_labels::SERIAL_REGISTER_RX_NOTIFY)
@@ -171,7 +171,7 @@ fn register_rx_notify(port: u64, notif: u64, ipc_buf: *mut u64)
     {
         Ok(reply) if reply.label == serial_errors::SUCCESS =>
         {}
-        _ => std::os::seraph::log!("RX notification not registered; polling"),
+        _ => std::os::seraph::log!("RX notification not registered"),
     }
 }
 
@@ -415,7 +415,7 @@ fn packet(out: &mut [u8], body: impl FnOnce(&mut PacketWriter<'_>)) -> Answer
     }
     else
     {
-        std::os::seraph::log!("reply past the packet buffer; not sent");
+        std::os::seraph::log!("reply past the packet buffer");
         Answer::None
     }
 }

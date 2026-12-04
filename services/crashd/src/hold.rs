@@ -165,7 +165,7 @@ pub fn serve(
     };
     std::os::seraph::thread::touch_stack::<{ crate::STACK_TOUCH_BYTES }>();
     crate::touch_heap();
-    std::os::seraph::log!("holding faults declined for want of memory up to {stall_ms} ms");
+    std::os::seraph::log!("fault hold on, deadline_ms={stall_ms}");
     std::os::seraph::log!("reporting crashes");
     hold.serve(endpoint, live, policy, authority, ipc_buf);
 }
@@ -393,10 +393,10 @@ impl Hold
                 let _ = reply.send_now(&IpcMessage::new(FAULT_REPLY_RESUME), ipc_buf);
                 bounded(|| {
                     std::os::seraph::log!(
-                        "fault badge={} addr={:#x} resumed at once: {}",
+                        "fault resumed at once: {}, badge={} addr={:#x}",
+                        came_back(waits),
                         fault.badge,
-                        fault.addr(),
-                        came_back(waits)
+                        fault.addr()
                     );
                 });
             }
@@ -410,7 +410,7 @@ impl Hold
                 };
                 bounded(|| {
                     std::os::seraph::log!(
-                        warn: "fault badge={} addr={:#x} not held: {line}",
+                        warn: "fault not held: {line}, badge={} addr={:#x}",
                         fault.badge,
                         fault.addr()
                     );
@@ -451,7 +451,7 @@ impl Hold
             let _ = self.holds.cancel(slot);
             bounded(|| {
                 std::os::seraph::log!(
-                    warn: "fault badge={} addr={:#x} not held: redirect not delivered",
+                    warn: "fault not held: redirect not delivered, badge={} addr={:#x}",
                     fault.badge,
                     fault.addr()
                 );
@@ -481,10 +481,10 @@ impl Hold
         }
         bounded(|| {
             std::os::seraph::log!(
-                "fault badge={} addr={:#x} held: {} (reason={}), up to {stall_ms} ms",
+                "fault held: {}, badge={} addr={:#x} reason={} deadline_ms={stall_ms}",
+                short_of(oom_hold::waits_on(fault.code())),
                 fault.badge,
                 fault.addr(),
-                short_of(oom_hold::waits_on(fault.code())),
                 fault.code()
             );
         });
@@ -591,11 +591,11 @@ impl Hold
                 let _ = reply.send_now(&IpcMessage::new(FAULT_REPLY_RESUME), ipc_buf);
                 bounded(|| {
                     std::os::seraph::log!(
-                        "fault badge={} addr={:#x} resumed after {} ms: {}",
+                        "fault resumed: {}, badge={} addr={:#x} held_ms={}",
+                        came_back(held.waits),
                         fault.badge,
                         fault.addr(),
-                        held_ms(&held),
-                        came_back(held.waits)
+                        held_ms(&held)
                     );
                 });
             }
@@ -604,8 +604,8 @@ impl Hold
                 let _ = reply.send_now(&IpcMessage::new(FAULT_REPLY_RESUME), ipc_buf);
                 bounded(|| {
                     std::os::seraph::log!(
-                        "fault badge={} addr={:#x} re-asked after {} ms: no commit draw room \
-                         and memmgr not evicting",
+                        "fault re-asked: no commit draw room without eviction, badge={} addr={:#x} \
+                         held_ms={}",
                         fault.badge,
                         fault.addr(),
                         held_ms(&held)
@@ -616,7 +616,7 @@ impl Hold
             {
                 bounded(|| {
                     std::os::seraph::log!(
-                        warn: "fault badge={} addr={:#x} hold timed out after {} ms",
+                        warn: "fault hold timed out, badge={} addr={:#x} held_ms={}",
                         fault.badge,
                         fault.addr(),
                         held_ms(&held)
@@ -629,7 +629,7 @@ impl Hold
             {
                 bounded(|| {
                     std::os::seraph::log!(
-                        "fault badge={} addr={:#x} withdrawn after {} ms held",
+                        "fault withdrawn, badge={} addr={:#x} held_ms={}",
                         fault.badge,
                         fault.addr(),
                         held_ms(&held)
@@ -640,7 +640,7 @@ impl Hold
             {
                 bounded(|| {
                     std::os::seraph::log!(
-                        warn: "fault badge={} addr={:#x} not delivered to its hold in {} ms, slot={slot}",
+                        warn: "fault not delivered to its hold, badge={} addr={:#x} held_ms={} slot={slot}",
                         fault.badge,
                         fault.addr(),
                         held_ms(&held)

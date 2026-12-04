@@ -98,7 +98,7 @@ fn take_boot_fault_token()
     {
         Ok(()) =>
         {
-            std::os::seraph::log!("boot-fault: token taken; faulting before the bootstrap request");
+            std::os::seraph::log!("boot-fault: token taken");
             fault_main()
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound =>
@@ -121,7 +121,7 @@ fn check_argv()
         && fixture == "crasher"
         && mode == "selftest"
     {
-        std::os::seraph::log!("argv ok ({args:?})");
+        std::os::seraph::log!("argv ok, args={args:?}");
     }
     else
     {
@@ -137,7 +137,7 @@ fn check_env()
 {
     match std::env::var("CRASHER_MARKER")
     {
-        Ok(v) if v == "107" => std::os::seraph::log!("env ok (CRASHER_MARKER={v})"),
+        Ok(v) if v == "107" => std::os::seraph::log!("env ok, CRASHER_MARKER={v}"),
         Ok(v) => std::os::seraph::log!("FATAL: env CRASHER_MARKER={v:?} (want \"107\")"),
         Err(e) => std::os::seraph::log!("FATAL: env CRASHER_MARKER unset: {e}"),
     }
@@ -155,7 +155,7 @@ fn check_cwd()
 {
     match std::fs::metadata("service-modes")
     {
-        Ok(_) => std::os::seraph::log!("cwd ok (relative lookup of \"service-modes\" resolved)"),
+        Ok(_) => std::os::seraph::log!("cwd ok"),
         Err(e) => std::os::seraph::log!("FATAL: cwd relative lookup failed: {e}"),
     }
 }
@@ -166,7 +166,7 @@ fn check_seeds(svcmgr_cap: u64, second_cap: u64, cap_count: usize)
 {
     if cap_count == 2 && svcmgr_cap != 0 && second_cap != 0
     {
-        std::os::seraph::log!("seed ok (cap_count=2, both non-zero)");
+        std::os::seraph::log!("seed ok, cap_count=2");
     }
     else
     {
@@ -315,7 +315,7 @@ fn start_fault_worker_retrying() -> thread::Thread
         }
         if !logged
         {
-            std::os::seraph::log!(warn: "worker-fault: worker thread not started; retrying");
+            std::os::seraph::log!(warn: "worker-fault: worker thread not started");
             logged = true;
         }
         let _ = syscall::thread_sleep(WORKER_RETRY_MS);

@@ -1135,7 +1135,7 @@ interface), each backed by an `swtpm` emulator the case starts on a fresh state 
 under `target/xtask/tpm/`, so each boot meets a TPM no firmware or earlier boot has used. A TPM
 launch leaves `virtio-rng-pci` out, so the TPM driver is the `hwrng` class's only member, and
 OVMF's own RDRAND-backed `EFI_RNG_PROTOCOL` answers the bootloader's draw. Each boot passes on the
-TPM driver's line naming the interface it found, its `first READ answered:` line, and
+TPM driver's line naming the interface it found, its `first READ answered` line, and
 entropyd's `entropy contribution accepted:` line naming `hwrng ordinal 0`, which can then only
 be the TPM's.
 
@@ -1260,7 +1260,7 @@ images in the layout they have, and boots the current sysroot. The fixture sends
 QEMU runs with `-no-reboot`, so the reset ends it, and QMP's
 `SHUTDOWN` event names the cause. It then removes the recipe and repacks the images in that
 layout again, whatever the outcome. It passes when the fixture's `reboot fixture: requesting
-REBOOT` line appears, on `x86_64` acpid's `RESET: RESET_REG` line too, the `SHUTDOWN` event's
+REBOOT` line appears, on `x86_64` acpid's `resetting, RESET_REG=` line too, the `SHUTDOWN` event's
 reason is `guest-reset` (a power-off gives `guest-shutdown`), and QEMU exits on its own with
 success within 30 seconds of the event; [docs/testing.md](../docs/testing.md#reboot-shutdown-case)
 § Reboot says what each architecture's path is. The QMP socket is `reboot.qmp` in the case's
@@ -1271,8 +1271,8 @@ current sysroot, and waits up to five
 minutes for acpid's `events armed` line and the terminal's READY line. It then presses the ACPI
 power button with QMP `system_powerdown` and waits on the same connection for QMP's `SHUTDOWN`
 event. It passes when acpid's `power button pressed` line, pwrmgr's `power button: shutting down`
-line and acpid's `SLEEP(5): PM1a_CNT` line appear within a minute of the press, the `SHUTDOWN`
-event's reason is `guest-shutdown`, and QEMU exits on its own within 30 seconds;
+line and acpid's `sleep: entering S5, PM1a_CNT=` line appear within a minute of the press, the
+`SHUTDOWN` event's reason is `guest-shutdown`, and QEMU exits on its own within 30 seconds;
 [docs/testing.md](../docs/testing.md#power-button-shutdown-case) § Power button says what the
 press runs through. The QMP socket is `power-button.qmp` in the case's socket directory
 ([§ Cases](#cases)).
@@ -1335,13 +1335,13 @@ It passes when every answer of the exchange and of the restart round arrives as 
 `gdb-target` recipe (`services/fixtures/debugger --gdb-target`) from `config/svcmgr/tests/` and the
 stub's template from `config/svcmgr/debug/` naming it, as `run --debug-target gdb-target` does,
 repacks the disk images in the layout they have, boots the current sysroot once with the debug port
-attached (headless), and waits for the stub's `[gdbstub] attached; serving the debug port` line on
+attached (headless), and waits for the stub's `[gdbstub] attached to gdb-target` line on
 the serial stream. It then runs `gdb -nx -batch` against the port with the symbols store's file of
 the target binary's build id for symbols: the session lists the threads, single-steps from where the
 attach stopped the main thread, breaks on the target's tick function and continues to it, rewrites a
 variable and a register and reads each back, single-steps again, selects the second thread and reads
 its registers, and detaches; the case then waits up to 30 s for the stub's
-`[gdbstub] detached from gdb-target (crash bindings restored: ...)` line. A restart round follows:
+`[gdbstub] detached from gdb-target, crash_bindings_restored=...` line. A restart round follows:
 the case connects to the stub, which attaches to the target anew, kills the port's driver through
 QEMU's gdbstub as the transport boot does, waits for the stub's
 `[gdbstub] debug port driver at ordinal 1` line, and requires the session to go on on the same
@@ -1377,10 +1377,10 @@ ESP's or the sysroot's files (`disk::create_disk_image_substituting`):
 | `bundle-mixed` | the bundle's `/services/drivers/virtio-blk` entry validly signed (same roles and name) over its body with one byte appended, its index as it was | `SERAPH BOOT FATAL: bootstrap.bundle does not match its signed index: /services/drivers/virtio-blk: its body is not the one the index names` |
 | `policy-missing` | the bundle without its `/config/boot/policy.conf` entry, its index signed again without that line | `` SERAPH BOOT FATAL: bootstrap.bundle is malformed or missing: bundle missing `/config/boot/policy.conf` entry `` |
 | `revoked` | both ESP copies of the bootloader, built under the build's trust store with the signing key's id revoked | `SERAPH BOOT FATAL: signature verification refused: kernel: Failed(Revoked)` |
-| `rootfs` | `/services/timed` with a body byte flipped, `/services/pwrmgr` signed with the data role alone, `/services/crashd` signed by a key no anchor holds; the kernel and `/programs/terminal` each with a record of that key before their own; `/services/drivers/virtio-console` with a byte of its declaration note flipped and the drivers directory's `/services/drivers/virtio-blk` unsigned; `/services/drivers/index`, validly signed, not naming one driver whose device the launch does not attach (`tpm` on x86_64, `framebuffer` on riscv64) and naming a `removed` driver the directory lacks; the directory's copy of the IOMMU driver (`iommu-vtd` on x86_64, `iommu-riscv` on riscv64; bound from its boot module) validly signed over another body; on riscv64 also `/config/devmgr/platform/qemu-virt.platform` with a body byte flipped | procmgr's `signature verification refused: <path>: <refusal>` (`Failed(BodyHash)`, `Failed(Role)`, `Untrusted`) and svcmgr's `create: "<path>" refused: its signature did not verify` for each of the three, and `terminal: READY for injection`, and procmgr's `signature verification refused: /services/drivers/virtio-console: Failed(BodyHash)` and `signature verification refused: /services/drivers/virtio-blk: Parse(Magic)`, and devmgr's `/services/drivers/<tpm|framebuffer>: not named by the directory's index; not read`, `/services/drivers/removed: named by the index, not read (NotFound); not bound` and `/services/drivers/<iommu>: its body is not the one the directory's index was signed with; refused`; on riscv64 also procmgr's `signature verification refused: /config/devmgr/platform/qemu-virt.platform: Failed(BodyHash)` and devmgr's `platform table /config/devmgr/platform/qemu-virt.platform: procmgr's verified read refused it (InvalidData); passed over` and `no platform description table for this machine; no platform-table records` |
-| `configuration` | a bootloader built under the build's trust store with two more anchors, one trusted for every role but configuration and one for configuration alone; in `/config/svcmgr/services/`, `timed.svc` with a body byte flipped, `pwrmgr.svc` unsigned, `crashd.svc` signed by the first anchor's key, `oomd.svc` signed by the second's, which signs `/services/oomd` as a service too, `entropyd.svc` validly signed over a body other than the one the index holds, and an index, validly signed, that names a `removed.svc` the directory lacks and omits the `swapd.svc` it holds; `/config/devmgr/classes/rtc.class` with a body byte flipped | procmgr's `signature verification refused: <path>: <refusal>` for `timed.svc` (`Failed(BodyHash)`), `pwrmgr.svc` (`Parse(Magic)`), `crashd.svc` (`Failed(KeyUsage)`) and `rtc.class` (`Failed(BodyHash)`), each followed by svcmgr's `<path>: named by the index, not read (InvalidData); dropped` (for `rtc.class`, `...; class not configured`); procmgr's refusal of `/services/oomd` (`Failed(KeyUsage)`) and svcmgr's `create: "/services/oomd" refused: its signature did not verify`; svcmgr's `/config/svcmgr/services/entropyd.svc: its body is not the one the directory's index was signed with; refused`, followed by its `named by the index, not read (InvalidData); dropped`; `/config/svcmgr/services/removed.svc: named by the index, not read (NotFound); dropped`; `/config/svcmgr/services/swapd.svc: not named by the directory's index; not read`; and `terminal: READY for injection` |
+| `rootfs` | `/services/timed` with a body byte flipped, `/services/pwrmgr` signed with the data role alone, `/services/crashd` signed by a key no anchor holds; the kernel and `/programs/terminal` each with a record of that key before their own; `/services/drivers/virtio-console` with a byte of its declaration note flipped and the drivers directory's `/services/drivers/virtio-blk` unsigned; `/services/drivers/index`, validly signed, not naming one driver whose device the launch does not attach (`tpm` on x86_64, `framebuffer` on riscv64) and naming a `removed` driver the directory lacks; the directory's copy of the IOMMU driver (`iommu-vtd` on x86_64, `iommu-riscv` on riscv64; bound from its boot module) validly signed over another body; on riscv64 also `/config/devmgr/platform/qemu-virt.platform` with a body byte flipped | procmgr's `signature verification refused: <path>: <refusal>` (`Failed(BodyHash)`, `Failed(Role)`, `Untrusted`) and svcmgr's `create: "<path>" refused: its signature did not verify` for each of the three, and `terminal: READY for injection`, and procmgr's `signature verification refused: /services/drivers/virtio-console: Failed(BodyHash)` and `signature verification refused: /services/drivers/virtio-blk: Parse(Magic)`, and devmgr's `/services/drivers/<tpm|framebuffer>: not named by the index`, `/services/drivers/removed: named by the index, not read, err=NotFound` and `/services/drivers/<iommu>: body does not match the signed index`; on riscv64 also procmgr's `signature verification refused: /config/devmgr/platform/qemu-virt.platform: Failed(BodyHash)` and devmgr's `platform table /config/devmgr/platform/qemu-virt.platform: verified read refused, err=InvalidData` and `no platform description table` |
+| `configuration` | a bootloader built under the build's trust store with two more anchors, one trusted for every role but configuration and one for configuration alone; in `/config/svcmgr/services/`, `timed.svc` with a body byte flipped, `pwrmgr.svc` unsigned, `crashd.svc` signed by the first anchor's key, `oomd.svc` signed by the second's, which signs `/services/oomd` as a service too, `entropyd.svc` validly signed over a body other than the one the index holds, and an index, validly signed, that names a `removed.svc` the directory lacks and omits the `swapd.svc` it holds; `/config/devmgr/classes/rtc.class` with a body byte flipped | procmgr's `signature verification refused: <path>: <refusal>` for `timed.svc` (`Failed(BodyHash)`), `pwrmgr.svc` (`Parse(Magic)`), `crashd.svc` (`Failed(KeyUsage)`) and `rtc.class` (`Failed(BodyHash)`), each followed by svcmgr's `<path>: named by the index, not read, err=InvalidData`; procmgr's refusal of `/services/oomd` (`Failed(KeyUsage)`) and svcmgr's `create: "/services/oomd" refused: its signature did not verify`; svcmgr's `/config/svcmgr/services/entropyd.svc: body does not match the signed index`, followed by its `named by the index, not read, err=InvalidData`; `/config/svcmgr/services/removed.svc: named by the index, not read, err=NotFound`; `/config/svcmgr/services/swapd.svc: not named by the index`; and `terminal: READY for injection` |
 | `policy-key` | the `configuration` boot's bootloader; the bundle with its `/config/boot/policy.conf` entry signed in the configuration role by the key that bootloader's store trusts for every role but configuration | `SERAPH BOOT FATAL: signature verification refused: /config/boot/policy.conf: Failed(KeyUsage)` |
-| `index` | the indexes of `/config/svcmgr/services/`, `/config/devmgr/classes/` and `/services/drivers/` each with a body byte flipped | procmgr's `signature verification refused: <index path>: Failed(BodyHash)` for each, svcmgr's `<index path> not read (InvalidData); no recipe is read` and `<index path> not read (InvalidData); no device class configured`, devmgr's `/services/drivers/index not read (InvalidData); no driver of the directory is read`, and `svcmgr: registered without definition: ` |
+| `index` | the indexes of `/config/svcmgr/services/`, `/config/devmgr/classes/` and `/services/drivers/` each with a body byte flipped | procmgr's `signature verification refused: <index path>: Failed(BodyHash)` for each, svcmgr's `<index path> not read, err=InvalidData` for its two, devmgr's `/services/drivers/index not read, err=InvalidData`, and `registered without definition: ` |
 
 The untrusted key is a local identity generated for the run in a directory under the host's
 temporary directory, outside the work tree, and removed again. A boot passes once every owed line
@@ -1421,11 +1421,11 @@ build's key; and boots the current sysroot twice from images carrying it:
 
 | Boot | Machine | Owed lines |
 |---|---|---|
-| `absent` | no IOMMU (`--iommu absent`) | devmgr's `boot policy: dma-confinement = required`, its `no DMA-capable device is given a driver, as the boot policy sets dma-confinement = required`, a device's `<driver>: device <BDF> is confined by no IOMMU unit and the boot policy sets dma-confinement = required; not bound`, and vfsd's `no block device available` |
+| `absent` | no IOMMU (`--iommu absent`) | devmgr's `boot policy: dma-confinement = required`, its `DMA-capable devices not bound, dma-confinement=required`, a device's `<driver>: unconfined device not bound, dma-confinement=required device=<BDF>`, and vfsd's `no block device available` |
 | `attached` | the default, every `virtio-pci` device behind the IOMMU | devmgr's `boot policy: dma-confinement = required` and `terminal: READY for injection` |
 
-A boot is judged as the `signing` case judges one, with a line holding `the boot policy sets
-dma-confinement = required` a refusal: the `attached` boot fails on one. Each boot's deadline is
+A boot is judged as the `signing` case judges one, with a line holding
+`dma-confinement=required` a refusal: the `attached` boot fails on one. Each boot's deadline is
 six minutes. Every boot's serial log is saved as
 `target/xtask/test/dma-confinement/<arch>/<boot>.log`, and the images are packed again from the
 sysroot in the layout they had, with the recorded harness's bundle, whatever the outcome. The case
@@ -1567,13 +1567,13 @@ have. It boots the current sysroot headless, with two empty `pcie-root-port`s
 `-device pcie-root-port,id=hotplug-disk-port,chassis=2,slot=2,addr=0x1d`) and a QMP socket:
 
 1. on x86_64 only, under the machine's default, the firmware's ACPI PCI hotplug, whose `_OSC`
-   withholds native hotplug control: devmgr must log the slot `firmware hotplug: _OSC control`,
+   withholds native hotplug control: devmgr must log the slot `left to firmware, osc_control=`,
    and the cycle of step 2 runs with the firmware's removal: devmgr's removal lines on its eject
-   request, then acpid's `ejected (_EJ0) once devmgr removed 1 functions`;
+   request, then acpid's `ejected, functions=1`;
 2. under native control (on x86_64 with `-global
    ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off`, so `_OSC` grants it; on riscv64 the
    `qemu-virt.platform` key grants it once devmgr has read the table): once devmgr logs the slot
-   `managed (native control by` and the fixture logs `[hotplug-check] READY for the hot-added
+   `managed, granted_by=` and the fixture logs `[hotplug-check] READY for the hot-added
    device`, it hot-adds QEMU's `edu` device behind the first port (QMP `device_add`,
    `dma_mask=0xffffffff` as the test devices' `edu` has). Once the fixture logs `[hotplug-check]
    READY for the removal`, it removes the device (QMP `device_del`) and waits up to a minute for
@@ -1584,16 +1584,16 @@ have. It boots the current sysroot headless, with two empty `pcie-root-port`s
    (`iommu_platform=on`) with no MSI-X vectors (`vectors=0`), and passes once devmgr logs `[devmgr]
    virtio-blk: binds PCI`, `virtio-blk: boot tier not granted from the drivers directory` (the
    drivers directory's copy, at the auxiliary tier) and `[devmgr] virtio-blk: Wired interrupt, 1
-   vector(s)` (the line of the disk's `INTx` pin) and the driver logs `ready, entering service
-   loop` under a label of its name, `[virtio-blk#2]` as a later instance than the boot disk's
-   driver ([services/logd/docs/sinks.md](../services/logd/docs/sinks.md) § Display names).
+   vector(s)` (the line of the disk's `INTx` pin) and the driver logs `ready` under a label of its
+   name, `[virtio-blk#2]` as a later instance than the boot disk's driver
+   ([services/logd/docs/sinks.md](../services/logd/docs/sinks.md) § Display names).
 
 Then two storage boots on the split-data layout, under native control, with the disk-mode recipe
 (`hotplug-check-disk.svc`) staged alone:
 
 3. the data disk (`disk-data.img`) behind the first port from boot: the host removes it (QMP
-   `device_del`), requires devmgr's removal lines and vfsd's `disk N: removed; tearing down its
-   mounts`; it adds a raw block node over a copy of `disk-data.img` taken before the boot
+   `device_del`), requires devmgr's removal lines and vfsd's `disk removed, ordinal=N`; it adds a
+   raw block node over a copy of `disk-data.img` taken before the boot
    (`target/xtask/hotplug-copy-disk.img`, removed after the boot) and a `virtio-blk-pci` on it
    behind the second port, with the data disk's properties, and requires vfsd's `/data: no partition
    named by the storage statement: not on` line naming the second port's location, with no mount
@@ -1601,7 +1601,7 @@ Then two storage boots on the split-data layout, under native control, with the 
    the kept block node) and requires vfsd's line placing `/data`'s named partition on the disk at
    the first port's location and the fixture's `MOUNTED /data on the re-added disk beside the copy
    of it`; it then requires the fixture's `PASS`, vfsd's `FATAL: root filesystem lost`, svcmgr's
-   `critical service unrecoverable: vfsd; initiating graceful shutdown`, and QEMU's exit;
+   `critical service unrecoverable: vfsd`, and QEMU's exit;
 4. the boot disk behind the first port and the data disk at the second disk's slot, which the
    statement the images are repacked with for this boot names: the host removes
    the boot disk and requires the same last three.
@@ -1631,15 +1631,15 @@ host runs ([docs/testing.md](../docs/testing.md#coverage-tiers) § Coverage tier
 Check that vfsd gives each storage role to the boot disk or to the partition the storage statement
 names on the disk it binds it to, and none to another disk, on either arch. Boots the default boot
 set headless five times, each with a second disk (`virtio-blk-pci`, drive `hd1`), to the terminal's
-`terminal: READY for injection` line and swapd's `swap partition:` line, or its `no swap partition;
-swap stays in RAM` line in the boot that takes none, and reads vfsd's `boot controller:`, `boot
-disk:` and role lines (`root:`, `/esp:`, `/data:`, `swap:`, each naming its disk's location):
+`terminal: READY for injection` line and swapd's `swap partition:` line, or its `no swap partition`
+line in the boot that takes none, and reads vfsd's `boot controller:`, `boot
+disk found,` and role lines (`root:`, `/esp:`, `/data:`, `swap:`, each naming its disk's location):
 
 1. the images repacked in the split-data layout, `disk-data.img` on the second slot: the root and
    `/esp` on the boot disk, `/data` and swap named by the staged statement on the second disk;
 2. the same images, `disk-data.img` at slot `0x11`, a location the statement does not name: the
    root and `/esp` on the boot disk, `/data` and swap not taken, each with vfsd's `no partition
-   named by the storage statement: not on` line naming the disk it was seen on;
+   named by the storage statement, bound=` line naming the disk it was seen on;
 3. the single image, and a foreign disk (`target/xtask/storage-roles/foreign.img`, authored by
    `disk::create_foreign_image`) on the second slot whose four partitions carry priority `0xFFFF`
    under unique GUIDs of their own: every role on the boot disk;

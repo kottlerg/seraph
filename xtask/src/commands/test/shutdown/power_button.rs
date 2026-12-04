@@ -57,7 +57,7 @@ const PWRMGR_MARKER: &str = "power button: shutting down";
 
 /// acpid's line before its `PM1a_CNT` writes. Kept in sync with
 /// `services/acpid/src/arch/x86_64/mod.rs`.
-const SLEEP_MARKER: &str = "SLEEP(5): PM1a_CNT";
+const SLEEP_MARKER: &str = "sleep: entering S5, PM1a_CNT=";
 
 /// The `SHUTDOWN` event's reason for a guest power-off.
 const POWER_OFF_REASON: &str = "guest-shutdown";

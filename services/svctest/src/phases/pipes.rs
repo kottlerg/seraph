@@ -67,7 +67,10 @@ pub fn pipes_phase(_: &Caps)
             status.success(),
             "spawn-target did not exit cleanly: {status}"
         );
-        std::os::seraph::log!("pipes: spawn-target captured {} bytes", stdout_bytes.len());
+        std::os::seraph::log!(
+            "pipes: spawn-target captured {}",
+            byte_size::ByteSize(stdout_bytes.len() as u64)
+        );
     }
 
     // ── (2) stdiotest round-trip ──────────────────────────────────────
@@ -169,9 +172,9 @@ pub fn pipes_phase(_: &Caps)
             "Command::output captured zero stdout bytes"
         );
         std::os::seraph::log!(
-            "pipes: Command::output captured stdout={} stderr={} bytes",
-            output.stdout.len(),
-            output.stderr.len(),
+            "pipes: Command::output captured stdout={} stderr={}",
+            byte_size::ByteSize(output.stdout.len() as u64),
+            byte_size::ByteSize(output.stderr.len() as u64),
         );
     }
 }
@@ -213,7 +216,10 @@ pub fn pipe_fault_eof_phase(_: &Caps)
         "pipefault stdout missing prefix: {:?}",
         String::from_utf8_lossy(&bytes)
     );
-    std::os::seraph::log!("pipe_fault_eof: EOF after {} bytes", bytes.len());
+    std::os::seraph::log!(
+        "pipe_fault_eof: EOF after {}",
+        byte_size::ByteSize(bytes.len() as u64)
+    );
 
     let status = child.wait().expect("pipefault wait failed");
     let raw = status

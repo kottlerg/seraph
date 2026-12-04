@@ -84,32 +84,9 @@ impl Level
     }
 }
 
-/// A byte count in the form a size takes in a log message: the largest binary
-/// unit that gives a whole number (docs/coding-standards.md § Log Messages),
-/// `4 KiB`, `261 MiB`, `3 B`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ByteSize(pub u64);
-
-impl core::fmt::Display for ByteSize
-{
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-    {
-        // Each unit is 1024 times the one before; EiB is the largest a `u64`
-        // reaches.
-        let mut value = self.0;
-        let mut unit = "B";
-        for larger in ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"]
-        {
-            if value == 0 || !value.is_multiple_of(1024)
-            {
-                break;
-            }
-            value /= 1024;
-            unit = larger;
-        }
-        write!(f, "{value} {unit}")
-    }
-}
+/// A byte count in the form a size takes in a log message
+/// (`shared/byte-size`).
+pub use byte_size::ByteSize;
 
 /// The ring, in words.
 const RING_WORDS: usize = KLOG_RING_BYTES / 8;
@@ -611,28 +588,6 @@ mod tests
             assert_eq!(Level::of_record(level as u8), level);
         }
         assert_eq!(Level::of_record(7), Level::Info);
-    }
-
-    // Defect caught: a size printed in a unit that leaves a fraction, or in a
-    // smaller unit than a whole number allows.
-    #[test]
-    fn a_size_takes_the_largest_whole_binary_unit()
-    {
-        extern crate std;
-        use std::string::ToString;
-        for (bytes, text) in [
-            (0, "0 B"),
-            (3, "3 B"),
-            (1536, "1536 B"),
-            (4096, "4 KiB"),
-            (261 << 20, "261 MiB"),
-            (3 << 30, "3 GiB"),
-            ((1 << 30) + 4096, "1048580 KiB"),
-            (1 << 60, "1 EiB"),
-        ]
-        {
-            assert_eq!(ByteSize(bytes).to_string(), text);
-        }
     }
 
     // Defect caught: the lock-free check in `forget_notification` clearing a

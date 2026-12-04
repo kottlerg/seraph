@@ -24,9 +24,9 @@ use crate::context::Context;
 use crate::disk::DiskLayout;
 use crate::qemu_gdb::{Stub, le_hex, le_u64};
 
-/// The stub's line once it holds its target, followed by ` (<target>)`. Kept
+/// The stub's line once it holds its target, followed by the target's name. Kept
 /// in sync with `services/gdbstub/src/main.rs`.
-pub const ATTACHED_MARKER: &str = "[gdbstub] attached; serving the debug port";
+pub const ATTACHED_MARKER: &str = "[gdbstub] attached to ";
 
 /// The stub's answer to a register write of a thread held in a call, whose
 /// registers the call's return still writes, so the kernel writes them only

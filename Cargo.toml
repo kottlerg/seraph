@@ -73,6 +73,7 @@ members = [
     "shared/ansi",
     "shared/bench",
     "shared/boot-policy",
+    "shared/byte-size",
     "shared/console-prefix",
     "shared/crash-report",
     "shared/crypto",
@@ -231,6 +232,7 @@ volatile_composites                 = "warn"
 
 [workspace.dependencies]
 ansi = { path = "shared/ansi" }
+byte-size = { path = "shared/byte-size" }
 console-prefix = { path = "shared/console-prefix" }
 boot-protocol = { path = "abi/boot-protocol" }
 elf = { path = "shared/elf" }

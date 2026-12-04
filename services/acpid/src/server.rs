@@ -195,7 +195,7 @@ pub fn serve(
         {
             // A request would wait unanswered behind a held `WAIT_EVENT`, as
             // when a receiver ends: exit, and svcmgr restarts acpid.
-            std::os::seraph::log!(error: "receiver not spawned: {e}; exiting");
+            std::os::seraph::log!(error: "receiver not spawned: {e}");
             syscall::process_exit(1);
         }
     }
@@ -212,7 +212,7 @@ pub fn serve(
         let Ok(job) = jobs.recv()
         else
         {
-            std::os::seraph::log!(critical: "the work channel closed; exiting");
+            std::os::seraph::log!(critical: "the work channel closed");
             syscall::process_exit(1);
         };
         match job
@@ -305,7 +305,7 @@ fn start_hotplug(
         });
     if let Err(e) = spawned
     {
-        std::os::seraph::log!(error: "hotplug thread not spawned: {e}; exiting");
+        std::os::seraph::log!(error: "hotplug thread not spawned: {e}");
         syscall::process_exit(1);
     }
     HotplugServer {
@@ -369,7 +369,7 @@ impl HotplugServer
                 continue;
             };
             std::os::seraph::log!(
-                "hotplug: {} of {at} (port {}:{}:{}.{}); asking devmgr",
+                "hotplug: {} of {at}, port={}:{}:{}.{}",
                 event.name(),
                 port.segment,
                 port.bus,
@@ -464,9 +464,7 @@ fn run_hotplug_methods(
         {
             Some(Ok(())) =>
             {
-                std::os::seraph::log!(
-                    "hotplug: {at} ejected (_EJ0) once devmgr removed {functions} functions"
-                );
+                std::os::seraph::log!("hotplug: {at} ejected, functions={functions}");
                 Outcome::Done
             }
             Some(Err(fault)) =>
@@ -569,14 +567,14 @@ fn arm(
     };
     if !taken
     {
-        std::os::seraph::log!(warn: "the SCI is not taken; no events");
+        std::os::seraph::log!(warn: "the SCI is not taken");
         events::clear(&mut *lock(&regs), &layout);
         return None;
     }
     let fired = events::arm(&mut *lock(&regs), &layout, &handled);
     mailbox.lock().waitable = power_button;
     std::os::seraph::log!(
-        "events armed ({} start, SCI on GSI {gsi}): power button {}, GPEs {:?}",
+        "events armed, start={} gsi={gsi} power_button={} gpes={:?}",
         match start
         {
             Start::First => "first",
@@ -653,7 +651,7 @@ fn watch(
         let _ = syscall::irq_ack(events.sci());
         if let Err(e) = syscall::notification_wait(notification)
         {
-            std::os::seraph::log!(error: "waiting for the SCI failed, err={e}; exiting");
+            std::os::seraph::log!(error: "waiting for the SCI failed, err={e}");
             return;
         }
     }
@@ -906,7 +904,7 @@ fn sleep(
     let mut ev = Evaluator::new(ns, platform);
     if let Some(fault) = power::prepare(&mut ev, state)
     {
-        std::os::seraph::log!(warn: "\\_PTS({state}) faulted: {fault:?}; sleeping anyway");
+        std::os::seraph::log!(warn: "\\_PTS({state}) faulted: {fault:?}");
     }
     let quiesced = armed.map(|(armed, mailbox, work)| {
         let (taken, quiesced) = events::quiesce(&mut *lock(&armed.regs), &armed.layout);
@@ -920,14 +918,14 @@ fn sleep(
         if quiesced.is_some()
         {
             std::os::seraph::log!(
-                warn: "SLEEP({state}): still running {} s after the writes; GPEs enabled again",
+                warn: "sleep: S{state} not entered after {} s, GPEs enabled",
                 SLEEP_GRACE.as_secs()
             );
         }
         else
         {
             std::os::seraph::log!(
-                warn: "SLEEP({state}): still running {} s after the writes",
+                warn: "sleep: S{state} not entered after {} s",
                 SLEEP_GRACE.as_secs()
             );
         }
@@ -1016,17 +1014,17 @@ fn query_sleep(
     let Some(derived) = power.derive_control()
     else
     {
-        std::os::seraph::log!(warn: "QUERY_SLEEP({state}) refused: sleep register not derived");
+        std::os::seraph::log!(warn: "sleep: S{state} query refused, no sleep register");
         return Err(acpid_errors::NO_DEVICE);
     };
     let register = match derived.register
     {
         acpid_labels::SLEEP_REGISTER_PM1A_CNT => "PM1a_CNT",
-        acpid_labels::SLEEP_REGISTER_CONTROL_IO => "SLEEP_CONTROL_REG port",
-        _ => "SLEEP_CONTROL_REG memory",
+        acpid_labels::SLEEP_REGISTER_CONTROL_IO => "SLEEP_CONTROL_REG.io",
+        _ => "SLEEP_CONTROL_REG.memory",
     };
     std::os::seraph::log!(
-        "QUERY_SLEEP({state}): {register} {:#x}, SLP_TYPa {slp_typ:#x}",
+        "sleep: S{state} query answered, register={register} address={:#x} SLP_TYPa={slp_typ:#x}",
         derived.address
     );
     Ok(SleepControl { derived, slp_typ })

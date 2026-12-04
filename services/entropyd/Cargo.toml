@@ -10,6 +10,8 @@ path = "src/main.rs"
 test = false
 
 [dependencies]
+# The form of a size in a log line.
+byte-size = { path = "../../shared/byte-size" }
 hwrng-protocol = { path = "../../shared/hwrng-protocol" }
 ipc = { path = "../../shared/ipc" }
 syscall = { path = "../../shared/syscall" }

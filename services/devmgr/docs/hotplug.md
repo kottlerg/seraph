@@ -58,9 +58,9 @@ logged:
 On each turn of its control loop, after acpid's jobs, and in its drivers-directory job once it
 knows its platform description tables, before that job's pass, devmgr checks every slot still
 waiting (`firmware::hotplug::slot_grant`): under a grant (§ Event Sources) it hands the slot to
-the poller, logged `managed (native control by _OSC)` or `by the platform table`; when the host
+the poller, logged `managed, granted_by=_OSC` or `granted_by=platform-table`; when the host
 bridge's `_OSC` result has arrived and withholds native control or reports a failed evaluation,
-it leaves the slot to the firmware, logged `firmware hotplug`, and runs the jobs acpid posts for it
+it leaves the slot to the firmware, logged `left to firmware`, and runs the jobs acpid posts for it
 (§ ACPI Hotplug), but only once devmgr knows its platform description tables and they grant none.
 devmgr knows them at boot when a boot module's table matches the machine, and otherwise once its
 drivers-directory job has read the tables of the root filesystem, or knows there is none
@@ -173,8 +173,8 @@ control thread runs it in order with the others, each to its end before the next
   for a slot behind which live records lie already, a repeat of the firmware's for a card already
   recorded, records nothing, logged; one the `CSpace` headroom refuses is answered
   `OUT_OF_RESOURCES` (§ Add Job);
-- a removal job runs the removal path (§ Removal), logged `removing its functions (the firmware's
-  eject request)`.
+- a removal job runs the removal path (§ Removal), logged `removing functions: firmware eject
+  request`.
 
 The job's reply carries the number of functions it recorded or removed. Once a removal's reply has
 arrived, acpid runs the slot's `_EJ0`, on which the firmware lets the card go (QEMU unplugs it and
@@ -263,7 +263,7 @@ managed slot it is the card leaving: pulled (presence lost or changed, so a card
 inserted, or swapped, within one poll is removed and then added again, or the link lost), or asked
 for with the attention button, whose press blinks the power indicator for the abort window; a second
 press within it cancels the removal, and the indicator is on again. The poller posts the slot's
-removal job, logged `removing its functions` with the cause, and holds the slot removing until the
+removal job, logged `removing functions:` with the cause, and holds the slot removing until the
 job completes, whatever Slot Status reads meanwhile: a card inserted, pressed or pulled then is
 acted on only after the completion. The slot keeps whether a card was inserted or the button pressed
 while it was removing, so that card is powered up after the completion without a further press, on a

@@ -15,6 +15,8 @@ test = false
 # is this crate); the short `fat_parse` key keeps in-crate `use` paths terse,
 # mirroring vfsd's `gpt`.
 fat_parse = { path = "fat-parse", package = "fatfs-parse" }
+# The form of a size in a log line.
+byte-size = { path = "../../../shared/byte-size" }
 ipc = { path = "../../../shared/ipc" }
 namespace-protocol = { path = "../../../shared/namespace-protocol" }
 # The default `RecvGuard` diagnostic hook (`log_recv_failure`).

@@ -103,7 +103,7 @@ fn main() -> !
     LOG_FLUSH.store(caps.log_flush, Ordering::Relaxed);
     if caps.registry == 0
     {
-        std::os::seraph::log!(error: "bootstrap failed: no devmgr.acpi seed; refusing power requests");
+        std::os::seraph::log!(error: "bootstrap failed: no devmgr.acpi seed");
         // As above, alive rather than restarted into the same round, and
         // answering every request instead of leaving it queued.
         server::refuse(caps.service);
@@ -127,10 +127,10 @@ fn main() -> !
     {
         Ok(_) => match end.recv()
         {
-            Ok(thread) => std::os::seraph::log!(critical: "the {thread} thread ended; exiting"),
-            Err(_) => std::os::seraph::log!(critical: "every thread ended; exiting"),
+            Ok(thread) => std::os::seraph::log!(critical: "the {thread} thread ended"),
+            Err(_) => std::os::seraph::log!(critical: "every thread ended"),
         },
-        Err(e) => std::os::seraph::log!(error: "evaluation thread not spawned: {e}; exiting"),
+        Err(e) => std::os::seraph::log!(error: "evaluation thread not spawned: {e}"),
     }
     // acpid's threads serve its endpoint and its events for acpid's
     // lifetime; without one of them a request or an event would wait

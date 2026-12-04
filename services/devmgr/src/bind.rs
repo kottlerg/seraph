@@ -398,7 +398,7 @@ fn indexed_file(
     else
     {
         std::os::seraph::log!(
-            warn: "{}: named by the index, not read (NotFound); not bound",
+            warn: "{}: named by the index, not read, err=NotFound",
             install.escape_ascii()
         );
         return None;
@@ -575,7 +575,7 @@ fn installed_file(
     else
     {
         std::os::seraph::log!(
-            warn: "{}: not named by the directory's index; not read",
+            warn: "{}: not named by the index",
             path.escape_ascii()
         );
         return Err(IndexUnread::Final);
@@ -817,7 +817,7 @@ pub fn retry(
         {
             let name = source.name;
             std::os::seraph::log!(
-                "{}: create retry {} of {}",
+                "{}: create retried, retry={} limit={}",
                 name.as_str(),
                 source.create_retries,
                 CREATE_RETRY_LIMIT
@@ -952,7 +952,7 @@ fn queue_retry(
     else
     {
         std::os::seraph::log!(
-            warn: "{}: create refused ({:#x}) after {} retries; given up",
+            warn: "{}: create given up, label={:#x} retries={}",
             name,
             label,
             CREATE_RETRY_LIMIT
@@ -970,7 +970,7 @@ fn queue_retry(
     source.create_retries = retry;
     source.platform = platform;
     std::os::seraph::log!(
-        warn: "{}: create refused ({:#x}); retry {} of {} in {} ms",
+        warn: "{}: create refused, label={:#x} retry={} limit={} delay_ms={}",
         name,
         label,
         retry,
@@ -2178,15 +2178,14 @@ fn grant_dma(
     if !firmware::dma::admits(caps.dma_confinement, confinement)
     {
         std::os::seraph::log!(
-            error: "{}: device {:04x}:{:02x}:{:02x}.{} is confined by no IOMMU unit and the boot \
-                    policy sets {} = {}; not bound",
+            error: "{}: unconfined device not bound, {}={} device={:04x}:{:02x}:{:02x}.{}",
             name,
+            boot_policy::DmaConfinement::KEY,
+            caps.dma_confinement.value(),
             pci_dev.segment,
             pci_dev.bus,
             pci_dev.dev,
-            pci_dev.func,
-            boot_policy::DmaConfinement::KEY,
-            caps.dma_confinement.value()
+            pci_dev.func
         );
         return None;
     }
@@ -3223,7 +3222,7 @@ pub fn return_bar(held: &mut SpanTable<u64>, bar: BarCap)
     {
         let _ = syscall::cap_delete(span.slot);
         std::os::seraph::log!(
-            warn: "BAR pages {:#x}..{:#x} not given back; lost for the boot",
+            warn: "BAR pages {:#x}..{:#x} not given back",
             span.base,
             span.end
         );

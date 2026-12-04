@@ -236,7 +236,7 @@ fn act_on(act: Act, stop: u64, ipc_buf: *mut u64)
         Mode::Advise =>
         {
             std::os::seraph::log!(
-                notice: "would stop {name}: {pages} pages, memory critical for {critical_ms} ms"
+                notice: "would stop {name}: pages={pages} critical_ms={critical_ms}"
             );
         }
         Mode::Stop => match source::stop(&candidate, ipc_buf)
@@ -244,7 +244,7 @@ fn act_on(act: Act, stop: u64, ipc_buf: *mut u64)
             Ok(()) =>
             {
                 std::os::seraph::log!(
-                    notice: "stopped {name}: {pages} pages, memory critical for {critical_ms} ms"
+                    notice: "stopped {name}: pages={pages} critical_ms={critical_ms}"
                 );
             }
             Err(why) =>

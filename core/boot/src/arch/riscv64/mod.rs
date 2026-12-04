@@ -135,10 +135,10 @@ pub unsafe fn populate_kernel_mmio(
     );
     for aplic in km.aplics.as_slice()
     {
-        let (size, unit) = binary_size(aplic.size);
         crate::bprintln!(
-            "[--------] boot: aia: APLIC base={:#x} size={size} {unit} sources={} gsi-base={}",
+            "[--------] boot: aia: APLIC base={:#x} size={} sources={} gsi-base={}",
             aplic.base,
+            byte_size::ByteSize(aplic.size),
             aplic.sources,
             aplic.gsi_base
         );
@@ -161,24 +161,6 @@ pub unsafe fn populate_kernel_mmio(
         km.imsic.group_index_bits,
         km.imsic.group_index_shift
     );
-}
-
-/// `bytes` in the largest binary unit up to MiB that gives a whole number,
-/// as `(value, unit)`.
-fn binary_size(bytes: u64) -> (u64, &'static str)
-{
-    if bytes != 0 && bytes.is_multiple_of(1 << 20)
-    {
-        (bytes >> 20, "MiB")
-    }
-    else if bytes != 0 && bytes.is_multiple_of(1 << 10)
-    {
-        (bytes >> 10, "KiB")
-    }
-    else
-    {
-        (bytes, "B")
-    }
 }
 
 /// Query `EFI_RISCV_BOOT_PROTOCOL` for the boot hart ID.

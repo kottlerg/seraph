@@ -12,7 +12,7 @@ supervises it, and its bounds. The swap labels are specified in
 1. swapd reads its bootstrap slots: the RECV of the endpoint svcmgr provides it (`swapd.restore`,
    seeded by no recipe), `vfsd.swap` and `memmgr.swap`.
 2. It asks vfsd for the swap partition (`GET_SWAP_PARTITION`). `NO_MOUNT`, no swap partition on any
-   disk, makes it log `no swap partition; swap stays in RAM` and exit cleanly, and svcmgr does not
+   disk, makes it log `no swap partition` and exit cleanly, and svcmgr does not
    restart it. Any other failure ends it with a fault, and svcmgr restarts it within its budget.
 3. It reads the partition's geometry (`BLK_GET_GEOMETRY`). Slot `n` lies at `n` times 64 KiB into
    the partition, so the partition holds its length in 64 KiB slots, a partial slot at its end

@@ -182,7 +182,7 @@ fn partition(vfsd: u64, ipc_buf: *mut u64) -> u64
         (vfsd_errors::SUCCESS, Some(&cap)) => cap,
         (vfsd_errors::NO_MOUNT, _) =>
         {
-            std::os::seraph::log!("no swap partition; swap stays in RAM");
+            std::os::seraph::log!("no swap partition");
             std::process::exit(0);
         }
         (label, _) => fail(format_args!("GET_SWAP_PARTITION refused, label={label:#x}")),

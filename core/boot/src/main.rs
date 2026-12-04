@@ -967,7 +967,10 @@ unsafe fn step2_load_bundle(ctx: &UefiContext) -> Result<BundleLoad, BootError>
     // SAFETY: file is open at position 0; buf is the correct size.
     unsafe { file_read(file, buf)? };
 
-    bprintln!("[--------] boot: bundle size={:#018x} bytes", len as u64);
+    bprintln!(
+        "[--------] boot: bundle size={}",
+        byte_size::ByteSize(len as u64)
+    );
 
     Ok(BundleLoad {
         phys,
@@ -1036,10 +1039,10 @@ unsafe fn step3_load_kernel(
     unsafe { file.free(ctx, "kernel ELF read buffer") };
 
     bprintln!(
-        "[--------] boot: kernel base={:#018x}  entry={:#018x}  size={:#018x} bytes",
+        "[--------] boot: kernel base={:#018x} entry={:#018x} size={}",
         info.physical_base,
         info.entry_virtual,
-        info.size
+        byte_size::ByteSize(info.size)
     );
 
     Ok(KernelLoad { info })
@@ -1103,9 +1106,9 @@ unsafe fn step4_parse_bundle(
     // SAFETY: bs is valid; init_body is the verified body, the complete ELF image.
     let image = unsafe { load_init(ctx.bs, init_body, arch::current::EXPECTED_ELF_MACHINE)? };
     bprintln!(
-        "[--------] boot: init entry={:#018x}  size={:#018x} bytes",
+        "[--------] boot: init entry={:#018x} size={}",
         image.entry_point,
-        init_body.len() as u64
+        byte_size::ByteSize(init_body.len() as u64)
     );
 
     // Second walk: expose every entry but init and the index, whole, as a

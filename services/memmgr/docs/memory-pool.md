@@ -472,16 +472,16 @@ process's entry until `PROCESS_DIED`.
 ## Metadata Arena
 
 All of memmgr's bookkeeping — free runs, deferred runs, process records and
-their budget nodes and the nodes' reclaim states, node handle states, their holder links and limit
-registrations, per-process frame and region descriptors, and the regions' chunk tables — is
-nodes drawn from a self-hosted arena rather than fixed `.bss` arrays. memmgr
+their budget nodes and the nodes' reclaim states and counters, node handle states, their holder
+links and limit registrations, per-process frame and region descriptors, and the regions' chunk
+tables — is nodes drawn from a self-hosted arena rather than fixed `.bss` arrays. memmgr
 is `no_std` and cannot bootstrap
 a general heap against itself, but it *can* host fixed-size nodes in pages
 carved from its own pool:
 
-- Nodes are fixed-size `Slot`s (a tagged run, deferred run, budget, reclaim state, process,
-  process caps, node handle, holder link, limit registration, memory object, region,
-  commitment, frame, chunk-directory, chunk, or free payload plus a `next`
+- Nodes are fixed-size `Slot`s (a tagged run, deferred run, budget, reclaim state, budget
+  counters, process, process caps, node handle, holder link, limit registration, memory object,
+  region, commitment, frame, chunk-directory, chunk, or free payload plus a `next`
   index)
   reached by a
   `u64` index, so the index never bounds the
@@ -586,6 +586,16 @@ thread holds at most one stripe and takes none while it holds G. So no other req
 that process, a fault of another of its threads or procmgr's teardown of it, runs between a
 request's effect and its undo; requests for other processes, eviction and the disk tier's labels
 can, under G.
+
+The ledger state a holder of G shared may read is atomic, each value written by an exclusive holder
+alone, through `&mut`, so the compiler rejects a write from a shared one: the free pool's totals,
+the pages promised to committed regions, the pages of the frame records, and each budget node's
+counters (its own and its subtree's charged pages and its subtree's evictable resident pages). The
+counters lie in a slot of their own (`free_pool::BudgetCells`, `Node::Cells`) beside the node's,
+whose max, flags and links stay plain, and are reached in place as atomics, never by a copy of
+the whole slot. A section's own state, the chain its limit check reads and whether its deferred
+recheck has run, is the exclusive holder's (`free_pool::SectionState`), kept in the ledger and
+written through `&mut` alone; a shared hold has none.
 
 The values memmgr reads outside a G section are set before the receive threads start and only read
 after (its own address space cap, the bootstrap init handed it), or are atomics written only under
@@ -1336,7 +1346,8 @@ background ([Eviction](#eviction), Selection), so write-out to swap brings the d
 the level stays `CRITICAL`. That eviction also serves a held commit overrun, which runs no direct
 reclaim of its own while crashd holds it: while a draw is short every eviction is made for it, so it
 takes any evictable chunk, an uncommitted one lent, but no uncommitted chunk of a process marked
-no-lend, which is not lent, short of a full restore headroom the committed draws leave
+no-lend, which is not lent, nor any uncommitted chunk while no swap slot is registered, short of a
+full restore headroom the committed draws leave
 ([Eviction](#eviction), Lent chunks), one short of cold, one accessed since the last sweep once the
 clock finds no other, never the chunk the held fault backs ([Eviction](#eviction), Selection). When
 a draw finds no page, memmgr

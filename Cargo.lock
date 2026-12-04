@@ -203,6 +203,7 @@ name = "devmgr-firmware"
 version = "0.1.5"
 dependencies = [
  "aml",
+ "boot-firmware",
  "boot-policy",
  "driver-binding",
  "firmware-tables",
@@ -990,10 +991,15 @@ dependencies = [
  "shmem",
  "storage-statement",
  "svcmgr-defs",
+ "svctest-fair-judge",
  "svctest-fixtures",
  "syscall",
  "syscall-abi",
 ]
+
+[[package]]
+name = "svctest-fair-judge"
+version = "0.1.5"
 
 [[package]]
 name = "svctest-fixtures"

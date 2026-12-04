@@ -242,7 +242,17 @@ For each matched device, devmgr:
    Specification § 9.1; on x86-64 the line the PIC-model `_PRT` table
    routes there of the nearest PCI-to-PCI bridge above it that has one,
    reached at that bridge's secondary bus, or of the host bridge, on
-   riscv64 the `virt` swizzle). The first
+   riscv64 the line the firmware's static routes give, which devmgr
+   reads once before any device is bound: the `_PRT` Package of each
+   host bridge in the ACPI definition blocks, its link devices resolved
+   by their `_CRS`, else, when the MADT names no APLIC (so the
+   bootloader numbered the domains by the Device Tree's rule), the Device
+   Tree's PCI host `interrupt-map`, each parent APLIC domain's sources
+   numbered from that domain's first interrupt id as
+   [abi/boot-protocol/README.md](../../../abi/boot-protocol/README.md)
+   § riscv64 Interrupt Ids gives it; a firmware that states neither, or
+   only an `interrupt-map` under the MADT's numbering or beside an MADT
+   devmgr cannot read whole, gives no line, logged). The first
    time any device asks for a GSI, devmgr splits the line's cap off its
    Interrupt range cap and routes the line through it (`SYS_IRQ_ROUTE`, in
    the line's mode, below); the lines below and above it stay in devmgr's

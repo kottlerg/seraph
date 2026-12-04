@@ -7,9 +7,10 @@
 //! with an optional max per node and the system reserve.
 //!
 //! A [`BudgetNode`] is an arena slot separate from the process record that
-//! points at it. It carries a parent link, an optional max in pages, the pages
-//! charged to it directly (`own`), and the pages charged to it and every node
-//! below it (`subtree`). A charge is admitted ([`admit`]) against the max of
+//! points at it. It carries a parent link and an optional max in pages; its
+//! counters, in a slot of their own ([`BudgetCells`]), hold the pages charged
+//! to it directly (`own`) and those charged to it and every node below it
+//! (`subtree`). A charge is admitted ([`admit`]) against the max of
 //! the node and of every ancestor, and against the system reserve and the
 //! restore headroom ([`growth_floor`]) for a node outside it, before memmgr selects the run; it is then recorded
 //! ([`charge`]) where the run is accounted to the process, and released
@@ -26,8 +27,14 @@
 //! preference ([`rate`], [`visit`]). Neither moves admission: a floor
 //! reserves no free page.
 
+use core::mem::offset_of;
+
 use crate::arena::{Arena, NODE_NULL, Node, NodeIdx, SlotStore};
 use crate::ledger::Commit;
+
+/// The slots one node takes: the node, its reclaim state ([`Reclaim`]) and
+/// its counters ([`BudgetCells`]), made and freed together ([`create`]).
+pub const NODE_SLOTS: u64 = 3;
 
 /// The max of a node with none: only its ancestors and the reserve limit it.
 pub const NO_MAX: u64 = u64::MAX;
@@ -76,8 +83,9 @@ pub enum EvictScope
 
 /// The reclaim state of one budget node (`services/memmgr/docs/memory-pool.md`
 /// § Distribution policy, Floors and weights): its floor and weight, the
-/// evictable resident pages of its subtree the floor is held against, the
-/// eviction clock's credit, and the node's handle state. A slot of its own,
+/// eviction clock's credit, and the node's handle state. The evictable
+/// resident pages the floor is held against are counters of the node
+/// ([`BudgetCells`]). A slot of its own,
 /// made and freed with the node and named by the node's slot `next` link,
 /// since the node fills its slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,13 +98,6 @@ pub struct Reclaim
     /// that eviction leaves: no chunk is evicted that would take them below
     /// it ([`above_floor`]). 0 for none.
     pub floor: u64,
-    /// Pages of the resident chunks of the subtree's uncommitted regions
-    /// that eviction may take: regions not registered no-evict, of records
-    /// whose node is outside the system reserve.
-    pub resident: u64,
-    /// The same of the subtree's committed regions that are no attachment,
-    /// which eviction takes only while a swap service has registered slots.
-    pub resident_committed: u64,
     /// [`WEIGHT_MIN`] to [`WEIGHT_MAX`]: the clock reclaims from the node in
     /// inverse proportion to it ([`rate`]).
     pub weight: u32,
@@ -111,18 +112,81 @@ pub struct Reclaim
 
 impl Reclaim
 {
-    /// The state of a new node: no floor, the default weight, nothing
-    /// resident, no credit, and no pass decided.
+    /// The state of a new node: no floor, the default weight, no credit, and
+    /// no pass decided.
     pub const NEW: Self = Self {
         handle: NODE_NULL,
         floor: 0,
-        resident: 0,
-        resident_committed: 0,
         weight: WEIGHT_DEFAULT,
         credit: 0,
         pass: u32::MAX,
         swept: false,
     };
+}
+
+/// The counters of one budget node, in a [`Node::Cells`] slot of their own
+/// named by [`BudgetNode::cells`], made and freed with the node. They are
+/// reached in place as atomics ([`Arena::count`]), never through a read of the
+/// slot whole, so that a holder of the ledger lock shared may move one while
+/// others read the node's other slots
+/// (`services/memmgr/docs/memory-pool.md` § Concurrency). `repr(C)`, so each
+/// counter lies at a fixed offset ([`Count::offset`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct BudgetCells
+{
+    /// Pages charged to this node directly.
+    pub own: u64,
+    /// Pages charged to this node and to every node below it.
+    pub subtree: u64,
+    /// Pages of the resident chunks of the subtree's uncommitted regions
+    /// that eviction may take: regions not registered no-evict, of records
+    /// whose node is outside the system reserve.
+    pub resident: u64,
+    /// The same of the subtree's committed regions that are no attachment,
+    /// which eviction takes only while a swap service has registered slots.
+    pub resident_committed: u64,
+}
+
+impl BudgetCells
+{
+    /// A new node's: nothing charged and nothing resident.
+    pub const ZERO: Self = Self {
+        own: 0,
+        subtree: 0,
+        resident: 0,
+        resident_committed: 0,
+    };
+}
+
+/// One counter of a [`BudgetCells`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Count
+{
+    /// [`BudgetCells::own`].
+    Own,
+    /// [`BudgetCells::subtree`].
+    Subtree,
+    /// [`BudgetCells::resident`].
+    Resident,
+    /// [`BudgetCells::resident_committed`].
+    ResidentCommitted,
+}
+
+impl Count
+{
+    /// The counter's offset in a [`BudgetCells`].
+    #[must_use]
+    pub(crate) const fn offset(self) -> usize
+    {
+        match self
+        {
+            Self::Own => offset_of!(BudgetCells, own),
+            Self::Subtree => offset_of!(BudgetCells, subtree),
+            Self::Resident => offset_of!(BudgetCells, resident),
+            Self::ResidentCommitted => offset_of!(BudgetCells, resident_committed),
+        }
+    }
 }
 
 /// One budget node.
@@ -133,10 +197,8 @@ pub struct BudgetNode
     pub parent: NodeIdx,
     /// The most pages the subtree may hold, or [`NO_MAX`].
     pub max: u64,
-    /// Pages charged to this node directly.
-    pub own: u64,
-    /// Pages charged to this node and to every node below it.
-    pub subtree: u64,
+    /// The [`Node::Cells`] slot of the node's counters ([`BudgetCells`]).
+    pub cells: NodeIdx,
     /// Process records, child nodes and the node's handle state
     /// ([`crate::NodeHandle`]) that point at this node. Each holds an arena
     /// slot, and a [`NodeIdx`] is a `u64`, so the count cannot pass
@@ -273,8 +335,17 @@ pub fn node<S: SlotStore>(arena: &Arena<S>, idx: NodeIdx) -> Option<BudgetNode>
         | Node::ZeroFrame(_)
         | Node::Reclaim(_)
         | Node::Cache(_)
+        | Node::Cells(_)
         | Node::Holder(_) => None,
     }
+}
+
+/// The counters of the node `idx` ([`BudgetCells`]); all 0 when `idx` is not
+/// a node.
+#[must_use]
+pub fn counts<S: SlotStore>(arena: &Arena<S>, idx: NodeIdx) -> BudgetCells
+{
+    node(arena, idx).map_or(BudgetCells::ZERO, |b| arena.counts(b.cells))
 }
 
 /// Pages the node `idx` may still be charged: the least, over it and every
@@ -289,14 +360,15 @@ pub fn headroom<S: SlotStore>(arena: &Arena<S>, idx: NodeIdx) -> u64
     {
         if b.max != NO_MAX
         {
-            left = left.min(b.max.saturating_sub(b.subtree));
+            left = left.min(b.max.saturating_sub(arena.count(b.cells, Count::Subtree)));
         }
         cur = b.parent;
     }
     left
 }
 
-/// Make a node for `spec`, with its reclaim state ([`Reclaim::NEW`]) and one reference (the record or handle state
+/// Make a node for `spec`, with its reclaim state ([`Reclaim::NEW`]), its counters at
+/// [`BudgetCells::ZERO`], and one reference (the record or handle state
 /// that will point at it), counted as a reference of its parent. A max is clamped to the
 /// parent chain's [`headroom`]; [`NO_MAX`] stays unbounded, limited by the
 /// chain at each charge.
@@ -304,7 +376,7 @@ pub fn headroom<S: SlotStore>(arena: &Arena<S>, idx: NodeIdx) -> u64
 /// # Errors
 /// [`NodeError::Parent`] for a parent that is not a node, or a reserve node
 /// under a parent outside the reserve; [`NodeError::NoSlot`] when the arena has fewer than the
-/// two free slots the node and its reclaim state take. Nothing changes then.
+/// three free slots the node, its reclaim state and its counters take. Nothing changes then.
 pub fn create<S: SlotStore>(arena: &mut Arena<S>, spec: NodeSpec) -> Result<NodeIdx, NodeError>
 {
     let mut max = spec.max;
@@ -331,12 +403,17 @@ pub fn create<S: SlotStore>(arena: &mut Arena<S>, spec: NodeSpec) -> Result<Node
     let reclaim = arena
         .alloc(Node::Reclaim(Reclaim::NEW), NODE_NULL)
         .ok_or(NodeError::NoSlot)?;
+    let Some(cells) = arena.alloc(Node::Cells(BudgetCells::ZERO), NODE_NULL)
+    else
+    {
+        arena.free(reclaim);
+        return Err(NodeError::NoSlot);
+    };
     let Some(idx) = arena.alloc(
         Node::Budget(BudgetNode {
             parent: spec.parent,
             max,
-            own: 0,
-            subtree: 0,
+            cells,
             refs: 1,
             flags: if spec.reserve { FLAG_RESERVE } else { 0 },
         }),
@@ -344,6 +421,7 @@ pub fn create<S: SlotStore>(arena: &mut Arena<S>, spec: NodeSpec) -> Result<Node
     )
     else
     {
+        arena.free(cells);
         arena.free(reclaim);
         return Err(NodeError::NoSlot);
     };
@@ -444,12 +522,12 @@ fn floor<S: SlotStore>(arena: &Arena<S>, idx: NodeIdx, reserve: u64) -> u64
 /// recorded all the same, so the counts stay equal to what the node holds.
 pub fn charge<S: SlotStore>(arena: &mut Arena<S>, idx: NodeIdx, pages: u64)
 {
-    walk(arena, idx, |b, first| {
-        if first
-        {
-            b.own = b.own.saturating_add(pages);
-        }
-        b.subtree = b.subtree.saturating_add(pages);
+    if let Some(b) = node(arena, idx)
+    {
+        arena.update_count(b.cells, Count::Own, |own| own.saturating_add(pages));
+    }
+    walk(arena, idx, Count::Subtree, |subtree| {
+        subtree.saturating_add(pages)
     });
 }
 
@@ -457,16 +535,15 @@ pub fn charge<S: SlotStore>(arena: &mut Arena<S>, idx: NodeIdx, pages: u64)
 /// when nothing refers to it and nothing is charged to it any more.
 pub fn uncharge<S: SlotStore>(arena: &mut Arena<S>, idx: NodeIdx, pages: u64)
 {
-    walk(arena, idx, |b, first| {
-        if first
-        {
-            debug_assert!(
-                b.own >= pages,
-                "uncharge: {pages} pages over the node's own"
-            );
-            b.own = b.own.saturating_sub(pages);
-        }
-        b.subtree = b.subtree.saturating_sub(pages);
+    if let Some(b) = node(arena, idx)
+    {
+        arena.update_count(b.cells, Count::Own, |own| {
+            debug_assert!(own >= pages, "uncharge: {pages} pages over the node's own");
+            own.saturating_sub(pages)
+        });
+    }
+    walk(arena, idx, Count::Subtree, |subtree| {
+        subtree.saturating_sub(pages)
     });
     release_unused(arena, idx);
 }
@@ -494,18 +571,27 @@ pub fn clamp_max<S: SlotStore>(arena: &Arena<S>, idx: NodeIdx, max: u64) -> u64
 {
     match node(arena, idx)
     {
-        Some(b) if max != NO_MAX => max.min(b.subtree.saturating_add(headroom(arena, b.parent))),
+        Some(b) if max != NO_MAX => max.min(
+            arena
+                .count(b.cells, Count::Subtree)
+                .saturating_add(headroom(arena, b.parent)),
+        ),
         Some(_) | None => max,
     }
 }
 
-/// Whether the node `b` is at its limit: its subtree holds its max or more,
-/// or a charge of `refused` pages it was just asked for would take the
-/// subtree over the max. A node with no max never is.
+/// Whether the node `b` of `arena` is at its limit: its subtree holds its max
+/// or more, or a charge of `refused` pages it was just asked for would take
+/// the subtree over the max. A node with no max never is.
 #[must_use]
-pub const fn at_limit(b: &BudgetNode, refused: u64) -> bool
+pub fn at_limit<S: SlotStore>(arena: &Arena<S>, b: &BudgetNode, refused: u64) -> bool
 {
-    b.max != NO_MAX && (b.subtree >= b.max || b.subtree.saturating_add(refused) > b.max)
+    if b.max == NO_MAX
+    {
+        return false;
+    }
+    let subtree = arena.count(b.cells, Count::Subtree);
+    subtree >= b.max || subtree.saturating_add(refused) > b.max
 }
 
 /// Mark the node `idx` as one that keeps a finite max: a reserve sub-node,
@@ -609,8 +695,8 @@ pub fn set_reclaim<S: SlotStore>(
 
 /// Count `gained` pages more and `lost` fewer in the evictable resident
 /// pages of the node `idx` and of every ancestor: in
-/// [`Reclaim::resident_committed`] for the chunks of a committed region, in
-/// [`Reclaim::resident`] for the others.
+/// [`BudgetCells::resident_committed`] for the chunks of a committed region, in
+/// [`BudgetCells::resident`] for the others.
 pub fn count_resident<S: SlotStore>(
     arena: &mut Arena<S>,
     idx: NodeIdx,
@@ -619,55 +705,51 @@ pub fn count_resident<S: SlotStore>(
     lost: u64,
 )
 {
-    let mut cur = idx;
-    while let Some(b) = node(arena, cur)
+    let count = if commit == Commit::Committed
     {
-        update_reclaim(arena, cur, |r| {
-            let count = if commit == Commit::Committed
-            {
-                &mut r.resident_committed
-            }
-            else
-            {
-                &mut r.resident
-            };
-            debug_assert!(
-                count.saturating_add(gained) >= lost,
-                "count_resident: {lost} pages over the node's resident"
-            );
-            *count = count.saturating_add(gained).saturating_sub(lost);
-        });
-        cur = b.parent;
+        Count::ResidentCommitted
     }
+    else
+    {
+        Count::Resident
+    };
+    walk(arena, idx, count, |held| {
+        debug_assert!(
+            held.saturating_add(gained) >= lost,
+            "count_resident: {lost} pages over the node's resident"
+        );
+        held.saturating_add(gained).saturating_sub(lost)
+    });
 }
 
-/// The evictable resident pages of the subtree whose reclaim state is `r`:
-/// its uncommitted ones, and, for [`EvictScope::All`], its committed ones too.
+/// The evictable resident pages of the subtree whose counters are `c`: its
+/// uncommitted ones, and, for [`EvictScope::All`], its committed ones too.
 #[must_use]
-pub const fn evictable_resident(r: &Reclaim, scope: EvictScope) -> u64
+pub const fn evictable_resident(c: &BudgetCells, scope: EvictScope) -> u64
 {
     match scope
     {
-        EvictScope::All => r.resident.saturating_add(r.resident_committed),
-        EvictScope::Uncommitted => r.resident,
+        EvictScope::All => c.resident.saturating_add(c.resident_committed),
+        EvictScope::Uncommitted => c.resident,
     }
 }
 
-/// The reclaim rate of one node, in the fixed point of [`RATE_ONE`]: with no
+/// The reclaim rate of one node, of reclaim state `r` and counters `c`, in the
+/// fixed point of [`RATE_ONE`]: with no
 /// floor `1 / weight`; with one, 0 while its evictable resident pages R are
 /// at the floor or below, else `(R - floor) / (R * weight)`, at least the
 /// least step of the fixed point, so a node above its floor is swept in
 /// time. A node holding twice as much above its floor, or of half the weight,
 /// is reclaimed from twice as fast.
 #[must_use]
-pub fn node_rate(r: &Reclaim, scope: EvictScope) -> u64
+pub fn node_rate(r: &Reclaim, c: &BudgetCells, scope: EvictScope) -> u64
 {
     let weight = r.weight.max(WEIGHT_MIN);
     if r.floor == 0
     {
         return RATE_ONE.checked_div(u64::from(weight)).unwrap_or(0);
     }
-    let held = evictable_resident(r, scope);
+    let held = evictable_resident(c, scope);
     if held <= r.floor
     {
         return 0;
@@ -690,7 +772,7 @@ pub fn rate<S: SlotStore>(arena: &Arena<S>, idx: NodeIdx, scope: EvictScope) -> 
     let mut cur = idx;
     while let Some(b) = node(arena, cur)
     {
-        let own = reclaim(arena, cur).map_or(0, |r| node_rate(&r, scope));
+        let own = reclaim(arena, cur).map_or(0, |r| node_rate(&r, &arena.counts(b.cells), scope));
         least = Some(least.map_or(own, |l: u64| l.min(own)));
         cur = b.parent;
     }
@@ -713,7 +795,7 @@ pub fn above_floor<S: SlotStore>(
     {
         if let Some(r) = reclaim(arena, cur)
             && r.floor != 0
-            && evictable_resident(&r, scope) < r.floor.saturating_add(pages)
+            && evictable_resident(&arena.counts(b.cells), scope) < r.floor.saturating_add(pages)
         {
             return false;
         }
@@ -786,22 +868,24 @@ pub fn visit<S: SlotStore>(
     swept
 }
 
-/// Apply `f` to the node `idx` (with `true`) and to each ancestor (with
-/// `false`).
-fn walk<S: SlotStore>(arena: &mut Arena<S>, idx: NodeIdx, mut f: impl FnMut(&mut BudgetNode, bool))
+/// Replace the counter `count` of the node `idx` and of each ancestor by `f`
+/// of it.
+fn walk<S: SlotStore>(
+    arena: &mut Arena<S>,
+    idx: NodeIdx,
+    count: Count,
+    mut f: impl FnMut(u64) -> u64,
+)
 {
     let mut cur = idx;
-    let mut first = true;
-    while let Some(mut b) = node(arena, cur)
+    while let Some(b) = node(arena, cur)
     {
-        f(&mut b, first);
-        arena.set_node(cur, Node::Budget(b));
-        first = false;
+        arena.update_count(b.cells, count, &mut f);
         cur = b.parent;
     }
 }
 
-/// Free the node `idx`, with its reclaim state, if nothing refers to it and nothing is charged to it,
+/// Free the node `idx`, with its reclaim state and its counters, if nothing refers to it and nothing is charged to it,
 /// then drop its reference on its parent, which can free the parent in turn.
 /// A node with no reference has no child, so its subtree is its own count.
 fn release_unused<S: SlotStore>(arena: &mut Arena<S>, idx: NodeIdx)
@@ -809,11 +893,12 @@ fn release_unused<S: SlotStore>(arena: &mut Arena<S>, idx: NodeIdx)
     let mut cur = idx;
     while let Some(b) = node(arena, cur)
     {
-        if b.refs != 0 || b.own != 0
+        if b.refs != 0 || arena.count(b.cells, Count::Own) != 0
         {
             return;
         }
         let reclaim = reclaim_slot(arena, cur);
+        arena.free(b.cells);
         arena.free(cur);
         if reclaim != NODE_NULL
         {
@@ -860,12 +945,12 @@ mod tests
         let leaf = create(&mut a, under(mid, NO_MAX)).unwrap();
         charge(&mut a, leaf, 5);
         charge(&mut a, mid, 2);
-        let n = |i| node(&a, i).unwrap();
+        let n = |i| counts(&a, i);
         assert_eq!((n(leaf).own, n(leaf).subtree), (5, 5));
         assert_eq!((n(mid).own, n(mid).subtree), (2, 7));
         assert_eq!((n(top).own, n(top).subtree), (0, 7));
         uncharge(&mut a, leaf, 5);
-        let n = |i| node(&a, i).unwrap();
+        let n = |i| counts(&a, i);
         assert_eq!((n(leaf).own, n(mid).subtree, n(top).subtree), (0, 2, 2));
     }
 
@@ -892,7 +977,10 @@ mod tests
         let n = create(&mut a, NodeSpec::TOP).unwrap();
         charge(&mut a, n, 8);
         set_max(&mut a, n, 4);
-        assert_eq!(node(&a, n).map(|b| (b.own, b.subtree)), Some((8, 8)));
+        assert_eq!(
+            node(&a, n).map(|_| (counts(&a, n).own, counts(&a, n).subtree)),
+            Some((8, 8))
+        );
         assert_eq!(headroom(&a, n), 0);
         assert_eq!(admit(&a, n, 1, 0, 100, 0), Err(ChargeError::Limit));
         uncharge(&mut a, n, 5);
@@ -1038,8 +1126,14 @@ mod tests
         // The child's record goes: its charge keeps it, and its parent,
         // whose subtree still counts the charge.
         unref(&mut a, child);
-        assert_eq!(node(&a, child).map(|b| (b.refs, b.own)), Some((0, 3)));
-        assert_eq!(node(&a, top).map(|b| (b.refs, b.subtree)), Some((1, 3)));
+        assert_eq!(
+            node(&a, child).map(|b| (b.refs, counts(&a, child).own)),
+            Some((0, 3))
+        );
+        assert_eq!(
+            node(&a, top).map(|b| (b.refs, counts(&a, top).subtree)),
+            Some((1, 3))
+        );
         // The last charge goes: both nodes are freed.
         uncharge(&mut a, child, 3);
         assert!(node(&a, child).is_none());
@@ -1048,27 +1142,32 @@ mod tests
     }
 
     #[test]
-    fn a_node_and_its_reclaim_state_are_made_and_freed_together()
+    fn a_node_its_reclaim_state_and_its_counters_are_made_and_freed_together()
     {
         let mut a = arena();
         let free = a.free_count();
         let n = create(&mut a, NodeSpec::TOP).unwrap();
-        assert_eq!(a.free_count(), free - 2);
+        assert_eq!(a.free_count(), free - NODE_SLOTS);
         assert_eq!(reclaim(&a, n), Some(Reclaim::NEW));
+        let cells = node(&a, n).unwrap().cells;
+        assert_eq!(a.get(cells).node, Node::Cells(BudgetCells::ZERO));
         set_handle(&mut a, n, 7);
         assert_eq!(reclaim(&a, n).map(|r| r.handle), Some(7));
         set_handle(&mut a, n, NODE_NULL);
         unref(&mut a, n);
         assert_eq!(a.free_count(), free);
         assert_eq!(reclaim(&a, n), None);
-        // With one free slot, the reclaim state is taken and given back.
-        while a.available() > 1
+        // With one or two free slots, what was taken is given back.
+        for short in (1..NODE_SLOTS).rev()
         {
-            a.alloc(Node::Free, NODE_NULL).unwrap();
+            while a.available() > short
+            {
+                a.alloc(Node::Free, NODE_NULL).unwrap();
+            }
+            let left = a.free_count();
+            assert_eq!(create(&mut a, NodeSpec::TOP), Err(NodeError::NoSlot));
+            assert_eq!(a.free_count(), left);
         }
-        let left = a.free_count();
-        assert_eq!(create(&mut a, NodeSpec::TOP), Err(NodeError::NoSlot));
-        assert_eq!(a.free_count(), left);
     }
 
     #[test]
@@ -1079,8 +1178,9 @@ mod tests
         let leaf = create(&mut a, under(top, NO_MAX)).unwrap();
         count_resident(&mut a, leaf, Commit::Uncommitted, 100, 0);
         count_resident(&mut a, leaf, Commit::Committed, 28, 0);
-        let counts =
-            |a: &Arena<VecStore>, i| reclaim(a, i).map(|r| (r.resident, r.resident_committed));
+        let counts = |a: &Arena<VecStore>, i| {
+            node(a, i).map(|_| (counts(a, i).resident, counts(a, i).resident_committed))
+        };
         assert_eq!(counts(&a, leaf), Some((100, 28)));
         assert_eq!(counts(&a, top), Some((100, 28)));
         // With no floor, the rate is one over the weight.

@@ -2297,7 +2297,8 @@ pub mod log {
     /// on the log endpoint in place of one that stopped receiving, so the
     /// next log call waits the full bound again even when an earlier one
     /// timed out (`::log::receiver_restarted`). svcmgr calls it once it has
-    /// restarted logd, before it writes the lines it held for logd's death.
+    /// restarted logd, and again before it writes the lines it held for
+    /// logd's death.
     #[stable(feature = "seraph_ext", since = "1.0.0")]
     pub fn receiver_restarted() {
         ::log::receiver_restarted();

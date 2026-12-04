@@ -5723,6 +5723,13 @@ unsafe fn dealloc_thread(
                         let still_bound = unsafe { (*tcb).blocked_on_object };
                         if core::ptr::eq(still_bound, blocked_obj)
                         {
+                            // The server keeps no turn of a dying client, which
+                            // takes it back before the claim: after the claim
+                            // nothing keeps the server live
+                            // (sched::turn::reclaim_turn).
+                            // SAFETY: the binding re-read under tcb's held
+                            // sched_lock keeps server live (CLOSURE LEMMA).
+                            unsafe { crate::sched::turn::reclaim_turn(server, tcb) };
                             // Win ⇒ we cancelled the reply wake; clear
                             // wake_in_flight so the #160 gate below does not
                             // wait for a wake that will never fire. Lose ⇒ a
@@ -5730,7 +5737,8 @@ unsafe fn dealloc_thread(
                             // clears the flag; the gate waits for it.
                             // SAFETY: the client's sched_lock is held and the
                             // `blocked_on == server` re-read above succeeded, so the
-                            // CLOSURE LEMMA pins the server alive across the CAS.
+                            // CLOSURE LEMMA pins the server alive across the CAS,
+                            // this arm's last access to it.
                             let cancelled = unsafe {
                                 (*server)
                                     .reply_tcb
@@ -5744,11 +5752,6 @@ unsafe fn dealloc_thread(
                             };
                             if cancelled
                             {
-                                // The server keeps no turn
-                                // of a dying client.
-                                // SAFETY: the won CAS claimed server's binding
-                                // of tcb.
-                                unsafe { crate::sched::turn::reclaim_turn(server, tcb) };
                                 // SAFETY: tcb is valid (not yet freed).
                                 unsafe {
                                     (*tcb).wake_in_flight.store(0, Ordering::Release);
@@ -5779,9 +5782,16 @@ unsafe fn dealloc_thread(
                         let still_bound = unsafe { (*tcb).blocked_on_object };
                         if core::ptr::eq(still_bound, blocked_obj)
                         {
+                            // The server keeps no turn of a dying faulter,
+                            // which takes it back before the claim, as in the
+                            // BlockedOnReply arm above.
+                            // SAFETY: the binding re-read under tcb's held
+                            // sched_lock keeps server live (CLOSURE LEMMA).
+                            unsafe { crate::sched::turn::reclaim_turn(server, tcb) };
                             // SAFETY: the client's sched_lock is held and the
                             // `blocked_on == server` re-read above succeeded, so the
-                            // CLOSURE LEMMA pins the server alive across the CAS.
+                            // CLOSURE LEMMA pins the server alive across the CAS,
+                            // this arm's last access to it.
                             let cancelled = unsafe {
                                 (*server)
                                     .reply_tcb
@@ -5795,11 +5805,6 @@ unsafe fn dealloc_thread(
                             };
                             if cancelled
                             {
-                                // The server keeps no turn
-                                // of a dying client.
-                                // SAFETY: the won CAS claimed server's binding
-                                // of tcb.
-                                unsafe { crate::sched::turn::reclaim_turn(server, tcb) };
                                 // SAFETY: tcb is valid (not yet freed).
                                 unsafe {
                                     (*tcb).wake_in_flight.store(0, Ordering::Release);

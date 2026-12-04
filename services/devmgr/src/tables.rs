@@ -4,9 +4,9 @@
 // services/devmgr/src/tables.rs
 
 //! Firmware-table access over the read-only Memory caps init delivers: PCI
-//! ECAM discovery (ACPI MCFG, the Device Tree blob, the arch default) and
-//! ACPI table lookup for the `QUERY_ACPI_TABLE` and `QUERY_ACPI_RESOURCES`
-//! brokers.
+//! ECAM discovery (ACPI MCFG, the Device Tree blob, the arch default), the
+//! Device Tree blob's mapping, and ACPI table lookup for the
+//! `QUERY_ACPI_TABLE` and `QUERY_ACPI_RESOURCES` brokers.
 //!
 //! Each read maps only the pages that hold the table it reads, at the
 //! table's own offset in its region ([`firmware::acpi::table_window`]), so a
@@ -132,6 +132,18 @@ fn read_table_sig(firmware: &Firmware, tbl_phys: u64) -> Option<[u8; 4]>
     })
 }
 
+/// What the delivered RSDP gives for the XSDT ([`read_rsdp`]).
+enum RsdpXsdt
+{
+    /// The XSDT's physical address.
+    At(u64),
+    /// No RSDP was delivered, or the RSDP names no XSDT: its signature is
+    /// wrong, it is before ACPI 2.0, or its XSDT address is zero.
+    Absent,
+    /// The RSDP straddles the end of its page, or its page cannot be mapped.
+    Unreadable,
+}
+
 /// Map the RSDP page and read the XSDT physical address out of it.
 ///
 /// Shared by ECAM discovery and the `QUERY_ACPI_TABLE` broker so the RSDP →
@@ -139,31 +151,67 @@ fn read_table_sig(firmware: &Firmware, tbl_phys: u64) -> Option<[u8; 4]>
 /// it straddles the end of its page, or the table is pre-ACPI-2.0.
 fn read_xsdt_phys(firmware: &Firmware) -> Option<u64>
 {
+    match read_rsdp(firmware)
+    {
+        RsdpXsdt::At(xsdt_phys) => Some(xsdt_phys),
+        RsdpXsdt::Absent | RsdpXsdt::Unreadable => None,
+    }
+}
+
+/// Map the RSDP page and read what it gives for the XSDT, a page that cannot
+/// be read told apart from an RSDP that names no XSDT.
+fn read_rsdp(firmware: &Firmware) -> RsdpXsdt
+{
     if firmware.rsdp_memory_cap == 0
     {
-        return None;
+        return RsdpXsdt::Absent;
     }
     // `rsdp_page_base` carries the exact RSDP physical address (see
     // init-protocol v5 docs); the backing Memory cap covers that one page,
     // so an RSDP straddling the page end is unreadable.
-    let rsdp_page_offset = usize::try_from(firmware.rsdp_page_base & (PAGE_SIZE - 1)).ok()?;
-    let page_bytes = usize::try_from(PAGE_SIZE).ok()?;
+    let Ok(rsdp_page_offset) = usize::try_from(firmware.rsdp_page_base & (PAGE_SIZE - 1))
+    else
+    {
+        return RsdpXsdt::Unreadable;
+    };
+    let Ok(page_bytes) = usize::try_from(PAGE_SIZE)
+    else
+    {
+        return RsdpXsdt::Unreadable;
+    };
     if rsdp_page_offset
         .checked_add(firmware_tables::acpi::RSDP_LEN)
         .is_none_or(|end| end > page_bytes)
     {
         std::os::seraph::log!(warn: "ACPI unavailable: RSDP straddles its page");
-        return None;
+        return RsdpXsdt::Unreadable;
     }
-    with_mapped(firmware, firmware.rsdp_memory_cap, 0, 1, |page| {
-        firmware_tables::acpi::rsdp_xsdt_phys(page.get(rsdp_page_offset..)?)
-    })
+    let xsdt = with_mapped(firmware, firmware.rsdp_memory_cap, 0, 1, |page| {
+        Some(
+            page.get(rsdp_page_offset..)
+                .and_then(firmware_tables::acpi::rsdp_xsdt_phys),
+        )
+    });
+    match xsdt
+    {
+        Some(Some(xsdt_phys)) => RsdpXsdt::At(xsdt_phys),
+        Some(None) => RsdpXsdt::Absent,
+        None => RsdpXsdt::Unreadable,
+    }
 }
 
 /// Read the XSDT at `xsdt_phys` and copy its entry pointers out, so each
 /// table can be mapped on its own: a table may live in a different ACPI
 /// region than the XSDT (e.g. EDK2 on RISC-V virt: many tiny regions).
 fn read_xsdt_entries(firmware: &Firmware, xsdt_phys: u64) -> Option<Vec<u64>>
+{
+    read_xsdt(firmware, xsdt_phys).map(|(entries, _)| entries)
+}
+
+/// [`read_xsdt_entries`], and whether the XSDT was read whole
+/// (`firmware::acpi::table_whole`): one clamped at its region's end lists
+/// only the entries before the clamp.
+fn read_xsdt(firmware: &Firmware, xsdt_phys: u64) -> Option<(Vec<u64>, bool)>
 {
     with_acpi_table(firmware, xsdt_phys, |xsdt| {
         let mut entries = Vec::new();
@@ -173,7 +221,7 @@ fn read_xsdt_entries(firmware: &Firmware, xsdt_phys: u64) -> Option<Vec<u64>>
             return None;
         }
         entries.extend(firmware_tables::acpi::iter_xsdt_entries(xsdt));
-        Some(entries)
+        Some((entries, firmware::acpi::table_whole(xsdt)))
     })
 }
 
@@ -195,6 +243,52 @@ fn locate_nth_table_by_sig(firmware: &Firmware, sig: [u8; 4], index: usize) -> O
         .into_iter()
         .filter(|&tbl_phys| read_table_sig(firmware, tbl_phys) == Some(sig))
         .nth(index)
+}
+
+/// Where the XSDT lists the first ACPI table with signature `sig`, a failed
+/// read told apart from an absent table (`firmware::acpi::first_listed`), by
+/// the rule the bootloader walks the XSDT by (`Acpi::new` in
+/// `core/boot/src/tables.rs`). `Absent` when no RSDP was delivered, the RSDP
+/// names no XSDT, the table it names is not an XSDT
+/// (`firmware::acpi::names_xsdt`), or every entry was read and none has
+/// `sig`. `Unreadable` when the RSDP, the XSDT, or the header of an entry
+/// before the table cannot be read, or the XSDT is read short of the length it
+/// states.
+#[cfg_attr(
+    target_arch = "x86_64",
+    expect(
+        dead_code,
+        reason = "only the riscv64 INTx route source asks whether the MADT can be read, to know \
+                  which rule numbered the APLIC domains; x86-64 has no such choice"
+    )
+)]
+pub fn lookup_table_by_sig(firmware: &Firmware, sig: [u8; 4]) -> firmware::acpi::Listed<u64>
+{
+    let xsdt_phys = match read_rsdp(firmware)
+    {
+        RsdpXsdt::At(xsdt_phys) => xsdt_phys,
+        RsdpXsdt::Absent => return firmware::acpi::Listed::Absent,
+        RsdpXsdt::Unreadable => return firmware::acpi::Listed::Unreadable,
+    };
+    let header_len = firmware_tables::acpi::SDT_HDR_LEN as u64;
+    match with_acpi_bytes(firmware, xsdt_phys, header_len, firmware::acpi::names_xsdt)
+    {
+        Some(true) =>
+        {}
+        Some(false) => return firmware::acpi::Listed::Absent,
+        None => return firmware::acpi::Listed::Unreadable,
+    }
+    let Some((entries, true)) = read_xsdt(firmware, xsdt_phys)
+    else
+    {
+        return firmware::acpi::Listed::Unreadable;
+    };
+    firmware::acpi::first_listed(
+        entries
+            .into_iter()
+            .map(|tbl_phys| (tbl_phys, read_table_sig(firmware, tbl_phys))),
+        sig,
+    )
 }
 
 /// Whether one of the ACPI regions devmgr holds covers `phys`.
@@ -333,13 +427,10 @@ pub fn discover_ecams(firmware: &Firmware) -> Vec<EcamLocation>
             return found;
         }
     }
-    if firmware.dtb_memory_cap != 0
+    let found = discover_ecams_dtb(firmware);
+    if !found.is_empty()
     {
-        let found = discover_ecams_dtb(firmware);
-        if !found.is_empty()
-        {
-            return found;
-        }
+        return found;
     }
     arch::current::platform_default_ecam().into_iter().collect()
 }
@@ -382,19 +473,30 @@ fn discover_ecams_acpi(firmware: &Firmware) -> Vec<EcamLocation>
     found
 }
 
-/// The ECAM windows of every DTB `pci-host-ecam-generic` node. The blob is
-/// mapped whole: the DTB Memory cap's page-rounded `dtb_size` from its page
-/// `dtb_page_base`.
+/// Map the Device Tree blob whole, the DTB Memory cap's page-rounded
+/// `dtb_size` from its page `dtb_page_base`, and run `read` on it. `None`
+/// when no blob was delivered, it cannot be mapped or its header is refused,
+/// and otherwise what `read` returns.
+pub fn with_dtb<R>(
+    firmware: &Firmware,
+    read: impl FnOnce(&firmware_tables::fdt::Fdt<'_>) -> Option<R>,
+) -> Option<R>
+{
+    if firmware.dtb_memory_cap == 0
+    {
+        return None;
+    }
+    let pages = firmware.dtb_size.div_ceil(PAGE_SIZE).max(1);
+    let in_page_off = usize::try_from(firmware.dtb_page_base & (PAGE_SIZE - 1)).ok()?;
+    with_mapped(firmware, firmware.dtb_memory_cap, 0, pages, |blob| {
+        read(&firmware_tables::fdt::Fdt::new(blob.get(in_page_off..)?)?)
+    })
+}
+
+/// The ECAM windows of every DTB `pci-host-ecam-generic` node.
 fn discover_ecams_dtb(firmware: &Firmware) -> Vec<EcamLocation>
 {
-    let pages = firmware.dtb_size.div_ceil(PAGE_SIZE).max(1);
-    let Ok(in_page_off) = usize::try_from(firmware.dtb_page_base & (PAGE_SIZE - 1))
-    else
-    {
-        return Vec::new();
-    };
-    let found = with_mapped(firmware, firmware.dtb_memory_cap, 0, pages, |blob| {
-        let fdt = firmware_tables::fdt::Fdt::new(blob.get(in_page_off..)?)?;
+    let found = with_dtb(firmware, |fdt| {
         let found = fdt.find_pci_ecams().ok();
         if found.is_none()
         {

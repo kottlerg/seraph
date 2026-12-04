@@ -46,7 +46,7 @@ impl ObjectVa
 
     /// Pages of the zone no object holds.
     #[must_use]
-    pub const fn free_pages(&self) -> u64
+    pub fn free_pages(&self) -> u64
     {
         self.spans.free_pages()
     }

@@ -261,7 +261,8 @@ devmgr keeps a bridge's `_OSC` result as acpid pushes it, the first one for the 
 a bridge's `_CRS` windows and `_PRT` routes only when they agree with its boot records: each
 boot function's bus inside the bus window, its memory BARs inside a memory window and an
 aperture, its I/O BARs inside an I/O window, and its interrupt pin routed (on x86-64 to the line
-the firmware programmed, read in the PIC model; on RISC-V to the `virt` swizzle), each function
+the firmware programmed, read in the PIC model; on RISC-V to the line the firmware's static
+routes give it), each function
 by the table of the nearest bridge above it that has one. A push that
 disagrees is refused, fail-closed: the bridge then has no windows or routes from acpid for the
 boot. The checks are [docs/devmgr.md](docs/devmgr.md) § Pushes.

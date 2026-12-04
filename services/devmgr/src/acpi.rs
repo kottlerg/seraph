@@ -616,8 +616,9 @@ impl AcpiService
                     return Reply::status(errors::INVALID_REQUEST);
                 };
                 // Checked against the line a function has from its records
-                // alone (its Interrupt Line, or the riscv64 swizzle), never
-                // one routed by a table acpid pushed: no bridge's tables.
+                // alone (its Interrupt Line, or on riscv64 the firmware's
+                // static root routes), never one routed by a table acpid
+                // pushed: no bridge's tables.
                 let unrouted = firmware::acpid::Bridges::new();
                 let all = records.pci.devices();
                 let pushed = self.bridges.push_prt(

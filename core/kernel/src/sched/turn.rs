@@ -24,25 +24,41 @@
 //! twice. A turn begins at a wake that links the thread at the tail of its
 //! queue ([`start_turn`]), as one does at a slice expiry: a call or a pass
 //! never makes one.
+//!
+//! The turn's own compare-and-swap, not the claim of the reply binding,
+//! decides who moves it, so a claimant on the caller's side hands the turn
+//! back before its claim: once its claim empties the server's `reply_tcb`,
+//! nothing keeps the server from being freed (the CLOSURE LEMMA of
+//! core/kernel/docs/scheduling-internals.md § Cross-CPU TCB Ownership). A turn
+//! that ran out is left [spent](SPENT) under the caller's tag rather than
+//! emptied, so a reply that wins the binding after such a hand-back still
+//! finds that the turn ran out and sends the caller to the tail, as with no
+//! hand-back before it. The mark lasts until the server next binds a call,
+//! which takes its word or, for a pair that moves no turn, drops the mark.
 
 use core::sync::atomic::Ordering;
 
 use super::thread::ThreadControlBlock;
 
 /// The tick count of a [`lent_turn`](ThreadControlBlock::lent_turn) word: its
-/// low 31 bits. A turn is at most one slice, far below the field's range.
-pub const TURN_TICKS: u64 = 0x7FFF_FFFF;
+/// low 30 bits. A turn is at most one slice, far below the field's range.
+pub const TURN_TICKS: u64 = 0x3FFF_FFFF;
 
 /// The bit of a tag that marks a caller's turn, set in every
 /// [`lender_tag`]; a word without it holds the thread's own turn.
 const LENT: u64 = 1 << 31;
 
-/// The word a claimant leaves in a server whose caller's turn it took back
-/// spent, its ticks lent on to a call the server made in turn or run out: the
-/// nested call's reply gives ticks back into it, which are the ended caller's
-/// and are dropped ([`give_ticks`]), not credited to the server. No thread id
-/// makes it, since it lacks [`LENT`], and it holds no tick.
-const ORPHANED: u64 = !TURN_TICKS & !LENT;
+/// The bit a claimant sets beside a caller's tag in its server's word when it
+/// takes back a turn that holds no tick, its ticks lent on to a call the server
+/// made in turn or run out ([`spent_tag`]). Ticks a nested call's reply gives
+/// back into such a word are the ended caller's and are dropped
+/// ([`give_ticks`]), not credited to the server; a reply that finds the word
+/// spent under its caller's tag sends the caller to the tail
+/// ([`Returned::RanOut`]); every other reader takes it for no turn. The bit
+/// lies outside [`TURN_TICKS`], so a spent word's [`tag`] is no
+/// [`lender_tag`] and no tag compare-and-swap moves it but a reply's, which
+/// masks the bit out ([`after_take`]).
+const SPENT: u64 = 1 << 30;
 
 /// The tag a turn taken from the caller of thread id `tid` carries in its
 /// server's word: the id in the high half and [`LENT`].
@@ -162,8 +178,21 @@ unsafe fn caller_tag(caller: *mut ThreadControlBlock) -> u64
     lender_tag(unsafe { (*caller).thread_id })
 }
 
-/// Add `more` ticks to `tcb`'s word, keeping its tag; an [`ORPHANED`]
-/// word drops them and holds no turn after.
+/// The word a claimant leaves in a server whose turn of the caller with tag
+/// `held` it took back holding no tick: the tag and [`SPENT`], no tick.
+const fn spent_tag(held: u64) -> u64
+{
+    held | SPENT
+}
+
+/// Whether `word` is a caller's turn a claimant took back spent.
+const fn is_spent(word: u64) -> bool
+{
+    word & SPENT != 0
+}
+
+/// Add `more` ticks to `tcb`'s word, keeping its tag; a [spent](SPENT)
+/// word drops them and stays spent.
 ///
 /// # Safety
 /// `tcb` is a valid TCB.
@@ -175,18 +204,9 @@ unsafe fn give_ticks(tcb: *mut ThreadControlBlock, more: u64)
     }
     // SAFETY: tcb is valid (contract); lent_turn is atomic.
     let word = unsafe { &(*tcb).lent_turn };
-    // The closure never refuses, so the update cannot fail.
+    // A refusal leaves a spent word as it is, dropping the ticks.
     let _ = word.try_update(Ordering::Relaxed, Ordering::Relaxed, |w| {
-        Some(
-            if w == ORPHANED
-            {
-                0
-            }
-            else
-            {
-                with_more_ticks(w, more)
-            },
-        )
+        (!is_spent(w)).then(|| with_more_ticks(w, more))
     });
 }
 
@@ -225,7 +245,7 @@ pub unsafe fn lend_turn_out(caller: *mut ThreadControlBlock)
     {
         let _ = lent.compare_exchange(held, word, Ordering::Relaxed, Ordering::Relaxed);
     }
-    if word != 0 && word != ORPHANED
+    if word != 0 && !is_spent(word)
     {
         return;
     }
@@ -246,8 +266,9 @@ pub unsafe fn lend_turn_out(caller: *mut ThreadControlBlock)
 /// so a turn it serves on that is given back to it goes on to its own caller.
 /// Returns the server's word before the take, for [`untake_turn`] and
 /// [`give_displaced_turn`], or `None` when the pair is not both fair and
-/// nothing moved. A turn of the server's own that the word held is dropped:
-/// a turn is never gained.
+/// no turn moved. A turn of the server's own that the word held is dropped:
+/// a turn is never gained. A pair that is not both fair drops a [spent](SPENT)
+/// mark from the server's word ([`drop_spent`]).
 ///
 /// # Safety
 /// Both are valid TCBs and `caller` is pinned; the binding endpoint's lock is
@@ -265,6 +286,8 @@ pub unsafe fn take_turn(
     let caller_fair = super::is_fair_level(unsafe { (*caller).priority });
     if !(server_fair && caller_fair)
     {
+        // SAFETY: server valid (contract).
+        unsafe { drop_spent(server) };
         return None;
     }
     // SAFETY: caller valid (contract); lent_turn is atomic.
@@ -281,8 +304,9 @@ pub unsafe fn take_turn(
 
 /// [`lend_turn_out`] and [`take_turn`] at once, for a call that binds a
 /// waiting server: the running fair `caller`'s turn goes straight to the
-/// fair `server`, and a pair that is not both fair moves nothing, the
-/// caller's slice left as it is. Returns what `take_turn` returns.
+/// fair `server`, and a pair that is not both fair moves no turn, the
+/// caller's slice left as it is and a [spent](SPENT) mark dropped from the
+/// server's word ([`drop_spent`]). Returns what `take_turn` returns.
 ///
 /// # Safety
 /// As for both: `caller` is the running thread, with interrupts masked;
@@ -298,12 +322,36 @@ pub unsafe fn lend_and_take_turn(
         && super::is_fair_level(unsafe { (*caller).priority });
     if !fair
     {
+        // SAFETY: server valid (contract).
+        unsafe { drop_spent(server) };
         return None;
     }
     // SAFETY: the contract, which is lend_turn_out's and take_turn's.
     unsafe { lend_turn_out(caller) };
     // SAFETY: as above.
     unsafe { take_turn(server, caller) }
+}
+
+/// Drop a [spent](SPENT) mark from `server`'s word, for a bind that moves no
+/// turn to it. The mark was left by a claimant of an earlier call, which the
+/// server's binding of a new call has ended, so no reply of that call is
+/// still to read it; left in place, it would match the reply to a later call
+/// of the same caller that lent nothing, and read that call's turn as run
+/// out. A word that holds a turn is left as it is.
+///
+/// # Safety
+/// `server` is a valid TCB that a bind has claimed.
+unsafe fn drop_spent(server: *mut ThreadControlBlock)
+{
+    // SAFETY: server valid (contract); lent_turn is atomic.
+    let word = unsafe { &(*server).lent_turn };
+    let w = word.load(Ordering::Relaxed);
+    if is_spent(w)
+    {
+        // A failed exchange found the word changed, so it no longer holds
+        // this mark.
+        let _ = word.compare_exchange(w, 0, Ordering::Relaxed, Ordering::Relaxed);
+    }
 }
 
 /// Undo [`take_turn`] for a bind that did not commit: `server` gets back the
@@ -363,17 +411,55 @@ pub unsafe fn give_displaced_turn(displaced: *mut ThreadControlBlock, prior: Opt
     unsafe { give_ticks(displaced, ticks(prior)) };
 }
 
-/// Take `caller`'s turn back from `server`'s word, leaving `spent` there
-/// when the turn holds no tick, and give the caller what is left.
+/// Who moves a caller's turn back out of its server's word ([`take_back`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Taker
+{
+    /// The server's reply to the caller ([`return_turn`]).
+    Reply,
+    /// A claimant that ends the call unanswered ([`reclaim_turn`]).
+    Claimant,
+}
+
+/// What a move of a caller's turn by `taker` out of its server's word `w`
+/// leaves there ([`take_back`]), or `None` when `w` holds no turn of the
+/// caller's tag `held` for this move. A turn with ticks left leaves no turn.
+/// A reply takes the turn, or a spent mark a claimant left in its place, and
+/// leaves no turn. A claimant takes the turn only, and leaves a turn that holds
+/// no tick [spent](SPENT).
+fn after_take(w: u64, held: u64, taker: Taker) -> Option<u64>
+{
+    match taker
+    {
+        // The spent bit is masked out of the tag: a reply's one compare
+        // matches the turn and a spent mark alike.
+        Taker::Reply => (w & !(TURN_TICKS | SPENT) == held).then_some(0),
+        Taker::Claimant =>
+        {
+            (tag(w) == held).then_some(if ticks(w) == 0 { spent_tag(held) } else { 0 })
+        }
+    }
+}
+
+/// Take `caller`'s turn back from `server`'s word for `taker`, as
+/// [`after_take`] says, and give the caller what is left.
 ///
 /// # Safety
-/// As for [`return_turn`].
+/// Both are valid TCBs, and `caller` is pinned.
 unsafe fn take_back(
     server: *mut ThreadControlBlock,
     caller: *mut ThreadControlBlock,
-    spent: u64,
+    taker: Taker,
 ) -> Returned
 {
+    // SAFETY: server valid (contract); magic is a plain word, which the
+    // teardown of a TCB poisons before it frees it.
+    let magic = unsafe { (*server).magic };
+    debug_assert_eq!(
+        magic,
+        super::thread::TCB_MAGIC,
+        "turn hand-back to a freed server"
+    );
     // SAFETY: caller valid (contract).
     let held = unsafe { caller_tag(caller) };
     // SAFETY: server valid (contract); lent_turn is atomic.
@@ -381,7 +467,7 @@ unsafe fn take_back(
         (*server)
             .lent_turn
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |w| {
-                (tag(w) == held).then_some(if ticks(w) == 0 { spent } else { 0 })
+                after_take(w, held, taker)
             })
     };
     let Ok(word) = took
@@ -405,7 +491,11 @@ unsafe fn take_back(
 /// The reply of `server` to `caller` gives the caller back what is left of
 /// the turn the server took from it. A turn that ran out during the request
 /// gives nothing back ([`Returned::RanOut`]): the reply links the caller at
-/// the tail, where [`start_turn`] starts its next turn.
+/// the tail, where [`start_turn`] starts its next turn. So does a turn a
+/// claimant on the caller's side took back spent before it lost the binding
+/// to this reply ([`reclaim_turn`]); one it took back with ticks left was
+/// given back to the caller then, and the reply finds it
+/// [`Returned::NotHeld`], as when it gives the ticks back itself.
 ///
 /// # Safety
 /// Both are valid TCBs; `caller` is pinned by the won reply claim.
@@ -415,7 +505,7 @@ pub unsafe fn return_turn(
 ) -> Returned
 {
     // SAFETY: the contract, which is take_back's.
-    unsafe { take_back(server, caller, 0) }
+    unsafe { take_back(server, caller, Taker::Reply) }
 }
 
 /// A claimant that ends `caller`'s call to `server` unanswered (the server's
@@ -423,16 +513,27 @@ pub unsafe fn return_turn(
 /// redelivery) gives the caller back what is left of its turn. A turn that
 /// holds no tick may be lent on to a call the server made in turn, whose reply
 /// would give its rest back to the server: the claimant leaves the server's
-/// word [`ORPHANED`], so those ticks are dropped and the server gains no turn
-/// by the ended call.
+/// word [spent](SPENT) under the caller's tag, so those ticks are dropped and
+/// the server gains no turn by the ended call.
+///
+/// A claimant on the server's side (its receive, its dealloc) calls this after
+/// it wins the binding. A claimant on the caller's side (a cancel, a timed
+/// call's expiry, a fault redelivery, the caller's dealloc) calls it before its
+/// claim, inside the hold of the caller's `sched_lock` in which it re-read the
+/// binding: after its claim nothing keeps the server from being freed, and it
+/// touches the server no more. Should it then lose the binding to a reply, the
+/// reply finds the turn given back or spent ([`return_turn`]); to any other
+/// claimant, that claimant's own hand-back finds no turn to move.
 ///
 /// # Safety
-/// Both are valid TCBs; the claimant won `server`'s binding of `caller`,
-/// which pins `caller`.
+/// Both are valid TCBs and `caller` is pinned: the claimant won `server`'s
+/// binding of `caller`, or it holds `caller`'s `sched_lock` and has
+/// re-read under it the binding of `caller` to `server`, which keeps both
+/// live.
 pub unsafe fn reclaim_turn(server: *mut ThreadControlBlock, caller: *mut ThreadControlBlock)
 {
     // SAFETY: the contract, which is take_back's.
-    let _ = unsafe { take_back(server, caller, ORPHANED) };
+    let _ = unsafe { take_back(server, caller, Taker::Claimant) };
 }
 
 /// A wake links the fair `tcb`, at level `priority` read under its
@@ -440,7 +541,7 @@ pub unsafe fn reclaim_turn(server: *mut ThreadControlBlock, caller: *mut ThreadC
 /// a full quantum in its word, which the tick charges before the slice and
 /// whose last tick expires the slice ([`TickCharge::OwnTurnEnds`]). A word that
 /// holds a caller's turn, which a server woken while it serves a call runs on,
-/// is kept.
+/// is kept; a [spent](SPENT) one is no turn, and is replaced.
 ///
 /// # Safety
 /// `tcb` is a valid TCB whose `sched_lock` the caller holds, and the wake
@@ -457,7 +558,7 @@ pub unsafe fn start_turn(tcb: *mut ThreadControlBlock, priority: u8)
         (*tcb)
             .lent_turn
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |w| {
-                (w & LENT == 0).then_some(quantum)
+                (w & LENT == 0 || is_spent(w)).then_some(quantum)
             })
     };
 }
@@ -567,6 +668,7 @@ mod tests
         // slice_remaining and lent_turn, each valid at any bit pattern set
         // below; the other fields are never read.
         let mut tcb: ThreadControlBlock = unsafe { core::mem::zeroed() };
+        tcb.magic = super::super::thread::TCB_MAGIC;
         tcb.thread_id = tid;
         tcb.priority = level;
         tcb.slice_remaining = slice;
@@ -789,34 +891,113 @@ mod tests
         lend(first);
         assert_eq!(take(second, first), Some(0));
         reclaim(first, caller);
-        assert_eq!(word(first), ORPHANED);
+        let spent = spent_tag(lender_tag(CALLER));
+        assert_eq!(word(first), spent);
         assert_eq!(word(caller), 0);
         assert_eq!(tick(second), TickCharge::Lent);
         assert_eq!(back(second, first), Returned::InTime);
-        assert_eq!((word(first), slice(first)), (0, 4));
+        assert_eq!((word(first), slice(first)), (spent, 4));
         assert_eq!(tick(first), TickCharge::Slice);
 
-        // An orphaned word is no turn: the server's next call lends its own
+        // A spent word is no turn: the server's next call lends its own
         // slice, and a tail wake starts a fresh turn over it.
         let other = tcb(SERVER + 2, LEVEL, 4);
         lend(other);
-        assert_eq!(take(first, other), Some(0));
+        assert_eq!(take(first, other), Some(spent));
         reclaim(first, other);
         assert_eq!(word(other), 4);
         assert_eq!(tick(first), TickCharge::Slice);
-        let spent = tcb(CALLER + 3, LEVEL, 1);
-        lend(spent);
-        assert_eq!(take(first, spent), Some(0));
+        let ran_out = tcb(CALLER + 3, LEVEL, 1);
+        lend(ran_out);
+        assert_eq!(take(first, ran_out), Some(0));
         assert_eq!(tick(first), TickCharge::Lent);
-        reclaim(first, spent);
-        assert_eq!(word(first), ORPHANED);
+        reclaim(first, ran_out);
+        assert_eq!(word(first), spent_tag(lender_tag(CALLER + 3)));
         lend(first);
         assert_eq!((word(first), slice(first)), (4, 1));
-        let orphan = tcb(SERVER + 3, LEVEL, 2);
-        // SAFETY: orphan is a live TCB of this test.
-        unsafe { (*orphan).lent_turn.store(ORPHANED, Ordering::Relaxed) };
-        start(orphan);
-        assert_eq!(word(orphan), quantum());
+        let marked = tcb(SERVER + 3, LEVEL, 2);
+        // SAFETY: marked is a live TCB of this test.
+        unsafe { (*marked).lent_turn.store(spent, Ordering::Relaxed) };
+        start(marked);
+        assert_eq!(word(marked), quantum());
+    }
+
+    // Defect caught: a claimant on the caller's side that hands the turn back
+    // before its claim and then loses the binding to a reply, after which the
+    // reply passes a caller whose turn ran out ahead of its queue on its old
+    // slice, or gives back ticks the hand-back already gave.
+    #[test]
+    fn a_reply_that_wins_after_a_hand_back_finds_the_turn_as_it_ran()
+    {
+        let caller = tcb(CALLER, LEVEL, 1);
+        let server = tcb(SERVER, LEVEL, 4);
+        lend(caller);
+        assert_eq!(take(server, caller), Some(0));
+        assert_eq!(tick(server), TickCharge::Lent);
+        reclaim(server, caller);
+        assert_eq!(back(server, caller), Returned::RanOut);
+        assert_eq!((word(caller), word(server)), (0, 0));
+
+        let caller = tcb(CALLER + 1, LEVEL, 6);
+        let server = tcb(SERVER + 1, LEVEL, 4);
+        lend(caller);
+        assert_eq!(take(server, caller), Some(0));
+        assert_eq!(tick(server), TickCharge::Lent);
+        reclaim(server, caller);
+        assert_eq!(word(caller), 5);
+        assert_eq!(back(server, caller), Returned::NotHeld);
+        assert_eq!((word(caller), word(server)), (5, 0));
+
+        // A later claimant's hand-back moves nothing either.
+        reclaim(server, caller);
+        assert_eq!((word(caller), word(server)), (5, 0));
+    }
+
+    // Defect caught: a spent mark that an ended call left in its server's word
+    // and a later bind that moves no turn keeps, so the reply to the same
+    // caller's later call, which lent nothing, reads that call's turn as run
+    // out and sends the caller to the tail.
+    #[test]
+    fn a_bind_that_moves_no_turn_drops_a_spent_mark()
+    {
+        let rt = super::super::RT_PRIORITY_MIN;
+        let caller = tcb(CALLER, LEVEL, 1);
+        let server = tcb(SERVER, LEVEL, 4);
+        lend(caller);
+        assert_eq!(take(server, caller), Some(0));
+        assert_eq!(tick(server), TickCharge::Lent);
+        reclaim(server, caller);
+        assert_ne!(word(server), 0);
+
+        // SAFETY: caller is a live TCB of this test.
+        unsafe { (*caller).priority = rt };
+        assert_eq!(take(server, caller), None);
+        assert_eq!(word(server), 0);
+        assert_eq!(back(server, caller), Returned::NotHeld);
+
+        // The same through the bind of a waiting server.
+        let caller = tcb(CALLER + 1, LEVEL, 1);
+        let server = tcb(SERVER + 1, LEVEL, 4);
+        lend(caller);
+        assert_eq!(take(server, caller), Some(0));
+        assert_eq!(tick(server), TickCharge::Lent);
+        reclaim(server, caller);
+        // SAFETY: server is a live TCB of this test.
+        unsafe { (*server).priority = rt };
+        // SAFETY: as for take.
+        assert_eq!(unsafe { lend_and_take_turn(server, caller) }, None);
+        assert_eq!(word(server), 0);
+        assert_eq!(back(server, caller), Returned::NotHeld);
+
+        // A word that holds a turn is left as it is.
+        let other = tcb(CALLER + 2, LEVEL, 3);
+        let server = tcb(SERVER + 2, LEVEL, 4);
+        lend(other);
+        assert_eq!(take(server, other), Some(0));
+        let held = word(server);
+        let rt_caller = tcb(CALLER + 3, rt, 10);
+        assert_eq!(take(server, rt_caller), None);
+        assert_eq!(word(server), held);
     }
 
     // Defect caught (#1732): a server that calls on while it serves lending

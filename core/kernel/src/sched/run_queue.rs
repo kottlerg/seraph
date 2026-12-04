@@ -102,40 +102,25 @@ const fn queue_of(level: u8) -> usize
     }
 }
 
-/// The level of the threads each run queue links, the inverse of
-/// [`queue_of`]: `IDLE_PRIORITY` for the idle queue and its level for an RT
-/// queue. The fair queue's entry, `syscall::PRIORITY_MIN`, is not read: a
-/// fair thread's level is the quantum the queue counted it at.
-static LEVEL_OF_QUEUE: [u8; NUM_RUN_QUEUES] = {
-    let mut table = [0u8; NUM_RUN_QUEUES];
-    let mut q = 0usize;
-    while q < NUM_RUN_QUEUES
+/// The level of the threads a run queue other than the fair queue links, the
+/// inverse of [`queue_of`] there: `IDLE_PRIORITY` for the idle queue and its
+/// level for an RT queue. A fair thread's level is the quantum the fair queue
+/// counted it at, which no function of the queue gives.
+const fn level_of_queue(q: usize) -> u8
+{
+    if q == IDLE_QUEUE
     {
-        // An RT queue's offset above the fair queue is below
-        // 256 - RT_PRIORITY_MIN, since queue_of maps the u8 levels onto them.
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::indexing_slicing,
-            reason = "q < NUM_RUN_QUEUES indexes the table; an RT queue's level is a u8 level"
-        )]
-        {
-            table[q] = if q == IDLE_QUEUE
-            {
-                IDLE_PRIORITY
-            }
-            else if q == FAIR_QUEUE
-            {
-                syscall::PRIORITY_MIN
-            }
-            else
-            {
-                RT_PRIORITY_MIN + (q - FAIR_QUEUE - 1) as u8
-            };
-        }
-        q += 1;
+        return IDLE_PRIORITY;
     }
-    table
-};
+    // An RT queue's offset above the fair queue is below 256 - RT_PRIORITY_MIN,
+    // since queue_of maps the u8 levels onto them.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "an RT queue's offset above the fair queue is that of a u8 level"
+    )]
+    let offset = q.wrapping_sub(FAIR_QUEUE + 1) as u8;
+    RT_PRIORITY_MIN.wrapping_add(offset)
+}
 
 /// [`queue_of`] `level`, read from [`QUEUE_OF_LEVEL`].
 #[inline]
@@ -2114,7 +2099,7 @@ impl PerCpuScheduler
         }
         else
         {
-            LEVEL_OF_QUEUE.get(q).copied().unwrap_or(IDLE_PRIORITY)
+            level_of_queue(q)
         };
         self.current_level.store(level, Ordering::Relaxed);
         // SAFETY: the caller's contract is finish_dequeue's.
@@ -3155,6 +3140,19 @@ mod tests
         {
             assert_eq!(queue_index(level), queue_of(level), "level {level}");
         }
+    }
+
+    // The defect caught: a dispatch from the idle queue or an RT queue that
+    // records another level than the one its threads link at, so a tail link's
+    // due point and the RT push's rank test read a wrong running level.
+    #[test]
+    fn the_level_of_every_queue_but_the_fair_one_inverts_queue_of()
+    {
+        for level in (0..=u8::MAX).filter(|&l| queue_of(l) != FAIR_QUEUE)
+        {
+            assert_eq!(level_of_queue(queue_of(level)), level, "level {level}");
+        }
+        assert_eq!(level_of_queue(IDLE_QUEUE), IDLE_PRIORITY);
     }
 
     // ── Classes ───────────────────────────────────────────────────────────────

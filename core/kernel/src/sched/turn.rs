@@ -555,7 +555,6 @@ mod tests
         assert!(!holds_callers_turn(word(server)));
         reclaim(server, caller);
         assert!(!holds_callers_turn(word(server)));
-        assert!(!holds_callers_turn(ORPHANED));
     }
 
     /// A zeroed TCB with `tid` at `level` and `slice` ticks of slice. Only

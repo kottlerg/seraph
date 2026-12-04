@@ -8094,8 +8094,13 @@ unsafe fn link_woken<const LINK: u8>(
             unsafe { count_remote_wake(tcb, sched) };
             // A home pass of a fair thread asks its CPU to displace the
             // thread it runs, under that CPU's lock, which its schedule()
-            // holds where it selects the thread it runs.
-            if LINK == LINK_HOME && link == WakeLink::Home && is_fair_level(priority)
+            // holds where it selects the thread it runs; none when that thread
+            // is the passed one, woken inside its block window and linked at
+            // the head, which the CPU re-selects.
+            if LINK == LINK_HOME
+                && link == WakeLink::Home
+                && is_fair_level(priority)
+                && !core::ptr::eq(sched.current(), tcb)
             {
                 // SAFETY: sched's lock is held.
                 unsafe { sched.request_displacement() };
@@ -9678,8 +9683,10 @@ unsafe fn requeue_local(
 /// on this CPU's run queue for `priority`: at the end of the front segment,
 /// as [`Requeue::Displaced`] links, when a displacement request made here
 /// since the claim names it and `priority` is fair, so the passed thread or
-/// the due one runs first; at the head otherwise, keeping its
-/// turn. Takes the request either way. Returns whether the link was created,
+/// the due one runs first; otherwise first of the fair queue's tail with its
+/// due point when it was taken from the tail, else at the head, keeping its
+/// turn (`PerCpuScheduler::enqueue_handed_back`). Takes the request either
+/// way. Returns whether the link was created,
 /// as `PerCpuScheduler::enqueue` does.
 ///
 /// # Safety
@@ -9695,8 +9702,9 @@ unsafe fn hand_back(sched: &PerCpuScheduler, tcb: *mut ThreadControlBlock, prior
     }
     else
     {
-        // SAFETY: the caller's contract is enqueue_at_head's.
-        unsafe { sched.enqueue_at_head(tcb, priority) }
+        // SAFETY: the caller's contract is enqueue_handed_back's: tcb is this
+        // CPU's claimed current thread.
+        unsafe { sched.enqueue_handed_back(tcb, priority) }
     }
 }
 
@@ -10482,8 +10490,10 @@ unsafe fn schedule_dispatch<const PASS: bool>(requeue: Requeue, passed: *mut Thr
         if deferred
         {
             // Re-link `next` here, still `Ready`, with `hand_back` (at the head
-            // of its run queue, so it keeps its turn, or at the end of the front
-            // segment when a displacement named it), and claim idle. Lock order:
+            // of its run queue, so it keeps its turn, first at the fair queue's
+            // tail with its due point when it was taken from there, or at the
+            // end of the front segment when a displacement named it), and claim
+            // idle. Lock order:
             // `next.sched_lock` (held) → this CPU's run-queue lock. IRQs stay
             // disabled across the relock/release.
             // SAFETY: interrupts are already disabled; paired with the

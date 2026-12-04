@@ -1461,8 +1461,9 @@ enum StoreEnd
 /// then, says a thread queued on this CPU outranks the caller
 /// (`PerCpuScheduler::outranked`, the test the return's preemption decision
 /// makes first, true for any queued thread while the level is stale) or a
-/// home pass or a pull asks this CPU to displace it
-/// (`PerCpuScheduler::owes_displacement`), and otherwise goes on.
+/// home pass, a pull, or a tick that found a tail thread due asks this CPU
+/// to displace it (`PerCpuScheduler::owes_displacement`), and otherwise goes
+/// on.
 fn store_stops(
     pending: u32,
     outranked: impl FnOnce() -> bool,
@@ -2186,7 +2187,7 @@ mod tests
     }
 
     /// `PREEMPT` stops a store only when a queued thread outranks the caller
-    /// or a home pass displaces it (the `outranked` test): a set bit with
+    /// or a displacement names it (the `outranked` test): a set bit with
     /// neither (a shootdown IPI on riscv64, a link below the caller's level)
     /// lets the call go on.
     #[test]

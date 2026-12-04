@@ -284,17 +284,22 @@ per operation amortized, in the due chain (`due_first`, `due_last`, linked throu
 their due points rise from the first to the last, and the first holds the least. A link at the tail
 drops from the end of the chain every thread due no earlier than the one it links, which leaves the
 queue before it, and appends that one. A dispatch from the tail takes its thread out of the chain
-when it leads it. A removal out of order (a pull, a stop, a change of level or of affinity) of a
-chain thread passes its due point and its place in the chain to the tail thread right ahead of it
-when that thread is outside the chain, a thread the removed one had dropped: the threads it held due
-stay due as early, and the chain's first stays the least due point of the tail.
+when it leads it. A thread taken from the tail that a deferred dispatch hands back before it runs
+(§ Wake Preemption) returns to where it stood, first at the tail, with its due point
+(`PerCpuScheduler::enqueue_handed_back`): first in the chain when it is due before the chain's
+first, and outside it otherwise, the first then holding it due as early. A removal out of order (a
+pull, a stop, a change of level or of affinity) of a chain thread passes its due point and its place
+in the chain to the tail thread right ahead of it when that thread is outside the chain, a thread
+the removed one had dropped: the threads it held due stay due as early, and the chain's first stays
+the least due point of the tail.
 
 **The bound.** Let F be the turn of the queue a thread Y linked at the tail at clock C was given:
 its due point is C + F. Until the clock passes C + F, Y waits at most F + 1 ticks of fair work on
 its CPU. From that tick on the tail is due: the tick displaces a running thread that was passed or
 runs on a caller's turn, and every dispatch takes the tail's first thread until Y has run. The
 threads at the tail ahead of Y were queued at its link, since a tail link puts a thread behind every
-thread at the tail, so each is counted in F, and each runs ahead of Y at most once: for the rest of
+thread at the tail and a hand-back returns a thread taken from ahead of Y to where it stood, so each
+is counted in F, and each runs ahead of Y at most once: for the rest of
 its slice, or, on a caller's turn, until the next tick displaces it into the segment. So Y runs
 within 2F + 1 ticks of fair work, plus the RT work on its CPU meanwhile, however the passes come.
 With no pass made meanwhile, the threads that run ahead of Y are those counted in F, each once, so Y
@@ -1538,7 +1543,12 @@ than the one it names: `schedule()` clears it under the same lock where it makes
 current, so a request names the running thread or none. A thread that `schedule()` made current and
 hands back before it runs (a deferred dispatch, whose registers another CPU has not yet saved) takes
 a request that names it and is linked at the end of the front segment as a displaced thread is, so
-the caller passed home meanwhile runs first. A decision that the boot transient or a
+the caller passed home meanwhile runs first; with no request naming it, it returns to the head,
+keeping its turn, or, taken from the tail of the fair queue, to the tail's first place with its due
+point (§ Run Queue Structure). A home pass that finds the caller still the thread its CPU runs, the
+reply having come inside the caller's block window, links it at the head and makes no request: the
+CPU's `schedule()` re-selects it, as it would have run on had it not blocked, and the thread a
+displacement would name is the caller itself. A decision that the boot transient or a
 preemption-disabled window declines keeps the request and posts `PREEMPT` again. A direct-map store
 ends its call between batches for a request as it does for an outranking thread
 (`syscall::mem::store_pages`).
@@ -1635,9 +1645,11 @@ the rule of § Thread Assignment and the turn of § Time Slice Policy:
 - **A caller pinned off the server's CPU.** For T pinned to a CPU other than S's, while T's turn
   lasts, T runs after the reply within the wake IPI's delivery, the longest interval with interrupts
   masked or preemption disabled on T's CPU, one `schedule()` with its switch, the RT work on T's
-  CPU, the threads passed into that CPU's front segment ahead of T, and the turns of the threads at
-  that CPU's tail that fall due meanwhile, as D above; no other term depends on the number of fair
-  threads queued on T's CPU, nor on their slices. Each reply that passes T home asks T's CPU for one
+  CPU, the threads in that CPU's front segment ahead of T, each for at most the rest of its turn
+  (those passed there before T, and those that such a pass displaced or RT work preempted, at most
+  one for each pass and each preemption), and the turns of the threads at that CPU's tail that fall
+  due meanwhile, as D above; no other term depends on the number of fair threads queued at that
+  CPU's tail, nor on their slices. Each reply that passes T home asks T's CPU for one
   displacement, which that CPU takes at most once, so it forces at most two switches there per call:
   one to T, and one back to the displaced thread when T blocks again, that thread having kept its
   turn and the rest of its slice. T runs on its own turn, which the call lent and the reply gave

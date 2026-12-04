@@ -304,6 +304,10 @@ enum QueueEnd
     /// At the end of the queue's front segment: behind the TCBs linked there
     /// before it, ahead of every other.
     Front,
+    /// Right behind the front segment, first of the tail, keeping the due
+    /// point the TCB had there: a TCB taken from the fair queue's tail and
+    /// handed back undispatched.
+    TailHead,
 }
 
 /// Where a TCB stands in its CPU's fair queue
@@ -534,6 +538,49 @@ impl RunQueue
         self.due_last = Some(tcb);
     }
 
+    /// Link `tcb` right behind the front segment, first of the tail, with
+    /// its due point `due`, counted at `quantum`: a TCB taken from the tail
+    /// and handed back undispatched. It is ahead of every tail thread, so it
+    /// joins the due chain as its first when it is due earlier than the
+    /// chain's first, and is dropped, the first standing for it, otherwise.
+    #[track_caller]
+    fn enqueue_tail_head_due(&mut self, tcb: *mut ThreadControlBlock, due: u64, quantum: u8)
+    {
+        self.link_behind_front(tcb);
+        self.queued_quanta = self.queued_quanta.saturating_add(u32::from(quantum));
+        let member = self.least_due().is_none_or(|least| due < least);
+        let next = if member { self.due_first } else { None };
+        if member
+        {
+            match self.due_first
+            {
+                Some(first) =>
+                {
+                    // SAFETY: first is a chain member, a valid TCB this queue
+                    // links.
+                    let link = unsafe { fair_link(first) };
+                    let linked = FairLink {
+                        prev: Some(tcb),
+                        ..link
+                    };
+                    // SAFETY: as above.
+                    unsafe { set_fair_link(first, linked) };
+                }
+                None => self.due_last = Some(tcb),
+            }
+            self.due_first = Some(tcb);
+        }
+        let link = FairLink {
+            place: FairPlace::Tail,
+            quantum,
+            due,
+            next,
+            ..FairLink::OUT
+        };
+        // SAFETY: tcb is a valid TCB this queue just linked.
+        unsafe { set_fair_link(tcb, link) };
+    }
+
     /// Whether `tcb`, a tail thread of this queue, is a due-chain member.
     fn in_due_chain(&self, tcb: *mut ThreadControlBlock) -> bool
     {
@@ -614,8 +661,22 @@ impl RunQueue
                 None => self.due_last = before,
             }
         }
+        // A tail thread keeps its due point out of the queue, for a hand-back
+        // that returns it to the tail (`PerCpuScheduler::enqueue_handed_back`).
+        let due = if link.place == FairPlace::Tail
+        {
+            link.due
+        }
+        else
+        {
+            0
+        };
+        let out = FairLink {
+            due,
+            ..FairLink::OUT
+        };
         // SAFETY: as at the read above.
-        unsafe { set_fair_link(tcb, FairLink::OUT) };
+        unsafe { set_fair_link(tcb, out) };
     }
 
     /// Remove and return the first tail thread, the one behind the front
@@ -649,6 +710,15 @@ impl RunQueue
     #[track_caller]
     fn enqueue_front(&mut self, tcb: *mut ThreadControlBlock)
     {
+        self.link_behind_front(tcb);
+        self.front = Some(tcb);
+    }
+
+    /// Link `tcb` right behind the front segment, ahead of every TCB at the
+    /// tail, at the head when the segment is empty, leaving `front` as it is.
+    #[track_caller]
+    fn link_behind_front(&mut self, tcb: *mut ThreadControlBlock)
+    {
         match self.front
         {
             Some(front) =>
@@ -665,7 +735,7 @@ impl RunQueue
                 unsafe {
                     assert!(
                         (*tcb).run_queue_next.is_none() && self.tail != Some(tcb),
-                        "run_queue::enqueue_front: tcb {tcb:p} already linked — \
+                        "run_queue::link_behind_front: tcb {tcb:p} already linked — \
                          double-enqueue",
                     );
                 }
@@ -682,7 +752,6 @@ impl RunQueue
             }
             None => self.enqueue_head(tcb),
         }
-        self.front = Some(tcb);
     }
 
     /// Append `tcb` to the tail of the queue (FIFO scheduling within the queue).
@@ -1302,7 +1371,7 @@ impl PerCpuScheduler
             match end
             {
                 QueueEnd::Tail => queue.enqueue(tcb),
-                QueueEnd::Head => queue.enqueue_head(tcb),
+                QueueEnd::Head | QueueEnd::TailHead => queue.enqueue_head(tcb),
                 QueueEnd::Front => queue.enqueue_front(tcb),
             }
             return;
@@ -1318,6 +1387,12 @@ impl PerCpuScheduler
             }
             QueueEnd::Head => queue.enqueue_head_counted(tcb, quantum),
             QueueEnd::Front => queue.enqueue_front_counted(tcb, quantum),
+            QueueEnd::TailHead =>
+            {
+                // SAFETY: tcb is valid (contract), under this CPU's lock.
+                let due = unsafe { fair_link(tcb) }.due;
+                queue.enqueue_tail_head_due(tcb, due, quantum);
+            }
         }
     }
 
@@ -1439,6 +1514,35 @@ impl PerCpuScheduler
         unsafe { self.link(tcb, priority, QueueEnd::Head) }
     }
 
+    /// [`enqueue`](Self::enqueue) for `tcb`, a thread this CPU's `schedule()`
+    /// claimed as current and hands back undispatched: right behind the front
+    /// segment of the fair queue, first of the tail, with the due point it had
+    /// there, when it was taken from the tail, so a later-linked tail thread
+    /// due earlier does not run ahead of it; at the head of the level's run
+    /// queue otherwise, keeping its turn.
+    ///
+    /// # Safety
+    /// As for [`enqueue`](Self::enqueue); `tcb` is this CPU's current thread
+    /// when it was taken from the tail.
+    #[must_use]
+    #[track_caller]
+    pub unsafe fn enqueue_handed_back(&self, tcb: *mut ThreadControlBlock, priority: u8) -> bool
+    {
+        let from_tail = super::is_fair_level(priority)
+            && core::ptr::eq(self.current(), tcb)
+            && self.running_tail.load(Ordering::Relaxed);
+        let end = if from_tail
+        {
+            QueueEnd::TailHead
+        }
+        else
+        {
+            QueueEnd::Head
+        };
+        // SAFETY: the caller's contract is this function's.
+        unsafe { self.link(tcb, priority, end) }
+    }
+
     /// [`enqueue`](Self::enqueue) at the end of the front segment of the
     /// level's run queue, inside it, at the head when the segment is empty: for
     /// the running thread a pass or a due tail thread displaced
@@ -1458,9 +1562,12 @@ impl PerCpuScheduler
     /// [`enqueue`](Self::enqueue) at the end `link` names: for a fair
     /// `priority` a wake passed ([`WakeLink::Front`]) or passed home
     /// ([`WakeLink::Home`]) links at the end of the front segment of the fair
-    /// queue, where it runs ahead of every other queued fair thread and behind
-    /// the threads passed before it; every other wake, an RT or idle level's
-    /// included, links at the tail.
+    /// queue, where it runs ahead of every thread at the tail and behind the
+    /// threads in the segment before it, but a home pass of the thread this
+    /// CPU runs, woken inside its block window, links at the head, where this
+    /// CPU's `schedule()` re-selects it, as it would have run on had it not
+    /// blocked; every other wake, an RT or idle level's included, links at the
+    /// tail.
     ///
     /// # Safety
     /// As for [`enqueue`](Self::enqueue).
@@ -1481,6 +1588,11 @@ impl PerCpuScheduler
     {
         let end = match link
         {
+            WakeLink::Home
+                if super::is_fair_level(priority) && core::ptr::eq(self.current(), tcb) =>
+            {
+                QueueEnd::Head
+            }
             WakeLink::Front | WakeLink::Home if super::is_fair_level(priority) => QueueEnd::Front,
             WakeLink::Front | WakeLink::Home | WakeLink::Tail => QueueEnd::Tail,
         };
@@ -1910,7 +2022,7 @@ impl PerCpuScheduler
         core::ptr::eq(named, current) && self.runs_fair()
     }
 
-    /// Whether a home pass's request stands for the thread this CPU runs, at a
+    /// Whether a displacement request stands for the thread this CPU runs, at a
     /// fair recorded level that is not stale: the test a long store's batches
     /// make beside [`outranked`](Self::outranked), so the store ends its call
     /// for the displacement as it does for a preemption
@@ -4031,6 +4143,74 @@ mod tests
         assert!(unsafe { sched.pass_runs_next() });
     }
 
+    // Defect caught (#1609, PR #2044's review): a thread taken from the due
+    // tail and handed back undispatched relinked at the head, in the segment,
+    // without its due point, so a tail thread linked after it but due earlier
+    // runs ahead of it, past the turn of the queue its due point counted.
+    #[test]
+    fn a_tail_thread_handed_back_returns_first_at_the_tail_with_its_due()
+    {
+        let sched = PerCpuScheduler::new();
+        let (a, b, x, y, pass) = (
+            fair_tcb(10),
+            fair_tcb(10),
+            fair_tcb(10),
+            fair_tcb(10),
+            fair_tcb(10),
+        );
+        assert!(front(&sched, a));
+        assert!(front(&sched, b));
+        assert!(tail(&sched, x)); // due 20
+        assert_eq!(deq(&sched), a);
+        assert_eq!(deq(&sched), b);
+        clock(&sched, 1);
+        assert!(tail(&sched, y)); // due 11, behind x
+        clock(&sched, 12);
+        assert_eq!(deq(&sched), x);
+        // The claim of x, then its hand-back.
+        sched.set_current(x);
+        sched.note_running(x);
+        // SAFETY: single-threaded test; x is the current thread, unlinked.
+        assert!(unsafe { sched.enqueue_handed_back(x, syscall::PRIORITY_MIN) });
+        assert!(front(&sched, pass));
+        assert_eq!(deq(&sched), x);
+        assert_eq!(deq(&sched), y);
+        assert_eq!(deq(&sched), pass);
+        assert!(deq(&sched).is_null());
+
+        // A thread not taken from the tail goes back to the head.
+        assert!(front(&sched, a));
+        assert!(tail(&sched, x));
+        assert_eq!(deq(&sched), a);
+        sched.set_current(a);
+        sched.note_running(a);
+        // SAFETY: as above, for a.
+        assert!(unsafe { sched.enqueue_handed_back(a, syscall::PRIORITY_MIN) });
+        assert_eq!(deq(&sched), a);
+        assert_eq!(deq(&sched), x);
+    }
+
+    // Defect caught (#1609, the x86_64 ktest boot of PR #2044 at 902789828,
+    // `integration::pinned_reply_passes`): a home pass of the thread its CPU
+    // runs, woken inside its block window, linked at the end of the front
+    // segment behind a thread an earlier pass displaced, so the caller waits
+    // out that thread's slice after almost every call.
+    #[test]
+    fn a_home_pass_of_the_running_thread_links_it_at_the_head()
+    {
+        let sched = PerCpuScheduler::new();
+        let fair = syscall::PRIORITY_MIN;
+        let (caller, displaced) = (fair_tcb(10), fair_tcb(20));
+        sched.set_current(caller);
+        sched.set_current_level(10);
+        assert!(enq_displaced(&sched, displaced, fair));
+        // SAFETY: single-threaded test; caller is live and unlinked.
+        assert!(unsafe { sched.enqueue_woken(caller, fair, WakeLink::Home) });
+        assert_eq!(deq(&sched), caller);
+        assert_eq!(deq(&sched), displaced);
+        assert!(deq(&sched).is_null());
+    }
+
     // Defect caught (#1609): a tail thread whose due point is earlier than the
     // one of a thread linked ahead of it (the queue emptied between their
     // links) held until the later due, past its own turn of the queue; or a
@@ -4172,8 +4352,24 @@ mod tests
                 {
                     let due = model.least_due().is_some_and(|d| clock_now > d);
                     let at = if due { model.segment } else { 0 };
+                    let from_tail = due || model.segment == 0;
                     clock(&sched, clock_now);
-                    assert_eq!(deq(&sched), model.take(at));
+                    let taken = deq(&sched);
+                    assert_eq!(taken, model.take(at));
+                    // A deferred dispatch's hand-back of a thread taken from
+                    // the tail, which returns it to the tail's first place
+                    // with the due point it kept.
+                    if from_tail && next(2) == 0
+                    {
+                        sched.set_current(taken);
+                        sched.note_running(taken);
+                        // SAFETY: single-threaded test; taken is live.
+                        let kept = unsafe { fair_link(taken) }.due;
+                        // SAFETY: single-threaded test; taken is this CPU's
+                        // current thread, live and unlinked.
+                        assert!(unsafe { sched.enqueue_handed_back(taken, syscall::PRIORITY_MIN) });
+                        model.order.insert(model.segment, (taken, Some(kept)));
+                    }
                 }
                 _ => continue,
             }

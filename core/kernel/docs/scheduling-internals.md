@@ -1006,6 +1006,7 @@ Outgoing CPU (in schedule()):
          while next.context_saved.load(Acquire) == 0 { spin_loop() }  // LOCKLESS
        else if next.context_saved.load(Acquire) == 0:                 // under next.sched_lock
          hand_back(next): re-link it Ready at the head of its queue,   // no wait
+           first at the tail with its due point if taken from there,
            or at the segment's end if a displacement named it; next = idle
   4. arch::current::context::switch(&out.saved_state, &in.saved_state)
   5. context_saved.store(1, Release)               // after switch completes
@@ -1044,12 +1045,15 @@ hand their outgoing thread to the other and dispatch the one handed over would e
 publication only the other's `switch()` makes, forever, with interrupts masked (#529). Instead, a
 CPU with a non-idle outgoing thread reads `next.context_saved` under `next.sched_lock` at the
 dispatch flip; on `0` it leaves `next` `Ready`, re-links it at the head of its run queue on its own
-queue (so it keeps the round-robin turn it was dequeued in), or at the end of the front segment when
-a displacement request names it (§ Wake Protocol Invariants), and switches to idle.
+queue (so it keeps the round-robin turn it was dequeued in), or, when it was taken from the tail of
+the fair queue, first at the tail with the due point it had there
+(`PerCpuScheduler::enqueue_handed_back`), or at the end of the front segment when a displacement
+request names it (§ Wake Protocol Invariants), and switches to idle.
 Idle's next pass of its loop (after its deferred-reclaim drain) finds the link in its masked
 `has_runnable` check and calls `schedule()`, which dispatches the highest queued thread, through the
-wait: `next` when nothing of higher priority has arrived meanwhile, after any caller passed home
-ahead of it when a home pass's request named it. No CPU waits on an idle thread's
+wait: `next` when nothing ahead of it has arrived meanwhile (a thread of higher priority, or, for a
+`next` taken from the tail, a pass into the front segment while no tail thread is due), after any
+caller passed home ahead of it when a home pass's request named it. No CPU waits on an idle thread's
 publication (an idle thread runs only on its own CPU), so every wait in step 3.5 is for a CPU whose
 outgoing thread is non-idle, which does not wait, and every wait ends. A `1` read at the flip stays
 `1` until `next` runs again: `next` is dequeued and `current` nowhere, and only the CPU it is
@@ -1474,13 +1478,17 @@ steps 1 to 5 as a tail wake does: `link_woken` links it at the end of b's front 
 that names a third CPU links it at the tail there, and `enqueue_woken` links a level read as RT at
 the tail), starts no turn, and, under b's run-queue lock and only when the link was made at a fair
 level, records b's displacement request (`PerCpuScheduler::request_displacement`): the thread b's
-`current` names, unless that is b's idle thread, with `PREEMPT` posted Release after it. The wake
+`current` names, unless that is b's idle thread, with `PREEMPT` posted Release after it. A caller
+that is itself b's `current`, the reply having come inside its block window, is linked at the head
+of b's fair queue instead (`enqueue_woken`), where b's `schedule()` re-selects it, and no request is
+made, since the thread it would name is the caller. The wake
 IPI follows as for any remote link. `set_running` clears the request under b's lock, before it names
 a new `current`, so a request names b's running thread or none. A deferred dispatch (step 3.5 of
 § Cross-CPU TCB Ownership) hands back a thread b's `schedule()` made current with
 `sched::hand_back`, under b's lock: it takes the request, and a thread the request names, at a fair
 level, goes to the end of the front segment (`PerCpuScheduler::enqueue_displaced`) instead of to the
-head, so a caller passed home in the window between the claim and the flip runs first (host-tested).
+head, or to the first place at the tail for a thread taken from there, so a caller passed home in
+the window between the claim and the flip runs first (host-tested).
 b's return to user mode takes the request (`displace` swapped to null, after the Acquire take of the
 return-work word) when no queued thread outranks the running one, and displaces that thread with
 `schedule(Requeue::Displaced)` only when the request names it and its recorded level is fair and not

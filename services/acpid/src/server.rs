@@ -465,7 +465,7 @@ fn run_hotplug_methods(
             Some(Ok(())) =>
             {
                 std::os::seraph::log!(
-                    "hotplug: {at} ejected (_EJ0) once devmgr removed {functions} functions"
+                    "hotplug: {at} ejected, functions={functions}"
                 );
                 Outcome::Done
             }
@@ -576,7 +576,7 @@ fn arm(
     let fired = events::arm(&mut *lock(&regs), &layout, &handled);
     mailbox.lock().waitable = power_button;
     std::os::seraph::log!(
-        "events armed ({} start, SCI on GSI {gsi}): power button {}, GPEs {:?}",
+        "events armed, start={} gsi={gsi} power_button={} gpes={:?}",
         match start
         {
             Start::First => "first",
@@ -920,14 +920,14 @@ fn sleep(
         if quiesced.is_some()
         {
             std::os::seraph::log!(
-                warn: "SLEEP({state}): still running {} s after the writes; GPEs enabled again",
+                warn: "sleep: S{state} not entered after {} s, GPEs enabled",
                 SLEEP_GRACE.as_secs()
             );
         }
         else
         {
             std::os::seraph::log!(
-                warn: "SLEEP({state}): still running {} s after the writes",
+                warn: "sleep: S{state} not entered after {} s",
                 SLEEP_GRACE.as_secs()
             );
         }
@@ -1016,17 +1016,17 @@ fn query_sleep(
     let Some(derived) = power.derive_control()
     else
     {
-        std::os::seraph::log!(warn: "QUERY_SLEEP({state}) refused: sleep register not derived");
+        std::os::seraph::log!(warn: "sleep: S{state} query refused, no sleep register");
         return Err(acpid_errors::NO_DEVICE);
     };
     let register = match derived.register
     {
         acpid_labels::SLEEP_REGISTER_PM1A_CNT => "PM1a_CNT",
-        acpid_labels::SLEEP_REGISTER_CONTROL_IO => "SLEEP_CONTROL_REG port",
-        _ => "SLEEP_CONTROL_REG memory",
+        acpid_labels::SLEEP_REGISTER_CONTROL_IO => "SLEEP_CONTROL_REG.io",
+        _ => "SLEEP_CONTROL_REG.memory",
     };
     std::os::seraph::log!(
-        "QUERY_SLEEP({state}): {register} {:#x}, SLP_TYPa {slp_typ:#x}",
+        "sleep: S{state} query answered, register={register} address={:#x} SLP_TYPa={slp_typ:#x}",
         derived.address
     );
     Ok(SleepControl { derived, slp_typ })

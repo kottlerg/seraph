@@ -187,7 +187,7 @@ const FIRMWARE_REMOVAL: [&str; 3] = [
 
 /// acpid's line once it ran the slot's `_EJ0` after devmgr's removal job.
 /// Kept in sync with `services/acpid/src/server.rs`.
-const EJECT_MARKER: &str = "ejected (_EJ0) once devmgr removed 1 functions";
+const EJECT_MARKER: &str = "ejected, functions=1";
 
 /// vfsd's line once it found a disk it holds removed. Kept in sync with
 /// `services/vfsd/src/watch.rs`.

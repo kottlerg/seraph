@@ -86,23 +86,21 @@ turn on the one thread that owns the namespace. A request is checked in order: t
   every fixed event but the power button, S5's wake event, and clears every PM1 and GPE0 status,
   `WAK_STS` among them, as ACPI 6.5 § 16.1.6 requires before `SLP_EN` is written. It then
   writes `PM1a_CNT` twice, keeping its other bits: `SLP_TYPa` with `SLP_EN` clear, then with
-  `SLP_EN` (bit 13) set, and logs `SLEEP(5): PM1a_CNT ...` before the writes (§ The last line). A
-  hardware-reduced platform has no `PM1a_CNT` and no fixed events: after `\_PTS(5)` acpid
-  writes `WAK_STS` (bit 7) to the FADT's `SLEEP_STATUS_REG`, when devmgr serves it, then
-  `SLP_TYPa` in bits 4:2 with `SLP_EN` (bit 5) to its `SLEEP_CONTROL_REG` in one byte
+  `SLP_EN` (bit 13) set, and logs `sleep: entering S5, PM1a_CNT=...` before the writes (§ The last
+  line). A hardware-reduced platform has no `PM1a_CNT` and no fixed events: after `\_PTS(5)` acpid
+  writes `WAK_STS` (bit 7) to the FADT's `SLEEP_STATUS_REG`, when devmgr serves it, then `SLP_TYPa`
+  in bits 4:2 with `SLP_EN` (bit 5) to its `SLEEP_CONTROL_REG` in one byte
   (`ipc::acpid_labels::sleep_control_value`; ACPI 6.5 § 4.8.3.7), and logs
-  `SLEEP(5): SLEEP_CONTROL_REG ...` before the writes (§ The last line). When the writes return,
-  acpid waits 10 s (`SLEEP_GRACE`), the wait after which ACPICA takes an S5 write as not taken, the
-  events kept
-  quiesced; when the platform still runs then, acpid logs
-  `SLEEP(5): still running 10 s after the writes` without armed events, as on a hardware-reduced
-  platform, or, with them, enables the GPEs again, logs
-  `SLEEP(5): still running 10 s after the writes; GPEs enabled again`, and dispatches each GPE
-  that was enabled before the sleep and latched meanwhile. A GPE that had fired before the sleep, or
-  that the quiesce took, is left disabled for its queued method, which enables it again, and the
-  power button is left as the quiesce left it: a press taken before or during the sleep is delivered
-  once, by the `WAIT_EVENT` it is posted to, which enables the button again. So each event is
-  handled once.
+  `sleep: entering S5, SLEEP_CONTROL_REG=...` before the writes (§ The last line). When the writes
+  return, acpid waits 10 s (`SLEEP_GRACE`), the wait after which ACPICA takes an S5 write as not
+  taken, the events kept quiesced; when the platform still runs then, acpid logs
+  `sleep: S5 not entered after 10 s` without armed events, as on a hardware-reduced platform, or,
+  with them, enables the GPEs again, logs `sleep: S5 not entered after 10 s, GPEs enabled`, and
+  dispatches each GPE that was enabled before the sleep and latched meanwhile. A GPE that had fired
+  before the sleep, or that the quiesce took, is left disabled for its queued method, which enables
+  it again, and the power button is left as the quiesce left it: a press taken before or during the
+  sleep is delivered once, by the `WAIT_EVENT` it is posted to, which enables the button again. So
+  each event is handled once.
 - `QUERY_SLEEP`, with the state in `data[1]`, of which only S5 is served (`INVALID_REQUEST` for
   another): acpid evaluates `\_S5_` for `SLP_TYPa` as `SLEEP` does and replies `SUCCESS` with a
   derivation of its capability over the register `SLEEP` writes in `caps[0]`, that register's
@@ -110,15 +108,16 @@ turn on the one thread that owns the namespace. A request is checked in order: t
   `data[2]`: a `Use`-only `IoPort` over `PM1a_CNT`, the block's first port; on a
   hardware-reduced platform a `Use`-only `IoPort` over `SLEEP_CONTROL_REG`'s port, or an `Mmio`
   that maps and writes the page holding it, with the register's physical address. It logs
-  `QUERY_SLEEP(5): <register> ..., SLP_TYPa ...` and writes nothing: the caller enters S5 itself,
-  writing what `SLEEP` writes to that register (`ipc::acpid_labels::pm1_control_writes` or
-  `sleep_control_value`), with no call on acpid and without `\_PTS`, the quiescing of the events
-  and the clearing of `WAK_STS`. pwrmgr calls it once at its start, for its power-off on the death
-  of a core service ([pwrmgr](../pwrmgr/README.md#responsibilities)). The derivation is an object
-  of its own, so acpid's death, which deletes acpid's capability, leaves the caller's standing.
+  `sleep: S5 query answered, register=<register> address=... SLP_TYPa=...` and writes nothing: the
+  caller enters S5 itself, writing what `SLEEP` writes to that register
+  (`ipc::acpid_labels::pm1_control_writes` or `sleep_control_value`), with no call on acpid and
+  without `\_PTS`, the quiescing of the events and the clearing of `WAK_STS`. pwrmgr calls it once
+  at its start, for its power-off on the death of a core service
+  ([pwrmgr](../pwrmgr/README.md#responsibilities)). The derivation is an object of its own, so
+  acpid's death, which deletes acpid's capability, leaves the caller's standing.
 - `RESET`, with the end in `data[2]` (`END_ORDERLY` or `END_ABRUPT`; `INVALID_REQUEST` for another):
-  acpid writes the FADT's `RESET_VALUE` to its `RESET_REG`, a port, or a byte of memory
-  with a volatile byte store, and logs `RESET: RESET_REG ...` before the write (§ The last line).
+  acpid writes the FADT's `RESET_VALUE` to its `RESET_REG`, a port, or a byte of memory with a
+  volatile byte store, and logs `resetting, RESET_REG=...` before the write (§ The last line).
 - `WAIT_EVENT`: the receiver holds the call, with no bound, until an event is pending, and
   replies `SUCCESS` with the pending events in `data[0]` (`EVENT_POWER_BUTTON`) (§ Events). One
   call waits at a time: a later `WAIT_EVENT` takes its place and the earlier one is replied
@@ -146,7 +145,7 @@ answer fails rather than holding the shutdown.
 ### The last line
 
 A log call returns once logd holds its line, before the serial console has it, and the write that
-follows a `SLEEP(5): ...` or `RESET: ...` line ends the machine with the lines logd has not
+follows a `sleep: entering S5` or `resetting` line ends the machine with the lines logd has not
 written yet. pwrmgr's wait on logd's flush barrier, made before its request, cannot cover a line
 acpid logs after it. So between that line and the write, acpid waits on the barrier itself, a
 `LOG_FLUSH` with the `ORDERLY` flag for `END_ORDERLY` (logd then also clears its persistent store)
@@ -180,9 +179,10 @@ Once the start-up ends, acpid arms the events:
   event is handled, by a `SLEEP`, or by an acpid that cannot take the SCI. An event latched
   before one of those cleared it is not dispatched by a later acpid, even when the acpid that
   took it died before handling it.
-- acpid logs `events armed (...)` with the start, the SCI's GSI, whether the power button is
-  on, and the GPEs handled. When the SCI cannot be taken, acpid disables every event and clears
-  every status, those a dead acpid of the boot left enabled among them, and handles none.
+- acpid logs `events armed, start=... gsi=... power_button=... gpes=...` with the start, the SCI's
+  GSI, whether the power button is on, and the GPEs handled. When the SCI cannot be taken, acpid
+  disables every event and clears every status, those a dead acpid of the boot left enabled among
+  them, and handles none.
 
 The event thread blocks on the SCI's notification alone. On each SCI it reads the PM1 and GPE status
 and enable registers, disables each event whose status and enable are both set, leaving its status
@@ -226,7 +226,7 @@ replies once its job has ended, with the functions it recorded or removed
 completes the event:
 
 - an eject request devmgr ran is ejected: acpid runs the slot's `_EJ0(1)`, on which the firmware
-  lets the card go, logged `ejected (_EJ0) once devmgr removed` with the count. devmgr has by then
+  lets the card go, logged `ejected, functions=` with the count. devmgr has by then
   withdrawn the driver and removed the records;
 - where the slot has an `_OST`, acpid runs it with the `Notify` value and the outcome: success,
   ejection not supported (0x80) for an eject request devmgr refused, or failure. QEMU's slots have

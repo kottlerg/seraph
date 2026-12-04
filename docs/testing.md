@@ -960,7 +960,7 @@ ends in a power-off instead. `cargo xtask test shutdown --cause reboot [--arch]`
    disk images in the layout they have.
 2. Boot the current sysroot once with a QMP socket. The fixture logs
    `reboot fixture: requesting REBOOT` and sends pwrmgr `REBOOT`. On x86_64 pwrmgr has acpid write
-   the FADT's `RESET_VALUE` to its `RESET_REG` (acpid logs `RESET: RESET_REG`); on riscv64 it
+   the FADT's `RESET_VALUE` to its `RESET_REG` (acpid logs `resetting, RESET_REG=`); on riscv64 it
    makes the SBI system reset call (cold reboot).
 3. QEMU runs with `-no-reboot`, so the reset ends it. The test passes on the fixture's line, on
    x86_64 acpid's line, a QMP `SHUTDOWN` event whose reason is `guest-reset` (a power-off gives
@@ -983,7 +983,7 @@ hardware-reduced ACPI with no fixed power button) checks it host-side:
 2. Send QMP `system_powerdown`, which on q35 sets `PWRBTN_STS` in the PM1 event block and
    raises the SCI. acpid's event thread finds the press and logs `power button pressed`; pwrmgr,
    waiting in acpid's `WAIT_EVENT`, logs `power button: shutting down` and powers off through
-   acpid's `SLEEP(5)` (acpid logs `SLEEP(5): PM1a_CNT`).
+   acpid's `SLEEP(5)` (acpid logs `sleep: entering S5, PM1a_CNT=`).
 3. The test passes on the three lines, a QMP `SHUTDOWN` event whose reason is `guest-shutdown`, and
    QEMU's own exit.
 
@@ -1071,11 +1071,11 @@ Space](../services/devmgr/docs/pci-enumeration.md#ecam-configuration-space)):
    too), repack `disk.img`, write it to a boot device of the machine, and read the log on its
    serial line.
 2. Boot it. The log shows acpid's `SLEEP_CONTROL_REG: port ...` or `SLEEP_CONTROL_REG: memory ...`
-   line, its `QUERY_SLEEP(5): SLEEP_CONTROL_REG ...` line, and pwrmgr's
+   line, its `sleep: S5 query answered, register=SLEEP_CONTROL_REG.io ...` line, and pwrmgr's
    `core-death power-off armed`.
 3. svctest ends with `ALL TESTS PASSED` or, without the QEMU test devices, which no machine has,
    `SOME TESTS FAILED`; either way it sends `SHUTDOWN`. The log shows acpid's
-   `SLEEP(5): SLEEP_CONTROL_REG ...` line, and the machine powers off.
+   `sleep: entering S5, SLEEP_CONTROL_REG=...` line, and the machine powers off.
 
 The procedure passes when all three hold. The core-death write itself, pwrmgr's store to
 `SLEEP_CONTROL_REG`, is not run: no route kills a core member on real hardware, since no core

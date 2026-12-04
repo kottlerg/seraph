@@ -1260,7 +1260,7 @@ images in the layout they have, and boots the current sysroot. The fixture sends
 QEMU runs with `-no-reboot`, so the reset ends it, and QMP's
 `SHUTDOWN` event names the cause. It then removes the recipe and repacks the images in that
 layout again, whatever the outcome. It passes when the fixture's `reboot fixture: requesting
-REBOOT` line appears, on `x86_64` acpid's `RESET: RESET_REG` line too, the `SHUTDOWN` event's
+REBOOT` line appears, on `x86_64` acpid's `resetting, RESET_REG=` line too, the `SHUTDOWN` event's
 reason is `guest-reset` (a power-off gives `guest-shutdown`), and QEMU exits on its own with
 success within 30 seconds of the event; [docs/testing.md](../docs/testing.md#reboot-shutdown-case)
 § Reboot says what each architecture's path is. The QMP socket is `reboot.qmp` in the case's
@@ -1271,8 +1271,8 @@ current sysroot, and waits up to five
 minutes for acpid's `events armed` line and the terminal's READY line. It then presses the ACPI
 power button with QMP `system_powerdown` and waits on the same connection for QMP's `SHUTDOWN`
 event. It passes when acpid's `power button pressed` line, pwrmgr's `power button: shutting down`
-line and acpid's `SLEEP(5): PM1a_CNT` line appear within a minute of the press, the `SHUTDOWN`
-event's reason is `guest-shutdown`, and QEMU exits on its own within 30 seconds;
+line and acpid's `sleep: entering S5, PM1a_CNT=` line appear within a minute of the press, the
+`SHUTDOWN` event's reason is `guest-shutdown`, and QEMU exits on its own within 30 seconds;
 [docs/testing.md](../docs/testing.md#power-button-shutdown-case) § Power button says what the
 press runs through. The QMP socket is `power-button.qmp` in the case's socket directory
 ([§ Cases](#cases)).
@@ -1569,7 +1569,7 @@ have. It boots the current sysroot headless, with two empty `pcie-root-port`s
 1. on x86_64 only, under the machine's default, the firmware's ACPI PCI hotplug, whose `_OSC`
    withholds native hotplug control: devmgr must log the slot `firmware hotplug: _OSC control`,
    and the cycle of step 2 runs with the firmware's removal: devmgr's removal lines on its eject
-   request, then acpid's `ejected (_EJ0) once devmgr removed 1 functions`;
+   request, then acpid's `ejected, functions=1`;
 2. under native control (on x86_64 with `-global
    ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off`, so `_OSC` grants it; on riscv64 the
    `qemu-virt.platform` key grants it once devmgr has read the table): once devmgr logs the slot

@@ -338,7 +338,7 @@ impl Power
         let current = unsafe { inw(pm1a.port) };
         let [typed, enter] = ipc::acpid_labels::pm1_control_writes(current, slp_typ);
         std::os::seraph::log!(
-            "SLEEP({state}): PM1a_CNT {:#x} <- {typed:#x}, then {enter:#x}",
+            "sleep: entering S{state}, PM1a_CNT={:#x} typed={typed:#x} enter={enter:#x}",
             pm1a.port
         );
         crate::flush_log(flush);
@@ -362,11 +362,11 @@ impl Power
         };
         let [(_, wak_sts), (_, value)] = acpid::power::reduced_writes(slp_typ);
         std::os::seraph::log!(
-            "SLEEP({state}): SLEEP_CONTROL_REG {} <- {value:#x}, after WAK_STS {wak_sts:#x} to \
-             SLEEP_STATUS_REG {}",
+            "sleep: entering S{state}, SLEEP_CONTROL_REG={} value={value:#x} \
+             wak_sts={wak_sts:#x} SLEEP_STATUS_REG={}",
             control.describe(),
             self.sleep_status
-                .map_or_else(|| "(none)".into(), |s| s.describe())
+                .map_or_else(|| "none".into(), |s| s.describe())
         );
         crate::flush_log(flush);
         for (register, value) in acpid::power::reduced_writes(slp_typ)
@@ -421,7 +421,7 @@ impl Power
         {
             return false;
         };
-        std::os::seraph::log!("RESET: RESET_REG {} <- {value:#x}", register.describe());
+        std::os::seraph::log!("resetting, RESET_REG={} value={value:#x}", register.describe());
         crate::flush_log(flush);
         register.write(value);
         true

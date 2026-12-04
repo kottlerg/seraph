@@ -475,6 +475,10 @@ pub enum FaultPath
     DeclineUnregistered,
     /// Declined: the chunk's bytes failed authentication, and it is lost.
     DeclineLost,
+    /// Declined: another receive thread is restoring the chunk. A fault holds
+    /// its process's stripe, as every restore does, so no fault meets a
+    /// restoring chunk unless that exclusion is broken.
+    DeclineRestoring,
 }
 
 /// The path a fault on a chunk whose entry is `entry` takes, with a swap
@@ -494,6 +498,7 @@ pub const fn fault_path(entry: &ChunkEntry, registered: Registered) -> FaultPath
             Registered::No => FaultPath::DeclineUnregistered,
         },
         ChunkState::Lost => FaultPath::DeclineLost,
+        ChunkState::Restoring => FaultPath::DeclineRestoring,
     }
 }
 
@@ -503,7 +508,9 @@ pub const fn fault_path(entry: &ChunkEntry, registered: Registered) -> FaultPath
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResidentPath
 {
-    /// Nothing: the chunk is resident, or holds no page a fault backed.
+    /// Nothing: the chunk is resident, or holds no page a fault backed, or is
+    /// being restored (which `MAKE_RESIDENT`, holding the stripe of the
+    /// process it walks, as every restore does, never meets).
     Skip,
     /// Made resident in the request's turn: its runs mapped back, or its pages
     /// restored from the store.
@@ -524,7 +531,7 @@ pub const fn resident_path(entry: &ChunkEntry, wants: Registered) -> ResidentPat
 {
     match entry.state()
     {
-        ChunkState::Unbacked | ChunkState::Resident => ResidentPath::Skip,
+        ChunkState::Unbacked | ChunkState::Resident | ChunkState::Restoring => ResidentPath::Skip,
         ChunkState::Evicting | ChunkState::Compressed | ChunkState::Raw | ChunkState::Writing =>
         {
             ResidentPath::Restore
@@ -551,7 +558,8 @@ pub enum CaptureSource
     /// Its runs, which hold its backed pages: a resident chunk, one being
     /// evicted, or a raw one, writing or not.
     Runs,
-    /// Its store runs, decoded: a compressed chunk, writing or not.
+    /// Its store runs, decoded: a compressed chunk, writing or not, or one
+    /// being restored from them.
     Store,
     /// Posted to the swap service's want list, as `MAKE_RESIDENT` posts it,
     /// and reported pending: a chunk on disk, with a swap service to ask.
@@ -572,8 +580,12 @@ pub const fn capture_source(entry: &ChunkEntry, wants: Registered) -> CaptureSou
         ChunkState::Unbacked => CaptureSource::Skip,
         ChunkState::Resident | ChunkState::Evicting | ChunkState::Raw => CaptureSource::Runs,
         ChunkState::Writing if entry.is_raw() => CaptureSource::Runs,
+        // A capture holds the stripe of the process it reads, as every
+        // restore does, so it meets no restoring chunk; were one met, its
+        // source still holds its pages.
         ChunkState::Compressed | ChunkState::Writing => CaptureSource::Store,
-        ChunkState::OnDisk => match wants
+        ChunkState::Restoring if entry.store().is_some() => CaptureSource::Store,
+        ChunkState::OnDisk | ChunkState::Restoring => match wants
         {
             Registered::Yes => CaptureSource::Want,
             Registered::No => CaptureSource::Absent,

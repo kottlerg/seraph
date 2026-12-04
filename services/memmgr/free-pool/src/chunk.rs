@@ -94,6 +94,14 @@ pub enum ChunkState
     /// The chunk's bytes read back from its swap slot failed authentication:
     /// its pages are gone, and every fault on it is declined.
     Lost,
+    /// The chunk is being restored with the ledger lock released: fresh runs
+    /// covering its backed pages are on the entry's run list, not yet written
+    /// or mapped, and its source stays held until the restore completes or is
+    /// undone: its store handle ([`ChunkEntry::store`]), or its disk node
+    /// with the swap slot that holds its bytes ([`ChunkEntry::disk`]). No
+    /// eviction, write-out or second restore starts on it
+    /// (`services/memmgr/docs/memory-pool.md` § Eviction, Restore).
+    Restoring,
 }
 
 /// Why a chunk-entry transition was refused.
@@ -137,15 +145,19 @@ pub struct ChunkEntry
     /// whose restore is a committed draw
     /// (`services/memmgr/docs/memory-pool.md` § Eviction, Lent chunks).
     lent: bool,
-    /// The head of the run list while resident, evicting or raw, and while a
-    /// raw chunk is writing; the store handle while compressed, and while a
-    /// compressed chunk is writing; [`NODE_NULL`] while unbacked, on disk or
-    /// lost.
+    /// The head of the run list while resident, evicting, raw or restoring,
+    /// and while a raw chunk is writing; the store handle while compressed,
+    /// and while a compressed chunk is writing; [`NODE_NULL`] while unbacked,
+    /// on disk or lost.
     link: u64,
-    /// The disk node while writing or on disk, [`NODE_NULL`] otherwise.
+    /// The store handle a restoring chunk's pages are read from, while it is
+    /// restoring from the store; [`NODE_NULL`] otherwise.
+    source: u64,
+    /// The disk node while writing or on disk, and while restoring from a swap
+    /// slot; [`NODE_NULL`] otherwise.
     disk: NodeIdx,
-    /// The tag of a raw chunk's seal while it is writing or on disk, zero
-    /// otherwise.
+    /// The tag of a raw chunk's seal while it is writing or on disk, and while
+    /// it is restoring from its slot; zero otherwise.
     tag: SealTag,
 }
 
@@ -165,6 +177,7 @@ impl ChunkEntry
         raw: false,
         lent: false,
         link: NODE_NULL,
+        source: NODE_NULL,
         disk: NODE_NULL,
         tag: [0; TAG_BYTES],
     };
@@ -199,7 +212,10 @@ impl ChunkEntry
     }
 
     /// Whether the chunk is lent to the committed draws ([`Self::lend`]):
-    /// evicting, compressed, raw, writing, on disk or lost after it was lent.
+    /// evicting, compressed, raw, writing, on disk or lost after it was lent,
+    /// or restoring from one of those, whose undo leaves it lent again
+    /// ([`Self::undo_restore`]). Only a lent chunk with no frame of its own
+    /// counts in the ledger's lent pages.
     #[must_use]
     pub const fn is_lent(&self) -> bool
     {
@@ -207,14 +223,17 @@ impl ChunkEntry
     }
 
     /// The head of the chunk's run list, linked through the runs' slot `next`
-    /// links: its runs while it is resident, evicting or raw, and while a raw
-    /// chunk is writing, [`NODE_NULL`] otherwise.
+    /// links: its runs while it is resident, evicting, raw or restoring, and
+    /// while a raw chunk is writing, [`NODE_NULL`] otherwise.
     #[must_use]
     pub const fn runs(&self) -> NodeIdx
     {
         match self.state
         {
-            ChunkState::Resident | ChunkState::Evicting | ChunkState::Raw => self.link,
+            ChunkState::Resident
+            | ChunkState::Evicting
+            | ChunkState::Raw
+            | ChunkState::Restoring => self.link,
             ChunkState::Writing if self.raw => self.link,
             ChunkState::Unbacked
             | ChunkState::Writing
@@ -237,13 +256,15 @@ impl ChunkEntry
             | ChunkState::Raw
             | ChunkState::Writing
             | ChunkState::OnDisk
-            | ChunkState::Lost => None,
+            | ChunkState::Lost
+            | ChunkState::Restoring => None,
         }
     }
 
     /// The store handle of the chunk's compressed pages, while it is
-    /// compressed, or writing after it was compressed: the head of its
-    /// store-run list, [`NODE_NULL`] for the empty stream.
+    /// compressed, or writing after it was compressed, or restoring from the
+    /// store: the head of its store-run list, [`NODE_NULL`] for the empty
+    /// stream.
     #[must_use]
     pub const fn store(&self) -> Option<u64>
     {
@@ -251,39 +272,46 @@ impl ChunkEntry
         {
             ChunkState::Compressed => Some(self.link),
             ChunkState::Writing if !self.raw => Some(self.link),
+            ChunkState::Restoring if self.disk == NODE_NULL => Some(self.source),
             ChunkState::Unbacked
             | ChunkState::Resident
             | ChunkState::Evicting
             | ChunkState::Raw
             | ChunkState::Writing
             | ChunkState::OnDisk
-            | ChunkState::Lost => None,
+            | ChunkState::Lost
+            | ChunkState::Restoring => None,
         }
     }
 
-    /// The disk node of the chunk, while it is writing or on disk.
+    /// The disk node of the chunk, while it is writing or on disk, or
+    /// restoring from its swap slot.
     #[must_use]
     pub const fn disk(&self) -> Option<NodeIdx>
     {
         match self.state
         {
             ChunkState::Writing | ChunkState::OnDisk => Some(self.disk),
+            ChunkState::Restoring if self.disk != NODE_NULL => Some(self.disk),
             ChunkState::Unbacked
             | ChunkState::Resident
             | ChunkState::Evicting
             | ChunkState::Compressed
             | ChunkState::Raw
-            | ChunkState::Lost => None,
+            | ChunkState::Lost
+            | ChunkState::Restoring => None,
         }
     }
 
-    /// The tag of a raw chunk's seal, while it is writing or on disk.
+    /// The tag of a raw chunk's seal, while it is writing or on disk, or
+    /// restoring from its swap slot.
     #[must_use]
     pub const fn tag(&self) -> Option<SealTag>
     {
         match self.state
         {
             ChunkState::Writing | ChunkState::OnDisk if self.raw => Some(self.tag),
+            ChunkState::Restoring if self.raw && self.disk != NODE_NULL => Some(self.tag),
             ChunkState::Unbacked
             | ChunkState::Resident
             | ChunkState::Evicting
@@ -291,14 +319,16 @@ impl ChunkEntry
             | ChunkState::Raw
             | ChunkState::Writing
             | ChunkState::OnDisk
-            | ChunkState::Lost => None,
+            | ChunkState::Lost
+            | ChunkState::Restoring => None,
         }
     }
 
     /// Whether the chunk's pages are evicted, held raw, in the store, in a
     /// swap slot, or lost: no run maps them in the process. Its budget node
     /// stays charged for its pages, a raw chunk's through the runs it keeps
-    /// until its write ends.
+    /// until its write ends. A restoring chunk's pages are counted resident
+    /// from the restore's start, on the runs it holds.
     #[must_use]
     pub const fn is_evicted(&self) -> bool
     {
@@ -309,7 +339,10 @@ impl ChunkEntry
             | ChunkState::Writing
             | ChunkState::OnDisk
             | ChunkState::Lost => true,
-            ChunkState::Unbacked | ChunkState::Resident | ChunkState::Evicting => false,
+            ChunkState::Unbacked
+            | ChunkState::Resident
+            | ChunkState::Evicting
+            | ChunkState::Restoring => false,
         }
     }
 
@@ -386,7 +419,8 @@ impl ChunkEntry
             | ChunkState::Raw
             | ChunkState::Writing
             | ChunkState::OnDisk
-            | ChunkState::Lost => return Err(ChunkError::State),
+            | ChunkState::Lost
+            | ChunkState::Restoring => return Err(ChunkError::State),
         }
         let window = Self::window(first, pages).ok_or(ChunkError::Window)?;
         if self.backed & window != 0
@@ -424,7 +458,8 @@ impl ChunkEntry
             | ChunkState::Raw
             | ChunkState::Writing
             | ChunkState::OnDisk
-            | ChunkState::Lost => return Err(ChunkError::State),
+            | ChunkState::Lost
+            | ChunkState::Restoring => return Err(ChunkError::State),
         }
         let window = Self::window(first, pages).ok_or(ChunkError::Window)?;
         if self.backed & window != window
@@ -468,7 +503,8 @@ impl ChunkEntry
             | ChunkState::Raw
             | ChunkState::Writing
             | ChunkState::OnDisk
-            | ChunkState::Lost => Err(ChunkError::State),
+            | ChunkState::Lost
+            | ChunkState::Restoring => Err(ChunkError::State),
         }
     }
 
@@ -489,7 +525,8 @@ impl ChunkEntry
             | ChunkState::Raw
             | ChunkState::Writing
             | ChunkState::OnDisk
-            | ChunkState::Lost => Err(ChunkError::State),
+            | ChunkState::Lost
+            | ChunkState::Restoring => Err(ChunkError::State),
         }
     }
 
@@ -527,7 +564,8 @@ impl ChunkEntry
             | ChunkState::Raw
             | ChunkState::Writing
             | ChunkState::OnDisk
-            | ChunkState::Lost => Err(ChunkError::State),
+            | ChunkState::Lost
+            | ChunkState::Restoring => Err(ChunkError::State),
         }
     }
 
@@ -553,7 +591,8 @@ impl ChunkEntry
             | ChunkState::Raw
             | ChunkState::Writing
             | ChunkState::OnDisk
-            | ChunkState::Lost => Err(ChunkError::State),
+            | ChunkState::Lost
+            | ChunkState::Restoring => Err(ChunkError::State),
         }
     }
 
@@ -578,38 +617,150 @@ impl ChunkEntry
             | ChunkState::Raw
             | ChunkState::Writing
             | ChunkState::OnDisk
+            | ChunkState::Lost
+            | ChunkState::Restoring => Err(ChunkError::State),
+        }
+    }
+
+    /// A raw chunk, waiting for its slot or writing, is resident again on its
+    /// own runs, which the caller mapped back into the process. Its disk node
+    /// and tag are gone, so the caller settles a write in flight first
+    /// ([`Self::disk`]), and a lent chunk is lent no more. A chunk whose pages
+    /// are in the store or a swap slot is restored onto fresh runs instead
+    /// ([`Self::begin_restore`]).
+    ///
+    /// # Errors
+    /// [`ChunkError::State`] for a chunk in another state.
+    pub fn remap(self) -> Result<Self, ChunkError>
+    {
+        match self.state
+        {
+            ChunkState::Raw | ChunkState::Writing if self.raw => Ok(Self {
+                state: ChunkState::Resident,
+                age: 0,
+                raw: false,
+                lent: false,
+                disk: NODE_NULL,
+                tag: [0; TAG_BYTES],
+                ..self
+            }),
+            ChunkState::Unbacked
+            | ChunkState::Resident
+            | ChunkState::Evicting
+            | ChunkState::Compressed
+            | ChunkState::Raw
+            | ChunkState::Writing
+            | ChunkState::OnDisk
+            | ChunkState::Lost
+            | ChunkState::Restoring => Err(ChunkError::State),
+        }
+    }
+
+    /// A compressed chunk, writing or not, or an on-disk chunk, starts its
+    /// restore onto the fresh runs from `runs`, with the same mask: the runs
+    /// are its run list, and its source stays on the entry until the restore
+    /// completes ([`Self::complete_restore`]) or is undone
+    /// ([`Self::undo_restore`]): the store handle of a compressed chunk, or
+    /// the disk node and tag of an on-disk one. A writing chunk's write is
+    /// over for the chunk, so the caller cancels it first and its disk node
+    /// leaves the entry. A raw chunk, writing or not, holds its own runs and
+    /// is mapped back instead ([`Self::restore`]).
+    ///
+    /// # Errors
+    /// [`ChunkError::State`] for a chunk in another state, or a raw one.
+    pub fn begin_restore(self, runs: NodeIdx) -> Result<Self, ChunkError>
+    {
+        match self.state
+        {
+            ChunkState::Compressed | ChunkState::Writing if !self.raw => Ok(Self {
+                state: ChunkState::Restoring,
+                age: 0,
+                link: runs,
+                source: self.link,
+                disk: NODE_NULL,
+                tag: [0; TAG_BYTES],
+                ..self
+            }),
+            ChunkState::OnDisk => Ok(Self {
+                state: ChunkState::Restoring,
+                age: 0,
+                link: runs,
+                source: NODE_NULL,
+                ..self
+            }),
+            ChunkState::Unbacked
+            | ChunkState::Resident
+            | ChunkState::Evicting
+            | ChunkState::Compressed
+            | ChunkState::Raw
+            | ChunkState::Writing
+            | ChunkState::Lost
+            | ChunkState::Restoring => Err(ChunkError::State),
+        }
+    }
+
+    /// A restoring chunk is resident on its run list: its runs are filled and
+    /// mapped into the process, and its source is gone, so the caller settles
+    /// it first ([`Self::store`], [`Self::disk`]); a lent chunk is lent no
+    /// more.
+    ///
+    /// # Errors
+    /// [`ChunkError::State`] for a chunk in another state.
+    pub fn complete_restore(self) -> Result<Self, ChunkError>
+    {
+        match self.state
+        {
+            ChunkState::Restoring => Ok(Self {
+                state: ChunkState::Resident,
+                raw: false,
+                lent: false,
+                source: NODE_NULL,
+                disk: NODE_NULL,
+                tag: [0; TAG_BYTES],
+                ..self
+            }),
+            ChunkState::Unbacked
+            | ChunkState::Resident
+            | ChunkState::Evicting
+            | ChunkState::Compressed
+            | ChunkState::Raw
+            | ChunkState::Writing
+            | ChunkState::OnDisk
             | ChunkState::Lost => Err(ChunkError::State),
         }
     }
 
-    /// A compressed, raw, writing or on-disk chunk is resident on the runs from
-    /// `runs`, with the same mask: its pages restored into fresh runs, or, for
-    /// a raw chunk not yet on disk, its own runs mapped back. Its store handle,
-    /// disk node and tag are gone, so the caller settles them first
-    /// ([`Self::store`], [`Self::disk`]), and a lent chunk is lent no more.
+    /// A restoring chunk's restore is undone: it is compressed on its store
+    /// handle again, or on disk on its disk node and tag, lent when it was,
+    /// and its run list is gone, so the caller takes its runs first
+    /// ([`Self::runs`]). A write cancelled when the restore began stays
+    /// cancelled.
     ///
     /// # Errors
     /// [`ChunkError::State`] for a chunk in another state.
-    pub fn restore(self, runs: NodeIdx) -> Result<Self, ChunkError>
+    pub fn undo_restore(self) -> Result<Self, ChunkError>
     {
         match self.state
         {
-            ChunkState::Compressed | ChunkState::Raw | ChunkState::Writing | ChunkState::OnDisk =>
-            {
-                Ok(Self {
-                    state: ChunkState::Resident,
-                    age: 0,
-                    raw: false,
-                    lent: false,
-                    link: runs,
-                    disk: NODE_NULL,
-                    tag: [0; TAG_BYTES],
-                    ..self
-                })
-            }
+            ChunkState::Restoring if self.disk == NODE_NULL => Ok(Self {
+                state: ChunkState::Compressed,
+                link: self.source,
+                source: NODE_NULL,
+                ..self
+            }),
+            ChunkState::Restoring => Ok(Self {
+                state: ChunkState::OnDisk,
+                link: NODE_NULL,
+                source: NODE_NULL,
+                ..self
+            }),
             ChunkState::Unbacked
             | ChunkState::Resident
             | ChunkState::Evicting
+            | ChunkState::Compressed
+            | ChunkState::Raw
+            | ChunkState::Writing
+            | ChunkState::OnDisk
             | ChunkState::Lost => Err(ChunkError::State),
         }
     }
@@ -660,7 +811,8 @@ impl ChunkEntry
             | ChunkState::Compressed
             | ChunkState::Raw
             | ChunkState::OnDisk
-            | ChunkState::Lost => Err(ChunkError::State),
+            | ChunkState::Lost
+            | ChunkState::Restoring => Err(ChunkError::State),
         }
     }
 
@@ -692,7 +844,8 @@ impl ChunkEntry
             | ChunkState::Compressed
             | ChunkState::Raw
             | ChunkState::OnDisk
-            | ChunkState::Lost => Err(ChunkError::State),
+            | ChunkState::Lost
+            | ChunkState::Restoring => Err(ChunkError::State),
         }
     }
 
@@ -720,7 +873,8 @@ impl ChunkEntry
             | ChunkState::Compressed
             | ChunkState::Raw
             | ChunkState::Writing
-            | ChunkState::Lost => Err(ChunkError::State),
+            | ChunkState::Lost
+            | ChunkState::Restoring => Err(ChunkError::State),
         }
     }
 
@@ -772,7 +926,8 @@ impl ChunkEntry
             | ChunkState::Raw
             | ChunkState::Writing
             | ChunkState::OnDisk
-            | ChunkState::Lost => self,
+            | ChunkState::Lost
+            | ChunkState::Restoring => self,
         }
     }
 
@@ -1441,6 +1596,128 @@ mod tests
         ChunkEntry::UNBACKED.back(first, pages, 7).unwrap()
     }
 
+    /// The chunk `from` restored onto the runs from `runs`: begun, then
+    /// completed.
+    fn restored(from: ChunkEntry, runs: NodeIdx) -> ChunkEntry
+    {
+        from.begin_restore(runs)
+            .and_then(ChunkEntry::complete_restore)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_restore_holds_its_runs_and_its_source_until_it_completes_or_is_undone()
+    {
+        let compressed = resident(0, 16)
+            .begin_evict(1)
+            .unwrap()
+            .finish_evict(0xABC)
+            .unwrap();
+        let writing = compressed.begin_write(0x55, None).unwrap();
+        let on_disk = writing.finish_write().unwrap();
+        let tag = [0x5A; TAG_BYTES];
+        let raw_on_disk = raw(0, 16)
+            .begin_write(0x56, Some(tag))
+            .unwrap()
+            .finish_write()
+            .unwrap();
+        // From the store: the fresh runs and the store handle together; a
+        // write in flight is over for the chunk, its disk node gone.
+        for from in [compressed, writing]
+        {
+            let r = from.begin_restore(11).unwrap();
+            assert_eq!(
+                (
+                    r.state(),
+                    r.runs(),
+                    r.store(),
+                    r.disk(),
+                    r.tag(),
+                    r.backed()
+                ),
+                (ChunkState::Restoring, 11, Some(0xABC), None, None, 0xFFFF)
+            );
+            assert!(!r.is_evicted());
+            assert_eq!(r.undo_restore(), Ok(compressed));
+            let done = r.complete_restore().unwrap();
+            assert_eq!(
+                (done.state(), done.runs(), done.store(), done.disk()),
+                (ChunkState::Resident, 11, None, None)
+            );
+        }
+        // From a swap slot: the fresh runs, the disk node and a raw chunk's
+        // tag together.
+        for (from, disk, tag) in [(on_disk, 0x55, None), (raw_on_disk, 0x56, Some(tag))]
+        {
+            let r = from.begin_restore(11).unwrap();
+            assert_eq!(
+                (r.state(), r.runs(), r.store(), r.disk(), r.tag()),
+                (ChunkState::Restoring, 11, None, Some(disk), tag)
+            );
+            assert_eq!(r.undo_restore(), Ok(from));
+            let done = r.complete_restore().unwrap();
+            assert_eq!(
+                (
+                    done.state(),
+                    done.runs(),
+                    done.disk(),
+                    done.tag(),
+                    done.is_raw()
+                ),
+                (ChunkState::Resident, 11, None, None, false)
+            );
+        }
+        // A lent chunk keeps its mark for an undo, and loses it on completion.
+        let lent = resident(0, 16)
+            .begin_evict(1)
+            .unwrap()
+            .lend()
+            .unwrap()
+            .finish_evict(0xABC)
+            .unwrap();
+        let r = lent.begin_restore(11).unwrap();
+        assert!(r.is_lent());
+        assert_eq!(r.undo_restore(), Ok(lent));
+        assert!(!r.complete_restore().unwrap().is_lent());
+        // A restoring chunk refuses every other transition, and the clock
+        // passes it over.
+        let r = compressed.begin_restore(11).unwrap();
+        assert_eq!(r.begin_restore(12), Err(ChunkError::State));
+        assert_eq!(r.back(0, 1, 1), Err(ChunkError::State));
+        assert_eq!(r.unback(0, 1, NODE_NULL), Err(ChunkError::State));
+        assert_eq!(r.begin_evict(1), Err(ChunkError::State));
+        assert_eq!(r.lend(), Err(ChunkError::State));
+        assert_eq!(r.cancel_evict(), Err(ChunkError::State));
+        assert_eq!(r.finish_evict(1), Err(ChunkError::State));
+        assert_eq!(r.finish_raw(), Err(ChunkError::State));
+        assert_eq!(r.begin_write(0x57, None), Err(ChunkError::State));
+        assert_eq!(r.finish_write(), Err(ChunkError::State));
+        assert_eq!(r.cancel_write(), Err(ChunkError::State));
+        assert_eq!(r.lose(), Err(ChunkError::State));
+        assert_eq!(r.remap(), Err(ChunkError::State));
+        assert_eq!(r.sweep(0), r);
+        assert!(!r.is_idle(0));
+        // Only a chunk whose pages are in the store or a slot begins one, and
+        // only a restoring chunk completes or undoes one.
+        let raw = raw(0, 16);
+        for e in [
+            ChunkEntry::UNBACKED,
+            resident(0, 1),
+            resident(0, 1).begin_evict(1).unwrap(),
+            raw,
+            raw.begin_write(0x58, Some(tag)).unwrap(),
+            on_disk.lose().unwrap(),
+        ]
+        {
+            assert_eq!(e.begin_restore(11), Err(ChunkError::State), "{e:?}");
+        }
+        for e in [compressed, writing, on_disk, resident(0, 1)]
+        {
+            assert_eq!(e.complete_restore(), Err(ChunkError::State), "{e:?}");
+            assert_eq!(e.undo_restore(), Err(ChunkError::State), "{e:?}");
+        }
+    }
+
     #[test]
     fn backing_makes_a_chunk_resident_and_adds_each_window_to_its_mask()
     {
@@ -1481,7 +1758,7 @@ mod tests
             (compressed.state(), compressed.runs(), compressed.store()),
             (ChunkState::Compressed, NODE_NULL, Some(0xABC))
         );
-        let back = compressed.restore(11).unwrap();
+        let back = restored(compressed, 11);
         assert_eq!(
             (back.state(), back.backed(), back.runs(), back.store()),
             (ChunkState::Resident, 0xFFFF, 11, None)
@@ -1518,7 +1795,8 @@ mod tests
         }
         for e in [unbacked, resident, evicting]
         {
-            assert_eq!(e.restore(1), Err(ChunkError::State), "{e:?}");
+            assert_eq!(e.begin_restore(1), Err(ChunkError::State), "{e:?}");
+            assert_eq!(e.remap(), Err(ChunkError::State), "{e:?}");
         }
         for e in [evicting, compressed]
         {
@@ -1997,7 +2275,7 @@ mod tests
             (None, Some(NODE_NULL))
         );
         // A later eviction of the restored chunk takes its own slot.
-        let again = compressed.restore(3).unwrap().begin_evict(0).unwrap();
+        let again = restored(compressed, 3).begin_evict(0).unwrap();
         assert_eq!(again.job(), Some(0));
     }
 
@@ -2096,7 +2374,7 @@ mod tests
         assert!(writing.is_evicted() && on_disk.is_evicted());
         for from in [writing, on_disk]
         {
-            let back = from.restore(11).unwrap();
+            let back = restored(from, 11);
             assert_eq!(
                 (back.state(), back.runs(), back.disk(), back.age()),
                 (ChunkState::Resident, 11, None, 0)
@@ -2125,7 +2403,8 @@ mod tests
             (ChunkState::Lost, 0x001C, None, None)
         );
         assert!(lost.is_evicted());
-        assert_eq!(lost.restore(1), Err(ChunkError::State));
+        assert_eq!(lost.begin_restore(1), Err(ChunkError::State));
+        assert_eq!(lost.remap(), Err(ChunkError::State));
         assert_eq!(lost.back(0, 1, 1), Err(ChunkError::State));
         assert_eq!(lost.lose(), Err(ChunkError::State));
         assert_eq!(lost.begin_write(1, None), Err(ChunkError::State));
@@ -2220,9 +2499,12 @@ mod tests
         );
         // Raw or writing, a fault maps the chunk's own runs back; on disk, its
         // pages are restored into fresh ones. Each leaves a plain resident chunk.
-        for (from, runs) in [(raw, 7), (writing, 7), (on_disk, 11)]
+        for (back, runs) in [
+            (raw.remap().unwrap(), 7),
+            (writing.remap().unwrap(), 7),
+            (restored(on_disk, 11), 11),
+        ]
         {
-            let back = from.restore(runs).unwrap();
             assert_eq!(
                 (back.state(), back.backed(), back.runs(), back.age()),
                 (ChunkState::Resident, 0xFFFF, runs, 0)

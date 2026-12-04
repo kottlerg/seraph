@@ -278,9 +278,10 @@ pub const DONATE_MEMORY_CAPS: u64 = 5;
 ///   reply, which crashd's hold reads to re-ask a held commit overrun.
 /// * `data[23]` — `cached_bytes`: the part of `data[3]` the receive
 ///   threads' caches of free demand-chunk runs hold.
-/// * `data[24]`, `data[25]` — the takes of memmgr's ledger lock that
-///   found it held, and their spin iterations; `data[26]`, `data[27]` the
-///   same for its per-process stripe locks. Counts that only move up.
+/// * `data[24]`, `data[25]` — the exclusive takes of memmgr's ledger lock
+///   that found it held, or held shared, and their spin iterations;
+///   `data[26]`, `data[27]` the same for its per-process stripe locks.
+///   Counts that only move up.
 /// * `data[28]`, `data[29]` — the restores of evicted chunks memmgr made
 ///   for a fault or a `SWAP_RESTORE`, and the microseconds those restores
 ///   held its ledger lock (their sections only). Counts that only move up.
@@ -290,12 +291,17 @@ pub const DONATE_MEMORY_CAPS: u64 = 5;
 ///   committed draws leave was short of `data[6]`. The growth floor
 ///   (`data[11]`) counts them; the committed draws' floor (`data[16]`) does
 ///   not, and their restores are committed draws.
-/// * `data[31]` to `data[42]` — the holds of memmgr's ledger lock by kind,
-///   three words each: the kind's holds, the holds of them memmgr timed (one
-///   in 16, picked at random), and the ticks of the holder's cycle counter
-///   the timed holds lasted; the kinds are a demand fault's holds until its
-///   map, its hold after it, a cache refill's holds, and every other hold.
-///   Counts that only move up.
+/// * `data[31]` to `data[42]` — the exclusive holds of memmgr's ledger
+///   lock by kind, three words each: the kind's holds, the holds of them
+///   memmgr timed (one in 16, picked at random), and the ticks of the
+///   holder's cycle counter the timed holds lasted; the kinds are a demand
+///   fault's holds until its map, its hold after it, a cache refill's holds,
+///   and every other hold. Counts that only move up.
+/// * `data[43]` to `data[48]` — the shared holds of memmgr's ledger lock by
+///   kind, three words each as above: a demand fault's shared hold until its
+///   map, and its shared hold after it. `data[49]`, `data[50]` — the shared
+///   takes that found an exclusive take served or holding the lock, and their
+///   spin iterations. Counts that only move up.
 ///
 /// The pages in no account are `data[2]` less `data[3]`, `data[4]`,
 /// `data[9]`, `data[20]` and `data[21]`. memmgr keeps each page it owns
@@ -304,7 +310,7 @@ pub const DONATE_MEMORY_CAPS: u64 = 5;
 /// The all-RAM-accounted identity is `data[0] == data[1] + data[2]`: every
 /// page of RAM is either fixed kernel reserve or in memmgr's pool, with no
 /// invisible residue. A nonzero `data[0] - data[1] - data[2]` is leaked
-/// "dark" memory. `data[3]` to `data[42]` are appended fields — readers
+/// "dark" memory. `data[3]` to `data[50]` are appended fields — readers
 /// needing only the identity may ignore them.
 pub const QUERY_POOL_STATUS: u64 = 6;
 /// Register a demand-paged anonymous region for the calling process.

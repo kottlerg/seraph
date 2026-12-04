@@ -147,20 +147,24 @@ elapsed microseconds of a timed window, over every one; and `faults_per_s=`, `wi
 `window_us=` in chunks per second, the rate whose ratio between 8 CPUs and 1 judges memmgr's fault
 path's scaling. The line at one CPU gates like every other; the lines at more report. After each
 result line ubench logs `fault_rate locks: procs=<k> cpus=<n>` with `ledger_contended=`,
-`ledger_spins=`, `stripe_contended=` and `stripe_spins=`: how much memmgr's lock-wait counts grew
-over the timed windows, summed, each window's growth read from two `QUERY_POOL_STATUS` replies
-(`data[24]` to `data[27]`, [memmgr IPC Interface § Label
-6](../memmgr/docs/ipc-interface.md#label-6-query_pool_status)) taken outside its counter reads,
-while every process waits. They count lock takes, not faults: `ledger_contended=` the takes of the
-ledger lock that found it held and `ledger_spins=` the spin iterations they made until it served
-them, `stripe_contended=` and `stripe_spins=` the same of the per-process stripe locks ([memmgr
-Memory Pool § Concurrency](../memmgr/docs/memory-pool.md#concurrency)). A fault takes the ledger
-lock in at least two sections, a cache refill after its reply takes it again, and the counts also
-hold the takes of every other request memmgr served in those windows, so `ledger_contended=` can
-exceed the faults the windows served, `window_ops=` times 16. After the locks line ubench logs one
+`ledger_spins=`, `stripe_contended=`, `stripe_spins=`, `shared_contended=` and `shared_spins=`:
+how much memmgr's lock-wait counts grew over the timed windows, summed, each window's growth read
+from two `QUERY_POOL_STATUS` replies (`data[24]` to `data[27]`, `data[49]` and `data[50]`,
+[memmgr IPC Interface § Label 6](../memmgr/docs/ipc-interface.md#label-6-query_pool_status)) taken
+outside its counter reads, while every process waits. They count lock takes, not faults:
+`ledger_contended=` the exclusive takes of the ledger lock that found it held, or held shared, and
+`ledger_spins=` the spin iterations they made until it served them, `stripe_contended=` and
+`stripe_spins=` the same of the per-process stripe locks, and `shared_contended=` and
+`shared_spins=` the same of the ledger lock's shared takes, which wait for an exclusive hold
+([memmgr Memory Pool § Concurrency](../memmgr/docs/memory-pool.md#concurrency)). A fault takes the
+ledger lock in at least two sections, shared for the common fault and exclusive for any other, a
+cache refill after its reply takes it again, and the counts also hold the takes of every other
+request memmgr served in those windows, so `ledger_contended=` can exceed the faults the windows
+served, `window_ops=` times 16. After the locks line ubench logs one
 `fault_rate holds: procs=<k> cpus=<n> kind=<kind>` line for each kind of hold of memmgr's ledger
-lock, in the order `fault_take`, `fault_end`, `refill` and `other`, which `data[31]` to `data[42]`
-define ([memmgr IPC Interface § Label
+lock, in the order `fault_take`, `fault_end`, `refill` and `other`, its exclusive holds, which
+`data[31]` to `data[42]` define, then `fault_take_shared` and `fault_end_shared`, a fault's
+shared holds, which `data[43]` to `data[48]` define ([memmgr IPC Interface § Label
 6](../memmgr/docs/ipc-interface.md#label-6-query_pool_status)), read with the lock waits: `holds=`,
 how much the kind's holds grew over the timed windows, summed; `timed=`, how much the holds memmgr
 timed grew, one in 16 picked at random; `held_us=`, the microseconds the kind's holds held the lock,

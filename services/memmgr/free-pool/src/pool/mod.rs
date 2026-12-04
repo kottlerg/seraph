@@ -175,8 +175,10 @@ const fn row_start(row: usize) -> usize
 /// The free pool: the physical-order list's head, the size classes' list
 /// heads and bitmaps, the running totals, and the receive threads' caches of
 /// free demand-chunk runs (`cache`). The totals are atomics, so a holder of
-/// the ledger lock shared reads them; each is written through `&mut self`
-/// only.
+/// the ledger lock shared reads them; each is written through `&mut self`,
+/// but for the pages of the cached runs, which a shared demand fault's take
+/// of a cached run lowers through `&self` by a compare-and-swap that checks
+/// the room ([`FreePool::reserve_listed`]).
 pub struct FreePool
 {
     head: NodeIdx,

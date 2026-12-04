@@ -360,6 +360,19 @@ other threads' faults and its teardown. A recorded run is reclaimed as any other
 [Reclamation](#reclamation)). The pages move from a free run to the process, so `pool_total` is
 unchanged.
 
+The common fault holds G shared for both sections ([Concurrency](#concurrency)): a fault at
+`NORMAL` on an unbacked chunk of `DEMAND_CHUNK_PAGES` pages of an uncommitted region, which the
+first run of the faulting thread's cache backs whole and whose missing path nodes its slot cache
+holds. Its first section admits the chunk's charge all or nothing, takes the cache's first run, and
+records it on the chunk, the run's own cache slot becoming its frame record, so the record takes no
+slot of the arena's free list; the limit events of the process's chain are sent there. Its second
+unpins the chunk and reads whether the turn's tail has work to do ([Receive loop](#receive-loop)).
+A fault that is not the common one, or whose admission a max or the growth floor refuses, goes to an
+exclusive hold with nothing changed, so every decline, clamp and fault-around above is the exclusive
+path's. A committed region's fault stays exclusive: its draw takes from `promised` and the free
+pages together and can evict. A zero or a map that fails takes G exclusively, funds the map and maps
+again as above, or takes the run back and serves the fault again under that hold.
+
 ---
 
 ## Chunk table
@@ -498,13 +511,15 @@ carved from its own pool:
 - Each receive thread holds a cache of at most `SLOT_CACHE_SLOTS` (8) free slots outside the
   reserve (`free_pool::SlotCache`), from which its demand faults take the slots of a run's record
   first, the run's frame descriptor and the missing nodes of its chunk's path ([Demand
-  faults](#demand-faults)), and the free list after. The cache is an array of slot indices in the
-  thread's own state, so a draw from it finds its slot with no read or write of any other. A cached
-  slot is off the free list and counts as allocated. In its turn's tail ([Receive
-  loop](#receive-loop)), a thread whose cache holds fewer than `SLOT_CACHE_MARK` (4) slots refills
-  it from the free list: at `NORMAL` the arena grows first when too few slots are free, and at any
-  other level the cache takes only the slots already free, so the pages a growth takes stay with
-  the pool. No cache is drained; together they hold at most 8 slots per receive thread.
+  faults](#demand-faults)), and the free list after. A fault served under a shared hold of G takes
+  the path's nodes from the cache alone, its frame descriptor being the run's own slot on the
+  thread's run cache, and goes to an exclusive hold when the cache holds too few. The cache is an
+  array of slot indices in the thread's own state, so a draw from it finds its slot with no read or
+  write of any other. A cached slot is off the free list and counts as allocated. In its turn's tail
+  ([Receive loop](#receive-loop)), a thread whose cache holds fewer than `SLOT_CACHE_MARK` (4) slots
+  refills it from the free list: at `NORMAL` the arena grows first when too few slots are free, and
+  at any other level the cache takes only the slots already free, so the pages a growth takes stay
+  with the pool. No cache is drained; together they hold at most 8 slots per receive thread.
 - The last `ARENA_RETURN_RESERVE` (1) free slot is held back from every
   allocation except a last-resort return of a run to the pool (above), so
   every other allocation sees the arena as full while that slot is still free,
@@ -568,7 +583,8 @@ memmgr serves on one receive thread per CPU (§ Receive threads), and every thre
 bookkeeping: the ledger (the arena, the free pool, the deferred list, the process index and every
 record), and the state beside it, the eviction and disk-tier state, the pressure level and the draw
 room. All of it sits behind one ledger lock, G, a reader-writer spin lock that spins without
-yielding (`free_pool::lock::SpinRwLock`), and memmgr takes it exclusively alone (below). A thread
+yielding (`free_pool::lock::SpinRwLock`): memmgr takes it shared for the common demand fault and
+exclusively for everything else (below). A thread
 takes G for its turn's work and releases it only around a send (a reply sent alone, and the receive
 that ends the turn, § Receive loop), a demand fault's write and map of its run and the unmap that
 takes a run back (§ Demand faults), a restore's fill and map of an evicted chunk's runs, for a
@@ -589,9 +605,12 @@ read in sequentially consistent order, so either the shared taker sees the flag 
 taker sees the mark, and no shared hold overlaps an exclusive one; a test runs every interleaving
 of the two protocols to check it. An exclusive take reads each installed slot, and a shared take
 writes only its own. The slots are installed once, under an exclusive hold, so every exclusive
-taker served after the install reads them, and a shared take before it panics; memmgr installs none
-and takes no shared hold, so each of its takes costs the ticket and the flag's two stores.
-A thread that holds G in either mode takes it again in neither.
+taker served after the install reads them, and a shared take before it panics. memmgr installs one
+for each CPU, up to `READER_SLOTS` (128), before its first hold, and each receive thread marks its
+own CPU's; on a machine of more CPUs threads share a slot, contending only on its line. An exclusive
+take costs the ticket, the flag's two stores and a read of each installed slot; a shared take costs
+a write of its own slot's line and a read of the flag. A thread that holds G in either mode takes it
+again in neither.
 
 Per-process exclusion is a stripe: one of `STRIPES` (256) ticket locks
 (`free_pool::lock::Stripes`), picked by a mix of the key of the process a request acts for
@@ -611,19 +630,34 @@ Read-back). A thread takes a stripe only at its turn's start and at that switch,
 released and drops the stripe held before it takes the next (`switch_stripe`), so the order holds
 by construction.
 
-The ledger state a holder of G shared may read is atomic, each value written by an exclusive holder
-alone, through `&mut`, so the compiler rejects a write from a shared one: the free pool's totals,
-the pages promised to committed regions, the pages of the frame records, and each budget node's
-counters (its own and its subtree's charged pages and its subtree's evictable resident pages). The
-counters lie in a slot of their own (`free_pool::BudgetCells`, `Node::Cells`) beside the node's,
-whose max, flags and links stay plain, and are reached in place as atomics, never by a copy of
-the whole slot. A section's own state, the chain its limit check reads and whether its deferred
-recheck has run, is the exclusive holder's (`free_pool::SectionState`), kept in the ledger and
-written through `&mut` alone; a shared hold has none.
+memmgr holds G shared for one path alone, the common demand fault (§ Demand faults), and
+exclusively for everything else. A shared holder reads any ledger state and writes two kinds of it.
+The first is atomics: each budget node's counters (its own and its subtree's charged pages and its
+subtree's evictable resident pages), the free pool's cached pages and the part of them on a cache,
+and the pages of the frame records. The counters lie in a slot of their own
+(`free_pool::BudgetCells`, `Node::Cells`) beside the node's, whose max, flags and links stay plain,
+and are reached in place as atomics, never by a copy of the whole slot. The second is slots no other
+thread reaches meanwhile: those of the holder's own slot cache and run cache, and the region node,
+chunk table and run lists of the process whose stripe it holds. Every other write goes through
+`&mut`, so the compiler rejects it from a shared holder, and the slot writes go through one unsafe
+entry (`free_pool::Arena::owned`) whose contract names those slots. A shared fault's admission is
+all or nothing: its charge raises each node of the chain by a compare-and-swap that checks the
+node's max, and its run's pages leave the selectable pages by one that checks the growth floor; a
+refusal of either takes back what was raised and sends the fault to an exclusive hold. A node's max
+and the totals the floor reads change only under an exclusive hold, so shared faults admitted at
+once never pass a max or the floor together. A host model runs every interleaving of shared
+admissions with exclusive sections between them and catches a rollback that skips a node and a check
+made apart from its write, a Kani proof shows that a reservation raises the whole chain within each
+max or changes nothing, and a host test runs eight threads' shared faults beside a thread whose
+exclusive sections move the maxes and drain the caches. A section's own state, the chain its limit
+check reads and whether its deferred recheck has run, is the exclusive holder's
+(`free_pool::SectionState`), kept in the ledger and written through `&mut` alone; a shared hold has
+none.
 
 The values memmgr reads outside a G section are set before the receive threads start and only read
 after (its own address space cap, the bootstrap init handed it), or are atomics written only under
-G (`pool_total`, the pressure level, the draw room open, a limit event pending). The eviction and
+an exclusive hold of G (`pool_total`, the pressure level, the draw room open, a limit event
+pending). The eviction and
 disk-tier state is reached through `free_pool::lock::Claim`, which checks that one holder reaches
 it at a time instead of making it so.
 
@@ -635,8 +669,10 @@ the receive threads.
 A fault holds G for its bookkeeping alone (§ Demand faults): the admission, the selection of its
 run, from the faulting thread's cache for a whole chunk (§ Per-CPU caches), and the run's record,
 in slots from the faulting thread's slot cache first (§ Metadata Arena), and charge in one section,
-and the record's completion or undo in the next. Each thread draws from and refills only its own
-slot cache, which no other thread reaches. The run's zeroing or copy
+and the record's completion or undo in the next. The common demand fault holds G shared for both
+(§ Demand faults), so the faults of different processes record their runs at once; any other takes
+G exclusively. Each thread draws from and refills only its own slot cache, which no other thread
+reaches. The run's zeroing or copy
 and its map into the client, the kernel calls that are most of a fault's cost, run with G released,
 under the faulting process's stripe alone, the chunk pinned against eviction. `MAKE_PRIVATE` and
 `FILL_REGION` write and map their runs under G. A restore of an evicted chunk, for a fault, a
@@ -648,15 +684,18 @@ and its process's stripe keeps that process's other requests off it. A remap of 
 chunk, which maps the chunk's own runs back and fills nothing, holds G whole. `QUERY_POOL_STATUS`
 reports the contended takes of G and of the stripes and the spins they cost, and the restores and
 the time they held G, in `data[24]` to `data[29]` ([ipc-interface.md](ipc-interface.md) § Label 6),
-so a measurement shows what each lock costs. It reports every hold of G by kind too, in `data[31]`
-to `data[42]`: a fault's holds until its map, its hold after it, a cache refill's holds, and every
-other hold, each kind's count, and of a sample of them, one hold in 16 picked at random as it is
+so a measurement shows what each lock costs. It reports every exclusive hold of G by kind too, in
+`data[31]` to `data[42]`: a fault's holds until its map, its hold after it, a cache refill's holds,
+and every other hold, and a fault's shared holds, until its map and after it, in `data[43]` to
+`data[48]`, with the shared takes that waited and their spins in `data[49]` and `data[50]`; each
+kind's count, and of a sample of them, one hold in 16 picked at random as it is
 taken, the count and the ticks of the holder's cycle counter they lasted, so a measurement shows
 which sections of the fault path hold G and for how long. Timing one hold in 16 costs the path a
 sixteenth of what timing each would: the two counter reads fall inside the hold, and at many CPUs
-G's holds are the path's serial part. Only a holder that excludes every other counts a hold, so
-the counts are written by one holder at a time and add no shared write that concurrent holders
-would contend for.
+G's holds are the path's serial part. Only a holder that excludes every other counts an exclusive
+hold, and each receive thread counts its shared holds in counters of its own reader slot, alone on
+their cache line, so the counts are written by one holder at a time and add no write that
+concurrent holders would contend for.
 
 ---
 
@@ -707,7 +746,10 @@ without one, and its faults take every run from the pool.
   none is admitted against the run of a refill in flight (Free, above).
 
 Each thread pops from and refills only its own cache; any thread drains them all. Every step is
-made under G but a refill's split, which runs with G released on a run no other thread reaches.
+made under an exclusive hold of G but a refill's split, which runs with G released on a run no other
+thread reaches, and a shared fault's pop, made under a shared hold, which takes its run's pages out
+of the selectable pages by one compare-and-swap that checks the growth floor
+([Concurrency](#concurrency)); no refill, drain or selection runs while a shared hold stands.
 
 ---
 
@@ -768,6 +810,10 @@ one receive's return to the next receive, in this order:
 
 1. **The request.** The thread takes the request's stripe, then G (§ Concurrency). The handler
    applies the request and sets the reply, or a request that took no effect sets its refusal. A
+   demand fault takes G shared first (§ Demand faults); when that serves it, the turn runs steps 2
+   to 6 only when a check read under its shared hold finds work (those below, with any slot cache
+   below its mark and any level off `NORMAL` counted as work), its reply then sent alone first and
+   G taken exclusively for them, and otherwise goes to step 7 holding no G. A
    fault releases G for its run's write and map (§ Demand faults), a restore of an evicted chunk,
    for a fault, a `MAKE_RESIDENT` or a `SWAP_RESTORE`, for its runs' fill and map (§ Eviction,
    States), and a `SWAP_RESTORE` for its move to the chunk's process's stripe and its open of the
@@ -798,8 +844,9 @@ its run (§ Demand faults), for a restore's fill and map of an evicted chunk's r
 States), for a `SWAP_RESTORE`'s move to the chunk's process's stripe and its open of the slot's
 bytes (§ Disk tier, Read-back), or for a cache refill's split (§ Per-CPU caches). The limit event of
 each node a section's charges marked is sent at the end of that section, before G is released (§
-Distribution policy), so a charge's event goes out before another thread's section can run. A failed
-selection rechecks the deferred list at most once per section (§ Reclamation).
+Distribution policy), so a charge's event goes out before another thread's section can run. A
+shared hold is no section: a fault served under one sends its chain's limit events under it. A
+failed selection rechecks the deferred list at most once per section (§ Reclamation).
 
 **Work in front of a reply.** Each of steps 2 to 6 first checks whether it has work to do, and a
 step that has sends the reply alone (`SYS_IPC_REPLY`) before doing it, with G released for the send

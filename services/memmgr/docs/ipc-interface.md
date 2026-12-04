@@ -620,25 +620,33 @@ universal — returns aggregate counts only, no caps and no state change.
 | data[21] | `held_bytes` — subset of `pool_total_bytes` the frame records of processes and memory objects hold, each charged to a budget node: grants and page-table donations, the runs backing regions, a copy a make-private drew, and an object's frames; a run on the deferred list or in the store is not counted ([`memory-pool.md`](memory-pool.md#per-process-tracking) § Per-Process Tracking) |
 | data[22] | `draw_short` — 1 while a committed draw has found too few free pages since the draw room (`data[16]`) last opened, which keeps memmgr evicting for frames until it opens again, and 0 from the turn that ends with it open; read with `data[16]` in the one reply. It is that latch alone: with it 0, memmgr may still evict while `data[3]` is below `data[8]` ([`memory-pool.md`](memory-pool.md#commit) § Commit, Overcommit) |
 | data[23] | `cached_bytes` — subset of `data[3]` the receive threads' caches hold: free runs of exactly `DEMAND_CHUNK_PAGES` pages, owned, mapped nowhere and charged to no node, a multiple of `DEMAND_CHUNK_BYTES`; drained into the free runs below `PRESSURE_NORMAL` and before a selection fails ([`memory-pool.md`](memory-pool.md#per-cpu-caches) § Per-CPU caches) |
-| data[24] | `ledger_contended` — the takes of memmgr's ledger lock that found it held, a count that only moves up, wrapping ([`memory-pool.md`](memory-pool.md#concurrency) § Concurrency) |
+| data[24] | `ledger_contended` — the exclusive takes of memmgr's ledger lock that found it held, or held shared, a count that only moves up, wrapping ([`memory-pool.md`](memory-pool.md#concurrency) § Concurrency) |
 | data[25] | `ledger_spins` — the spin iterations those takes made until the lock served them, a count that only moves up, wrapping |
 | data[26] | `stripe_contended` — the takes of a per-process stripe lock that found it held, a count that only moves up, wrapping |
 | data[27] | `stripe_spins` — the spin iterations those takes made, a count that only moves up, wrapping |
 | data[28] | `restores` — the times memmgr made an evicted chunk resident for a fault or a `SWAP_RESTORE`, a count that only moves up, wrapping ([`memory-pool.md`](memory-pool.md#concurrency) § Concurrency) |
 | data[29] | `restore_held_us` — the microseconds those restores held the ledger lock: a restore's sections that admit it, select and record its runs, and complete or undo it, its fill and map running with the lock released, and a remap's whole; a sum that only moves up, wrapping |
 | data[30] | `lent_swapped_bytes` — the part of `data[10]` in the chunks of uncommitted regions lent to the committed draws: evicted for a committed draw that found too few free pages while the restore headroom the committed draws leave was short of `data[6]`; `data[11]` counts them and `data[16]`'s floor does not, and a lent chunk's restore is a committed draw ([`memory-pool.md`](memory-pool.md#eviction) § Eviction, Lent chunks) |
-| data[31] | `fault_take_holds` — the holds of memmgr's ledger lock by a demand fault until its map: the selection and record of its run, the funding of its map, an undo, and the one hold of a fault that maps nothing, with its turn's tail; a count that only moves up, wrapping ([`memory-pool.md`](memory-pool.md#concurrency) § Concurrency) |
+| data[31] | `fault_take_holds` — the exclusive holds of memmgr's ledger lock by a demand fault until its map: the selection and record of its run, the funding of its map, an undo, and the one hold of a fault that maps nothing, with its turn's tail; a count that only moves up, wrapping ([`memory-pool.md`](memory-pool.md#concurrency) § Concurrency) |
 | data[32] | `fault_take_timed` — the holds of `data[31]` that memmgr timed: one hold in 16 on average, picked at random as it is taken; a count that only moves up, wrapping |
 | data[33] | `fault_take_timed_ticks` — the ticks the holds of `data[32]` lasted, a sum that only moves up, wrapping: ticks of the cycle counter of the CPU that held the lock (`rdtsc` on x86-64, `cycle` on RISC-V), each hold taken and released on one CPU, which a reader converts at a rate it measures; `data[33]` / `data[32]` is the mean hold, and that mean times `data[31]` the time the kind held the lock |
-| data[34] | `fault_end_holds` — the holds by a demand fault after its map: the unpin of its chunk and its turn's tail; a count that only moves up, wrapping |
+| data[34] | `fault_end_holds` — the exclusive holds by a demand fault after its map: the unpin of its chunk and its turn's tail; a count that only moves up, wrapping |
 | data[35] | `fault_end_timed` — the holds of `data[34]` that memmgr timed, as `data[32]` |
 | data[36] | `fault_end_timed_ticks` — the ticks those timed holds lasted, as `data[33]` |
 | data[37] | `refill_holds` — the holds by a cache refill, from its reply's send to its end ([`memory-pool.md`](memory-pool.md#per-cpu-caches) § Per-CPU caches); a count that only moves up, wrapping |
 | data[38] | `refill_timed` — the holds of `data[37]` that memmgr timed, as `data[32]` |
 | data[39] | `refill_timed_ticks` — the ticks those timed holds lasted, as `data[33]` |
-| data[40] | `other_holds` — every other hold of the ledger lock; a count that only moves up, wrapping |
+| data[40] | `other_holds` — every other exclusive hold of the ledger lock; a count that only moves up, wrapping |
 | data[41] | `other_timed` — the holds of `data[40]` that memmgr timed, as `data[32]` |
 | data[42] | `other_timed_ticks` — the ticks those timed holds lasted, as `data[33]` |
+| data[43] | `fault_take_shared_holds` — the shared holds of the ledger lock by a demand fault until its map: the record of its run, from its thread's cache, and its charge; a count that only moves up, wrapping ([`memory-pool.md`](memory-pool.md#concurrency) § Concurrency) |
+| data[44] | `fault_take_shared_timed` — the holds of `data[43]` that memmgr timed, as `data[32]` |
+| data[45] | `fault_take_shared_timed_ticks` — the ticks those timed holds lasted, as `data[33]` |
+| data[46] | `fault_end_shared_holds` — the shared holds by a demand fault after its map: the unpin of its chunk and the read of its turn's tail for work; a count that only moves up, wrapping |
+| data[47] | `fault_end_shared_timed` — the holds of `data[46]` that memmgr timed, as `data[32]` |
+| data[48] | `fault_end_shared_timed_ticks` — the ticks those timed holds lasted, as `data[33]` |
+| data[49] | `shared_contended` — the shared takes of the ledger lock that found an exclusive take served or holding it, a count that only moves up, wrapping |
+| data[50] | `shared_spins` — the spin iterations those takes made until the exclusive hold ended, a count that only moves up, wrapping |
 
 The all-RAM-accounted identity is `data[0] == data[1] + data[2]`: every page
 is either fixed kernel reserve or in memmgr's pool. `pool_total` counts owned
@@ -702,13 +710,13 @@ zero) has found pages memmgr lost. Each of the five accounts is kept as a
 running sum, so the reply costs no walk.
 `cached_bytes` (`data[23]`) is part of `data[3]`, so no identity above moves
 when a free run enters or leaves a cache. `data[24]` to `data[29]`, and
-`data[31]` to `data[42]`, measure memmgr's locks: a reader takes two
+`data[31]` to `data[50]`, measure memmgr's locks: a reader takes two
 replies around a workload and reads the differences, the lock waits against
 the faults served, and the restores' hold and the holds of each kind against
 the time elapsed. memmgr times a sample of the holds, not each, so that the
 timing costs the holds a sixteenth of what timing every one would; the
 sample's mean hold stands for the kind's.
-`data[3]` to `data[42]` are appended after the identity terms;
+`data[3]` to `data[50]` are appended after the identity terms;
 readers needing only the identity may ignore them.
 
 ### Label 7: `REGISTER_REGION`

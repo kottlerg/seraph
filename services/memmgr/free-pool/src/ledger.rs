@@ -3718,6 +3718,15 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         path.saturating_add(1)
     }
 
+    /// The slots of [`Ledger::back_slots`] that `cache` does not hold: those a
+    /// record from it ([`Ledger::back_chunk_pinned`]) still takes from the
+    /// free list.
+    #[must_use]
+    pub fn back_slots_beyond(&self, reg: NodeIdx, page_base: u64, cache: &SlotCache) -> u64
+    {
+        self.back_slots(reg, page_base).saturating_sub(cache.len())
+    }
+
     /// Record `frame`, a run memmgr mapped at `frame.va` in region `reg` of
     /// `rec`, on the run list of the chunk holding it, mark its pages backed in
     /// the chunk's entry ([`ChunkEntry::back`]), and charge it to the budget
@@ -6434,6 +6443,35 @@ mod tests
         );
         assert_eq!(l.chunk_at(reg, far), before);
         assert_eq!(l.arena.free_count(), free);
+    }
+
+    #[test]
+    fn a_retry_after_an_undo_takes_from_the_free_list_what_the_cache_gave()
+    {
+        let (mut l, _, rec, reg) = backed_ledger();
+        let va = BASE + 40 * CHUNK;
+        let need = l.back_slots(reg, va);
+        assert!(need > 1);
+        // A cache holding exactly the record's slots.
+        let mut slots = SlotCache::EMPTY;
+        l.arena.fill_cache(&mut slots);
+        while slots.len() > need
+        {
+            l.arena.take(&mut slots, Node::Free, NODE_NULL).unwrap();
+        }
+        assert_eq!(l.back_slots_beyond(reg, va, &slots), 0);
+        let run = frame(8, 16, 0x8_0000, va);
+        l.back_chunk_pinned(rec, reg, run, &mut slots).unwrap();
+        assert!(slots.is_empty());
+        // The run is not mapped: its record is undone, its descriptor freed
+        // to the free list, and its chunk's path kept. The retry's record
+        // takes a descriptor the empty cache no longer holds.
+        l.unback_chunk(rec, reg, run).unwrap();
+        assert_eq!(l.back_slots(reg, va), 1);
+        assert_eq!(l.back_slots_beyond(reg, va, &slots), 1);
+        let retry = frame(8, 8, 0x8_0000, va);
+        l.back_chunk_pinned(rec, reg, retry, &mut slots).unwrap();
+        assert!(l.chunk_at(reg, va).pinned());
     }
 
     #[test]

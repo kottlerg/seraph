@@ -3484,8 +3484,7 @@ fn handle_fault(held: &mut Held, req: &IpcMessage, answer: &mut Answer)
     // a fragmented pool, the largest free run, mapped over the part of the
     // span around the faulting page (services/memmgr/docs/memory-pool.md
     // § Demand faults).
-    let cached = answer.slots.len();
-    let found = fault_target(l, rec, reg, &region, page_base, aspace_cap, cached);
+    let found = fault_target(l, rec, reg, &region, page_base, aspace_cap, &answer.slots);
     let (mut target, span_pages) = match found
     {
         Ok(Some(found)) => found,
@@ -3520,9 +3519,9 @@ fn handle_fault(held: &mut Held, req: &IpcMessage, answer: &mut Answer)
 /// its span: the part of the page's chunk around it that no earlier run
 /// backs, read from the chunk's entry in the region's chunk table, once the
 /// arena slots recording a run there takes (its descriptor, and the chunk's
-/// path in the table) are secured: `cached` of them in the faulting
-/// thread's slot cache, which the record draws first
-/// (`free_pool::Ledger::back_chunk_pinned`), the rest free in the arena.
+/// path in the table) are secured: those `slots`, the faulting thread's
+/// slot cache, holds, which the record draws first
+/// (`free_pool::Ledger::back_chunk_pinned`), and the rest free in the arena.
 /// `None` when the page itself is backed.
 /// Shared by a fault ([`handle_fault`]) and `MAKE_RESIDENT`'s read of an
 /// attachment ([`resident_origin`]).
@@ -3536,7 +3535,7 @@ fn fault_target(
     region: &DemandRegion,
     page_base: u64,
     aspace_cap: u64,
-    cached: u64,
+    slots: &SlotCache,
 ) -> Result<Option<(FaultTarget, u32)>, (FaultDecline, u64)>
 {
     let (chunk_base, chunk_pages) = chunk_for(region, page_base);
@@ -3551,7 +3550,7 @@ fn fault_target(
     let span_start = chunk_base.saturating_add(u64::from(first).saturating_mul(PAGE_SIZE));
     let span_end = chunk_base.saturating_add(u64::from(end).saturating_mul(PAGE_SIZE));
     // The slots the thread's cache holds count toward the record's.
-    let need = l.back_slots(reg, page_base).saturating_sub(cached);
+    let need = l.back_slots_beyond(reg, page_base, slots);
     let committed = l.is_committed(reg).then_some(reg);
     if !ensure_committed_slots(l, need, committed)
     {
@@ -3593,7 +3592,15 @@ fn resident_origin(
 {
     let page_base = va & !(PAGE_SIZE - 1);
     let past = page_base.saturating_add(PAGE_SIZE);
-    let Some((target, _)) = fault_target(l, rec, reg, region, page_base, aspace_cap, 0)?
+    let Some((target, _)) = fault_target(
+        l,
+        rec,
+        reg,
+        region,
+        page_base,
+        aspace_cap,
+        &SlotCache::EMPTY,
+    )?
     else
     {
         return Ok((past, false));
@@ -3617,7 +3624,8 @@ struct FaultTarget
     /// The faulting page.
     page_base: u64,
     /// The arena slots recording the run takes beyond those the faulting
-    /// thread's slot cache holds, kept free through a page-table top-up.
+    /// thread's slot cache held when the fault was found, kept free through a
+    /// page-table top-up.
     held: u64,
     /// The region's slot when it is committed: its commitment carries the
     /// run's charge, its page-table reservation the donations the map needs,
@@ -3774,7 +3782,11 @@ fn take_fault_run(
         region_id: NO_REGION_ID,
         charge: NODE_NULL,
     };
-    if !ensure_committed_slots(l, target.held, target.committed)
+    // The record's slots beyond those the cache holds now: a retry after an
+    // undo finds the chunk's path made, and the cache drawn on by the try
+    // before, whose descriptor went to the free list.
+    let need = l.back_slots_beyond(reg, target.page_base, slots);
+    if !ensure_committed_slots(l, need, target.committed)
         || l.back_chunk_pinned(target.rec, reg, frame, slots).is_err()
     {
         insert_run(
@@ -6813,9 +6825,13 @@ fn refill_slots(held: &mut Held, answer: &mut Answer)
     if held.arena.available() < want && current_pressure() == PressureLevel::Normal
     {
         answer.flush(held);
-        // A failed growth leaves the slots already free, which the cache
-        // still takes.
-        let _ = ensure_slots(held, want);
+        // The flush released G: another thread may have moved the level off
+        // NORMAL since. A failed growth leaves the slots already free, which
+        // the cache still takes.
+        if current_pressure() == PressureLevel::Normal
+        {
+            let _ = ensure_slots(held, want);
+        }
     }
     held.arena.fill_cache(&mut answer.slots);
 }

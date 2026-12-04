@@ -16,7 +16,9 @@
 //! reads the object's pages from memmgr's own read-only view of it
 //! ([`free_pool::MemObject::runs`]), which stays mapped while the turn runs.
 
-use free_pool::{FILL_CHUNKS, FillChunk, FillPath, NodeIdx, chunk_for, fill_chunks, fill_path};
+use free_pool::{
+    FILL_CHUNKS, FillChunk, FillPath, NodeIdx, SlotCache, chunk_for, fill_chunks, fill_path,
+};
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels};
 use syscall_abi::{MSG_CAP_SLOTS_MAX, PAGE_SIZE};
 
@@ -337,7 +339,8 @@ fn fill_run(
     while at < end
     {
         let Some((mut target, _)) =
-            fault_target(l, rec, f.reg, &f.region, at, aspace_cap, 0).map_err(decline_label)?
+            fault_target(l, rec, f.reg, &f.region, at, aspace_cap, &SlotCache::EMPTY)
+                .map_err(decline_label)?
         else
         {
             // The page holds data already, from a fault or an earlier

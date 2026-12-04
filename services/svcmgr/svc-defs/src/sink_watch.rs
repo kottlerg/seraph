@@ -225,7 +225,8 @@ pub enum KillLines
 /// - [`KillLines::Printed`] for every other: an instance with no init-logd
 ///   certain to be beside it (of kind [`Kind::Restart`], or started once an
 ///   earlier instance may have released init-logd, [`InitLogd`]), and one
-///   whose writers opened, after init-logd acknowledged its release.
+///   whose writers opened, after init-logd acknowledged its release or after
+///   its handover attempts ended with none, when init-logd still serves.
 ///
 /// Before its owner bit an instance has not begun its handover, so init-logd
 /// serves the log endpoint and is the UART's only userspace writer
@@ -257,8 +258,10 @@ pub const fn kill_lines(start: &SinkStart, reached: Reached) -> KillLines
 /// drains, since its handover may have released init-logd, and these are the
 /// last lines before a critical log sink's shutdown; the print lands beside
 /// init-logd's last lines only when init-logd still serves: when the hang
-/// lies inside the handover, or when an earlier instance reached its owner
-/// step and died before init-logd acknowledged its release ([`InitLogd`])
+/// lies inside the handover, when the instance's writers opened after its
+/// handover attempts ended with no acknowledgement, or when an earlier
+/// instance reached its owner step and died before init-logd acknowledged
+/// its release ([`InitLogd`])
 /// (`docs/console-model.md` § Ownership across the boot lifecycle). With no
 /// driver to print on nothing can land beside them, and init-logd, when it
 /// still serves, writes the logged lines.
@@ -626,6 +629,9 @@ pub struct SinkStart
     reported: bool,
     /// The kill was due and taken.
     killed: bool,
+    /// svcmgr holds no open Notification, so it reads none of the
+    /// instance's steps after its round ([`SinkStart::without_steps`]).
+    steps_unread: bool,
 }
 
 /// The later of `last` and `at`, `last` when `at` is `None`.
@@ -665,7 +671,20 @@ impl SinkStart
             gate_ns: None,
             reported: false,
             killed: false,
+            steps_unread: false,
         }
+    }
+
+    /// The record of an instance whose steps svcmgr cannot read, since it
+    /// holds no open Notification to give it: a healthy start would not
+    /// advance past its round, so the kill bounds the round alone. The
+    /// report, for a kind that is owed one, is still made at its deadline.
+    #[must_use]
+    pub const fn without_steps(self) -> Self
+    {
+        let mut start = self;
+        start.steps_unread = true;
+        start
     }
 
     /// The kind the instance was started as.
@@ -786,11 +805,12 @@ impl SinkStart
     /// [`SINK_START_CAP_MS`]; `None` once the gate is open or the kill taken.
     /// A start that advances is so killed only at the cap, and one stuck at a
     /// step one step bound after it reached it. Before the round it bounds
-    /// svcmgr's bootstrap round of the instance.
+    /// svcmgr's bootstrap round of the instance, and it ends at the round of
+    /// an instance whose steps svcmgr cannot read ([`SinkStart::without_steps`]).
     #[must_use]
     pub const fn kill_deadline_ns(&self) -> Option<u64>
     {
-        if self.gate_ns.is_some() || self.killed
+        if self.gate_ns.is_some() || self.killed || (self.steps_unread && self.round_ns.is_some())
         {
             return None;
         }
@@ -1488,6 +1508,24 @@ mod tests
         let _ = start.on_bits(OWNER_STARTED, MS + STEP);
         assert_eq!(start.due(MS + STEP), None);
         assert_eq!(start.kill_deadline_ns(), Some(CAP));
+    }
+
+    // With no open Notification svcmgr reads no step: the kill bounds the
+    // round alone, and a kind owed the report still gets it.
+    #[test]
+    fn with_no_steps_to_read_the_kill_bounds_the_round_alone()
+    {
+        let mut start = SinkStart::new(Kind::Launch, InitLogd::Serves, 0).without_steps();
+        assert_eq!(start.kill_deadline_ns(), Some(STEP));
+        start.round_served(MS);
+        assert_eq!(start.kill_deadline_ns(), None);
+        assert_eq!(start.poll(CAP * 2), Watch::Idle);
+        assert_eq!(start.due(CAP * 2), None);
+
+        let mut restart = SinkStart::new(Kind::Restart, InitLogd::Serves, 0).without_steps();
+        restart.round_served(MS);
+        assert_eq!(restart.kill_deadline_ns(), None);
+        assert!(matches!(restart.poll(MS), Watch::Wait { .. }));
     }
 
     #[test]

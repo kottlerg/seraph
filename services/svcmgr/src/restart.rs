@@ -681,10 +681,16 @@ impl RestartCtx
     }
 
     /// Record a log-sink instance of `kind` created at `created_ns`, whose
-    /// bootstrap round was served now.
+    /// bootstrap round was served now. With no open Notification svcmgr
+    /// reads none of its steps, so the kill does not watch it past its round
+    /// (`SinkStart::without_steps`).
     pub(crate) fn sink_started(&self, kind: Kind, created_ns: u64)
     {
         let mut start = SinkStart::new(kind, self.init_logd.get(), created_ns);
+        if self.sink_open_notification == 0
+        {
+            start = start.without_steps();
+        }
         start.round_served(crate::now_ns());
         self.sink_start.set(Some(start));
     }

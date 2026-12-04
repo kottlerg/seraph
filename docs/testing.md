@@ -905,9 +905,10 @@ cannot read its own serial output, so `cargo xtask run --whole-lines <TAG>` chec
 log: between `<TAG> begin` and `<TAG> end ...` every line is one console line and each sender's
 numbered lines arrive whole, in order, none missing. One tear is accepted, the one
 [docs/console-model.md](console-model.md) § Why the direct paths remain allows: once a line of the
-window holds the kernel's report that it detached a stalled log reader, a torn line that holds a
-kernel line's bytes passes, and a numbered line torn by it counts as arriving when its header is
-found in order in the torn bytes; a lost or reordered numbered line still fails, and the run's
+window holds the kernel's report that it detached a stalled log reader, a run of torn lines passes
+when its bytes are one or more of the kernel's direct lines merged byte by byte with whole console
+lines, each numbered one its sender's next due; a tear with no whole kernel line in it, and a lost
+or reordered numbered line, still fail, and the run's
 report names the stall and the torn lines (`xtask/src/whole_lines.rs`). A direct kernel write after
 the reader reads again, in a window that held a stall, is not told apart from one while it was
 detached. A run whose check fails is `FAIL`; a `QEMU-CRASH` run is not checked. svctest's

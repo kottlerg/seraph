@@ -163,9 +163,10 @@ pub struct PerCpuScheduler
     /// refill, and a tail link for the running thread's share of a due point.
     current_level: AtomicU8,
 
-    /// The `non_empty` bits of the queues above `current_level`'s, stored with it,
-    /// which `outranked` ANDs with `non_empty` for the wake preemption; every bit
-    /// while a priority change has left `current_level` stale (§ Wake Preemption).
+    /// The `non_empty` bits of the queues above `current_level`'s, stored with it
+    /// by every record but the dispatch's first under `lock`, which `outranked`
+    /// ANDs with `non_empty` for the wake preemption; every bit while a priority
+    /// change has left `current_level` stale (§ Wake Preemption).
     outranking: AtomicU32,
 
     /// Lock protecting the run queues. Held briefly during enqueue/dequeue.
@@ -1478,21 +1479,27 @@ wake flag, precedes the idle loop's dispatch
 ([scheduling-internals.md](scheduling-internals.md#wake-protocol-invariants) § Wake Protocol
 Invariants).
 
-A change of a running thread's priority reaches its CPU through that mask.
-`sys_thread_set_priority` writes `priority` and reads `state` under the thread's `sched_lock`,
-and every site that records a level from a thread's `priority` holds the same lock and makes the
-thread `Running` in the same critical section: `schedule()`'s dispatch flip, under the incoming
-thread's lock, and its same-thread re-mark and the decision's re-record below, under the running
-thread's. The other records read no thread's priority: the idle level, and `sched::enter`'s boot
-dispatch of init, before any other thread exists. So a record after the change reads the new
-priority, and a change after a record finds the thread `Running`. The change then marks the
-level of the CPU its `preferred_cpu` names (the CPU running it, written with the flip under the
-same lock) stale before it releases the lock: `PerCpuScheduler::mark_level_stale` stores every
-bit in `outranking`, which no level's mask has. It then prods the CPU, a no-op for the caller's
-own. The next return to user mode there with any thread queued hits. The decision re-records the
-level from `priority` under the thread's `sched_lock` and decides again, so a thread lowered
-below a queued one yields at that return. A later dispatch overwrites the mark with the incoming
-thread's level, read under that thread's lock.
+A change of a running thread's priority reaches its CPU through that mask. `sys_thread_set_priority`
+writes `priority` and reads `state` under the thread's `sched_lock`, and every record of the level a
+thread runs at, each of which also stores `outranking`, holds the same lock and makes the thread
+`Running` in the same critical section: `schedule()`'s dispatch flip, under the incoming thread's
+lock, and its same-thread re-mark and the decision's re-record below, under the running thread's.
+The other records hold no thread's `sched_lock`: the idle level; `sched::enter`'s boot dispatch of
+init, before any other thread exists; and the dispatch's first record of the thread it takes, under
+the CPU's run-queue lock before it names the thread current (§ Run Queue Structure), of the level
+the queue counted it at, its RT queue's, or the level a pass's reservation read, which stores no
+`outranking`. That first record is always replaced before any thread runs on the CPU: every path out
+of the dispatch ends in the flip or the same-thread re-mark, which record the level again from
+`priority` under the thread's lock, or in the idle level, and a change made after the first record's
+level was read finds the thread still `Ready` and is read by the flip. So a flip, re-mark or
+re-record after the change reads the new priority, and a change after one finds the thread
+`Running`. The change then marks the level of the CPU its `preferred_cpu` names (the CPU running it,
+written with the flip under the same lock) stale before it releases the lock:
+`PerCpuScheduler::mark_level_stale` stores every bit in `outranking`, which no level's mask has. It
+then prods the CPU, a no-op for the caller's own. The next return to user mode there with any thread
+queued hits. The decision re-records the level from `priority` under the thread's `sched_lock` and
+decides again, so a thread lowered below a queued one yields at that return. A later dispatch
+overwrites the mark with the incoming thread's level, read under that thread's lock.
 
 A CPU decides at every return to user mode that can follow a link with no wake IPI pending
 (`sched::preempt_if_outranked`), and when a queued thread outranks the running one it calls

@@ -442,7 +442,8 @@ running thread's `priority` without that thread's `sched_lock`, by a link at the
 queue on any CPU, under `lock`, for the due point ([scheduler.md](scheduler.md) § Run Queue
 Structure), and, as a placement hint, by an RT wake's placement on any CPU
 (`PerCpuScheduler::ranks`, § Target CPU selection, "The RT rule"). `outranking`, the `non_empty`
-bits of the queues above `current_level`'s, is written with it by the same CPU, and by
+bits of the queues above `current_level`'s, is written with it by the same CPU at every record but
+the dispatch's first under `lock`, which leaves it as it was until the flip, and by
 `sys_thread_set_priority` on any CPU, with every bit only, under the
 running thread's `sched_lock`; it is read by `outranked`, by its own CPU at its returns to user
 mode ([scheduler.md](scheduler.md) § Wake Preemption) and between two batches of a `SYS_MEMORY_ZERO`
@@ -1328,11 +1329,11 @@ Rules:
    posts `PREEMPT` when it leaves `non_empty & outranking` nonzero, under the linked CPU's
    `scheduler.lock`. For a link the CPU makes itself that test is exact. A link another CPU makes
    can read `outranking` before a dispatch on the linked CPU rewrites it, since the dispatch
-   records the level without that lock; every such link is followed by a wake IPI, or, when it
-   cleared the CPU's idle wake flag, precedes the idle loop's dispatch (§ Wake Protocol
-   Invariants, invariant 4), and the IPI's handler posts `PREEMPT` on arrival, so the return after
-   it takes the full decision with the link visible, as the IPI's return did when the test ran at
-   every return.
+   stores `outranking` with the level at its flip, without that lock; every such link is
+   followed by a wake IPI, or, when it cleared the CPU's idle wake flag, precedes the idle loop's
+   dispatch (§ Wake Protocol Invariants, invariant 4), and the IPI's handler posts `PREEMPT` on
+   arrival, so the return after it takes the full decision with the link visible, as the IPI's
+   return did when the test ran at every return.
 7. A sole-reference mark posts its own CPU's bit, a pass that leaves work posts the bit of the CPU
    that made it, and each CPU's timer tick posts its own bit while the table has work. Every mark
    and every leftover is therefore drained by a later return or the idle loop of the CPU that made

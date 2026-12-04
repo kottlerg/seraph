@@ -27,7 +27,12 @@
 //! off shows as a probe issued late in the call, or one returned well past
 //! its end. Only the first counts against the case's conclusive calls; the
 //! second is inconclusive, and the attempts end on a wall-clock budget
-//! ([`ATTEMPT_BUDGET_US`]) rather than a count.
+//! ([`ATTEMPT_BUDGET_US`]) rather than a count. A call that may end inside
+//! one host turn of the worker's CPU, on a fixture that cannot grow (the
+//! registry walks of `unit::locked_windows`), is conclusive only when the host
+//! runs the probe's CPU while it is under way; a host that runs the two in
+//! turn can leave every call within the budget inconclusive and fail such a
+//! case by `NO_CONCLUSIVE_CALL`.
 //!
 //! A call that opens other windows besides the ones under test is judged by
 //! a [`Bracket`] instead ([`measure_bracketed`]): two reads of kernel state
@@ -88,17 +93,21 @@ const CALL_DEADLINE_US: u64 = 60_000_000;
 /// probe was issued in the call's first half (the probe's CPU was off the host
 /// as the call began). Neither tells anything about the kernel. A bracketed
 /// call is judged by the same margin for the first probe issued inside its
-/// stretch ([`Bracket`]). Only an acknowledgement inside a call passes the
-/// case, so an inconclusive call cannot hide a masked stretch: under a kernel
+/// stretch ([`Bracket`]); a call judged by its first half is conclusive only
+/// when acknowledged ([`Measured::judged_by_first_half`]). Only an
+/// acknowledgement inside a call passes the case, so an inconclusive call
+/// cannot hide a masked stretch: under a kernel
 /// that masks the whole call no call passes, and the case fails once
 /// `ATTEMPTS` calls were conclusive or [`ATTEMPT_BUDGET_US`] has passed.
 pub const ATTEMPTS: u32 = 4;
 /// Wall-clock time [`attempt_until_acked`] spends making calls of one kind,
 /// in microseconds (stretched by `scaled_bound`), checked after each call:
 /// the bound that fails the case when the host keeps every call inconclusive,
-/// or when a kernel that masks interrupts for the whole call leaves every call
-/// inconclusive on such a host, each with the message of a measure with no
-/// conclusive call ([`Measured::conclusive_calls`]). Inconclusive calls do not
+/// when a kernel that masks interrupts for the whole call leaves every call
+/// inconclusive on such a host, or when a kernel masks interrupts through the
+/// first half of every call judged by it, on any host
+/// ([`Measured::judged_by_first_half`]), each with the message of a measure
+/// with no conclusive call ([`Measured::conclusive_calls`]). Inconclusive calls do not
 /// count against [`ATTEMPTS`], and a count of them would end a case on a
 /// loaded host whose fast cell makes hundreds of calls in the time a slow cell
 /// makes a few, so time, not a count, bounds them.
@@ -529,7 +538,9 @@ pub struct Measured
     /// Whether the call, unacknowledged, tells nothing about the kernel: its
     /// probe was issued too late in it, or returned more than the margin after
     /// the call ended ([`ATTEMPTS`]); for a bracketed call, the first probe
-    /// issued inside its stretch ([`Bracket`]).
+    /// issued inside its stretch ([`Bracket`]); for a call judged by its
+    /// first half, any call without an acknowledgement in that half
+    /// ([`Measured::judged_by_first_half`]).
     pub inconclusive: bool,
     /// When the probe the call was judged by returned, in microseconds from
     /// the call's start; `None` when no probe was issued inside it.
@@ -537,8 +548,10 @@ pub struct Measured
     /// How many of the calls this measure stands for were conclusive: 1 or 0
     /// for one call, and for [`attempt_until_acked`], the count over its
     /// attempts. [`check_measured`] fails a measure with none by its own
-    /// message, the host's scheduling and a kernel that masks every whole call
-    /// being the two causes it cannot tell apart.
+    /// message, the host's scheduling, a kernel that masks every whole call,
+    /// and one that masks the first half of every call judged by it
+    /// ([`Measured::judged_by_first_half`]) being the causes it cannot tell
+    /// apart.
     pub conclusive_calls: u32,
     /// The call's return value, or `u64::MAX` on an error.
     pub result: u64,
@@ -581,10 +594,21 @@ impl Measured
     /// its end whatever the windows under test do (a `CSpace` teardown
     /// returns its pool after the drain): the first probe counts as
     /// acknowledged inside only when it was acknowledged in the first half
-    /// of the call, and the call is inconclusive when no probe was issued in
-    /// its first quarter, or when its probe returned more than the margin
-    /// after the call's end. A kernel that masks interrupts until that late
-    /// window holds a probe issued in the first quarter past the half.
+    /// of the call, and a call without such a probe is inconclusive. A kernel
+    /// that masks interrupts until that late window holds every probe past
+    /// the half, so it never passes: its calls are all inconclusive, and the
+    /// case fails once [`ATTEMPT_BUDGET_US`] has passed, by the message of a
+    /// measure with no conclusive call.
+    ///
+    /// No unacknowledged call is conclusive here, unlike a whole call
+    /// ([`ATTEMPTS`]). A probe's return bounds its acknowledgement from above
+    /// only: the probe's CPU sees the acknowledgement when the host next runs
+    /// it. A whole call's probe counts against the kernel only when it
+    /// returned within the margin of the call's end, a few of the worker's
+    /// round trips, which a host that runs the two CPUs in turn rarely
+    /// matches by chance. A probe here would count from the half on, a span of
+    /// half the call, and such a host returns a probe answered at the call's
+    /// first window anywhere in it.
     #[must_use]
     pub fn judged_by_first_half(mut self) -> Self
     {
@@ -595,6 +619,8 @@ impl Measured
             .min(self.end.saturating_sub(self.margin));
         let ack_by = self.start.saturating_add(quarter.saturating_mul(2));
         self.judge(issue_by, ack_by);
+        self.inconclusive = !self.acked_inside;
+        self.conclusive_calls = u32::from(self.acked_inside);
         self
     }
 }
@@ -926,6 +952,9 @@ fn judged(
 /// 50 us margin: a probe answered at the call's end, issued early in it or in
 /// flight as it began, is conclusive; one returned well past the end, or issued
 /// in the call's second half, is inconclusive; one answered inside passes.
+/// Judged by its first half ([`Measured::judged_by_first_half`]), the call
+/// passes on a probe answered in that half and is inconclusive otherwise,
+/// a probe returned after the half or at the end included.
 pub fn judgement_separates_masking_from_a_held_probe(_ctx: &TestContext) -> TestResult
 {
     let none = Probes::default();
@@ -984,6 +1013,26 @@ pub fn judgement_separates_masking_from_a_held_probe(_ctx: &TestContext) -> Test
         stretch(Some((2_000, 11_051))),
         (false, true),
         "stretch probe held off past the end",
+    )?;
+    first_half_judged_as(
+        plain(Some((1_100, 5_000)), None),
+        (true, false),
+        "first half: answered in the first half",
+    )?;
+    first_half_judged_as(
+        plain(Some((1_100, 8_000)), None),
+        (false, true),
+        "first half: returned after the half, before the end",
+    )?;
+    first_half_judged_as(
+        plain(Some((1_100, 10_990)), None),
+        (false, true),
+        "first half: answered at the end",
+    )?;
+    first_half_judged_as(
+        plain(None, Some((990, 11_010))),
+        (false, true),
+        "first half: in flight, answered at the end",
     )
 }
 
@@ -1000,6 +1049,20 @@ fn judged_as(
 {
     let m = judged((1_000, 11_000), 50, probes, bracketed);
     if (m.acked_inside, m.inconclusive) == expected
+    {
+        return Ok(());
+    }
+    crate::log(what);
+    Err("latency: a synthetic call was judged wrongly")
+}
+
+/// [`judged_as`] for the call judged by its first half
+/// ([`Measured::judged_by_first_half`]).
+#[inline(never)]
+fn first_half_judged_as(probes: Probes, expected: (bool, bool), what: &'static str) -> TestResult
+{
+    let m = judged((1_000, 11_000), 50, probes, None).judged_by_first_half();
+    if (m.acked_inside, m.inconclusive) == expected && m.conclusive_calls == u32::from(!expected.1)
     {
         return Ok(());
     }
@@ -1048,12 +1111,15 @@ pub fn check_measured(call: &'static str, m: &Measured) -> TestResult
 }
 
 /// The failure of [`check_measured`] when no call was conclusive: the host
-/// held the probe's CPU off in every call, or the kernel masked interrupts for
-/// every whole call. A case so failed fails as one whose calls were
+/// held the probe's CPU off in every call, the kernel masked interrupts for
+/// every whole call, or, for a call judged by its first half, through the first
+/// half of every call ([`Measured::judged_by_first_half`]). A case so failed fails as one whose calls were
 /// conclusive does, so neither cause passes it; the message tells the reader
-/// that its calls gave no conclusive evidence of the kernel.
+/// that its calls gave no conclusive evidence of the kernel, and names the
+/// causes.
 const NO_CONCLUSIVE_CALL: &str = "latency: no probe was acknowledged while the call ran, and no call was conclusive \
-     (the probe's CPU held off in every call, or interrupts masked for every whole call)";
+     (the probe's CPU held off in every call, or interrupts masked for every whole call \
+     or, for a call judged by its first half, through the first half of every call)";
 
 /// Whether the guest has the two CPUs the rig pins to; logs the skip, which
 /// a one-CPU configuration alone takes.

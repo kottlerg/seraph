@@ -57,7 +57,7 @@ fault after `FAULT_DELAY_MS` (200 ms), logging `worker-fault: worker thread faul
 starts that thread before it serves and lets it go on the request, so the fault takes no memory
 when it is asked for, and one asked for while memory is critical still happens. An instance that
 cannot start the thread (memmgr refuses its IPC buffer's grant while memory is critical) logs
-`worker-fault: worker thread not started; retrying` at warn level and tries again every 50 ms,
+`worker-fault: worker thread not started` at warn level and tries again every 50 ms,
 serving once it runs. procmgr
 tears the process down, and svcmgr restarts it through its address-space observer; svctest's
 `svcmgr_worker_fault_restart` phase, which skips when the staged fixture set does not declare
@@ -73,7 +73,7 @@ death of a service that dies before its bootstrap request. Its recipe,
 `namespace = subtree:/data/crasher-boot:LOOKUP+STAT+MUTATE_DIR`, `provides = crasher.boot`), is
 co-staged with `svctest` wherever `crasher.svc` is. Before it asks for its bootstrap round, an
 instance removes the token `/die-early` of its namespace (`/data/crasher-boot/die-early`): when the
-removal succeeds it logs `boot-fault: token taken; faulting before the bootstrap request` and
+removal succeeds it logs `boot-fault: token taken` and
 faults its main thread; when the token is not there it serves as the `worker-fault` role does, on
 `crasher.boot`. Any other failure of the removal logs `FATAL: boot-fault: ...`. The data partition
 ships the token (`rootfs/data/crasher-boot/die-early`), so the first launch dies so, and svctest's

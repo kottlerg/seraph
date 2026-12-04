@@ -790,7 +790,7 @@ pub fn handle_death(
         };
         if lines == DeathLines::Written
         {
-            crate::log!(warn: "{} died during its bootstrap", svc.name_str());
+            crate::log!(warn: "{} died in bootstrap", svc.name_str());
         }
         bootstrap_deaths = bootstrap_deaths.saturating_add(1);
         exit_reason = reason;
@@ -802,7 +802,7 @@ pub fn handle_death(
     }
     else
     {
-        crate::log!("service restarted: {}", svc.name_str());
+        crate::log!(notice: "service restarted: {}", svc.name_str());
     }
     DeathOutcome::Restarted
 }
@@ -900,7 +900,7 @@ pub fn retry_memory_wait(
             }
             else
             {
-                crate::log!("service restarted: {}", svc.name_str());
+                crate::log!(notice: "service restarted: {}", svc.name_str());
             }
             Some(DeathOutcome::Restarted)
         }
@@ -910,7 +910,7 @@ pub fn retry_memory_wait(
             svc.restart_count = svc.restart_count.saturating_add(1);
             if lines == DeathLines::Written
             {
-                crate::log!(warn: "{} died during its bootstrap", svc.name_str());
+                crate::log!(warn: "{} died in bootstrap", svc.name_str());
             }
             let tag = DeathTag {
                 slot,
@@ -1023,7 +1023,7 @@ pub(crate) fn log_held(service: &str, held: &mut SinkHeld)
     {
         log_line(&line);
     }
-    crate::log!("service restarted: {service}");
+    crate::log!(notice: "service restarted: {service}");
 }
 
 /// Print on the serial driver the held lines the log sink's instance owed

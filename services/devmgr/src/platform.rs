@@ -253,7 +253,7 @@ pub fn read_tables(
     else
     {
         std::os::seraph::log!(
-            warn: "no platform description table for this machine; no platform-table records"
+            warn: "no platform description table"
         );
         return false;
     };
@@ -316,7 +316,7 @@ fn read_table(
         Err(e) =>
         {
             std::os::seraph::log!(
-                warn: "platform table {}: procmgr's verified read refused it ({:?}); passed over",
+                warn: "platform table {}: verified read refused, err={:?}",
                 path,
                 e.kind()
             );

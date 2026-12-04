@@ -1865,7 +1865,7 @@ mod tests
     #[test]
     fn console_lost_after_the_handover_classifies_fail()
     {
-        let log = "[46.520887] INFO   [svcmgr] svcmgr: launching: svctest\n\
+        let log = "[46.520887] INFO   [svcmgr] launching svctest\n\
                    [46.540540] INFO   [init-logd] handover complete; init-logd thread exiting\n\
                    [   47.331494] WARN   [kernel] USERSPACE FAULT: tid=2589005658 cpu=0 cause=store/AMO page fault (scause=0xf)\n\
                    [   47.332085] WARN   [kernel]   sepc=0x0000003133369ef0  stval=0x0000000000000000\n";
@@ -2099,20 +2099,16 @@ mod tests
         let refusals = [
             "WARN   [svcmgr] parse /config/svcmgr/services/logd.svc: not UTF-8",
             "WARN   [svcmgr] parse /config/svcmgr/services/logd.svc: line 4: unknown key `sink`",
-            "WARN   [svcmgr] /config/svcmgr/services/logd.svc: its body is not the one the \
-             directory's index was signed with; refused",
-            "WARN   [svcmgr] svcmgr: /config/svcmgr/services/logd.svc: named by the index, not \
-             read (InvalidData); dropped",
-            "WARN   [svcmgr] svcmgr: /config/svcmgr/services/index not read (InvalidData); no \
-             recipe is read",
-            "WARN   [svcmgr] /config/svcmgr/services/stray.svc: not named by the directory's \
-             index; not read",
-            "WARN   [svcmgr] /config/svcmgr/services/notes: named by the index but not a recipe",
+            "WARN   [svcmgr] /config/svcmgr/services/logd.svc: body does not match the signed index",
+            "WARN   [svcmgr] /config/svcmgr/services/logd.svc: named by the index, not read, \
+             err=InvalidData",
+            "WARN   [svcmgr] /config/svcmgr/services/index not read, err=InvalidData",
+            "WARN   [svcmgr] /config/svcmgr/services/stray.svc: not named by the index",
+            "WARN   [svcmgr] /config/svcmgr/services/notes: named by the index, not a recipe",
             "WARN   [svcmgr] cannot list /config/svcmgr/services: NotFound",
-            "WARN   [svcmgr] /config/devmgr/classes/index not read (NotFound); no device class \
-             configured",
-            "WARN   [svcmgr] /config/devmgr/classes/rtc.class: named by the index, not read \
-             (InvalidData); class not configured",
+            "WARN   [svcmgr] /config/devmgr/classes/index not read, err=NotFound",
+            "WARN   [svcmgr] /config/devmgr/classes/rtc.class: named by the index, not read, \
+             err=InvalidData",
             "WARN   [svcmgr] parse /config/devmgr/classes/rtc.class: line 1: unknown key `verb`",
             "WARN   [svcmgr] /config/svcmgr/services/logd.svc: no memory to list",
             "WARN   [svcmgr] /config/svcmgr/services: no memory to parse 14 recipes",
@@ -2154,11 +2150,10 @@ mod tests
             "DEBUG  [svcmgr] scanning /config/svcmgr/services",
             "INFO   [svcmgr] parse /config/svcmgr/services/logd.svc: not UTF-8",
             "NOTICE [svcmgr] /config/devmgr/classes/rtc.class: class not configured",
-            "WARN   [devmgr] /config/devmgr/classes/rtc.class: named by the index, not read \
-             (InvalidData); class not configured",
-            "WARN   [devmgr] /services/drivers/tpm: not named by the directory's index; not read",
-            "WARN   [svcmgr] /config/svcmgr/tests/svctest.svc: not named by the directory's index; \
-             not read",
+            "WARN   [devmgr] /config/devmgr/classes/rtc.class: named by the index, not read, \
+             err=InvalidData",
+            "WARN   [devmgr] /services/drivers/tpm: not named by the index",
+            "WARN   [svcmgr] /config/svcmgr/tests/svctest.svc: not named by the index",
             "WARN   [svcmgr] /config/svcmgr/services-old/logd.svc: not read",
             "WARN   [svcmgr] seed cycle: pwrmgr launched before a provider it seeds from",
             "INFO   [kernel] /config/svcmgr/services/logd.svc",

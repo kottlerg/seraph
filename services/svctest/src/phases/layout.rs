@@ -308,8 +308,8 @@ pub fn wide_main_tls_phase(_: &Caps)
         assert_eq!((block[0], block[WIDE_TLS_BYTES - 1]), (0x11, 0x22));
     });
     std::os::seraph::log!(
-        "wide_main_tls: TLS template of {} bytes",
-        info.tls_template_memsz
+        "wide_main_tls: TLS template of {}",
+        byte_size::ByteSize(info.tls_template_memsz)
     );
 }
 

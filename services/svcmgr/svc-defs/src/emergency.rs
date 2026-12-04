@@ -215,9 +215,7 @@ mod tests
             ),
         );
         let text = String::from_utf8(bytes).expect("ascii");
-        assert!(text.ends_with(
-            "ERROR  [svcmgr] critical service unrecoverable: logd; initiating graceful shutdown\r\n"
-        ));
+        assert!(text.ends_with("ALERT  [svcmgr] critical service unrecoverable: logd\r\n"));
     }
 
     #[test]

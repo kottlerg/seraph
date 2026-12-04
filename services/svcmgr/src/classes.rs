@@ -60,7 +60,7 @@ pub fn configure(
         Err(e) =>
         {
             crate::log!(
-                warn: "{CLASSES_DIR}/index not read ({:?}); no device class configured",
+                warn: "{CLASSES_DIR}/index not read, err={:?}",
                 e.kind()
             );
             return;
@@ -82,7 +82,7 @@ pub fn configure(
         let Some(class) = filename.strip_suffix(CLASS_FILE_SUFFIX)
         else
         {
-            crate::log!(warn: "{CLASSES_DIR}/{filename}: named by the index but not a class file");
+            crate::log!(warn: "{CLASSES_DIR}/{filename}: named by the index, not a class file");
             continue;
         };
         if configure_one(registry, minter, &dir, class, pending, ipc_buf).is_break()
@@ -140,7 +140,7 @@ fn configure_one(
         Err(e) =>
         {
             crate::log!(
-                warn: "{CLASSES_DIR}/{filename}: named by the index, not read ({:?}); class not configured",
+                warn: "{CLASSES_DIR}/{filename}: named by the index, not read, err={:?}",
                 e.kind()
             );
             return server_dead(pending, endowed_servers::VFSD, ipc_buf);

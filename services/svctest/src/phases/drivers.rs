@@ -552,7 +552,11 @@ fn hwrng_read_phase(caps: &Caps)
         "hwrng READ(0) must answer no bytes"
     );
     let _ = syscall::cap_delete(driver);
-    std::os::seraph::log!("drivers_hwrng_read: reads of {n1} and {n2} bytes");
+    std::os::seraph::log!(
+        "drivers_hwrng_read: reads of {} and {}",
+        byte_size::ByteSize(n1 as u64),
+        byte_size::ByteSize(n2 as u64)
+    );
 }
 
 /// The entropy driver's process name: its install path, which devmgr creates
@@ -628,6 +632,7 @@ fn hwrng_restart_phase(caps: &Caps)
     );
     let _ = syscall::cap_delete(driver);
     std::os::seraph::log!(
-        "drivers_hwrng_restart: hwrng served again, withdrawn={ordinal} served={next} bytes={n}"
+        "drivers_hwrng_restart: hwrng served again, withdrawn={ordinal} served={next} size={}",
+        byte_size::ByteSize(n as u64)
     );
 }

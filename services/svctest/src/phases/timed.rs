@@ -235,7 +235,7 @@ pub fn rtc_create_retry_phase(caps: &Caps)
 
     let refused_us = await_line(
         caps.logd_query,
-        &[driver, b": create refused (", b"); retry 1 of "],
+        &[driver, b": create refused, ", b" retry=1 limit="],
         killed_us,
         phase,
     );
@@ -246,7 +246,7 @@ pub fn rtc_create_retry_phase(caps: &Caps)
     );
     let retried_us = await_line(
         caps.logd_query,
-        &[driver, b": create retry "],
+        &[driver, b": create retried, retry="],
         refused_us,
         phase,
     );

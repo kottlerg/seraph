@@ -42,7 +42,7 @@ fn main() -> ExitCode
     let [follow, timed] = bootstrap();
     if follow == 0
     {
-        std::os::seraph::log!(error: "no logd.follow authority; writing no log");
+        std::os::seraph::log!(error: "no logd.follow authority");
         return ExitCode::from(FAILED);
     }
     let render = Render {
@@ -55,7 +55,7 @@ fn main() -> ExitCode
         Ok(journal) => journal,
         Err(e) =>
         {
-            std::os::seraph::log!(error: "the log directory is not usable ({e}); writing no log");
+            std::os::seraph::log!(error: "log directory not usable, {e}");
             return ExitCode::from(FAILED);
         }
     };
@@ -63,7 +63,7 @@ fn main() -> ExitCode
     let Some(mut follower) = Follower::new()
     else
     {
-        std::os::seraph::log!(error: "no memory for the follower's objects; writing no log");
+        std::os::seraph::log!(error: "no memory for the follower's objects");
         return ExitCode::from(FAILED);
     };
     let mut call = |msg: &IpcMessage| call_on(follow, msg);
@@ -76,7 +76,7 @@ fn main() -> ExitCode
             Err(e) if e.ends_instance() => std::thread::sleep(RESUBSCRIBE_PAUSE),
             Err(e) =>
             {
-                std::os::seraph::log!(error: "following logd failed ({e:?}); writing no log");
+                std::os::seraph::log!(error: "following logd failed, {e:?}");
                 return ExitCode::from(FAILED);
             }
         }
@@ -154,7 +154,7 @@ fn read_settings() -> logd_codec::settings::SinkSettings
         Ok(settings) => settings,
         Err(e) =>
         {
-            std::os::seraph::log!(warn: "{SETTINGS_ENV} refused: {e}; keeping the defaults");
+            std::os::seraph::log!(warn: "{SETTINGS_ENV} refused: {e}");
             default_settings()
         }
     }
@@ -168,7 +168,7 @@ fn read_rotation() -> Rotation
     let (rotation, refused) = Rotation::parse(files.as_deref(), file_bytes.as_deref());
     for key in refused
     {
-        std::os::seraph::log!(warn: "{key} refused: out of its bounds; keeping the default");
+        std::os::seraph::log!(warn: "{key} refused: out of its bounds");
     }
     rotation
 }
@@ -263,7 +263,7 @@ fn report(sink: &mut Sink<Journal>)
     if let Some(e) = sink.take_error()
     {
         std::os::seraph::log!(
-            warn: "writing log file {}.log failed ({e}); counting its lines as dropped",
+            warn: "writing log file {}.log failed, {e}",
             sink.output().number()
         );
     }

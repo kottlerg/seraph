@@ -144,7 +144,7 @@ exhausted, or a restart attempt failed).
 | Value | Behaviour once permanently down |
 |---|---|
 | `no` | Logged; service marked inactive. The system continues degraded. |
-| `yes` | svcmgr logs `critical service unrecoverable: <name>; initiating graceful shutdown` and issues [`pwrmgr_labels::SHUTDOWN`](../../../shared/ipc/src/pwrmgr_labels.rs) through the [`shutdown_actuator`](#shutdown_actuator). See [restart-protocol.md](restart-protocol.md). |
+| `yes` | svcmgr logs `critical service unrecoverable: <name>` at alert and issues [`pwrmgr_labels::SHUTDOWN`](../../../shared/ipc/src/pwrmgr_labels.rs) through the [`shutdown_actuator`](#shutdown_actuator). See [restart-protocol.md](restart-protocol.md). |
 
 Because the two fields are independent, any combination is valid — e.g.
 `restart = always` + `critical = no` (the `crasher` fixture: respawned on
@@ -376,7 +376,7 @@ targets, with `restart` and `critical` behaving as for any other service. On a
 logd receives until then, and writes the death's lines once the new instance
 runs ([restart-protocol.md](restart-protocol.md#supervision-hierarchy)). The
 one exception is a first launch that dies before its bootstrap request, whose
-`died during its bootstrap` line svcmgr writes at once, since init-logd still
+`died in bootstrap` line svcmgr writes at once, since init-logd still
 receives on the endpoint then ([restart-protocol.md](restart-protocol.md#death-detection)).
 
 ```
@@ -713,7 +713,7 @@ At `HANDOVER_COMPLETE` svcmgr reads the recipes of `/config/svcmgr/services/`, p
 |---|---|---|
 | present | present | **bind only** — bind both death observers through the endowed thread cap and observer cap (devmgr and vfsd; memmgr's and procmgr's are bound at svcmgr's start on the core-death queue, [Supervision § Observing the Core Set](../../../docs/supervision.md#observing-the-core-set)); record the recipe's fixed fields on a `ServiceEntry` and its argv/env/cwd/seed, log-sink, debug-authority, stop-authority, entropy-authority, PMU-authority, `oom_stop`, `reserve` and `private_image` flags, `stop_source` class, and scheduling fields in the parallel `RestartRecipe` table for restart use. |
 | present | absent | **launching** — svcmgr launches the service via [`definitions::launch`](../src/definitions/launch.rs): walk `binary`, `CREATE_FROM_FILE` with argv/env, the scheduling fields and the create flags `reserve`, `oom_stop`, `stop_source` and `private_image` ask for (`CREATE_RESERVE`, `CREATE_NODE_HANDLE`, `CREATE_CONTAIN`, `CREATE_PRIVATE_IMAGE`), `CONFIGURE_NAMESPACE` with the namespace+cwd, bind both death observers (whatever the `restart` policy, so they are in place before the thread runs; a bind that fails destroys the child and the launch fails), `START_PROCESS`, serve the seed bootstrap rounds, and record a `ServiceEntry`. |
-| absent | present | **error** — `svcmgr: registered without definition: <name> (refusing to bind)`. svcmgr has no recipe; an endowed name without a matching `.svc` is a configuration error. |
+| absent | present | **warn** — `registered without definition: <name>`, and svcmgr does not bind it. svcmgr has no recipe; an endowed name without a matching `.svc` is a configuration error. |
 
 svcmgr reads the directory's signed `index` file through procmgr's `READ_VERIFIED` in the
 configuration role, then each file the index names the same way, refuses a body whose SHA-512 is

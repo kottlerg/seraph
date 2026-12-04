@@ -94,7 +94,7 @@ impl IndexedDir
         if !matches
         {
             crate::log!(
-                warn: "{}/{name}: its body is not the one the directory's index was signed with; refused",
+                warn: "{}/{name}: body does not match the signed index",
                 self.dir
             );
             return Err(io::Error::from(io::ErrorKind::InvalidData));
@@ -128,7 +128,7 @@ impl IndexedDir
                 continue;
             }
             crate::log!(
-                warn: "{}/{}: not named by the directory's index; not read",
+                warn: "{}/{}: not named by the index",
                 self.dir,
                 String::from_utf8_lossy(name)
             );

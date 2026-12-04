@@ -136,10 +136,10 @@ impl<'a> Platform<'a>
             Err(e) if e.refused() =>
             {
                 std::os::seraph::log!(
-                    warn: "region refused: {} {:#x}+{:#x}",
+                    warn: "region refused, space={} base={:#x} size={}",
                     space_name(space),
                     region.base,
-                    region.len
+                    byte_size::ByteSize(region.len)
                 );
                 self.refused.push((space, region));
                 return Err(HostError::Refused);
@@ -147,10 +147,10 @@ impl<'a> Platform<'a>
             Err(e) =>
             {
                 std::os::seraph::log!(
-                    warn: "region grant failed: {} {:#x}+{:#x}, {e}",
+                    warn: "region grant failed, space={} base={:#x} size={} {e}",
                     space_name(space),
                     region.base,
-                    region.len
+                    byte_size::ByteSize(region.len)
                 );
                 return Err(HostError::Failed);
             }
@@ -174,10 +174,10 @@ impl<'a> Platform<'a>
                 // (`map_held`), so the page is not asked for again: a
                 // second grant would hold another of each.
                 std::os::seraph::log!(
-                    warn: "region map failed: {} {:#x}+{:#x}",
+                    warn: "region map failed, space={} base={:#x} size={}",
                     space_name(space),
                     region.base,
-                    region.len
+                    byte_size::ByteSize(region.len)
                 );
                 self.refused.push((space, region));
                 return Err(HostError::Failed);

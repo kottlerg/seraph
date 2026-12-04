@@ -172,10 +172,10 @@ fn image_sharing_phase(caps: &Caps)
         );
     }
     std::os::seraph::log!(
-        "procmgr_image_sharing: instance cost, shared={} KiB private={} KiB saved={} KiB",
-        shared_cost / 1024,
-        private_cost / 1024,
-        private_cost.saturating_sub(shared_cost) / 1024
+        "procmgr_image_sharing: instance cost, shared={} private={} saved={}",
+        byte_size::ByteSize(shared_cost),
+        byte_size::ByteSize(private_cost),
+        byte_size::ByteSize(private_cost.saturating_sub(shared_cost))
     );
     assert!(
         shared_cost < private_cost,

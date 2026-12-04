@@ -56,13 +56,11 @@ const REQUIRED: &[u8] =
 const POLICY_READ: &str = "boot policy: dma-confinement = required";
 
 /// devmgr's line when no IOMMU confines DMA (`services/devmgr/src/iommu.rs`).
-const NO_DRIVER: &str = "no DMA-capable device is given a driver, as the boot policy sets \
-                         dma-confinement = required";
+const NO_DRIVER: &str = "DMA-capable devices not bound, dma-confinement=required";
 
-/// The tail of devmgr's line refusing one device's driver
+/// The words of devmgr's line refusing one device's driver
 /// (`services/devmgr/src/bind.rs`).
-const DEVICE_REFUSED: &str = "is confined by no IOMMU unit and the boot policy sets \
-                              dma-confinement = required; not bound";
+const DEVICE_REFUSED: &str = "unconfined device not bound, dma-confinement=required device=";
 
 /// vfsd's line when devmgr serves it no block device
 /// (`services/vfsd/src/main.rs`).

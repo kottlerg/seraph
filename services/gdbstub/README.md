@@ -96,11 +96,11 @@ Framing, command parsing, and the target descriptions are `shared/gdb-rsp`
    `REFRESH_TRIES` walks in all; the attach keeps a list still torn then and refreshes its table
    no more.
 5. It stops every thread ([Stop Model](#stop-model)) and logs
-   `attached; serving the debug port (<name>)`. A target its creator had not started at that
+   `attached to <name>`. A target its creator had not started at that
    all-stop's last read of it, at most `START_POLL` before its end, holds no stop, and once
    started it would run while GDB took it for stopped. The stub detaches from such a target
    instead, logs
-   `detached from <name>: not started within the attach's wait (crash bindings restored: <bool>)`,
+   `detached from <name>: not started in time, crash_bindings_restored=<bool>`,
    and counts the attach as failed.
 
 When the walk or the attach fails, the stub serves the port detached: `?` reports the target
@@ -326,7 +326,7 @@ thread, one procmgr left under another process's badge among them, it never bind
 endpoint, and it unbinds the debugger's binding on it. It leaves a thread bound to any other
 handler, unbinds each upcall class bound under the debugger tag, and does so as well when every
 thread has exited. The stub's own unbind of the upcall class after it changes nothing. The stub
-drops the thread caps and logs `detached from <name> (crash bindings restored: <bool>)`. The stub
+drops the thread caps and logs `detached from <name>, crash_bindings_restored=<bool>`. The stub
 cannot restore the crash bindings itself, since it holds no SEND on procmgr's crash endpoint. A
 handler the target had bound on a thread's exception or upcall class itself, which the attach's bind
 replaced, is not bound back: procmgr restores its own bindings, not the target's

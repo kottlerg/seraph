@@ -277,7 +277,7 @@ fn open(window: Window, phys: u64) -> Device
     {
         Some(Interface::Fifo) =>
         {
-            std::os::seraph::log!("FIFO interface (interface id {id:#x})");
+            std::os::seraph::log!("FIFO interface found, id={id:#x}");
             Device::Fifo(Fifo::new(window))
         }
         Some(Interface::Crb) =>
@@ -288,7 +288,7 @@ fn open(window: Window, phys: u64) -> Device
                 std::os::seraph::log!(error: "CRB buffers outside the register window");
                 syscall::thread_exit();
             };
-            std::os::seraph::log!("CRB interface (interface id {id:#x})");
+            std::os::seraph::log!("CRB interface found, id={id:#x}");
             Device::Crb(crb)
         }
         None =>
@@ -354,7 +354,10 @@ impl Reader
             {
                 if !self.answered && n > 0
                 {
-                    std::os::seraph::log!("first READ answered: {n} bytes from the TPM");
+                    std::os::seraph::log!(
+                        "first READ answered, size={}",
+                        byte_size::ByteSize(n as u64)
+                    );
                     self.answered = true;
                 }
                 if self.failing

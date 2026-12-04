@@ -63,7 +63,7 @@ use crate::arena::{
     Arena, Attachment, Commitment, DeferredRun, DiskNode, DiskState, FrameDesc, HolderLink,
     LimitReg, MemObject, NO_REGION_ID, NODE_NULL, Node, NodeHandle, NodeIdx,
     OBJECT_MAX_ATTACHMENTS, ProcessCaps, ProcessRecord, RegionIds, RegionNode, Share, Slot,
-    SlotStore, ZERO_FRAME_SPAN, ZeroFrame,
+    SlotCache, SlotStore, ZERO_FRAME_SPAN, ZeroFrame,
 };
 use crate::budget::{self, BudgetCells, BudgetNode, ChargeError, NodeError, NodeSpec};
 use crate::chunk::{self, ChunkEntry, ChunkError, ChunkState, RECLAIM_IDLE_SWEEPS, SealTag};
@@ -3718,6 +3718,15 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         path.saturating_add(1)
     }
 
+    /// The slots of [`Ledger::back_slots`] that `cache` does not hold: those a
+    /// record from it ([`Ledger::back_chunk_pinned`]) still takes from the
+    /// free list.
+    #[must_use]
+    pub fn back_slots_beyond(&self, reg: NodeIdx, page_base: u64, cache: &SlotCache) -> u64
+    {
+        self.back_slots(reg, page_base).saturating_sub(cache.len())
+    }
+
     /// Record `frame`, a run memmgr mapped at `frame.va` in region `reg` of
     /// `rec`, on the run list of the chunk holding it, mark its pages backed in
     /// the chunk's entry ([`ChunkEntry::back`]), and charge it to the budget
@@ -3740,36 +3749,44 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         frame: FrameDesc,
     ) -> Result<(), BackError>
     {
-        self.back_chunk_as(rec, reg, frame, Backing::Mapped)
+        let mut none = SlotCache::EMPTY;
+        self.back_chunk_as(rec, reg, frame, Backing::Mapped, &mut none)
     }
 
     /// Record `frame` as [`Ledger::back_chunk`] does, before memmgr maps
     /// it, and pin its chunk ([`ChunkEntry::pin`]), so no eviction takes the
     /// chunk while the run is written and mapped with G released
-    /// (`services/memmgr/docs/memory-pool.md` § Demand faults). The chunk's
-    /// pages count in no evictable resident total while it is pinned. The
-    /// fault ends with [`Ledger::unpin_chunk`] once the run is mapped, or
-    /// with [`Ledger::unback_chunk`] when it is not.
+    /// (`services/memmgr/docs/memory-pool.md` § Demand faults). The slots of
+    /// the record, the run's descriptor and the missing nodes of the chunk's
+    /// path, come from `cache` first, then from the free list
+    /// ([`Arena::take`]). The chunk's pages count in no evictable resident
+    /// total while it is pinned. The fault ends with [`Ledger::unpin_chunk`]
+    /// once the run is mapped, or with [`Ledger::unback_chunk`] when it is
+    /// not.
     ///
     /// # Errors
-    /// As [`Ledger::back_chunk`]'s.
+    /// As [`Ledger::back_chunk`]'s, [`BackError::NoSlot`] when `cache` and
+    /// the free list together hold fewer slots than [`Ledger::back_slots`].
     pub fn back_chunk_pinned(
         &mut self,
         rec: NodeIdx,
         reg: NodeIdx,
         frame: FrameDesc,
+        cache: &mut SlotCache,
     ) -> Result<(), BackError>
     {
-        self.back_chunk_as(rec, reg, frame, Backing::Pinned)
+        self.back_chunk_as(rec, reg, frame, Backing::Pinned, cache)
     }
 
-    /// [`Ledger::back_chunk`], pinning the chunk for [`Backing::Pinned`].
+    /// [`Ledger::back_chunk`], pinning the chunk for [`Backing::Pinned`] and
+    /// taking its slots from `cache` first.
     fn back_chunk_as(
         &mut self,
         rec: NodeIdx,
         reg: NodeIdx,
         frame: FrameDesc,
         backing: Backing,
+        cache: &mut SlotCache,
     ) -> Result<(), BackError>
     {
         let charged = self.record(rec).ok_or(BackError::NoRecord)?.budget;
@@ -3798,13 +3815,13 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             .back(first, frame.page_count, NODE_NULL)
             .map_err(BackError::Chunk)?;
         let path = chunk::missing_slots(&self.arena, node.table, height, index);
-        if self.arena.available() < path.saturating_add(1)
+        if self.arena.available_with(cache) < path.saturating_add(1)
         {
             return Err(BackError::NoSlot);
         }
         let run = self
             .arena
-            .alloc(Node::Frame(frame), entry.runs())
+            .take(cache, Node::Frame(frame), entry.runs())
             .ok_or(BackError::NoSlot)?;
         let backed = entry
             .back(first, frame.page_count, run)
@@ -3814,7 +3831,14 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             Backing::Pinned => backed.pin(),
             Backing::Mapped => backed,
         };
-        if !chunk::set_entry(&mut self.arena, &mut node.table, height, index, backed)
+        if !chunk::set_entry_from(
+            &mut self.arena,
+            cache,
+            &mut node.table,
+            height,
+            index,
+            backed,
+        )
         {
             self.arena.free(run);
             return Err(BackError::NoSlot);
@@ -6308,7 +6332,8 @@ mod tests
         let (mut l, _, rec, reg) = backed_ledger();
         let before = charged_and_resident(&l, rec);
         let va = BASE + 5 * CHUNK;
-        l.back_chunk_pinned(rec, reg, frame(7, 16, 0x7_0000, va))
+        let mut none = SlotCache::EMPTY;
+        l.back_chunk_pinned(rec, reg, frame(7, 16, 0x7_0000, va), &mut none)
             .unwrap();
         let pinned = l.chunk_at(reg, va);
         assert!(pinned.pinned());
@@ -6348,7 +6373,8 @@ mod tests
             let counts = charged_and_resident(&l, rec);
             let free = l.arena.free_count();
             let run = frame(8, pages, 0x8_0000, va);
-            l.back_chunk_pinned(rec, reg, run).unwrap();
+            let mut none = SlotCache::EMPTY;
+            l.back_chunk_pinned(rec, reg, run, &mut none).unwrap();
             // Only the run at the head of the list is taken back.
             assert!(
                 l.unback_chunk(rec, reg, frame(9, pages, 0x9_0000, va))
@@ -6377,6 +6403,78 @@ mod tests
     }
 
     #[test]
+    fn a_pinned_back_takes_its_slots_from_the_cache_first()
+    {
+        let (mut l, _, rec, reg) = backed_ledger();
+        // A chunk under no node of the table yet: its record takes its
+        // descriptor and the nodes of its path.
+        let va = BASE + 40 * CHUNK;
+        let need = l.back_slots(reg, va);
+        assert!(need > 1);
+        // Every free slot outside the reserve goes into caches, so the free
+        // list alone cannot hold the record.
+        let mut caches = Vec::new();
+        loop
+        {
+            let mut cache = SlotCache::EMPTY;
+            if l.arena.fill_cache(&mut cache) == 0
+            {
+                break;
+            }
+            caches.push(cache);
+        }
+        assert_eq!(l.arena.available(), 0);
+        let mut slots = caches[0];
+        assert_eq!(slots.len(), crate::SLOT_CACHE_SLOTS);
+        let free = l.arena.free_count();
+        l.back_chunk_pinned(rec, reg, frame(8, 16, 0x8_0000, va), &mut slots)
+            .unwrap();
+        assert_eq!(slots.len(), crate::SLOT_CACHE_SLOTS - need);
+        assert_eq!(l.arena.free_count(), free);
+        assert!(l.chunk_at(reg, va).pinned());
+        // With no slot in the cache and none on the list, it is refused and
+        // changes nothing.
+        let far = BASE + 20 * CHUNK;
+        let before = l.chunk_at(reg, far);
+        let mut none = SlotCache::EMPTY;
+        assert_eq!(
+            l.back_chunk_pinned(rec, reg, frame(9, 16, 0x9_0000, far), &mut none),
+            Err(BackError::NoSlot)
+        );
+        assert_eq!(l.chunk_at(reg, far), before);
+        assert_eq!(l.arena.free_count(), free);
+    }
+
+    #[test]
+    fn a_retry_after_an_undo_takes_from_the_free_list_what_the_cache_gave()
+    {
+        let (mut l, _, rec, reg) = backed_ledger();
+        let va = BASE + 40 * CHUNK;
+        let need = l.back_slots(reg, va);
+        assert!(need > 1);
+        // A cache holding exactly the record's slots.
+        let mut slots = SlotCache::EMPTY;
+        l.arena.fill_cache(&mut slots);
+        while slots.len() > need
+        {
+            l.arena.take(&mut slots, Node::Free, NODE_NULL).unwrap();
+        }
+        assert_eq!(l.back_slots_beyond(reg, va, &slots), 0);
+        let run = frame(8, 16, 0x8_0000, va);
+        l.back_chunk_pinned(rec, reg, run, &mut slots).unwrap();
+        assert!(slots.is_empty());
+        // The run is not mapped: its record is undone, its descriptor freed
+        // to the free list, and its chunk's path kept. The retry's record
+        // takes a descriptor the empty cache no longer holds.
+        l.unback_chunk(rec, reg, run).unwrap();
+        assert_eq!(l.back_slots(reg, va), 1);
+        assert_eq!(l.back_slots_beyond(reg, va, &slots), 1);
+        let retry = frame(8, 8, 0x8_0000, va);
+        l.back_chunk_pinned(rec, reg, retry, &mut slots).unwrap();
+        assert!(l.chunk_at(reg, va).pinned());
+    }
+
+    #[test]
     fn unback_chunk_returns_a_committed_run_to_promised()
     {
         let (mut l, _, rec, _) = backed_ledger();
@@ -6386,7 +6484,8 @@ mod tests
         let reg = l.region_exact(rec, base, 4 * CHUNK).unwrap();
         let promised = l.promised();
         let run = frame(8, 16, 0x8_0000, base);
-        l.back_chunk_pinned(rec, reg, run).unwrap();
+        let mut none = SlotCache::EMPTY;
+        l.back_chunk_pinned(rec, reg, run, &mut none).unwrap();
         assert_eq!(l.promised(), promised.saturating_sub(16));
         l.unback_chunk(rec, reg, run).unwrap();
         assert_eq!(l.promised(), promised);
@@ -6535,6 +6634,8 @@ mod tests
                     let (g, split, audit) = (&g, &split, &audit);
                     s.spawn(move || {
                         let mut x = 0x9E37_79B9_7F4A_7C15 ^ (t as u64 + 1);
+                        // The thread's arena slots, which record its runs.
+                        let mut slots = SlotCache::EMPTY;
                         for i in 0..FAULTS
                         {
                             let va = base + i * CHUNK;
@@ -6556,7 +6657,7 @@ mod tests
                                         }
                                     });
                                 let f = frame(run.cap_slot, 16, run.phys_base, va);
-                                l.back_chunk_pinned(rec, reg, f).unwrap();
+                                l.back_chunk_pinned(rec, reg, f, &mut slots).unwrap();
                                 (run, f)
                             };
                             // The write and the map, with G released.
@@ -6574,6 +6675,7 @@ mod tests
                                 {
                                     l.unpin_chunk(rec, reg, va);
                                 }
+                                l.arena.fill_cache(&mut slots);
                                 let room = l.normal_room(total);
                                 l.pool.begin_refill(&mut l.arena, cache, BOUND, room, split)
                             };

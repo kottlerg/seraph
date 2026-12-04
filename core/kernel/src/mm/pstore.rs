@@ -356,20 +356,20 @@ pub fn init_header()
     unsafe { core::ptr::write(header_ptr, written) };
     // The header's stores reach memory before any later store of this boot.
     core::sync::atomic::fence(Ordering::SeqCst);
-    let kib = size / 1024;
+    let size = crate::klog::ByteSize(size);
     match action
     {
         HeaderAction::Zero(ZeroReason::Fresh) =>
         {
-            crate::kprintln!(info: "pstore: {} KiB region zeroed, fresh", kib);
+            crate::kprintln!(info: "pstore: {} region zeroed, fresh", size);
         }
         HeaderAction::Zero(ZeroReason::HeaderInvalid) =>
         {
-            crate::kprintln!(warn: "pstore: {} KiB region zeroed, header invalid", kib);
+            crate::kprintln!(warn: "pstore: {} region zeroed, header invalid", size);
         }
         HeaderAction::Raise(count) =>
         {
-            crate::kprintln!(info: "pstore: {} KiB region kept, boot count {}", kib, count);
+            crate::kprintln!(info: "pstore: {} region kept, boot count {}", size, count);
         }
     }
 }

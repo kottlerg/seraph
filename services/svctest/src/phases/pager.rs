@@ -833,8 +833,9 @@ fn demand_fault_fragmented_phase(_: &Caps)
     assert_ram_identity();
     std::os::seraph::log!(
         "demand_fault_fragmented: fragmented pool, grants={grants} drawn={drawn_pages} pages \
-         holes={hole_count} free={free} bytes uncommitted={uncommitted} largest_run={largest} \
-         floor={floor} pages demand_pages={FRAGMENTED_REGION_PAGES}"
+         holes={hole_count} free={} uncommitted={uncommitted} largest_run={largest} \
+         floor={floor} pages demand_pages={FRAGMENTED_REGION_PAGES}",
+        byte_size::ByteSize(free)
     );
 }
 
@@ -908,8 +909,9 @@ fn cspace_topup_fragmented_phase(_: &Caps)
     assert_ram_identity();
     std::os::seraph::log!(
         "cspace_topup_fragmented: fragmented pool, grants={grants} drawn={drawn_pages} pages \
-         holes={hole_count} free={free} bytes uncommitted={uncommitted} largest_run={largest} \
-         floor={floor} pages headroom={before}->{after} slots"
+         holes={hole_count} free={} uncommitted={uncommitted} largest_run={largest} \
+         floor={floor} pages headroom={before}->{after} slots",
+        byte_size::ByteSize(free)
     );
 }
 

@@ -129,6 +129,7 @@ static ATTACHED: AtomicBool = AtomicBool::new(false);
 static COMMITTED: AtomicU64 = AtomicU64::new(0);
 static LAST_READ_SEQ: AtomicU64 = AtomicU64::new(0);
 static SINCE_US: AtomicU64 = AtomicU64::new(0);
+static STALLED_AT: AtomicU64 = AtomicU64::new(0);
 
 /// A record was appended since the last timer tick signalled the reader.
 static PENDING: AtomicBool = AtomicBool::new(false);
@@ -157,6 +158,7 @@ fn load_cursor() -> Cursor
         committed: COMMITTED.load(Ordering::Acquire),
         last_read_seq: LAST_READ_SEQ.load(Ordering::Relaxed),
         since_us: SINCE_US.load(Ordering::Relaxed),
+        stalled_at: STALLED_AT.load(Ordering::Relaxed),
     }
 }
 
@@ -174,14 +176,7 @@ pub fn print(level: Level, sink: Sink, args: core::fmt::Arguments)
     let us = crate::console::now_us();
     if ATTACHED.load(Ordering::Relaxed)
     {
-        let mut w = RING.begin();
-        let _ = core::fmt::Write::write_fmt(&mut w, args);
-        let us = us.unwrap_or(0);
-        let seq = RING.commit(w, us, level as u8);
-        let mut c = load_cursor();
-        c.on_append(seq, us);
-        SINCE_US.store(c.since_us, Ordering::Relaxed);
-        PENDING.store(true, Ordering::Release);
+        append(level, us.unwrap_or(0), args);
     }
     else
     {
@@ -192,6 +187,19 @@ pub fn print(level: Level, sink: Sink, args: core::fmt::Arguments)
     }
     // SAFETY: paired with lock_raw above.
     unsafe { KLOG_LOCK.unlock_raw(saved) };
+}
+
+/// Append one line as a record formed at `us`, and leave the reader's signal
+/// pending for the next tick. Under [`KLOG_LOCK`].
+fn append(level: Level, us: u64, args: core::fmt::Arguments)
+{
+    let mut w = RING.begin();
+    let _ = core::fmt::Write::write_fmt(&mut w, args);
+    let seq = RING.commit(w, us, level as u8);
+    let mut c = load_cursor();
+    c.on_append(seq, us);
+    SINCE_US.store(c.since_us, Ordering::Relaxed);
+    PENDING.store(true, Ordering::Release);
 }
 
 /// [`print`] for a userspace fault diagnostic, which written directly goes to
@@ -359,22 +367,32 @@ pub fn copy_out(from: u64, out: &mut [u8]) -> (usize, u64)
 /// Record a completed read (`ring::Cursor::on_read`): attach the reader,
 /// raise the committed mark to `ack_seq`, and note the last record it
 /// returned and, when it attached the reader or returned a new record, its
-/// time.
+/// time. A read that attaches a reader a stall detached appends one record
+/// saying so, naming the record the stall report named.
 pub fn complete_read(ack_seq: u64, returned_last: u64)
 {
     // SAFETY: released below; nothing here takes a lock.
     let saved = unsafe { KLOG_LOCK.lock_raw() };
+    let us = crate::console::now_us().unwrap_or(0);
     let mut c = load_cursor();
-    c.on_read(
-        ack_seq,
-        returned_last,
-        RING.newest_seq(),
-        crate::console::now_us().unwrap_or(0),
-    );
+    let reattached = c.on_read(ack_seq, returned_last, RING.newest_seq(), us);
     COMMITTED.fetch_max(c.committed, Ordering::AcqRel);
     LAST_READ_SEQ.store(c.last_read_seq, Ordering::Relaxed);
     SINCE_US.store(c.since_us, Ordering::Relaxed);
+    STALLED_AT.store(c.stalled_at, Ordering::Relaxed);
     ATTACHED.store(true, Ordering::Release);
+    if let Some(record) = reattached
+    {
+        // Every line written directly while the reader was detached was
+        // written under KLOG_LOCK, so this record follows the last of them:
+        // the reader writes it after them, closing the span of direct lines
+        // the stall report opened (core/kernel/docs/kernel-log.md § Readers).
+        append(
+            Level::Info,
+            us,
+            format_args!("klog: reader attached again, record={record}"),
+        );
+    }
     // SAFETY: paired with lock_raw above.
     unsafe { KLOG_LOCK.unlock_raw(saved) };
 }
@@ -402,7 +420,7 @@ pub unsafe fn tick(cpu: usize)
 }
 
 /// End the attach of a reader that has stalled, checked first without the
-/// lock and again under it.
+/// lock and again under it, and report the stall in the same hold.
 #[cfg(not(test))]
 fn stall_check()
 {
@@ -416,24 +434,33 @@ fn stall_check()
     {
         return;
     }
-    // SAFETY: released below; nothing here takes a lock.
+    // SAFETY: released below; the console lock, the one lock taken under
+    // KLOG_LOCK, is taken only after it.
     let saved = unsafe { KLOG_LOCK.lock_raw() };
-    let c = load_cursor();
-    let stalled = c.stalled(RING.newest_seq(), now, stall_us);
-    if stalled
+    let mut c = load_cursor();
+    if c.stalled(RING.newest_seq(), now, stall_us)
     {
+        let record = c.detach();
+        STALLED_AT.store(c.stalled_at, Ordering::Relaxed);
         ATTACHED.store(false, Ordering::Release);
+        // Written in the hold that detaches the reader, so it is the first
+        // line written directly, and the attach that ends the span finds it
+        // written (core/kernel/docs/kernel-log.md § Readers).
+        // SAFETY: the console is initialised before any record exists.
+        unsafe {
+            crate::console::write_line(
+                Sink::Console,
+                Some(now),
+                Level::Warn,
+                format_args!(
+                    "klog: reader stalled, record={record} stalled_for={} ms",
+                    now.saturating_sub(c.since_us) / 1000
+                ),
+            );
+        }
     }
     // SAFETY: paired with lock_raw above.
     unsafe { KLOG_LOCK.unlock_raw(saved) };
-    if stalled
-    {
-        crate::kprintln!(
-            warn: "klog: reader stalled, record={} stalled_for={} ms",
-            c.seen().saturating_add(1),
-            now.saturating_sub(c.since_us) / 1000
-        );
-    }
 }
 
 /// Signal the bound notification, if any, and wake the waiter it released.

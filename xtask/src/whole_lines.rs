@@ -36,11 +36,15 @@ use crate::error::{Result, bail, err};
 const EXCERPT: usize = 120;
 
 /// The bytes, in order, of the kernel's report that it detached a stalled
-/// log reader (`stall_check` in core/kernel/src/klog/mod.rs), its record
-/// number and its duration left out. The kernel writes it directly, so
-/// another line's bytes can stand between its own, and its bytes can fall on
-/// as many as [`STALL_REPORT_LINES`] log lines.
-const STALL_REPORT: &str = "[kernel] klog: reader stalled, record= stalled_for= ms";
+/// log reader (`stall_check` in core/kernel/src/klog/mod.rs) as the console
+/// shows it, from its stamp's opening bracket on, each `0` standing for the
+/// digits of a value. The kernel writes it directly, so another line's bytes can
+/// stand between its own, and its bytes can fall on as many as
+/// [`STALL_REPORT_LINES`] log lines.
+const STALL_REPORT: &str = "[0.0] WARN   [kernel] klog: reader stalled, record=0 stalled_for=0 ms";
+
+/// The start of the report after its stamp, on a line it opens.
+const STALL_REPORT_OPENING: &str = "WARN   [kernel] klog: reader stalled, record=";
 
 /// The log lines the stall report can fall on: one for its own line, and one
 /// more for each userspace line that ends while the kernel writes it.
@@ -383,9 +387,16 @@ const KERNEL_NAME: &str = "kernel";
 /// The 0-based index of the line a stall report that ends on line `at` starts
 /// on, when one does, looking no further back than line `from`: the latest
 /// line from which [`STALL_REPORT`]'s bytes run, in order, to line `at`
-/// within [`STALL_REPORT_LINES`] lines. The report's stamp and level come
-/// before those bytes, so a line just before that start that is not one
-/// console line holds the start of the report too.
+/// within [`STALL_REPORT_LINES`] lines.
+///
+/// A userspace line's own stamp can stand in for the report's on that line:
+/// when the kernel began its report inside the userspace line before, and that
+/// line's end came while the kernel wrote its stamp, the stamp's opening is on
+/// the line before. So when the line found does not open with the report
+/// itself, the line before it is taken too when it is not one console line and
+/// holds a `[` after its first byte, the report's opening bracket. A line that
+/// holds no such bracket, or one before a line the report opens, holds no byte
+/// of the report.
 fn report_start(lines: &[&str], from: usize, at: usize, numbered_prefix: &str) -> Option<usize>
 {
     let lowest = from.max(at.saturating_add(1).saturating_sub(STALL_REPORT_LINES));
@@ -397,22 +408,37 @@ fn report_start(lines: &[&str], from: usize, at: usize, numbered_prefix: &str) -
             STALL_REPORT,
         )
     })?;
+    let opens = lines
+        .get(start)
+        .and_then(|line| strip_stamp(line))
+        .is_some_and(|rest| rest.starts_with(STALL_REPORT_OPENING));
+    if opens
+    {
+        return Some(start);
+    }
     let before = start.checked_sub(1).filter(|&b| b >= from);
     Some(match before.and_then(|b| lines.get(b))
     {
-        Some(line) if whole_text(line, numbered_prefix).is_err() => start.saturating_sub(1),
+        Some(line)
+            if whole_text(line, numbered_prefix).is_err()
+                && line.char_indices().any(|(at, c)| at > 0 && c == '[') =>
+        {
+            start.saturating_sub(1)
+        }
         _ => start,
     })
 }
 
 /// Whether `needle`'s bytes occur in `hay` in order, not necessarily
-/// together.
+/// together, a `0` of `needle` matching any digit.
 fn is_subsequence(hay: impl Iterator<Item = u8>, needle: &str) -> bool
 {
     let mut want = needle.bytes().peekable();
     for b in hay
     {
-        if want.peek() == Some(&b)
+        if want
+            .peek()
+            .is_some_and(|&w| w == b || (w == b'0' && b.is_ascii_digit()))
         {
             want.next();
         }
@@ -1082,6 +1108,63 @@ mod tests
         ];
         let summary = check_log(&window(&split, 1, 3), TAG).unwrap();
         assert_eq!(summary.stalls[0].first, 4);
+    }
+
+    // Defect caught: a torn line just before a stall report taken into its
+    // span though it holds none of the report's bytes: one with no opening
+    // bracket of a stamp after its start, or any line before a report that
+    // opens its own line, so a tear the stall did not make passes there.
+    #[test]
+    fn a_torn_line_before_a_stall_report_that_holds_none_of_it_fails()
+    {
+        let tail = [
+            STALL_LINE.to_string(),
+            REATTACH_LINE.to_string(),
+            numbered(0, 2),
+        ];
+        let fragment: Vec<String> = [numbered(0, 0), numbered(0, 1), "ra=0x0 sp=0x0".to_string()]
+            .into_iter()
+            .chain(tail.clone())
+            .collect();
+        let err = check_log(&window(&fragment, 1, 3), TAG).unwrap_err();
+        assert!(format!("{err}").contains("log line 5: "), "{err}");
+        let torn: Vec<String> = [numbered(0, 0), format!("{}{FAULT_LINE}", numbered(0, 1))]
+            .into_iter()
+            .chain(tail)
+            .collect();
+        let err = check_log(&window(&torn, 1, 3), TAG).unwrap_err();
+        assert!(format!("{err}").contains("log line 4: "), "{err}");
+    }
+
+    // Defect caught: a stall report begun inside a userspace line whose end
+    // came while the kernel wrote its stamp left out of its span on that line,
+    // when the next userspace line's own stamp stands in for the rest of it,
+    // so a boot the stall alone tore fails.
+    #[test]
+    fn a_stall_report_begun_inside_the_line_before_opens_its_span_there()
+    {
+        let rest = tear(
+            "4.796040] WARN   [kernel] klog: reader stalled, record=304 stalled_for=1000 ms",
+            &numbered(0, 2),
+            1,
+        );
+        let body = vec![
+            numbered(0, 0),
+            format!("{}[  21", numbered(0, 1)),
+            rest,
+            REATTACH_LINE.to_string(),
+            numbered(0, 3),
+        ];
+        let summary = check_log(&window(&body, 1, 4), TAG).unwrap();
+        assert_eq!(
+            summary.stalls,
+            vec![StallSummary {
+                first: 4,
+                last: 7,
+                torn: 3
+            }]
+        );
+        assert_eq!(summary.unseen, 2);
     }
 
     // Defect caught: a second stall reported before the record of the first

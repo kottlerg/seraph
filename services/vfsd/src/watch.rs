@@ -250,8 +250,7 @@ fn driver_died(rt: &'static VfsdRuntime, queue: u64, ipc_buf: *mut u64)
         AfterDeath::Restart =>
         {
             std::os::seraph::log!(
-                warn: "fs driver of the mount on disk index {} died (reason={reason:#x}); \
-                 restarting it",
+                warn: "fs driver died, disk_index={} exit_reason={reason:#x}",
                 mount.disk
             );
             crate::restart::restart_mount(rt, idx, &mount, ipc_buf);
@@ -259,8 +258,7 @@ fn driver_died(rt: &'static VfsdRuntime, queue: u64, ipc_buf: *mut u64)
         AfterDeath::TearDown =>
         {
             std::os::seraph::log!(
-                warn: "fs driver of the mount on disk index {} died (reason={reason:#x}); \
-                 restart budget spent, tearing the mount down",
+                critical: "mount lost, disk_index={} exit_reason={reason:#x}",
                 mount.disk
             );
             crate::teardown_dead_mount(&mount, ipc_buf);
@@ -287,7 +285,7 @@ fn take_death(
     let reason = syscall::event_try_recv(queue).ok()?;
     if idx == ROOT_NODE
     {
-        root_lost(format_args!("its fs driver died (reason={reason:#x})"));
+        root_lost(format_args!("driver exit reason {reason:#x}"));
     }
     match backend.begin_restart(idx, crate::restart::now_ns())
     {
@@ -397,7 +395,7 @@ fn claim_in(
     let idx = backend.find_mounted(matches)?;
     if idx == ROOT_NODE
     {
-        root_lost(format_args!("its disk was removed"));
+        root_lost(format_args!("disk removed"));
     }
     begin_claim(rt, backend, idx).ok().map(|mount| (idx, mount))
 }
@@ -444,6 +442,6 @@ pub fn restore_claim(
 /// the end svcmgr observes carries this exit code.
 fn root_lost(why: core::fmt::Arguments<'_>) -> !
 {
-    std::os::seraph::log!(error: "FATAL: root filesystem lost: {why}; vfsd exits");
+    std::os::seraph::log!(critical: "FATAL: root filesystem lost, {why}");
     std::process::exit(EXIT_ROOT_LOST)
 }

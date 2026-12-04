@@ -203,7 +203,7 @@ fn identify_boot_disk(
     });
     let found = match &esp
     {
-        None => Err(String::from("the boot ESP was not reported")),
+        None => Err(String::from("boot ESP not reported")),
         Some(esp) =>
         {
             let held = disks
@@ -220,7 +220,7 @@ fn identify_boot_disk(
         {
             let disk = disks.get(boot.index);
             std::os::seraph::log!(
-                "boot disk: disk {} at {}",
+                "boot disk found, disk={} location={}",
                 disk.map_or(0, |d| d.ordinal),
                 Where(disk.and_then(|d| d.location))
             );
@@ -229,14 +229,14 @@ fn identify_boot_disk(
         Err(why) =>
         {
             std::os::seraph::log!(
-                error: "no boot disk: {why}; no disk takes a storage role (reported: controller at {})",
+                error: "no boot disk: {why}, controller={}",
                 Where(device.location)
             );
             if let Some(esp) = &esp
             {
                 let guid = storage_statement::format_guid(&esp.unique_guid);
                 std::os::seraph::log!(
-                    error: "no boot disk: reported ESP: partition {}, GUID {}, blocks {}+{}",
+                    error: "esp_partition={} esp_guid={} esp_first_lba={} esp_length_lba={}",
                     esp.number,
                     core::str::from_utf8(&guid).unwrap_or_default(),
                     esp.first_lba,
@@ -246,7 +246,7 @@ fn identify_boot_disk(
             for d in disks
             {
                 std::os::seraph::log!(
-                    error: "no boot disk: held disk {} at {}, {} partitions",
+                    error: "held_disk={} location={} partitions={}",
                     d.ordinal,
                     Where(d.location),
                     d.partitions.len()
@@ -271,7 +271,7 @@ impl core::fmt::Display for Where
                 "PCI {:04x}:{:02x}:{:02x}.{}",
                 pci.segment, pci.bus, pci.device, pci.function
             ),
-            None => f.write_str("no PCI location"),
+            None => f.write_str("none"),
         }
     }
 }
@@ -1383,7 +1383,7 @@ fn resolve_role(
     let Some(boot) = rt.boot_disk
     else
     {
-        std::os::seraph::log!(warn: "{want}: no partition: no boot disk");
+        std::os::seraph::log!(warn: "{want}: no partition, no boot disk");
         return Err(gpt::GptLookupError::NotFound);
     };
     let named = want
@@ -1445,7 +1445,7 @@ fn resolve_role(
         Ok((location, blk_ep, ordinal, at)) =>
         {
             std::os::seraph::log!(
-                "{want}: partition {how} at block {} on disk {ordinal} at {}",
+                "{want}: partition {how}, first_lba={} disk={ordinal} location={}",
                 location.first_lba,
                 Where(at)
             );
@@ -1456,24 +1456,21 @@ fn resolve_role(
             let why = match e
             {
                 gpt::GptLookupError::NotFound => "none found",
-                gpt::GptLookupError::DuplicateTie => "two or more answer equally; none taken",
-                gpt::GptLookupError::WrongType =>
-                {
-                    "the named partition is of another type; not taken"
-                }
-                gpt::GptLookupError::Elsewhere { .. } => "not on its disk",
+                gpt::GptLookupError::DuplicateTie => "tied",
+                gpt::GptLookupError::WrongType => "wrong type",
+                gpt::GptLookupError::Elsewhere { .. } => "on another disk",
             };
             match (bound, seen)
             {
                 (Some(bound), Some((ordinal, at))) => std::os::seraph::log!(
-                    warn: "{want}: no partition {how}: not on {bound}; seen on disk {ordinal} at {}; not taken",
+                    warn: "{want}: no partition {how}, bound={bound} seen_disk={ordinal} seen_location={}",
                     Where(at)
                 ),
                 (Some(bound), None) =>
                 {
-                    std::os::seraph::log!(warn: "{want}: no partition {how} on {bound}: {why}");
+                    std::os::seraph::log!(warn: "{want}: no partition {how} on {bound}, {why}");
                 }
-                (None, _) => std::os::seraph::log!(warn: "{want}: no partition {how}: {why}"),
+                (None, _) => std::os::seraph::log!(warn: "{want}: no partition {how}, {why}"),
             }
             Err(e)
         }

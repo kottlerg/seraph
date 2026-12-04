@@ -69,14 +69,14 @@ const NO_SWAP_MARKER: &str = "no swap partition; swap stays in RAM";
 /// The text of vfsd's line for a role whose named partition is not on the
 /// disk the statement binds it to, after the role's name and up to that
 /// disk. Kept in sync with `resolve_role` in `services/vfsd/src/main.rs`.
-const ELSEWHERE_MARKER: &str = ": no partition named by the storage statement: not on ";
+const ELSEWHERE_MARKER: &str = ": no partition named by the storage statement, bound=";
 
 /// vfsd's line naming the location the bootloader reported, its text from
 /// `PCI ` on.
 const CONTROLLER_MARKER: &str = "boot controller: ";
 
 /// vfsd's line naming the boot disk and its location.
-const BOOT_DISK_MARKER: &str = "boot disk: disk ";
+const BOOT_DISK_MARKER: &str = "boot disk found, ";
 
 /// vfsd's line when it found no boot disk.
 const NO_BOOT_DISK_MARKER: &str = "no boot disk: ";
@@ -352,8 +352,8 @@ fn untaken(lines: &[String], role: &str, controller: &str) -> Result<()>
     let line = after(lines, &format!("{role}{ELSEWHERE_MARKER}"))
         .with_context(|| format!("vfsd logged no sighting of {role}'s named partition"))?;
     let (bound, seen) = line
-        .split_once("; seen on disk ")
-        .and_then(|(bound, rest)| Some((bound, location(rest.strip_suffix("; not taken")?)?)))
+        .split_once(" seen_disk=")
+        .and_then(|(bound, rest)| Some((bound, rest.split_once(" seen_location=")?.1)))
         .with_context(|| format!("{role}: no bound disk and sighting in {line}"))?;
     if !bound.starts_with("PCI ") || bound == seen || bound == controller || seen == controller
     {
@@ -376,10 +376,10 @@ fn after<'a>(lines: &'a [String], marker: &str) -> Option<&'a str>
         .find_map(|line| line.split_once(marker).map(|(_, rest)| rest.trim_end()))
 }
 
-/// The location a vfsd line ends in: the text after its last ` at `.
+/// The location a vfsd line ends in: the text after its last ` location=`.
 fn location(line: &str) -> Option<&str>
 {
-    line.rsplit_once(" at ").map(|(_, at)| at)
+    line.rsplit_once(" location=").map(|(_, at)| at)
 }
 
 #[cfg(test)]
@@ -393,11 +393,11 @@ mod tests
     }
 
     const CONTROLLER: &str = "boot controller: PCI 0000:00:10.0";
-    const BOOT_DISK: &str = "boot disk: disk 0 at PCI 0000:00:10.0";
+    const BOOT_DISK: &str = "boot disk found, disk=0 location=PCI 0000:00:10.0";
     const ROOT: &str =
-        "root: partition on the boot disk at block 133120 on disk 0 at PCI 0000:00:10.0";
+        "root: partition on the boot disk, first_lba=133120 disk=0 location=PCI 0000:00:10.0";
     const ESP: &str =
-        "/esp: partition on the boot disk at block 2048 on disk 0 at PCI 0000:00:10.0";
+        "/esp: partition on the boot disk, first_lba=2048 disk=0 location=PCI 0000:00:10.0";
 
     // Defect caught: a role given to the second disk, or a boot disk away
     // from the boot controller, read as a pass.
@@ -409,8 +409,8 @@ mod tests
             BOOT_DISK,
             ROOT,
             ESP,
-            "/data: partition on the boot disk at block 264192 on disk 0 at PCI 0000:00:10.0",
-            "swap: partition on the boot disk at block 395264 on disk 0 at PCI 0000:00:10.0",
+            "/data: partition on the boot disk, first_lba=264192 disk=0 location=PCI 0000:00:10.0",
+            "swap: partition on the boot disk, first_lba=395264 disk=0 location=PCI 0000:00:10.0",
         ]);
         check(&on_boot, [On::BootDisk; 4]).unwrap();
         check(&on_boot, [On::BootDisk, On::BootDisk, On::Named, On::Named]).unwrap_err();
@@ -420,8 +420,8 @@ mod tests
             BOOT_DISK,
             ROOT,
             ESP,
-            "/data: partition named by the storage statement at block 2048 on disk 1 at PCI 0000:00:12.0",
-            "swap: partition named by the storage statement at block 133120 on disk 1 at PCI 0000:00:12.0",
+            "/data: partition named by the storage statement, first_lba=2048 disk=1 location=PCI 0000:00:12.0",
+            "swap: partition named by the storage statement, first_lba=133120 disk=1 location=PCI 0000:00:12.0",
         ]);
         check(&named, [On::BootDisk, On::BootDisk, On::Named, On::Named]).unwrap();
         check(&named, [On::BootDisk; 4]).unwrap_err();
@@ -429,16 +429,16 @@ mod tests
         let stray = lines(&[
             CONTROLLER,
             BOOT_DISK,
-            "root: partition on the boot disk at block 133120 on disk 1 at PCI 0000:00:12.0",
+            "root: partition on the boot disk, first_lba=133120 disk=1 location=PCI 0000:00:12.0",
             ESP,
-            "/data: partition on the boot disk at block 264192 on disk 0 at PCI 0000:00:10.0",
-            "swap: partition on the boot disk at block 395264 on disk 0 at PCI 0000:00:10.0",
+            "/data: partition on the boot disk, first_lba=264192 disk=0 location=PCI 0000:00:10.0",
+            "swap: partition on the boot disk, first_lba=395264 disk=0 location=PCI 0000:00:10.0",
         ]);
         check(&stray, [On::BootDisk; 4]).unwrap_err();
 
         let elsewhere = lines(&[
             CONTROLLER,
-            "boot disk: disk 1 at PCI 0000:00:12.0",
+            "boot disk found, disk=1 location=PCI 0000:00:12.0",
             ROOT,
             ESP,
         ]);
@@ -457,8 +457,8 @@ mod tests
             BOOT_DISK,
             ROOT,
             ESP,
-            "/data: no partition named by the storage statement: not on PCI 0000:00:12.0; seen on disk 1 at PCI 0000:00:11.0; not taken",
-            "swap: no partition named by the storage statement: not on PCI 0000:00:12.0; seen on disk 1 at PCI 0000:00:11.0; not taken",
+            "/data: no partition named by the storage statement, bound=PCI 0000:00:12.0 seen_disk=1 seen_location=PCI 0000:00:11.0",
+            "swap: no partition named by the storage statement, bound=PCI 0000:00:12.0 seen_disk=1 seen_location=PCI 0000:00:11.0",
         ]);
         untaken.push("[swapd] no swap partition; swap stays in RAM".into());
         check(&untaken, moved).unwrap();
@@ -470,8 +470,8 @@ mod tests
             BOOT_DISK,
             ROOT,
             ESP,
-            "/data: partition named by the storage statement at block 2048 on disk 1 at PCI 0000:00:11.0",
-            "swap: no partition named by the storage statement: not on PCI 0000:00:12.0; seen on disk 1 at PCI 0000:00:11.0; not taken",
+            "/data: partition named by the storage statement, first_lba=2048 disk=1 location=PCI 0000:00:11.0",
+            "swap: no partition named by the storage statement, bound=PCI 0000:00:12.0 seen_disk=1 seen_location=PCI 0000:00:11.0",
             "[swapd] no swap partition; swap stays in RAM",
         ]);
         check(&taken, moved).unwrap_err();
@@ -481,8 +481,8 @@ mod tests
             BOOT_DISK,
             ROOT,
             ESP,
-            "/data: no partition named by the storage statement on PCI 0000:00:12.0: none found",
-            "swap: no partition named by the storage statement: not on PCI 0000:00:12.0; seen on disk 1 at PCI 0000:00:11.0; not taken",
+            "/data: no partition named by the storage statement on PCI 0000:00:12.0, none found",
+            "swap: no partition named by the storage statement, bound=PCI 0000:00:12.0 seen_disk=1 seen_location=PCI 0000:00:11.0",
             "[swapd] no swap partition; swap stays in RAM",
         ]);
         check(&unseen, moved).unwrap_err();
@@ -495,7 +495,7 @@ mod tests
     {
         let none = lines(&[
             CONTROLLER,
-            "no boot disk: no disk at the reported location; no disk takes a storage role",
+            "no boot disk: no disk at the reported location, controller=PCI 0000:00:10.0",
         ]);
         check(&none, [On::BootDisk; 4]).unwrap_err();
         let missing = lines(&[CONTROLLER, BOOT_DISK, ROOT, ESP]);

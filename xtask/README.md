@@ -1639,7 +1639,7 @@ disk:` and role lines (`root:`, `/esp:`, `/data:`, `swap:`, each naming its disk
    `/esp` on the boot disk, `/data` and swap named by the staged statement on the second disk;
 2. the same images, `disk-data.img` at slot `0x11`, a location the statement does not name: the
    root and `/esp` on the boot disk, `/data` and swap not taken, each with vfsd's `no partition
-   named by the storage statement: not on` line naming the disk it was seen on;
+   named by the storage statement, bound=` line naming the disk it was seen on;
 3. the single image, and a foreign disk (`target/xtask/storage-roles/foreign.img`, authored by
    `disk::create_foreign_image`) on the second slot whose four partitions carry priority `0xFFFF`
    under unique GUIDs of their own: every role on the boot disk;

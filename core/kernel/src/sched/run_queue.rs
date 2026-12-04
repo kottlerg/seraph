@@ -410,7 +410,9 @@ pub enum FrontSegment
 /// Intrusive FIFO queue of the ready TCBs of one run queue (a single RT level,
 /// or every fair level together), except that a TCB preempted, or dequeued
 /// and handed back undispatched, returns to the head
-/// ([`enqueue_head`](Self::enqueue_head)), keeping its turn, and that a passed
+/// ([`enqueue_head`](Self::enqueue_head)), keeping its turn, a fair TCB taken
+/// from the tail and handed back returning instead to the first place at the
+/// tail with the due point it kept (`QueueEnd::TailHead`), and that a passed
 /// or displaced TCB joins the front segment at its end
 /// ([`enqueue_front`](Self::enqueue_front)). In the fair queue the front
 /// segment is the run of TCBs at the head that these two links put there, and

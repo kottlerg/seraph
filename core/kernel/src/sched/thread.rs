@@ -893,7 +893,9 @@ pub struct ThreadControlBlock
     /// whether it is in the front segment or at the tail, the quantum it
     /// counts in the queue's sum, its due point, and its due-chain links. Owned by
     /// the `scheduler.lock` of the CPU whose fair queue links it; out of any
-    /// fair queue it is [`FairLink::OUT`](super::run_queue::FairLink::OUT).
+    /// fair queue it is [`FairLink::OUT`](super::run_queue::FairLink::OUT),
+    /// except that a TCB taken from a tail keeps its due point there, which a
+    /// hand-back to that tail reads.
     pub fair: super::run_queue::FairLink,
 
     /// Global single-link tag: the priority level this TCB is currently linked

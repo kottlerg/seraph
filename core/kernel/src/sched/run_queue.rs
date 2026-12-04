@@ -1157,8 +1157,11 @@ pub struct PerCpuScheduler
     /// thread's priority changed: no level's mask has every bit (none has the
     /// idle queue's), so the next return to user mode with a thread queued
     /// sees it and re-records the level before it decides
-    /// (`sched::preempt_if_outranked`). Written by this CPU wherever it writes
-    /// `current_level`, and by `sys_thread_set_priority` on any CPU, under the
+    /// (`sched::preempt_if_outranked`). Written by this CPU at every
+    /// [`set_current_level`](Self::set_current_level), and not at the dispatch's
+    /// first record of `current_level` under `lock` (`dequeue_highest`,
+    /// [`record_direct_pass`](Self::record_direct_pass)), which leaves it as it
+    /// was until the flip; and by `sys_thread_set_priority` on any CPU, under the
     /// running thread's `sched_lock`, with `LEVEL_STALE` only; read by this CPU
     /// alone, Relaxed, as `non_empty` is.
     outranking: AtomicU32,
@@ -2741,9 +2744,11 @@ impl PerCpuScheduler
     /// pull may take them.
     ///
     /// The rule reads this CPU's running level, which its `schedule` stores
-    /// after it releases `self.lock`, so two reads under the lock can differ: a
-    /// caller that judges a scan against the rule passes the scan the value it
-    /// judges by ([`find_runnable_in`](Self::find_runnable_in)).
+    /// under `self.lock` at the dispatch and at the same-thread re-mark, and
+    /// after it releases it at the flip or as the idle level, so two reads
+    /// under the lock can differ: a caller that judges a scan against the rule
+    /// passes the scan the value it judges by
+    /// ([`find_runnable_in`](Self::find_runnable_in)).
     pub fn front_segment(&self, puller: Puller) -> FrontSegment
     {
         let fair_rank = level_rank(syscall::PRIORITY_MIN);

@@ -646,8 +646,8 @@ impl KernelMmio
     #[expect(
         clippy::large_stack_frames,
         reason = "the returned `KernelMmio` (about 3 KiB: 128 `IoApicEntry`s of 24 B) and its \
-                  temporaries; on the bootloader's stack, the UEFI boot-services stack of at \
-                  least 128 KiB (the kernel evaluates it only in a constant)"
+                  temporaries; on the bootloader's own 128 KiB stack (the kernel evaluates it \
+                  only in a constant)"
     )]
     pub const fn zero() -> Self
     {

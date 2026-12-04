@@ -28,7 +28,8 @@ The implementation lives in [`core/boot/src/memory_map.rs`](../src/memory_map.rs
 `EfiBootServices*` → `Usable` is deliberate: those regions are dead
 after `ExitBootServices` and represent the largest usable reclaim on a
 typical system. They still hold what firmware and the bootloader left there
-(the UEFI stack the bootloader runs on is `EfiBootServicesData`), so the kernel
+(the bootloader's own stack is `EfiBootServicesData`,
+[uefi-environment.md](uefi-environment.md) § Stack), so the kernel
 zeroes every page it drains from them before minting it to userspace
 ([initialization.md § Phase 7](../../kernel/docs/initialization.md#phase-7-capability-system)).
 `EfiRuntimeServices*` → `Reserved` keeps firmware runtime

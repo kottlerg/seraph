@@ -17,11 +17,12 @@ here; detailed implementation is in the referenced document.
 ### Step 1: UEFI Protocol Discovery
 
 `efi_main` receives an `EFI_HANDLE image_handle` and a pointer to the UEFI system
-table. Before step 1, `efi_main` discovers the serial UART (`arch::current::pre_serial_init`;
-a no-op on x86-64) and initializes the serial console. Step 1 then locates the protocols
-needed for the rest of the boot: it opens the loaded-image and file-system protocols,
-then connects every controller so firmware binds drivers such as virtio-gpu to GOP, and
-only then queries GOP:
+table. Before step 1, `efi_main` switches to the bootloader's own stack
+([uefi-environment.md](uefi-environment.md) § Stack), then discovers the serial UART
+(`arch::current::pre_serial_init`; a no-op on x86-64) and initializes the serial console. Step
+1 then locates the protocols needed for the rest of the boot: it opens the loaded-image and
+file-system protocols, then connects every controller so firmware binds drivers such as
+virtio-gpu to GOP, and only then queries GOP:
 
 - `EFI_LOADED_IMAGE_PROTOCOL` — to find the device handle for the boot volume
 - `EFI_SIMPLE_FILE_SYSTEM_PROTOCOL` — to open the EFI System Partition filesystem
@@ -62,9 +63,9 @@ A machine's floor above the store's is fatal (`BootError::FloorAboveStore`), and
 malformed variable (`BootError::FloorMalformed`), before any object is loaded; a read the
 firmware fails is one warning, and the boot runs on the store's floor.
 
-Next, before any other allocation of the boot but the buffer of the entry memory-map snapshot,
-the bootloader reserves the persistent-store region (§ Persistent store below), unless the
-`\EFI\seraph\nopstore` knob is present.
+Next, before any other allocation of the boot but the bootloader's stack and the buffer of the
+entry memory-map snapshot, the bootloader reserves the persistent-store region (§ Persistent
+store below), unless the `\EFI\seraph\nopstore` knob is present.
 
 Detail: [uefi-environment.md](uefi-environment.md)
 
@@ -423,7 +424,9 @@ until the kernel reclaims or remaps them ([memory-map.md](memory-map.md)).
 
 ### Step 10: Kernel Handoff
 
-CPU state is established per the boot protocol and the kernel entry point is called.
+The bootloader logs the deepest use of its own stack and judges it
+([uefi-environment.md](uefi-environment.md) § Stack). CPU state is then established per the boot
+protocol and the kernel entry point is called.
 This step is the point of no return: the bootloader has no code to execute after the
 jump, and `kernel_entry` is declared `-> !`.
 
@@ -464,11 +467,12 @@ The base is remembered in the UEFI variable `SeraphPstore` under the Seraph vend
 bytes, the base little-endian, with exactly the attributes non-volatile and boot-services access
 ([uefi-environment.md](uefi-environment.md) § Variable Services). Without runtime access, no
 operating system can set it. `pstore::reserve` runs before any other allocation of the boot but
-one: the buffer of the memory-map snapshot that `efi_main` takes at entry
-([firmware-parsing.md](firmware-parsing.md) § Table Bounds), which the firmware places
-(`AllocateAnyPages`). That buffer is the only allocation of the boot that can hold the base an
-earlier boot recorded, and only a base the `AllocateAnyPages` fallback below chose, in which case
-the region is placed afresh. The reservation runs as follows:
+two, which the firmware places (`AllocateAnyPages`): the bootloader's own stack, which `efi_main`
+allocates first ([uefi-environment.md](uefi-environment.md) § Stack), and the buffer of the
+memory-map snapshot it takes next ([firmware-parsing.md](firmware-parsing.md) § Table Bounds).
+Those two are the only allocations of the boot that can hold the base an earlier boot recorded,
+and only a base the `AllocateAnyPages` fallback below chose, in which case the region is placed
+afresh. The reservation runs as follows:
 
 1. It reads the variable. Another length, other attributes, or a base that is zero, not
    page-aligned, or wraps the address space is ignored and later overwritten.

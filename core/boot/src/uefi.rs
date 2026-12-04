@@ -1011,6 +1011,40 @@ pub unsafe fn file_read(file: *mut EfiFileProtocol, buffer: &mut [u8]) -> Result
 /// `bs` must be a valid pointer to UEFI boot services (before `ExitBootServices`).
 pub unsafe fn allocate_pages(bs: *mut EfiBootServices, count: usize) -> Result<u64, BootError>
 {
+    // SAFETY: forwarded caller contract.
+    unsafe { allocate_typed_any(bs, EFI_LOADER_DATA, count) }
+}
+
+/// Allocate `count` pages at any available physical address as
+/// `EfiBootServicesData`: the bootloader's own stack (`crate::stack`), which
+/// the memory map hands on as `Usable` and which is dead once the handoff
+/// trampoline has switched to the kernel's stack.
+///
+/// # Errors
+/// `BootError::OutOfMemory` when `AllocatePages` fails.
+///
+/// # Safety
+/// `bs` must be a valid pointer to UEFI boot services (before `ExitBootServices`).
+pub unsafe fn allocate_boot_services_pages(
+    bs: *mut EfiBootServices,
+    count: usize,
+) -> Result<u64, BootError>
+{
+    // SAFETY: forwarded caller contract.
+    unsafe { allocate_typed_any(bs, EFI_BOOT_SERVICES_DATA, count) }
+}
+
+/// `AllocatePages(AllocateAnyPages, memory_type, count)`; returns the
+/// allocated physical base.
+///
+/// # Safety
+/// `bs` must be valid boot services (before `ExitBootServices`).
+unsafe fn allocate_typed_any(
+    bs: *mut EfiBootServices,
+    memory_type: u32,
+    count: usize,
+) -> Result<u64, BootError>
+{
     let mut addr: u64 = 0;
     // SAFETY: `bs` points to valid boot services (caller contract), so the `allocate_pages` entry
     // is readable.
@@ -1019,7 +1053,7 @@ pub unsafe fn allocate_pages(bs: *mut EfiBootServices, count: usize) -> Result<u
     let status = unsafe {
         allocate_pages_fn(
             ALLOCATE_ANY_PAGES,
-            EFI_LOADER_DATA,
+            memory_type,
             count,
             core::ptr::addr_of_mut!(addr),
         )

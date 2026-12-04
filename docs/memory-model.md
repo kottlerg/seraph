@@ -332,7 +332,7 @@ late-mint for the AP trampoline page) for the authoritative
 mechanism. Neither bootloader scratch nor firmware leftovers reach userspace
 with their contents intact: Phase 9 zeroes every recorded range before init
 runs, and Phase 7 zeroes every page of free RAM it drains into Memory caps,
-the UEFI stack the bootloader ran on among them.
+the bootloader's own stack among them.
 
 ### Buddy Allocator
 

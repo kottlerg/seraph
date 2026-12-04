@@ -138,18 +138,44 @@ kept; the bootloader does not implement a heap, and the scratch it keeps past
 
 ## Stack
 
-The bootloader runs on the stack the firmware enters `efi_main` on, before and after
-`ExitBootServices`, until step 10 switches to the kernel handoff stack it allocated
-([boot-flow.md](boot-flow.md)). It allocates no stack of its own. The UEFI specification
-guarantees an image 128 KiB or more of available stack space during boot services, in the
-calling convention it sets for each of x64 and RISC-V, so 128 KiB bounds the bootloader's
-deepest call chain. A quarter of it, 32768 bytes, is the bootloader's `large_stack_frames`
-threshold (`stack-size-threshold` in `core/boot/clippy.toml`;
+`efi_main` uses the stack the firmware enters it on for its own frame and one `AllocatePages`
+call, and for nothing deeper (`core/boot/src/stack.rs`). It allocates 33 pages of
+`EfiBootServicesData` (`AllocateAnyPages`), paints them, and switches to the top 32, 128 KiB,
+before any other call (`arch::current::run_on_stack`). Every later step, those after
+`ExitBootServices` included, runs on that stack until step 10's handoff trampoline loads the
+kernel handoff stack ([boot-flow.md](boot-flow.md)). Firmware code the bootloader calls, and the
+firmware's interrupt handlers while boot services run, run on it too. The lowest page is a painted
+band below the stack.
+
+The firmware's stack is not relied on beyond entry. The UEFI specification guarantees an image
+128 KiB or more of available stack space during boot services, in the calling convention it sets
+for each of x64 and RISC-V; it does not keep the firmware's own data out of the memory below the
+stack pointer an image is entered with. EDK2's RISC-V `virt` firmware keeps the device tree it
+describes the platform with, which the HOB list names and its drivers read while boot services
+run, directly below that stack: under Ubuntu's `qemu-efi-riscv64` 2025.11-3ubuntu7.4 build, on
+QEMU's `virt` machine, the device tree's 16 KiB end 19 KiB below the entry stack pointer. Use
+past those 19 KiB overwrites the device tree's strings block, from which the firmware's timer
+library reads `timebase-frequency` on its first stall.
+
+The stack lies in `EfiBootServicesData` memory, which the memory map hands to the kernel as
+`Usable` ([memory-map.md](memory-map.md)). It is live until the handoff trampoline loads the
+kernel handoff stack; nothing frees it before then, and nothing uses it after. The kernel takes it
+as free RAM and zeroes it before minting it to userspace.
+
+Right before step 10, the bootloader reads the paint back and logs the deepest use:
+`boot: stack peak=<bytes> size=128 KiB`, under 28 KiB on riscv64 and under 29 KiB on x86_64 in
+the debug build under QEMU. Use past half the stack (`stack::WARN_BYTES`, 64 KiB) stops a debug
+build with `SERAPH BOOT FATAL:`, which `cargo xtask run` classifies as a failed boot, so growth
+fails CI's debug boots while it still fits; in a release build it is a warning, since a firmware
+whose own calls run deeper must not stop a boot that fits. Use that reaches the band stops every
+build. A firmware that gives no pages for the stack leaves the boot on the firmware's stack, with
+a warning.
+
+A quarter of the 128 KiB, 32768 bytes, is the bootloader's `large_stack_frames` threshold
+(`stack-size-threshold` in `core/boot/clippy.toml`;
 [docs/coding-standards.md](../../../docs/coding-standards.md) § Clippy). A signature
 verification, its certificate's included, was measured at under 11 KiB of the 128 KiB
-([docs/signing.md](../../../docs/signing.md) § Composite Signature). The firmware's stack
-lies in `EfiBootServicesData` memory, which the kernel zeroes before minting it to userspace
-([memory-map.md](memory-map.md)).
+([docs/signing.md](../../../docs/signing.md) § Composite Signature).
 
 ---
 

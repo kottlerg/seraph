@@ -28,7 +28,7 @@
 //! reserves no free page.
 
 use core::mem::offset_of;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arena::{Arena, NODE_NULL, Node, NodeIdx, SlotStore};
 use crate::ledger::Commit;
@@ -559,29 +559,63 @@ pub unsafe fn reserve<S: SlotStore>(
     pages: u64,
 ) -> Result<(), ChargeError>
 {
-    let mut cur = idx;
-    while let Some(b) = node(arena, cur)
+    // SAFETY: the caller's contract.
+    unsafe { reserve_in(arena, idx, pages) }
+}
+
+/// A budget chain whose counters a reservation reaches through a shared
+/// reference ([`reserve`]): the arena's, or a proof's.
+trait Chain
+{
+    /// The node `idx`: its counter `count` as an atomic, `None` when it
+    /// has no counters slot; its max; and its parent. `None` past the top of
+    /// the chain.
+    ///
+    /// # Safety
+    /// As [`reserve`]'s.
+    unsafe fn step(&self, idx: NodeIdx, count: Count)
+    -> Option<(Option<&AtomicU64>, u64, NodeIdx)>;
+}
+
+impl<S: SlotStore> Chain for Arena<S>
+{
+    unsafe fn step(&self, idx: NodeIdx, count: Count)
+    -> Option<(Option<&AtomicU64>, u64, NodeIdx)>
     {
+        let b = node(self, idx)?;
         // SAFETY: the caller's contract: no access of the slot whole overlaps.
-        let raised = unsafe { arena.cell(b.cells, Count::Subtree) }.is_none_or(|cell| {
-            cell.try_update(Ordering::Relaxed, Ordering::Relaxed, |subtree| {
+        Some((unsafe { self.cell(b.cells, count) }, b.max, b.parent))
+    }
+}
+
+/// [`reserve`] over the chain `chain`.
+///
+/// # Safety
+/// As [`reserve`]'s.
+unsafe fn reserve_in<C: Chain>(chain: &C, idx: NodeIdx, pages: u64) -> Result<(), ChargeError>
+{
+    let mut cur = idx;
+    // SAFETY: the caller's contract.
+    while let Some((cell, max, parent)) = unsafe { chain.step(cur, Count::Subtree) }
+    {
+        let raised = cell.is_none_or(|cell| {
+            crate::cas_update(cell, |subtree| {
                 subtree
                     .checked_add(pages)
-                    .filter(|&s| b.max == NO_MAX || s <= b.max)
+                    .filter(|&s| max == NO_MAX || s <= max)
             })
             .is_ok()
         });
         if !raised
         {
             // SAFETY: as above.
-            unsafe { lower_subtrees(arena, idx, cur, pages) };
+            unsafe { lower_subtrees(chain, idx, cur, pages) };
             return Err(ChargeError::Limit);
         }
-        cur = b.parent;
+        cur = parent;
     }
-    if let Some(b) = node(arena, idx)
-        // SAFETY: as above.
-        && let Some(own) = unsafe { arena.cell(b.cells, Count::Own) }
+    // SAFETY: as above.
+    if let Some((Some(own), _, _)) = unsafe { chain.step(idx, Count::Own) }
     {
         own.fetch_add(pages, Ordering::Relaxed);
     }
@@ -598,9 +632,8 @@ pub unsafe fn reserve<S: SlotStore>(
 /// [`reserve`] and are charged to it still.
 pub unsafe fn unreserve<S: SlotStore>(arena: &Arena<S>, idx: NodeIdx, pages: u64)
 {
-    if let Some(b) = node(arena, idx)
-        // SAFETY: the caller's contract.
-        && let Some(own) = unsafe { arena.cell(b.cells, Count::Own) }
+    // SAFETY: the caller's contract.
+    if let Some((Some(own), _, _)) = unsafe { arena.step(idx, Count::Own) }
     {
         own.fetch_sub(pages, Ordering::Relaxed);
     }
@@ -614,18 +647,18 @@ pub unsafe fn unreserve<S: SlotStore>(arena: &Arena<S>, idx: NodeIdx, pages: u64
 ///
 /// # Safety
 /// As [`reserve`]'s.
-unsafe fn lower_subtrees<S: SlotStore>(arena: &Arena<S>, idx: NodeIdx, stop: NodeIdx, pages: u64)
+unsafe fn lower_subtrees<C: Chain>(chain: &C, idx: NodeIdx, stop: NodeIdx, pages: u64)
 {
     let mut cur = idx;
     while cur != stop
-        && let Some(b) = node(arena, cur)
-    {
         // SAFETY: the caller's contract.
-        if let Some(cell) = unsafe { arena.cell(b.cells, Count::Subtree) }
+        && let Some((cell, _, parent)) = unsafe { chain.step(cur, Count::Subtree) }
+    {
+        if let Some(cell) = cell
         {
             cell.fetch_sub(pages, Ordering::Relaxed);
         }
-        cur = b.parent;
+        cur = parent;
     }
 }
 
@@ -848,7 +881,7 @@ pub unsafe fn count_resident_shared<S: SlotStore>(
         // SAFETY: the caller's contract.
         if let Some(cell) = unsafe { arena.cell(b.cells, count) }
         {
-            let _ = cell.try_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
+            let _ = crate::cas_update(cell, |held| {
                 debug_assert!(
                     held.saturating_add(gained) >= lost,
                     "count_resident_shared: {lost} pages over the node's resident"
@@ -1469,11 +1502,13 @@ mod tests
 mod proofs
 {
     use super::*;
-    use crate::arena::test_store::VecStore;
 
     /// The most pages a count or a reservation holds in the proof: far above
     /// any pool, and low enough that no sum of two overflows.
     const PAGES_BOUND: u64 = 1 << 40;
+
+    /// The nodes of the proof's chain.
+    const NODES: usize = 3;
 
     /// Any max, [`NO_MAX`] among them.
     fn any_max() -> u64
@@ -1491,86 +1526,82 @@ mod proofs
         count
     }
 
-    // Bounds: one arena page, whose carving loop runs `SLOTS_PER_PAGE` times,
-    // which bounds every loop the proof reaches (each walk of the chain runs
-    // at most 3 times); a chain of three nodes, each of any max and any
-    // subtree and own count, and the reservation made at any of them, so a
-    // chain of one, two or three nodes; any page count of at least 1, as a
-    // fault's. Every chain a reservation walks is one of these: the property
-    // is per node, and a longer chain repeats a node's step.
+    /// A chain of [`NODES`] nodes with their counters, as a proof's
+    /// [`Chain`]: node `k`'s parent is `k + 1`, the top's [`NODE_NULL`].
+    struct Cells
+    {
+        subtree: [AtomicU64; NODES],
+        own: [AtomicU64; NODES],
+        max: [u64; NODES],
+    }
+
+    impl Chain for Cells
+    {
+        unsafe fn step(
+            &self,
+            idx: NodeIdx,
+            count: Count,
+        ) -> Option<(Option<&AtomicU64>, u64, NodeIdx)>
+        {
+            let k = usize::try_from(idx).ok().filter(|&k| k < NODES)?;
+            let parent = if k + 1 == NODES { NODE_NULL } else { idx + 1 };
+            let cell = match count
+            {
+                Count::Subtree => Some(&self.subtree[k]),
+                Count::Own => Some(&self.own[k]),
+                _ => None,
+            };
+            Some((cell, self.max[k], parent))
+        }
+    }
+
+    // Bounds: a chain of three nodes, each of any max and any subtree and own
+    // count, and the reservation made at any of them, so a chain of one, two
+    // or three nodes; any page count of at least 1, as a fault's. Each walk
+    // of the chain runs at most 3 times and each compare-and-swap loop once
+    // (`crate::cas_update`), so an unwind of 4 bounds every loop. Every chain
+    // a reservation walks is one of these: the property is per node, and a
+    // longer chain repeats a node's step. The arena's step (`Chain` for
+    // `Arena`) is the host tests'.
     #[kani::proof]
-    #[kani::unwind(65)]
+    #[kani::unwind(4)]
     fn a_reservation_raises_the_whole_chain_within_each_max_or_changes_nothing()
     {
-        let mut a = Arena::new(VecStore::default());
-        // SAFETY: VecStore grows on write.
-        unsafe { a.add_page() };
-        let top = create(&mut a, NodeSpec::TOP).unwrap();
-        let mid = create(
-            &mut a,
-            NodeSpec {
-                parent: top,
-                max: NO_MAX,
-                reserve: false,
-            },
-        )
-        .unwrap();
-        let leaf = create(
-            &mut a,
-            NodeSpec {
-                parent: mid,
-                max: NO_MAX,
-                reserve: false,
-            },
-        )
-        .unwrap();
-        let nodes = [leaf, mid, top];
-        for &n in &nodes
-        {
-            set_max(&mut a, n, any_max());
-            let cells = node(&a, n).unwrap().cells;
-            a.update_count(cells, Count::Subtree, |_| any_count());
-            a.update_count(cells, Count::Own, |_| any_count());
-        }
+        let max = [any_max(), any_max(), any_max()];
+        let c = Cells {
+            subtree: [(); NODES].map(|()| AtomicU64::new(any_count())),
+            own: [(); NODES].map(|()| AtomicU64::new(any_count())),
+            max,
+        };
         let from: usize = kani::any();
-        kani::assume(from < nodes.len());
+        kani::assume(from < NODES);
         let pages = any_count();
         kani::assume(pages >= 1);
-        let before = nodes.map(|n| counts(&a, n));
-        let admitted = admit(&a, nodes[from], pages, 0, u64::MAX, 0).is_ok();
-        // SAFETY: one thread reaches the arena.
-        let got = unsafe { reserve(&a, nodes[from], pages) };
+        let load = |a: &[AtomicU64; NODES]| a.each_ref().map(|v| v.load(Ordering::Relaxed));
+        let (subtree, own) = (load(&c.subtree), load(&c.own));
+        // The exclusive admission's test (`headroom`): every node from the
+        // record's up keeps its subtree at or below its max.
+        let admitted = (from..NODES).all(|k| max[k] == NO_MAX || subtree[k] + pages <= max[k]);
+        // SAFETY: one thread reaches the chain.
+        let got = unsafe { reserve_in(&c, from as NodeIdx, pages) };
         assert_eq!(
             got.is_ok(),
             admitted,
             "a reservation and the admission differ"
         );
-        let after = nodes.map(|n| counts(&a, n));
-        for k in 0..nodes.len()
+        let (after_subtree, after_own) = (load(&c.subtree), load(&c.own));
+        for k in 0..NODES
         {
             let raised = got.is_ok() && k >= from;
-            let subtree = if raised
-            {
-                before[k].subtree + pages
-            }
-            else
-            {
-                before[k].subtree
-            };
-            assert_eq!(after[k].subtree, subtree);
-            let own = if got.is_ok() && k == from
-            {
-                before[k].own + pages
-            }
-            else
-            {
-                before[k].own
-            };
-            assert_eq!(after[k].own, own);
+            assert_eq!(
+                after_subtree[k],
+                subtree[k] + if raised { pages } else { 0 }
+            );
+            let charged = got.is_ok() && k == from;
+            assert_eq!(after_own[k], own[k] + if charged { pages } else { 0 });
             if raised
             {
-                let max = node(&a, nodes[k]).unwrap().max;
-                assert!(max == NO_MAX || after[k].subtree <= max);
+                assert!(max[k] == NO_MAX || after_subtree[k] <= max[k]);
             }
         }
     }

@@ -369,13 +369,11 @@ impl FreePool
     pub fn reserve_listed(&self, pages: u64, room: impl Fn(u64) -> u64) -> bool
     {
         let pooled = self.free_pages.load(Ordering::Relaxed);
-        let taken = self
-            .listed
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |listed| {
-                let left = listed.checked_sub(pages)?;
-                (room(pooled.saturating_add(listed)) >= pages).then_some(left)
-            })
-            .is_ok();
+        let taken = crate::cas_update(&self.listed, |listed| {
+            let left = listed.checked_sub(pages)?;
+            (room(pooled.saturating_add(listed)) >= pages).then_some(left)
+        })
+        .is_ok();
         if taken
         {
             self.cached.fetch_sub(pages, Ordering::Relaxed);
@@ -1082,16 +1080,19 @@ mod proofs
         pages
     }
 
-    // Bounds: none; the take reaches no loop. Any pooled, listed and cached
-    // pages, any take, and the room a shared fault checks
-    // (`crate::Ledger::fault_shared`): the free pages outside `promised`
-    // at the selectable pages, with any allowance and `promised`, less any
-    // floor.
+    // Bounds: the take's compare-and-swap loop, which one thread runs once
+    // (`crate::cas_update`), so an unwind of 2 proves it ends. Any pooled,
+    // listed and cached pages, any take of at least one page, as a fault's,
+    // and the room a shared fault checks (`crate::Ledger::fault_shared`):
+    // the free pages outside `promised` at the selectable pages, with any
+    // allowance and `promised`, less any floor.
     #[kani::proof]
+    #[kani::unwind(2)]
     fn a_take_of_cached_pages_is_the_admission_at_the_pages_it_read()
     {
         let pool = FreePool::default();
         let (pooled, listed, pages) = (any_pages(), any_pages(), any_pages());
+        kani::assume(pages >= 1);
         let cached = listed + any_pages();
         pool.free_pages.store(pooled, Ordering::Relaxed);
         pool.listed.store(listed, Ordering::Relaxed);

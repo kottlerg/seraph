@@ -1097,11 +1097,9 @@ impl<S: SlotStore> OwnedSlots<'_, S>
         // Every page counted is a frame record's, so the old record's pages
         // are in the count; other owners move it beside this one, so the
         // change is one read-modify-write.
-        let _ = arena
-            .frame_pages
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |pages| {
-                Some(pages.saturating_sub(old).saturating_add(new))
-            });
+        let _ = crate::cas_update(&arena.frame_pages, |pages| {
+            Some(pages.saturating_sub(old).saturating_add(new))
+        });
     }
 
     /// Replace the payload of the slot `idx`, keeping its link.

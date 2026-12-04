@@ -552,16 +552,12 @@ define_typed_rights! {
     {
         /// May forward the SBI System Reset (SRST) extension to firmware.
         RESET = syscall::RIGHTS_SBI_RESET;
-        /// May forward the SBI System Suspend (SUSP) extension to firmware.
-        SUSPEND = syscall::RIGHTS_SBI_SUSPEND;
         /// May forward the SBI CPPC (processor performance control) extension
         /// to firmware.
         CPPC = syscall::RIGHTS_SBI_CPPC;
         /// May forward the read-only SBI Base extension (version / extension
         /// probe).
         BASE = syscall::RIGHTS_SBI_BASE;
-        /// May forward the SBI Debug Console (DBCN) extension to firmware.
-        DBCN = syscall::RIGHTS_SBI_DBCN;
     }
 }
 

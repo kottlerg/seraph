@@ -270,12 +270,12 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "direct_switch_order: system_info(CpuCount) failed")?;
     if cpus < 2
     {
-        crate::log("ktest: direct_switch_order SKIP (needs 2 CPUs)");
+        crate::log("direct_switch_order SKIP (needs 2 CPUs)");
         return Ok(());
     }
     if ctx.sched_control_cap == 0
     {
-        crate::log("ktest: direct_switch_order SKIP (no SchedControl cap in initial cap set)");
+        crate::log("direct_switch_order SKIP (no SchedControl cap in initial cap set)");
         return Ok(());
     }
     let result = pin_self(ctx).and_then(|()| CASES.iter().try_for_each(|case| run_case(ctx, case)));
@@ -362,15 +362,12 @@ fn run_case(ctx: &TestContext, case: &Case) -> TestResult
     result?;
     if CHILD_ERRORS.load(Ordering::Acquire) != 0
     {
-        crate::log_args(format_args!(
-            "ktest: direct_switch_order case={}",
-            case.name
-        ));
+        crate::log_args(format_args!("direct_switch_order case={}", case.name));
         return Err("direct_switch_order: a child syscall failed");
     }
     (case.check)().inspect_err(|_| {
         crate::log_args(format_args!(
-            "ktest: direct_switch_order case={} server={} caller={} peer={} server_cpu={}",
+            "direct_switch_order case={} server={} caller={} peer={} server_cpu={}",
             case.name,
             stamp_of(SERVER_RECEIVED),
             stamp_of(CALLER_RETURNED),
@@ -432,7 +429,7 @@ fn start_and_wait(
         seen |= notification_wait_timeout(done, 1).unwrap_or(0);
     }
     crate::log_args(format_args!(
-        "ktest: direct_switch_order case={} done={seen:#x} of {all:#x}",
+        "direct_switch_order case={} done={seen:#x} of {all:#x}",
         case.name
     ));
     Err("direct_switch_order: a case's threads did not finish")

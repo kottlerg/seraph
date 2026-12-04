@@ -224,12 +224,12 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "reply_recv_placement: system_info(CpuCount) failed")?;
     if cpus < 3
     {
-        crate::log("ktest: reply_recv_placement SKIP (needs 3 CPUs)");
+        crate::log("reply_recv_placement SKIP (needs 3 CPUs)");
         return Ok(());
     }
     if ctx.sched_control_cap == 0
     {
-        crate::log("ktest: reply_recv_placement SKIP (no SchedControl cap in initial cap set)");
+        crate::log("reply_recv_placement SKIP (no SchedControl cap in initial cap set)");
         return Ok(());
     }
     let result = thread_set_affinity(ctx.thread_cap, HARNESS_CPU)
@@ -542,7 +542,7 @@ fn check(case: Case) -> TestResult
         counted = counted.saturating_add(1);
     }
     crate::log_args(format_args!(
-        "ktest: reply_recv_placement {}: rounds counted={counted} excluded={}",
+        "reply_recv_placement {}: rounds counted={counted} excluded={}",
         case.name(),
         ROUNDS.saturating_sub(counted)
     ));

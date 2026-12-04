@@ -63,7 +63,7 @@ pub fn run(ctx: &TestContext) -> TestResult
     cpu_view(ctx, cpus)?;
     if cpus < 2
     {
-        crate::log("ktest: thread_placement SKIP remote-wake check (needs 2 CPUs)");
+        crate::log("thread_placement SKIP remote-wake check (needs 2 CPUs)");
         return Ok(());
     }
 
@@ -119,7 +119,7 @@ fn cpu_view(ctx: &TestContext, cpus: u64) -> TestResult
         .map_err(|_| "thread_placement: CPU view of the calling thread failed")?;
     if cpu >= cpus
     {
-        crate::log_u64("ktest: thread_placement cpu=", cpu);
+        crate::log_u64("thread_placement cpu=", cpu);
         return Err("thread_placement: the CPU view is not below the CPU count");
     }
     Ok(())
@@ -201,7 +201,7 @@ fn remote_wake(ctx: &TestContext, ep: u64, child: &mut spawn::SpawnedChild) -> T
         .map_err(|_| "thread_placement: CPU view of the child failed")?;
     if cpu != u64::from(CHILD_CPU)
     {
-        crate::log_u64("ktest: thread_placement child cpu=", cpu);
+        crate::log_u64("thread_placement child cpu=", cpu);
         return Err("thread_placement: the child's CPU view is not its pinned CPU");
     }
     Ok(())

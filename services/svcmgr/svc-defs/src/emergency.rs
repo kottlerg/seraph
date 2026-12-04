@@ -6,8 +6,10 @@
 //! The bytes of svcmgr's emergency print, and the serial-driver calls that
 //! write them. When no log sink will take svcmgr's lines (the log sink is down
 //! for good with no init-logd serving, a restarted one has not opened its
-//! gate within its bound, or an instance is killed as hung with no init-logd
-//! known to serve: `crate::sink_watch::kill_lines`),
+//! gate within its bound, an instance is killed as hung with no init-logd
+//! known to serve: `crate::sink_watch::kill_lines`, or the log sink ends down
+//! after a kill inside an instance's handover whose destroy procmgr does not
+//! make: `crate::sink_watch::not_destroyed_lines`),
 //! svcmgr writes its held lines to the serial driver itself
 //! (`docs/console-model.md` § Ownership across the boot lifecycle). Each line
 //! is the bytes logd's serial sink would write for it in the default fields:
@@ -17,6 +19,7 @@
 use ipc::stream_labels::LEVEL_INFO;
 
 use crate::held_lines::Line;
+use crate::sink_watch::KillLines;
 
 /// The bound, in milliseconds, on each call of the print: the devmgr query
 /// for the serial driver, each write, and the barrier. A wedged devmgr or
@@ -113,12 +116,55 @@ pub fn calls(bytes: &[u8]) -> impl Iterator<Item = Call<'_>>
         .chain(core::iter::once(Call::Barrier))
 }
 
+/// How far one print of svcmgr's went (`crate::emergency::print` in
+/// svcmgr).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Reach
+{
+    /// The serial class or its driver was not resolved within the bound: no
+    /// write call was made, so no byte of the print reached the UART.
+    NoDriver,
+    /// The driver was resolved and the print's write calls were made, until
+    /// the first that failed or the bound was spent.
+    Driver,
+}
+
+/// Whether svcmgr logs lines it writes as `how` says after their print went
+/// as `reach`: only for [`KillLines::PrintedElseLogged`] when the print
+/// reached no driver, so a line is never both printed and logged, and a
+/// print that made a write call, whole or cut short, is not followed by a
+/// log.
+#[must_use]
+pub const fn log_unprinted(how: KillLines, reach: Reach) -> bool
+{
+    matches!(
+        (how, reach),
+        (KillLines::PrintedElseLogged, Reach::NoDriver)
+    )
+}
+
 #[cfg(test)]
 mod tests
 {
     use super::*;
     use crate::held_lines::{Down, HeldLines, Service};
     use crate::sink_watch::{NotOpenLine, Reached};
+
+    // A print that reached no driver is followed by a log only when the lines
+    // allow it; one that reached a driver, whole or cut short, never is.
+    #[test]
+    fn only_an_unprinted_fallback_print_is_logged()
+    {
+        assert!(log_unprinted(KillLines::PrintedElseLogged, Reach::NoDriver));
+        assert!(!log_unprinted(KillLines::PrintedElseLogged, Reach::Driver));
+        for how in [KillLines::Printed, KillLines::Logged, KillLines::Held]
+        {
+            for reach in [Reach::NoDriver, Reach::Driver]
+            {
+                assert!(!log_unprinted(how, reach), "{how:?} {reach:?}");
+            }
+        }
+    }
 
     #[test]
     fn a_line_is_logd_s_console_line()

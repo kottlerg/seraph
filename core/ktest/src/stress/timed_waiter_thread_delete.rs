@@ -57,7 +57,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "stress::timed_waiter_thread_delete: system_info(CpuCount) failed")?;
     if cpus < 2
     {
-        crate::log("ktest: stress::timed_waiter_thread_delete SKIP (need 2+ CPUs)");
+        crate::log("stress::timed_waiter_thread_delete SKIP (need 2+ CPUs)");
         return Ok(());
     }
     thread_set_affinity(ctx.thread_cap, 1)

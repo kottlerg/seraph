@@ -41,15 +41,15 @@ pub fn run(_ctx: &crate::TestContext) -> TestResult
         }
         Err(_) => return Err("stack_depth: StackHighWater(handoff) failed"),
     };
-    crate::log_u64("ktest: stress::stack_depth idle_bytes=", idle);
-    crate::log_u64("ktest: stress::stack_depth thread_bytes=", thread);
+    crate::log_u64("stress::stack_depth idle_bytes=", idle);
+    crate::log_u64("stress::stack_depth thread_bytes=", thread);
     crate::log_u64(
-        "ktest: stress::stack_depth kernel_stack_bytes=",
+        "stress::stack_depth kernel_stack_bytes=",
         KERNEL_STACK_BYTES,
     );
-    crate::log_u64("ktest: stress::stack_depth handoff_bytes=", handoff);
+    crate::log_u64("stress::stack_depth handoff_bytes=", handoff);
     crate::log_u64(
-        "ktest: stress::stack_depth handoff_span_bytes=",
+        "stress::stack_depth handoff_span_bytes=",
         HANDOFF_SPAN_BYTES,
     );
     if idle >= KERNEL_STACK_BYTES

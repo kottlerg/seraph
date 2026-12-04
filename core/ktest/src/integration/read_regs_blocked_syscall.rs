@@ -279,7 +279,7 @@ fn read_blocked(th: u64, nr: u64, (stack_top, tls): (u64, u64)) -> TestResult
     if reg_word(&regs, SYSCALL_NR_OFFSET)? != nr
     {
         crate::log_u64(
-            "ktest: integration::read_regs_blocked_syscall syscall number=",
+            "integration::read_regs_blocked_syscall syscall number=",
             reg_word(&regs, SYSCALL_NR_OFFSET)?,
         );
         return Err(
@@ -299,7 +299,7 @@ fn read_blocked(th: u64, nr: u64, (stack_top, tls): (u64, u64)) -> TestResult
     if reg_word(&regs, TLS_OFFSET)? != tls
     {
         crate::log_u64(
-            "ktest: integration::read_regs_blocked_syscall TLS base=",
+            "integration::read_regs_blocked_syscall TLS base=",
             reg_word(&regs, TLS_OFFSET)?,
         );
         return Err(
@@ -386,7 +386,7 @@ fn read_held(th: u64) -> Result<[u8; BUF], Option<&'static str>>
         Err(e) if e == SyscallError::InvalidState as i64 => return Err(None),
         Err(e) =>
         {
-            crate::tally::log_error("ktest: integration::read_regs_blocked_syscall error=", e);
+            crate::tally::log_error("integration::read_regs_blocked_syscall error=", e);
             return Err(Some(
                 "integration::read_regs_blocked_syscall: thread_read_regs failed",
             ));
@@ -400,7 +400,7 @@ fn read_held(th: u64) -> Result<[u8; BUF], Option<&'static str>>
     }
     if held != THREAD_REGS_SYSCALL
     {
-        crate::log_u64("ktest: integration::read_regs_blocked_syscall hold=", held);
+        crate::log_u64("integration::read_regs_blocked_syscall hold=", held);
         return Err(Some(
             "integration::read_regs_blocked_syscall: the read did not report a thread blocked in \
              a syscall",

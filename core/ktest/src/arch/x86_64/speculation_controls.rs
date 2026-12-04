@@ -139,7 +139,7 @@ pub fn run(ctx: &TestContext) -> TestResult
     let selected = speculation_controls(SPECULATION_VIEW_SELECTED)
         .map_err(|_| "integration::speculation_controls: selected view failed")?;
     crate::log_args(format_args!(
-        "ktest: speculation inputs={inputs:#x} selected={selected:#x}"
+        "speculation inputs={inputs:#x} selected={selected:#x}"
     ));
     if selected != expected(inputs)
     {
@@ -151,7 +151,7 @@ pub fn run(ctx: &TestContext) -> TestResult
     if result.is_ok()
     {
         crate::log_args(format_args!(
-            "ktest: speculation in_effect={selected:#x} on all {cpus} CPUs"
+            "speculation in_effect={selected:#x} on all {cpus} CPUs"
         ));
     }
     let restore = thread_set_affinity(ctx.thread_cap, u32::MAX)
@@ -188,7 +188,7 @@ fn every_cpu(ctx: &TestContext, cpus: u64, selected: u64) -> TestResult
         if in_effect != selected
         {
             crate::log_args(format_args!(
-                "ktest: speculation cpu={cpu} in_effect={in_effect:#x} selected={selected:#x}"
+                "speculation cpu={cpu} in_effect={in_effect:#x} selected={selected:#x}"
             ));
             return Err("integration::speculation_controls: controls in effect differ");
         }

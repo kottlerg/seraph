@@ -4,8 +4,8 @@ Authoritative enumeration of the work init performs between kernel
 handoff (`_start`) and `sys_thread_exit`, organised into three
 stages: **Raw bootstrap**, **Root acquisition**, **Handover**. The
 names used in source `log()` strings — `"phase 1 bootstrap complete"`,
-`"phase 2: acquiring system-root cap"`, `"phase 2 bootstrap complete"`,
-`"phase 3: ..."` — are the searchable equivalents and remain stable.
+`"phase 2 bootstrap complete"`, `"phase 3: ..."` — are the searchable
+equivalents and remain stable.
 
 ---
 
@@ -58,8 +58,10 @@ process creation to procmgr IPC.
 - Spawn the init-logd thread — a second thread of the init process
   that drains the master log endpoint and writes lines to the serial
   UART directly (`logging::spawn_log_thread`, `../src/main.rs`, with the receive loop in
-  `../src/logging.rs`). After this point init's own `log()` lines
-  ride IPC through init-logd to the serial UART. init-logd outlives
+  `../src/logging.rs`). Before this point init's main thread writes
+  its own `log()` lines to the UART itself, in the shape init-logd
+  gives them (`[<t>] LEVEL  [init] <text>`, `logging::serial_line`);
+  after it they ride IPC through init-logd to the serial UART. init-logd outlives
   init's main thread: it covers the console across the init→svcmgr
   handover and svcmgr's reconcile, until the svcmgr-launched
   real-logd pulls its captured history via `HANDOVER_PULL` and
@@ -418,7 +420,7 @@ init deletes svcmgr's once the endowment ends; devmgr's and vfsd's reach svcmgr 
 A child that dies before its round reaches it is system death, which before svcmgr's handover is a
 logged halt ([Supervision § Core Set and System
 Death](../../../docs/supervision.md#core-set-and-system-death)): init logs
-`init: FATAL: <service> died during its bootstrap (exit reason 0x<reason>)` (`bootstrap_death`,
+`FATAL: <service> died in bootstrap, exit reason 0x<reason>` (`bootstrap_death`,
 `../src/main.rs`), serves nothing more, and its main thread exits. init-logd keeps serving the
 master log endpoint, so the line reaches the serial console, and nothing powers the system off.
 init reads only the child whose request it waits for: memmgr's or procmgr's death after its own

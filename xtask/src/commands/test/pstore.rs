@@ -47,7 +47,7 @@ use crate::socket_dir::SocketDir;
 use crate::util::{require_tool, step};
 
 /// Prefix of ktest's pstore line, in both of its forms.
-const KTEST_MARKER: &str = "ktest: pstore:";
+const KTEST_MARKER: &str = "[ktest] pstore:";
 
 /// Wall-clock budget per boot to reach ktest's pstore line, which ktest
 /// prints early; allows for slow firmware / TCG startup.
@@ -102,11 +102,11 @@ struct Boot
 }
 
 /// The text after `pstore: ` in `line` when the tag is the kernel's own: not
-/// the bootloader's (`boot: pstore:`) and not ktest's (`ktest: pstore:`).
+/// the bootloader's (`boot: pstore:`) and not ktest's (`[ktest] pstore:`).
 fn kernel_text(line: &str) -> Option<&str>
 {
     let (before, rest) = line.split_once("pstore: ")?;
-    (!before.ends_with("boot: ") && !before.ends_with("ktest: ")).then_some(rest)
+    (!before.ends_with("boot: ") && !before.ends_with("[ktest] ")).then_some(rest)
 }
 
 /// Parse a bootloader line `… boot: pstore: <words>`; `None` for any other line.
@@ -166,7 +166,7 @@ pub(super) fn parse_kernel_line(line: &str) -> Option<KernelLine>
     }
 }
 
-/// Parse a ktest line `ktest: pstore: <words>`; `None` for any other line.
+/// Parse a ktest line `… [ktest] pstore: <words>`; `None` for any other line.
 fn parse_ktest_line(line: &str) -> Option<KtestLine>
 {
     let rest = line.split_once(KTEST_MARKER)?.1.trim_start();
@@ -570,9 +570,8 @@ mod tests
             parse_kernel_line("[--------] boot: pstore: 64 KiB region kept"),
             None
         );
-        assert_eq!(parse_kernel_line("ktest: pstore: no region"), None);
         assert_eq!(
-            parse_kernel_line("[0.1] INFO [ktest] ktest: pstore: no region"),
+            parse_kernel_line("[    0.100000] INFO   [ktest] pstore: no region"),
             None
         );
     }
@@ -581,25 +580,31 @@ mod tests
     fn parses_each_ktest_line()
     {
         assert_eq!(
-            parse_ktest_line("ktest: pstore: no region"),
+            parse_ktest_line("[    0.300000] INFO   [ktest] pstore: no region"),
             Some(KtestLine::NoRegion)
         );
         assert_eq!(
-            parse_ktest_line("ktest: pstore: 64 KiB region, boot count 0, previous record absent"),
+            parse_ktest_line(
+                "[    0.300000] INFO   [ktest] pstore: 64 KiB region, boot count 0, previous record absent"
+            ),
             Some(KtestLine::Region {
                 boot_count: 0,
                 previous_found: false
             })
         );
         assert_eq!(
-            parse_ktest_line("ktest: pstore: 64 KiB region, boot count 1, previous record found"),
+            parse_ktest_line(
+                "[    0.300000] INFO   [ktest] pstore: 64 KiB region, boot count 1, previous record found"
+            ),
             Some(KtestLine::Region {
                 boot_count: 1,
                 previous_found: true
             })
         );
         assert_eq!(
-            parse_ktest_line("ktest: pstore: 64 KiB region, boot count 1, previous record maybe"),
+            parse_ktest_line(
+                "[    0.300000] INFO   [ktest] pstore: 64 KiB region, boot count 1, previous record maybe"
+            ),
             None
         );
         assert_eq!(parse_ktest_line("pstore: no region"), None);
@@ -611,7 +616,7 @@ mod tests
         let boot = parse_boot(&lines(&[
             "[--------] boot: pstore: 64 KiB region kept",
             "[    0.200000] INFO   [kernel] pstore: 64 KiB region kept, boot count 1",
-            "ktest: pstore: 64 KiB region, boot count 1, previous record found",
+            "[    0.300000] INFO   [ktest] pstore: 64 KiB region, boot count 1, previous record found",
         ]));
         let want = Boot {
             bootloader: Some(BootloaderLine::Kept),

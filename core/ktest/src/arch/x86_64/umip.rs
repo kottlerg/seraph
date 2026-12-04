@@ -78,7 +78,7 @@ pub fn run(ctx: &TestContext) -> TestResult
 {
     if core::arch::x86_64::__cpuid_count(7, 0).ecx & (1 << 2) == 0
     {
-        crate::log("ktest: integration::umip_descriptor_reads_fault SKIP (CPUID reports no UMIP)");
+        crate::log("integration::umip_descriptor_reads_fault SKIP (CPUID reports no UMIP)");
         return Ok(());
     }
     let cpus = syscall::system_info(SystemInfoType::CpuCount as u64)

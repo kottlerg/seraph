@@ -152,7 +152,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "integration::write_regs_blocked_syscall: system_info(CpuCount) failed")?;
     if cpus < MIN_CPUS
     {
-        crate::log("ktest: integration::write_regs_blocked_syscall SKIP (need 2+ CPUs)");
+        crate::log("integration::write_regs_blocked_syscall SKIP (need 2+ CPUs)");
         return Ok(());
     }
     RETURNED.reset();
@@ -328,7 +328,7 @@ fn stop_in_syscall(child: &SpawnedChild, kind: u32) -> Result<[u8; BUF], &'stati
     {
         thread_stop(child.th).map_err(|e| {
             log_error(
-                "ktest: integration::write_regs_blocked_syscall thread_stop error=",
+                "integration::write_regs_blocked_syscall thread_stop error=",
                 e,
             );
             "integration::write_regs_blocked_syscall: thread_stop of the child failed"
@@ -336,7 +336,7 @@ fn stop_in_syscall(child: &SpawnedChild, kind: u32) -> Result<[u8; BUF], &'stati
         let mut regs = [0u8; BUF];
         thread_read_regs(child.th, &mut regs[..BUF]).map_err(|e| {
             log_error(
-                "ktest: integration::write_regs_blocked_syscall thread_read_regs error=",
+                "integration::write_regs_blocked_syscall thread_read_regs error=",
                 e,
             );
             "integration::write_regs_blocked_syscall: thread_read_regs refused the stopped child"
@@ -376,7 +376,7 @@ fn edit_and_restart(child: &SpawnedChild, round: u32, regs: &mut [u8; BUF]) -> T
     // and a stack it owns.
     unsafe { thread_write_regs(child.th, &regs[..BUF]) }.map_err(|e| {
         log_error(
-            "ktest: integration::write_regs_blocked_syscall thread_write_regs error=",
+            "integration::write_regs_blocked_syscall thread_write_regs error=",
             e,
         );
         "integration::write_regs_blocked_syscall: thread_write_regs refused the stopped child"
@@ -396,7 +396,7 @@ fn await_redirect(child: &SpawnedChild, round: u32) -> TestResult
             if TOKEN_SEEN.load(Ordering::Acquire) != TOKEN_TAG | u64::from(round)
             {
                 crate::log_u64(
-                    "ktest: integration::write_regs_blocked_syscall token seen=",
+                    "integration::write_regs_blocked_syscall token seen=",
                     TOKEN_SEEN.load(Ordering::Acquire),
                 );
                 return Err(

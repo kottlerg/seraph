@@ -61,7 +61,7 @@ pub fn run(ctx: &TestContext) -> TestResult
 
     if cpus < 2
     {
-        crate::log("ktest: integration::tlb_coherency SKIP (need 2+ CPUs)");
+        crate::log("integration::tlb_coherency SKIP (need 2+ CPUs)");
         return Ok(());
     }
 
@@ -190,7 +190,7 @@ pub fn run(ctx: &TestContext) -> TestResult
 
             if cycle % 25 == 0
             {
-                crate::log_u64("ktest: integration::tlb_coherency: cycle ", cycle as u64);
+                crate::log_u64("integration::tlb_coherency: cycle ", cycle as u64);
             }
         }
     }

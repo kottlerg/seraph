@@ -157,7 +157,7 @@ impl Drop for Piece<'_>
     {
         if memory_merge(self.ctx.memory_base, self.cap).is_err()
         {
-            crate::log("ktest: teardown_windows: a piece did not merge back into memory_base");
+            crate::log("teardown_windows: a piece did not merge back into memory_base");
         }
     }
 }
@@ -253,7 +253,7 @@ pub fn cascade_takes_interrupts(ctx: &TestContext) -> TestResult
     let m = latency::attempt_growing(ENDPOINTS, MOST_ENDPOINTS, |endpoints| {
         cascade_once(ctx, endpoints)
     })?;
-    latency::check_measured("ktest: teardown_windows call=cascade", &m)
+    latency::check_measured("teardown_windows call=cascade", &m)
 }
 
 /// One call of [`cascade_takes_interrupts`] over `endpoints` endpoints, on a
@@ -308,7 +308,7 @@ pub fn release_pass_takes_interrupts(ctx: &TestContext) -> TestResult
     {
         return Ok(());
     }
-    run("ktest: teardown_windows call=release_pass", || {
+    run("teardown_windows call=release_pass", || {
         let notification = || {
             cap_create_notification(ctx.memory_base)
                 .map(Owned)
@@ -368,7 +368,7 @@ pub fn observer_release_takes_interrupts(ctx: &TestContext) -> TestResult
     let m = latency::attempt_growing(OBSERVERS, MOST_OBSERVERS, |observers| {
         observer_release_once(ctx, observers)
     })?;
-    latency::check_measured("ktest: teardown_windows call=observer_release", &m)
+    latency::check_measured("teardown_windows call=observer_release", &m)
 }
 
 /// A delete of [`observer_release_takes_interrupts`]'s thread whose first
@@ -383,7 +383,7 @@ pub fn observer_release_held_probe_is_inconclusive(ctx: &TestContext) -> TestRes
     }
     latency::hold_next_inside_probe();
     let m = observer_release_once(ctx, OBSERVERS)?;
-    held_probe_judged("ktest: teardown_windows call=observer_release_held", &m)
+    held_probe_judged("teardown_windows call=observer_release_held", &m)
 }
 
 /// One call of [`observer_release_takes_interrupts`] with `observers` bulk
@@ -436,9 +436,9 @@ fn observer_release_once(ctx: &TestContext, observers: u64) -> Result<Measured, 
 fn held_probe_judged(call: &'static str, m: &Measured) -> TestResult
 {
     crate::log(call);
-    crate::log_u64("ktest: latency span_us=", m.span_us);
-    crate::log_u64("ktest: latency acked_inside=", u64::from(m.acked_inside));
-    crate::log_u64("ktest: latency inconclusive=", u64::from(m.inconclusive));
+    crate::log_u64("latency span_us=", m.span_us);
+    crate::log_u64("latency acked_inside=", u64::from(m.acked_inside));
+    crate::log_u64("latency inconclusive=", u64::from(m.inconclusive));
     if m.acked_inside
     {
         return Err("teardown_windows: a probe held past its call was acknowledged inside it");
@@ -464,7 +464,7 @@ pub fn frame_release_takes_interrupts(ctx: &TestContext) -> TestResult
     let full = MAPPED_TABLES
         .checked_mul(REGION_PAGES)
         .ok_or("teardown_windows::frame_release: mapping count out of range")?;
-    run("ktest: teardown_windows call=frame_release", || {
+    run("teardown_windows call=frame_release", || {
         let mut space = Owned(
             cap_create_aspace(ctx.memory_base, 0, MAPPED_ASPACE_PAGES)
                 .map_err(|_| "teardown_windows::frame_release: create the space failed")?,
@@ -592,7 +592,7 @@ pub fn mmio_withdrawal_takes_interrupts(ctx: &TestContext) -> TestResult
         }
         Ok(m)
     })?;
-    latency::check_measured("ktest: teardown_windows call=mmio_withdrawal", &m)
+    latency::check_measured("teardown_windows call=mmio_withdrawal", &m)
 }
 
 /// Pages donated to ktest's `CSpace` for `bulk_mappings` mappings' spill
@@ -628,7 +628,7 @@ pub fn death_post_takes_interrupts(ctx: &TestContext) -> TestResult
     let m = latency::attempt_growing(OBSERVERS, MOST_OBSERVERS, |observers| {
         death_post_once(ctx, observers)
     })?;
-    latency::check_measured("ktest: teardown_windows call=death_post", &m)
+    latency::check_measured("teardown_windows call=death_post", &m)
 }
 
 /// An exit of [`death_post_takes_interrupts`]'s worker whose first probe
@@ -643,7 +643,7 @@ pub fn death_post_held_probe_is_inconclusive(ctx: &TestContext) -> TestResult
     }
     latency::hold_next_inside_probe();
     let m = death_post_once(ctx, OBSERVERS)?;
-    held_probe_judged("ktest: teardown_windows call=death_post_held", &m)
+    held_probe_judged("teardown_windows call=death_post_held", &m)
 }
 
 /// One exit of [`death_post_takes_interrupts`] with `observers` bulk

@@ -27,6 +27,8 @@ missing fails, naming the flag.
 ```
 services/svctest/
 ├── Cargo.toml
+├── fair-judge/                # `svctest-fair-judge` crate: the fair_load phase's median
+│                              #   judgement under a load, host stalls left out; host-tested
 ├── fixtures/                  # `svctest-fixtures` crate: the fixtures, the named sets
 │                              #   `mkdisk --svctest` stages, and the SVCTEST_FIXTURES record
 ├── README.md
@@ -237,7 +239,10 @@ services/svctest/
         │                      #   that tells a kernel miss from a host stall (at most 3
         │                      #   stalls, left out); seven logd callers, logged; and both,
         │                      #   with logd's median call judged (within 10 times the quiet
-        │                      #   one, at least 2 ms)
+        │                      #   one, at least 2 ms) over at least 10 calls, the slow ones a
+        │                      #   host stall overlapped left out, which an RT watcher pinned
+        │                      #   beside the probe sees (a hold of its CPU, or of CPU 0,
+        │                      #   whose tick ends every sleep)
         ├── unmount.rs         # vfsd `UNMOUNT`: refusals, busy then forced, stale handles,
         │                      #   fall-through, remount, a mapped page across the unmount,
         │                      #   a killed fs driver, its death's reason from a worker's exit

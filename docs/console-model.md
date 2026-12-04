@@ -67,7 +67,8 @@ direct console paths remain as fallbacks for the life of the system.
    `log_labels::HANDOVER_RELEASE` — at which point init-logd self-terminates (see
    [logd handover protocol](../services/logd/docs/handover-protocol.md)). This direct path is a
    fixed part of the boot design, not a stopgap: together with init's main thread, which writes
-   the UART directly until init-logd is spawned, it is the only userspace writer until real-logd
+   the UART directly until init-logd is spawned, in the line shape init-logd gives init's lines
+   (`[<t>] LEVEL  [init] <text>`), it is the only userspace writer until real-logd
    takes the endpoint. real-logd starts before that and holds its own diagnostics until init-logd
    has acknowledged the release, since the two writers share no lock and their lines would
    interleave on the UART byte by byte; init-logd writes its last line before that
@@ -84,7 +85,14 @@ direct console paths remain as fallbacks for the life of the system.
    handover: init-logd writes the UART for the life of the boot, svcmgr launches the serial
    driver's clients at once, and their bytes can land inside init-logd's lines. A boot whose
    release never reaches init-logd shows the same once real-logd's attempts end, its own serial
-   writes included.
+   writes included. So can a log sink that ends down after svcmgr killed a real-logd instance as
+   hung between its owner thread's start and its writers' open, when procmgr then does not answer
+   or refuses the destroy: svcmgr prints the kill's lines on the serial driver, since the handover
+   may already have released init-logd, and when the hang lies inside the handover they can land
+   inside init-logd's last lines. When the print reaches no serial driver, so that no byte of it is
+   written, svcmgr logs the lines instead, for init-logd to write when it still serves
+   ([svcmgr restart protocol](../services/svcmgr/docs/restart-protocol.md#hung-log-sink) § Hung log
+   sink).
 
    init-logd is also the kernel log's first reader. It binds a notification the kernel signals
    when it appends a line, waits on it and the master log endpoint together, writes each record
@@ -181,10 +189,11 @@ direct console paths remain as fallbacks for the life of the system.
    restart protocol](../services/svcmgr/docs/restart-protocol.md) § Supervision hierarchy.
 
    When no log sink takes svcmgr's lines (a restarted instance whose gate stays closed past its
-   bound, a log-sink instance killed as hung with no init-logd known to serve the log endpoint, or a
-   log sink that ends permanently down once init-logd no longer serves), svcmgr
-   prints them on the serial driver itself, the one userspace fallback beside init-logd's (svcmgr
-   restart protocol,
+   bound, a log-sink instance killed as hung with no init-logd known to serve the log endpoint, a
+   log sink that ends permanently down once init-logd no longer serves or, as item 3 states,
+   ends down after a kill inside its handover whose destroy procmgr does not make), svcmgr prints
+   them on the serial driver itself, the one userspace fallback beside init-logd's (svcmgr restart
+   protocol,
    [§ Log sink start and emergency print](../services/svcmgr/docs/restart-protocol.md#log-sink-start-and-emergency-print)).
 
 5. **Framebuffer-driver-mediated path** — once devmgr has spawned the

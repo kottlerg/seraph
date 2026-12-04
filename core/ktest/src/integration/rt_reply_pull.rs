@@ -121,12 +121,12 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "rt_reply_pull: system_info(CpuCount) failed")?;
     if cpus < 3
     {
-        crate::log("ktest: rt_reply_pull SKIP (needs 3 CPUs)");
+        crate::log("rt_reply_pull SKIP (needs 3 CPUs)");
         return Ok(());
     }
     if ctx.sched_control_cap == 0
     {
-        crate::log("ktest: rt_reply_pull SKIP (no SchedControl cap in initial cap set)");
+        crate::log("rt_reply_pull SKIP (no SchedControl cap in initial cap set)");
         return Ok(());
     }
     let result = thread_set_affinity(ctx.thread_cap, HARNESS_CPU)
@@ -316,7 +316,7 @@ fn check() -> TestResult
         if seen >= round || pulled == 0
         {
             crate::log_args(format_args!(
-                "ktest: rt_reply_pull FAIL round {round}: work_done={seen} pulls={pulled}"
+                "rt_reply_pull FAIL round {round}: work_done={seen} pulls={pulled}"
             ));
             return Err(
                 "rt_reply_pull: a fair caller of an RT server was not pulled while the server \
@@ -325,7 +325,7 @@ fn check() -> TestResult
         }
     }
     crate::log_args(format_args!(
-        "ktest: rt_reply_pull: rounds={ROUNDS} each pulled before the server finished its work"
+        "rt_reply_pull: rounds={ROUNDS} each pulled before the server finished its work"
     ));
     Ok(())
 }

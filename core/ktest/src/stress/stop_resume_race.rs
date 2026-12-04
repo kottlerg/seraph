@@ -141,7 +141,7 @@ pub fn run(ctx: &TestContext) -> TestResult
     // overlap is lost, so skip.
     if cpus < 3
     {
-        crate::log("ktest: stress::stop_resume_race SKIP (need 3+ CPUs)");
+        crate::log("stress::stop_resume_race SKIP (need 3+ CPUs)");
         return Ok(());
     }
     let cpu_mod = u32::try_from(cpus).unwrap_or(1).max(1);

@@ -134,7 +134,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "stress::affinity_park_handoff: system_info(CpuCount) failed")?;
     if cpus < 3
     {
-        crate::log("ktest: stress::affinity_park_handoff SKIP (need 3+ CPUs)");
+        crate::log("stress::affinity_park_handoff SKIP (need 3+ CPUs)");
         return Ok(());
     }
     // The waker's CPU: the fourth when there is one, so CPU 0 keeps the

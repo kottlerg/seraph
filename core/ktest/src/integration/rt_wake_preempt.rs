@@ -289,14 +289,14 @@ pub fn run(ctx: &TestContext) -> TestResult
     crate::log("rt_wake_preempt: starting");
     if ctx.sched_control_cap == 0
     {
-        crate::log("ktest: rt_wake_preempt SKIP (no SchedControl cap in initial cap set)");
+        crate::log("rt_wake_preempt SKIP (no SchedControl cap in initial cap set)");
         return Ok(());
     }
     let cpus = system_info(SystemInfoType::CpuCount as u64)
         .map_err(|_| "rt_wake_preempt: system_info(CpuCount) failed")?;
     if cpus < 2
     {
-        crate::log("ktest: rt_wake_preempt SKIP (needs 2 CPUs)");
+        crate::log("rt_wake_preempt SKIP (needs 2 CPUs)");
         return Ok(());
     }
     same_cpu(ctx)?;

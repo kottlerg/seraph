@@ -148,12 +148,12 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "rt_push_waiting: system_info(CpuCount) failed")?;
     if cpus < 4
     {
-        crate::log("ktest: rt_push_waiting SKIP (needs 4 CPUs)");
+        crate::log("rt_push_waiting SKIP (needs 4 CPUs)");
         return Ok(());
     }
     if ctx.sched_control_cap == 0
     {
-        crate::log("ktest: rt_push_waiting SKIP (no SchedControl cap in initial cap set)");
+        crate::log("rt_push_waiting SKIP (no SchedControl cap in initial cap set)");
         return Ok(());
     }
 

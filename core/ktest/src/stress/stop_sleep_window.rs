@@ -72,7 +72,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         .map_err(|_| "stress::stop_sleep_window: system_info(CpuCount) failed")?;
     if cpus < 2
     {
-        crate::log("ktest: stress::stop_sleep_window SKIP (need 2+ CPUs)");
+        crate::log("stress::stop_sleep_window SKIP (need 2+ CPUs)");
         return Ok(());
     }
 
@@ -90,11 +90,11 @@ pub fn run(ctx: &TestContext) -> TestResult
     restore?;
 
     crate::log_u64(
-        "ktest: stress::stop_sleep_window slept=",
+        "stress::stop_sleep_window slept=",
         SLEPT.load(Ordering::Relaxed),
     );
     crate::log_u64(
-        "ktest: stress::stop_sleep_window interrupted=",
+        "stress::stop_sleep_window interrupted=",
         INTERRUPTED.load(Ordering::Relaxed),
     );
     if BAD.load(Ordering::Relaxed) != 0

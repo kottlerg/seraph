@@ -50,7 +50,7 @@ pub fn region_cap_maps_and_keeps_a_record(ctx: &TestContext) -> TestResult
     let cap = info.pstore_memory_cap;
     if cap == 0
     {
-        crate::log("ktest: pstore: no region");
+        crate::log("pstore: no region");
         return Ok(());
     }
     let descriptor = crate::init_info::descriptors(info)
@@ -88,7 +88,7 @@ pub fn region_cap_maps_and_keeps_a_record(ctx: &TestContext) -> TestResult
     let (boot_count, previous) = checked?;
     unmapped.map_err(|_| "pstore: mem_unmap of the region failed")?;
     crate::log_args(format_args!(
-        "ktest: pstore: 64 KiB region, boot count {boot_count}, previous record {}",
+        "pstore: 64 KiB region, boot count {boot_count}, previous record {}",
         if previous { "found" } else { "absent" }
     ));
     Ok(())

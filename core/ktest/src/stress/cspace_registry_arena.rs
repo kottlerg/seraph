@@ -52,7 +52,7 @@ pub fn run(ctx: &TestContext) -> TestResult
     log_budget(needed, had);
     if had < needed
     {
-        crate::log("ktest: stress::cspace_registry_arena SKIP (memory-limited)");
+        crate::log("stress::cspace_registry_arena SKIP (memory-limited)");
         return Ok(());
     }
 
@@ -71,7 +71,7 @@ pub fn run(ctx: &TestContext) -> TestResult
         else
         {
             crate::log_u64(
-                "ktest: stress::cspace_registry_arena refused at live ",
+                "stress::cspace_registry_arena refused at live ",
                 created as u64,
             );
             outcome = Err("cspace_registry_arena: cap_create_cspace refused below LIVE");
@@ -109,6 +109,6 @@ fn available(ctx: &TestContext) -> Result<u64, &'static str>
 fn log_budget(needed: u64, had: u64)
 {
     crate::log_args(format_args!(
-        "ktest: stress::cspace_registry_arena needed bytes {needed} available bytes {had}"
+        "stress::cspace_registry_arena needed bytes {needed} available bytes {had}"
     ));
 }

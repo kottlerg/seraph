@@ -173,9 +173,7 @@ fn cases(ctx: &TestContext, cpus: u64) -> TestResult
     }
     else
     {
-        crate::log(
-            "ktest: return_work upcall_syscall_remote, upcall_any_remote SKIP (needs 2 CPUs)",
-        );
+        crate::log("return_work upcall_syscall_remote, upcall_any_remote SKIP (needs 2 CPUs)");
     }
     upcall_syscall_local(ctx)?;
     upcall_any_local(ctx)?;
@@ -190,7 +188,7 @@ fn cases(ctx: &TestContext, cpus: u64) -> TestResult
     else
     {
         crate::log(
-            "ktest: return_work exit_remote_*, exit_local_self_teardown, sole_ref_remote_busy, reclaim_busy_cpu SKIP \
+            "return_work exit_remote_*, exit_local_self_teardown, sole_ref_remote_busy, reclaim_busy_cpu SKIP \
              (needs 2 CPUs)",
         );
         Ok(())

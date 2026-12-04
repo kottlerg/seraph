@@ -95,7 +95,7 @@ pub fn mmio_map(ctx: &TestContext) -> TestResult
         return result;
     }
 
-    crate::log("ktest: hw::mmio_map SKIP (no Mmio >= 2 pages in initial cap set)");
+    crate::log("hw::mmio_map SKIP (no Mmio >= 2 pages in initial cap set)");
     Ok(())
 }
 
@@ -135,7 +135,7 @@ pub fn mmio_map_below_floor_err(ctx: &TestContext) -> TestResult
         .map(|d| d.slot)
     else
     {
-        crate::log("ktest: hw::mmio_map_below_floor_err SKIP (no probe Mmio cap)");
+        crate::log("hw::mmio_map_below_floor_err SKIP (no probe Mmio cap)");
         return Ok(());
     };
     let copy = syscall::cap_derive(boot_cap, syscall::RIGHTS_ALL)
@@ -367,7 +367,7 @@ pub fn mmio_split_carves(ctx: &TestContext) -> TestResult
         .find_map(|d| split_copy(d.slot))
     else
     {
-        crate::log("ktest: hw::mmio_split_carves SKIP (no Mmio >= 2 pages in initial cap set)");
+        crate::log("hw::mmio_split_carves SKIP (no Mmio >= 2 pages in initial cap set)");
         return Ok(());
     };
     syscall::cap_delete(lo).ok();
@@ -478,7 +478,7 @@ pub fn mmio_merge_joins(ctx: &TestContext) -> TestResult
     let Some(p) = Pieces::split(ctx)
     else
     {
-        crate::log("ktest: hw::mmio_merge_joins SKIP (no Mmio >= 4 pages in initial cap set)");
+        crate::log("hw::mmio_merge_joins SKIP (no Mmio >= 4 pages in initial cap set)");
         return Ok(());
     };
     let mut joined = [0u64; 2];
@@ -556,7 +556,7 @@ pub fn mmio_merge_refusals(ctx: &TestContext) -> TestResult
     let Some(p) = Pieces::split(ctx)
     else
     {
-        crate::log("ktest: hw::mmio_merge_refusals SKIP (no Mmio >= 4 pages in initial cap set)");
+        crate::log("hw::mmio_merge_refusals SKIP (no Mmio >= 4 pages in initial cap set)");
         return Ok(());
     };
     let mut made = [0u64; 4];
@@ -1079,10 +1079,7 @@ pub fn irq_msg_exhaustion_and_reuse(ctx: &TestContext) -> TestResult
         {
             return Err("hw::irq_msg_exhaustion_and_reuse: no target could be minted");
         }
-        crate::log_u64(
-            "ktest: hw::irq_msg_exhaustion_and_reuse targets minted=",
-            minted,
-        );
+        crate::log_u64("hw::irq_msg_exhaustion_and_reuse targets minted=", minted);
         if irq_route(line, 0) != Err(SyscallError::QuotaExceeded as i64)
         {
             return Err("hw::irq_msg_exhaustion_and_reuse: mints stopped while a slot was free");
@@ -1299,11 +1296,11 @@ fn mint_every_slot(ctx: &TestContext, authority: u64, sig: Option<u64>)
         return Err("hw::irq_msg_every_slot_one_notification: no target could be minted");
     }
     crate::log_u64(
-        "ktest: hw::irq_msg_every_slot_one_notification targets minted=",
+        "hw::irq_msg_every_slot_one_notification targets minted=",
         minted,
     );
     crate::log_u64(
-        "ktest: hw::irq_msg_every_slot_one_notification OutOfMemory refills=",
+        "hw::irq_msg_every_slot_one_notification OutOfMemory refills=",
         refills,
     );
     Ok(minted)
@@ -1411,7 +1408,7 @@ pub fn irq_split_carves(ctx: &TestContext) -> TestResult
         }
     }
 
-    crate::log("ktest: hw::irq_split_carves SKIP (no Interrupt range caps with count>1)");
+    crate::log("hw::irq_split_carves SKIP (no Interrupt range caps with count>1)");
     Ok(())
 }
 
@@ -1469,7 +1466,7 @@ pub fn irq_split_wide_arg_err(ctx: &TestContext) -> TestResult
         }
     }
 
-    crate::log("ktest: hw::irq_split_wide_arg_err SKIP (no Interrupt range caps with count>1)");
+    crate::log("hw::irq_split_wide_arg_err SKIP (no Interrupt range caps with count>1)");
     Ok(())
 }
 

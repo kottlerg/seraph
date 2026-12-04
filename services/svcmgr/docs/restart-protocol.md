@@ -562,8 +562,8 @@ on that persistent endpoint, so log senders' caps survive the restart (per
 [service-definitions.md](service-definitions.md#log_sink)). A logd
 restarted while procmgr does not report init reaped (`QUERY_INIT_REAP`, or the query fails) is
 minted the first launch's round, `HANDOVER_PULL` SEND included, since init-logd may still serve
-the endpoint; while svcmgr knows init-logd serves (§ Log sink start and emergency print), procmgr
-cannot have reaped init, and svcmgr mints that round without the query. Any later restarted logd
+the endpoint; a reaped answer also tells svcmgr that init-logd no longer serves (§ Log sink start
+and emergency print). Any later restarted logd
 skips the history pull, serves a fresh table
 (which holds no sender's display name: logd refuses a sender's next message with `NAME_UNKNOWN`, and
 the sender registers its name again and resends, so its lines render under
@@ -641,7 +641,11 @@ released` from then on, for the rest of the boot. It folds each record it drops 
 (`InitLogd::after`): before the drop it reads the Notification once more, before the next start
 clears it, so a bit the instance sent since the last read counts, and an instance with a handover
 source known to have reached `owner` makes the fact `may be released`. With no Notification to read
-the steps from, a served round does. Each record keeps the fact as it stood at the instance's start,
+the steps from, a served round does. init-logd can also end with no step bit svcmgr reads: by its
+own death, or by the release of an instance whose step source svcmgr could not mint. So while the
+fact is `serves`, svcmgr asks procmgr (`QUERY_INIT_REAP`) before it starts a log-sink instance and
+before it writes a dead log sink's lines, and a reaped answer makes the fact `may be released`
+(`InitLogd::after_reap`). Each record keeps the fact as it stood at the instance's start,
 and svcmgr logs a line while a log-sink instance has not opened its gate only when that start had
 init-logd certain beside it: an instance with a handover source started while the fact was `serves`
 (`SinkStart::receives_before_gate`). The fact errs on the side of a print: after an instance died
@@ -693,7 +697,8 @@ why (`not restarted by policy: <name>`, `restart <name>: no vfs_path`,
 `restart budget spent: <name>`, or `restart of <name> given up: create failed` when its memory wait
 ends down), and the last line: `critical service unrecoverable: <name>`, at alert, for a
 `critical = yes` sink, `service down: <name>` otherwise, each at the level the written path logs it.
-While svcmgr knows init-logd serves the log endpoint (`serves`, above), init-logd is the UART's
+While svcmgr knows init-logd serves the log endpoint (`serves`, above, procmgr asked once more),
+init-logd is the UART's
 only userspace writer
 ([console model](../../../docs/console-model.md#ownership-across-the-boot-lifecycle) § Ownership
 across the boot lifecycle): svcmgr logs the lines, which init-logd takes. Otherwise no receiver is

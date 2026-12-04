@@ -420,8 +420,9 @@ impl HeldLines
 /// the restart's attempt, and whether svcmgr still owes them
 /// (`services/svcmgr/docs/restart-protocol.md` § Supervision hierarchy).
 /// svcmgr writes them once, by whichever comes first: it logs them when the
-/// endpoint has a receiver, at once for an instance with a handover source
-/// and at its gate for one with none (`crate::sink_watch::Kind`), or prints
+/// endpoint has a receiver, at once for an instance whose start had
+/// init-logd certain to receive and at its gate for any other
+/// (`crate::sink_watch::SinkStart::receives_before_gate`), or prints
 /// the death's lines on the serial driver at the report of a gate still
 /// closed, at the instance's kill, or at its death. A line logged to an
 /// instance that takes nothing would wait out the log client's first-call

@@ -596,7 +596,7 @@ fn launch_created(
     // (`SinkStart::kill_deadline_ns`), every other service's bound.
     let sink = def
         .log_sink
-        .then(|| SinkStart::new(Kind::Launch, ctx.init_logd.get(), created_ns));
+        .then(|| SinkStart::new(Kind::Launch, ctx.init_logd_now(), created_ns));
     let deadline_ns = round_deadline_ns(created_ns, sink.as_ref());
     let mut process_handle = created.process_handle;
     let mut not_destroyed = None;

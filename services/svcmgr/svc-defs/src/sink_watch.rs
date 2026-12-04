@@ -117,15 +117,17 @@ impl Kind
 /// § Supervision hierarchy). init-logd exits on an acknowledged
 /// `HANDOVER_RELEASE`, which only an instance with a handover source sends,
 /// and that instance signals [`OWNER_STARTED`] before its first handover call;
-/// procmgr reports init reaped only some time after the exit. The fact is
+/// procmgr reports init reaped only some time after the exit, and that report
+/// also ends the fact ([`InitLogd::after_reap`]), since init-logd can end
+/// with no step bit svcmgr reads. The fact is
 /// sticky: once an instance may have released init-logd, no later read makes
 /// it certain again.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum InitLogd
 {
     /// No instance with a handover source is known to have started its
-    /// owner thread: init-logd serves the log endpoint, and takes svcmgr's
-    /// lines at once.
+    /// owner thread, and procmgr has not reported init reaped: init-logd
+    /// serves the log endpoint, and takes svcmgr's lines at once.
     Serves,
     /// An instance with a handover source may have released init-logd: a
     /// line svcmgr logs before a next instance's gate may go to an endpoint
@@ -166,6 +168,25 @@ impl InitLogd
         else
         {
             self
+        }
+    }
+
+    /// The fact once svcmgr reads procmgr's `QUERY_INIT_REAP` reply
+    /// (`reap_reply`, as [`crate::log_sink_handover_owed`] takes it). init
+    /// reaped means init-logd has exited, whatever ended it: a release no
+    /// step bit told svcmgr of (an instance whose step source was not
+    /// minted), or init-logd's own death. Any other answer leaves the fact as
+    /// it was.
+    #[must_use]
+    pub fn after_reap(self, reap_reply: Option<(u64, u64)>) -> Self
+    {
+        if crate::log_sink_handover_owed(reap_reply)
+        {
+            self
+        }
+        else
+        {
+            Self::MayBeReleased
         }
     }
 }
@@ -1092,6 +1113,26 @@ mod tests
         // With no Notification to read the owner step from, a served round
         // is enough.
         assert_eq!(InitLogd::Serves.after(round, None), InitLogd::MayBeReleased);
+    }
+
+    #[test]
+    fn a_reported_reap_ends_init_logd_serving_and_no_other_answer_does()
+    {
+        let ok = ipc::procmgr_errors::SUCCESS;
+        assert_eq!(
+            InitLogd::Serves.after_reap(Some((ok, 1))),
+            InitLogd::MayBeReleased
+        );
+        assert_eq!(InitLogd::Serves.after_reap(Some((ok, 0))), InitLogd::Serves);
+        assert_eq!(InitLogd::Serves.after_reap(None), InitLogd::Serves);
+        assert_eq!(
+            InitLogd::Serves.after_reap(Some((ok | (8 << 16), 1))),
+            InitLogd::MayBeReleased
+        );
+        assert_eq!(
+            InitLogd::MayBeReleased.after_reap(Some((ok, 0))),
+            InitLogd::MayBeReleased
+        );
     }
 
     #[test]

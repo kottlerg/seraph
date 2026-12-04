@@ -599,7 +599,8 @@ pub struct RestartCtx
     /// What svcmgr knows of init-logd (`svcmgr_defs::sink_watch::InitLogd`):
     /// whether it is certain to serve the log endpoint, folded from each
     /// log-sink instance's record when svcmgr drops it
-    /// ([`RestartCtx::drop_sink_start`], [`kill_hung_round`]).
+    /// ([`RestartCtx::drop_sink_start`], [`kill_hung_round`]) and from each
+    /// procmgr answer that init is reaped ([`RestartCtx::fold_init_reap`]).
     pub init_logd: core::cell::Cell<InitLogd>,
 }
 
@@ -656,6 +657,27 @@ impl RestartCtx
         let last_read = (self.sink_open_notification != 0).then(|| (bits, crate::now_ns()));
         self.init_logd
             .set(self.init_logd.get().after(start, last_read));
+    }
+
+    /// Fold procmgr's `QUERY_INIT_REAP` reply into what svcmgr knows of
+    /// init-logd (`InitLogd::after_reap`), and return the reply.
+    pub(crate) fn fold_init_reap(&self, reply: Option<(u64, u64)>) -> Option<(u64, u64)>
+    {
+        self.init_logd.set(self.init_logd.get().after_reap(reply));
+        reply
+    }
+
+    /// What svcmgr knows of init-logd now: while its record says init-logd
+    /// serves, procmgr is asked whether init is reaped, since init-logd can
+    /// end with no step bit svcmgr reads (its own death, or a release by an
+    /// instance whose step source was not minted).
+    pub(crate) fn init_logd_now(&self) -> InitLogd
+    {
+        if self.init_logd.get() == InitLogd::Serves
+        {
+            self.fold_init_reap(init_reaped(self));
+        }
+        self.init_logd.get()
     }
 
     /// Record a log-sink instance of `kind` created at `created_ns`, whose
@@ -1074,8 +1096,9 @@ pub(crate) fn log_held(service: &str, held: &mut SinkHeld)
 
 /// Print on the serial driver the held lines the log sink's instance owed
 /// when it died before its gate ([`SinkHeld`]): owed only by an instance
-/// with no handover source, so init was reaped and svcmgr is the UART's
-/// writer (`crate::emergency`).
+/// whose start did not have init-logd certain to receive
+/// (`SinkStart::receives_before_gate`), so no log sink may take a line and
+/// svcmgr writes the UART itself (`crate::emergency`).
 fn print_owed_lines(svc: &ServiceEntry, ctx: &RestartCtx, registry: &mut registry::Registry)
 {
     let Some(mut held) = ctx.sink_held.get()
@@ -1125,7 +1148,8 @@ pub(crate) fn log_line(line: &Line<'_>)
 /// [`DeathLines::Held`] (the log-sink service) svcmgr writes the held lines
 /// of the death (`held`), why, and the last line before the caller starts
 /// any shutdown: it logs them while init-logd is certain to serve the log
-/// endpoint ([`InitLogd::Serves`], [`RestartCtx::init_logd`]), since it is
+/// endpoint ([`RestartCtx::init_logd_now`], which asks procmgr while the
+/// record says [`InitLogd::Serves`]), since it is
 /// then the UART's only userspace writer; otherwise no log sink may take a
 /// line, and it prints them on the serial driver itself
 /// (`crate::emergency`). After a kill whose destroy procmgr did not
@@ -1163,7 +1187,7 @@ fn permanent_death_outcome(
             );
         }
         (DeathLines::Held, Down::Policy | Down::NoPath | Down::BudgetSpent | Down::GivenUp)
-            if ctx.init_logd.get() == InitLogd::Serves =>
+            if ctx.init_logd_now() == InitLogd::Serves =>
         {
             for line in held_lines()
             {
@@ -1604,17 +1628,16 @@ fn restart_boot_caps(
 {
     if matches!(recipe, Some(r) if r.log_sink)
     {
-        // While init-logd is certain to serve, procmgr cannot have reaped
-        // init, so it is not asked.
-        let (kind, sink_kind) = if ctx.init_logd.get() == InitLogd::Serves
-            || svcmgr_defs::log_sink_handover_owed(init_reaped(ctx))
-        {
-            (LaunchKind::First, Kind::HandoverRestart)
-        }
-        else
-        {
-            (LaunchKind::Restart, Kind::Restart)
-        };
+        // A reaped init also tells svcmgr that init-logd no longer serves.
+        let (kind, sink_kind) =
+            if svcmgr_defs::log_sink_handover_owed(ctx.fold_init_reap(init_reaped(ctx)))
+            {
+                (LaunchKind::First, Kind::HandoverRestart)
+            }
+            else
+            {
+                (LaunchKind::Restart, Kind::Restart)
+            };
         return Some((mint_logd_boot_caps(ctx, kind, registry), Some(sink_kind)));
     }
 

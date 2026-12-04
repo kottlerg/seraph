@@ -12,7 +12,9 @@
 //!
 //! - **The report:** a restarted instance that has no handover source and has
 //!   not opened its gate within [`SINK_OPEN_BOUND_MS`] of its round is
-//!   reported on the console once, with the step it reached.
+//!   reported on the console once, with the step it reached; so is any
+//!   instance whose steps svcmgr cannot read ([`SinkStart::without_steps`])
+//!   and that may have no receiver before its gate, at the same bound.
 //! - **The kill:** an instance of any kind whose start stops advancing is
 //!   killed as hung ([`SinkStart::kill_deadline_ns`]): at its last step plus
 //!   [`SINK_STEP_BOUND_MS`], and at its creation plus [`SINK_START_CAP_MS`]
@@ -84,7 +86,10 @@ pub enum Kind
     HandoverRestart,
     /// A restart whose round carries no handover source: nobody receives on
     /// the log endpoint until the instance's gate opens. The only kind whose
-    /// start svcmgr reports ([`Due::Report`]); the kill watches every kind.
+    /// start svcmgr reports ([`Due::Report`]) while it reads the instance's
+    /// steps; with none to read, every instance that may have no receiver
+    /// before its gate is reported ([`SinkStart::without_steps`]). The kill
+    /// watches every kind.
     Restart,
 }
 

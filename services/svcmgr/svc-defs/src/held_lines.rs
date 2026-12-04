@@ -266,15 +266,68 @@ impl Down
     }
 }
 
+/// Whose death a kill of a hung log-sink instance is ([`Hangs::record`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum KillOf
+{
+    /// The instance whose death svcmgr routes next: one its main loop
+    /// killed, or a first launch's instance killed before its bootstrap
+    /// request.
+    Routed,
+    /// An instance a restart made that hung before its bootstrap request,
+    /// one of the deaths during their bootstrap that the routed death's
+    /// held lines count.
+    Bootstrap,
+}
+
+/// The kills of hung log-sink instances whose lines the held lines of one
+/// death carry (`services/svcmgr/docs/restart-protocol.md` § Hung log
+/// sink): the kill of the routed instance, and the last kill of an instance
+/// that hung during its bootstrap since. A kill of one kind never replaces
+/// the other's: after a kill at the owner step the routed hang's line is the
+/// hang's only write, so a later kill during the restart's bootstrap must
+/// not drop it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Hangs
+{
+    /// The routed instance's hang ([`KillOf::Routed`]).
+    pub routed: Option<Hang>,
+    /// The last hang of an instance killed during its bootstrap
+    /// ([`KillOf::Bootstrap`]), whose line svcmgr wrote at the kill; the
+    /// held lines give it again with the destroy's time.
+    pub bootstrap: Option<Hang>,
+}
+
+impl Hangs
+{
+    /// `self` with `hang` recorded as a kill `of` that kind, replacing only
+    /// the earlier hang of the same kind.
+    #[must_use]
+    pub const fn record(self, of: KillOf, hang: Hang) -> Self
+    {
+        match of
+        {
+            KillOf::Routed => Self {
+                routed: Some(hang),
+                ..self
+            },
+            KillOf::Bootstrap => Self {
+                bootstrap: Some(hang),
+                ..self
+            },
+        }
+    }
+}
+
 /// The facts of a log sink's death that svcmgr holds until a next instance
-/// runs: the hang svcmgr killed an instance for since the routed death, if
-/// it did; the routed death's reason, the instances that died during their
-/// bootstrap since, the last one's reason, and what the memory wait that made
-/// the restart reports of itself, if one did.
+/// runs: the hangs svcmgr killed instances for ([`Hangs`]); the routed
+/// death's reason, the instances that died during their bootstrap since, the
+/// last one's reason, and what the memory wait that made the restart reports
+/// of itself, if one did.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct HeldLines
 {
-    pub hang: Option<Hang>,
+    pub hangs: Hangs,
     pub routed_reason: u64,
     pub bootstrap_deaths: u32,
     pub last_reason: u64,
@@ -282,16 +335,18 @@ pub struct HeldLines
 }
 
 /// The most lines [`HeldLines`] gives for one outcome.
-pub const HELD_LINES_MAX: usize = 7;
+pub const HELD_LINES_MAX: usize = 8;
 
 impl HeldLines
 {
-    /// The line of the hang when there was one, the lines of the death
-    /// itself, then of the bootstrap deaths and the wait when there were any.
-    fn death<'a>(&self, service: &'a str) -> [Option<Line<'a>>; 5]
+    /// The line of the routed instance's hang when there was one, the lines
+    /// of the death itself, then of the bootstrap deaths, the last bootstrap
+    /// kill's hang, and the wait when there were any.
+    fn death<'a>(&self, service: &'a str) -> [Option<Line<'a>>; 6]
     {
+        let hung = |hang: Option<Hang>| hang.map(|hang| Line::Hung(HungLine { service, hang }));
         [
-            self.hang.map(|hang| Line::Hung(HungLine { service, hang })),
+            hung(self.hangs.routed),
             Some(Line::Died { service }),
             Some(Line::ExitReason {
                 exit_reason: self.routed_reason,
@@ -301,6 +356,7 @@ impl HeldLines
                 count: self.bootstrap_deaths,
                 last_reason: self.last_reason,
             }),
+            hung(self.hangs.bootstrap),
             self.waited
                 .map(|waited| Line::Waited(WaitedLine { service, waited })),
         ]
@@ -321,12 +377,13 @@ impl HeldLines
         attempt: u32,
     ) -> impl Iterator<Item = Line<'a>> + use<'a>
     {
-        let [hung, died, reason, bootstrap, waited] = self.death(service);
+        let [hung, died, reason, bootstrap, bootstrap_hung, waited] = self.death(service);
         [
             hung,
             died,
             reason,
             bootstrap,
+            bootstrap_hung,
             waited,
             Some(Line::Restarting { service, attempt }),
             None,
@@ -343,12 +400,13 @@ impl HeldLines
         down: Down,
     ) -> impl Iterator<Item = Line<'a>> + use<'a>
     {
-        let [hung, died, reason, bootstrap, waited] = self.death(service.name);
+        let [hung, died, reason, bootstrap, bootstrap_hung, waited] = self.death(service.name);
         [
             hung,
             died,
             reason,
             bootstrap,
+            bootstrap_hung,
             waited,
             Some(down.line(service)),
             Some(down.last_line(service)),
@@ -362,8 +420,9 @@ impl HeldLines
 /// the restart's attempt, and whether svcmgr still owes them
 /// (`services/svcmgr/docs/restart-protocol.md` § Supervision hierarchy).
 /// svcmgr writes them once, by whichever comes first: it logs them when the
-/// endpoint has a receiver, at once for an instance with a handover source
-/// and at its gate for one with none (`crate::sink_watch::Kind`), or prints
+/// endpoint has a receiver, at once for an instance whose start had
+/// init-logd certain to receive and at its gate for any other
+/// (`crate::sink_watch::SinkStart::receives_before_gate`), or prints
 /// the death's lines on the serial driver at the report of a gate still
 /// closed, at the instance's kill, or at its death. A line logged to an
 /// instance that takes nothing would wait out the log client's first-call
@@ -425,7 +484,10 @@ mod tests
     }
 
     const HELD: HeldLines = HeldLines {
-        hang: None,
+        hangs: Hangs {
+            routed: None,
+            bootstrap: None,
+        },
         routed_reason: KILLED,
         bootstrap_deaths: 0,
         last_reason: KILLED,
@@ -549,11 +611,18 @@ mod tests
     fn no_outcome_gives_more_than_the_maximum()
     {
         let full = HeldLines {
-            hang: Some(Hang {
-                reached: Reached::Owner,
-                after_ms: 12_000,
-                destroy_ms: Some(3),
-            }),
+            hangs: Hangs {
+                routed: Some(Hang {
+                    reached: Reached::Owner,
+                    after_ms: 12_000,
+                    destroy_ms: Some(3),
+                }),
+                bootstrap: Some(Hang {
+                    reached: Reached::Created,
+                    after_ms: 12_000,
+                    destroy_ms: Some(4),
+                }),
+            },
             bootstrap_deaths: 1,
             waited: Some(Waited {
                 timed_retries: 1,
@@ -587,11 +656,14 @@ mod tests
     fn a_hang_comes_first_in_the_held_lines()
     {
         let held = HeldLines {
-            hang: Some(Hang {
-                reached: Reached::Round,
-                after_ms: 12_001,
-                destroy_ms: Some(3),
-            }),
+            hangs: Hangs::default().record(
+                KillOf::Routed,
+                Hang {
+                    reached: Reached::Round,
+                    after_ms: 12_001,
+                    destroy_ms: Some(3),
+                },
+            ),
             ..HELD
         };
         assert_eq!(
@@ -607,6 +679,72 @@ mod tests
             ]
         );
         assert_eq!(held.died("logd").count(), 3);
+    }
+
+    #[test]
+    fn a_bootstrap_kill_keeps_the_routed_hang()
+    {
+        // A kill at the owner step, whose hang line is written nowhere else,
+        // then a restarted instance killed before its bootstrap request.
+        let owner = Hang {
+            reached: Reached::Owner,
+            after_ms: 12_002,
+            destroy_ms: Some(3),
+        };
+        let created = Hang {
+            reached: Reached::Created,
+            after_ms: 12_003,
+            destroy_ms: Some(4),
+        };
+        let hangs = Hangs::default()
+            .record(KillOf::Routed, owner)
+            .record(KillOf::Bootstrap, created);
+        assert_eq!(hangs.routed, Some(owner));
+        assert_eq!(hangs.bootstrap, Some(created));
+        let held = HeldLines {
+            hangs,
+            bootstrap_deaths: 1,
+            ..HELD
+        };
+        let owner_line = (
+            LEVEL_ERROR,
+            "log sink hung: logd reached=owner after=12002 ms destroy=3 ms".to_owned(),
+        );
+        let created_line = (
+            LEVEL_ERROR,
+            "log sink hung: logd reached=created after=12003 ms destroy=4 ms".to_owned(),
+        );
+        let bootstrap_line = (
+            LEVEL_WARN,
+            "logd died in bootstrap, count=1 last_exit_reason=0x0000000000002000".to_owned(),
+        );
+        assert_eq!(
+            texts(held.restarted("logd", 2)),
+            [
+                owner_line.clone(),
+                (LEVEL_INFO, "service died: logd".to_owned()),
+                (LEVEL_INFO, "  exit_reason=0x0000000000002000".to_owned()),
+                bootstrap_line.clone(),
+                created_line.clone(),
+                (LEVEL_DEBUG, "restarting logd, attempt 2".to_owned()),
+            ]
+        );
+        let down = texts(held.down(
+            Service {
+                name: "logd",
+                critical: true,
+            },
+            Down::BudgetSpent,
+        ));
+        assert_eq!(down.first(), Some(&owner_line));
+        assert!(down.contains(&created_line));
+        // A second bootstrap kill replaces only the first one's.
+        let later = Hang {
+            after_ms: 12_004,
+            ..created
+        };
+        let hangs = hangs.record(KillOf::Bootstrap, later);
+        assert_eq!((hangs.routed, hangs.bootstrap), (Some(owner), Some(later)));
     }
 
     #[test]

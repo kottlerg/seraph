@@ -10,7 +10,8 @@
 //! class files svcmgr configures devmgr's classes from ([`class`]), the
 //! argv/env wire-blob encoder ([`build_blob`]) whose output the parser
 //! bounds by the child's argv/env region, and the policies svcmgr applies at
-//! runtime: the rights of a recipe's `cwd` cap ([`cwd_rights`]), the
+//! runtime: the deadline of a child's bootstrap rounds ([`boot_round`]), the
+//! rights of a recipe's `cwd` cap ([`cwd_rights`]), the
 //! `HANDOVER_COMPLETE` gate ([`handover_permitted`]), whether a restarted log
 //! sink is owed the handover SEND ([`log_sink_handover_owed`]), the
 //! death-observer correlator and the rule that routes a death post by it
@@ -27,6 +28,7 @@
 //! The impure launch/restart machinery that consumes a parsed [`Definition`]
 //! stays in `svcmgr` (`definitions::launch` / `definitions::reconcile`).
 
+pub mod boot_round;
 pub mod class;
 pub mod death_caps;
 pub mod death_tag;

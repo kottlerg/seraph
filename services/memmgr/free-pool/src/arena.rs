@@ -692,8 +692,10 @@ impl SlotCache
 /// Every write of a whole slot goes through [`Arena::set`], which keeps the
 /// pages of the frame records the arena holds ([`Arena::frame_pages`]); the
 /// counters of a [`Node::Cells`] slot are written as atomics
-/// ([`Arena::set_count`]), only through `&mut self`, so no write of a counter
-/// overlaps a read of its slot whole.
+/// ([`Arena::set_count`]) through `&mut self`, or by a holder of the arena
+/// shared as the caller of `Arena::cell` contracts, so no write of a
+/// counter overlaps a read of its slot whole. A holder of the arena shared
+/// writes only the slots it owns ([`Arena::owned`]).
 ///
 /// Holds no global state, so several arenas (one per pool shard) can coexist.
 pub struct Arena<S>
@@ -951,7 +953,7 @@ impl<S: SlotStore> Arena<S>
     /// slot `idx` as a whole ([`Arena::get`], [`Arena::set`]) by another
     /// thread. A load conflicts with none: a write of the slot whole takes
     /// `&mut self`.
-    unsafe fn cell(&self, idx: NodeIdx, count: Count) -> Option<&AtomicU64>
+    pub(crate) unsafe fn cell(&self, idx: NodeIdx, count: Count) -> Option<&AtomicU64>
     {
         if idx >= self.carved
         {
@@ -1028,6 +1030,166 @@ impl<S: SlotStore> Arena<S>
         {
             cell.store(f(cell.load(Ordering::Relaxed)), Ordering::Relaxed);
         }
+    }
+
+    /// A writer of the slots the calling thread owns, through a shared
+    /// reference to the arena ([`OwnedSlots`]): the way a demand fault
+    /// served under the ledger lock held shared records its run
+    /// (services/memmgr/docs/memory-pool.md § Concurrency).
+    ///
+    /// # Safety
+    /// While the writer lives, each slot written through it MUST be the
+    /// calling thread's alone: no other thread reads or writes that slot,
+    /// whole or in part, until the calling thread's shared hold of the arena
+    /// ends; and each [`SlotCache`] it draws from MUST be the calling
+    /// thread's, whose slots no other thread holds.
+    #[must_use]
+    pub const unsafe fn owned(&self) -> OwnedSlots<'_, S>
+    {
+        OwnedSlots { arena: self }
+    }
+}
+
+/// A writer of the slots the calling thread owns, through a shared reference
+/// to their arena ([`Arena::owned`], whose contract every write through it
+/// rests on). It takes slots from a [`SlotCache`] alone, never from the
+/// free list, which only a holder of `&mut Arena` changes.
+pub struct OwnedSlots<'a, S>
+{
+    arena: &'a Arena<S>,
+}
+
+impl<S: SlotStore> OwnedSlots<'_, S>
+{
+    /// The arena, for reads.
+    #[must_use]
+    pub const fn reader(&self) -> &Arena<S>
+    {
+        self.arena
+    }
+
+    /// Overwrite the slot at `idx`, keeping [`Arena::frame_pages`] as
+    /// [`Arena::set`] does. An index the arena never carved is ignored.
+    pub fn set(&self, idx: NodeIdx, slot: Slot)
+    {
+        let arena = self.arena;
+        debug_assert!(idx < arena.carved);
+        if idx >= arena.carved
+        {
+            return;
+        }
+        // SAFETY: `idx < carved`, which `add_page`'s contract made valid.
+        let ptr = unsafe { arena.store.slot_ptr(idx) };
+        if ptr.is_null()
+        {
+            return;
+        }
+        let new = frame_pages_of(&slot.node);
+        // SAFETY: by the `SlotStore` contract, a non-null `ptr` points to
+        // the storage of carved slot `idx`, aligned for `Slot` and valid
+        // for reads and writes through `&self` until the store's next call
+        // through `&mut self`, which cannot come while the arena is borrowed
+        // shared here. `Arena::owned`'s contract makes the slot this
+        // thread's alone, so the read and the write race no other access.
+        let old = frame_pages_of(&unsafe { ptr.replace(slot) }.node);
+        // Every page counted is a frame record's, so the old record's pages
+        // are in the count; other owners move it beside this one, so the
+        // change is one read-modify-write.
+        let _ = arena
+            .frame_pages
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |pages| {
+                Some(pages.saturating_sub(old).saturating_add(new))
+            });
+    }
+
+    /// Replace the payload of the slot `idx`, keeping its link.
+    pub fn set_node(&self, idx: NodeIdx, node: Node)
+    {
+        let mut slot = self.arena.get(idx);
+        slot.node = node;
+        self.set(idx, slot);
+    }
+
+    /// Take the last slot `cache` holds for `node` and `next`; `None`
+    /// when it holds none. Unlike [`Arena::take`] it never falls through
+    /// to the free list.
+    pub fn take(&self, cache: &mut SlotCache, node: Node, next: NodeIdx) -> Option<NodeIdx>
+    {
+        let idx = cache.pop()?;
+        self.set(idx, Slot { node, next });
+        Some(idx)
+    }
+}
+
+/// The writes of a walk that both an arena's exclusive holder and an owner
+/// of slots make ([`crate::chunk::set_entry_from`]): through `&mut Arena`,
+/// or through [`OwnedSlots`].
+pub trait SlotWrite
+{
+    /// The slot storage of the arena written.
+    type Store: SlotStore;
+
+    /// The arena, for reads.
+    fn reader(&self) -> &Arena<Self::Store>;
+
+    /// Take a slot for `node` and `next`, from `cache` first
+    /// ([`Arena::take`], [`OwnedSlots::take`]).
+    fn take(&mut self, cache: &mut SlotCache, node: Node, next: NodeIdx) -> Option<NodeIdx>;
+
+    /// Replace the payload of the slot `idx`, keeping its link.
+    fn set_node(&mut self, idx: NodeIdx, node: Node);
+
+    /// Slots [`Self::take`] may draw with `cache`.
+    fn available_with(&self, cache: &SlotCache) -> u64;
+}
+
+impl<S: SlotStore> SlotWrite for Arena<S>
+{
+    type Store = S;
+
+    fn reader(&self) -> &Self
+    {
+        self
+    }
+
+    fn take(&mut self, cache: &mut SlotCache, node: Node, next: NodeIdx) -> Option<NodeIdx>
+    {
+        Self::take(self, cache, node, next)
+    }
+
+    fn set_node(&mut self, idx: NodeIdx, node: Node)
+    {
+        Self::set_node(self, idx, node);
+    }
+
+    fn available_with(&self, cache: &SlotCache) -> u64
+    {
+        Self::available_with(self, cache)
+    }
+}
+
+impl<S: SlotStore> SlotWrite for OwnedSlots<'_, S>
+{
+    type Store = S;
+
+    fn reader(&self) -> &Arena<S>
+    {
+        self.arena
+    }
+
+    fn take(&mut self, cache: &mut SlotCache, node: Node, next: NodeIdx) -> Option<NodeIdx>
+    {
+        Self::take(self, cache, node, next)
+    }
+
+    fn set_node(&mut self, idx: NodeIdx, node: Node)
+    {
+        Self::set_node(self, idx, node);
+    }
+
+    fn available_with(&self, cache: &SlotCache) -> u64
+    {
+        cache.len()
     }
 }
 
@@ -1109,6 +1271,13 @@ pub(crate) mod test_store
             self.0[i].get_mut()
         }
     }
+
+    // SAFETY: the arena reads its slots through `&self` and writes them
+    // through `&mut self`, or, through `&self`, writes only the slots its
+    // caller owns (`Arena::owned`) and the counters of a `Node::Cells` slot
+    // as atomics (`Arena::cell`), whose contracts keep each such write from
+    // racing another access of the slot; so threads may share the store.
+    unsafe impl Sync for VecStore {}
 
     // SAFETY: `slot_ptr` returns the cell of slot `idx`, which `read` and
     // `write` reach, aligned for `Slot` and writable through `UnsafeCell`;

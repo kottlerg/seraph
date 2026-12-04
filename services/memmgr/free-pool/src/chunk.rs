@@ -27,7 +27,7 @@
 //! `services/memmgr/docs/memory-pool.md` § Chunk table.
 
 use crate::arena::{
-    Arena, FrameDesc, NODE_NULL, Node, NodeIdx, ProcessRecord, SlotCache, SlotStore,
+    Arena, FrameDesc, NODE_NULL, Node, NodeIdx, ProcessRecord, SlotCache, SlotStore, SlotWrite,
 };
 use crate::disk::TAG_BYTES;
 use crate::{DEMAND_CHUNK_PAGES, FreeRun};
@@ -1035,9 +1035,9 @@ fn child<S: SlotStore>(arena: &Arena<S>, dir: NodeIdx, pos: usize) -> NodeIdx
 }
 
 /// Set the child `pos` of the directory node `dir` to `idx`.
-fn set_child<S: SlotStore>(arena: &mut Arena<S>, dir: NodeIdx, pos: usize, idx: NodeIdx)
+fn set_child<W: SlotWrite>(arena: &mut W, dir: NodeIdx, pos: usize, idx: NodeIdx)
 {
-    if let Node::ChunkDir(mut children) = arena.get(dir).node
+    if let Node::ChunkDir(mut children) = arena.reader().get(dir).node
         && let Some(c) = children.get_mut(pos)
     {
         *c = idx;
@@ -1139,12 +1139,14 @@ pub fn set_entry<S: SlotStore>(
     set_entry_from(arena, &mut none, root, height, index, entry)
 }
 
-/// [`set_entry`], taking the nodes of the path from `cache` first, then
-/// from the free list ([`Arena::take`]). Returns `false`, changing nothing,
-/// when the chunk lies past the table or the two together hold fewer slots
-/// than [`missing_slots`].
-pub fn set_entry_from<S: SlotStore>(
-    arena: &mut Arena<S>,
+/// [`set_entry`], taking the nodes of the path from `cache` first, then,
+/// for the arena's exclusive holder, from the free list ([`Arena::take`]);
+/// an owner of slots takes them from `cache` alone
+/// ([`crate::arena::OwnedSlots::take`]). Returns `false`, changing
+/// nothing, when the chunk lies past the table or `arena` may draw fewer
+/// slots than [`missing_slots`].
+pub fn set_entry_from<W: SlotWrite>(
+    arena: &mut W,
     cache: &mut SlotCache,
     root: &mut NodeIdx,
     height: u32,
@@ -1153,7 +1155,7 @@ pub fn set_entry_from<S: SlotStore>(
 ) -> bool
 {
     if index >= capacity(height)
-        || arena.available_with(cache) < missing_slots(arena, *root, height, index)
+        || arena.available_with(cache) < missing_slots(arena.reader(), *root, height, index)
     {
         return false;
     }
@@ -1195,7 +1197,7 @@ pub fn set_entry_from<S: SlotStore>(
         }
         let pos = digit(index, level);
         parent = Some((cur, pos));
-        cur = child(arena, cur, pos);
+        cur = child(arena.reader(), cur, pos);
         level = level.saturating_sub(1);
     }
 }

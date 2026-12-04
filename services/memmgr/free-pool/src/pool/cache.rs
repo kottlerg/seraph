@@ -30,7 +30,7 @@
 use core::sync::atomic::Ordering;
 
 use super::FreePool;
-use crate::arena::{Arena, CacheNode, NODE_NULL, Node, NodeIdx, SlotStore};
+use crate::arena::{Arena, CacheNode, NODE_NULL, Node, NodeIdx, OwnedSlots, SlotStore};
 use crate::{CHUNK_BYTES, DEMAND_CHUNK_PAGES, FreeRun, PAGE_SIZE};
 
 /// The most runs one cache holds.
@@ -352,6 +352,92 @@ impl FreePool
             .load(Ordering::Relaxed)
             .saturating_sub(run.page_count);
         Some(run)
+    }
+
+    /// Take `pages` of the cached runs out of the selectable pages
+    /// ([`FreePool::selectable_pages`]) and the cached ones, for the pop of a
+    /// demand fault served under the ledger lock held shared
+    /// ([`FreePool::cache_pop_owned`]), only when `room` of the selectable
+    /// pages is at least `pages`: the free pages the fault's charge may take
+    /// out of that many (`crate::Ledger::fault_shared`). One compare-and-swap
+    /// of the pages on a cache checks the room and takes them, so takes made
+    /// at once never pass it together. `room` must not fall as the
+    /// selectable pages rise. Only such takes move the selectable pages while
+    /// the lock is held shared, the pool's lists moving only under an
+    /// exclusive hold. Returns whether it took them; nothing changes when it
+    /// did not.
+    pub fn reserve_listed(&self, pages: u64, room: impl Fn(u64) -> u64) -> bool
+    {
+        let pooled = self.free_pages.load(Ordering::Relaxed);
+        let taken = self
+            .listed
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |listed| {
+                let left = listed.checked_sub(pages)?;
+                (room(pooled.saturating_add(listed)) >= pages).then_some(left)
+            })
+            .is_ok();
+        if taken
+        {
+            self.cached.fetch_sub(pages, Ordering::Relaxed);
+        }
+        taken
+    }
+
+    /// Give back `pages` a [`FreePool::reserve_listed`] took, whose run
+    /// stays on its cache, through a shared reference as that took them.
+    pub fn unreserve_listed(&self, pages: u64)
+    {
+        self.cached.fetch_add(pages, Ordering::Relaxed);
+        self.listed.fetch_add(pages, Ordering::Relaxed);
+    }
+
+    /// Take the first run of the cache `cache`, which the owner of `slots`
+    /// owns, as [`FreePool::cache_pop`] does, through a shared reference: the
+    /// run and its slot, which stays the owner's, still holding the run, for
+    /// the caller to write (a demand fault's frame record). The pages were
+    /// taken out of the listed and cached ones first
+    /// ([`FreePool::reserve_listed`]). `None`, changing nothing, when the
+    /// cache is empty or the slot holds no cache.
+    pub fn cache_pop_owned<S: SlotStore>(
+        &self,
+        slots: &OwnedSlots<'_, S>,
+        cache: NodeIdx,
+    ) -> Option<(FreeRun, NodeIdx)>
+    {
+        if cache == NODE_NULL
+        {
+            return None;
+        }
+        let arena = slots.reader();
+        let c = cache_of(arena, cache)?;
+        let run = run_of(arena, c.runs)?;
+        let next = arena.get(c.runs).next;
+        slots.set_node(
+            cache,
+            Node::Cache(CacheNode {
+                runs: next,
+                count: c.count.saturating_sub(1),
+            }),
+        );
+        Some((run, c.runs))
+    }
+
+    /// The first run of the cache `cache` and its slot, which
+    /// [`FreePool::cache_pop_owned`] would take; `None` when the cache is
+    /// empty or the slot holds no cache.
+    #[must_use]
+    pub fn cache_first<S: SlotStore>(
+        &self,
+        arena: &Arena<S>,
+        cache: NodeIdx,
+    ) -> Option<(FreeRun, NodeIdx)>
+    {
+        if cache == NODE_NULL
+        {
+            return None;
+        }
+        let c = cache_of(arena, cache)?;
+        Some((run_of(arena, c.runs)?, c.runs))
     }
 
     /// File `run`, a free run of exactly [`DEMAND_CHUNK_PAGES`] pages, on

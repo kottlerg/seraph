@@ -138,14 +138,14 @@ pub fn run(ctx: &TestContext) -> TestResult
 {
     if ctx.sched_control_cap == 0
     {
-        crate::log("ktest: pulled_server_keeps_pass SKIP (no SchedControl cap in initial cap set)");
+        crate::log("pulled_server_keeps_pass SKIP (no SchedControl cap in initial cap set)");
         return Ok(());
     }
     let cpus = system_info(SystemInfoType::CpuCount as u64)
         .map_err(|_| "pulled_server_keeps_pass: system_info(CpuCount) failed")?;
     if !(2..=crate::UNSCALED_CPUS).contains(&cpus)
     {
-        crate::log("ktest: pulled_server_keeps_pass SKIP (needs 2 to 16 CPUs)");
+        crate::log("pulled_server_keeps_pass SKIP (needs 2 to 16 CPUs)");
         return Ok(());
     }
     let home = u32::try_from(cpus.saturating_sub(1))
@@ -214,7 +214,7 @@ fn judge(pulls: u64) -> TestResult
     let calls = CALLS_MADE.load(Ordering::Acquire);
     let within = WITHIN.load(Ordering::Acquire);
     crate::log_args(format_args!(
-        "ktest: pulled_server_keeps_pass calls={calls} within={within} slowest_excess_us={} \
+        "pulled_server_keeps_pass calls={calls} within={within} slowest_excess_us={} \
          server_pulls={pulls}",
         SLOWEST_EXCESS_US.load(Ordering::Acquire)
     ));

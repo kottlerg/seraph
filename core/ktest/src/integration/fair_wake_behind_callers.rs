@@ -151,14 +151,14 @@ pub fn run(ctx: &TestContext) -> TestResult
 {
     if ctx.sched_control_cap == 0
     {
-        crate::log("ktest: fair_wake_behind_callers SKIP (no SchedControl cap in initial cap set)");
+        crate::log("fair_wake_behind_callers SKIP (no SchedControl cap in initial cap set)");
         return Ok(());
     }
     let cpus = system_info(SystemInfoType::CpuCount as u64)
         .map_err(|_| "fair_wake_behind_callers: system_info(CpuCount) failed")?;
     if cpus < 2
     {
-        crate::log("ktest: fair_wake_behind_callers SKIP (needs 2 CPUs)");
+        crate::log("fair_wake_behind_callers SKIP (needs 2 CPUs)");
         return Ok(());
     }
     let last = u32::try_from(cpus.saturating_sub(1))
@@ -436,7 +436,7 @@ fn run_sleeper(
     let late = LATE_ROUNDS.load(Ordering::Acquire);
     let calls = CALLS.load(Ordering::Acquire).wrapping_sub(calls_at_start);
     crate::log_args(format_args!(
-        "ktest: fair_wake_behind_callers layout={} sleeper={} rounds={rounds} late_rounds={late} \
+        "fair_wake_behind_callers layout={} sleeper={} rounds={rounds} late_rounds={late} \
          slowest_late_us={slowest} budget_us={budget_us} calls={calls}",
         layout.name(),
         if cpu.is_some() { "pinned" } else { "unpinned" },

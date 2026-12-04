@@ -30,11 +30,12 @@
 //!
 //! ## Pass criterion
 //!
-//! Each sleeper finishes its rounds, and no sleep returns later than
-//! `WAKE_BUDGET_US` past its end (stretched past 16 CPUs by the width's
+//! Each sleeper finishes its rounds, and no sleep returns later than its
+//! layout's budget past its end (stretched past 16 CPUs by the width's
 //! oversubscription factor, [`crate::scaled_bound`]): the tick that rounds the
-//! wake, and one turn of each other thread of the test queued ahead of the
-//! sleeper, with room for a slow emulated host.
+//! wake, and the bound of a thread linked at the tail, two turns of the queue
+//! it is linked behind (core/kernel/docs/scheduler.md § Run Queue Structure,
+//! "The due point"), with room for a slow emulated host.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -74,15 +75,17 @@ const WARM_POLLS: u32 = 4_000;
 const DONE_POLLS: u32 = 4_000;
 
 /// How late a sleep may return (us) in [`Layout::Split`]: one tick of
-/// rounding and one slice of the server, the one thread ahead of the sleeper
-/// on its CPU (core/kernel/docs/scheduler.md § Time Slice Policy), 19 ms at
-/// 1 ms ticks, with room for a slow emulated host.
+/// rounding and the bound of a thread linked at the tail behind the server,
+/// the one other thread on the sleeper's CPU, two of its slices and a tick
+/// (core/kernel/docs/scheduler.md § Run Queue Structure, "The due point"),
+/// 38 ms at 1 ms ticks, with room for a slow emulated host.
 const SPLIT_BUDGET_US: u64 = 50_000;
 
 /// How late a sleep may return (us) in [`Layout::Spread`]: one tick of
-/// rounding, one turn of each caller and one slice of the server
-/// (core/kernel/docs/scheduler.md § Time Slice Policy), 89 ms at 1 ms ticks,
-/// with room for a slow emulated host.
+/// rounding and the bound of a thread linked at the tail of a queue that holds
+/// every caller and the server, two turns of each and a tick
+/// (core/kernel/docs/scheduler.md § Run Queue Structure, "The due point"),
+/// 178 ms at 1 ms ticks.
 const SPREAD_BUDGET_US: u64 = 200_000;
 
 /// The child slots: the server, the callers, then the two sleepers.

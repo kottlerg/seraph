@@ -3379,6 +3379,7 @@ fn idle_tcb(cpu: usize, stack_top: u64) -> ThreadControlBlock
         placement: crate::sched::thread::PlacementCounts::new(),
         serves_reply_recv: core::sync::atomic::AtomicBool::new(false),
         run_queue_next: None,
+        fair: crate::sched::run_queue::FairLink::OUT,
         queued_on: core::sync::atomic::AtomicI16::new(-1),
         #[cfg(debug_assertions)]
         last_enqueue: None,
@@ -7435,8 +7436,9 @@ unsafe fn pull_under_cpu_locks(src_cpu: usize, dst_cpu: usize, rule: PullRule) -
     // SAFETY: src's lock is held (caller's contract); tcb is linked on src.
     let front_steal = unsafe { src.takes_from_skipped_front(tcb, priority, front) };
     // A passed thread keeps its pass on dst: a thread in src's front segment,
-    // or a server on its caller's turn that src's RT work preempted to the
-    // head of its queue, outside the segment. Linked at dst's tail, it would
+    // where the passes, the threads RT work preempted and those a pass
+    // displaced wait on the turns they began, or a server on its caller's turn
+    // wherever it is linked. Linked at dst's tail, it would
     // wait out the slice of the fair thread dst runs, which the bound of
     // core/kernel/docs/scheduler.md § Service Call Latency does not allow.
     // The turn is read once, Relaxed: a claimant that takes it back meanwhile
@@ -9320,7 +9322,7 @@ fn outgoing_may_wait(sched: &PerCpuScheduler, current: *mut ThreadControlBlock) 
 /// `Ready` and a pass made now would still link it in this CPU's front segment
 /// ([`links_front_here`]), as the link path's flip runs the thread it
 /// dequeued; it hands `passed` back with [`hand_back`] (to the head of the
-/// fair queue, or right behind the front segment when a home pass's request
+/// fair queue, or at the end of the front segment when a displacement request
 /// names it) when its registers are not yet published to an outgoing thread
 /// that may not wait for them, as that flip's deferred dispatch does; and it links `passed` as a
 /// wake made now would ([`link_passed_held`]) when a priority or affinity
@@ -9386,11 +9388,11 @@ unsafe fn flip_passed(
         && unsafe { (*passed).context_saved.load(core::sync::atomic::Ordering::Acquire) } == 0;
     if deferred
     {
-        // The hand-back link (`hand_back`: at the head, or behind the front
-        // segment for a thread a home pass named) and the idle claim under one
-        // hold of this CPU's lock, as the link path's deferred dispatch makes
-        // them. Lock order:
-        // `passed.sched_lock` (held) → this CPU's run-queue lock.
+        // The hand-back link (`hand_back`: at the head, or at the end of the
+        // front segment for a thread a displacement named) and the idle claim
+        // under one hold of this CPU's lock, as the link path's deferred
+        // dispatch makes them. Lock order: `passed.sched_lock` (held) → this
+        // CPU's run-queue lock.
         // SAFETY: paired with the unlock_raw below, which restores the
         // disabled state this lock_raw finds.
         let relock = unsafe { sched.lock.lock_raw() };
@@ -9620,12 +9622,13 @@ pub enum Requeue
     /// its slice (core/kernel/docs/scheduler.md § Wake Preemption), when its
     /// requeue links it at all.
     Preempted,
-    /// A home pass linked a thread in this CPU's front segment and asked it to
-    /// displace the running fair thread ([`WakeLink::Home`]), which its return
+    /// A home pass or a pull that keeps a pass linked a thread in this CPU's
+    /// front segment, or the tick found a thread at the fair queue's tail due,
+    /// and asked this CPU to displace the running fair thread, which its return
     /// to user mode does ([`preempt_if_outranked`]): place the current thread
-    /// back in the run queue at its priority, right behind the front segment
-    /// and ahead of every other queued thread, so it keeps its turn and the rest
-    /// of its slice and runs after the passed threads
+    /// back in the run queue at its priority, at the end of the front segment,
+    /// so it keeps its turn and the rest of its slice and runs after the passed
+    /// threads and a due tail thread
     /// (core/kernel/docs/scheduler.md § Wake Preemption), when its requeue links
     /// it at all.
     Displaced,
@@ -9636,7 +9639,7 @@ pub enum Requeue
 
 /// Link `current`, the thread [`schedule`] on this CPU is leaving, back on
 /// this CPU's run queue for `priority`: at the head for
-/// [`Requeue::Preempted`], right behind the front segment for
+/// [`Requeue::Preempted`], at the end of the front segment for
 /// [`Requeue::Displaced`], at the tail otherwise. Returns whether the link
 /// was created, as `PerCpuScheduler::enqueue` does.
 ///
@@ -9672,10 +9675,10 @@ unsafe fn requeue_local(
 
 /// Link `tcb`, a thread this CPU's [`schedule`] claimed as current and hands
 /// back undispatched (a deferred dispatch, whose registers are not yet saved),
-/// on this CPU's run queue for `priority`: right behind the front segment,
-/// as [`Requeue::Displaced`] links, when a home pass that linked here since
-/// the claim named it in this CPU's displacement request and `priority` is
-/// fair, so the passed thread runs first; at the head otherwise, keeping its
+/// on this CPU's run queue for `priority`: at the end of the front segment,
+/// as [`Requeue::Displaced`] links, when a displacement request made here
+/// since the claim names it and `priority` is fair, so the passed thread or
+/// the due one runs first; at the head otherwise, keeping its
 /// turn. Takes the request either way. Returns whether the link was created,
 /// as `PerCpuScheduler::enqueue` does.
 ///
@@ -9763,10 +9766,12 @@ impl Outgoing
 /// which other CPUs read, and in this CPU's `PerCpuData::current`, which its
 /// own reads take (`percpu::current_thread`), in that order and with
 /// interrupts disabled, so no code on this CPU runs between the two stores
-/// (core/kernel/docs/scheduling-internals.md § Per-CPU Current Thread). A home
-/// pass's displacement request names the thread `current` held when its link
+/// (core/kernel/docs/scheduling-internals.md § Per-CPU Current Thread). A
+/// displacement request names the thread `current` held when its link or tick
 /// found it, so it is cleared first, under the same lock: a request made from
-/// here on names `tcb`.
+/// here on names `tcb`. Whether `tcb` was taken from the fair queue's tail is
+/// noted for the tick's due-point test
+/// ([`PerCpuScheduler::note_running`]).
 ///
 /// # Safety
 /// `sched` is this CPU's scheduler, whose lock the caller holds (except in
@@ -9777,6 +9782,7 @@ impl Outgoing
 unsafe fn set_running(sched: &PerCpuScheduler, tcb: *mut ThreadControlBlock)
 {
     sched.clear_displacement();
+    sched.note_running(tcb);
     sched.set_current(tcb);
     // SAFETY: the per-CPU pointer is installed and interrupts are disabled
     // (contract).
@@ -9866,9 +9872,9 @@ unsafe fn mark_dispatched(
 /// `requeue`: [`Requeue::Always`] places the current thread back in the
 /// run queue at its priority, at the tail (slice expiry, yield),
 /// [`Requeue::Preempted`] at the head (wake preemption), and
-/// [`Requeue::Displaced`] right behind the front segment (a home pass's
-/// displacement); a requeue that the thread's hard affinity routes to another
-/// CPU links at that CPU's tail.
+/// [`Requeue::Displaced`] at the end of the front segment (a displacement);
+/// a requeue that the thread's hard affinity routes to another CPU links at
+/// that CPU's tail.
 /// [`Requeue::IfRunnable`] is for a thread the caller has already marked
 /// Blocked/Stopped/Exited, which must not be re-enqueued unless a wake made it
 /// runnable meanwhile.
@@ -10268,9 +10274,11 @@ unsafe fn schedule_dispatch<const PASS: bool>(requeue: Requeue, passed: *mut Thr
     }
     stages::lap(cpu, stages::Stage::Pick);
 
-    // If the scheduler selected the same thread, nothing to do.
+    // If the scheduler selected the same thread, nothing to do but note where
+    // it was taken from, under this CPU's lock, still held.
     if next == current
     {
+        sched.note_running(next);
         // Same thread re-selected (no switch). Re-mark Running under
         // `current.sched_lock` (held); `context_saved` is untouched because no
         // register save happens.
@@ -10473,11 +10481,11 @@ unsafe fn schedule_dispatch<const PASS: bool>(requeue: Requeue, passed: *mut Thr
         let dispatchable = ready && !deferred;
         if deferred
         {
-            // Re-link `next` here, still `Ready`, with `hand_back` (at the head of
-            // its run queue, so it keeps its turn, or behind the front segment
-            // when a home pass named it), and claim idle. Lock order: `next.sched_lock`
-            // (held) → this CPU's run-queue lock. IRQs stay disabled across the
-            // relock/release.
+            // Re-link `next` here, still `Ready`, with `hand_back` (at the head
+            // of its run queue, so it keeps its turn, or at the end of the front
+            // segment when a displacement named it), and claim idle. Lock order:
+            // `next.sched_lock` (held) → this CPU's run-queue lock. IRQs stay
+            // disabled across the relock/release.
             // SAFETY: interrupts are already disabled; paired with the
             // release_lock_only below, which leaves them disabled.
             let relock = unsafe { sched.lock.lock_raw() };
@@ -11308,6 +11316,18 @@ pub unsafe fn timer_tick()
     // SAFETY: current is a valid TCB; slice_remaining is written by this CPU's
     // timer_tick under this CPU's scheduler lock, held here.
     unsafe { (*current).slice_remaining = slice };
+
+    // The fair clock advances, and a running thread that holds a tail thread
+    // past its due point is displaced into the front segment, keeping its turn
+    // and the rest of its slice, which its next return to user mode decides
+    // (core/kernel/docs/scheduler.md § Timer-Driven Preemption). A thread whose
+    // slice expires leaves at this tick anyway.
+    // SAFETY: this CPU's scheduler lock is held; current is its running thread.
+    if unsafe { sched.fair_tick(current) } && !reschedule
+    {
+        // SAFETY: this CPU's scheduler lock is held.
+        unsafe { sched.request_displacement() };
+    }
 
     // A waiting RT thread: one queued at the running level or below. One AND
     // of two words in the common case; only a hit walks the waiting queues for

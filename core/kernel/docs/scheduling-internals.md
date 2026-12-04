@@ -86,8 +86,9 @@ skipping levels, risks deadlock.
    preferred_cpu, blocked_on_object, wake_pending, park_seq, start_seq}`), keyed on the TCB pointer
    rather than on whichever CPU's queue currently links it. The per-CPU scheduler.lock no longer
    guards any TCB's `state`; it guards only that CPU's run-queue list structure (head/tail/
-   `non_empty`/load, and each linked TCB's `run_queue_next` link and `queued_on` tag, which a
-   neighbour's link and `schedule()`'s dequeue write without that TCB's `sched_lock`). See
+   `non_empty`/load, and each linked TCB's `run_queue_next` link, `queued_on` tag and `fair`
+   bookkeeping, which a neighbour's link and `schedule()`'s dequeue write without that TCB's
+   `sched_lock`). See
    § Cross-CPU TCB Ownership.
 
 2. **At most one source IPC lock at a time.** A code path holding `sig.lock` MUST NOT acquire
@@ -863,8 +864,8 @@ consistency window as for any other `enqueue_and_wake` racing
 insertion — `enqueue_and_wake`, `enqueue_ready_thread` (`sys_thread_start` and the address-space
 release),
 `schedule()`'s outgoing requeue, `schedule()`'s deferred-dispatch re-link (`sched::hand_back`, under
-`next.sched_lock`, at the head of its run queue, or right behind the front segment for a thread a
-home pass named), and `relocate_ready_thread`'s destination link
+`next.sched_lock`, at the head of its run queue, or at the end of the front segment for a thread a
+displacement request named), and `relocate_ready_thread`'s destination link
 (`migrate_ready_thread` and the load balancer's `pull_unpinned_ready`) — funnels through
 `PerCpuScheduler::enqueue` (the deferred re-link through its head-of-queue form,
 `enqueue_at_head`, or `enqueue_displaced`; a wake and the destination link through
@@ -1005,7 +1006,7 @@ Outgoing CPU (in schedule()):
          while next.context_saved.load(Acquire) == 0 { spin_loop() }  // LOCKLESS
        else if next.context_saved.load(Acquire) == 0:                 // under next.sched_lock
          hand_back(next): re-link it Ready at the head of its queue,   // no wait
-           or behind the front segment if a home pass named it; next = idle
+           or at the segment's end if a displacement named it; next = idle
   4. arch::current::context::switch(&out.saved_state, &in.saved_state)
   5. context_saved.store(1, Release)               // after switch completes
 
@@ -1043,7 +1044,7 @@ hand their outgoing thread to the other and dispatch the one handed over would e
 publication only the other's `switch()` makes, forever, with interrupts masked (#529). Instead, a
 CPU with a non-idle outgoing thread reads `next.context_saved` under `next.sched_lock` at the
 dispatch flip; on `0` it leaves `next` `Ready`, re-links it at the head of its run queue on its own
-queue (so it keeps the round-robin turn it was dequeued in), or right behind the front segment when
+queue (so it keeps the round-robin turn it was dequeued in), or at the end of the front segment when
 a displacement request names it (§ Wake Protocol Invariants), and switches to idle.
 Idle's next pass of its loop (after its deferred-reclaim drain) finds the link in its masked
 `has_runnable` check and calls `schedule()`, which dispatches the highest queued thread, through the
@@ -1247,7 +1248,7 @@ its own state as it did before the word existed. A bit says only that a check ma
 | `UPCALL_SYSCALL`, `UPCALL_ANY` | `ipc::upcall::post` for a `Running`, unmasked target; `schedule()`'s dispatch of a thread with an unmasked upcall pending; the unmask (`upcall::set_mask`) | the target's `preferred_cpu`; the dispatching CPU; its own |
 | `RUN_LIMIT` | the timer tick that brings its current thread's run-limit count to the limit (`sched::run_limit::tick`); `schedule()`'s switch to a thread with a run-limit fault pending, after its `context_saved` Acquire (`sched::run_limit::follow_to_cpu`; [scheduler.md](scheduler.md#run-limit) § Run Limit) | its own; the switching CPU |
 | `PMU_GRANT` | `SYS_PMU_BIND` of a `Running` thread, under its `sched_lock` (`perfmon::bind`; [perfmon.md](perfmon.md) § The grant) | the target's `preferred_cpu`, its own included |
-| `PREEMPT` | a run-queue link, or a priority change's move (`relink`), that leaves a queued thread outranking the running one; `mark_level_stale`; a home pass's displacement request, or a pull's that keeps a pass (`request_displacement`); the wake IPI's handler; a preemption or displacement the boot transient or a preemption-disabled window declined | the linked CPU; the CPU running the thread; the IPI's target; its own |
+| `PREEMPT` | a run-queue link, or a priority change's move (`relink`), that leaves a queued thread outranking the running one; `mark_level_stale`; a displacement request of a home pass, of a pull that keeps a pass, or of a tick that finds a tail thread due (`request_displacement`); the wake IPI's handler; a preemption or displacement the boot transient or a preemption-disabled window declined | the linked CPU; the CPU running the thread; the IPI's target; its own |
 
 The return points and the bits they handle:
 
@@ -1270,8 +1271,8 @@ Two syscalls read the word before their return: `SYS_MEMORY_ZERO` and `SYS_MEMOR
 length the caller chooses, make the one-load test between two of their batches, after an interrupt
 window, and end the call when `STOPPED`, `UPCALL_SYSCALL`, `UPCALL_ANY` or `RUN_LIMIT` is set, or
 when `PREEMPT` is set and `PerCpuScheduler::outranked` or `PerCpuScheduler::owes_displacement`
-holds, the tests the preemption decision makes (a queued thread outranks the caller, or a home
-pass's displacement request names it; [scheduler.md](scheduler.md) § Wake Preemption): a riscv64
+holds, the tests the preemption decision makes (a queued thread outranks the caller, or a
+displacement request names it; [scheduler.md](scheduler.md) § Wake Preemption): a riscv64
 shootdown IPI posts `PREEMPT` too, and ends no call (`syscall::mem::store_pages`;
 [syscalls.md](syscalls.md) § `SYS_MEMORY_ZERO` (79), § `SYS_MEMORY_WRITE` (83)). They also end it
 when the caller is marked to leave its CPU (`sched::current_leaves_cpu`, the test the tick makes:
@@ -1421,20 +1422,21 @@ paths, the link with `schedule()` and the direct switch, run the CPU's threads i
   `SYS_IPC_REPLY_RECV` drops its pin before its wake.
 - **The selection.** `schedule_passing` is `schedule()` with `Requeue::IfRunnable`. Under k's
   run-queue lock, after the outgoing requeue and before each dequeue of the skip loop, it reads
-  `PerCpuScheduler::pass_runs_next`: no RT queue is non-empty and the fair queue's front segment is
-  empty. That is exactly when a pass linked at that point would be the thread dequeued next; the
-  host test of `run_queue` checks it against the link and the dequeue over every queue state of
+  `PerCpuScheduler::pass_runs_next`: no RT queue is non-empty, the fair queue's front segment is
+  empty and no thread at its tail is due ([scheduler.md](scheduler.md) § Run Queue Structure, "The
+  due point"). That is exactly when a pass linked at that point would be the thread dequeued next;
+  the host test of `run_queue` checks it against the link and the dequeue over every queue state of
   up to three steps. When it holds, the selection takes the reserved thread with no link and no
   dequeue, and leaves the load count, `non_empty` and the front segment's end as the link and the
   dequeue would. When it fails, the selection is the link path's, and the reserved thread is linked
-  as a wake made then links it (`link_passed`) after the selection releases its locks and before
-  the selected thread's flip; on the `next == current` path, before the caller's interrupt state
-  is restored. A link made after the dequeue rather than before it gives the same order, the head
-  link of a deferred dispatch included (host-tested).
+  as a wake made then links it (`link_passed`) after the selection releases its locks and before the
+  selected thread's flip; on the `next == current` path, before the caller's interrupt state is
+  restored. A link made after the dequeue rather than before it gives the same order, the head link
+  of a deferred dispatch included (host-tested).
 - **The flip.** The dispatch flip of a reserved thread takes its `sched_lock` and dispatches it
   when it is still `Ready` and `links_front_here` still holds; one whose registers a non-idle
   outgoing thread may not wait for is handed back with `sched::hand_back` (to the head of k's
-  fair queue, or right behind the front segment when a home pass's request names it), as the
+  fair queue, or at the end of the front segment when a displacement request names it), as the
   deferred dispatch hands back a dequeued thread. A thread that a priority or affinity write, a
   stop, a hold or an exit has reached since the reservation is linked as a wake made then links it
   (`link_passed_held`: the front segment on k, the tail of its level's queue on the CPU its
@@ -1473,21 +1475,21 @@ that names a third CPU links it at the tail there, and `enqueue_woken` links a l
 the tail), starts no turn, and, under b's run-queue lock and only when the link was made at a fair
 level, records b's displacement request (`PerCpuScheduler::request_displacement`): the thread b's
 `current` names, unless that is b's idle thread, with `PREEMPT` posted Release after it. The wake
-IPI follows as for any remote link. `set_running` clears the request under b's lock, before it
-names a new `current`, so a request names b's running thread or none. A deferred dispatch (step 3.5
-of § Cross-CPU TCB Ownership) hands back a thread b's `schedule()` made current with
+IPI follows as for any remote link. `set_running` clears the request under b's lock, before it names
+a new `current`, so a request names b's running thread or none. A deferred dispatch (step 3.5 of
+§ Cross-CPU TCB Ownership) hands back a thread b's `schedule()` made current with
 `sched::hand_back`, under b's lock: it takes the request, and a thread the request names, at a fair
-level, goes right behind the front segment (`PerCpuScheduler::enqueue_displaced`) instead of at the
-head, so a caller passed home in the window between the claim and the flip runs first
-(host-tested). b's return to user mode takes the request (`displace` swapped to null, after the
-Acquire take of the return-work word) when no queued thread outranks the running one, and displaces
-that thread with `schedule(Requeue::Displaced)` only when the request names it and its recorded
-level is fair and not stale ([scheduler.md](scheduler.md) § Wake Preemption). A stop, a hold, an
-exit or an affinity change of the displaced thread is handled by `schedule()`'s outgoing requeue as
-for any requeue: `Requeue::Displaced` links only a thread that requeue would link, on this CPU right
-behind the front segment (`PerCpuScheduler::enqueue_displaced`), and a move its affinity makes at
-the tail of the CPU it names. A request the caller's link found b idle for is not made: the idle
-loop dispatches the caller.
+level, goes to the end of the front segment (`PerCpuScheduler::enqueue_displaced`) instead of to the
+head, so a caller passed home in the window between the claim and the flip runs first (host-tested).
+b's return to user mode takes the request (`displace` swapped to null, after the Acquire take of the
+return-work word) when no queued thread outranks the running one, and displaces that thread with
+`schedule(Requeue::Displaced)` only when the request names it and its recorded level is fair and not
+stale ([scheduler.md](scheduler.md) § Wake Preemption). A stop, a hold, an exit or an affinity
+change of the displaced thread is handled by `schedule()`'s outgoing requeue as for any requeue:
+`Requeue::Displaced` links only a thread that requeue would link, on this CPU at the end of the
+front segment (`PerCpuScheduler::enqueue_displaced`), and a move its affinity makes at the tail of
+the CPU it names. A request the caller's link found b idle for is not made: the idle loop dispatches
+the caller.
 
 ### Target CPU selection (`select_target_cpu`)
 

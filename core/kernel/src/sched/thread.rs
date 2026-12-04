@@ -889,6 +889,13 @@ pub struct ThreadControlBlock
     /// CPU whose queue links this TCB (see the struct-level invariant).
     pub run_queue_next: Option<*mut ThreadControlBlock>,
 
+    /// The TCB's fair-queue bookkeeping ([`FairLink`](super::run_queue::FairLink)):
+    /// whether it is in the front segment or at the tail, the quantum it
+    /// counts in the queue's sum, its due point, and its due-chain links. Owned by
+    /// the `scheduler.lock` of the CPU whose fair queue links it; out of any
+    /// fair queue it is [`FairLink::OUT`](super::run_queue::FairLink::OUT).
+    pub fair: super::run_queue::FairLink,
+
     /// Global single-link tag: the priority level this TCB is currently linked
     /// at, or `-1` when not on any run queue. The level is the one its linker
     /// passed, which names the run queue it is on: a fair thread the load

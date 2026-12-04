@@ -612,7 +612,7 @@ pub fn verified_decl(file: DriverFile) -> Result<(DriverDecl, Binary), Unread>
     if *run.body_digest() != digest
     {
         std::os::seraph::log!(
-            warn: "{}: its body is not the one the directory's index was signed with; refused",
+            warn: "{}: body does not match the signed index",
             path
         );
         if kept != 0
@@ -710,11 +710,11 @@ impl DirIndex
         let not_read = |kind: ErrorKind| {
             if read_retryable(kind)
             {
-                std::os::seraph::log!(warn: "{} not read ({:?})", label, kind);
+                std::os::seraph::log!(warn: "{} not read yet, err={:?}", label, kind);
                 return IndexUnread::Transient;
             }
             std::os::seraph::log!(
-                warn: "{} not read ({:?}); no driver of the directory is read",
+                warn: "{} not read, err={:?}",
                 label,
                 kind
             );
@@ -775,7 +775,7 @@ impl DirIndex
                 return;
             }
             std::os::seraph::log!(
-                warn: "{}/{}: not named by the directory's index; not read",
+                warn: "{}/{}: not named by the index",
                 dir_path.escape_ascii(),
                 name.escape_ascii()
             );

@@ -1584,7 +1584,7 @@ fn read_statement(root_cap: u64, ipc_buf: *mut u64) -> storage_statement::Statem
         Err(e) =>
         {
             std::os::seraph::log!(
-                warn: "storage statement {path}: procmgr's verified read refused it ({:?})",
+                warn: "storage statement {path}: verified read refused, err={:?}",
                 e.kind()
             );
             return storage_statement::Statement::new();

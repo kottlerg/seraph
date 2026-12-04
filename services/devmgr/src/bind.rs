@@ -398,7 +398,7 @@ fn indexed_file(
     else
     {
         std::os::seraph::log!(
-            warn: "{}: named by the index, not read (NotFound); not bound",
+            warn: "{}: named by the index, not read, err=NotFound",
             install.escape_ascii()
         );
         return None;
@@ -575,7 +575,7 @@ fn installed_file(
     else
     {
         std::os::seraph::log!(
-            warn: "{}: not named by the directory's index; not read",
+            warn: "{}: not named by the index",
             path.escape_ascii()
         );
         return Err(IndexUnread::Final);

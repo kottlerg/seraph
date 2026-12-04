@@ -222,9 +222,8 @@ pub fn reconcile_and_launch(
         Err(e) =>
         {
             server_death(pending)?;
-            // log-lint: allow(sender-name) the signing case `index` (xtask/src/commands/test/signing.rs)
             crate::log!(
-                warn: "svcmgr: {SERVICES_DIR}/index not read ({:?}); no recipe is read",
+                warn: "{SERVICES_DIR}/index not read, err={:?}",
                 e.kind()
             );
             // Still report pending-without-def errors so an index that is
@@ -247,7 +246,7 @@ pub fn reconcile_and_launch(
     {
         if !is_recipe_name(name)
         {
-            crate::log!(warn: "{SERVICES_DIR}/{name}: named by the index but not a recipe");
+            crate::log!(warn: "{SERVICES_DIR}/{name}: named by the index, not a recipe");
             continue;
         }
         if entries.try_reserve(1).is_err()
@@ -448,9 +447,8 @@ fn parse_recipes(
                 {
                     return Err(exit_reason);
                 }
-                // log-lint: allow(sender-name) the signing case `configuration` (xtask/src/commands/test/signing.rs)
                 crate::log!(
-                    warn: "svcmgr: {}/{filename}: named by the index, not read ({:?}); dropped",
+                    warn: "{}/{filename}: named by the index, not read, err={:?}",
                     dir.dir(),
                     e.kind()
                 );
@@ -863,9 +861,8 @@ fn report_orphans(pending: &[PendingRegistration])
     {
         if !slot.consumed
         {
-            // log-lint: allow(sender-name) the signing case `index` (xtask/src/commands/test/signing.rs)
             crate::log!(
-                warn: "svcmgr: registered without definition: {} (refusing to bind)",
+                warn: "registered without definition: {}",
                 slot.name_str()
             );
             release_registration(slot);

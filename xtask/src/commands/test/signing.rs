@@ -218,9 +218,9 @@ const PLATFORM_TABLE: &str = "config/devmgr/platform/qemu-virt.platform";
 
 /// devmgr's lines once procmgr refuses its read of [`PLATFORM_TABLE`] and it
 /// has no other table (`services/devmgr/src/platform.rs`).
-const TABLE_REFUSED: &str = "platform table /config/devmgr/platform/qemu-virt.platform: procmgr's \
-                             verified read refused it (InvalidData); passed over";
-const NO_TABLE: &str = "no platform description table for this machine; no platform-table records";
+const TABLE_REFUSED: &str =
+    "platform table /config/devmgr/platform/qemu-virt.platform: verified read refused, err=InvalidData";
+const NO_TABLE: &str = "no platform description table";
 
 /// The bundle entry the `bundle` case tampers with, and the one the
 /// `bundle-mixed` case signs over another body.
@@ -810,7 +810,7 @@ fn configuration_owed() -> Vec<String>
     };
     let recipe_dropped = |relative: &str, kind: &str| {
         format!(
-            "{}: named by the index, not read ({kind}); dropped",
+            "{}: named by the index, not read, err={kind}",
             install_name(relative)
         )
     };
@@ -825,18 +825,18 @@ fn configuration_owed() -> Vec<String>
         refused(SERVICE_CONFIGURATION_KEY, "Failed(KeyUsage)"),
         format!("create: {service:?} refused: its signature did not verify"),
         format!(
-            "{}: its body is not the one the directory's index was signed with; refused",
+            "{}: body does not match the signed index",
             install_name(&config_path(SERVICES_DIR, RECIPE_REPLAYED))
         ),
         recipe_dropped(&config_path(SERVICES_DIR, RECIPE_REPLAYED), "InvalidData"),
         recipe_dropped(&config_path(SERVICES_DIR, RECIPE_REMOVED), "NotFound"),
         format!(
-            "{}: not named by the directory's index; not read",
+            "{}: not named by the index",
             install_name(&config_path(SERVICES_DIR, RECIPE_UNINDEXED))
         ),
         refused(&class, "Failed(BodyHash)"),
         format!(
-            "{}: named by the index, not read (InvalidData); class not configured",
+            "{}: named by the index, not read, err=InvalidData",
             install_name(&class)
         ),
         TERMINAL_READY.to_owned(),
@@ -851,11 +851,7 @@ fn index_case(ctx: &Context, dir: &Path) -> Result<Case>
 {
     let mut substitutes = Vec::new();
     let mut expect = Vec::new();
-    for (tree, consequence) in [
-        (SERVICES_DIR, "no recipe is read"),
-        (CLASSES_DIR, "no device class configured"),
-        (DRIVERS_DIR, "no driver of the directory is read"),
-    ]
+    for tree in [SERVICES_DIR, CLASSES_DIR, DRIVERS_DIR]
     {
         let index = format!("{tree}/index");
         let tampered = flip_body_byte(&read_sysroot(ctx, &index)?)?;
@@ -871,9 +867,9 @@ fn index_case(ctx: &Context, dir: &Path) -> Result<Case>
         expect.push(format!(
             "signature verification refused: {name}: Failed(BodyHash)"
         ));
-        expect.push(format!("{name} not read (InvalidData); {consequence}"));
+        expect.push(format!("{name} not read, err=InvalidData"));
     }
-    expect.push("svcmgr: registered without definition: ".to_owned());
+    expect.push("registered without definition: ".to_owned());
     Ok(Case {
         name: "index",
         substitutes,
@@ -1041,15 +1037,15 @@ fn drivers_index_substitutes(
     body.extend_from_slice(b"a body the index was not signed with");
     let replayed_object = signer.sign(&body, roles, &install_name(replayed))?;
     expect.push(format!(
-        "{}: not named by the directory's index; not read",
+        "{}: not named by the index",
         install_name(unindexed)
     ));
     expect.push(format!(
-        "{}: named by the index, not read (NotFound); not bound",
+        "{}: named by the index, not read, err=NotFound",
         install_name(DRIVER_REMOVED)
     ));
     expect.push(format!(
-        "{}: its body is not the one the directory's index was signed with; refused",
+        "{}: body does not match the signed index",
         install_name(replayed)
     ));
     Ok((index, replayed_object))

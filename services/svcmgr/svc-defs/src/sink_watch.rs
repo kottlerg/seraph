@@ -356,7 +356,7 @@ impl Watch
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Due
 {
-    /// The report of a restarted instance whose gate is still closed
+    /// The report of an instance owed one whose gate is still closed
     /// ([`NotOpenLine`]), with the step it reached.
     Report(Reached),
     /// The kill of a hung instance ([`Kill`]).
@@ -683,7 +683,9 @@ impl SinkStart
     /// The record of an instance whose steps svcmgr cannot read, since it
     /// holds no open Notification to give it: a healthy start would not
     /// advance past its round, so the kill bounds the round alone. The
-    /// report, for a kind that is owed one, is still made at its deadline.
+    /// report is still made at its deadline, for an instance of kind
+    /// [`Kind::Restart`] and for any that may have no receiver before its
+    /// gate ([`SinkStart::receives_before_gate`]).
     #[must_use]
     pub const fn without_steps(self) -> Self
     {

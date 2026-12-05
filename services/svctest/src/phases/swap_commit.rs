@@ -309,11 +309,12 @@ fn commit_once(pages: u64) -> u64
     let got = register(base, len);
     if got == memmgr_errors::SUCCESS
     {
-        let msg = IpcMessage::builder(memmgr_labels::UNREGISTER_REGION)
-            .word(0, base)
-            .word(1, len)
-            .build();
-        let freed = super::swap::memmgr_call(&msg, "UNREGISTER_REGION").label;
+        let freed = crate::phases::heap_commit::region_call(
+            memmgr_labels::UNREGISTER_REGION,
+            base,
+            len,
+            "UNREGISTER_REGION",
+        );
         assert_eq!(
             freed,
             memmgr_errors::SUCCESS,

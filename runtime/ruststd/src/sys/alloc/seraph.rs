@@ -546,40 +546,60 @@ impl Heap {
                 .word(0, self.growth_base)
                 .word(1, new_len)
                 .build();
-            if self.memmgr_success(&msg) {
+            // memmgr cuts at most a bounded span a call and replies the
+            // length it reached, so the call is made again until that is
+            // `new_len` (services/memmgr/docs/ipc-interface.md § Label 13);
+            // the heap's top follows each call, so a refusal partway leaves
+            // the heap within the region.
+            while let Some(reply) = self.memmgr_reply(&msg) {
+                let before = self.growth_len;
+                let reached = reply.word(0).clamp(new_len, before);
+                let end = growth.base + reached as usize;
                 // SAFETY: `start` is the free list's last node, whose block
-                // ends at `mapped_end` and keeps its bytes below `top`, which
-                // lies above its node.
-                unsafe { (*(start as *mut FreeNode)).size = top - start };
-                self.mapped_end = top;
-                self.growth_len = new_len;
+                // ends at `mapped_end` and keeps its bytes below `end`, which
+                // lies at or above `top`, above its node.
+                unsafe { (*(start as *mut FreeNode)).size = end - start };
+                self.mapped_end = end;
+                self.growth_len = reached;
+                if reached == new_len || reached == before {
+                    break;
+                }
             }
             return;
         }
         if let Some((lo, hi)) =
             growth.discard(start, start + size, freed, freed + freed_len, NODE_SIZE, DISCARD_MIN)
         {
-            let msg = ipc::IpcMessage::builder(DISCARD_RANGE)
-                .word(0, lo as u64)
-                .word(1, (hi - lo) as u64)
-                .build();
-            let _ = self.memmgr_success(&msg);
+            // memmgr discards at most a bounded span a call and replies the
+            // address past it, so the rest of the range is sent from there
+            // (services/memmgr/docs/ipc-interface.md § Label 20).
+            let (mut at, hi) = (lo as u64, hi as u64);
+            while at < hi {
+                let msg = ipc::IpcMessage::builder(DISCARD_RANGE)
+                    .word(0, at)
+                    .word(1, hi - at)
+                    .build();
+                match self.memmgr_reply(&msg) {
+                    Some(reply) if reply.word(0) > at => at = reply.word(0),
+                    _ => break,
+                }
+            }
         }
     }
 
-    /// Whether memmgr answered `msg` with success, on the calling thread's
-    /// IPC buffer; `false` for a thread with none.
-    fn memmgr_success(&self, msg: &ipc::IpcMessage) -> bool {
+    /// memmgr's reply to `msg` on the calling thread's IPC buffer when it
+    /// answered with success; `None` for a refusal, no answer, or a thread
+    /// with no IPC buffer.
+    fn memmgr_reply(&self, msg: &ipc::IpcMessage) -> Option<ipc::IpcMessage> {
         let ipc_buf = current_ipc_buf();
         if ipc_buf.is_null() {
-            return false;
+            return None;
         }
         // SAFETY: ipc_buf is the current thread's kernel-registered,
         // page-aligned IPC buffer.
-        matches!(
-            unsafe { memmgr_call_until_answered(self.memmgr_ep, msg, ipc_buf) },
-            Ok(reply) if reply.label == ipc::memmgr_errors::SUCCESS
-        )
+        unsafe { memmgr_call_until_answered(self.memmgr_ep, msg, ipc_buf) }
+            .ok()
+            .filter(|reply| reply.label == ipc::memmgr_errors::SUCCESS)
     }
 
     /// Request and map exactly `pages` pages starting at `start_va`,

@@ -381,8 +381,8 @@ pub(crate) fn children_reclaimed(level: u64, what: &str)
     }
 }
 
-/// memmgr's reply label to `msg`.
-pub(crate) fn memmgr_label(msg: &IpcMessage, what: &str) -> u64
+/// memmgr's reply to `msg`.
+pub(crate) fn memmgr_reply(msg: &IpcMessage, what: &str) -> IpcMessage
 {
     // SAFETY: `current_ipc_buf` is this thread's registered IPC buffer page.
     unsafe {
@@ -393,14 +393,84 @@ pub(crate) fn memmgr_label(msg: &IpcMessage, what: &str) -> u64
         )
     }
     .unwrap_or_else(|e| panic!("{what}: ipc_call failed ({e})"))
-    .label
 }
 
-/// Send `label` with `[va, len]` to memmgr and assert it replies `want`.
+/// memmgr's reply label to `msg`.
+pub(crate) fn memmgr_label(msg: &IpcMessage, what: &str) -> u64
+{
+    memmgr_reply(msg, what).label
+}
+
+/// Send `label` with `[va, len]` to memmgr, and again for as long as it
+/// replies success with part left: an `UNREGISTER_REGION`, `SHRINK_REGION`
+/// or `DISCARD_RANGE` covers a bounded span a call, the reply's `data[0]`
+/// saying how far it reached (services/memmgr/docs/ipc-interface.md § Label 9,
+/// § Label 13 and § Label 20). Panics when a call reaches no further than the
+/// one before. memmgr's last reply label.
+pub(crate) fn region_call(label: u64, va: u64, len: u64, what: &str) -> u64
+{
+    use memmgr_labels::{DISCARD_RANGE, SHRINK_REGION, UNREGISTER_REGION};
+
+    let end = va.saturating_add(len);
+    let (mut at, mut reached) = (va, u64::MAX);
+    loop
+    {
+        let msg = IpcMessage::builder(label)
+            .word(0, at)
+            .word(
+                1,
+                if label == DISCARD_RANGE
+                {
+                    end.saturating_sub(at)
+                }
+                else
+                {
+                    len
+                },
+            )
+            .build();
+        let reply = memmgr_reply(&msg, what);
+        if reply.label != memmgr_errors::SUCCESS
+        {
+            return reply.label;
+        }
+        let now = reply.word(0);
+        let done = match label
+        {
+            UNREGISTER_REGION => now == 0,
+            SHRINK_REGION => now <= len,
+            DISCARD_RANGE => now >= end,
+            _ => true,
+        };
+        if done
+        {
+            return reply.label;
+        }
+        let progressed = if label == DISCARD_RANGE
+        {
+            now > at
+        }
+        else
+        {
+            now < reached
+        };
+        assert!(
+            progressed,
+            "{what}: memmgr replied {now:#x}, no further than the call before"
+        );
+        reached = now;
+        if label == DISCARD_RANGE
+        {
+            at = now;
+        }
+    }
+}
+
+/// Send `label` with `[va, len]` to memmgr until it is done
+/// ([`region_call`]) and assert it replies `want`.
 pub(crate) fn expect_region_reply(label: u64, va: u64, len: u64, want: u64, what: &str)
 {
-    let msg = IpcMessage::builder(label).word(0, va).word(1, len).build();
-    let got = memmgr_label(&msg, what);
+    let got = region_call(label, va, len, what);
     assert_eq!(got, want, "{what}: memmgr replied {got:#x}");
 }
 

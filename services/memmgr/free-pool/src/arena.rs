@@ -543,16 +543,24 @@ const REGION_PROT_MASK: u64 = 0xFFFF_FFFF;
 /// The bit of a region node's attribute word set for [`Evict::Never`].
 const REGION_NO_EVICT: u64 = 1 << 32;
 
+/// The bit of a region node's attribute word set once an `UNREGISTER_REGION`
+/// call has cut its top and left the rest for the calls after it
+/// ([`RegionNode::unregistering`]).
+const REGION_UNREGISTERING: u64 = 1 << 33;
+
 /// The bit of a region node's attribute word at which its level in the region
 /// tree starts: a level is at most 65, for the at most `2^64` nodes a tree can
 /// hold, which the 8 bits above fit.
 const REGION_LEVEL_SHIFT: u32 = 56;
 
-// Every protection bit a region takes, and the eviction bit, lie below the
-// level.
+// Every protection bit a region takes, the eviction bit and the unregistering
+// bit lie below the level, each apart from the others.
 const _: () = assert!(
     (MAP_READ | MAP_WRITABLE | MAP_EXECUTABLE) & !REGION_PROT_MASK == 0
+        && REGION_NO_EVICT & REGION_PROT_MASK == 0
+        && REGION_UNREGISTERING & (REGION_PROT_MASK | REGION_NO_EVICT) == 0
         && REGION_NO_EVICT < 1 << REGION_LEVEL_SHIFT
+        && REGION_UNREGISTERING < 1 << REGION_LEVEL_SHIFT
 );
 
 impl RegionNode
@@ -598,6 +606,23 @@ impl RegionNode
     pub const fn set_len(&mut self, len: u64)
     {
         self.len = len;
+    }
+
+    /// Whether an `UNREGISTER_REGION` call has cut the region's top and left
+    /// the rest for the calls after it: the region then takes only those calls
+    /// and faults, and no resize or discard
+    /// (services/memmgr/docs/ipc-interface.md § Label 9).
+    #[must_use]
+    pub const fn unregistering(&self) -> bool
+    {
+        self.attrs & REGION_UNREGISTERING != 0
+    }
+
+    /// Mark the region as one an `UNREGISTER_REGION` call has begun to cut
+    /// ([`Self::unregistering`]).
+    pub const fn mark_unregistering(&mut self)
+    {
+        self.attrs |= REGION_UNREGISTERING;
     }
 
     /// Set the region, before the node is in a tree.

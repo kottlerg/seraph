@@ -96,18 +96,20 @@ pub struct ProcessRecord
     /// The region id the record's next grant takes, a per-process sequence
     /// from 1, so an id names one grant of this process for the record's
     /// life and reveals nothing the process does not already know; and the
-    /// record's no-lend mark ([`RegionIds`]).
+    /// record's no-lend and dying marks ([`RegionIds`]).
     pub region_ids: RegionIds,
     /// The [`BudgetNode`] every frame of the process is charged to, which
     /// counts the record as one of its references.
     pub budget: NodeIdx,
 }
 
-/// A record's region-id sequence and its no-lend mark, in one word so the
-/// record stays within the slot size: the low 63 bits hold the id the
-/// record's next grant takes, and the top bit the mark, set when the process
-/// declared itself undebuggable, after which no eviction lends a chunk of it
-/// ([`crate::Ledger::mark_no_lend`]).
+/// A record's region-id sequence, its no-lend mark and its dying mark, in
+/// one word so the record stays within the slot size: the low 62 bits hold
+/// the id the record's next grant takes; bit 63 the no-lend mark, set when
+/// the process declared itself undebuggable, after which no eviction lends a
+/// chunk of it ([`crate::Ledger::mark_no_lend`]); and bit 62 the dying mark,
+/// set when its teardown begins, after which no lookup but the teardown's
+/// finds the record ([`crate::Ledger::begin_teardown`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RegionIds(u64);
 
@@ -116,27 +118,33 @@ impl RegionIds
     /// The no-lend mark's bit.
     const NO_LEND: u64 = 1 << 63;
 
+    /// The dying mark's bit.
+    const DYING: u64 = 1 << 62;
+
     /// A new record's: its first grant takes id 1, and it is not marked.
     pub const FIRST: Self = Self(1);
 
     /// A spent sequence, not marked: its next grant is refused.
-    pub const SPENT: Self = Self(Self::NO_LEND - 1);
+    pub const SPENT: Self = Self(Self::DYING - 1);
 
     /// The id the record's next grant takes.
     #[must_use]
     pub const fn next(self) -> u64
     {
-        self.0 & !Self::NO_LEND
+        self.0 & !(Self::NO_LEND | Self::DYING)
     }
 
-    /// The sequence past one grant, its mark kept; `None` when it is spent,
-    /// the next id reaching the mark's bit.
+    /// The sequence past one grant, its marks kept; `None` when it is spent,
+    /// the next id reaching the dying mark's bit.
     #[must_use]
     pub const fn advanced(self) -> Option<Self>
     {
         match self.next().checked_add(1)
         {
-            Some(id) if id < Self::NO_LEND => Some(Self((self.0 & Self::NO_LEND) | id)),
+            Some(id) if id < Self::DYING =>
+            {
+                Some(Self((self.0 & (Self::NO_LEND | Self::DYING)) | id))
+            }
             _ => None,
         }
     }
@@ -153,6 +161,20 @@ impl RegionIds
     pub const fn marked(self) -> Self
     {
         Self(self.0 | Self::NO_LEND)
+    }
+
+    /// Whether the record's teardown has begun.
+    #[must_use]
+    pub const fn dying(self) -> bool
+    {
+        self.0 & Self::DYING != 0
+    }
+
+    /// The same sequence, marked dying.
+    #[must_use]
+    pub const fn doomed(self) -> Self
+    {
+        Self(self.0 | Self::DYING)
     }
 }
 
@@ -172,14 +194,14 @@ pub struct ProcessCaps
     /// The first handle-state slot the process owns, a [`Node::Handle`] or a
     /// [`Node::Object`], chained through [`NodeHandle::owned_next`] and
     /// [`MemObject::owned_next`]; [`NODE_NULL`] for none. Each goes with the
-    /// record ([`crate::Ledger::remove_process`]).
+    /// record ([`crate::Ledger::teardown`]).
     pub handles: NodeIdx,
     /// The first [`Node::Limit`] slot of the limit registrations the process
     /// made, and of its donation-end registration (a [`LimitReg`] on no
     /// handle state: [`crate::Ledger::set_donation_end`]), chained through
     /// [`LimitReg::by_next`]; [`NODE_NULL`] for none.
     /// Each registration goes with the record
-    /// ([`crate::Ledger::remove_process`]).
+    /// ([`crate::Ledger::teardown`]).
     pub limits: NodeIdx,
     /// Pages of the process's evicted demand chunks (compressed, writing or
     /// on disk), which its budget node stays charged for
@@ -199,7 +221,9 @@ pub struct NodeHandle
     /// The badge every handle to the node carries, the key the index finds
     /// the state by.
     pub key: u64,
-    /// The [`BudgetNode`] slot the handles name.
+    /// The [`BudgetNode`] slot the handles name; [`NODE_NULL`] once the
+    /// state is dropped and waits for its holders' donation-end sends
+    /// ([`crate::Ledger::drop_handle`]).
     pub node: NodeIdx,
     /// The badge of the process whose record owns the state: the process of
     /// the node itself, or for a sub-node the owner of the node it was made
@@ -208,19 +232,22 @@ pub struct NodeHandle
     /// The [`Node::Limit`] slot of the limit-event registration, or
     /// [`NODE_NULL`] for none.
     pub limit: NodeIdx,
-    /// The next handle slot of the owner's list ([`ProcessCaps::handles`]).
+    /// The next handle slot of the owner's list ([`ProcessCaps::handles`]),
+    /// or of the dropped states waiting for their holders' sends
+    /// ([`crate::Ledger::retire_released`]).
     pub owned_next: NodeIdx,
     /// The first [`Node::Holder`] slot of the processes holding grants
     /// charged to the node, chained through the slots' `next` links;
-    /// [`NODE_NULL`] for none. The links go with the state
-    /// ([`crate::Ledger::drop_handle`]).
+    /// [`NODE_NULL`] for none. The links go with the state, each once its
+    /// holder is sent its donation-end Notification
+    /// ([`crate::Ledger::retire_released`]).
     pub holders: NodeIdx,
 }
 
 /// One process holding grants charged to a node through its handle state
 /// ([`crate::Ledger::push_grant`]): a slot of its own on the state's
 /// [`NodeHandle::holders`] list, made with the process's first such grant and
-/// freed with its last, or with the state.
+/// freed with its last, or after the state is dropped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HolderLink
 {

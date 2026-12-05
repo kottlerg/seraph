@@ -58,6 +58,7 @@
 //! `services/memmgr/docs/memory-pool.md` § Distribution policy, Floors and
 //! weights).
 
+use core::cell::Cell;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arena::{
@@ -155,6 +156,38 @@ impl Commit
             Self::Uncommitted
         }
     }
+}
+
+/// The limits of one batch of a teardown ([`Ledger::teardown`]) or of the
+/// retire step ([`Ledger::retire_drained`]): the steps it takes, and the cost
+/// its quiescence checks may spend, in the caller's unit (for memmgr the
+/// kernel's mapping-count windows), past which it begins no step. The step
+/// that spends the last of the cost ends whole.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TeardownBudget
+{
+    pub steps: u64,
+    pub cost: u64,
+}
+
+#[cfg(test)]
+impl TeardownBudget
+{
+    /// A budget that bounds neither steps nor cost.
+    pub const UNBOUNDED: Self = Self {
+        steps: u64::MAX,
+        cost: u64::MAX,
+    };
+}
+
+/// What a batch of a process's teardown ([`Ledger::teardown`]) left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Teardown
+{
+    /// No dying record has the badge: its teardown ended, or it had none.
+    Gone,
+    /// The dying record is left, smaller, for the next batch.
+    More,
 }
 
 /// Why [`Ledger::extend_region`], [`Ledger::shrink_region`] or
@@ -530,6 +563,14 @@ pub struct Ledger<S, W>
     /// wait for memmgr to unmap its own view of them, the others chained
     /// through [`MemObject::owned_next`] ([`Self::retiring_object`]).
     retiring: NodeIdx,
+    /// The first memory object off that list whose view memmgr has unmapped
+    /// and whose frames wait to go to the pool, the others chained the same
+    /// way ([`Self::retire_drained`]).
+    draining: NodeIdx,
+    /// The first node handle state dropped with processes on its holder
+    /// list, whose links wait for their donation-end sends, the others
+    /// chained through [`NodeHandle::owned_next`] ([`Self::retire_released`]).
+    released: NodeIdx,
     /// The eviction clock's passes ended, wrapping: the pass a node's sweep
     /// is decided for ([`budget::visit`]).
     pass: u32,
@@ -577,6 +618,8 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             own_pages: 0,
             object_va: ObjectVa::new(),
             retiring: NODE_NULL,
+            draining: NODE_NULL,
+            released: NODE_NULL,
             pass: 0,
             q_max: 0,
             q_next: 0,
@@ -1059,13 +1102,14 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         self.swapped_pages.saturating_sub(self.committed_swapped)
     }
 
-    /// The record slot keyed by `badge`, the badge of a process.
+    /// The record slot keyed by `badge`, the badge of a process, unless its
+    /// teardown has begun ([`Self::begin_teardown`]): a dying record is
+    /// found by its teardown alone ([`Self::find_dying`]).
     #[must_use]
     pub fn find(&self, badge: u64) -> Option<NodeIdx>
     {
-        self.index
-            .find(&self.arena, badge)
-            .filter(|&rec| self.record(rec).is_some())
+        self.find_any(badge)
+            .filter(|&rec| self.record(rec).is_some_and(|r| !r.region_ids.dying()))
     }
 
     /// The record slot keyed by `badge`, as [`Ledger::find`], moved to the
@@ -1076,6 +1120,24 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     {
         self.index
             .find_front(&mut self.arena, badge)
+            .filter(|&rec| self.record(rec).is_some_and(|r| !r.region_ids.dying()))
+    }
+
+    /// The slot of the dying record keyed by `badge`, for its teardown
+    /// ([`Self::teardown`]).
+    #[must_use]
+    pub fn find_dying(&self, badge: u64) -> Option<NodeIdx>
+    {
+        self.find_any(badge)
+            .filter(|&rec| self.record(rec).is_some_and(|r| r.region_ids.dying()))
+    }
+
+    /// The record slot keyed by `badge`, dying or not: for the ledger's own
+    /// unlinks from its lists.
+    fn find_any(&self, badge: u64) -> Option<NodeIdx>
+    {
+        self.index
+            .find(&self.arena, badge)
             .filter(|&rec| self.record(rec).is_some())
     }
 
@@ -1418,13 +1480,14 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
 
     // ── Budget-node handles ─────────────────────────────────────────────────
 
-    /// The handle state in slot `h`.
+    /// The handle state in slot `h`; `None` for a state dropped and queued
+    /// for its holders' sends ([`Self::drop_handle`]), which names no node.
     #[must_use]
     pub fn handle(&self, h: NodeIdx) -> Option<NodeHandle>
     {
         match self.arena.get(h).node
         {
-            Node::Handle(s) => Some(s),
+            Node::Handle(s) => (s.node != NODE_NULL).then_some(s),
             Node::Free
             | Node::Run(_)
             | Node::Pooled(_)
@@ -1613,35 +1676,101 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
 
     /// Drop the handle state in slot `h`: unindex it, so every handle
     /// carrying its key is refused from then on, unlink it from its owner's
-    /// list, free it, and drop its reference on its node, which frees the node
-    /// when no record, child node or charge refers to it any more
-    /// ([`budget::unref`]), with its limit registration and its holder links.
-    /// A grant charged to the node keeps its charge there, and the node with
-    /// it, until its holder lets it go. Returns the limit cap, `0` for none,
-    /// for the caller to delete; `None` when `h` holds no handle state.
+    /// list, take its limit registration off, and drop its reference on its
+    /// node, which frees the node when no record, child node or charge refers
+    /// to it any more ([`budget::unref`]). A grant charged to the node keeps
+    /// its charge there, and the node with it, until its holder lets it go.
+    /// A state with no holder is freed; one with holders is detached (no
+    /// lookup finds it, [`Self::handle`] included) and queued with its holder
+    /// links, for the retire step to send each holder its donation-end
+    /// Notification and free the links a bounded batch at a time
+    /// ([`Self::retire_released`]). Returns the limit cap, `0` for none, for
+    /// the caller to delete; `None` when `h` holds no handle state.
     pub fn drop_handle(&mut self, h: NodeIdx) -> Option<u64>
     {
         let s = self.handle(h)?;
         let limit = self.clear_limit(h);
-        let mut link = s.holders;
-        while let Node::Holder(_) = self.arena.get(link).node
-        {
-            let next = self.arena.get(link).next;
-            self.arena.free(link);
-            link = next;
-        }
         let _ = self.index.remove(&mut self.arena, s.key);
-        if let Some(rec) = self.find(s.owner)
+        if let Some(rec) = self.find_any(s.owner)
         {
             self.unlink_owned(rec, h, s.owned_next);
         }
-        self.arena.free(h);
+        if s.holders == NODE_NULL
+        {
+            self.arena.free(h);
+        }
+        else
+        {
+            self.arena.set_node(
+                h,
+                Node::Handle(NodeHandle {
+                    key: 0,
+                    node: NODE_NULL,
+                    limit: NODE_NULL,
+                    owned_next: self.released,
+                    ..s
+                }),
+            );
+            self.released = h;
+        }
         if budget::node(&self.arena, s.node).is_some()
         {
             budget::set_handle(&mut self.arena, s.node, NODE_NULL);
             budget::unref(&mut self.arena, s.node);
         }
         Some(limit)
+    }
+
+    /// One step of the retire step's work on the node handle states dropped
+    /// with holders ([`Self::drop_handle`]), at most `steps` of them: each
+    /// takes the first holder link of the first state, calls `send` with the
+    /// cap and bits of that holder's donation-end registration when it has
+    /// one ([`Self::set_donation_end`]), and frees the link, or frees a state
+    /// left with no link. A holder whose process is gone, or dying, is sent
+    /// nothing. Returns the steps taken.
+    pub fn retire_released(&mut self, steps: u64, mut send: impl FnMut(u64, u64)) -> u64
+    {
+        let mut taken: u64 = 0;
+        while taken < steps
+        {
+            let h = self.released;
+            let Node::Handle(mut s) = self.arena.get(h).node
+            else
+            {
+                // An entry that is no handle state cannot arise; cut the list
+                // there rather than loop on it.
+                self.released = NODE_NULL;
+                break;
+            };
+            taken = taken.saturating_add(1);
+            let link = s.holders;
+            let Node::Holder(hl) = self.arena.get(link).node
+            else
+            {
+                self.released = s.owned_next;
+                self.arena.free(h);
+                continue;
+            };
+            if let Some((_, l)) = self
+                .find(hl.badge)
+                .and_then(|rec| self.donation_end_reg(rec))
+            {
+                send(l.cap, l.bits);
+            }
+            s.holders = self.arena.get(link).next;
+            self.arena.set_node(h, Node::Handle(s));
+            self.arena.free(link);
+        }
+        taken
+    }
+
+    /// Whether the retire step has work: a memory object to retire
+    /// ([`Self::retiring_object`], [`Self::retire_drained`]) or a dropped
+    /// node handle state's holders ([`Self::retire_released`]).
+    #[must_use]
+    pub fn retire_due(&self) -> bool
+    {
+        self.retiring != NODE_NULL || self.draining != NODE_NULL || self.released != NODE_NULL
     }
 
     /// Unlink the handle state `h`, whose successor is `next`, from the
@@ -1695,39 +1824,34 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         }
     }
 
-    /// Drop every handle state the record `rec` owns: each node handle state
-    /// ([`Ledger::drop_handle`]), calling `release` with each nonzero limit
-    /// cap, and each memory object's ([`Ledger::release_object`]), which
-    /// retires once no region attaches it.
-    pub fn drop_owned_handles(&mut self, rec: NodeIdx, mut release: impl FnMut(u64))
+    /// Drop the first handle state on the list of the record `rec`, `h`: a
+    /// node handle state ([`Ledger::drop_handle`]), calling `release` with
+    /// its limit cap when it has one, or a memory object's
+    /// ([`Ledger::release_object`]), which retires once no region attaches
+    /// it. One step of a teardown ([`Self::teardown`]).
+    fn drop_first_owned(&mut self, rec: NodeIdx, h: NodeIdx, release: &mut impl FnMut(u64))
     {
-        while let Some(h) = self
-            .caps(rec)
-            .map(|c| c.handles)
-            .filter(|&h| h != NODE_NULL)
+        if self.release_object(h)
         {
-            if self.release_object(h)
+            return;
+        }
+        match self.drop_handle(h)
+        {
+            Some(0) =>
+            {}
+            Some(cap) => release(cap),
+            None =>
             {
-                continue;
-            }
-            match self.drop_handle(h)
-            {
-                Some(0) =>
-                {}
-                Some(cap) => release(cap),
-                None =>
-                {
-                    // A list entry that is no handle state cannot arise; cut
-                    // the list there rather than loop on it.
-                    self.update_caps(rec, |c| c.handles = NODE_NULL);
-                }
+                // A list entry that is no handle state cannot arise; cut the
+                // list there rather than loop on it.
+                self.update_caps(rec, |c| c.handles = NODE_NULL);
             }
         }
     }
 
     /// Register `cap` as the limit Notification of the handle state `h`,
     /// signalled with `bits`, made by the record `by`, with which it goes
-    /// ([`Ledger::drop_limits`]), in place of any earlier registration on `h`.
+    /// ([`Ledger::teardown`]), in place of any earlier registration on `h`.
     /// Returns the cap it replaces, `0` for none, for the caller to delete.
     ///
     /// # Errors
@@ -1814,45 +1938,39 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         }
     }
 
-    /// Drop every limit registration the record `rec` made, on whichever
-    /// handle state it is, and its donation-end registration
-    /// ([`Ledger::set_donation_end`]), calling `release` with each cap.
-    pub fn drop_limits(&mut self, rec: NodeIdx, mut release: impl FnMut(u64))
+    /// Drop the first registration on the list of the record `rec`, `reg`: a
+    /// limit registration, on whichever handle state it is, or its
+    /// donation-end registration ([`Ledger::set_donation_end`]), calling
+    /// `release` with its cap. One step of a teardown ([`Self::teardown`]).
+    fn drop_first_limit(&mut self, rec: NodeIdx, reg: NodeIdx, release: &mut impl FnMut(u64))
     {
-        while let Some(reg) = self
-            .caps(rec)
-            .map(|c| c.limits)
-            .filter(|&reg| reg != NODE_NULL)
+        match self.limit_reg(reg)
         {
-            match self.limit_reg(reg)
+            Some(l) if l.handle == NODE_NULL =>
             {
-                Some(l) if l.handle == NODE_NULL =>
-                {
-                    self.update_caps(rec, |c| c.limits = l.by_next);
-                    self.arena.free(reg);
-                    release(l.cap);
-                }
-                Some(l) if self.handle(l.handle).is_some_and(|s| s.limit == reg) =>
-                {
-                    release(self.clear_limit(l.handle));
-                }
-                _ =>
-                {
-                    // A list entry that is no registration of a live handle
-                    // state cannot arise; cut the list there rather than loop
-                    // on it.
-                    self.update_caps(rec, |c| c.limits = NODE_NULL);
-                }
+                self.update_caps(rec, |c| c.limits = l.by_next);
+                self.arena.free(reg);
+                release(l.cap);
+            }
+            Some(l) if self.handle(l.handle).is_some_and(|s| s.limit == reg) =>
+            {
+                release(self.clear_limit(l.handle));
+            }
+            _ =>
+            {
+                // A list entry that is no registration of a live handle state
+                // cannot arise; cut the list there rather than loop on it.
+                self.update_caps(rec, |c| c.limits = NODE_NULL);
             }
         }
     }
 
     /// Register `cap` as the donation-end Notification of the record `rec`,
     /// signalled with `bits` when the handle state of a node it holds grants
-    /// charged to ends ([`Ledger::for_each_donation_end`]), in place of any
+    /// charged to ends ([`Ledger::retire_released`]), in place of any
     /// earlier one. The registration is a [`LimitReg`] on no handle state, on
     /// the record's [`ProcessCaps::limits`] list, and goes with the record
-    /// ([`Ledger::drop_limits`]). Returns the cap it replaces, `0` for none,
+    /// ([`Ledger::teardown`]). Returns the cap it replaces, `0` for none,
     /// for the caller to delete.
     ///
     /// # Errors
@@ -1900,53 +2018,6 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             cur = l.by_next;
         }
         None
-    }
-
-    /// Call `f` with the cap and bits of the donation-end registration of
-    /// each process on the holder list of the handle state `h` that has one
-    /// ([`Ledger::set_donation_end`]): each process holding grants charged to
-    /// its node, once.
-    pub fn for_each_donation_end(&self, h: NodeIdx, mut f: impl FnMut(u64, u64))
-    {
-        let Some(s) = self.handle(h)
-        else
-        {
-            return;
-        };
-        let mut link = s.holders;
-        while let Node::Holder(hl) = self.arena.get(link).node
-        {
-            if let Some((_, l)) = self
-                .find(hl.badge)
-                .and_then(|rec| self.donation_end_reg(rec))
-            {
-                f(l.cap, l.bits);
-            }
-            link = self.arena.get(link).next;
-        }
-    }
-
-    /// [`Ledger::for_each_donation_end`] for every node handle state the
-    /// record `rec` owns.
-    pub fn for_each_owned_donation_end(&self, rec: NodeIdx, mut f: impl FnMut(u64, u64))
-    {
-        let mut cur = self.caps(rec).map_or(NODE_NULL, |c| c.handles);
-        while cur != NODE_NULL
-        {
-            if let Some(s) = self.handle(cur)
-            {
-                self.for_each_donation_end(cur, &mut f);
-                cur = s.owned_next;
-            }
-            else if let Some(o) = self.object(cur)
-            {
-                cur = o.owned_next;
-            }
-            else
-            {
-                break;
-            }
-        }
     }
 
     /// Count one more frame charged to the budget node `node` held by the
@@ -2110,32 +2181,255 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         }
     }
 
-    /// Unindex and free the record keyed by `badge`, with its caps slot,
-    /// after dropping every handle state it owns ([`Ledger::drop_owned_handles`])
-    /// and every limit registration it made ([`Ledger::drop_limits`]),
-    /// `release` taking each limit cap, then taking back every frame and
-    /// freeing every region ([`Ledger::reclaim_all`]). Returns the record and
-    /// its caps as they stood, or `None` for an unknown badge. Deleting the
-    /// caps is the caller's.
-    pub fn remove_process(
+    /// Begin the teardown of the record `rec`, whose process is dead: mark it
+    /// dying, so that no lookup but its teardown's finds it ([`Self::find`],
+    /// [`Self::find_dying`]) while its badge stays taken
+    /// ([`Self::key_in_use`]); clear its delegated address-space cap, which
+    /// the process's teardown revoked, so the eviction clock passes the
+    /// record over as one with no address space; and take its pressure
+    /// registration ([`Self::take_pressure`]). Returns the pressure cap, `0`
+    /// for none, for the caller to delete. Nothing changes, and `0` is
+    /// returned, for a slot that holds no record or a dying one.
+    pub fn begin_teardown(&mut self, rec: NodeIdx) -> u64
+    {
+        let Some(mut r) = self.record(rec).filter(|r| !r.region_ids.dying())
+        else
+        {
+            return 0;
+        };
+        r.region_ids = r.region_ids.doomed();
+        self.set_record(rec, r);
+        self.set_aspace_cap(rec, 0);
+        self.take_pressure(rec)
+    }
+
+    /// One batch of the teardown of the dying record keyed by `badge`
+    /// ([`Self::begin_teardown`]): at most `budget.steps` steps, none begun
+    /// once the quiescence checks have spent `budget.cost`, each check
+    /// costing `cost` of its run. Each step takes the head of a list, so the
+    /// record needs no cursor, in this order: a handle state it owns
+    /// ([`Self::drop_first_owned`]); a registration it made
+    /// ([`Self::drop_first_limit`]), `release` taking each cap the two free;
+    /// a frame of its frame list, taken back with its grant link; a leaf of
+    /// its first region's chunk table, cut from the top, or the region, freed
+    /// with its commitment once its table is empty
+    /// ([`Self::cut_dying_region`]); and last the record, unindexed and
+    /// freed with its caps slot, and its reference on its budget node
+    /// dropped. Every run taken back is pooled or deferred as `quiescent`
+    /// decides ([`retire`]). Between batches the record is a valid record
+    /// holding less, whose pages stay charged to its node until a batch takes
+    /// them back. Returns [`Teardown::More`] while the record is left,
+    /// [`Teardown::Gone`] once no dying record has the badge.
+    pub fn teardown(
         &mut self,
         badge: u64,
+        budget: TeardownBudget,
+        cost: impl Fn(&FreeRun) -> u64,
         mut quiescent: impl FnMut(&FreeRun) -> bool,
         mut release: impl FnMut(u64),
-    ) -> Option<(ProcessRecord, ProcessCaps)>
+    ) -> Teardown
     {
-        let rec = self.find(badge)?;
-        self.drop_owned_handles(rec, &mut release);
-        self.drop_limits(rec, &mut release);
-        let rec = self.index.remove(&mut self.arena, badge)?;
-        self.reclaim_all(rec, &mut quiescent);
-        let r = self.record(rec);
-        let c = self.caps(rec);
-        self.arena.free(rec);
-        let r = r?;
-        self.arena.free(r.caps);
-        budget::unref(&mut self.arena, r.budget);
-        Some((r, c?))
+        let Some(rec) = self.find_dying(badge)
+        else
+        {
+            return Teardown::Gone;
+        };
+        let left = Cell::new(budget.cost);
+        let mut checked = |run: &FreeRun| {
+            left.set(left.get().saturating_sub(cost(run)));
+            quiescent(run)
+        };
+        let mut steps = budget.steps;
+        while steps > 0 && left.get() > 0
+        {
+            let (Some(r), Some(caps)) = (self.record(rec), self.caps(rec))
+            else
+            {
+                return Teardown::Gone;
+            };
+            if caps.handles != NODE_NULL
+            {
+                steps = steps.saturating_sub(1);
+                self.drop_first_owned(rec, caps.handles, &mut release);
+            }
+            else if caps.limits != NODE_NULL
+            {
+                steps = steps.saturating_sub(1);
+                self.drop_first_limit(rec, caps.limits, &mut release);
+            }
+            else if let Node::Frame(f) = self.arena.get(r.frame_head).node
+            {
+                steps = steps.saturating_sub(1);
+                self.return_first_frame(rec, &r, &f, &mut checked);
+            }
+            else if let Some(node) = self.region_node(r.region_head)
+            {
+                self.cut_dying_region(rec, &r, node, &mut steps, &left, &mut checked);
+            }
+            else
+            {
+                let _ = self.index.remove(&mut self.arena, badge);
+                self.arena.free(rec);
+                self.arena.free(r.caps);
+                budget::unref(&mut self.arena, r.budget);
+                return Teardown::Gone;
+            }
+        }
+        Teardown::More
+    }
+
+    /// Take the first frame of the frame list of `rec`, `f`, back, with its
+    /// grant link, pooled or deferred as `quiescent` decides ([`retire`]).
+    fn return_first_frame(
+        &mut self,
+        rec: NodeIdx,
+        r: &ProcessRecord,
+        f: &FrameDesc,
+        quiescent: &mut impl FnMut(&FreeRun) -> bool,
+    )
+    {
+        if let Some(link) = self.grant_link(r.badge, f.region_id)
+        {
+            self.drop_link(link);
+        }
+        let idx = self.detach_frame(rec, r.frame_head);
+        let charged = self.unhold(r, f);
+        retire(
+            &mut self.arena,
+            &mut self.pool,
+            &mut self.deferred,
+            idx,
+            f,
+            charged,
+            quiescent,
+        );
+    }
+
+    /// Steps of a teardown on the first region of the dying record `rec`,
+    /// `node`: cut leaves off its chunk table from the top ([`chunk::cut`]),
+    /// each a step taken from `steps`, until `steps` or the cost `left` is
+    /// spent, each chunk's runs and store taken back as [`retire_entry`]
+    /// takes them and accounted as [`Self::settle`] accounts them; lower the
+    /// region's length to the chunk past the highest leaf left, releasing
+    /// the commitment of the pages cut as [`Self::shrink_region`] does; and,
+    /// with the table empty, free the region and the rest of its commitment
+    /// as [`Self::release_region`] does, a step of its own. Between steps the
+    /// region is a valid region of its new length.
+    fn cut_dying_region(
+        &mut self,
+        rec: NodeIdx,
+        r: &ProcessRecord,
+        mut node: RegionNode,
+        steps: &mut u64,
+        left: &Cell<u64>,
+        quiescent: &mut impl FnMut(&FreeRun) -> bool,
+    )
+    {
+        let reg = r.region_head;
+        let charged = r.budget;
+        let height = chunk::table_height(chunk_count(&node.region));
+        let mut released = Released::default();
+        let top = {
+            let Self {
+                arena,
+                pool,
+                deferred,
+                slots,
+                ..
+            } = self;
+            chunk::cut(arena, &mut node.table, height, 0, |arena, entry| {
+                retire_entry(
+                    arena,
+                    pool,
+                    deferred,
+                    slots,
+                    entry,
+                    charged,
+                    quiescent,
+                    &mut released,
+                );
+                *steps = steps.saturating_sub(1);
+                *steps > 0 && left.get() > 0
+            })
+        };
+        self.count_resident(rec, &node, 0, released.resident);
+        let commitment = self.commit_at(node.commit);
+        self.settle(rec, charged, released, Commit::of(commitment));
+        let emptied = node.table == NODE_NULL;
+        let len = if emptied
+        {
+            0
+        }
+        else
+        {
+            node.region.len.min(top.saturating_mul(CHUNK_BYTES))
+        };
+        let cut = node.region.len.saturating_sub(len) / PAGE_SIZE;
+        if let Some(c) = commitment
+        {
+            // The chunks cut lay in the pages cut, so the pages that held
+            // data, in runs or in the store, are at most those; `promised`
+            // held every page cut that held no run, the evicted ones among
+            // them, whose charge went with them ([`Self::settle`]). A shared
+            // attachment promised no data page: it never takes one.
+            let unbacked = cut.saturating_sub(released.run_pages.saturating_add(released.swapped));
+            budget::uncharge(&mut self.arena, charged, unbacked);
+            let unpromised = match c.source
+            {
+                Some(Attachment {
+                    share: Share::Shared,
+                    ..
+                }) => 0,
+                Some(Attachment {
+                    share: Share::Private,
+                    ..
+                })
+                | None => cut.saturating_sub(released.run_pages),
+            };
+            *self.promised.get_mut() = self.promised().saturating_sub(unpromised);
+            // An attachment's pages are those it added to its zero frame's
+            // span, so those cut leave it.
+            let zero = c
+                .source
+                .and_then(|s| self.zero_frame(s.object).map(|z| (s.object, z)));
+            if let Some((object, z)) = zero
+            {
+                let span = z.span.saturating_sub(cut);
+                self.arena
+                    .set_node(object, Node::ZeroFrame(ZeroFrame { span, ..z }));
+            }
+            if emptied
+            {
+                budget::uncharge(&mut self.arena, charged, c.pt_left);
+                *self.promised.get_mut() = self
+                    .promised()
+                    .saturating_sub(c.pt_left.saturating_add(c.meta_left));
+                self.arena.free(node.commit);
+                if let Some(source) = c.source
+                    && zero.is_none()
+                {
+                    self.detach(source.object);
+                }
+            }
+        }
+        if emptied
+        {
+            *steps = steps.saturating_sub(1);
+            let next = self.arena.get(reg).next;
+            self.set_record(
+                rec,
+                ProcessRecord {
+                    region_head: next,
+                    ..*r
+                },
+            );
+            self.arena.free(reg);
+        }
+        else
+        {
+            node.region.len = len;
+            self.arena.set_node(reg, Node::Region(node));
+        }
     }
 
     // ── Memory objects ──────────────────────────────────────────────────────
@@ -2311,7 +2605,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// leave the record's frame list and keep their charge on its budget node,
     /// which the object names; their grant links stay in the grant index,
     /// marked sealed, so no lookup finds them, for as long as the frames are
-    /// the object's: [`Self::retire_object`] frees them with the frames, and
+    /// the object's: [`Self::retire_drained`] frees them with the frames, and
     /// [`Self::unseal_object`] clears the marks, so an undone seal takes no
     /// slot. That
     /// no process can still write a frame (the
@@ -2550,7 +2844,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             return false;
         };
         let _ = self.index.remove(&mut self.arena, o.key);
-        if let Some(rec) = self.find(o.owner)
+        if let Some(rec) = self.find_any(o.owner)
         {
             self.unlink_owned(rec, obj, o.owned_next);
         }
@@ -2594,10 +2888,11 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
 
     /// The first memory object nothing names any more, with the span of
     /// memmgr's own view of its frames, `(slot, own_va, pages)`: memmgr
-    /// unmaps that span from its address space, so no mapping of its own
-    /// keeps a frame from the quiescence check, then retires the object
-    /// ([`Self::retire_object`]) and gives the span back
-    /// ([`Self::give_object_va`]). `None` when no object waits.
+    /// takes it off the list ([`Self::take_retiring`]), unmaps that span from
+    /// its address space, so no mapping of its own keeps a frame from the
+    /// quiescence check, gives the span back ([`Self::give_object_va`]), and
+    /// puts the object on the list whose frames go to the pool
+    /// ([`Self::drain_object`]). `None` when no object waits.
     #[must_use]
     pub fn retiring_object(&self) -> Option<(NodeIdx, u64, u64)>
     {
@@ -2607,6 +2902,92 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             self.object_va(self.retiring),
             self.object_pages(self.retiring),
         ))
+    }
+
+    /// Take the first memory object nothing names any more off the list of
+    /// those to retire, with the span of its view ([`Self::retiring_object`]).
+    /// Off every list, the object is named by nothing, so memmgr may unmap its
+    /// view with the ledger lock released; it then hands the object to
+    /// [`Self::drain_object`].
+    pub fn take_retiring(&mut self) -> Option<(NodeIdx, u64, u64)>
+    {
+        let first = self.retiring_object()?;
+        self.retiring = self.object(first.0).map_or(NODE_NULL, |o| o.owned_next);
+        Some(first)
+    }
+
+    /// Put the memory object `obj`, taken off the list of those to retire
+    /// ([`Self::take_retiring`]) and its view unmapped, on the list whose
+    /// frames go to the pool ([`Self::retire_drained`]).
+    pub fn drain_object(&mut self, obj: NodeIdx)
+    {
+        let next = self.draining;
+        if self.object(obj).is_some()
+        {
+            self.set_object(obj, |o| o.owned_next = next);
+            self.draining = obj;
+        }
+    }
+
+    /// Retire the frames of the memory objects whose view memmgr has unmapped
+    /// ([`Self::drain_object`]), at most `budget.steps` steps, none begun
+    /// once the quiescence checks have spent `budget.cost`, each check costing
+    /// `cost` of its run. A step takes the first frame of the first object:
+    /// the frame moves to the free pool, its charge on the object's budget
+    /// node released, when `quiescent` accepts it, else to the deferred list,
+    /// still charged ([`retire`]), and its sealed grant link is freed
+    /// ([`Self::seal_object`]); or it frees an object left with no frame.
+    /// Returns the steps taken.
+    pub fn retire_drained(
+        &mut self,
+        budget: TeardownBudget,
+        cost: impl Fn(&FreeRun) -> u64,
+        mut quiescent: impl FnMut(&FreeRun) -> bool,
+    ) -> u64
+    {
+        let mut left = budget.cost;
+        let mut taken: u64 = 0;
+        while taken < budget.steps && left > 0
+        {
+            let obj = self.draining;
+            let Some(o) = self.object(obj)
+            else
+            {
+                // An entry that is no object cannot arise; cut the list there
+                // rather than loop on it.
+                self.draining = NODE_NULL;
+                break;
+            };
+            taken = taken.saturating_add(1);
+            let cur = o.runs;
+            let Node::Frame(frame) = self.arena.get(cur).node
+            else
+            {
+                self.draining = o.owned_next;
+                self.arena.free(obj);
+                continue;
+            };
+            let next = self.arena.get(cur).next;
+            self.set_object(obj, |o| o.runs = next);
+            if let Some(link) = self.sealed_link(o.owner, frame.region_id, cur)
+            {
+                self.drop_link(link);
+            }
+            let mut checked = |run: &FreeRun| {
+                left = left.saturating_sub(cost(run));
+                quiescent(run)
+            };
+            retire(
+                &mut self.arena,
+                &mut self.pool,
+                &mut self.deferred,
+                cur,
+                &frame,
+                o.budget,
+                &mut checked,
+            );
+        }
+        taken
     }
 
     /// The first address of memmgr's own view of the frames of the memory
@@ -2619,50 +3000,6 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             first = first.or(Some(f.va));
         });
         first.unwrap_or(0)
-    }
-
-    /// Free the memory object `obj`, first on the list of objects to retire
-    /// ([`Self::retiring_object`]), once memmgr has unmapped its own view of
-    /// it: each of its frames moves to the free pool, its charge on the
-    /// object's budget node released, when `quiescent` accepts it, else to
-    /// the deferred list, still charged ([`retire`]), and its sealed grant
-    /// link is freed ([`Self::seal_object`]). Giving its span back to
-    /// the object zone ([`Self::give_object_va`]) is memmgr's, once its unmap
-    /// of the span holds. Returns `false`, changing nothing, when `obj` is not
-    /// the first object to retire.
-    pub fn retire_object(
-        &mut self,
-        obj: NodeIdx,
-        mut quiescent: impl FnMut(&FreeRun) -> bool,
-    ) -> bool
-    {
-        let Some(o) = self.object(obj).filter(|_| obj == self.retiring)
-        else
-        {
-            return false;
-        };
-        self.retiring = o.owned_next;
-        let mut cur = o.runs;
-        while let Node::Frame(frame) = self.arena.get(cur).node
-        {
-            let next = self.arena.get(cur).next;
-            if let Some(link) = self.sealed_link(o.owner, frame.region_id, cur)
-            {
-                self.drop_link(link);
-            }
-            retire(
-                &mut self.arena,
-                &mut self.pool,
-                &mut self.deferred,
-                cur,
-                &frame,
-                o.budget,
-                &mut quiescent,
-            );
-            cur = next;
-        }
-        self.arena.free(obj);
-        true
     }
 
     /// Add the span of `pages` pages at `va` to the free spans of memmgr's
@@ -6032,39 +6369,6 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         }
     }
 
-    /// Take every frame of `rec`'s frame list off the list, pooled or
-    /// deferred as `quiescent` decides ([`retire`]), with each grant's link.
-    fn return_frames(&mut self, rec: NodeIdx, mut quiescent: impl FnMut(&FreeRun) -> bool)
-    {
-        let Some(mut r) = self.record(rec)
-        else
-        {
-            return;
-        };
-        let mut cur = r.frame_head;
-        while let Node::Frame(f) = self.arena.get(cur).node
-        {
-            let next = self.arena.get(cur).next;
-            if let Some(link) = self.grant_link(r.badge, f.region_id)
-            {
-                self.drop_link(link);
-            }
-            let charged = self.unhold(&r, &f);
-            retire(
-                &mut self.arena,
-                &mut self.pool,
-                &mut self.deferred,
-                cur,
-                &f,
-                charged,
-                &mut quiescent,
-            );
-            cur = next;
-        }
-        r.frame_head = NODE_NULL;
-        self.set_record(rec, r);
-    }
-
     /// Take back the grant of `rec` that [`Ledger::push_grant`] gave
     /// `region_id`, found through the grant index and taken off the frame
     /// list in constant time ([`Self::detach_frame`]), pooled or deferred as
@@ -6107,29 +6411,6 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             &mut quiescent,
         );
         true
-    }
-
-    /// Take back every frame of `rec`, on its frame list and in its regions'
-    /// chunk tables, pooled or deferred as `quiescent` decides, and free every
-    /// region slot and table node, leaving both lists empty.
-    pub fn reclaim_all(&mut self, rec: NodeIdx, mut quiescent: impl FnMut(&FreeRun) -> bool)
-    {
-        self.return_frames(rec, &mut quiescent);
-        let Some(mut r) = self.record(rec)
-        else
-        {
-            return;
-        };
-        let mut cur = r.region_head;
-        while let Some(have) = self.region_node(cur)
-        {
-            let next = self.arena.get(cur).next;
-            self.release_region(&have, rec, r.budget, &mut quiescent);
-            self.arena.free(cur);
-            cur = next;
-        }
-        r.region_head = NODE_NULL;
-        self.set_record(rec, r);
     }
 
     /// Check deferred runs within `budget`, charging each `cost`, and move
@@ -6361,6 +6642,47 @@ mod tests
     fn pool_all(_: &FreeRun) -> bool
     {
         true
+    }
+
+    /// A whole teardown, as memmgr makes it over its `PROCESS_DIED` calls
+    /// and the retire steps after them, with no budget:
+    /// [`Ledger::begin_teardown`], [`Ledger::teardown`] until the record is
+    /// gone, then [`Ledger::retire_released`], its sends dropped. Returns
+    /// the record and its caps as they stood, or `None` for a badge no live
+    /// record has.
+    trait Remove
+    {
+        fn remove_process(
+            &mut self,
+            badge: u64,
+            quiescent: impl FnMut(&FreeRun) -> bool,
+            release: impl FnMut(u64),
+        ) -> Option<(ProcessRecord, ProcessCaps)>;
+    }
+
+    impl Remove for Ledger<VecStore, VecWords>
+    {
+        fn remove_process(
+            &mut self,
+            badge: u64,
+            mut quiescent: impl FnMut(&FreeRun) -> bool,
+            mut release: impl FnMut(u64),
+        ) -> Option<(ProcessRecord, ProcessCaps)>
+        {
+            let rec = self.find(badge)?;
+            let before = (self.record(rec)?, self.caps(rec)?);
+            let _ = self.begin_teardown(rec);
+            while self.teardown(
+                badge,
+                TeardownBudget::UNBOUNDED,
+                |_| 0,
+                &mut quiescent,
+                &mut release,
+            ) == Teardown::More
+            {}
+            let _ = self.retire_released(u64::MAX, |_, _| {});
+            Some(before)
+        }
     }
 
     /// A whole restore, as a fault makes it with nothing failing between its
@@ -11886,18 +12208,27 @@ mod tests
         let u1 = l
             .push_grant(unregistered, 4, 1, 0x5000, UNMAPPED, sub)
             .unwrap();
-        let mut seen = Vec::new();
-        l.for_each_donation_end(h, |cap, bits| seen.push((cap, bits)));
-        seen.sort_unstable();
-        assert_eq!(seen, [(50, 4), (60, 8)]);
 
         // The owner sheds nothing by releasing the node: the charge stays on
         // it, inside the owner's subtree, until each holder lets go.
         let free = l.arena.free_count();
         assert_eq!(l.drop_handle(h), Some(0));
-        // The state's slot and its three holder links.
-        assert_eq!(l.arena.free_count(), free + 4);
         assert_eq!(l.find_handle(KEY_A), None);
+        assert_eq!(l.handle(h), None);
+        // The retire step tells each holder with a registration, a step for
+        // each of the three holder links, and a last one frees the state.
+        assert!(l.retire_due());
+        assert_eq!(l.arena.free_count(), free);
+        let mut seen = Vec::new();
+        assert_eq!(l.retire_released(2, |cap, bits| seen.push((cap, bits))), 2);
+        assert_eq!(
+            l.retire_released(u64::MAX, |cap, bits| seen.push((cap, bits))),
+            2
+        );
+        seen.sort_unstable();
+        assert_eq!(seen, [(50, 4), (60, 8)]);
+        assert!(!l.retire_due());
+        assert_eq!(l.arena.free_count(), free + 4);
         assert_eq!(budget::counts(&l.arena, sub).own, 5);
         assert_eq!(l.counts(client).unwrap().subtree, 5);
         for (rec, id) in [(a, a1), (a, a2), (b, b1), (unregistered, u1)]
@@ -11925,12 +12256,17 @@ mod tests
         l.push_grant(server, 2, 3, 0x4000, UNMAPPED, parent)
             .unwrap();
         assert_eq!(holders(&l, own), [(2, 1)]);
-        // Each holder of each node the owner's states name, once per state.
+        // Each holder of each node the owner's states name, once per state,
+        // by the retire step after the teardown.
+        assert_eq!(l.begin_teardown(client), 0);
+        assert_eq!(
+            l.teardown(1, TeardownBudget::UNBOUNDED, |_| 0, pool_all, |_| {}),
+            Teardown::Gone
+        );
         let mut seen = Vec::new();
-        l.for_each_owned_donation_end(client, |cap, bits| seen.push((cap, bits)));
+        let _ = l.retire_released(u64::MAX, |cap, bits| seen.push((cap, bits)));
         assert_eq!(seen, [(50, 4), (50, 4)]);
 
-        l.remove_process(1, pool_all, |_| {}).unwrap();
         assert!(!l.key_in_use(KEY_A) && !l.key_in_use(KEY_B));
         assert_eq!(budget::counts(&l.arena, sub).own, 2);
         assert_eq!(budget::counts(&l.arena, parent).own, 3);
@@ -11964,7 +12300,13 @@ mod tests
         // A donation-end registration names no handle state; the limit
         // registration beside it on the list is dropped all the same.
         let mut released = Vec::new();
-        l.drop_limits(rec, |cap| released.push(cap));
+        while let Some(reg) = l
+            .caps(rec)
+            .map(|c| c.limits)
+            .filter(|&reg| reg != NODE_NULL)
+        {
+            l.drop_first_limit(rec, reg, &mut |cap| released.push(cap));
+        }
         released.sort_unstable();
         assert_eq!(released, [40, 51]);
         assert_eq!(l.arena.free_count(), free + 1);
@@ -12779,12 +13121,14 @@ mod tests
     ) -> usize
     {
         let mut n = 0;
-        while let Some((obj, va, pages)) = l.retiring_object()
+        while let Some((obj, va, pages)) = l.take_retiring()
         {
-            assert!(l.retire_object(obj, &mut quiescent));
             assert!(l.give_object_va(va, pages));
+            l.drain_object(obj);
             n += 1;
         }
+        let _ = l.retire_drained(TeardownBudget::UNBOUNDED, |_| 0, &mut quiescent);
+        assert!(!l.retire_due());
         n
     }
 
@@ -12949,7 +13293,6 @@ mod tests
         assert_eq!(l.retiring_object(), Some((obj, OWN_VA, 8)));
         assert_eq!(l.pool.free_pages(), free);
         assert_eq!(usage(&l, sealer).0, 8);
-        assert!(!l.retire_object(NODE_NULL, pool_all));
         assert_eq!(retire_waiting(&mut l, pool_all), 1);
         assert_eq!(l.pool.free_pages(), free + 8);
         assert_eq!(l.object_va_free(), zone + 8);
@@ -13011,9 +13354,12 @@ mod tests
         l.remove_process(1, pool_all, |_| {}).unwrap();
         let first = l.retiring_object().unwrap().0;
         assert!(objs.contains(&first));
-        let later = objs.iter().copied().find(|&o| o != first).unwrap();
-        assert!(!l.retire_object(later, pool_all));
-        assert_eq!(retire_waiting(&mut l, pool_all), 3);
+        // Taken off the list, the first leaves the others waiting.
+        let (_, va, pages) = l.take_retiring().unwrap();
+        assert_ne!(l.retiring_object().map(|o| o.0), Some(first));
+        assert!(l.give_object_va(va, pages));
+        l.drain_object(first);
+        assert_eq!(retire_waiting(&mut l, pool_all), 2);
         assert!(objs.iter().all(|&o| l.object(o).is_none()));
         assert_eq!(l.pool.free_pages(), free + 3);
     }

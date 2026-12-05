@@ -25,9 +25,9 @@ use free_pool::{
     MAX_GRANT_RUNS, NO_MAX, NO_REGION_ID, NODE_NULL, Node, NodeError, NodeHandle, NodeIdx,
     NodeSpec, PROCESS_SLOTS, PT_DONATION_PAGES, PressureBits, PressureLevel, PressureState,
     RecheckBudget, RegionError, ResidentPath, ResizeError, SLOT_CACHE_SLOTS, SUB_NODE_SLOTS,
-    SealError, SelectError, Share, SlotCache, SlotStore, WordStore, ZERO_FRAME_SPAN, arena::Slot,
-    chunk::table_height, chunk_count, chunk_for, commit::grow_need, commit::regrow_need,
-    fault_window, leaf_windows, pending_from, region_grants, reserve_pages,
+    SealError, SelectError, Share, SlotCache, SlotStore, Teardown, TeardownBudget, WordStore,
+    ZERO_FRAME_SPAN, arena::Slot, chunk::table_height, chunk_count, chunk_for, commit::grow_need,
+    commit::regrow_need, fault_window, leaf_windows, pending_from, region_grants, reserve_pages,
 };
 
 use free_pool::lock::{
@@ -1055,6 +1055,37 @@ const DEFERRED_RECHECK_BATCH: u64 = 64;
 /// it reaches the head. A tuning value that bounds no capacity.
 const DEFERRED_RECHECK_WINDOWS: u64 = 256;
 
+/// Steps of one batch of a teardown: a `PROCESS_DIED` call's
+/// ([`handle_process_died`]), or a turn's retire step's ([`retire_step`]).
+/// A step drops a handle state, a registration, a frame or a region of a dead
+/// process, cuts one chunk of its region, takes one object frame back, or
+/// sends one holder its donation-end Notification: a few cap reads, one
+/// quiescence check and one pool insert at most, so with
+/// [`TEARDOWN_WINDOWS`] it bounds a batch's hold of G whatever the process
+/// held (docs/limits.md § memmgr). A tuning value that bounds no capacity:
+/// each batch takes from the head of its lists, and the next goes on there.
+const TEARDOWN_STEPS: u64 = 64;
+
+/// Mapping-count windows the quiescence checks of one batch of a teardown
+/// may spend ([`TEARDOWN_STEPS`]); the step that spends the last of them is
+/// still made whole, as a recheck's ([`DEFERRED_RECHECK_WINDOWS`]). A tuning
+/// value that bounds no capacity.
+const TEARDOWN_WINDOWS: u64 = 256;
+
+/// The budget of one batch of a teardown.
+const TEARDOWN_BATCH: TeardownBudget = TeardownBudget {
+    steps: TEARDOWN_STEPS,
+    cost: TEARDOWN_WINDOWS,
+};
+
+/// The mapping-count windows a quiescence check of `run` reads
+/// ([`unmapped`]): the cost unit of a recheck's and a teardown's budget.
+fn run_windows(run: &FreeRun) -> u64
+{
+    run.page_count
+        .div_ceil(syscall::CAP_INFO_MEMORY_MAPPINGS_MAX_PAGES)
+}
+
 /// Whether no process but memmgr can still reach the frame `run` names
 /// through a capability, a kernel object, or a user mapping
 /// (services/memmgr/docs/memory-pool.md § Reclamation): memmgr's retained
@@ -1138,14 +1169,7 @@ fn recheck_deferred(l: &mut MemLedger) -> u64
         runs: DEFERRED_RECHECK_BATCH,
         cost: DEFERRED_RECHECK_WINDOWS,
     };
-    l.recheck_deferred(
-        budget,
-        |run| {
-            run.page_count
-                .div_ceil(syscall::CAP_INFO_MEMORY_MAPPINGS_MAX_PAGES)
-        },
-        quiescent,
-    )
+    l.recheck_deferred(budget, run_windows, quiescent)
 }
 
 /// Free arena slots held back from every allocation but the last-resort
@@ -2306,7 +2330,7 @@ fn reply_registration(
         syscall::cap_derive_badge(service_ep, syscall::RIGHTS_EP_SEND_GRANT, new_badge)
     else
     {
-        let _ = l.remove_process(new_badge, quiescent, delete_cap);
+        drop_new_record(l, new_badge);
         answer.set_status(memmgr_errors::TOO_MANY_PROCESSES);
         return;
     };
@@ -2317,7 +2341,7 @@ fn reply_registration(
         else
         {
             let _ = syscall::cap_delete(send_cap);
-            let _ = l.remove_process(new_badge, quiescent, delete_cap);
+            drop_new_record(l, new_badge);
             answer.set_status(memmgr_errors::TOO_MANY_PROCESSES);
             return;
         };
@@ -2351,11 +2375,24 @@ fn reply_registration(
 }
 
 /// Delete one cap memmgr holds, ignoring a stale handle: the release callback
-/// of [`free_pool::Ledger::remove_process`], which hands it each limit
-/// Notification of the handle states it drops.
+/// of [`free_pool::Ledger::teardown`], which hands it each limit and
+/// donation-end Notification of the handle states and registrations it drops.
 fn delete_cap(cap: u64)
 {
     let _ = syscall::cap_delete(cap);
+}
+
+/// Remove the record of `badge`, just made, whose registration failed: its
+/// teardown ([`free_pool::Ledger::teardown`]), in one batch, since a record
+/// whose badge procmgr never received holds nothing but, at most, its own
+/// node's handle state, which has no holder.
+fn drop_new_record(l: &mut MemLedger, badge: u64)
+{
+    if let Some(rec) = l.find(badge)
+    {
+        let _ = l.begin_teardown(rec);
+    }
+    let _ = l.teardown(badge, TEARDOWN_BATCH, run_windows, quiescent, delete_cap);
 }
 
 /// Give the budget node of the record `rec` handle state and derive a node
@@ -2389,50 +2426,69 @@ fn handle_process_died(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer,
     // mappings are gone. An object another process still references, a
     // capability to the frame another process holds, or a mapping another
     // address space holds, outlives the child: `quiescent` checks each
-    // frame, and `remove_process` pools the frames it accepts and parks the
-    // rest on the deferred list (services/memmgr/docs/memory-pool.md
+    // frame, and the teardown pools the frames it accepts and parks the rest
+    // on the deferred list (services/memmgr/docs/memory-pool.md
     // § Reclamation). Each descriptor slot becomes the run's slot, so neither
     // move can fail. Reachability-only for the identity: these pages were
     // already counted in pool_total at acquisition. No unmap is performed.
     //
-    // memmgr's delegated address-space cap is NOT deleted here. It is a
+    // The first call begins the teardown: the record turns dying, found by
+    // no lookup but the teardown's, so a late request naming the badge finds
+    // no record, as once the record is gone. Each call then runs one batch
+    // (`TEARDOWN_BATCH`) and replies `TEARDOWN_MORE` while the record is
+    // left; procmgr calls again until it is gone (services/memmgr/docs/
+    // ipc-interface.md § Label 4).
+    //
+    // memmgr's delegated address-space cap is NOT deleted. It is a
     // `cap_derive` child of the child's AddressSpace cap (procmgr's
     // `DELEGATE_ASPACE` derivation), so procmgr's `cap_revoke` of that
     // AddressSpace during child teardown — which runs before this
     // `PROCESS_DIED` — has already revoked memmgr's copy and freed its CSpace
     // slot. The record's `aspace_cap` is by then a stale slot index that
     // memmgr's allocator may have reused for an unrelated cap (e.g. a pool-run
-    // tail); deleting it would free that cap and corrupt the free pool.
+    // tail); deleting it would free that cap and corrupt the free pool. The
+    // teardown's start clears it, so nothing reads it after.
     //
     // The pressure Notification cap, by contrast, is memmgr's own derivation
     // that no teardown revokes, and it keeps the Notification alive: it is
-    // deleted before the reclaim, so the frame the Notification was retyped
-    // from passes the quiescence check instead of waiting on the deferred
-    // list. Its handle carries the slot's generation, so a cap the client
-    // revoked meanwhile is refused rather than freeing a reused slot. The
-    // limit Notification of each node handle state the process owns goes the
-    // same way: `remove_process` drops those states, and hands `delete_cap`
-    // each limit cap, before it reclaims a frame.
+    // deleted at the start, before any frame is taken back, so the frame the
+    // Notification was retyped from passes the quiescence check instead of
+    // waiting on the deferred list. Its handle carries the slot's generation,
+    // so a cap the client revoked meanwhile is refused rather than freeing a
+    // reused slot. The limit Notification of each node handle state the
+    // process owns goes the same way: the teardown drops those states, and
+    // hands `delete_cap` each limit cap, before it takes a frame back.
     //
     // Each process holding grants charged to a node whose handle state the
-    // dead process owns is signalled on its donation-end registration before
-    // the states go: their charge stays on the nodes until each holder
-    // releases its grants.
+    // dead process owns is sent its donation-end Notification by the retire
+    // step that frees the state's holder links ([`retire_step`]): their
+    // charge stays on the nodes until each holder releases its grants.
     if let Some(rec) = l.find(dead_badge)
     {
-        l.for_each_owned_donation_end(rec, |cap, bits| {
-            let _ = syscall::notification_send(cap, bits);
-        });
-        let pressure = l.take_pressure(rec);
+        let pressure = l.begin_teardown(rec);
         if pressure != 0
         {
             let _ = syscall::cap_delete(pressure);
         }
     }
     recheck_deferred(l);
-    let _ = l.remove_process(dead_badge, quiescent, delete_cap);
-    // Idempotent: missing badge is not an error.
-    answer.set_status(memmgr_errors::SUCCESS);
+    // Idempotent: a badge that names no record, live or dying, is done.
+    let left = match l.teardown(
+        dead_badge,
+        TEARDOWN_BATCH,
+        run_windows,
+        quiescent,
+        delete_cap,
+    )
+    {
+        Teardown::More => memmgr_labels::TEARDOWN_MORE,
+        Teardown::Gone => 0,
+    };
+    answer.set(
+        IpcMessage::builder(memmgr_errors::SUCCESS)
+            .word(0, left)
+            .build(),
+    );
 }
 
 /// Procmgr-only: take permanent ownership of the Memory caps in `caps` (every
@@ -4045,7 +4101,7 @@ fn record_shared(l: &MemLedger, req: &IpcMessage, answer: &mut Answer) -> Option
 /// work to do, read under that hold, each step's condition as the step reads
 /// it ([`exclusive_turn`]): the pressure state changed, or stands off
 /// NORMAL, or the draw room is open with a short draw latched
-/// ([`signal_pressure`]); an object retires ([`retire_objects`]); an
+/// ([`signal_pressure`]); the retire step has work ([`retire_step`]); an
 /// eviction job is done (`evict::turn`, whose clock runs only off NORMAL); the
 /// thread's run cache is due a refill ([`refill_due`]); or its slot cache
 /// holds fewer than [`SLOT_CACHE_MARK`] ([`refill_slots`]). Every word read
@@ -4059,7 +4115,7 @@ fn tail_due(l: &MemLedger, answer: &Answer) -> bool
     now != last
         || now.level != PressureLevel::Normal
         || (now.draw_open && l.draw_short())
-        || l.retiring_object().is_some()
+        || l.retire_due()
         || evict::jobs_done()
         || refill_due(l, answer.cache).is_some()
         || answer.slots.len() < SLOT_CACHE_MARK
@@ -5817,10 +5873,9 @@ fn handle_node_release(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer)
         return;
     }
     // A grant charged to the node keeps its charge there until its holder
-    // releases it; each holder is told the state ended.
-    l.for_each_donation_end(h, |cap, bits| {
-        let _ = syscall::notification_send(cap, bits);
-    });
+    // releases it; each holder is told the state ended by the retire step,
+    // which takes the state's holders a bounded batch at a time
+    // ([`retire_step`]).
     if let Some(cap) = l.drop_handle(h).filter(|&cap| cap != 0)
     {
         let _ = syscall::cap_delete(cap);
@@ -5960,7 +6015,7 @@ fn admit_attach(l: &mut MemLedger, rec: NodeIdx, len: u64, share: Share)
 /// map. A phys-class caller is refused: a device it programmed may write the
 /// frames. Once the grants pass, memmgr maps its own read-only view of their
 /// frames in a span of its object zone ([`map_object_view`]), which it keeps
-/// until the object retires ([`retire_objects`]). A reply that does not reach
+/// until the object retires ([`retire_step`]). A reply that does not reach
 /// the caller undoes the seal (`free_pool::Ledger::unseal_object`), so a
 /// caller whose call was interrupted repeats it.
 fn handle_seal_object(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer, service_ep: u64)
@@ -6136,28 +6191,61 @@ fn unseal(l: &mut MemLedger, rec: NodeIdx, obj: NodeIdx)
     let _ = l.unseal_object(rec, obj, FRAME_VA_UNMAPPED);
 }
 
-/// Retire every memory object nothing names any more, once per turn after
-/// the request's handler (`free_pool::Ledger::retiring_object`): unmap
-/// memmgr's own view of its frames and give its span back
-/// ([`drop_object_view`]), so no mapping of memmgr's keeps a frame from the
-/// quiescence check, then pool each frame or defer it ([`quiescent`];
-/// `free_pool::Ledger::retire_object`). One place retires every object, so
+/// The retire step of a turn's tail, after the request's handler: one batch
+/// ([`TEARDOWN_BATCH`]) of the work nothing waits on that a request left
+/// behind. Each node handle state dropped with holders sends a holder its
+/// donation-end Notification and frees its link, a step each
+/// (`free_pool::Ledger::retire_released`). Each memory object nothing names
+/// any more is taken off its list, memmgr's own view of its frames unmapped
+/// with G released and its span given back, so no mapping of memmgr's keeps a
+/// frame from the quiescence check, a step; then its frames go to the pool,
+/// or the deferred list, a step each ([`quiescent`];
+/// `free_pool::Ledger::retire_drained`). One place retires every object, so
 /// no path that drops an object's last name (`OBJECT_RELEASE`, a sealer's
 /// death, the last attachment's unregistering or its process's death) leaves
-/// the view behind, and an object's frames stay until the turn that dropped
-/// it ends.
-fn retire_objects(held: &mut Held, answer: &mut Answer)
+/// the view behind, and an object's frames stay until a turn that ends after
+/// it was dropped. Work left over waits for the next turn, and while any
+/// waits the main thread's receive is bounded ([`serve`]), so it goes on
+/// with no request arriving.
+fn retire_step(held: &mut Held, answer: &mut Answer)
 {
-    if held.retiring_object().is_none()
+    if !held.retire_due()
     {
         return;
     }
     answer.flush(held);
-    let l: &mut MemLedger = held;
-    while let Some((obj, own_va, pages)) = l.retiring_object()
+    let mut steps = held.retire_released(TEARDOWN_STEPS, |cap, bits| {
+        let _ = syscall::notification_send(cap, bits);
+    });
+    let budget = TeardownBudget {
+        steps: TEARDOWN_STEPS.saturating_sub(steps),
+        cost: TEARDOWN_WINDOWS,
+    };
+    steps = steps.saturating_add(held.retire_drained(budget, run_windows, quiescent));
+    while steps < TEARDOWN_STEPS
     {
-        let _ = drop_object_view(l, own_va, pages);
-        let _ = l.retire_object(obj, quiescent);
+        let Some((obj, own_va, pages)) = held.take_retiring()
+        else
+        {
+            break;
+        };
+        steps = steps.saturating_add(1);
+        // SAFETY: the span is an object's span of the object zone (the zone
+        // map, [`map_object_view`]), which holds only memmgr's view of its
+        // frames; memmgr runs on nothing there, and reads it only to copy a
+        // page in a turn the object stays through. The object is off every
+        // list, so no lookup names it and no turn starts on it any more.
+        let unmapped = release_for(held, || {
+            unsafe { syscall::mem_unmap(self_aspace(), own_va, pages) }.is_ok()
+        });
+        // A span the unmap failed on may still map the frames, so it stays
+        // out of the zone, and the frames fail the quiescence check wherever
+        // they go, which keeps them from the pool.
+        if unmapped
+        {
+            let _ = held.give_object_va(own_va, pages);
+        }
+        held.drain_object(obj);
     }
 }
 
@@ -6491,7 +6579,7 @@ impl Undo
                 {
                     delete_cap(cap);
                 }
-                let _ = l.remove_process(badge, quiescent, delete_cap);
+                drop_new_record(l, badge);
             }
             Self::Region { rec, reg, zero } =>
             {
@@ -7676,9 +7764,13 @@ fn serve(
                 Some(exclusive_turn(shared, turn, &mut answer, boot))
             }
         };
-        // The clock's state is read under an exclusive hold alone; a turn
-        // that took none ran at NORMAL, where the clock stops.
-        let wait = if evict::in_flight() || (held.is_some() && evict::clocking())
+        // The clock's state, and the retire step's, are read under an
+        // exclusive hold alone; a turn that took none ran at NORMAL, where the
+        // clock stops, and found no retire work in its tail check.
+        let wait = if evict::in_flight()
+            || held
+                .as_ref()
+                .is_some_and(|held| evict::clocking() || held.retire_due())
         {
             reclaim_wait_ms
         }
@@ -7724,7 +7816,8 @@ enum Turn<'a>
 /// is one, dispatched, unless that section served it, or the end of a fault
 /// it recorded but did not place ([`place_unplaced`]); then the tail, whose
 /// steps each read their own condition again. An unreceived turn's tail
-/// skips the eviction step: it is the pressure step and the refills alone,
+/// skips the retire and eviction steps: it is the pressure step and the
+/// refills alone,
 /// with the headroom top-up before the retry (`Answer::next_request`).
 /// Returns the hold, for the receive.
 fn exclusive_turn(
@@ -7747,10 +7840,10 @@ fn exclusive_turn(
                 place_unplaced(&mut held, req, answer, run, failure);
             }
         }
-        retire_objects(&mut held, answer);
     }
     if !matches!(turn, Turn::Unreceived)
     {
+        retire_step(&mut held, answer);
         evict::turn(&mut held, answer);
     }
     signal_pressure(&mut held, answer);

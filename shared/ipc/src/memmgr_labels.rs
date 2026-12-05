@@ -159,8 +159,15 @@ const _: () = core::assert!(
 /// memmgr badge (no cap is required); memmgr reclaims every Memory cap
 /// it had issued to that badge, each run merging with its free neighbours as
 /// it joins the pool, and clears the
-/// per-process record. Idempotent on unknown badges.
+/// per-process record, one bounded batch per call: the reply's `data[0]` is
+/// [`TEARDOWN_MORE`] while the record is left, and procmgr calls again until
+/// it is `0`. From the first call no other request finds the record.
+/// Idempotent on unknown badges. Specified in
+/// `services/memmgr/docs/ipc-interface.md` § Label 4: `PROCESS_DIED`.
 pub const PROCESS_DIED: u64 = 4;
+/// `PROCESS_DIED`'s reply word while the dead process's record is left:
+/// the teardown goes on at the next call.
+pub const TEARDOWN_MORE: u64 = 1;
 /// Procmgr-only: permanently transfer a batch of Memory caps into
 /// memmgr's pool; the caller is procmgr's init reap (donated set:
 /// `docs/process-lifecycle.md` § Init reap). Specified in

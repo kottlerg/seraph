@@ -70,8 +70,11 @@ but reconciles to FAT 0.
 * No fsync wire label. Every `FS_WRITE` is write-through to the block
   device by the time the reply lands; there is no "data acknowledged
   but unflushed" window in fatfs itself. The block device may itself
-  buffer (virtio-blk on QEMU does not, but the design space includes
-  drivers that do). A separate `FS_FSYNC` label is a follow-up.
+  buffer: virtio-blk on QEMU offers no write cache, though xtask has
+  QEMU drop the guest's flushes, so a completed write may sit in the
+  host's page cache
+  ([xtask/README.md § Attached devices](../../../../xtask/README.md#attached-devices)),
+  and the design space includes drivers that do. A separate `FS_FSYNC` label is a follow-up.
 
 * No journal. The write-back-cache work tracked as a follow-up Issue
   would need its own crash-safety story before it lands; write-through

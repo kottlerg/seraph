@@ -345,8 +345,10 @@ the measurement's own run-to-run spread. The bound has three limits:
 - The IOMMU measured is QEMU's software model (`intel-iommu`, `riscv-iommu-pci`), which
   translates on the host. The bound says nothing of a hardware IOMMU: the cost of a hardware
   IOTLB's misses per transfer is not measured.
-- Each write's sample is dominated by the wait for the device's completion, which the host's
-  storage sets, so the comparison resolves the IOMMU's cost only to within that wait's spread.
+- Each write's sample holds the wait for the device's completion, which under QEMU is its
+  emulation of the request and a copy into the host's page cache, with no flush of the host's disk
+  ([xtask/README.md](../xtask/README.md#attached-devices) § Attached devices), so the comparison
+  resolves the IOMMU's cost only to within that wait's spread.
 - Nothing re-checks the bound. The `bench` cell gates no window that waits on a device, and host
   mode gates nothing, so a change that put devmgr or IOMMU work back on the transfer path shows
   only in review, against the rule above that a transfer makes no call to devmgr, or in a new

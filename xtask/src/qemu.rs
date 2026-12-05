@@ -568,7 +568,8 @@ fn hotplug_port_args(spec: &QemuLaunchSpec) -> Vec<String>
             args.extend([
                 "-blockdev".to_string(),
                 format!(
-                    "driver=raw,node-name={PORT_DISK_NODE},file.driver=file,file.filename={}",
+                    "driver=raw,node-name={PORT_DISK_NODE},{},file.driver=file,file.filename={}",
+                    disk_cache(),
                     path.display()
                 ),
                 "-device".to_string(),
@@ -1271,13 +1272,7 @@ fn build_argv(
     ];
     args.extend(numa);
     args.extend(leading_devices(spec));
-    args.extend([
-        "-drive".into(),
-        format!(
-            "if=none,id=hd0,format=raw,file={}",
-            spec.disk_path.display()
-        ),
-    ]);
+    args.extend(["-drive".into(), drive_arg("hd0", spec.disk_path)]);
     // A boot disk behind the hotplug port has its device placed after the
     // port (`hotplug_port_args`).
     if !boot_disk_behind_port(spec)
@@ -1303,7 +1298,7 @@ fn build_argv(
         }
         args.extend([
             "-drive".into(),
-            format!("if=none,id=hd1,format=raw,file={}", second.path.display()),
+            drive_arg("hd1", second.path),
             "-device".into(),
             blk_device(
                 "hd1",
@@ -1449,6 +1444,37 @@ const fn second_disk_slot(slot: SecondSlot) -> u8
         SecondSlot::Named => SECOND_DISK_SLOT,
         SecondSlot::Moved => MOVED_DISK_SLOT,
     }
+}
+
+/// QEMU's cache option that drops a guest's flushes of a disk image, on in every
+/// disk a launch attaches (`-drive` and `-blockdev`, through [`disk_cache`]) and
+/// every block node a host adds over QMP (`crate::qmp::blockdev_add_raw`): the
+/// image's file node inherits it from the format node over it. The virtio-blk
+/// driver negotiates no `VIRTIO_BLK_F_FLUSH`, so QEMU runs its disks
+/// writethrough, and with flushes on every guest write would wait for a flush of
+/// the host's file system, whose latency is the host disk's (on a host that is
+/// itself a virtual machine, its own host's) and moves with it: the boots'
+/// timings, `fsbench.write`'s among them, would follow the host's storage, not the
+/// guest's write path. With the option a completed write is in the host's page
+/// cache, which every later reader of the image sees, the next boot of it
+/// included; only a crash of the host loses it (docs/testing.md § Benchmarks).
+pub const DISK_CACHE_NO_FLUSH: &str = "no-flush";
+
+/// [`DISK_CACHE_NO_FLUSH`] on, as a `-drive` or `-blockdev` property.
+fn disk_cache() -> String
+{
+    format!("cache.{DISK_CACHE_NO_FLUSH}=on")
+}
+
+/// The `-drive` value of the raw image at `path` as drive `id`, which a
+/// device names in its `drive` property.
+fn drive_arg(id: &str, path: &Path) -> String
+{
+    format!(
+        "if=none,id={id},format=raw,{},file={}",
+        disk_cache(),
+        path.display()
+    )
 }
 
 /// The `virtio-blk-pci` device for `drive`, presenting `block_size`-byte
@@ -2928,11 +2954,64 @@ mod tests
         let argv = build_qemu_argv(&spec).unwrap();
         assert!(
             argv.iter()
-                .any(|a| a == "if=none,id=hd1,format=raw,file=disk-data.img")
+                .any(|a| a == "if=none,id=hd1,format=raw,cache.no-flush=on,file=disk-data.img")
         );
         let dev = blk_device_arg(&argv, "hd1").unwrap();
         assert!(dev.contains(",logical_block_size=8192,"), "{dev}");
         assert!(blk_device_arg(&argv, "hd0").unwrap().contains("=512,"));
+    }
+
+    /// Every disk a launch attaches drops the guest's flushes
+    /// ([`DISK_CACHE_NO_FLUSH`]): the boot disk, the second disk on a line of
+    /// its own or a shared one, and the boot or data disk behind the hotplug
+    /// port, each a `-drive` or a `-blockdev`. The firmware's flash
+    /// (`if=pflash`) is not a disk.
+    #[test]
+    fn every_disk_drops_the_guests_flushes()
+    {
+        let check = |spec: &QemuLaunchSpec, count: usize| {
+            let argv = build_qemu_argv(spec).unwrap();
+            let disks: Vec<&str> = argv
+                .windows(2)
+                .filter(|w| {
+                    (w[0] == "-drive" && !w[1].starts_with("if=pflash,")) || w[0] == "-blockdev"
+                })
+                .map(|w| w[1].as_str())
+                .collect();
+            assert_eq!(disks.len(), count, "{disks:?}");
+            for disk in &disks
+            {
+                assert!(disk.contains(",cache.no-flush=on,"), "{disk}");
+            }
+        };
+        for mut spec in [riscv_spec(4, 512), x86_spec(X86Paging::Four)]
+        {
+            check(&spec, 1);
+            for line in [DiskLine::Own, DiskLine::Shared]
+            {
+                spec.second_disk = Some(SecondDisk {
+                    path: Path::new("disk-data.img"),
+                    block_size: 512,
+                    line,
+                    slot: SecondSlot::Named,
+                });
+                check(&spec, 2);
+            }
+            spec.second_disk = None;
+            spec.hotplug_port = Some(HotplugPort {
+                control: HotplugControl::Native,
+                disk: Some(PortDisk::Boot),
+            });
+            check(&spec, 1);
+            spec.hotplug_port = Some(HotplugPort {
+                control: HotplugControl::Native,
+                disk: Some(PortDisk::Data {
+                    path: Path::new("/w/spare.img"),
+                    block_size: 512,
+                }),
+            });
+            check(&spec, 2);
+        }
     }
 
     /// The PCI slot an `addr=` property in `device` pins.
@@ -3303,8 +3382,8 @@ mod tests
                 node,
                 Some(
                     format!(
-                        "driver=raw,node-name={PORT_DISK_NODE},file.driver=file,\
-                         file.filename=/w/spare.img"
+                        "driver=raw,node-name={PORT_DISK_NODE},cache.no-flush=on,\
+                         file.driver=file,file.filename=/w/spare.img"
                     )
                     .as_str()
                 )

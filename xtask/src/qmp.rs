@@ -350,7 +350,8 @@ pub enum Property<'a>
 
 /// Add a raw-format block node named `node` over the image file `path`
 /// (QMP `blockdev-add`), which a device [`device_add`] adds then names
-/// in its `drive` property.
+/// in its `drive` property. The node drops the guest's flushes, as every disk
+/// a launch attaches does ([`crate::qemu::DISK_CACHE_NO_FLUSH`]).
 pub fn blockdev_add_raw(socket: &Path, node: &str, path: &Path) -> Result<()>
 {
     let mut client = Client::connect(socket)?;
@@ -365,8 +366,9 @@ pub fn blockdev_add_raw(socket: &Path, node: &str, path: &Path) -> Result<()>
 fn blockdev_add_raw_message(node: &str, path: &str) -> String
 {
     format!(
-        r#"{{"execute":"blockdev-add","arguments":{{"driver":"raw","node-name":{},"file":{{"driver":"file","filename":{}}}}}}}"#,
+        r#"{{"execute":"blockdev-add","arguments":{{"driver":"raw","node-name":{},"cache":{{{}:true}},"file":{{"driver":"file","filename":{}}}}}}}"#,
         json_string(node),
+        json_string(crate::qemu::DISK_CACHE_NO_FLUSH),
         json_string(path)
     )
 }
@@ -656,7 +658,7 @@ mod tests
     {
         assert_eq!(
             blockdev_add_raw_message("disk", "/t/a\"b.img"),
-            r#"{"execute":"blockdev-add","arguments":{"driver":"raw","node-name":"disk","file":{"driver":"file","filename":"/t/a\"b.img"}}}"#
+            r#"{"execute":"blockdev-add","arguments":{"driver":"raw","node-name":"disk","cache":{"no-flush":true},"file":{"driver":"file","filename":"/t/a\"b.img"}}}"#
         );
     }
 

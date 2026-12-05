@@ -69,7 +69,7 @@ pub use index::{BUCKETS_PER_PAGE, ProcessIndex, WordStore, grant_key, key_of};
 pub use ledger::{
     BackError, ClockHand, Commit, Escalate, Finds, GRANT_RUN_SLOTS, Ledger, Membership,
     NO_LEND_VISITS, NoLendStep, PROCESS_SLOTS, RegionError, ResizeError, SUB_NODE_SLOTS,
-    SWEEP_SPAN_CHUNKS, SealError, SectionState, SwapError, Victim,
+    SWEEP_SPAN_CHUNKS, SealError, SectionState, SwapError, Teardown, TeardownBudget, Victim,
 };
 pub use object_va::ObjectVa;
 pub use pool::{

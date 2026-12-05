@@ -566,32 +566,6 @@ pub fn first<N: AaNode, S: SlotStore>(arena: &Arena<S>, root: NodeIdx) -> Option
     descend::<N, S>(arena, root, |_, _| true, Side::Left)
 }
 
-/// Take the first node out of the tree rooted at `root` for a teardown that
-/// takes every node: rotate right until the root has no left child, which is
-/// then the first node. Returns that node and the root of the rest, its right
-/// subtree, which is ordered but no longer balanced, so it is fit only for more
-/// of the same. Each rotation moves a node off the left spine for good, so
-/// taking every node of a tree of n costs O(n) in all.
-pub fn pop_first<N: AaNode, S: SlotStore>(
-    arena: &mut Arena<S>,
-    root: NodeIdx,
-) -> Option<(NodeIdx, NodeIdx)>
-{
-    let mut cur = root;
-    loop
-    {
-        let (n, left, right) = read::<N, S>(arena, cur)?;
-        let Some((ln, ll, lr)) = read::<N, S>(arena, left)
-        else
-        {
-            return Some((cur, right));
-        };
-        write(arena, cur, n, lr, right);
-        write(arena, left, ln, ll, cur);
-        cur = left;
-    }
-}
-
 #[cfg(test)]
 mod tests
 {
@@ -771,15 +745,6 @@ mod tests
                 cur = after::<RegionNode, VecStore>(&a, root, idx);
             }
             assert_eq!(walked, model.iter().copied().collect::<Vec<_>>());
-            // pop_first takes every node, in order.
-            let mut popped = Vec::new();
-            while let Some((idx, rest)) = pop_first::<RegionNode, VecStore>(&mut a, root)
-            {
-                popped.push((key(&a, idx), idx));
-                root = rest;
-            }
-            assert_eq!(root, NODE_NULL);
-            assert_eq!(popped, model.iter().copied().collect::<Vec<_>>());
         }
     }
 

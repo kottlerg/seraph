@@ -731,8 +731,10 @@ fn check_cached(cpus: u32) -> u64
     status.cached
 }
 
-/// Pages memmgr backs per demand fault when a free run covers them
-/// (`DEMAND_CHUNK_PAGES`, services/memmgr/free-pool/src/lib.rs).
+/// Pages of one demand chunk, the unit of a region's chunk table
+/// (`DEMAND_CHUNK_PAGES`, services/memmgr/free-pool/src/lib.rs); a demand
+/// fault backs the window its region's access pattern gives
+/// (services/memmgr/docs/memory-pool.md § Demand faults).
 const DEMAND_CHUNK_PAGES: u64 = 16;
 
 /// Chunks of the region [`demand_paging_sparse_region_phase`] registers: 2^14

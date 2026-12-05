@@ -365,7 +365,8 @@ impl MappedGrant {
 /// process gets a guarded demand stack of the requested size (at least
 /// `DEFAULT_MIN_STACK_SIZE`, in whole pages) or `DEFAULT_DEMAND_STACK_PAGES`,
 /// whichever is larger, rounded up to whole demand chunks: memmgr backs a
-/// demand region a chunk at a time from its base, so the stack's top chunk,
+/// demand region in chunks aligned to its base, and a first fault with no
+/// backed page beside it backs its whole chunk, so the stack's top chunk,
 /// which the thread's first instruction backs, is a whole one, and a touch
 /// within it (`os::seraph::thread::MAX_STACK_TOUCH_BYTES`) takes no other
 /// chunk. A process with no pager gets an eager stack, a

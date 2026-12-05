@@ -113,27 +113,28 @@ does not change (free runs are disjoint, so its base moves only within its gap)
 and whose place in the size tree does not change either while the run below it
 there is still smaller, which one more descent reads; a remainder smaller than
 that run is taken out of the size tree and linked again. Returning a run
-descends the address tree once to its physical neighbours and merges it with each
-adjacent one the kernel accepts ([Coalescing](#coalescing)); a run that merges
-with neither is linked into the address tree as a leaf, the descent's path rebalanced,
-and linked into the size tree the same way; a run that merges keeps its place
-in the size tree while the run above it there is still larger, as a split's
-remainder keeps it while the run below it is still smaller. A descent keeps its path in a stack array of `PATH_MAX`
-(128) nodes, more than the height of a tree of every slot an address space
-holds. A reclaimed frame's descriptor node is rewritten into the
-run's node in place, and freed when the run merges, so reclamation never
-allocates and cannot fail. A returned run that merges needs no node. When it
-does not, the arena has no free node outside its reserve (below), and the pool
-cannot fund an arena page, the returned run funds it itself: its first page (all
-of it, for a one-page run) becomes the arena page. When that carve fails (both
-arena zones are spent, the split of its first page fails, or the page cannot be
-mapped because memmgr's page tables cannot be funded), the run takes a reserved
-node; when the split of its first page cannot be merged back, the remainder
-takes the reserved node before the head page. A run a growth path takes from the
-pool and cannot use goes back without growing the arena: merged back into the
-remainder its split left, else into a free node, the reserve included. A run
-stays owned and counted in `pool_total` but out of circulation only when it
-reaches the reserve with the reserve already spent and the arena unable to grow.
+descends the address tree once to its physical neighbours and merges it with
+each adjacent one the kernel accepts ([Coalescing](#coalescing)); a run that
+merges with neither is linked into the address tree as a leaf, the descent's
+path rebalanced, and linked into the size tree the same way; a run that merges
+keeps its place in the size tree while the run above it there is still larger,
+as a split's remainder keeps it while the run below it is still smaller. A
+descent keeps its path in a stack array of `PATH_MAX` (128) nodes, more than the
+height of a tree of every slot an address space holds. A reclaimed frame's
+descriptor node is rewritten into the run's node in place, and freed when the
+run merges, so reclamation never allocates and cannot fail. A returned run that
+merges needs no node. When it does not, the arena has no free node outside its
+reserve (below), and the pool cannot fund an arena page, the returned run funds
+it itself: its first page (all of it, for a one-page run) becomes the arena
+page. When that carve fails (both arena zones are spent, the split of its first
+page fails, or the page cannot be mapped because memmgr's page tables cannot be
+funded), the run takes a reserved node; when the split of its first page cannot
+be merged back, the remainder takes the reserved node before the head page. A
+run a growth path takes from the pool and cannot use goes back without growing
+the arena: merged back into the remainder its split left, else into a free node,
+the reserve included. A run stays owned and counted in `pool_total` but out of
+circulation only when it reaches the reserve with the reserve already spent and
+the arena unable to grow.
 
 ---
 

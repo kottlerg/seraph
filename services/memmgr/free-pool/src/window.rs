@@ -48,6 +48,10 @@ pub const SPAN_READS: u64 = 3 + 2 * (WINDOW_MAX / DEMAND_CHUNK_PAGES) as u64;
 /// The most chunks a window spans: [`WINDOW_MAX`] / [`DEMAND_CHUNK_PAGES`].
 pub const WINDOW_CHUNKS: usize = (WINDOW_MAX / DEMAND_CHUNK_PAGES) as usize;
 
+// A window's chunks are recorded in one section of G, bounded as one
+// `FILL_REGION`'s are.
+const _: () = assert!(WINDOW_CHUNKS <= crate::fill::FILL_CHUNKS);
+
 /// The window a demand fault backs, in pages of its region.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FaultSpan

@@ -8,9 +8,10 @@
 //! indexes, the budget nodes processes are charged to, the chunk table of each
 //! demand region, the commitment bounds of a committed region, the
 //! memory-pressure levels, the demand-region interval arithmetic and protection
-//! check, the chunks a `FILL_REGION` request names, the pages of a range in each
-//! residency state a `QUERY_RESIDENCY` request counts, and the leaf-table
-//! windows memmgr makes a map in.
+//! check, the window of pages a demand fault backs, the chunks a `FILL_REGION`
+//! request names, the pages of a range in each residency state a
+//! `QUERY_RESIDENCY` request counts, and the leaf-table windows memmgr makes a
+//! map in.
 //!
 //! The crate performs no IPC and issues no syscalls. Storage arrives through
 //! the [`SlotStore`] and [`WordStore`] traits (mapped pool pages in memmgr, a
@@ -87,12 +88,13 @@ pub use short_draw::{SHORT_DRAW_PROTECTED, ShortDraw};
 
 use syscall_abi::{FAULT_ACCESS_EXEC, FAULT_ACCESS_WRITE, MAP_EXECUTABLE, MAP_WRITABLE, PAGE_SIZE};
 
-/// Pages backed per demand fault: memmgr maps a contiguous chunk of up to this
-/// many pages (clamped to the region) on each fault rather than a single page.
-/// A fault-around tuning value that bounds no capacity: a page outside the
-/// chunk faults again and is backed by the next chunk. It is also the unit
-/// `SHRINK_REGION` and `DISCARD_RANGE` take, which clients read as
-/// `memmgr_labels::DEMAND_CHUNK_BYTES` and memmgr asserts equal.
+/// Pages of one demand chunk, the unit of a region's chunk table, aligned to
+/// the region's base and clamped to its end. A demand fault backs a window of
+/// pages ([`window::fault_span`]): the faulting chunk's hole, or part of it,
+/// and whole chunks past it, each with a run of its own. A fault-around tuning
+/// value that bounds no capacity: a page outside the window faults again. It
+/// is also the unit `SHRINK_REGION` and `DISCARD_RANGE` take, which clients
+/// read as `memmgr_labels::DEMAND_CHUNK_BYTES` and memmgr asserts equal.
 pub const DEMAND_CHUNK_PAGES: u32 = 16;
 
 /// Bytes of one demand chunk.

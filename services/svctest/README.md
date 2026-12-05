@@ -127,7 +127,9 @@ services/svctest/
         │                      #   hwrng killed and restarted
         ├── pager.rs           # Demand paging: backed, declined, pinned; forged-badge bind;
         │                      #   refused access; page-table drain; teardown;
-        │                      #   faults and a CSpace top-up on a fragmented pool; a
+        │                      #   faults and a CSpace top-up on a fragmented pool; the
+        │                      #   fault window of ascending, descending, sparse and
+        │                      #   interleaved touches; a
         │                      #   sparse large region; concurrent faults of one
         │                      #   process per CPU
         ├── budget.rs          # Create-time memory max: clamp, grants to it, LIMIT, decline 10,

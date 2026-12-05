@@ -245,7 +245,8 @@ The remaining constants are tuning values that bound no capacity:
 
 | Constant | Value | Role |
 |---|---|---|
-| `DEMAND_CHUNK_PAGES` | 16 | Pages one demand fault backs on an unfragmented pool; on a fragmented one, as many as the largest free run holds. Also the unit `SHRINK_REGION` and `DISCARD_RANGE` take, which clients read as `memmgr_labels::DEMAND_CHUNK_BYTES` |
+| `DEMAND_CHUNK_PAGES` | 16 | Pages of one chunk of a demand region's chunk table, the unit of a demand fault's window, which backs the faulting chunk's hole and whole chunks past it ([`docs/memory-pool.md`](docs/memory-pool.md) § Demand faults); on a fragmented pool the faulting chunk's part takes as many pages as the largest free run holds. Also the unit `SHRINK_REGION` and `DISCARD_RANGE` take, which clients read as `memmgr_labels::DEMAND_CHUNK_BYTES` |
+| `WINDOW_MAX`, `SPARSE_SCORE` | 64 pages, 8 faults | The most pages one demand fault backs, a sequential stream's window once grown; and the faults in a row with no backed neighbour after which a region is sparse and such a fault backs its page alone ([`docs/memory-pool.md`](docs/memory-pool.md) § Demand faults) |
 | `CSPACE_LOW_WATER`, `CSPACE_TOPUP_PAGES` | 256 slots plus `CSPACE_IPC_RECV_RESERVE` and `CACHE_CHUNKS_MAX` per receive thread, 16 pages | `CSpace` self-funding mark and step |
 | `CACHE_CHUNKS_MAX`, `CACHE_POOL_SHARE` | 32 runs, 128 | A receive thread's cache of free demand-chunk runs holds at most the lesser of 32 runs and `pool_total / (128 * threads * DEMAND_CHUNK_PAGES)`, so all the caches together hold at most a 128th of the pool ([`docs/memory-pool.md`](docs/memory-pool.md) § Per-CPU caches) |
 | `ASPACE_TOPUP_PAGES`, `PT_FUND_ROUNDS` | 4 pages, 4 rounds | Page-table funding step, and retries per leaf-table window of a map, for memmgr's own maps and a demand fault's map into a process |

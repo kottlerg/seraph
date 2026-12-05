@@ -15,7 +15,7 @@ first argument.
 | [`capexhaust`](#capexhaust) | `program-modes capexhaust` | `recv_wedge`, `console_whole_lines` |
 | [`deadline`](#deadline) | `program-modes deadline`; `program-modes deadline idle` for its idle child | `deadline` |
 | [`demandpaged`](#demandpaged) | `program-modes demandpaged [oor\|ptdrain\|teardown\|seqfill up\|seqfill down\|sparse\|streams]` | `demand_paging`, `demand_paging_segfault`, `demand_paging_pinned`, `demand_paging_pt_drain`, `demand_paging_teardown`, `demand_window_ascending`, `demand_window_descending`, `demand_window_sparse`, `demand_window_streams` |
-| [`faultstorm`](#faultstorm) | `program-modes faultstorm <cpu> <chunks> <threads> <touch\|verify>` | `demand_fault_concurrent`; also ubench's `fault_rate` |
+| [`faultstorm`](#faultstorm) | `program-modes faultstorm <cpu> <chunks> <threads> <touch\|verify> [packed\|paired]` | `demand_fault_concurrent`; also ubench's `fault_rate` |
 | [`narrow`](#narrow) | `program-modes narrow` | `procmgr_program_narrowing` |
 | [`pipefault`](#pipefault) | `program-modes pipefault` | `pipe_fault_eof` |
 | [`pipestress`](#pipestress) | `program-modes pipestress <token>`; `program-modes pipestress sink` | `pipestress` |
@@ -219,14 +219,14 @@ creates unless the creator opts out with `CREATE_PINNED`
 memmgr backs faults inside a region the process registered and kills the thread on any other fault
 ([memmgr IPC Interface](../../memmgr/docs/ipc-interface.md)). The mode is selected by the
 arguments after the mode name: any argument equal to `oor` selects the out-of-region mode, any
-equal to `ptdrain` the page-table drain mode, any equal to `teardown` the teardown mode, any equal to
-`seqfill` a sequential fill, descending when an argument equals `down`, any equal to `sparse` the
-sparse mode, and any equal to `streams` the streams mode.
+equal to `ptdrain` the page-table drain mode, any equal to `teardown` the teardown mode, any equal
+to `seqfill` a sequential fill, descending when an argument equals `down`, any equal to `sparse`
+the sparse mode, and any equal to `streams` the streams mode.
 
-The window modes (`seqfill`, `sparse`, `streams`) check memmgr's demand fault window
-([memmgr Memory Pool § Demand faults](../../memmgr/docs/memory-pool.md#demand-faults)). Each
-registers a region of 1024 pages and counts the stores memmgr backed pages for from the process's own
-charge (`QUERY_MEMORY_USAGE`), read after each store: a store whose charge rose is a fault, and the
+The window modes (`seqfill`, `sparse`, `streams`) check memmgr's demand fault window ([memmgr Memory
+Pool § Demand faults](../../memmgr/docs/memory-pool.md#demand-faults)). Each registers a region of
+1024 pages and counts the stores memmgr backed pages for from the process's own charge
+(`QUERY_MEMORY_USAGE`), read after each store: a store whose charge rose is a fault, and the
 charge's rise over the mode is the pages backed. Their bounds take a chunk as 16 pages, the largest
 window as 64 pages and the isolated faults before a region turns sparse as 8, the limits memmgr's
 policy keeps ([docs/limits.md](../../../docs/limits.md) § memmgr).
@@ -283,12 +283,17 @@ nothing but its protocol's bytes and reports a failure through its exit status. 
 
 ### Arguments and Protocol
 
-`program-modes faultstorm <cpu> <chunks> <threads> <touch|verify>`. The main thread pins itself to
-CPU `<cpu>`, and helper thread t to CPU `<cpu>` + t, each modulo the CPUs online. The process
-registers one demand region (`register_demand_paged`) of `<chunks>` chunks per thread, a chunk
-being `DEMAND_CHUNK_PAGES` (16) pages, the run memmgr backs on one fault
-([memmgr Memory Pool § Demand faults](../../memmgr/docs/memory-pool.md#demand-faults)); thread t
-owns its t-th slice of them. Once registered it writes `r`, then serves one byte of stdin at a time:
+`program-modes faultstorm <cpu> <chunks> <threads> <touch|verify> [packed|paired]`. The main thread
+pins itself to CPU `<cpu>`, and helper thread t to CPU `<cpu>` + t, each modulo the CPUs online.
+Each thread owns `<chunks>` chunks, a chunk being `DEMAND_CHUNK_PAGES` (16) pages, in its own
+slice of one demand region (`register_demand_paged`) the process registers, thread t's slice the
+t-th. The layout places a thread's chunks in its slice. `packed`, the default, makes them
+consecutive, so memmgr's window grows along them and one fault backs several
+([memmgr Memory Pool § Demand faults](../../memmgr/docs/memory-pool.md#demand-faults)). `paired`
+places them in pairs with a chunk left out after each pair, a slice of 3 chunks per pair: the first
+of a pair has no backed neighbour and the second only the first's 16 pages below it, so each store
+is one fault that backs its own chunk, and the region never turns sparse. Once registered the
+process writes `r`, then serves one byte of stdin at a time:
 
 | Byte | Action | Answer |
 |---|---|---|

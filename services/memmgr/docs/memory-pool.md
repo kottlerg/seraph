@@ -781,13 +781,15 @@ run on the requester's record as a frame descriptor with its region id (`push_gr
 charges it again, derives the requester's copy of its cap, and builds the reply. One reply grants
 at most `GRANT_REPLY_PAGES`, 2^18 pages ([`ipc-interface.md`](ipc-interface.md) § Label 1), so the
 zero lasts about a second at the 1 GiB/s of a slow memory system, under the run limit below; no
-other thread waits on it. Four things keep a run that is not yet zero from leaving memmgr, and keep
-the zero off every other request's path:
+other memmgr thread waits on it, and only the end of its requester's teardown, should the
+requester die meanwhile, waits for it (below). Four things keep a run that is not yet zero from
+leaving memmgr, and keep the zero off every other request's path:
 
 - While the zero runs, the runs are on no frame list and in no pool, and memmgr's caps are the only
   ones to them: no request reaches them, whichever stripe it holds, and the requester's other
   requests, its faults and procmgr's `PROCESS_DIED` for it run meanwhile and wait on no part of
-  the zero.
+  the zero; only the reply that ends the requester's teardown waits for the zero to end, each call
+  before it answered `TEARDOWN_WAIT` (§ Reclamation).
 - The charge holds the room the grant was admitted to against every other admission, and keeps the
   node alive whatever teardown runs meanwhile: a budget node is freed only once nothing refers to
   it and nothing is charged to it. The runs count in the records' pages (`held_pages`) meanwhile,

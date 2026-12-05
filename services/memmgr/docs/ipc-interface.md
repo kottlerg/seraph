@@ -2313,15 +2313,21 @@ each case.
 
 memmgr serves on one receive thread per CPU, under one ledger lock and a per-process stripe lock
 ([`memory-pool.md`](memory-pool.md#concurrency) § Concurrency); calls for one process do not run
-at once, so there is no ordering hazard between concurrent callers of it. Within a single caller,
+at once, apart from a grant's zero, which holds neither lock and reaches no state another call
+reads ([`memory-pool.md`](memory-pool.md#concurrency) § Concurrency, A grant's zero), so there is
+no ordering hazard between concurrent callers of it. Within a single caller,
 the kernel guarantees that `REQUEST_MEMORY_CAPS` and `RELEASE_MEMORY_CAPS`
 execute in the order the caller issued them.
 
-`PROCESS_DIED` for process P MUST NOT race ahead of P's last
-`REQUEST_MEMORY_CAPS` reply: procmgr observes P's death (via the existing
-supervision path) only after the kernel has stopped all of P's threads,
-which in turn cannot occur while P is mid-IPC with memmgr. The
-reply-then-death ordering is therefore enforced by the kernel.
+A process can die while a call of its own is in flight: the kernel cancels a
+thread blocked on its reply when it stops the thread
+([Thread Lifecycle](../../../core/kernel/docs/thread-lifecycle-and-sleep.md)
+§ BlockedOnReply Edge — Symmetry Rules), so procmgr's `PROCESS_DIED` for P
+can arrive while memmgr still serves P's last `REQUEST_MEMORY_CAPS`, during
+its grant's zero (§ Label 1). That call's own section then finds P's record
+dying and returns the grant's runs to the pool, and the record's count of
+grants being zeroed holds P's teardown until it has (§ Label 4), so the
+`PROCESS_DIED` reply `0` still means every page of P is back.
 
 ---
 

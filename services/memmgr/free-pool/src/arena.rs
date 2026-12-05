@@ -178,7 +178,8 @@ impl RegionIds
     {
         if self.zeroing() < Self::ZEROING_MAX
         {
-            Some(Self(self.0 + (1 << Self::ZEROING_SHIFT)))
+            // Below `ZEROING_MAX`, the count's increment stays in its bits.
+            Some(Self(self.0.wrapping_add(1 << Self::ZEROING_SHIFT)))
         }
         else
         {
@@ -192,7 +193,8 @@ impl RegionIds
     {
         if self.zeroing() > 0
         {
-            Self(self.0 - (1 << Self::ZEROING_SHIFT))
+            // Above zero, the count's decrement stays in its bits.
+            Self(self.0.wrapping_sub(1 << Self::ZEROING_SHIFT))
         }
         else
         {

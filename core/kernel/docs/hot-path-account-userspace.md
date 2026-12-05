@@ -88,9 +88,9 @@ processes' pipes that start and end the window. `path=grant` adds the grant's ca
 operations, 25459 / 49024. memmgr sends each reply with its next receive and reads each request in
 place into one buffer
 ([memory-pool.md](../../../services/memmgr/docs/memory-pool.md) § Receive loop). memmgr selects
-the run by its size class in the same steps whatever runs the pool holds
-([memory-pool.md](../../../services/memmgr/docs/memory-pool.md) § Free-Pool Data Structure), so
-these rows do not follow the order of the boot's earlier frees.
+the run by one descent of its free pool's size tree, at most `2 * log2(P + 1)` deep for P free
+runs ([memory-pool.md](../../../services/memmgr/docs/memory-pool.md) § Free-Pool Data
+Structure), so these rows follow the depth of that tree, not how many free runs share a size.
 
 ### Shared-Memory Ring
 

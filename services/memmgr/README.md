@@ -87,8 +87,8 @@ Allocation Contract").
   `SHRINK_REGION` or `DISCARD_RANGE` for a demand-paged region) from a live
   process, return the named grant to the
   free pool so a per-unit-of-work retype loop holds a bounded footprint without
-  waiting for process death. Size-class selection (a freed run goes to the head of
-  its size class, where the next request of its size takes it rather than
+  waiting for process death. Best-fit selection (the next request of a freed
+  run's size takes a pooled run of that size, when there is one, rather than
   re-split a larger one) plus the merge of every run given back with its
   free neighbours bound this on both sides: the caller's pool footprint *and*
   memmgr's own per-run tracking-anchor (CSpace) footprint. A high-volume
@@ -203,9 +203,9 @@ The full memmgr IPC specification is in
   of chunks of the caller's own regions with copies of an object's pages, as write faults would
 - `MARK_CHECKPOINT(object_handle, account)` — mark an object sealed on the account as a
   checkpoint (procmgr-only)
-- `MARK_NO_LEND(badge)` — mark a process no-lend when it declares itself undebuggable, or is
-  restored from a checkpoint that declared it, so no chunk of it is lent to a committed draw
-  (procmgr-only)
+- `MARK_NO_LEND(badge, from) → done, resume` — mark a process no-lend when it declares itself
+  undebuggable, or is restored from a checkpoint that declared it, so no chunk of it is lent to a
+  committed draw, and unlend its lent chunks from `from`, a bounded walk a request (procmgr-only)
 - `MAKE_PRIVATE(badge, va, len) → reached` — give each page of a range of a process's attachments
   that maps its origin a copy of its own, for a debugger (procmgr-only)
 - `QUERY_RESIDENCY(badge, va, len) → stop, counts…` — count the pages of a range of a process's

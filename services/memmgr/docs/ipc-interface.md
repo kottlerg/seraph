@@ -1971,6 +1971,7 @@ Mark a process no-lend. Privilege: procmgr-only.
 |---|---|
 | label | 38 |
 | data[0] | The process's memmgr badge (from its `REGISTER_PROCESS` reply) |
+| data[1] | The address the walk of its lent chunks goes on from: 0 for the first request, then the reply's `data[1]` |
 
 procmgr sends it when the process declares itself undebuggable, before it removes the process's
 crash binding ([procmgr IPC Interface](../../procmgr/docs/ipc-interface.md) § Label 21:
@@ -1981,9 +1982,22 @@ draw, and each chunk of it lent already is lent no more, its pages leaving the l
 (`QUERY_POOL_STATUS` `data[30]`), so the restore of any of its chunks draws on the restore
 headroom and is never a lent chunk's restore, which memmgr declines with code 11 while the draw room
 is short, a decline only the crash service holds ([`memory-pool.md`](memory-pool.md#eviction)
-§ Eviction, Lent chunks). The mark stays with the record for its life; a repeat changes nothing.
+§ Eviction, Lent chunks). The mark stays with the record for its life.
 
-**Reply (success):** label 0, no words, no caps.
+The first request sets the mark, so no chunk is lent from then on. The walk of the chunks lent
+already goes in address order from `data[1]` and visits at most `NO_LEND_VISITS` regions and chunks
+with an entry in one request, so the request holds the ledger lock for a bounded walk however many
+regions the process has ([docs/limits.md](../../../docs/limits.md) § memmgr). A reply that is not
+done gives the address to ask again from; procmgr asks again until a reply is done, and only then
+removes the crash binding, since a chunk the walk has not reached is still lent. A repeat of a done
+walk unlends nothing more.
+
+**Reply (success):** label 0, no caps.
+
+| Field | Value |
+|---|---|
+| data[0] | 1 when the walk is done; 0 when it stopped at its bound |
+| data[1] | When not done, the address the next request goes on from |
 
 **Error codes:**
 
@@ -2253,10 +2267,11 @@ back on every reply, and delete it only when that reply cannot reach the caller.
 `cap[0]` and delete it on every path, `NODE_REGISTER_LIMIT` its `cap[1]`, and `MARK_CHECKPOINT` both
 of its caps. An attached cap therefore never outlives the call that carried it unless memmgr takes
 ownership of it, so no client can grow memmgr's `CSpace` by attaching caps. memmgr funds that growth
-from its own pool before every receive ([`memory-pool.md`](memory-pool.md#cspace-headroom) § CSpace
-headroom), so caps it kept would cost the pool a slot page per `CSPACE_SLOTS_PER_PAGE` of them
-rather than wedge its receive threads; `QUERY_POOL_STATUS` `data[19]` counts its used slots, which
-svctest's stray-cap flood reads around each case.
+from its own pool after every turn that can take a slot
+([`memory-pool.md`](memory-pool.md#cspace-headroom) § CSpace headroom), so caps it kept would cost
+the pool a slot page per `CSPACE_SLOTS_PER_PAGE` of them rather than wedge its receive threads;
+`QUERY_POOL_STATUS` `data[19]` counts its used slots, which svctest's stray-cap flood reads around
+each case.
 
 ---
 

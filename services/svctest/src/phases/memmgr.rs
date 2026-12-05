@@ -929,10 +929,10 @@ const DECLINE_NOT_VM: u64 = 1;
 /// Stray caps a case leaves in memmgr's `CSpace` when memmgr keeps those of
 /// either deletion path: far more than the slots memmgr's other work takes
 /// and gives back during a case, whose largest rise across a case the phase
-/// logs. memmgr funds its `CSpace` from its own pool before every receive,
-/// so such a leak does not wedge it; the phase reads it in memmgr's used
-/// slots instead, so the budget need only stand clear of that noise, and
-/// each case's calls, and the phase's time, scale with it.
+/// logs. memmgr funds its `CSpace` from its own pool after every turn that
+/// can take a slot, so such a leak does not wedge it; the phase reads it in
+/// memmgr's used slots instead, so the budget need only stand clear of that
+/// noise, and each case's calls, and the phase's time, scale with it.
 const STRAY_CAP_LEAK_BUDGET: usize = 1024;
 
 /// Used slots of memmgr's `CSpace` a case may leave above where it started:
@@ -1841,7 +1841,7 @@ fn scrub_child_main() -> !
 /// region of [`SCRUB_PAGES`] pages each with [`SCRUB_MARKER`] and exits
 /// holding both, so memmgr reclaims them when it dies. Once memmgr's free
 /// total is back, svctest draws [`SCRUB_DRAWS`] contiguous grants of the same
-/// size, which the pool's size-class fit takes from the runs the death
+/// size, which the pool's best fit takes from the runs the death
 /// returned, and reads a
 /// fresh demand region of [`SCRUB_DEMAND_PAGES`] pages.
 ///

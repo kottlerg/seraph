@@ -516,7 +516,7 @@ mod tests
         Node::Process(ProcessRecord {
             badge,
             frame_head: NODE_NULL,
-            region_head: NODE_NULL,
+            region_root: NODE_NULL,
             caps: NODE_NULL,
             region_ids: crate::arena::RegionIds::FIRST,
             budget: NODE_NULL,

@@ -136,7 +136,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             visits = visits.saturating_add(1);
             let found = self
                 .region_from(rec, at)
-                .filter(|(_, node)| node.region.va_base < end);
+                .filter(|(_, node)| node.region().va_base < end);
             let Some((reg, node)) = found
             else
             {
@@ -146,11 +146,15 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             };
             count.unregistered = count
                 .unregistered
-                .saturating_add(pages(at, node.region.va_base));
-            at = at.max(node.region.va_base);
+                .saturating_add(pages(at, node.region().va_base));
+            at = at.max(node.region().va_base);
             // The region holds `at` and ends above it: `region_from` returns
             // only a region that ends above the address it is given.
-            let stop = node.region.va_base.saturating_add(node.region.len).min(end);
+            let stop = node
+                .region()
+                .va_base
+                .saturating_add(node.region().len)
+                .min(end);
             let next = self.next_chunk_with_entry(reg, at);
             let Some(next) = next
             else
@@ -159,7 +163,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
                 at = stop;
                 continue;
             };
-            let (chunk_base, chunk_pages) = chunk_for(&node.region, next);
+            let (chunk_base, chunk_pages) = chunk_for(&node.region(), next);
             // The chunk holds `at`, or lies above it past chunks with no entry.
             let from = chunk_base.max(at).min(stop);
             count.unbacked = count.unbacked.saturating_add(pages(at, from));

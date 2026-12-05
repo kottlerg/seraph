@@ -61,6 +61,7 @@
 use core::cell::Cell;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use crate::aa;
 use crate::arena::{
     Arena, Attachment, Commitment, DeferredRun, DiskNode, DiskState, FrameDesc, GrantLink,
     HolderLink, LimitReg, MemObject, NO_REGION_ID, NODE_NULL, Node, NodeHandle, NodeIdx,
@@ -293,6 +294,24 @@ pub enum SwapError
     NoSwapSlot,
     /// The swap slot named holds no write in the state the step needs.
     NotWriting,
+}
+
+/// Regions and chunks with an entry one [`Ledger::mark_no_lend`] step visits at
+/// most: a tuning value that bounds a `MARK_NO_LEND` request's hold of the
+/// ledger lock to a walk of as many slots as a `QUERY_RESIDENCY` request's
+/// ([`crate::residency::RESIDENCY_VISITS`]). A process with more is unlent over
+/// several requests.
+pub const NO_LEND_VISITS: u32 = 64;
+
+/// Where a [`Ledger::mark_no_lend`] step left the walk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoLendStep
+{
+    /// Every chunk of the process is unlent.
+    Done,
+    /// The walk stopped at its bound; the next step goes on from this
+    /// address.
+    From(u64),
 }
 
 /// Chunks one harvest of a [`Ledger::sweep`] covers: as many as
@@ -1335,7 +1354,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         let record = Node::Process(ProcessRecord {
             badge,
             frame_head: NODE_NULL,
-            region_head: NODE_NULL,
+            region_root: NODE_NULL,
             caps,
             region_ids: RegionIds::FIRST,
             budget: node,
@@ -2214,12 +2233,13 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// memory object waits to retire ([`Self::retiring_object`]), so a batch
     /// begun with none waiting queues one object at most, which the caller
     /// retires whole before the next batch. Each step takes the head of a
-    /// list, so the record needs no cursor, in this order: a handle state it owns
+    /// list, or the lowest-based region of its region tree, so the record
+    /// needs no cursor, in this order: a handle state it owns
     /// ([`Self::drop_first_owned`]); a registration it made
     /// ([`Self::drop_first_limit`]), `release` taking each cap the two free;
     /// a frame of its frame list, taken back with its grant link; a leaf of
-    /// its first region's chunk table, cut from the top, or the region, freed
-    /// with its commitment once its table is empty
+    /// its first region's chunk table, cut from the top, or the region, taken
+    /// out of the tree and freed with its commitment once its table is empty
     /// ([`Self::cut_dying_region`]); and last the record, unindexed and
     /// freed with its caps slot, and its reference on its budget node
     /// dropped. Every run taken back is pooled or deferred as `quiescent`
@@ -2269,9 +2289,10 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
                 steps = steps.saturating_sub(1);
                 self.return_first_frame(rec, &r, &f, &mut checked);
             }
-            else if let Some(node) = self.region_node(r.region_head)
+            else if let Some(reg) = self.first_region(rec)
+                && self.region_node(reg).is_some()
             {
-                self.cut_dying_region(rec, &r, node, &mut steps, &left, &mut checked);
+                self.cut_dying_region(rec, &r, reg, &mut steps, &left, &mut checked);
             }
             else
             {
@@ -2316,8 +2337,8 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         );
     }
 
-    /// Steps of a teardown on the first region of the dying record `rec`,
-    /// `node`: cut leaves off its chunk table from the top ([`chunk::cut`]),
+    /// Steps of a teardown on the first region of the dying record `rec`, in
+    /// slot `reg`: cut leaves off its chunk table from the top ([`chunk::cut`]),
     /// each a step taken from `steps`, until `steps` or the cost `left` is
     /// spent, each chunk's runs and store taken back as [`retire_entry`]
     /// takes them and accounted as [`Self::settle`] accounts them; lower the
@@ -2331,15 +2352,19 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         &mut self,
         rec: NodeIdx,
         r: &ProcessRecord,
-        mut node: RegionNode,
+        reg: NodeIdx,
         steps: &mut u64,
         left: &Cell<u64>,
         quiescent: &mut impl FnMut(&FreeRun) -> bool,
     )
     {
-        let reg = r.region_head;
+        let Some(mut node) = self.region_node(reg)
+        else
+        {
+            return;
+        };
         let charged = r.budget;
-        let height = chunk::table_height(chunk_count(&node.region));
+        let height = chunk::table_height(chunk_count(&node.region()));
         let mut released = Released::default();
         let mut leaves: u64 = 0;
         let top = {
@@ -2376,9 +2401,9 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         }
         else
         {
-            node.region.len.min(top.saturating_mul(CHUNK_BYTES))
+            node.region().len.min(top.saturating_mul(CHUNK_BYTES))
         };
-        let cut = node.region.len.saturating_sub(len) / PAGE_SIZE;
+        let cut = node.region().len.saturating_sub(len) / PAGE_SIZE;
         if let Some(c) = commitment
         {
             let zero = self.uncommit_cut(charged, &c, cut, &released);
@@ -2402,19 +2427,17 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             {
                 *steps = steps.saturating_sub(1);
             }
-            let next = self.arena.get(reg).next;
-            self.set_record(
-                rec,
-                ProcessRecord {
-                    region_head: next,
-                    ..*r
-                },
-            );
+            if let Some(mut now) = self.record(rec)
+            {
+                now.region_root =
+                    aa::remove::<RegionNode, _>(&mut self.arena, now.region_root, reg);
+                self.set_record(rec, now);
+            }
             self.arena.free(reg);
         }
         else
         {
-            node.region.len = len;
+            node.set_len(len);
             self.arena.set_node(reg, Node::Region(node));
         }
     }
@@ -3583,7 +3606,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         Ok(idx)
     }
 
-    /// Put `region` first on the region list of `rec` with an empty chunk
+    /// Insert `region` into the region tree of `rec` with an empty chunk
     /// table and, when `commitment` is given, a slot of its own for it.
     /// Returns the region's slot and the record's budget node; charging it is
     /// the caller's.
@@ -3602,19 +3625,9 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         {
             return Err(RegionError::NoRecord);
         };
-        let mut cur = r.region_head;
-        while let Some(have) = self.region_node(cur)
+        if self.region_overlaps(r.region_root, region.va_base, region.len, NODE_NULL)
         {
-            if regions_overlap(
-                region.va_base,
-                region.len,
-                have.region.va_base,
-                have.region.len,
-            )
-            {
-                return Err(RegionError::Overlap);
-            }
-            cur = self.arena.get(cur).next;
+            return Err(RegionError::Overlap);
         }
         let slots = if commitment.is_some() { 2 } else { 1 };
         if self.arena.available() < slots
@@ -3629,18 +3642,14 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
                 .ok_or(RegionError::NoSlot)?,
             None => NODE_NULL,
         };
-        let node = RegionNode {
-            region,
-            table: NODE_NULL,
-            commit: commit_slot,
-        };
-        let Some(idx) = self.arena.alloc(Node::Region(node), r.region_head)
+        let node = RegionNode::new(region, NODE_NULL, commit_slot);
+        let Some(idx) = self.arena.alloc(Node::Region(node), NODE_NULL)
         else
         {
             self.arena.free(commit_slot);
             return Err(RegionError::NoSlot);
         };
-        r.region_head = idx;
+        r.region_root = aa::insert::<RegionNode, _>(&mut self.arena, r.region_root, idx);
         self.set_record(rec, r);
         Ok((idx, r.budget))
     }
@@ -3649,16 +3658,42 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     #[must_use]
     pub fn region_based(&self, rec: NodeIdx, va_base: u64) -> Option<(NodeIdx, RegionNode)>
     {
-        let mut cur = self.record(rec)?.region_head;
-        while let Some(have) = self.region_node(cur)
-        {
-            if have.region.va_base == va_base
-            {
-                return Some((cur, have));
-            }
-            cur = self.arena.get(cur).next;
-        }
-        None
+        let root = self.record(rec)?.region_root;
+        let reg = aa::find::<RegionNode, _>(&self.arena, root, va_base)?;
+        self.region_node(reg).map(|have| (reg, have))
+    }
+
+    /// The slot of the region of `rec` with the lowest base, `None` when it has
+    /// none.
+    #[must_use]
+    pub fn first_region(&self, rec: NodeIdx) -> Option<NodeIdx>
+    {
+        aa::first::<RegionNode, _>(&self.arena, self.record(rec)?.region_root)
+    }
+
+    /// The region node in slot `reg` when it is one of `rec`'s regions: the
+    /// one `rec`'s region tree holds at its base.
+    fn own_region(&self, rec: NodeIdx, reg: NodeIdx) -> Option<RegionNode>
+    {
+        let have = self.region_node(reg)?;
+        let (at, _) = self.region_based(rec, have.region().va_base)?;
+        (at == reg).then_some(have)
+    }
+
+    /// Whether `[va_base, va_base + len)` meets a region of the tree rooted at
+    /// `root` other than `except`. Regions do not overlap, so only two can:
+    /// the last one based at or below `va_base`, and the first one based
+    /// above it.
+    fn region_overlaps(&self, root: NodeIdx, va_base: u64, len: u64, except: NodeIdx) -> bool
+    {
+        let below = aa::at_or_below::<RegionNode, _>(&self.arena, root, va_base);
+        let above = aa::above::<RegionNode, _>(&self.arena, root, va_base);
+        [below, above].into_iter().flatten().any(|reg| {
+            reg != except
+                && self.region_node(reg).is_some_and(|have| {
+                    regions_overlap(va_base, len, have.region().va_base, have.region().len)
+                })
+        })
     }
 
     /// The committed region `reg` of `rec` with its commitment, or why it is
@@ -3669,23 +3704,15 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         reg: NodeIdx,
     ) -> Result<(RegionNode, Commitment), ResizeError>
     {
-        let mut cur = self.record(rec).ok_or(ResizeError::NoRegion)?.region_head;
-        while let Some(have) = self.region_node(cur)
+        let have = self.own_region(rec, reg).ok_or(ResizeError::NoRegion)?;
+        let c = self
+            .commit_at(have.commit)
+            .ok_or(ResizeError::NotCommitted)?;
+        if c.source.is_some()
         {
-            if cur == reg
-            {
-                let c = self
-                    .commit_at(have.commit)
-                    .ok_or(ResizeError::NotCommitted)?;
-                if c.source.is_some()
-                {
-                    return Err(ResizeError::Attached);
-                }
-                return Ok((have, c));
-            }
-            cur = self.arena.get(cur).next;
+            return Err(ResizeError::Attached);
         }
-        Err(ResizeError::NoRegion)
+        Ok((have, c))
     }
 
     /// Grow the committed region `reg` of `rec` to `new_len` bytes in place,
@@ -3710,8 +3737,8 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     ) -> Result<(), ResizeError>
     {
         let (mut node, c) = self.committed_region(rec, reg)?;
-        let old_len = node.region.len;
-        let base = node.region.va_base;
+        let old_len = node.region().len;
+        let base = node.region().va_base;
         if !new_len.is_multiple_of(PAGE_SIZE)
             || new_len < old_len
             || base.checked_add(new_len).is_none()
@@ -3727,30 +3754,26 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             new_len.saturating_sub(old_len),
         );
         let r = self.record(rec).ok_or(ResizeError::NoRegion)?;
-        let mut cur = r.region_head;
-        while let Some(have) = self.region_node(cur)
+        if self.region_overlaps(r.region_root, grown.0, grown.1, reg)
         {
-            if cur != reg && regions_overlap(grown.0, grown.1, have.region.va_base, have.region.len)
-            {
-                return Err(ResizeError::Overlap);
-            }
-            cur = self.arena.get(cur).next;
+            return Err(ResizeError::Overlap);
         }
         let new_region = DemandRegion {
             len: new_len,
-            ..node.region
+            ..node.region()
         };
+        let old_height = chunk::table_height(chunk_count(&node.region()));
         if !chunk::raise(
             &mut self.arena,
             &mut node.table,
-            chunk::table_height(chunk_count(&node.region)),
+            old_height,
             chunk::table_height(chunk_count(&new_region)),
         )
         {
             return Err(ResizeError::NoSlot);
         }
         let need = commit::regrow_need(old_len, c.high_len, new_len);
-        node.region = new_region;
+        node.set_len(new_len);
         self.arena.set_node(reg, Node::Region(node));
         self.set_commitment(
             reg,
@@ -3794,7 +3817,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     ) -> Result<(), ResizeError>
     {
         let (mut node, c) = self.committed_region(rec, reg)?;
-        let old_len = node.region.len;
+        let old_len = node.region().len;
         if new_len == 0 || !new_len.is_multiple_of(PAGE_SIZE) || new_len > old_len
         {
             return Err(ResizeError::Length);
@@ -3805,14 +3828,14 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         }
         let new_region = DemandRegion {
             len: new_len,
-            ..node.region
+            ..node.region()
         };
         let keep = chunk_count(&new_region);
         // A chunk the new top cuts stays whole: it may hold no page past it.
         let in_chunk = new_len % crate::CHUNK_BYTES / PAGE_SIZE;
         if in_chunk != 0
         {
-            let base = node.region.va_base.saturating_add(new_len);
+            let base = node.region().va_base.saturating_add(new_len);
             let past = u32::try_from(in_chunk).map_or(0, |p| {
                 self.chunk_at(reg, base)
                     .backed()
@@ -3825,7 +3848,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             }
         }
         let charged = self.record(rec).ok_or(ResizeError::NoRegion)?.budget;
-        let height = chunk::table_height(chunk_count(&node.region));
+        let height = chunk::table_height(chunk_count(&node.region()));
         let mut released = Released::default();
         {
             let Self {
@@ -3860,7 +3883,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             .saturating_sub(released.run_pages.saturating_add(released.swapped));
         let unpromised = cut.pages.saturating_sub(released.run_pages);
         let meta = cut.meta.min(c.meta_left);
-        node.region = new_region;
+        node.set_len(new_len);
         self.arena.set_node(reg, Node::Region(node));
         self.set_commitment(
             reg,
@@ -4153,23 +4176,19 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     #[must_use]
     pub fn region_for(&self, rec: NodeIdx, va: u64) -> Option<(NodeIdx, DemandRegion)>
     {
-        let mut cur = self.record(rec)?.region_head;
-        while let Some(have) = self.region_node(cur)
-        {
-            if region_contains(have.region.va_base, have.region.len, va)
-            {
-                return Some((cur, have.region));
-            }
-            cur = self.arena.get(cur).next;
-        }
-        None
+        let root = self.record(rec)?.region_root;
+        // Regions do not overlap, so only the last one based at or below `va`
+        // can hold it.
+        let reg = aa::at_or_below::<RegionNode, _>(&self.arena, root, va)?;
+        let region = self.region_node(reg)?.region();
+        region_contains(region.va_base, region.len, va).then_some((reg, region))
     }
 
     /// The region in slot `reg`, or `None` when the slot holds no region.
     #[must_use]
     pub fn region(&self, reg: NodeIdx) -> Option<DemandRegion>
     {
-        self.region_node(reg).map(|node| node.region)
+        self.region_node(reg).map(|node| node.region())
     }
 
     /// The slot of the region of `rec` exactly matching `[va_base, va_base +
@@ -4177,16 +4196,9 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     #[must_use]
     pub fn region_exact(&self, rec: NodeIdx, va_base: u64, len: u64) -> Option<NodeIdx>
     {
-        let mut cur = self.record(rec)?.region_head;
-        while let Some(have) = self.region_node(cur)
-        {
-            if have.region.va_base == va_base && have.region.len == len
-            {
-                return Some(cur);
-            }
-            cur = self.arena.get(cur).next;
-        }
-        None
+        self.region_based(rec, va_base)
+            .filter(|(_, have)| have.region().len == len)
+            .map(|(reg, _)| reg)
     }
 
     /// The entry of the chunk of region `reg` holding `page_base`, which lies
@@ -4200,8 +4212,8 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             chunk::entry(
                 &self.arena,
                 node.table,
-                chunk::table_height(chunk_count(&node.region)),
-                chunk_index(&node.region, page_base),
+                chunk::table_height(chunk_count(&node.region())),
+                chunk_index(&node.region(), page_base),
             )
         })
     }
@@ -4219,11 +4231,11 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         let (i, _) = chunk::next_entry(
             &self.arena,
             node.table,
-            chunk::table_height(chunk_count(&node.region)),
-            chunk_index(&node.region, va),
+            chunk::table_height(chunk_count(&node.region())),
+            chunk_index(&node.region(), va),
         )?;
         Some(
-            node.region
+            node.region()
                 .va_base
                 .saturating_add(i.saturating_mul(CHUNK_BYTES)),
         )
@@ -4251,8 +4263,8 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         chunk::set_entry(
             &mut self.arena,
             &mut table,
-            chunk::table_height(chunk_count(&node.region)),
-            chunk_index(&node.region, page_base),
+            chunk::table_height(chunk_count(&node.region())),
+            chunk_index(&node.region(), page_base),
             entry.sweep(accessed),
         );
         true
@@ -4269,8 +4281,8 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             chunk::missing_slots(
                 &self.arena,
                 node.table,
-                chunk::table_height(chunk_count(&node.region)),
-                chunk_index(&node.region, page_base),
+                chunk::table_height(chunk_count(&node.region())),
+                chunk_index(&node.region(), page_base),
             )
         });
         path.saturating_add(1)
@@ -4349,7 +4361,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     {
         let charged = self.record(rec).ok_or(BackError::NoRecord)?.budget;
         let mut node = self.region_node(reg).ok_or(BackError::NoRegion)?;
-        let region = node.region;
+        let region = node.region();
         let end = u64::from(frame.page_count)
             .checked_mul(PAGE_SIZE)
             .and_then(|bytes| frame.va.checked_add(bytes))
@@ -4425,8 +4437,8 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         {
             return;
         };
-        let height = chunk::table_height(chunk_count(&node.region));
-        let index = chunk_index(&node.region, va);
+        let height = chunk::table_height(chunk_count(&node.region()));
+        let index = chunk_index(&node.region(), va);
         let entry = chunk::entry(&self.arena, node.table, height, index);
         let unpinned = entry.unpin();
         if unpinned == entry
@@ -4487,7 +4499,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         const PAGES: u64 = DEMAND_CHUNK_PAGES as u64;
         let charged = self.record(rec).ok_or(Escalate::Path)?.budget;
         let mut node = self.region_node(reg).ok_or(Escalate::Path)?;
-        let region = node.region;
+        let region = node.region();
         if node.commit != NODE_NULL || !region_contains(region.va_base, region.len, page_base)
         {
             return Err(Escalate::Path);
@@ -4585,8 +4597,8 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         {
             return;
         };
-        let height = chunk::table_height(chunk_count(&node.region));
-        let index = chunk_index(&node.region, va);
+        let height = chunk::table_height(chunk_count(&node.region()));
+        let index = chunk_index(&node.region(), va);
         let entry = chunk::entry(&self.arena, node.table, height, index);
         let unpinned = entry.unpin();
         // SAFETY: the caller's contract makes the region node and the chunk
@@ -4634,7 +4646,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     {
         let charged = self.record(rec).ok_or(BackError::NoRecord)?.budget;
         let mut node = self.region_node(reg).ok_or(BackError::NoRegion)?;
-        let region = node.region;
+        let region = node.region();
         if frame.va < region.va_base || frame.va >= region.va_base.saturating_add(region.len)
         {
             return Err(BackError::Outside);
@@ -4706,7 +4718,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         let budget = self.record(rec)?.budget;
         let commitment = self.commit_at(node.commit);
         (commitment.is_none_or(|c| c.source.is_none())
-            && node.region.evict == Evict::Allowed
+            && node.region().evict == Evict::Allowed
             && budget::node(&self.arena, budget).is_some_and(|b| !b.reserve()))
         .then_some((budget, Commit::of(commitment)))
     }
@@ -4854,37 +4866,48 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// frame of their own leaving [`Self::lent_pages`], so they count again
     /// in the headroom the committed draws leave and their restores draw on
     /// the restore headroom (`services/memmgr/docs/memory-pool.md` § Eviction,
-    /// Lent chunks). The walk visits the chunks of its regions that have an
-    /// entry, once: a record marked already has none lent. Returns `false`,
-    /// changing nothing, when `rec` holds no record.
-    pub fn mark_no_lend(&mut self, rec: NodeIdx) -> bool
+    /// Lent chunks). The mark is set at once; the walk of the chunks of its
+    /// regions that have an entry starts at `from` and visits at most
+    /// [`NO_LEND_VISITS`] regions and such chunks, so one step holds the
+    /// ledger lock for a bounded walk, and the caller asks again from where a
+    /// step stopped until one is done. A chunk the walk passed stays unlent,
+    /// since no lend starts once the mark is set; one it has not reached yet
+    /// stays lent until it does. Returns `None`, changing nothing, when `rec`
+    /// holds no record.
+    pub fn mark_no_lend(&mut self, rec: NodeIdx, from: u64) -> Option<NoLendStep>
     {
-        let Some(mut r) = self.record(rec)
-        else
+        let mut r = self.record(rec)?;
+        if !r.region_ids.no_lend()
         {
-            return false;
-        };
-        if r.region_ids.no_lend()
-        {
-            // No chunk of it has been lent since it was marked.
-            return true;
+            r.region_ids = r.region_ids.marked();
+            self.set_record(rec, r);
         }
-        r.region_ids = r.region_ids.marked();
-        self.set_record(rec, r);
-        let mut reg = r.region_head;
-        while let Some(node) = self.region_node(reg)
+        let mut visits = 0u32;
+        let mut va = from;
+        while let Some((reg, node)) = self.region_from(rec, va)
         {
-            let end = node.region.va_base.saturating_add(node.region.len);
-            let mut va = node.region.va_base;
+            let region = node.region();
+            va = va.max(region.va_base);
+            if visits >= NO_LEND_VISITS
+            {
+                return Some(NoLendStep::From(va));
+            }
+            visits = visits.saturating_add(1);
+            let end = region.va_base.saturating_add(region.len);
             while va < end
                 && let Some(base) = self.next_chunk_with_entry(reg, va)
             {
+                if visits >= NO_LEND_VISITS
+                {
+                    return Some(NoLendStep::From(base));
+                }
+                visits = visits.saturating_add(1);
                 self.unlend_chunk(rec, reg, base);
                 va = base.saturating_add(CHUNK_BYTES);
             }
-            reg = self.arena.get(reg).next;
+            va = end;
         }
-        true
+        Some(NoLendStep::Done)
     }
 
     /// Make the chunk of region `reg` of `rec` at `base` lent no more
@@ -4958,23 +4981,13 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         page_base: u64,
     ) -> Result<(RegionNode, u32, u64, ChunkEntry), SwapError>
     {
-        let r = self.record(rec).ok_or(SwapError::NoRegion)?;
-        let mut cur = r.region_head;
-        while cur != reg
-        {
-            if self.region_node(cur).is_none()
-            {
-                return Err(SwapError::NoRegion);
-            }
-            cur = self.arena.get(cur).next;
-        }
-        let node = self.region_node(reg).ok_or(SwapError::NoRegion)?;
-        if !region_contains(node.region.va_base, node.region.len, page_base)
+        let node = self.own_region(rec, reg).ok_or(SwapError::NoRegion)?;
+        if !region_contains(node.region().va_base, node.region().len, page_base)
         {
             return Err(SwapError::NoRegion);
         }
-        let height = chunk::table_height(chunk_count(&node.region));
-        let index = chunk_index(&node.region, page_base);
+        let height = chunk::table_height(chunk_count(&node.region()));
+        let index = chunk_index(&node.region(), page_base);
         Ok((
             node,
             height,
@@ -5324,7 +5337,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     {
         let (node, height, index, entry) = self.swap_chunk(rec, reg, page_base)?;
         entry.begin_restore(NODE_NULL).map_err(SwapError::Chunk)?;
-        let (chunk_base, _) = chunk_for(&node.region, page_base);
+        let (chunk_base, _) = chunk_for(&node.region(), page_base);
         // The runs back the chunk's pages exactly when backing an empty chunk
         // with each in turn accepts every one and yields the chunk's mask.
         let mut cover = ChunkEntry::UNBACKED;
@@ -5543,17 +5556,17 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
                 };
                 continue;
             };
-            let height = chunk::table_height(chunk_count(&node.region));
+            let height = chunk::table_height(chunk_count(&node.region()));
             let chunk_va = |i: u64| {
-                node.region
+                node.region()
                     .va_base
                     .saturating_add(i.saturating_mul(CHUNK_BYTES))
             };
-            let mut index = chunk_index(&node.region, hand.va.max(node.region.va_base));
-            hand.va = node.region.va_base.saturating_add(node.region.len);
+            let mut index = chunk_index(&node.region(), hand.va.max(node.region().va_base));
+            hand.va = node.region().va_base.saturating_add(node.region().len);
             while left > 0
                 && let Some((i, entry)) = chunk::next_entry(&self.arena, node.table, height, index)
-                && i < chunk_count(&node.region)
+                && i < chunk_count(&node.region())
             {
                 left = left.saturating_sub(1);
                 index = i.saturating_add(1);
@@ -5607,7 +5620,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         entry
             .begin_write(NODE_NULL, tag)
             .map_err(SwapError::Chunk)?;
-        let (chunk_base, _) = chunk_for(&node.region, page_base);
+        let (chunk_base, _) = chunk_for(&node.region(), page_base);
         let disk = DiskNode {
             rec,
             reg,
@@ -6042,9 +6055,9 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         va: u64,
     ) -> u64
     {
-        let region_end = node.region.va_base.saturating_add(node.region.len);
-        let height = chunk::table_height(chunk_count(&node.region));
-        let from = chunk_index(&node.region, va.max(node.region.va_base));
+        let region_end = node.region().va_base.saturating_add(node.region().len);
+        let height = chunk::table_height(chunk_count(&node.region()));
+        let from = chunk_index(&node.region(), va.max(node.region().va_base));
         let first = if self.evictable(rec, reg)
         {
             chunk::next_entry(&self.arena, node.table, height, from)
@@ -6060,9 +6073,9 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         };
         let span_end = first
             .saturating_add(SWEEP_SPAN_CHUNKS)
-            .min(chunk_count(&node.region));
+            .min(chunk_count(&node.region()));
         let chunk_va = |i: u64| {
-            node.region
+            node.region()
                 .va_base
                 .saturating_add(i.saturating_mul(CHUNK_BYTES))
         };
@@ -6265,21 +6278,20 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     #[must_use]
     pub fn region_from(&self, rec: NodeIdx, va: u64) -> Option<(NodeIdx, RegionNode)>
     {
-        let mut best: Option<(NodeIdx, RegionNode)> = None;
-        let mut cur = self.record(rec)?.region_head;
-        while let Some(have) = self.region_node(cur)
+        let root = self.record(rec)?.region_root;
+        // Regions do not overlap, so only the last one based at or below `va`
+        // can hold it; else the first one based above it is the answer.
+        if let Some(reg) = aa::at_or_below::<RegionNode, _>(&self.arena, root, va)
+            && let Some(have) = self.region_node(reg)
+            && have.region().va_base.saturating_add(have.region().len) > va
         {
-            let end = have.region.va_base.saturating_add(have.region.len);
-            if end > va && best.is_none_or(|(_, b)| have.region.va_base < b.region.va_base)
-            {
-                best = Some((cur, have));
-            }
-            cur = self.arena.get(cur).next;
+            return Some((reg, have));
         }
-        best
+        let reg = aa::above::<RegionNode, _>(&self.arena, root, va)?;
+        self.region_node(reg).map(|have| (reg, have))
     }
 
-    /// Unlink the region in slot `reg` from `rec`'s region list and free its
+    /// Take the region in slot `reg` out of `rec`'s region tree and free its
     /// slot and its chunk table, taking each run of the table back, pooled or
     /// deferred as `quiescent` decides. memmgr unmaps the region first, so the
     /// region's own mappings do not keep a run deferred. Returns the region,
@@ -6292,30 +6304,12 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     ) -> Option<DemandRegion>
     {
         let mut r = self.record(rec)?;
-        let mut prev = NODE_NULL;
-        let mut cur = r.region_head;
-        while let Some(have) = self.region_node(cur)
-        {
-            let next = self.arena.get(cur).next;
-            if cur == reg
-            {
-                if prev == NODE_NULL
-                {
-                    r.region_head = next;
-                    self.set_record(rec, r);
-                }
-                else
-                {
-                    self.arena.set_next(prev, next);
-                }
-                self.release_region(&have, rec, r.budget, quiescent);
-                self.arena.free(cur);
-                return Some(have.region);
-            }
-            prev = cur;
-            cur = next;
-        }
-        None
+        let have = self.own_region(rec, reg)?;
+        r.region_root = aa::remove::<RegionNode, _>(&mut self.arena, r.region_root, reg);
+        self.set_record(rec, r);
+        self.release_region(&have, rec, r.budget, quiescent);
+        self.arena.free(reg);
+        Some(have.region())
     }
 
     /// Free every node of the chunk table of the region `node` of the record
@@ -6366,7 +6360,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             // runs or in the store, are at most its own. `promised` held every
             // page that held no run, the evicted ones among them, whose charge
             // went with them.
-            let pages = node.region.len / PAGE_SIZE;
+            let pages = node.region().len / PAGE_SIZE;
             let unbacked =
                 pages.saturating_sub(released.run_pages.saturating_add(released.swapped));
             let held = unbacked.saturating_add(c.pt_left);
@@ -6811,6 +6805,26 @@ mod tests
             region_id: NO_REGION_ID,
             charge: NODE_NULL,
         }
+    }
+
+    /// Mark `rec` no-lend with the steps procmgr asks for, each from where the
+    /// last stopped, checking that each step moves the walk on. Returns the
+    /// steps taken.
+    fn mark_no_lend_all<S: SlotStore, W: WordStore>(l: &mut Ledger<S, W>, rec: NodeIdx) -> usize
+    {
+        let mut from = 0;
+        let mut steps = 1;
+        while let Some(NoLendStep::From(at)) = l.mark_no_lend(rec, from)
+        {
+            assert!(
+                at > from || (steps == 1 && at >= from),
+                "a step moved the walk back"
+            );
+            from = at;
+            steps += 1;
+        }
+        assert!(l.no_lend(rec));
+        steps
     }
 
     fn region(va_base: u64, len: u64) -> DemandRegion
@@ -7703,10 +7717,10 @@ mod tests
             n += 1;
             cur = l.arena.get(cur).next;
         }
-        cur = r.region_head;
+        cur = l.first_region(rec).unwrap_or(NODE_NULL);
         while let Some(node) = l.region_node(cur)
         {
-            let height = chunk::table_height(chunk_count(&node.region));
+            let height = chunk::table_height(chunk_count(&node.region()));
             let (mut leaves, mut from) = (0, 0);
             while let Some((i, _)) = chunk::next_entry(&l.arena, node.table, height, from)
             {
@@ -7714,7 +7728,8 @@ mod tests
                 from = i + 1;
             }
             n += u64::max(leaves, 1);
-            cur = l.arena.get(cur).next;
+            cur = crate::aa::after::<RegionNode, _>(&l.arena, r.region_root, cur)
+                .unwrap_or(NODE_NULL);
         }
         n
     }
@@ -7735,18 +7750,19 @@ mod tests
         }
         let r = w.l.record(w.victim).unwrap();
         assert!(r.region_ids.dying());
-        let mut cur = r.region_head;
+        let mut cur = w.l.first_region(w.victim).unwrap_or(NODE_NULL);
         while let Some(node) = w.l.region_node(cur)
         {
-            assert_eq!(node.region.len % PAGE_SIZE, 0);
-            assert!(node.region.len > 0 || node.table == NODE_NULL);
-            let height = chunk::table_height(chunk_count(&node.region));
-            let past = node.region.len.div_ceil(CHUNK);
+            assert_eq!(node.region().len % PAGE_SIZE, 0);
+            assert!(node.region().len > 0 || node.table == NODE_NULL);
+            let height = chunk::table_height(chunk_count(&node.region()));
+            let past = node.region().len.div_ceil(CHUNK);
             assert_eq!(
                 chunk::next_entry(&w.l.arena, node.table, height, past),
                 None
             );
-            cur = w.l.arena.get(cur).next;
+            cur = crate::aa::after::<RegionNode, _>(&w.l.arena, r.region_root, cur)
+                .unwrap_or(NODE_NULL);
         }
     }
 
@@ -7993,7 +8009,9 @@ mod tests
         let first = l
             .push_grant(rec, 1, 1, 0x1000, UNMAPPED, NODE_NULL)
             .unwrap();
-        assert!(l.mark_no_lend(rec));
+        assert_eq!(l.mark_no_lend(rec, 0), Some(NoLendStep::Done));
+        // A second mark finds it marked and its walk unlends nothing more.
+        assert_eq!(l.mark_no_lend(rec, 0), Some(NoLendStep::Done));
         let second = l
             .push_grant(rec, 1, 1, 0x1000, UNMAPPED, NODE_NULL)
             .unwrap();
@@ -8500,6 +8518,134 @@ mod tests
             .unwrap();
         assert_eq!(a.chunk_at(reg, va + CHUNK), ChunkEntry::UNBACKED);
         assert_eq!(pool_pages(&a), total);
+    }
+
+    /// Every region slot of `rec` in order, with its slot's `next` link and
+    /// its node's left child and level: the region tree's shape.
+    fn region_tree_links(
+        l: &Ledger<VecStore, VecWords>,
+        rec: NodeIdx,
+    ) -> Vec<(NodeIdx, NodeIdx, NodeIdx, u64)>
+    {
+        let root = l.record(rec).unwrap().region_root;
+        let mut links = Vec::new();
+        let mut cur = l.first_region(rec);
+        while let Some(reg) = cur
+        {
+            let (node, left, _) = aa::read::<RegionNode, _>(&l.arena, reg).unwrap();
+            links.push((reg, l.arena.get(reg).next, left, aa::AaNode::level(&node)));
+            cur = aa::after::<RegionNode, _>(&l.arena, root, reg);
+        }
+        links
+    }
+
+    /// Regions registered out of order, with gaps, against a list of them:
+    /// the region holding an address, the first ending above it, the one based
+    /// at an address and an exact match agree with a scan of the list, and an
+    /// overlapping registration or growth is refused.
+    #[test]
+    fn region_lookups_match_a_scan_of_the_regions()
+    {
+        let mut l = roomy_ledger(4096);
+        let rec = l.insert_process(1, NodeSpec::TOP).unwrap();
+        let mut have = Vec::new();
+        for k in [7u64, 2, 11, 5, 0, 9, 3, 13, 1]
+        {
+            let (base, len) = (BASE + k * 2 * CHUNK, CHUNK + k * PAGE_SIZE);
+            let reg = l
+                .add_region(rec, region(base, len), Commit::Uncommitted)
+                .unwrap();
+            have.push((base, len, reg));
+        }
+        for probe in (BASE - CHUNK..BASE + 30 * CHUNK).step_by(usize::try_from(PAGE_SIZE).unwrap())
+        {
+            let holds = have
+                .iter()
+                .find(|&&(b, n, _)| b <= probe && probe < b + n)
+                .map(|&(_, _, r)| r);
+            assert_eq!(l.region_for(rec, probe).map(|(r, _)| r), holds);
+            let from = have
+                .iter()
+                .filter(|&&(b, n, _)| b + n > probe)
+                .min_by_key(|&&(b, _, _)| b)
+                .map(|&(_, _, r)| r);
+            assert_eq!(l.region_from(rec, probe).map(|(r, _)| r), from);
+            let based = have
+                .iter()
+                .find(|&&(b, _, _)| b == probe)
+                .map(|&(_, _, r)| r);
+            assert_eq!(l.region_based(rec, probe).map(|(r, _)| r), based);
+        }
+        for &(base, len, reg) in &have
+        {
+            assert_eq!(l.region_exact(rec, base, len), Some(reg));
+            assert_eq!(l.region_exact(rec, base, len + PAGE_SIZE), None);
+            // Each gap is a chunk at least, so a region a page into the next
+            // one's base, or spanning a gap and a neighbour, overlaps.
+            assert_eq!(
+                l.add_region(
+                    rec,
+                    region(base + len - PAGE_SIZE, CHUNK),
+                    Commit::Uncommitted
+                ),
+                Err(RegionError::Overlap)
+            );
+            assert_eq!(
+                l.add_region(
+                    rec,
+                    region(base - CHUNK, CHUNK + PAGE_SIZE),
+                    Commit::Uncommitted
+                ),
+                Err(RegionError::Overlap)
+            );
+        }
+        // A region at each one's end fits, and the tree then holds them all.
+        for &(base, len, _) in &have
+        {
+            l.add_region(rec, region(base + len, PAGE_SIZE), Commit::Uncommitted)
+                .unwrap();
+        }
+        assert_eq!(region_tree_links(&l, rec).len(), 2 * have.len());
+    }
+
+    // The invariant the shared fault relies on: it holds the ledger lock
+    // shared and writes its region node back with a new chunk-table root, so
+    // the write must leave the region tree's links and levels as it read
+    // them, which no one changes under a shared hold.
+    #[test]
+    fn a_shared_fault_leaves_the_region_tree_as_it_was()
+    {
+        let (mut l, rec, reg, cache, mut slots) = shared_fault_ledger(4);
+        for k in 1..=20
+        {
+            l.add_region(rec, region(k * PAGE_SIZE, PAGE_SIZE), Commit::Uncommitted)
+                .unwrap();
+            l.add_region(
+                rec,
+                region(BASE + (64 + k) * CHUNK, CHUNK),
+                Commit::Uncommitted,
+            )
+            .unwrap();
+        }
+        let before = region_tree_links(&l, rec);
+        assert_eq!(before.len(), 41);
+        assert!(
+            before
+                .iter()
+                .any(|&(at, _, _, level)| at == reg && level > 1)
+        );
+        for c in 0..2
+        {
+            let va = BASE + c * CHUNK;
+            // SAFETY: one thread, which owns the caches, reaches the ledger.
+            unsafe { l.fault_shared(rec, reg, va, cache, &mut slots, 0) }.unwrap();
+            assert_ne!(l.region_node(reg).unwrap().table, NODE_NULL);
+            assert_eq!(region_tree_links(&l, rec), before);
+            // SAFETY: as above.
+            unsafe { l.unpin_shared(rec, reg, va) };
+            assert_eq!(region_tree_links(&l, rec), before);
+            assert_eq!(l.region_for(rec, va).map(|(at, _)| at), Some(reg));
+        }
     }
 
     #[test]
@@ -9026,7 +9172,7 @@ mod tests
         chunk::set_entry(
             &mut l.arena,
             &mut table,
-            chunk::table_height(chunk_count(&node.region)),
+            chunk::table_height(chunk_count(&node.region())),
             63,
             aged,
         );
@@ -9306,17 +9452,17 @@ mod tests
                 pages += u64::from(f.page_count);
                 cur = l.arena.get(cur).next;
             }
-            let mut reg = r.region_head;
+            let mut reg = l.first_region(idx).unwrap_or(NODE_NULL);
             while let Some(have) = l.region_node(reg)
             {
                 // A committed region is charged its length and reservation,
                 // its runs within them.
                 pages += match l.commit_at(have.commit)
                 {
-                    Some(c) => have.region.len / PAGE_SIZE + c.pt_left,
+                    Some(c) => have.region().len / PAGE_SIZE + c.pt_left,
                     None => run_pages(l, &have) + swapped_in(l, &have),
                 };
-                reg = l.arena.get(reg).next;
+                reg = aa::after::<RegionNode, _>(&l.arena, r.region_root, reg).unwrap_or(NODE_NULL);
             }
         }
         pages
@@ -9326,8 +9472,8 @@ mod tests
     fn run_pages(l: &Ledger<VecStore, VecWords>, have: &RegionNode) -> u64
     {
         let mut pages = 0;
-        let height = chunk::table_height(chunk_count(&have.region));
-        for c in 0..chunk_count(&have.region)
+        let height = chunk::table_height(chunk_count(&have.region()));
+        for c in 0..chunk_count(&have.region())
         {
             let mut run = chunk::entry(&l.arena, have.table, height, c).runs();
             while let Node::Frame(f) = l.arena.get(run).node
@@ -9344,8 +9490,8 @@ mod tests
     /// write ends, whose runs [`run_pages`] counts.
     fn swapped_in(l: &Ledger<VecStore, VecWords>, have: &RegionNode) -> u64
     {
-        let height = chunk::table_height(chunk_count(&have.region));
-        (0..chunk_count(&have.region))
+        let height = chunk::table_height(chunk_count(&have.region()));
+        (0..chunk_count(&have.region()))
             .map(|c| chunk::entry(&l.arena, have.table, height, c))
             .filter(|e| e.is_evicted() && e.runs() == NODE_NULL)
             .map(|e| u64::from(e.backed().count_ones()))
@@ -9355,8 +9501,8 @@ mod tests
     /// The part of [`swapped_in`] in lent chunks ([`ChunkEntry::is_lent`]).
     fn lent_in(l: &Ledger<VecStore, VecWords>, have: &RegionNode) -> u64
     {
-        let height = chunk::table_height(chunk_count(&have.region));
-        (0..chunk_count(&have.region))
+        let height = chunk::table_height(chunk_count(&have.region()));
+        (0..chunk_count(&have.region()))
             .map(|c| chunk::entry(&l.arena, have.table, height, c))
             .filter(|e| e.is_evicted() && e.runs() == NODE_NULL && e.is_lent())
             .map(|e| u64::from(e.backed().count_ones()))
@@ -9366,8 +9512,8 @@ mod tests
     /// The raw chunks of the region `have` waiting for a swap slot.
     fn raw_in(l: &Ledger<VecStore, VecWords>, have: &RegionNode) -> u64
     {
-        let height = chunk::table_height(chunk_count(&have.region));
-        let raw = (0..chunk_count(&have.region))
+        let height = chunk::table_height(chunk_count(&have.region()));
+        let raw = (0..chunk_count(&have.region()))
             .filter(|c| chunk::entry(&l.arena, have.table, height, *c).state() == ChunkState::Raw)
             .count();
         u64::try_from(raw).unwrap()
@@ -9391,7 +9537,7 @@ mod tests
                         share: Share::Shared,
                         ..
                     }) => 0,
-                    _ => have.region.len / PAGE_SIZE - run_pages(l, &have),
+                    _ => have.region().len / PAGE_SIZE - run_pages(l, &have),
                 };
                 pages += data + c.pt_left + c.meta_left;
             }
@@ -9653,12 +9799,12 @@ mod tests
                 {
                     continue;
                 }
-                let mut reg = r.region_head;
+                let mut reg = l.first_region(idx).unwrap_or(NODE_NULL);
                 while let Some(have) = l.region_node(reg)
                 {
                     if let Some((_, commit)) = l.resident_class(idx, &have)
                     {
-                        let height = chunk::table_height(chunk_count(&have.region));
+                        let height = chunk::table_height(chunk_count(&have.region()));
                         let mut pages = 0;
                         let mut from = 0;
                         while let Some((i, e)) =
@@ -9673,7 +9819,8 @@ mod tests
                             Commit::Uncommitted => want.0 += pages,
                         }
                     }
-                    reg = l.arena.get(reg).next;
+                    reg = aa::after::<RegionNode, _>(&l.arena, r.region_root, reg)
+                        .unwrap_or(NODE_NULL);
                 }
             }
             let r = budget::counts(&l.arena, node);
@@ -9725,8 +9872,8 @@ mod tests
                     swapped += swapped_in(l, &have);
                     lent += lent_in(l, &have);
                     raw += raw_in(l, &have);
-                    let height = chunk::table_height(chunk_count(&have.region));
-                    for c in 0..chunk_count(&have.region)
+                    let height = chunk::table_height(chunk_count(&have.region()));
+                    for c in 0..chunk_count(&have.region())
                     {
                         l.for_each_store_run(chunk::entry(&l.arena, have.table, height, c), |r| {
                             store += r.page_count;
@@ -10544,9 +10691,9 @@ mod tests
         let (mut m, [m_rec, m_open, _], _) = short_draw_ledger(total);
         let band = crate::band(total).max(16);
         assert!(!l.no_lend(rec));
-        assert!(l.mark_no_lend(rec));
+        mark_no_lend_all(&mut l, rec);
         assert!(l.no_lend(rec) && !l.no_lend(NODE_NULL));
-        assert!(!l.mark_no_lend(NODE_NULL));
+        assert!(l.mark_no_lend(NODE_NULL, 0).is_none());
         let room = l.draw_room(l.draw_floor(total));
         // The clock finds the uncommitted chunks alone, as in the test above,
         // and none opens the draw room: not lent, its eviction would raise
@@ -10642,11 +10789,30 @@ mod tests
         );
         assert_eq!(l.lent_pages(), 5 * 16);
         assert_eq!(pool_pages(&l), total);
-        // The mark unlends each: the four that hold no frame of their own
-        // take their pages off `lent_pages`, the raw and the evicting one
-        // had none counted. The other record's stays lent.
+        // Regions below the lent chunks, more than one step visits: the first
+        // step sets the mark and stops among them, leaving every lent chunk
+        // lent, and none is lent anew while the walk is between steps.
+        for k in 1..=u64::from(NO_LEND_VISITS) + 6
+        {
+            l.add_region(rec, region(k * PAGE_SIZE, PAGE_SIZE), Commit::Uncommitted)
+                .unwrap();
+        }
         let floor = l.draw_floor(size);
-        assert!(l.mark_no_lend(rec));
+        let Some(NoLendStep::From(at)) = l.mark_no_lend(rec, 0)
+        else
+        {
+            panic!("one step walked more regions than its bound");
+        };
+        assert_eq!(at, (u64::from(NO_LEND_VISITS) + 1) * PAGE_SIZE);
+        assert!(l.no_lend(rec) && !l.lends(rec, reg, size));
+        assert!((0..6).all(|c| l.chunk_at(reg, va(c)).is_lent()));
+        assert_eq!(l.lent_pages(), 5 * 16);
+        assert_eq!(l.draw_floor(size), floor);
+        // The mark unlends each, in the step that reaches it: the four that
+        // hold no frame of their own take their pages off `lent_pages`, the
+        // raw and the evicting one had none counted. The other record's stays
+        // lent.
+        assert_eq!(l.mark_no_lend(rec, at), Some(NoLendStep::Done));
         assert!((0..6).all(|c| !l.chunk_at(reg, va(c)).is_lent()));
         assert!(l.chunk_at(other_reg, BASE).is_lent());
         assert_eq!(l.lent_pages(), 16);

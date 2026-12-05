@@ -125,8 +125,10 @@ pub(super) const CHUNK_LEN: u64 = memmgr_labels::DEMAND_CHUNK_BYTES;
 /// Pages of the fixture's main region at the least: 8 MiB.
 const MAIN_PAGES_MIN: u64 = 2048;
 /// The chunk of the main region the fixture never touches: a demand fault
-/// backs the unbacked pages of the faulting page's whole chunk, so a page no
-/// fault backs lies in a chunk no page of which is touched.
+/// backs unbacked pages of the faulting page's chunk and, for a stream, whole
+/// chunks past it in the stream's direction. The fixture fills the pages in
+/// ascending order, so the fault on chunk 2's first page has no backed
+/// neighbour and backs that chunk alone, and no window reaches the hole.
 const HOLE_CHUNK: u64 = 1;
 /// Index of the page of the main region the phase checks no request backs:
 /// the last page of [`HOLE_CHUNK`].

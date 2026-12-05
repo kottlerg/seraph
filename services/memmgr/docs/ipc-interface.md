@@ -2092,26 +2092,30 @@ onto each thread it spawns with `SYS_THREAD_INHERIT_FAULT_HANDLER`, so this is t
 badge), and data words `[kind, faulting_va, access, ip]` (see
 [docs/fault-handling.md](../../../docs/fault-handling.md)). For a `FAULT_KIND_VM` fault whose
 `faulting_va` lies in a registered region of a process with a delegated address space, and whose
-`access` the region's protection grants, memmgr backs the part of the region's chunk containing the
-page that no earlier run backs — one zeroed Memory cap mapped across up to `DEMAND_CHUNK_PAGES`
-pages — with the region's protection, and replies `FAULT_REPLY_RESUME` to retry the access; a fault
-on a page an earlier run already backed (another thread's fault on the same chunk, delivered before
-the mapping) is resumed without backing. When no free run covers that part, the largest free run
-backs the pages around the faulting one, so the fault is declined for want of RAM only when no page
-it may take is free ([`memory-pool.md`](memory-pool.md#demand-faults) § Demand faults). A fault in a
-committed region (§ Label 7) takes the pages `promised` holds for it, and is admitted without the
-budget and RAM tests that follow ([`memory-pool.md`](memory-pool.md#commit) § Commit); § Committed
-fault declines lists the cases it is declined in. For an
-uncommitted region of a process whose budget node is outside the system reserve, neither the pages
+`access` the region's protection grants, memmgr backs a window of pages that no earlier run backs,
+chosen from the region's access pattern ([`memory-pool.md`](memory-pool.md#demand-faults) § Demand
+faults): the part of the region's chunk containing the page, one zeroed Memory cap mapped across up
+to `DEMAND_CHUNK_PAGES` pages, and, for a sequential stream, whole chunks past it, each with a
+zeroed cap of its own, up to `WINDOW_MAX` (64) pages in all; an isolated fault in a sparse region
+backs its page alone. It maps them with the region's protection and replies `FAULT_REPLY_RESUME` to
+retry the access; a fault on a page an earlier run already backed (another thread's fault on the
+same chunk, delivered before the mapping) is resumed without backing. When no free run covers that
+part, the largest free run backs the pages around the faulting one, so the fault is declined for
+want of RAM only when no page it may take is free ([`memory-pool.md`](memory-pool.md#demand-faults)
+§ Demand faults). A fault in a committed region (§ Label 7) takes the pages `promised` holds for it,
+and is admitted without the budget and RAM tests that follow
+([`memory-pool.md`](memory-pool.md#commit) § Commit); § Committed fault declines lists the cases it
+is declined in. For an uncommitted region of a process whose budget node is outside the system
+reserve, neither the pages
 `promised` holds nor the growth floor's pages are among them: the fault is declined with code 7 when
 no free page lies above the floor, and with code 9 when the floor refuses the page-table funding its
-map needs ([`memory-pool.md`](memory-pool.md#distribution-policy) § Distribution policy). Backing a
-chunk rather than a single page keeps cap-slot consumption to one cap per chunk on an unfragmented
-pool, so a deep demand stack cannot exhaust memmgr's CSpace; stacks grow contiguously, so a chunk's
-pages are consumed as the stack descends. The page tables the map needs come from the process
-address space's own page-table pool. When the kernel reports that pool exhausted, memmgr funds it
-from its free pool, accounted to the process, and maps the chunk again, at most four times for
-each leaf-table window of the chunk
+map needs ([`memory-pool.md`](memory-pool.md#distribution-policy) § Distribution policy). Backing
+whole chunks keeps cap-slot consumption to one cap per chunk of a stream on an unfragmented pool, so
+a deep demand stack cannot exhaust memmgr's CSpace; stacks grow contiguously, so a chunk's pages are
+consumed as the stack descends. A sparse region's isolated faults take one cap per page they back.
+The page tables the map needs come from the process address space's own page-table pool. When the
+kernel reports that pool exhausted, memmgr funds it from its free pool, accounted to the process,
+and maps the chunk again, at most four times for each leaf-table window of the chunk
 ([`memory-pool.md`](memory-pool.md#client-page-table-funding) § Client page-table funding). So a
 fault in a region does not depend on the process having funded the pool beforehand. A non-VM fault
 replies `FAULT_REPLY_KILL`, and every other case — unknown process, address outside every region, a

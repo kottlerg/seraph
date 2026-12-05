@@ -258,8 +258,9 @@ without a fault. On riscv64 a `call` writes nothing to the stack and a split pro
 four pages are wider than that, so no overflow's first store passes it. The usable size is the
 larger of the requested stack size (at least `DEFAULT_MIN_STACK_SIZE`, 64 KiB, rounded up to whole
 pages) and 512 pages (`DEFAULT_DEMAND_STACK_PAGES`, 2 MiB), rounded up to whole demand chunks
-(`DEMAND_CHUNK_PAGES`, 16 pages): memmgr backs a demand region a chunk at a time from its base,
-so the stack's top chunk, which the thread's first instruction faults in, is a whole one
+(`DEMAND_CHUNK_PAGES`, 16 pages): memmgr backs a demand region in chunks aligned to its base, and
+a first fault with no backed page beside it backs its whole chunk, so the stack's top chunk, which
+the thread's first instruction faults in, is a whole one
 (§ Backed thread stacks). The spawn tops up the address space's
 page-table pool for the usable pages first, as best effort: another thread's mapping can draw the
 top-up before the stack's first fault, and memmgr funds the pool itself when a fault finds it

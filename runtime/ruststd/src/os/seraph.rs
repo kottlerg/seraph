@@ -2802,7 +2802,7 @@ pub mod thread {
     /// function is for the main thread, and for a thread whose touch comes
     /// after other work.
     ///
-    /// A demand-paged stack is backed a demand chunk at a time, so the touch
+    /// A demand-paged stack is backed in whole demand chunks, so the touch
     /// backs every chunk the span reaches. On a spawned thread's stack, from
     /// the frames that start the thread, that is the stack's top chunk alone.
     /// On the main thread, whose loader-committed pages lie above its demand

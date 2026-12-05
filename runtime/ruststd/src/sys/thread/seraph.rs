@@ -60,7 +60,7 @@ pub const DEFAULT_MIN_STACK_SIZE: usize = 64 * 1024;
 
 const PAGE_SIZE_USIZE: usize = PAGE_SIZE as usize;
 
-/// Pages of a demand chunk, the run memmgr backs on one demand fault
+/// Pages of a demand chunk, the unit memmgr backs a demand region in
 /// (`memmgr_labels::DEMAND_CHUNK_BYTES`).
 const DEMAND_CHUNK_PAGES: u64 = ipc::memmgr_labels::DEMAND_CHUNK_BYTES / PAGE_SIZE;
 

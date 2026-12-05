@@ -3830,11 +3830,14 @@ fn select_fault_pages(
 /// (`services/memmgr/docs/ipc-interface.md` § Badge Discipline). Words are
 /// `[kind, faulting_va, access, ip]` (same document, § Kernel-origin fault
 /// message (`FAULT_LABEL`)). On a VM fault whose address lies in a registered
-/// region of a process with a delegated address space, memmgr backs the part
-/// of the [`chunk_for`] chunk containing the faulting page that no earlier run
-/// backs, with one contiguous Memory cap of up to `DEMAND_CHUNK_PAGES` pages,
-/// zeroed ([`zero_run`]), and replies [`syscall_abi::FAULT_REPLY_RESUME`]; a
-/// fault on a page an earlier run backed is resumed without backing. When no
+/// region of a process with a delegated address space, memmgr backs the
+/// fault's window ([`window_target`]): the part of the [`chunk_for`] chunk
+/// containing the faulting page that no earlier run backs and the window
+/// keeps, with one contiguous Memory cap of up to `DEMAND_CHUNK_PAGES` pages,
+/// and each whole further chunk of a stream's window with a cap of its own
+/// ([`take_further`]), each zeroed ([`zero_run`]), and replies
+/// [`syscall_abi::FAULT_REPLY_RESUME`]; a fault on a page an earlier run
+/// backed is resumed without backing. When no
 /// free run covers that part, the largest free run backs the pages around the
 /// faulting one ([`fault_window`]), and the process's budget node bounds the
 /// span backed ([`select_fault_run`], [`back_fault_span`], which holds G for
@@ -3843,9 +3846,9 @@ fn select_fault_pages(
 /// want of memory only when the process may take not even the faulting page,
 /// or, when the map needs page-table funding, not the faulting page and the
 /// least donation beside it
-/// (services/memmgr/docs/memory-pool.md § Demand faults). Backing a chunk
-/// rather than a single page bounds cap-slot consumption (one cap per chunk on
-/// an unfragmented pool). The page tables the map needs come from the client
+/// (services/memmgr/docs/memory-pool.md § Demand faults). Backing whole
+/// chunks bounds cap-slot consumption (one cap per chunk of a stream on an
+/// unfragmented pool); a sparse region's isolated faults take one per page. The page tables the map needs come from the client
 /// address space's own pool; when that pool is exhausted, memmgr funds it and
 /// maps again ([`map_client_chunk`]), so a region's fault does not depend on
 /// the client having funded the pool in advance. Every other VM case —
@@ -4079,8 +4082,9 @@ struct SharedRun
 /// the runs are recorded on their chunks, charged and pinned
 /// ([`record_shared`]); with no hold each is zeroed ([`zero_run`]), and then
 /// each mapped; under a shared hold again their chunks are unpinned and the
-/// turn's tail read for work ([`tail_due`]). The faulting process's stripe is held throughout. A fault
-/// it does not serve goes to an exclusive hold with nothing changed, so
+/// turn's tail read for work ([`tail_due`]). The faulting process's stripe
+/// is held throughout. A fault it does not serve goes to an exclusive hold
+/// with nothing changed, so
 /// every decline, clamp and fault-around is [`handle_fault`]'s. It takes no
 /// slot of memmgr's `CSpace`: its run's cap was made by the refill that
 /// filled the cache, under an exclusive hold, and its zero and map derive
@@ -4508,8 +4512,9 @@ fn window_target(
 /// faulting chunk's run goes, and then mapped; under G again, in the turn's
 /// tail section, the chunks of the runs mapped are unpinned, and a run that
 /// was not mapped is taken back ([`settle_window`]). A further chunk whose
-/// zero or map fails ends the window there. When the map needs page-table funding the budget or
-/// the reserve refuses beside a run of more than one page, a run smaller by
+/// zero or map fails ends the window there. When the map needs page-table
+/// funding the budget or the reserve refuses beside a run of more than one
+/// page, a run smaller by
 /// the least donation backs the fault instead, so the fault is declined only
 /// when not even the faulting page and the least donation fit. The faulting
 /// process's stripe is held throughout, so no request acting for it runs

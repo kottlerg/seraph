@@ -70,7 +70,7 @@ pub use ledger::{
     BackError, ClockHand, Commit, Escalate, Finds, GRANT_RUN_SLOTS, HANDLE_SLOTS, Ledger,
     Membership, NO_LEND_VISITS, NoLendStep, PROCESS_SLOTS, RegionError, ResizeError,
     SUB_NODE_SLOTS, SWEEP_SPAN_CHUNKS, SealError, SectionState, SwapError, Teardown,
-    TeardownBudget, Victim,
+    TeardownBudget, Victim, region_slots,
 };
 pub use object_va::ObjectVa;
 pub use pool::{

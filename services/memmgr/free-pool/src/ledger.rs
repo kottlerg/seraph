@@ -516,6 +516,19 @@ pub const SUB_NODE_SLOTS: u64 = budget::NODE_SLOTS + HANDLE_SLOTS;
 /// its [`OwnedLink`] on its owner's list.
 pub const HANDLE_SLOTS: u64 = 2;
 
+/// The slots a region takes: its own, and its commitment's for a
+/// [`Commit::Committed`] one ([`Commitment`]). They are charged to its
+/// record's budget node as metadata while it lives ([`budget::charge_meta`]).
+#[must_use]
+pub const fn region_slots(commit: Commit) -> u64
+{
+    match commit
+    {
+        Commit::Committed => 2,
+        Commit::Uncommitted => 1,
+    }
+}
+
 /// The slots a grant of [`MAX_GRANT_RUNS`] runs takes, two a run
 /// ([`Ledger::push_grant`]): its frame descriptor and its grant-index link.
 pub const GRANT_RUN_SLOTS: u64 = 2 * MAX_GRANT_RUNS as u64;
@@ -1495,6 +1508,19 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     ) -> Result<(), ChargeError>
     {
         let node = self.record(rec).ok_or(ChargeError::Limit)?.budget;
+        self.admit_need(node, need, 0, reserve)
+    }
+
+    /// [`Self::admit_commit`] for the budget node `node`, with `meta` pages
+    /// of metadata charged beside the commitment `need` ([`budget::meta_cost`]).
+    fn admit_need(
+        &self,
+        node: NodeIdx,
+        need: CommitNeed,
+        meta: u64,
+        reserve: u64,
+    ) -> Result<(), ChargeError>
+    {
         let free = self.promise_free();
         if free < need.meta
         {
@@ -1503,11 +1529,47 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         budget::admit(
             &self.arena,
             node,
-            need.charged(),
+            need.charged().saturating_add(meta),
             0,
             free.saturating_sub(need.meta),
             reserve,
         )
+    }
+
+    /// Whether a region of `len` bytes, committed as `commit`, may be
+    /// registered for `rec` ([`Self::add_region`]), with `reserve` the free
+    /// pages a charge to a node outside the system reserve must leave
+    /// ([`Self::growth_floor`]): the pages its slots add to the metadata
+    /// charged to the record's budget node ([`budget::meta_cost`] of
+    /// [`region_slots`]), and for a committed region its commitment as
+    /// [`Self::admit_commit`] admits it, against the chain's max and the free
+    /// pages. Slots that fit the pages already charged admit at once. A record
+    /// that does not exist admits nothing.
+    ///
+    /// # Errors
+    /// [`ChargeError::Limit`] or [`ChargeError::Reserve`].
+    pub fn admit_region(
+        &self,
+        rec: NodeIdx,
+        len: u64,
+        commit: Commit,
+        reserve: u64,
+    ) -> Result<(), ChargeError>
+    {
+        let node = self.record(rec).ok_or(ChargeError::Limit)?.budget;
+        let meta = budget::meta_cost(&self.arena, node, region_slots(commit));
+        if commit == Commit::Committed
+        {
+            self.admit_need(node, commit::grow_need(0, len), meta, reserve)
+        }
+        else if meta == 0
+        {
+            Ok(())
+        }
+        else
+        {
+            budget::admit(&self.arena, node, meta, 0, self.uncommitted_free(), reserve)
+        }
     }
 
     /// The most pages, up to `want`, that may be charged to the budget node of
@@ -1700,6 +1762,14 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
                 reserve,
             },
         )?;
+        budget::charge_sub_node(&mut self.arena, node);
+        // The charge took room from the parent's chain: the max stays within
+        // what is left, as `budget::create` clamped it.
+        let clamped = budget::clamp_max(&self.arena, node, max);
+        if clamped != max
+        {
+            budget::set_max(&mut self.arena, node, clamped);
+        }
         if reserve
         {
             budget::set_bounded(&mut self.arena, node);
@@ -2569,6 +2639,11 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
                 self.set_record(rec, now);
             }
             self.arena.free(reg);
+            budget::uncharge_meta(
+                &mut self.arena,
+                charged,
+                region_slots(Commit::of(commitment)),
+            );
         }
         else
         {
@@ -3256,18 +3331,19 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     ) -> Result<(), ChargeError>
     {
         let need = commit::grow_need(0, len);
+        let node = self.record(rec).ok_or(ChargeError::Limit)?.budget;
+        let meta = budget::meta_cost(&self.arena, node, region_slots(Commit::Committed));
         match share
         {
-            Share::Private => self.admit_commit(rec, need, reserve),
+            Share::Private => self.admit_need(node, need, meta, reserve),
             Share::Shared =>
             {
-                let node = self.record(rec).ok_or(ChargeError::Limit)?.budget;
                 // The data pages count against the max as pending pages do,
                 // and take no free page.
                 budget::admit(
                     &self.arena,
                     node,
-                    need.pt,
+                    need.pt.saturating_add(meta),
                     need.pages,
                     self.promise_free(),
                     reserve,
@@ -3791,9 +3867,12 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     }
 
     /// Insert `region` into the region tree of `rec` with an empty chunk
-    /// table and, when `commitment` is given, a slot of its own for it.
-    /// Returns the region's slot and the record's budget node; charging it is
-    /// the caller's.
+    /// table and, when `commitment` is given, a slot of its own for it, and
+    /// charge its slots ([`region_slots`]) to the record's budget node as
+    /// metadata ([`budget::charge_meta`]), admitted by the caller
+    /// ([`Self::admit_region`], [`Self::admit_attach`]). Returns the region's
+    /// slot and the record's budget node; charging the commitment is the
+    /// caller's.
     ///
     /// # Errors
     /// As [`Ledger::add_region`]. Nothing is left allocated then.
@@ -3813,7 +3892,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         {
             return Err(RegionError::Overlap);
         }
-        let slots = if commitment.is_some() { 2 } else { 1 };
+        let slots = region_slots(Commit::of(commitment));
         if self.arena.available() < slots
         {
             return Err(RegionError::NoSlot);
@@ -3835,6 +3914,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         };
         r.region_root = aa::insert::<RegionNode, _>(&mut self.arena, r.region_root, idx);
         self.set_record(rec, r);
+        budget::charge_meta(&mut self.arena, r.budget, slots);
         Ok((idx, r.budget))
     }
 
@@ -6545,8 +6625,10 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         let have = self.own_region(rec, reg)?;
         r.region_root = aa::remove::<RegionNode, _>(&mut self.arena, r.region_root, reg);
         self.set_record(rec, r);
+        let slots = region_slots(Commit::of(self.commit_at(have.commit)));
         self.release_region(&have, rec, r.budget, quiescent);
         self.arena.free(reg);
+        budget::uncharge_meta(&mut self.arena, r.budget, slots);
         Some(have.region())
     }
 
@@ -9131,7 +9213,12 @@ mod tests
         let evicted = AtomicU64::new(0);
         let done = AtomicBool::new(false);
         let audit = |l: &Ledger<VecStore, VecWords>| {
-            let charged: u64 = setup.iter().map(|s| l.counts(s.0).unwrap().own).sum();
+            // Each node is charged its runs and its region's metadata page.
+            let charged: u64 = setup
+                .iter()
+                .map(|s| l.counts(s.0).unwrap())
+                .map(|c| c.own - budget::meta_pages(c.meta))
+                .sum();
             assert_eq!(l.pool.free_pages() + charged, total);
             assert!(l.pool.listed_pages() <= l.pool.cached_pages());
             assert!(l.pool.selectable_pages() <= l.pool.free_pages());
@@ -9243,7 +9330,11 @@ mod tests
                     .count() as u64
             })
             .sum();
-        let charged: u64 = setup.iter().map(|s| l.counts(s.0).unwrap().own).sum();
+        let charged: u64 = setup
+            .iter()
+            .map(|s| l.counts(s.0).unwrap())
+            .map(|c| c.own - budget::meta_pages(c.meta))
+            .sum();
         assert_eq!(charged, backed * 16);
         assert!(setup.iter().all(|&(_, reg, base, _)| {
             (0..FAULTS).all(|i| !l.chunk_at(reg, base + i * CHUNK).pinned())
@@ -9320,7 +9411,12 @@ mod tests
         let (shared, refused) = (AtomicU64::new(0), AtomicU64::new(0));
         let done = AtomicBool::new(false);
         let audit = |l: &Ledger<VecStore, VecWords>| {
-            let charged: u64 = setup.iter().map(|s| l.counts(s.0).unwrap().own).sum();
+            // Each node is charged its runs and its region's metadata page.
+            let charged: u64 = setup
+                .iter()
+                .map(|s| l.counts(s.0).unwrap())
+                .map(|c| c.own - budget::meta_pages(c.meta))
+                .sum();
             assert_eq!(l.pool.free_pages() + charged, total);
             assert!(l.pool.listed_pages() <= l.pool.cached_pages());
             assert!(l.uncommitted_free() >= FLOOR);
@@ -9456,7 +9552,11 @@ mod tests
                     .count() as u64
             })
             .sum();
-        let charged: u64 = setup.iter().map(|s| l.counts(s.0).unwrap().own).sum();
+        let charged: u64 = setup
+            .iter()
+            .map(|s| l.counts(s.0).unwrap())
+            .map(|c| c.own - budget::meta_pages(c.meta))
+            .sum();
         assert_eq!(charged, backed * PAGES);
         assert!(setup.iter().all(|&(_, reg, base, _)| {
             (0..FAULTS).all(|i| !l.chunk_at(reg, base + i * CHUNK).pinned())
@@ -9884,14 +9984,73 @@ mod tests
         l.promised()
     }
 
-    /// The record's node's own and subtree counts, checked against what it
-    /// holds, and every node's evictable resident counts ([`check_resident`]).
+    /// The record's node's own and subtree counts less the node's metadata
+    /// pages, the own count checked against what it holds, every node's
+    /// metadata count against its regions and sub-nodes ([`check_meta`]), and
+    /// every node's evictable resident counts ([`check_resident`]).
     fn usage(l: &Ledger<VecStore, VecWords>, rec: NodeIdx) -> (u64, u64)
     {
         check_resident(l);
+        check_meta(l);
         let b = l.counts(rec).unwrap();
-        assert_eq!(b.own, held_by(l, l.record(rec).unwrap().budget));
-        (b.own, b.subtree)
+        let meta = budget::meta_pages(b.meta);
+        assert_eq!(b.own, held_by(l, l.record(rec).unwrap().budget) + meta);
+        (b.own - meta, b.subtree - meta)
+    }
+
+    /// The arena slots charged to the budget node `node` as metadata, walked
+    /// from the records and the nodes: each region of a record charged to it
+    /// ([`region_slots`]), and [`SUB_NODE_SLOTS`] for each live sub-node made
+    /// under it.
+    fn meta_by(l: &Ledger<VecStore, VecWords>, node: NodeIdx) -> u64
+    {
+        let mut slots = 0;
+        for idx in 0..l.arena.pages() * crate::SLOTS_PER_PAGE
+        {
+            if let Node::Budget(b) = l.arena.get(idx).node
+                && b.parent == node
+                && b.sub()
+            {
+                slots += SUB_NODE_SLOTS;
+            }
+            let Node::Process(r) = l.arena.get(idx).node
+            else
+            {
+                continue;
+            };
+            if r.budget != node
+            {
+                continue;
+            }
+            let mut reg = l.first_region(idx).unwrap_or(NODE_NULL);
+            while let Some(have) = l.region_node(reg)
+            {
+                slots += region_slots(Commit::of(l.commit_at(have.commit)));
+                reg = aa::after::<RegionNode, _>(&l.arena, r.region_root, reg).unwrap_or(NODE_NULL);
+            }
+        }
+        slots
+    }
+
+    /// Check every node's metadata count against [`meta_by`] (I1), and that
+    /// the pages charged for metadata cover the slots counted, which are
+    /// slots the arena holds, by less than one page per node charged any
+    /// (I5).
+    fn check_meta(l: &Ledger<VecStore, VecWords>)
+    {
+        let all = l.arena.pages() * crate::SLOTS_PER_PAGE;
+        let (mut pages, mut slots, mut charging) = (0, 0, 0);
+        for node in (0..all).filter(|&i| budget::node(&l.arena, i).is_some())
+        {
+            let meta = budget::counts(&l.arena, node).meta;
+            assert_eq!(meta, meta_by(l, node), "node {node}: metadata slots");
+            pages += budget::meta_pages(meta);
+            slots += meta;
+            charging += u64::from(meta > 0);
+        }
+        assert!(slots <= all - l.arena.free_count());
+        assert!(pages >= budget::meta_pages(slots));
+        assert!(pages - budget::meta_pages(slots) < charging.max(1));
     }
 
     #[test]
@@ -12955,6 +13114,331 @@ mod tests
         assert_eq!(l.arena.available(), 2);
     }
 
+    #[test]
+    fn a_region_charges_its_slots_to_its_node_a_page_at_a_time()
+    {
+        let mut l = ledger_with_pool(1000);
+        for _ in 0..3
+        {
+            // SAFETY: as in `ledger`.
+            unsafe { l.arena.add_page() };
+        }
+        let rec = l.insert_process(1, NodeSpec::TOP).unwrap();
+        let node = l.record(rec).unwrap().budget;
+        let meta = |l: &Ledger<VecStore, VecWords>| {
+            let c = budget::counts(&l.arena, node);
+            (c.meta, c.own)
+        };
+        // The first region charges a page, the next 63 fit it, the 65th
+        // charges the second.
+        let mut regs = Vec::new();
+        for i in 0..crate::SLOTS_PER_PAGE
+        {
+            assert_eq!(l.admit_region(rec, CHUNK, Commit::Uncommitted, 0), Ok(()));
+            regs.push(
+                l.add_region(rec, region(BASE + i * CHUNK, CHUNK), Commit::Uncommitted)
+                    .unwrap(),
+            );
+            assert_eq!(meta(&l), (i + 1, 1));
+        }
+        let top = BASE + crate::SLOTS_PER_PAGE * CHUNK;
+        assert_eq!(budget::meta_cost(&l.arena, node, 1), 1);
+        let last = l
+            .add_region(rec, region(top, CHUNK), Commit::Uncommitted)
+            .unwrap();
+        assert_eq!(meta(&l), (crate::SLOTS_PER_PAGE + 1, 2));
+        // Unregistering it returns the page; a committed region charges its
+        // commitment's slot too, beside its commitment.
+        l.remove_region(rec, last, pool_all).unwrap();
+        assert_eq!(meta(&l), (crate::SLOTS_PER_PAGE, 1));
+        let committed = l
+            .add_region(rec, region(top, CHUNK), Commit::Committed)
+            .unwrap();
+        assert_eq!(
+            budget::counts(&l.arena, node).meta,
+            crate::SLOTS_PER_PAGE + 2
+        );
+        assert_eq!(
+            usage(&l, rec).0,
+            CHUNK / PAGE_SIZE + commit::grow_need(0, CHUNK).pt
+        );
+        l.remove_region(rec, committed, pool_all).unwrap();
+        // A region cut to nothing in spans returns its slots as an
+        // unregistration does.
+        assert_eq!(l.cut_region(rec, regs[0], 0, pool_all), Ok(0));
+        assert_eq!(meta(&l), (crate::SLOTS_PER_PAGE - 1, 1));
+        for reg in regs.drain(1..)
+        {
+            l.remove_region(rec, reg, pool_all).unwrap();
+        }
+        assert_eq!(meta(&l), (0, 0));
+        check_meta(&l);
+    }
+
+    #[test]
+    fn a_region_over_the_max_or_the_growth_floor_is_refused()
+    {
+        let mut l = ledger_with_pool(10);
+        // SAFETY: as in `ledger`.
+        unsafe { l.arena.add_page() };
+        let rec = l.insert_process(1, spec_max(1)).unwrap();
+        for i in 0..crate::SLOTS_PER_PAGE
+        {
+            assert_eq!(l.admit_region(rec, CHUNK, Commit::Uncommitted, 0), Ok(()));
+            l.add_region(rec, region(BASE + i * CHUNK, CHUNK), Commit::Uncommitted)
+                .unwrap();
+        }
+        // The max of one page holds 64 slots and no more.
+        assert_eq!(
+            l.admit_region(rec, CHUNK, Commit::Uncommitted, 0),
+            Err(ChargeError::Limit)
+        );
+        // A node outside the system reserve leaves the growth floor; a
+        // reserve node may take the pages under it.
+        let outside = l.insert_process(2, NodeSpec::TOP).unwrap();
+        let inside = l.insert_process(3, NodeSpec::TOP_RESERVE).unwrap();
+        assert_eq!(
+            l.admit_region(outside, CHUNK, Commit::Uncommitted, 10),
+            Err(ChargeError::Reserve)
+        );
+        assert_eq!(
+            l.admit_region(inside, CHUNK, Commit::Uncommitted, 10),
+            Ok(())
+        );
+        // An attachment admits its two slots' page with its charge.
+        assert_eq!(
+            l.admit_attach(rec, CHUNK, Share::Shared, 0),
+            Err(ChargeError::Limit)
+        );
+    }
+
+    #[test]
+    fn a_teardown_returns_the_metadata_charge_of_every_region()
+    {
+        let mut l = ledger_with_pool(1000);
+        let parent = l.insert_process(1, NodeSpec::TOP).unwrap();
+        let parent_node = l.record(parent).unwrap().budget;
+        let child = l
+            .insert_process(
+                2,
+                NodeSpec {
+                    parent: parent_node,
+                    max: NO_MAX,
+                    reserve: false,
+                },
+            )
+            .unwrap();
+        l.add_region(child, region(BASE, CHUNK), Commit::Uncommitted)
+            .unwrap();
+        l.add_region(child, region(BASE + CHUNK, CHUNK), Commit::Committed)
+            .unwrap();
+        assert_eq!(budget::counts(&l.arena, parent_node).subtree, {
+            let c = l.counts(child).unwrap();
+            assert_eq!(c.meta, 3);
+            c.own
+        });
+        assert_eq!(l.begin_teardown(child), 0);
+        assert_eq!(
+            l.teardown(2, TeardownBudget::UNBOUNDED, |_| 0, pool_all, |_| {}),
+            Teardown::Gone
+        );
+        assert_eq!(budget::counts(&l.arena, parent_node).subtree, 0);
+        check_meta(&l);
+    }
+
+    /// A random history of processes, regions, sub-nodes and teardowns
+    /// ([`the_metadata_charge_follows_regions_and_sub_nodes_through_a_random_history`]).
+    struct MetaHistory
+    {
+        l: Ledger<VecStore, VecWords>,
+        procs: Vec<(u64, NodeIdx)>,
+        handles: Vec<NodeIdx>,
+        key: u64,
+        rng: u64,
+    }
+
+    impl MetaHistory
+    {
+        /// A next random value (xorshift64).
+        fn next(&mut self) -> u64
+        {
+            self.rng ^= self.rng << 13;
+            self.rng ^= self.rng >> 7;
+            self.rng ^= self.rng << 17;
+            self.rng
+        }
+
+        /// A random index below `n`, which is not 0.
+        fn at(&mut self, n: usize) -> usize
+        {
+            usize::try_from(self.next() % n as u64).unwrap()
+        }
+
+        /// A random live process's record.
+        fn rec(&mut self) -> NodeIdx
+        {
+            let i = self.at(self.procs.len());
+            self.procs[i].1
+        }
+
+        /// Register a region of a random process at a random base, committed
+        /// one time in three; a taken base refuses as an overlap, changing
+        /// nothing.
+        fn register(&mut self)
+        {
+            let rec = self.rec();
+            let commit = if self.next() % 3 == 0
+            {
+                Commit::Committed
+            }
+            else
+            {
+                Commit::Uncommitted
+            };
+            let va = BASE + (self.next() % 48) * CHUNK;
+            let _ = self.l.add_region(rec, region(va, CHUNK), commit);
+        }
+
+        /// Unregister a random process's first region, whole or cut in spans.
+        fn unregister(&mut self)
+        {
+            let rec = self.rec();
+            if let Some(reg) = self.l.first_region(rec)
+            {
+                if self.next() % 2 == 0
+                {
+                    self.l.remove_region(rec, reg, pool_all).unwrap();
+                }
+                else
+                {
+                    assert_eq!(self.l.cut_region(rec, reg, 0, pool_all), Ok(0));
+                }
+            }
+        }
+
+        /// Make a sub-node owned by a random process, under its node or under
+        /// the node of a live handle state.
+        fn sub_node(&mut self)
+        {
+            let rec = self.rec();
+            let own = self.l.record(rec).unwrap().budget;
+            let parent = if self.handles.is_empty()
+            {
+                own
+            }
+            else
+            {
+                let i = self.at(self.handles.len());
+                self.l.handle(self.handles[i]).map_or(own, |s| s.node)
+            };
+            if self.l.index.wants_page()
+            {
+                // SAFETY: the test word store grows on write.
+                unsafe { self.l.index.add_page(&mut self.l.arena) };
+            }
+            self.key += 1;
+            if let Ok(h) = self.l.create_sub_node(
+                rec,
+                parent,
+                NO_MAX,
+                (1 << 62) | self.key,
+                Membership::Outside,
+            )
+            {
+                self.handles.push(h);
+            }
+        }
+
+        /// Remove the process of `badge`, and run the retire step to its end.
+        fn remove(&mut self, badge: u64)
+        {
+            self.l.remove_process(badge, pool_all, |_| {}).unwrap();
+            let l = &self.l;
+            self.handles.retain(|&h| l.handle(h).is_some());
+            self.retire();
+        }
+
+        /// Run the retire step until nothing is due.
+        fn retire(&mut self)
+        {
+            while self.l.retire_due()
+            {
+                let _ = self.l.retire_released(u64::MAX, |_, _| {});
+            }
+        }
+
+        /// One random step.
+        fn step(&mut self, step: u64)
+        {
+            match self.next() % 8
+            {
+                0 if self.procs.len() < 6 =>
+                {
+                    let badge = 10 + step;
+                    let rec = self.l.insert_process(badge, NodeSpec::TOP).unwrap();
+                    self.procs.push((badge, rec));
+                }
+                1..=3 if !self.procs.is_empty() => self.register(),
+                4 if !self.procs.is_empty() => self.unregister(),
+                5 if !self.procs.is_empty() => self.sub_node(),
+                6 if !self.handles.is_empty() =>
+                {
+                    let i = self.at(self.handles.len());
+                    let h = self.handles.swap_remove(i);
+                    let _ = self.l.drop_handle(h);
+                    self.retire();
+                }
+                7 if !self.procs.is_empty() =>
+                {
+                    let i = self.at(self.procs.len());
+                    let (badge, _) = self.procs.swap_remove(i);
+                    self.remove(badge);
+                }
+                _ =>
+                {}
+            }
+        }
+    }
+
+    /// Every node's metadata count checked against the regions and sub-nodes
+    /// charged to it after each step of a random history ([`check_meta`]),
+    /// and every node freed once every process is gone.
+    #[test]
+    fn the_metadata_charge_follows_regions_and_sub_nodes_through_a_random_history()
+    {
+        for seed in 1..=12u64
+        {
+            let mut l = ledger_with_pool(1 << 20);
+            for _ in 0..15
+            {
+                // SAFETY: as in `ledger`.
+                unsafe { l.arena.add_page() };
+            }
+            let mut h = MetaHistory {
+                l,
+                procs: Vec::new(),
+                handles: Vec::new(),
+                key: 0x100,
+                rng: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+            };
+            for step in 0..300
+            {
+                h.step(step);
+                check_meta(&h.l);
+            }
+            while let Some((badge, _)) = h.procs.pop()
+            {
+                h.remove(badge);
+                check_meta(&h.l);
+            }
+            let all = h.l.arena.pages() * crate::SLOTS_PER_PAGE;
+            assert!(
+                (0..all).all(|i| budget::node(&h.l.arena, i).is_none()),
+                "seed {seed}: a node outlived every process"
+            );
+        }
+    }
+
     const KEY_A: u64 = (1 << 62) | 0xA;
     const KEY_B: u64 = (1 << 62) | 0xB;
     const KEY_C: u64 = (1 << 62) | 0xC;
@@ -13166,8 +13650,9 @@ mod tests
             .unwrap();
         let sub = l.handle(h).unwrap().node;
         budget::charge(&mut l.arena, sub, 2);
-        // Usage 2 plus the parent's 8 left.
-        assert_eq!(l.set_node_max(sub, 50), Some(10));
+        // Usage 2 plus the parent's 7 left, the page charged to it for the
+        // sub-node's slots taken.
+        assert_eq!(l.set_node_max(sub, 50), Some(9));
         assert_eq!(l.set_node_max(sub, 6), Some(6));
         // A max below the usage is kept: it reclaims nothing.
         assert_eq!(l.set_node_max(sub, 1), Some(1));
@@ -13564,8 +14049,9 @@ mod tests
         assert_eq!(l.granted_frame(server, first).unwrap().1.charge, sub);
         // The charge is the node's and its chain's, never the holder's, and
         // leaves a sibling untouched.
+        // The client's own count holds a page for its two sub-nodes' slots.
         assert_eq!(budget::counts(&l.arena, sub).own, 3);
-        assert_eq!(l.counts(client).unwrap().subtree, 3);
+        assert_eq!(l.counts(client).unwrap().subtree, 3 + 1);
         assert_eq!(l.counts(server).unwrap().subtree, 0);
         assert_eq!(budget::counts(&l.arena, other).subtree, 0);
         // The node's max admits what it has left and refuses more as a limit.
@@ -13587,7 +14073,8 @@ mod tests
         assert_eq!(holders(&l, h), [(2, 1)]);
         assert_eq!(l.pop_frame(server).map(|f| f.region_id), Some(second));
         assert_eq!(budget::counts(&l.arena, sub).own, 0);
-        assert_eq!(l.counts(client).unwrap().subtree, 0);
+        // The page for the live sub-nodes' slots is all the client holds.
+        assert_eq!(l.counts(client).unwrap().subtree, 1);
         assert_eq!(holders(&l, h), Vec::<(u64, u64)>::new());
     }
 
@@ -13650,7 +14137,8 @@ mod tests
         assert!(!l.retire_due());
         assert_eq!(l.arena.free_count(), free + 5);
         assert_eq!(budget::counts(&l.arena, sub).own, 5);
-        assert_eq!(l.counts(client).unwrap().subtree, 5);
+        // And the client's own, the page charged for the sub-node's slots.
+        assert_eq!(l.counts(client).unwrap().subtree, 5 + 1);
         for (rec, id) in [(a, a1), (a, a2), (b, b1), (unregistered, u1)]
         {
             assert!(l.release_frame_by_region(rec, id, pool_all));
@@ -13688,9 +14176,11 @@ mod tests
         assert_eq!(seen, [(50, 4), (50, 4)]);
 
         assert!(!l.key_in_use(KEY_A) && !l.key_in_use(KEY_B));
+        // The parent keeps the page charged for the sub-nodes' slots while
+        // a sub-node lives.
         assert_eq!(budget::counts(&l.arena, sub).own, 2);
-        assert_eq!(budget::counts(&l.arena, parent).own, 3);
-        assert_eq!(budget::counts(&l.arena, parent).subtree, 5);
+        assert_eq!(budget::counts(&l.arena, parent).own, 3 + 1);
+        assert_eq!(budget::counts(&l.arena, parent).subtree, 5 + 1);
 
         let mut released = Vec::new();
         l.remove_process(2, pool_all, |cap| released.push(cap))

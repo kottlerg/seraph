@@ -50,10 +50,14 @@ pub mod cspace;
 pub mod derivation;
 pub mod drain;
 pub mod ioport_bindings;
+#[cfg(test)]
+mod lookup_model;
 pub mod object;
 pub mod registry;
 pub mod retype;
 pub mod slot;
+#[cfg(any(test, kani))]
+pub mod slot_header;
 pub mod sole_reference;
 pub mod split;
 pub mod transfer;

@@ -242,6 +242,7 @@ pub(crate) fn pooled_of<S: SlotStore>(arena: &Arena<S>, idx: NodeIdx) -> Option<
         | Node::ZeroFrame(_)
         | Node::Reclaim(_)
         | Node::Cache(_)
+        | Node::Grant(_)
         | Node::Cells(_)
         | Node::Holder(_) => None,
     }

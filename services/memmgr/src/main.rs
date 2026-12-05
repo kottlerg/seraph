@@ -21,8 +21,8 @@
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use free_pool::{
     ArenaLayout, Attachment, CHUNK_BYTES, ChargeError, Commit, CommitNeed, DEMAND_CHUNK_PAGES,
-    DemandRegion, Evict, Fit, FrameDesc, FreeRun, Grant, Ledger, MAX_GRANT_RUNS, NO_MAX,
-    NO_REGION_ID, NODE_NULL, Node, NodeError, NodeHandle, NodeIdx, NodeSpec, PROCESS_SLOTS,
+    DemandRegion, Evict, Fit, FrameDesc, FreeRun, GRANT_RUN_SLOTS, Grant, Ledger, MAX_GRANT_RUNS,
+    NO_MAX, NO_REGION_ID, NODE_NULL, Node, NodeError, NodeHandle, NodeIdx, NodeSpec, PROCESS_SLOTS,
     PT_DONATION_PAGES, PressureBits, PressureLevel, PressureState, RecheckBudget, RegionError,
     ResidentPath, ResizeError, SLOT_CACHE_SLOTS, SUB_NODE_SLOTS, SealError, SelectError, Share,
     SlotCache, SlotStore, WordStore, ZERO_FRAME_SPAN, arena::Slot, chunk::table_height,
@@ -174,6 +174,7 @@ const FRAME_VA_UNMAPPED: u64 = u64::MAX;
 //   swap slot map       [disk::SWAP_SLOTS_VA, + 2 GiB)     slot words
 //   phys-table scratch  [PHYS_TABLE_TEMP_VA, + 8 GiB)      one page, per-boot drawn
 //   process index       [PROCESS_INDEX_VA, PROCESS_INDEX_END)  bucket heads
+//   grant index         [GRANT_INDEX_VA, GRANT_INDEX_END)  bucket heads
 //   metadata arena      [drawn base, META_ARENA_LOW_END)    arena pages, then
 //   object zone         [OBJECT_ZONE_VA, OBJECT_ZONE_END)   memmgr's own view
 //                                                            of each memory
@@ -266,9 +267,18 @@ const PROCESS_INDEX_VA: u64 = 0x0000_0004_0000_0000;
 /// the index stops splitting and its chains lengthen; it bounds no capacity.
 const PROCESS_INDEX_END: u64 = 0x0000_0004_4000_0000;
 
+/// Base of the grant index's bucket array (`Ledger::grants`), grown one page
+/// at a time from the pool. Deterministic: it holds only arena indices.
+const GRANT_INDEX_VA: u64 = PROCESS_INDEX_END;
+
+/// Exclusive end of the grant index's bucket-array window (1 GiB, 2^27
+/// buckets). Past it the index stops splitting and its chains lengthen; it
+/// bounds no capacity.
+const GRANT_INDEX_END: u64 = GRANT_INDEX_VA + (1 << 30);
+
 /// Degraded-fallback base VA of the metadata arena, and the base of its
 /// per-boot draw window (ASLR, #39).
-const META_ARENA_BASE_DEFAULT: u64 = PROCESS_INDEX_END;
+const META_ARENA_BASE_DEFAULT: u64 = GRANT_INDEX_END;
 
 /// Log2 of the number of page-aligned arena-base slots (= bits of base
 /// entropy): the drawn base lies in an 8 GiB window above the default. It
@@ -310,7 +320,8 @@ const _: () = {
     assert!(CHUNK_BUF_OFFSET + CHUNK_BUF_PAGES <= THREAD_SLOT_PAGES);
     assert!(disk::SWAP_SLOTS_END <= PHYS_TABLE_TEMP_VA);
     assert!(PHYS_TABLE_TEMP_VA + (1 << (PHYS_TABLE_TEMP_SLOTS_LOG2 + 12)) <= PROCESS_INDEX_VA);
-    assert!(PROCESS_INDEX_END <= META_ARENA_BASE_DEFAULT);
+    assert!(PROCESS_INDEX_END <= GRANT_INDEX_VA);
+    assert!(GRANT_INDEX_END <= META_ARENA_BASE_DEFAULT);
     assert!(META_ARENA_BASE_DEFAULT + (1 << (META_ARENA_SLOTS_LOG2 + 12)) < META_ARENA_LOW_END);
     assert!(META_ARENA_LOW_END <= OBJECT_ZONE_VA);
     assert!(OBJECT_ZONE_VA.is_multiple_of(PAGE_SIZE) && OBJECT_ZONE_VA < OBJECT_ZONE_END);
@@ -380,8 +391,8 @@ unsafe impl SlotStore for MappedSlots
 }
 
 /// Word storage mapped from `base`: the process index's bucket heads from
-/// [`PROCESS_INDEX_VA`], and the swap slot map's words from
-/// [`disk::SWAP_SLOTS_VA`].
+/// [`PROCESS_INDEX_VA`], the grant index's from [`GRANT_INDEX_VA`], and the
+/// swap slot map's words from [`disk::SWAP_SLOTS_VA`].
 struct MappedWords
 {
     base: u64,
@@ -392,7 +403,7 @@ impl WordStore for MappedWords
     unsafe fn read(&self, i: u64) -> u64
     {
         // SAFETY: the caller's contract puts word `i` in a page its owner
-        // (`ensure_index`, `disk::grow_slots`) mapped writable at
+        // (`grow_index`, `disk::grow_slots`) mapped writable at
         // `base + page * PAGE_SIZE`.
         unsafe { core::ptr::read(self.base.saturating_add(i.saturating_mul(8)) as *const u64) }
     }
@@ -411,6 +422,11 @@ const INDEX_WORDS: MappedWords = MappedWords {
     base: PROCESS_INDEX_VA,
 };
 
+/// The grant index's word storage.
+const GRANT_INDEX_WORDS: MappedWords = MappedWords {
+    base: GRANT_INDEX_VA,
+};
+
 /// The swap slot map's word storage.
 const SWAP_SLOT_WORDS: MappedWords = MappedWords {
     base: disk::SWAP_SLOTS_VA,
@@ -427,9 +443,10 @@ const LAYOUT_DEFAULT: ArenaLayout = ArenaLayout {
     high_end: META_ARENA_HIGH_END,
 };
 
-// All bookkeeping (arena, free pool, deferred list, process index) lives in
-// one ledger so it never lands on a syscall stack frame. The ledger lock G
-// owns it: a receive thread reaches it only through the guard it takes,
+// All bookkeeping (arena, free pool, deferred list, process and grant
+// indexes) lives in one ledger so it never lands on a syscall stack frame. The
+// ledger lock G owns it: a receive thread reaches it only through the guard
+// it takes,
 // exclusive ([`lock_ledger`]) or, for the common demand fault, shared
 // ([`read_ledger`]), so no thread reaches it while another holds it
 // exclusively, and no reference to it lives across a release of G
@@ -441,6 +458,7 @@ static LEDGER: SpinRwLock<MemLedger> = SpinRwLock::new(Ledger::new(
         layout: LAYOUT_DEFAULT,
     },
     INDEX_WORDS,
+    GRANT_INDEX_WORDS,
     SWAP_SLOT_WORDS,
 ));
 
@@ -818,6 +836,7 @@ fn ledger_init(self_aspace_cap: u64)
             },
         },
         INDEX_WORDS,
+        GRANT_INDEX_WORDS,
         SWAP_SLOT_WORDS,
     );
     l.arena.set_reserve(ARENA_RETURN_RESERVE);
@@ -1430,17 +1449,48 @@ fn ensure_committed_slots(l: &mut MemLedger, n: u64, committed: Option<NodeIdx>)
     l.ensure_slots(n, committed, arena_grow)
 }
 
+/// One of the ledger's two bucket-keyed indexes, each over a bucket window of
+/// its own.
+#[derive(Clone, Copy)]
+enum IndexWindow
+{
+    /// The process index (`Ledger::index`), from [`PROCESS_INDEX_VA`].
+    Process,
+    /// The grant index (`Ledger::grants`), from [`GRANT_INDEX_VA`].
+    Grant,
+}
+
 /// Give the process index another page of buckets when it wants one. A
 /// refused growth past the first page only lengthens chains; with no page at
 /// all, `insert_process` refuses.
 fn ensure_index(l: &mut MemLedger)
 {
-    if !l.index.wants_page()
+    grow_index(l, IndexWindow::Process);
+}
+
+/// Give the grant index another page of buckets when it wants one. A refused
+/// growth past the first page only lengthens chains; with no page at all,
+/// `push_grant` refuses.
+fn ensure_grant_index(l: &mut MemLedger)
+{
+    grow_index(l, IndexWindow::Grant);
+}
+
+/// Give the index `which` another page of buckets when it wants one and its
+/// window has room.
+fn grow_index(l: &mut MemLedger, which: IndexWindow)
+{
+    let (index, base, end) = match which
+    {
+        IndexWindow::Process => (&l.index, PROCESS_INDEX_VA, PROCESS_INDEX_END),
+        IndexWindow::Grant => (&l.grants, GRANT_INDEX_VA, GRANT_INDEX_END),
+    };
+    if !index.wants_page()
     {
         return;
     }
-    let va = PROCESS_INDEX_VA.saturating_add(l.index.pages().saturating_mul(PAGE_SIZE));
-    if va >= PROCESS_INDEX_END
+    let va = base.saturating_add(index.pages().saturating_mul(PAGE_SIZE));
+    if va >= end
     {
         return;
     }
@@ -1450,13 +1500,18 @@ fn ensure_index(l: &mut MemLedger)
         return;
     };
     let (outer, _, phys) = grant.entries[0];
-    // SAFETY: `va` is index page `pages()`, the next one, below
-    // `PROCESS_INDEX_END` and not yet mapped.
+    // SAFETY: `va` is index page `pages()`, the next one, below the end of
+    // the index's own window, and not yet mapped.
     if unsafe { map_self_page(l, outer, va) }
     {
+        let index = match which
+        {
+            IndexWindow::Process => &mut l.index,
+            IndexWindow::Grant => &mut l.grants,
+        };
         // SAFETY: index page `pages()` is now mapped read-write at `va` and
         // is used by nothing but the index.
-        unsafe { l.index.add_page(&mut l.arena) };
+        unsafe { index.add_page(&mut l.arena) };
     }
     else
     {
@@ -1961,11 +2016,12 @@ fn handle_request_memory_caps(
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
         return;
     };
-    // Every slot the grant's frame descriptors take, and a charged grant's
-    // holder link, before any run leaves the pool, so a full arena fails the
-    // request whole.
+    // Every slot the grant's frame descriptors and their grant-index links
+    // take, a charged grant's holder link, and the grant index's buckets,
+    // before any run leaves the pool, so a full arena fails the request whole.
     let link = u64::from(charge != NODE_NULL);
-    if !ensure_slots(l, (MAX_GRANT_RUNS as u64).saturating_add(link))
+    ensure_grant_index(l);
+    if l.grants.pages() == 0 || !ensure_slots(l, GRANT_RUN_SLOTS.saturating_add(link))
     {
         answer.set_status(memmgr_errors::QUOTA);
         return;

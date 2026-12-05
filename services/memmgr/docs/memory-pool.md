@@ -304,6 +304,21 @@ window's base is fixed, not drawn per boot like the arena's: the array holds onl
 budget node or, when procmgr asks for a node handle, its handle state cannot be allocated: system
 RAM is exhausted.
 
+A grant is found by its region id through a second index of the same kind, the grant index, over a
+bucket window of its own: one arena node for each grant, its link, made and freed with the grant,
+filed under its process's badge and its region id and naming the grant's frame node. Two grants can
+share a bucket key, so a lookup compares the badge and the id themselves. `RELEASE_MEMORY_CAPS` and
+`SEAL_OBJECT` find each grant they name there and take its frame node off the record's frame list in
+constant time: the frame node at the list's head moves into the taken node's slot, so the order of
+the frames below the head changes and the frames do not. Neither walks the frame list, so the time
+either holds G for an id does not grow with the grants its caller holds. A grant takes two arena
+nodes, its frame node and its link: `REQUEST_MEMORY_CAPS` makes room for both for every run of a
+reply, and gives the grant index its next page of buckets when it wants one, before any run leaves
+the pool, and fails `QUOTA` when the arena cannot grow or the index has no page at all. The link of
+a grant sealed into a memory object stays in the index, marked sealed, where no lookup finds it,
+until the object retires ([Memory objects](#memory-objects)), so an undone seal puts its grants back
+without taking a node.
+
 ---
 
 ## Demand faults
@@ -494,15 +509,15 @@ process's entry until `PROCESS_DIED`.
 
 All of memmgr's bookkeeping — free runs, deferred runs, process records and
 their budget nodes and the nodes' reclaim states and counters, node handle states, their holder
-links and limit registrations, per-process frame and region descriptors, and the regions' chunk
-tables — is nodes drawn from a self-hosted arena rather than fixed `.bss` arrays. memmgr
-is `no_std` and cannot bootstrap
+links and limit registrations, per-process frame and region descriptors, grant links, and the
+regions' chunk tables — is nodes drawn from a self-hosted arena rather than fixed `.bss` arrays.
+memmgr is `no_std` and cannot bootstrap
 a general heap against itself, but it *can* host fixed-size nodes in pages
 carved from its own pool:
 
 - Nodes are fixed-size `Slot`s (a tagged run, deferred run, budget, reclaim state, budget
   counters, process, process caps, node handle, holder link, limit registration, memory object,
-  region, commitment, frame, chunk-directory, chunk, or free payload plus a `next`
+  region, commitment, frame, grant link, chunk-directory, chunk, or free payload plus a `next`
   index)
   reached by a
   `u64` index, so the index never bounds the
@@ -581,11 +596,11 @@ kernel objects, as `metadata_bytes` ([`ipc-interface.md`](ipc-interface.md) § L
 ## Concurrency
 
 memmgr serves on one receive thread per CPU (§ Receive threads), and every thread reaches the same
-bookkeeping: the ledger (the arena, the free pool, the deferred list, the process index and every
-record), and the state beside it, the eviction and disk-tier state, the pressure level and the draw
-room. All of it sits behind one ledger lock, G, a reader-writer spin lock that spins without
-yielding (`free_pool::lock::SpinRwLock`): memmgr takes it shared for the common demand fault and
-exclusively for everything else (below). A thread
+bookkeeping: the ledger (the arena, the free pool, the deferred list, the process and grant indexes
+and every record), and the state beside it, the eviction and disk-tier state, the pressure level
+and the draw room. All of it sits behind one ledger lock, G, a reader-writer spin lock that spins
+without yielding (`free_pool::lock::SpinRwLock`): memmgr takes it shared for the common demand fault
+and exclusively for everything else (below). A thread
 takes G for its turn's work and releases it only around a send (a reply sent alone, and the receive
 that ends the turn, § Receive loop), a demand fault's write and map of its run and the unmap that
 takes a run back (§ Demand faults), a restore's fill and map of an evicted chunk's runs, for a
@@ -1067,9 +1082,10 @@ and are what the free-pool insertion uses.
 caller-owned grant. The caller usually cannot transfer the cap back — having
 retyped the region (e.g. into a Thread) and dropped its inner copy, it no
 longer holds one — so it names each region by the region id memmgr reported
-at grant. memmgr matches that id against the entry's frame list (grants only;
-demand-fault runs, which carry no id and sit in their region's chunk table,
-are reclaimed by `UNREGISTER_REGION`), takes the frame off the record, returns it to the pool
+at grant. memmgr finds that id in the grant index ([Per-Process
+Tracking](#per-process-tracking); grants only; demand-fault runs, which carry no id and sit in their
+region's chunk table, are reclaimed by `UNREGISTER_REGION`), takes the frame off the record's frame
+list, returns it to the pool
 when it is quiescent and to the deferred list otherwise (the node becomes
 the run's node in either case), and coalesces the freed runs with their
 physical neighbours, leaving the entry's other records untouched. Unmatched
@@ -1508,9 +1524,11 @@ A memory object is an immutable set of frames that any number of processes map, 
 what it maps ([ipc-interface.md](ipc-interface.md) § Labels 27 to 29). The zero object is a
 memory object of any length whose every page reads zero.
 
-**Seal.** `SEAL_OBJECT` takes grants of the caller into a new object: memmgr moves the grants'
-frame nodes off the record's frame list onto the object's, in the order the request names them,
-which is the order of the object's pages. It seals only grants that pass the quiescence check
+**Seal.** `SEAL_OBJECT` takes grants of the caller into a new object: memmgr finds each grant in
+the grant index ([Per-Process Tracking](#per-process-tracking)) and moves the grants' frame nodes
+off the record's frame list onto the object's, in the order the request names them, which is the
+order of the object's pages. Each grant's link stays in the grant index, marked sealed, and is freed
+with its frame when the object retires. It seals only grants that pass the quiescence check
 ([Reclamation](#reclamation)), so no capability but memmgr's own reaches a sealed frame, no byte of
 it is retyped and no address space maps it: no process can write a frame once it is sealed. memmgr
 then maps its own view of the frames (Own view) before it records the seal. A
@@ -1522,7 +1540,7 @@ object is an arena node, found through the record index by the key of its handle
 ([ipc-interface.md](ipc-interface.md) § Object Handles) and listed on the sealer's record with its
 node handle states ([Per-Process Tracking](#per-process-tracking)). A seal whose reply does not
 reach the caller is undone: memmgr unmaps its view, and the frames go back onto the record's frame
-list under their region ids.
+list under their region ids, their links losing the sealed mark.
 
 **Own view.** From the seal until the object is freed, memmgr maps each frame of the object
 read-only into its own address space, at a span of its object zone that holds the object's pages in
@@ -2062,9 +2080,9 @@ slot map grown a page at a time as far as the highest slot taken, in a window of
 address space ([docs/limits.md](../../../docs/limits.md) § memmgr), maps each taken slot to its
 chunk's disk node and threads the free slots on a list, so a slot is taken and freed in constant
 time and the swap service keeps no table. The map's pages leave the pool for good and stay in its
-total as memmgr's metadata, as the process index's pages do. A registration replaces the one before
-it and ends every write in flight, since a new swap service knows nothing of its predecessor's; the
-chunks on disk stay, so a restarted swap service restores every one of them.
+total as memmgr's metadata, as the process and grant indexes' pages do. A registration replaces
+the one before it and ends every write in flight, since a new swap service knows nothing of its
+predecessor's; the chunks on disk stay, so a restarted swap service restores every one of them.
 
 **Write-out.** `SWAP_TAKE` takes the next compressed or raw chunk: a hand over every process's
 regions, walking only the chunks that have an entry, a bounded number of steps a request. memmgr

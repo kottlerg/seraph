@@ -227,6 +227,7 @@ mod tests
             VecStore::default(),
             VecWords::default(),
             VecWords::default(),
+            VecWords::default(),
         );
         for _ in 0..8
         {

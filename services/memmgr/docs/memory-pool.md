@@ -944,10 +944,11 @@ would bind it to this thread for as long as the step's work lasts, when the next
 have taken it from the queue (IPC Design § Multi-threaded servers). The checks are: a dropped handle
 state with a holder left to tell, or an object queued for retirement; a job slot marked done, or a
 clock slice due (the clock runs and `SWEEP_INTERVAL_US` has passed since the last); a change of the
-level or an opening of the draw room; a cache at half its bound or below at `NORMAL`; a slot cache
-below its mark at `NORMAL` with too few free arena slots to fill it, whose work is the arena's
-growth; the headroom or the growth budget low enough to call for a top-up. A reply that rides the
-receive therefore waits behind the request's own handling and, past it, only these checks (an atomic
+level or an opening of the draw room, or a pressure pass still running; a cache at half its bound or
+below at `NORMAL`; a slot cache below its mark at `NORMAL` with too few free arena slots to fill it,
+whose work is the arena's growth; the headroom or the growth budget low enough to call for a top-up.
+A reply that rides the receive therefore waits behind the request's own handling and, past it, only
+these checks (an atomic
 load per job slot, a clock read while the clock runs, after an exclusive hold the three `cap_info`
 reads of the headroom, and the pressure computation), a slot refill from slots already free (at most
 `SLOT_CACHE_SLOTS` slot writes), and the section's limit sends, one Notification send per node of

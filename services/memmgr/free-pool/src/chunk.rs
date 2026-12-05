@@ -1104,6 +1104,124 @@ pub fn entry<S: SlotStore>(arena: &Arena<S>, root: NodeIdx, height: u32, index: 
     }
 }
 
+/// A reader of the entries of one chunk table that keeps the directory node
+/// above the last leaf it reached: an entry of a chunk under that directory
+/// costs one slot read, the leaf's, in place of [`entry`]'s walk from the
+/// root. The table must not change while the reader lives, so it is made and
+/// dropped within one hold of the ledger lock that the table's writers
+/// exclude.
+pub struct EntryReader<'a, S: SlotStore>
+{
+    arena: &'a Arena<S>,
+    root: NodeIdx,
+    height: u32,
+    /// The chunk index divided by [`RADIX`] of the leaves under the kept
+    /// directory, and that directory and its children, `None` for a
+    /// directory the table lacks.
+    kept: Option<(u64, Option<Directory>)>,
+}
+
+/// A directory node of a chunk table and its children, as an
+/// [`EntryReader`] keeps it.
+type Directory = (NodeIdx, [NodeIdx; DIR_FANOUT]);
+
+impl<'a, S: SlotStore> EntryReader<'a, S>
+{
+    /// A reader of the table at `root` of `height` directory levels.
+    #[must_use]
+    pub fn new(arena: &'a Arena<S>, root: NodeIdx, height: u32) -> Self
+    {
+        Self {
+            arena,
+            root,
+            height,
+            kept: None,
+        }
+    }
+
+    /// The entry of the chunk `index`, as [`entry`] reads it.
+    pub fn entry(&mut self, index: u64) -> ChunkEntry
+    {
+        if self.height == 0 || index >= capacity(self.height)
+        {
+            return entry(self.arena, self.root, self.height, index);
+        }
+        match self.leaf(index)
+        {
+            Some((_, leaf)) if leaf != NODE_NULL => leaf_entry(self.arena, leaf),
+            Some(_) | None => ChunkEntry::UNBACKED,
+        }
+    }
+
+    /// The chunk `index` as [`probe`] finds it, read as [`Self::entry`]
+    /// reads it; `None` when the table lacks the directory above the chunk's
+    /// leaf, whose entry is then [`ChunkEntry::UNBACKED`], rather than walk
+    /// again to count the missing nodes.
+    pub fn probe(&mut self, index: u64) -> Option<Probe>
+    {
+        if self.height == 0 || index >= capacity(self.height)
+        {
+            return Some(probe(self.arena, self.root, self.height, index));
+        }
+        let (dir, leaf) = self.leaf(index)?;
+        if leaf == NODE_NULL
+        {
+            return Some(Probe::Absent(dir));
+        }
+        Some(Probe::Leaf(leaf, leaf_entry(self.arena, leaf)))
+    }
+
+    /// The directory above the leaf of the chunk `index`, which the reader
+    /// keeps, and that leaf ([`NODE_NULL`] for none); `None` when the table
+    /// lacks that directory. The table has at least one directory level and
+    /// leaves for `index`.
+    fn leaf(&mut self, index: u64) -> Option<(NodeIdx, NodeIdx)>
+    {
+        let group = index / RADIX;
+        let children = match self.kept
+        {
+            Some((kept, children)) if kept == group => children,
+            _ =>
+            {
+                let children = self.directory(index);
+                self.kept = Some((group, children));
+                children
+            }
+        }?;
+        let (dir, children) = children;
+        Some((
+            dir,
+            children.get(digit(index, 1)).copied().unwrap_or(NODE_NULL),
+        ))
+    }
+
+    /// The directory node directly above the leaf of the chunk `index` and
+    /// its children, `None` when the table lacks it. The table has at least
+    /// one directory level.
+    fn directory(&self, index: u64) -> Option<Directory>
+    {
+        let mut cur = self.root;
+        let mut level = self.height;
+        while level > 1 && cur != NODE_NULL
+        {
+            cur = child(self.arena, cur, digit(index, level));
+            level = level.saturating_sub(1);
+        }
+        if cur == NODE_NULL
+        {
+            return None;
+        }
+        if let Node::ChunkDir(children) = self.arena.get(cur).node
+        {
+            Some((cur, children))
+        }
+        else
+        {
+            None
+        }
+    }
+}
+
 /// Slots [`set_entry`] allocates to give the chunk `index` a leaf in the
 /// table at `root` of `height` directory levels: the nodes of its path that do
 /// not exist yet, from the root down to the leaf.
@@ -1126,6 +1244,153 @@ pub fn missing_slots<S: SlotStore>(arena: &Arena<S>, root: NodeIdx, height: u32,
         level = level.saturating_sub(1);
     }
     path.saturating_sub(present)
+}
+
+/// What one walk of a chunk's path in its table finds ([`probe`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Probe
+{
+    /// The chunk's leaf and its entry.
+    Leaf(NodeIdx, ChunkEntry),
+    /// No leaf, under the directory node the table holds above it: the leaf
+    /// is the one slot [`set_entry`] allocates. The chunk's entry is
+    /// [`ChunkEntry::UNBACKED`].
+    Absent(NodeIdx),
+    /// No leaf and no directory above it: the slots [`set_entry`] allocates
+    /// to give the chunk one, as [`missing_slots`] counts them. The chunk's
+    /// entry is [`ChunkEntry::UNBACKED`].
+    Missing(u64),
+}
+
+impl Probe
+{
+    /// The chunk's entry, as [`entry`] reads it.
+    #[must_use]
+    pub const fn entry(self) -> ChunkEntry
+    {
+        match self
+        {
+            Self::Leaf(_, entry) => entry,
+            Self::Absent(_) | Self::Missing(_) => ChunkEntry::UNBACKED,
+        }
+    }
+
+    /// The slots a write of the chunk's entry allocates, as
+    /// [`missing_slots`] counts them.
+    #[must_use]
+    pub const fn missing(self) -> u64
+    {
+        match self
+        {
+            Self::Leaf(..) => 0,
+            Self::Absent(_) => 1,
+            Self::Missing(missing) => missing,
+        }
+    }
+}
+
+/// The chunk `index` in the table at `root` of `height` directory levels:
+/// its leaf and entry, or the slots its leaf would take. One walk of its
+/// path, where [`entry`] and [`missing_slots`] take one each; an entry
+/// written back to the leaf it found ([`set_leaf`]) takes none.
+#[must_use]
+pub fn probe<S: SlotStore>(arena: &Arena<S>, root: NodeIdx, height: u32, index: u64) -> Probe
+{
+    if index >= capacity(height)
+    {
+        return Probe::Missing(missing_slots(arena, root, height, index));
+    }
+    let path = u64::from(height).saturating_add(1);
+    let mut present: u64 = 0;
+    let mut cur = root;
+    let mut level = height;
+    let mut parent = NODE_NULL;
+    while cur != NODE_NULL
+    {
+        present = present.saturating_add(1);
+        if level == 0
+        {
+            return Probe::Leaf(cur, leaf_entry(arena, cur));
+        }
+        parent = cur;
+        cur = child(arena, cur, digit(index, level));
+        level = level.saturating_sub(1);
+    }
+    if level == 0 && parent != NODE_NULL
+    {
+        return Probe::Absent(parent);
+    }
+    Probe::Missing(path.saturating_sub(present))
+}
+
+/// The entry the chunk leaf `leaf` holds: [`ChunkEntry::UNBACKED`] for a
+/// slot that holds no chunk entry.
+fn leaf_entry<S: SlotStore>(arena: &Arena<S>, leaf: NodeIdx) -> ChunkEntry
+{
+    if let Node::Chunk(entry) = arena.get(leaf).node
+    {
+        entry
+    }
+    else
+    {
+        ChunkEntry::UNBACKED
+    }
+}
+
+/// Write `entry` to the chunk leaf `leaf` that [`probe`] found, as
+/// [`set_entry_from`] writes a chunk that has a leaf, without its walk.
+pub fn set_leaf<W: SlotWrite>(arena: &mut W, leaf: NodeIdx, entry: ChunkEntry)
+{
+    arena.set_node(leaf, Node::Chunk(entry));
+}
+
+/// Write `entry` to the chunk `index` of the table at `root` of `height`
+/// directory levels as [`set_entry_from`] does, from `found`, the chunk as
+/// [`probe`] or [`EntryReader::probe`] found it: to its leaf
+/// ([`set_leaf`]), or to a leaf taken from `cache` (as `set_entry_from`
+/// takes one) linked into the directory above it, neither with a walk; a
+/// chunk [`Probe::Missing`] its directory is written by
+/// [`set_entry_counted`]'s walk. A `Leaf` or `Absent` probe holds while the
+/// table changes by writes of other chunks' entries alone, which neither
+/// free nor replace a node; a `Missing` one only while the table has not
+/// changed since. Returns `false`, changing nothing, as `set_entry_from`
+/// does.
+pub fn set_probed<W: SlotWrite>(
+    arena: &mut W,
+    cache: &mut SlotCache,
+    root: &mut NodeIdx,
+    height: u32,
+    index: u64,
+    entry: ChunkEntry,
+    found: Probe,
+) -> bool
+{
+    match found
+    {
+        Probe::Leaf(leaf, _) =>
+        {
+            set_leaf(arena, leaf, entry);
+            true
+        }
+        Probe::Absent(dir) =>
+        {
+            if index >= capacity(height) || arena.available_with(cache) < 1
+            {
+                return false;
+            }
+            let Some(leaf) = arena.take(cache, Node::Chunk(entry), NODE_NULL)
+            else
+            {
+                return false;
+            };
+            set_child(arena, dir, digit(index, 1), leaf);
+            true
+        }
+        Probe::Missing(missing) =>
+        {
+            set_entry_counted(arena, cache, root, height, index, entry, missing)
+        }
+    }
 }
 
 /// Slots [`set_entry`] allocates to give each chunk from `first` to `last`,
@@ -1192,8 +1457,24 @@ pub fn set_entry_from<W: SlotWrite>(
     entry: ChunkEntry,
 ) -> bool
 {
-    if index >= capacity(height)
-        || arena.available_with(cache) < missing_slots(arena.reader(), *root, height, index)
+    let missing = missing_slots(arena.reader(), *root, height, index);
+    set_entry_counted(arena, cache, root, height, index, entry, missing)
+}
+
+/// [`set_entry_from`] for a chunk whose path lacks `missing` nodes, as
+/// [`missing_slots`] or [`probe`] counted them with no write of the table
+/// since, so the write walks the path once.
+pub fn set_entry_counted<W: SlotWrite>(
+    arena: &mut W,
+    cache: &mut SlotCache,
+    root: &mut NodeIdx,
+    height: u32,
+    index: u64,
+    entry: ChunkEntry,
+    missing: u64,
+) -> bool
+{
+    if index >= capacity(height) || arena.available_with(cache) < missing
     {
         return false;
     }
@@ -2193,6 +2474,155 @@ mod tests
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn an_entry_reader_reads_what_a_walk_from_the_root_reads()
+    {
+        for chunks in [1, 5, 6, 7, 36, 37, 300]
+        {
+            let height = table_height(chunks);
+            let mut a = arena();
+            let mut root = NODE_NULL;
+            for i in (0..chunks).filter(|i| i % 4 != 1 && i % 7 != 3)
+            {
+                assert!(set_entry(
+                    &mut a,
+                    &mut root,
+                    height,
+                    i,
+                    resident(0, 1 + (i % 15) as u32)
+                ));
+            }
+            let mut reader = EntryReader::new(&a, root, height);
+            // Ascending, descending and jumping across directories, and past
+            // the table's end.
+            let order = (0..chunks + 3)
+                .chain((0..chunks + 3).rev())
+                .chain((0..chunks).map(|i| (i * 13) % chunks));
+            for i in order
+            {
+                assert_eq!(
+                    reader.entry(i),
+                    entry(&a, root, height, i),
+                    "{chunks} chunks, {i}"
+                );
+                if let Some(found) = reader.probe(i)
+                {
+                    assert_eq!(found, probe(&a, root, height, i), "{chunks} chunks, {i}");
+                }
+                else
+                {
+                    assert_eq!(entry(&a, root, height, i), ChunkEntry::UNBACKED);
+                    assert!(missing_slots(&a, root, height, i) > 1);
+                }
+            }
+        }
+        // An empty table.
+        let a = arena();
+        let mut reader = EntryReader::new(&a, NODE_NULL, table_height(40));
+        assert_eq!(reader.entry(17), ChunkEntry::UNBACKED);
+    }
+
+    #[test]
+    fn a_probe_reads_the_entry_and_the_missing_slots_a_walk_each_reads()
+    {
+        for chunks in [1, 5, 6, 7, 36, 37, 300]
+        {
+            let height = table_height(chunks);
+            let mut a = arena();
+            let mut root = NODE_NULL;
+            for i in (0..chunks).filter(|i| i % 4 != 1 && i % 37 != 3)
+            {
+                assert!(set_entry(
+                    &mut a,
+                    &mut root,
+                    height,
+                    i,
+                    resident(0, 1 + (i % 15) as u32)
+                ));
+            }
+            for i in 0..chunks + 3
+            {
+                let probe = probe(&a, root, height, i);
+                assert_eq!(
+                    probe.entry(),
+                    entry(&a, root, height, i),
+                    "{chunks} chunks, {i}"
+                );
+                assert_eq!(
+                    probe.missing(),
+                    missing_slots(&a, root, height, i),
+                    "{chunks}, {i}"
+                );
+                // A leaf written through the probe reads back as a walk
+                // writes it.
+                if let Probe::Leaf(leaf, found) = probe
+                {
+                    let pinned = found.pin();
+                    set_leaf(&mut a, leaf, pinned);
+                    assert_eq!(entry(&a, root, height, i), pinned);
+                    set_leaf(&mut a, leaf, found);
+                }
+            }
+        }
+    }
+
+    /// A write from a probe leaves the table as a walk from the root's write
+    /// leaves it, for a chunk with its leaf, one under a directory the table
+    /// holds and one under none; a probe of a leaf or of a directory holds
+    /// while other chunks' entries are written, as a window's records write
+    /// them.
+    #[test]
+    fn a_write_from_a_probe_writes_what_a_walk_from_the_root_writes()
+    {
+        for chunks in [1, 5, 6, 7, 36, 37, 300]
+        {
+            let height = table_height(chunks);
+            let (mut a, mut b) = (arena(), arena());
+            let (mut ra, mut rb) = (NODE_NULL, NODE_NULL);
+            // Every other group of 36 chunks left empty, so some chunks lack
+            // the directory above their leaf.
+            for i in (0..chunks).filter(|i| i % 4 != 1 && (i / 36) % 2 == 0)
+            {
+                assert!(set_entry(&mut a, &mut ra, height, i, resident(0, 1)));
+                assert!(set_entry(&mut b, &mut rb, height, i, resident(0, 1)));
+            }
+            // Every chunk probed before any is written; a probe that counts
+            // missing nodes is taken again at its write, since a write before
+            // it may have made them.
+            let probes: Vec<Probe> = (0..chunks).map(|i| probe(&a, ra, height, i)).collect();
+            if height > 0
+            {
+                assert!(probes.iter().any(|p| matches!(p, Probe::Absent(_))));
+            }
+            let mut none = SlotCache::EMPTY;
+            for (i, &found) in (0..chunks).zip(&probes)
+            {
+                let found = if let Probe::Missing(_) = found
+                {
+                    probe(&a, ra, height, i)
+                }
+                else
+                {
+                    found
+                };
+                let written = resident(0, 2 + (i % 13) as u32);
+                assert!(set_probed(
+                    &mut a, &mut none, &mut ra, height, i, written, found
+                ));
+                assert!(set_entry(&mut b, &mut rb, height, i, written));
+            }
+            for i in 0..chunks + 3
+            {
+                assert_eq!(
+                    entry(&a, ra, height, i),
+                    entry(&b, rb, height, i),
+                    "{chunks} chunks, {i}"
+                );
+            }
+            assert_eq!(a.free_count(), b.free_count(), "{chunks} chunks");
         }
     }
 

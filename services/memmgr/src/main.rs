@@ -4221,11 +4221,6 @@ fn fault_region(
 /// What the section of a demand fault with G held shared left its turn
 /// ([`shared_fault`]).
 #[derive(Clone, Copy)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "returned by value once per fault and matched at once, never stored: \
-              the window's runs stay on the stack of the turn that recorded them"
-)]
 enum SharedFault
 {
     /// The message is not the common demand fault, or its admission
@@ -4241,7 +4236,8 @@ enum SharedFault
     {
         tail: bool
     },
-    /// The window's runs are recorded on their chunks, charged and pinned,
+    /// The window's runs ([`Answer::runs`]) are recorded on their chunks,
+    /// charged and pinned,
     /// but a zero ([`Placing::Prepare`]), which maps nothing, or a map
     /// ([`Placing::Map`], indexed across the runs' maps) failed with G
     /// released; the turn ends the fault under an exclusive hold
@@ -4249,8 +4245,8 @@ enum SharedFault
     Unplaced(SharedRun, Placing<i64>),
 }
 
-/// The runs a demand fault's window recorded with G held shared
-/// ([`record_shared`]).
+/// The fault whose window's runs [`record_shared`] recorded with G held
+/// shared, the runs themselves in [`Answer::runs`].
 #[derive(Clone, Copy)]
 struct SharedRun
 {
@@ -4258,9 +4254,6 @@ struct SharedRun
     rec: NodeIdx,
     /// The region's slot.
     reg: NodeIdx,
-    /// The window's runs, the faulting chunk's first, each backing its chunk
-    /// whole.
-    runs: WindowRuns,
     /// The process's delegated address space.
     aspace_cap: u64,
     /// The region's protection.
@@ -4302,8 +4295,7 @@ fn shared_fault(req: &IpcMessage, answer: &mut Answer, slot: usize) -> SharedFau
         return SharedFault::Escalate;
     };
     drop(held);
-    let runs = run.runs;
-    let frames = runs.frames();
+    let frames = answer.runs.frames();
     let jobs = window_jobs(frames, run.prot);
     // Write the runs before the process can read them (services/memmgr/docs/
     // memory-pool.md § Frame contents), each before the first map, so a zero
@@ -4321,12 +4313,9 @@ fn shared_fault(req: &IpcMessage, answer: &mut Answer, slot: usize) -> SharedFau
         return SharedFault::Unplaced(run, failure);
     }
     let held = read_ledger(slot, HoldKind::FaultEnd);
-    for frame in frames
-    {
-        // SAFETY: as in record_shared: this thread holds G shared and the
-        // faulting process's stripe.
-        unsafe { held.unpin_shared(run.rec, run.reg, frame.va) };
-    }
+    // SAFETY: as in record_shared: this thread holds G shared and the
+    // faulting process's stripe.
+    unsafe { held.unpin_shared_runs(run.rec, run.reg, &answer.runs) };
     answer.set_status(syscall_abi::FAULT_REPLY_RESUME);
     let tail = tail_due(&held, answer);
     drop(held);
@@ -4339,7 +4328,8 @@ fn shared_fault(req: &IpcMessage, answer: &mut Answer, slot: usize) -> SharedFau
 
 /// Section A of a fault served with G held shared ([`shared_fault`]): find
 /// the faulting process and region, and record the runs of the fault's window
-/// on their chunks ([`free_pool::Ledger::fault_shared_window`]), with the
+/// on their chunks ([`free_pool::Ledger::fault_shared_window`]) and in
+/// [`Answer::runs`], with the
 /// admission `admissible` reads, the growth floor its reserve, the window's
 /// further chunks only at NORMAL ([`last_pressure_state`]); then send the limit event
 /// of each node of the process's chain at its max, as a section's end does
@@ -4369,7 +4359,7 @@ fn record_shared(l: &MemLedger, req: &IpcMessage, answer: &mut Answer) -> Option
     // process the fault's badge names (`stripe_key`), which its turn took
     // before G; `answer.cache` and `answer.slots` are this thread's caches,
     // which no other thread reaches.
-    let runs = unsafe {
+    unsafe {
         l.fault_shared_window(
             rec,
             reg,
@@ -4379,6 +4369,7 @@ fn record_shared(l: &MemLedger, req: &IpcMessage, answer: &mut Answer) -> Option
             reserve,
             last_pressure_state(),
             pool_total_pages(),
+            &mut answer.runs,
         )
     }
     .ok()?;
@@ -4391,7 +4382,6 @@ fn record_shared(l: &MemLedger, req: &IpcMessage, answer: &mut Answer) -> Option
     Some(SharedRun {
         rec,
         reg,
-        runs,
         aspace_cap,
         prot: region.prot,
     })
@@ -4423,7 +4413,8 @@ fn tail_due(l: &MemLedger, answer: &Answer) -> bool
 }
 
 /// End, under an exclusive hold of G, the fault `req` whose window's runs
-/// `run` [`shared_fault`] recorded but did not place, for `failure`. A map
+/// The window of the fault `run`, its runs in [`Answer::runs`], which
+/// [`shared_fault`] recorded but did not place, for `failure`. A map
 /// that failed is funded and made again as [`back_fault_span`]'s is
 /// ([`fund_and_place`]). The runs mapped whole, the faulting chunk's first,
 /// are kept and the rest taken back ([`settle_window`]). When not even the
@@ -4439,7 +4430,7 @@ fn place_unplaced(
 )
 {
     held.set_kind(HoldKind::FaultTake);
-    let runs = run.runs;
+    let runs = answer.runs;
     let frames = runs.frames();
     let Some(&frame) = frames.first()
     else
@@ -7296,6 +7287,11 @@ struct Answer
     /// and handed to its exclusive hold ([`record_shared`], [`fault_region`]),
     /// cleared at each turn's start.
     found: Option<(NodeIdx, NodeIdx)>,
+    /// The runs of the window the turn's fault recorded with G held shared
+    /// ([`record_shared`]), which [`shared_fault`] places, or an exclusive
+    /// hold settles when it could not ([`place_unplaced`]); kept here so the
+    /// window is written once and not copied.
+    runs: WindowRuns,
     /// memmgr's used `CSpace` slots when the last receive returned, on a
     /// one-CPU system ([`sole_receiver_cspace_used`]).
     #[cfg(debug_assertions)]
@@ -7325,6 +7321,7 @@ impl Answer
             cache: NODE_NULL,
             slots: SlotCache::EMPTY,
             found: None,
+            runs: WindowRuns::EMPTY,
             #[cfg(debug_assertions)]
             used_at_receive: None,
         }

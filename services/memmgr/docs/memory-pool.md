@@ -482,6 +482,18 @@ less than its chunk, so it takes the exclusive hold. Every chunk of a window is 
 section, at most `WINDOW_MAX` / `DEMAND_CHUNK_PAGES` (4) chunks, which bounds the section as one
 `FILL_REGION` stretch of `FILL_CHUNKS` chunks bounds its own.
 
+A window spares the per-fault part of a fault's cost, never the per-chunk part. The per-fault part
+is the fault's delivery to memmgr, memmgr's turn and the resume, which a window pays once. The
+per-chunk part stays because the chunk is the record unit, so each chunk of a window is a run of its
+own with its own Memory cap: each takes one zero and one map, two kernel calls that each pin and
+check that cap, besides the zeroing of its pages and its record. Only a run that backs more than
+one chunk would spare those calls. memmgr's bookkeeping does not add a walk of the chunk table per
+chunk. The window's read of the masks walks the table to the directory above the faulting chunk,
+and once more for each directory its reads cross. The records write from what that read found, and
+walk only to make the path of a chunk whose directory the table lacks. In the next section the
+unpins walk to those directories again, since a node read under one hold of G is not kept past
+its release.
+
 ---
 
 ## Chunk table

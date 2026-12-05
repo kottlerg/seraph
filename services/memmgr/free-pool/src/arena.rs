@@ -61,18 +61,24 @@ pub struct FrameDesc
     pub charge: NodeIdx,
 }
 
+impl FrameDesc
+{
+    /// The frame of no run: no cap, no pages, no region id, no charge node.
+    pub const EMPTY: Self = Self {
+        cap_slot: 0,
+        page_count: 0,
+        phys_base: 0,
+        va: 0,
+        region_id: NO_REGION_ID,
+        charge: NODE_NULL,
+    };
+}
+
 impl Default for FrameDesc
 {
     fn default() -> Self
     {
-        Self {
-            cap_slot: 0,
-            page_count: 0,
-            phys_base: 0,
-            va: 0,
-            region_id: NO_REGION_ID,
-            charge: NODE_NULL,
-        }
+        Self::EMPTY
     }
 }
 

@@ -105,6 +105,23 @@ pub struct WindowRuns
 
 impl WindowRuns
 {
+    /// No runs, for a window's to be written over ([`Self::start`]).
+    pub const EMPTY: Self = Self {
+        frames: [FrameDesc::EMPTY; WINDOW_CHUNKS],
+        count: 0,
+    };
+
+    /// Begin the runs of a window whose faulting chunk `frame` backs, in
+    /// place of the runs held.
+    pub fn start(&mut self, frame: FrameDesc)
+    {
+        if let Some(first) = self.frames.first_mut()
+        {
+            *first = frame;
+            self.count = 1;
+        }
+    }
+
     /// The runs of a window whose faulting chunk `frame` backs.
     #[must_use]
     pub const fn one(frame: FrameDesc) -> Self

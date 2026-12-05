@@ -4880,6 +4880,31 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         reserve: u64,
     ) -> Result<FrameDesc, Escalate>
     {
+        // SAFETY: the caller's contract.
+        unsafe { self.fault_shared_probed(rec, reg, page_base, cache, slots, reserve, None) }
+    }
+
+    /// [`Ledger::fault_shared`], given the faulting chunk as [`chunk::probe`]
+    /// found it within the same hold, or `None` to probe it here.
+    ///
+    /// # Safety
+    /// As [`Ledger::fault_shared`]'s, and `probe`, when given, read under
+    /// the hold the caller holds now, with no write of the table since.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "fault_shared's arguments and the faulting chunk's probe"
+    )]
+    unsafe fn fault_shared_probed(
+        &self,
+        rec: NodeIdx,
+        reg: NodeIdx,
+        page_base: u64,
+        cache: NodeIdx,
+        slots: &mut SlotCache,
+        reserve: u64,
+        probe: Option<chunk::Probe>,
+    ) -> Result<FrameDesc, Escalate>
+    {
         const PAGES: u64 = DEMAND_CHUNK_PAGES as u64;
         let charged = self.record(rec).ok_or(Escalate::Path)?.budget;
         let mut node = self.region_node(reg).ok_or(Escalate::Path)?;
@@ -4891,14 +4916,15 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         let (chunk_base, chunk_pages) = chunk_for(&region, page_base);
         let height = chunk::table_height(chunk_count(&region));
         let index = chunk_index(&region, page_base);
-        let entry = chunk::entry(&self.arena, node.table, height, index);
+        let probe = probe.unwrap_or_else(|| chunk::probe(&self.arena, node.table, height, index));
+        let entry = probe.entry();
         if chunk_pages != DEMAND_CHUNK_PAGES
             || entry.state() != ChunkState::Unbacked
             || entry.back(0, DEMAND_CHUNK_PAGES, NODE_NULL).is_err()
         {
             return Err(Escalate::Path);
         }
-        if slots.len() < chunk::missing_slots(&self.arena, node.table, height, index)
+        if slots.len() < probe.missing()
         {
             return Err(Escalate::Slots);
         }
@@ -4937,7 +4963,16 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             unsafe { budget::unreserve(&self.arena, charged, PAGES) };
             return Err(Escalate::Path);
         };
-        if !chunk::set_entry_from(&mut owned, slots, &mut node.table, height, index, backed)
+        let written = chunk::set_probed(
+            &mut owned,
+            slots,
+            &mut node.table,
+            height,
+            index,
+            backed,
+            probe,
+        );
+        if !written
         {
             self.pool.unreserve_listed(PAGES);
             // SAFETY: as above.
@@ -4976,45 +5011,102 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// As [`Ledger::fault_shared`]'s.
     pub unsafe fn unpin_shared(&self, rec: NodeIdx, reg: NodeIdx, va: u64)
     {
-        let Some(mut node) = self.region_node(reg)
+        let Some(node) = self.region_node(reg)
         else
         {
             return;
         };
         let height = chunk::table_height(chunk_count(&node.region()));
         let index = chunk_index(&node.region(), va);
-        let entry = chunk::entry(&self.arena, node.table, height, index);
+        // The fault's record gave the chunk its leaf, so the write takes no
+        // slot and leaves the table's root as it is.
+        let chunk::Probe::Leaf(leaf, entry) = chunk::probe(&self.arena, node.table, height, index)
+        else
+        {
+            return;
+        };
         let unpinned = entry.unpin();
-        // SAFETY: the caller's contract makes the region node and the chunk
-        // table of `rec` the calling thread's alone.
-        let mut owned = unsafe { self.arena.owned() };
-        // The chunk's leaf exists, so the write takes no slot.
-        let mut no_slots = SlotCache::EMPTY;
         if unpinned == entry
-            || !chunk::set_entry_from(
-                &mut owned,
-                &mut no_slots,
-                &mut node.table,
-                height,
-                index,
-                unpinned,
-            )
         {
             return;
         }
-        owned.set_node(reg, Node::Region(node));
+        // SAFETY: the caller's contract makes the region node and the chunk
+        // table of `rec` the calling thread's alone.
+        let mut owned = unsafe { self.arena.owned() };
+        chunk::set_leaf(&mut owned, leaf, unpinned);
         // SAFETY: as above.
         unsafe { self.count_entry_shared(rec, &node, entry, unpinned) };
+    }
+
+    /// [`Ledger::unpin_shared`] of each of `runs`, the runs of one window
+    /// [`Ledger::fault_shared_window`] recorded, their chunks' leaves read
+    /// through one [`chunk::EntryReader`], so a chunk under the directory of
+    /// the one before it walks no path.
+    ///
+    /// # Safety
+    /// As [`Ledger::fault_shared`]'s.
+    pub unsafe fn unpin_shared_runs(&self, rec: NodeIdx, reg: NodeIdx, runs: &WindowRuns)
+    {
+        let Some(node) = self.region_node(reg)
+        else
+        {
+            return;
+        };
+        let region = node.region();
+        let mut leaves = [None; window::WINDOW_CHUNKS];
+        {
+            let height = chunk::table_height(chunk_count(&region));
+            let mut entries = chunk::EntryReader::new(&self.arena, node.table, height);
+            for (leaf, frame) in leaves.iter_mut().zip(runs.frames())
+            {
+                // The fault's record gave the chunk its leaf, so the write
+                // takes no slot and leaves the table's root as it is.
+                if let Some(chunk::Probe::Leaf(at, entry)) =
+                    entries.probe(chunk_index(&region, frame.va))
+                {
+                    *leaf = Some((at, entry));
+                }
+            }
+        }
+        // SAFETY: the caller's contract makes the region node and the chunk
+        // table of `rec` the calling thread's alone.
+        let mut owned = unsafe { self.arena.owned() };
+        for (at, entry) in leaves.into_iter().flatten()
+        {
+            let unpinned = entry.unpin();
+            if unpinned != entry
+            {
+                chunk::set_leaf(&mut owned, at, unpinned);
+                // SAFETY: as above.
+                unsafe { self.count_entry_shared(rec, &node, entry, unpinned) };
+            }
+        }
     }
 
     /// The window a demand fault on `page_base` of region `reg` backs
     /// ([`window::fault_span`]), from the backed masks of the region's chunks
     /// and its isolation score ([`RegionNode::fault_score`]): `None` when
     /// `reg` holds no region, or the page lies outside it or is backed. It
-    /// reads at most [`window::SPAN_READS`] chunk entries, each a walk of the
-    /// chunk's path in the table, and never a run.
+    /// reads at most [`window::SPAN_READS`] chunk entries, through one
+    /// [`chunk::EntryReader`], so an entry under the directory of the last
+    /// one read costs its leaf's slot alone, and never a run.
     #[must_use]
     pub fn demand_window(&self, reg: NodeIdx, page_base: u64) -> Option<FaultSpan>
+    {
+        self.demand_window_probed(reg, page_base, &mut WindowProbes::around(0))
+    }
+
+    /// [`Self::demand_window`], which records in `probes` the faulting
+    /// page's chunk and each chunk near it whose mask the window read, as
+    /// [`chunk::EntryReader::probe`] finds them through the reader that reads
+    /// the masks, so the window's records within the same hold
+    /// ([`Ledger::fault_shared_window`]) walk no path the read walked.
+    fn demand_window_probed(
+        &self,
+        reg: NodeIdx,
+        page_base: u64,
+        probes: &mut WindowProbes,
+    ) -> Option<FaultSpan>
     {
         let node = self.region_node(reg)?;
         let region = node.region();
@@ -5024,14 +5116,26 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         }
         let height = chunk::table_height(chunk_count(&region));
         let page = page_base.saturating_sub(region.va_base) / PAGE_SIZE;
+        let mut entries = chunk::EntryReader::new(&self.arena, node.table, height);
+        *probes =
+            WindowProbes::around(page.checked_div(u64::from(DEMAND_CHUNK_PAGES)).unwrap_or(0));
         window::fault_span(
             page,
             region.len.div_ceil(PAGE_SIZE),
             node.fault_score(),
             |index| {
+                let entry = if probes.holds(index)
+                {
+                    let found = entries.probe(index);
+                    probes.set(index, found);
+                    found.map_or(ChunkEntry::UNBACKED, chunk::Probe::entry)
+                }
+                else
+                {
+                    entries.entry(index)
+                };
                 // A chunk in any state but unbacked with no backed page holds
                 // data somewhere, or is declined: no window covers it.
-                let entry = chunk::entry(&self.arena, node.table, height, index);
                 if entry.backed() == 0 && entry.state() != ChunkState::Unbacked
                 {
                     u16::MAX
@@ -5104,8 +5208,10 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// exclusive hold, which takes runs and slots from the pool and the arena,
     /// so a window is never cut short for want of the caches. A further chunk
     /// is a prefetch, so its refusal changes nothing of its own and ends the
-    /// window, the chunks before it recorded. Returns the runs, the faulting
-    /// chunk's first; each ends as one [`Ledger::fault_shared`] recorded does.
+    /// window, the chunks before it recorded. Writes the runs to `runs`, the
+    /// faulting chunk's first, in place of the runs it held, so a window is
+    /// not copied on its way to the caller; each ends as one
+    /// [`Ledger::fault_shared`] recorded does.
     ///
     /// # Safety
     /// As [`Ledger::fault_shared`]'s.
@@ -5114,11 +5220,12 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// The [`Escalate`] that sends the fault to an exclusive hold, nothing
     /// changed: [`Escalate::Path`] when the window does not cover the
     /// faulting page's chunk whole, [`Self::shared_window_room`]'s, and
-    /// [`Ledger::fault_shared`]'s for that chunk.
+    /// [`Ledger::fault_shared`]'s for that chunk; `runs` is unchanged then.
     #[expect(
         clippy::too_many_arguments,
         reason = "the fault's record, region and page, the thread's run and slot caches, the \
-                  reserve, and the pressure state and pool size its further chunks read"
+                  reserve, the pressure state and pool size its further chunks read, and the \
+                  runs it writes"
     )]
     pub unsafe fn fault_shared_window(
         &self,
@@ -5130,9 +5237,13 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         reserve: u64,
         last: PressureState,
         pool_total: u64,
-    ) -> Result<WindowRuns, Escalate>
+        runs: &mut WindowRuns,
+    ) -> Result<(), Escalate>
     {
-        let span = self.demand_window(reg, page_base).ok_or(Escalate::Path)?;
+        let mut probes = WindowProbes::around(0);
+        let span = self
+            .demand_window_probed(reg, page_base, &mut probes)
+            .ok_or(Escalate::Path)?;
         let region = self.region(reg).ok_or(Escalate::Path)?;
         let page = page_base.saturating_sub(region.va_base) / PAGE_SIZE;
         let (first, end) = span.in_chunk(page);
@@ -5141,20 +5252,24 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             return Err(Escalate::Path);
         }
         // The caches are checked for a window that may extend; whether it
-        // does is read again once the faulting chunk's charge is taken.
-        let extends = self.window_extends(last, pool_total);
+        // does is read again once the faulting chunk's charge is taken. A
+        // window of the faulting chunk alone reads neither.
+        let extends = span.further(page).next().is_some() && self.window_extends(last, pool_total);
         if extends
         {
-            self.shared_window_room(reg, page, &span, cache, slots)?;
+            self.shared_window_room(reg, page, &span, cache, slots, &probes)?;
         }
-        // SAFETY: the caller's contract.
-        let frame = unsafe { self.fault_shared(rec, reg, page_base, cache, slots, reserve) }?;
+        let probe = probes.get(page.checked_div(u64::from(DEMAND_CHUNK_PAGES)).unwrap_or(0));
+        // SAFETY: the caller's contract; the probe was read within this hold,
+        // and nothing has written the table since.
+        let frame =
+            unsafe { self.fault_shared_probed(rec, reg, page_base, cache, slots, reserve, probe) }?;
         // SAFETY: as above.
         unsafe { self.set_fault_score_shared(reg, span.score) };
-        let mut runs = WindowRuns::one(frame);
+        runs.start(frame);
         if !extends || !self.window_extends(last, pool_total)
         {
-            return Ok(runs);
+            return Ok(());
         }
         for index in span.further(page)
         {
@@ -5165,24 +5280,34 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             let va = region
                 .va_base
                 .saturating_add(index.saturating_mul(CHUNK_BYTES));
+            // A further chunk's leaf, or the directory above it, read within
+            // this hold, holds across the records of the window's chunks
+            // before it, which write other chunks' entries alone; a count of
+            // missing nodes does not (`chunk::set_probed`).
+            let probe = probes
+                .get(index)
+                .filter(|found| !matches!(found, chunk::Probe::Missing(_)));
             // SAFETY: as above.
-            let Ok(frame) = (unsafe { self.fault_shared(rec, reg, va, cache, slots, reserve) })
+            let Ok(frame) =
+                (unsafe { self.fault_shared_probed(rec, reg, va, cache, slots, reserve, probe) })
             else
             {
                 break;
             };
             runs.push(frame);
         }
-        Ok(runs)
+        Ok(())
     }
 
     /// Whether the caches of the faulting thread hold what the window `span`
     /// of a fault on the page `page` of region `reg` takes with G held
     /// shared ([`Ledger::fault_shared_window`]): a run of the run cache
     /// `cache` for each of its chunks, and in `slots` each node of their
-    /// paths the chunk table lacks ([`chunk::missing_slots_span`]). Read
-    /// under either hold of G, as only the calling thread takes from its
-    /// caches.
+    /// paths the chunk table lacks: the sum of what the window's chunks'
+    /// `probes` count when each further chunk has its leaf or the directory
+    /// above it, whose missing nodes no other chunk of the window shares, and
+    /// otherwise [`chunk::missing_slots_span`]'s walk. Read under either hold
+    /// of G, as only the calling thread takes from its caches.
     ///
     /// # Errors
     /// [`Escalate::Cache`] or [`Escalate::Slots`] for the cache short of
@@ -5194,11 +5319,13 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         span: &FaultSpan,
         cache: NodeIdx,
         slots: &SlotCache,
+        probes: &WindowProbes,
     ) -> Result<(), Escalate>
     {
         const PAGES: u64 = DEMAND_CHUNK_PAGES as u64;
         let faulting = page / PAGES;
         let (mut low, mut high, mut chunks) = (faulting, faulting, 1u64);
+        let mut counted = probes.get(faulting).map(chunk::Probe::missing);
         for index in span
             .further(page)
             .take(window::WINDOW_CHUNKS.saturating_sub(1))
@@ -5206,6 +5333,14 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             low = low.min(index);
             high = high.max(index);
             chunks = chunks.saturating_add(1);
+            counted = match probes.get(index)
+            {
+                Some(found @ (chunk::Probe::Leaf(..) | chunk::Probe::Absent(_))) =>
+                {
+                    counted.map(|sum| sum.saturating_add(found.missing()))
+                }
+                Some(chunk::Probe::Missing(_)) | None => None,
+            };
         }
         if chunks == 1
         {
@@ -5215,9 +5350,17 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         {
             return Err(Escalate::Cache);
         }
-        let node = self.region_node(reg).ok_or(Escalate::Path)?;
-        let height = chunk::table_height(chunk_count(&node.region()));
-        if slots.len() < chunk::missing_slots_span(&self.arena, node.table, height, low, high)
+        let missing = if let Some(sum) = counted
+        {
+            sum
+        }
+        else
+        {
+            let node = self.region_node(reg).ok_or(Escalate::Path)?;
+            let height = chunk::table_height(chunk_count(&node.region()));
+            chunk::missing_slots_span(&self.arena, node.table, height, low, high)
+        };
+        if slots.len() < missing
         {
             return Err(Escalate::Slots);
         }
@@ -7278,6 +7421,65 @@ fn retire_entry<S: SlotStore, W: WordStore>(
     }
 }
 
+/// The chunks of a demand fault's window as one [`chunk::EntryReader`]
+/// found them while [`Ledger::demand_window_probed`] read their masks: the
+/// faulting chunk and each within [`window::WINDOW_CHUNKS`] - 1 chunks of
+/// it, a chunk not read, or whose directory the table lacks, `None`.
+struct WindowProbes
+{
+    /// The faulting chunk's index in its region.
+    faulting: u64,
+    /// The probe of the chunk `faulting - (WINDOW_CHUNKS - 1) + i` at `i`.
+    probes: [Option<chunk::Probe>; WINDOW_SPREAD],
+}
+
+/// The chunks [`WindowProbes`] holds: the faulting one and
+/// [`window::WINDOW_CHUNKS`] - 1 on each side of it, the most a window
+/// reaches past it either way.
+const WINDOW_SPREAD: usize = window::WINDOW_CHUNKS.saturating_mul(2).saturating_sub(1);
+
+impl WindowProbes
+{
+    /// No probe, for a fault on the chunk `faulting`.
+    const fn around(faulting: u64) -> Self
+    {
+        Self {
+            faulting,
+            probes: [None; WINDOW_SPREAD],
+        }
+    }
+
+    /// The position in [`Self::probes`] of the chunk `index`, `None` past
+    /// them.
+    fn at(&self, index: u64) -> Option<usize>
+    {
+        let reach = u64::try_from(window::WINDOW_CHUNKS.saturating_sub(1)).ok()?;
+        let at = index.checked_add(reach)?.checked_sub(self.faulting)?;
+        usize::try_from(at).ok().filter(|&at| at < WINDOW_SPREAD)
+    }
+
+    /// Whether the chunk `index` is one the probes hold.
+    fn holds(&self, index: u64) -> bool
+    {
+        self.at(index).is_some()
+    }
+
+    /// The chunk `index` as the reader found it.
+    fn get(&self, index: u64) -> Option<chunk::Probe>
+    {
+        self.probes.get(self.at(index)?).copied().flatten()
+    }
+
+    /// Keep `found`, the chunk `index` as the reader found it.
+    fn set(&mut self, index: u64, found: Option<chunk::Probe>)
+    {
+        if let Some(slot) = self.at(index).and_then(|at| self.probes.get_mut(at))
+        {
+            *slot = found;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests
 {
@@ -9286,6 +9488,35 @@ mod tests
         }
     }
 
+    /// The runs [`Ledger::fault_shared_window`] writes for a fault on `va`,
+    /// or its error.
+    ///
+    /// # Safety
+    /// As [`Ledger::fault_shared_window`]'s.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Ledger::fault_shared_window's arguments but the runs it writes"
+    )]
+    unsafe fn shared_window(
+        l: &Ledger<VecStore, VecWords>,
+        rec: NodeIdx,
+        reg: NodeIdx,
+        va: u64,
+        cache: NodeIdx,
+        slots: &mut SlotCache,
+        reserve: u64,
+        last: PressureState,
+        total: u64,
+    ) -> Result<WindowRuns, Escalate>
+    {
+        let mut runs = WindowRuns::EMPTY;
+        // SAFETY: the caller's contract.
+        unsafe {
+            l.fault_shared_window(rec, reg, va, cache, slots, reserve, last, total, &mut runs)
+        }?;
+        Ok(runs)
+    }
+
     /// A window past the faulting chunk at `Normal` pressure records each
     /// further chunk as a shared fault of its own would, nearest first; below
     /// `Normal` it records the faulting chunk alone, and leaves the further
@@ -9307,7 +9538,8 @@ mod tests
         assert!(l.window_extends(PressureState::START, total));
         // SAFETY: one thread, which owns the caches, reaches the ledger.
         let runs = unsafe {
-            l.fault_shared_window(
+            shared_window(
+                &l,
                 rec,
                 reg,
                 va,
@@ -9345,7 +9577,17 @@ mod tests
         assert!(!a.window_extends(PressureState::START, tight));
         // SAFETY: as above.
         let runs = unsafe {
-            a.fault_shared_window(rec, reg, va, cache, &mut sa, 0, PressureState::START, tight)
+            shared_window(
+                &a,
+                rec,
+                reg,
+                va,
+                cache,
+                &mut sa,
+                0,
+                PressureState::START,
+                tight,
+            )
         }
         .unwrap();
         assert_eq!(runs.frames().len(), 1);
@@ -9363,6 +9605,112 @@ mod tests
         assert_eq!(a.region_node(reg).unwrap().fault_score(), span.score);
     }
 
+    /// A window records and unpins on each of its chunks what a shared fault
+    /// and an unpin of that chunk alone do, whether the directory above its
+    /// further chunks exists or not, and asks the thread's slot cache for the
+    /// nodes its chunks' paths lack and no more.
+    #[test]
+    fn a_shared_window_records_and_unpins_what_a_shared_fault_of_each_chunk_does()
+    {
+        let va = BASE + 4 * CHUNK;
+        let chunks: Vec<u64> = (4..8).map(|index| BASE + index * CHUNK).collect();
+        // Chunk 11 backed first gives chunks 6 and 7 the directory above
+        // their leaves before the window reads them.
+        for ahead in [None, Some(BASE + 11 * CHUNK)]
+        {
+            let (mut a, rec, reg, cache, mut sa) = shared_fault_ledger(16);
+            let (mut b, _, _, _, mut sb) = shared_fault_ledger(16);
+            for (l, slots) in [(&mut a, &mut sa), (&mut b, &mut sb)]
+            {
+                back_shared_prefix(l, rec, reg, cache, slots, 4);
+                if let Some(at) = ahead
+                {
+                    l.arena.fill_cache(slots);
+                    // SAFETY: one thread, which owns the caches, reaches the
+                    // ledger.
+                    unsafe { l.fault_shared(rec, reg, at, cache, slots, 0) }.unwrap();
+                    // SAFETY: as above.
+                    unsafe { l.unpin_shared(rec, reg, at) };
+                }
+            }
+            b.arena.fill_cache(&mut sb);
+            let node = a.region_node(reg).unwrap();
+            let height = chunk::table_height(chunk_count(&node.region()));
+            let need = chunk::missing_slots_span(&a.arena, node.table, height, 4, 7);
+            assert!(need > 0);
+            let total = pool_pages(&a);
+            let trim = |l: &mut Ledger<VecStore, VecWords>, slots: &mut SlotCache, len| {
+                l.arena.fill_cache(slots);
+                // Each slot taken from the cache goes back to the free list,
+                // so the slots the two ledgers hold stay equal.
+                while slots.len() > len
+                {
+                    let slot = l.arena.take(slots, Node::Free, NODE_NULL).unwrap();
+                    l.arena.free(slot);
+                }
+            };
+            trim(&mut a, &mut sa, need - 1);
+            // SAFETY: as above.
+            let short = unsafe {
+                shared_window(
+                    &a,
+                    rec,
+                    reg,
+                    va,
+                    cache,
+                    &mut sa,
+                    0,
+                    PressureState::START,
+                    total,
+                )
+            };
+            assert_eq!(short, Err(Escalate::Slots), "{ahead:?}");
+            trim(&mut a, &mut sa, need);
+            // SAFETY: as above.
+            let runs = unsafe {
+                shared_window(
+                    &a,
+                    rec,
+                    reg,
+                    va,
+                    cache,
+                    &mut sa,
+                    0,
+                    PressureState::START,
+                    total,
+                )
+            }
+            .unwrap();
+            assert_eq!(
+                runs.frames().iter().map(|f| f.va).collect::<Vec<u64>>(),
+                chunks,
+                "{ahead:?}"
+            );
+            // SAFETY: as above.
+            unsafe { a.unpin_shared_runs(rec, reg, &runs) };
+            for frame in runs.frames()
+            {
+                // SAFETY: as above.
+                let alone = unsafe { b.fault_shared(rec, reg, frame.va, cache, &mut sb, 0) };
+                assert_eq!(alone, Ok(*frame), "{ahead:?}");
+            }
+            for frame in runs.frames()
+            {
+                // SAFETY: as above.
+                unsafe { b.unpin_shared(rec, reg, frame.va) };
+            }
+            for index in 0..12
+            {
+                let at = BASE + index * CHUNK;
+                assert_eq!(
+                    shared_fault_state(&a, rec, reg, cache, &sa, at),
+                    shared_fault_state(&b, rec, reg, cache, &sb, at),
+                    "{ahead:?}, chunk {index}"
+                );
+            }
+        }
+    }
+
     /// A window whose chunks the thread's run cache cannot all serve goes to
     /// an exclusive hold before anything changes, as does one whose chunks'
     /// paths need more slots than the thread's slot cache holds; the same
@@ -9375,7 +9723,17 @@ mod tests
             let total = pool_pages(l);
             // SAFETY: one thread, which owns the caches, reaches the ledger.
             unsafe {
-                l.fault_shared_window(rec, reg, va, cache, slots, 0, PressureState::START, total)
+                shared_window(
+                    l,
+                    rec,
+                    reg,
+                    va,
+                    cache,
+                    slots,
+                    0,
+                    PressureState::START,
+                    total,
+                )
             }
         };
         let window = |l: &Ledger<VecStore, VecWords>, reg| {
@@ -9466,7 +9824,8 @@ mod tests
             .unwrap();
         // SAFETY: as above.
         let runs = unsafe {
-            a.fault_shared_window(
+            shared_window(
+                &a,
                 rec,
                 reg,
                 va,
@@ -9500,7 +9859,8 @@ mod tests
         l.set_max(rec, subtree + 2 * u64::from(DEMAND_CHUNK_PAGES));
         // SAFETY: one thread, which owns the caches, reaches the ledger.
         let runs = unsafe {
-            l.fault_shared_window(
+            shared_window(
+                &l,
                 rec,
                 reg,
                 va,
@@ -9532,7 +9892,8 @@ mod tests
         let va = BASE + 10 * CHUNK;
         // SAFETY: one thread, which owns the caches, reaches the ledger.
         let runs = unsafe {
-            l.fault_shared_window(
+            shared_window(
+                &l,
                 rec,
                 reg,
                 va,
@@ -9552,7 +9913,8 @@ mod tests
         assert_eq!(
             // SAFETY: as above.
             unsafe {
-                l.fault_shared_window(
+                shared_window(
+                    &l,
                     rec,
                     reg,
                     at,

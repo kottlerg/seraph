@@ -919,11 +919,15 @@ Entry), so a process waits on the signal with no call of its own.
 memmgr keeps one registration per process: a second replaces the first, and
 memmgr deletes the cap the first carried, so a client holds one slot of
 memmgr's `CSpace` however often it registers. `PROCESS_DIED` deletes the cap.
-On each change of level memmgr sends `bits` on the cap once, and on each
+After a change of level memmgr sends `bits` on the cap, and after an
 opening of the draw room (`QUERY_POOL_STATUS` `data[16]` rising to
-`DEMAND_CHUNK_BYTES` or more) `draw_room_bits`, both in one send when one
-turn makes both; the send never blocks: a send to a Notification ORs the bits
-in and never waits, and bits not yet taken coalesce. So with the two masks
+`DEMAND_CHUNK_BYTES` or more) `draw_room_bits`, both in one send when both
+are due. A change reaches the registrants in a pass over the processes, a
+bounded number of them a turn ([`memory-pool.md`](memory-pool.md) § Memory
+pressure), so a registrant hears of it within one pass, and changes that come
+before the pass reaches it share that one send. The send never blocks: a send
+to a Notification ORs the bits in and never waits, and bits not yet taken
+coalesce. So with the two masks
 apart, a wake that carries `bits` says that the level changed at least once
 since the last, perhaps back to where it was, and one that carries
 `draw_room_bits` that the draw room opened; the level is read from

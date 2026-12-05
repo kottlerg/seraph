@@ -285,7 +285,8 @@ and never reclaims them. Each entry records:
   ([Memory pressure](#memory-pressure)), the head of the list of node
   handle states and memory objects the process owns
   ([Memory objects](#memory-objects)), and the head of the list of the limit
-  registrations it made and of its donation-end registration
+  registrations it made and of its donation-end registration, linked both
+  ways with the donation-end registration at its head
   ([Distribution policy](#distribution-policy)), and
   the count of its pages that are swapped ([Eviction](#eviction)), all of
   which go with the record.
@@ -331,13 +332,17 @@ handles carry, through one linear-hash index: a bucket array of arena indices, i
 memmgr's address space, that grows one page of buckets at a time from the pool. Linear hashing
 splits one bucket per step once the mean chain length passes two, so the array only ever appends and
 lookup stays constant-time on average; when the window is spent, buckets stop splitting and chains
-lengthen, which costs lookup time and bounds no capacity. A fault and a request for memory move
+lengthen, which costs lookup time and bounds no capacity. Each record also has a node of its own in
+the record tree, an AA tree ordered by badge (`BadgeLink`), made with the record and freed when its
+teardown begins: the eviction clock and `SWAP_TAKE`'s hand ([Eviction](#eviction)) and the
+pressure pass ([Memory pressure](#memory-pressure)) take the live records in badge order through
+it, one descent of O(log n) a step, whatever the index holds. A fault and a request for memory move
 their caller's record to the head of its chain as they find it, so a process's repeated faults and
 grants read one slot of the chain whatever records the badges of the boot placed before it. The
 window's base is fixed, not drawn per boot like the arena's: the array holds only arena indices.
 `REGISTER_PROCESS` returns `TOO_MANY_PROCESSES` only when the record's node, its caps node, its
-budget node or, when procmgr asks for a node handle, its handle state cannot be allocated: system
-RAM is exhausted.
+node of the record tree, its budget node or, when procmgr asks for a node handle, its handle state
+cannot be allocated: system RAM is exhausted.
 
 A grant is found by its region id through a second index of the same kind, the grant index, over a
 bucket window of its own: one arena node for each grant, its link, made and freed with the grant,
@@ -553,9 +558,9 @@ a general heap against itself, but it *can* host fixed-size nodes in pages
 carved from its own pool:
 
 - Nodes are fixed-size `Slot`s (a tagged run, deferred run, budget, reclaim state, budget
-  counters, process, process caps, node handle, holder link, limit registration, memory object,
-  region, commitment, frame, grant link, chunk-directory, chunk, or free payload plus a `next`
-  index)
+  counters, process, process caps, record-tree node, node handle, holder link, limit registration,
+  memory object, region, commitment, frame, grant link, chunk-directory, chunk, or free payload
+  plus a `next` index)
   reached by a
   `u64` index, so the index never bounds the
   arena before the address space does.
@@ -646,7 +651,7 @@ chunk's process's stripe and its open of the slot's bytes (§ Disk tier, Read-ba
 refill's split (§ Per-CPU caches); each retake of G starts a new section (§ Receive loop, Sections
 of G), and another thread's section can run between two of them. G is never held across a receive, a
 reply, a wait, a sleep or a yield. A Notification send, which never blocks, is made under G: a limit
-event, a pressure broadcast, the compression worker's wake. Spinning is sound because no two receive
+event, a pressure signal, the compression worker's wake. Spinning is sound because no two receive
 threads share a CPU and no thread runs above `MEMMGR_PRIORITY`, so G's holder is never preempted by
 a thread that waits for it.
 
@@ -871,12 +876,12 @@ one receive's return to the next receive, in this order:
    applies the request and sets the reply, or a request that took no effect sets its refusal. A
    demand fault takes G shared first (§ Demand faults); when that serves it, the turn runs steps 2
    to 6 only when a check read under its shared hold finds work (those below, with any slot cache
-   below its mark and any level off `NORMAL` counted as work), its reply then sent alone first and
-   G taken exclusively for them, and otherwise goes to step 7 holding no G. A
-   fault releases G for its run's write and map (§ Demand faults), a restore of an evicted chunk,
-   for a fault, a `MAKE_RESIDENT` or a `SWAP_RESTORE`, for its runs' fill and map (§ Eviction,
-   States), and a `SWAP_RESTORE` for its move to the chunk's process's stripe and its open of the
-   slot's bytes (§ Disk tier, Read-back).
+   below its mark, any level off `NORMAL` and a running pressure pass counted as work), its reply
+   then sent alone first and G taken exclusively for them, and otherwise goes to step 7 holding no
+   G. A fault releases G for its run's write and map (§ Demand faults), a restore of an evicted
+   chunk, for a fault, a `MAKE_RESIDENT` or a `SWAP_RESTORE`, for its runs' fill and map (§
+   Eviction, States), and a `SWAP_RESTORE` for its move to the chunk's process's stripe and its open
+   of the slot's bytes (§ Disk tier, Read-back).
 2. **Retire.** The memory object the request queued, one at most, retires whole before the reply,
    with G held from the request's handling on: memmgr's view of it is unmapped, its span given back
    and its frames retired (§ Memory objects, Release), at most `SEAL_OBJECT_MAX_GRANTS` (63) of
@@ -887,8 +892,9 @@ one receive's return to the next receive, in this order:
    What is left waits for the next turn.
 3. **Eviction.** The compression jobs the worker marked done are drained, and a slice of the clock
    runs when one is due (§ Eviction).
-4. **Pressure signal.** The level and the draw room are recomputed, and every registrant signalled
-   on a change (§ Memory pressure); a level below `NORMAL` drains the caches (§ Per-CPU caches).
+4. **Pressure signal.** The level and the draw room are recomputed, a change starts the pass that
+   signals every registrant, and a slice of a running pass is sent (§ Memory pressure); a level
+   below `NORMAL` drains the caches (§ Per-CPU caches).
 5. **Cache refill** (§ Per-CPU caches).
 6. **Slot refill** (§ Metadata Arena).
 7. **The receive.** A reply with an undo, or one that names a cap it does not move (below), is sent
@@ -897,8 +903,9 @@ one receive's return to the next receive, in this order:
    the reply sent alone and memmgr's `CSpace` topped up under G (§ CSpace headroom); and the
    receive sends the reply still set. The main thread's receive waits a bounded time while the clock
    runs or a job is in flight (§ Eviction), so completions drain and the clock runs with no message
-   arriving, and any thread's while its own turn left the retire step work, so retirement goes on;
-   every other receive waits without bound.
+   arriving, and any thread's while its own turn left the retire step work or a pressure pass
+   running (§ Memory pressure), so retirement and the pass go on; every other receive waits without
+   bound.
 
 A turn that received no message (the bounded wait ended, or the receive failed) runs steps 2 to 7,
 and one whose receive failed skips steps 2 and 3, so that the top-up before the retry is what
@@ -919,7 +926,7 @@ failed selection rechecks the deferred list at most once per section (§ Reclama
 **Work in front of a reply.** Each of steps 2 to 6 first checks whether it has work to do, and a
 step that has sends the reply alone (`SYS_IPC_REPLY`) before doing it, with G released for the send
 and taken again after it, so no RT caller waits for a holder's donation-end send, a drain, a clock
-slice, a donation or a broadcast. The one exception is step 2's retirement of the object the
+slice, a donation or a pressure slice. The one exception is step 2's retirement of the object the
 request queued, bounded by its runs, which goes before the reply so that its frames are back when
 the caller hears it. A fair caller is passed onto this thread's CPU
 ([scheduler.md](../../../core/kernel/docs/scheduler.md) § Thread Assignment): it runs when the
@@ -963,7 +970,7 @@ request minted; and the other threads' sections that run while G is released for
 retirement, other processes' requests, the disk tier's labels) reach no frame of a grant before it
 is delivered and no VA of a region its process cannot fault on. They can count the effect: a limit
 event sent in that span can count a charge that the undo then takes back, at worst one signal more
-than the ledger then shows. The pressure step, whose broadcast reaches every registrant, reads the
+than the ledger then shows. The pressure step, whose pass reaches every registrant, reads the
 level and the draw room again after a send it made, so it signals the ledger past the undo.
 
 **A reply that names a kept cap.** A fault redirect to the swap service (§ Disk tier) names the
@@ -1398,7 +1405,7 @@ memmgr keeps it, refused to every request, with its list, and the retire step of
 sends the donation-end Notification of each process on the list (`REGISTER_DONATION_END`) and
 frees its link, a bounded batch at a time (§ Receive loop), then the state. A holder whose teardown
 has begun, or whose record is gone, is sent nothing. The registration is one with no handle state
-on the registrant's limit list, which goes with the registrant;
+at the head of the registrant's limit list, which goes with the registrant;
 the charges stay on the node, which outlives the state while they do, inside its parent's subtree,
 so neither the client nor the owner sheds them by releasing the node or dying, and no server holds
 frames charged to no node. `SEAL_OBJECT` refuses a charged grant, whose charge an object, which
@@ -1802,16 +1809,29 @@ Notification, and the frame it was retyped from, alive ([Reclamation](#reclamati
 
 Near the end of each turn of a receive thread, after the eviction step and before the cache refill
 and the receive (§ Receive loop), memmgr recomputes the
-level and the draw room ([Commit](#commit), Overcommit), and sends each registrant, in one send,
-its level bits on a change of the level and its draw-room bits on an opening of the draw room. The
+level and the draw room ([Commit](#commit), Overcommit), and a change starts a pass over the
+records in badge order ([Per-Process Tracking](#per-process-tracking)) that sends each registrant,
+in one send, its level bits after a change of the level and its draw-room bits after an opening of
+the draw room. The
 send ORs the bits into the Notification and never blocks, so no client can hold memmgr, and bits not
 yet taken coalesce: a registrant that wakes with its level bits knows the level changed at least
 once, perhaps back to where it was, and with its draw-room bits that the draw room opened, and reads
 the level and the draw room, which `QUERY_POOL_STATUS` returns in `data[7]` and `data[16]`. The
 draw room's closing is signalled to no one. The host-tested `free-pool` module `pressure` decides
-what a turn signals (`PressureState`) and chooses the bits (`PressureBits`). A send that
-fails, to a cap the client revoked, is dropped. The broadcast walks every record through the index,
-a cost paid only on such a change.
+what a turn signals (`PressureState`), chooses the bits (`PressureBits`) and runs the pass
+(`PressurePass`). A send that fails, to a cap the client revoked, is dropped.
+
+**The pass.** A turn runs at most `PRESSURE_SLICE` steps of the pass, each a record visited
+([docs/limits.md](../../../docs/limits.md) § memmgr), so the pressure step holds G for a bounded
+time whatever the number of processes, and a pass over n records ends within about
+n / `PRESSURE_SLICE` turns. While a pass runs, every turn's tail runs and the receive of a thread
+whose turn left it running waits a bounded time (§ Receive loop), so the pass goes on with no
+message arriving. The
+pass keeps the badge it visited last and, for each kind of signal, the badge its pass started at; a
+kind signalled again while its pass runs starts again from there, so every registrant is sent each
+kind at least once after its last change, and the two kinds share the visits while both run, one
+send carrying the bits of both. A record that goes mid-pass is sent nothing more; one that comes
+mid-pass came after the change, and is sent it only when the pass reaches it.
 
 ---
 
@@ -1877,7 +1897,8 @@ thread waits for a message a bounded time and a receive thread, at most once per
 runs a slice of the clock:
 a hand walks the eligible regions of each process in turn, a bounded number of steps a slice
 ([docs/limits.md](../../../docs/limits.md) § memmgr gives the interval and the bounds). It takes
-the processes in the order of their badges, which no lookup of the process index changes, so a pass
+the processes in the order of their badges, through the record tree ([Per-Process
+Tracking](#per-process-tracking)), which no lookup of the process index changes, so a pass
 sweeps each process once whatever faults and grants land between its slices, and a hand whose
 process is gone goes on at the next badge; `SWAP_TAKE`'s hand (below) takes them in the same order.
 A pass

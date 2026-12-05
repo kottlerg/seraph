@@ -303,12 +303,16 @@ and never reclaims them. Each entry records:
   are charged too.
 
 The frame, region, commitment, and chunk-table nodes live in a self-hosted metadata arena (below),
-not in the record, so per-process frame and region counts are bounded by RAM —
-not by a fixed constant. The arena is what makes the demand-paged thread-stack
-consumer (one region plus many lazily-grown frames per thread) viable: a fixed
-per-process array would cap thread count at a small constant. Allocation fails
-only when the arena cannot grow because system RAM is exhausted, surfaced as
-`QUOTA`.
+not in the record, so no fixed constant bounds per-process frame and region
+counts. The arena is what makes the demand-paged thread-stack consumer (one
+region plus many lazily-grown frames per thread) viable: a fixed per-process
+array would cap thread count at a small constant. Frame counts are bounded by
+the pages they record. Region counts are bounded by the max of the process's
+budget node and the growth floor, since the slots a region keeps are charged to
+that node as metadata (Metadata Arena), so a region registration or attachment
+they do not leave room for is refused with `LIMIT` or
+`OUT_OF_MEMORY_BEST_EFFORT`. An allocation they admit fails only when the arena
+cannot grow because system RAM is exhausted, surfaced as `QUOTA`.
 
 ### Region tree
 
@@ -642,6 +646,28 @@ committed region, the pages a growth takes are drawn from the region's metadata 
 ([Commit](#commit)). `QUERY_POOL_STATUS` reports the metadata's pages, the arena's, the index's, the
 swap slot map's, the zero frames, the receive threads' runs and the pages retyped into memmgr's own
 kernel objects, as `metadata_bytes` ([`ipc-interface.md`](ipc-interface.md) § Label 6).
+
+**Metadata charge.** The arena slots a process's requests keep are charged to a budget node
+([Distribution policy](#distribution-policy)), so the max of a node and the growth floor bound the
+arena its processes can make memmgr grow, as they bound the pages it lends them. Two kinds are
+charged. A region's slots, its record's and, for a committed region or an attachment of a memory
+object, its commitment's, are charged to the node of the process whose record holds the region,
+from its registration until its removal. A sub-node's `SUB_NODE_SLOTS` (5), its node and its
+counters, reclaim state, handle state and the state's link on its owner's list, are charged to the
+node it was made under (`NODE_CREATE`, `CREATE_SUB_NODE`) until the sub-node itself is freed. A
+node counts its slots and is charged a page for each 64 of them, rounded up
+(`free_pool::budget::meta_pages`), inside its own usage and its subtree's. A request that takes
+slots is admitted for the pages they add, with the rest of its charge, against the max of the node
+and its ancestors and the growth floor, before any slot is taken; freeing the slots uncharges the
+pages they no longer need. The pages hold no frame and move no page between the pool's accounts:
+the arena keeps the slots' pages, and freed slots return to its free list for any later request.
+So a node charged any metadata pays at least one page, and less than one page more than its slots
+fill. Not charged: a process's own record and node, one for each process procmgr creates, and the
+slots that come with a charged page (frame descriptors, grant and holder links, chunk-table nodes
+and run descriptors, at most 18 for each page); each is bounded by what a charge already bounds
+([docs/limits.md](../../../docs/limits.md) § memmgr). `QUERY_MEMORY_USAGE` and `NODE_QUERY_USAGE`
+report the metadata pages of a node's own usage ([`ipc-interface.md`](ipc-interface.md) § Label
+10, § Label 16).
 
 ---
 
@@ -1356,8 +1382,10 @@ run of an uncommitted region and page-table donation memmgr accounts to the proc
 Tracking](#per-process-tracking)), each committed region's pages and what is left of its page-table
 reservation, charged whole when the region is committed whether or not its pages hold frames
 ([Commit](#commit)), and each such run on the deferred list until it rejoins the free pool
-([Reclamation](#reclamation)). What memmgr draws from the pool for its own metadata (arena and
-index pages, its page tables and its `CSpace` growth) is charged to no node. A node outlives its
+([Reclamation](#reclamation)), and the metadata charge of the arena slots the node's regions and
+sub-nodes keep ([Metadata Arena](#metadata-arena)). What memmgr draws from the pool for its own
+metadata (arena and index pages, its page tables and its `CSpace` growth) is charged to no node as
+pages. A node outlives its
 process while a node below it is alive, a run charged to it is on the deferred list, a grant another
 process holds is charged to it (Node handles, below), or a memory object's frames are charged to it
 ([Memory objects](#memory-objects)), and its charge stays in its
@@ -1571,9 +1599,10 @@ bound: for each chunk, a run descriptor for each of its pages, its leaf and its 
 directory nodes, and one directory node for each level of the table, in arena pages
 ([Chunk table](#chunk-table), [Metadata Arena](#metadata-arena)). The max of the node and its
 ancestors bounds the pages and the reservation; the metadata bound is charged to no node, as
-memmgr's metadata never is. The commitment's state (what is left of the reservation and of the
-metadata bound, and the largest length the region has had) takes an arena slot of its own beside the
-region's. Each part is computed from the region's whole length, so a region grown in many small
+memmgr's metadata pages never are, the region's own slots being charged as every region's are
+([Metadata Arena](#metadata-arena)). The commitment's state (what is left of the reservation and of
+the metadata bound, and the largest length the region has had) takes an arena slot of its own beside
+the region's. Each part is computed from the region's whole length, so a region grown in many small
 steps is charged and promised what one registration of its final length would be; the reservation is
 that of the largest length the region has had, since a cut keeps it (Shrink and release below). The
 computation is the host-tested `free-pool` module `commit`.
@@ -1763,16 +1792,17 @@ alive, so the node outlives the sealer while the object's frames are charged to 
 
 **Attach.** `ATTACH_OBJECT` registers a region whose pages are the object's, from a first object
 page on, or the zero object's. An attachment is a committed region whose commitment names its
-origin ([Commit](#commit)), and is charged as a committed region of its length is, its pages and
-its page-table reservation, so a process pays for every page it maps however many others map it.
-A private attachment is admitted and promised as a committed region is, since a write to each of
-its pages can take a page. A shared one is never writable and takes no page but its page tables
-and the copies `MAKE_PRIVATE` gives it (Make private): its pages count against the max of the
-budget node and its ancestors, and only its page-table reservation against the free pages outside
-`promised`, so `promised` holds that reservation and no data page or metadata bound for it but
-those copies. An attachment is never evicted, and is never resized or
-discarded, since its pages are its object's; `UNREGISTER_REGION` and `PROCESS_DIED` detach it
-and release its commitment as a committed region's (Commit, Shrink and release), a shared one's
+origin ([Commit](#commit)), and is charged as a committed region of its length is, its pages,
+its page-table reservation and the metadata pages its slots add (Metadata Arena), so a process
+pays for every page it maps however many others map it. A private attachment is admitted and
+promised as a committed region is, since a write to each of its pages can take a page. A shared
+one is never writable and takes no page but its page tables, its metadata pages and the copies
+`MAKE_PRIVATE` gives it (Make private): its pages count against the max of the budget node and its
+ancestors, and only its page-table reservation and its metadata pages against the free pages
+outside `promised`, so `promised` holds that reservation and no data page or metadata bound for it
+but those copies. An attachment is never evicted, and is never resized or discarded, since its
+pages are its object's; `UNREGISTER_REGION` and `PROCESS_DIED` detach it and release its
+commitment as a committed region's (Commit, Shrink and release), a shared one's
 holding no data page. An object's attachment may be executable, but never writable and executable
 both, as a region may not be. An executable map needs a capability with the execute right, and a
 leaf mapped through one lets a text write of `SYS_THREAD_WRITE_MEM` change its frame while no other

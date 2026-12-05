@@ -20,8 +20,11 @@ pub const OUT_OF_MEMORY_CONTIGUOUS: u64 = 1;
 pub const OUT_OF_MEMORY_BEST_EFFORT: u64 = 2;
 /// memmgr could not allocate per-process tracking metadata for a frame or
 /// region: the self-hosted node arena could not grow because system RAM is
-/// exhausted. Per-process region and frame counts are otherwise RAM-bound,
-/// not capped by a constant.
+/// exhausted. No constant caps per-process region and frame counts: the
+/// slots a region keeps are charged to the caller's budget node as metadata,
+/// so its max and the growth floor bound its regions, refused with `LIMIT`
+/// or `OUT_OF_MEMORY_BEST_EFFORT`, and the pages they record bound its
+/// frames.
 pub const QUOTA: u64 = 3;
 /// A malformed request: the per-label cases are listed in
 /// `services/memmgr/docs/ipc-interface.md` (for example `want_pages == 0`

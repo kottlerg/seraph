@@ -629,7 +629,7 @@ universal — returns aggregate counts only, no caps and no state change.
 | data[17] | `uncommitted_free_bytes` — the free pages outside `promised`, which every admission but a commitment's reads and the pressure level is computed from: the lesser of `data[3]` plus `data[15]` less `data[8]`, and `data[3]`; `data[3]` less `data[8]` while `data[15]` is `0` ([`memory-pool.md`](memory-pool.md#commit) § Commit, Promised); it reads `data[3]` less the run of a cache refill in flight, a part of `data[23]` no selection reaches until the refill ends ([`memory-pool.md`](memory-pool.md#per-cpu-caches) § Per-CPU caches) |
 | data[18] | `committed_swapped_bytes` — the part of `data[8]` the evicted chunks of committed regions hold for their restores: the subset of `data[10]` in committed regions, which `promised` holds again once a chunk holds no frame of its own ([`memory-pool.md`](memory-pool.md#commit) § Commit, Overcommit); the rest of `data[8]` is the commitments' pages never backed or discarded and their page-table and metadata bounds |
 | data[19] | `cspace_used_slots` — the used slots of memmgr's own `CSpace` (`CAP_INFO_CSPACE_USED`), a count, not bytes: the caps memmgr holds, its free runs' and grants' among them, so a cap it kept by mistake raises it for good ([`memory-pool.md`](memory-pool.md#cspace-headroom) § CSpace headroom; § Capability Transfer) |
-| data[20] | `metadata_bytes` — subset of `pool_total_bytes` memmgr holds as its own metadata, charged to no node: its arena's pages, its process and grant indexes' and its swap slot map's, the zero frames it keeps, its receive threads' runs, and the pages it retyped into its own page tables, `CSpace` growth and eviction worker ([`memory-pool.md`](memory-pool.md#metadata-arena) § Metadata Arena); none goes back to the free runs but a zero frame a refused request took |
+| data[20] | `metadata_bytes` — subset of `pool_total_bytes` memmgr holds as its own metadata, charged to no node as pages, though the arena slots processes' regions and sub-nodes keep are counted on their budget nodes (§ Label 10): its arena's pages, its process and grant indexes' and its swap slot map's, the zero frames it keeps, its receive threads' runs, and the pages it retyped into its own page tables, `CSpace` growth and eviction worker ([`memory-pool.md`](memory-pool.md#metadata-arena) § Metadata Arena); none goes back to the free runs but a zero frame a refused request took |
 | data[21] | `held_bytes` — subset of `pool_total_bytes` the frame records of processes and memory objects hold, each charged to a budget node: grants and page-table donations, the runs backing regions, a copy a make-private drew, and an object's frames; a run on the deferred list or in the store is not counted ([`memory-pool.md`](memory-pool.md#per-process-tracking) § Per-Process Tracking) |
 | data[22] | `draw_short` — 1 while a committed draw has found too few free pages since the draw room (`data[16]`) last opened, which keeps memmgr evicting for frames until it opens again, and 0 from the turn that ends with it open; read with `data[16]` in the one reply. It is that latch alone: with it 0, memmgr may still evict while `data[3]` is below `data[8]` ([`memory-pool.md`](memory-pool.md#commit) § Commit, Overcommit) |
 | data[23] | `cached_bytes` — subset of `data[3]` the receive threads' caches hold: free runs of exactly `DEMAND_CHUNK_PAGES` pages, owned, mapped nowhere and charged to no node, a multiple of `DEMAND_CHUNK_BYTES`; drained into the free runs below `PRESSURE_NORMAL` and before a selection fails ([`memory-pool.md`](memory-pool.md#per-cpu-caches) § Per-CPU caches) |
@@ -763,6 +763,15 @@ reservation to the caller's budget node, and those and a metadata bound to
 `promised` (`QUERY_POOL_STATUS` `data[8]`). A fault in a committed region is
 then admitted without the budget and RAM tests of an uncommitted one, and
 declined only in the cases § Committed fault declines lists.
+
+**Metadata charge.** The region's record takes an arena slot, and a
+committed region's commitment one more. memmgr counts them on the caller's
+budget node until the region is unregistered, and charges the node a page for
+each 64 slots it counts, admitted, with a committed region's charge, before
+any slot is taken ([`memory-pool.md`](memory-pool.md#metadata-arena)
+§ Metadata Arena). So an uncommitted region too is refused with `LIMIT` or
+code 2 when its slots need a page the max or the growth floor does not leave.
+
 Only a committed region grows by `EXTEND_REGION` (§ Label 12) or shrinks by
 `SHRINK_REGION` (§ Label 13), an attachment (§ Label 28) excepted; a discard by
 `DISCARD_RANGE` (§ Label 20) keeps its commitment, so a refault of a discarded
@@ -785,13 +794,14 @@ restores it on the next fault on it, which only a debugger's
 
 | Code | Name | Meaning |
 |---|---|---|
-| 2 | `OUT_OF_MEMORY_BEST_EFFORT` | A committed region's charge would leave fewer of the free pages and the overcommit allowance outside `promised` than the growth floor, for a caller outside the system reserve, or than none ([`memory-pool.md`](memory-pool.md#commit) § Commit, Overcommit) |
+| 2 | `OUT_OF_MEMORY_BEST_EFFORT` | The region's charge, a committed region's commitment and the metadata pages its slots add, would leave fewer of the free pages and the overcommit allowance outside `promised` than the growth floor, for a caller outside the system reserve, or than none ([`memory-pool.md`](memory-pool.md#commit) § Commit, Overcommit) |
 | 3 | `QUOTA` | Tracking-metadata arena could not grow (system RAM exhausted) |
 | 4 | `INVALID_ARGUMENT` | Bad alignment, zero length, W^X violation, unknown prot or flag bit, unknown badge, or overlap |
-| 8 | `LIMIT` | A committed region's charge would take the subtree of the caller's budget node, or of an ancestor, over its max |
+| 8 | `LIMIT` | The region's charge, a committed region's commitment and the metadata pages its slots add, would take the subtree of the caller's budget node, or of an ancestor, over its max |
 
-Per-process region and frame counts are bounded by RAM (the self-hosted
-node arena), not by a fixed constant; `QUOTA` therefore signals genuine RAM
+Per-process region counts are bounded by the max of the caller's node and
+the growth floor, through the metadata charge, and frame counts by the pages
+they record; neither by a fixed constant, so `QUOTA` signals genuine RAM
 exhaustion, not a per-process ceiling. See [`memory-pool.md`](memory-pool.md)
 §"Metadata Arena".
 
@@ -890,15 +900,16 @@ process's node, carries no caps and changes no state.
 | data[0] | `own_pages` — pages charged to the caller's node |
 | data[1] | `max_pages` — the node's max, `u64::MAX` for none |
 | data[2] | `subtree_pages` — pages charged to the node and to every node below it |
-| data[3] | `resident_pages` — the pages of `own_pages` not swapped |
+| data[3] | `resident_pages` — the pages of `own_pages` neither swapped nor charged for metadata |
 | data[4] | `swapped_pages` — the pages of `own_pages` memmgr evicted, in either tier (its compressed store or the swap service's slots), which the node stays charged for ([`memory-pool.md`](memory-pool.md#eviction) § Eviction) |
+| data[5] | `metadata_pages` — the pages of `own_pages` charged for the arena slots the node's regions and sub-nodes keep, a page for each 64 slots ([`memory-pool.md`](memory-pool.md#metadata-arena) § Metadata Arena); they hold no frame |
 
 The charge counts each grant, demand chunk of an uncommitted region and
 page-table donation memmgr accounts to the caller, each committed region's
 pages and what is left of its page-table reservation, charged whole when the
 region is committed whether or not its pages hold frames (§ Label 7), and each
 such run held on the deferred list after the caller released it, until the run
-rejoins the free pool. A max below
+rejoins the free pool, and the metadata pages of `data[5]`. A max below
 `subtree_pages` is not an error: a lowered max refuses new charges until the
 usage falls below it.
 
@@ -1080,9 +1091,11 @@ and its max, which `NODE_SET_MAX` may lower but never raise (§ Label 14), bound
 what its subtree can take of the reserve
 ([memory-pool.md](memory-pool.md#distribution-policy) § Distribution policy,
 System reserve). Its max is clamped to what the handle's node and its
-ancestors have left. Its handle state belongs to the
-owner of the handle's state, and goes when that process dies or on
-`NODE_RELEASE` (§ Label 18). A reply that does not reach the caller drops the
+ancestors have left once the sub-node's arena slots are charged to the
+handle's node, where they stay until the sub-node is freed
+([`memory-pool.md`](memory-pool.md#metadata-arena) § Metadata Arena). Its
+handle state belongs to the owner of the handle's state, and goes when that
+process dies or on `NODE_RELEASE` (§ Label 18). A reply that does not reach the caller drops the
 state, so no unnamed sub-node is left behind.
 
 **Reply (success):**
@@ -1097,9 +1110,10 @@ state, so no unnamed sub-node is left behind.
 
 | Code | Name | Meaning |
 |---|---|---|
-| 3 | `QUOTA` | The node, its handle state or its index entry could not be allocated (system RAM exhausted), the key draw failed, or the handle could not be derived |
+| 3 | `QUOTA` | The node, its handle state or its index entry could not be allocated (system RAM exhausted), the charge of the sub-node's slots would leave fewer free pages than the growth floor, the key draw failed, or the handle could not be derived |
 | 4 | `INVALID_ARGUMENT` | The handle's key names no handle state, or its owner holds no record; `data[1]` sets a bit other than `SUB_NODE_RESERVE`; or it sets `SUB_NODE_RESERVE` with `max_pages` `u64::MAX` or under a node outside the reserve |
 | 5 | `UNAUTHORIZED` | The badge is not a node handle, or is a charge-only one |
+| 8 | `LIMIT` | The charge of the sub-node's slots would take the subtree of the handle's node, or of an ancestor, over its max |
 
 ### Label 16: `NODE_QUERY_USAGE`
 
@@ -1113,7 +1127,8 @@ node: `data[0]` `own_pages`, `data[1]` `max_pages` (`u64::MAX` for none),
 `data[2]` `subtree_pages`; then `data[3]` the node's floor and `data[4]` its
 weight (§ Label 32), and `data[5]` its subtree's evictable resident pages, the
 pages the floor is held against ([`memory-pool.md`](memory-pool.md)
-§ Distribution policy, Floors and weights).
+§ Distribution policy, Floors and weights), and `data[6]` the pages of
+`own_pages` charged for metadata, as `QUERY_MEMORY_USAGE`'s `data[5]`.
 
 **Error codes:**
 
@@ -1147,7 +1162,8 @@ too. After each request,
 memmgr checks the chain from the node the request charged, or whose max it
 set, to the top, and sends `bits` once, without blocking, to each node on it
 whose subtree holds its max or more, or whose own max refused the request's
-charge. A charge that brings the subtree to its max, each refused charge, and
+charge, a charge of metadata (§ Label 7, § Label 15) among them. A charge that
+brings the subtree to its max, each refused charge, and
 a max set at or below the usage each send once; bits not yet taken coalesce,
 and a send that fails, for a cap the holder revoked, is dropped. A refusal for
 want of free RAM, not of a max, signals no node.
@@ -1214,6 +1230,7 @@ caller as the owner of the sub-node's handle state.
 | 3 | `QUOTA` | As `NODE_CREATE` |
 | 4 | `INVALID_ARGUMENT` | Unknown badge, or flags `NODE_CREATE` refuses, the caller's node standing for the handle's |
 | 5 | `UNAUTHORIZED` | The badge is a node handle |
+| 8 | `LIMIT` | As `NODE_CREATE`, for the caller's node |
 
 ### Label 20: `DISCARD_RANGE`
 

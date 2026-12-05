@@ -640,6 +640,28 @@ committed region, the pages a growth takes are drawn from the region's metadata 
 swap slot map's, the zero frames, the receive threads' runs and the pages retyped into memmgr's own
 kernel objects, as `metadata_bytes` ([`ipc-interface.md`](ipc-interface.md) § Label 6).
 
+**Metadata charge.** The arena slots a process's requests keep are charged to a budget node
+([Distribution policy](#distribution-policy)), so the max of a node and the growth floor bound the
+arena its processes can make memmgr grow, as they bound the pages it lends them. Two kinds are
+charged. A region's slots, its record's and, for a committed region or an attachment of a memory
+object, its commitment's, are charged to the node of the process whose record holds the region,
+from its registration until its removal. A sub-node's `SUB_NODE_SLOTS` (5), its node and its
+counters, reclaim state, handle state and the state's link on its owner's list, are charged to the
+node it was made under (`NODE_CREATE`, `CREATE_SUB_NODE`) until the sub-node itself is freed. A
+node counts its slots and is charged a page for each 64 of them, rounded up
+(`free_pool::budget::meta_pages`), inside its own usage and its subtree's. A request that takes
+slots is admitted for the pages they add, with the rest of its charge, against the max of the node
+and its ancestors and the growth floor, before any slot is taken; freeing the slots uncharges the
+pages they no longer need. The pages hold no frame and move no page between the pool's accounts:
+the arena keeps the slots' pages, and freed slots return to its free list for any later request.
+So a node charged any metadata pays at least one page, and less than one page more than its slots
+fill. Not charged: a process's own record and node, one for each process procmgr creates, and the
+slots that come with a charged page (frame descriptors, grant and holder links, chunk-table nodes
+and run descriptors, at most 18 for each page); each is bounded by what a charge already bounds
+([docs/limits.md](../../../docs/limits.md) § memmgr). `QUERY_MEMORY_USAGE` and `NODE_QUERY_USAGE`
+report the metadata pages of a node's own usage ([`ipc-interface.md`](ipc-interface.md) § Label
+10, § Label 16).
+
 ---
 
 ## Concurrency
@@ -1283,8 +1305,10 @@ run of an uncommitted region and page-table donation memmgr accounts to the proc
 Tracking](#per-process-tracking)), each committed region's pages and what is left of its page-table
 reservation, charged whole when the region is committed whether or not its pages hold frames
 ([Commit](#commit)), and each such run on the deferred list until it rejoins the free pool
-([Reclamation](#reclamation)). What memmgr draws from the pool for its own metadata (arena and
-index pages, its page tables and its `CSpace` growth) is charged to no node. A node outlives its
+([Reclamation](#reclamation)), and the metadata charge of the arena slots the node's regions and
+sub-nodes keep ([Metadata Arena](#metadata-arena)). What memmgr draws from the pool for its own
+metadata (arena and index pages, its page tables and its `CSpace` growth) is charged to no node as
+pages. A node outlives its
 process while a node below it is alive, a run charged to it is on the deferred list, a grant another
 process holds is charged to it (Node handles, below), or a memory object's frames are charged to it
 ([Memory objects](#memory-objects)), and its charge stays in its
@@ -1498,9 +1522,10 @@ bound: for each chunk, a run descriptor for each of its pages, its leaf and its 
 directory nodes, and one directory node for each level of the table, in arena pages
 ([Chunk table](#chunk-table), [Metadata Arena](#metadata-arena)). The max of the node and its
 ancestors bounds the pages and the reservation; the metadata bound is charged to no node, as
-memmgr's metadata never is. The commitment's state (what is left of the reservation and of the
-metadata bound, and the largest length the region has had) takes an arena slot of its own beside the
-region's. Each part is computed from the region's whole length, so a region grown in many small
+memmgr's metadata pages never are, the region's own slots being charged as every region's are
+([Metadata Arena](#metadata-arena)). The commitment's state (what is left of the reservation and of
+the metadata bound, and the largest length the region has had) takes an arena slot of its own beside
+the region's. Each part is computed from the region's whole length, so a region grown in many small
 steps is charged and promised what one registration of its final length would be; the reservation is
 that of the largest length the region has had, since a cut keeps it (Shrink and release below). The
 computation is the host-tested `free-pool` module `commit`.

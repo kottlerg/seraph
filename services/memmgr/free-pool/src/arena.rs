@@ -1439,6 +1439,7 @@ impl<S: SlotStore> Arena<S>
             subtree: self.count(idx, Count::Subtree),
             resident: self.count(idx, Count::Resident),
             resident_committed: self.count(idx, Count::ResidentCommitted),
+            meta: self.count(idx, Count::Meta),
         }
     }
 
@@ -1941,6 +1942,7 @@ mod tests
             subtree: 2,
             resident: 3,
             resident_committed: 4,
+            meta: 5,
         };
         let c = arena.alloc(Node::Cells(cells), NODE_NULL).unwrap();
         // Each counter reads where the slot written whole put it.

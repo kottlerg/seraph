@@ -773,10 +773,22 @@ pub fn charge_sub_node<S: SlotStore>(arena: &mut Arena<S>, idx: NodeIdx)
 /// [`uncharge_meta`] without freeing the node.
 fn lower_meta<S: SlotStore>(arena: &mut Arena<S>, idx: NodeIdx, slots: u64)
 {
+    let pages = drop_meta(arena, idx, slots);
+    walk(arena, idx, Count::Subtree, |subtree| {
+        subtree.saturating_sub(pages)
+    });
+}
+
+/// Take `slots` slots off the metadata count of the node `idx`
+/// ([`charge_meta`]), and the pages they no longer fill off its own count,
+/// and return those pages, which the caller takes off the subtree of `idx`
+/// and of each ancestor. 0 when `idx` is not a node.
+fn drop_meta<S: SlotStore>(arena: &mut Arena<S>, idx: NodeIdx, slots: u64) -> u64
+{
     let Some(b) = node(arena, idx)
     else
     {
-        return;
+        return 0;
     };
     let meta = arena.count(b.cells, Count::Meta);
     debug_assert!(
@@ -785,11 +797,12 @@ fn lower_meta<S: SlotStore>(arena: &mut Arena<S>, idx: NodeIdx, slots: u64)
     );
     let left = meta.saturating_sub(slots);
     arena.set_count(b.cells, Count::Meta, left);
-    lower(
-        arena,
-        idx,
-        meta_pages(meta).saturating_sub(meta_pages(left)),
-    );
+    let pages = meta_pages(meta).saturating_sub(meta_pages(left));
+    arena.update_count(b.cells, Count::Own, |own| {
+        debug_assert!(own >= pages, "uncharge: {pages} pages over the node's own");
+        own.saturating_sub(pages)
+    });
+    pages
 }
 
 /// [`uncharge`] without freeing the node.
@@ -1189,14 +1202,23 @@ fn walk<S: SlotStore>(
 /// ([`charge_sub_node`]) and drop its reference on the parent, which can free
 /// the parent in turn.
 /// A node with no reference has no child, so its subtree is its own count.
+/// The pages the returned slots free come off each parent's own count as the
+/// chain is freed, and off the subtree of the first node left and of its
+/// ancestors in one walk at the end, so freeing a chain reads each node of it
+/// and each ancestor a bounded number of times, which holds the stretch under
+/// G to the chain's length (`services/memmgr/docs/memory-pool.md`
+/// § Concurrency, Run limit).
 fn release_unused<S: SlotStore>(arena: &mut Arena<S>, idx: NodeIdx)
 {
     let mut cur = idx;
+    // Pages taken off the own count of a node the walk reached, and not yet
+    // off the subtree of the node and of its ancestors.
+    let mut lowered = 0u64;
     while let Some(b) = node(arena, cur)
     {
         if b.refs != 0 || arena.count(b.cells, Count::Own) != 0
         {
-            return;
+            break;
         }
         let reclaim = reclaim_slot(arena, cur);
         arena.free(b.cells);
@@ -1208,13 +1230,19 @@ fn release_unused<S: SlotStore>(arena: &mut Arena<S>, idx: NodeIdx)
         cur = b.parent;
         if b.sub()
         {
-            lower_meta(arena, cur, SUB_NODE_SLOTS);
+            lowered = lowered.saturating_add(drop_meta(arena, cur, SUB_NODE_SLOTS));
         }
         if let Some(mut p) = node(arena, cur)
         {
             p.refs = p.refs.saturating_sub(1);
             arena.set_node(cur, Node::Budget(p));
         }
+    }
+    if lowered != 0
+    {
+        walk(arena, cur, Count::Subtree, |subtree| {
+            subtree.saturating_sub(lowered)
+        });
     }
 }
 
@@ -1530,6 +1558,46 @@ mod tests
         assert_eq!(a.free_count(), free);
         // A node that is no node is charged nothing.
         assert_eq!(meta_cost(&a, n, 5), 0);
+    }
+
+    // Defect caught: freeing a chain of sub-nodes that walks from each freed
+    // node's parent to the top to return its slots, so a process that nests
+    // sub-nodes deep holds G for time quadratic in the depth, past the run
+    // limit (services/memmgr/docs/memory-pool.md § Concurrency, Run limit).
+    #[test]
+    fn freeing_a_chain_of_sub_nodes_reads_each_node_a_bounded_number_of_times()
+    {
+        const DEPTH: u64 = 512;
+        let mut a = arena();
+        // A node takes `NODE_SLOTS` slots: carve them all up front.
+        for _ in 0..=(DEPTH + 1) * NODE_SLOTS / SLOTS_PER_PAGE
+        {
+            // SAFETY: VecStore grows on write.
+            unsafe { a.add_page() };
+        }
+        let free = a.free_count();
+        let top = create(&mut a, NodeSpec::TOP).unwrap();
+        let mut last = top;
+        for _ in 0..DEPTH
+        {
+            let n = create(&mut a, under(last, NO_MAX)).unwrap();
+            charge_sub_node(&mut a, n);
+            // The handle to the node above goes; its child keeps it.
+            unref(&mut a, last);
+            last = n;
+        }
+        // Each node above the deepest holds the page of its child's slots.
+        let t = counts(&a, top);
+        assert_eq!((t.meta, t.own, t.subtree), (SUB_NODE_SLOTS, 1, DEPTH));
+        let reads = a.store().1.load(Ordering::Relaxed);
+        unref(&mut a, last);
+        let read = a.store().1.load(Ordering::Relaxed) - reads;
+        assert!(node(&a, top).is_none());
+        assert_eq!(a.free_count(), free);
+        assert!(
+            read <= 16 * DEPTH,
+            "freeing a chain of {DEPTH} sub-nodes read {read} slots"
+        );
     }
 
     #[test]

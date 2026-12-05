@@ -1677,13 +1677,15 @@ impl ArenaLayout
 pub(crate) mod test_store
 {
     use core::cell::UnsafeCell;
+    use core::sync::atomic::{AtomicU64, Ordering};
 
     use super::{NodeIdx, Slot, SlotStore, VACANT};
 
     /// Slots in cells, so [`SlotStore::slot_ptr`] may hand out a pointer
-    /// that is written through.
+    /// that is written through, and the count of slots read whole
+    /// ([`SlotStore::read`]), which the tests that bound a walk read.
     #[derive(Default)]
-    pub struct VecStore(pub Vec<UnsafeCell<Slot>>);
+    pub struct VecStore(pub Vec<UnsafeCell<Slot>>, pub AtomicU64);
 
     impl VecStore
     {
@@ -1715,6 +1717,7 @@ pub(crate) mod test_store
     {
         unsafe fn read(&self, idx: NodeIdx) -> Slot
         {
+            self.1.fetch_add(1, Ordering::Relaxed);
             // SAFETY: the arena writes a slot whole only through `&mut self`,
             // and its counters only as atomics, which a read does not race.
             unsafe { *self.0[usize::try_from(idx).unwrap()].get() }

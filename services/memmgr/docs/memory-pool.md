@@ -336,13 +336,18 @@ lengthen, which costs lookup time and bounds no capacity. Each record also has a
 the record tree, an AA tree ordered by badge (`BadgeLink`), made with the record and freed when its
 teardown begins: the eviction clock and `SWAP_TAKE`'s hand ([Eviction](#eviction)) and the
 pressure pass ([Memory pressure](#memory-pressure)) take the live records in badge order through
-it, one descent of O(log n) a step, whatever the index holds. A fault and a request for memory move
+it, one descent of O(log n) a step, whatever the index holds. The node handle states and memory
+objects a record owns are on its list of handle states through a link node of each (`OwnedLink`),
+made with the state and freed when the state leaves the list, and its limit registrations are on its
+limit list, the donation-end registration at the head; both lists are linked both ways, so a state
+or a registration leaves its list, and the donation-end registration is found, in O(1) slots,
+whatever the record owns. A fault and a request for memory move
 their caller's record to the head of its chain as they find it, so a process's repeated faults and
 grants read one slot of the chain whatever records the badges of the boot placed before it. The
 window's base is fixed, not drawn per boot like the arena's: the array holds only arena indices.
 `REGISTER_PROCESS` returns `TOO_MANY_PROCESSES` only when the record's node, its caps node, its
 node of the record tree, its budget node or, when procmgr asks for a node handle, its handle state
-cannot be allocated: system RAM is exhausted.
+and the state's owned link cannot be allocated: system RAM is exhausted.
 
 A grant is found by its region id through a second index of the same kind, the grant index, over a
 bucket window of its own: one arena node for each grant, its link, made and freed with the grant,
@@ -551,14 +556,15 @@ process's entry until `PROCESS_DIED`.
 
 All of memmgr's bookkeeping — free runs, deferred runs, process records and
 their budget nodes and the nodes' reclaim states and counters, node handle states, their holder
-links and limit registrations, per-process frame and region descriptors, grant links, and the
-regions' chunk tables — is nodes drawn from a self-hosted arena rather than fixed `.bss` arrays.
-memmgr is `no_std` and cannot bootstrap
+links, owned links and limit registrations, per-process frame and region descriptors, grant links,
+and the regions' chunk tables — is nodes drawn from a self-hosted arena rather than fixed `.bss`
+arrays. memmgr is `no_std` and cannot bootstrap
 a general heap against itself, but it *can* host fixed-size nodes in pages
 carved from its own pool:
 
 - Nodes are fixed-size `Slot`s (a tagged run, deferred run, budget, reclaim state, budget
-  counters, process, process caps, record-tree node, node handle, holder link, limit registration,
+  counters, process, process caps, record-tree node, node handle, owned link, holder link, limit
+  registration,
   memory object, region, commitment, frame, grant link, chunk-directory, chunk, or free payload
   plus a `next` index)
   reached by a
@@ -1398,12 +1404,14 @@ the server charges a grant to the node by passing a copy with `REQUEST_CHARGE_NO
 ([ipc-interface.md](ipc-interface.md) § Label 1), admitted against the node's chain and refused with
 `LIMIT` at its max. The grant's frame node stays on the server's record and names the node it is
 charged to, so its release, and the server's death, return the charge to that node. The handle
-state counts its holders: a holder link, an arena node on the state's list, names each process
-holding grants charged to the node and how many frame nodes it holds, and goes when the last of them
-returns or with the state. When the state goes, on `NODE_RELEASE` or in its owner's teardown,
-memmgr keeps it, refused to every request, with its list, and the retire step of a later turn
-sends the donation-end Notification of each process on the list (`REGISTER_DONATION_END`) and
-frees its link, a bounded batch at a time (§ Receive loop), then the state. A holder whose teardown
+state counts its holders: a holder link, an arena node of the state's holder tree, names each
+process holding grants charged to the node and how many frame nodes it holds, and goes when the last
+of them returns or with the state. The tree is an AA tree ordered by the holder's badge, so a
+charged grant and a release find their holder's link in O(log h) slots of the state's h holders.
+When the state goes, on `NODE_RELEASE` or in its owner's teardown, memmgr keeps it, refused to
+every request, with its tree, and the retire step of a later turn takes the tree's links one at a
+time, sends the donation-end Notification of each link's process (`REGISTER_DONATION_END`) and
+frees the link, a bounded batch at a time (§ Receive loop), then the state. A holder whose teardown
 has begun, or whose record is gone, is sent nothing. The registration is one with no handle state
 at the head of the registrant's limit list, which goes with the registrant;
 the charges stay on the node, which outlives the state while they do, inside its parent's subtree,

@@ -339,6 +339,7 @@ pub fn node<S: SlotStore>(arena: &Arena<S>, idx: NodeIdx) -> Option<BudgetNode>
         | Node::Grant(_)
         | Node::Cells(_)
         | Node::Badge(_)
+        | Node::Owned(_)
         | Node::Holder(_) => None,
     }
 }

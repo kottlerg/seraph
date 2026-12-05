@@ -21,14 +21,14 @@
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use free_pool::{
     ArenaLayout, Attachment, CHUNK_BYTES, ChargeError, Commit, CommitNeed, DEMAND_CHUNK_PAGES,
-    DeferredRun, DemandRegion, Evict, Fit, FrameDesc, FreeRun, GRANT_RUN_SLOTS, Grant, Ledger,
-    MAX_GRANT_RUNS, NO_MAX, NO_REGION_ID, NODE_NULL, Node, NodeError, NodeHandle, NodeIdx,
-    NodeSpec, PRESSURE_SLICE, PROCESS_SLOTS, PT_DONATION_PAGES, PressureBits, PressureLevel,
-    PressureState, RecheckBudget, RegionError, ResidentPath, ResizeError, SLOT_CACHE_SLOTS,
-    SUB_NODE_SLOTS, SealError, SelectError, Share, SlotCache, SlotStore, Teardown, TeardownBudget,
-    WordStore, ZERO_FRAME_SPAN, arena::Slot, chunk::table_height, chunk_count, chunk_for,
-    commit::grow_need, commit::regrow_need, fault_window, leaf_windows, pending_from,
-    region_grants, reserve_pages,
+    DeferredRun, DemandRegion, Evict, Fit, FrameDesc, FreeRun, GRANT_RUN_SLOTS, Grant,
+    HANDLE_SLOTS, Ledger, MAX_GRANT_RUNS, NO_MAX, NO_REGION_ID, NODE_NULL, Node, NodeError,
+    NodeHandle, NodeIdx, NodeSpec, PRESSURE_SLICE, PROCESS_SLOTS, PT_DONATION_PAGES, PressureBits,
+    PressureLevel, PressureState, RecheckBudget, RegionError, ResidentPath, ResizeError,
+    SLOT_CACHE_SLOTS, SUB_NODE_SLOTS, SealError, SelectError, Share, SlotCache, SlotStore,
+    Teardown, TeardownBudget, WordStore, ZERO_FRAME_SPAN, arena::Slot, chunk::table_height,
+    chunk_count, chunk_for, commit::grow_need, commit::regrow_need, fault_window, leaf_windows,
+    pending_from, region_grants, reserve_pages,
 };
 
 use free_pool::lock::{
@@ -6109,7 +6109,7 @@ fn handle_seal_object(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer, 
         return;
     }
     ensure_index(l);
-    let sealed = if ensure_slots(l, 1)
+    let sealed = if ensure_slots(l, HANDLE_SLOTS)
     {
         l.seal_object(rec, ids, key, own_va)
     }

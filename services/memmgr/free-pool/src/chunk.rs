@@ -1032,6 +1032,7 @@ fn child<S: SlotStore>(arena: &Arena<S>, dir: NodeIdx, pos: usize) -> NodeIdx
         | Node::Grant(_)
         | Node::Cells(_)
         | Node::Badge(_)
+        | Node::Owned(_)
         | Node::Holder(_) => NODE_NULL,
     }
 }
@@ -1095,6 +1096,7 @@ pub fn entry<S: SlotStore>(arena: &Arena<S>, root: NodeIdx, height: u32, index: 
             | Node::Cache(_)
             | Node::Grant(_)
             | Node::Badge(_)
+            | Node::Owned(_)
             | Node::Cells(_)
             | Node::Holder(_),
         )
@@ -1259,6 +1261,7 @@ pub fn release<S: SlotStore>(
             | Node::Reclaim(_)
             | Node::Cache(_)
             | Node::Badge(_)
+            | Node::Owned(_)
             | Node::Grant(_)
             | Node::Cells(_)
             | Node::Holder(_) =>
@@ -1653,6 +1656,7 @@ pub fn cut<S: SlotStore>(
             | Node::Reclaim(_)
             | Node::Cache(_)
             | Node::Badge(_)
+            | Node::Owned(_)
             | Node::Grant(_)
             | Node::Cells(_)
             | Node::Holder(_) => true,
@@ -1773,6 +1777,7 @@ fn dir_children<S: SlotStore>(arena: &Arena<S>, dir: NodeIdx) -> [NodeIdx; DIR_F
         | Node::Reclaim(_)
         | Node::Cache(_)
         | Node::Badge(_)
+        | Node::Owned(_)
         | Node::Grant(_)
         | Node::Cells(_)
         | Node::Holder(_) => [NODE_NULL; DIR_FANOUT],

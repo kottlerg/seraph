@@ -488,16 +488,17 @@ the run only once the map has succeeded: the descriptor goes onto the chunk's ru
 into the mask, and any missing node of the path into the tree, all in one step. A declined fault
 leaves the entry as it was.
 
-`UNREGISTER_REGION` frees a region's table with a walk that keeps its pending nodes on a stack
-threaded through their own `next` links, which no table node uses otherwise. The walk needs no
-memory and no recursion. `PROCESS_DIED` cuts a dying process's tables from the top instead, a
-leaf at a time in bounded batches, freeing each directory node a cut empties (§ Reclamation). Each
-takes a chunk back alike: it rewrites each run's descriptor into a run node in place,
-which joins the free pool or the deferred list as any reclaimed frame does (see
-[Reclamation](#reclamation)), returns each store run of a compressed chunk, writing or not, which no
-process ever mapped, to the free pool, retires each run of a raw chunk, writing or not, as a
-resident chunk's runs, frees an on-disk chunk's swap slot and disk node, cancels a writing chunk's
-write ([Disk tier](#disk-tier)), and returns every directory and leaf node to the arena's free list.
+The undo of a `REGISTER_REGION` frees a region's table with a walk that keeps its pending nodes on a
+stack threaded through their own `next` links, which no table node uses otherwise. The walk needs no
+memory and no recursion. `UNREGISTER_REGION` and `PROCESS_DIED` cut a table from the top instead, a
+leaf at a time, `UNREGISTER_REGION` at most `REGION_SPAN_CHUNKS` (64) chunks a call and
+`PROCESS_DIED` in bounded batches, freeing each directory node a cut empties (§ Reclamation). Each
+takes a chunk back alike: it rewrites each run's descriptor into a run node in place, which joins
+the free pool or the deferred list as any reclaimed frame does (see [Reclamation](#reclamation)),
+returns each store run of a compressed chunk, writing or not, which no process ever mapped, to the
+free pool, retires each run of a raw chunk, writing or not, as a resident chunk's runs, frees an
+on-disk chunk's swap slot and disk node, cancels a writing chunk's write ([Disk tier](#disk-tier)),
+and returns every directory and leaf node to the arena's free list.
 
 ---
 
@@ -1198,16 +1199,19 @@ all are gone, so no other process reaches a pooled run and its next grantee
 can always split it, map it whole, and retype it.
 
 `UNREGISTER_REGION` from a live process is the mid-life counterpart for a
-demand-paged region: memmgr finds the region node and **actively unmaps** the
-whole region span from the delegated child `AddressSpace` in one
-`mem_unmap_reclaim` call, which also returns the emptied page tables to that
-address space's page-table budget (the process is still alive, so the mappings
-must be removed before the frames return to the pool). It then removes the
-region node, with its commitment node when it is committed ([Commit](#commit)),
-and frees its chunk table ([Chunk table](#chunk-table)), returning
-each backing run's cap to the pool, or to the deferred list when the run is not
-quiescent (each descriptor node becoming its run's node; a pooled run merges with
-its physical neighbours as it joins). The entry's frame list, which holds
+demand-paged region, taken from the region's top at most `REGION_SPAN_CHUNKS` (64) chunks a
+call, the caller calling again until the region is gone, so a call's hold of G is bounded whatever
+the region's size (ipc-interface.md § Label 9). Each call **actively unmaps** its span from the
+delegated child `AddressSpace` in one `mem_unmap_reclaim` call, which also returns the page
+tables it empties to that address space's page-table budget, a table it shares with the pages
+below once a later call clears the last of them (the process is still alive, so the mappings
+must be removed before the frames return to the pool). It then cuts the span's chunks from the
+chunk table ([Chunk table](#chunk-table)), returning each backing run's cap to the pool, or to the
+deferred list when the run is not quiescent (each descriptor node becoming its run's node; a pooled
+run merges with its physical neighbours as it joins), and releases the commitment of the pages
+cut as `SHRINK_REGION` does ([Commit](#commit)). A call that leaves part of the region marks it,
+and the marked region takes no resize or discard; the call that cuts the last span removes the
+region node, with its commitment node when it is committed. The entry's frame list, which holds
 the frames the caller mapped itself, is left untouched. This is the reclamation
 path the ruststd guarded-stack consumer uses on `join()`.
 
@@ -1602,30 +1606,31 @@ rules and A are the host-tested `free-pool` ledger's (`promise_free`, `uncommitt
 `draw_room`, `draw_floor`, `frames_short` and `allowance`).
 
 **Shrink and release.** `SHRINK_REGION` (§ Label 13) lowers a committed region's top to a chunk
-multiple: memmgr unmaps the pages past it, cuts the chunks past it from the chunk table, which drops
-the directory levels the shorter region does not need, and takes back each run on them, pooled or
-deferred ([Reclamation](#reclamation)). It releases the commitment of the pages cut: the charge of
-those that held no run, and their part of `promised`, their metadata bound at most what is left of
-the region's. It unmaps them without reclaiming page tables, so the tables of the pages cut stay in
-the address space until the region is unregistered, and the region keeps its page-table reservation:
-a regrowth up to the largest length the region has had adds none. `UNREGISTER_REGION` and
-`PROCESS_DIED` release a committed region's whole commitment: the charge of its pages that hold no
-run and of what is left of its reservation, and its part of `promised`, what is left of its metadata
-bound with it.
+multiple, at most `REGION_SPAN_CHUNKS` (64) chunks a call: memmgr unmaps the pages past it, cuts the
+chunks past it from the chunk table, which drops the directory levels the shorter region does not
+need, and takes back each run on them, pooled or deferred ([Reclamation](#reclamation)). It releases
+the commitment of the pages cut: the charge of those that held no run, and their part of `promised`,
+their metadata bound at most what is left of the region's. It unmaps them without reclaiming page
+tables, so the tables of the pages cut stay in the address space until the region is unregistered,
+and the region keeps its page-table reservation: a regrowth up to the largest length the region has
+had adds none. `UNREGISTER_REGION` and `PROCESS_DIED` release a committed region's whole commitment:
+the charge of its pages that hold no run and of what is left of its reservation, and its part of
+`promised`, what is left of its metadata bound with it.
 
-**Discard.** `DISCARD_RANGE` (§ Label 20) takes back the frames of whole chunks of a region, of
-any region, its length kept: memmgr unmaps the pages without reclaiming page tables and clears
-their chunks from the chunk table (`chunk::clear`), each run on them pooled or deferred. In an
-uncommitted region each run retires charged to the process's budget node, so it is uncharged as it
-rejoins the pool. A committed region keeps its commitment, whose charge carries its pages whether
-they hold a frame or not: its runs retire charged to no node, and `promised` rises by their pages,
-which hold no frame again, and by the metadata the cleared chunks gave back
-(`commit::meta_of_chunks`), what is left of the region's metadata bound rising by it, at most to
-the bound of its length. A refault of a discarded page is then admitted from `promised` as its first
-touch was, and is backed by a zero-filled run ([Frame contents](#frame-contents)). A discard frees
-RAM without raising the free pages outside `promised`; a cut does both. std's heap discards whole
-free chunks of a large freed block and cuts the free chunks at its top ([Userspace Memory Model
-§ Byte Heap](../../../docs/userspace-memory-model.md#byte-heap)).
+**Discard.** `DISCARD_RANGE` (§ Label 20) takes back the frames of whole chunks of a region, of any
+region, its length kept, at most `REGION_SPAN_CHUNKS` (64) chunks a call: memmgr unmaps the pages
+without reclaiming page tables and clears their chunks from the chunk table (`chunk::clear`), each
+run on them pooled or deferred. In an uncommitted region each run retires charged to the process's
+budget node, so it is uncharged as it rejoins the pool. A committed region keeps its commitment,
+whose charge carries its pages whether they hold a frame or not: its runs retire charged to no node,
+and `promised` rises by their pages, which hold no frame again, and by the metadata the cleared
+chunks gave back (`commit::meta_of_chunks`), what is left of the region's metadata bound rising by
+it, at most to the bound of its length. A refault of a discarded page is then admitted from
+`promised` as its first touch was, and is backed by a zero-filled run ([Frame
+contents](#frame-contents)). A discard frees RAM without raising the free pages outside `promised`;
+a cut does both. std's heap discards whole free chunks of a large freed block and cuts the free
+chunks at its top ([Userspace Memory Model § Byte
+Heap](../../../docs/userspace-memory-model.md#byte-heap)).
 
 **Retries.** A committed registration or growth whose reply does not reach the caller is undone,
 as a grant whose reply fails is rolled back, so a caller whose call was interrupted makes it again

@@ -2372,7 +2372,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             else if let Some(reg) = self.first_region(rec)
                 && self.region_node(reg).is_some()
             {
-                self.cut_dying_region(rec, &r, reg, &mut steps, &left, &mut checked);
+                self.cut_dying_region(rec, reg, &mut steps, &left, &mut checked);
             }
             else
             {
@@ -2418,32 +2418,100 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     }
 
     /// Steps of a teardown on the first region of the dying record `rec`, in
-    /// slot `reg`: cut leaves off its chunk table from the top ([`chunk::cut`]),
-    /// each a step taken from `steps`, until `steps` or the cost `left` is
-    /// spent, each chunk's runs and store taken back as [`retire_entry`]
-    /// takes them and accounted as [`Self::settle`] accounts them; lower the
-    /// region's length to the chunk past the highest leaf left, releasing
-    /// the commitment of the pages cut as [`Self::shrink_region`] does; and,
-    /// with the table empty, free the region and the rest of its commitment
-    /// as [`Self::release_region`] does, within the step that cut its last
-    /// leaf, or a step of its own for a region found with no leaf. Between
-    /// steps the region is a valid region of its new length.
+    /// slot `reg`: cut leaves off its chunk table from the top
+    /// ([`Self::cut_top`]), each a step taken from `steps`, until `steps` or
+    /// the cost `left` is spent; lower the region's length to the chunk past
+    /// the highest leaf left; and, with the table empty, free the region,
+    /// within the step that cut its last leaf, or a step of its own for a
+    /// region found with no leaf. Between steps the region is a valid region
+    /// of its new length.
     fn cut_dying_region(
         &mut self,
         rec: NodeIdx,
-        r: &ProcessRecord,
         reg: NodeIdx,
         steps: &mut u64,
         left: &Cell<u64>,
         quiescent: &mut impl FnMut(&FreeRun) -> bool,
     )
     {
-        let Some(mut node) = self.region_node(reg)
+        let Some((leaves, len)) = self.cut_top(
+            rec,
+            reg,
+            0,
+            |len, top| len.min(top.saturating_mul(CHUNK_BYTES)),
+            quiescent,
+            || {
+                *steps = steps.saturating_sub(1);
+                *steps > 0 && left.get() > 0
+            },
+        )
         else
         {
             return;
         };
-        let charged = r.budget;
+        if len == 0 && leaves == 0
+        {
+            *steps = steps.saturating_sub(1);
+        }
+    }
+
+    /// Lower the top of the region `reg` of `rec` to `new_len` bytes, for
+    /// any kind of region, and free it at 0: one call of an
+    /// `UNREGISTER_REGION` cut into spans (services/memmgr/docs/ipc-interface.md
+    /// § Label 9). The chunks at or past the chunk `new_len` falls in are cut
+    /// from the chunk table ([`Self::cut_top`]), each run of theirs taken back,
+    /// pooled or deferred as `quiescent` decides, and the commitment of the
+    /// pages cut released; at 0 the region, its table and the rest of its
+    /// commitment go as [`Self::remove_region`] frees them. memmgr unmaps the
+    /// pages cut first, reclaiming their page tables, so their mappings keep no
+    /// run deferred. Returns the region's length now.
+    ///
+    /// # Errors
+    /// [`ResizeError::NoRegion`] when `reg` is not one of `rec`'s regions, and
+    /// [`ResizeError::Length`] for a `new_len` past the length, or neither 0
+    /// nor a chunk multiple. Nothing changes then.
+    pub fn cut_region(
+        &mut self,
+        rec: NodeIdx,
+        reg: NodeIdx,
+        new_len: u64,
+        mut quiescent: impl FnMut(&FreeRun) -> bool,
+    ) -> Result<u64, ResizeError>
+    {
+        let have = self.own_region(rec, reg).ok_or(ResizeError::NoRegion)?;
+        if new_len > have.region().len || !new_len.is_multiple_of(CHUNK_BYTES)
+        {
+            return Err(ResizeError::Length);
+        }
+        let keep = new_len / crate::CHUNK_BYTES;
+        self.cut_top(rec, reg, keep, |_, _| new_len, &mut quiescent, || true)
+            .map(|(_, len)| len)
+            .ok_or(ResizeError::NoRegion)
+    }
+
+    /// Cut leaves off the top of the chunk table of the region in slot `reg`
+    /// of `rec`, none below the chunk `keep` ([`chunk::cut`]), until `more`
+    /// returns `false` after a leaf: each chunk's runs and store taken back as
+    /// [`retire_entry`] takes them, charged to `rec`'s budget node, and
+    /// accounted as [`Self::settle`] accounts them. Then set the region's
+    /// length to `len_of` of its length and the chunk past the highest leaf
+    /// left, releasing the commitment of the pages cut ([`Self::uncommit_cut`]);
+    /// at length 0 free the region, out of `rec`'s region tree, and the rest
+    /// of its commitment, as [`Self::release_region`] does. Returns the leaves
+    /// cut and the length, `None`, changing nothing, when `reg` holds no
+    /// region of a record `rec`.
+    fn cut_top(
+        &mut self,
+        rec: NodeIdx,
+        reg: NodeIdx,
+        keep: u64,
+        len_of: impl FnOnce(u64, u64) -> u64,
+        quiescent: &mut impl FnMut(&FreeRun) -> bool,
+        mut more: impl FnMut() -> bool,
+    ) -> Option<(u64, u64)>
+    {
+        let mut node = self.region_node(reg)?;
+        let charged = self.record(rec)?.budget;
         let height = chunk::table_height(chunk_count(&node.region()));
         let mut released = Released::default();
         let mut leaves: u64 = 0;
@@ -2455,7 +2523,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
                 slots,
                 ..
             } = self;
-            chunk::cut(arena, &mut node.table, height, 0, |arena, entry| {
+            chunk::cut(arena, &mut node.table, height, keep, |arena, entry| {
                 retire_entry(
                     arena,
                     pool,
@@ -2467,27 +2535,18 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
                     &mut released,
                 );
                 leaves = leaves.saturating_add(1);
-                *steps = steps.saturating_sub(1);
-                *steps > 0 && left.get() > 0
+                more()
             })
         };
         self.count_resident(rec, &node, 0, released.resident);
         let commitment = self.commit_at(node.commit);
         self.settle(rec, charged, released, Commit::of(commitment));
-        let emptied = node.table == NODE_NULL;
-        let len = if emptied
-        {
-            0
-        }
-        else
-        {
-            node.region().len.min(top.saturating_mul(CHUNK_BYTES))
-        };
+        let len = len_of(node.region().len, top);
         let cut = node.region().len.saturating_sub(len) / PAGE_SIZE;
         if let Some(c) = commitment
         {
             let zero = self.uncommit_cut(charged, &c, cut, &released);
-            if emptied
+            if len == 0
             {
                 budget::uncharge(&mut self.arena, charged, c.pt_left);
                 *self.promised.get_mut() = self
@@ -2501,12 +2560,8 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
                 }
             }
         }
-        if emptied
+        if len == 0
         {
-            if leaves == 0
-            {
-                *steps = steps.saturating_sub(1);
-            }
             if let Some(mut now) = self.record(rec)
             {
                 now.region_root =
@@ -2520,6 +2575,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             node.set_len(len);
             self.arena.set_node(reg, Node::Region(node));
         }
+        Some((leaves, len))
     }
 
     /// The accounting of a dying region's teardown for the `cut` pages its
@@ -3832,7 +3888,10 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         reg: NodeIdx,
     ) -> Result<(RegionNode, Commitment), ResizeError>
     {
-        let have = self.own_region(rec, reg).ok_or(ResizeError::NoRegion)?;
+        let have = self
+            .own_region(rec, reg)
+            .filter(|have| !have.unregistering())
+            .ok_or(ResizeError::NoRegion)?;
         let c = self
             .commit_at(have.commit)
             .ok_or(ResizeError::NotCommitted)?;
@@ -4082,7 +4141,10 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         len: u64,
     ) -> Result<(NodeIdx, DemandRegion), ResizeError>
     {
-        let (reg, region) = self.region_for(rec, va).ok_or(ResizeError::NoRegion)?;
+        let (reg, region) = self
+            .region_for(rec, va)
+            .filter(|&(reg, _)| self.region_node(reg).is_some_and(|n| !n.unregistering()))
+            .ok_or(ResizeError::NoRegion)?;
         if self.attachment(reg).is_some()
         {
             return Err(ResizeError::Attached);
@@ -4317,6 +4379,39 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     pub fn region(&self, reg: NodeIdx) -> Option<DemandRegion>
     {
         self.region_node(reg).map(|node| node.region())
+    }
+
+    /// The slot of the region of `rec` an `UNREGISTER_REGION` of `[va_base,
+    /// va_base + len)` names, with its length: the region exactly matching
+    /// the range, or the region based at `va_base` that an earlier call of the
+    /// same unregistration cut to a length within `len`
+    /// ([`Self::mark_unregistering`]).
+    #[must_use]
+    pub fn region_to_unregister(
+        &self,
+        rec: NodeIdx,
+        va_base: u64,
+        len: u64,
+    ) -> Option<(NodeIdx, u64)>
+    {
+        self.region_based(rec, va_base)
+            .filter(|(_, have)| {
+                have.region().len == len || (have.unregistering() && have.region().len <= len)
+            })
+            .map(|(reg, have)| (reg, have.region().len))
+    }
+
+    /// Mark the region in slot `reg` as one an `UNREGISTER_REGION` has begun
+    /// to cut ([`RegionNode::unregistering`]): from then on it takes no
+    /// resize and no discard, and the calls after the first find it by its base
+    /// within the length they name ([`Self::region_to_unregister`]).
+    pub fn mark_unregistering(&mut self, reg: NodeIdx)
+    {
+        if let Some(mut node) = self.region_node(reg)
+        {
+            node.mark_unregistering();
+            self.arena.set_node(reg, Node::Region(node));
+        }
     }
 
     /// The slot of the region of `rec` exactly matching `[va_base, va_base +
@@ -14874,6 +14969,282 @@ mod tests
             l.admit_attach(rec, 500 * PAGE_SIZE, Share::Private, 0),
             Ok(())
         );
+    }
+
+    /// One process's regions of every kind for the span tests, built alike
+    /// from a seed: an uncommitted and a committed region of up to 200
+    /// chunks, two thirds of their chunks backed and some of those
+    /// compressed, and a committed one shrunk half way after that; a private
+    /// attachment of the zero object of up to 200 chunks; and a shared and a
+    /// private attachment of a sealed object, each with a page copied into a
+    /// run of its own.
+    struct SpanWorld
+    {
+        l: Ledger<VecStore, VecWords>,
+        rec: NodeIdx,
+        /// Each region's slot, base and length.
+        regions: Vec<(NodeIdx, u64, u64)>,
+        zero: NodeIdx,
+        total: u64,
+    }
+
+    fn span_world(seed: u64) -> SpanWorld
+    {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let mut l = object_ledger(40_000);
+        for _ in 0..96
+        {
+            // SAFETY: VecStore grows on write.
+            unsafe { l.arena.add_page() };
+        }
+        let (sealer, ids) = granted(&mut l, 2, 3, 4);
+        let obj = seal(&mut l, sealer, &ids).unwrap();
+        let rec = l.insert_process(1, NodeSpec::TOP).unwrap();
+        let zero = new_zero_frame(&mut l);
+        let mut regions = Vec::new();
+        for kind in 0..6u64
+        {
+            let base = BASE + kind * 256 * CHUNK;
+            let chunks = 1 + rng.below(200);
+            let len = chunks * CHUNK;
+            let reg = match kind
+            {
+                0 => l.add_region(rec, region(base, len), Commit::Uncommitted),
+                1 | 2 => l.add_region(rec, region(base, len), Commit::Committed),
+                3 => l.attach_object(rec, region(base, len), attachment(zero, 0, Share::Private)),
+                4 => l.attach_object(
+                    rec,
+                    region(base, 12 * PAGE_SIZE),
+                    attachment(obj, 0, Share::Shared),
+                ),
+                _ => l.attach_object(
+                    rec,
+                    region(base, 12 * PAGE_SIZE),
+                    attachment(obj, 0, Share::Private),
+                ),
+            }
+            .unwrap();
+            if kind <= 2
+            {
+                for c in 0..chunks
+                {
+                    let va = base + c * CHUNK;
+                    if rng.below(3) == 0
+                    {
+                        continue;
+                    }
+                    let (cap, pages, phys) = take(&mut l, 16, crate::Fit::Contiguous);
+                    l.back_chunk(rec, reg, frame(cap, pages, phys, va)).unwrap();
+                    if rng.below(3) == 0 && l.begin_evict(rec, reg, va, 0, None).is_ok()
+                    {
+                        let store = [store_run(&mut l, 1 + u32::try_from(rng.below(3)).unwrap())];
+                        l.finish_evict(rec, reg, va, 0, &store, pool_all).unwrap();
+                    }
+                }
+                if kind == 2 && chunks > 1
+                {
+                    l.shrink_region(rec, reg, chunks / 2 * CHUNK, pool_all)
+                        .unwrap();
+                }
+            }
+            else
+            {
+                l.promise_copy(rec, reg, 0).unwrap();
+                let (cap, _, phys) = take(&mut l, 1, crate::Fit::Contiguous);
+                l.back_chunk(rec, reg, frame(cap, 1, phys, base + PAGE_SIZE))
+                    .unwrap();
+            }
+            regions.push((reg, base, l.region(reg).unwrap().len));
+        }
+        let total = pool_pages(&l);
+        SpanWorld {
+            l,
+            rec,
+            regions,
+            zero,
+            total,
+        }
+    }
+
+    /// Check that two span worlds end alike: the pool, the deferred list,
+    /// the pages held, `promised`, the process's charge, the zero frame's
+    /// span, and every slot but how the pool's runs split and merge.
+    fn same_end(w: &SpanWorld, whole: &SpanWorld, seed: u64)
+    {
+        assert_eq!(pool_pages(&w.l), w.total);
+        assert_eq!(w.l.pool.free_pages(), whole.l.pool.free_pages());
+        assert_eq!(w.l.deferred.pages(), whole.l.deferred.pages());
+        assert_eq!(w.l.held_pages(), whole.l.held_pages());
+        assert_eq!(w.l.promised(), whole.l.promised());
+        assert_eq!(usage(&w.l, w.rec), usage(&whole.l, whole.rec));
+        assert_eq!(
+            w.l.zero_frame(w.zero).map(|z| z.span),
+            whole.l.zero_frame(whole.zero).map(|z| z.span)
+        );
+        let (mut a, mut b) = (census(&w.l), census(&whole.l));
+        let pool_and_free = |m: &mut std::collections::BTreeMap<String, u64>| {
+            m.remove("Free").unwrap_or(0) + m.remove("Pooled").unwrap_or(0)
+        };
+        assert_eq!(pool_and_free(&mut a), pool_and_free(&mut b));
+        assert_eq!(a, b, "seed {seed}");
+    }
+
+    /// Check a region left between two calls of a cut in spans: of length
+    /// `len`, every page in one account, and no leaf past its length.
+    fn check_span_left(w: &SpanWorld, reg: NodeIdx, len: u64)
+    {
+        assert_eq!(pool_pages(&w.l), w.total);
+        let node = w.l.region_node(reg).unwrap();
+        assert_eq!(node.region().len, len);
+        let height = chunk::table_height(chunk_count(&node.region()));
+        assert_eq!(
+            chunk::next_entry(&w.l.arena, node.table, height, len.div_ceil(CHUNK)),
+            None
+        );
+    }
+
+    // The defect caught: an `UNREGISTER_REGION` in spans that cuts more
+    // than a span a call or never ends; a call boundary at which a page is
+    // in no account or two, or the region is left with a leaf past its
+    // length, takes a resize or a discard, or is not found by the next call
+    // of the same range; or an end with other pages, charges, promises,
+    // zero-frame span or slots than one whole removal of each region ends
+    // with, for a region of any kind.
+    #[test]
+    fn a_region_unregistered_in_spans_ends_as_one_whole_removal_does()
+    {
+        for seed in 1..=24u64
+        {
+            let mut whole = span_world(seed);
+            for &(reg, _, _) in &whole.regions.clone()
+            {
+                whole
+                    .l
+                    .remove_region(whole.rec, reg, model_quiescent)
+                    .unwrap();
+            }
+            let mut w = span_world(seed);
+            for &(reg, base, len) in &w.regions.clone()
+            {
+                let mut calls = 0;
+                loop
+                {
+                    let (at, have) = w.l.region_to_unregister(w.rec, base, len).unwrap();
+                    assert_eq!(at, reg);
+                    let left = crate::span_top(have, 0);
+                    assert!(have - left <= crate::REGION_SPAN_BYTES);
+                    if left > 0
+                    {
+                        w.l.mark_unregistering(reg);
+                    }
+                    assert_eq!(w.l.cut_region(w.rec, reg, left, model_quiescent), Ok(left));
+                    calls += 1;
+                    if left == 0
+                    {
+                        break;
+                    }
+                    check_span_left(&w, reg, left);
+                    assert_eq!(w.l.region_exact(w.rec, base, len), None);
+                    assert_eq!(w.l.region_to_unregister(w.rec, base, left - CHUNK), None);
+                    assert_eq!(
+                        w.l.extend_region(w.rec, reg, len),
+                        Err(ResizeError::NoRegion)
+                    );
+                    assert_eq!(
+                        w.l.shrink_region(w.rec, reg, CHUNK, pool_all),
+                        Err(ResizeError::NoRegion)
+                    );
+                    assert_eq!(
+                        w.l.discard_range(w.rec, base, CHUNK, pool_all),
+                        Err(ResizeError::NoRegion)
+                    );
+                }
+                assert_eq!(calls, len.div_ceil(crate::REGION_SPAN_BYTES));
+                assert_eq!(w.l.region_to_unregister(w.rec, base, len), None);
+                assert_eq!(pool_pages(&w.l), w.total);
+            }
+            same_end(&w, &whole, seed);
+        }
+    }
+
+    // The defect caught: a `SHRINK_REGION` in spans that cuts more than a
+    // span a call, stops short of its length or passes it, leaves a page in
+    // no account or two, or ends with other pages, charges, promises or
+    // slots than one whole shrink to the same length.
+    #[test]
+    fn a_shrink_in_spans_ends_as_one_whole_shrink_does()
+    {
+        for seed in 1..=24u64
+        {
+            let mut whole = span_world(seed);
+            let mut w = span_world(seed);
+            let mut rng = Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
+            for &(reg, _, len) in &w.regions.clone()[1..=2]
+            {
+                let target = CHUNK * (1 + rng.below(len / CHUNK));
+                whole
+                    .l
+                    .shrink_region(whole.rec, reg, target, model_quiescent)
+                    .unwrap();
+                let mut now = len;
+                while now > target
+                {
+                    let top = crate::span_top(now, target);
+                    assert!(now - top <= crate::REGION_SPAN_BYTES);
+                    w.l.shrink_region(w.rec, reg, top, model_quiescent).unwrap();
+                    check_span_left(&w, reg, top);
+                    now = top;
+                }
+                assert_eq!(now, target);
+            }
+            same_end(&w, &whole, seed);
+        }
+    }
+
+    // The defect caught: a `DISCARD_RANGE` in spans whose later calls the
+    // range check refuses, that discards more than a span a call, past the
+    // range or short of it, leaves a page in no account or two, or ends with
+    // other pages, charges, promises or slots than one whole discard of the
+    // same range.
+    #[test]
+    fn a_discard_in_spans_ends_as_one_whole_discard_does()
+    {
+        for seed in 1..=24u64
+        {
+            let mut whole = span_world(seed);
+            let mut w = span_world(seed);
+            let mut rng = Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
+            for &(_, base, len) in &w.regions.clone()[..=2]
+            {
+                let chunks = len.div_ceil(CHUNK);
+                let first = rng.below(chunks);
+                let end = if rng.below(2) == 0
+                {
+                    len
+                }
+                else
+                {
+                    CHUNK * (first + 1 + rng.below(chunks - first))
+                };
+                let (va, range) = (base + first * CHUNK, end - first * CHUNK);
+                whole
+                    .l
+                    .discard_range(whole.rec, va, range, model_quiescent)
+                    .unwrap();
+                let mut at = va;
+                while at < va + range
+                {
+                    let rest = va + range - at;
+                    w.l.discard_region(w.rec, at, rest).unwrap();
+                    let step = rest.min(crate::REGION_SPAN_BYTES);
+                    w.l.discard_range(w.rec, at, step, model_quiescent).unwrap();
+                    assert_eq!(pool_pages(&w.l), w.total);
+                    at += step;
+                }
+                assert_eq!(at, va + range);
+            }
+            same_end(&w, &whole, seed);
+        }
     }
 
     // The defect caught: an attachment evicted (its object pages are not

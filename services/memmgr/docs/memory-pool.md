@@ -792,7 +792,11 @@ the zero off every other request's path:
   node alive whatever teardown runs meanwhile: a budget node is freed only once nothing refers to
   it and nothing is charged to it. The runs count in the records' pages (`held_pages`) meanwhile,
   so the accounts `QUERY_POOL_STATUS` reports still sum to the pool's total (§ Eviction,
-  Accounting).
+  Accounting). The grant is counted on the requester's record too, from the charge to its release
+  (`RegionIds`), and a teardown frees no record while that count is above zero (§ Reclamation):
+  a requester that dies during the zero keeps its record, its badge and its node until the grant's
+  section, finding it dying, returns the runs to the pool, so the `PROCESS_DIED` reply that ends
+  its teardown comes only once they are back.
 - With the stripe and G taken again, the requester is looked up afresh, and the node handle it
   charges with `REQUEST_CHARGE_NODE`: when either has gone, or the arena has no slot left for the
   grant's descriptors, every run goes back to the pool, zero, and the request fails. A zero that
@@ -805,8 +809,9 @@ Two host tests cover it: `free_pool::lock`,
 of the requester and its `PROCESS_DIED` on other threads, and checks that each runs during the zero
 and sees the grant charged and on no record, and that the grant is not recorded once the requester
 has died; `free_pool::ledger`,
-`an_in_flight_charge_keeps_its_node_through_the_requesters_death`, checks the charge across that
-death.
+`a_death_during_a_grants_zero_ends_its_teardown_only_once_the_runs_are_back`, kills the requester
+while its grant's runs are out of the pool, and checks that the teardown keeps the record, its
+badge and its charged node until the grant's end returns the runs, and only then ends.
 
 **Run limit.** Every memmgr thread runs under a kernel run limit of `RUN_LIMIT_TICKS`, 5000 timer
 ticks (5 s): the main receive thread from just before it serves, after the boot's ingest, and each
@@ -818,7 +823,7 @@ handler resolves, and its end is memmgr's death and system death
 Death](../../../docs/supervision.md#core-set-and-system-death)). Every turn ends in a receive, which
 resets the count, and the worker's wait resets it too; a spin on G or on a stripe counts, so a
 deadlock faults every spinner. A hold of G for a turn's bookkeeping lasts a few milliseconds, and a
-grant's zero, which no other thread waits on, about a second at `GRANT_REPLY_PAGES`
+grant's zero, which no other memmgr thread waits on, about a second at `GRANT_REPLY_PAGES`
 ([docs/limits.md](../../../docs/limits.md#memmgr) § memmgr). Every other stretch under G is held to
 a batch, a span or an index: a run joins the pool's ordered index in O(log P), merged with its
 neighbours there; a teardown runs in batches of `TEARDOWN_STEPS`, and a region's unmap and cut in
@@ -945,10 +950,11 @@ one receive's return to the next receive, in this order:
    to 6 only when a check read under its shared hold finds work (those below, with any slot cache
    below its mark, any level off `NORMAL` and a running pressure pass counted as work), its reply
    then sent alone first and G taken exclusively for them, and otherwise goes to step 7 holding no
-   G. A fault releases G for its run's write and map (§ Demand faults), a restore of an evicted
-   chunk, for a fault, a `MAKE_RESIDENT` or a `SWAP_RESTORE`, for its runs' fill and map (§
-   Eviction, States), and a `SWAP_RESTORE` for its move to the chunk's process's stripe and its open
-   of the slot's bytes (§ Disk tier, Read-back).
+   G. A grant releases G and its stripe for its zero (§ Concurrency, A grant's zero), a fault
+   releases G for its run's write and map (§ Demand faults), a restore of an evicted chunk, for a
+   fault, a `MAKE_RESIDENT` or a `SWAP_RESTORE`, for its runs' fill and map (§ Eviction, States),
+   and a `SWAP_RESTORE` for its move to the chunk's process's stripe and its open of the slot's
+   bytes (§ Disk tier, Read-back).
 2. **Retire.** The memory object the request queued, one at most, retires whole before the reply,
    with G held from the request's handling on: memmgr's view of it is unmapped, its span given back
    and its frames retired (§ Memory objects, Release), at most `SEAL_OBJECT_MAX_GRANTS` (63) of
@@ -980,11 +986,11 @@ refills a spent receive reserve (§ Reclamation). Every thread runs the steps af
 a job the worker finishes is drained by whichever thread next holds G.
 
 **Sections of G.** A hold of G is a section; a thread's turn is one section, or several when it
-releases G in the middle of it: to send a reply alone, for a demand fault's write, map or unmap of
-its run (§ Demand faults), for a restore's fill and map of an evicted chunk's runs (§ Eviction,
-States), for a `SWAP_RESTORE`'s move to the chunk's process's stripe and its open of the slot's
-bytes (§ Disk tier, Read-back), or for a cache
-refill's split (§ Per-CPU caches). The limit event of
+releases G in the middle of it: to send a reply alone, for a grant's zero (§ Concurrency, A grant's
+zero), with its stripe, for a demand fault's write, map or unmap of its run (§ Demand faults), for
+a restore's fill and map of an evicted chunk's runs (§ Eviction, States), for a `SWAP_RESTORE`'s
+move to the chunk's process's stripe and its open of the slot's bytes (§ Disk tier, Read-back), or
+for a cache refill's split (§ Per-CPU caches). The limit event of
 each node a section's charges marked is sent at the end of that section, before G is released (§
 Distribution policy), so a charge's event goes out before another thread's section can run. A
 shared hold is no section: a fault served under one sends its chain's limit events under it. A
@@ -1204,8 +1210,9 @@ the record until then (see [`ipc-interface.md`](ipc-interface.md#label-4-process
      chunk past the highest leaf left, the commitment of the pages cut
      released as `SHRINK_REGION` releases it, and the region taken out of the
      tree and freed, with the rest of its commitment, once its table is empty;
-   - last, the record: its node and its caps node go back to the arena free
-     list, its badge leaves the index, and its reference to its budget node is
+   - last, once no grant of it is being zeroed ([Concurrency](#concurrency),
+     A grant's zero), the record: its node and its caps node go back to the
+     arena free list, its badge leaves the index, and its reference to its budget node is
      dropped, which frees the node unless a node below it refers to it, or a
      deferred run, a grant another process holds or a memory object's frames
      are still charged to it.
@@ -1219,9 +1226,11 @@ the record until then (see [`ipc-interface.md`](ipc-interface.md#label-4-process
    step retires that object whole ([Memory objects](#memory-objects)), so
    the frames of a process's objects are back by the reply that ends its
    teardown.
-4. Reply `TEARDOWN_MORE` while the record is left, and `0` once it is gone
-   or when the badge names no record, live or dying: the death notification
-   is idempotent. procmgr calls again until the reply is `0`.
+4. Reply `TEARDOWN_MORE` while the record is left with more to take back,
+   `TEARDOWN_WAIT` while it is left holding nothing but grants being zeroed,
+   and `0` once it is gone or when the badge names no record, live or dying:
+   the death notification is idempotent. procmgr calls again until the reply
+   is `0`, after a pause when it is `TEARDOWN_WAIT`.
 
 Between two batches the record is a valid record holding less: each region a
 valid region of its lowered length, and every page left on the record still

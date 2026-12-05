@@ -220,6 +220,11 @@ const THREAD_ZONE_END: u64 = THREAD_ZONE_VA + THREAD_SLOTS * THREAD_SLOT_PAGES *
 /// up.
 const THREAD_SLOTS: u64 = boot_protocol::MAX_CPUS as u64;
 
+// Each memmgr thread, the main one and one receive thread for each other CPU,
+// zeroes one grant at a time, so a record's count of grants being zeroed
+// never reaches its bound ([`zero_grant`]).
+const _: () = assert!(THREAD_SLOTS <= free_pool::arena::RegionIds::ZEROING_MAX);
+
 /// Pages of a receive thread's chunk buffer: a chunk, the most pages a
 /// restore or a capture's chunk decodes, and one batch of `SYS_MEMORY_WRITE`
 /// (core/kernel/docs/syscalls.md § `SYS_MEMORY_WRITE` (83)).
@@ -1908,8 +1913,9 @@ fn grant_rights(badge: u64) -> u64
 /// (services/memmgr/docs/ipc-interface.md § Label 1): a best-effort request
 /// for more gets a partial grant of this many, which the caller completes with
 /// more requests, and a contiguous one fails. It bounds a grant's zero, which
-/// runs with neither G nor a stripe held, so no other thread waits on it, but
-/// counts toward the zeroing thread's run limit ([`RUN_LIMIT_TICKS`]): about a
+/// runs with neither G nor a stripe held, so no other memmgr thread waits on
+/// it (a teardown of its requester waits in procmgr, [`handle_process_died`]),
+/// but counts toward the zeroing thread's run limit ([`RUN_LIMIT_TICKS`]): about a
 /// second at the 1 GiB/s of a slow memory system, five times under the limit
 /// (docs/limits.md § memmgr).
 const GRANT_REPLY_PAGES: u32 = 1 << 18;
@@ -1934,24 +1940,39 @@ fn release_turn_for<R>(held: &mut Held, answer: &mut Answer, key: u64, f: impl F
 /// (services/memmgr/docs/memory-pool.md § Frame contents), with no lock held
 /// ([`release_turn_for`], taking the stripe of `key` again after), its pages
 /// charged to the budget node `node` while the zero runs, so no other
-/// admission takes the room the grant was admitted to. The runs are on no
-/// frame list and in no pool meanwhile, and memmgr's caps are the only ones to
-/// them, so no other request, nor the requester's death, reaches them. Returns
-/// whether every run is zero; the charge is released either way, under G.
-fn zero_grant(held: &mut Held, answer: &mut Answer, key: u64, node: NodeIdx, grant: &Grant)
--> bool
+/// admission takes the room the grant was admitted to, and the grant counted on
+/// the requester's record `rec`, so the record outlives the zero whatever
+/// teardown runs meanwhile ([`free_pool::Ledger::charge_in_flight`]). The runs
+/// are on no frame list and in no pool meanwhile, and memmgr's caps are the
+/// only ones to them, so no other request, nor the requester's death, reaches
+/// them. Returns whether every run is zero; the charge and the count are
+/// released either way, under G, and the caller records the runs or returns
+/// them to the pool before it releases G. `false`, with nothing zeroed, when
+/// the record cannot count one more grant, which the thread count rules out
+/// ([`THREAD_SLOTS`]).
+fn zero_grant(
+    held: &mut Held,
+    answer: &mut Answer,
+    key: u64,
+    rec: NodeIdx,
+    node: NodeIdx,
+    grant: &Grant,
+) -> bool
 {
     let entries = grant.entries();
     let pages = entries
         .iter()
         .fold(0u64, |sum, &(_, p, _)| sum.saturating_add(u64::from(p)));
-    held.charge_in_flight(node, pages);
+    if !held.charge_in_flight(rec, node, pages)
+    {
+        return false;
+    }
     let zeroed = release_turn_for(held, answer, key, || {
         entries
             .iter()
             .all(|&(outer, p, _)| zero_run(outer, u64::from(p)).is_ok())
     });
-    held.uncharge_in_flight(node, pages);
+    held.uncharge_in_flight(rec, node, pages);
     zeroed
 }
 
@@ -2166,7 +2187,7 @@ fn handle_request_memory_caps(
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
         return;
     };
-    if !zero_grant(held, answer, req.badge, node, &grant)
+    if !zero_grant(held, answer, req.badge, rec, node, &grant)
     {
         // A run that cannot be cleared stays with memmgr: the grant goes back
         // to the pool whole, and every hand-out zeroes what it takes.
@@ -2567,8 +2588,12 @@ fn handle_process_died(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer,
     // no lookup but the teardown's, so a late request naming the badge finds
     // no record, as once the record is gone. Each call then runs one batch
     // (`TEARDOWN_BATCH`) and replies `TEARDOWN_MORE` while the record is
-    // left; procmgr calls again until it is gone (services/memmgr/docs/
-    // ipc-interface.md § Label 4).
+    // left with more to take, and `TEARDOWN_WAIT` while it is left holding
+    // nothing but grants whose zero runs (`zero_grant`), each of which
+    // returns its runs to the pool when it ends, finding its requester dying;
+    // procmgr calls again until the record is gone (services/memmgr/docs/
+    // ipc-interface.md § Label 4), so the reply that ends it means every
+    // page of the process is back.
     //
     // memmgr's delegated address-space cap is NOT deleted. It is a
     // `cap_derive` child of the child's AddressSpace cap (procmgr's
@@ -2613,6 +2638,7 @@ fn handle_process_died(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer,
     )
     {
         Teardown::More => memmgr_labels::TEARDOWN_MORE,
+        Teardown::Zeroing => memmgr_labels::TEARDOWN_WAIT,
         Teardown::Gone => 0,
     };
     answer.set(

@@ -189,6 +189,12 @@ pub enum Teardown
     Gone,
     /// The dying record is left, smaller, for the next batch.
     More,
+    /// The dying record holds nothing but its count of grants being zeroed
+    /// ([`Ledger::charge_in_flight`]): it is left, its badge taken and its
+    /// budget node referred to, until each of those zeroes has ended
+    /// ([`Ledger::uncharge_in_flight`]) and the grant's runs are back in the
+    /// pool, which the grant's own section does.
+    Zeroing,
 }
 
 /// Why [`Ledger::extend_region`], [`Ledger::shrink_region`] or
@@ -2331,11 +2337,14 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// out of the tree and freed with its commitment once its table is empty
     /// ([`Self::cut_dying_region`]); and last the record, unindexed and
     /// freed with its caps slot, and its reference on its budget node
-    /// dropped. Every run taken back is pooled or deferred as `quiescent`
-    /// decides ([`retire`]). Between batches the record is a valid record
-    /// holding less, whose pages stay charged to its node until a batch takes
-    /// them back. Returns [`Teardown::More`] while the record is left,
-    /// [`Teardown::Gone`] once no dying record has the badge.
+    /// dropped, once no grant of it is being zeroed. Every run taken back is
+    /// pooled or deferred as `quiescent` decides ([`retire`]). Between
+    /// batches the record is a valid record holding less, whose pages stay
+    /// charged to its node until a batch takes them back. Returns
+    /// [`Teardown::More`] while the record is left with more to take,
+    /// [`Teardown::Zeroing`] while it is left holding nothing but grants being
+    /// zeroed ([`Self::charge_in_flight`]), and [`Teardown::Gone`] once no
+    /// dying record has the badge.
     pub fn teardown(
         &mut self,
         badge: u64,
@@ -2382,6 +2391,10 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
                 && self.region_node(reg).is_some()
             {
                 self.cut_dying_region(rec, reg, &mut steps, &left, &mut checked);
+            }
+            else if r.region_ids.zeroing() > 0
+            {
+                return Teardown::Zeroing;
             }
             else
             {
@@ -3713,25 +3726,54 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     }
 
     /// Charge `pages` to the budget node `node` for runs taken from the pool
-    /// for a grant and on no frame list yet: a `REQUEST_MEMORY_CAPS` grant
-    /// while its zero runs with no lock held. The charge holds the room the
-    /// grant was admitted to against every other admission, and keeps the node
-    /// alive whatever teardown runs meanwhile ([`budget::uncharge`] frees a
-    /// node only once nothing refers to it and nothing is charged to it), so
-    /// [`Ledger::uncharge_in_flight`] finds it. The pages count in
-    /// [`Ledger::held_pages`] meanwhile, so the accounts `QUERY_POOL_STATUS`
-    /// reports still sum to the pool's total.
-    pub fn charge_in_flight(&mut self, node: NodeIdx, pages: u64)
+    /// for a grant to the record `rec` and on no frame list yet: a
+    /// `REQUEST_MEMORY_CAPS` grant while its zero runs with no lock held, and
+    /// count the grant on the record ([`RegionIds::zeroing`]). The charge holds
+    /// the room the grant was admitted to against every other admission, and
+    /// keeps the node alive whatever teardown runs meanwhile
+    /// ([`budget::uncharge`] frees a node only once nothing refers to it and
+    /// nothing is charged to it), so [`Ledger::uncharge_in_flight`] finds it.
+    /// The count keeps the record, dying or not, and so its badge and its
+    /// reference to its budget node, until the grant's end: its teardown frees
+    /// it only once no grant of it is being zeroed ([`Ledger::teardown`]), so
+    /// the end of a teardown means the runs of each grant it raced are back. The
+    /// pages count in [`Ledger::held_pages`] meanwhile, so the accounts
+    /// `QUERY_POOL_STATUS` reports still sum to the pool's total. `false`,
+    /// with nothing charged, for a slot that holds no record or one with
+    /// [`RegionIds::ZEROING_MAX`] grants being zeroed.
+    #[must_use]
+    pub fn charge_in_flight(&mut self, rec: NodeIdx, node: NodeIdx, pages: u64) -> bool
     {
+        let Some(mut r) = self.record(rec)
+        else
+        {
+            return false;
+        };
+        let Some(ids) = r.region_ids.zero_begun()
+        else
+        {
+            return false;
+        };
+        r.region_ids = ids;
+        self.set_record(rec, r);
         budget::charge(&mut self.arena, node, pages);
         let n = self.in_flight.get_mut();
         *n = n.saturating_add(pages);
+        true
     }
 
-    /// Release a charge [`Ledger::charge_in_flight`] made, freeing the node
-    /// when nothing else refers to it or is charged to it.
-    pub fn uncharge_in_flight(&mut self, node: NodeIdx, pages: u64)
+    /// Release a charge [`Ledger::charge_in_flight`] made for a grant to the
+    /// record `rec`, freeing the node when nothing else refers to it or is
+    /// charged to it, and take the grant off the record's count. The caller
+    /// pools the grant's runs or records them on the record in the same hold
+    /// of G, so a teardown the count held finds them back when it next runs.
+    pub fn uncharge_in_flight(&mut self, rec: NodeIdx, node: NodeIdx, pages: u64)
     {
+        if let Some(mut r) = self.record(rec)
+        {
+            r.region_ids = r.region_ids.zero_ended();
+            self.set_record(rec, r);
+        }
         budget::uncharge(&mut self.arena, node, pages);
         let n = self.in_flight.get_mut();
         *n = n.saturating_sub(pages);
@@ -6952,7 +6994,8 @@ mod tests
     /// A whole teardown, as memmgr makes it over its `PROCESS_DIED` calls
     /// and the retire steps after them, with no budget:
     /// [`Ledger::begin_teardown`], [`Ledger::teardown`] until the record is
-    /// gone, then [`Ledger::retire_released`], its sends dropped. Returns
+    /// gone, or left for a grant being zeroed ([`Teardown::Zeroing`]), then
+    /// [`Ledger::retire_released`], its sends dropped. Returns
     /// the record and its caps as they stood, or `None` for a badge no live
     /// record has.
     trait Remove
@@ -7805,10 +7848,42 @@ mod tests
         let on = dying.advanced().unwrap();
         assert!(on.dying() && on.no_lend() && on.next() == ids.next() + 1);
         // The last id stays below both marks, so neither is ever an id.
-        assert_eq!(RegionIds::SPENT.next(), (1 << 62) - 1);
+        assert_eq!(RegionIds::SPENT.next(), (1 << 48) - 1);
         assert_eq!(RegionIds::SPENT.doomed().next(), RegionIds::SPENT.next());
         assert_eq!(RegionIds::SPENT.doomed().marked().advanced(), None);
         assert!(!RegionIds::SPENT.marked().dying());
+    }
+
+    #[test]
+    fn the_zeroing_count_leaves_the_sequence_and_the_marks_as_they_are()
+    {
+        let ids = RegionIds::FIRST.advanced().unwrap().marked().doomed();
+        assert_eq!(ids.zeroing(), 0);
+        let one = ids.zero_begun().unwrap();
+        assert_eq!(one.zeroing(), 1);
+        assert!(one.dying() && one.no_lend() && one.next() == ids.next());
+        let on = one.advanced().unwrap();
+        assert_eq!((on.zeroing(), on.next()), (1, ids.next() + 1));
+        assert_eq!(one.zero_ended(), ids);
+        assert_eq!(ids.zero_ended(), ids);
+        // A spent sequence keeps its count, and a full count its sequence;
+        // neither reaches the other's bits or a mark.
+        let spent = RegionIds::SPENT.zero_begun().unwrap();
+        assert_eq!(spent.advanced(), None);
+        assert_eq!(
+            (spent.zeroing(), spent.next()),
+            (1, RegionIds::SPENT.next())
+        );
+        let mut full = RegionIds::SPENT;
+        for _ in 0..RegionIds::ZEROING_MAX
+        {
+            full = full.zero_begun().unwrap();
+        }
+        assert_eq!(RegionIds::ZEROING_MAX, (1 << 14) - 1);
+        assert_eq!(full.zeroing(), RegionIds::ZEROING_MAX);
+        assert_eq!(full.zero_begun(), None);
+        assert_eq!(full.next(), RegionIds::SPENT.next());
+        assert!(!full.dying() && !full.no_lend());
     }
 
     // The defect caught: a request naming a process whose teardown has begun,
@@ -10031,10 +10106,14 @@ mod tests
     // zeroes them with no lock held, and the requester's `PROCESS_DIED` can run
     // meanwhile (services/memmgr/docs/memory-pool.md § Concurrency, A grant's
     // zero).
+    // The defect caught: a requester that died while its grant's zero ran
+    // had its record freed by the teardown, whose last reply then said its
+    // memory was back while the grant's runs were still out of the pool,
+    // charged to its node.
     #[test]
-    fn an_in_flight_charge_keeps_its_node_through_the_requesters_death()
+    fn a_death_during_a_grants_zero_ends_its_teardown_only_once_the_runs_are_back()
     {
-        let mut l = ledger();
+        let mut l = ledger_with_pool(64);
         let parent = l.insert_process(1, NodeSpec::TOP).unwrap();
         let parent_node = l.record(parent).unwrap().budget;
         let child = l
@@ -10049,25 +10128,88 @@ mod tests
             .unwrap();
         let child_node = l.record(child).unwrap().budget;
         assert!(l.push_frame(child, frame(1, 3, 0x1000, UNMAPPED)));
+        // The grant: its runs leave the pool, charged to the node in flight
+        // and counted on the record, while its zero runs with no lock held.
+        let grant = l
+            .pool
+            .select(&mut l.arena, 16, crate::Fit::BestEffort, |_, _| Some(901))
+            .unwrap();
+        assert_eq!(l.pool.free_pages(), 48);
         let held = l.held_pages();
-        l.charge_in_flight(child_node, 7);
-        assert_eq!(usage(&l, parent), (0, 10));
-        // The runs, out of the pool and on no record, count as held.
-        assert_eq!(l.held_pages(), held + 7);
-        // The requester dies while its grant is zeroed: its frames go back,
-        // and its node stays, charged with the grant alone.
-        l.remove_process(2, pool_all, |_| {}).unwrap();
-        assert!(l.find(2).is_none());
+        assert!(l.charge_in_flight(child, child_node, 16));
+        assert_eq!(l.record(child).unwrap().region_ids.zeroing(), 1);
+        assert_eq!(usage(&l, parent), (0, 19));
+        assert_eq!(l.held_pages(), held + 16);
+        // The requester dies meanwhile: the batches take its frame back, then
+        // leave its record, holding nothing but the grant, for as long as the
+        // zero runs. Its badge stays taken and its node charged.
+        assert_eq!(l.begin_teardown(child), 0);
+        let one = TeardownBudget {
+            steps: 1,
+            cost: u64::MAX,
+        };
+        assert_eq!(l.teardown(2, one, |_| 1, pool_all, |_| {}), Teardown::More);
+        for _ in 0..2
+        {
+            assert_eq!(
+                l.teardown(2, one, |_| 1, pool_all, |_| {}),
+                Teardown::Zeroing
+            );
+        }
+        assert_eq!(l.find_dying(2), Some(child));
+        assert!(l.find_front(2).is_none());
+        assert!(l.key_in_use(2));
+        assert_eq!(l.pool.free_pages(), 48 + 3);
         let c = budget::node(&l.arena, child_node).unwrap();
         let cc = budget::counts(&l.arena, child_node);
-        assert_eq!((c.refs, cc.own, cc.subtree), (0, 7, 7));
-        assert_eq!(usage(&l, parent), (0, 7));
-        // The zero's end releases the charge: the node is freed, and the
-        // parent counts nothing.
-        l.uncharge_in_flight(child_node, 7);
+        assert_eq!((c.refs, cc.own, cc.subtree), (1, 16, 16));
+        assert_eq!(usage(&l, parent), (0, 16));
+        // The zero ends: the grant's section releases the charge and the
+        // count, finds no live requester, and returns the runs to the pool.
+        l.uncharge_in_flight(child, child_node, 16);
+        assert!(l.find_front(2).is_none());
+        for &(cap, pages, phys) in grant.entries()
+        {
+            l.pool
+                .push(
+                    &mut l.arena,
+                    FreeRun {
+                        cap_slot: cap,
+                        page_count: u64::from(pages),
+                        phys_base: phys,
+                    },
+                )
+                .unwrap();
+        }
+        // Only now does the teardown end, every page back in the pool, the
+        // badge free and the node gone.
+        assert_eq!(l.teardown(2, one, |_| 1, pool_all, |_| {}), Teardown::Gone);
+        assert_eq!(l.pool.free_pages(), 64 + 3);
+        assert!(!l.key_in_use(2));
         assert!(budget::node(&l.arena, child_node).is_none());
         assert_eq!(usage(&l, parent), (0, 0));
         assert_eq!(l.held_pages(), 0);
+    }
+
+    #[test]
+    fn a_grant_charged_in_flight_is_counted_on_its_record_until_it_ends()
+    {
+        let mut l = ledger();
+        let rec = l.insert_process(1, NodeSpec::TOP).unwrap();
+        let node = l.record(rec).unwrap().budget;
+        assert!(l.charge_in_flight(rec, node, 2));
+        assert!(l.charge_in_flight(rec, node, 3));
+        let r = l.record(rec).unwrap();
+        assert_eq!(r.region_ids.zeroing(), 2);
+        assert_eq!(r.region_ids.next(), RegionIds::FIRST.next());
+        assert_eq!(budget::counts(&l.arena, node).own, 5);
+        l.uncharge_in_flight(rec, node, 2);
+        l.uncharge_in_flight(rec, node, 3);
+        assert_eq!(l.record(rec).unwrap().region_ids, RegionIds::FIRST);
+        assert_eq!(budget::counts(&l.arena, node).own, 0);
+        // A slot that holds no record counts nothing and charges nothing.
+        assert!(!l.charge_in_flight(node, node, 1));
+        assert_eq!(budget::counts(&l.arena, node).own, 0);
     }
 
     #[test]

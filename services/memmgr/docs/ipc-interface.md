@@ -289,7 +289,8 @@ There is no fixed ceiling on `returned_cap_count` other than the IPC
 reply-side cap-slot limit (see [`docs/ipc-design.md`](../../../docs/ipc-design.md)).
 Best-effort replies may use the full reply-side capacity.
 
-memmgr admits the whole of `want_pages` against the budget node the grant is charged to, the
+memmgr admits the whole of what the reply can grant, `want_pages` cut to `GRANT_REPLY_PAGES`
+(above), against the budget node the grant is charged to, the
 caller's own or, with `REQUEST_CHARGE_NODE`, the handle's, before it selects a run, and charges
 the node each page it grants ([`memory-pool.md`](memory-pool.md) § Distribution policy). A request
 over the max of the node or of an ancestor fails `LIMIT`, whatever part of it the pool could serve;
@@ -499,7 +500,7 @@ IPC. Idempotent on stale badges (already-reaped or never-registered).
 | Field | Value |
 |---|---|
 | label | 0 (success) |
-| data[0] | `TEARDOWN_MORE` (1) while the entry is left, the next call going on with it; `0` once it is gone and its memory is back |
+| data[0] | `TEARDOWN_MORE` (1) while the entry is left with more to take back, the next call going on with it; `TEARDOWN_WAIT` (2) while it is left holding nothing but grants whose zero runs (§ Label 1), the next call to follow a pause; `0` once it is gone and its memory is back |
 
 **Reply (error):**
 
@@ -519,8 +520,13 @@ memmgr's ledger lock for at most one batch of `TEARDOWN_STEPS` steps and
 `TEARDOWN_WINDOWS` mapping-count windows
 ([docs/limits.md](../../../docs/limits.md) § memmgr), so a process however
 large is torn down over several calls, between which memmgr serves every
-other request. procmgr repeats the call, and an interrupted one, until
-`data[0]` is `0`, so its reply still means the memory is back.
+other request. A grant of the process whose zero was running when it died
+holds the entry until that zero ends and the grant's runs are back in the
+pool, at most about a second (`GRANT_REPLY_PAGES`, § Label 1), with
+`TEARDOWN_WAIT` the reply meanwhile. procmgr repeats the call, and an
+interrupted one, until `data[0]` is `0`, at once after `TEARDOWN_MORE` and
+after a pause of `TEARDOWN_WAIT_PAUSE_MS` (1 ms) after `TEARDOWN_WAIT`, so
+its reply still means the memory is back.
 
 **When procmgr sends it.** procmgr sends `PROCESS_DIED` after its teardown of
 the process, except for a started process created with

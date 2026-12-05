@@ -46,6 +46,7 @@ mod reserve_model;
 pub mod residency;
 pub mod short_draw;
 pub mod store;
+pub mod window;
 
 pub use arena::{
     Arena, ArenaLayout, Attachment, BadgeLink, Commitment, DeferredRun, DiskNode, DiskState,

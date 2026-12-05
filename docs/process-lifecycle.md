@@ -590,8 +590,9 @@ The death-notification flow:
    unreachable (see
    [`memmgr/docs/memory-pool.md`](../services/memmgr/docs/memory-pool.md#reclamation)
    § Reclamation).
-4. **Memmgr coalesces.** Reverse-`memory_split` merges adjacent free
-   runs to sustain `REQUIRE_CONTIGUOUS` success rates. See
+4. **Memmgr coalesces.** Each run joining the free pool merges with its
+   adjacent free runs as it joins (a reverse-`memory_split`), to sustain
+   `REQUIRE_CONTIGUOUS` success rates. See
    [`memmgr/docs/memory-pool.md`](../services/memmgr/docs/memory-pool.md)
    §"Coalescing".
 5. **Procmgr clears its registry entry.** Independent of memmgr's

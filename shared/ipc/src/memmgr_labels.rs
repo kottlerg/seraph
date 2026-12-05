@@ -157,7 +157,8 @@ const _: () = core::assert!(
 );
 /// Procmgr-only: notify process death. `data[0]` carries the dead process's
 /// memmgr badge (no cap is required); memmgr reclaims every Memory cap
-/// it had issued to that badge, runs coalescing, and clears the
+/// it had issued to that badge, each run merging with its free neighbours as
+/// it joins the pool, and clears the
 /// per-process record. Idempotent on unknown badges.
 pub const PROCESS_DIED: u64 = 4;
 /// Procmgr-only: permanently transfer a batch of Memory caps into

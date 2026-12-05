@@ -461,7 +461,8 @@ to record alongside the cap and forward in the eventual `PROCESS_DIED`.
 
 Procmgr signals process death. memmgr looks up the per-process tracking entry
 by badge, deletes the process's `REGISTER_PRESSURE` cap, takes back every
-Memory cap memmgr has issued to that process, and runs coalescing (see
+Memory cap memmgr has issued to that process, each run merging with its free
+neighbours as it joins the pool (see
 [`memory-pool.md`](memory-pool.md) §"Reclamation"). A frame another process
 can still reach, through a capability to it, a kernel object retyped from it,
 or a user mapping of it, waits on memmgr's deferred list rather than joining

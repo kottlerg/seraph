@@ -70,8 +70,12 @@ surfacing as an intermittent consumer fault.
 ## Free-Pool Data Structure
 
 Each free run (a Memory cap, its page count, and its physical base) is a node
-in the metadata arena (below), on two lists at once. One holds every run,
-doubly linked in order of physical base, so physical neighbours are list
+in the metadata arena (below), in two structures at once. One is the address
+tree, an AA tree (a balanced binary search tree) ordered by physical base and
+threaded through the runs' own nodes: the left child in the run's node, the
+right child in its slot's link, the level in the top byte of the page-count
+word, which a page count below 2^52 leaves free. Its height is at most
+2 log2(P + 1) for P pooled runs, so one descent finds a run's physical
 neighbours (see [Coalescing](#coalescing)). The other is the list of the run's
 size class, a two-level segregated fit: each power of two of pages splits into
 eight classes of equal width, every count below 16 pages is a class of its own,
@@ -80,7 +84,7 @@ non-empty powers. The run count is therefore bounded by RAM, not by a
 constant: no run is turned away for want of a slot, short of the arena being
 unable to grow with its reserve spent. The pool keeps running totals of its
 free pages and runs; its free pages count the runs the receive threads' caches
-hold, which are on neither list ([Per-CPU caches](#per-cpu-caches)). Selection
+hold, which are in neither structure ([Per-CPU caches](#per-cpu-caches)). Selection
 reads the size classes, never the whole pool:
 
 - **Size-class fit.** A run covering at least `N` pages serves a
@@ -102,24 +106,30 @@ reads the size classes, never the whole pool:
   taking it once, whole (see [Demand faults](#demand-faults)): the largest run
   of the highest non-empty class, a walk of that one class.
 
-Taking a whole run frees its node, unlinked from both lists without a walk;
-splitting one keeps the node for the remainder, whose physical position does not
-change and which is filed again at the head of its size class, the same steps
-whether or not its class changed. Returning a run inserts it at its physical
-position, found by a walk of the list, and at the head of its size class. A
-reclaimed frame's descriptor node is rewritten into the run's node in place, so
-reclamation never allocates and cannot fail. When the arena has no free node
-outside its reserve (below) and the pool cannot fund an arena page, the returned
-run funds it itself: its first page (all of it, for a one-page run) becomes the
-arena page. When that carve fails (both arena zones are spent, the split of its
-first page fails, or the page cannot be mapped because memmgr's page tables
-cannot be funded), the run takes a reserved node; when the split of its first
-page cannot be merged back, the remainder takes the reserved node before the
-head page. A run a growth path takes from the pool and cannot use goes back
-without growing the arena: merged back into the remainder its split left, else
-into a free node, the reserve included. A run stays owned and counted in
-`pool_total` but out of circulation only when it reaches the reserve with the
-reserve already spent and the arena unable to grow.
+Taking a whole run frees its node, removed from the address tree in one descent
+and from its class list without a walk; splitting one keeps the node for the
+remainder, whose place in the tree does not change (free runs are disjoint, so
+its base moves only within its gap) and which is filed again at the head of its
+size class, the same steps whether or not its class changed. Returning a run
+descends the tree once to its physical neighbours and merges it with each
+adjacent one the kernel accepts ([Coalescing](#coalescing)); a run that merges
+with neither is linked into the tree as a leaf, the descent's path rebalanced,
+and filed at the head of its size class. The descent keeps its path in a stack
+array of `PATH_MAX` (128) nodes, more than the height of a tree of every slot an
+address space holds. A reclaimed frame's descriptor node is rewritten into the
+run's node in place, and freed when the run merges, so reclamation never
+allocates and cannot fail. A returned run that merges needs no node. When it
+does not, the arena has no free node outside its reserve (below), and the pool
+cannot fund an arena page, the returned run funds it itself: its first page (all
+of it, for a one-page run) becomes the arena page. When that carve fails (both
+arena zones are spent, the split of its first page fails, or the page cannot be
+mapped because memmgr's page tables cannot be funded), the run takes a reserved
+node; when the split of its first page cannot be merged back, the remainder
+takes the reserved node before the head page. A run a growth path takes from the
+pool and cannot use goes back without growing the arena: merged back into the
+remainder its split left, else into a free node, the reserve included. A run
+stays owned and counted in `pool_total` but out of circulation only when it
+reaches the reserve with the reserve already spent and the arena unable to grow.
 
 ---
 
@@ -711,16 +721,16 @@ Each receive thread keeps a cache of free runs of exactly `DEMAND_CHUNK_PAGES` p
 that backs a whole chunk takes its run in one step under G, with no walk of the pool and no split
 (§ Demand faults). A cache is a node of the metadata arena on the free pool's chain of caches
 (`free_pool::CacheNode`), made when its thread starts to serve; its runs are run nodes in order of
-physical base, on neither of the pool's lists. A thread that finds no slot for its cache serves
+physical base, in neither of the pool's structures. A thread that finds no slot for its cache serves
 without one, and its faults take every run from the pool.
 
 - **Free.** A cached run is owned, mapped nowhere and charged to no node. The pool's free pages
-  count it, from the refill that takes it off the lists to the fault that takes it or the drain
+  count it, from the refill that takes it out of the pool to the fault that takes it or the drain
   that returns it, so the all-RAM-accounted identity reads the same whether a free page is cached
-  or listed. `QUERY_POOL_STATUS` reports the cached pages, a part of the free pages, in `data[23]`
+  or pooled. `QUERY_POOL_STATUS` reports the cached pages, a part of the free pages, in `data[23]`
   ([ipc-interface.md](ipc-interface.md) § Label 6). Every admission, every committed draw and the
-  pressure level read the selectable pages instead (`FreePool::selectable_pages`): the runs on
-  the lists and on a cache, which a failed selection drains. The run of a refill in flight is not
+  pressure level read the selectable pages instead (`FreePool::selectable_pages`): the runs in
+  the pool and on a cache, which a failed selection drains. The run of a refill in flight is not
   among them, since no selection reaches it until the refill ends, so no charge is admitted against
   it.
 - **Bound.** A cache holds at most the lesser of `CACHE_CHUNKS_MAX` (32) runs and
@@ -744,12 +754,13 @@ without one, and its faults take every run from the pool.
   Contiguity (RISC-V)). A chunk backed from the pool, when the cache is empty, takes its run as
   `REQUIRE_CONTIGUOUS` selects it, with no alignment preference, so the pool path keeps its constant
   steps. What a refused split leaves whole goes back to the pool, and so does every run of a refill
-  a drain overtook or that no arena slot took, and the pool is then coalesced. The splits' slots are
-  part of the `CSpace` mark (§ CSpace headroom).
+  a drain overtook or that no arena slot took, each merging with its neighbours as it joins. The
+  splits' slots are part of the `CSpace` mark (§ CSpace headroom).
 - **Drain.** When the level leaves `NORMAL` (§ Memory pressure), and before any selection from the
-  pool fails (§ Reclamation), every cache is returned to the pool and the pool coalesced, so a
-  grant, a fault or memmgr's own growth never goes without a run because a cache holds it, and
-  none is admitted against the run of a refill in flight (Free, above).
+  pool fails (§ Reclamation), every cache is returned to the pool, each run merging with its
+  neighbours as it joins, so a grant, a fault or memmgr's own growth never goes without a run
+  because a cache holds it, and none is admitted against the run of a refill in flight (Free,
+  above).
 
 Each thread pops from and refills only its own cache; any thread drains them all. Every step is
 made under an exclusive hold of G but a refill's split, which runs with G released on a run no other
@@ -1037,21 +1048,19 @@ the record until then (see [`ipc-interface.md`](ipc-interface.md#label-4-process
    ([Distribution policy](#distribution-policy)), drop those states and the
    memory objects the record owns ([Memory objects](#memory-objects)), then
    remove the per-process record
-   from the index. If absent (untracked badge), skip to step 6 — the death
+   from the index. If absent (untracked badge), stop there — the death
    notification is idempotent.
 4. For each frame node in the record's frame list and on the run lists of
    its regions' chunk tables, rewrite the node into a run of the retained
-   Memory cap and insert it into the free pool at its sorted position when
-   the frame is quiescent, else onto the deferred list (no fresh node, so
-   the step cannot fail).
+   Memory cap and insert it into the free pool, merging it with its physical
+   neighbours ([Coalescing](#coalescing)), when the frame is quiescent, else
+   onto the deferred list (no fresh node, so the step cannot fail).
 5. Return every chunk-table node, every region node, the commitment node of
    each committed region, the record's own node, and its caps node to the
    arena free list, and drop the record's reference
    to its budget node, which is freed with it unless a node below it refers
    to it, or a deferred run, a grant another process holds or a memory
    object's frames are still charged to it.
-6. Run coalescing across the newly-freed runs and their adjacent
-   neighbours.
 
 No unmap is performed: the dead process's CSpace is torn down by procmgr
 (which revokes the AddressSpace cap; see
@@ -1071,8 +1080,8 @@ at grant. memmgr matches that id against the entry's frame list (grants only;
 demand-fault runs, which carry no id and sit in their region's chunk table,
 are reclaimed by `UNREGISTER_REGION`), takes the frame off the record, returns it to the pool
 when it is quiescent and to the deferred list otherwise (the node becomes
-the run's node in either case), and coalesces the freed runs with their
-physical neighbours, leaving the entry's other records untouched. Unmatched
+the run's node in either case; a pooled run merges with its physical neighbours
+as it joins), leaving the entry's other records untouched. Unmatched
 ids are ignored, so release is idempotent (a racing join-plus-reaper
 double-release is harmless), and an id the entry never reissues cannot take a
 later grant of the same run. The caller must have deleted every capability
@@ -1090,8 +1099,8 @@ must be removed before the frames return to the pool). It then removes the
 region node, with its commitment node when it is committed ([Commit](#commit)),
 and frees its chunk table ([Chunk table](#chunk-table)), returning
 each backing run's cap to the pool, or to the deferred list when the run is not
-quiescent (each descriptor node becoming its run's node), and coalesces the
-freed runs with their physical neighbours. The entry's frame list, which holds
+quiescent (each descriptor node becoming its run's node; a pooled run merges with
+its physical neighbours as it joins). The entry's frame list, which holds
 the frames the caller mapped itself, is left untouched. This is the reclamation
 path the ruststd guarded-stack consumer uses on `join()`.
 
@@ -1103,7 +1112,7 @@ Coalescing is a reverse-`memory_split`: two adjacent free Memory caps
 covering physically-contiguous page ranges are merged into one larger
 cap. Eligibility:
 
-- Both caps are present in the free pool.
+- One cap is in the free pool and the other is joining it.
 - The physical-base addresses are adjacent (`base_a + size_a == base_b`).
 - The kernel's `memory_merge` accepts the operation (see
   [`core/kernel/docs/syscalls.md`](../../../core/kernel/docs/syscalls.md#sys_memory_merge-50)
@@ -1112,30 +1121,39 @@ cap. Eligibility:
   other slot may name either cap's object (no derivation or copy of either
   object, linked to it or not).
 
-Coalescing runs explicitly after every reclamation — `PROCESS_DIED`,
-`RELEASE_MEMORY_CAPS`, and `UNREGISTER_REGION` alike — so a freed run rejoins
-its physical neighbours immediately rather than staying discrete. Together
-with size-class selection (above), this bounds the pool's run count
-under long spawn/free/die churn, and with it the per-run tracking anchor
-memmgr holds in its own CSpace: the size-class fit keeps a fixed-size churn cycling
-one
-run, and the explicit merge keeps residual fragmentation from drifting the run
-(and anchor) count up over time. Left un-coalesced, reclaimed runs stay
-discrete and their anchors persist, slowly consuming memmgr's CSpace and arena
-even while its RAM footprint stays bounded. A reclaimed run whose source
-`MemoryObject` still holds a live retype would decline `memory_merge` (the
-kernel requires a virgin tail; see
+Coalescing happens at insert: every run that joins the pool (a reclaimed frame,
+a run a selection took and gives back, a donation, a drained cache's run, a
+deferred run a recheck pools) merges with each adjacent neighbour the kernel
+accepts as it joins, so the pool never holds two adjacent runs the kernel would
+merge, and no pass walks the pool. Together with size-class selection (above),
+this bounds the pool's run count under long spawn/free/die churn, and with it
+the per-run tracking anchor memmgr holds in its own CSpace: the size-class fit
+keeps a fixed-size churn cycling one run, and the merge keeps residual
+fragmentation from drifting the run (and anchor) count up over time. Left
+un-coalesced, reclaimed runs stay discrete and their anchors persist, slowly
+consuming memmgr's CSpace and arena even while its RAM footprint stays bounded.
+A reclaimed run whose source `MemoryObject` still holds a live retype would
+decline `memory_merge` (the kernel requires a virgin tail; see
 [`core/kernel/docs/syscalls.md`](../../../core/kernel/docs/syscalls.md#sys_memory_merge-50)
 §"`SYS_MEMORY_MERGE`"), but such a run waits on the deferred list, not in the
 pool (see [Reclamation](#reclamation)), so every pooled run is virgin.
-Coalescing cost scales with the live run count, which the size-class fit and this pass
-jointly keep small, so the per-reclamation merge is negligible.
 
-The physical-order list holds the runs sorted by base, so mergeable runs are list
-neighbours: memmgr attempts `memory_merge` on each pair of physically adjacent
-neighbours (`base_a + size_a == base_b`) and skips every other pair without a
-syscall; the kernel declines any attempted pair that fails the remaining
-preconditions above. A declined pair stays as two discrete runs.
+The insert's one descent of the address tree (§ Free-Pool Data Structure) finds
+the run's predecessor, the pooled run below it with the highest base, and its
+successor. memmgr attempts `memory_merge` only with a neighbour that is
+physically adjacent (`base_a + size_a == base_b`): at most two calls an insert,
+and none for a run with no adjacent neighbour. When the predecessor ends at the
+run's base and the kernel merges them, the predecessor absorbs the run, and then
+the successor when it starts at the joined run's end and the kernel merges that
+pair too; otherwise, when the successor starts at the run's end and the kernel
+merges them, the run absorbs the successor in the successor's node, whose base
+moves down within its gap. Each merge frees a node and a merging run takes none,
+so a merge never needs a slot. The kernel declines a pair of pooled runs only
+for a reason that does not pass (they are not derivation siblings, or their
+rights or ownership differ: every pooled run is virgin and named by memmgr's
+slot alone), so a declined pair stays as two discrete runs and no pass retries
+it. An insert therefore reads O(log P) arena slots and makes at most two
+`memory_merge` calls under G, whatever the pool holds.
 
 ---
 
@@ -2174,7 +2192,7 @@ terminal fault tears down the whole process (see
   reserve node, a no-evict region, or a memory-object attachment.
 - **Live migration.** memmgr does not relocate pages held by a live
   process to defragment the pool. Defragmentation depends on processes
-  exiting (or calling `RELEASE_MEMORY_CAPS`) and the resulting coalesce.
+  exiting (or calling `RELEASE_MEMORY_CAPS`) and the merges of the runs they free.
 - **MMIO and IOMMU memory caps.** Out of scope; see
   [`docs/device-management.md`](../../../docs/device-management.md).
 

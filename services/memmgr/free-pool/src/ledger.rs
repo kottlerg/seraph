@@ -544,12 +544,13 @@ pub struct Ledger<S, W>
 impl<S: SlotStore, W: WordStore> Ledger<S, W>
 {
     /// A ledger over the arena storage `slots`, the process index's `words`
-    /// and the swap slot map's `swap_words`.
-    pub const fn new(slots: S, words: W, swap_words: W) -> Self
+    /// and the swap slot map's `swap_words`, whose free pool merges runs
+    /// through `merge`, the kernel's `memory_merge` ([`FreePool::new`]).
+    pub const fn new(slots: S, words: W, swap_words: W, merge: fn(u64, u64) -> bool) -> Self
     {
         Self {
             arena: Arena::new(slots),
-            pool: FreePool::new(),
+            pool: FreePool::new(merge),
             deferred: DeferredList::new(),
             index: ProcessIndex::new(words),
             section: SectionState::NEW,
@@ -6262,12 +6263,20 @@ mod tests
         }
     }
 
+    /// The test ledgers' merge: every merge refused, so a run the ledger
+    /// returns to the pool stays a run of its own there.
+    const fn refuse_merge(_parent: u64, _tail: u64) -> bool
+    {
+        false
+    }
+
     fn ledger() -> Ledger<VecStore, VecWords>
     {
         let mut l = Ledger::new(
             VecStore::default(),
             VecWords::default(),
             VecWords::default(),
+            refuse_merge,
         );
         // SAFETY: the test slot store grows on write, so it accepts every
         // index of the page.
@@ -6307,6 +6316,7 @@ mod tests
             VecStore::default(),
             VecWords::default(),
             VecWords::default(),
+            refuse_merge,
         );
         assert_eq!(l.insert_process(1, NodeSpec::TOP), Err(NodeError::NoSlot));
         // SAFETY: VecStore grows on write.
@@ -6919,8 +6929,7 @@ mod tests
             Err(ChargeError::Reserve)
         );
         let mut runs = refill.split(&mut split);
-        l.pool
-            .end_refill(&mut l.arena, cache, 32, &mut runs, |_, _| true);
+        l.pool.end_refill(&mut l.arena, cache, 32, &mut runs);
         assert_eq!(l.uncommitted_free(), free);
         l.admit(rec, free - taken + 1, 0, 0).unwrap();
     }
@@ -7293,8 +7302,7 @@ mod tests
                             let mut l = g.write();
                             audit(&l);
                             let l = &mut *l;
-                            l.pool
-                                .end_refill(&mut l.arena, cache, BOUND, &mut runs, |_, _| true);
+                            l.pool.end_refill(&mut l.arena, cache, BOUND, &mut runs);
                             assert_eq!(runs.pop(), None);
                         }
                     })
@@ -7460,13 +7468,7 @@ mod tests
                                     l.pool.begin_refill(&mut l.arena, cache, BOUND, room, split)
                                 {
                                     let mut runs = refill.split(split);
-                                    l.pool.end_refill(
-                                        &mut l.arena,
-                                        cache,
-                                        BOUND,
-                                        &mut runs,
-                                        |_, _| true,
-                                    );
+                                    l.pool.end_refill(&mut l.arena, cache, BOUND, &mut runs);
                                     assert_eq!(runs.pop(), None);
                                 }
                                 let run = l
@@ -7745,6 +7747,7 @@ mod tests
             CountingStore::default(),
             VecWords::default(),
             VecWords::default(),
+            refuse_merge,
         );
         for _ in 0..128
         {

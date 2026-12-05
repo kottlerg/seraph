@@ -89,8 +89,8 @@ Allocation Contract").
   free pool so a per-unit-of-work retype loop holds a bounded footprint without
   waiting for process death. Size-class selection (a freed run goes to the head of
   its size class, where the next request of its size takes it rather than
-  re-split a larger one) plus a coalesce after
-  every reclamation bound this on both sides: the caller's pool footprint *and*
+  re-split a larger one) plus the merge of every run given back with its
+  free neighbours bound this on both sides: the caller's pool footprint *and*
   memmgr's own per-run tracking-anchor (CSpace) footprint. A high-volume
   spawn/free churn — e.g. ruststd thread creation, which grants and frees a
   fresh Thread-retype slab per spawn — therefore cannot drift memmgr's CSpace

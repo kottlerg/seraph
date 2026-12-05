@@ -8,9 +8,9 @@
 //!
 //! Each receive thread, one per CPU, has a cache node ([`Node::Cache`]) on
 //! the free pool's chain of them. Its runs are [`Node::Run`] slots of exactly
-//! [`DEMAND_CHUNK_PAGES`] pages, in ascending physical order, on no list of
-//! the pool's, so a demand fault that backs a whole chunk takes the cache's
-//! first run without the pool's walk or a split. A cached run is free: it is
+//! [`DEMAND_CHUNK_PAGES`] pages, in ascending physical order, in neither the
+//! pool's address tree nor its class lists, so a demand fault that backs a
+//! whole chunk takes the cache's first run without a selection or a split. A cached run is free: it is
 //! owned, mapped nowhere and charged to no budget node, and
 //! [`FreePool::free_pages`] counts it, from the refill that takes it off the
 //! pool to the pop or the drain that ends its stay. The ledger lock G guards
@@ -22,7 +22,7 @@
 //! of no more pages than the caller's room, off the pool, counted as cached;
 //! [`Refill::split`] splits it into chunk runs, with G released;
 //! [`FreePool::end_refill`] files them on the cache, unless a drain ran since
-//! the refill began, and gives back, coalesced, what it cannot file. While it
+//! the refill began, and gives back to the pool what it cannot file. While it
 //! is in flight the run is free but not selectable
 //! ([`FreePool::selectable_pages`]): no selection reaches it, so no admission
 //! or draw counts it.
@@ -577,7 +577,7 @@ impl FreePool
     {
         let want_pages = u64::from(want);
         let aligned_in = |idx| {
-            let run = super::pooled_of(arena, idx)?.run;
+            let run = super::pooled_of(arena, idx)?.run();
             let head = head_to_chunk_alignment(run.phys_base);
             let pages = want_pages.saturating_add(head);
             (run.page_count >= pages && pages <= room).then_some((idx, head))
@@ -605,18 +605,15 @@ impl FreePool
     /// pages leave the cached count, and each chunk run is filed on the cache
     /// ([`FreePool::cache_push`]) unless a drain ran since the refill began,
     /// or the cache is full at `bound`, and returns to the pool otherwise, as
-    /// the rest of a refused split does; when one returned, the pool is
-    /// coalesced through `merge` (the kernel's `memory_merge`), so the
-    /// pieces of a refill a drain overtook merge with their neighbours as the
-    /// drain's runs did. `runs` keeps the runs neither took for want of an
-    /// arena slot, which the owner files once the arena grows.
+    /// the rest of a refused split does, merging with its neighbours as every
+    /// run that joins the pool does. `runs` keeps the runs neither took for
+    /// want of an arena slot, which the owner files once the arena grows.
     pub fn end_refill<S: SlotStore>(
         &mut self,
         arena: &mut Arena<S>,
         cache: NodeIdx,
         bound: u32,
         runs: &mut RefillRuns,
-        merge: impl Fn(u64, u64) -> bool,
     )
     {
         *self.cached.get_mut() = self
@@ -631,7 +628,6 @@ impl FreePool
             rest: None,
             drains: runs.drains,
         };
-        let mut returned = false;
         while let Some(run) = runs.pop()
         {
             let filed = !drained
@@ -641,9 +637,7 @@ impl FreePool
             {
                 continue;
             }
-            let pushed = self.push(arena, run);
-            returned |= pushed.is_ok();
-            if let Err(run) = pushed
+            if let Err(run) = self.push(arena, run)
             {
                 if run.page_count == CHUNK
                 {
@@ -660,17 +654,13 @@ impl FreePool
             }
         }
         *runs = kept;
-        if returned
-        {
-            self.coalesce_with(arena, merge);
-        }
     }
 
-    /// Return every cache's runs to the pool, each filed at its physical
-    /// position in one walk of the pool's list per cache, the caches' runs
-    /// being in physical order; a refill in flight files none of its runs on a
-    /// cache after this ([`FreePool::end_refill`]). Their slots become the
-    /// pool's, so a drain needs no fresh slot. Returns the pages returned.
+    /// Return every cache's runs to the pool, each filed as
+    /// [`FreePool::push_node`] files a run, merging with its neighbours; a
+    /// refill in flight files none of its runs on a cache after this
+    /// ([`FreePool::end_refill`]). Their slots become the pool's, or are freed
+    /// by a merge, so a drain needs no fresh slot. Returns the pages returned.
     pub fn drain_caches<S: SlotStore>(&mut self, arena: &mut Arena<S>) -> u64
     {
         self.drains = self.drains.wrapping_add(1);
@@ -678,14 +668,11 @@ impl FreePool
         let mut cache = self.caches;
         while let Some(c) = cache_of(arena, cache)
         {
-            let (mut prev, mut cur) = (NODE_NULL, self.head);
             let mut idx = c.runs;
             while let Some(run) = run_of(arena, idx)
             {
                 let next = arena.get(idx).next;
-                (prev, cur) = Self::position_after(arena, prev, cur, run.phys_base);
-                self.link_at(arena, idx, run, prev, cur);
-                prev = idx;
+                self.push_node(arena, idx);
                 drained = drained.saturating_add(run.page_count);
                 idx = next;
             }
@@ -757,7 +744,7 @@ mod tests
     fn cached_runs_count_as_free_but_not_as_pooled()
     {
         let mut a = arena();
-        let mut pool = FreePool::new();
+        let mut pool = FreePool::new(merge_all);
         let cache = pool.add_cache(&mut a).unwrap();
         pool.push(&mut a, run(1, 4, 0x10_0000)).unwrap();
         pool.cache_push(&mut a, cache, run(2, CHUNK, 0x20_0000))
@@ -773,7 +760,7 @@ mod tests
     fn push_refuses_a_run_of_another_size_and_pop_takes_the_lowest_base()
     {
         let mut a = arena();
-        let mut pool = FreePool::new();
+        let mut pool = FreePool::new(merge_all);
         let cache = pool.add_cache(&mut a).unwrap();
         assert!(
             pool.cache_push(&mut a, cache, run(9, CHUNK - 1, 0))
@@ -802,7 +789,7 @@ mod tests
     fn a_refill_takes_the_room_splits_it_and_files_chunk_runs()
     {
         let mut a = arena();
-        let mut pool = FreePool::new();
+        let mut pool = FreePool::new(merge_all);
         let cache = pool.add_cache(&mut a).unwrap();
         pool.push(&mut a, run(1, 100 * CHUNK, 0)).unwrap();
         let mut caps = 10;
@@ -815,7 +802,7 @@ mod tests
         assert_eq!(pool.pooled_pages(), 92 * CHUNK);
         let mut runs = refill.split(splitter(&mut caps));
         assert_eq!(runs.pages(), 8 * CHUNK);
-        pool.end_refill(&mut a, cache, 8, &mut runs, merge_all);
+        pool.end_refill(&mut a, cache, 8, &mut runs);
         assert_eq!(runs.pop(), None);
         assert_eq!(pool.cache_len(&a, cache), 8);
         assert_eq!(pool.free_pages(), 100 * CHUNK);
@@ -838,7 +825,7 @@ mod tests
     }
 
     /// A merge the kernel accepts.
-    fn merge_all(_: u64, _: u64) -> bool
+    const fn merge_all(_: u64, _: u64) -> bool
     {
         true
     }
@@ -850,7 +837,7 @@ mod tests
     fn a_refill_from_a_misaligned_run_caches_aligned_chunk_runs()
     {
         let mut a = arena();
-        let mut pool = FreePool::new();
+        let mut pool = FreePool::new(merge_all);
         let cache = pool.add_cache(&mut a).unwrap();
         pool.push(&mut a, run(1, 100 * CHUNK, 0x3000)).unwrap();
         let mut caps = 10;
@@ -862,7 +849,7 @@ mod tests
         assert_eq!(pool.free_pages(), 100 * CHUNK);
         let mut runs = refill.split(splitter(&mut caps));
         assert_eq!(runs.pages(), 8 * CHUNK + 13);
-        pool.end_refill(&mut a, cache, 8, &mut runs, merge_all);
+        pool.end_refill(&mut a, cache, 8, &mut runs);
         assert_eq!(runs.pop(), None);
         assert_eq!(pool.cache_len(&a, cache), 8);
         assert_eq!(pool.free_pages(), 100 * CHUNK);
@@ -878,7 +865,7 @@ mod tests
     fn a_refill_no_run_covers_from_an_aligned_address_takes_a_misaligned_run()
     {
         let mut a = arena();
-        let mut pool = FreePool::new();
+        let mut pool = FreePool::new(merge_all);
         let cache = pool.add_cache(&mut a).unwrap();
         pool.push(&mut a, run(1, 2 * CHUNK, 0x3000)).unwrap();
         let mut caps = 10;
@@ -887,7 +874,7 @@ mod tests
             .unwrap();
         assert_eq!(refill.run().page_count, 2 * CHUNK);
         let mut runs = refill.split(splitter(&mut caps));
-        pool.end_refill(&mut a, cache, 8, &mut runs, merge_all);
+        pool.end_refill(&mut a, cache, 8, &mut runs);
         assert_eq!(pool.cache_len(&a, cache), 2);
         assert_eq!(pool.cache_pop(&mut a, cache).unwrap().phys_base, 0x3000);
     }
@@ -896,7 +883,7 @@ mod tests
     fn a_refill_takes_no_head_past_its_room()
     {
         let mut a = arena();
-        let mut pool = FreePool::new();
+        let mut pool = FreePool::new(merge_all);
         let cache = pool.add_cache(&mut a).unwrap();
         pool.push(&mut a, run(1, 100 * CHUNK, 0x3000)).unwrap();
         let mut caps = 10;
@@ -907,7 +894,7 @@ mod tests
         assert_eq!(refill.run().page_count, 2 * CHUNK);
         assert_eq!(refill.run().phys_base, 0x3000);
         let mut runs = refill.split(splitter(&mut caps));
-        pool.end_refill(&mut a, cache, 8, &mut runs, merge_all);
+        pool.end_refill(&mut a, cache, 8, &mut runs);
         assert_eq!(pool.cache_len(&a, cache), 2);
     }
 
@@ -915,7 +902,7 @@ mod tests
     fn a_refused_head_split_returns_the_whole_run_to_the_pool()
     {
         let mut a = arena();
-        let mut pool = FreePool::new();
+        let mut pool = FreePool::new(merge_all);
         let cache = pool.add_cache(&mut a).unwrap();
         pool.push(&mut a, run(1, 4 * CHUNK + 13, 0x3000)).unwrap();
         let refill = pool
@@ -923,7 +910,7 @@ mod tests
             .unwrap();
         let mut runs = refill.split(|_, _| None);
         assert_eq!(runs.pages(), 4 * CHUNK + 13);
-        pool.end_refill(&mut a, cache, 4, &mut runs, merge_all);
+        pool.end_refill(&mut a, cache, 4, &mut runs);
         assert_eq!(pool.cache_len(&a, cache), 0);
         assert_eq!(pooled(&pool, &a), [run(1, 4 * CHUNK + 13, 0x3000)]);
         assert_eq!(
@@ -936,7 +923,7 @@ mod tests
     fn a_refill_takes_no_more_than_the_room_and_is_not_selectable_in_flight()
     {
         let mut a = arena();
-        let mut pool = FreePool::new();
+        let mut pool = FreePool::new(merge_all);
         let cache = pool.add_cache(&mut a).unwrap();
         pool.push(&mut a, run(1, 100 * CHUNK, 0)).unwrap();
         assert!(
@@ -952,7 +939,7 @@ mod tests
         assert_eq!(pool.free_pages(), 100 * CHUNK);
         assert_eq!(pool.selectable_pages(), 97 * CHUNK);
         let mut runs = refill.split(splitter(&mut caps));
-        pool.end_refill(&mut a, cache, 8, &mut runs, merge_all);
+        pool.end_refill(&mut a, cache, 8, &mut runs);
         assert_eq!(pool.cache_len(&a, cache), 3);
         assert_eq!(pool.selectable_pages(), 100 * CHUNK);
     }
@@ -961,7 +948,7 @@ mod tests
     fn a_refill_halves_its_room_until_a_run_covers_it()
     {
         let mut a = arena();
-        let mut pool = FreePool::new();
+        let mut pool = FreePool::new(merge_all);
         let cache = pool.add_cache(&mut a).unwrap();
         pool.push(&mut a, run(1, 3 * CHUNK, 0)).unwrap();
         let mut caps = 10;
@@ -971,9 +958,9 @@ mod tests
         // 8 and 4 chunks find no run; 2 do.
         assert_eq!(refill.run().page_count, 2 * CHUNK);
         let mut runs = refill.split(splitter(&mut caps));
-        pool.end_refill(&mut a, cache, 8, &mut runs, merge_all);
+        pool.end_refill(&mut a, cache, 8, &mut runs);
         assert_eq!(pool.cache_len(&a, cache), 2);
-        let mut empty = FreePool::new();
+        let mut empty = FreePool::new(merge_all);
         let none = empty.add_cache(&mut a).unwrap();
         assert!(
             empty
@@ -990,7 +977,7 @@ mod tests
     fn a_refused_split_leaves_the_rest_whole_for_the_pool()
     {
         let mut a = arena();
-        let mut pool = FreePool::new();
+        let mut pool = FreePool::new(merge_all);
         let cache = pool.add_cache(&mut a).unwrap();
         pool.push(&mut a, run(1, 4 * CHUNK, 0)).unwrap();
         let refill = pool
@@ -1002,7 +989,7 @@ mod tests
             (splits == 1).then_some(50)
         });
         assert_eq!(runs.pages(), 4 * CHUNK);
-        pool.end_refill(&mut a, cache, 4, &mut runs, merge_all);
+        pool.end_refill(&mut a, cache, 4, &mut runs);
         assert_eq!(pool.cache_len(&a, cache), 1);
         assert_eq!(pooled(&pool, &a), [run(50, 3 * CHUNK, CHUNK_BYTES)]);
         assert_eq!(pool.free_pages(), 4 * CHUNK);
@@ -1013,7 +1000,7 @@ mod tests
     fn a_drain_returns_every_cache_in_order_and_voids_a_refill_in_flight()
     {
         let mut a = arena();
-        let mut pool = FreePool::new();
+        let mut pool = FreePool::new(merge_all);
         let one = pool.add_cache(&mut a).unwrap();
         let two = pool.add_cache(&mut a).unwrap();
         pool.push(&mut a, run(1, 1, 0x15_0000)).unwrap();
@@ -1040,7 +1027,7 @@ mod tests
         assert_eq!(bases.len(), 5);
         // The refill began before the drain: its runs go to the pool.
         let mut runs = refill.split(splitter(&mut caps));
-        pool.end_refill(&mut a, two, 4, &mut runs, merge_all);
+        pool.end_refill(&mut a, two, 4, &mut runs);
         assert_eq!(pool.cache_len(&a, two), 0);
         // Its chunk runs merged back with the rest of the run they came from.
         assert_eq!(pooled(&pool, &a).len(), 5);
@@ -1090,7 +1077,7 @@ mod proofs
     #[kani::unwind(2)]
     fn a_take_of_cached_pages_is_the_admission_at_the_pages_it_read()
     {
-        let pool = FreePool::default();
+        let pool = FreePool::new(|_, _| false);
         let (pooled, listed, pages) = (any_pages(), any_pages(), any_pages());
         kani::assume(pages >= 1);
         let cached = listed + any_pages();

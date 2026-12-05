@@ -1246,10 +1246,14 @@ const ARENA_RETURN_RESERVE: u64 = 1;
 /// after its turn's tail ([`refill_slots`]), half its bound
 /// (`free_pool::SLOT_CACHE_SLOTS`): a fault takes at most, for each chunk of
 /// its window, the run's descriptor and the nodes of the chunk's path the
-/// table lacks, the chunks sharing their paths' directories. The cache records
-/// most faults of one chunk whole, and one refill in two such faults or more
-/// keeps it filled; a window whose chunks' leaves and directories it cannot
-/// hold goes to an exclusive hold under G held shared
+/// table lacks, the chunks sharing their paths' directories. A stream's
+/// window of `WINDOW_CHUNKS` (4) chunks past what it backed takes their
+/// leaves and one directory for each level whose boundary it crosses, so the
+/// mark holds the whole window of a stream in a region of up to four
+/// directory levels, and of one that crosses at most four levels in any
+/// region; a fault of one chunk takes one leaf or none, so one refill serves
+/// several. A window whose leaves and directories the cache cannot hold goes
+/// to an exclusive hold under G held shared
 /// (`free_pool::Ledger::fault_shared_window`), whose turn's tail refills it.
 const SLOT_CACHE_MARK: u64 = SLOT_CACHE_SLOTS / 2;
 

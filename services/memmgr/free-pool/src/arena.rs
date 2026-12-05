@@ -1143,7 +1143,7 @@ pub unsafe trait SlotStore
 pub const SLOT_CACHE_SLOTS: u64 = SLOT_CACHE_LEN as u64;
 
 /// [`SLOT_CACHE_SLOTS`], as the length of a [`SlotCache`]'s array.
-const SLOT_CACHE_LEN: usize = 8;
+const SLOT_CACHE_LEN: usize = 16;
 
 /// A receive thread's cache of free arena slots, for the records a demand
 /// fault makes (services/memmgr/docs/memory-pool.md § Metadata Arena):

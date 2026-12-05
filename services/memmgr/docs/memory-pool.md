@@ -633,7 +633,7 @@ carved from its own pool:
   arena before the address space does.
 - A free list threads the unused slots. Allocation pops the head; free pushes
   it back.
-- Each receive thread holds a cache of at most `SLOT_CACHE_SLOTS` (8) free slots outside the
+- Each receive thread holds a cache of at most `SLOT_CACHE_SLOTS` (16) free slots outside the
   reserve (`free_pool::SlotCache`), from which its demand faults take the slots of a run's record
   first, the run's frame descriptor and the missing nodes of its chunk's path ([Demand
   faults](#demand-faults)), and the free list after. A fault served under a shared hold of G takes
@@ -642,10 +642,13 @@ carved from its own pool:
   window. The cache is an
   array of slot indices in the thread's own state, so a draw from it finds its slot with no read or
   write of any other. A cached slot is off the free list and counts as allocated. In its turn's tail
-  ([Receive loop](#receive-loop)), a thread whose cache holds fewer than `SLOT_CACHE_MARK` (4) slots
+  ([Receive loop](#receive-loop)), a thread whose cache holds fewer than `SLOT_CACHE_MARK` (8) slots
   refills it from the free list: at `NORMAL` the arena grows first when too few slots are free, and
   at any other level the cache takes only the slots already free, so the pages a growth takes stay
-  with the pool. No cache is drained; together they hold at most 8 slots per receive thread.
+  with the pool. The mark holds the whole window of a stream, its `WINDOW_MAX` /
+  `DEMAND_CHUNK_PAGES` (4) leaves and one directory for each level whose boundary it crosses, in a
+  region of up to four directory levels. No cache is drained; together they hold at most 16 slots
+  per receive thread.
 - The last `ARENA_RETURN_RESERVE` (1) free slot is held back from every
   allocation except a last-resort return of a run to the pool (above), so
   every other allocation sees the arena as full while that slot is still free,

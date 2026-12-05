@@ -28,6 +28,7 @@
 //! reserves no free page.
 
 use core::mem::offset_of;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arena::{Arena, NODE_NULL, Node, NodeIdx, SlotStore};
 use crate::ledger::Commit;
@@ -504,7 +505,7 @@ pub fn admissible<S: SlotStore>(
 /// The free pages a charge to the node `idx` must leave, with `reserve` the
 /// ones a charge outside the system reserve must leave: `reserve` for a node
 /// outside it, 0 for a reserve node.
-fn floor<S: SlotStore>(arena: &Arena<S>, idx: NodeIdx, reserve: u64) -> u64
+pub(crate) fn floor<S: SlotStore>(arena: &Arena<S>, idx: NodeIdx, reserve: u64) -> u64
 {
     if node(arena, idx).is_some_and(|b| b.reserve())
     {
@@ -529,6 +530,136 @@ pub fn charge<S: SlotStore>(arena: &mut Arena<S>, idx: NodeIdx, pages: u64)
     walk(arena, idx, Count::Subtree, |subtree| {
         subtree.saturating_add(pages)
     });
+}
+
+/// Charge `pages` to the node `idx` as [`charge`] does, through a shared
+/// reference to the arena, only when the subtree of the node and of every
+/// ancestor stays at or below its max: the admission and the charge in one,
+/// for a demand fault served under the ledger lock held shared
+/// (`services/memmgr/docs/memory-pool.md` § Concurrency). Each subtree is
+/// raised by a compare-and-swap that checks the node's own max, so
+/// reservations made at once never pass a max together; at the first node
+/// with no room, every node already raised is lowered again. The node's own
+/// count is raised last, once the whole chain has room. A reservation never
+/// checks the free pages (the caller's, [`crate::FreePool`]) and never frees
+/// a node.
+///
+/// # Safety
+/// While it runs, no thread reads or writes a counters slot of the chain
+/// whole ([`Arena::get`], [`Arena::set`]), and none changes a node's max,
+/// parent or cells: in memmgr, the caller holds the ledger lock, shared or
+/// exclusive, and every such access is made only under an exclusive hold.
+///
+/// # Errors
+/// [`ChargeError::Limit`] when the subtree of a node of the chain would pass
+/// its max; nothing then changes.
+pub unsafe fn reserve<S: SlotStore>(
+    arena: &Arena<S>,
+    idx: NodeIdx,
+    pages: u64,
+) -> Result<(), ChargeError>
+{
+    // SAFETY: the caller's contract.
+    unsafe { reserve_in(arena, idx, pages) }
+}
+
+/// A budget chain whose counters a reservation reaches through a shared
+/// reference ([`reserve`]): the arena's, or a proof's.
+trait Chain
+{
+    /// The node `idx`: its counter `count` as an atomic, `None` when it
+    /// has no counters slot; its max; and its parent. `None` past the top of
+    /// the chain.
+    ///
+    /// # Safety
+    /// As [`reserve`]'s.
+    unsafe fn step(&self, idx: NodeIdx, count: Count)
+    -> Option<(Option<&AtomicU64>, u64, NodeIdx)>;
+}
+
+impl<S: SlotStore> Chain for Arena<S>
+{
+    unsafe fn step(&self, idx: NodeIdx, count: Count)
+    -> Option<(Option<&AtomicU64>, u64, NodeIdx)>
+    {
+        let b = node(self, idx)?;
+        // SAFETY: the caller's contract: no access of the slot whole overlaps.
+        Some((unsafe { self.cell(b.cells, count) }, b.max, b.parent))
+    }
+}
+
+/// [`reserve`] over the chain `chain`.
+///
+/// # Safety
+/// As [`reserve`]'s.
+unsafe fn reserve_in<C: Chain>(chain: &C, idx: NodeIdx, pages: u64) -> Result<(), ChargeError>
+{
+    let mut cur = idx;
+    // SAFETY: the caller's contract.
+    while let Some((cell, max, parent)) = unsafe { chain.step(cur, Count::Subtree) }
+    {
+        let raised = cell.is_none_or(|cell| {
+            crate::cas_update(cell, |subtree| {
+                subtree
+                    .checked_add(pages)
+                    .filter(|&s| max == NO_MAX || s <= max)
+            })
+            .is_ok()
+        });
+        if !raised
+        {
+            // SAFETY: as above.
+            unsafe { lower_subtrees(chain, idx, cur, pages) };
+            return Err(ChargeError::Limit);
+        }
+        cur = parent;
+    }
+    // SAFETY: as above.
+    if let Some((Some(own), _, _)) = unsafe { chain.step(idx, Count::Own) }
+    {
+        own.fetch_add(pages, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+/// Take back a whole [`reserve`] of `pages` for the node `idx`: its own
+/// count, and the subtree of it and of every ancestor, as [`uncharge`] does,
+/// through a shared reference to the arena. It frees no node: the record that
+/// reserved still refers to it.
+///
+/// # Safety
+/// As [`reserve`]'s; and the `pages` were reserved for `idx` by
+/// [`reserve`] and are charged to it still.
+pub unsafe fn unreserve<S: SlotStore>(arena: &Arena<S>, idx: NodeIdx, pages: u64)
+{
+    // SAFETY: the caller's contract.
+    if let Some((Some(own), _, _)) = unsafe { arena.step(idx, Count::Own) }
+    {
+        own.fetch_sub(pages, Ordering::Relaxed);
+    }
+    // SAFETY: as above; NODE_NULL ends the walk past the top of the chain.
+    unsafe { lower_subtrees(arena, idx, NODE_NULL, pages) };
+}
+
+/// Lower by `pages` the subtree of the node `idx` and of each ancestor below
+/// `stop` (the whole chain for [`NODE_NULL`]), each raised by `pages` by a
+/// [`reserve`].
+///
+/// # Safety
+/// As [`reserve`]'s.
+unsafe fn lower_subtrees<C: Chain>(chain: &C, idx: NodeIdx, stop: NodeIdx, pages: u64)
+{
+    let mut cur = idx;
+    while cur != stop
+        // SAFETY: the caller's contract.
+        && let Some((cell, _, parent)) = unsafe { chain.step(cur, Count::Subtree) }
+    {
+        if let Some(cell) = cell
+        {
+            cell.fetch_sub(pages, Ordering::Relaxed);
+        }
+        cur = parent;
+    }
 }
 
 /// Release `pages` charged to the node `idx` ([`charge`]), and free the node
@@ -720,6 +851,46 @@ pub fn count_resident<S: SlotStore>(
         );
         held.saturating_add(gained).saturating_sub(lost)
     });
+}
+
+/// [`count_resident`] through a shared reference to the arena, each counter
+/// moved by one read-modify-write, for a demand fault served under the ledger
+/// lock held shared.
+///
+/// # Safety
+/// As [`reserve`]'s.
+pub unsafe fn count_resident_shared<S: SlotStore>(
+    arena: &Arena<S>,
+    idx: NodeIdx,
+    commit: Commit,
+    gained: u64,
+    lost: u64,
+)
+{
+    let count = if commit == Commit::Committed
+    {
+        Count::ResidentCommitted
+    }
+    else
+    {
+        Count::Resident
+    };
+    let mut cur = idx;
+    while let Some(b) = node(arena, cur)
+    {
+        // SAFETY: the caller's contract.
+        if let Some(cell) = unsafe { arena.cell(b.cells, count) }
+        {
+            let _ = crate::cas_update(cell, |held| {
+                debug_assert!(
+                    held.saturating_add(gained) >= lost,
+                    "count_resident_shared: {lost} pages over the node's resident"
+                );
+                Some(held.saturating_add(gained).saturating_sub(lost))
+            });
+        }
+        cur = b.parent;
+    }
 }
 
 /// The evictable resident pages of the subtree whose counters are `c`: its
@@ -952,6 +1123,76 @@ mod tests
         uncharge(&mut a, leaf, 5);
         let n = |i| counts(&a, i);
         assert_eq!((n(leaf).own, n(mid).subtree, n(top).subtree), (0, 2, 2));
+    }
+
+    #[test]
+    fn a_reservation_charges_the_whole_chain_or_changes_nothing()
+    {
+        let mut a = arena();
+        let top = create(&mut a, under(NODE_NULL, 40)).unwrap();
+        let mid = create(&mut a, under(top, NO_MAX)).unwrap();
+        let leaf = create(&mut a, under(mid, 30)).unwrap();
+        charge(&mut a, mid, 4);
+        let all = |a: &Arena<VecStore>| [leaf, mid, top].map(|i| counts(a, i));
+        // SAFETY: one thread reaches the arena.
+        unsafe { reserve(&a, leaf, 16) }.unwrap();
+        let n = all(&a);
+        assert_eq!((n[0].own, n[0].subtree), (16, 16));
+        assert_eq!((n[1].own, n[1].subtree), (4, 20));
+        assert_eq!((n[2].own, n[2].subtree), (0, 20));
+        // The leaf's max refuses first: nothing changes.
+        let before = all(&a);
+        // SAFETY: as above.
+        assert_eq!(unsafe { reserve(&a, leaf, 15) }, Err(ChargeError::Limit));
+        assert_eq!(all(&a), before);
+        // The top's max refuses after the leaf and the middle node were
+        // raised: both are lowered again.
+        charge(&mut a, mid, 10);
+        let before = all(&a);
+        // SAFETY: as above.
+        assert_eq!(unsafe { reserve(&a, leaf, 11) }, Err(ChargeError::Limit));
+        assert_eq!(all(&a), before);
+        // SAFETY: as above.
+        unsafe { reserve(&a, leaf, 10) }.unwrap();
+        assert_eq!(counts(&a, top).subtree, 40);
+        // An unreservation is the exact reverse.
+        // SAFETY: as above; the 10 pages were reserved for the leaf.
+        unsafe { unreserve(&a, leaf, 10) };
+        assert_eq!(all(&a), before);
+        // A reservation is what a charge the admission allowed records.
+        let mut b = arena();
+        let top_b = create(&mut b, under(NODE_NULL, 40)).unwrap();
+        let mid_b = create(&mut b, under(top_b, NO_MAX)).unwrap();
+        let leaf_b = create(&mut b, under(mid_b, 30)).unwrap();
+        charge(&mut b, mid_b, 14);
+        charge(&mut b, leaf_b, 16);
+        assert_eq!(all(&a), [leaf_b, mid_b, top_b].map(|i| counts(&b, i)));
+    }
+
+    #[test]
+    fn a_shared_resident_count_moves_as_the_exclusive_one_does()
+    {
+        let mut a = arena();
+        let mut b = arena();
+        let chain = |a: &mut Arena<VecStore>| {
+            let top = create(a, NodeSpec::TOP).unwrap();
+            (top, create(a, under(top, NO_MAX)).unwrap())
+        };
+        let (top_a, leaf_a) = chain(&mut a);
+        let (top_b, leaf_b) = chain(&mut b);
+        for (commit, gained, lost) in [
+            (Commit::Uncommitted, 16, 0),
+            (Commit::Committed, 8, 0),
+            (Commit::Uncommitted, 3, 9),
+        ]
+        {
+            // SAFETY: one thread reaches the arena.
+            unsafe { count_resident_shared(&a, leaf_a, commit, gained, lost) };
+            count_resident(&mut b, leaf_b, commit, gained, lost);
+        }
+        assert_eq!(counts(&a, leaf_a), counts(&b, leaf_b));
+        assert_eq!(counts(&a, top_a), counts(&b, top_b));
+        assert_eq!(counts(&a, top_a).resident, 10);
     }
 
     #[test]
@@ -1254,5 +1495,114 @@ mod tests
         {}
         assert_eq!(create(&mut a, under(top, NO_MAX)), Err(NodeError::NoSlot));
         assert_eq!(node(&a, top), Some(b));
+    }
+}
+
+#[cfg(kani)]
+mod proofs
+{
+    use super::*;
+
+    /// The most pages a count or a reservation holds in the proof: far above
+    /// any pool, and low enough that no sum of two overflows.
+    const PAGES_BOUND: u64 = 1 << 40;
+
+    /// The nodes of the proof's chain.
+    const NODES: usize = 3;
+
+    /// Any max, [`NO_MAX`] among them.
+    fn any_max() -> u64
+    {
+        let max: u64 = kani::any();
+        kani::assume(max == NO_MAX || max < PAGES_BOUND);
+        max
+    }
+
+    /// Any count below [`PAGES_BOUND`].
+    fn any_count() -> u64
+    {
+        let count: u64 = kani::any();
+        kani::assume(count < PAGES_BOUND);
+        count
+    }
+
+    /// A chain of [`NODES`] nodes with their counters, as a proof's
+    /// [`Chain`]: node `k`'s parent is `k + 1`, the top's [`NODE_NULL`].
+    struct Cells
+    {
+        subtree: [AtomicU64; NODES],
+        own: [AtomicU64; NODES],
+        max: [u64; NODES],
+    }
+
+    impl Chain for Cells
+    {
+        unsafe fn step(
+            &self,
+            idx: NodeIdx,
+            count: Count,
+        ) -> Option<(Option<&AtomicU64>, u64, NodeIdx)>
+        {
+            let k = usize::try_from(idx).ok().filter(|&k| k < NODES)?;
+            let parent = if k + 1 == NODES { NODE_NULL } else { idx + 1 };
+            let cell = match count
+            {
+                Count::Subtree => Some(&self.subtree[k]),
+                Count::Own => Some(&self.own[k]),
+                _ => None,
+            };
+            Some((cell, self.max[k], parent))
+        }
+    }
+
+    // Bounds: a chain of three nodes, each of any max and any subtree and own
+    // count, and the reservation made at any of them, so a chain of one, two
+    // or three nodes; any page count of at least 1, as a fault's. Each walk
+    // of the chain runs at most 3 times and each compare-and-swap loop once
+    // (`crate::cas_update`), so an unwind of 4 bounds every loop. Every chain
+    // a reservation walks is one of these: the property is per node, and a
+    // longer chain repeats a node's step. The arena's step (`Chain` for
+    // `Arena`) is the host tests'.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn a_reservation_raises_the_whole_chain_within_each_max_or_changes_nothing()
+    {
+        let max = [any_max(), any_max(), any_max()];
+        let c = Cells {
+            subtree: [(); NODES].map(|()| AtomicU64::new(any_count())),
+            own: [(); NODES].map(|()| AtomicU64::new(any_count())),
+            max,
+        };
+        let from: usize = kani::any();
+        kani::assume(from < NODES);
+        let pages = any_count();
+        kani::assume(pages >= 1);
+        let load = |a: &[AtomicU64; NODES]| a.each_ref().map(|v| v.load(Ordering::Relaxed));
+        let (subtree, own) = (load(&c.subtree), load(&c.own));
+        // The exclusive admission's test (`headroom`): every node from the
+        // record's up keeps its subtree at or below its max.
+        let admitted = (from..NODES).all(|k| max[k] == NO_MAX || subtree[k] + pages <= max[k]);
+        // SAFETY: one thread reaches the chain.
+        let got = unsafe { reserve_in(&c, from as NodeIdx, pages) };
+        assert_eq!(
+            got.is_ok(),
+            admitted,
+            "a reservation and the admission differ"
+        );
+        let (after_subtree, after_own) = (load(&c.subtree), load(&c.own));
+        for k in 0..NODES
+        {
+            let raised = got.is_ok() && k >= from;
+            assert_eq!(
+                after_subtree[k],
+                subtree[k] + if raised { pages } else { 0 }
+            );
+            let charged = got.is_ok() && k == from;
+            assert_eq!(after_own[k], own[k] + if charged { pages } else { 0 });
+            if raised
+            {
+                assert!(max[k] == NO_MAX || after_subtree[k] <= max[k]);
+            }
+        }
     }
 }

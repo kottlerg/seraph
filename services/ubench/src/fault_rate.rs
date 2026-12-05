@@ -23,7 +23,7 @@
 //! reads memmgr's lock-wait counts (`QUERY_POOL_STATUS`), and after each
 //! result line logs how much they grew over the timed windows
 //! (services/ubench/README.md § Benchmarks). It reads memmgr's holds of its
-//! ledger lock by kind the same way, and logs, for each kind, the holds, the
+//! ledger lock by kind and mode the same way, and logs, for each kind, the holds, the
 //! holds memmgr timed, the time the holds held the lock, estimated from the
 //! timed ones, and the median over the windows of a window's mean timed
 //! hold, which a window in which a CPU of the guest stopped running while it
@@ -63,23 +63,28 @@ const MICROS_PER_SECOND: u64 = 1_000_000;
 /// The lock-wait counts a `fault_rate locks:` line reports, in its order,
 /// each with the `QUERY_POOL_STATUS` data word that holds it
 /// (services/memmgr/docs/ipc-interface.md § Label 6).
-const LOCK_WAITS: [(&str, usize); 4] = [
+const LOCK_WAITS: [(&str, usize); 6] = [
     ("ledger_contended", 24),
     ("ledger_spins", 25),
     ("stripe_contended", 26),
     ("stripe_spins", 27),
+    ("shared_contended", 49),
+    ("shared_spins", 50),
 ];
 
 /// The kinds of hold of memmgr's ledger lock the `fault_rate holds:` lines
-/// report, one line each, in this order: the kind's name and the
+/// report, one line each, in this order, its exclusive holds and then its
+/// shared ones: the kind's name and the
 /// `QUERY_POOL_STATUS` data word of its holds, the two words after it
 /// holding the holds memmgr timed and their cycle-counter ticks
 /// (services/memmgr/docs/ipc-interface.md § Label 6).
-const HOLD_KINDS: [(&str, usize); 4] = [
+const HOLD_KINDS: [(&str, usize); 6] = [
     ("fault_take", 31),
     ("fault_end", 34),
     ("refill", 37),
     ("other", 40),
+    ("fault_take_shared", 43),
+    ("fault_end_shared", 46),
 ];
 
 /// One kind of [`HOLD_KINDS`] over the timed windows.

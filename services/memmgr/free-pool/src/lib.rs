@@ -40,6 +40,8 @@ mod lock_model;
 pub mod object_va;
 pub mod pool;
 pub mod pressure;
+#[cfg(test)]
+mod reserve_model;
 pub mod residency;
 pub mod short_draw;
 pub mod store;
@@ -64,7 +66,7 @@ pub use disk::{
 pub use fill::{FILL_CHUNKS, FillChunk, FillPath, fill_chunks, fill_path};
 pub use index::{BUCKETS_PER_PAGE, ProcessIndex, WordStore, key_of};
 pub use ledger::{
-    BackError, ClockHand, Commit, Finds, Ledger, Membership, PROCESS_SLOTS, RegionError,
+    BackError, ClockHand, Commit, Escalate, Finds, Ledger, Membership, PROCESS_SLOTS, RegionError,
     ResizeError, SUB_NODE_SLOTS, SWEEP_SPAN_CHUNKS, SealError, SectionState, SwapError, Victim,
 };
 pub use object_va::ObjectVa;
@@ -254,6 +256,44 @@ pub fn leaf_windows(va: u64, pages: u64) -> impl Iterator<Item = (u64, u64)>
         first = first.saturating_add(count);
         Some(window)
     })
+}
+
+/// Replace the value of `cell` by what `f` makes of it, as one
+/// compare-and-swap retried while another thread changed the cell in
+/// between: `Ok` with the value replaced, or `Err` with the value `f`
+/// refused, nothing then changed. The compare-and-swap is the strong one, so
+/// a retry follows only another thread's change, never a spurious failure,
+/// and a thread alone on the cell makes one attempt. A proof runs one
+/// thread: it checks that no attempt fails there and follows no retry, so
+/// the loop unrolls once.
+pub(crate) fn cas_update(
+    cell: &core::sync::atomic::AtomicU64,
+    mut f: impl FnMut(u64) -> Option<u64>,
+) -> Result<u64, u64>
+{
+    use core::sync::atomic::Ordering;
+    let mut cur = cell.load(Ordering::Relaxed);
+    loop
+    {
+        let Some(next) = f(cur)
+        else
+        {
+            return Err(cur);
+        };
+        match cell.compare_exchange(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+        {
+            Ok(prev) => return Ok(prev),
+            Err(seen) =>
+            {
+                #[cfg(kani)]
+                {
+                    kani::assert(false, "a compare-and-swap failed with one thread");
+                    kani::assume(false);
+                }
+                cur = seen;
+            }
+        }
+    }
 }
 
 #[cfg(test)]

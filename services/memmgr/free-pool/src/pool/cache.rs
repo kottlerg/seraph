@@ -30,7 +30,7 @@
 use core::sync::atomic::Ordering;
 
 use super::FreePool;
-use crate::arena::{Arena, CacheNode, NODE_NULL, Node, NodeIdx, SlotStore};
+use crate::arena::{Arena, CacheNode, NODE_NULL, Node, NodeIdx, OwnedSlots, SlotStore};
 use crate::{CHUNK_BYTES, DEMAND_CHUNK_PAGES, FreeRun, PAGE_SIZE};
 
 /// The most runs one cache holds.
@@ -352,6 +352,90 @@ impl FreePool
             .load(Ordering::Relaxed)
             .saturating_sub(run.page_count);
         Some(run)
+    }
+
+    /// Take `pages` of the cached runs out of the selectable pages
+    /// ([`FreePool::selectable_pages`]) and the cached ones, for the pop of a
+    /// demand fault served under the ledger lock held shared
+    /// ([`FreePool::cache_pop_owned`]), only when `room` of the selectable
+    /// pages is at least `pages`: the free pages the fault's charge may take
+    /// out of that many (`crate::Ledger::fault_shared`). One compare-and-swap
+    /// of the pages on a cache checks the room and takes them, so takes made
+    /// at once never pass it together. `room` must not fall as the
+    /// selectable pages rise. Only such takes move the selectable pages while
+    /// the lock is held shared, the pool's lists moving only under an
+    /// exclusive hold. Returns whether it took them; nothing changes when it
+    /// did not.
+    pub fn reserve_listed(&self, pages: u64, room: impl Fn(u64) -> u64) -> bool
+    {
+        let pooled = self.free_pages.load(Ordering::Relaxed);
+        let taken = crate::cas_update(&self.listed, |listed| {
+            let left = listed.checked_sub(pages)?;
+            (room(pooled.saturating_add(listed)) >= pages).then_some(left)
+        })
+        .is_ok();
+        if taken
+        {
+            self.cached.fetch_sub(pages, Ordering::Relaxed);
+        }
+        taken
+    }
+
+    /// Give back `pages` a [`FreePool::reserve_listed`] took, whose run
+    /// stays on its cache, through a shared reference as that took them.
+    pub fn unreserve_listed(&self, pages: u64)
+    {
+        self.cached.fetch_add(pages, Ordering::Relaxed);
+        self.listed.fetch_add(pages, Ordering::Relaxed);
+    }
+
+    /// Take the first run of the cache `cache`, which the owner of `slots`
+    /// owns, as [`FreePool::cache_pop`] does, through a shared reference: the
+    /// run and its slot, which stays the owner's, still holding the run, for
+    /// the caller to write (a demand fault's frame record). The pages were
+    /// taken out of the listed and cached ones first
+    /// ([`FreePool::reserve_listed`]). `None`, changing nothing, when the
+    /// cache is empty or the slot holds no cache.
+    pub fn cache_pop_owned<S: SlotStore>(
+        &self,
+        slots: &OwnedSlots<'_, S>,
+        cache: NodeIdx,
+    ) -> Option<(FreeRun, NodeIdx)>
+    {
+        if cache == NODE_NULL
+        {
+            return None;
+        }
+        let arena = slots.reader();
+        let c = cache_of(arena, cache)?;
+        let run = run_of(arena, c.runs)?;
+        let next = arena.get(c.runs).next;
+        slots.set_node(
+            cache,
+            Node::Cache(CacheNode {
+                runs: next,
+                count: c.count.saturating_sub(1),
+            }),
+        );
+        Some((run, c.runs))
+    }
+
+    /// The first run of the cache `cache` and its slot, which
+    /// [`FreePool::cache_pop_owned`] would take; `None` when the cache is
+    /// empty or the slot holds no cache.
+    #[must_use]
+    pub fn cache_first<S: SlotStore>(
+        &self,
+        arena: &Arena<S>,
+        cache: NodeIdx,
+    ) -> Option<(FreeRun, NodeIdx)>
+    {
+        if cache == NODE_NULL
+        {
+            return None;
+        }
+        let c = cache_of(arena, cache)?;
+        Some((run_of(arena, c.runs)?, c.runs))
     }
 
     /// File `run`, a free run of exactly [`DEMAND_CHUNK_PAGES`] pages, on
@@ -977,5 +1061,56 @@ mod tests
             no_split,
         );
         grant.unwrap();
+    }
+}
+
+#[cfg(kani)]
+mod proofs
+{
+    use super::*;
+
+    /// The most pages a count holds in the proof: far above any pool, and
+    /// low enough that no sum of two overflows.
+    const PAGES_BOUND: u64 = 1 << 40;
+
+    fn any_pages() -> u64
+    {
+        let pages: u64 = kani::any();
+        kani::assume(pages < PAGES_BOUND);
+        pages
+    }
+
+    // Bounds: the take's compare-and-swap loop, which one thread runs once
+    // (`crate::cas_update`), so an unwind of 2 proves it ends. Any pooled,
+    // listed and cached pages, any take of at least one page, as a fault's,
+    // and the room a shared fault checks (`crate::Ledger::fault_shared`):
+    // the free pages outside `promised` at the selectable pages, with any
+    // allowance and `promised`, less any floor.
+    #[kani::proof]
+    #[kani::unwind(2)]
+    fn a_take_of_cached_pages_is_the_admission_at_the_pages_it_read()
+    {
+        let pool = FreePool::default();
+        let (pooled, listed, pages) = (any_pages(), any_pages(), any_pages());
+        kani::assume(pages >= 1);
+        let cached = listed + any_pages();
+        pool.free_pages.store(pooled, Ordering::Relaxed);
+        pool.listed.store(listed, Ordering::Relaxed);
+        pool.cached.store(cached, Ordering::Relaxed);
+        let (allowance, promised, floor) = (any_pages(), any_pages(), any_pages());
+        let uncommitted_free = |selectable: u64| {
+            (selectable + allowance)
+                .saturating_sub(promised)
+                .min(selectable)
+        };
+        let admitted = listed >= pages && uncommitted_free(pooled + listed) >= pages + floor;
+        let taken = pool.reserve_listed(pages, |selectable| {
+            uncommitted_free(selectable).saturating_sub(floor)
+        });
+        assert_eq!(taken, admitted, "a take and the admission differ");
+        let moved = if taken { pages } else { 0 };
+        assert_eq!(pool.listed.load(Ordering::Relaxed), listed - moved);
+        assert_eq!(pool.cached.load(Ordering::Relaxed), cached - moved);
+        assert_eq!(pool.free_pages.load(Ordering::Relaxed), pooled);
     }
 }

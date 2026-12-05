@@ -208,6 +208,28 @@ pub enum BackError
     Chunk(ChunkError),
 }
 
+/// Why a demand fault served with the ledger lock held shared
+/// ([`Ledger::fault_shared`]) recorded no run, and goes to an exclusive hold
+/// instead; nothing changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Escalate
+{
+    /// Not the common fault: the record or region slot holds none, the region
+    /// is committed (an attachment is), the page lies outside it, its chunk is
+    /// shorter than [`DEMAND_CHUNK_PAGES`], or the chunk is not unbacked.
+    Path,
+    /// The thread's slot cache holds fewer slots than the chunk's path in the
+    /// table takes.
+    Slots,
+    /// The thread's run cache is empty.
+    Cache,
+    /// The chunk's pages would pass a max of the record's chain.
+    Limit,
+    /// The chunk's pages would leave fewer free pages outside `promised` than
+    /// the charge must leave.
+    Reserve,
+}
+
 /// Why an eviction or restore step ([`Ledger::begin_evict`],
 /// [`Ledger::cancel_evict`], [`Ledger::finish_evict`],
 /// [`Ledger::begin_restore`]) changed nothing.
@@ -732,7 +754,18 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     #[must_use]
     pub fn uncommitted_free(&self) -> u64
     {
-        self.promise_free().min(self.pool.selectable_pages())
+        self.uncommitted_free_at(self.pool.selectable_pages())
+    }
+
+    /// [`Self::uncommitted_free`] with `selectable` selectable pages, which a
+    /// shared fault's take of cached pages checks its room against
+    /// ([`FreePool::reserve_listed`]); it never falls as they rise.
+    fn uncommitted_free_at(&self, selectable: u64) -> u64
+    {
+        selectable
+            .saturating_add(self.allowance())
+            .saturating_sub(self.promised())
+            .min(selectable)
     }
 
     /// The pages a cache refill may take off the pool with the pressure level
@@ -3614,6 +3647,13 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         None
     }
 
+    /// The region in slot `reg`, or `None` when the slot holds no region.
+    #[must_use]
+    pub fn region(&self, reg: NodeIdx) -> Option<DemandRegion>
+    {
+        self.region_node(reg).map(|node| node.region)
+    }
+
     /// The slot of the region of `rec` exactly matching `[va_base, va_base +
     /// len)`.
     #[must_use]
@@ -3880,6 +3920,179 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         self.count_entry(rec, &node, entry, unpinned);
     }
 
+    /// Record a run for a demand fault on the chunk of region `reg` of `rec`
+    /// holding `page_base` with the ledger lock G held shared, as
+    /// [`Ledger::back_chunk_pinned`] records a run selected under an exclusive
+    /// hold: the first run of the calling thread's run cache `cache` becomes
+    /// the chunk's one run, charged to the budget node of `rec`, the chunk
+    /// pinned (`services/memmgr/docs/memory-pool.md` § Demand faults,
+    /// § Concurrency). Only the common fault is served: in an uncommitted
+    /// region, on an unbacked chunk of [`DEMAND_CHUNK_PAGES`] pages, the run
+    /// from the cache, the missing nodes of the chunk's path in the table from
+    /// `slots`, and a charge that both the max of every node of the record's
+    /// chain and the free pages outside `promised` admit, of which a charge
+    /// to a node outside the system reserve must leave `reserve`
+    /// ([`Self::growth_floor`]; [`Ledger::admit`]).
+    ///
+    /// The admission is all or nothing, each part one compare-and-swap that
+    /// checks its bound: the charge raises the chain's counts
+    /// ([`budget::reserve`]), and the run's pages leave the selectable pages
+    /// ([`FreePool::reserve_listed`]); a refusal of the second takes back the
+    /// first. Shared faults admitted at once thus never pass a max or the
+    /// floor together. The run's slot on the cache becomes its frame
+    /// descriptor, so the record takes no slot of the free list. Returns the
+    /// run's descriptor; the fault ends with [`Ledger::unpin_shared`] once
+    /// the run is mapped, or, under an exclusive hold, with
+    /// [`Ledger::unback_chunk`] when it is not.
+    ///
+    /// # Safety
+    /// The caller holds G, shared or exclusive, and the stripe of `rec`, so
+    /// no other thread reaches the record's region, chunk table or run lists;
+    /// `cache` is the calling thread's run cache and `slots` its slot cache,
+    /// which no other thread uses meanwhile. Every other write of the ledger
+    /// (a counters slot whole, a budget node, the pool's lists, another
+    /// thread's cache) is made only under an exclusive hold of G.
+    ///
+    /// # Errors
+    /// The [`Escalate`] that sends the fault to an exclusive hold; nothing
+    /// changes then.
+    pub unsafe fn fault_shared(
+        &self,
+        rec: NodeIdx,
+        reg: NodeIdx,
+        page_base: u64,
+        cache: NodeIdx,
+        slots: &mut SlotCache,
+        reserve: u64,
+    ) -> Result<FrameDesc, Escalate>
+    {
+        const PAGES: u64 = DEMAND_CHUNK_PAGES as u64;
+        let charged = self.record(rec).ok_or(Escalate::Path)?.budget;
+        let mut node = self.region_node(reg).ok_or(Escalate::Path)?;
+        let region = node.region;
+        if node.commit != NODE_NULL || !region_contains(region.va_base, region.len, page_base)
+        {
+            return Err(Escalate::Path);
+        }
+        let (chunk_base, chunk_pages) = chunk_for(&region, page_base);
+        let height = chunk::table_height(chunk_count(&region));
+        let index = chunk_index(&region, page_base);
+        let entry = chunk::entry(&self.arena, node.table, height, index);
+        if chunk_pages != DEMAND_CHUNK_PAGES
+            || entry.state() != ChunkState::Unbacked
+            || entry.back(0, DEMAND_CHUNK_PAGES, NODE_NULL).is_err()
+        {
+            return Err(Escalate::Path);
+        }
+        if slots.len() < chunk::missing_slots(&self.arena, node.table, height, index)
+        {
+            return Err(Escalate::Slots);
+        }
+        let (run, slot) = self
+            .pool
+            .cache_first(&self.arena, cache)
+            .ok_or(Escalate::Cache)?;
+        // SAFETY: the caller's contract: every other write of the chain's
+        // counters, max and links is made under an exclusive hold of G.
+        unsafe { budget::reserve(&self.arena, charged, PAGES) }.map_err(|_| Escalate::Limit)?;
+        let floor = budget::floor(&self.arena, charged, reserve);
+        if !self.pool.reserve_listed(PAGES, |selectable| {
+            self.uncommitted_free_at(selectable).saturating_sub(floor)
+        })
+        {
+            // SAFETY: as above; the pages were reserved just now.
+            unsafe { budget::unreserve(&self.arena, charged, PAGES) };
+            return Err(Escalate::Reserve);
+        }
+        // SAFETY: the caller's contract makes every slot written below the
+        // calling thread's alone: those of `slots`, the run's slot and the
+        // cache node of its own run cache, and the region node, the chunk
+        // table and the run list of `rec`, whose stripe it holds.
+        let mut owned = unsafe { self.arena.owned() };
+        let backed = entry
+            .back(0, DEMAND_CHUNK_PAGES, slot)
+            .map_err(|_| Escalate::Path)
+            .map(ChunkEntry::pin);
+        // The checks above make both the entry and the path's slots certain;
+        // a refusal all the same takes the admission back.
+        let Ok(backed) = backed
+        else
+        {
+            self.pool.unreserve_listed(PAGES);
+            // SAFETY: as above.
+            unsafe { budget::unreserve(&self.arena, charged, PAGES) };
+            return Err(Escalate::Path);
+        };
+        if !chunk::set_entry_from(&mut owned, slots, &mut node.table, height, index, backed)
+        {
+            self.pool.unreserve_listed(PAGES);
+            // SAFETY: as above.
+            unsafe { budget::unreserve(&self.arena, charged, PAGES) };
+            return Err(Escalate::Slots);
+        }
+        // Only this thread pops its cache, so the pop takes the run
+        // `cache_first` found.
+        let popped = self.pool.cache_pop_owned(&owned, cache);
+        debug_assert_eq!(popped, Some((run, slot)));
+        let frame = FrameDesc {
+            cap_slot: run.cap_slot,
+            page_count: DEMAND_CHUNK_PAGES,
+            phys_base: run.phys_base,
+            va: chunk_base,
+            region_id: NO_REGION_ID,
+            charge: NODE_NULL,
+        };
+        owned.set(
+            slot,
+            Slot {
+                node: Node::Frame(frame),
+                next: entry.runs(),
+            },
+        );
+        owned.set_node(reg, Node::Region(node));
+        // SAFETY: as above.
+        unsafe { self.count_entry_shared(rec, &node, entry, backed) };
+        Ok(frame)
+    }
+
+    /// [`Ledger::unpin_chunk`] with the ledger lock G held shared, for a run
+    /// [`Ledger::fault_shared`] recorded once it is mapped.
+    ///
+    /// # Safety
+    /// As [`Ledger::fault_shared`]'s.
+    pub unsafe fn unpin_shared(&self, rec: NodeIdx, reg: NodeIdx, va: u64)
+    {
+        let Some(mut node) = self.region_node(reg)
+        else
+        {
+            return;
+        };
+        let height = chunk::table_height(chunk_count(&node.region));
+        let index = chunk_index(&node.region, va);
+        let entry = chunk::entry(&self.arena, node.table, height, index);
+        let unpinned = entry.unpin();
+        // SAFETY: the caller's contract makes the region node and the chunk
+        // table of `rec` the calling thread's alone.
+        let mut owned = unsafe { self.arena.owned() };
+        // The chunk's leaf exists, so the write takes no slot.
+        let mut no_slots = SlotCache::EMPTY;
+        if unpinned == entry
+            || !chunk::set_entry_from(
+                &mut owned,
+                &mut no_slots,
+                &mut node.table,
+                height,
+                index,
+                unpinned,
+            )
+        {
+            return;
+        }
+        owned.set_node(reg, Node::Region(node));
+        // SAFETY: as above.
+        unsafe { self.count_entry_shared(rec, &node, entry, unpinned) };
+    }
+
     /// Take back the record of `frame` that [`Ledger::back_chunk_pinned`]
     /// made, for a fault that did not map it: the run leaves the head of its
     /// chunk's run list and its descriptor slot is freed, its pages leave the
@@ -3986,6 +4199,30 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     fn count_entry(&mut self, rec: NodeIdx, node: &RegionNode, old: ChunkEntry, new: ChunkEntry)
     {
         self.count_resident(rec, node, resident_pages(new), resident_pages(old));
+    }
+
+    /// [`Ledger::count_entry`] through a shared reference to the ledger.
+    ///
+    /// # Safety
+    /// As [`Ledger::fault_shared`]'s.
+    unsafe fn count_entry_shared(
+        &self,
+        rec: NodeIdx,
+        node: &RegionNode,
+        old: ChunkEntry,
+        new: ChunkEntry,
+    )
+    {
+        let (gained, lost) = (resident_pages(new), resident_pages(old));
+        if gained == lost
+        {
+            return;
+        }
+        if let Some((budget, commit)) = self.resident_class(rec, node)
+        {
+            // SAFETY: the caller's contract.
+            unsafe { budget::count_resident_shared(&self.arena, budget, commit, gained, lost) };
+        }
     }
 
     /// Count `gained` resident pages more and `lost` fewer of the region
@@ -6386,6 +6623,20 @@ mod tests
         assert!(l.region_for(rec, 0x1000).is_some());
     }
 
+    #[test]
+    fn region_reads_the_region_a_slot_holds_and_nothing_from_another_slot()
+    {
+        let mut l = ledger();
+        let rec = l.insert_process(1, NodeSpec::TOP).unwrap();
+        let reg = l
+            .add_region(rec, region(0x1000, 0x2000), Commit::Uncommitted)
+            .unwrap();
+        assert_eq!(l.region(reg), Some(region(0x1000, 0x2000)));
+        assert_eq!(l.region(rec), None);
+        assert!(l.remove_region(rec, reg, pool_all).is_some());
+        assert_eq!(l.region(reg), None);
+    }
+
     /// The base of the region [`backed_ledger`] registers.
     const BASE: u64 = 0x100_0000;
     const CHUNK: u64 = crate::CHUNK_BYTES;
@@ -6674,6 +6925,238 @@ mod tests
         l.admit(rec, free - taken + 1, 0, 0).unwrap();
     }
 
+    /// A ledger whose record `rec` has an uncommitted region `reg` of 64
+    /// chunks at `BASE`, a run cache `cache` of `runs` chunk runs, and a full
+    /// slot cache: `(ledger, rec, reg, cache, slots)`.
+    fn shared_fault_ledger(
+        runs: u64,
+    ) -> (
+        Ledger<VecStore, VecWords>,
+        NodeIdx,
+        NodeIdx,
+        NodeIdx,
+        SlotCache,
+    )
+    {
+        let mut l = roomy_ledger(4096);
+        let rec = l.insert_process(1, NodeSpec::TOP).unwrap();
+        l.add_region(rec, region(BASE, 64 * CHUNK), Commit::Uncommitted)
+            .unwrap();
+        let reg = l.region_exact(rec, BASE, 64 * CHUNK).unwrap();
+        let cache = l.pool.add_cache(&mut l.arena).unwrap();
+        for i in 0..runs
+        {
+            l.pool
+                .cache_push(
+                    &mut l.arena,
+                    cache,
+                    FreeRun {
+                        cap_slot: 500 + i,
+                        page_count: u64::from(DEMAND_CHUNK_PAGES),
+                        phys_base: 0x8000_0000 + i * CHUNK,
+                    },
+                )
+                .unwrap();
+        }
+        let mut slots = SlotCache::EMPTY;
+        l.arena.fill_cache(&mut slots);
+        (l, rec, reg, cache, slots)
+    }
+
+    /// What a shared fault changes, and what an escalated one must leave as
+    /// it was: the slots free and cached, the frame pages, the record's
+    /// counts, the free, selectable, listed and cached pages, the runs on the
+    /// cache, and the chunk's entry at `va` with the frame record at the head
+    /// of its run list, wherever the record's slot is.
+    #[expect(
+        clippy::type_complexity,
+        reason = "one tuple of the states two ledgers compare, read in place"
+    )]
+    fn shared_fault_state(
+        l: &Ledger<VecStore, VecWords>,
+        rec: NodeIdx,
+        reg: NodeIdx,
+        cache: NodeIdx,
+        slots: &SlotCache,
+        va: u64,
+    ) -> (
+        u64,
+        u64,
+        BudgetCells,
+        [u64; 4],
+        u32,
+        (u16, ChunkState, bool, Option<FrameDesc>),
+    )
+    {
+        let entry = l.chunk_at(reg, va);
+        let head = if entry.runs() != NODE_NULL
+            && let Node::Frame(f) = l.arena.get(entry.runs()).node
+        {
+            Some(f)
+        }
+        else
+        {
+            None
+        };
+        (
+            l.arena.free_count() + slots.len(),
+            l.arena.frame_pages(),
+            l.counts(rec).unwrap_or_default(),
+            [
+                l.pool.free_pages(),
+                l.pool.selectable_pages(),
+                l.pool.listed_pages(),
+                l.pool.cached_pages(),
+            ],
+            l.pool.cache_len(&l.arena, cache),
+            (entry.backed(), entry.state(), entry.pinned(), head),
+        )
+    }
+
+    #[test]
+    fn a_shared_fault_records_what_a_pinned_back_of_the_cached_run_records()
+    {
+        let (mut a, rec, reg, cache, mut sa) = shared_fault_ledger(2);
+        let (mut b, _, _, _, mut sb) = shared_fault_ledger(2);
+        let total = pool_pages(&a);
+        let va = BASE + 3 * CHUNK;
+        // SAFETY: one thread, which owns the caches, reaches the ledger.
+        let frame =
+            unsafe { a.fault_shared(rec, reg, va + 5 * PAGE_SIZE, cache, &mut sa, 0) }.unwrap();
+        let run = b.pool.cache_pop(&mut b.arena, cache).unwrap();
+        assert_eq!(
+            (frame.cap_slot, frame.phys_base, frame.va, frame.page_count),
+            (run.cap_slot, run.phys_base, va, DEMAND_CHUNK_PAGES)
+        );
+        b.back_chunk_pinned(rec, reg, frame, &mut sb).unwrap();
+        let entry = a.chunk_at(reg, va);
+        assert!(entry.pinned());
+        assert!(matches!(a.arena.get(entry.runs()).node, Node::Frame(f) if f == frame));
+        assert_eq!(
+            shared_fault_state(&a, rec, reg, cache, &sa, va),
+            shared_fault_state(&b, rec, reg, cache, &sb, va)
+        );
+        assert_eq!(pool_pages(&a), total);
+        // SAFETY: as above.
+        unsafe { a.unpin_shared(rec, reg, va) };
+        b.unpin_chunk(rec, reg, va);
+        assert!(!a.chunk_at(reg, va).pinned());
+        assert_eq!(
+            shared_fault_state(&a, rec, reg, cache, &sa, va),
+            shared_fault_state(&b, rec, reg, cache, &sb, va)
+        );
+        assert_eq!(pool_pages(&a), total);
+        // A fault takes the slots of its chunk's missing path, and none for
+        // its descriptor, which is the run's slot on the cache.
+        let before = a.arena.free_count() + sa.len();
+        let path = a.back_slots(reg, va + CHUNK) - 1;
+        assert!(path > 0);
+        // SAFETY: as above.
+        unsafe { a.fault_shared(rec, reg, va + CHUNK, cache, &mut sa, 0) }.unwrap();
+        assert_eq!(a.arena.free_count() + sa.len(), before - path);
+        // An unmapped run is taken back as one an exclusive fault recorded.
+        let Node::Frame(second) = a.arena.get(a.chunk_at(reg, va + CHUNK).runs()).node
+        else
+        {
+            panic!("the second chunk holds no frame record");
+        };
+        a.unback_chunk(rec, reg, second).unwrap();
+        a.pool
+            .push(
+                &mut a.arena,
+                FreeRun {
+                    cap_slot: second.cap_slot,
+                    page_count: u64::from(second.page_count),
+                    phys_base: second.phys_base,
+                },
+            )
+            .unwrap();
+        assert_eq!(a.chunk_at(reg, va + CHUNK), ChunkEntry::UNBACKED);
+        assert_eq!(pool_pages(&a), total);
+    }
+
+    #[test]
+    fn a_shared_fault_it_cannot_serve_changes_nothing()
+    {
+        let va = BASE + 3 * CHUNK;
+        let refused = |l: &Ledger<VecStore, VecWords>,
+                       rec,
+                       reg,
+                       cache,
+                       slots: &mut SlotCache,
+                       page: u64,
+                       reserve: u64| {
+            let before = shared_fault_state(l, rec, reg, cache, slots, page);
+            // SAFETY: one thread, which owns the caches, reaches the ledger.
+            let got = unsafe { l.fault_shared(rec, reg, page, cache, slots, reserve) };
+            assert_eq!(shared_fault_state(l, rec, reg, cache, slots, page), before);
+            got.unwrap_err()
+        };
+        // No slot for the chunk's path.
+        let (l, rec, reg, cache, _) = shared_fault_ledger(2);
+        let mut none = SlotCache::EMPTY;
+        assert_eq!(
+            refused(&l, rec, reg, cache, &mut none, va, 0),
+            Escalate::Slots
+        );
+        // No run on the cache.
+        let (l, rec, reg, cache, mut slots) = shared_fault_ledger(0);
+        assert_eq!(
+            refused(&l, rec, reg, cache, &mut slots, va, 0),
+            Escalate::Cache
+        );
+        // A max of the record's chain, and a floor, refuse the chunk.
+        let (mut l, rec, reg, cache, mut slots) = shared_fault_ledger(2);
+        l.set_max(rec, u64::from(DEMAND_CHUNK_PAGES) - 1);
+        assert_eq!(
+            refused(&l, rec, reg, cache, &mut slots, va, 0),
+            Escalate::Limit
+        );
+        l.set_max(rec, NO_MAX);
+        let free = l.uncommitted_free();
+        let floor = free - u64::from(DEMAND_CHUNK_PAGES) + 1;
+        assert_eq!(
+            refused(&l, rec, reg, cache, &mut slots, va, floor),
+            Escalate::Reserve
+        );
+        // SAFETY: as above.
+        unsafe { l.fault_shared(rec, reg, va, cache, &mut slots, floor - 1) }.unwrap();
+        // A backed chunk, a page outside the region, a short last chunk and a
+        // committed region are not the common fault.
+        assert_eq!(
+            refused(&l, rec, reg, cache, &mut slots, va, 0),
+            Escalate::Path
+        );
+        assert_eq!(
+            refused(&l, rec, reg, cache, &mut slots, BASE + 64 * CHUNK, 0),
+            Escalate::Path
+        );
+        let short = BASE + 128 * CHUNK;
+        l.add_region(
+            rec,
+            region(short, CHUNK + 4 * PAGE_SIZE),
+            Commit::Uncommitted,
+        )
+        .unwrap();
+        let short_reg = l.region_exact(rec, short, CHUNK + 4 * PAGE_SIZE).unwrap();
+        assert_eq!(
+            refused(&l, rec, short_reg, cache, &mut slots, short + CHUNK, 0),
+            Escalate::Path
+        );
+        let committed = BASE + 256 * CHUNK;
+        l.add_region(rec, region(committed, 4 * CHUNK), Commit::Committed)
+            .unwrap();
+        let committed_reg = l.region_exact(rec, committed, 4 * CHUNK).unwrap();
+        assert_eq!(
+            refused(&l, rec, committed_reg, cache, &mut slots, committed, 0),
+            Escalate::Path
+        );
+        assert_eq!(
+            refused(&l, NODE_NULL, reg, cache, &mut slots, va + CHUNK, 0),
+            Escalate::Path
+        );
+    }
+
     /// A next value of the xorshift generator `x`.
     fn xorshift(x: &mut u64) -> u64
     {
@@ -6861,6 +7344,226 @@ mod tests
         assert!(setup.iter().all(|&(_, reg, base, _)| {
             (0..FAULTS).all(|i| !l.chunk_at(reg, base + i * CHUNK).pinned())
         }));
+    }
+
+    /// Demand faults served with the ledger lock held shared, on host threads
+    /// under the real lock (`services/memmgr/docs/memory-pool.md`
+    /// § Concurrency, § Demand faults): each faulting thread acts for its own
+    /// process, as its stripe makes it, and records a run from its own cache
+    /// under a shared hold ([`Ledger::fault_shared`]); a fault that escalates
+    /// takes the lock exclusive, refills the thread's caches and backs the
+    /// chunk as the exclusive path does, when the admission allows it. The run
+    /// is mapped with the lock released, then unpinned under a shared hold
+    /// ([`Ledger::unpin_shared`]), or, for one fault in four, taken back
+    /// under an exclusive one, as a run the map refused is. A checker's
+    /// exclusive sections find every page in one account, every record's
+    /// charge within the max it set, and the free pages outside `promised` at
+    /// the floor or above, and lower and lift the maxes and drain the caches.
+    /// The pool holds fewer pages than the faults ask for, so the floor
+    /// refuses some. At the end every chunk is unpinned, the charges are the
+    /// backed chunks', and every resident count matches its chunks.
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one model: the setup, the faulting threads, the checker and the final audit share its state"
+    )]
+    fn shared_faults_beside_exclusive_sections_keep_every_bound_and_account()
+    {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        use crate::FreeRun;
+        use crate::lock::{ReaderSlot, SpinRwLock};
+
+        const THREADS: u64 = 8;
+        const FAULTS: u64 = 48;
+        const BOUND: u32 = 4;
+        const FLOOR: u64 = 256;
+        const PAGES: u64 = DEMAND_CHUNK_PAGES as u64;
+        let mut l = ledger();
+        for _ in 0..64
+        {
+            // SAFETY: VecStore grows on write.
+            unsafe { l.arena.add_page() };
+        }
+        let total = THREADS * FAULTS * PAGES / 2 + FLOOR;
+        l.pool
+            .push(
+                &mut l.arena,
+                FreeRun {
+                    cap_slot: 1,
+                    page_count: total,
+                    phys_base: 0,
+                },
+            )
+            .unwrap();
+        let mut setup = Vec::new();
+        for t in 0..THREADS
+        {
+            let rec = l.insert_process(10 + t, NodeSpec::TOP).unwrap();
+            let base = BASE + t * FAULTS * CHUNK;
+            l.add_region(rec, region(base, FAULTS * CHUNK), Commit::Uncommitted)
+                .unwrap();
+            let reg = l.region_exact(rec, base, FAULTS * CHUNK).unwrap();
+            let cache = l.pool.add_cache(&mut l.arena).unwrap();
+            setup.push((rec, reg, base, cache));
+        }
+        let readers: &'static [ReaderSlot] =
+            Box::leak((0..THREADS).map(|_| ReaderSlot::new()).collect());
+        let g = SpinRwLock::new(l);
+        assert!(g.install_readers(readers).is_ok());
+        let caps = AtomicU64::new(100);
+        let split = |_: u64, _: u64| Some(caps.fetch_add(1, Ordering::Relaxed));
+        let (shared, refused) = (AtomicU64::new(0), AtomicU64::new(0));
+        let done = AtomicBool::new(false);
+        let audit = |l: &Ledger<VecStore, VecWords>| {
+            let charged: u64 = setup.iter().map(|s| l.counts(s.0).unwrap().own).sum();
+            assert_eq!(l.pool.free_pages() + charged, total);
+            assert!(l.pool.listed_pages() <= l.pool.cached_pages());
+            assert!(l.uncommitted_free() >= FLOOR);
+            for s in &setup
+            {
+                let c = l.counts(s.0).unwrap();
+                assert_eq!(c.own, c.subtree);
+            }
+        };
+        std::thread::scope(|s| {
+            let faulting: Vec<_> = setup
+                .iter()
+                .enumerate()
+                .map(|(t, &(rec, reg, base, cache))| {
+                    let (g, split, shared, refused) = (&g, &split, &shared, &refused);
+                    s.spawn(move || {
+                        let mut x = 0x9E37_79B9_7F4A_7C15 ^ (t as u64 + 1);
+                        let mut slots = SlotCache::EMPTY;
+                        for i in 0..FAULTS
+                        {
+                            let va = base + i * CHUNK;
+                            let got = {
+                                let l = g.read(t);
+                                // SAFETY: the thread holds G shared and acts
+                                // for its own process alone, as its stripe
+                                // makes it; `cache` and `slots` are its own.
+                                unsafe { l.fault_shared(rec, reg, va, cache, &mut slots, FLOOR) }
+                            };
+                            let f = if let Ok(f) = got
+                            {
+                                shared.fetch_add(1, Ordering::Relaxed);
+                                f
+                            }
+                            else
+                            {
+                                let mut l = g.write();
+                                let l = &mut *l;
+                                l.arena.fill_cache(&mut slots);
+                                let room = l.normal_room(total);
+                                if let Some(refill) =
+                                    l.pool.begin_refill(&mut l.arena, cache, BOUND, room, split)
+                                {
+                                    let mut runs = refill.split(split);
+                                    l.pool.end_refill(
+                                        &mut l.arena,
+                                        cache,
+                                        BOUND,
+                                        &mut runs,
+                                        |_, _| true,
+                                    );
+                                    assert_eq!(runs.pop(), None);
+                                }
+                                let run = l
+                                    .admit(rec, PAGES, 0, FLOOR)
+                                    .ok()
+                                    .and_then(|()| l.pool.cache_pop(&mut l.arena, cache));
+                                let Some(run) = run
+                                else
+                                {
+                                    refused.fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                };
+                                let f = frame(run.cap_slot, 16, run.phys_base, va);
+                                l.back_chunk_pinned(rec, reg, f, &mut slots).unwrap();
+                                f
+                            };
+                            // The write and the map, with G released.
+                            std::thread::yield_now();
+                            if xorshift(&mut x) % 4 == 0
+                            {
+                                let mut l = g.write();
+                                let l = &mut *l;
+                                l.unback_chunk(rec, reg, f).unwrap();
+                                l.pool
+                                    .push(
+                                        &mut l.arena,
+                                        FreeRun {
+                                            cap_slot: f.cap_slot,
+                                            page_count: PAGES,
+                                            phys_base: f.phys_base,
+                                        },
+                                    )
+                                    .unwrap();
+                            }
+                            else
+                            {
+                                let l = g.read(t);
+                                // SAFETY: as for the record above.
+                                unsafe { l.unpin_shared(rec, reg, va) };
+                            }
+                        }
+                    })
+                })
+                .collect();
+            s.spawn(|| {
+                let mut x = 0x2545_F491_4F6C_DD1D;
+                let mut limits = vec![NO_MAX; setup.len()];
+                while !done.load(Ordering::Relaxed)
+                {
+                    let mut l = g.write();
+                    audit(&l);
+                    for (s, &limit) in setup.iter().zip(&limits)
+                    {
+                        assert!(l.counts(s.0).unwrap().own <= limit);
+                    }
+                    let l = &mut *l;
+                    let pick = xorshift(&mut x);
+                    let t = (pick % THREADS) as usize;
+                    limits[t] = if limits[t] == NO_MAX
+                    {
+                        l.counts(setup[t].0).unwrap().own + 2 * PAGES
+                    }
+                    else
+                    {
+                        NO_MAX
+                    };
+                    l.set_max(setup[t].0, limits[t]);
+                    if pick % 8 == 0
+                    {
+                        l.pool.drain_caches(&mut l.arena);
+                    }
+                }
+            });
+            for t in faulting
+            {
+                t.join().unwrap();
+            }
+            done.store(true, Ordering::Relaxed);
+        });
+        let l = g.write();
+        audit(&l);
+        assert!(shared.load(Ordering::Relaxed) > 0);
+        assert!(refused.load(Ordering::Relaxed) > 0);
+        let backed: u64 = setup
+            .iter()
+            .map(|&(_, reg, base, _)| {
+                (0..FAULTS)
+                    .filter(|i| l.chunk_at(reg, base + i * CHUNK).backed() == 0xFFFF)
+                    .count() as u64
+            })
+            .sum();
+        let charged: u64 = setup.iter().map(|s| l.counts(s.0).unwrap().own).sum();
+        assert_eq!(charged, backed * PAGES);
+        assert!(setup.iter().all(|&(_, reg, base, _)| {
+            (0..FAULTS).all(|i| !l.chunk_at(reg, base + i * CHUNK).pinned())
+        }));
+        assert_eq!(pool_pages(&l), total);
     }
 
     #[test]

@@ -30,7 +30,9 @@ use free_pool::{
     pending_from, region_grants, reserve_pages,
 };
 
-use free_pool::lock::{HoldTimes, Once, SpinRwLock, SpinWriteGuard, StripeGuard, Stripes};
+use free_pool::lock::{
+    HoldTimes, Once, ReaderSlot, SpinReadGuard, SpinRwLock, SpinWriteGuard, StripeGuard, Stripes,
+};
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels};
 use process_abi::{PROCESS_ABI_VERSION, ProcessInfo, StartupInfo, process_info_ref};
 use syscall_abi::{
@@ -427,9 +429,11 @@ const LAYOUT_DEFAULT: ArenaLayout = ArenaLayout {
 
 // All bookkeeping (arena, free pool, deferred list, process index) lives in
 // one ledger so it never lands on a syscall stack frame. The ledger lock G
-// owns it: a receive thread reaches it only through the guard it takes
-// ([`lock_ledger`]), so no two threads reach it at once and no reference to
-// it lives across a release of G ([`release_for`])
+// owns it: a receive thread reaches it only through the guard it takes,
+// exclusive ([`lock_ledger`]) or, for the common demand fault, shared
+// ([`read_ledger`]), so no thread reaches it while another holds it
+// exclusively, and no reference to it lives across a release of G
+// ([`release_for`])
 // (services/memmgr/docs/memory-pool.md § Concurrency). The compression worker
 // (`evict.rs`) touches none of it.
 static LEDGER: SpinRwLock<MemLedger> = SpinRwLock::new(Ledger::new(
@@ -447,7 +451,8 @@ static LEDGER: SpinRwLock<MemLedger> = SpinRwLock::new(Ledger::new(
 /// § Concurrency).
 static STRIPES: Stripes = Stripes::new();
 
-/// The kinds of hold of G that [`HOLDS`] counts apart, each with its index
+/// The kinds of hold of G that [`HOLDS`], and for the first
+/// [`SHARED_KINDS`] of them [`SHARED_HOLDS`], count apart, each with its index
 /// there, which orders its words in `QUERY_POOL_STATUS`
 /// (services/memmgr/docs/ipc-interface.md § Label 6). A hold takes the kind
 /// its holder last set ([`Held::set_kind`]) before its release, `Other` when
@@ -470,12 +475,13 @@ enum HoldKind
 /// The kinds of [`HoldKind`].
 const HOLD_KINDS: usize = 4;
 
-/// The holds of G by kind, and of a sample of them their cycle-counter ticks
-/// ([`hold_ticks`]), reported in `QUERY_POOL_STATUS`
+/// The exclusive holds of G by kind, and of a sample of them their
+/// cycle-counter ticks ([`hold_ticks`]), reported in `QUERY_POOL_STATUS`
 /// (services/memmgr/docs/ipc-interface.md § Label 6), so a measurement shows
 /// which sections of the fault path hold G and for how long
 /// (services/memmgr/docs/memory-pool.md § Concurrency). Every hold that
-/// counts excludes every other, as [`HoldTimes`] requires.
+/// counts excludes every other, as [`HoldTimes`] requires; the shared holds
+/// count apart ([`SHARED_HOLDS`]).
 static HOLDS: HoldTimes<HOLD_KINDS> = HoldTimes::new();
 
 /// The cycle counter of this CPU, which times a hold of G ([`HOLDS`]). A
@@ -488,8 +494,8 @@ fn hold_ticks() -> u64
     bench::Counters::open().read().cycles
 }
 
-/// G, held by this thread: the way to the ledger, and the kind and start of
-/// the hold, which its release counts ([`HOLDS`]).
+/// G, held exclusively by this thread: the way to the ledger, and the kind
+/// and start of the hold, which its release counts ([`HOLDS`]).
 struct Held
 {
     guard: SpinWriteGuard<'static, MemLedger>,
@@ -562,6 +568,112 @@ fn lock_ledger() -> Held
     };
     begin_section(&mut held);
     held
+}
+
+/// The reader slots G's shared takes mark ([`SpinRwLock::read`]). A receive
+/// thread marks the slot of its CPU, taken modulo the slots installed: the
+/// main thread CPU 0's, every other thread the slot of the CPU it is
+/// hard-affine to. `main` installs one for each CPU up to this count before
+/// its first hold of G, so an exclusive take reads only slots a thread may
+/// mark, and on a machine of more CPUs threads share a slot, contending only
+/// on its line. The count covers every CPU count the project boots
+/// (docs/testing.md § Coverage tiers) at 8 KiB.
+const READER_SLOTS: usize = 128;
+
+/// The slots of [`READER_SLOTS`], each alone on its cache line.
+static READERS: [ReaderSlot; READER_SLOTS] = [const { ReaderSlot::new() }; READER_SLOTS];
+
+/// The kinds of hold of G a receive thread takes shared, the first of
+/// [`HoldKind`]: a demand fault's hold until its run is recorded
+/// ([`HoldKind::FaultTake`]) and its hold after the map
+/// ([`HoldKind::FaultEnd`]).
+const SHARED_KINDS: usize = 2;
+
+/// One reader slot's shared holds of G by kind, alone on its cache line.
+#[repr(align(64))]
+struct SharedHolds(HoldTimes<SHARED_KINDS>);
+
+/// The shared holds of G by kind, one [`SharedHolds`] per reader slot
+/// ([`READERS`]), counted by the thread that marks the slot and reported
+/// summed in `QUERY_POOL_STATUS` (services/memmgr/docs/ipc-interface.md
+/// § Label 6). Only one thread marks a slot while there are no more CPUs
+/// than slots, so each count is made by one holder at a time, as
+/// [`HoldTimes`] requires; threads that share a slot can lose a count of
+/// it, never corrupt one.
+static SHARED_HOLDS: [SharedHolds; READER_SLOTS] =
+    [const { SharedHolds(HoldTimes::new()) }; READER_SLOTS];
+
+/// The reader slot of the receive thread of CPU `cpu`.
+fn reader_slot(cpu: u64) -> usize
+{
+    // The remainder is below `READER_SLOTS`, so it fits a `usize`.
+    cpu.checked_rem(READER_SLOTS as u64)
+        .and_then(|s| usize::try_from(s).ok())
+        .unwrap_or(0)
+}
+
+/// Install the reader slots of G, one for each of the `cpus` CPUs up to
+/// [`READER_SLOTS`], before the first hold of G and before any other receive
+/// thread starts ([`SpinRwLock::install_readers`]).
+fn install_readers(cpus: u64)
+{
+    let count = usize::try_from(cpus.clamp(1, READER_SLOTS as u64)).unwrap_or(READER_SLOTS);
+    let _ = LEDGER.install_readers(READERS.get(..count).unwrap_or(READERS.as_slice()));
+}
+
+/// G, held shared by a receive thread for a demand fault
+/// (services/memmgr/docs/memory-pool.md § Concurrency): the way to read the
+/// ledger, and the reader slot, kind and start of the hold, which its release
+/// counts ([`SHARED_HOLDS`]). A shared hold has no section state.
+struct SharedHeld
+{
+    guard: SpinReadGuard<'static, MemLedger>,
+    /// The holder's reader slot ([`reader_slot`]).
+    slot: usize,
+    kind: HoldKind,
+    /// [`hold_ticks`] at the take, when the hold is one its slot's
+    /// [`SharedHolds`] times.
+    taken: Option<u64>,
+}
+
+/// Take G shared, for a hold of kind `kind`, marking reader slot `slot`.
+fn read_ledger(slot: usize, kind: HoldKind) -> SharedHeld
+{
+    let guard = LEDGER.read(slot);
+    let taken = SHARED_HOLDS
+        .get(slot)
+        .and_then(|holds| holds.0.sample().then(hold_ticks));
+    SharedHeld {
+        guard,
+        slot,
+        kind,
+        taken,
+    }
+}
+
+impl core::ops::Deref for SharedHeld
+{
+    type Target = MemLedger;
+
+    fn deref(&self) -> &MemLedger
+    {
+        &self.guard
+    }
+}
+
+impl Drop for SharedHeld
+{
+    // Before the guard, a field, drops and releases the hold.
+    fn drop(&mut self)
+    {
+        if let Some(holds) = SHARED_HOLDS.get(self.slot)
+        {
+            holds.0.count(
+                self.kind as usize,
+                self.taken.map(|taken| (taken, hold_ticks())),
+            );
+        }
+    }
 }
 
 /// Move the turn of `answer` from the stripe it holds to the stripe of the
@@ -2386,9 +2498,9 @@ fn pool_run_of(slot: u64) -> Option<FreeRun>
 /// committed draw found too few free pages since the draw room last opened,
 /// so memmgr evicts for frames until it opens, then the receive threads'
 /// cached pages, the lock and restore counts, and the swapped pages of the
-/// chunks lent to the committed draws, and the holds of G by kind, one
-/// snapshot so the
-/// pool's accounts sum (services/memmgr/docs/ipc-interface.md § Label 6).
+/// chunks lent to the committed draws, the exclusive holds of G by kind, and
+/// its shared holds by kind and the shared takes that waited, one snapshot so
+/// the pool's accounts sum (services/memmgr/docs/ipc-interface.md § Label 6).
 /// Read-only; the caller asserts `system_ram == kernel_reserved + pool_total`.
 /// `pool_total` is the monotonic owned-RAM counter scaled to bytes; `free` is
 /// the subset currently in free runs (lent to no process), which falls on
@@ -2410,6 +2522,9 @@ fn handle_query_pool_status(l: &mut MemLedger, answer: &mut Answer, boot: &InitB
         HoldKind::Other,
     ]
     .map(|kind| HOLDS.read(kind as usize));
+    let [shared_take, shared_end] =
+        [HoldKind::FaultTake, HoldKind::FaultEnd].map(|kind| shared_holds(kind as usize));
+    let shared_waits = LEDGER.shared_waits();
     // One `words` call: a chain of `word` calls copies the builder once per
     // word, past the stack-frame bound.
     let words = [
@@ -2456,11 +2571,34 @@ fn handle_query_pool_status(l: &mut MemLedger, answer: &mut Answer, boot: &InitB
         other.0,
         other.1,
         other.2,
+        shared_take.0,
+        shared_take.1,
+        shared_take.2,
+        shared_end.0,
+        shared_end.1,
+        shared_end.2,
+        shared_waits.0,
+        shared_waits.1,
     ];
     let reply = IpcMessage::builder(memmgr_errors::SUCCESS)
         .words(0, &words)
         .build();
     answer.set(reply);
+}
+
+/// The shared holds of G of kind `kind` counted so far, the timed holds of
+/// them, and the timed holds' ticks, summed over the reader slots
+/// ([`SHARED_HOLDS`]); each count wraps, as its slot's does.
+fn shared_holds(kind: usize) -> (u64, u64, u64)
+{
+    SHARED_HOLDS.iter().fold((0, 0, 0), |sum, holds| {
+        let (count, timed, ticks) = holds.0.read(kind);
+        (
+            sum.0.wrapping_add(count),
+            sum.1.wrapping_add(timed),
+            sum.2.wrapping_add(ticks),
+        )
+    })
 }
 
 /// Reply with the caller's own budget usage, in pages: `data[0]` the pages
@@ -3549,16 +3687,9 @@ fn handle_fault(held: &mut Held, req: &IpcMessage, answer: &mut Answer)
     let va = req.word(1);
     let page_base = va & !(PAGE_SIZE - 1);
 
-    let Some(rec) = l.find_front(req.badge)
+    let Some((rec, reg, region)) = fault_region(l, req.badge, va, answer)
     else
     {
-        decline_fault(answer, FaultDecline::UnknownProcess, 0);
-        return;
-    };
-    let Some((reg, region)) = l.region_for(rec, va)
-    else
-    {
-        decline_fault(answer, FaultDecline::NoRegion, 0);
         return;
     };
     // A write or fetch the region's protection refuses faults again on every
@@ -3647,6 +3778,278 @@ fn handle_fault(held: &mut Held, req: &IpcMessage, answer: &mut Answer)
         }
         Err((reason, detail)) => decline_fault(answer, reason, detail),
     }
+}
+
+/// The record and region slots of the process whose badge is `badge` and
+/// of its region holding `va`, and the region: those the turn's section
+/// with G held shared found (`found`, [`record_shared`]), else found by a
+/// lookup. The faulting process's stripe, held since that section, keeps
+/// them the process's own across the release of G between, since only a
+/// request on that stripe removes the process's record or one of its regions
+/// (services/memmgr/docs/memory-pool.md § Concurrency). `None` when the
+/// fault is declined: from a process memmgr does not track, or at an address
+/// in none of its regions.
+fn fault_region(
+    l: &mut MemLedger,
+    badge: u64,
+    va: u64,
+    answer: &mut Answer,
+) -> Option<(NodeIdx, NodeIdx, DemandRegion)>
+{
+    if let Some((rec, reg)) = answer.found.take()
+        && let Some(region) = l.region(reg)
+    {
+        debug_assert!(
+            l.find(badge) == Some(rec) && l.region_for(rec, va).map(|(r, _)| r) == Some(reg),
+            "a fault's record and region changed while its stripe was held"
+        );
+        return Some((rec, reg, region));
+    }
+    let Some(rec) = l.find_front(badge)
+    else
+    {
+        decline_fault(answer, FaultDecline::UnknownProcess, 0);
+        return None;
+    };
+    let Some((reg, region)) = l.region_for(rec, va)
+    else
+    {
+        decline_fault(answer, FaultDecline::NoRegion, 0);
+        return None;
+    };
+    Some((rec, reg, region))
+}
+
+/// What the section of a demand fault with G held shared left its turn
+/// ([`shared_fault`]).
+#[derive(Clone, Copy)]
+enum SharedFault
+{
+    /// The message is not the common demand fault, or its admission
+    /// refused it: nothing changed, and the turn serves it under an exclusive
+    /// hold ([`dispatch`]), which declines it, clamps it or backs it as
+    /// [`handle_fault`] does.
+    Escalate,
+    /// The fault is served: its run mapped, its chunk unpinned and its reply
+    /// set. `tail`: the turn's tail has work to do, so the reply was sent
+    /// alone and the stripe released, and the tail runs under an exclusive
+    /// hold ([`exclusive_turn`]).
+    Served
+    {
+        tail: bool
+    },
+    /// The run is recorded on its chunk, charged and pinned, but its zero
+    /// ([`Placing::Prepare`]) or its map ([`Placing::Map`]) failed with G
+    /// released; the turn ends the fault under an exclusive hold
+    /// ([`place_unplaced`]).
+    Unplaced(SharedRun, Placing<i64>),
+}
+
+/// The run a demand fault recorded with G held shared ([`record_shared`]).
+#[derive(Clone, Copy)]
+struct SharedRun
+{
+    /// The faulting process's record.
+    rec: NodeIdx,
+    /// The region's slot.
+    reg: NodeIdx,
+    /// The run, which backs its chunk whole.
+    frame: FrameDesc,
+    /// The process's delegated address space.
+    aspace_cap: u64,
+    /// The region's protection.
+    prot: u64,
+}
+
+/// Serve the demand fault `req` with G held shared, marking reader slot
+/// `slot` (services/memmgr/docs/memory-pool.md § Demand faults,
+/// § Concurrency): at NORMAL, a VM fault carrying no cap, on an unbacked
+/// chunk of an uncommitted region, backed whole by a run of this thread's
+/// cache, takes no exclusive hold of G. Under a shared hold the run is
+/// recorded on its chunk, charged and pinned ([`record_shared`]); with no
+/// hold it is zeroed ([`zero_run`]) and mapped; under a shared hold again
+/// its chunk is unpinned and the turn's tail read for work
+/// ([`tail_due`]). The faulting process's stripe is held throughout. A fault
+/// it does not serve goes to an exclusive hold with nothing changed, so
+/// every decline, clamp and fault-around is [`handle_fault`]'s.
+fn shared_fault(req: &IpcMessage, answer: &mut Answer, slot: usize) -> SharedFault
+{
+    // A forged fault message's caps are deleted under the exclusive hold
+    // (`dispatch`).
+    if req.label != syscall_abi::FAULT_LABEL
+        || req.word(0) != syscall_abi::FAULT_KIND_VM
+        || !req.caps().is_empty()
+        || answer.cache == NODE_NULL
+        || current_pressure() != PressureLevel::Normal
+    {
+        return SharedFault::Escalate;
+    }
+    let held = read_ledger(slot, HoldKind::FaultTake);
+    let Some(run) = record_shared(&held, req, answer)
+    else
+    {
+        return SharedFault::Escalate;
+    };
+    drop(held);
+    let (frame, job) = (run.frame, MapJob::of(&run.frame, 0, run.prot));
+    // Write the run before the process can read it (services/memmgr/docs/
+    // memory-pool.md § Frame contents).
+    let placed = zero_run(frame.cap_slot, u64::from(frame.page_count))
+        .map_err(Placing::Prepare)
+        .and_then(|()| {
+            run_map_jobs(run.aspace_cap, core::slice::from_ref(&job), 0)
+                .map_err(|(index, e)| Placing::Map(index, e))
+        });
+    if let Err(failure) = placed
+    {
+        return SharedFault::Unplaced(run, failure);
+    }
+    let held = read_ledger(slot, HoldKind::FaultEnd);
+    // SAFETY: as in record_shared: this thread holds G shared and the
+    // faulting process's stripe.
+    unsafe { held.unpin_shared(run.rec, run.reg, frame.va) };
+    answer.set_status(syscall_abi::FAULT_REPLY_RESUME);
+    let tail = tail_due(&held, answer);
+    drop(held);
+    if tail
+    {
+        answer.flush_unheld();
+    }
+    SharedFault::Served { tail }
+}
+
+/// Section A of a fault served with G held shared ([`shared_fault`]): find
+/// the faulting process and region, and record the run on the faulting page's
+/// chunk ([`free_pool::Ledger::fault_shared`]), with the admission
+/// `admissible` reads, the growth floor its reserve; then send the limit event
+/// of each node of the process's chain at its max, as a section's end does
+/// ([`signal_limits`]). `None` when the fault is not one a shared hold
+/// serves, or the admission refused it; nothing changed then.
+fn record_shared(l: &MemLedger, req: &IpcMessage, answer: &mut Answer) -> Option<SharedRun>
+{
+    let va = req.word(1);
+    let rec = l.find(req.badge)?;
+    let (reg, region) = l.region_for(rec, va)?;
+    // From here every decline sends the fault to an exclusive hold, which
+    // takes the record and region found here ([`fault_region`]).
+    answer.found = Some((rec, reg));
+    // A committed region's fault stays exclusive (`fault_shared`): decline it
+    // before the reads only an admission needs.
+    if l.is_committed(reg)
+    {
+        return None;
+    }
+    let aspace_cap = l.aspace_cap(rec);
+    if !region_grants(&region, req.word(2)) || aspace_cap == 0
+    {
+        return None;
+    }
+    let reserve = l.growth_floor(pool_total_pages());
+    // SAFETY: this thread holds G shared and the stripe of `rec`, the
+    // process the fault's badge names (`stripe_key`), which its turn took
+    // before G; `answer.cache` and `answer.slots` are this thread's caches,
+    // which no other thread reaches.
+    let frame = unsafe {
+        l.fault_shared(
+            rec,
+            reg,
+            va & !(PAGE_SIZE - 1),
+            answer.cache,
+            &mut answer.slots,
+            reserve,
+        )
+    }
+    .ok()?;
+    if let Some(node) = l.record(rec).map(|r| r.budget)
+    {
+        l.for_each_limit(node, 0, |cap, bits| {
+            let _ = syscall::notification_send(cap, bits);
+        });
+    }
+    Some(SharedRun {
+        rec,
+        reg,
+        frame,
+        aspace_cap,
+        prot: region.prot,
+    })
+}
+
+/// Whether the tail of a turn whose fault was served with G held shared has
+/// work to do, read under that hold, each step's condition as the step reads
+/// it ([`exclusive_turn`]): the pressure state changed, or stands off
+/// NORMAL, or the draw room is open with a short draw latched
+/// ([`signal_pressure`]); an object retires ([`retire_objects`]); an
+/// eviction job is done (`evict::turn`, whose clock runs only off NORMAL); the
+/// thread's run cache is due a refill ([`refill_due`]); or its slot cache
+/// holds fewer than [`SLOT_CACHE_MARK`] ([`refill_slots`]). Every word read
+/// that another shared holder moves is an atomic, so a read races only into a
+/// tail run for nothing or one left to the next turn, as a tail step's own
+/// read past a released G does.
+fn tail_due(l: &MemLedger, answer: &Answer) -> bool
+{
+    let last = last_pressure_state();
+    let now = l.pressure_state(last, pool_total_pages());
+    now != last
+        || now.level != PressureLevel::Normal
+        || (now.draw_open && l.draw_short())
+        || l.retiring_object().is_some()
+        || evict::jobs_done()
+        || refill_due(l, answer.cache).is_some()
+        || answer.slots.len() < SLOT_CACHE_MARK
+}
+
+/// End, under an exclusive hold of G, the fault `req` whose run `run`
+/// [`shared_fault`] recorded but did not place, for `failure`. A map that
+/// failed is funded and made again as [`back_fault_span`]'s is
+/// ([`fund_and_place`]), and the chunk is unpinned. A zero that failed, or a
+/// map that funding cannot make, takes the run back ([`undo_fault_run`]),
+/// and the fault is served again as any is ([`handle_fault`]), which declines
+/// it or backs it with a smaller run.
+fn place_unplaced(
+    held: &mut Held,
+    req: &IpcMessage,
+    answer: &mut Answer,
+    run: SharedRun,
+    failure: Placing<i64>,
+)
+{
+    held.set_kind(HoldKind::FaultTake);
+    let frame = run.frame;
+    let end = frame
+        .va
+        .saturating_add(u64::from(frame.page_count).saturating_mul(PAGE_SIZE));
+    // The run is recorded and charged: the map's funding admits no pending
+    // pages beside it, and holds no slot for its record.
+    let target = FaultTarget {
+        rec: run.rec,
+        aspace_cap: run.aspace_cap,
+        prot: run.prot,
+        span: (frame.va, end),
+        page_base: req.word(1) & !(PAGE_SIZE - 1),
+        held: 0,
+        committed: None,
+        charged: true,
+        cache: answer.cache,
+    };
+    let job = MapJob::of(&frame, 0, run.prot);
+    let placed = match failure
+    {
+        Placing::Map(from, e) =>
+        {
+            fund_and_place(held, &target, core::slice::from_ref(&job), 0, from, e)
+        }
+        Placing::Prepare(e) => Err(MapRefusal::Map(e)),
+    };
+    if placed.is_ok()
+    {
+        held.unpin_chunk(run.rec, run.reg, frame.va);
+        held.set_kind(HoldKind::FaultEnd);
+        answer.set_status(syscall_abi::FAULT_REPLY_RESUME);
+        return;
+    }
+    undo_fault_run(held, &target, run.reg, frame);
+    handle_fault(held, req, answer);
 }
 
 /// The fault on `page_base` of the region `reg` (`region`) of the process
@@ -4328,6 +4731,7 @@ fn map_count(job: &MapJob) -> usize
 }
 
 /// Where [`place_jobs_released`]'s section with G released stopped.
+#[derive(Clone, Copy)]
 enum Placing<E>
 {
     /// The `prepare` step failed with this error.
@@ -4386,32 +4790,55 @@ pub(crate) fn place_jobs_released<E>(
     prepare: impl FnOnce() -> Result<(), E>,
 ) -> Result<(), Placed<E>>
 {
-    let mut prepare = Some(prepare);
-    let (mut from, mut rounds) = (0, 0u32);
     let aspace_cap = target.aspace_cap;
+    let placing = release_for(held, || {
+        prepare().map_err(Placing::Prepare)?;
+        run_map_jobs(aspace_cap, jobs, 0).map_err(|(index, e)| Placing::Map(index, e))
+    });
+    match placing
+    {
+        Ok(()) => Ok(()),
+        Err(Placing::Prepare(e)) => Err(Placed::Prepare(e)),
+        Err(Placing::Map(index, e)) =>
+        {
+            fund_and_place(held, target, jobs, pending, index, e).map_err(Placed::Map)
+        }
+    }
+}
+
+/// Go on with the maps of `jobs` into the client address space of `target`
+/// after the map of index `from` across them failed with `e`, made with G
+/// released: under G, fund the client's page-table pool beside `pending`
+/// pages or refuse ([`fund_or_refuse`]), and with G released map again from
+/// the map that failed. G is held on return.
+///
+/// # Errors
+/// As [`map_client_chunk`]'s.
+fn fund_and_place(
+    held: &mut Held,
+    target: &FaultTarget,
+    jobs: &[MapJob],
+    pending: u64,
+    mut from: usize,
+    mut e: i64,
+) -> Result<(), MapRefusal>
+{
+    let aspace_cap = target.aspace_cap;
+    let mut rounds = 0u32;
     loop
     {
-        let placing = release_for(held, || {
-            if let Some(prepare) = prepare.take()
-            {
-                prepare().map_err(Placing::Prepare)?;
-            }
-            run_map_jobs(aspace_cap, jobs, from).map_err(|(index, e)| Placing::Map(index, e))
-        });
-        match placing
+        fund_or_refuse(held, target, pending, e, rounds)?;
+        rounds = rounds.saturating_add(1);
+        let Err((index, failed)) = release_for(held, || run_map_jobs(aspace_cap, jobs, from))
+        else
         {
-            Ok(()) => return Ok(()),
-            Err(Placing::Prepare(e)) => return Err(Placed::Prepare(e)),
-            Err(Placing::Map(index, e)) =>
-            {
-                if index != from
-                {
-                    (from, rounds) = (index, 0);
-                }
-                fund_or_refuse(held, target, pending, e, rounds).map_err(Placed::Map)?;
-                rounds = rounds.saturating_add(1);
-            }
+            return Ok(());
+        };
+        if index != from
+        {
+            (from, rounds) = (index, 0);
         }
+        e = failed;
     }
 }
 
@@ -4883,7 +5310,8 @@ fn pool_total_add(pages: u64)
 
 /// The pressure level the last turn read, as its wire value
 /// ([`pressure_wire`]), the level memmgr last signalled
-/// ([`signal_pressure`]). Written and read only under G.
+/// ([`signal_pressure`]). Written only under an exclusive hold of G, read
+/// under either.
 static PRESSURE: AtomicU64 = AtomicU64::new(pressure_wire(PressureState::START.level));
 
 /// The pressure level [`signal_pressure`] last computed, at the end of the
@@ -4910,7 +5338,8 @@ const fn pressure_wire(level: PressureLevel) -> u64
 }
 
 /// Whether the draw room the last turn read was open
-/// ([`free_pool::Ledger::draw_open`]). Written and read only under G.
+/// ([`free_pool::Ledger::draw_open`]). Written only under an exclusive hold
+/// of G, read under either.
 static DRAW_OPEN: AtomicBool = AtomicBool::new(PressureState::START.draw_open);
 
 /// The state the last turn recorded ([`signal_pressure`]): the level and
@@ -6075,6 +6504,10 @@ struct Answer
     /// This thread's cache of free arena slots, from which its demand faults
     /// record their runs first ([`refill_slots`]).
     slots: SlotCache,
+    /// The record and region slots the turn's fault found with G held shared
+    /// and handed to its exclusive hold ([`record_shared`], [`fault_region`]),
+    /// cleared at each turn's start.
+    found: Option<(NodeIdx, NodeIdx)>,
 }
 
 impl Answer
@@ -6099,6 +6532,7 @@ impl Answer
             space,
             cache: NODE_NULL,
             slots: SlotCache::EMPTY,
+            found: None,
         }
     }
 
@@ -6179,41 +6613,56 @@ impl Answer
         self.settle(held);
     }
 
+    /// Send the reply now, when one is set, alone, with G not held, and
+    /// release the stripe: before the tail of a turn whose fault was served
+    /// with G held shared ([`shared_fault`]), and before the top-up of
+    /// [`Self::next_request`]. The reply has no undo and names no cap, so the
+    /// send needs neither G nor the stripe.
+    fn flush_unheld(&mut self)
+    {
+        debug_assert!(self.undo.is_none() && self.named.is_none());
+        if self.reply.is_set()
+        {
+            // SAFETY: as in flush.
+            unsafe { self.reply.flush(self.ep, self.ipc_buf) };
+        }
+        self.stripe = None;
+    }
+
     /// End the turn and take the next request, into `req`: the next call on
     /// memmgr's endpoint, waiting up to `timeout_ms` milliseconds (`0`:
-    /// without bound). A reply with an undo, or one naming a cap the answer
-    /// deletes, is sent and settled first ([`Self::flush`]); G and then the
-    /// stripe are released; a reply still set, which has neither, goes with
-    /// the receive.
+    /// without bound). With G held (`held`), a reply with an undo, or one
+    /// naming a cap the answer deletes, is sent and settled first
+    /// ([`Self::flush`]), and G is released; a turn whose fault was served
+    /// with G held shared ends with no hold and a reply that has neither. The
+    /// stripe is released next; a reply still set goes with the receive.
     ///
     /// # Errors
     /// [`ipc::serve::next_request_timeout`]'s.
     fn next_request(
         &mut self,
-        mut held: Held,
+        held: Option<Held>,
         timeout_ms: u64,
         req: &mut IpcMessage,
         self_cspace: u64,
     ) -> Result<(), i64>
     {
-        if self.undo.is_some() || self.named.is_some()
+        if let Some(mut held) = held
         {
-            self.flush(&mut held);
+            if self.undo.is_some() || self.named.is_some()
+            {
+                self.flush(&mut held);
+            }
+            signal_limits(&mut held);
+            // G before the stripe: the reverse of the order they are taken in.
+            drop(held);
         }
-        signal_limits(&mut held);
-        // G before the stripe: the reverse of the order they are taken in.
-        drop(held);
         self.stripe = None;
         if cspace_short(self_cspace)
         {
             // As a tail step with work to do, the top-up sends the reply
-            // first, alone; it has no undo and names no cap, which went
-            // above, so the send needs neither G nor the stripe.
-            if self.reply.is_set()
-            {
-                // SAFETY: as in flush.
-                unsafe { self.reply.flush(self.ep, self.ipc_buf) };
-            }
+            // first, alone.
+            self.flush_unheld();
             hold_cspace_headroom(self_cspace);
         }
         // SAFETY: as in flush.
@@ -6749,6 +7198,12 @@ fn main(startup: &StartupInfo, sched_control: u64) -> !
     let _ = syscall::thread_set_affinity(startup.self_thread, 0);
     let _ = syscall::thread_yield();
 
+    // G's reader slots, one for each receive thread to start, before the
+    // first hold of G.
+    install_readers(
+        syscall::system_info(syscall_abi::SystemInfoType::CpuCount as u64).unwrap_or(1),
+    );
+
     // The ledger maps arena and index pages into memmgr's own AS; record the
     // cap and draw the arena base before the first run is ingested (whose
     // insert carves the first arena page).
@@ -6802,7 +7257,7 @@ fn main(startup: &StartupInfo, sched_control: u64) -> !
     {
         syscall::thread_exit();
     };
-    serve(evict::RECLAIM_WAIT_MS, ipc_buf, space, boot)
+    serve(evict::RECLAIM_WAIT_MS, reader_slot(0), ipc_buf, space, boot)
 }
 
 /// The bootstrap init handed memmgr, which every receive thread reads: set by
@@ -6997,15 +7452,11 @@ fn add_cache() -> NodeIdx
 fn refill_cache(held: &mut Held, answer: &mut Answer)
 {
     let cache = answer.cache;
-    if cache == NODE_NULL || current_pressure() != PressureLevel::Normal
+    let Some(bound) = refill_due(held, cache)
+    else
     {
         return;
-    }
-    let bound = free_pool::cache_bound(pool_total_pages(), RECEIVE_THREADS.load(Ordering::Relaxed));
-    if bound == 0 || held.pool.cache_len(&held.arena, cache) > bound / 2
-    {
-        return;
-    }
+    };
     answer.flush(held);
     held.set_kind(HoldKind::Refill);
     // The flush released G: another thread may have moved the level off
@@ -7037,6 +7488,21 @@ fn refill_cache(held: &mut Held, answer: &mut Answer)
     {
         coalesce(l);
     }
+}
+
+/// The bound of the cache of free demand-chunk runs `cache`
+/// (`free_pool::cache_bound`) when a refill of it is due
+/// ([`refill_cache`]): it holds half its bound or fewer and the pool is at
+/// NORMAL. Read under either hold of G, since only its own thread takes from
+/// or refills the cache.
+fn refill_due(l: &MemLedger, cache: NodeIdx) -> Option<u32>
+{
+    if cache == NODE_NULL || current_pressure() != PressureLevel::Normal
+    {
+        return None;
+    }
+    let bound = free_pool::cache_bound(pool_total_pages(), RECEIVE_THREADS.load(Ordering::Relaxed));
+    (bound != 0 && l.pool.cache_len(&l.arena, cache) <= bound / 2).then_some(bound)
 }
 
 /// Refill this thread's cache of free arena slots when it holds fewer than
@@ -7096,21 +7562,24 @@ extern "C" fn receive_entry(ipc_page: u64) -> !
     // it started the thread (`map_chunk_space`); only this thread reaches
     // either.
     let space = unsafe { ChunkSpace::new(chunk_buf as *mut ChunkBuf, chunk_space::window_va(cpu)) };
-    serve(0, ipc_page as *mut u64, space, boot)
+    serve(0, reader_slot(cpu), ipc_page as *mut u64, space, boot)
 }
 
 /// A receive thread's loop (services/memmgr/docs/memory-pool.md
 /// § Receive loop): a turn runs from one receive's return to the next
 /// receive, its request's handling, if any, under its stripe and G, then the
 /// tail under G, whose steps each send the reply first, alone, when they have
-/// work to do; a reply still set rides the next receive. The first turn has
-/// no receive before it. While eviction runs, a receive waits
-/// `reclaim_wait_ms` milliseconds at most, so completions drain and the clock
-/// runs with no message arriving: the main thread's
-/// (`evict::RECLAIM_WAIT_MS`); every other thread's is `0` and its receive
-/// waits without bound.
+/// work to do; a reply still set rides the next receive. A demand fault is
+/// served with G held shared first ([`shared_fault`]), marking reader slot
+/// `slot`; when that serves it and its tail has no work to do, the turn
+/// takes no exclusive hold. The first turn has no receive before it. While
+/// eviction runs, a receive waits `reclaim_wait_ms` milliseconds at most, so
+/// completions drain and the clock runs with no message arriving: the main
+/// thread's (`evict::RECLAIM_WAIT_MS`); every other thread's is `0` and its
+/// receive waits without bound.
 fn serve(
     reclaim_wait_ms: u64,
+    slot: usize,
     ipc_buf: *mut u64,
     space: ChunkSpace,
     boot: &'static InitBootstrap,
@@ -7132,24 +7601,34 @@ fn serve(
     {
         // The stripe of the process the request acts for, before G.
         answer.stripe = has_req.then(|| STRIPES.lock(stripe_key(&req, boot.procmgr_badge)));
-        let mut held = lock_ledger();
-        if has_req
+        answer.found = None;
+        let shared = if has_req
         {
-            dispatch(&mut held, &req, &mut answer, boot);
-            retire_objects(&mut held, &mut answer);
+            shared_fault(&req, &mut answer, slot)
         }
-        // A failed receive's turn is the pressure step alone, and the
-        // headroom top-up before the retry (`Answer::next_request`).
-        if received
+        else
         {
-            evict::turn(&mut held, &mut answer);
-        }
-        signal_pressure(&mut held, &mut answer);
-        // After the pressure step, which drains the caches when the level
-        // left NORMAL, so a refill starts only at NORMAL.
-        refill_cache(&mut held, &mut answer);
-        refill_slots(&mut held, &mut answer);
-        let wait = if evict::in_flight() || evict::clocking()
+            SharedFault::Escalate
+        };
+        let held = match shared
+        {
+            SharedFault::Served { tail: false } => None,
+            shared @ (SharedFault::Escalate
+            | SharedFault::Served { tail: true }
+            | SharedFault::Unplaced(..)) =>
+            {
+                let turn = match (has_req, received)
+                {
+                    (true, _) => Turn::Request(&req),
+                    (false, true) => Turn::Empty,
+                    (false, false) => Turn::Unreceived,
+                };
+                Some(exclusive_turn(shared, turn, &mut answer, boot))
+            }
+        };
+        // The clock's state is read under an exclusive hold alone; a turn
+        // that took none ran at NORMAL, where the clock stops.
+        let wait = if evict::in_flight() || (held.is_some() && evict::clocking())
         {
             reclaim_wait_ms
         }
@@ -7176,6 +7655,60 @@ fn serve(
             }
         };
     }
+}
+
+/// What a turn of [`serve`] starts from.
+#[derive(Clone, Copy)]
+enum Turn<'a>
+{
+    /// A request received.
+    Request(&'a IpcMessage),
+    /// A bounded receive ended with no message.
+    Empty,
+    /// No receive returned: the first turn, or one after a failed receive.
+    Unreceived,
+}
+
+/// A turn's work under an exclusive hold of G, after its fault's shared
+/// section (`shared`, [`shared_fault`]): the request of `turn`, when there
+/// is one, dispatched, unless that section served it, or the end of a fault
+/// it recorded but did not place ([`place_unplaced`]); then the tail, whose
+/// steps each read their own condition again. An unreceived turn's tail
+/// skips the eviction step: it is the pressure step and the refills alone,
+/// with the headroom top-up before the retry (`Answer::next_request`).
+/// Returns the hold, for the receive.
+fn exclusive_turn(
+    shared: SharedFault,
+    turn: Turn<'_>,
+    answer: &mut Answer,
+    boot: &InitBootstrap,
+) -> Held
+{
+    let mut held = lock_ledger();
+    if let Turn::Request(req) = turn
+    {
+        match shared
+        {
+            SharedFault::Escalate => dispatch(&mut held, req, answer, boot),
+            // The fault's reply went alone, before this hold.
+            SharedFault::Served { .. } => held.set_kind(HoldKind::FaultEnd),
+            SharedFault::Unplaced(run, failure) =>
+            {
+                place_unplaced(&mut held, req, answer, run, failure);
+            }
+        }
+        retire_objects(&mut held, answer);
+    }
+    if !matches!(turn, Turn::Unreceived)
+    {
+        evict::turn(&mut held, answer);
+    }
+    signal_pressure(&mut held, answer);
+    // After the pressure step, which drains the caches when the level
+    // left NORMAL, so a refill starts only at NORMAL.
+    refill_cache(&mut held, answer);
+    refill_slots(&mut held, answer);
+    held
 }
 
 /// The key of the stripe a request takes ([`STRIPES`]): the process it acts

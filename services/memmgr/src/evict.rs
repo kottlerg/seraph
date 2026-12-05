@@ -404,6 +404,14 @@ pub(crate) fn clocking() -> bool
     evictor().notify != 0 && current_pressure() != PressureLevel::Normal
 }
 
+/// Whether the worker has finished a job, which a turn's eviction work
+/// drains ([`turn`]). Reads the job slots alone, not the eviction state, so
+/// a holder of G shared reads it too.
+pub(crate) fn jobs_done() -> bool
+{
+    done_jobs().contains(&true)
+}
+
 /// Which job slots the worker has finished, for this turn's drain
 /// ([`turn`]).
 fn done_jobs() -> [bool; JOB_SLOTS]

@@ -645,6 +645,41 @@ pub(crate) fn memory_usage() -> Option<(u64, u64, u64)>
         .then(|| (reply.word(0), reply.word(1), reply.word(2)))
 }
 
+/// Take contiguous grants until this process's subtree reaches `max`, and
+/// return the first grant it still holds, `(grant cap, region id)`, or
+/// `None` when it took none. Each grant asks for `ask` pages, or what is
+/// left under the max, and for half as many after memmgr finds no run so
+/// long. A grant is charged its pages alone, so a grant of what is left is
+/// admitted and the fill ends at the max exactly. `Err` when a query fails,
+/// a grant is refused with `LIMIT`, or with another code at one page, or the
+/// fill takes more than `requests` requests. Allocates nothing, so a fill to
+/// the max leaves the heap as it was.
+pub(crate) fn fill_to(max: u64, ask: u64, requests: u32) -> Result<Option<(u64, u64)>, ()>
+{
+    use crate::phases::memmgr::try_request_contiguous;
+    use ipc::memmgr_errors::LIMIT;
+
+    let mut ask = ask;
+    let mut first = None;
+    for _ in 0..requests
+    {
+        let (_, _, subtree) = memory_usage().ok_or(())?;
+        let left = max.saturating_sub(subtree);
+        if left == 0
+        {
+            return Ok(first);
+        }
+        let pages = ask.min(left);
+        match try_request_contiguous(u32::try_from(pages).map_err(|_| ())?)
+        {
+            Ok(grant) => first = first.or(Some(grant)),
+            Err(label) if label != LIMIT && ask > 1 => ask /= 2,
+            Err(_) => return Err(()),
+        }
+    }
+    Err(())
+}
+
 /// Create `/tests/fixtures/programs/spawn-target` under the child with a max above the child's
 /// own, check its node took what the child's node had left (memmgr's clamp,
 /// which procmgr relays in the create reply), destroy it unstarted, and wait
@@ -766,52 +801,29 @@ fn arm_handler() -> u64
     va
 }
 
-/// Take contiguous grants until the child's subtree reaches its max, keeping
-/// the first for the handler to return. Each grant asks for
-/// [`FILL_GRANT_PAGES`] pages, or what is left under the max, and for half as
-/// many after memmgr finds no run so long. A grant refused with `LIMIT`
-/// before the subtree reaches the max fails the fill.
+/// Take contiguous grants of [`FILL_GRANT_PAGES`] pages until the child's
+/// subtree reaches its max ([`fill_to`]), keeping the first for the handler
+/// to return; the child's own usage and its subtree are then the max.
 fn fill_to_max()
 {
     use std::process::exit;
 
-    let mut ask = FILL_GRANT_PAGES;
-    for _ in 0..FILL_MAX_GRANTS
+    let Ok(Some((cap, region_id))) = fill_to(CHILD_MAX_PAGES, FILL_GRANT_PAGES, FILL_MAX_GRANTS)
+    else
     {
-        let Some((own, _, subtree)) = memory_usage()
-        else
-        {
-            exit(CHILD_USAGE_QUERY_FAILED)
-        };
-        if subtree >= CHILD_MAX_PAGES
-        {
-            if own != CHILD_MAX_PAGES || subtree != CHILD_MAX_PAGES
-            {
-                exit(CHILD_FILL_NOT_AT_MAX);
-            }
-            return;
-        }
-        let pages = ask.min(CHILD_MAX_PAGES.saturating_sub(subtree));
-        let Ok(pages) = u32::try_from(pages)
-        else
-        {
-            exit(CHILD_FILL_FAILED)
-        };
-        match crate::phases::memmgr::try_request_contiguous(pages)
-        {
-            Ok((cap, region_id)) =>
-            {
-                if FIRST_GRANT_CAP.load(Ordering::Relaxed) == 0
-                {
-                    FIRST_GRANT_REGION.store(region_id, Ordering::Relaxed);
-                    FIRST_GRANT_CAP.store(cap, Ordering::Release);
-                }
-            }
-            Err(label) if label != ipc::memmgr_errors::LIMIT && ask > 1 => ask /= 2,
-            Err(_) => exit(CHILD_FILL_FAILED),
-        }
+        exit(CHILD_FILL_FAILED)
+    };
+    let Some((own, _, subtree)) = memory_usage()
+    else
+    {
+        exit(CHILD_USAGE_QUERY_FAILED)
+    };
+    if own != CHILD_MAX_PAGES || subtree != CHILD_MAX_PAGES
+    {
+        exit(CHILD_FILL_NOT_AT_MAX);
     }
-    exit(CHILD_FILL_FAILED);
+    FIRST_GRANT_REGION.store(region_id, Ordering::Relaxed);
+    FIRST_GRANT_CAP.store(cap, Ordering::Release);
 }
 
 /// The handler thread: receive the faults the main thread's exception class

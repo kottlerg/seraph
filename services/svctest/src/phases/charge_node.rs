@@ -270,9 +270,10 @@ fn charged_on_one_node(top: u64, sig: u64)
         node_usage(b, "NODE_QUERY_USAGE of node B"),
         (0, DONATED_MAX, 0)
     );
+    // The phase's node is charged a page for the slots of its sub-nodes.
     assert_eq!(
         node_usage(top, "NODE_QUERY_USAGE of the phase's node").2,
-        first
+        first + 1
     );
 
     // Node A's max refuses what it has not left; node B is not held to it.
@@ -299,7 +300,8 @@ fn charged_on_one_node(top: u64, sig: u64)
         node_usage(a, "NODE_QUERY_USAGE of node A after the release"),
         (0, DONATED_MAX, 0)
     );
-    assert_eq!(node_usage(top, "NODE_QUERY_USAGE of the phase's node").2, 0);
+    // Nodes A and B live on: their slots' page is all the phase's node holds.
+    assert_eq!(node_usage(top, "NODE_QUERY_USAGE of the phase's node").2, 1);
     // No donation ended: the phase holds no grant on a node whose state went.
     assert!(
         syscall::notification_try_wait(sig).unwrap_or(0) & DONATION_END_BIT == 0,
@@ -391,8 +393,8 @@ fn released_keeps_the_charge(top: u64, sig: u64)
             "NODE_QUERY_USAGE of the phase's node after the release"
         )
         .2,
-        pages,
-        "the released node's charge left its owner's subtree"
+        pages + 1,
+        "the released node's charge, or the page of its slots, left its owner's subtree"
     );
     crate::phases::memmgr::release_grant(grant, id);
     assert_eq!(node_usage(top, "NODE_QUERY_USAGE of the phase's node").2, 0);

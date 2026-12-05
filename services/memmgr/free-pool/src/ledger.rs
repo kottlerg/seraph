@@ -2210,8 +2210,11 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// One batch of the teardown of the dying record keyed by `badge`
     /// ([`Self::begin_teardown`]): at most `budget.steps` steps, none begun
     /// once the quiescence checks have spent `budget.cost`, each check
-    /// costing `cost` of its run. Each step takes the head of a list, so the
-    /// record needs no cursor, in this order: a handle state it owns
+    /// costing `cost` of its run. The batch ends at a step after which a
+    /// memory object waits to retire ([`Self::retiring_object`]), so a batch
+    /// begun with none waiting queues one object at most, which the caller
+    /// retires whole before the next batch. Each step takes the head of a
+    /// list, so the record needs no cursor, in this order: a handle state it owns
     /// ([`Self::drop_first_owned`]); a registration it made
     /// ([`Self::drop_first_limit`]), `release` taking each cap the two free;
     /// a frame of its frame list, taken back with its grant link; a leaf of
@@ -2277,6 +2280,10 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
                 self.arena.free(r.caps);
                 budget::unref(&mut self.arena, r.budget);
                 return Teardown::Gone;
+            }
+            if self.retiring != NODE_NULL
+            {
+                break;
             }
         }
         Teardown::More
@@ -2934,8 +2941,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
 
     /// Take the first memory object nothing names any more off the list of
     /// those to retire, with the span of its view ([`Self::retiring_object`]).
-    /// Off every list, the object is named by nothing, so memmgr may unmap its
-    /// view with the ledger lock released; it then hands the object to
+    /// memmgr unmaps that span, then hands the object to
     /// [`Self::drain_object`].
     pub fn take_retiring(&mut self) -> Option<(NodeIdx, u64, u64)>
     {
@@ -5500,9 +5506,10 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// (`SWAP_TAKE`): a walk over the chunks with an entry of every record's
     /// regions, in record order and, within a record, in address order, of at
     /// most `budget` steps, a step being a chunk visited or a region or record
-    /// passed. Leaves the hand past the chunk found, or where the walk stopped;
-    /// a walk that reaches the last record goes on from the first, once.
-    /// `None` when it finds none within the budget.
+    /// passed. A dying record ([`Self::begin_teardown`]) is passed as one
+    /// holding no region. Leaves the hand past the chunk found, or where the
+    /// walk stopped; a walk that reaches the last record goes on from the
+    /// first, once. `None` when it finds none within the budget.
     pub fn next_to_write(&self, hand: &mut ClockHand, budget: u64) -> Option<Victim>
     {
         // A hand whose process was the last and is gone has reached the end:
@@ -5514,7 +5521,11 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         while left > 0
         {
             left = left.saturating_sub(1);
-            let found = self.region_from(rec, hand.va);
+            // A dying record's chunks go with its teardown, not to swap.
+            let found = self
+                .record(rec)
+                .filter(|r| !r.region_ids.dying())
+                .and_then(|_| self.region_from(rec, hand.va));
             let Some((reg, node)) = found
             else
             {
@@ -7514,7 +7525,7 @@ mod tests
     /// A world for the teardown model: the victim, with handle states that
     /// two other processes hold grants charged to and register limits on;
     /// grants it holds charged to the others' states, with limits it
-    /// registered on them; plain grants, some sealed into an object; and
+    /// registered on them; plain grants, some sealed into two objects; and
     /// regions committed and not, with chunks resident, compressed and never
     /// touched, some committed ones shrunk part of the way, as a client that
     /// stopped midway leaves them.
@@ -7589,10 +7600,13 @@ mod tests
                     .unwrap(),
             );
         }
-        if ids.len() > 3
+        for _ in 0..2
         {
-            let sealed: Vec<u64> = ids.drain(..3).collect();
-            seal(&mut l, victim, &sealed).unwrap();
+            if ids.len() > 3
+            {
+                let sealed: Vec<u64> = ids.drain(..3).collect();
+                seal(&mut l, victim, &sealed).unwrap();
+            }
         }
         for r in 0..=rng.below(3)
         {
@@ -7766,8 +7780,10 @@ mod tests
     // is left with a leaf past its length; a dropped state whose holder is
     // told twice or not at all; or a history that ends with other pages,
     // charges, caps or slots than one whole teardown of the same world ends
-    // with. Between the batches the others' grants come and go, the retire
-    // step runs part of the way, and once the victim's states are dropped
+    // with; or a batch that queues two memory objects, which the turn's
+    // retire step would then retire in one turn. Between the batches the
+    // others' grants come and go, the holders' part of the retire step runs
+    // part of the way, and once the victim's states are dropped
     // their holders release their grants and the others release their own
     // states, as requests interleave with a teardown.
     #[test]
@@ -7778,16 +7794,14 @@ mod tests
             let mut whole = teardown_world(seed);
             assert_eq!(whole.l.begin_teardown(whole.victim), 0);
             let released = &mut whole.released;
-            assert_eq!(
-                whole.l.teardown(
-                    VICTIM,
-                    TeardownBudget::UNBOUNDED,
-                    |_| 0,
-                    model_quiescent,
-                    |cap| released.push(cap)
-                ),
-                Teardown::Gone
-            );
+            while whole.l.teardown(
+                VICTIM,
+                TeardownBudget::UNBOUNDED,
+                |_| 0,
+                model_quiescent,
+                |cap| released.push(cap),
+            ) == Teardown::More
+            {}
             finish_world(&mut whole);
 
             let mut w = teardown_world(seed);
@@ -7826,7 +7840,18 @@ mod tests
                 );
                 let done = before - teardown_work(&w.l, VICTIM);
                 assert!(done >= 1 && done <= budget.steps, "{done} of {budget:?}");
-                if budget.cost == u64::MAX
+                // A batch ends at the step that queues an object, and the
+                // turn's retire step retires that one whole.
+                let queued = w.l.take_retiring();
+                if let Some((obj, va, pages)) = queued
+                {
+                    assert_eq!(w.l.retiring_object(), None, "a batch queued two objects");
+                    assert!(w.l.give_object_va(va, pages));
+                    w.l.drain_object(obj);
+                    let _ =
+                        w.l.retire_drained(TeardownBudget::UNBOUNDED, |_| 0, model_quiescent);
+                }
+                else if budget.cost == u64::MAX
                 {
                     assert_eq!(done, budget.steps.min(before));
                 }
@@ -13625,6 +13650,19 @@ mod tests
             l2.next_to_write(&mut hand, 64).map(|v| v.page_base),
             Some(BASE)
         );
+    }
+
+    // The defect caught: the swap service's walk taking a chunk of a dying
+    // record, whose teardown is freeing it, for a disk write and a swap slot.
+    #[test]
+    fn the_write_hand_passes_a_dying_record_over()
+    {
+        let (mut l, rec, _) = disk_ledger();
+        let mut hand = ClockHand::START;
+        assert!(l.next_to_write(&mut hand, 64).is_some());
+        let _ = l.begin_teardown(rec);
+        let mut hand = ClockHand::START;
+        assert_eq!(l.next_to_write(&mut hand, 64), None);
     }
 
     // ── Memory objects ───────────────────────────────────────────────────────

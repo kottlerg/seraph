@@ -859,12 +859,12 @@ one receive's return to the next receive, in this order:
    for a fault, a `MAKE_RESIDENT` or a `SWAP_RESTORE`, for its runs' fill and map (§ Eviction,
    States), and a `SWAP_RESTORE` for its move to the chunk's process's stripe and its open of the
    slot's bytes (§ Disk tier, Read-back).
-2. **Retire.** One batch of at most `TEARDOWN_STEPS` (64) steps of the work no caller waits on.
-   Each holder of a node handle state that was dropped with holders is sent its donation-end
-   Notification and its link freed (§ Distribution policy, Charged grants), a step each. Each memory
-   object nothing names any more is taken off its list, memmgr's view of it unmapped with G
-   released and its span given back, a step, and its frames retired, a step each (§ Memory
-   objects, Release). What is left waits for the next turn.
+2. **Retire.** The memory object the request queued, one at most, retires whole: memmgr's view of
+   it is unmapped, its span given back and its frames retired (§ Memory objects, Release), at most
+   `SEAL_OBJECT_MAX_GRANTS` (63) of them, so no later request finds them charged. Then one batch of
+   at most `TEARDOWN_STEPS` (64) holders of node handle states dropped with holders are each sent
+   their donation-end Notification and their link freed (§ Distribution policy, Charged grants).
+   What is left waits for the next turn.
 3. **Eviction.** The compression jobs the worker marked done are drained, and a slice of the clock
    runs when one is due (§ Eviction).
 4. **Pressure signal.** The level and the draw room are recomputed, and every registrant signalled
@@ -875,9 +875,10 @@ one receive's return to the next receive, in this order:
    alone and settled first; the limit events of the section are sent (below), G and then the stripe
    are released, the headroom is read and, when it is short, the reply sent alone and memmgr's
    `CSpace` topped up under G (§ CSpace headroom), and the receive sends the reply still set. The
-   main thread's receive waits a bounded time while the clock runs, a job is in flight (§
-   Eviction) or the retire step has work left, so completions drain, the clock runs and retirement
-   goes on with no message arriving; every other thread's waits without bound.
+   main thread's receive waits a bounded time while the clock runs or a job is in flight (§
+   Eviction), so completions drain and the clock runs with no message arriving, and any thread's
+   while its own turn left the retire step work, so retirement goes on; every other receive waits
+   without bound.
 
 A turn that received no message (the bounded wait ended, or the receive failed) runs steps 2 to 7,
 and one whose receive failed skips steps 2 and 3, so that the top-up before the retry is what
@@ -888,7 +889,7 @@ a job the worker finishes is drained by whichever thread next holds G.
 releases G in the middle of it: to send a reply alone, for a demand fault's write, map or unmap of
 its run (§ Demand faults), for a restore's fill and map of an evicted chunk's runs (§ Eviction,
 States), for a `SWAP_RESTORE`'s move to the chunk's process's stripe and its open of the slot's
-bytes (§ Disk tier, Read-back), for the retire step's unmap of an object's view, or for a cache
+bytes (§ Disk tier, Read-back), or for a cache
 refill's split (§ Per-CPU caches). The limit event of
 each node a section's charges marked is sent at the end of that section, before G is released (§
 Distribution policy), so a charge's event goes out before another thread's section can run. A
@@ -1108,7 +1109,11 @@ the record until then (see [`ipc-interface.md`](ipc-interface.md#label-4-process
    run of the retained Memory cap and inserted into the free pool, merging
    with its physical neighbours ([Coalescing](#coalescing)), when it is
    quiescent, else onto the deferred list (no fresh node, so the step cannot
-   fail).
+   fail). A step that queues a memory object for retirement, by releasing it
+   or by freeing its last attachment, ends the batch, and the turn's retire
+   step retires that object whole ([Memory objects](#memory-objects)), so
+   the frames of a process's objects are back by the reply that ends its
+   teardown.
 4. Reply `TEARDOWN_MORE` while the record is left, and `0` once it is gone
    or when the badge names no record, live or dying: the death notification
    is idempotent. procmgr calls again until the reply is `0`.
@@ -1626,12 +1631,11 @@ kept for reuse when a view is unmapped.
 **Release.** `OBJECT_RELEASE`, or the sealer's `PROCESS_DIED`, drops the object's handle state:
 its key leaves the index, so every handle is refused from then on. Each attachment holds a
 reference on the object, and the object is freed when it has neither. The request whose turn takes
-the last of them away, whichever it is, queues the object, and memmgr frees every queued object
-in the retire step of a turn: it takes the object off the queue, unmaps its own view with G
-released, since nothing names the object any more, gives the span back to the object zone, and
-then each frame retires through the quiescence check as a reclaimed frame does, a bounded batch of
-them per turn (§ Receive loop), pooled and uncharged from the sealer's budget node, or deferred and
-still charged to it ([Reclamation](#reclamation)). A charge keeps a budget node
+the last of them away, whichever it is, queues the object, and memmgr retires it whole in the
+retire step of that turn (§ Receive loop): it unmaps its own view, gives the span back to the
+object zone, and then each frame, at most `SEAL_OBJECT_MAX_GRANTS` of them, retires through the
+quiescence check as a reclaimed frame does, pooled and uncharged from the sealer's budget node, or
+deferred and still charged to it ([Reclamation](#reclamation)). A charge keeps a budget node
 alive, so the node outlives the sealer while the object's frames are charged to it.
 
 **Attach.** `ATTACH_OBJECT` registers a region whose pages are the object's, from a first object

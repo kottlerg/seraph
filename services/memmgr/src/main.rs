@@ -1057,12 +1057,14 @@ const DEFERRED_RECHECK_WINDOWS: u64 = 256;
 
 /// Steps of one batch of a teardown: a `PROCESS_DIED` call's
 /// ([`handle_process_died`]), or a turn's retire step's ([`retire_step`]).
-/// A step drops a handle state, a registration, a frame or a region of a dead
-/// process, cuts one chunk of its region, takes one object frame back, or
-/// sends one holder its donation-end Notification: a few cap reads, one
-/// quiescence check and one pool insert at most, so with
-/// [`TEARDOWN_WINDOWS`] it bounds a batch's hold of G whatever the process
-/// held (docs/limits.md § memmgr). A tuning value that bounds no capacity:
+/// A step drops a handle state, a registration or a region of a dead process,
+/// with a few cap reads; takes a frame of it back, with one quiescence check
+/// and one pool insert; cuts one chunk of its region, with one of each per
+/// run, at most `DEMAND_CHUNK_PAGES`; or sends one holder its donation-end
+/// Notification. With [`TEARDOWN_WINDOWS`] it bounds a batch's hold of G
+/// whatever the process held (docs/limits.md § memmgr). A step that
+/// queues a memory object for retirement ends the batch, and the turn's
+/// retire step retires that one object whole ([`OBJECT_WHOLE`]). A tuning value that bounds no capacity:
 /// each batch takes from the head of its lists, and the next goes on there.
 const TEARDOWN_STEPS: u64 = 64;
 
@@ -1076,6 +1078,14 @@ const TEARDOWN_WINDOWS: u64 = 256;
 const TEARDOWN_BATCH: TeardownBudget = TeardownBudget {
     steps: TEARDOWN_STEPS,
     cost: TEARDOWN_WINDOWS,
+};
+
+/// The budget of the retirement of the memory objects a turn queued
+/// ([`retire_step`]): whole, since a turn queues one object at most, and an
+/// object holds at most `SEAL_OBJECT_MAX_GRANTS` runs.
+const OBJECT_WHOLE: TeardownBudget = TeardownBudget {
+    steps: u64::MAX,
+    cost: u64::MAX,
 };
 
 /// The mapping-count windows a quiescence check of `run` reads
@@ -6192,22 +6202,25 @@ fn unseal(l: &mut MemLedger, rec: NodeIdx, obj: NodeIdx)
     let _ = l.unseal_object(rec, obj, FRAME_VA_UNMAPPED);
 }
 
-/// The retire step of a turn's tail, after the request's handler: one batch
-/// ([`TEARDOWN_BATCH`]) of the work nothing waits on that a request left
-/// behind. Each node handle state dropped with holders sends a holder its
-/// donation-end Notification and frees its link, a step each
-/// (`free_pool::Ledger::retire_released`). Each memory object nothing names
-/// any more is taken off its list, memmgr's own view of its frames unmapped
-/// with G released and its span given back, so no mapping of memmgr's keeps a
-/// frame from the quiescence check, a step; then its frames go to the pool,
-/// or the deferred list, a step each ([`quiescent`];
-/// `free_pool::Ledger::retire_drained`). One place retires every object, so
-/// no path that drops an object's last name (`OBJECT_RELEASE`, a sealer's
-/// death, the last attachment's unregistering or its process's death) leaves
-/// the view behind, and an object's frames stay until a turn that ends after
-/// it was dropped. Work left over waits for the next turn, and while any
-/// waits the main thread's receive is bounded ([`serve`]), so it goes on
-/// with no request arriving.
+/// The retire step of a turn's tail, after the request's handler: the work a
+/// request left behind that no reply waits on. Each memory object nothing
+/// names any more retires whole, in the turn that queued it: memmgr's own view
+/// of its frames is unmapped and its span given back ([`drop_object_view`]),
+/// so no mapping of memmgr's keeps a frame from the quiescence check, then
+/// each frame goes to the pool, or the deferred list ([`quiescent`];
+/// `free_pool::Ledger::retire_drained`). An object holds at most
+/// `SEAL_OBJECT_MAX_GRANTS` runs, and a turn queues at most one: a request
+/// drops the last name of one object at most, and a teardown's batch ends
+/// at the step that queues one (`free_pool::Ledger::teardown`). One place
+/// retires every object, so no path that drops an object's last name
+/// (`OBJECT_RELEASE`, a sealer's death, the last attachment's unregistering
+/// or its process's death) leaves the view behind, and no request after the
+/// one that dropped it finds its frames still charged. Then one batch of at
+/// most [`TEARDOWN_STEPS`] node handle states dropped with holders sends a
+/// holder its donation-end Notification and frees its link, a step each
+/// (`free_pool::Ledger::retire_released`); what is left waits for the next
+/// turn, and the receive of the thread that left it is bounded ([`serve`]),
+/// so it goes on with no request arriving.
 fn retire_step(held: &mut Held, answer: &mut Answer)
 {
     if !held.retire_due()
@@ -6215,40 +6228,16 @@ fn retire_step(held: &mut Held, answer: &mut Answer)
         return;
     }
     answer.flush(held);
-    let mut steps = held.retire_released(TEARDOWN_STEPS, |cap, bits| {
+    let l: &mut MemLedger = held;
+    while let Some((obj, own_va, pages)) = l.take_retiring()
+    {
+        let _ = drop_object_view(l, own_va, pages);
+        l.drain_object(obj);
+    }
+    let _ = l.retire_drained(OBJECT_WHOLE, run_windows, quiescent);
+    let _ = l.retire_released(TEARDOWN_STEPS, |cap, bits| {
         let _ = syscall::notification_send(cap, bits);
     });
-    let budget = TeardownBudget {
-        steps: TEARDOWN_STEPS.saturating_sub(steps),
-        cost: TEARDOWN_WINDOWS,
-    };
-    steps = steps.saturating_add(held.retire_drained(budget, run_windows, quiescent));
-    while steps < TEARDOWN_STEPS
-    {
-        let Some((obj, own_va, pages)) = held.take_retiring()
-        else
-        {
-            break;
-        };
-        steps = steps.saturating_add(1);
-        let unmapped = release_for(held, || {
-            // SAFETY: the span is an object's span of the object zone (the
-            // zone map, [`map_object_view`]), which holds only memmgr's view
-            // of its frames; memmgr runs on nothing there, and reads it only
-            // to copy a page in a turn the object stays through. The object
-            // is off every list, so no lookup names it and no turn starts on
-            // it any more.
-            unsafe { syscall::mem_unmap(self_aspace(), own_va, pages) }.is_ok()
-        });
-        // A span the unmap failed on may still map the frames, so it stays
-        // out of the zone, and the frames fail the quiescence check wherever
-        // they go, which keeps them from the pool.
-        if unmapped
-        {
-            let _ = held.give_object_va(own_va, pages);
-        }
-        held.drain_object(obj);
-    }
 }
 
 /// `ATTACH_OBJECT`: attach pages of the memory object the handle in `caps`
@@ -7713,11 +7702,12 @@ extern "C" fn receive_entry(ipc_page: u64) -> !
 /// served with G held shared first ([`shared_fault`]), marking reader slot
 /// `slot`; when that serves it and its tail has no work to do, the turn
 /// takes no exclusive hold. The first turn has no receive before it. While
-/// eviction runs, or the retire step has work left ([`retire_step`]), a
-/// receive waits `reclaim_wait_ms` milliseconds at most, so completions
-/// drain, the clock runs and retirement goes on with no message arriving: the
-/// main thread's (`evict::RECLAIM_WAIT_MS`); every other thread's is `0` and
-/// its receive waits without bound.
+/// eviction runs, a receive waits `reclaim_wait_ms` milliseconds at most, so
+/// completions drain and the clock runs with no message arriving: the main
+/// thread's (`evict::RECLAIM_WAIT_MS`); every other thread's is `0` and its
+/// receive waits without bound. A thread whose turn left the retire step
+/// work ([`retire_step`]) waits `evict::RECLAIM_WAIT_MS` at most, whichever
+/// it is, so retirement goes on with no message arriving.
 fn serve(
     reclaim_wait_ms: u64,
     slot: usize,
@@ -7769,11 +7759,14 @@ fn serve(
         };
         // The clock's state, and the retire step's, are read under an
         // exclusive hold alone; a turn that took none ran at NORMAL, where the
-        // clock stops, and found no retire work in its tail check.
-        let wait = if evict::in_flight()
-            || held
-                .as_ref()
-                .is_some_and(|held| evict::clocking() || held.retire_due())
+        // clock stops, and found no retire work in its tail check. The thread
+        // whose turn left retire work bounds its own receive, whichever it
+        // is, so the work goes on with no message arriving.
+        let wait = if held.as_ref().is_some_and(|held| held.retire_due())
+        {
+            evict::RECLAIM_WAIT_MS
+        }
+        else if evict::in_flight() || (held.is_some() && evict::clocking())
         {
             reclaim_wait_ms
         }

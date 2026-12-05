@@ -2901,10 +2901,15 @@ const fn commit_refusal(e: ChargeError) -> u64
 /// The committed region of the record `rec` based at `va_base`: its slot, its
 /// length and the largest length it has had. An attachment is none: its pages
 /// are its object's, so it is never resized
-/// (services/memmgr/docs/memory-pool.md § Memory objects).
+/// (services/memmgr/docs/memory-pool.md § Memory objects); nor is a region an
+/// `UNREGISTER_REGION` has begun to cut ([`handle_unregister_region`]).
 fn committed_region(l: &MemLedger, rec: NodeIdx, va_base: u64) -> Option<(NodeIdx, u64, u64)>
 {
     l.region_based(rec, va_base).and_then(|(reg, node)| {
+        if node.unregistering()
+        {
+            return None;
+        }
         l.commitment(reg)
             .filter(|c| c.source.is_none())
             .map(|c| (reg, node.region().len, c.high_len))
@@ -2994,15 +2999,17 @@ fn handle_extend_region(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer
     }
 }
 
-/// Lower the top of a committed region of the calling process to `new_len`
-/// (`data[1]`), a nonzero multiple of the demand chunk
-/// (services/memmgr/docs/ipc-interface.md § Label 13): unmap the pages past
-/// it from the client address space, then cut the chunks past it from the
-/// region's chunk table, taking each run back, pooled or deferred, and
-/// releasing the commitment of the pages cut; their page tables and the
-/// region's page-table reservation stay (`free_pool::Ledger::shrink_region`).
-/// A repeat finds the region at the new
-/// length and succeeds, so an interrupted call is safe to repeat.
+/// Lower the top of a committed region of the calling process toward
+/// `new_len` (`data[1]`), a nonzero multiple of the demand chunk, by at most
+/// `free_pool::REGION_SPAN_BYTES` (services/memmgr/docs/ipc-interface.md
+/// § Label 13): unmap the pages past the step's top from the client address
+/// space, then cut the chunks past it from the region's chunk table, taking
+/// each run back, pooled or deferred, and releasing the commitment of the
+/// pages cut; their page tables and the region's page-table reservation stay
+/// (`free_pool::Ledger::shrink_region`). Replies the length now in `data[0]`;
+/// the caller sends the same call again until it is `new_len`. A repeat finds
+/// the region at the new length and succeeds, so an interrupted call is safe
+/// to repeat.
 fn handle_shrink_region(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer)
 {
     let va_base = req.word(0);
@@ -3020,39 +3027,48 @@ fn handle_shrink_region(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
         return;
     }
-    if new_len < len
+    let top = free_pool::span_top(len, new_len);
+    if top < len
     {
         let aspace_cap = l.aspace_cap(rec);
         // Clear the cut pages' PTEs before their runs can reach another
-        // owner, as [`handle_unregister_region`] does for a whole region, but
-        // keep the page tables: the region's page-table reservation covers
-        // each table its maps create once (`free_pool::PT_DONATION_PAGES`).
+        // owner, as [`handle_unregister_region`] does, but keep the page
+        // tables: the region's page-table reservation covers each table its
+        // maps create once (`free_pool::PT_DONATION_PAGES`).
         // SAFETY: `aspace_cap` is a client address space procmgr delegated
         // (`DELEGATE_ASPACE`), never memmgr's own, so the unmap changes nothing
         // memmgr runs on.
         let _ = unsafe {
             syscall::mem_unmap(
                 aspace_cap,
-                va_base.saturating_add(new_len),
-                len.saturating_sub(new_len) / PAGE_SIZE,
+                va_base.saturating_add(top),
+                len.saturating_sub(top) / PAGE_SIZE,
             )
         };
         recheck_deferred(l);
-        // The region is committed and the length a smaller chunk multiple, so
-        // the cut cannot be refused.
-        let _ = l.shrink_region(rec, reg, new_len, quiescent);
+        // The region is committed and the step's top a smaller chunk
+        // multiple, so the cut cannot be refused.
+        let _ = l.shrink_region(rec, reg, top, quiescent);
     }
-    answer.set_status(memmgr_errors::SUCCESS);
+    answer.set(
+        IpcMessage::builder(memmgr_errors::SUCCESS)
+            .word(0, top)
+            .build(),
+    );
 }
 
 /// Discard the pages `[va, va + len)` (`data[0]`, `data[1]`) of a demand
-/// region of the calling process (services/memmgr/docs/ipc-interface.md
-/// § Label 20): unmap them from the client address space, keeping their page
-/// tables, then clear their chunks from the region's chunk table, taking each
-/// run back, pooled or deferred; a committed region keeps its commitment and
-/// promises the pages again (`free_pool::Ledger::discard_range`). The next
-/// fault on a page of them backs it with a zeroed run. A repeat finds nothing
-/// to take and succeeds, so an interrupted call is safe to repeat.
+/// region of the calling process, at most `free_pool::REGION_SPAN_BYTES` of
+/// them from `va` a call (services/memmgr/docs/ipc-interface.md § Label 20):
+/// check the whole range, then unmap the call's pages from the client address
+/// space, keeping their page tables, and clear their chunks from the region's
+/// chunk table, taking each run back, pooled or deferred; a committed region
+/// keeps its commitment and promises the pages again
+/// (`free_pool::Ledger::discard_range`). The next fault on a page of them
+/// backs it with a zeroed run. Replies the address past the pages discarded
+/// in `data[0]`; the caller sends the rest of the range from there until it
+/// is `va + len`. A repeat finds nothing to take and succeeds, so an
+/// interrupted call is safe to repeat.
 fn handle_discard_range(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer)
 {
     let va = req.word(0);
@@ -3067,6 +3083,10 @@ fn handle_discard_range(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer
         return;
     };
     let aspace_cap = l.aspace_cap(rec);
+    // The call's part of the range starts on a chunk of the region, as the
+    // range does, and is a chunk multiple or the whole range, so it passes the
+    // check the range passed.
+    let step = len.min(free_pool::REGION_SPAN_BYTES);
     // Clear the pages' PTEs before their runs can reach another owner, as
     // [`handle_shrink_region`] does, keeping the page tables: a refault maps
     // into them again, and a committed region's reservation covers each table
@@ -3075,11 +3095,15 @@ fn handle_discard_range(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer
     // SAFETY: `aspace_cap` is a client address space procmgr delegated
     // (`DELEGATE_ASPACE`), never memmgr's own, so the unmap changes nothing
     // memmgr runs on.
-    let _ = unsafe { syscall::mem_unmap(aspace_cap, va, len / PAGE_SIZE) };
+    let _ = unsafe { syscall::mem_unmap(aspace_cap, va, step / PAGE_SIZE) };
     recheck_deferred(l);
     // The range was checked above, so the discard cannot be refused.
-    let _ = l.discard_range(rec, va, len, quiescent);
-    answer.set_status(memmgr_errors::SUCCESS);
+    let _ = l.discard_range(rec, va, step, quiescent);
+    answer.set(
+        IpcMessage::builder(memmgr_errors::SUCCESS)
+            .word(0, va.saturating_add(step))
+            .build(),
+    );
 }
 
 /// Chunks one `MAKE_RESIDENT` request makes resident at most, an
@@ -3513,47 +3537,67 @@ fn make_page_private(
 }
 
 /// Unregister a demand-paged region for the calling process, reclaiming every
-/// frame memmgr mapped inside it.
+/// frame memmgr mapped inside it, at most `free_pool::REGION_SPAN_BYTES` of it
+/// from its top a call (services/memmgr/docs/ipc-interface.md § Label 9).
 ///
 /// Attributed by `req.badge`; words are `[va_base, len_bytes]`. The range must
-/// match a previously [`handle_register_region`]'d region exactly. memmgr
-/// unmaps the region span from the child `AddressSpace`, returns each run on
-/// the region's chunk table to the pool (or to the deferred list when it is
-/// not quiescent), and frees the table and the region. The reverse of
-/// registration plus
-/// the frames [`handle_fault`] mapped. Reply: [`memmgr_errors::SUCCESS`], or
-/// `INVALID_ARGUMENT` (unknown badge or no exact-match region).
+/// match a previously [`handle_register_region`]'d region exactly, or be the
+/// range an earlier call of the same unregistration named, which marked the
+/// region and cut its top (`free_pool::Ledger::region_to_unregister`). memmgr
+/// unmaps the call's span from the child `AddressSpace`, returns each run on
+/// the span's chunks to the pool (or to the deferred list when it is not
+/// quiescent) and cuts them from the region's chunk table; the call that cuts
+/// the last of it frees the table and the region
+/// (`free_pool::Ledger::cut_region`). The reverse of registration plus the
+/// frames [`handle_fault`] mapped. Reply: [`memmgr_errors::SUCCESS`] with the
+/// region's length left in `data[0]`, 0 once it is freed, the caller sending
+/// the same call again until then; or `INVALID_ARGUMENT` (unknown badge or no
+/// region the range names).
 fn handle_unregister_region(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer)
 {
     let va_base = req.word(0);
     let len = req.word(1);
 
-    let Some(rec) = l.find(req.badge)
+    let Some((rec, (reg, have))) = l
+        .find(req.badge)
+        .and_then(|rec| l.region_to_unregister(rec, va_base, len).map(|r| (rec, r)))
     else
     {
         answer.set_status(memmgr_errors::INVALID_ARGUMENT);
         return;
     };
-    let Some(reg) = l.region_exact(rec, va_base, len)
-    else
+    let left = free_pool::span_top(have, 0);
+    if left > 0
     {
-        answer.set_status(memmgr_errors::INVALID_ARGUMENT);
-        return;
-    };
+        l.mark_unregistering(reg);
+    }
     let aspace_cap = l.aspace_cap(rec);
-    // Tear down the whole region span in the child AS in one call: clear every
-    // leaf PTE and reclaim the now-empty intermediate page tables to the child's
-    // PT growth pool (one coarse shootdown, plus the span invalidations of the
-    // kernel's frame-map release batch). Done before re-pooling the backing
-    // frames so no frame is re-handed to a future fault before its PTE clears.
+    // Tear down the span from the region's top down to `left` in the child AS
+    // in one call: clear its leaf PTEs and reclaim the page tables it leaves
+    // empty to the child's PT growth pool, a table the span shares with the
+    // pages below once a later call clears the last of them. Done before
+    // re-pooling the backing frames so no frame is re-handed to a future
+    // fault before its PTE clears.
     // SAFETY: `aspace_cap` is a client address space procmgr delegated
     // (`DELEGATE_ASPACE`), never memmgr's own, so the unmap changes nothing
     // memmgr runs on.
-    let _ = unsafe { syscall::mem_unmap_reclaim(aspace_cap, va_base, len / PAGE_SIZE) };
+    let _ = unsafe {
+        syscall::mem_unmap_reclaim(
+            aspace_cap,
+            va_base.saturating_add(left),
+            have.saturating_sub(left) / PAGE_SIZE,
+        )
+    };
     recheck_deferred(l);
-    // Free the region and its chunk table, taking back each run on it.
-    let _ = l.remove_region(rec, reg, quiescent);
-    answer.set_status(memmgr_errors::SUCCESS);
+    // Cut the span's chunks, taking back each run on them, and free the
+    // region with the last. `left` is 0 or a chunk multiple below the length,
+    // so the cut cannot be refused.
+    let _ = l.cut_region(rec, reg, left, quiescent);
+    answer.set(
+        IpcMessage::builder(memmgr_errors::SUCCESS)
+            .word(0, left)
+            .build(),
+    );
 }
 
 /// Procmgr-only: store a demand-paged child's delegated `AddressSpace` cap so

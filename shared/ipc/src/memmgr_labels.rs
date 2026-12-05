@@ -399,8 +399,13 @@ pub const DELEGATE_ASPACE: u64 = 8;
 /// * `data[0]` — `va_base` (must equal the registered base).
 /// * `data[1]` — `len_bytes` (must equal the registered length).
 ///
-/// Reply: `memmgr_errors::SUCCESS`; `INVALID_ARGUMENT` (unknown badge or no
-/// region matches `[va_base, len)` exactly).
+/// memmgr takes the region from its top a bounded span a call; the caller
+/// sends the same request again until `data[0]` of the reply is 0.
+///
+/// Reply: `memmgr_errors::SUCCESS` with `data[0]` the region's length left,
+/// 0 once it is removed; `INVALID_ARGUMENT` (unknown badge, or no region
+/// matches `[va_base, len)` exactly and no region an earlier call of the same
+/// unregistration marked lies at `va_base` within it).
 pub const UNREGISTER_REGION: u64 = 9;
 
 /// Read the caller's own budget usage, in pages. Universal label,
@@ -468,11 +473,14 @@ pub const EXTEND_REGION: u64 = 12;
 ///   chunk, at most the length).
 ///
 /// memmgr unmaps the pages past the new top, takes back the frames that
-/// backed them, and releases their commitment.
+/// backed them, and releases their commitment, a bounded span a call; the
+/// caller sends the same request again until `data[0]` of the reply is
+/// `new_len_bytes`.
 ///
-/// Reply: `memmgr_errors::SUCCESS` (also for the current length); or
-/// `INVALID_ARGUMENT` (unknown badge, no committed region at `va_base`,
-/// or a length that is zero, not a chunk multiple, or larger). Specified
+/// Reply: `memmgr_errors::SUCCESS` with `data[0]` the length now (also for
+/// the current length); or `INVALID_ARGUMENT` (unknown badge, no committed
+/// region at `va_base` that an `UNREGISTER_REGION` has not marked, or a
+/// length that is zero, not a chunk multiple, or larger). Specified
 /// in `services/memmgr/docs/ipc-interface.md` § Label 13:
 /// `SHRINK_REGION`.
 pub const SHRINK_REGION: u64 = 13;
@@ -564,10 +572,15 @@ pub const DEMAND_CHUNK_BYTES: u64 = 64 * 1024;
 /// * `data[1]` — `len_bytes` (nonzero; a whole number of chunks, or
 ///   reaching the region's end).
 ///
-/// Reply: `memmgr_errors::SUCCESS` (also for a range already discarded);
-/// `INVALID_ARGUMENT` (unknown badge, no region holding `va`, or a range
-/// that breaks the rule above or leaves the region); or `UNAUTHORIZED` (a
-/// node handle). Specified in
+/// memmgr discards a bounded span from `va` a call; the caller sends the
+/// rest of the range from `data[0]` of the reply until that is `va +
+/// len_bytes`.
+///
+/// Reply: `memmgr_errors::SUCCESS` with `data[0]` the address past the
+/// pages discarded (also for a range already discarded);
+/// `INVALID_ARGUMENT` (unknown badge, no region holding `va`, a region an
+/// `UNREGISTER_REGION` has marked, or a range that breaks the rule above or
+/// leaves the region); or `UNAUTHORIZED` (a node handle). Specified in
 /// `services/memmgr/docs/ipc-interface.md` § Label 20: `DISCARD_RANGE`.
 pub const DISCARD_RANGE: u64 = 20;
 

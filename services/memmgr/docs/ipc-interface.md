@@ -837,16 +837,25 @@ mid-life — e.g. ruststd freeing a joined thread's guarded stack.
 | data[0] | `va_base` (must equal the registered base) |
 | data[1] | `len_bytes` (must equal the registered length) |
 
-memmgr finds the exact-match region and tears the whole span down in one
-`mem_unmap_reclaim` call against the caller's delegated `AddressSpace`: the
-kernel clears the span's leaf PTEs and returns the now-empty intermediate page
-tables to that address space's PT growth budget (observable via
-`CAP_INFO_ASPACE_PT_BUDGET`; see
+memmgr takes the region from its top, at most `REGION_SPAN_CHUNKS` (64) demand chunks, 4 MiB, a
+call, so a call's hold of memmgr's ledger lock is bounded whatever the region's size
+([docs/limits.md](../../../docs/limits.md) § memmgr). Each call tears its span down in one
+`mem_unmap_reclaim` call against the caller's delegated `AddressSpace`: the kernel clears the
+span's leaf PTEs and returns the intermediate page tables it leaves empty to that address space's
+PT growth budget (observable via `CAP_INFO_ASPACE_PT_BUDGET`; see
 [docs/capability-model.md](../../../docs/capability-model.md)
 §"Address-space and CSpace growth budgets") under a single coarse TLB shootdown (plus one span
-invalidation each time the cleared frames overflow the kernel's frame-map release batch).
-memmgr then removes the region and frees its chunk table, returning each run on it to the free
-pool (see [`memory-pool.md`](memory-pool.md) §"Reclamation"). The region
+invalidation each time the cleared frames overflow the kernel's frame-map release batch); a table
+the span shares with the pages below it is returned by the call that clears the last of them.
+memmgr then cuts the span's chunks from the region's chunk table, returning each run on them to
+the free pool (see [`memory-pool.md`](memory-pool.md) §"Reclamation"), and lowers the region's
+length to the span's base; the call that cuts the last span removes the region and frees its
+table. A call that leaves part of the region marks it: the marked region takes no
+`EXTEND_REGION`, `SHRINK_REGION` or `DISCARD_RANGE` (each refuses it as no region), and the
+next call names the same `[va_base, len)`, which matches the marked region based at `va_base`
+whatever length it has been cut to. The caller sends the same request again until the reply's
+`data[0]` is 0; a repeat after an interrupted call that memmgr carried out goes on from where it
+stopped, or, once the region is gone, is refused with `INVALID_ARGUMENT`. The region
 occupies its own VA surface, so the span unmap touches only frames memmgr
 backed on fault; frames the caller mapped itself (e.g. `REQUEST_MEMORY_CAPS`
 grants) live on a disjoint surface and are untouched. The frames return to the
@@ -855,13 +864,14 @@ Unregistering an attachment (§ Label 28) detaches it: its own copies of pages
 return to the pool, its object's frames stay with the object, and its
 commitment is released.
 
-**Reply (success):** `label` 0.
+**Reply (success):** `label` 0, `data[0]` the region's length left: 0 once the region is
+removed, otherwise the base of the span the next call takes.
 
 **Error codes:**
 
 | Code | Name | Meaning |
 |---|---|---|
-| 4 | `INVALID_ARGUMENT` | Unknown badge, or no region matches `[va_base, len)` exactly |
+| 4 | `INVALID_ARGUMENT` | Unknown badge, or no region matches `[va_base, len)` exactly and no marked region based at `va_base` lies within it |
 
 ### Label 10: `QUERY_MEMORY_USAGE`
 
@@ -971,7 +981,7 @@ length.
 |---|---|---|
 | 2 | `OUT_OF_MEMORY_BEST_EFFORT` | The growth's charge would leave fewer of the free pages and the overcommit allowance outside `promised` than the growth floor, for a caller outside the system reserve, or than none ([`memory-pool.md`](memory-pool.md#commit) § Commit, Overcommit) |
 | 3 | `QUOTA` | Tracking-metadata arena could not grow for the chunk table's new levels |
-| 4 | `INVALID_ARGUMENT` | Unknown badge, no committed region other than an attachment (§ Label 28) based at `va_base`, a length unaligned, smaller, or past the address space, or growth that meets another region |
+| 4 | `INVALID_ARGUMENT` | Unknown badge, no committed region other than an attachment (§ Label 28) or a region an `UNREGISTER_REGION` has marked (§ Label 9) based at `va_base`, a length unaligned, smaller, or past the address space, or growth that meets another region |
 | 8 | `LIMIT` | The growth's charge would take the subtree of the caller's budget node, or of an ancestor, over its max |
 
 ### Label 13: `SHRINK_REGION`
@@ -988,24 +998,25 @@ caller, its base kept. Privilege: universal — attributed to the caller by
 | data[0] | `va_base` (the registered base) |
 | data[1] | `new_len_bytes` (a nonzero multiple of the 64 KiB demand chunk, at most the length) |
 
-memmgr unmaps the pages past the new top from the caller's delegated
-`AddressSpace`, then cuts the chunks past it from the region's chunk table,
+A call lowers the top by at most `REGION_SPAN_CHUNKS` (64) demand chunks, 4 MiB, toward
+`new_len_bytes`, as § Label 9 bounds a call. memmgr unmaps the pages past the call's new top from
+the caller's delegated `AddressSpace`, then cuts the chunks past it from the region's chunk table,
 returning each run on them to the free pool or the deferred list as
 `UNREGISTER_REGION` does (§ Label 9), and releases the commitment of the pages
 cut: their charge and their part of `promised`. It keeps the page tables of
 the pages cut, and with them the region's page-table reservation, until the
-region is unregistered ([`memory-pool.md`](memory-pool.md) § Commit). A repeat of a cut finds the
-region at its new length and succeeds, so an interrupted call is safe to
-repeat.
+region is unregistered ([`memory-pool.md`](memory-pool.md) § Commit). The caller sends the
+same request again until the reply's `data[0]` is `new_len_bytes`. A repeat of a cut finds the
+region at or past its new length and goes on, so an interrupted call is safe to repeat.
 
-**Reply (success):** `label` 0, also for a `new_len_bytes` equal to the
-length.
+**Reply (success):** `label` 0, `data[0]` the region's length now, `new_len_bytes` once the
+cut is done; also for a `new_len_bytes` equal to the length.
 
 **Error codes:**
 
 | Code | Name | Meaning |
 |---|---|---|
-| 4 | `INVALID_ARGUMENT` | Unknown badge, no committed region other than an attachment (§ Label 28) based at `va_base`, or a length that is zero, not a chunk multiple, or larger than the length |
+| 4 | `INVALID_ARGUMENT` | Unknown badge, no committed region other than an attachment (§ Label 28) or a region an `UNREGISTER_REGION` has marked (§ Label 9) based at `va_base`, or a length that is zero, not a chunk multiple, or larger than the length |
 
 ### Label 14: `NODE_SET_MAX`
 
@@ -1215,25 +1226,29 @@ zero-filled page. Privilege: universal — attributed to the caller by
 | data[0] | `va` (a whole number of 64 KiB demand chunks above the base of the region that holds it) |
 | data[1] | `len_bytes` (nonzero; a whole number of chunks, or reaching the region's end) |
 
-memmgr unmaps the pages from the caller's delegated `AddressSpace` without
-reclaiming page tables, then clears the range's chunks from the region's chunk
-table, returning each run on them to the free pool or the deferred list as
+memmgr checks the whole range, then discards at most `REGION_SPAN_CHUNKS` (64) demand chunks,
+4 MiB, of it from `va` a call, as § Label 9 bounds a call. It unmaps the call's pages from the
+caller's delegated `AddressSpace` without reclaiming page tables, then clears their chunks from
+the region's chunk table, returning each run on them to the free pool or the deferred list as
 `UNREGISTER_REGION` does (§ Label 9). The region keeps its length and its
 page tables. In an uncommitted region each run is uncharged from the caller's
 budget node as it rejoins the pool. A committed region (§ Label 7) keeps its
 commitment: its charge stays, and the pages taken back, with the metadata their
 chunks gave back, return to `promised`, so a refault of a discarded page is
 admitted as its first touch was, and declined only in the cases § Committed
-fault declines lists ([`memory-pool.md`](memory-pool.md#commit) § Commit). A range that holds no
-run changes nothing, so an interrupted call is safe to repeat.
+fault declines lists ([`memory-pool.md`](memory-pool.md#commit) § Commit). The caller sends the
+rest of the range, from the reply's `data[0]` to the range's end, until `data[0]` is
+`va + len_bytes`; the rest starts on a chunk and keeps the range's end, so it passes the same
+check. A range that holds no run changes nothing, so an interrupted call is safe to repeat.
 
-**Reply (success):** `label` 0, also for a range already discarded.
+**Reply (success):** `label` 0, `data[0]` the address past the pages the call discarded; also for
+a range already discarded.
 
 **Error codes:**
 
 | Code | Name | Meaning |
 |---|---|---|
-| 4 | `INVALID_ARGUMENT` | Unknown badge, no region holds `va`, the region is an attachment (§ Label 28), or a range that breaks the rule above or leaves the region |
+| 4 | `INVALID_ARGUMENT` | Unknown badge, no region holds `va`, the region is an attachment (§ Label 28) or one an `UNREGISTER_REGION` has marked (§ Label 9), or a range that breaks the rule above or leaves the region |
 | 5 | `UNAUTHORIZED` | The badge is a node handle |
 
 ### Label 21: `MAKE_RESIDENT`

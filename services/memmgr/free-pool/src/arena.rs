@@ -17,13 +17,14 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use syscall_abi::PAGE_SIZE;
+use syscall_abi::{MAP_EXECUTABLE, MAP_READ, MAP_WRITABLE, PAGE_SIZE};
 
+use crate::aa::AaNode;
 use crate::budget::{BudgetCells, BudgetNode, Count, Reclaim};
 use crate::chunk::{ChunkEntry, DIR_FANOUT};
 use crate::pool::PooledRun;
 use crate::pressure::PressureBits;
-use crate::{DemandRegion, FreeRun};
+use crate::{DemandRegion, Evict, FreeRun};
 
 /// Arena slot index. `u64` so the index never bounds the arena before the
 /// address space does.
@@ -78,9 +79,9 @@ impl Default for FrameDesc
 /// a record's ids start at 1.
 pub const NO_REGION_ID: u64 = 0;
 
-/// One tracked process: its badge, the heads of its frame and region lists,
-/// the slot of the caps memmgr holds for it, and the budget node its frames
-/// are charged to. The frame list holds every frame memmgr accounts to the
+/// One tracked process: its badge, the head of its frame list, the root of its
+/// region tree, the slot of the caps memmgr holds for it, and the budget node
+/// its frames are charged to. The frame list holds every frame memmgr accounts to the
 /// process outside its demand regions (grants, page-table donations, a
 /// bootstrap arena); a run backing a demand region lives in that region's
 /// chunk table. The record's own slot `next` link chains it in its
@@ -90,7 +91,9 @@ pub struct ProcessRecord
 {
     pub badge: u64,
     pub frame_head: NodeIdx,
-    pub region_head: NodeIdx,
+    /// The root of the record's region tree ([`RegionNode`]), [`NODE_NULL`]
+    /// for none.
+    pub region_root: NodeIdx,
     /// The [`Node::Caps`] slot made with the record and freed with it.
     pub caps: NodeIdx,
     /// The region id the record's next grant takes, a per-process sequence
@@ -288,17 +291,156 @@ pub struct DeferredRun
     pub budget: NodeIdx,
 }
 
-/// One registered demand region on its process's region list: the region, the
-/// root of its chunk table ([`crate::chunk`]), [`NODE_NULL`] while no chunk of
-/// it has an entry, and, for a committed region, the slot of its commitment.
+/// One registered demand region, a node of its process's region tree
+/// ([`crate::aa`], keyed by base address; [`ProcessRecord::region_root`]): the
+/// region ([`RegionNode::region`]), the root of its chunk table
+/// ([`crate::chunk`]), [`NODE_NULL`] while no chunk of it has an entry, for a
+/// committed region the slot of its commitment, and its left child in the
+/// tree, its right child being the slot's `next` link. The region's protection,
+/// its eviction class and the node's level share one word, so the node keeps
+/// the slot size with its tree links.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RegionNode
 {
-    pub region: DemandRegion,
+    va_base: u64,
+    len: u64,
+    /// The region's `prot` in the bits of [`REGION_PROT_MASK`],
+    /// [`REGION_NO_EVICT`] for [`Evict::Never`], and the node's level in the
+    /// region tree from [`REGION_LEVEL_SHIFT`].
+    attrs: u64,
     pub table: NodeIdx,
     /// The [`Node::Commit`] slot made with a committed region and freed with
     /// it; [`NODE_NULL`] for an uncommitted region.
     pub commit: NodeIdx,
+    left: NodeIdx,
+}
+
+/// The bits of a region node's attribute word that hold its protection: every
+/// `MAP_*` bit a region takes lies in them.
+const REGION_PROT_MASK: u64 = 0xFFFF_FFFF;
+
+/// The bit of a region node's attribute word set for [`Evict::Never`].
+const REGION_NO_EVICT: u64 = 1 << 32;
+
+/// The bit of a region node's attribute word at which its level in the region
+/// tree starts: a level is at most 65, for the at most `2^64` nodes a tree can
+/// hold, which the 8 bits above fit.
+const REGION_LEVEL_SHIFT: u32 = 56;
+
+// Every protection bit a region takes, and the eviction bit, lie below the
+// level.
+const _: () = assert!(
+    (MAP_READ | MAP_WRITABLE | MAP_EXECUTABLE) & !REGION_PROT_MASK == 0
+        && REGION_NO_EVICT < 1 << REGION_LEVEL_SHIFT
+);
+
+impl RegionNode
+{
+    /// A node of `region` with chunk-table root `table` and commitment slot
+    /// `commit`, in no tree.
+    #[must_use]
+    pub const fn new(region: DemandRegion, table: NodeIdx, commit: NodeIdx) -> Self
+    {
+        let mut node = Self {
+            va_base: 0,
+            len: 0,
+            attrs: 0,
+            table,
+            commit,
+            left: NODE_NULL,
+        };
+        node.set_region(region);
+        node
+    }
+
+    /// The region.
+    #[must_use]
+    pub const fn region(&self) -> DemandRegion
+    {
+        DemandRegion {
+            va_base: self.va_base,
+            len: self.len,
+            prot: self.attrs & REGION_PROT_MASK,
+            evict: if self.attrs & REGION_NO_EVICT == 0
+            {
+                Evict::Allowed
+            }
+            else
+            {
+                Evict::Never
+            },
+        }
+    }
+
+    /// Set the region's length, keeping its base, which is its key in the
+    /// region tree.
+    pub const fn set_len(&mut self, len: u64)
+    {
+        self.len = len;
+    }
+
+    /// Set the region, before the node is in a tree.
+    const fn set_region(&mut self, region: DemandRegion)
+    {
+        debug_assert!(region.prot & !REGION_PROT_MASK == 0);
+        let evict = match region.evict
+        {
+            Evict::Allowed => 0,
+            Evict::Never => REGION_NO_EVICT,
+        };
+        self.va_base = region.va_base;
+        self.len = region.len;
+        self.attrs = (region.prot & REGION_PROT_MASK)
+            | evict
+            | (self.attrs & !(REGION_PROT_MASK | REGION_NO_EVICT));
+    }
+}
+
+impl AaNode for RegionNode
+{
+    fn of(node: &Node) -> Option<Self>
+    {
+        if let Node::Region(r) = node
+        {
+            Some(*r)
+        }
+        else
+        {
+            None
+        }
+    }
+
+    fn into_node(self) -> Node
+    {
+        Node::Region(self)
+    }
+
+    fn key(&self) -> u64
+    {
+        self.va_base
+    }
+
+    fn level(&self) -> u64
+    {
+        self.attrs.wrapping_shr(REGION_LEVEL_SHIFT)
+    }
+
+    fn set_level(&mut self, level: u64)
+    {
+        let below = (1u64 << REGION_LEVEL_SHIFT).wrapping_sub(1);
+        self.attrs = (self.attrs & below) | level.wrapping_shl(REGION_LEVEL_SHIFT);
+    }
+
+    fn children(&self, next: NodeIdx) -> (NodeIdx, NodeIdx)
+    {
+        (self.left, next)
+    }
+
+    fn set_children(&mut self, left: NodeIdx, right: NodeIdx, _next: NodeIdx) -> NodeIdx
+    {
+        self.left = left;
+        right
+    }
 }
 
 /// The state of a committed region's commitment ([`crate::commit`]): what

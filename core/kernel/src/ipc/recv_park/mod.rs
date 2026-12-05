@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (C) 2026 George Kottler <mail@kottlerg.com>
 
-// core/kernel/src/ipc/recv_park.rs
+// core/kernel/src/ipc/recv_park/mod.rs
 
 //! The endpoint receive queue ([`RecvQueue`]) and the per-CPU parked-receiver
 //! table ([`RecvParkTable`]) through which a call prefers a receiver parked on
@@ -39,7 +39,10 @@
 //! store fails and changes nothing. Either way the slot names the new
 //! receiver.
 
-use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{
+    AtomicPtr, AtomicU64,
+    Ordering::{AcqRel, Acquire, Relaxed, SeqCst},
+};
 
 use super::WaitQueue;
 use crate::sched::thread::ThreadControlBlock;
@@ -90,6 +93,132 @@ impl RecvParkSlot
             receiver: AtomicPtr::new(core::ptr::null_mut()),
             stamp: AtomicU64::new(0),
         }
+    }
+
+    /// Publish a record: `receiver`, parked on `queue`, under the owning
+    /// CPU's fresh `stamp`. The queue and receiver words go first, the stamp
+    /// last, so a reader whose load of the stamp sees `stamp` sees this
+    /// record's words. `SeqCst`: the store is one of the rendezvous accesses
+    /// whose single total order keeps a receiver that publishes and then reads
+    /// the endpoint's `send_nonempty` from missing a caller that sets it and
+    /// then scans the slots ([`Self::scan`]).
+    ///
+    /// The caller is the owning CPU, with interrupts off; the slot is empty or
+    /// in the caller's own transit ([`PARK_TRANSIT`]), so no other CPU
+    /// writes it meanwhile: a claim needs a live stamp.
+    fn publish(&self, queue: *mut RecvQueue, receiver: *mut ThreadControlBlock, stamp: u64)
+    {
+        debug_assert!(
+            stamp != 0 && stamp & PARK_TRANSIT == 0,
+            "RecvParkSlot::publish: a record's stamp is live"
+        );
+        debug_assert!(
+            {
+                let held = self.stamp.load(Relaxed);
+                held == 0 || held & PARK_TRANSIT != 0
+            },
+            "RecvParkSlot::publish: the slot is empty or in the owner's transit"
+        );
+        self.queue.store(queue, Relaxed);
+        self.receiver.store(receiver, Relaxed);
+        self.stamp.store(stamp, SeqCst);
+    }
+
+    /// The slot's record as one read: its stamp with Acquire, then its queue
+    /// and receiver words. The words are those of the record the stamp names
+    /// only while the stamp stays: a reader acts on them only through a
+    /// [`Self::claim`] or [`Self::begin_transit`] of the stamp it read, which
+    /// fails once the stamp has moved, and never dereferences the receiver
+    /// before such a claim succeeds.
+    fn read(&self) -> ParkRecord
+    {
+        let stamp = self.stamp.load(Acquire);
+        ParkRecord {
+            stamp,
+            queue: self.queue.load(Relaxed),
+            receiver: self.receiver.load(Relaxed),
+        }
+    }
+
+    /// [`Self::read`] for a scan of the slots by another CPU's caller or
+    /// drain, after it published `send_nonempty` or the endpoint's lost
+    /// receiver: the stamp load is `SeqCst`, the other side of the rendezvous
+    /// that [`Self::publish`] states.
+    fn scan(&self) -> ParkRecord
+    {
+        let stamp = self.stamp.load(SeqCst);
+        ParkRecord {
+            stamp,
+            queue: self.queue.load(Relaxed),
+            receiver: self.receiver.load(Relaxed),
+        }
+    }
+
+    /// Claim the live record `stamp`: empty the slot if it still holds that
+    /// record. The winner owns the receiver's park episode; a loser changes
+    /// nothing. `AcqRel`: the winner sees the record's words, and the owner's
+    /// next publish into the emptied slot, made after its Acquire read of the
+    /// empty stamp, follows every read the winner made of the old words.
+    fn claim(&self, stamp: u64) -> bool
+    {
+        stamp != 0
+            && stamp & PARK_TRANSIT == 0
+            && self
+                .stamp
+                .compare_exchange(stamp, 0, AcqRel, Acquire)
+                .is_ok()
+    }
+
+    /// Put the live record `stamp` in transit, if the slot still holds it:
+    /// the owning CPU's eviction of a receiver of another endpoint, which it
+    /// then links on that endpoint's receive queue and ends by publishing its
+    /// own record over the slot. No claim takes a record in transit.
+    ///
+    /// The caller is the owning CPU, with interrupts off.
+    fn begin_transit(&self, stamp: u64) -> bool
+    {
+        stamp != 0
+            && stamp & PARK_TRANSIT == 0
+            && self
+                .stamp
+                .compare_exchange(stamp, stamp | PARK_TRANSIT, AcqRel, Acquire)
+                .is_ok()
+    }
+}
+
+/// The bit of a slot's stamp word set while the owning CPU moves the receiver
+/// it records to that receiver's endpoint queue (an eviction): the record is
+/// in transit, no claim takes it, and a path that meets it waits for the
+/// transit to end before it looks again (core/kernel/docs/ipc-internals.md
+/// § Wait Queues). A record's own stamp never sets it: a `u64` counting a
+/// CPU's records does not reach it in the system's life.
+const PARK_TRANSIT: u64 = 1 << 63;
+
+/// One read of a slot ([`RecvParkSlot::read`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct ParkRecord
+{
+    /// The stamp word: 0 for an empty slot, a live record's stamp, or that
+    /// stamp with [`PARK_TRANSIT`] set.
+    stamp: u64,
+    /// The queue word as read after the stamp.
+    queue: *mut RecvQueue,
+    /// The receiver word as read after the stamp.
+    receiver: *mut ThreadControlBlock,
+}
+
+impl ParkRecord
+{
+    /// Whether the read found a live record.
+    fn is_live(&self) -> bool
+    {
+        self.stamp != 0 && self.stamp & PARK_TRANSIT == 0
+    }
+
+    /// Whether the read found a record in transit.
+    fn in_transit(&self) -> bool
+    {
+        self.stamp & PARK_TRANSIT != 0
     }
 }
 
@@ -416,6 +545,85 @@ unsafe fn forget_park(tcb: *mut ThreadControlBlock)
     {
         // A failed swap leaves a slot a later park has taken.
         let _ = word.compare_exchange(tcb, core::ptr::null_mut(), Relaxed, Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod model;
+
+#[cfg(kani)]
+mod proofs
+{
+    use core::sync::atomic::Ordering::Relaxed;
+
+    use super::{PARK_TRANSIT, RecvParkSlot};
+
+    /// A slot whose stamp word holds any value, and that value.
+    fn any_slot() -> (RecvParkSlot, u64)
+    {
+        let slot = RecvParkSlot::new();
+        let held: u64 = kani::any();
+        slot.stamp.store(held, Relaxed);
+        (slot, held)
+    }
+
+    /// Whether `stamp` is a live record's.
+    fn live(stamp: u64) -> bool
+    {
+        stamp != 0 && stamp & PARK_TRANSIT == 0
+    }
+
+    /// A claim wins only on the live record it names, and empties the slot;
+    /// every other claim, of an empty slot, of a record in transit, or of a
+    /// stamp the slot no longer holds, changes nothing.
+    #[kani::proof]
+    fn a_claim_empties_only_the_live_record_it_names()
+    {
+        let (slot, held) = any_slot();
+        let stamp: u64 = kani::any();
+        let won = slot.claim(stamp);
+        let after = slot.stamp.load(Relaxed);
+        assert_eq!(won, live(held) && held == stamp);
+        assert_eq!(after, if won { 0 } else { held });
+    }
+
+    /// The same of a transit's start, which leaves the record's stamp with
+    /// the transit bit set, so that no claim then takes it.
+    #[kani::proof]
+    fn a_transit_takes_only_the_live_record_it_names_from_every_claim()
+    {
+        let (slot, held) = any_slot();
+        let stamp: u64 = kani::any();
+        let won = slot.begin_transit(stamp);
+        let after = slot.stamp.load(Relaxed);
+        assert_eq!(won, live(held) && held == stamp);
+        assert_eq!(after, if won { held | PARK_TRANSIT } else { held });
+        let any: u64 = kani::any();
+        assert!(!(won && slot.claim(any)));
+    }
+
+    /// A record published into an empty slot, or over the owner's own
+    /// transit, is read back whole and is claimed by its own stamp alone.
+    #[kani::proof]
+    fn a_published_record_is_claimed_by_its_own_stamp_alone()
+    {
+        let (slot, held) = any_slot();
+        kani::assume(held == 0 || held & PARK_TRANSIT != 0);
+        let stamp: u64 = kani::any();
+        kani::assume(live(stamp));
+        let queue = core::ptr::without_provenance_mut(64);
+        let receiver = core::ptr::without_provenance_mut(128);
+        slot.publish(queue, receiver, stamp);
+        let rec = slot.read();
+        assert!(rec.is_live() && !rec.in_transit());
+        assert_eq!(
+            (rec.stamp, rec.queue, rec.receiver),
+            (stamp, queue, receiver)
+        );
+        let other: u64 = kani::any();
+        kani::assume(other != stamp);
+        assert!(!slot.claim(other));
+        assert!(slot.claim(stamp));
     }
 }
 

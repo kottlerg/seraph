@@ -1794,21 +1794,23 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
                 break;
             };
             taken = taken.saturating_add(1);
-            let link = s.holders;
-            let Node::Holder(hl) = self.arena.get(link).node
+            // The tree is taken whole and nothing else reaches it, so the
+            // rest need not stay balanced ([`aa::pop_first`]).
+            let Some((link, rest)) = aa::pop_first::<HolderLink, _>(&mut self.arena, s.holders)
             else
             {
                 self.released = s.owned_next;
                 self.arena.free(h);
                 continue;
             };
-            if let Some((_, l)) = self
-                .find(hl.badge)
-                .and_then(|rec| self.donation_end_reg(rec))
+            if let Some((hl, _, _)) = aa::read::<HolderLink, _>(&self.arena, link)
+                && let Some((_, l)) = self
+                    .find(hl.badge)
+                    .and_then(|rec| self.donation_end_reg(rec))
             {
                 send(l.cap, l.bits);
             }
-            s.holders = self.arena.get(link).next;
+            s.holders = rest;
             self.arena.set_node(h, Node::Handle(s));
             self.arena.free(link);
         }
@@ -2125,25 +2127,21 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         {
             return false;
         };
-        if let Some((link, _, hl)) = self.holder_link(s.holders, badge)
+        if let Some((link, hl)) = self.holder_link(s.holders, badge)
         {
-            self.arena.set_node(
-                link,
-                Node::Holder(HolderLink {
-                    frames: hl.frames.saturating_add(1),
-                    ..hl
-                }),
-            );
+            let frames = hl.frames.saturating_add(1);
+            self.arena
+                .set_node(link, Node::Holder(hl.with_frames(frames)));
             return true;
         }
         let Some(link) = self
             .arena
-            .alloc(Node::Holder(HolderLink { badge, frames: 1 }), s.holders)
+            .alloc(Node::Holder(HolderLink::new(badge, 1)), NODE_NULL)
         else
         {
             return false;
         };
-        s.holders = link;
+        s.holders = aa::insert::<HolderLink, _>(&mut self.arena, s.holders, link);
         self.arena.set_node(h, Node::Handle(s));
         true
     }
@@ -2163,51 +2161,29 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         {
             return;
         };
-        let Some((link, prev, hl)) = self.holder_link(s.holders, badge)
+        let Some((link, hl)) = self.holder_link(s.holders, badge)
         else
         {
             return;
         };
         if hl.frames > 1
         {
-            self.arena.set_node(
-                link,
-                Node::Holder(HolderLink {
-                    frames: hl.frames.saturating_sub(1),
-                    ..hl
-                }),
-            );
+            let frames = hl.frames.saturating_sub(1);
+            self.arena
+                .set_node(link, Node::Holder(hl.with_frames(frames)));
             return;
         }
-        let next = self.arena.get(link).next;
-        if prev == NODE_NULL
-        {
-            s.holders = next;
-            self.arena.set_node(h, Node::Handle(s));
-        }
-        else
-        {
-            self.arena.set_next(prev, next);
-        }
+        s.holders = aa::remove::<HolderLink, _>(&mut self.arena, s.holders, link);
+        self.arena.set_node(h, Node::Handle(s));
         self.arena.free(link);
     }
 
-    /// The link of the process `badge` on the holder list headed by `head`,
-    /// with its slot and its predecessor's, [`NODE_NULL`] for the head.
-    fn holder_link(&self, head: NodeIdx, badge: u64) -> Option<(NodeIdx, NodeIdx, HolderLink)>
+    /// The link of the process `badge` in the holder tree rooted at `root`,
+    /// with its slot: one descent of the tree.
+    fn holder_link(&self, root: NodeIdx, badge: u64) -> Option<(NodeIdx, HolderLink)>
     {
-        let mut prev = NODE_NULL;
-        let mut cur = head;
-        while let Node::Holder(hl) = self.arena.get(cur).node
-        {
-            if hl.badge == badge
-            {
-                return Some((cur, prev, hl));
-            }
-            prev = cur;
-            cur = self.arena.get(cur).next;
-        }
-        None
+        let link = aa::find::<HolderLink, _>(&self.arena, root, badge)?;
+        aa::read::<HolderLink, _>(&self.arena, link).map(|(hl, _, _)| (link, hl))
     }
 
     /// Set the max of the budget node `node` to `max`, clamped to its
@@ -13199,15 +13175,87 @@ mod tests
         assert_eq!(l.arena.free_count(), free);
     }
 
+    /// Under grants and releases by many holders in any order, the holder
+    /// tree holds one link per holder with frames, in badge order, with its
+    /// count; once the state is dropped, the retire step sends each holder
+    /// that registered one its donation-end Notification and frees every
+    /// link.
+    #[test]
+    fn the_holder_tree_counts_each_holder_and_retires_whole()
+    {
+        let mut l = ledger_with_arena_pages(3);
+        let owner = l.insert_process(1, spec_max(64)).unwrap();
+        let parent = l.record(owner).unwrap().budget;
+        let h = l
+            .create_sub_node(owner, parent, 64, KEY_A, Membership::Outside)
+            .unwrap();
+        let node = l.handle(h).unwrap().node;
+        for badge in 10..30
+        {
+            let rec = l.insert_process(badge, NodeSpec::TOP).unwrap();
+            if badge % 3 == 0
+            {
+                l.set_donation_end(rec, 100 + badge, 1).unwrap();
+            }
+        }
+        let free = l.arena.free_count();
+        let mut model = std::collections::BTreeMap::<u64, u64>::new();
+        let mut seed: u64 = 0x94D0_49BB_1331_11EB;
+        for _ in 0..600
+        {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let badge = 10 + seed % 20;
+            if (seed >> 8) % 2 == 0
+            {
+                assert!(l.note_holder(node, badge));
+                *model.entry(badge).or_default() += 1;
+            }
+            else
+            {
+                l.drop_holder_frame(node, badge);
+                if let Some(n) = model.get_mut(&badge)
+                {
+                    *n -= 1;
+                    if *n == 0
+                    {
+                        let _ = model.remove(&badge);
+                    }
+                }
+            }
+            let want: Vec<(u64, u64)> = model.iter().map(|(&b, &n)| (b, n)).collect();
+            assert_eq!(holders(&l, h), want);
+        }
+        let used = u64::try_from(model.len()).unwrap();
+        assert_eq!(l.arena.free_count(), free - used);
+        let want_sent: Vec<u64> = model
+            .keys()
+            .filter(|&&b| b % 3 == 0)
+            .map(|&b| 100 + b)
+            .collect();
+        assert_eq!(l.drop_handle(h), Some(0));
+        let mut sent = Vec::new();
+        while l.retire_released(1, |cap, _| sent.push(cap)) > 0
+        {}
+        sent.sort_unstable();
+        assert_eq!(sent, want_sent);
+        // The links and the state are freed, and the node, which nothing
+        // charges.
+        assert_eq!(l.arena.free_count(), free + 1 + budget::NODE_SLOTS);
+    }
+
     /// The holder links of the handle state `h`, as (badge, frames).
     fn holders(l: &Ledger<VecStore, VecWords>, h: NodeIdx) -> Vec<(u64, u64)>
     {
         let mut out = Vec::new();
-        let mut cur = l.handle(h).unwrap().holders;
-        while let Node::Holder(hl) = l.arena.get(cur).node
+        let root = l.handle(h).unwrap().holders;
+        let mut cur = aa::first::<HolderLink, _>(&l.arena, root);
+        while let Some(link) = cur
         {
+            let (hl, _, _) = aa::read::<HolderLink, _>(&l.arena, link).unwrap();
             out.push((hl.badge, hl.frames));
-            cur = l.arena.get(cur).next;
+            cur = aa::after::<HolderLink, _>(&l.arena, root, link);
         }
         out
     }

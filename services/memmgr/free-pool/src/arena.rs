@@ -241,31 +241,107 @@ pub struct NodeHandle
     /// or of the dropped states waiting for their holders' sends
     /// ([`crate::Ledger::retire_released`]).
     pub owned_next: NodeIdx,
-    /// The first [`Node::Holder`] slot of the processes holding grants
-    /// charged to the node, chained through the slots' `next` links;
-    /// [`NODE_NULL`] for none. The links go with the state, each once its
-    /// holder is sent its donation-end Notification
-    /// ([`crate::Ledger::retire_released`]).
+    /// The root [`Node::Holder`] slot of the tree of the processes holding
+    /// grants charged to the node, by badge ([`HolderLink`]); [`NODE_NULL`]
+    /// for none. The links go with the state, each once its holder is sent
+    /// its donation-end Notification ([`crate::Ledger::retire_released`]).
     pub holders: NodeIdx,
 }
 
 /// One process holding grants charged to a node through its handle state
-/// ([`crate::Ledger::push_grant`]): a slot of its own on the state's
-/// [`NodeHandle::holders`] list, made with the process's first such grant and
-/// freed with its last, or after the state is dropped.
+/// ([`crate::Ledger::push_grant`]): a slot of its own, a node of the state's
+/// holder tree ([`NodeHandle::holders`]), an AA tree keyed by the holder's
+/// badge ([`crate::aa`]) whose left child and level are here and whose right
+/// child is the slot's `next` link, so a grant and a release find their
+/// holder's link in O(log h) of the state's h holders. Made with the
+/// process's first such grant and freed with its last, or after the state is
+/// dropped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HolderLink
 {
-    /// The memmgr badge of the holding process.
+    /// The memmgr badge of the holding process, the tree's key.
     pub badge: u64,
     /// The frames charged to the node the process holds.
     pub frames: u64,
+    /// The left child, [`NODE_NULL`] for none.
+    left: NodeIdx,
+    /// The node's level in the tree.
+    level: u64,
+}
+
+impl HolderLink
+{
+    /// A link for the process `badge` holding `frames` frames, in no tree
+    /// yet.
+    #[must_use]
+    pub const fn new(badge: u64, frames: u64) -> Self
+    {
+        Self {
+            badge,
+            frames,
+            left: NODE_NULL,
+            level: 0,
+        }
+    }
+
+    /// The same link, in the same place in its tree, holding `frames`.
+    #[must_use]
+    pub const fn with_frames(self, frames: u64) -> Self
+    {
+        Self { frames, ..self }
+    }
+}
+
+impl AaNode for HolderLink
+{
+    fn of(node: &Node) -> Option<Self>
+    {
+        if let Node::Holder(h) = node
+        {
+            Some(*h)
+        }
+        else
+        {
+            None
+        }
+    }
+
+    fn into_node(self) -> Node
+    {
+        Node::Holder(self)
+    }
+
+    fn key(&self) -> u64
+    {
+        self.badge
+    }
+
+    fn level(&self) -> u64
+    {
+        self.level
+    }
+
+    fn set_level(&mut self, level: u64)
+    {
+        self.level = level;
+    }
+
+    fn children(&self, next: NodeIdx) -> (NodeIdx, NodeIdx)
+    {
+        (self.left, next)
+    }
+
+    fn set_children(&mut self, left: NodeIdx, right: NodeIdx, _next: NodeIdx) -> NodeIdx
+    {
+        self.left = left;
+        right
+    }
 }
 
 /// One process's node of the record tree, the ledger's index of its records
 /// in badge order (`services/memmgr/docs/memory-pool.md` § Per-Process
-/// Tracking): a slot of its own, made with the record and freed with it,
-/// holding the record's badge, the record's slot, and its left child and level
+/// Tracking): a slot of its own, made with the record and freed when its
+/// teardown begins, holding the record's badge, the record's slot, and its left child and level
 /// in the tree ([`crate::aa`]), its right child being the slot's `next` link.
 /// The clock and the pressure pass walk the tree from a badge, so a record
 /// that goes between two of their steps leaves no cursor dangling.

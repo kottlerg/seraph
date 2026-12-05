@@ -96,8 +96,9 @@ const SWEEP_INTERVAL_US: u64 = 10_000;
 
 /// Milliseconds the main receive thread waits for a message while memmgr
 /// reclaims or a job is in flight, and any receive thread while its own turn
-/// left the retire step work, so completions drain, slices run and
-/// retirement goes on when no message arrives.
+/// left the retire step work or a pressure pass running, so completions
+/// drain, slices run, retirement goes on and the pass goes on when no message
+/// arrives.
 pub(crate) const RECLAIM_WAIT_MS: u64 = 2;
 
 /// Bytes of the worker's stack, in memmgr's image.

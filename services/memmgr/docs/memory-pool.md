@@ -859,12 +859,13 @@ one receive's return to the next receive, in this order:
    for a fault, a `MAKE_RESIDENT` or a `SWAP_RESTORE`, for its runs' fill and map (§ Eviction,
    States), and a `SWAP_RESTORE` for its move to the chunk's process's stripe and its open of the
    slot's bytes (§ Disk tier, Read-back).
-2. **Retire.** The memory object the request queued, one at most, retires whole: memmgr's view of
-   it is unmapped, its span given back and its frames retired (§ Memory objects, Release), at most
-   `SEAL_OBJECT_MAX_GRANTS` (63) of them, so no later request finds them charged. Then one batch of
-   at most `TEARDOWN_STEPS` (64) holders of node handle states dropped with holders are each sent
-   their donation-end Notification and their link freed (§ Distribution policy, Charged grants).
-   What is left waits for the next turn.
+2. **Retire.** The memory object the request queued, one at most, retires whole before the reply,
+   with G held from the request's handling on: memmgr's view of it is unmapped, its span given back
+   and its frames retired (§ Memory objects, Release), at most `SEAL_OBJECT_MAX_GRANTS` (63) of
+   them, so no later request finds them charged; an object a reply's undo queues retires right after
+   the undo the same way. Then, after the reply, one batch of at most `TEARDOWN_STEPS` (64) holders
+   of node handle states dropped with holders are each sent their donation-end Notification and
+   their link freed (§ Distribution policy, Charged grants). What is left waits for the next turn.
 3. **Eviction.** The compression jobs the worker marked done are drained, and a slice of the clock
    runs when one is due (§ Eviction).
 4. **Pressure signal.** The level and the draw room are recomputed, and every registrant signalled
@@ -898,8 +899,10 @@ failed selection rechecks the deferred list at most once per section (§ Reclama
 
 **Work in front of a reply.** Each of steps 2 to 6 first checks whether it has work to do, and a
 step that has sends the reply alone (`SYS_IPC_REPLY`) before doing it, with G released for the send
-and taken again after it, so no RT caller waits for a freed object's teardown, a drain, a clock
-slice, a donation or a broadcast. A fair caller is passed onto this thread's CPU
+and taken again after it, so no RT caller waits for a holder's donation-end send, a drain, a clock
+slice, a donation or a broadcast. The one exception is step 2's retirement of the object the
+request queued, bounded by its runs, which goes before the reply so that its frames are back when
+the caller hears it. A fair caller is passed onto this thread's CPU
 ([scheduler.md](../../../core/kernel/docs/scheduler.md) § Thread Assignment): it runs when the
 thread parks, or sooner on an idle CPU that pulls it within the idle pull's bound (§ Load Balancing
 of the same document), which a reply sent after the work would not let it do. The send makes no

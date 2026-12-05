@@ -6202,40 +6202,50 @@ fn unseal(l: &mut MemLedger, rec: NodeIdx, obj: NodeIdx)
     let _ = l.unseal_object(rec, obj, FRAME_VA_UNMAPPED);
 }
 
-/// The retire step of a turn's tail, after the request's handler: the work a
-/// request left behind that no reply waits on. Each memory object nothing
-/// names any more retires whole, in the turn that queued it: memmgr's own view
-/// of its frames is unmapped and its span given back ([`drop_object_view`]),
-/// so no mapping of memmgr's keeps a frame from the quiescence check, then
-/// each frame goes to the pool, or the deferred list ([`quiescent`];
+/// Retire whole each memory object nothing names any more
+/// (`free_pool::Ledger::take_retiring`): unmap memmgr's own view of its
+/// frames and give its span back ([`drop_object_view`]), so no mapping of
+/// memmgr's keeps a frame from the quiescence check, then send each frame to
+/// the pool, or the deferred list ([`quiescent`];
 /// `free_pool::Ledger::retire_drained`). An object holds at most
-/// `SEAL_OBJECT_MAX_GRANTS` runs, and a turn queues at most one: a request
-/// drops the last name of one object at most, and a teardown's batch ends
-/// at the step that queues one (`free_pool::Ledger::teardown`). One place
-/// retires every object, so no path that drops an object's last name
-/// (`OBJECT_RELEASE`, a sealer's death, the last attachment's unregistering
-/// or its process's death) leaves the view behind, and no request after the
-/// one that dropped it finds its frames still charged. Then one batch of at
-/// most [`TEARDOWN_STEPS`] node handle states dropped with holders sends a
-/// holder its donation-end Notification and frees its link, a step each
-/// (`free_pool::Ledger::retire_released`); what is left waits for the next
-/// turn, and the receive of the thread that left it is bounded ([`serve`]),
-/// so it goes on with no request arriving.
-fn retire_step(held: &mut Held, answer: &mut Answer)
+/// `SEAL_OBJECT_MAX_GRANTS` runs, and a turn queues one at most: a request
+/// drops the last name of one object at most, and a teardown's batch ends at
+/// the step that queues one (`free_pool::Ledger::teardown`). Run with G held
+/// from the request's handling on, before the reply is sent, and again after
+/// a reply's undo, so no request after the one that dropped an object's last
+/// name finds its frames still charged.
+fn retire_objects(l: &mut MemLedger)
 {
-    if !held.retire_due()
-    {
-        return;
-    }
-    answer.flush(held);
-    let l: &mut MemLedger = held;
     while let Some((obj, own_va, pages)) = l.take_retiring()
     {
         let _ = drop_object_view(l, own_va, pages);
         l.drain_object(obj);
     }
     let _ = l.retire_drained(OBJECT_WHOLE, run_windows, quiescent);
-    let _ = l.retire_released(TEARDOWN_STEPS, |cap, bits| {
+}
+
+/// The retire step of a turn's tail, after the request's handler. The memory
+/// object the request queued retires whole, before the reply
+/// ([`retire_objects`]); one place retires every object, so no path that
+/// drops an object's last name (`OBJECT_RELEASE`, a sealer's death, the last
+/// attachment's unregistering or its process's death) leaves the view
+/// behind. Then, after the reply, one batch of at most [`TEARDOWN_STEPS`]
+/// holders of node handle states dropped with holders are each sent their
+/// donation-end Notification and their link freed
+/// (`free_pool::Ledger::retire_released`); what is left waits for the next
+/// turn, and the receive of the thread that left it is bounded ([`serve`]),
+/// so it goes on with no request arriving.
+fn retire_step(held: &mut Held, answer: &mut Answer)
+{
+    retire_objects(held);
+    if !held.retire_due()
+    {
+        return;
+    }
+    answer.flush(held);
+    // An undo the reply ran may have queued an object.
+    retire_objects(held);
+    let _ = held.retire_released(TEARDOWN_STEPS, |cap, bits| {
         let _ = syscall::notification_send(cap, bits);
     });
 }
@@ -6789,6 +6799,8 @@ impl Answer
             if self.undo.is_some() || self.named.is_some()
             {
                 self.flush(&mut held);
+                // An undo the reply ran may have queued an object.
+                retire_objects(&mut held);
             }
             signal_limits(&mut held);
             // G before the stripe: the reverse of the order they are taken in.

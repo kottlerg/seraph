@@ -865,7 +865,7 @@ return to the pool, its object's frames stay with the object, and its
 commitment is released.
 
 **Reply (success):** `label` 0, `data[0]` the region's length left: 0 once the region is
-removed, otherwise the base of the span the next call takes.
+removed, otherwise the length the region keeps, the top of the span the next call takes.
 
 **Error codes:**
 

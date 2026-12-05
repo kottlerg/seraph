@@ -9,7 +9,7 @@
 //! Each receive thread, one per CPU, has a cache node ([`Node::Cache`]) on
 //! the free pool's chain of them. Its runs are [`Node::Run`] slots of exactly
 //! [`DEMAND_CHUNK_PAGES`] pages, in ascending physical order, in neither the
-//! pool's address tree nor its class lists, so a demand fault that backs a
+//! pool's address tree nor its size tree, so a demand fault that backs a
 //! whole chunk takes the cache's first run without a selection or a split. A cached run is free: it is
 //! owned, mapped nowhere and charged to no budget node, and
 //! [`FreePool::free_pages`] counts it, from the refill that takes it off the

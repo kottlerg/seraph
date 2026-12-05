@@ -40,6 +40,19 @@
 //!   so it kills a receive thread other than the main one: its boot has at
 //!   least 2 CPUs, and the shell runs the program again until such a stop.
 //!
+//! Two causes wedge memmgr instead of killing it: QEMU's gdbstub stops a
+//! memmgr thread in `memmgr::admit`, which runs under memmgr's ledger lock, as
+//! for memmgr's kill, but takes any memmgr thread's stop, the main one's
+//! included, so a boot of 1 CPU has one. `memmgr-loop` writes a jump to itself
+//! at the stopped program counter, so the thread runs in place for ever holding
+//! the lock; `memmgr-deadlock` draws a ticket of the lock's exclusive side that
+//! no thread holds, so every later exclusive taker spins for ever, in the
+//! lock's own code. memmgr stays alive and serves nothing until the kernel's
+//! run limit on its threads ends one (`services/memmgr/src/main.rs`,
+//! `RUN_LIMIT_TICKS`), whose end is its death; such a boot passes only when the
+//! power-off comes no sooner than [`WEDGE_FLOOR`] after the wedge, so an
+//! immediate fault does not pass for the run limit.
+//!
 //! A boot passes when, after the kill, QEMU's `SHUTDOWN` event gives reason
 //! `guest-shutdown` and QEMU exits on its own. One boot per target; the
 //! stub's recipe is always removed again and the disk images repacked in the
@@ -184,6 +197,8 @@ const RECONCILED_MARKER: &str = "service(s) after reconciliation";
 pub(super) enum Target
 {
     Memmgr,
+    MemmgrLoop,
+    MemmgrDeadlock,
     Procmgr,
     ProcmgrReaper,
     Svcmgr,
@@ -206,7 +221,99 @@ struct Breakpoint
     function: &'static str,
     /// The stops in the function that are the kill's.
     take: breakpoint_kill::Take,
+    /// What is done to the thread stopped.
+    deed: Deed,
 }
+
+/// What a hardware route does to the thread it stops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Deed
+{
+    /// Kill it ([`breakpoint_kill::Act::Kill`]).
+    Kill,
+    /// Wedge it in a loop with no exit ([`breakpoint_kill::Act::Spin`]).
+    Spin,
+    /// Draw a ticket no taker holds from the ticket lock at the start of the
+    /// static of this demangled path in the binary
+    /// ([`breakpoint_kill::Act::DrawTicket`]).
+    DrawTicket(&'static str),
+}
+
+impl Deed
+{
+    /// The action on the stopped CPU; `lock` is the run-time address of a
+    /// `DrawTicket`'s lock.
+    fn act(self, lock: Option<u64>) -> Result<breakpoint_kill::Act>
+    {
+        Ok(match (self, lock)
+        {
+            (Self::Kill, _) => breakpoint_kill::Act::Kill,
+            (Self::Spin, _) => breakpoint_kill::Act::Spin,
+            (Self::DrawTicket(_), Some(at)) => breakpoint_kill::Act::DrawTicket { at },
+            (Self::DrawTicket(path), None) => bail!("{path} was not resolved"),
+        })
+    }
+
+    /// The progress line once it is done to CPU `cpu` stopped at `pc`.
+    fn done(self, cpu: u64, pc: u64) -> String
+    {
+        match self
+        {
+            Self::Kill => format!("core-death test: moved CPU {cpu} at {pc:#x} to 0"),
+            Self::Spin => format!("core-death test: wedged CPU {cpu} in a loop at {pc:#x}"),
+            Self::DrawTicket(path) => format!(
+                "core-death test: drew a ticket of {path} that no thread holds, CPU {cpu} at {pc:#x}"
+            ),
+        }
+    }
+}
+
+impl Route
+{
+    /// The least time from the kill or the wedge to the power-off that
+    /// passes: [`WEDGE_FLOOR`] for a wedge, none for a kill.
+    fn floor(self) -> Duration
+    {
+        match self
+        {
+            Route::Hardware(Breakpoint {
+                deed: Deed::Spin | Deed::DrawTicket(_),
+                ..
+            }) => WEDGE_FLOOR,
+            Route::Hardware(_) | Route::Stub(..) => Duration::ZERO,
+        }
+    }
+}
+
+/// The link address of the lock a `DrawTicket` route draws a ticket of, read
+/// from its binary's symbols; `None` for any other route.
+fn ticket_lock(ctx: &Context, route: Route) -> Result<Option<u64>>
+{
+    match route
+    {
+        Route::Hardware(Breakpoint {
+            binary,
+            deed: Deed::DrawTicket(path),
+            ..
+        }) => breakpoint_kill::resolve_installed_static(ctx, binary, path).map(Some),
+        Route::Hardware(_) | Route::Stub(..) => Ok(None),
+    }
+}
+
+/// memmgr's ledger lock, whose exclusive side's ticket dispenser lies at its
+/// address (`services/memmgr/free-pool/src/lock.rs`, `TicketLock`). Kept in
+/// sync with `services/memmgr/src/main.rs`.
+const MEMMGR_LEDGER_LOCK: &str = "memmgr::LEDGER";
+
+/// memmgr's run limit, `RUN_LIMIT_TICKS` timer ticks of 1 ms. Kept in sync
+/// with `services/memmgr/src/main.rs`.
+const MEMMGR_RUN_LIMIT: Duration = Duration::from_secs(5);
+
+/// The least time from a wedge of memmgr to the power-off that shows the run
+/// limit ended it: the limit, less a second for what the wedged thread had
+/// already counted since its last blocking syscall and for the guest's clock
+/// running apart from the host's.
+const WEDGE_FLOOR: Duration = MEMMGR_RUN_LIMIT.saturating_sub(Duration::from_secs(1));
 
 /// memmgr's receive-thread zone, `[THREAD_ZONE_VA, THREAD_ZONE_END)` in
 /// memmgr's address space, which holds the stacks of its receive threads
@@ -240,6 +347,24 @@ fn route(target: Target) -> Route
             bias_line: MEMMGR_BIAS,
             function: "memmgr::admit",
             take: MEMMGR_RECEIVE_STACKS,
+            deed: Deed::Kill,
+        }),
+        // Any memmgr thread in the admission, with the ledger lock held: the
+        // wedge needs no particular thread, and a boot of 1 CPU has the main
+        // one alone.
+        Target::MemmgrLoop => Route::Hardware(Breakpoint {
+            binary: "services/memmgr",
+            bias_line: MEMMGR_BIAS,
+            function: "memmgr::admit",
+            take: breakpoint_kill::Take::Any,
+            deed: Deed::Spin,
+        }),
+        Target::MemmgrDeadlock => Route::Hardware(Breakpoint {
+            binary: "services/memmgr",
+            bias_line: MEMMGR_BIAS,
+            function: "memmgr::admit",
+            take: breakpoint_kill::Take::Any,
+            deed: Deed::DrawTicket(MEMMGR_LEDGER_LOCK),
         }),
         // A request worker (the main thread is one), in the spawn's create.
         Target::Procmgr => Route::Hardware(Breakpoint {
@@ -247,6 +372,7 @@ fn route(target: Target) -> Route
             bias_line: PROCMGR_BIAS,
             function: "procmgr::handle_create",
             take: breakpoint_kill::Take::Any,
+            deed: Deed::Kill,
         }),
         // The reaper thread, never the main thread, in the program's reap.
         Target::ProcmgrReaper => Route::Hardware(Breakpoint {
@@ -254,6 +380,7 @@ fn route(target: Target) -> Route
             bias_line: PROCMGR_BIAS,
             function: "procmgr::process::reap_dead",
             take: breakpoint_kill::Take::Any,
+            deed: Deed::Kill,
         }),
         Target::Svcmgr => Route::Stub("svcmgr", KillPoint::Attach, Contact::Attached),
         Target::Devmgr => Route::Stub("devmgr", KillPoint::SystemUp, Contact::Attached),
@@ -299,6 +426,7 @@ fn boot(ctx: &Context, args: &CaseArgs, layout: DiskLayout, route: Route) -> Res
         )?),
         Route::Stub(..) => None,
     };
+    let lock = ticket_lock(ctx, route)?;
     // Declared before the guest, so it is removed after QEMU is reaped.
     let sockets = SocketDir::create()?;
     let qmp_sock = sockets.socket("core-death.qmp")?;
@@ -373,18 +501,16 @@ fn boot(ctx: &Context, args: &CaseArgs, layout: DiskLayout, route: Route) -> Res
                     breakpoint_kill::Take::Any => 1,
                     breakpoint_kill::Take::StackIn { .. } => RETYPES,
                 };
-                let killed = breakpoint_kill::kill_at_breakpoint(
+                let killed = breakpoint_kill::act_at_breakpoint(
                     args.arch,
                     &gdb_sock,
                     bias,
                     &function,
                     bp.take,
+                    bp.deed.act(lock.map(|at| bias.wrapping_add(at)))?,
                     move || type_input(stdin, times),
                 )?;
-                step(&format!(
-                    "core-death test: moved CPU {} at {:#x} to 0",
-                    killed.cpu, killed.pc
-                ));
+                step(&bp.deed.done(killed.cpu, killed.pc));
                 // QEMU's stdin closes here, ending the serial line's input:
                 // the typed bytes are already in the pipe, and nothing is
                 // typed after the kill.
@@ -398,7 +524,7 @@ fn boot(ctx: &Context, args: &CaseArgs, layout: DiskLayout, route: Route) -> Res
         let (reason, shutdown_at) = rx
             .recv_timeout(EXIT_TIMEOUT)
             .context("QMP gave no SHUTDOWN event")?;
-        judge(&reason?, shutdown_at, killed_at, ended_at)
+        judge(&reason?, shutdown_at, killed_at, route.floor(), ended_at)
     });
     let exited = verdict.and_then(|()| guest.wait_exit(EXIT_TIMEOUT));
     let _ = qmp_thread.join();
@@ -468,19 +594,29 @@ fn launch(
 }
 
 /// The verdict on a boot whose `SHUTDOWN` event gave `reason` at
-/// `shutdown_at`, whose kill resumed the target at `killed_at`, and whose
-/// serial stream ended at `ended_at` (`None`: not within the power-off
-/// budget): a power-off after the kill passes.
+/// `shutdown_at`, whose kill or wedge resumed the target at `killed_at`, and
+/// whose serial stream ended at `ended_at` (`None`: not within the power-off
+/// budget): a power-off at least `floor` after the kill passes.
 fn judge(
     reason: &str,
     shutdown_at: Instant,
     killed_at: Instant,
+    floor: Duration,
     ended_at: Option<Instant>,
 ) -> Result<()>
 {
     if shutdown_at < killed_at
     {
         bail!("QEMU shut down before the kill");
+    }
+    let after = shutdown_at.saturating_duration_since(killed_at);
+    if after < floor
+    {
+        bail!(
+            "QEMU shut down {}ms after the wedge, before memmgr's run limit could end it ({}ms at the least)",
+            after.as_millis(),
+            floor.as_millis()
+        );
     }
     if reason != POWER_OFF_REASON
     {
@@ -638,10 +774,24 @@ mod tests
     {
         let killed = Instant::now();
         let later = killed.checked_add(Duration::from_secs(1)).unwrap();
-        judge(POWER_OFF_REASON, later, killed, Some(later)).unwrap();
-        judge("guest-reset", later, killed, Some(later)).unwrap_err();
-        judge(POWER_OFF_REASON, killed, later, Some(later)).unwrap_err();
-        judge(POWER_OFF_REASON, later, killed, None).unwrap_err();
+        let zero = Duration::ZERO;
+        judge(POWER_OFF_REASON, later, killed, zero, Some(later)).unwrap();
+        judge("guest-reset", later, killed, zero, Some(later)).unwrap_err();
+        judge(POWER_OFF_REASON, killed, later, zero, Some(later)).unwrap_err();
+        judge(POWER_OFF_REASON, later, killed, zero, None).unwrap_err();
+    }
+
+    // Defect caught: a wedge whose power-off came at once, from a fault the
+    // wedge itself made rather than from memmgr's run limit, judged a pass.
+    #[test]
+    fn a_wedge_passes_only_once_the_run_limit_could_end_it()
+    {
+        let wedged = Instant::now();
+        let soon = wedged.checked_add(Duration::from_secs(1)).unwrap();
+        let ended = wedged.checked_add(MEMMGR_RUN_LIMIT).unwrap();
+        judge(POWER_OFF_REASON, soon, wedged, WEDGE_FLOOR, Some(soon)).unwrap_err();
+        judge(POWER_OFF_REASON, ended, wedged, WEDGE_FLOOR, Some(ended)).unwrap();
+        assert!(WEDGE_FLOOR > Duration::ZERO && WEDGE_FLOOR < MEMMGR_RUN_LIMIT);
     }
 
     // Defect caught: a target reached by a route that cannot attach to it
@@ -650,7 +800,13 @@ mod tests
     #[test]
     fn init_created_services_are_reached_through_qemu()
     {
-        for target in [Target::Memmgr, Target::Procmgr, Target::ProcmgrReaper]
+        for target in [
+            Target::Memmgr,
+            Target::MemmgrLoop,
+            Target::MemmgrDeadlock,
+            Target::Procmgr,
+            Target::ProcmgrReaper,
+        ]
         {
             assert!(matches!(route(target), Route::Hardware(_)), "{target:?}");
         }
@@ -697,5 +853,24 @@ mod tests
             unreachable!()
         };
         assert_eq!(memmgr.take, MEMMGR_RECEIVE_STACKS);
+        assert_eq!(memmgr.deed, Deed::Kill);
+        // Defect caught: a wedge that kills instead, a deadlock that draws a
+        // ticket of another static than the ledger lock, or a wedge that
+        // takes only receive threads, which a boot of 1 CPU does not have.
+        for (target, deed) in [
+            (Target::MemmgrLoop, Deed::Spin),
+            (Target::MemmgrDeadlock, Deed::DrawTicket(MEMMGR_LEDGER_LOCK)),
+        ]
+        {
+            let Route::Hardware(bp) = route(target)
+            else
+            {
+                unreachable!()
+            };
+            assert_eq!(
+                (bp.function, bp.take, bp.deed),
+                ("memmgr::admit", breakpoint_kill::Take::Any, deed)
+            );
+        }
     }
 }

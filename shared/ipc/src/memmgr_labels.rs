@@ -276,7 +276,8 @@ pub const DONATE_MEMORY_CAPS: u64 = 5;
 ///   swap slot map's pages, the zero frames it keeps, and the pages it
 ///   retyped into its own page tables, `CSpace` growth and eviction worker.
 /// * `data[21]` — `held_bytes`: the pages the frame records of processes
-///   and memory objects hold, each charged to a budget node; a run on the
+///   and memory objects hold, and a grant's runs while memmgr zeroes them,
+///   before a record holds them, each charged to a budget node; a run on the
 ///   deferred list or in the store is not counted.
 /// * `data[22]` — `draw_short`: 1 while a committed draw has found too few
 ///   free pages since the draw room (`data[16]`) last opened, which keeps
@@ -869,8 +870,9 @@ pub const PRESSURE_CRITICAL: u64 = 2;
 
 /// `REQUEST_MEMORY_CAPS` flag: reply MUST contain exactly one Memory cap
 /// covering all `want_pages`, or fail with
-/// `memmgr_errors::OUT_OF_MEMORY_CONTIGUOUS`. Bit position 0 within
-/// the flags half of `data[0]`.
+/// `memmgr_errors::OUT_OF_MEMORY_CONTIGUOUS`, as it always does for a
+/// `want_pages` over 2^18 (memmgr's `GRANT_REPLY_PAGES`). Bit position 0
+/// within the flags half of `data[0]`.
 pub const REQUIRE_CONTIGUOUS: u32 = 1 << 0;
 
 /// `REQUEST_MEMORY_CAPS` flag (bit 1 of the flags half of `data[0]`):

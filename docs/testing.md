@@ -1008,7 +1008,8 @@ service carries a hook that could make it die, so `cargo xtask test shutdown --c
 <cause>[,<cause>...] [--arch]` (both arches; the causes memmgr, procmgr, procmgr-reaper, svcmgr,
 devmgr, vfsd and logd) kills each one from outside the guest, one boot per cause, by moving one of
 its threads to program counter 0, which no process maps; the thread's instruction fetch faults, and
-the fault is terminal. Two routes reach the thread:
+the fault is terminal. Two more causes, memmgr-loop and memmgr-deadlock, wedge memmgr instead
+(below). Two routes reach the thread:
 
 - **The GDB stub service**, for the services procmgr creates: svcmgr, devmgr, vfsd and logd. The
   command stages the stub naming the target, as `run --debug-target` stages it, and boots with the
@@ -1048,16 +1049,33 @@ the fault is terminal. Two routes reach the thread:
   binary's, since another process can run code at the same address, moves that CPU's program
   counter, removes the breakpoint, and resumes the VM.
 
+A memmgr that is alive and serves nothing is system death too, which the run limit on each of its
+threads detects ([supervision.md § Core Set and System
+Death](supervision.md#core-set-and-system-death)). The causes `memmgr-loop` and `memmgr-deadlock`
+wedge memmgr through QEMU's gdbstub, at the breakpoint on `memmgr::admit` that memmgr's kill uses,
+which runs under memmgr's ledger lock, but taking a stop on any memmgr thread, the main one
+included, so a boot of 1 CPU has one. `memmgr-loop` writes a jump to itself (`jmp .` on x86-64, `j
+.` on riscv64) at the stopped program counter, so that thread runs in place for ever holding the
+lock. `memmgr-deadlock` adds one to the ticket dispenser of the lock's exclusive side, at the
+address of `memmgr::LEDGER` in the binary's symbol table, so every later exclusive taker spins in
+the lock's own code for ever, waiting for a ticket no thread holds; a shared taker still passes, but
+the first request or fault that takes the lock exclusively wedges its thread. Either way a memmgr
+thread runs without blocking or yielding until its run limit faults it, and its end is memmgr's
+death. The image carries nothing of either: the wedge is a write the host makes.
+
 A boot passes when, after the kill, QMP's `SHUTDOWN` event gives reason `guest-shutdown` and QEMU
-exits on its own within two minutes. The paths it covers are pwrmgr's core-death power-off for
-memmgr, procmgr and svcmgr (the core-death queue, and the address-space observer for a procmgr
+exits on its own within two minutes; a wedge boot passes only when the event comes at least 4 s
+after the wedge, a second under memmgr's 5 s run limit for what the wedged thread had counted
+before it and for the guest's clock running apart from the host's, so a fault the wedge itself
+made at once does not pass for the run limit. The paths it covers are pwrmgr's core-death power-off
+for memmgr, procmgr and svcmgr (the core-death queue, and the address-space observer for a procmgr
 thread other than the main one; [supervision.md § Observing the Core
-Set](supervision.md#observing-the-core-set)), and svcmgr's `critical service unrecoverable`
-shutdown through the actuator for devmgr, vfsd and logd. See
-[xtask/README.md § The `shutdown` case](../xtask/README.md#the-shutdown-case) for the command.
-Same boot requirements as the `terminal` case (default boot set, terminal autostarted). In CI they
-run as the `shutdown` case's boots after the reboot boot (after the power-button boot on x86_64)
-inside each `usertest` cell (both arches, both profiles).
+Set](supervision.md#observing-the-core-set)), and svcmgr's `critical service unrecoverable` shutdown
+through the actuator for devmgr, vfsd and logd. See [xtask/README.md § The `shutdown`
+case](../xtask/README.md#the-shutdown-case) for the command. Same boot requirements as the
+`terminal` case (default boot set, terminal autostarted). In CI they run as the `shutdown` case's
+boots after the reboot boot (after the power-button boot on x86_64) inside each `usertest` cell
+(both arches, both profiles).
 
 ### Hardware-reduced power-off
 

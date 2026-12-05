@@ -260,6 +260,14 @@ and when those fall short while the pool's free pages still cover
 with `want_pages` and request the remainder (see
 [`memory-pool.md`](memory-pool.md) §"Allocation").
 
+One reply grants at most `GRANT_REPLY_PAGES`, 2^18 pages (1 GiB): a
+best-effort request for more is served as one for 2^18 pages, a partial grant
+the caller completes as above, and a `REQUIRE_CONTIGUOUS` request for more
+fails `OUT_OF_MEMORY_CONTIGUOUS`. The bound is on memmgr's zero of the grant
+before the reply ([`memory-pool.md`](memory-pool.md#concurrency)
+§ Concurrency, A grant's zero; [docs/limits.md](../../../docs/limits.md#memmgr)
+§ memmgr).
+
 The `region_id_for_cap_i` field is the name `RELEASE_MEMORY_CAPS` takes
 for the i-th returned cap's run. It is a per-process sequence number from 1:
 memmgr gives each grant to a process the next id of that process's record and
@@ -307,7 +315,7 @@ charge. The charge stays on the node when the node's handle state goes
 
 | Code | Name | Meaning |
 |---|---|---|
-| 1 | `OUT_OF_MEMORY_CONTIGUOUS` | `REQUIRE_CONTIGUOUS` set; no run satisfies, or the grant, charged to a node outside the system reserve, would take the growth floor |
+| 1 | `OUT_OF_MEMORY_CONTIGUOUS` | `REQUIRE_CONTIGUOUS` set; `want_pages` is over `GRANT_REPLY_PAGES`, no run satisfies, or the grant, charged to a node outside the system reserve, would take the growth floor |
 | 2 | `OUT_OF_MEMORY_BEST_EFFORT` | Best-effort: the pool's free pages do not cover `want_pages`, no run could be taken, the grant, charged to a node outside the system reserve, would take the growth floor, or deriving the caller's copy failed |
 | 3 | `QUOTA` | Tracking-metadata arena could not grow (system RAM exhausted), the kernel's zero of a selected run failed ([`memory-pool.md`](memory-pool.md#frame-contents) § Frame contents), or the caller's region-id sequence is spent (unreachable: 2^64 − 1 grants) |
 | 4 | `INVALID_ARGUMENT` | `want_pages == 0`, `flags` reserved bits set, badge unknown, or, with `REQUEST_CHARGE_NODE`, `cap[0]` missing, not a node handle, or naming no handle state |
@@ -630,7 +638,7 @@ universal — returns aggregate counts only, no caps and no state change.
 | data[18] | `committed_swapped_bytes` — the part of `data[8]` the evicted chunks of committed regions hold for their restores: the subset of `data[10]` in committed regions, which `promised` holds again once a chunk holds no frame of its own ([`memory-pool.md`](memory-pool.md#commit) § Commit, Overcommit); the rest of `data[8]` is the commitments' pages never backed or discarded and their page-table and metadata bounds |
 | data[19] | `cspace_used_slots` — the used slots of memmgr's own `CSpace` (`CAP_INFO_CSPACE_USED`), a count, not bytes: the caps memmgr holds, its free runs' and grants' among them, so a cap it kept by mistake raises it for good ([`memory-pool.md`](memory-pool.md#cspace-headroom) § CSpace headroom; § Capability Transfer) |
 | data[20] | `metadata_bytes` — subset of `pool_total_bytes` memmgr holds as its own metadata, charged to no node as pages, though the arena slots processes' regions and sub-nodes keep are counted on their budget nodes (§ Label 10): its arena's pages, its process and grant indexes' and its swap slot map's, the zero frames it keeps, its receive threads' runs, and the pages it retyped into its own page tables, `CSpace` growth and eviction worker ([`memory-pool.md`](memory-pool.md#metadata-arena) § Metadata Arena); none goes back to the free runs but a zero frame a refused request took |
-| data[21] | `held_bytes` — subset of `pool_total_bytes` the frame records of processes and memory objects hold, each charged to a budget node: grants and page-table donations, the runs backing regions, a copy a make-private drew, and an object's frames; a run on the deferred list or in the store is not counted ([`memory-pool.md`](memory-pool.md#per-process-tracking) § Per-Process Tracking) |
+| data[21] | `held_bytes` — subset of `pool_total_bytes` the frame records of processes and memory objects hold, each charged to a budget node: grants and page-table donations, the runs backing regions, a copy a make-private drew, and an object's frames, and a grant's runs while memmgr zeroes them, before a record holds them ([`memory-pool.md`](memory-pool.md#concurrency) § Concurrency, A grant's zero); a run on the deferred list or in the store is not counted ([`memory-pool.md`](memory-pool.md#per-process-tracking) § Per-Process Tracking) |
 | data[22] | `draw_short` — 1 while a committed draw has found too few free pages since the draw room (`data[16]`) last opened, which keeps memmgr evicting for frames until it opens again, and 0 from the turn that ends with it open; read with `data[16]` in the one reply. It is that latch alone: with it 0, memmgr may still evict while `data[3]` is below `data[8]` ([`memory-pool.md`](memory-pool.md#commit) § Commit, Overcommit) |
 | data[23] | `cached_bytes` — subset of `data[3]` the receive threads' caches hold: free runs of exactly `DEMAND_CHUNK_PAGES` pages, owned, mapped nowhere and charged to no node, a multiple of `DEMAND_CHUNK_BYTES`; drained into the free runs below `PRESSURE_NORMAL` and before a selection fails ([`memory-pool.md`](memory-pool.md#per-cpu-caches) § Per-CPU caches) |
 | data[24] | `ledger_contended` — the exclusive takes of memmgr's ledger lock that found it held, or held shared, a count that only moves up, wrapping ([`memory-pool.md`](memory-pool.md#concurrency) § Concurrency) |
@@ -715,9 +723,10 @@ total net of eviction.
 
 The pages in no account are `data[2]` less `data[3]`, `data[4]`, `data[9]`,
 `metadata_bytes` (`data[20]`) and `held_bytes` (`data[21]`): every page of the
-pool is free, deferred, in the store, memmgr's metadata, held by a frame record,
-or in no account. memmgr keeps each page it owns in one of the five accounts, so
-the pages in no account do not rise while it loses none; a reader that finds
+pool is free, deferred, in the store, memmgr's metadata, held by a frame record
+or a grant memmgr is zeroing, or in no account. memmgr keeps each page it owns
+in one of the five accounts, so the pages in no account do not rise while it
+loses none; a reader that finds
 them above an earlier read once eviction has settled (`data[9]` and `data[10]`
 zero) has found pages memmgr lost. Each of the five accounts is kept as a
 running sum, so the reply costs no walk.

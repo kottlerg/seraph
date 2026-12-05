@@ -10,8 +10,10 @@
 
 /// Request handled.
 pub const SUCCESS: u64 = 0;
-/// `REQUIRE_CONTIGUOUS` was set and no free run satisfies `want_pages`.
-/// Caller may retry without the flag, or fail.
+/// `REQUIRE_CONTIGUOUS` was set and no free run satisfies `want_pages`, or
+/// `want_pages` is over the most one reply grants, 2^18 pages (memmgr's
+/// `GRANT_REPLY_PAGES`), which no retry changes. Caller may retry without
+/// the flag, or fail.
 pub const OUT_OF_MEMORY_CONTIGUOUS: u64 = 1;
 /// Pool cannot cover `want_pages` even fragmented. System-wide RAM
 /// exhaustion.

@@ -230,6 +230,31 @@ pub struct HolderLink
     pub frames: u64,
 }
 
+/// One grant of a process, filed in the grant index by its owner's badge and
+/// its region id ([`crate::Ledger::push_grant`]): a slot of its own beside
+/// the grant's frame, chained in its [`crate::ProcessIndex`] bucket by its
+/// slot `next` link, so `RELEASE_MEMORY_CAPS` and `SEAL_OBJECT` find the
+/// frame without a walk of the frame list (`services/memmgr/docs/memory-pool.md`
+/// § Per-Process Tracking). Made with the grant and freed with it; a grant
+/// sealed into a memory object keeps its link, marked, until the object
+/// retires ([`crate::Ledger::seal_object`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GrantLink
+{
+    /// The memmgr badge of the process the grant was made to.
+    pub owner: u64,
+    /// The grant's region id ([`FrameDesc::region_id`]), never
+    /// [`NO_REGION_ID`].
+    pub region_id: u64,
+    /// The [`Node::Frame`] slot that holds the grant: on the owner's frame
+    /// list, or, while `sealed`, on the runs of the memory object the owner
+    /// sealed it into ([`MemObject::runs`]).
+    pub frame: NodeIdx,
+    /// Whether the grant is sealed into a memory object: no lookup finds it,
+    /// and an undone seal clears the mark ([`crate::Ledger::unseal_object`]).
+    pub sealed: bool,
+}
+
 /// A limit-event registration on one handle state: the Notification and bits
 /// a limit event is sent with, and the process that made it, with which it
 /// goes. A slot of its own, named by [`NodeHandle::limit`] and chained on its
@@ -411,6 +436,7 @@ const _: () = assert!(size_of::<ZeroFrame>() <= size_of::<ProcessRecord>());
 const _: () = assert!(size_of::<Reclaim>() <= size_of::<ProcessRecord>());
 const _: () = assert!(size_of::<FrameDesc>() <= size_of::<ProcessRecord>());
 const _: () = assert!(size_of::<HolderLink>() <= size_of::<ProcessRecord>());
+const _: () = assert!(size_of::<GrantLink>() <= size_of::<ProcessRecord>());
 const _: () = assert!(size_of::<PooledRun>() <= size_of::<ProcessRecord>());
 const _: () = assert!(size_of::<CacheNode>() <= size_of::<ProcessRecord>());
 const _: () = assert!(size_of::<BudgetCells>() <= size_of::<ProcessRecord>());
@@ -523,6 +549,8 @@ pub enum Node
     /// A process holding grants charged to the node of the handle state
     /// whose holder list this slot is on.
     Holder(HolderLink),
+    /// The link of one grant in the grant index.
+    Grant(GrantLink),
     /// A receive thread's cache of free demand-chunk runs.
     Cache(CacheNode),
     /// The counters of the budget node whose [`BudgetNode::cells`] names this

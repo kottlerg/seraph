@@ -4,11 +4,11 @@
 // services/memmgr/free-pool/src/lib.rs
 
 //! Pure bookkeeping logic for memmgr: the metadata arena, the free pool, the
-//! deferred list of reclaimed frames not yet pooled, the process index, the
-//! budget nodes processes are charged to, the chunk table of each demand
-//! region, the commitment bounds of a committed region, the memory-pressure
-//! levels, the demand-region interval arithmetic and protection check, the
-//! chunks a `FILL_REGION` request names, the pages of a range in each
+//! deferred list of reclaimed frames not yet pooled, the process and grant
+//! indexes, the budget nodes processes are charged to, the chunk table of each
+//! demand region, the commitment bounds of a committed region, the
+//! memory-pressure levels, the demand-region interval arithmetic and protection
+//! check, the chunks a `FILL_REGION` request names, the pages of a range in each
 //! residency state a `QUERY_RESIDENCY` request counts, and the leaf-table
 //! windows memmgr makes a map in.
 //!
@@ -48,7 +48,7 @@ pub mod store;
 
 pub use arena::{
     Arena, ArenaLayout, Attachment, Commitment, DeferredRun, DiskNode, DiskState, FrameDesc,
-    HolderLink, MemObject, NO_REGION_ID, NODE_NULL, Node, NodeHandle, NodeIdx,
+    GrantLink, HolderLink, MemObject, NO_REGION_ID, NODE_NULL, Node, NodeHandle, NodeIdx,
     OBJECT_MAX_ATTACHMENTS, ProcessCaps, ProcessRecord, RegionIds, RegionNode, SLOT_CACHE_SLOTS,
     SLOTS_PER_PAGE, Share, SlotCache, SlotStore, ZERO_FRAME_SPAN, ZeroFrame,
 };
@@ -64,10 +64,11 @@ pub use disk::{
     WantList, capture_source, fault_path, pending_from, resident_path,
 };
 pub use fill::{FILL_CHUNKS, FillChunk, FillPath, fill_chunks, fill_path};
-pub use index::{BUCKETS_PER_PAGE, ProcessIndex, WordStore, key_of};
+pub use index::{BUCKETS_PER_PAGE, ProcessIndex, WordStore, grant_key, key_of};
 pub use ledger::{
-    BackError, ClockHand, Commit, Escalate, Finds, Ledger, Membership, PROCESS_SLOTS, RegionError,
-    ResizeError, SUB_NODE_SLOTS, SWEEP_SPAN_CHUNKS, SealError, SectionState, SwapError, Victim,
+    BackError, ClockHand, Commit, Escalate, Finds, GRANT_RUN_SLOTS, Ledger, Membership,
+    PROCESS_SLOTS, RegionError, ResizeError, SUB_NODE_SLOTS, SWEEP_SPAN_CHUNKS, SealError,
+    SectionState, SwapError, Victim,
 };
 pub use object_va::ObjectVa;
 pub use pool::{

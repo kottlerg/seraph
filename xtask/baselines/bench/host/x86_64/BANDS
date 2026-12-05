@@ -69,7 +69,9 @@ ubench.cow_fault threads=1 cpus=4 band=54.71
 ubench.cow_fault threads=2 cpus=4 band=131.26
 ubench.cow_fault threads=4 cpus=4 band=185.10
 ubench.empty_window cpus=4 band=8.00
+ubench.fault_fill path=fault pages=1 cpus=4 band=49.59
 ubench.fault_fill path=fault pages=16 cpus=4 band=66.90
+ubench.fault_fill path=fault pages=64 cpus=4 band=77.34
 ubench.fault_fill path=grant pages=16 cpus=4 band=50.33
 ubench.fault_fill path=grant pages=16 affinity=any cpus=4 band=72.59
 ubench.fault_rate procs=1 pages=16 cpus=4 band=91.63

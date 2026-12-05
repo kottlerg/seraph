@@ -851,7 +851,7 @@ pub fn spawn_at_priority_phase(_: &Caps)
 /// reaches into the chunk below it.
 const TOUCH_DEPTH: usize = 40 * 1024;
 
-/// Pages of a demand chunk, the run memmgr backs on one demand fault.
+/// Pages of a demand chunk, the unit memmgr backs a demand region in.
 const CHUNK_PAGES: u64 = ipc::memmgr_labels::DEMAND_CHUNK_BYTES / syscall_abi::PAGE_SIZE;
 
 /// The calling process's charge (`QUERY_MEMORY_USAGE` `data[0]`), in pages.

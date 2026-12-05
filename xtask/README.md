@@ -899,7 +899,7 @@ options it takes:
 | `kaslr` | x86_64 (3), riscv64 (3) | ktest | ktest | `--riscv-mmu`, `--x86-paging` |
 | `pstore` | x86_64 (3), riscv64 (3) | ktest | ktest | none |
 | `pstore-logd` | x86_64 (3), riscv64 (3) | init | usertest | none |
-| `shutdown` | x86_64 (9), riscv64 (8) | init | usertest | `--cause` |
+| `shutdown` | x86_64 (11), riscv64 (10) | init | usertest | `--cause` |
 | `debug-port` | x86_64 (2), riscv64 (2) | init | host run | `--port`, `--gdb` |
 | `signing` | x86_64 (10), riscv64 (10) | init | usertest | `--release` |
 | `dma-confinement` | x86_64 (2), riscv64 (2) | init | usertest | none |
@@ -1246,9 +1246,9 @@ cargo xtask test shutdown [--arch x86_64|riscv64] [--cause NAME[,NAME...]] [--cp
 
 | Option | Default | Description |
 |---|---|---|
-| `--cause` | every cause of the arch | The causes to boot for, one boot each, in the order below however they are named: `reboot`, `power-button` (x86_64 only), `memmgr`, `procmgr` (a request worker), `procmgr-reaper` (procmgr's reaper thread), `svcmgr`, `devmgr`, `vfsd`, `logd`; repeatable, or comma-separated |
+| `--cause` | every cause of the arch | The causes to boot for, one boot each, in the order below however they are named: `reboot`, `power-button` (x86_64 only), `memmgr`, `memmgr-loop`, `memmgr-deadlock`, `procmgr` (a request worker), `procmgr-reaper` (procmgr's reaper thread), `svcmgr`, `devmgr`, `vfsd`, `logd`; repeatable, or comma-separated |
 
-Without `--cause` the case makes nine boots on x86_64 and eight on riscv64. A cause the arch does
+Without `--cause` the case makes eleven boots on x86_64 and ten on riscv64. A cause the arch does
 not have is refused. Each boot is headless with a QMP socket, and passes on QMP's `SHUTDOWN` event
 giving the cause's reason, with QEMU exiting on its own; each boot to its marker is bounded by
 five minutes.
@@ -1298,6 +1298,17 @@ target is killed and which path powers the system off. A main thread whose progr
 stub refuses as held in a call (`E06`) has its program counter read and written again every 100 ms
 until the call returns, for up to 60 s. The QMP and gdbstub sockets are `core-death.qmp` and
 `core-death.gdb` in the case's socket directory ([§ Cases](#cases)).
+
+**memmgr wedged** (`memmgr-loop`, `memmgr-deadlock`: a memmgr that is alive and serves nothing
+powers the system off once the run limit on its threads ends one). Each boot reaches memmgr as its
+kill does, through QEMU's gdbstub at the breakpoint on `memmgr::admit`, but takes a stop on any
+memmgr thread, so it runs at 1 CPU too, and wedges it instead of killing it: `memmgr-loop` writes a
+jump to itself at the stopped program counter, and `memmgr-deadlock` adds one to the 32-bit ticket
+dispenser of the ledger lock's exclusive side, at `memmgr::LEDGER`'s address read from the symbols
+store's file. It passes as a kill does, and only when the `SHUTDOWN` event comes at least 4 s after
+the wedge, a second under memmgr's 5 s run limit;
+[docs/testing.md](../docs/testing.md#core-death-shutdown-case) § Core death says what each wedge
+leaves memmgr doing.
 
 #### The `debug-port` case
 

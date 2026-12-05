@@ -3317,8 +3317,9 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// is charged the same, its pages and page-table reservation, against the
     /// node's max, but promises only the reservation
     /// ([`commit::attach_promise`]), so only that is taken from the pages a
-    /// commitment may still promise. A record that does not exist admits
-    /// nothing.
+    /// commitment may still promise. Both are charged the metadata pages the
+    /// region's slots add ([`budget::meta_cost`]) as well, against the max
+    /// and the free pages. A record that does not exist admits nothing.
     ///
     /// # Errors
     /// [`ChargeError::Limit`] or [`ChargeError::Reserve`].

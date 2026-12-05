@@ -6117,8 +6117,9 @@ pub(crate) fn is_notify_cap(cap: u64) -> bool
 /// Admit an attachment of `len` bytes, shared or private (`share`), by
 /// `rec` (`free_pool::Ledger::admit_attach`): a private one as a committed
 /// region of its length ([`admit_commit`]), a shared one its charge against
-/// the max and only its page-table reservation against the free pages outside
-/// `promised`. A refusal rechecks the deferred runs once, as [`admit`] does.
+/// the max and only its page-table reservation and the metadata pages its
+/// slots add against the free pages outside `promised`. A refusal rechecks
+/// the deferred runs once, as [`admit`] does.
 fn admit_attach(l: &mut MemLedger, rec: NodeIdx, len: u64, share: Share)
 -> Result<(), ChargeError>
 {

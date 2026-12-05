@@ -300,12 +300,16 @@ and never reclaims them. Each entry records:
   are charged too.
 
 The frame, region, commitment, and chunk-table nodes live in a self-hosted metadata arena (below),
-not in the record, so per-process frame and region counts are bounded by RAM —
-not by a fixed constant. The arena is what makes the demand-paged thread-stack
-consumer (one region plus many lazily-grown frames per thread) viable: a fixed
-per-process array would cap thread count at a small constant. Allocation fails
-only when the arena cannot grow because system RAM is exhausted, surfaced as
-`QUOTA`.
+not in the record, so no fixed constant bounds per-process frame and region
+counts. The arena is what makes the demand-paged thread-stack consumer (one
+region plus many lazily-grown frames per thread) viable: a fixed per-process
+array would cap thread count at a small constant. Frame counts are bounded by
+the pages they record. Region counts are bounded by the max of the process's
+budget node and the growth floor, since the slots a region keeps are charged to
+that node as metadata (Metadata Arena), so a region registration or attachment
+they do not leave room for is refused with `LIMIT` or
+`OUT_OF_MEMORY_BEST_EFFORT`. An allocation they admit fails only when the arena
+cannot grow because system RAM is exhausted, surfaced as `QUOTA`.
 
 ### Region tree
 
@@ -1715,16 +1719,17 @@ alive, so the node outlives the sealer while the object's frames are charged to 
 
 **Attach.** `ATTACH_OBJECT` registers a region whose pages are the object's, from a first object
 page on, or the zero object's. An attachment is a committed region whose commitment names its
-origin ([Commit](#commit)), and is charged as a committed region of its length is, its pages and
-its page-table reservation, so a process pays for every page it maps however many others map it.
-A private attachment is admitted and promised as a committed region is, since a write to each of
-its pages can take a page. A shared one is never writable and takes no page but its page tables
-and the copies `MAKE_PRIVATE` gives it (Make private): its pages count against the max of the
-budget node and its ancestors, and only its page-table reservation against the free pages outside
-`promised`, so `promised` holds that reservation and no data page or metadata bound for it but
-those copies. An attachment is never evicted, and is never resized or
-discarded, since its pages are its object's; `UNREGISTER_REGION` and `PROCESS_DIED` detach it
-and release its commitment as a committed region's (Commit, Shrink and release), a shared one's
+origin ([Commit](#commit)), and is charged as a committed region of its length is, its pages,
+its page-table reservation and the metadata pages its slots add (Metadata Arena), so a process
+pays for every page it maps however many others map it. A private attachment is admitted and
+promised as a committed region is, since a write to each of its pages can take a page. A shared
+one is never writable and takes no page but its page tables, its metadata pages and the copies
+`MAKE_PRIVATE` gives it (Make private): its pages count against the max of the budget node and its
+ancestors, and only its page-table reservation and its metadata pages against the free pages
+outside `promised`, so `promised` holds that reservation and no data page or metadata bound for it
+but those copies. An attachment is never evicted, and is never resized or discarded, since its
+pages are its object's; `UNREGISTER_REGION` and `PROCESS_DIED` detach it and release its
+commitment as a committed region's (Commit, Shrink and release), a shared one's
 holding no data page. An object's attachment may be executable, but never writable and executable
 both, as a region may not be. An executable map needs a capability with the execute right, and a
 leaf mapped through one lets a text write of `SYS_THREAD_WRITE_MEM` change its frame while no other

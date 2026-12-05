@@ -1553,13 +1553,15 @@ inside the object, or, for the zero object, pages that read zero. A shared
 attachment maps them read-only and is never writable. A private one maps them
 read-only until the caller writes a page, which its fault then gives a copy of
 its own that no other process sees, a zeroed page for the zero object. memmgr
-charges the caller's budget node the region's pages and page-table reservation,
-as for a committed region of its length (§ Label 7), so a process pays for what
-it maps however many others map it. A private attachment is a committed region:
-its admission, its share of `promised` and its faults are those of § Label 7.
-A shared one takes no page but its page tables: its pages count against the max
-of the budget node and its ancestors, and only its page-table reservation
-against the free pages outside `promised`, which it adds to `promised`
+charges the caller's budget node the region's pages, its page-table reservation
+and the metadata pages its slots add, as for a committed region of its length
+(§ Label 7), so a process pays for what it maps however many others map it. A
+private attachment is a committed region: its admission, its share of
+`promised` and its faults are those of § Label 7. A shared one takes no page
+but its page tables and its metadata pages: its pages count against the max of
+the budget node and its ancestors, and only its page-table reservation and its
+metadata pages against the free pages outside `promised`; it adds the
+reservation to `promised`
 ([`memory-pool.md`](memory-pool.md#memory-objects) § Memory objects). An
 attachment is never evicted, `EXTEND_REGION`, `SHRINK_REGION` and
 `DISCARD_RANGE` refuse it, and `UNREGISTER_REGION` (§ Label 9) and
@@ -1587,11 +1589,11 @@ whose call was interrupted makes it again.
 
 | Code | Name | Meaning |
 |---|---|---|
-| 2 | `OUT_OF_MEMORY_BEST_EFFORT` | The attachment's share of `promised` would leave fewer of the free pages and the overcommit allowance outside `promised` than the growth floor, for a caller outside the system reserve, or than none ([`memory-pool.md`](memory-pool.md#commit) § Commit, Overcommit), or the zero frame of a zero-object attachment could not be taken |
+| 2 | `OUT_OF_MEMORY_BEST_EFFORT` | The attachment's share of `promised`, and the metadata pages its slots add, would leave fewer of the free pages and the overcommit allowance outside `promised` than the growth floor, for a caller outside the system reserve, or than none ([`memory-pool.md`](memory-pool.md#commit) § Commit, Overcommit), or the zero frame of a zero-object attachment could not be taken |
 | 3 | `QUOTA` | Tracking-metadata arena could not grow (system RAM exhausted), for the region or for a new zero frame's record |
 | 4 | `INVALID_ARGUMENT` | Unknown badge, bad alignment, zero length, an unknown prot or flag bit, `MAP_EXECUTABLE` with `MAP_WRITABLE` or for the zero object, `MAP_WRITABLE` without `ATTACH_PRIVATE`, a cap that is no live object handle, pages past the object's end, a `first_page` other than 0 for the zero object, or overlap |
 | 5 | `UNAUTHORIZED` | The badge is a handle or the swap authority |
-| 8 | `LIMIT` | The attachment's charge would take the subtree of the caller's budget node, or of an ancestor, over its max; or it would map a frame past the bound memmgr keeps its mappings under: the object is attached `OBJECT_MAX_ATTACHMENTS` times, or a zero-object attachment is longer than `ZERO_FRAME_SPAN` pages, the most one zero frame backs ([`memory-pool.md`](memory-pool.md#memory-objects) § Memory objects, Mapping bound) |
+| 8 | `LIMIT` | The attachment's charge, the metadata pages its slots add included, would take the subtree of the caller's budget node, or of an ancestor, over its max; or it would map a frame past the bound memmgr keeps its mappings under: the object is attached `OBJECT_MAX_ATTACHMENTS` times, or a zero-object attachment is longer than `ZERO_FRAME_SPAN` pages, the most one zero frame backs ([`memory-pool.md`](memory-pool.md#memory-objects) § Memory objects, Mapping bound) |
 
 #### Label 29: `OBJECT_RELEASE`
 

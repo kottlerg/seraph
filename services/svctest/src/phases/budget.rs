@@ -649,23 +649,18 @@ pub(crate) fn memory_usage() -> Option<(u64, u64, u64)>
 /// return the first grant it still holds, `(grant cap, region id)`, or
 /// `None` when it took none. Each grant asks for `ask` pages, or what is
 /// left under the max, and for half as many after memmgr finds no run so
-/// long. A grant's slots can take a page of metadata as well
-/// (services/memmgr/docs/memory-pool.md § Metadata Arena), so a grant of
-/// what is left refused with `LIMIT` is asked again a page smaller, and a
-/// one-page grant so refused gives back the last grant and asks for its
-/// pages and the one left in one: its slots take those of the grant given
-/// back, so the fill ends at the max exactly. `Err` when a query fails, a
-/// grant is refused otherwise, or the fill takes more than `requests`
-/// requests. Allocates nothing, so a fill to the max leaves the heap as it
-/// was.
+/// long. A grant is charged its pages alone, so a grant of what is left is
+/// admitted and the fill ends at the max exactly. `Err` when a query fails,
+/// a grant is refused with `LIMIT`, or with another code at one page, or the
+/// fill takes more than `requests` requests. Allocates nothing, so a fill to
+/// the max leaves the heap as it was.
 pub(crate) fn fill_to(max: u64, ask: u64, requests: u32) -> Result<Option<(u64, u64)>, ()>
 {
-    use crate::phases::memmgr::{release_grant, try_request_contiguous};
+    use crate::phases::memmgr::try_request_contiguous;
     use ipc::memmgr_errors::LIMIT;
 
     let mut ask = ask;
     let mut first = None;
-    let mut last = None;
     for _ in 0..requests
     {
         let (_, _, subtree) = memory_usage().ok_or(())?;
@@ -677,22 +672,7 @@ pub(crate) fn fill_to(max: u64, ask: u64, requests: u32) -> Result<Option<(u64, 
         let pages = ask.min(left);
         match try_request_contiguous(u32::try_from(pages).map_err(|_| ())?)
         {
-            Ok(grant) =>
-            {
-                first = first.or(Some(grant));
-                last = Some((grant, pages));
-            }
-            Err(LIMIT) if pages == left && pages > 1 => ask = pages.saturating_sub(1),
-            Err(LIMIT) if pages == left =>
-            {
-                let ((cap, region), held) = last.take().ok_or(())?;
-                if first == Some((cap, region))
-                {
-                    first = None;
-                }
-                release_grant(cap, region);
-                ask = held.saturating_add(1);
-            }
+            Ok(grant) => first = first.or(Some(grant)),
             Err(label) if label != LIMIT && ask > 1 => ask /= 2,
             Err(_) => return Err(()),
         }

@@ -223,7 +223,8 @@ cleared the same way when memmgr takes it.
 When the kernel refuses the zero, memmgr keeps the run: a grant's record and charge are undone, it
 goes back to the pool whole and the request fails with `QUOTA`, and a demand fault's run goes back
 to the pool and the fault is declined with code 9 ([`ipc-interface.md`](ipc-interface.md) §
-Kernel-origin fault message).
+Kernel-origin fault message). A further chunk of a fault's window whose zero is refused only ends
+the window before it ([Demand faults](#demand-faults)).
 
 The clearing costs one `SYS_MEMORY_ZERO` call per run, the kernel's stores over its pages in its
 16-page batches. The ubench suite's `ubench.fault_fill` lines report the cycles of a demand fault

@@ -6,7 +6,8 @@
 //! The free pool: arena-backed free runs, ordered by physical base and by size.
 //!
 //! Each run is a [`Node::Pooled`] slot that is a node of two AA trees (balanced
-//! binary search trees) at once, threaded through the runs' own slots. One is
+//! binary search trees, [`crate::aa`]) at once, threaded through the runs' own
+//! slots, each through its own view of the slot (`ByAddress`, `BySize`). One is
 //! the address tree, ordered by `phys_base`, so a run finds its physical
 //! neighbours, joins the pool and leaves it in `O(log P)` steps, P the runs,
 //! with no slot beyond its own. A run that joins merges with each neighbour it
@@ -25,6 +26,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use syscall_abi::{MSG_CAP_SLOTS_MAX, PAGE_SIZE};
 
 use crate::FreeRun;
+use crate::aa::{self, AaNode, Side};
 use crate::arena::{Arena, NODE_NULL, Node, NodeIdx, SlotStore};
 
 mod cache;
@@ -165,184 +167,111 @@ impl PooledRun
         self.phys_base = run.phys_base;
         self.pages = (run.page_count & PAGES_MASK) | (self.pages & !PAGES_MASK);
     }
-}
 
-/// One of the two trees a pooled run's slot is a node of: the key it orders
-/// the node by, where it keeps the node's level, and where its children.
-trait View
-{
-    /// The bit of the page-count word at which the node's level starts.
-    const LEVEL_SHIFT: u32;
-
-    /// The key the tree orders the node by, before its slot index.
-    fn key(p: &PooledRun) -> u64;
-
-    /// The node's left and right children, given its slot's `next` link.
-    fn children(p: &PooledRun, next: NodeIdx) -> (NodeIdx, NodeIdx);
-
-    /// Set the node's children; returns the slot's `next` link to write,
-    /// given the link `next` it holds now, which a tree that keeps neither
-    /// child there returns unchanged.
-    fn set_children(p: &mut PooledRun, left: NodeIdx, right: NodeIdx, next: NodeIdx) -> NodeIdx;
-
-    /// The node's level: at least 1 in the tree.
-    fn level(p: &PooledRun) -> u64
+    /// The node's level in the tree whose level starts at bit `shift` of the
+    /// page-count word.
+    const fn level(&self, shift: u32) -> u64
     {
-        p.pages.wrapping_shr(Self::LEVEL_SHIFT) & LEVEL_MASK
+        self.pages.wrapping_shr(shift) & LEVEL_MASK
     }
 
-    /// Set the node's level, leaving every other bit of its page-count word.
-    fn set_level(p: &mut PooledRun, level: u64)
+    /// Set the node's level in the tree whose level starts at bit `shift`,
+    /// leaving every other bit of its page-count word.
+    const fn set_level(&mut self, shift: u32, level: u64)
     {
-        p.pages = (p.pages & !LEVEL_MASK.wrapping_shl(Self::LEVEL_SHIFT))
-            | (level & LEVEL_MASK).wrapping_shl(Self::LEVEL_SHIFT);
+        self.pages = (self.pages & !LEVEL_MASK.wrapping_shl(shift))
+            | (level & LEVEL_MASK).wrapping_shl(shift);
     }
 }
 
-/// The address tree: ordered by physical base, the left child in the run's
-/// `left`, the right child in the slot's `next` link.
-struct ByAddress;
+/// The address tree's view of a pooled run: ordered by physical base, its
+/// level at [`ADDRESS_LEVEL_SHIFT`], its left child in the run's `left`, its
+/// right child in the slot's `next` link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ByAddress(PooledRun);
 
-impl View for ByAddress
+impl AaNode for ByAddress
 {
-    const LEVEL_SHIFT: u32 = ADDRESS_LEVEL_SHIFT;
-
-    fn key(p: &PooledRun) -> u64
+    fn of(node: &Node) -> Option<Self>
     {
-        p.phys_base
+        pooled_in(*node).map(Self)
     }
 
-    fn children(p: &PooledRun, next: NodeIdx) -> (NodeIdx, NodeIdx)
+    fn into_node(self) -> Node
     {
-        (p.left, next)
+        Node::Pooled(self.0)
     }
 
-    fn set_children(p: &mut PooledRun, left: NodeIdx, right: NodeIdx, _next: NodeIdx) -> NodeIdx
+    fn key(&self) -> u64
     {
-        p.left = left;
+        self.0.phys_base
+    }
+
+    fn level(&self) -> u64
+    {
+        self.0.level(ADDRESS_LEVEL_SHIFT)
+    }
+
+    fn set_level(&mut self, level: u64)
+    {
+        self.0.set_level(ADDRESS_LEVEL_SHIFT, level);
+    }
+
+    fn children(&self, next: NodeIdx) -> (NodeIdx, NodeIdx)
+    {
+        (self.0.left, next)
+    }
+
+    fn set_children(&mut self, left: NodeIdx, right: NodeIdx, _next: NodeIdx) -> NodeIdx
+    {
+        self.0.left = left;
         right
     }
 }
 
-/// The size tree: ordered by page count, both children in the run
-/// (`smaller`, `larger`), so the slot's `next` link stays the address
-/// tree's.
-struct BySize;
-
-impl View for BySize
-{
-    const LEVEL_SHIFT: u32 = SIZE_LEVEL_SHIFT;
-
-    fn key(p: &PooledRun) -> u64
-    {
-        p.pages & PAGES_MASK
-    }
-
-    fn children(p: &PooledRun, _next: NodeIdx) -> (NodeIdx, NodeIdx)
-    {
-        (p.smaller, p.larger)
-    }
-
-    fn set_children(p: &mut PooledRun, left: NodeIdx, right: NodeIdx, next: NodeIdx) -> NodeIdx
-    {
-        p.smaller = left;
-        p.larger = right;
-        next
-    }
-}
-
-/// The deepest path from a tree's root the trees' operations record. An AA tree of n nodes is at most `2 * log2(n + 1)` deep, and the
-/// arena holds fewer than `2^58` slots of 64 bytes in a 64-bit address space,
-/// so no tree is deeper than 116.
-const PATH_MAX: usize = 128;
-
-// The bound above: 2 * log2 of the slots a 64-bit address space holds.
-const _: () =
-    assert!(2 * (u64::BITS - crate::arena::SLOT_SIZE.trailing_zeros()) as usize <= PATH_MAX);
-
-/// The child of a node a path goes on to.
+/// The size tree's view of a pooled run: ordered by page count, its level at
+/// [`SIZE_LEVEL_SHIFT`], both children in the run (`smaller`, `larger`), so
+/// the slot's `next` link stays the address tree's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Side
+struct BySize(PooledRun);
+
+impl AaNode for BySize
 {
-    Left,
-    Right,
-}
-
-/// A path from a tree's root: the nodes passed, and for each
-/// whether the path went on to its right child.
-struct Path
-{
-    nodes: [NodeIdx; PATH_MAX],
-    right: u128,
-    len: usize,
-}
-
-// One direction bit per node of a path.
-const _: () = assert!(PATH_MAX == u128::BITS as usize);
-
-impl Path
-{
-    const fn new() -> Self
+    fn of(node: &Node) -> Option<Self>
     {
-        Self {
-            nodes: [NODE_NULL; PATH_MAX],
-            right: 0,
-            len: 0,
-        }
+        pooled_in(*node).map(Self)
     }
 
-    /// Add `node` to the path, with the side the path leaves it by.
-    #[expect(
-        clippy::unreachable,
-        reason = "an AA tree of the slots an address space holds is at most 116 deep (PATH_MAX); a deeper path means the tree's links are corrupt"
-    )]
-    fn push(&mut self, node: NodeIdx, side: Side)
+    fn into_node(self) -> Node
     {
-        let Some(slot) = self.nodes.get_mut(self.len)
-        else
-        {
-            unreachable!("free pool: address tree deeper than PATH_MAX");
-        };
-        *slot = node;
-        let bit = 1u128.wrapping_shl(u32::try_from(self.len).unwrap_or(0));
-        self.right = match side
-        {
-            Side::Left => self.right & !bit,
-            Side::Right => self.right | bit,
-        };
-        self.len = self.len.saturating_add(1);
+        Node::Pooled(self.0)
     }
 
-    /// The `i`th node of the path and the side it leaves it by.
-    fn get(&self, i: usize) -> (NodeIdx, Side)
+    fn key(&self) -> u64
     {
-        let node = self.nodes.get(i).copied().unwrap_or(NODE_NULL);
-        let bit = 1u128.wrapping_shl(u32::try_from(i).unwrap_or(0));
-        let side = if self.right & bit == 0
-        {
-            Side::Left
-        }
-        else
-        {
-            Side::Right
-        };
-        (node, side)
+        self.0.pages & PAGES_MASK
     }
 
-    /// Replace the `i`th node, keeping its side.
-    fn replace(&mut self, i: usize, node: NodeIdx)
+    fn level(&self) -> u64
     {
-        if let Some(slot) = self.nodes.get_mut(i)
-        {
-            *slot = node;
-        }
+        self.0.level(SIZE_LEVEL_SHIFT)
     }
 
-    /// Take the last node off the path.
-    fn pop(&mut self) -> Option<NodeIdx>
+    fn set_level(&mut self, level: u64)
     {
-        self.len = self.len.checked_sub(1)?;
-        self.nodes.get(self.len).copied()
+        self.0.set_level(SIZE_LEVEL_SHIFT, level);
+    }
+
+    fn children(&self, _next: NodeIdx) -> (NodeIdx, NodeIdx)
+    {
+        (self.0.smaller, self.0.larger)
+    }
+
+    fn set_children(&mut self, left: NodeIdx, right: NodeIdx, next: NodeIdx) -> NodeIdx
+    {
+        self.0.smaller = left;
+        self.0.larger = right;
+        next
     }
 }
 
@@ -435,310 +364,12 @@ const fn pooled_in(node: Node) -> Option<PooledRun>
     }
 }
 
-/// The pooled run slot `idx` holds as a node of tree `V`: the run, its left
-/// and right children, and the slot's `next` link; `None` when the slot
-/// holds another node (or is [`NODE_NULL`]).
-fn read<V: View, S: SlotStore>(
-    arena: &Arena<S>,
-    idx: NodeIdx,
-) -> Option<(PooledRun, NodeIdx, NodeIdx, NodeIdx)>
-{
-    if idx == NODE_NULL
-    {
-        return None;
-    }
-    let slot = arena.get(idx);
-    let p = pooled_in(slot.node)?;
-    let (left, right) = V::children(&p, slot.next);
-    Some((p, left, right, slot.next))
-}
-
-/// Write the pooled run `p` into slot `idx` as a node of tree `V` with
-/// children `left` and `right`. `next` is the slot's `next` link as read
-/// with `p`: a tree that keeps neither child there writes it back unchanged,
-/// so a write through one tree keeps the other's links.
-fn write<V: View, S: SlotStore>(
-    arena: &mut Arena<S>,
-    idx: NodeIdx,
-    mut p: PooledRun,
-    left: NodeIdx,
-    right: NodeIdx,
-    next: NodeIdx,
-)
-{
-    let next = V::set_children(&mut p, left, right, next);
-    arena.set(
-        idx,
-        crate::arena::Slot {
-            node: Node::Pooled(p),
-            next,
-        },
-    );
-}
-
-/// The level of the node at `idx` in tree `V`, 0 for none.
-fn level_of<V: View, S: SlotStore>(arena: &Arena<S>, idx: NodeIdx) -> u64
-{
-    read::<V, S>(arena, idx).map_or(0, |(p, ..)| V::level(&p))
-}
-
-/// The right child of the node at `idx` in tree `V`, [`NODE_NULL`] for none.
-fn right_of<V: View, S: SlotStore>(arena: &Arena<S>, idx: NodeIdx) -> NodeIdx
-{
-    read::<V, S>(arena, idx).map_or(NODE_NULL, |(_, _, r, _)| r)
-}
-
-/// Set the `side` child of the node at `parent` in tree `V` to `child`.
-fn set_child<V: View, S: SlotStore>(
-    arena: &mut Arena<S>,
-    parent: NodeIdx,
-    side: Side,
-    child: NodeIdx,
-)
-{
-    let Some((p, l, r, next)) = read::<V, S>(arena, parent)
-    else
-    {
-        return;
-    };
-    match side
-    {
-        Side::Left if l != child => write::<V, S>(arena, parent, p, child, r, next),
-        Side::Right if r != child => write::<V, S>(arena, parent, p, l, child, next),
-        Side::Left | Side::Right =>
-        {}
-    }
-}
-
 /// The first byte past `run`, `None` past the address space.
 fn end_of(run: &FreeRun) -> Option<u64>
 {
     run.page_count
         .checked_mul(PAGE_SIZE)
         .and_then(|bytes| run.phys_base.checked_add(bytes))
-}
-
-/// AA skew: when the node at `t` has a left child of its own level, rotate
-/// right so that the child is the subtree's root. Returns the subtree's root.
-fn skew<V: View, S: SlotStore>(arena: &mut Arena<S>, t: NodeIdx) -> NodeIdx
-{
-    let Some((tp, tl, tr, tn)) = read::<V, S>(arena, t)
-    else
-    {
-        return t;
-    };
-    let Some((lp, ll, lr, ln)) = read::<V, S>(arena, tl)
-    else
-    {
-        return t;
-    };
-    if V::level(&lp) != V::level(&tp)
-    {
-        return t;
-    }
-    write::<V, S>(arena, t, tp, lr, tr, tn);
-    write::<V, S>(arena, tl, lp, ll, t, ln);
-    tl
-}
-
-/// AA split: when the node at `t` has a right grandchild on the right of its
-/// own level, rotate left and raise the right child's level, so that the
-/// child is the subtree's root. Returns the subtree's root.
-fn split<V: View, S: SlotStore>(arena: &mut Arena<S>, t: NodeIdx) -> NodeIdx
-{
-    let Some((tp, tl, tr, tn)) = read::<V, S>(arena, t)
-    else
-    {
-        return t;
-    };
-    let Some((mut rp, rl, rr, rn)) = read::<V, S>(arena, tr)
-    else
-    {
-        return t;
-    };
-    if level_of::<V, S>(arena, rr) != V::level(&tp)
-    {
-        return t;
-    }
-    write::<V, S>(arena, t, tp, tl, rl, tn);
-    let raised = V::level(&rp).saturating_add(1);
-    V::set_level(&mut rp, raised);
-    write::<V, S>(arena, tr, rp, t, rr, rn);
-    tr
-}
-
-/// Rebalance the node at `t` on an insert's path: skew, then split.
-fn insert_rebalance<V: View, S: SlotStore>(arena: &mut Arena<S>, t: NodeIdx) -> NodeIdx
-{
-    let t = skew::<V, S>(arena, t);
-    split::<V, S>(arena, t)
-}
-
-/// Rebalance the node at `t` on a removal's path: lower its level, and its
-/// right child's, to one above its lower child's; then skew it, its right
-/// child and its right grandchild, and split it and its right child.
-fn remove_rebalance<V: View, S: SlotStore>(arena: &mut Arena<S>, t: NodeIdx) -> NodeIdx
-{
-    let Some((mut tp, tl, tr, tn)) = read::<V, S>(arena, t)
-    else
-    {
-        return t;
-    };
-    let should = level_of::<V, S>(arena, tl)
-        .min(level_of::<V, S>(arena, tr))
-        .saturating_add(1);
-    if should < V::level(&tp)
-    {
-        V::set_level(&mut tp, should);
-        write::<V, S>(arena, t, tp, tl, tr, tn);
-        if let Some((mut rp, rl, rr, rn)) = read::<V, S>(arena, tr)
-            && should < V::level(&rp)
-        {
-            V::set_level(&mut rp, should);
-            write::<V, S>(arena, tr, rp, rl, rr, rn);
-        }
-    }
-    let t = skew::<V, S>(arena, t);
-    let r = right_of::<V, S>(arena, t);
-    if r != NODE_NULL
-    {
-        let r = skew::<V, S>(arena, r);
-        set_child::<V, S>(arena, t, Side::Right, r);
-        let rr = right_of::<V, S>(arena, r);
-        if rr != NODE_NULL
-        {
-            let rr = skew::<V, S>(arena, rr);
-            set_child::<V, S>(arena, r, Side::Right, rr);
-        }
-    }
-    let t = split::<V, S>(arena, t);
-    let r = right_of::<V, S>(arena, t);
-    if r != NODE_NULL
-    {
-        let r = split::<V, S>(arena, r);
-        set_child::<V, S>(arena, t, Side::Right, r);
-    }
-    t
-}
-
-/// Hang `child` at the end of `path` in tree `V` and rebalance each node of
-/// the path by `rebalance`, deepest first, hanging each result in its
-/// parent's place. Returns the last, the tree's new root.
-fn rebuild<V: View, S: SlotStore>(
-    arena: &mut Arena<S>,
-    path: &Path,
-    mut child: NodeIdx,
-    rebalance: fn(&mut Arena<S>, NodeIdx) -> NodeIdx,
-) -> NodeIdx
-{
-    let mut i = path.len;
-    while let Some(at) = i.checked_sub(1)
-    {
-        let (node, side) = path.get(at);
-        set_child::<V, S>(arena, node, side, child);
-        child = rebalance(arena, node);
-        i = at;
-    }
-    child
-}
-
-/// Link the pooled run at `idx`, a node of level 1 with no children in tree
-/// `V`, into the tree rooted at `root`: one descent by its key, then the
-/// path rebalanced. Returns the tree's new root.
-fn tree_insert<V: View, S: SlotStore>(arena: &mut Arena<S>, root: NodeIdx, idx: NodeIdx)
--> NodeIdx
-{
-    let Some((p, ..)) = read::<V, S>(arena, idx)
-    else
-    {
-        return root;
-    };
-    let key = (V::key(&p), idx);
-    let mut path = Path::new();
-    let mut cur = root;
-    while let Some((c, l, r, _)) = read::<V, S>(arena, cur)
-    {
-        if (V::key(&c), cur) < key
-        {
-            path.push(cur, Side::Right);
-            cur = r;
-        }
-        else
-        {
-            path.push(cur, Side::Left);
-            cur = l;
-        }
-    }
-    rebuild::<V, S>(arena, &path, idx, insert_rebalance::<V, S>)
-}
-
-/// Take the pooled run at `idx` out of tree `V` rooted at `root`, by its key
-/// as the slot holds it. Its slot keeps the run, with stale links in `V`. A
-/// node with a left child changes places with its predecessor, a leaf in an
-/// AA tree, rather than take its data, since the other tree and the callers
-/// name runs by slot. Returns the tree's new root.
-fn tree_remove<V: View, S: SlotStore>(arena: &mut Arena<S>, root: NodeIdx, idx: NodeIdx)
--> NodeIdx
-{
-    let Some((p, left, right, _)) = read::<V, S>(arena, idx)
-    else
-    {
-        return root;
-    };
-    let key = (V::key(&p), idx);
-    let mut path = Path::new();
-    let mut cur = root;
-    while cur != idx
-    {
-        let Some((c, l, r, _)) = read::<V, S>(arena, cur)
-        else
-        {
-            // Not in the tree: nothing to take out.
-            return root;
-        };
-        if (V::key(&c), cur) < key
-        {
-            path.push(cur, Side::Right);
-            cur = r;
-        }
-        else
-        {
-            path.push(cur, Side::Left);
-            cur = l;
-        }
-    }
-    if left == NODE_NULL
-    {
-        // A node with no left child is at level 1, its right child a leaf
-        // or none, which takes its place.
-        return rebuild::<V, S>(arena, &path, right, remove_rebalance::<V, S>);
-    }
-    let at = path.len;
-    path.push(idx, Side::Left);
-    let mut pred = left;
-    let mut pred_node = None;
-    while let Some((q, ql, qr, qn)) = read::<V, S>(arena, pred)
-    {
-        pred_node = Some((q, ql, qn));
-        if qr == NODE_NULL
-        {
-            break;
-        }
-        path.push(pred, Side::Right);
-        pred = qr;
-    }
-    let Some((mut q, orphan, qn)) = pred_node
-    else
-    {
-        return root;
-    };
-    // The predecessor takes `idx`'s place, children and level; its own left
-    // child, none in a valid tree, takes the predecessor's old place, which
-    // may be `idx`'s left link, now its own.
-    V::set_level(&mut q, V::level(&p));
-    write::<V, S>(arena, pred, q, left, right, qn);
-    path.replace(at, pred);
-    rebuild::<V, S>(arena, &path, orphan, remove_rebalance::<V, S>)
 }
 
 impl FreePool
@@ -876,7 +507,7 @@ impl FreePool
         idx: NodeIdx,
     ) -> Result<(), FreeRun>
     {
-        let mut path = Path::new();
+        let mut path = aa::Path::new();
         let (below, above) = self.descend(arena, run.phys_base, idx, &mut path);
         if self.merge_below(arena, run, below, above) || self.merge_above(arena, run, below, above)
         {
@@ -897,8 +528,9 @@ impl FreePool
                 next: NODE_NULL,
             },
         );
-        self.root = rebuild::<ByAddress, S>(arena, &path, idx, insert_rebalance::<ByAddress, S>);
-        self.sizes = tree_insert::<BySize, S>(arena, self.sizes, idx);
+        self.root =
+            aa::rebuild::<ByAddress, S>(arena, &path, idx, aa::insert_rebalance::<ByAddress, S>);
+        self.sizes = aa::insert::<BySize, S>(arena, self.sizes, idx);
         *self.free_pages.get_mut() = self
             .free_pages
             .load(Ordering::Relaxed)
@@ -917,14 +549,14 @@ impl FreePool
         arena: &Arena<S>,
         phys_base: u64,
         idx: NodeIdx,
-        path: &mut Path,
+        path: &mut aa::Path,
     ) -> (NodeIdx, NodeIdx)
     {
         let (mut below, mut above) = (NODE_NULL, NODE_NULL);
         let mut cur = self.root;
-        while let Some((p, left, right, _)) = read::<ByAddress, S>(arena, cur)
+        while let Some((n, left, right)) = aa::read::<ByAddress, S>(arena, cur)
         {
-            if (p.phys_base, cur) < (phys_base, idx)
+            if (n.key(), cur) < (phys_base, idx)
             {
                 path.push(cur, Side::Right);
                 below = cur;
@@ -1029,8 +661,8 @@ impl FreePool
     /// the caller (still holding the run).
     fn unlink<S: SlotStore>(&mut self, arena: &mut Arena<S>, idx: NodeIdx, p: PooledRun)
     {
-        self.root = tree_remove::<ByAddress, S>(arena, self.root, idx);
-        self.sizes = tree_remove::<BySize, S>(arena, self.sizes, idx);
+        self.root = aa::remove::<ByAddress, S>(arena, self.root, idx);
+        self.sizes = aa::remove::<BySize, S>(arena, self.sizes, idx);
         let pages = p.run().page_count;
         // `p` was a filed run, so both counters include it.
         *self.free_pages.get_mut() = self
@@ -1069,14 +701,9 @@ impl FreePool
             update(arena, idx, |q| q.set_run(run));
             return;
         }
-        self.sizes = tree_remove::<BySize, S>(arena, self.sizes, idx);
-        update(arena, idx, |q| {
-            q.set_run(run);
-            BySize::set_level(q, 1);
-            q.smaller = NODE_NULL;
-            q.larger = NODE_NULL;
-        });
-        self.sizes = tree_insert::<BySize, S>(arena, self.sizes, idx);
+        self.sizes = aa::remove::<BySize, S>(arena, self.sizes, idx);
+        update(arena, idx, |q| q.set_run(run));
+        self.sizes = aa::insert::<BySize, S>(arena, self.sizes, idx);
     }
 
     /// The key (page count, slot) of the run next to the one at `idx` in the
@@ -1091,7 +718,7 @@ impl FreePool
         side: Side,
     ) -> Option<(u64, NodeIdx)>
     {
-        let (p, left, right, _) = read::<BySize, S>(arena, idx)?;
+        let (n, left, right) = aa::read::<BySize, S>(arena, idx)?;
         let mut at = match side
         {
             Side::Left => left,
@@ -1099,7 +726,7 @@ impl FreePool
         };
         // The child's subtree, if any, holds the neighbour at its edge
         // nearest `idx`.
-        while let Some((c, l, r, _)) = read::<BySize, S>(arena, at)
+        while let Some((c, l, r)) = aa::read::<BySize, S>(arena, at)
         {
             let on = match side
             {
@@ -1108,19 +735,19 @@ impl FreePool
             };
             if on == NODE_NULL
             {
-                return Some((BySize::key(&c), at));
+                return Some((c.key(), at));
             }
             at = on;
         }
         // Else the last node the descent to `idx` leaves toward it from that
         // side.
-        let key = (BySize::key(&p), idx);
+        let key = (n.key(), idx);
         let mut nearest = None;
         let mut cur = self.sizes;
         while cur != idx
         {
-            let (c, l, r, _) = read::<BySize, S>(arena, cur)?;
-            let here = (BySize::key(&c), cur);
+            let (c, l, r) = aa::read::<BySize, S>(arena, cur)?;
+            let here = (c.key(), cur);
             if here < key
             {
                 if side == Side::Left
@@ -1148,21 +775,7 @@ impl FreePool
     #[must_use]
     pub fn covering<S: SlotStore>(&self, arena: &Arena<S>, want: u64) -> Option<NodeIdx>
     {
-        let mut found = None;
-        let mut cur = self.sizes;
-        while let Some((p, l, r, _)) = read::<BySize, S>(arena, cur)
-        {
-            if BySize::key(&p) >= want
-            {
-                found = Some(cur);
-                cur = l;
-            }
-            else
-            {
-                cur = r;
-            }
-        }
-        found
+        aa::at_or_above::<BySize, S>(arena, self.sizes, want)
     }
 
     /// The largest run, the one in the highest slot among runs of its size:
@@ -1170,14 +783,7 @@ impl FreePool
     #[must_use]
     pub fn largest<S: SlotStore>(&self, arena: &Arena<S>) -> Option<NodeIdx>
     {
-        let mut last = None;
-        let mut cur = self.sizes;
-        while let Some((_, _, r, _)) = read::<BySize, S>(arena, cur)
-        {
-            last = Some(cur);
-            cur = r;
-        }
-        last
+        aa::at_or_below::<BySize, S>(arena, self.sizes, u64::MAX)
     }
 
     /// Peel exactly `want` pages off the pooled run at `idx`.
@@ -1346,26 +952,18 @@ impl FreePool
         Ok(grant)
     }
 
-    /// Every run, in physical order, for diagnostics and tests: an in-order
-    /// walk of the address tree.
+    /// Every run, in physical order, for diagnostics and tests: the address
+    /// tree from its first node on, `O(P log P)` slots.
     pub fn for_each<S: SlotStore>(&self, arena: &Arena<S>, mut f: impl FnMut(FreeRun))
     {
-        let mut stack = Path::new();
-        let mut cur = self.root;
-        loop
+        let mut cur = aa::first::<ByAddress, S>(arena, self.root);
+        while let Some(idx) = cur
         {
-            while let Some((_, left, _, _)) = read::<ByAddress, S>(arena, cur)
+            if let Some((n, ..)) = aa::read::<ByAddress, S>(arena, idx)
             {
-                stack.push(cur, Side::Left);
-                cur = left;
+                f(n.0.run());
             }
-            let Some((p, _, right, _)) = stack.pop().and_then(|n| read::<ByAddress, S>(arena, n))
-            else
-            {
-                return;
-            };
-            f(p.run());
-            cur = right;
+            cur = aa::after::<ByAddress, S>(arena, self.root, idx);
         }
     }
 }
@@ -1937,73 +1535,71 @@ mod tests
     /// The slot of the run at `phys_base`, found down the address tree.
     fn find<S: SlotStore>(pool: &FreePool, a: &Arena<S>, phys_base: u64) -> NodeIdx
     {
-        let mut cur = pool.root;
-        while let Some((p, left, right, _)) = read::<ByAddress, S>(a, cur)
-        {
-            if p.phys_base == phys_base
-            {
-                return cur;
-            }
-            cur = if p.phys_base < phys_base { right } else { left };
-        }
-        NODE_NULL
+        aa::find::<ByAddress, S>(a, pool.root, phys_base).unwrap_or(NODE_NULL)
     }
 
-    /// The subtree at `idx` of tree `V`'s nodes in order, appended to `out`,
-    /// after checking each against the AA tree's level rules; returns its
-    /// height.
-    fn walk<V: View, S: SlotStore>(
+    /// The level of the node at `idx` in tree `N`, 0 for none.
+    fn level_in<N: AaNode, S: SlotStore>(a: &Arena<S>, idx: NodeIdx) -> u64
+    {
+        aa::read::<N, S>(a, idx).map_or(0, |(n, ..)| n.level())
+    }
+
+    /// The subtree at `idx` of tree `N`'s nodes in order, appended to `out`
+    /// with their keys, after checking each against the AA tree's level rules;
+    /// returns its height.
+    fn walk<N: AaNode, S: SlotStore>(
         a: &Arena<S>,
         idx: NodeIdx,
-        out: &mut Vec<(NodeIdx, PooledRun)>,
+        out: &mut Vec<(NodeIdx, u64, PooledRun)>,
     ) -> u32
     {
-        let Some((p, left, right, _)) = read::<V, S>(a, idx)
+        let Some((n, left, right)) = aa::read::<N, S>(a, idx)
         else
         {
             return 0;
         };
-        let level = V::level(&p);
+        let level = n.level();
         assert_eq!(
-            level_of::<V, S>(a, left) + 1,
+            level_in::<N, S>(a, left) + 1,
             level,
             "left child not one level below"
         );
-        let right_level = level_of::<V, S>(a, right);
+        let right_level = level_in::<N, S>(a, right);
         assert!(
             right_level == level || right_level + 1 == level,
             "right child neither at nor one below its parent's level"
         );
+        let right_right = aa::read::<N, S>(a, right).map_or(NODE_NULL, |(_, _, r)| r);
         assert!(
-            level_of::<V, S>(a, right_of::<V, S>(a, right)) < level,
+            level_in::<N, S>(a, right_right) < level,
             "two right links on one level"
         );
-        let left_height = walk::<V, S>(a, left, out);
-        out.push((idx, p));
-        let right_height = walk::<V, S>(a, right, out);
+        let left_height = walk::<N, S>(a, left, out);
+        out.push((idx, n.key(), pooled_of(a, idx).unwrap()));
+        let right_height = walk::<N, S>(a, right, out);
         1 + left_height.max(right_height)
     }
 
-    /// The nodes of tree `V` rooted at `root` in order, after checking its
+    /// The nodes of tree `N` rooted at `root` in order, after checking its
     /// level rules, its height (at most `2 * log2(n + 1)`), and that its keys,
     /// then slots, strictly ascend.
-    fn tree<V: View, S: SlotStore>(a: &Arena<S>, root: NodeIdx) -> Vec<(NodeIdx, PooledRun)>
+    fn tree<N: AaNode, S: SlotStore>(a: &Arena<S>, root: NodeIdx) -> Vec<(NodeIdx, PooledRun)>
     {
-        let mut nodes = Vec::new();
-        let height = walk::<V, S>(a, root, &mut nodes);
-        let n = u32::try_from(nodes.len()).unwrap();
+        let mut keyed = Vec::new();
+        let height = walk::<N, S>(a, root, &mut keyed);
+        let n = u32::try_from(keyed.len()).unwrap();
         assert!(
             height <= 2 * ((n + 1).bit_width() - 1).max(1),
             "height {height} for {n} runs"
         );
-        for pair in nodes.windows(2)
+        for pair in keyed.windows(2)
         {
             assert!(
-                (V::key(&pair[0].1), pair[0].0) < (V::key(&pair[1].1), pair[1].0),
+                (pair[0].1, pair[0].0) < (pair[1].1, pair[1].0),
                 "{pair:x?} out of order"
             );
         }
-        nodes
+        keyed.into_iter().map(|(idx, _, p)| (idx, p)).collect()
     }
 
     /// Check every invariant of the pool: each tree keeps the AA rules, its
@@ -2416,41 +2012,35 @@ mod tests
         }
         check(&pool, &a, refuse);
         let idx = pool.root;
-        let before = a.get(idx);
-        let Node::Pooled(p) = before.node
-        else
-        {
-            panic!("the root is a pooled run");
-        };
-        let (sl, sr) = BySize::children(&p, before.next);
-        let s_level = BySize::level(&p);
-        let (al, ar) = ByAddress::children(&p, before.next);
-        let a_level = ByAddress::level(&p);
+        let (by_address, al, ar) = aa::read::<ByAddress, _>(&a, idx).unwrap();
+        let (by_size, sl, sr) = aa::read::<BySize, _>(&a, idx).unwrap();
+        let (a_level, s_level) = (by_address.level(), by_size.level());
+        let run_before = by_address.0.run();
         // Through the address view: new children and level.
-        let mut q = p;
-        ByAddress::set_level(&mut q, a_level + 1);
-        write::<ByAddress, _>(&mut a, idx, q, 7, 9, before.next);
-        let (q, _, _, next) = read::<ByAddress, _>(&a, idx).unwrap();
-        assert_eq!(ByAddress::children(&q, next), (7, 9));
-        assert_eq!(BySize::children(&q, next), (sl, sr));
-        assert_eq!(BySize::level(&q), s_level);
-        assert_eq!(q.run(), p.run());
+        let mut addr = by_address;
+        addr.set_level(a_level + 1);
+        aa::write::<ByAddress, _>(&mut a, idx, addr, 7, 9);
+        let (addr, addr_left, addr_right) = aa::read::<ByAddress, _>(&a, idx).unwrap();
+        assert_eq!((addr_left, addr_right, addr.level()), (7, 9, a_level + 1));
+        let (size, size_left, size_right) = aa::read::<BySize, _>(&a, idx).unwrap();
+        assert_eq!((size_left, size_right, size.level()), (sl, sr, s_level));
+        assert_eq!(size.0.run(), run_before);
         // Through the size view: the slot's link, the address tree's, stays.
-        let mut r = q;
-        BySize::set_level(&mut r, s_level + 1);
-        write::<BySize, _>(&mut a, idx, r, 11, 13, next);
-        let (r, _, _, next) = read::<BySize, _>(&a, idx).unwrap();
-        assert_eq!(BySize::children(&r, next), (11, 13));
-        assert_eq!(ByAddress::children(&r, next), (7, 9));
-        assert_eq!(ByAddress::level(&r), a_level + 1);
-        assert_eq!(BySize::level(&r), s_level + 1);
-        assert_eq!(r.run(), p.run());
+        let mut size = size;
+        size.set_level(s_level + 1);
+        aa::write::<BySize, _>(&mut a, idx, size, 11, 13);
+        let (size, size_left, size_right) = aa::read::<BySize, _>(&a, idx).unwrap();
+        assert_eq!((size_left, size_right, size.level()), (11, 13, s_level + 1));
+        let (addr, addr_left, addr_right) = aa::read::<ByAddress, _>(&a, idx).unwrap();
+        assert_eq!((addr_left, addr_right, addr.level()), (7, 9, a_level + 1));
+        assert_eq!(addr.0.run(), run_before);
         // Both views, put back, leave the pool whole.
-        write::<ByAddress, _>(&mut a, idx, p, al, ar, next);
-        let (p2, ..) = read::<BySize, _>(&a, idx).unwrap();
-        let mut p3 = p2;
-        BySize::set_level(&mut p3, s_level);
-        write::<BySize, _>(&mut a, idx, p3, sl, sr, ar);
+        let mut size = size;
+        size.set_level(s_level);
+        aa::write::<BySize, _>(&mut a, idx, size, sl, sr);
+        let (mut addr, ..) = aa::read::<ByAddress, _>(&a, idx).unwrap();
+        addr.set_level(a_level);
+        aa::write::<ByAddress, _>(&mut a, idx, addr, al, ar);
         check(&pool, &a, refuse);
     }
 
@@ -2459,14 +2049,17 @@ mod tests
     #[test]
     fn the_levels_and_the_page_count_share_the_word_without_overlap()
     {
-        let mut p = PooledRun::leaf(run(1, PAGES_MASK, 0));
+        let mut by_address = ByAddress(PooledRun::leaf(run(1, PAGES_MASK, 0)));
         let top = u64::from(u64::BITS - crate::arena::SLOT_SIZE.trailing_zeros());
-        ByAddress::set_level(&mut p, top);
-        BySize::set_level(&mut p, top - 1);
+        by_address.set_level(top);
+        let mut by_size = BySize(by_address.0);
+        by_size.set_level(top - 1);
+        let mut p = by_size.0;
         assert_eq!(p.run().page_count, PAGES_MASK);
-        assert_eq!((ByAddress::level(&p), BySize::level(&p)), (top, top - 1));
+        let levels = |p: PooledRun| (ByAddress(p).level(), BySize(p).level());
+        assert_eq!(levels(p), (top, top - 1));
         p.set_run(run(2, 5, 0x1000));
-        assert_eq!((ByAddress::level(&p), BySize::level(&p)), (top, top - 1));
+        assert_eq!(levels(p), (top, top - 1));
         assert_eq!(p.run(), run(2, 5, 0x1000));
     }
 

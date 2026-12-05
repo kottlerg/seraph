@@ -5096,10 +5096,13 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// window left; and, while [`Self::window_extends`] (from `last` and
     /// `pool_total`), each further chunk of the window, nearest first
     /// ([`FaultSpan::further`]), by a [`Ledger::fault_shared`] of its own,
-    /// until one is not served. A further chunk is a prefetch, so its refusal
-    /// changes nothing of its own and ends the window, the chunks before it
-    /// recorded. Returns the runs, the faulting chunk's first; each ends as one
-    /// [`Ledger::fault_shared`] recorded does.
+    /// until one is not admitted. The thread's caches must hold what the whole
+    /// window takes ([`Self::shared_window_room`]), or the fault goes to an
+    /// exclusive hold, which takes runs and slots from the pool and the arena,
+    /// so a window is never cut short for want of the caches. A further chunk
+    /// is a prefetch, so its refusal changes nothing of its own and ends the
+    /// window, the chunks before it recorded. Returns the runs, the faulting
+    /// chunk's first; each ends as one [`Ledger::fault_shared`] recorded does.
     ///
     /// # Safety
     /// As [`Ledger::fault_shared`]'s.
@@ -5107,8 +5110,8 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// # Errors
     /// The [`Escalate`] that sends the fault to an exclusive hold, nothing
     /// changed: [`Escalate::Path`] when the window does not cover the
-    /// faulting page's chunk whole, and [`Ledger::fault_shared`]'s for that
-    /// chunk.
+    /// faulting page's chunk whole, [`Self::shared_window_room`]'s, and
+    /// [`Ledger::fault_shared`]'s for that chunk.
     #[expect(
         clippy::too_many_arguments,
         reason = "the fault's record, region and page, the thread's run and slot caches, the \
@@ -5134,12 +5137,17 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         {
             return Err(Escalate::Path);
         }
+        let extends = self.window_extends(last, pool_total);
+        if extends
+        {
+            self.shared_window_room(reg, page, &span, cache, slots)?;
+        }
         // SAFETY: the caller's contract.
         let frame = unsafe { self.fault_shared(rec, reg, page_base, cache, slots, reserve) }?;
         // SAFETY: as above.
         unsafe { self.set_fault_score_shared(reg, span.score) };
         let mut runs = WindowRuns::one(frame);
-        if !self.window_extends(last, pool_total)
+        if !extends
         {
             return Ok(runs);
         }
@@ -5161,6 +5169,54 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             runs.push(frame);
         }
         Ok(runs)
+    }
+
+    /// Whether the caches of the faulting thread hold what the window `span`
+    /// of a fault on the page `page` of region `reg` takes with G held
+    /// shared ([`Ledger::fault_shared_window`]): a run of the run cache
+    /// `cache` for each of its chunks, and in `slots` each node of their
+    /// paths the chunk table lacks ([`chunk::missing_slots_span`]). Read
+    /// under either hold of G, as only the calling thread takes from its
+    /// caches.
+    ///
+    /// # Errors
+    /// [`Escalate::Cache`] or [`Escalate::Slots`] for the cache short of
+    /// the window, [`Escalate::Path`] for a region slot that holds no region.
+    fn shared_window_room(
+        &self,
+        reg: NodeIdx,
+        page: u64,
+        span: &FaultSpan,
+        cache: NodeIdx,
+        slots: &SlotCache,
+    ) -> Result<(), Escalate>
+    {
+        const PAGES: u64 = DEMAND_CHUNK_PAGES as u64;
+        let faulting = page / PAGES;
+        let (mut low, mut high, mut chunks) = (faulting, faulting, 1u64);
+        for index in span
+            .further(page)
+            .take(window::WINDOW_CHUNKS.saturating_sub(1))
+        {
+            low = low.min(index);
+            high = high.max(index);
+            chunks = chunks.saturating_add(1);
+        }
+        if chunks == 1
+        {
+            return Ok(());
+        }
+        if u64::from(self.pool.cache_len(&self.arena, cache)) < chunks
+        {
+            return Err(Escalate::Cache);
+        }
+        let node = self.region_node(reg).ok_or(Escalate::Path)?;
+        let height = chunk::table_height(chunk_count(&node.region()));
+        if slots.len() < chunk::missing_slots_span(&self.arena, node.table, height, low, high)
+        {
+            return Err(Escalate::Slots);
+        }
+        Ok(())
     }
 
     /// Take back the record of `frame` that [`Ledger::back_chunk_pinned`]
@@ -9302,20 +9358,98 @@ mod tests
         assert_eq!(a.region_node(reg).unwrap().fault_score(), span.score);
     }
 
-    /// A further chunk the cache cannot serve ends the window: the chunks
-    /// before it stay recorded and pinned, and it stays unbacked.
+    /// A window whose chunks the thread's run cache cannot all serve goes to
+    /// an exclusive hold before anything changes, as does one whose chunks'
+    /// paths need more slots than the thread's slot cache holds; the same
+    /// window with both caches full is served whole.
     #[test]
-    fn a_shared_window_keeps_the_chunks_before_one_it_cannot_serve()
+    fn a_shared_window_the_caches_cannot_serve_whole_escalates_unchanged()
     {
+        let (va, page) = (BASE + 4 * CHUNK, 4 * u64::from(DEMAND_CHUNK_PAGES));
+        let fault = |l: &mut Ledger<VecStore, VecWords>, rec, reg, cache, slots: &mut SlotCache| {
+            let total = pool_pages(l);
+            // SAFETY: one thread, which owns the caches, reaches the ledger.
+            unsafe {
+                l.fault_shared_window(rec, reg, va, cache, slots, 0, PressureState::START, total)
+            }
+        };
+        let window = |l: &Ledger<VecStore, VecWords>, reg| {
+            let further: Vec<u64> = l.demand_window(reg, va).unwrap().further(page).collect();
+            assert!(further.len() >= 2);
+            core::iter::once(4)
+                .chain(further)
+                .map(|index| BASE + index * CHUNK)
+                .collect::<Vec<u64>>()
+        };
+
+        // Two runs left on the run cache, for a window of three chunks or more.
         let (mut l, rec, reg, cache, mut slots) = shared_fault_ledger(6);
         back_shared_prefix(&l, rec, reg, cache, &mut slots, 4);
+        l.arena.fill_cache(&mut slots);
+        let chunks = window(&l, reg);
+        let score = l.region_node(reg).unwrap().fault_score();
+        let before: Vec<_> = chunks
+            .iter()
+            .map(|&at| shared_fault_state(&l, rec, reg, cache, &slots, at))
+            .collect();
+        assert_eq!(
+            fault(&mut l, rec, reg, cache, &mut slots),
+            Err(Escalate::Cache)
+        );
+        for (&at, state) in chunks.iter().zip(&before)
+        {
+            assert_eq!(&shared_fault_state(&l, rec, reg, cache, &slots, at), state);
+        }
+        assert_eq!(l.region_node(reg).unwrap().fault_score(), score);
+
+        // A full run cache, and one slot, which the faulting chunk's leaf
+        // alone would take.
+        let (mut l, rec, reg, cache, mut slots) = shared_fault_ledger(16);
+        back_shared_prefix(&l, rec, reg, cache, &mut slots, 4);
+        l.arena.fill_cache(&mut slots);
+        let chunks = window(&l, reg);
+        while slots.len() > 1
+        {
+            l.arena.take(&mut slots, Node::Free, NODE_NULL).unwrap();
+        }
+        let before: Vec<_> = chunks
+            .iter()
+            .map(|&at| shared_fault_state(&l, rec, reg, cache, &slots, at))
+            .collect();
+        assert_eq!(
+            fault(&mut l, rec, reg, cache, &mut slots),
+            Err(Escalate::Slots)
+        );
+        for (&at, state) in chunks.iter().zip(&before)
+        {
+            assert_eq!(&shared_fault_state(&l, rec, reg, cache, &slots, at), state);
+        }
+
+        // Both caches full: the whole window.
+        l.arena.fill_cache(&mut slots);
+        let runs = fault(&mut l, rec, reg, cache, &mut slots).unwrap();
+        assert_eq!(
+            runs.frames().iter().map(|f| f.va).collect::<Vec<u64>>(),
+            chunks
+        );
+    }
+
+    /// A further chunk its admission refuses ends the window: the chunks
+    /// before it stay recorded and pinned, and it stays unbacked.
+    #[test]
+    fn a_shared_window_keeps_the_chunks_before_one_it_cannot_admit()
+    {
+        let (mut l, rec, reg, cache, mut slots) = shared_fault_ledger(16);
+        back_shared_prefix(&l, rec, reg, cache, &mut slots, 4);
         let total = pool_pages(&l);
-        // The prefix took slots for its chunks' paths; a full cache leaves the
-        // window's chunks room for theirs.
         l.arena.fill_cache(&mut slots);
         let (va, page) = (BASE + 4 * CHUNK, 4 * u64::from(DEMAND_CHUNK_PAGES));
         let further: Vec<u64> = l.demand_window(reg, va).unwrap().further(page).collect();
         assert!(further.len() >= 2);
+        // A max that admits the faulting chunk and one further chunk.
+        let node = l.budget(rec).unwrap();
+        let subtree = l.arena.counts(node.cells).subtree;
+        l.set_max(rec, subtree + 2 * u64::from(DEMAND_CHUNK_PAGES));
         // SAFETY: one thread, which owns the caches, reaches the ledger.
         let runs = unsafe {
             l.fault_shared_window(
@@ -9337,7 +9471,6 @@ mod tests
             l.chunk_at(reg, BASE + further[1] * CHUNK),
             ChunkEntry::UNBACKED
         );
-        assert_eq!(l.pool.cache_len(&l.arena, cache), 0);
     }
 
     /// An isolated fault backs its whole chunk and raises the score by one; a

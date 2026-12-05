@@ -1128,6 +1128,38 @@ pub fn missing_slots<S: SlotStore>(arena: &Arena<S>, root: NodeIdx, height: u32,
     path.saturating_sub(present)
 }
 
+/// Slots [`set_entry`] allocates to give each chunk from `first` to `last`,
+/// both included, a leaf in the table at `root` of `height` directory levels,
+/// written in any order: the nodes of their paths that do not exist yet, each
+/// counted once. A chunk's path shares with the path of the chunk before it
+/// every node at or above the highest level whose digit of the two indexes
+/// differs ([`digit`]); its missing nodes lie at the bottom of its path
+/// ([`missing_slots`]), so those below that level are its own.
+#[must_use]
+pub fn missing_slots_span<S: SlotStore>(
+    arena: &Arena<S>,
+    root: NodeIdx,
+    height: u32,
+    first: u64,
+    last: u64,
+) -> u64
+{
+    let mut total = missing_slots(arena, root, height, first);
+    let mut prev = first;
+    while prev < last
+    {
+        let index = prev.saturating_add(1);
+        let split = (1..=height)
+            .rev()
+            .find(|&level| digit(index, level) != digit(prev, level))
+            .unwrap_or(0);
+        total =
+            total.saturating_add(missing_slots(arena, root, height, index).min(u64::from(split)));
+        prev = index;
+    }
+    total
+}
+
 /// Write `entry` as the entry of the chunk `index` in the table at `root` of
 /// `height` directory levels, allocating the nodes of its path that do not
 /// exist yet and updating `root` when the table had none. Returns `false`,
@@ -2119,6 +2151,49 @@ mod tests
         assert!(set_entry(&mut a, &mut root, height, 3, stamp(99)));
         assert_eq!(a.free_count(), free);
         assert_eq!(entry(&a, root, height, 3), stamp(99));
+    }
+
+    /// The slots a run of chunks takes, written in either order, are the
+    /// missing nodes of their paths, each counted once, whatever part of the
+    /// table exists: runs inside one directory, and runs across a directory
+    /// boundary of each level.
+    #[test]
+    fn missing_slots_span_counts_each_missing_node_of_the_run_once()
+    {
+        let height = table_height(1000);
+        let runs = [(0, 3), (4, 7), (34, 37), (214, 217), (995, 999), (5, 5)];
+        let existing: [&[u64]; 4] = [&[], &[0], &[36], &[215, 600]];
+        for (first, last) in runs
+        {
+            for before in existing
+            {
+                for descending in [false, true]
+                {
+                    let mut a = arena();
+                    let mut root = NODE_NULL;
+                    for &i in before
+                    {
+                        assert!(set_entry(&mut a, &mut root, height, i, resident(0, 1)));
+                    }
+                    let need = missing_slots_span(&a, root, height, first, last);
+                    let free = a.free_count();
+                    let mut order: Vec<u64> = (first..=last).collect();
+                    if descending
+                    {
+                        order.reverse();
+                    }
+                    for i in order
+                    {
+                        assert!(set_entry(&mut a, &mut root, height, i, resident(0, 1)));
+                    }
+                    assert_eq!(
+                        free - a.free_count(),
+                        need,
+                        "{first}..={last} after {before:?}, descending {descending}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

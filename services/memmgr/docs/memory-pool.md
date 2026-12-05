@@ -474,7 +474,10 @@ order, the faulting chunk's first. In the next section the runs mapped whole are
 other is taken back, so a zero or a map that fails past the faulting chunk only shortens the window.
 The common fault's shared hold serves a window in the same way: the window must cover the faulting
 chunk whole, and each further chunk is recorded as a common fault of its own would be, from the
-thread's cache, its admission refused ending the window. An isolated fault in a sparse region backs
+thread's cache, its admission refused ending the window. The thread's run cache must hold a run for
+every chunk of the window, and its slot cache every node the chunks' paths lack, each counted once,
+or the fault goes to an exclusive hold with nothing changed, so a window is never cut short for want
+of a cache. An isolated fault in a sparse region backs
 less than its chunk, so it takes the exclusive hold. Every chunk of a window is recorded in one
 section, at most `WINDOW_MAX` / `DEMAND_CHUNK_PAGES` (4) chunks, which bounds the section as one
 `FILL_REGION` stretch of `FILL_CHUNKS` chunks bounds its own.
@@ -623,7 +626,8 @@ carved from its own pool:
   first, the run's frame descriptor and the missing nodes of its chunk's path ([Demand
   faults](#demand-faults)), and the free list after. A fault served under a shared hold of G takes
   the path's nodes from the cache alone, its frame descriptor being the run's own slot on the
-  thread's run cache, and goes to an exclusive hold when the cache holds too few. The cache is an
+  thread's run cache, and goes to an exclusive hold when the cache holds too few for its whole
+  window. The cache is an
   array of slot indices in the thread's own state, so a draw from it finds its slot with no read or
   write of any other. A cached slot is off the free list and counts as allocated. In its turn's tail
   ([Receive loop](#receive-loop)), a thread whose cache holds fewer than `SLOT_CACHE_MARK` (4) slots

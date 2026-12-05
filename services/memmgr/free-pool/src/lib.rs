@@ -48,10 +48,10 @@ pub mod short_draw;
 pub mod store;
 
 pub use arena::{
-    Arena, ArenaLayout, Attachment, Commitment, DeferredRun, DiskNode, DiskState, FrameDesc,
-    GrantLink, HolderLink, MemObject, NO_REGION_ID, NODE_NULL, Node, NodeHandle, NodeIdx,
-    OBJECT_MAX_ATTACHMENTS, ProcessCaps, ProcessRecord, RegionIds, RegionNode, SLOT_CACHE_SLOTS,
-    SLOTS_PER_PAGE, Share, SlotCache, SlotStore, ZERO_FRAME_SPAN, ZeroFrame,
+    Arena, ArenaLayout, Attachment, BadgeLink, Commitment, DeferredRun, DiskNode, DiskState,
+    FrameDesc, GrantLink, HolderLink, MemObject, NO_REGION_ID, NODE_NULL, Node, NodeHandle,
+    NodeIdx, OBJECT_MAX_ATTACHMENTS, ProcessCaps, ProcessRecord, RegionIds, RegionNode,
+    SLOT_CACHE_SLOTS, SLOTS_PER_PAGE, Share, SlotCache, SlotStore, ZERO_FRAME_SPAN, ZeroFrame,
 };
 pub use budget::{
     BudgetCells, BudgetNode, ChargeError, Count, NO_MAX, NodeError, NodeSpec,
@@ -67,9 +67,10 @@ pub use disk::{
 pub use fill::{FILL_CHUNKS, FillChunk, FillPath, fill_chunks, fill_path};
 pub use index::{BUCKETS_PER_PAGE, ProcessIndex, WordStore, grant_key, key_of};
 pub use ledger::{
-    BackError, ClockHand, Commit, Escalate, Finds, GRANT_RUN_SLOTS, Ledger, Membership,
-    NO_LEND_VISITS, NoLendStep, PROCESS_SLOTS, RegionError, ResizeError, SUB_NODE_SLOTS,
-    SWEEP_SPAN_CHUNKS, SealError, SectionState, SwapError, Teardown, TeardownBudget, Victim,
+    BackError, ClockHand, Commit, Escalate, Finds, GRANT_RUN_SLOTS, HANDLE_SLOTS, Ledger,
+    Membership, NO_LEND_VISITS, NoLendStep, PROCESS_SLOTS, RegionError, ResizeError,
+    SUB_NODE_SLOTS, SWEEP_SPAN_CHUNKS, SealError, SectionState, SwapError, Teardown,
+    TeardownBudget, Victim,
 };
 pub use object_va::ObjectVa;
 pub use pool::{
@@ -77,8 +78,8 @@ pub use pool::{
     RefillRuns, SelectError, cache_bound,
 };
 pub use pressure::{
-    PRESSURE_BAND_DIVISOR, PRESSURE_LOW_DIVISOR, PressureBits, PressureLevel, PressureSignal,
-    PressureState, band, normal_room, pressure_level,
+    PRESSURE_BAND_DIVISOR, PRESSURE_LOW_DIVISOR, PRESSURE_SLICE, PassStep, PressureBits,
+    PressureLevel, PressurePass, PressureSignal, PressureState, band, normal_room, pressure_level,
 };
 pub use residency::{RESIDENCY_VISITS, Residency};
 pub use short_draw::{SHORT_DRAW_PROTECTED, ShortDraw};

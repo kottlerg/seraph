@@ -19,6 +19,13 @@
 //! ([`bench::CycleRate::window_counted`]), and a window whose counter did not
 //! count its elapsed time is left out.
 //!
+//! That window also holds each process's wake by its start byte and the wait
+//! for the slowest one's answer. The rate, `faults_per_s=`, is therefore taken
+//! from the processes' own spans instead: each times its round on the kernel's
+//! elapsed clock and returns the span with its answer, and the rate is the sum
+//! over the processes of each one's chunks per its own mean span
+//! ([`bench::SpanTally`]).
+//!
 //! Around each timed window, outside its counter reads, the observer also
 //! reads memmgr's lock-wait counts (`QUERY_POOL_STATUS`), and after each
 //! result line logs how much they grew over the timed windows
@@ -33,7 +40,7 @@ use std::io::{Read, Write};
 use std::os::seraph::startup_info;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-use bench::{Counters, CycleRate, Value, WINDOW_OPS_KEY, summarize};
+use bench::{Counters, CycleRate, Span, SpanTally, Value, WINDOW_OPS_KEY, summarize};
 use ipc::{IpcMessage, memmgr_errors, memmgr_labels};
 
 use crate::harness::{IdleSpan, Outcome, calibrate, elapsed_us, report, skip};
@@ -43,6 +50,15 @@ const PROGRAM_MODES: &str = "/tests/fixtures/programs/program-modes";
 
 /// The process counts measured.
 const PROCS: [u32; 4] = [1, 2, 4, 8];
+
+/// The largest of [`PROCS`]: the processes one window's spans hold at most.
+const MOST_PROCS: usize = 8;
+
+/// The processes' spans of one process count's timed windows.
+type Spans = SpanTally<MOST_PROCS>;
+
+/// Bytes of a process's answer to a timed round: `d` and two `u64`s.
+const SPAN_ANSWER_BYTES: usize = 17;
 
 /// Pages in one chunk: `DEMAND_CHUNK_PAGES`.
 const CHUNK_PAGES: u64 = 16;
@@ -56,9 +72,6 @@ const WARMUP_WINDOWS: u64 = 2;
 
 /// Timed windows per process count.
 const WINDOWS: u64 = 16;
-
-/// Microseconds in a second, for `faults_per_s=`.
-const MICROS_PER_SECOND: u64 = 1_000_000;
 
 /// The lock-wait counts a `fault_rate locks:` line reports, in its order,
 /// each with the `QUERY_POOL_STATUS` data word that holds it
@@ -164,6 +177,9 @@ struct Measured
     /// receive threads read the same counter on their own CPUs, which
     /// advances at the rate it does on [`BENCH_CPU`].
     rate: CycleRate,
+    /// Each process's spans over the timed windows, on the heap, which keeps
+    /// [`observe`]'s frame under the stack bound.
+    spans: Box<Spans>,
 }
 
 /// Measure `procs` processes and log their line.
@@ -182,10 +198,12 @@ fn line(counters: &Counters, cpus: u32, procs: u32) -> Outcome
             measured.clock_stopped, measured.window_us
         ));
     }
-    let faults_per_s = window_ops
-        .saturating_mul(MICROS_PER_SECOND)
-        .checked_div(measured.window_us)
-        .unwrap_or(0);
+    let faults_per_s = measured.spans.rate_per_s(CHUNKS).ok_or_else(|| {
+        format!(
+            "a process's spans summed to no microsecond: span_us={:?}",
+            measured.spans.mean_span_us()
+        )
+    })?;
     let mut samples = measured.samples;
     report(
         "fault_rate",
@@ -232,6 +250,7 @@ fn line(counters: &Counters, cpus: u32, procs: u32) -> Outcome
             measured.rate.nanos(median)
         );
     }
+    log_spans(&measured.spans, cpus, procs);
     Ok(())
 }
 
@@ -247,6 +266,9 @@ fn observe(counters: &Counters, storm: &mut Storm) -> Result<Measured, String>
     let mut lock_waits = [0u64; LOCK_WAITS.len()];
     let mut holds: [KindHolds; HOLD_KINDS.len()] = core::array::from_fn(|_| KindHolds::default());
     let mut idle = IdleSpan::open();
+    let mut spans = Spans::new(storm.faulters.len())
+        .map(Box::new)
+        .ok_or_else(|| format!("{} processes, at most {MOST_PROCS}", storm.faulters.len()))?;
     let rate = calibrate(counters, timed)?;
     for i in 0..WARMUP_WINDOWS + WINDOWS
     {
@@ -295,6 +317,9 @@ fn observe(counters: &Counters, storm: &mut Storm) -> Result<Measured, String>
                 kind.per_hold.push(per_hold);
             }
         }
+        spans
+            .record(storm.spans())
+            .map_err(|e| format!("the processes' spans: {e:?}"))?;
         elapsed = elapsed.saturating_add(micros);
         if rate.window_counted(cycles, micros, halts)
         {
@@ -314,6 +339,7 @@ fn observe(counters: &Counters, storm: &mut Storm) -> Result<Measured, String>
         lock_waits,
         holds,
         rate,
+        spans,
     })
 }
 
@@ -355,15 +381,26 @@ fn read_pool_counts() -> Result<PoolCounts, String>
     })
 }
 
-/// One window: the counter read, every process started, each one's word that
-/// its chunks are backed awaited, the counter read again, between two reads
-/// of the elapsed clock; its cycles and its elapsed microseconds.
+/// Log the processes' spans of one process count.
+fn log_spans(spans: &Spans, cpus: u32, procs: u32)
+{
+    std::os::seraph::log!(
+        "fault_rate spans: procs={procs} cpus={cpus} span_us={} spread_us={}",
+        spans.mean_span_us().unwrap_or(0),
+        spans.mean_spread_us().unwrap_or(0)
+    );
+}
+
+/// One window: the counter read, every process started on a timed round,
+/// each one's answer that its chunks are backed awaited with its span
+/// ([`Storm::spans`]), the counter read again, between two reads of the
+/// elapsed clock; its cycles and its elapsed microseconds.
 fn window(counters: &Counters, storm: &mut Storm) -> Result<(u64, u64), String>
 {
     let first = elapsed_us()?;
     let cycles = timed(counters, &mut || {
-        storm.send_all(b'g')?;
-        storm.expect_all(b'd')
+        storm.send_all(b't')?;
+        storm.expect_spans()
     })?;
     let last = elapsed_us()?;
     Ok((cycles, last.saturating_sub(first)))
@@ -378,7 +415,14 @@ struct Faulter
 }
 
 /// The processes of one count: process i pinned to CPU i.
-struct Storm(Vec<Faulter>);
+struct Storm
+{
+    /// The processes, process i at index i.
+    faulters: Vec<Faulter>,
+    /// Each process's span of the last timed round, in process order; the
+    /// first `faulters.len()` hold them.
+    spans: [Span; MOST_PROCS],
+}
 
 impl Storm
 {
@@ -386,7 +430,13 @@ impl Storm
     /// from one thread with one store each.
     fn spawn(procs: u32) -> Result<Self, String>
     {
-        let mut storm = Self(Vec::new());
+        let mut storm = Self {
+            faulters: Vec::new(),
+            spans: [Span {
+                start_us: 0,
+                end_us: 0,
+            }; MOST_PROCS],
+        };
         for cpu in 0..procs
         {
             let mut child = Command::new(PROGRAM_MODES)
@@ -408,7 +458,7 @@ impl Storm
                 let _ = child.wait();
                 return Err(format!("the process for CPU {cpu} has no stdio pipes"));
             };
-            storm.0.push(Faulter {
+            storm.faulters.push(Faulter {
                 child,
                 stdin,
                 stdout,
@@ -420,7 +470,7 @@ impl Storm
     /// Send `byte` to every process.
     fn send_all(&mut self, byte: u8) -> Outcome
     {
-        for (cpu, f) in self.0.iter_mut().enumerate()
+        for (cpu, f) in self.faulters.iter_mut().enumerate()
         {
             f.stdin
                 .write_all(&[byte])
@@ -438,7 +488,7 @@ impl Storm
     /// Read one byte from every process, each `byte`.
     fn expect_all(&mut self, byte: u8) -> Outcome
     {
-        for (cpu, f) in self.0.iter_mut().enumerate()
+        for (cpu, f) in self.faulters.iter_mut().enumerate()
         {
             let mut got = [0u8; 1];
             f.stdout.read_exact(&mut got).map_err(|e| {
@@ -460,13 +510,51 @@ impl Storm
         Ok(())
     }
 
+    /// Read every process's answer to a timed round, `d` and its span, into
+    /// [`Storm::spans`].
+    fn expect_spans(&mut self) -> Outcome
+    {
+        for ((cpu, f), span) in self
+            .faulters
+            .iter_mut()
+            .enumerate()
+            .zip(self.spans.iter_mut())
+        {
+            let mut got = [0u8; SPAN_ANSWER_BYTES];
+            f.stdout
+                .read_exact(&mut got)
+                .map_err(|e| format!("read the span of the process for CPU {cpu}: {e}"))?;
+            let [answer, times @ ..] = got;
+            if answer != b'd'
+            {
+                return Err(format!(
+                    "the process for CPU {cpu} answered {:?}, not 'd'",
+                    char::from(answer)
+                ));
+            }
+            let (start, end) = times.split_at(8);
+            let read = |bytes: &[u8]| bytes.try_into().map(u64::from_le_bytes);
+            *span = Span {
+                start_us: read(start).map_err(|_| format!("the span of CPU {cpu}"))?,
+                end_us: read(end).map_err(|_| format!("the span of CPU {cpu}"))?,
+            };
+        }
+        Ok(())
+    }
+
+    /// Each process's span of the last timed round, in process order.
+    fn spans(&self) -> &[Span]
+    {
+        self.spans.get(..self.faulters.len()).unwrap_or_default()
+    }
+
     /// End every process: `x` to each, then its exit, which must be a
     /// success.
     fn end(mut self) -> Outcome
     {
         let sent = self.send_all(b'x');
         let mut first_error = sent.err();
-        for (cpu, mut f) in self.0.into_iter().enumerate()
+        for (cpu, mut f) in self.faulters.into_iter().enumerate()
         {
             // A process that did not take its x ends at its stdin's end.
             drop(f.stdin);

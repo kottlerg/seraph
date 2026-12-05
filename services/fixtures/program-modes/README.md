@@ -276,6 +276,7 @@ owns its t-th slice of them. Once registered it writes `r`, then serves one byte
 | Byte | Action | Answer |
 |---|---|---|
 | `g` | A round: every thread, released together, makes the first store into each chunk of its slice, which is the chunk's fault | `d`, once every thread finished |
+| `t` | A round as for `g`, timed: the main thread reads the kernel's elapsed microseconds (`SystemInfoType::ElapsedUs`), one clock for every CPU, right after it reads the byte and again once every thread finished | `d`, then the two reads, start then end, each 8 bytes little-endian, in one write |
 | `n` | Tears the region down (`unregister_demand_paged`) and registers a fresh one of the same size, so the next round faults chunks no earlier round backed | `r` |
 | `x` | Exits with status 0, the process dying with the region and the pages backed in it | none |
 
@@ -300,6 +301,7 @@ finished, the main thread reads every tag of the region back before it answers.
 | `8` | stdin carried a byte the protocol does not define, or ended |
 | `9` | An answer could not be written to stdout |
 | `10` | A helper thread could not be spawned |
+| `11` | `t`: the kernel's elapsed clock could not be read |
 
 ---
 
@@ -308,7 +310,7 @@ finished, the main thread reads every tag of the region back before it answers.
 | Consumer | Spawn | Expected outcome |
 |---|---|---|
 | svctest `demand_fault_concurrent` | One process per CPU, at least 2 and at most 8, each with 2 threads and 16 chunks per thread, in `verify`; 4 rounds, each after the first on a fresh region, started on all processes at once, then `x` | Every process answers each byte and exits 0; once all are gone, memmgr's all-RAM-accounted identity holds, no page of the pool is in no account beyond the phase's baseline, and nothing stays charged below svctest's node |
-| ubench `fault_rate` | k processes, process i on CPU i, each with 1 thread and 16 chunks, in `touch`; a calibration, then 2 untimed and 16 timed rounds, each on a fresh region | Every process answers each byte and exits 0 |
+| ubench `fault_rate` | k processes, process i on CPU i, each with 1 thread and 16 chunks, in `touch`; a calibration, then 2 untimed and 16 timed rounds, each on a fresh region and started with `t` | Every process answers each byte and exits 0 |
 
 ---
 

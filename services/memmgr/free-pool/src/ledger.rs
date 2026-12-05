@@ -63,10 +63,10 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::aa;
 use crate::arena::{
-    Arena, Attachment, Commitment, DeferredRun, DiskNode, DiskState, FrameDesc, GrantLink,
-    HolderLink, LimitReg, MemObject, NO_REGION_ID, NODE_NULL, Node, NodeHandle, NodeIdx,
-    OBJECT_MAX_ATTACHMENTS, ProcessCaps, ProcessRecord, RegionIds, RegionNode, Share, Slot,
-    SlotCache, SlotStore, ZERO_FRAME_SPAN, ZeroFrame,
+    Arena, Attachment, BadgeLink, Commitment, DeferredRun, DiskNode, DiskState, FrameDesc,
+    GrantLink, HolderLink, LimitReg, MemObject, NO_REGION_ID, NODE_NULL, Node, NodeHandle, NodeIdx,
+    OBJECT_MAX_ATTACHMENTS, OwnedLink, ProcessCaps, ProcessRecord, RegionIds, RegionNode, Share,
+    Slot, SlotCache, SlotStore, ZERO_FRAME_SPAN, ZeroFrame,
 };
 use crate::budget::{self, BudgetCells, BudgetNode, ChargeError, NodeError, NodeSpec};
 use crate::chunk::{self, ChunkEntry, ChunkError, ChunkState, RECLAIM_IDLE_SWEEPS, SealTag};
@@ -78,9 +78,9 @@ use crate::object_va::ObjectVa;
 use crate::pool::{FreePool, MAX_GRANT_RUNS};
 use crate::short_draw::{ShortDraw, Weighed};
 use crate::{
-    CHUNK_BYTES, DEMAND_CHUNK_PAGES, DemandRegion, Evict, FreeRun, PressureBits, PressureLevel,
-    PressureSignal, PressureState, chunk_count, chunk_for, chunk_index, region_contains,
-    regions_overlap,
+    CHUNK_BYTES, DEMAND_CHUNK_PAGES, DemandRegion, Evict, FreeRun, PassStep, PressureBits,
+    PressureLevel, PressurePass, PressureSignal, PressureState, chunk_count, chunk_for,
+    chunk_index, region_contains, regions_overlap,
 };
 
 use syscall_abi::{MAX_HARVEST_PAGES, PAGE_SIZE};
@@ -502,12 +502,19 @@ impl SectionState
 }
 
 /// The slots a process takes ([`Ledger::insert_process`]): its record, its
-/// caps and its budget node ([`budget::NODE_SLOTS`]).
-pub const PROCESS_SLOTS: u64 = budget::NODE_SLOTS + 2;
+/// caps, its node of the record tree and its budget node
+/// ([`budget::NODE_SLOTS`]).
+pub const PROCESS_SLOTS: u64 = budget::NODE_SLOTS + 3;
 
 /// The slots a sub-node takes ([`Ledger::create_sub_node`]): the node
-/// ([`budget::NODE_SLOTS`]) and its handle state.
-pub const SUB_NODE_SLOTS: u64 = budget::NODE_SLOTS + 1;
+/// ([`budget::NODE_SLOTS`]), its handle state and the state's link on its
+/// owner's list ([`HANDLE_SLOTS`]).
+pub const SUB_NODE_SLOTS: u64 = budget::NODE_SLOTS + HANDLE_SLOTS;
+
+/// The slots a handle state takes, a node handle state or a memory object
+/// ([`Ledger::attach_record_handle`], [`Ledger::seal_object`]): the state and
+/// its [`OwnedLink`] on its owner's list.
+pub const HANDLE_SLOTS: u64 = 2;
 
 /// The slots a grant of [`MAX_GRANT_RUNS`] runs takes, two a run
 /// ([`Ledger::push_grant`]): its frame descriptor and its grant-index link.
@@ -580,16 +587,23 @@ pub struct Ledger<S, W>
     object_va: ObjectVa,
     /// The first memory object that nothing names any more and whose frames
     /// wait for memmgr to unmap its own view of them, the others chained
-    /// through [`MemObject::owned_next`] ([`Self::retiring_object`]).
+    /// through [`MemObject::owned`] ([`Self::retiring_object`]).
     retiring: NodeIdx,
     /// The first memory object off that list whose view memmgr has unmapped
     /// and whose frames wait to go to the pool, the others chained the same
     /// way ([`Self::retire_drained`]).
     draining: NodeIdx,
-    /// The first node handle state dropped with processes on its holder
-    /// list, whose links wait for their donation-end sends, the others
-    /// chained through [`NodeHandle::owned_next`] ([`Self::retire_released`]).
+    /// The first node handle state dropped with processes in its holder
+    /// tree, whose links wait for their donation-end sends, the others
+    /// chained through [`NodeHandle::owned`] ([`Self::retire_released`]).
     released: NodeIdx,
+    /// The root of the record tree, the records in badge order
+    /// ([`BadgeLink`]; [`Self::next_record`]), [`NODE_NULL`] for none.
+    records: NodeIdx,
+    /// The pass telling the registrants of a change of pressure level and of
+    /// an opening of the draw room, over the record tree
+    /// ([`Self::pressure_step`]).
+    pressure_pass: PressurePass,
     /// The eviction clock's passes ended, wrapping: the pass a node's sweep
     /// is decided for ([`budget::visit`]).
     pass: u32,
@@ -639,6 +653,8 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             retiring: NODE_NULL,
             draining: NODE_NULL,
             released: NODE_NULL,
+            records: NODE_NULL,
+            pressure_pass: PressurePass::NEW,
             pass: 0,
             q_max: 0,
             q_next: 0,
@@ -1187,6 +1203,8 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             | Node::Cache(_)
             | Node::Grant(_)
             | Node::Cells(_)
+            | Node::Badge(_)
+            | Node::Owned(_)
             | Node::Holder(_) => None,
         }
     }
@@ -1216,6 +1234,8 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             | Node::Reclaim(_)
             | Node::Cache(_)
             | Node::Grant(_)
+            | Node::Badge(_)
+            | Node::Owned(_)
             | Node::Cells(_)
             | Node::Holder(_) => None,
         }
@@ -1246,6 +1266,8 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             | Node::ZeroFrame(_)
             | Node::Reclaim(_)
             | Node::Cache(_)
+            | Node::Badge(_)
+            | Node::Owned(_)
             | Node::Grant(_)
             | Node::Cells(_)
             | Node::Holder(_) => None,
@@ -1300,6 +1322,8 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             | Node::Object(_)
             | Node::ZeroFrame(_)
             | Node::Reclaim(_)
+            | Node::Badge(_)
+            | Node::Owned(_)
             | Node::Cache(_)
             | Node::Grant(_)
             | Node::Cells(_)
@@ -1327,9 +1351,9 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// # Errors
     /// [`NodeError::Parent`] for a parent the node cannot take;
     /// [`NodeError::NoSlot`] when the arena has fewer than the
-    /// [`PROCESS_SLOTS`] free slots outside its reserve the record, its caps
-    /// and its node take, or the index has no bucket storage. Nothing is left
-    /// allocated then.
+    /// [`PROCESS_SLOTS`] free slots outside its reserve the record, its caps,
+    /// its node of the record tree and its budget node take, or the index has
+    /// no bucket storage. Nothing is left allocated then.
     pub fn insert_process(&mut self, badge: u64, spec: NodeSpec) -> Result<NodeIdx, NodeError>
     {
         if self.arena.available() < PROCESS_SLOTS
@@ -1366,13 +1390,25 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             budget::unref(&mut self.arena, node);
             return Err(NodeError::NoSlot);
         };
-        if !self.index.insert(&mut self.arena, rec)
+        let Some(link) = self
+            .arena
+            .alloc(Node::Badge(BadgeLink::new(badge, rec)), NODE_NULL)
+        else
         {
             self.arena.free(rec);
             self.arena.free(caps);
             budget::unref(&mut self.arena, node);
             return Err(NodeError::NoSlot);
+        };
+        if !self.index.insert(&mut self.arena, rec)
+        {
+            self.arena.free(link);
+            self.arena.free(rec);
+            self.arena.free(caps);
+            budget::unref(&mut self.arena, node);
+            return Err(NodeError::NoSlot);
         }
+        self.records = aa::insert::<BadgeLink, _>(&mut self.arena, self.records, link);
         Ok(rec)
     }
 
@@ -1523,6 +1559,8 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             | Node::Disk(_)
             | Node::Object(_)
             | Node::ZeroFrame(_)
+            | Node::Badge(_)
+            | Node::Owned(_)
             | Node::Reclaim(_)
             | Node::Cache(_)
             | Node::Grant(_)
@@ -1554,6 +1592,8 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             | Node::Handle(_)
             | Node::Disk(_)
             | Node::Object(_)
+            | Node::Badge(_)
+            | Node::Owned(_)
             | Node::ZeroFrame(_)
             | Node::Reclaim(_)
             | Node::Cache(_)
@@ -1599,8 +1639,9 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     ///
     /// # Errors
     /// [`NodeError::Parent`] when `rec` holds no record;
-    /// [`NodeError::NoSlot`] when the arena has no free slot outside its
-    /// reserve or the index no bucket storage.
+    /// [`NodeError::NoSlot`] when the arena has fewer than the
+    /// [`HANDLE_SLOTS`] free slots outside its reserve the state and its owned
+    /// link take, or the index no bucket storage.
     pub fn attach_record_handle(&mut self, rec: NodeIdx, key: u64) -> Result<NodeIdx, NodeError>
     {
         let node = self.record(rec).ok_or(NodeError::Parent)?.budget;
@@ -1674,13 +1715,20 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     fn attach(&mut self, rec: NodeIdx, node: NodeIdx, key: u64) -> Result<NodeIdx, NodeError>
     {
         let r = self.record(rec).ok_or(NodeError::Parent)?;
-        let caps = self.caps(rec).ok_or(NodeError::Parent)?;
+        if self.caps(rec).is_none()
+        {
+            return Err(NodeError::Parent);
+        }
+        if self.arena.available() < HANDLE_SLOTS
+        {
+            return Err(NodeError::NoSlot);
+        }
         let state = Node::Handle(NodeHandle {
             key,
             node,
             owner: r.badge,
             limit: NODE_NULL,
-            owned_next: caps.handles,
+            owned: NODE_NULL,
             holders: NODE_NULL,
         });
         let h = self
@@ -1692,7 +1740,18 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             self.arena.free(h);
             return Err(NodeError::NoSlot);
         }
-        self.update_caps(rec, |c| c.handles = h);
+        let Some(link) = self.link_owned(rec, h)
+        else
+        {
+            let _ = self.index.remove(&mut self.arena, key);
+            self.arena.free(h);
+            return Err(NodeError::NoSlot);
+        };
+        if let Some(mut s) = self.handle(h)
+        {
+            s.owned = link;
+            self.arena.set_node(h, Node::Handle(s));
+        }
         budget::set_handle(&mut self.arena, node, h);
         Ok(h)
     }
@@ -1714,10 +1773,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         let s = self.handle(h)?;
         let limit = self.clear_limit(h);
         let _ = self.index.remove(&mut self.arena, s.key);
-        if let Some(rec) = self.find_any(s.owner)
-        {
-            self.unlink_owned(rec, h, s.owned_next);
-        }
+        self.unlink_owned(s.owner, s.owned);
         if s.holders == NODE_NULL
         {
             self.arena.free(h);
@@ -1730,7 +1786,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
                     key: 0,
                     node: NODE_NULL,
                     limit: NODE_NULL,
-                    owned_next: self.released,
+                    owned: self.released,
                     ..s
                 }),
             );
@@ -1766,21 +1822,23 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
                 break;
             };
             taken = taken.saturating_add(1);
-            let link = s.holders;
-            let Node::Holder(hl) = self.arena.get(link).node
+            // The tree is taken whole and nothing else reaches it, so the
+            // rest need not stay balanced ([`aa::pop_first`]).
+            let Some((link, rest)) = aa::pop_first::<HolderLink, _>(&mut self.arena, s.holders)
             else
             {
-                self.released = s.owned_next;
+                self.released = s.owned;
                 self.arena.free(h);
                 continue;
             };
-            if let Some((_, l)) = self
-                .find(hl.badge)
-                .and_then(|rec| self.donation_end_reg(rec))
+            if let Some((hl, _, _)) = aa::read::<HolderLink, _>(&self.arena, link)
+                && let Some((_, l)) = self
+                    .find(hl.badge)
+                    .and_then(|rec| self.donation_end_reg(rec))
             {
                 send(l.cap, l.bits);
             }
-            s.holders = self.arena.get(link).next;
+            s.holders = rest;
             self.arena.set_node(h, Node::Handle(s));
             self.arena.free(link);
         }
@@ -1796,64 +1854,73 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         self.retiring != NODE_NULL || self.draining != NODE_NULL || self.released != NODE_NULL
     }
 
-    /// Unlink the handle state `h`, whose successor is `next`, from the
-    /// list of the record `rec`.
-    fn unlink_owned(&mut self, rec: NodeIdx, h: NodeIdx, next: NodeIdx)
+    /// Link the handle state `state`, a node handle state or a memory object,
+    /// first on the list of the record `rec`: a new [`OwnedLink`] slot,
+    /// which the caller records in the state ([`NodeHandle::owned`],
+    /// [`MemObject::owned`]). `None`, changing nothing, when the arena has
+    /// no free slot outside its reserve or `rec` holds no record.
+    fn link_owned(&mut self, rec: NodeIdx, state: NodeIdx) -> Option<NodeIdx>
     {
-        let Some(caps) = self.caps(rec)
+        let head = self.caps(rec)?.handles;
+        let link = self.arena.alloc(
+            Node::Owned(OwnedLink {
+                state,
+                prev: NODE_NULL,
+            }),
+            head,
+        )?;
+        if let Node::Owned(o) = self.arena.get(head).node
+        {
+            self.arena
+                .set_node(head, Node::Owned(OwnedLink { prev: link, ..o }));
+        }
+        self.update_caps(rec, |c| c.handles = link);
+        Some(link)
+    }
+
+    /// Unlink the [`OwnedLink`] slot `link` from the list of the process
+    /// `owner` and free it, in O(1): the link names the one before it and
+    /// its slot the one after. A slot that holds no link is left alone.
+    fn unlink_owned(&mut self, owner: u64, link: NodeIdx)
+    {
+        let Node::Owned(o) = self.arena.get(link).node
         else
         {
             return;
         };
-        if caps.handles == h
+        let next = self.arena.get(link).next;
+        if let Node::Owned(n) = self.arena.get(next).node
+        {
+            self.arena
+                .set_node(next, Node::Owned(OwnedLink { prev: o.prev, ..n }));
+        }
+        if o.prev != NODE_NULL
+        {
+            self.arena.set_next(o.prev, next);
+        }
+        else if let Some(rec) = self.find_any(owner)
         {
             self.update_caps(rec, |c| c.handles = next);
-            return;
         }
-        let mut cur = caps.handles;
-        while let Some(after) = self.owned_next(cur)
-        {
-            if after == h
-            {
-                self.set_owned_next(cur, next);
-                return;
-            }
-            cur = after;
-        }
+        self.arena.free(link);
     }
 
-    /// The next slot of the owner's list after the handle state `h`, a node
-    /// handle state or a memory object; `None` when `h` holds neither.
-    fn owned_next(&self, h: NodeIdx) -> Option<NodeIdx>
+    /// Drop the handle state that the first link on the list of the record
+    /// `rec`, `link`, names: a node handle state ([`Ledger::drop_handle`]),
+    /// calling `release` with its limit cap when it has one, or a memory
+    /// object's ([`Ledger::release_object`]), which retires once no region
+    /// attaches it. Either unlinks and frees `link`. One step of a teardown
+    /// ([`Self::teardown`]).
+    fn drop_first_owned(&mut self, rec: NodeIdx, link: NodeIdx, release: &mut impl FnMut(u64))
     {
-        if let Some(s) = self.handle(h)
+        let h = if let Node::Owned(o) = self.arena.get(link).node
         {
-            return Some(s.owned_next);
-        }
-        self.object(h).map(|o| o.owned_next)
-    }
-
-    /// Link `next` after the handle state `h` on its owner's list.
-    fn set_owned_next(&mut self, h: NodeIdx, next: NodeIdx)
-    {
-        if let Some(mut s) = self.handle(h)
-        {
-            s.owned_next = next;
-            self.arena.set_node(h, Node::Handle(s));
+            o.state
         }
         else
         {
-            self.set_object(h, |o| o.owned_next = next);
-        }
-    }
-
-    /// Drop the first handle state on the list of the record `rec`, `h`: a
-    /// node handle state ([`Ledger::drop_handle`]), calling `release` with
-    /// its limit cap when it has one, or a memory object's
-    /// ([`Ledger::release_object`]), which retires once no region attaches
-    /// it. One step of a teardown ([`Self::teardown`]).
-    fn drop_first_owned(&mut self, rec: NodeIdx, h: NodeIdx, release: &mut impl FnMut(u64))
-    {
+            NODE_NULL
+        };
         if self.release_object(h)
         {
             return;
@@ -1865,8 +1932,8 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             Some(cap) => release(cap),
             None =>
             {
-                // A list entry that is no handle state cannot arise; cut the
-                // list there rather than loop on it.
+                // A list entry that names no handle state cannot arise; cut
+                // the list there rather than loop on it.
                 self.update_caps(rec, |c| c.handles = NODE_NULL);
             }
         }
@@ -1890,7 +1957,10 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     ) -> Result<u64, NodeError>
     {
         let mut s = self.handle(h).ok_or(NodeError::Parent)?;
-        let caps = self.caps(by).ok_or(NodeError::Parent)?;
+        if self.caps(by).is_none()
+        {
+            return Err(NodeError::Parent);
+        }
         let reg = self
             .arena
             .alloc(
@@ -1899,12 +1969,17 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
                     bits,
                     handle: h,
                     by,
-                    by_next: caps.limits,
+                    by_next: NODE_NULL,
+                    by_prev: NODE_NULL,
                 }),
                 NODE_NULL,
             )
             .ok_or(NodeError::NoSlot)?;
-        self.update_caps(by, |c| c.limits = reg);
+        // After the donation-end registration, which stays the head.
+        let after = self
+            .donation_end_reg(by)
+            .map_or(NODE_NULL, |(head, _)| head);
+        self.link_limit(by, reg, after);
         let prior = self.clear_limit(h);
         s.limit = reg;
         self.arena.set_node(h, Node::Handle(s));
@@ -1929,35 +2004,64 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         let reg = s.limit;
         s.limit = NODE_NULL;
         self.arena.set_node(h, Node::Handle(s));
-        self.unlink_limit(l.by, reg, l.by_next);
+        self.unlink_limit(reg, l);
         self.arena.free(reg);
         l.cap
     }
 
-    /// Unlink the registration `reg`, whose successor is `next`, from the
-    /// list of the record `by`.
-    fn unlink_limit(&mut self, by: NodeIdx, reg: NodeIdx, next: NodeIdx)
+    /// Link the registration `reg` into the list of the record `by`, after
+    /// the registration `after`, or at the head for [`NODE_NULL`].
+    fn link_limit(&mut self, by: NodeIdx, reg: NodeIdx, after: NodeIdx)
     {
-        let Some(caps) = self.caps(by)
+        let (prev, next) = if let Some(mut prev) = self.limit_reg(after)
+        {
+            let next = prev.by_next;
+            prev.by_next = reg;
+            self.arena.set_node(after, Node::Limit(prev));
+            (after, next)
+        }
         else
         {
-            return;
+            let next = self.caps(by).map_or(NODE_NULL, |c| c.limits);
+            self.update_caps(by, |c| c.limits = reg);
+            (NODE_NULL, next)
         };
-        if caps.limits == reg
+        if let Some(mut n) = self.limit_reg(next)
         {
-            self.update_caps(by, |c| c.limits = next);
-            return;
+            n.by_prev = reg;
+            self.arena.set_node(next, Node::Limit(n));
         }
-        let mut cur = caps.limits;
-        while let Some(mut l) = self.limit_reg(cur)
+        if let Some(mut l) = self.limit_reg(reg)
         {
-            if l.by_next == reg
+            l.by_prev = prev;
+            l.by_next = next;
+            self.arena.set_node(reg, Node::Limit(l));
+        }
+    }
+
+    /// Unlink the registration `l` in slot `reg` from its registrant's
+    /// list, through its two links.
+    fn unlink_limit(&mut self, reg: NodeIdx, l: LimitReg)
+    {
+        match self.limit_reg(l.by_prev)
+        {
+            Some(mut prev) =>
             {
-                l.by_next = next;
-                self.arena.set_node(cur, Node::Limit(l));
-                return;
+                prev.by_next = l.by_next;
+                self.arena.set_node(l.by_prev, Node::Limit(prev));
             }
-            cur = l.by_next;
+            None =>
+            {
+                if self.caps(l.by).is_some_and(|c| c.limits == reg)
+                {
+                    self.update_caps(l.by, |c| c.limits = l.by_next);
+                }
+            }
+        }
+        if let Some(mut next) = self.limit_reg(l.by_next)
+        {
+            next.by_prev = l.by_prev;
+            self.arena.set_node(l.by_next, Node::Limit(next));
         }
     }
 
@@ -1971,7 +2075,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         {
             Some(l) if l.handle == NODE_NULL =>
             {
-                self.update_caps(rec, |c| c.limits = l.by_next);
+                self.unlink_limit(reg, l);
                 self.arena.free(reg);
                 release(l.cap);
             }
@@ -1991,8 +2095,9 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// Register `cap` as the donation-end Notification of the record `rec`,
     /// signalled with `bits` when the handle state of a node it holds grants
     /// charged to ends ([`Ledger::retire_released`]), in place of any
-    /// earlier one. The registration is a [`LimitReg`] on no handle state, on
-    /// the record's [`ProcessCaps::limits`] list, and goes with the record
+    /// earlier one. The registration is a [`LimitReg`] on no handle state, at
+    /// the head of the record's [`ProcessCaps::limits`] list, where
+    /// [`Self::donation_end_reg`] reads it, and goes with the record
     /// ([`Ledger::teardown`]). Returns the cap it replaces, `0` for none,
     /// for the caller to delete.
     ///
@@ -2003,7 +2108,10 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     pub fn set_donation_end(&mut self, rec: NodeIdx, cap: u64, bits: u64)
     -> Result<u64, NodeError>
     {
-        let caps = self.caps(rec).ok_or(NodeError::Parent)?;
+        if self.caps(rec).is_none()
+        {
+            return Err(NodeError::Parent);
+        }
         if let Some((reg, l)) = self.donation_end_reg(rec)
         {
             self.arena
@@ -2018,33 +2126,29 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
                     bits,
                     handle: NODE_NULL,
                     by: rec,
-                    by_next: caps.limits,
+                    by_next: NODE_NULL,
+                    by_prev: NODE_NULL,
                 }),
                 NODE_NULL,
             )
             .ok_or(NodeError::NoSlot)?;
-        self.update_caps(rec, |c| c.limits = reg);
+        self.link_limit(rec, reg, NODE_NULL);
         Ok(0)
     }
 
     /// The donation-end registration of the record `rec`
-    /// ([`Ledger::set_donation_end`]), with its slot.
+    /// ([`Ledger::set_donation_end`]), with its slot: the head of its limit
+    /// list when that is on no handle state.
     fn donation_end_reg(&self, rec: NodeIdx) -> Option<(NodeIdx, LimitReg)>
     {
-        let mut cur = self.caps(rec)?.limits;
-        while let Some(l) = self.limit_reg(cur)
-        {
-            if l.handle == NODE_NULL
-            {
-                return Some((cur, l));
-            }
-            cur = l.by_next;
-        }
-        None
+        let head = self.caps(rec)?.limits;
+        self.limit_reg(head)
+            .filter(|l| l.handle == NODE_NULL)
+            .map(|l| (head, l))
     }
 
     /// Count one more frame charged to the budget node `node` held by the
-    /// process `badge` on the holder list of the node's handle state, adding
+    /// process `badge` in the holder tree of the node's handle state, adding
     /// a link for a first frame. Returns `false`, changing nothing, when the
     /// node has no handle state or the link takes a slot the arena has not
     /// outside its reserve.
@@ -2060,25 +2164,21 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         {
             return false;
         };
-        if let Some((link, _, hl)) = self.holder_link(s.holders, badge)
+        if let Some((link, hl)) = self.holder_link(s.holders, badge)
         {
-            self.arena.set_node(
-                link,
-                Node::Holder(HolderLink {
-                    frames: hl.frames.saturating_add(1),
-                    ..hl
-                }),
-            );
+            let frames = hl.frames.saturating_add(1);
+            self.arena
+                .set_node(link, Node::Holder(hl.with_frames(frames)));
             return true;
         }
         let Some(link) = self
             .arena
-            .alloc(Node::Holder(HolderLink { badge, frames: 1 }), s.holders)
+            .alloc(Node::Holder(HolderLink::new(badge, 1)), NODE_NULL)
         else
         {
             return false;
         };
-        s.holders = link;
+        s.holders = aa::insert::<HolderLink, _>(&mut self.arena, s.holders, link);
         self.arena.set_node(h, Node::Handle(s));
         true
     }
@@ -2098,51 +2198,29 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         {
             return;
         };
-        let Some((link, prev, hl)) = self.holder_link(s.holders, badge)
+        let Some((link, hl)) = self.holder_link(s.holders, badge)
         else
         {
             return;
         };
         if hl.frames > 1
         {
-            self.arena.set_node(
-                link,
-                Node::Holder(HolderLink {
-                    frames: hl.frames.saturating_sub(1),
-                    ..hl
-                }),
-            );
+            let frames = hl.frames.saturating_sub(1);
+            self.arena
+                .set_node(link, Node::Holder(hl.with_frames(frames)));
             return;
         }
-        let next = self.arena.get(link).next;
-        if prev == NODE_NULL
-        {
-            s.holders = next;
-            self.arena.set_node(h, Node::Handle(s));
-        }
-        else
-        {
-            self.arena.set_next(prev, next);
-        }
+        s.holders = aa::remove::<HolderLink, _>(&mut self.arena, s.holders, link);
+        self.arena.set_node(h, Node::Handle(s));
         self.arena.free(link);
     }
 
-    /// The link of the process `badge` on the holder list headed by `head`,
-    /// with its slot and its predecessor's, [`NODE_NULL`] for the head.
-    fn holder_link(&self, head: NodeIdx, badge: u64) -> Option<(NodeIdx, NodeIdx, HolderLink)>
+    /// The link of the process `badge` in the holder tree rooted at `root`,
+    /// with its slot: one descent of the tree.
+    fn holder_link(&self, root: NodeIdx, badge: u64) -> Option<(NodeIdx, HolderLink)>
     {
-        let mut prev = NODE_NULL;
-        let mut cur = head;
-        while let Node::Holder(hl) = self.arena.get(cur).node
-        {
-            if hl.badge == badge
-            {
-                return Some((cur, prev, hl));
-            }
-            prev = cur;
-            cur = self.arena.get(cur).next;
-        }
-        None
+        let link = aa::find::<HolderLink, _>(&self.arena, root, badge)?;
+        aa::read::<HolderLink, _>(&self.arena, link).map(|(hl, _, _)| (link, hl))
     }
 
     /// Set the max of the budget node `node` to `max`, clamped to its
@@ -2207,9 +2285,10 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// Begin the teardown of the record `rec`, whose process is dead: mark it
     /// dying, so that no lookup but its teardown's finds it ([`Self::find`],
     /// [`Self::find_dying`]) while its badge stays taken
-    /// ([`Self::key_in_use`]); clear its delegated address-space cap, which
-    /// the process's teardown revoked, so the eviction clock passes the
-    /// record over as one with no address space; and take its pressure
+    /// ([`Self::key_in_use`]); take it out of the record tree, so the
+    /// eviction clock and the pressure pass no longer reach it
+    /// ([`Self::next_record`]); clear its delegated address-space cap, which
+    /// the process's teardown revoked; and take its pressure
     /// registration ([`Self::take_pressure`]). Returns the pressure cap, `0`
     /// for none, for the caller to delete. Nothing changes, and `0` is
     /// returned, for a slot that holds no record or a dying one.
@@ -2222,6 +2301,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         };
         r.region_ids = r.region_ids.doomed();
         self.set_record(rec, r);
+        self.unlink_record(r.badge);
         self.set_aspace_cap(rec, 0);
         self.take_pressure(rec)
     }
@@ -2569,6 +2649,8 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             | Node::Commit(_)
             | Node::Handle(_)
             | Node::Limit(_)
+            | Node::Badge(_)
+            | Node::Owned(_)
             | Node::Disk(_)
             | Node::ZeroFrame(_)
             | Node::Reclaim(_)
@@ -2733,9 +2815,9 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// names no frame of `rec` or a grant charged to a node handle's node
     /// ([`FrameDesc::charge`]), whose charge an object could not carry, or an
     /// id named twice;
-    /// [`SealError::NoSlot`] when the arena has no free slot outside its
-    /// reserve for the object or the index no bucket storage. Nothing changes
-    /// then.
+    /// [`SealError::NoSlot`] when the arena has fewer than the [`HANDLE_SLOTS`]
+    /// free slots outside its reserve the object and its owned link take, or
+    /// the index no bucket storage. Nothing changes then.
     pub fn seal_object(
         &mut self,
         rec: NodeIdx,
@@ -2745,7 +2827,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     ) -> Result<NodeIdx, SealError>
     {
         let r = self.record(rec).ok_or(SealError::NoRecord)?;
-        let caps = self.caps(rec).ok_or(SealError::NoRecord)?;
+        self.caps(rec).ok_or(SealError::NoRecord)?;
         if region_ids.is_empty()
         {
             return Err(SealError::Grants);
@@ -2761,10 +2843,14 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
                 return Err(SealError::Grants);
             }
         }
+        if self.arena.available() < HANDLE_SLOTS
+        {
+            return Err(SealError::NoSlot);
+        }
         let object = Node::Object(MemObject {
             key,
             owner: r.badge,
-            owned_next: caps.handles,
+            owned: NODE_NULL,
             runs: NODE_NULL,
             budget: r.budget,
             attached: 0,
@@ -2780,6 +2866,13 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             self.arena.free(obj);
             return Err(SealError::NoSlot);
         }
+        let Some(link) = self.link_owned(rec, obj)
+        else
+        {
+            let _ = self.index.remove(&mut self.arena, key);
+            self.arena.free(obj);
+            return Err(SealError::NoSlot);
+        };
         // Each frame's address in memmgr's own view, in the order of the ids.
         let mut va = own_va;
         for &id in region_ids
@@ -2813,8 +2906,10 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
                 );
             }
         }
-        self.set_object(obj, |o| o.runs = runs);
-        self.update_caps(rec, |c| c.handles = obj);
+        self.set_object(obj, |o| {
+            o.runs = runs;
+            o.owned = link;
+        });
         Ok(obj)
     }
 
@@ -2840,7 +2935,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             return false;
         }
         let _ = self.index.remove(&mut self.arena, o.key);
-        self.unlink_owned(rec, obj, o.owned_next);
+        self.unlink_owned(o.owner, o.owned);
         let Some(mut r) = self.record(rec)
         else
         {
@@ -2958,13 +3053,10 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             return false;
         };
         let _ = self.index.remove(&mut self.arena, o.key);
-        if let Some(rec) = self.find_any(o.owner)
-        {
-            self.unlink_owned(rec, obj, o.owned_next);
-        }
+        self.unlink_owned(o.owner, o.owned);
         self.set_object(obj, |o| {
             o.live = false;
-            o.owned_next = NODE_NULL;
+            o.owned = NODE_NULL;
         });
         if o.attached == 0
         {
@@ -2991,12 +3083,12 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     }
 
     /// Put the memory object `obj`, which nothing names any more, on the list
-    /// of objects to retire, chained through its `owned_next`, which its
-    /// owner's list no longer uses.
+    /// of objects to retire, chained through its `owned`, which names no link
+    /// on its owner's list any more.
     fn queue_retire(&mut self, obj: NodeIdx)
     {
         let next = self.retiring;
-        self.set_object(obj, |o| o.owned_next = next);
+        self.set_object(obj, |o| o.owned = next);
         self.retiring = obj;
     }
 
@@ -3025,7 +3117,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     pub fn take_retiring(&mut self) -> Option<(NodeIdx, u64, u64)>
     {
         let first = self.retiring_object()?;
-        self.retiring = self.object(first.0).map_or(NODE_NULL, |o| o.owned_next);
+        self.retiring = self.object(first.0).map_or(NODE_NULL, |o| o.owned);
         Some(first)
     }
 
@@ -3037,7 +3129,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         let next = self.draining;
         if self.object(obj).is_some()
         {
-            self.set_object(obj, |o| o.owned_next = next);
+            self.set_object(obj, |o| o.owned = next);
             self.draining = obj;
         }
     }
@@ -3076,7 +3168,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
             let Node::Frame(frame) = self.arena.get(cur).node
             else
             {
-                self.draining = o.owned_next;
+                self.draining = o.owned;
                 self.arena.free(obj);
                 continue;
             };
@@ -3469,21 +3561,57 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         prior
     }
 
-    /// Call `f` with the cap of every pressure registration that `signal`
-    /// sends bits to, and those bits ([`PressureBits::for_signal`]).
-    pub fn for_each_pressure(&self, signal: PressureSignal, mut f: impl FnMut(u64, u64))
+    /// Start the pressure pass of each kind `signal` names, or start it again
+    /// from where the pass stands ([`PressurePass::note`]).
+    pub const fn note_pressure(&mut self, signal: PressureSignal)
     {
-        self.index.for_each(&self.arena, |rec| {
-            if let Some(c) = self.caps(rec)
-                && c.pressure != 0
+        self.pressure_pass.note(signal);
+    }
+
+    /// Whether a pressure pass runs ([`Self::pressure_step`]).
+    #[must_use]
+    pub const fn pressure_due(&self) -> bool
+    {
+        self.pressure_pass.due()
+    }
+
+    /// At most `steps` steps of the pressure pass over the record tree, each
+    /// a record visited or the pass's wrap past the last: `f` is called with
+    /// the cap of each registration visited that its signal sends bits to,
+    /// and those bits ([`PressureBits::for_signal`]). Returns the steps
+    /// taken, fewer than `steps` once the pass ends.
+    pub fn pressure_step(&mut self, steps: u64, mut f: impl FnMut(u64, u64)) -> u64
+    {
+        let mut taken: u64 = 0;
+        while taken < steps
+        {
+            let mut pass = self.pressure_pass;
+            let step = pass.step(|after| {
+                self.record_link_after(after)
+                    .map(|(badge, link)| (badge, link.record()))
+            });
+            self.pressure_pass = pass;
+            match step
             {
-                let bits = c.pressure_bits.for_signal(signal);
-                if bits != 0
+                PassStep::Idle => break,
+                PassStep::Wrapped =>
+                {}
+                PassStep::Visit(rec, signal) =>
                 {
-                    f(c.pressure, bits);
+                    if let Some(c) = self.caps(rec)
+                        && c.pressure != 0
+                    {
+                        let bits = c.pressure_bits.for_signal(signal);
+                        if bits != 0
+                        {
+                            f(c.pressure, bits);
+                        }
+                    }
                 }
             }
-        });
+            taken = taken.saturating_add(1);
+        }
+        taken
     }
 
     /// Account `frame` to `rec`, charged to its budget node. Returns `false`
@@ -3510,7 +3638,7 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     /// held by memmgr's `cap_slot`, to `rec`, marked with `va` (the
     /// service's caller-owned-mapping marker) and the record's next region
     /// id, which it returns for the grant reply. The grant is charged to the
-    /// budget node `charge`, a node with handle state, on whose holder list
+    /// budget node `charge`, a node with handle state, in whose holder tree
     /// `rec` is counted ([`HolderLink`]), or to the record's own node for
     /// [`NODE_NULL`]. The grant takes two slots: its frame, and its link in the
     /// grant index ([`GrantLink`]). `None` when the arena has no two free
@@ -3590,8 +3718,8 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
         }
     }
 
-    /// Take the frame `f` off the count of its holder, the record `r`, on the
-    /// holder list of its charge node ([`Ledger::drop_holder_frame`]), and
+    /// Take the frame `f` off the count of its holder, the record `r`, in the
+    /// holder tree of its charge node ([`Ledger::drop_holder_frame`]), and
     /// return the node it is charged to ([`Ledger::charged_node`]), for the
     /// caller to release the charge from.
     fn unhold(&mut self, r: &ProcessRecord, f: &FrameDesc) -> NodeIdx
@@ -6352,20 +6480,35 @@ impl<S: SlotStore, W: WordStore> Ledger<S, W>
     }
 
     /// The record of the least badge above `after`, or of the least badge
-    /// for `None`: record order ([`ClockHand`]), which a walk of every
-    /// indexed slot finds whatever order the index chains hold them in.
+    /// for `None`: record order ([`ClockHand`]), a descent of the record
+    /// tree.
     fn next_record(&self, after: Option<u64>) -> Option<NodeIdx>
     {
-        let mut next: Option<(u64, NodeIdx)> = None;
-        self.index.for_each(&self.arena, |idx| {
-            if let Some(r) = self.record(idx)
-                && after.is_none_or(|a| r.badge > a)
-                && next.is_none_or(|(b, _)| r.badge < b)
-            {
-                next = Some((r.badge, idx));
-            }
-        });
-        next.map(|(_, idx)| idx)
+        self.record_link_after(after).map(|(_, link)| link.record())
+    }
+
+    /// The badge and the record slot of the least badge above `after`, or of
+    /// the least badge for `None`, from the record tree; `None` past the
+    /// last.
+    fn record_link_after(&self, after: Option<u64>) -> Option<(u64, BadgeLink)>
+    {
+        let at = match after
+        {
+            Some(badge) => aa::above::<BadgeLink, _>(&self.arena, self.records, badge),
+            None => aa::first::<BadgeLink, _>(&self.arena, self.records),
+        }?;
+        aa::read::<BadgeLink, _>(&self.arena, at).map(|(link, _, _)| (link.badge(), link))
+    }
+
+    /// Take the node of the process `badge` out of the record tree and free
+    /// its slot.
+    fn unlink_record(&mut self, badge: u64)
+    {
+        if let Some(link) = aa::find::<BadgeLink, _>(&self.arena, self.records, badge)
+        {
+            self.records = aa::remove::<BadgeLink, _>(&mut self.arena, self.records, link);
+            self.arena.free(link);
+        }
     }
 
     /// The region of `rec` that holds `va`, else the lowest-based one above
@@ -6890,6 +7033,18 @@ mod tests
         l
     }
 
+    /// A test ledger whose arena has `pages` pages of slots.
+    fn ledger_with_arena_pages(pages: u32) -> Ledger<VecStore, VecWords>
+    {
+        let mut l = ledger();
+        for _ in 1..pages
+        {
+            // SAFETY: as in `ledger`.
+            unsafe { l.arena.add_page() };
+        }
+        l
+    }
+
     fn frame(cap_slot: u64, page_count: u32, phys_base: u64, va: u64) -> FrameDesc
     {
         FrameDesc {
@@ -7018,9 +7173,7 @@ mod tests
         assert_eq!(l.set_pressure(rec, 20, level(0b10)), Some(0));
         // The first cap comes back for the caller to delete.
         assert_eq!(l.set_pressure(rec, 21, level(0b100)), Some(20));
-        let mut seen = Vec::new();
-        l.for_each_pressure(LEVEL, |cap, bits| seen.push((cap, bits)));
-        assert_eq!(seen, [(21, 0b100)]);
+        assert_eq!(pressure_sends(&mut l, LEVEL), [(21, 0b100)]);
         // The address-space cap beside it is untouched.
         assert_eq!(l.aspace_cap(rec), 5);
         // An index that names no record registers nothing.
@@ -7042,9 +7195,105 @@ mod tests
         l.set_pressure(b, 31, bits).unwrap();
         assert_eq!(l.take_pressure(a), 30);
         assert_eq!(l.take_pressure(a), 0);
+        assert_eq!(pressure_sends(&mut l, LEVEL), [(31, 1)]);
+    }
+
+    /// A pass over more records than a slice takes several slices, each of at
+    /// most the steps it is given; a record that goes mid-pass is sent
+    /// nothing more, one that comes mid-pass may be sent or not, and every
+    /// other registrant is sent once.
+    #[test]
+    fn a_pressure_pass_runs_in_slices_over_the_record_tree()
+    {
+        const SLICE: u64 = 4;
+        let mut l = ledger_with_arena_pages(2);
+        let bits = PressureBits {
+            level: 1,
+            draw_room: 0,
+        };
+        let records = 2 * SLICE + 2;
+        for badge in 1..=records
+        {
+            let rec = l.insert_process(badge, NodeSpec::TOP).unwrap();
+            l.set_pressure(rec, 1000 + badge, bits).unwrap();
+        }
+        l.note_pressure(LEVEL);
         let mut seen = Vec::new();
-        l.for_each_pressure(LEVEL, |cap, _| seen.push(cap));
-        assert_eq!(seen, [31]);
+        let mut slices = 0;
+        while l.pressure_due()
+        {
+            let taken = l.pressure_step(SLICE, |cap, _| seen.push(cap));
+            assert!(taken <= SLICE);
+            slices += 1;
+            if slices == 1
+            {
+                // Past the first slice: one record visited goes, one not
+                // yet visited goes, and a new one comes.
+                l.remove_process(1, pool_all, |_| {}).unwrap();
+                l.remove_process(records, pool_all, |_| {}).unwrap();
+                let rec = l.insert_process(records + 1, NodeSpec::TOP).unwrap();
+                l.set_pressure(rec, 1000 + records + 1, bits).unwrap();
+            }
+        }
+        assert_eq!(slices, 3);
+        let mut expect: Vec<u64> = (1..records).map(|b| 1000 + b).collect();
+        expect.push(1000 + records + 1);
+        assert_eq!(seen, expect);
+    }
+
+    /// The record tree holds every live record once, in badge order, under
+    /// inserts and removals in any order, and gives each node back.
+    #[test]
+    fn the_record_tree_orders_every_live_record_by_badge()
+    {
+        let mut l = ledger_with_arena_pages(6);
+        let free = l.arena.free_count();
+        let mut live = std::collections::BTreeSet::new();
+        let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+        for _ in 0..300
+        {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let badge = seed % 40 + 1;
+            if live.contains(&badge)
+            {
+                l.remove_process(badge, pool_all, |_| {}).unwrap();
+                let _ = live.remove(&badge);
+            }
+            else
+            {
+                l.insert_process(badge, NodeSpec::TOP).unwrap();
+                let _ = live.insert(badge);
+            }
+            let mut order = Vec::new();
+            let mut after = None;
+            while let Some(rec) = l.next_record(after)
+            {
+                let badge = l.record(rec).unwrap().badge;
+                assert_eq!(l.find(badge), Some(rec));
+                order.push(badge);
+                after = Some(badge);
+            }
+            assert!(order.iter().copied().eq(live.iter().copied()));
+        }
+        for badge in core::mem::take(&mut live)
+        {
+            l.remove_process(badge, pool_all, |_| {}).unwrap();
+        }
+        assert_eq!(l.records, NODE_NULL);
+        assert_eq!(l.arena.free_count(), free);
+    }
+
+    /// A whole pressure pass for `signal`: what it sends, in record order.
+    fn pressure_sends(l: &mut Ledger<VecStore, VecWords>, signal: PressureSignal)
+    -> Vec<(u64, u64)>
+    {
+        l.note_pressure(signal);
+        let mut seen = Vec::new();
+        l.pressure_step(u64::MAX, |cap, bits| seen.push((cap, bits)));
+        assert!(!l.pressure_due());
+        seen
     }
 
     /// A change of level alone.
@@ -7069,23 +7318,22 @@ mod tests
         };
         l.set_pressure(a, 40, both).unwrap();
         l.set_pressure(b, 41, level_only).unwrap();
-        let sent = |l: &Ledger<VecStore, VecWords>, signal| {
-            let mut seen = Vec::new();
-            l.for_each_pressure(signal, |cap, bits| seen.push((cap, bits)));
+        let sent = |l: &mut Ledger<VecStore, VecWords>, signal| {
+            let mut seen = pressure_sends(l, signal);
             seen.sort_unstable();
             seen
         };
-        assert_eq!(sent(&l, LEVEL), [(40, 0b01), (41, 0b100)]);
+        assert_eq!(sent(&mut l, LEVEL), [(40, 0b01), (41, 0b100)]);
         let opened = PressureSignal {
             level: false,
             draw_room: true,
         };
-        assert_eq!(sent(&l, opened), [(40, 0b10)]);
+        assert_eq!(sent(&mut l, opened), [(40, 0b10)]);
         let both_changed = PressureSignal {
             level: true,
             draw_room: true,
         };
-        assert_eq!(sent(&l, both_changed), [(40, 0b11), (41, 0b100)]);
+        assert_eq!(sent(&mut l, both_changed), [(40, 0b11), (41, 0b100)]);
     }
 
     #[test]
@@ -7784,21 +8032,10 @@ mod tests
         let (r, caps) = (l.record(rec).unwrap(), l.caps(rec).unwrap());
         let mut n = 1;
         let mut cur = caps.handles;
-        loop
+        while let Node::Owned(_) = l.arena.get(cur).node
         {
-            cur = if let Some(s) = l.handle(cur)
-            {
-                s.owned_next
-            }
-            else if let Some(o) = l.object(cur)
-            {
-                o.owned_next
-            }
-            else
-            {
-                break;
-            };
             n += 1;
+            cur = l.arena.get(cur).next;
         }
         cur = caps.limits;
         while let Some(reg) = l.limit_reg(cur)
@@ -9985,6 +10222,8 @@ mod tests
                 | Node::Commit(_)
                 | Node::Handle(_)
                 | Node::Limit(_)
+                | Node::Badge(_)
+                | Node::Owned(_)
                 | Node::Disk(_)
                 | Node::Object(_)
                 | Node::ZeroFrame(_)
@@ -10734,11 +10973,6 @@ mod tests
             },
         )
         .unwrap();
-        let sent = |l: &Ledger<VecStore, VecWords>, signal| {
-            let mut seen = Vec::new();
-            l.for_each_pressure(signal, |cap, bits| seen.push((cap, bits)));
-            seen
-        };
         // The draw room taken to 0 pages: the turn reads it closed, and its
         // closing is signalled to no one.
         let room = l.draw_room(l.draw_floor(total));
@@ -10752,26 +10986,26 @@ mod tests
             level,
             draw_open: true,
         };
-        let mut turn = |l: &Ledger<VecStore, VecWords>| {
+        let mut turn = |l: &mut Ledger<VecStore, VecWords>| {
             let now = l.pressure_state(last, total);
             let signal = last.signal(now);
             last = now;
-            (now.draw_open, sent(l, signal))
+            (now.draw_open, pressure_sends(l, signal))
         };
-        assert_eq!(turn(&l), (false, vec![]));
+        assert_eq!(turn(&mut l), (false, vec![]));
         // An eviction for the draw lends an uncommitted chunk and frees its
         // frames: the room is a demand chunk, open, and the opening is
         // signalled with the draw-room bits, once.
         assert!(evict_for_draw(&mut l, rec, open, 0, 1, 0, total));
         assert_eq!(l.draw_room(l.draw_floor(total)), 16);
-        assert_eq!(turn(&l), (true, vec![(40, 0b10)]));
-        assert_eq!(turn(&l), (true, vec![]));
+        assert_eq!(turn(&mut l), (true, vec![(40, 0b10)]));
+        assert_eq!(turn(&mut l), (true, vec![]));
         // A page short of a demand chunk is closed again, unsignalled, and the
         // next opening is signalled again.
         take(&mut l, 1, crate::Fit::Contiguous);
-        assert_eq!(turn(&l), (false, vec![]));
+        assert_eq!(turn(&mut l), (false, vec![]));
         assert!(evict_for_draw(&mut l, rec, open, 1, 2, 0, total));
-        assert_eq!(turn(&l), (true, vec![(40, 0b10)]));
+        assert_eq!(turn(&mut l), (true, vec![(40, 0b10)]));
         assert_eq!(l.pressure_level(level, total), level);
     }
 
@@ -12974,15 +13208,338 @@ mod tests
         assert_eq!(limits(&l, 7), [(42, 2), (41, 1)]);
     }
 
+    /// The limit list of the record `rec`, walked forward, each link's back
+    /// link checked against the walk.
+    fn limit_list(l: &Ledger<VecStore, VecWords>, rec: NodeIdx) -> Vec<(NodeIdx, LimitReg)>
+    {
+        let mut out = Vec::new();
+        let mut prev = NODE_NULL;
+        let mut cur = l.caps(rec).unwrap().limits;
+        while let Some(reg) = l.limit_reg(cur)
+        {
+            assert_eq!(reg.by_prev, prev, "a back link that is not the walk's");
+            assert_eq!(reg.by, rec);
+            out.push((cur, reg));
+            prev = cur;
+            cur = reg.by_next;
+        }
+        assert_eq!(cur, NODE_NULL);
+        out
+    }
+
+    /// Under limit registrations set, replaced and taken in any order, and a
+    /// donation-end registration set and replaced, the registrant's list is
+    /// linked both ways, holds every registration once, keeps the
+    /// donation-end one at its head, and a teardown's drop of each frees
+    /// every slot.
+    #[test]
+    fn the_limit_list_stays_doubly_linked_with_the_donation_end_at_its_head()
+    {
+        let mut l = ledger_with_arena_pages(2);
+        let rec = l.insert_process(1, spec_max(64)).unwrap();
+        let parent = l.record(rec).unwrap().budget;
+        let mut states = vec![l.attach_record_handle(rec, KEY_A).unwrap()];
+        for key in 0..5
+        {
+            let h = l
+                .create_sub_node(rec, parent, 4, KEY_B + (key << 8), Membership::Outside)
+                .unwrap();
+            states.push(h);
+        }
+        let free = l.arena.free_count();
+        // The model: the cap each state's registration holds, and the
+        // donation-end cap.
+        let mut caps: Vec<u64> = vec![0; states.len()];
+        let mut donation = 0;
+        let mut seed: u64 = 0xD1B5_4A32_D192_ED03;
+        for step in 1..=400u64
+        {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let i = usize::try_from(seed % 6).unwrap();
+            match (seed >> 8) % 3
+            {
+                0 =>
+                {
+                    assert_eq!(l.set_limit(states[i], rec, step, 1), Ok(caps[i]));
+                    caps[i] = step;
+                }
+                1 =>
+                {
+                    assert_eq!(l.clear_limit(states[i]), caps[i]);
+                    caps[i] = 0;
+                }
+                _ =>
+                {
+                    assert_eq!(l.set_donation_end(rec, step, 2), Ok(donation));
+                    donation = step;
+                }
+            }
+            let list = limit_list(&l, rec);
+            let mut want: Vec<u64> = caps.iter().copied().filter(|&c| c != 0).collect();
+            if donation != 0
+            {
+                want.push(donation);
+                assert_eq!(list[0].1.handle, NODE_NULL);
+                assert_eq!(l.donation_end_reg(rec).map(|(_, r)| r.cap), Some(donation));
+            }
+            else
+            {
+                assert!(l.donation_end_reg(rec).is_none());
+            }
+            assert!(list.iter().skip(1).all(|(_, r)| r.handle != NODE_NULL));
+            let mut have: Vec<u64> = list.iter().map(|(_, r)| r.cap).collect();
+            have.sort_unstable();
+            want.sort_unstable();
+            assert_eq!(have, want);
+        }
+        let mut released = Vec::new();
+        while let Some(reg) = l.caps(rec).map(|c| c.limits).filter(|&r| r != NODE_NULL)
+        {
+            l.drop_first_limit(rec, reg, &mut |cap| released.push(cap));
+            let _ = limit_list(&l, rec);
+        }
+        assert_eq!(l.caps(rec).unwrap().limits, NODE_NULL);
+        assert_eq!(
+            released.len(),
+            caps.iter().filter(|&&c| c != 0).count() + usize::from(donation != 0)
+        );
+        assert_eq!(l.arena.free_count(), free);
+    }
+
+    /// Under grants and releases by many holders in any order, the holder
+    /// tree holds one link per holder with frames, in badge order, with its
+    /// count; once the state is dropped, the retire step sends each holder
+    /// that registered one its donation-end Notification and frees every
+    /// link.
+    #[test]
+    fn the_holder_tree_counts_each_holder_and_retires_whole()
+    {
+        let mut l = ledger_with_arena_pages(3);
+        let owner = l.insert_process(1, spec_max(64)).unwrap();
+        let parent = l.record(owner).unwrap().budget;
+        let h = l
+            .create_sub_node(owner, parent, 64, KEY_A, Membership::Outside)
+            .unwrap();
+        let node = l.handle(h).unwrap().node;
+        for badge in 10..30
+        {
+            let rec = l.insert_process(badge, NodeSpec::TOP).unwrap();
+            if badge % 3 == 0
+            {
+                l.set_donation_end(rec, 100 + badge, 1).unwrap();
+            }
+        }
+        let free = l.arena.free_count();
+        let mut model = std::collections::BTreeMap::<u64, u64>::new();
+        let mut seed: u64 = 0x94D0_49BB_1331_11EB;
+        for _ in 0..600
+        {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let badge = 10 + seed % 20;
+            if (seed >> 8) % 2 == 0
+            {
+                assert!(l.note_holder(node, badge));
+                *model.entry(badge).or_default() += 1;
+            }
+            else
+            {
+                l.drop_holder_frame(node, badge);
+                if let Some(n) = model.get_mut(&badge)
+                {
+                    *n -= 1;
+                    if *n == 0
+                    {
+                        let _ = model.remove(&badge);
+                    }
+                }
+            }
+            let want: Vec<(u64, u64)> = model.iter().map(|(&b, &n)| (b, n)).collect();
+            assert_eq!(holders(&l, h), want);
+        }
+        let used = u64::try_from(model.len()).unwrap();
+        assert_eq!(l.arena.free_count(), free - used);
+        let want_sent: Vec<u64> = model
+            .keys()
+            .filter(|&&b| b % 3 == 0)
+            .map(|&b| 100 + b)
+            .collect();
+        assert_eq!(l.drop_handle(h), Some(0));
+        let mut sent = Vec::new();
+        while l.retire_released(1, |cap, _| sent.push(cap)) > 0
+        {}
+        sent.sort_unstable();
+        assert_eq!(sent, want_sent);
+        // The holder links, the state and its owned link are freed, and the
+        // node, which nothing charges.
+        assert_eq!(l.arena.free_count(), free + SUB_NODE_SLOTS);
+    }
+
+    /// The states the owned links of the record `rec` name, head first, each
+    /// link checked to name the one before it and to be the one its state
+    /// names.
+    fn owned(l: &Ledger<VecStore, VecWords>, rec: NodeIdx) -> Vec<NodeIdx>
+    {
+        let mut out = Vec::new();
+        let mut prev = NODE_NULL;
+        let mut cur = l.caps(rec).unwrap().handles;
+        while let Node::Owned(o) = l.arena.get(cur).node
+        {
+            assert_eq!(o.prev, prev);
+            let back = l
+                .handle(o.state)
+                .map(|s| s.owned)
+                .or_else(|| l.object(o.state).map(|ob| ob.owned));
+            assert_eq!(back, Some(cur));
+            out.push(o.state);
+            prev = cur;
+            cur = l.arena.get(cur).next;
+        }
+        assert_eq!(cur, NODE_NULL);
+        out
+    }
+
+    /// As node handle states and memory objects are made and dropped in any
+    /// order, the owner's list holds a link for each live one, newest first,
+    /// linked both ways; a teardown's drops from the head empty it.
+    #[test]
+    fn the_owned_list_stays_doubly_linked_as_states_come_and_go()
+    {
+        let mut l = ledger_with_arena_pages(16);
+        // SAFETY: the test word store grows on write.
+        unsafe { l.index.add_page(&mut l.arena) };
+        let rec = l.insert_process(1, spec_max(1 << 20)).unwrap();
+        let parent = l.record(rec).unwrap().budget;
+        let mut model: Vec<NodeIdx> = Vec::new();
+        let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut key = 0x100;
+        let mut id = 0;
+        for _ in 0..400
+        {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            if model.is_empty() || seed % 3 != 0
+            {
+                key += 1;
+                if l.index.wants_page()
+                {
+                    // SAFETY: the test word store grows on write.
+                    unsafe { l.index.add_page(&mut l.arena) };
+                }
+                let s = if seed % 4 == 1
+                {
+                    if l.grants.wants_page()
+                    {
+                        // SAFETY: the test word store grows on write.
+                        unsafe { l.grants.add_page(&mut l.arena) };
+                    }
+                    let g = l
+                        .push_grant(rec, id, 1, id * PAGE_SIZE, UNMAPPED, NODE_NULL)
+                        .unwrap();
+                    id += 1;
+                    l.seal_object(rec, &[g], key, 0x10_0000).unwrap()
+                }
+                else
+                {
+                    l.create_sub_node(rec, parent, 1, key, Membership::Outside)
+                        .unwrap()
+                };
+                model.insert(0, s);
+            }
+            else
+            {
+                let i = usize::try_from(seed >> 8).unwrap() % model.len();
+                let s = model.remove(i);
+                if !l.release_object(s)
+                {
+                    assert_eq!(l.drop_handle(s), Some(0));
+                }
+            }
+            assert_eq!(owned(&l, rec), model);
+        }
+        while let Some(head) = l.caps(rec).map(|c| c.handles).filter(|&h| h != NODE_NULL)
+        {
+            l.drop_first_owned(rec, head, &mut |_| panic!("no limit cap"));
+            let _ = model.remove(0);
+            assert_eq!(owned(&l, rec), model);
+        }
+        assert_eq!(model, Vec::<NodeIdx>::new());
+    }
+
+    /// The slots a drop of a node handle state reads at most, whatever its
+    /// owner owns: the state, its owned link and the links beside it, the
+    /// index chain its key is on, and its node's slots.
+    const OWNED_DROP_READS: u64 = 64;
+
+    /// The slots a drop of the oldest of `n` node handle states of one owner,
+    /// the deepest on its list, reads.
+    fn owned_drop_reads(n: u64) -> u64
+    {
+        let mut l = Ledger::new(
+            CountingStore::default(),
+            VecWords::default(),
+            VecWords::default(),
+            VecWords::default(),
+            refuse_merge,
+        );
+        for _ in 0..(8 * n / crate::SLOTS_PER_PAGE + 8)
+        {
+            // SAFETY: the counting store's vector grows on write.
+            unsafe { l.arena.add_page() };
+        }
+        // SAFETY: the test word store grows on write.
+        unsafe { l.index.add_page(&mut l.arena) };
+        let rec = l.insert_process(1, spec_max(1 << 20)).unwrap();
+        let parent = l.record(rec).unwrap().budget;
+        let mut first = NODE_NULL;
+        for i in 0..n
+        {
+            if l.index.wants_page()
+            {
+                // SAFETY: the test word store grows on write.
+                unsafe { l.index.add_page(&mut l.arena) };
+            }
+            let h = l
+                .create_sub_node(rec, parent, 1, 0x100 + i, Membership::Outside)
+                .unwrap();
+            if i == 0
+            {
+                first = h;
+            }
+        }
+        let before = l.arena.store().reads.get();
+        assert_eq!(l.drop_handle(first), Some(0));
+        l.arena.store().reads.get() - before
+    }
+
+    // The defect caught: a drop of a node handle state, or a release of a
+    // memory object, that walks its owner's list to unlink it, so the time it
+    // holds the ledger lock grows with what the owner owns (#2063).
+    #[test]
+    fn a_handle_state_leaves_its_owners_list_in_a_bounded_number_of_slots()
+    {
+        for n in [2, 64, 4096]
+        {
+            let reads = owned_drop_reads(n);
+            assert!(reads <= OWNED_DROP_READS, "{n} states: {reads} reads");
+        }
+    }
+
     /// The holder links of the handle state `h`, as (badge, frames).
     fn holders(l: &Ledger<VecStore, VecWords>, h: NodeIdx) -> Vec<(u64, u64)>
     {
         let mut out = Vec::new();
-        let mut cur = l.handle(h).unwrap().holders;
-        while let Node::Holder(hl) = l.arena.get(cur).node
+        let root = l.handle(h).unwrap().holders;
+        let mut cur = aa::first::<HolderLink, _>(&l.arena, root);
+        while let Some(link) = cur
         {
+            let (hl, _, _) = aa::read::<HolderLink, _>(&l.arena, link).unwrap();
             out.push((hl.badge, hl.frames));
-            cur = l.arena.get(cur).next;
+            cur = aa::after::<HolderLink, _>(&l.arena, root, link);
         }
         out
     }
@@ -13079,8 +13636,9 @@ mod tests
         assert_eq!(l.handle(h), None);
         // The retire step tells each holder with a registration, a step for
         // each of the three holder links, and a last one frees the state.
+        // Only the state's owned link is free by now.
         assert!(l.retire_due());
-        assert_eq!(l.arena.free_count(), free);
+        assert_eq!(l.arena.free_count(), free + 1);
         let mut seen = Vec::new();
         assert_eq!(l.retire_released(2, |cap, bits| seen.push((cap, bits))), 2);
         assert_eq!(
@@ -13090,7 +13648,7 @@ mod tests
         seen.sort_unstable();
         assert_eq!(seen, [(50, 4), (60, 8)]);
         assert!(!l.retire_due());
-        assert_eq!(l.arena.free_count(), free + 4);
+        assert_eq!(l.arena.free_count(), free + 5);
         assert_eq!(budget::counts(&l.arena, sub).own, 5);
         assert_eq!(l.counts(client).unwrap().subtree, 5);
         for (rec, id) in [(a, a1), (a, a2), (b, b1), (unregistered, u1)]
@@ -14206,8 +14764,9 @@ mod tests
         assert_eq!(l.object(a), None);
         assert_eq!(l.pool.free_pages(), free + 2);
         assert_eq!(l.object_va_free(), zone);
-        // The object's slot and its grant's sealed link are free.
-        assert_eq!(l.arena.free_count(), slots + 2);
+        // The object's slot, its owned link and its grant's sealed link are
+        // free.
+        assert_eq!(l.arena.free_count(), slots + 3);
         assert_eq!(usage(&l, sealer).0, 2);
     }
 

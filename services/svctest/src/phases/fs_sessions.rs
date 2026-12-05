@@ -573,9 +573,10 @@ fn charged_to_the_client(top: u64, node: u64, ipc_buf: *mut u64)
 
     // B's session, whose liveness cap is held, stays.
     close_ends_session(first, live_a, a, ipc_buf);
+    // B's session page, and the page of B's slots, stay.
     assert_eq!(
         node_usage(top, "NODE_QUERY_USAGE of the phase's node").2,
-        1,
+        2,
         "node A's session ended but its page is still charged"
     );
     assert!(
@@ -775,39 +776,19 @@ fn create_at_max_main() -> !
     }
 }
 
-/// Take contiguous grants until this process's subtree reaches its node's
-/// max. Each grant asks for [`AT_MAX_GRANT_PAGES`] pages, or what is left
-/// under the max, and for half as many after memmgr finds no run so long. A
-/// grant refused with `LIMIT` before the subtree reaches the max fails the
-/// fill.
+/// Take contiguous grants of [`AT_MAX_GRANT_PAGES`] pages until this
+/// process's subtree reaches its node's max ([`budget::fill_to`]).
 pub(super) fn at_max_fill()
 {
     use std::process::exit;
 
-    let mut ask = AT_MAX_GRANT_PAGES;
-    for _ in 0..AT_MAX_GRANTS
+    let Some((_, max, _)) = budget::memory_usage()
+    else
     {
-        let Some((_, max, subtree)) = budget::memory_usage()
-        else
-        {
-            exit(AT_MAX_FILL_FAILED)
-        };
-        if subtree >= max
-        {
-            return;
-        }
-        let Ok(pages) = u32::try_from(ask.min(max.saturating_sub(subtree)))
-        else
-        {
-            exit(AT_MAX_FILL_FAILED)
-        };
-        match crate::phases::memmgr::try_request_contiguous(pages)
-        {
-            Ok(_) =>
-            {}
-            Err(label) if label != memmgr_errors::LIMIT && ask > 1 => ask /= 2,
-            Err(_) => exit(AT_MAX_FILL_FAILED),
-        }
+        exit(AT_MAX_FILL_FAILED)
+    };
+    if budget::fill_to(max, AT_MAX_GRANT_PAGES, AT_MAX_GRANTS).is_err()
+    {
+        exit(AT_MAX_FILL_FAILED);
     }
-    exit(AT_MAX_FILL_FAILED);
 }

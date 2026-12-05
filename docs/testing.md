@@ -824,7 +824,7 @@ host time under icount too. `bench-check` on each set gives each measurement's l
 the bound compares the two sets' `fsbench.write` lines at 4 KiB and 64 KiB. An icount set's report
 also fails on the four-CPU baselines no run of it measured; its table still gives the one-CPU
 values. The frame-path reads of 4 KiB and 64 KiB, which reach no device, are the control: under
-icount their lowest p50s differ by less than 0.01% between the sets. The count of a smaller
+icount their lowest p50s differ by at most 0.05% between the sets. The count of a smaller
 frame-path read can move by tens of instructions from boot to boot, with the order of earlier
 host-timed events (above), so the control is those two rows alone.
 

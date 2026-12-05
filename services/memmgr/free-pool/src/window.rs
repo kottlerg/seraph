@@ -18,6 +18,7 @@
 //! number of interleaved streams is recognised.
 
 use crate::DEMAND_CHUNK_PAGES;
+use crate::arena::FrameDesc;
 
 /// Pages of one chunk, as a page index.
 const CHUNK: u64 = DEMAND_CHUNK_PAGES as u64;
@@ -44,6 +45,9 @@ const _: () =
 /// chunks a window extends over.
 pub const SPAN_READS: u64 = 3 + 2 * (WINDOW_MAX / DEMAND_CHUNK_PAGES) as u64;
 
+/// The most chunks a window spans: [`WINDOW_MAX`] / [`DEMAND_CHUNK_PAGES`].
+pub const WINDOW_CHUNKS: usize = (WINDOW_MAX / DEMAND_CHUNK_PAGES) as usize;
+
 /// The window a demand fault backs, in pages of its region.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FaultSpan
@@ -54,6 +58,83 @@ pub struct FaultSpan
     pub pages: u32,
     /// The region's isolation score once the fault is backed.
     pub score: u8,
+}
+
+impl FaultSpan
+{
+    /// The window's pages in the chunk of the faulting page `page`,
+    /// `(first, end)`: the part a fault backs first, as a fixed chunk window
+    /// backs the chunk's hole.
+    #[must_use]
+    pub fn in_chunk(&self, page: u64) -> (u64, u64)
+    {
+        let start = (page / CHUNK).saturating_mul(CHUNK);
+        let end = self.first.saturating_add(u64::from(self.pages));
+        (self.first.max(start), end.min(start.saturating_add(CHUNK)))
+    }
+
+    /// The indexes in the region of the window's chunks past the chunk of the
+    /// faulting page `page`, nearest first: the chunks above it for a window
+    /// that ascends, below it for one that descends. Each is whole but the
+    /// region's short last chunk, and holds no data.
+    pub fn further(&self, page: u64) -> impl Iterator<Item = u64>
+    {
+        let chunk = page / CHUNK;
+        let first = self.first / CHUNK;
+        let end = self
+            .first
+            .saturating_add(u64::from(self.pages))
+            .div_ceil(CHUNK);
+        (chunk.saturating_add(1)..end).chain((first..chunk).rev())
+    }
+}
+
+/// The runs that back a demand fault's window, the faulting chunk's first,
+/// then each further chunk's ([`FaultSpan::further`]), nearest first: at most
+/// [`WINDOW_CHUNKS`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowRuns
+{
+    frames: [FrameDesc; WINDOW_CHUNKS],
+    count: usize,
+}
+
+impl WindowRuns
+{
+    /// The runs of a window whose faulting chunk `frame` backs.
+    #[must_use]
+    pub const fn one(frame: FrameDesc) -> Self
+    {
+        Self {
+            frames: [frame; WINDOW_CHUNKS],
+            count: 1,
+        }
+    }
+
+    /// Whether the window holds [`WINDOW_CHUNKS`] runs, and takes no more.
+    #[must_use]
+    pub const fn is_full(&self) -> bool
+    {
+        self.count >= WINDOW_CHUNKS
+    }
+
+    /// Add the run of the window's next chunk; nothing when the window is
+    /// full ([`Self::is_full`]), which its caller checks first.
+    pub fn push(&mut self, frame: FrameDesc)
+    {
+        if let Some(at) = self.frames.get_mut(self.count)
+        {
+            *at = frame;
+            self.count = self.count.saturating_add(1);
+        }
+    }
+
+    /// The runs, the faulting chunk's first.
+    #[must_use]
+    pub fn frames(&self) -> &[FrameDesc]
+    {
+        self.frames.get(..self.count).unwrap_or(&[])
+    }
 }
 
 /// The window a demand fault at page `page` of a region of `region_pages`
@@ -630,6 +711,35 @@ mod tests
             sim.touch(p);
         });
         assert_eq!(sim.pages_of_windows(), [16, 16, 24]);
+    }
+
+    #[test]
+    fn a_window_splits_into_its_part_in_the_faulting_chunk_and_further_chunks_nearest_first()
+    {
+        // Ascending from page 37: the rest of chunk 2, then chunks 3 and 4.
+        let up = FaultSpan {
+            first: 37,
+            pages: 43,
+            score: 0,
+        };
+        assert_eq!(up.in_chunk(37), (37, 48));
+        assert_eq!(up.further(37).collect::<Vec<_>>(), [3, 4]);
+        // Descending to page 70: chunks 4 down to 2, nearest first.
+        let down = FaultSpan {
+            first: 32,
+            pages: 39,
+            score: 0,
+        };
+        assert_eq!(down.in_chunk(70), (64, 71));
+        assert_eq!(down.further(70).collect::<Vec<_>>(), [3, 2]);
+        // A window in one chunk has no further chunk.
+        let hole = FaultSpan {
+            first: 20,
+            pages: 5,
+            score: 1,
+        };
+        assert_eq!(hole.in_chunk(22), (20, 25));
+        assert_eq!(hole.further(22).count(), 0);
     }
 
     #[test]

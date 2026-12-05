@@ -24,6 +24,7 @@ use crate::budget::{BudgetCells, BudgetNode, Count, Reclaim};
 use crate::chunk::{ChunkEntry, DIR_FANOUT};
 use crate::pool::PooledRun;
 use crate::pressure::PressureBits;
+use crate::window::SPARSE_SCORE;
 use crate::{DemandRegion, Evict, FreeRun};
 
 /// Arena slot index. `u64` so the index never bounds the arena before the
@@ -518,16 +519,17 @@ pub struct DeferredRun
 /// ([`crate::chunk`]), [`NODE_NULL`] while no chunk of it has an entry, for a
 /// committed region the slot of its commitment, and its left child in the
 /// tree, its right child being the slot's `next` link. The region's protection,
-/// its eviction class and the node's level share one word, so the node keeps
-/// the slot size with its tree links.
+/// its eviction class, its isolation score and the node's level share one word,
+/// so the node keeps the slot size with its tree links.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RegionNode
 {
     va_base: u64,
     len: u64,
     /// The region's `prot` in the bits of [`REGION_PROT_MASK`],
-    /// [`REGION_NO_EVICT`] for [`Evict::Never`], and the node's level in the
-    /// region tree from [`REGION_LEVEL_SHIFT`].
+    /// [`REGION_NO_EVICT`] for [`Evict::Never`], the region's isolation score
+    /// in the bits of [`REGION_SCORE_MASK`], and the node's level in the region
+    /// tree from [`REGION_LEVEL_SHIFT`].
     attrs: u64,
     pub table: NodeIdx,
     /// The [`Node::Commit`] slot made with a committed region and freed with
@@ -548,19 +550,32 @@ const REGION_NO_EVICT: u64 = 1 << 32;
 /// ([`RegionNode::unregistering`]).
 const REGION_UNREGISTERING: u64 = 1 << 33;
 
+/// The bits of a region node's attribute word that hold the region's isolation
+/// score ([`RegionNode::fault_score`]), at most [`SPARSE_SCORE`].
+const REGION_SCORE_MASK: u64 = 0xF << REGION_SCORE_SHIFT;
+
+/// The bit of a region node's attribute word at which its isolation score
+/// starts.
+const REGION_SCORE_SHIFT: u32 = 40;
+
 /// The bit of a region node's attribute word at which its level in the region
 /// tree starts: a level is at most 65, for the at most `2^64` nodes a tree can
 /// hold, which the 8 bits above fit.
 const REGION_LEVEL_SHIFT: u32 = 56;
 
-// Every protection bit a region takes, the eviction bit and the unregistering
-// bit lie below the level, each apart from the others.
+// Every protection bit a region takes, the eviction bit, the unregistering
+// bit and the score's bits lie below the level, each apart from the others,
+// and the score's bits hold every score.
 const _: () = assert!(
     (MAP_READ | MAP_WRITABLE | MAP_EXECUTABLE) & !REGION_PROT_MASK == 0
         && REGION_NO_EVICT & REGION_PROT_MASK == 0
         && REGION_UNREGISTERING & (REGION_PROT_MASK | REGION_NO_EVICT) == 0
+        && REGION_SCORE_MASK & (REGION_PROT_MASK | REGION_NO_EVICT | REGION_UNREGISTERING) == 0
         && REGION_NO_EVICT < 1 << REGION_LEVEL_SHIFT
         && REGION_UNREGISTERING < 1 << REGION_LEVEL_SHIFT
+        && REGION_SCORE_MASK < 1 << REGION_LEVEL_SHIFT
+        && REGION_SCORE_MASK >> REGION_SCORE_SHIFT == 0xF
+        && SPARSE_SCORE <= 0xF
 );
 
 impl RegionNode
@@ -623,6 +638,27 @@ impl RegionNode
     pub const fn mark_unregistering(&mut self)
     {
         self.attrs |= REGION_UNREGISTERING;
+    }
+
+    /// The region's isolation score: the demand faults with no backed
+    /// neighbour that came in a row, up to [`SPARSE_SCORE`]
+    /// ([`crate::window::fault_span`]). Every writer of the node writes it
+    /// whole, from a copy read in the same hold of the ledger lock, so the
+    /// score a fault's window writes is kept by every other write
+    /// (`services/memmgr/docs/memory-pool.md` § Concurrency).
+    #[must_use]
+    pub fn fault_score(&self) -> u8
+    {
+        // The mask keeps 4 bits, which a `u8` holds.
+        u8::try_from((self.attrs & REGION_SCORE_MASK).wrapping_shr(REGION_SCORE_SHIFT))
+            .unwrap_or(SPARSE_SCORE)
+    }
+
+    /// Set the region's isolation score, at most [`SPARSE_SCORE`].
+    pub fn set_fault_score(&mut self, score: u8)
+    {
+        self.attrs = (self.attrs & !REGION_SCORE_MASK)
+            | u64::from(score.min(SPARSE_SCORE)).wrapping_shl(REGION_SCORE_SHIFT);
     }
 
     /// Set the region, before the node is in a tree.
@@ -1757,6 +1793,40 @@ mod tests
         assert!(size_of::<LimitReg>() <= size_of::<ProcessRecord>());
         assert_eq!(SLOT_SIZE, 64);
         assert_eq!(SLOTS_PER_PAGE, 64);
+    }
+
+    /// The isolation score shares the attribute word with the protection, the
+    /// eviction class, the unregistering mark and the level: each writer of
+    /// one keeps the others, and a score past [`SPARSE_SCORE`] is held there.
+    #[test]
+    fn the_fault_score_and_the_other_attributes_keep_each_other()
+    {
+        let region = DemandRegion {
+            va_base: 0x40_0000,
+            len: 64 * PAGE_SIZE,
+            prot: MAP_READ | MAP_WRITABLE,
+            evict: Evict::Never,
+        };
+        let mut node = RegionNode::new(region, NODE_NULL, NODE_NULL);
+        assert_eq!(node.fault_score(), 0);
+        node.set_fault_score(5);
+        AaNode::set_level(&mut node, 7);
+        node.mark_unregistering();
+        node.set_region(DemandRegion {
+            len: 32 * PAGE_SIZE,
+            ..region
+        });
+        assert_eq!(node.fault_score(), 5);
+        assert_eq!(AaNode::level(&node), 7);
+        assert!(node.unregistering());
+        assert_eq!(node.region().prot, region.prot);
+        assert_eq!(node.region().evict, Evict::Never);
+        node.set_fault_score(SPARSE_SCORE + 9);
+        assert_eq!(node.fault_score(), SPARSE_SCORE);
+        node.set_fault_score(0);
+        assert_eq!(node.fault_score(), 0);
+        assert_eq!(AaNode::level(&node), 7);
+        assert!(node.unregistering());
     }
 
     #[test]

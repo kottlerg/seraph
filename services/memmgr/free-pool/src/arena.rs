@@ -106,10 +106,14 @@ pub struct ProcessRecord
     pub budget: NodeIdx,
 }
 
-/// A record's region-id sequence, its no-lend mark and its dying mark, in
-/// one word so the record stays within the slot size: the low 62 bits hold
-/// the id the record's next grant takes; bit 63 the no-lend mark, set when
-/// the process declared itself undebuggable, after which no eviction lends a
+/// A record's region-id sequence, its count of grants being zeroed, its
+/// no-lend mark and its dying mark, in one word so the record stays within
+/// the slot size: the low 48 bits hold the id the record's next grant takes;
+/// bits 48 to 61 the count of its grants whose runs are out of the pool and on
+/// no frame list while their zero runs ([`crate::Ledger::charge_in_flight`]),
+/// which keeps the record through its teardown until each has ended
+/// ([`crate::Ledger::teardown`]); bit 63 the no-lend mark, set when the
+/// process declared itself undebuggable, after which no eviction lends a
 /// chunk of it ([`crate::Ledger::mark_no_lend`]); and bit 62 the dying mark,
 /// set when its teardown begins, after which no lookup but the teardown's
 /// finds the record ([`crate::Ledger::begin_teardown`]).
@@ -124,31 +128,77 @@ impl RegionIds
     /// The dying mark's bit.
     const DYING: u64 = 1 << 62;
 
-    /// A new record's: its first grant takes id 1, and it is not marked.
+    /// The lowest bit of the count of grants being zeroed.
+    const ZEROING_SHIFT: u32 = 48;
+
+    /// The bits of the sequence.
+    const SEQUENCE: u64 = (1 << Self::ZEROING_SHIFT) - 1;
+
+    /// The most grants of one record whose zero runs at once: the count's 14
+    /// bits, below the dying mark.
+    pub const ZEROING_MAX: u64 = (Self::DYING >> Self::ZEROING_SHIFT) - 1;
+
+    /// A new record's: its first grant takes id 1, no grant of it is being
+    /// zeroed, and it is not marked.
     pub const FIRST: Self = Self(1);
 
     /// A spent sequence, not marked: its next grant is refused.
-    pub const SPENT: Self = Self(Self::DYING - 1);
+    pub const SPENT: Self = Self(Self::SEQUENCE);
 
     /// The id the record's next grant takes.
     #[must_use]
     pub const fn next(self) -> u64
     {
-        self.0 & !(Self::NO_LEND | Self::DYING)
+        self.0 & Self::SEQUENCE
     }
 
-    /// The sequence past one grant, its marks kept; `None` when it is spent,
-    /// the next id reaching the dying mark's bit.
+    /// The sequence past one grant, its count and marks kept; `None` when it
+    /// is spent, the next id leaving the sequence's bits.
     #[must_use]
     pub const fn advanced(self) -> Option<Self>
     {
         match self.next().checked_add(1)
         {
-            Some(id) if id < Self::DYING =>
-            {
-                Some(Self((self.0 & (Self::NO_LEND | Self::DYING)) | id))
-            }
+            Some(id) if id <= Self::SEQUENCE => Some(Self((self.0 & !Self::SEQUENCE) | id)),
             _ => None,
+        }
+    }
+
+    /// How many grants of the record are being zeroed.
+    #[must_use]
+    pub const fn zeroing(self) -> u64
+    {
+        (self.0 >> Self::ZEROING_SHIFT) & Self::ZEROING_MAX
+    }
+
+    /// The same, with one more grant being zeroed; `None` at
+    /// [`Self::ZEROING_MAX`].
+    #[must_use]
+    pub const fn zero_begun(self) -> Option<Self>
+    {
+        if self.zeroing() < Self::ZEROING_MAX
+        {
+            // Below `ZEROING_MAX`, the count's increment stays in its bits.
+            Some(Self(self.0.wrapping_add(1 << Self::ZEROING_SHIFT)))
+        }
+        else
+        {
+            None
+        }
+    }
+
+    /// The same, with one grant fewer being zeroed; unchanged with none.
+    #[must_use]
+    pub const fn zero_ended(self) -> Self
+    {
+        if self.zeroing() > 0
+        {
+            // Above zero, the count's decrement stays in its bits.
+            Self(self.0.wrapping_sub(1 << Self::ZEROING_SHIFT))
+        }
+        else
+        {
+            self
         }
     }
 

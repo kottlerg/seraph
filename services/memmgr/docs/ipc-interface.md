@@ -289,7 +289,8 @@ There is no fixed ceiling on `returned_cap_count` other than the IPC
 reply-side cap-slot limit (see [`docs/ipc-design.md`](../../../docs/ipc-design.md)).
 Best-effort replies may use the full reply-side capacity.
 
-memmgr admits the whole of `want_pages` against the budget node the grant is charged to, the
+memmgr admits the whole of what the reply can grant, `want_pages` cut to `GRANT_REPLY_PAGES`
+(above), against the budget node the grant is charged to, the
 caller's own or, with `REQUEST_CHARGE_NODE`, the handle's, before it selects a run, and charges
 the node each page it grants ([`memory-pool.md`](memory-pool.md) § Distribution policy). A request
 over the max of the node or of an ancestor fails `LIMIT`, whatever part of it the pool could serve;
@@ -317,7 +318,7 @@ charge. The charge stays on the node when the node's handle state goes
 |---|---|---|
 | 1 | `OUT_OF_MEMORY_CONTIGUOUS` | `REQUIRE_CONTIGUOUS` set; `want_pages` is over `GRANT_REPLY_PAGES`, no run satisfies, or the grant, charged to a node outside the system reserve, would take the growth floor |
 | 2 | `OUT_OF_MEMORY_BEST_EFFORT` | Best-effort: the pool's free pages do not cover `want_pages`, no run could be taken, the grant, charged to a node outside the system reserve, would take the growth floor, or deriving the caller's copy failed |
-| 3 | `QUOTA` | Tracking-metadata arena could not grow (system RAM exhausted), the kernel's zero of a selected run failed ([`memory-pool.md`](memory-pool.md#frame-contents) § Frame contents), or the caller's region-id sequence is spent (unreachable: 2^64 − 1 grants) |
+| 3 | `QUOTA` | Tracking-metadata arena could not grow (system RAM exhausted), the kernel's zero of a selected run failed ([`memory-pool.md`](memory-pool.md#frame-contents) § Frame contents), or the caller's region-id sequence is spent (unreachable: 2^48 − 1 grants, [docs/limits.md](../../../docs/limits.md#memmgr) § memmgr) |
 | 4 | `INVALID_ARGUMENT` | `want_pages == 0`, `flags` reserved bits set, badge unknown, or, with `REQUEST_CHARGE_NODE`, `cap[0]` missing, not a node handle, or naming no handle state |
 | 8 | `LIMIT` | `want_pages` would take the subtree of the node the grant is charged to, or of an ancestor, over its max |
 
@@ -499,7 +500,7 @@ IPC. Idempotent on stale badges (already-reaped or never-registered).
 | Field | Value |
 |---|---|
 | label | 0 (success) |
-| data[0] | `TEARDOWN_MORE` (1) while the entry is left, the next call going on with it; `0` once it is gone and its memory is back |
+| data[0] | `TEARDOWN_MORE` (1) while the entry is left with more to take back, the next call going on with it; `TEARDOWN_WAIT` (2) while it is left holding nothing but grants whose zero runs (§ Label 1), the next call to follow a pause; `0` once it is gone and its memory is back |
 
 **Reply (error):**
 
@@ -519,8 +520,13 @@ memmgr's ledger lock for at most one batch of `TEARDOWN_STEPS` steps and
 `TEARDOWN_WINDOWS` mapping-count windows
 ([docs/limits.md](../../../docs/limits.md) § memmgr), so a process however
 large is torn down over several calls, between which memmgr serves every
-other request. procmgr repeats the call, and an interrupted one, until
-`data[0]` is `0`, so its reply still means the memory is back.
+other request. A grant of the process whose zero was running when it died
+holds the entry until that zero ends and the grant's runs are back in the
+pool, at most about a second (`GRANT_REPLY_PAGES`, § Label 1), with
+`TEARDOWN_WAIT` the reply meanwhile. procmgr repeats the call, and an
+interrupted one, until `data[0]` is `0`, at once after `TEARDOWN_MORE` and
+after a pause of `TEARDOWN_WAIT_PAUSE_MS` (1 ms) after `TEARDOWN_WAIT`, so
+its reply still means the memory is back.
 
 **When procmgr sends it.** procmgr sends `PROCESS_DIED` after its teardown of
 the process, except for a started process created with
@@ -2326,15 +2332,21 @@ each case.
 
 memmgr serves on one receive thread per CPU, under one ledger lock and a per-process stripe lock
 ([`memory-pool.md`](memory-pool.md#concurrency) § Concurrency); calls for one process do not run
-at once, so there is no ordering hazard between concurrent callers of it. Within a single caller,
+at once, apart from a grant's zero, which holds neither lock and reaches no state another call
+reads ([`memory-pool.md`](memory-pool.md#concurrency) § Concurrency, A grant's zero), so there is
+no ordering hazard between concurrent callers of it. Within a single caller,
 the kernel guarantees that `REQUEST_MEMORY_CAPS` and `RELEASE_MEMORY_CAPS`
 execute in the order the caller issued them.
 
-`PROCESS_DIED` for process P MUST NOT race ahead of P's last
-`REQUEST_MEMORY_CAPS` reply: procmgr observes P's death (via the existing
-supervision path) only after the kernel has stopped all of P's threads,
-which in turn cannot occur while P is mid-IPC with memmgr. The
-reply-then-death ordering is therefore enforced by the kernel.
+A process can die while a call of its own is in flight: the kernel cancels a
+thread blocked on its reply when it stops the thread
+([Thread Lifecycle](../../../core/kernel/docs/thread-lifecycle-and-sleep.md)
+§ BlockedOnReply Edge — Symmetry Rules), so procmgr's `PROCESS_DIED` for P
+can arrive while memmgr still serves P's last `REQUEST_MEMORY_CAPS`, during
+its grant's zero (§ Label 1). That call's own section then finds P's record
+dying and returns the grant's runs to the pool, and the record's count of
+grants being zeroed holds P's teardown until it has (§ Label 4), so the
+`PROCESS_DIED` reply `0` still means every page of P is back.
 
 ---
 

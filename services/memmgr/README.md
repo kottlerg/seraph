@@ -230,7 +230,9 @@ process records, their budget nodes and the nodes' reclaim states and counters, 
 states, their holder links and limit registrations, memory
 objects, per-process region, commitment and frame descriptors, and the regions' chunk-table nodes
 are nodes in a self-hosted metadata arena carved from memmgr's own pool, indexed by `u64` (see
-[`docs/memory-pool.md`](docs/memory-pool.md) §"Metadata Arena"). Records are
+[`docs/memory-pool.md`](docs/memory-pool.md) §"Metadata Arena"). The slots a process's regions
+and sub-nodes keep are charged to its budget node, a page for each 64, so its max and the growth
+floor bound them as they bound its pages. Records are
 found through a linear-hash index that grows with them. The arena grows until
 RAM is exhausted or its address-space zones are spent; the high zone,
 above the shared 2^38 layout ceiling, exists on paging modes whose user half

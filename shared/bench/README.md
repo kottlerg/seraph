@@ -20,6 +20,7 @@ bench/
     ├── rate.rs             # CycleRate: the window rate check and cycles to time
     ├── line.rs             # Report, Unit, Value, parse_line, Parsed, LineError, ParseError
     ├── window.rs           # WindowShape, WindowEnd, WindowTally
+    ├── spans.rs            # Span, SpanError, SpanTally
     └── arch/
         ├── mod.rs          # Architecture dispatch
         ├── x86_64/mod.rs   # ARCH, the rdtsc read
@@ -280,6 +281,28 @@ and the check rests on the invariant TSC § Counters requires.
 `CycleRate::nanos` converts a count of the counter's cycles to nanoseconds at the rate: ubench's
 `fault_rate` reports memmgr's holds of its ledger lock, which memmgr counts in cycles, as time this
 way.
+
+---
+
+## Concurrent spans
+
+A benchmark whose k workers run one window together, each on its own CPU, cannot take its rate from
+the window an observer times: that window, from the observer's start signal to the last worker's
+answer, also holds each worker's wake and the wait for the slowest. Each worker instead reads a
+clock every CPU shares (the kernel's elapsed microseconds; the cycle counter is per CPU, § Counters)
+when it starts its part and when it finishes, and returns the two reads as a `Span`.
+`SpanTally` takes one window's spans at a time, one per worker in a fixed order, and refuses a
+window whose count of spans is not its workers' or whose span ends before it starts. Over the
+recorded windows it gives:
+
+- `rate_per_s(ops)`: the sum over the workers of `ops` per window over the worker's mean span, in
+  operations per second, so each worker's rate counts whatever the others took; `None` before a
+  window, or when a worker's spans sum to no microsecond;
+- `mean_span_us()`: one worker's mean span of one window;
+- `mean_spread_us()`: the mean of the latest start less the earliest, the part of a span in which
+  fewer than k workers ran, so a rate whose spread is not small against its spans is read with it.
+
+ubench's `fault_rate` is its consumer.
 
 ---
 

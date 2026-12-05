@@ -12,11 +12,13 @@
 //! a chunk being `DEMAND_CHUNK_PAGES` (16) pages, the run memmgr backs on one
 //! fault. The spawner drives it over stdin and stdout one byte at a time
 //! (services/fixtures/program-modes/README.md § faultstorm): `g` faults every
-//! thread's chunks and answers `d`; `n` replaces the region with a fresh one
-//! and answers `r`, as the start does; `x` exits, the process dying with the
-//! region and whatever it backed. `touch` makes one store per chunk, the fault
-//! alone; `verify` also checks that every page of a chunk reads zero before its
-//! tag store and that every tag reads back once all threads finished.
+//! thread's chunks and answers `d`; `t` does the same and answers `d` with
+//! the round's start and end on the kernel's elapsed clock; `n` replaces the
+//! region with a fresh one and answers `r`, as the start does; `x` exits, the
+//! process dying with the region and whatever it backed. `touch` makes one
+//! store per chunk, the fault alone; `verify` also checks that every page of a
+//! chunk reads zero before its tag store and that every tag reads back once all
+//! threads finished.
 //!
 //! Driven by svctest's `demand_fault_concurrent` phase and by ubench's
 //! `fault_rate` benchmark.
@@ -53,6 +55,8 @@ const EXIT_PROTOCOL: u8 = 8;
 const EXIT_STDOUT: u8 = 9;
 /// Exit code: a helper thread could not be spawned.
 const EXIT_SPAWN: u8 = 10;
+/// Exit code (`t`): the kernel's elapsed clock could not be read.
+const EXIT_CLOCK: u8 = 11;
 
 /// What each fault store does.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -187,6 +191,13 @@ fn serve(args: Args, pages: u64, shared: &Shared) -> Result<(), u8>
             {
                 round(args, region.va_start(), shared)?;
                 answer(b'd')?;
+            }
+            [b't'] =>
+            {
+                let start_us = elapsed_us()?;
+                round(args, region.va_start(), shared)?;
+                let end_us = elapsed_us()?;
+                answer_span(start_us, end_us)?;
             }
             [b'n'] =>
             {
@@ -350,6 +361,28 @@ fn read_back(args: Args, base: u64, thread: u32, round: u64) -> Result<(), u8>
         }
     }
     Ok(())
+}
+
+/// The kernel's elapsed microseconds, one clock for every CPU.
+fn elapsed_us() -> Result<u64, u8>
+{
+    syscall::system_info(syscall_abi::SystemInfoType::ElapsedUs as u64).map_err(|_| EXIT_CLOCK)
+}
+
+/// Answer a timed round: `d`, then its start and end in microseconds, each
+/// eight bytes little-endian, in one write.
+fn answer_span(start_us: u64, end_us: u64) -> Result<(), u8>
+{
+    let mut bytes = [0u8; 17];
+    let (head, times) = bytes.split_at_mut(1);
+    let (start, end) = times.split_at_mut(8);
+    head.copy_from_slice(b"d");
+    start.copy_from_slice(&start_us.to_le_bytes());
+    end.copy_from_slice(&end_us.to_le_bytes());
+    let mut out = std::io::stdout().lock();
+    out.write_all(&bytes)
+        .and_then(|()| out.flush())
+        .map_err(|_| EXIT_STDOUT)
 }
 
 /// Write `byte` to stdout and flush it.

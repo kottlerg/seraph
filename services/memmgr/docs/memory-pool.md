@@ -77,66 +77,64 @@ surfacing as an intermittent consumer fault.
 ## Free-Pool Data Structure
 
 Each free run (a Memory cap, its page count, and its physical base) is a node
-in the metadata arena (below), in two structures at once. One is the address
-tree, an AA tree (a balanced binary search tree) ordered by physical base and
-threaded through the runs' own nodes: the left child in the run's node, the
-right child in its slot's link, the level in the top byte of the page-count
-word, which a page count below 2^52 leaves free. Its height is at most
-2 log2(P + 1) for P pooled runs, so one descent finds a run's physical
-neighbours (see [Coalescing](#coalescing)). The other is the list of the run's
-size class, a two-level segregated fit: each power of two of pages splits into
-eight classes of equal width, every count below 16 pages is a class of its own,
-a bitmap marks the non-empty classes of each power, and a word marks the
-non-empty powers. The run count is therefore bounded by RAM, not by a
-constant: no run is turned away for want of a slot, short of the arena being
-unable to grow with its reserve spent. The pool keeps running totals of its
-free pages and runs; its free pages count the runs the receive threads' caches
-hold, which are in neither structure ([Per-CPU caches](#per-cpu-caches)). Selection
-reads the size classes, never the whole pool:
+in the metadata arena (below), in two AA trees (balanced binary search trees)
+at once, both threaded through the runs' own nodes. One is the address tree,
+ordered by physical base: the left child in the run's node, the right child in
+its slot's link. The other is the size tree, ordered by page count and then by
+slot: both children in the run's node, in the two words the address tree
+leaves. Each node's level in each tree takes six bits of the page-count word,
+above a page count below 2^52: a node of level L roots at least 2^L - 1 nodes,
+and the arena holds fewer than 2^58 slots, so no level passes 58. Each tree is
+at most 2 log2(P + 1) deep for P pooled runs, so one descent of the address
+tree finds a run's physical neighbours (see [Coalescing](#coalescing)), and one
+descent of the size tree finds a run by its size, however many runs share a
+size. The run count is therefore bounded by RAM, not by a constant: no run is
+turned away for want of a slot, short of the arena being unable to grow with
+its reserve spent. The pool keeps running totals of its free pages and runs;
+its free pages count the runs the receive threads' caches hold, which are in
+neither tree ([Per-CPU caches](#per-cpu-caches)). Selection descends the size
+tree, never walks the pool:
 
-- **Size-class fit.** A run covering at least `N` pages serves a
+- **Best fit.** A run covering at least `N` pages serves a
   `REQUIRE_CONTIGUOUS` request and the single-run case of best-effort
-  allocation: the first run of `N`'s own class when it covers `N`, else the
-  first run of the lowest non-empty class above it, which the bitmaps find
-  and every run of which covers `N`, even when a run behind the first of
-  `N`'s class would cover `N` too. The steps are the same however many runs
-  the pool holds and in whatever order they came back, so a grant's cost
-  does not follow the history of the pool's frees. Below 16 pages every run
-  of `N`'s class has `N` pages, so the fit is exact. Above it, the first run
-  of `N`'s class exceeds `N` by less than one class width (an eighth of its
-  power of two), and a run from a class above by less than the width of that
-  class plus its distance from `N`. Only when no class above `N`'s holds a
-  run is `N`'s own class walked for a covering run, so a request a run
-  covers never fails.
+  allocation: the smallest run of at least `N` pages, the one in the lowest
+  slot among runs of that size, found by one descent of the size tree. A run
+  of exactly `N` pages leaves whole before any larger run is split, so a
+  request takes the fewest pages past `N` the pool can give, and a request a
+  run covers never fails.
 - **Largest run.** Best-effort allocation falls back to repeatedly taking the
   largest run when no single run is large enough, and a demand fault to
-  taking it once, whole (see [Demand faults](#demand-faults)): the largest run
-  of the highest non-empty class, a walk of that one class.
+  taking it once, whole (see [Demand faults](#demand-faults)): the size tree's
+  last node, one descent down its right links.
 
-Taking a whole run frees its node, removed from the address tree in one descent
-and from its class list without a walk; splitting one keeps the node for the
-remainder, whose place in the tree does not change (free runs are disjoint, so
-its base moves only within its gap) and which is filed again at the head of its
-size class, the same steps whether or not its class changed. Returning a run
-descends the tree once to its physical neighbours and merges it with each
-adjacent one the kernel accepts ([Coalescing](#coalescing)); a run that merges
-with neither is linked into the tree as a leaf, the descent's path rebalanced,
-and filed at the head of its size class. The descent keeps its path in a stack
-array of `PATH_MAX` (128) nodes, more than the height of a tree of every slot an
-address space holds. A reclaimed frame's descriptor node is rewritten into the
-run's node in place, and freed when the run merges, so reclamation never
-allocates and cannot fail. A returned run that merges needs no node. When it
-does not, the arena has no free node outside its reserve (below), and the pool
-cannot fund an arena page, the returned run funds it itself: its first page (all
-of it, for a one-page run) becomes the arena page. When that carve fails (both
-arena zones are spent, the split of its first page fails, or the page cannot be
-mapped because memmgr's page tables cannot be funded), the run takes a reserved
-node; when the split of its first page cannot be merged back, the remainder
-takes the reserved node before the head page. A run a growth path takes from the
-pool and cannot use goes back without growing the arena: merged back into the
-remainder its split left, else into a free node, the reserve included. A run
-stays owned and counted in `pool_total` but out of circulation only when it
-reaches the reserve with the reserve already spent and the arena unable to grow.
+Taking a whole run frees its node, removed from each tree in one descent;
+splitting one keeps the node for the remainder, whose place in the address tree
+does not change (free runs are disjoint, so its base moves only within its gap)
+and whose place in the size tree does not change either while the run below it
+there is still smaller, which one more descent reads; a remainder smaller than
+that run is taken out of the size tree and linked again. Returning a run
+descends the address tree once to its physical neighbours and merges it with
+each adjacent one the kernel accepts ([Coalescing](#coalescing)); a run that
+merges with neither is linked into the address tree as a leaf, the descent's
+path rebalanced, and linked into the size tree the same way; a run that merges
+keeps its place in the size tree while the run above it there is still larger,
+as a split's remainder keeps it while the run below it is still smaller. A
+descent keeps its path in a stack array of `PATH_MAX` (128) nodes, more than the
+height of a tree of every slot an address space holds. A reclaimed frame's
+descriptor node is rewritten into the run's node in place, and freed when the
+run merges, so reclamation never allocates and cannot fail. A returned run that
+merges needs no node. When it does not, the arena has no free node outside its
+reserve (below), and the pool cannot fund an arena page, the returned run funds
+it itself: its first page (all of it, for a one-page run) becomes the arena
+page. When that carve fails (both arena zones are spent, the split of its first
+page fails, or the page cannot be mapped because memmgr's page tables cannot be
+funded), the run takes a reserved node; when the split of its first page cannot
+be merged back, the remainder takes the reserved node before the head page. A
+run a growth path takes from the pool and cannot use goes back without growing
+the arena: merged back into the remainder its split left, else into a free node,
+the reserve included. A run stays owned and counted in `pool_total` but out of
+circulation only when it reaches the reserve with the reserve already spent and
+the arena unable to grow.
 
 ---
 
@@ -151,7 +149,7 @@ node outside the reserve, or than none, fails with the out-of-memory code of its
 run leaves the pool. An admitted request then selects:
 
 1. **`REQUIRE_CONTIGUOUS` set.** Select a run that covers `want_pages`
-   by the size-class fit (§ Free-Pool Data Structure). On hit: detach
+   by best fit (§ Free-Pool Data Structure). On hit: detach
    the run, split off exactly `want_pages` via `memory_split` if the run
    is larger than requested, return one Memory cap. On miss, or if the
    split fails: return `OUT_OF_MEMORY_CONTIGUOUS`. memmgr does not
@@ -159,9 +157,8 @@ run leaves the pool. An admitted request then selects:
    only mechanism that restores contiguity.
 2. **Best-effort.** First try a single run that covers `want_pages`
    whole, chosen as for `REQUIRE_CONTIGUOUS`. One run is the fewest possible
-   caps, and the size-class fit reuses a freed run of the requested size
-   instead of re-splitting a larger one (the latest freed run of a class is
-   its first), so a workload that repeatedly frees and
+   caps, and best fit reuses a freed run of the requested size instead of
+   re-splitting a larger one, so a workload that repeatedly frees and
    re-requests a fixed size (e.g. ruststd's per-thread Thread-retype slab)
    cycles the same run — and the same tracking anchor — rather than minting
    a fresh anchor each request. Only when no single run is large enough,
@@ -774,10 +771,10 @@ without one, and its faults take every run from the pool.
   congruent with its run, and on RISC-V the kernel maps it as one Svnapot group
   ([core/kernel/docs/memory-internals.md](../../../core/kernel/docs/memory-internals.md) § NAPOT
   Contiguity (RISC-V)). A chunk backed from the pool, when the cache is empty, takes its run as
-  `REQUIRE_CONTIGUOUS` selects it, with no alignment preference, so the pool path keeps its constant
-  steps. What a refused split leaves whole goes back to the pool, and so does every run of a refill
-  a drain overtook or that no arena slot took, each merging with its neighbours as it joins. The
-  splits' slots are part of the `CSpace` mark (§ CSpace headroom).
+  `REQUIRE_CONTIGUOUS` selects it, with no alignment preference, so the pool path keeps to one
+  descent of the size tree. What a refused split leaves whole goes back to the pool, and so does
+  every run of a refill a drain overtook or that no arena slot took, each merging with its
+  neighbours as it joins. The splits' slots are part of the `CSpace` mark (§ CSpace headroom).
 - **Drain.** When the level leaves `NORMAL` (§ Memory pressure), and before any selection from the
   pool fails (§ Reclamation), every cache is returned to the pool, each run merging with its
   neighbours as it joins, so a grant, a fault or memmgr's own growth never goes without a run
@@ -1149,10 +1146,10 @@ Coalescing happens at insert: every run that joins the pool (a reclaimed frame,
 a run a selection took and gives back, a donation, a drained cache's run, a
 deferred run a recheck pools) merges with each adjacent neighbour the kernel
 accepts as it joins, so the pool never holds two adjacent runs the kernel would
-merge, and no pass walks the pool. Together with size-class selection (above),
+merge, and no pass walks the pool. Together with best-fit selection (above),
 this bounds the pool's run count under long spawn/free/die churn, and with it
-the per-run tracking anchor memmgr holds in its own CSpace: the size-class fit
-keeps a fixed-size churn cycling one run, and the merge keeps residual
+the per-run tracking anchor memmgr holds in its own CSpace: best fit keeps a
+fixed-size churn cycling runs of its size, and the merge keeps residual
 fragmentation from drifting the run (and anchor) count up over time. Left
 un-coalesced, reclaimed runs stay discrete and their anchors persist, slowly
 consuming memmgr's CSpace and arena even while its RAM footprint stays bounded.
@@ -1574,7 +1571,7 @@ their order, and records each page's address there in the frame's descriptor. Th
 GiB of memmgr's address space just below the lowest bootstrap window `shared/process-layout` draws,
 so it exists under every paging mode, Sv39 included ([Metadata Arena](#metadata-arena)). Its spans
 come from a free pool of their own, which takes a span that holds an object's pages by the same
-size-class fit and merges a span given back with its free neighbours. A seal that finds no span is
+best fit and merges a span given back with its free neighbours. A seal that finds no span is
 refused with `QUOTA`, and one whose map fails with `OUT_OF_MEMORY_BEST_EFFORT`, the part already
 mapped unmapped and its span given back. The view serves two ends. memmgr copies an object page for
 a private write, or for `MAKE_PRIVATE`, from it (Faults). And it is a leaf of each object frame that

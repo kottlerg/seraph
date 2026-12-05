@@ -87,8 +87,8 @@ Allocation Contract").
   `SHRINK_REGION` or `DISCARD_RANGE` for a demand-paged region) from a live
   process, return the named grant to the
   free pool so a per-unit-of-work retype loop holds a bounded footprint without
-  waiting for process death. Size-class selection (a freed run goes to the head of
-  its size class, where the next request of its size takes it rather than
+  waiting for process death. Best-fit selection (the next request of a freed
+  run's size takes a pooled run of that size, when there is one, rather than
   re-split a larger one) plus the merge of every run given back with its
   free neighbours bound this on both sides: the caller's pool footprint *and*
   memmgr's own per-run tracking-anchor (CSpace) footprint. A high-volume

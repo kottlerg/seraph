@@ -207,8 +207,8 @@ the process via the page-reservation allocator inside `std::sys::seraph`.
   maps such a window as one Svnapot translation when memmgr backs it from a
   congruent run ([Memory Subsystem Internals § NAPOT Contiguity
   (RISC-V)](../core/kernel/docs/memory-internals.md#napot-contiguity-risc-v)).
-  memmgr's per-CPU cache refill prefers, among the runs its size-class
-  fit offers, one from which its chunk runs start 64 KiB-aligned, so a chunk
+  memmgr's per-CPU cache refill prefers, among the runs its best fit
+  offers, one from which its chunk runs start 64 KiB-aligned, so a chunk
   backed from a cache is often congruent but not always; a chunk backed
   from the pool, when the cache is empty, takes its run with no alignment
   preference ([memmgr Memory

@@ -883,11 +883,11 @@ one receive's return to the next receive, in this order:
 6. **Slot refill** (§ Metadata Arena).
 7. **The receive.** A reply with an undo, or one that names a cap it does not move (below), is sent
    alone and settled first; the limit events of the section are sent (below), G and then the stripe
-   are released, the headroom is read and, when it is short, the reply sent alone and memmgr's
-   `CSpace` topped up under G (§ CSpace headroom), and the receive sends the reply still set. The
-   main thread's receive waits a bounded time while the clock runs or a job is in flight (§
-   Eviction), so completions drain and the clock runs with no message arriving; every other thread's
-   waits without bound.
+   are released; after a turn that held G exclusively the headroom is read and, when it is short,
+   the reply sent alone and memmgr's `CSpace` topped up under G (§ CSpace headroom); and the
+   receive sends the reply still set. The main thread's receive waits a bounded time while the clock
+   runs or a job is in flight (§ Eviction), so completions drain and the clock runs with no message
+   arriving; every other thread's waits without bound.
 
 A turn that received no message (the bounded wait ended, or the receive failed) runs steps 3 to 7,
 and one whose receive failed skips step 3, so that the top-up before the retry is what refills a
@@ -919,13 +919,13 @@ has passed since the last); a change of the level or an opening of the draw room
 its bound or below at `NORMAL`; a slot cache below its mark at `NORMAL` with too few free arena
 slots to fill it, whose work is the arena's growth; the headroom or the growth budget low enough to
 call for a top-up. A reply that rides the receive therefore waits behind the request's own handling
-and, past it, only these checks (an atomic load per job slot, a clock read while the clock runs, the
-three `cap_info` reads of the headroom, and the pressure computation), a slot refill from slots
-already free (at most `SLOT_CACHE_SLOTS` slot writes), and the section's limit sends, one
-Notification send per node of the charged chain that is at its limit or refused the charge, which
-never block. A turn that sent its reply before its work ends in a plain receive, so after it the
-kernel predicts no serving receiver for the next caller; such turns are those that do memmgr's
-background work.
+and, past it, only these checks (an atomic load per job slot, a clock read while the clock runs,
+after an exclusive hold the three `cap_info` reads of the headroom, and the pressure computation),
+a slot refill from slots already free (at most `SLOT_CACHE_SLOTS` slot writes), and the section's
+limit sends, one Notification send per node of the charged chain that is at its limit or refused the
+charge, which never block. A turn that sent its reply before its work ends in a plain receive, so
+after it the kernel predicts no serving receiver for the next caller; such turns are those that do
+memmgr's background work.
 
 **A reply not delivered.** The kernel wakes a caller that is gone, or whose `CSpace` cannot take a
 reply's caps, with a transfer failure instead of the reply, and moves none of the reply's caps. Each
@@ -972,9 +972,17 @@ slots for IPC capability transfer, so general allocations fail before receives d
 ([docs/capability-model.md](../../../docs/capability-model.md) § Address-space and CSpace growth
 budgets). memmgr cannot request memory from anyone else, so it funds its own slot-page pool:
 
-- Before every receive, with G released, a receive thread reads memmgr's headroom
-  (`CAP_INFO_CSPACE_CAPACITY` less `CAP_INFO_CSPACE_USED` and the reserve) and its growth budget
-  (`CAP_INFO_CSPACE_BUDGET`). It takes G only for a top-up, after sending the reply alone.
+- After a turn that held G exclusively, with G released and before its receive, a receive thread
+  reads memmgr's headroom (`CAP_INFO_CSPACE_CAPACITY` less `CAP_INFO_CSPACE_USED` and the reserve)
+  and its growth budget (`CAP_INFO_CSPACE_BUDGET`). It takes G only for a top-up, after sending
+  the reply alone.
+- Every turn that can take a slot holds G exclusively: a request handled under that hold, a message
+  that carries caps, a fault the shared hold does not serve whole, a tail with work, and the turn
+  after a failed or timed-out receive (§ Receive loop). A demand fault served under a shared hold
+  alone (§ Demand faults) takes none: its run's cap was made by the refill that filled the thread's
+  cache, under an exclusive hold, and its zero and map derive no cap. Its turn skips the read, so
+  the receive threads do not contend on the kernel's lock of memmgr's `CSpace` that the reads take
+  for each fault.
 - The mark is `CSPACE_LOW_WATER` (256 slots) plus, for each receive thread,
   `CSPACE_IPC_RECV_RESERVE`, since each receive in flight can land one message's caps whatever the
   others take, and `CACHE_CHUNKS_MAX`, the slots of a cache refill's splits, which run with G
@@ -985,8 +993,8 @@ budgets). memmgr cannot request memory from anyone else, so it funds its own slo
   contiguous run of `CSPACE_TOPUP_PAGES` (16) frames from the pool, or a single frame when no such
   run is free, and donates it with augment-mode `cap_create_cspace` against its own `CSpace` cap. It
   then deletes the frame's cap: the donation holds its own reference on the frame.
-- A refused donation returns the frame to the pool, and the check runs again before the next
-  receive.
+- A refused donation returns the frame to the pool, and the check runs again after the next turn
+  that holds G exclusively, which every turn that takes a slot does.
 
 Like arena pages, donated frames leave the free pool for good and stay in `pool_total` as
 memmgr-owned metadata, so the all-RAM-accounted identity is unaffected. Nothing bounds the growth

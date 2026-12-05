@@ -788,8 +788,9 @@ leaving memmgr, and keep the zero off every other request's path:
 - While the zero runs, the runs are on no frame list and in no pool, and memmgr's caps are the only
   ones to them: no request reaches them, whichever stripe it holds, and the requester's other
   requests, its faults and procmgr's `PROCESS_DIED` for it run meanwhile and wait on no part of
-  the zero; only the reply that ends the requester's teardown waits for the zero to end, each call
-  before it answered `TEARDOWN_WAIT` (§ Reclamation).
+  the zero; only the reply that ends the requester's teardown waits for the zero to end, and a call
+  that finds the dying record holding nothing but such grants answers `TEARDOWN_WAIT`
+  (§ Reclamation).
 - The charge holds the room the grant was admitted to against every other admission, and keeps the
   node alive whatever teardown runs meanwhile: a budget node is freed only once nothing refers to
   it and nothing is charged to it. The runs count in the records' pages (`held_pages`) meanwhile,

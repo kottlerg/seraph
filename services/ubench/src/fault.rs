@@ -55,6 +55,12 @@ const PAGES: (&str, Value<'static>) = ("pages", Value::Num(CHUNK_PAGES));
 /// each such fault's page alone: memmgr's `SPARSE_SCORE`.
 const SPARSE_SCORE: u64 = 8;
 
+/// The untimed stores of every [`Pattern`]: [`SPARSE_SCORE`], the most any
+/// pattern needs. The rows of the fault path read the counter at one site, so
+/// an equal warm-up each lets `cargo xtask path-account` divide the site's
+/// windows among them (xtask/README.md § `cargo xtask path-account`).
+const FAULT_WARMUP: u64 = SPARSE_SCORE;
+
 /// The largest window memmgr backs on one fault, in pages: its `WINDOW_MAX`.
 const WINDOW_PAGES: u64 = 64;
 
@@ -76,7 +82,7 @@ enum Pattern
     /// `pages=64`: a sequential stream, a store into the first page past
     /// what the stores before backed; the first three ramp the window up
     /// (16, 16 and 32 pages), and each after them backs [`WINDOW_PAGES`],
-    /// [`WARMUP_CHUNKS`] covering the ramp.
+    /// [`FAULT_WARMUP`] covering the ramp.
     Stream,
 }
 
@@ -101,8 +107,7 @@ impl Pattern
     {
         match self
         {
-            Self::Sparse => SPARSE_SCORE,
-            Self::Chunk | Self::Stream => WARMUP_CHUNKS,
+            Self::Sparse | Self::Chunk | Self::Stream => FAULT_WARMUP,
         }
     }
 
@@ -123,15 +128,20 @@ impl Pattern
                 .saturating_mul(3)
                 .saturating_add(store % 2)
                 .saturating_mul(CHUNK_PAGES),
-            // The ramp backs 16, 16, 32 and 64 pages.
-            Self::Stream => match store
+            // Each store's window is the backed run below it, from page 0,
+            // between one chunk and `WINDOW_PAGES`, to a chunk boundary: the
+            // ramp backs 16, 16, 32 and 64 pages.
+            Self::Stream =>
             {
-                0 => 0,
-                1 => CHUNK_PAGES,
-                2 => 2 * CHUNK_PAGES,
-                3 => 4 * CHUNK_PAGES,
-                _ => store.saturating_sub(2).saturating_mul(WINDOW_PAGES),
-            },
+                let mut page: u64 = 0;
+                let mut done: u64 = 0;
+                while done < store
+                {
+                    page = page.saturating_add(stream_window(page));
+                    done = done.saturating_add(1);
+                }
+                page
+            }
         }
     }
 
@@ -152,8 +162,32 @@ impl Pattern
     }
 }
 
+/// The window of a stream's fault at page `page` past the run it backed
+/// from page 0 ([`Pattern::Stream`]): that run's length, between one chunk
+/// and [`WINDOW_PAGES`], to a chunk boundary.
+const fn stream_window(page: u64) -> u64
+{
+    let run = if page < WINDOW_PAGES
+    {
+        page
+    }
+    else
+    {
+        WINDOW_PAGES
+    };
+    let whole = run.saturating_sub(run % CHUNK_PAGES);
+    if whole < CHUNK_PAGES
+    {
+        CHUNK_PAGES
+    }
+    else
+    {
+        whole
+    }
+}
+
 // The `pages=64` row's warm-up covers its ramp ([`Pattern::Stream`]).
-const _: () = assert!(WARMUP_CHUNKS >= 4);
+const _: () = assert!(FAULT_WARMUP >= 4);
 
 /// The address of chunk `chunk` of a region or reservation starting at
 /// `base`. The region spans [`TOTAL_CHUNKS`] chunks and `chunk` is below that,
@@ -543,7 +577,7 @@ fn fault_worker(cpu: u32, gate: &Gate) -> Result<(Vec<u64>, Option<u64>), String
         // backed by the pager.
         unsafe { core::ptr::write_volatile(va as *mut u64, 1) };
         let cycles = counters.read().since(&start).cycles;
-        if store >= WARMUP_CHUNKS
+        if store >= Pattern::Chunk.warmup()
         {
             samples.push(cycles);
         }

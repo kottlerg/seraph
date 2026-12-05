@@ -47,6 +47,8 @@ fn deferred_of<S: SlotStore>(arena: &Arena<S>, idx: NodeIdx) -> Option<DeferredR
         | Node::Cache(_)
         | Node::Grant(_)
         | Node::Cells(_)
+        | Node::Badge(_)
+        | Node::Owned(_)
         | Node::Holder(_) => None,
     }
 }

@@ -21,13 +21,14 @@
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use free_pool::{
     ArenaLayout, Attachment, CHUNK_BYTES, ChargeError, Commit, CommitNeed, DEMAND_CHUNK_PAGES,
-    DeferredRun, DemandRegion, Evict, Fit, FrameDesc, FreeRun, GRANT_RUN_SLOTS, Grant, Ledger,
-    MAX_GRANT_RUNS, NO_MAX, NO_REGION_ID, NODE_NULL, Node, NodeError, NodeHandle, NodeIdx,
-    NodeSpec, PROCESS_SLOTS, PT_DONATION_PAGES, PressureBits, PressureLevel, PressureState,
-    RecheckBudget, RegionError, ResidentPath, ResizeError, SLOT_CACHE_SLOTS, SUB_NODE_SLOTS,
-    SealError, SelectError, Share, SlotCache, SlotStore, Teardown, TeardownBudget, WordStore,
-    ZERO_FRAME_SPAN, arena::Slot, chunk::table_height, chunk_count, chunk_for, commit::grow_need,
-    commit::regrow_need, fault_window, leaf_windows, pending_from, region_grants, reserve_pages,
+    DeferredRun, DemandRegion, Evict, Fit, FrameDesc, FreeRun, GRANT_RUN_SLOTS, Grant,
+    HANDLE_SLOTS, Ledger, MAX_GRANT_RUNS, NO_MAX, NO_REGION_ID, NODE_NULL, Node, NodeError,
+    NodeHandle, NodeIdx, NodeSpec, PRESSURE_SLICE, PROCESS_SLOTS, PT_DONATION_PAGES, PressureBits,
+    PressureLevel, PressureState, RecheckBudget, RegionError, ResidentPath, ResizeError,
+    SLOT_CACHE_SLOTS, SUB_NODE_SLOTS, SealError, SelectError, Share, SlotCache, SlotStore,
+    Teardown, TeardownBudget, WordStore, ZERO_FRAME_SPAN, arena::Slot, chunk::table_height,
+    chunk_count, chunk_for, commit::grow_need, commit::regrow_need, fault_window, leaf_windows,
+    pending_from, region_grants, reserve_pages,
 };
 
 use free_pool::lock::{
@@ -2291,13 +2292,14 @@ fn handle_register_process(
     };
 
     // The record, its caps, its budget node, the node's reclaim state and
-    // counters and, with `REGISTER_NODE_HANDLE`, the node's handle state are
-    // arena nodes and
+    // counters and, with `REGISTER_NODE_HANDLE`, the node's handle state and
+    // its owned link are arena nodes and
     // the index grows with them, so the table refuses for want of room only
     // when the arena cannot grow: system RAM is exhausted.
     let want_handle = flags & memmgr_labels::REGISTER_NODE_HANDLE != 0;
     ensure_index(l);
-    if !ensure_slots(l, PROCESS_SLOTS.saturating_add(u64::from(want_handle)))
+    let handle_slots = if want_handle { HANDLE_SLOTS } else { 0 };
+    if !ensure_slots(l, PROCESS_SLOTS.saturating_add(handle_slots))
     {
         answer.set_status(memmgr_errors::TOO_MANY_PROCESSES);
         return;
@@ -4129,8 +4131,8 @@ fn record_shared(l: &MemLedger, req: &IpcMessage, answer: &mut Answer) -> Option
 /// Whether the tail of a turn whose fault was served with G held shared has
 /// work to do, read under that hold, each step's condition as the step reads
 /// it ([`exclusive_turn`]): the pressure state changed, or stands off
-/// NORMAL, or the draw room is open with a short draw latched
-/// ([`signal_pressure`]); the retire step has work ([`retire_step`]); an
+/// NORMAL, or the draw room is open with a short draw latched, or a pressure
+/// pass runs ([`signal_pressure`]); the retire step has work ([`retire_step`]); an
 /// eviction job is done (`evict::turn`, whose clock runs only off NORMAL); the
 /// thread's run cache is due a refill ([`refill_due`]); or its slot cache
 /// holds fewer than [`SLOT_CACHE_MARK`] ([`refill_slots`]). Every word read
@@ -4144,6 +4146,7 @@ fn tail_due(l: &MemLedger, answer: &Answer) -> bool
     now != last
         || now.level != PressureLevel::Normal
         || (now.draw_open && l.draw_short())
+        || l.pressure_due()
         || l.retire_due()
         || evict::jobs_done()
         || refill_due(l, answer.cache).is_some()
@@ -5515,22 +5518,24 @@ fn draw_room_pages(l: &MemLedger) -> u64
 /// Recompute the pressure level from the free pages outside `promised`, and
 /// the draw room, after a receive thread's turn
 /// ([`free_pool::Ledger::pressure_state`]), and, when the level changed or
-/// the draw room opened ([`PressureState::signal`]), send every registrant the
-/// bits it registered for what happened, its level bits for the change and
-/// its draw-room bits for the opening ([`PressureBits::for_signal`])
+/// the draw room opened ([`PressureState::signal`]), start the pass that
+/// sends every registrant the bits it registered for what happened, its level
+/// bits for the change and its draw-room bits for the opening
+/// ([`PressureBits::for_signal`]); then run one slice of that pass, at most
+/// [`PRESSURE_SLICE`] records, so a turn's hold of G stays bounded whatever
+/// the number of processes ([`free_pool::Ledger::pressure_step`])
 /// (services/memmgr/docs/memory-pool.md § Memory pressure). A Notification
 /// send never blocks, so no client can hold memmgr here; a send that fails (a
-/// cap the client revoked) is dropped. The walk visits every record, which
-/// costs a turn only on such a change.
+/// cap the client revoked) is dropped.
 fn signal_pressure(held: &mut Held, answer: &mut Answer)
 {
     let mut last = last_pressure_state();
     let mut now = held.pressure_state(last, pool_total_pages());
-    if last.signal(now).any()
+    if last.signal(now).any() || held.pressure_due()
     {
-        // A broadcast is due: the reply goes first, and everything is read
-        // again past the undo its failure ran and what other receive threads
-        // recorded while the flush released G.
+        // A slice of the pass is due: the reply goes first, and everything is
+        // read again past the undo its failure ran and what other receive
+        // threads recorded while the flush released G.
         answer.flush(held);
         last = last_pressure_state();
         now = held.pressure_state(last, pool_total_pages());
@@ -5550,12 +5555,8 @@ fn signal_pressure(held: &mut Held, answer: &mut Answer)
     DRAW_OPEN.store(now.draw_open, Ordering::Relaxed);
     // Without a change of level this stores the level already stored.
     PRESSURE.store(pressure_wire(now.level), Ordering::Relaxed);
-    let signal = last.signal(now);
-    if !signal.any()
-    {
-        return;
-    }
-    l.for_each_pressure(signal, |cap, bits| {
+    l.note_pressure(last.signal(now));
+    let _ = l.pressure_step(PRESSURE_SLICE, |cap, bits| {
         let _ = syscall::notification_send(cap, bits);
     });
 }
@@ -6109,7 +6110,7 @@ fn handle_seal_object(l: &mut MemLedger, req: &IpcMessage, answer: &mut Answer, 
         return;
     }
     ensure_index(l);
-    let sealed = if ensure_slots(l, 1)
+    let sealed = if ensure_slots(l, HANDLE_SLOTS)
     {
         l.seal_object(rec, ids, key, own_va)
     }
@@ -7782,8 +7783,9 @@ extern "C" fn receive_entry(ipc_page: u64) -> !
 /// completions drain and the clock runs with no message arriving: the main
 /// thread's (`evict::RECLAIM_WAIT_MS`); every other thread's is `0` and its
 /// receive waits without bound. A thread whose turn left the retire step
-/// work ([`retire_step`]) waits `evict::RECLAIM_WAIT_MS` at most, whichever
-/// it is, so retirement goes on with no message arriving.
+/// work ([`retire_step`]) or a pressure pass running ([`signal_pressure`])
+/// waits `evict::RECLAIM_WAIT_MS` at most, whichever it is, so retirement
+/// and the pass go on with no message arriving.
 fn serve(
     reclaim_wait_ms: u64,
     slot: usize,
@@ -7833,12 +7835,15 @@ fn serve(
                 Some(exclusive_turn(shared, turn, &mut answer, boot))
             }
         };
-        // The clock's state, and the retire step's, are read under an
-        // exclusive hold alone; a turn that took none ran at NORMAL, where the
-        // clock stops, and found no retire work in its tail check. The thread
-        // whose turn left retire work bounds its own receive, whichever it
+        // The clock's state, the retire step's and the pressure pass's are
+        // read under an exclusive hold alone; a turn that took none ran at
+        // NORMAL, where the clock stops, and found no retire work and no
+        // pressure pass in its tail check. The thread whose turn left retire
+        // work or a pressure pass running bounds its own receive, whichever it
         // is, so the work goes on with no message arriving.
-        let wait = if held.as_ref().is_some_and(|held| held.retire_due())
+        let wait = if held
+            .as_ref()
+            .is_some_and(|held| held.retire_due() || held.pressure_due())
         {
             evict::RECLAIM_WAIT_MS
         }

@@ -795,6 +795,7 @@ fn remap_target(l: &MemLedger, at: &ChunkAt<'_>, held: u64) -> FaultTarget
         committed: l.is_committed(at.reg).then_some(at.reg),
         charged: true,
         cache: NODE_NULL,
+        further: crate::Further::NONE,
     }
 }
 

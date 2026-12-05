@@ -53,7 +53,8 @@ pub use arena::{
     Arena, ArenaLayout, Attachment, BadgeLink, Commitment, DeferredRun, DiskNode, DiskState,
     FrameDesc, GrantLink, HolderLink, MemObject, NO_REGION_ID, NODE_NULL, Node, NodeHandle,
     NodeIdx, OBJECT_MAX_ATTACHMENTS, ProcessCaps, ProcessRecord, RegionIds, RegionNode,
-    SLOT_CACHE_SLOTS, SLOTS_PER_PAGE, Share, SlotCache, SlotStore, ZERO_FRAME_SPAN, ZeroFrame,
+    SLOT_CACHE_LEVELS, SLOT_CACHE_MARK, SLOT_CACHE_SLOTS, SLOTS_PER_PAGE, Share, SlotCache,
+    SlotStore, ZERO_FRAME_SPAN, ZeroFrame,
 };
 pub use budget::{
     BudgetCells, BudgetNode, ChargeError, Count, NO_MAX, NodeError, NodeSpec,

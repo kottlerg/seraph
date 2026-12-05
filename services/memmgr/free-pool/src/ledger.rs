@@ -9534,7 +9534,7 @@ mod tests
         l.arena.fill_cache(&mut slots);
         let span = l.demand_window(reg, va).unwrap();
         let further: Vec<u64> = span.further(page).collect();
-        assert!(further.len() >= 2);
+        assert_eq!(further.len(), window::WINDOW_CHUNKS - 1);
         assert!(l.window_extends(PressureState::START, total));
         // SAFETY: one thread, which owns the caches, reaches the ledger.
         let runs = unsafe {
@@ -9612,17 +9612,24 @@ mod tests
     #[test]
     fn a_shared_window_records_and_unpins_what_a_shared_fault_of_each_chunk_does()
     {
-        let va = BASE + 4 * CHUNK;
-        let chunks: Vec<u64> = (4..8).map(|index| BASE + index * CHUNK).collect();
-        // Chunk 11 backed first gives chunks 6 and 7 the directory above
-        // their leaves before the window reads them.
+        // A whole window past a backed run of its length, crossing the
+        // boundary of the directory over chunks 0 to 5 into the one over
+        // chunks 6 to 11.
+        let wide = window::WINDOW_CHUNKS as u64;
+        let first = wide.max(chunk::DIR_FANOUT as u64 + 1 - wide);
+        let last = first + wide - 1;
+        assert!(first < 6 && last >= 6);
+        let va = BASE + first * CHUNK;
+        let chunks: Vec<u64> = (first..=last).map(|index| BASE + index * CHUNK).collect();
+        // Chunk 11 backed first gives the window's chunks from 6 the
+        // directory above their leaves before the window reads them.
         for ahead in [None, Some(BASE + 11 * CHUNK)]
         {
             let (mut a, rec, reg, cache, mut sa) = shared_fault_ledger(16);
             let (mut b, _, _, _, mut sb) = shared_fault_ledger(16);
             for (l, slots) in [(&mut a, &mut sa), (&mut b, &mut sb)]
             {
-                back_shared_prefix(l, rec, reg, cache, slots, 4);
+                back_shared_prefix(l, rec, reg, cache, slots, first);
                 if let Some(at) = ahead
                 {
                     l.arena.fill_cache(slots);
@@ -9636,7 +9643,7 @@ mod tests
             b.arena.fill_cache(&mut sb);
             let node = a.region_node(reg).unwrap();
             let height = chunk::table_height(chunk_count(&node.region()));
-            let need = chunk::missing_slots_span(&a.arena, node.table, height, 4, 7);
+            let need = chunk::missing_slots_span(&a.arena, node.table, height, first, last);
             assert!(need > 0);
             let total = pool_pages(&a);
             let trim = |l: &mut Ledger<VecStore, VecWords>, slots: &mut SlotCache, len| {
@@ -9738,15 +9745,17 @@ mod tests
         };
         let window = |l: &Ledger<VecStore, VecWords>, reg| {
             let further: Vec<u64> = l.demand_window(reg, va).unwrap().further(page).collect();
-            assert!(further.len() >= 2);
+            assert_eq!(further.len(), window::WINDOW_CHUNKS - 1);
             core::iter::once(4)
                 .chain(further)
                 .map(|index| BASE + index * CHUNK)
                 .collect::<Vec<u64>>()
         };
 
-        // Two runs left on the run cache, for a window of three chunks or more.
-        let (mut l, rec, reg, cache, mut slots) = shared_fault_ledger(6);
+        // One run fewer left on the run cache, once the four chunks below the
+        // fault take theirs, than the window has chunks.
+        let (mut l, rec, reg, cache, mut slots) =
+            shared_fault_ledger(4 + window::WINDOW_CHUNKS as u64 - 1);
         back_shared_prefix(&l, rec, reg, cache, &mut slots, 4);
         l.arena.fill_cache(&mut slots);
         let chunks = window(&l, reg);
@@ -9810,7 +9819,7 @@ mod tests
         back_shared_prefix(&b, rec, reg, cache, &mut sb, 4);
         a.arena.fill_cache(&mut sa);
         b.arena.fill_cache(&mut sb);
-        assert!(a.demand_window(reg, va).unwrap().further(page).count() >= 2);
+        assert!(a.demand_window(reg, va).unwrap().further(page).count() >= 1);
         // SAFETY: one thread, which owns the caches, reaches the ledger.
         unsafe { b.fault_shared(rec, reg, va, cache, &mut sb, 0) }.unwrap();
         // A pool total at which the free pages are at `Normal` before the
@@ -9852,11 +9861,15 @@ mod tests
         l.arena.fill_cache(&mut slots);
         let (va, page) = (BASE + 4 * CHUNK, 4 * u64::from(DEMAND_CHUNK_PAGES));
         let further: Vec<u64> = l.demand_window(reg, va).unwrap().further(page).collect();
-        assert!(further.len() >= 2);
-        // A max that admits the faulting chunk and one further chunk.
+        // A max that admits the faulting chunk and every further chunk but
+        // the last.
+        let kept = further.len() - 1;
         let node = l.budget(rec).unwrap();
         let subtree = l.arena.counts(node.cells).subtree;
-        l.set_max(rec, subtree + 2 * u64::from(DEMAND_CHUNK_PAGES));
+        l.set_max(
+            rec,
+            subtree + (1 + kept as u64) * u64::from(DEMAND_CHUNK_PAGES),
+        );
         // SAFETY: one thread, which owns the caches, reaches the ledger.
         let runs = unsafe {
             shared_window(
@@ -9872,13 +9885,204 @@ mod tests
             )
         }
         .unwrap();
-        assert_eq!(runs.frames().len(), 2);
-        assert_eq!(runs.frames()[1].va, BASE + further[0] * CHUNK);
-        assert!(l.chunk_at(reg, BASE + further[0] * CHUNK).pinned());
+        let recorded: Vec<u64> = core::iter::once(4)
+            .chain(further[..kept].iter().copied())
+            .map(|index| BASE + index * CHUNK)
+            .collect();
         assert_eq!(
-            l.chunk_at(reg, BASE + further[1] * CHUNK),
+            runs.frames().iter().map(|f| f.va).collect::<Vec<u64>>(),
+            recorded
+        );
+        for &at in &recorded
+        {
+            assert!(l.chunk_at(reg, at).pinned());
+        }
+        assert_eq!(
+            l.chunk_at(reg, BASE + further[kept] * CHUNK),
             ChunkEntry::UNBACKED
         );
+    }
+
+    /// Push runs on run cache `cache` of `l` until it holds `want`, and grow
+    /// the arena until `spare` slots outside its reserve are free; `next` is
+    /// the index of the next run pushed, which each push moves on.
+    fn stock(
+        l: &mut Ledger<VecStore, VecWords>,
+        cache: NodeIdx,
+        want: u64,
+        spare: u64,
+        next: &mut u64,
+    )
+    {
+        while l.arena.available() < spare
+        {
+            // SAFETY: VecStore grows on write.
+            unsafe { l.arena.add_page() };
+        }
+        while u64::from(l.pool.cache_len(&l.arena, cache)) < want
+        {
+            l.pool
+                .cache_push(
+                    &mut l.arena,
+                    cache,
+                    FreeRun {
+                        cap_slot: 500 + *next,
+                        page_count: u64::from(DEMAND_CHUNK_PAGES),
+                        phys_base: 0x8000_0000 + *next * CHUNK,
+                    },
+                )
+                .unwrap();
+            *next += 1;
+        }
+    }
+
+    /// Leave exactly `len` slots in `slots`, the rest freed.
+    fn trim_slots(l: &mut Ledger<VecStore, VecWords>, slots: &mut SlotCache, len: u64)
+    {
+        l.arena.fill_cache(slots);
+        while slots.len() > len
+        {
+            let slot = l.arena.take(slots, Node::Free, NODE_NULL).unwrap();
+            l.arena.free(slot);
+        }
+        assert_eq!(slots.len(), len);
+    }
+
+    /// A ledger whose record `rec` has an uncommitted region `reg` of
+    /// `chunks` chunks at `BASE`, and an empty run cache `cache`:
+    /// `(ledger, rec, reg, cache)`.
+    fn stream_ledger(chunks: u64) -> (Ledger<VecStore, VecWords>, NodeIdx, NodeIdx, NodeIdx)
+    {
+        let mut l = roomy_ledger(4096);
+        let rec = l.insert_process(1, NodeSpec::TOP).unwrap();
+        l.add_region(rec, region(BASE, chunks * CHUNK), Commit::Uncommitted)
+            .unwrap();
+        let reg = l.region_exact(rec, BASE, chunks * CHUNK).unwrap();
+        let cache = l.pool.add_cache(&mut l.arena).unwrap();
+        (l, rec, reg, cache)
+    }
+
+    /// A stream served from a slot cache holding `SLOT_CACHE_MARK` slots, the
+    /// least a turn's tail leaves it, takes every window whole under the
+    /// shared hold in a region whose chunk table has five directory levels,
+    /// across every boundary of it, the level-4 one included.
+    #[test]
+    fn a_stream_window_takes_at_most_the_slot_cache_mark()
+    {
+        let max = u64::from(window::WINDOW_MAX);
+        let chunk_pages = u64::from(DEMAND_CHUNK_PAGES);
+        let spare = 4 * crate::SLOT_CACHE_SLOTS;
+        // Twice the chunks four levels hold.
+        let chunks = 2 * (chunk::DIR_FANOUT as u64).pow(4);
+        assert_eq!(chunk::table_height(chunks), 5);
+        let (mut l, rec, reg, cache) = stream_ledger(chunks);
+        let mut next = 0;
+        stock(
+            &mut l,
+            cache,
+            window::WINDOW_CHUNKS as u64,
+            spare,
+            &mut next,
+        );
+        let total = pool_pages(&l);
+        let mut slots = SlotCache::EMPTY;
+        let mut page = 0;
+        while page + max <= chunks * chunk_pages
+        {
+            stock(
+                &mut l,
+                cache,
+                window::WINDOW_CHUNKS as u64,
+                spare,
+                &mut next,
+            );
+            trim_slots(&mut l, &mut slots, crate::SLOT_CACHE_MARK);
+            // SAFETY: one thread, which owns the caches, reaches the ledger.
+            let runs = unsafe {
+                shared_window(
+                    &l,
+                    rec,
+                    reg,
+                    BASE + page * PAGE_SIZE,
+                    cache,
+                    &mut slots,
+                    0,
+                    PressureState::START,
+                    total,
+                )
+            }
+            .unwrap_or_else(|e| panic!("page {page}: {e:?}"));
+            let want = page.clamp(chunk_pages, max);
+            assert_eq!(
+                runs.frames().iter().map(|f| f.va).collect::<Vec<u64>>(),
+                (0..want / chunk_pages)
+                    .map(|i| BASE + page * PAGE_SIZE + i * CHUNK)
+                    .collect::<Vec<u64>>(),
+                "page {page}"
+            );
+            // SAFETY: as above.
+            unsafe { l.unpin_shared_runs(rec, reg, &runs) };
+            page += want;
+        }
+        assert!(page * 2 >= chunks * chunk_pages);
+    }
+
+    /// In a chunk table of six directory levels, the stream's window past the
+    /// level-5 boundary needs one slot more than `SLOT_CACHE_MARK`
+    /// (`SLOT_CACHE_LEVELS`), so it goes to an exclusive hold from a cache
+    /// at the mark.
+    #[test]
+    fn a_stream_window_past_a_level_5_boundary_needs_one_slot_past_the_mark()
+    {
+        let max = u64::from(window::WINDOW_MAX);
+        let chunk_pages = u64::from(DEMAND_CHUNK_PAGES);
+        let fanout = chunk::DIR_FANOUT as u64;
+        let level5 = fanout.pow(5);
+        assert_eq!(chunk::table_height(level5 + fanout), 6);
+        let (mut l, rec, reg, cache) = stream_ledger(level5 + fanout);
+        let mut next = 0;
+        stock(
+            &mut l,
+            cache,
+            2 * window::WINDOW_CHUNKS as u64,
+            4 * crate::SLOT_CACHE_SLOTS,
+            &mut next,
+        );
+        let total = pool_pages(&l);
+        let mut slots = SlotCache::EMPTY;
+        // The run of `WINDOW_MAX` pages below the boundary, chunk by chunk.
+        for c in level5 - max / chunk_pages..level5
+        {
+            l.arena.fill_cache(&mut slots);
+            // SAFETY: one thread, which owns the caches, reaches the ledger.
+            unsafe { l.fault_shared(rec, reg, BASE + c * CHUNK, cache, &mut slots, 0) }.unwrap();
+            // SAFETY: as above.
+            unsafe { l.unpin_shared(rec, reg, BASE + c * CHUNK) };
+        }
+        let va = BASE + level5 * CHUNK;
+        for (len, served) in [
+            (crate::SLOT_CACHE_MARK, false),
+            (crate::SLOT_CACHE_MARK + 1, true),
+        ]
+        {
+            trim_slots(&mut l, &mut slots, len);
+            // SAFETY: as above.
+            let runs = unsafe {
+                shared_window(
+                    &l,
+                    rec,
+                    reg,
+                    va,
+                    cache,
+                    &mut slots,
+                    0,
+                    PressureState::START,
+                    total,
+                )
+            };
+            assert_eq!(runs.is_ok(), served, "{len}: {runs:?}");
+            assert_eq!(runs.err().unwrap_or(Escalate::Slots), Escalate::Slots);
+        }
     }
 
     /// An isolated fault backs its whole chunk and raises the score by one; a

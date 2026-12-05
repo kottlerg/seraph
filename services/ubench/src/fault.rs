@@ -62,7 +62,7 @@ const SPARSE_SCORE: u64 = 8;
 const FAULT_WARMUP: u64 = SPARSE_SCORE;
 
 /// The largest window memmgr backs on one fault, in pages: its `WINDOW_MAX`.
-const WINDOW_PAGES: u64 = 64;
+const WINDOW_PAGES: u64 = 32;
 
 /// The access pattern of a `path=fault` row, and of `fault_scaling`: untimed
 /// stores that bring the region to the state the row measures, then
@@ -79,10 +79,10 @@ enum Pattern
     /// neighbour and the second the 16 pages of the first below it, so each
     /// backs its chunk, and the region never turns sparse.
     Chunk,
-    /// `pages=64`: a sequential stream, a store into the first page past
-    /// what the stores before backed; the first three ramp the window up
-    /// (16, 16 and 32 pages), and each after them backs [`WINDOW_PAGES`],
-    /// [`FAULT_WARMUP`] covering the ramp.
+    /// `pages=` [`WINDOW_PAGES`]: a sequential stream, a store into the
+    /// first page past what the stores before backed; the first ramp the
+    /// window up (16, 16, 32, ... pages), and each after them backs
+    /// [`WINDOW_PAGES`], [`FAULT_WARMUP`] covering the ramp.
     Stream,
 }
 
@@ -130,7 +130,7 @@ impl Pattern
                 .saturating_mul(CHUNK_PAGES),
             // Each store's window is the backed run below it, from page 0,
             // between one chunk and `WINDOW_PAGES`, to a chunk boundary: the
-            // ramp backs 16, 16, 32 and 64 pages.
+            // ramp backs 16, 16, 32, ... pages, up to `WINDOW_PAGES`.
             Self::Stream =>
             {
                 let mut page: u64 = 0;
@@ -186,8 +186,9 @@ const fn stream_window(page: u64) -> u64
     }
 }
 
-// The `pages=64` row's warm-up covers its ramp ([`Pattern::Stream`]).
-const _: () = assert!(FAULT_WARMUP >= 4);
+// The stream row's warm-up covers its ramp ([`Pattern::Stream`]): its first
+// timed store backs `WINDOW_PAGES`.
+const _: () = assert!(stream_window(Pattern::Stream.page(FAULT_WARMUP)) == WINDOW_PAGES);
 
 /// The address of chunk `chunk` of a region or reservation starting at
 /// `base`. The region spans [`TOTAL_CHUNKS`] chunks and `chunk` is below that,

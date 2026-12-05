@@ -69,10 +69,9 @@ const TABLE_SPAN_PAGES: u64 = 512;
 /// backs one chunk per fault.
 const CHUNK_PAGES: u64 = 16;
 
-/// The largest window a fault may back, in pages: memmgr's `WINDOW_MAX` at
-/// the most its policy allows (services/memmgr/docs/memory-pool.md § Demand
-/// faults).
-const WINDOW_MAX_BOUND: u64 = 64;
+/// The largest window a fault may back, in pages: memmgr's `WINDOW_MAX`
+/// (services/memmgr/docs/memory-pool.md § Demand faults).
+const WINDOW_MAX_BOUND: u64 = 32;
 
 /// The chunks a region's isolated faults may back whole before the region
 /// turns sparse and a fault backs its page alone: memmgr's `SPARSE_SCORE`.

@@ -27,9 +27,11 @@ const CHUNK: u64 = DEMAND_CHUNK_PAGES as u64;
 /// and at most the pages one `FILL_REGION` backs under the ledger lock
 /// (`FILL_CHUNKS` chunks), so a window's bookkeeping stays one bounded stretch
 /// of that lock. A tuning value that bounds no capacity: the smallest window
-/// at which the fixed cost of a fault is under a tenth of its whole cost, from
-/// ubench's `fault_fill path=fault` rows (docs/limits.md § memmgr).
-pub const WINDOW_MAX: u32 = 64;
+/// whose cycles per page are within a tenth of the per-page slope of a
+/// fault's cycles against its pages, measured with ubench's
+/// `fault_fill path=fault` rows of windows of 16, 32, 48 and 64 pages on
+/// x86_64 under KVM (docs/limits.md § memmgr).
+pub const WINDOW_MAX: u32 = 32;
 
 /// The isolation score at which a region is sparse: after this many faults in
 /// a row with no backed neighbour, a fault with no backed neighbour backs its
@@ -985,17 +987,18 @@ mod tests
             let page = 32 * CHUNK + 2 * i;
             assert_eq!(sim.touch(page).map(|w| w.pages), Some(1));
         }
-        // `pages=64`: stores at chunks 0, 1, 2 and 4 ramp a stream up; each
-        // store at every fourth chunk after them backs 64 pages.
+        // `pages=WINDOW_MAX`: each store goes to the first page past what the
+        // stores before it backed. The window doubles from one chunk while
+        // the run below it is shorter than `WINDOW_MAX` (16, 16, 32, ...),
+        // and every store past a run of `WINDOW_MAX` backs `WINDOW_MAX`.
         let mut sim = Sim::new(4096, u64::from(WINDOW_MAX));
-        for chunk in [0, 1, 2, 4]
+        let mut page = 0;
+        while page < 4096 - u64::from(WINDOW_MAX)
         {
-            sim.touch(chunk * CHUNK);
-        }
-        for chunk in (8..256).step_by(4)
-        {
-            let window = sim.touch(chunk * CHUNK).unwrap();
-            assert_eq!((window.first, window.pages), (chunk * CHUNK, WINDOW_MAX));
+            let window = sim.touch(page).unwrap();
+            let want = page.clamp(CHUNK, u64::from(WINDOW_MAX));
+            assert_eq!((window.first, u64::from(window.pages)), (page, want));
+            page += want;
         }
     }
 }
@@ -1013,8 +1016,9 @@ mod proofs
     // the run behind it reach at most `WINDOW_MAX` pages each side of the
     // page, so 128 pages hold a fault's whole neighbourhood, the
     // `WINDOW_MAX` run behind it and the `WINDOW_MAX` window ahead, in both
-    // directions. Each loop runs at most `WINDOW_MAX / 16 + 1` = 5 times, so
-    // an unwind of 6 bounds it.
+    // directions. Each loop runs at most `WINDOW_MAX / 16 + 1` times, 5 at
+    // the largest `WINDOW_MAX` its const assert allows (64), so an unwind of 6
+    // bounds it.
     #[kani::proof]
     #[kani::unwind(6)]
     fn a_window_holds_the_page_and_only_unbacked_pages_of_whole_further_chunks()

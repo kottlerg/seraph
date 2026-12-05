@@ -24,7 +24,7 @@ use crate::budget::{BudgetCells, BudgetNode, Count, Reclaim};
 use crate::chunk::{ChunkEntry, DIR_FANOUT};
 use crate::pool::PooledRun;
 use crate::pressure::PressureBits;
-use crate::window::SPARSE_SCORE;
+use crate::window::{SPARSE_SCORE, WINDOW_CHUNKS};
 use crate::{DemandRegion, Evict, FreeRun};
 
 /// Arena slot index. `u64` so the index never bounds the arena before the
@@ -1139,11 +1139,37 @@ pub unsafe trait SlotStore
     unsafe fn slot_ptr(&self, idx: NodeIdx) -> *mut Slot;
 }
 
-/// The slots a [`SlotCache`] holds at most.
+/// The directory levels below the highest boundary a stream's window crosses
+/// that [`SLOT_CACHE_MARK`] holds a directory for: every crossing in a region
+/// of up to [`DIR_FANOUT`]^5 chunks (7776, 486 MiB), and every crossing but
+/// one in each [`DIR_FANOUT`]^5 chunks of a larger region.
+pub const SLOT_CACHE_LEVELS: u64 = SLOT_CACHE_LEVELS_LEN as u64;
+
+/// [`SLOT_CACHE_LEVELS`], as a count of array entries.
+const SLOT_CACHE_LEVELS_LEN: usize = 4;
+
+/// The slots a receive thread's [`SlotCache`] holds at least after its
+/// turn's tail (services/memmgr/docs/memory-pool.md § Metadata Arena): the
+/// most a stream's window takes from it under the shared hold of G, in a
+/// region of up to [`DIR_FANOUT`]^([`SLOT_CACHE_LEVELS`] + 1) chunks. The
+/// window is [`WINDOW_CHUNKS`] chunks past a backed run, and the path of
+/// each lacks its leaf; one past a boundary of the chunk table lacks, too,
+/// one directory for each level up to the boundary's, the path of the chunk
+/// before it sharing every node above. The window spans at most
+/// [`DIR_FANOUT`] chunks (below), so it crosses one boundary at most:
+/// [`WINDOW_CHUNKS`] leaves and [`SLOT_CACHE_LEVELS`] directories.
+pub const SLOT_CACHE_MARK: u64 = (WINDOW_CHUNKS + SLOT_CACHE_LEVELS_LEN) as u64;
+
+// Hard size budget: a window crosses at most one boundary of the chunk table
+// only while it spans at most one directory's children.
+const _: () = assert!(WINDOW_CHUNKS <= DIR_FANOUT);
+
+/// The slots a [`SlotCache`] holds at most: twice [`SLOT_CACHE_MARK`], so a
+/// refill takes at least the mark's worth of slots and serves several faults.
 pub const SLOT_CACHE_SLOTS: u64 = SLOT_CACHE_LEN as u64;
 
 /// [`SLOT_CACHE_SLOTS`], as the length of a [`SlotCache`]'s array.
-const SLOT_CACHE_LEN: usize = 16;
+const SLOT_CACHE_LEN: usize = 2 * (WINDOW_CHUNKS + SLOT_CACHE_LEVELS_LEN);
 
 /// A receive thread's cache of free arena slots, for the records a demand
 /// fault makes (services/memmgr/docs/memory-pool.md § Metadata Arena):

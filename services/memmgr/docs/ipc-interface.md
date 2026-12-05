@@ -2130,7 +2130,7 @@ badge), and data words `[kind, faulting_va, access, ip]` (see
 chosen from the region's access pattern ([`memory-pool.md`](memory-pool.md#demand-faults) § Demand
 faults): the part of the region's chunk containing the page, one zeroed Memory cap mapped across up
 to `DEMAND_CHUNK_PAGES` pages, and, for a sequential stream, whole chunks past it, each with a
-zeroed cap of its own, up to `WINDOW_MAX` (64) pages in all; an isolated fault in a sparse region
+zeroed cap of its own, up to `WINDOW_MAX` (32) pages in all; an isolated fault in a sparse region
 backs its page alone. It maps them with the region's protection and replies `FAULT_REPLY_RESUME` to
 retry the access; a fault on a page an earlier run already backed (another thread's fault on the
 same chunk, delivered before the mapping) is resumed without backing. When no free run covers that

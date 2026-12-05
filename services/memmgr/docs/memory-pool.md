@@ -228,8 +228,8 @@ the window before it ([Demand faults](#demand-faults)).
 
 The clearing costs one `SYS_MEMORY_ZERO` call per run, the kernel's stores over its pages in its
 16-page batches. The ubench suite's `ubench.fault_fill` lines report the cycles of a demand fault
-of 1, 16 and 64 pages and of a 16-page grant-and-map, the measure of a change to that work
-([services/ubench/README.md](../../ubench/README.md#benchmarks) § Benchmarks).
+of 1, 16 and `WINDOW_MAX` (32) pages and of a 16-page grant-and-map, the measure of a change to
+that work ([services/ubench/README.md](../../ubench/README.md#benchmarks) § Benchmarks).
 
 **Written content.** A run memmgr writes whole before it hands it out needs no clear. memmgr maps
 no frame to write it: the kernel writes such a run, and the pages of a Memory capability a request
@@ -384,9 +384,9 @@ and the region's isolation score, a count kept in its node.
 
 - **A stream.** A fault beside a backed page continues a sequential stream. Its window runs from
   the page away from the backed one, ascending or descending, for as many pages as the backed run
-  beside it holds, between one chunk and `WINDOW_MAX` (64) pages, ending on a chunk boundary and
-  never short of the faulting chunk's end. The score becomes 0. So a stream backs 16, 16, 32, then
-  64 pages a fault, and a page with backed pages on both sides backs itself alone.
+  beside it holds, between one chunk and `WINDOW_MAX` (32) pages, ending on a chunk boundary and
+  never short of the faulting chunk's end. The score becomes 0. So a stream backs 16, 16, then 32
+  pages a fault, and a page with backed pages on both sides backs itself alone.
 - **An isolated fault.** A fault with no backed neighbour backs the faulting chunk's hole, as a
   fixed chunk window does, and adds one to the score, until `SPARSE_SCORE` (8) such faults have
   come in a row. From then on the region is sparse, and an isolated fault backs its page alone,
@@ -479,7 +479,7 @@ every chunk of the window, and its slot cache every node the chunks' paths lack,
 or the fault goes to an exclusive hold with nothing changed, so a window is never cut short for want
 of a cache. An isolated fault in a sparse region backs
 less than its chunk, so it takes the exclusive hold. Every chunk of a window is recorded in one
-section, at most `WINDOW_MAX` / `DEMAND_CHUNK_PAGES` (4) chunks, which bounds the section as one
+section, at most `WINDOW_MAX` / `DEMAND_CHUNK_PAGES` (2) chunks, which bounds the section as one
 `FILL_REGION` stretch of `FILL_CHUNKS` chunks bounds its own.
 
 A window spares the per-fault part of a fault's cost, never the per-chunk part. The per-fault part
@@ -633,7 +633,7 @@ carved from its own pool:
   arena before the address space does.
 - A free list threads the unused slots. Allocation pops the head; free pushes
   it back.
-- Each receive thread holds a cache of at most `SLOT_CACHE_SLOTS` (16) free slots outside the
+- Each receive thread holds a cache of at most `SLOT_CACHE_SLOTS` (12) free slots outside the
   reserve (`free_pool::SlotCache`), from which its demand faults take the slots of a run's record
   first, the run's frame descriptor and the missing nodes of its chunk's path ([Demand
   faults](#demand-faults)), and the free list after. A fault served under a shared hold of G takes
@@ -642,13 +642,17 @@ carved from its own pool:
   window. The cache is an
   array of slot indices in the thread's own state, so a draw from it finds its slot with no read or
   write of any other. A cached slot is off the free list and counts as allocated. In its turn's tail
-  ([Receive loop](#receive-loop)), a thread whose cache holds fewer than `SLOT_CACHE_MARK` (8) slots
+  ([Receive loop](#receive-loop)), a thread whose cache holds fewer than `SLOT_CACHE_MARK` (6) slots
   refills it from the free list: at `NORMAL` the arena grows first when too few slots are free, and
   at any other level the cache takes only the slots already free, so the pages a growth takes stay
-  with the pool. The mark holds the whole window of a stream, its `WINDOW_MAX` /
-  `DEMAND_CHUNK_PAGES` (4) leaves and one directory for each level whose boundary it crosses, in a
-  region of up to four directory levels. No cache is drained; together they hold at most 16 slots
-  per receive thread.
+  with the pool. The mark is the most a stream's window takes from the cache, `WINDOW_MAX` /
+  `DEMAND_CHUNK_PAGES` + `SLOT_CACHE_LEVELS` (2 + 4): a leaf for each chunk of the window, and,
+  past a boundary of the chunk table, a directory for each level up to the boundary's, the chunk
+  before sharing every node above. A window spans at most `DIR_FANOUT` chunks, so it crosses one
+  boundary at most, and up to the fourth level in a region of up to `DIR_FANOUT`^5 chunks (486
+  MiB); in a larger region one window in each `DIR_FANOUT`^5 chunks of a stream needs more and
+  takes the exclusive hold. The bound is twice the mark, so a refill serves several faults. No
+  cache is drained; together they hold at most 12 slots per receive thread.
 - The last `ARENA_RETURN_RESERVE` (1) free slot is held back from every
   allocation except a last-resort return of a run to the pool (above), so
   every other allocation sees the arena as full while that slot is still free,

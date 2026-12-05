@@ -25,10 +25,10 @@ use free_pool::{
     Grant, HANDLE_SLOTS, Ledger, MAX_GRANT_RUNS, NO_MAX, NO_REGION_ID, NODE_NULL, Node, NodeError,
     NodeHandle, NodeIdx, NodeSpec, PRESSURE_SLICE, PROCESS_SLOTS, PT_DONATION_PAGES, PressureBits,
     PressureLevel, PressureState, RecheckBudget, RegionError, ResidentPath, ResizeError,
-    SLOT_CACHE_SLOTS, SUB_NODE_SLOTS, SealError, SelectError, Share, SlotCache, SlotStore,
-    Teardown, TeardownBudget, WordStore, ZERO_FRAME_SPAN, arena::Slot, chunk::table_height,
-    chunk_count, chunk_for, commit::grow_need, commit::regrow_need, fault_window, leaf_windows,
-    pending_from, region_grants, region_slots, reserve_pages,
+    SLOT_CACHE_MARK, SLOT_CACHE_SLOTS, SUB_NODE_SLOTS, SealError, SelectError, Share, SlotCache,
+    SlotStore, Teardown, TeardownBudget, WordStore, ZERO_FRAME_SPAN, arena::Slot,
+    chunk::table_height, chunk_count, chunk_for, commit::grow_need, commit::regrow_need,
+    fault_window, leaf_windows, pending_from, region_grants, region_slots, reserve_pages,
 };
 
 use free_pool::lock::{
@@ -1241,21 +1241,6 @@ fn recheck_deferred(l: &mut MemLedger) -> u64
 /// take freed), so one slot covers it. Every other allocation sees the arena
 /// as full before the reserve and grows it.
 const ARENA_RETURN_RESERVE: u64 = 1;
-
-/// The slots a receive thread's cache of free arena slots holds at least
-/// after its turn's tail ([`refill_slots`]), half its bound
-/// (`free_pool::SLOT_CACHE_SLOTS`): a fault takes at most, for each chunk of
-/// its window, the run's descriptor and the nodes of the chunk's path the
-/// table lacks, the chunks sharing their paths' directories. A stream's
-/// window of `WINDOW_CHUNKS` (4) chunks past what it backed takes their
-/// leaves and one directory for each level whose boundary it crosses, so the
-/// mark holds the whole window of a stream in a region of up to four
-/// directory levels, and of one that crosses at most four levels in any
-/// region; a fault of one chunk takes one leaf or none, so one refill serves
-/// several. A window whose leaves and directories the cache cannot hold goes
-/// to an exclusive hold under G held shared
-/// (`free_pool::Ledger::fault_shared_window`), whose turn's tail refills it.
-const SLOT_CACHE_MARK: u64 = SLOT_CACHE_SLOTS / 2;
 
 /// Return `run` to the pool through the arena's reserve: the last resort
 /// once growth is ruled out. When even the reserve is spent, the run stays
